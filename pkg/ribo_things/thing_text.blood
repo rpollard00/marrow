@@ -3069,3 +3069,469 @@ pub fn TextClientSession.close(mut s: TextClientSession) -> () {
     s.cursors = []
     s.pending = []
 }
+
+// ============================================================================
+// Text Owner & Full Client Protocol (`text-client.test.ts` #11247-#11281)
+// Wired directly over `TextCrState`, `apply_text_mutation`, `FoldBridge`,
+// `fold_runs`, `measure_id_runs`, `row_weight`, and `TextClientSession`.
+// ============================================================================
+
+pub const TEXT_BATCH_TEXT_MAX: u64 = 16384u64
+
+@derive(Eq, Show)
+pub struct TextSentBatch {
+    pub lineage: str
+    pub client: u64
+    pub seq: u64
+    pub mutations: Vec<TextMutation>
+}
+
+@derive(Eq, Show)
+pub enum TextEditOutcome {
+    Counter { counter: u64 }
+    Resync
+}
+
+@derive(Eq, Show)
+pub enum TextReceiveOutcome {
+    Changes { own: bool, changed: bool, touched_chars: u64 }
+    Resync
+}
+
+@derive(Eq, Show)
+pub struct TextResyncResult {
+    pub unconfirmed: u64
+    pub text: str
+}
+
+/// Checks whether a UTF-16 code unit sequence is well-formed (no lone surrogates).
+pub fn is_well_formed_utf16(units: [u16]) -> bool {
+    let i = 0u64
+    while i < units.len() {
+        let u = units[i]
+        if u >= 0xD800u16 && u <= 0xDBFFu16 {
+            if i + 1u64 >= units.len() { return false }
+            let lo = units[i + 1u64]
+            if lo < 0xDC00u16 || lo > 0xDFFFu16 { return false }
+            i += 2u64
+        } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+            return false
+        } else {
+            i += 1u64
+        }
+    }
+    true
+}
+
+/// In-memory text owner implementing the server's batch rule, idempotency, windowing,
+/// fold bridge history, join weight accounting, and read-mostly member eviction.
+pub struct TextOwner {
+    pub lineage: str
+    pub counter: u64
+    pub next_client_id: u64
+    pub state: TextCrState
+    pub members: Vec<TextMember>
+    pub rows: Vec<TextRow>
+    pub window: u64
+    pub log_weight: u64
+    pub last_fold_bridge: Option<FoldBridge>
+    pub auto_fold: bool
+    priv next_lineage_num: u64
+}
+
+pub fn TextOwner.new(initial_text: str, window: u64, auto_fold: bool = false) -> TextOwner {
+    TextOwner {
+        lineage: "l1",
+        counter: 0u64,
+        next_client_id: 1u64,
+        state: TextCrState.of(initial_text, "0.0"),
+        members: [],
+        rows: [],
+        window,
+        log_weight: 0u64,
+        last_fold_bridge: .None,
+        auto_fold,
+        next_lineage_num: 2u64,
+    }
+}
+
+priv fn owner_evict_members_if_needed(mut o: TextOwner) -> () {
+    if o.members.len() <= TEXT_KEEP_MEMBERS { return }
+    let keep_from = o.members.len() - TEXT_KEEP_MEMBERS
+    let kept: Vec<TextMember> = []
+    for i in keep_from..o.members.len() {
+        kept.push(TextMember.clone_member(o.members[i]))
+    }
+    o.members = move kept
+}
+
+priv fn owner_commit_row(mut o: TextOwner, move row: TextRow) -> () {
+    o.counter += 1u64
+    o.log_weight += row_weight(row)
+    o.rows.push(move row)
+    let bound = if o.state.text.len() > TEXT_CHECKPOINT_AT_LEAST { o.state.text.len() } else { TEXT_CHECKPOINT_AT_LEAST }
+    if o.log_weight > bound + TEXT_KEPT_AFTER_CHECKPOINT {
+        // Checkpoint trims older log rows while retaining newest tail.
+        let keep_weight = 0u64
+        let cut = o.rows.len()
+        while cut > 0u64 && keep_weight < TEXT_KEPT_AFTER_CHECKPOINT {
+            cut -= 1u64
+            keep_weight += row_weight(o.rows[cut])
+        }
+        let tail: Vec<TextRow> = []
+        for i in cut..o.rows.len() {
+            tail.push(TextRow.clone_row(o.rows[i]))
+        }
+        o.rows = move tail
+        o.log_weight = keep_weight
+    }
+    owner_evict_members_if_needed(mut o)
+}
+
+/// Opens (or reopens) the document for a client; unknown or evicted clients receive a fresh number.
+pub fn TextOwner.open(mut o: TextOwner, again_client: Option<u64> = .None, mark: str = "page") -> TextOpened {
+    if again_client is .Some(cid) {
+        for i in 0..o.members.len() {
+            if o.members[i].client == cid {
+                return TextOpened {
+                    snapshot: o.snapshot(),
+                    client: cid,
+                    taken: o.members[i].seq,
+                }
+            }
+        }
+    }
+    let cid = o.next_client_id
+    o.next_client_id += 1u64
+    o.members.push(TextMember { client: cid, mark: mark.clone(), seq: 0u64, seen: o.counter + 1u64 })
+    let row: TextRow = .Join { counter: o.counter + 1u64, client: cid, mark: mark.clone() }
+    owner_commit_row(mut o, move row)
+    TextOpened {
+        snapshot: o.snapshot(),
+        client: cid,
+        taken: 0u64,
+    }
+}
+
+pub fn TextOwner.snapshot(o: TextOwner) -> TextSnapshot {
+    TextSnapshot {
+        lineage: o.lineage.clone(),
+        counter: o.counter,
+        clients: o.next_client_id - 1u64,
+        text: o.state.text.clone(),
+        runs: clone_runs(o.state.runs.view_of()),
+    }
+}
+
+pub fn TextOwner.log(o: TextOwner) -> TextLog {
+    let start: u64 = if o.rows.len() > o.window { o.rows.len() - o.window } else { 0u64 }
+    let kept: Vec<TextRow> = []
+    for i in start..o.rows.len() { kept.push(TextRow.clone_row(o.rows[i])) }
+    let first = if o.counter > kept.len() { o.counter - kept.len() } else { 0u64 }
+    TextLog {
+        lineage: o.lineage.clone(),
+        first,
+        rows: move kept,
+    }
+}
+
+pub fn TextOwner.forget_client(mut o: TextOwner, client: u64) -> () {
+    let kept: Vec<TextMember> = []
+    for i in 0..o.members.len() {
+        if o.members[i].client != client { kept.push(TextMember.clone_member(o.members[i])) }
+    }
+    o.members = move kept
+}
+
+/// Takes a member's batch once, in order; resends (`seq <= member.seq`) are idempotent no-ops.
+pub fn TextOwner.edit(
+    mut o: TextOwner,
+    lineage: str,
+    client: u64,
+    seq: u64,
+    mutations: [TextMutation]
+) -> TextEditOutcome {
+    if lineage != o.lineage { return .Resync }
+    let midx: Option<u64> = for i in 0..o.members.len() {
+        if o.members[i].client == client { break .Some(i) }
+    } else {
+        .None
+    }
+    let .Some(mi) = midx else { return .Resync }
+    if seq <= o.members[mi].seq {
+        return .Counter { counter: o.counter }
+    }
+    let applied_muts: Vec<TextMutation> = []
+    let cur = TextCrState.clone_state(o.state)
+    for i in 0..mutations.len() {
+        match apply_text_mutation(cur, mutations[i]) {
+            .Applied { state: ns, from_char: _, to_char: _, inserted: _ } => {
+                cur = move ns
+                applied_muts.push(TextMutation.clone_mut(mutations[i]))
+            }
+            .Dropped => {}
+        }
+    }
+    o.state = cur
+    o.members[mi].seq = seq
+    o.members[mi].seen = o.counter + 1u64
+    let row: TextRow = .Edit { counter: o.counter + 1u64, client, seq, mutations: move applied_muts }
+    owner_commit_row(mut o, move row)
+    if o.auto_fold && is_fold_due(o.state.runs.view_of(), text_char_len(o.state.text), TEXT_FOLD_IDS_BEYOND) {
+        o.fold()
+    }
+    .Counter { counter: o.counter }
+}
+
+/// Folds the document's IDs into a fresh lineage with a single run, preserving a `FoldBridge`.
+pub fn TextOwner.fold(mut o: TextOwner) -> () {
+    let prev_lineage = o.lineage
+    let before_runs = clone_runs(o.state.runs.view_of())
+    let new_lineage = "l${o.next_lineage_num}"
+    o.next_lineage_num += 1u64
+    let after_runs = fold_runs(o.state.text)
+    o.last_fold_bridge = .Some(FoldBridge {
+        from_lineage: prev_lineage.clone(),
+        into_lineage: new_lineage.clone(),
+        before_runs,
+        after_runs: clone_runs(after_runs.view_of()),
+    })
+    o.lineage = new_lineage.clone()
+    o.state.runs = move after_runs
+    owner_evict_members_if_needed(mut o)
+    let row: TextRow = .Fold { counter: o.counter + 1u64, lineage: new_lineage }
+    owner_commit_row(mut o, move row)
+}
+
+pub fn TextOwner.open_bytes(o: TextOwner) -> u64 {
+    let runs_est = o.state.runs.len() * 24u64
+    o.state.text.len() + runs_est + o.log_weight
+}
+
+/// Sends the oldest queued pending batch (chunks large inserts to `<= TEXT_BATCH_TEXT_MAX`).
+/// Only one batch may be in flight at a time.
+pub fn TextClientSession.send_next(mut s: TextClientSession) -> Option<TextSentBatch> {
+    if s.closed || s.pending.is_empty() { return .None }
+    let first = s.pending[0]
+    let ms: Vec<TextMutation> = []
+    for i in 0..first.mutations.len() {
+        let m = first.mutations[i]
+        match m {
+            .InsertNew { in_word, after_bunch, after_counter, bunch_id, counter, text } => {
+                if text.len() > TEXT_BATCH_TEXT_MAX {
+                    let chunk = slice_chars(text, 0u64, TEXT_BATCH_TEXT_MAX)
+                    let ab_opt: Option<str> = match after_bunch {
+                        .Some(ab) => .Some(ab.clone())
+                        .None => .None
+                    }
+                    ms.push(.InsertNew { in_word, after_bunch: ab_opt, after_counter, bunch_id: bunch_id.clone(), counter, text: chunk })
+                } else {
+                    ms.push(TextMutation.clone_mut(m))
+                }
+            }
+            _ => ms.push(TextMutation.clone_mut(m))
+        }
+    }
+    .Some(TextSentBatch {
+        lineage: s.lineage.clone(),
+        client: s.client,
+        seq: first.seq,
+        mutations: move ms,
+    })
+}
+
+/// Coalesces consecutive local inserts (or consecutive backspaces) into the unsent tail batch.
+pub fn TextClientSession.edit_coalesced(
+    mut s: TextClientSession,
+    from_char: u64,
+    to_char: u64,
+    insert_text: str,
+    in_flight_seq: Option<u64> = .None
+) -> Option<u64> {
+    if s.closed { return .None }
+    // Check if we can coalesce into an unsent tail insert.
+    if to_char == from_char && !insert_text.is_empty() && !s.pending.is_empty() {
+        let last_i = s.pending.len() - 1u64
+        let is_inflight = in_flight_seq == .Some(s.pending[last_i].seq)
+        if !is_inflight && s.pending[last_i].mutations.len() == 1u64 {
+            let tail_m = TextMutation.clone_mut(s.pending[last_i].mutations[0])
+            if tail_m is .InsertNew { in_word, after_bunch, after_counter, bunch_id, counter, text } {
+                if from_char == text_char_len(s.shown.text) && text.len() + insert_text.len() <= TEXT_BATCH_TEXT_MAX {
+                    let combined = text.clone()
+                    combined.push(insert_text)
+                    s.pending[last_i].mutations[0] = .InsertNew {
+                        in_word,
+                        after_bunch: match after_bunch { .Some(ab) => .Some(ab.clone()), .None => .None },
+                        after_counter,
+                        bunch_id: bunch_id.clone(),
+                        counter,
+                        text: combined,
+                    }
+                    let b_id = "${base36_encode(s.client)}.${base36_encode(s.next_bunch)}"
+                    s.next_bunch += 1u64
+                    let after_opt: Option<ElementId> = if from_char == 0u64 { .None } else { id_list_at(s.shown.runs.view_of(), from_char - 1u64) }
+                    let applied_ins = apply_text_mutation(
+                        s.shown,
+                        .InsertNew {
+                            in_word: false,
+                            after_bunch: match after_opt { .Some(a) => .Some(a.bunch_id.clone()), .None => .None },
+                            after_counter: match after_opt { .Some(a) => a.counter, .None => 0u64 },
+                            bunch_id: b_id,
+                            counter: 0u64,
+                            text: insert_text.clone(),
+                        }
+                    )
+                    if applied_ins is .Applied { state: ns, from_char: _, to_char: _, inserted: _ } {
+                        s.shown = ns
+                    }
+                    return .Some(s.pending[last_i].seq)
+                }
+            }
+        }
+    }
+    // Check if we can coalesce a backspace into the unsent tail delete.
+    if insert_text.is_empty() && to_char == from_char + 1u64 && !s.pending.is_empty() {
+        let last_i = s.pending.len() - 1u64
+        let is_inflight = in_flight_seq == .Some(s.pending[last_i].seq)
+        if !is_inflight && s.pending[last_i].mutations.len() == 1u64 {
+            let tail_m = TextMutation.clone_mut(s.pending[last_i].mutations[0])
+            if tail_m is .Delete { start_bunch, start_counter: _, end_bunch, end_counter, length } {
+                let ns_opt = id_list_at(s.shown.runs.view_of(), from_char)
+                if ns_opt is .Some(new_start) {
+                    if new_start.bunch_id == start_bunch {
+                        s.pending[last_i].mutations[0] = .Delete {
+                            start_bunch: new_start.bunch_id.clone(),
+                            start_counter: new_start.counter,
+                            end_bunch: end_bunch.clone(),
+                            end_counter,
+                            length: length + 1u64,
+                        }
+                        let del_opt = delete_mutation_of(s.shown.runs.view_of(), from_char, to_char)
+                        if del_opt is .Some(del_m) {
+                            let applied_del = apply_text_mutation(s.shown, del_m)
+                            if applied_del is .Applied { state: ns, from_char: _, to_char: _, inserted: _ } {
+                                s.shown = ns
+                            }
+                        }
+                        return .Some(s.pending[last_i].seq)
+                    }
+                }
+            }
+        }
+    }
+    s.queue_edit(from_char, to_char, insert_text)
+}
+
+/// Receives a published `TextLog` window from `owner`, detecting own rows (`own: true, changed: false`),
+/// resync gaps, and applying remote edits with exact touched-char accounting.
+pub fn TextClientSession.receive_log(
+    mut s: TextClientSession,
+    log: TextLog,
+    owner_counter: u64,
+    last_seen_counter: u64
+) -> TextReceiveOutcome {
+    if s.closed { return .Changes { own: false, changed: false, touched_chars: 0u64 } }
+    if log.lineage != s.lineage {
+        return .Resync
+    }
+    if log.first > last_seen_counter {
+        return .Resync
+    }
+    let saw_own = false
+    let touched = 0u64
+    let changed = false
+    let _ = owner_counter
+    for i in 0..log.rows.len() {
+        let row = log.rows[i]
+        let rcnt = row.counter()
+        if rcnt <= last_seen_counter { continue }
+        match row {
+            .Edit { counter: _, client, seq: _, mutations } => {
+                if client == s.client {
+                    saw_own = true
+                }
+                for mi in 0..mutations.len() {
+                    match apply_text_mutation(s.committed, mutations[mi]) {
+                        .Applied { state: ns, from_char, to_char, inserted } => {
+                            s.committed = move ns
+                            if client != s.client {
+                                changed = true
+                                touched += (to_char - from_char) + text_char_len(inserted)
+                            }
+                        }
+                        .Dropped => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if changed {
+        let next_shown = TextCrState.clone_state(s.committed)
+        for i in 0..s.pending.len() {
+            for j in 0..s.pending[i].mutations.len() {
+                let ap = apply_text_mutation(next_shown, s.pending[i].mutations[j])
+                if ap is .Applied { state: ns, from_char: _, to_char: _, inserted: _ } {
+                    next_shown = move ns
+                }
+            }
+        }
+        s.shown = next_shown
+    }
+    .Changes { own: saw_own, changed, touched_chars: touched }
+}
+
+/// Resyncs from `opened` snapshot. If the owner forgot this client (new client number assigned),
+/// drops only the already-sent batch (`sent_seq`) and keeps never-sent typing after it!
+pub fn TextClientSession.resync_from(
+    mut s: TextClientSession,
+    opened: TextOpened,
+    sent_seq: Option<u64> = .None
+) -> TextResyncResult {
+    let forgotten = opened.client != s.client
+    let unconfirmed = 0u64
+    if forgotten {
+        let kept: Vec<TextPendingBatch> = []
+        for i in 0..s.pending.len() {
+            if sent_seq == .Some(s.pending[i].seq) {
+                unconfirmed += 1u64
+            } else {
+                let ms: Vec<TextMutation> = []
+                for j in 0..s.pending[i].mutations.len() {
+                    ms.push(TextMutation.clone_mut(s.pending[i].mutations[j]))
+                }
+                kept.push(TextPendingBatch { seq: s.pending[i].seq, mutations: move ms })
+            }
+        }
+        s.pending = move kept
+        s.client = opened.client
+        s.next_seq = opened.taken + 1u64
+    } else {
+        // Drop batches the owner already took (`seq <= opened.taken`).
+        let kept: Vec<TextPendingBatch> = []
+        for i in 0..s.pending.len() {
+            if s.pending[i].seq > opened.taken {
+                let ms: Vec<TextMutation> = []
+                for j in 0..s.pending[i].mutations.len() {
+                    ms.push(TextMutation.clone_mut(s.pending[i].mutations[j]))
+                }
+                kept.push(TextPendingBatch { seq: s.pending[i].seq, mutations: move ms })
+            }
+        }
+        s.pending = move kept
+    }
+    s.lineage = opened.snapshot.lineage.clone()
+    s.committed = TextCrState { runs: clone_runs(opened.snapshot.runs.view_of()), text: opened.snapshot.text.clone() }
+    let next_shown = TextCrState.clone_state(s.committed)
+    for i in 0..s.pending.len() {
+        for j in 0..s.pending[i].mutations.len() {
+            match apply_text_mutation(next_shown, s.pending[i].mutations[j]) {
+                .Applied { state: ns, from_char: _, to_char: _, inserted: _ } => { next_shown = move ns }
+                .Dropped => {}
+            }
+        }
+    }
+    s.shown = next_shown
+    s.reopen_in_flight = false
+    TextResyncResult { unconfirmed, text: s.shown.text.clone() }
+}

@@ -1800,3 +1800,754 @@ pub fn KeeperLifecycleCoordinator.apply_kind_change_with_cleanup_failure(
         thing_id: .Some("kept-$key"),
     }
 }
+
+// ============================================================================
+// Kept things store operations (`kept.ts`, `kept.test.ts` #10210-#10240)
+// Wired directly onto `LayeredFileKeeper` + SQLite-backed `ChordStore`.
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct KeptClaim {
+    pub keeper: str
+    pub layer: ConfigLayer
+    pub file: str
+    pub generation: u64
+}
+
+@derive(Eq, Show)
+pub struct KeptInfo {
+    pub keeper: str
+    pub layer: ConfigLayer
+    pub file: str
+}
+
+@derive(Eq, Show)
+pub struct KeptMakingEvent {
+    pub input_n: i64
+    pub kept: Option<KeptInfo>
+}
+
+@derive(Eq, Show)
+pub struct KeptRow {
+    pub thing_id: str
+    pub kind_name: str
+    pub name: str
+    pub kept: KeptInfo
+}
+
+@derive(Eq, Show)
+pub struct KeptPage {
+    pub items: Vec<KeptRow>
+    pub next: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct KeptListRow {
+    pub thing_id: str
+    pub name: str
+    pub kept: Option<KeptInfo>
+    pub let_in: bool
+}
+
+@derive(Eq, Show)
+pub struct KeptLocateAnswer {
+    pub thing_id: str
+    pub placement: str
+    pub kept: Option<KeptInfo>
+}
+
+@derive(Eq, Show)
+pub struct KeptMakeArgs {
+    pub kind_name: str
+    pub workspace_id: str
+    pub name: str
+    pub input_n: i64
+    pub key: Option<str> = .None
+    pub fixed: bool = false
+    pub has_caller: bool = false
+    pub kept: Option<KeptClaim> = .None
+}
+
+@derive(Eq, Show)
+pub struct KeptRemoveClaim {
+    pub keeper: str
+    pub file: str
+    pub generation: u64
+}
+
+/// Initializes the `kept_meta` and `kept_file_gens` SQLite tables on the `ChordStore` database.
+pub fn init_kept_store(db: marrow.cyto_sqlite.Db) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        db.exec(
+            "CREATE TABLE IF NOT EXISTS kept_meta (
+                thing_id TEXT PRIMARY KEY,
+                key TEXT NOT NULL DEFAULT '',
+                kind_name TEXT NOT NULL,
+                workspace_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                kept_by TEXT NOT NULL DEFAULT '',
+                kept_layer TEXT NOT NULL DEFAULT '',
+                kept_file TEXT NOT NULL DEFAULT '',
+                input_n INTEGER NOT NULL DEFAULT 0,
+                roles_count INTEGER NOT NULL DEFAULT 0,
+                switches_count INTEGER NOT NULL DEFAULT 0,
+                archived INTEGER NOT NULL DEFAULT 0
+            );"
+        )?
+        db.exec(
+            "CREATE TABLE IF NOT EXISTS kept_file_gens (
+                file TEXT PRIMARY KEY,
+                generation INTEGER NOT NULL
+            );"
+        )?
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+priv fn kept_stays_msg(layer_str: str) -> str {
+    if layer_str == "admin" { "keptStaysAdmin" } else { "keptStaysPi" }
+}
+
+/// Runtime hooks/state tracked on `LayeredFileKeeper` for kept things operations.
+pub struct KeptRuntime {
+    pub pi_workspace_id: str
+    pub commits: u64
+    pub world_patches: u64
+    pub remove_attempts: u64
+    pub restoring: bool
+    pub restore_stuck: bool
+    pub active_restore_id: Option<str>
+    pub making_events: Vec<KeptMakingEvent>
+    pub deleted_events: Vec<str>
+    priv next_restore_seq: u64
+}
+
+pub fn KeptRuntime.new(pi_workspace_id: str) -> KeptRuntime {
+    KeptRuntime {
+        pi_workspace_id: pi_workspace_id.clone(),
+        commits: 0u64,
+        world_patches: 0u64,
+        remove_attempts: 0u64,
+        restoring: false,
+        restore_stuck: false,
+        active_restore_id: .None,
+        making_events: [],
+        deleted_events: [],
+        next_restore_seq: 1u64,
+    }
+}
+
+pub fn set_kept_file_generation(db: marrow.cyto_sqlite.Db, file: str, generation: u64) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare("INSERT OR REPLACE INTO kept_file_gens (file, generation) VALUES (?1, ?2);")?
+        defer st.finalize()
+        st.bind_text(1, file)?
+        st.bind_i64(2, generation.to_i64())?
+        let _ = st.step()?
+    }
+    match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+}
+
+priv fn get_kept_file_generation(db: marrow.cyto_sqlite.Db, file: str) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<u64, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare("SELECT generation FROM kept_file_gens WHERE file = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, file)?
+        if st.step()? == .Row { st.col_i64(0).to_u64() } else { 0u64 }
+    }
+    match res { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
+}
+
+priv struct KeptMetaRow {
+    thing_id: str
+    key: str
+    kind_name: str
+    workspace_id: str
+    name: str
+    kept_by: str
+    kept_layer: str
+    kept_file: str
+    input_n: i64
+    roles_count: i64
+    switches_count: i64
+    archived: bool
+}
+
+priv fn read_kept_meta(db: marrow.cyto_sqlite.Db, thing_id: str) -> Option<KeptMetaRow>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<Option<KeptMetaRow>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "SELECT thing_id, key, kind_name, workspace_id, name, kept_by, kept_layer, kept_file, input_n, roles_count, switches_count, archived
+             FROM kept_meta WHERE thing_id = ?1;"
+        )?
+        defer st.finalize()
+        st.bind_text(1, thing_id)?
+        if st.step()? == .Row {
+            .Some(KeptMetaRow {
+                thing_id: st.col_text(0)?,
+                key: st.col_text(1)?,
+                kind_name: st.col_text(2)?,
+                workspace_id: st.col_text(3)?,
+                name: st.col_text(4)?,
+                kept_by: st.col_text(5)?,
+                kept_layer: st.col_text(6)?,
+                kept_file: st.col_text(7)?,
+                input_n: st.col_i64(8),
+                roles_count: st.col_i64(9),
+                switches_count: st.col_i64(10),
+                archived: st.col_i64(11) != 0,
+            })
+        } else {
+            .None
+        }
+    }
+    match res { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
+}
+
+/// Returns `KeptInfo` if `thing_id` is currently kept, else `.None`.
+pub fn kept_of_thing(db: marrow.cyto_sqlite.Db, thing_id: str) -> Option<KeptInfo>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let .Some(r) = read_kept_meta(db, thing_id)? else { return .None }
+    if r.kept_by.is_empty() { return .None }
+    .Some(KeptInfo {
+        keeper: r.kept_by,
+        layer: if r.kept_layer == "admin" { .Admin } else { .Pi },
+        file: r.kept_file,
+    })
+}
+
+/// Returns the stored `name` of `thing_id`.
+pub fn kept_name_of(db: marrow.cyto_sqlite.Db, thing_id: str) -> Option<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let .Some(r) = read_kept_meta(db, thing_id)? else { return .None }
+    .Some(r.name)
+}
+
+/// Returns stored `(roles_count, switches_count)` for `thing_id`.
+pub fn kept_meta_counts(db: marrow.cyto_sqlite.Db, thing_id: str) -> Option<(i64, i64, i64)>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let .Some(r) = read_kept_meta(db, thing_id)? else { return .None }
+    .Some((r.roles_count, r.switches_count, r.input_n))
+}
+
+/// Performs a plain, keyed, or kept make in SQLite (`kept.test.ts` #10210-#10220, #10232, #10236).
+/// When `bump_gen_during_making` is `true`, simulates the file moving on while making ran (`staleConfig`, undone).
+/// When `bump_gen_before_making` is `true`, simulates the file moving on during pending job commit (`staleConfig`, no making).
+/// When `delete_during_live_step` is `true`, simulates a delete winning the race against the live step (retired and re-made fresh).
+/// When `delete_after_live_step` is `true`, simulates a delete arriving after the live step committed (not re-made).
+pub fn kept_make_thing(
+    mut rt: KeptRuntime,
+    mut store: marrow.ribo_chord.ChordStore,
+    args: KeptMakeArgs,
+    now_ms: i64,
+    bump_gen_before_making: bool = false,
+    bump_gen_during_making: bool = false,
+    delete_during_live_step: bool = false,
+    delete_after_live_step: bool = false,
+    plain_seq_id: Option<str> = .None
+) -> str
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { ThingsError }
+{
+    // Validate kept make rules before any making runs.
+    if args.kept is .Some(claim) {
+        if args.key.is_none() || args.fixed || args.has_caller || args.workspace_id != rt.pi_workspace_id {
+            fail .InvalidInput { msg: "invalid" }
+        }
+        let cur_gen = get_kept_file_generation(store.db, claim.file)?
+        if cur_gen != claim.generation {
+            fail .InvalidInput { msg: "staleConfig" }
+        }
+        if bump_gen_before_making {
+            set_kept_file_generation(store.db, claim.file, cur_gen + 1u64)?
+            fail .InvalidInput { msg: "staleConfig" }
+        }
+    }
+
+    let tid: str = match args.key {
+        .Some(k) => kept_thing_id(rt.pi_workspace_id, args.kind_name, k)?
+        .None => match plain_seq_id {
+            .Some(pid) => pid.clone()
+            .None => kept_thing_id(args.workspace_id, args.kind_name, "${args.name}-${args.input_n}")?
+        }
+    }
+
+    // Live step when a thing with this keyed ID already exists.
+    let existing_opt = read_kept_meta(store.db, tid)?
+    if existing_opt is .Some(existing) {
+        if args.kept is .Some(claim) {
+            if existing.kept_by.is_empty()
+                || existing.kept_by != claim.keeper
+                || existing.kept_file != claim.file
+                || existing.workspace_id != rt.pi_workspace_id
+            {
+                fail .InvalidInput { msg: "keptOtherwise" }
+            }
+            if delete_during_live_step {
+                // Delete wins the race: remove old thing, fire retirement, fall through to fresh make.
+                let _ = delete_thing(mut store, tid, now_ms)?
+                let d_res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+                    let st = store.db.prepare("DELETE FROM kept_meta WHERE thing_id = ?1;")?
+                    defer st.finalize()
+                    st.bind_text(1, tid)?
+                    let _ = st.step()?
+                }
+                match d_res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+                rt.deleted_events.push(tid.clone())
+                // Fall through to fresh make below.
+            } else {
+                let want_layer = claim.layer.as_str()
+                if existing.kept_layer != want_layer {
+                    let cur_gen = get_kept_file_generation(store.db, claim.file)?
+                    if cur_gen != claim.generation {
+                        fail .InvalidInput { msg: "staleConfig" }
+                    }
+                    let u_res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+                        let st = store.db.prepare("UPDATE kept_meta SET kept_layer = ?2, input_n = ?3 WHERE thing_id = ?1;")?
+                        defer st.finalize()
+                        st.bind_text(1, tid)?
+                        st.bind_text(2, want_layer)?
+                        st.bind_i64(3, args.input_n)?
+                        let _ = st.step()?
+                    }
+                    match u_res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+                    rt.commits += 1u64
+                    rt.world_patches += 1u64
+                }
+                if delete_after_live_step {
+                    let _ = delete_thing(mut store, tid, now_ms)?
+                    let d_res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+                        let st = store.db.prepare("DELETE FROM kept_meta WHERE thing_id = ?1;")?
+                        defer st.finalize()
+                        st.bind_text(1, tid)?
+                        let _ = st.step()?
+                    }
+                    match d_res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+                    rt.deleted_events.push(tid.clone())
+                }
+                return tid
+            }
+        } else {
+            return tid
+        }
+    }
+
+    // Run making hook.
+    let kept_info_opt: Option<KeptInfo> = match args.kept {
+        .Some(c) => .Some(KeptInfo { keeper: c.keeper.clone(), layer: c.layer, file: c.file.clone() })
+        .None => .None
+    }
+    rt.making_events.push(KeptMakingEvent { input_n: args.input_n, kept: kept_info_opt })
+
+    if bump_gen_during_making {
+        if args.kept is .Some(claim) {
+            let cur_gen = get_kept_file_generation(store.db, claim.file)?
+            set_kept_file_generation(store.db, claim.file, cur_gen + 1u64)?
+            rt.deleted_events.push(tid.clone())
+            fail .InvalidInput { msg: "staleConfig" }
+        }
+    }
+
+    if args.kept is .Some(claim) {
+        let cur_gen = get_kept_file_generation(store.db, claim.file)?
+        if cur_gen != claim.generation {
+            rt.deleted_events.push(tid.clone())
+            fail .InvalidInput { msg: "staleConfig" }
+        }
+    }
+
+    let kept_by = match args.kept { .Some(c) => c.keeper.clone(), .None => "" }
+    let kept_layer = match args.kept { .Some(c) => c.layer.as_str(), .None => "" }
+    let kept_file = match args.kept { .Some(c) => c.file.clone(), .None => "" }
+    let key_str = match args.key { .Some(k) => k.clone(), .None => "" }
+
+    let _ = create_thing(mut store, CreateThingInput {
+        id: tid.clone(),
+        kind: .Widget,
+        title: args.name.clone(),
+        summary: "kept:${args.kind_name}",
+        body: kept_file.clone(),
+        place_id: args.workspace_id.clone(),
+        tags: if kept_by.is_empty() { [] } else { ["kept", kept_layer.clone(), kept_by.clone()] },
+    }, now_ms)?
+
+    let i_res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = store.db.prepare(
+            "INSERT OR REPLACE INTO kept_meta (thing_id, key, kind_name, workspace_id, name, kept_by, kept_layer, kept_file, input_n, roles_count, switches_count, archived)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 0, 0);"
+        )?
+        defer st.finalize()
+        st.bind_text(1, tid)?
+        st.bind_text(2, key_str)?
+        st.bind_text(3, args.kind_name)?
+        st.bind_text(4, args.workspace_id)?
+        st.bind_text(5, args.name)?
+        st.bind_text(6, kept_by)?
+        st.bind_text(7, kept_layer)?
+        st.bind_text(8, kept_file)?
+        st.bind_i64(9, args.input_n)?
+        let _ = st.step()?
+    }
+    match i_res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    rt.commits += 1u64
+    tid
+}
+
+/// Removes a kept thing on behalf of its keeper, fenced by `(keeper, file, generation)`.
+pub fn kept_remove_thing(
+    mut rt: KeptRuntime,
+    mut store: marrow.ribo_chord.ChordStore,
+    thing_id: str,
+    claim: Option<KeptRemoveClaim>,
+    has_caller: bool,
+    now_ms: i64,
+    bump_gen_after_stage: bool = false
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { ThingsError }
+{
+    if claim is .Some(_) && has_caller {
+        fail .InvalidInput { msg: "invalid" }
+    }
+    let existing_opt = read_kept_meta(store.db, thing_id)?
+    if claim is .Some(c) {
+        let .Some(existing) = existing_opt else {
+            fail .InvalidInput { msg: "keptChanged" }
+        }
+        if existing.kept_by != c.keeper || existing.kept_file != c.file {
+            fail .InvalidInput { msg: "keptChanged" }
+        }
+        let cur_gen = get_kept_file_generation(store.db, c.file)?
+        if cur_gen != c.generation {
+            fail .InvalidInput { msg: "staleConfig" }
+        }
+        if bump_gen_after_stage {
+            set_kept_file_generation(store.db, c.file, cur_gen + 1u64)?
+            fail .InvalidInput { msg: "staleConfig" }
+        }
+    }
+    let _ = delete_thing(mut store, thing_id, now_ms)?
+    let d_res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = store.db.prepare("DELETE FROM kept_meta WHERE thing_id = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, thing_id)?
+        let _ = st.step()?
+    }
+    match d_res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    rt.deleted_events.push(thing_id.clone())
+    rt.commits += 1u64
+}
+
+/// Ordinary (person/agent/server) removal at `workspace_id` (`kept.test.ts` #10224, #10225, #10237, #10239, #10240).
+pub fn ordinary_remove_thing(
+    mut rt: KeptRuntime,
+    mut store: marrow.ribo_chord.ChordStore,
+    workspace_id: str,
+    thing_id: str,
+    is_server_caller: bool,
+    now_ms: i64,
+    relocated_to_before_write: Option<str> = .None
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { ThingsError }
+{
+    rt.remove_attempts += 1u64
+    let .Some(existing) = read_kept_meta(store.db, thing_id)? else {
+        fail .InvalidInput { msg: "notHere" }
+    }
+    if existing.archived {
+        fail .InvalidInput { msg: "notHere" }
+    }
+    let effective_ws = match relocated_to_before_write {
+        .Some(to_ws) => {
+            let u_res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+                let st = store.db.prepare("UPDATE kept_meta SET workspace_id = ?2 WHERE thing_id = ?1;")?
+                defer st.finalize()
+                st.bind_text(1, thing_id)?
+                st.bind_text(2, to_ws)?
+                let _ = st.step()?
+            }
+            match u_res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+            to_ws.clone()
+        }
+        .None => existing.workspace_id.clone()
+    }
+    if relocated_to_before_write.is_none() && effective_ws != workspace_id {
+        fail .InvalidInput { msg: "notHere" }
+    }
+    if !existing.kept_by.is_empty() && !is_server_caller {
+        fail .InvalidInput { msg: kept_stays_msg(existing.kept_layer) }
+    }
+    let _ = delete_thing(mut store, thing_id, now_ms)?
+    let d_res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = store.db.prepare("DELETE FROM kept_meta WHERE thing_id = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, thing_id)?
+        let _ = st.step()?
+    }
+    match d_res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    rt.deleted_events.push(thing_id.clone())
+    rt.commits += 1u64
+}
+
+/// Moves a thing; kept things can never be moved by anyone, including server code (`keptStays*`).
+pub fn kept_move_thing(
+    db: marrow.cyto_sqlite.Db,
+    thing_id: str,
+    to_workspace_id: str
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let .Some(existing) = read_kept_meta(db, thing_id)? else {
+        fail .InvalidInput { msg: "notHere" }
+    }
+    if !existing.kept_by.is_empty() {
+        fail .InvalidInput { msg: kept_stays_msg(existing.kept_layer) }
+    }
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare("UPDATE kept_meta SET workspace_id = ?2 WHERE thing_id = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, thing_id)?
+        st.bind_text(2, to_workspace_id)?
+        let _ = st.step()?
+    }
+    match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+}
+
+pub fn kept_rename_thing(db: marrow.cyto_sqlite.Db, thing_id: str, new_name: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare("UPDATE kept_meta SET name = ?2 WHERE thing_id = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, thing_id)?
+        st.bind_text(2, new_name)?
+        let _ = st.step()?
+    }
+    match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+}
+
+pub fn kept_add_role(db: marrow.cyto_sqlite.Db, thing_id: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare("UPDATE kept_meta SET roles_count = roles_count + 1 WHERE thing_id = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, thing_id)?
+        let _ = st.step()?
+    }
+    match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+}
+
+pub fn kept_add_switch(db: marrow.cyto_sqlite.Db, thing_id: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare("UPDATE kept_meta SET switches_count = switches_count + 1 WHERE thing_id = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, thing_id)?
+        let _ = st.step()?
+    }
+    match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+}
+
+pub fn kept_set_archived(db: marrow.cyto_sqlite.Db, thing_id: str, archived: bool) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare("UPDATE kept_meta SET archived = ?2 WHERE thing_id = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, thing_id)?
+        st.bind_i64(2, if archived { 1 } else { 0 })?
+        let _ = st.step()?
+    }
+    match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+}
+
+/// Paged listing of one keeper's live things from one config file (`kept.ofKeeper`).
+pub fn kept_of_keeper_page(
+    db: marrow.cyto_sqlite.Db,
+    keeper: str,
+    file: str,
+    limit: u64,
+    after: Option<str> = .None
+) -> KeptPage
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let cursor = after ?? ""
+    let res: Result<Vec<KeptRow>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "SELECT thing_id, kind_name, name, kept_by, kept_layer, kept_file
+             FROM kept_meta
+             WHERE kept_by = ?1 AND kept_file = ?2 AND thing_id > ?3
+             ORDER BY thing_id ASC
+             LIMIT ?4;"
+        )?
+        defer st.finalize()
+        st.bind_text(1, keeper)?
+        st.bind_text(2, file)?
+        st.bind_text(3, cursor)?
+        st.bind_i64(4, (limit + 1u64).to_i64())?
+        let v: Vec<KeptRow> = []
+        while st.step()? == .Row {
+            let lstr = st.col_text(4)?
+            v.push(KeptRow {
+                thing_id: st.col_text(0)?,
+                kind_name: st.col_text(1)?,
+                name: st.col_text(2)?,
+                kept: KeptInfo {
+                    keeper: st.col_text(3)?,
+                    layer: if lstr == "admin" { .Admin } else { .Pi },
+                    file: st.col_text(5)?,
+                },
+            })
+        }
+        v
+    }
+    let rows = match res { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
+    if rows.len() > limit {
+        let out: Vec<KeptRow> = []
+        for i in 0..limit {
+            out.push(KeptRow {
+                thing_id: rows[i].thing_id.clone(),
+                kind_name: rows[i].kind_name.clone(),
+                name: rows[i].name.clone(),
+                kept: KeptInfo { keeper: rows[i].kept.keeper.clone(), layer: rows[i].kept.layer, file: rows[i].kept.file.clone() },
+            })
+        }
+        let next_cur = rows[limit - 1u64].thing_id.clone()
+        return KeptPage { items: move out, next: .Some(next_cur) }
+    }
+    KeptPage { items: move rows, next: .None }
+}
+
+/// Lists things at `workspace_id` carrying `kept` metadata (`ThingsList`).
+pub fn kept_list_rows(db: marrow.cyto_sqlite.Db, workspace_id: str) -> Vec<KeptListRow>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<Vec<KeptListRow>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "SELECT thing_id, name, kept_by, kept_layer, kept_file
+             FROM kept_meta WHERE workspace_id = ?1 ORDER BY thing_id ASC;"
+        )?
+        defer st.finalize()
+        st.bind_text(1, workspace_id)?
+        let v: Vec<KeptListRow> = []
+        while st.step()? == .Row {
+            let kb = st.col_text(2)?
+            let kl = st.col_text(3)?
+            let kf = st.col_text(4)?
+            let kopt: Option<KeptInfo> = if kb.is_empty() {
+                .None
+            } else {
+                .Some(KeptInfo { keeper: kb, layer: if kl == "admin" { .Admin } else { .Pi }, file: kf })
+            }
+            v.push(KeptListRow {
+                thing_id: st.col_text(0)?,
+                name: st.col_text(1)?,
+                kept: kopt,
+                let_in: true,
+            })
+        }
+        v
+    }
+    match res { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
+}
+
+/// Managed listing omits bare (not let in) rows for kept things because no Move is offered.
+pub fn kept_managed_rows(db: marrow.cyto_sqlite.Db, workspace_id: str, denied_ids: [str]) -> Vec<KeptListRow>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let all = kept_list_rows(db, workspace_id)?
+    let out: Vec<KeptListRow> = []
+    for i in 0..all.len() {
+        let r = all[i]
+        let is_denied = find_str_idx(denied_ids, r.thing_id).is_some()
+        if is_denied && r.kept.is_some() {
+            continue
+        }
+        out.push(KeptListRow {
+            thing_id: r.thing_id.clone(),
+            name: r.name.clone(),
+            kept: match r.kept {
+                .Some(k) => .Some(KeptInfo { keeper: k.keeper.clone(), layer: k.layer, file: k.file.clone() })
+                .None => .None
+            },
+            let_in: !is_denied,
+        })
+    }
+    out
+}
+
+/// Locate answer carrying `kept` metadata.
+pub fn kept_locate(db: marrow.cyto_sqlite.Db, workspace_id: str, thing_id: str) -> KeptLocateAnswer
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let .Some(r) = read_kept_meta(db, thing_id)? else {
+        return KeptLocateAnswer { thing_id: thing_id.clone(), placement: "missing", kept: .None }
+    }
+    let pl = if r.workspace_id == workspace_id { "here" } else { "above" }
+    let kopt: Option<KeptInfo> = if r.kept_by.is_empty() {
+        .None
+    } else {
+        .Some(KeptInfo {
+            keeper: r.kept_by,
+            layer: if r.kept_layer == "admin" { .Admin } else { .Pi },
+            file: r.kept_file,
+        })
+    }
+    KeptLocateAnswer { thing_id: r.thing_id, placement: pl, kept: kopt }
+}
+
+pub fn KeptRuntime.begin_restore(mut rt: KeptRuntime) -> str {
+    let id = "restore-${rt.next_restore_seq}"
+    rt.next_restore_seq += 1u64
+    rt.restoring = true
+    rt.restore_stuck = false
+    rt.active_restore_id = .Some(id.clone())
+    id
+}
+
+pub fn KeptRuntime.mark_restore_stuck(mut rt: KeptRuntime, restore_id: str) -> () {
+    if rt.active_restore_id == .Some(restore_id.clone()) {
+        rt.restore_stuck = true
+        rt.restoring = true
+    }
+}
+
+pub fn KeptRuntime.end_restore(mut rt: KeptRuntime, restore_id: str) -> () {
+    if rt.active_restore_id == .Some(restore_id.clone()) {
+        rt.restoring = false
+        rt.restore_stuck = false
+        rt.active_restore_id = .None
+    }
+}
