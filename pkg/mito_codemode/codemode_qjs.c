@@ -353,7 +353,7 @@ static void bp_step_end(BpQjsSession *s) {
 static JSValue bp_emit_text_item(JSContext *ctx, JSValueConst val, bool is_console) {
     BpQjsSession *s = (BpQjsSession *)JS_GetContextOpaque(ctx);
     if (!s) return JS_UNDEFINED;
-    if (s->done || s->output_overflow) return JS_UNDEFINED;
+    if (s->done || s->output_overflow || s->cancelled) return JS_UNDEFINED;
     size_t len = 0;
     const char *txt = JS_ToCStringLen(ctx, &len, val);
     if (!txt) return JS_EXCEPTION;
@@ -405,7 +405,7 @@ static JSValue js_bridge_image(JSContext *ctx, JSValueConst this_val, int argc, 
     (void)this_val;
     BpQjsSession *s = (BpQjsSession *)JS_GetContextOpaque(ctx);
     if (!s || argc < 2) return JS_UNDEFINED;
-    if (s->done || s->output_overflow) return JS_UNDEFINED;
+    if (s->done || s->output_overflow || s->cancelled) return JS_UNDEFINED;
     size_t dlen = 0, mlen = 0;
     const char *data = JS_ToCStringLen(ctx, &dlen, argv[0]);
     if (!data) return JS_EXCEPTION;
@@ -539,10 +539,22 @@ static const char *PRELUDE_JS =
 "  const promiseThen = Promise.prototype.then;\n"
 "  const ErrorCtor = Error;\n"
 "  const TypeErrorCtor = TypeError;\n"
+"  const RangeErrorCtor = RangeError;\n"
+"  const MAX_STORE_VALUE_CHARS = 262144;\n"
+"  const MAX_STORE_TOTAL_CHARS = 1048576;\n"
+"  const STORE_HINT = 'store() is for small state such as IDs or summaries. Show images with image(), keep large data in variables, or write it to a file with a tool.';\n"
+"  const IMAGE_HELPER_EXPECTS = 'image expects a non-empty image URL string, an object with image_url, or an image block { type: \"image\", data, mimeType }';\n"
+"  const IMAGE_SIGNATURES = [\n"
+"    ['image/png', /^iVBORw0KGg/],\n"
+"    ['image/jpeg', /^[/]9j[/](?!9)/],\n"
+"    ['image/gif', /^R0lGOD[dl]h/],\n"
+"    ['image/webp', /^UklG.{8}RUJQ/]\n"
+"  ];\n"
 "  const pending = new Map();\n"
 "  const storeState = new Map();\n"
 "  const storeSet = new Map();\n"
 "  const storeDel = new Set();\n"
+"  let storedChars = 0;\n"
 "  let allToolsArr = Object.freeze([]);\n"
 "  let nextCallId = 1;\n"
 "  let finished = false;\n"
@@ -590,26 +602,50 @@ static const char *PRELUDE_JS =
 "    bridge.text(s);\n"
 "  }\n"
 "\n"
-"  const VALID_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);\n"
+"  function imageUrl(input) {\n"
+"    if (typeof input === 'string') return input;\n"
+"    if (typeof input !== 'object' || input === null || Array.isArray(input)) {\n"
+"      throw new TypeErrorCtor(IMAGE_HELPER_EXPECTS);\n"
+"    }\n"
+"    if (input.image_url !== undefined) {\n"
+"      if (typeof input.image_url !== 'string') throw new TypeErrorCtor(IMAGE_HELPER_EXPECTS);\n"
+"      return input.image_url;\n"
+"    }\n"
+"    if (typeof input.type !== 'string') throw new TypeErrorCtor(IMAGE_HELPER_EXPECTS);\n"
+"    if (input.type !== 'image') {\n"
+"      throw new TypeErrorCtor('image only accepts image blocks, got \"' + input.type + '\"');\n"
+"    }\n"
+"    if (typeof input.data !== 'string' || input.data === '') {\n"
+"      throw new TypeErrorCtor('image expected image block data');\n"
+"    }\n"
+"    if (input.data.toLowerCase().startsWith('data:')) return input.data;\n"
+"    return 'data:;base64,' + input.data;\n"
+"  }\n"
+"\n"
 "  function image(input) {\n"
 "    if (finished) return;\n"
-"    let data = '';\n"
-"    let mimeType = '';\n"
-"    if (typeof input === 'string') {\n"
-"      const m = /^data:([^;,]+);base64,([\\s\\S]+)$/.exec(input);\n"
-"      if (!m) throw new TypeErrorCtor('image() expects a base64 data URL or { type: \"image\", data, mimeType } block');\n"
-"      mimeType = m[1].toLowerCase();\n"
-"      data = m[2];\n"
-"    } else if (input && typeof input === 'object' && input.type === 'image' && typeof input.data === 'string' && typeof input.mimeType === 'string') {\n"
-"      mimeType = input.mimeType.toLowerCase();\n"
-"      data = input.data;\n"
-"    } else {\n"
-"      throw new TypeErrorCtor('image() expects a base64 data URL or { type: \"image\", data, mimeType } block');\n"
+"    const url = imageUrl(input);\n"
+"    if (url === '') throw new TypeErrorCtor(IMAGE_HELPER_EXPECTS);\n"
+"    const colon = url.indexOf(':');\n"
+"    const scheme = colon === -1 ? '' : url.slice(0, colon).toLowerCase();\n"
+"    if (scheme === 'http' || scheme === 'https') {\n"
+"      throw new TypeErrorCtor('remote image URLs are not supported in tool outputs. Pass a base64 data URI instead');\n"
 "    }\n"
-"    if (!VALID_IMAGE_MIMES.has(mimeType)) {\n"
-"      throw new TypeErrorCtor('Unsupported image MIME type: ' + mimeType);\n"
+"    const comma = url.indexOf(',');\n"
+"    const header = comma === -1 ? [] : url.slice(colon + 1, comma).split(';');\n"
+"    if (scheme !== 'data' || comma === -1 || header.slice(1).every(function (part) { return part.toLowerCase() !== 'base64'; })) {\n"
+"      throw new TypeErrorCtor('invalid image output. Pass a base64 data URI instead');\n"
 "    }\n"
-"    bridge.image(data, mimeType);\n"
+"    const data = url.slice(comma + 1).replace(/\\s+/g, '');\n"
+"    if (data.length === 0 || data.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) {\n"
+"      throw new TypeErrorCtor('invalid image output. The image data is not valid base64 (truncated or corrupted?)');\n"
+"    }\n"
+"    const head = data.slice(0, 16);\n"
+"    const sig = IMAGE_SIGNATURES.find(function (entry) { return entry[1].test(head); });\n"
+"    if (!sig) {\n"
+"      throw new TypeErrorCtor('invalid image output. The image data is not a PNG, JPEG, GIF, or WebP image');\n"
+"    }\n"
+"    bridge.image(data, sig[0]);\n"
 "  }\n"
 "\n"
 "  function load(key) {\n"
@@ -621,28 +657,47 @@ static const char *PRELUDE_JS =
 "\n"
 "  function store(key, value) {\n"
 "    if (typeof key !== 'string') throw new TypeErrorCtor('store(key, value) expects a string');\n"
+"    const previous = storeState.has(key) ? key.length + storeState.get(key).length : 0;\n"
 "    if (value === undefined) {\n"
 "      storeState.delete(key);\n"
+"      storedChars -= previous;\n"
 "      storeSet.delete(key);\n"
 "      storeDel.add(key);\n"
 "      return;\n"
 "    }\n"
-"    const serialized = stringify(value);\n"
+"    let serialized;\n"
+"    try {\n"
+"      serialized = stringify(value);\n"
+"    } catch (e) {\n"
+"      throw new TypeErrorCtor('store(' + stringify(key) + ') value is not JSON-serializable: ' + formatValue(e));\n"
+"    }\n"
 "    if (serialized === undefined) {\n"
-"      storeState.delete(key);\n"
-"      storeSet.delete(key);\n"
-"      storeDel.add(key);\n"
-"      return;\n"
+"      throw new TypeErrorCtor('store(' + stringify(key) + ') value is not JSON-serializable');\n"
+"    }\n"
+"    if (serialized.length > MAX_STORE_VALUE_CHARS) {\n"
+"      throw new RangeErrorCtor('store(' + stringify(key) + ') value has ' + serialized.length + ' characters of JSON, more than the limit of ' + MAX_STORE_VALUE_CHARS + '. ' + STORE_HINT);\n"
+"    }\n"
+"    const nextTotal = storedChars - previous + key.length + serialized.length;\n"
+"    if (nextTotal > MAX_STORE_TOTAL_CHARS) {\n"
+"      throw new RangeErrorCtor('store is full: stored values would exceed ' + MAX_STORE_TOTAL_CHARS + ' characters of JSON. Delete keys with store(key, undefined). ' + STORE_HINT);\n"
 "    }\n"
 "    storeState.set(key, serialized);\n"
+"    storedChars = nextTotal;\n"
 "    storeSet.set(key, serialized);\n"
 "    storeDel.delete(key);\n"
+"  }\n"
+"\n"
+"  function serializeStoreWrites() {\n"
+"    if (storeSet.size === 0 && storeDel.size === 0) return '';\n"
+"    const setObj = Object.create(null);\n"
+"    for (const [k, v] of storeSet.entries()) { setObj[k] = parse(v); }\n"
+"    return stringify({ set: setObj, delete: Array.from(storeDel) });\n"
 "  }\n"
 "\n"
 "  function exit() {\n"
 "    if (finished) return;\n"
 "    finished = true;\n"
-"    bridge.done(true, 'null', false, '', '', false);\n"
+"    bridge.done(true, 'null', false, '', serializeStoreWrites(), false);\n"
 "    throw new ErrorCtor('__codemode_exit__');\n"
 "  }\n"
 "\n"
@@ -893,13 +948,7 @@ static const char *PRELUDE_JS =
 "      reportError(e);\n"
 "      return;\n"
 "    }\n"
-"    let writesJson = '';\n"
-"    if (storeSet.size > 0 || storeDel.size > 0) {\n"
-"      const setObj = Object.create(null);\n"
-"      for (const [k, v] of storeSet.entries()) { setObj[k] = parse(v); }\n"
-"      writesJson = stringify({ set: setObj, delete: Array.from(storeDel) });\n"
-"    }\n"
-"    bridge.done(true, json, false, '', writesJson, hasReturn);\n"
+"    bridge.done(true, json, false, '', serializeStoreWrites(), hasReturn);\n"
 "  }\n"
 "\n"
 "  return {\n"
@@ -907,13 +956,17 @@ static const char *PRELUDE_JS =
 "      storeState.clear();\n"
 "      storeSet.clear();\n"
 "      storeDel.clear();\n"
+"      storedChars = 0;\n"
 "      if (typeof storeJson === 'string' && storeJson !== '') {\n"
 "        try {\n"
 "          const obj = parse(storeJson);\n"
 "          if (obj && typeof obj === 'object' && !Array.isArray(obj)) {\n"
 "            for (const k of Object.keys(obj)) {\n"
 "              const s = stringify(obj[k]);\n"
-"              if (s !== undefined) storeState.set(k, s);\n"
+"              if (s !== undefined) {\n"
+"                storeState.set(k, s);\n"
+"                storedChars += k.length + s.length;\n"
+"              }\n"
 "            }\n"
 "          }\n"
 "        } catch {}\n"
@@ -1147,7 +1200,11 @@ uint64_t bp_qjs_create(uint64_t max_mem_bytes, uint64_t max_stack_bytes, uint64_
     s->prng_state = seed ^ 0x9E3779B9u;
     s->start_time_ms = start_time_ms;
     s->virtual_time_ms = start_time_ms;
-    s->timeout_ns = (timeout_ms == 0 ? (uint64_t)BP_QJS_DEFAULT_TIMEOUT : timeout_ms) * 1000000ULL;
+    if (timeout_ms >= UINT64_MAX / 1000000ULL) {
+        s->timeout_ns = 0;
+    } else {
+        s->timeout_ns = (timeout_ms == 0 ? (uint64_t)BP_QJS_DEFAULT_TIMEOUT : timeout_ms) * 1000000ULL;
+    }
 
     JSRuntimeOptions opts;
     memset(&opts, 0, sizeof(opts));
@@ -1387,6 +1444,10 @@ int32_t bp_qjs_settle_ex(uint64_t h, uint64_t call_id, uint32_t ok, uint32_t mod
                          int64_t virtual_time_ms) {
     BpQjsSession *s = lookup_session(h);
     if (!s) return BP_QJS_STATUS_ERR_HANDLE;
+    if (s->cancelled) {
+        if (s->error_buf.len == 0) bp_buf_set_cstr(&s->error_buf, "Script aborted");
+        return BP_QJS_STATUS_EXCEPTION;
+    }
 
     if (s->deterministic && virtual_time_ms > s->virtual_time_ms) {
         s->virtual_time_ms = virtual_time_ms;
