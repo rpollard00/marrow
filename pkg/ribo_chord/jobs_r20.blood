@@ -1,0 +1,673 @@
+/// Round 20 job runtime additions modeling upstream:
+/// - `jobs/definition.ts`: declaration checks (restricted name, version, closed JSON args,
+///   singleton state, concurrency, accepts shape, persist rules, fingerprints).
+/// - `jobs/run.ts`: per-phase running entries and outcome waiter lifecycle.
+/// - `jobs/running.ts`: the `running` JSON watchable list (copy per change, ops re-pathed
+///   under entry state, one frame per batch, derives marked only when watched).
+namespace marrow.ribo_chord
+
+pub struct JobAcceptSpec {
+    pub version: i64,
+    pub has_args: bool,
+    pub has_result: bool,
+    pub unknown_key: str,
+}
+
+pub fn JobAcceptSpec.new(version: i64, has_args: bool, has_result: bool) -> JobAcceptSpec {
+    JobAcceptSpec { version, has_args, has_result, unknown_key: "" }
+}
+
+pub struct JobDeclSpec {
+    pub name: str,
+    pub version: i64,
+    pub args_schema: std.json.Value,
+    pub result_schema: std.json.Value,
+    pub state_kind: str, // "none" | "singleton" | "singleton_persisted" | "keyed"
+    pub state_name: str,
+    pub state_fingerprint: str,
+    pub concurrency: Option<i64>,
+    pub unknown_key: str,
+    pub accepts: Vec<JobAcceptSpec>,
+    pub persist_present: bool,
+    pub persist_resume: str, // "" when missing/invalid
+    pub persist_unknown_key: str,
+}
+
+pub fn JobDeclSpec.new(
+    name: str,
+    version: i64,
+    args_schema: std.json.Value,
+    result_schema: std.json.Value
+) -> JobDeclSpec {
+    JobDeclSpec {
+        name: name.clone(),
+        version,
+        args_schema: clone_json(args_schema),
+        result_schema: clone_json(result_schema),
+        state_kind: "none",
+        state_name: "",
+        state_fingerprint: "",
+        concurrency: .None,
+        unknown_key: "",
+        accepts: [],
+        persist_present: false,
+        persist_resume: "",
+        persist_unknown_key: "",
+    }
+}
+
+pub struct JobDefinitionModel {
+    pub name: str,
+    pub version: u64,
+    pub args_schema: std.json.Value,
+    pub result_schema: std.json.Value,
+    pub state_kind: str,
+    pub state_name: str,
+    pub state_fingerprint: str,
+    pub concurrency: Option<u64>,
+    pub accept_versions: Vec<u64>,
+    pub persist_resume: Option<str>,
+    pub fingerprint: str,
+}
+
+fn jr_valid_job_name_char(c: u8) -> bool {
+    (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8)
+        || c == 64u8 || c == 47u8 || c == 46u8 || c == 95u8 || c == 45u8
+}
+
+fn jr_schema_has_bytes(schema: std.json.Value) -> bool {
+    match schema {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "type" {
+                    if values[i] is .Str { value: t } && t == "bytes" { return true }
+                }
+                if jr_schema_has_bytes(values[i]) { return true }
+            }
+            false
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                if jr_schema_has_bytes(items[i]) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Upstream `defineJob`: validates declaration policy and returns the normalized definition + fingerprint.
+pub fn define_job_declaration(spec: JobDeclSpec) -> Result<JobDefinitionModel, str> {
+    let name = spec.name
+    if name.is_empty() {
+        return .Err("A job name \"$name\": expected lowercase [a-z0-9@/._-]")
+    }
+    for i in 0..name.len() {
+        if !jr_valid_job_name_char(name.byte(i)) {
+            return .Err("A job name \"$name\": expected lowercase [a-z0-9@/._-]")
+        }
+    }
+    if !spec.unknown_key.is_empty() {
+        return .Err("$name: unknown key \"${spec.unknown_key}\"")
+    }
+    if spec.version < 1i64 {
+        return .Err("$name.version: expected a positive integer")
+    }
+    let version = spec.version.to_u64()
+    let args_normal = match try normalize_schema(spec.args_schema, "${name}.args", true) {
+        .Ok(v) => v
+        .Err(e) => return .Err("$name.args: $e")
+    }
+    if jr_schema_has_bytes(args_normal) {
+        return .Err("${name}.args: job arguments are JSON (running carries them); no bytes()")
+    }
+    let result_normal = match try normalize_schema(spec.result_schema, "${name}.result", false) {
+        .Ok(v) => v
+        .Err(e) => return .Err("$name.result: $e")
+    }
+    if spec.state_kind == "keyed" {
+        return .Err("${name}.state: expected a singleton document definition")
+    }
+    let concurrency: Option<u64> = .None
+    match spec.concurrency {
+        .Some(c) => {
+            if c < 1i64 {
+                return .Err("${name}.concurrency: expected a positive integer")
+            }
+            concurrency = .Some(c.to_u64())
+        }
+        .None => {}
+    }
+    // accepts: only older versions, each with args and result functions and no extra keys.
+    let accept_versions: Vec<u64> = []
+    for i in 0..spec.accepts.len() {
+        let a = spec.accepts[i]
+        if a.version < 1i64 || a.version.to_u64() >= version {
+            return .Err("${name}.accepts[${a.version}]: not an older version")
+        }
+        if !a.unknown_key.is_empty() {
+            return .Err("${name}.accepts[${a.version}]: unknown key \"${a.unknown_key}\"")
+        }
+        if !a.has_args {
+            return .Err("${name}.accepts[${a.version}].args: expected a function")
+        }
+        if !a.has_result {
+            return .Err("${name}.accepts[${a.version}].result: expected a function")
+        }
+        accept_versions.push(a.version.to_u64())
+    }
+    let persist_resume: Option<str> = .None
+    if spec.persist_present {
+        if !spec.persist_unknown_key.is_empty() {
+            return .Err("${name}.persist: unknown key \"${spec.persist_unknown_key}\"")
+        }
+        if spec.persist_resume != "rerun" && spec.persist_resume != "abandon" {
+            return .Err("${name}.persist.resume: expected \"rerun\" or \"abandon\"")
+        }
+        if spec.state_kind == "singleton" {
+            return .Err("${name}.state: a persisted job's state is a persisted document (persist: true)")
+        }
+        if jr_schema_has_bytes(result_normal) {
+            return .Err("${name}.result: a persisted job's result is JSON (it is stored); no bytes()")
+        }
+        persist_resume = .Some(spec.persist_resume.clone())
+    }
+    let args_fp = match try schema_fingerprint(args_normal, "${name}.args") {
+        .Ok(f) => f
+        .Err(e) => return .Err("$e")
+    }
+    let result_fp = match try schema_fingerprint(result_normal, "${name}.result") {
+        .Ok(f) => f
+        .Err(e) => return .Err("$e")
+    }
+    let state_fp = if spec.state_kind == "none" { "null" } else { spec.state_fingerprint.clone() }
+    let fp = contract_hash64("{\"args\":\"${args_fp}\",\"result\":\"${result_fp}\",\"state\":\"${state_fp}\"}")
+    .Ok(JobDefinitionModel {
+        name: name.clone(),
+        version,
+        args_schema: clone_json(args_normal),
+        result_schema: clone_json(result_normal),
+        state_kind: spec.state_kind.clone(),
+        state_name: spec.state_name.clone(),
+        state_fingerprint: state_fp,
+        concurrency,
+        accept_versions,
+        persist_resume,
+        fingerprint: fp,
+    })
+}
+
+// ============================================================================
+// jobs/run.ts: entries per phase and outcome waiters
+// ============================================================================
+
+pub struct JobRunModel {
+    pub id: str,
+    pub version: u64,
+    pub fingerprint: str,
+    pub key: Option<str>,
+    pub args: std.json.Value,
+    pub phase: str, // "running" | "finishing" | "blocked" | "pending" | "stopped"
+    pub blocked: Option<str>,
+}
+
+pub fn JobRunModel.new(
+    id: str,
+    version: u64,
+    fingerprint: str,
+    key: Option<str>,
+    args: std.json.Value,
+    phase: str
+) -> JobRunModel {
+    let k: Option<str> = match key {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+    JobRunModel {
+        id: id.clone(),
+        version,
+        fingerprint: fingerprint.clone(),
+        key: k,
+        args: clone_json(args),
+        phase: phase.clone(),
+        blocked: .None,
+    }
+}
+
+/// Upstream `JobRun.entryFor`: running/finishing carry args + state, blocked carries only id/version/reason;
+/// pending/stopped show as running.
+pub fn JobRunModel.entry_for(
+    r: JobRunModel,
+    state: Option<std.json.Value>,
+    args: std.json.Value
+) -> std.json.Value {
+    let ks: Vec<str> = []
+    let vs: Vec<std.json.Value> = []
+    ks.push("id")
+    vs.push(.Str { value: r.id.clone() })
+    ks.push("version")
+    vs.push(std.json.Value.from_u64(r.version))
+    if r.phase == "blocked" {
+        ks.push("phase")
+        vs.push(.Str { value: "blocked" })
+        ks.push("reason")
+        let reason = match r.blocked {
+            .Some(b) => b.clone()
+            .None => "finish_failed"
+        }
+        vs.push(.Str { value: reason })
+        return .Object { keys: move ks.items, values: move vs.items }
+    }
+    match r.key {
+        .Some(k) => {
+            ks.push("key")
+            vs.push(.Str { value: k.clone() })
+        }
+        .None => {}
+    }
+    let shown_phase = if r.phase == "pending" || r.phase == "stopped" { "running" } else { r.phase.clone() }
+    ks.push("args")
+    vs.push(clone_json(args))
+    match state {
+        .Some(st) => {
+            ks.push("state")
+            vs.push(clone_json(st))
+        }
+        .None => {}
+    }
+    ks.push("phase")
+    vs.push(.Str { value: shown_phase })
+    .Object { keys: move ks.items, values: move vs.items }
+}
+
+pub struct JobOutcomeModel {
+    pub kind: str,
+    pub result: Option<std.json.Value>,
+    pub state: Option<std.json.Value>,
+    pub error_code: Option<str>,
+    pub error_message: Option<str>,
+}
+
+pub fn JobOutcomeModel.clone_outcome(o: JobOutcomeModel) -> JobOutcomeModel {
+    JobOutcomeModel {
+        kind: o.kind.clone(),
+        result: match o.result { .Some(v) => .Some(clone_json(v)), .None => .None },
+        state: match o.state { .Some(v) => .Some(clone_json(v)), .None => .None },
+        error_code: match o.error_code { .Some(s) => .Some(s.clone()), .None => .None },
+        error_message: match o.error_message { .Some(s) => .Some(s.clone()), .None => .None },
+    }
+}
+
+pub struct OutcomeWaiter {
+    pub waiter_id: u64,
+    pub state: str, // "pending" | "resolved" | "rejected" | "cancelled"
+    pub reason: str,
+}
+
+pub struct JobRunWaitHandle {
+    pub run: JobRunModel,
+    pub settled: Option<JobOutcomeModel>,
+    pub settle_error_code: Option<str>,
+    pub settle_error_message: Option<str>,
+    pub waiters: Vec<OutcomeWaiter>,
+    pub next_waiter_id: u64,
+}
+
+pub fn JobRunWaitHandle.new(move run: JobRunModel) -> JobRunWaitHandle {
+    JobRunWaitHandle {
+        run,
+        settled: .None,
+        settle_error_code: .None,
+        settle_error_message: .None,
+        waiters: [],
+        next_waiter_id: 1u64,
+    }
+}
+
+pub fn JobRunWaitHandle.outcome_wait(
+    mut h: JobRunWaitHandle,
+    context_aborted: bool,
+    abort_reason: str
+) -> (u64, str) {
+    let id = h.next_waiter_id
+    h.next_waiter_id += 1u64
+    if context_aborted {
+        h.waiters.push(OutcomeWaiter { waiter_id: id, state: "cancelled", reason: abort_reason.clone() })
+        return (id, "cancelled")
+    }
+    if h.settled is .Some(_) {
+        h.waiters.push(OutcomeWaiter { waiter_id: id, state: "resolved", reason: "" })
+        return (id, "resolved")
+    }
+    if h.settle_error_code is .Some(_) {
+        h.waiters.push(OutcomeWaiter { waiter_id: id, state: "rejected", reason: "" })
+        return (id, "rejected")
+    }
+    h.waiters.push(OutcomeWaiter { waiter_id: id, state: "pending", reason: "" })
+    (id, "pending")
+}
+
+fn jr_find_waiter(h: JobRunWaitHandle, waiter_id: u64) -> Option<u64> {
+    for i in 0..h.waiters.len() {
+        if h.waiters[i].waiter_id == waiter_id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn JobRunWaitHandle.cancel_wait(mut h: JobRunWaitHandle, waiter_id: u64, reason: str) -> () {
+    match jr_find_waiter(h, waiter_id) {
+        .Some(i) => {
+            if h.waiters[i].state == "pending" {
+                h.waiters[i].state = "cancelled"
+                h.waiters[i].reason = reason.clone()
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn JobRunWaitHandle.resolve(mut h: JobRunWaitHandle, outcome: JobOutcomeModel) -> () {
+    h.settled = .Some(JobOutcomeModel.clone_outcome(outcome))
+    for i in 0..h.waiters.len() {
+        if h.waiters[i].state == "pending" {
+            h.waiters[i].state = "resolved"
+        }
+    }
+}
+
+pub fn JobRunWaitHandle.reject(mut h: JobRunWaitHandle, code: str, message: str) -> () {
+    h.settle_error_code = .Some(code.clone())
+    h.settle_error_message = .Some(message.clone())
+    for i in 0..h.waiters.len() {
+        if h.waiters[i].state == "pending" {
+            h.waiters[i].state = "rejected"
+        }
+    }
+}
+
+pub fn JobRunWaitHandle.waiter_state(h: JobRunWaitHandle, waiter_id: u64) -> str {
+    match jr_find_waiter(h, waiter_id) {
+        .Some(i) => h.waiters[i].state.clone()
+        .None => "missing"
+    }
+}
+
+pub fn JobRunWaitHandle.waiter_reason(h: JobRunWaitHandle, waiter_id: u64) -> str {
+    match jr_find_waiter(h, waiter_id) {
+        .Some(i) => h.waiters[i].reason.clone()
+        .None => ""
+    }
+}
+
+pub fn JobRunWaitHandle.settled_kind(h: JobRunWaitHandle) -> str {
+    match h.settled {
+        .Some(o) => o.kind.clone()
+        .None => ""
+    }
+}
+
+// ============================================================================
+// jobs/running.ts: Running JSON watchable list
+// ============================================================================
+
+pub struct RunningListFrame {
+    pub value: std.json.Value,
+    pub ops: Vec<DeltaOp>,
+}
+
+fn rl_prefix_state_path(path: [PathSeg], entry_idx: u64) -> Vec<PathSeg> {
+    let out: Vec<PathSeg> = []
+    out.push(.Index { idx: entry_idx })
+    out.push(.Key { name: "state" })
+    for i in 0..path.len() { out.push(PathSeg.clone_seg(path[i])) }
+    out
+}
+
+fn rl_repath_state_op(op: DeltaOp, entry_idx: u64) -> DeltaOp {
+    match op {
+        .Replace { value } => .Set {
+            path: rl_prefix_state_path([], entry_idx),
+            value: clone_json(value),
+        }
+        .Set { path, value } => .Set {
+            path: rl_prefix_state_path(path.view_of(), entry_idx),
+            value: clone_json(value),
+        }
+        .Delete { path } => .Delete { path: rl_prefix_state_path(path.view_of(), entry_idx) },
+        .Append { path, suffix } => .Append {
+            path: rl_prefix_state_path(path.view_of(), entry_idx),
+            suffix: suffix.clone(),
+        },
+        .Truncate { path, count } => .Truncate {
+            path: rl_prefix_state_path(path.view_of(), entry_idx),
+            count,
+        },
+        .Splice { path, index, remove, items } => {
+            let cloned: Vec<std.json.Value> = Vec.with_capacity(items.len())
+            for i in 0..items.len() { cloned.push(clone_json(items[i])) }
+            .Splice {
+                path: rl_prefix_state_path(path.view_of(), entry_idx),
+                index,
+                remove,
+                items: move cloned,
+            }
+        }
+        .Permute { path, permutation } => {
+            let perm: Vec<u64> = Vec.with_capacity(permutation.len())
+            for i in 0..permutation.len() { perm.push(permutation[i]) }
+            .Permute {
+                path: rl_prefix_state_path(path.view_of(), entry_idx),
+                permutation: move perm,
+            }
+        }
+    }
+}
+
+fn rl_json_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    a.encode() == b.encode()
+}
+
+pub struct JobRunningList {
+    pub label: str,
+    pub entries: Option<Vec<std.json.Value>>,
+    pub ended: bool,
+    pub watched: bool,
+    pub watch_closed_state: str,
+    pub frames: Vec<RunningListFrame>,
+    pub pending_ops: Vec<DeltaOp>,
+    pub listed: bool,
+    pub ops_walked: u64,
+    pub derive_attached: bool,
+    pub derive_value: u64,
+}
+
+pub fn JobRunningList.new(label: str) -> JobRunningList {
+    let empty: Vec<std.json.Value> = []
+    JobRunningList {
+        label: label.clone(),
+        entries: .Some(empty),
+        ended: false,
+        watched: false,
+        watch_closed_state: "none",
+        frames: [],
+        pending_ops: [],
+        listed: false,
+        ops_walked: 0u64,
+        derive_attached: false,
+        derive_value: 0u64,
+    }
+}
+
+fn rl_mark(mut l: JobRunningList) -> bool {
+    if l.ended { return false }
+    if l.derive_attached {
+        l.derive_value = match l.entries {
+            .Some(es) => es.len()
+            .None => 0u64
+        }
+    }
+    if !l.watched {
+        return false
+    }
+    if !l.listed {
+        l.listed = true
+    }
+    true
+}
+
+fn rl_find_entry(l: JobRunningList, entry: std.json.Value) -> Option<u64> {
+    match l.entries {
+        .Some(es) => {
+            for i in 0..es.len() {
+                if rl_json_eq(es[i], entry) { return .Some(i) }
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+pub fn JobRunningList.watch(mut l: JobRunningList) -> () {
+    l.watched = true
+    l.watch_closed_state = "open"
+    l.frames = []
+    l.pending_ops = []
+    l.listed = false
+}
+
+pub fn JobRunningList.attach_derive(mut l: JobRunningList) -> () {
+    l.derive_attached = true
+    l.derive_value = match l.entries {
+        .Some(es) => es.len()
+        .None => 0u64
+    }
+}
+
+pub fn JobRunningList.add(mut l: JobRunningList, entry: std.json.Value) -> () {
+    if l.ended { return }
+    let next: Vec<std.json.Value> = match l.entries {
+        .Some(es) => {
+            let out: Vec<std.json.Value> = Vec.with_capacity(es.len() + 1u64)
+            for i in 0..es.len() { out.push(clone_json(es[i])) }
+            out.push(clone_json(entry))
+            out
+        }
+        .None => []
+    }
+    let idx = next.len() - 1u64
+    l.entries = .Some(next)
+    if rl_mark(mut l) {
+        l.pending_ops.push(.Splice {
+            path: [],
+            index: idx,
+            remove: 0u64,
+            items: [clone_json(entry)],
+        })
+    }
+}
+
+pub fn JobRunningList.replace(mut l: JobRunningList, before: std.json.Value, after: std.json.Value) -> () {
+    let .Some(idx) = rl_find_entry(l, before) else { return }
+    let .Some(es) = l.entries else { return }
+    let next: Vec<std.json.Value> = Vec.with_capacity(es.len())
+    for i in 0..es.len() {
+        if i == idx { next.push(clone_json(after)) } else { next.push(clone_json(es[i])) }
+    }
+    l.entries = .Some(next)
+    if rl_mark(mut l) {
+        l.pending_ops.push(.Set { path: [.Index { idx }], value: clone_json(after) })
+    }
+}
+
+pub fn JobRunningList.state_changed(
+    mut l: JobRunningList,
+    before: std.json.Value,
+    after: std.json.Value,
+    ops: Vec<DeltaOp>
+) -> () {
+    let .Some(idx) = rl_find_entry(l, before) else { return }
+    let .Some(es) = l.entries else { return }
+    let next: Vec<std.json.Value> = Vec.with_capacity(es.len())
+    for i in 0..es.len() {
+        if i == idx { next.push(clone_json(after)) } else { next.push(clone_json(es[i])) }
+    }
+    l.entries = .Some(next)
+    if rl_mark(mut l) {
+        for i in 0..ops.len() {
+            l.ops_walked += 1u64
+            l.pending_ops.push(rl_repath_state_op(DeltaOp.clone_op(ops[i]), idx))
+        }
+    }
+}
+
+pub fn JobRunningList.remove(mut l: JobRunningList, entry: std.json.Value) -> () {
+    let .Some(idx) = rl_find_entry(l, entry) else { return }
+    let .Some(es) = l.entries else { return }
+    let next: Vec<std.json.Value> = Vec.with_capacity(es.len() - 1u64)
+    for i in 0..es.len() {
+        if i != idx { next.push(clone_json(es[i])) }
+    }
+    l.entries = .Some(next)
+    if rl_mark(mut l) {
+        l.pending_ops.push(.Splice { path: [], index: idx, remove: 1u64, items: [] })
+    }
+}
+
+/// Batch commit: while watched and changed, delivers one frame with the batch's ops.
+pub fn JobRunningList.commit_batch(mut l: JobRunningList) -> () {
+    if l.ended {
+        l.pending_ops = []
+        l.listed = false
+        return
+    }
+    if l.watched && l.listed {
+        let empty_items: Vec<std.json.Value> = []
+        let val = match l.entries {
+            .Some(es) => {
+                let items: Vec<std.json.Value> = Vec.with_capacity(es.len())
+                for i in 0..es.len() { items.push(clone_json(es[i])) }
+                std.json.Value.List { items: move items.items }
+            }
+            .None => std.json.Value.List { items: move empty_items.items }
+        }
+        let copied_ops: Vec<DeltaOp> = Vec.with_capacity(l.pending_ops.len())
+        for i in 0..l.pending_ops.len() { copied_ops.push(DeltaOp.clone_op(l.pending_ops[i])) }
+        l.frames.push(RunningListFrame { value: val, ops: copied_ops })
+    }
+    l.pending_ops = []
+    l.listed = false
+}
+
+pub fn JobRunningList.value(l: JobRunningList) -> Result<std.json.Value, str> {
+    if l.ended {
+        return .Err("${l.label}: ended")
+    }
+    match l.entries {
+        .Some(es) => {
+            let items: Vec<std.json.Value> = Vec.with_capacity(es.len())
+            for i in 0..es.len() { items.push(clone_json(es[i])) }
+            .Ok(.List { items: move items.items })
+        }
+        .None => .Err("${l.label}: ended")
+    }
+}
+
+pub fn JobRunningList.end(mut l: JobRunningList) -> () {
+    l.entries = .None
+    l.pending_ops = []
+    l.ended = true
+    l.watched = false
+    l.watch_closed_state = "ended"
+}
+
+pub fn JobRunningList.frames(l: JobRunningList) -> Vec<RunningListFrame> {
+    let out: Vec<RunningListFrame> = Vec.with_capacity(l.frames.len())
+    for i in 0..l.frames.len() {
+        let ops: Vec<DeltaOp> = Vec.with_capacity(l.frames[i].ops.len())
+        for j in 0..l.frames[i].ops.len() {
+            ops.push(DeltaOp.clone_op(l.frames[i].ops[j]))
+        }
+        out.push(RunningListFrame { value: clone_json(l.frames[i].value), ops })
+    }
+    out
+}
