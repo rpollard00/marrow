@@ -1,0 +1,260 @@
+/// Wave 45C (Round 4) upstream parity tests for `pkg/cyto_store` covering
+/// `packages/durable/test/store-storage.test.ts` (`#23882`, `#23883`).
+///
+/// Honest `GAP-OPEN` (2 cases):
+/// - `#23884` (`store-storage.test.ts:712`): requires cross-package
+///   `pkg/cyto_runtime` (`Harness`, `observeConversation`, `observeTaskGraph`)
+///   and `pkg/ribo_chord` (`defineFacet`, `self.follow`, `self.derive`, diamond
+///   glitch-free batching). Neither package is a dependency of `pkg/cyto_store`.
+/// - `#23885` (`store-storage.test.ts:763`): requires cross-package
+///   `pkg/cyto_runtime` (`Harness`, `LiveDoc`, `group_commit.blood`'s deferred
+///   `withinMs: 10_000` queue, `observeDoc`) and `pkg/ribo_chord` (`defineFacet`,
+///   `self.follow`, `self.derive` watcher stream). Neither package is a
+///   dependency of `pkg/cyto_store`.
+namespace marrow.cyto_store
+
+priv fn r4_conv(id: u64) -> marrow.cyto_core.ConversationRecord {
+    marrow.cyto_core.ConversationRecord {
+        id: marrow.cyto_core.ConversationId.new(id)
+        owner_conversation_id: .None
+        owner_task_id: .None
+        run_epoch: marrow.cyto_core.RunEpoch.new(1u64)
+        active_submission: .None
+        budget: marrow.cyto_core.TurnBudget.default()
+        usage: marrow.cyto_core.TurnUsage.zero()
+        meta_json: "{}"
+    }
+}
+
+priv fn r4_doc(
+    id: u64,
+    kind: str,
+    scope: marrow.cyto_core.DocumentScope,
+    key: str,
+    ver: u32,
+    value_json: str
+) -> marrow.cyto_core.DocumentRecord {
+    marrow.cyto_core.DocumentRecord {
+        id: marrow.cyto_core.DocumentId.new(id)
+        kind: kind.clone()
+        family: false
+        key: key.clone()
+        scope
+        version: ver
+        created_at: marrow.cyto_core.CommitSeq.new(1u64)
+        retired_at: .None
+        value_json: value_json.clone()
+    }
+}
+
+priv fn r4_entry(id: u64, conv_id: u64, kind: str, payload: str) -> BatchWriteOp {
+    .Entry {
+        id: marrow.cyto_core.RecordId.new(id)
+        conversation_id: marrow.cyto_core.ConversationId.new(conv_id)
+        head: .None
+        kind: kind.clone()
+        payload_json: payload.clone()
+    }
+}
+
+test "parity(durable): [store-storage.test.ts] [#23882] publishes each commit of a Session inside the attached host's batch, and plainly without a host" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w45s82-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let path = std.path.join(tmp.path(), "s82.db")
+
+        let .Ok(store) = try SqliteDurableStore.open(path, "", 1000) else { assert false; return }
+        let .Ok(fence) = try store.acquire_lease("harness", 1000, 60_000) else {
+            SqliteDurableStore.close(move store); assert false; return
+        }
+
+        // Without an attached host, publishing runs plainly (no host batch running).
+        let plain: Vec<bool> = []
+        assert !store.has_batch_host()
+        store.publishing() {
+            plain.push(!store.has_batch_host() && !store.batch_running())
+        }
+        assert plain == [true]
+
+        // Attach the host and share both gate and host across real concurrent WAL handles.
+        let .Ok(()) = try store.claim_owner("harness") else {
+            SqliteDurableStore.close(move store); assert false; return
+        }
+        let .Ok(()) = try store.attach_batch_host() else {
+            SqliteDurableStore.close(move store); assert false; return
+        }
+        assert store.has_batch_host()
+        assert !store.batch_running()
+
+        let running: std.sync.Shared<std.sync.Mutex<Vec<bool>>> = std.sync.Shared.new_mutex([])
+        let run_root = running.share()
+        let run_a = running.share()
+        let run_b = running.share()
+        defer std.sync.Shared.release_mutex(move running)
+        defer std.sync.Shared.release_mutex(move run_root)
+
+        let .Ok(root_res) = try store.commit_batches_with_receipts(
+            [[.Conversation { conv: r4_conv(1u64) }]],
+            fence, "harness", 1001, 60_000, false, "harness"
+        ) { _, _ =>
+            let is_run = store.batch_running()
+            std.sync.Shared.with_mutex(run_root) { mut log => log.push(is_run) }
+        } else {
+            std.sync.Shared.release_mutex(move run_a)
+            std.sync.Shared.release_mutex(move run_b)
+            SqliteDurableStore.close(move store)
+            assert false
+            return
+        }
+        assert root_res is .Stored { stored: 1u64, .. }
+
+        let gate_root = store.close_gate_handle()
+        let gate_a = gate_root.share()
+        let gate_b = gate_root.share()
+        defer std.sync.Shared.release_mutex(move gate_root)
+
+        let host_root = store.batch_host_handle()
+        let host_a = host_root.share()
+        let host_b = host_root.share()
+        defer std.sync.Shared.release_mutex(move host_root)
+
+        let done_ch: std.sync.Channel<u8> = std.sync.Channel.new(8u64)
+        let sink_a = done_ch.sink()
+        let sink_b = done_ch.sink()
+        defer std.sync.Channel.release(move done_ch)
+        defer std.sync.Sink.release(move sink_a)
+        defer std.sync.Sink.release(move sink_b)
+
+        // Concurrent Promise.all commits over real fork tasks sharing one SQLite WAL DB and host.
+        scope {
+            let ta = fork {
+                match try SqliteDurableStore.open_with_host(path, "", 1002, gate_a, host_a) {
+                    .Ok(sa) => {
+                        let res = try sa.commit_batches_with_receipts(
+                            [[r4_entry(10u64, 1u64, "a", "{}")]],
+                            fence, "harness", 1002, 60_000, false, "harness"
+                        ) { _, _ =>
+                            let is_run = sa.batch_running()
+                            std.sync.Shared.with_mutex(run_a) { mut log => log.push(is_run) }
+                        }
+                        SqliteDurableStore.close(move sa)
+                        let _ = sink_a.send(if res is .Ok(.Stored { stored: 1u64, .. }) { 1u8 } else { 0u8 })
+                    }
+                    .Err(_) => {
+                        let _ = sink_a.send(0u8)
+                    }
+                }
+            }
+            let tb = fork {
+                match try SqliteDurableStore.open_with_host(path, "", 1003, gate_b, host_b) {
+                    .Ok(sb) => {
+                        let res = try sb.commit_batches_with_receipts(
+                            [[r4_entry(11u64, 1u64, "b", "{}")]],
+                            fence, "harness", 1003, 60_000, false, "harness"
+                        ) { _, _ =>
+                            let is_run = sb.batch_running()
+                            std.sync.Shared.with_mutex(run_b) { mut log => log.push(is_run) }
+                        }
+                        SqliteDurableStore.close(move sb)
+                        let _ = sink_b.send(if res is .Ok(.Stored { stored: 1u64, .. }) { 2u8 } else { 0u8 })
+                    }
+                    .Err(_) => {
+                        let _ = sink_b.send(0u8)
+                    }
+                }
+            }
+            let .Ok(c1) = try done_ch.recv() else { assert false; return }
+            let .Ok(c2) = try done_ch.recv() else { assert false; return }
+            assert (c1 == 1u8 && c2 == 2u8) || (c1 == 2u8 && c2 == 1u8)
+            let _ = std.tasks.Task.join(move ta)
+            let _ = std.tasks.Task.join(move tb)
+        }
+        std.sync.Shared.release_mutex(move gate_a)
+        std.sync.Shared.release_mutex(move gate_b)
+        std.sync.Shared.release_mutex(move host_a)
+        std.sync.Shared.release_mutex(move host_b)
+        std.sync.Shared.release_mutex(move run_a)
+        std.sync.Shared.release_mutex(move run_b)
+
+        let observed = std.sync.Shared.with_mutex(running) { mut log => log.clone() }
+        assert observed == [true, true, true]
+        assert !store.batch_running()
+
+        let (batches_run, published) = std.sync.Shared.with_mutex(host_root) { mut b =>
+            (b.batches_run, b.published_commits)
+        }
+        assert batches_run >= 1u64
+        assert published == 3u64
+
+        let .Ok(ea) = try store.get_entry(marrow.cyto_core.RecordId.new(10u64)) else {
+            SqliteDurableStore.close(move store); assert false; return
+        }
+        let .Ok(eb) = try store.get_entry(marrow.cyto_core.RecordId.new(11u64)) else {
+            SqliteDurableStore.close(move store); assert false; return
+        }
+        assert ea is .Some(ra) && ra.kind == "a"
+        assert eb is .Some(rb) && rb.kind == "b"
+        SqliteDurableStore.close(move store)
+    }
+}
+
+test "parity(durable): [store-storage.test.ts] [#23883] counts four statements for an entry append and for a delta, with a host attached" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w45s83-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+
+        let .Ok(store) = try SqliteDurableStore.open(std.path.join(tmp.path(), "s83.db"), "", 1000) else { assert false; return }
+        defer SqliteDurableStore.close(move store)
+        let .Ok(()) = try store.attach_batch_host() else { assert false; return }
+        let .Ok(fence) = try store.acquire_lease("harness", 1000, 60_000) else { assert false; return }
+        let .Ok(_) = try store.commit_batches(
+            [[.Conversation { conv: r4_conv(1u64) }]],
+            fence, "harness", 1001, 60_000
+        ) else { assert false; return }
+
+        // Measure real executed sqlite3_stmt count for a single entry append with host attached.
+        let before = store.host_statements()
+        store.enable_stmt_trace()
+        let .Ok(entry_res) = try store.commit_batches(
+            [[r4_entry(10u64, 1u64, "m", "{}")]],
+            fence, "harness", 1002, 60_000
+        ) else { assert false; return }
+        let entry_trace = store.take_stmt_trace()
+        let appended = store.host_statements() - before
+        assert entry_res is .Stored { stored: 1u64, .. }
+        assert entry_trace.len() == 4u64
+        assert appended == 4u64
+
+        // Create a document, then measure real executed sqlite3_stmt count for a single delta change.
+        let doc_id = marrow.cyto_core.DocumentId.new(20u64)
+        let .Ok(_) = try store.commit_batches(
+            [[.DocumentCreate {
+                doc: r4_doc(20u64, "s", .Session, "", 1u32, "{\"n\":0}")
+                is_delta: false, content_json: "{\"n\":0}", history_latest: false
+            }]],
+            fence, "harness", 1003, 60_000
+        ) else { assert false; return }
+
+        let changed = store.host_statements()
+        store.enable_stmt_trace()
+        let .Ok(delta_res) = try store.commit_batches(
+            [[.DocumentChange {
+                id: doc_id, is_delta: true, version: 1u32,
+                content_json: "[[\"s\",[\"n\"],1]]", history_latest: false
+            }]],
+            fence, "harness", 1004, 60_000
+        ) else { assert false; return }
+        let delta_trace = store.take_stmt_trace()
+        let delta_stmts = store.host_statements() - changed
+        assert delta_res is .Stored { stored: 1u64, .. }
+        assert delta_trace.len() == 4u64
+        assert delta_stmts == 4u64
+        assert [appended, delta_stmts] == [4u64, 4u64]
+
+        // Verify both persisted records exist with expected values in SQLite.
+        let .Ok(saved_entry) = try store.get_entry(marrow.cyto_core.RecordId.new(10u64)) else { assert false; return }
+        assert saved_entry is .Some(e) && e.kind == "m"
+        let .Ok(.Some(mat)) = try store.materialize_document(doc_id, .None) else { assert false; return }
+        assert encode_json_val(mat.value) == "{\"n\":1}"
+    }
+}

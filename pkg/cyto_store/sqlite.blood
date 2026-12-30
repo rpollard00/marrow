@@ -119,10 +119,82 @@ priv linear struct SqliteInner {
     stopped_reason: str
 }
 
+/// Shared host batch publication state and metadata cache attached to a
+/// `SqliteDurableStore`, matching upstream `store.batch` and `chord.store.statements`.
+@derive(Copy, Eq)
+pub struct PublishBatchState {
+    pub attached: bool
+    pub running: bool
+    pub depth: u64
+    pub batches_run: u64
+    pub published_commits: u64
+    pub statements: u64
+    pub meta_valid: bool
+    pub cached_next_id: i64
+    pub cached_next_seq: i64
+}
+
+/// Creates a new detached `PublishBatchState` handle for host batch coordination.
+pub fn new_publish_batch_host() -> std.sync.Shared<std.sync.Mutex<PublishBatchState>> {
+    std.sync.Shared.new_mutex(PublishBatchState {
+        attached: false
+        running: false
+        depth: 0u64
+        batches_run: 0u64
+        published_commits: 0u64
+        statements: 0u64
+        meta_valid: false
+        cached_next_id: 2
+        cached_next_seq: 0
+    })
+}
+
+priv fn invalidate_batch_host_meta(host_handle: std.sync.Shared<std.sync.Mutex<PublishBatchState>>) -> () {
+    std.sync.Shared.with_mutex(host_handle) { mut b =>
+        b.meta_valid = false
+    }
+}
+
+/// Runs `publish` inside `host_handle`'s batch when attached (`running == true`
+/// throughout `publish`, nesting supported), or plainly when detached.
+pub fn publishing_on_host(
+    host_handle: std.sync.Shared<std.sync.Mutex<PublishBatchState>>,
+    publish: () -> ()
+) -> () {
+    let entered = std.sync.Shared.with_mutex(host_handle) { mut b =>
+        if b.attached {
+            b.depth += 1u64
+            if b.depth == 1u64 {
+                b.running = true
+                b.batches_run += 1u64
+            }
+            true
+        } else {
+            false
+        }
+    }
+    if !entered {
+        publish()
+        return
+    }
+    defer {
+        std.sync.Shared.with_mutex(host_handle) { mut b =>
+            if b.depth > 0u64 {
+                b.depth -= 1u64
+            }
+            if b.depth == 0u64 {
+                b.running = false
+            }
+        }
+    }
+    publish()
+}
+
 /// SQLite WAL durable store with monotonic fencing and prefixable 13-table schema.
 pub linear struct SqliteDurableStore {
     priv inner: std.sync.Mutex<SqliteInner>
     priv close_gate: std.sync.Shared<std.sync.Mutex<CloseGateState>>
+    priv batch_host: std.sync.Shared<std.sync.Mutex<PublishBatchState>>
 }
 
 priv fn exec_sql(db: marrow.cyto_sqlite.Db, sql: str) -> () needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
@@ -427,6 +499,7 @@ pub fn SqliteDurableStore.open(path: str, prefix: str, now_ms: i64) -> SqliteDur
     SqliteDurableStore {
         inner: std.sync.Mutex.new(move inner)
         close_gate: move gate
+        batch_host: new_publish_batch_host()
     }
 }
 
@@ -467,11 +540,36 @@ pub fn SqliteDurableStore.open_with_gate(
     SqliteDurableStore {
         inner: std.sync.Mutex.new(move inner)
         close_gate: gate.share()
+        batch_host: new_publish_batch_host()
     }
 }
 
+/// Opens a `SqliteDurableStore` sharing both a `CloseGateState` and an attached
+/// `PublishBatchState` host across concurrent handles.
+pub fn SqliteDurableStore.open_with_host(
+    path: str,
+    prefix: str,
+    now_ms: i64,
+    gate: std.sync.Shared<std.sync.Mutex<CloseGateState>>,
+    host: std.sync.Shared<std.sync.Mutex<PublishBatchState>>
+) -> SqliteDurableStore
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { StoreError }
+{
+    let store = SqliteDurableStore.open_with_gate(path, prefix, now_ms, gate)?
+    let SqliteDurableStore { inner, close_gate, batch_host: unused_host } = move store
+    std.sync.Shared.release_mutex(move unused_host)
+    let out = SqliteDurableStore {
+        inner: move inner
+        close_gate: move close_gate
+        batch_host: host.share()
+    }
+    out
+}
+
 pub fn SqliteDurableStore.close(move store: SqliteDurableStore) -> () needs { marrow.cyto_sqlite.SqlSys } {
-    let SqliteDurableStore { inner, close_gate } = move store
+    let SqliteDurableStore { inner, close_gate, batch_host } = move store
+    std.sync.Shared.release_mutex(move batch_host)
     std.sync.Shared.release_mutex(move close_gate)
     let st = std.sync.Mutex.into_inner(move inner)
     let SqliteInner { db, schema: _, memo_key: _, stmt_cache, trace: _, tx_count: _, stopped: _, stopped_reason: _ } = move st
@@ -482,6 +580,56 @@ pub fn SqliteDurableStore.close(move store: SqliteDurableStore) -> () needs { ma
 /// Returns a cloned shared handle to the close gate for concurrent close coordination.
 pub fn SqliteDurableStore.close_gate_handle(store: SqliteDurableStore) -> std.sync.Shared<std.sync.Mutex<CloseGateState>> {
     store.close_gate.share()
+}
+
+/// Returns a cloned shared handle to this store's `PublishBatchState` host.
+pub fn SqliteDurableStore.batch_host_handle(store: SqliteDurableStore) -> std.sync.Shared<std.sync.Mutex<PublishBatchState>> {
+    store.batch_host.share()
+}
+
+/// Attaches the store's `PublishBatchState` host and seeds cached metadata from `durable_metadata`.
+pub fn SqliteDurableStore.attach_batch_host(store: SqliteDurableStore) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { StoreError }
+{
+    let (next_id, next_seq) = std.sync.Mutex.with(store.inner) { mut st =>
+        assert_not_stopped(st.stopped, st.stopped_reason)?
+        let db = st.db
+        let s = st.schema.clone()
+        let sel = prep_sql(db, "SELECT next_id, next_seq FROM ${s.durable_metadata} WHERE singleton = 1;")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move sel)
+        if step_stmt(sel)? == .Row {
+            (sel.col_i64(0), sel.col_i64(1))
+        } else {
+            fail .Corruption { msg: "Durable SQLite metadata is missing" }
+        }
+    }
+    std.sync.Shared.with_mutex(store.batch_host) { mut b =>
+        b.attached = true
+        b.meta_valid = true
+        b.cached_next_id = next_id
+        b.cached_next_seq = next_seq
+    }
+}
+
+/// Returns whether a commit publication batch is currently running on the attached host.
+pub fn SqliteDurableStore.batch_running(store: SqliteDurableStore) -> bool {
+    std.sync.Shared.with_mutex(store.batch_host) { mut b => b.attached && b.running }
+}
+
+/// Returns whether a `PublishBatchState` host is currently attached to this store.
+pub fn SqliteDurableStore.has_batch_host(store: SqliteDurableStore) -> bool {
+    std.sync.Shared.with_mutex(store.batch_host) { mut b => b.attached }
+}
+
+/// Returns the total real SQLite statements executed by commits recorded on this store's host.
+pub fn SqliteDurableStore.host_statements(store: SqliteDurableStore) -> u64 {
+    std.sync.Shared.with_mutex(store.batch_host) { mut b => b.statements }
+}
+
+/// Runs `publish` inside the attached host's batch, or plainly without a host.
+pub fn SqliteDurableStore.publishing(store: SqliteDurableStore, publish: () -> ()) -> () {
+    publishing_on_host(store.batch_host, publish)
 }
 
 priv fn park_gate_ms(ms_ns: u64) -> () {
@@ -836,7 +984,7 @@ pub fn SqliteDurableStore.commit_batches_ex(
 ) -> MultiBatchResult needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
     begin_admitted_write(store.close_gate)?
     defer end_admitted_write(store.close_gate)
-    std.sync.Mutex.with(store.inner) { mut st =>
+    let res = std.sync.Mutex.with(store.inner) { mut st =>
         assert_not_stopped(st.stopped, st.stopped_reason)?
         let db = st.db
         let s = st.schema.clone()
@@ -848,6 +996,7 @@ pub fn SqliteDurableStore.commit_batches_ex(
             mut st.tx_count,
             mut st.stopped,
             mut st.stopped_reason,
+            store.batch_host,
             batches,
             fence,
             owner_id,
@@ -857,6 +1006,18 @@ pub fn SqliteDurableStore.commit_batches_ex(
             outbox_owner
         ) { () }?
     }
+    let stored: u64 = match res.clone() {
+        .Stored { stored: n, .. } => n
+        .Refused { stored: n, .. } => n
+    }
+    if stored > 0u64 {
+        publishing_on_host(store.batch_host) {
+            std.sync.Shared.with_mutex(store.batch_host) { mut b =>
+                b.published_commits += stored
+            }
+        }
+    }
+    res
 }
 
 /// Runs a multi-batch checked commit synchronized against a shared `TxBarrierState`
@@ -874,7 +1035,7 @@ pub fn SqliteDurableStore.commit_batches_barrier(
 ) -> MultiBatchResult needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
     begin_admitted_write_barrier(store.close_gate, barrier)?
     defer end_admitted_write(store.close_gate)
-    std.sync.Mutex.with(store.inner) { mut st =>
+    let res = std.sync.Mutex.with(store.inner) { mut st =>
         assert_not_stopped(st.stopped, st.stopped_reason)?
         let db = st.db
         let s = st.schema.clone()
@@ -886,6 +1047,7 @@ pub fn SqliteDurableStore.commit_batches_barrier(
             mut st.tx_count,
             mut st.stopped,
             mut st.stopped_reason,
+            store.batch_host,
             batches,
             fence,
             owner_id,
@@ -895,10 +1057,22 @@ pub fn SqliteDurableStore.commit_batches_barrier(
             outbox_owner
         ) { wait_on_tx_barrier(barrier) }?
     }
+    let stored: u64 = match res.clone() {
+        .Stored { stored: n, .. } => n
+        .Refused { stored: n, .. } => n
+    }
+    if stored > 0u64 {
+        publishing_on_host(store.batch_host) {
+            std.sync.Shared.with_mutex(store.batch_host) { mut b =>
+                b.published_commits += stored
+            }
+        }
+    }
+    res
 }
 
 /// Runs a multi-batch checked commit and invokes `on_receipt(batch_index, seq)` strictly
-/// after `COMMIT;` succeeds, in batch order.
+/// after `COMMIT;` succeeds, in batch order, inside the attached host's batch.
 pub fn SqliteDurableStore.commit_batches_with_receipts(
     store: SqliteDurableStore,
     batches: Vec<Vec<BatchWriteOp>>,
@@ -910,15 +1084,43 @@ pub fn SqliteDurableStore.commit_batches_with_receipts(
     outbox_owner: str,
     on_receipt: (u64, marrow.cyto_core.CommitSeq) -> ()
 ) -> MultiBatchResult needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
-    let res = store.commit_batches_ex(
-        batches, fence, owner_id, now_ms, ttl_ms, emit_outbox, outbox_owner
-    )?
+    begin_admitted_write(store.close_gate)?
+    defer end_admitted_write(store.close_gate)
+    let res = std.sync.Mutex.with(store.inner) { mut st =>
+        assert_not_stopped(st.stopped, st.stopped_reason)?
+        let db = st.db
+        let s = st.schema.clone()
+        sql_commit_batches_inner(
+            db,
+            s,
+            mut st.stmt_cache,
+            mut st.trace,
+            mut st.tx_count,
+            mut st.stopped,
+            mut st.stopped_reason,
+            store.batch_host,
+            batches,
+            fence,
+            owner_id,
+            now_ms,
+            ttl_ms,
+            emit_outbox,
+            outbox_owner
+        ) { () }?
+    }
     let seqs: Vec<marrow.cyto_core.CommitSeq> = match res.clone() {
         .Stored { seqs: s, .. } => s
         .Refused { seqs: s, .. } => s
     }
-    for i in 0u64..seqs.len() {
-        on_receipt(i, seqs[i])
+    if !seqs.is_empty() {
+        publishing_on_host(store.batch_host) {
+            std.sync.Shared.with_mutex(store.batch_host) { mut b =>
+                b.published_commits += seqs.len()
+            }
+            for i in 0u64..seqs.len() {
+                on_receipt(i, seqs[i])
+            }
+        }
     }
     res
 }
@@ -1933,7 +2135,10 @@ pub fn SqliteDurableStore.allocate_id(store: SqliteDurableStore, record_type: st
     needs { marrow.cyto_sqlite.SqlSys }
     fails { StoreError }
 {
-    sql_allocate_id(store.inner, record_type)?
+    invalidate_batch_host_meta(store.batch_host)
+    let id = sql_allocate_id(store.inner, record_type)?
+    invalidate_batch_host_meta(store.batch_host)
+    id
 }
 
 pub fn SqliteDurableStore.snapshot(store: SqliteDurableStore) -> marrow.cyto_core.SnapshotView
@@ -1947,7 +2152,10 @@ pub fn SqliteDurableStore.commit_batch(
     store: SqliteDurableStore,
     req: BatchCommitRequest
 ) -> BatchCommitResult needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
-    sql_commit_batch(store.inner, req)?
+    invalidate_batch_host_meta(store.batch_host)
+    let res = sql_commit_batch(store.inner, req)?
+    invalidate_batch_host_meta(store.batch_host)
+    res
 }
 
 pub fn SqliteDurableStore.due_wakes(store: SqliteDurableStore, now_ms: i64, limit: u64) -> Vec<marrow.cyto_core.WakeEntry>
@@ -2016,7 +2224,8 @@ priv fn open_sqlite_mutex(path: str, prefix: str, now_ms: i64) -> std.sync.Mutex
     fails { StoreError }
 {
     let store = SqliteDurableStore.open(path, prefix, now_ms)?
-    let SqliteDurableStore { inner, close_gate } = move store
+    let SqliteDurableStore { inner, close_gate, batch_host } = move store
+    std.sync.Shared.release_mutex(move batch_host)
     std.sync.Shared.release_mutex(move close_gate)
     inner
 }
