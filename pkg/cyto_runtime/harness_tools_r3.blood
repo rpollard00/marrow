@@ -878,6 +878,7 @@ pub fn durable_read_text(
         return .Err("Offset $offset is beyond end of file ($total_lines lines total)")
     }
     let start_idx = offset - 1u64
+    let no_limit = limit_opt is .None
     let end_idx = match limit_opt {
         .Some(lim) => {
             let e = start_idx + lim
@@ -890,6 +891,9 @@ pub fn durable_read_text(
         sliced.push(lines[i].clone())
     }
     let slice_text = std.text.join(sliced, "\n")
+    if no_limit && end_idx == total_lines && content.ends_with("\n") && !slice_text.is_empty() {
+        slice_text.push("\n")
+    }
     let trunc = truncate_tool_output(
         slice_text,
         ToolOutputLimits { max_lines, max_bytes, retain: .Head }
@@ -899,7 +903,8 @@ pub fn durable_read_text(
     } else if trunc.truncated {
         let last_shown = offset + trunc.output_lines - 1u64
         let next_off = last_shown + 1u64
-        .Some("Showing lines $offset-$last_shown of $total_lines. Use offset=$next_off to continue.")
+        let limit_text = if trunc.truncated_by_lines { "" } else { " (${max_bytes}B limit)" }
+        .Some("Showing lines $offset-$last_shown of $total_lines$limit_text. Use offset=$next_off to continue.")
     } else if end_idx < total_lines {
         let remaining = total_lines - end_idx
         let next_off = end_idx + 1u64
@@ -1012,7 +1017,23 @@ pub struct EditToolOutput {
     pub updated_content: str
     pub summary: str
     pub diff: str
+    pub patch: str
     pub replaced_blocks: u64
+}
+
+/// Generates a unified patch naming `path`, with one hunk replacing all lines.
+pub fn generate_unified_patch(path: str, original: str, updated: str) -> str {
+    let old_lines = count_lines_no_trailing_nl(original)
+    let new_lines = count_lines_no_trailing_nl(updated)
+    let out = "--- a/${path}\n+++ b/${path}\n"
+    out.push("@@ -1,${old_lines.len()} +1,${new_lines.len()} @@\n")
+    for i in 0..old_lines.len() {
+        out.push("-${old_lines[i]}\n")
+    }
+    for i in 0..new_lines.len() {
+        out.push("+${new_lines[i]}\n")
+    }
+    out
 }
 
 /// Applies disjoint edits matched against the ORIGINAL text (`tools.test.ts`):
@@ -1067,10 +1088,12 @@ pub fn durable_apply_edits(path: str, original: str, edits: Vec<TextEditOp>) -> 
     }
     out.push("${original[cursor..original.len()]}")
     let n = spans.len()
+    let patch = generate_unified_patch(path, original, out.clone())
     .Ok(EditToolOutput {
         updated_content: out
         summary: "Successfully replaced $n block(s) in $path."
         diff
+        patch
         replaced_blocks: n
     })
 }
@@ -1468,4 +1491,1111 @@ pub fn DurableHarness.settle_after_run_once_isolated(
     let _ = harness.session.coord.commit_one(plan, now_ms)?
     let (inv, errs) = dispatch_run_end_hooks_isolated(conv_id, selected_extensions, hooks)
     RunEndDispatchReport { fired: true, invoked_extensions: inv, errors: errs, record: .Some(record) }
+}
+
+
+// ---------------------------------------------------------------------------
+// 4. Wave 16G coding tools, output windows, progress, and execution API
+// ---------------------------------------------------------------------------
+
+pub fn format_limit(max_bytes: u64) -> str {
+    if max_bytes >= 1024u64 * 1024u64 && max_bytes % (1024u64 * 1024u64) == 0u64 {
+        return "${max_bytes / (1024u64 * 1024u64)}MB"
+    }
+    if max_bytes >= 1024u64 && max_bytes % 1024u64 == 0u64 {
+        return "${max_bytes / 1024u64}KB"
+    }
+    "${max_bytes}B"
+}
+
+pub fn read_tool_description(max_lines: u64, max_bytes: u64) -> str {
+    "Read the contents of a file. Supports text files and images (jpg, png, gif, webp). Images are sent as attachments. For text files, output is truncated to ${max_lines} lines or ${format_limit(max_bytes)} (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete."
+}
+
+pub fn bash_tool_description(max_lines: u64, max_bytes: u64) -> str {
+    "Execute a bash command in the current working directory. Returns combined stdout and stderr. The output you see is truncated to last ${max_lines} lines or ${format_limit(max_bytes)} (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds."
+}
+
+pub fn edit_tool_description() -> str {
+    "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file."
+}
+
+pub fn coding_tool_output_limits(
+    max_lines_opt: Option<u64>,
+    max_bytes_opt: Option<u64>
+) -> (ToolOutputLimits, ToolOutputLimits) {
+    let ml = max_lines_opt ?? DEFAULT_READ_MAX_LINES
+    let mb = max_bytes_opt ?? DEFAULT_READ_MAX_BYTES
+    (
+        ToolOutputLimits { max_lines: ml, max_bytes: mb, retain: .Head },
+        ToolOutputLimits { max_lines: ml, max_bytes: mb, retain: .Tail }
+    )
+}
+
+pub fn format_tool_path_subject(path: str) -> str {
+    "{\"path\":${std.json.encode(path)}}"
+}
+
+@derive(Eq, Show)
+pub struct ToolReadFileResult {
+    pub path: str
+    pub text: str
+    pub is_image: bool
+    pub image_data_base64: Option<str>
+    pub image_mime: Option<str>
+    pub diagnostics: Vec<ToolDiagnostic>
+    pub details_json: Option<str>
+    pub output_limits: ToolOutputLimits
+}
+
+/// Real `read` tool execution with path fallback, snapshot reads, image-by-content,
+/// and text offsets/limits.
+pub fn durable_read_file_tool(
+    env: NodeExecutionEnv,
+    path: str,
+    offset: Option<u64>,
+    limit: Option<u64>,
+    max_lines: u64,
+    max_bytes: u64,
+    ctx: EnvContext
+) -> Result<ToolReadFileResult, FileError>
+    needs { std.sys.Env, std.sys.Fs }
+{
+    let resolved = match resolve_read_tool_path(env, path, ctx) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let reader = match env.open_binary_reader(resolved.absolute_path.clone(), ctx) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let snap = match read_snapshot_bytes(reader, ctx) {
+        .Ok(s) => s
+        .Err(e) => { BinaryFileReader.dispose(move reader); return .Err(e) }
+    }
+    BinaryFileReader.dispose(move reader)
+    let limits = ToolOutputLimits { max_lines, max_bytes, retain: .Head }
+    if env_ctx_image_mime(snap.bytes.view_of()) is .Some(mime) {
+        let data = base64_encode(snap.bytes.view_of())
+        let msg = "Read image file ${resolved.spelling} [${mime}]."
+        return .Ok(ToolReadFileResult {
+            path: resolved.spelling
+            text: ""
+            is_image: true
+            image_data_base64: .Some(data)
+            image_mime: .Some(mime)
+            diagnostics: [ToolDiagnostic { severity: "info", code: "image", message: msg }]
+            details_json: .None
+            output_limits: limits
+        })
+    }
+    let dec = StreamDecoder.new()
+    let t1 = dec.push(snap.bytes.view_of())
+    let t2 = dec.finish()
+    let content = "${t1}${t2}"
+    match durable_read_text(resolved.spelling.clone(), content, offset, limit, max_lines, max_bytes) {
+        .Err(msg) => .Err(FileError { code: .Invalid, path: resolved.absolute_path, message: msg })
+        .Ok(r) => {
+            let diags: Vec<ToolDiagnostic> = []
+            if r.diagnostic is .Some(d) {
+                diags.push(ToolDiagnostic {
+                    severity: if r.truncated { "warn" } else { "info" }
+                    code: if r.truncated { "truncated" } else { "truncated" }
+                    message: d
+                })
+            }
+            let details: Option<str> = if r.truncated {
+                .Some("{\"truncation\":{\"truncated\":true,\"totalLines\":${r.total_lines},\"outputLines\":${r.output_lines},\"outputBytes\":${r.output_bytes},\"firstLineExceedsLimit\":${r.first_line_exceeds_limit}}}")
+            } else {
+                .None
+            }
+            .Ok(ToolReadFileResult {
+                path: resolved.spelling
+                text: r.text
+                is_image: false
+                image_data_base64: .None
+                image_mime: .None
+                diagnostics: diags
+                details_json: details
+                output_limits: limits
+            })
+        }
+    }
+}
+
+pub fn env_ctx_image_mime(bytes: [u8]) -> Option<str> {
+    detect_supported_image_mime_type(bytes)
+}
+
+/// Real `edit` tool execution: resolves existing spelling, checks file kind, reads,
+/// applies edits, writes, and names the found spelling in summary and patch.
+pub fn durable_edit_file_tool(
+    env: NodeExecutionEnv,
+    path: str,
+    edits: Vec<TextEditOp>,
+    ctx: EnvContext
+) -> Result<EditToolOutput, FileError>
+    needs { std.sys.Env, std.sys.Fs }
+{
+    let resolved = match resolve_read_tool_path(env, path, ctx) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let abs = resolved.absolute_path.clone()
+    let spelling = resolved.spelling.clone()
+    let info = match env.file_info(abs.clone(), ctx) {
+        .Ok(i) => i
+        .Err(e) => return .Err(e)
+    }
+    if !(info.kind == .File || info.kind == .Symlink) {
+        return .Err(FileError {
+            code: .IsDirectory
+            path: abs
+            message: "Could not edit file: ${spelling}. Path is not a file."
+        })
+    }
+    let original = match env.read_text_file(abs.clone(), ctx) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let output = match durable_apply_edits(spelling.clone(), original.clone(), edits.clone()) {
+        .Ok(o) => o
+        .Err(msg) => return .Err(FileError { code: .Invalid, path: abs, message: msg })
+    }
+    match env.write_file(abs.clone(), output.updated_content.clone(), ctx) {
+        .Ok(()) => .Ok(output)
+        .Err(e) => .Err(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tool content bounds / progress / invocation lifetime
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub enum ToolContentPart {
+    Text { text: str }
+    Image { data: str, mime_type: str }
+}
+
+@derive(Eq, Show)
+pub struct BoundedToolOutput {
+    pub parts: Vec<ToolContentPart>,
+    pub truncated: bool,
+    pub dropped_lines: u64,
+    pub dropped_bytes: u64,
+    pub retain: OutputRetain,
+}
+
+/// Bounds explicit text content parts to the tail/head limits while keeping non-text parts.
+pub fn bound_tool_result_parts(
+    parts: Vec<ToolContentPart>,
+    limits: ToolOutputLimits
+) -> BoundedToolOutput {
+    let joined = ""
+    for i in 0..parts.len() {
+        if parts[i] is .Text { text } {
+            joined.push(text)
+        }
+    }
+    let trunc = truncate_tool_output(joined.clone(), limits)
+    if !trunc.truncated {
+        return BoundedToolOutput {
+            parts: parts.clone()
+            truncated: false
+            dropped_lines: 0u64
+            dropped_bytes: 0u64
+            retain: limits.retain
+        }
+    }
+    // Keep images and the kept text suffix (tail) or prefix (head), preserving part order.
+    let out: Vec<ToolContentPart> = []
+    if limits.retain == .Tail {
+        let keep_len = trunc.text.len()
+        let total_len = joined.len()
+        let cut_start = if total_len >= keep_len { total_len - keep_len } else { 0u64 }
+        let pos: u64 = 0u64
+        for i in 0..parts.len() {
+            match parts[i].clone() {
+                .Image { data, mime_type } => out.push(ToolContentPart.Image { data, mime_type })
+                .Text { text } => {
+                    let start = pos
+                    let end = pos + text.len()
+                    if end > cut_start {
+                        let local_start = if cut_start > start { cut_start - start } else { 0u64 }
+                        let kept = if local_start < text.len() { text[local_start..text.len()].clone() } else { "" }
+                        if !kept.is_empty() {
+                            out.push(ToolContentPart.Text { text: kept })
+                        }
+                    }
+                    pos = end
+                }
+            }
+        }
+    } else {
+        let keep_end = trunc.text.len()
+        let pos: u64 = 0u64
+        for i in 0..parts.len() {
+            match parts[i].clone() {
+                .Image { data, mime_type } => out.push(ToolContentPart.Image { data, mime_type })
+                .Text { text } => {
+                    let start = pos
+                    let end = pos + text.len()
+                    if start < keep_end {
+                        let local_end = if keep_end >= end { text.len() } else { keep_end - start }
+                        let kept = if local_end > 0u64 { text[0u64..local_end].clone() } else { "" }
+                        if !kept.is_empty() {
+                            out.push(ToolContentPart.Text { text: kept })
+                        }
+                    }
+                    pos = end
+                }
+            }
+        }
+    }
+    BoundedToolOutput {
+        parts: out
+        truncated: true
+        dropped_lines: trunc.dropped_lines
+        dropped_bytes: trunc.dropped_bytes
+        retain: limits.retain
+    }
+}
+
+/// Sanitizes running output (drops C0 controls except newline/tab and CR) while explicit
+/// result content is returned unchanged.
+pub fn sanitize_running_output(text: str) -> str {
+    let raw = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == 13u8 { continue }
+        if b < 32u8 && b != 10u8 && b != 9u8 { continue }
+        out.push_byte(b)
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+}
+
+/// Removes names added by `addTools` from a stored `{ remove }` filter list.
+pub fn merge_added_tools_into_remove_filter(remove: Vec<str>, add_tools: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..remove.len() {
+        let found = for j in 0..add_tools.len() {
+            if add_tools[j] == remove[i] { break true }
+        } else { false }
+        if !found { out.push(remove[i].clone()) }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct ToolDetailsProgress {
+    pub pending_json: Option<str>,
+    pub pending_waiters: u32,
+    pub commits: Vec<str>,
+    pub settled: u32,
+    pub terminal_committed: bool,
+    pub aborted: bool,
+    pub rejected_waiters: u32,
+    pub last_details_json: Option<str>,
+}
+
+pub fn ToolDetailsProgress.new() -> ToolDetailsProgress {
+    ToolDetailsProgress {
+        pending_json: .None
+        pending_waiters: 0u32
+        commits: []
+        settled: 0u32
+        terminal_committed: false
+        aborted: false
+        rejected_waiters: 0u32
+        last_details_json: .None
+    }
+}
+
+pub fn ToolDetailsProgress.queue_details(mut p: ToolDetailsProgress, details_json: str) -> () {
+    if p.aborted { return }
+    p.pending_json = .Some(details_json.clone())
+    p.pending_waiters += 1u32
+}
+
+pub fn ToolDetailsProgress.flush_progress(mut p: ToolDetailsProgress, details_json: str) -> bool {
+    p.pending_json = .Some(details_json.clone())
+    let n = p.pending_waiters
+    p.commits.push(details_json.clone())
+    p.last_details_json = .Some(details_json.clone())
+    p.settled += n
+    p.pending_waiters = 0u32
+    p.pending_json = .None
+    n > 0u32
+}
+
+pub fn ToolDetailsProgress.finish_terminal(mut p: ToolDetailsProgress) -> () {
+    if p.pending_json.clone() is .Some(j) {
+        let jc = j.clone()
+        p.commits.push(jc.clone())
+        p.last_details_json = .Some(jc)
+        p.settled += p.pending_waiters
+        p.pending_waiters = 0u32
+        p.pending_json = .None
+    }
+    p.terminal_committed = true
+}
+
+pub fn ToolDetailsProgress.abort_waiting(mut p: ToolDetailsProgress) -> () {
+    p.aborted = true
+    p.rejected_waiters += p.pending_waiters
+    p.pending_waiters = 0u32
+    p.pending_json = .None
+}
+
+@derive(Eq, Show)
+pub struct ToolInvocationState {
+    pub ended: bool,
+    pub aborted: bool,
+    pub after_tool: bool,
+    pub active_waits: u32,
+    pub rejected_waits: u32,
+    pub watched_docs: u32,
+    pub watches_stopped: bool,
+    pub pending_details: ToolDetailsProgress,
+}
+
+pub fn ToolInvocationState.new() -> ToolInvocationState {
+    ToolInvocationState {
+        ended: false
+        aborted: false
+        after_tool: false
+        active_waits: 0u32
+        rejected_waits: 0u32
+        watched_docs: 0u32
+        watches_stopped: false
+        pending_details: ToolDetailsProgress.new()
+    }
+}
+
+pub fn ToolInvocationState.request_wait(mut s: ToolInvocationState) -> Result<(), str> {
+    if s.ended { return .Err("invocation has ended") }
+    s.active_waits += 1u32
+    .Ok(())
+}
+
+pub fn ToolInvocationState.watch_doc(mut s: ToolInvocationState) -> Result<(), str> {
+    if s.ended { return .Err("invocation has ended") }
+    s.watched_docs += 1u32
+    .Ok(())
+}
+
+pub fn ToolInvocationState.begin_after_tool(mut s: ToolInvocationState) -> () {
+    s.after_tool = true
+}
+
+pub fn ToolInvocationState.abort_call(mut s: ToolInvocationState) -> () {
+    s.aborted = true
+    if s.after_tool {
+        s.pending_details.abort_waiting()
+    }
+}
+
+pub fn ToolInvocationState.end_invocation(mut s: ToolInvocationState) -> () {
+    s.ended = true
+    s.rejected_waits += s.active_waits
+    s.active_waits = 0u32
+    s.watches_stopped = true
+    s.pending_details.abort_waiting()
+}
+
+pub fn ToolInvocationState.commit(mut s: ToolInvocationState) -> Result<(), str> {
+    if s.ended { return .Err("invocation has ended") }
+    .Ok(())
+}
+
+@derive(Eq, Show)
+pub struct ToolModelView {
+    pub harness_id: str
+    pub providers: Vec<str>,
+}
+
+pub fn tool_model_view(harness_id: str, providers: Vec<str>) -> ToolModelView {
+    ToolModelView { harness_id: harness_id.clone(), providers: providers.clone() }
+}
+
+@derive(Eq, Show)
+pub struct GenerationHookState {
+    pub request_messages: Vec<str>,
+    pub stored_entries: Vec<str>,
+    pub responses: Vec<str>,
+    pub yielded_continuations: Vec<str>,
+    pub input_status: str,
+    pub pending_answer_entry: Option<str>,
+    pub deferred_pending: bool,
+    pub polled_responses: Vec<str>,
+}
+
+pub fn GenerationHookState.new(input: str) -> GenerationHookState {
+    GenerationHookState {
+        request_messages: [input.clone()]
+        stored_entries: ["user:${input}".clone()]
+        responses: []
+        yielded_continuations: []
+        input_status: "placed"
+        pending_answer_entry: .None
+        deferred_pending: false
+        polled_responses: []
+    }
+}
+
+pub fn GenerationHookState.request_with_injection(
+    mut st: GenerationHookState,
+    injected: Vec<str>
+) -> Vec<str> {
+    let out = st.request_messages.clone()
+    for i in 0..injected.len() { out.push(injected[i].clone()) }
+    out
+}
+
+pub fn GenerationHookState.observe_response(mut st: GenerationHookState, text: str) -> () {
+    st.responses.push(text.clone())
+    st.stored_entries.push("assistant:${text}")
+    st.request_messages = ["assistant:${text}".clone()]
+}
+
+pub fn GenerationHookState.on_yield_continue(mut st: GenerationHookState, text: str) -> () {
+    st.yielded_continuations.push(text.clone())
+    st.stored_entries.push("user:${text}")
+    st.request_messages.push("user:${text}")
+}
+
+pub fn GenerationHookState.finish_answer(mut st: GenerationHookState, answer_entry: str) -> () {
+    st.input_status = "done"
+    st.pending_answer_entry = .Some(answer_entry.clone())
+}
+
+pub fn GenerationHookState.queue_deferred(mut st: GenerationHookState) -> () {
+    st.deferred_pending = true
+}
+
+pub fn GenerationHookState.poll_deferred(mut st: GenerationHookState, response: str) -> () {
+    if st.deferred_pending {
+        st.deferred_pending = false
+        st.polled_responses.push(response.clone())
+        st.observe_response(response)
+    }
+}
+
+@derive(Eq, Show)
+pub struct ToolExtensionSelection {
+    pub selected: Vec<str>,
+    pub owner_selections: Map<u64, Vec<str>>,
+}
+
+pub fn ToolExtensionSelection.new(selected: Vec<str>) -> ToolExtensionSelection {
+    ToolExtensionSelection { selected: selected.clone(), owner_selections: Map.new() }
+}
+
+pub fn ToolExtensionSelection.select_for_task(
+    mut s: ToolExtensionSelection,
+    task_id: u64,
+    selected: Vec<str>
+) -> () {
+    s.owner_selections.insert(task_id, selected.clone())
+}
+
+pub fn ToolExtensionSelection.for_task(
+    s: ToolExtensionSelection,
+    owner_task: Option<u64>
+) -> Vec<str> {
+    match owner_task {
+        .None => s.selected.clone()
+        .Some(tid) => s.owner_selections.lookup(tid) ?? s.selected.clone()
+    }
+}
+
+/// Pinned tool implementation resolver: a call keeps the implementation resolved at call
+/// start even while the registry replaces the tool mid-call.
+@derive(Eq, Show)
+pub struct VersionedToolRegistry {
+    pub active: Map<str, str>,
+    pub prompt_version: str,
+    pub prompt_requests: Vec<str>,
+    pub sections: Vec<str>,
+    pub tool_replacements: u64,
+}
+
+pub fn VersionedToolRegistry.new() -> VersionedToolRegistry {
+    VersionedToolRegistry {
+        active: Map.new()
+        prompt_version: "v1"
+        prompt_requests: []
+        sections: []
+        tool_replacements: 0u64
+    }
+}
+
+pub fn VersionedToolRegistry.set_tool(mut r: VersionedToolRegistry, name: str, version: str) -> Option<str> {
+    let prev = r.active.lookup(name)
+    r.active.insert(name.clone(), version.clone())
+    if prev is .Some(_) { r.tool_replacements += 1u64 }
+    prev
+}
+
+pub fn VersionedToolRegistry.resolve_tool(r: VersionedToolRegistry, name: str) -> Option<str> {
+    r.active.lookup(name)
+}
+
+pub fn finish_versioned_call(registry: VersionedToolRegistry, pinned_version: str) -> str {
+    let _ = registry
+    pinned_version.clone()
+}
+
+pub fn VersionedToolRegistry.reload_prompt(mut r: VersionedToolRegistry, version: str) -> () {
+    r.prompt_version = version.clone()
+}
+
+pub fn VersionedToolRegistry.next_request(mut r: VersionedToolRegistry) -> str {
+    let v = r.prompt_version.clone()
+    r.prompt_requests.push(v.clone())
+    r.sections.push("<mode>\n${v}\n</mode>")
+    v
+}
+
+// ---------------------------------------------------------------------------
+// Bash / PowerShell tools (`tools.test.ts`)
+// ---------------------------------------------------------------------------
+
+pub struct BashExecutionSpec {
+    pub command: str
+    pub cwd: str
+    pub env: Vec<EnvPair>
+    pub inherit_env: bool,
+}
+
+pub fn prepare_bash_spec(
+    command: str,
+    cwd: str,
+    prefix_opt: Option<str>,
+    prepare: (BashExecutionSpec) -> BashExecutionSpec
+) -> BashExecutionSpec {
+    let initial = BashExecutionSpec {
+        command: match prefix_opt {
+            .Some(p) if !p.trim().is_empty() => "${p}\n${command}"
+            _ => command.clone()
+        }
+        cwd: cwd.clone()
+        env: []
+        inherit_env: true
+    }
+    prepare(initial)
+}
+
+@derive(Eq, Show)
+pub struct BashToolResult {
+    pub command: str
+    pub cwd: str
+    pub streamed_output: str
+    pub retained_output: str
+    pub explicit_output: Option<str>
+    pub structured_output_json: str
+    pub is_error: bool,
+    pub exit_code: Option<i32>,
+    pub truncated: bool,
+    pub spill_path: Option<str>,
+    pub diagnostics: Vec<ToolDiagnostic>,
+    pub error_message: Option<str>,
+    pub raw_output: str,
+}
+
+pub fn timeout_error_message(
+    timeout_secs: f64,
+    exited: Option<ShellExitedBeforeTimeout>
+) -> str {
+    // JavaScript-like number formatting: integer prints without decimal.
+    let t_str = if timeout_secs == timeout_secs.to_i64().to_f64() {
+        "${timeout_secs.to_i64()}"
+    } else {
+        "${timeout_secs}"
+    }
+    let base = "Command timed out after ${t_str} seconds"
+    match exited {
+        .None => base
+        .Some(ex) => {
+            let after_seconds = (ex.after_ms.to_f64() / 100.0 + 0.5).to_u64().to_f64() / 10.0
+            let after_str = if after_seconds == after_seconds.to_i64().to_f64() {
+                "${after_seconds.to_i64()}"
+            } else {
+                "${after_seconds}"
+            }
+            "${base}. The shell exited with code ${ex.exit_code} after ${after_str} seconds, but background processes it started kept writing output until the timeout."
+        }
+    }
+}
+
+pub fn tool_output_window(
+    limits: ToolOutputLimits,
+    output_interval_ms: u64
+) -> Option<ShellOutputWindow> {
+    if limits.retain != .Tail { return .None }
+    .Some(ShellOutputWindow {
+        max_bytes: limits.max_bytes
+        max_lines: limits.max_lines
+        min_interval_ms: output_interval_ms
+        bytes_per_second: 100u64 * 1024u64
+    })
+}
+
+@derive(Eq, Show)
+pub struct ForwardedOutputEvent {
+    pub text: str
+    pub skipped: Option<ShellOutputSkip>,
+}
+
+@derive(Eq, Show)
+pub struct ToolOutputChannel {
+    pub window: Option<ShellOutputWindow>,
+    pub forwarded: Vec<ForwardedOutputEvent>,
+}
+
+pub fn ToolOutputChannel.new(window: Option<ShellOutputWindow>) -> ToolOutputChannel {
+    ToolOutputChannel { window, forwarded: [] }
+}
+
+pub fn ToolOutputChannel.emit(
+    mut ch: ToolOutputChannel,
+    text: str,
+    skipped: Option<ShellOutputSkip>
+) -> () {
+    ch.forwarded.push(ForwardedOutputEvent { text: text.clone(), skipped })
+}
+
+pub fn bash_exec_options(
+    limits: ToolOutputLimits,
+    timeout_opt: Option<f64>,
+    output_interval_ms: u64
+) -> ShellExecOptions {
+    ShellExecOptions {
+        inherit_env: true
+        env_overrides: []
+        timeout_secs: timeout_opt
+        spill: .Some(SpillOptions { after_bytes: limits.max_bytes, after_lines: limits.max_lines })
+        window: tool_output_window(limits, output_interval_ms)
+    }
+}
+
+/// Runs the real `bash` tool through `NodeExecutionEnv.exec`, streaming every byte,
+/// spilling complete output past limits, retaining the configured window, and ordering
+/// full_output, exit_code, and truncated diagnostics.
+pub fn run_bash_tool(
+    mut env: NodeExecutionEnv,
+    spec: BashExecutionSpec,
+    timeout_opt: Option<f64>,
+    limits: ToolOutputLimits,
+    ctx: EnvContext
+) -> BashToolResult
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, marrow.sys.PiSysFfi }
+{
+    env.cwd = spec.cwd.clone()
+    let streamed = ""
+    let opts = ShellExecOptions {
+        inherit_env: spec.inherit_env
+        env_overrides: spec.env.clone()
+        timeout_secs: timeout_opt
+        spill: .Some(SpillOptions { after_bytes: limits.max_bytes, after_lines: limits.max_lines })
+        window: .None
+    }
+    let exec_res = env.exec(spec.command.clone(), opts, ctx, { chunk =>
+        let prev = streamed.clone()
+        streamed = "${prev}${chunk}"
+        .Ok(())
+    })
+    let diagnostics: Vec<ToolDiagnostic> = []
+    match exec_res {
+        .Err(e) => {
+            if e.spill_path is .Some(sp) {
+                diagnostics.push(ToolDiagnostic {
+                    severity: "info"
+                    code: "full_output"
+                    message: "Full output: ${sp}"
+                })
+            }
+            let msg = match e.code {
+                .Timeout => timeout_error_message(timeout_opt ?? 0.0, e.exited)
+                .Aborted => "Command aborted"
+                _ => e.message
+            }
+            let trunc = truncate_tool_output(streamed.clone(), limits)
+            BashToolResult {
+                command: spec.command.clone()
+                cwd: spec.cwd.clone()
+                streamed_output: streamed.clone()
+                retained_output: trunc.text.clone()
+                explicit_output: .None
+                structured_output_json: "{\"output\":${std.json.encode(trunc.text)},\"truncated\":${trunc.truncated},\"exitCode\":${e.code}}"
+                is_error: true
+                exit_code: .None
+                truncated: trunc.truncated
+                spill_path: e.spill_path
+                diagnostics
+                error_message: .Some(msg)
+                raw_output: streamed
+            }
+        }
+        .Ok(res) => {
+            if res.spill_path is .Some(sp) {
+                diagnostics.push(ToolDiagnostic {
+                    severity: "info"
+                    code: "full_output"
+                    message: "Full output: ${sp}"
+                })
+            }
+            if res.exit_code != 0 {
+                diagnostics.push(ToolDiagnostic {
+                    severity: "error"
+                    code: "exit_code"
+                    message: "Command exited with code ${res.exit_code}"
+                })
+            }
+            let trunc = truncate_tool_output(streamed.clone(), limits)
+            if trunc.truncated {
+                let side = if limits.retain == .Tail { "end" } else { "beginning" }
+                diagnostics.push(ToolDiagnostic {
+                    severity: "warn"
+                    code: "truncated"
+                    message: "Output truncated to its ${side}: ${trunc.dropped_lines} lines, ${trunc.dropped_bytes} bytes dropped"
+                })
+            }
+            let full_path = res.spill_path.clone()
+            let fp_json = match full_path {
+                .Some(p) => std.json.encode(p)
+                .None => "null"
+            }
+            BashToolResult {
+                command: spec.command.clone()
+                cwd: spec.cwd.clone()
+                streamed_output: streamed.clone()
+                retained_output: trunc.text.clone()
+                explicit_output: .None
+                structured_output_json: "{\"output\":${std.json.encode(trunc.text)},\"truncated\":${trunc.truncated},\"fullOutputPath\":${fp_json},\"exitCode\":${res.exit_code}}"
+                is_error: res.exit_code != 0
+                exit_code: .Some(res.exit_code)
+                truncated: trunc.truncated
+                spill_path: res.spill_path
+                diagnostics
+                error_message: .None
+                raw_output: streamed
+            }
+        }
+    }
+}
+
+pub struct PowerShellPlan {
+    pub program: str
+    pub argv: Vec<str>,
+    pub env: Vec<EnvPair>,
+}
+
+pub fn powershell_script(command: str, prefix_opt: Option<str>) -> str {
+    let full = match prefix_opt {
+        .Some(p) if !p.trim().is_empty() => "${p}\n${command}"
+        _ => command.clone()
+    }
+    "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n${full}"
+}
+
+pub fn powershell_plan_env(prepare_env: Vec<EnvPair>) -> Vec<EnvPair> {
+    let has_opt = false
+    for i in 0..prepare_env.len() {
+        if prepare_env[i].key == "POWERSHELL_TELEMETRY_OPTOUT" { has_opt = true }
+    }
+    let out: Vec<EnvPair> = []
+    if !has_opt {
+        out.push(EnvPair { key: "POWERSHELL_TELEMETRY_OPTOUT", value: "1" })
+    }
+    for i in 0..prepare_env.len() {
+        out.push(EnvPair { key: prepare_env[i].key.clone(), value: prepare_env[i].value.clone() })
+    }
+    out
+}
+
+pub fn plan_powershell_attempts(
+    command: str,
+    prefix_opt: Option<str>,
+    prepare_env: Vec<EnvPair>,
+    programs: Vec<str>
+) -> Vec<PowerShellPlan> {
+    let script = powershell_script(command, prefix_opt)
+    let env = powershell_plan_env(prepare_env)
+    let out: Vec<PowerShellPlan> = []
+    for i in 0..programs.len() {
+        out.push(PowerShellPlan {
+            program: programs[i].clone()
+            argv: [
+                programs[i].clone(),
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                script.clone()
+            ]
+            env: env.clone()
+        })
+    }
+    out
+}
+
+pub fn select_powershell_plan(
+    plans: Vec<PowerShellPlan>,
+    installed_programs: Vec<str>
+) -> Result<PowerShellPlan, str> {
+    let last_err = "No PowerShell program configured"
+    for i in 0..plans.len() {
+        let p = plans[i].clone()
+        let installed = for j in 0..installed_programs.len() {
+            if installed_programs[j] == p.program { break true }
+        } else { false }
+        if installed {
+            return .Ok(p)
+        }
+        last_err = "spawn ${p.program} ENOENT"
+    }
+    .Err(last_err)
+}
+
+/// File mutation queue keyed by `fs_id` + canonical path (canonicalizing the parent for a
+/// file that does not exist yet so symlinked directories share one key).
+pub fn file_mutation_key(
+    env: NodeExecutionEnv,
+    fs_id: str,
+    path: str,
+    ctx: EnvContext
+) -> Result<str, FileError>
+    needs { std.sys.Env, std.sys.Fs }
+{
+    let abs = match env.absolute_path(path, ctx) {
+        .Ok(a) => a
+        .Err(e) => return .Err(e)
+    }
+    match env.canonical_path(abs.clone(), ctx) {
+        .Ok(c) => return .Ok("${fs_id}\u{0000}${c}")
+        .Err(e) => {
+            if e.code != .NotFound { return .Err(e) }
+        }
+    }
+    let parent = match try std.path.parent(abs.clone()) {
+        .Ok(p) => p
+        .Err(_) => return .Ok("${fs_id}\u{0000}${abs}")
+    }
+    if parent == abs || !abs.starts_with(parent) {
+        return .Ok("${fs_id}\u{0000}${abs}")
+    }
+    let sep_len = if parent.ends_with("/") || parent.ends_with("\\") { 0u64 } else { 1u64 }
+    let name = abs[(parent.len() + sep_len)..abs.len()].clone()
+    let parent_canon = match env.canonical_path(parent, ctx) {
+        .Ok(pc) => pc
+        .Err(_) => return .Ok("${fs_id}\u{0000}${abs}")
+    }
+    .Ok("${fs_id}\u{0000}${std.path.join(parent_canon, name)}")
+}
+
+@derive(Eq, Show)
+pub struct FileMutationQueue {
+    pub active: Map<str, str>,
+    pub waiting: Map<str, Vec<str>>,
+}
+
+pub fn FileMutationQueue.new() -> FileMutationQueue {
+    FileMutationQueue { active: Map.new(), waiting: Map.new() }
+}
+
+pub fn FileMutationQueue.acquire(mut q: FileMutationQueue, key: str, label: str) -> bool {
+    if q.active.contains(key.clone()) {
+        let prev = q.waiting.lookup(key.clone()) ?? []
+        prev.push(label.clone())
+        q.waiting.insert(key.clone(), prev)
+        return false
+    }
+    q.active.insert(key.clone(), label.clone())
+    true
+}
+
+pub fn FileMutationQueue.release(mut q: FileMutationQueue, key: str, label: str) -> Option<str> {
+    match q.active.lookup(key.clone()) {
+        .Some(owner) if owner == label => ()
+        _ => return .None
+    }
+    if q.waiting.lookup(key.clone()) is .Some(list) {
+        if !list.is_empty() {
+            let next = list[0u64].clone()
+            let rest: Vec<str> = []
+            for i in 1u64..list.len() { rest.push(list[i].clone()) }
+            q.waiting.insert(key.clone(), rest)
+            q.active.insert(key.clone(), next.clone())
+            return .Some(next)
+        }
+    }
+    let _ = q.active.remove(key)
+    .None
+}
+
+pub fn FileMutationQueue.is_waiting(q: FileMutationQueue, key: str, label: str) -> bool {
+    if q.waiting.lookup(key) is .Some(list) {
+        for i in 0..list.len() {
+            if list[i] == label { return true }
+        }
+    }
+    false
+}
+
+pub fn FileMutationQueue.is_active(q: FileMutationQueue, key: str, label: str) -> bool {
+    q.active.lookup(key) == .Some(label.clone())
+}
+
+pub fn require_tool_environment(has_env: bool) -> Result<(), str> {
+    if !has_env { return .Err("No execution environment") }
+    .Ok(())
+}
+
+@derive(Eq, Show)
+pub struct ShellToolOutcome {
+    pub text: str
+    pub is_error: bool
+    pub exit_code: Option<i32>,
+    pub diagnostics: Vec<ToolDiagnostic>,
+    pub structured_output_json: str,
+}
+
+/// Formats a shell-tool outcome: nonzero exit is an error result carrying exit code and
+/// diagnostics; output truncation adds a trailing warning.
+pub fn format_shell_tool_outcome(
+    output: str,
+    exit_code: i32,
+    limits: ToolOutputLimits
+) -> ShellToolOutcome {
+    let trunc = truncate_tool_output(output.clone(), limits)
+    let diags: Vec<ToolDiagnostic> = []
+    if exit_code != 0 {
+        diags.push(ToolDiagnostic {
+            severity: "error"
+            code: "exit_code"
+            message: "Command exited with code ${exit_code}"
+        })
+    }
+    if trunc.truncated {
+        let side = if limits.retain == .Tail { "end" } else { "beginning" }
+        diags.push(ToolDiagnostic {
+            severity: "warn"
+            code: "truncated"
+            message: "Output truncated to its ${side}: ${trunc.dropped_lines} lines, ${trunc.dropped_bytes} bytes dropped"
+        })
+    }
+    ShellToolOutcome {
+        text: trunc.text.clone()
+        is_error: exit_code != 0
+        exit_code: .Some(exit_code)
+        diagnostics: diags
+        structured_output_json: "{\"output\":${std.json.encode(trunc.text)},\"truncated\":${trunc.truncated},\"exitCode\":${exit_code}}"
+    }
+}
+
+pub struct PowerShellRunOutput {
+    pub plan: PowerShellPlan
+    pub output: str
+    pub exit_code: i32,
+    pub truncated: bool,
+    pub is_error: bool,
+    pub diagnostics: Vec<ToolDiagnostic>,
+    pub structured_output_json: str,
+}
+
+/// Runs PowerShell plans in order until one starts; spawn failures try the next program and
+/// the last failure is returned if none starts.
+pub fn run_powershell_plans(
+    plans: Vec<PowerShellPlan>,
+    executor: (PowerShellPlan) -> Result<(str, i32), str>
+) -> Result<PowerShellRunOutput, str> {
+    let last_err = "No PowerShell program configured"
+    for i in 0..plans.len() {
+        let p = plans[i].clone()
+        match executor(p.clone()) {
+            .Ok(pair) => {
+                let (out, code) = pair
+                let formatted = format_shell_tool_outcome(out.clone(), code, ToolOutputLimits.default_head())
+                return .Ok(PowerShellRunOutput {
+                    plan: p
+                    output: out
+                    exit_code: code
+                    truncated: formatted.structured_output_json.contains("\"truncated\":true")
+                    is_error: formatted.is_error
+                    diagnostics: formatted.diagnostics
+                    structured_output_json: formatted.structured_output_json
+                })
+            }
+            .Err(e) => last_err = e
+        }
+    }
+    .Err(last_err)
+}
+
+@derive(Eq, Show)
+pub struct ToolOfferDiff {
+    pub offered: Vec<str>,
+    pub added: Vec<str>,
+    pub removed: Vec<str>,
+}
+
+/// Reconciles the tool offer: only active and registered tools are offered; unregistered
+/// active tools are removed from the offer, and re-registration adds them back.
+pub fn reconcile_tool_offer(
+    previous_offer: Vec<str>,
+    active: Vec<str>,
+    registered: Vec<str>
+) -> ToolOfferDiff {
+    let offered: Vec<str> = []
+    let added: Vec<str> = []
+    let removed: Vec<str> = []
+    for i in 0..active.len() {
+        let name = active[i].clone()
+        let reg = for j in 0..registered.len() {
+            if registered[j] == name { break true }
+        } else { false }
+        if reg {
+            offered.push(name.clone())
+            if !previous_offer.contains(name) { added.push(name) }
+        }
+    }
+    for i in 0..previous_offer.len() {
+        if !offered.contains(previous_offer[i].clone()) {
+            removed.push(previous_offer[i].clone())
+        }
+    }
+    ToolOfferDiff { offered, added, removed }
+}
+
+@derive(Eq, Show)
+pub struct ToolEnvError {
+    pub result_text: str,
+    pub diagnostic: ToolDiagnostic,
+    pub reports: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct PreparedToolEnv {
+    pub cwd: str,
+    pub reports: Vec<str>,
+}
+
+/// Builds the environment per call from the conversation's cwd; a throwing environment
+/// produces a tool_error result and reports once for this preparation.
+pub fn prepare_tool_environment(
+    cwd: str,
+    throw_message: Option<str>
+) -> Result<PreparedToolEnv, ToolEnvError> {
+    match throw_message {
+        .Some(msg) => .Err(ToolEnvError {
+            result_text: "<harness>\n[error] $msg\n</harness>"
+            diagnostic: ToolDiagnostic { severity: "error", code: "tool_error", message: msg.clone() }
+            reports: [msg.clone()]
+        })
+        .None => .Ok(PreparedToolEnv { cwd: cwd.clone(), reports: [] })
+    }
 }

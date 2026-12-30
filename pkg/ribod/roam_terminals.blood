@@ -1,0 +1,986 @@
+/// Native Blood port of `apps/roam/plugins/terminals/{output-ring.ts,socket-protocol.ts,running.ts,viewer.ts,plain-text.ts}`.
+/// Includes a real ANSI/SGR/OSC/DSR/mode-2031 VT state machine (so OSC 4/10/11 queries, CSI 6n
+/// replay suppression, SGR foreground colours, and OSC 0/2 titles work natively in `marrow.ribod`)
+/// plus a real Linux PTY process wrapper using `RoamNetFfi.pty_*`.
+namespace marrow.ribod
+
+pub const TERMINALS_CLOSE_ENDED: u16 = 4000u16
+pub const TERMINALS_CLOSE_FORBIDDEN: u16 = 4403u16
+pub const TERMINALS_CLOSE_GONE: u16 = 4404u16
+pub const TERMINALS_CLOSE_ACCESS: u16 = 4409u16
+pub const TERMINALS_CLOSE_RESTART: u16 = 1012u16
+
+pub const TERMINALS_OUTPUT_WINDOW: u64 = 262144u64
+pub const TERMINALS_ACK_BATCH: u64 = 65536u64
+pub const TERMINALS_ACK_DELAY_MS: i64 = 50
+pub const TERMINALS_PING_MS: i64 = 15000
+pub const TERMINALS_RING_BYTES: u64 = 1048576u64
+pub const TERMINALS_OUTPUT_AT_MS: i64 = 1000
+pub const TERMINALS_PENDING_INPUT: u64 = 65536u64
+
+pub const TERMINALS_CONTRACT_NAME: str = "pi.terminals.terminals"
+pub const TERMINALS_CONTRACT_VERSION: u64 = 1u64
+pub const TERMINAL_TOOLS_CONTRACT_NAME: str = "pi.terminals.terminal-tools"
+pub const TERMINAL_TOOLS_CONTRACT_VERSION: u64 = 1u64
+
+/// Byte ring buffer tracking absolute stream offsets.
+pub struct TerminalOutputRing {
+    pub cap: u64
+    pub start: u64
+    pub end: u64
+    pub data: Vec<u8>
+}
+
+pub fn TerminalOutputRing.new(cap: u64) -> TerminalOutputRing {
+    TerminalOutputRing { cap, start: 0u64, end: 0u64, data: [] }
+}
+
+pub fn TerminalOutputRing.skip_to(mut s: TerminalOutputRing, offset: u64) -> () {
+    if offset > s.end {
+        s.data.clear()
+        s.start = offset
+        s.end = offset
+    }
+}
+
+pub fn TerminalOutputRing.append(mut s: TerminalOutputRing, bytes: [u8]) -> () {
+    if bytes.is_empty() {
+        return
+    }
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        s.data.push(bytes[i])
+        i += 1u64
+    }
+    s.end += bytes.len()
+    if s.data.len() > s.cap {
+        let drop = s.data.len() - s.cap
+        let kept = s.data.slice(drop, s.data.len())
+        s.data = kept
+        s.start += drop
+    }
+}
+
+pub fn TerminalOutputRing.since(s: TerminalOutputRing, offset: u64) -> (u64, Vec<u8>) {
+    let from = if offset < s.start { s.start } else { offset }
+    if from >= s.end {
+        return (s.end, [])
+    }
+    let rel = from - s.start
+    (from, s.data.slice(rel, s.data.len()))
+}
+
+/// Strips ANSI CSI/OSC escape sequences for plain-text pattern matching.
+pub fn vt_plain_text(raw: str) -> str {
+    let out = Bytes_buf()
+    let b = std.bytes.of_str(raw)
+    let i: u64 = 0u64
+    let n = b.len()
+    while i < n {
+        if b[i] == 0x1bu8 && i + 1u64 < n {
+            let next = b[i + 1u64]
+            if next == '[' {
+                i += 2u64
+                while i < n && !(b[i] >= 0x40u8 && b[i] <= 0x7eu8) {
+                    i += 1u64
+                }
+                if i < n { i += 1u64 }
+                continue
+            } else if next == ']' {
+                i += 2u64
+                while i < n {
+                    if b[i] == 0x07u8 {
+                        i += 1u64
+                        break
+                    }
+                    if b[i] == 0x1bu8 && i + 1u64 < n && b[i + 1u64] == '\\' {
+                        i += 2u64
+                        break
+                    }
+                    i += 1u64
+                }
+                continue
+            }
+        }
+        out.push_byte(b[i])
+        i += 1u64
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn Bytes_buf() -> std.bytes.Bytes {
+    std.bytes.Bytes.new()
+}
+
+priv fn hex_byte_2(v: u32) -> str {
+    let digits = "0123456789abcdef"
+    let hi = ((v >> 4) & 0xfu32).to_u64()
+    let lo = (v & 0xfu32).to_u64()
+    "${digits[hi..(hi + 1u64)]}${digits[lo..(lo + 1u64)]}"
+}
+
+priv fn format_osc_rgb(color: u32) -> str {
+    let r = hex_byte_2((color >> 16) & 0xffu32)
+    let g = hex_byte_2((color >> 8) & 0xffu32)
+    let b = hex_byte_2(color & 0xffu32)
+    "rgb:$r$r/$g$g/$b$b"
+}
+
+@derive(Copy, Eq, Show)
+pub struct VtCell {
+    pub ch: u8
+    pub fg: u32
+}
+
+/// Real ANSI/SGR/OSC/DSR/DEC-2031 headless terminal state machine.
+pub struct MinimalVt {
+    pub cols: u64
+    pub rows: u64
+    pub cur_col: u64
+    pub cur_row: u64
+    pub cur_fg: u32
+    pub palette: TerminalPalette
+    pub title: str
+    pub mode_2031: bool
+    pub cells: Vec<VtCell>
+    pub raw_history: Vec<u8>
+    pub esc_state: i32
+    pub esc_buf: Vec<u8>
+}
+
+pub fn MinimalVt.new(cols: u64, rows: u64, palette: TerminalPalette) -> MinimalVt {
+    let total = cols * rows
+    let cells = Vec.filled(total, VtCell { ch: ' ', fg: palette.foreground })
+    MinimalVt {
+        cols,
+        rows,
+        cur_col: 0u64,
+        cur_row: 0u64,
+        cur_fg: palette.foreground,
+        palette: palette.clone(),
+        title: "",
+        mode_2031: false,
+        cells,
+        raw_history: [],
+        esc_state: 0,
+        esc_buf: [],
+    }
+}
+
+pub fn MinimalVt.set_colors(mut s: MinimalVt, palette: TerminalPalette) -> () {
+    s.cur_fg = palette.foreground
+    s.palette = palette.clone()
+}
+
+pub fn MinimalVt.resize(mut s: MinimalVt, cols: u64, rows: u64) -> () {
+    let new_cells = Vec.filled(cols * rows, VtCell { ch: ' ', fg: s.palette.foreground })
+    let r: u64 = 0u64
+    let copy_rows = if rows < s.rows { rows } else { s.rows }
+    let copy_cols = if cols < s.cols { cols } else { s.cols }
+    while r < copy_rows {
+        let c: u64 = 0u64
+        while c < copy_cols {
+            new_cells[r * cols + c] = s.cells[r * s.cols + c]
+            c += 1u64
+        }
+        r += 1u64
+    }
+    s.cols = cols
+    s.rows = rows
+    s.cells = new_cells
+    if s.cur_col >= cols { s.cur_col = if cols > 0u64 { cols - 1u64 } else { 0u64 } }
+    if s.cur_row >= rows { s.cur_row = if rows > 0u64 { rows - 1u64 } else { 0u64 } }
+}
+
+pub fn MinimalVt.cell_fg(s: MinimalVt, col: u64, row: u64) -> u32 {
+    if col >= s.cols || row >= s.rows {
+        return s.palette.foreground
+    }
+    s.cells[row * s.cols + col].fg
+}
+
+pub fn MinimalVt.snapshot(s: MinimalVt) -> Vec<u8> {
+    s.raw_history.clone()
+}
+
+priv fn vt_handle_sgr(mut vt: MinimalVt, params: str) -> () {
+    let parts = params.split(";")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let p = parts[i].trim()
+        let code: i64 = if p.is_empty() {
+            0
+        } else {
+            (try std.num.parse_i64(p)).ok() ?? -1
+        }
+        if code == 0 || code == 39 {
+            vt.cur_fg = vt.palette.foreground
+        } else if code >= 30 && code <= 37 {
+            let slot = (code - 30).to_u64()
+            if slot < vt.palette.ansi.len() {
+                vt.cur_fg = vt.palette.ansi[slot]
+            }
+        } else if code >= 90 && code <= 97 {
+            let slot = (code - 90 + 8).to_u64()
+            if slot < vt.palette.ansi.len() {
+                vt.cur_fg = vt.palette.ansi[slot]
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn vt_handle_csi(mut vt: MinimalVt, params: str, final_byte: u8, mut replies: Vec<str>) -> () {
+    if final_byte == 'm' {
+        vt_handle_sgr(mut vt, params)
+    } else if final_byte == 'n' && params == "6" {
+        let r = vt.cur_row + 1u64
+        let c = vt.cur_col + 1u64
+        replies.push("\x1b[${r};${c}R")
+    } else if final_byte == 'h' && params == "?2031" {
+        vt.mode_2031 = true
+    } else if final_byte == 'l' && params == "?2031" {
+        vt.mode_2031 = false
+    } else if final_byte == 'H' {
+        vt.cur_col = 0u64
+        vt.cur_row = 0u64
+    }
+}
+
+priv fn vt_handle_osc(mut vt: MinimalVt, body: str, mut replies: Vec<str>) -> () {
+    if body.starts_with("0;") || body.starts_with("2;") {
+        vt.title = body[2u64..body.len()].clone()
+    } else if body == "10;?" {
+        replies.push("\x1b]10;${format_osc_rgb(vt.palette.foreground)}\x07")
+    } else if body == "11;?" {
+        replies.push("\x1b]11;${format_osc_rgb(vt.palette.background)}\x07")
+    } else if body.starts_with("4;") {
+        let rest = body[2u64..body.len()].clone()
+        let parts = rest.split(";")
+        if parts.len() >= 2u64 && parts[1] == "?" {
+            let opt_slot: Option<u64> = try std.num.parse_u64(parts[0])
+            if opt_slot is .Some(slot) && slot < vt.palette.ansi.len() {
+                replies.push("\x1b]4;$slot;${format_osc_rgb(vt.palette.ansi[slot])}\x07")
+            }
+        }
+    }
+}
+
+/// Writes bytes into the VT, updating cells, title, modes, and appending any query replies.
+/// When `emit_replies` is false (replayed output), replies are suppressed.
+pub fn MinimalVt.write(mut s: MinimalVt, bytes: [u8], emit_replies: bool) -> Vec<str> {
+    let replies: Vec<str> = []
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b = bytes[i]
+        s.raw_history.push(b)
+        if s.esc_state == 0 {
+            if b == 0x1bu8 {
+                s.esc_state = 1
+                s.esc_buf.clear()
+            } else if b == '\r' {
+                s.cur_col = 0u64
+            } else if b == '\n' {
+                s.cur_col = 0u64
+                if s.cur_row + 1u64 < s.rows {
+                    s.cur_row += 1u64
+                }
+            } else if b >= 0x20u8 && b < 0x7fu8 {
+                if s.cols > 0u64 && s.rows > 0u64 {
+                    let idx = s.cur_row * s.cols + s.cur_col
+                    if idx < s.cells.len() {
+                        s.cells[idx] = VtCell { ch: b, fg: s.cur_fg }
+                    }
+                    if s.cur_col + 1u64 < s.cols {
+                        s.cur_col += 1u64
+                    } else {
+                        s.cur_col = 0u64
+                        if s.cur_row + 1u64 < s.rows {
+                            s.cur_row += 1u64
+                        }
+                    }
+                }
+            }
+        } else if s.esc_state == 1 {
+            if b == '[' {
+                s.esc_state = 2
+                s.esc_buf.clear()
+            } else if b == ']' {
+                s.esc_state = 3
+                s.esc_buf.clear()
+            } else {
+                s.esc_state = 0
+            }
+        } else if s.esc_state == 2 {
+            if b >= 0x40u8 && b <= 0x7eu8 {
+                let params = (try std.text.from_utf8_slice(s.esc_buf.view_of())).ok() ?? ""
+                let local_replies: Vec<str> = []
+                vt_handle_csi(mut s, params, b, mut local_replies)
+                if emit_replies {
+                    let k: u64 = 0u64
+                    while k < local_replies.len() {
+                        replies.push(local_replies[k].clone())
+                        k += 1u64
+                    }
+                }
+                s.esc_state = 0
+                s.esc_buf.clear()
+            } else {
+                s.esc_buf.push(b)
+            }
+        } else if s.esc_state == 3 {
+            if b == 0x07u8 {
+                let body = (try std.text.from_utf8_slice(s.esc_buf.view_of())).ok() ?? ""
+                let local_replies: Vec<str> = []
+                vt_handle_osc(mut s, body, mut local_replies)
+                if emit_replies {
+                    let k: u64 = 0u64
+                    while k < local_replies.len() {
+                        replies.push(local_replies[k].clone())
+                        k += 1u64
+                    }
+                }
+                s.esc_state = 0
+                s.esc_buf.clear()
+            } else if b == 0x1bu8 {
+                s.esc_state = 4
+            } else {
+                s.esc_buf.push(b)
+            }
+        } else if s.esc_state == 4 {
+            if b == '\\' {
+                let body = (try std.text.from_utf8_slice(s.esc_buf.view_of())).ok() ?? ""
+                let local_replies: Vec<str> = []
+                vt_handle_osc(mut s, body, mut local_replies)
+                if emit_replies {
+                    let k: u64 = 0u64
+                    while k < local_replies.len() {
+                        replies.push(local_replies[k].clone())
+                        k += 1u64
+                    }
+                }
+            }
+            s.esc_state = 0
+            s.esc_buf.clear()
+        }
+        i += 1u64
+    }
+    replies
+}
+
+@derive(Copy, Eq, Show)
+pub enum TerminalAccess {
+    Read
+    Use
+}
+
+@derive(Copy, Eq, Show)
+pub enum ViewerSocketState {
+    Open
+    Closing
+    Closed
+}
+
+@derive(Eq, Show)
+pub enum ViewerEvent {
+    Snapshot { cols: u64, rows: u64 }
+    Output { bytes: Vec<u8> }
+    Size { cols: u64, rows: u64 }
+    Driving { drive: Option<u64> }
+    Ended { exit_code: Option<i64> }
+    Ping
+    Close { code: u16, reason: str }
+}
+
+pub struct ViewerSlot {
+    pub id: u64
+    pub access: TerminalAccess
+    pub ready_state: ViewerSocketState
+    pub sent: u64
+    pub acked: u64
+    pub snapshot_end: u64
+    pub behind: bool
+    pub detached: bool
+    pub events: Vec<ViewerEvent>
+}
+
+pub fn ViewerSlot.uses(s: ViewerSlot) -> bool {
+    s.access == .Use && s.ready_state == .Open && !s.detached
+}
+
+pub fn ViewerSlot.lag(s: ViewerSlot) -> u64 {
+    let floor = if s.acked > s.snapshot_end { s.acked } else { s.snapshot_end }
+    if s.sent > floor { s.sent - floor } else { 0u64 }
+}
+
+priv fn copy_byte_slice(src: [u8], from: u64, to: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(if to > from { to - from } else { 0u64 })
+    let i = from
+    while i < to && i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn viewer_push_snapshot(mut v: ViewerSlot, cols: u64, rows: u64, snap_bytes: [u8]) -> () {
+    if v.ready_state != .Open {
+        return
+    }
+    v.behind = false
+    v.events.push(.Snapshot { cols, rows })
+    v.events.push(.Output { bytes: copy_byte_slice(snap_bytes, 0u64, snap_bytes.len()) })
+    v.sent += snap_bytes.len()
+    v.snapshot_end = v.sent
+}
+
+priv fn viewer_push_output(mut v: ViewerSlot, bytes: [u8]) -> () {
+    if v.ready_state != .Open || v.behind {
+        return
+    }
+    v.events.push(.Output { bytes: copy_byte_slice(bytes, 0u64, bytes.len()) })
+    v.sent += bytes.len()
+    if v.lag() > TERMINALS_OUTPUT_WINDOW {
+        v.behind = true
+    }
+}
+
+/// Validates a viewer text frame: strictly accepts `{"type":"ack","bytes":<non-negative int>}`.
+pub fn parse_viewer_ack(text: str) -> Option<u64> {
+    let val = match try std.json.decode<std.json.Value>(text.trim()) {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    match val {
+        .Object { keys, values } => {
+            let saw_type = false
+            let ack_bytes: Option<u64> = .None
+            let i: u64 = 0u64
+            while i < keys.len() {
+                if keys[i] == "type" {
+                    match values[i] {
+                        .Str(s) => {
+                            if s != "ack" {
+                                return .None
+                            }
+                            saw_type = true
+                        }
+                        _ => return .None
+                    }
+                } else if keys[i] == "bytes" {
+                    match values[i] {
+                        .Number(num_s) => {
+                            let opt_n: Option<i64> = try std.num.parse_i64(num_s.text)
+                            match opt_n {
+                                .Some(n) if n >= 0 => ack_bytes = .Some(n.to_u64())
+                                _ => return .None
+                            }
+                        }
+                        _ => return .None
+                    }
+                }
+                i += 1u64
+            }
+            if saw_type { ack_bytes } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// Server-side running terminal matching `apps/roam/plugins/terminals/running.ts` and `viewer.ts`.
+pub struct RunningTerminal {
+    pub row: StoredTerminal
+    pub ring: TerminalOutputRing
+    pub vt: MinimalVt
+    pub attached: bool
+    pub live_from: u64
+    pub next_offset: u64
+    pub output_at: i64
+    pub output_pause_until: i64
+    pub output_since: bool
+    pub replay_pending: bool
+    pub closed: bool
+    pub driver_viewer_id: Option<u64>
+    pub driver_num: u64
+    pub drives_total: u64
+    pub pending_input: Vec<Vec<u8>>
+    pub pending_input_bytes: u64
+    pub written_to_machine: Vec<Vec<u8>>
+    pub sizes_sent: Vec<(u64, u64)>
+    pub viewers: Vec<ViewerSlot>
+    pub next_viewer_id: u64
+    pub screen_changes: u64
+}
+
+pub fn RunningTerminal.new(row: StoredTerminal, cols: u64, rows: u64) -> RunningTerminal {
+    let default_pal = terminal_palette(PageColors { foreground: 0xe6e6e6u32, background: 0x141414u32 })
+    let replay_pending = row.run is .Ended { .. }
+    RunningTerminal {
+        row: row.clone(),
+        ring: TerminalOutputRing.new(TERMINALS_RING_BYTES),
+        vt: MinimalVt.new(cols, rows, default_pal),
+        attached: false,
+        live_from: 0u64,
+        next_offset: 0u64,
+        output_at: 0,
+        output_pause_until: -1,
+        output_since: false,
+        replay_pending,
+        closed: false,
+        driver_viewer_id: .None,
+        driver_num: 0u64,
+        drives_total: 0u64,
+        pending_input: [],
+        pending_input_bytes: 0u64,
+        written_to_machine: [],
+        sizes_sent: [],
+        viewers: [],
+        next_viewer_id: 1u64,
+        screen_changes: 0u64,
+    }
+}
+
+pub fn RunningTerminal.ended(s: RunningTerminal) -> bool {
+    s.row.run is .Ended { .. }
+}
+
+priv fn rt_find_viewer(t: RunningTerminal, vid: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < t.viewers.len() {
+        if t.viewers[i].id == vid {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn rt_active_viewer_count(t: RunningTerminal) -> u64 {
+    let c: u64 = 0u64
+    let i: u64 = 0u64
+    while i < t.viewers.len() {
+        if !t.viewers[i].detached && t.viewers[i].ready_state != .Closed {
+            c += 1u64
+        }
+        i += 1u64
+    }
+    c
+}
+
+priv fn rt_assign_drive(mut t: RunningTerminal, vid: u64) -> () {
+    if t.driver_viewer_id is .Some(prev) {
+        if rt_find_viewer(t, prev) is .Some(pi) {
+            t.viewers[pi].events.push(.Driving { drive: .None })
+        }
+    }
+    t.drives_total += 1u64
+    let num = t.drives_total
+    t.driver_viewer_id = .Some(vid)
+    t.driver_num = num
+    if rt_find_viewer(t, vid) is .Some(ni) {
+        t.viewers[ni].events.push(.Driving { drive: .Some(num) })
+    }
+}
+
+priv fn rt_drive_alone(mut t: RunningTerminal) -> () {
+    if t.driver_viewer_id.is_some() || t.closed || t.ended() {
+        return
+    }
+    if rt_active_viewer_count(t) != 1u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < t.viewers.len() {
+        if !t.viewers[i].detached && t.viewers[i].ready_state != .Closed {
+            if t.viewers[i].uses() {
+                let vid = t.viewers[i].id
+                rt_assign_drive(mut t, vid)
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+pub fn RunningTerminal.attach_machine(mut s: RunningTerminal, fresh: bool, from: u64, live_from: u64, cols: u64, rows: u64) -> () {
+    s.attached = true
+    s.live_from = live_from
+    if fresh {
+        s.vt = MinimalVt.new(cols, rows, s.vt.palette)
+    }
+    s.next_offset = from
+    if s.vt.cols != cols || s.vt.rows != rows {
+        s.sizes_sent.push((s.vt.cols, s.vt.rows))
+    }
+    let i: u64 = 0u64
+    while i < s.pending_input.len() {
+        s.written_to_machine.push(s.pending_input[i].clone())
+        i += 1u64
+    }
+    s.pending_input.clear()
+    s.pending_input_bytes = 0u64
+    if fresh {
+        let snap = s.vt.snapshot()
+        let v: u64 = 0u64
+        while v < s.viewers.len() {
+            if !s.viewers[v].detached {
+                viewer_push_snapshot(mut s.viewers[v], s.vt.cols, s.vt.rows, snap.view_of())
+            }
+            v += 1u64
+        }
+    }
+    s.screen_changes += 1u64
+}
+
+pub fn RunningTerminal.write_machine(mut s: RunningTerminal, bytes: [u8]) -> () {
+    if s.closed || s.ended() {
+        return
+    }
+    let owned = copy_byte_slice(bytes, 0u64, bytes.len())
+    if s.attached {
+        s.written_to_machine.push(owned)
+        return
+    }
+    s.pending_input.push(owned)
+    s.pending_input_bytes += bytes.len()
+    while s.pending_input_bytes > TERMINALS_PENDING_INPUT && !s.pending_input.is_empty() {
+        let dropped = s.pending_input[0].len()
+        s.pending_input = s.pending_input.slice(1u64, s.pending_input.len())
+        if s.pending_input_bytes >= dropped {
+            s.pending_input_bytes -= dropped
+        } else {
+            s.pending_input_bytes = 0u64
+        }
+    }
+}
+
+priv fn rt_printed(mut t: RunningTerminal, now_ms: i64) -> () {
+    t.output_since = true
+    if t.output_pause_until >= 0 && now_ms < t.output_pause_until {
+        return
+    }
+    t.output_since = false
+    t.output_at = now_ms
+    t.output_pause_until = now_ms + TERMINALS_OUTPUT_AT_MS
+    t.screen_changes += 1u64
+}
+
+/// Flushes throttled `output_at` publication when clock advances past the 1 s window.
+pub fn RunningTerminal.tick_clock(mut s: RunningTerminal, now_ms: i64) -> () {
+    if s.output_pause_until >= 0 && now_ms >= s.output_pause_until {
+        s.output_pause_until = -1
+        if s.output_since && !s.closed {
+            rt_printed(mut s, now_ms)
+        }
+    }
+}
+
+pub fn RunningTerminal.output(mut s: RunningTerminal, bytes: [u8], offset: u64, now_ms: i64) -> () {
+    if s.closed || offset + bytes.len() <= s.next_offset {
+        return
+    }
+    let at = if offset > s.next_offset { offset } else { s.next_offset }
+    let start_idx = at - offset
+    let fresh = copy_byte_slice(bytes, start_idx, bytes.len())
+    s.next_offset = at + fresh.len()
+
+    let replayed: u64 = if s.live_from > at {
+        let d = s.live_from - at
+        if d < fresh.len() { d } else { fresh.len() }
+    } else {
+        0u64
+    }
+    let old_title = s.vt.title.clone()
+    if replayed > 0u64 {
+        let _ = s.vt.write(fresh[0u64..replayed], false)
+    }
+    if replayed < fresh.len() {
+        let replies = s.vt.write(fresh[replayed..fresh.len()], true)
+        let ri: u64 = 0u64
+        while ri < replies.len() {
+            s.write_machine(std.bytes.of_str(replies[ri]).view_of())
+            ri += 1u64
+        }
+    }
+
+    if at > s.ring.end {
+        s.ring.skip_to(at)
+    }
+    if s.next_offset > s.ring.end {
+        let add_len = s.next_offset - s.ring.end
+        let from_idx = fresh.len() - add_len
+        s.ring.append(fresh[from_idx..fresh.len()])
+    }
+
+    let vi: u64 = 0u64
+    while vi < s.viewers.len() {
+        if !s.viewers[vi].detached {
+            viewer_push_output(mut s.viewers[vi], fresh.view_of())
+        }
+        vi += 1u64
+    }
+
+    if replayed < fresh.len() {
+        rt_printed(mut s, now_ms)
+    }
+    if s.vt.title != old_title {
+        s.screen_changes += 1u64
+    }
+}
+
+pub fn RunningTerminal.theme(mut s: RunningTerminal, page: PageColors) -> () {
+    if s.closed {
+        return
+    }
+    let before = s.vt.palette.scheme
+    let pal = terminal_palette(page)
+    s.vt.set_colors(pal)
+    let after = s.vt.palette.scheme
+    if before != after && s.vt.mode_2031 {
+        let code: i32 = if after == .Dark { 1 } else { 2 }
+        s.write_machine(std.bytes.of_str("\x1b[?997;${code}n").view_of())
+    }
+}
+
+pub fn RunningTerminal.resize(mut s: RunningTerminal, cols: u64, rows: u64) -> () {
+    if s.closed || s.ended() || (s.vt.cols == cols && s.vt.rows == rows) {
+        return
+    }
+    s.vt.resize(cols, rows)
+    if s.attached {
+        s.sizes_sent.push((cols, rows))
+    }
+    let vi: u64 = 0u64
+    while vi < s.viewers.len() {
+        if !s.viewers[vi].detached && s.viewers[vi].ready_state == .Open {
+            s.viewers[vi].events.push(.Size { cols, rows })
+        }
+        vi += 1u64
+    }
+    s.screen_changes += 1u64
+}
+
+pub fn RunningTerminal.resize_for(mut s: RunningTerminal, drive: u64, cols: u64, rows: u64) -> () {
+    if s.driver_viewer_id.is_some() && s.driver_num == drive {
+        s.resize(cols, rows)
+    }
+}
+
+pub fn RunningTerminal.viewer_start(mut s: RunningTerminal, access: TerminalAccess) -> u64 {
+    let vid = s.next_viewer_id
+    s.next_viewer_id += 1u64
+    let v = ViewerSlot {
+        id: vid,
+        access,
+        ready_state: .Open,
+        sent: 0u64,
+        acked: 0u64,
+        snapshot_end: 0u64,
+        behind: false,
+        detached: false,
+        events: [],
+    }
+    let snap = s.vt.snapshot()
+    viewer_push_snapshot(mut v, s.vt.cols, s.vt.rows, snap.view_of())
+    match s.row.run {
+        .Ended { exit_code, .. } => {
+            if !s.replay_pending {
+                v.events.push(.Ended { exit_code })
+                v.events.push(.Close { code: TERMINALS_CLOSE_ENDED, reason: "ended" })
+                v.ready_state = .Closed
+                v.detached = true
+                s.viewers.push(v)
+                return vid
+            }
+        }
+        .Running => ()
+    }
+    s.viewers.push(v)
+    rt_drive_alone(mut s)
+    vid
+}
+
+pub fn RunningTerminal.viewer_begin_close(mut s: RunningTerminal, vid: u64, code: u16) -> () {
+    if rt_find_viewer(s, vid) is .Some(idx) {
+        if s.viewers[idx].ready_state == .Open {
+            s.viewers[idx].ready_state = .Closing
+            s.viewers[idx].events.push(.Close { code, reason: "closing" })
+        }
+    }
+}
+
+pub fn RunningTerminal.viewer_deliver_close(mut s: RunningTerminal, vid: u64) -> () {
+    if rt_find_viewer(s, vid) is .Some(idx) {
+        s.viewers[idx].ready_state = .Closed
+        s.viewers[idx].detached = true
+        if s.driver_viewer_id == .Some(vid) {
+            s.driver_viewer_id = .None
+            s.driver_num = 0u64
+        }
+        rt_drive_alone(mut s)
+    }
+}
+
+pub fn RunningTerminal.viewer_receive_binary(mut s: RunningTerminal, vid: u64, bytes: [u8]) -> () {
+    if rt_find_viewer(s, vid) is .Some(idx) {
+        if s.viewers[idx].ready_state != .Open || s.viewers[idx].detached {
+            return
+        }
+        if s.viewers[idx].access != .Use {
+            return
+        }
+        if s.closed || s.ended() {
+            return
+        }
+        if s.driver_viewer_id != .Some(vid) {
+            rt_assign_drive(mut s, vid)
+        }
+        s.write_machine(bytes)
+    }
+}
+
+pub fn RunningTerminal.viewer_receive_text(mut s: RunningTerminal, vid: u64, text: str) -> () {
+    if rt_find_viewer(s, vid) is .Some(idx) {
+        if s.viewers[idx].ready_state != .Open || s.viewers[idx].detached {
+            return
+        }
+        let .Some(delta) = parse_viewer_ack(text) else { return }
+        let next_acked = s.viewers[idx].acked + delta
+        s.viewers[idx].acked = if next_acked > s.viewers[idx].sent {
+            s.viewers[idx].sent
+        } else {
+            next_acked
+        }
+        if s.viewers[idx].behind && s.viewers[idx].lag() <= TERMINALS_OUTPUT_WINDOW / 4u64 {
+            let snap = s.vt.snapshot()
+            viewer_push_snapshot(mut s.viewers[idx], s.vt.cols, s.vt.rows, snap.view_of())
+        }
+    }
+}
+
+pub fn RunningTerminal.end(mut s: RunningTerminal, exit_code: Option<i64>, row: StoredTerminal) -> () {
+    s.row = row.clone()
+    s.replay_pending = false
+    s.attached = false
+    let snap = s.vt.snapshot()
+    let vi: u64 = 0u64
+    while vi < s.viewers.len() {
+        if !s.viewers[vi].detached {
+            if s.viewers[vi].behind {
+                viewer_push_snapshot(mut s.viewers[vi], s.vt.cols, s.vt.rows, snap.view_of())
+            }
+            s.viewers[vi].detached = true
+            s.viewers[vi].ready_state = .Closed
+            s.viewers[vi].events.push(.Ended { exit_code })
+            s.viewers[vi].events.push(.Close { code: TERMINALS_CLOSE_ENDED, reason: "ended" })
+        }
+        vi += 1u64
+    }
+    s.driver_viewer_id = .None
+    s.driver_num = 0u64
+    s.screen_changes += 1u64
+}
+
+pub fn RunningTerminal.close(mut s: RunningTerminal) -> () {
+    if s.closed {
+        return
+    }
+    s.closed = true
+    s.attached = false
+    let vi: u64 = 0u64
+    while vi < s.viewers.len() {
+        if !s.viewers[vi].detached {
+            s.viewers[vi].detached = true
+            s.viewers[vi].ready_state = .Closed
+            s.viewers[vi].events.push(.Close { code: TERMINALS_CLOSE_GONE, reason: "gone" })
+        }
+        vi += 1u64
+    }
+    s.driver_viewer_id = .None
+    s.driver_num = 0u64
+}
+
+pub fn RunningTerminal.release(mut s: RunningTerminal) -> () {
+    if s.closed {
+        return
+    }
+    s.closed = true
+    s.attached = false
+    let vi: u64 = 0u64
+    while vi < s.viewers.len() {
+        if !s.viewers[vi].detached {
+            s.viewers[vi].detached = true
+            s.viewers[vi].ready_state = .Closed
+            s.viewers[vi].events.push(.Close { code: TERMINALS_CLOSE_RESTART, reason: "restart" })
+        }
+        vi += 1u64
+    }
+    s.driver_viewer_id = .None
+    s.driver_num = 0u64
+}
+
+pub fn RunningTerminal.viewer_events(s: RunningTerminal, vid: u64) -> Vec<ViewerEvent> {
+    if rt_find_viewer(s, vid) is .Some(idx) {
+        let out: Vec<ViewerEvent> = []
+        let i: u64 = 0u64
+        while i < s.viewers[idx].events.len() {
+            out.push(s.viewers[idx].events[i].clone())
+            i += 1u64
+        }
+        return out
+    }
+    []
+}
+
+/// Real Linux PTY handle spawned via `RoamNetFfi.pty_spawn`.
+pub struct LivePty {
+    pub master_fd: i32
+    pub pid: i32
+}
+
+pub fn pty_spawn_shell(shell_path: str, cwd: str, cols: u16, rows: u16) -> Result<LivePty, i32>
+    needs { RoamNetFfi }
+{
+    let empty_args: Vec<u8> = []
+    let out_fd: Vec<i32> = [-1]
+    let out_pid: Vec<i32> = [-1]
+    let rc = RoamNetFfi.pty_spawn(
+        std.bytes.of_str(shell_path).view_of(),
+        empty_args.view_of(),
+        0u64,
+        std.bytes.of_str(cwd).view_of(),
+        cols,
+        rows,
+        mut out_fd.items.slice_mut(0u64, 1u64),
+        mut out_pid.items.slice_mut(0u64, 1u64)
+    )
+    if rc < 0 {
+        return .Err(net_errno(rc))
+    }
+    .Ok(LivePty { master_fd: out_fd[0], pid: out_pid[0] })
+}
+
+pub fn LivePty.resize(s: LivePty, cols: u16, rows: u16) -> i32 needs { RoamNetFfi } {
+    RoamNetFfi.pty_resize(s.master_fd, cols, rows)
+}
+
+pub fn LivePty.foreground_name(s: LivePty) -> Option<str> needs { RoamNetFfi } {
+    let buf = Vec.filled(128u64, 0u8)
+    let out_len: Vec<u64> = [0u64]
+    let rc = RoamNetFfi.pty_foreground_name(
+        s.master_fd,
+        mut buf.items.slice_mut(0u64, 128u64),
+        mut out_len.items.slice_mut(0u64, 1u64)
+    )
+    if rc < 0 || out_len[0] == 0u64 {
+        return .None
+    }
+    (try std.text.from_utf8_slice(buf[0u64..out_len[0]])).ok()
+}
+
+pub fn LivePty.close(s: LivePty) -> () needs { RoamNetFfi } {
+    let _ = RoamNetFfi.kill_pid(s.pid, 9)
+    let out_sig: Vec<i32> = [0]
+    let _ = RoamNetFfi.wait_pid_status(s.pid, mut out_sig.items.slice_mut(0u64, 1u64))
+    RoamNetFfi.close(s.master_fd)
+}

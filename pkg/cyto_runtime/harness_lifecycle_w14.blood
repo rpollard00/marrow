@@ -3104,3 +3104,589 @@ pub fn DurableHarness.after_run_register_hook(
     next.hook_registered = true
     harness.save_run_lifecycle(next, now_ms)?
 }
+
+// ===========================================================================
+// Wave 16G task definitions, migrations, handover, orphan settling, open cleanup
+// ===========================================================================
+
+pub const TASK_DEF_STATE_DOC_KIND: str = "durable.task_definition_state"
+
+@derive(Eq, Show, std.Json)
+pub struct TaskDefinitionState {
+    pub task_id: u64,
+    pub name: str,
+    pub version: u32,
+    pub blocked_reason: Option<str>,
+    pub migration_failed_version: Option<u32>,
+    pub blocked_version: Option<u32>,
+    pub blocked_for_definition_version: Option<u32>,
+}
+
+priv fn task_def_name(task: marrow.cyto_core.TaskRecord) -> str {
+    match task.kind {
+        .Generation { model_id, .. } => model_id.clone()
+        _ => "task"
+    }
+}
+
+pub fn DurableHarness.get_task_definition_state(
+    harness: DurableHarness,
+    task_id: marrow.cyto_core.TaskId
+) -> TaskDefinitionState
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let _ = harness.session.closed
+    let snap = session_snapshot()?
+    let found: Option<TaskDefinitionState> = .None
+    snap.documents.for_each { _, doc =>
+        if doc.retired_at is .None && doc.kind == TASK_DEF_STATE_DOC_KIND {
+            if doc.scope is .Task { task_id: tid } && tid == task_id {
+                if (try std.json.decode<TaskDefinitionState>(doc.value_json)) is .Ok(st) {
+                    found = .Some(st)
+                }
+            }
+        }
+    }
+    if found is .Some(st) { return st }
+    let name = "task"
+    if snap.tasks.lookup(task_id) is .Some(t) { name = task_def_name(t.clone()) }
+    TaskDefinitionState {
+        task_id: task_id.raw
+        name
+        version: 1u32
+        blocked_reason: .None
+        migration_failed_version: .None
+        blocked_version: .None
+        blocked_for_definition_version: .None
+    }
+}
+
+pub fn DurableHarness.save_task_definition_state(
+    mut harness: DurableHarness,
+    state: TaskDefinitionState,
+    now_ms: i64
+) -> ()
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let task_id = marrow.cyto_core.TaskId.new(state.task_id)
+    let j = std.json.encode(state)
+    let existing: Option<marrow.cyto_core.DocumentRecord> = .None
+    snap.documents.for_each { _, d =>
+        if d.retired_at is .None && d.kind == TASK_DEF_STATE_DOC_KIND && d.scope == task_scope(task_id) {
+            existing = .Some(d.clone())
+        }
+    }
+    let rec = match existing {
+        .Some(d) => marrow.cyto_core.DocumentRecord {
+            id: d.id
+            kind: TASK_DEF_STATE_DOC_KIND
+            family: false
+            key: ""
+            scope: task_scope(task_id)
+            version: d.version + 1u32
+            created_at: d.created_at
+            retired_at: .None
+            value_json: j.clone()
+        }
+        .None => marrow.cyto_core.DocumentRecord {
+            id: marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+            kind: TASK_DEF_STATE_DOC_KIND
+            family: false
+            key: ""
+            scope: task_scope(task_id)
+            version: 1u32
+            created_at: snap.seq.next()
+            retired_at: .None
+            value_json: j.clone()
+        }
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_document(rec.clone(), false, j.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+}
+
+@derive(Eq, Show)
+pub enum TaskRegistryResolution {
+    StillBlocked { reason: str }
+    Unblocked { version: u32 }
+    Migrated { version: u32 }
+}
+
+/// Migrates a stored task record to `target_version` at reservation. A failed migration
+/// leaves the record unchanged and remembers the failed version; only a new definition
+/// retries it.
+pub fn DurableHarness.task_attempt_migration(
+    mut harness: DurableHarness,
+    task_id: marrow.cyto_core.TaskId,
+    target_version: u32,
+    has_migration: bool,
+    migrate_fn: () -> Result<(), str>,
+    now_ms: i64
+) -> Result<bool, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let st = harness.get_task_definition_state(task_id)?
+    if target_version == st.version { return .Ok(false) }
+    if target_version < st.version { return .Ok(false) }
+    if st.migration_failed_version == .Some(target_version) {
+        return .Err("migration_failed")
+    }
+    if !has_migration {
+        let next = st.clone()
+        next.blocked_reason = .Some("migration_missing")
+        next.blocked_version = .Some(st.version)
+        next.blocked_for_definition_version = .Some(target_version)
+        harness.save_task_definition_state(next, now_ms)?
+        return .Err("Task ${st.name} requires migration from ${st.version}")
+    }
+    match migrate_fn() {
+        .Err(msg) => {
+            let next = st.clone()
+            next.blocked_reason = .Some("migration_failed")
+            next.migration_failed_version = .Some(target_version)
+            next.blocked_version = .Some(st.version)
+            next.blocked_for_definition_version = .Some(target_version)
+            harness.save_task_definition_state(next, now_ms)?
+            .Err(msg)
+        }
+        .Ok(()) => {
+            let next = st.clone()
+            next.version = target_version
+            next.blocked_reason = .None
+            next.migration_failed_version = .None
+            next.blocked_version = .None
+            next.blocked_for_definition_version = .None
+            harness.save_task_definition_state(next, now_ms)?
+            .Ok(true)
+        }
+    }
+}
+
+/// Resolves a blocked task against registered `(name, version)` definitions.
+pub fn DurableHarness.task_resolve_registry(
+    mut harness: DurableHarness,
+    task_id: marrow.cyto_core.TaskId,
+    defs: Vec<(str, u32)>,
+    has_migration: bool,
+    migrate_fn: () -> Result<(), str>,
+    now_ms: i64
+) -> Result<TaskRegistryResolution, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let st = harness.get_task_definition_state(task_id)?
+    let def_version: Option<u32> = .None
+    for i in 0..defs.len() {
+        let (n, v) = defs[i].clone()
+        if n == st.name { def_version = .Some(v) }
+    }
+    let .Some(dv) = def_version else {
+        let next = st.clone()
+        next.blocked_reason = .Some("missing_task")
+        harness.save_task_definition_state(next, now_ms)?
+        return .Ok(.StillBlocked { reason: "missing_task" })
+    }
+    if dv < st.version {
+        return .Ok(.StillBlocked { reason: "task_too_old" })
+    }
+    if dv == st.version {
+        if st.blocked_reason is .Some(_) {
+            let next = st.clone()
+            next.blocked_reason = .None
+            next.blocked_version = .None
+            next.blocked_for_definition_version = .None
+            harness.save_task_definition_state(next, now_ms)?
+        }
+        return .Ok(.Unblocked { version: dv })
+    }
+    if st.migration_failed_version == .Some(dv) {
+        return .Ok(.StillBlocked { reason: "migration_failed" })
+    }
+    match harness.task_attempt_migration(task_id, dv, has_migration, migrate_fn, now_ms)? {
+        .Ok(_) => .Ok(.Migrated { version: dv })
+        .Err(msg) => .Err(msg)
+    }
+}
+
+/// Settles an aborted blocked/orphaned task, retiring every task-scoped document atomically.
+pub fn DurableHarness.orphan_task_and_retire_docs(
+    mut harness: DurableHarness,
+    task_id: marrow.cyto_core.TaskId,
+    reason: str,
+    now_ms: i64
+) -> bool
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let snap = match try session_snapshot() {
+        .Ok(s) => s
+        .Err(_) => return false
+    }
+    let .Some(task) = snap.tasks.lookup(task_id) else { return false }
+    if task.state.is_terminal() { return false }
+    let retire_ids: Vec<marrow.cyto_core.DocumentId> = []
+    snap.documents.for_each { _, d =>
+        if d.retired_at is .None {
+            if d.scope is .Task { task_id: tid } && tid == task_id {
+                retire_ids.push(d.id)
+            }
+        }
+    }
+    let terminal = marrow.cyto_core.TaskRecord {
+        id: task.id
+        conversation_id: task.conversation_id
+        parent_task_id: task.parent_task_id
+        kind: task.kind.clone()
+        state: .Terminal { outcome: .Interrupted { reason: reason.clone(), synthetic_result_json: .None } }
+        abort_requested: true
+        background: task.background
+        attempt: task.attempt
+        max_attempts: task.max_attempts
+        created_at_ms: task.created_at_ms
+        updated_at_ms: now_ms
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_task(terminal.clone())
+        for i in 0..retire_ids.len() { wtx.retire_document(retire_ids[i]) }
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    for ri in 0..retire_ids.len() {
+        harness.session.evict_document_cache(retire_ids[ri])
+    }
+    true
+}
+
+/// Scheduler pass over blocked tasks: orphans abort-marked tasks whose definition is missing,
+/// leaves unmarked missing-definition tasks live/pending, and clears blocked state when a
+/// fitting definition is registered.
+pub fn DurableHarness.schedule_blocked_tasks(
+    mut harness: DurableHarness,
+    defs: Vec<(str, u32)>,
+    now_ms: i64
+) -> Vec<marrow.cyto_core.TaskId>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let snap = match try session_snapshot() {
+        .Ok(s) => s
+        .Err(_) => return []
+    }
+    let ids: Vec<marrow.cyto_core.TaskId> = []
+    snap.tasks.for_each { tid, t =>
+        if !t.state.is_terminal() { ids.push(tid) }
+    }
+    let out: Vec<marrow.cyto_core.TaskId> = []
+    for i in 0..ids.len() {
+        let tid = ids[i]
+        let .Some(t) = snap.tasks.lookup(tid) else { continue }
+        let name = task_def_name(t.clone())
+        let found_ver: Option<u32> = .None
+        for di in 0..defs.len() {
+            let (dn, dv) = defs[di].clone()
+            if dn == name { found_ver = .Some(dv) }
+        }
+        if found_ver is .None {
+            if t.abort_requested {
+                if harness.orphan_task_and_retire_docs(tid, "missing_task", now_ms)? {
+                    out.push(tid)
+                }
+            }
+        } else if found_ver is .Some(fv) {
+            let st = harness.get_task_definition_state(tid)?
+            if fv == st.version && st.blocked_reason is .Some(_) {
+                let next = st.clone()
+                next.blocked_reason = .None
+                harness.save_task_definition_state(next, now_ms)?
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub enum HandoverDecision {
+    AcceptedSame { label: str, version: u32 }
+    AcceptedMigrated { label: str, version: u32, phase: str }
+    Rejected { reason: str }
+}
+
+@derive(Eq, Show)
+pub struct HandoverBoundary {
+    pub label: str,
+    pub version: u32,
+    pub phase: str,
+    pub swapped: bool,
+    pub abort_mark_pending: bool,
+}
+
+@derive(Eq, Show)
+pub struct TaskHandoverRuntime {
+    pub task_id: u64,
+    pub active_label: str,
+    pub active_version: u32,
+    pub current_phase: str,
+    pub pending_label: Option<str>,
+    pub pending_version: Option<u32>,
+    pub pending_migration_phase: Option<str>,
+    pub old_invocation_ended: bool,
+    pub abort_mark_pending: bool,
+    pub blocked: bool,
+    pub infos: Vec<str>,
+    pub states: Vec<str>,
+    pub aborted_reason: Option<str>,
+}
+
+pub fn TaskHandoverRuntime.new(task_id: u64, label: str, version: u32, initial_phase: str) -> TaskHandoverRuntime {
+    TaskHandoverRuntime {
+        task_id
+        active_label: label.clone()
+        active_version: version
+        current_phase: initial_phase.clone()
+        pending_label: .None
+        pending_version: .None
+        pending_migration_phase: .None
+        old_invocation_ended: false
+        abort_mark_pending: false
+        blocked: false
+        infos: []
+        states: ["pending", "running"]
+        aborted_reason: .None
+    }
+}
+
+pub fn TaskHandoverRuntime.register_replacement(
+    mut hr: TaskHandoverRuntime,
+    label: str,
+    version: u32,
+    available: bool,
+    has_migration: bool,
+    migrate_fn: () -> Result<str, str>
+) -> HandoverDecision {
+    if !available {
+        hr.infos.push("task_outdated:${hr.task_id}:missing_task")
+        return .Rejected { reason: "missing_task" }
+    }
+    if version < hr.active_version {
+        hr.infos.push("task_outdated:${hr.task_id}:task_too_old")
+        return .Rejected { reason: "task_too_old" }
+    }
+    if version == hr.active_version {
+        hr.pending_label = .Some(label.clone())
+        hr.pending_version = .Some(version)
+        hr.pending_migration_phase = .None
+        return .AcceptedSame { label: label.clone(), version }
+    }
+    if !has_migration {
+        hr.infos.push("task_outdated:${hr.task_id}:migration_failed")
+        return .Rejected { reason: "migration_failed" }
+    }
+    match migrate_fn() {
+        .Err(msg) => {
+            hr.blocked = true
+            hr.infos.push("migration_failed:${hr.task_id}:${msg}")
+            .Rejected { reason: "migration_failed" }
+        }
+        .Ok(phase) => {
+            hr.pending_label = .Some(label.clone())
+            hr.pending_version = .Some(version)
+            hr.pending_migration_phase = .Some(phase.clone())
+            .AcceptedMigrated { label: label.clone(), version, phase }
+        }
+    }
+}
+
+pub fn TaskHandoverRuntime.complete_phase_boundary(
+    mut hr: TaskHandoverRuntime,
+    next_phase: str
+) -> HandoverBoundary {
+    if hr.pending_label is .Some(pl) {
+        let pv = hr.pending_version ?? hr.active_version
+        let phase: str = match hr.pending_migration_phase.clone() { .Some(p) => p.clone(), .None => next_phase.clone() }
+        hr.active_label = pl.clone()
+        hr.active_version = pv
+        hr.current_phase = phase.clone()
+        hr.old_invocation_ended = true
+        hr.pending_label = .None
+        hr.pending_version = .None
+        hr.pending_migration_phase = .None
+        hr.states.push("pending")
+        return HandoverBoundary {
+            label: hr.active_label.clone()
+            version: hr.active_version
+            phase
+            swapped: true
+            abort_mark_pending: hr.abort_mark_pending
+        }
+    }
+    hr.current_phase = next_phase.clone()
+    hr.states.push("running")
+    HandoverBoundary {
+        label: hr.active_label.clone()
+        version: hr.active_version
+        phase: next_phase.clone()
+        swapped: false
+        abort_mark_pending: hr.abort_mark_pending
+    }
+}
+
+pub fn TaskHandoverRuntime.mark_abort_during_handover(mut hr: TaskHandoverRuntime) -> () {
+    hr.abort_mark_pending = true
+    hr.states.push("pending+mark")
+}
+
+pub fn TaskHandoverRuntime.check_old_runtime_commit(hr: TaskHandoverRuntime) -> Result<(), str> {
+    if hr.old_invocation_ended { return .Err("invocation has ended") }
+    .Ok(())
+}
+
+pub fn TaskHandoverRuntime.begin_new_definition_abort(mut hr: TaskHandoverRuntime) -> () {
+    hr.states.push("running+mark")
+}
+
+pub fn TaskHandoverRuntime.finish_new_definition_abort(
+    mut hr: TaskHandoverRuntime,
+    reason: str
+) -> marrow.cyto_core.TaskOutcome {
+    hr.aborted_reason = .Some(reason.clone())
+    hr.states.push("terminal+mark")
+    .Aborted { forced: false, reason: reason.clone() }
+}
+
+@derive(Eq, Show)
+pub struct HarnessOpenCleanup {
+    pub failed: bool,
+    pub session_closed: bool,
+    pub error: Option<str>,
+}
+
+/// Opens a Harness with a registry subscription and reconcile step; if reconcile fails the
+/// subscription is released and the Session is closed.
+pub fn DurableHarness.open_with_registry_cleanup(
+    owner_id: str,
+    now_ms: i64,
+    lease_ttl_ms: i64,
+    sip_key: std.crypto.SipKey,
+    subscribe: () -> u64,
+    unsubscribe: () -> (),
+    reconcile: () -> Result<(), str>
+) -> Result<DurableHarness, HarnessOpenCleanup>
+    needs { marrow.cyto_store.DurableStore }
+{
+    let _sub = subscribe()
+    let harness = match try DurableHarness.open(owner_id, now_ms, lease_ttl_ms, sip_key) {
+        .Ok(h) => h
+        .Err(e) => {
+            unsubscribe()
+            return .Err(HarnessOpenCleanup {
+                failed: true
+                session_closed: false
+                error: .Some("$e")
+            })
+        }
+    }
+    match reconcile() {
+        .Ok(()) => .Ok(harness)
+        .Err(msg) => {
+            unsubscribe()
+            harness.session.close("open failed")
+            .Err(HarnessOpenCleanup {
+                failed: true
+                session_closed: true
+                error: .Some(msg)
+            })
+        }
+    }
+}
+
+pub const TASK_TIMING_DOC_KIND: str = "durable.task_timing"
+
+@derive(Eq, Show, std.Json)
+pub struct TaskTimingDoc {
+    pub task_id: u64,
+    pub started_at_ms: Option<i64>,
+    pub ended_at_ms: Option<i64>,
+}
+
+pub fn DurableHarness.get_task_timing(
+    harness: DurableHarness,
+    task_id: marrow.cyto_core.TaskId
+) -> Option<TaskTimingDoc>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let snap = session_snapshot()?
+    let found: Option<TaskTimingDoc> = .None
+    snap.documents.for_each { _, d =>
+        if d.retired_at is .None && d.kind == TASK_TIMING_DOC_KIND && d.key == "${task_id.raw}" {
+            if (try std.json.decode<TaskTimingDoc>(d.value_json)) is .Ok(t) { found = .Some(t) }
+        }
+    }
+    found
+}
+
+pub fn DurableHarness.begin_task_timing(
+    mut harness: DurableHarness,
+    task_id: marrow.cyto_core.TaskId,
+    now_ms: i64
+) -> TaskTimingDoc
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let snap = session_snapshot()?
+    let .Some(task) = snap.tasks.lookup(task_id) else { return TaskTimingDoc { task_id: task_id.raw, started_at_ms: .Some(now_ms), ended_at_ms: .None } }
+    let prev = harness.get_task_timing(task_id)?
+    let started: Option<i64> = match prev {
+        .Some(p) if p.started_at_ms is .Some(_) => p.started_at_ms
+        _ => Option.Some(now_ms)
+    }
+    let timing = TaskTimingDoc { task_id: task_id.raw, started_at_ms: started, ended_at_ms: .None }
+    let _ = harness.session.put_document(
+        TASK_TIMING_DOC_KIND,
+        false,
+        "${task_id.raw}",
+        .Conversation { conversation_id: task.conversation_id },
+        std.json.encode(timing),
+        now_ms
+    )?
+    timing
+}
+
+pub fn DurableHarness.complete_task_timing(
+    mut harness: DurableHarness,
+    task_id: marrow.cyto_core.TaskId,
+    outcome: marrow.cyto_core.TaskOutcome,
+    now_ms: i64
+) -> TaskCompleteOutcome
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let snap = session_snapshot()?
+    let .Some(task) = snap.tasks.lookup(task_id) else { return .HeldCompleting { task_id, outcome: outcome.clone() } }
+    let conv_id = task.conversation_id
+    let out = harness.try_complete_task(task_id, outcome.clone(), now_ms)?
+    let prev = harness.get_task_timing(task_id)?
+    let started: Option<i64> = match prev {
+        .Some(p) => p.started_at_ms
+        .None => Option.Some(now_ms)
+    }
+    let timing = TaskTimingDoc { task_id: task_id.raw, started_at_ms: started, ended_at_ms: .Some(now_ms) }
+    let _ = harness.session.put_document(
+        TASK_TIMING_DOC_KIND,
+        false,
+        "${task_id.raw}",
+        .Conversation { conversation_id: conv_id },
+        std.json.encode(timing),
+        now_ms
+    )?
+    out
+}

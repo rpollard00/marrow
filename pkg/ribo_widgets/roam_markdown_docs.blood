@@ -1,0 +1,804 @@
+/// Markdown Documents plugin domain logic (`apps/roam/plugins/markdown-documents`):
+/// - `words_in`, `match_at`, `count_starting`, `cut_quote_utf16`, `spaced_text` (`source-range.ts`)
+/// - Message catalog (`messages.ts`)
+/// - `document_ticks`, `DocumentStore`: make/read/write (single differing stretch)/edit (atomic,
+///   exact-once), 2 MiB UTF-8 byte cap & 2 Mi UTF-16 unit cap, live None-row denial,
+///   comment send escaping, `QUOTE_MAX` cut avoiding surrogate halves, per-document idempotent
+///   request IDs, reader/above-session/bad-lineage/split-surrogate/SAID_MAX refusals (`server.ts`, `sends.ts`)
+/// - Document tool switches & mention expansion with budget cut (`document-tools.ts`, `worker.ts`).
+namespace marrow.ribo_widgets
+
+pub const DOCUMENT_BYTES_MAX: u64 = 2u64 * 1024u64 * 1024u64
+pub const DOCUMENT_EDITS_MAX: u64 = 100u64
+pub const DOCUMENT_COMMENT_MAX: u64 = 4000u64
+pub const DOCUMENT_COMMENTS_MAX: u64 = 50u64
+pub const DOCUMENT_QUOTE_MAX: u64 = 2000u64
+pub const DOCUMENT_SAID_MAX: u64 = 100000u64
+priv const MD_STEPS_MAX: u64 = 2000000u64
+
+// ---------------------------------------------------------------------------
+// Message Catalog (`messages.ts`)
+// ---------------------------------------------------------------------------
+
+pub struct MdDocumentsMessages {
+    pub entries: Map<str, str>
+}
+
+pub fn md_documents_default_messages() -> MdDocumentsMessages {
+    let m: Map<str, str> = Map.new()
+    m.insert("kindTitle", "Document")
+    m.insert("tickRead", "Read")
+    m.insert("tickWrite", "Write")
+    m.insert("view", "Document")
+    m.insert("edit", "Edit")
+    m.insert("done", "Done")
+    m.insert("source", "Markdown")
+    m.insert("empty", "This document is empty.")
+    m.insert("unsaved", "These comments can't be kept on this device.")
+    m.insert("comment", "Comment")
+    m.insert("commentLabel", "Your comment")
+    m.insert("add", "Add")
+    m.insert("cancel", "Cancel")
+    m.insert("deleted", "Its text was deleted.")
+    m.insert("send", "Send")
+    m.insert("clear", "Clear all")
+    m.insert("remove", "Remove")
+    m.insert("tooLarge", "The document would be larger than 2 MiB.")
+    m.insert("noSession", "Comments go to the agent of the session a document is in: this one is in none.")
+    m.insert("mayNotSend", "You may not send messages to this session's agent.")
+    m.insert("tooLong", "These comments are too long to send at once: send fewer.")
+    m.insert("cannotAdd", "This comment can't be added now: the comments to send changed. Send or clear them first.")
+    m.insert("toolsTitle", "Document tools")
+    m.insert("toolsNote", "Agents write documents with you: plans, reports, notes.")
+    m.insert("toolsHidden", "Disabled here: agents here and below get no document tools.")
+    m.insert("toolRead", "Read documents")
+    m.insert("toolWrite", "Rewrite documents")
+    m.insert("toolWriteLine", "Replaces the whole text at once.")
+    m.insert("toolEdit", "Edit documents")
+    m.insert("toolEditLine", "Changes parts of the text.")
+    m.insert("toolMake", "Make documents")
+    MdDocumentsMessages { entries: m }
+}
+
+pub fn md_comments_label(count: u64) -> str {
+    if count == 1u64 { "1 comment to send" } else { "$count comments to send" }
+}
+
+pub fn md_message_render(primary: view MdDocumentsMessages, fallback: view MdDocumentsMessages, key: str) -> Option<str> {
+    if primary.entries.lookup(key) is .Some(v) {
+        return .Some(v)
+    }
+    fallback.entries.lookup(key)
+}
+
+// ---------------------------------------------------------------------------
+// Source-Range Resolution (`source-range.ts`)
+// ---------------------------------------------------------------------------
+
+priv fn is_inline_markup(b: u8) -> bool {
+    b == '*' || b == '_' || b == '`' || b == '~' || b == '[' || b == ']' || b == '\\' || b == '<' || b == '>'
+}
+
+priv fn is_line_markup(b: u8) -> bool {
+    b == '-' || b == '+' || b == '#' || b == '|'
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+pub fn spaced_text(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let prev_ws = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if is_ws_byte(b) {
+            if !prev_ws {
+                out.push_byte(' ')
+                prev_ws = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_ws = false
+        }
+    }
+    match try out.to_str() { .Ok(v) => v, .Err(_) => text.clone() }
+}
+
+pub fn count_starting(text: str, words: str, before: u64) -> u64 {
+    if words.len() == 0u64 { return 0u64 }
+    let found: u64 = 0u64
+    let at: u64 = 0u64
+    while at < before && at < text.len() {
+        let hit = match try text.find_from(words, at) {
+            .Ok(pos) => pos
+            .Err(_) => { break }
+        }
+        if hit >= before { break }
+        found += 1u64
+        at = hit + 1u64
+    }
+    found
+}
+
+/// Cut `text` to at most `max_units` UTF-16 code units, never between a surrogate pair's halves.
+pub fn cut_quote_utf16(text: str, max_units: u64) -> str {
+    let total = doc_utf16_len(text)
+    if total <= max_units { return text.clone() }
+    let units: u64 = 0u64
+    let byte_end: u64 = 0u64
+    let n = text.len()
+    while byte_end < n {
+        let d = std.text.decode_char(text, byte_end)
+        let w = if d.c > 0xFFFFu32 { 2u64 } else { 1u64 }
+        if units + w > max_units { break }
+        units += w
+        byte_end += d.len
+    }
+    text[0u64..byte_end].clone()
+}
+
+/// Cut `text` to at most `max_units` UTF-16 code units, appending `…` if truncated, never splitting a surrogate pair.
+pub fn cut_quote_ellipsis(text: str, max_units: u64) -> str {
+    let total = doc_utf16_len(text)
+    if total <= max_units { return text.clone() }
+    let kept = cut_quote_utf16(text, max_units)
+    "$kept…"
+}
+
+priv struct HiddenSpan {
+    pub start: u64
+    pub end: u64
+}
+
+priv fn closing_paren(source: str, open: u64) -> Option<u64> {
+    let depth: u64 = 0u64
+    let at = open
+    let n = source.len()
+    while at < n && source.byte(at) != '\n' {
+        let b = source.byte(at)
+        if b == '(' {
+            depth += 1u64
+        } else if b == ')' {
+            depth -= 1u64
+            if depth == 0u64 { return .Some(at + 1u64) }
+        }
+        at += 1u64
+    }
+    .None
+}
+
+priv fn match_fence_prefix(line: str) -> Option<u64> {
+    let i: u64 = 0u64
+    let n = line.len()
+    while i < n && i < 3u64 && line.byte(i) == ' ' { i += 1u64 }
+    if i >= n { return .None }
+    let ch = line.byte(i)
+    if ch != '`' && ch != '~' { return .None }
+    let run = i
+    while run < n && line.byte(run) == ch { run += 1u64 }
+    if run - i >= 3u64 { .Some(run) } else { .None }
+}
+
+priv fn match_ref_def(line: str) -> bool {
+    let i: u64 = 0u64
+    let n = line.len()
+    while i < n && i < 3u64 && line.byte(i) == ' ' { i += 1u64 }
+    if i >= n || line.byte(i) != '[' { return false }
+    let j = i + 1u64
+    while j < n && line.byte(j) != ']' { j += 1u64 }
+    if j == i + 1u64 || j + 1u64 >= n { return false }
+    line.byte(j) == ']' && line.byte(j + 1u64) == ':'
+}
+
+priv fn match_list_mark_prefix(line: str) -> Option<u64> {
+    let i: u64 = 0u64
+    let n = line.len()
+    while i < n && is_ws_byte(line.byte(i)) { i += 1u64 }
+    if i >= n { return .None }
+    let b = line.byte(i)
+    if b == '-' || b == '+' || b == '*' {
+        if i + 1u64 < n && is_ws_byte(line.byte(i + 1u64)) {
+            return .Some(i + 2u64)
+        }
+        return .None
+    }
+    if b >= '0' && b <= '9' {
+        let d = i
+        while d < n && (d - i) < 9u64 && line.byte(d) >= '0' && line.byte(d) <= '9' { d += 1u64 }
+        if d + 1u64 < n && (line.byte(d) == '.' || line.byte(d) == ')') && is_ws_byte(line.byte(d + 1u64)) {
+            return .Some(d + 2u64)
+        }
+    }
+    .None
+}
+
+priv fn hidden_spans(source: str) -> Vec<HiddenSpan> {
+    let spans: Vec<HiddenSpan> = []
+    let n = source.len()
+    let at: u64 = 0u64
+    while at < n {
+        if source.byte(at) == ']' && at + 1u64 < n && source.byte(at + 1u64) == '(' {
+            if closing_paren(source, at + 1u64) is .Some(end) {
+                spans.push(HiddenSpan { start: at + 1u64, end })
+            }
+        } else if source.byte(at) == '!' && at + 1u64 < n && source.byte(at + 1u64) == '[' {
+            let k = at + 2u64
+            while k < n && source.byte(k) != ']' && source.byte(k) != '\n' { k += 1u64 }
+            if k < n && source.byte(k) == ']' {
+                spans.push(HiddenSpan { start: at + 2u64, end: k })
+            }
+        }
+        if at == 0u64 || source.byte(at - 1u64) == '\n' {
+            let le = at
+            while le < n && source.byte(le) != '\n' { le += 1u64 }
+            let line = source[at..le].clone()
+            if match_fence_prefix(line) is .Some(fence_end) {
+                spans.push(HiddenSpan { start: at + fence_end, end: le })
+            } else if match_ref_def(line) {
+                spans.push(HiddenSpan { start: at, end: le })
+            } else if match_list_mark_prefix(line) is .Some(mark_end) {
+                spans.push(HiddenSpan { start: at, end: at + mark_end })
+            }
+        }
+        at += 1u64
+    }
+    spans.sort_by { a, b =>
+        if a.start < b.start { .Less }
+        else if a.start > b.start { .Greater }
+        else { .Equal }
+    }
+    spans
+}
+
+priv fn within_hidden(spans: [HiddenSpan], at: u64) -> bool {
+    for sp in spans {
+        if at < sp.start { return false }
+        if at >= sp.start && at < sp.end { return true }
+    }
+    false
+}
+
+priv fn match_item_number_at(source: str, at: u64) -> Option<u64> {
+    let n = source.len()
+    let d = at
+    while d < n && (d - at) < 9u64 && source.byte(d) >= '0' && source.byte(d) <= '9' { d += 1u64 }
+    if d == at || d >= n { return .None }
+    let sep = source.byte(d)
+    if sep == '.' || sep == ')' {
+        return .Some(d + 1u64 - at)
+    }
+    .None
+}
+
+priv fn past_space(source: str, from: u64, mut steps: u64) -> (u64, u64) {
+    let at = from
+    let n = source.len()
+    let line_start = from > 0u64 && source.byte(from - 1u64) == '\n'
+    while at < n {
+        steps += 1u64
+        let b = source.byte(at)
+        if is_ws_byte(b) || is_inline_markup(b) || is_line_markup(b) {
+            if b == '\n' { line_start = true }
+            at += 1u64
+            continue
+        }
+        if line_start {
+            if match_item_number_at(source, at) is .Some(len) {
+                at += len
+                line_start = false
+                continue
+            }
+        }
+        break
+    }
+    (at, steps)
+}
+
+priv fn matched_from(source: str, start: u64, words: str, mut steps: u64) -> (Option<u64>, u64) {
+    let at = start
+    let n = source.len()
+    let wn = words.len()
+    for idx in 0..wn {
+        let wanted = words.byte(idx)
+        if wanted == ' ' {
+            let from = at
+            let (next_at, next_steps) = past_space(source, at, mut steps)
+            at = next_at
+            steps = next_steps
+            if at == from { return (.None, steps) }
+            continue
+        }
+        while at < n && source.byte(at) != wanted && is_inline_markup(source.byte(at)) {
+            at += 1u64
+            steps += 1u64
+        }
+        steps += 1u64
+        if at >= n || source.byte(at) != wanted {
+            return (.None, steps)
+        }
+        at += 1u64
+    }
+    (.Some(at), steps)
+}
+
+pub fn words_in(source: str, words: str, occurrence: u64) -> Option<(u64, u64)> {
+    if words.len() == 0u64 { return .None }
+    let hidden = hidden_spans(source)
+    let steps: u64 = 0u64
+    let seen: u64 = 0u64
+    let n = source.len()
+    for start in 0..n {
+        steps += 1u64
+        if steps > MD_STEPS_MAX { return .None }
+        if source.byte(start) != words.byte(0u64) || within_hidden(hidden.view_of(), start) {
+            continue
+        }
+        let (end_opt, next_steps) = matched_from(source, start, words, mut steps)
+        steps = next_steps
+        if steps > MD_STEPS_MAX { return .None }
+        if end_opt is .Some(end) {
+            if seen == occurrence { return .Some((start, end)) }
+            seen += 1u64
+        }
+    }
+    .None
+}
+
+pub fn match_at(source: str, words: str, target_at: u64) -> Option<(u64, u64)> {
+    if words.len() == 0u64 { return .None }
+    let hidden = hidden_spans(source)
+    let steps: u64 = 0u64
+    let seen: u64 = 0u64
+    let n = source.len()
+    for start in 0..n {
+        if start > target_at { return .None }
+        steps += 1u64
+        if steps > MD_STEPS_MAX { return .None }
+        if source.byte(start) != words.byte(0u64) || within_hidden(hidden.view_of(), start) {
+            continue
+        }
+        let (end_opt, next_steps) = matched_from(source, start, words, mut steps)
+        steps = next_steps
+        if steps > MD_STEPS_MAX { return .None }
+        if end_opt is .Some(end) {
+            if start == target_at { return .Some((seen, end)) }
+            seen += 1u64
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Document Kind Permissions & Store (`contract.ts`, `server.ts`, `sends.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum DocumentTick {
+    Read
+    Write
+}
+
+pub fn document_ticks(role: RoamRole) -> Vec<DocumentTick> {
+    match role {
+        .None => []
+        .Viewer => [.Read]
+        .Participant | .Editor | .Admin => [.Read, .Write]
+    }
+}
+
+pub fn document_granted_members(role: RoamRole) -> Vec<str> {
+    let ticks = document_ticks(role)
+    let out: Vec<str> = []
+    for t in ticks {
+        match t {
+            .Read => {
+                out.push("read")
+                out.push("readText")
+                out.push("send")
+                out.push("text")
+                out.push("textCursors")
+                out.push("textOpen")
+                out.push("textSelect")
+            }
+            .Write => {
+                out.push("edit")
+                out.push("textEdit")
+                out.push("write")
+                out.push("writeText")
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn can_make_document(role: RoamRole) -> bool {
+    match role {
+        .Editor | .Admin => true
+        _ => false
+    }
+}
+
+pub struct DocumentEdit {
+    pub old_text: str
+    pub new_text: str
+}
+
+pub struct DocumentDiff {
+    pub start: u64
+    pub delete_len: u64
+    pub insert_text: str
+}
+
+/// Computes the single differing stretch between `old_text` and `new_text` (shared prefix/suffix stripped).
+pub fn minimal_document_diff(old_text: str, new_text: str) -> DocumentDiff {
+    let o_len = old_text.len()
+    let n_len = new_text.len()
+    let prefix: u64 = 0u64
+    let min_len = std.num.min(o_len, n_len)
+    while prefix < min_len && old_text.byte(prefix) == new_text.byte(prefix) {
+        prefix += 1u64
+    }
+    // Snap prefix back to UTF-8 char boundary.
+    prefix = old_text.floor_char_boundary(prefix)
+    let suffix: u64 = 0u64
+    while suffix < (o_len - prefix) && suffix < (n_len - prefix) &&
+          old_text.byte(o_len - 1u64 - suffix) == new_text.byte(n_len - 1u64 - suffix) {
+        suffix += 1u64
+    }
+    let old_end = o_len - suffix
+    let new_end = n_len - suffix
+    while old_end < o_len && !old_text.is_char_boundary(old_end) { old_end += 1u64 }
+    while new_end < n_len && !new_text.is_char_boundary(new_end) { new_end += 1u64 }
+    DocumentDiff {
+        start: prefix
+        delete_len: old_end - prefix
+        insert_text: new_text[prefix..new_end].clone()
+    }
+}
+
+priv fn md_count_occurrences(haystack: str, needle: str) -> (u64, u64) {
+    if needle.len() == 0u64 { return (0u64, 0u64) }
+    let count: u64 = 0u64
+    let first: u64 = 0u64
+    let at: u64 = 0u64
+    while at <= haystack.len() {
+        let pos = match try haystack.find_from(needle, at) {
+            .Ok(p) => p
+            .Err(_) => { break }
+        }
+        if count == 0u64 { first = pos }
+        count += 1u64
+        if count >= 2u64 { return (count, first) }
+        at = pos + needle.len()
+    }
+    (count, first)
+}
+
+pub fn apply_document_edits(current: str, edits: [DocumentEdit]) -> Result<str, str> {
+    if edits.len() == 0u64 || edits.len() > DOCUMENT_EDITS_MAX {
+        return .Err("invalid: edits count out of bounds")
+    }
+    let next = current.clone()
+    for ed in edits {
+        if ed.old_text.len() == 0u64 {
+            return .Err("invalid: empty old text")
+        }
+        let (cnt, pos) = md_count_occurrences(next, ed.old_text)
+        if cnt == 0u64 {
+            return .Err("textNotFound: \"${ed.old_text}\"")
+        }
+        if cnt > 1u64 {
+            return .Err("textNotUnique: text: a replacement's old text is in the text more than once (give more of it): \"${ed.old_text}\"")
+        }
+        let before = next[0u64..pos].clone()
+        let after = next[(pos + ed.old_text.len())..next.len()].clone()
+        let b = std.bytes.Bytes.with_capacity(before.len() + ed.new_text.len() + after.len())
+        b.push_str(before)
+        b.push_str(ed.new_text)
+        b.push_str(after)
+        next = b.to_str() catch { _ => { return .Err("invalid: malformed utf8") } }
+    }
+    if next.len() > DOCUMENT_BYTES_MAX {
+        return .Err("tooLarge: The document would be larger than 2 MiB.")
+    }
+    .Ok(next)
+}
+
+pub struct DocumentCommentInput {
+    pub quote: Option<str>
+    pub deleted: bool
+    pub lineage_ok: bool = true
+    pub ids_ok: bool = true
+    pub splits_surrogate: bool = false
+    pub text: str
+}
+
+pub struct DocumentSentEntry {
+    pub request_key: str
+    pub document: str
+    pub name: str
+    pub author_id: str
+    pub author_name: str
+    pub xml: str
+    pub quotes: Vec<(str, bool, str)>
+}
+
+priv fn escape_xml_doc(text: str) -> str {
+    let s = text.replace("&", "&amp;")
+    let s2 = s.replace("\"", "&quot;")
+    let s3 = s2.replace("<", "&lt;")
+    s3.replace(">", "&gt;")
+}
+
+pub fn format_document_comments_xml(doc_id: str, name: str, comments: [(str, bool, str)]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<document-comments document=\"")
+    b.push_str(escape_xml_doc(doc_id))
+    b.push_str("\" name=\"")
+    b.push_str(escape_xml_doc(name))
+    b.push_str("\">\n")
+    for i in 0..comments.len() {
+        let (q, is_del, txt) = comments[i]
+        if is_del {
+            b.push_str("<comment deleted=\"true\">\n<text>")
+            b.push_str(escape_xml_doc(txt))
+            b.push_str("</text>\n</comment>")
+        } else {
+            b.push_str("<comment>\n<quote>")
+            b.push_str(escape_xml_doc(q))
+            b.push_str("</quote>\n<text>")
+            b.push_str(escape_xml_doc(txt))
+            b.push_str("</text>\n</comment>")
+        }
+        b.push_byte('\n')
+    }
+    b.push_str("</document-comments>")
+    match try b.to_str() { .Ok(v) => v, .Err(_) => "" }
+}
+
+priv struct DocRecord {
+    pub id: str
+    pub name: str
+    pub workspace: str
+    pub in_session: bool
+    pub text: str
+    pub roles: Map<str, RoamRole>
+    pub retired: bool
+}
+
+pub struct DocumentStore {
+    priv docs: Map<str, DocRecord>
+    pub sends: Vec<DocumentSentEntry>
+    priv send_keys: Set<str>
+    pub last_diff: Option<DocumentDiff>
+}
+
+pub fn DocumentStore.new() -> DocumentStore {
+    DocumentStore {
+        docs: Map.new()
+        sends: []
+        send_keys: Set.new()
+        last_diff: .None
+    }
+}
+
+pub fn DocumentStore.make(
+    mut s: DocumentStore,
+    id: str,
+    name: str,
+    workspace: str,
+    in_session: bool,
+    markdown: Option<str>,
+    creator_role: RoamRole
+) -> Result<str, str> {
+    if !can_make_document(creator_role) {
+        return .Err("forbidden: requires Editor role")
+    }
+    let initial = match markdown {
+        .Some(t) => t.clone()
+        .None => ""
+    }
+    if initial.len() > DOCUMENT_BYTES_MAX {
+        return .Err("tooLarge: The document would be larger than 2 MiB.")
+    }
+    s.docs.insert(id.clone(), DocRecord {
+        id: id.clone()
+        name: name.clone()
+        workspace: workspace.clone()
+        in_session
+        text: initial
+        roles: Map.new()
+        retired: false
+    })
+    .Ok(id.clone())
+}
+
+pub fn DocumentStore.set_role(mut s: DocumentStore, id: str, caller_key: str, role: RoamRole) {
+    if s.docs.remove(id) is .Some(rec) {
+        rec.roles.insert(caller_key.clone(), role)
+        s.docs.insert(id.clone(), rec)
+    }
+}
+
+pub fn DocumentStore.role_of(s: DocumentStore, id: str, caller_key: str) -> RoamRole {
+    match s.docs.get_view(id) {
+        .Some(rec) => rec.roles.lookup(caller_key) ?? .None
+        .None => .None
+    }
+}
+
+pub fn DocumentStore.retire(mut s: DocumentStore, id: str) {
+    // Idempotent: retiring an already-retired or absent document succeeds safely.
+    if s.docs.remove(id) is .Some(rec) {
+        rec.retired = true
+        s.docs.insert(id.clone(), rec)
+    }
+}
+
+pub fn DocumentStore.read_text(s: DocumentStore, id: str, role: RoamRole) -> Result<str, str> {
+    if role == .None { return .Err("forbidden: no role") }
+    let .Some(rec) = s.docs.get_view(id) else { return .Err("gone: no such document") }
+    if rec.retired { return .Err("gone: document retired") }
+    .Ok(rec.text.clone())
+}
+
+pub fn DocumentStore.write_text(mut s: DocumentStore, id: str, new_markdown: str, role: RoamRole) -> Result<DocumentDiff, str> {
+    match role {
+        .Participant | .Editor | .Admin => ()
+        .Viewer => { return .Err("forbidden: you may read $id but not write it (pi__things__workspace__ask_elevation asks for Admin for your session or a place above it)") }
+        .None => { return .Err("forbidden: no role") }
+    }
+    if new_markdown.len() > DOCUMENT_BYTES_MAX {
+        return .Err("tooLarge: The document would be larger than 2 MiB.")
+    }
+    let .Some(rec) = s.docs.remove(id) else { return .Err("gone: no such document") }
+    let diff = minimal_document_diff(rec.text, new_markdown)
+    rec.text = new_markdown.clone()
+    s.docs.insert(id.clone(), rec)
+    s.last_diff = .Some(DocumentDiff { start: diff.start, delete_len: diff.delete_len, insert_text: diff.insert_text.clone() })
+    .Ok(diff)
+}
+
+pub fn DocumentStore.edit(mut s: DocumentStore, id: str, edits: [DocumentEdit], role: RoamRole) -> Result<(), str> {
+    match role {
+        .Participant | .Editor | .Admin => ()
+        .Viewer => { return .Err("forbidden: you may read $id but not write it (pi__things__workspace__ask_elevation asks for Admin for your session or a place above it)") }
+        .None => { return .Err("forbidden: no role") }
+    }
+    let .Some(rec) = s.docs.remove(id) else { return .Err("gone: no such document") }
+    let updated = match apply_document_edits(rec.text, edits) {
+        .Ok(t) => t
+        .Err(e) => {
+            s.docs.insert(id.clone(), rec)
+            return .Err(e)
+        }
+    }
+    rec.text = updated
+    s.docs.insert(id.clone(), rec)
+    .Ok(())
+}
+
+pub fn DocumentStore.check_typing_units(s: DocumentStore, id: str, add_utf16_units: u64) -> Result<(), str> {
+    let .Some(rec) = s.docs.get_view(id) else { return .Err("gone: no such document") }
+    let cur_units = doc_utf16_len(rec.text)
+    if cur_units + add_utf16_units > DOCUMENT_BYTES_MAX {
+        return .Err("textTooLong: past 2 Mi code units")
+    }
+    .Ok(())
+}
+
+pub fn DocumentStore.send_comments(
+    mut s: DocumentStore,
+    principal: RoamPrincipal,
+    id: str,
+    seen_depth: u64,
+    can_send_to_agent: bool,
+    comments: [DocumentCommentInput],
+    request_id: str
+) -> Result<(), str> {
+    let (author_id, author_name) = match principal {
+        .Person { id: pid, name: pname, .. } => (pid.clone(), pname.clone())
+        _ => { return .Err("forbidden: markdown-documents: only a person sends comments") }
+    }
+    let .Some(rec) = s.docs.get_view(id) else { return .Err("gone: no such document") }
+    if !rec.in_session || seen_depth != 0u64 {
+        return .Err("noSession: Comments go to the agent of the session a document is in: this one is in none.")
+    }
+    if !can_send_to_agent {
+        return .Err("mayNotSend: You may not send messages to this session's agent.")
+    }
+    if comments.len() == 0u64 || comments.len() > DOCUMENT_COMMENTS_MAX {
+        return .Err("invalid: comments count out of bounds")
+    }
+    let processed: Vec<(str, bool, str)> = []
+    for c in comments {
+        if !c.lineage_ok { return .Err("textMoved: anchor lineage has been left") }
+        if !c.ids_ok { return .Err("invalid: anchor names unknown ids") }
+        if c.splits_surrogate { return .Err("textSplitsCharacter: anchor end splits surrogate pair") }
+        if c.deleted {
+            processed.push(("", true, c.text.clone()))
+        } else {
+            let raw_q = c.quote ?? ""
+            processed.push((cut_quote_ellipsis(raw_q, DOCUMENT_QUOTE_MAX), false, c.text.clone()))
+        }
+    }
+    let xml = format_document_comments_xml(rec.id, rec.name, processed.view_of())
+    let cp_count: u64 = 0u64
+    for _ in xml.chars() { cp_count += 1u64 }
+    if cp_count > DOCUMENT_SAID_MAX {
+        return .Err("tooLong: These comments are too long to send at once: send fewer.")
+    }
+    let req_key = "${rec.id}:$request_id"
+    if !s.send_keys.insert(req_key.clone()) {
+        return .Ok(())
+    }
+    s.sends.push(DocumentSentEntry {
+        request_key: req_key
+        document: rec.id.clone()
+        name: rec.name.clone()
+        author_id
+        author_name
+        xml
+        quotes: processed
+    })
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Document Tools Switches & Mention Expansion (`document-tools.ts`, `worker.ts`)
+// ---------------------------------------------------------------------------
+
+pub struct DocumentToolsSwitches {
+    pub read_on: bool = true
+    pub write_on: bool = true
+    pub edit_on: bool = true
+    pub make_on: bool = true
+    pub manage_on: bool = true
+    pub set_enabled: bool = true
+    pub shows_things: bool = true
+}
+
+pub fn DocumentToolsSwitches.callable_tools(sw: DocumentToolsSwitches) -> Vec<str> {
+    if !sw.set_enabled || !sw.shows_things {
+        return []
+    }
+    let out: Vec<str> = []
+    if sw.edit_on { out.push("pi__markdown_documents__document__edit") }
+    if sw.make_on { out.push("pi__markdown_documents__document__make") }
+    if sw.read_on { out.push("pi__markdown_documents__document__read") }
+    if sw.write_on { out.push("pi__markdown_documents__document__write") }
+    if sw.manage_on {
+        out.push("pi__markdown_documents__tools__config")
+        out.push("pi__markdown_documents__tools__make")
+        out.push("pi__markdown_documents__tools__switch")
+    }
+    out
+}
+
+pub fn DocumentToolsSwitches.codemode_namespace(sw: DocumentToolsSwitches) -> Option<str> {
+    if sw.callable_tools().len() == 0u64 { .None } else { .Some("pi__markdown_documents__document") }
+}
+
+pub fn expand_document_mention(text: str, budget_bytes: u64, budget_lines: u64) -> (str, Option<str>) {
+    let header = "Text now:\n"
+    let avail_bytes = if budget_bytes > header.len() { budget_bytes - header.len() } else { 0u64 }
+    let kept = cut_mention_text(text, budget_lines, avail_bytes)
+    if kept.text == text {
+        ("$header${kept.text}", .None)
+    } else {
+        let total_lines = count_text_lines(text)
+        let left_lines = if total_lines > kept.lines { total_lines - kept.lines } else { 1u64 }
+        ("$header${kept.text}", .Some("$left_lines more lines; pi__markdown_documents__document__read gives the whole document"))
+    }
+}
+
+priv fn count_text_lines(text: str) -> u64 {
+    if text.len() == 0u64 { return 0u64 }
+    let count: u64 = 1u64
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' { count += 1u64 }
+    }
+    count
+}

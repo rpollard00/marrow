@@ -14,12 +14,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/inotify.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1273,4 +1276,644 @@ int32_t bp_roam_net_wait_pid_status(int32_t pid, int32_t *out_signal) {
     }
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     return -1;
+}
+
+/* ============================================================================
+ * 5. Wave 23A: POSIX Process Runner, inotify Watcher, Chunked SHA-256, mkdtemp,
+ *    and Linux PTY Spawner
+ * ============================================================================ */
+
+static int32_t read_u32_le(const uint8_t *p) {
+    return (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24));
+}
+
+static char **decode_lp_strings(const uint8_t *buf, uint64_t len, uint64_t count, char *prefix0) {
+    if (count > 4096u) return NULL;
+    uint64_t extra = prefix0 ? 1u : 0u;
+    char **arr = (char **)calloc((size_t)(count + extra + 1u), sizeof(char *));
+    if (!arr) return NULL;
+    uint64_t out_i = 0;
+    if (prefix0) {
+        arr[out_i++] = strdup(prefix0);
+        if (!arr[0]) { free(arr); return NULL; }
+    }
+    uint64_t pos = 0;
+    for (uint64_t i = 0; i < count; i++) {
+        if (pos + 4u > len) goto fail;
+        uint32_t slen = (uint32_t)read_u32_le(buf + pos);
+        pos += 4u;
+        if (pos + (uint64_t)slen > len) goto fail;
+        if (slen > 0u && memchr(buf + pos, '\0', (size_t)slen) != NULL) goto fail;
+        char *s = (char *)malloc((size_t)slen + 1u);
+        if (!s) goto fail;
+        if (slen > 0u) memcpy(s, buf + pos, (size_t)slen);
+        s[slen] = '\0';
+        arr[out_i++] = s;
+        pos += (uint64_t)slen;
+    }
+    arr[out_i] = NULL;
+    return arr;
+fail:
+    for (uint64_t j = 0; j < out_i; j++) free(arr[j]);
+    free(arr);
+    return NULL;
+}
+
+static void free_str_array(char **arr) {
+    if (!arr) return;
+    for (size_t i = 0; arr[i] != NULL; i++) free(arr[i]);
+    free(arr);
+}
+
+static int32_t resolve_in_path(const char *file, char *const envp[], char *out, size_t cap) {
+    if (!file || file[0] == '\0') return -ENOENT;
+    if (strchr(file, '/') != NULL) {
+        size_t fl = strlen(file);
+        if (fl + 1u > cap) return -ENAMETOOLONG;
+        memcpy(out, file, fl + 1u);
+        return 0;
+    }
+    const char *path_env = NULL;
+    if (envp) {
+        for (size_t i = 0; envp[i] != NULL; i++) {
+            if (strncmp(envp[i], "PATH=", 5) == 0) {
+                path_env = envp[i] + 5;
+                break;
+            }
+        }
+    }
+    if (!path_env || path_env[0] == '\0') return -ENOENT;
+    const char *p = path_env;
+    while (*p) {
+        const char *colon = strchr(p, ':');
+        size_t dlen = colon ? (size_t)(colon - p) : strlen(p);
+        size_t flen = strlen(file);
+        if (dlen + 1u + flen + 1u <= cap) {
+            if (dlen == 0u) {
+                snprintf(out, cap, "./%s", file);
+            } else {
+                memcpy(out, p, dlen);
+                out[dlen] = '/';
+                memcpy(out + dlen + 1u, file, flen + 1u);
+            }
+            struct stat st;
+            if (stat(out, &st) == 0 && S_ISREG(st.st_mode) && access(out, X_OK) == 0) {
+                return 0;
+            }
+        }
+        if (!colon) break;
+        p = colon + 1;
+    }
+    return -ENOENT;
+}
+
+/*
+ * Reason codes written to *out_reason:
+ *   0 = ok (exited or signalled)
+ *   1 = start (spawn/exec/NUL error)
+ *   2 = long (deadline exceeded)
+ *   3 = much (stdout or stderr exceeded max_bytes)
+ *   4 = stopped (cancel_fd signalled)
+ */
+int32_t bp_roam_net_run_program(
+    const uint8_t *file_ptr, uint64_t file_len,
+    const uint8_t *args_ptr, uint64_t args_len, uint64_t args_count,
+    const uint8_t *env_ptr, uint64_t env_len, uint64_t env_count,
+    const uint8_t *cwd_ptr, uint64_t cwd_len,
+    int32_t timeout_ms,
+    uint64_t max_bytes,
+    int32_t cancel_fd,
+    uint8_t *out_stdout, uint64_t out_stdout_cap, uint64_t *out_stdout_len,
+    uint8_t *out_stderr, uint64_t out_stderr_cap, uint64_t *out_stderr_len,
+    int32_t *out_exit_code,
+    int32_t *out_reason
+) {
+    if (out_stdout_len) *out_stdout_len = 0u;
+    if (out_stderr_len) *out_stderr_len = 0u;
+    if (out_exit_code) *out_exit_code = -1;
+    if (out_reason) *out_reason = 1;
+
+    char cfile[4096];
+    char ccwd[4096];
+    if (copy_c_path(file_ptr, file_len, cfile, sizeof(cfile)) != 0) return -EINVAL;
+    bool has_cwd = (cwd_ptr != NULL && cwd_len > 0u);
+    if (has_cwd && copy_c_path(cwd_ptr, cwd_len, ccwd, sizeof(ccwd)) != 0) return -EINVAL;
+
+    char **argv = decode_lp_strings(args_ptr, args_len, args_count, cfile);
+    if (!argv) {
+        if (out_reason) *out_reason = 1;
+        return 0;
+    }
+    char **envp = decode_lp_strings(env_ptr, env_len, env_count, NULL);
+    if (!envp) {
+        free_str_array(argv);
+        if (out_reason) *out_reason = 1;
+        return 0;
+    }
+
+    char resolved[4096];
+    if (resolve_in_path(cfile, envp, resolved, sizeof(resolved)) != 0) {
+        free_str_array(argv);
+        free_str_array(envp);
+        if (out_reason) *out_reason = 1;
+        return 0;
+    }
+
+    int out_pipe[2] = {-1, -1};
+    int err_pipe[2] = {-1, -1};
+    int exec_pipe[2] = {-1, -1};
+    if (pipe2(out_pipe, O_CLOEXEC | O_NONBLOCK) != 0 ||
+        pipe2(err_pipe, O_CLOEXEC | O_NONBLOCK) != 0 ||
+        pipe2(exec_pipe, O_CLOEXEC) != 0) {
+        if (out_pipe[0] >= 0) close(out_pipe[0]);
+        if (out_pipe[1] >= 0) close(out_pipe[1]);
+        if (err_pipe[0] >= 0) close(err_pipe[0]);
+        if (err_pipe[1] >= 0) close(err_pipe[1]);
+        if (exec_pipe[0] >= 0) close(exec_pipe[0]);
+        if (exec_pipe[1] >= 0) close(exec_pipe[1]);
+        free_str_array(argv);
+        free_str_array(envp);
+        if (out_reason) *out_reason = 1;
+        return 0;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        close(exec_pipe[0]); close(exec_pipe[1]);
+        free_str_array(argv);
+        free_str_array(envp);
+        if (out_reason) *out_reason = 1;
+        return 0;
+    }
+
+    if (pid == 0) {
+        setpgid(0, 0);
+        close(out_pipe[0]);
+        close(err_pipe[0]);
+        close(exec_pipe[0]);
+
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            if (devnull > 2) close(devnull);
+        }
+        dup2(out_pipe[1], STDOUT_FILENO);
+        dup2(err_pipe[1], STDERR_FILENO);
+        if (out_pipe[1] > 2) close(out_pipe[1]);
+        if (err_pipe[1] > 2) close(err_pipe[1]);
+
+        /* Clear O_NONBLOCK on child stdout/stderr */
+        int fl = fcntl(STDOUT_FILENO, F_GETFL, 0);
+        if (fl >= 0) fcntl(STDOUT_FILENO, F_SETFL, fl & ~O_NONBLOCK);
+        fl = fcntl(STDERR_FILENO, F_GETFL, 0);
+        if (fl >= 0) fcntl(STDERR_FILENO, F_SETFL, fl & ~O_NONBLOCK);
+
+        if (has_cwd && chdir(ccwd) != 0) {
+            int e = errno;
+            (void)write(exec_pipe[1], &e, sizeof(e));
+            _exit(127);
+        }
+
+        execve(resolved, argv, envp);
+        int e = errno;
+        (void)write(exec_pipe[1], &e, sizeof(e));
+        _exit(127);
+    }
+
+    /* Parent */
+    setpgid(pid, pid);
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+    close(exec_pipe[1]);
+    free_str_array(argv);
+    free_str_array(envp);
+
+    int exec_errno = 0;
+    ssize_t er = read(exec_pipe[0], &exec_errno, sizeof(exec_errno));
+    close(exec_pipe[0]);
+    if (er == (ssize_t)sizeof(exec_errno) && exec_errno != 0) {
+        close(out_pipe[0]);
+        close(err_pipe[0]);
+        int st = 0;
+        (void)waitpid(pid, &st, 0);
+        if (out_reason) *out_reason = 1;
+        return 0;
+    }
+
+    uint64_t out_n = 0u;
+    uint64_t err_n = 0u;
+    bool out_open = true;
+    bool err_open = true;
+    int32_t reason = 0;
+    uint64_t start_ms = monotonic_ms_now();
+    uint64_t deadline_ms = timeout_ms > 0 ? (start_ms + (uint64_t)timeout_ms) : UINT64_MAX;
+
+    while (out_open || err_open) {
+        uint64_t now_ms = monotonic_ms_now();
+        if (now_ms >= deadline_ms) {
+            reason = 2;
+            break;
+        }
+        int wait_ms = timeout_ms > 0 ? (int)((deadline_ms - now_ms) > 60000u ? 60000u : (deadline_ms - now_ms)) : -1;
+
+        struct pollfd pfds[3];
+        nfds_t nfds = 0;
+        int idx_out = -1, idx_err = -1, idx_cancel = -1;
+        if (out_open) {
+            idx_out = (int)nfds;
+            pfds[nfds].fd = out_pipe[0];
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        if (err_open) {
+            idx_err = (int)nfds;
+            pfds[nfds].fd = err_pipe[0];
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        if (cancel_fd >= 0) {
+            idx_cancel = (int)nfds;
+            pfds[nfds].fd = cancel_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+
+        int pr = poll(pfds, nfds, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            reason = 2;
+            break;
+        }
+        if (pr == 0) {
+            reason = 2;
+            break;
+        }
+        if (idx_cancel >= 0 && (pfds[idx_cancel].revents & (POLLIN | POLLHUP | POLLERR))) {
+            reason = 4;
+            break;
+        }
+
+        uint8_t scratch[8192];
+        if (idx_out >= 0 && (pfds[idx_out].revents & (POLLIN | POLLHUP | POLLERR))) {
+            for (;;) {
+                ssize_t n = read(out_pipe[0], scratch, sizeof(scratch));
+                if (n > 0) {
+                    uint64_t un = (uint64_t)n;
+                    if (out_n + un > max_bytes) {
+                        reason = 3;
+                        break;
+                    }
+                    if (out_stdout && out_n < out_stdout_cap) {
+                        uint64_t take = out_stdout_cap - out_n;
+                        if (take > un) take = un;
+                        memcpy(out_stdout + out_n, scratch, (size_t)take);
+                    }
+                    out_n += un;
+                } else if (n == 0) {
+                    out_open = false;
+                    close(out_pipe[0]);
+                    out_pipe[0] = -1;
+                    break;
+                } else {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                    if (errno == EINTR) continue;
+                    out_open = false;
+                    close(out_pipe[0]);
+                    out_pipe[0] = -1;
+                    break;
+                }
+            }
+            if (reason != 0) break;
+        }
+        if (idx_err >= 0 && (pfds[idx_err].revents & (POLLIN | POLLHUP | POLLERR))) {
+            for (;;) {
+                ssize_t n = read(err_pipe[0], scratch, sizeof(scratch));
+                if (n > 0) {
+                    uint64_t un = (uint64_t)n;
+                    if (err_n + un > max_bytes) {
+                        reason = 3;
+                        break;
+                    }
+                    if (out_stderr && err_n < out_stderr_cap) {
+                        uint64_t take = out_stderr_cap - err_n;
+                        if (take > un) take = un;
+                        memcpy(out_stderr + err_n, scratch, (size_t)take);
+                    }
+                    err_n += un;
+                } else if (n == 0) {
+                    err_open = false;
+                    close(err_pipe[0]);
+                    err_pipe[0] = -1;
+                    break;
+                } else {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                    if (errno == EINTR) continue;
+                    err_open = false;
+                    close(err_pipe[0]);
+                    err_pipe[0] = -1;
+                    break;
+                }
+            }
+            if (reason != 0) break;
+        }
+    }
+
+    if (out_pipe[0] >= 0) close(out_pipe[0]);
+    if (err_pipe[0] >= 0) close(err_pipe[0]);
+
+    if (reason != 0) {
+        (void)kill(-pid, SIGKILL);
+        int st = 0;
+        (void)waitpid(pid, &st, 0);
+        if (out_stdout_len) *out_stdout_len = 0u;
+        if (out_stderr_len) *out_stderr_len = 0u;
+        if (out_exit_code) *out_exit_code = -1;
+        if (out_reason) *out_reason = reason;
+        return 0;
+    }
+
+    int st = 0;
+    pid_t wr;
+    do {
+        wr = waitpid(pid, &st, 0);
+    } while (wr < 0 && errno == EINTR);
+    int32_t exit_code = -1;
+    if (wr == pid && WIFEXITED(st)) {
+        exit_code = (int32_t)WEXITSTATUS(st);
+    }
+    if (out_stdout_len) *out_stdout_len = out_n > out_stdout_cap ? out_stdout_cap : out_n;
+    if (out_stderr_len) *out_stderr_len = err_n > out_stderr_cap ? out_stderr_cap : err_n;
+    if (out_exit_code) *out_exit_code = exit_code;
+    if (out_reason) *out_reason = 0;
+    return 0;
+}
+
+int32_t bp_roam_net_inotify_open(void) {
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (fd < 0) return -errno;
+    return fd;
+}
+
+int32_t bp_roam_net_inotify_add(int32_t ifd, const uint8_t *path_ptr, uint64_t path_len) {
+    char cpath[4096];
+    if (copy_c_path(path_ptr, path_len, cpath, sizeof(cpath)) != 0) return -EINVAL;
+    uint32_t mask = IN_CREATE | IN_DELETE | IN_MODIFY | IN_CLOSE_WRITE |
+                    IN_MOVED_FROM | IN_MOVED_TO | IN_ATTRIB |
+                    IN_DELETE_SELF | IN_MOVE_SELF;
+    int wd = inotify_add_watch(ifd, cpath, mask);
+    if (wd < 0) return -errno;
+    return wd;
+}
+
+int32_t bp_roam_net_inotify_rm(int32_t ifd, int32_t wd) {
+    if (inotify_rm_watch(ifd, wd) != 0) return -errno;
+    return 0;
+}
+
+int32_t bp_roam_net_inotify_read(
+    int32_t ifd,
+    uint8_t *out_buf,
+    uint64_t out_cap,
+    uint64_t *out_len
+) {
+    if (out_len) *out_len = 0u;
+    if (!out_buf || out_cap < sizeof(struct inotify_event)) return -EINVAL;
+    ssize_t n = read(ifd, out_buf, (size_t)out_cap);
+    if (n < 0) return -errno;
+    if (out_len) *out_len = (uint64_t)n;
+    return (int32_t)n;
+}
+
+/*
+ * Opens path with O_RDONLY | O_NOFOLLOW | O_NONBLOCK, checks fstat S_ISREG,
+ * and computes SHA-256 hex in chunks <= chunk_max (clamped to 65536 bytes).
+ * Returns:
+ *   0 = regular file hashed
+ *   1 = non-regular file (FIFO/dir/symlink/device) — not read
+ *  <0 = -errno
+ */
+int32_t bp_roam_net_sha256_file_chunked(
+    const uint8_t *path_ptr,
+    uint64_t path_len,
+    uint64_t chunk_max,
+    uint8_t *out_hex,
+    uint64_t out_hex_cap,
+    uint64_t *out_hex_len,
+    uint64_t *out_size,
+    int64_t *out_mtime_ms,
+    uint64_t *out_max_chunk
+) {
+    if (out_hex_len) *out_hex_len = 0u;
+    if (out_size) *out_size = 0u;
+    if (out_mtime_ms) *out_mtime_ms = 0;
+    if (out_max_chunk) *out_max_chunk = 0u;
+    if (!out_hex || out_hex_cap < 64u) return -EINVAL;
+
+    char cpath[4096];
+    if (copy_c_path(path_ptr, path_len, cpath, sizeof(cpath)) != 0) return -EINVAL;
+
+    int fd = open(cpath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return -errno;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int e = errno;
+        close(fd);
+        return -e;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        return 1;
+    }
+
+    uint64_t csz = (chunk_max == 0u || chunk_max > 65536u) ? 65536u : chunk_max;
+    uint8_t *chunk = (uint8_t *)malloc((size_t)csz);
+    if (!chunk) {
+        close(fd);
+        return -ENOMEM;
+    }
+
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    if (!ctx || EVP_DigestInit_ex(ctx, EVP_sha256(), NULL) != 1) {
+        if (ctx) EVP_MD_CTX_free(ctx);
+        free(chunk);
+        close(fd);
+        return -EIO;
+    }
+
+    uint64_t max_seen = 0u;
+    for (;;) {
+        ssize_t n = read(fd, chunk, (size_t)csz);
+        if (n > 0) {
+            uint64_t un = (uint64_t)n;
+            if (un > max_seen) max_seen = un;
+            if (EVP_DigestUpdate(ctx, chunk, (size_t)un) != 1) {
+                EVP_MD_CTX_free(ctx);
+                free(chunk);
+                close(fd);
+                return -EIO;
+            }
+        } else if (n == 0) {
+            break;
+        } else {
+            if (errno == EINTR) continue;
+            int e = errno;
+            EVP_MD_CTX_free(ctx);
+            free(chunk);
+            close(fd);
+            return -e;
+        }
+    }
+
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int dlen = 0;
+    int ok = EVP_DigestFinal_ex(ctx, digest, &dlen);
+    EVP_MD_CTX_free(ctx);
+    free(chunk);
+    close(fd);
+    if (ok != 1 || dlen != 32u) return -EIO;
+
+    static const char HEX[] = "0123456789abcdef";
+    for (unsigned int i = 0; i < 32u; i++) {
+        out_hex[i * 2u] = (uint8_t)HEX[(digest[i] >> 4) & 0xf];
+        out_hex[i * 2u + 1u] = (uint8_t)HEX[digest[i] & 0xf];
+    }
+    if (out_hex_len) *out_hex_len = 64u;
+    if (out_size) *out_size = (uint64_t)st.st_size;
+    if (out_mtime_ms) *out_mtime_ms = (int64_t)st.st_mtim.tv_sec * 1000LL + (int64_t)(st.st_mtim.tv_nsec / 1000000L);
+    if (out_max_chunk) *out_max_chunk = max_seen;
+    return 0;
+}
+
+int32_t bp_roam_net_mkdtemp(
+    const uint8_t *prefix_ptr, uint64_t prefix_len,
+    uint8_t *out_path, uint64_t out_cap, uint64_t *out_len
+) {
+    if (out_len) *out_len = 0u;
+    char tmpl[4096];
+    if (copy_c_path(prefix_ptr, prefix_len, tmpl, sizeof(tmpl) - 7u) != 0) return -EINVAL;
+    size_t pl = strlen(tmpl);
+    memcpy(tmpl + pl, "XXXXXX", 7u);
+    char *res = mkdtemp(tmpl);
+    if (!res) return -errno;
+    size_t rlen = strlen(res);
+    if (rlen > (size_t)out_cap) return -ENAMETOOLONG;
+    memcpy(out_path, res, rlen);
+    if (out_len) *out_len = (uint64_t)rlen;
+    return 0;
+}
+
+int32_t bp_roam_net_pty_spawn(
+    const uint8_t *file_ptr, uint64_t file_len,
+    const uint8_t *args_ptr, uint64_t args_len, uint64_t args_count,
+    const uint8_t *cwd_ptr, uint64_t cwd_len,
+    uint16_t cols, uint16_t rows,
+    int32_t *out_master_fd,
+    int32_t *out_pid
+) {
+    if (out_master_fd) *out_master_fd = -1;
+    if (out_pid) *out_pid = -1;
+
+    char cfile[4096];
+    char ccwd[4096];
+    if (copy_c_path(file_ptr, file_len, cfile, sizeof(cfile)) != 0) return -EINVAL;
+    bool has_cwd = (cwd_ptr != NULL && cwd_len > 0u);
+    if (has_cwd && copy_c_path(cwd_ptr, cwd_len, ccwd, sizeof(ccwd)) != 0) return -EINVAL;
+
+    char **argv = decode_lp_strings(args_ptr, args_len, args_count, cfile);
+    if (!argv) return -EINVAL;
+
+    int master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (master < 0) {
+        int e = errno;
+        free_str_array(argv);
+        return -e;
+    }
+    if (grantpt(master) != 0 || unlockpt(master) != 0) {
+        int e = errno;
+        close(master);
+        free_str_array(argv);
+        return -e;
+    }
+    char slave_name[256];
+    if (ptsname_r(master, slave_name, sizeof(slave_name)) != 0) {
+        int e = errno;
+        close(master);
+        free_str_array(argv);
+        return -e;
+    }
+
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.ws_col = cols;
+    ws.ws_row = rows;
+    (void)ioctl(master, TIOCSWINSZ, &ws);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        int e = errno;
+        close(master);
+        free_str_array(argv);
+        return -e;
+    }
+    if (pid == 0) {
+        close(master);
+        setsid();
+        int slave = open(slave_name, O_RDWR);
+        if (slave < 0) _exit(127);
+        (void)ioctl(slave, TIOCSCTTY, 0);
+        dup2(slave, STDIN_FILENO);
+        dup2(slave, STDOUT_FILENO);
+        dup2(slave, STDERR_FILENO);
+        if (slave > 2) close(slave);
+        if (has_cwd && chdir(ccwd) != 0) _exit(127);
+        execv(cfile, argv);
+        _exit(127);
+    }
+
+    free_str_array(argv);
+    int fl = fcntl(master, F_GETFL, 0);
+    if (fl >= 0) fcntl(master, F_SETFL, fl | O_NONBLOCK);
+    if (out_master_fd) *out_master_fd = master;
+    if (out_pid) *out_pid = (int32_t)pid;
+    return 0;
+}
+
+int32_t bp_roam_net_pty_resize(int32_t master_fd, uint16_t cols, uint16_t rows) {
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.ws_col = cols;
+    ws.ws_row = rows;
+    if (ioctl(master_fd, TIOCSWINSZ, &ws) != 0) return -errno;
+    return 0;
+}
+
+int32_t bp_roam_net_pty_foreground_name(
+    int32_t master_fd,
+    uint8_t *out_name,
+    uint64_t out_cap,
+    uint64_t *out_len
+) {
+    if (out_len) *out_len = 0u;
+    pid_t pgrp = tcgetpgrp(master_fd);
+    if (pgrp <= 0) return -errno;
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/comm", (int)pgrp);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    char buf[128];
+    ssize_t n = read(fd, buf, sizeof(buf));
+    close(fd);
+    if (n <= 0) return -ENOENT;
+    size_t len = (size_t)n;
+    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) len--;
+    if (len > (size_t)out_cap) len = (size_t)out_cap;
+    if (out_name && len > 0) memcpy(out_name, buf, len);
+    if (out_len) *out_len = (uint64_t)len;
+    return 0;
 }

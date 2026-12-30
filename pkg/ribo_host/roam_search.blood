@@ -1,0 +1,1033 @@
+/// Standalone SQLite 3 + FTS5 search index mirroring `apps/roam/plugins/search/`:
+/// - `database.ts`: `STRICT` tables (`messages`, `cursors`, `deleted_sessions`), external-content
+///   `fts5` `message_search`, triggers, atomic `BEGIN IMMEDIATE` writes, private `0600` file mode,
+///   in-place format 1 -> format 2 upgrade via deterministic SQLite `split_cjk`, session purge & fencing.
+/// - `message-query.ts`: `split_cjk`, `message_terms`, `message_match` (NUL separator, literal phrases).
+/// - `history-query.ts`: `history_match` (quoted phrases + optional `*` prefix matching).
+namespace marrow.ribo_host
+
+pub const SEARCH_SQLITE_OK: i32 = 0
+pub const SEARCH_SQLITE_CONSTRAINT: i32 = 19
+pub const SEARCH_SQLITE_ROW: i32 = 100
+pub const SEARCH_SQLITE_DONE: i32 = 101
+pub const SEARCH_SQLITE_NULL: i32 = 5
+
+pub const SEARCH_FORMAT: i64 = 2i64
+pub const SEARCH_UNSPLIT_FORMAT: i64 = 1i64
+pub const SEARCH_TOKEN_BREAK: str = "\u{001f}"
+pub const SEARCH_GAP_TOKEN: str = "\u{e000}gap\u{e000}"
+
+pub extern service SearchSqlSys {
+    fn open(path: [u8], read_only: u32, @ptr mut out_rc: [i32]) -> u64 = "blood_host_search_open";
+    fn close(db: u64) -> i32 = "blood_host_search_close";
+    fn exec(db: u64, sql: [u8]) -> i32 = "blood_host_search_exec";
+    fn prepare(db: u64, sql: [u8], @ptr mut out_rc: [i32]) -> u64 = "blood_host_search_prepare";
+    fn bind_i64(stmt: u64, idx: i32, val: i64) -> i32 = "blood_host_search_bind_i64";
+    fn bind_text(stmt: u64, idx: i32, txt: [u8]) -> i32 = "blood_host_search_bind_text";
+    fn step(stmt: u64) -> i32 = "blood_host_search_step";
+    fn reset(stmt: u64) -> i32 = "blood_host_search_reset";
+    fn finalize(stmt: u64) -> i32 = "blood_host_search_finalize";
+    fn col_type(stmt: u64, col: i32) -> i32 = "blood_host_search_col_type";
+    fn col_i64(stmt: u64, col: i32) -> i64 = "blood_host_search_col_i64";
+    fn col_bytes(stmt: u64, col: i32, mut out: [u8], @ptr mut out_len: [u64]) -> i32 = "blood_host_search_col_bytes";
+    fn errmsg(db: u64, mut out: [u8]) -> u64 = "blood_host_search_errmsg";
+    fn file_mode(path: [u8]) -> u32 = "blood_host_search_file_mode";
+}
+
+@derive(Copy, Eq, Show)
+pub enum OpenPhase {
+    Startup
+    Running
+}
+
+@derive(Eq, Show)
+pub struct SearchBookmark {
+    pub generation: str
+    pub through: i64
+}
+
+@derive(Eq, Show)
+pub struct SearchMessage {
+    pub entry: i64
+    pub role: str
+    pub message_at: i64
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub struct SearchBatch {
+    pub session: str
+    pub conversation: str
+    pub generation: str
+    pub after: i64
+    pub through: i64
+    pub messages: Vec<SearchMessage>
+}
+
+@derive(Eq, Show)
+pub struct SearchTrim {
+    pub session: str
+    pub conversation: str
+    pub bookmark: SearchBookmark
+    pub through: i64
+}
+
+@derive(Eq, Show)
+pub struct SearchCandidate {
+    pub session: str
+    pub conversation: str
+    pub entry: i64
+    pub role: str
+    pub message_at: i64
+    pub snippet: str
+}
+
+@derive(Eq, Show)
+pub struct SearchMatchQuery {
+    pub query: str
+    pub offset: i64 = 0i64
+    pub limit: i64 = 100i64
+}
+
+@derive(Eq, Show)
+pub struct SearchVisibleMatchQuery {
+    pub query: str
+    pub sessions: Vec<str>
+    pub limit: i64 = 100i64
+}
+
+@derive(Eq, Show)
+pub struct SearchHistoryQuery {
+    pub session: str
+    pub conversation: str
+    pub query: str
+    pub before: Option<i64> = .None
+    pub limit: i64 = 20i64
+}
+
+@derive(Eq, Show)
+pub struct SearchHistoryHit {
+    pub entry: i64
+    pub role: str
+    pub snippet: str
+}
+
+@derive(Eq, Show)
+pub struct SearchHistoryResult {
+    pub hits: Vec<SearchHistoryHit>
+    pub more: bool
+    pub indexed_through: i64
+}
+
+@derive(Eq, Show)
+pub enum SearchError {
+    MissingIndex
+    IncompatibleFormat
+    InvalidArgs { msg: str }
+    Constraint { msg: str }
+    Sqlite { code: i32, msg: str }
+}
+
+priv struct RepairedGen {
+    session: str
+    conversation: str
+    generation: str
+}
+
+// --- CJK tokenizer & FTS5 query builders (`message-query.ts` + `history-query.ts`) ---
+
+priv fn decode_utf8_at(bs: [u8], pos: u64) -> (u32, u64) {
+    let b0 = bs[pos].to_u32()
+    if b0 < 0x80u32 { return (b0, 1u64) }
+    if (b0 & 0xE0u32) == 0xC0u32 && pos + 1u64 < bs.len {
+        let b1 = bs[pos + 1u64].to_u32()
+        return (((b0 & 0x1Fu32) << 6u32) | (b1 & 0x3Fu32), 2u64)
+    }
+    if (b0 & 0xF0u32) == 0xE0u32 && pos + 2u64 < bs.len {
+        let b1 = bs[pos + 1u64].to_u32()
+        let b2 = bs[pos + 2u64].to_u32()
+        return (((b0 & 0x0Fu32) << 12u32) | ((b1 & 0x3Fu32) << 6u32) | (b2 & 0x3Fu32), 3u64)
+    }
+    if (b0 & 0xF8u32) == 0xF0u32 && pos + 3u64 < bs.len {
+        let b1 = bs[pos + 1u64].to_u32()
+        let b2 = bs[pos + 2u64].to_u32()
+        let b3 = bs[pos + 3u64].to_u32()
+        return (
+            ((b0 & 0x07u32) << 18u32) | ((b1 & 0x3Fu32) << 12u32) | ((b2 & 0x3Fu32) << 6u32) | (b3 & 0x3Fu32),
+            4u64,
+        )
+    }
+    (0xFFFDu32, 1u64)
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn cp_is_mark(cp: u32) -> bool {
+    if cp >= 0x0300u32 && cp <= 0x036Fu32 { return true }
+    if cp >= 0x1AB0u32 && cp <= 0x1AFFu32 { return true }
+    if cp >= 0x1DC0u32 && cp <= 0x1DFFu32 { return true }
+    if cp >= 0x20D0u32 && cp <= 0x20FFu32 { return true }
+    if cp == 0x3099u32 || cp == 0x309Au32 { return true }
+    if cp >= 0xFE00u32 && cp <= 0xFE0Fu32 { return true }
+    if cp >= 0xFE20u32 && cp <= 0xFE2Fu32 { return true }
+    if cp >= 0xE0100u32 && cp <= 0xE01EFu32 { return true }
+    false
+}
+
+priv fn cp_is_cjk(cp: u32) -> bool {
+    if cp == 0x30FCu32 || cp == 0xFF70u32 { return true }
+    if cp >= 0x2E80u32 && cp <= 0x2EFFu32 { return true }
+    if cp >= 0x2F00u32 && cp <= 0x2FDFu32 { return true }
+    if cp >= 0x3005u32 && cp <= 0x3007u32 { return true }
+    if cp >= 0x3040u32 && cp <= 0x3098u32 { return true }
+    if cp >= 0x309Bu32 && cp <= 0x309Fu32 { return true }
+    if cp >= 0x30A1u32 && cp <= 0x30FAu32 { return true }
+    if cp >= 0x30FDu32 && cp <= 0x30FFu32 { return true }
+    if cp >= 0x31F0u32 && cp <= 0x31FFu32 { return true }
+    if cp >= 0x3400u32 && cp <= 0x4DBFu32 { return true }
+    if cp >= 0x4E00u32 && cp <= 0x9FFFu32 { return true }
+    if cp >= 0xF900u32 && cp <= 0xFAFFu32 { return true }
+    if cp >= 0xFF66u32 && cp <= 0xFF6Fu32 { return true }
+    if cp >= 0xFF71u32 && cp <= 0xFF9Du32 { return true }
+    if cp >= 0x1100u32 && cp <= 0x11FFu32 { return true }
+    if cp >= 0x3130u32 && cp <= 0x318Fu32 { return true }
+    if cp >= 0xA960u32 && cp <= 0xA97Fu32 { return true }
+    if cp >= 0xAC00u32 && cp <= 0xD7AFu32 { return true }
+    if cp >= 0xD7B0u32 && cp <= 0xD7FFu32 { return true }
+    if cp >= 0x20000u32 && cp <= 0x2A6DFu32 { return true }
+    if cp >= 0x2A700u32 && cp <= 0x2B73Fu32 { return true }
+    if cp >= 0x2B740u32 && cp <= 0x2B81Fu32 { return true }
+    if cp >= 0x2B820u32 && cp <= 0x2CEAFu32 { return true }
+    if cp >= 0x2CEB0u32 && cp <= 0x2EBEFu32 { return true }
+    if cp >= 0x30000u32 && cp <= 0x323AFu32 { return true }
+    false
+}
+
+priv fn cp_is_co(cp: u32) -> bool {
+    (cp >= 0xE000u32 && cp <= 0xF8FFu32) ||
+    (cp >= 0xF0000u32 && cp <= 0xFFFFDu32) ||
+    (cp >= 0x100000u32 && cp <= 0x10FFFDu32)
+}
+
+priv fn cp_is_ln(cp: u32) -> bool {
+    if cp_is_cjk(cp) { return true }
+    if cp >= 0x30u32 && cp <= 0x39u32 { return true }
+    if cp >= 0x41u32 && cp <= 0x5Au32 { return true }
+    if cp >= 0x61u32 && cp <= 0x7Au32 { return true }
+    if cp >= 0x00C0u32 && cp <= 0x02AFu32 && cp != 0x00D7u32 && cp != 0x00F7u32 { return true }
+    if cp >= 0x0370u32 && cp <= 0x052Fu32 { return true }
+    if cp >= 0x1E00u32 && cp <= 0x1EFFu32 { return true }
+    if cp >= 0xFF10u32 && cp <= 0xFF19u32 { return true }
+    if cp >= 0xFF21u32 && cp <= 0xFF3Au32 { return true }
+    if cp >= 0xFF41u32 && cp <= 0xFF5Au32 { return true }
+    false
+}
+
+priv fn cp_is_lnm(cp: u32) -> bool {
+    cp_is_ln(cp) || cp_is_mark(cp)
+}
+
+priv fn before_gap_after(cps: [u32], i: u64) -> bool {
+    if !cp_is_cjk(cps[i]) { return false }
+    let j = i + 1u64
+    loop {
+        if j >= cps.len || !cp_is_mark(cps[j]) { break }
+        j += 1u64
+    }
+    if j >= cps.len || cp_is_lnm(cps[j]) { return false }
+    j += 1u64
+    loop {
+        if j >= cps.len || cp_is_ln(cps[j]) { break }
+        j += 1u64
+    }
+    j < cps.len && cp_is_cjk(cps[j])
+}
+
+/// Inserts `TOKEN_BREAK` around CJK characters and `GAP_TOKEN` at real punctuation/whitespace gaps.
+pub fn split_cjk(text: str) -> str {
+    let b = std.bytes.of_str(text)
+    let bs = b.view_of()
+    let cps: Vec<u32> = []
+    let pos = 0u64
+    let has_cjk = false
+    loop {
+        if pos >= bs.len { break }
+        let (cp, step) = decode_utf8_at(bs, pos)
+        if cp_is_cjk(cp) { has_cjk = true }
+        cps.push(cp)
+        pos += step
+    }
+    if !has_cjk { return text.clone() }
+
+    let out = std.bytes.Bytes.new()
+    let slice = cps.view_of()
+    for i in 0..slice.len {
+        if i > 0u64 {
+            let prev_cjk = cp_is_cjk(slice[i - 1u64])
+            let cur_cjk = cp_is_cjk(slice[i])
+            let gap_prev = before_gap_after(slice, i - 1u64)
+            if !gap_prev && ((prev_cjk && cp_is_ln(slice[i])) || (cp_is_lnm(slice[i - 1u64]) && cur_cjk)) {
+                out.push_byte(0x1Fu8)
+            }
+        }
+        push_utf8_cp(mut out, slice[i])
+        if before_gap_after(slice, i) {
+            out.push_byte(0x1Fu8)
+            out.push_str(SEARCH_GAP_TOKEN)
+        }
+    }
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? text
+}
+
+priv fn is_query_ws(b: u8) -> bool {
+    b == 0x00u8 || b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 || b == 0x0Bu8 || b == 0x0Cu8
+}
+
+pub fn message_terms(query: str) -> Vec<str> {
+    let b = std.bytes.of_str(query)
+    let bs = b.view_of()
+    let terms: Vec<str> = []
+    let i = 0u64
+    loop {
+        loop {
+            if i >= bs.len || !is_query_ws(bs[i]) { break }
+            i += 1u64
+        }
+        if i >= bs.len { break }
+        let start = i
+        loop {
+            if i >= bs.len || is_query_ws(bs[i]) { break }
+            i += 1u64
+        }
+        let t = (try std.text.from_utf8_slice(bs[start..i])).ok() ?? ""
+        if t.len() > 0u64 { terms.push(t) }
+    }
+    terms
+}
+
+priv fn escape_fts_phrase(term: str) -> str {
+    let split = split_cjk(term)
+    let b_owned = std.bytes.of_str(split)
+    let bs = b_owned.view_of()
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x22u8)
+    for i in 0..bs.len {
+        let ch = bs[i]
+        if ch == 0x22u8 {
+            out.push_byte(0x22u8)
+            out.push_byte(0x22u8)
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.push_byte(0x22u8)
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? "\"\""
+}
+
+pub fn message_match(query: str) -> Option<str> {
+    let terms = message_terms(query)
+    if terms.is_empty() { return .None }
+    let out = std.bytes.Bytes.new()
+    for i in 0..terms.len() {
+        if i > 0u64 { out.push_str(" AND ") }
+        out.push_str(escape_fts_phrase(terms[i].clone()))
+    }
+    .Some((try std.text.from_utf8_slice(out.view_of())).ok() ?? "")
+}
+
+priv fn cp_is_history_word(cp: u32) -> bool {
+    cp_is_lnm(cp) || cp_is_co(cp) || cp == 0x5Fu32
+}
+
+priv fn extract_history_words(text: str) -> Vec<str> {
+    let split = split_cjk(text)
+    let b = std.bytes.of_str(split)
+    let bs = b.view_of()
+    let words: Vec<str> = []
+    let pos = 0u64
+    let cur = std.bytes.Bytes.new()
+    loop {
+        if pos >= bs.len { break }
+        let (cp, step) = decode_utf8_at(bs, pos)
+        if cp_is_history_word(cp) {
+            for k in pos..(pos + step) {
+                if k < bs.len { cur.push_byte(bs[k]) }
+            }
+        } else if cur.len() > 0u64 {
+            words.push((try std.text.from_utf8_slice(cur.view_of())).ok() ?? "")
+            cur = std.bytes.Bytes.new()
+        }
+        pos += step
+    }
+    if cur.len() > 0u64 {
+        words.push((try std.text.from_utf8_slice(cur.view_of())).ok() ?? "")
+    }
+    words
+}
+
+pub fn history_match(query: str) -> Option<str> {
+    let b = std.bytes.of_str(query)
+    let bs = b.view_of()
+    let parts: Vec<str> = []
+    let i = 0u64
+    loop {
+        loop {
+            if i >= bs.len || !(bs[i] == 0x20u8 || bs[i] == 0x09u8 || bs[i] == 0x0Au8 || bs[i] == 0x0Du8) { break }
+            i += 1u64
+        }
+        if i >= bs.len { break }
+        let quoted = false
+        let raw_term = ""
+        if bs[i] == 0x22u8 {
+            quoted = true
+            i += 1u64
+            let start = i
+            loop {
+                if i >= bs.len || bs[i] == 0x22u8 { break }
+                i += 1u64
+            }
+            raw_term = (try std.text.from_utf8_slice(bs[start..i])).ok() ?? ""
+            if i < bs.len && bs[i] == 0x22u8 { i += 1u64 }
+        } else {
+            let start = i
+            loop {
+                if i >= bs.len || bs[i] == 0x20u8 || bs[i] == 0x09u8 || bs[i] == 0x0Au8 || bs[i] == 0x0Du8 { break }
+                i += 1u64
+            }
+            raw_term = (try std.text.from_utf8_slice(bs[start..i])).ok() ?? ""
+        }
+        let prefix = !quoted && raw_term.ends_with("*")
+        let body = if prefix {
+            let rb = std.bytes.of_str(raw_term)
+            (try std.text.from_utf8_slice(rb.slice(0u64, rb.len() - 1u64))).ok() ?? ""
+        } else {
+            raw_term
+        }
+        let words = extract_history_words(body)
+        if !words.is_empty() {
+            let joined = std.bytes.Bytes.new()
+            joined.push_byte(0x22u8)
+            for w in 0..words.len() {
+                if w > 0u64 { joined.push_byte(0x20u8) }
+                joined.push_str(words[w])
+            }
+            joined.push_byte(0x22u8)
+            if prefix { joined.push_byte(0x2Au8) }
+            parts.push((try std.text.from_utf8_slice(joined.view_of())).ok() ?? "")
+        }
+    }
+    if parts.is_empty() { return .None }
+    let out = std.bytes.Bytes.new()
+    for p in 0..parts.len() {
+        if p > 0u64 { out.push_str(" AND ") }
+        out.push_str(parts[p])
+    }
+    .Some((try std.text.from_utf8_slice(out.view_of())).ok() ?? "")
+}
+
+// --- SQLite helpers ---
+
+priv fn sql_err(db_h: u64, code: i32) -> SearchError needs { SearchSqlSys } {
+    let buf = Vec.filled<u8>(512u64, 0u8)
+    let n = SearchSqlSys.errmsg(db_h, mut buf.items.slice_mut(0u64, 512u64))
+    let msg = if n > 0u64 {
+        (try std.text.from_utf8_slice(buf[0..n])).ok() ?? "sqlite error $code"
+    } else {
+        "sqlite error $code"
+    }
+    if code == SEARCH_SQLITE_CONSTRAINT {
+        return .Constraint { msg }
+    }
+    .Sqlite { code, msg }
+}
+
+priv fn sql_exec(db_h: u64, sql: str) -> () needs { SearchSqlSys } fails { SearchError } {
+    let rc = SearchSqlSys.exec(db_h, std.bytes.of_str(sql).view_of())
+    if rc != SEARCH_SQLITE_OK {
+        fail sql_err(db_h, rc)
+    }
+}
+
+priv fn sql_prepare(db_h: u64, sql: str) -> u64 needs { SearchSqlSys } fails { SearchError } {
+    let rc_out = [0i32]
+    let st = SearchSqlSys.prepare(db_h, std.bytes.of_str(sql).view_of(), mut rc_out)
+    if st == 0u64 || rc_out[0] != SEARCH_SQLITE_OK {
+        fail sql_err(db_h, rc_out[0])
+    }
+    st
+}
+
+priv fn sql_col_str(st: u64, col: i32) -> str needs { SearchSqlSys } {
+    if SearchSqlSys.col_type(st, col) == SEARCH_SQLITE_NULL { return "" }
+    let len_out = [0u64]
+    let buf = Vec.filled<u8>(4096u64, 0u8)
+    let rc = SearchSqlSys.col_bytes(st, col, mut buf.items.slice_mut(0u64, 4096u64), mut len_out)
+    if rc == SEARCH_SQLITE_OK {
+        return (try std.text.from_utf8_slice(buf[0..len_out[0]])).ok() ?? ""
+    }
+    let big = Vec.filled<u8>(len_out[0], 0u8)
+    let _ = SearchSqlSys.col_bytes(st, col, mut big.items.slice_mut(0u64, len_out[0]), mut len_out)
+    (try std.text.from_utf8_slice(big[0..len_out[0]])).ok() ?? ""
+}
+
+priv fn json_escape_str(s: str) -> str {
+    let b_owned = std.bytes.of_str(s)
+    let bs = b_owned.view_of()
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x22u8)
+    for i in 0..bs.len {
+        let ch = bs[i]
+        if ch == 0x22u8 { out.push_str("\\\"") }
+        else if ch == 0x5Cu8 { out.push_str("\\\\") }
+        else if ch == 0x0Au8 { out.push_str("\\n") }
+        else if ch == 0x0Du8 { out.push_str("\\r") }
+        else if ch == 0x09u8 { out.push_str("\\t") }
+        else { out.push_byte(ch) }
+    }
+    out.push_byte(0x22u8)
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? "\"\""
+}
+
+priv fn json_string_array(items: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x5Bu8)
+    for i in 0..items.len() {
+        if i > 0u64 { out.push_byte(0x2Cu8) }
+        out.push_str(json_escape_str(items[i]))
+    }
+    out.push_byte(0x5Du8)
+    (try std.text.from_utf8_slice(out.view_of())).ok() ?? "[]"
+}
+
+priv fn parent_dir(path: str) -> Option<str> {
+    let b_owned = std.bytes.of_str(path)
+    let bs = b_owned.view_of()
+    let i = bs.len
+    while i > 0u64 {
+        i -= 1u64
+        if bs[i] == 0x2Fu8 {
+            if i == 0u64 { return .Some("/") }
+            return .Some((try std.text.from_utf8_slice(bs[0u64..i])).ok() ?? "")
+        }
+    }
+    .None
+}
+
+priv fn erase_sidecars_and_file(path: str) needs { std.sys.Fs } {
+    let suffixes: [str; 4] = ["-wal", "-shm", "-journal", ""]
+    for i in 0..4u64 {
+        let target = "$path${suffixes[i]}"
+        if (try std.sys.Fs.exists(target)).ok() ?? false {
+            let _ = (try std.sys.Fs.remove(target)).ok()
+        }
+    }
+}
+
+priv fn search_schema_sql() -> str {
+    """
+    CREATE TABLE messages (
+        rowid INTEGER PRIMARY KEY, session TEXT NOT NULL, conversation TEXT NOT NULL, entry INTEGER NOT NULL,
+        role TEXT NOT NULL, messageAt INTEGER NOT NULL, text TEXT NOT NULL,
+        UNIQUE (session, entry)
+    ) STRICT;
+    CREATE TABLE cursors (
+        session TEXT NOT NULL, conversation TEXT NOT NULL, through INTEGER NOT NULL,
+        PRIMARY KEY (session, conversation)
+    ) STRICT;
+    CREATE TABLE deleted_sessions (session TEXT PRIMARY KEY) STRICT;
+    CREATE VIRTUAL TABLE message_search USING fts5(text, content='messages', content_rowid='rowid');
+    CREATE TRIGGER messages_insert AFTER INSERT ON messages BEGIN
+        INSERT INTO message_search (rowid, text) VALUES (new.rowid, new.text);
+    END;
+    CREATE TRIGGER messages_delete AFTER DELETE ON messages BEGIN
+        INSERT INTO message_search (message_search, rowid, text) VALUES ('delete', old.rowid, old.text);
+    END;
+    PRAGMA user_version = 2;
+    """
+}
+
+priv fn sql_next_token() -> str needs { std.sys.Clock } {
+    let ns = std.sys.Clock.now()
+    "g-$ns"
+}
+
+pub struct SearchDatabase {
+    priv db_h: u64
+    priv is_open: bool
+    priv generation: str
+    priv gen_counter: u64 = 0u64
+    priv repaired: Vec<RepairedGen> = []
+}
+
+priv fn SearchDatabase.next_gen(mut db: SearchDatabase) -> str {
+    db.gen_counter += 1u64
+    "${db.generation}-${db.gen_counter}"
+}
+
+priv fn SearchDatabase.gen_of(db: SearchDatabase, session: str, conversation: str) -> str {
+    for i in 0..db.repaired.len() {
+        let r = db.repaired[i]
+        if r.session == session && r.conversation == conversation {
+            return r.generation.clone()
+        }
+    }
+    db.generation.clone()
+}
+
+priv fn SearchDatabase.set_repaired_gen(mut db: SearchDatabase, session: str, conversation: str, generation: str) {
+    for i in 0..db.repaired.len() {
+        if db.repaired[i].session == session && db.repaired[i].conversation == conversation {
+            db.repaired[i].generation = generation.clone()
+            return
+        }
+    }
+    db.repaired.push(RepairedGen { session: session.clone(), conversation: conversation.clone(), generation: generation.clone() })
+}
+
+priv fn SearchDatabase.clear_repaired_session(mut db: SearchDatabase, session: str) {
+    let kept: Vec<RepairedGen> = []
+    for i in 0..db.repaired.len() {
+        if db.repaired[i].session != session {
+            kept.push(db.repaired[i].clone())
+        }
+    }
+    db.repaired = move kept
+}
+
+priv fn read_user_version(db_h: u64) -> i64 needs { SearchSqlSys } fails { SearchError } {
+    let st = sql_prepare(db_h, "PRAGMA user_version")?
+    defer { let _ = SearchSqlSys.finalize(st) }
+    let rc = SearchSqlSys.step(st)
+    if rc == SEARCH_SQLITE_ROW {
+        return SearchSqlSys.col_i64(st, 0i32)
+    }
+    0i64
+}
+
+priv fn upgrade_format_1(db_h: u64) -> () needs { SearchSqlSys } fails { SearchError } {
+    sql_exec(db_h, "BEGIN IMMEDIATE")?
+    let res = try {
+        sql_exec(db_h, """
+            CREATE TRIGGER messages_split AFTER UPDATE ON messages BEGIN
+                INSERT INTO message_search (message_search, rowid, text) VALUES ('delete', old.rowid, old.text);
+                INSERT INTO message_search (rowid, text) VALUES (new.rowid, new.text);
+            END;
+            UPDATE messages SET text = split_cjk(text) WHERE split_cjk(text) <> text;
+            DROP TRIGGER messages_split;
+            PRAGMA user_version = 2;
+        """)?
+        sql_exec(db_h, "COMMIT")?
+        true
+    } catch {
+        e => {
+            let _ = SearchSqlSys.exec(db_h, std.bytes.of_str("ROLLBACK").view_of())
+            fail e
+        }
+    }
+    let _ = res
+}
+
+/// Opens the private SQLite FTS5 search index at `path`, applying startup creation/replacement
+/// or format 1 -> format 2 upgrade.
+pub fn SearchDatabase.open(
+    path: str,
+    phase: OpenPhase,
+) -> SearchDatabase needs { SearchSqlSys, std.sys.Fs, std.sys.Clock } fails { SearchError } {
+    let existing = (try std.sys.Fs.exists(path)).ok() ?? false
+    if !existing {
+        if phase == .Running {
+            fail .MissingIndex
+        }
+        if parent_dir(path) is .Some(dir) {
+            if dir.len() > 0u64 {
+                let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch {
+                    e => fail .Sqlite { code: 14i32, msg: "failed to create search dir $dir: $e" }
+                }
+            }
+        }
+    }
+    let rc_out = [0i32]
+    let db_h = SearchSqlSys.open(std.bytes.of_str(path).view_of(), 0u32, mut rc_out)
+    if db_h == 0u64 {
+        fail .Sqlite { code: rc_out[0], msg: "failed to open search db: $path" }
+    }
+    let fmt = if existing {
+        try { read_user_version(db_h)? } catch {
+            e => { let _ = SearchSqlSys.close(db_h); fail e }
+        }
+    } else {
+        -1i64
+    }
+    let compatible = existing && (fmt == SEARCH_FORMAT || fmt == SEARCH_UNSPLIT_FORMAT)
+    if existing && !compatible {
+        if phase == .Running {
+            let _ = SearchSqlSys.close(db_h)
+            fail .IncompatibleFormat
+        }
+        let _ = SearchSqlSys.close(db_h)
+        erase_sidecars_and_file(path)
+        db_h = SearchSqlSys.open(std.bytes.of_str(path).view_of(), 0u32, mut rc_out)
+        if db_h == 0u64 {
+            fail .Sqlite { code: rc_out[0], msg: "failed to recreate search db: $path" }
+        }
+    }
+    let init_ok = try {
+        sql_exec(db_h, "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?
+        if fmt == SEARCH_UNSPLIT_FORMAT {
+            upgrade_format_1(db_h)?
+        } else if !compatible {
+            sql_exec(db_h, "BEGIN IMMEDIATE")?
+            let _ = try {
+                sql_exec(db_h, search_schema_sql())?
+                sql_exec(db_h, "COMMIT")?
+                true
+            } catch {
+                e => {
+                    let _ = SearchSqlSys.exec(db_h, std.bytes.of_str("ROLLBACK").view_of())
+                    fail e
+                }
+            }
+        }
+        true
+    } catch {
+        e => {
+            let _ = SearchSqlSys.close(db_h)
+            fail e
+        }
+    }
+    let _ = init_ok
+    SearchDatabase {
+        db_h,
+        is_open: true,
+        generation: sql_next_token(),
+    }
+}
+
+pub fn SearchDatabase.close(mut db: SearchDatabase) needs { SearchSqlSys } {
+    if db.is_open {
+        db.is_open = false
+        let _ = SearchSqlSys.close(db.db_h)
+        db.db_h = 0u64
+    }
+}
+
+pub fn SearchDatabase.bookmark(
+    db: SearchDatabase,
+    session: str,
+    conversation: str,
+) -> Option<SearchBookmark> needs { SearchSqlSys } fails { SearchError } {
+    let st = sql_prepare(
+        db.db_h,
+        "SELECT coalesce((SELECT through FROM cursors WHERE session = ? AND conversation = ?), 0) AS through WHERE NOT EXISTS (SELECT 1 FROM deleted_sessions WHERE session = ?)",
+    )?
+    defer { let _ = SearchSqlSys.finalize(st) }
+    let _ = SearchSqlSys.bind_text(st, 1i32, std.bytes.of_str(session).view_of())
+    let _ = SearchSqlSys.bind_text(st, 2i32, std.bytes.of_str(conversation).view_of())
+    let _ = SearchSqlSys.bind_text(st, 3i32, std.bytes.of_str(session).view_of())
+    if SearchSqlSys.step(st) != SEARCH_SQLITE_ROW {
+        return .None
+    }
+    .Some(SearchBookmark {
+        generation: db.gen_of(session, conversation),
+        through: SearchSqlSys.col_i64(st, 0i32),
+    })
+}
+
+pub fn SearchDatabase.index(
+    mut db: SearchDatabase,
+    batch: SearchBatch,
+) -> Option<SearchBookmark> needs { SearchSqlSys } fails { SearchError } {
+    let .Some(current) = db.bookmark(batch.session.clone(), batch.conversation.clone())? else {
+        return .None
+    }
+    if batch.generation != current.generation {
+        return .None
+    }
+    if batch.through < batch.after {
+        fail .InvalidArgs { msg: "search: messages must be within the indexed range" }
+    }
+    for i in 0..batch.messages.len() {
+        let e = batch.messages[i].entry
+        if e <= batch.after || e > batch.through {
+            fail .InvalidArgs { msg: "search: messages must be within the indexed range" }
+        }
+    }
+    if batch.after > current.through || batch.through <= current.through {
+        return .Some(current)
+    }
+    sql_exec(db.db_h, "BEGIN IMMEDIATE")?
+    let _ = try {
+        let ins = sql_prepare(
+            db.db_h,
+            "INSERT INTO messages (session, conversation, entry, role, messageAt, text) VALUES (?, ?, ?, ?, ?, ?)",
+        )?
+        defer { let _ = SearchSqlSys.finalize(ins) }
+        for i in 0..batch.messages.len() {
+            let m = batch.messages[i]
+            if m.entry <= current.through { continue }
+            let _ = SearchSqlSys.reset(ins)
+            let split = split_cjk(m.text.clone())
+            let _ = SearchSqlSys.bind_text(ins, 1i32, std.bytes.of_str(batch.session).view_of())
+            let _ = SearchSqlSys.bind_text(ins, 2i32, std.bytes.of_str(batch.conversation).view_of())
+            let _ = SearchSqlSys.bind_i64(ins, 3i32, m.entry)
+            let _ = SearchSqlSys.bind_text(ins, 4i32, std.bytes.of_str(m.role).view_of())
+            let _ = SearchSqlSys.bind_i64(ins, 5i32, m.message_at)
+            let _ = SearchSqlSys.bind_text(ins, 6i32, std.bytes.of_str(split).view_of())
+            let rc = SearchSqlSys.step(ins)
+            if rc != SEARCH_SQLITE_DONE {
+                fail sql_err(db.db_h, rc)
+            }
+        }
+        let cur = sql_prepare(
+            db.db_h,
+            "INSERT INTO cursors (session, conversation, through) VALUES (?, ?, ?) ON CONFLICT(session, conversation) DO UPDATE SET through = excluded.through",
+        )?
+        defer { let _ = SearchSqlSys.finalize(cur) }
+        let _ = SearchSqlSys.bind_text(cur, 1i32, std.bytes.of_str(batch.session).view_of())
+        let _ = SearchSqlSys.bind_text(cur, 2i32, std.bytes.of_str(batch.conversation).view_of())
+        let _ = SearchSqlSys.bind_i64(cur, 3i32, batch.through)
+        let rc = SearchSqlSys.step(cur)
+        if rc != SEARCH_SQLITE_DONE {
+            fail sql_err(db.db_h, rc)
+        }
+        sql_exec(db.db_h, "COMMIT")?
+        true
+    } catch {
+        e => {
+            let _ = SearchSqlSys.exec(db.db_h, std.bytes.of_str("ROLLBACK").view_of())
+            fail e
+        }
+    }
+    .Some(SearchBookmark { generation: batch.generation.clone(), through: batch.through })
+}
+
+pub fn SearchDatabase.trim(
+    mut db: SearchDatabase,
+    req: SearchTrim,
+) -> Option<SearchBookmark> needs { SearchSqlSys } fails { SearchError } {
+    let .Some(current) = db.bookmark(req.session.clone(), req.conversation.clone())? else {
+        return .None
+    }
+    if current.generation != req.bookmark.generation || current.through != req.bookmark.through {
+        return .None
+    }
+    if req.through >= current.through {
+        fail .InvalidArgs { msg: "search: the trim must move the bookmark back" }
+    }
+    let next_gen = db.next_gen()
+    sql_exec(db.db_h, "BEGIN IMMEDIATE")?
+    let _ = try {
+        let del = sql_prepare(
+            db.db_h,
+            "DELETE FROM messages WHERE session = ? AND conversation = ? AND entry > ?",
+        )?
+        defer { let _ = SearchSqlSys.finalize(del) }
+        let _ = SearchSqlSys.bind_text(del, 1i32, std.bytes.of_str(req.session).view_of())
+        let _ = SearchSqlSys.bind_text(del, 2i32, std.bytes.of_str(req.conversation).view_of())
+        let _ = SearchSqlSys.bind_i64(del, 3i32, req.through)
+        let rc = SearchSqlSys.step(del)
+        if rc != SEARCH_SQLITE_DONE { fail sql_err(db.db_h, rc) }
+
+        let upd = sql_prepare(
+            db.db_h,
+            "UPDATE cursors SET through = ? WHERE session = ? AND conversation = ?",
+        )?
+        defer { let _ = SearchSqlSys.finalize(upd) }
+        let _ = SearchSqlSys.bind_i64(upd, 1i32, req.through)
+        let _ = SearchSqlSys.bind_text(upd, 2i32, std.bytes.of_str(req.session).view_of())
+        let _ = SearchSqlSys.bind_text(upd, 3i32, std.bytes.of_str(req.conversation).view_of())
+        let rc2 = SearchSqlSys.step(upd)
+        if rc2 != SEARCH_SQLITE_DONE { fail sql_err(db.db_h, rc2) }
+        sql_exec(db.db_h, "COMMIT")?
+        true
+    } catch {
+        e => {
+            let _ = SearchSqlSys.exec(db.db_h, std.bytes.of_str("ROLLBACK").view_of())
+            fail e
+        }
+    }
+    db.set_repaired_gen(req.session, req.conversation, next_gen.clone())
+    .Some(SearchBookmark { generation: next_gen, through: req.through })
+}
+
+priv fn excerpt_sql(marker_sql: str) -> str {
+    "replace(replace(snippet(message_search, 0, $marker_sql, '', '…', 24), '$SEARCH_GAP_TOKEN', ''), '$SEARCH_TOKEN_BREAK', '')"
+}
+
+priv fn candidate_query_sql(filter: str, page: str) -> str {
+    let exc = excerpt_sql("?1")
+    """
+    WITH ranked AS MATERIALIZED (
+        SELECT m.session, m.conversation, m.entry, m.role, m.messageAt, rank, $exc AS marked
+        FROM message_search JOIN messages m ON m.rowid = message_search.rowid
+        WHERE message_search MATCH ?2 $filter
+        ORDER BY rank, m.messageAt DESC, m.session, m.entry DESC
+        $page
+    ), excerpt AS (
+        SELECT *, replace(marked, ?1, '') AS text, instr(marked, ?1) AS firstMatch FROM ranked
+    )
+    SELECT session, conversation, entry, role, messageAt,
+        CASE
+            WHEN length(text) <= 300 THEN text
+            WHEN firstMatch <= 49 THEN substr(text, 1, 300)
+            ELSE '…' || substr(text, firstMatch - 48, 299)
+        END AS snippet
+    FROM excerpt
+    ORDER BY rank, messageAt DESC, session, entry DESC
+    """
+}
+
+priv fn read_candidates(st: u64) -> Vec<SearchCandidate> needs { SearchSqlSys } {
+    let out: Vec<SearchCandidate> = []
+    loop {
+        let rc = SearchSqlSys.step(st)
+        if rc != SEARCH_SQLITE_ROW { break }
+        out.push(SearchCandidate {
+            session: sql_col_str(st, 0i32),
+            conversation: sql_col_str(st, 1i32),
+            entry: SearchSqlSys.col_i64(st, 2i32),
+            role: sql_col_str(st, 3i32),
+            message_at: SearchSqlSys.col_i64(st, 4i32),
+            snippet: sql_col_str(st, 5i32),
+        })
+    }
+    out
+}
+
+pub fn SearchDatabase.matches(
+    mut db: SearchDatabase,
+    q: SearchMatchQuery,
+) -> Vec<SearchCandidate> needs { SearchSqlSys } fails { SearchError } {
+    let .Some(m) = message_match(q.query) else { return [] }
+    let marker = db.next_gen()
+    let st = sql_prepare(db.db_h, candidate_query_sql("", "LIMIT ?3 OFFSET ?4"))?
+    defer { let _ = SearchSqlSys.finalize(st) }
+    let _ = SearchSqlSys.bind_text(st, 1i32, std.bytes.of_str(marker).view_of())
+    let _ = SearchSqlSys.bind_text(st, 2i32, std.bytes.of_str(m).view_of())
+    let _ = SearchSqlSys.bind_i64(st, 3i32, q.limit)
+    let _ = SearchSqlSys.bind_i64(st, 4i32, q.offset)
+    read_candidates(st)
+}
+
+pub fn SearchDatabase.matching_sessions(
+    db: SearchDatabase,
+    query: str,
+) -> Vec<str> needs { SearchSqlSys } fails { SearchError } {
+    let .Some(m) = message_match(query) else { return [] }
+    let st = sql_prepare(
+        db.db_h,
+        "SELECT DISTINCT m.session FROM message_search JOIN messages m ON m.rowid = message_search.rowid WHERE message_search MATCH ?1",
+    )?
+    defer { let _ = SearchSqlSys.finalize(st) }
+    let _ = SearchSqlSys.bind_text(st, 1i32, std.bytes.of_str(m).view_of())
+    let out: Vec<str> = []
+    loop {
+        if SearchSqlSys.step(st) != SEARCH_SQLITE_ROW { break }
+        out.push(sql_col_str(st, 0i32))
+    }
+    out
+}
+
+pub fn SearchDatabase.visible_matches(
+    mut db: SearchDatabase,
+    q: SearchVisibleMatchQuery,
+) -> Vec<SearchCandidate> needs { SearchSqlSys } fails { SearchError } {
+    if q.sessions.is_empty() { return [] }
+    let .Some(m) = message_match(q.query) else { return [] }
+    let marker = db.next_gen()
+    let sessions_json = json_string_array(q.sessions.view_of())
+    let st = sql_prepare(
+        db.db_h,
+        candidate_query_sql("AND m.session IN (SELECT value FROM json_each(?3))", "LIMIT ?4"),
+    )?
+    defer { let _ = SearchSqlSys.finalize(st) }
+    let _ = SearchSqlSys.bind_text(st, 1i32, std.bytes.of_str(marker).view_of())
+    let _ = SearchSqlSys.bind_text(st, 2i32, std.bytes.of_str(m).view_of())
+    let _ = SearchSqlSys.bind_text(st, 3i32, std.bytes.of_str(sessions_json).view_of())
+    let _ = SearchSqlSys.bind_i64(st, 4i32, q.limit)
+    read_candidates(st)
+}
+
+pub fn SearchDatabase.history(
+    db: SearchDatabase,
+    q: SearchHistoryQuery,
+) -> SearchHistoryResult needs { SearchSqlSys } fails { SearchError } {
+    let indexed_through = match db.bookmark(q.session.clone(), q.conversation.clone())? {
+        .Some(bm) => bm.through
+        .None => 0i64
+    }
+    let .Some(m) = history_match(q.query) else {
+        return SearchHistoryResult { hits: [], more: false, indexed_through }
+    }
+    let before = q.before ?? 9_007_199_254_740_991i64
+    let exc = excerpt_sql("''")
+    let sql = "SELECT m.entry, m.role, substr($exc, 1, 300) AS snippet FROM message_search JOIN messages m ON m.rowid = message_search.rowid WHERE message_search MATCH ?1 AND m.session = ?2 AND m.conversation = ?3 AND m.entry < ?4 ORDER BY rank, m.entry DESC LIMIT ?5"
+    let st = sql_prepare(db.db_h, sql)?
+    defer { let _ = SearchSqlSys.finalize(st) }
+    let _ = SearchSqlSys.bind_text(st, 1i32, std.bytes.of_str(m).view_of())
+    let _ = SearchSqlSys.bind_text(st, 2i32, std.bytes.of_str(q.session).view_of())
+    let _ = SearchSqlSys.bind_text(st, 3i32, std.bytes.of_str(q.conversation).view_of())
+    let _ = SearchSqlSys.bind_i64(st, 4i32, before)
+    let _ = SearchSqlSys.bind_i64(st, 5i32, q.limit + 1i64)
+    let rows: Vec<SearchHistoryHit> = []
+    loop {
+        if SearchSqlSys.step(st) != SEARCH_SQLITE_ROW { break }
+        rows.push(SearchHistoryHit {
+            entry: SearchSqlSys.col_i64(st, 0i32),
+            role: sql_col_str(st, 1i32),
+            snippet: sql_col_str(st, 2i32),
+        })
+    }
+    let more = rows.len() > q.limit.to_u64()
+    if more {
+        let _ = (try rows.pop()).ok()
+    }
+    SearchHistoryResult { hits: rows, more, indexed_through }
+}
+
+pub fn SearchDatabase.remove(mut db: SearchDatabase, session: str) -> () needs { SearchSqlSys } fails { SearchError } {
+    sql_exec(db.db_h, "BEGIN IMMEDIATE")?
+    let _ = try {
+        let d1 = sql_prepare(db.db_h, "DELETE FROM messages WHERE session = ?")?
+        defer { let _ = SearchSqlSys.finalize(d1) }
+        let _ = SearchSqlSys.bind_text(d1, 1i32, std.bytes.of_str(session).view_of())
+        let rc1 = SearchSqlSys.step(d1)
+        if rc1 != SEARCH_SQLITE_DONE { fail sql_err(db.db_h, rc1) }
+
+        let d2 = sql_prepare(db.db_h, "DELETE FROM cursors WHERE session = ?")?
+        defer { let _ = SearchSqlSys.finalize(d2) }
+        let _ = SearchSqlSys.bind_text(d2, 1i32, std.bytes.of_str(session).view_of())
+        let rc2 = SearchSqlSys.step(d2)
+        if rc2 != SEARCH_SQLITE_DONE { fail sql_err(db.db_h, rc2) }
+
+        let ins = sql_prepare(db.db_h, "INSERT INTO deleted_sessions (session) VALUES (?) ON CONFLICT DO NOTHING")?
+        defer { let _ = SearchSqlSys.finalize(ins) }
+        let _ = SearchSqlSys.bind_text(ins, 1i32, std.bytes.of_str(session).view_of())
+        let rc3 = SearchSqlSys.step(ins)
+        if rc3 != SEARCH_SQLITE_DONE { fail sql_err(db.db_h, rc3) }
+        sql_exec(db.db_h, "COMMIT")?
+        true
+    } catch {
+        e => {
+            let _ = SearchSqlSys.exec(db.db_h, std.bytes.of_str("ROLLBACK").view_of())
+            fail e
+        }
+    }
+    db.clear_repaired_session(session)
+}

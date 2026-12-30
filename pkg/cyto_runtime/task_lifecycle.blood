@@ -570,3 +570,184 @@ pub fn DurableHarness.reconcile_racing_holders_and_waiters(
     }
     .Ok((finalized, resumed))
 }
+
+// ===========================================================================
+// Wave 16G task runtime gates, reservation decisions, and publication detail
+// ===========================================================================
+
+@derive(Eq, Show)
+pub struct TaskRuntimeView {
+    pub entries_count: u64,
+    pub document_json: Option<str>,
+    pub now_ms: i64,
+    pub context_entries: u64,
+    pub reports: Vec<str>,
+}
+
+/// Reads committed entries and a document through the task runtime, forwards the clock,
+/// and records any reports. Rejects after invocation end via `check_invocation_runtime_op`.
+pub fn DurableHarness.read_task_runtime_view(
+    mut harness: DurableHarness,
+    mut ws: TaskWaitState,
+    task_id: marrow.cyto_core.TaskId,
+    conv_id: marrow.cyto_core.ConversationId,
+    doc_kind: Option<str>,
+    doc_key: str,
+    now_ms: i64,
+    report: Option<str>
+) -> Result<TaskRuntimeView, TaskLifecycleError>
+    needs { marrow.cyto_store.DurableStore }
+{
+    match check_invocation_runtime_op(ws, false, false, false, task_id.raw) {
+        .Ok(()) => ()
+        .Err(e) => return .Err(e)
+    }
+    let snap = match try session_snapshot() {
+        .Ok(s) => s
+        .Err(e) => return .Err(.Runtime { err: e })
+    }
+    let entries_count: u64 = 0u64
+    snap.entries.for_each { _, e =>
+        if e.conversation_id == conv_id { entries_count += 1u64 }
+    }
+    let document_json: Option<str> = .None
+    if doc_kind is .Some(kind) {
+        let found: Option<str> = .None
+        snap.documents.for_each { _, d =>
+            if d.retired_at is .None && d.kind == kind && d.key == doc_key {
+                if d.scope is .Conversation { conversation_id: cid } && cid == conv_id {
+                    found = .Some(d.value_json.clone())
+                }
+            }
+        }
+        document_json = found
+    }
+    if report is .Some(r) {
+        ws.reports.push(r.clone())
+        ws.infos.push("tool_report")
+    }
+    let context_entries = entries_count
+    .Ok(TaskRuntimeView {
+        entries_count
+        document_json
+        now_ms
+        context_entries
+        reports: ws.reports.clone()
+    })
+}
+
+/// Rejects a runtime commit after the invocation ended or the task is terminal.
+pub fn runtime_commit_gate(invocation_ended: bool, task_terminal: bool) -> Result<(), str> {
+    if invocation_ended { return .Err("invocation has ended") }
+    if task_terminal { return .Err("Task is terminal") }
+    .Ok(())
+}
+
+/// Rejects a watch acquisition that finishes after the invocation ended, stopping the watch.
+pub fn late_watch_acquisition_gate(
+    ws: TaskWaitState,
+    invocation_ended: bool,
+    acquired: bool
+) -> Result<bool, TaskLifecycleError> {
+    if ws.admission_sealed || ws.harness_closed {
+        let _ = acquired
+        return .Err(.Closed { msg: "Harness is closed" })
+    }
+    if invocation_ended {
+        let _ = acquired
+        return .Err(.InvocationEnded { msg: "invocation has ended" })
+    }
+    .Ok(acquired)
+}
+
+@derive(Copy, Eq, Show)
+pub enum TaskReservationAction {
+    RunPhaseOne
+    AbortOnly
+    Faulted
+    AlreadyTerminal
+}
+
+/// Decides what a task reservation may start; an abort mark that landed while the
+/// reservation was settling starts only the abort path, never phase one.
+pub fn reservation_action(abort_requested: bool, terminal: bool, faulted: bool) -> TaskReservationAction {
+    if terminal { return .AlreadyTerminal }
+    if abort_requested { return .AbortOnly }
+    if faulted { return .Faulted }
+    .RunPhaseOne
+}
+
+/// Wraps `task_reserve_run`, failing the Harness state and reporting when its reservation
+/// commit fails instead of running the task again.
+pub fn DurableHarness.reserve_task_checked(
+    mut harness: DurableHarness,
+    mut ws: TaskWaitState,
+    task_id: marrow.cyto_core.TaskId,
+    restart_limit: u32,
+    now_ms: i64
+) -> TaskReservationAction
+    needs { marrow.cyto_store.DurableStore }
+{
+    if ws.session_failed { return .Faulted }
+    match try harness.task_reserve_run(task_id, restart_limit, now_ms) {
+        .Ok(.Running) => {
+            let already_abort = match try session_snapshot() {
+                .Ok(snap) => match snap.tasks.lookup(task_id) {
+                    .Some(t) => t.abort_requested
+                    .None => false
+                }
+                .Err(_) => false
+            }
+            reservation_action(already_abort, false, false)
+        }
+        .Ok(.Faulted { message }) => {
+            let _ = message
+            .Faulted
+        }
+        .Ok(.AlreadyTerminal) => .AlreadyTerminal
+        .Err(e) => {
+            let msg = "$e"
+            ws.fail_session(msg.clone())
+            .Faulted
+        }
+    }
+}
+
+/// Settles a task's faulted step; a failed fault write fails the Harness and reports rather
+/// than letting a reopened run execute the task again.
+pub fn DurableHarness.fault_task_checked(
+    mut harness: DurableHarness,
+    mut ws: TaskWaitState,
+    task_id: marrow.cyto_core.TaskId,
+    error_msg: str,
+    now_ms: i64
+) -> TaskCompleteOutcome
+    needs { marrow.cyto_store.DurableStore }
+{
+    if ws.admission_sealed || ws.harness_closed {
+        return .HeldCompleting { task_id, outcome: .Failed { error: error_msg.clone() } }
+    }
+    match try harness.try_complete_task(task_id, .Failed { error: error_msg.clone() }, now_ms) {
+        .Ok(out) => out
+        .Err(e) => {
+            let msg = "$e"
+            ws.fail_session(msg.clone())
+            .HeldCompleting { task_id, outcome: .Failed { error: error_msg.clone() } }
+        }
+    }
+}
+
+/// Whether an abort handler may start; closing seals admission first.
+pub fn TaskWaitState.can_start_abort_handler(ws: TaskWaitState) -> bool {
+    !ws.admission_sealed && !ws.harness_closed && !ws.session_failed
+}
+
+/// Whether a reservation settling during close may start phase one or a handler.
+pub fn TaskWaitState.can_start_after_reservation(ws: TaskWaitState) -> bool {
+    !ws.admission_sealed && !ws.harness_closed && !ws.session_failed
+}
+
+/// Whether a queued step after a failed phase may write its fault; false once close seals.
+pub fn TaskWaitState.can_write_fault(ws: TaskWaitState) -> bool {
+    !ws.admission_sealed && !ws.harness_closed && !ws.session_failed
+}
