@@ -1,0 +1,2930 @@
+#!/usr/bin/env bun
+/**
+ * Black-box E2E test harness for the real compiled `ribod` daemon binary.
+ *
+ * Usage:
+ *   bun scripts/e2e-ribod.ts --bin /path/to/ribod [--verbose]
+ *   RIBOD_BIN=/path/to/ribod bun scripts/e2e-ribod.ts
+ *
+ * Safety:
+ *   - Uses an isolated `mkdtempSync` HOME, data dir, and non-tmp workspace dir.
+ *   - Never touches the developer's home configuration or agent state.
+ *   - Binds ephemeral loopback HTTP servers on 127.0.0.1:0 for OpenAI-compatible
+ *     SSE completions and OAuth device-code / token endpoints.
+ */
+
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { createConnection } from "node:net";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { inflateRawSync } from "node:zlib";
+
+// ============================================================================
+// Wire v6 Binary Protocol Codec (matching pkg/ribo_chord/wire.blood)
+// ============================================================================
+
+const WIRE_PROTOCOL_VERSION = 6;
+const FLAG_ORIGIN = 0x80;
+const FLAG_TRACE = 0x40;
+const FLAG_OLD = 0x20;
+const KIND_MASK = 0x1f;
+
+const KIND_HELLO = 0;
+const KIND_HOLD = 1;
+const KIND_RELEASE = 2;
+const KIND_CALL = 3;
+const KIND_ABORT = 4;
+const KIND_BOUND = 5;
+const KIND_STATE = 6;
+const KIND_FAILED = 7;
+const KIND_RESULT = 8;
+const KIND_ERROR = 9;
+const KIND_GONE = 10;
+const KIND_RETRY = 11;
+const KIND_LOADING = 12;
+const KIND_ACK = 13;
+const KIND_CLOSED = 14;
+const KIND_PING = 15;
+const KIND_PONG = 16;
+const KIND_REVOKE = 17;
+const KIND_EVENT = 18;
+const KIND_FOLLOW = 19;
+const KIND_PRINCIPAL = 20;
+
+const HOLD_FLAG_FOLLOWS = 16;
+
+// Pinned contract versions and fingerprints from pkg/ribod/roam_wire_objects.blood
+const CONTRACTS = {
+  "marrow.labs.turns": { v: 1, fp: "695277d6a129986b" },
+  "pi.onboarding.tracks": { v: 1, fp: "3c2447f3b97f2a80" },
+  "pi.search.sessions": { v: 1, fp: "7346de29adf9ec20" },
+  "pi.things.archived-list": { v: 1, fp: "24f9a72bd0638b38" },
+  "pi.things.archived-place": { v: 1, fp: "fef26bc85975f71f" },
+  "pi.providers.openai": { v: 2, fp: "7ba511a07f47d735" },
+  "pi.providers.compatible": { v: 2, fp: "7ba511a07f47d735" },
+  "pi.providers.github-copilot": { v: 2, fp: "7ba511a07f47d735" },
+  "pi.providers.session-models": { v: 2, fp: "3c551ec7fa09e110" },
+  "pi.preferences.mine": { v: 1, fp: "359adc4a9d6dc61d" },
+  "pi.commands.pi-keys": { v: 1, fp: "5f94bb28eab6e0ef" },
+  "chord.web.scripts": { v: 2, fp: "ef7e56d530928514" },
+  "chord.locale.choice": { v: 1, fp: "0fc5309b989509fa" },
+  "pi.things.off-plugins": { v: 1, fp: "3b3603628b1af755" },
+  "pi.things.default-app": { v: 1, fp: "2d15d8c90d82c84a" },
+  "pi.things.me": { v: 1, fp: "404e897228152d39" },
+  "pi.things.public-base": { v: 1, fp: "c1cca8ba4580640f" },
+  "pi.things.kinds": { v: 1, fp: "96337c633e99d28e" },
+  "pi.things.things-list": { v: 1, fp: "8259ed8b1441fe36" },
+  "pi.things.role-places": { v: 1, fp: "8002bb81f62ade82" },
+  "pi.things.workspace": { v: 1, fp: "b5e0f084cdba4c33" },
+  "pi.things.my-marks": { v: 1, fp: "76aff2ccbe776111" },
+  "pi.things.locate": { v: 1, fp: "d0828a64fe3f96ab" },
+  "pi.things.request-inbox": { v: 1, fp: "ec017cdc9bfeffa5" },
+  "pi.things.thing-place": { v: 1, fp: "886945195d29bed2" },
+  "pi.control.plugins": { v: 1, fp: "286afcd283f877f9" },
+  "pi.sign-in.mine": { v: 1, fp: "cdbbfa5fdff15ae8" },
+  "pi.auth.credential-sign-in": { v: 1, fp: "73a4c450dd73b4a3" },
+  "pi.tools.coding": { v: 1, fp: "a6450cda8a97e969" },
+  "pi.prompt.skills": { v: 2, fp: "b93c7642c867095f" },
+  "pi.prompt.agents-files": { v: 2, fp: "d41ce6840c237cbd" },
+  "pi.environments.this-device": { v: 1, fp: "b981c211eda00fc8" },
+  "pi.environments.machines": { v: 1, fp: "2d7069598f60544a" },
+  "pi.sessions.agent": { v: 1, fp: "43909e44fc95b605" },
+  "pi.sessions.defaults": { v: 2, fp: "935ad7abe9a87ec8" },
+  "pi.sessions.start": { v: 1, fp: "8bb05d98ab2db2a9" },
+  "pi.sessions.agent-conversation": { v: 1, fp: "a8c118a26774e39b" },
+  "pi.sessions.session-spend": { v: 1, fp: "b11e22bf33b0ffde" },
+  "pi.sessions.conversation-choice": { v: 1, fp: "8aa44f41c5109d16" },
+  "pi.sessions.presence": { v: 1, fp: "9b8339684420af2f" },
+  "pi.sessions.here": { v: 1, fp: "570e57d465b78741" },
+  "pi.sessions.recent-folders": { v: 1, fp: "dd1d56f0c75c8aa7" },
+  "pi.files.files": { v: 1, fp: "d86170a193e7d450" },
+  "pi.files.folder": { v: 1, fp: "73716436d09f4d4d" },
+  "pi.files.file": { v: 1, fp: "b2c3699404c1f2eb" },
+  "pi.terminals.terminals": { v: 1, fp: "c80403a6f00180c1" },
+  "pi.vcs.review": { v: 1, fp: "0bd3683f7f9be320" },
+  "pi.providers.model-provider": { v: 2, fp: "59b1b5cf328042ac" },
+  "pi.providers.model-provider-models": { v: 2, fp: "2c35e69d242c8b38" },
+} as const;
+
+type ContractName = keyof typeof CONTRACTS;
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+class BinWriter {
+  private chunks: number[] = [];
+  u8(b: number) {
+    this.chunks.push(b & 0xff);
+  }
+  varint(v: number) {
+    let cur = BigInt(v);
+    while (true) {
+      const low = Number(cur & 0x7fn);
+      cur >>= 7n;
+      if (cur === 0n) {
+        this.chunks.push(low);
+        break;
+      }
+      this.chunks.push(low | 0x80);
+    }
+  }
+  bytes(data: Uint8Array) {
+    for (let i = 0; i < data.length; i++) this.chunks.push(data[i]);
+  }
+  str(s: string) {
+    const b = enc.encode(s);
+    this.varint(b.length);
+    this.bytes(b);
+  }
+  part(s: string) {
+    const b = enc.encode(s);
+    this.varint(b.length * 2);
+    this.bytes(b);
+  }
+  uuid(id: string) {
+    const hex = id.replaceAll("-", "").toLowerCase();
+    if (hex.length !== 32) throw new Error(`Invalid UUID: ${id}`);
+    for (let i = 0; i < 16; i++) {
+      this.u8(parseInt(hex.slice(i * 2, i * 2 + 2), 16));
+    }
+  }
+  fingerprint(fp: string) {
+    const hex = fp.toLowerCase();
+    if (hex.length !== 16) throw new Error(`Invalid fingerprint: ${fp}`);
+    for (let i = 0; i < 8; i++) {
+      this.u8(parseInt(hex.slice(i * 2, i * 2 + 2), 16));
+    }
+  }
+  payload(bodyJson: string | undefined) {
+    if (bodyJson === undefined) {
+      this.varint(0);
+    } else {
+      this.varint(1);
+      this.part(bodyJson);
+    }
+  }
+  finish(): Uint8Array {
+    return new Uint8Array(this.chunks);
+  }
+}
+
+class BinReader {
+  pos = 0;
+  constructor(private data: Uint8Array) {}
+  u8(): number {
+    if (this.pos >= this.data.length) throw new Error("Unexpected EOF (u8)");
+    return this.data[this.pos++];
+  }
+  varint(): number {
+    let shift = 0n;
+    let out = 0n;
+    while (true) {
+      const b = this.u8();
+      out |= BigInt(b & 0x7f) << shift;
+      if ((b & 0x80) === 0) return Number(out);
+      shift += 7n;
+      if (shift > 56n) throw new Error("Varint overflow");
+    }
+  }
+  bytes(n: number): Uint8Array {
+    if (this.pos + n > this.data.length) throw new Error("Unexpected EOF (bytes)");
+    const slice = this.data.subarray(this.pos, this.pos + n);
+    this.pos += n;
+    return slice;
+  }
+  str(): string {
+    return dec.decode(this.bytes(this.varint()));
+  }
+  part(): string {
+    const tag = this.varint();
+    const deflated = (tag & 1) === 1;
+    const len = Math.floor(tag / 2);
+    const raw = this.bytes(len);
+    return dec.decode(deflated ? inflateRawSync(raw) : raw);
+  }
+  uuid(): string {
+    const b = this.bytes(16);
+    const hex = Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+  payload(): string | null {
+    const flags = this.varint();
+    if (flags === 0) return null;
+    const body = this.part();
+    if (flags === 3) {
+      const count = this.varint();
+      const lens: number[] = [];
+      for (let i = 0; i < count; i++) lens.push(this.varint());
+      for (const l of lens) this.bytes(l);
+    }
+    return body;
+  }
+}
+
+function encodeHello(incarnation: string, calls = 10000): Uint8Array {
+  const w = new BinWriter();
+  w.u8(KIND_HELLO);
+  w.varint(WIRE_PROTOCOL_VERSION);
+  w.uuid(incarnation);
+  w.varint(calls);
+  return w.finish();
+}
+
+function encodePing(): Uint8Array {
+  const w = new BinWriter();
+  w.u8(KIND_PING);
+  return w.finish();
+}
+
+function encodeHold(
+  hold: number,
+  contractType: string,
+  version: number,
+  fingerprint: string,
+  params: unknown,
+  follows?: { members: number[]; n: number },
+): Uint8Array {
+  const w = new BinWriter();
+  w.u8(KIND_HOLD);
+  w.varint(hold);
+  w.str(contractType);
+  w.varint(version);
+  w.fingerprint(fingerprint);
+  w.part(JSON.stringify(params));
+  w.str("local");
+  w.str("{}");
+  let hflags = 0;
+  if (follows) hflags |= HOLD_FLAG_FOLLOWS;
+  w.u8(hflags);
+  if (follows) {
+    w.varint(follows.members.length);
+    for (const m of follows.members) w.varint(m);
+    w.varint(follows.n);
+  }
+  return w.finish();
+}
+
+function encodeFollow(hold: number, members: number[], n: number): Uint8Array {
+  const w = new BinWriter();
+  w.u8(KIND_FOLLOW);
+  w.varint(hold);
+  w.varint(members.length);
+  for (const m of members) w.varint(m);
+  w.varint(n);
+  return w.finish();
+}
+
+function encodeRelease(hold: number): Uint8Array {
+  const w = new BinWriter();
+  w.u8(KIND_RELEASE);
+  w.varint(hold);
+  return w.finish();
+}
+
+function encodeCall(callId: number, hold: number, method: number, body?: unknown): Uint8Array {
+  const w = new BinWriter();
+  w.u8(KIND_CALL);
+  w.varint(callId);
+  w.varint(hold);
+  w.varint(method);
+  w.payload(body === undefined ? undefined : JSON.stringify(body));
+  return w.finish();
+}
+
+interface DecodedBound {
+  hold: number;
+  granted: number[];
+  members: Map<number, string>;
+  failed: Array<{ member: number; error: string }>;
+  follows: number | null;
+}
+
+interface DecodedState {
+  hold: number;
+  members: Map<number, string>;
+  failed: Array<{ member: number; error: string }>;
+  retired: number[];
+  fresh: Array<{ member: number; n: number }>;
+}
+
+type DecodedFrame =
+  | { kind: "hello"; protocol: number; incarnation: string; calls: number | null }
+  | { kind: "bound"; holds: DecodedBound[] }
+  | { kind: "state"; holds: DecodedState[] }
+  | { kind: "failed"; hold: number; causeKind: number; error: string; retryInMs: number | null }
+  | { kind: "result"; callId: number; payload: string | null }
+  | { kind: "error"; callId: number; error: string }
+  | { kind: "gone"; hold: number; error: string }
+  | { kind: "retry"; hold: number; hops: number }
+  | { kind: "loading"; hold: number }
+  | { kind: "ack"; events: number | null }
+  | { kind: "closed" }
+  | { kind: "ping" }
+  | { kind: "pong" }
+  | { kind: "revoke"; json: string }
+  | { kind: "event" }
+  | { kind: "follow" }
+  | { kind: "principal" };
+
+function decodeEnvelope(raw: Uint8Array): { origin: number | null; frame: DecodedFrame } {
+  const r = new BinReader(raw);
+  const hdr = r.u8();
+  const kind = hdr & KIND_MASK;
+  const hasOrigin = (hdr & FLAG_ORIGIN) !== 0;
+  const hasTrace = (hdr & FLAG_TRACE) !== 0;
+  const hasOld = (hdr & FLAG_OLD) !== 0;
+  const origin = hasOrigin ? r.varint() : null;
+  if (hasTrace) r.str();
+
+  let frame: DecodedFrame;
+  switch (kind) {
+    case KIND_HELLO: {
+      const protocol = r.varint();
+      const incarnation = r.uuid();
+      const c = r.varint();
+      frame = { kind: "hello", protocol, incarnation, calls: c === 0 ? null : c };
+      break;
+    }
+    case KIND_BOUND: {
+      const hlen = r.varint();
+      const holds: DecodedBound[] = [];
+      for (let i = 0; i < hlen; i++) {
+        const hold = r.varint();
+        const glen = r.varint();
+        const granted: number[] = [];
+        for (let j = 0; j < glen; j++) granted.push(r.varint());
+        const mlen = r.varint();
+        const members = new Map<number, string>();
+        for (let j = 0; j < mlen; j++) {
+          const m = r.varint();
+          members.set(m, r.part());
+        }
+        const ff = r.varint();
+        const flen = Math.floor(ff / 2);
+        const hasFollows = (ff & 1) === 1;
+        const failed: Array<{ member: number; error: string }> = [];
+        for (let j = 0; j < flen; j++) {
+          const m = r.varint();
+          failed.push({ member: m, error: r.str() });
+        }
+        const follows = hasFollows ? r.varint() : null;
+        holds.push({ hold, granted, members, failed, follows });
+      }
+      frame = { kind: "bound", holds };
+      break;
+    }
+    case KIND_STATE: {
+      const hlen = r.varint();
+      const holds: DecodedState[] = [];
+      for (let i = 0; i < hlen; i++) {
+        const hold = r.varint();
+        const mlen = r.varint();
+        const members = new Map<number, string>();
+        for (let j = 0; j < mlen; j++) {
+          const m = r.varint();
+          members.set(m, r.part());
+        }
+        const frf = r.varint();
+        const flen = Math.floor(frf / 4);
+        const hasRetired = (frf & 1) !== 0;
+        const hasFresh = (frf & 2) !== 0;
+        const failed: Array<{ member: number; error: string }> = [];
+        for (let j = 0; j < flen; j++) {
+          const m = r.varint();
+          failed.push({ member: m, error: r.str() });
+        }
+        const retired: number[] = [];
+        if (hasRetired) {
+          const rlen = r.varint();
+          for (let j = 0; j < rlen; j++) retired.push(r.varint());
+        }
+        const fresh: Array<{ member: number; n: number }> = [];
+        if (hasFresh) {
+          const frlen = r.varint();
+          for (let j = 0; j < frlen; j++) {
+            fresh.push({ member: r.varint(), n: r.varint() });
+          }
+        }
+        holds.push({ hold, members, failed, retired, fresh });
+      }
+      frame = { kind: "state", holds };
+      break;
+    }
+    case KIND_FAILED: {
+      const hold = r.varint();
+      const causeKind = r.u8();
+      const error = r.str();
+      const rawRetry = r.varint();
+      frame = { kind: "failed", hold, causeKind, error, retryInMs: rawRetry === 0 ? null : rawRetry - 1 };
+      break;
+    }
+    case KIND_RESULT:
+      frame = { kind: "result", callId: r.varint(), payload: r.payload() };
+      break;
+    case KIND_ERROR:
+      frame = { kind: "error", callId: r.varint(), error: r.str() };
+      break;
+    case KIND_GONE:
+      frame = { kind: "gone", hold: r.varint(), error: r.str() };
+      break;
+    case KIND_RETRY:
+      frame = { kind: "retry", hold: r.varint(), hops: r.varint() };
+      break;
+    case KIND_LOADING:
+      frame = { kind: "loading", hold: r.varint() };
+      break;
+    case KIND_ACK:
+      frame = { kind: "ack", events: hasOld ? r.varint() : null };
+      break;
+    case KIND_CLOSED:
+      frame = { kind: "closed" };
+      break;
+    case KIND_PING:
+      frame = { kind: "ping" };
+      break;
+    case KIND_PONG:
+      frame = { kind: "pong" };
+      break;
+    case KIND_REVOKE:
+      frame = { kind: "revoke", json: r.str() };
+      break;
+    case KIND_EVENT: {
+      const elen = r.varint();
+      for (let i = 0; i < elen; i++) {
+        r.varint();
+        r.varint();
+        r.varint();
+        r.part();
+      }
+      frame = { kind: "event" };
+      break;
+    }
+    case KIND_FOLLOW: {
+      r.varint();
+      const mlen = r.varint();
+      for (let i = 0; i < mlen; i++) r.varint();
+      r.varint();
+      frame = { kind: "follow" };
+      break;
+    }
+    case KIND_PRINCIPAL: {
+      const hlen = r.varint();
+      for (let i = 0; i < hlen; i++) r.varint();
+      r.str();
+      frame = { kind: "principal" };
+      break;
+    }
+    default:
+      throw new Error(`Unknown Wire v6 frame kind: ${kind}`);
+  }
+  return { origin, frame };
+}
+
+// ============================================================================
+// Wire v6 WebSocket Client
+// ============================================================================
+
+class ChordWsClient {
+  ws!: WebSocket;
+  selectedProtocol = "";
+  private nextHoldId = 1;
+  private nextCallId = 1;
+  private queue: DecodedFrame[] = [];
+  private waiters: Array<{
+    pred: (f: DecodedFrame) => boolean;
+    resolve: (f: DecodedFrame) => void;
+    reject: (e: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }> = [];
+  readonly memberState = new Map<number, Map<number, string>>();
+  readonly stateOrder: Array<{ hold: number; event: "state" | "result"; seq: number }> = [];
+  private seq = 0;
+  closed = false;
+  closePromise!: Promise<void>;
+
+  static async connect(port: number, token: string, origin?: string): Promise<ChordWsClient> {
+    const c = new ChordWsClient();
+    const orig = origin ?? `http://127.0.0.1:${port}`;
+    await new Promise<void>((res, rej) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/chord`, {
+        protocols: ["pi-roam", `pi.token.${token}`],
+        headers: { Origin: orig },
+      } as unknown as string[]);
+      ws.binaryType = "arraybuffer";
+      c.ws = ws;
+      c.closePromise = new Promise<void>((closeRes) => {
+        ws.addEventListener("close", () => {
+          c.closed = true;
+          for (const w of c.waiters.splice(0)) {
+            clearTimeout(w.timer);
+            w.reject(new Error("WebSocket closed"));
+          }
+          closeRes();
+        });
+      });
+      ws.addEventListener("open", () => {
+        c.selectedProtocol = ws.protocol;
+        res();
+      });
+      ws.addEventListener("error", () => {
+        rej(new Error("WebSocket open failed"));
+      });
+      ws.addEventListener("message", (ev) => {
+        if (typeof ev.data === "string") return;
+        const buf = new Uint8Array(ev.data as ArrayBuffer);
+        const { frame } = decodeEnvelope(buf);
+        if (frame.kind === "bound") {
+          for (const h of frame.holds) {
+            const m = new Map<number, string>();
+            for (const [k, v] of h.members) m.set(k, v);
+            c.memberState.set(h.hold, m);
+          }
+        } else if (frame.kind === "state") {
+          for (const h of frame.holds) {
+            let m = c.memberState.get(h.hold);
+            if (!m) {
+              m = new Map<number, string>();
+              c.memberState.set(h.hold, m);
+            }
+            for (const [k, opsJson] of h.members) {
+              const ops = JSON.parse(opsJson) as Array<[string, unknown]>;
+              for (const op of ops) {
+                if (op[0] === "r") m.set(k, JSON.stringify(op[1]));
+              }
+            }
+            c.stateOrder.push({ hold: h.hold, event: "state", seq: ++c.seq });
+          }
+        } else if (frame.kind === "result") {
+          c.stateOrder.push({ hold: frame.callId, event: "result", seq: ++c.seq });
+        }
+        const idx = c.waiters.findIndex((w) => w.pred(frame));
+        if (idx >= 0) {
+          const [w] = c.waiters.splice(idx, 1);
+          clearTimeout(w.timer);
+          w.resolve(frame);
+        } else {
+          c.queue.push(frame);
+        }
+      });
+    });
+    return c;
+  }
+
+  sendRaw(bytes: Uint8Array) {
+    this.ws.send(bytes);
+  }
+
+  waitFor(pred: (f: DecodedFrame) => boolean, timeoutMs = 8000, label = "frame"): Promise<DecodedFrame> {
+    const qIdx = this.queue.findIndex(pred);
+    if (qIdx >= 0) {
+      return Promise.resolve(this.queue.splice(qIdx, 1)[0]);
+    }
+    if (this.closed) return Promise.reject(new Error(`WebSocket already closed waiting for ${label}`));
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const i = this.waiters.findIndex((w) => w.timer === timer);
+        if (i >= 0) this.waiters.splice(i, 1);
+        reject(new Error(`Timed out after ${timeoutMs}ms waiting for ${label}`));
+      }, timeoutMs);
+      this.waiters.push({ pred, resolve, reject, timer });
+    });
+  }
+
+  async hello(incarnation = randomUUID()) {
+    this.sendRaw(encodeHello(incarnation));
+    const f = await this.waitFor((x) => x.kind === "hello", 5000, "hello");
+    assert(f.kind === "hello" && f.protocol === WIRE_PROTOCOL_VERSION, "Expected Wire v6 Hello");
+    return f;
+  }
+
+  async ping() {
+    this.sendRaw(encodePing());
+    const f = await this.waitFor((x) => x.kind === "pong", 5000, "pong");
+    assert(f.kind === "pong", "Expected Pong");
+  }
+
+  async holdRaw(
+    contractType: string,
+    version: number,
+    fingerprint: string,
+    params: unknown,
+    follows?: { members: number[]; n: number },
+  ): Promise<{ holdId: number; frame: DecodedFrame }> {
+    const holdId = this.nextHoldId++;
+    this.sendRaw(encodeHold(holdId, contractType, version, fingerprint, params, follows));
+    const frame = await this.waitFor(
+      (f) =>
+        (f.kind === "bound" && f.holds.some((h) => h.hold === holdId)) ||
+        (f.kind === "failed" && f.hold === holdId),
+      8000,
+      `hold ${contractType}`,
+    );
+    return { holdId, frame };
+  }
+
+  async hold(
+    contract: ContractName,
+    params: unknown = {},
+    follows?: { members: number[]; n: number },
+  ): Promise<{ holdId: number; members: Map<number, string>; granted: number[]; follows: number | null }> {
+    const spec = CONTRACTS[contract];
+    const { holdId, frame } = await this.holdRaw(contract, spec.v, spec.fp, params, follows);
+    if (frame.kind === "failed") {
+      throw new Error(`Hold ${contract} failed (${frame.causeKind}): ${frame.error}`);
+    }
+    assert(frame.kind === "bound", `Expected Bound for ${contract}`);
+    const entry = frame.holds.find((h) => h.hold === holdId)!;
+    return { holdId, members: entry.members, granted: entry.granted, follows: entry.follows };
+  }
+
+  async follow(holdId: number, members: number[], n: number): Promise<DecodedState> {
+    this.sendRaw(encodeFollow(holdId, members, n));
+    const f = await this.waitFor(
+      (x) => x.kind === "state" && x.holds.some((h) => h.hold === holdId && h.fresh.some((fr) => fr.n === n)),
+      5000,
+      `follow ${holdId} n=${n}`,
+    );
+    assert(f.kind === "state", "Expected State for Follow");
+    return f.holds.find((h) => h.hold === holdId)!;
+  }
+
+  release(holdId: number) {
+    this.sendRaw(encodeRelease(holdId));
+  }
+
+  async call(holdId: number, method: number, body?: unknown, timeoutMs = 15000): Promise<string | null> {
+    const callId = this.nextCallId++;
+    this.sendRaw(encodeCall(callId, holdId, method, body));
+    const f = await this.waitFor(
+      (x) => (x.kind === "result" || x.kind === "error") && x.callId === callId,
+      timeoutMs,
+      `call ${callId} hold=${holdId} method=${method}`,
+    );
+    if (f.kind === "error") {
+      throw new Error(`Call error (hold=${holdId}, method=${method}): ${f.error}`);
+    }
+    assert(f.kind === "result", "Expected Result");
+    return f.payload;
+  }
+
+  async callExpectError(holdId: number, method: number, body?: unknown, timeoutMs = 8000): Promise<string> {
+    const callId = this.nextCallId++;
+    this.sendRaw(encodeCall(callId, holdId, method, body));
+    const f = await this.waitFor(
+      (x) => (x.kind === "result" || x.kind === "error") && x.callId === callId,
+      timeoutMs,
+      `callExpectError ${callId}`,
+    );
+    if (f.kind === "result") {
+      throw new Error(`Expected error for hold=${holdId} method=${method}, got result: ${f.payload}`);
+    }
+    assert(f.kind === "error", "Expected Error");
+    return f.error;
+  }
+
+  getMember<T = unknown>(holdId: number, member: number): T {
+    const raw = this.memberState.get(holdId)?.get(member);
+    assert(raw !== undefined, `Member ${member} missing on hold ${holdId}`);
+    return JSON.parse(raw) as T;
+  }
+
+  async waitForMember<T = unknown>(
+    holdId: number,
+    member: number,
+    pred: (val: T) => boolean,
+    timeoutMs = 10000,
+    label = "member update",
+  ): Promise<T> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const raw = this.memberState.get(holdId)?.get(member);
+      if (raw !== undefined) {
+        const val = JSON.parse(raw) as T;
+        if (pred(val)) return val;
+      }
+      await sleep(25);
+    }
+    const last = this.memberState.get(holdId)?.get(member);
+    throw new Error(`Timed out waiting for ${label} (hold=${holdId}, member=${member}), last=${last}`);
+  }
+
+  close() {
+    try {
+      this.ws.close();
+    } catch {}
+  }
+}
+
+// ============================================================================
+// Helpers: Assertions, Unix Socket Exchange, Mock OpenAI + OAuth Servers
+// ============================================================================
+
+function assert(cond: unknown, msg: string): asserts cond {
+  if (!cond) throw new Error(`Assertion failed: ${msg}`);
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`timeout after ${ms}ms waiting for ${label}`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+function sseLine(payload: unknown): Uint8Array {
+  return enc.encode(`data: ${JSON.stringify(payload)}\n\n`);
+}
+
+interface MockToolCall {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+}
+
+interface MockTurn {
+  text?: string;
+  textChunks?: string[];
+  holdAfterChunk?: number;
+  onChunkHeld?: () => void;
+  gate?: Promise<void>;
+  reasoning?: string;
+  holdAfterReasoning?: boolean;
+  onReasoningHeld?: () => void;
+  reasoningGate?: Promise<void>;
+  toolCalls?: MockToolCall[];
+  slowChunks?: number;
+  slowDelayMs?: number;
+  finishReason?: string;
+  usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
+}
+
+interface CapturedLlmReq {
+  path: string;
+  method: string;
+  auth: string | null;
+  body: Record<string, unknown>;
+  messages: Array<Record<string, unknown>>;
+  chunksSent: number;
+  aborted: boolean;
+}
+
+function createMockOpenAIServer() {
+  const queue: MockTurn[] = [];
+  const requests: CapturedLlmReq[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const url = new URL(req.url);
+      if (url.pathname === "/v1/models" && req.method === "GET") {
+        return Response.json({
+          object: "list",
+          data: [{ id: "mock-model", object: "model", created: 0, owned_by: "mock" }],
+        });
+      }
+      if (!url.pathname.endsWith("/chat/completions") || req.method !== "POST") {
+        return new Response(`Not found: ${url.pathname}`, { status: 404 });
+      }
+      const body = (await req.json()) as Record<string, unknown>;
+      const cap: CapturedLlmReq = {
+        path: url.pathname,
+        method: req.method,
+        auth: req.headers.get("authorization"),
+        body,
+        messages: Array.isArray(body.messages) ? (body.messages as Array<Record<string, unknown>>) : [],
+        chunksSent: 0,
+        aborted: false,
+      };
+      requests.push(cap);
+      const turn: MockTurn = queue.shift() ?? { text: "default-ok" };
+      const usage = turn.usage ?? { prompt_tokens: 12, completion_tokens: 7, total_tokens: 19 };
+      const id = `chatcmpl-${requests.length}`;
+      const model = typeof body.model === "string" ? body.model : "mock-model";
+
+      const stream = new ReadableStream<Uint8Array>({
+        async start(ctrl) {
+          req.signal.addEventListener("abort", () => {
+            cap.aborted = true;
+            try {
+              ctrl.close();
+            } catch {}
+          });
+          const emit = (delta: Record<string, unknown>, finish: string | null = null, withUsage = false) => {
+            if (cap.aborted) return;
+            cap.chunksSent++;
+            const chunk: Record<string, unknown> = {
+              id,
+              object: "chat.completion.chunk",
+              created: Math.floor(Date.now() / 1000),
+              model,
+              choices: [{ index: 0, delta, finish_reason: finish }],
+            };
+            if (withUsage) chunk.usage = usage;
+            try {
+              ctrl.enqueue(sseLine(chunk));
+            } catch {
+              cap.aborted = true;
+            }
+          };
+
+          emit({ role: "assistant" });
+          if (turn.reasoning) {
+            emit({ reasoning_content: turn.reasoning });
+            if (turn.holdAfterReasoning) {
+              turn.onReasoningHeld?.();
+              if (turn.reasoningGate) await turn.reasoningGate;
+            }
+          }
+          if (turn.slowChunks && turn.slowChunks > 0) {
+            for (let i = 0; i < turn.slowChunks; i++) {
+              if (cap.aborted) return;
+              emit({ content: `chunk-${i} ` });
+              await sleep(turn.slowDelayMs ?? 120);
+            }
+          } else if (turn.textChunks && turn.textChunks.length > 0) {
+            for (let i = 0; i < turn.textChunks.length; i++) {
+              if (cap.aborted) return;
+              emit({ content: turn.textChunks[i] });
+              if (turn.holdAfterChunk === i) {
+                turn.onChunkHeld?.();
+                if (turn.gate) await turn.gate;
+              }
+            }
+          } else if (turn.text) {
+            const mid = Math.max(1, Math.floor(turn.text.length / 2));
+            emit({ content: turn.text.slice(0, mid) });
+            emit({ content: turn.text.slice(mid) });
+          }
+          if (turn.toolCalls && turn.toolCalls.length > 0) {
+            turn.toolCalls.forEach((tc, idx) => {
+              emit({
+                tool_calls: [
+                  {
+                    index: idx,
+                    id: tc.id,
+                    type: "function",
+                    function: { name: tc.name, arguments: JSON.stringify(tc.args) },
+                  },
+                ],
+              });
+            });
+          }
+          if (cap.aborted) return;
+          emit({}, turn.finishReason ?? (turn.toolCalls?.length ? "tool_calls" : "stop"), true);
+          try {
+            ctrl.enqueue(enc.encode("data: [DONE]\n\n"));
+            ctrl.close();
+          } catch {}
+        },
+      });
+      return new Response(stream, {
+        headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-store" },
+      });
+    },
+  });
+  return {
+    port: server.port,
+    baseUrl: `http://127.0.0.1:${server.port}/v1`,
+    enqueue: (...turns: MockTurn[]) => queue.push(...turns),
+    requests,
+    close: () => server.stop(true),
+  };
+}
+
+function createMockOAuthServer() {
+  let tokenPolls = 0;
+  let copilotExchanges = 0;
+  let copilotModelsFetches = 0;
+  let deviceRequests = 0;
+  let lastPkceCodeVerifier: string | null = null;
+  let lastModelsAuth: string | null = null;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const url = new URL(req.url);
+      if (url.pathname === "/device" && req.method === "POST") {
+        deviceRequests++;
+        return Response.json({
+          device_code: "mock-dev-code-123",
+          user_code: "ABCD-EFGH",
+          verification_uri: `http://127.0.0.1:${server.port}/verify`,
+          expires_in: 600,
+          interval: 1,
+        });
+      }
+      if (url.pathname === "/token" && req.method === "POST") {
+        const bodyText = await req.text();
+        const form = new URLSearchParams(bodyText);
+        if (form.get("grant_type") === "authorization_code" || (form.has("code") && !form.has("device_code"))) {
+          lastPkceCodeVerifier = form.get("code_verifier");
+          return Response.json({
+            access_token: "sk_pkce_loopback_secret_777",
+            refresh_token: "rt_pkce_loopback_777",
+            expires_in: 3600,
+          });
+        }
+        tokenPolls++;
+        if (tokenPolls === 1) {
+          return Response.json({ error: "authorization_pending" });
+        }
+        return Response.json({
+          access_token: "gho_loopback_secret_token_999",
+          token_type: "bearer",
+          scope: "read:user",
+        });
+      }
+      if (url.pathname === "/copilot" && req.method === "GET") {
+        copilotExchanges++;
+        return Response.json({
+          token: "tid_loopback_copilot_secret_888",
+          expires_at: Math.floor(Date.now() / 1000) + 3600,
+        });
+      }
+      if (url.pathname === "/models" && req.method === "GET") {
+        const auth = req.headers.get("authorization");
+        lastModelsAuth = auth;
+        if (!auth || !auth.startsWith("Bearer ") || auth.slice("Bearer ".length).trim().length === 0) {
+          return new Response("unauthorized", { status: 401 });
+        }
+        copilotModelsFetches++;
+        return Response.json({
+          data: [
+            {
+              id: "gpt-4.1",
+              model_picker_enabled: true,
+              capabilities: { type: "chat", supports: { tool_calls: true } },
+            },
+          ],
+        });
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+  return {
+    port: server.port,
+    stats: () => ({
+      deviceRequests,
+      tokenPolls,
+      copilotExchanges,
+      copilotModelsFetches,
+      lastModelsAuth,
+      lastPkceCodeVerifier,
+    }),
+    close: () => server.stop(true),
+  };
+}
+
+function unixExchange(sockPath: string, payload: Record<string, unknown>, timeoutMs = 3000): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const sock = createConnection(sockPath);
+    let data = "";
+    const timer = setTimeout(() => {
+      sock.destroy();
+      reject(new Error(`unixExchange timeout on ${sockPath}`));
+    }, timeoutMs);
+    sock.on("connect", () => {
+      sock.write(`${JSON.stringify(payload)}\n`);
+    });
+    sock.on("data", (chunk) => {
+      data += chunk.toString("utf8");
+      if (data.includes("\n")) {
+        clearTimeout(timer);
+        sock.end();
+        resolve(data.trim());
+      }
+    });
+    sock.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+}
+
+function runCli(bin: string, args: string[], env: Record<string, string | undefined>, timeoutMs = 10000) {
+  const res = spawnSync(bin, args, { env, encoding: "utf8", timeout: timeoutMs });
+  return {
+    status: res.status ?? -1,
+    rawStatus: res.status,
+    signal: res.signal,
+    error: res.error,
+    stdout: res.stdout ?? "",
+    stderr: res.stderr ?? "",
+  };
+}
+
+interface StartedDaemon {
+  proc: ChildProcess;
+  port: number;
+  pid: number;
+  readyLine: string;
+  stderr: () => string;
+  exitCode: () => number | null;
+}
+
+async function startDaemonWithReadyFd(
+  bin: string,
+  extraArgs: string[],
+  env: Record<string, string | undefined>,
+): Promise<StartedDaemon> {
+  const proc = spawn(bin, ["start", ...extraArgs, "--ready-fd", "3"], {
+    env,
+    stdio: ["ignore", "pipe", "pipe", "pipe"],
+  });
+  let errBuf = "";
+  proc.stderr?.on("data", (d) => {
+    errBuf += d.toString("utf8");
+  });
+  const fd3 = proc.stdio[3];
+  assert(fd3 && "on" in fd3, "stdio[3] pipe missing");
+  const readyLine = await new Promise<string>((resolve, reject) => {
+    let out = "";
+    const timer = setTimeout(() => {
+      reject(new Error(`Daemon start timed out waiting for ready-fd. stderr=${errBuf}`));
+    }, 10000);
+    fd3.on("data", (chunk: Buffer) => {
+      out += chunk.toString("utf8");
+      const nl = out.indexOf("\n");
+      if (nl >= 0) {
+        clearTimeout(timer);
+        resolve(out.slice(0, nl).trim());
+      }
+    });
+    proc.once("exit", (code) => {
+      clearTimeout(timer);
+      if (!out.includes("\n")) {
+        reject(new Error(`Daemon exited early with code ${code}. stderr=${errBuf}`));
+      }
+    });
+  });
+  const parsed = JSON.parse(readyLine) as { port: number; pid: number };
+  assert(typeof parsed.port === "number" && parsed.port > 0, `Invalid ready port: ${readyLine}`);
+  assert(typeof parsed.pid === "number" && parsed.pid > 0, `Invalid ready pid: ${readyLine}`);
+  return {
+    proc,
+    port: parsed.port,
+    pid: parsed.pid,
+    readyLine,
+    stderr: () => errBuf,
+    exitCode: () => proc.exitCode,
+  };
+}
+
+async function waitForExit(proc: ChildProcess, timeoutMs = 5000): Promise<number | null> {
+  if (proc.exitCode !== null) return proc.exitCode;
+  return await new Promise<number | null>((resolve) => {
+    const t = setTimeout(() => resolve(proc.exitCode), timeoutMs);
+    proc.once("exit", (code) => {
+      clearTimeout(t);
+      resolve(code);
+    });
+  });
+}
+
+function makeWebFixture(rootDir: string): string {
+  const dir = join(rootDir, "web-dist");
+  mkdirSync(join(dir, "_chord", "web"), { recursive: true });
+  mkdirSync(join(dir, "icons"), { recursive: true });
+  writeFileSync(join(dir, "_chord", "web", "base"), '"hash-v1"');
+  writeFileSync(join(dir, "_chord", "web", "app.abc123.js"), 'console.log("pi-roam-bundle");\n');
+  writeFileSync(
+    join(dir, "manifest.json"),
+    JSON.stringify({ set: { base: "hash-v1", entry: "/_chord/web/app.abc123.js" }, plugins: [] }),
+  );
+  writeFileSync(
+    join(dir, "index.html"),
+    '<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content"><link rel="manifest" href="/manifest.json"></head><body><div id="root">pi-roam</div><script nonce="__MARROW_NONCE__">window.__ok=1;</script></body></html>',
+  );
+  writeFileSync(join(dir, "sw.js"), "self.addEventListener('install', () => {});\n");
+  writeFileSync(join(dir, "tokens.css"), ":root { --bg: #111; }\n");
+  writeFileSync(join(dir, "icons", "favicon.svg"), '<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+  writeFileSync(join(dir, "icons", "icon-192.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  const outsideSecret = join(rootDir, "secret.txt");
+  writeFileSync(outsideSecret, "TOP_SECRET_OUTSIDE_WEB_DIR");
+  symlinkSync(outsideSecret, join(dir, "leak.txt"));
+  return dir;
+}
+
+async function rawHttpGet(port: number, path: string, headers: Record<string, string> = {}) {
+  return await new Promise<{ status: number; headers: Map<string, string>; rawHeaders: string; body: string }>(
+    (resolve, reject) => {
+      const sock = createConnection({ host: "127.0.0.1", port });
+      let chunks: Buffer[] = [];
+      sock.on("connect", () => {
+        let req = `GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n`;
+        for (const [k, v] of Object.entries(headers)) req += `${k}: ${v}\r\n`;
+        req += "\r\n";
+        sock.write(req);
+      });
+      sock.on("data", (d) => chunks.push(d));
+      sock.on("end", () => {
+        const raw = Buffer.concat(chunks).toString("utf8");
+        const sep = raw.indexOf("\r\n\r\n");
+        const head = sep >= 0 ? raw.slice(0, sep) : raw;
+        const body = sep >= 0 ? raw.slice(sep + 4) : "";
+        const lines = head.split("\r\n");
+        const status = parseInt((lines[0] ?? "").split(" ")[1] ?? "0", 10);
+        const hmap = new Map<string, string>();
+        for (const line of lines.slice(1)) {
+          const c = line.indexOf(":");
+          if (c > 0) hmap.set(line.slice(0, c).toLowerCase(), line.slice(c + 1).trim());
+        }
+        resolve({ status, headers: hmap, rawHeaders: head, body });
+      });
+      sock.on("error", reject);
+    },
+  );
+}
+
+// ============================================================================
+// Main Test Runner
+// ============================================================================
+
+function parseArgs(argv: string[]): { bin: string; verbose: boolean } {
+  let bin = process.env.RIBOD_BIN ?? "";
+  let verbose = false;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--bin" && i + 1 < argv.length) bin = argv[++i];
+    else if (a.startsWith("--bin=")) bin = a.slice("--bin=".length);
+    else if (a === "--verbose" || a === "-v") verbose = true;
+    else if (a === "--help" || a === "-h") {
+      console.log("Usage: bun scripts/e2e-ribod.ts --bin <path-to-ribod> [--verbose]");
+      process.exit(0);
+    } else throw new Error(`Unknown arg: ${a}`);
+  }
+  if (!bin || !existsSync(bin)) {
+    throw new Error(`Compiled ribod binary not found: "${bin}". Pass --bin <path>.`);
+  }
+  return { bin: resolve(bin), verbose };
+}
+
+interface Result {
+  name: string;
+  passed: boolean;
+  ms: number;
+  detail: string;
+}
+
+async function main() {
+  const { bin, verbose } = parseArgs(process.argv.slice(2));
+  const results: Result[] = [];
+  const tempRoot = mkdtempSync(join(tmpdir(), "rbd-e2e-"));
+  const fakeHome = join(tempRoot, "home");
+  const dataDir = join(tempRoot, "data");
+  const embDataDir = join(tempRoot, "emb");
+  const agentCfgDir = join(tempRoot, "cfg");
+  const wsBase = mkdtempSync(join(homedir(), "rws-"));
+  const customWs = join(wsBase, "orchard-proj");
+  mkdirSync(fakeHome, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(embDataDir, { recursive: true });
+  mkdirSync(agentCfgDir, { recursive: true });
+  mkdirSync(customWs, { recursive: true });
+  assert(!customWs.startsWith("/tmp/"), `Expected non-/tmp workspace, got ${customWs}`);
+
+  // Seed files in custom workspace
+  writeFileSync(join(customWs, "hello.txt"), "initial orchard note\n");
+  mkdirSync(join(customWs, "src"), { recursive: true });
+  writeFileSync(join(customWs, "src", "main.ts"), "export const x = 1;\n");
+
+  const webDir = makeWebFixture(tempRoot);
+  const llm = createMockOpenAIServer();
+  const oauth = createMockOAuthServer();
+
+  const baseEnv: Record<string, string | undefined> = {
+    PATH: process.env.PATH,
+    HOME: fakeHome,
+    XDG_DATA_HOME: join(fakeHome, ".local", "share"),
+    XDG_CONFIG_HOME: join(fakeHome, ".config"),
+    XDG_CACHE_HOME: join(fakeHome, ".cache"),
+    PI_CODING_AGENT_DIR: agentCfgDir,
+    PI_MODEL: "gpt-4o-mini",
+    PI_BASE_URL: llm.baseUrl,
+    PI_API_KEY: "sk-e2e-loopback-key",
+    RIBOD_OAUTH_LOOPBACK_PORT: String(oauth.port),
+    NO_COLOR: "1",
+  };
+
+  let daemon: StartedDaemon | null = null;
+  let embDaemon: StartedDaemon | null = null;
+  let client: ChordWsClient | null = null;
+  let client2: ChordWsClient | null = null;
+  let ownerToken = "";
+  let projectId = "";
+  let sessionA = "";
+  let sessionB = "";
+  let forkedSession = "";
+  let agentHoldA = 0;
+  let convHoldA = 0;
+  let workspaceHoldA = 0;
+  let homeHold = 0;
+  let compatProviderId = "";
+  let ptyWaiters: { tws: WebSocket; getGotSize: () => boolean; getGotEnded: () => boolean } | null = null;
+
+  async function run(name: string, fn: () => Promise<string | void> | string | void) {
+    const t0 = performance.now();
+    try {
+      const detail = (await fn()) ?? "ok";
+      const ms = Math.round(performance.now() - t0);
+      results.push({ name, passed: true, ms, detail });
+      if (verbose) console.log(`  PASS [${ms}ms] ${name} — ${detail}`);
+    } catch (err) {
+      const ms = Math.round(performance.now() - t0);
+      const detail = err instanceof Error ? err.message : String(err);
+      results.push({ name, passed: false, ms, detail });
+      console.error(`  FAIL [${ms}ms] ${name} — ${detail}`);
+    }
+  }
+
+  try {
+    // ========================================================================
+    // 1. Daemon CLI Lifecycle
+    // ========================================================================
+    await run("01. CLI --version returns version string", () => {
+      const r = runCli(bin, ["--version"], baseEnv);
+      assert(r.status === 0, `exit ${r.status}: ${r.stderr}`);
+      assert(r.stdout.trim().startsWith("ribod "), `unexpected version: ${r.stdout}`);
+      return r.stdout.trim();
+    });
+
+    await run("02. CLI --help prints usage", () => {
+      const r = runCli(bin, ["--help"], baseEnv);
+      assert(r.status === 0, `exit ${r.status}`);
+      assert(r.stdout.includes("ribod start") && r.stdout.includes("ribod stop"), "missing usage");
+    });
+
+    await run("03. CLI status on stopped dir exits non-zero", () => {
+      const missing = join(tempRoot, "never-started");
+      const r = runCli(bin, ["status", "--dir", missing], baseEnv);
+      assert(r.status !== 0, `expected non-zero status, got ${r.status}`);
+      assert(r.stderr.includes("not running"), `unexpected stderr: ${r.stderr}`);
+    });
+
+    await run("04. CLI start --dir --port 0 --ready-fd 3 creates 0600 sockets & port.json", async () => {
+      daemon = await startDaemonWithReadyFd(
+        bin,
+        ["--dir", dataDir, "--home", fakeHome, "--port", "0", "--web-dir", webDir],
+        baseEnv,
+      );
+      const dataMode = statSync(dataDir).mode & 0o777;
+      const srvMode = statSync(join(dataDir, "server.sock")).mode & 0o777;
+      const chMode = statSync(join(dataDir, "chord.sock")).mode & 0o777;
+      const pjMode = statSync(join(dataDir, "port.json")).mode & 0o777;
+      assert(dataMode === 0o700, `data dir mode ${dataMode.toString(8)} != 700`);
+      assert(srvMode === 0o600, `server.sock mode ${srvMode.toString(8)} != 600`);
+      assert(chMode === 0o600, `chord.sock mode ${chMode.toString(8)} != 600`);
+      assert(pjMode === 0o600, `port.json mode ${pjMode.toString(8)} != 600`);
+      const pj = JSON.parse(readFileSync(join(dataDir, "port.json"), "utf8"));
+      assert(pj.port === daemon.port && pj.pid === daemon.pid, `port.json mismatch: ${JSON.stringify(pj)}`);
+      return `port=${daemon.port} pid=${daemon.pid}`;
+    });
+
+    await run("05. CLI status --dir reports running with port & pid", () => {
+      assert(daemon, "daemon missing");
+      const r = runCli(bin, ["status", "--dir", dataDir], baseEnv);
+      assert(r.status === 0, `exit ${r.status}: ${r.stderr}`);
+      const st = JSON.parse(r.stdout.trim());
+      assert(st.kind === "running" && st.port === daemon.port && st.pid === daemon.pid, r.stdout);
+      return `commitSeq=${st.commitSeq}`;
+    });
+
+    await run("06. CLI list --json --dir lists running daemon", () => {
+      const r = runCli(bin, ["list", "--json", "--dir", dataDir], baseEnv);
+      assert(r.status === 0, `exit ${r.status}: ${r.stderr}`);
+      const list = JSON.parse(r.stdout.trim());
+      assert(list.v === 1 && Array.isArray(list.pis), r.stdout);
+      assert(list.pis.some((p: { state: string }) => p.state === "running"), r.stdout);
+      return `pis=${list.pis.length}`;
+    });
+
+    await run("07. server.sock unknown command returns unknown without crashing", async () => {
+      const resp = JSON.parse(await unixExchange(join(dataDir, "server.sock"), { kind: "nonexistent-op" }));
+      assert(resp.kind === "unknown" || resp.kind === "error" || resp.ok === false, `expected unknown/error: ${JSON.stringify(resp)}`);
+      return `kind=${resp.kind}`;
+    });
+
+    await run("08. Second ribod start on same --dir refuses cleanly", () => {
+      const r = runCli(bin, ["start", "--dir", dataDir, "--port", "0"], baseEnv, 4000);
+      assert(r.error === undefined, `spawn error on second start: ${String(r.error)}`);
+      assert(
+        r.signal === null && r.rawStatus !== null && r.rawStatus !== 0,
+        `expected clean non-zero exit (no signal/timeout), got status=${String(r.rawStatus)} signal=${String(r.signal)} stderr=${r.stderr}`,
+      );
+    });
+
+    // ========================================================================
+    // 2. HTTP Web UI, Assets & Security Headers
+    // ========================================================================
+    await run("09. GET /health returns ok JSON with no-store and zero cookies", async () => {
+      const r = await rawHttpGet(daemon!.port, "/health");
+      assert(r.status === 200, `status ${r.status}`);
+      assert(r.headers.get("cache-control") === "no-store", `cc=${r.headers.get("cache-control")}`);
+      assert(!r.headers.has("set-cookie"), "unexpected Set-Cookie");
+      const j = JSON.parse(r.body);
+      assert(j.ok === true && typeof j.commitSeq === "number", r.body);
+    });
+
+    await run("10. GET / standard browser gets nonce CSP with manifest-src 'self'", async () => {
+      const r = await rawHttpGet(daemon!.port, "/", { "User-Agent": "Mozilla/5.0" });
+      assert(r.status === 200, `status ${r.status}`);
+      const csp = r.headers.get("content-security-policy") ?? "";
+      const m = csp.match(/'nonce-([0-9a-f]+)'/);
+      assert(m, `missing nonce in CSP: ${csp}`);
+      assert(csp.includes("manifest-src 'self'"), `missing manifest-src: ${csp}`);
+      assert(r.body.includes(`nonce="${m[1]}"`), "HTML nonce mismatch");
+      assert(!r.body.includes("__MARROW_NONCE__"), "unreplaced nonce placeholder");
+      assert(r.body.includes("interactive-widget=resizes-content"), "browser viewport stripped");
+      assert(!r.headers.has("set-cookie"), "unexpected Set-Cookie");
+    });
+
+    await run("11. GET / RiboWPE/1 omits manifest-src and injects titlebar inset", async () => {
+      const r = await rawHttpGet(daemon!.port, "/", { "User-Agent": "Marrow/1.0 RiboWPE/1" });
+      assert(r.status === 200, `status ${r.status}`);
+      const csp = r.headers.get("content-security-policy") ?? "";
+      assert(!csp.includes("manifest-src"), `RiboWPE CSP must omit manifest-src: ${csp}`);
+      assert(/'nonce-[0-9a-f]+'/.test(csp), `missing nonce in RiboWPE CSP: ${csp}`);
+      assert(!r.body.includes("interactive-widget"), "interactive-widget must be stripped for WPE");
+      assert(r.body.includes("--titlebar-area-height"), "missing titlebar inset style");
+    });
+
+    await run("12. SPA deep links serve nonce HTML shell", async () => {
+      for (const route of ["/-/coding", "/w/home", "/at/w/home"]) {
+        const r = await rawHttpGet(daemon!.port, route);
+        assert(r.status === 200, `${route}: status ${r.status}`);
+        assert(r.body.includes("pi-roam") && !r.body.includes("__MARROW_NONCE__"), `${route}: bad body`);
+      }
+    });
+
+    await run("13. Bundled JS/CSS/manifest/sw.js assets & cache headers", async () => {
+      const base = await rawHttpGet(daemon!.port, "/_chord/web/base");
+      assert(base.status === 200 && base.headers.get("cache-control") === "no-store", "base cache");
+      const js = await rawHttpGet(daemon!.port, "/_chord/web/app.abc123.js");
+      assert(js.status === 200 && js.headers.get("content-type")?.includes("javascript"), "js ct");
+      assert(js.headers.get("cache-control")?.includes("immutable"), "js immutable");
+      const man = await rawHttpGet(daemon!.port, "/manifest.json");
+      assert(man.status === 200 && man.headers.get("cache-control") === "no-store", "manifest cache");
+      const sw = await rawHttpGet(daemon!.port, "/sw.js");
+      assert(sw.status === 200 && sw.headers.get("cache-control") === "no-cache", "sw cache");
+      assert(!sw.headers.has("content-security-policy"), "sw.js must not have CSP");
+      const css = await rawHttpGet(daemon!.port, "/tokens.css");
+      assert(css.status === 200 && css.headers.get("content-type")?.includes("css"), "css ct");
+      const svg = await rawHttpGet(daemon!.port, "/icons/favicon.svg");
+      assert(svg.status === 200 && svg.headers.get("content-type")?.includes("svg"), "svg ct");
+      const png = await rawHttpGet(daemon!.port, "/icons/icon-192.png");
+      assert(png.status === 200 && png.headers.get("content-type") === "image/png", "png ct");
+    });
+
+    await run("14. Static path traversal and symlink escapes return 403", async () => {
+      for (const bad of ["/w/%2e%2e/secret.txt", "/../etc/passwd", "/leak.txt"]) {
+        const r = await rawHttpGet(daemon!.port, bad);
+        assert(r.status === 403, `${bad}: expected 403, got ${r.status}`);
+      }
+    });
+
+    await run("15. Embedded SPA mode (no --web-dir) serves shell & icons", async () => {
+      embDaemon = await startDaemonWithReadyFd(
+        bin,
+        ["--dir", embDataDir, "--home", fakeHome, "--port", "0"],
+        baseEnv,
+      );
+      const html = await rawHttpGet(embDaemon.port, "/");
+      assert(html.status === 200 && html.headers.get("content-security-policy")?.includes("'sha256-"), "sha256 CSP");
+      for (const p of ["/manifest.webmanifest", "/icons/favicon.svg", "/icons/icon-192.png", "/icons/icon-512.png", "/sw.js"]) {
+        const r = await rawHttpGet(embDaemon.port, p);
+        assert(r.status === 200, `${p}: status ${r.status}`);
+      }
+      runCli(bin, ["stop", "--dir", embDataDir], baseEnv);
+      await waitForExit(embDaemon.proc, 4000);
+      embDaemon = null;
+    });
+
+    await run("16. Unauthenticated HTTP endpoints reject cleanly (401/426)", async () => {
+      assert((await rawHttpGet(daemon!.port, "/_pi-roam/signed-in")).status === 401, "signed-in 401");
+      assert((await rawHttpGet(daemon!.port, "/_pi-roam/prefs/ui")).status === 401, "prefs 401");
+      assert((await rawHttpGet(daemon!.port, "/_pi-roam/threads/list")).status === 401, "threads 401");
+      assert((await rawHttpGet(daemon!.port, "/chord")).status === 426, "chord 426");
+    });
+
+    await run("17. Owner sign-in link mint, GET nonce HTML, POST single-use redeem, replay 403", async () => {
+      const minted = JSON.parse(await unixExchange(join(dataDir, "server.sock"), { kind: "owner-link" }));
+      assert(minted.kind === "answer" && typeof minted.token === "string" && minted.token.length > 10, JSON.stringify(minted));
+      const page = await rawHttpGet(daemon!.port, "/_pi-roam/sign-in/owner/");
+      assert(page.status === 200 && /'nonce-[0-9a-f]+'/.test(page.headers.get("content-security-policy") ?? ""), "owner page CSP");
+      const r1 = await fetch(`http://127.0.0.1:${daemon!.port}/_pi-roam/sign-in/owner/`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: minted.token }),
+      });
+      assert(r1.status === 200, `redeem status ${r1.status}`);
+      assert(!r1.headers.get("set-cookie"), "redeem must not set cookies");
+      const j1 = (await r1.json()) as { ok: boolean; token: string; person: string };
+      assert(j1.ok && j1.token.length > 10, JSON.stringify(j1));
+      ownerToken = j1.token;
+      const r2 = await fetch(`http://127.0.0.1:${daemon!.port}/_pi-roam/sign-in/owner/`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: minted.token }),
+      });
+      assert(r2.status === 403, `replay expected 403, got ${r2.status}`);
+    });
+
+    await run("18. Bearer HTTP auth, ui prefs POST/GET, WS bad token 401 & cross-origin 403", async () => {
+      const si = await fetch(`http://127.0.0.1:${daemon!.port}/_pi-roam/signed-in`, {
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      });
+      assert(si.status === 200, `signed-in status ${si.status}`);
+      const postPref = await fetch(`http://127.0.0.1:${daemon!.port}/_pi-roam/prefs/ui`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ ui_mode: "native" }),
+      });
+      assert(postPref.status === 200, `prefs post ${postPref.status}`);
+      const getPref = await fetch(`http://127.0.0.1:${daemon!.port}/_pi-roam/prefs/ui`, {
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      });
+      assert(((await getPref.json()) as { ui_mode: string }).ui_mode === "native", "ui_mode mismatch");
+      const badPref = await fetch(`http://127.0.0.1:${daemon!.port}/_pi-roam/prefs/ui`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ ui_mode: "bogus" }),
+      });
+      assert(badPref.status === 400, `bad ui_mode expected 400, got ${badPref.status}`);
+
+      const wsBad = await rawHttpGet(daemon!.port, "/chord", {
+        Upgrade: "websocket",
+        Connection: "Upgrade",
+        "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+        "Sec-WebSocket-Version": "13",
+        "Sec-WebSocket-Protocol": "pi-roam, pi.token.invalid_tok_xyz",
+        Origin: `http://127.0.0.1:${daemon!.port}`,
+      });
+      assert(wsBad.status === 401, `bad ws token expected 401, got ${wsBad.status}`);
+      const wsXOrigin = await rawHttpGet(daemon!.port, "/chord", {
+        Upgrade: "websocket",
+        Connection: "Upgrade",
+        "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+        "Sec-WebSocket-Version": "13",
+        "Sec-WebSocket-Protocol": `pi-roam, pi.token.${ownerToken}`,
+        Origin: "https://evil.example",
+      });
+      assert(wsXOrigin.status === 403, `cross-origin ws expected 403, got ${wsXOrigin.status}`);
+    });
+
+    // ========================================================================
+    // 3. Wire v6 WebSocket Protocol & Reactive Holds
+    // ========================================================================
+    await run("19. WebSocket /chord upgrade never echoes pi.token.*", async () => {
+      client = await ChordWsClient.connect(daemon!.port, ownerToken);
+      assert(!client.selectedProtocol.includes("pi.token."), `token echoed in protocol: ${client.selectedProtocol}`);
+      return `protocol="${client.selectedProtocol}"`;
+    });
+
+    await run("20. Wire v6 Hello negotiation and Ping/Pong", async () => {
+      const h = await client!.hello();
+      assert(h.incarnation.length === 36, `bad incarnation ${h.incarnation}`);
+      await client!.ping();
+      return `server=${h.incarnation.slice(0, 8)}`;
+    });
+
+    await run("21. Core reactive holds: scripts, kinds, default-app, me, off-plugins, sign-in, device, machines", async () => {
+      const scripts = await client!.hold("chord.web.scripts");
+      assert(JSON.parse(scripts.members.get(0)!).kind === "built", "scripts kind");
+      const kinds = await client!.hold("pi.things.kinds");
+      assert(kinds.members.has(1) && kinds.members.has(3), "kinds members");
+      const app = await client!.hold("pi.things.default-app");
+      assert(JSON.parse(app.members.get(0)!) === "pi.home.app", "default app");
+      const me = await client!.hold("pi.things.me");
+      assert(JSON.parse(me.members.get(0)!).owner === true, "me.owner");
+      await client!.hold("pi.things.off-plugins");
+      const sis = await client!.hold("pi.sign-in.mine");
+      assert(JSON.parse(sis.members.get(0)!).rows.length >= 1, "sign-in rows");
+      const dev = await client!.hold("pi.environments.this-device");
+      assert(JSON.parse(dev.members.get(1)!) === "ready", "device ready");
+      const mach = await client!.hold("pi.environments.machines");
+      assert(JSON.parse(mach.members.get(0)!).rows[0].machine === "local", "local machine");
+    });
+
+    await run("22. Home workspace, things-list, role-places, session-models, credential-sign-in, onboarding, search", async () => {
+      const wh = await client!.hold("pi.things.workspace", { workspace: "home" });
+      homeHold = wh.holdId;
+      assert(
+        JSON.stringify(wh.granted) === JSON.stringify([0, 1, 6, 8, 9, 10, 11, 14, 17, 18, 19, 20, 24]),
+        `home grants mismatch: ${JSON.stringify(wh.granted)}`,
+      );
+      const wsMeta = JSON.parse(wh.members.get(2)!);
+      assert(wsMeta.workspace === "home" && wsMeta.present === true, "home meta");
+      await client!.hold("pi.things.things-list", { workspace: "home", kind: "", from: "" });
+      await client!.hold("pi.things.role-places", { under: "home" });
+      const sm = await client!.hold("pi.providers.session-models");
+      assert(JSON.parse(sm.members.get(2)!).includes("openai"), "openai in session-models");
+      await client!.hold("pi.auth.credential-sign-in");
+      await client!.hold("pi.onboarding.tracks");
+      await client!.hold("pi.search.sessions");
+    });
+
+    await run("23. Preferences set emits reactive State before Result & persists", async () => {
+      const theme = await client!.hold("pi.preferences.mine", { key: "pi.chrome.theme" });
+      await client!.hold("chord.locale.choice");
+      const beforeLen = client!.stateOrder.length;
+      await client!.call(theme.holdId, 0, { version: 1, value: "dark" });
+      const after = client!.stateOrder.slice(beforeLen);
+      const sIdx = after.findIndex((x) => x.event === "state" && x.hold === theme.holdId);
+      const rIdx = after.findIndex((x) => x.event === "result");
+      assert(sIdx >= 0 && rIdx > sIdx, `expected State before Result: ${JSON.stringify(after)}`);
+      assert(client!.getMember<{ value: string }>(theme.holdId, 0).value === "dark", "theme dark");
+      await client!.callExpectError(theme.holdId, 1, { version: 1, value: "light" });
+    });
+
+    await run("24. Keybindings & Coding tools toggle updates reactive State", async () => {
+      await client!.hold("pi.commands.pi-keys");
+      const tools = await client!.hold("pi.tools.coding", { thing: "pi.tools.coding" });
+      await client!.call(tools.holdId, 0, { tool: "bash", on: false });
+      const disabled = await client!.waitForMember<string[]>(tools.holdId, 0, (v) => v.includes("bash"));
+      assert(disabled.includes("bash"), "bash disabled");
+      await client!.callExpectError(tools.holdId, 0, { tool: "unknown_tool", on: false });
+      await client!.call(tools.holdId, 0, { tool: "bash", on: true });
+      await client!.waitForMember<string[]>(tools.holdId, 0, (v) => !v.includes("bash"));
+    });
+
+    await run("25. Control plugins, locate & archived-list holds", async () => {
+      await client!.hold("pi.control.plugins");
+      const loc = await client!.hold("pi.things.locate", { workspace: "home" });
+      assert(JSON.parse(loc.members.get(0)!).kind === "ready", "locate home ready");
+      const arch = await client!.hold("pi.things.archived-list", { workspace: "home" });
+      assert(Array.isArray(JSON.parse(arch.members.get(0)!).rows), "archived rows");
+    });
+
+    await run("26. Mismatched contract version/fingerprint returns Failed", async () => {
+      const bad = await client!.holdRaw("pi.preferences.mine", 99, "0000000000000000", { key: "pi.chrome.theme" });
+      assert(bad.frame.kind === "failed" && bad.frame.error.includes("unsupported_contract"), JSON.stringify(bad.frame));
+    });
+
+    await run("27. Follow updates watched members with fresh markers & Release cleans up", async () => {
+      const h = await client!.hold("pi.things.workspace", { workspace: "home" }, { members: [2], n: 1 });
+      const st = await client!.follow(h.holdId, [0, 2], 2);
+      assert(st.fresh.some((f) => f.member === 0 && f.n === 2), "fresh member 0");
+      assert(st.fresh.some((f) => f.member === 2 && f.n === 2), "fresh member 2");
+      client!.release(h.holdId);
+    });
+
+    // ========================================================================
+    // 4. Workspace, Sessions, Durable Streaming Chat, Tools, Abort, Fork & Restart
+    // ========================================================================
+    await run("28. Create coding project at non-/tmp custom directory", async () => {
+      const res = await client!.call(homeHold, 2, {
+        kind: "pi.coding.project",
+        name: "Orchard App",
+        input: { machine: "local", folder: customWs },
+      });
+      projectId = JSON.parse(res!).workspace;
+      assert(projectId.startsWith("project-"), `unexpected project id: ${projectId}`);
+      const loc = await client!.hold("pi.things.locate", { workspace: projectId });
+      assert(JSON.parse(loc.members.get(0)!).kind === "ready", "project locate ready");
+      return `project=${projectId} cwd=${customWs}`;
+    });
+
+    await run("29. Create multiple sessions preserving custom workspace cwd", async () => {
+      const projHold = await client!.hold("pi.things.workspace", { workspace: projectId });
+      const rA = await client!.call(projHold.holdId, 2, {
+        kind: "pi.sessions.session",
+        name: "Session Alpha",
+        input: {
+          model: { provider: "openai", model: "gpt-5.4-mini", thinking: "low" },
+          location: { kind: "folder", location: { machine: "local", folder: customWs } },
+        },
+      });
+      sessionA = JSON.parse(rA!).workspace;
+      const rB = await client!.call(projHold.holdId, 2, {
+        kind: "pi.sessions.session",
+        name: "Session Beta",
+        input: { location: null },
+      });
+      sessionB = JSON.parse(rB!).workspace;
+      assert(sessionA.startsWith("sess_") && sessionB.startsWith("sess_") && sessionA !== sessionB, "session ids");
+
+      const agentA = await client!.hold("pi.sessions.agent", { session: sessionA, thing: (await findAgentThing(client!, sessionA)) });
+      agentHoldA = agentA.holdId;
+      const locA = JSON.parse(agentA.members.get(2)!);
+      assert(locA.folder === customWs, `sessionA cwd mismatch: ${locA.folder} != ${customWs}`);
+
+      const agentB = await client!.hold("pi.sessions.agent", { session: sessionB, thing: (await findAgentThing(client!, sessionB)) });
+      const locB = JSON.parse(agentB.members.get(2)!);
+      assert(locB.folder === customWs, `sessionB inherited cwd mismatch: ${locB.folder} != ${customWs}`);
+      return `sessionA=${sessionA} sessionB=${sessionB}`;
+    });
+
+    await run("30. Streaming chat turn deltas, token usage & message history", async () => {
+      workspaceHoldA = (await client!.hold("pi.things.workspace", { workspace: sessionA })).holdId;
+      const ch = await client!.hold("pi.sessions.agent-conversation", { session: sessionA, conversation: "1" });
+      convHoldA = ch.holdId;
+      await client!.hold("pi.sessions.presence", { session: sessionA, conversation: "1" });
+      await client!.hold("pi.sessions.here", { session: sessionA, conversation: "1" });
+      await client!.hold("pi.sessions.conversation-choice", { session: sessionA, conversation: "1" });
+
+      let markChunk1Held!: () => void;
+      const chunk1Held = new Promise<void>((res) => { markChunk1Held = res; });
+      let releaseChunk2!: () => void;
+      const chunk2Gate = new Promise<void>((res) => { releaseChunk2 = res; });
+      let partialText = "";
+      llm.enqueue({
+        textChunks: ["Hello from loopback ", "orchard SSE!"],
+        holdAfterChunk: 0,
+        onChunkHeld: markChunk1Held,
+        gate: chunk2Gate,
+        usage: { prompt_tokens: 21, completion_tokens: 9, total_tokens: 30 },
+      });
+      await client!.call(convHoldA, 2, { parts: ["Describe the orchard repo"], to: "agent" });
+      try {
+        await withTimeout(chunk1Held, 8000, "chunk1Held");
+        const partial = await client!.waitForMember<{
+          docs?: { "pi.live"?: { generation?: { message?: { content?: Array<{ type?: string; text?: string }> } } } };
+        }>(
+          convHoldA,
+          1,
+          (v) => {
+            const content = v.docs?.["pi.live"]?.generation?.message?.content ?? [];
+            const txt = content.filter((c) => c.type === "text").map((c) => c.text ?? "").join("");
+            return txt.includes("Hello from loopback");
+          },
+          8000,
+          "partial live SSE chunk 1",
+        );
+        partialText = (partial.docs?.["pi.live"]?.generation?.message?.content ?? [])
+          .filter((c) => c.type === "text")
+          .map((c) => c.text ?? "")
+          .join("");
+        assert(
+          partialText.includes("Hello from loopback") && !partialText.includes("orchard SSE!"),
+          `expected partial chunk 1 only before gate release, got ${JSON.stringify(partialText)}`,
+        );
+      } finally {
+        releaseChunk2();
+      }
+      const idle = await client!.waitForMember<{ entries: Array<{ kind: string; model: Array<{ content: Array<{ type?: string; text?: string }>; usage?: { input?: number; output?: number; totalTokens?: number } }> }> }>(
+        convHoldA,
+        1,
+        (v) => v.entries.some((e) => e.kind === "pi.assistant" && JSON.stringify(e).includes("Hello from loopback orchard SSE!")),
+        12000,
+        "assistant reply",
+      );
+      const asst = idle.entries.find((e) => e.kind === "pi.assistant")!;
+      const usage = asst.model[0].usage;
+      assert(usage !== undefined, "missing usage");
+      assert(
+        usage.input === 21 && usage.output === 9,
+        `usage mismatch: got ${JSON.stringify(usage)} (expected input=21, output=9)`,
+      );
+      const hist = JSON.parse((await client!.call(convHoldA, 1, { limit: 20 }))!);
+      assert(hist.items.length >= 2, `expected >=2 items, got ${hist.items.length}`);
+      return `partial=${JSON.stringify(partialText)} items=${hist.items.length} usage=${usage.input}/${usage.output}`;
+    });
+
+    await run("31. Reasoning deltas & thinking level forwarded to LLM", async () => {
+      const agentThingA = await findAgentThing(client!, sessionA);
+      await client!.call(agentHoldA, 0, {
+        conversation: "1",
+        model: { provider: "openai", model: "gpt-5.4-mini", thinking: "high" },
+      });
+      const turn1Reasoning = 'thinking "step 1" \\ line\n2';
+      const turn2Reasoning = "turn 2 fresh thought";
+      let markTurn1Held!: () => void;
+      const turn1Held = new Promise<void>((res) => { markTurn1Held = res; });
+      let releaseTurn1!: () => void;
+      const turn1Gate = new Promise<void>((res) => { releaseTurn1 = res; });
+      let markTurn2Held!: () => void;
+      const turn2Held = new Promise<void>((res) => { markTurn2Held = res; });
+      let releaseTurn2!: () => void;
+      const turn2Gate = new Promise<void>((res) => { releaseTurn2 = res; });
+      llm.enqueue(
+        {
+          reasoning: turn1Reasoning,
+          holdAfterReasoning: true,
+          onReasoningHeld: markTurn1Held,
+          reasoningGate: turn1Gate,
+          toolCalls: [{ id: "call_think_read_1", name: "read", args: { path: "hello.txt" } }],
+        },
+        {
+          reasoning: turn2Reasoning,
+          holdAfterReasoning: true,
+          onReasoningHeld: markTurn2Held,
+          reasoningGate: turn2Gate,
+          text: "Orchard reasoning done.",
+        },
+      );
+      let liveThinking1 = "";
+      let liveThinking2 = "";
+      await client!.call(convHoldA, 2, { parts: ["Think deeply about apples"], to: "agent" });
+      try {
+        await withTimeout(turn1Held, 8000, "turn1ReasoningHeld");
+        const live1 = await client!.waitForMember<{
+          docs?: { "pi.live"?: { generation?: { message?: { content?: Array<{ type?: string; thinking?: string }> } } } };
+        }>(
+          convHoldA,
+          1,
+          (v) => {
+            const content = v.docs?.["pi.live"]?.generation?.message?.content ?? [];
+            const th = content.filter((c) => c.type === "thinking").map((c) => c.thinking ?? "").join("");
+            return th.length > 0;
+          },
+          8000,
+          "live pi.live turn 1 reasoning",
+        );
+        liveThinking1 = (live1.docs?.["pi.live"]?.generation?.message?.content ?? [])
+          .filter((c) => c.type === "thinking")
+          .map((c) => c.thinking ?? "")
+          .join("");
+        assert(
+          liveThinking1 === turn1Reasoning,
+          `live turn 1 thinking mismatch: got ${JSON.stringify(liveThinking1)} expected ${JSON.stringify(turn1Reasoning)}`,
+        );
+        releaseTurn1();
+
+        await withTimeout(turn2Held, 12000, "turn2ReasoningHeld");
+        const live2 = await client!.waitForMember<{
+          docs?: { "pi.live"?: { generation?: { message?: { content?: Array<{ type?: string; thinking?: string }> } } } };
+        }>(
+          convHoldA,
+          1,
+          (v) => {
+            const content = v.docs?.["pi.live"]?.generation?.message?.content ?? [];
+            const th = content.filter((c) => c.type === "thinking").map((c) => c.thinking ?? "").join("");
+            return th.includes(turn2Reasoning);
+          },
+          8000,
+          "live pi.live turn 2 reasoning",
+        );
+        liveThinking2 = (live2.docs?.["pi.live"]?.generation?.message?.content ?? [])
+          .filter((c) => c.type === "thinking")
+          .map((c) => c.thinking ?? "")
+          .join("");
+        assert(
+          liveThinking2 === turn2Reasoning && !liveThinking2.includes("step 1"),
+          `live turn 2 thinking bled turn 1 reasoning: got ${JSON.stringify(liveThinking2)} expected ${JSON.stringify(turn2Reasoning)}`,
+        );
+      } finally {
+        releaseTurn1();
+        releaseTurn2();
+      }
+      const reasoningState = await client!.waitForMember<{
+        entries: Array<{ kind: string; model: Array<{ content: Array<{ type?: string; text?: string; thinking?: string }> }> }>;
+      }>(
+        convHoldA,
+        1,
+        (v) => v.entries.some((e) => e.kind === "pi.assistant" && JSON.stringify(e).includes("Orchard reasoning done.")),
+        12000,
+        "reasoning reply",
+      );
+      const lastReq = llm.requests[llm.requests.length - 1];
+      assert(lastReq.auth === "Bearer sk-e2e-loopback-key", `bad auth header: ${lastReq.auth}`);
+      const sentEffort = lastReq.body.reasoning_effort ?? lastReq.body.reasoning;
+      assert(
+        sentEffort === "high" || JSON.stringify(sentEffort).includes("high"),
+        `thinking level 'high' not forwarded in request body: ${JSON.stringify(lastReq.body)}`,
+      );
+      const reasoningAsst = reasoningState.entries.find(
+        (e) => e.kind === "pi.assistant" && JSON.stringify(e).includes("Orchard reasoning done."),
+      )!;
+      const thinkingBlock = reasoningAsst.model[0].content.find((c) => c.type === "thinking");
+      assert(
+        thinkingBlock?.thinking === turn2Reasoning && !thinkingBlock.thinking.includes("step 1"),
+        `persisted turn 2 thinking mismatch/bleed: ${JSON.stringify(reasoningAsst.model[0].content)}`,
+      );
+      assert(agentThingA.length > 0, "agent thing missing");
+      return `reqs=${llm.requests.length} reasoning_effort=${JSON.stringify(sentEffort)} live1=${JSON.stringify(liveThinking1)} live2=${JSON.stringify(liveThinking2)} persisted2=${JSON.stringify(thinkingBlock.thinking)}`;
+    });
+
+    await run("32. Native Blood write tool creates file inside exact custom cwd", async () => {
+      llm.enqueue(
+        {
+          toolCalls: [
+            { id: "call_write_1", name: "write", args: { path: "created.txt", content: "alpha line\n" } },
+          ],
+        },
+        { text: "File written." },
+      );
+      await client!.call(convHoldA, 2, { parts: ["Create created.txt"], to: "agent" });
+      await client!.waitForMember<{ entries: unknown[] }>(
+        convHoldA,
+        1,
+        (v) => JSON.stringify(v).includes("File written."),
+        15000,
+        "write tool reply",
+      );
+      const disk = readFileSync(join(customWs, "created.txt"), "utf8");
+      assert(disk === "alpha line\n", `created.txt content mismatch: ${JSON.stringify(disk)}`);
+    });
+
+    await run("33. Native Blood read tool reads file from exact custom cwd", async () => {
+      const reqBefore = llm.requests.length;
+      llm.enqueue(
+        { toolCalls: [{ id: "call_read_1", name: "read", args: { path: "created.txt" } }] },
+        { text: "Read complete." },
+      );
+      await client!.call(convHoldA, 2, { parts: ["Read created.txt"], to: "agent" });
+      await client!.waitForMember<{ entries: unknown[] }>(
+        convHoldA,
+        1,
+        (v) => JSON.stringify(v).includes("Read complete."),
+        15000,
+        "read tool reply",
+      );
+      const toolReq = llm.requests[reqBefore + 1];
+      const readMsg = toolReq.messages.find((m) => m.role === "tool" && m.tool_call_id === "call_read_1");
+      assert(readMsg !== undefined, `missing role=tool tool_call_id=call_read_1 in ${JSON.stringify(toolReq.messages)}`);
+      const readContent = typeof readMsg.content === "string" ? readMsg.content : JSON.stringify(readMsg.content);
+      assert(readContent.includes("alpha line\n"), `read tool content mismatch: ${JSON.stringify(readMsg.content)}`);
+    });
+
+    await run("34. Native Blood edit tool updates file in exact custom cwd", async () => {
+      llm.enqueue(
+        {
+          toolCalls: [
+            {
+              id: "call_edit_1",
+              name: "edit",
+              args: { path: "created.txt", oldText: "alpha line", newText: "beta orchard line" },
+            },
+          ],
+        },
+        { text: "Edit complete." },
+      );
+      await client!.call(convHoldA, 2, { parts: ["Edit created.txt"], to: "agent" });
+      await client!.waitForMember<{ entries: unknown[] }>(
+        convHoldA,
+        1,
+        (v) => JSON.stringify(v).includes("Edit complete."),
+        15000,
+        "edit tool reply",
+      );
+      const disk = readFileSync(join(customWs, "created.txt"), "utf8");
+      assert(disk.includes("beta orchard line"), `edit failed: ${JSON.stringify(disk)}`);
+    });
+
+    await run("35. Native Blood bash tool executes pwd inside exact custom cwd", async () => {
+      const reqBefore = llm.requests.length;
+      llm.enqueue(
+        { toolCalls: [{ id: "call_bash_1", name: "bash", args: { command: "pwd" } }] },
+        { text: "Pwd complete." },
+      );
+      await client!.call(convHoldA, 2, { parts: ["Run pwd"], to: "agent" });
+      await client!.waitForMember<{ entries: unknown[] }>(
+        convHoldA,
+        1,
+        (v) => JSON.stringify(v).includes("Pwd complete."),
+        15000,
+        "bash tool reply",
+      );
+      const toolReq = llm.requests[reqBefore + 1];
+      const bashMsg = toolReq.messages.find((m) => m.role === "tool" && m.tool_call_id === "call_bash_1");
+      assert(bashMsg !== undefined, `missing role=tool tool_call_id=call_bash_1 in ${JSON.stringify(toolReq.messages)}`);
+      const bashContent = typeof bashMsg.content === "string" ? bashMsg.content : JSON.stringify(bashMsg.content);
+      assert(bashContent.trim() === customWs || bashContent.split(/\r?\n/).some((l) => l.trim() === customWs), `bash pwd tool content mismatch: ${JSON.stringify(bashMsg.content)} (expected ${customWs})`);
+    });
+
+    await run("36. Mid-stream abort cleanly cancels active turn & allows follow-up turn", async () => {
+      const reqBefore = llm.requests.length;
+      llm.enqueue({ slowChunks: 80, slowDelayMs: 120 });
+      await client!.call(convHoldA, 2, { parts: ["Stream slowly for abort test"], to: "agent" });
+      await client!.waitForMember<{ rows: Array<{ run: { kind: string } }> }>(
+        agentHoldA,
+        1,
+        (v) => v.rows[0]?.run?.kind === "busy",
+        5000,
+        "busy state",
+      );
+      await sleep(180);
+      await client!.call(convHoldA, 0, {});
+      const after = await client!.waitForMember<{ rows: Array<{ run: { kind: string } }> }>(
+        agentHoldA,
+        1,
+        (v) => v.rows[0]?.run?.kind !== "busy",
+        10000,
+        "idle/aborted after cancel",
+      );
+      const termKind = after.rows[0]?.run?.kind;
+      assert(
+        termKind === "idle" || termKind === "aborted" || termKind === "ended",
+        `expected explicit terminal run state after abort, got ${JSON.stringify(after.rows[0]?.run)}`,
+      );
+      const abortedReq = llm.requests[reqBefore];
+      assert(abortedReq !== undefined, "missing slow SSE request");
+      const abortDeadline = Date.now() + 3000;
+      while (!abortedReq.aborted && Date.now() < abortDeadline) await sleep(20);
+      assert(abortedReq.aborted === true, `loopback SSE server did not observe abort (chunksSent=${abortedReq.chunksSent})`);
+      const chunksAtCancel = abortedReq.chunksSent;
+      await sleep(200);
+      assert(
+        abortedReq.chunksSent === chunksAtCancel,
+        `stream leaked chunks after cancel: ${chunksAtCancel} -> ${abortedReq.chunksSent}`,
+      );
+      assert(chunksAtCancel < 40, `slow stream was not cancelled early (chunksSent=${chunksAtCancel})`);
+      // Verify session is usable again immediately after abort
+      llm.enqueue({ text: "Recovered after abort." });
+      await client!.call(convHoldA, 2, { parts: ["Post-abort ping"], to: "agent" });
+      await client!.waitForMember<{ entries: unknown[] }>(
+        convHoldA,
+        1,
+        (v) => JSON.stringify(v).includes("Recovered after abort."),
+        12000,
+        "post-abort reply",
+      );
+      return `run.kind=${termKind} aborted=${abortedReq.aborted} chunksSent=${chunksAtCancel}`;
+    });
+
+    await run("37. Fork conversation from earlier user prompt (marrow.labs.turns)", async () => {
+      const turnsHold = await client!.hold("marrow.labs.turns");
+      const prompts = JSON.parse(turnsHold.members.get(0)!) as Array<{ entry: number; session: string; text: string }>;
+      const match = prompts.find((p) => p.session === sessionA && p.text.includes("orchard"));
+      assert(match, `missing orchard prompt in turns: ${JSON.stringify(prompts.slice(0, 5))}`);
+      llm.enqueue({ text: "Forked branch answer." });
+      const res = await client!.call(turnsHold.holdId, 0, {
+        session: sessionA,
+        entry: match.entry,
+        text: "Forked orchard question",
+      });
+      forkedSession = JSON.parse(res!) as string;
+      assert(forkedSession.startsWith("sess_"), `bad fork id: ${forkedSession}`);
+      const forkConv = await client!.hold("pi.sessions.agent-conversation", { session: forkedSession, conversation: "1" });
+      const forkState = await client!.waitForMember<{ entries: Array<{ kind: string; model: Array<{ content: Array<{ text?: string }> }> }> }>(
+        forkConv.holdId,
+        1,
+        (v) => JSON.stringify(v).includes("Forked branch answer."),
+        12000,
+        "forked reply",
+      );
+      assert(
+        JSON.stringify(forkState).includes("Forked orchard question"),
+        "forked session missing new prompt",
+      );
+      assert(
+        !JSON.stringify(forkState).includes("Post-abort ping"),
+        "forked session leaked messages after fork point",
+      );
+      return `forked=${forkedSession} entries=${forkState.entries.length}`;
+    });
+
+    await run("38. Graceful ribod stop cleans up & exits 0", async () => {
+      client!.close();
+      client = null;
+      const r = runCli(bin, ["stop", "--dir", dataDir], baseEnv);
+      assert(r.status === 0, `stop exit ${r.status}: ${r.stderr}`);
+      const code = await waitForExit(daemon!.proc, 5000);
+      assert(code === 0, `daemon exited with code ${code}`);
+      daemon = null;
+    });
+
+    await run("39. Restart recovers 0600 sockets & preserves workspace, sessions, transcripts & prefs", async () => {
+      daemon = await startDaemonWithReadyFd(
+        bin,
+        ["--dir", dataDir, "--home", fakeHome, "--port", "0", "--web-dir", webDir],
+        baseEnv,
+      );
+      assert((statSync(join(dataDir, "server.sock")).mode & 0o777) === 0o600, "server.sock 0600 after restart");
+      assert((statSync(join(dataDir, "chord.sock")).mode & 0o777) === 0o600, "chord.sock 0600 after restart");
+
+      client = await ChordWsClient.connect(daemon.port, ownerToken);
+      await client.hello();
+      homeHold = (await client.hold("pi.things.workspace", { workspace: "home" })).holdId;
+      const theme = await client.hold("pi.preferences.mine", { key: "pi.chrome.theme" });
+      assert(JSON.parse(theme.members.get(0)!).value === "dark", "theme did not survive restart");
+      const loc = await client.hold("pi.things.locate", { workspace: projectId });
+      assert(JSON.parse(loc.members.get(0)!).kind === "ready", "project did not survive restart");
+      const ch = await client.hold("pi.sessions.agent-conversation", { session: sessionA, conversation: "1" });
+      convHoldA = ch.holdId;
+      assert(ch.members.get(1)!.includes("loopback orchard SSE"), "transcript did not survive restart");
+      const ag = await client.hold("pi.sessions.agent", { session: sessionA, thing: await findAgentThing(client, sessionA) });
+      agentHoldA = ag.holdId;
+      assert(JSON.parse(ag.members.get(2)!).folder === customWs, "cwd did not survive restart");
+      workspaceHoldA = (await client.hold("pi.things.workspace", { workspace: sessionA })).holdId;
+    });
+
+    // ========================================================================
+    // 5. Providers, Custom Endpoints & Loopback OAuth
+    // ========================================================================
+    await run("40. Provider api_key sign-in never leaks secret over Wire v6", async () => {
+      const auth = await client!.hold("pi.auth.credential-sign-in");
+      const attemptId = JSON.parse((await client!.call(auth.holdId, 2, { flow: "pi.providers.openai", method: "api_key" }))!);
+      const active = await client!.waitForMember<{ status: string; attempt: string; prompt: { prompt: string } }>(
+        auth.holdId,
+        0,
+        (v) => v?.attempt === attemptId && v?.status === "working",
+      );
+      await client!.call(auth.holdId, 0, { prompt: active.prompt.prompt, value: "sk-super-secret-wire-check" });
+      const done = await client!.waitForMember<{ status: string }>(auth.holdId, 0, (v) => v?.status === "done");
+      assert(!JSON.stringify(done).includes("sk-super-secret-wire-check"), "API KEY LEAKED IN WIRE STATE!");
+      await client!.call(auth.holdId, 1, { attempt: attemptId }); // cancel/clear cleanly
+    });
+
+    await run("41. Create custom compatible provider pointing to loopback http://127.0.0.1", async () => {
+      const auth = await client!.hold("pi.auth.credential-sign-in");
+      const sm = await client!.hold("pi.providers.session-models");
+      const attemptId = JSON.parse((await client!.call(auth.holdId, 2, { flow: "pi.providers.compatible", method: "api_key" }))!);
+      const active = await client!.waitForMember<{ attempt: string; prompt: { prompt: string } }>(
+        auth.holdId,
+        0,
+        (v) => v?.attempt === attemptId && Boolean(v?.prompt?.prompt),
+      );
+      await client!.call(auth.holdId, 0, { prompt: active.prompt.prompt, value: "compat-secret-123" });
+      await client!.waitForMember<{ status: string }>(auth.holdId, 0, (v) => v?.status === "done");
+      const created = JSON.parse(
+        (await client!.call(homeHold, 1, {
+          kind: "pi.providers.compatible",
+          name: "Loopback Lab",
+          input: {
+            attempt: attemptId,
+            connection: { baseUrl: llm.baseUrl, api: "openai-completions" },
+          },
+        }))!,
+      );
+      compatProviderId = created.thing;
+      assert(compatProviderId.startsWith("compatible-"), `bad compat id: ${compatProviderId}`);
+      await client!.waitForMember<string[]>(sm.holdId, 2, (ids) => ids.includes(compatProviderId));
+      return `provider=${compatProviderId}`;
+    });
+
+    await run("42. Compatible provider hold exposes loopback endpoint & model", async () => {
+      const prov = await client!.hold("pi.providers.compatible", { thing: compatProviderId });
+      const view = JSON.parse(prov.members.get(0)!);
+      assert(view.connection.baseUrl === llm.baseUrl, `bad baseUrl: ${view.connection.baseUrl}`);
+      assert(prov.members.get(1)!.includes("signedIn"), "expected signedIn");
+    });
+
+    await run("43. Edit compatible provider name & changing baseUrl invalidates old key", async () => {
+      const prov = await client!.hold("pi.providers.compatible", { thing: compatProviderId });
+      await client!.call(homeHold, 5, { thing: compatProviderId, name: "Loopback Renamed" });
+      await client!.waitForMember<string>(prov.holdId, 4, (n) => n === "Loopback Renamed");
+      await client!.call(prov.holdId, 1, { baseUrl: "http://127.0.0.1:9999/v1", api: "openai-completions" });
+      await client!.waitForMember<{ status: string }>(prov.holdId, 1, (info) => info.status === "signInAgain");
+    });
+
+    await run("44. Remove compatible provider & verify removed from session-models", async () => {
+      const sm = await client!.hold("pi.providers.session-models");
+      await client!.call(homeHold, 3, { thing: compatProviderId });
+      await client!.waitForMember<string[]>(sm.holdId, 2, (ids) => !ids.includes(compatProviderId));
+    });
+
+    await run("45. Loopback OAuth device-code sign-in polls & completes with zero token leak", async () => {
+      const auth = await client!.hold("pi.auth.credential-sign-in");
+      const attemptId = JSON.parse(
+        (await client!.call(auth.holdId, 2, { flow: "pi.providers.github-copilot", method: "oauth" }))!,
+      );
+      const working = await client!.waitForMember<{
+        attempt: string;
+        status: string;
+        notices: Array<{ type: string; userCode?: string }>;
+      }>(auth.holdId, 0, (v) => v?.attempt === attemptId && v?.notices?.some((n) => n.type === "device_code"));
+      assert(working.notices[0].userCode === "ABCD-EFGH", `bad userCode: ${JSON.stringify(working.notices)}`);
+      const done = await client!.waitForMember<{ status: string }>(
+        auth.holdId,
+        0,
+        (v) => v?.attempt === attemptId && v?.status === "done",
+        10000,
+        "OAuth device-code completion",
+      );
+      const rawState = JSON.stringify(done);
+      assert(!rawState.includes("gho_loopback_secret_token_999"), "GH token leaked!");
+      assert(!rawState.includes("tid_loopback_copilot_secret_888"), "Copilot token leaked!");
+      const stats = oauth.stats();
+      assert(stats.deviceRequests >= 1 && stats.tokenPolls >= 2 && stats.copilotExchanges >= 1, JSON.stringify(stats));
+      await client!.call(homeHold, 1, { kind: "pi.providers.github-copilot", input: { attempt: attemptId } });
+      return `polls=${stats.tokenPolls} copilot=${stats.copilotExchanges}`;
+    });
+
+    await run("46. Completed OAuth provider appears as signedIn on hold", async () => {
+      const cp = await client!.hold("pi.providers.github-copilot", { thing: "github-copilot" });
+      const info = JSON.parse(cp.members.get(1)!);
+      assert(info.status === "signedIn" && info.method === "oauth", JSON.stringify(info));
+    });
+
+    // ========================================================================
+    // 6. Files, Interactive PTYs, Git Changes, Search, Lifecycle & Tour
+    // ========================================================================
+    await run("47. pi.files.files methods: list, stat, read text, probe, missing, mkdir, resolve", async () => {
+      const files = await client!.hold("pi.files.files", { machine: "local" });
+      const listed = JSON.parse((await client!.call(files.holdId, 1, { folder: customWs, prefix: "" }))!);
+      assert(listed.entries.some((e: { name: string }) => e.name === "hello.txt"), "hello.txt missing in list");
+      const st = JSON.parse((await client!.call(files.holdId, 5, { path: join(customWs, "hello.txt") }))!);
+      assert(st.kind === "file" && st.size > 0, JSON.stringify(st));
+      const read = JSON.parse((await client!.call(files.holdId, 9, { path: join(customWs, "created.txt") }))!);
+      assert(read.kind === "text" && read.text.includes("beta orchard line"), JSON.stringify(read));
+      const present = JSON.parse((await client!.call(files.holdId, 3, { folder: customWs, name: "hello.txt" }))!);
+      assert(present.kind === "present", JSON.stringify(present));
+      const absent = JSON.parse((await client!.call(files.holdId, 3, { folder: customWs, name: "nope.txt" }))!);
+      assert(absent.kind === "absent", JSON.stringify(absent));
+      const newDir = join(customWs, "nested", "deep");
+      const miss = JSON.parse((await client!.call(files.holdId, 7, { path: newDir }))!);
+      assert(miss.missing.includes("nested") && miss.missing.includes("deep"), JSON.stringify(miss));
+      const made = JSON.parse((await client!.call(files.holdId, 6, { path: newDir }))!);
+      assert(made === newDir, `mkdir returned ${made}`);
+      const resolved = JSON.parse((await client!.call(files.holdId, 4, { path: newDir }))!);
+      assert(resolved === newDir, `resolve returned ${resolved}`);
+    });
+
+    await run("48. pi.files.folder and pi.files.file reactive holds", async () => {
+      const folder = await client!.hold("pi.files.folder", { machine: "local", path: customWs, hidden: false, folders: false });
+      assert(JSON.parse(folder.members.get(1)!).kind === "read", "folder read status");
+      const file = await client!.hold("pi.files.file", { machine: "local", path: join(customWs, "hello.txt") });
+      assert(JSON.parse(file.members.get(0)!).kind === "found", "file found status");
+    });
+
+    let termHoldId = 0;
+    let termId = "";
+    await run("49. Spawn live interactive PTY in exact custom workspace cwd", async () => {
+      const th = await client!.hold("pi.terminals.terminals", { session: sessionA });
+      termHoldId = th.holdId;
+      const made = JSON.parse(
+        (await client!.call(termHoldId, 2, {
+          name: "e2e-shell",
+          at: { machine: "local", folder: customWs },
+          size: { cols: 80, rows: 24 },
+        }))!,
+      );
+      termId = made.terminal;
+      assert(typeof termId === "string" && termId.length > 0, JSON.stringify(made));
+      await client!.waitForMember<{ rows: Array<{ terminal: string; run: { kind: string } }> }>(
+        termHoldId,
+        1,
+        (v) => v.rows.some((r) => r.terminal === termId && r.run.kind === "running"),
+      );
+      return `terminal=${termId.slice(0, 8)}`;
+    });
+
+    await run("50. Attach PTY WebSocket, send pwd\\n, read back exact custom workspace path", async () => {
+      const ticketRes = JSON.parse((await client!.call(termHoldId, 0, { terminal: termId }))!) as { url: string };
+      assert(ticketRes.url.startsWith("/_pi-roam/terminal/"), JSON.stringify(ticketRes));
+      let output = "";
+      let gotSize = false;
+      let gotEnded = false;
+      let twsRef: WebSocket | null = null;
+      await new Promise<void>((res, rej) => {
+        const timer = setTimeout(() => rej(new Error(`PTY timeout, output=${JSON.stringify(output)}`)), 10000);
+        const tws = new WebSocket(`ws://127.0.0.1:${daemon!.port}${ticketRes.url}`, {
+          headers: { Origin: `http://127.0.0.1:${daemon!.port}` },
+        } as unknown as string[]);
+        twsRef = tws;
+        tws.binaryType = "arraybuffer";
+        tws.addEventListener("open", () => {
+          tws.send(enc.encode('printf "CWD_CHECK=%s\\n" "$(pwd)"\n'));
+        });
+        tws.addEventListener("message", (ev) => {
+          if (typeof ev.data === "string") {
+            const msg = JSON.parse(ev.data) as { type: string; cols?: number; rows?: number };
+            if (msg.type === "size" && msg.cols === 100 && msg.rows === 30) gotSize = true;
+            if (msg.type === "ended") gotEnded = true;
+            return;
+          }
+          output += dec.decode(new Uint8Array(ev.data as ArrayBuffer));
+          if (output.includes(`CWD_CHECK=${customWs}`)) {
+            clearTimeout(timer);
+            res();
+          }
+        });
+        tws.addEventListener("error", () => {
+          clearTimeout(timer);
+          rej(new Error("PTY WebSocket error"));
+        });
+      });
+
+      // Expose state for scenario 51
+      ptyWaiters = { tws: twsRef!, getGotSize: () => gotSize, getGotEnded: () => gotEnded };
+    });
+
+    await run("51. PTY resize, rename & close cleanly", async () => {
+      assert(ptyWaiters, "PTY from 50 missing");
+      await client!.call(termHoldId, 4, { terminal: termId, size: { cols: 100, rows: 30 } });
+      await client!.call(termHoldId, 3, { terminal: termId, name: "renamed-shell" });
+      await client!.waitForMember<{ rows: Array<{ terminal: string; name: string }> }>(
+        termHoldId,
+        1,
+        (v) => v.rows.some((r) => r.terminal === termId && r.name === "renamed-shell"),
+      );
+      const deadline = Date.now() + 2000;
+      while (!ptyWaiters.getGotSize() && Date.now() < deadline) await sleep(20);
+      assert(ptyWaiters.getGotSize(), "did not receive size event on PTY WS");
+      const closed = JSON.parse((await client!.call(termHoldId, 1, { terminal: termId, force: true }))!);
+      assert(closed.kind === "closed", JSON.stringify(closed));
+      const endDeadline = Date.now() + 3000;
+      while (!ptyWaiters.getGotEnded() && Date.now() < endDeadline) await sleep(20);
+      assert(ptyWaiters.getGotEnded(), "did not receive ended event on PTY WS");
+      ptyWaiters.tws.close();
+      ptyWaiters = null;
+    });
+
+    await run("52. pi.vcs.review reflects real git repo stack, changed files & patches", async () => {
+      const gitEnv: Record<string, string | undefined> = {
+        PATH: process.env.PATH,
+        HOME: fakeHome,
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_AUTHOR_NAME: "E2E",
+        GIT_AUTHOR_EMAIL: "e2e@local",
+        GIT_COMMITTER_NAME: "E2E",
+        GIT_COMMITTER_EMAIL: "e2e@local",
+      };
+      const g = (args: string[]) => {
+        const r = spawnSync("git", ["-C", customWs, ...args], { env: gitEnv, encoding: "utf8" });
+        assert(r.status === 0, `git ${args.join(" ")} failed: ${r.stderr}`);
+      };
+      g(["init", "-q", "-b", "main"]);
+      g(["config", "user.email", "e2e@local"]);
+      g(["config", "user.name", "E2E"]);
+      g(["add", "hello.txt"]);
+      g(["commit", "-q", "-m", "initial commit"]);
+      writeFileSync(join(customWs, "hello.txt"), "modified orchard note\n");
+      writeFileSync(join(customWs, "untracked.txt"), "brand new line\n");
+
+      const vcs = await client!.hold("pi.vcs.review", { session: sessionA });
+      const at = { machine: "local", folder: customWs };
+      const stack = JSON.parse((await client!.call(vcs.holdId, 9, { at }))!);
+      assert(stack.kind === "repository" && stack.stack.branch === "main", JSON.stringify(stack));
+      assert(stack.stack.revisions.some((r: { revision: string }) => r.revision === "working"), "missing working rev");
+      const files = JSON.parse(
+        (await client!.call(vcs.holdId, 2, { at, range: { from: "working", to: "working" } }))!,
+      );
+      const paths = files.files.map((f: { path: string }) => f.path);
+      assert(paths.includes("hello.txt") && paths.includes("untracked.txt"), `missing git files: ${paths}`);
+      const patchMod = JSON.parse(
+        (await client!.call(vcs.holdId, 4, { at, range: { from: "working", to: "working" }, path: "hello.txt" }))!,
+      );
+      assert(patchMod.text.includes("+modified orchard note"), JSON.stringify(patchMod));
+      const patchNew = JSON.parse(
+        (await client!.call(vcs.holdId, 4, { at, range: { from: "working", to: "working" }, path: "untracked.txt" }))!,
+      );
+      assert(patchNew.text.includes("+brand new line"), JSON.stringify(patchNew));
+    });
+
+    await run("53. SQLite session search matches 'orchard' and filters non-matches", async () => {
+      const search = await client!.hold("pi.search.sessions");
+      const hit = JSON.parse((await client!.call(search.holdId, 0, { query: "ORCHARD" }))!) as Array<{ session: string; snippet: string }>;
+      assert(hit.some((r) => r.session === sessionA), `expected sessionA in search: ${JSON.stringify(hit)}`);
+      const miss = JSON.parse((await client!.call(search.holdId, 0, { query: "xyznonexistenttoken999" }))!) as unknown[];
+      assert(miss.length === 0, `expected empty search: ${JSON.stringify(miss)}`);
+      return `hits=${hit.length}`;
+    });
+
+    await run("54. pi.things.my-marks sets read-at mark on session", async () => {
+      const marks = await client!.hold("pi.things.my-marks");
+      await client!.call(marks.holdId, 0, { mark: "pi.sessions.read-at", row: sessionA, value: Date.now() });
+    });
+
+    await run("55. Rename, archive & unarchive session reflect in workspace, archived-list & locate", async () => {
+      await client!.call(workspaceHoldA, 6, { name: "Session Alpha Renamed" });
+      const projHold = await client!.hold("pi.things.workspace", { workspace: projectId });
+      const archHold = await client!.hold("pi.things.archived-list", { workspace: "home" });
+      await client!.call(projHold.holdId, 0, { workspace: sessionA, archived: true });
+      await client!.waitForMember<{ rows: Array<{ workspace: string }> }>(
+        archHold.holdId,
+        0,
+        (v) => v.rows.some((r) => r.workspace === sessionA),
+      );
+      const archPlace = await client!.hold("pi.things.archived-place", { workspace: sessionA });
+      assert(JSON.parse(archPlace.members.get(0)!) === "Session Alpha Renamed", "archived name mismatch");
+      await client!.call(projHold.holdId, 0, { workspace: sessionA, archived: false });
+      await client!.waitForMember<{ rows: Array<{ workspace: string }> }>(
+        archHold.holdId,
+        0,
+        (v) => !v.rows.some((r) => r.workspace === sessionA),
+      );
+      const loc = await client!.hold("pi.things.locate", { workspace: sessionA });
+      assert(JSON.parse(loc.members.get(0)!).row.name === "Session Alpha Renamed", "renamed locate mismatch");
+    });
+
+    await run("56. Delete session removes it from locate & session search", async () => {
+      const projHold = await client!.hold("pi.things.workspace", { workspace: projectId });
+      await client!.call(projHold.holdId, 4, { workspace: sessionB });
+      const locB = await client!.hold("pi.things.locate", { workspace: sessionB });
+      assert(JSON.parse(locB.members.get(0)!).kind === "denied", "deleted session should be denied");
+      const search = await client!.hold("pi.search.sessions");
+      const hitBefore = JSON.parse((await client!.call(search.holdId, 0, { query: "Forked orchard question" }))!) as Array<{ session: string }>;
+      assert(
+        hitBefore.some((r) => r.session === forkedSession),
+        `expected forked session ${forkedSession} in search BEFORE delete: ${JSON.stringify(hitBefore)}`,
+      );
+      await client!.call(projHold.holdId, 4, { workspace: forkedSession });
+      const hit = JSON.parse((await client!.call(search.holdId, 0, { query: "Forked orchard question" }))!) as unknown[];
+      assert(hit.length === 0, `deleted forked session still searchable: ${JSON.stringify(hit)}`);
+    });
+
+    await run("57. pi.onboarding.tracks ('Show me around') walks all 12 steps & finishes", async () => {
+      const tour = await client!.hold("pi.onboarding.tracks");
+      const steps = [
+        "things", "provider", "machine", "defaults", "tools", "agents",
+        "skills", "places", "session", "agent", "make", "anywhere",
+      ];
+      for (const step of steps) {
+        await client!.call(tour.holdId, 2, { track: "coding", step });
+        await client!.waitForMember<Array<{ track: string; step: string; finished: boolean }>>(
+          tour.holdId,
+          0,
+          (v) => v.length === 1 && v[0].step === step && v[0].finished === false,
+          5000,
+          `tour step ${step}`,
+        );
+      }
+      const wsId = JSON.parse((await client!.call(tour.holdId, 1, { track: "coding" }))!) as string;
+      assert(wsId.startsWith("sess_"), `tour workspace ${wsId}`);
+      await client!.call(tour.holdId, 0, { track: "coding" });
+      const final = await client!.waitForMember<Array<{ track: string; step: string; finished: boolean; workspace: string }>>(
+        tour.holdId,
+        0,
+        (v) => v.length === 1 && v[0].finished === true,
+      );
+      assert(final[0].step === "anywhere" && final[0].workspace === wsId, JSON.stringify(final));
+      return `steps=${steps.length} ws=${wsId}`;
+    });
+
+    await run("58. Multi-client reactive sync, session holds, security edges & SIGKILL crash recovery", async () => {
+      // Secondary holds
+      await client!.hold("pi.sessions.start", { session: sessionA });
+      await client!.hold("pi.sessions.session-spend", { session: sessionA });
+      await client!.hold("pi.sessions.recent-folders", { workspace: "home" });
+      await client!.hold("pi.prompt.skills", { thing: "pi.prompt.skills" });
+      await client!.hold("pi.prompt.agents-files", { thing: "pi.prompt.agents-files" });
+      await client!.hold("pi.providers.model-provider", { thing: "openai" });
+      await client!.hold("pi.providers.model-provider-models", { thing: "openai" });
+
+      // VCS path traversal rejected
+      const vcs = await client!.hold("pi.vcs.review", { session: sessionA });
+      await client!.callExpectError(vcs.holdId, 4, {
+        at: { machine: "local", folder: customWs },
+        range: { from: "working", to: "working" },
+        path: "../../etc/passwd",
+      });
+
+      // Multi-client reactive sync: second WS client sees rename live
+      client2 = await ChordWsClient.connect(daemon!.port, ownerToken);
+      await client2.hello();
+      const ws2 = await client2.hold("pi.things.workspace", { workspace: sessionA });
+      await client!.call(workspaceHoldA, 6, { name: "Synced Rename" });
+      await client2.waitForMember<{ name: string }>(ws2.holdId, 2, (m) => m.name === "Synced Rename");
+      client2.close();
+      client2 = null;
+
+      // Spawn a PTY, SIGKILL daemon, restart, verify stale PTY marked ended
+      const th = await client!.hold("pi.terminals.terminals", { session: sessionA });
+      const made = JSON.parse(
+        (await client!.call(th.holdId, 2, {
+          name: "crash-pty",
+          at: { machine: "local", folder: customWs },
+          size: { cols: 80, rows: 24 },
+        }))!,
+      ) as { terminal: string };
+      await client!.waitForMember<{ rows: Array<{ terminal: string; run: { kind: string } }> }>(
+        th.holdId,
+        1,
+        (v) => v.rows.some((r) => r.terminal === made.terminal && r.run.kind === "running"),
+        5000,
+        "crash-pty running before SIGKILL",
+      );
+      client!.close();
+      client = null;
+      daemon!.proc.kill("SIGKILL");
+      await waitForExit(daemon!.proc, 4000);
+      daemon = null;
+
+      daemon = await startDaemonWithReadyFd(
+        bin,
+        ["--dir", dataDir, "--home", fakeHome, "--port", "0", "--web-dir", webDir],
+        baseEnv,
+      );
+      client = await ChordWsClient.connect(daemon.port, ownerToken);
+      await client.hello();
+      const thAfter = await client.hold("pi.terminals.terminals", { session: sessionA });
+      const rows = JSON.parse(thAfter.members.get(1)!) as { rows: Array<{ terminal: string; run: { kind: string } }> };
+      const crashRow = rows.rows.find((r) => r.terminal === made.terminal);
+      assert(
+        crashRow !== undefined && crashRow.run.kind === "ended",
+        `expected same PTY ${made.terminal} to exist and transition to ended after SIGKILL recovery, got: ${JSON.stringify(crashRow)} (all=${JSON.stringify(rows.rows)})`,
+      );
+      const chAfter = await client.hold("pi.sessions.agent-conversation", { session: sessionA, conversation: "1" });
+      assert(chAfter.members.get(1)!.includes("loopback orchard SSE"), "transcript lost after SIGKILL recovery");
+    });
+
+    await run("59. Chat turn executes against custom compatible loopback provider", async () => {
+      const auth = await client!.hold("pi.auth.credential-sign-in");
+      const attemptId = JSON.parse((await client!.call(auth.holdId, 2, { flow: "pi.providers.compatible", method: "api_key" }))!);
+      const active = await client!.waitForMember<{ attempt: string; prompt: { prompt: string } }>(
+        auth.holdId,
+        0,
+        (v) => v?.attempt === attemptId && Boolean(v?.prompt?.prompt),
+      );
+      await client!.call(auth.holdId, 0, { prompt: active.prompt.prompt, value: "compat-live-key" });
+      await client!.waitForMember<{ status: string }>(auth.holdId, 0, (v) => v?.status === "done");
+      const homeH = (await client!.hold("pi.things.workspace", { workspace: "home" })).holdId;
+      const created = JSON.parse(
+        (await client!.call(homeH, 1, {
+          kind: "pi.providers.compatible",
+          name: "Compat Chat",
+          input: {
+            attempt: attemptId,
+            connection: { baseUrl: llm.baseUrl, api: "openai-completions" },
+          },
+        }))!,
+      ) as { thing: string };
+      const projH = (await client!.hold("pi.things.workspace", { workspace: projectId })).holdId;
+      const madeSess = JSON.parse(
+        (await client!.call(projH, 2, {
+          kind: "pi.sessions.session",
+          name: "Compat Session",
+          input: {
+            model: { provider: created.thing, model: "local", thinking: "off" },
+            location: { kind: "folder", location: { machine: "local", folder: customWs } },
+          },
+        }))!,
+      ) as { workspace: string };
+      const ch = await client!.hold("pi.sessions.agent-conversation", { session: madeSess.workspace, conversation: "1" });
+      const reqBefore = llm.requests.length;
+      llm.enqueue({ text: "Hello from compatible loopback provider!" });
+      await client!.call(ch.holdId, 2, { parts: ["Hi compat"], to: "agent" });
+      await client!.waitForMember<{ entries: unknown[] }>(
+        ch.holdId,
+        1,
+        (v) => JSON.stringify(v).includes("Hello from compatible loopback provider!"),
+        12000,
+        "compat reply",
+      );
+      assert(llm.requests[reqBefore]?.auth === "Bearer compat-live-key", `bad compat auth: ${llm.requests[reqBefore]?.auth}`);
+      await client!.call(homeH, 3, { thing: created.thing });
+    });
+
+    await run("60. Fork from later entry copies prior history & rejects messages after fork", async () => {
+      const turnsHold = await client!.hold("marrow.labs.turns");
+      const prompts = JSON.parse(turnsHold.members.get(0)!) as Array<{ entry: number; session: string; text: string }>;
+      const sessionAPrompts = prompts.filter((p) => p.session === sessionA).sort((a, b) => a.entry - b.entry);
+      assert(sessionAPrompts.length >= 2, `need >=2 prompts on sessionA, got ${sessionAPrompts.length}`);
+      const second = sessionAPrompts[1];
+      llm.enqueue({ text: "Deep fork answer." });
+      const res = await client!.call(turnsHold.holdId, 0, {
+        session: sessionA,
+        entry: second.entry,
+        text: "Second-entry fork prompt",
+      });
+      const deepFork = JSON.parse(res!) as string;
+      const fc = await client!.hold("pi.sessions.agent-conversation", { session: deepFork, conversation: "1" });
+      const state = await client!.waitForMember<{ entries: unknown[] }>(
+        fc.holdId,
+        1,
+        (v) => JSON.stringify(v).includes("Deep fork answer."),
+        12000,
+        "deep fork reply",
+      );
+      const raw = JSON.stringify(state);
+      assert(raw.includes("loopback orchard SSE"), `deep fork missing prior turn: ${raw.slice(0, 300)}`);
+      assert(!raw.includes("Post-abort ping"), "deep fork leaked later turn");
+      const projH = (await client!.hold("pi.things.workspace", { workspace: projectId })).holdId;
+      await client!.call(projH, 4, { workspace: deepFork });
+      return `copiedEntries=${state.entries.length}`;
+    });
+
+    await run("61. Disabling bash removes it from live LLM tool list", async () => {
+      const tools = await client!.hold("pi.tools.coding", { thing: "pi.tools.coding" });
+      await client!.call(tools.holdId, 0, { tool: "bash", on: false });
+      await client!.waitForMember<string[]>(tools.holdId, 0, (v) => v.includes("bash"));
+      const reqBefore = llm.requests.length;
+      llm.enqueue({ text: "No bash available." });
+      const ch = await client!.hold("pi.sessions.agent-conversation", { session: sessionA, conversation: "1" });
+      await client!.call(ch.holdId, 2, { parts: ["Check tools without bash"], to: "agent" });
+      await client!.waitForMember<{ entries: unknown[] }>(
+        ch.holdId,
+        1,
+        (v) => JSON.stringify(v).includes("No bash available."),
+        12000,
+        "no-bash reply",
+      );
+      const sentTools = (llm.requests[reqBefore]?.body?.tools ?? []) as Array<{ function?: { name?: string }; name?: string }>;
+      const toolNames = sentTools.map((t) => t.function?.name ?? t.name ?? "");
+      assert(!toolNames.includes("bash"), `disabled bash was still sent to LLM: ${JSON.stringify(toolNames)}`);
+      assert(toolNames.includes("read") && toolNames.includes("write") && toolNames.includes("edit"), `expected read/write/edit: ${JSON.stringify(toolNames)}`);
+      await client!.call(tools.holdId, 0, { tool: "bash", on: true });
+      await client!.waitForMember<string[]>(tools.holdId, 0, (v) => !v.includes("bash"));
+      return `tools=${toolNames.join(",")}`;
+    });
+
+    await run("62. Archived session blocks chat send; busy session blocks delete", async () => {
+      const projH = (await client!.hold("pi.things.workspace", { workspace: projectId })).holdId;
+      const made = JSON.parse(
+        (await client!.call(projH, 2, {
+          kind: "pi.sessions.session",
+          name: "Guard Test",
+          input: { model: { provider: "openai", model: "gpt-4o-mini", thinking: "off" } },
+        }))!,
+      ) as { workspace: string };
+      const ch = await client!.hold("pi.sessions.agent-conversation", { session: made.workspace, conversation: "1" });
+      await client!.call(projH, 0, { workspace: made.workspace, archived: true });
+      await client!.callExpectError(ch.holdId, 2, { parts: ["Should fail archived"], to: "agent" });
+      await client!.call(projH, 0, { workspace: made.workspace, archived: false });
+
+      llm.enqueue({ slowChunks: 60, slowDelayMs: 120 });
+      await client!.call(ch.holdId, 2, { parts: ["Hold busy for delete guard"], to: "agent" });
+      const agHold = await client!.hold("pi.sessions.agent", {
+        session: made.workspace,
+        thing: await findAgentThing(client!, made.workspace),
+      });
+      await client!.waitForMember<{ rows: Array<{ run: { kind: string } }> }>(
+        agHold.holdId,
+        1,
+        (v) => v.rows[0]?.run?.kind === "busy",
+        5000,
+        "busy before delete guard",
+      );
+      await client!.callExpectError(projH, 4, { workspace: made.workspace });
+      await client!.call(ch.holdId, 0, {});
+      await client!.waitForMember<{ rows: Array<{ run: { kind: string } }> }>(
+        agHold.holdId,
+        1,
+        (v) => v.rows[0]?.run?.kind !== "busy",
+        8000,
+        "idle after abort",
+      );
+      await client!.call(projH, 4, { workspace: made.workspace });
+    });
+
+    await run("63. Zero-cookie enforcement rejects valid token passed in Cookie header", async () => {
+      const r = await rawHttpGet(daemon!.port, "/_pi-roam/signed-in", {
+        Cookie: `pi.sign-in=${ownerToken}; token=${ownerToken}`,
+      });
+      assert(r.status === 401, `expected 401 for Cookie auth, got ${r.status}`);
+    });
+
+    await run("64. HTTP threads federation launch/list/read & cancel", async () => {
+      const launch = await fetch(`http://127.0.0.1:${daemon!.port}/_pi-roam/threads/launch`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ title: "E2E Thread", prompt: "say hi", model: "gpt-4o-mini" }),
+      });
+      if (launch.status !== 200) {
+        throw new Error(`thread launch ${launch.status}: ${await launch.text()}`);
+      }
+      const lj = (await launch.json()) as { thread_id?: string; threadId?: string; id?: string };
+      const tid = lj.thread_id ?? lj.threadId ?? lj.id ?? "";
+      assert(tid.length > 0, `missing thread id: ${JSON.stringify(lj)}`);
+      const list = await fetch(`http://127.0.0.1:${daemon!.port}/_pi-roam/threads/list`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: "{}",
+      });
+      assert(list.status === 200, `thread list ${list.status}`);
+      assert((await list.text()).includes(tid), "launched thread missing in list");
+      const read = await fetch(`http://127.0.0.1:${daemon!.port}/_pi-roam/threads/read`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ thread_id: tid }),
+      });
+      assert(read.status === 200, `thread read ${read.status}`);
+      const readJson = (await read.json()) as {
+        thread?: { id?: { raw?: string }; title?: string };
+        messages?: unknown[];
+      };
+      assert(
+        readJson.thread?.id?.raw === tid,
+        `thread read thread.id.raw mismatch (expected ${tid}): ${JSON.stringify(readJson)}`,
+      );
+      assert(
+        readJson.thread?.title === "E2E Thread",
+        `thread read thread.title mismatch: ${JSON.stringify(readJson.thread)}`,
+      );
+      assert(Array.isArray(readJson.messages), `thread read missing messages array: ${JSON.stringify(readJson)}`);
+      const cancel = await fetch(`http://127.0.0.1:${daemon!.port}/_pi-roam/threads/cancel`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ownerToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ thread_id: tid }),
+      });
+      assert(cancel.status === 200, `thread cancel ${cancel.status}`);
+      const cancelJson = (await cancel.json()) as {
+        root_task_id?: string;
+        cancelled_task_ids?: unknown[];
+        cancelled_thread_ids?: string[];
+      };
+      assert(
+        cancelJson.root_task_id === tid,
+        `thread cancel root_task_id mismatch (expected ${tid}): ${JSON.stringify(cancelJson)}`,
+      );
+      assert(
+        Array.isArray(cancelJson.cancelled_thread_ids) && cancelJson.cancelled_thread_ids.includes(tid),
+        `thread cancel cancelled_thread_ids missing ${tid}: ${JSON.stringify(cancelJson)}`,
+      );
+      return `thread=${tid} messages=${readJson.messages.length} cancelled=${cancelJson.cancelled_thread_ids.length}`;
+    });
+
+    await run("65. nameFromFirstMessage auto-renames session from first prompt", async () => {
+      const projH = (await client!.hold("pi.things.workspace", { workspace: projectId })).holdId;
+      const made = JSON.parse(
+        (await client!.call(projH, 2, {
+          kind: "pi.sessions.session",
+          name: "New session",
+          input: {
+            model: { provider: "openai", model: "gpt-4o-mini", thinking: "off" },
+            nameFromFirstMessage: true,
+          },
+        }))!,
+      ) as { workspace: string };
+      const ch = await client!.hold("pi.sessions.agent-conversation", { session: made.workspace, conversation: "1" });
+      const ws = await client!.hold("pi.things.workspace", { workspace: made.workspace });
+      llm.enqueue({ text: "Auto-named ok." });
+      await client!.call(ch.holdId, 2, { parts: ["Refactor billing retry loop"], to: "agent" });
+      await client!.waitForMember<{ name: string }>(
+        ws.holdId,
+        2,
+        (m) => m.name.includes("Refactor billing retry loop"),
+        8000,
+        "auto-renamed session",
+      );
+      await client!.waitForMember<{ entries: unknown[] }>(
+        ch.holdId,
+        1,
+        (v) => JSON.stringify(v).includes("Auto-named ok."),
+        8000,
+        "auto-name reply",
+      );
+      await client!.call(projH, 4, { workspace: made.workspace });
+    });
+
+    await run("66. ribod migrate --dry-run refuses v4 schema and --detach lifecycle works", async () => {
+      const mig = runCli(bin, ["migrate", "--dir", dataDir, "--dry-run"], baseEnv);
+      assert(mig.status !== 0 && mig.stderr.includes("schema version 4"), `unexpected migrate result: status=${mig.status} stderr=${mig.stderr}`);
+      const detDir = join(tempRoot, "detach");
+      mkdirSync(detDir, { recursive: true });
+      try {
+        const start = runCli(bin, ["start", "--dir", detDir, "--home", fakeHome, "--port", "0", "--detach"], baseEnv);
+        assert(start.status === 0, `detach start exit ${start.status}: ${start.stderr}`);
+        const st = runCli(bin, ["status", "--dir", detDir], baseEnv);
+        assert(st.status === 0 && st.stdout.includes('"kind":"running"'), `detach status: ${st.stdout} ${st.stderr}`);
+        const stop = runCli(bin, ["stop", "--dir", detDir], baseEnv);
+        assert(stop.status === 0, `detach stop exit ${stop.status}: ${stop.stderr}`);
+      } finally {
+        runCli(bin, ["stop", "--dir", detDir], baseEnv);
+      }
+    });
+
+    await run("67. Loopback OAuth PKCE flow rejects wrong state & completes valid exchange", async () => {
+      const pkceDir = join(tempRoot, "pkce-data");
+      mkdirSync(pkceDir, { recursive: true });
+      const pkceEnv: Record<string, string | undefined> = { ...baseEnv };
+      delete pkceEnv.PI_BASE_URL;
+      delete pkceEnv.PI_API_KEY;
+      const pd = await startDaemonWithReadyFd(
+        bin,
+        ["--dir", pkceDir, "--home", fakeHome, "--port", "0"],
+        pkceEnv,
+      );
+      try {
+        const minted = JSON.parse(await unixExchange(join(pkceDir, "server.sock"), { kind: "owner-link" }));
+        const r = await fetch(`http://127.0.0.1:${pd.port}/_pi-roam/sign-in/owner/`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ token: minted.token }),
+        });
+        const tok = ((await r.json()) as { token: string }).token;
+        const pc = await ChordWsClient.connect(pd.port, tok);
+        try {
+          await pc.hello();
+          const auth = await pc.hold("pi.auth.credential-sign-in");
+          const attemptId = JSON.parse(
+            (await pc.call(auth.holdId, 2, { flow: "pi.providers.openai", method: "oauth" }))!,
+          ) as string;
+          const active = await pc.waitForMember<{
+            attempt: string;
+            notices: Array<{ type: string; url?: string }>;
+            prompt: { prompt: string; returnTo: string };
+          }>(auth.holdId, 0, (v) => v?.attempt === attemptId && v?.notices?.some((n) => n.type === "auth_url"));
+          const authUrl = new URL(active.notices[0].url!);
+          const state = authUrl.searchParams.get("state")!;
+          const codeChallenge = authUrl.searchParams.get("code_challenge");
+          const codeChallengeMethod = authUrl.searchParams.get("code_challenge_method");
+          assert(authUrl.origin === `http://127.0.0.1:${oauth.port}`, `bad auth origin: ${authUrl.origin}`);
+          assert(codeChallenge && codeChallenge.length > 10, `missing PKCE code_challenge: ${authUrl.toString()}`);
+          assert(codeChallengeMethod === "S256", `expected code_challenge_method=S256, got ${codeChallengeMethod}`);
+          await pc.callExpectError(auth.holdId, 0, {
+            prompt: active.prompt.prompt,
+            value: `${active.prompt.returnTo}?state=wrong&code=abc`,
+          });
+          await pc.call(auth.holdId, 0, {
+            prompt: active.prompt.prompt,
+            value: `${active.prompt.returnTo}?state=${encodeURIComponent(state)}&code=pkce_code_ok`,
+          });
+          const done = await pc.waitForMember<{ status: string }>(
+            auth.holdId,
+            0,
+            (v) => v?.attempt === attemptId && v?.status === "done",
+          );
+          assert(!JSON.stringify(done).includes("sk_pkce_loopback_secret_777"), "PKCE token leaked!");
+          const codeVerifier = oauth.stats().lastPkceCodeVerifier;
+          assert(codeVerifier && codeVerifier.length >= 43, `missing or short PKCE code_verifier: ${String(codeVerifier)}`);
+          const expectedChallenge = createHash("sha256").update(codeVerifier).digest("base64url");
+          assert(
+            expectedChallenge === codeChallenge,
+            `PKCE challenge mismatch: sha256(verifier)=${expectedChallenge} != challenge=${codeChallenge}`,
+          );
+          return `pkce=S256 verified (${codeChallenge.slice(0, 10)}...)`;
+        } finally {
+          pc.close();
+        }
+      } finally {
+        runCli(bin, ["stop", "--dir", pkceDir], pkceEnv, 4000);
+        await waitForExit(pd.proc, 3000);
+      }
+    });
+
+    await run("68. PTY self-exit marks terminal ended in SQLite & notifies WS", async () => {
+      const th = await client!.hold("pi.terminals.terminals", { session: sessionA });
+      const made = JSON.parse(
+        (await client!.call(th.holdId, 2, {
+          name: "exit-shell",
+          at: { machine: "local", folder: customWs },
+          size: { cols: 80, rows: 24 },
+        }))!,
+      ) as { terminal: string };
+      const ticketRes = JSON.parse((await client!.call(th.holdId, 0, { terminal: made.terminal }))!) as { url: string };
+      const tws = new WebSocket(`ws://127.0.0.1:${daemon!.port}${ticketRes.url}`, {
+        headers: { Origin: `http://127.0.0.1:${daemon!.port}` },
+      } as unknown as string[]);
+      let gotEnded = false;
+      await new Promise<void>((res, rej) => {
+        const timer = setTimeout(() => rej(new Error("PTY self-exit timeout")), 5000);
+        tws.addEventListener("open", () => tws.send(enc.encode("exit 0\n")));
+        tws.addEventListener("message", (ev) => {
+          if (typeof ev.data === "string" && JSON.parse(ev.data).type === "ended") {
+            gotEnded = true;
+            clearTimeout(timer);
+            res();
+          }
+        });
+      });
+      assert(gotEnded, "missing ended event after shell exit");
+      await client!.waitForMember<{ rows: Array<{ terminal: string; run: { kind: string } }> }>(
+        th.holdId,
+        1,
+        (v) => v.rows.some((r) => r.terminal === made.terminal && r.run.kind === "ended"),
+        5000,
+        "terminal ended in reactive hold",
+      );
+      tws.close();
+    });
+
+    await run("69. Compatible provider model edit (method 2) & pi.files non-absolute rejection", async () => {
+      const files = await client!.hold("pi.files.files", { machine: "local" });
+      await client!.callExpectError(files.holdId, 9, { path: "relative/secret.txt" });
+      await client!.callExpectError(files.holdId, 1, { folder: "../etc", prefix: "" });
+
+      const auth = await client!.hold("pi.auth.credential-sign-in");
+      const aid = JSON.parse((await client!.call(auth.holdId, 2, { flow: "pi.providers.compatible", method: "api_key" }))!);
+      const active = await client!.waitForMember<{ attempt: string; prompt: { prompt: string } }>(
+        auth.holdId,
+        0,
+        (v) => v?.attempt === aid && Boolean(v?.prompt?.prompt),
+      );
+      await client!.call(auth.holdId, 0, { prompt: active.prompt.prompt, value: "k2" });
+      await client!.waitForMember<{ status: string }>(auth.holdId, 0, (v) => v?.status === "done");
+      const homeH = (await client!.hold("pi.things.workspace", { workspace: "home" })).holdId;
+      const made = JSON.parse(
+        (await client!.call(homeH, 1, {
+          kind: "pi.providers.compatible",
+          name: "Model Edit Lab",
+          input: { attempt: aid, connection: { baseUrl: llm.baseUrl, api: "openai-completions" } },
+        }))!,
+      ) as { thing: string };
+      const prov = await client!.hold("pi.providers.compatible", { thing: made.thing });
+      await client!.call(prov.holdId, 2, { model: "custom-coder-v2", definition: { name: "Custom Coder" } });
+      await client!.waitForMember<{ models: Array<{ id: string }> }>(
+        prov.holdId,
+        0,
+        (v) => v.models.some((m) => m.id === "custom-coder-v2"),
+      );
+      await client!.call(homeH, 3, { thing: made.thing });
+    });
+
+    await run("70. Expired GitHub Copilot OAuth token refreshes after restart over loopback", async () => {
+      const refDir = join(tempRoot, "refresh-data");
+      mkdirSync(join(refDir, "server"), { recursive: true });
+      writeFileSync(
+        join(refDir, "server", "provider-auth.json"),
+        JSON.stringify({
+          "github-copilot": {
+            type: "oauth",
+            access: "expired_copilot_tok",
+            refresh: "gho_refresh_secret_777",
+            expires: 1,
+          },
+        }),
+      );
+      const refBefore = oauth.stats().copilotExchanges;
+      const modelsBefore = oauth.stats().copilotModelsFetches;
+      const rd = await startDaemonWithReadyFd(
+        bin,
+        ["--dir", refDir, "--home", fakeHome, "--port", "0"],
+        baseEnv,
+      );
+      try {
+        const minted = JSON.parse(await unixExchange(join(refDir, "server.sock"), { kind: "owner-link" }));
+        const r = await fetch(`http://127.0.0.1:${rd.port}/_pi-roam/sign-in/owner/`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ token: minted.token }),
+        });
+        const tok = ((await r.json()) as { token: string }).token;
+        const rc = await ChordWsClient.connect(rd.port, tok);
+        try {
+          await rc.hello();
+          const cp = await rc.hold("pi.providers.github-copilot", { thing: "github-copilot" });
+          const info = await rc.waitForMember<{ status: string }>(
+            cp.holdId,
+            1,
+            (v) => v?.status === "signedIn",
+            6000,
+            "refreshed copilot signedIn",
+          );
+          assert(info.status === "signedIn", JSON.stringify(info));
+          const statsAfter = oauth.stats();
+          assert(statsAfter.copilotExchanges > refBefore, "expected loopback /copilot refresh call");
+          assert(
+            statsAfter.copilotModelsFetches > modelsBefore,
+            `expected loopback GET /models refresh call (before=${modelsBefore}, after=${statsAfter.copilotModelsFetches})`,
+          );
+          assert(
+            statsAfter.lastModelsAuth === "Bearer tid_loopback_copilot_secret_888",
+            `unexpected /models Authorization header: ${String(statsAfter.lastModelsAuth)}`,
+          );
+          return `copilotExchanges=${statsAfter.copilotExchanges - refBefore} modelsFetches=${statsAfter.copilotModelsFetches - modelsBefore}`;
+        } finally {
+          rc.close();
+        }
+      } finally {
+        runCli(bin, ["stop", "--dir", refDir], baseEnv, 4000);
+        await waitForExit(rd.proc, 3000);
+      }
+    });
+
+    await run("71. POST /_pi-roam/sign-out revokes token (204) & closes active WS", async () => {
+      const so = await fetch(`http://127.0.0.1:${daemon!.port}/_pi-roam/sign-out`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      });
+      assert(so.status === 204, `sign-out expected 204, got ${so.status}`);
+      await Promise.race([client!.closePromise, sleep(3000)]);
+      assert(client!.closed, "WS was not closed after sign-out");
+      const check = await fetch(`http://127.0.0.1:${daemon!.port}/_pi-roam/signed-in`, {
+        headers: { Authorization: `Bearer ${ownerToken}` },
+      });
+      assert(check.status === 401, `expected 401 after sign-out, got ${check.status}`);
+      client = null;
+    });
+  } finally {
+    client?.close();
+    client2?.close();
+    for (const [d, dir] of [
+      [daemon, dataDir],
+      [embDaemon, embDataDir],
+    ] as const) {
+      if (d && d.exitCode() === null) {
+        try {
+          runCli(bin, ["stop", "--dir", dir], baseEnv, 4000);
+        } catch {}
+        await waitForExit(d.proc, 3000);
+        if (d.exitCode() === null) d.proc.kill("SIGKILL");
+      }
+    }
+    llm.close();
+    oauth.close();
+    rmSync(tempRoot, { recursive: true, force: true });
+    rmSync(wsBase, { recursive: true, force: true });
+  }
+
+  const passed = results.filter((r) => r.passed).length;
+  const failed = results.filter((r) => !r.passed).length;
+  console.log(`\n[e2e-ribod] ${passed}/${results.length} passed (${failed} failed)`);
+  if (failed > 0) process.exit(1);
+}
+
+async function findAgentThing(client: ChordWsClient, sessionId: string): Promise<string> {
+  const tl = await client.hold("pi.things.things-list", { workspace: sessionId, kind: "pi.sessions.agent", from: "here" });
+  const rows = JSON.parse(tl.members.get(0)!) as { rows: Array<{ thing: string; kind: string }> };
+  const agent = rows.rows.find((r) => r.kind === "pi.sessions.agent");
+  assert(agent, `agent thing not found for ${sessionId}`);
+  return agent.thing;
+}
+
+main().catch((err) => {
+  console.error("[e2e-ribod] fatal:", err);
+  process.exit(1);
+});
