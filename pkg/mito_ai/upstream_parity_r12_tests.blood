@@ -61,6 +61,37 @@ priv fn r12_make_jwt(account_id: str) -> str {
     "$header.$payload.sig"
 }
 
+priv fn r12_bind_loopback() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+    let fd = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })?
+    match try std.sys.Net.local_port(fd) {
+        .Ok(port) => (fd, port)
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+}
+
+priv fn r12_serve_json_once(
+    listener: std.os.Fd,
+    status: u16,
+    reason: str,
+    body: str
+) -> str needs { std.sys.Net } {
+    let .Ok(cfd) = try std.sys.Net.accept(listener) else { return "" }
+    defer std.sys.Net.close_quiet(move cfd)
+    let buf = std.bytes.Bytes.with_capacity(8192u64)
+    let req = match try std.sys.Net.recv(cfd, mut buf) {
+        .Ok(n) if n > 0u64 => (try std.text.from_utf8_slice(buf.view_of())).ok() ?? "",
+        _ => "",
+    }
+    let bbytes = std.bytes.of_str(body)
+    let resp = "HTTP/1.1 $status $reason\r\nContent-Type: application/json\r\nContent-Length: ${bbytes.len()}\r\nConnection: close\r\n\r\n$body"
+    let _ = (try std.sys.Net.send(cfd, std.bytes.of_str(resp).view_of())).ok()
+    req
+}
+
 // ============================================================================
 // 1. constrained-sampling.test.ts (#12297..#12306)
 // ============================================================================
@@ -432,13 +463,63 @@ test "parity(ai): [#12547] [github-copilot-oauth.test.ts] filters classifier mod
 }
 
 test "parity(ai): [#12548] [github-copilot-oauth.test.ts] falls back to explicitly enabled policy models when picker catalog is empty" {
-    let res = filter_copilot_catalog([
-        CopilotCatalogModel { id: "gpt-4.1", model_picker_enabled: false, policy_state: "enabled", supports_tool_calls: true },
-        CopilotCatalogModel { id: "policy-disabled", model_picker_enabled: false, policy_state: "disabled", supports_tool_calls: true },
-        CopilotCatalogModel { id: "unconfigured", model_picker_enabled: false, supports_tool_calls: true },
-        CopilotCatalogModel { id: "no-tools", model_picker_enabled: false, policy_state: "enabled", supports_tool_calls: false },
-    ], ["gpt-4.1", "policy-disabled", "unconfigured", "no-tools"], true)
-    assert res.available_model_ids == ["gpt-4.1"]
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+    scope {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("cpcat") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let agent_dir = "${tmp.path()}/agent"
+        assert (try std.sys.Fs.make_dir_all(agent_dir)).is_ok()
+
+        let .Ok((listener, port)) = try r12_bind_loopback() else { assert false; return }
+        let requests = std.sync.Channel.new<str>(4u64)
+        let srv = fork {
+            let token_token = "tid=test;exp=9999999999;proxy-ep=proxy.individual.githubcopilot.com;"
+            let r1 = r12_serve_json_once(
+                listener,
+                200u16,
+                "OK",
+                "{\"token\":\"$token_token\",\"expires_at\":9999999999}"
+            )
+            let _ = requests.try_send(r1)
+            let catalog = "{\"data\":[{\"id\":\"gpt-4.1\",\"model_picker_enabled\":false,\"policy\":{\"state\":\"enabled\"},\"capabilities\":{\"supports\":{\"tool_calls\":true}}},{\"id\":\"gpt-5.4\",\"model_picker_enabled\":true,\"policy\":{\"state\":\"enabled\"},\"capabilities\":{\"supports\":{\"tool_calls\":false}}},{\"id\":\"gpt-5.3-codex\",\"model_picker_enabled\":true,\"policy\":{\"state\":\"disabled\"},\"capabilities\":{\"supports\":{\"tool_calls\":true}}},{\"id\":\"gpt-6-luna\",\"model_picker_enabled\":false,\"capabilities\":{\"supports\":{\"tool_calls\":true}}},{\"id\":\"gpt-5.6-sol\",\"model_picker_enabled\":false,\"policy\":{\"state\":\"enabled\"},\"capabilities\":{\"supports\":{\"tool_calls\":false}}}]}"
+            let r2 = r12_serve_json_once(listener, 200u16, "OK", catalog)
+            let _ = requests.try_send(r2)
+        }
+        let expired = AuthCredential {
+            provider: "github-copilot",
+            kind: "oauth",
+            key: "old-access-token",
+            refresh_token: .Some("ghu_refresh_token"),
+            expires_at_ms: 0,
+        }
+        let refreshed = match try refresh_oauth_credential(
+            expired,
+            .Some("http://127.0.0.1:$port/copilot_internal/v2/token"),
+            .Some("http://127.0.0.1:$port/models")
+        ) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return }
+        }
+        let _ = srv.join()
+        std.sys.Net.close_quiet(move listener)
+        let r1 = match requests.try_recv() { .Ok(v) => v, .Err(_) => "" }
+        let r2 = match requests.try_recv() { .Ok(v) => v, .Err(_) => "" }
+        let _ = std.sync.Channel.into_vec(move requests)
+        assert r1.contains("GET /copilot_internal/v2/token")
+        assert r2.contains("GET /models")
+        assert r2.contains("Authorization: Bearer tid=test;exp=9999999999;proxy-ep=proxy.individual.githubcopilot.com;")
+        assert refreshed.available_model_ids == .Some(["gpt-4.1"])
+
+        let auth_path = "$agent_dir/auth.json"
+        assert (try upsert_auth_credential(auth_path, refreshed)).is_ok()
+        let reg = ModelRegistry.load(agent_dir, .None)
+        let ids: Vec<str> = []
+        for m in reg.available_models() {
+            if m.provider == "github-copilot" { ids.push(m.id.clone()) }
+        }
+        assert ids == ["gpt-4.1"]
+    }
+    }
 }
 
 test "parity(ai): [#12549] [github-copilot-oauth.test.ts] does not fall back to policy models for non-Individual accounts" {

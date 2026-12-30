@@ -1029,6 +1029,9 @@ pub fn request_device_code(
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
     fails { AiError }
 {
+    let is_xai = client_id == "b1a00492-073a-47ea-816f-4c329264a828"
+        || scope == "openid profile email offline_access grok-cli:access api:access"
+        || device_code_url.contains("auth.x.ai/oauth2/device/code")
     let (ctype, body): (str, str) = if use_json {
         let w = std.json.Writer.new()
         w.object { mut w =>
@@ -1037,6 +1040,8 @@ pub fn request_device_code(
             for ep in extra_params { w.field_str(ep.0, ep.1) }
         }
         ("application/json", w.finish())
+    } else if is_xai && extra_params.is_empty() {
+        ("application/x-www-form-urlencoded", xai_device_code_form_body())
     } else {
         let form: Vec<(str, str)> = [("client_id", client_id.clone())]
         if !scope.is_empty() { form.push(("scope", scope.clone())) }
@@ -1048,6 +1053,13 @@ pub fn request_device_code(
     let (status, resp_body) = oauth_http_post(device_code_url, ctype, body, hdrs)?
     if status < 200u16 || status >= 300u16 {
         fail .HttpStatus { status, body: resp_body }
+    }
+
+    if is_xai {
+        match xai_parse_device_code_response(resp_body) {
+            .Ok(grant) => return grant,
+            .Err(msg) => fail .Protocol { detail: msg }
+        }
     }
 
     let bytes = std.bytes.of_str(resp_body)
@@ -1156,7 +1168,14 @@ pub fn poll_device_token_once(req: DevicePollRequest) -> DevicePollStep
         }
     }
 
+    let is_xai = req.provider == "xai"
     if status >= 200u16 && status < 300u16 && has_access {
+        if is_xai {
+            match xai_parse_token_response(status, resp_body.clone(), now_epoch_ms(), .None) {
+                .Ok(cred) => return .Complete { cred },
+                .Err(msg) => return .Failed { detail: msg },
+            }
+        }
         match try parse_oauth_token_json(req.provider, resp_body) {
             .Ok(cred) => return .Complete { cred }
             .Err(_) => return .Failed { detail: "failed to parse device token response" }
@@ -1170,10 +1189,21 @@ pub fn poll_device_token_once(req: DevicePollRequest) -> DevicePollStep
         return .SlowDown { interval_secs: new_interval }
     }
     if err_code == "expired_token" {
-        let msg = if !err_desc.is_empty() { err_desc } else { "Device authorization expired" }
+        let msg = if is_xai {
+            "xAI device code expired"
+        } else if !err_desc.is_empty() {
+            err_desc
+        } else {
+            "Device authorization expired"
+        }
         return .Expired { detail: msg }
     }
     if err_code == "access_denied" || err_code == "authorization_denied" {
+        if is_xai {
+            if xai_device_poll_error_message(err_code) is .Some(xai_msg) {
+                return .Denied { detail: xai_msg }
+            }
+        }
         let msg = if !err_desc.is_empty() { err_desc } else { "Device authorization was denied" }
         return .Denied { detail: msg }
     }
@@ -1208,7 +1238,8 @@ pub fn poll_device_token(
         .None => if grant.expires_in_secs > 0u64 { grant.expires_in_secs * 1000u64 } else { 900_000u64 }
     }
     let timer = std.time.Timer.start()
-    if wait_before_first_poll && interval_ms > 0u64 {
+    // xAI's device grant waits one full interval before the first token poll (upstream `waitBeforeFirstPoll`).
+    if (wait_before_first_poll || provider == "xai") && interval_ms > 0u64 {
         if AbortSignal.is_aborted() { fail .Cancelled }
         std.time.sleep(std.time.millis(interval_ms.to_i64()))
     }
@@ -1349,10 +1380,12 @@ pub fn exchange_github_copilot_token(
 }
 
 /// Refreshes an expired `AuthCredential` (`type: "oauth"`) using its `refresh_token`.
-/// Pass `token_url_override` in tests to target a local mock HTTP server.
+/// Pass `token_url_override` in tests to target a local mock HTTP server; `models_url_override`
+/// redirects the GitHub Copilot account catalog fetch to a loopback server.
 pub fn refresh_oauth_credential(
     cred: AuthCredential,
-    token_url_override: Option<str> = .None
+    token_url_override: Option<str> = .None,
+    models_url_override: Option<str> = .None
 ) -> AuthCredential
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
     fails { AiError }
@@ -1381,7 +1414,15 @@ pub fn refresh_oauth_credential(
                 _ => "https://api.github.com/copilot_internal/v2/token"
             }
         }
-        return exchange_github_copilot_token(refresh_tok, url, cred.enterprise_url)?
+        let refreshed = exchange_github_copilot_token(refresh_tok, url, cred.enterprise_url)?
+        let base_url = derive_github_copilot_base_url(refreshed.key, cred.enterprise_url)
+        let catalog = fetch_github_copilot_catalog(
+            refreshed.key,
+            base_url,
+            models_url_override
+        )?
+        refreshed.available_model_ids = .Some(catalog.available_model_ids)
+        return refreshed
     }
 
     let info_opt = find_oauth_provider(cred.provider)
@@ -1418,6 +1459,12 @@ pub fn refresh_oauth_credential(
         "application/x-www-form-urlencoded",
         encode_form_body(form)
     )?
+    if cred.provider == "xai" {
+        match xai_parse_token_response(status, resp_body, now_epoch_ms(), .Some(refresh_tok.clone())) {
+            .Ok(refreshed) => return refreshed,
+            .Err(msg) => fail .Protocol { detail: msg },
+        }
+    }
     if status < 200u16 || status >= 300u16 {
         fail .HttpStatus { status, body: resp_body }
     }
@@ -1464,6 +1511,9 @@ pub fn filter_copilot_catalog(
     let policy_enabled: Vec<str> = []
     let classifiers: Vec<str> = []
     for entry in catalog {
+        // Upstream `parseGitHubCopilotModelCatalog` drops tool-incapable models
+        // before classifier, picker, and policy classification.
+        if !entry.supports_tool_calls { continue }
         let disabled = entry.policy_state == "disabled"
         if entry.capability_type == "decisions" {
             if !disabled {
@@ -1476,7 +1526,7 @@ pub fn filter_copilot_catalog(
             if known_model_ids.is_empty() || oa_vec_contains(known_model_ids, entry.id) {
                 picker.push(entry.id.clone())
             }
-        } else if entry.policy_state == "enabled" && entry.supports_tool_calls {
+        } else if entry.policy_state == "enabled" {
             if known_model_ids.is_empty() || oa_vec_contains(known_model_ids, entry.id) {
                 policy_enabled.push(entry.id.clone())
             }
@@ -1613,6 +1663,46 @@ pub fn refresh_copilot_catalog_once(
         }
     }
     filter_copilot_catalog(parsed, known_model_ids, is_individual)
+}
+
+priv fn copilot_known_model_ids() -> Vec<str> {
+    let out: Vec<str> = []
+    for p in builtin_models_catalog().providers {
+        if oauth_ascii_lower(p.name) == "github-copilot" {
+            for m in p.models { out.push(m.id.clone()) }
+        }
+    }
+    out
+}
+
+/// Fetches the authenticated GitHub Copilot account model catalog and applies live plan filtering.
+priv fn fetch_github_copilot_catalog(
+    copilot_token: str,
+    base_url: str,
+    models_url_override: Option<str> = .None
+) -> CopilotFilteredCatalog
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { AiError }
+{
+    let models_url = match models_url_override {
+        .Some(u) if !u.is_empty() => u
+        _ => "$base_url/models"
+    }
+    let hdrs: Vec<(str, str)> = [
+        ("Authorization", "Bearer ${copilot_token}"),
+        ("User-Agent", "GitHubCopilotChat/0.35.0"),
+        ("Editor-Version", "vscode/1.107.0"),
+        ("Editor-Plugin-Version", "copilot-chat/0.35.0"),
+        ("Copilot-Integration-Id", "vscode-chat"),
+        ("X-GitHub-Api-Version", "2026-06-01"),
+    ]
+    let (status, body, _, _) = oauth_http_get(models_url, hdrs)?
+    refresh_copilot_catalog_once(
+        status,
+        body,
+        copilot_known_model_ids(),
+        base_url == "https://api.individual.githubcopilot.com"
+    )?
 }
 
 // ============================================================================
