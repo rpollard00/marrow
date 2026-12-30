@@ -132,6 +132,16 @@ pub enum QueueItemKind {
     Delete
     Export
     HostDataDelete
+    OutboxSwitch
+}
+
+@derive(Copy, Eq, Show)
+pub enum LoadStatus {
+    Waiting
+    Suspended
+    Completed
+    Rejected
+    Dropped
 }
 
 @derive(Copy, Eq, Show)
@@ -149,6 +159,7 @@ pub struct QueuedPageRequest {
     pub request_id: u64
     pub read_key: str
     pub load_id: u64
+    pub window_gen: u64
     pub state: PageRequestState
     pub error: Option<str>
     pub from_failure_callback: bool
@@ -156,61 +167,109 @@ pub struct QueuedPageRequest {
 
 /// Models the commit queue for paged list `more()` requests:
 /// - Consecutive `more()` calls with nothing queued between them share ONE load.
-/// - Any intervening commit / delete / export forces a NEW load.
-/// - A `more()` called from a watch's failure callback gets its own load.
+/// - Any intervening commit / delete / export / outbox switch forces a NEW load.
+/// - A `more()` called from a watch's failure callback gets its own load (D89).
 /// - Failed run suspends queued loads until a commit heals the list; a rolled-back
 ///   group suspends NO load and rejects NO call.
-/// - Replacing window A with B drops A's pending requests (even if switched back A -> B -> A).
+/// - Only a **resumed** load that is still queued last can be joined by a follow-up request.
+/// - Replacing window A with B drops A's pending requests (even if switched back A -> B -> A),
+///   unless retained for refused arguments.
+/// - Late failures from a replaced window or retired provider never mark the store unusable.
 pub struct ListCommitQueue {
     pub active_read_key: str
+    pub active_window_gen: u64
+    pub store_usable: bool
     pub queue: Vec<(QueueItemKind, u64)>
+    pub load_statuses: Vec<(u64, LoadStatus)>
     pub requests: Vec<QueuedPageRequest>
     pub next_load_id: u64
     pub next_req_id: u64
     pub last_load_id: Option<u64>
     pub suspended_load_id: Option<u64>
+    pub resumed_load_id: Option<u64>
+    pub suspended_is_last: bool
     pub export_holding: bool
     pub total_loads_created: u64
     pub waiting_load_read_key: Option<str>
+    pub dropped_late_failures: u64
+    pub retained_refused_requests: Vec<(str, u64)>
+    pub group_depth: u64
 }
 
 pub fn ListCommitQueue.new(initial_read_key: str) -> ListCommitQueue {
     ListCommitQueue {
         active_read_key: initial_read_key.clone(),
+        active_window_gen: 1u64,
+        store_usable: true,
         queue: [],
+        load_statuses: [],
         requests: [],
         next_load_id: 1u64,
         next_req_id: 1u64,
         last_load_id: .None,
         suspended_load_id: .None,
+        resumed_load_id: .None,
+        suspended_is_last: false,
         export_holding: false,
         total_loads_created: 0u64,
         waiting_load_read_key: .None,
+        dropped_late_failures: 0u64,
+        retained_refused_requests: [],
+        group_depth: 0u64,
     }
 }
 
+priv fn ListCommitQueue.set_load_status(mut q: ListCommitQueue, load_id: u64, status: LoadStatus) -> () {
+    for i in 0..q.load_statuses.len() {
+        if q.load_statuses[i].0 == load_id {
+            q.load_statuses[i].1 = status
+            return
+        }
+    }
+    q.load_statuses.push((load_id, status))
+}
+
+pub fn ListCommitQueue.load_status(q: ListCommitQueue, load_id: u64) -> Option<LoadStatus> {
+    for i in 0..q.load_statuses.len() {
+        if q.load_statuses[i].0 == load_id { return .Some(q.load_statuses[i].1) }
+    }
+    .None
+}
+
 /// Enqueues a `more()` call. Returns `(request_id, load_id, shared_existing_load)`.
+/// D89: a request asked while a load is **suspended** (list still failed) gets a load of its own;
+/// once `heal()` resumes a suspended load that is still queued last, new requests join it.
 pub fn ListCommitQueue.enqueue_more(
     mut q: ListCommitQueue,
     from_failure_callback: bool
 ) -> (u64, u64, bool) {
-    let can_share = !from_failure_callback
+    let can_share_waiting = !from_failure_callback
         && !q.queue.is_empty()
         && q.queue[q.queue.len() - 1u64].0 == .Load
         && q.last_load_id.is_some()
         && q.waiting_load_read_key == .Some(q.active_read_key.clone())
 
-    let load_id: u64 = if can_share {
+    let can_share_resumed = !from_failure_callback
+        && !can_share_waiting
+        && q.resumed_load_id.is_some()
+        && !q.queue.is_empty()
+        && q.queue[q.queue.len() - 1u64].0 == .Load
+        && q.queue[q.queue.len() - 1u64].1 == (q.resumed_load_id ?? 0u64)
+
+    let shared = can_share_waiting || can_share_resumed
+    let load_id: u64 = if can_share_waiting {
         q.last_load_id ?? 0u64
-    } else if !from_failure_callback && q.suspended_load_id is .Some(slid) {
-        // Request on a healed list joins the resumed load queued last.
-        slid
+    } else if can_share_resumed {
+        q.resumed_load_id ?? 0u64
     } else {
         let lid = q.next_load_id
         q.next_load_id += 1u64
         q.total_loads_created += 1u64
         q.queue.push((.Load, lid))
+        q.load_statuses.push((lid, .Waiting))
         q.last_load_id = .Some(lid)
+        q.resumed_load_id = .None
+        q.suspended_is_last = false
         q.waiting_load_read_key = .Some(q.active_read_key.clone())
         lid
     }
@@ -221,17 +280,20 @@ pub fn ListCommitQueue.enqueue_more(
         request_id: rid,
         read_key: q.active_read_key.clone(),
         load_id,
+        window_gen: q.active_window_gen,
         state: .Waiting,
         error: .None,
         from_failure_callback,
     })
-    (rid, load_id, can_share)
+    (rid, load_id, shared)
 }
 
 pub fn ListCommitQueue.enqueue_commit(mut q: ListCommitQueue, kind: QueueItemKind) -> () {
     if kind == .Export { q.export_holding = true }
     q.queue.push((kind, 0u64))
     q.last_load_id = .None
+    q.resumed_load_id = .None
+    q.suspended_is_last = false
 }
 
 pub fn ListCommitQueue.release_export(mut q: ListCommitQueue) -> () {
@@ -248,9 +310,16 @@ pub fn ListCommitQueue.switch_read_key(
     if q.active_read_key == next_read_key { return 0u64 }
     let old = q.active_read_key.clone()
     q.active_read_key = next_read_key.clone()
+    q.active_window_gen += 1u64
     q.last_load_id = .None
+    q.resumed_load_id = .None
     q.waiting_load_read_key = .None
     if keep_for_refused_args {
+        for i in 0..q.requests.len() {
+            if q.requests[i].read_key == old && (q.requests[i].state == .Waiting || q.requests[i].state == .Suspended) {
+                q.retained_refused_requests.push((old.clone(), q.requests[i].request_id))
+            }
+        }
         return 0u64
     }
     let dropped: u64 = 0u64
@@ -263,18 +332,44 @@ pub fn ListCommitQueue.switch_read_key(
     dropped
 }
 
+/// Restores retained requests belonging to `read_key` when arguments return to it.
+pub fn ListCommitQueue.restore_retained_for(mut q: ListCommitQueue, read_key: str) -> u64 {
+    let restored: u64 = 0u64
+    let still_retained: Vec<(str, u64)> = []
+    for i in 0..q.retained_refused_requests.len() {
+        if q.retained_refused_requests[i].0 == read_key {
+            let rid = q.retained_refused_requests[i].1
+            for j in 0..q.requests.len() {
+                if q.requests[j].request_id == rid {
+                    q.requests[j].state = .Waiting
+                    q.requests[j].error = .None
+                    q.requests[j].window_gen = q.active_window_gen
+                    restored += 1u64
+                }
+            }
+        } else {
+            still_retained.push((q.retained_refused_requests[i].0.clone(), q.retained_refused_requests[i].1))
+        }
+    }
+    q.retained_refused_requests = move still_retained
+    restored
+}
+
 /// Transfers all waiting requests to the successor's read key across a provider restart.
 pub fn ListCommitQueue.transfer_on_restart(mut q: ListCommitQueue, new_read_key: str) -> () {
     q.active_read_key = new_read_key.clone()
+    q.active_window_gen += 1u64
     for i in 0..q.requests.len() {
         if q.requests[i].state == .Waiting || q.requests[i].state == .Suspended {
             q.requests[i].read_key = new_read_key.clone()
+            q.requests[i].window_gen = q.active_window_gen
         }
     }
     q.waiting_load_read_key = .Some(new_read_key.clone())
 }
 
 /// Fails a load (suspending its requests unless the commit group rolled back).
+/// Clears `last_load_id` and `resumed_load_id` so subsequent calls during failure get their own load (D89).
 pub fn ListCommitQueue.fail_load(
     mut q: ListCommitQueue,
     load_id: u64,
@@ -282,7 +377,15 @@ pub fn ListCommitQueue.fail_load(
     rolled_back: bool
 ) -> () {
     if rolled_back { return }
+    let is_last = !q.queue.is_empty()
+        && q.queue[q.queue.len() - 1u64].0 == .Load
+        && q.queue[q.queue.len() - 1u64].1 == load_id
     q.suspended_load_id = .Some(load_id)
+    q.suspended_is_last = is_last
+    q.last_load_id = .None
+    q.resumed_load_id = .None
+    q.waiting_load_read_key = .None
+    q.set_load_status(load_id, .Suspended)
     for i in 0..q.requests.len() {
         if q.requests[i].load_id == load_id && q.requests[i].state == .Waiting {
             q.requests[i].state = .Suspended
@@ -291,9 +394,50 @@ pub fn ListCommitQueue.fail_load(
     }
 }
 
+/// Marks a load's calls rejected (e.g. failed load or unmapped row); D86: the queued load takes nothing.
+pub fn ListCommitQueue.reject_load(mut q: ListCommitQueue, load_id: u64, error: str) -> u64 {
+    let rejected: u64 = 0u64
+    q.set_load_status(load_id, .Rejected)
+    if q.last_load_id == .Some(load_id) {
+        q.last_load_id = .None
+        q.waiting_load_read_key = .None
+    }
+    if q.resumed_load_id == .Some(load_id) {
+        q.resumed_load_id = .None
+    }
+    for i in 0..q.requests.len() {
+        if q.requests[i].load_id == load_id && (q.requests[i].state == .Waiting || q.requests[i].state == .Suspended) {
+            q.requests[i].state = .Rejected
+            q.requests[i].error = .Some(error.clone())
+            rejected += 1u64
+        }
+    }
+    rejected
+}
+
+/// Handles a late failure from a load belonging to `window_gen`.
+/// If `window_gen != q.active_window_gen`, the failure is ignored and `store_usable` remains `true`.
+pub fn ListCommitQueue.fail_load_for_window(
+    mut q: ListCommitQueue,
+    load_id: u64,
+    window_gen: u64,
+    error: str
+) -> bool {
+    if window_gen != q.active_window_gen {
+        q.dropped_late_failures += 1u64
+        q.set_load_status(load_id, .Dropped)
+        return false
+    }
+    q.fail_load(load_id, error, false)
+    true
+}
+
 /// Heals the list after a failed load, resuming any suspended requests.
+/// If the suspended load is still queued last, records `resumed_load_id` so subsequent
+/// requests on the healed list join it (one load, one frame).
 pub fn ListCommitQueue.heal(mut q: ListCommitQueue) -> u64 {
     let resumed: u64 = 0u64
+    let slid = q.suspended_load_id
     for i in 0..q.requests.len() {
         if q.requests[i].state == .Suspended && q.requests[i].read_key == q.active_read_key {
             q.requests[i].state = .Waiting
@@ -301,7 +445,20 @@ pub fn ListCommitQueue.heal(mut q: ListCommitQueue) -> u64 {
             resumed += 1u64
         }
     }
+    if slid is .Some(id) {
+        q.set_load_status(id, .Waiting)
+        if q.suspended_is_last
+            && !q.queue.is_empty()
+            && q.queue[q.queue.len() - 1u64].0 == .Load
+            && q.queue[q.queue.len() - 1u64].1 == id
+        {
+            q.resumed_load_id = .Some(id)
+            q.last_load_id = .Some(id)
+            q.waiting_load_read_key = .Some(q.active_read_key.clone())
+        }
+    }
     q.suspended_load_id = .None
+    q.suspended_is_last = false
     resumed
 }
 
@@ -316,11 +473,21 @@ pub fn ListCommitQueue.pause_and_cancel_waiting(mut q: ListCommitQueue) -> u64 {
     }
     q.last_load_id = .None
     q.suspended_load_id = .None
+    q.resumed_load_id = .None
+    q.suspended_is_last = false
     q.waiting_load_read_key = .None
     cancelled
 }
 
+/// Runs a queued load when its turn arrives.
+/// Rejected, dropped, or suspended loads take zero requests (D86).
 pub fn ListCommitQueue.complete_load(mut q: ListCommitQueue, load_id: u64) -> u64 {
+    match q.load_status(load_id) {
+        .Some(.Rejected) => return 0u64
+        .Some(.Dropped) => return 0u64
+        .Some(.Suspended) => return 0u64
+        _ => {}
+    }
     let completed: u64 = 0u64
     for i in 0..q.requests.len() {
         if q.requests[i].load_id == load_id && q.requests[i].state == .Waiting {
@@ -328,7 +495,17 @@ pub fn ListCommitQueue.complete_load(mut q: ListCommitQueue, load_id: u64) -> u6
             completed += 1u64
         }
     }
+    q.set_load_status(load_id, .Completed)
     completed
+}
+
+/// Completes a load only if it still belongs to `active_window_gen`.
+pub fn ListCommitQueue.complete_load_for_window(mut q: ListCommitQueue, load_id: u64, window_gen: u64) -> u64 {
+    if window_gen != q.active_window_gen {
+        q.set_load_status(load_id, .Dropped)
+        return 0u64
+    }
+    q.complete_load(load_id)
 }
 
 /// Returns whether a queued load covers all waiting requests for `read_key` in O(1)
@@ -345,53 +522,126 @@ pub fn ListCommitQueue.request_state(q: ListCommitQueue, request_id: u64) -> Opt
 }
 
 // ============================================================================
-// 5. Named-Query Host List Controller (`host/list.test.ts`)
+// 5. Structural Query Identity & Named-Query Host List Controller (`host/list.test.ts`)
 // ============================================================================
+
+/// Structural query identity: `(owner, member, query_name)` compared field-by-field
+/// so joined text collisions (`"rows"` + `"of.Group"` vs `"rows.of"` + `"Group"`),
+/// shared declarations split across members, and reordered provider member declarations
+/// never alias each other.
+@derive(Eq, Show)
+pub struct ListQueryKey {
+    pub owner: str
+    pub member: str
+    pub query_name: str
+}
+
+pub fn ListQueryKey.new(owner: str, member: str, query_name: str) -> ListQueryKey {
+    ListQueryKey {
+        owner: owner.clone(),
+        member: member.clone(),
+        query_name: query_name.clone(),
+    }
+}
+
+pub fn ListQueryKey.clone_key(k: ListQueryKey) -> ListQueryKey {
+    ListQueryKey {
+        owner: k.owner.clone(),
+        member: k.member.clone(),
+        query_name: k.query_name.clone(),
+    }
+}
+
+pub fn ListQueryKey.to_display(k: ListQueryKey) -> str {
+    "${k.owner}:${k.member}/${k.query_name}"
+}
 
 pub struct NamedQueryList {
     pub query_id: str
+    pub query_key: ListQueryKey
     pub args_key: str
     pub list: ProjectedList
     pub in_store_index: bool
     pub followers: u64
+    pub waiting_watches: u64
     pub paired_statements: u64
     pub select_limits: Vec<i64>
     pub refused_args_error: Option<str>
     pub retired_query_reads: u64
+    pub retired_query_cleared: bool
     pub provider_reloading: bool
     pub store_index_rows_dropped: bool
+    pub pending_group_end: Option<SortCursor>
+    pub tentative_rows: Vec<ListRow>
+    pub tentative_index_keys: Vec<str>
+    pub last_diff_kind: RowDiffKind
+    pub last_commit_frames: u64
+    pub queued_requests_waiting_rebind: u64
+    pub host_data_rows_deleted: u64
 }
 
 pub fn NamedQueryList.new_paged(query_id: str, args_key: str, page_size: u64, move order: SortOrder) -> NamedQueryList {
     NamedQueryList {
         query_id: query_id.clone(),
+        query_key: ListQueryKey.new(query_id, "", ""),
         args_key: args_key.clone(),
         list: ProjectedList.new_paged(page_size, order),
         in_store_index: false,
         followers: 0u64,
+        waiting_watches: 0u64,
         paired_statements: 0u64,
         select_limits: [],
         refused_args_error: .None,
         retired_query_reads: 0u64,
+        retired_query_cleared: true,
         provider_reloading: false,
         store_index_rows_dropped: false,
+        pending_group_end: .None,
+        tentative_rows: [],
+        tentative_index_keys: [],
+        last_diff_kind: .Unchanged,
+        last_commit_frames: 0u64,
+        queued_requests_waiting_rebind: 0u64,
+        host_data_rows_deleted: 0u64,
     }
 }
 
 pub fn NamedQueryList.new_whole(query_id: str, args_key: str, move order: SortOrder) -> NamedQueryList {
     NamedQueryList {
         query_id: query_id.clone(),
+        query_key: ListQueryKey.new(query_id, "", ""),
         args_key: args_key.clone(),
         list: ProjectedList.new_whole(order),
         in_store_index: false,
         followers: 0u64,
+        waiting_watches: 0u64,
         paired_statements: 0u64,
         select_limits: [],
         refused_args_error: .None,
         retired_query_reads: 0u64,
+        retired_query_cleared: true,
         provider_reloading: false,
         store_index_rows_dropped: false,
+        pending_group_end: .None,
+        tentative_rows: [],
+        tentative_index_keys: [],
+        last_diff_kind: .Unchanged,
+        last_commit_frames: 0u64,
+        queued_requests_waiting_rebind: 0u64,
+        host_data_rows_deleted: 0u64,
     }
+}
+
+pub fn NamedQueryList.new_paged_keyed(
+    key: ListQueryKey,
+    args_key: str,
+    page_size: u64,
+    move order: SortOrder
+) -> NamedQueryList {
+    let qid = key.to_display()
+    let nl = NamedQueryList.new_paged(qid, args_key, page_size, order)
+    nl.query_key = ListQueryKey.clone_key(key)
+    nl
 }
 
 /// First follower opens the window and registers it in the store's index (D3).
@@ -543,7 +793,253 @@ pub fn NamedQueryList.more(mut nl: NamedQueryList, source_rows: [ListRow]) -> Op
 pub fn NamedQueryList.end_object(mut nl: NamedQueryList) -> () {
     nl.in_store_index = false
     nl.followers = 0u64
+    nl.waiting_watches = 0u64
     nl.list.pause()
     nl.list.rows.clear()
+    nl.tentative_rows.clear()
+    nl.tentative_index_keys.clear()
     nl.store_index_rows_dropped = true
+    nl.retired_query_cleared = true
+}
+
+/// Applies a followed commit across one or more pages, publishing a SINGLE frame
+/// diffed from the value before the commit and recording its `RowDiffKind`.
+pub fn NamedQueryList.apply_followed_commit(
+    mut nl: NamedQueryList,
+    source_rows: [ListRow]
+) -> Vec<DeltaOp> {
+    if !nl.in_store_index { return [] }
+    let before: Vec<ListRow> = Vec.with_capacity(nl.list.rows.len())
+    for i in 0..nl.list.rows.len() { before.push(ListRow.clone_row(nl.list.rows[i])) }
+    let ops = nl.list.apply_source_rows(source_rows)
+    nl.last_diff_kind = classify_followed_commit_diff(before.view_of(), nl.list.rows.view_of())
+    if !ops.is_empty() {
+        nl.last_commit_frames += 1u64
+    }
+    ops
+}
+
+/// Restarts the list with a structural `ListQueryKey` (owner, member, query_name).
+/// Keeps `end_cursor` ONLY when the structural key matches and both old & new are paged.
+pub fn NamedQueryList.restart_with_key(
+    mut nl: NamedQueryList,
+    new_key: ListQueryKey,
+    new_whole: bool,
+    new_page_size: u64,
+    source_rows: [ListRow]
+) -> () {
+    let same_key = nl.query_key == new_key
+    let was_whole = nl.list.whole
+    nl.query_key = ListQueryKey.clone_key(new_key)
+    nl.query_id = new_key.to_display()
+    nl.list.whole = new_whole
+    if !new_whole && new_page_size > 0u64 {
+        nl.list.page_size = new_page_size
+    }
+    if new_whole || was_whole || !same_key {
+        nl.list.end_cursor = .None
+        nl.list.open(source_rows, .None, 0u64)
+    } else {
+        let kept: Option<SortCursor> = match nl.list.end_cursor {
+            .Some(c) => .Some(SortCursor.clone_cursor(c))
+            .None => .None
+        }
+        nl.list.open(source_rows, kept, 0u64)
+    }
+}
+
+/// Restarts as a whole list where the first read fails: forgets any kept end
+/// immediately so a subsequent restart back to paged opens a first page (ERNDL-1411).
+pub fn NamedQueryList.restart_whole_failing(mut nl: NamedQueryList, error: str) -> () {
+    nl.list.whole = true
+    nl.list.end_cursor = .None
+    nl.list.rows.clear()
+    nl.list.fail(error)
+}
+
+priv fn nl_has_unmapped(rows: [ListRow], unmapped_ids: [str]) -> bool {
+    for i in 0..rows.len() {
+        for j in 0..unmapped_ids.len() {
+            if rows[i].id == unmapped_ids[j] { return true }
+        }
+    }
+    false
+}
+
+/// Opens or refreshes rows checking for unmapped rows (mapping failures).
+/// Clears any retired provider query reference even on failure.
+pub fn NamedQueryList.apply_rows_checked(
+    mut nl: NamedQueryList,
+    source_rows: [ListRow],
+    unmapped_ids: [str]
+) -> Vec<DeltaOp> fails { ChordError } {
+    nl.retired_query_cleared = true
+    if nl_has_unmapped(source_rows, unmapped_ids) {
+        nl.list.fail("a row the mapping cannot read")
+        fail .InvalidOp { msg: "a row the mapping cannot read" }
+    }
+    nl.list.failed = .None
+    nl.apply_followed_commit(source_rows)
+}
+
+/// Loads the next page while checking for unmapped rows.
+/// On failure, preserves `end_cursor` so healing/reload reads through the same end once.
+pub fn NamedQueryList.load_more_checked(
+    mut nl: NamedQueryList,
+    source_rows: [ListRow],
+    unmapped_ids: [str]
+) -> Vec<DeltaOp> fails { ChordError } {
+    nl.retired_query_cleared = true
+    if nl.list.whole || (!nl.list.more_after && nl.list.failed.is_none()) {
+        return []
+    }
+    // Check candidate next page rows for mapping failures before committing them.
+    let sorted = sort_list_rows(source_rows, nl.list.order)
+    let start_idx: u64 = if nl.list.end_cursor is .Some(end_c) {
+        let p: u64 = 0u64
+        while p < sorted.len() && compare_cursors(sorted[p].cursor(), end_c, nl.list.order) != .Greater {
+            p += 1u64
+        }
+        p
+    } else {
+        nl.list.rows.len()
+    }
+    let check_end = start_idx + nl.list.page_size
+    if check_end > sorted.len() { check_end = sorted.len() }
+    let window: Vec<ListRow> = []
+    for i in 0..check_end { window.push(ListRow.clone_row(sorted[i])) }
+    if nl_has_unmapped(window.view_of(), unmapped_ids) {
+        if check_end < sorted.len() && check_end > 0u64 {
+            nl.list.end_cursor = .Some(sorted[check_end - 1u64].cursor())
+        }
+        nl.list.fail("a row the mapping cannot read")
+        fail .InvalidOp { msg: "a row the mapping cannot read" }
+    }
+    nl.list.failed = .None
+    let (ops, _) = nl.list.load_more(source_rows, 1u64)?
+    ops
+}
+
+/// Applies an `exists`-gated write: filters `source_rows` to rows whose id is in `gate_ids`.
+pub fn NamedQueryList.apply_gated_commit(
+    mut nl: NamedQueryList,
+    source_rows: [ListRow],
+    gate_ids: [str]
+) -> Vec<DeltaOp> {
+    let gated = filter_gated_rows(source_rows, gate_ids)
+    nl.apply_followed_commit(gated.view_of())
+}
+
+/// Commit group step that advances a pending `more()` page; preserves `pending_group_end`
+/// even if a later step in the same commit group fails.
+pub fn NamedQueryList.group_step_more(mut nl: NamedQueryList, source_rows: [ListRow]) -> () fails { ChordError } {
+    let _ = nl.list.load_more(source_rows, 1u64)?
+    nl.pending_group_end = match nl.list.end_cursor {
+        .Some(c) => .Some(SortCursor.clone_cursor(c))
+        .None => .None
+    }
+}
+
+/// Commit group step failure: keeps `pending_group_end` intact for subsequent steps in the group.
+pub fn NamedQueryList.group_step_fail(mut nl: NamedQueryList, error: str) -> () {
+    nl.list.fail(error)
+}
+
+/// Heals the list after a failed run using `pending_group_end` (if any) or current `end_cursor`.
+pub fn NamedQueryList.heal_run(mut nl: NamedQueryList, source_rows: [ListRow]) -> () {
+    if nl.list.whole {
+        nl.list.open(source_rows, .None, 0u64)
+        return
+    }
+    let kept: Option<SortCursor> = match nl.pending_group_end {
+        .Some(c) => .Some(SortCursor.clone_cursor(c))
+        .None => match nl.list.end_cursor {
+            .Some(c) => .Some(SortCursor.clone_cursor(c))
+            .None => .None
+        }
+    }
+    let was_all_shown = !nl.list.more_after && nl.list.end_cursor.is_none() && nl.pending_group_end.is_none()
+    if was_all_shown {
+        nl.list.rows.clear()
+        let sorted = sort_list_rows(source_rows, nl.list.order)
+        for i in 0..sorted.len() { nl.list.rows.push(ListRow.clone_row(sorted[i])) }
+        nl.list.more_after = false
+        nl.list.end_cursor = .None
+        nl.list.failed = .None
+        return
+    }
+    nl.list.open(source_rows, kept, 0u64)
+    nl.pending_group_end = .None
+}
+
+/// Records tentative rows/keys during a step that may be rolled back (e.g. refused commit/import).
+pub fn NamedQueryList.stage_tentative(mut nl: NamedQueryList, rows: [ListRow]) -> () {
+    nl.tentative_rows.clear()
+    nl.tentative_index_keys.clear()
+    for i in 0..rows.len() {
+        nl.tentative_rows.push(ListRow.clone_row(rows[i]))
+        nl.tentative_index_keys.push(rows[i].id.clone())
+    }
+}
+
+/// Discards tentative rows and index keys on a rolled-back commit or refused host-data import.
+pub fn NamedQueryList.rollback_tentative(mut nl: NamedQueryList) -> () {
+    nl.tentative_rows.clear()
+    nl.tentative_index_keys.clear()
+}
+
+/// Executes a host-data delete against `target_args_key`.
+/// Applies even if the list switched to `target_args_key` while the delete waited behind an export.
+pub fn NamedQueryList.host_data_delete(
+    mut nl: NamedQueryList,
+    target_args_key: str,
+    remaining_rows: [ListRow]
+) -> u64 {
+    if nl.args_key != target_args_key { return 0u64 }
+    let before_len = nl.list.rows.len()
+    let _ = nl.list.apply_source_rows(remaining_rows)
+    let after_len = nl.list.rows.len()
+    let removed = if before_len > after_len { before_len - after_len } else { 0u64 }
+    nl.host_data_rows_deleted += removed
+    removed
+}
+
+/// Tracks a watch waiting for the list's first value (ERNDL-1242 / ERNDL-1797):
+/// waiting watches remain pending through first-run failures until explicitly cancelled.
+pub fn NamedQueryList.add_waiting_watch(mut nl: NamedQueryList) -> () {
+    nl.waiting_watches += 1u64
+    if nl.followers == 0u64 {
+        nl.followers = 1u64
+        nl.in_store_index = true
+    }
+}
+
+pub fn NamedQueryList.cancel_waiting_watch(mut nl: NamedQueryList) -> () {
+    if nl.waiting_watches > 0u64 {
+        nl.waiting_watches -= 1u64
+    }
+    if nl.waiting_watches == 0u64 && nl.followers == 1u64 && nl.list.failed.is_some() {
+        nl.unfollow()
+    }
+}
+
+/// Rebinds a displayed window anew while another target waits: keeps queued page requests
+/// out of the commit run of the new registration.
+pub fn NamedQueryList.rebind_displayed_keeping_queued_out(
+    mut nl: NamedQueryList,
+    queued_count: u64,
+    source_rows: [ListRow]
+) -> () {
+    nl.queued_requests_waiting_rebind = queued_count
+    let _ = nl.list.apply_source_rows(source_rows)
+}
+
+/// Rebinds a pending window carrying any queued page request into its first run (D88).
+pub fn NamedQueryList.rebind_pending_carrying_request(
+    mut nl: NamedQueryList,
+    source_rows: [ListRow]
+) -> () fails { ChordError } {
+    let extra = nl.queued_requests_waiting_rebind
+    nl.queued_requests_waiting_rebind = 0u64
+    nl.list.open(source_rows, .None, extra)
 }

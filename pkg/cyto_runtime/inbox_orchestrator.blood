@@ -1,0 +1,700 @@
+/// Wave 4 Inbox & Usage Orchestration (`DurableHarness` methods backed by `SqliteStoreLayer`).
+///
+/// Covers `packages/durable/test/harness-inbox.test.ts`:
+/// - Positional Chord delta ops (`["p", ["items"], idx, 0, [item]]`, remove `["p", ["items"], idx, 1, []]`)
+/// - Complete base checkpoint strictly when inbox is empty; usage base on every change
+/// - Deferred queue-mode reads at commit-execution time
+/// - Queued reset & tool handoff ordering (last handoff in call order, follow-ups held across handoff)
+/// - Stale head-write rejection (idle immediately, queued behind waiting items, behind earlier reset)
+/// - `onYield` continuation preservation across plain writes vs drop on follow-up/reset
+/// - `SteeringMode.All` vs `OnePerRun`, idle steer behind waiting items
+/// - Abort of run task leaving inbox intact
+/// - Usage exactness across failed attempts, `afterTool` replacement, and reopen partial conversion.
+namespace marrow.cyto_runtime
+
+priv const INBOX_DOC_KIND: str = "pi.inbox"
+priv const PARTIAL_CONVERTED_DOC_KIND: str = "durable.partial_converted"
+
+pub enum SteeringMode {
+    OnePerRun
+    All
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InboxQueueItem {
+    pub id: u64
+    pub mode: str
+    pub content: str
+    pub target_head_id: Option<u64>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InboxDocState {
+    pub items: Vec<InboxQueueItem>
+}
+
+pub fn InboxDocState.empty() -> InboxDocState {
+    InboxDocState { items: [] }
+}
+
+/// Upstream `InboxDoc.definition.checkpointWhen`: stores a complete base EXACTLY when empty.
+pub fn inbox_should_checkpoint(state: InboxDocState) -> bool {
+    state.items.is_empty()
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InboxDeltaOp {
+    pub op: str
+    pub path: str
+    pub index: u64
+    pub delete_count: u64
+    pub inserted: Vec<InboxQueueItem>
+}
+
+pub struct InboxWriteEvent {
+    pub is_base: bool
+    pub empty: bool
+    pub ops: Vec<InboxDeltaOp>
+}
+
+priv fn find_inbox_doc(
+    snap: marrow.cyto_core.SnapshotView,
+    conv_id: marrow.cyto_core.ConversationId
+) -> Option<(marrow.cyto_core.DocumentRecord, InboxDocState)> {
+    let found: Option<(marrow.cyto_core.DocumentRecord, InboxDocState)> = .None
+    snap.documents.for_each { _, doc =>
+        if doc.retired_at is .None
+            && doc.kind == INBOX_DOC_KIND
+            && (doc.scope == marrow.cyto_core.DocumentScope.Conversation { conversation_id: conv_id })
+        {
+            if (try std.json.decode<InboxDocState>(doc.value_json)) is .Ok(st) {
+                found = .Some((doc.clone(), st))
+            }
+        }
+    }
+    found
+}
+
+/// Reads the current durable `InboxDocState` for `conv_id`.
+pub fn DurableHarness.get_inbox_state(
+    harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId
+) -> InboxDocState
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let _ = harness.session.closed
+    let snap = session_snapshot()?
+    match find_inbox_doc(snap, conv_id) {
+        .Some((_, st)) => st
+        .None => InboxDocState.empty()
+    }
+}
+
+/// Pushes an item onto the durable `pi.inbox` document and returns the exact positional
+/// Chord delta op emitted (`["p", ["items"], idx, 0, [item]]`).
+pub fn DurableHarness.push_inbox_item_delta(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    item: InboxQueueItem,
+    now_ms: i64
+) -> InboxWriteEvent
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let (doc_id, ver, created_at, st) = match find_inbox_doc(snap, conv_id) {
+        .Some((d, s)) => (d.id, d.version + 1u32, d.created_at, s)
+        .None => (marrow.cyto_core.DocumentId.new(session_alloc_id("document")?), 1u32, snap.seq.next(), InboxDocState.empty())
+    }
+    let idx = st.items.len()
+    st.items.push(item.clone())
+    let is_base = inbox_should_checkpoint(st)
+    let json = std.json.encode(st)
+    let doc_rec = marrow.cyto_core.DocumentRecord {
+        id: doc_id
+        kind: INBOX_DOC_KIND
+        family: false
+        key: ""
+        scope: .Conversation { conversation_id: conv_id }
+        version: ver
+        created_at
+        retired_at: .None
+        value_json: json.clone()
+    }
+    let op = InboxDeltaOp {
+        op: "p"
+        path: "items"
+        index: idx
+        delete_count: 0u64
+        inserted: [item.clone()]
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_document(doc_rec.clone(), !is_base, json.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    InboxWriteEvent { is_base, empty: st.items.is_empty(), ops: [op] }
+}
+
+/// Removes an item by ID from the durable `pi.inbox` document with ONE positional removal op.
+/// Stores a base snapshot EXACTLY when the inbox becomes empty.
+pub fn DurableHarness.remove_inbox_item_delta(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    item_id: u64,
+    now_ms: i64
+) -> Option<InboxWriteEvent>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let .Some((doc, st)) = find_inbox_doc(snap, conv_id) else {
+        return .None
+    }
+    let removed_idx: Option<u64> = .None
+    let next_items: Vec<InboxQueueItem> = []
+    for i in 0..st.items.len() {
+        if st.items[i].id == item_id && removed_idx is .None {
+            removed_idx = .Some(i)
+        } else {
+            next_items.push(st.items[i].clone())
+        }
+    }
+    let .Some(idx) = removed_idx else { return .None }
+    let next_st = InboxDocState { items: next_items }
+    let is_base = inbox_should_checkpoint(next_st)
+    let json = std.json.encode(next_st)
+    let doc_rec = marrow.cyto_core.DocumentRecord {
+        id: doc.id
+        kind: INBOX_DOC_KIND
+        family: false
+        key: ""
+        scope: .Conversation { conversation_id: conv_id }
+        version: doc.version + 1u32
+        created_at: doc.created_at
+        retired_at: .None
+        value_json: json.clone()
+    }
+    let op = InboxDeltaOp {
+        op: "p"
+        path: "items"
+        index: idx
+        delete_count: 1u64
+        inserted: []
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_document(doc_rec.clone(), !is_base, json.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    .Some(InboxWriteEvent { is_base, empty: next_st.items.is_empty(), ops: [op] })
+}
+
+/// Removes multiple items by ID in one commit (emitting one removal op per removed index,
+/// and switching to a base write strictly when the inbox becomes empty).
+pub fn DurableHarness.remove_inbox_items_batch(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    remove_ids: Vec<u64>,
+    now_ms: i64
+) -> InboxWriteEvent
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let .Some((doc, st)) = find_inbox_doc(snap, conv_id) else {
+        return InboxWriteEvent { is_base: true, empty: true, ops: [] }
+    }
+    let rm_set: Set<u64> = Set.new()
+    for rid in remove_ids {
+        rm_set.insert(rid)
+    }
+    let ops: Vec<InboxDeltaOp> = []
+    let next_items: Vec<InboxQueueItem> = []
+    for i in 0..st.items.len() {
+        if rm_set.contains(st.items[i].id) {
+            ops.push(InboxDeltaOp {
+                op: "p"
+                path: "items"
+                index: i
+                delete_count: 1u64
+                inserted: []
+            })
+        } else {
+            next_items.push(st.items[i].clone())
+        }
+    }
+    let next_st = InboxDocState { items: next_items }
+    let is_base = inbox_should_checkpoint(next_st)
+    let json = std.json.encode(next_st)
+    let doc_rec = marrow.cyto_core.DocumentRecord {
+        id: doc.id
+        kind: INBOX_DOC_KIND
+        family: false
+        key: ""
+        scope: .Conversation { conversation_id: conv_id }
+        version: doc.version + 1u32
+        created_at: doc.created_at
+        retired_at: .None
+        value_json: json.clone()
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_document(doc_rec.clone(), !is_base, json.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    InboxWriteEvent { is_base, empty: next_st.items.is_empty(), ops }
+}
+
+/// Returns the active range start entry ID (the latest `"reset"` entry ID, or 0 if none).
+pub fn DurableHarness.active_range_start_id(
+    harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId
+) -> u64
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let _ = harness.session.closed
+    let snap = session_snapshot()?
+    let entries = list_conv_entries_sorted(snap, conv_id)
+    let start = 0u64
+    for i in 0..entries.len() {
+        if entries[i].kind == "reset" {
+            start = entries[i].id.raw
+        }
+    }
+    start
+}
+
+/// Validates and places a head write targeting `target_entry_id`:
+/// - Stale if `target_entry_id` precedes the current active range start (latest reset entry)
+/// - Stale if a reset was placed earlier in the same boundary (`prior_reset_in_boundary`).
+pub fn DurableHarness.submit_head_write_checked(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    target_entry_id: marrow.cyto_core.RecordId,
+    summary_text: str,
+    prior_reset_in_boundary: bool,
+    now_ms: i64
+) -> Result<marrow.cyto_core.SubmissionRecord, marrow.cyto_core.SubmissionRecord>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let range_start = harness.active_range_start_id(conv_id)?
+    let is_stale = prior_reset_in_boundary || (range_start > 0u64 && target_entry_id.raw < range_start)
+    let snap = session_snapshot()?
+    let sub_id = marrow.cyto_core.SubmissionId.new(session_alloc_id("submission")?)
+    let head_opt = latest_head_entry_id(snap, conv_id)
+    if is_stale {
+        let p = InboxPayload {
+            kind: .Write
+            text: summary_text.clone()
+            target_entry_id: .Some(target_entry_id)
+            placed_entry_id: .None
+            unanswered_reason: .Some("stale")
+        }
+        let sub = marrow.cyto_core.SubmissionRecord {
+            id: sub_id
+            conversation_id: conv_id
+            request_id: .None
+            run_epoch: marrow.cyto_core.RunEpoch.zero()
+            status: .Unanswered
+            payload_json: std.json.encode(p)
+        }
+        let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.put_submission(sub.clone())
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        let _ = harness.session.coord.commit_one(plan, now_ms)?
+        return .Err(sub)
+    }
+    let eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+    let p = InboxPayload {
+        kind: .Write
+        text: summary_text.clone()
+        target_entry_id: .Some(target_entry_id)
+        placed_entry_id: .Some(eid)
+        unanswered_reason: .None
+    }
+    let sub = marrow.cyto_core.SubmissionRecord {
+        id: sub_id
+        conversation_id: conv_id
+        request_id: .None
+        run_epoch: marrow.cyto_core.RunEpoch.zero()
+        status: .Done
+        payload_json: std.json.encode(p)
+    }
+    let entry = marrow.cyto_core.EntryDraft {
+        id: eid
+        conversation_id: conv_id
+        parent_id: head_opt
+        is_head: true
+        kind: "summary"
+        payload_json: "{\"head\":${target_entry_id.raw},\"text\":${std.json.encode(summary_text)}}"
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.append_entry(entry.clone())
+        wtx.put_submission(sub.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    .Ok(sub)
+}
+
+/// Result of a tool-round handoff boundary commit.
+pub struct HandoffBoundaryResult {
+    pub reset_entry_id: Option<marrow.cyto_core.RecordId>
+    pub chosen_handoff: Option<str>
+    pub placed_writes: Vec<marrow.cyto_core.SubmissionId>
+    pub placed_steers: Vec<marrow.cyto_core.SubmissionId>
+    pub held_follow_ups: u64
+    pub ended_run: bool
+}
+
+/// Applies tool handoff control signals at `postTools` (`harness-inbox.test.ts`):
+/// - Writes ONLY the LAST handoff in call order (when multiple tools return handoffs)
+/// - Places queued `Write` and `Steer` items AFTER the handoff reset entry
+/// - Holds queued `FollowUp` items until the continuing run's final boundary
+/// - If `also_terminates` is true, ends the run right after placing the reset.
+pub fn DurableHarness.apply_handoff_boundary(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    tool_handoffs_in_call_order: Vec<Option<str>>,
+    also_terminates: bool,
+    now_ms: i64
+) -> HandoffBoundaryResult
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let chosen: Option<str> = .None
+    for i in 0..tool_handoffs_in_call_order.len() {
+        if tool_handoffs_in_call_order[i].clone() is .Some(h) {
+            chosen = .Some(h)
+        }
+    }
+    let snap = session_snapshot()?
+    let .Some(conv) = snap.conversations.lookup(conv_id) else {
+        fail .InvalidState { msg: "conversation ${conv_id.raw} not found" }
+    }
+    let head_opt = latest_head_entry_id(snap, conv_id)
+    let new_entries: Vec<marrow.cyto_core.EntryDraft> = []
+    let reset_eid_opt: Option<marrow.cyto_core.RecordId> = .None
+    if chosen.clone() is .Some(h) {
+        let reid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+        new_entries.push(marrow.cyto_core.EntryDraft {
+            id: reid
+            conversation_id: conv_id
+            parent_id: head_opt
+            is_head: true
+            kind: "reset"
+            payload_json: "{\"handoff\":${std.json.encode(h)}}"
+        })
+        head_opt = .Some(reid)
+        reset_eid_opt = .Some(reid)
+    }
+
+    let queued: Vec<marrow.cyto_core.SubmissionRecord> = []
+    snap.submissions.for_each { _, s =>
+        if s.conversation_id == conv_id && s.status == .Queued {
+            queued.push(s.clone())
+        }
+    }
+    queued.sort_by { a, b => cmp_sub_asc(a, b) }
+
+    let writes: Vec<marrow.cyto_core.SubmissionRecord> = []
+    let steers: Vec<marrow.cyto_core.SubmissionRecord> = []
+    let held_follow_ups = 0u64
+    let queued_reset: Option<marrow.cyto_core.SubmissionRecord> = .None
+    for i in 0..queued.len() {
+        let s = queued[i].clone()
+        let p = decode_inbox_payload(s)
+        match p.kind {
+            .Write => if queued_reset is .None { writes.push(s) }
+            .Steer => if queued_reset is .None && !also_terminates { steers.push(s) }
+            .Reset { .. } => if queued_reset is .None { queued_reset = .Some(s) }
+            .FollowUp | .UserMessage => held_follow_ups += 1u64
+        }
+    }
+
+    let updated_subs: Vec<marrow.cyto_core.SubmissionRecord> = []
+    let placed_writes: Vec<marrow.cyto_core.SubmissionId> = []
+    let placed_steers: Vec<marrow.cyto_core.SubmissionId> = []
+    let updated_conv = conv.clone()
+
+    for i in 0..writes.len() {
+        let s = writes[i].clone()
+        let p = decode_inbox_payload(s)
+        let eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+        p.placed_entry_id = .Some(eid)
+        new_entries.push(marrow.cyto_core.EntryDraft {
+            id: eid
+            conversation_id: conv_id
+            parent_id: head_opt
+            is_head: true
+            kind: "write"
+            payload_json: "{\"text\":${std.json.encode(p.text)}}"
+        })
+        head_opt = .Some(eid)
+        updated_subs.push(marrow.cyto_core.SubmissionRecord {
+            id: s.id, conversation_id: s.conversation_id, request_id: s.request_id,
+            run_epoch: conv.run_epoch, status: .Done, payload_json: std.json.encode(p)
+        })
+        placed_writes.push(s.id)
+    }
+    for i in 0..steers.len() {
+        let s = steers[i].clone()
+        let p = decode_inbox_payload(s)
+        let eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+        p.placed_entry_id = .Some(eid)
+        new_entries.push(marrow.cyto_core.EntryDraft {
+            id: eid
+            conversation_id: conv_id
+            parent_id: head_opt
+            is_head: true
+            kind: "steer"
+            payload_json: "{\"text\":${std.json.encode(p.text)}}"
+        })
+        head_opt = .Some(eid)
+        updated_subs.push(marrow.cyto_core.SubmissionRecord {
+            id: s.id, conversation_id: s.conversation_id, request_id: s.request_id,
+            run_epoch: conv.run_epoch, status: .Placed, payload_json: std.json.encode(p)
+        })
+        placed_steers.push(s.id)
+    }
+    let ended_run = also_terminates || queued_reset.is_some()
+    if queued_reset is .Some(rs) {
+        let p = decode_inbox_payload(rs)
+        let eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+        p.placed_entry_id = .Some(eid)
+        let htxt = match p.kind.clone() {
+            .Reset { handoff_text } => handoff_text ?? ""
+            _ => ""
+        }
+        new_entries.push(marrow.cyto_core.EntryDraft {
+            id: eid
+            conversation_id: conv_id
+            parent_id: head_opt
+            is_head: true
+            kind: "reset"
+            payload_json: "{\"handoff\":${std.json.encode(htxt)}}"
+        })
+        updated_subs.push(marrow.cyto_core.SubmissionRecord {
+            id: rs.id, conversation_id: rs.conversation_id, request_id: rs.request_id,
+            run_epoch: conv.run_epoch, status: .Done, payload_json: std.json.encode(p)
+        })
+    }
+    if ended_run {
+        updated_conv.active_submission = .None
+    }
+
+    if !new_entries.is_empty() || !updated_subs.is_empty() || ended_run {
+        let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.put_conversation(updated_conv.clone())
+            for i in 0..new_entries.len() { wtx.append_entry(new_entries[i].clone()) }
+            for i in 0..updated_subs.len() { wtx.put_submission(updated_subs[i].clone()) }
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        let _ = harness.session.coord.commit_one(plan, now_ms)?
+    }
+
+    HandoffBoundaryResult {
+        reset_entry_id: reset_eid_opt
+        chosen_handoff: chosen
+        placed_writes
+        placed_steers
+        held_follow_ups
+        ended_run
+    }
+}
+
+/// Evaluates whether an `onYield` continuation is kept or dropped at the final boundary:
+/// - Dropped if a follow-up is selected OR a queued reset is placed
+/// - Preserved across queued plain writes (keeping the run's original input).
+pub struct YieldBoundaryDecision {
+    pub keep_continuation: bool
+    pub continuation_text: Option<str>
+    pub placed_writes: Vec<marrow.cyto_core.SubmissionId>
+    pub placed_follow_ups: Vec<marrow.cyto_core.SubmissionId>
+    pub reset_applied: bool
+}
+
+pub fn DurableHarness.drain_final_boundary_with_yield(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    on_yield_continue: Option<str>,
+    mode: FollowUpMode,
+    now_ms: i64
+) -> YieldBoundaryDecision
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let queued_before = harness.list_queued_submissions(conv_id)?
+    let has_reset = false
+    for i in 0..queued_before.len() {
+        let p = decode_inbox_payload(queued_before[i])
+        if p.kind is .Reset { .. } {
+            has_reset = true
+        }
+    }
+    let drain = harness.drain_final_boundary(conv_id, mode, now_ms)?
+    let reset_applied = false
+    if has_reset {
+        let snap = session_snapshot()?
+        let head_opt = latest_head_entry_id(snap, conv_id)
+        for i in 0..queued_before.len() {
+            let s = queued_before[i].clone()
+            let p = decode_inbox_payload(s)
+            if p.kind is .Reset { handoff_text } {
+                let reid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+                let htxt = handoff_text ?? ""
+                p.placed_entry_id = .Some(reid)
+                let entry = marrow.cyto_core.EntryDraft {
+                    id: reid
+                    conversation_id: conv_id
+                    parent_id: head_opt
+                    is_head: true
+                    kind: "reset"
+                    payload_json: "{\"handoff\":${std.json.encode(htxt)}}"
+                }
+                let done_sub = marrow.cyto_core.SubmissionRecord {
+                    id: s.id, conversation_id: s.conversation_id, request_id: s.request_id,
+                    run_epoch: s.run_epoch, status: .Done, payload_json: std.json.encode(p)
+                }
+                let s2 = session_snapshot()?
+                let plan = marrow.cyto_core.plan_commit(move s2) { move rtx =>
+                    let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                    wtx.append_entry(entry.clone())
+                    wtx.put_submission(done_sub.clone())
+                    marrow.cyto_core.WriteTx.finish(move wtx)
+                }
+                let _ = harness.session.coord.commit_one(plan, now_ms)?
+                head_opt = .Some(reid)
+                reset_applied = true
+            }
+        }
+    }
+    let dropped = reset_applied || !drain.placed_follow_ups.is_empty()
+    let keep = !dropped && on_yield_continue.is_some()
+    YieldBoundaryDecision {
+        keep_continuation: keep
+        continuation_text: if keep { on_yield_continue } else { .None }
+        placed_writes: drain.placed_writes
+        placed_follow_ups: drain.placed_follow_ups
+        reset_applied
+    }
+}
+
+/// Converts a persisted streaming partial into an aborted assistant entry and records its
+/// usage in `pi.usage` EXACTLY ONCE across reopen (idempotent by `partial_key`).
+pub fn DurableHarness.convert_partial_once(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    partial_key: str,
+    model_key: str,
+    input_tokens: u64,
+    output_tokens: u64,
+    now_ms: i64
+) -> bool
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let already = false
+    snap.documents.for_each { _, doc =>
+        if doc.retired_at is .None
+            && doc.kind == PARTIAL_CONVERTED_DOC_KIND
+            && doc.key == partial_key
+            && (doc.scope == marrow.cyto_core.DocumentScope.Conversation { conversation_id: conv_id })
+        {
+            already = true
+        }
+    }
+    if already { return false }
+
+    let eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+    let marker_id = marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+    let head_opt = latest_head_entry_id(snap, conv_id)
+    let entry = marrow.cyto_core.EntryDraft {
+        id: eid
+        conversation_id: conv_id
+        parent_id: head_opt
+        is_head: true
+        kind: "assistant"
+        payload_json: "{\"stopReason\":\"aborted\",\"partialKey\":${std.json.encode(partial_key)}}"
+    }
+    let marker_doc = marrow.cyto_core.DocumentRecord {
+        id: marker_id
+        kind: PARTIAL_CONVERTED_DOC_KIND
+        family: true
+        key: partial_key.clone()
+        scope: .Conversation { conversation_id: conv_id }
+        version: 1u32
+        created_at: snap.seq.next()
+        retired_at: .None
+        value_json: "{\"entryId\":${eid.raw}}"
+    }
+    let (udoc_id, uver, ucreated, ust) = match find_pi_usage_doc(snap, conv_id) {
+        .Some((d, s)) => (d.id, d.version + 1u32, d.created_at, s)
+        .None => (marrow.cyto_core.DocumentId.new(session_alloc_id("document")?), 1u32, snap.seq.next(), UsageLedgerState.empty())
+    }
+    let prev = ust.models.lookup(model_key) ?? ModelUsageEntry {
+        input: 0u64, output: 0u64, cache_read: 0u64, cache_write: 0u64, total_tokens: 0u64
+    }
+    ust.models.insert(model_key.clone(), ModelUsageEntry {
+        input: prev.input + input_tokens
+        output: prev.output + output_tokens
+        cache_read: prev.cache_read
+        cache_write: prev.cache_write
+        total_tokens: prev.total_tokens + input_tokens + output_tokens
+    })
+    let ujson = std.json.encode(ust)
+    let udoc = marrow.cyto_core.DocumentRecord {
+        id: udoc_id
+        kind: PI_USAGE_DOC_KIND
+        family: false
+        key: ""
+        scope: .Conversation { conversation_id: conv_id }
+        version: uver
+        created_at: ucreated
+        retired_at: .None
+        value_json: ujson.clone()
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.append_entry(entry.clone())
+        wtx.put_document(marker_doc.clone(), false, "{\"entryId\":${eid.raw}}")
+        wtx.put_document(udoc.clone(), false, ujson.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    true
+}
+
+/// Aborts the run's task directly WITHOUT touching queued inbox submissions.
+pub fn DurableHarness.abort_run_task_preserve_inbox(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    run_task_id: marrow.cyto_core.TaskId,
+    now_ms: i64
+) -> Vec<marrow.cyto_core.SubmissionRecord>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let _ = harness.abort_task_bottom_up(run_task_id, "aborted", now_ms)?
+    harness.list_queued_submissions(conv_id)?
+}

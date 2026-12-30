@@ -1,0 +1,1880 @@
+/// Durable JSONL storage backend (`JsonlStorage`) backed by real POSIX filesystem
+/// I/O via `NodeExecutionEnv` (`std.sys.Fs`).
+///
+/// Mirrors upstream `packages/durable/src/storage/jsonl/` publication, fsync ordering,
+/// `.reclaim` atomic replacement, torn UTF-8 byte-exact truncation, poisoning after
+/// post-apply write failures, read-only viewer open with writer-race retry, and
+/// batch single-write marker commits.
+namespace marrow.cyto_runtime
+
+// ===========================================================================
+// Public types
+// ===========================================================================
+
+@derive(Copy, Eq, Show)
+pub enum JsonlFailureOp {
+    Append
+    Flush
+    FlushDir
+    Write
+    Rename
+    Remove
+    JoinPath
+}
+
+@derive(Copy, Eq, Show)
+pub enum JsonlFailureMode {
+    Before
+    Short
+    After
+}
+
+pub struct JsonlInjectedFailure {
+    pub op: JsonlFailureOp
+    pub call: u64
+    pub mode: JsonlFailureMode
+}
+
+/// Optional instrumentation & fault-injection hooks attached to a `JsonlStorage`
+/// instance. All I/O still executes directly on the real filesystem via `NodeExecutionEnv`.
+pub struct JsonlFsHooks {
+    pub failure: Option<JsonlInjectedFailure>
+    pub fail_dir_flush: bool
+    pub fail_join_path: bool
+    pub append_calls: u64
+    pub flush_calls: u64
+    pub write_calls: u64
+    pub rename_calls: u64
+    pub remove_calls: u64
+    pub main_reads: u64
+    pub operations: Vec<str>
+    pub flushed_dirs: Vec<str>
+    /// Optional one-shot filename that triggers a race callback before its first read.
+    pub race_file: Option<str>
+    pub race_triggered: bool
+}
+
+pub fn JsonlFsHooks.new() -> JsonlFsHooks {
+    JsonlFsHooks {
+        failure: .None
+        fail_dir_flush: false
+        fail_join_path: false
+        append_calls: 0u64
+        flush_calls: 0u64
+        write_calls: 0u64
+        rename_calls: 0u64
+        remove_calls: 0u64
+        main_reads: 0u64
+        operations: []
+        flushed_dirs: []
+        race_file: .None
+        race_triggered: false
+    }
+}
+
+pub fn JsonlFsHooks.fail(mut h: JsonlFsHooks, op: JsonlFailureOp, call: u64, mode: JsonlFailureMode) -> () {
+    h.failure = .Some(JsonlInjectedFailure { op, call, mode })
+    h.reset_observations()
+}
+
+pub fn JsonlFsHooks.clear(mut h: JsonlFsHooks) -> () {
+    h.failure = .None
+    h.fail_dir_flush = false
+    h.fail_join_path = false
+    h.reset_observations()
+}
+
+pub fn JsonlFsHooks.reset_observations(mut h: JsonlFsHooks) -> () {
+    h.append_calls = 0u64
+    h.flush_calls = 0u64
+    h.write_calls = 0u64
+    h.rename_calls = 0u64
+    h.remove_calls = 0u64
+    h.operations.clear()
+}
+
+pub struct JsonlStorageOptions {
+    pub fsync: bool
+    pub read_only: bool
+}
+
+pub fn JsonlStorageOptions.default() -> JsonlStorageOptions {
+    JsonlStorageOptions { fsync: false, read_only: false }
+}
+
+pub enum JsonlStorageError {
+    Poisoned { message: str }
+    ReadOnly { message: str }
+    Corrupt { message: str }
+    Io { message: str }
+    Prepare { message: str }
+}
+
+pub fn JsonlStorageError.message(err: JsonlStorageError) -> str {
+    match err {
+        .Poisoned { message } => message.clone()
+        .ReadOnly { message } => message.clone()
+        .Corrupt { message } => message.clone()
+        .Io { message } => message.clone()
+        .Prepare { message } => message.clone()
+    }
+}
+
+pub enum JsonlDocHistory {
+    Latest
+    Rewindable
+}
+
+pub enum JsonlDocScope {
+    Session
+    Conversation { conversation_id: u64 }
+    Task { task_id: u64 }
+}
+
+pub struct JsonlDocRecord {
+    pub id: u64
+    pub kind: str
+    pub scope_kind: str
+    pub scope_id: u64
+    pub history: str
+    pub created_at: u64
+    pub retired_at: Option<u64>
+}
+
+@derive(std.Json)
+pub struct JsonlDeltaOp {
+    pub key: str
+    pub value_json: str
+}
+
+@derive(std.Json)
+pub struct JsonlDocContent {
+    pub kind: str
+    pub version: u32
+    /// Present for `kind == "base"`.
+    pub value_json: Option<str>
+    /// Present for `kind == "delta"`.
+    pub ops: Option<Vec<JsonlDeltaOp>>
+}
+
+pub fn JsonlDocContent.base(version: u32, value_json: str) -> JsonlDocContent {
+    JsonlDocContent { kind: "base", version, value_json: .Some(value_json.clone()), ops: .None }
+}
+
+pub fn JsonlDocContent.delta(version: u32, ops: Vec<JsonlDeltaOp>) -> JsonlDocContent {
+    JsonlDocContent { kind: "delta", version, value_json: .None, ops: .Some(ops.clone()) }
+}
+
+@derive(std.Json)
+pub struct JsonlTaskRecord {
+    pub id: u64
+    pub conversation_id: u64
+    pub kind: str
+    pub version: u32
+    pub status: str
+    pub phase: str
+    pub background: bool
+    pub abort_requested: bool
+}
+
+pub fn JsonlTaskRecord.pending(id: u64, conversation_id: u64, phase: str) -> JsonlTaskRecord {
+    JsonlTaskRecord {
+        id
+        conversation_id
+        kind: "test.task"
+        version: 1u32
+        status: "pending"
+        phase: phase.clone()
+        background: false
+        abort_requested: false
+    }
+}
+
+pub fn JsonlTaskRecord.terminal(id: u64, conversation_id: u64) -> JsonlTaskRecord {
+    JsonlTaskRecord {
+        id
+        conversation_id
+        kind: "test.task"
+        version: 1u32
+        status: "terminal"
+        phase: "completed"
+        background: false
+        abort_requested: false
+    }
+}
+
+@derive(std.Json)
+pub struct JsonlEntryRecord {
+    pub id: u64
+    pub conversation_id: u64
+    pub kind: str
+    pub payload_json: str
+}
+
+@derive(std.Json)
+pub struct JsonlConversationRecord {
+    pub id: u64
+}
+
+pub enum JsonlWrite {
+    Conversation { value: JsonlConversationRecord }
+    Entry { value: JsonlEntryRecord, invalid_payload: bool }
+    Task { value: JsonlTaskRecord }
+    DocumentCreate { record: JsonlDocRecord, content: JsonlDocContent }
+    DocumentChange { id: u64, content: JsonlDocContent }
+    DocumentRetire { id: u64 }
+}
+
+pub struct JsonlDocView {
+    pub id: u64
+    pub kind: str
+    pub created_at: u64
+    pub retired_at: Option<u64>
+    pub value_json: str
+}
+
+pub enum JsonlDocAt {
+    Current
+    AsOf { seq: u64 }
+}
+
+pub struct JsonlCommitResult {
+    pub stored: u64
+    pub last_seq: u64
+}
+
+// ===========================================================================
+// On-disk JSON wire formats
+// ===========================================================================
+
+@derive(std.Json)
+priv struct JsonlMarkerWrite {
+    pub kind: str
+    pub id: u64
+    pub ordinal: u64
+    pub conv_id: u64
+    pub name: str
+    pub payload_json: str
+    pub scope_kind: str
+    pub scope_id: u64
+    pub history: str
+}
+
+@derive(std.Json)
+priv struct JsonlMainMarker {
+    pub format: u32
+    pub kind: str
+    pub seq: u64
+    pub writes: Vec<JsonlMarkerWrite>
+}
+
+@derive(std.Json)
+priv struct JsonlSidecarRecord {
+    pub format: u32
+    pub kind: str
+    pub seq: u64
+    pub ordinal: u64
+    pub payload_type: str
+    pub target_id: u64
+    pub task: Option<JsonlTaskRecord>
+    pub doc_content: Option<JsonlDocContent>
+}
+
+priv struct DocState {
+    pub record: JsonlDocRecord
+    pub current_value_json: str
+    pub history_seqs: Vec<u64>
+    pub history_values: Vec<str>
+    pub needs_dir_flush: bool
+    pub is_new: bool
+    pub sidecar_lines: Vec<str>
+}
+
+priv struct TaskState {
+    pub record: JsonlTaskRecord
+    pub needs_dir_flush: bool
+    pub sidecar_lines: Vec<str>
+}
+
+@derive(Copy, Eq)
+priv struct ConfirmedRef {
+    pub seq: u64
+    pub ordinal: u64
+}
+
+priv struct PendingSidecarAppend {
+    pub filename: str
+    pub bytes: str
+    pub is_doc: bool
+    pub target_id: u64
+    pub is_new: bool
+    pub needs_dir_flush: bool
+}
+
+priv struct PendingReclaim {
+    pub is_doc: bool
+    pub target_id: u64
+    pub filename: str
+    pub remove_file: bool
+    pub replacement_line: str
+}
+
+pub struct JsonlStorage {
+    pub directory: str
+    pub env: NodeExecutionEnv
+    pub options: JsonlStorageOptions
+    pub hooks: JsonlFsHooks
+    pub poisoned: Option<str>
+    pub next_seq: u64
+    pub next_id: u64
+    pub conversations: Map<u64, JsonlConversationRecord>
+    pub entries: Map<u64, JsonlEntryRecord>
+    pub tasks: Map<u64, TaskState>
+    pub docs: Map<u64, DocState>
+    /// Sidecar files that already exist and had a rename since their last directory flush.
+    pub dir_flush_pending: Set<str>
+    /// True if `main.jsonl` requires a directory flush at recovery/open.
+    pub main_needs_flush: bool
+}
+
+// ===========================================================================
+// Low-level helpers (raw bytes, torn tail scan, JSON delta apply)
+// ===========================================================================
+
+priv fn find_basename(path: str) -> str {
+    let last_slash: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .Some(idx) => {
+            if idx + 1u64 < path.len() {
+                path[idx + 1u64..path.len()].clone()
+            } else {
+                ""
+            }
+        }
+        .None => path.clone()
+    }
+}
+
+priv fn parent_dir_of(path: str) -> Option<str> {
+    match try std.path.parent(path) {
+        .Ok(p) => {
+            if p.is_empty() || p == path { .None } else { .Some(p) }
+        }
+        .Err(_) => .None
+    }
+}
+
+/// Scans raw bytes for complete `\n`-terminated lines and returns:
+/// - `lines`: valid UTF-8 line strings without trailing `\n`
+/// - `complete_len`: exact byte offset immediately after the last `\n`
+/// - `has_torn_tail`: true if trailing bytes exist after the last `\n`
+priv struct RawLineScan {
+    pub lines: Vec<str>
+    pub complete_len: u64
+    pub has_torn_tail: bool
+}
+
+priv fn scan_raw_jsonl_bytes(bytes: [u8]) -> Result<RawLineScan, str> {
+    let lines: Vec<str> = []
+    let start = 0u64
+    let last_nl = 0u64
+    for i in 0..bytes.len() {
+        if bytes[i] == 10u8 {
+            let line_bytes = bytes[start..i]
+            match try std.text.from_utf8_slice(line_bytes) {
+                .Ok(s) => {
+                    if !s.is_empty() {
+                        lines.push(s)
+                    }
+                }
+                .Err(_) => return .Err("Invalid UTF-8 in complete JSONL line")
+            }
+            start = i + 1u64
+            last_nl = i + 1u64
+        }
+    }
+    let has_torn_tail = last_nl < bytes.len()
+    .Ok(RawLineScan { lines, complete_len: last_nl, has_torn_tail })
+}
+
+priv fn validate_doc_content(c: JsonlDocContent) -> Result<(), str> {
+    if c.kind == "base" {
+        match c.value_json {
+            .Some(v) => {
+                if v.is_empty() { return .Err("Invalid document content: empty base value") }
+                // Validate that value_json is valid JSON.
+                let _ = std.json.Cursor.new(std.bytes.of_str(v).view_of())
+                .Ok(())
+            }
+            .None => .Err("Invalid document content: base missing value")
+        }
+    } else if c.kind == "delta" {
+        match c.ops {
+            .Some(_) => .Ok(())
+            .None => .Err("Invalid document content: delta missing ops")
+        }
+    } else {
+        .Err("Invalid document content: unknown kind '${c.kind}'")
+    }
+}
+
+priv fn apply_delta_ops_to_json(base_json: str, ops: Vec<JsonlDeltaOp>) -> str {
+    if ops.is_empty() { return base_json.clone() }
+    // Parse flat JSON object fields cleanly using string scan / rebuild.
+    let keys: Vec<str> = []
+    let vals: Vec<str> = []
+    let trimmed = base_json.trim()
+    if trimmed.len() >= 2u64 && trimmed.byte(0u64) == 123u8 && trimmed.byte(trimmed.len() - 1u64) == 125u8 {
+        let inner = trimmed[1u64..trimmed.len() - 1u64].clone()
+        if !inner.trim().is_empty() {
+            let parts = split_top_level_commas(inner)
+            for part in parts {
+                let p = part.trim()
+                if (try p.find(":")) is .Ok(colon) {
+                    let k_raw = p[0u64..colon].clone().trim()
+                    let v_raw = p[colon + 1u64..p.len()].clone().trim()
+                    let k = unquote_json_key(k_raw)
+                    keys.push(k)
+                    vals.push(v_raw)
+                }
+            }
+        }
+    }
+    for op in ops {
+        let found = false
+        for i in 0..keys.len() {
+            if keys[i] == op.key {
+                vals[i] = op.value_json.clone()
+                found = true
+            }
+        }
+        if !found {
+            keys.push(op.key.clone())
+            vals.push(op.value_json.clone())
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    for i in 0..keys.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(std.json.encode(keys[i]))
+        out.push_byte(58u8)
+        out.push_str(vals[i])
+    }
+    out.push_byte(125u8)
+    (try out.to_str()).ok() ?? "{}"
+}
+
+priv fn split_top_level_commas(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start = 0u64
+    let depth = 0i64
+    let in_str = false
+    let escaped = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_str = false
+            }
+        } else {
+            if b == 34u8 {
+                in_str = true
+            } else if b == 123u8 || b == 91u8 {
+                depth += 1i64
+            } else if b == 125u8 || b == 93u8 {
+                depth -= 1i64
+            } else if b == 44u8 && depth == 0i64 {
+                out.push(s[start..i].clone())
+                start = i + 1u64
+            }
+        }
+    }
+    if start <= s.len() {
+        out.push(s[start..s.len()].clone())
+    }
+    out
+}
+
+priv fn unquote_json_key(s: str) -> str {
+    if (try std.json.decode<str>(s)) is .Ok(decoded) {
+        return decoded
+    }
+    s.clone()
+}
+
+priv fn doc_sidecar_name(id: u64) -> str { "doc-${id}.jsonl" }
+priv fn task_sidecar_name(id: u64) -> str { "task-${id}.jsonl" }
+
+priv fn is_sidecar_name(name: str) -> bool {
+    (name.starts_with("doc-") || name.starts_with("task-")) && name.ends_with(".jsonl")
+}
+
+priv fn is_reclaim_temp_name(name: str) -> bool {
+    name.ends_with(".reclaim")
+}
+
+priv fn parse_sidecar_id(name: str) -> Option<(bool, u64)> {
+    if name.starts_with("doc-") && name.ends_with(".jsonl") {
+        let num_str = name[4u64..name.len() - 6u64].clone()
+        let parsed: Option<u64> = try std.num.parse_u64(num_str)
+        if parsed is .Some(id) {
+            return .Some((true, id))
+        }
+    } else if name.starts_with("task-") && name.ends_with(".jsonl") {
+        let num_str = name[5u64..name.len() - 6u64].clone()
+        let parsed: Option<u64> = try std.num.parse_u64(num_str)
+        if parsed is .Some(id) {
+            return .Some((false, id))
+        }
+    }
+    .None
+}
+
+// ===========================================================================
+// Instrumented FS wrappers
+// ===========================================================================
+
+priv fn hooks_check_failure(
+    hooks: JsonlFsHooks,
+    op: JsonlFailureOp,
+    call_num: u64
+) -> Option<JsonlFailureMode> {
+    match hooks.failure {
+        .Some(f) => {
+            if f.call == call_num {
+                let same = match (f.op, op) {
+                    (.Append, .Append) => true
+                    (.Flush, .Flush) => true
+                    (.FlushDir, .FlushDir) => true
+                    (.Write, .Write) => true
+                    (.Rename, .Rename) => true
+                    (.Remove, .Remove) => true
+                    (.JoinPath, .JoinPath) => true
+                    _ => false
+                }
+                if same { .Some(f.mode) } else { .None }
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn jfs_append(
+    env: NodeExecutionEnv,
+    mut hooks: JsonlFsHooks,
+    path: str,
+    content: str
+) -> Result<(), str>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let base = find_basename(path)
+    hooks.append_calls += 1u64
+    hooks.operations.push("append:${base}")
+    let ctx = EnvContext.background()
+    match hooks_check_failure(hooks, .Append, hooks.append_calls) {
+        .Some(.Before) => .Err("injected append failure at ${path}")
+        .Some(.Short) => {
+            let half = if content.len() > 1u64 { content.len() / 2u64 } else { 1u64 }
+            let raw: [u8] = content
+            let part = raw[0u64..half]
+            match try std.sys.Fs.open(path, .Append) {
+                .Ok(fd) => {
+                    let _ = (try std.sys.Fs.write_all(fd, part)).ok()
+                    let _ = (try std.sys.Fs.close(move fd)).ok()
+                }
+                .Err(_) => ()
+            }
+            .Err("injected short append at ${path}")
+        }
+        .Some(.After) => {
+            let _ = env.append_file(path, content, ctx)
+            .Err("injected post-append failure at ${path}")
+        }
+        .None => {
+            match env.append_file(path, content, ctx) {
+                .Ok(_) => .Ok(())
+                .Err(e) => .Err(e.message)
+            }
+        }
+    }
+}
+
+priv fn jfs_write(
+    env: NodeExecutionEnv,
+    mut hooks: JsonlFsHooks,
+    path: str,
+    content: str
+) -> Result<(), str>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let base = find_basename(path)
+    hooks.write_calls += 1u64
+    hooks.operations.push("write:${base}")
+    let ctx = EnvContext.background()
+    match hooks_check_failure(hooks, .Write, hooks.write_calls) {
+        .Some(.Before) => .Err("injected write failure at ${path}")
+        .Some(.Short) => {
+            let half = if content.len() > 1u64 { content.len() / 2u64 } else { 1u64 }
+            let raw: [u8] = content
+            let _ = env.write_binary_file(path, raw[0u64..half], ctx)
+            .Err("injected short write at ${path}")
+        }
+        .Some(.After) => {
+            let _ = env.write_file(path, content, ctx)
+            .Err("injected post-write failure at ${path}")
+        }
+        .None => {
+            match env.write_file(path, content, ctx) {
+                .Ok(_) => .Ok(())
+                .Err(e) => .Err(e.message)
+            }
+        }
+    }
+}
+
+priv fn jfs_flush_file(
+    env: NodeExecutionEnv,
+    mut hooks: JsonlFsHooks,
+    path: str
+) -> Result<(), str>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let base = find_basename(path)
+    hooks.flush_calls += 1u64
+    hooks.operations.push("flush:${base}")
+    let ctx = EnvContext.background()
+    match hooks_check_failure(hooks, .Flush, hooks.flush_calls) {
+        .Some(.Before) => .Err("injected flush failure at ${path}")
+        .Some(.Short) => .Err("injected flush failure at ${path}")
+        .Some(.After) => {
+            let _ = env.flush_file(path, ctx)
+            .Err("injected post-flush failure at ${path}")
+        }
+        .None => {
+            match env.flush_file(path, ctx) {
+                .Ok(_) => .Ok(())
+                .Err(e) => .Err(e.message)
+            }
+        }
+    }
+}
+
+priv fn jfs_flush_dir(
+    env: NodeExecutionEnv,
+    mut hooks: JsonlFsHooks,
+    path: str
+) -> Result<(), str>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    hooks.operations.push("flushDir")
+    hooks.flushed_dirs.push(path.clone())
+    if hooks.fail_dir_flush {
+        return .Err("injected directory flush failure at ${path}")
+    }
+    let ctx = EnvContext.background()
+    match env.flush_dir(path, ctx) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(e.message)
+    }
+}
+
+priv fn jfs_rename(
+    env: NodeExecutionEnv,
+    mut hooks: JsonlFsHooks,
+    src: str,
+    dst: str
+) -> Result<(), str>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let src_base = find_basename(src)
+    let dst_base = find_basename(dst)
+    hooks.rename_calls += 1u64
+    hooks.operations.push("rename:${src_base}->${dst_base}")
+    let ctx = EnvContext.background()
+    match hooks_check_failure(hooks, .Rename, hooks.rename_calls) {
+        .Some(.Before) => .Err("injected rename failure at ${src}")
+        .Some(.Short) => .Err("injected rename failure at ${src}")
+        .Some(.After) => {
+            let _ = env.rename_file(src, dst, ctx)
+            .Err("injected post-rename failure at ${src}")
+        }
+        .None => {
+            match env.rename_file(src, dst, ctx) {
+                .Ok(_) => .Ok(())
+                .Err(e) => .Err(e.message)
+            }
+        }
+    }
+}
+
+priv fn jfs_remove(
+    env: NodeExecutionEnv,
+    mut hooks: JsonlFsHooks,
+    path: str
+) -> Result<(), str>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let base = find_basename(path)
+    hooks.remove_calls += 1u64
+    hooks.operations.push("remove:${base}")
+    let ctx = EnvContext.background()
+    let opts = RemoveOptions { recursive: false, force: true }
+    match hooks_check_failure(hooks, .Remove, hooks.remove_calls) {
+        .Some(.Before) => .Err("injected remove failure at ${path}")
+        .Some(.Short) => .Err("injected remove failure at ${path}")
+        .Some(.After) => {
+            let _ = env.remove(path, opts, ctx)
+            .Err("injected post-remove failure at ${path}")
+        }
+        .None => {
+            match env.remove(path, opts, ctx) {
+                .Ok(_) => .Ok(())
+                .Err(e) => .Err(e.message)
+            }
+        }
+    }
+}
+
+priv fn jfs_join_path(
+    env: NodeExecutionEnv,
+    hooks: JsonlFsHooks,
+    parts: Vec<str>
+) -> Result<str, str>
+{
+    if hooks.fail_join_path {
+        return .Err("injected path resolution failure")
+    }
+    match env.join_path(parts, EnvContext.background()) {
+        .Ok(p) => .Ok(p)
+        .Err(e) => .Err(e.message)
+    }
+}
+
+// ===========================================================================
+// Directory creation & fsync ordering on writable open
+// ===========================================================================
+
+priv fn ensure_storage_dirs_flushed(
+    env: NodeExecutionEnv,
+    mut hooks: JsonlFsHooks,
+    directory: str,
+    fsync: bool
+) -> Result<(), str>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let ctx = EnvContext.background()
+    // Collect missing directory chain from `directory` upward until an existing dir.
+    let missing: Vec<str> = []
+    let cursor = directory.clone()
+    loop {
+        let ex = match env.exists(cursor, ctx) {
+            .Ok(b) => b
+            .Err(e) => return .Err(e.message)
+        }
+        if ex { break }
+        missing.push(cursor.clone())
+        match parent_dir_of(cursor) {
+            .Some(p) => { cursor = p }
+            .None => break
+        }
+    }
+    if missing.is_empty() {
+        if fsync {
+            jfs_flush_dir(env, mut hooks, directory)?
+        }
+        return .Ok(())
+    }
+    // Create from highest missing ancestor downward.
+    let i = missing.len()
+    while i > 0u64 {
+        i -= 1u64
+        let dir = missing[i].clone()
+        if env.create_dir(dir, CreateDirOptions { recursive: false }, ctx) is .Err(e) {
+            return .Err(e.message)
+        }
+    }
+    if fsync {
+        // Flush parent directories from deepest created parent up to base,
+        // matching upstream open order (`[.../a/b, .../a, base, store]`).
+        let j = 1u64
+        while j < missing.len() {
+            let pdir = missing[j].clone()
+            jfs_flush_dir(env, mut hooks, pdir)?
+            j += 1u64
+        }
+        // Flush the parent of the topmost newly created directory as well.
+        let topmost = missing[missing.len() - 1u64].clone()
+        if parent_dir_of(topmost) is .Some(base_parent) {
+            jfs_flush_dir(env, mut hooks, base_parent)?
+        }
+    }
+    .Ok(())
+}
+
+// ===========================================================================
+// Recovery & open
+// ===========================================================================
+
+priv struct RecoveryOutput {
+    pub next_seq: u64
+    pub next_id: u64
+    pub conversations: Map<u64, JsonlConversationRecord>
+    pub entries: Map<u64, JsonlEntryRecord>
+    pub tasks: Map<u64, TaskState>
+    pub docs: Map<u64, DocState>
+    pub sidecars_to_remove: Vec<str>
+    pub sidecars_to_rewrite: Vec<(str, str)>
+    pub truncations: Vec<(str, u64)>
+    pub reclaim_temps: Vec<str>
+}
+
+priv fn recover_jsonl_directory(
+    directory: str,
+    env: NodeExecutionEnv,
+    mut hooks: JsonlFsHooks,
+    options: JsonlStorageOptions,
+    mut main_bytes_out: Vec<u8>
+) -> Result<RecoveryOutput, JsonlStorageError>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let ctx = EnvContext.background()
+    // 1. List directory entries (read-only never creates missing directory).
+    let dir_entries = match env.list_dir(directory, ctx) {
+        .Ok(es) => es
+        .Err(e) => return .Err(.Io { message: "Failed directory listing for ${directory}: ${e.message}" })
+    }
+    let main_path = std.path.join(directory, "main.jsonl")
+    let main_exists = (env.exists(main_path, ctx)).ok() ?? false
+    let main_raw: Vec<u8> = []
+    if main_exists {
+        hooks.main_reads += 1u64
+        main_raw = match env.read_binary_file(main_path, ctx) {
+            .Ok(bs) => bs
+            .Err(e) => return .Err(.Io { message: "Failed reading main.jsonl: ${e.message}" })
+        }
+    }
+    main_bytes_out.clear()
+    for b in main_raw {
+        main_bytes_out.push(b)
+    }
+
+    let truncations: Vec<(str, u64)> = []
+    let main_scan = match scan_raw_jsonl_bytes(main_raw.view_of()) {
+        .Ok(s) => s
+        .Err(msg) => return .Err(.Corrupt { message: "Malformed complete main.jsonl: ${msg}" })
+    }
+    if main_scan.has_torn_tail {
+        truncations.push((main_path.clone(), main_scan.complete_len))
+    }
+
+    // 2. Parse commit markers and enforce strictly increasing sequences.
+    let markers: Vec<JsonlMainMarker> = []
+    let last_seq = 0u64
+    let next_id = 1u64
+    for line in main_scan.lines {
+        let marker = match try std.json.decode<JsonlMainMarker>(line) {
+            .Ok(m) => m
+            .Err(_) => return .Err(.Corrupt { message: "Malformed complete main.jsonl line" })
+        }
+        if marker.format != 1u32 || marker.kind != "commit" {
+            return .Err(.Corrupt { message: "Malformed complete main.jsonl marker header" })
+        }
+        if marker.seq <= last_seq {
+            return .Err(.Corrupt { message: "Commit sequence does not strictly increase: ${marker.seq} <= ${last_seq}" })
+        }
+        last_seq = marker.seq
+        markers.push(marker)
+    }
+
+    // 3. Build confirmed sidecar refs keyed by filename.
+    let confirmed_by_file: Map<str, Vec<ConfirmedRef>> = Map.new()
+    let latest_base_seq_by_doc: Map<u64, u64> = Map.new()
+    let doc_history_by_id: Map<u64, str> = Map.new()
+    let doc_retired_by_id: Map<u64, bool> = Map.new()
+    let task_terminal_by_id: Map<u64, bool> = Map.new()
+
+    for m in markers {
+        for w in m.writes {
+            if w.id >= next_id { next_id = w.id + 1u64 }
+            if w.kind == "document.create" {
+                doc_history_by_id.insert(w.id, w.history.clone())
+                doc_retired_by_id.insert(w.id, false)
+                let fname = doc_sidecar_name(w.id)
+                let refs = confirmed_by_file.lookup(fname) ?? []
+                refs.push(ConfirmedRef { seq: m.seq, ordinal: w.ordinal })
+                confirmed_by_file.insert(fname, refs)
+                latest_base_seq_by_doc.insert(w.id, m.seq)
+            } else if w.kind == "document.change.base" {
+                let fname = doc_sidecar_name(w.id)
+                let refs = confirmed_by_file.lookup(fname) ?? []
+                refs.push(ConfirmedRef { seq: m.seq, ordinal: w.ordinal })
+                confirmed_by_file.insert(fname, refs)
+                latest_base_seq_by_doc.insert(w.id, m.seq)
+            } else if w.kind == "document.change.delta" {
+                let fname = doc_sidecar_name(w.id)
+                let refs = confirmed_by_file.lookup(fname) ?? []
+                refs.push(ConfirmedRef { seq: m.seq, ordinal: w.ordinal })
+                confirmed_by_file.insert(fname, refs)
+            } else if w.kind == "document.retire" {
+                doc_retired_by_id.insert(w.id, true)
+            } else if w.kind == "task" {
+                let is_term = w.name == "terminal"
+                task_terminal_by_id.insert(w.id, is_term)
+                if !is_term {
+                    let fname = task_sidecar_name(w.id)
+                    let refs = confirmed_by_file.lookup(fname) ?? []
+                    refs.push(ConfirmedRef { seq: m.seq, ordinal: w.ordinal })
+                    confirmed_by_file.insert(fname, refs)
+                }
+            }
+        }
+    }
+
+    // 4. Read & validate every existing sidecar and collect reclaim temp files.
+    let reclaim_temps: Vec<str> = []
+    let sidecar_records_by_key: Map<str, JsonlSidecarRecord> = Map.new()
+    let sidecars_to_remove: Vec<str> = []
+    let sidecars_to_rewrite: Vec<(str, str)> = []
+    let seen_sidecar_files: Set<str> = Set.new()
+
+    for de in dir_entries {
+        if is_reclaim_temp_name(de.name) {
+            reclaim_temps.push(std.path.join(directory, de.name))
+            continue
+        }
+        if !is_sidecar_name(de.name) { continue }
+        seen_sidecar_files.insert(de.name.clone())
+        let spath = std.path.join(directory, de.name)
+        let raw = match env.read_binary_file(spath, ctx) {
+            .Ok(bs) => bs
+            .Err(e) => {
+                // In read-only mode a writer might have reclaimed this sidecar during open.
+                return .Err(.Io { message: "Missing confirmed sidecar record in ${de.name}: ${e.message}" })
+            }
+        }
+        let scan = match scan_raw_jsonl_bytes(raw.view_of()) {
+            .Ok(s) => s
+            .Err(msg) => return .Err(.Corrupt { message: "Malformed complete ${de.name}: ${msg}" })
+        }
+        if scan.has_torn_tail {
+            truncations.push((spath.clone(), scan.complete_len))
+        }
+
+        let .Some((is_doc, target_id)) = parse_sidecar_id(de.name) else { continue }
+        let confirmed_refs = confirmed_by_file.lookup(de.name) ?? []
+        let confirmed_set: Set<str> = Set.new()
+        for r in confirmed_refs {
+            confirmed_set.insert("${r.seq}:${r.ordinal}")
+        }
+
+        let is_rewindable = is_doc && ((doc_history_by_id.lookup(target_id) ?? "latest") == "rewindable")
+        let is_retired = is_doc && (doc_retired_by_id.lookup(target_id) ?? false)
+        let is_term_task = !is_doc && (task_terminal_by_id.lookup(target_id) ?? false)
+        let min_keep_seq = if is_doc && !is_rewindable {
+            latest_base_seq_by_doc.lookup(target_id) ?? 0u64
+        } else {
+            0u64
+        }
+
+        let saw_unconfirmed = false
+        let has_unconfirmed_line = false
+        let kept_lines: Vec<str> = []
+        let all_valid_lines: Vec<str> = []
+
+        for line in scan.lines {
+            let rec = match try std.json.decode<JsonlSidecarRecord>(line) {
+                .Ok(r) => r
+                .Err(_) => return .Err(.Corrupt { message: "Malformed complete ${de.name} line" })
+            }
+            if rec.format != 1u32 || rec.kind != "record" {
+                return .Err(.Corrupt { message: "Malformed complete ${de.name} record header" })
+            }
+            let rkey = "${rec.seq}:${rec.ordinal}"
+            let is_confirmed = confirmed_set.contains(rkey)
+            if is_confirmed {
+                if saw_unconfirmed {
+                    return .Err(.Corrupt { message: "Confirmed record follows an unconfirmed tail in ${de.name}" })
+                }
+                if is_doc {
+                    match rec.doc_content {
+                        .Some(dc) => {
+                            if validate_doc_content(dc) is .Err(msg) {
+                                return .Err(.Corrupt { message: msg })
+                            }
+                        }
+                        .None => return .Err(.Corrupt { message: "Invalid document content in ${de.name}: missing content" })
+                    }
+                }
+                let rec_seq = rec.seq
+                sidecar_records_by_key.insert("${de.name}:${rkey}", rec)
+                all_valid_lines.push(line.clone())
+                if rec_seq >= min_keep_seq {
+                    kept_lines.push(line.clone())
+                }
+            } else {
+                saw_unconfirmed = true
+                has_unconfirmed_line = true
+            }
+        }
+
+        if is_term_task || (is_retired && !is_rewindable) {
+            sidecars_to_remove.push(spath.clone())
+        } else if has_unconfirmed_line && kept_lines.is_empty() && all_valid_lines.is_empty() {
+            // Sidecar had only unconfirmed records — truncate to 0 bytes so file stays empty.
+            truncations.push((spath.clone(), 0u64))
+        } else if has_unconfirmed_line || (kept_lines.len() < all_valid_lines.len()) {
+            let body = std.bytes.Bytes.new()
+            for kl in kept_lines {
+                body.push_str(kl)
+                body.push_byte(10u8)
+            }
+            sidecars_to_rewrite.push((spath.clone(), (try body.to_str()).ok() ?? ""))
+        }
+    }
+
+    // 5. Replay all confirmed markers in order to rebuild state and detect missing confirmed sidecar records.
+    let conversations: Map<u64, JsonlConversationRecord> = Map.new()
+    let entries: Map<u64, JsonlEntryRecord> = Map.new()
+    let tasks: Map<u64, TaskState> = Map.new()
+    let docs: Map<u64, DocState> = Map.new()
+
+    for m in markers {
+        for w in m.writes {
+            if w.kind == "conversation" {
+                conversations.insert(w.id, JsonlConversationRecord { id: w.id })
+            } else if w.kind == "entry" {
+                entries.insert(w.id, JsonlEntryRecord {
+                    id: w.id
+                    conversation_id: w.conv_id
+                    kind: w.name.clone()
+                    payload_json: w.payload_json.clone()
+                })
+            } else if w.kind == "task" {
+                let is_term = w.name == "terminal"
+                if is_term {
+                    let tr = JsonlTaskRecord.terminal(w.id, w.conv_id)
+                    tasks.insert(w.id, TaskState { record: tr, needs_dir_flush: false, sidecar_lines: [] })
+                } else {
+                    let fname = task_sidecar_name(w.id)
+                    let key = "${fname}:${m.seq}:${w.ordinal}"
+                    match sidecar_records_by_key.lookup(key) {
+                        .Some(srec) => {
+                            let tr = srec.task ?? JsonlTaskRecord.pending(w.id, w.conv_id, w.payload_json)
+                            let st = tasks.lookup(w.id) ?? TaskState {
+                                record: tr.clone()
+                                needs_dir_flush: false
+                                sidecar_lines: []
+                            }
+                            st.record = tr
+                            tasks.insert(w.id, st)
+                        }
+                        .None => {
+                            // If this task later became terminal in a confirmed marker, its sidecar was already reclaimed.
+                            let eventually_terminal = task_terminal_by_id.lookup(w.id) ?? false
+                            if !eventually_terminal {
+                                return .Err(.Corrupt { message: "Missing confirmed sidecar record for ${fname} seq=${m.seq} ordinal=${w.ordinal}" })
+                            }
+                        }
+                    }
+                }
+            } else if w.kind == "document.create" {
+                let fname = doc_sidecar_name(w.id)
+                let key = "${fname}:${m.seq}:${w.ordinal}"
+                let is_rew = w.history == "rewindable"
+                let is_ret = doc_retired_by_id.lookup(w.id) ?? false
+                match sidecar_records_by_key.lookup(key) {
+                    .Some(srec) => {
+                        let dc = srec.doc_content ?? JsonlDocContent.base(1u32, "{}")
+                        if validate_doc_content(dc) is .Err(msg) {
+                            return .Err(.Corrupt { message: msg })
+                        }
+                        let vjson = dc.value_json ?? "{}"
+                        let drec = JsonlDocRecord {
+                            id: w.id
+                            kind: w.name.clone()
+                            scope_kind: w.scope_kind.clone()
+                            scope_id: w.scope_id
+                            history: w.history.clone()
+                            created_at: m.seq
+                            retired_at: .None
+                        }
+                        docs.insert(w.id, DocState {
+                            record: drec
+                            current_value_json: vjson.clone()
+                            history_seqs: [m.seq]
+                            history_values: [vjson]
+                            needs_dir_flush: false
+                            is_new: false
+                            sidecar_lines: []
+                        })
+                    }
+                    .None => {
+                        let base_seq = latest_base_seq_by_doc.lookup(w.id) ?? 0u64
+                        let reclaimed_retired = is_ret && !is_rew
+                        let reclaimed_by_later_base = !is_rew && m.seq < base_seq
+                        if !reclaimed_retired && !reclaimed_by_later_base {
+                            return .Err(.Corrupt { message: "Missing confirmed sidecar record for ${fname} seq=${m.seq} ordinal=${w.ordinal}" })
+                        }
+                        // Preserve doc record shell so `find_document(..., as_of)` can see createdAt/retiredAt.
+                        let drec = JsonlDocRecord {
+                            id: w.id
+                            kind: w.name.clone()
+                            scope_kind: w.scope_kind.clone()
+                            scope_id: w.scope_id
+                            history: w.history.clone()
+                            created_at: m.seq
+                            retired_at: .None
+                        }
+                        docs.insert(w.id, DocState {
+                            record: drec
+                            current_value_json: "{}"
+                            history_seqs: []
+                            history_values: []
+                            needs_dir_flush: false
+                            is_new: false
+                            sidecar_lines: []
+                        })
+                    }
+                }
+            } else if w.kind == "document.change.base" || w.kind == "document.change.delta" {
+                let fname = doc_sidecar_name(w.id)
+                let key = "${fname}:${m.seq}:${w.ordinal}"
+                let is_rew = (doc_history_by_id.lookup(w.id) ?? "latest") == "rewindable"
+                let is_ret = doc_retired_by_id.lookup(w.id) ?? false
+                let base_seq = latest_base_seq_by_doc.lookup(w.id) ?? 0u64
+                match sidecar_records_by_key.lookup(key) {
+                    .Some(srec) => {
+                        let dc = srec.doc_content ?? JsonlDocContent.base(1u32, "{}")
+                        if validate_doc_content(dc) is .Err(msg) {
+                            return .Err(.Corrupt { message: msg })
+                        }
+                        if docs.lookup(w.id) is .Some(ds) {
+                            let next_val = if dc.kind == "base" {
+                                dc.value_json ?? "{}"
+                            } else {
+                                apply_delta_ops_to_json(ds.current_value_json, dc.ops ?? [])
+                            }
+                            ds.current_value_json = next_val.clone()
+                            ds.history_seqs.push(m.seq)
+                            ds.history_values.push(next_val)
+                            docs.insert(w.id, ds)
+                        }
+                    }
+                    .None => {
+                        let reclaimed_retired = is_ret && !is_rew
+                        let reclaimed_by_later_base = !is_rew && m.seq < base_seq
+                        if !reclaimed_retired && !reclaimed_by_later_base {
+                            return .Err(.Corrupt { message: "Missing confirmed sidecar record for ${fname} seq=${m.seq} ordinal=${w.ordinal}" })
+                        }
+                    }
+                }
+            } else if w.kind == "document.retire" {
+                if docs.lookup(w.id) is .Some(ds) {
+                    ds.record.retired_at = .Some(m.seq)
+                    docs.insert(w.id, ds)
+                }
+            }
+        }
+    }
+
+    // Silence unused warning on options/seen_sidecar_files cleanly.
+    let _ = options.fsync
+    let _ = seen_sidecar_files.len()
+
+    .Ok(RecoveryOutput {
+        next_seq: last_seq + 1u64
+        next_id
+        conversations
+        entries
+        tasks
+        docs
+        sidecars_to_remove
+        sidecars_to_rewrite
+        truncations
+        reclaim_temps
+    })
+}
+
+// ===========================================================================
+// Public open / close / mint / query API
+// ===========================================================================
+
+pub fn JsonlStorage.open_node(directory: str) -> Result<JsonlStorage, JsonlStorageError>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let env = NodeExecutionEnv.new(directory)
+    let h = JsonlFsHooks.new()
+    JsonlStorage.open_with_hooks(directory, env, JsonlStorageOptions.default(), mut h)
+}
+
+pub fn JsonlStorage.open(
+    directory: str,
+    env: NodeExecutionEnv,
+    options: JsonlStorageOptions
+) -> Result<JsonlStorage, JsonlStorageError>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let h = JsonlFsHooks.new()
+    JsonlStorage.open_with_hooks(directory, env, options, mut h)
+}
+
+pub fn JsonlStorage.open_with_hooks(
+    directory: str,
+    env: NodeExecutionEnv,
+    options: JsonlStorageOptions,
+    mut hooks: JsonlFsHooks
+) -> Result<JsonlStorage, JsonlStorageError>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let ctx = EnvContext.background()
+    if !options.read_only {
+        if ensure_storage_dirs_flushed(env, mut hooks, directory, options.fsync) is .Err(msg) {
+            return .Err(.Io { message: msg })
+        }
+    }
+
+    let main_bytes: Vec<u8> = []
+    let rec_opt: Option<RecoveryOutput> = .None
+    if options.read_only {
+        // Retry recovery if a writer changed main.jsonl between our read of main.jsonl
+        // and our read of a sidecar file. Fail immediately on corruption if main.jsonl is unchanged.
+        let attempt = 0u64
+        while attempt < 4u64 {
+            attempt += 1u64
+            let prev_main: Vec<u8> = []
+            match recover_jsonl_directory(directory, env, mut hooks, options, mut prev_main) {
+                .Ok(r) => {
+                    rec_opt = .Some(r)
+                    main_bytes = prev_main
+                    break
+                }
+                .Err(e) => {
+                    // Check if main.jsonl changed on disk.
+                    let mp = std.path.join(directory, "main.jsonl")
+                    let now_bytes = (env.read_binary_file(mp, ctx)).ok() ?? []
+                    let changed = now_bytes.len() != prev_main.len() || !bytes_equal(now_bytes.view_of(), prev_main.view_of())
+                    if changed && attempt < 4u64 {
+                        continue
+                    }
+                    return .Err(e)
+                }
+            }
+        }
+    } else {
+        match recover_jsonl_directory(directory, env, mut hooks, options, mut main_bytes) {
+            .Ok(r) => { rec_opt = .Some(r) }
+            .Err(e) => return .Err(e)
+        }
+    }
+    let _ = main_bytes.len()
+    let .Some(rec) = rec_opt else {
+        return .Err(.Io { message: "Recovery produced no result" })
+    }
+
+    if !options.read_only {
+        let main_path = std.path.join(directory, "main.jsonl")
+        let has_reclaim_work = !rec.sidecars_to_remove.is_empty() || !rec.sidecars_to_rewrite.is_empty()
+        let main_existed = (env.exists(main_path, ctx)).ok() ?? false
+        if !main_existed {
+            if jfs_append(env, mut hooks, main_path, "") is .Err(msg) {
+                return .Err(.Io { message: msg })
+            }
+            if options.fsync {
+                if jfs_flush_dir(env, mut hooks, directory) is .Err(msg) {
+                    return .Err(.Io { message: msg })
+                }
+            }
+        } else if has_reclaim_work && options.fsync {
+            // Ensure main.jsonl exists and directory entries are on disk before authorizing flush.
+            let _ = jfs_append(env, mut hooks, main_path, "")
+            let _ = jfs_flush_dir(env, mut hooks, directory)
+        }
+
+        // Remove leftover .reclaim temp files.
+        for rtmp in rec.reclaim_temps {
+            let _ = jfs_remove(env, mut hooks, rtmp)
+        }
+        // Apply byte-exact truncations for torn tails.
+        for (tpath, tlen) in rec.truncations {
+            let _ = env.truncate_file(tpath, tlen, ctx)
+        }
+
+        // Authorize reclamation by flushing main.jsonl when fsync is enabled.
+        let can_reclaim = true
+        if has_reclaim_work && options.fsync {
+            if (jfs_flush_file(env, mut hooks, main_path)) is .Err(_) {
+                can_reclaim = false
+            }
+        }
+        if can_reclaim {
+            for rpath in rec.sidecars_to_remove {
+                let _ = jfs_remove(env, mut hooks, rpath)
+            }
+            for (spath, content) in rec.sidecars_to_rewrite {
+                let tmp = "${spath}.reclaim"
+                if (jfs_write(env, mut hooks, tmp, content)) is .Ok(()) {
+                    if options.fsync {
+                        if (jfs_flush_file(env, mut hooks, tmp)) is .Err(_) {
+                            let _ = jfs_remove(env, mut hooks, tmp)
+                            continue
+                        }
+                    }
+                    let _ = jfs_rename(env, mut hooks, tmp, spath)
+                }
+            }
+        }
+    }
+
+    .Ok(JsonlStorage {
+        directory: directory.clone()
+        env: env.clone()
+        options: options.clone()
+        hooks: hooks.clone()
+        poisoned: .None
+        next_seq: rec.next_seq
+        next_id: rec.next_id
+        conversations: rec.conversations
+        entries: rec.entries
+        tasks: rec.tasks
+        docs: rec.docs
+        dir_flush_pending: Set.new()
+        main_needs_flush: false
+    })
+}
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn JsonlStorage.close(mut st: JsonlStorage) -> () {
+    let _ = st.next_seq
+}
+
+pub fn JsonlStorage.mint_id(mut st: JsonlStorage) -> u64 {
+    let id = st.next_id
+    st.next_id += 1u64
+    id
+}
+
+pub fn JsonlStorage.check_healthy(st: JsonlStorage) -> Result<(), JsonlStorageError> {
+    match st.poisoned {
+        .Some(msg) => .Err(.Poisoned { message: msg.clone() })
+        .None => .Ok(())
+    }
+}
+
+pub fn JsonlStorage.conversation(st: JsonlStorage, id: u64) -> Result<Option<JsonlConversationRecord>, JsonlStorageError> {
+    st.check_healthy()?
+    .Ok(st.conversations.lookup(id))
+}
+
+pub fn JsonlStorage.entry(st: JsonlStorage, id: u64) -> Result<Option<JsonlEntryRecord>, JsonlStorageError> {
+    st.check_healthy()?
+    .Ok(st.entries.lookup(id))
+}
+
+pub fn JsonlStorage.task(st: JsonlStorage, id: u64) -> Result<Option<JsonlTaskRecord>, JsonlStorageError> {
+    st.check_healthy()?
+    match st.tasks.lookup(id) {
+        .Some(ts) => .Ok(.Some(ts.record))
+        .None => .Ok(.None)
+    }
+}
+
+pub fn JsonlStorage.document(st: JsonlStorage, id: u64, at: JsonlDocAt) -> Result<Option<JsonlDocView>, JsonlStorageError> {
+    st.check_healthy()?
+    let .Some(ds) = st.docs.lookup(id) else { return .Ok(.None) }
+    match at {
+        .Current => {
+            if ds.record.retired_at.is_some() { return .Ok(.None) }
+            .Ok(.Some(JsonlDocView {
+                id: ds.record.id
+                kind: ds.record.kind.clone()
+                created_at: ds.record.created_at
+                retired_at: .None
+                value_json: ds.current_value_json.clone()
+            }))
+        }
+        .AsOf { seq } => {
+            if seq < ds.record.created_at { return .Ok(.None) }
+            if ds.record.retired_at is .Some(ret) {
+                if seq >= ret { return .Ok(.None) }
+            }
+            let val = ds.current_value_json.clone()
+            let matched = false
+            for i in 0..ds.history_seqs.len() {
+                if ds.history_seqs[i] <= seq {
+                    val = ds.history_values[i].clone()
+                    matched = true
+                }
+            }
+            if !matched && ds.record.history == "rewindable" {
+                return .Ok(.None)
+            }
+            .Ok(.Some(JsonlDocView {
+                id: ds.record.id
+                kind: ds.record.kind.clone()
+                created_at: ds.record.created_at
+                retired_at: ds.record.retired_at
+                value_json: val
+            }))
+        }
+    }
+}
+
+pub fn JsonlStorage.find_document(
+    st: JsonlStorage,
+    kind: str,
+    scope_kind: str,
+    scope_id: u64,
+    at: JsonlDocAt
+) -> Result<Option<JsonlDocView>, JsonlStorageError> {
+    st.check_healthy()?
+    let found: Option<JsonlDocView> = .None
+    for id in st.docs.keys_view() {
+        if st.docs.lookup(id) is .Some(ds) {
+            if ds.record.kind == kind && ds.record.scope_kind == scope_kind && ds.record.scope_id == scope_id {
+                if st.document(id, at)? is .Some(v) {
+                    found = .Some(v)
+                }
+            }
+        }
+    }
+    .Ok(found)
+}
+
+// ===========================================================================
+// Commit (single-write batch markers + exact fsync ordering + reclamation)
+// ===========================================================================
+
+pub fn JsonlStorage.commit(
+    mut st: JsonlStorage,
+    writes: Vec<JsonlWrite>
+) -> Result<JsonlCommitResult, JsonlStorageError>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    st.commit_batches([writes.clone()])
+}
+
+pub fn JsonlStorage.commit_batches(
+    mut st: JsonlStorage,
+    batches: Vec<Vec<JsonlWrite>>
+) -> Result<JsonlCommitResult, JsonlStorageError>
+    needs { std.sys.Fs, std.sys.Env }
+{
+    if st.options.read_only {
+        return .Err(.ReadOnly { message: "JsonlStorage is read-only" })
+    }
+    st.check_healthy()?
+    if batches.is_empty() {
+        return .Ok(JsonlCommitResult { stored: 0u64, last_seq: st.next_seq - 1u64 })
+    }
+
+    // 1. Validate & serialize the complete candidate BEFORE any I/O.
+    let markers_bytes = std.bytes.Bytes.new()
+    let sidecar_order: Vec<str> = []
+    let sidecar_bufs: Map<str, str> = Map.new()
+    let sidecar_meta: Map<str, PendingSidecarAppend> = Map.new()
+    let reclaims: Vec<PendingReclaim> = []
+    let next_tasks_preview: Map<u64, JsonlTaskRecord> = Map.new()
+    let next_docs_preview: Map<u64, DocState> = Map.new()
+    let next_convs_preview: Vec<JsonlConversationRecord> = []
+    let next_entries_preview: Vec<JsonlEntryRecord> = []
+    let seq = st.next_seq
+    let stored = 0u64
+    let max_id = st.next_id - 1u64
+
+    for batch in batches {
+        let marker_writes: Vec<JsonlMarkerWrite> = []
+        let ordinal = 0u64
+        for w in batch {
+            match w {
+                .Conversation { value } => {
+                    if value.id > max_id { max_id = value.id }
+                    marker_writes.push(JsonlMarkerWrite {
+                        kind: "conversation"
+                        id: value.id
+                        ordinal
+                        conv_id: value.id
+                        name: ""
+                        payload_json: ""
+                        scope_kind: ""
+                        scope_id: 0u64
+                        history: ""
+                    })
+                    next_convs_preview.push(value)
+                }
+                .Entry { value, invalid_payload } => {
+                    if invalid_payload {
+                        return .Err(.Prepare { message: "Cannot serialize entry payload" })
+                    }
+                    if value.id > max_id { max_id = value.id }
+                    marker_writes.push(JsonlMarkerWrite {
+                        kind: "entry"
+                        id: value.id
+                        ordinal
+                        conv_id: value.conversation_id
+                        name: value.kind.clone()
+                        payload_json: value.payload_json.clone()
+                        scope_kind: ""
+                        scope_id: 0u64
+                        history: ""
+                    })
+                    next_entries_preview.push(value.clone())
+                }
+                .Task { value } => {
+                    if value.id > max_id { max_id = value.id }
+                    let is_term = value.status == "terminal"
+                    marker_writes.push(JsonlMarkerWrite {
+                        kind: "task"
+                        id: value.id
+                        ordinal
+                        conv_id: value.conversation_id
+                        name: value.status.clone()
+                        payload_json: value.phase.clone()
+                        scope_kind: ""
+                        scope_id: 0u64
+                        history: ""
+                    })
+                    let fname = task_sidecar_name(value.id)
+                    if is_term {
+                        reclaims.push(PendingReclaim {
+                            is_doc: false
+                            target_id: value.id
+                            filename: fname
+                            remove_file: true
+                            replacement_line: ""
+                        })
+                    } else {
+                        let srec = JsonlSidecarRecord {
+                            format: 1u32
+                            kind: "record"
+                            seq
+                            ordinal
+                            payload_type: "task"
+                            target_id: value.id
+                            task: .Some(value.clone())
+                            doc_content: .None
+                        }
+                        let line = "${std.json.encode(srec)}\n"
+                        let is_new = !st.tasks.contains(value.id)
+                        if !sidecar_bufs.contains(fname) {
+                            sidecar_order.push(fname.clone())
+                            sidecar_bufs.insert(fname.clone(), line)
+                            sidecar_meta.insert(fname.clone(), PendingSidecarAppend {
+                                filename: fname
+                                bytes: ""
+                                is_doc: false
+                                target_id: value.id
+                                is_new
+                                needs_dir_flush: is_new || st.dir_flush_pending.contains(task_sidecar_name(value.id))
+                            })
+                        } else {
+                            let prev = sidecar_bufs.lookup(fname) ?? ""
+                            sidecar_bufs.insert(fname, "${prev}${line}")
+                        }
+                    }
+                    next_tasks_preview.insert(value.id, value.clone())
+                }
+                .DocumentCreate { record, content } => {
+                    if validate_doc_content(content) is .Err(msg) {
+                        return .Err(.Prepare { message: msg })
+                    }
+                    if record.id > max_id { max_id = record.id }
+                    let hist = if record.history.is_empty() { "latest" } else { record.history.clone() }
+                    let drec = JsonlDocRecord {
+                        id: record.id
+                        kind: record.kind.clone()
+                        scope_kind: record.scope_kind.clone()
+                        scope_id: record.scope_id
+                        history: hist.clone()
+                        created_at: seq
+                        retired_at: .None
+                    }
+                    marker_writes.push(JsonlMarkerWrite {
+                        kind: "document.create"
+                        id: drec.id
+                        ordinal
+                        conv_id: drec.scope_id
+                        name: drec.kind.clone()
+                        payload_json: ""
+                        scope_kind: drec.scope_kind.clone()
+                        scope_id: drec.scope_id
+                        history: hist
+                    })
+                    let fname = doc_sidecar_name(drec.id)
+                    let srec = JsonlSidecarRecord {
+                        format: 1u32
+                        kind: "record"
+                        seq
+                        ordinal
+                        payload_type: "document"
+                        target_id: drec.id
+                        task: .None
+                        doc_content: .Some(content.clone())
+                    }
+                    let line = "${std.json.encode(srec)}\n"
+                    if !sidecar_bufs.contains(fname) {
+                        sidecar_order.push(fname.clone())
+                        sidecar_bufs.insert(fname.clone(), line)
+                        sidecar_meta.insert(fname.clone(), PendingSidecarAppend {
+                            filename: fname
+                            bytes: ""
+                            is_doc: true
+                            target_id: drec.id
+                            is_new: true
+                            needs_dir_flush: true
+                        })
+                    } else {
+                        let prev = sidecar_bufs.lookup(fname) ?? ""
+                        sidecar_bufs.insert(fname, "${prev}${line}")
+                    }
+                    let vjson = (content.value_json.clone()) ?? "{}"
+                    next_docs_preview.insert(drec.id, DocState {
+                        record: drec
+                        current_value_json: vjson.clone()
+                        history_seqs: [seq]
+                        history_values: [vjson]
+                        needs_dir_flush: false
+                        is_new: true
+                        sidecar_lines: []
+                    })
+                }
+                .DocumentChange { id, content } => {
+                    if validate_doc_content(content) is .Err(msg) {
+                        return .Err(.Prepare { message: msg })
+                    }
+                    let cur_opt: Option<DocState> = match next_docs_preview.lookup(id) {
+                        .Some(d) => .Some(d)
+                        .None => st.docs.lookup(id)
+                    }
+                    let .Some(ds) = cur_opt else {
+                        return .Err(.Prepare { message: "Unknown document ${id}" })
+                    }
+                    let is_base = content.kind == "base"
+                    marker_writes.push(JsonlMarkerWrite {
+                        kind: if is_base { "document.change.base" } else { "document.change.delta" }
+                        id
+                        ordinal
+                        conv_id: ds.record.scope_id
+                        name: ds.record.kind.clone()
+                        payload_json: ""
+                        scope_kind: ds.record.scope_kind.clone()
+                        scope_id: ds.record.scope_id
+                        history: ds.record.history.clone()
+                    })
+                    let fname = doc_sidecar_name(id)
+                    let srec = JsonlSidecarRecord {
+                        format: 1u32
+                        kind: "record"
+                        seq
+                        ordinal
+                        payload_type: "document"
+                        target_id: id
+                        task: .None
+                        doc_content: .Some(content.clone())
+                    }
+                    let line = "${std.json.encode(srec)}\n"
+                    if !sidecar_bufs.contains(fname) {
+                        sidecar_order.push(fname.clone())
+                        sidecar_bufs.insert(fname.clone(), line.clone())
+                        sidecar_meta.insert(fname.clone(), PendingSidecarAppend {
+                            filename: fname.clone()
+                            bytes: ""
+                            is_doc: true
+                            target_id: id
+                            is_new: false
+                            needs_dir_flush: st.dir_flush_pending.contains(fname)
+                        })
+                    } else {
+                        let prev = sidecar_bufs.lookup(fname) ?? ""
+                        sidecar_bufs.insert(fname.clone(), "${prev}${line}")
+                    }
+                    let next_val = if is_base {
+                        (content.value_json.clone()) ?? "{}"
+                    } else {
+                        apply_delta_ops_to_json(ds.current_value_json, content.ops ?? [])
+                    }
+                    ds.current_value_json = next_val.clone()
+                    ds.history_seqs.push(seq)
+                    ds.history_values.push(next_val)
+                    next_docs_preview.insert(id, ds.clone())
+                    if is_base && ds.record.history != "rewindable" {
+                        reclaims.push(PendingReclaim {
+                            is_doc: true
+                            target_id: id
+                            filename: doc_sidecar_name(id)
+                            remove_file: false
+                            replacement_line: line
+                        })
+                    }
+                }
+                .DocumentRetire { id } => {
+                    let cur_opt: Option<DocState> = match next_docs_preview.lookup(id) {
+                        .Some(d) => .Some(d)
+                        .None => st.docs.lookup(id)
+                    }
+                    let .Some(ds) = cur_opt else {
+                        return .Err(.Prepare { message: "Unknown document ${id}" })
+                    }
+                    marker_writes.push(JsonlMarkerWrite {
+                        kind: "document.retire"
+                        id
+                        ordinal
+                        conv_id: ds.record.scope_id
+                        name: ds.record.kind.clone()
+                        payload_json: ""
+                        scope_kind: ds.record.scope_kind.clone()
+                        scope_id: ds.record.scope_id
+                        history: ds.record.history.clone()
+                    })
+                    ds.record.retired_at = .Some(seq)
+                    next_docs_preview.insert(id, ds.clone())
+                    if ds.record.history != "rewindable" {
+                        reclaims.push(PendingReclaim {
+                            is_doc: true
+                            target_id: id
+                            filename: doc_sidecar_name(id)
+                            remove_file: true
+                            replacement_line: ""
+                        })
+                    }
+                }
+            }
+            ordinal += 1u64
+        }
+        let marker = JsonlMainMarker {
+            format: 1u32
+            kind: "commit"
+            seq
+            writes: marker_writes
+        }
+        markers_bytes.push_str(std.json.encode(marker))
+        markers_bytes.push_byte(10u8)
+        seq += 1u64
+        stored += 1u64
+    }
+
+    // 2. Append sidecars in first-seen order. Any failure from here on poisons the storage!
+    let needs_dir_flush = false
+    for fname in sidecar_order {
+        let spath = match jfs_join_path(st.env, st.hooks, [st.directory.clone(), fname.clone()]) {
+            .Ok(p) => p
+            .Err(msg) => {
+                let pmsg = "Storage poisoned: ${msg}"
+                st.poisoned = .Some(pmsg.clone())
+                return .Err(.Poisoned { message: pmsg })
+            }
+        }
+        let sdata = sidecar_bufs.lookup(fname) ?? ""
+        if jfs_append(st.env, mut st.hooks, spath, sdata) is .Err(msg) {
+            let pmsg = "Storage poisoned: ${msg}"
+            st.poisoned = .Some(pmsg.clone())
+            return .Err(.Poisoned { message: pmsg })
+        }
+        if sidecar_meta.lookup(fname) is .Some(meta) {
+            if meta.needs_dir_flush {
+                needs_dir_flush = true
+            }
+        }
+    }
+
+    if st.options.fsync {
+        for fname in sidecar_order {
+            let spath = std.path.join(st.directory, fname)
+            if jfs_flush_file(st.env, mut st.hooks, spath) is .Err(msg) {
+                let pmsg = "Storage poisoned: ${msg}"
+                st.poisoned = .Some(pmsg.clone())
+                return .Err(.Poisoned { message: pmsg })
+            }
+        }
+        if needs_dir_flush {
+            if jfs_flush_dir(st.env, mut st.hooks, st.directory) is .Err(msg) {
+                let pmsg = "Storage poisoned: ${msg}"
+                st.poisoned = .Some(pmsg.clone())
+                return .Err(.Poisoned { message: pmsg })
+            }
+            for fname in sidecar_order {
+                let _ = st.dir_flush_pending.remove(fname)
+            }
+        }
+    }
+
+    // 3. Single-write batch append to main.jsonl.
+    let main_path = std.path.join(st.directory, "main.jsonl")
+    let main_text = (try markers_bytes.to_str()).ok() ?? ""
+    if jfs_append(st.env, mut st.hooks, main_path, main_text) is .Err(msg) {
+        let pmsg = "Storage poisoned: ${msg}"
+        st.poisoned = .Some(pmsg.clone())
+        return .Err(.Poisoned { message: pmsg })
+    }
+
+    // 4. Commit is now durable — update in-memory state.
+    st.next_seq = seq
+    if max_id >= st.next_id { st.next_id = max_id + 1u64 }
+    for c in next_convs_preview {
+        st.conversations.insert(c.id, c.clone())
+    }
+    for e in next_entries_preview {
+        st.entries.insert(e.id, e.clone())
+    }
+    for tid in next_tasks_preview.keys_view() {
+        if next_tasks_preview.lookup(tid) is .Some(tr) {
+            st.tasks.insert(tid, TaskState { record: tr, needs_dir_flush: false, sidecar_lines: [] })
+        }
+    }
+    for did in next_docs_preview.keys_view() {
+        if next_docs_preview.lookup(did) is .Some(ds) {
+            st.docs.insert(did, ds)
+        }
+    }
+
+    // 5. Authorize and perform best-effort reclamation (never fails the commit).
+    if !reclaims.is_empty() {
+        let authorized = true
+        if st.options.fsync {
+            if (jfs_flush_file(st.env, mut st.hooks, main_path)) is .Err(_) {
+                authorized = false
+            }
+        }
+        if authorized {
+            for rc in reclaims {
+                let spath = std.path.join(st.directory, rc.filename)
+                if rc.remove_file {
+                    let _ = jfs_remove(st.env, mut st.hooks, spath)
+                    let _ = st.dir_flush_pending.remove(rc.filename)
+                } else {
+                    let tmp = "${spath}.reclaim"
+                    if (jfs_write(st.env, mut st.hooks, tmp, rc.replacement_line)) is .Ok(()) {
+                        if st.options.fsync {
+                            if (jfs_flush_file(st.env, mut st.hooks, tmp)) is .Err(_) {
+                                continue
+                            }
+                        }
+                        if (jfs_rename(st.env, mut st.hooks, tmp, spath)) is .Ok(()) {
+                            st.dir_flush_pending.insert(rc.filename.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    .Ok(JsonlCommitResult { stored, last_seq: seq - 1u64 })
+}

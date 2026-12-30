@@ -228,6 +228,10 @@ pub fn InMemoryCredentialStore.modify_with_signal(
                 return .Err(ModelsError { code: "auth", message: err.clone(), cause: .Some(err.clone()) })
             }
         }
+        // If cancelled while active, hold the mutex until `f` settled and discard its result.
+        if sig.is_aborted() {
+            return .Err(ModelsError { code: "abort", message: "AbortError" })
+        }
         match next {
             .Some(cred) => {
                 if found_idx is .Some(idx) {
@@ -499,6 +503,13 @@ pub struct ModelsRuntime {
     pub models_store: InMemoryModelsStore
     pub next_signal_id: u64 = 1u64
     pub oauth_refresh_lock: std.sync.Shared<std.sync.Mutex<bool>>
+    pub virtual_models: Vec<VirtualModelDefinition> = []
+    pub classifier_models: Vec<ClassifierModel> = []
+    pub classifier_model_overrides: Vec<(str, Vec<(str, ModelOverride)>)> = []
+    pub classifier_provider_apis: Vec<(str, Vec<str>)> = []
+    pub provider_api_keys: Vec<(str, str)> = []
+    pub runtime_api_keys: Vec<(str, str)> = []
+    pub config_error: Option<str> = .None
 }
 
 pub fn ModelsRuntime.new() -> ModelsRuntime {
@@ -506,6 +517,10 @@ pub fn ModelsRuntime.new() -> ModelsRuntime {
         credentials: InMemoryCredentialStore.new(),
         models_store: InMemoryModelsStore.new(),
         oauth_refresh_lock: std.sync.Shared.new_mutex<bool>(false),
+        classifier_models: builtin_classifier_models(),
+        classifier_provider_apis: [
+            ("cloudflare-workers-ai", ["cloudflare-workers-ai-system-one"]),
+        ],
     }
 }
 
@@ -548,16 +563,47 @@ pub fn ModelsRuntime.delete_provider(mut rt: ModelsRuntime, id: str) -> () {
 }
 
 /// Safe listing across all providers or a single provider (swallows provider errors).
+/// Physical models precede virtual models for the same provider; virtual models hide
+/// physical chat models with the same ID.
 pub fn ModelsRuntime.get_models(rt: ModelsRuntime, provider_id: Option<str> = .None) -> Vec<Model> {
     let out: Vec<Model> = []
+    let seen_providers: Vec<str> = []
     for p in rt.providers {
         if provider_id is .Some(pid) {
             if p.id != pid { continue }
         }
+        seen_providers.push(p.id.clone())
+        let vms: Vec<Model> = []
+        for vd in rt.virtual_models {
+            if vd.provider == p.id {
+                vms.push(create_virtual_model(vd))
+            }
+        }
         if p.get_models() is .Ok(list) {
             for m in list {
-                out.push(m.clone())
+                let shadowed = false
+                for vm in vms {
+                    if vm.id == m.id { shadowed = true; break }
+                }
+                if !shadowed {
+                    out.push(m.clone())
+                }
             }
+        }
+        for vm in vms {
+            out.push(vm.clone())
+        }
+    }
+    for vd in rt.virtual_models {
+        if provider_id is .Some(pid) {
+            if vd.provider != pid { continue }
+        }
+        let has_p = false
+        for sp in seen_providers {
+            if sp == vd.provider { has_p = true; break }
+        }
+        if !has_p {
+            out.push(create_virtual_model(vd))
         }
     }
     out
@@ -566,14 +612,43 @@ pub fn ModelsRuntime.get_models(rt: ModelsRuntime, provider_id: Option<str> = .N
 /// Safe all-model catalog lookup (independent of chat `get_models`).
 pub fn ModelsRuntime.get_all_models(rt: ModelsRuntime, provider_id: Option<str> = .None) -> Vec<Model> {
     let out: Vec<Model> = []
+    let seen_providers: Vec<str> = []
     for p in rt.providers {
         if provider_id is .Some(pid) {
             if p.id != pid { continue }
         }
+        seen_providers.push(p.id.clone())
+        let vms: Vec<Model> = []
+        for vd in rt.virtual_models {
+            if vd.provider == p.id {
+                vms.push(create_virtual_model(vd))
+            }
+        }
         if p.get_all_models() is .Ok(list) {
             for m in list {
-                out.push(m.clone())
+                let shadowed = false
+                for vm in vms {
+                    if vm.id == m.id { shadowed = true; break }
+                }
+                if !shadowed {
+                    out.push(m.clone())
+                }
             }
+        }
+        for vm in vms {
+            out.push(vm.clone())
+        }
+    }
+    for vd in rt.virtual_models {
+        if provider_id is .Some(pid) {
+            if vd.provider != pid { continue }
+        }
+        let has_p = false
+        for sp in seen_providers {
+            if sp == vd.provider { has_p = true; break }
+        }
+        if !has_p {
+            out.push(create_virtual_model(vd))
         }
     }
     out
@@ -656,6 +731,8 @@ pub fn ModelsRuntime.check_auth_with_signal(
 }
 
 /// Lists models belonging to providers with configured auth (without refreshing OAuth).
+/// Virtual-only providers are available immediately; virtual models on physical providers
+/// follow that provider's auth availability.
 pub fn ModelsRuntime.get_available(
     mut rt: ModelsRuntime,
     provider_id: Option<str> = .None
@@ -674,6 +751,14 @@ pub fn ModelsRuntime.get_available(
             for m in rt.get_models(.Some(pid.clone())) {
                 out.push(m.clone())
             }
+        }
+    }
+    for vd in rt.virtual_models {
+        if provider_id is .Some(pid) {
+            if vd.provider != pid { continue }
+        }
+        if rt.find_provider_idx(vd.provider).is_none() {
+            out.push(create_virtual_model(vd))
         }
     }
     .Ok(out)
@@ -1131,15 +1216,25 @@ pub fn ModelsRuntime.refresh(
     res
 }
 
-/// Streams a completion through the registered provider, assembling model headers only for
-/// model auth, running `transform_headers` at most once (without forwarding it), and returning
-/// an in-band error event stream for unknown providers instead of failing.
+/// Streams a completion through the registered provider, routing virtual models cleanly,
+/// refusing unrouted virtual models, not forwarding caller credentials across providers,
+/// assembling model headers only for model auth, and running `transform_headers` at most once.
 pub fn ModelsRuntime.stream_simple(
     mut rt: ModelsRuntime,
     model: Model,
     opts: RuntimeStreamOptions = RuntimeStreamOptions {},
     now_ms: i64 = 1_000_000
 ) -> (Vec<AiEvent>, AssistantMessage) {
+    if is_virtual_model(model) {
+        let err_msg = AssistantMessage {
+            api: model.api,
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            stop_reason: .Error,
+            error_message: .Some("Virtual model ${model.provider}/${model.id} must be routed before streaming"),
+        }
+        return ([.Error { reason: .Error, message: err_msg.clone() }], err_msg)
+    }
     let .Some(idx) = rt.find_provider_idx(model.provider) else {
         let err_msg = AssistantMessage {
             api: model.api,
@@ -1205,4 +1300,613 @@ pub fn ModelsRuntime.stream_simple(
         stop_reason: .Stop,
     }
     ([.Start { partial: done.clone() }, .Done { reason: .Stop, message: done.clone() }], done)
+}
+
+// ============================================================================
+// Virtual Models (`virtual-models.test.ts`)
+// ============================================================================
+
+pub const VIRTUAL_MODEL_API: str = "pi-virtual"
+pub const VIRTUAL_MODEL_STATE_ENTRY: str = "pi.virtual-model-state"
+
+/// Returns whether `model` is a virtual router entry.
+pub fn is_virtual_model(model: Model) -> bool {
+    model.is_virtual
+}
+
+/// Physical model and thinking level recorded on a prior response or failed request.
+@derive(Eq, Show)
+pub struct RoutedModelSnapshot {
+    pub model: Model
+    pub thinking_level: Option<ThinkingLevel> = .None
+}
+
+/// Failed request metadata passed on `retry` routes.
+@derive(Eq, Show)
+pub struct FailedRouteSnapshot {
+    pub model: Model
+    pub thinking_level: Option<ThinkingLevel> = .None
+    pub message: AssistantMessage
+}
+
+/// Request context passed to a virtual model's `route` callback.
+@derive(Eq, Show)
+pub struct ModelRouteRequest {
+    pub model: Model
+    pub thinking_level: ThinkingLevel
+    /// `"user"` | `"continuation"` | `"retry"` | `"direct"`
+    pub reason: str
+    pub previous: Option<RoutedModelSnapshot> = .None
+    pub failed: Option<FailedRouteSnapshot> = .None
+    pub messages: Vec<Message> = []
+}
+
+/// Target physical model and thinking level chosen by a virtual model router.
+@derive(Eq, Show)
+pub struct ModelRoute {
+    pub model: Model
+    pub thinking_level: ThinkingLevel
+}
+
+/// Definition registered with `ModelsRuntime.register_virtual_model`.
+pub struct VirtualModelDefinition {
+    pub provider: str
+    pub id: str
+    pub name: str
+    pub thinking_levels: Vec<ThinkingLevel> = [.Off]
+    pub context_window: u64 = 0u64
+    pub max_tokens: u64 = 0u64
+    pub supports_images: bool = true
+    pub route: fn(ModelRouteRequest) -> std.Result<ModelRoute, str>
+}
+
+/// Minimal session branch entry for `get_branch_selection`.
+@derive(Eq, Show)
+pub enum BranchSelectionEntry {
+    ModelChange { provider: str, model_id: str }
+    AssistantMsg { provider: str, model_id: str, is_virtual: bool, stop_reason: StopReason = .Stop }
+    Other
+}
+
+/// Builds the catalog entry for a virtual model definition.
+pub fn create_virtual_model(def: VirtualModelDefinition) -> Model {
+    let all_levels: Vec<ThinkingLevel> = [.Off, .Minimal, .Low, .Medium, .High, .XHigh, .Max]
+    let tmap: Vec<(str, Option<str>)> = []
+    let reasoning = false
+    for lvl in all_levels {
+        let supported = false
+        for allowed in def.thinking_levels {
+            if allowed == lvl { supported = true; break }
+        }
+        if supported && lvl != .Off { reasoning = true }
+        let k = ThinkingLevel.as_str(lvl)
+        if supported {
+            tmap.push((k.clone(), .Some(k)))
+        } else {
+            tmap.push((k, .None))
+        }
+    }
+    Model {
+        id: def.id.clone(),
+        name: def.name.clone(),
+        api: .Custom,
+        provider: def.provider.clone(),
+        base_url: "",
+        reasoning,
+        supports_images: def.supports_images,
+        context_window: def.context_window,
+        max_tokens: def.max_tokens,
+        thinking_level_map: tmap,
+        is_virtual: true,
+    }
+}
+
+/// Finds the latest successful (non-error, non-aborted) assistant message.
+pub fn find_latest_successful_response(messages: Vec<Message>) -> Option<AssistantMessage> {
+    let i = messages.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if messages[i] is .Assistant { msg } {
+            if msg.stop_reason != .Error && msg.stop_reason != .Aborted {
+                return .Some(msg.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn branch_find_last_model_change(branch: Vec<BranchSelectionEntry>, before: u64) -> Option<(str, str)> {
+    let i = before
+    while i > 0u64 {
+        i = i - 1u64
+        if branch[i] is .ModelChange { provider, model_id } {
+            return .Some((provider.clone(), model_id.clone()))
+        }
+    }
+    .None
+}
+
+/// Resolves the active model selection on a session branch, looking up AT MOST the last `model_change`.
+pub fn get_branch_selection(
+    branch: Vec<BranchSelectionEntry>,
+    lookup_model: (str, str) -> Option<Model>
+) -> Option<(str, str)> {
+    let i = branch.len()
+    while i > 0u64 {
+        i = i - 1u64
+        match branch[i] {
+            .ModelChange { provider, model_id } => {
+                return .Some((provider.clone(), model_id.clone()))
+            }
+            .AssistantMsg { provider, model_id, is_virtual, .. } => {
+                if is_virtual { continue }
+                let response = (provider.clone(), model_id.clone())
+                if branch_find_last_model_change(branch, i) is .Some(change) {
+                    if lookup_model(change.0.clone(), change.1.clone()) is .Some(m) {
+                        if is_virtual_model(m) {
+                            return .Some(change)
+                        }
+                    }
+                }
+                return .Some(response)
+            }
+            .Other => ()
+        }
+    }
+    .None
+}
+
+/// Registers a virtual model under `def.provider`, rejecting conflicts with existing physical models.
+pub fn ModelsRuntime.register_virtual_model(
+    mut rt: ModelsRuntime,
+    move def: VirtualModelDefinition
+) -> std.Result<(), str> {
+    if rt.find_provider_idx(def.provider) is .Some(idx) {
+        if rt.providers[idx].get_models() is .Ok(list) {
+            for m in list {
+                if !is_virtual_model(m) && m.id == def.id {
+                    return .Err("Virtual model ${def.provider}/${def.id} conflicts with a physical model")
+                }
+            }
+        }
+    }
+    for i in 0..rt.virtual_models.len() {
+        if rt.virtual_models[i].provider == def.provider && rt.virtual_models[i].id == def.id {
+            rt.virtual_models[i] = move def
+            return .Ok(())
+        }
+    }
+    rt.virtual_models.push(move def)
+    .Ok(())
+}
+
+/// Removes a registered virtual model by `(provider, id)`.
+pub fn ModelsRuntime.unregister_virtual_model(mut rt: ModelsRuntime, provider: str, id: str) -> () {
+    let i = 0u64
+    while i < rt.virtual_models.len() {
+        if rt.virtual_models[i].provider == provider && rt.virtual_models[i].id == id {
+            let _ = (try rt.virtual_models.remove(i)).ok()
+        } else {
+            i = i + 1u64
+        }
+    }
+}
+
+priv fn mr_find_physical_model(rt: ModelsRuntime, provider: str, id: str) -> Option<Model> {
+    let .Some(idx) = rt.find_provider_idx(provider) else { return .None }
+    if rt.providers[idx].get_models() is .Ok(list) {
+        for m in list {
+            if !is_virtual_model(m) && m.id == id {
+                return .Some(m.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Resolves a virtual model using an explicit capturing route callback (matches `ModelRoute`).
+pub fn ModelsRuntime.resolve_model_with(
+    rt: ModelsRuntime,
+    model: Model,
+    messages: Vec<Message>,
+    reason: str,
+    thinking_level: ThinkingLevel,
+    failed: Option<AssistantMessage>,
+    route_fn: ModelRouteRequest -> std.Result<ModelRoute, str>
+) -> std.Result<ModelRoute, str> {
+    if !is_virtual_model(model) {
+        return .Ok(ModelRoute {
+            model: model.clone(),
+            thinking_level: clamp_thinking_for_model(model, thinking_level),
+        })
+    }
+    let previous: Option<RoutedModelSnapshot> = .None
+    if find_latest_successful_response(messages.clone()) is .Some(prev_msg) {
+        if mr_find_physical_model(rt, prev_msg.provider, prev_msg.model) is .Some(pm) {
+            previous = .Some(RoutedModelSnapshot { model: pm })
+        }
+    }
+    let failed_snap: Option<FailedRouteSnapshot> = .None
+    if failed is .Some(fm) {
+        if mr_find_physical_model(rt, fm.provider, fm.model) is .Some(f_pm) {
+            failed_snap = .Some(FailedRouteSnapshot { model: f_pm, message: fm.clone() })
+        }
+    }
+    let req = ModelRouteRequest {
+        model: model.clone(),
+        thinking_level,
+        reason: reason.clone(),
+        previous,
+        failed: failed_snap,
+        messages: messages.clone(),
+    }
+    let chosen = route_fn(req)?
+    if is_virtual_model(chosen.model) || mr_find_physical_model(rt, chosen.model.provider, chosen.model.id).is_none() {
+        return .Err("Virtual model ${model.provider}/${model.id} routed to ${chosen.model.provider}/${chosen.model.id}, which is not a physical model")
+    }
+    .Ok(ModelRoute {
+        model: chosen.model.clone(),
+        thinking_level: clamp_thinking_for_model(chosen.model, chosen.thinking_level),
+    })
+}
+
+/// Resolves a virtual model selection to a physical model and clamped thinking level.
+/// Rejects routes pointing to virtual or unknown models.
+pub fn ModelsRuntime.resolve_model(
+    rt: ModelsRuntime,
+    model: Model,
+    messages: Vec<Message>,
+    reason: str,
+    thinking_level: ThinkingLevel,
+    failed: Option<AssistantMessage> = .None
+) -> std.Result<ModelRoute, str> {
+    if !is_virtual_model(model) {
+        return .Ok(ModelRoute {
+            model: model.clone(),
+            thinking_level: clamp_thinking_for_model(model, thinking_level),
+        })
+    }
+    let found_fn: Option<fn(ModelRouteRequest) -> std.Result<ModelRoute, str>> = .None
+    for vd in rt.virtual_models {
+        if vd.provider == model.provider && vd.id == model.id {
+            found_fn = .Some(vd.route)
+            break
+        }
+    }
+    let .Some(route_fn) = found_fn else {
+        return .Err("Virtual model ${model.provider}/${model.id} is not registered")
+    }
+    rt.resolve_model_with(model, messages, reason, thinking_level, failed) { req =>
+        match route_fn(req.clone()) {
+            .Ok(r) => .Ok(ModelRoute { model: r.model.clone(), thinking_level: r.thinking_level })
+            .Err(e) => .Err(e.clone())
+        }
+    }
+}
+
+/// Completes a direct call on a virtual or physical model:
+/// - routes virtual models with reason `"direct"`
+/// - clamps requested `max_tokens` to the routed model's `max_tokens`
+/// - drops caller `api_key` and `headers` when routed to a different provider
+pub fn ModelsRuntime.complete_simple(
+    mut rt: ModelsRuntime,
+    model: Model,
+    messages: Vec<Message>,
+    opts: RuntimeStreamOptions = RuntimeStreamOptions {},
+    reasoning: ThinkingLevel = .Off,
+    max_tokens: Option<u64> = .None,
+    now_ms: i64 = 1_000_000
+) -> (AssistantMessage, Option<u64>) {
+    let target_model = model.clone()
+    let eff_opts = opts.clone()
+    if is_virtual_model(model) {
+        let routed = match rt.resolve_model(model.clone(), messages, "direct", reasoning) {
+            .Ok(r) => r
+            .Err(err) => {
+                return (AssistantMessage {
+                    api: model.api,
+                    provider: model.provider.clone(),
+                    model: model.id.clone(),
+                    stop_reason: .Error,
+                    error_message: .Some(err),
+                }, .None)
+            }
+        }
+        target_model = routed.model
+        if target_model.provider != model.provider {
+            eff_opts.api_key = .None
+            eff_opts.headers = []
+        }
+    }
+    let clamped_max: Option<u64> = match max_tokens {
+        .Some(mt) => {
+            if target_model.max_tokens > 0u64 && mt > target_model.max_tokens {
+                .Some(target_model.max_tokens)
+            } else {
+                .Some(mt)
+            }
+        }
+        .None => .None
+    }
+    let (_, msg) = rt.stream_simple(target_model, eff_opts, now_ms)
+    (msg, clamped_max)
+}
+
+// ============================================================================
+// Runtime Classifiers (`model-runtime-classifiers.test.ts`)
+// ============================================================================
+
+/// Validates that an extension chat model does not use a classifier API without a custom stream handler.
+pub fn validate_extension_chat_model_api(api: str, has_custom_stream_simple: bool) -> std.Result<(), str> {
+    if !has_custom_stream_simple && is_classifier_api(api) {
+        return .Err("\"$api\" is a classifier API. Set \"type\": \"classifier\".")
+    }
+    .Ok(())
+}
+
+/// Sets a runtime API key override for `provider` (used by chat and classifier calls).
+pub fn ModelsRuntime.set_runtime_api_key(mut rt: ModelsRuntime, provider: str, key: str) -> () {
+    for i in 0..rt.runtime_api_keys.len() {
+        if rt.runtime_api_keys[i].0 == provider {
+            rt.runtime_api_keys[i] = (provider.clone(), key.clone())
+            return ()
+        }
+    }
+    rt.runtime_api_keys.push((provider.clone(), key.clone()))
+}
+
+priv fn mr_get_classifier_api_key(rt: ModelsRuntime, provider: str) -> Option<str> {
+    for p in rt.runtime_api_keys {
+        if p.0 == provider && !p.1.is_empty() { return .Some(p.1.clone()) }
+    }
+    for p in rt.provider_api_keys {
+        if p.0 == provider && !p.1.is_empty() { return .Some(p.1.clone()) }
+    }
+    if rt.credentials.read(provider) is .Ok(.Some(.ApiKey { key, .. })) && !key.is_empty() {
+        return .Some(key)
+    }
+    .None
+}
+
+priv fn mr_apply_classifier_override(m: ClassifierModel, ov: ModelOverride) -> ClassifierModel {
+    let out = m.clone()
+    if ov.name is .Some(n) { out.name = n.clone() }
+    if ov.context_window is .Some(cw) { out.context_window = cw }
+    if ov.base_url is .Some(bu) { out.base_url = bu.clone() }
+    if ov.input_limits_json is .Some(il) { out.input_limits_json = .Some(il.clone()) }
+    if ov.compat.image_input is .Some(ii) { out.image_input = ii.clone() }
+    if ov.compat.send_image_opt_in_header is .Some(si) { out.send_image_opt_in_header = .Some(si) }
+    if !ov.headers.is_empty() {
+        out.headers = merge_headers(out.headers, ov.headers)
+    }
+    out
+}
+
+/// Lists all classifier models (separate from chat `get_models`).
+pub fn ModelsRuntime.get_classifier_models(
+    rt: ModelsRuntime,
+    provider_id: Option<str> = .None
+) -> Vec<ClassifierModel> {
+    let out: Vec<ClassifierModel> = []
+    for cm in rt.classifier_models {
+        if provider_id is .Some(pid) {
+            if cm.provider != pid { continue }
+        }
+        out.push(cm.clone())
+    }
+    out
+}
+
+/// Looks up one classifier model by `(provider_id, id)`.
+pub fn ModelsRuntime.get_classifier_model(
+    rt: ModelsRuntime,
+    provider_id: str,
+    id: str
+) -> Option<ClassifierModel> {
+    for cm in rt.classifier_models {
+        if cm.provider == provider_id && cm.id == id {
+            return .Some(cm.clone())
+        }
+    }
+    .None
+}
+
+/// Lists classifier models whose provider has configured auth.
+pub fn ModelsRuntime.get_available_classifiers(
+    rt: ModelsRuntime,
+    provider_id: Option<str> = .None
+) -> Vec<ClassifierModel> {
+    let out: Vec<ClassifierModel> = []
+    for cm in rt.classifier_models {
+        if provider_id is .Some(pid) {
+            if cm.provider != pid { continue }
+        }
+        if mr_get_classifier_api_key(rt, cm.provider).is_some() {
+            out.push(cm.clone())
+        }
+    }
+    out
+}
+
+/// Loads `models.json` into `ModelsRuntime`, preserving built-in classifier compat when
+/// provider `compat` has no System One fields, applying `classifierModelOverrides` only to
+/// classifiers, and `modelOverrides` only to chat models.
+pub fn ModelsRuntime.load_models_json(mut rt: ModelsRuntime, raw: str) -> () {
+    let cat = match try parse_models_json(raw) {
+        .Ok(c) => c
+        .Err(err) => {
+            rt.config_error = .Some(format_ai_error_body(err))
+            return ()
+        }
+    }
+    rt.config_error = .None
+    for pc in cat.providers {
+        if pc.api_key_expr is .Some(ak) && !ak.is_empty() && !ak.starts_with("$") && !ak.starts_with("!") {
+            rt.provider_api_keys.push((pc.name.clone(), ak.clone()))
+        }
+        if !pc.classifier_model_overrides.is_empty() {
+            rt.classifier_model_overrides.push((pc.name.clone(), pc.classifier_model_overrides.clone()))
+        }
+        // Propagate provider baseUrl, headers, and System-One-only compat fields to built-in classifiers.
+        for i in 0..rt.classifier_models.len() {
+            if rt.classifier_models[i].provider == pc.name {
+                if !pc.base_url.is_empty() {
+                    rt.classifier_models[i].base_url = pc.base_url.clone()
+                }
+                if !pc.headers.is_empty() {
+                    rt.classifier_models[i].headers = merge_headers(rt.classifier_models[i].headers, pc.headers)
+                }
+                if pc.compat.image_input is .Some(ii) {
+                    rt.classifier_models[i].image_input = ii.clone()
+                }
+                if pc.compat.send_image_opt_in_header is .Some(si) {
+                    rt.classifier_models[i].send_image_opt_in_header = .Some(si)
+                }
+            }
+        }
+        // Add or replace classifier entries by (provider, id).
+        for cm in pc.classifier_models {
+            let replaced = false
+            for i in 0..rt.classifier_models.len() {
+                if rt.classifier_models[i].provider == cm.provider && rt.classifier_models[i].id == cm.id {
+                    rt.classifier_models[i] = cm.clone()
+                    replaced = true
+                    break
+                }
+            }
+            if !replaced {
+                rt.classifier_models.push(cm.clone())
+            }
+        }
+        // Apply classifierModelOverrides (never modelOverrides!).
+        for ovp in pc.classifier_model_overrides {
+            for i in 0..rt.classifier_models.len() {
+                if rt.classifier_models[i].provider == pc.name && rt.classifier_models[i].id == ovp.0 {
+                    rt.classifier_models[i] = mr_apply_classifier_override(rt.classifier_models[i].clone(), ovp.1)
+                }
+            }
+        }
+        // Register chat models on this provider (separate from classifiers).
+        if !pc.models.is_empty() {
+            let rp = RuntimeProvider {
+                id: pc.name.clone(),
+                name: pc.name.clone(),
+                base_url: pc.base_url.clone(),
+                baseline_models: pc.models.clone(),
+            }
+            rt.set_provider(move rp)
+        }
+    }
+}
+
+/// Registers extension classifier models; `classifierModelOverrides` headers win over extension headers.
+pub fn ModelsRuntime.register_classifier_extension(
+    mut rt: ModelsRuntime,
+    provider: str,
+    api_key: Option<str>,
+    models: Vec<ClassifierModel>
+) -> () {
+    if api_key is .Some(ak) && !ak.is_empty() {
+        rt.provider_api_keys.push((provider.clone(), ak.clone()))
+    }
+    for cm in models {
+        let entry = cm.clone()
+        entry.provider = provider.clone()
+        for ov_group in rt.classifier_model_overrides {
+            if ov_group.0 == provider {
+                for ovp in ov_group.1 {
+                    if ovp.0 == entry.id {
+                        entry = mr_apply_classifier_override(entry, ovp.1)
+                    }
+                }
+            }
+        }
+        let replaced = false
+        for i in 0..rt.classifier_models.len() {
+            if rt.classifier_models[i].provider == provider && rt.classifier_models[i].id == entry.id {
+                rt.classifier_models[i] = entry.clone()
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            rt.classifier_models.push(entry)
+        }
+    }
+}
+
+priv fn mr_provider_owns_classifier_api(rt: ModelsRuntime, provider: str, api: str) -> bool {
+    for pair in rt.classifier_provider_apis {
+        if pair.0 == provider {
+            for a in pair.1 {
+                if a == api { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn mr_expand_env_placeholders(template: str, env: Vec<(str, str)>) -> str {
+    let out = template.clone()
+    for pair in env {
+        let needle = "{${pair.0}}"
+        if out.contains(needle) {
+            out = out.replace(needle, pair.1)
+        }
+    }
+    out
+}
+
+/// Builds the resolved `(url, headers, body)` for a classifier request, enforcing auth,
+/// provider-owned classifier APIs, built-in `typesafe-system-one` fallback, and unknown API errors.
+pub fn ModelsRuntime.build_classify_request(
+    rt: ModelsRuntime,
+    model: ClassifierModel,
+    ctx: ClassifierContext,
+    env: Vec<(str, str)> = []
+) -> std.Result<(str, Vec<(str, str)>, str), str> {
+    let .Some(api_key) = mr_get_classifier_api_key(rt, model.provider) else {
+        return .Err("Provider \"${model.provider}\" is not configured")
+    }
+    let owns_api = mr_provider_owns_classifier_api(rt, model.provider, model.api)
+    if !owns_api && model.api != "typesafe-system-one" && model.api != "llama-cpp-classify" {
+        return .Err("Provider \"${model.provider}\" has no classifier implementation for \"${model.api}\"")
+    }
+    let resolved_model = model.clone()
+    resolved_model.base_url = mr_expand_env_placeholders(resolved_model.base_url, env)
+    if resolved_model.api == "cloudflare-workers-ai-system-one" && owns_api {
+        let body = build_cloudflare_system_one_body_json(resolved_model.clone(), ctx)?
+        let base = resolved_model.base_url.clone()
+        while base.ends_with("/") { base = base[0u64..base.len() - 1u64].clone() }
+        let url = if base.ends_with("/ai/run") { base } else { "$base/run" }
+        let hdrs = merge_headers([("authorization", "Bearer $api_key")], resolved_model.headers)
+        return .Ok((url, hdrs, body))
+    }
+    .Ok(build_system_one_request(resolved_model, ctx, api_key))
+}
+
+/// Runs a classifier request over HTTP (using `marrow.sys.user_endpoint_stream_config(url)`).
+pub fn ModelsRuntime.classify_http(
+    rt: ModelsRuntime,
+    model: ClassifierModel,
+    ctx: ClassifierContext,
+    env: Vec<(str, str)> = []
+) -> ClassifierResult
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+{
+    let (url, hdrs, body) = match rt.build_classify_request(model.clone(), ctx, env) {
+        .Ok(r) => r
+        .Err(msg) => return ClassifierResult { stop_reason: .Error, error_message: .Some(msg) }
+    }
+    let res = try r2_http_post_json(url, hdrs, body)
+    match res {
+        .Ok((status, text)) => {
+            if status >= 200u16 && status < 300u16 {
+                parse_system_one_response(model, text)
+            } else {
+                ClassifierResult { stop_reason: .Error, error_message: .Some("Classifier error ($status): $text") }
+            }
+        }
+        .Err(err) => ClassifierResult { stop_reason: .Error, error_message: .Some(format_ai_error_body(err)) }
+    }
 }

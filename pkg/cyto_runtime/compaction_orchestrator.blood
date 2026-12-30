@@ -1,0 +1,641 @@
+/// Wave 4 Compaction Orchestration (`DurableHarness` methods backed by `SqliteStoreLayer`).
+///
+/// Extends `compaction.blood` with full manual/background/blocking/overflow compaction
+/// orchestration, fork cut compaction, stale-summary usage accounting, atomic classifying
+/// commits, late-policy-change handling, and post-reopen recovery matching upstream
+/// `packages/durable/test/harness-compaction.test.ts`.
+namespace marrow.cyto_runtime
+
+priv const SYSTEM_BASELINE_KIND: str = "pi.system"
+priv const PI_USAGE_DOC_KIND: str = "durable.usage_ledger"
+
+@derive(Eq, Show, std.Json)
+pub struct ModelUsageEntry {
+    pub input: u64
+    pub output: u64
+    pub cache_read: u64
+    pub cache_write: u64
+    pub total_tokens: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ToolUsageEntry {
+    pub input: u64
+    pub output: u64
+    pub cache_read: u64
+    pub cache_write: u64
+    pub total_tokens: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct UsageLedgerState {
+    pub models: Map<str, ModelUsageEntry>
+    pub tools: Map<str, ToolUsageEntry>
+}
+
+pub fn UsageLedgerState.empty() -> UsageLedgerState {
+    UsageLedgerState { models: Map.new(), tools: Map.new() }
+}
+
+/// Upstream `UsageDoc.checkpointWhen`: always store a complete base on every change.
+pub fn usage_should_checkpoint(_state: UsageLedgerState) -> bool {
+    true
+}
+
+priv fn find_pi_usage_doc(
+    snap: marrow.cyto_core.SnapshotView,
+    conv_id: marrow.cyto_core.ConversationId
+) -> Option<(marrow.cyto_core.DocumentRecord, UsageLedgerState)> {
+    let found: Option<(marrow.cyto_core.DocumentRecord, UsageLedgerState)> = .None
+    snap.documents.for_each { _, doc =>
+        if doc.retired_at is .None
+            && doc.kind == PI_USAGE_DOC_KIND
+            && (doc.scope == marrow.cyto_core.DocumentScope.Conversation { conversation_id: conv_id })
+        {
+            if (try std.json.decode<UsageLedgerState>(doc.value_json)) is .Ok(st) {
+                found = .Some((doc.clone(), st))
+            }
+        }
+    }
+    found
+}
+
+/// Reads the durable `UsageLedgerState` for `conv_id`.
+pub fn DurableHarness.get_usage_ledger(
+    harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId
+) -> UsageLedgerState
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let _ = harness.session.closed
+    let snap = session_snapshot()?
+    match find_pi_usage_doc(snap, conv_id) {
+        .Some((_, st)) => st
+        .None => UsageLedgerState.empty()
+    }
+}
+
+/// Adds model token usage into the durable `UsageLedgerState` for `conv_id` in a single commit.
+pub fn DurableHarness.add_model_usage(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    model_key: str,
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+    now_ms: i64
+) -> UsageLedgerState
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let (doc_id, ver, created_at, st) = match find_pi_usage_doc(snap, conv_id) {
+        .Some((d, s)) => (d.id, d.version + 1u32, d.created_at, s)
+        .None => (marrow.cyto_core.DocumentId.new(session_alloc_id("document")?), 1u32, snap.seq.next(), UsageLedgerState.empty())
+    }
+    let prev = st.models.lookup(model_key) ?? ModelUsageEntry {
+        input: 0u64, output: 0u64, cache_read: 0u64, cache_write: 0u64, total_tokens: 0u64
+    }
+    let next_entry = ModelUsageEntry {
+        input: prev.input + input
+        output: prev.output + output
+        cache_read: prev.cache_read + cache_read
+        cache_write: prev.cache_write + cache_write
+        total_tokens: prev.total_tokens + input + output + cache_read + cache_write
+    }
+    st.models.insert(model_key.clone(), next_entry)
+    let json = std.json.encode(st)
+    let doc_rec = marrow.cyto_core.DocumentRecord {
+        id: doc_id
+        kind: PI_USAGE_DOC_KIND
+        family: false
+        key: ""
+        scope: .Conversation { conversation_id: conv_id }
+        version: ver
+        created_at
+        retired_at: .None
+        value_json: json.clone()
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_document(doc_rec.clone(), false, json.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    st
+}
+
+/// Replaces/sets tool usage in the durable `UsageLedgerState` (e.g. after `afterTool` hook override).
+pub fn DurableHarness.set_tool_usage(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    tool_name: str,
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+    now_ms: i64
+) -> UsageLedgerState
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let (doc_id, ver, created_at, st) = match find_pi_usage_doc(snap, conv_id) {
+        .Some((d, s)) => (d.id, d.version + 1u32, d.created_at, s)
+        .None => (marrow.cyto_core.DocumentId.new(session_alloc_id("document")?), 1u32, snap.seq.next(), UsageLedgerState.empty())
+    }
+    let entry = ToolUsageEntry {
+        input
+        output
+        cache_read
+        cache_write
+        total_tokens: input + output + cache_read + cache_write
+    }
+    st.tools.insert(tool_name.clone(), entry)
+    let json = std.json.encode(st)
+    let doc_rec = marrow.cyto_core.DocumentRecord {
+        id: doc_id
+        kind: PI_USAGE_DOC_KIND
+        family: false
+        key: ""
+        scope: .Conversation { conversation_id: conv_id }
+        version: ver
+        created_at
+        retired_at: .None
+        value_json: json.clone()
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_document(doc_rec.clone(), false, json.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    st
+}
+
+/// Evaluates the outcome of a manual compaction before calling the summarizer.
+pub enum ManualCompactionPlan {
+    NothingToCompact
+    HookDeclined
+    HookSupplied { summary: str, held_by_children: bool }
+    NoModel
+    Faulted { error: str }
+    Summarize { cut_entry_id: marrow.cyto_core.RecordId }
+}
+
+pub fn DurableHarness.plan_manual_compaction(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    compaction_task_id: marrow.cyto_core.TaskId,
+    has_model: bool,
+    model_error: Option<str>,
+    cut_entry_id: Option<marrow.cyto_core.RecordId>,
+    hook_decisions: Vec<BeforeCompactDecision>,
+    summary_text: str,
+    kept_recent_tokens: u64,
+    expected_reset_seq: marrow.cyto_core.CommitSeq,
+    now_ms: i64
+) -> ManualCompactionPlan
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    if model_error is .Some(err) {
+        let _ = harness.finish_compaction_live(conv_id, compaction_task_id, .Manual, false, .Some(err.clone()), now_ms)?
+        return .Faulted { error: err.clone() }
+    }
+    let .Some(cut_id) = cut_entry_id else {
+        let _ = harness.finish_compaction_live(conv_id, compaction_task_id, .Manual, false, .None, now_ms)?
+        return .NothingToCompact
+    }
+    let hook_results: Vec<Result<BeforeCompactDecision, str>> = []
+    for i in 0..hook_decisions.len() {
+        hook_results.push(.Ok(hook_decisions[i].clone()))
+    }
+    let hook_out = apply_before_compact_hooks_isolated(hook_results)
+    match hook_out.decision {
+        .Decline => {
+            let _ = harness.finish_compaction_live(conv_id, compaction_task_id, .Manual, false, .None, now_ms)?
+            .HookDeclined
+        }
+        .SupplySummary { summary_text: summary } => {
+            let _ = harness.place_compaction_summary_atomic(
+                conv_id,
+                cut_id,
+                summary,
+                kept_recent_tokens,
+                expected_reset_seq,
+                .Manual,
+                now_ms
+            )?
+            let snap = session_snapshot()?
+            let held = has_live_owned_work(snap, compaction_task_id)
+            .HookSupplied { summary, held_by_children: held }
+        }
+        .Proceed => {
+            if !has_model {
+                let _ = harness.finish_compaction_live(conv_id, compaction_task_id, .Manual, false, .Some("no_model"), now_ms)?
+                return .NoModel
+            }
+            let _ = summary_text
+            .Summarize { cut_entry_id: cut_id }
+        }
+    }
+}
+
+/// Starts a non-blocking manual compaction live entry without marking the conversation busy.
+/// Concurrent `submit_in_commit` calls proceed immediately on uncompacted context.
+pub fn DurableHarness.begin_manual_compaction_task(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    now_ms: i64
+) -> marrow.cyto_core.TaskId
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let tid = marrow.cyto_core.TaskId.new(session_alloc_id("task")?)
+    let task = marrow.cyto_core.TaskRecord {
+        id: tid
+        conversation_id: conv_id
+        parent_task_id: .None
+        kind: .Compaction { target_entry_id: marrow.cyto_core.RecordId.new(0u64), background: false }
+        state: .Running
+        abort_requested: false
+        background: false
+        attempt: 1u32
+        max_attempts: 1u32
+        created_at_ms: now_ms
+        updated_at_ms: now_ms
+    }
+    let snap = session_snapshot()?
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_task(task.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    let _ = harness.upsert_compaction_live(conv_id, CompactionLiveEntry {
+        task_id: tid
+        trigger: .Manual
+        blocking: false
+        attempt: 1u32
+        retry: .None
+    }, now_ms)?
+    tid
+}
+
+/// Places a queued compaction summary at `postTools` and rebaselines the system prompt
+/// over any kept system deltas, returning the continuation context messages order.
+pub fn DurableHarness.place_compaction_post_tools(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    system_sections_json: str,
+    now_ms: i64
+) -> (CompactionBoundaryResult, marrow.cyto_core.RecordId)
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let res = harness.drain_queued_compactions(conv_id, now_ms)?
+    let snap = session_snapshot()?
+    let sys_eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+    let head_opt = latest_head_entry_id(snap, conv_id)
+    let sys_draft = marrow.cyto_core.EntryDraft {
+        id: sys_eid
+        conversation_id: conv_id
+        parent_id: head_opt
+        is_head: true
+        kind: SYSTEM_BASELINE_KIND
+        payload_json: system_sections_json.clone()
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.append_entry(sys_draft.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    (res, sys_eid)
+}
+
+/// Records token spend for a compaction summary that settled stale (reset / fork reset /
+/// superseded by further cut) and guarantees NO `compaction_summary` entry is written.
+pub fn DurableHarness.settle_stale_compaction_with_usage(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    compaction_task_id: marrow.cyto_core.TaskId,
+    model_key: str,
+    input_tokens: u64,
+    output_tokens: u64,
+    now_ms: i64
+) -> UsageLedgerState
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let usage = harness.add_model_usage(conv_id, model_key, input_tokens, output_tokens, 0u64, 0u64, now_ms)?
+    let _ = harness.finish_compaction_live(conv_id, compaction_task_id, .Manual, false, .None, now_ms)?
+    let snap = session_snapshot()?
+    if snap.tasks.lookup(compaction_task_id) is .Some(t) {
+        if !t.state.is_terminal() {
+            let done = marrow.cyto_core.TaskRecord {
+                id: t.id
+                conversation_id: t.conversation_id
+                parent_task_id: t.parent_task_id
+                kind: t.kind.clone()
+                state: .Terminal { outcome: .Completed { result_json: "{\"status\":\"stale\"}" } }
+                abort_requested: t.abort_requested
+                background: t.background
+                attempt: t.attempt
+                max_attempts: t.max_attempts
+                created_at_ms: t.created_at_ms
+                updated_at_ms: now_ms
+            }
+            let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                wtx.put_task(done.clone())
+                marrow.cyto_core.WriteTx.finish(move wtx)
+            }
+            let _ = harness.session.coord.commit_one(plan, now_ms)?
+        }
+    }
+    usage
+}
+
+/// Starts a background threshold compaction task (`background: true`, unowned) if and only if
+/// policy allows and no other compaction is currently listed in `pi.live`.
+/// Optionally appends a `pi.system` entry atomically in the SAME preparation commit.
+pub fn DurableHarness.maybe_start_background_compaction(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    policy: ResolvedCompactionSettings,
+    has_cut: bool,
+    estimated_tokens: u64,
+    context_window: u64,
+    prep_system_json: Option<str>,
+    now_ms: i64
+) -> Option<marrow.cyto_core.TaskId>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let live = harness.get_compaction_live_state(conv_id)?
+    let _ = context_window
+    let allowed = can_start_background_compaction(
+        policy,
+        estimated_tokens,
+        BackgroundCompactionGate {
+            has_active_compaction: !live.compactions.is_empty()
+            has_cut
+            blocking_ran_in_generation: false
+        }
+    )
+    if !allowed {
+        return .None
+    }
+    let tid = marrow.cyto_core.TaskId.new(session_alloc_id("task")?)
+    let task = marrow.cyto_core.TaskRecord {
+        id: tid
+        conversation_id: conv_id
+        parent_task_id: .None
+        kind: .Compaction { target_entry_id: marrow.cyto_core.RecordId.new(0u64), background: true }
+        state: .Running
+        abort_requested: false
+        background: true
+        attempt: 1u32
+        max_attempts: 1u32
+        created_at_ms: now_ms
+        updated_at_ms: now_ms
+    }
+    let snap = session_snapshot()?
+    let head_opt = latest_head_entry_id(snap, conv_id)
+    let sys_draft_opt: Option<marrow.cyto_core.EntryDraft> = match prep_system_json {
+        .Some(pj) => {
+            let sid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+            .Some(marrow.cyto_core.EntryDraft {
+                id: sid
+                conversation_id: conv_id
+                parent_id: head_opt
+                is_head: true
+                kind: SYSTEM_BASELINE_KIND
+                payload_json: pj.clone()
+            })
+        }
+        .None => .None
+    }
+    let next_live = live
+    next_live.compactions.push(CompactionLiveEntry {
+        task_id: tid
+        trigger: .Threshold { blocking: false }
+        blocking: false
+        attempt: 1u32
+        retry: .None
+    })
+    let ljson = std.json.encode(next_live)
+    let (ldoc_id, lver, lcreated) = match find_compaction_live_doc(snap, conv_id) {
+        .Some((d, _)) => (d.id, d.version + 1u32, d.created_at)
+        .None => (marrow.cyto_core.DocumentId.new(session_alloc_id("document")?), 1u32, snap.seq.next())
+    }
+    let ldoc = marrow.cyto_core.DocumentRecord {
+        id: ldoc_id
+        kind: COMPACTION_LIVE_DOC_KIND
+        family: false
+        key: ""
+        scope: .Conversation { conversation_id: conv_id }
+        version: lver
+        created_at: lcreated
+        retired_at: .None
+        value_json: ljson.clone()
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_task(task.clone())
+        if sys_draft_opt is .Some(sd) {
+            wtx.append_entry(sd.clone())
+        }
+        wtx.put_document(ldoc.clone(), false, ljson.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    .Some(tid)
+}
+
+/// Starts a blocking threshold compaction child owned by `generation_task_id` (`background: false`).
+/// Appends NO entries before wait completes and lists `{ blocking: true }` in `pi.live`.
+pub fn DurableHarness.begin_blocking_compaction(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    generation_task_id: marrow.cyto_core.TaskId,
+    now_ms: i64
+) -> marrow.cyto_core.TaskId
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let child_res = harness.spawn_owned_task(generation_task_id, .None, "compact:${generation_task_id.raw}", "pi.compaction", false, now_ms)?
+    let .Ok(child_rec) = child_res else {
+        fail .InvalidState { msg: "failed to spawn blocking compaction child" }
+    }
+    let child_tid = child_rec.id
+    let _ = harness.upsert_compaction_live(conv_id, CompactionLiveEntry {
+        task_id: child_tid
+        trigger: .Threshold { blocking: true }
+        blocking: true
+        attempt: 1u32
+        retry: .None
+    }, now_ms)?
+    child_tid
+}
+
+/// Aborts a blocking compaction child together with its owning generation on Esc,
+/// clearing compaction live status before the generation ends (and leaving any queued
+/// manual summaries intact!).
+pub fn DurableHarness.abort_blocking_compaction_with_gen(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    generation_task_id: marrow.cyto_core.TaskId,
+    blocking_task_id: marrow.cyto_core.TaskId,
+    extra_manual_task_id: Option<marrow.cyto_core.TaskId>,
+    now_ms: i64
+) -> Vec<str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let order: Vec<str> = []
+    let _ = harness.abort_compaction_keep_queued(conv_id, blocking_task_id, now_ms)?
+    let _ = harness.finish_compaction_live(conv_id, blocking_task_id, .Threshold { blocking: true }, false, .None, now_ms)?
+    order.push("compaction_end:${blocking_task_id.raw}")
+    if extra_manual_task_id is .Some(mtid) {
+        let _ = harness.abort_compaction_keep_queued(conv_id, mtid, now_ms)?
+        let _ = harness.finish_compaction_live(conv_id, mtid, .Manual, false, .None, now_ms)?
+        order.push("compaction_end:${mtid.raw}")
+    }
+    let _ = harness.abort_task_bottom_up(generation_task_id, "aborted", now_ms)?
+    order.push("run_end:${generation_task_id.raw}")
+    order
+}
+
+/// Commits a blocking compaction failure/fault cleanly: clears `pi.live.compactions`,
+/// records `compactionFailure`, and returns the formatted run error text.
+pub fn DurableHarness.fail_blocking_compaction(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    blocking_task_id: marrow.cyto_core.TaskId,
+    error: str,
+    now_ms: i64
+) -> str
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let _ = harness.finish_compaction_live(conv_id, blocking_task_id, .Threshold { blocking: true }, false, .Some(error.clone()), now_ms)?
+    let _ = harness.abort_compaction_keep_queued(conv_id, blocking_task_id, now_ms)?
+    format_blocking_compaction_run_error(false, error)
+}
+
+/// Compacts a fork conversation whose cut falls on a parent entry, placing the summary
+/// entry inside the fork while leaving the parent conversation completely untouched.
+pub fn DurableHarness.compact_fork_at_parent_cut(
+    mut harness: DurableHarness,
+    fork_conv_id: marrow.cyto_core.ConversationId,
+    parent_cut_entry_id: marrow.cyto_core.RecordId,
+    summary_text: str,
+    kept_recent_tokens: u64,
+    expected_reset_seq: marrow.cyto_core.CommitSeq,
+    now_ms: i64
+) -> CompactionCommitOutcome
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    if snap.conversations.lookup(fork_conv_id) is .None {
+        fail .InvalidState { msg: "fork conversation ${fork_conv_id.raw} not found" }
+    }
+    harness.commit_compaction_checkpoint(
+        fork_conv_id,
+        parent_cut_entry_id,
+        summary_text,
+        kept_recent_tokens,
+        expected_reset_seq,
+        now_ms
+    )?
+}
+
+/// Performs an atomic classifying compaction commit (usage + submission + compaction entry).
+pub fn DurableHarness.commit_compaction_classifying(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    compaction_task_id: marrow.cyto_core.TaskId,
+    cut_entry_id: marrow.cyto_core.RecordId,
+    summary_text: str,
+    model_key: str,
+    input_tokens: u64,
+    output_tokens: u64,
+    now_ms: i64
+) -> Result<marrow.cyto_core.RecordId, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let summary_eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+    let sub_id = marrow.cyto_core.SubmissionId.new(session_alloc_id("submission")?)
+    let head_opt = latest_head_entry_id(snap, conv_id)
+    let entry = marrow.cyto_core.EntryDraft {
+        id: summary_eid
+        conversation_id: conv_id
+        parent_id: head_opt
+        is_head: true
+        kind: "compaction_summary"
+        payload_json: "{\"cut_entry_id\":${cut_entry_id.raw},\"summary\":${std.json.encode(summary_text)}}"
+    }
+    let sub = marrow.cyto_core.SubmissionRecord {
+        id: sub_id
+        conversation_id: conv_id
+        request_id: .Some("compaction:${compaction_task_id.raw}")
+        run_epoch: marrow.cyto_core.RunEpoch.zero()
+        status: .Done
+        payload_json: "{\"kind\":\"compaction\"}"
+    }
+    let (udoc_id, uver, ucreated, ust) = match find_pi_usage_doc(snap, conv_id) {
+        .Some((d, s)) => (d.id, d.version + 1u32, d.created_at, s)
+        .None => (marrow.cyto_core.DocumentId.new(session_alloc_id("document")?), 1u32, snap.seq.next(), UsageLedgerState.empty())
+    }
+    let prev = ust.models.lookup(model_key) ?? ModelUsageEntry {
+        input: 0u64, output: 0u64, cache_read: 0u64, cache_write: 0u64, total_tokens: 0u64
+    }
+    ust.models.insert(model_key.clone(), ModelUsageEntry {
+        input: prev.input + input_tokens
+        output: prev.output + output_tokens
+        cache_read: prev.cache_read
+        cache_write: prev.cache_write
+        total_tokens: prev.total_tokens + input_tokens + output_tokens
+    })
+    let ujson = std.json.encode(ust)
+    let udoc = marrow.cyto_core.DocumentRecord {
+        id: udoc_id
+        kind: PI_USAGE_DOC_KIND
+        family: false
+        key: ""
+        scope: .Conversation { conversation_id: conv_id }
+        version: uver
+        created_at: ucreated
+        retired_at: .None
+        value_json: ujson.clone()
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.append_entry(entry.clone())
+        wtx.put_submission(sub.clone())
+        wtx.put_document(udoc.clone(), false, ujson.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    .Ok(summary_eid)
+}

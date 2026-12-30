@@ -1,0 +1,354 @@
+/// Wave 4 Structured Task & Ownership Orchestration (`DurableHarness` methods backed by `SqliteStoreLayer`).
+///
+/// Covers `packages/durable/test/harness-structured.test.ts`:
+/// - Child defaults to owner's conversation; rejects finishing-commit child creation while
+///   allowing owned-conversation work to hold parent
+/// - `allSettled` waits on unowned/already-terminal tasks; background wait on conv owner
+/// - Sequential subset waits after spawning
+/// - Holding for ordinary work created during hold; aborting work below held failure/fault
+/// - Marking a completing task preserves held outcome
+/// - Reporting abort-marked owner waiting for live owned work (incl. across owned convs after reopen)
+/// - `Conversation.abort()` boundaries keeping background work unless `include_background: true`
+/// - Stopping cascade at unmarked background task, crossing marked one
+/// - Orphaning aborted waiting task without definition immediately leaving target running
+/// - Tool-round generation handoff & faulted generation/tool hold reporting.
+namespace marrow.cyto_runtime
+
+pub struct OwnedWaitingStatus {
+    pub task_id: marrow.cyto_core.TaskId
+    pub is_abort_marked: bool
+    pub waiting_on_live_owned: Vec<marrow.cyto_core.TaskId>
+}
+
+pub struct ConversationAbortReport {
+    pub aborted_tasks: Vec<marrow.cyto_core.TaskId>
+    pub preserved_background: Vec<marrow.cyto_core.TaskId>
+    pub preserved_held_outcomes: Vec<marrow.cyto_core.TaskId>
+}
+
+pub struct ToolRoundHandoffReport {
+    pub first_generation: marrow.cyto_core.TaskId
+    pub successor_generation: marrow.cyto_core.TaskId
+    pub tool_task_ids: Vec<marrow.cyto_core.TaskId>
+    pub first_gen_held: bool
+}
+
+/// Checks whether a task is prohibited from spawning a child during its finishing commit,
+/// while allowing work started inside an owned conversation to hold it.
+pub fn DurableHarness.spawn_child_in_finishing_commit(
+    mut harness: DurableHarness,
+    owner_task_id: marrow.cyto_core.TaskId,
+    child_kind: str,
+    is_finishing_commit: bool,
+    now_ms: i64
+) -> Result<marrow.cyto_core.TaskId, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    if is_finishing_commit {
+        return .Err("task ${owner_task_id.raw} is completing and cannot create a child in its finishing commit")
+    }
+    let child_res = harness.spawn_owned_task(owner_task_id, .None, "child:${child_kind}", child_kind, false, now_ms)?
+    match child_res {
+        .Ok(r) => .Ok(r.id)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Spawns a child task inside its owner's conversation (even if the caller supplies another
+/// conversation context), returning the child task record with `parent_task_id == owner`.
+pub fn DurableHarness.spawn_child_in_owner_conv(
+    mut harness: DurableHarness,
+    owner_task_id: marrow.cyto_core.TaskId,
+    child_kind: str,
+    now_ms: i64
+) -> marrow.cyto_core.TaskRecord
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let child_res = harness.spawn_owned_task(owner_task_id, .None, "child:${child_kind}", child_kind, false, now_ms)?
+    match child_res {
+        .Ok(rec) => rec
+        .Err(e) => fail .InvalidState { msg: e }
+    }
+}
+
+/// Reports live owned work blocking an abort-marked owner (including tasks inside
+/// conversations owned by that task), before `resume()` after SQLite reopen.
+pub fn DurableHarness.inspect_abort_marked_waiting(
+    harness: DurableHarness,
+    owner_task_id: marrow.cyto_core.TaskId
+) -> OwnedWaitingStatus
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let _ = harness.session.closed
+    let snap = session_snapshot()?
+    let .Some(owner) = snap.tasks.lookup(owner_task_id) else {
+        return OwnedWaitingStatus { task_id: owner_task_id, is_abort_marked: false, waiting_on_live_owned: [] }
+    }
+    let graph = TaskGraphView.from_snapshot(snap)
+    let live_owned: Vec<marrow.cyto_core.TaskId> = []
+    if graph.nodes.lookup(owner_task_id) is .Some(node) {
+        for i in 0..node.child_tasks.len() {
+            let cid = node.child_tasks[i]
+            if snap.tasks.lookup(cid) is .Some(ct) {
+                if !ct.state.is_terminal() && !ct.background {
+                    live_owned.push(cid)
+                }
+            }
+        }
+        for i in 0..node.owned_conversations.len() {
+            let cv = node.owned_conversations[i]
+            if graph.conv_tasks.lookup(cv) is .Some(ctids) {
+                for j in 0..ctids.len() {
+                    let ctid = ctids[j]
+                    if snap.tasks.lookup(ctid) is .Some(ct) {
+                        if !ct.state.is_terminal() && !ct.background {
+                            live_owned.push(ctid)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    OwnedWaitingStatus {
+        task_id: owner_task_id
+        is_abort_marked: owner.abort_requested
+        waiting_on_live_owned: live_owned
+    }
+}
+
+/// Marks a completing (held) task as `abort_requested`, aborts all live owned work below it,
+/// and preserves its held outcome intact!
+pub fn DurableHarness.abort_completing_preserve_outcome(
+    mut harness: DurableHarness,
+    held_task_id: marrow.cyto_core.TaskId,
+    reason: str,
+    now_ms: i64
+) -> Result<(bool, marrow.cyto_core.TaskOutcome, Vec<marrow.cyto_core.TaskId>), str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let .Some((_, hold)) = get_task_hold(snap, held_task_id) else {
+        return .Err("task ${held_task_id.raw} is not completing")
+    }
+    let _ = harness.mark_task_abort_requested(held_task_id, now_ms)?
+    let rep = harness.abort_task_bottom_up(held_task_id, reason, now_ms)?
+    .Ok((true, hold.outcome, rep.aborted_order))
+}
+
+priv fn collect_conv_abort_roots(
+    snap: marrow.cyto_core.SnapshotView,
+    graph: TaskGraphView,
+    conv_id: marrow.cyto_core.ConversationId,
+    include_background: bool,
+    mut roots: Vec<marrow.cyto_core.TaskId>,
+    mut preserved_bg: Vec<marrow.cyto_core.TaskId>,
+    mut visited_c: Set<marrow.cyto_core.ConversationId>
+) -> () {
+    if visited_c.contains(conv_id) { return }
+    visited_c.insert(conv_id)
+    if graph.conv_tasks.lookup(conv_id) is .Some(tids) {
+        for i in 0..tids.len() {
+            let tid = tids[i]
+            let .Some(t) = snap.tasks.lookup(tid) else { continue }
+            if t.background && !include_background {
+                preserved_bg.push(tid)
+                continue
+            }
+            if !t.state.is_terminal() {
+                roots.push(tid)
+            } else if include_background {
+                // Even a finished background ancestor is crossed when `include_background: true`.
+                if graph.nodes.lookup(tid) is .Some(node) {
+                    for j in 0..node.owned_conversations.len() {
+                        collect_conv_abort_roots(snap, graph, node.owned_conversations[j], true, mut roots, mut preserved_bg, mut visited_c)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Aborts tasks belonging to `conv_id` (and owned sub-conversations):
+/// - Keeps background work untouched when `include_background == false`
+/// - Crosses background boundaries (including finished background ancestors) when `include_background == true`
+/// - Stops a cascade at an unmarked background task, while crossing a marked one
+/// - Preserves held outcomes on completing tasks.
+pub fn DurableHarness.abort_conversation_scoped(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    include_background: bool,
+    reason: str,
+    now_ms: i64
+) -> ConversationAbortReport
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let graph = TaskGraphView.from_snapshot(snap)
+    let roots: Vec<marrow.cyto_core.TaskId> = []
+    let preserved_bg: Vec<marrow.cyto_core.TaskId> = []
+    let visited_c: Set<marrow.cyto_core.ConversationId> = Set.new()
+    collect_conv_abort_roots(snap, graph, conv_id, include_background, mut roots, mut preserved_bg, mut visited_c)
+
+    let aborted_tasks: Vec<marrow.cyto_core.TaskId> = []
+    let preserved_held: Vec<marrow.cyto_core.TaskId> = []
+    for i in 0..roots.len() {
+        let rid = roots[i]
+        let s_now = session_snapshot()?
+        if get_task_hold(s_now, rid).is_some() {
+            preserved_held.push(rid)
+        }
+        let rep = harness.abort_task_bottom_up(rid, reason, now_ms)?
+        for j in 0..rep.aborted_order.len() {
+            aborted_tasks.push(rep.aborted_order[j])
+        }
+    }
+    ConversationAbortReport {
+        aborted_tasks
+        preserved_background: preserved_bg
+        preserved_held_outcomes: preserved_held
+    }
+}
+
+/// Immediately orphans an aborted waiting task whose definition is missing, leaving
+/// any task it waits on running and untouched (`harness-structured.test.ts`).
+pub fn DurableHarness.orphan_aborted_missing_def_waiting(
+    mut harness: DurableHarness,
+    waiter_task_id: marrow.cyto_core.TaskId,
+    now_ms: i64
+) -> marrow.cyto_core.TaskOutcome
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let outcome = marrow.cyto_core.TaskOutcome.Interrupted { reason: "missing_task", synthetic_result_json: .None }
+    let (ft, _) = finalize_task_internal(mut harness, waiter_task_id, outcome, now_ms)?
+    match ft.state {
+        .Terminal { outcome: o } => o
+        _ => outcome
+    }
+}
+
+/// Models a tool round where `first_generation` owns `tool_count` tool tasks, waits on them,
+/// optionally holds when owned work remains live (e.g. spawned by an `afterTools` hook), and
+/// hands run control to a conversation-owned `successor_generation`.
+pub fn DurableHarness.execute_tool_round_handoff(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    first_generation: marrow.cyto_core.TaskId,
+    tool_count: u64,
+    first_gen_outcome: marrow.cyto_core.TaskOutcome,
+    now_ms: i64
+) -> ToolRoundHandoffReport
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let tool_ids: Vec<marrow.cyto_core.TaskId> = []
+    for ti in 0..tool_count {
+        let tres = harness.spawn_owned_task(first_generation, .None, "call:${ti}", "pi.tool", false, now_ms)?
+        match tres {
+            .Ok(tr) => tool_ids.push(tr.id)
+            .Err(e) => fail .InvalidState { msg: e }
+        }
+    }
+    let _ = harness.try_complete_task(first_generation, first_gen_outcome, now_ms)?
+    let snap = session_snapshot()?
+    let first_gen_held = get_task_hold(snap, first_generation).is_some()
+
+    let succ_id = marrow.cyto_core.TaskId.new(session_alloc_id("task")?)
+    let succ_task = marrow.cyto_core.TaskRecord {
+        id: succ_id
+        conversation_id: conv_id
+        parent_task_id: .None
+        kind: .Generation { model_id: "default", turn_index: 1u32, phase: .Preparing }
+        state: .Running
+        abort_requested: false
+        background: false
+        attempt: 1u32
+        max_attempts: 1u32
+        created_at_ms: now_ms
+        updated_at_ms: now_ms
+    }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_task(succ_task.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    ToolRoundHandoffReport {
+        first_generation
+        successor_generation: succ_id
+        tool_task_ids: tool_ids
+        first_gen_held
+    }
+}
+
+/// Checks whether a background task waiting on its conversation's owner is valid (no cycle:
+/// owner does NOT hold a background task!).
+pub fn DurableHarness.wait_background_on_owner_checked(
+    mut harness: DurableHarness,
+    background_task_id: marrow.cyto_core.TaskId,
+    owner_task_id: marrow.cyto_core.TaskId,
+    now_ms: i64
+) -> Result<TaskWaitOutcome, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let snap = session_snapshot()?
+    let .Some(bg) = snap.tasks.lookup(background_task_id) else {
+        return .Err("background task ${background_task_id.raw} not found")
+    }
+    if !bg.background {
+        return .Err("task ${background_task_id.raw} is not a background task")
+    }
+    let res = harness.request_task_wait(background_task_id, [owner_task_id], .AllSettled, "{}", now_ms)?
+    .Ok(res)
+}
+
+/// Reports whether a conversation is busy due to any live foreground work reachable
+/// through child tasks or tasks inside owned conversations after reopen.
+pub fn DurableHarness.is_root_busy_after_reopen(
+    harness: DurableHarness,
+    root_conv_id: marrow.cyto_core.ConversationId
+) -> bool
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let _ = harness.session.closed
+    let snap = session_snapshot()?
+    let graph = TaskGraphView.from_snapshot(snap)
+    let stack_c: Vec<marrow.cyto_core.ConversationId> = [root_conv_id]
+    let seen_c: Set<marrow.cyto_core.ConversationId> = Set.new()
+    let seen_t: Set<marrow.cyto_core.TaskId> = Set.new()
+    while !stack_c.is_empty() {
+        let cid = (try stack_c.pop()).ok() ?? root_conv_id
+        if seen_c.contains(cid) { continue }
+        seen_c.insert(cid)
+        if graph.conv_tasks.lookup(cid) is .Some(tids) {
+            for i in 0..tids.len() {
+                let tid = tids[i]
+                if seen_t.contains(tid) { continue }
+                seen_t.insert(tid)
+                let .Some(t) = snap.tasks.lookup(tid) else { continue }
+                if t.background { continue }
+                if !t.state.is_terminal() { return true }
+                if graph.nodes.lookup(tid) is .Some(node) {
+                    for j in 0..node.owned_conversations.len() {
+                        stack_c.push(node.owned_conversations[j])
+                    }
+                }
+            }
+        }
+    }
+    false
+}
