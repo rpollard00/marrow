@@ -13,6 +13,8 @@ pub const POLICY_LOCK_DEADLINE_MS: i64 = 60000
 pub enum PolicyLayer {
     /// Device policy directory (e.g. `/etc/pi/pi.json`); its locks hold closed on failure.
     Admin
+    /// Organization policy layer; sits between Admin and Pi.
+    Organization
     /// The Pi's own `pi.json`; its locks release on failure/deadline.
     Pi
 }
@@ -20,13 +22,15 @@ pub enum PolicyLayer {
 pub fn PolicyLayer.as_str(l: PolicyLayer) -> str {
     match l {
         .Admin => "admin"
+        .Organization => "organization"
         .Pi => "pi"
     }
 }
 
 pub fn PolicyLayer.strength(l: PolicyLayer) -> u8 {
     match l {
-        .Admin => 2u8
+        .Admin => 3u8
+        .Organization => 2u8
         .Pi => 1u8
     }
 }
@@ -2252,4 +2256,926 @@ pub fn PolicyPushEngine.find_report_entry(
         }
     }
     .None
+}
+
+// ============================================================================
+// Wave 17D parity additions (`policy.test.ts` #10804-#10834):
+// - URL & command policy matchers (single URL parse per judgement)
+// - Multi-layer allow/deny compiler (`CompiledLayerRule`, `PolicyEvalNow`)
+// - `row_block`, `make_block`, `write_block`, `run_block`, `binds_server`
+// - Locked fields (`lock_refusal`, `PolicyHandle`, `check_locks_handle`)
+// - Kept-thing protection (`protects`)
+// - Messages (`block_message`, `policy_refusal`)
+// - `store_work` lifetime-signal context wrapper
+// - Wire `JudgedRow` JSON encode/decode & `policy_slice` / `same_slice`
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum ThingRunsSpec {
+    Url { url: str }
+    Command { command: str, args: Vec<str>, folder: Option<str> }
+}
+
+pub fn ThingRunsSpec.clone_runs(r: ThingRunsSpec) -> ThingRunsSpec {
+    match r {
+        .Url { url } => .Url { url: url.clone() }
+        .Command { command, args, folder } => .Command {
+            command: command.clone(),
+            args: clone_str_vec(args.view_of()),
+            folder: match folder { .Some(f) => .Some(f.clone()), .None => .None },
+        }
+    }
+}
+
+pub fn ThingRunsSpec.eq_runs(a: ThingRunsSpec, b: ThingRunsSpec) -> bool {
+    match (a, b) {
+        (.Url { url: ua }, .Url { url: ub }) => ua == ub
+        (.Command { command: ca, args: aa, folder: fa }, .Command { command: cb, args: ab, folder: fb }) => {
+            ca == cb && str_vecs_equal(aa.view_of(), ab.view_of()) && fa == fb
+        }
+        _ => false
+    }
+}
+
+@derive(Eq, Show)
+pub struct ParsedUrl {
+    pub scheme: str
+    pub host: str
+    pub port: str
+    pub path: str
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn hex_digit_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(10u8 + (b - 97u8)) }
+    if b >= 65u8 && b <= 70u8 { return .Some(10u8 + (b - 65u8)) }
+    .None
+}
+
+priv fn decode_unreserved_pct(path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(path.len())
+    let i = 0u64
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 37u8 && i + 2u64 < path.len() {
+            let h1 = hex_digit_val(path.byte(i + 1u64))
+            let h2 = hex_digit_val(path.byte(i + 2u64))
+            if h1 is .Some(hi) && h2 is .Some(lo) {
+                let ch = hi * 16u8 + lo
+                let unreserved = (ch >= 65u8 && ch <= 90u8)
+                    || (ch >= 97u8 && ch <= 122u8)
+                    || (ch >= 48u8 && ch <= 57u8)
+                    || ch == 45u8 || ch == 46u8
+                    || ch == 95u8 || ch == 126u8
+                if unreserved {
+                    out.push_byte(ch)
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => path.clone() }
+}
+
+/// Parses a URL string into `(scheme, host, normalized_port, path)`.
+/// Rejects userinfo (`@`) and missing scheme/host. Default ports 80/443 are normalized to `""`.
+pub fn parse_policy_url(raw: str) -> Option<ParsedUrl> {
+    let sep = raw.find("://") catch { NotFound { .. } => return .None }
+    let scheme = ascii_lower_str(raw[0..sep].clone())
+    if scheme != "http" && scheme != "https" { return .None }
+    let rest = raw[sep + 3u64..raw.len()].clone()
+    let path_start = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            path_start = i
+            break
+        }
+    }
+    let authority = rest[0..path_start].clone()
+    if authority.contains("@") || authority.is_empty() { return .None }
+    let host_raw = authority.clone()
+    let port_raw = ""
+    if authority.contains(":") {
+        let colon = authority.find(":") catch { NotFound { .. } => authority.len() }
+        host_raw = authority[0..colon].clone()
+        port_raw = authority[colon + 1u64..authority.len()].clone()
+    }
+    let host = ascii_lower_str(host_raw)
+    if host.is_empty() { return .None }
+    let port = if (scheme == "https" && port_raw == "443") || (scheme == "http" && port_raw == "80") {
+        ""
+    } else {
+        port_raw
+    }
+    let tail = rest[path_start..rest.len()].clone()
+    let path_end = tail.len()
+    for i in 0..tail.len() {
+        let b = tail.byte(i)
+        if b == 63u8 || b == 35u8 {
+            path_end = i
+            break
+        }
+    }
+    let path_part = if path_end == 0u64 { "/" } else { tail[0..path_end].clone() }
+    let norm_path = decode_unreserved_pct(path_part)
+    if !norm_path.starts_with("/") {
+        norm_path = "/$norm_path"
+    }
+    .Some(ParsedUrl { scheme, host, port, path: norm_path })
+}
+
+priv fn trim_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    path[0..end].clone()
+}
+
+/// Returns `true` if `candidate` matches URL `pattern` at same origin and path name boundary.
+pub fn match_parsed_url_prefix(pattern: str, candidate: ParsedUrl) -> bool {
+    let .Some(pat) = parse_policy_url(pattern) else { return false }
+    if pat.scheme != candidate.scheme || pat.host != candidate.host || pat.port != candidate.port {
+        return false
+    }
+    let pat_p = trim_trailing_slashes(pat.path)
+    let cand_p = trim_trailing_slashes(candidate.path)
+    if pat_p == "/" { return true }
+    if cand_p == pat_p { return true }
+    if cand_p.starts_with(pat_p) && cand_p.len() > pat_p.len() {
+        return cand_p.byte(pat_p.len()) == 47u8
+    }
+    false
+}
+
+priv fn folder_at_or_below(rule_folder: str, cand_folder: str) -> bool {
+    let rf = trim_trailing_slashes(rule_folder)
+    let cf = trim_trailing_slashes(cand_folder)
+    if rf == "/" { return cf.starts_with("/") }
+    if cf == rf { return true }
+    if cf.starts_with(rf) && cf.len() > rf.len() {
+        return cf.byte(rf.len()) == 47u8
+    }
+    false
+}
+
+pub fn match_policy_rule_parsed(
+    rule: ThingRunsSpec,
+    cand_runs: ThingRunsSpec,
+    parsed_cand_url: Option<ParsedUrl>,
+    home_dir: str
+) -> bool {
+    match (rule, cand_runs) {
+        (.Url { url: pat }, .Url { .. }) => {
+            match parsed_cand_url {
+                .Some(pu) => match_parsed_url_prefix(pat, pu)
+                .None => false
+            }
+        }
+        (.Command { command: rcmd, args: rargs, folder: rfolder }, .Command { command: ccmd, args: cargs, folder: cfolder }) => {
+            if rcmd != ccmd { return false }
+            if !rargs.is_empty() {
+                if cargs.len() < rargs.len() { return false }
+                for i in 0..rargs.len() {
+                    if cargs[i] != rargs[i] { return false }
+                }
+            }
+            if rfolder is .Some(rf) {
+                let effective_cf = match cfolder {
+                    .Some(cf) => cf.clone()
+                    .None => home_dir.clone()
+                }
+                if !folder_at_or_below(rf, effective_cf) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MakePolicyMode {
+    Any
+    Listed
+    None
+}
+
+@derive(Eq, Show)
+pub struct PolicyKindRule {
+    pub kind_name: str
+    pub make: MakePolicyMode
+    pub allow: Vec<ThingRunsSpec>
+    pub deny: Vec<ThingRunsSpec>
+}
+
+pub fn PolicyKindRule.clone_rule(r: PolicyKindRule) -> PolicyKindRule {
+    let al: Vec<ThingRunsSpec> = Vec.with_capacity(r.allow.len())
+    for i in 0..r.allow.len() { al.push(ThingRunsSpec.clone_runs(r.allow[i])) }
+    let dn: Vec<ThingRunsSpec> = Vec.with_capacity(r.deny.len())
+    for i in 0..r.deny.len() { dn.push(ThingRunsSpec.clone_runs(r.deny[i])) }
+    PolicyKindRule { kind_name: r.kind_name.clone(), make: r.make, allow: move al, deny: move dn }
+}
+
+@derive(Eq, Show)
+pub struct PolicyLayerRuleSet {
+    pub layer: PolicyLayer
+    pub unreadable: bool
+    pub rules: Vec<PolicyKindRule>
+}
+
+@derive(Eq, Show)
+pub struct PolicyDeclaredThing {
+    pub thing_id: str
+    pub layer: PolicyLayer
+    pub keeper: str
+    pub file: str
+    pub runs: ThingRunsSpec
+}
+
+@derive(Eq, Show)
+pub struct PolicyKeepEntry {
+    pub thing_id: str
+    pub kind_name: str
+    pub switch_field: str
+}
+
+@derive(Eq, Show)
+pub enum PolicyEvalGateKind {
+    Applying
+    HeldClosed
+}
+
+@derive(Eq, Show)
+pub struct PolicyEvalGate {
+    pub kind_name: str
+    pub by: PolicyLayer
+    pub seed: str
+    pub kind: PolicyEvalGateKind
+    pub fields: Vec<(str, Option<PolicyValue>)>
+}
+
+@derive(Eq, Show)
+pub struct PolicyEvalLock {
+    pub kind_name: str
+    pub by: PolicyLayer
+    pub seed: str
+    pub fields: Vec<(str, Option<PolicyValue>)>
+}
+
+@derive(Eq, Show)
+pub struct PolicyEvalNow {
+    pub layers: Vec<PolicyLayerRuleSet>
+    pub declared: Vec<PolicyDeclaredThing>
+    pub gates: Vec<PolicyEvalGate>
+    pub locked: Vec<PolicyEvalLock>
+    pub keeps: Vec<PolicyKeepEntry>
+    pub home_dir: str
+    pub generation: u64
+    pub rules_version: u64
+}
+
+@derive(Eq, Show)
+pub struct PolicyKindFacts {
+    pub kind_name: str
+    pub iface_name: Option<str>
+    pub has_runs: bool
+    pub seeded: bool
+    pub registered: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum JudgedRunsState {
+    Set
+    Changing
+    Unjudged
+}
+
+@derive(Eq, Show)
+pub struct JudgedRow {
+    pub thing_id: str
+    pub runs_state: JudgedRunsState
+    pub runs: Option<ThingRunsSpec>
+    pub kept_by: str
+    pub kept_file: str
+}
+
+@derive(Eq, Show)
+pub struct PolicyBlock {
+    pub reason: str
+    pub by: Option<PolicyLayer>
+}
+
+@derive(Eq, Show)
+pub struct PolicyBlockMessage {
+    pub key: str
+    pub params: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct PolicyEvalRefusal {
+    pub code: str
+    pub message: PolicyBlockMessage
+}
+
+@derive(Eq, Show)
+pub struct PolicyRunTarget {
+    pub block: Option<PolicyBlock>
+    pub runs: Option<ThingRunsSpec>
+}
+
+@derive(Eq, Show)
+pub struct PolicyWriter {
+    pub is_keeper: bool
+    pub keeper: str
+    pub file: str
+    pub generation: u64
+}
+
+@derive(Eq, Show)
+pub struct PolicyKeptClaim {
+    pub keeper: str
+    pub file: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum PolicyMakeSource {
+    Wire
+    Server
+}
+
+@derive(Eq, Show)
+pub struct PolicySlice {
+    pub kind_name: str
+    pub rules_sig: str
+    pub gate_sig: str
+    pub lock_sig: str
+}
+
+pub fn PolicyEvalNow.has_any_restriction(n: PolicyEvalNow) -> bool {
+    for i in 0..n.layers.len() {
+        if n.layers[i].unreadable { return true }
+        if !n.layers[i].rules.is_empty() { return true }
+    }
+    !n.gates.is_empty() || !n.locked.is_empty()
+}
+
+pub fn PolicyEvalNow.unreadable_layer(n: PolicyEvalNow) -> Option<PolicyLayer> {
+    for i in 0..n.layers.len() {
+        if n.layers[i].unreadable {
+            return .Some(n.layers[i].layer)
+        }
+    }
+    .None
+}
+
+priv fn find_declared(n: PolicyEvalNow, thing_id: str) -> Option<PolicyDeclaredThing> {
+    for i in 0..n.declared.len() {
+        if n.declared[i].thing_id == thing_id {
+            let d = n.declared[i]
+            return .Some(PolicyDeclaredThing {
+                thing_id: d.thing_id.clone(),
+                layer: d.layer,
+                keeper: d.keeper.clone(),
+                file: d.file.clone(),
+                runs: ThingRunsSpec.clone_runs(d.runs),
+            })
+        }
+    }
+    .None
+}
+
+priv fn find_eval_gate(n: PolicyEvalNow, kind_name: str) -> Option<PolicyEvalGate> {
+    for i in 0..n.gates.len() {
+        if n.gates[i].kind_name == kind_name {
+            let g = n.gates[i]
+            let fs: Vec<(str, Option<PolicyValue>)> = []
+            for j in 0..g.fields.len() {
+                fs.push((g.fields[j].0.clone(), match g.fields[j].1 { .Some(v) => .Some(PolicyValue.clone_val(v)), .None => .None }))
+            }
+            return .Some(PolicyEvalGate { kind_name: g.kind_name.clone(), by: g.by, seed: g.seed.clone(), kind: g.kind, fields: move fs })
+        }
+    }
+    .None
+}
+
+priv fn find_eval_lock(n: PolicyEvalNow, kind_name: str) -> Option<PolicyEvalLock> {
+    for i in 0..n.locked.len() {
+        if n.locked[i].kind_name == kind_name {
+            let l = n.locked[i]
+            let fs: Vec<(str, Option<PolicyValue>)> = []
+            for j in 0..l.fields.len() {
+                fs.push((l.fields[j].0.clone(), match l.fields[j].1 { .Some(v) => .Some(PolicyValue.clone_val(v)), .None => .None }))
+            }
+            return .Some(PolicyEvalLock { kind_name: l.kind_name.clone(), by: l.by, seed: l.seed.clone(), fields: move fs })
+        }
+    }
+    .None
+}
+
+priv fn matching_rules_for_layer(layer_set: PolicyLayerRuleSet, facts: PolicyKindFacts) -> Vec<PolicyKindRule> {
+    let out: Vec<PolicyKindRule> = []
+    for i in 0..layer_set.rules.len() {
+        let r = layer_set.rules[i]
+        let matches_kind = r.kind_name == facts.kind_name
+        let matches_iface = match facts.iface_name {
+            .Some(inm) => r.kind_name == inm
+            .None => false
+        }
+        if matches_kind || matches_iface {
+            out.push(PolicyKindRule.clone_rule(r))
+        }
+    }
+    out
+}
+
+priv fn eval_runs_against_layers(
+    n: PolicyEvalNow,
+    facts: PolicyKindFacts,
+    runs: ThingRunsSpec
+) -> (Option<PolicyBlock>, u64) {
+    let parse_count = 0u64
+    let parsed_url: Option<ParsedUrl> = match runs {
+        .Url { url } => {
+            parse_count = 1u64
+            parse_policy_url(url)
+        }
+        .Command { .. } => .None
+    }
+    for li in 0..n.layers.len() {
+        let ls = n.layers[li]
+        let rules = matching_rules_for_layer(ls, facts)
+        for ri in 0..rules.len() {
+            let r = rules[ri]
+            for di in 0..r.deny.len() {
+                if match_policy_rule_parsed(r.deny[di], runs, parsed_url, n.home_dir) {
+                    return (.Some(PolicyBlock { reason: "notAllowed", by: .Some(ls.layer) }), parse_count)
+                }
+            }
+            if !r.allow.is_empty() {
+                let allowed = for ai in 0..r.allow.len() {
+                    if match_policy_rule_parsed(r.allow[ai], runs, parsed_url, n.home_dir) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !allowed {
+                    return (.Some(PolicyBlock { reason: "notAllowed", by: .Some(ls.layer) }), parse_count)
+                }
+            }
+        }
+    }
+    (.None, parse_count)
+}
+
+priv fn any_restricting_runs_layer(n: PolicyEvalNow, facts: PolicyKindFacts) -> Option<PolicyLayer> {
+    for li in 0..n.layers.len() {
+        let ls = n.layers[li]
+        let rules = matching_rules_for_layer(ls, facts)
+        for ri in 0..rules.len() {
+            if !rules[ri].allow.is_empty() || !rules[ri].deny.is_empty() {
+                return .Some(ls.layer)
+            }
+        }
+    }
+    .None
+}
+
+priv fn listed_rule_layer(n: PolicyEvalNow, facts: PolicyKindFacts) -> Option<PolicyLayer> {
+    let best: Option<PolicyLayer> = .None
+    for li in 0..n.layers.len() {
+        let ls = n.layers[li]
+        let rules = matching_rules_for_layer(ls, facts)
+        for ri in 0..rules.len() {
+            if rules[ri].make == .Listed {
+                best = match best {
+                    .Some(b) => if ls.layer.strength() > b.strength() { .Some(ls.layer) } else { .Some(b) }
+                    .None => .Some(ls.layer)
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn check_listed_declaration(
+    n: PolicyEvalNow,
+    req_layer: PolicyLayer,
+    thing_id: str,
+    keeper: str,
+    file: str,
+    runs: Option<ThingRunsSpec>
+) -> Option<PolicyBlock> {
+    let .Some(decl) = find_declared(n, thing_id) else {
+        return .Some(PolicyBlock { reason: "notListed", by: .Some(req_layer) })
+    }
+    if decl.layer.strength() < req_layer.strength() {
+        return .Some(PolicyBlock { reason: "notListed", by: .Some(req_layer) })
+    }
+    if decl.keeper != keeper || decl.file != file || keeper.is_empty() || file.is_empty() {
+        return .Some(PolicyBlock { reason: "notListed", by: .Some(req_layer) })
+    }
+    match runs {
+        .Some(rv) => if !ThingRunsSpec.eq_runs(decl.runs, rv) {
+            return .Some(PolicyBlock { reason: "notListed", by: .Some(req_layer) })
+        }
+        .None => return .Some(PolicyBlock { reason: "notListed", by: .Some(req_layer) })
+    }
+    .None
+}
+
+/// Evaluates whether an existing row is blocked under `n`, returning `(block, url_parse_count)`.
+/// Parses the candidate URL at most once regardless of matcher count (`#10807`).
+pub fn row_block_counted(
+    n: PolicyEvalNow,
+    facts: Option<PolicyKindFacts>,
+    row: JudgedRow
+) -> (Option<PolicyBlock>, u64) {
+    if row.runs_state == .Changing {
+        return (.Some(PolicyBlock { reason: "checking", by: .None }), 0u64)
+    }
+    let .Some(kf) = facts else {
+        if n.has_any_restriction() {
+            return (.Some(PolicyBlock { reason: "unregistered", by: .None }), 0u64)
+        }
+        return (.None, 0u64)
+    }
+    if !kf.registered {
+        if n.has_any_restriction() {
+            return (.Some(PolicyBlock { reason: "unregistered", by: .None }), 0u64)
+        }
+        return (.None, 0u64)
+    }
+    if kf.seeded {
+        return (.None, 0u64)
+    }
+    if find_eval_gate(n, kf.kind_name) is .Some(g) {
+        if !g.seed.is_empty() && row.thing_id == g.seed {
+            let reason = match g.kind {
+                .Applying => "applying"
+                .HeldClosed => "unapplied"
+            }
+            return (.Some(PolicyBlock { reason, by: .Some(g.by) }), 0u64)
+        }
+        if g.seed.is_empty() {
+            let reason = match g.kind {
+                .Applying => "applying"
+                .HeldClosed => "unapplied"
+            }
+            return (.Some(PolicyBlock { reason, by: .Some(g.by) }), 0u64)
+        }
+        return (.Some(PolicyBlock { reason: "locked", by: .Some(g.by) }), 0u64)
+    }
+    if find_eval_lock(n, kf.kind_name) is .Some(l) {
+        if row.thing_id == l.seed {
+            return (.None, 0u64)
+        }
+        return (.Some(PolicyBlock { reason: "locked", by: .Some(l.by) }), 0u64)
+    }
+    if kf.has_runs || kf.iface_name.is_some() {
+        if n.unreadable_layer() is .Some(ul) {
+            return (.Some(PolicyBlock { reason: "invalid", by: .Some(ul) }), 0u64)
+        }
+    }
+    if listed_rule_layer(n, kf) is .Some(ll) {
+        if check_listed_declaration(n, ll, row.thing_id, row.kept_by, row.kept_file, row.runs) is .Some(b) {
+            return (.Some(b), 0u64)
+        }
+    }
+    match row.runs {
+        .Some(rv) => eval_runs_against_layers(n, kf, rv)
+        .None => {
+            if kf.has_runs {
+                if any_restricting_runs_layer(n, kf) is .Some(rl) {
+                    return (.Some(PolicyBlock { reason: "checking", by: .Some(rl) }), 0u64)
+                }
+            }
+            (.None, 0u64)
+        }
+    }
+}
+
+pub fn row_block(
+    n: PolicyEvalNow,
+    facts: Option<PolicyKindFacts>,
+    row: JudgedRow
+) -> Option<PolicyBlock> {
+    let (b, _) = row_block_counted(n, facts, row)
+    b
+}
+
+/// Returns `true` if `block` binds server code (all restriction blocks bind; lock blocks do not, `#10816`).
+pub fn binds_server(block: PolicyBlock) -> bool {
+    match block.reason {
+        "applying" => false
+        "unapplied" => false
+        "locked" => false
+        _ => true
+    }
+}
+
+/// Evaluates whether creating a thing of `facts` is blocked (`#10817`-`#10821`).
+pub fn make_block(
+    n: PolicyEvalNow,
+    facts: PolicyKindFacts,
+    thing_id: str,
+    runs: Option<ThingRunsSpec>,
+    claim: Option<PolicyKeptClaim>,
+    source: PolicyMakeSource
+) -> Option<PolicyBlock> {
+    if facts.seeded { return .None }
+    if source == .Wire {
+        if find_eval_gate(n, facts.kind_name) is .Some(g) {
+            return .Some(PolicyBlock { reason: "locked", by: .Some(g.by) })
+        }
+        if find_eval_lock(n, facts.kind_name) is .Some(l) {
+            return .Some(PolicyBlock { reason: "locked", by: .Some(l.by) })
+        }
+    }
+    if facts.has_runs || facts.iface_name.is_some() {
+        if n.unreadable_layer() is .Some(ul) {
+            return .Some(PolicyBlock { reason: "invalid", by: .Some(ul) })
+        }
+    }
+    for li in 0..n.layers.len() {
+        let ls = n.layers[li]
+        let rules = matching_rules_for_layer(ls, facts)
+        for ri in 0..rules.len() {
+            if rules[ri].make == .None {
+                return .Some(PolicyBlock { reason: "noMake", by: .Some(ls.layer) })
+            }
+        }
+    }
+    if listed_rule_layer(n, facts) is .Some(ll) {
+        let .Some(cl) = claim else {
+            return .Some(PolicyBlock { reason: "notListed", by: .Some(ll) })
+        }
+        if check_listed_declaration(n, ll, thing_id, cl.keeper, cl.file, runs) is .Some(b) {
+            return .Some(b)
+        }
+    }
+    if runs is .Some(rv) {
+        let (b, _) = eval_runs_against_layers(n, facts, rv)
+        if b.is_some() { return b }
+    }
+    .None
+}
+
+/// Evaluates whether writing `next_runs` onto `current` row is blocked (`#10822`, `#10823`).
+pub fn write_block(
+    n: PolicyEvalNow,
+    facts: PolicyKindFacts,
+    current: JudgedRow,
+    next_runs: ThingRunsSpec,
+    writer: PolicyWriter
+) -> Option<PolicyBlock> {
+    if listed_rule_layer(n, facts) is .Some(ll) {
+        if !writer.is_keeper || writer.keeper != current.kept_by || writer.file != current.kept_file {
+            return .Some(PolicyBlock { reason: "notListed", by: .Some(ll) })
+        }
+        if check_listed_declaration(n, ll, current.thing_id, writer.keeper, writer.file, .Some(ThingRunsSpec.clone_runs(next_runs))) is .Some(b) {
+            return .Some(b)
+        }
+    }
+    let (b, _) = eval_runs_against_layers(n, facts, next_runs)
+    b
+}
+
+/// Checks whether an attempt captured with `captured` matches the committed row (`#10824`).
+pub fn run_block(target: PolicyRunTarget, captured: ThingRunsSpec) -> Option<PolicyBlock> {
+    if target.block is .Some(b) {
+        return .Some(PolicyBlock { reason: b.reason.clone(), by: b.by })
+    }
+    match target.runs {
+        .Some(committed) => {
+            if ThingRunsSpec.eq_runs(committed, captured) {
+                .None
+            } else {
+                .Some(PolicyBlock { reason: "checking", by: .None })
+            }
+        }
+        .None => .Some(PolicyBlock { reason: "checking", by: .None })
+    }
+}
+
+priv fn find_eval_field(fields: [(str, Option<PolicyValue>)], name: str) -> Option<Option<PolicyValue>> {
+    for i in 0..fields.len() {
+        if fields[i].0 == name {
+            return .Some(match fields[i].1 {
+                .Some(v) => .Some(PolicyValue.clone_val(v))
+                .None => .None
+            })
+        }
+    }
+    .None
+}
+
+/// Evaluates whether changing `field` from `from` to `to` on `thing_id` is refused by a lock (`#10825`-`#10827`).
+pub fn lock_refusal(
+    n: PolicyEvalNow,
+    kind_name: str,
+    thing_id: str,
+    field: str,
+    from: PolicyValue,
+    to: PolicyValue
+) -> Option<ThingsError> {
+    let entry_seed = ""
+    let found_fields: Option<Vec<(str, Option<PolicyValue>)>> = .None
+    if find_eval_gate(n, kind_name) is .Some(g) {
+        entry_seed = g.seed.clone()
+        found_fields = .Some(g.fields)
+    } else if find_eval_lock(n, kind_name) is .Some(l) {
+        entry_seed = l.seed.clone()
+        found_fields = .Some(l.fields)
+    }
+    let .Some(fields) = found_fields else { return .None }
+    if entry_seed.is_empty() || entry_seed != thing_id { return .None }
+    let .Some(rule) = find_eval_field(fields.view_of(), field) else { return .None }
+    match rule {
+        .None => {
+            if PolicyValue.eq_val(from, to) {
+                .None
+            } else {
+                .Some(.Forbidden { reason: "policy lock freezes field '$field' on '$thing_id'" })
+            }
+        }
+        .Some(bound) => {
+            if PolicyValue.eq_val(to, bound) {
+                .None
+            } else {
+                .Some(.Forbidden { reason: "policy lock binds field '$field' on '$thing_id'" })
+            }
+        }
+    }
+}
+
+pub struct PolicyEvalHandle {
+    pub value: Option<PolicyEvalNow>
+}
+
+pub fn policy_now_eval(handle: PolicyEvalHandle) -> () fails { ThingsError } {
+    if handle.value.is_none() {
+        fail .Storage { msg: "unavailable: no policy installed" }
+    }
+}
+
+/// Validates a batch of changes through `handle` with abort signal (`#10828`).
+pub fn check_locks_handle(
+    handle: PolicyEvalHandle,
+    kind_name: str,
+    thing_id: str,
+    changes: [PolicyFieldChange],
+    cancelled: bool,
+    cancel_reason: str
+) -> () fails { ThingsError } {
+    let .Some(n) = handle.value else {
+        fail .Storage { msg: "unavailable: no policy installed" }
+    }
+    if cancelled {
+        fail .Forbidden { reason: "cancelled: $cancel_reason" }
+    }
+    for i in 0..changes.len() {
+        let ch = changes[i]
+        if lock_refusal(n, kind_name, thing_id, ch.field, ch.from, ch.to) is .Some(err) {
+            fail err
+        }
+    }
+}
+
+/// Returns the protecting lock layer if `thing_id` is a kept thing whose switch is locked on (`#10829`, `#10830`).
+pub fn protects(n: PolicyEvalNow, thing_id: str) -> Option<PolicyLayer> {
+    let keep: Option<PolicyKeepEntry> = for i in 0..n.keeps.len() {
+        if n.keeps[i].thing_id == thing_id {
+            break .Some(PolicyKeepEntry {
+                thing_id: n.keeps[i].thing_id.clone(),
+                kind_name: n.keeps[i].kind_name.clone(),
+                switch_field: n.keeps[i].switch_field.clone(),
+            })
+        }
+    } else {
+        .None
+    }
+    let .Some(k) = keep else { return .None }
+    let by_layer: Option<PolicyLayer> = .None
+    let sw: Option<Option<PolicyValue>> = .None
+    if find_eval_gate(n, k.kind_name) is .Some(g) {
+        by_layer = .Some(g.by)
+        sw = find_eval_field(g.fields.view_of(), k.switch_field)
+    } else if find_eval_lock(n, k.kind_name) is .Some(l) {
+        by_layer = .Some(l.by)
+        sw = find_eval_field(l.fields.view_of(), k.switch_field)
+    }
+    let .Some(rule) = sw else { return .None }
+    match rule {
+        .None => by_layer
+        .Some(.Bool { value: true }) => by_layer
+        _ => .None
+    }
+}
+
+pub fn block_message(block: PolicyBlock) -> PolicyBlockMessage {
+    let params: Vec<str> = match block.by {
+        .Some(l) => [l.as_str()]
+        .None => []
+    }
+    let key = match block.reason {
+        "applying" => "policyBeingApplied"
+        "unapplied" => "policyNotApplied"
+        "locked" => "policyNotAppliedHere"
+        "noMake" => "policyNoMake"
+        "notListed" => "policyNotListed"
+        "notAllowed" => "policyNotAllowed"
+        "checking" => "policyChecking"
+        "invalid" => "policyInvalid"
+        "unregistered" => "policyUnregistered"
+        _ => "policyBlocked"
+    }
+    PolicyBlockMessage { key, params }
+}
+
+pub fn policy_refusal(kind_name: str, block: PolicyBlock) -> PolicyEvalRefusal {
+    let params: Vec<str> = match block.by {
+        .Some(l) => [l.as_str(), kind_name.clone()]
+        .None => [kind_name.clone()]
+    }
+    let key = match block.reason {
+        "locked" => "policyLocked"
+        "notAllowed" => "policyNotAllowed"
+        "noMake" => "policyNoMake"
+        "notListed" => "policyNotListed"
+        _ => "policyBlocked"
+    }
+    PolicyEvalRefusal {
+        code: "forbidden",
+        message: PolicyBlockMessage { key, params },
+    }
+}
+
+/// Encodes a wire `JudgedRow` as JSON matching upstream `JudgedRowSchema` (`#10833`).
+pub fn JudgedRow.to_json_str(row: JudgedRow) -> str {
+    let st = match row.runs_state {
+        .Set => "set"
+        .Changing => "changing"
+        .Unjudged => "unjudged"
+    }
+    let runs_json = match row.runs {
+        .Some(.Url { url }) => "{\"kind\":\"url\",\"url\":\"$url\"}"
+        .Some(.Command { command, .. }) => "{\"kind\":\"command\",\"command\":\"$command\"}"
+        .None => "null"
+    }
+    "{\"thing\":\"${row.thing_id}\",\"runsState\":\"$st\",\"runs\":$runs_json,\"keptBy\":\"${row.kept_by}\",\"keptFile\":\"${row.kept_file}\"}"
+}
+
+pub fn policy_slice(n: PolicyEvalNow, facts: PolicyKindFacts) -> PolicySlice {
+    let rsig = ""
+    for li in 0..n.layers.len() {
+        let ls = n.layers[li]
+        let rules = matching_rules_for_layer(ls, facts)
+        for ri in 0..rules.len() {
+            let r = rules[ri]
+            let m = match r.make { .Any => "a", .Listed => "l", .None => "n" }
+            rsig.push("${ls.layer.as_str()}:${r.kind_name}:$m:${r.allow.len()}:${r.deny.len()};")
+        }
+    }
+    let gsig = match find_eval_gate(n, facts.kind_name) {
+        .Some(g) => "${g.by.as_str()}:${g.seed}:${g.fields.len()}"
+        .None => ""
+    }
+    let lsig = match find_eval_lock(n, facts.kind_name) {
+        .Some(l) => "${l.by.as_str()}:${l.seed}:${l.fields.len()}"
+        .None => ""
+    }
+    PolicySlice {
+        kind_name: facts.kind_name.clone(),
+        rules_sig: rsig,
+        gate_sig: gsig,
+        lock_sig: lsig,
+    }
+}
+
+pub fn same_slice(a: Option<PolicySlice>, b: Option<PolicySlice>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(sa), .Some(sb)) => sa == sb
+        _ => false
+    }
 }

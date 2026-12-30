@@ -774,3 +774,555 @@ pub fn RestoreCarryOverState.apply(
     st.vault_count = 1u64
     st.sign_in_again_why = .None
 }
+
+/// Rotates the active grant during a restore pull so `refreshed_export()` carries the latest token (`#5015`).
+pub fn RestoreCarryOverState.refresh_during_pull(
+    mut st: RestoreCarryOverState,
+    new_access: str,
+    new_refresh: str,
+    new_expires_at_ms: u64
+) -> () {
+    if st.current is .Some(cur) {
+        st.current = .Some(CarriedSignIn {
+            id: cur.id.clone(),
+            gateway: cur.gateway.clone(),
+            principal: cur.principal.clone(),
+            organization: cur.organization.clone(),
+            organization_name: cur.organization_name.clone(),
+            user: cur.user.clone(),
+            access_token: new_access.clone(),
+            refresh_token: new_refresh.clone(),
+            expires_at_ms: new_expires_at_ms,
+        })
+    }
+}
+
+/// Returns the latest carried sign-in record after any refresh rotation during the restore pull (`#5015`).
+pub fn RestoreCarryOverState.refreshed_export(st: RestoreCarryOverState) -> Option<CarriedSignIn> {
+    st.exported()
+}
+
+// ============================================================================
+// Roster & Groups Sync Service (`roster-sync.ts`, `roster-sync.test.ts` #5019-#5026, #4953)
+// ============================================================================
+
+pub const ROSTER_POLL_OK_MS: u64 = 300_000u64
+pub const ROSTER_POLL_RETRY_MS: u64 = 60_000u64
+
+@derive(Eq, Show)
+pub struct RosterMemberInput {
+    pub subject: str
+    pub name: str
+    pub groups: Vec<str>
+    pub role: str
+}
+
+@derive(Eq, Show)
+pub struct RosterGroupInput {
+    pub id: str
+    pub name: str
+}
+
+@derive(Eq, Show)
+pub struct RosterPerson {
+    pub person_id: str
+    pub name: str
+    pub plugin_managed: bool
+    pub enrolling_orgs: Vec<str>
+    pub provider: str
+    pub subject: str
+    pub revoked: bool
+}
+
+@derive(Eq, Show)
+pub struct RosterGroup {
+    pub group_id: str
+    pub org: str
+    pub remote_id: str
+    pub name: str
+    pub members: Vec<str> // subject ids
+    pub roster_plugin: str
+}
+
+@derive(Eq, Show)
+pub struct RosterGrant {
+    pub workspace: str
+    pub party_kind: str // "person" | "group"
+    pub party_id: str
+    pub role: str // "viewer" | "editor" | "admin" | "none"
+}
+
+@derive(Eq, Show)
+pub struct PickerRow {
+    pub party_kind: str
+    pub party_id: str
+    pub name: str
+    pub roster_plugin: Option<str>
+}
+
+pub struct RosterSyncService {
+    pub gateway: str
+    pub provider: str
+    pub pi_workspace: str
+    pub current_org: str
+    pub connected_principal: str
+    pub connected: bool
+    pub next_person_seq: u64
+    pub next_group_seq: u64
+    pub next_token_seq: u64
+    pub people: Vec<RosterPerson>
+    pub groups: Vec<RosterGroup>
+    pub grants: Vec<RosterGrant>
+    pub issued_tokens: Map<str, str> // token -> person_id
+    pub group_access_suspended: bool
+    pub consecutive_failures: u64
+    pub failure_reported_in_run: bool
+    pub next_poll_ms: u64
+    pub error_logs: Vec<str>
+}
+
+pub fn RosterSyncService.new(gateway: str, pi_workspace: str) -> RosterSyncService {
+    RosterSyncService {
+        gateway: gateway.clone(),
+        provider: roster_provider(gateway),
+        pi_workspace: pi_workspace.clone(),
+        current_org: "",
+        connected_principal: "",
+        connected: false,
+        next_person_seq: 1u64,
+        next_group_seq: 1u64,
+        next_token_seq: 1u64,
+        people: [],
+        groups: [],
+        grants: [],
+        issued_tokens: Map.new(),
+        group_access_suspended: false,
+        consecutive_failures: 0u64,
+        failure_reported_in_run: false,
+        next_poll_ms: ROSTER_POLL_OK_MS,
+        error_logs: [],
+    }
+}
+
+priv fn rs_find_person_by_subject(svc: RosterSyncService, provider: str, subject: str) -> Option<u64> {
+    for i in 0..svc.people.len() {
+        if svc.people[i].provider == provider && svc.people[i].subject == subject {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn rs_find_person_by_id(svc: RosterSyncService, person_id: str) -> Option<u64> {
+    for i in 0..svc.people.len() {
+        if svc.people[i].person_id == person_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn rs_find_group(svc: RosterSyncService, org: str, remote_id: str) -> Option<u64> {
+    for i in 0..svc.groups.len() {
+        if svc.groups[i].org == org && svc.groups[i].remote_id == remote_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn rs_has_org(orgs: Vec<str>, org: str) -> bool {
+    for o in orgs {
+        if o == org { return true }
+    }
+    false
+}
+
+priv fn rs_remove_org(orgs: Vec<str>, org: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for o in orgs {
+        if o != org { out.push(o.clone()) }
+    }
+    out
+}
+
+/// Adds a local (non-plugin-managed) Pi person.
+pub fn RosterSyncService.add_local_person(mut svc: RosterSyncService, name: str) -> str {
+    let pid = "local-${svc.next_person_seq}"
+    svc.next_person_seq += 1u64
+    svc.people.push(RosterPerson {
+        person_id: pid.clone(),
+        name: name.clone(),
+        plugin_managed: false,
+        enrolling_orgs: [],
+        provider: "",
+        subject: "",
+        revoked: false,
+    })
+    pid
+}
+
+/// Links an existing local person to a Radius identity without marking them plugin-managed.
+pub fn RosterSyncService.identify_local(mut svc: RosterSyncService, person_id: str, subject: str) -> () {
+    if rs_find_person_by_id(svc, person_id) is .Some(idx) {
+        svc.people[idx].provider = svc.provider.clone()
+        svc.people[idx].subject = subject.clone()
+    }
+}
+
+pub fn RosterSyncService.connect(mut svc: RosterSyncService, org: str, principal: str) -> () {
+    svc.connected = true
+    svc.current_org = org.clone()
+    svc.connected_principal = principal.clone()
+}
+
+pub fn RosterSyncService.disconnect(mut svc: RosterSyncService) -> () {
+    svc.connected = false
+}
+
+/// Applies a verified roster & groups sync snapshot for `org`.
+/// Enforces owner/connecting-account exclusion, email non-linking, cross-org reuse,
+/// last-org removal, and group membership reconciliation.
+pub fn RosterSyncService.sync_snapshot(
+    mut svc: RosterSyncService,
+    org: str,
+    exclude_subject: Option<str>,
+    members: Vec<RosterMemberInput>,
+    groups_in: Vec<RosterGroupInput>,
+    malformed_member_groups: bool
+) -> () {
+    svc.current_org = org.clone()
+    svc.consecutive_failures = 0u64
+    svc.failure_reported_in_run = false
+    svc.next_poll_ms = ROSTER_POLL_OK_MS
+
+    let seen_subjects: Set<str> = Set.new()
+    for m in members {
+        if exclude_subject == .Some(m.subject.clone()) {
+            continue
+        }
+        seen_subjects.insert(m.subject.clone())
+        if rs_find_person_by_subject(svc, svc.provider, m.subject) is .Some(idx) {
+            if svc.people[idx].plugin_managed {
+                svc.people[idx].name = m.name.clone()
+                if !rs_has_org(svc.people[idx].enrolling_orgs, org) {
+                    svc.people[idx].enrolling_orgs.push(org.clone())
+                }
+            }
+        } else {
+            let pid = "roster-${svc.next_person_seq}"
+            svc.next_person_seq += 1u64
+            svc.people.push(RosterPerson {
+                person_id: pid,
+                name: m.name.clone(),
+                plugin_managed: true,
+                enrolling_orgs: [org.clone()],
+                provider: svc.provider.clone(),
+                subject: m.subject.clone(),
+                revoked: false,
+            })
+        }
+    }
+
+    // Remove plugin-managed people dropped from this org ONLY after last enrolling org confirms removal.
+    let kept_people: Vec<RosterPerson> = []
+    let removed_pids: Set<str> = Set.new()
+    for p in svc.people {
+        if p.plugin_managed && rs_has_org(p.enrolling_orgs, org) && !seen_subjects.contains(p.subject) {
+            if exclude_subject == .Some(p.subject.clone()) {
+                kept_people.push(p.clone())
+                continue
+            }
+            let remaining = rs_remove_org(p.enrolling_orgs, org)
+            if remaining.is_empty() {
+                removed_pids.insert(p.person_id.clone())
+                continue
+            }
+            kept_people.push(RosterPerson {
+                person_id: p.person_id.clone(),
+                name: p.name.clone(),
+                plugin_managed: p.plugin_managed,
+                enrolling_orgs: remaining,
+                provider: p.provider.clone(),
+                subject: p.subject.clone(),
+                revoked: p.revoked,
+            })
+        } else {
+            kept_people.push(p.clone())
+        }
+    }
+    svc.people = kept_people
+    if !removed_pids.is_empty() {
+        let kept_tokens: Map<str, str> = Map.new()
+        let next_grants: Vec<RosterGrant> = []
+        for g in svc.grants {
+            if g.party_kind == "person" && removed_pids.contains(g.party_id) {
+                continue
+            }
+            next_grants.push(g.clone())
+        }
+        svc.grants = next_grants
+        for (tok, pid) in svc.issued_tokens.entries() {
+            if !removed_pids.contains(pid) {
+                kept_tokens.insert(tok.clone(), pid.clone())
+            }
+        }
+        svc.issued_tokens = kept_tokens
+    }
+
+    if malformed_member_groups {
+        svc.group_access_suspended = true
+        return
+    }
+    svc.group_access_suspended = false
+
+    // Reconcile groups for this org.
+    let seen_gids: Set<str> = Set.new()
+    for gi in groups_in {
+        seen_gids.insert(gi.id.clone())
+        let mems: Vec<str> = []
+        for m in members {
+            if m.subject == svc.connected_principal { continue }
+            if exclude_subject == .Some(m.subject.clone()) { continue }
+            for mg in m.groups {
+                if mg == gi.id {
+                    mems.push(m.subject.clone())
+                    break
+                }
+            }
+        }
+        if rs_find_group(svc, org, gi.id) is .Some(gidx) {
+            svc.groups[gidx].name = gi.name.clone()
+            svc.groups[gidx].members = mems
+        } else {
+            let gid = "grp-${svc.next_group_seq}"
+            svc.next_group_seq += 1u64
+            svc.groups.push(RosterGroup {
+                group_id: gid,
+                org: org.clone(),
+                remote_id: gi.id.clone(),
+                name: gi.name.clone(),
+                members: mems,
+                roster_plugin: RADIUS_PLUGIN_NAME,
+            })
+        }
+    }
+
+    // Confirmed group deletions drop the group and its grants permanently.
+    let kept_groups: Vec<RosterGroup> = []
+    let deleted_gids: Set<str> = Set.new()
+    for g in svc.groups {
+        if g.org == org && !seen_gids.contains(g.remote_id) {
+            deleted_gids.insert(g.group_id.clone())
+        } else {
+            kept_groups.push(g.clone())
+        }
+    }
+    svc.groups = kept_groups
+    if !deleted_gids.is_empty() {
+        let next_grants: Vec<RosterGrant> = []
+        for gr in svc.grants {
+            if gr.party_kind == "group" && deleted_gids.contains(gr.party_id) {
+                continue
+            }
+            next_grants.push(gr.clone())
+        }
+        svc.grants = next_grants
+    }
+}
+
+/// Records a failed roster refresh (HTTP error or malformed body).
+/// 1st failure is quiet; 2nd+ logs ONCE per consecutive run; never leaks private emails.
+pub fn RosterSyncService.record_refresh_failure(
+    mut svc: RosterSyncService,
+    http_status: Option<u16>,
+    invalid_schema: bool,
+    raw_body_not_logged: str
+) -> u64 {
+    let _ = raw_body_not_logged
+    svc.consecutive_failures += 1u64
+    svc.next_poll_ms = ROSTER_POLL_RETRY_MS
+    if svc.consecutive_failures >= 2u64 && !svc.failure_reported_in_run {
+        svc.failure_reported_in_run = true
+        let msg = if invalid_schema {
+            "radius: people sync failed: Radius members response did not contain a valid roster"
+        } else if http_status is .Some(code) {
+            "radius: people sync failed: Radius members request returned HTTP $code"
+        } else {
+            "radius: people sync failed: request failed"
+        }
+        svc.error_logs.push(msg)
+    }
+    svc.next_poll_ms
+}
+
+/// Records a malformed groups response: suspends effective group access while keeping groups & grants.
+pub fn RosterSyncService.record_malformed_groups(mut svc: RosterSyncService) -> () {
+    svc.group_access_suspended = true
+}
+
+pub fn RosterSyncService.remove_person(mut svc: RosterSyncService, person_id: str) -> () fails { RadiusProblem } {
+    if rs_find_person_by_id(svc, person_id) is .Some(idx) {
+        if svc.people[idx].plugin_managed {
+            fail radius_problem("personPluginManaged", "plugin-managed person cannot be removed")
+        }
+    }
+}
+
+pub fn RosterSyncService.set_owner(mut svc: RosterSyncService, person_id: str) -> () fails { RadiusProblem } {
+    if rs_find_person_by_id(svc, person_id) is .Some(idx) {
+        if svc.people[idx].plugin_managed {
+            fail radius_problem("personPluginManaged", "plugin-managed person cannot be made owner")
+        }
+    }
+}
+
+pub fn RosterSyncService.revoke_direct_access(mut svc: RosterSyncService, person_id: str) -> () fails { RadiusProblem } {
+    if rs_find_person_by_id(svc, person_id) is .Some(idx) {
+        if !svc.people[idx].plugin_managed {
+            fail radius_problem("personLocallyManaged", "locally-managed person cannot have direct access revoked")
+        }
+    }
+    let kept: Vec<RosterGrant> = []
+    for g in svc.grants {
+        if g.party_kind == "person" && g.party_id == person_id && g.role != "none" {
+            continue
+        }
+        kept.push(g.clone())
+    }
+    svc.grants = kept
+}
+
+pub fn RosterSyncService.set_role(
+    mut svc: RosterSyncService,
+    workspace: str,
+    party_kind: str,
+    party_id: str,
+    role: str
+) -> () {
+    let next: Vec<RosterGrant> = []
+    for g in svc.grants {
+        if !(g.workspace == workspace && g.party_kind == party_kind && g.party_id == party_id) {
+            next.push(g.clone())
+        }
+    }
+    next.push(RosterGrant {
+        workspace: workspace.clone(),
+        party_kind: party_kind.clone(),
+        party_id: party_id.clone(),
+        role: role.clone(),
+    })
+    svc.grants = next
+}
+
+pub fn RosterSyncService.sign_in_enrolled(mut svc: RosterSyncService, subject: str) -> Result<str, str> {
+    if rs_find_person_by_subject(svc, svc.provider, subject) is .Some(idx) {
+        if svc.people[idx].revoked {
+            return .Err("revoked")
+        }
+        let tok = "tok-${svc.next_token_seq}"
+        svc.next_token_seq += 1u64
+        svc.issued_tokens.insert(tok.clone(), svc.people[idx].person_id.clone())
+        return .Ok(tok)
+    }
+    .Err("unknown")
+}
+
+pub fn RosterSyncService.verify_token(svc: RosterSyncService, token: str) -> Option<str> {
+    svc.issued_tokens.lookup(token)
+}
+
+pub fn RosterSyncService.revoke_identity(mut svc: RosterSyncService, provider: str, subject: str) -> () {
+    if rs_find_person_by_subject(svc, provider, subject) is .Some(idx) {
+        let pid = svc.people[idx].person_id.clone()
+        svc.people[idx].revoked = true
+        let kept: Map<str, str> = Map.new()
+        for (tok, owner_pid) in svc.issued_tokens.entries() {
+            if owner_pid != pid {
+                kept.insert(tok.clone(), owner_pid.clone())
+            }
+        }
+        svc.issued_tokens = kept
+    }
+}
+
+/// Computes effective ticks (`["present"]` or `[]`, never `share`) for a person at `pi_workspace`.
+pub fn RosterSyncService.effective_access_ticks(svc: RosterSyncService, person_id: str) -> Option<Vec<str>> {
+    let idx = rs_find_person_by_id(svc, person_id) ?? return .None
+    let subject = svc.people[idx].subject.clone()
+    // Direct grant on pi_workspace.
+    for g in svc.grants {
+        if g.workspace == svc.pi_workspace && g.party_kind == "person" && g.party_id == person_id && g.role != "none" {
+            return .Some(["present"])
+        }
+    }
+    // Group grant (only when connected, not suspended, org matches, and not connecting principal).
+    if !svc.connected || svc.group_access_suspended || subject == svc.connected_principal {
+        return .None
+    }
+    for gr in svc.grants {
+        if gr.workspace == svc.pi_workspace && gr.party_kind == "group" && gr.role != "none" {
+            for grp in svc.groups {
+                if grp.group_id == gr.party_id && grp.org == svc.current_org {
+                    for ms in grp.members {
+                        if ms == subject {
+                            return .Some(["present"])
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn RosterSyncService.picker_rows(svc: RosterSyncService) -> Vec<PickerRow> {
+    let out: Vec<PickerRow> = []
+    for p in svc.people {
+        out.push(PickerRow {
+            party_kind: "person",
+            party_id: p.person_id.clone(),
+            name: p.name.clone(),
+            roster_plugin: .None,
+        })
+    }
+    for g in svc.groups {
+        if g.org == svc.current_org {
+            out.push(PickerRow {
+                party_kind: "group",
+                party_id: g.group_id.clone(),
+                name: g.name.clone(),
+                roster_plugin: .Some(g.roster_plugin.clone()),
+            })
+        }
+    }
+    out
+}
+
+pub fn RosterSyncService.group_allows_manual_edit(_svc: RosterSyncService) -> bool {
+    false
+}
+
+pub fn RosterSyncService.find_person_by_name(svc: RosterSyncService, name: str) -> Option<RosterPerson> {
+    for p in svc.people {
+        if p.name == name { return .Some(p.clone()) }
+    }
+    .None
+}
+
+pub fn RosterSyncService.find_group_by_name(svc: RosterSyncService, org: str, name: str) -> Option<RosterGroup> {
+    for g in svc.groups {
+        if g.org == org && g.name == name { return .Some(g.clone()) }
+    }
+    .None
+}
+
+pub fn RosterSyncService.direct_grants_of(svc: RosterSyncService, person_id: str) -> Vec<RosterGrant> {
+    let out: Vec<RosterGrant> = []
+    for g in svc.grants {
+        if g.party_kind == "person" && g.party_id == person_id {
+            out.push(g.clone())
+        }
+    }
+    out
+}

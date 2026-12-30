@@ -699,6 +699,14 @@ pub struct RemoteHostController {
     pub committed_users: Set<str>
     pub roster_users: Vec<str>
     pub admissions: Vec<str>
+    pub link_generation: u64
+    pub committed_report_generation: u64
+    pub active_tokens: Map<str, str>
+    pub known_users: Map<str, str>
+    pub user_roles: Set<str>
+    pub owner_name: str
+    pub owner_tokens: Set<str>
+    pub token_seq: u64
 }
 
 pub fn RemoteHostController.new(gateway: str, shell: Option<str>, device_name: str) -> RemoteHostController {
@@ -731,6 +739,14 @@ pub fn RemoteHostController.new(gateway: str, shell: Option<str>, device_name: s
         committed_users: Set.new(),
         roster_users: [],
         admissions: [],
+        link_generation: 0u64,
+        committed_report_generation: 0u64,
+        active_tokens: Map.new(),
+        known_users: Map.new(),
+        user_roles: Set.new(),
+        owner_name: "Owner",
+        owner_tokens: Set.new(),
+        token_seq: 0u64,
     }
 }
 
@@ -837,6 +853,7 @@ pub fn RemoteHostController.apply_policy(mut c: RemoteHostController, lock: Poli
 pub fn RemoteHostController.connect(mut c: RemoteHostController) -> str {
     let sid = rh_ensure_server_id(mut c)
     let _bearer = rh_next_bearer(mut c)
+    c.link_generation += 1u64
     c.active_host_links = 1u64
     c.watching_roles = true
     c.pending_rename_on_connect = false
@@ -942,6 +959,7 @@ pub fn RemoteHostController.push_access_report(
             next_set.insert(u.clone())
         }
         c.committed_users = next_set
+        c.committed_report_generation = c.link_generation
     } else {
         c.error_logs.push("radius: reporting who may reach this Pi failed ($http_status)")
     }
@@ -1050,5 +1068,439 @@ pub fn RemoteHostController.reload_plugin(mut c: RemoteHostController) -> () {
     c.active_host_links = 0u64
     if c.remote_on && c.signed_in && c.lock != .HeldClosed && c.lock != .LockedOff {
         let _ = c.connect()
+    }
+}
+
+/// Persists current relay addresses (`origin`, `join_url`) to `path` so they survive restart (`#4995`).
+pub fn RemoteHostController.save_addresses(c: RemoteHostController, path: str) -> ()
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let w = std.json.Writer.new()
+    match c.addresses {
+        .Some(a) => {
+            w.object { mut w =>
+                w.field_str("origin", a.origin)
+                w.field_str("join_url", a.join_url)
+            }
+        }
+        .None => {
+            w.object { _ => () }
+        }
+    }
+    let body = w.finish()
+    let body_bytes = std.bytes.of_str(body)
+    std.sys.Fs.write(path, body_bytes)?
+}
+
+/// Restores persisted relay addresses before the host link comes back up (`#4995`).
+pub fn RemoteHostController.load_addresses(mut c: RemoteHostController, path: str) -> bool
+    needs { std.sys.Fs }
+{
+    let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let text = match text_opt {
+        .Some(t) => t
+        .None => return false
+    }
+    let bytes = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let origin: Option<str> = match (try cur.field("origin")).ok() {
+        .Some(f) => (try f.as_str()).ok()
+        .None => .None
+    }
+    let join_url: Option<str> = match (try cur.field("join_url")).ok() {
+        .Some(f) => (try f.as_str()).ok()
+        .None => .None
+    }
+    if addresses_of(origin, join_url) is .Some(addrs) {
+        c.addresses = .Some(addrs)
+        return true
+    }
+    false
+}
+
+/// Strictly validates `radius-remote` command arguments (`#4982`).
+pub fn validate_remote_command_args(
+    has_args: bool,
+    is_object: bool,
+    on_is_bool: bool,
+    on_value: bool
+) -> bool fails { RadiusProblem } {
+    if !has_args || !is_object || !on_is_bool {
+        fail radius_problem("invalid", "radius-remote requires { on: boolean }")
+    }
+    on_value
+}
+
+/// Simulates a server restart: clears active link & any waiting login attempt (`#4984`).
+pub fn RemoteHostController.restart(mut c: RemoteHostController) -> () {
+    c.active_host_links = 0u64
+    c.watching_roles = false
+    c.status = .Off
+    c.active_attempt = .None
+}
+
+/// Approves a login attempt, returning an error if it was replaced, signed out, or lost in restart (`#4984`).
+pub fn RemoteHostController.approve_login_checked(
+    mut c: RemoteHostController,
+    attempt_id: str,
+    principal: str,
+    org: str,
+    sign_in_id: str
+) -> () fails { RadiusProblem } {
+    let cur = match c.active_attempt {
+        .Some(a) => a
+        .None => fail radius_problem("signInEnded", "the sign-in ended before it was approved")
+    }
+    if cur.id != attempt_id || cur.outcome != "waiting" {
+        fail radius_problem("signInEnded", "the sign-in ended before it was approved")
+    }
+    c.approve_login(attempt_id, principal, org, sign_in_id)
+}
+
+/// Answers whether a join grant for `user_id` may be answered: only once Radius acknowledged
+/// the report for the CURRENT host link generation, never an earlier link's (`#4958`).
+pub fn RemoteHostController.can_answer_join_grant(c: RemoteHostController, user_id: str) -> bool {
+    c.active_host_links > 0u64
+        && c.link_generation > 0u64
+        && c.committed_report_generation == c.link_generation
+        && c.committed_users.contains(user_id)
+}
+
+@derive(Eq, Show)
+pub enum RelayedSignInOutcome {
+    SignedIn { token: str, person: str }
+    RefusedNoAccess { status: u16, owner: str }
+}
+
+@derive(Eq, Show)
+pub enum JoinRedeemOutcome {
+    Ask { note: str }
+    Redeemed { status: u16, token: str, person: str }
+    WaitingForReport
+}
+
+/// Handles a relayed sign-in for a Radius user (`#4950`).
+/// Unknown or roleless users get 403 `{ refused: "no-access", owner }` with zero tokens left active.
+pub fn RemoteHostController.relayed_sign_in_user(
+    mut c: RemoteHostController,
+    user_id: str
+) -> RelayedSignInOutcome {
+    let person = match c.known_users.lookup(user_id) {
+        .Some(p) => p
+        .None => return .RefusedNoAccess { status: 403u16, owner: c.owner_name.clone() }
+    }
+    if !c.user_roles.contains(user_id) {
+        return .RefusedNoAccess { status: 403u16, owner: c.owner_name.clone() }
+    }
+    c.token_seq += 1u64
+    let tok = "rsi-${c.token_seq}"
+    c.active_tokens.insert(tok.clone(), person.clone())
+    .SignedIn { token: tok, person }
+}
+
+/// Handles relayed owner sign-in (`#4952`, `#4953`).
+pub fn RemoteHostController.relayed_sign_in_owner(mut c: RemoteHostController) -> str {
+    c.token_seq += 1u64
+    let tok = "rowner-${c.token_seq}"
+    c.active_tokens.insert(tok.clone(), "owner")
+    c.owner_tokens.insert(tok.clone())
+    tok
+}
+
+/// Handles relayed sign-out: invalidates `token` and returns the relay's leave path (`/__leave`) (`#4952`).
+pub fn RemoteHostController.relayed_sign_out(mut c: RemoteHostController, token: str) -> (u16, str) {
+    let _ = c.active_tokens.remove(token)
+    let _ = c.owner_tokens.remove(token)
+    (200u16, RELAY_LEAVE_PATH)
+}
+
+/// Verifies a relayed token: returns 200 + person id or 401 (`#4952`, `#4953`).
+pub fn RemoteHostController.relayed_principal_status(c: RemoteHostController, token: str) -> (u16, Option<str>) {
+    match c.active_tokens.lookup(token) {
+        .Some(p) => (200u16, .Some(p))
+        .None => (401u16, .None)
+    }
+}
+
+/// Redeems an invite link for a Radius user (`#4958`, `#4959`).
+pub fn RemoteHostController.redeem_join_invite(
+    mut c: RemoteHostController,
+    user_id: str,
+    name: Option<str>
+) -> JoinRedeemOutcome {
+    if c.known_users.lookup(user_id) is .None {
+        match name {
+            .None => return .Ask { note: "" }
+            .Some(n) => {
+                let clean = n.trim()
+                if clean.is_empty() { return .Ask { note: "" } }
+                c.known_users.insert(user_id.clone(), clean.clone())
+                c.user_roles.insert(user_id.clone())
+                c.token_seq += 1u64
+                let tok = "rjoin-${c.token_seq}"
+                c.active_tokens.insert(tok.clone(), clean.clone())
+                return .Redeemed { status: 200u16, token: tok, person: clean }
+            }
+        }
+    }
+    if !c.can_answer_join_grant(user_id) {
+        return .WaitingForReport
+    }
+    let person = c.known_users.lookup(user_id) ?? user_id.clone()
+    c.token_seq += 1u64
+    let tok = "rjoin-${c.token_seq}"
+    c.active_tokens.insert(tok.clone(), person.clone())
+    .Redeemed { status: 200u16, token: tok, person }
+}
+
+// ============================================================================
+// Live Loopback WebSocket Channel Bridge (`remote-socket.ts` #4970-#4974)
+// ============================================================================
+
+priv fn rh_find_crlf_crlf(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 { return .None }
+    let limit = buf.len() - 3u64
+    for i in 0..limit {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn rh_consume(mut buf: std.bytes.Bytes, n: u64) -> () {
+    if n == 0u64 { return }
+    if n >= buf.len() {
+        buf.clear()
+        return
+    }
+    let rem = std.bytes.Bytes.with_capacity(buf.len() - n)
+    rem.push_bytes(buf.view_of()[n..buf.len()])
+    buf = rem
+}
+
+priv fn rh_ws_mask() -> [u8; 4] needs { marrow.sys.PiSysFfi } {
+    match try marrow.sys.random_bytes(4u64) {
+        .Ok(raw) => [raw[0], raw[1], raw[2], raw[3]]
+        .Err(_) => [0x12u8, 0x34u8, 0x56u8, 0x78u8]
+    }
+}
+
+priv fn rh_close_payload(code: u16) -> [u8; 2] {
+    [(code >> 8).to_u8(), (code & 0xffu16).to_u8()]
+}
+
+priv fn rh_parse_close_code(payload: [u8]) -> u16 {
+    if payload.len() >= 2u64 {
+        sendable_ws_close_code((payload[0].to_u16() << 8) | payload[1].to_u16())
+    } else {
+        1000u16
+    }
+}
+
+priv fn rh_ws_handshake_loopback(
+    port: u16,
+    path: str,
+    extra_header: Option<(str, str)>
+) -> Result<(std.os.Fd, std.bytes.Bytes), u16>
+    needs { std.sys.Net, marrow.sys.PiSysFfi }
+{
+    let sa = std.sys.SocketAddr.localhost(port)
+    let fd = match try std.sys.Net.connect(sa, .Some(std.os.Timespec { sec: 5, nsec: 0 })) {
+        .Ok(f) => f
+        .Err(_) => return .Err(0u16)
+    }
+    let key_raw = match try marrow.sys.random_bytes(16u64) {
+        .Ok(b) => b
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(0u16)
+        }
+    }
+    let ws_key = std.enc.base64_str(key_raw.view_of(), std.enc.Base64.Standard)
+    let req = std.bytes.Bytes.with_capacity(256u64)
+    req.push_str("GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $ws_key\r\nSec-WebSocket-Version: 13\r\n")
+    if extra_header is .Some((hk, hv)) {
+        req.push_str("$hk: $hv\r\n")
+    }
+    req.push_str("\r\n")
+    if (try std.sys.Net.send(fd, req.view_of())).is_err() {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(0u16)
+    }
+    let rx = std.bytes.Bytes.with_capacity(2048u64)
+    while rx.len() < 16_384u64 {
+        if rh_find_crlf_crlf(rx.view_of()) is .Some(head_end) {
+            let head_str = (try std.text.from_utf8_slice(rx.view_of()[0..head_end])).ok() ?? ""
+            if !head_str.starts_with("HTTP/1.1 101") {
+                std.sys.Net.close_quiet(move fd)
+                return .Err(401u16)
+            }
+            rh_consume(mut rx, head_end + 4u64)
+            return .Ok((fd, rx))
+        }
+        let n = (try std.sys.Net.recv_upto(fd, mut rx, 16_384u64 - rx.len())).ok() ?? 0u64
+        if n == 0u64 {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(0u16)
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    .Err(0u16)
+}
+
+priv fn rh_send_close_and_drain(fd: std.os.Fd, mut rx: std.bytes.Bytes, code: u16) -> Option<u16>
+    needs { std.sys.Net, marrow.sys.PiSysFfi }
+{
+    let mask = rh_ws_mask()
+    let pl = rh_close_payload(code)
+    let wire = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, pl, .Some(mask))
+    let _ = (try std.sys.Net.send(fd, wire.view_of())).ok()
+    let max_b: u64 = 16u64 * 1024u64
+    loop {
+        match http.ws_decode_frame(rx.view_of(), max_b) {
+            .Incomplete => {
+                let n = (try std.sys.Net.recv_upto(fd, mut rx, 4096u64)).ok() ?? 0u64
+                if n == 0u64 { return .None }
+            }
+            .Frame { frame, consumed } => {
+                rh_consume(mut rx, consumed)
+                if frame.opcode == http.WS_OPCODE_CLOSE {
+                    return .Some(rh_parse_close_code(frame.payload.view_of()))
+                }
+            }
+            _ => return .None
+        }
+    }
+}
+
+priv fn rh_read_one_ws(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<http.WsFrame>
+    needs { std.sys.Net }
+{
+    let max_b: u64 = 16u64 * 1024u64 * 1024u64
+    loop {
+        match http.ws_decode_frame(rx.view_of(), max_b) {
+            .Incomplete => {
+                let n = (try std.sys.Net.recv_upto(fd, mut rx, 4096u64)).ok() ?? 0u64
+                if n == 0u64 { return .None }
+            }
+            .Frame { frame, consumed } => {
+                rh_consume(mut rx, consumed)
+                return .Some(frame)
+            }
+            _ => return .None
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct WsBridgeResult {
+    pub paired: bool
+    pub refusal_control: Option<str>
+    pub loopback_close_sent: Option<u16>
+    pub loopback_close_reply: Option<u16>
+    pub relay_close_sent: Option<u16>
+}
+
+/// Pairs a loopback Pi Roam WebSocket (`roam_port`, `path`) with a relay WebSocket (`relay_port`),
+/// pipes text and binary frames both ways, and forwards close codes (`remote-socket.ts` #4970-#4974).
+pub fn bridge_ws_channel(
+    connection_id: str,
+    roam_port: u16,
+    path: str,
+    relay_port: u16,
+    relay_path: str,
+    bearer: str
+) -> WsBridgeResult
+    needs { std.sys.Net, marrow.sys.PiSysFfi }
+{
+    // 1. Connect & upgrade loopback Pi Roam socket (initially paused until relay pairs).
+    let roam_res = rh_ws_handshake_loopback(roam_port, path, .None)
+    let .Ok((roam_fd, roam_rx)) = move roam_res else {
+        let ref_json = "{\"version\":2,\"type\":\"connection_close\",\"connection_id\":\"$connection_id\",\"code\":1011}"
+        return WsBridgeResult {
+            paired: false,
+            refusal_control: .Some(ref_json),
+            loopback_close_sent: .None,
+            loopback_close_reply: .None,
+            relay_close_sent: .None,
+        }
+    }
+
+    // 2. Connect & upgrade relay WebSocket channel.
+    let auth_hdr: Option<(str, str)> = if bearer.is_empty() {
+        .None
+    } else {
+        .Some(("Authorization", "Bearer $bearer"))
+    }
+    let relay_res = rh_ws_handshake_loopback(relay_port, relay_path, auth_hdr)
+    let .Ok((relay_fd, relay_rx)) = move relay_res else {
+        // Relay refused upgrade or dropped before upgrade: close paused loopback socket with 1011
+        // and read Pi Roam's close reply so the socket closes immediately instead of waiting on timer.
+        let reply = rh_send_close_and_drain(roam_fd, mut roam_rx, 1011u16)
+        std.sys.Net.close_quiet(move roam_fd)
+        return WsBridgeResult {
+            paired: false,
+            refusal_control: .None,
+            loopback_close_sent: .Some(1011u16),
+            loopback_close_reply: reply,
+            relay_close_sent: .None,
+        }
+    }
+
+    // 3. Both upgraded: pipe frames both ways until either closes.
+    let relay_close_sent: Option<u16> = .None
+    let roam_close_sent: Option<u16> = .None
+    loop {
+        match rh_read_one_ws(relay_fd, mut relay_rx) {
+            .None => break
+            .Some(rf) => {
+                if rf.opcode == http.WS_OPCODE_CLOSE {
+                    let code = rh_parse_close_code(rf.payload.view_of())
+                    let m = rh_ws_mask()
+                    let pl = rh_close_payload(code)
+                    let wire = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, pl, .Some(m))
+                    let _ = (try std.sys.Net.send(roam_fd, wire.view_of())).ok()
+                    roam_close_sent = .Some(code)
+                    break
+                }
+                let m = rh_ws_mask()
+                let fwd = http.ws_encode_frame(rf.fin, rf.opcode, rf.payload.view_of(), .Some(m))
+                if (try std.sys.Net.send(roam_fd, fwd.view_of())).is_err() {
+                    break
+                }
+                // Read Pi Roam's answer frame and pipe it back to the relay.
+                match rh_read_one_ws(roam_fd, mut roam_rx) {
+                    .None => break
+                    .Some(af) => {
+                        if af.opcode == http.WS_OPCODE_CLOSE {
+                            let code = rh_parse_close_code(af.payload.view_of())
+                            let rm = rh_ws_mask()
+                            let pl = rh_close_payload(code)
+                            let wire = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, pl, .Some(rm))
+                            let _ = (try std.sys.Net.send(relay_fd, wire.view_of())).ok()
+                            relay_close_sent = .Some(code)
+                            break
+                        }
+                        let rm = rh_ws_mask()
+                        let back = http.ws_encode_frame(af.fin, af.opcode, af.payload.view_of(), .Some(rm))
+                        if (try std.sys.Net.send(relay_fd, back.view_of())).is_err() {
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    std.sys.Net.close_quiet(move relay_fd)
+    std.sys.Net.close_quiet(move roam_fd)
+    WsBridgeResult {
+        paired: true,
+        refusal_control: .None,
+        loopback_close_sent: roam_close_sent,
+        loopback_close_reply: .None,
+        relay_close_sent,
     }
 }

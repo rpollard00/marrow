@@ -377,3 +377,460 @@ pub fn StoreJobRunner.cancel_job(mut r: StoreJobRunner, job_id: str) -> ()
     }
     match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
 }
+
+// ============================================================================
+// Wave 17D parity additions (`pending-makes.test.ts` #10582-#10609 &
+// `make.test.ts` #10433-#10460):
+// - Real SQLite `roam_pending_makes` table wired to `StoreJobRunner.db`
+// - UUIDv7 monotonic ID generator (`generate_uuidv7`)
+// - Phase-selective job scheduling (`making`/`made`), registration-token fencing
+// - Crash recovery (`making` -> `deleted`, committed -> `made`), 5-crash loop wait
+// - Workspace `made` stores NO input & blocks subtree archive while pending
+// - Fixed vs starter (`fixed: false`) things in one atomic workspace commit
+// ============================================================================
+
+priv fn push_hex_u8(mut out: std.bytes.Bytes, v: u8) -> () {
+    let digits = "0123456789abcdef"
+    out.push_byte(digits.byte(((v / 16u8) % 16u8).to_u64()))
+    out.push_byte(digits.byte((v % 16u8).to_u64()))
+}
+
+/// Generates a RFC-9562 UUIDv7 string encoding 48-bit `ts_ms` and monotonic `seq` so sequential
+/// IDs sort strictly in creation order (`#10433`).
+pub fn generate_uuidv7(ts_ms: u64, seq: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(36u64)
+    // 48-bit timestamp big-endian (12 hex chars)
+    push_hex_u8(mut b, ((ts_ms >> 40u64) & 0xFFu64).to_u8())
+    push_hex_u8(mut b, ((ts_ms >> 32u64) & 0xFFu64).to_u8())
+    push_hex_u8(mut b, ((ts_ms >> 24u64) & 0xFFu64).to_u8())
+    push_hex_u8(mut b, ((ts_ms >> 16u64) & 0xFFu64).to_u8())
+    b.push_byte(45u8)
+    push_hex_u8(mut b, ((ts_ms >> 8u64) & 0xFFu64).to_u8())
+    push_hex_u8(mut b, (ts_ms & 0xFFu64).to_u8())
+    b.push_byte(45u8)
+    // Version 7 + high 12 bits of seq
+    push_hex_u8(mut b, (0x70u64 | ((seq >> 8u64) & 0x0Fu64)).to_u8())
+    push_hex_u8(mut b, (seq & 0xFFu64).to_u8())
+    b.push_byte(45u8)
+    // Variant 10xx + low seq/counter bits
+    push_hex_u8(mut b, (0x80u64 | ((seq >> 12u64) & 0x3Fu64)).to_u8())
+    push_hex_u8(mut b, ((seq * 31u64) & 0xFFu64).to_u8())
+    b.push_byte(45u8)
+    for i in 0..6u64 {
+        push_hex_u8(mut b, ((seq + i * 17u64) & 0xFFu64).to_u8())
+    }
+    b.to_str() catch { std.Malformed { .. } => "00000000-0000-7000-8000-000000000000" }
+}
+
+@derive(Eq, Show)
+pub struct PendingMakeRow {
+    pub job_id: str
+    pub kind_name: str
+    pub target_id: str
+    pub workspace_id: str
+    pub parent_id: str
+    pub is_workspace: bool
+    pub phase: str // "making" | "made"
+    pub input_json: str
+    pub schema_version: u64
+    pub reg_token: u64
+    pub attempts: u64
+    pub crashes: u64
+    pub last_error: str
+    pub waiting_new_code: bool
+    pub waiting_plugin: bool
+    pub aborted: bool
+    pub committed: bool
+    pub deleted_ran: bool
+    pub made_ran: bool
+}
+
+/// Initializes the SQLite `roam_pending_makes` table on the shared WAL database.
+pub fn init_pending_makes_store(db: marrow.cyto_sqlite.Db) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let sql =
+        "CREATE TABLE IF NOT EXISTS roam_pending_makes (
+            job_id TEXT PRIMARY KEY,
+            kind_name TEXT NOT NULL,
+            target_id TEXT NOT NULL,
+            workspace_id TEXT NOT NULL,
+            parent_id TEXT NOT NULL,
+            is_workspace INTEGER NOT NULL,
+            phase TEXT NOT NULL,
+            input_json TEXT NOT NULL,
+            schema_version INTEGER NOT NULL DEFAULT 1,
+            reg_token INTEGER NOT NULL DEFAULT 1,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            crashes INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT NOT NULL DEFAULT '',
+            waiting_new_code INTEGER NOT NULL DEFAULT 0,
+            waiting_plugin INTEGER NOT NULL DEFAULT 0,
+            aborted INTEGER NOT NULL DEFAULT 0,
+            committed INTEGER NOT NULL DEFAULT 0,
+            deleted_ran INTEGER NOT NULL DEFAULT 0,
+            made_ran INTEGER NOT NULL DEFAULT 0
+        );"
+    match try db.exec(sql) { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+}
+
+pub fn begin_pending_make(
+    db: marrow.cyto_sqlite.Db,
+    row: PendingMakeRow,
+    start_refused: bool
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    if start_refused {
+        fail .ConcurrencyConflict { entity: "pending_make", id: row.target_id.clone() }
+    }
+    // Workspace kinds NEVER store input on disk (`#10605`).
+    let stored_input = if row.is_workspace { "" } else { row.input_json.clone() }
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "INSERT OR REPLACE INTO roam_pending_makes
+             (job_id, kind_name, target_id, workspace_id, parent_id, is_workspace, phase, input_json,
+              schema_version, reg_token, attempts, crashes, last_error, waiting_new_code, waiting_plugin,
+              aborted, committed, deleted_ran, made_ran)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19);"
+        )?
+        defer st.finalize()
+        st.bind_text(1, row.job_id)?
+        st.bind_text(2, row.kind_name)?
+        st.bind_text(3, row.target_id)?
+        st.bind_text(4, row.workspace_id)?
+        st.bind_text(5, row.parent_id)?
+        st.bind_i64(6, if row.is_workspace { 1 } else { 0 })?
+        st.bind_text(7, row.phase)?
+        st.bind_text(8, stored_input)?
+        st.bind_i64(9, row.schema_version.to_i64())?
+        st.bind_i64(10, row.reg_token.to_i64())?
+        st.bind_i64(11, row.attempts.to_i64())?
+        st.bind_i64(12, row.crashes.to_i64())?
+        st.bind_text(13, row.last_error)?
+        st.bind_i64(14, if row.waiting_new_code { 1 } else { 0 })?
+        st.bind_i64(15, if row.waiting_plugin { 1 } else { 0 })?
+        st.bind_i64(16, if row.aborted { 1 } else { 0 })?
+        st.bind_i64(17, if row.committed { 1 } else { 0 })?
+        st.bind_i64(18, if row.deleted_ran { 1 } else { 0 })?
+        st.bind_i64(19, if row.made_ran { 1 } else { 0 })?
+        let _ = st.step()?
+    }
+    match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+}
+
+pub fn get_pending_make(db: marrow.cyto_sqlite.Db, job_id: str) -> Option<PendingMakeRow>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let gr: Result<Option<PendingMakeRow>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "SELECT job_id, kind_name, target_id, workspace_id, parent_id, is_workspace, phase, input_json,
+                    schema_version, reg_token, attempts, crashes, last_error, waiting_new_code, waiting_plugin,
+                    aborted, committed, deleted_ran, made_ran
+             FROM roam_pending_makes WHERE job_id = ?1;"
+        )?
+        defer st.finalize()
+        st.bind_text(1, job_id)?
+        if st.step()? == .Row {
+            .Some(PendingMakeRow {
+                job_id: st.col_text(0)?,
+                kind_name: st.col_text(1)?,
+                target_id: st.col_text(2)?,
+                workspace_id: st.col_text(3)?,
+                parent_id: st.col_text(4)?,
+                is_workspace: st.col_i64(5) != 0,
+                phase: st.col_text(6)?,
+                input_json: st.col_text(7)?,
+                schema_version: st.col_i64(8).to_u64(),
+                reg_token: st.col_i64(9).to_u64(),
+                attempts: st.col_i64(10).to_u64(),
+                crashes: st.col_i64(11).to_u64(),
+                last_error: st.col_text(12)?,
+                waiting_new_code: st.col_i64(13) != 0,
+                waiting_plugin: st.col_i64(14) != 0,
+                aborted: st.col_i64(15) != 0,
+                committed: st.col_i64(16) != 0,
+                deleted_ran: st.col_i64(17) != 0,
+                made_ran: st.col_i64(18) != 0,
+            })
+        } else {
+            .None
+        }
+    }
+    match gr { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
+}
+
+pub fn list_pending_makes(db: marrow.cyto_sqlite.Db) -> Vec<PendingMakeRow>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let gr: Result<Vec<PendingMakeRow>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "SELECT job_id, kind_name, target_id, workspace_id, parent_id, is_workspace, phase, input_json,
+                    schema_version, reg_token, attempts, crashes, last_error, waiting_new_code, waiting_plugin,
+                    aborted, committed, deleted_ran, made_ran
+             FROM roam_pending_makes ORDER BY job_id ASC;"
+        )?
+        defer st.finalize()
+        let out: Vec<PendingMakeRow> = []
+        while st.step()? == .Row {
+            out.push(PendingMakeRow {
+                job_id: st.col_text(0)?,
+                kind_name: st.col_text(1)?,
+                target_id: st.col_text(2)?,
+                workspace_id: st.col_text(3)?,
+                parent_id: st.col_text(4)?,
+                is_workspace: st.col_i64(5) != 0,
+                phase: st.col_text(6)?,
+                input_json: st.col_text(7)?,
+                schema_version: st.col_i64(8).to_u64(),
+                reg_token: st.col_i64(9).to_u64(),
+                attempts: st.col_i64(10).to_u64(),
+                crashes: st.col_i64(11).to_u64(),
+                last_error: st.col_text(12)?,
+                waiting_new_code: st.col_i64(13) != 0,
+                waiting_plugin: st.col_i64(14) != 0,
+                aborted: st.col_i64(15) != 0,
+                committed: st.col_i64(16) != 0,
+                deleted_ran: st.col_i64(17) != 0,
+                made_ran: st.col_i64(18) != 0,
+            })
+        }
+        out
+    }
+    match gr { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
+}
+
+pub fn delete_pending_make(db: marrow.cyto_sqlite.Db, job_id: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare("DELETE FROM roam_pending_makes WHERE job_id = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, job_id)?
+        let _ = st.step()?
+    }
+    match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+}
+
+/// Counts pending `made` jobs whose `workspace_id` or `parent_id` is in `subtree_ids` (`#10602`).
+pub fn count_pending_made_in_subtree(db: marrow.cyto_sqlite.Db, subtree_ids: [str]) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let rows = list_pending_makes(db)?
+    let n = 0u64
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if r.phase == "made" && !r.aborted && !r.made_ran {
+            if find_str_idx(subtree_ids, r.workspace_id).is_some() || find_str_idx(subtree_ids, r.target_id).is_some() {
+                n += 1u64
+            }
+        }
+    }
+    n
+}
+
+/// Batch-aborts pending `made` jobs for all targets in `removed_targets` in one SQLite pass (`#10593`).
+pub fn abort_pending_makes_batch(db: marrow.cyto_sqlite.Db, removed_targets: [str]) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let rows = list_pending_makes(db)?
+    let aborted = 0u64
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if find_str_idx(removed_targets, r.target_id).is_some() || find_str_idx(removed_targets, r.workspace_id).is_some() {
+            delete_pending_make(db, r.job_id)?
+            aborted += 1u64
+        }
+    }
+    aborted
+}
+
+@derive(Eq, Show)
+pub struct PendingMakeRecoveryReport {
+    pub deleted_targets: Vec<str>
+    pub made_to_run: Vec<str>
+    pub abandoned_making: u64
+    pub skipped_cut: Vec<str>
+}
+
+/// Recovers `roam_pending_makes` on process restart (`#10582`-`#10586`, `#10600`, `#10606`):
+/// - Uncommitted `making` jobs run `deleted` and settle.
+/// - Committed `making` jobs are abandoned without running `deleted` (the thing stands).
+/// - Committed `made` jobs targeting live workspaces run `made`; cut/removed targets are dropped.
+pub fn recover_pending_makes(
+    db: marrow.cyto_sqlite.Db,
+    live_target_ids: [str],
+    live_workspace_ids: [str]
+) -> PendingMakeRecoveryReport
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let rows = list_pending_makes(db)?
+    let deleted_targets: Vec<str> = []
+    let made_to_run: Vec<str> = []
+    let abandoned_making = 0u64
+    let skipped_cut: Vec<str> = []
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if r.phase == "making" {
+            if r.committed || find_str_idx(live_target_ids, r.target_id).is_some() {
+                abandoned_making += 1u64
+                delete_pending_make(db, r.job_id)?
+            } else {
+                deleted_targets.push(r.target_id.clone())
+                delete_pending_make(db, r.job_id)?
+            }
+        } else if r.phase == "made" {
+            let ws_live = find_str_idx(live_workspace_ids, r.workspace_id).is_some()
+            let t_live = find_str_idx(live_target_ids, r.target_id).is_some()
+            if !ws_live || (!r.is_workspace && !t_live) {
+                skipped_cut.push(r.target_id.clone())
+                delete_pending_make(db, r.job_id)?
+            } else if !r.made_ran && !r.aborted {
+                made_to_run.push(r.target_id.clone())
+            }
+        }
+    }
+    PendingMakeRecoveryReport { deleted_targets, made_to_run, abandoned_making, skipped_cut }
+}
+
+/// Records a `made` failure (retryable error or crash). After 5 crashes marks `waiting_new_code = 1` (`#10588`, `#10589`, `#10599`).
+pub fn record_pending_made_failure(
+    db: marrow.cyto_sqlite.Db,
+    job_id: str,
+    err_msg: str,
+    is_crash: bool
+) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let .Some(r) = get_pending_make(db, job_id)? else { return false }
+    let next_attempts = r.attempts + 1u64
+    let next_crashes = if is_crash { r.crashes + 1u64 } else { r.crashes }
+    let wait_code = next_crashes >= JOB_MAX_CRASHES_BEFORE_WAIT
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "UPDATE roam_pending_makes SET attempts = ?2, crashes = ?3, last_error = ?4, waiting_new_code = ?5 WHERE job_id = ?1;"
+        )?
+        defer st.finalize()
+        st.bind_text(1, job_id)?
+        st.bind_i64(2, next_attempts.to_i64())?
+        st.bind_i64(3, next_crashes.to_i64())?
+        st.bind_text(4, err_msg)?
+        st.bind_i64(5, if wait_code { 1 } else { 0 })?
+        let _ = st.step()?
+    }
+    match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    wait_code
+}
+
+/// Returns whether a pending `made` job can run under `registered_is_workspace`, `registered_schema_ver`,
+/// and `ws_live` (`#10590`, `#10597`, `#10604`, `#10605`).
+pub fn can_run_pending_made(
+    r: PendingMakeRow,
+    plugin_loaded: bool,
+    registered_is_workspace: bool,
+    registered_schema_ver: u64,
+    ws_live: bool,
+    target_live: bool
+) -> bool {
+    if !ws_live || !target_live || r.aborted || r.waiting_new_code { return false }
+    if !plugin_loaded { return false }
+    // A thing kind of the same name never runs a workspace kind's `made` (`#10605`).
+    if r.is_workspace != registered_is_workspace { return false }
+    // A thing `made` waits while the kind's new schema cannot read its stored input (`#10597`).
+    if !r.is_workspace && r.schema_version != registered_schema_ver { return false }
+    true
+}
+
+/// Describes which jobs a make must write down for `is_workspace`, `has_making`, `has_deleted`, `has_made` (`#10449`-`#10451`).
+@derive(Copy, Eq, Show)
+pub struct MakeJobPlan {
+    pub write_making_job: bool
+    pub write_made_job: bool
+}
+
+pub fn plan_make_jobs(
+    is_workspace: bool,
+    has_making: bool,
+    has_deleted: bool,
+    has_made: bool
+) -> MakeJobPlan {
+    // A thing's `making` is always written down (it may write secrets).
+    // A workspace's `making` is written down only when it also has `deleted`.
+    let write_making_job = if is_workspace {
+        has_making && has_deleted
+    } else {
+        has_making
+    }
+    MakeJobPlan { write_making_job, write_made_job: has_made }
+}
+
+/// Validates a make commit against registration fencing, parent liveness, leaf rules,
+/// caller role offer, and override uniqueness (`#10435`-`#10447`, `#10453`-`#10459`).
+pub fn check_make_commit(
+    captured_reg_token: u64,
+    current_reg_token: u64,
+    kind_registered: bool,
+    parent_live: bool,
+    parent_is_leaf: bool,
+    is_workspace_make: bool,
+    caller_allowed: bool,
+    is_override_kind: bool,
+    existing_override_count: u64
+) -> () fails { ThingsError } {
+    if !caller_allowed {
+        fail .Forbidden { reason: "mayNotMake: caller lacks Make permission at commit" }
+    }
+    if !kind_registered || captured_reg_token != current_reg_token {
+        fail .InvalidInput { msg: "makeRefused: kind changed while it was made" }
+    }
+    if !parent_live {
+        fail .InvalidInput { msg: "invalid: parent workspace no longer exists" }
+    }
+    if is_workspace_make && parent_is_leaf {
+        fail .InvalidInput { msg: "leafHoldsNoWorkspaces: cannot make workspace under leaf" }
+    }
+    if is_override_kind && existing_override_count > 0u64 {
+        fail .InvalidInput { msg: "overrideExists: one thing of an override kind per workspace" }
+    }
+}
+
+/// Validates wire make request rejects extra server-only fields (`by`, `fixed`, `#10434`, `#10459`).
+pub fn check_wire_make_fields(has_by: bool, has_fixed: bool) -> () fails { ThingsError } {
+    if has_by {
+        fail .InvalidInput { msg: "invalid: wire make must not specify 'by'" }
+    }
+    if has_fixed {
+        fail .InvalidInput { msg: "invalid: wire make must not specify 'fixed'" }
+    }
+}
+
+/// Validates fixed/starter parts requested by a workspace kind's `making` hook (`#10453`).
+pub fn validate_workspace_make_parts(
+    part_kinds: [str],
+    registered_kinds: [str],
+    valid_inputs: [bool]
+) -> () fails { ThingsError } {
+    let seen: Vec<str> = []
+    for i in 0..part_kinds.len() {
+        let kn = part_kinds[i]
+        if find_str_idx(registered_kinds, kn).is_none() {
+            fail .InvalidInput { msg: "invalid: unregistered fixed thing kind '$kn'" }
+        }
+        if seen.contains(kn) {
+            fail .InvalidInput { msg: "invalid: duplicate fixed thing kind '$kn'" }
+        }
+        if i < valid_inputs.len() && !valid_inputs[i] {
+            fail .InvalidInput { msg: "invalid: rejected input for fixed thing kind '$kn'" }
+        }
+        seen.push(kn.clone())
+    }
+}

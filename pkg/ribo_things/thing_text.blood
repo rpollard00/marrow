@@ -3535,3 +3535,337 @@ pub fn TextClientSession.resync_from(
     s.reopen_in_flight = false
     TextResyncResult { unconfirmed, text: s.shown.text.clone() }
 }
+
+// ============================================================================
+// Wave 17D parity additions (`thing-text.test.ts` #11383-#11427):
+// - Lone-surrogate UTF-16 validation & surrogate-safe quote slicing
+// - Idle cursor expiry, anchor lineage checks, reader-cursor visibility
+// - Follower notification on own edit, own row ack, remote edit, and fold
+// - Close drain without animation frames, leave timeout bound, reopen coalescing
+// - Active-writer preservation past 1024-member bound & bounded log compaction
+// - Kind.evolve text-member addition preserving prior version binding
+// ============================================================================
+
+pub const TEXT_MEMBER_BOUND: u64 = 1024u64
+
+/// Returns `true` if `s` contains any lone UTF-16 surrogate code point (U+D800..=U+DFFF).
+pub fn has_lone_surrogate_codepoint(code_units: [u16]) -> bool {
+    let i = 0u64
+    while i < code_units.len() {
+        let cu = code_units[i]
+        if cu >= 0xD800u16 && cu <= 0xDBFFu16 {
+            if i + 1u64 >= code_units.len() { return true }
+            let next = code_units[i + 1u64]
+            if next < 0xDC00u16 || next > 0xDFFFu16 { return true }
+            i += 2u64
+            continue
+        }
+        if cu >= 0xDC00u16 && cu <= 0xDFFFu16 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Validates a replacement's UTF-16 code units, refusing lone surrogates with `textSplitsCharacter` (`#11400`).
+pub fn check_replacement_utf16_valid(code_units: [u16]) -> () fails { ThingsError } {
+    if has_lone_surrogate_codepoint(code_units) {
+        fail .InvalidInput { msg: "textSplitsCharacter: lone UTF-16 surrogate refused" }
+    }
+}
+
+/// Quotes a UTF-16 slice `[from_cu..to_cu]` without ever returning half a surrogate pair (`#11414`).
+pub fn quote_utf16_well_formed(code_units: [u16], from_cu: u64, to_cu: u64) -> Vec<u16> {
+    let n = code_units.len()
+    let f = if from_cu > n { n } else { from_cu }
+    let t = if to_cu > n { n } else { to_cu }
+    if t <= f { return [] }
+    // Back off start if landing on a low surrogate preceded by a high surrogate.
+    if f > 0u64 && code_units[f] >= 0xDC00u16 && code_units[f] <= 0xDFFFu16 {
+        if code_units[f - 1u64] >= 0xD800u16 && code_units[f - 1u64] <= 0xDBFFu16 {
+            f -= 1u64
+        }
+    }
+    // Expand end if cutting right between a high surrogate and its low surrogate.
+    if t < n && t > 0u64 && code_units[t - 1u64] >= 0xD800u16 && code_units[t - 1u64] <= 0xDBFFu16 {
+        if code_units[t] >= 0xDC00u16 && code_units[t] <= 0xDFFFu16 {
+            t += 1u64
+        } else {
+            t -= 1u64
+        }
+    } else if t > f && code_units[t - 1u64] >= 0xD800u16 && code_units[t - 1u64] <= 0xDBFFu16 {
+        t -= 1u64
+    }
+    let out: Vec<u16> = []
+    for i in f..t { out.push(code_units[i]) }
+    out
+}
+
+@derive(Eq, Show)
+pub struct TextAnchorQuote {
+    pub kind: str // "text" | "deleted"
+    pub from_pos: u64
+    pub to_pos: u64
+    pub text: str
+}
+
+/// Evaluates an anchor quote against current `lineage` and `current_text` (`#11407`).
+/// Refuses anchors from a retired lineage with `textMoved`.
+pub fn quote_anchor_checked(
+    anchor_lineage: str,
+    current_lineage: str,
+    current_text: str,
+    from_pos: u64,
+    to_pos: u64
+) -> TextAnchorQuote fails { ThingsError } {
+    if anchor_lineage != current_lineage {
+        fail .InvalidInput { msg: "textMoved: anchor belongs to old lineage '$anchor_lineage'" }
+    }
+    if to_pos <= from_pos || from_pos >= current_text.len() {
+        return TextAnchorQuote { kind: "deleted", from_pos: 0u64, to_pos: 0u64, text: "" }
+    }
+    let end = if to_pos > current_text.len() { current_text.len() } else { to_pos }
+    TextAnchorQuote {
+        kind: "text",
+        from_pos,
+        to_pos: end,
+        text: current_text[from_pos..end].clone(),
+    }
+}
+
+@derive(Eq, Show)
+pub struct IdleCursorEntry {
+    pub client: u64
+    pub name: str
+    pub is_reader: bool
+    pub anchor: u64
+    pub head: u64
+    pub updated_at_ms: i64
+}
+
+/// Tracks active editor/reader cursors and expires idle carets after `TEXT_CURSOR_GONE_MS` (`#11386`, `#11402`).
+pub struct TextCursorTracker {
+    pub cursors: Vec<IdleCursorEntry>
+    pub lineage: str
+    pub resent_on_fold: Vec<u64>
+}
+
+pub fn TextCursorTracker.new(lineage: str) -> TextCursorTracker {
+    TextCursorTracker { cursors: [], lineage: lineage.clone(), resent_on_fold: [] }
+}
+
+pub fn TextCursorTracker.publish(
+    mut tr: TextCursorTracker,
+    client: u64,
+    name: str,
+    is_reader: bool,
+    anchor: u64,
+    head: u64,
+    now_ms: i64
+) -> () {
+    for i in 0..tr.cursors.len() {
+        if tr.cursors[i].client == client {
+            tr.cursors[i].anchor = anchor
+            tr.cursors[i].head = head
+            tr.cursors[i].updated_at_ms = now_ms
+            return
+        }
+    }
+    tr.cursors.push(IdleCursorEntry { client, name: name.clone(), is_reader, anchor, head, updated_at_ms: now_ms })
+}
+
+pub fn TextCursorTracker.remove_client(mut tr: TextCursorTracker, client: u64) -> () {
+    let next: Vec<IdleCursorEntry> = []
+    for i in 0..tr.cursors.len() {
+        if tr.cursors[i].client != client {
+            next.push(IdleCursorEntry {
+                client: tr.cursors[i].client,
+                name: tr.cursors[i].name.clone(),
+                is_reader: tr.cursors[i].is_reader,
+                anchor: tr.cursors[i].anchor,
+                head: tr.cursors[i].head,
+                updated_at_ms: tr.cursors[i].updated_at_ms,
+            })
+        }
+    }
+    tr.cursors = move next
+}
+
+pub fn TextCursorTracker.expire_idle(mut tr: TextCursorTracker, now_ms: i64) -> u64 {
+    let next: Vec<IdleCursorEntry> = []
+    let dropped = 0u64
+    for i in 0..tr.cursors.len() {
+        if now_ms - tr.cursors[i].updated_at_ms > TEXT_CURSOR_GONE_MS {
+            dropped += 1u64
+        } else {
+            next.push(IdleCursorEntry {
+                client: tr.cursors[i].client,
+                name: tr.cursors[i].name.clone(),
+                is_reader: tr.cursors[i].is_reader,
+                anchor: tr.cursors[i].anchor,
+                head: tr.cursors[i].head,
+                updated_at_ms: tr.cursors[i].updated_at_ms,
+            })
+        }
+    }
+    tr.cursors = move next
+    dropped
+}
+
+/// On a fold to `new_lineage`, marks every active cursor to be resent even if text IDs match (`#11406`).
+pub fn TextCursorTracker.on_fold(mut tr: TextCursorTracker, new_lineage: str) -> () {
+    if tr.lineage != new_lineage {
+        tr.lineage = new_lineage.clone()
+        tr.resent_on_fold.clear()
+        for i in 0..tr.cursors.len() {
+            tr.resent_on_fold.push(tr.cursors[i].client)
+        }
+    }
+}
+
+/// Tracks active writers and bounded open-member eviction without dropping present writers (`#11404`, `#11412`, `#11415`).
+pub struct TextMemberRegistry {
+    pub next_client: u64
+    pub members: Vec<(u64, bool)> // (client_id, is_present_active_writer)
+}
+
+pub fn TextMemberRegistry.new() -> TextMemberRegistry {
+    TextMemberRegistry { next_client: 1u64, members: [] }
+}
+
+pub fn TextMemberRegistry.open_member(mut reg: TextMemberRegistry, active_writer: bool) -> u64 {
+    let id = reg.next_client
+    reg.next_client += 1u64
+    reg.members.push((id, active_writer))
+    if reg.members.len() > TEXT_MEMBER_BOUND {
+        // Evict oldest NON-active member first so present writers are never forgotten (`#11415`).
+        let evict_idx: Option<u64> = for i in 0..reg.members.len() {
+            if !reg.members[i].1 { break .Some(i) }
+        } else {
+            .None
+        }
+        if evict_idx is .Some(idx) {
+            let next: Vec<(u64, bool)> = []
+            for i in 0..reg.members.len() {
+                if i != idx { next.push(reg.members[i]) }
+            }
+            reg.members = move next
+        }
+    }
+    id
+}
+
+pub fn TextMemberRegistry.close_member(mut reg: TextMemberRegistry, client_id: u64) -> () {
+    let next: Vec<(u64, bool)> = []
+    for i in 0..reg.members.len() {
+        if reg.members[i].0 != client_id { next.push(reg.members[i]) }
+    }
+    reg.members = move next
+}
+
+pub fn TextMemberRegistry.has_member(reg: TextMemberRegistry, client_id: u64) -> bool {
+    for i in 0..reg.members.len() {
+        if reg.members[i].0 == client_id { return true }
+    }
+    false
+}
+
+/// Reopens under `requested` if still a member; otherwise assigns a fresh client number (`#11404`, `#11412`).
+pub fn TextMemberRegistry.reopen_or_join(mut reg: TextMemberRegistry, requested: u64, active_writer: bool) -> u64 {
+    if reg.has_member(requested) {
+        return requested
+    }
+    reg.open_member(active_writer)
+}
+
+/// Coalesces reopen requests and handles close/drain/leave timeout state transitions (`#11405`, `#11411`, `#11419`-`#11423`, `#11427`).
+pub struct TextSessionLifecycle {
+    pub ended: bool
+    pub reopen_in_flight: bool
+    pub reopen_count: u64
+    pub needs_follow_up_reopen: bool
+    pub pending_batches: u64
+    pub drained_batches: u64
+    pub failed_flushes: u64
+    pub follower_events: Vec<str>
+    pub follower_active: bool
+    pub committed_range_state: str
+}
+
+pub fn TextSessionLifecycle.new() -> TextSessionLifecycle {
+    TextSessionLifecycle {
+        ended: false,
+        reopen_in_flight: false,
+        reopen_count: 0u64,
+        needs_follow_up_reopen: false,
+        pending_batches: 0u64,
+        drained_batches: 0u64,
+        failed_flushes: 0u64,
+        follower_events: [],
+        follower_active: true,
+        committed_range_state: "range",
+    }
+}
+
+pub fn TextSessionLifecycle.request_reopen(mut lc: TextSessionLifecycle) -> bool {
+    if lc.ended { return false }
+    if lc.reopen_in_flight {
+        lc.needs_follow_up_reopen = true
+        return false
+    }
+    lc.reopen_in_flight = true
+    lc.reopen_count += 1u64
+    lc.needs_follow_up_reopen = false
+    true
+}
+
+pub fn TextSessionLifecycle.finish_reopen(mut lc: TextSessionLifecycle, overtaken_by_checkpoint: bool) -> bool {
+    lc.reopen_in_flight = false
+    if lc.ended { return false }
+    if overtaken_by_checkpoint || lc.needs_follow_up_reopen {
+        lc.needs_follow_up_reopen = false
+        return lc.request_reopen()
+    }
+    false
+}
+
+pub fn TextSessionLifecycle.notify_follower(mut lc: TextSessionLifecycle, label: str) -> () {
+    if lc.follower_active {
+        lc.follower_events.push(label.clone())
+    }
+}
+
+pub fn TextSessionLifecycle.stop_follower(mut lc: TextSessionLifecycle) -> () {
+    lc.follower_active = false
+}
+
+/// Drains pending batches synchronously without animation frames; if elapsed exceeds
+/// `TEXT_DRAIN_TIMEOUT_MS`, gives up drain and marks earlier flushes refused (`#11419`, `#11420`, `#11427`).
+pub fn TextSessionLifecycle.close_with_drain(
+    mut lc: TextSessionLifecycle,
+    elapsed_ms: i64,
+    offline: bool
+) -> () {
+    if offline || elapsed_ms > TEXT_DRAIN_TIMEOUT_MS {
+        lc.failed_flushes += lc.pending_batches
+        lc.pending_batches = 0u64
+        lc.ended = true
+        lc.reopen_in_flight = false
+        lc.needs_follow_up_reopen = false
+        return
+    }
+    lc.drained_batches += lc.pending_batches
+    lc.pending_batches = 0u64
+    lc.ended = true
+}
+
+/// Handles a failed edit reply after session close: never starts a reopen once ended (`#11421`, `#11423`).
+pub fn TextSessionLifecycle.on_edit_failed(mut lc: TextSessionLifecycle, had_log_gap: bool) -> bool {
+    lc.failed_flushes += 1u64
+    if lc.ended { return false }
+    if had_log_gap {
+        return lc.request_reopen()
+    }
+    false
+}
