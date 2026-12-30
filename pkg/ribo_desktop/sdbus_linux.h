@@ -111,6 +111,65 @@ int blood_desktop_socket_send(
     const char *activation_token
 );
 
+/* Cross-platform desktop POSIX helpers: realpath, lstat, modes, links, flock, /proc/<pid>/exe */
+int64_t blood_desktop_realpath(const char *path, uint8_t *out, size_t cap);
+int blood_desktop_lstat_info(
+    const char *path,
+    int32_t *out_kind,
+    uint64_t *out_size,
+    uint32_t *out_mode
+);
+int blood_desktop_chmod(const char *path, uint32_t mode);
+int blood_desktop_fchmod_dir_nofollow(const char *path, uint32_t mode);
+int blood_desktop_symlink(const char *target, const char *link_path);
+int blood_desktop_hardlink(const char *old_path, const char *new_path);
+int blood_desktop_flock_acquire(const char *lock_path);
+void blood_desktop_flock_release(int fd);
+int64_t blood_desktop_pid_program(int32_t pid, uint8_t *out, size_t cap);
+
+/* Line-oriented AF_UNIX command channel helpers */
+int64_t blood_desktop_unix_exchange(
+    const char *sock_path,
+    const uint8_t *req,
+    size_t req_len,
+    uint8_t *resp,
+    size_t resp_cap,
+    int32_t timeout_ms
+);
+int blood_desktop_unix_bind_listen(const char *sock_path);
+int64_t blood_desktop_unix_accept_read(
+    int listen_fd,
+    uint8_t *req,
+    size_t req_cap,
+    int32_t timeout_ms,
+    int *out_client_fd
+);
+int blood_desktop_unix_reply_close(int client_fd, const uint8_t *resp, size_t resp_len);
+void blood_desktop_unix_close(int fd);
+
+/* Process-group child runner with deadline, SIGTERM grace, SIGKILL, and 1 MiB stream caps */
+typedef struct blood_desktop_child_result {
+    int32_t end_kind; /* 0 = exited, 1 = signalled, 2 = timed_out, <0 = -errno spawn error */
+    int32_t code;     /* exit code or signal number */
+    uint64_t out_len;
+    uint64_t err_len;
+} blood_desktop_child_result;
+
+int blood_desktop_child_run(
+    const char *program,
+    const uint8_t *args_blob,
+    size_t args_len,
+    const char *cwd,
+    int32_t keep_stdout,
+    int32_t deadline_ms,
+    int32_t term_grace_ms,
+    uint8_t *out_buf,
+    size_t out_cap,
+    uint8_t *err_buf,
+    size_t err_cap,
+    blood_desktop_child_result *res
+);
+
 #ifdef __cplusplus
 }
 #endif

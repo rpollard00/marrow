@@ -5,9 +5,13 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -2521,4 +2525,653 @@ int blood_desktop_socket_send(
     free(line);
     close(fd);
     return r;
+}
+
+/* -------------------------------------------------------------------------
+ * Cross-platform desktop POSIX helpers
+ * ------------------------------------------------------------------------- */
+
+static int64_t monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
+
+int64_t blood_desktop_realpath(const char *path, uint8_t *out, size_t cap) {
+    if (!path || !out || cap == 0) {
+        return -EINVAL;
+    }
+    char resolved[PATH_MAX];
+    if (!realpath(path, resolved)) {
+        return -errno;
+    }
+    size_t len = strlen(resolved);
+    if (len > cap) {
+        return -ERANGE;
+    }
+    memcpy(out, resolved, len);
+    return (int64_t)len;
+}
+
+int blood_desktop_lstat_info(
+    const char *path,
+    int32_t *out_kind,
+    uint64_t *out_size,
+    uint32_t *out_mode
+) {
+    if (!path || !out_kind || !out_size || !out_mode) {
+        return -EINVAL;
+    }
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        if (errno == ENOENT || errno == ENOTDIR) {
+            *out_kind = 0;
+            *out_size = 0;
+            *out_mode = 0;
+            return 0;
+        }
+        return -errno;
+    }
+    if (S_ISREG(st.st_mode)) {
+        *out_kind = 1;
+    } else if (S_ISDIR(st.st_mode)) {
+        *out_kind = 2;
+    } else if (S_ISLNK(st.st_mode)) {
+        *out_kind = 3;
+    } else {
+        *out_kind = 4;
+    }
+    *out_size = (uint64_t)(st.st_size < 0 ? 0 : st.st_size);
+    *out_mode = (uint32_t)(st.st_mode & 07777);
+    return 0;
+}
+
+int blood_desktop_chmod(const char *path, uint32_t mode) {
+    if (!path) {
+        return -EINVAL;
+    }
+    if (chmod(path, (mode_t)(mode & 07777)) != 0) {
+        return -errno;
+    }
+    return 0;
+}
+
+int blood_desktop_fchmod_dir_nofollow(const char *path, uint32_t mode) {
+    if (!path) {
+        return -EINVAL;
+    }
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return -errno;
+    }
+    int rc = 0;
+    if (fchmod(fd, (mode_t)(mode & 07777)) != 0) {
+        rc = -errno;
+    }
+    close(fd);
+    return rc;
+}
+
+int blood_desktop_symlink(const char *target, const char *link_path) {
+    if (!target || !link_path) {
+        return -EINVAL;
+    }
+    if (symlink(target, link_path) != 0) {
+        return -errno;
+    }
+    return 0;
+}
+
+int blood_desktop_hardlink(const char *old_path, const char *new_path) {
+    if (!old_path || !new_path) {
+        return -EINVAL;
+    }
+    if (link(old_path, new_path) != 0) {
+        return -errno;
+    }
+    return 0;
+}
+
+int blood_desktop_flock_acquire(const char *lock_path) {
+    if (!lock_path) {
+        return -EINVAL;
+    }
+    int fd = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return -errno;
+    }
+    while (flock(fd, LOCK_EX) != 0) {
+        if (errno != EINTR) {
+            int err = -errno;
+            close(fd);
+            return err;
+        }
+    }
+    return fd;
+}
+
+void blood_desktop_flock_release(int fd) {
+    if (fd >= 0) {
+        (void)flock(fd, LOCK_UN);
+        close(fd);
+    }
+}
+
+int64_t blood_desktop_pid_program(int32_t pid, uint8_t *out, size_t cap) {
+    if (pid <= 0 || !out || cap == 0) {
+        return 0;
+    }
+    char proc_path[64];
+    int n = snprintf(proc_path, sizeof(proc_path), "/proc/%d/exe", (int)pid);
+    if (n <= 0 || (size_t)n >= sizeof(proc_path)) {
+        return 0;
+    }
+    char buf[PATH_MAX];
+    ssize_t len = readlink(proc_path, buf, sizeof(buf) - 1);
+    if (len <= 0) {
+        return 0;
+    }
+    if ((size_t)len > cap) {
+        return -ERANGE;
+    }
+    memcpy(out, buf, (size_t)len);
+    return (int64_t)len;
+}
+
+static int64_t read_line_timeout(int fd, uint8_t *buf, size_t cap, int32_t timeout_ms) {
+    size_t used = 0;
+    int64_t end_ms = monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 5000);
+    while (used < cap) {
+        int64_t rem = end_ms - monotonic_ms();
+        if (rem <= 0) {
+            return -ETIMEDOUT;
+        }
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, (int)rem);
+        if (pr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -errno;
+        }
+        if (pr == 0) {
+            return -ETIMEDOUT;
+        }
+        ssize_t n = read(fd, buf + used, cap - used);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                continue;
+            }
+            return -errno;
+        }
+        if (n == 0) {
+            break;
+        }
+        for (ssize_t i = 0; i < n; i++) {
+            if (buf[used + (size_t)i] == '\n') {
+                return (int64_t)(used + (size_t)i);
+            }
+        }
+        used += (size_t)n;
+    }
+    return (int64_t)used;
+}
+
+static int write_all_fd(int fd, const uint8_t *data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = write(fd, data + sent, len - sent);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -errno;
+        }
+        sent += (size_t)n;
+    }
+    return 0;
+}
+
+int64_t blood_desktop_unix_exchange(
+    const char *sock_path,
+    const uint8_t *req,
+    size_t req_len,
+    uint8_t *resp,
+    size_t resp_cap,
+    int32_t timeout_ms
+) {
+    struct sockaddr_un addr;
+    int r = fill_sockaddr(sock_path, &addr);
+    if (r < 0) {
+        return r;
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return -errno;
+    }
+    if (connect(fd, (const struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        int err = -errno;
+        close(fd);
+        return err;
+    }
+    if (req_len > 0 && req != nullptr) {
+        r = write_all_fd(fd, req, req_len);
+        if (r < 0) {
+            close(fd);
+            return r;
+        }
+    }
+    const uint8_t nl = '\n';
+    if (req_len == 0 || req == nullptr || req[req_len - 1] != '\n') {
+        r = write_all_fd(fd, &nl, 1);
+        if (r < 0) {
+            close(fd);
+            return r;
+        }
+    }
+    int64_t got = read_line_timeout(fd, resp, resp_cap, timeout_ms);
+    close(fd);
+    return got;
+}
+
+int blood_desktop_unix_bind_listen(const char *sock_path) {
+    struct sockaddr_un addr;
+    int r = fill_sockaddr(sock_path, &addr);
+    if (r < 0) {
+        return r;
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return -errno;
+    }
+    (void)unlink(sock_path);
+    if (bind(fd, (const struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        int err = -errno;
+        close(fd);
+        return err;
+    }
+    (void)chmod(sock_path, 0600);
+    if (listen(fd, 16) < 0) {
+        int err = -errno;
+        close(fd);
+        (void)unlink(sock_path);
+        return err;
+    }
+    return fd;
+}
+
+int64_t blood_desktop_unix_accept_read(
+    int listen_fd,
+    uint8_t *req,
+    size_t req_cap,
+    int32_t timeout_ms,
+    int *out_client_fd
+) {
+    if (listen_fd < 0 || !out_client_fd || !req || req_cap == 0) {
+        return -EINVAL;
+    }
+    *out_client_fd = -1;
+    struct pollfd pfd = { .fd = listen_fd, .events = POLLIN, .revents = 0 };
+    int pr = poll(&pfd, 1, timeout_ms > 0 ? timeout_ms : 5000);
+    if (pr < 0) {
+        return -errno;
+    }
+    if (pr == 0) {
+        return -ETIMEDOUT;
+    }
+    int cfd = accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
+    if (cfd < 0) {
+        return -errno;
+    }
+    int64_t n = read_line_timeout(cfd, req, req_cap, timeout_ms);
+    if (n < 0) {
+        close(cfd);
+        return n;
+    }
+    *out_client_fd = cfd;
+    return n;
+}
+
+int blood_desktop_unix_reply_close(int client_fd, const uint8_t *resp, size_t resp_len) {
+    if (client_fd < 0) {
+        return -EINVAL;
+    }
+    int r = 0;
+    if (resp_len > 0 && resp != nullptr) {
+        r = write_all_fd(client_fd, resp, resp_len);
+    }
+    if (r >= 0 && (resp_len == 0 || resp == nullptr || resp[resp_len - 1] != '\n')) {
+        const uint8_t nl = '\n';
+        r = write_all_fd(client_fd, &nl, 1);
+    }
+    close(client_fd);
+    return r;
+}
+
+void blood_desktop_unix_close(int fd) {
+    if (fd >= 0) {
+        close(fd);
+    }
+}
+
+static void drain_pipe_nonblock(int fd, uint8_t *buf, size_t cap, uint64_t *len, int *closed) {
+    uint8_t discard[4096];
+    for (;;) {
+        uint8_t *dst = (*len < cap) ? (buf + *len) : discard;
+        size_t want = (*len < cap) ? (cap - *len) : sizeof(discard);
+        ssize_t n = read(fd, dst, want);
+        if (n > 0) {
+            if (*len < cap) {
+                *len += (uint64_t)n;
+            }
+            continue;
+        }
+        if (n == 0) {
+            *closed = 1;
+            return;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return;
+        }
+        *closed = 1;
+        return;
+    }
+}
+
+int blood_desktop_child_run(
+    const char *program,
+    const uint8_t *args_blob,
+    size_t args_len,
+    const char *cwd,
+    int32_t keep_stdout,
+    int32_t deadline_ms,
+    int32_t term_grace_ms,
+    uint8_t *out_buf,
+    size_t out_cap,
+    uint8_t *err_buf,
+    size_t err_cap,
+    blood_desktop_child_result *res
+) {
+    if (!program || !res) {
+        return -EINVAL;
+    }
+    res->end_kind = 0;
+    res->code = 0;
+    res->out_len = 0;
+    res->err_len = 0;
+
+    /* Split zero-separated args_blob into argv[] */
+    size_t argc = 1; /* program */
+    if (args_blob && args_len > 0) {
+        size_t pos = 0;
+        while (pos < args_len) {
+            argc++;
+            const uint8_t *nul = memchr(args_blob + pos, 0, args_len - pos);
+            if (!nul) {
+                break;
+            }
+            pos = (size_t)(nul - args_blob) + 1;
+        }
+    }
+    char **argv = calloc(argc + 1, sizeof(char *));
+    if (!argv) {
+        res->end_kind = -ENOMEM;
+        return -ENOMEM;
+    }
+    argv[0] = strdup(program);
+    size_t ai = 1;
+    if (args_blob && args_len > 0) {
+        size_t pos = 0;
+        while (pos < args_len && ai < argc) {
+            const uint8_t *nul = memchr(args_blob + pos, 0, args_len - pos);
+            size_t slen = nul ? (size_t)(nul - (args_blob + pos)) : (args_len - pos);
+            argv[ai] = malloc(slen + 1);
+            if (!argv[ai]) {
+                for (size_t k = 0; k < ai; k++) {
+                    free(argv[k]);
+                }
+                free(argv);
+                res->end_kind = -ENOMEM;
+                return -ENOMEM;
+            }
+            if (slen > 0) {
+                memcpy(argv[ai], args_blob + pos, slen);
+            }
+            argv[ai][slen] = '\0';
+            ai++;
+            if (!nul) {
+                break;
+            }
+            pos += slen + 1;
+        }
+    }
+    argv[ai] = nullptr;
+
+    int out_pipe[2] = { -1, -1 };
+    int err_pipe[2] = { -1, -1 };
+    int exec_pipe[2] = { -1, -1 };
+    if (keep_stdout && pipe2(out_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+        int e = -errno;
+        for (size_t k = 0; k < ai; k++) {
+            free(argv[k]);
+        }
+        free(argv);
+        res->end_kind = e;
+        return e;
+    }
+    if (pipe2(err_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+        int e = -errno;
+        if (out_pipe[0] >= 0) {
+            close(out_pipe[0]);
+            close(out_pipe[1]);
+        }
+        for (size_t k = 0; k < ai; k++) {
+            free(argv[k]);
+        }
+        free(argv);
+        res->end_kind = e;
+        return e;
+    }
+    if (pipe2(exec_pipe, O_CLOEXEC) != 0) {
+        int e = -errno;
+        if (out_pipe[0] >= 0) {
+            close(out_pipe[0]);
+            close(out_pipe[1]);
+        }
+        close(err_pipe[0]);
+        close(err_pipe[1]);
+        for (size_t k = 0; k < ai; k++) {
+            free(argv[k]);
+        }
+        free(argv);
+        res->end_kind = e;
+        return e;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        int e = -errno;
+        if (out_pipe[0] >= 0) {
+            close(out_pipe[0]);
+            close(out_pipe[1]);
+        }
+        close(err_pipe[0]);
+        close(err_pipe[1]);
+        close(exec_pipe[0]);
+        close(exec_pipe[1]);
+        for (size_t k = 0; k < ai; k++) {
+            free(argv[k]);
+        }
+        free(argv);
+        res->end_kind = e;
+        return e;
+    }
+
+    if (pid == 0) {
+        /* Child: lead own process group, default signals, empty mask */
+        (void)setpgid(0, 0);
+        sigset_t empty;
+        sigemptyset(&empty);
+        (void)sigprocmask(SIG_SETMASK, &empty, nullptr);
+        for (int s = 1; s < NSIG; s++) {
+            if (s != SIGKILL && s != SIGSTOP) {
+                (void)signal(s, SIG_DFL);
+            }
+        }
+        int devnull_r = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (devnull_r >= 0) {
+            (void)dup2(devnull_r, STDIN_FILENO);
+            if (devnull_r > 2) {
+                close(devnull_r);
+            }
+        }
+        if (keep_stdout && out_pipe[1] >= 0) {
+            (void)fcntl(out_pipe[1], F_SETFL, 0);
+            (void)dup2(out_pipe[1], STDOUT_FILENO);
+        } else {
+            int devnull_w = open("/dev/null", O_WRONLY | O_CLOEXEC);
+            if (devnull_w >= 0) {
+                (void)dup2(devnull_w, STDOUT_FILENO);
+                if (devnull_w > 2) {
+                    close(devnull_w);
+                }
+            }
+        }
+        (void)fcntl(err_pipe[1], F_SETFL, 0);
+        (void)dup2(err_pipe[1], STDERR_FILENO);
+        if (cwd && cwd[0] != '\0') {
+            if (chdir(cwd) != 0) {
+                int ce = errno;
+                (void)write(exec_pipe[1], &ce, sizeof(ce));
+                _exit(127);
+            }
+        }
+        execv(program, argv);
+        int ee = errno;
+        (void)write(exec_pipe[1], &ee, sizeof(ee));
+        _exit(127);
+    }
+
+    /* Parent */
+    (void)setpgid(pid, pid);
+    for (size_t k = 0; k < ai; k++) {
+        free(argv[k]);
+    }
+    free(argv);
+    if (out_pipe[1] >= 0) {
+        close(out_pipe[1]);
+    }
+    close(err_pipe[1]);
+    close(exec_pipe[1]);
+
+    int exec_err = 0;
+    ssize_t en = read(exec_pipe[0], &exec_err, sizeof(exec_err));
+    close(exec_pipe[0]);
+    if (en == (ssize_t)sizeof(exec_err) && exec_err > 0) {
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+        }
+        if (out_pipe[0] >= 0) {
+            close(out_pipe[0]);
+        }
+        close(err_pipe[0]);
+        res->end_kind = -exec_err;
+        return -exec_err;
+    }
+
+    int out_closed = (out_pipe[0] < 0) ? 1 : 0;
+    int err_closed = 0;
+    int reaped = 0;
+    int status = 0;
+    int timed_out = 0;
+    int64_t deadline = monotonic_ms() + (deadline_ms > 0 ? deadline_ms : 30000);
+    int64_t exit_grace_end = 0;
+    int64_t term_grace_end = 0;
+    int sent_term = 0;
+
+    while (!reaped || !out_closed || !err_closed) {
+        struct pollfd pfds[2];
+        nfds_t nfds = 0;
+        if (!out_closed) {
+            pfds[nfds++] = (struct pollfd){ .fd = out_pipe[0], .events = POLLIN, .revents = 0 };
+        }
+        if (!err_closed) {
+            pfds[nfds++] = (struct pollfd){ .fd = err_pipe[0], .events = POLLIN, .revents = 0 };
+        }
+        int wait_ms = 20;
+        int64_t now = monotonic_ms();
+        if (!reaped && !sent_term) {
+            int64_t rem = deadline - now;
+            if (rem <= 0) {
+                timed_out = 1;
+                sent_term = 1;
+                (void)kill(-pid, SIGTERM);
+                int g = term_grace_ms >= 0 ? term_grace_ms : 2000;
+                term_grace_end = now + g;
+            } else if (rem < wait_ms) {
+                wait_ms = (int)rem;
+            }
+        }
+        if (nfds > 0) {
+            (void)poll(pfds, nfds, wait_ms);
+        } else {
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 20 * 1000 * 1000L };
+            (void)nanosleep(&ts, nullptr);
+        }
+        if (!out_closed) {
+            drain_pipe_nonblock(out_pipe[0], out_buf, out_cap, &res->out_len, &out_closed);
+        }
+        if (!err_closed) {
+            drain_pipe_nonblock(err_pipe[0], err_buf, err_cap, &res->err_len, &err_closed);
+        }
+        now = monotonic_ms();
+        if (sent_term && !reaped) {
+            /* Keep leader unreaped during grace so pgid cannot be recycled while members run handlers. */
+            if (kill(-pid, 0) != 0 || now >= term_grace_end) {
+                (void)kill(-pid, SIGKILL);
+                int w = waitpid(pid, &status, 0);
+                if (w > 0 || (w < 0 && errno == ECHILD)) {
+                    reaped = 1;
+                    exit_grace_end = now + 500;
+                }
+            }
+        } else if (!reaped) {
+            pid_t w = waitpid(pid, &status, WNOHANG);
+            if (w == pid) {
+                reaped = 1;
+                exit_grace_end = now + 500;
+            }
+        }
+        if (reaped && (out_closed && err_closed)) {
+            break;
+        }
+        if (reaped && now >= exit_grace_end) {
+            break;
+        }
+    }
+
+    if (out_pipe[0] >= 0) {
+        close(out_pipe[0]);
+    }
+    close(err_pipe[0]);
+
+    if (timed_out) {
+        res->end_kind = 2;
+        res->code = 0;
+    } else if (WIFEXITED(status)) {
+        res->end_kind = 0;
+        res->code = (int32_t)WEXITSTATUS(status);
+    } else if (WIFSIGNALED(status)) {
+        res->end_kind = 1;
+        res->code = (int32_t)WTERMSIG(status);
+    } else {
+        res->end_kind = 0;
+        res->code = -1;
+    }
+    return 0;
 }
