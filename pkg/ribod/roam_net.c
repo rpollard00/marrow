@@ -391,7 +391,12 @@ int32_t bp_roam_net_poll(
     uint64_t revents_len,
     int32_t timeout_ms
 ) {
-    if (fds_len == 0u) return 0;
+    if (fds_len == 0u) {
+        if (timeout_ms > 0) {
+            (void)poll(NULL, 0, timeout_ms);
+        }
+        return 0;
+    }
     if (!fds || !out_revents || revents_len < fds_len) return -EINVAL;
     if (fds_len > 1024u) return -EINVAL;
 
