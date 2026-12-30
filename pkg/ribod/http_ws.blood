@@ -401,9 +401,25 @@ pub fn dispatch_http_request(
                 response_bytes: build_http_response(500u16, "Internal Server Error", "application/json; charset=utf-8", "{\"error\":\"csprng_failed\"}"),
             }
         }
-        let html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Sign in</title></head><body><script nonce=\"$nonce\">(function(){var t=location.hash.slice(1);if(t)fetch(location.pathname,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({token:t})});})();</script></body></html>"
+        let html = """
+        <!doctype html><html><head><meta charset="utf-8"><title>Sign in</title></head>
+        <body><script nonce="$nonce">
+        (async () => {
+          const token = location.hash.slice(1);
+          history.replaceState(null, "", location.pathname);
+          if (!token) throw Error();
+          const response = await fetch(location.pathname, {
+            method: "POST", headers: {"content-type": "application/json"}, body: JSON.stringify({token})
+          });
+          const redeemed = await response.json();
+          if (!response.ok || !redeemed.ok || !redeemed.token) throw Error();
+          localStorage.setItem("pi.sign-in", redeemed.token);
+          location.replace("/");
+        })().catch(() => { document.body.textContent = "Sign-in link refused."; });
+        </script></body></html>
+        """
         return .ReplyAndClose {
-            response_bytes: build_http_response(200u16, "OK", "text/html; charset=utf-8", html),
+            response_bytes: roam_html(html, nonce, (req.headers.get_cloned_str("user-agent") ?? "").ends_with(" RiboWPE/1")),
         }
     }
 
@@ -692,7 +708,10 @@ pub fn dispatch_http_request(
 
     if req.method == "GET" {
         let ribo_wpe = (req.headers.get_cloned_str("user-agent") ?? "").ends_with(" RiboWPE/1")
-        if serve_web_ui_request(req.path, web_dir, ribo_wpe) is .Some(resp_bytes) {
+        let nonce: Option<str> = if web_dir.is_some() && is_embedded_spa_route(req.path) {
+            csprng_hex(16u64).ok()
+        } else { .None }
+        if serve_web_ui_request(req.path, web_dir, ribo_wpe, nonce) is .Some(resp_bytes) {
             return .ReplyAndClose { response_bytes: move resp_bytes }
         }
     }
@@ -847,12 +866,16 @@ pub fn encode_ws_client_frame(opcode: u8, payload: [u8], mask_key: [u8; 4]) -> V
 // ============================================================================
 
 pub struct ChordHoldBinding {
+    pub web_params: Option<str> = .None
     pub hold_id: u64
     pub sub_id: u64
     pub contract_type: str
 }
 
 pub struct ChordSession {
+    pub person_name: Option<str> = .None
+    pub sign_in_provider: str = ""
+    pub web_dir: Option<str> = .None
     pub link_id: u64
     pub principal: str
     pub channel: marrow.ribo_auth.PrincipalChannel
@@ -1256,8 +1279,29 @@ pub fn handle_chord_wire_envelope(
             out.replies.push(wrap_envelope(origin_opt, .Pong))
         }
         .Pong => {}
-        .Hold { hold, contract_type, .. } => {
-            let snap_json = snapshot_json_for_contract(
+        .Hold { hold, contract_type, version, fingerprint, params, follows, .. } => {
+            let web = contract_type.starts_with("pi.") || contract_type.starts_with("chord.")
+            let web_params: Option<str> = if web { (try params.into_str(65_536u64)).ok() } else { .None }
+            let negotiated: Option<marrow.ribo_chord.BoundEntry> = .None
+            if web {
+                if !roam_version(contract_type, version, fingerprint) || web_params.is_none() {
+                    out.replies.push(wrap_envelope(origin_opt, .Failed {
+                        hold, cause_kind: .Broken, retry_in_ms: .None,
+                        error_json: roam_error("unsupported_contract", "Unsupported $contract_type version $version"),
+                    }))
+                    return out
+                }
+                let .Some(values) = roam_values(contract_type, web_params ?? "{}", sess, store, admission, data_dir, agent_cfg) else {
+                    out.replies.push(wrap_envelope(origin_opt, .Failed {
+                        hold, cause_kind: .Denied, retry_in_ms: .None,
+                        error_json: roam_error("unavailable", "$contract_type is unavailable"),
+                    }))
+                    return out
+                }
+                let n: Option<u64> = if follows is .Some(f) { .Some(f.n) } else { .None }
+                negotiated = .Some(roam_bound(hold, contract_type, values.view_of(), n))
+            }
+            let snap_json = if web { "" } else { snapshot_json_for_contract(
                 contract_type,
                 store,
                 thread_orch,
@@ -1265,7 +1309,7 @@ pub fn handle_chord_wire_envelope(
                 home_dir,
                 data_dir,
                 agent_cfg
-            )
+            ) }
             let canon = canonical_contract_name(contract_type)
             let read_keys: Vec<marrow.ribo_chord.ReadKey> = if canon == "places" {
                 [.WholeTable { table: marrow.ribo_things.PLACES_TABLE }]
@@ -1300,11 +1344,12 @@ pub fn handle_chord_wire_envelope(
             sess.holds.push(ChordHoldBinding {
                 hold_id: hold,
                 sub_id,
+                web_params,
                 contract_type: contract_type.clone(),
             })
 
             let _ = sess.flow.send_initial_bound(hold)
-            let bound = marrow.ribo_chord.BoundEntry {
+            let bound = negotiated ?? marrow.ribo_chord.BoundEntry {
                 hold,
                 granted: [1u64],
                 members: [
@@ -1321,6 +1366,22 @@ pub fn handle_chord_wire_envelope(
                 out.replay_widgets_to_holder = true
             }
         }
+        .Follow { hold, members, n } => {
+            for binding in sess.holds {
+                if binding.hold_id != hold { continue }
+                let params = binding.web_params ?? return out
+                let values = roam_values(binding.contract_type, params, sess, store, admission, data_dir, agent_cfg) ?? return out
+                let state = marrow.ribo_chord.StateEntry { hold, members: [], failed: [], retired: [], fresh: [] }
+                for index in members {
+                    if index >= values.len() { continue }
+                    let ops = "[[\"r\",${values[index]}]]"
+                    state.members.push(marrow.ribo_chord.MemberOps { member: index, ops: marrow.ribo_chord.Part.from_str(ops, false) })
+                    state.fresh.push(marrow.ribo_chord.FreshEntry { member: index, n })
+                }
+                out.replies.push(wrap_envelope(origin_opt, .State { holds: [state] }))
+                return out
+            }
+        }
         .Release { hold } => {
             let kept: Vec<ChordHoldBinding> = []
             for i in 0..sess.holds.len() {
@@ -1330,6 +1391,7 @@ pub fn handle_chord_wire_envelope(
                     kept.push(ChordHoldBinding {
                         hold_id: sess.holds[i].hold_id,
                         sub_id: sess.holds[i].sub_id,
+                        web_params: sess.holds[i].web_params.clone(),
                         contract_type: sess.holds[i].contract_type.clone(),
                     })
                 }
@@ -1344,6 +1406,11 @@ pub fn handle_chord_wire_envelope(
                 .None => .None
             }
             let body_str = body_opt ?? "{}"
+            if contract.starts_with("pi.") || contract.starts_with("chord.") {
+                let reply = roam_call(sess, hold, call_id, method, body_str, data_dir, origin_opt, mut out)
+                out.replies.push(wrap_envelope(origin_opt, move reply))
+                return out
+            }
             let named_method = extract_call_method_name(body_str)
 
             // 1. Live Non-blocking Durable Agent Chat (`chat.send` / `conversation.prompt`)

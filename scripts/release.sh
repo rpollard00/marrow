@@ -552,10 +552,16 @@ with open(out_path, "wb") as f:
     f.write(png)
 PY
 
+"$ROOT/scripts/build-roam-web.sh"
+stage_roam_web() {
+    cp -a "$ROOT/build/roam-web" "$ROOT/THIRD_PARTY_NOTICES.md" "$1/share/marrow/"
+}
+
 # 1. Stage versioned tarball: dist/marrow-v<ver>-linux-x86_64.tar.gz
 TAR_ROOT_NAME="marrow-v${VERSION}-linux-x86_64"
 TAR_TREE="${STAGE_DIR}/${TAR_ROOT_NAME}"
 mkdir -p "${TAR_TREE}/bin" "${TAR_TREE}/lib" "${TAR_TREE}/share/applications" "${TAR_TREE}/share/icons/hicolor/scalable/apps" "${TAR_TREE}/share/icons/hicolor/256x256/apps" "${TAR_TREE}/share/marrow/docs" "${TAR_TREE}/share/marrow/examples"
+stage_roam_web "$TAR_TREE"
 cp "${BIN_STAGE}/mito" "${BIN_STAGE}/ribo" "${BIN_STAGE}/ribod" "${TAR_TREE}/bin/"
 if [ -f "${BIN_STAGE}/marrow" ]; then
     cp "${BIN_STAGE}/marrow" "${TAR_TREE}/bin/"
@@ -584,6 +590,7 @@ mkdir -p "${APPDIR_PATH}/usr/bin" \
     "${APPDIR_PATH}/usr/share/marrow/docs" \
     "${APPDIR_PATH}/usr/share/marrow/examples"
 
+stage_roam_web "$APPDIR_PATH/usr"
 cp "${BIN_STAGE}/ribo" "${BIN_STAGE}/mito" "${BIN_STAGE}/ribod" "${APPDIR_PATH}/usr/bin/"
 if [ -f "${BIN_STAGE}/marrow" ]; then
     cp "${BIN_STAGE}/marrow" "${APPDIR_PATH}/usr/bin/"
