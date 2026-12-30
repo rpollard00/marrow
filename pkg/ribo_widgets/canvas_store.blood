@@ -1,0 +1,834 @@
+/// Canvas store, permissions/ticks, BoardsHere presence hub, motion rate limiter,
+/// sends, pagination, agent cursor walkthrough, and mention expansion (`apps/roam/plugins/canvas`).
+namespace marrow.ribo_widgets
+
+// ---------------------------------------------------------------------------
+// Permissions & Ticks (`contract.ts`, `server.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum CanvasTick {
+    Read
+    Draw
+    Wipe
+}
+
+pub fn canvas_ticks(role: RoamRole, principal: RoamPrincipal) -> Vec<CanvasTick> {
+    match role {
+        .None => []
+        .Viewer => [.Read]
+        .Participant | .Editor => [.Read, .Draw]
+        .Admin => {
+            // Wipe is people-only: an Admin agent clears nothing.
+            match principal {
+                .Person { .. } => [.Read, .Draw, .Wipe]
+                _ => [.Read, .Draw]
+            }
+        }
+    }
+}
+
+pub fn has_canvas_tick(ticks: [CanvasTick], target: CanvasTick) -> bool {
+    for t in ticks {
+        if t == target { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// CanvasStore (`store.ts`, `server.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub enum CanvasStoreError {
+    OddPencilPoints { count: u64 }
+    FullItems
+    FullPoints
+    FullText
+    NotText { item: str }
+    Forbidden { detail: str }
+    NoSession { detail: str }
+    ForgedWho
+}
+
+pub struct ErasedItemRecord {
+    pub item: CanvasItem
+    pub erased_at: u64
+}
+
+pub struct BoardRecord {
+    pub id: str
+    pub name: str
+    pub workspace: str
+    pub in_session: bool
+    pub items: Vec<CanvasItem>
+    pub erased: Vec<ErasedItemRecord>
+    pub next_z: i64
+    pub points_count: u64
+    pub chars_count: u64
+}
+
+pub struct CanvasSendEntry {
+    pub board: str
+    pub name: str
+    pub area: CanvasRect
+    pub note: Option<str>
+    pub xml: str
+    pub author_id: str
+    pub author_name: str
+    pub request_id: str
+}
+
+pub struct CanvasStore {
+    pub boards: Map<str, BoardRecord>
+    pub sends: Vec<CanvasSendEntry>
+    pub send_dedup: Set<str>
+    pub clock: u64
+    pub shared_texts: Map<str, str>
+}
+
+pub fn CanvasStore.new() -> CanvasStore {
+    CanvasStore {
+        boards: Map.new()
+        sends: []
+        send_dedup: Set.new()
+        clock: 1u64
+        shared_texts: Map.new()
+    }
+}
+
+priv fn new_board_rec(id: str, name: str, workspace: str, in_session: bool) -> BoardRecord {
+    BoardRecord {
+        id: id.clone()
+        name: name.clone()
+        workspace: workspace.clone()
+        in_session
+        items: []
+        erased: []
+        next_z: 0i64
+        points_count: 0u64
+        chars_count: 0u64
+    }
+}
+
+priv fn body_points(body: CanvasItemBody) -> Result<u64, CanvasStoreError> {
+    match body {
+        .Pencil { points } => {
+            if (points.len() % 2u64) != 0u64 {
+                return .Err(.OddPencilPoints { count: points.len() })
+            }
+            .Ok(points.len() / 2u64)
+        }
+        _ => .Ok(0u64)
+    }
+}
+
+priv fn body_chars(body: CanvasItemBody) -> u64 {
+    match body {
+        .Text { text, .. } => count_codepoints(text)
+        _ => 0u64
+    }
+}
+
+priv fn sort_items_by_z(mut items: Vec<CanvasItem>) {
+    items.sort_by { a, b =>
+        if a.z < b.z { .Less } else if a.z > b.z { .Greater } else { .Equal }
+    }
+}
+
+pub fn CanvasStore.make_board(mut s: CanvasStore, id: str, name: str, workspace: str, in_session: bool) {
+    s.boards.insert(id.clone(), new_board_rec(id, name, workspace, in_session))
+}
+
+pub fn CanvasStore.add(
+    mut s: CanvasStore,
+    board: str,
+    new_items: [CanvasNewItem],
+    author: RoamPrincipal
+) -> Result<Vec<str>, CanvasStoreError> {
+    let rec = s.boards.remove(board) ?? new_board_rec(board.clone(), "", "", false)
+    let existing: Set<str> = Set.new()
+    for i in 0..rec.items.len() {
+        existing.insert(rec.items[i].id.clone())
+    }
+    let seen_order: Vec<str> = []
+    let seen_set: Set<str> = Set.new()
+    let fresh_idx: Vec<u64> = []
+    let add_points: u64 = 0u64
+    let add_chars: u64 = 0u64
+
+    for i in 0..new_items.len() {
+        let it = new_items[i]
+        if seen_set.contains(it.id) { continue }
+        seen_set.insert(it.id.clone())
+        seen_order.push(it.id.clone())
+        if existing.contains(it.id) { continue }
+        let pts = match body_points(it.body) {
+            .Ok(p) => p
+            .Err(e) => {
+                s.boards.insert(board.clone(), move rec)
+                return .Err(e)
+            }
+        }
+        add_points += pts
+        add_chars += body_chars(it.body)
+        fresh_idx.push(i)
+    }
+
+    if rec.items.len() + fresh_idx.len() > CANVAS_ITEMS_MAX {
+        s.boards.insert(board.clone(), move rec)
+        return .Err(.FullItems)
+    }
+    if rec.points_count + add_points > CANVAS_POINTS_MAX {
+        s.boards.insert(board.clone(), move rec)
+        return .Err(.FullPoints)
+    }
+    if rec.chars_count + add_chars > CANVAS_TEXT_TOTAL_MAX {
+        s.boards.insert(board.clone(), move rec)
+        return .Err(.FullText)
+    }
+
+    for k in 0..fresh_idx.len() {
+        let src = new_items[fresh_idx[k]]
+        let z = rec.next_z
+        rec.next_z += 1i64
+        let item = CanvasItem {
+            id: src.id.clone()
+            z
+            author: author.clone()
+            x: src.x
+            y: src.y
+            w: src.w
+            h: src.h
+            rotation: src.rotation
+            style: src.style
+            body: src.body.clone_body()
+        }
+        if item.body is .Text { text, .. } {
+            s.shared_texts.insert("$board/${item.id}", text.clone())
+        }
+        rec.items.push(item)
+    }
+    rec.points_count += add_points
+    rec.chars_count += add_chars
+    sort_items_by_z(mut rec.items)
+    s.boards.insert(board.clone(), move rec)
+    // Commit-pushed live list requires 0 query runs.
+    .Ok(seen_order)
+}
+
+pub fn CanvasStore.change(
+    mut s: CanvasStore,
+    board: str,
+    changes: [CanvasItemChange]
+) -> Result<Vec<str>, CanvasStoreError> {
+    let .Some(rec) = s.boards.remove(board) else { return .Ok([]) }
+    // Snapshot for all-or-none rollback on error.
+    let backup_items: Vec<CanvasItem> = Vec.with_capacity(rec.items.len())
+    for i in 0..rec.items.len() {
+        backup_items.push(rec.items[i].clone_item())
+    }
+    let next_chars = rec.chars_count.to_i64()
+    let applied: Vec<str> = []
+
+    for c in changes {
+        let found: Option<u64> = .None
+        for i in 0..rec.items.len() {
+            if rec.items[i].id == c.item {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = found else { continue }
+        let cur = rec.items[idx].clone_item()
+        if c.text is .Some(new_text) {
+            match cur.body {
+                .Text { text: old_text, size } => {
+                    next_chars += count_codepoints(new_text).to_i64() - count_codepoints(old_text).to_i64()
+                    rec.items[idx].body = .Text { text: new_text.clone(), size }
+                }
+                _ => {
+                    rec.items = backup_items
+                    s.boards.insert(board.clone(), move rec)
+                    return .Err(.NotText { item: c.item.clone() })
+                }
+            }
+        }
+        rec.items[idx].x = c.x ?? cur.x
+        rec.items[idx].y = c.y ?? cur.y
+        rec.items[idx].w = c.w ?? cur.w
+        rec.items[idx].h = c.h ?? cur.h
+        rec.items[idx].rotation = c.rotation ?? cur.rotation
+        rec.items[idx].style = apply_style_patch(cur.style, c.color, c.stroke, c.fill)
+        applied.push(c.item.clone())
+    }
+
+    if next_chars > CANVAS_TEXT_TOTAL_MAX.to_i64() {
+        rec.items = backup_items
+        s.boards.insert(board.clone(), move rec)
+        return .Err(.FullText)
+    }
+    // Sync shared text entries after transaction succeeds.
+    for i in 0..rec.items.len() {
+        if rec.items[i].body is .Text { text, .. } {
+            s.shared_texts.insert("$board/${rec.items[i].id}", text.clone())
+        }
+    }
+    rec.chars_count = if next_chars < 0i64 { 0u64 } else { next_chars.to_u64() }
+    s.boards.insert(board.clone(), move rec)
+    .Ok(applied)
+}
+
+pub fn CanvasStore.erase(mut s: CanvasStore, board: str, ids: [str]) -> Vec<str> {
+    let .Some(rec) = s.boards.remove(board) else { return [] }
+    let seen: Set<str> = Set.new()
+    let target_order: Vec<str> = []
+    for id in ids {
+        if seen.insert(id.clone()) {
+            target_order.push(id.clone())
+        }
+    }
+    let removed: Vec<str> = []
+    let ts = s.clock
+    s.clock += 1u64
+
+    for tid in target_order {
+        let idx: Option<u64> = .None
+        for i in 0..rec.items.len() {
+            if rec.items[i].id == tid {
+                idx = .Some(i)
+                break
+            }
+        }
+        let .Some(at) = idx else { continue }
+        let it = rec.items[at].clone_item()
+        let next_items: Vec<CanvasItem> = Vec.with_capacity(rec.items.len() - 1u64)
+        for j in 0..rec.items.len() {
+            if j != at { next_items.push(rec.items[j].clone_item()) }
+        }
+        rec.items = next_items
+        let pts = match body_points(it.body) { .Ok(p) => p, .Err(_) => 0u64 }
+        let ch = body_chars(it.body)
+        rec.points_count = if pts > rec.points_count { 0u64 } else { rec.points_count - pts }
+        rec.chars_count = if ch > rec.chars_count { 0u64 } else { rec.chars_count - ch }
+        let _ = s.shared_texts.remove("$board/${it.id}")
+        // Remove older erased entry with same id before appending newest.
+        let keep_e: Vec<ErasedItemRecord> = []
+        for j in 0..rec.erased.len() {
+            if rec.erased[j].item.id != it.id {
+                keep_e.push(ErasedItemRecord { item: rec.erased[j].item.clone_item(), erased_at: rec.erased[j].erased_at })
+            }
+        }
+        keep_e.push(ErasedItemRecord { item: it, erased_at: ts })
+        rec.erased = keep_e
+        removed.push(tid.clone())
+    }
+
+    // Evict oldest erased entries past CANVAS_ERASED_MAX.
+    if rec.erased.len() > CANVAS_ERASED_MAX {
+        let drop_n = rec.erased.len() - CANVAS_ERASED_MAX
+        let trimmed: Vec<ErasedItemRecord> = Vec.with_capacity(CANVAS_ERASED_MAX)
+        for i in drop_n..rec.erased.len() {
+            trimmed.push(ErasedItemRecord { item: rec.erased[i].item.clone_item(), erased_at: rec.erased[i].erased_at })
+        }
+        rec.erased = trimmed
+    }
+
+    s.boards.insert(board.clone(), move rec)
+    removed
+}
+
+pub fn CanvasStore.restore(mut s: CanvasStore, board: str, ids: [str]) -> Result<Vec<str>, CanvasStoreError> {
+    let .Some(rec) = s.boards.remove(board) else { return .Ok([]) }
+    let existing: Set<str> = Set.new()
+    for i in 0..rec.items.len() { existing.insert(rec.items[i].id.clone()) }
+    let seen: Set<str> = Set.new()
+    let to_restore: Vec<CanvasItem> = []
+    let restore_ids: Set<str> = Set.new()
+    let add_pts: u64 = 0u64
+    let add_chars: u64 = 0u64
+
+    for id in ids {
+        if !seen.insert(id.clone()) { continue }
+        if existing.contains(id) { continue }
+        for j in 0..rec.erased.len() {
+            if rec.erased[j].item.id == id {
+                let it = rec.erased[j].item.clone_item()
+                add_pts += match body_points(it.body) { .Ok(p) => p, .Err(_) => 0u64 }
+                add_chars += body_chars(it.body)
+                to_restore.push(it)
+                restore_ids.insert(id.clone())
+                break
+            }
+        }
+    }
+    if to_restore.is_empty() {
+        s.boards.insert(board.clone(), move rec)
+        return .Ok([])
+    }
+    if rec.items.len() + to_restore.len() > CANVAS_ITEMS_MAX {
+        s.boards.insert(board.clone(), move rec)
+        return .Err(.FullItems)
+    }
+    if rec.points_count + add_pts > CANVAS_POINTS_MAX {
+        s.boards.insert(board.clone(), move rec)
+        return .Err(.FullPoints)
+    }
+    if rec.chars_count + add_chars > CANVAS_TEXT_TOTAL_MAX {
+        s.boards.insert(board.clone(), move rec)
+        return .Err(.FullText)
+    }
+
+    let restored_names: Vec<str> = []
+    for i in 0..to_restore.len() {
+        let it = to_restore[i].clone_item()
+        restored_names.push(it.id.clone())
+        if it.body is .Text { text, .. } {
+            s.shared_texts.insert("$board/${it.id}", text.clone())
+        }
+        rec.items.push(it)
+    }
+    let keep_e: Vec<ErasedItemRecord> = []
+    for j in 0..rec.erased.len() {
+        if !restore_ids.contains(rec.erased[j].item.id) {
+            keep_e.push(ErasedItemRecord { item: rec.erased[j].item.clone_item(), erased_at: rec.erased[j].erased_at })
+        }
+    }
+    rec.erased = keep_e
+    rec.points_count += add_pts
+    rec.chars_count += add_chars
+    sort_items_by_z(mut rec.items)
+    s.boards.insert(board.clone(), move rec)
+    .Ok(restored_names)
+}
+
+pub fn CanvasStore.text_of(s: CanvasStore, board: str, item: str) -> Option<str> {
+    let .Some(rec) = s.boards.get_view(board) else { return .None }
+    for i in 0..rec.items.len() {
+        if rec.items[i].id == item {
+            return match rec.items[i].body {
+                .Text { text, .. } => .Some(text.clone())
+                _ => .None
+            }
+        }
+    }
+    .None
+}
+
+pub fn CanvasStore.clear(mut s: CanvasStore, board: str) {
+    let .Some(rec) = s.boards.remove(board) else { return }
+    for i in 0..rec.items.len() {
+        let _ = s.shared_texts.remove("$board/${rec.items[i].id}")
+    }
+    rec.items.clear()
+    rec.erased.clear()
+    rec.points_count = 0u64
+    rec.chars_count = 0u64
+    // Note: `next_z` stays monotonic across clear!
+    s.boards.insert(board.clone(), move rec)
+}
+
+pub fn CanvasStore.drop_board(mut s: CanvasStore, board: str) {
+    if s.boards.remove(board) is .Some(rec) {
+        for i in 0..rec.items.len() {
+            let _ = s.shared_texts.remove("$board/${rec.items[i].id}")
+        }
+    }
+}
+
+pub fn CanvasStore.items_of(s: CanvasStore, board: str) -> Vec<CanvasItem> {
+    let .Some(rec) = s.boards.get_view(board) else { return [] }
+    let out: Vec<CanvasItem> = Vec.with_capacity(rec.items.len())
+    for i in 0..rec.items.len() {
+        out.push(rec.items[i].clone_item())
+    }
+    out
+}
+
+pub fn CanvasStore.read_items(
+    s: CanvasStore,
+    board: str,
+    area: Option<CanvasRect>,
+    after: Option<i64>,
+    first: Option<u64>
+) -> (Vec<CanvasItem>, u64) {
+    let all = s.items_of(board)
+    let filtered: Vec<CanvasItem> = []
+    for i in 0..all.len() {
+        if after is .Some(a) {
+            if all[i].z <= a { continue }
+        }
+        if area is .Some(reg) {
+            if !item_meets_region(all[i], reg) { continue }
+        }
+        filtered.push(all[i].clone_item())
+    }
+    let total = filtered.len()
+    let take = match first {
+        .Some(f) => if f < total { f } else { total }
+        .None => total
+    }
+    let page: Vec<CanvasItem> = Vec.with_capacity(take)
+    for i in 0..take {
+        page.push(filtered[i].clone_item())
+    }
+    (page, total - take)
+}
+
+/// Paginates items under the 50 KiB JSON budget (`worker.ts` `pageOf`).
+pub fn page_canvas_items(
+    items: [CanvasItem],
+    after: Option<i64>,
+    beyond: u64,
+    max_bytes: u64
+) -> (Vec<ShownCanvasItem>, u64, Option<i64>) {
+    let rest: Vec<CanvasItem> = []
+    for i in 0..items.len() {
+        let it = items[i]
+        if after is .Some(a) {
+            if it.z <= a { continue }
+        }
+        rest.push(it.clone_item())
+    }
+    let page: Vec<ShownCanvasItem> = []
+    let bytes: u64 = 0u64
+    let last_z: i64 = 0i64
+    for i in 0..rest.len() {
+        let shown = shown_of_item(rest[i].clone_item())
+        bytes += shown.to_json().len() + 1u64
+        if bytes > max_bytes && !page.is_empty() { break }
+        last_z = rest[i].z
+        page.push(shown)
+    }
+    let more = (rest.len() - page.len()) + beyond
+    let next: Option<i64> = if more > 0u64 && !page.is_empty() { .Some(last_z) } else { .None }
+    (page, more, next)
+}
+
+/// Sends a person's board viewport & optional note (`sends.ts`).
+pub fn CanvasStore.send_region(
+    mut s: CanvasStore,
+    board: str,
+    area: CanvasRect,
+    note: Option<str>,
+    request_id: str,
+    principal: RoamPrincipal,
+    seen_depth: u64,
+    has_send_tick: bool
+) -> Result<Option<CanvasSendEntry>, CanvasStoreError> {
+    let (person_id, person_name) = match principal {
+        .Person { id, name, .. } => (id.clone(), name.clone())
+        _ => return .Err(.Forbidden { detail: "canvas: only a person sends a selection" })
+    }
+    let .Some(rec) = s.boards.get_view(board) else {
+        return .Err(.NoSession { detail: "canvas: this board lives in no session seen here" })
+    }
+    if seen_depth != 0u64 || !rec.in_session {
+        return .Err(.NoSession { detail: "canvas: this board lives in no session seen here" })
+    }
+    if !has_send_tick {
+        return .Err(.Forbidden { detail: "canvas: you may not send to this session's agent" })
+    }
+    let dedup_key = "$board:$request_id"
+    if s.send_dedup.contains(dedup_key) {
+        return .Ok(.None)
+    }
+    s.send_dedup.insert(dedup_key)
+    let xml = "<canvas-send board=\"${escaped_xml(board)}\" name=\"${escaped_xml(rec.name)}\">\n<region x=\"${fmt_coord(area.x)}\" y=\"${fmt_coord(area.y)}\" w=\"${fmt_coord(area.w)}\" h=\"${fmt_coord(area.h)}\"/>"
+    if note is .Some(n) {
+        xml.push("\n<note>${escaped_xml(n)}</note>")
+    }
+    xml.push("\n</canvas-send>")
+    let entry = CanvasSendEntry {
+        board: board.clone()
+        name: rec.name.clone()
+        area
+        note: note.clone()
+        xml
+        author_id: person_id
+        author_name: person_name
+        request_id: request_id.clone()
+    }
+    s.sends.push(entry.clone())
+    .Ok(.Some(entry))
+}
+
+priv fn fmt_coord(v: f64) -> str {
+    let r = std.f64.round(v)
+    if std.f64.abs(v - r) < 1.0e-9 {
+        "${r.to_i64()}"
+    } else {
+        "$v"
+    }
+}
+
+/// Expands a mentioned board into optional PNG bytes + JSON items within budget (`worker.ts`).
+pub fn CanvasStore.expand_mention(
+    s: CanvasStore,
+    board: str,
+    has_read: bool,
+    max_bytes: u64,
+    include_image: bool
+) -> (bool, Option<Vec<u8>>, str, Option<str>) {
+    if !has_read { return (false, .None, "", .None) }
+    let items = s.items_of(board)
+    let area = region_of_items(items.view_of())
+    let base_json = "{\"region\":{\"x\":${area.x},\"y\":${area.y},\"w\":${area.w},\"h\":${area.h}},\"items\":[]}"
+    let bytes = base_json.len()
+    let kept: Vec<str> = []
+    for i in 0..items.len() {
+        let sj = shown_of_item(items[i].clone_item()).to_json()
+        bytes += sj.len() + 1u64
+        if bytes > max_bytes { break }
+        kept.push(sj)
+    }
+    let text_json = "{\"region\":{\"x\":${area.x},\"y\":${area.y},\"w\":${area.w},\"h\":${area.h}},\"items\":[${std.text.join(kept, ",")}]}"
+    let png_opt: Option<Vec<u8>> = if include_image {
+        let r = render_canvas(items.view_of(), frame_of_region(area))
+        .Some(encode_png(r.width, r.height, r.pixels.view_of()))
+    } else {
+        .None
+    }
+    if kept.len() == items.len() {
+        return (true, png_opt, text_json, .None)
+    }
+    let left = items.len() - kept.len()
+    (true, png_opt, text_json, .Some("$left more items; pi__canvas__board__read pages through them"))
+}
+
+// ---------------------------------------------------------------------------
+// BoardsHere Presence Hub (`here.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Show)
+pub struct BoardViewerRow {
+    pub tab: str
+    pub owner: str
+    pub by: RoamPrincipal
+    pub name: str
+    pub viewport: CanvasRect
+    pub cursor: Option<CanvasPoint>
+    pub since: u64
+}
+
+pub struct BoardLookEntry {
+    pub board: str
+    pub workspace: str
+    pub tab: str
+    pub owner: str
+    pub by: RoamPrincipal
+    pub name: str
+    pub viewport: CanvasRect
+    pub cursor: Option<CanvasPoint>
+    pub since: u64
+}
+
+pub struct BoardsHereHub {
+    pub looks: Map<str, BoardLookEntry>
+    pub last_cursors: Map<str, CanvasPoint>
+    pub board_gen: Map<str, u64>
+}
+
+pub fn BoardsHereHub.new() -> BoardsHereHub {
+    BoardsHereHub {
+        looks: Map.new()
+        last_cursors: Map.new()
+        board_gen: Map.new()
+    }
+}
+
+pub fn admit_board_viewer(principal: RoamPrincipal, is_board_kind: bool, has_read: bool) -> bool {
+    if !is_board_kind || !has_read { return false }
+    match principal {
+        .Server => false
+        _ => true
+    }
+}
+
+priv fn look_key(tab: str, owner: str) -> str {
+    "$tab\u{0}$owner"
+}
+
+priv fn cursor_key(board: str, owner: str) -> str {
+    "$board\u{0}$owner"
+}
+
+priv fn bump_board_gen(mut h: BoardsHereHub, board: str) {
+    let g = h.board_gen.lookup(board) ?? 0u64
+    h.board_gen.insert(board.clone(), g + 1u64)
+}
+
+pub fn BoardsHereHub.look(
+    mut h: BoardsHereHub,
+    board: str,
+    workspace: str,
+    tab: str,
+    principal: RoamPrincipal,
+    viewport: CanvasRect,
+    cursor: Option<CanvasPoint>,
+    now_ms: u64
+) {
+    let owner = principal.caller_key()
+    let lk = look_key(tab, owner)
+    let ck = cursor_key(board, owner)
+    let before = h.looks.remove(lk)
+    let shown_cursor: Option<CanvasPoint> = match cursor {
+        .Some(c) => .Some(c)
+        .None => match before {
+            .Some(b) => match b.cursor {
+                .Some(bc) => .Some(bc)
+                .None => h.last_cursors.lookup(ck)
+            }
+            .None => h.last_cursors.lookup(ck)
+        }
+    }
+    let since = match before {
+        .Some(b) => if b.board == board { b.since } else { now_ms }
+        .None => now_ms
+    }
+    h.looks.insert(lk, BoardLookEntry {
+        board: board.clone()
+        workspace: workspace.clone()
+        tab: tab.clone()
+        owner
+        name: principal.display_name()
+        by: principal.clone()
+        viewport
+        cursor: shown_cursor
+        since
+    })
+    bump_board_gen(mut h, board)
+}
+
+pub fn BoardsHereHub.leave(mut h: BoardsHereHub, tab: str, owner: str) {
+    let lk = look_key(tab, owner)
+    let .Some(old) = h.looks.remove(lk) else { return }
+    if old.cursor is .Some(c) {
+        h.last_cursors.insert(cursor_key(old.board, owner), c)
+    }
+    bump_board_gen(mut h, old.board)
+}
+
+pub fn BoardsHereHub.here_in(h: BoardsHereHub, board: str, workspace: str) -> Vec<BoardViewerRow> {
+    let out: Vec<BoardViewerRow> = []
+    let keys = h.looks.keys_view()
+    for i in 0..keys.len() {
+        let .Some(e) = h.looks.get_view(keys[i]) else { continue }
+        if e.board == board && e.workspace == workspace {
+            out.push(BoardViewerRow {
+                tab: e.tab.clone()
+                owner: e.owner.clone()
+                by: e.by.clone()
+                name: e.name.clone()
+                viewport: e.viewport
+                cursor: e.cursor
+                since: e.since
+            })
+        }
+    }
+    out
+}
+
+pub fn BoardsHereHub.board_generation(h: BoardsHereHub, board: str) -> u64 {
+    h.board_gen.lookup(board) ?? 0u64
+}
+
+/// Simulates plugin reload: clears in-memory view rows (views re-register on next `look`).
+pub fn BoardsHereHub.reload(mut h: BoardsHereHub) {
+    h.looks.clear()
+    h.last_cursors.clear()
+}
+
+// ---------------------------------------------------------------------------
+// Motion Rate Limiter & Agent Cursor Walkthrough (`motion.ts`, `agent-cursor.ts`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct CallerBudget {
+    pub window_start_ms: u64
+    pub count: u64
+}
+
+pub struct MotionLimiter {
+    pub budgets: Map<str, CallerBudget>
+}
+
+pub fn MotionLimiter.new() -> MotionLimiter {
+    MotionLimiter { budgets: Map.new() }
+}
+
+/// Checks whether a caller may emit a motion event (60/sec per caller across re-holds).
+/// `End` and `Cancel` always pass so drafts never stick on other viewers' boards.
+pub fn MotionLimiter.allow(mut ml: MotionLimiter, caller_key: str, motion: CanvasMotion, now_ms: u64) -> bool {
+    match motion {
+        .End { .. } | .Cancel { .. } => return true
+        _ => {}
+    }
+    let b = ml.budgets.remove(caller_key) ?? CallerBudget { window_start_ms: now_ms, count: 0u64 }
+    if now_ms >= b.window_start_ms + 1000u64 {
+        b.window_start_ms = now_ms
+        b.count = 0u64
+    }
+    if b.count >= CANVAS_MOTION_PER_SEC {
+        ml.budgets.insert(caller_key.clone(), move b)
+        return false
+    }
+    b.count += 1u64
+    ml.budgets.insert(caller_key.clone(), move b)
+    true
+}
+
+/// Validates a sketch does not try to forge a `who` field (`server.ts`).
+pub fn validate_sketch_no_who(sketch_json: str) -> Result<(), CanvasStoreError> {
+    let v = match try std.json.Value.parse(sketch_json) {
+        .Ok(x) => x
+        .Err(_) => return .Ok(())
+    }
+    if v.is_object() && v.get_view("who") is .Some(_) {
+        return .Err(.ForgedWho)
+    }
+    .Ok(())
+}
+
+/// Performs an agent draw: if someone watches (`watchers_count > 0`), emits cursor + shape/stroke + end
+/// motions before adding items; if nobody watches, adds immediately with 0 motions (`agent-cursor.ts`).
+pub fn CanvasStore.walked_add(
+    mut s: CanvasStore,
+    board: str,
+    watchers_count: u64,
+    new_items: [CanvasNewItem],
+    session: str
+) -> Result<(Vec<str>, Vec<CanvasMotion>), CanvasStoreError> {
+    let who = RoamPrincipal.Agent { session: session.clone() }
+    let motions: Vec<CanvasMotion> = []
+    if watchers_count > 0u64 {
+        for i in 0..new_items.len() {
+            let it = new_items[i]
+            match it.body {
+                .Pencil { points } => {
+                    if points.len() >= 2u64 {
+                        let px = it.x + points[0] * it.w
+                        let py = it.y + points[1] * it.h
+                        motions.push(.Cursor { who: who.clone(), x: px, y: py })
+                        let bpts: Vec<f64> = []
+                        let k: u64 = 0u64
+                        while k + 1u64 < points.len() {
+                            bpts.push(it.x + points[k] * it.w)
+                            bpts.push(it.y + points[k + 1u64] * it.h)
+                            k += 2u64
+                        }
+                        motions.push(.Stroke { who: who.clone(), item: it.id.clone(), style: it.style, points: bpts })
+                        motions.push(.End { who: who.clone(), item: it.id.clone() })
+                    }
+                }
+                _ => {
+                    motions.push(.Cursor { who: who.clone(), x: it.x, y: it.y })
+                    motions.push(.Shape { who: who.clone(), item: it.clone_item() })
+                    motions.push(.End { who: who.clone(), item: it.id.clone() })
+                }
+            }
+        }
+    }
+    let added = s.add(board, new_items, who)?
+    .Ok((added, motions))
+}

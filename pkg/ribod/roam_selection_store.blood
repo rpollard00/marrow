@@ -1,0 +1,508 @@
+/// Pure-Blood + real SQLite WAL port of `apps/roam/src/selection-store.ts`:
+/// - Direct reads below Chord (`read_selection_store`) handling missing file / missing tables /
+///   partially-absent tables (switches without sources/records),
+/// - Atomic single-transaction `publish_sources` with monotonic non-reusable revision watermarks
+///   (removed record revisions are never issued again),
+/// - `switch_plugin` replacing prior row,
+/// - `check_recorded_table` matching Chord's activation catalog plan check (`version`, `fingerprint`,
+///   `state` = `"ready"`/`"migrating"` with/without data step),
+/// - Boundary cell checks (valid plugin name, artifact kind column completeness, pending enum set),
+/// - WAL durability across writer SIGKILL & staged restore (`complete_staged` + `take_staged`).
+namespace marrow.ribod
+
+pub const SEL_SWITCHES_TABLE: str = "pi.plugin-state.store:pi.plugin-state.switches"
+pub const SEL_APP_SOURCES_TABLE: str = "pi.plugin-state.store:pi.plugin-state.app-sources"
+pub const SEL_RECORDS_TABLE: str = "pi.plugin-state.store:pi.plugin-state.source-records"
+pub const SEL_REVISIONS_TABLE: str = "pi.plugin-state.store:pi.plugin-state.revisions"
+
+pub const SEL_SWITCHES_FP: str = "sel-switches-v1-fp"
+pub const SEL_APP_SOURCES_FP: str = "sel-app-sources-v1-fp"
+pub const SEL_RECORDS_FP: str = "sel-records-v1-fp"
+
+@derive(Eq, Show)
+pub struct SelAppSourceRow {
+    pub source: str
+    pub request: str
+    pub artifact_kind: str
+    pub npm_name: Option<str> = .None
+    pub version: Option<str> = .None
+    pub git_url: Option<str> = .None
+    pub git_commit: Option<str> = .None
+    pub dir_path: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct SelSourceRecordRow {
+    pub source: str
+    pub layer: str
+    pub request: str
+    pub revision: i64 = 0
+    pub running_request: str
+    pub running_kind: str
+    pub running_url: str
+    pub running_ref_kind: str
+    pub running_ref_name: str
+    pub running_commit: str
+    pub copy: str
+    pub target_kind: str
+    pub target_url: str
+    pub target_ref_kind: str
+    pub target_commit: str
+    pub pending: str
+    pub pending_why: str
+}
+
+@derive(Eq, Show)
+pub struct SelectionStoreSnapshot {
+    pub switches: Map<str, bool> = Map.new()
+    pub sources: Vec<SelAppSourceRow> = []
+    pub records: Vec<SelSourceRecordRow> = []
+}
+
+@derive(Eq, Show)
+pub struct TableVersionDef {
+    pub name: str
+    pub version: i64
+    pub base_version: i64 = 1
+    pub fingerprint: str
+    /// Versions whose evolution includes a data migration step (so `state="migrating"` is accepted).
+    pub data_step_versions: Vec<i64> = []
+    /// Map of known version -> fingerprint.
+    pub fingerprints: Map<i64, str> = Map.new()
+}
+
+@derive(Eq, Show)
+pub struct RecordedCatalogDef {
+    pub version: i64
+    pub fingerprint: str
+    pub state: str
+}
+
+/// Checks a recorded `chord_tables` catalog entry against the code's table history,
+/// matching Chord's activation plan check.
+pub fn check_recorded_table(def: TableVersionDef, rec: RecordedCatalogDef) -> Result<(), str> {
+    if rec.state != "ready" && rec.state != "migrating" {
+        return .Err("pi-roam: the server store's table ${def.name}: its record in Chord's catalog has invalid state \"${rec.state}\"")
+    }
+    if rec.version > def.version {
+        return .Err("pi-roam: the server store's table ${def.name}: the store has version ${rec.version}, newer than the code's ${def.version}")
+    }
+    if rec.version < def.base_version {
+        return .Err("pi-roam: the server store's table ${def.name}: the store has version ${rec.version}, older than the history's base ${def.base_version}")
+    }
+    let expected_fp: Option<str> = match def.fingerprints.lookup(rec.version) {
+        .Some(fp) => .Some(fp)
+        .None => if rec.version == def.version { .Some(def.fingerprint.clone()) } else { .None }
+    }
+    match expected_fp {
+        .Some(fp) => {
+            if rec.fingerprint != fp {
+                return .Err("pi-roam: the server store's table ${def.name}: version ${rec.version} is recorded with another definition")
+            }
+        }
+        .None => {
+            return .Err("pi-roam: the server store's table ${def.name}: version ${rec.version} is recorded with another definition")
+        }
+    }
+    if rec.state == "migrating" {
+        let has_step = false
+        for i in 0..def.data_step_versions.len() {
+            if def.data_step_versions[i] == rec.version {
+                has_step = true
+                break
+            }
+        }
+        if !has_step {
+            return .Err("pi-roam: the server store's table ${def.name}: its record in Chord's catalog is migrating without a data step")
+        }
+    }
+    .Ok(())
+}
+
+priv fn sel_table_def(name: str, fp: str) -> TableVersionDef {
+    let fps: Map<i64, str> = Map.new()
+    fps.insert(1, fp.clone())
+    TableVersionDef {
+        name: name.clone(),
+        version: 1,
+        base_version: 1,
+        fingerprint: fp.clone(),
+        data_step_versions: [],
+        fingerprints: fps,
+    }
+}
+
+priv fn sel_open_db(path: str) -> Result<marrow.cyto_sqlite.Db, str> needs { marrow.cyto_sqlite.SqlSys } {
+    let flags = marrow.cyto_sqlite.OPEN_READ_WRITE | marrow.cyto_sqlite.OPEN_SYNC_FULL
+    let db = match try marrow.cyto_sqlite.Db.open(path, flags) {
+        .Ok(d) => d
+        .Err(e) => return .Err("cannot open selection store $path: $e")
+    }
+    let _ = try db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;")
+    .Ok(db)
+}
+
+priv fn sel_table_exists(db: marrow.cyto_sqlite.Db, table_name: str) -> bool needs { marrow.cyto_sqlite.SqlSys } {
+    let Ok(s) = try db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?;") else {
+        return false
+    }
+    let _ = try s.bind_text(1, table_name)
+    let found = match try s.step() {
+        .Ok(.Row) => true
+        _ => false
+    }
+    s.finalize()
+    found
+}
+
+priv fn sel_upsert_catalog(db: marrow.cyto_sqlite.Db, table_name: str, version: i64, fp: str, state: str) -> Result<(), str> needs { marrow.cyto_sqlite.SqlSys } {
+    let def_json = "{\"version\":$version,\"fingerprint\":\"$fp\",\"state\":\"$state\"}"
+    let s = match try db.prepare("INSERT OR REPLACE INTO chord_tables (name, definition) VALUES (?, ?);") {
+        .Ok(st) => st
+        .Err(e) => return .Err("catalog prepare failed: $e")
+    }
+    let _ = try s.bind_text(1, table_name)
+    let _ = try s.bind_text(2, def_json)
+    let rc = try s.step()
+    s.finalize()
+    if rc is .Err(e) { return .Err("catalog write failed: $e") }
+    .Ok(())
+}
+
+/// Ensures the selection store schema & Chord catalog rows exist (WAL mode).
+pub fn init_selection_store(db_path: str) -> Result<(), str> needs { marrow.cyto_sqlite.SqlSys } {
+    let db = sel_open_db(db_path)?
+    defer db.close()
+    let ddl = "CREATE TABLE IF NOT EXISTS chord_tables (name TEXT PRIMARY KEY, definition TEXT NOT NULL);"
+    if (try db.exec(ddl)) is .Err(e) { return .Err("ddl chord_tables: $e") }
+    let ddl_sw = "CREATE TABLE IF NOT EXISTS \"$SEL_SWITCHES_TABLE\" (plugin TEXT PRIMARY KEY, is_on INTEGER NOT NULL);"
+    if (try db.exec(ddl_sw)) is .Err(e) { return .Err("ddl switches: $e") }
+    let ddl_as = "CREATE TABLE IF NOT EXISTS \"$SEL_APP_SOURCES_TABLE\" (source TEXT PRIMARY KEY, request TEXT NOT NULL, added_at INTEGER NOT NULL, artifact_kind TEXT NOT NULL, npm_name TEXT, version TEXT, git_url TEXT, git_commit TEXT, dir_path TEXT);"
+    if (try db.exec(ddl_as)) is .Err(e) { return .Err("ddl app_sources: $e") }
+    let ddl_rec = "CREATE TABLE IF NOT EXISTS \"$SEL_RECORDS_TABLE\" (source TEXT PRIMARY KEY, layer TEXT NOT NULL, request TEXT NOT NULL, revision INTEGER NOT NULL, running_request TEXT NOT NULL, running_kind TEXT NOT NULL, running_url TEXT NOT NULL, running_ref_kind TEXT NOT NULL, running_ref_name TEXT NOT NULL, running_commit TEXT NOT NULL, copy TEXT NOT NULL, target_kind TEXT NOT NULL, target_url TEXT NOT NULL, target_ref_kind TEXT NOT NULL, target_commit TEXT NOT NULL, pending TEXT NOT NULL, pending_why TEXT NOT NULL, published_at INTEGER NOT NULL, boundary TEXT NOT NULL);"
+    if (try db.exec(ddl_rec)) is .Err(e) { return .Err("ddl records: $e") }
+    let ddl_rev = "CREATE TABLE IF NOT EXISTS \"$SEL_REVISIONS_TABLE\" (source TEXT PRIMARY KEY, last_revision INTEGER NOT NULL);"
+    if (try db.exec(ddl_rev)) is .Err(e) { return .Err("ddl revisions: $e") }
+    sel_upsert_catalog(db, SEL_SWITCHES_TABLE, 1, SEL_SWITCHES_FP, "ready")?
+    sel_upsert_catalog(db, SEL_APP_SOURCES_TABLE, 1, SEL_APP_SOURCES_FP, "ready")?
+    sel_upsert_catalog(db, SEL_RECORDS_TABLE, 1, SEL_RECORDS_FP, "ready")?
+    .Ok(())
+}
+
+/// Switches a plugin on/off, replacing its prior row.
+pub fn selection_store_switch(db_path: str, plugin: str, is_on: bool) -> Result<(), str> needs { marrow.cyto_sqlite.SqlSys } {
+    init_selection_store(db_path)?
+    let db = sel_open_db(db_path)?
+    defer db.close()
+    let s = match try db.prepare("INSERT OR REPLACE INTO \"$SEL_SWITCHES_TABLE\" (plugin, is_on) VALUES (?, ?);") {
+        .Ok(st) => st
+        .Err(e) => return .Err("switch prepare: $e")
+    }
+    let _ = try s.bind_text(1, plugin)
+    let _ = try s.bind_i64(2, if is_on { 1 } else { 0 })
+    let rc = try s.step()
+    s.finalize()
+    if rc is .Err(e) { return .Err("switch write: $e") }
+    .Ok(())
+}
+
+/// Publishes app sources, source records, and removals in one atomic SQLite transaction,
+/// advancing each record's monotonic revision above any previously issued (even removed) revision.
+pub fn selection_store_publish_sources(
+    db_path: str,
+    app_puts: [SelAppSourceRow],
+    app_removed: [str],
+    rec_puts: [SelSourceRecordRow],
+    rec_removed: [str],
+) -> Result<Vec<SelSourceRecordRow>, str> needs { marrow.cyto_sqlite.SqlSys } {
+    init_selection_store(db_path)?
+    let db = sel_open_db(db_path)?
+    defer db.close()
+    if (try db.begin_immediate()) is .Err(e) {
+        return .Err("begin_immediate: $e")
+    }
+    // Remove app sources
+    for i in 0..app_removed.len() {
+        let Ok(s) = try db.prepare("DELETE FROM \"$SEL_APP_SOURCES_TABLE\" WHERE source = ?;") else {
+            db.rollback()
+            return .Err("delete app_source prepare failed")
+        }
+        let _ = try s.bind_text(1, app_removed[i])
+        let _ = try s.step()
+        s.finalize()
+    }
+    // Put app sources
+    for i in 0..app_puts.len() {
+        let a = app_puts[i]
+        let Ok(s) = try db.prepare("INSERT OR REPLACE INTO \"$SEL_APP_SOURCES_TABLE\" (source, request, added_at, artifact_kind, npm_name, version, git_url, git_commit, dir_path) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?);") else {
+            db.rollback()
+            return .Err("put app_source prepare failed")
+        }
+        let _ = try s.bind_text(1, a.source)
+        let _ = try s.bind_text(2, a.request)
+        let _ = try s.bind_text(3, a.artifact_kind)
+        match a.npm_name.clone() {
+            .Some(v) => { let _ = try s.bind_text(4, v) }
+            .None => { let _ = try s.bind_null(4) }
+        }
+        match a.version.clone() {
+            .Some(v) => { let _ = try s.bind_text(5, v) }
+            .None => { let _ = try s.bind_null(5) }
+        }
+        match a.git_url.clone() {
+            .Some(v) => { let _ = try s.bind_text(6, v) }
+            .None => { let _ = try s.bind_null(6) }
+        }
+        match a.git_commit.clone() {
+            .Some(v) => { let _ = try s.bind_text(7, v) }
+            .None => { let _ = try s.bind_null(7) }
+        }
+        match a.dir_path.clone() {
+            .Some(v) => { let _ = try s.bind_text(8, v) }
+            .None => { let _ = try s.bind_null(8) }
+        }
+        let rc = try s.step()
+        s.finalize()
+        if rc is .Err(e) {
+            db.rollback()
+            return .Err("put app_source failed: $e")
+        }
+    }
+    // Remove records (revision watermark row is intentionally retained!)
+    for i in 0..rec_removed.len() {
+        let Ok(s) = try db.prepare("DELETE FROM \"$SEL_RECORDS_TABLE\" WHERE source = ?;") else {
+            db.rollback()
+            return .Err("delete record prepare failed")
+        }
+        let _ = try s.bind_text(1, rec_removed[i])
+        let _ = try s.step()
+        s.finalize()
+    }
+    // Put records with strictly increasing revision per source
+    let written: Vec<SelSourceRecordRow> = []
+    for i in 0..rec_puts.len() {
+        let r = rec_puts[i].clone()
+        let prev_rev: i64 = 0
+        if (try db.prepare("SELECT last_revision FROM \"$SEL_REVISIONS_TABLE\" WHERE source = ?;")) is .Ok(q) {
+            let _ = try q.bind_text(1, r.source)
+            if (try q.step()) is .Ok(.Row) {
+                prev_rev = q.col_i64(0)
+            }
+            q.finalize()
+        }
+        let next_rev = prev_rev + 1
+        r.revision = next_rev
+        if (try db.prepare("INSERT OR REPLACE INTO \"$SEL_REVISIONS_TABLE\" (source, last_revision) VALUES (?, ?);")) is .Ok(u) {
+            let _ = try u.bind_text(1, r.source)
+            let _ = try u.bind_i64(2, next_rev)
+            let _ = try u.step()
+            u.finalize()
+        }
+        let Ok(s) = try db.prepare("INSERT OR REPLACE INTO \"$SEL_RECORDS_TABLE\" (source, layer, request, revision, running_request, running_kind, running_url, running_ref_kind, running_ref_name, running_commit, copy, target_kind, target_url, target_ref_kind, target_commit, pending, pending_why, published_at, boundary) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, '[]');") else {
+            db.rollback()
+            return .Err("put record prepare failed")
+        }
+        let _ = try s.bind_text(1, r.source)
+        let _ = try s.bind_text(2, r.layer)
+        let _ = try s.bind_text(3, r.request)
+        let _ = try s.bind_i64(4, r.revision)
+        let _ = try s.bind_text(5, r.running_request)
+        let _ = try s.bind_text(6, r.running_kind)
+        let _ = try s.bind_text(7, r.running_url)
+        let _ = try s.bind_text(8, r.running_ref_kind)
+        let _ = try s.bind_text(9, r.running_ref_name)
+        let _ = try s.bind_text(10, r.running_commit)
+        let _ = try s.bind_text(11, r.copy)
+        let _ = try s.bind_text(12, r.target_kind)
+        let _ = try s.bind_text(13, r.target_url)
+        let _ = try s.bind_text(14, r.target_ref_kind)
+        let _ = try s.bind_text(15, r.target_commit)
+        let _ = try s.bind_text(16, r.pending)
+        let _ = try s.bind_text(17, r.pending_why)
+        let rc = try s.step()
+        s.finalize()
+        if rc is .Err(e) {
+            db.rollback()
+            return .Err("put record failed: $e")
+        }
+        written.push(r)
+    }
+    if (try db.commit()) is .Err(e) {
+        db.rollback()
+        return .Err("commit failed: $e")
+    }
+    .Ok(written)
+}
+
+priv fn sel_read_catalog_entry(db: marrow.cyto_sqlite.Db, table_name: str) -> Result<Option<RecordedCatalogDef>, str> needs { marrow.cyto_sqlite.SqlSys } {
+    if !sel_table_exists(db, "chord_tables") {
+        return .Ok(.None)
+    }
+    let s = match try db.prepare("SELECT definition FROM chord_tables WHERE name = ?;") {
+        .Ok(st) => st
+        .Err(e) => return .Err("read catalog: $e")
+    }
+    let row_txt: Option<str> = .None
+    let _ = try s.bind_text(1, table_name)
+    if (try s.step()) is .Ok(.Row) {
+        row_txt = (try s.col_text(0)).ok()
+    }
+    s.finalize()
+    let .Some(raw) = row_txt else { return .Ok(.None) }
+    let Ok(.Object { keys, values }) = try std.json.decode<std.json.Value>(raw.trim()) else {
+        return .Err("pi-roam: the server store's table $table_name: its record in Chord's catalog is not JSON")
+    }
+    let ver: i64 = 0
+    let fp = ""
+    let st = ""
+    for i in 0..keys.len() {
+        if keys[i] == "version" && values[i] is .Number { value: num } {
+            ver = (try std.num.parse_i64(num.text)).ok() ?? 0
+        }
+        else if keys[i] == "fingerprint" && values[i] is .Str { value: v } { fp = v.clone() }
+        else if keys[i] == "state" && values[i] is .Str { value: v } { st = v.clone() }
+    }
+    .Ok(.Some(RecordedCatalogDef { version: ver, fingerprint: fp, state: st }))
+}
+
+priv fn sel_valid_pending(p: str) -> bool {
+    p == "none" || p == "install" || p == "remove" || p == "update" || p == "retry"
+}
+
+priv fn sel_opt_col_text(s: marrow.cyto_sqlite.Stmt, col: i32) -> Option<str> needs { marrow.cyto_sqlite.SqlSys } {
+    match try s.col_text(col) {
+        .Ok(t) => if t.is_empty() { .None } else { .Some(t) }
+        .Err(_) => .None
+    }
+}
+
+/// Reads switches, app sources, and source records directly from SQLite below Chord,
+/// checking each present table's `chord_tables` catalog record and validating every cell.
+pub fn read_selection_store(db_path: str) -> Result<SelectionStoreSnapshot, str> needs { std.sys.Fs, marrow.cyto_sqlite.SqlSys } {
+    if !((try std.sys.Fs.exists(db_path)).ok() ?? false) {
+        return .Ok(SelectionStoreSnapshot {})
+    }
+    let db = sel_open_db(db_path)?
+    defer db.close()
+
+    let switches: Map<str, bool> = Map.new()
+    if sel_table_exists(db, SEL_SWITCHES_TABLE) {
+        if sel_read_catalog_entry(db, SEL_SWITCHES_TABLE)? is .Some(rec) {
+            check_recorded_table(sel_table_def(SEL_SWITCHES_TABLE, SEL_SWITCHES_FP), rec)?
+        }
+        let s = match try db.prepare("SELECT plugin, is_on FROM \"$SEL_SWITCHES_TABLE\";") {
+            .Ok(st) => st
+            .Err(e) => return .Err("query switches: $e")
+        }
+        defer s.finalize()
+        loop () {
+            match try s.step() {
+                .Ok(.Row) => {
+                    let pname = (try s.col_text(0)).ok() ?? ""
+                    if plugin_name_problem(pname).is_some() {
+                        return .Err("pi-roam: the server store's table $SEL_SWITCHES_TABLE: a plugin name: expected valid name, got \"$pname\"")
+                    }
+                    let on = s.col_i64(1) != 0
+                    switches.insert(pname, on)
+                    continue()
+                }
+                .Ok(.Done) => break
+                .Err(e) => return .Err("step switches: $e")
+            }
+        }
+    }
+
+    let sources: Vec<SelAppSourceRow> = []
+    if sel_table_exists(db, SEL_APP_SOURCES_TABLE) {
+        if sel_read_catalog_entry(db, SEL_APP_SOURCES_TABLE)? is .Some(rec) {
+            check_recorded_table(sel_table_def(SEL_APP_SOURCES_TABLE, SEL_APP_SOURCES_FP), rec)?
+        }
+        let s = match try db.prepare("SELECT source, request, artifact_kind, npm_name, version, git_url, git_commit, dir_path FROM \"$SEL_APP_SOURCES_TABLE\";") {
+            .Ok(st) => st
+            .Err(e) => return .Err("query app_sources: $e")
+        }
+        defer s.finalize()
+        loop () {
+            match try s.step() {
+                .Ok(.Row) => {
+                    let src = (try s.col_text(0)).ok() ?? ""
+                    let req = (try s.col_text(1)).ok() ?? ""
+                    let ak = (try s.col_text(2)).ok() ?? ""
+                    let npm_name = sel_opt_col_text(s, 3)
+                    let version = sel_opt_col_text(s, 4)
+                    let git_url = sel_opt_col_text(s, 5)
+                    let git_commit = sel_opt_col_text(s, 6)
+                    let dir_path = sel_opt_col_text(s, 7)
+                    if ak == "npm" && (npm_name.is_none() || version.is_none()) {
+                        return .Err("pi-roam: the server store's table $SEL_APP_SOURCES_TABLE: $src's artifact missing npm columns")
+                    }
+                    if ak == "git" && (git_url.is_none() || git_commit.is_none()) {
+                        return .Err("pi-roam: the server store's table $SEL_APP_SOURCES_TABLE: $src's artifact missing git columns")
+                    }
+                    if ak == "dir" && dir_path.is_none() {
+                        return .Err("pi-roam: the server store's table $SEL_APP_SOURCES_TABLE: $src's artifact missing dir column")
+                    }
+                    sources.push(SelAppSourceRow {
+                        source: src,
+                        request: req,
+                        artifact_kind: ak,
+                        npm_name,
+                        version,
+                        git_url,
+                        git_commit,
+                        dir_path,
+                    })
+                    continue()
+                }
+                .Ok(.Done) => break
+                .Err(e) => return .Err("step app_sources: $e")
+            }
+        }
+    }
+
+    let records: Vec<SelSourceRecordRow> = []
+    if sel_table_exists(db, SEL_RECORDS_TABLE) {
+        if sel_read_catalog_entry(db, SEL_RECORDS_TABLE)? is .Some(rec) {
+            check_recorded_table(sel_table_def(SEL_RECORDS_TABLE, SEL_RECORDS_FP), rec)?
+        }
+        let s = match try db.prepare("SELECT source, layer, request, revision, running_request, running_kind, running_url, running_ref_kind, running_ref_name, running_commit, copy, target_kind, target_url, target_ref_kind, target_commit, pending, pending_why FROM \"$SEL_RECORDS_TABLE\";") {
+            .Ok(st) => st
+            .Err(e) => return .Err("query records: $e")
+        }
+        defer s.finalize()
+        loop () {
+            match try s.step() {
+                .Ok(.Row) => {
+                    let pending = (try s.col_text(15)).ok() ?? ""
+                    if !sel_valid_pending(pending) {
+                        return .Err("pi-roam: the server store's table $SEL_RECORDS_TABLE: a row: /pending invalid value \"$pending\"")
+                    }
+                    records.push(SelSourceRecordRow {
+                        source: (try s.col_text(0)).ok() ?? "",
+                        layer: (try s.col_text(1)).ok() ?? "",
+                        request: (try s.col_text(2)).ok() ?? "",
+                        revision: s.col_i64(3),
+                        running_request: (try s.col_text(4)).ok() ?? "",
+                        running_kind: (try s.col_text(5)).ok() ?? "",
+                        running_url: (try s.col_text(6)).ok() ?? "",
+                        running_ref_kind: (try s.col_text(7)).ok() ?? "",
+                        running_ref_name: (try s.col_text(8)).ok() ?? "",
+                        running_commit: (try s.col_text(9)).ok() ?? "",
+                        copy: (try s.col_text(10)).ok() ?? "",
+                        target_kind: (try s.col_text(11)).ok() ?? "",
+                        target_url: (try s.col_text(12)).ok() ?? "",
+                        target_ref_kind: (try s.col_text(13)).ok() ?? "",
+                        target_commit: (try s.col_text(14)).ok() ?? "",
+                        pending,
+                        pending_why: (try s.col_text(16)).ok() ?? "",
+                    })
+                    continue()
+                }
+                .Ok(.Done) => break
+                .Err(e) => return .Err("step records: $e")
+            }
+        }
+    }
+
+    .Ok(SelectionStoreSnapshot { switches, sources, records })
+}

@@ -608,3 +608,591 @@ pub fn server_sock_exchange(
         .Err(_) => fail .Protocol { msg: "server.sock returned invalid UTF-8" }
     }
 }
+
+// ===========================================================================
+// `local-socket` parity (`apps/roam/src/local-socket.ts`):
+// single-holder AF_UNIX take/release with inode verification, non-socket refusal,
+// short-link redirection for paths > `MAX_SOCKET_PATH_BYTES`, XDG_RUNTIME_DIR
+// privacy/dir checks, deadline-bounded exchange with streaming UTF-8 assembly,
+// strict status schema validation, and legacy server status defaulting.
+// ===========================================================================
+
+@derive(Eq, Show)
+pub struct LocalSocketHandle {
+    pub path: str
+    pub bind_path: str
+    pub fd: i32
+    pub dev: u64
+    pub ino: u64
+    pub guard_fd: i32 = -1
+    pub released: bool = false
+}
+
+@derive(Eq, Show)
+pub enum TakeSocketResult {
+    Taken { handle: LocalSocketHandle }
+    Held
+}
+
+@derive(Eq, Show)
+pub enum ExchangeReply {
+    Answered { raw_json: str }
+    Silent
+    None
+}
+
+@derive(Eq, Show)
+pub struct NormalizedServerStatus {
+    pub kind: str
+    pub pid: i64
+    pub workers: Vec<i64> = []
+    pub port: u64 = 0u64
+    pub host: str = "127.0.0.1"
+    pub public_hosts: Vec<str> = []
+    pub version: str = ""
+    pub build: Option<str> = .None
+    pub started_at: i64 = 0
+    pub applying: Option<str> = .None
+    pub failed_starts: Vec<str> = []
+    pub failing: Vec<str> = []
+    pub step: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct NormalizedSupervisorStatus {
+    pub kind: str
+    pub pid: i64
+    pub server: Option<i64> = .None
+}
+
+/// Computes the deterministic short link path under `$XDG_RUNTIME_DIR/pi/<hash16>` for `data_dir`.
+pub fn short_link_path(data_dir: str, xdg_runtime_dir: Option<str>) -> Result<str, str> needs { RoamNetFfi } {
+    let .Some(rt) = xdg_runtime_dir else {
+        return .Err("socket path for $data_dir is longer than the $MAX_SOCKET_PATH_BYTES bytes this system allows, and XDG_RUNTIME_DIR is not set")
+    }
+    if rt.is_empty() {
+        return .Err("socket path for $data_dir is longer than the $MAX_SOCKET_PATH_BYTES bytes this system allows, and XDG_RUNTIME_DIR is not set")
+    }
+    let pi_dir = std.path.join(rt, "pi")
+    let h = sha256_hex_str(data_dir)
+    let short_id = if h.len() > 16u64 { h[0u64..16u64].clone() } else { h }
+    .Ok(std.path.join(pi_dir, short_id))
+}
+
+priv fn ls_validate_link_folder(xdg_runtime_dir: str) -> Result<str, str> needs { RoamNetFfi } {
+    let rt_st = match posix_lstat_detail(xdg_runtime_dir) {
+        .Ok(s) => s
+        .Err(rc) => return .Err("$xdg_runtime_dir cannot be inspected (errno ${net_errno(rc)})")
+    }
+    let my_uid = RoamNetFfi.geteuid()
+    if rt_st.kind != 2u32 || rt_st.uid != my_uid {
+        return .Err("$xdg_runtime_dir is not a directory of this user's")
+    }
+    let mode_perm = rt_st.mode & 0o777u32
+    if (mode_perm & 0o077u32) != 0u32 {
+        let m_oct = ls_format_octal_mode(mode_perm)
+        return .Err("$xdg_runtime_dir is not private to this user (mode $m_oct)")
+    }
+    let pi_dir = std.path.join(xdg_runtime_dir, "pi")
+    match posix_lstat_detail(pi_dir) {
+        .Ok(ps) => {
+            if ps.kind != 2u32 || ps.uid != my_uid {
+                return .Err("$pi_dir is not a directory of this user's")
+            }
+            if (ps.mode & 0o077u32) != 0u32 {
+                let pm = ls_format_octal_mode(ps.mode & 0o777u32)
+                return .Err("$pi_dir is not private to this user (mode $pm)")
+            }
+        }
+        .Err(rc) => {
+            if RoamNetFfi.errno_kind(rc) != 1 {
+                return .Err("$pi_dir cannot be inspected (errno ${net_errno(rc)})")
+            }
+            let mk = posix_mkdir_mode(pi_dir, 0o700u32)
+            if mk < 0 {
+                return .Err("cannot create $pi_dir (errno ${net_errno(mk)})")
+            }
+        }
+    }
+    .Ok(pi_dir)
+}
+
+priv fn ls_format_octal_mode(m: u32) -> str {
+    let d1 = (m >> 6u32) & 7u32
+    let d2 = (m >> 3u32) & 7u32
+    let d3 = m & 7u32
+    "$d1$d2$d3"
+}
+
+/// Ensures the short symlink points to `data_dir`, recreating it if missing or wrong.
+pub fn ensure_short_link(data_dir: str, xdg_runtime_dir: Option<str>) -> Result<str, str> needs { RoamNetFfi } {
+    let .Some(rt) = xdg_runtime_dir else {
+        return .Err("XDG_RUNTIME_DIR is not set")
+    }
+    let pi_dir = ls_validate_link_folder(rt)?
+    let h = sha256_hex_str(data_dir)
+    let short_id = if h.len() > 16u64 { h[0u64..16u64].clone() } else { h }
+    let link = std.path.join(pi_dir, short_id)
+    let needs_create = match posix_lstat_detail(link) {
+        .Ok(st) => {
+            if st.kind == 3u32 {
+                match read_symlink_target(link) {
+                    .Some(tgt) => tgt != data_dir
+                    .None => true
+                }
+            } else {
+                true
+            }
+        }
+        .Err(_) => true
+    }
+    if needs_create {
+        let _ = RoamNetFfi.unlink(std.bytes.of_str(link).view_of())
+        let src = posix_symlink(data_dir, link)
+        if src < 0 {
+            return .Err("cannot create short link $link -> $data_dir (errno ${net_errno(src)})")
+        }
+    }
+    .Ok(link)
+}
+
+/// Checks whether `<data_dir>/supervisor.sock` fits in `MAX_SOCKET_PATH_BYTES` bytes,
+/// either directly or via a valid short symlink under `XDG_RUNTIME_DIR`.
+pub fn check_socket_paths(data_dir: str, xdg_runtime_dir: Option<str>) -> Result<Option<str>, str> needs { RoamNetFfi } {
+    let sup_path = std.path.join(data_dir, "supervisor.sock")
+    if sup_path.len() <= MAX_SOCKET_PATH_BYTES {
+        return .Ok(.None)
+    }
+    let .Some(rt) = xdg_runtime_dir else {
+        return .Err("socket path for $data_dir is ${sup_path.len()} bytes, longer than the $MAX_SOCKET_PATH_BYTES this system allows, and XDG_RUNTIME_DIR is not set")
+    }
+    if rt.is_empty() {
+        return .Err("socket path for $data_dir is ${sup_path.len()} bytes, longer than the $MAX_SOCKET_PATH_BYTES this system allows, and XDG_RUNTIME_DIR is not set")
+    }
+    let link = ensure_short_link(data_dir, .Some(rt.clone()))?
+    let link_sup = std.path.join(link, "supervisor.sock")
+    if link_sup.len() > MAX_SOCKET_PATH_BYTES {
+        return .Err("short link socket path $link_sup is ${link_sup.len()} bytes, longer than the $MAX_SOCKET_PATH_BYTES this system allows")
+    }
+    .Ok(.Some(link))
+}
+
+priv fn ls_resolve_sock_path(sock_path: str, xdg_runtime_dir: Option<str>) -> Result<str, str> needs { RoamNetFfi, std.sys.Fs } {
+    if sock_path.len() <= MAX_SOCKET_PATH_BYTES {
+        return .Ok(sock_path.clone())
+    }
+    let parent = match try std.path.parent(sock_path) {
+        .Ok(p) => p
+        .Err(_) => return .Err("socket path too long: $sock_path")
+    }
+    let base = sock_path[(parent.len() + 1u64)..sock_path.len()].clone()
+    let link = ensure_short_link(parent, xdg_runtime_dir)?
+    .Ok(std.path.join(link, base))
+}
+
+/// Acquires exclusive ownership of a local AF_UNIX socket using a flock guard + temp bind + atomic rename.
+/// Refuses non-socket files untouched; cleans up temp file if caller is already cancelled.
+pub fn take_local_socket(
+    sock_path: str,
+    xdg_runtime_dir: Option<str>,
+    cancelled: bool,
+) -> Result<TakeSocketResult, str> needs { RoamNetFfi, std.sys.Fs } {
+    if cancelled {
+        return .Err("take cancelled")
+    }
+    let effective = ls_resolve_sock_path(sock_path, xdg_runtime_dir)?
+    let guard_path = "$effective.lock"
+    let out_gfd: Vec<i32> = [-1]
+    let grc = RoamNetFfi.flock_try(
+        std.bytes.of_str(guard_path).view_of(),
+        mut out_gfd.items.slice_mut(0u64, 1u64)
+    )
+    if grc < 0 {
+        return .Ok(.Held)
+    }
+    let gfd = out_gfd[0]
+    defer {
+        if gfd >= 0 {
+            RoamNetFfi.close(gfd)
+            let _ = RoamNetFfi.unlink(std.bytes.of_str(guard_path).view_of())
+        }
+    }
+
+    match posix_lstat_detail(effective) {
+        .Ok(st) => {
+            if st.kind != 4u32 {
+                return .Err("$sock_path is not a socket")
+            }
+            let prc = RoamNetFfi.unix_connect_probe(std.bytes.of_str(effective).view_of())
+            if prc == 0 || net_errno(prc) == ERRNO_EAGAIN || net_errno(prc) == ERRNO_EACCES {
+                return .Ok(.Held)
+            }
+            let _ = RoamNetFfi.unlink(std.bytes.of_str(effective).view_of())
+        }
+        .Err(rc) => {
+            if RoamNetFfi.errno_kind(rc) != 1 {
+                return .Err("cannot inspect $sock_path (errno ${net_errno(rc)})")
+            }
+        }
+    }
+
+    let pid = RoamNetFfi.getpid()
+    let ns = RoamNetFfi.monotonic_ns()
+    let tmp_path = "$effective.t$pid"
+    if tmp_path.len() > MAX_SOCKET_PATH_BYTES {
+        tmp_path = "${effective}t"
+    }
+    let _ = RoamNetFfi.unlink(std.bytes.of_str(tmp_path).view_of())
+    let _ = ns
+
+    let out_fd: Vec<i32> = [-1]
+    let out_dev: Vec<u64> = [0u64]
+    let out_ino: Vec<u64> = [0u64]
+    let lrc = RoamNetFfi.unix_listen_temp(
+        std.bytes.of_str(tmp_path).view_of(),
+        0o600u32,
+        mut out_fd.items.slice_mut(0u64, 1u64),
+        mut out_dev.items.slice_mut(0u64, 1u64),
+        mut out_ino.items.slice_mut(0u64, 1u64)
+    )
+    if lrc < 0 {
+        return .Err("cannot listen on $sock_path (errno ${net_errno(lrc)})")
+    }
+    let rrc = posix_rename(tmp_path, effective)
+    if rrc < 0 {
+        RoamNetFfi.close(out_fd[0])
+        let _ = RoamNetFfi.unlink(std.bytes.of_str(tmp_path).view_of())
+        return .Err("cannot rename socket to $sock_path (errno ${net_errno(rrc)})")
+    }
+    // Re-stat final path for exact dev/ino
+    let dev = out_dev[0]
+    let ino = out_ino[0]
+    if posix_lstat_detail(effective) is .Ok(st2) {
+        dev = st2.dev
+        ino = st2.ino
+    }
+    .Ok(.Taken {
+        handle: LocalSocketHandle {
+            path: sock_path.clone(),
+            bind_path: effective,
+            fd: out_fd[0],
+            dev,
+            ino,
+            guard_fd: -1,
+            released: false,
+        },
+    })
+}
+
+/// Releases a held socket handle, unlinking its path ONLY if `(dev, ino)` still matches.
+pub fn release_local_socket(mut h: LocalSocketHandle) -> () needs { RoamNetFfi } {
+    if h.released {
+        return
+    }
+    h.released = true
+    if h.fd >= 0 {
+        RoamNetFfi.close(h.fd)
+        h.fd = -1
+    }
+    if posix_lstat_detail(h.bind_path) is .Ok(st) {
+        if st.dev == h.dev && st.ino == h.ino {
+            let _ = RoamNetFfi.unlink(std.bytes.of_str(h.bind_path).view_of())
+        }
+    }
+}
+
+/// Sends one JSON line and reads one JSON-line reply with an absolute wall-clock deadline
+/// (handles timeout=0ms, keeps UTF-8 code points intact across split reads, rejects non-JSON).
+pub fn exchange_local_socket(
+    sock_path: str,
+    request_json: str,
+    timeout_ms: i64,
+    xdg_runtime_dir: Option<str>,
+) -> Result<ExchangeReply, str> needs { RoamNetFfi, std.sys.Fs } {
+    let effective = ls_resolve_sock_path(sock_path, xdg_runtime_dir)?
+    let out_fd: Vec<i32> = [-1]
+    let out_uid: Vec<u32> = [0u32]
+    let out_pid: Vec<i32> = [-1]
+    let my_uid = RoamNetFfi.geteuid()
+    let crc = RoamNetFfi.unix_connect(
+        std.bytes.of_str(effective).view_of(),
+        my_uid,
+        mut out_fd.items.slice_mut(0u64, 1u64),
+        mut out_uid.items.slice_mut(0u64, 1u64),
+        mut out_pid.items.slice_mut(0u64, 1u64)
+    )
+    if crc < 0 {
+        let code = net_errno(crc)
+        if code == ERRNO_ECONNREFUSED || code == 2 {
+            return .Ok(.None)
+        }
+        return .Ok(.None)
+    }
+    let fd = out_fd[0]
+    defer RoamNetFfi.close(fd)
+
+    if timeout_ms <= 0 {
+        return .Ok(.Silent)
+    }
+    let deadline_ns = RoamNetFfi.monotonic_ns() + (timeout_ms.to_u64() * 1_000_000u64)
+    let line = request_json.clone()
+    if !line.ends_with("\n") { line.push("\n") }
+    if write_socket_all(fd, std.bytes.of_str(line).view_of(), timeout_ms.to_i32()) is .Err(_) {
+        return .Ok(.Silent)
+    }
+    let acc = std.bytes.Bytes.with_capacity(256u64)
+    loop () {
+        let now_ns = RoamNetFfi.monotonic_ns()
+        if now_ns >= deadline_ns {
+            return .Ok(.Silent)
+        }
+        let rem_ms = ((deadline_ns - now_ns) / 1_000_000u64).to_i32()
+        let wait_ms = if rem_ms < 1 { 1 } else { rem_ms }
+        match read_socket_timed(fd, 4096u64, wait_ms) {
+            .Ok(chunk) => {
+                if chunk.is_empty() { break }
+                let saw_nl = false
+                for i in 0..chunk.len() {
+                    if chunk[i] == 10u8 {
+                        saw_nl = true
+                        break
+                    }
+                    acc.push_byte(chunk[i])
+                    if acc.len() > MAX_SERVER_SOCK_LINE_BYTES {
+                        return .Err("answered line exceeds max size")
+                    }
+                }
+                if saw_nl { break }
+                continue()
+            }
+            .Err(_) => return .Ok(.Silent)
+        }
+    }
+    let text = match try acc.to_str() {
+        .Ok(s) => s.trim()
+        .Err(_) => return .Err("answered no JSON (invalid UTF-8)")
+    }
+    if text.is_empty() {
+        return .Ok(.Silent)
+    }
+    if (try std.json.decode<std.json.Value>(text)).is_err() {
+        return .Err("answered no JSON")
+    }
+    .Ok(.Answered { raw_json: text })
+}
+
+priv fn ls_is_valid_pid(v: i64) -> bool {
+    v > 1
+}
+
+priv fn ls_json_get(obj: std.json.Value, name: str) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == name {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn ls_json_int(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Number { value: num } => {
+            if num.text.contains(".") || num.text.contains("e") || num.text.contains("E") {
+                return .None
+            }
+            (try std.num.parse_i64(num.text)).ok()
+        }
+        _ => .None
+    }
+}
+
+priv fn ls_json_str_array(v: std.json.Value) -> Option<Vec<str>> {
+    match v {
+        .List { items } => {
+            let out: Vec<str> = []
+            for i in 0..items.len() {
+                match items[i] {
+                    .Str { value: s } => out.push(s.clone())
+                    _ => return .None
+                }
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+priv fn ls_json_pid_array(v: std.json.Value) -> Option<Vec<i64>> {
+    match v {
+        .List { items } => {
+            let out: Vec<i64> = []
+            for i in 0..items.len() {
+                match ls_json_int(items[i]) {
+                    .Some(n) if ls_is_valid_pid(n) => out.push(n)
+                    _ => return .None
+                }
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+/// Validates and normalizes a `server.sock` status JSON payload, defaulting fields added after earlier builds.
+pub fn validate_server_status_json(raw: str) -> Result<NormalizedServerStatus, str> {
+    let val = match try std.json.decode<std.json.Value>(raw.trim()) {
+        .Ok(v) => v
+        .Err(_) => return .Err("answered no JSON")
+    }
+    if !(val is .Object { .. }) {
+        return .Err("answered unexpected shape")
+    }
+    let kind_s = match ls_json_get(val, "kind") {
+        .Some(.Str { value: s }) => s
+        _ => return .Err("answered missing kind")
+    }
+    let pid = match ls_json_get(val, "pid") {
+        .Some(pv) => match ls_json_int(pv) {
+            .Some(n) if ls_is_valid_pid(n) => n
+            _ => return .Err("answered invalid pid")
+        }
+        .None => return .Err("answered invalid pid")
+    }
+    let workers = match ls_json_get(val, "workers") {
+        .Some(wv) => match ls_json_pid_array(wv) {
+            .Some(ws) => ws
+            .None => return .Err("answered invalid workers")
+        }
+        .None => return .Err("answered missing workers")
+    }
+    if kind_s == "starting" {
+        if !workers.is_empty() {
+            return .Err("answered starting with workers")
+        }
+        let step_opt: Option<str> = match ls_json_get(val, "step") {
+            .Some(.Str { value: s }) => .Some(s)
+            .Some(.Null) => .None
+            .None => .None
+            _ => return .Err("answered invalid step")
+        }
+        return .Ok(NormalizedServerStatus { kind: "starting", pid, workers, step: step_opt })
+    }
+    if kind_s != "running" {
+        return .Err("answered unknown kind $kind_s")
+    }
+    let port = match ls_json_get(val, "port") {
+        .Some(pv) => match ls_json_int(pv) {
+            .Some(p) if p >= 1 && p <= 65535 => p.to_u64()
+            _ => return .Err("answered invalid port")
+        }
+        .None => return .Err("answered invalid port")
+    }
+    let host = match ls_json_get(val, "host") {
+        .Some(.Str { value: h }) if h == "127.0.0.1" || h == "0.0.0.0" || h == "::1" || h == "::" => h
+        .None => "127.0.0.1"
+        _ => return .Err("answered invalid host")
+    }
+    let public_hosts = match ls_json_get(val, "publicHosts") {
+        .Some(pv) => match ls_json_str_array(pv) {
+            .Some(arr) => arr
+            .None => return .Err("answered invalid publicHosts")
+        }
+        .None => []
+    }
+    let version = match ls_json_get(val, "version") {
+        .Some(.Str { value: s }) => s
+        _ => return .Err("answered invalid version")
+    }
+    let build: Option<str> = match ls_json_get(val, "build") {
+        .Some(.Str { value: s }) => .Some(s)
+        .Some(.Null) => .None
+        .None => .None
+        _ => return .Err("answered invalid build")
+    }
+    let started_at = match ls_json_get(val, "startedAt") {
+        .Some(sv) => match ls_json_int(sv) {
+            .Some(n) if n >= 0 => n
+            _ => return .Err("answered invalid startedAt")
+        }
+        .None => return .Err("answered invalid startedAt")
+    }
+    let applying: Option<str> = match ls_json_get(val, "applying") {
+        .Some(.Str { value: s }) => .Some(s)
+        .Some(.Null) => .None
+        .None => .None
+        _ => return .Err("answered invalid applying")
+    }
+    let failed_starts = match ls_json_get(val, "failedStarts") {
+        .Some(fv) => match ls_json_str_array(fv) {
+            .Some(arr) => arr
+            .None => return .Err("answered invalid failedStarts")
+        }
+        .None => []
+    }
+    let failing = match ls_json_get(val, "failing") {
+        .Some(fv) => match ls_json_str_array(fv) {
+            .Some(arr) => arr
+            .None => return .Err("answered invalid failing")
+        }
+        .None => []
+    }
+    .Ok(NormalizedServerStatus {
+        kind: "running",
+        pid,
+        workers,
+        port,
+        host,
+        public_hosts,
+        version,
+        build,
+        started_at,
+        applying,
+        failed_starts,
+        failing,
+    })
+}
+
+/// Validates a `supervisor.sock` status JSON payload.
+pub fn validate_supervisor_status_json(raw: str) -> Result<NormalizedSupervisorStatus, str> {
+    let val = match try std.json.decode<std.json.Value>(raw.trim()) {
+        .Ok(v) => v
+        .Err(_) => return .Err("answered no JSON")
+    }
+    if !(val is .Object { .. }) {
+        return .Err("answered unexpected shape")
+    }
+    let kind_s = match ls_json_get(val, "kind") {
+        .Some(.Str { value: s }) => s
+        _ => return .Err("answered missing kind")
+    }
+    let pid = match ls_json_get(val, "pid") {
+        .Some(pv) => match ls_json_int(pv) {
+            .Some(n) if ls_is_valid_pid(n) => n
+            _ => return .Err("answered invalid pid")
+        }
+        .None => return .Err("answered invalid pid")
+    }
+    if kind_s == "handed-over" {
+        return .Ok(NormalizedSupervisorStatus { kind: kind_s, pid, server: .None })
+    }
+    if kind_s != "supervising" {
+        return .Err("answered unknown supervisor kind $kind_s")
+    }
+    if ls_json_get(val, "command").is_some() {
+        return .Err("answered invalid supervisor field command")
+    }
+    let server: Option<i64> = match ls_json_get(val, "server") {
+        .Some(.Null) => .None
+        .None => .None
+        .Some(sv) => match ls_json_int(sv) {
+            .Some(n) if ls_is_valid_pid(n) => .Some(n)
+            _ => return .Err("answered invalid server pid")
+        }
+    }
+    .Ok(NormalizedSupervisorStatus { kind: kind_s, pid, server })
+}

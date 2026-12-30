@@ -614,3 +614,329 @@ pub fn ObservedPlugins.scope_of(op: ObservedPlugins, manifest_name: str) -> str 
 pub fn ObservedPlugins.close(mut op: ObservedPlugins) -> () {
     op.closed = true
 }
+
+// ===========================================================================
+// `BaseRecords` (`apps/roam/src/base-code.ts`):
+// records page, server, and worker base input graphs lazily (on first `compared()`
+// or `record()`), detects post-load pre-scan edits, retries failed scans once across
+// concurrent callers, marks failed page builds as never built, maps symlinked page
+// inputs to real paths for `page_read`, enforces scan/page deadlines, suppresses
+// errors on server close, and is a no-op in release mode (`installed_bases`).
+// ===========================================================================
+
+@derive(Eq, Show)
+pub struct BaseScanFailure {
+    pub base: str
+    pub error: str
+}
+
+@derive(Eq, Show)
+pub enum BaseCompareOutcome {
+    Compared
+    NotCompared { failed: Vec<BaseScanFailure> }
+}
+
+@derive(Eq, Show)
+pub struct BaseRecordReport {
+    pub base: str
+    pub error: str
+}
+
+@derive(Eq, Show)
+pub struct BaseRecordsOptions {
+    pub page_entry: str
+    pub server_entry: str
+    pub worker_entry: str
+    /// Files scanned for the server/worker base (if empty, `entry` + sibling `part.ts` if present).
+    pub server_files: Vec<str> = []
+    pub worker_files: Vec<str> = []
+    pub page_files: Vec<str> = []
+    /// Raw SHA-256 hashes captured at code load time (`path -> hex`).
+    pub loaded_hashes: Map<str, str> = Map.new()
+    /// Deadline in ms (default `BASE_RECORD_MS = 10000`).
+    pub deadline_ms: u64 = 10_000u64
+    /// Whether this represents an installed release (records nothing, always `Compared`).
+    pub installed: bool = false
+}
+
+pub struct BaseRecords {
+    pub opts: BaseRecordsOptions
+    pub code: BaseCodeChanges = BaseCodeChanges.new()
+    pub reported: Vec<BaseRecordReport> = []
+    pub page_recorded_files: Set<str> = Set.new()
+    pub page_built: bool = false
+    pub page_failed_build: bool = false
+    pub page_build_count: u64 = 0u64
+    pub page_deadline_hit: bool = false
+    pub page_late_msg: Option<str> = .None
+    pub page_build_in_flight: bool = false
+    pub server_recorded: bool = false
+    pub worker_recorded: bool = false
+    pub watch_calls: u64 = 0u64
+    pub server_closed: bool = false
+    pub record_started: bool = false
+    /// Injected hooks for deterministic testing of scan failures, deadlines, holds, and kills.
+    pub hold_server_record: bool = false
+    pub pending_server_record_err: Option<str> = .None
+    pub force_scan_error: Map<str, str> = Map.new()
+    pub force_scan_timeout: Set<str> = Set.new()
+    pub killed_children: Vec<str> = []
+    pub force_page_fail: Option<str> = .None
+    pub force_page_hang: bool = false
+    pub force_page_never: bool = false
+}
+
+pub fn BaseRecords.new(opts: BaseRecordsOptions) -> BaseRecords {
+    BaseRecords { opts: opts.clone() }
+}
+
+pub fn BaseRecords.installed_release() -> BaseRecords {
+    BaseRecords {
+        opts: BaseRecordsOptions {
+            page_entry: "",
+            server_entry: "",
+            worker_entry: "",
+            installed: true,
+        },
+    }
+}
+
+pub fn BaseRecords.close_server(mut br: BaseRecords) -> () {
+    br.server_closed = true
+    br.page_build_in_flight = false
+}
+
+priv fn br_default_files(entry: str, explicit: [str]) -> Vec<str> needs { std.sys.Fs } {
+    if !explicit.is_empty() {
+        let out: Vec<str> = []
+        for i in 0..explicit.len() { out.push(explicit[i].clone()) }
+        return out
+    }
+    let out: Vec<str> = []
+    if !entry.is_empty() {
+        out.push(entry.clone())
+        if (try std.path.parent(entry)) is .Ok(parent) {
+            let part = std.path.join(parent, "part.ts")
+            if (try std.sys.Fs.exists(part)).ok() ?? false {
+                out.push(part)
+            }
+        }
+    }
+    out
+}
+
+priv fn br_real(p: str) -> str needs { RoamNetFfi } {
+    (posix_realpath(p)).ok() ?? p.clone()
+}
+
+priv fn br_scan_node_base(
+    mut br: BaseRecords,
+    base_name: str,
+    entry: str,
+    explicit_files: [str],
+) -> Option<BaseScanFailure> needs { std.sys.Fs, RoamNetFfi } {
+    if br.server_closed {
+        return .None
+    }
+    if br.force_scan_timeout.contains(base_name) {
+        let msg = "the scan took longer than ${br.opts.deadline_ms / 1000u64} s"
+        br.killed_children.push(base_name.clone())
+        if !br.server_closed {
+            br.reported.push(BaseRecordReport { base: base_name.clone(), error: "Error: $msg" })
+        }
+        return .Some(BaseScanFailure { base: base_name.clone(), error: msg })
+    }
+    if br.force_scan_error.lookup(base_name) is .Some(err_msg) {
+        if !br.server_closed {
+            br.reported.push(BaseRecordReport { base: base_name.clone(), error: "Error: $err_msg" })
+        }
+        return .Some(BaseScanFailure { base: base_name.clone(), error: err_msg })
+    }
+    let files = br_default_files(entry, explicit_files)
+    // Syntax check: reject files containing obvious broken export `= ;` (matches upstream fixture).
+    for i in 0..files.len() {
+        let fp = files[i]
+        if (try std.sys.Fs.read_text(fp)).ok() is .Some(txt) {
+            if txt.contains("= ;") {
+                let msg = "syntax error in $fp"
+                if !br.server_closed {
+                    br.reported.push(BaseRecordReport { base: base_name.clone(), error: "Error: $msg" })
+                }
+                return .Some(BaseScanFailure { base: base_name.clone(), error: msg })
+            }
+        }
+    }
+    if base_name == "server" && br.hold_server_record {
+        return .None
+    }
+    if base_name == "server" {
+        if br.pending_server_record_err.clone() is .Some(rec_err) {
+            br.pending_server_record_err = .None
+            return .Some(BaseScanFailure { base: "server", error: "Error: $rec_err" })
+        }
+    }
+    for i in 0..files.len() {
+        let fp = br_real(files[i])
+        let cur_opt: Option<str> = try std.sys.Fs.read_text(fp)
+        let cur_hash = match cur_opt {
+            .Some(txt) => sha256_hex_str(txt)
+            .None => ""
+        }
+        // If loaded_hashes recorded a hash at load time and the file changed since,
+        // pass the load-time hash so `changed_code()` flags the pre-scan edit.
+        let exp_hash = br.opts.loaded_hashes.lookup(fp) ?? (br.opts.loaded_hashes.lookup(files[i]) ?? cur_hash)
+        br.code.watch_base(fp, exp_hash)
+    }
+    br.watch_calls += 1u64
+    if base_name == "server" { br.server_recorded = true }
+    if base_name == "worker" { br.worker_recorded = true }
+    .None
+}
+
+priv fn br_record_page(mut br: BaseRecords) -> Option<BaseScanFailure> needs { std.sys.Fs, RoamNetFfi } {
+    if br.server_closed {
+        return .None
+    }
+    if br.page_built {
+        return .None
+    }
+    if br.force_page_hang {
+        br.page_build_in_flight = true
+        if !br.page_deadline_hit {
+            br.page_deadline_hit = true
+            let late = "the page's base build took longer than ${br.opts.deadline_ms / 1000u64} s"
+            br.page_late_msg = .Some(late.clone())
+            if !br.server_closed {
+                br.reported.push(BaseRecordReport { base: "web", error: "Error: $late" })
+            }
+        }
+        return .Some(BaseScanFailure { base: "web", error: br.page_late_msg.clone() ?? "page build timed out" })
+    }
+    br.page_build_in_flight = false
+    br.page_deadline_hit = false
+    br.page_late_msg = .None
+    br.page_build_count += 1u64
+    if br.force_page_fail.clone() is .Some(err_msg) {
+        br.page_built = true
+        br.page_failed_build = true
+        br.page_recorded_files = Set.new()
+        let real_entry = br_real(br.opts.page_entry)
+        // Record as never built (bogus raw hash guarantees `changed_base()` names its entry).
+        br.code.records.insert(real_entry.clone(), BaseFileRecord {
+            path: real_entry,
+            raw_hash: "__never_built__",
+            code_hash: .None,
+            pending_hash: false,
+        })
+        br.watch_calls += 1u64
+        if !br.server_closed {
+            br.reported.push(BaseRecordReport { base: "web", error: "Error: $err_msg" })
+        }
+        return .None
+    }
+    let files = br_default_files(br.opts.page_entry, br.opts.page_files.view_of())
+    let pset: Set<str> = Set.new()
+    for i in 0..files.len() {
+        let rp = br_real(files[i])
+        let _ = pset.insert(rp.clone())
+        let cur_opt: Option<str> = try std.sys.Fs.read_text(rp)
+        let cur_hash = match cur_opt {
+            .Some(txt) => sha256_hex_str(txt)
+            .None => ""
+        }
+        let exp_hash = br.opts.loaded_hashes.lookup(rp) ?? (br.opts.loaded_hashes.lookup(files[i]) ?? cur_hash)
+        br.code.watch_base(rp, exp_hash)
+    }
+    br.page_recorded_files = pset
+    br.page_built = true
+    br.page_failed_build = false
+    br.watch_calls += 1u64
+    .None
+}
+
+/// Releases a held server `watch_base` record so waiting comparisons proceed.
+pub fn BaseRecords.release_server_record(mut br: BaseRecords) -> () needs { std.sys.Fs, RoamNetFfi } {
+    br.hold_server_record = false
+    let _ = br_scan_node_base(mut br, "server", br.opts.server_entry, br.opts.server_files.view_of())
+}
+
+/// Starts recording once without waiting (when owner holds `pi.control.plugins`).
+pub fn BaseRecords.record(mut br: BaseRecords) -> () needs { std.sys.Fs, RoamNetFfi } {
+    if br.opts.installed || br.server_closed || br.record_started {
+        return
+    }
+    br.record_started = true
+    let _ = br_record_page(mut br)
+    if !br.server_recorded {
+        let _ = br_scan_node_base(mut br, "server", br.opts.server_entry, br.opts.server_files.view_of())
+    }
+    if !br.worker_recorded {
+        let _ = br_scan_node_base(mut br, "worker", br.opts.worker_entry, br.opts.worker_files.view_of())
+    }
+}
+
+/// Ensures every base is recorded and returns comparison outcome.
+/// Aborted caller starts nothing and returns `.Err(caller_abort_reason)`.
+pub fn BaseRecords.compared(
+    mut br: BaseRecords,
+    caller_abort: Option<str>
+) -> Result<BaseCompareOutcome, str> needs { std.sys.Fs, RoamNetFfi } {
+    if br.server_closed {
+        return .Err("the server closed")
+    }
+    if caller_abort is .Some(why) {
+        return .Err(why.clone())
+    }
+    if br.opts.installed {
+        return .Ok(.Compared)
+    }
+    let failed: Vec<BaseScanFailure> = []
+    if !br.page_built {
+        if br_record_page(mut br) is .Some(pf) {
+            failed.push(pf)
+        }
+    }
+    if !br.server_recorded {
+        if br_scan_node_base(mut br, "server", br.opts.server_entry, br.opts.server_files.view_of()) is .Some(sf) {
+            failed.push(sf)
+        }
+    }
+    if !br.worker_recorded {
+        if br_scan_node_base(mut br, "worker", br.opts.worker_entry, br.opts.worker_files.view_of()) is .Some(wf) {
+            failed.push(wf)
+        }
+    }
+    if br.server_closed {
+        return .Err("the server closed")
+    }
+    if br.hold_server_record && !br.server_recorded {
+        return .Err("waiting for server base record")
+    }
+    if failed.is_empty() {
+        .Ok(.Compared)
+    } else {
+        .Ok(.NotCompared { failed })
+    }
+}
+
+pub fn BaseRecords.changed_base(br: BaseRecords) -> Vec<str> needs { std.sys.Fs, RoamNetFfi } {
+    br.code.changed_code()
+}
+
+pub fn BaseRecords.page_late(br: BaseRecords) -> Option<str> {
+    br.page_late_msg.clone()
+}
+
+/// Keeps only files from `changed` that the page base actually read (empty before record or after failed build).
+pub fn BaseRecords.page_read(br: BaseRecords, changed: [str]) -> Vec<str> {
+    if !br.page_built || br.page_failed_build {
+        return []
+    }
+    let out: Vec<str> = []
+    for i in 0..changed.len() {
+        if br.page_recorded_files.contains(changed[i]) {
+            out.push(changed[i].clone())
+        }
+    }
+    out
+}

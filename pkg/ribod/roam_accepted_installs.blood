@@ -1,0 +1,374 @@
+/// Pure-Blood port of `apps/roam/src/accepted-installs.ts`:
+/// judges whether a folder plugin's `package.json` install mark can be accepted on a full Apply
+/// (never on a targeted apply, and never when any sharer at the install top lists `chord.external`).
+/// Reads real `package.json`, `package-lock.json`, and `node_modules/.package-lock.json` bytes,
+/// verifying SHA-256 hash parity with discovery and npm dependency-range normalization
+/// (a package in both `dependencies` and `optionalDependencies` counts as optional only).
+namespace marrow.ribod
+
+@derive(Eq, Show)
+pub struct DiscoveredPackageRef {
+    pub plugin_name: str
+    pub dir: str
+    pub top: str
+    pub hash: str
+    pub external: Vec<str> = []
+    pub excluded: bool = false
+}
+
+@derive(Eq, Show)
+pub struct InstallTopGroup {
+    pub top: str
+    pub sharers: Vec<DiscoveredPackageRef> = []
+}
+
+@derive(Eq, Show)
+pub struct WorkerStepUnreported {
+    pub plugin: str
+    pub lines: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct AcceptInstallsResult {
+    pub accepted_tops: Vec<str> = []
+    pub waiting: Vec<str> = []
+    pub restart: Vec<str> = []
+}
+
+/// Computes `package_hash_of(own_bytes, top_bytes)`: SHA-256 of own `package.json` + optional top `package.json`.
+pub fn package_hash_of(own_json: str, top_json: Option<str>) -> str needs { RoamNetFfi } {
+    match top_json {
+        .Some(tj) => sha256_hex_str("$own_json\n---\n$tj")
+        .None => sha256_hex_str(own_json)
+    }
+}
+
+priv fn ai_obj_get(obj: std.json.Value, name: str) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == name {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn ai_str_map_field(obj: std.json.Value, field: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let .Some(.Object { keys: fk, values: fv }) = ai_obj_get(obj, field) else {
+        return out
+    }
+    for i in 0..fk.len() {
+        if fv[i] is .Str { value: v } {
+            out.insert(fk[i].clone(), v.clone())
+        }
+    }
+    out
+}
+
+priv fn ai_same_map(a: Map<str, str>, b: Map<str, str>) -> bool {
+    if a.len() != b.len() { return false }
+    let ks = a.keys_view()
+    for i in 0..ks.len() {
+        let k = ks[i]
+        match b.lookup(k) {
+            .Some(bv) => {
+                if (a.lookup(k) ?? "") != bv {
+                    return false
+                }
+            }
+            .None => return false
+        }
+    }
+    true
+}
+
+priv fn ai_same_dependencies(manifest_val: std.json.Value, locked_opt: Option<std.json.Value>) -> bool {
+    if !(manifest_val is .Object { .. }) { return false }
+    let locked_val: std.json.Value = locked_opt ?? .Null
+    let m_opt = ai_str_map_field(manifest_val, "optionalDependencies")
+    let l_opt = ai_str_map_field(locked_val, "optionalDependencies")
+    if !ai_same_map(m_opt, l_opt) { return false }
+
+    // A name in both `dependencies` and `optionalDependencies` counts as optional alone.
+    let m_deps_raw = ai_str_map_field(manifest_val, "dependencies")
+    let m_deps: Map<str, str> = Map.new()
+    let dks = m_deps_raw.keys_view()
+    for i in 0..dks.len() {
+        let k = dks[i]
+        if !m_opt.contains(k) {
+            m_deps.insert(k.clone(), m_deps_raw.lookup(k) ?? "")
+        }
+    }
+    if !ai_same_map(m_deps, ai_str_map_field(locked_val, "dependencies")) { return false }
+    if !ai_same_map(ai_str_map_field(manifest_val, "devDependencies"), ai_str_map_field(locked_val, "devDependencies")) {
+        return false
+    }
+    if !ai_same_map(ai_str_map_field(manifest_val, "peerDependencies"), ai_str_map_field(locked_val, "peerDependencies")) {
+        return false
+    }
+    true
+}
+
+/// Reads `chord.external` from a `package.json` string on disk (judged on bytes Apply reads).
+pub fn read_chord_external(pkg_json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let Ok(root) = try std.json.decode<std.json.Value>(pkg_json.trim()) else {
+        return out
+    }
+    let .Some(chord) = ai_obj_get(root, "chord") else {
+        return out
+    }
+    let .Some(.List { items }) = ai_obj_get(chord, "external") else {
+        return out
+    }
+    for i in 0..items.len() {
+        if items[i] is .Str { value: s } {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+priv fn ai_rel_key(top: str, dir: str) -> str {
+    if dir == top { return "" }
+    let prefix = "$top/"
+    if dir.starts_with(prefix) {
+        dir[prefix.len()..dir.len()].clone()
+    } else {
+        dir.clone()
+    }
+}
+
+priv fn ai_not_installed(lock_pkgs: Map<str, str>, inst_pkgs: Map<str, str>) -> Vec<str> {
+    let missing: Vec<str> = []
+    let ks = lock_pkgs.keys_view()
+    for i in 0..ks.len() {
+        let k = ks[i]
+        if k.is_empty() { continue }
+        let lver = lock_pkgs.lookup(k) ?? ""
+        match inst_pkgs.lookup(k) {
+            .Some(iver) if iver == lver => {}
+            _ => missing.push(k.clone())
+        }
+    }
+    missing
+}
+
+priv fn ai_extract_lock_versions(obj: std.json.Value) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let .Object { keys, values } = obj else { return out }
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k.is_empty() { continue }
+        let ver = match ai_obj_get(values[i], "version") {
+            .Some(.Str { value: s }) => s
+            _ => ""
+        }
+        out.insert(k.clone(), ver)
+    }
+    out
+}
+
+priv fn ai_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try std.sys.Fs.read_text(path)
+}
+
+/// Checks whether npm has installed the `package.json` files `sharers` were discovered with at `top`.
+pub fn installed_as_read(top: str, sharers: [DiscoveredPackageRef]) -> bool needs { std.sys.Fs, RoamNetFfi } {
+    let read_cache: Map<str, str> = Map.new()
+    // Read and verify hashes for every sharer package.
+    for i in 0..sharers.len() {
+        let p = sharers[i]
+        let own_txt = match read_cache.lookup(p.dir) {
+            .Some(t) => t
+            .None => match ai_read_text_opt(std.path.join(p.dir, "package.json")) {
+                .Some(t) => {
+                    read_cache.insert(p.dir.clone(), t.clone())
+                    t
+                }
+                .None => return false
+            }
+        }
+        let top_txt: Option<str> = if p.top == p.dir {
+            .None
+        } else {
+            match read_cache.lookup(p.top) {
+                .Some(t) => .Some(t)
+                .None => match ai_read_text_opt(std.path.join(p.top, "package.json")) {
+                    .Some(t) => {
+                        read_cache.insert(p.top.clone(), t.clone())
+                        .Some(t)
+                    }
+                    .None => return false
+                }
+            }
+        }
+        if package_hash_of(own_txt, top_txt) != p.hash {
+            return false
+        }
+    }
+    // Ensure top package.json is read.
+    if !read_cache.contains(top) {
+        match ai_read_text_opt(std.path.join(top, "package.json")) {
+            .Some(t) => read_cache.insert(top.clone(), t)
+            .None => return false
+        }
+    }
+    // Check package-lock.json.
+    let lock_raw_opt = ai_read_text_opt(std.path.join(top, "package-lock.json"))
+    let .Some(lock_raw) = lock_raw_opt else {
+        // No package-lock.json (another package manager): accepted as done.
+        return true
+    }
+    let Ok(lock_obj) = try std.json.decode<std.json.Value>(lock_raw.trim()) else {
+        return false
+    }
+    let lock_ver: i64 = match ai_obj_get(lock_obj, "lockfileVersion") {
+        .Some(.Number { value: num }) => (try std.num.parse_i64(num.text)).ok() ?? 0
+        _ => 0
+    }
+    let .Some(pkgs_obj) = ai_obj_get(lock_obj, "packages") else {
+        return lock_ver == 1
+    }
+    let lock_vers = ai_extract_lock_versions(pkgs_obj)
+    let has_listed_pkg = lock_vers.len() > 0u64
+
+    let inst_raw_opt = ai_read_text_opt(std.path.join(top, "node_modules/.package-lock.json"))
+    match inst_raw_opt {
+        .None => {
+            if has_listed_pkg { return false }
+        }
+        .Some(inst_raw) => {
+            let Ok(inst_obj) = try std.json.decode<std.json.Value>(inst_raw.trim()) else {
+                return false
+            }
+            let inst_vers: Map<str, str> = match ai_obj_get(inst_obj, "packages") {
+                .Some(ip) => ai_extract_lock_versions(ip)
+                _ => Map.new()
+            }
+            if !ai_not_installed(lock_vers, inst_vers).is_empty() {
+                return false
+            }
+        }
+    }
+
+    // Check every manifest's dependency fields match the lockfile entry.
+    let rkeys = read_cache.keys_view()
+    for i in 0..rkeys.len() {
+        let dir = rkeys[i]
+        let raw = read_cache.lookup(dir) ?? ""
+        let Ok(mval) = try std.json.decode<std.json.Value>(raw.trim()) else {
+            return false
+        }
+        let rel = ai_rel_key(top, dir)
+        let entry_opt = ai_obj_get(pkgs_obj, rel)
+        if !ai_same_dependencies(mval, entry_opt) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns the set of non-excluded plugin names whose install top has any sharer
+/// (including excluded/switched-off sharers) listing `chord.external` packages.
+pub fn restart_only(all_packages: [DiscoveredPackageRef]) -> Set<str> {
+    let ext_tops: Set<str> = Set.new()
+    for i in 0..all_packages.len() {
+        if !all_packages[i].external.is_empty() {
+            let _ = ext_tops.insert(all_packages[i].top.clone())
+        }
+    }
+    let out: Set<str> = Set.new()
+    for i in 0..all_packages.len() {
+        let p = all_packages[i]
+        if !p.excluded && ext_tops.contains(p.top) {
+            let _ = out.insert(p.plugin_name.clone())
+        }
+    }
+    out
+}
+
+/// Judges each install top group once with all its sharers (including excluded ones).
+/// Always judges `chord.external` on the bytes currently read on disk.
+pub fn accept_installs(groups: [InstallTopGroup]) -> AcceptInstallsResult needs { std.sys.Fs, RoamNetFfi } {
+    let accepted_tops: Vec<str> = []
+    let waiting: Vec<str> = []
+    let restart: Vec<str> = []
+    for gi in 0..groups.len() {
+        let g = groups[gi]
+        let has_external = false
+        for si in 0..g.sharers.len() {
+            let p = g.sharers[si]
+            // Read current package.json on disk to judge chord.external from the bytes Apply reads.
+            let disk_ext: Vec<str> = match ai_read_text_opt(std.path.join(p.dir, "package.json")) {
+                .Some(txt) => read_chord_external(txt)
+                .None => p.external.clone()
+            }
+            if !disk_ext.is_empty() {
+                has_external = true
+                break
+            }
+        }
+        if has_external {
+            for si in 0..g.sharers.len() {
+                restart.push(g.sharers[si].plugin_name.clone())
+            }
+            continue
+        }
+        if installed_as_read(g.top, g.sharers.view_of()) {
+            accepted_tops.push(g.top.clone())
+        } else {
+            for si in 0..g.sharers.len() {
+                waiting.push(g.sharers[si].plugin_name.clone())
+            }
+        }
+    }
+    waiting.sort()
+    restart.sort()
+    AcceptInstallsResult { accepted_tops, waiting, restart }
+}
+
+/// Checks worker facet buildability for an Apply record even when no session hosts exist yet.
+pub fn check_unreported_worker_builds(
+    plugin_name: str,
+    plugin_dir: str,
+) -> Option<WorkerStepUnreported> needs { std.sys.Fs } {
+    let worker_path = std.path.join(plugin_dir, "worker.ts")
+    let src_opt: Option<str> = try std.sys.Fs.read_text(worker_path)
+    let .Some(src) = src_opt else {
+        return .None
+    }
+    // Check bare non-builtin module imports against `<plugin_dir>/node_modules/<mod>`
+    let lines = src.split("\n")
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        if ln.starts_with("import ") && ln.contains(" from \"") {
+            let pos_opt: Option<u64> = try ln.find(" from \"")
+            if pos_opt is .Some(pos) {
+                let after = ln[(pos + 7u64)..ln.len()].clone()
+                let q2_opt: Option<u64> = try after.find("\"")
+                if q2_opt is .Some(q2) {
+                    let spec = after[0u64..q2].clone()
+                    if !spec.starts_with(".") && !spec.starts_with("/") && !spec.starts_with("@earendil-works/") && !spec.starts_with("node:") {
+                        let nm_dir = std.path.join(plugin_dir, "node_modules/$spec")
+                        if !((try std.sys.Fs.exists(nm_dir)).ok() ?? false) {
+                            return .Some(WorkerStepUnreported {
+                                plugin: plugin_name.clone(),
+                                lines: [
+                                    "plugin \"$plugin_name\": its worker facet failed to build:",
+                                    "Could not resolve \"$spec\"",
+                                ],
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}

@@ -2105,3 +2105,922 @@ pub fn plan_start(list: EffectiveSourcesList, copies_dir: str) -> StartPlan need
     }
     StartPlan { links, missing, changes }
 }
+
+// ===========================================================================
+// Full inert source staging (`apps/roam/src/plugin-sources/staging.ts`):
+// npm (`view`/`pack`, semver peer check, tarball symlink/size walk, `.npmrc`,
+// host-package & maker checks), git (branch/tag/annotated-tag/HEAD/commit
+// resolution via real `git`, ambiguous/missing/short-commit refusals), and
+// folder (in-place realpath, repo-of-repos / inside-root refusal, control-char
+// stripping, uncached cancelled tool check, workspace install-top host check).
+// ===========================================================================
+
+pub const MAX_STAGE_UNPACKED_BYTES: u64 = 268_435_456u64
+
+@derive(Eq, Show)
+pub struct StagedPeerInfo {
+    pub package: str
+    pub range: str
+}
+
+@derive(Eq, Show)
+pub struct StagedPluginPreview {
+    pub path: str
+    pub chord_name: str
+    pub facets: Vec<str> = []
+    pub name: str
+    pub version: str
+    pub title: str
+    pub description: str
+}
+
+@derive(Eq, Show)
+pub struct FullStagedSource {
+    pub source: str
+    pub request: str
+    pub label: str
+    pub link: str
+    pub artifact: SourceArtifact
+    pub copy: Option<str> = .None
+    pub plugins: Vec<StagedPluginPreview> = []
+    pub offered: Vec<str> = []
+    pub peers: Vec<StagedPeerInfo> = []
+    pub warnings: Vec<str> = []
+    pub against_generation: u64 = 0u64
+    pub against_revision: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub enum FullStageResult {
+    Staged { staged: FullStagedSource }
+    Refused { why: str }
+    Failed { why: str }
+}
+
+pub struct FullStagingContext {
+    pub version: str
+    pub host_packages: Set<str> = Set.new()
+    pub copies_dir: str
+    pub npm_cmd: Vec<str> = []
+    pub roots: Vec<str> = []
+    pub plugin_dirs: Vec<str> = []
+    pub admitted: bool = true
+    pub against_generation: u64 = 0u64
+    pub against_revision: u64 = 0u64
+    pub log_lines: Vec<str> = []
+    pub tools_checked: Set<str> = Set.new()
+    pub off_plugins: Set<str> = Set.new()
+    pub caller_cancelled: Option<str> = .None
+    pub next_copy_seq: u64 = 1u64
+    /// Optional git URL -> local bare repo path overrides (`url -> /path/to/bare`).
+    pub git_instead_of: Map<str, str> = Map.new()
+}
+
+priv fn st_obj_get(obj: std.json.Value, name: str) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == name { return .Some(values[i].clone()) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn st_run_proc(cmd: std.sys.Command) -> Result<std.sys.Output, (i64, str)> needs { std.sys.Process } {
+    try {
+        .Ok(std.sys.Process.run(cmd)?)
+    } catch {
+        std.sys.Nonzero { output } => {
+            let code: i64 = match output.status {
+                .Code { code: c } => c.to_i64()
+                .Signal { number: s } => 128 + s.to_i64()
+                .Unknown => 1
+            }
+            .Err((code, output.stderr))
+        }
+        std.sys.IoError { .. } => {
+            .Err((1, "process io error"))
+        }
+    }
+}
+
+priv fn st_run_proc_opt(cmd: std.sys.Command) -> Option<std.sys.Output> needs { std.sys.Process } {
+    try std.sys.Process.run(cmd)
+}
+
+priv fn st_strip_ctrl(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        // Strip ESC (0x1b) and C0 control chars except tab/newline
+        if b < 32u8 && b != 9u8 && b != 10u8 {
+            i += 1u64
+            continue
+        }
+        if b == 127u8 {
+            i += 1u64
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn st_parse_ver_triple(raw: str) -> Option<(u64, u64, u64)> {
+    let cleaned = raw.trim()
+    if cleaned.starts_with("v") { cleaned = cleaned[1u64..cleaned.len()].clone() }
+    let dash_opt: Option<u64> = try cleaned.find("-")
+    if dash_opt is .Some(d) { cleaned = cleaned[0u64..d].clone() }
+    let parts = cleaned.split(".")
+    if parts.is_empty() || parts.len() > 3u64 { return .None }
+    let maj = (try std.num.parse_u64(parts[0u64])).ok() ?? return .None
+    let min = if parts.len() >= 2u64 { (try std.num.parse_u64(parts[1u64])).ok() ?? return .None } else { 0u64 }
+    let pat = if parts.len() >= 3u64 { (try std.num.parse_u64(parts[2u64])).ok() ?? return .None } else { 0u64 }
+    .Some((maj, min, pat))
+}
+
+priv fn st_peer_range_fits(range_raw: str, roam_ver: str) -> Result<bool, str> {
+    let range = range_raw.trim()
+    let .Some((rmaj, rmin, rpat)) = st_parse_ver_triple(roam_ver) else {
+        return .Err("cannot parse Pi Roam version $roam_ver")
+    }
+    if range.starts_with("^") {
+        let rest = range[1u64..range.len()].clone()
+        let .Some((maj, min, pat)) = st_parse_ver_triple(rest) else {
+            return .Err("peer range \"$range\" can't be read")
+        }
+        if maj > 0u64 {
+            return .Ok(rmaj == maj && (rmin > min || (rmin == min && rpat >= pat)))
+        }
+        return .Ok(rmaj == 0u64 && rmin == min && rpat >= pat)
+    }
+    if range.starts_with("~") {
+        let rest = range[1u64..range.len()].clone()
+        let .Some((maj, min, pat)) = st_parse_ver_triple(rest) else {
+            return .Err("peer range \"$range\" can't be read")
+        }
+        return .Ok(rmaj == maj && rmin == min && rpat >= pat)
+    }
+    if range.starts_with(">=") {
+        let rest = range[2u64..range.len()].clone()
+        let .Some((maj, min, pat)) = st_parse_ver_triple(rest) else {
+            return .Err("peer range \"$range\" can't be read")
+        }
+        let ge = rmaj > maj || (rmaj == maj && (rmin > min || (rmin == min && rpat >= pat)))
+        return .Ok(ge)
+    }
+    if st_parse_ver_triple(range) is .Some((maj, min, pat)) {
+        return .Ok(rmaj == maj && rmin == min && rpat == pat)
+    }
+    .Err("peer range \"$range\" can't be read")
+}
+
+priv fn st_is_hex40(s: str) -> bool {
+    if s.len() != 40u64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn st_is_short_hex(s: str) -> bool {
+    if s.len() < 4u64 || s.len() >= 40u64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn st_check_deps_object(
+    pkg_name: str,
+    field_name: str,
+    obj: std.json.Value,
+    host_packages: Set<str>,
+) -> Option<str> {
+    let .Some(.Object { keys: dkeys, .. }) = st_obj_get(obj, field_name) else {
+        return .None
+    }
+    for i in 0..dkeys.len() {
+        let dep = dkeys[i]
+        if dep == "@earendil-works/pi-roam" {
+            return .Some("$pkg_name lists @earendil-works/pi-roam in its $field_name")
+        }
+        if host_packages.contains(dep) {
+            return .Some("$pkg_name lists $dep in its $field_name")
+        }
+    }
+    .None
+}
+
+priv fn st_walk_no_links(dir: str, rel_prefix: str) -> Option<str> needs { std.sys.Fs, RoamNetFfi } {
+    let Ok(ents) = try std.sys.Fs.list(dir) else { return .None }
+    for i in 0..ents.len() {
+        let nm = ents[i].name
+        let full = std.path.join(dir, nm)
+        let rel = if rel_prefix.is_empty() { nm.clone() } else { "$rel_prefix/$nm" }
+        match posix_lstat_detail(full) {
+            .Ok(st) => {
+                if st.kind == 3u32 || st.kind == 5u32 || st.kind == 4u32 || st.kind == 6u32 {
+                    return .Some("$rel is a link or a special file")
+                }
+                if st.kind == 2u32 {
+                    if st_walk_no_links(full, rel) is .Some(err) {
+                        return .Some(err)
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    .None
+}
+
+priv fn st_validate_and_read_plugin_dir(
+    dir: str,
+    sub_path: str,
+    link: str,
+    ctx: FullStagingContext,
+    mut warnings: Vec<str>,
+    mut offered: Vec<str>,
+    mut peers: Vec<StagedPeerInfo>,
+    check_npm_version: Option<str>,
+) -> Result<StagedPluginPreview, str> needs { std.sys.Fs, RoamNetFfi } {
+    // Reject `.npmrc` at install top.
+    if sub_path.is_empty() && ((try std.sys.Fs.exists(std.path.join(dir, ".npmrc"))).ok() ?? false) {
+        return .Err("refused: .npmrc is not allowed in a plugin source")
+    }
+    let pkg_path = std.path.join(dir, "package.json")
+    if (try std.sys.Fs.read_text(pkg_path)).ok() is .Some(pkg_raw) {
+        let Ok(pkg_obj) = try std.json.decode<std.json.Value>(pkg_raw.trim()) else {
+            return .Err("package.json is not valid JSON")
+        }
+        let pkg_name = match st_obj_get(pkg_obj, "name") {
+            .Some(.Str { value: s }) => st_strip_ctrl(s)
+            _ => "package"
+        }
+        let pkg_ver = match st_obj_get(pkg_obj, "version") {
+            .Some(.Str { value: s }) => s
+            _ => ""
+        }
+        if check_npm_version is .Some(want_ver) {
+            if !pkg_ver.is_empty() && pkg_ver != want_ver {
+                return .Err("npm gave $pkg_name@$pkg_ver instead of $want_ver")
+            }
+        }
+        let dep_fields: Vec<str> = ["dependencies", "optionalDependencies", "devDependencies"]
+        for fi in 0..dep_fields.len() {
+            if st_check_deps_object(pkg_name, dep_fields[fi], pkg_obj, ctx.host_packages) is .Some(err) {
+                return .Err(err)
+            }
+        }
+        // Check @earendil-works/pi-roam peerDependencies range
+        let peer_range_opt: Option<str> = match st_obj_get(pkg_obj, "peerDependencies") {
+            .Some(pd) => match st_obj_get(pd, "@earendil-works/pi-roam") {
+                .Some(.Str { value: r }) => .Some(r)
+                _ => .None
+            }
+            _ => .None
+        }
+        match peer_range_opt {
+            .None => {
+                if sub_path.is_empty() {
+                    warnings.push("${pkg_name.clone()} declares no @earendil-works/pi-roam peer range")
+                }
+            }
+            .Some(rng) => {
+                match st_peer_range_fits(rng, ctx.version) {
+                    .Ok(true) => peers.push(StagedPeerInfo { package: pkg_name.clone(), range: rng.clone() })
+                    .Ok(false) => return .Err("$pkg_name needs Pi Roam $rng (this is ${ctx.version})")
+                    .Err(e) => return .Err(e.clone())
+                }
+            }
+        }
+    }
+
+    // Check plugin.json exists & valid
+    let pj_path = std.path.join(dir, "plugin.json")
+    let pj_raw_opt: Option<str> = try std.sys.Fs.read_text(pj_path)
+    let .Some(pj_raw) = pj_raw_opt else {
+        // Distinguish "no plugin at all" vs "plugin.json is missing"
+        let has_facet = ((try std.sys.Fs.exists(std.path.join(dir, "server.ts"))).ok() ?? false)
+            || ((try std.sys.Fs.exists(std.path.join(dir, "worker.ts"))).ok() ?? false)
+            || ((try std.sys.Fs.exists(std.path.join(dir, "web.tsx"))).ok() ?? false)
+        if has_facet {
+            return .Err("plugin.json is missing")
+        }
+        return .Err("no plugin found in $dir")
+    }
+    let Ok(m_obj) = try std.json.decode<std.json.Value>(pj_raw.trim()) else {
+        return .Err("plugin.json is not valid JSON")
+    }
+    let pname = match st_obj_get(m_obj, "name") {
+        .Some(.Str { value: s }) => st_strip_ctrl(s)
+        _ => return .Err("plugin.json is missing name")
+    }
+    let pver = match st_obj_get(m_obj, "version") {
+        .Some(.Str { value: s }) => st_strip_ctrl(s)
+        _ => "0.0.0"
+    }
+    let ptitle = match st_obj_get(m_obj, "title") {
+        .Some(.Str { value: s }) => st_strip_ctrl(s)
+        _ => pname.clone()
+    }
+    let pdesc = match st_obj_get(m_obj, "description") {
+        .Some(.Str { value: s }) => st_strip_ctrl(s)
+        _ => ""
+    }
+    if reserved_plugin_name(pname) {
+        return .Err("\"$pname\" is reserved for Pi Roam's shipped plugins")
+    }
+    // Check requires -> offered (off plugins currently present)
+    if st_obj_get(m_obj, "requires") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            if items[i] is .Str { value: req_nm } {
+                if ctx.off_plugins.contains(req_nm) && !offered.contains(req_nm) {
+                    offered.push(req_nm.clone())
+                }
+            }
+        }
+    }
+    // Check plugin.ts maker matches plugin.json name
+    if (try std.sys.Fs.read_text(std.path.join(dir, "plugin.ts"))).ok() is .Some(mk_src) {
+        match plugin_ts_name(mk_src) {
+            .Name { name: mk_name } => {
+                if mk_name != pname {
+                    return .Err("plugin.ts declares $mk_name, but plugin.json names $pname")
+                }
+            }
+            _ => {}
+        }
+    }
+    let facets: Vec<str> = []
+    if (try std.sys.Fs.exists(std.path.join(dir, "server.ts"))).ok() ?? false { facets.push("server") }
+    if (try std.sys.Fs.exists(std.path.join(dir, "worker.ts"))).ok() ?? false { facets.push("worker") }
+    if (try std.sys.Fs.exists(std.path.join(dir, "web.tsx"))).ok() ?? false { facets.push("web") }
+    let chord_name = if sub_path.is_empty() { link.clone() } else { "$link/$sub_path" }
+    .Ok(StagedPluginPreview {
+        path: sub_path.clone(),
+        chord_name,
+        facets,
+        name: pname,
+        version: pver,
+        title: ptitle,
+        description: pdesc,
+    })
+}
+
+priv fn st_check_tar_decompressed_size(tgz_path: str) -> Result<(), str> needs { std.sys.Process } {
+    let sh_cmd = std.sys.command("sh")
+    sh_cmd.args.push("-c")
+    sh_cmd.args.push("gzip -dc \"$1\" | head -c 268435457 | wc -c")
+    sh_cmd.args.push("--")
+    sh_cmd.args.push(tgz_path.clone())
+    if st_run_proc_opt(sh_cmd) is .Some(out) {
+        let s = out.stdout.trim()
+        let bytes = (try std.num.parse_u64(s)).ok() ?? 0u64
+        if bytes > MAX_STAGE_UNPACKED_BYTES {
+            return .Err("archive unpacks to more than 256 MiB")
+        }
+    }
+    .Ok(())
+}
+
+priv fn st_check_tar_no_links(tgz_path: str) -> Result<(), str> needs { std.sys.Process } {
+    let cmd = std.sys.command("tar")
+    cmd.args.push("-tzvf")
+    cmd.args.push(tgz_path.clone())
+    if st_run_proc_opt(cmd) is .Some(out) {
+        let txt = out.stdout
+        let lines = txt.split("\n")
+        for i in 0..lines.len() {
+            let ln = lines[i].trim()
+            if ln.is_empty() { continue }
+            let first = ln.byte(0u64)
+            // Reject symlinks ('l'), hardlinks ('h'), fifos ('p'), devices ('b'/'c'), sockets ('s')
+            if first == 108u8 || first == 104u8 || first == 112u8 || first == 98u8 || first == 99u8 || first == 115u8 {
+                let parts = ln.split(" ")
+                let nm = if !parts.is_empty() { parts[parts.len() - 1u64].clone() } else { ln.clone() }
+                let arrow_opt: Option<u64> = try ln.find(" -> ")
+                if arrow_opt is .Some(arrow) {
+                    let before_arrow = ln[0u64..arrow].clone()
+                    let bparts = before_arrow.split(" ")
+                    nm = if !bparts.is_empty() { bparts[bparts.len() - 1u64].clone() } else { nm }
+                }
+                return .Err("$nm is a link or a special file")
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn st_run_npm_cmd(ctx: FullStagingContext, args: [str], mut out_log: Vec<str>) -> Result<str, (i64, str)> needs { std.sys.Process } {
+    if ctx.npm_cmd.is_empty() {
+        return .Err((1, "npm isn't available"))
+    }
+    let cmd = std.sys.command(ctx.npm_cmd[0u64])
+    for i in 1..ctx.npm_cmd.len() {
+        cmd.args.push(ctx.npm_cmd[i].clone())
+    }
+    for i in 0..args.len() {
+        cmd.args.push(args[i].clone())
+    }
+    match st_run_proc(cmd) {
+        .Ok(out) => {
+            if !out.stderr.trim().is_empty() { out_log.push(out.stderr.trim()) }
+            .Ok(out.stdout)
+        }
+        .Err((code, se)) => {
+            if !se.trim().is_empty() { out_log.push(se.trim()) }
+            .Err((code, se.trim()))
+        }
+    }
+}
+
+priv fn st_parse_npm_spec(raw: str) -> (str, str) {
+    // Strip `npm:` prefix and split `@scope/name@want` or `name@want`.
+    let body = if raw.starts_with("npm:") { raw[4u64..raw.len()].clone() } else { raw.clone() }
+    let search_from: u64 = if body.starts_with("@") {
+        let sl_opt: Option<u64> = try body.find("/")
+        match sl_opt {
+            .Some(sl) => sl + 1u64
+            .None => 0u64
+        }
+    } else {
+        0u64
+    }
+    let at_opt: Option<u64> = try body.find_from("@", search_from)
+    match at_opt {
+        .Some(at) => (body[0u64..at].clone(), body[(at + 1u64)..body.len()].clone())
+        .None => (body, "latest")
+    }
+}
+
+priv fn st_parse_git_spec(raw: str) -> (str, str, str) {
+    // Returns `(source_key, url, ref_spec)`
+    let body = if raw.starts_with("git:") { raw[4u64..raw.len()].clone() } else { raw.clone() }
+    let at_opt: Option<u64> = try body.find("@")
+    let (repo_part, ref_spec): (str, str) = match at_opt {
+        .Some(at) => (body[0u64..at].clone(), body[(at + 1u64)..body.len()].clone())
+        .None => (body, "")
+    }
+    let url = if repo_part.starts_with("https://") || repo_part.starts_with("file://") || repo_part.starts_with("http://") {
+        repo_part.clone()
+    } else {
+        "https://$repo_part"
+    }
+    let key = "git:$repo_part"
+    (key, url, ref_spec)
+}
+
+priv fn st_resolve_git_url(url: str, overrides: Map<str, str>) -> str {
+    if overrides.lookup(url) is .Some(local_path) {
+        return "file://$local_path"
+    }
+    url.clone()
+}
+
+priv fn st_validate_repo_top_and_plugins(
+    repo_dir: str,
+    link: str,
+    ctx: FullStagingContext,
+    check_npm_version: Option<str>,
+) -> Result<(Vec<StagedPluginPreview>, Vec<str>, Vec<StagedPeerInfo>, Vec<str>), str> needs { std.sys.Fs, RoamNetFfi } {
+    let warnings: Vec<str> = []
+    let offered: Vec<str> = []
+    let peers: Vec<StagedPeerInfo> = []
+    let plugins: Vec<StagedPluginPreview> = []
+
+    // Check workspace install-top package.json for host packages & pi-roam dependency.
+    let top_pkg_path = std.path.join(repo_dir, "package.json")
+    let workspace_globs: Vec<str> = []
+    if (try std.sys.Fs.read_text(top_pkg_path)).ok() is .Some(top_raw) {
+        if (try std.json.decode<std.json.Value>(top_raw.trim())) is .Ok(top_obj) {
+            let top_name = match st_obj_get(top_obj, "name") {
+                .Some(.Str { value: s }) => st_strip_ctrl(s)
+                _ => "package"
+            }
+            let dep_fields: Vec<str> = ["dependencies", "optionalDependencies", "devDependencies"]
+            for fi in 0..dep_fields.len() {
+                if st_check_deps_object(top_name, dep_fields[fi], top_obj, ctx.host_packages) is .Some(err) {
+                    return .Err(err)
+                }
+            }
+            if st_obj_get(top_obj, "chord") is .Some(ch) {
+                if st_obj_get(ch, "plugins") is .Some(.List { items }) {
+                    for i in 0..items.len() {
+                        if items[i] is .Str { value: g } { workspace_globs.push(g.clone()) }
+                    }
+                }
+            }
+        }
+    }
+
+    if !workspace_globs.is_empty() {
+        for gi in 0..workspace_globs.len() {
+            let g = workspace_globs[gi]
+            if g.ends_with("/*") {
+                let base_sub = g[0u64..(g.len() - 2u64)].clone()
+                let base_dir = std.path.join(repo_dir, base_sub)
+                if (try std.sys.Fs.list(base_dir)) is .Ok(ents) {
+                    for ei in 0..ents.len() {
+                        let sub = "$base_sub/${ents[ei].name}"
+                        let pdir = std.path.join(repo_dir, sub)
+                        let pv = st_validate_and_read_plugin_dir(pdir, sub, link, ctx, mut warnings, mut offered, mut peers, .None)?
+                        plugins.push(pv)
+                    }
+                }
+            } else {
+                let pdir = std.path.join(repo_dir, g)
+                let pv = st_validate_and_read_plugin_dir(pdir, g, link, ctx, mut warnings, mut offered, mut peers, .None)?
+                plugins.push(pv)
+            }
+        }
+        return .Ok((plugins, offered, peers, warnings))
+    }
+
+    let pv = st_validate_and_read_plugin_dir(repo_dir, "", link, ctx, mut warnings, mut offered, mut peers, check_npm_version)?
+    plugins.push(pv)
+    .Ok((plugins, offered, peers, warnings))
+}
+
+priv fn st_is_folder_of_repos(dir: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.exists(std.path.join(dir, "plugin.json"))).ok() ?? false {
+        return false
+    }
+    if (try std.sys.Fs.exists(std.path.join(dir, "package.json"))).ok() ?? false {
+        return false
+    }
+    let Ok(ents) = try std.sys.Fs.list(dir) else { return false }
+    let sub_plugins: u64 = 0u64
+    for i in 0..ents.len() {
+        let sub = std.path.join(dir, ents[i].name)
+        if (try std.sys.Fs.exists(std.path.join(sub, "plugin.json"))).ok() ?? false {
+            sub_plugins += 1u64
+        }
+    }
+    sub_plugins > 0u64
+}
+
+priv fn st_path_overlaps(a: str, b: str) -> bool {
+    a == b || a.starts_with("$b/") || b.starts_with("$a/")
+}
+
+/// Full inert source staging matching upstream `stage(request, target, ctx)`.
+pub fn stage_source_full(
+    raw_request: str,
+    target_opt: Option<SourceArtifact>,
+    mut ctx: FullStagingContext,
+) -> Result<FullStageResult, str> needs { std.sys.Fs, std.sys.Process, RoamNetFfi } {
+    if ctx.caller_cancelled is .Some(why) {
+        return .Err(why.clone())
+    }
+    if !ctx.admitted {
+        return .Ok(.Refused { why: "$raw_request: not allowed by device policy" })
+    }
+
+    // ---- NPM ----
+    if raw_request.starts_with("npm:") {
+        if ctx.npm_cmd.is_empty() {
+            return .Ok(.Refused { why: "$raw_request: npm isn't available" })
+        }
+        let (pkg_name, want) = st_parse_npm_spec(raw_request)
+        let source_key = "npm:$pkg_name"
+        let link = source_symlink_name(source_key)
+
+        // Resolve version unless pinned target artifact provided
+        let resolved_ver = match target_opt.clone() {
+            .Some(.Npm { version: tv, .. }) => tv
+            _ => {
+                let asked = "$pkg_name@$want"
+                let vargs: Vec<str> = ["view", "--json", "--", asked.clone()]
+                let vout = match st_run_npm_cmd(ctx, vargs.view_of(), mut ctx.log_lines) {
+                    .Ok(s) => s
+                    .Err((code, _)) => {
+                        return .Ok(.Failed { why: "$raw_request: npm view $asked failed (exit $code)" })
+                    }
+                }
+                let Ok(jval) = try std.json.decode<std.json.Value>(vout.trim()) else {
+                    return .Ok(.Failed { why: "$raw_request: npm view returned invalid JSON" })
+                }
+                match jval {
+                    .Object { .. } => {
+                        match st_obj_get(jval, "version") {
+                            .Some(.Str { value: v }) => v
+                            _ => return .Ok(.Refused { why: "$raw_request: npm returned no version" })
+                        }
+                    }
+                    .List { items } => {
+                        // Pick newest matching version whose peerDependencies fits ctx.version.
+                        let picked: Option<str> = .None
+                        let last_bad_range: Option<str> = .None
+                        for i in 0..items.len() {
+                            if items[i] is .Object { .. } {
+                                let iv_ver = match st_obj_get(items[i], "version") {
+                                    .Some(.Str { value: s }) => s
+                                    _ => continue
+                                }
+                                let peer_opt: Option<str> = match st_obj_get(items[i], "peerDependencies") {
+                                    .Some(pd) => match st_obj_get(pd, "@earendil-works/pi-roam") {
+                                        .Some(.Str { value: r }) => .Some(r)
+                                        _ => .None
+                                    }
+                                    _ => .None
+                                }
+                                match peer_opt {
+                                    .None => picked = .Some(iv_ver)
+                                    .Some(rng) => match st_peer_range_fits(rng, ctx.version) {
+                                        .Ok(true) => picked = .Some(iv_ver)
+                                        _ => last_bad_range = .Some(rng)
+                                    }
+                                }
+                            }
+                        }
+                        match picked {
+                            .Some(pv) => pv
+                            .None => {
+                                let bad = last_bad_range ?? want
+                                return .Ok(.Refused { why: "$pkg_name needs Pi Roam $bad (this is ${ctx.version})" })
+                            }
+                        }
+                    }
+                    _ => return .Ok(.Refused { why: "$raw_request: unexpected npm view output" })
+                }
+            }
+        }
+
+        // Pack into temporary staging directory under copies_dir
+        let copy_id = "copy-${ctx.next_copy_seq}"
+        ctx.next_copy_seq += 1u64
+        let copy_dir = std.path.join(ctx.copies_dir, copy_id)
+        let tmp_pack = std.path.join(ctx.copies_dir, ".pack-$copy_id")
+        let _ = (try std.sys.Fs.make_dir_all(tmp_pack)).ok()
+        defer { let _ = (try std.sys.Fs.remove_tree(tmp_pack)).ok() }
+
+        let pack_spec = "$pkg_name@$resolved_ver"
+        let pargs: Vec<str> = ["pack", "--pack-destination", tmp_pack.clone(), "--", pack_spec.clone()]
+        if st_run_npm_cmd(ctx, pargs.view_of(), mut ctx.log_lines) is .Err((code, _)) {
+            return .Ok(.Failed { why: "$raw_request: npm pack $pack_spec failed (exit $code)" })
+        }
+        // Find generated .tgz
+        let tgz_path = std.path.join(tmp_pack, "package.tgz")
+        if !((try std.sys.Fs.exists(tgz_path)).ok() ?? false) {
+            if (try std.sys.Fs.list(tmp_pack)) is .Ok(ents) {
+                for i in 0..ents.len() {
+                    if ents[i].name.ends_with(".tgz") {
+                        tgz_path = std.path.join(tmp_pack, ents[i].name)
+                        break
+                    }
+                }
+            }
+        }
+        // Pre-extract safety checks: decompressed size bound + zero links/special files
+        if st_check_tar_decompressed_size(tgz_path) is .Err(e) {
+            return .Ok(.Refused { why: e })
+        }
+        if st_check_tar_no_links(tgz_path) is .Err(e) {
+            return .Ok(.Refused { why: e })
+        }
+        let _ = (try std.sys.Fs.make_dir_all(copy_dir)).ok()
+        let marker = std.path.join(copy_dir, ".pi-roam-copy")
+        let _ = (try std.sys.Fs.write(marker, std.bytes.of_str("1"))).ok()
+        let tcmd = std.sys.command("tar")
+        tcmd.args.push("-xzf")
+        tcmd.args.push(tgz_path.clone())
+        tcmd.args.push("-C")
+        tcmd.args.push(copy_dir.clone())
+        if st_run_proc(tcmd) is .Err((_, e)) {
+            let _ = (try std.sys.Fs.remove_tree(copy_dir)).ok()
+            return .Ok(.Failed { why: "$raw_request: tar extract failed: $e" })
+        }
+        let pkg_dir = std.path.join(copy_dir, "package")
+        if st_walk_no_links(pkg_dir, "") is .Some(e) {
+            let _ = (try std.sys.Fs.remove_tree(copy_dir)).ok()
+            return .Ok(.Refused { why: e })
+        }
+        let (plugins, offered, peers, warnings) = match st_validate_repo_top_and_plugins(pkg_dir, link, ctx, .Some(resolved_ver.clone())) {
+            .Ok(res) => res
+            .Err(why) => {
+                let _ = (try std.sys.Fs.remove_tree(copy_dir)).ok()
+                return .Ok(.Refused { why })
+            }
+        }
+        let art = SourceArtifact.Npm { name: pkg_name.clone(), version: resolved_ver.clone() }
+        let copy_json = "{\"source\":\"$source_key\",\"request\":\"$raw_request\",\"artifact\":{\"kind\":\"npm\",\"name\":\"$pkg_name\",\"version\":\"$resolved_ver\"},\"deps\":\"none\",\"provisional\":false,\"loadFailed\":false}"
+        let _ = (try std.sys.Fs.write(std.path.join(copy_dir, "copy.json"), std.bytes.of_str(copy_json))).ok()
+        return .Ok(.Staged {
+            staged: FullStagedSource {
+                source: source_key.clone(),
+                request: raw_request.clone(),
+                label: raw_request.clone(),
+                link,
+                artifact: art,
+                copy: .Some(copy_id),
+                plugins,
+                offered,
+                peers,
+                warnings,
+                against_generation: ctx.against_generation,
+                against_revision: ctx.against_revision,
+            },
+        })
+    }
+
+    // ---- GIT ----
+    if raw_request.starts_with("git:") {
+        let _ = ctx.tools_checked.insert("git")
+        let (source_key, url, ref_spec) = st_parse_git_spec(raw_request)
+        let fetch_url = st_resolve_git_url(url, ctx.git_instead_of)
+        let link = source_symlink_name(source_key)
+
+        let (ref_kind, ref_name, commit): (str, str, str) = match target_opt.clone() {
+            .Some(.Git { ref_kind: rk, ref_name: rn, commit: c, .. }) => (rk, rn, c)
+            _ => {
+                if st_is_short_hex(ref_spec) {
+                    return .Ok(.Refused { why: "$raw_request: give the full commit" })
+                }
+                if st_is_hex40(ref_spec) {
+                    ("commit", "", ref_spec.clone())
+                } else {
+                    let ls_cmd = std.sys.command("git")
+                    ls_cmd.cwd = ctx.copies_dir.clone()
+                    ls_cmd.args.push("ls-remote")
+                    ls_cmd.args.push(fetch_url.clone())
+                    let ls_out = match st_run_proc(ls_cmd) {
+                        .Ok(o) => o.stdout
+                        .Err((_, e)) => return .Ok(.Failed { why: "$raw_request: git ls-remote failed: $e" })
+                    }
+                    let head_sha: Option<str> = .None
+                    let branches: Map<str, str> = Map.new()
+                    let tags: Map<str, str> = Map.new()
+                    let llines = ls_out.split("\n")
+                    for i in 0..llines.len() {
+                        let ln = llines[i].trim()
+                        if ln.is_empty() { continue }
+                        let tab_opt: Option<u64> = try ln.find("\t")
+                        if tab_opt is .Some(tab) {
+                            let sha = ln[0u64..tab].clone()
+                            let rname = ln[(tab + 1u64)..ln.len()].clone()
+                            if rname == "HEAD" {
+                                head_sha = .Some(sha)
+                            } else if rname.starts_with("refs/heads/") {
+                                branches.insert(rname[11u64..rname.len()].clone(), sha)
+                            } else if rname.starts_with("refs/tags/") {
+                                let tpart = rname[10u64..rname.len()].clone()
+                                if tpart.ends_with("^{}") {
+                                    // Peeled annotated tag commit always wins over tag object sha.
+                                    let base_t = tpart[0u64..(tpart.len() - 3u64)].clone()
+                                    tags.insert(base_t, sha)
+                                } else if !tags.contains(tpart) {
+                                    tags.insert(tpart, sha)
+                                }
+                            }
+                        }
+                    }
+                    if ref_spec.is_empty() {
+                        match head_sha {
+                            .Some(s) => ("head", "", s)
+                            .None => return .Ok(.Refused { why: "$raw_request: no HEAD" })
+                        }
+                    } else if ref_spec.starts_with("heads/") {
+                        let bname = ref_spec[6u64..ref_spec.len()].clone()
+                        match branches.lookup(bname) {
+                            .Some(s) => ("branch", bname, s)
+                            .None => return .Ok(.Refused { why: "$raw_request: no branch $bname" })
+                        }
+                    } else if ref_spec.starts_with("tags/") {
+                        let tname = ref_spec[5u64..ref_spec.len()].clone()
+                        match tags.lookup(tname) {
+                            .Some(s) => ("tag", tname, s)
+                            .None => return .Ok(.Refused { why: "$raw_request: no tag $tname" })
+                        }
+                    } else {
+                        let b_opt = branches.lookup(ref_spec)
+                        let t_opt = tags.lookup(ref_spec)
+                        match (b_opt, t_opt) {
+                            (.Some(_), .Some(_)) => {
+                                return .Ok(.Refused { why: "$raw_request: $ref_spec is both a branch and a tag: write heads/$ref_spec or tags/$ref_spec" })
+                            }
+                            (.Some(s), .None) => ("branch", ref_spec.clone(), s)
+                            (.None, .Some(s)) => ("tag", ref_spec.clone(), s)
+                            (.None, .None) => {
+                                return .Ok(.Refused { why: "$raw_request: no branch or tag $ref_spec" })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let copy_id = "copy-${ctx.next_copy_seq}"
+        ctx.next_copy_seq += 1u64
+        let copy_dir = std.path.join(ctx.copies_dir, copy_id)
+        let pkg_dir = std.path.join(copy_dir, "package")
+        let _ = (try std.sys.Fs.make_dir_all(pkg_dir)).ok()
+        let _ = (try std.sys.Fs.write(std.path.join(copy_dir, ".pi-roam-copy"), std.bytes.of_str("1"))).ok()
+
+        let sh = std.sys.command("sh")
+        sh.cwd = ctx.copies_dir.clone()
+        sh.args.push("-c")
+        sh.args.push("git init -q \"$2\" && git -C \"$2\" fetch -q --depth=1 \"$1\" \"$3\" && git -C \"$2\" checkout -q --detach FETCH_HEAD && rm -rf \"$2/.git\"")
+        sh.args.push("--")
+        sh.args.push(fetch_url.clone())
+        sh.args.push(pkg_dir.clone())
+        sh.args.push(commit.clone())
+        if st_run_proc(sh) is .Err((_, e)) {
+            let _ = (try std.sys.Fs.remove_tree(copy_dir)).ok()
+            return .Ok(.Failed { why: "$raw_request: git fetch $commit failed: $e" })
+        }
+        if st_walk_no_links(pkg_dir, "") is .Some(e) {
+            let _ = (try std.sys.Fs.remove_tree(copy_dir)).ok()
+            return .Ok(.Refused { why: e })
+        }
+        let (plugins, offered, peers, warnings) = match st_validate_repo_top_and_plugins(pkg_dir, link, ctx, .None) {
+            .Ok(res) => res
+            .Err(why) => {
+                let _ = (try std.sys.Fs.remove_tree(copy_dir)).ok()
+                return .Ok(.Refused { why })
+            }
+        }
+        let art = SourceArtifact.Git {
+            url: url.clone(),
+            ref_kind,
+            ref_name,
+            commit: commit.clone(),
+        }
+        let copy_json = "{\"source\":\"$source_key\",\"request\":\"$raw_request\",\"artifact\":{\"kind\":\"git\",\"url\":\"$url\",\"commit\":\"$commit\"},\"deps\":\"none\",\"provisional\":false,\"loadFailed\":false}"
+        let _ = (try std.sys.Fs.write(std.path.join(copy_dir, "copy.json"), std.bytes.of_str(copy_json))).ok()
+        return .Ok(.Staged {
+            staged: FullStagedSource {
+                source: source_key.clone(),
+                request: raw_request.clone(),
+                label: raw_request.clone(),
+                link,
+                artifact: art,
+                copy: .Some(copy_id),
+                plugins,
+                offered,
+                peers,
+                warnings,
+                against_generation: ctx.against_generation,
+                against_revision: ctx.against_revision,
+            },
+        })
+    }
+
+    // ---- DIR ----
+    if raw_request.starts_with("dir:") {
+        let raw_dir = raw_request[4u64..raw_request.len()].clone()
+        let real_dir = match posix_realpath(raw_dir) {
+            .Ok(r) => r
+            .Err(_) => return .Ok(.Refused { why: "$raw_dir: folder isn't there" })
+        }
+        for i in 0..ctx.plugin_dirs.len() {
+            let pd = (posix_realpath(ctx.plugin_dirs[i])).ok() ?? ctx.plugin_dirs[i].clone()
+            if st_path_overlaps(real_dir, pd) {
+                return .Ok(.Refused { why: "$real_dir is in a plugin folder ($pd)" })
+            }
+        }
+        for i in 0..ctx.roots.len() {
+            let rd = (posix_realpath(ctx.roots[i])).ok() ?? ctx.roots[i].clone()
+            if st_path_overlaps(real_dir, rd) {
+                return .Ok(.Refused { why: "$real_dir is in or around a plugin root ($rd)" })
+            }
+        }
+        if st_is_folder_of_repos(real_dir) {
+            return .Ok(.Refused { why: "$real_dir holds several repositories" })
+        }
+        let source_key = "dir:$real_dir"
+        let link = source_symlink_name(source_key)
+        let (plugins, offered, peers, warnings) = match st_validate_repo_top_and_plugins(real_dir, link, ctx, .None) {
+            .Ok(res) => res
+            .Err(why) => return .Ok(.Refused { why })
+        }
+        return .Ok(.Staged {
+            staged: FullStagedSource {
+                source: source_key.clone(),
+                request: source_key.clone(),
+                label: real_dir.clone(),
+                link,
+                artifact: .Dir { path: real_dir },
+                copy: .None,
+                plugins,
+                offered,
+                peers,
+                warnings,
+                against_generation: ctx.against_generation,
+                against_revision: ctx.against_revision,
+            },
+        })
+    }
+
+    .Ok(.Refused { why: "$raw_request: unsupported source kind" })
+}

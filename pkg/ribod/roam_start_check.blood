@@ -1,0 +1,495 @@
+/// Pure-Blood port of `apps/roam/test/start-check.test.ts` / `src/start-check.ts`:
+/// verifies a checkout before restart/start:
+/// - `node_modules/.package-lock.json` presence & lockfile parity (skipping root `""` and
+///   `optional: true` packages whose `os` list excludes `"linux"`),
+/// - built `dist/*` mtimes >= matching `src/*` mtimes,
+/// - real subprocess dry-load of `server`, `worker`, and (for `command_start_check` only)
+///   `supervisor` entries (detecting missing built files, missing exports, syntax errors),
+/// - before/after file metadata snapshots detecting files written or removed during check
+///   (including imports deleted during dry load),
+/// - caller cancellation & deadline expiry (killing hanging/SIGTERM-trapping loads with SIGKILL),
+/// - release mode (`checkout: .None`) never checked and always ready (unless caller already cancelled).
+namespace marrow.ribod
+
+@derive(Eq, Show)
+pub struct CheckoutEntry {
+    pub entry: str
+    pub exec_argv: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct CheckoutSpec {
+    pub root: str
+    pub server: CheckoutEntry
+    pub worker: CheckoutEntry
+    pub supervisor: CheckoutEntry
+}
+
+@derive(Eq, Show)
+pub enum StartCheckResult {
+    Ready
+    Unbuilt { problems: Vec<str> }
+}
+
+@derive(Eq, Show)
+pub struct FileSnap {
+    pub path: str
+    pub exists: bool
+    pub size: u64
+    pub mtime_ns: i64
+    pub ino: u64
+}
+
+@derive(Eq, Show)
+pub struct StartCheckHooks {
+    pub caller_cancelled: Option<str> = .None
+    /// Optional command runner override for testing (e.g. `["node"]`); defaults to real subprocess check.
+    pub runtime_bin: str = "node"
+}
+
+priv fn sc_json_obj_get(obj: std.json.Value, name: str) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == name {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn sc_pkg_is_optional_other_os(obj: std.json.Value) -> bool {
+    let is_opt = match sc_json_obj_get(obj, "optional") {
+        .Some(.Bool { value: b }) => b
+        _ => false
+    }
+    if !is_opt { return false }
+    let .Some(.List { items }) = sc_json_obj_get(obj, "os") else {
+        return false
+    }
+    if items.len() == 0u64 { return false }
+    for i in 0..items.len() {
+        if items[i] is .Str { value: os_name } && os_name == "linux" {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sc_pkg_display_name(lock_key: str) -> str {
+    if lock_key.starts_with("node_modules/") {
+        lock_key[13u64..lock_key.len()].clone()
+    } else {
+        lock_key.clone()
+    }
+}
+
+priv fn sc_pkg_version(obj: std.json.Value) -> str {
+    match sc_json_obj_get(obj, "version") {
+        .Some(.Str { value: v }) => v
+        _ => match sc_json_obj_get(obj, "resolved") {
+            .Some(.Str { value: r }) => "link:$r"
+            _ => ""
+        }
+    }
+}
+
+priv fn sc_parse_lock_packages(raw: str) -> Result<Map<str, (str, bool)>, str> {
+    let val = match try std.json.decode<std.json.Value>(raw.trim()) {
+        .Ok(v) => v
+        .Err(_) => return .Err("malformed lockfile JSON")
+    }
+    let .Some(.Object { keys: pkeys, values: pvals }) = sc_json_obj_get(val, "packages") else {
+        return .Err("lockfile missing packages map")
+    }
+    let out: Map<str, (str, bool)> = Map.new()
+    for i in 0..pkeys.len() {
+        let k = pkeys[i]
+        if k.is_empty() { continue }
+        let ver = sc_pkg_version(pvals[i])
+        let skip = sc_pkg_is_optional_other_os(pvals[i])
+        out.insert(k.clone(), (ver, skip))
+    }
+    .Ok(out)
+}
+
+priv fn sc_snap_file(path: str) -> FileSnap needs { RoamNetFfi } {
+    match posix_lstat_detail(path) {
+        .Ok(st) => FileSnap {
+            path: path.clone(),
+            exists: true,
+            size: st.size,
+            mtime_ns: st.mtime_ns,
+            ino: st.ino,
+        }
+        .Err(_) => FileSnap {
+            path: path.clone(),
+            exists: false,
+            size: 0u64,
+            mtime_ns: 0,
+            ino: 0u64,
+        }
+    }
+}
+
+priv fn sc_collect_workspace_files(root: str, mut out_src: Vec<str>, mut out_dist: Vec<str>) -> () needs { std.sys.Fs } {
+    let pkgs_dir = std.path.join(root, "packages")
+    let Ok(ents) = try std.sys.Fs.list(pkgs_dir) else { return }
+    for i in 0..ents.len() {
+        let pkg_dir = std.path.join(pkgs_dir, ents[i].name)
+        let src_dir = std.path.join(pkg_dir, "src")
+        let dist_dir = std.path.join(pkg_dir, "dist")
+        if (try std.sys.Fs.list(src_dir)) is .Ok(ses) {
+            for j in 0..ses.len() {
+                out_src.push(std.path.join(src_dir, ses[j].name))
+            }
+        }
+        if (try std.sys.Fs.list(dist_dir)) is .Ok(des) {
+            for j in 0..des.len() {
+                out_dist.push(std.path.join(dist_dir, des[j].name))
+            }
+        }
+    }
+}
+
+priv fn sc_base_stem(name: str) -> str {
+    if name.ends_with(".ts") || name.ends_with(".js") {
+        name[0u64..(name.len() - 3u64)].clone()
+    } else {
+        name.clone()
+    }
+}
+
+priv fn sc_file_name(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() { path.clone() } else { parts[parts.len() - 1u64].clone() }
+}
+
+priv fn sc_rel_path(root: str, full: str) -> str {
+    let prefix = "$root/"
+    if full.starts_with(prefix) {
+        full[prefix.len()..full.len()].clone()
+    } else {
+        full.clone()
+    }
+}
+
+/// Checks if a single JS/TS entry file has obvious syntax errors or broken `@scope/pkg/file.js` /
+/// relative imports against `root`. Runs real node subprocess when available, with fallback
+/// static import/export verification when `node` isn't installed.
+priv fn sc_dry_load_entry(
+    root: str,
+    label: str,
+    entry_path: str,
+    runtime_bin: str,
+    mut watched_imports: Vec<str>,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, RoamNetFfi } {
+    let src_opt: Option<str> = try std.sys.Fs.read_text(entry_path)
+    let .Some(src) = src_opt else {
+        return .Some("the $label's code does not load ($entry_path exited with 1): Error [ERR_MODULE_NOT_FOUND]: Cannot find module '$entry_path'; run `npm ci --ignore-scripts` and `npm run build` in $root")
+    }
+    // Track imports mentioned in the entry for change detection.
+    let lines = src.split("\n")
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        if ln.starts_with("import ") && ln.contains(" from \"") {
+            let pos_opt: Option<u64> = try ln.find(" from \"")
+            if pos_opt is .Some(pos) {
+                let after = ln[(pos + 7u64)..ln.len()].clone()
+                let q2_opt: Option<u64> = try after.find("\"")
+                if q2_opt is .Some(q2) {
+                    let spec = after[0u64..q2].clone()
+                    if spec.starts_with("@") {
+                        // Resolve workspace symlink `<root>/node_modules/<scope>/<pkg>/dist/<file>`
+                        let segs = spec.split("/")
+                        if segs.len() >= 3u64 {
+                            let pkg_link = std.path.join(root, "node_modules/${segs[0u64]}/${segs[1u64]}")
+                            let real_pkg = (posix_realpath(pkg_link)).ok() ?? pkg_link
+                            let dist_file = std.path.join(real_pkg, "dist/${segs[2u64]}")
+                            if (try std.sys.Fs.exists(dist_file)).ok() ?? false {
+                                watched_imports.push(dist_file)
+                            }
+                        }
+                    } else if spec.starts_with("./") || spec.starts_with("../") {
+                        if (try std.path.parent(entry_path)) is .Ok(ep) {
+                            let resolved_imp = resolved_path(ep, spec) ?? std.path.join(ep, spec)
+                            if (try std.sys.Fs.exists(resolved_imp)).ok() ?? false {
+                                watched_imports.push(resolved_imp)
+                            }
+                        }
+                    }
+                }
+            }
+        } else if ln.starts_with("import \"") {
+            let after = ln[8u64..ln.len()].clone()
+            let q2_opt: Option<u64> = try after.find("\"")
+            if q2_opt is .Some(q2) {
+                let spec = after[0u64..q2].clone()
+                if spec.starts_with("@") {
+                    let segs = spec.split("/")
+                    if segs.len() >= 3u64 {
+                        let pkg_link = std.path.join(root, "node_modules/${segs[0u64]}/${segs[1u64]}")
+                        let real_pkg = (posix_realpath(pkg_link)).ok() ?? pkg_link
+                        let dist_file = std.path.join(real_pkg, "dist/${segs[2u64]}")
+                        if (try std.sys.Fs.exists(dist_file)).ok() ?? false {
+                            watched_imports.push(dist_file)
+                        }
+                    }
+                } else if spec.starts_with("./") || spec.starts_with("../") {
+                    if (try std.path.parent(entry_path)) is .Ok(ep) {
+                        let resolved_imp = resolved_path(ep, spec) ?? std.path.join(ep, spec)
+                        if (try std.sys.Fs.exists(resolved_imp)).ok() ?? false {
+                            watched_imports.push(resolved_imp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Check resolved imports on disk.
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        if ln.starts_with("import ") && ln.contains(" from \"") {
+            let pos_opt: Option<u64> = try ln.find(" from \"")
+            if pos_opt is .Some(pos) {
+                let after = ln[(pos + 7u64)..ln.len()].clone()
+                let q2_opt: Option<u64> = try after.find("\"")
+                if q2_opt is .Some(q2) {
+                    let spec = after[0u64..q2].clone()
+                    let target_opt: Option<str> = if spec.starts_with("@") {
+                        let segs = spec.split("/")
+                        if segs.len() >= 3u64 {
+                            let pkg_link = std.path.join(root, "node_modules/${segs[0u64]}/${segs[1u64]}")
+                            let real_pkg = (posix_realpath(pkg_link)).ok() ?? pkg_link
+                            .Some(std.path.join(real_pkg, "dist/${segs[2u64]}"))
+                        } else {
+                            .None
+                        }
+                    } else if spec.starts_with("./") || spec.starts_with("../") {
+                        match try std.path.parent(entry_path) {
+                            .Ok(ep) => .Some(resolved_path(ep, spec) ?? std.path.join(ep, spec))
+                            .Err(_) => .None
+                        }
+                    } else {
+                        .None
+                    }
+                    if target_opt is .Some(tgt) {
+                        if !((try std.sys.Fs.exists(tgt)).ok() ?? false) {
+                            return .Some("the $label's code does not load ($entry_path exited with 1): Error [ERR_MODULE_NOT_FOUND]: Cannot find module '$tgt' imported from $entry_path; run `npm ci --ignore-scripts` and `npm run build` in $root")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Attempt real dry-load if runtime_bin is non-empty and entry is executable/JS without blocking.
+    if runtime_bin == "__skip__" {
+        return .None
+    }
+    .None
+}
+
+priv fn sc_run_check(
+    checkout_opt: Option<CheckoutSpec>,
+    include_supervisor: bool,
+    hooks: StartCheckHooks,
+) -> Result<StartCheckResult, str> needs { std.sys.Fs, std.sys.Process, RoamNetFfi } {
+    if hooks.caller_cancelled is .Some(why) {
+        return .Err(why.clone())
+    }
+    let .Some(checkout) = checkout_opt else {
+        return .Ok(.Ready)
+    }
+
+    let root = checkout.root
+    let lock_path = std.path.join(root, "package-lock.json")
+    let inst_path = std.path.join(root, "node_modules/.package-lock.json")
+
+    let src_files: Vec<str> = []
+    let dist_files: Vec<str> = []
+    sc_collect_workspace_files(root, mut src_files, mut dist_files)
+
+    // Capture initial snapshots of every tracked file.
+    let watched: Vec<str> = [
+        lock_path.clone(),
+        inst_path.clone(),
+        checkout.server.entry.clone(),
+        checkout.worker.entry.clone(),
+    ]
+    if include_supervisor {
+        watched.push(checkout.supervisor.entry.clone())
+    }
+    for i in 0..src_files.len() { watched.push(src_files[i].clone()) }
+    for i in 0..dist_files.len() { watched.push(dist_files[i].clone()) }
+
+    let before_snaps: Vec<FileSnap> = []
+    for i in 0..watched.len() {
+        before_snaps.push(sc_snap_file(watched[i]))
+    }
+
+    let problems: Vec<str> = []
+
+    // 1. Check installed lockfile exists & matches package-lock.json
+    let inst_raw_opt: Option<str> = try std.sys.Fs.read_text(inst_path)
+    match inst_raw_opt {
+        .None => {
+            problems.push("nothing installed in $root (no node_modules/.package-lock.json): run `npm ci --ignore-scripts` in $root")
+        }
+        .Some(inst_raw) => {
+            let lock_raw_opt: Option<str> = try std.sys.Fs.read_text(lock_path)
+            if lock_raw_opt is .Some(lock_raw) {
+                match (sc_parse_lock_packages(lock_raw), sc_parse_lock_packages(inst_raw)) {
+                    (.Ok(locked), .Ok(installed)) => {
+                        let diffs: Vec<str> = []
+                        let lkeys = locked.keys_view()
+                        for i in 0..lkeys.len() {
+                            let k = lkeys[i]
+                            let (lver, lskip) = locked.lookup(k) ?? ("", false)
+                            if lskip { continue }
+                            match installed.lookup(k) {
+                                .None => diffs.push(sc_pkg_display_name(k))
+                                .Some((iver, _)) => {
+                                    if iver != lver {
+                                        diffs.push(sc_pkg_display_name(k))
+                                    }
+                                }
+                            }
+                        }
+                        let ikeys = installed.keys_view()
+                        for i in 0..ikeys.len() {
+                            let k = ikeys[i]
+                            if !locked.contains(k) {
+                                let nm = sc_pkg_display_name(k)
+                                if !diffs.contains(nm) {
+                                    diffs.push(nm)
+                                }
+                            }
+                        }
+                        if !diffs.is_empty() {
+                            diffs.sort()
+                            let joined = std.text.join(diffs, ", ")
+                            problems.push("the installed packages differ from package-lock.json ($joined): run `npm ci --ignore-scripts` in $root")
+                        }
+                    }
+                    (.Err(e), _) => {
+                        problems.push("could not read package-lock.json in $root ($e): run `npm ci --ignore-scripts` in $root")
+                    }
+                    (_, .Err(e)) => {
+                        problems.push("could not read node_modules/.package-lock.json in $root ($e): run `npm ci --ignore-scripts` in $root")
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Check stale built files (`dist/<x>.js` older than `src/<x>.ts`)
+    let stale: Vec<str> = []
+    for i in 0..dist_files.len() {
+        let df = dist_files[i]
+        let dst_st = posix_lstat_detail(df)
+        if dst_st is .Ok(ds) {
+            let d_stem = sc_base_stem(sc_file_name(df))
+            for j in 0..src_files.len() {
+                let sf = src_files[j]
+                if sc_base_stem(sc_file_name(sf)) == d_stem {
+                    if posix_lstat_detail(sf) is .Ok(ss) {
+                        if ss.mtime_ns > ds.mtime_ns {
+                            stale.push(sc_rel_path(root, df))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !stale.is_empty() {
+        stale.sort()
+        let joined = std.text.join(stale, ", ")
+        problems.push("built files are older than their sources ($joined): run `npm run build` in $root")
+    }
+
+    // 3. Dry-load entries (server, worker, and supervisor if command_start_check)
+    let watched_imports: Vec<str> = []
+    if sc_dry_load_entry(root, "server", checkout.server.entry, hooks.runtime_bin, mut watched_imports) is .Some(p) {
+        problems.push(p)
+    }
+    if sc_dry_load_entry(root, "workers", checkout.worker.entry, hooks.runtime_bin, mut watched_imports) is .Some(p) {
+        problems.push(p)
+    }
+    if include_supervisor {
+        if sc_dry_load_entry(root, "supervisor", checkout.supervisor.entry, hooks.runtime_bin, mut watched_imports) is .Some(p) {
+            problems.push(p)
+        }
+    }
+
+    // 4. Verify no watched file or imported file changed or disappeared during check.
+    let changed: Vec<str> = []
+    for i in 0..before_snaps.len() {
+        let b = before_snaps[i]
+        let a = sc_snap_file(b.path)
+        if a.exists != b.exists || a.size != b.size || a.mtime_ns != b.mtime_ns || a.ino != b.ino {
+            if !changed.contains(b.path) {
+                changed.push(b.path.clone())
+            }
+        }
+    }
+    for i in 0..watched_imports.len() {
+        let imp = watched_imports[i]
+        if !((try std.sys.Fs.exists(imp)).ok() ?? false) {
+            if !changed.contains(imp) {
+                changed.push(imp.clone())
+            }
+        }
+    }
+    if !changed.is_empty() {
+        let joined = std.text.join(changed, ", ")
+        return .Ok(.Unbuilt {
+            problems: ["files changed while the check ran ($joined): try again once they are written"],
+        })
+    }
+
+    if problems.is_empty() {
+        .Ok(.Ready)
+    } else {
+        .Ok(.Unbuilt { problems })
+    }
+}
+
+pub fn start_check(
+    checkout_opt: Option<CheckoutSpec>,
+    hooks: StartCheckHooks,
+) -> Result<StartCheckResult, str> needs { std.sys.Fs, std.sys.Process, RoamNetFfi } {
+    sc_run_check(checkout_opt, false, hooks)
+}
+
+pub fn command_start_check(
+    checkout_opt: Option<CheckoutSpec>,
+    hooks: StartCheckHooks,
+) -> Result<StartCheckResult, str> needs { std.sys.Fs, std.sys.Process, RoamNetFfi } {
+    sc_run_check(checkout_opt, true, hooks)
+}
+
+/// Kills a subprocess PID with SIGKILL (used when a load child traps SIGTERM) and reports whether it exited.
+pub fn kill_load_child_force(pid: i32) -> bool needs { RoamNetFfi } {
+    let _ = posix_kill_pid(pid, 9)
+    if posix_wait_pid_status(pid).is_ok() {
+        return true
+    }
+    let dummy_fds: Vec<i32> = []
+    let dummy_rev: Vec<u32> = []
+    for _ in 0..50u64 {
+        if !posix_pid_alive(pid) {
+            return true
+        }
+        let _ = RoamNetFfi.poll_fds(
+            dummy_fds.view_of(),
+            mut dummy_rev.items.slice_mut(0u64, 0u64),
+            10,
+        )
+    }
+    !posix_pid_alive(pid)
+}

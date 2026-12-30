@@ -1,0 +1,248 @@
+/// SQLite-backed identity mapping (`roam_identities`) and sign-in flow completion matching
+/// `apps/roam/plugins/sign-in/flow.ts` and `names.ts`.
+namespace marrow.ribo_auth
+
+priv fn flow_sql_err(e: marrow.cyto_sqlite.SqlError) -> AuthError {
+    .Storage { msg: "$e" }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MakePersonMode {
+    Person
+    None
+}
+
+@derive(Eq, Show)
+pub enum FlowCompleteResult {
+    SignedIn { person: str, issued: IssuedSignIn }
+    RefusedUnknown
+    RefusedRemoved
+}
+
+/// Initializes the `roam_identities` `STRICT` SQLite table and `by_person` index.
+pub fn init_identities_table(db: marrow.cyto_sqlite.Db) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { AuthError }
+{
+    match try db.exec(
+        "CREATE TABLE IF NOT EXISTS roam_identities (
+            provider TEXT NOT NULL,
+            subject TEXT NOT NULL,
+            person TEXT NOT NULL,
+            PRIMARY KEY (provider, subject)
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS roam_identities_by_person
+            ON roam_identities (person, provider, subject);"
+    ) {
+        .Ok(_) => {}
+        .Err(e) => fail flow_sql_err(e)
+    }
+}
+
+/// Maps `(provider, subject)` to `person` (`flow.ts` `identify`).
+pub fn identify_person(
+    db: marrow.cyto_sqlite.Db,
+    provider: str,
+    subject: str,
+    person: str
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { AuthError }
+{
+    let r = try {
+        db.begin_immediate()?
+        let st = db.prepare(
+            "INSERT INTO roam_identities (provider, subject, person)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT (provider, subject) DO UPDATE SET person = excluded.person;"
+        )?
+        defer st.finalize()
+        st.bind_text(1, provider)?
+        st.bind_text(2, subject)?
+        st.bind_text(3, person)?
+        let _ = st.step()?
+        db.commit()?
+    }
+    match r {
+        .Ok(_) => {}
+        .Err(e) => {
+            db.rollback()
+            fail flow_sql_err(e)
+        }
+    }
+}
+
+/// Looks up the `person` mapped to `(provider, subject)` (`flow.ts` `personOf`).
+pub fn lookup_identity_person(
+    db: marrow.cyto_sqlite.Db,
+    provider: str,
+    subject: str
+) -> Option<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { AuthError }
+{
+    let r: Result<Option<str>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare("SELECT person FROM roam_identities WHERE provider = ?1 AND subject = ?2;")?
+        defer st.finalize()
+        st.bind_text(1, provider)?
+        st.bind_text(2, subject)?
+        if st.step()? == .Row {
+            .Some(st.col_text(0)?)
+        } else {
+            .None
+        }
+    }
+    match r {
+        .Ok(opt) => opt
+        .Err(e) => fail flow_sql_err(e)
+    }
+}
+
+/// Lists all `(provider, subject)` identities belonging to `person` using `roam_identities_by_person`.
+pub fn list_identities_of_person(
+    db: marrow.cyto_sqlite.Db,
+    person: str
+) -> Vec<(str, str)>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { AuthError }
+{
+    let r = try {
+        let st = db.prepare(
+            "SELECT provider, subject FROM roam_identities
+             WHERE person = ?1
+             ORDER BY provider ASC, subject ASC;"
+        )?
+        defer st.finalize()
+        st.bind_text(1, person)?
+        let out: Vec<(str, str)> = []
+        while st.step()? == .Row {
+            out.push((st.col_text(0)?, st.col_text(1)?))
+        }
+        out
+    }
+    match r {
+        .Ok(rows) => rows
+        .Err(e) => fail flow_sql_err(e)
+    }
+}
+
+/// Completes a provider sign-in flow (`flow.ts` `complete`):
+/// - Looks up existing mapping; treats removed persons (`person_exists == false`) as unknown.
+/// - With `makes: .None`, refuses unknown identities with `.RefusedUnknown`.
+/// - With `makes: .Person`, records the new person mapping `(provider, subject) -> new_person_id`.
+/// - Issues a new `roam_sign_ins` session; if `person_still_exists` became false concurrently,
+///   revokes the newly issued sign-in immediately and returns `.RefusedRemoved`.
+pub fn complete_identity_sign_in(
+    db: marrow.cyto_sqlite.Db,
+    provider: str,
+    subject: str,
+    fallback_name: str,
+    makes: MakePersonMode,
+    new_person_id: str,
+    existing_person_alive: bool,
+    existing_person_name: str,
+    still_alive_after_issue: bool,
+    label: str,
+    kind: SignInKind,
+    now_ms: i64
+) -> FlowCompleteResult
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { AuthError }
+{
+    let mapped = lookup_identity_person(db, provider, subject)?
+    let (person_id, display_name) = match mapped {
+        .Some(pid) => {
+            if existing_person_alive {
+                (pid, existing_person_name.clone())
+            } else {
+                if makes == .None {
+                    return .RefusedUnknown
+                }
+                identify_person(db, provider, subject, new_person_id)?
+                (new_person_id.clone(), fallback_name.clone())
+            }
+        }
+        .None => {
+            if makes == .None {
+                return .RefusedUnknown
+            }
+            identify_person(db, provider, subject, new_person_id)?
+            (new_person_id.clone(), fallback_name.clone())
+        }
+    }
+    let issued = issue_sign_in(db, provider, subject, label, kind, person_id, display_name, now_ms)?
+    if !still_alive_after_issue {
+        let _ = revoke_sign_in(db, person_id, issued.sign_in)?
+        return .RefusedRemoved
+    }
+    .SignedIn { person: person_id, issued }
+}
+
+/// Stabilizes a sign-in's name against concurrent renames (`names.ts` `nameIssued`).
+/// Loops until the observed current name matches the last written name, returning the final name
+/// (or `None` if the person was removed).
+pub fn stabilize_issued_name(
+    db: marrow.cyto_sqlite.Db,
+    person: str,
+    written_name: str,
+    observed_names: [Option<str>]
+) -> Option<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { AuthError }
+{
+    let last = written_name.clone()
+    for i in 0..observed_names.len() {
+        match observed_names[i] {
+            .None => return .None
+            .Some(current) => {
+                if current == last {
+                    return .Some(current.clone())
+                }
+                let _ = rename_person_sign_ins(db, person, current)?
+                last = current.clone()
+            }
+        }
+    }
+    .Some(last)
+}
+
+/// Verifies that a newly issued admission sign-in still has at least one other living sign-in
+/// of `(provider, subject)`. If its last other sign-in ended concurrently between pre-check and
+/// issue, revokes `issued` immediately and returns `None` (`relayed.ts` `signInAs`).
+pub fn verify_admission_still_alive(
+    db: marrow.cyto_sqlite.Db,
+    provider: str,
+    subject: str,
+    person: str,
+    move issued: IssuedSignIn
+) -> Option<IssuedSignIn>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { AuthError }
+{
+    if !sign_in_lives_besides(db, provider, subject, .Some(issued.sign_in.clone()))? {
+        let _ = revoke_sign_in(db, person, issued.sign_in)?
+        return .None
+    }
+    .Some(issued)
+}
+
+/// Validates relayed admission re-sign-in rules (`apps/roam/plugins/sign-in/relayed.ts` `maySignIn` & `signInAs`):
+/// an admission may sign in again ONLY while another of its sign-ins lives both before AND after issuing.
+pub fn admission_sign_in_if_alive(
+    db: marrow.cyto_sqlite.Db,
+    provider: str,
+    subject: str,
+    person: str,
+    name: str,
+    label: str,
+    now_ms: i64
+) -> Option<IssuedSignIn>
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { AuthError }
+{
+    if !sign_in_lives_besides(db, provider, subject, .None)? {
+        return .None
+    }
+    let issued = issue_sign_in(db, provider, subject, label, .Browser, person, name, now_ms)?
+    verify_admission_still_alive(db, provider, subject, person, move issued)?
+}

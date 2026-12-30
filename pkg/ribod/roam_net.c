@@ -13,10 +13,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1088,4 +1091,181 @@ int32_t bp_roam_net_errno_kind(int32_t rc) {
     if (e == EACCES || e == EPERM) return 5;
     if (e == EMFILE || e == ENFILE) return 6;
     return 7;
+}
+
+int32_t bp_roam_net_lstat_detail(
+    const uint8_t *path,
+    uint64_t path_len,
+    uint32_t *out_kind,
+    uint32_t *out_mode,
+    uint32_t *out_uid,
+    uint64_t *out_dev,
+    uint64_t *out_ino,
+    uint64_t *out_size,
+    int64_t *out_mtime_ns
+) {
+    char cpath[4096];
+    int32_t rc = copy_c_path(path, path_len, cpath, sizeof(cpath));
+    if (rc < 0) return rc;
+    struct stat st;
+    if (lstat(cpath, &st) != 0) return -errno;
+    uint32_t kind = 6u;
+    if (S_ISREG(st.st_mode)) kind = 1u;
+    else if (S_ISDIR(st.st_mode)) kind = 2u;
+    else if (S_ISLNK(st.st_mode)) kind = 3u;
+    else if (S_ISSOCK(st.st_mode)) kind = 4u;
+    else if (S_ISFIFO(st.st_mode)) kind = 5u;
+    if (out_kind) *out_kind = kind;
+    if (out_mode) *out_mode = (uint32_t)(st.st_mode & 07777u);
+    if (out_uid) *out_uid = (uint32_t)st.st_uid;
+    if (out_dev) *out_dev = (uint64_t)st.st_dev;
+    if (out_ino) *out_ino = (uint64_t)st.st_ino;
+    if (out_size) *out_size = st.st_size >= 0 ? (uint64_t)st.st_size : 0u;
+    if (out_mtime_ns) {
+        *out_mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + (int64_t)st.st_mtim.tv_nsec;
+    }
+    return 0;
+}
+
+int32_t bp_roam_net_utimes_sec(const uint8_t *path, uint64_t path_len, int64_t sec) {
+    char cpath[4096];
+    int32_t rc = copy_c_path(path, path_len, cpath, sizeof(cpath));
+    if (rc < 0) return rc;
+    struct timespec ts[2];
+    ts[0].tv_sec = (time_t)sec;
+    ts[0].tv_nsec = 0;
+    ts[1].tv_sec = (time_t)sec;
+    ts[1].tv_nsec = 0;
+    if (utimensat(AT_FDCWD, cpath, ts, 0) != 0) return -errno;
+    return 0;
+}
+
+int32_t bp_roam_net_unix_listen_temp(
+    const uint8_t *path,
+    uint64_t path_len,
+    uint32_t mode,
+    int32_t *out_fd,
+    uint64_t *out_dev,
+    uint64_t *out_ino
+) {
+    if (out_fd) *out_fd = -1;
+    if (out_dev) *out_dev = 0u;
+    if (out_ino) *out_ino = 0u;
+    if (!out_fd) return -EINVAL;
+
+    struct sockaddr_un addr;
+    int32_t rc = fill_sockaddr_un(path, path_len, &addr);
+    if (rc < 0) return rc;
+
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return -errno;
+
+    socklen_t addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(addr.sun_path) + 1u);
+    if (bind(fd, (const struct sockaddr *)&addr, addr_len) != 0) {
+        int err = errno;
+        close(fd);
+        return -err;
+    }
+    if (chmod(addr.sun_path, (mode_t)(mode & 0777u)) != 0) {
+        int err = errno;
+        close(fd);
+        (void)unlink(addr.sun_path);
+        return -err;
+    }
+    if (listen(fd, 32) != 0) {
+        int err = errno;
+        close(fd);
+        (void)unlink(addr.sun_path);
+        return -err;
+    }
+    struct stat st;
+    if (lstat(addr.sun_path, &st) == 0) {
+        if (out_dev) *out_dev = (uint64_t)st.st_dev;
+        if (out_ino) *out_ino = (uint64_t)st.st_ino;
+    }
+    *out_fd = fd;
+    return 0;
+}
+
+int32_t bp_roam_net_unix_connect_probe(const uint8_t *path, uint64_t path_len) {
+    struct sockaddr_un addr;
+    int32_t rc = fill_sockaddr_un(path, path_len, &addr);
+    if (rc < 0) return rc;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return -errno;
+    socklen_t addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(addr.sun_path) + 1u);
+    int crc = connect(fd, (const struct sockaddr *)&addr, addr_len);
+    int cerr = errno;
+    close(fd);
+    if (crc == 0) return 0;
+    return -cerr;
+}
+
+int32_t bp_roam_net_flock_try(const uint8_t *path, uint64_t path_len, int32_t *out_fd) {
+    if (out_fd) *out_fd = -1;
+    if (!out_fd) return -EINVAL;
+    char cpath[4096];
+    int32_t rc = copy_c_path(path, path_len, cpath, sizeof(cpath));
+    if (rc < 0) return rc;
+    int fd = open(cpath, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) return -errno;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        int err = errno;
+        close(fd);
+        return -err;
+    }
+    *out_fd = fd;
+    return 0;
+}
+
+int32_t bp_roam_net_kill_pid(int32_t pid, int32_t sig) {
+    if (pid <= 1) return -EINVAL;
+    if (kill((pid_t)pid, sig) != 0) return -errno;
+    return 0;
+}
+
+int32_t bp_roam_net_pid_alive(int32_t pid) {
+    if (pid <= 1) return 0;
+    int status = 0;
+    (void)waitpid((pid_t)pid, &status, WNOHANG);
+    if (kill((pid_t)pid, 0) != 0) {
+        return (errno == EPERM) ? 1 : 0;
+    }
+    char proc_path[64];
+    snprintf(proc_path, sizeof(proc_path), "/proc/%d/status", (int)pid);
+    FILE *fp = fopen(proc_path, "r");
+    if (fp) {
+        char line[128];
+        int is_dead = 0;
+        while (fgets(line, sizeof(line), fp) != NULL) {
+            if (strncmp(line, "State:", 6) == 0) {
+                const char *p = line + 6;
+                while (*p == ' ' || *p == '\t') p++;
+                if (*p == 'Z' || *p == 'X' || *p == 'x') {
+                    is_dead = 1;
+                }
+                break;
+            }
+        }
+        fclose(fp);
+        if (is_dead) return 0;
+    }
+    return 1;
+}
+
+int32_t bp_roam_net_wait_pid_status(int32_t pid, int32_t *out_signal) {
+    if (out_signal) *out_signal = 0;
+    if (pid <= 1) return -EINVAL;
+    int status = 0;
+    pid_t w;
+    do {
+        w = waitpid((pid_t)pid, &status, 0);
+    } while (w < 0 && errno == EINTR);
+    if (w < 0) return -errno;
+    if (WIFSIGNALED(status)) {
+        if (out_signal) *out_signal = WTERMSIG(status);
+        return 128 + WTERMSIG(status);
+    }
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    return -1;
 }

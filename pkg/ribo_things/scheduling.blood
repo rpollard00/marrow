@@ -1335,3 +1335,913 @@ pub fn RequestLifecycleStore.commit_make_answer(
     rls_settle(mut s, prep.request_id, "resolved", "", prep.respondent, "thing=${prep.thing_id};kind=${prep.chosen_kind}", now_ms)?
     s.follow_outcome(prep.request_id)
 }
+
+// ===========================================================================
+// Wave 20A: Server & Worker Request Raises (`request-raise.ts`: #10924-#10933,
+// `request-session.ts`: #10941-#10952)
+// ===========================================================================
+
+pub struct ReqTypeSpec {
+    pub name: str
+    pub worker_raise: bool
+    pub raised_by_people_only: bool
+    pub notice: bool
+    pub max_lasts_ms: i64
+    pub answered_by_rank: i64
+}
+
+pub struct ReqDeliveryEvent {
+    pub kind: str
+    pub request_id: str
+    pub conversation: str
+    pub tool_call: str
+    pub task: str
+    pub status: str
+    pub result_text: str
+}
+
+pub struct ReqInboxRow {
+    pub request_id: str
+    pub workspace_id: str
+    pub req_type: str
+    pub description: str
+    pub why: str
+    pub status: str
+    pub can_answer: bool
+    pub eligible: u64
+    pub raised_at: i64
+    pub expires_at: i64
+    pub closed_at: i64
+}
+
+pub struct ReqSessionRow {
+    pub request_id: str
+    pub req_type: str
+    pub status: str
+    pub raised_at: i64
+    pub expires_at: i64
+    pub closed_at: i64
+}
+
+pub struct ReqSessionPage {
+    pub rows: Vec<ReqSessionRow>
+    pub next_cursor: Option<str>
+}
+
+pub struct RequestRaiseEngine {
+    pub db: marrow.cyto_sqlite.Db
+    pub types: Map<str, ReqTypeSpec>
+    pub next_req_seq: u64
+    pub deliveries: Vec<ReqDeliveryEvent>
+    pub inbox_revisions: Map<str, u64>
+    pub archived_workspaces: Set<str>
+    pub removed_workspaces: Set<str>
+}
+
+pub fn RequestRaiseEngine.open(move db: marrow.cyto_sqlite.Db) -> RequestRaiseEngine
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    errdefer db.close()
+    let r: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        db.exec("CREATE TABLE IF NOT EXISTS rr_persons (
+            person_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            is_owner INTEGER NOT NULL,
+            removed INTEGER NOT NULL
+        );")?
+        db.exec("CREATE TABLE IF NOT EXISTS rr_roles (
+            ws_id TEXT NOT NULL,
+            party TEXT NOT NULL,
+            rank INTEGER NOT NULL,
+            is_elevation INTEGER NOT NULL,
+            PRIMARY KEY (ws_id, party, is_elevation)
+        );")?
+        db.exec("CREATE TABLE IF NOT EXISTS rr_workspaces (
+            ws_id TEXT PRIMARY KEY,
+            parent_id TEXT NOT NULL,
+            is_private INTEGER NOT NULL
+        );")?
+        db.exec("CREATE TABLE IF NOT EXISTS rr_requests (
+            request_id TEXT PRIMARY KEY,
+            ws_id TEXT NOT NULL,
+            req_type TEXT NOT NULL,
+            by_key TEXT NOT NULL,
+            asking_session TEXT NOT NULL,
+            dedupe_key TEXT NOT NULL,
+            origin_conv TEXT NOT NULL,
+            origin_tool TEXT NOT NULL,
+            invocation TEXT NOT NULL,
+            notice INTEGER NOT NULL,
+            worker_owned INTEGER NOT NULL,
+            description TEXT NOT NULL,
+            why TEXT NOT NULL,
+            choices_csv TEXT NOT NULL,
+            status TEXT NOT NULL,
+            result_text TEXT NOT NULL,
+            raised_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL,
+            closed_at INTEGER NOT NULL,
+            close_why TEXT NOT NULL
+        );")?
+        db.exec("CREATE TABLE IF NOT EXISTS rr_addressees (
+            request_id TEXT NOT NULL,
+            person_id TEXT NOT NULL,
+            PRIMARY KEY (request_id, person_id)
+        );")?
+    }
+    match r { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    let eng = RequestRaiseEngine {
+        db: move db,
+        types: Map.new(),
+        next_req_seq: 1,
+        deliveries: [],
+        inbox_revisions: Map.new(),
+        archived_workspaces: Set.new(),
+        removed_workspaces: Set.new(),
+    }
+    eng.register_type(ReqTypeSpec {
+        name: "pi.things.question",
+        worker_raise: true,
+        raised_by_people_only: false,
+        notice: true,
+        max_lasts_ms: 86400000,
+        answered_by_rank: 2,
+    })
+    eng
+}
+
+pub fn RequestRaiseEngine.register_type(mut eng: RequestRaiseEngine, move spec: ReqTypeSpec) -> () {
+    let nm = spec.name.clone()
+    eng.types.insert(nm, move spec)
+}
+
+pub fn RequestRaiseEngine.unregister_type(mut eng: RequestRaiseEngine, name: str) -> () {
+    let _ = eng.types.remove(name)
+}
+
+pub fn RequestRaiseEngine.add_workspace(eng: RequestRaiseEngine, ws_id: str, parent_id: str, is_private: bool) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = eng.db.prepare("INSERT OR REPLACE INTO rr_workspaces (ws_id, parent_id, is_private) VALUES (?1, ?2, ?3);")?
+        defer st.finalize()
+        st.bind_text(1, ws_id)?
+        st.bind_text(2, parent_id)?
+        st.bind_i64(3, if is_private { 1 } else { 0 })?
+        let _ = st.step()?
+    }
+    match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+}
+
+pub fn RequestRaiseEngine.set_private(eng: RequestRaiseEngine, ws_id: str, is_private: bool) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = eng.db.prepare("UPDATE rr_workspaces SET is_private = ?1 WHERE ws_id = ?2;")?
+        defer st.finalize()
+        st.bind_i64(1, if is_private { 1 } else { 0 })?
+        st.bind_text(2, ws_id)?
+        let _ = st.step()?
+    }
+    match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+}
+
+pub fn RequestRaiseEngine.add_person(eng: RequestRaiseEngine, person_id: str, name: str, is_owner: bool) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = eng.db.prepare("INSERT OR REPLACE INTO rr_persons (person_id, name, is_owner, removed) VALUES (?1, ?2, ?3, 0);")?
+        defer st.finalize()
+        st.bind_text(1, person_id)?
+        st.bind_text(2, name)?
+        st.bind_i64(3, if is_owner { 1 } else { 0 })?
+        let _ = st.step()?
+    }
+    match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+}
+
+pub fn RequestRaiseEngine.remove_person(eng: RequestRaiseEngine, person_id: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = eng.db.prepare("UPDATE rr_persons SET removed = 1 WHERE person_id = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, person_id)?
+        let _ = st.step()?
+    }
+    match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+}
+
+pub fn RequestRaiseEngine.set_role(eng: RequestRaiseEngine, ws_id: str, party: str, rank: i64, is_elevation: bool) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = eng.db.prepare("INSERT OR REPLACE INTO rr_roles (ws_id, party, rank, is_elevation) VALUES (?1, ?2, ?3, ?4);")?
+        defer st.finalize()
+        st.bind_text(1, ws_id)?
+        st.bind_text(2, party)?
+        st.bind_i64(3, rank)?
+        st.bind_i64(4, if is_elevation { 1 } else { 0 })?
+        let _ = st.step()?
+    }
+    match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+}
+
+priv fn rr_ws_info(eng: RequestRaiseEngine, ws_id: str) -> Option<(str, bool)>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<Option<(str, bool)>, marrow.cyto_sqlite.SqlError> = try {
+        let st = eng.db.prepare("SELECT parent_id, is_private FROM rr_workspaces WHERE ws_id = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, ws_id)?
+        if st.step()? == .Row {
+            .Some((st.col_text(0)?, st.col_i64(1) != 0))
+        } else {
+            .None
+        }
+    }
+    match res { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
+}
+
+priv fn rr_person_exists(eng: RequestRaiseEngine, person_id: str) -> Option<bool>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<Option<bool>, marrow.cyto_sqlite.SqlError> = try {
+        let st = eng.db.prepare("SELECT is_owner FROM rr_persons WHERE person_id = ?1 AND removed = 0;")?
+        defer st.finalize()
+        st.bind_text(1, person_id)?
+        if st.step()? == .Row { .Some(st.col_i64(0) != 0) } else { .None }
+    }
+    match res { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
+}
+
+priv fn rr_direct_rank(eng: RequestRaiseEngine, ws_id: str, party: str, include_elev: bool) -> i64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let sql = if include_elev {
+        "SELECT COALESCE(MAX(rank), -1) FROM rr_roles WHERE ws_id = ?1 AND party = ?2;"
+    } else {
+        "SELECT COALESCE(MAX(rank), -1) FROM rr_roles WHERE ws_id = ?1 AND party = ?2 AND is_elevation = 0;"
+    }
+    let res: Result<i64, marrow.cyto_sqlite.SqlError> = try {
+        let st = eng.db.prepare(sql)?
+        defer st.finalize()
+        st.bind_text(1, ws_id)?
+        st.bind_text(2, party)?
+        if st.step()? == .Row { st.col_i64(0) } else { -1 }
+    }
+    match res { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
+}
+
+priv fn rr_ordinary_rank_on_path(eng: RequestRaiseEngine, ws_id: str, party: str) -> i64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let cur = ws_id.clone()
+    let blocked = false
+    let best: i64 = -1
+    let depth: u64 = 0
+    while !cur.is_empty() && depth < 32 {
+        let .Some((parent, is_priv)) = rr_ws_info(eng, cur)? else { break }
+        if !blocked {
+            let r = rr_direct_rank(eng, cur, party, true)?
+            if r > best { best = r }
+        } else {
+            let r = rr_direct_rank(eng, cur, party, true)?
+            if r >= 4 && r > best { best = r }
+        }
+        if is_priv { blocked = true }
+        cur = parent
+        depth += 1
+    }
+    best
+}
+
+priv fn rr_effective_rank(eng: RequestRaiseEngine, ws_id: str, person_id: str) -> i64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let .Some(is_owner) = rr_person_exists(eng, person_id)? else { return -1 }
+    if is_owner { return 4 }
+    rr_ordinary_rank_on_path(eng, ws_id, "person:$person_id")?
+}
+
+priv fn rr_bump_inbox(mut eng: RequestRaiseEngine, person_id: str) -> () {
+    let cur = match eng.inbox_revisions.lookup(person_id) { .Some(v) => v, .None => 0 }
+    eng.inbox_revisions.insert(person_id.clone(), cur + 1)
+}
+
+pub fn RequestRaiseEngine.inbox_revision(eng: RequestRaiseEngine, person_id: str) -> u64 {
+    match eng.inbox_revisions.lookup(person_id) { .Some(v) => v, .None => 0 }
+}
+
+priv fn rr_list_live_persons(eng: RequestRaiseEngine) -> Vec<(str, bool)>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let out: Vec<(str, bool)> = []
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = eng.db.prepare("SELECT person_id, is_owner FROM rr_persons WHERE removed = 0 ORDER BY person_id ASC;")?
+        defer st.finalize()
+        while st.step()? == .Row {
+            out.push((st.col_text(0)?, st.col_i64(1) != 0))
+        }
+    }
+    match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    out
+}
+
+priv fn rr_find_by_dedupe(
+    eng: RequestRaiseEngine,
+    ws_id: str,
+    req_type: str,
+    by_key: str,
+    dedupe_key: str
+) -> Option<(str, str)>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    if dedupe_key.is_empty() { return .None }
+    let res: Result<Option<(str, str)>, marrow.cyto_sqlite.SqlError> = try {
+        let st = eng.db.prepare(
+            "SELECT request_id, status FROM rr_requests
+             WHERE ws_id = ?1 AND req_type = ?2 AND by_key = ?3 AND dedupe_key = ?4 LIMIT 1;"
+        )?
+        defer st.finalize()
+        st.bind_text(1, ws_id)?
+        st.bind_text(2, req_type)?
+        st.bind_text(3, by_key)?
+        st.bind_text(4, dedupe_key)?
+        if st.step()? == .Row { .Some((st.col_text(0)?, st.col_text(1)?)) } else { .None }
+    }
+    match res { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
+}
+
+pub fn RequestRaiseEngine.raise_as_server(
+    mut eng: RequestRaiseEngine,
+    ws_id: str,
+    req_type: str,
+    by_key: str,
+    explicit_to: [str],
+    dedupe_key: str,
+    description: str,
+    why: str,
+    lasts_ms: i64,
+    now_ms: i64
+) -> (str, str)
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let .Some(spec) = eng.types.lookup(req_type) else {
+        fail .InvalidInput { msg: "requestTypeUnavailable" }
+    }
+    if by_key.starts_with("person:") {
+        let pid = by_key[7..by_key.len()].clone()
+        if rr_person_exists(eng, pid)?.is_none() {
+            fail .InvalidInput { msg: "args" }
+        }
+    }
+    if by_key.starts_with("agent:") {
+        let sid = by_key[6..by_key.len()].clone()
+        if eng.removed_workspaces.contains(sid) {
+            fail .InvalidInput { msg: "requestSessionUnavailable" }
+        }
+    }
+    if lasts_ms <= 0 || lasts_ms > spec.max_lasts_ms {
+        fail .InvalidInput { msg: "lasts out of bounds" }
+    }
+    if rr_find_by_dedupe(eng, ws_id, req_type, by_key, dedupe_key)? is .Some(pair) {
+        return pair
+    }
+    let recipients: Vec<str> = []
+    if !explicit_to.is_empty() {
+        for i in 0..explicit_to.len() {
+            let pid = explicit_to[i]
+            let .Some(is_owner) = rr_person_exists(eng, pid)? else {
+                fail .InvalidInput { msg: "One or more recipients may not answer this request." }
+            }
+            let ord_rank = rr_ordinary_rank_on_path(eng, ws_id, "person:$pid")?
+            if ord_rank < spec.answered_by_rank {
+                // Only allowed for sole owner fallback when explicit_to.len() == 1.
+                if !(is_owner && explicit_to.len() == 1) {
+                    fail .InvalidInput { msg: "One or more recipients may not answer this request." }
+                }
+            }
+            recipients.push(pid.clone())
+        }
+    } else {
+        let persons = rr_list_live_persons(eng)?
+        let owners: Vec<str> = []
+        for i in 0..persons.len() {
+            let pid = persons[i].0
+            let is_owner = persons[i].1
+            if is_owner { owners.push(pid.clone()) }
+            let ord_rank = rr_ordinary_rank_on_path(eng, ws_id, "person:$pid")?
+            if ord_rank >= spec.answered_by_rank {
+                recipients.push(pid.clone())
+            }
+        }
+        if recipients.is_empty() {
+            for i in 0..owners.len() {
+                recipients.push(owners[i].clone())
+            }
+        }
+    }
+    let seq = eng.next_req_seq
+    eng.next_req_seq += 1
+    let rid = "req-$seq"
+    let asking_sess = if by_key.starts_with("agent:") { by_key[6..by_key.len()].clone() } else { "" }
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = eng.db.prepare(
+            "INSERT INTO rr_requests (request_id, ws_id, req_type, by_key, asking_session, dedupe_key, origin_conv, origin_tool, invocation, notice, worker_owned, description, why, choices_csv, status, result_text, raised_at, expires_at, closed_at, close_why)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', '', '', ?7, 0, ?8, ?9, '', 'open', '', ?10, ?11, 0, '');"
+        )?
+        defer st.finalize()
+        st.bind_text(1, rid)?
+        st.bind_text(2, ws_id)?
+        st.bind_text(3, req_type)?
+        st.bind_text(4, by_key)?
+        st.bind_text(5, asking_sess)?
+        st.bind_text(6, dedupe_key)?
+        st.bind_i64(7, if spec.notice { 1 } else { 0 })?
+        st.bind_text(8, description)?
+        st.bind_text(9, why)?
+        st.bind_i64(10, now_ms)?
+        st.bind_i64(11, now_ms + lasts_ms)?
+        let _ = st.step()?
+        for i in 0..recipients.len() {
+            let st2 = eng.db.prepare("INSERT OR IGNORE INTO rr_addressees (request_id, person_id) VALUES (?1, ?2);")?
+            defer st2.finalize()
+            st2.bind_text(1, rid)?
+            st2.bind_text(2, recipients[i])?
+            let _ = st2.step()?
+        }
+    }
+    match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    for i in 0..recipients.len() {
+        rr_bump_inbox(mut eng, recipients[i])
+    }
+    (rid, "open")
+}
+
+pub fn RequestRaiseEngine.worker_raise(
+    mut eng: RequestRaiseEngine,
+    caller_session: str,
+    target_ws: str,
+    req_type: str,
+    explicit_to: [str],
+    origin_conv: str,
+    origin_tool: str,
+    invocation: str,
+    description: str,
+    why: str,
+    choices_csv: str,
+    lasts_ms: i64,
+    now_ms: i64
+) -> (str, str)
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    if eng.archived_workspaces.contains(caller_session) || eng.removed_workspaces.contains(caller_session) {
+        fail .Forbidden { reason: "session unavailable" }
+    }
+    let .Some(spec) = eng.types.lookup(req_type) else {
+        fail .InvalidInput { msg: "requestTypeUnavailable" }
+    }
+    if !spec.worker_raise {
+        fail .InvalidInput { msg: "requestTypeUnavailable" }
+    }
+    if spec.raised_by_people_only {
+        fail .Forbidden { reason: "notGiven" }
+    }
+    if target_ws != caller_session {
+        let ar = rr_ordinary_rank_on_path(eng, target_ws, "agent:$caller_session")?
+        if ar < 2 {
+            fail .Forbidden { reason: "agent needs Participant at target workspace" }
+        }
+    }
+    if !choices_csv.is_empty() && choices_csv.split(",").len() < 2 {
+        fail .InvalidInput { msg: "choices must contain at least 2 items" }
+    }
+    let by_key = "agent:$caller_session"
+    let dedupe_key = "worker-ask:$origin_conv:$invocation:$origin_tool"
+    if rr_find_by_dedupe(eng, target_ws, req_type, by_key, dedupe_key)? is .Some(pair) {
+        return pair
+    }
+    let (rid, status) = eng.raise_as_server(target_ws, req_type, by_key, explicit_to, dedupe_key, description, why, lasts_ms, now_ms)?
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = eng.db.prepare(
+            "UPDATE rr_requests SET origin_conv = ?1, origin_tool = ?2, invocation = ?3, worker_owned = 1, choices_csv = ?4 WHERE request_id = ?5;"
+        )?
+        defer st.finalize()
+        st.bind_text(1, origin_conv)?
+        st.bind_text(2, origin_tool)?
+        st.bind_text(3, invocation)?
+        st.bind_text(4, choices_csv)?
+        st.bind_text(5, rid)?
+        let _ = st.step()?
+    }
+    match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    eng.deliveries.push(ReqDeliveryEvent {
+        kind: "card",
+        request_id: rid.clone(),
+        conversation: origin_conv.clone(),
+        tool_call: origin_tool.clone(),
+        task: invocation.clone(),
+        status: "",
+        result_text: "",
+    })
+    (rid, status)
+}
+
+priv fn rr_settle_emit(
+    mut eng: RequestRaiseEngine,
+    request_id: str,
+    new_status: str,
+    result_text: str,
+    close_why: str,
+    now_ms: i64
+) -> str
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let info_res: Result<Option<(str, str, str, str, bool, bool)>, marrow.cyto_sqlite.SqlError> = try {
+        let st = eng.db.prepare(
+            "SELECT status, origin_conv, origin_tool, invocation, notice, worker_owned FROM rr_requests WHERE request_id = ?1;"
+        )?
+        defer st.finalize()
+        st.bind_text(1, request_id)?
+        if st.step()? == .Row {
+            .Some((st.col_text(0)?, st.col_text(1)?, st.col_text(2)?, st.col_text(3)?, st.col_i64(4) != 0, st.col_i64(5) != 0))
+        } else {
+            .None
+        }
+    }
+    let info = match info_res { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
+    let .Some((cur_status, conv, tool_call, invoc, notice, worker_owned)) = info else {
+        fail .Forbidden { reason: "things: the request is not given to this caller" }
+    }
+    if cur_status != "open" {
+        return cur_status
+    }
+    let u_res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = eng.db.prepare(
+            "UPDATE rr_requests SET status = ?1, result_text = ?2, closed_at = ?3, close_why = ?4 WHERE request_id = ?5;"
+        )?
+        defer st.finalize()
+        st.bind_text(1, new_status)?
+        st.bind_text(2, result_text)?
+        st.bind_i64(3, now_ms)?
+        st.bind_text(4, close_why)?
+        st.bind_text(5, request_id)?
+        let _ = st.step()?
+    }
+    match u_res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    if worker_owned && !conv.is_empty() && close_why != "asker-gone" {
+        if !notice {
+            eng.deliveries.push(ReqDeliveryEvent {
+                kind: "wake",
+                request_id: request_id.clone(),
+                conversation: conv,
+                tool_call: tool_call,
+                task: invoc,
+                status: new_status.clone(),
+                result_text: result_text.clone(),
+            })
+        } else {
+            eng.deliveries.push(ReqDeliveryEvent {
+                kind: "notice",
+                request_id: request_id.clone(),
+                conversation: conv,
+                tool_call: tool_call,
+                task: invoc,
+                status: new_status.clone(),
+                result_text: "",
+            })
+        }
+    }
+    new_status.clone()
+}
+
+pub fn RequestRaiseEngine.answer_request(
+    mut eng: RequestRaiseEngine,
+    request_id: str,
+    answer_text: str,
+    now_ms: i64
+) -> str
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let c_res: Result<str, marrow.cyto_sqlite.SqlError> = try {
+        let st = eng.db.prepare("SELECT choices_csv FROM rr_requests WHERE request_id = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, request_id)?
+        if st.step()? == .Row { st.col_text(0)? } else { "" }
+    }
+    let choices = match c_res { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
+    if !choices.is_empty() && !choices.split(",").contains(answer_text) {
+        fail .InvalidInput { msg: "answer not in choices" }
+    }
+    rr_settle_emit(mut eng, request_id, "resolved", answer_text, "", now_ms)?
+}
+
+pub fn RequestRaiseEngine.decline_request(mut eng: RequestRaiseEngine, request_id: str, now_ms: i64) -> str
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    rr_settle_emit(mut eng, request_id, "declined", "", "", now_ms)?
+}
+
+pub fn RequestRaiseEngine.worker_withdraw(
+    mut eng: RequestRaiseEngine,
+    caller_session: str,
+    request_id: str,
+    now_ms: i64
+) -> str
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let info_res: Result<Option<(str, bool)>, marrow.cyto_sqlite.SqlError> = try {
+        let st = eng.db.prepare("SELECT asking_session, worker_owned FROM rr_requests WHERE request_id = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, request_id)?
+        if st.step()? == .Row { .Some((st.col_text(0)?, st.col_i64(1) != 0)) } else { .None }
+    }
+    let info = match info_res { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
+    let .Some((asker, worker_owned)) = info else {
+        fail .Forbidden { reason: "things: the request is not given to this caller" }
+    }
+    if !worker_owned || asker != caller_session {
+        fail .Forbidden { reason: "things: the request is not given to this caller" }
+    }
+    rr_settle_emit(mut eng, request_id, "closed", "", "", now_ms)?
+}
+
+pub fn RequestRaiseEngine.expire_due(mut eng: RequestRaiseEngine, now_ms: i64) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let due: Vec<str> = []
+    let r: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = eng.db.prepare("SELECT request_id FROM rr_requests WHERE status = 'open' AND expires_at <= ?1;")?
+        defer st.finalize()
+        st.bind_i64(1, now_ms)?
+        while st.step()? == .Row { due.push(st.col_text(0)?) }
+    }
+    match r { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    for i in 0..due.len() {
+        let _ = rr_settle_emit(mut eng, due[i], "expired", "", "", now_ms)?
+    }
+    due.len()
+}
+
+pub fn RequestRaiseEngine.archive_session(mut eng: RequestRaiseEngine, session_id: str, now_ms: i64) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let _ = eng.archived_workspaces.insert(session_id.clone())
+    let open_reqs: Vec<str> = []
+    let r: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = eng.db.prepare("SELECT request_id FROM rr_requests WHERE asking_session = ?1 AND status = 'open';")?
+        defer st.finalize()
+        st.bind_text(1, session_id)?
+        while st.step()? == .Row { open_reqs.push(st.col_text(0)?) }
+    }
+    match r { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    for i in 0..open_reqs.len() {
+        let _ = rr_settle_emit(mut eng, open_reqs[i], "closed", "", "asker-gone", now_ms)?
+    }
+}
+
+pub fn RequestRaiseEngine.remove_session(mut eng: RequestRaiseEngine, session_id: str) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let _ = eng.removed_workspaces.insert(session_id.clone())
+    let reqs: Vec<str> = []
+    let people: Vec<str> = []
+    let r1: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = eng.db.prepare("SELECT request_id FROM rr_requests WHERE asking_session = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, session_id)?
+        while st.step()? == .Row { reqs.push(st.col_text(0)?) }
+    }
+    match r1 { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    for i in 0..reqs.len() {
+        let r2: Result<(), marrow.cyto_sqlite.SqlError> = try {
+            let st = eng.db.prepare("SELECT person_id FROM rr_addressees WHERE request_id = ?1;")?
+            defer st.finalize()
+            st.bind_text(1, reqs[i])?
+            while st.step()? == .Row { people.push(st.col_text(0)?) }
+            let d1 = eng.db.prepare("DELETE FROM rr_addressees WHERE request_id = ?1;")?
+            defer d1.finalize()
+            d1.bind_text(1, reqs[i])?
+            let _ = d1.step()?
+            let d2 = eng.db.prepare("DELETE FROM rr_requests WHERE request_id = ?1;")?
+            defer d2.finalize()
+            d2.bind_text(1, reqs[i])?
+            let _ = d2.step()?
+        }
+        match r2 { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    }
+    for i in 0..people.len() {
+        rr_bump_inbox(mut eng, people[i])
+    }
+    reqs.len()
+}
+
+pub fn RequestRaiseEngine.inbox_of(eng: RequestRaiseEngine, person_id: str, closed: bool) -> (Vec<ReqInboxRow>, u64)
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let rows: Vec<ReqInboxRow> = []
+    let raw: Vec<(str, str, str, str, str, str, i64, i64, i64, str)> = []
+    let r: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = eng.db.prepare(
+            "SELECT r.request_id, r.ws_id, r.req_type, r.description, r.why, r.status, r.raised_at, r.expires_at, r.closed_at, r.by_key
+             FROM rr_requests r
+             WHERE (EXISTS (SELECT 1 FROM rr_addressees a WHERE a.request_id = r.request_id AND a.person_id = ?1)
+                    OR r.by_key = ?2)
+               AND ((?3 = 0 AND r.status = 'open') OR (?3 = 1 AND r.status != 'open'))
+             ORDER BY r.raised_at DESC, r.request_id DESC;"
+        )?
+        defer st.finalize()
+        st.bind_text(1, person_id)?
+        st.bind_text(2, "person:$person_id")?
+        st.bind_i64(3, if closed { 1 } else { 0 })?
+        while st.step()? == .Row {
+            raw.push((st.col_text(0)?, st.col_text(1)?, st.col_text(2)?, st.col_text(3)?, st.col_text(4)?, st.col_text(5)?, st.col_i64(6), st.col_i64(7), st.col_i64(8), st.col_text(9)?))
+        }
+    }
+    match r { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    let answerable_count: u64 = 0
+    for i in 0..raw.len() {
+        let rid = raw[i].0.clone()
+        let ws = raw[i].1.clone()
+        let rtype = raw[i].2.clone()
+        let req_rank: i64 = match eng.types.lookup(rtype) { .Some(sp) => sp.answered_by_rank, .None => 2 }
+        let is_addr: Result<bool, marrow.cyto_sqlite.SqlError> = try {
+            let st = eng.db.prepare("SELECT 1 FROM rr_addressees WHERE request_id = ?1 AND person_id = ?2;")?
+            defer st.finalize()
+            st.bind_text(1, rid)?
+            st.bind_text(2, person_id)?
+            st.step()? == .Row
+        }
+        let addr_ok = match is_addr { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
+        let elig_res: Result<i64, marrow.cyto_sqlite.SqlError> = try {
+            let st = eng.db.prepare("SELECT COUNT(*) FROM rr_addressees WHERE request_id = ?1;")?
+            defer st.finalize()
+            st.bind_text(1, rid)?
+            if st.step()? == .Row { st.col_i64(0) } else { 0 }
+        }
+        let elig = match elig_res { .Ok(n) => n.to_u64(), .Err(e) => fail map_sql_err(e) }
+        let eff_rank = rr_effective_rank(eng, ws, person_id)?
+        let can_answer = addr_ok && eff_rank >= req_rank
+        if can_answer && raw[i].5 == "open" { answerable_count += 1 }
+        rows.push(ReqInboxRow {
+            request_id: rid,
+            workspace_id: ws,
+            req_type: rtype,
+            description: raw[i].3.clone(),
+            why: raw[i].4.clone(),
+            status: raw[i].5.clone(),
+            can_answer: can_answer,
+            eligible: elig,
+            raised_at: raw[i].6,
+            expires_at: raw[i].7,
+            closed_at: raw[i].8,
+        })
+    }
+    (move rows, answerable_count)
+}
+
+pub fn RequestRaiseEngine.session_read(
+    eng: RequestRaiseEngine,
+    principal_kind: str,
+    caller_session: str,
+    target_session: str,
+    request_id: str
+) -> ReqSessionRow
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    if principal_kind != "worker" || caller_session != target_session {
+        fail .Forbidden { reason: "only asking worker may read" }
+    }
+    let res: Result<Option<ReqSessionRow>, marrow.cyto_sqlite.SqlError> = try {
+        let st = eng.db.prepare(
+            "SELECT request_id, req_type, status, raised_at, expires_at, closed_at
+             FROM rr_requests WHERE request_id = ?1 AND asking_session = ?2;"
+        )?
+        defer st.finalize()
+        st.bind_text(1, request_id)?
+        st.bind_text(2, caller_session)?
+        if st.step()? == .Row {
+            .Some(ReqSessionRow {
+                request_id: st.col_text(0)?,
+                req_type: st.col_text(1)?,
+                status: st.col_text(2)?,
+                raised_at: st.col_i64(3),
+                expires_at: st.col_i64(4),
+                closed_at: st.col_i64(5),
+            })
+        } else {
+            .None
+        }
+    }
+    match res {
+        .Ok(opt) => match opt {
+            .Some(row) => row
+            .None => fail .Forbidden { reason: "things: the request is not given to this caller" }
+        }
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+pub fn RequestRaiseEngine.session_page(
+    eng: RequestRaiseEngine,
+    principal_kind: str,
+    caller_session: str,
+    target_session: str,
+    closed: bool,
+    limit: u64,
+    after_cursor: Option<str>
+) -> ReqSessionPage
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    if principal_kind != "worker" || caller_session != target_session {
+        fail .Forbidden { reason: "only asking worker may page" }
+    }
+    if limit == 0 || limit > 100 {
+        fail .InvalidInput { msg: "limit must be 1..=100" }
+    }
+    let offset: u64 = 0
+    if after_cursor is .Some(c) {
+        if !c.starts_with("cur:") {
+            fail .InvalidInput { msg: "invalid cursor" }
+        }
+        let rest = c[4..c.len()].clone()
+        let parsed: Option<u64> = try std.num.parse_u64(rest)
+        let .Some(off) = parsed else {
+            fail .InvalidInput { msg: "invalid cursor" }
+        }
+        offset = off
+    }
+    let all: Vec<ReqSessionRow> = []
+    let order_sql = if closed {
+        "SELECT request_id, req_type, status, raised_at, expires_at, closed_at
+         FROM rr_requests WHERE asking_session = ?1 AND status != 'open'
+         ORDER BY closed_at DESC, request_id DESC;"
+    } else {
+        "SELECT request_id, req_type, status, raised_at, expires_at, closed_at
+         FROM rr_requests WHERE asking_session = ?1 AND status = 'open'
+         ORDER BY raised_at DESC, request_id DESC;"
+    }
+    let r: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = eng.db.prepare(order_sql)?
+        defer st.finalize()
+        st.bind_text(1, caller_session)?
+        while st.step()? == .Row {
+            all.push(ReqSessionRow {
+                request_id: st.col_text(0)?,
+                req_type: st.col_text(1)?,
+                status: st.col_text(2)?,
+                raised_at: st.col_i64(3),
+                expires_at: st.col_i64(4),
+                closed_at: st.col_i64(5),
+            })
+        }
+    }
+    match r { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    let rows: Vec<ReqSessionRow> = []
+    let end = if offset + limit < all.len() { offset + limit } else { all.len() }
+    let idx = offset
+    while idx < end {
+        let x = all[idx]
+        rows.push(ReqSessionRow {
+            request_id: x.request_id.clone(),
+            req_type: x.req_type.clone(),
+            status: x.status.clone(),
+            raised_at: x.raised_at,
+            expires_at: x.expires_at,
+            closed_at: x.closed_at,
+        })
+        idx += 1
+    }
+    let next_cursor: Option<str> = if end < all.len() { .Some("cur:$end") } else { .None }
+    ReqSessionPage {
+        rows: move rows,
+        next_cursor: next_cursor,
+    }
+}
+
