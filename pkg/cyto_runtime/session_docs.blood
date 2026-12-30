@@ -879,6 +879,7 @@ pub struct SessionDocEngine {
     pub failed_error: Option<str>
     priv cache: Map<marrow.cyto_core.DocumentId, CachedVersionedDoc>
     priv held: Map<marrow.cyto_core.DocumentId, HeldDeferredEntry>
+    priv tx_pins: Map<marrow.cyto_core.DocumentId, u64>
     priv observers: Vec<RegisteredDocObserver>
     priv commit_observers: Vec<RegisteredCommitObserver>
     priv next_obs_id: u64
@@ -904,6 +905,7 @@ pub fn SessionDocEngine.new() -> SessionDocEngine {
         failed_error: .None
         cache: Map.new()
         held: Map.new()
+        tx_pins: Map.new()
         observers: []
         commit_observers: []
         next_obs_id: 1u64
@@ -926,8 +928,28 @@ pub fn SessionDocEngine.sizes(eng: SessionDocEngine) -> DocCacheSizes {
     }
 }
 
+/// Pins a document tracker held by an active transaction so concurrent retention sweeps
+/// never evict it (`#23654`).
+pub fn SessionDocEngine.pin_tx_doc(mut eng: SessionDocEngine, doc_id: marrow.cyto_core.DocumentId) -> () {
+    let cur = eng.tx_pins.lookup(doc_id) ?? 0u64
+    eng.tx_pins.insert(doc_id, cur + 1u64)
+}
+
+/// Releases one active transaction hold on a document tracker.
+pub fn SessionDocEngine.unpin_tx_doc(mut eng: SessionDocEngine, doc_id: marrow.cyto_core.DocumentId) -> () {
+    let cur = eng.tx_pins.lookup(doc_id) ?? 0u64
+    if cur <= 1u64 {
+        let _ = eng.tx_pins.remove(doc_id)
+    } else {
+        eng.tx_pins.insert(doc_id, cur - 1u64)
+    }
+}
+
 priv fn doc_engine_is_pinned(eng: SessionDocEngine, doc: CachedVersionedDoc) -> bool {
     if eng.held.contains(doc.doc_id) {
+        return true
+    }
+    if (eng.tx_pins.lookup(doc.doc_id) ?? 0u64) > 0u64 {
         return true
     }
     for i in 0..eng.observers.len() {
@@ -1943,6 +1965,46 @@ pub fn SessionDocEngine.flush_held_documents(
     let res_opt = match try sess.coord.commit_one(plan, now_ms) {
         .Ok(r) => r
         .Err(e) => {
+            // If Storage rejected after actually adopting the held changes (e.g.,
+            // CrashAfterCommitBeforeReply), publish the stored writes to observers
+            // and host listeners FIRST, then fail the Session (`#23589`).
+            let post_snap_opt = (try session_snapshot()).ok()
+            let adopted = match post_snap_opt {
+                .Some(ps) => {
+                    let all_match = true
+                    for i in 0..entries.len() {
+                        let h = entries[i].clone()
+                        match ps.documents.lookup(h.doc_id) {
+                            .Some(sd) => {
+                                if sd.value_json != h.current_value_json {
+                                    all_match = false
+                                }
+                            }
+                            .None => { all_match = false }
+                        }
+                    }
+                    all_match
+                }
+                .None => false
+            }
+            if adopted {
+                let pub_seq = match post_snap_opt {
+                    .Some(ps) => ps.seq.raw
+                    .None => sess.coord.last_seq.raw
+                }
+                eng.held = Map.new()
+                eng.next_deferred_deadline_ms = .None
+                eng.storage_commits.push(writes.clone())
+                eng.host_publications.push((pub_seq, writes.clone()))
+                notify_commit_observers(mut eng, pub_seq, writes.clone())
+                let all_ops: Vec<DocOp> = []
+                for i in 0..writes.len() {
+                    for j in 0..writes[i].ops.len() {
+                        all_ops.push(writes[i].ops[j].clone())
+                    }
+                }
+                eng.observer_publications.push((false, all_ops))
+            }
             eng.fail_engine(mut sess, "$e")
             return .Err(e)
         }
@@ -2911,6 +2973,79 @@ pub fn SessionDocEngine.commit_doc_mutations(
     needs { marrow.cyto_store.DurableStore }
     fails { RuntimeError }
 {
+    eng.commit_doc_mutations_with_ctx(
+        mut sess, mutations, extra_entries, persistence, now_ms,
+        WatchCommitContext.empty(), migrate_fn, checkpoint_when
+    )?
+}
+
+/// Applies one atomic document transaction against real SQLite (`DurableStore`), then
+/// dispatches own observers before host listeners (`#23582`). If an own observer returns
+/// `.Err(msg)`, remaining own observers and host listeners still receive the commit with
+/// `failed == false`, and only afterward does the Session fail with `msg` while returning
+/// `.Ok(outcome)` because Storage already committed (`#23584`).
+pub fn SessionDocEngine.commit_doc_mutations_with_listeners(
+    mut eng: SessionDocEngine,
+    mut sess: DurableSession,
+    mutations: Vec<DocTxMutation>,
+    extra_entries: Vec<(marrow.cyto_core.ConversationId, str, str)>,
+    persistence: PersistenceMode,
+    now_ms: i64,
+    migrate_fn: (DocDefinition, str, u32) -> Result<str, str>,
+    checkpoint_when: (DocDefinition, str, Vec<DocOp>, u64) -> Result<bool, str>,
+    own_observer_count: u64,
+    on_own_observer: (u64, u64, [DocWriteRecord]) -> Result<(), str>,
+    host_listener: (u64, [DocWriteRecord], bool) -> ()
+) -> Result<DocCommitOutcome, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let outcome_res = eng.commit_doc_mutations_with_ctx(
+        mut sess, mutations, extra_entries, persistence, now_ms,
+        WatchCommitContext.empty(), migrate_fn, checkpoint_when
+    )?
+    let outcome = outcome_res?
+    let first_err: Option<str> = .None
+    if outcome.stored_to_db {
+        let writes_view = outcome.writes.view_of()
+        for i in 0..own_observer_count {
+            match on_own_observer(i, outcome.commit_seq, writes_view) {
+                .Ok(()) => ()
+                .Err(msg) => {
+                    eng.reports.push("observer_error:$msg")
+                    if first_err is .None {
+                        first_err = .Some(msg)
+                    }
+                }
+            }
+        }
+        host_listener(outcome.commit_seq, writes_view, eng.failed_error.is_some())
+        if first_err is .Some(err) {
+            eng.fail_engine(mut sess, err)
+        }
+    }
+    .Ok(outcome)
+}
+
+/// Applies one atomic document transaction holding a real synchronization gate after
+/// acquiring/preparing the transaction and before committing to SQLite (`#23756`, `#23691`).
+pub fn SessionDocEngine.commit_doc_mutations_with_gate(
+    mut eng: SessionDocEngine,
+    mut sess: DurableSession,
+    mutations: Vec<DocTxMutation>,
+    extra_entries: Vec<(marrow.cyto_core.ConversationId, str, str)>,
+    persistence: PersistenceMode,
+    now_ms: i64,
+    gate_entered: std.sync.Sink<bool>,
+    gate_release: std.sync.Receiver<bool>,
+    migrate_fn: (DocDefinition, str, u32) -> Result<str, str>,
+    checkpoint_when: (DocDefinition, str, Vec<DocOp>, u64) -> Result<bool, str>
+) -> Result<DocCommitOutcome, str>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let _ = gate_entered.send(true)
+    let _ = (try gate_release.recv()).ok()
     eng.commit_doc_mutations_with_ctx(
         mut sess, mutations, extra_entries, persistence, now_ms,
         WatchCommitContext.empty(), migrate_fn, checkpoint_when
