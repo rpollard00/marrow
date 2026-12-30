@@ -1,0 +1,907 @@
+/// Radius client channel (`pi-server.client.v2`), local ticketed relay (`RadiusRelay`),
+/// server commands (`radius-pis`, `radius-open`, `radius-status`, `radius-login`, `radius-logout`, `radius-remote`),
+/// credential secret-slot store (`RadiusCredentialStore`), and gateway model refresh scheduler (`GatewayModels`).
+namespace marrow.ribo_radius
+
+priv const MAX_CLIENT_HEAD_BYTES: u64 = 16_384u64
+priv const MAX_CLIENT_WS_FRAME_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const PI_NOT_ENABLED_ERROR: str = "pi_shell_not_enabled"
+
+// ============================================================================
+// Client Channel (`channel.ts`)
+// ============================================================================
+
+priv fn cr_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+priv fn cr_find_crlf_crlf(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 { return .None }
+    let limit = buf.len() - 3u64
+    for i in 0..limit {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn cr_consume(mut buf: std.bytes.Bytes, n: u64) -> () {
+    if n == 0u64 { return }
+    if n >= buf.len() {
+        buf.clear()
+        return
+    }
+    let rem = std.bytes.Bytes.with_capacity(buf.len() - n)
+    rem.push_bytes(buf.view_of()[n..buf.len()])
+    buf = rem
+}
+
+priv fn cr_ws_mask() -> [u8; 4] needs { marrow.sys.PiSysFfi } fails { RadiusProblem } {
+    let raw = (try marrow.sys.random_bytes(4u64)).ok() ?? fail radius_problem("connectFailed", "CSPRNG failed")
+    [raw[0], raw[1], raw[2], raw[3]]
+}
+
+priv fn cr_channel_refusal(status: u16) -> RadiusProblem {
+    let details = "Radius answered $status"
+    if status == 401u16 {
+        radius_problem("sessionEnded", details)
+    } else if status == 404u16 {
+        radius_problem("machineRemoved", details)
+    } else if status == 503u16 {
+        radius_problem("machineOffline", details)
+    } else {
+        radius_problem("connectFailed", details)
+    }
+}
+
+priv fn cr_parse_http_status(status_line: str) -> u16 {
+    let parts = status_line.split(" ")
+    if parts.len() < 2u64 { return 502u16 }
+    let parsed: Option<u64> = try std.num.parse_u64(parts[1])
+    match parsed {
+        .Some(n) => if n <= 599u64 { n.to_u16() } else { 502u16 }
+        .None => 502u16
+    }
+}
+
+priv fn cr_parse_content_len(head_text: str) -> u64 {
+    let lines = head_text.split("\r\n")
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if (try line.find(":")) is .Ok(colon) {
+            if cr_ascii_lower(line[0..colon].trim()) == "content-length" {
+                let parsed: Option<u64> = try std.num.parse_u64(line[(colon + 1u64)..line.len()].trim())
+                if parsed is .Some(n) { return n }
+            }
+        }
+    }
+    0u64
+}
+
+pub linear struct RadiusClientChannel {
+    priv fd: std.os.Fd
+    priv rx: std.bytes.Bytes
+    pub server_id: str
+}
+
+/// Opens a `pi-server.client.v2` WebSocket channel to `/v1/servers/<server>/connect`,
+/// sends the JSON head `{"type":"pi-env","token":"<token>"}`, and returns the live binary channel.
+/// Never leaks the bearer or Radius response body into returned `RadiusProblem`; redacted warnings go to `log_lines`.
+pub fn open_client_channel(
+    access: Option<RadiusAccessValue>,
+    server: str,
+    token: str,
+    aborted: bool,
+    mut log_lines: Vec<str>
+) -> RadiusClientChannel
+    needs { http.HostLookup, std.sys.Net, marrow.sys.PiSysFfi }
+    fails { RadiusProblem }
+{
+    let acc = access ?? fail radius_problem("notSignedIn", "")
+    if aborted {
+        fail radius_problem("connectFailed", "aborted before opening channel")
+    }
+    let origin = marrow.ribo_core.Origin.parse(acc.gateway) ?? fail radius_problem("connectFailed", "invalid gateway URL")
+    let port: u16 = origin.port ?? (if origin.scheme == "https" || origin.scheme == "wss" { 443u16 } else { 80u16 })
+    let host_hdr = if (origin.scheme == "http" && port == 80u16) || (origin.scheme == "https" && port == 443u16) {
+        origin.host.clone()
+    } else {
+        "${origin.host}:$port"
+    }
+    let sa = if origin.host == "127.0.0.1" || origin.host == "localhost" {
+        std.sys.SocketAddr.localhost(port)
+    } else {
+        let ips = (try http.HostLookup.resolve(origin.host)).ok() ?? fail radius_problem("unreachable", "DNS lookup failed")
+        if ips.is_empty() { fail radius_problem("unreachable", "no host addresses") }
+        (try std.sys.SocketAddr.parse_ip(ips[0], port)).ok() ?? fail radius_problem("unreachable", "invalid IP address")
+    }
+    let fd = (try std.sys.Net.connect(sa, .Some(std.os.Timespec { sec: 10, nsec: 0 }))).ok() ?? fail radius_problem(
+        "unreachable",
+        "the connection failed"
+    )
+    let key_raw = (try marrow.sys.random_bytes(16u64)).ok() ?? {
+        std.sys.Net.close_quiet(move fd)
+        fail radius_problem("connectFailed", "CSPRNG failed")
+    }
+    let ws_key = std.enc.base64_str(key_raw.view_of(), std.enc.Base64.Standard)
+    let req = std.bytes.Bytes.with_capacity(512u64)
+    req.push_str("GET /v1/servers/${percent_encode(server)}/connect HTTP/1.1\r\n")
+    req.push_str("Host: $host_hdr\r\n")
+    req.push_str("Upgrade: websocket\r\n")
+    req.push_str("Connection: Upgrade\r\n")
+    req.push_str("Sec-WebSocket-Key: $ws_key\r\n")
+    req.push_str("Sec-WebSocket-Version: 13\r\n")
+    req.push_str("Sec-WebSocket-Protocol: $CLIENT_SUBPROTOCOL\r\n")
+    req.push_str("Authorization: Bearer ${acc.bearer}\r\n")
+    req.push_str("\r\n")
+    if (try std.sys.Net.send(fd, req.view_of())).is_err() {
+        std.sys.Net.close_quiet(move fd)
+        fail radius_problem("unreachable", "send failed")
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(2048u64)
+    let head_end: u64 = 0u64
+    let found = false
+    while !found {
+        if cr_find_crlf_crlf(rx.view_of()) is .Some(pos) {
+            head_end = pos
+            found = true
+            break
+        }
+        if rx.len() >= MAX_CLIENT_HEAD_BYTES {
+            std.sys.Net.close_quiet(move fd)
+            fail radius_problem("connectFailed", "upgrade response head too large")
+        }
+        let n = (try std.sys.Net.recv_upto(fd, mut rx, MAX_CLIENT_HEAD_BYTES - rx.len())).ok() ?? 0u64
+        if n == 0u64 {
+            std.sys.Net.close_quiet(move fd)
+            fail radius_problem("connectFailed", "the channel closed before it opened")
+        }
+    }
+    let head_text = (try std.text.from_utf8_slice(rx.view_of()[0..head_end])).ok() ?? ""
+    let lines = head_text.split("\r\n")
+    let status_line = if lines.is_empty() { "" } else { lines[0] }
+    if !status_line.starts_with("HTTP/1.1 101") {
+        let status = cr_parse_http_status(status_line)
+        let cl = cr_parse_content_len(head_text)
+        let want_total = head_end + 4u64 + (if cl > 500u64 { 500u64 } else { cl })
+        while rx.len() < want_total && rx.len() < MAX_CLIENT_HEAD_BYTES {
+            let n = (try std.sys.Net.recv_upto(fd, mut rx, want_total - rx.len())).ok() ?? 0u64
+            if n == 0u64 { break }
+        }
+        let body_start = head_end + 4u64
+        let body_slice = if body_start < rx.len() {
+            let end = if rx.len() - body_start > 500u64 { body_start + 500u64 } else { rx.len() }
+            (try std.text.from_utf8_slice(rx.view_of()[body_start..end])).ok() ?? ""
+        } else {
+            ""
+        }
+        log_lines.push("radius: Radius refused a channel ($status): ${redact_secret(body_slice, acc.bearer)}")
+        std.sys.Net.close_quiet(move fd)
+        fail cr_channel_refusal(status)
+    }
+
+    cr_consume(mut rx, head_end + 4u64)
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("type", "pi-env")
+        w.field_str("token", token)
+    }
+    let head_json = w.finish()
+    let mask = match try cr_ws_mask() {
+        .Ok(m) => m
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+    let frame = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str(head_json).view_of(), .Some(mask))
+    if (try std.sys.Net.send(fd, frame.view_of())).is_err() {
+        std.sys.Net.close_quiet(move fd)
+        fail radius_problem("connectFailed", "failed to send pi-env head")
+    }
+    RadiusClientChannel { fd, rx, server_id: server.clone() }
+}
+
+pub fn RadiusClientChannel.send_binary(mut ch: RadiusClientChannel, data: [u8]) -> ()
+    needs { std.sys.Net, marrow.sys.PiSysFfi }
+    fails { RadiusProblem }
+{
+    let mask = cr_ws_mask()?
+    let wire = http.ws_encode_frame(true, http.WS_OPCODE_BINARY, data, .Some(mask))
+    let _ = (try std.sys.Net.send(ch.fd, wire.view_of())).ok() ?? fail radius_problem("connectFailed", "send failed")
+}
+
+pub fn RadiusClientChannel.recv_binary(mut ch: RadiusClientChannel) -> Vec<u8>
+    needs { std.sys.Net, marrow.sys.PiSysFfi }
+    fails { RadiusProblem }
+{
+    loop {
+        match http.ws_decode_frame(ch.rx.view_of(), MAX_CLIENT_WS_FRAME_BYTES) {
+            .Incomplete => {
+                let got = (try std.sys.Net.recv_upto(ch.fd, mut ch.rx, 8192u64)).ok() ?? 0u64
+                if got == 0u64 {
+                    fail radius_problem("connectFailed", "channel closed")
+                }
+            }
+            .Frame { frame, consumed } => {
+                cr_consume(mut ch.rx, consumed)
+                if frame.opcode == http.WS_OPCODE_BINARY {
+                    return frame.payload
+                }
+                if frame.opcode == http.WS_OPCODE_TEXT {
+                    fail radius_problem("connectFailed", "Something other than pi-env answered on the machine's channel through Radius")
+                }
+                if frame.opcode == http.WS_OPCODE_PING {
+                    let mask = cr_ws_mask()?
+                    let pong = http.ws_encode_frame(true, http.WS_OPCODE_PONG, frame.payload.view_of(), .Some(mask))
+                    let _ = (try std.sys.Net.send(ch.fd, pong.view_of())).ok()
+                }
+                if frame.opcode == http.WS_OPCODE_CLOSE {
+                    fail radius_problem("connectFailed", "channel closed by peer")
+                }
+            }
+            _ => fail radius_problem("connectFailed", "malformed WS frame")
+        }
+    }
+}
+
+pub fn RadiusClientChannel.close(move ch: RadiusClientChannel) -> ()
+    needs { std.sys.Net, marrow.sys.PiSysFfi }
+{
+    let RadiusClientChannel { fd, rx: _, server_id: _ } = move ch
+    if (try cr_ws_mask()) is .Ok(mask) {
+        let payload: [u8; 2] = [0x03u8, 0xe8u8]
+        let wire = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, payload, .Some(mask))
+        let _ = (try std.sys.Net.send(fd, wire.view_of())).ok()
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+// ============================================================================
+// Server Relay Ticket Registry (`relay.ts`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct RelayTicketEntry {
+    pub ticket: str
+    pub holder_key: str
+    pub machine_id: str
+}
+
+@derive(Eq, Show)
+pub struct RadiusTarget {
+    pub endpoint: str
+    pub ticket: str
+}
+
+priv fn is_hex_token_1_64(token: str) -> bool {
+    if token.is_empty() || token.len() > 64u64 { return false }
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn hex_lower_of(bytes: [u8]) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
+    for b in bytes {
+        out.push_byte(hex.byte((b >> 4).to_u64()))
+        out.push_byte(hex.byte((b & 0x0fu8).to_u64()))
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Ticketed relay coordinating holder authorization and safe key-only error responses.
+pub struct RadiusRelay {
+    pub endpoint: str
+    pub tickets: Vec<RelayTicketEntry>
+    pub active_holders: Vec<str>
+    pub closed_count: u64
+}
+
+pub fn RadiusRelay.new(endpoint: str) -> RadiusRelay {
+    RadiusRelay {
+        endpoint: endpoint.clone(),
+        tickets: [],
+        active_holders: [],
+        closed_count: 0u64,
+    }
+}
+
+/// Issues (or reuses) a CSPRNG 64-hex ticket for `holder_key` on `machine_id`. Never contains any bearer.
+pub fn RadiusRelay.issue(mut relay: RadiusRelay, holder_key: str, machine_id: str) -> RadiusTarget
+    needs { marrow.sys.PiSysFfi }
+    fails { RadiusProblem }
+{
+    for e in relay.tickets {
+        if e.holder_key == holder_key {
+            return RadiusTarget { endpoint: relay.endpoint.clone(), ticket: e.ticket.clone() }
+        }
+    }
+    let rnd = (try marrow.sys.random_bytes(32u64)).ok() ?? fail radius_problem("connectFailed", "CSPRNG failed")
+    let ticket = hex_lower_of(rnd.view_of())
+    relay.tickets.push(RelayTicketEntry {
+        ticket: ticket.clone(),
+        holder_key: holder_key.clone(),
+        machine_id: machine_id.clone(),
+    })
+    RadiusTarget { endpoint: relay.endpoint.clone(), ticket }
+}
+
+/// Validates `<ticket> <token>\n`. Returns holder key on success, else `"error staleTarget\n"`.
+pub fn RadiusRelay.authorize_line(mut relay: RadiusRelay, line: str) -> Result<str, str> {
+    let clean = line.trim()
+    let parts = clean.split(" ")
+    if parts.len() != 2u64 { return .Err("error staleTarget\n") }
+    let ticket = parts[0]
+    let token = parts[1]
+    if !is_hex_token_1_64(token) { return .Err("error staleTarget\n") }
+    for e in relay.tickets {
+        if e.ticket == ticket {
+            relay.active_holders.push(e.holder_key.clone())
+            return .Ok(e.holder_key.clone())
+        }
+    }
+    .Err("error staleTarget\n")
+}
+
+/// Formats a channel refusal crossing the relay: ONLY the message key, never details or bearer.
+pub fn relay_format_refusal(problem: RadiusProblem) -> str {
+    "error ${problem.key}\n"
+}
+
+/// Revokes a holder's ticket and closes its active connections.
+pub fn RadiusRelay.revoke(mut relay: RadiusRelay, holder_key: str) -> () {
+    let keep_t: Vec<RelayTicketEntry> = []
+    for e in relay.tickets {
+        if e.holder_key != holder_key { keep_t.push(e.clone()) }
+    }
+    relay.tickets = keep_t
+    let keep_a: Vec<str> = []
+    for h in relay.active_holders {
+        if h == holder_key {
+            relay.closed_count += 1u64
+        } else {
+            keep_a.push(h.clone())
+        }
+    }
+    relay.active_holders = keep_a
+}
+
+pub fn RadiusRelay.is_holder_active(relay: RadiusRelay, holder_key: str) -> bool {
+    for h in relay.active_holders {
+        if h == holder_key { return true }
+    }
+    false
+}
+
+/// Serves one line-framed relay handshake over a loopback TCP fd using `RadiusRelay`.
+pub fn relay_serve_one_line(
+    listener: std.os.Fd,
+    mut relay: RadiusRelay,
+    refusal: Option<RadiusProblem>
+) -> str
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let client = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move client)
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    while buf.len() < 200u64 {
+        let got = std.sys.Net.recv_upto(client, mut buf, 200u64 - buf.len())?
+        if got == 0u64 { break }
+        if (try std.text.from_utf8_slice(buf.view_of())) is .Ok(t) {
+            if (try t.find("\n")).is_ok() { break }
+        }
+    }
+    let line = (try buf.to_str()).ok() ?? ""
+    let resp = match relay.authorize_line(line) {
+        .Err(err_line) => err_line
+        .Ok(_) => match refusal {
+            .Some(prob) => relay_format_refusal(prob)
+            .None => "ok\n"
+        }
+    }
+    std.sys.Net.send(client, std.bytes.of_str(resp).view_of())?
+    resp
+}
+
+// ============================================================================
+// Radius Commands (`commands.ts`, `radius-api.ts`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct OrgRef {
+    pub id: str
+    pub name: str
+}
+
+@derive(Eq, Show)
+pub struct ListedPi {
+    pub server: str
+    pub name: Option<str>
+    pub status: str
+    pub host_bridge: bool
+    pub shared: bool
+    pub organization: Option<OrgRef>
+}
+
+@derive(Eq, Show)
+pub enum RadiusPisResult {
+    SignedOut
+    NotEnabled
+    Pis { gateway: str, organization: OrgRef, pis: Vec<ListedPi> }
+}
+
+@derive(Eq, Show)
+pub enum RadiusOpenResult {
+    SignedOut
+    NotEnabled
+    NotFound
+    Grant { url: str }
+}
+
+@derive(Eq, Show)
+pub struct RadiusStatusResult {
+    pub status: str
+    pub settings: str
+    pub server: Option<str>
+    pub name: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct RadiusOpenArgs {
+    pub server: str
+    pub path: str
+    pub organization: Option<str>
+}
+
+pub fn validate_open_args(args: Option<RadiusOpenArgs>) -> RadiusOpenArgs fails { RadiusProblem } {
+    let a = args ?? fail radius_problem("invalid", "radius-open: missing arguments")
+    if !is_radius_server_id(a.server) {
+        fail radius_problem("invalid", "radius-open: invalid server id")
+    }
+    if a.path.is_empty() || a.path.len() > 4096u64 || !a.path.starts_with("/") || a.path.starts_with("//") {
+        fail radius_problem("invalid", "radius-open: path must start with single /")
+    }
+    if a.organization is .Some(org) {
+        if org.is_empty() || org.len() > 256u64 {
+            fail radius_problem("invalid", "radius-open: invalid organization")
+        }
+    }
+    a.clone()
+}
+
+priv fn cr_error_field_of(body: str) -> Option<str> {
+    let bytes = std.bytes.of_str(body)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let kind = (try c.kind()).ok() ?? return .None
+    if kind != .Object { return .None }
+    let ef = (try c.field("error")).ok() ?? return .None
+    (try ef.as_str()).ok()
+}
+
+priv fn cr_validate_status_str(s: str) -> bool {
+    s == "online" || s == "offline" || s == "unknown"
+}
+
+/// Calls `GET /v1/pi/servers?kind=pi` for `radius-pis`, filtering strictly per upstream contract.
+pub fn run_radius_pis(
+    signed_in: bool,
+    access: Option<RadiusAccessValue>,
+    org_name: str,
+    mut log_lines: Vec<str>
+) -> RadiusPisResult
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { RadiusProblem }
+{
+    if !signed_in { return .SignedOut }
+    let acc = access ?? return .SignedOut
+    let base = r_strip_trailing_slash(acc.gateway)
+    let (status, body) = radius_http_request("$base/v1/pi/servers?kind=pi", "GET", acc.bearer, .None)?
+    if status == 404u16 {
+        if cr_error_field_of(body) == .Some(PI_NOT_ENABLED_ERROR.clone()) {
+            return .NotEnabled
+        }
+        fail radius_problem("radiusFailed", "Radius answered 404")
+    }
+    if status == 401u16 {
+        log_lines.push("radius: Radius refused a request (401): ${redact_secret(body, acc.bearer)}")
+        fail radius_problem("sessionEnded", "Radius answered 401")
+    }
+    if status < 200u16 || status >= 300u16 {
+        log_lines.push("radius: Radius refused a request ($status): ${redact_secret(body, acc.bearer)}")
+        fail radius_problem("radiusFailed", "Radius answered $status")
+    }
+    let bytes = std.bytes.of_str(body)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let kind = (try c.kind()).ok() ?? fail radius_problem("radiusFailed", "unexpected answer: not JSON")
+    if kind != .Object { fail radius_problem("radiusFailed", "unexpected answer: expected object") }
+    let servers = (try c.field("servers")).ok() ?? fail radius_problem("radiusFailed", "unexpected answer: missing servers")
+    let sk = (try servers.kind()).ok() ?? fail radius_problem("radiusFailed", "unexpected answer: bad servers")
+    if sk != .Array { fail radius_problem("radiusFailed", "unexpected answer: servers not array") }
+
+    let pis: Vec<ListedPi> = []
+    let iter = servers
+    loop {
+        match try iter.next_elem() {
+            .Ok(.Some(e)) => {
+                let ek = (try e.kind()).ok() ?? fail radius_problem("radiusFailed", "unexpected answer: bad server item")
+                if ek != .Object { fail radius_problem("radiusFailed", "unexpected answer: server item not object") }
+                let sid = r_json_req_str_prob(e, "serverId")?
+                let skind = r_json_req_str_prob(e, "kind")?
+                let st = r_json_req_str_prob(e, "status")?
+                if !cr_validate_status_str(st) {
+                    fail radius_problem("radiusFailed", "unexpected answer: invalid server status")
+                }
+                let org_obj = (try e.field("organization")).ok() ?? fail radius_problem("radiusFailed", "unexpected answer: missing organization")
+                let org_id = r_json_req_str_prob(org_obj, "id")?
+                let o_name = r_json_req_str_prob(org_obj, "name")?
+                let shared = match (try e.field("shared")).ok() {
+                    .Some(sf) => (try sf.as_bool()).ok() ?? false
+                    .None => false
+                }
+                let bridge = r_json_opt_str(e, "bridge")
+                let name = r_json_opt_str(e, "name")
+                if skind == "pi" && (shared || org_id == acc.organization) && is_radius_server_id(sid) {
+                    pis.push(ListedPi {
+                        server: sid,
+                        name,
+                        status: st,
+                        host_bridge: bridge == .Some("pi-host"),
+                        shared,
+                        organization: if shared { .Some(OrgRef { id: org_id, name: o_name }) } else { .None },
+                    })
+                }
+            }
+            _ => break
+        }
+    }
+    .Pis {
+        gateway: acc.gateway.clone(),
+        organization: OrgRef { id: acc.organization.clone(), name: org_name.clone() },
+        pis,
+    }
+}
+
+/// Validates args BEFORE issuing HTTP, then calls `POST /v1/pi/servers/<org>/<server>/open?path=<path>`.
+pub fn run_radius_open(
+    signed_in: bool,
+    access: Option<RadiusAccessValue>,
+    args: Option<RadiusOpenArgs>,
+    mut log_lines: Vec<str>
+) -> RadiusOpenResult
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { RadiusProblem }
+{
+    let checked = validate_open_args(args)?
+    if !signed_in { return .SignedOut }
+    let acc = access ?? return .SignedOut
+    let target_org = checked.organization ?? acc.organization.clone()
+    let base = r_strip_trailing_slash(acc.gateway)
+    let path = "/v1/pi/servers/${percent_encode(target_org)}/${percent_encode(checked.server)}/open?path=${percent_encode(checked.path)}"
+    let (status, body) = radius_http_request("$base$path", "POST", acc.bearer, .None)?
+    if status == 404u16 {
+        if cr_error_field_of(body) == .Some(PI_NOT_ENABLED_ERROR.clone()) {
+            return .NotEnabled
+        }
+        return .NotFound
+    }
+    if status == 401u16 {
+        log_lines.push("radius: Radius refused a request (401): ${redact_secret(body, acc.bearer)}")
+        fail radius_problem("sessionEnded", "Radius answered 401")
+    }
+    if status < 200u16 || status >= 300u16 {
+        log_lines.push("radius: Radius refused a request ($status): ${redact_secret(body, acc.bearer)}")
+        fail radius_problem("radiusFailed", "Radius answered $status")
+    }
+    let bytes = std.bytes.of_str(body)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let kind = (try c.kind()).ok() ?? fail radius_problem("radiusFailed", "unexpected answer: not JSON")
+    if kind != .Object { fail radius_problem("radiusFailed", "unexpected answer: expected object") }
+    let url = r_json_req_str_prob(c, "url")?
+    if marrow.ribo_core.Origin.parse(url).is_none() {
+        fail radius_problem("radiusFailed", "unexpected answer: no URL")
+    }
+    .Grant { url }
+}
+
+pub fn run_radius_status(
+    account_status: str,
+    pi_workspace_id: str,
+    account_thing_id: str,
+    server: Option<str>,
+    name: Option<str>
+) -> RadiusStatusResult {
+    RadiusStatusResult {
+        status: account_status.clone(),
+        settings: "/at/w/$pi_workspace_id/t/$account_thing_id/settings",
+        server: server.clone(),
+        name: name.clone(),
+    }
+}
+
+// ============================================================================
+// RadiusCredentialStore (`credential.ts`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct SecretRecord {
+    pub thing: str
+    pub token: str
+    pub value: str
+}
+
+/// Manages the Pi's single selected Radius credential secret and lazy once-initialized provider cache.
+pub struct RadiusCredentialStore {
+    pub selected_thing: Option<str>
+    pub selected_token: Option<str>
+    pub selected_sign_in: Option<str>
+    pub secrets: Vec<SecretRecord>
+    pub provider_initialized: bool
+    pub providers_made: u64
+}
+
+pub fn RadiusCredentialStore.new() -> RadiusCredentialStore {
+    RadiusCredentialStore {
+        selected_thing: .None,
+        selected_token: .None,
+        selected_sign_in: .None,
+        secrets: [],
+        provider_initialized: false,
+        providers_made: 0u64,
+    }
+}
+
+pub fn RadiusCredentialStore.sign_in(
+    mut st: RadiusCredentialStore,
+    thing: str,
+    token: str,
+    sign_in_id: str,
+    secret_value: str
+) -> () {
+    st.secrets.push(SecretRecord {
+        thing: thing.clone(),
+        token: token.clone(),
+        value: secret_value.clone(),
+    })
+    st.selected_thing = .Some(thing.clone())
+    st.selected_token = .Some(token.clone())
+    st.selected_sign_in = .Some(sign_in_id.clone())
+}
+
+/// Simulates an interrupted replacement writing a new secret record before the row selects it.
+pub fn RadiusCredentialStore.stage_unselected_secret(
+    mut st: RadiusCredentialStore,
+    thing: str,
+    token: str,
+    secret_value: str
+) -> () {
+    st.secrets.push(SecretRecord { thing: thing.clone(), token: token.clone(), value: secret_value.clone() })
+}
+
+/// Called at startup/open: keeps ONLY the selected secret for the Radius thing, dropping orphans.
+pub fn RadiusCredentialStore.open_keep_only(mut st: RadiusCredentialStore) -> () {
+    let sel_thing = match st.selected_thing { .Some(t) => t, .None => return }
+    let sel_tok = match st.selected_token { .Some(t) => t, .None => return }
+    let kept: Vec<SecretRecord> = []
+    for rec in st.secrets {
+        if rec.thing != sel_thing || rec.token == sel_tok {
+            kept.push(rec.clone())
+        }
+    }
+    st.secrets = kept
+}
+
+pub fn RadiusCredentialStore.sign_out(mut st: RadiusCredentialStore) -> () {
+    let sel_thing = st.selected_thing.clone()
+    st.selected_thing = .None
+    st.selected_token = .None
+    st.selected_sign_in = .None
+    if sel_thing is .Some(th) {
+        let kept: Vec<SecretRecord> = []
+        for rec in st.secrets {
+            if rec.thing != th { kept.push(rec.clone()) }
+        }
+        st.secrets = kept
+    }
+}
+
+pub fn RadiusCredentialStore.secret_count_for(st: RadiusCredentialStore, thing: str) -> u64 {
+    let n: u64 = 0u64
+    for rec in st.secrets {
+        if rec.thing == thing { n += 1u64 }
+    }
+    n
+}
+
+/// Reads the bearer using the single lazily-constructed Radius provider instance.
+pub fn RadiusCredentialStore.read_bearer(mut st: RadiusCredentialStore) -> Option<str> {
+    let tok = st.selected_token ?? return .None
+    if !st.provider_initialized {
+        st.provider_initialized = true
+        st.providers_made += 1u64
+    }
+    for rec in st.secrets {
+        if rec.token == tok { return .Some(rec.value.clone()) }
+    }
+    .None
+}
+
+// ============================================================================
+// GatewayModels Refresh Scheduler (`gateway-models.ts`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct SavedModelCatalog {
+    pub models: Vec<str>
+    pub checked_at_ms: u64
+}
+
+@derive(Eq, Show)
+pub enum ModelsRefreshedAt {
+    None
+    Never
+    Refreshed { at_ms: u64 }
+}
+
+@derive(Eq, Show)
+pub enum CheckOutcome {
+    Done
+    Failed { reason: str }
+    SignedOut
+    Superseded
+}
+
+/// Returns when a saved catalog is due a gateway refresh: `0` (immediately) when absent or never checked,
+/// else `checked_at_ms + MODELS_REFRESH_MS` (4 hours).
+pub fn saved_due_at(catalog: Option<SavedModelCatalog>) -> u64 {
+    match catalog {
+        .None => 0u64
+        .Some(c) => if c.checked_at_ms == 0u64 { 0u64 } else { c.checked_at_ms + MODELS_REFRESH_MS }
+    }
+}
+
+pub struct GatewayModelsState {
+    pub followed_sign_in: Option<str>
+    pub usable: bool
+    pub models: Vec<str>
+    pub refreshed_at: ModelsRefreshedAt
+    pub next_due_ms: u64
+    pub config_requests: u64
+    pub reports: Vec<str>
+}
+
+pub fn GatewayModelsState.new() -> GatewayModelsState {
+    GatewayModelsState {
+        followed_sign_in: .None,
+        usable: false,
+        models: [],
+        refreshed_at: .None,
+        next_due_ms: std.u64.MAX,
+        config_requests: 0u64,
+        reports: [],
+    }
+}
+
+pub fn GatewayModelsState.follow(
+    mut gm: GatewayModelsState,
+    sign_in_id: Option<str>,
+    saved: Option<SavedModelCatalog>
+) -> () {
+    gm.followed_sign_in = match sign_in_id { .Some(v) => .Some(v.clone()), .None => .None }
+    match gm.followed_sign_in {
+        .None => {
+            gm.models = []
+            gm.refreshed_at = .None
+            gm.next_due_ms = std.u64.MAX
+        }
+        .Some(_) => {
+            match saved {
+                .Some(cat) => {
+                    gm.models = cat.models.clone()
+                    gm.refreshed_at = if cat.checked_at_ms == 0u64 {
+                        .Never
+                    } else {
+                        .Refreshed { at_ms: cat.checked_at_ms }
+                    }
+                    gm.next_due_ms = saved_due_at(.Some(SavedModelCatalog { models: [], checked_at_ms: cat.checked_at_ms }))
+                }
+                .None => {
+                    gm.models = []
+                    gm.refreshed_at = .Never
+                    gm.next_due_ms = 0u64
+                }
+            }
+        }
+    }
+}
+
+pub fn GatewayModelsState.set_usable(mut gm: GatewayModelsState, usable: bool) -> () {
+    gm.usable = usable
+    if !usable {
+        gm.refreshed_at = .None
+    }
+}
+
+pub fn GatewayModelsState.is_check_due(gm: GatewayModelsState, now_ms: u64) -> bool {
+    if gm.followed_sign_in.is_none() || !gm.usable { return false }
+    now_ms >= gm.next_due_ms
+}
+
+/// Applies the result of a `/v1/config` fetch (keeping previous list on failure, reporting redacted error).
+pub fn GatewayModelsState.apply_check_result(
+    mut gm: GatewayModelsState,
+    now_ms: u64,
+    bearer: str,
+    result: Result<Vec<str>, str>
+) -> CheckOutcome {
+    if gm.followed_sign_in.is_none() { return .SignedOut }
+    gm.config_requests += 1u64
+    match result {
+        .Ok(new_models) => {
+            gm.models = new_models.clone()
+            gm.refreshed_at = .Refreshed { at_ms: now_ms }
+            gm.next_due_ms = now_ms + MODELS_REFRESH_MS
+            .Done
+        }
+        .Err(err) => {
+            let safe = redact_secret(err, bearer)
+            gm.reports.push("radius: Radius's models were not refreshed: $safe")
+            gm.next_due_ms = now_ms + MODELS_RETRY_MS
+            .Failed { reason: safe }
+        }
+    }
+}
+
+/// Fetches `GET <gateway>/v1/config` with `marrow.sys.user_endpoint_stream_config(url)` and applies it.
+pub fn GatewayModelsState.check_gateway_live(
+    mut gm: GatewayModelsState,
+    gateway: str,
+    bearer: str,
+    now_ms: u64
+) -> CheckOutcome
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    if gm.followed_sign_in.is_none() { return .SignedOut }
+    let base = r_strip_trailing_slash(gateway)
+    let res = try radius_http_request("$base/v1/config", "GET", bearer, .None)
+    match res {
+        .Err(prob) => gm.apply_check_result(now_ms, bearer, .Err(prob.format()))
+        .Ok((status, body)) => {
+            if status < 200u16 || status >= 300u16 {
+                return gm.apply_check_result(now_ms, bearer, .Err("Radius answered $status"))
+            }
+            let bytes = std.bytes.of_str(body)
+            let c = std.json.Cursor.new(bytes.view_of())
+            let models_arr = match (try c.field("models")).ok() {
+                .Some(f) => f
+                .None => return gm.apply_check_result(now_ms, bearer, .Err("missing models"))
+            }
+            let parsed: Vec<str> = []
+            let iter = models_arr
+            loop {
+                match try iter.next_elem() {
+                    .Ok(.Some(e)) => {
+                        if r_json_opt_str(e, "id") is .Some(id) {
+                            parsed.push(id)
+                        } else if (try e.as_str()).ok() is .Some(id) {
+                            parsed.push(id)
+                        }
+                    }
+                    _ => break
+                }
+            }
+            gm.apply_check_result(now_ms, bearer, .Ok(parsed))
+        }
+    }
+}

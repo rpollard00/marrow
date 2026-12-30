@@ -1,0 +1,1594 @@
+/// Wave 16B upstream Radius parity suite (#4705–#4824, 120 cases).
+/// Exercises real `marrow.ribo_radius` production modules against live loopback HTTP,
+/// live loopback WebSocket (`pi-server.client.v2`), live ticketed relay sockets,
+/// real POSIX stand-in `pi-env` subprocesses in isolated `TempDir`, and real state machines.
+namespace marrow.ribo_radius
+
+// ============================================================================
+// Shared Loopback HTTP / WS / Stand-in Helpers
+// ============================================================================
+
+priv fn t_find_crlf_crlf(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 { return .None }
+    let limit = buf.len() - 3u64
+    for i in 0..limit {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn t_serve_http_once(listener: std.os.Fd, status: u16, reason: str, body: str) -> str
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let client = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move client)
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    while buf.len() < 16_384u64 {
+        let got = std.sys.Net.recv_upto(client, mut buf, 4096u64)?
+        if got == 0u64 { break }
+        if t_find_crlf_crlf(buf.view_of()).is_some() { break }
+    }
+    let req = (try buf.to_str()).ok() ?? ""
+    let bbytes = std.bytes.of_str(body)
+    let blen = bbytes.len()
+    let resp = "HTTP/1.1 $status $reason\r\nContent-Type: application/json\r\nContent-Length: $blen\r\nConnection: close\r\n\r\n$body"
+    std.sys.Net.send(client, std.bytes.of_str(resp).view_of())?
+    req
+}
+
+priv fn t_serve_ws_client_once(
+    listener: std.os.Fd,
+    upgrade_status: u16,
+    upgrade_body: str,
+    echo_binary: bool
+) -> (str, str)
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let client = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move client)
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let head_end: u64 = 0u64
+    let have_head = false
+    while !have_head && rx.len() < 16_384u64 {
+        let got = std.sys.Net.recv_upto(client, mut rx, 4096u64)?
+        if got == 0u64 { break }
+        if t_find_crlf_crlf(rx.view_of()) is .Some(pos) {
+            head_end = pos
+            have_head = true
+        }
+    }
+    let req_head = (try std.text.from_utf8_slice(rx.view_of()[0..head_end])).ok() ?? ""
+    if upgrade_status != 101u16 {
+        let blen = std.bytes.of_str(upgrade_body).len()
+        let resp = "HTTP/1.1 $upgrade_status Refused\r\nContent-Length: $blen\r\nConnection: close\r\n\r\n$upgrade_body"
+        std.sys.Net.send(client, std.bytes.of_str(resp).view_of())?
+        return (req_head, "")
+    }
+    let rem = std.bytes.Bytes.new()
+    if head_end + 4u64 < rx.len() {
+        rem.push_bytes(rx.view_of()[(head_end + 4u64)..rx.len()])
+    }
+    rx = rem
+    let ws_key = ""
+    for line in req_head.split("\r\n") {
+        if (try line.find(":")) is .Ok(colon) {
+            if r_ascii_lower(line[0..colon].trim()) == "sec-websocket-key" {
+                ws_key = line[(colon + 1u64)..line.len()].trim()
+            }
+        }
+    }
+    let accept = http.websocket_accept_key(ws_key)
+    let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\nSec-WebSocket-Protocol: $CLIENT_SUBPROTOCOL\r\n\r\n"
+    std.sys.Net.send(client, std.bytes.of_str(resp).view_of())?
+
+    // Read JSON head frame {"type":"pi-env","token":"..."}
+    let head_json = ""
+    loop {
+        match http.ws_decode_frame(rx.view_of(), 1_048_576u64) {
+            .Incomplete => {
+                let got = std.sys.Net.recv_upto(client, mut rx, 4096u64)?
+                if got == 0u64 { break }
+            }
+            .Frame { frame, consumed } => {
+                cr_consume(mut rx, consumed)
+                head_json = (try std.text.from_utf8(frame.payload)).ok() ?? ""
+                break
+            }
+            _ => break
+        }
+    }
+    if echo_binary {
+        loop {
+            match http.ws_decode_frame(rx.view_of(), 1_048_576u64) {
+                .Incomplete => {
+                    let got = std.sys.Net.recv_upto(client, mut rx, 4096u64)?
+                    if got == 0u64 { break }
+                }
+                .Frame { frame, consumed } => {
+                    cr_consume(mut rx, consumed)
+                    if frame.opcode == http.WS_OPCODE_CLOSE { break }
+                    if frame.opcode == http.WS_OPCODE_BINARY {
+                        let reply = http.ws_encode_frame(true, http.WS_OPCODE_BINARY, frame.payload.view_of(), .None)
+                        std.sys.Net.send(client, reply.view_of())?
+                    }
+                }
+                _ => break
+            }
+        }
+    }
+    (req_head, head_json)
+}
+
+priv fn t_chmod_exec(path: str) -> () needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/chmod")
+    cmd.args = ["755", path.clone()]
+    let _ = (try std.sys.Process.run(cmd)).ok()
+}
+
+priv fn t_write_str_file(path: str, text: str) -> ()
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let b = std.bytes.of_str(text)
+    let v: Vec<u8> = []
+    for i in 0..b.len() { v.push(b.byte(i)) }
+    std.sys.Fs.write(path, v)?
+}
+
+priv fn t_write_standin_script(dir: str, script_body: str) -> str
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let path = std.path.join(dir, "pi-env-standin.sh")
+    t_write_str_file(path, script_body)?
+    t_chmod_exec(path)
+    path
+}
+
+priv fn t_make_machine_row(n: u64, status: str, in_pi: MachineInPi) -> RadiusMachineRow {
+    let s = if n < 10u64 { "00000000-0000-0000-0000-00000000000$n" } else { "00000000-0000-0000-0000-0000000000$n" }
+    RadiusMachineRow {
+        server: s,
+        name: "machine $n",
+        status: status.clone(),
+        last_seen_at: "2026-12-29T10:00:00Z",
+        in_pi,
+    }
+}
+
+priv fn t_status_on(managed_by: Option<str>, org: str, prin: str, gw: str, svc_kind: str, svc_state: str, relay_opt: Option<str>, ver: str) -> AgentStatus {
+    AgentStatus {
+        enrolled: true,
+        server_id: .Some("00000000-0000-4000-8000-000000000001"),
+        organization_id: .Some(org.clone()),
+        principal_id: .Some(prin.clone()),
+        gateway: .Some(gw.clone()),
+        name: .Some("studio"),
+        service: .Some(AgentServiceInfo { kind: svc_kind.clone(), state: svc_state.clone() }),
+        relay: match relay_opt { .Some(r) => .Some(AgentRelayInfo { relay: r.clone() }), .None => .None },
+        managed_by: managed_by.clone(),
+        version: .Some(ver.clone()),
+    }
+}
+
+priv fn t_status_off() -> AgentStatus {
+    AgentStatus {
+        enrolled: false,
+        server_id: .None,
+        organization_id: .None,
+        principal_id: .None,
+        gateway: .None,
+        name: .None,
+        service: .None,
+        relay: .None,
+        managed_by: .None,
+        version: .None,
+    }
+}
+
+priv fn t_access(gw: str) -> RadiusAccessValue {
+    RadiusAccessValue {
+        gateway: gw.clone(),
+        principal: "p-1",
+        organization: "org-1",
+        bearer: "sentinel-bearer-xyz",
+    }
+}
+
+// ============================================================================
+// 1. gateway.test.ts (#4808–#4809)
+// ============================================================================
+
+test "parity(radius): [gateway.test.ts] #4808 gateway defaults to radius.pi.dev, allows https or loopback http, rejects others" {
+    assert radius_gateway(.None)? == DEFAULT_GATEWAY
+    assert radius_gateway(.Some(""))? == DEFAULT_GATEWAY
+    assert radius_gateway(.Some("https://radius.example.com/some/path"))? == "https://radius.example.com"
+    assert radius_gateway(.Some("http://127.0.0.1:8080"))? == "http://127.0.0.1:8080"
+    assert radius_gateway(.Some("http://localhost:9000/api"))? == "http://localhost:9000"
+    assert (try radius_gateway(.Some("http://radius.example.com"))).is_err()
+    assert (try radius_gateway(.Some("file:///etc/passwd"))).is_err()
+    assert (try radius_gateway(.Some("not a url"))).is_err()
+}
+
+test "parity(radius): [gateway.test.ts] #4809 shell is radius.earendil.com for default gateway, exact origin override, else none" {
+    assert radius_shell_of(DEFAULT_GATEWAY, .None)? == .Some("https://radius.earendil.com")
+    assert radius_shell_of("http://127.0.0.1:8080", .None)? == .None
+    assert radius_shell_of("http://127.0.0.1:8080", .Some("http://127.0.0.1:9090"))? == .Some("http://127.0.0.1:9090")
+    assert (try radius_shell_of("http://127.0.0.1:8080", .Some("http://127.0.0.1:9090/path"))).is_err()
+    assert radius_shell_page_of("https://radius.earendil.com", "org/1", "00000000-0000-4000-8000-000000000001")
+        == "https://radius.earendil.com/pi/org%2F1/00000000-0000-4000-8000-000000000001"
+}
+
+// ============================================================================
+// 2. forward-origin.test.ts (#4799–#4800)
+// ============================================================================
+
+test "parity(radius): [forward-origin.test.ts] #4799 WebSocket admitted from forward origin or sibling fwd-- only" {
+    let label = "0123456789abcdef0123456789abcdef"
+    let own = "https://fwd--$label--web1.rdtun.com"
+    let sibling = "https://fwd--$label--api2.rdtun.com"
+    let stranger = "https://pub--fedcba9876543210fedcba9876543210--x1.rdtun.com"
+    let public_self = "https://pub--$label--web1.rdtun.com"
+    assert owner_admitted(.Ws, "GET", [own.clone()], own)
+    assert owner_admitted(.Ws, "GET", [sibling], own)
+    assert owner_admitted(.Ws, "GET", [], own)
+    assert !owner_admitted(.Ws, "GET", [stranger], own)
+    assert !owner_admitted(.Ws, "GET", [public_self], own)
+    assert !owner_admitted(.Ws, "GET", ["https://example.com"], own)
+    assert !owner_admitted(.Ws, "GET", ["null"], own)
+}
+
+test "parity(radius): [forward-origin.test.ts] #4800 HTTP POST admitted from elsewhere and sibling, refused from other Radius pages; GET/HEAD always allowed" {
+    let label = "0123456789abcdef0123456789abcdef"
+    let own = "https://fwd--$label--web1.rdtun.com"
+    let sibling = "https://fwd--$label--api2.rdtun.com"
+    let stranger = "https://pub--fedcba9876543210fedcba9876543210--x1.rdtun.com"
+    assert owner_admitted(.Http, "POST", ["https://example.com"], own)
+    assert owner_admitted(.Http, "POST", [sibling], own)
+    assert !owner_admitted(.Http, "POST", [stranger.clone()], own)
+    assert !owner_admitted(.Http, "POST", ["https://rdtun.com"], own)
+    assert owner_admitted(.Http, "GET", [stranger.clone()], own)
+    assert owner_admitted(.Http, "HEAD", [stranger], own)
+}
+
+// ============================================================================
+// 3. identity.test.ts (#4810–#4814)
+// ============================================================================
+
+test "parity(radius): [identity.test.ts] #4810 #4811 #4812 fetch_identity parses context, falls back names safely, and maps errors without body leak" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.sys.OpenSslTls,
+        http.DnsLookup
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let gw = "http://127.0.0.1:$port"
+
+        // #4810: full fields + extra fields ignored + Bearer sent
+        let body1 = "{\"actor\":{\"principal_id\":\"p-1\",\"email\":\"ann@example.com\",\"name\":\"Ann\",\"extra\":1},\"organization\":{\"id\":\"org-1\",\"name\":\"Acme\"},\"more\":true}"
+        let (id1, req1) = scope {
+            let srv = fork { t_serve_http_once(listener, 200u16, "OK", body1)? }
+            let res = try fetch_identity(gw, "b-1")
+            let rq = std.tasks.Task.join(move srv)?
+            (res, rq)
+        }
+        assert id1 == .Ok(RadiusIdentity {
+            principal: "p-1",
+            organization: "org-1",
+            organization_name: "Acme",
+            user: .Some("ann@example.com"),
+        })
+        assert req1.contains("Authorization: Bearer b-1")
+
+        // #4811: fallback org name to id, user to None (never principal_id)
+        let body2 = "{\"actor\":{\"principal_id\":\"usr_1\"},\"organization\":{\"id\":\"org-1\"}}"
+        let id2 = scope {
+            let srv = fork { t_serve_http_once(listener, 200u16, "OK", body2)? }
+            let res = try fetch_identity(gw, "b-1")
+            let _ = std.tasks.Task.join(move srv)?
+            res
+        }
+        assert id2 == .Ok(RadiusIdentity {
+            principal: "usr_1",
+            organization: "org-1",
+            organization_name: "org-1",
+            user: .None,
+        })
+
+        // #4812: 401 -> sessionEnded, 500 -> radiusFailed, bad shape -> radiusFailed (no body leaked)
+        let e401: Result<RadiusIdentity, RadiusProblem> = scope {
+            let srv = fork { t_serve_http_once(listener, 401u16, "Unauthorized", "{\"error\":\"secret-body-leak\"}")? }
+            let res: Result<RadiusIdentity, RadiusProblem> = try fetch_identity(gw, "b-1")
+            let _ = std.tasks.Task.join(move srv)?
+            res
+        }
+        assert e401 is .Err(p1) && p1.key == "sessionEnded" && !p1.details.contains("secret-body-leak")
+
+        let e500: Result<RadiusIdentity, RadiusProblem> = scope {
+            let srv = fork { t_serve_http_once(listener, 500u16, "Error", "{}")? }
+            let res: Result<RadiusIdentity, RadiusProblem> = try fetch_identity(gw, "b-1")
+            let _ = std.tasks.Task.join(move srv)?
+            res
+        }
+        assert e500 is .Err(p2) && p2.key == "radiusFailed"
+
+        let ebad: Result<RadiusIdentity, RadiusProblem> = scope {
+            let srv = fork { t_serve_http_once(listener, 200u16, "OK", "{\"actor\":{}}")? }
+            let res: Result<RadiusIdentity, RadiusProblem> = try fetch_identity(gw, "b-1")
+            let _ = std.tasks.Task.join(move srv)?
+            res
+        }
+        assert ebad is .Err(p3) && p3.key == "radiusFailed"
+    }
+}
+
+test "parity(radius): [identity.test.ts] #4813 #4814 fetch_member_name prefers display_name, falls back to email, percent-encodes path, returns None on errors" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.sys.OpenSslTls,
+        http.DnsLookup
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let gw = "http://127.0.0.1:$port"
+        let who = RadiusPrincipal { principal: "usr_1", organization: "org/1" }
+
+        // #4813: email fallback + percent-encoded path + Bearer header
+        let (n1, req1) = scope {
+            let srv = fork { t_serve_http_once(listener, 200u16, "OK", "{\"ok\":true,\"member\":{\"user_id\":\"usr_1\",\"email\":\"ann@example.com\",\"role\":\"member\"}}")? }
+            let res = fetch_member_name(gw, "b-1", who)
+            let rq = std.tasks.Task.join(move srv)?
+            (res, rq)
+        }
+        assert n1 == .Some("ann@example.com")
+        assert req1.starts_with("GET /v1/organizations/org%2F1/members/usr_1 HTTP/1.1\r\n")
+        assert req1.contains("Authorization: Bearer b-1")
+
+        // display_name trimmed wins
+        let n2 = scope {
+            let srv = fork { t_serve_http_once(listener, 200u16, "OK", "{\"member\":{\"email\":\"ann@example.com\",\"display_name\":\" Ann \"}}")? }
+            let res = fetch_member_name(gw, "b-1", who)
+            let _ = std.tasks.Task.join(move srv)?
+            res
+        }
+        assert n2 == .Some("Ann")
+
+        // blank display_name falls back to email
+        let n3 = scope {
+            let srv = fork { t_serve_http_once(listener, 200u16, "OK", "{\"member\":{\"email\":\"ann@example.com\",\"display_name\":\" \"}}")? }
+            let res = fetch_member_name(gw, "b-1", who)
+            let _ = std.tasks.Task.join(move srv)?
+            res
+        }
+        assert n3 == .Some("ann@example.com")
+
+        // #4814: empty, 403, 404, bad shape -> None
+        let cases: Vec<(u16, str)> = [
+            (200u16, "{\"member\":{\"email\":\"\"}}"),
+            (403u16, "{\"error\":\"forbidden\"}"),
+            (404u16, "{}"),
+            (200u16, "{\"member\":\"ann@example.com\"}"),
+        ]
+        for (st, bd) in cases {
+            let res = scope {
+                let srv = fork { t_serve_http_once(listener, st, "X", bd)? }
+                let got = fetch_member_name(gw, "b-1", who)
+                let _ = std.tasks.Task.join(move srv)?
+                got
+            }
+            assert res == .None
+        }
+    }
+}
+
+// ============================================================================
+// 4. agent-cli.test.ts (#4736–#4742) — Real POSIX subprocess in TempDir
+// ============================================================================
+
+test "parity(radius): [agent-cli.test.ts] #4736 #4737 #4738 #4739 #4740 #4741 #4742 real AgentCli subprocess calls, stdin-only code, uninstall flags, stderr refusal, bad shape, version" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("radius-agent-cli-")?
+    defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+    let tmp_dir = tmp.path()
+    let log_path = std.path.join(tmp_dir, "calls.log")
+    let stdin_path = std.path.join(tmp_dir, "stdin.log")
+    let mode_path = std.path.join(tmp_dir, "mode.txt")
+    t_write_str_file(mode_path, "ok")?
+
+    let sb = std.bytes.Bytes.with_capacity(1024u64)
+    sb.push_str("#!/bin/sh\n")
+    sb.push_str("LOG=\"$log_path\"\n")
+    sb.push_str("STDIN_F=\"$stdin_path\"\n")
+    sb.push_str("MODE=\"$$(cat \"$mode_path\")\"\n")
+    sb.push_str("echo \"$$*\" >> \"$$LOG\"\n")
+    sb.push_str("case \"$$1\" in\n")
+    sb.push_str("  --version) echo \"pi-env 1.9.0\" ;;\n")
+    sb.push_str("  status)\n")
+    sb.push_str("    if [ \"$$MODE\" = \"badshape\" ]; then\n")
+    sb.push_str("      echo '{\"enrolled\":\"yes\",\"serverId\":null,\"organizationId\":null,\"principalId\":null,\"gateway\":null,\"name\":null,\"service\":null,\"relay\":null,\"managedBy\":null,\"version\":null}'\n")
+    sb.push_str("    else\n")
+    sb.push_str("      echo '{\"enrolled\":false,\"serverId\":null,\"organizationId\":null,\"principalId\":null,\"gateway\":null,\"name\":null,\"service\":null,\"relay\":null,\"managedBy\":null,\"version\":null}'\n")
+    sb.push_str("    fi ;;\n")
+    sb.push_str("  install)\n")
+    sb.push_str("    if [ \"$$2\" = \"--code-stdin\" ]; then cat > \"$$STDIN_F\"; fi\n")
+    sb.push_str("    echo '{\"notes\":[\"enable-linger\"]}' ;;\n")
+    sb.push_str("  uninstall)\n")
+    sb.push_str("    if [ \"$$MODE\" = \"failunreg\" ]; then echo 'could not unregister' >&2; exit 1; fi\n")
+    sb.push_str("    echo '{}' ;;\n")
+    sb.push_str("esac\n")
+    let script = (try sb.to_str()).ok() ?? ""
+    let bin = t_write_standin_script(tmp_dir, script)?
+    let cli = AgentCli { daemon_path: bin }
+
+    // #4736: reads status
+    let st = cli.status()?
+    assert !st.enrolled
+    assert st.server_id == .None
+
+    // #4737: enrolls with code on stdin ONLY, gateway, managed-by pi-roam, name, returning notes
+    let ins = cli.enroll("code-7", "https://radius.example", "studio")?
+    assert ins.notes == ["enable-linger"]
+    let saved_stdin = std.sys.Fs.read_text(stdin_path)?
+    assert saved_stdin == "code-7"
+
+    // #4738: upgrades with install alone
+    let up = cli.upgrade()?
+    assert up.notes == ["enable-linger"]
+
+    // #4739: uninstall flags
+    cli.uninstall(.Unregister)?
+    cli.uninstall(.TryUnregister)?
+    cli.uninstall(.Keep)?
+
+    let calls = std.sys.Fs.read_text(log_path)?
+    assert calls.contains("install --code-stdin --gateway https://radius.example --managed-by pi-roam --name studio")
+    assert !calls.contains("code-7")
+    assert calls.contains("\ninstall\n")
+    assert calls.contains("uninstall\n")
+    assert calls.contains("uninstall --force\n")
+    assert calls.contains("uninstall --keep-registration --force")
+
+    // #4740: failed command rejects with pi-env stderr words
+    t_write_str_file(mode_path, "failunreg")?
+    let ferr: Result<(), RadiusProblem> = try cli.uninstall(.Unregister)
+    assert ferr is .Err(fp) && fp.key == "deviceFailed" && fp.details.contains("could not unregister")
+
+    // #4741: refuses answer of another shape
+    t_write_str_file(mode_path, "badshape")?
+    let berr: Result<AgentStatus, RadiusProblem> = try cli.status()
+    assert berr is .Err(bp) && bp.key == "deviceFailed" && bp.details.contains("unexpected answer")
+
+    // #4742: reads version
+    t_write_str_file(mode_path, "ok")?
+    assert cli.version()? == "1.9.0"
+    }
+}
+
+// ============================================================================
+// 5. channel.test.ts (#4743–#4749) & e2e.test.ts (#4798)
+// ============================================================================
+
+test "parity(radius): [channel.test.ts] #4743 #4744 #4745 #4746 client channel sends pi-env head, carries binary, maps refusal statuses, aborts before dial, redacts bearer" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        marrow.sys.PiSysFfi,
+        http.DnsLookup
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let gw = "http://127.0.0.1:$port"
+        let server_id = "00000000-0000-4000-8000-000000000001"
+        let secret = "bearer-secret-token-4743"
+        let acc = RadiusAccessValue { gateway: gw.clone(), principal: "p-1", organization: "org-1", bearer: secret.clone() }
+        let logs: Vec<str> = []
+
+        // #4743: sends pi-server.client.v2 + Bearer + {"type":"pi-env","token":"deadbeef"} and echoes binary
+        let (echo_ok, (req_head, head_json)) = scope {
+            let srv = fork { t_serve_ws_client_once(listener, 101u16, "", true)? }
+            let ok = match try open_client_channel(.Some(acc.clone()), server_id, "deadbeef", false, mut logs) {
+                .Ok(ch) => {
+                    let payload = std.bytes.of_str("pi-env-bin")
+                    let sent = try ch.send_binary(payload.view_of())
+                    let got_res: Result<Vec<u8>, RadiusProblem> = if sent.is_ok() { try ch.recv_binary() } else { .Err(radius_problem("connectFailed", "send")) }
+                    RadiusClientChannel.close(move ch)
+                    match got_res {
+                        .Ok(got) => ((try std.text.from_utf8(got)).ok() ?? "") == "pi-env-bin"
+                        .Err(_) => false
+                    }
+                }
+                .Err(_) => false
+            }
+            let sres = std.tasks.Task.join(move srv)?
+            (ok, sres)
+        }
+        assert echo_ok
+        assert req_head.contains("Sec-WebSocket-Protocol: pi-server.client.v2")
+        assert req_head.contains("Authorization: Bearer $secret")
+        assert head_json.contains("\"type\":\"pi-env\"")
+        assert head_json.contains("\"token\":\"deadbeef\"")
+
+        // #4744: refused statuses map cleanly + #4746 bearer redacted from log & stripped from problem
+        let r_none: Result<(), RadiusProblem> = match try open_client_channel(.None, server_id, "ab", false, mut logs) {
+            .Ok(ch) => { RadiusClientChannel.close(move ch); .Ok(()) }
+            .Err(e) => .Err(e)
+        }
+        assert r_none is .Err(p0) && p0.key == "notSignedIn"
+
+        // #4745: aborted before opening sends nothing
+        let r_abort: Result<(), RadiusProblem> = match try open_client_channel(.Some(acc.clone()), server_id, "ab", true, mut logs) {
+            .Ok(ch) => { RadiusClientChannel.close(move ch); .Ok(()) }
+            .Err(e) => .Err(e)
+        }
+        assert r_abort is .Err(_)
+
+        let refusals: Vec<(u16, str)> = [
+            (401u16, "sessionEnded"),
+            (404u16, "machineRemoved"),
+            (503u16, "machineOffline"),
+        ]
+        for (st, expected_key) in refusals {
+            let err_body = "you sent: Bearer $secret"
+            let res: Result<(), RadiusProblem> = scope {
+                let srv = fork { t_serve_ws_client_once(listener, st, err_body, false)? }
+                let ch_res: Result<(), RadiusProblem> = match try open_client_channel(.Some(acc.clone()), server_id, "ab", false, mut logs) {
+                    .Ok(ch) => { RadiusClientChannel.close(move ch); .Ok(()) }
+                    .Err(e) => .Err(e)
+                }
+                let _ = std.tasks.Task.join(move srv)?
+                ch_res
+            }
+            assert res is .Err(p) && p.key == expected_key && !p.details.contains(secret) && !p.details.contains("you sent")
+        }
+        assert logs.len() == 3u64
+        for line in logs {
+            assert line.contains("[redacted]")
+            assert !line.contains(secret)
+        }
+    }
+}
+
+test "parity(radius): [channel.test.ts] #4747 #4749 relay ticket issue/revoke, socket folder path, and key-only refusal" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        marrow.sys.PiSysFfi,
+        http.DnsLookup
+    } {
+        // #4748: socket folder path rules (Linux keeps tmpdir, Darwin falls back past 103 bytes)
+        let long_tmp = "/very/long/nix/store/path/that/definitely/exceeds/one/hundred/and/three/bytes/for/unix/domain/socket/testing/tmp"
+        assert socket_folder_path(long_tmp, "pi-radius-0123abcd", false, .None)? == "$long_tmp/pi-radius-0123abcd"
+        assert socket_folder_path(long_tmp, "pi-radius-0123abcd", true, .Some("/var/folders/xx/T"))? == "/var/folders/xx/T/pi-radius-0123abcd"
+        assert socket_folder_path("/tmp", "pi-radius-0123abcd", true, .None)? == "/tmp/pi-radius-0123abcd"
+
+        // #4747 & #4749: live loopback ticket relay + key-only refusal
+        let relay = RadiusRelay.new("127.0.0.1:0")
+        let target = relay.issue("agent", "box-1")?
+        assert target.ticket.len() == 64u64
+        assert !target.ticket.contains("bearer")
+        assert relay.authorize_line("${target.ticket} deadbeef\n") == .Ok("agent")
+        assert relay.is_holder_active("agent")
+        assert relay.authorize_line("0000000000000000000000000000000000000000000000000000000000000000 deadbeef\n") == .Err("error staleTarget\n")
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let refusal_prob = radius_problem("machineOffline", "Radius answered 503; you sent: Bearer secret-xyz")
+        let relay_for_srv = relay.clone()
+        let line_resp = scope {
+            let srv = fork {
+                let r = relay_for_srv.clone()
+                relay_serve_one_line(listener, mut r, .Some(refusal_prob.clone_self()))?
+            }
+            let client_res: Result<str, std.sys.IoError> = try {
+                let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+                defer std.sys.Net.close_quiet(move fd)
+                std.sys.Net.send(fd, std.bytes.of_str("${target.ticket} abcd\n").view_of())?
+                let buf = std.bytes.Bytes.with_capacity(128u64)
+                let _ = std.sys.Net.recv_upto(fd, mut buf, 128u64)?
+                (try buf.to_str()).ok() ?? ""
+            }
+            let _ = std.tasks.Task.join(move srv)?
+            client_res?
+        }
+        assert line_resp == "error machineOffline\n"
+        assert !line_resp.contains("you sent") && !line_resp.contains("secret-xyz")
+
+        // Revoking closes active connection and rejects future attempts
+        relay.revoke("agent")
+        assert !relay.is_holder_active("agent")
+        assert relay.closed_count >= 1u64
+        assert relay.authorize_line("${target.ticket} deadbeef\n") == .Err("error staleTarget\n")
+
+        // #4798: end-to-end channel open + binary round-trip + offline refusal + recovery
+        let ws_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move ws_listener)
+        let ws_port = std.sys.Net.local_port(ws_listener)?
+        let acc = t_access("http://127.0.0.1:$ws_port")
+        let logs: Vec<str> = []
+        let e2e_ok = scope {
+            let srv = fork { t_serve_ws_client_once(ws_listener, 101u16, "", true)? }
+            let ok = match try open_client_channel(.Some(acc.clone()), "00000000-0000-4000-8000-000000000099", "aabbcc", false, mut logs) {
+                .Ok(ch) => {
+                    let sent = try ch.send_binary(std.bytes.of_str("ok").view_of())
+                    let got_res: Result<Vec<u8>, RadiusProblem> = if sent.is_ok() { try ch.recv_binary() } else { .Err(radius_problem("connectFailed", "send")) }
+                    RadiusClientChannel.close(move ch)
+                    match got_res {
+                        .Ok(reply) => ((try std.text.from_utf8(reply)).ok() ?? "") == "ok"
+                        .Err(_) => false
+                    }
+                }
+                .Err(_) => false
+            }
+            let _ = std.tasks.Task.join(move srv)?
+            ok
+        }
+        assert e2e_ok
+        let e2e_off: Result<(), RadiusProblem> = scope {
+            let srv = fork { t_serve_ws_client_once(ws_listener, 503u16, "offline", false)? }
+            let r: Result<(), RadiusProblem> = match try open_client_channel(.Some(acc), "00000000-0000-4000-8000-000000000099", "aabbcc", false, mut logs) {
+                .Ok(ch) => { RadiusClientChannel.close(move ch); .Ok(()) }
+                .Err(e) => .Err(e)
+            }
+            let _ = std.tasks.Task.join(move srv)?
+            r
+        }
+        assert e2e_off is .Err(ep) && ep.key == "machineOffline"
+    }
+}
+
+// ============================================================================
+// 6. commands.test.ts (#4750–#4760)
+// ============================================================================
+
+test "parity(radius): [commands.test.ts] #4750 #4751 #4752 #4753 radius-pis lists own+shared, handles pi_shell off, rejects bad shape without bearer, signedOut" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.sys.OpenSslTls,
+        http.DnsLookup
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let acc = t_access("http://127.0.0.1:$port")
+        let logs: Vec<str> = []
+
+        // #4753: signedOut
+        assert run_radius_pis(false, .Some(acc.clone()), "Acme", mut logs)? == .SignedOut
+
+        // #4750: own in org-1 + shared in any org, skips other-org own and invalid UUID
+        let id1 = "00000000-0000-4000-8000-000000000001"
+        let id2 = "00000000-0000-4000-8000-000000000002"
+        let id3 = "00000000-0000-4000-8000-000000000003"
+        let id4 = "00000000-0000-4000-8000-000000000004"
+        let lb = std.bytes.Bytes.with_capacity(1024u64)
+        lb.push_str("{\"servers\":[")
+        lb.push_str("{\"serverId\":\"$id1\",\"kind\":\"pi\",\"name\":\"Ann's Mac\",\"status\":\"online\",\"bridge\":\"pi-host\",\"organization\":{\"id\":\"org-1\",\"name\":\"Acme\"}},")
+        lb.push_str("{\"serverId\":\"$id2\",\"kind\":\"pi\",\"status\":\"offline\",\"organization\":{\"id\":\"org-1\",\"name\":\"Acme\"}},")
+        lb.push_str("{\"serverId\":\"$id3\",\"kind\":\"pi\",\"name\":\"Bob's Pi\",\"status\":\"online\",\"shared\":true,\"bridge\":\"pi-host\",\"organization\":{\"id\":\"org-2\",\"name\":\"Beta\"}},")
+        lb.push_str("{\"serverId\":\"$id4\",\"kind\":\"pi\",\"name\":\"Other org\",\"status\":\"online\",\"organization\":{\"id\":\"org-2\",\"name\":\"Beta\"}},")
+        lb.push_str("{\"serverId\":\"not-a-uuid\",\"kind\":\"pi\",\"name\":\"Broken\",\"status\":\"online\",\"organization\":{\"id\":\"org-1\",\"name\":\"Acme\"}}")
+        lb.push_str("]}")
+        let list_body = (try lb.to_str()).ok() ?? ""
+        let r1 = scope {
+            let srv = fork { t_serve_http_once(listener, 200u16, "OK", list_body)? }
+            let got: Result<RadiusPisResult, RadiusProblem> = try run_radius_pis(true, .Some(acc.clone()), "Acme", mut logs)
+            let _ = std.tasks.Task.join(move srv)?
+            got?
+        }
+        assert r1 is .Pis { pis, .. } && pis.len() == 3u64 && pis[0].host_bridge && !pis[1].host_bridge && pis[2].shared
+
+        // #4751: pi_shell_not_enabled returns NotEnabled
+        let r_ne = scope {
+            let srv = fork { t_serve_http_once(listener, 404u16, "Not Found", "{\"error\":\"pi_shell_not_enabled\"}")? }
+            let got: Result<RadiusPisResult, RadiusProblem> = try run_radius_pis(true, .Some(acc.clone()), "Acme", mut logs)
+            let _ = std.tasks.Task.join(move srv)?
+            got?
+        }
+        assert r_ne == .NotEnabled
+
+        // #4752: bad shape fails without bearer
+        let bad_body = "{\"servers\":[{\"serverId\":\"$id1\",\"kind\":\"pi\",\"status\":\"sleeping\",\"organization\":{\"id\":\"org-1\",\"name\":\"Acme\"},\"echo\":\"sentinel-bearer-xyz\"}]}"
+        let r_bad: Result<RadiusPisResult, RadiusProblem> = scope {
+            let srv = fork { t_serve_http_once(listener, 200u16, "OK", bad_body)? }
+            let got: Result<RadiusPisResult, RadiusProblem> = try run_radius_pis(true, .Some(acc), "Acme", mut logs)
+            let _ = std.tasks.Task.join(move srv)?
+            got
+        }
+        assert r_bad is .Err(bp) && !bp.details.contains("sentinel-bearer-xyz")
+    }
+}
+
+test "parity(radius): [commands.test.ts] #4754 #4755 #4756 #4757 #4758 #4759 #4760 radius-open grants, org scoping, validation before HTTP, signedOut, radius-status settings path" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.sys.OpenSslTls,
+        http.DnsLookup
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let gw = "http://127.0.0.1:$port"
+        let acc = t_access(gw)
+        let srv_id = "00000000-0000-4000-8000-000000000010"
+        let logs: Vec<str> = []
+
+        // #4758: invalid args refused BEFORE asking Radius
+        assert (try run_radius_open(true, .Some(acc.clone()), .None, mut logs)).is_err()
+        assert (try run_radius_open(true, .Some(acc.clone()), .Some(RadiusOpenArgs { server: "bad", path: "/", organization: .None }), mut logs)).is_err()
+        assert (try run_radius_open(true, .Some(acc.clone()), .Some(RadiusOpenArgs { server: srv_id.clone(), path: "//evil/", organization: .None }), mut logs)).is_err()
+        assert (try run_radius_open(true, .Some(acc.clone()), .Some(RadiusOpenArgs { server: srv_id.clone(), path: "relative", organization: .None }), mut logs)).is_err()
+        assert (try run_radius_open(true, .Some(acc.clone()), .Some(RadiusOpenArgs { server: srv_id.clone(), path: "/", organization: .Some("") }), mut logs)).is_err()
+
+        // #4759: signedOut
+        assert run_radius_open(false, .Some(acc.clone()), .Some(RadiusOpenArgs { server: srv_id.clone(), path: "/", organization: .None }), mut logs)? == .SignedOut
+
+        // #4754: grant for owner's Pi
+        let (g1, req1) = scope {
+            let srv = fork { t_serve_http_once(listener, 200u16, "OK", "{\"url\":\"$gw/__grant?token=g1\"}")? }
+            let got: Result<RadiusOpenResult, RadiusProblem> = try run_radius_open(true, .Some(acc.clone()), .Some(RadiusOpenArgs { server: srv_id.clone(), path: "/_pi-roam/signed-in", organization: .None }), mut logs)
+            let rq = std.tasks.Task.join(move srv)?
+            (got?, rq)
+        }
+        assert g1 == .Grant { url: "$gw/__grant?token=g1" }
+        assert req1.contains("/v1/pi/servers/org-1/$srv_id/open?path=%2F_pi-roam%2Fsigned-in")
+
+        // #4755: explicit organization for shared Pi
+        let (g2, req2) = scope {
+            let srv = fork { t_serve_http_once(listener, 200u16, "OK", "{\"url\":\"$gw/__grant?token=g2\"}")? }
+            let got: Result<RadiusOpenResult, RadiusProblem> = try run_radius_open(true, .Some(acc.clone()), .Some(RadiusOpenArgs { server: srv_id.clone(), path: "/", organization: .Some("org-2") }), mut logs)
+            let rq = std.tasks.Task.join(move srv)?
+            (got?, rq)
+        }
+        assert g2 == .Grant { url: "$gw/__grant?token=g2" }
+        assert req2.contains("/v1/pi/servers/org-2/$srv_id/open?path=%2F")
+
+        // #4756 & #4757: 404 returns NotFound
+        let nf = scope {
+            let srv = fork { t_serve_http_once(listener, 404u16, "Not Found", "{\"error\":\"not_found\"}")? }
+            let got: Result<RadiusOpenResult, RadiusProblem> = try run_radius_open(true, .Some(acc), .Some(RadiusOpenArgs { server: srv_id.clone(), path: "/", organization: .None }), mut logs)
+            let _ = std.tasks.Task.join(move srv)?
+            got?
+        }
+        assert nf == .NotFound
+
+        // #4760: radius-status settings arrival path
+        let st = run_radius_status("signedIn", "pi-ws-1", "acct-1", .Some(srv_id), .Some("Desk"))
+        assert st.status == "signedIn"
+        assert st.settings == "/at/w/pi-ws-1/t/acct-1/settings"
+    }
+}
+
+// ============================================================================
+// 7. credential.test.ts (#4761–#4762)
+// ============================================================================
+
+test "parity(radius): [credential.test.ts] #4761 #4762 keepOnly prunes interrupted replacement secret and provider is initialized once across bearer reads" {
+    let cs = RadiusCredentialStore.new()
+    cs.sign_in("acct-1", "tok-1", "si-1", "bearer-1")
+    assert cs.secret_count_for("acct-1") == 1u64
+    // Interrupted replacement wrote an unselected secret
+    cs.stage_unselected_secret("acct-1", "tok-2", "bearer-orphan")
+    assert cs.secret_count_for("acct-1") == 2u64
+    // Next start prunes unselected secret (#4761)
+    cs.open_keep_only()
+    assert cs.secret_count_for("acct-1") == 1u64
+    // Provider initialized once across 5 bearer reads (#4762)
+    assert cs.read_bearer() == .Some("bearer-1")
+    let before_made = cs.providers_made
+    for _ in 0..5u64 {
+        assert cs.read_bearer() == .Some("bearer-1")
+    }
+    assert cs.providers_made == before_made
+    assert cs.providers_made == 1u64
+    // Sign out removes all secrets
+    cs.sign_out()
+    assert cs.secret_count_for("acct-1") == 0u64
+}
+
+// ============================================================================
+// 8. gateway-models.test.ts (#4801–#4807)
+// ============================================================================
+
+test "parity(radius): [gateway-models.test.ts] #4801 #4802 #4803 #4804 #4805 #4806 #4807 schedule intervals, stale refresh, failed keep, signInAgain pause/resume" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.sys.OpenSslTls,
+        http.DnsLookup
+    } {
+        // #4806 & #4807
+        assert MODELS_REFRESH_MS == 4u64 * 60u64 * 60u64 * 1000u64
+        assert MODELS_RETRY_MS == 15u64 * 60u64 * 1000u64
+        assert saved_due_at(.None) == 0u64
+        assert saved_due_at(.Some(SavedModelCatalog { models: [], checked_at_ms: 0u64 })) == 0u64
+        assert saved_due_at(.Some(SavedModelCatalog { models: [], checked_at_ms: 1000u64 })) == 1000u64 + MODELS_REFRESH_MS
+
+        let gm = GatewayModelsState.new()
+        let base_t: u64 = 1_000_000u64
+        gm.follow(.Some("si-1"), .Some(SavedModelCatalog { models: ["org-old"], checked_at_ms: base_t }))
+        gm.set_usable(true)
+        // #4802: newer saved list is NOT due
+        assert !gm.is_check_due(base_t + MODELS_REFRESH_MS - 60_000u64)
+        // #4801: saved list older than 4h IS due immediately
+        assert gm.is_check_due(base_t + MODELS_REFRESH_MS + 60_000u64)
+
+        // Live loopback /v1/config refresh
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let gw = "http://127.0.0.1:$port"
+        let out_ok = scope {
+            let srv = fork { t_serve_http_once(listener, 200u16, "OK", "{\"models\":[{\"id\":\"org-new\"}]}")? }
+            let got = gm.check_gateway_live(gw, "sentinel-bearer", base_t + MODELS_REFRESH_MS + 60_000u64)
+            let _ = std.tasks.Task.join(move srv)?
+            got
+        }
+        assert out_ok == .Done
+        assert gm.models == ["org-new"]
+
+        // #4803: failed background check keeps list + reports error without bearer
+        let out_fail = gm.apply_check_result(base_t + 2u64 * MODELS_REFRESH_MS, "sentinel-bearer", .Err("500 sentinel-bearer"))
+        assert out_fail is .Failed { .. }
+        assert gm.models == ["org-new"]
+        assert gm.reports.len() == 1u64
+        assert !gm.reports[0].contains("sentinel-bearer")
+
+        // #4804: sign-in without saved list stays empty / Never on failed check
+        let gm2 = GatewayModelsState.new()
+        gm2.follow(.Some("si-2"), .None)
+        gm2.set_usable(true)
+        assert gm2.refreshed_at == .Never
+        let _ = gm2.apply_check_result(base_t, "sentinel-bearer", .Err("down"))
+        assert gm2.models.is_empty()
+        assert gm2.refreshed_at == .Never
+
+        // #4805: signInAgain pauses checks; usable again resumes immediately when due
+        gm.set_usable(false)
+        assert gm.refreshed_at == .None
+        assert !gm.is_check_due(base_t + 10u64 * MODELS_REFRESH_MS)
+        gm.set_usable(true)
+        assert gm.is_check_due(base_t + 10u64 * MODELS_REFRESH_MS)
+    }
+}
+
+// ============================================================================
+// 9. device-agent.test.ts (#4772–#4791)
+// ============================================================================
+
+test "parity(radius): [device-agent.test.ts] #4772 #4773 #4774 #4775 device agent state classification and server_id preservation across failed read" {
+    let gw = "https://radius.example"
+    let acc = t_access(gw)
+
+    // #4772: own gateway (trailing slash normalized), org, principal, even when installed by hand
+    let st_on = t_status_on(.None, "org-1", "p-1", "https://radius.example/", "launchd", "running", .Some("connected"), "1.9.0")
+    assert device_agent_state_of(.Read { status: st_on.clone_self() }, [], .Some(acc.clone())) == .On {
+        managed_by: .None,
+        version: .Some("1.9.0"),
+        service: .Running,
+        relay: .Connected,
+        notes: [],
+    }
+
+    // #4773: other org, principal, or gateway
+    assert device_agent_state_of(.Read { status: t_status_on(.Some("pi-roam"), "org-2", "p-1", gw, "launchd", "running", .Some("connected"), "1.9.0") }, [], .Some(acc.clone())) is .Other { .. }
+    assert device_agent_state_of(.Read { status: t_status_on(.Some("pi-roam"), "org-1", "p-2", gw, "launchd", "running", .Some("connected"), "1.9.0") }, [], .Some(acc.clone())) is .Other { .. }
+    assert device_agent_state_of(.Read { status: t_status_on(.Some("pi-roam"), "org-1", "p-1", "https://other.example", "launchd", "running", .Some("connected"), "1.9.0") }, [], .Some(acc.clone())) is .Other { .. }
+
+    // #4774: off, revoked, signedOut, platform, failed
+    assert device_agent_state_of(.Read { status: t_status_off() }, [], .Some(acc.clone())) == .Off
+    assert device_agent_state_of(.Read { status: t_status_on(.None, "org-1", "p-1", gw, "launchd", "running", .Some("revoked"), "1.9.0") }, [], .Some(acc.clone())) == .Revoked { managed_by: .None }
+    assert device_agent_state_of(.Read { status: st_on.clone_self() }, [], .None) == .UnavailableSignedOut
+    assert device_agent_state_of(.None, [], .Some(acc.clone())) == .UnavailablePlatform
+    assert device_agent_state_of(.Failed { problem: radius_problem("deviceFailed", "no status"), server: .None }, [], .Some(acc.clone())) is .Failed { .. }
+
+    // #4775: keeps last known server_id across failed read
+    let ctrl = DeviceAgentControl.new("studio")
+    assert ctrl.apply_status(.Ok(st_on), .Some(acc.clone())) == .None
+    assert ctrl.server_id() == .Some("00000000-0000-4000-8000-000000000001")
+    assert ctrl.apply_status(.Err(radius_problem("deviceFailed", "no status")), .Some(acc)) == .None
+    assert ctrl.server_id() == .Some("00000000-0000-4000-8000-000000000001")
+}
+
+test "parity(radius): [device-agent.test.ts] #4776 #4777 #4778 #4779 #4780 #4781 #4782 #4783 #4784 #4785 #4786 #4787 #4788 #4789 #4790 real DeviceAgentControl via POSIX stand-in" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("radius-da-ctrl-")?
+    defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+    let tmp_dir = tmp.path()
+    let state_file = std.path.join(tmp_dir, "state.json")
+    let calls_file = std.path.join(tmp_dir, "calls.log")
+    let mode_file = std.path.join(tmp_dir, "mode.txt")
+    t_write_str_file(mode_file, "ok")?
+    let sb = std.bytes.Bytes.with_capacity(2048u64)
+    sb.push_str("#!/bin/sh\n")
+    sb.push_str("echo \"$$*\" >> \"$calls_file\"\n")
+    sb.push_str("MODE=\"$$(cat \"$mode_file\")\"\n")
+    sb.push_str("case \"$$1\" in\n")
+    sb.push_str("  --version) echo \"pi-env 1.9.0\" ;;\n")
+    sb.push_str("  status)\n")
+    sb.push_str("    if [ \"$$MODE\" = \"settle\" ]; then\n")
+    sb.push_str("      CNT=\"$$(cat \"$tmp_dir/cnt\" 2>/dev/null || echo 0)\"\n")
+    sb.push_str("      CNT=\"$$((CNT + 1))\"\n")
+    sb.push_str("      echo \"$$CNT\" > \"$tmp_dir/cnt\"\n")
+    sb.push_str("      if [ \"$$CNT\" -ge 3 ]; then\n")
+    sb.push_str("        echo '{\"enrolled\":true,\"serverId\":\"00000000-0000-4000-8000-000000000001\",\"organizationId\":\"org-1\",\"principalId\":\"p-1\",\"gateway\":\"https://radius.example\",\"name\":\"studio\",\"service\":{\"kind\":\"launchd\",\"state\":\"running\"},\"relay\":{\"relay\":\"connected\"},\"managedBy\":\"pi-roam\",\"version\":\"1.9.0\"}'\n")
+    sb.push_str("      else\n")
+    sb.push_str("        echo '{\"enrolled\":true,\"serverId\":\"00000000-0000-4000-8000-000000000001\",\"organizationId\":\"org-1\",\"principalId\":\"p-1\",\"gateway\":\"https://radius.example\",\"name\":\"studio\",\"service\":{\"kind\":\"launchd\",\"state\":\"running\"},\"relay\":null,\"managedBy\":\"pi-roam\",\"version\":\"1.9.0\"}'\n")
+    sb.push_str("      fi\n")
+    sb.push_str("    else\n")
+    sb.push_str("      cat \"$state_file\"\n")
+    sb.push_str("    fi ;;\n")
+    sb.push_str("  install)\n")
+    sb.push_str("    echo '{\"enrolled\":true,\"serverId\":\"00000000-0000-4000-8000-000000000001\",\"organizationId\":\"org-1\",\"principalId\":\"p-1\",\"gateway\":\"https://radius.example\",\"name\":\"studio\",\"service\":{\"kind\":\"launchd\",\"state\":\"running\"},\"relay\":{\"relay\":\"connected\"},\"managedBy\":\"pi-roam\",\"version\":\"1.9.0\"}' > \"$state_file\"\n")
+    sb.push_str("    echo '{\"notes\":[\"linger\"]}' ;;\n")
+    sb.push_str("  uninstall)\n")
+    sb.push_str("    if [ \"$$MODE\" = \"failunreg\" ] && [ -z \"$$2\" ]; then echo 'unreachable' >&2; exit 1; fi\n")
+    sb.push_str("    echo '{\"enrolled\":false,\"serverId\":null,\"organizationId\":null,\"principalId\":null,\"gateway\":null,\"name\":null,\"service\":null,\"relay\":null,\"managedBy\":null,\"version\":null}' > \"$state_file\"\n")
+    sb.push_str("    echo '{}' ;;\n")
+    sb.push_str("esac\n")
+    let script = (try sb.to_str()).ok() ?? ""
+    let bin = t_write_standin_script(tmp_dir, script)?
+    let cli = AgentCli { daemon_path: bin }
+    let acc = t_access("https://radius.example")
+
+    // #4783: revoked Pi-managed agent is auto-uninstalled keeping no registration during read_live
+    let revoked_pi = "{\"enrolled\":true,\"serverId\":\"00000000-0000-4000-8000-000000000001\",\"organizationId\":\"org-1\",\"principalId\":\"p-1\",\"gateway\":\"https://radius.example\",\"name\":\"studio\",\"service\":{\"kind\":\"launchd\",\"state\":\"running\"},\"relay\":{\"relay\":\"revoked\"},\"managedBy\":\"pi-roam\",\"version\":\"1.9.0\"}\n"
+    t_write_str_file(state_file, revoked_pi)?
+    let ctrl_rev = DeviceAgentControl.new("studio")
+    assert ctrl_rev.read_live(cli, .Some(acc.clone())) == .None
+    assert ctrl_rev.state(.Some(acc.clone())) == .Off
+    assert std.sys.Fs.read_text(calls_file)?.contains("uninstall --keep-registration --force")
+
+    // #4784: revoked other-account agent is left untouched
+    t_write_str_file(calls_file, "")?
+    let revoked_other = "{\"enrolled\":true,\"serverId\":\"00000000-0000-4000-8000-000000000001\",\"organizationId\":\"org-2\",\"principalId\":\"p-1\",\"gateway\":\"https://radius.example\",\"name\":\"studio\",\"service\":{\"kind\":\"launchd\",\"state\":\"running\"},\"relay\":{\"relay\":\"revoked\"},\"managedBy\":\"pi-roam\",\"version\":\"1.9.0\"}\n"
+    t_write_str_file(state_file, revoked_other)?
+    let ctrl_oth = DeviceAgentControl.new("studio")
+    let _ = ctrl_oth.read_live(cli, .Some(acc.clone()))
+    assert ctrl_oth.state(.Some(acc.clone())) is .Other { .. }
+    assert !std.sys.Fs.read_text(calls_file)?.contains("uninstall")
+
+    // #4785: revoked hand-installed agent is left untouched
+    t_write_str_file(calls_file, "")?
+    let revoked_hand = "{\"enrolled\":true,\"serverId\":\"00000000-0000-4000-8000-000000000001\",\"organizationId\":\"org-1\",\"principalId\":\"p-1\",\"gateway\":\"https://radius.example\",\"name\":\"studio\",\"service\":{\"kind\":\"launchd\",\"state\":\"running\"},\"relay\":{\"relay\":\"revoked\"},\"managedBy\":null,\"version\":\"1.9.0\"}\n"
+    t_write_str_file(state_file, revoked_hand)?
+    let ctrl_hand = DeviceAgentControl.new("studio")
+    let _ = ctrl_hand.read_live(cli, .Some(acc.clone()))
+    assert ctrl_hand.state(.Some(acc.clone())) == .Revoked { managed_by: .None }
+    assert !std.sys.Fs.read_text(calls_file)?.contains("uninstall")
+
+    // #4776: enable_live enrolls with fresh code, keeps notes, reads back On
+    let off_json = "{\"enrolled\":false,\"serverId\":null,\"organizationId\":null,\"principalId\":null,\"gateway\":null,\"name\":null,\"service\":null,\"relay\":null,\"managedBy\":null,\"version\":null}\n"
+    t_write_str_file(state_file, off_json)?
+    t_write_str_file(calls_file, "")?
+    let c_en = DeviceAgentControl.new("studio")
+    c_en.enable_live(cli, "code-1", .Some(acc.clone()))?
+    assert c_en.api_asked == ["enroll studio"]
+    assert c_en.state(.Some(acc.clone())) is .On { notes, .. } && notes == ["linger"]
+
+    // #4777: enable_live is a no-op when On, and refused for another account's agent
+    let c_noop = DeviceAgentControl.new("studio")
+    c_noop.enable_live(cli, "code-2", .Some(acc.clone()))?
+    assert c_noop.api_asked.is_empty()
+    let other_json = "{\"enrolled\":true,\"serverId\":\"00000000-0000-4000-8000-000000000001\",\"organizationId\":\"org-2\",\"principalId\":\"p-1\",\"gateway\":\"https://radius.example\",\"name\":\"studio\",\"service\":{\"kind\":\"launchd\",\"state\":\"running\"},\"relay\":{\"relay\":\"connected\"},\"managedBy\":\"pi-roam\",\"version\":\"1.9.0\"}\n"
+    t_write_str_file(state_file, other_json)?
+    let c_oth = DeviceAgentControl.new("studio")
+    let e_oth: Result<(), RadiusProblem> = try c_oth.enable_live(cli, "code-3", .Some(acc.clone()))
+    assert e_oth is .Err(pe) && pe.key == "deviceChanged" && c_oth.api_asked.is_empty()
+
+    // #4778: disable_live unregisters hand-installed agent with its own grant
+    let hand_json = "{\"enrolled\":true,\"serverId\":\"00000000-0000-4000-8000-000000000001\",\"organizationId\":\"org-1\",\"principalId\":\"p-1\",\"gateway\":\"https://radius.example\",\"name\":\"studio\",\"service\":{\"kind\":\"launchd\",\"state\":\"running\"},\"relay\":{\"relay\":\"connected\"},\"managedBy\":null,\"version\":\"1.9.0\"}\n"
+    t_write_str_file(state_file, hand_json)?
+    t_write_str_file(calls_file, "")?
+    let c_dis = DeviceAgentControl.new("studio")
+    c_dis.disable_live(cli, .Some(acc.clone()))?
+    assert c_dis.api_asked.is_empty() && c_dis.state(.Some(acc.clone())) == .Off
+    assert std.sys.Fs.read_text(calls_file)?.contains("uninstall\n")
+
+    // #4779: disable_live falls back to api remove + uninstall keep when unregister fails
+    t_write_str_file(mode_file, "failunreg")?
+    t_write_str_file(state_file, hand_json)?
+    t_write_str_file(calls_file, "")?
+    let c_fb = DeviceAgentControl.new("studio")
+    c_fb.disable_live(cli, .Some(acc.clone()))?
+    assert c_fb.api_asked == ["remove 00000000-0000-4000-8000-000000000001"]
+    assert c_fb.state(.Some(acc.clone())) == .Off
+    let fb_calls = std.sys.Fs.read_text(calls_file)?
+    assert fb_calls.contains("uninstall\n") && fb_calls.contains("uninstall --keep-registration --force")
+    t_write_str_file(mode_file, "ok")?
+
+    // #4780: disable_live uninstalls revoked hand agent keeping no registration (no api remove)
+    t_write_str_file(state_file, revoked_hand)?
+    t_write_str_file(calls_file, "")?
+    let c_drev = DeviceAgentControl.new("studio")
+    c_drev.disable_live(cli, .Some(acc.clone()))?
+    assert c_drev.api_asked.is_empty() && c_drev.state(.Some(acc.clone())) == .Off
+    assert std.sys.Fs.read_text(calls_file)?.contains("uninstall --keep-registration --force")
+
+    // #4781: replace_live uninstalls other account's agent (tryUnregister) then enrolls
+    t_write_str_file(state_file, other_json)?
+    t_write_str_file(calls_file, "")?
+    let c_rep = DeviceAgentControl.new("studio")
+    c_rep.replace_live(cli, "code-9", .Some(acc.clone()))?
+    assert c_rep.state(.Some(acc.clone())) is .On { .. }
+    let rep_calls = std.sys.Fs.read_text(calls_file)?
+    assert rep_calls.contains("uninstall --force") && rep_calls.contains("install --code-stdin")
+
+    // #4782: replace_live is refused for own account's agent
+    let c_rep_own = DeviceAgentControl.new("studio")
+    let e_rep: Result<(), RadiusProblem> = try c_rep_own.replace_live(cli, "code-10", .Some(acc.clone()))
+    assert e_rep is .Err(pr) && pr.key == "deviceChanged"
+
+    // #4786: upgrade_once_live upgrades once when versions differ
+    let old_ver_json = "{\"enrolled\":true,\"serverId\":\"00000000-0000-4000-8000-000000000001\",\"organizationId\":\"org-1\",\"principalId\":\"p-1\",\"gateway\":\"https://radius.example\",\"name\":\"studio\",\"service\":{\"kind\":\"launchd\",\"state\":\"running\"},\"relay\":{\"relay\":\"connected\"},\"managedBy\":null,\"version\":\"1.8.0\"}\n"
+    t_write_str_file(state_file, old_ver_json)?
+    t_write_str_file(calls_file, "")?
+    let c_up1 = DeviceAgentControl.new("studio")
+    c_up1.upgrade_once_live(cli, .Some(acc.clone()))?
+    c_up1.upgrade_once_live(cli, .Some(acc.clone()))?
+    assert c_up1.state(.Some(acc.clone())) is .On { version: .Some("1.9.0"), .. }
+    assert c_up1.cli_ran == ["status", "version", "upgrade", "status"]
+
+    // #4787: upgrade_once_live installs nothing when versions match
+    t_write_str_file(calls_file, "")?
+    let c_up2 = DeviceAgentControl.new("studio")
+    c_up2.upgrade_once_live(cli, .Some(acc.clone()))?
+    assert c_up2.cli_ran == ["status", "version"]
+
+    // #4788: upgrade_once_live installs again when launchd service is stopped
+    let launchd_stopped_json = "{\"enrolled\":true,\"serverId\":\"00000000-0000-4000-8000-000000000001\",\"organizationId\":\"org-1\",\"principalId\":\"p-1\",\"gateway\":\"https://radius.example\",\"name\":\"studio\",\"service\":{\"kind\":\"launchd\",\"state\":\"stopped\"},\"relay\":{\"relay\":\"stopped\"},\"managedBy\":\"pi-roam\",\"version\":\"1.9.0\"}\n"
+    t_write_str_file(state_file, launchd_stopped_json)?
+    let c_up3 = DeviceAgentControl.new("studio")
+    c_up3.upgrade_once_live(cli, .Some(acc.clone()))?
+    assert c_up3.cli_ran == ["status", "upgrade", "status"]
+
+    // #4789: upgrade_once_live leaves stopped systemd-user service untouched
+    let systemd_stopped_json = "{\"enrolled\":true,\"serverId\":\"00000000-0000-4000-8000-000000000001\",\"organizationId\":\"org-1\",\"principalId\":\"p-1\",\"gateway\":\"https://radius.example\",\"name\":\"studio\",\"service\":{\"kind\":\"systemd-user\",\"state\":\"stopped\"},\"relay\":{\"relay\":\"stopped\"},\"managedBy\":\"pi-roam\",\"version\":\"1.9.0\"}\n"
+    t_write_str_file(state_file, systemd_stopped_json)?
+    let c_up4 = DeviceAgentControl.new("studio")
+    c_up4.upgrade_once_live(cli, .Some(acc.clone()))?
+    assert c_up4.cli_ran == ["status", "version"]
+
+    // #4790: settle_live polls connecting agent until connected (stops at read 3)
+    t_write_str_file(mode_file, "settle")?
+    let c_set = DeviceAgentControl.new("studio")
+    let used = c_set.settle_live(cli, .Some(acc.clone()), 15u64)
+    assert used == 3u64
+    assert c_set.state(.Some(acc)) is .On { relay: .Connected, .. }
+
+    // #4791: serialized command flag invariant (zero overlap across all live calls)
+    assert !c_en.overlapped_detected && !c_dis.overlapped_detected && !c_rep.overlapped_detected && !c_set.command_in_flight
+    }
+}
+
+// ============================================================================
+// 10. device-agent-rows.test.tsx (#4763–#4771)
+// ============================================================================
+
+test "parity(radius): [device-agent-rows.test.tsx] #4763 #4764 #4765 #4766 #4767 #4768 #4769 #4770 #4771 row state, confirms, auto-close, retry, replace, revoked, read-only, thisDevice" {
+    // #4763: off -> on with notes
+    let r = DeviceAgentRowsState.new(.Off, true)
+    r.toggle_switch(true)
+    assert r.actions_dispatched == ["setDevice(true)"]
+    r.apply_live_update(.On { managed_by: .Some("pi-roam"), version: .Some("1.9.0"), service: .Running, relay: .Connected, notes: ["enable-linger"] })
+    let v_on = r.view()
+    assert v_on.status_line == "Online · pi-env 1.9.0"
+    assert v_on.notes == ["enable-linger"]
+
+    // #4764: Pi-managed agent removes at once without confirm
+    r.toggle_switch(false)
+    assert r.view().confirm_open == .None
+    assert r.actions_dispatched.len() == 2u64
+
+    // #4765: hand-installed agent asks before removing
+    let rh = DeviceAgentRowsState.new(.On { managed_by: .None, version: .Some("1.9.0"), service: .Running, relay: .Connected, notes: [] }, true)
+    assert rh.view().status_line == "Online · Installed by hand · pi-env 1.9.0"
+    rh.toggle_switch(false)
+    assert rh.view().confirm_open == .Some(.Remove)
+    assert rh.actions_dispatched.is_empty()
+    rh.confirm_dialog()
+    assert rh.actions_dispatched == ["setDevice(false)"]
+
+    // #4766: live update withdrawing action closes confirm dialog
+    rh.toggle_switch(false)
+    assert rh.view().confirm_open == .Some(.Remove)
+    rh.apply_live_update(.On { managed_by: .Some("pi-roam"), version: .Some("1.9.0"), service: .Running, relay: .Connected, notes: [] })
+    assert rh.view().confirm_open == .None
+
+    // #4767: uninstall disables both controls; refusal restores retryable revoked state
+    let rr = DeviceAgentRowsState.new(.Revoked { managed_by: .None }, true)
+    assert rr.view().revoked_notice && rr.view().show_uninstall
+    rr.request_uninstall()
+    assert rr.view().uninstall_disabled && rr.view().switch_read_only
+    rr.finish_action_err("Could not uninstall")
+    assert !rr.view().uninstall_disabled && !rr.view().switch_read_only && rr.view().error == .Some("Could not uninstall")
+
+    // #4768: other account describes gateway and confirms replace
+    let ro = DeviceAgentRowsState.new(.Other { gateway: .Some("https://other.example"), name: .Some("studio") }, true)
+    assert ro.view().switch_read_only && ro.view().show_replace
+    assert ro.view().other_description.contains("“studio”") && ro.view().other_description.contains("other.example")
+    ro.request_replace()
+    assert ro.view().confirm_open == .Some(.Replace)
+    ro.confirm_dialog()
+    assert ro.actions_dispatched == ["replaceDevice()"]
+
+    // #4769: hand-installed revoked allows switch re-add
+    let rrev = DeviceAgentRowsState.new(.Revoked { managed_by: .None }, true)
+    assert !rrev.view().switch_read_only && rrev.view().show_uninstall
+
+    // #4770: non-owner Admin sees read-only state with no Replace
+    let radm = DeviceAgentRowsState.new(.Other { gateway: .Some("https://other.example"), name: .None }, false)
+    assert radm.view().switch_read_only && !radm.view().show_replace
+
+    // #4771: listing row matching This device agent server_id marked ThisDevice (no Add to Pi)
+    let rows = apply_this_device_marker([t_make_machine_row(1u64, "online", .None)], .Some("00000000-0000-0000-0000-000000000001"))
+    assert rows[0].in_pi == .ThisDevice
+    let am = AccountMachinesState.new(rows)
+    assert !am.can_add_machine("00000000-0000-0000-0000-000000000001")
+}
+
+// ============================================================================
+// 11. device-carrier.test.ts (#4792–#4797)
+// ============================================================================
+
+test "parity(radius): [device-carrier.test.ts] #4792 #4793 #4794 #4795 #4796 #4797 device forward carrier rules, origins, max forwards, structural sharing, idempotent close" {
+    provide { marrow.sys.PiSysFfi } {
+        let dc = DeviceForwardCarrier.new(.Some(4321u16))
+        let by_person = ForwardOpener.Person { person: "p1" }
+        let by_agent = ForwardOpener.Agent { session: "s1", conversation: "c1" }
+
+        // #4792: unavailable signed out & remote off; still lists and closes
+        assert (try dc.open(5173u16, .None, .None, by_person.clone())) is .Err(p_so) && p_so.key == "forwardsSignedOut"
+        let _ = dc.set_state(true, false)
+        assert (try dc.open(5173u16, .None, .None, by_person.clone())) is .Err(p_ro) && p_ro.key == "forwardsRemoteOff"
+        let _ = dc.set_state(true, true)
+
+        // #4795: no addresses until origins named
+        let unknown = dc.open(5173u16, .Some("web"), .Some(true), by_agent.clone())?
+        assert unknown.url == .None && unknown.public_url == .None
+        let _ = dc.set_origins(RelayForwardOrigins {
+            forward_template: .Some("http://fwd--abc--{forward}.radius.localhost:8787"),
+            public_forward_template: .Some("http://pub--abc--{forward}.radius.localhost:8787"),
+        })
+        let known = dc.read()
+        assert known.forwards[0].url == .Some("http://fwd--abc--${unknown.forward}.radius.localhost:8787")
+        assert known.forwards[0].public_url == .Some("http://pub--abc--${unknown.forward}.radius.localhost:8787")
+
+        // #4793: unchanged forward keeps its rev when only status changes
+        let rev_before = known.forwards[0].rev
+        let _ = dc.set_state(true, false)
+        let after_off = dc.read()
+        assert after_off.forwards[0].rev == rev_before
+        assert after_off.status is .Unavailable { .. }
+        let _ = dc.set_state(true, true)
+
+        // #4796: one per port, preserves opener
+        let again = dc.open(5173u16, .None, .Some(false), by_person.clone())?
+        assert again.forward == unknown.forward
+        assert again.opened == .Some(by_agent)
+        assert again.public_url == .None
+
+        // #4797: close once, repeated close safe, set_public on gone fails noForward
+        dc.close(unknown.forward)
+        dc.close(unknown.forward)
+        assert (try dc.set_public(unknown.forward, true)) is .Err(pnf) && pnf.key == "noForward"
+
+        // #4794: own port refused, > MAX_FORWARDS refused
+        assert (try dc.open(4321u16, .None, .None, by_person.clone())) is .Err(pop) && pop.key == "ownPort"
+        for i in 0..MAX_FORWARDS {
+            let _ = dc.open((10_000u64 + i).to_u16(), .None, .None, by_person)?
+        }
+        assert (try dc.open(20_000u16, .None, .None, by_person)) is .Err(ptm) && ptm.key == "tooManyForwards"
+    }
+}
+
+// ============================================================================
+// 12. machine-forwards.test.ts (#4815–#4821)
+// ============================================================================
+
+test "parity(radius): [machine-forwards.test.ts] #4815 #4816 #4817 #4818 #4819 #4820 #4821 machine forward tagging, one-per-port, unknown opener, minimal delta ops, offline/old agent/signedOut" {
+    let mc = MachineForwardCarrier.new("pi-this", "machine1", "rdtun.example")
+    let by_person = ForwardOpener.Person { person: "p1" }
+    let by_agent = ForwardOpener.Agent { session: "s1", conversation: "c1" }
+
+    // #4815: tagged as this Pi's at agent's addresses
+    let f1 = mc.open(5173u16, .Some("web"), .Some(false), by_agent.clone())?
+    assert f1.opened == .Some(by_agent.clone())
+    assert f1.url == .Some("https://fwd--machine1--${f1.forward}.rdtun.example")
+    assert f1.public_url == .None
+
+    // #4816: one per port, keeps opener
+    let f1_again = mc.open(5173u16, .None, .Some(true), by_person.clone())?
+    assert f1_again.forward == f1.forward
+    assert f1_again.opened == .Some(by_agent)
+    assert f1_again.is_public
+
+    // #4817: by-hand / another Pi's forward has opener == None and can be closed
+    mc.agent_rows.push(AgentForwardRow { id: "byhand1", port: 3000u16, name: "", is_public: false, tag: .None, url: .None, public_url: .None })
+    mc.agent_rows.push(AgentForwardRow { id: "other1", port: 4000u16, name: "", is_public: false, tag: .Some(MachineForwardTag { p4: 1u64, pi: "other-pi", opened: by_person.clone() }), url: .None, public_url: .None })
+    let listed = mc.read()
+    assert listed.forwards[1].opened == .None && listed.forwards[2].opened == .None
+    mc.close("byhand1")?
+    assert mc.read().forwards.len() == 2u64
+
+    // #4818 & #4819: unchanged refresh emits nothing; changing 1 emits minimal SpliceForwards
+    let ev_none = mc.refresh()
+    assert ev_none.is_none()
+    let _ = mc.set_public(f1.forward, false)?
+    let last_ev = mc.published_events[mc.published_events.len() - 1u64]
+    assert last_ev.ops.len() == 1u64
+    assert last_ev.ops[0] is .SpliceForwards { start: 0u64, remove_count: 1u64, .. }
+
+    // #4820: old agent without forwards feature, signedOut
+    mc.with_forwards_feature = false
+    let old = mc.read()
+    assert old.status is .Unavailable { problem: p_old } && p_old.key == "machineNoForwards"
+    mc.signed_in = false
+    let out = mc.read()
+    assert out.status is .Unavailable { problem: p_so } && p_so.key == "forwardsSignedOut" && out.forwards.is_empty()
+
+    // #4821: offline machine
+    mc.signed_in = true
+    mc.with_forwards_feature = true
+    mc.online = false
+    let off = mc.read()
+    assert off.status is .Unavailable { problem: p_off } && p_off.key == "machineOffline" && off.forwards.is_empty()
+}
+
+// ============================================================================
+// 13. account-machines.test.tsx (#4705–#4714)
+// ============================================================================
+
+test "parity(radius): [account-machines.test.tsx] #4705 #4706 #4707 #4708 #4709 #4710 #4711 #4712 #4713 #4714 row diff, monotonic enroll codes, refusal drops, focus handoff, error isolation" {
+    // #4705: 20 machines, flipping 1 renders only that 1
+    let first: Vec<RadiusMachineRow> = []
+    let next: Vec<RadiusMachineRow> = []
+    for i in 0..20u64 {
+        first.push(t_make_machine_row(i, "online", .None))
+        next.push(t_make_machine_row(i, if i == 0u64 { "offline" } else { "online" }, .None))
+    }
+    let changed = diff_changed_machine_rows(first, next)
+    assert changed == ["00000000-0000-0000-0000-000000000000"]
+
+    // #4706 #4707 #4708 #4709: fresh code per open, late code/refusal ignored, error + New code retry
+    let am = AccountMachinesState.new([t_make_machine_row(1u64, "online", .None), t_make_machine_row(2u64, "online", .None)])
+    let a1 = am.open_enroll_sheet()
+    am.close_enroll_sheet()
+    let a2 = am.open_enroll_sheet()
+    assert a2 > a1
+    assert am.resolve_enroll(a2, .Ok(EnrollmentOffer { code: "code-2", sh: "sh -- code-2", ps1: "" }))
+    assert !am.resolve_enroll(a1, .Ok(EnrollmentOffer { code: "code-1", sh: "sh -- code-1", ps1: "" }))
+    assert !am.resolve_enroll(a1, .Err("first opening failed"))
+    assert am.enroll_result == .Some(.Ok(EnrollmentOffer { code: "code-2", sh: "sh -- code-2", ps1: "" }))
+    let a3 = am.request_new_code()
+    assert am.resolve_enroll(a3, .Err("Radius refused the enrollment."))
+    assert am.enroll_result == .Some(.Err("Radius refused the enrollment."))
+    let a4 = am.request_new_code()
+    assert am.resolve_enroll(a4, .Ok(EnrollmentOffer { code: "code-4", sh: "sh -- code-4", ps1: "" }))
+
+    // #4710: refusal dropped when sync adds machine, stays dropped if deleted by hand later
+    am.fail_add_machine("00000000-0000-0000-0000-000000000001", "Machine unavailable.")
+    assert am.all_errors() == ["Machine unavailable."]
+    let _ = am.update_rows([t_make_machine_row(1u64, "online", .Made), t_make_machine_row(2u64, "online", .None)])
+    assert am.all_errors().is_empty()
+    let _ = am.update_rows([t_make_machine_row(1u64, "online", .Deleted), t_make_machine_row(2u64, "online", .None)])
+    assert am.all_errors().is_empty()
+
+    // #4711: focus hands from disappearing Add to next Add, then Add a machine
+    let fm = AccountMachinesState.new([
+        t_make_machine_row(1u64, "online", .None),
+        t_make_machine_row(2u64, "online", .Made),
+        t_make_machine_row(3u64, "online", .Deleted),
+    ])
+    fm.focus = .AddButton { server: "00000000-0000-0000-0000-000000000001" }
+    let _ = fm.update_rows([
+        t_make_machine_row(1u64, "online", .Made),
+        t_make_machine_row(2u64, "online", .Made),
+        t_make_machine_row(3u64, "online", .Deleted),
+    ])
+    assert fm.focus == .AddButton { server: "00000000-0000-0000-0000-000000000003" }
+    let _ = fm.update_rows([
+        t_make_machine_row(1u64, "online", .Made),
+        t_make_machine_row(2u64, "online", .Made),
+        t_make_machine_row(3u64, "online", .Made),
+    ])
+    assert fm.focus == .AddMachineButton
+
+    // #4712: leaves focus where owner moved it before sync removed Add
+    let fm2 = AccountMachinesState.new([t_make_machine_row(1u64, "online", .None)])
+    fm2.focus = .Other { name: "Name textbox" }
+    let _ = fm2.update_rows([t_make_machine_row(1u64, "online", .Made)])
+    assert fm2.focus == .Other { name: "Name textbox" }
+
+    // #4713 & #4714: per-machine error isolation; sync pending leaves Add pressable
+    let pm = AccountMachinesState.new([t_make_machine_row(1u64, "online", .None), t_make_machine_row(2u64, "online", .None)])
+    pm.begin_set_sync()
+    assert pm.sync_pending && pm.can_add_machine("00000000-0000-0000-0000-000000000001")
+    pm.begin_add_machine("00000000-0000-0000-0000-000000000001")
+    assert pm.can_add_machine("00000000-0000-0000-0000-000000000002")
+    pm.fail_add_machine("00000000-0000-0000-0000-000000000002", "Second machine unavailable.")
+    pm.fail_add_machine("00000000-0000-0000-0000-000000000001", "First machine unavailable.")
+    assert pm.all_errors() == ["First machine unavailable.", "Second machine unavailable."]
+    pm.finish_set_sync(true)
+    let _ = pm.update_rows([t_make_machine_row(1u64, "online", .Made), t_make_machine_row(2u64, "online", .Made)])
+    assert pm.all_errors().is_empty()
+}
+
+// ============================================================================
+// 14. account-remote.component.test.tsx (#4715–#4720) & account-remote.test.ts (#4721)
+// ============================================================================
+
+test "parity(radius): [account-remote.component.test.tsx] #4715 #4716 #4717 #4718 #4719 #4720 remote status, unicode name normalization, validation, draft independence, admin read-only, online lifecycle" {
+    // #4715: 403 refusal shows offline remoteNotEnabled while switch stays on
+    let rm = AccountRemoteState.new("host-box", true)
+    rm.set_remote(true)
+    assert rm.remote_on && rm.status == .Connecting
+    rm.on_relay_refused(403u16)
+    assert rm.remote_on && rm.status == .Offline { problem: radius_problem("remoteNotEnabled", "Radius answered 403") }
+
+    // #4716: name trim, save, clear back to device name
+    let r2 = AccountRemoteState.new("host-box", true)
+    assert r2.effective_name() == "host-box" && !r2.name_save_enabled()
+    r2.type_name(" Desk ")
+    let d1 = r2.begin_submit_name()
+    assert d1 == .Some(" Desk ")
+    r2.finish_submit_name_ok(" Desk ", .Some("Desk"))
+    assert r2.chosen_name == .Some("Desk") && !r2.name_save_enabled()
+    r2.type_name("")
+    let d2 = r2.begin_submit_name()
+    assert d2 == .Some("")
+    r2.finish_submit_name_ok("", .None)
+    assert r2.chosen_name == .None && r2.effective_name() == "host-box"
+
+    // #4717: Unicode code points (𐐀 counts as 1), collapses controls/format chars, submits only changed name
+    let prefix = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" // 59 'a'
+    let raw = "  ${prefix}\u{0007}b\u{200b}   𐐀  "
+    let norm = collapse_remote_name(raw)
+    assert unicode_code_point_count(norm) == 63u64
+    let r3 = AccountRemoteState.new("host-box", true)
+    r3.type_name(raw)
+    assert r3.name_save_enabled()
+    let sub = r3.begin_submit_name()
+    assert sub.is_some()
+    r3.finish_submit_name_ok(raw, .Some(norm.clone()))
+    r3.type_name("${prefix}    b\u{200b}𐐀")
+    assert !r3.name_save_enabled()
+    assert r3.begin_submit_name() == .None
+
+    // #4718: validates > 63 before submit; keeps failed edit for retry
+    let r4 = AccountRemoteState.new("host-box", true)
+    r4.type_name("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") // 64
+    assert !r4.name_save_enabled()
+    assert r4.name_validation_error() == .Some("Use at most 63 characters for the name.")
+    assert r4.begin_submit_name() == .None
+    r4.type_name("Desk")
+    let sub4 = r4.begin_submit_name()
+    assert sub4 == .Some("Desk")
+    r4.finish_submit_name_err("Could not rename this Pi.")
+    assert r4.displayed_name() == "Desk" && r4.name_save_enabled()
+    let sub4b = r4.begin_submit_name()
+    assert sub4b == .Some("Desk")
+    r4.finish_submit_name_ok("Desk", .Some("Desk"))
+    assert r4.name_error == .None && !r4.name_save_enabled()
+
+    // #4719: newer typing and remote switch remain independent while saving name
+    let r5 = AccountRemoteState.new("host-box", true)
+    r5.type_name("Desk")
+    let sub5 = r5.begin_submit_name()
+    assert sub5 == .Some("Desk")
+    r5.type_name("Desktop")
+    r5.set_remote(true)
+    assert r5.remote_on
+    r5.finish_submit_name_ok("Desk", .Some("Desk"))
+    assert r5.displayed_name() == "Desktop" && r5.name_save_enabled()
+
+    // #4720: non-owner Admin cannot edit name or toggle switch
+    let ra = AccountRemoteState.new("host-box", false)
+    ra.type_name("Nope")
+    ra.set_remote(true)
+    assert !ra.remote_on && ra.draft == .None && !ra.name_save_enabled()
+
+    // #4721: full remote lifecycle names Pi on connect, shows shell page online, clears on off
+    let r6 = AccountRemoteState.new("host-box", true)
+    r6.type_name("Desk")
+    let _ = r6.begin_submit_name()
+    r6.finish_submit_name_ok("Desk", .Some("Desk"))
+    let connect_url = remote_connect_url("https://radius.pi.dev", "00000000-0000-4000-8000-000000000001", r6.chosen_name, r6.device_name)
+    assert connect_url.contains("?name=Desk")
+    r6.set_remote(true)
+    r6.on_relay_online("https://radius.pi.dev", .None, "org-1", "00000000-0000-4000-8000-000000000001")
+    assert r6.status == .Online { url: .Some("https://radius.earendil.com/pi/org-1/00000000-0000-4000-8000-000000000001") }
+    r6.set_remote(false)
+    assert r6.status == .Off
+}
+
+// ============================================================================
+// 15. account-settings.test.tsx (#4722–#4727)
+// ============================================================================
+
+test "parity(radius): [account-settings.test.tsx] #4722 #4723 #4724 #4725 #4726 #4727 policy locks, independent switch errors, port forwards link, admin read-only, below-Pi inherited read-only" {
+    // #4722: lock fixes only models switch
+    let s1 = AccountSettingsState {
+        is_owner: true,
+        read_only_below_pi: false,
+        signed_in: true,
+        user: .Some("Ann"),
+        organization: "Acme",
+        pi_workspace: "pi-1",
+        account_thing: "acct-1",
+        this_device_thing: .Some("dev-1"),
+        can_see_this_device: true,
+        locked: LockedSwitches { sync: false, models: true, tools: false, remote: false },
+        lock_by: .Some("device policy"),
+        models_on: true,
+        tools_on: false,
+        models_error: .None,
+        tools_error: .None,
+    }
+    assert s1.switch_read_only("models")
+    assert !s1.switch_read_only("tools")
+    assert !s1.switch_read_only("sync")
+    assert !s1.switch_read_only("remote")
+
+    // #4723: models and tools keep saved values and own their errors independently
+    s1.fail_tools_switch("Tools failed.")
+    s1.fail_models_switch("Models failed.")
+    assert s1.models_on && !s1.tools_on
+    assert s1.models_error == .Some("Models failed.")
+    assert s1.tools_error == .Some("Tools failed.")
+
+    // #4724: port forwards link gated strictly on This device visibility (even signed out)
+    let s_out = AccountSettingsState {
+        is_owner: false,
+        read_only_below_pi: false,
+        signed_in: false,
+        user: .None,
+        organization: "Acme",
+        pi_workspace: "pi-1",
+        account_thing: "acct-1",
+        this_device_thing: .Some("dev-1"),
+        can_see_this_device: true,
+        locked: LockedSwitches.none(),
+        lock_by: .None,
+        models_on: false,
+        tools_on: false,
+        models_error: .None,
+        tools_error: .None,
+    }
+    assert s_out.port_forwards_href() == .Some("/at/w/pi-1/t/dev-1/settings")
+    s_out.can_see_this_device = false
+    assert s_out.port_forwards_href() == .None
+
+    // #4725: non-owner Admin signed out sees owner-only note and no sign-in
+    assert s_out.show_owner_only_note() && !s_out.show_sign_in()
+
+    // #4726: non-owner Admin signed in sees switches read-only, no enroll/add
+    let s_adm = AccountSettingsState {
+        is_owner: false,
+        read_only_below_pi: false,
+        signed_in: true,
+        user: .Some("Ann"),
+        organization: "Acme",
+        pi_workspace: "pi-1",
+        account_thing: "acct-1",
+        this_device_thing: .None,
+        can_see_this_device: false,
+        locked: LockedSwitches.none(),
+        lock_by: .None,
+        models_on: true,
+        tools_on: true,
+        models_error: .None,
+        tools_error: .None,
+    }
+    assert s_adm.switch_read_only("models") && s_adm.switch_read_only("tools") && s_adm.switch_read_only("sync")
+    assert !s_adm.show_enroll_and_add()
+
+    // #4727: below-Pi view is read-only for owner with where_it_lives link and no gateway URL
+    let s_below = AccountSettingsState {
+        is_owner: true,
+        read_only_below_pi: true,
+        signed_in: true,
+        user: .Some("Ann"),
+        organization: "Acme",
+        pi_workspace: "pi-1",
+        account_thing: "acct-1",
+        this_device_thing: .None,
+        can_see_this_device: false,
+        locked: LockedSwitches.none(),
+        lock_by: .None,
+        models_on: true,
+        tools_on: true,
+        models_error: .None,
+        tools_error: .None,
+    }
+    assert s_below.signed_in_display() == "Ann (Acme)"
+    assert !s_below.signed_in_display().contains("http")
+    assert s_below.where_it_lives_href() == "/at/w/pi-1/t/acct-1/settings"
+    assert !s_below.show_sign_out() && !s_below.show_sign_in() && !s_below.show_enroll_and_add()
+    assert s_below.switch_read_only("models") && s_below.switch_read_only("tools") && s_below.switch_read_only("sync")
+}
+
+// ============================================================================
+// 16. address-parts.component.test.tsx (#4728–#4734) & address-parts.test.ts (#4735)
+// ============================================================================
+
+test "parity(radius): [address-parts.component.test.tsx] #4728 #4729 #4730 #4731 #4732 #4733 #4734 device & offer slot views across all states" {
+    let settings = "/at/w/pi-1/t/acct-1/settings"
+    let page_url = "https://radius.earendil.com/pi/org-1/00000000-0000-4000-8000-000000000001"
+
+    // #4728: owner online with URL -> RadiusPage with Copy + QR
+    assert address_device_slot_view(true, true, false, .Online { url: .Some(page_url.clone()) }, settings)
+        == .RadiusPage { url: page_url.clone(), copyable: true, has_qr: true }
+
+    // #4729 & #4735: owner off signed-in unlocked -> TurnOnInPlace -> Connecting -> RadiusPage
+    assert address_device_slot_view(true, true, false, .Off, settings) == .TurnOnInPlace
+    assert address_offer_slot_view(true, true, false, .Off, settings) == .TurnOnInPlace
+    assert address_device_slot_view(true, true, false, .Connecting, settings) == .Connecting
+    assert address_offer_slot_view(true, true, false, .Connecting, settings) == .Connecting
+    assert address_device_slot_view(true, true, false, .Online { url: .Some(page_url.clone()) }, settings)
+        == .RadiusPage { url: page_url.clone(), copyable: true, has_qr: true }
+
+    // #4730: signed out -> LinkToSettings in both
+    assert address_device_slot_view(true, false, false, .Off, settings) == .LinkToSettings { href: settings.clone() }
+    assert address_offer_slot_view(true, false, false, .Off, settings) == .LinkToSettings { href: settings.clone() }
+
+    // #4731: locked -> LinkToSettings in both
+    assert address_device_slot_view(true, true, true, .Off, settings) == .LinkToSettings { href: settings.clone() }
+    assert address_offer_slot_view(true, true, true, .Off, settings) == .LinkToSettings { href: settings.clone() }
+
+    // #4732: online with no shell URL -> LinkToSettings in both
+    assert address_device_slot_view(true, true, false, .Online { url: .None }, settings) == .LinkToSettings { href: settings.clone() }
+    assert address_offer_slot_view(true, true, false, .Online { url: .None }, settings) == .LinkToSettings { href: settings.clone() }
+
+    // #4733: offline -> LinkToSettings in both
+    let off_st = RemoteStatus.Offline { problem: radius_problem("remoteFailed", "Radius answered 503") }
+    assert address_device_slot_view(true, true, false, off_st.clone(), settings) == .LinkToSettings { href: settings.clone() }
+    assert address_offer_slot_view(true, true, false, off_st, settings) == .LinkToSettings { href: settings.clone() }
+
+    // #4734: non-owner Admin -> Hidden even when online
+    assert address_device_slot_view(false, true, false, .Online { url: .Some(page_url.clone()) }, settings) == .Hidden
+    assert address_offer_slot_view(false, true, false, .Online { url: .Some(page_url) }, settings) == .Hidden
+}
+
+// ============================================================================
+// 17. machine-settings.component.test.tsx (#4822–#4824)
+// ============================================================================
+
+test "parity(radius): [machine-settings.component.test.tsx] #4822 #4823 #4824 live machine listing state, remove confirm withdrawal, listing failure" {
+    let sid = "00000000-0000-0000-0000-000000000001"
+    let ms = MachineSettingsState.new(sid, false)
+
+    // #4822: live online -> offline -> gone
+    ms.apply_listing([RadiusMachineRow { server: sid.clone(), name: "Build box", status: "online", last_seen_at: "2026-12-29T10:00:00Z", in_pi: .Made }], .None)
+    assert ms.at_radius == .Online && ms.show_remove_button()
+    ms.apply_listing([RadiusMachineRow { server: sid, name: "Build box", status: "offline", last_seen_at: "2026-12-29T10:00:00Z", in_pi: .Made }], .None)
+    assert ms.at_radius == .Offline { last_seen_at: "2026-12-29T10:00:00Z" }
+
+    // #4823: Remove confirm names machine and withdraws when machine leaves Radius
+    ms.open_remove_confirm(.Some("Build box"))
+    assert ms.remove_confirm_open && ms.remove_confirm_title == .Some("Remove “Build box” from Radius?")
+    ms.apply_listing([], .None)
+    assert ms.at_radius == .Gone && !ms.remove_confirm_open && !ms.show_remove_button()
+
+    // #4824: listing failure clears claimed state and surfaces problem details
+    ms.apply_listing([], .Some(radius_problem("radiusFailed", "Radius answered 500")))
+    assert ms.at_radius == .Unknown
+    assert ms.listing_problem == .Some(radius_problem("radiusFailed", "Radius answered 500"))
+}
