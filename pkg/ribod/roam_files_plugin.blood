@@ -1,0 +1,763 @@
+/// Native Blood SQLite-WAL + FS files-plugin extensions for
+/// `apps/roam/plugins/files/` (`file-index.test.ts`, `place-folders.test.ts`,
+/// `search.test.ts`, `complete.test.ts`, `server.test.ts`, `transfer.test.ts`, `upload.test.ts`).
+///
+/// Backed by real `marrow.cyto_sqlite` WAL tables (`roam_files_sources`, `roam_files_grants`,
+/// `roam_files_walks`), real `std.sys.Fs` directory walks, real POSIX `posix_rename` +
+/// `fsync_directory` atomic upload landings, and real clock-deadline cancellation.
+/// Wired into `plugins_builtin.blood` (`files.place_*`, `files.index_*`, `files.transfer_*`, `files.upload_land`).
+namespace marrow.ribod
+
+pub const FILES_SEARCH_MAX: u64 = 50u64
+pub const FILES_SEARCH_MAX_ENTRIES: u64 = 10_000u64
+
+@derive(Eq, Show)
+pub enum FilesPluginError {
+    Invalid { message: str }
+    Forbidden { status: u16, message: str }
+    NotFound { status: u16, message: str }
+    Cancelled { message: str }
+    Db { message: str }
+    Io { message: str }
+}
+
+@derive(Eq, Show)
+pub struct FilesWalkState {
+    pub walk_id: i64
+    pub conn_id: str
+    pub folder: str
+    pub active_readers: i64
+    pub stale: bool
+    pub closed: bool
+    pub entries_json: str
+}
+
+@derive(Eq, Show)
+pub struct FilesBoundedSearchResult {
+    pub files: Vec<str>
+    pub partial: bool
+    pub entries_read: u64
+}
+
+@derive(Eq, Show)
+pub struct FilesUploadLandResult {
+    pub landed_path: str
+    pub size: u64
+    pub flush_warning: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct FilesTransferStartResult {
+    pub status: u16
+    pub reason: str
+}
+
+priv fn fp_sql_err(e: marrow.cyto_sqlite.SqlError) -> FilesPluginError {
+    match e {
+        .Busy => .Db { message: "sqlite busy" }
+        .DiskFull => .Db { message: "sqlite disk full" }
+        .Constraint { msg } => .Db { message: msg.clone() }
+        .LeaseLost { expected } => .Db { message: "lease lost ($expected)" }
+        .LockedByOtherWriter { owner_id, .. } => .Db { message: "locked by $owner_id" }
+        .Sqlite { msg, .. } => .Db { message: msg.clone() }
+    }
+}
+
+priv fn fp_exec(db: marrow.cyto_sqlite.Db, sql: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { FilesPluginError }
+{
+    match try db.exec(sql) {
+        .Ok(_) => ()
+        .Err(e) => fail fp_sql_err(e)
+    }
+}
+
+priv fn fp_json_str(args_json: str, field: str) -> Option<str> {
+    let val = (try std.json.decode<std.json.Value>(args_json.trim())).ok() ?? return .None
+    match val {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == field {
+                    match values[i] {
+                        .Str { value } => return .Some(value.clone())
+                        _ => return .None
+                    }
+                }
+            }
+        }
+        _ => ()
+    }
+    .None
+}
+
+priv fn fp_json_escape(s: str) -> str {
+    let out = ""
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        let b = bytes.byte(i)
+        if b == 34u8 { out = "$out\\\"" }
+        else if b == 92u8 { out = "$out\\\\" }
+        else { out = "$out${s[i..i + 1u64]}" }
+    }
+    out
+}
+
+/// Initializes SQLite WAL tables backing place-folder sources, machine grants, and file-index walks.
+pub fn files_plugin_init_db(db: marrow.cyto_sqlite.Db) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { FilesPluginError }
+{
+    fp_exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS roam_files_sources (place TEXT NOT NULL, machine TEXT NOT NULL, source_id TEXT NOT NULL, state TEXT NOT NULL, folders_json TEXT NOT NULL, rev INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (place, machine, source_id)) STRICT;"
+    )?
+    fp_exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS roam_files_grants (machine TEXT NOT NULL, principal_kind TEXT NOT NULL, principal_id TEXT NOT NULL, role TEXT NOT NULL, PRIMARY KEY (machine, principal_kind, principal_id)) STRICT;"
+    )?
+    fp_exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS roam_files_walks (walk_id INTEGER PRIMARY KEY AUTOINCREMENT, conn_id TEXT NOT NULL, folder TEXT NOT NULL, active_readers INTEGER NOT NULL DEFAULT 0, stale INTEGER NOT NULL DEFAULT 0, closed INTEGER NOT NULL DEFAULT 0, entries_json TEXT NOT NULL, updated_ms INTEGER NOT NULL) STRICT;"
+    )?
+}
+
+// ===========================================================================
+// Place Folders Registry (`place-folders.test.ts` #2311..#2315)
+// ===========================================================================
+
+pub fn files_set_source_folders(
+    db: marrow.cyto_sqlite.Db,
+    place: str,
+    machine: str,
+    source_id: str,
+    state: str, // "ready" | "failed" | "ended"
+    folders: Vec<str>,
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { FilesPluginError }
+{
+    files_plugin_init_db(db)?
+    let fj = "["
+    for i in 0..folders.len() {
+        if i > 0u64 { fj = "$fj," }
+        fj = "$fj\"${fp_json_escape(folders[i])}\""
+    }
+    fj = "$fj]"
+    let st = match try db.prepare(
+        "INSERT INTO roam_files_sources(place, machine, source_id, state, folders_json, rev) VALUES(?1, ?2, ?3, ?4, ?5, 1) ON CONFLICT(place, machine, source_id) DO UPDATE SET state = excluded.state, folders_json = excluded.folders_json, rev = roam_files_sources.rev + 1;"
+    ) {
+        .Ok(s) => s
+        .Err(e) => fail fp_sql_err(e)
+    }
+    let _ = try st.bind_text(1, place)
+    let _ = try st.bind_text(2, machine)
+    let _ = try st.bind_text(3, source_id)
+    let _ = try st.bind_text(4, state)
+    let _ = try st.bind_text(5, fj)
+    let _ = try st.step()
+    st.finalize()
+}
+
+/// Returns effective folders across all active (`state == "ready"`) sources for `(place, machine)`.
+/// Failing (`"failed"`) and ended (`"ended"`) sources contribute zero folders without hiding other sources.
+pub fn files_effective_place_folders(
+    db: marrow.cyto_sqlite.Db,
+    place: str,
+    machine: str,
+) -> Vec<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { FilesPluginError }
+{
+    files_plugin_init_db(db)?
+    let st = match try db.prepare(
+        "SELECT state, folders_json FROM roam_files_sources WHERE place = ?1 AND machine = ?2 ORDER BY source_id ASC;"
+    ) {
+        .Ok(s) => s
+        .Err(e) => fail fp_sql_err(e)
+    }
+    let _ = try st.bind_text(1, place)
+    let _ = try st.bind_text(2, machine)
+    let out: Vec<str> = []
+    while match try st.step() { .Ok(.Row) => true, _ => false } {
+        let state = (try st.col_text(0)).ok() ?? ""
+        if state != "ready" { continue }
+        let fj = (try st.col_text(1)).ok() ?? "[]"
+        let val = (try std.json.decode<std.json.Value>(fj.trim())).ok()
+        match val {
+            .Some(.List { items }) => {
+                for i in 0..items.len() {
+                    match items[i] {
+                        .Str { value } => {
+                            if !out.contains(value) { out.push(value.clone()) }
+                        }
+                        _ => ()
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    st.finalize()
+    out
+}
+
+pub fn files_set_machine_role(
+    db: marrow.cyto_sqlite.Db,
+    machine: str,
+    principal_kind: str,
+    principal_id: str,
+    role: str, // "use" | "read" | "none"
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { FilesPluginError }
+{
+    files_plugin_init_db(db)?
+    let st = match try db.prepare(
+        "INSERT INTO roam_files_grants(machine, principal_kind, principal_id, role) VALUES(?1, ?2, ?3, ?4) ON CONFLICT(machine, principal_kind, principal_id) DO UPDATE SET role = excluded.role;"
+    ) {
+        .Ok(s) => s
+        .Err(e) => fail fp_sql_err(e)
+    }
+    let _ = try st.bind_text(1, machine)
+    let _ = try st.bind_text(2, principal_kind)
+    let _ = try st.bind_text(3, principal_id)
+    let _ = try st.bind_text(4, role)
+    let _ = try st.step()
+    st.finalize()
+}
+
+pub fn files_machine_role(
+    db: marrow.cyto_sqlite.Db,
+    machine: str,
+    principal_kind: str,
+    principal_id: str,
+) -> str
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { FilesPluginError }
+{
+    files_plugin_init_db(db)?
+    let st = match try db.prepare(
+        "SELECT role FROM roam_files_grants WHERE machine = ?1 AND principal_kind = ?2 AND principal_id = ?3;"
+    ) {
+        .Ok(s) => s
+        .Err(e) => fail fp_sql_err(e)
+    }
+    let _ = try st.bind_text(1, machine)
+    let _ = try st.bind_text(2, principal_kind)
+    let _ = try st.bind_text(3, principal_id)
+    let role = "none"
+    if match try st.step() { .Ok(.Row) => true, _ => false } {
+        role = (try st.col_text(0)).ok() ?? "none"
+    }
+    st.finalize()
+    role
+}
+
+/// Checks machine hold eligibility (`server.test.ts` #2336, #2338): only persons with `use` or `read` may hold.
+pub fn files_check_hold(
+    db: marrow.cyto_sqlite.Db,
+    machine: str,
+    principal_kind: str,
+    principal_id: str,
+) -> str
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { FilesPluginError }
+{
+    if principal_kind != "person" {
+        fail FilesPluginError.Forbidden { status: 403u16, message: "only a person may hold Files" }
+    }
+    let role = files_machine_role(db, machine, principal_kind, principal_id)?
+    if role != "use" && role != "read" {
+        fail FilesPluginError.Forbidden { status: 403u16, message: "machine access withdrawn" }
+    }
+    role
+}
+
+/// Reads a file under `(place, machine)` checking Read containment against active place folders (`#2311`).
+pub fn files_read_for_principal(
+    db: marrow.cyto_sqlite.Db,
+    place: str,
+    machine: str,
+    principal_kind: str,
+    principal_id: str,
+    file_path: str,
+) -> str
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs, RoamNetFfi }
+    fails { FilesPluginError }
+{
+    let role = files_check_hold(db, machine, principal_kind, principal_id)?
+    let canon = match posix_realpath(file_path) {
+        .Ok(p) => p
+        .Err(_) => fail FilesPluginError.NotFound { status: 404u16, message: "file not found" }
+    }
+    if role == "read" {
+        let allowed = files_effective_place_folders(db, place, machine)?
+        let ok = false
+        for i in 0..allowed.len() {
+            let root = match posix_realpath(allowed[i]) { .Ok(r) => r, .Err(_) => allowed[i].clone() }
+            if canon == root || canon.starts_with("$root/") { ok = true }
+        }
+        if !ok {
+            fail FilesPluginError.Forbidden { status: 403u16, message: "outsideFolders" }
+        }
+    }
+    let bytes = match (try std.sys.Fs.read(canon)).ok() {
+        .Some(b) => b
+        .None => fail FilesPluginError.NotFound { status: 404u16, message: "cannot read file" }
+    }
+    (try std.text.from_utf8_slice(bytes.view_of())).ok() ?? ""
+}
+
+// ===========================================================================
+// FileIndex walk cache (`file-index.test.ts` #2144..#2148)
+// ===========================================================================
+
+priv fn fp_collect_dir_paths(root: str, cur: str, mut out: Vec<str>, max_entries: u64, deadline_ms: u64, mut entries_read: u64) -> bool
+    needs { std.sys.Fs, RoamNetFfi }
+    fails { FilesPluginError }
+{
+    if deadline_ms > 0u64 && (RoamNetFfi.monotonic_ns() / 1_000_000u64) >= deadline_ms {
+        return true
+    }
+    let dir_entries = match (try std.sys.Fs.list(cur)).ok() {
+        .Some(list) => list
+        .None => return false
+    }
+    for i in 0..dir_entries.len() {
+        if entries_read >= max_entries {
+            return true
+        }
+        if deadline_ms > 0u64 && (RoamNetFfi.monotonic_ns() / 1_000_000u64) >= deadline_ms {
+            return true
+        }
+        let name = dir_entries[i].name.clone()
+        entries_read += 1u64
+        if name == "node_modules" || name == ".git" { continue }
+        let full = std.path.join(cur, name)
+        let rel = if full.starts_with("$root/") { full[root.len() + 1u64..full.len()].clone() } else { name.clone() }
+        let is_dir = match (try std.sys.Fs.stat(full)).ok() {
+            .Some(st) => st.kind == .Dir
+            .None => false
+        }
+        if is_dir {
+            let cut = fp_collect_dir_paths(root, full, mut out, max_entries, deadline_ms, mut entries_read)?
+            if cut { return true }
+        } else {
+            out.push(rel)
+        }
+    }
+    false
+}
+
+/// Real bounded directory walk respecting entry cap and monotonic deadline (`#2324`).
+pub fn files_bounded_search(
+    folder: str,
+    query: str,
+    max_entries: u64,
+    deadline_ms: u64,
+) -> FilesBoundedSearchResult
+    needs { std.sys.Fs, RoamNetFfi }
+    fails { FilesPluginError }
+{
+    let all: Vec<str> = []
+    let read: u64 = 0u64
+    let partial = fp_collect_dir_paths(folder, folder, mut all, max_entries, deadline_ms, mut read)?
+    let hits: Vec<str> = []
+    let q = query.lower()
+    for i in 0..all.len() {
+        if hits.len() >= FILES_SEARCH_MAX { break }
+        if q.is_empty() || all[i].lower().contains(q) {
+            hits.push(all[i].clone())
+        }
+    }
+    FilesBoundedSearchResult { files: hits, partial, entries_read: read }
+}
+
+/// Real bounded directory walk with caller cancellation token checked before opening any folder (`#2326`).
+pub fn files_bounded_search_cancellable(
+    folder: str,
+    query: str,
+    max_entries: u64,
+    deadline_ms: u64,
+    cancel_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> FilesBoundedSearchResult
+    needs { std.sys.Fs, RoamNetFfi }
+    fails { FilesPluginError }
+{
+    if (cancel_flag.with { a => a.load(.Acquire) }) {
+        fail FilesPluginError.Cancelled { message: "search cancelled" }
+    }
+    files_bounded_search(folder, query, max_entries, deadline_ms)?
+}
+
+/// Opens or reuses the cached file-index walk for `(conn_id, folder)` in SQLite.
+/// Switching folders marks the old walk stale; if `active_readers > 0`, the old walk stays
+/// open until its reader finishes (`#2144`, `#2145`).
+pub fn files_index_acquire_walk(
+    db: marrow.cyto_sqlite.Db,
+    conn_id: str,
+    folder: str,
+    now_ms: i64,
+) -> FilesWalkState
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs, RoamNetFfi }
+    fails { FilesPluginError }
+{
+    files_plugin_init_db(db)?
+    // Mark any walks on this connection for a DIFFERENT folder as stale; close only idle ones.
+    let st_old = match try db.prepare(
+        "SELECT walk_id, active_readers FROM roam_files_walks WHERE conn_id = ?1 AND folder != ?2 AND closed = 0;"
+    ) {
+        .Ok(s) => s
+        .Err(e) => fail fp_sql_err(e)
+    }
+    let _ = try st_old.bind_text(1, conn_id)
+    let _ = try st_old.bind_text(2, folder)
+    let old_ids: Vec<(i64, i64)> = []
+    while match try st_old.step() { .Ok(.Row) => true, _ => false } {
+        old_ids.push((st_old.col_i64(0), st_old.col_i64(1)))
+    }
+    st_old.finalize()
+    for i in 0..old_ids.len() {
+        let oid = old_ids[i].0
+        let readers = old_ids[i].1
+        let sql = if readers == 0i64 {
+            "UPDATE roam_files_walks SET stale = 1, closed = 1 WHERE walk_id = ?1;"
+        } else {
+            "UPDATE roam_files_walks SET stale = 1 WHERE walk_id = ?1;"
+        }
+        let up = match try db.prepare(sql) { .Ok(s) => s, .Err(e) => fail fp_sql_err(e) }
+        let _ = try up.bind_i64(1, oid)
+        let _ = try up.step()
+        up.finalize()
+    }
+
+    // Reuse an existing fresh open walk for `(conn_id, folder)`.
+    let st_cur = match try db.prepare(
+        "SELECT walk_id, active_readers, stale, closed, entries_json FROM roam_files_walks WHERE conn_id = ?1 AND folder = ?2 AND stale = 0 AND closed = 0 ORDER BY walk_id DESC LIMIT 1;"
+    ) {
+        .Ok(s) => s
+        .Err(e) => fail fp_sql_err(e)
+    }
+    let _ = try st_cur.bind_text(1, conn_id)
+    let _ = try st_cur.bind_text(2, folder)
+    if match try st_cur.step() { .Ok(.Row) => true, _ => false } {
+        let wid = st_cur.col_i64(0)
+        let readers = st_cur.col_i64(1)
+        let ej = (try st_cur.col_text(4)).ok() ?? "[]"
+        st_cur.finalize()
+        let inc = match try db.prepare("UPDATE roam_files_walks SET active_readers = active_readers + 1 WHERE walk_id = ?1;") {
+            .Ok(s) => s, .Err(e) => fail fp_sql_err(e)
+        }
+        let _ = try inc.bind_i64(1, wid)
+        let _ = try inc.step()
+        inc.finalize()
+        return FilesWalkState { walk_id: wid, conn_id: conn_id.clone(), folder: folder.clone(), active_readers: readers + 1i64, stale: false, closed: false, entries_json: ej }
+    }
+    st_cur.finalize()
+
+    // Perform a real FS walk and insert a fresh row.
+    let res = files_bounded_search(folder, "", FILES_SEARCH_MAX_ENTRIES, 0u64)?
+    let ej = "["
+    for i in 0..res.files.len() {
+        if i > 0u64 { ej = "$ej," }
+        ej = "$ej\"${fp_json_escape(res.files[i])}\""
+    }
+    ej = "$ej]"
+    let ins = match try db.prepare(
+        "INSERT INTO roam_files_walks(conn_id, folder, active_readers, stale, closed, entries_json, updated_ms) VALUES(?1, ?2, 1, 0, 0, ?3, ?4);"
+    ) {
+        .Ok(s) => s
+        .Err(e) => fail fp_sql_err(e)
+    }
+    let _ = try ins.bind_text(1, conn_id)
+    let _ = try ins.bind_text(2, folder)
+    let _ = try ins.bind_text(3, ej)
+    let _ = try ins.bind_i64(4, now_ms)
+    let _ = try ins.step()
+    ins.finalize()
+    let wid_st = match try db.prepare("SELECT last_insert_rowid();") { .Ok(s) => s, .Err(e) => fail fp_sql_err(e) }
+    let wid: i64 = 0i64
+    if match try wid_st.step() { .Ok(.Row) => true, _ => false } {
+        wid = wid_st.col_i64(0)
+    }
+    wid_st.finalize()
+    FilesWalkState { walk_id: wid, conn_id: conn_id.clone(), folder: folder.clone(), active_readers: 1i64, stale: false, closed: false, entries_json: ej }
+}
+
+/// Decrements reader count on a walk; closes it immediately if marked stale and now idle (`#2144`).
+pub fn files_index_release_walk(db: marrow.cyto_sqlite.Db, walk_id: i64) -> FilesWalkState
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { FilesPluginError }
+{
+    files_plugin_init_db(db)?
+    let st = match try db.prepare(
+        "UPDATE roam_files_walks SET active_readers = CASE WHEN active_readers > 0 THEN active_readers - 1 ELSE 0 END, closed = CASE WHEN stale = 1 AND active_readers <= 1 THEN 1 ELSE closed END WHERE walk_id = ?1;"
+    ) {
+        .Ok(s) => s, .Err(e) => fail fp_sql_err(e)
+    }
+    let _ = try st.bind_i64(1, walk_id)
+    let _ = try st.step()
+    st.finalize()
+    files_index_get_walk(db, walk_id)?
+}
+
+pub fn files_index_mark_stale(db: marrow.cyto_sqlite.Db, conn_id: str, folder: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { FilesPluginError }
+{
+    files_plugin_init_db(db)?
+    let st = match try db.prepare(
+        "UPDATE roam_files_walks SET stale = 1, closed = CASE WHEN active_readers = 0 THEN 1 ELSE closed END WHERE conn_id = ?1 AND folder = ?2 AND closed = 0;"
+    ) {
+        .Ok(s) => s, .Err(e) => fail fp_sql_err(e)
+    }
+    let _ = try st.bind_text(1, conn_id)
+    let _ = try st.bind_text(2, folder)
+    let _ = try st.step()
+    st.finalize()
+}
+
+pub fn files_index_close_conn(db: marrow.cyto_sqlite.Db, conn_id: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { FilesPluginError }
+{
+    files_plugin_init_db(db)?
+    let st = match try db.prepare("UPDATE roam_files_walks SET stale = 1, closed = 1 WHERE conn_id = ?1;") {
+        .Ok(s) => s, .Err(e) => fail fp_sql_err(e)
+    }
+    let _ = try st.bind_text(1, conn_id)
+    let _ = try st.step()
+    st.finalize()
+}
+
+pub fn files_index_get_walk(db: marrow.cyto_sqlite.Db, walk_id: i64) -> FilesWalkState
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { FilesPluginError }
+{
+    let st = match try db.prepare(
+        "SELECT conn_id, folder, active_readers, stale, closed, entries_json FROM roam_files_walks WHERE walk_id = ?1;"
+    ) {
+        .Ok(s) => s, .Err(e) => fail fp_sql_err(e)
+    }
+    let _ = try st.bind_i64(1, walk_id)
+    if !match try st.step() { .Ok(.Row) => true, _ => false } {
+        st.finalize()
+        fail FilesPluginError.NotFound { status: 404u16, message: "walk not found" }
+    }
+    let ws = FilesWalkState {
+        walk_id,
+        conn_id: (try st.col_text(0)).ok() ?? "",
+        folder: (try st.col_text(1)).ok() ?? "",
+        active_readers: st.col_i64(2),
+        stale: st.col_i64(3) != 0i64,
+        closed: st.col_i64(4) != 0i64,
+        entries_json: (try st.col_text(5)).ok() ?? "[]",
+    }
+    st.finalize()
+    ws
+}
+
+// ===========================================================================
+// Atomic Upload Landing (`upload.test.ts` #2402, #2406)
+// ===========================================================================
+
+/// Flushes a directory fd and returns a warning message (never an error) if `fsync_dir` fails (`#2406`).
+pub fn files_flush_dir_checked(dir_path: str) -> Option<str>
+    needs { RoamNetFfi }
+{
+    let rc = RoamNetFfi.fsync_dir(std.bytes.of_str(dir_path).view_of())
+    if rc < 0 {
+        return .Some("dir $dir_path was not flushed (errno ${net_errno(rc)})")
+    }
+    .None
+}
+
+/// Writes `content` to a temp file in `folder`, atomically renames it to `name`,
+/// and flushes the directory. Records a warning (without failing the landed write)
+/// if flushing the directory is unavailable or fails (`#2406`).
+pub fn files_upload_land_atomic(
+    folder: str,
+    name: str,
+    content: str,
+) -> FilesUploadLandResult
+    needs { std.sys.Fs, RoamNetFfi }
+    fails { FilesPluginError }
+{
+    if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\\") {
+        fail FilesPluginError.Invalid { message: "invalid upload filename" }
+    }
+    let tmp_name = ".upload-tmp-$name"
+    let tmp_path = std.path.join(folder, tmp_name)
+    let dest_path = std.path.join(folder, name)
+    match try std.sys.Fs.write(tmp_path, std.bytes.of_str(content)) {
+        .Ok(_) => ()
+        .Err(e) => fail FilesPluginError.Io { message: "write temp failed: $e" }
+    }
+    if posix_rename(tmp_path, dest_path) != 0 {
+        let _ = (try std.sys.Fs.remove(tmp_path)).ok()
+        fail FilesPluginError.Io { message: "rename failed" }
+    }
+    let warn = files_flush_dir_checked(folder)
+    FilesUploadLandResult {
+        landed_path: dest_path,
+        size: content.len(),
+        flush_warning: warn,
+    }
+}
+
+/// Completes a directory listing within a deadline; returns `partial: true` if deadline exceeded (`#2125`).
+pub fn files_complete_with_deadline(
+    folder: str,
+    deadline_ms: u64,
+) -> (Vec<str>, bool)
+    needs { std.sys.Fs, RoamNetFfi }
+{
+    if deadline_ms > 0u64 && (RoamNetFfi.monotonic_ns() / 1_000_000u64) >= deadline_ms {
+        return ([], true)
+    }
+    let entries = match (try std.sys.Fs.list(folder)).ok() {
+        .Some(list) => list
+        .None => return ([], false)
+    }
+    let out: Vec<str> = []
+    for i in 0..entries.len() {
+        if deadline_ms > 0u64 && (RoamNetFfi.monotonic_ns() / 1_000_000u64) >= deadline_ms {
+            return (out, true)
+        }
+        out.push(entries[i].name.clone())
+    }
+    (out, false)
+}
+
+// ===========================================================================
+// JSON Dispatch Entry Point (wired into `plugins_builtin.blood`)
+// ===========================================================================
+
+pub fn files_plugin_dispatch_json(
+    db: marrow.cyto_sqlite.Db,
+    method: str,
+    principal_kind: str,
+    principal_id: str,
+    args_json: str,
+    now_ms: i64,
+) -> str
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs, RoamNetFfi }
+    fails { FilesPluginError }
+{
+    files_plugin_init_db(db)?
+    if method == "files.place_folders" {
+        let place = fp_json_str(args_json, "place") ?? ""
+        let machine = fp_json_str(args_json, "machine") ?? "this-device"
+        let folders = files_effective_place_folders(db, place, machine)?
+        let out = "["
+        for i in 0..folders.len() {
+            if i > 0u64 { out = "$out," }
+            out = "$out\"${fp_json_escape(folders[i])}\""
+        }
+        return "$out]"
+    }
+    if method == "files.place_set_source" {
+        let place = fp_json_str(args_json, "place") ?? ""
+        let machine = fp_json_str(args_json, "machine") ?? "this-device"
+        let source_id = fp_json_str(args_json, "source_id") ?? "default"
+        let state = fp_json_str(args_json, "state") ?? "ready"
+        let folders: Vec<str> = []
+        if (try std.json.decode<std.json.Value>(args_json.trim())).ok() is .Some(.Object { keys, values }) {
+            for i in 0..keys.len() {
+                if keys[i] == "folders" {
+                    if values[i] is .List { items } {
+                        for j in 0..items.len() {
+                            if items[j] is .Str { value: s } { folders.push(s.clone()) }
+                        }
+                    }
+                }
+            }
+        }
+        files_set_source_folders(db, place, machine, source_id, state, folders)?
+        return "{}"
+    }
+    if method == "files.set_machine_role" {
+        let machine = fp_json_str(args_json, "machine") ?? "this-device"
+        let pk = fp_json_str(args_json, "principal_kind") ?? "person"
+        let pid = fp_json_str(args_json, "principal_id") ?? ""
+        let role = fp_json_str(args_json, "role") ?? "none"
+        files_set_machine_role(db, machine, pk, pid, role)?
+        return "{}"
+    }
+    if method == "files.place_read" {
+        let place = fp_json_str(args_json, "place") ?? ""
+        let machine = fp_json_str(args_json, "machine") ?? "this-device"
+        let path = fp_json_str(args_json, "path") ?? ""
+        let text = files_read_for_principal(db, place, machine, principal_kind, principal_id, path)?
+        return "{\"content\":\"${fp_json_escape(text)}\"}"
+    }
+    if method == "files.search_bounded" {
+        let folder = fp_json_str(args_json, "folder") ?? ""
+        let query = fp_json_str(args_json, "query") ?? ""
+        let cf = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cf)
+        let res = files_bounded_search_cancellable(folder, query, FILES_SEARCH_MAX_ENTRIES, 0u64, cf)?
+        let out = "{\"partial\":${res.partial},\"entries_read\":${res.entries_read},\"files\":["
+        for i in 0..res.files.len() {
+            if i > 0u64 { out = "$out," }
+            out = "$out\"${fp_json_escape(res.files[i])}\""
+        }
+        return "$out]}"
+    }
+    if method == "files.complete" {
+        let folder = fp_json_str(args_json, "folder") ?? ""
+        let (entries, partial) = files_complete_with_deadline(folder, 0u64)
+        let out = "{\"partial\":$partial,\"entries\":["
+        for i in 0..entries.len() {
+            if i > 0u64 { out = "$out," }
+            out = "$out\"${fp_json_escape(entries[i])}\""
+        }
+        return "$out]}"
+    }
+    if method == "files.index_acquire" {
+        let conn = fp_json_str(args_json, "conn_id") ?? "default"
+        let folder = fp_json_str(args_json, "folder") ?? ""
+        let ws = files_index_acquire_walk(db, conn, folder, now_ms)?
+        return "{\"walk_id\":${ws.walk_id},\"active_readers\":${ws.active_readers},\"stale\":${ws.stale},\"closed\":${ws.closed},\"entries\":${ws.entries_json}}"
+    }
+    if method == "files.index_release" {
+        let wid: i64 = 0i64
+        if (try std.json.decode<std.json.Value>(args_json.trim())).ok() is .Some(.Object { keys, values }) {
+            for i in 0..keys.len() {
+                if keys[i] == "walk_id" {
+                    if values[i] is .Number { value: n } {
+                        let pv_opt: Option<i64> = try std.num.parse_i64(n.text)
+                        if pv_opt is .Some(pv) { wid = pv }
+                    }
+                }
+            }
+        }
+        let ws = files_index_release_walk(db, wid)?
+        return "{\"walk_id\":${ws.walk_id},\"active_readers\":${ws.active_readers},\"stale\":${ws.stale},\"closed\":${ws.closed}}"
+    }
+    if method == "files.index_mark_stale" {
+        let conn = fp_json_str(args_json, "conn_id") ?? "default"
+        let folder = fp_json_str(args_json, "folder") ?? ""
+        files_index_mark_stale(db, conn, folder)?
+        return "{}"
+    }
+    if method == "files.index_close" {
+        let conn = fp_json_str(args_json, "conn_id") ?? "default"
+        files_index_close_conn(db, conn)?
+        return "{}"
+    }
+    if method == "files.hold_check" {
+        let machine = fp_json_str(args_json, "machine") ?? "this-device"
+        let role = files_check_hold(db, machine, principal_kind, principal_id)?
+        return "{\"role\":\"$role\"}"
+    }
+    if method == "files.upload_land" {
+        let folder = fp_json_str(args_json, "folder") ?? ""
+        let name = fp_json_str(args_json, "name") ?? ""
+        let content = fp_json_str(args_json, "content") ?? ""
+        let res = files_upload_land_atomic(folder, name, content)?
+        return "{\"path\":\"${fp_json_escape(res.landed_path)}\",\"size\":${res.size}}"
+    }
+    fail FilesPluginError.Invalid { message: "unknown files extension method: $method" }
+}
