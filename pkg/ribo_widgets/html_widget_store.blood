@@ -151,6 +151,12 @@ priv fn push_json_escaped_str(mut b: std.bytes.Bytes, s: str) {
     std.json.push_str_with(mut b, s, opts)
 }
 
+pub fn json_quote_str(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    push_json_escaped_str(mut b, s)
+    bytes_to_str(move b)
+}
+
 priv fn encode_jval_into(v: JVal, mut b: std.bytes.Bytes) {
     match v {
         .Null => b.push_str("null")
@@ -723,11 +729,46 @@ pub struct WidgetSendEntry {
     pub request_id: str
 }
 
+pub enum WidgetHoldEvent {
+    Newest { version: u64, html_bytes: u64 }
+    State { value_json: str, revision: u64 }
+    Denied
+}
+
+pub struct WidgetHoldSub {
+    pub hold_id: u64
+    pub widget: str
+    pub caller_key: str
+    pub inbox: Vec<WidgetHoldEvent>
+}
+
+pub struct FrameTokenEntry {
+    pub path: str
+    pub workspace: str
+    pub widget: str
+    pub version: u64
+    pub caller_key: str
+    pub default_role: RoamRole
+    pub used: bool
+}
+
+@derive(Eq, Show)
+pub struct FrameHttpResponse {
+    pub status: u16
+    pub headers: Vec<(str, str)>
+    pub body: str
+}
+
 pub struct HtmlWidgetStore {
     pub widgets: Map<str, WidgetRecord>
     pub sends: Vec<WidgetSendEntry>
     pub send_dedup: Set<str>
     pub next_clock: u64
+    pub roles: Map<str, RoamRole>
+    pub holds: Vec<WidgetHoldSub>
+    pub next_hold_id: u64
+    pub frame_tokens: Map<str, FrameTokenEntry>
+    pub next_token_seq: u64
 }
 
 pub fn HtmlWidgetStore.new() -> HtmlWidgetStore {
@@ -736,6 +777,11 @@ pub fn HtmlWidgetStore.new() -> HtmlWidgetStore {
         sends: []
         send_dedup: Set.new()
         next_clock: 1u64
+        roles: Map.new()
+        holds: []
+        next_hold_id: 1u64
+        frame_tokens: Map.new()
+        next_token_seq: 1u64
     }
 }
 
@@ -844,7 +890,9 @@ pub fn HtmlWidgetStore.write_version(mut s: HtmlWidgetStore, widget: str, html: 
     rec.versions.push(WidgetVersionRow { version: next_ver, written_at: ts, html: html.clone() })
     rec.errors_version = next_ver
     rec.errors.clear()
+    let html_bytes = html.len()
     s.widgets.insert(widget.clone(), move rec)
+    s.notify_widget_newest(widget, next_ver, html_bytes)
     .Ok(next_ver)
 }
 
@@ -982,10 +1030,12 @@ pub fn HtmlWidgetStore.change_state(mut s: HtmlWidgetStore, widget: str, ops_jso
         s.widgets.insert(widget.clone(), move rec)
         return .Err(.StateTooLarge { bytes })
     }
+    let encoded = next_val.encode()
     rec.state_value = .Some(next_val)
     rec.state_revision += 1u64
     let rev = rec.state_revision
     s.widgets.insert(widget.clone(), move rec)
+    s.notify_widget_state(widget, encoded, rev)
     .Ok(rev)
 }
 
@@ -1024,6 +1074,346 @@ pub fn HtmlWidgetStore.load_state_snapshot(mut s: HtmlWidgetStore, widget: str, 
     rec.state_revision = revision
     s.widgets.insert(widget.clone(), move rec)
     .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Live Holds, Role Revocation, Disk Persistence & Widget Route (`server.ts`, `frame.ts`)
+// ---------------------------------------------------------------------------
+
+priv fn widget_role_key(widget: str, caller_key: str) -> str {
+    "$widget\u{0}$caller_key"
+}
+
+priv fn clone_widget_hold_event(ev: WidgetHoldEvent) -> WidgetHoldEvent {
+    match ev {
+        .Newest { version, html_bytes } => .Newest { version, html_bytes }
+        .State { value_json, revision } => .State { value_json: value_json.clone(), revision }
+        .Denied => .Denied
+    }
+}
+
+priv fn clone_widget_hold_sub(h: WidgetHoldSub) -> WidgetHoldSub {
+    let inbox: Vec<WidgetHoldEvent> = Vec.with_capacity(h.inbox.len())
+    for j in 0..h.inbox.len() {
+        inbox.push(clone_widget_hold_event(h.inbox[j]))
+    }
+    WidgetHoldSub {
+        hold_id: h.hold_id
+        widget: h.widget.clone()
+        caller_key: h.caller_key.clone()
+        inbox
+    }
+}
+
+priv fn HtmlWidgetStore.notify_widget_newest(mut s: HtmlWidgetStore, widget: str, version: u64, html_bytes: u64) {
+    for i in 0..s.holds.len() {
+        if s.holds[i].widget == widget {
+            s.holds[i].inbox.push(.Newest { version, html_bytes })
+        }
+    }
+}
+
+priv fn HtmlWidgetStore.notify_widget_state(mut s: HtmlWidgetStore, widget: str, value_json: str, revision: u64) {
+    for i in 0..s.holds.len() {
+        if s.holds[i].widget == widget {
+            s.holds[i].inbox.push(.State { value_json: value_json.clone(), revision })
+        }
+    }
+}
+
+pub fn HtmlWidgetStore.role_of(s: HtmlWidgetStore, widget: str, caller_key: str, default_role: RoamRole) -> RoamRole {
+    s.roles.lookup(widget_role_key(widget, caller_key)) ?? default_role
+}
+
+pub fn HtmlWidgetStore.set_role(mut s: HtmlWidgetStore, widget: str, caller_key: str, role: RoamRole) {
+    s.roles.insert(widget_role_key(widget, caller_key), role)
+    if role == .None {
+        for i in 0..s.holds.len() {
+            if s.holds[i].widget == widget && s.holds[i].caller_key == caller_key {
+                s.holds[i].inbox.push(.Denied)
+            }
+        }
+    }
+}
+
+pub fn HtmlWidgetStore.open_hold(
+    mut s: HtmlWidgetStore,
+    widget: str,
+    principal: RoamPrincipal,
+    default_role: RoamRole
+) -> Result<u64, StoreError> {
+    let ck = principal.caller_key()
+    let eff = s.role_of(widget, ck, default_role)
+    if !has_widget_tick(widget_ticks(eff, principal).view_of(), .Read) {
+        return .Err(.Forbidden { detail: "html-widgets: no Read role" })
+    }
+    let newest = s.read_version(widget, .None)?
+    let st = s.state_or_empty(widget)
+    let id = s.next_hold_id
+    s.next_hold_id += 1u64
+    s.holds.push(WidgetHoldSub {
+        hold_id: id
+        widget: widget.clone()
+        caller_key: ck
+        inbox: [
+            .Newest { version: newest.version, html_bytes: newest.html.len() }
+            .State { value_json: st.value_json, revision: st.revision }
+        ]
+    })
+    .Ok(id)
+}
+
+pub fn HtmlWidgetStore.drain_hold(mut s: HtmlWidgetStore, hold_id: u64) -> Vec<WidgetHoldEvent> {
+    let out: Vec<WidgetHoldEvent> = []
+    let denied = false
+    for i in 0..s.holds.len() {
+        if s.holds[i].hold_id == hold_id {
+            for j in 0..s.holds[i].inbox.len() {
+                let ev = clone_widget_hold_event(s.holds[i].inbox[j])
+                if ev is .Denied { denied = true }
+                out.push(ev)
+            }
+            s.holds[i].inbox.clear()
+            break
+        }
+    }
+    if denied {
+        s.close_hold(hold_id)
+    }
+    out
+}
+
+pub fn HtmlWidgetStore.close_hold(mut s: HtmlWidgetStore, hold_id: u64) {
+    let keep: Vec<WidgetHoldSub> = []
+    for i in 0..s.holds.len() {
+        if s.holds[i].hold_id != hold_id {
+            keep.push(clone_widget_hold_sub(s.holds[i]))
+        }
+    }
+    s.holds = keep
+}
+
+/// Persists widget versions and state snapshots to disk via atomic write (`store.test.ts`, `server.test.ts`).
+pub fn HtmlWidgetStore.save_state_file(s: HtmlWidgetStore, path: str) -> Result<(), str>
+    needs { std.sys.Fs }
+{
+    let keys = s.widgets.keys_view()
+    let w_jsons: Vec<str> = []
+    for i in 0..keys.len() {
+        let .Some(rec) = s.widgets.get_view(keys[i]) else { continue }
+        let vers: Vec<str> = []
+        for j in 0..rec.versions.len() {
+            let v = rec.versions[j]
+            vers.push("{\"v\":${v.version},\"at\":${v.written_at},\"html\":${json_quote_str(v.html)}}")
+        }
+        let state_json = match rec.state_value {
+            .Some(sv) => json_quote_str(sv.encode())
+            .None => "null"
+        }
+        w_jsons.push(
+            "{\"id\":${json_quote_str(rec.id)},\"name\":${json_quote_str(rec.name)},\"ws\":${json_quote_str(rec.workspace)},\"sess\":${if rec.in_session { "true" } else { "false" }},\"state\":$state_json,\"rev\":${rec.state_revision},\"versions\":[${std.text.join(vers, ",")}]}"
+        )
+    }
+    let payload = "{\"widgets\":[${std.text.join(w_jsons, ",")}]}"
+    match try std.sys.Fs.write_atomic(path, std.bytes.of_str(payload).view_of()) {
+        .Ok(_) => .Ok(())
+        .Err(_) => .Err("html-widgets: failed to save state file")
+    }
+}
+
+/// Loads widget versions and state snapshots from disk while preserving active live holds.
+pub fn HtmlWidgetStore.load_state_file(mut s: HtmlWidgetStore, path: str) -> Result<(), str>
+    needs { std.sys.Fs }
+{
+    let raw = std.sys.Fs.read_text(path) catch { _ => { return .Err("html-widgets: failed to read state file") } }
+    let parsed = match try std.json.Value.parse(raw) {
+        .Ok(v) => v
+        .Err(_) => return .Err("html-widgets: corrupt state file")
+    }
+    let next_widgets: Map<str, WidgetRecord> = Map.new()
+    if parsed.get_view("widgets") is .Some(arr) {
+        for i in 0..arr.len() {
+            let .Some(wv) = arr.at_view(i) else { continue }
+            let id = match wv.get_view("id") { .Some(x) => x.as_str() ?? "", .None => "" }
+            let name = match wv.get_view("name") { .Some(x) => x.as_str() ?? "", .None => "" }
+            let ws = match wv.get_view("ws") { .Some(x) => x.as_str() ?? "", .None => "" }
+            let sess = match wv.get_view("sess") { .Some(x) => x.as_bool() ?? false, .None => false }
+            let rev = match wv.get_view("rev") { .Some(x) => x.as_u64() ?? 0u64, .None => 0u64 }
+            let state_val: Option<JVal> = match wv.get_view("state") {
+                .Some(sv) => {
+                    if sv.is_null() {
+                        .None
+                    } else {
+                        match sv.as_str() {
+                            .Some(js) => match JVal.parse_json(js) { .Ok(parsed_s) => .Some(parsed_s), .Err(_) => .None }
+                            .None => .None
+                        }
+                    }
+                }
+                .None => .None
+            }
+            let versions: Vec<WidgetVersionRow> = []
+            if wv.get_view("versions") is .Some(varr) {
+                for j in 0..varr.len() {
+                    let .Some(vv) = varr.at_view(j) else { continue }
+                    let vnum = match vv.get_view("v") { .Some(x) => x.as_u64() ?? 1u64, .None => 1u64 }
+                    let wat = match vv.get_view("at") { .Some(x) => x.as_u64() ?? 1u64, .None => 1u64 }
+                    let html = match vv.get_view("html") { .Some(x) => x.as_str() ?? "", .None => "" }
+                    versions.push(WidgetVersionRow { version: vnum, written_at: wat, html })
+                }
+            }
+            let newest_v = if versions.is_empty() { 1u64 } else { versions[versions.len() - 1u64].version }
+            next_widgets.insert(id.clone(), WidgetRecord {
+                id
+                name
+                workspace: ws
+                in_session: sess
+                versions
+                errors_version: newest_v
+                errors: []
+                state_value: state_val
+                state_revision: rev
+            })
+        }
+    }
+    s.widgets = next_widgets
+    .Ok(())
+}
+
+/// Issues a one-time widget frame URL for a signed-in person with Read access (`frame.ts`, `server.ts`).
+pub fn HtmlWidgetStore.request_frame_url(
+    mut s: HtmlWidgetStore,
+    workspace: str,
+    widget: str,
+    version: Option<u64>,
+    principal: RoamPrincipal,
+    default_role: RoamRole
+) -> Result<(u64, str), StoreError> {
+    match principal {
+        .Person { signed_in: true, .. } => ()
+        _ => return .Err(.Forbidden { detail: "noSignIn: Opening a widget needs a sign-in." })
+    }
+    let ck = principal.caller_key()
+    let eff = s.role_of(widget, ck, default_role)
+    if !has_widget_tick(widget_ticks(eff, principal).view_of(), .Read) {
+        return .Err(.Forbidden { detail: "html-widgets: no Read role" })
+    }
+    let row = s.read_version(widget, version)?
+    let p = frame_path(workspace, widget, row.version)
+    let tok = "tok-${s.next_token_seq}"
+    s.next_token_seq += 1u64
+    s.frame_tokens.insert(tok.clone(), FrameTokenEntry {
+        path: p.clone()
+        workspace: workspace.clone()
+        widget: widget.clone()
+        version: row.version
+        caller_key: ck
+        default_role
+        used: false
+    })
+    .Ok((row.version, "$p?token=$tok"))
+}
+
+/// Issues a one-time sign-in URL token bound to an arbitrary path (matching `SignIns.urlToken` for malformed route checks).
+pub fn HtmlWidgetStore.issue_frame_path_token(
+    mut s: HtmlWidgetStore,
+    raw_path: str,
+    workspace: str,
+    widget: str,
+    version: u64,
+    principal: RoamPrincipal,
+    default_role: RoamRole
+) -> Result<str, StoreError> {
+    match principal {
+        .Person { signed_in: true, .. } => ()
+        _ => return .Err(.Forbidden { detail: "noSignIn: Opening a widget needs a sign-in." })
+    }
+    let tok = "tok-${s.next_token_seq}"
+    s.next_token_seq += 1u64
+    s.frame_tokens.insert(tok.clone(), FrameTokenEntry {
+        path: raw_path.clone()
+        workspace: workspace.clone()
+        widget: widget.clone()
+        version
+        caller_key: principal.caller_key()
+        default_role
+        used: false
+    })
+    .Ok("$raw_path?token=$tok")
+}
+
+priv fn parse_frame_route_path(path: str) -> Option<(str, str, u64)> {
+    let prefix = "$FRAME_PATH/"
+    if !path.starts_with(prefix) { return .None }
+    let rest = path[prefix.len()..path.len()].clone()
+    let parts = rest.split("/")
+    if parts.len() != 3u64 { return .None }
+    let ws = parts[0]
+    let wid = parts[1]
+    let ver_s = parts[2].clone()
+    if ws.is_empty() || wid.is_empty() { return .None }
+    match parse_widget_route([ver_s]) {
+        .Some(.Number { version }) => .Some((ws.clone(), wid.clone(), version))
+        _ => .None
+    }
+}
+
+priv fn extract_query_token(query: str) -> Option<str> {
+    let parts = query.split("&")
+    for p in parts {
+        if p.starts_with("token=") {
+            let val = p[6u64..p.len()].clone()
+            if val.is_empty() { return .None }
+            return .Some(val)
+        }
+    }
+    .None
+}
+
+/// Serves a one-time widget frame route response with CSP/sandbox headers (`frame.ts` widget route).
+pub fn HtmlWidgetStore.serve_frame_route(
+    mut s: HtmlWidgetStore,
+    path_and_query: str,
+    framer: Option<str>
+) -> FrameHttpResponse {
+    let (path, query) = match try path_and_query.find("?") {
+        .Ok(qpos) => (path_and_query[0u64..qpos].clone(), path_and_query[(qpos + 1u64)..path_and_query.len()].clone())
+        .Err(_) => (path_and_query.clone(), "")
+    }
+    let .Some(tok) = extract_query_token(query) else {
+        return FrameHttpResponse { status: 401u16, headers: [], body: "" }
+    }
+    let .Some(entry) = s.frame_tokens.remove(tok) else {
+        return FrameHttpResponse { status: 401u16, headers: [], body: "" }
+    }
+    if entry.used {
+        s.frame_tokens.insert(tok, entry)
+        return FrameHttpResponse { status: 401u16, headers: [], body: "" }
+    }
+    if entry.path != path {
+        entry.used = true
+        s.frame_tokens.insert(tok, entry)
+        return FrameHttpResponse { status: 401u16, headers: [], body: "" }
+    }
+    entry.used = true
+    let ck = entry.caller_key.clone()
+    let def_role = entry.default_role
+    s.frame_tokens.insert(tok, entry)
+    let .Some((_, wid, ver)) = parse_frame_route_path(path) else {
+        return FrameHttpResponse { status: 400u16, headers: [], body: "" }
+    }
+    let eff = s.role_of(wid, ck, def_role)
+    if eff == .None {
+        return FrameHttpResponse { status: 403u16, headers: [], body: "" }
+    }
+    let .Ok(row) = s.read_version(wid, .Some(ver)) else {
+        return FrameHttpResponse { status: 404u16, headers: [], body: "" }
+    }
+    FrameHttpResponse {
+        status: 200u16
+        headers: frame_headers(framer)
+        body: framed_page(row.html)
+    }
 }
 
 /// Delivers a framed widget's `pi.send` payload (`sends.ts`).

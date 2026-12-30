@@ -79,12 +79,29 @@ pub struct CanvasSendEntry {
     pub request_id: str
 }
 
+pub enum CanvasHoldEvent {
+    Items { rows: Vec<CanvasItem> }
+    Motion { event: CanvasMotion }
+    Denied
+}
+
+pub struct CanvasHoldSub {
+    pub hold_id: u64
+    pub board: str
+    pub caller_key: str
+    pub inbox: Vec<CanvasHoldEvent>
+}
+
 pub struct CanvasStore {
     pub boards: Map<str, BoardRecord>
     pub sends: Vec<CanvasSendEntry>
     pub send_dedup: Set<str>
     pub clock: u64
     pub shared_texts: Map<str, str>
+    pub roles: Map<str, RoamRole>
+    pub holds: Vec<CanvasHoldSub>
+    pub next_hold_id: u64
+    pub motion_limiter: MotionLimiter
 }
 
 pub fn CanvasStore.new() -> CanvasStore {
@@ -94,6 +111,10 @@ pub fn CanvasStore.new() -> CanvasStore {
         send_dedup: Set.new()
         clock: 1u64
         shared_texts: Map.new()
+        roles: Map.new()
+        holds: []
+        next_hold_id: 1u64
+        motion_limiter: MotionLimiter.new()
     }
 }
 
@@ -214,6 +235,7 @@ pub fn CanvasStore.add(
     sort_items_by_z(mut rec.items)
     s.boards.insert(board.clone(), move rec)
     // Commit-pushed live list requires 0 query runs.
+    s.notify_board_items(board)
     .Ok(seen_order)
 }
 
@@ -276,6 +298,7 @@ pub fn CanvasStore.change(
     }
     rec.chars_count = if next_chars < 0i64 { 0u64 } else { next_chars.to_u64() }
     s.boards.insert(board.clone(), move rec)
+    s.notify_board_items(board)
     .Ok(applied)
 }
 
@@ -335,6 +358,7 @@ pub fn CanvasStore.erase(mut s: CanvasStore, board: str, ids: [str]) -> Vec<str>
     }
 
     s.boards.insert(board.clone(), move rec)
+    s.notify_board_items(board)
     removed
 }
 
@@ -399,6 +423,7 @@ pub fn CanvasStore.restore(mut s: CanvasStore, board: str, ids: [str]) -> Result
     rec.chars_count += add_chars
     sort_items_by_z(mut rec.items)
     s.boards.insert(board.clone(), move rec)
+    s.notify_board_items(board)
     .Ok(restored_names)
 }
 
@@ -426,6 +451,7 @@ pub fn CanvasStore.clear(mut s: CanvasStore, board: str) {
     rec.chars_count = 0u64
     // Note: `next_z` stays monotonic across clear!
     s.boards.insert(board.clone(), move rec)
+    s.notify_board_items(board)
 }
 
 pub fn CanvasStore.drop_board(mut s: CanvasStore, board: str) {
@@ -831,4 +857,321 @@ pub fn CanvasStore.walked_add(
     }
     let added = s.add(board, new_items, who)?
     .Ok((added, motions))
+}
+
+// ---------------------------------------------------------------------------
+// Live Holds, Role Revocation, Motion Fan-Out & Disk Reload (`server.ts`)
+// ---------------------------------------------------------------------------
+
+priv fn canvas_role_key(board: str, caller_key: str) -> str {
+    "$board\u{0}$caller_key"
+}
+
+priv fn clone_canvas_items(items: [CanvasItem]) -> Vec<CanvasItem> {
+    let out: Vec<CanvasItem> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        out.push(items[i].clone_item())
+    }
+    out
+}
+
+priv fn CanvasStore.notify_board_items(mut s: CanvasStore, board: str) {
+    let items = s.items_of(board)
+    for i in 0..s.holds.len() {
+        if s.holds[i].board == board {
+            s.holds[i].inbox.push(.Items { rows: clone_canvas_items(items.view_of()) })
+        }
+    }
+}
+
+priv fn CanvasStore.notify_board_motion(mut s: CanvasStore, board: str, ev: CanvasMotion) {
+    for i in 0..s.holds.len() {
+        if s.holds[i].board == board {
+            s.holds[i].inbox.push(.Motion { event: ev.clone_motion() })
+        }
+    }
+}
+
+priv fn clone_canvas_hold_event(ev: CanvasHoldEvent) -> CanvasHoldEvent {
+    match ev {
+        .Items { rows } => .Items { rows: clone_canvas_items(rows.view_of()) }
+        .Motion { event } => .Motion { event: event.clone_motion() }
+        .Denied => .Denied
+    }
+}
+
+priv fn clone_canvas_hold_sub(h: CanvasHoldSub) -> CanvasHoldSub {
+    let inbox: Vec<CanvasHoldEvent> = Vec.with_capacity(h.inbox.len())
+    for j in 0..h.inbox.len() {
+        inbox.push(clone_canvas_hold_event(h.inbox[j]))
+    }
+    CanvasHoldSub {
+        hold_id: h.hold_id
+        board: h.board.clone()
+        caller_key: h.caller_key.clone()
+        inbox
+    }
+}
+
+priv fn CanvasMotion.clone_motion(m: CanvasMotion) -> CanvasMotion {
+    match m {
+        .Cursor { who, x, y } => .Cursor { who: who.clone(), x, y }
+        .Stroke { who, item, style, points } => {
+            let pts: Vec<f64> = Vec.with_capacity(points.len())
+            for i in 0..points.len() { pts.push(points[i]) }
+            .Stroke { who: who.clone(), item: item.clone(), style, points: pts }
+        }
+        .Shape { who, item } => .Shape { who: who.clone(), item: item.clone_item() }
+        .End { who, item } => .End { who: who.clone(), item: item.clone() }
+        .Cancel { who, item } => .Cancel { who: who.clone(), item: item.clone() }
+    }
+}
+
+pub fn CanvasStore.role_of(s: CanvasStore, board: str, caller_key: str, default_role: RoamRole) -> RoamRole {
+    s.roles.lookup(canvas_role_key(board, caller_key)) ?? default_role
+}
+
+pub fn CanvasStore.set_role(mut s: CanvasStore, board: str, caller_key: str, role: RoamRole) {
+    s.roles.insert(canvas_role_key(board, caller_key), role)
+    if role == .None {
+        for i in 0..s.holds.len() {
+            if s.holds[i].board == board && s.holds[i].caller_key == caller_key {
+                s.holds[i].inbox.push(.Denied)
+            }
+        }
+    }
+}
+
+pub fn CanvasStore.open_hold(
+    mut s: CanvasStore,
+    board: str,
+    principal: RoamPrincipal,
+    default_role: RoamRole
+) -> Result<u64, CanvasStoreError> {
+    let ck = principal.caller_key()
+    let eff = s.role_of(board, ck, default_role)
+    if !has_canvas_tick(canvas_ticks(eff, principal).view_of(), .Read) {
+        return .Err(.Forbidden { detail: "canvas: no Read role" })
+    }
+    let id = s.next_hold_id
+    s.next_hold_id += 1u64
+    let items = s.items_of(board)
+    s.holds.push(CanvasHoldSub {
+        hold_id: id
+        board: board.clone()
+        caller_key: ck
+        inbox: [.Items { rows: items }]
+    })
+    .Ok(id)
+}
+
+pub fn CanvasStore.drain_hold(mut s: CanvasStore, hold_id: u64) -> Vec<CanvasHoldEvent> {
+    let out: Vec<CanvasHoldEvent> = []
+    let denied = false
+    for i in 0..s.holds.len() {
+        if s.holds[i].hold_id == hold_id {
+            for j in 0..s.holds[i].inbox.len() {
+                let ev = clone_canvas_hold_event(s.holds[i].inbox[j])
+                if ev is .Denied { denied = true }
+                out.push(ev)
+            }
+            s.holds[i].inbox.clear()
+            break
+        }
+    }
+    if denied {
+        s.close_hold(hold_id)
+    }
+    out
+}
+
+pub fn CanvasStore.close_hold(mut s: CanvasStore, hold_id: u64) {
+    let keep: Vec<CanvasHoldSub> = []
+    for i in 0..s.holds.len() {
+        if s.holds[i].hold_id != hold_id {
+            keep.push(clone_canvas_hold_sub(s.holds[i]))
+        }
+    }
+    s.holds = keep
+}
+
+pub fn CanvasStore.emit_point(
+    mut s: CanvasStore,
+    board: str,
+    principal: RoamPrincipal,
+    x: f64,
+    y: f64,
+    now_ms: u64
+) -> bool {
+    let ck = principal.caller_key()
+    let ev = CanvasMotion.Cursor { who: principal.clone(), x, y }
+    if !s.motion_limiter.allow(ck, ev.clone_motion(), now_ms) {
+        return false
+    }
+    s.notify_board_motion(board, ev)
+    true
+}
+
+pub fn CanvasStore.emit_sketch(
+    mut s: CanvasStore,
+    board: str,
+    principal: RoamPrincipal,
+    sketch_json: str,
+    item_id: str,
+    style: CanvasStyle,
+    points: [f64],
+    now_ms: u64
+) -> Result<bool, CanvasStoreError> {
+    validate_sketch_no_who(sketch_json)?
+    let ck = principal.caller_key()
+    let pts: Vec<f64> = Vec.with_capacity(points.len())
+    for i in 0..points.len() { pts.push(points[i]) }
+    let ev = CanvasMotion.Stroke { who: principal.clone(), item: item_id.clone(), style, points: pts }
+    if !s.motion_limiter.allow(ck, ev.clone_motion(), now_ms) {
+        return .Ok(false)
+    }
+    s.notify_board_motion(board, ev)
+    .Ok(true)
+}
+
+priv fn principal_to_json(p: RoamPrincipal) -> str {
+    match p {
+        .Person { id, name, signed_in } => {
+            "{\"k\":\"person\",\"id\":${json_quote_str(id)},\"name\":${json_quote_str(name)},\"s\":${if signed_in { "true" } else { "false" }}}"
+        }
+        .Agent { session } => "{\"k\":\"agent\",\"session\":${json_quote_str(session)}}"
+        .Server => "{\"k\":\"server\"}"
+    }
+}
+
+priv fn principal_from_json(v: view std.json.Value) -> RoamPrincipal {
+    let k = match v.get_view("k") { .Some(kv) => kv.as_str() ?? "server", .None => "server" }
+    if k == "person" {
+        let id = match v.get_view("id") { .Some(x) => x.as_str() ?? "", .None => "" }
+        let name = match v.get_view("name") { .Some(x) => x.as_str() ?? "", .None => "" }
+        let si = match v.get_view("s") { .Some(x) => x.as_bool() ?? false, .None => false }
+        return .Person { id, name, signed_in: si }
+    }
+    if k == "agent" {
+        let sess = match v.get_view("session") { .Some(x) => x.as_str() ?? "", .None => "" }
+        return .Agent { session: sess }
+    }
+    .Server
+}
+
+priv fn canvas_body_to_json(b: CanvasItemBody) -> str {
+    match b {
+        .Rect => "{\"k\":\"rect\"}"
+        .Ellipse => "{\"k\":\"ellipse\"}"
+        .Text { text, size } => "{\"k\":\"text\",\"text\":${json_quote_str(text)},\"size\":$size}"
+        .Line { x1, y1, x2, y2, .. } => "{\"k\":\"line\",\"x1\":$x1,\"y1\":$y1,\"x2\":$x2,\"y2\":$y2}"
+        .Pencil { points } => {
+            let parts: Vec<str> = []
+            for p in points { parts.push("$p") }
+            "{\"k\":\"pencil\",\"points\":[${std.text.join(parts, ",")}]}"
+        }
+    }
+}
+
+priv fn canvas_body_from_json(v: view std.json.Value) -> CanvasItemBody {
+    let k = match v.get_view("k") { .Some(kv) => kv.as_str() ?? "rect", .None => "rect" }
+    if k == "ellipse" { return .Ellipse }
+    if k == "text" {
+        let text = match v.get_view("text") { .Some(x) => x.as_str() ?? "", .None => "" }
+        let size = match v.get_view("size") { .Some(x) => x.as_f64() ?? 20.0, .None => 20.0 }
+        return .Text { text, size }
+    }
+    .Rect
+}
+
+priv fn canvas_item_to_json(it: CanvasItem) -> str {
+    "{\"id\":${json_quote_str(it.id)},\"z\":${it.z},\"author\":${principal_to_json(it.author)},\"x\":${it.x},\"y\":${it.y},\"w\":${it.w},\"h\":${it.h},\"rot\":${it.rotation},\"body\":${canvas_body_to_json(it.body)}}"
+}
+
+pub fn CanvasStore.save_to_file(s: CanvasStore, path: str) -> Result<(), str>
+    needs { std.sys.Fs }
+{
+    let bkeys = s.boards.keys_view()
+    let board_jsons: Vec<str> = []
+    for i in 0..bkeys.len() {
+        let .Some(rec) = s.boards.get_view(bkeys[i]) else { continue }
+        let it_jsons: Vec<str> = []
+        for j in 0..rec.items.len() {
+            it_jsons.push(canvas_item_to_json(rec.items[j]))
+        }
+        board_jsons.push(
+            "{\"id\":${json_quote_str(rec.id)},\"name\":${json_quote_str(rec.name)},\"ws\":${json_quote_str(rec.workspace)},\"sess\":${if rec.in_session { "true" } else { "false" }},\"next_z\":${rec.next_z},\"pts\":${rec.points_count},\"chars\":${rec.chars_count},\"items\":[${std.text.join(it_jsons, ",")}]}"
+        )
+    }
+    let payload = "{\"boards\":[${std.text.join(board_jsons, ",")}]}"
+    let res = try std.sys.Fs.write_atomic(path, std.bytes.of_str(payload).view_of())
+    match res {
+        .Ok(_) => .Ok(())
+        .Err(_) => .Err("canvas: failed to save store snapshot")
+    }
+}
+
+/// Reloads board data from disk while preserving active live holds (`server.ts` reload parity).
+pub fn CanvasStore.reload_from_file(mut s: CanvasStore, path: str) -> Result<(), str>
+    needs { std.sys.Fs }
+{
+    let raw = std.sys.Fs.read_text(path) catch { _ => { return .Err("canvas: failed to read store snapshot") } }
+    let parsed = match try std.json.Value.parse(raw) {
+        .Ok(v) => v
+        .Err(_) => return .Err("canvas: corrupt store snapshot")
+    }
+    let next_boards: Map<str, BoardRecord> = Map.new()
+    if parsed.get_view("boards") is .Some(barr) {
+        for i in 0..barr.len() {
+            let .Some(bv) = barr.at_view(i) else { continue }
+            let id = match bv.get_view("id") { .Some(x) => x.as_str() ?? "", .None => "" }
+            let name = match bv.get_view("name") { .Some(x) => x.as_str() ?? "", .None => "" }
+            let ws = match bv.get_view("ws") { .Some(x) => x.as_str() ?? "", .None => "" }
+            let sess = match bv.get_view("sess") { .Some(x) => x.as_bool() ?? false, .None => false }
+            let next_z = match bv.get_view("next_z") { .Some(x) => x.as_i64() ?? 0i64, .None => 0i64 }
+            let pts = match bv.get_view("pts") { .Some(x) => x.as_u64() ?? 0u64, .None => 0u64 }
+            let chars = match bv.get_view("chars") { .Some(x) => x.as_u64() ?? 0u64, .None => 0u64 }
+            let items: Vec<CanvasItem> = []
+            if bv.get_view("items") is .Some(iarr) {
+                for j in 0..iarr.len() {
+                    let .Some(iv) = iarr.at_view(j) else { continue }
+                    let iid = match iv.get_view("id") { .Some(x) => x.as_str() ?? "", .None => "" }
+                    let z = match iv.get_view("z") { .Some(x) => x.as_i64() ?? 0i64, .None => 0i64 }
+                    let author = match iv.get_view("author") { .Some(av) => principal_from_json(av), .None => RoamPrincipal.Server }
+                    let x = match iv.get_view("x") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+                    let y = match iv.get_view("y") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+                    let w = match iv.get_view("w") { .Some(v) => v.as_f64() ?? 10.0, .None => 10.0 }
+                    let h = match iv.get_view("h") { .Some(v) => v.as_f64() ?? 10.0, .None => 10.0 }
+                    let rot = match iv.get_view("rot") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+                    let body = match iv.get_view("body") { .Some(bv2) => canvas_body_from_json(bv2), .None => CanvasItemBody.Rect }
+                    items.push(CanvasItem {
+                        id: iid
+                        z
+                        author
+                        x
+                        y
+                        w
+                        h
+                        rotation: rot
+                        style: CanvasStyle { color: .Blue, stroke: .Thin, fill: .None }
+                        body
+                    })
+                }
+            }
+            sort_items_by_z(mut items)
+            next_boards.insert(id.clone(), BoardRecord {
+                id
+                name
+                workspace: ws
+                in_session: sess
+                items
+                erased: []
+                next_z
+                points_count: pts
+                chars_count: chars
+            })
+        }
+    }
+    s.boards = next_boards
+    .Ok(())
 }
