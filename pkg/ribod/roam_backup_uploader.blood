@@ -1,0 +1,691 @@
+/// Native Blood backup uploader, chunked remote, streamed upload handoff, and
+/// diverged-history copy management (`apps/roam/plugins/backup/{chunked-remote.ts,
+/// streamed-upload.ts,uploader.ts,store-uploads.ts,uploads.ts}`).
+///
+/// Backed exclusively by real `marrow.cyto_sqlite` WAL DBs, real `std.sys.Fs`
+/// slots/batches/bookmarks/`paused.json`/`meta.json`/`.copy` files, and real
+/// `std.sync.Shared` mutex coordination.
+namespace marrow.ribod
+
+// ===========================================================================
+// Chunked upload (`chunked-remote.ts`)
+// ===========================================================================
+
+/// Splits `payload` into chunks of at most `BACKUP_CHUNK_BYTES`, validates that
+/// `target_name` is either `session_id` or `session_id.<8hex>`, and uploads via
+/// real `backup_session_begin` -> `backup_session_append` -> `backup_session_finish`.
+/// Returns `(result, chunk_sizes_sent)`.
+pub fn backup_put_batch_chunked(
+    db: marrow.cyto_sqlite.Db,
+    session_id: str,
+    target_name: str,
+    after: u64,
+    to: u64,
+    archive: bool,
+    payload: [u8],
+    now_ms: i64
+) -> (PutBatchResult, Vec<u64>)
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs, RoamNetFfi }
+    fails { BackupServiceError }
+{
+    let copy_id = backup_parse_session_copy_name(session_id, target_name)?
+    let begun = backup_session_begin(db, session_id, after, to, archive, copy_id, now_ms)?
+    let sizes: Vec<u64> = []
+    match begun {
+        .Exists { to: ex_to, device } => (.Exists { to: ex_to, device }, sizes)
+        .NotHead { head } => (.NotHead { head }, sizes)
+        .Upload { upload_id } => {
+            let offset = 0u64
+            let total = payload.len()
+            while offset < total {
+                let rem = total - offset
+                let n = if rem > BACKUP_CHUNK_BYTES { BACKUP_CHUNK_BYTES } else { rem }
+                let chunk: Vec<u8> = []
+                for i in 0..n {
+                    chunk.push(payload[offset + i])
+                }
+                backup_session_append(db, session_id, upload_id, chunk.view_of())?
+                sizes.push(n)
+                offset += n
+            }
+            let finished = backup_session_finish(db, session_id, upload_id, now_ms)?
+            (finished, sizes)
+        }
+    }
+}
+
+// ===========================================================================
+// Streamed upload handoff (`streamed-upload.ts`)
+// ===========================================================================
+
+/// Shared state for a real producer-consumer streamed upload coordinated via
+/// `std.sync.Shared.new_mutex`. Each `push` waits until the consumer takes the
+/// pending chunk; an early-answering remote sets `answered = true` without
+/// consuming body chunks; idle abort marks `aborted = true` so the consumer fails.
+pub struct StreamedUploadState {
+    pub session_id: str
+    pub pending_chunk: Option<Vec<u8>> = .None
+    pub taken: Vec<Vec<u8>> = []
+    pub ended: bool = false
+    pub aborted: bool = false
+    pub answered: bool = false
+    pub ready: bool = false
+    pub result: Option<PutBatchResult> = .None
+    pub last_activity_ms: u64 = 0u64
+}
+
+pub struct StreamedBackupUpload {
+    pub state: std.sync.Shared<std.sync.Mutex<StreamedUploadState>>
+}
+
+pub fn StreamedBackupUpload.new(session_id: str, now_ms: u64) -> StreamedBackupUpload {
+    let st = StreamedUploadState {
+        session_id: session_id.clone(),
+        last_activity_ms: now_ms,
+    }
+    StreamedBackupUpload { state: std.sync.Shared.new_mutex<StreamedUploadState>(st) }
+}
+
+pub fn StreamedBackupUpload.share(u: StreamedBackupUpload) -> StreamedBackupUpload {
+    StreamedBackupUpload { state: std.sync.Shared.share(u.state) }
+}
+
+pub fn StreamedBackupUpload.release(move u: StreamedBackupUpload) -> () {
+    std.sync.Shared.release_mutex(move u.state)
+}
+
+pub fn StreamedBackupUpload.answer_early(u: StreamedBackupUpload, res: PutBatchResult) -> () {
+    std.sync.Shared.with_mutex(u.state) { mut s =>
+        s.answered = true
+        s.ready = true
+        s.result = .Some(res.clone())
+    }
+}
+
+pub fn StreamedBackupUpload.is_answered(u: StreamedBackupUpload) -> bool {
+    std.sync.Shared.with_mutex(u.state) { mut s => s.answered }
+}
+
+pub fn StreamedBackupUpload.is_aborted(u: StreamedBackupUpload) -> bool {
+    std.sync.Shared.with_mutex(u.state) { mut s => s.aborted }
+}
+
+pub fn StreamedBackupUpload.taken_count(u: StreamedBackupUpload) -> u64 {
+    std.sync.Shared.with_mutex(u.state) { mut s => s.taken.len() }
+}
+
+pub fn StreamedBackupUpload.taken_first_bytes(u: StreamedBackupUpload) -> Vec<u8> {
+    std.sync.Shared.with_mutex(u.state) { mut s =>
+        let out: Vec<u8> = []
+        for i in 0..s.taken.len() {
+            if s.taken[i].len() > 0u64 {
+                out.push(s.taken[i][0])
+            }
+        }
+        out
+    }
+}
+
+/// Pushes one chunk and waits until the consumer takes it (or the upload aborts/ends).
+pub fn StreamedBackupUpload.push(u: StreamedBackupUpload, chunk: [u8], now_ms: u64) -> ()
+    needs { std.sys.Clock }
+    fails { BackupServiceError }
+{
+    let copy: Vec<u8> = []
+    for i in 0..chunk.len() { copy.push(chunk[i]) }
+    let accepted = std.sync.Shared.with_mutex(u.state) { mut s =>
+        if s.aborted {
+            false
+        } else if s.answered || s.ended {
+            true
+        } else {
+            s.pending_chunk = .Some(copy)
+            s.last_activity_ms = now_ms
+            true
+        }
+    }
+    if !accepted {
+        fail .Invalid { code: "aborted", key: "uploadAborted", message: "backup: upload aborted" }
+    }
+    // Wait until the consumer takes the chunk.
+    for _ in 0..500u64 {
+        let done = std.sync.Shared.with_mutex(u.state) { mut s =>
+            s.aborted || s.answered || s.ended || s.pending_chunk is .None
+        }
+        if done { break }
+        std.time.sleep(std.time.millis(2))
+    }
+    let was_aborted = std.sync.Shared.with_mutex(u.state) { mut s => s.aborted }
+    if was_aborted {
+        fail .Invalid { code: "aborted", key: "uploadAborted", message: "backup: upload aborted" }
+    }
+}
+
+/// Consumer side: takes the next chunk, returning `Some(bytes)`, `None` on clean end,
+/// or failing with `uploadAborted` if aborted or idle past `idle_ms`.
+pub fn StreamedBackupUpload.take_next(u: StreamedBackupUpload, idle_ms: u64, now_fn: () -> u64) -> Option<Vec<u8>>
+    needs { std.sys.Clock }
+    fails { BackupServiceError }
+{
+    for _ in 0..500u64 {
+        let now = now_fn()
+        let outcome = std.sync.Shared.with_mutex(u.state) { mut s =>
+            if s.aborted {
+                1u8
+            } else if s.pending_chunk is .Some(_) {
+                2u8
+            } else if s.ended {
+                3u8
+            } else if idle_ms > 0u64 && now >= s.last_activity_ms && (now - s.last_activity_ms) >= idle_ms {
+                s.aborted = true
+                1u8
+            } else {
+                0u8
+            }
+        }
+        if outcome == 1u8 {
+            fail .Invalid { code: "aborted", key: "uploadAborted", message: "backup: upload aborted" }
+        }
+        if outcome == 2u8 {
+            let chunk = std.sync.Shared.with_mutex(u.state) { mut s =>
+                let c = s.pending_chunk ?? []
+                s.pending_chunk = .None
+                s.last_activity_ms = now
+                let saved: Vec<u8> = []
+                for i in 0..c.len() { saved.push(c[i]) }
+                s.taken.push(saved)
+                c
+            }
+            return .Some(chunk)
+        }
+        if outcome == 3u8 {
+            return .None
+        }
+        std.time.sleep(std.time.millis(2))
+    }
+    fail .Invalid { code: "aborted", key: "uploadAborted", message: "backup: upload aborted (timeout)" }
+}
+
+pub fn StreamedBackupUpload.end(u: StreamedBackupUpload) -> PutBatchResult
+    needs { std.sys.Clock }
+    fails { BackupServiceError }
+{
+    std.sync.Shared.with_mutex(u.state) { mut s =>
+        s.ended = true
+    }
+    for _ in 0..500u64 {
+        let res_opt: Option<PutBatchResult> = std.sync.Shared.with_mutex(u.state) { mut s =>
+            if s.aborted {
+                Option.Some(PutBatchResult.NotHead { head: 999_999_999u64 })
+            } else {
+                s.result.clone()
+            }
+        }
+        if res_opt is .Some(r) {
+            let was_aborted = std.sync.Shared.with_mutex(u.state) { mut s => s.aborted }
+            if was_aborted {
+                fail .Invalid { code: "aborted", key: "uploadAborted", message: "backup: upload aborted" }
+            }
+            return r
+        }
+        std.time.sleep(std.time.millis(2))
+    }
+    fail .Invalid { code: "aborted", key: "uploadAborted", message: "backup: upload did not complete" }
+}
+
+pub fn StreamedBackupUpload.finish_consumer(u: StreamedBackupUpload, res: PutBatchResult) -> () {
+    std.sync.Shared.with_mutex(u.state) { mut s =>
+        s.result = .Some(res.clone())
+    }
+}
+
+// ===========================================================================
+// Diverged history copy pointers (`uploader.ts`)
+// ===========================================================================
+
+@derive(std.Json, Eq, Show)
+pub struct BackupCopyPointer {
+    pub copy: str
+    pub copyOf: str
+    pub at: str
+}
+
+pub fn backup_copy_pointer_path(bookmarks_dir: str, session_id: str) -> str {
+    std.path.join(bookmarks_dir, "$session_id.copy")
+}
+
+pub fn backup_write_copy_pointer(bookmarks_dir: str, session_id: str, copy_id: str, at_iso: str) -> ()
+    needs { std.sys.Fs, RoamNetFfi }
+    fails { BackupServiceError }
+{
+    if !backup_is_valid_copy_id(copy_id) {
+        fail .Invalid { code: "invalid", key: "badCopyId", message: "backup: invalid copy id '$copy_id'" }
+    }
+    let _ = try std.sys.Fs.make_dir_all(bookmarks_dir)
+    let body = std.json.encode(BackupCopyPointer {
+        copy: copy_id.clone(),
+        copyOf: session_id.clone(),
+        at: at_iso.clone(),
+    })
+    if (try write_file_atomic(bookmarks_dir, "$session_id.copy", body, 0o600u32)) is .Err(e) {
+        fail .Io { message: "write copy pointer failed: $e" }
+    }
+}
+
+pub fn backup_read_copy_pointer(bookmarks_dir: str, session_id: str) -> Option<BackupCopyPointer>
+    needs { std.sys.Fs }
+{
+    let p = backup_copy_pointer_path(bookmarks_dir, session_id)
+    let raw = (try std.sys.Fs.read_text(p)).ok() ?? return .None
+    (try std.json.decode<BackupCopyPointer>(raw.trim())).ok()
+}
+
+/// Uploads a batch for `session_id` to the server backup target. If the existing target
+/// history diverged (`NotHead` or `Exists` from another device), creates/reuses a
+/// deterministic 8-hex copy id (`<session>.<copy>`), writes `<session>.copy` pointer and
+/// `meta.json` once, and uploads into the copy without touching the original session.
+pub fn backup_upload_session_or_copy(
+    db: marrow.cyto_sqlite.Db,
+    bookmarks_dir: str,
+    session_id: str,
+    after: u64,
+    to: u64,
+    payload: [u8],
+    candidate_copy_id: str,
+    at_iso: str,
+    now_ms: i64
+) -> (str, PutBatchResult, bool)
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs, RoamNetFfi }
+    fails { BackupServiceError }
+{
+    if backup_read_copy_pointer(bookmarks_dir, session_id) is .Some(ptr) {
+        let name = "$session_id.${ptr.copy}"
+        let (res, _) = backup_put_batch_chunked(db, session_id, name, after, to, false, payload, now_ms)?
+        return (ptr.copy, res, false)
+    }
+    let (res, _) = backup_put_batch_chunked(db, session_id, session_id, after, to, false, payload, now_ms)?
+    match res {
+        .Created => ("", .Created, false)
+        .Exists { .. } => {
+            if !backup_is_valid_copy_id(candidate_copy_id) {
+                fail .Invalid { code: "invalid", key: "badCopyId", message: "backup: invalid copy id '$candidate_copy_id'" }
+            }
+            backup_write_copy_pointer(bookmarks_dir, session_id, candidate_copy_id, at_iso)?
+            backup_session_describe(db, session_id, candidate_copy_id, at_iso)?
+            let copy_name = "$session_id.$candidate_copy_id"
+            let (cres, _) = backup_put_batch_chunked(db, session_id, copy_name, 0u64, to, false, payload, now_ms)?
+            (candidate_copy_id.clone(), cres, true)
+        }
+        .NotHead { .. } => {
+            if !backup_is_valid_copy_id(candidate_copy_id) {
+                fail .Invalid { code: "invalid", key: "badCopyId", message: "backup: invalid copy id '$candidate_copy_id'" }
+            }
+            backup_write_copy_pointer(bookmarks_dir, session_id, candidate_copy_id, at_iso)?
+            backup_session_describe(db, session_id, candidate_copy_id, at_iso)?
+            let copy_name = "$session_id.$candidate_copy_id"
+            let (cres, _) = backup_put_batch_chunked(db, session_id, copy_name, 0u64, to, false, payload, now_ms)?
+            (candidate_copy_id.clone(), cres, true)
+        }
+    }
+}
+
+// ===========================================================================
+// Store-level uploader controller (`store-uploads.ts` + `uploader.ts`)
+// ===========================================================================
+
+@derive(Eq, Show)
+pub struct UploaderReport {
+    pub target_id: str
+    pub kind: str
+    pub reason: str
+    pub message: str
+    pub details: str
+    pub head: u64
+}
+
+@derive(Eq, Show)
+pub struct UploaderInstance {
+    pub target_id: str
+    pub bookmarks_dir: str
+    pub committed: u64 = 0u64
+    pub stopped: bool = false
+    pub closed: bool = false
+    pub permanently_stopped: bool = false
+    pub session_gone: bool = false
+    pub synced_head: u64 = 0u64
+    pub last_seq: u64 = 0u64
+    pub ordinary_flush_ms: u64 = 5000u64
+}
+
+pub struct BackupStoreUploader {
+    pub data_dir: str
+    pub session_id: str
+    pub enabled: bool = false
+    pub target_id: Option<str> = .None
+    pub has_reported_no_target: bool = false
+    pub uploader_ever_ran: bool = false
+    pub current: Option<UploaderInstance> = .None
+    pub made_count: u64 = 0u64
+    pub reports: Vec<UploaderReport> = []
+    pub paused_file_path: str
+    pub busy: u64 = 0u64
+}
+
+priv fn BackupStoreUploader.get_current(u: BackupStoreUploader) -> Option<UploaderInstance> {
+    u.current.clone()
+}
+
+pub fn BackupStoreUploader.new(data_dir: str, session_id: str) -> BackupStoreUploader {
+    let paused_file_path = std.path.join(std.path.join(data_dir, "backup"), "paused.json")
+    BackupStoreUploader {
+        data_dir: data_dir.clone(),
+        session_id: session_id.clone(),
+        paused_file_path,
+    }
+}
+
+pub fn BackupStoreUploader.paused_exists(u: BackupStoreUploader) -> bool
+    needs { std.sys.Fs }
+{
+    (try std.sys.Fs.exists(u.paused_file_path)).ok() ?? false
+}
+
+pub fn BackupStoreUploader.set_enabled(mut u: BackupStoreUploader, on: bool, now_ms: i64) -> ()
+    needs { std.sys.Fs, RoamNetFfi }
+    fails { BackupServiceError }
+{
+    let was_enabled = u.enabled
+    u.enabled = on
+    if !on {
+        if u.get_current() is .Some(inst) {
+            let stopped_inst = inst.clone()
+            stopped_inst.stopped = true
+            u.current = .Some(stopped_inst)
+        }
+        if was_enabled && (u.uploader_ever_ran || u.has_reported_no_target) {
+            let tid_copy = match u.target_id.clone() {
+                .Some(t) => t
+                .None => ""
+            }
+            u.reports.push(UploaderReport {
+                target_id: tid_copy,
+                kind: "paused",
+                reason: "off",
+                message: "",
+                details: "",
+                head: 0u64,
+            })
+            let _ = backup_paused_file_record(u.data_dir, now_ms)?
+        }
+        return
+    }
+    match u.target_id.clone() {
+        .None => {
+            u.has_reported_no_target = true
+            u.reports.push(UploaderReport {
+                target_id: "",
+                kind: "paused",
+                reason: "no_target",
+                message: "",
+                details: "",
+                head: 0u64,
+            })
+            let _ = backup_paused_file_record(u.data_dir, now_ms)?
+        }
+        .Some(tid) => {
+            backup_paused_file_clear(u.data_dir)
+            u.ensure_uploader(tid)
+        }
+    }
+}
+
+pub fn BackupStoreUploader.set_target(mut u: BackupStoreUploader, target_id: Option<str>) -> ()
+    needs { std.sys.Fs }
+{
+    if u.target_id == target_id && u.current is .Some(_) {
+        return
+    }
+    u.target_id = target_id.clone()
+    if !u.enabled {
+        return
+    }
+    match target_id {
+        .Some(tid) => {
+            backup_paused_file_clear(u.data_dir)
+            u.ensure_uploader(tid)
+        }
+        .None => {
+            if u.get_current() is .Some(inst) {
+                let stopped_inst = inst.clone()
+                stopped_inst.stopped = true
+                u.current = .Some(stopped_inst)
+            }
+            u.has_reported_no_target = true
+            u.reports.push(UploaderReport {
+                target_id: "",
+                kind: "paused",
+                reason: "no_target",
+                message: "",
+                details: "",
+                head: 0u64,
+            })
+        }
+    }
+}
+
+priv fn BackupStoreUploader.ensure_uploader(mut u: BackupStoreUploader, tid: str) -> () {
+    let bdir = std.path.join(std.path.join(u.data_dir, "backup"), tid)
+    u.current = .Some(UploaderInstance {
+        target_id: tid.clone(),
+        bookmarks_dir: bdir,
+    })
+    u.uploader_ever_ran = true
+    u.made_count += 1u64
+}
+
+pub fn BackupStoreUploader.record_commit(mut u: BackupStoreUploader, db: marrow.cyto_sqlite.Db, payload: [u8], now_ms: i64) -> Option<PutBatchResult>
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs, RoamNetFfi }
+    fails { BackupServiceError }
+{
+    let inst = match u.get_current() {
+        .Some(v) => v
+        .None => return .None
+    }
+    if inst.stopped || inst.permanently_stopped || inst.session_gone {
+        return .None
+    }
+    let next_inst = inst.clone()
+    next_inst.last_seq += 1u64
+    next_inst.committed += 1u64
+    let seq = next_inst.last_seq
+    let tid = next_inst.target_id.clone()
+    let synced_head_before = next_inst.synced_head
+    u.current = .Some(next_inst)
+    // If target was emptied while bookmark still pointed ahead, reset after=0.
+    let snap = backup_service_snapshot(db)?
+    let after = synced_head_before
+    if snap.target_path is .Some(tp) {
+        let slots_dir = std.path.join(std.path.join(tp, u.session_id), "slots")
+        let has_dir = (try std.sys.Fs.exists(slots_dir)).ok() ?? false
+        if !has_dir && after > 0u64 {
+            after = 0u64
+        }
+    }
+    u.busy += 1u64
+    let res = match try backup_put_batch_chunked(db, u.session_id, u.session_id, after, seq, false, payload, now_ms) {
+        .Ok((r, _)) => r
+        .Err(.SessionGone { .. }) => {
+            u.busy -= 1u64
+            if u.get_current() is .Some(ci) {
+                let upd = ci.clone()
+                upd.session_gone = true
+                upd.stopped = true
+                u.current = .Some(upd)
+            }
+            return .None
+        }
+        .Err(.NoTarget { .. }) => {
+            u.busy -= 1u64
+            u.reports.push(UploaderReport {
+                target_id: tid,
+                kind: "paused",
+                reason: "no_target",
+                message: "",
+                details: "",
+                head: 0u64,
+            })
+            return .None
+        }
+        .Err(.Invalid { key, message, .. }) => {
+            u.busy -= 1u64
+            if u.get_current() is .Some(ci) {
+                let upd = ci.clone()
+                upd.permanently_stopped = true
+                upd.stopped = true
+                u.current = .Some(upd)
+            }
+            let _ = backup_paused_file_record(u.data_dir, now_ms)?
+            u.reports.push(UploaderReport {
+                target_id: tid,
+                kind: "stopped",
+                reason: if key == "invalidTarget" { "invalid_target" } else { key },
+                message,
+                details: "",
+                head: 0u64,
+            })
+            return .None
+        }
+        .Err(.Unreachable { message, .. }) => {
+            u.busy -= 1u64
+            u.reports.push(UploaderReport {
+                target_id: tid,
+                kind: "retrying",
+                reason: "unreachable",
+                message,
+                details: "",
+                head: 0u64,
+            })
+            return .None
+        }
+        .Err(e) => {
+            u.busy -= 1u64
+            let det = match e {
+                .Paused { message, .. } => message
+                .Forbidden { message, .. } => message
+                .Db { message } => message
+                .Io { message } => message
+                _ => "upload failed"
+            }
+            u.reports.push(UploaderReport {
+                target_id: tid,
+                kind: "retrying",
+                reason: "error",
+                message: "",
+                details: det,
+                head: 0u64,
+            })
+            return .None
+        }
+    }
+    backup_save_bookmark(db, tid, u.session_id, seq, .None, .None, u.data_dir, now_ms)?
+    if u.get_current() is .Some(ci) {
+        let upd = ci.clone()
+        upd.synced_head = seq
+        u.current = .Some(upd)
+    }
+    u.reports.push(UploaderReport {
+        target_id: tid,
+        kind: "synced",
+        reason: "",
+        message: "",
+        details: "",
+        head: seq,
+    })
+    u.busy -= 1u64
+    .Some(res)
+}
+
+pub fn BackupStoreUploader.report_stopped(mut u: BackupStoreUploader, reason: str, details: str, now_ms: i64) -> ()
+    needs { std.sys.Fs, RoamNetFfi }
+    fails { BackupServiceError }
+{
+    let tid = match u.target_id.clone() {
+        .Some(t) => t
+        .None => ""
+    }
+    if u.get_current() is .Some(ci) {
+        let upd = ci.clone()
+        upd.permanently_stopped = true
+        upd.stopped = true
+        u.current = .Some(upd)
+    }
+    let _ = backup_paused_file_record(u.data_dir, now_ms)?
+    u.reports.push(UploaderReport {
+        target_id: tid,
+        kind: "stopped",
+        reason: reason.clone(),
+        message: backup_stopped_message(reason),
+        details: details.clone(),
+        head: 0u64,
+    })
+}
+
+pub fn BackupStoreUploader.stop(mut u: BackupStoreUploader) -> () {
+    if u.get_current() is .Some(ci) {
+        let upd = ci.clone()
+        upd.stopped = true
+        u.current = .Some(upd)
+    }
+}
+
+/// Closes the uploader after flushing any remaining uncommitted sequence (or recording
+/// `paused.json` synchronously before returning if the final flush stops on an invalid target).
+pub fn BackupStoreUploader.close(mut u: BackupStoreUploader, db: marrow.cyto_sqlite.Db, pending_payload: Option<Vec<u8>>, target_seq: u64, now_ms: i64) -> ()
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs, RoamNetFfi }
+    fails { BackupServiceError }
+{
+    if pending_payload is .Some(payload) {
+        let should_flush = false
+        let tid = ""
+        let after = 0u64
+        if u.get_current() is .Some(ci) {
+            if !ci.stopped && !ci.permanently_stopped && !ci.session_gone && target_seq > ci.synced_head {
+                should_flush = true
+                tid = ci.target_id.clone()
+                after = ci.synced_head
+            }
+        }
+        if should_flush {
+            let res = try backup_put_batch_chunked(db, u.session_id, u.session_id, after, target_seq, false, payload.view_of(), now_ms)
+            match res {
+                .Ok(_) => {
+                    backup_save_bookmark(db, tid, u.session_id, target_seq, .None, .None, u.data_dir, now_ms)?
+                    if u.get_current() is .Some(ci) {
+                        let upd = ci.clone()
+                        upd.synced_head = target_seq
+                        upd.last_seq = target_seq
+                        u.current = .Some(upd)
+                    }
+                    u.reports.push(UploaderReport {
+                        target_id: tid,
+                        kind: "synced",
+                        reason: "",
+                        message: "",
+                        details: "",
+                        head: target_seq,
+                    })
+                }
+                .Err(.Invalid { key, message, .. }) => {
+                    u.report_stopped(if key == "invalidTarget" { "invalid_target" } else { key }, message, now_ms)?
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    if u.get_current() is .Some(ci) {
+        let upd = ci.clone()
+        upd.closed = true
+        upd.stopped = true
+        u.current = .Some(upd)
+    }
+}

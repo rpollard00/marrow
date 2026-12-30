@@ -277,10 +277,43 @@ function createPiPeerShim(spec: string): Record<string, unknown> {
     ctrlAlt: (k: string) => `ctrl+alt+${k}`,
     ctrlShift: (k: string) => `ctrl+shift+${k}`,
   };
+  const THINKING_LEVEL_ORDER = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
+  const clampThinkingLevel = (
+    level: string,
+    model?: { reasoning?: boolean; thinkingLevels?: string[] },
+  ): string => {
+    const normalized = typeof level === "string" ? level : "off";
+    if (model && model.reasoning === false) {
+      return "off";
+    }
+    const supported =
+      model && Array.isArray(model.thinkingLevels) && model.thinkingLevels.length > 0
+        ? model.thinkingLevels
+        : THINKING_LEVEL_ORDER;
+    if (supported.includes(normalized)) {
+      return normalized;
+    }
+    const targetIdx = THINKING_LEVEL_ORDER.indexOf(normalized as (typeof THINKING_LEVEL_ORDER)[number]);
+    if (targetIdx < 0) {
+      return supported.includes("off") ? "off" : supported[0] ?? "off";
+    }
+    for (let i = targetIdx - 1; i >= 0; i--) {
+      if (supported.includes(THINKING_LEVEL_ORDER[i])) {
+        return THINKING_LEVEL_ORDER[i];
+      }
+    }
+    for (let i = targetIdx + 1; i < THINKING_LEVEL_ORDER.length; i++) {
+      if (supported.includes(THINKING_LEVEL_ORDER[i])) {
+        return THINKING_LEVEL_ORDER[i];
+      }
+    }
+    return "off";
+  };
   const exportsObj: Record<string, unknown> = {
     Type: tb.Type,
     StringEnum,
     defineTool: <T>(tool: T) => tool,
+    clampThinkingLevel,
     uuidv7,
     convertToLlm,
     serializeConversation,
@@ -345,6 +378,7 @@ const PEER_SHIM_MODULES = new Set([
   "typebox/value",
 ]);
 let peerShimPluginRegistered = false;
+let sharedPiAiModelsShim: Record<string, unknown> | null = null;
 
 function getPackageRootName(spec: string): string {
   if (spec.startsWith("@")) {
@@ -386,9 +420,23 @@ function ensurePeerDependencyShims(): void {
           modName.startsWith("typebox/") ||
           modName === "@sinclair/typebox" ||
           modName.startsWith("@sinclair/typebox/");
+        const isPiAiModels =
+          modName === "@earendil-works/pi-ai/models" ||
+          modName === "@mariozechner/pi-ai/models";
+        let exportsObj: Record<string, unknown>;
+        if (isTypebox) {
+          exportsObj = createTypeboxShim();
+        } else if (isPiAiModels) {
+          if (!sharedPiAiModelsShim) {
+            sharedPiAiModelsShim = createPiPeerShim("@earendil-works/pi-ai/models");
+          }
+          exportsObj = sharedPiAiModelsShim;
+        } else {
+          exportsObj = createPiPeerShim(modName);
+        }
         build.module(`mito-peer-shim:${modName}`, () => ({
           loader: "object",
-          exports: isTypebox ? createTypeboxShim() : createPiPeerShim(modName),
+          exports: exportsObj,
         }));
       }
       build.onLoad({ filter: /\.(?:[cm]?[tj]sx?)$/ }, async (args) => {
@@ -595,12 +643,29 @@ const state = {
   toolRenderers: [] as unknown[],
   markdownTransformers: [] as Array<{ transformer: unknown; options: unknown }>,
   eventHandlers: new Map<string, RegisteredHandler[]>(),
-  eventBus: new Map<string, Set<(payload: unknown) => void>>(),
+  eventBus: new Map<string, Set<(payload: unknown) => unknown>>(),
+  eventBusErrors: [] as Array<{ extensionPath: string; event: string; error: string }>,
+  extensionLifecycles: [] as Array<() => void>,
+  extEventBusUnsubs: [] as Array<() => void>,
   activeCollector: newCollector(),
   pendingUi: newPendingUi(),
 };
 
 function clearRegistrations(): void {
+  for (const markStale of state.extensionLifecycles.splice(0)) {
+    try {
+      markStale();
+    } catch {
+      // ignore
+    }
+  }
+  for (const unsub of state.extEventBusUnsubs.splice(0)) {
+    try {
+      unsub();
+    } catch {
+      // ignore
+    }
+  }
   state.commandList.length = 0;
   state.commands.clear();
   state.tools.clear();
@@ -613,7 +678,34 @@ function clearRegistrations(): void {
   state.toolRenderers.length = 0;
   state.markdownTransformers.length = 0;
   state.eventHandlers.clear();
-  state.eventBus.clear();
+}
+
+function recordEventBusError(extensionPath: string, channel: string, err: unknown, isStale: boolean): void {
+  if (isStale) return;
+  const msg = err instanceof Error ? err.message : String(err);
+  state.eventBusErrors.push({
+    extensionPath,
+    event: `events:${channel}`,
+    error: msg,
+  });
+}
+
+function emitOnEventBus(channel: string, payload?: unknown): void {
+  const set = state.eventBus.get(channel);
+  if (!set) return;
+  for (const fn of [...set]) {
+    const owner = (fn as { __mitoOwner?: { extensionPath: string; isStale: () => boolean } }).__mitoOwner;
+    try {
+      const res = fn(payload);
+      if (res && typeof (res as { then?: unknown }).then === "function") {
+        Promise.resolve(res).catch((err: unknown) => {
+          recordEventBusError(owner?.extensionPath ?? "", channel, err, owner ? owner.isStale() : false);
+        });
+      }
+    } catch (err: unknown) {
+      recordEventBusError(owner?.extensionPath ?? "", channel, err, owner ? owner.isStale() : false);
+    }
+  }
 }
 
 function rebuildCommandInvocationMap(): void {
@@ -927,7 +1019,7 @@ function makeExtensionAPI(extensionPath: string): {
   commit: () => Array<{ path: string; error: string }>;
   discard: () => void;
 } {
-  let lifecycle: "loading" | "active" | "failed" = "loading";
+  let lifecycle: "loading" | "active" | "failed" | "stale" = "loading";
   const pendingCommands: RegisteredCommand[] = [];
   const pendingTools: RegisteredTool[] = [];
   const pendingProviderOps: Array<
@@ -938,46 +1030,50 @@ function makeExtensionAPI(extensionPath: string): {
   const pendingShortcuts: RegisteredShortcut[] = [];
   const pendingHandlers: Array<{ event: string; entry: RegisteredHandler }> = [];
   const loadingEventBusUnsubs: Array<() => void> = [];
+  const ownedEventBusUnsubs: Array<() => void> = [];
 
   const assertActive = () => {
     if (lifecycle === "failed") {
       throw new Error(`Extension "${extensionPath}" failed to load and its API is no longer active.`);
     }
+    if (lifecycle === "stale") {
+      throw new Error(`Extension "${extensionPath}" API is stale after session replacement or reload.`);
+    }
   };
 
   const events = {
-    on(channel: string, handler: (payload: unknown) => void): () => void {
+    on(channel: string, handler: (payload: unknown) => unknown): () => void {
       assertActive();
       let set = state.eventBus.get(channel);
       if (!set) {
         set = new Set();
         state.eventBus.set(channel, set);
       }
-      set.add(handler);
+      const wrapped = ((payload: unknown) => handler(payload)) as ((payload: unknown) => unknown) & {
+        __mitoOwner?: { extensionPath: string; isStale: () => boolean };
+      };
+      wrapped.__mitoOwner = {
+        extensionPath,
+        isStale: () => lifecycle === "stale" || lifecycle === "failed",
+      };
+      set.add(wrapped);
       const unsub = () => {
-        set?.delete(handler);
+        set?.delete(wrapped);
         if (set && set.size === 0) {
           state.eventBus.delete(channel);
         }
       };
       if (lifecycle === "loading") {
         loadingEventBusUnsubs.push(unsub);
+      } else {
+        ownedEventBusUnsubs.push(unsub);
+        state.extEventBusUnsubs.push(unsub);
       }
       return unsub;
     },
     emit(channel: string, payload?: unknown): void {
       assertActive();
-      const set = state.eventBus.get(channel);
-      if (!set) return;
-      for (const fn of [...set]) {
-        try {
-          fn(payload);
-        } catch (err: unknown) {
-          process.stderr.write(
-            `mito-ext-host eventBus "${channel}" listener error: ${err instanceof Error ? err.message : String(err)}\n`,
-          );
-        }
-      }
+      emitOnEventBus(channel, payload);
     },
   };
 
@@ -1279,6 +1375,20 @@ function makeExtensionAPI(extensionPath: string): {
         state.eventHandlers.set(item.event, list);
       }
       lifecycle = "active";
+      for (const unsub of loadingEventBusUnsubs) {
+        ownedEventBusUnsubs.push(unsub);
+        state.extEventBusUnsubs.push(unsub);
+      }
+      state.extensionLifecycles.push(() => {
+        lifecycle = "stale";
+        for (const unsub of ownedEventBusUnsubs.splice(0)) {
+          try {
+            unsub();
+          } catch {
+            // ignore
+          }
+        }
+      });
       pendingCommands.length = 0;
       pendingTools.length = 0;
       pendingProviderOps.length = 0;
@@ -1845,6 +1955,7 @@ async function handleShutdown(): Promise<Record<string, unknown>> {
   } catch {
     // ignore shutdown hook errors
   }
+  clearRegistrations();
   return { ok: true };
 }
 
@@ -2040,6 +2151,17 @@ async function main(): Promise<void> {
           widgetUpdates: drained.widgetUpdates,
           titleUpdates: drained.titleUpdates,
         };
+      } else if (method === "emit_bus_event") {
+        const channel = typeof params.channel === "string" ? params.channel : "";
+        emitOnEventBus(channel, params.payload);
+        await new Promise((resolve) => setImmediate(resolve));
+        result = { ok: true, errors: state.eventBusErrors.splice(0) };
+      } else if (method === "drain_event_errors") {
+        await new Promise((resolve) => setImmediate(resolve));
+        result = { errors: state.eventBusErrors.splice(0) };
+      } else if (method === "dispose_extensions") {
+        clearRegistrations();
+        result = { ok: true };
       } else if (method === "has_event_handlers") {
         const evName = typeof params.event === "string" ? params.event : "";
         const list = state.eventHandlers.get(evName);
