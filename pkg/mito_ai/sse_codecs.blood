@@ -4784,24 +4784,40 @@ pub fn build_request_headers(req: StreamRequest) -> Vec<(str, str)> {
     out
 }
 
-priv fn run_http_stream(
+/// Forwards `retry.provider` settings (`maxRetries`, `maxRetryDelayMs`, `timeoutMs`) onto a `StreamRequest`.
+pub fn apply_provider_retry_settings(
     req: StreamRequest,
-    sink: std.sync.Sink<AiEvent>
-) -> AssistantMessage
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup, AiStreamObserver, AbortSignal }
-    fails { AiError }
-{
-    if AbortSignal.is_aborted() {
-        let ab = make_aborted_message(req.model)
-        emit_one(sink, .Error { reason: .Aborted, message: ab.clone() })
-        return ab
+    settings: ProviderRetrySettings
+) -> StreamRequest {
+    let out = req.clone()
+    if settings.timeout_ms is .Some(tms) {
+        out.timeout_ms = .Some(tms)
     }
-    let url = build_request_url(req)
-    let body = build_request_body(req)
-    let is_codex = req.model.api == .OpenAiCodexResponses
-    let is_mistral = req.model.api == .MistralConversations
-    let use_zstd = is_codex && req.compress_zstd
+    if settings.max_retries is .Some(mr) {
+        out.max_retries = mr
+    }
+    if settings.max_retry_delay_ms is .Some(cap) {
+        out.max_retry_delay_ms = .Some(cap)
+    }
+    out
+}
 
+/// Converts `StreamRequest` retry fields into `ProviderRetryOptions`.
+pub fn stream_retry_options(req: StreamRequest) -> ProviderRetryOptions {
+    ProviderRetryOptions {
+        max_retries: req.max_retries,
+        max_retry_delay_ms: req.max_retry_delay_ms,
+    }
+}
+
+priv fn build_stream_http_request(
+    req: StreamRequest,
+    url: str,
+    body: str,
+    is_codex: bool,
+    is_mistral: bool,
+    use_zstd: bool
+) -> http.ClientRequest fails { AiError } {
     let hreq = if use_zstd {
         let zbytes = codex_zstd_compress(std.bytes.of_str(body.clone()).view_of())
         let base_req = http.ClientRequest.post(url.clone()).with_bytes_body(zbytes)
@@ -4823,30 +4839,87 @@ priv fn run_http_stream(
         // Apply request timeout strictly to response headers; never cut off an active stream (#10609).
         hreq = hreq.with_timeout(http.ClientTimeout { connect_ms: tms, headers_ms: tms, total_ms: 0u64, idle_ms: 0u64 })
     }
+    hreq
+}
+
+priv fn sleep_retry_delay_abortable(delay_ms: u64) -> bool needs { std.sys.Clock, AbortSignal } {
+    let remaining = delay_ms
+    while remaining > 0u64 {
+        if AbortSignal.is_aborted() { return false }
+        let step = if remaining > 10u64 { 10u64 } else { remaining }
+        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+        remaining = remaining - step
+    }
+    !AbortSignal.is_aborted()
+}
+
+priv fn run_http_stream(
+    req: StreamRequest,
+    sink: std.sync.Sink<AiEvent>
+) -> AssistantMessage
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup, AiStreamObserver, AbortSignal }
+    fails { AiError }
+{
+    if AbortSignal.is_aborted() {
+        let ab = make_aborted_message(req.model)
+        emit_one(sink, .Error { reason: .Aborted, message: ab.clone() })
+        return ab
+    }
+    let url = build_request_url(req)
+    let body = build_request_body(req)
+    let is_codex = req.model.api == .OpenAiCodexResponses
+    let is_mistral = req.model.api == .MistralConversations
+    let use_zstd = is_codex && req.compress_zstd
 
     let cfg = marrow.sys.user_endpoint_stream_config(url.clone())
     if req.allow_http {
         cfg.allow_http = true
     }
-    let stream = match try http.HttpStream.open(hreq, cfg) {
-        .Ok(s) => s
-        .Err(err) => {
-            if is_codex && req.timeout_ms is .Some(tms) && tms > 0u64 {
-                fail .Network { detail: "Codex SSE response headers timed out after ${tms}ms" }
+    let attempt: u64 = 0u64
+    let stream = loop {
+        let hreq = build_stream_http_request(req, url, body, is_codex, is_mistral, use_zstd)?
+        let opened = match try http.HttpStream.open(hreq, cfg) {
+            .Ok(s) => s
+            .Err(err) => {
+                if is_codex && req.timeout_ms is .Some(tms) && tms > 0u64 {
+                    fail .Network { detail: "Codex SSE response headers timed out after ${tms}ms" }
+                }
+                if is_mistral && req.timeout_ms is .Some(tms) && tms > 0u64 {
+                    fail .Network { detail: "Mistral response headers timed out after ${tms}ms" }
+                }
+                fail .Network { detail: "failed to open HTTP stream to $url: ${err.describe()}" }
             }
-            if is_mistral && req.timeout_ms is .Some(tms) && tms > 0u64 {
-                fail .Network { detail: "Mistral response headers timed out after ${tms}ms" }
-            }
-            fail .Network { detail: "failed to open HTTP stream to $url: ${err.describe()}" }
         }
-    }
-    defer http.HttpStream.close(move stream)
-
-    let status = stream.status()
-    if status < 200u16 || status >= 300u16 {
-        let err_body = (try stream.read_all_text()).ok() ?? ""
+        let status = opened.status()
+        if status >= 200u16 && status < 300u16 {
+            break opened
+        }
+        let ram = opened.header("retry-after-ms")
+        let ra = opened.header("retry-after")
+        let err_body = (try opened.read_all_text()).ok() ?? ""
+        http.HttpStream.close(move opened)
+        if attempt < req.max_retries && is_retryable_http_status(status) {
+            let now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+            let server_delay = parse_retry_after_ms(ram, ra, now_ms)
+            match compute_retry_delay_ms(attempt, 500u64, server_delay, req.max_retry_delay_ms) {
+                .Ok(delay_ms) => {
+                    if !sleep_retry_delay_abortable(delay_ms) {
+                        let ab = make_aborted_message(req.model)
+                        emit_one(sink, .Error { reason: .Aborted, message: ab.clone() })
+                        return ab
+                    }
+                    attempt = attempt + 1u64
+                    continue
+                }
+                .Err(limit_msg) => {
+                    let detail = if err_body.is_empty() { limit_msg } else { "$limit_msg. $err_body" }
+                    fail .HttpStatus { status, body: detail }
+                }
+            }
+        }
         fail .HttpStatus { status, body: err_body }
     }
+    defer http.HttpStream.close(move stream)
 
     let parser = http.SseParser.new()
     match req.model.api {
@@ -5079,40 +5152,69 @@ priv fn run_http_stream_cancellable(
     let url = build_request_url(req)
     let body = build_request_body(req)
 
-    let hreq = http.ClientRequest.post(url).with_json_body(body)
-    for h in build_request_headers(req) {
-        hreq = (try hreq.with_header(h.0, h.1)).ok() ?? fail .Protocol { detail: "invalid request header" }
-    }
     let is_mistral = req.model.api == .MistralConversations
-    if is_mistral && req.timeout_ms is .Some(tms) && tms > 0u64 {
-        hreq = hreq.with_timeout(http.ClientTimeout { connect_ms: tms, headers_ms: tms, total_ms: 0u64, idle_ms: 0u64 })
-    }
-
-    let cfg = marrow.sys.user_endpoint_stream_config(url)
+    let cfg = marrow.sys.user_endpoint_stream_config(url.clone())
     if req.allow_http {
         cfg.allow_http = true
     }
-    let stream = match try http.HttpStream.open_with_cancel(hreq, cfg, tok) {
-        .Ok(s) => s
-        .Err(err) => {
-            if cancel_src.is_cancelled() || AbortSignal.is_aborted() {
-                let ab = make_aborted_message(req.model)
-                emit_one(sink, .Error { reason: .Aborted, message: ab.clone() })
-                return ab
+    let attempt: u64 = 0u64
+    let stream = loop {
+        let hreq = build_stream_http_request(req, url, body, false, is_mistral, false)?
+        let opened = match try http.HttpStream.open_with_cancel(hreq, cfg, tok) {
+            .Ok(s) => s
+            .Err(err) => {
+                if cancel_src.is_cancelled() || AbortSignal.is_aborted() {
+                    let ab = make_aborted_message(req.model)
+                    emit_one(sink, .Error { reason: .Aborted, message: ab.clone() })
+                    return ab
+                }
+                if is_mistral && req.timeout_ms is .Some(tms) && tms > 0u64 {
+                    fail .Network { detail: "Mistral response headers timed out after ${tms}ms" }
+                }
+                fail .Network { detail: "failed to open HTTP stream to $url: ${err.describe()}" }
             }
-            if is_mistral && req.timeout_ms is .Some(tms) && tms > 0u64 {
-                fail .Network { detail: "Mistral response headers timed out after ${tms}ms" }
-            }
-            fail .Network { detail: "failed to open HTTP stream to $url: ${err.describe()}" }
         }
-    }
-    defer http.HttpStream.close(move stream)
-
-    let status = stream.status()
-    if status < 200u16 || status >= 300u16 {
-        let err_body = (try stream.read_all_text_with_cancel(tok)).ok() ?? ""
+        let status = opened.status()
+        if status >= 200u16 && status < 300u16 {
+            break opened
+        }
+        let ram = opened.header("retry-after-ms")
+        let ra = opened.header("retry-after")
+        let err_body = (try opened.read_all_text_with_cancel(tok)).ok() ?? ""
+        http.HttpStream.close(move opened)
+        if attempt < req.max_retries && is_retryable_http_status(status) {
+            let now_ms = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+            let server_delay = parse_retry_after_ms(ram, ra, now_ms)
+            match compute_retry_delay_ms(attempt, 500u64, server_delay, req.max_retry_delay_ms) {
+                .Ok(delay_ms) => {
+                    let remaining = delay_ms
+                    while remaining > 0u64 {
+                        if cancel_src.is_cancelled() || AbortSignal.is_aborted() {
+                            let ab = make_aborted_message(req.model)
+                            emit_one(sink, .Error { reason: .Aborted, message: ab.clone() })
+                            return ab
+                        }
+                        let step = if remaining > 10u64 { 10u64 } else { remaining }
+                        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+                        remaining = remaining - step
+                    }
+                    if cancel_src.is_cancelled() || AbortSignal.is_aborted() {
+                        let ab = make_aborted_message(req.model)
+                        emit_one(sink, .Error { reason: .Aborted, message: ab.clone() })
+                        return ab
+                    }
+                    attempt = attempt + 1u64
+                    continue
+                }
+                .Err(limit_msg) => {
+                    let detail = if err_body.is_empty() { limit_msg } else { "$limit_msg. $err_body" }
+                    fail .HttpStatus { status, body: detail }
+                }
+            }
+        }
         fail .HttpStatus { status, body: err_body }
     }
+    defer http.HttpStream.close(move stream)
 
     let parser = http.SseParser.new()
     match req.model.api {

@@ -1,0 +1,494 @@
+/// Wave 43B (Round 10) upstream parity tests for `pkg/mito_ai` (7 implemented IDs).
+/// Strictly one `#ID` per `test "..."`, no hardcoded agent config dir, no banned provider names.
+///
+/// Implemented in this file:
+/// - #9280, #9281, #9282 (`apps/roam/test/radius-provider.test.ts`): Roam Radius gateway binding
+/// - #20954 (`packages/coding-agent/test/sdk-stream-options.test.ts`): `max_retry_delay_ms` forwarding & HTTP retry clamping
+/// - #21752, #21753, #21754 (`packages/coding-agent/test/suite/regressions/7301-stalled-availability-refresh.test.ts`):
+///   generation-guarded async availability refresh backed by real `auth.json`, `fork`, and `Channel`
+///
+/// Held-back `GAP-OPEN` (require `pkg/ribod`, `pkg/ribo_chord`, `pkg/cyto_sqlite`, or `pkg/cyto_runtime`):
+/// - #4319..#4325 (`apps/roam/plugins/providers/test/end-to-end.test.ts`): real harness + Chord/Things workers + durable submissions
+/// - #4424 (`apps/roam/plugins/providers/test/model-provider-kit.test.ts`): cross-package `modelProviderCases` contract harness
+/// - #4524..#4526 (`apps/roam/plugins/providers/test/plans.test.ts`): SQLite `EXPLAIN QUERY PLAN` on store tables
+/// - #4574 (`apps/roam/plugins/providers/test/reload.test.ts`): live `providersServer` plugin reload keeping held `SessionModels` complete
+/// - #4676, #4677 (`apps/roam/plugins/providers/test/warming-worker.test.ts`): live session worker PID exit + subagent warming lifecycle
+namespace marrow.mito_ai
+
+priv fn r18_read_http_head(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(2048u64)
+    let acc = std.bytes.Bytes.new()
+    for _ in 0..16 {
+        buf.clear()
+        let n = std.sys.Net.recv_upto(fd, mut buf, 2048u64)?
+        if n == 0u64 { break }
+        acc.push_bytes(buf.view_of())
+        let cur = (try std.text.from_utf8_slice(acc.view_of())).ok() ?? ""
+        if cur.contains("\r\n\r\n") { break }
+    }
+    (try std.text.from_utf8_slice(acc.view_of())).ok() ?? ""
+}
+
+priv fn r18_serve_until_stop(listener: std.os.Fd) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let seen: Vec<str> = []
+    for _ in 0..32 {
+        let client = std.sys.Net.accept(listener)?
+        let req = match try r18_read_http_head(client) {
+            .Ok(r) => r
+            .Err(e) => {
+                std.sys.Net.close_quiet(move client)
+                fail e
+            }
+        }
+        let is_stop = req.starts_with("GET /__stop ")
+        let body = "{\"ok\":true}"
+        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+        let _ = (try std.sys.Net.send(client, std.bytes.of_str(resp))).ok()
+        std.sys.Net.close_quiet(move client)
+        if is_stop { break }
+        seen.push(req)
+    }
+    seen
+}
+
+priv fn r18_send_stop(port: u16) -> () needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
+    let fd = match try std.sys.Net.connect(addr, .None) {
+        .Ok(f) => f
+        .Err(_) => return ()
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let req = "GET /__stop HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n"
+    let _ = (try std.sys.Net.send(fd, std.bytes.of_str(req))).ok()
+}
+
+priv fn r18_serve_sequence(
+    listener: std.os.Fd,
+    responses: Vec<(str, str, str, str)>
+) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let count: u64 = 0u64
+    for r in responses {
+        let client = std.sys.Net.accept(listener)?
+        let _ = (try r18_read_http_head(client)).ok()
+        let resp = "HTTP/1.1 ${r.0}\r\nContent-Type: ${r.1}\r\n${r.2}Content-Length: ${r.3.len()}\r\nConnection: close\r\n\r\n${r.3}"
+        let _ = (try std.sys.Net.send(client, std.bytes.of_str(resp))).ok()
+        std.sys.Net.close_quiet(move client)
+        count = count + 1u64
+    }
+    count
+}
+
+priv fn r18_unrecorded_radius_cred() -> AuthCredential {
+    AuthCredential {
+        provider: "radius",
+        kind: "oauth",
+        key: "secret-access",
+        refresh_token: .Some("secret-refresh"),
+        expires_at_ms: 9_999_999_999_000,
+        gateway_url: .None,
+    }
+}
+
+priv fn r18_write_auth_json(path: str, json_text: str) -> () needs { std.sys.Fs } {
+    let _ = (try std.sys.Fs.write(path, std.bytes.of_str(json_text))).ok()
+}
+
+priv fn r18_test_model(provider: str, id: str, base_url: str) -> Model {
+    Model {
+        id: id.clone(),
+        name: "Test Model",
+        api: .OpenAiCompletions,
+        provider: provider.clone(),
+        base_url: base_url.clone(),
+        context_window: 128_000u64,
+        max_tokens: 4_096u64,
+    }
+}
+
+priv fn r18_unused_refresh_post(_url: str, _form: str) -> (u16, str) {
+    (500u16, "no request expected")
+}
+
+// ============================================================================
+// 1. apps/roam/test/radius-provider.test.ts (#9280, #9281, #9282)
+// ============================================================================
+
+test "parity(roam): [radius-provider.test.ts] [#9280] refuses an unrecorded Radius credential when another gateway is configured without sending it" {
+    provide { std.sys.Host } {
+        let custom_gw = "http://127.0.0.1:9"
+        let env: Vec<(str, str)> = [("PI_ROAM_RADIUS_GATEWAY", custom_gw.clone())]
+        let unrecorded = r18_unrecorded_radius_cred()
+
+        match roam_radius_to_auth(unrecorded.clone(), env.clone()) {
+            .Err(msg) => assert msg.contains("Sign in to Radius again")
+            .Ok(_) => assert false
+        }
+        match roam_radius_refresh(unrecorded.clone(), 1_700_000_000_000, r18_unused_refresh_post, env.clone()) {
+            .Err(msg) => assert msg.contains("Sign in to Radius again")
+            .Ok(_) => assert false
+        }
+        let matching = unrecorded.clone()
+        matching.gateway_url = .Some(custom_gw)
+        match roam_radius_to_auth(matching, env) {
+            .Ok(key) => assert key == "secret-access"
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "parity(roam): [radius-provider.test.ts] [#9281] refuses an unrecorded Radius credential for catalog refresh when another gateway is configured" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let custom_gw = "http://127.0.0.1:$port"
+        let env: Vec<(str, str)> = [("PI_ROAM_RADIUS_GATEWAY", custom_gw)]
+
+        let rt = ModelsRuntime.new_empty()
+        defer rt.release()
+        let (seen, res) = scope {
+            let srv = fork {
+                (try r18_serve_until_stop(listener)).ok() ?? []
+            }
+            let r = rt.roam_refresh_radius_catalog_http(
+                r18_unrecorded_radius_cred(),
+                true,
+                1_700_000_000_000,
+                env
+            )
+            r18_send_stop(port)
+            let s = std.tasks.Task.join_ok(move srv)
+            (s, r)
+        }
+        match res {
+            .Err(msg) => assert msg.contains("Sign in to Radius again")
+            .Ok(_) => assert false
+        }
+        assert seen.is_empty()
+        match rt.get_error() {
+            .Some(err) => assert err.contains("Sign in to Radius again")
+            .None => assert false
+        }
+    }
+}
+
+test "parity(roam): [radius-provider.test.ts] [#9282] accepts an unrecorded Radius credential with the default gateway" {
+    provide { std.sys.Host } {
+        let env: Vec<(str, str)> = []
+        match roam_radius_to_auth(r18_unrecorded_radius_cred(), env) {
+            .Ok(key) => assert key == "secret-access"
+            .Err(_) => assert false
+        }
+    }
+}
+
+// ============================================================================
+// 2. packages/coding-agent/test/sdk-stream-options.test.ts (#20954)
+// ============================================================================
+
+test "parity(coding-agent): [sdk-stream-options.test.ts] [#20954] forwards provider retry settings into StreamRequest and clamps HTTP retry delays" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base_url = "http://127.0.0.1:$port"
+
+        let retry_cfg = ProviderRetrySettings {
+            max_retries: .Some(2u64),
+            max_retry_delay_ms: .Some(3000u64),
+        }
+        let base_req = StreamRequest {
+            model: r18_test_model("capture-provider", "capture-model", base_url.clone()),
+            messages: [.User { msg: UserMessage { content: [.Text { text: "hi" }] } }],
+            allow_http: true,
+        }
+        let req = apply_provider_retry_settings(base_req, retry_cfg)
+        assert req.max_retries == 2u64
+        assert req.max_retry_delay_ms == .Some(3000u64)
+        let opts = stream_retry_options(req.clone())
+        assert opts.max_retries == 2u64
+        assert opts.max_retry_delay_ms == .Some(3000u64)
+
+        // Server asks for 5000ms (> 3000ms cap): must fail immediately after 1 request.
+        let (attempts_cap, err_res) = scope {
+            let srv = fork {
+                (try r18_serve_sequence(listener, [
+                    ("429 Too Many Requests", "application/json", "Retry-After-Ms: 5000\r\n", "{\"error\":\"rate limit\"}"),
+                ])).ok() ?? 0u64
+            }
+            let ev_ch = std.sync.Channel.new<AiEvent>(64u64)
+            let sink = ev_ch.sink()
+            let r: std.Result<AssistantMessage, AiError> = provide { HttpTransport } {
+                try LlmTransport.stream(req.clone(), sink)
+            }
+            std.sync.Sink.release(move sink)
+            std.sync.Channel.release(move ev_ch)
+            let c = std.tasks.Task.join_ok(move srv)
+            (c, r)
+        }
+        assert attempts_cap == 1u64
+        match err_res {
+            .Err(.HttpStatus { status, body }) => {
+                assert status == 429u16
+                assert body.contains("Server requested 5s retry delay (max: 3s)")
+            }
+            _ => assert false
+        }
+
+        // Server asks for 10ms (<= 3000ms cap), then succeeds with SSE on attempt 2.
+        let sse_ok = "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+        let (attempts_ok, ok_res) = scope {
+            let srv = fork {
+                (try r18_serve_sequence(listener, [
+                    ("429 Too Many Requests", "application/json", "Retry-After-Ms: 10\r\n", "{\"error\":\"brief\"}"),
+                    ("200 OK", "text/event-stream", "", sse_ok.clone()),
+                ])).ok() ?? 0u64
+            }
+            let ev_ch = std.sync.Channel.new<AiEvent>(64u64)
+            let sink = ev_ch.sink()
+            let r: std.Result<AssistantMessage, AiError> = provide { HttpTransport } {
+                try LlmTransport.stream(req, sink)
+            }
+            std.sync.Sink.release(move sink)
+            std.sync.Channel.release(move ev_ch)
+            let c = std.tasks.Task.join_ok(move srv)
+            (c, r)
+        }
+        assert attempts_ok == 2u64
+        match ok_res {
+            .Ok(msg) => assert msg.stop_reason == .Stop
+            .Err(_) => assert false
+        }
+    }
+}
+
+// ============================================================================
+// 3. suite/regressions/7301-stalled-availability-refresh.test.ts (#21752..#21754)
+// ============================================================================
+
+test "parity(coding-agent): [7301-stalled-availability-refresh.test.ts] [#21752] recovers without letting the stalled refresh overwrite the newer snapshot" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Ok(dir) = try std.r#test.TempDir.with_prefix("w43b") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move dir)).ok() }
+        let auth_path = "${dir.path()}/auth.json"
+        r18_write_auth_json(auth_path, "{\"stale-provider\":{\"type\":\"api_key\",\"key\":\"stale-key\"}}")
+
+        let rt = ModelsRuntime.new_empty()
+        rt.set_provider(RuntimeProvider {
+            id: "stale-provider",
+            name: "stale-provider",
+            has_api_key_auth: true,
+            baseline_models: [r18_test_model("stale-provider", "model", "https://example.test/v1")],
+        })
+        rt.set_provider(RuntimeProvider {
+            id: "current-provider",
+            name: "current-provider",
+            has_api_key_auth: true,
+            baseline_models: [r18_test_model("current-provider", "model", "https://example.test/v1")],
+        })
+
+        assert rt.refresh_availability(auth_path, false).is_ok()
+        assert rt.get_provider_auth_status("stale-provider") == ProviderAuthStatus { configured: true, source: .Some("stored") }
+
+        let started_ch = std.sync.Channel.new<bool>(64u64)
+        let keep_started_tx = started_ch.sink()
+        let gate_ch = std.sync.Channel.new<bool>(64u64)
+        let keep_gate_tx = gate_ch.sink()
+
+        let handles = rt.share_handles()
+        let stale_res = scope {
+            let t_stale = fork {
+                let creds_s = handles.creds.share()
+                let store_s = handles.models_store.share()
+                let lock_s = handles.oauth_lock.share()
+                let sync_s = handles.active_sync.share()
+                let avail_s = handles.avail.share()
+                let provs_local: Vec<RuntimeProvider> = [
+                    RuntimeProvider {
+                        id: "stale-provider",
+                        name: "stale-provider",
+                        has_api_key_auth: true,
+                        baseline_models: [r18_test_model("stale-provider", "model", "https://example.test/v1")],
+                    },
+                    RuntimeProvider {
+                        id: "current-provider",
+                        name: "current-provider",
+                        has_api_key_auth: true,
+                        baseline_models: [r18_test_model("current-provider", "model", "https://example.test/v1")],
+                    },
+                ]
+                let rt_stale = ModelsRuntime.share_from_parts(provs_local, move creds_s, move store_s, move lock_s, move sync_s, move avail_s)
+                let r = rt_stale.refresh_availability_with_loader(auth_path, false) { path =>
+                    let loaded = (try load_auth_file(path)).ok() ?? []
+                    let _ = keep_started_tx.send(true)
+                    let _ = (try gate_ch.recv()).ok()
+                    .Ok(loaded)
+                }
+                ModelsRuntime.release(move rt_stale)
+                r
+            }
+            let _ = (try started_ch.recv()).ok()
+
+            r18_write_auth_json(auth_path, "{\"current-provider\":{\"type\":\"api_key\",\"key\":\"current-key\"}}")
+            let rec_res = rt.refresh_availability(auth_path, false)
+            assert rec_res.is_ok()
+            let mid_stale = rt.get_provider_auth_status("stale-provider")
+            let mid_cur = rt.get_provider_auth_status("current-provider")
+            assert mid_stale == ProviderAuthStatus { configured: false }
+            assert mid_cur == ProviderAuthStatus { configured: true, source: .Some("stored") }
+
+            let _ = keep_gate_tx.send(true)
+            std.tasks.Task.join_ok(move t_stale)
+        }
+        assert stale_res.is_ok()
+        let end_stale = rt.get_provider_auth_status("stale-provider")
+        let end_cur = rt.get_provider_auth_status("current-provider")
+        assert end_stale == ProviderAuthStatus { configured: false }
+        assert end_cur == ProviderAuthStatus { configured: true, source: .Some("stored") }
+        ModelsRuntime.release(move rt)
+        ModelsRuntimeHandles.release(move handles)
+        std.sync.Sink.release(move keep_started_tx)
+        std.sync.Sink.release(move keep_gate_tx)
+        std.sync.Channel.release(move started_ch)
+        std.sync.Channel.release(move gate_ch)
+    }
+}
+
+test "parity(coding-agent): [7301-stalled-availability-refresh.test.ts] [#21753] does not let a stale failure overwrite newer availability error state" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Ok(dir) = try std.r#test.TempDir.with_prefix("w43b") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move dir)).ok() }
+        let auth_path = "${dir.path()}/auth.json"
+        r18_write_auth_json(auth_path, "{}")
+
+        let rt = ModelsRuntime.new_empty()
+        rt.set_provider(RuntimeProvider {
+            id: "p-one",
+            name: "p-one",
+            has_api_key_auth: true,
+            baseline_models: [r18_test_model("p-one", "m1", "https://example.test/v1")],
+        })
+
+        let started_ch = std.sync.Channel.new<bool>(64u64)
+        let keep_started_tx = started_ch.sink()
+        let gate_ch = std.sync.Channel.new<bool>(64u64)
+        let keep_gate_tx = gate_ch.sink()
+
+        let handles = rt.share_handles()
+        let stale_res = scope {
+            let t_stale = fork {
+                let creds_s = handles.creds.share()
+                let store_s = handles.models_store.share()
+                let lock_s = handles.oauth_lock.share()
+                let sync_s = handles.active_sync.share()
+                let avail_s = handles.avail.share()
+                let provs_local: Vec<RuntimeProvider> = [
+                    RuntimeProvider {
+                        id: "p-one",
+                        name: "p-one",
+                        has_api_key_auth: true,
+                        baseline_models: [r18_test_model("p-one", "m1", "https://example.test/v1")],
+                    },
+                ]
+                let rt_stale = ModelsRuntime.share_from_parts(provs_local, move creds_s, move store_s, move lock_s, move sync_s, move avail_s)
+                let r = rt_stale.refresh_availability_with_loader(auth_path, false) { path =>
+                    let _ = (try load_auth_file(path)).ok()
+                    let _ = keep_started_tx.send(true)
+                    let _ = (try gate_ch.recv()).ok()
+                    .Err("stale credential list failure")
+                }
+                ModelsRuntime.release(move rt_stale)
+                r
+            }
+            let _ = (try started_ch.recv()).ok()
+
+            let rec_res = rt.refresh_availability(auth_path, false)
+            assert rec_res.is_ok()
+            let mid_err = rt.get_error()
+            assert mid_err.is_none()
+
+            let _ = keep_gate_tx.send(true)
+            std.tasks.Task.join_ok(move t_stale)
+        }
+        match stale_res {
+            .Err(err) => assert err.message.contains("stale credential list failure")
+            .Ok(_) => assert false
+        }
+        let end_err = rt.get_error()
+        assert end_err.is_none()
+        ModelsRuntime.release(move rt)
+        ModelsRuntimeHandles.release(move handles)
+        std.sync.Sink.release(move keep_started_tx)
+        std.sync.Sink.release(move keep_gate_tx)
+        std.sync.Channel.release(move started_ch)
+        std.sync.Channel.release(move gate_ch)
+    }
+}
+
+test "parity(coding-agent): [7301-stalled-availability-refresh.test.ts] [#21754] does not let a stale provider-scoped failure overwrite a newer availability pass" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rt = ModelsRuntime.new_empty()
+        rt.set_provider(RuntimeProvider {
+            id: "p-one",
+            name: "p-one",
+            has_api_key_auth: true,
+            baseline_models: [r18_test_model("p-one", "m1", "https://example.test/v1")],
+        })
+        rt.credentials.set("p-one", .ApiKey { key: "k1" })
+
+        let started_ch = std.sync.Channel.new<bool>(64u64)
+        let keep_started_tx = started_ch.sink()
+        let gate_ch = std.sync.Channel.new<bool>(64u64)
+        let keep_gate_tx = gate_ch.sink()
+
+        let handles = rt.share_handles()
+        let stale_res = scope {
+            let t_stale = fork {
+                let creds_s = handles.creds.share()
+                let store_s = handles.models_store.share()
+                let lock_s = handles.oauth_lock.share()
+                let sync_s = handles.active_sync.share()
+                let avail_s = handles.avail.share()
+                let provs_local: Vec<RuntimeProvider> = [
+                    RuntimeProvider {
+                        id: "p-one",
+                        name: "p-one",
+                        has_api_key_auth: true,
+                        baseline_models: [r18_test_model("p-one", "m1", "https://example.test/v1")],
+                    },
+                ]
+                let rt_stale = ModelsRuntime.share_from_parts(provs_local, move creds_s, move store_s, move lock_s, move sync_s, move avail_s)
+                let r = rt_stale.get_available_with_loader(.Some("p-one")) { _pid =>
+                    let _ = keep_started_tx.send(true)
+                    let _ = (try gate_ch.recv()).ok()
+                    .Err(ModelsError { code: "availability", message: "stale provider availability failure" })
+                }
+                ModelsRuntime.release(move rt_stale)
+                r
+            }
+            let _ = (try started_ch.recv()).ok()
+
+            let avail_res = rt.get_available(.None)
+            assert avail_res.is_ok()
+            let mid_err = rt.get_error()
+            assert mid_err.is_none()
+
+            let _ = keep_gate_tx.send(true)
+            std.tasks.Task.join_ok(move t_stale)
+        }
+        match stale_res {
+            .Err(err) => assert err.message.contains("stale provider availability failure")
+            .Ok(_) => assert false
+        }
+        let end_err = rt.get_error()
+        assert end_err.is_none()
+        ModelsRuntime.release(move rt)
+        ModelsRuntimeHandles.release(move handles)
+        std.sync.Sink.release(move keep_started_tx)
+        std.sync.Sink.release(move keep_gate_tx)
+        std.sync.Channel.release(move started_ch)
+        std.sync.Channel.release(move gate_ch)
+    }
+}
