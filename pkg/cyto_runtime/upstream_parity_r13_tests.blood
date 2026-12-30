@@ -1,0 +1,1191 @@
+/// Wave 28G Round 13 upstream parity tests (`marrow.cyto_runtime`):
+/// Strict 1-`#ID`-per-test adaptation of `packages/durable/test/` cases that are
+/// genuinely backed by real `DurableHarness`, `DurableSession`, SQLite WAL
+/// (`SqliteStoreLayer` / `FaultInjectLayer`), `NodeExecutionEnv`, and `TempDir`.
+///
+/// Valid NA-TS-RUNTIME (not adapted here):
+///   - `#23319` `harness-telemetry-options.test.ts:6` (pure TypeScript `expectTypeOf` / `@ts-expect-error`)
+namespace marrow.cyto_runtime
+
+priv fn r13_key(seed: u64) -> std.crypto.SipKey {
+    marrow.cyto_store.sip_key_from_seed(seed)
+}
+
+priv fn r13_spawn_root_task(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    label: str,
+    background: bool,
+    now_ms: i64
+) -> marrow.cyto_core.TaskId
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let tid = marrow.cyto_core.TaskId.new(session_alloc_id("task")?)
+    let task = marrow.cyto_core.TaskRecord {
+        id: tid
+        conversation_id: conv_id
+        parent_task_id: .None
+        kind: .Generation { model_id: label.clone(), turn_index: 0u32, phase: .Preparing }
+        state: .Running
+        abort_requested: false
+        background
+        attempt: 1u32
+        max_attempts: 1u32
+        created_at_ms: now_ms
+        updated_at_ms: now_ms
+    }
+    let snap = session_snapshot()?
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_task(task.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    tid
+}
+
+priv fn r13_spawn_pending_task(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    label: str,
+    background: bool,
+    now_ms: i64
+) -> marrow.cyto_core.TaskId
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    ensure_session_open(harness.session)?
+    let tid = marrow.cyto_core.TaskId.new(session_alloc_id("task")?)
+    let task = marrow.cyto_core.TaskRecord {
+        id: tid
+        conversation_id: conv_id
+        parent_task_id: .None
+        kind: .Generation { model_id: label.clone(), turn_index: 0u32, phase: .Preparing }
+        state: .Pending
+        abort_requested: false
+        background
+        attempt: 1u32
+        max_attempts: 3u32
+        created_at_ms: now_ms
+        updated_at_ms: now_ms
+    }
+    let snap = session_snapshot()?
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_task(task.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    tid
+}
+
+// ===========================================================================
+// 1. harness-structured-output.test.ts
+// ===========================================================================
+
+test "parity(durable): [harness-structured-output.test.ts] [#23136] gives callers of bash its output and exit code, also for a nonzero exit" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w28g-bash-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let env_ok = NodeExecutionEnv.new(tmp.path())
+        let limits = ToolOutputLimits { max_lines: 100u64, max_bytes: 16384u64, retain: .Tail }
+
+        let ok_spec = BashExecutionSpec {
+            command: "printf 'ok\\n'"
+            cwd: tmp.path()
+            env: []
+            inherit_env: true
+        }
+        let ok_res = run_bash_tool(mut env_ok, ok_spec, .None, limits, EnvContext.background())
+        assert !ok_res.is_error
+        assert ok_res.exit_code == .Some(0)
+        assert ok_res.structured_output_json.contains("\"output\":\"ok\\n\"")
+        assert ok_res.structured_output_json.contains("\"exitCode\":0")
+        assert ok_res.structured_output_json.contains("\"truncated\":false")
+
+        let env_fail = NodeExecutionEnv.new(tmp.path())
+        let fail_spec = BashExecutionSpec {
+            command: "printf 'bad\\n'; exit 7"
+            cwd: tmp.path()
+            env: []
+            inherit_env: true
+        }
+        let fail_res = run_bash_tool(mut env_fail, fail_spec, .None, limits, EnvContext.background())
+        assert fail_res.is_error
+        assert fail_res.exit_code == .Some(7)
+        assert fail_res.structured_output_json.contains("\"output\":\"bad\\n\"")
+        assert fail_res.structured_output_json.contains("\"exitCode\":7")
+        assert fail_res.structured_output_json.contains("\"truncated\":false")
+        let saw_exit_diag = for i in 0..fail_res.diagnostics.len() {
+            if fail_res.diagnostics[i].code == "exit_code" { break true }
+        } else { false }
+        assert saw_exit_diag
+    }
+}
+
+// ===========================================================================
+// 2. harness-structured.test.ts
+// ===========================================================================
+
+test "parity(durable): [harness-structured.test.ts] [#23150] cannot create a child in its finishing commit, but work it starts in an owned conversation holds it" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w28g-s150-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "s150.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "s150_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("s150", 1000, 10_000, r13_key(1u64)) else { assert false; return }
+            let .Ok(root) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+
+            let .Ok(eager) = try r13_spawn_root_task(mut h, root.id, "eager", false, 1002) else { assert false; return }
+            let .Ok(rejected) = try h.spawn_child_in_finishing_commit(eager, "never", true, 1003) else { assert false; return }
+            match rejected {
+                .Err(msg) => assert msg.contains("is completing")
+                .Ok(_) => assert false
+            }
+            let .Ok(snap1) = try session_snapshot() else { assert false; return }
+            let count1 = 0u64
+            snap1.tasks.for_each { _, _ => count1 += 1u64 }
+            assert count1 == 1u64
+
+            let .Ok(host) = try r13_spawn_root_task(mut h, root.id, "host", false, 1004) else { assert false; return }
+            let .Ok(owned_conv) = try h.session.create_conversation(.Some(root.id), .Some(host), "{}", 1005) else { assert false; return }
+            let .Ok(inner) = try r13_spawn_root_task(mut h, owned_conv.id, "inner", false, 1006) else { assert false; return }
+            let .Ok(hold_res) = try h.try_complete_task(host, .Completed { result_json: "\"host\"" }, 1007) else { assert false; return }
+            assert hold_res is .HeldCompleting { .. }
+            let .Ok(snap_held) = try session_snapshot() else { assert false; return }
+            assert snap_held.tasks.lookup(host) is .Some(ht) && !ht.state.is_terminal()
+
+            let .Ok(inner_done) = try h.try_complete_task(inner, .Completed { result_json: "\"inner\"" }, 1008) else { assert false; return }
+            assert inner_done is .CompletedNow { .. }
+            let .Ok(rec) = try h.reconcile_structured_recovery(1009) else { assert false; return }
+            assert rec.finalized_holders.contains(host)
+            let .Ok(snap_end) = try session_snapshot() else { assert false; return }
+            assert snap_end.tasks.lookup(host) is .Some(ht2) && ht2.state == .Terminal { outcome: .Completed { result_json: "\"host\"" } }
+        }
+    }
+}
+
+test "parity(durable): [harness-structured.test.ts] [#23165] keeps running phases after spawning and waits on subsets in sequence" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w28g-s165-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "s165.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "s165_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("s165", 1000, 10_000, r13_key(2u64)) else { assert false; return }
+            let .Ok(root) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let .Ok(parent) = try r13_spawn_root_task(mut h, root.id, "parent", false, 1002) else { assert false; return }
+            let .Ok(a_res) = try h.spawn_owned_task(parent, .None, "a", "node", false, 1003) else { assert false; return }
+            let .Ok(b_res) = try h.spawn_owned_task(parent, .None, "b", "node", false, 1004) else { assert false; return }
+            let .Ok(c_res) = try h.spawn_owned_task(parent, .None, "c", "node", false, 1005) else { assert false; return }
+            let .Ok(a_rec) = a_res else { assert false; return }
+            let .Ok(b_rec) = b_res else { assert false; return }
+            let .Ok(c_rec) = c_res else { assert false; return }
+
+            let .Ok(w0) = try h.request_task_wait(parent, [a_rec.id], .AllSettled, "{\"round\":0}", 1006) else { assert false; return }
+            assert w0 is .Waiting { .. }
+            let .Ok(_) = try h.try_complete_task(b_rec.id, .Completed { result_json: "\"b\"" }, 1007) else { assert false; return }
+            let .Ok(rec1) = try h.reconcile_structured_recovery(1008) else { assert false; return }
+            assert !rec1.resumed_waiters.contains(parent)
+
+            let .Ok(_) = try h.try_complete_task(a_rec.id, .Completed { result_json: "\"a\"" }, 1009) else { assert false; return }
+            let .Ok(rec2) = try h.reconcile_structured_recovery(1010) else { assert false; return }
+            assert rec2.resumed_waiters.contains(parent)
+
+            let .Ok(w1) = try h.request_task_wait(parent, [b_rec.id, c_rec.id], .FailFast, "{\"round\":1}", 1011) else { assert false; return }
+            assert w1 is .Waiting { .. }
+            let .Ok(_) = try h.try_complete_task(c_rec.id, .Completed { result_json: "\"c\"" }, 1012) else { assert false; return }
+            let .Ok(rec3) = try h.reconcile_structured_recovery(1013) else { assert false; return }
+            assert rec3.resumed_waiters.contains(parent)
+            let .Ok(done_p) = try h.try_complete_task(parent, .Completed { result_json: "\"parent\"" }, 1014) else { assert false; return }
+            assert done_p is .CompletedNow { .. }
+        }
+    }
+}
+
+test "parity(durable): [harness-structured.test.ts] [#23167] keeps holding for ordinary work created during the hold" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w28g-s167-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "s167.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "s167_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("s167", 1000, 10_000, r13_key(3u64)) else { assert false; return }
+            let .Ok(root) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let .Ok(parent) = try r13_spawn_root_task(mut h, root.id, "parent", false, 1002) else { assert false; return }
+            let .Ok(child_conv) = try h.session.create_conversation(.Some(root.id), .Some(parent), "{}", 1003) else { assert false; return }
+            let .Ok(first) = try r13_spawn_root_task(mut h, child_conv.id, "first", false, 1004) else { assert false; return }
+
+            let .Ok(hold_res) = try h.try_complete_task(parent, .Completed { result_json: "\"parent\"" }, 1005) else { assert false; return }
+            assert hold_res is .HeldCompleting { .. }
+            let .Ok(second) = try r13_spawn_root_task(mut h, child_conv.id, "second", false, 1006) else { assert false; return }
+
+            let .Ok(_) = try h.try_complete_task(first, .Completed { result_json: "\"first\"" }, 1007) else { assert false; return }
+            let .Ok(rec_mid) = try h.reconcile_structured_recovery(1008) else { assert false; return }
+            assert !rec_mid.finalized_holders.contains(parent)
+            let .Ok(snap_mid) = try session_snapshot() else { assert false; return }
+            assert snap_mid.tasks.lookup(parent) is .Some(pm) && !pm.state.is_terminal()
+
+            let .Ok(_) = try h.try_complete_task(second, .Completed { result_json: "\"second\"" }, 1009) else { assert false; return }
+            let .Ok(rec_end) = try h.reconcile_structured_recovery(1010) else { assert false; return }
+            assert rec_end.finalized_holders.contains(parent)
+            let .Ok(snap_end) = try session_snapshot() else { assert false; return }
+            assert snap_end.tasks.lookup(parent) is .Some(pe) && pe.state == .Terminal { outcome: .Completed { result_json: "\"parent\"" } }
+        }
+    }
+}
+
+test "parity(durable): [harness-structured.test.ts] [#23172] reports an abort-marked task as waiting for its live owned work" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w28g-s172-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "s172.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "s172_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("s172", 1000, 10_000, r13_key(4u64)) else { assert false; return }
+            let .Ok(root) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let .Ok(parent) = try r13_spawn_root_task(mut h, root.id, "parent", false, 1002) else { assert false; return }
+            let .Ok(child_res) = try h.spawn_owned_task(parent, .None, "child", "node", false, 1003) else { assert false; return }
+            let .Ok(child_rec) = child_res else { assert false; return }
+            let .Ok(wo) = try h.request_task_wait(parent, [child_rec.id], .AllSettled, "{}", 1004) else { assert false; return }
+            assert wo is .Waiting { .. }
+            let .Ok(mark_res) = try h.mark_task_abort_requested(parent, 1005) else { assert false; return }
+            assert mark_res is .Ok(_)
+
+            let .Ok(status) = try h.inspect_abort_marked_waiting(parent) else { assert false; return }
+            assert status.task_id == parent
+            assert status.is_abort_marked
+            assert status.waiting_on_live_owned == [child_rec.id]
+
+            let .Ok(rec) = try h.reconcile_structured_recovery(1006) else { assert false; return }
+            assert rec.aborted_cascades >= 2u64
+            let .Ok(snap) = try session_snapshot() else { assert false; return }
+            assert snap.tasks.lookup(parent) is .Some(pt) && pt.state is .Terminal { outcome: .Aborted { .. } }
+            assert snap.tasks.lookup(child_rec.id) is .Some(ct) && ct.state is .Terminal { outcome: .Aborted { .. } }
+        }
+    }
+}
+
+test "parity(durable): [harness-structured.test.ts] [#23179] marks failFast siblings a crash left unmarked" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w28g-s179-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "s179.db")
+        let parent_id = marrow.cyto_core.TaskId.new(0u64)
+        let c1_id = marrow.cyto_core.TaskId.new(0u64)
+        let c2_id = marrow.cyto_core.TaskId.new(0u64)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "s179_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("s179", 1000, 10_000, r13_key(5u64)) else { assert false; return }
+            let .Ok(root) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let .Ok(parent) = try r13_spawn_root_task(mut h, root.id, "parent", false, 1002) else { assert false; return }
+            let .Ok(c1_r) = try h.spawn_owned_task(parent, .None, "c1", "node", false, 1003) else { assert false; return }
+            let .Ok(c2_r) = try h.spawn_owned_task(parent, .None, "c2", "node", false, 1004) else { assert false; return }
+            let .Ok(c1) = c1_r else { assert false; return }
+            let .Ok(c2) = c2_r else { assert false; return }
+            let .Ok(wo) = try h.request_task_wait(parent, [c1.id, c2.id], .FailFast, "{}", 1005) else { assert false; return }
+            assert wo is .Waiting { .. }
+            // Write c1 terminal Failed directly to simulate a crash before failFast sibling marking ran.
+            let .Ok(snap) = try session_snapshot() else { assert false; return }
+            let failed_c1 = marrow.cyto_core.TaskRecord {
+                id: c1.id
+                conversation_id: c1.conversation_id
+                parent_task_id: c1.parent_task_id
+                kind: c1.kind.clone()
+                state: .Terminal { outcome: .Failed { error: "boom" } }
+                abort_requested: false
+                background: false
+                attempt: c1.attempt
+                max_attempts: c1.max_attempts
+                created_at_ms: c1.created_at_ms
+                updated_at_ms: 1006
+            }
+            let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                wtx.put_task(failed_c1.clone())
+                marrow.cyto_core.WriteTx.finish(move wtx)
+            }
+            let .Ok(_) = try h.session.coord.commit_one(plan, 1006) else { assert false; return }
+            parent_id = parent
+            c1_id = c1.id
+            c2_id = c2.id
+            h.session.close("crash")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "s179_", 20_000) } {
+            let .Ok(hr) = try DurableHarness.open("s179-reopen", 20_000, 10_000, r13_key(5u64)) else { assert false; return }
+            let .Ok(rec) = try hr.reconcile_structured_recovery(20_001) else { assert false; return }
+            assert rec.fail_fast_marked.contains(c2_id)
+            assert rec.resumed_waiters.contains(parent_id)
+            let .Ok(snap) = try session_snapshot() else { assert false; return }
+            assert snap.tasks.lookup(c1_id) is .Some(t1) && t1.state is .Terminal { outcome: .Failed { .. } }
+            assert snap.tasks.lookup(c2_id) is .Some(t2) && t2.abort_requested && t2.state is .Terminal { outcome: .Aborted { .. } }
+        }
+    }
+}
+
+test "parity(durable): [harness-structured.test.ts] [#23182] reopens a checkout waiting on live payments and finishes it" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w28g-s182-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "s182.db")
+        let parent_id = marrow.cyto_core.TaskId.new(0u64)
+        let p1_id = marrow.cyto_core.TaskId.new(0u64)
+        let p2_id = marrow.cyto_core.TaskId.new(0u64)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "s182_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("s182", 1000, 10_000, r13_key(6u64)) else { assert false; return }
+            let .Ok(root) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let .Ok(checkout) = try r13_spawn_root_task(mut h, root.id, "checkout", false, 1002) else { assert false; return }
+            let .Ok(p1_r) = try h.spawn_owned_task(checkout, .None, "p1", "payment", false, 1003) else { assert false; return }
+            let .Ok(p2_r) = try h.spawn_owned_task(checkout, .None, "p2", "payment", false, 1004) else { assert false; return }
+            let .Ok(p1) = p1_r else { assert false; return }
+            let .Ok(p2) = p2_r else { assert false; return }
+            let .Ok(wo) = try h.request_task_wait(checkout, [p1.id, p2.id], .FailFast, "{}", 1005) else { assert false; return }
+            assert wo is .Waiting { .. }
+            parent_id = checkout
+            p1_id = p1.id
+            p2_id = p2.id
+            h.session.close("restart")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "s182_", 20_000) } {
+            let .Ok(hr) = try DurableHarness.open("s182-reopen", 20_000, 10_000, r13_key(6u64)) else { assert false; return }
+            let .Ok(snap0) = try session_snapshot() else { assert false; return }
+            assert snap0.tasks.lookup(p1_id) is .Some(t1) && !t1.state.is_terminal()
+            assert snap0.tasks.lookup(p2_id) is .Some(t2) && !t2.state.is_terminal()
+            assert snap0.tasks.lookup(parent_id) is .Some(tp) && !tp.state.is_terminal()
+
+            let .Ok(_) = try hr.try_complete_task(p1_id, .Completed { result_json: "\"paid1\"" }, 20_001) else { assert false; return }
+            let .Ok(_) = try hr.try_complete_task(p2_id, .Completed { result_json: "\"paid2\"" }, 20_002) else { assert false; return }
+            let .Ok(rec) = try hr.reconcile_structured_recovery(20_003) else { assert false; return }
+            assert rec.resumed_waiters.contains(parent_id)
+            let .Ok(done) = try hr.try_complete_task(parent_id, .Completed { result_json: "\"checked_out\"" }, 20_004) else { assert false; return }
+            assert done is .CompletedNow { .. }
+        }
+    }
+}
+
+test "parity(durable): [harness-structured.test.ts] [#23192] marks a held completed task with Conversation.abort(): the work below is aborted, the outcome stays" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w28g-s192-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "s192.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "s192_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("s192", 1000, 10_000, r13_key(7u64)) else { assert false; return }
+            let .Ok(root) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let .Ok(held) = try r13_spawn_root_task(mut h, root.id, "held", false, 1002) else { assert false; return }
+            let .Ok(child_r) = try h.spawn_owned_task(held, .None, "child", "node", false, 1003) else { assert false; return }
+            let .Ok(child) = child_r else { assert false; return }
+            let .Ok(hres) = try h.try_complete_task(held, .Completed { result_json: "\"held\"" }, 1004) else { assert false; return }
+            assert hres is .HeldCompleting { .. }
+
+            let .Ok(ab_res) = try h.abort_completing_preserve_outcome(held, "conv_abort", 1005) else { assert false; return }
+            match ab_res {
+                .Ok((marked, outcome, order)) => {
+                    assert marked
+                    assert outcome == .Completed { result_json: "\"held\"" }
+                    assert order.contains(child.id) && order.contains(held)
+                }
+                .Err(_) => assert false
+            }
+            let .Ok(snap) = try session_snapshot() else { assert false; return }
+            assert snap.tasks.lookup(child.id) is .Some(ct) && ct.state is .Terminal { outcome: .Aborted { .. } }
+            assert snap.tasks.lookup(held) is .Some(ht) && ht.abort_requested && ht.state == .Terminal { outcome: .Completed { result_json: "\"held\"" } }
+        }
+    }
+}
+
+test "parity(durable): [harness-structured.test.ts] [#23193] marks and awaits only the background work reached when { background: true } is admitted" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w28g-s193-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "s193.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "s193_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("s193", 1000, 10_000, r13_key(8u64)) else { assert false; return }
+            let .Ok(root) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let .Ok(first) = try r13_spawn_root_task(mut h, root.id, "first", true, 1002) else { assert false; return }
+
+            let .Ok(rep) = try h.abort_conversation_scoped(root.id, true, "bg_abort", 1003) else { assert false; return }
+            assert rep.aborted_tasks.contains(first)
+
+            let .Ok(later) = try r13_spawn_root_task(mut h, root.id, "later", true, 1004) else { assert false; return }
+            let .Ok(snap) = try session_snapshot() else { assert false; return }
+            assert snap.tasks.lookup(first) is .Some(t1) && t1.state is .Terminal { outcome: .Aborted { .. } }
+            assert snap.tasks.lookup(later) is .Some(t2) && !t2.state.is_terminal() && !t2.abort_requested
+        }
+    }
+}
+
+test "parity(durable): [harness-structured.test.ts] [#23194] stops a cascade at an unmarked background task, but not at a marked one" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w28g-s194-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "s194.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "s194_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("s194", 1000, 10_000, r13_key(9u64)) else { assert false; return }
+            let .Ok(root) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let .Ok(owner) = try r13_spawn_root_task(mut h, root.id, "owner", false, 1002) else { assert false; return }
+            let .Ok(outer) = try h.session.create_conversation(.Some(root.id), .Some(owner), "{}", 1003) else { assert false; return }
+            let .Ok(bg) = try r13_spawn_root_task(mut h, outer.id, "background", true, 1004) else { assert false; return }
+            let .Ok(inner) = try h.session.create_conversation(.Some(outer.id), .Some(bg), "{}", 1005) else { assert false; return }
+            let .Ok(shielded) = try r13_spawn_root_task(mut h, inner.id, "shielded", false, 1006) else { assert false; return }
+            let .Ok(exposed) = try r13_spawn_root_task(mut h, outer.id, "exposed", false, 1007) else { assert false; return }
+
+            let .Ok(ab_owner) = try h.abort_task_bottom_up(owner, "owner_abort", 1008) else { assert false; return }
+            assert ab_owner.aborted_order.contains(exposed)
+            assert ab_owner.aborted_order.contains(owner)
+            assert ab_owner.skipped_background.contains(bg)
+
+            let .Ok(snap_mid) = try session_snapshot() else { assert false; return }
+            assert snap_mid.tasks.lookup(exposed) is .Some(te) && te.state is .Terminal { outcome: .Aborted { .. } }
+            assert snap_mid.tasks.lookup(bg) is .Some(tb) && !tb.state.is_terminal() && !tb.abort_requested
+            assert snap_mid.tasks.lookup(shielded) is .Some(ts) && !ts.state.is_terminal() && !ts.abort_requested
+
+            // Direct abort of the background task cascades into its own owned subtree.
+            let .Ok(ab_bg) = try h.abort_task_bottom_up(bg, "bg_abort", 1009) else { assert false; return }
+            assert ab_bg.aborted_order == [shielded, bg]
+            let .Ok(snap_end) = try session_snapshot() else { assert false; return }
+            assert snap_end.tasks.lookup(shielded) is .Some(ts2) && ts2.state is .Terminal { outcome: .Aborted { .. } }
+            assert snap_end.tasks.lookup(bg) is .Some(tb2) && tb2.state is .Terminal { outcome: .Aborted { .. } }
+        }
+    }
+}
+
+test "parity(durable): [harness-structured.test.ts] [#23198] keeps a finished background ancestor a boundary after reopen, which { background: true } crosses" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w28g-s198-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "s198.db")
+        let root_id = marrow.cyto_core.ConversationId.new(0u64)
+        let inner_conv_id = marrow.cyto_core.ConversationId.new(0u64)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "s198_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("s198", 1000, 10_000, r13_key(10u64)) else { assert false; return }
+            let .Ok(root) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let .Ok(bg_parent) = try r13_spawn_root_task(mut h, root.id, "background", true, 1002) else { assert false; return }
+            let .Ok(child_r) = try h.spawn_owned_task(bg_parent, .None, "child", "node", false, 1003) else { assert false; return }
+            let .Ok(child) = child_r else { assert false; return }
+            let .Ok(sub_c) = try h.session.create_conversation(.Some(root.id), .Some(child.id), "{}", 1004) else { assert false; return }
+            let .Ok(_) = try h.try_complete_task(child.id, .Completed { result_json: "\"c\"" }, 1005) else { assert false; return }
+            let .Ok(_) = try h.try_complete_task(bg_parent, .Completed { result_json: "\"bg\"" }, 1006) else { assert false; return }
+            root_id = root.id
+            inner_conv_id = sub_c.id
+            h.session.close("restart")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "s198_", 20_000) } {
+            let .Ok(hr) = try DurableHarness.open("s198-reopen", 20_000, 10_000, r13_key(10u64)) else { assert false; return }
+            let .Ok(below) = try r13_spawn_root_task(mut hr, inner_conv_id, "below", false, 20_001) else { assert false; return }
+
+            let .Ok(rep_fg) = try hr.abort_conversation_scoped(root_id, false, "fg_only", 20_002) else { assert false; return }
+            assert !rep_fg.aborted_tasks.contains(below)
+            let .Ok(snap_mid) = try session_snapshot() else { assert false; return }
+            assert snap_mid.tasks.lookup(below) is .Some(tb1) && !tb1.state.is_terminal()
+
+            let .Ok(rep_bg) = try hr.abort_conversation_scoped(root_id, true, "with_bg", 20_003) else { assert false; return }
+            assert rep_bg.aborted_tasks.contains(below)
+            let .Ok(snap_end) = try session_snapshot() else { assert false; return }
+            assert snap_end.tasks.lookup(below) is .Some(tb2) && tb2.state is .Terminal { outcome: .Aborted { .. } }
+        }
+    }
+}
+
+// ===========================================================================
+// 3. harness-submissions.test.ts
+// ===========================================================================
+
+test "parity(durable): [harness-submissions.test.ts] [#23203] appends an idle write and settles it done without a turn" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w28g-sub203-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "s203.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "s203_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("s203", 1000, 10_000, r13_key(11u64)) else { assert false; return }
+            let .Ok(root) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let .Ok(res_o) = try h.submit_write_entry(
+                root.id,
+                "note",
+                .Some("{\"text\":\"x\"}"),
+                [],
+                [],
+                .None,
+                .None,
+                1002
+            ) else { assert false; return }
+            let .Ok(res) = res_o else { assert false; return }
+            assert res.submission.status == .Done
+            assert !res.started_run
+            let .Some(eid) = res.placed_entry_id else { assert false; return }
+
+            let .Ok(snap) = try session_snapshot() else { assert false; return }
+            assert snap.entries.lookup(eid) is .Some(e) && e.kind == "note" && e.conversation_id == root.id
+            assert snap.conversations.lookup(root.id) is .Some(c) && c.active_submission is .None
+            let task_count = 0u64
+            snap.tasks.for_each { _, t =>
+                if t.conversation_id == root.id { task_count += 1u64 }
+            }
+            assert task_count == 0u64
+        }
+    }
+}
+
+test "parity(durable): [harness-submissions.test.ts] [#23205] deduplicates request IDs per conversation before any write" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w28g-sub205-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "s205.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "s205_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("s205", 1000, 10_000, r13_key(12u64)) else { assert false; return }
+            let .Ok(root) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let .Ok(first) = try h.submit_in_commit(root.id, .UserMessage, "hi", .Some("r1"), 1002, []) else { assert false; return }
+            assert first.started_run && !first.deduplicated
+
+            let .Ok(snap_before) = try session_snapshot() else { assert false; return }
+            let entries_before = 0u64
+            snap_before.entries.for_each { _, _ => entries_before += 1u64 }
+
+            let .Ok(again) = try h.submit_in_commit(root.id, .UserMessage, "different", .Some("r1"), 1003, []) else { assert false; return }
+            assert again.deduplicated
+            assert again.submission.id == first.submission.id
+            let .Ok(snap_after) = try session_snapshot() else { assert false; return }
+            let entries_after = 0u64
+            snap_after.entries.for_each { _, _ => entries_after += 1u64 }
+            assert entries_after == entries_before
+
+            let .Ok(other) = try h.session.create_conversation(.None, .None, "{}", 1004) else { assert false; return }
+            let .Ok(other_sub_r) = try h.submit_write_entry(other.id, "note", .None, [], [], .None, .Some("r1"), 1005) else { assert false; return }
+            let .Ok(other_sub) = other_sub_r else { assert false; return }
+            assert other_sub.submission.id != first.submission.id
+            let .Ok(other_again_r) = try h.submit_write_entry(other.id, "note", .None, [], [], .None, .Some("r1"), 1006) else { assert false; return }
+            let .Ok(other_again) = other_again_r else { assert false; return }
+            assert other_again.deduplicated && other_again.submission.id == other_sub.submission.id
+        }
+    }
+}
+
+test "parity(durable): [harness-submissions.test.ts] [#23210] reacquires a submission after reopen and settles it durably" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w28g-sub210-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "s210.db")
+        let root_id = marrow.cyto_core.ConversationId.new(0u64)
+        let sub_id = marrow.cyto_core.SubmissionId.new(0u64)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "s210_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("s210", 1000, 10_000, r13_key(13u64)) else { assert false; return }
+            let .Ok(root) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let .Ok(sres) = try h.submit_in_commit(root.id, .UserMessage, "hi", .Some("print"), 1002, []) else { assert false; return }
+            assert sres.submission.status == .Placed
+            root_id = root.id
+            sub_id = sres.submission.id
+            h.session.close("restart")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "s210_", 20_000) } {
+            let .Ok(hr) = try DurableHarness.open("s210-r2", 20_000, 10_000, r13_key(13u64)) else { assert false; return }
+            let .Ok(snap1) = try session_snapshot() else { assert false; return }
+            assert snap1.submissions.lookup(sub_id) is .Some(s1) && s1.status == .Placed
+            let .Ok(done_rep) = try hr.complete_run_once_isolated(root_id, .Answered, .None, .None, [], [], [], 20_001) else { assert false; return }
+            assert done_rep.fired
+            let .Ok(snap2) = try session_snapshot() else { assert false; return }
+            assert snap2.submissions.lookup(sub_id) is .Some(s2) && s2.status == .Done
+            hr.session.close("restart2")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "s210_", 40_000) } {
+            let .Ok(hr2) = try DurableHarness.open("s210-r3", 40_000, 10_000, r13_key(13u64)) else { assert false; return }
+            let .Ok(snap3) = try session_snapshot() else { assert false; return }
+            assert snap3.submissions.lookup(sub_id) is .Some(s3) && s3.status == .Done
+            let .Ok(again) = try hr2.submit_in_commit(root_id, .UserMessage, "hi", .Some("print"), 40_001, []) else { assert false; return }
+            assert again.deduplicated && again.submission.id == sub_id
+        }
+    }
+}
+
+// ===========================================================================
+// 4. harness-submit-in-commit.test.ts
+// ===========================================================================
+
+test "parity(durable): [harness-submit-in-commit.test.ts] [#23222] leaves no submission and no run when Storage fails the commit, also after reopening" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w28g-sic222-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "s222.db")
+        let root_id = marrow.cyto_core.ConversationId.new(0u64)
+        let ctrl = marrow.cyto_store.FaultController.new(.None)
+        defer marrow.cyto_store.FaultController.close(move ctrl)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "s222_", 1000), marrow.cyto_store.FaultInjectLayer(ctrl.handle()) } {
+            let .Ok(h) = try DurableHarness.open("s222", 1000, 10_000, r13_key(14u64)) else { assert false; return }
+            let .Ok(root) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            root_id = root.id
+            let target = marrow.cyto_store.FaultController.commits_seen(ctrl)
+            marrow.cyto_store.FaultController.set_rule(ctrl, .CrashBeforeCommit { target_commit: target })
+            let extra_draft = marrow.cyto_core.EntryDraft {
+                id: marrow.cyto_core.RecordId.new(9001u64)
+                conversation_id: root.id
+                parent_id: .None
+                is_head: true
+                kind: "app.sent"
+                payload_json: "{}"
+            }
+            let failed = try h.submit_in_commit(
+                root.id,
+                .UserMessage,
+                "hi",
+                .Some("r1"),
+                1002,
+                [.AppendEntry { entry: extra_draft }]
+            )
+            assert failed is .Err(_)
+            marrow.cyto_store.FaultController.set_rule(ctrl, .None)
+            h.session.close("failed")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "s222_", 20_000) } {
+            let .Ok(_hr) = try DurableHarness.open("s222-reopen", 20_000, 10_000, r13_key(14u64)) else { assert false; return }
+            let .Ok(snap) = try session_snapshot() else { assert false; return }
+            let subs = 0u64
+            let tasks = 0u64
+            let entries = 0u64
+            snap.submissions.for_each { _, s => if s.conversation_id == root_id { subs += 1u64 } }
+            snap.tasks.for_each { _, t => if t.conversation_id == root_id { tasks += 1u64 } }
+            snap.entries.for_each { _, e => if e.conversation_id == root_id { entries += 1u64 } }
+            assert subs == 0u64 && tasks == 0u64 && entries == 0u64
+            assert snap.conversations.lookup(root_id) is .Some(c) && c.active_submission is .None
+        }
+    }
+}
+
+test "parity(durable): [harness-submit-in-commit.test.ts] [#23223] starts the run of an idle input once the commit is stored" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w28g-sic223-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "s223.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "s223_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("s223", 1000, 10_000, r13_key(15u64)) else { assert false; return }
+            let .Ok(root) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let .Ok(res) = try h.submit_in_commit(root.id, .UserMessage, "hi", .None, 1002, []) else { assert false; return }
+            assert res.started_run
+            assert res.submission.status == .Placed
+            let .Ok(snap) = try session_snapshot() else { assert false; return }
+            assert snap.conversations.lookup(root.id) is .Some(c) && c.active_submission == .Some(res.submission.id)
+            assert is_conversation_busy(snap, root.id)
+        }
+    }
+}
+
+test "parity(durable): [harness-submit-in-commit.test.ts] [#23224] reads a submission by ID in a commit, with the entry its input was placed at" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w28g-sic224-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "s224.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "s224_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("s224", 1000, 10_000, r13_key(16u64)) else { assert false; return }
+            let .Ok(root) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let .Ok(res_o) = try h.submit_input_entry(
+                root.id,
+                .UserMessage,
+                "hi",
+                .Some(InputEntrySpec.new("pi.user", .None)),
+                .None,
+                false,
+                1002,
+                []
+            ) else { assert false; return }
+            let .Ok(res) = res_o else { assert false; return }
+            let .Some(eid) = res.placed_entry_id else { assert false; return }
+            let .Ok(done_rep) = try h.complete_run_once_isolated(root.id, .Answered, .Some(eid), .Some(eid), [], [], [], 1003) else { assert false; return }
+            assert done_rep.fired
+            let .Ok(snap) = try session_snapshot() else { assert false; return }
+            assert snap.submissions.lookup(res.submission.id) is .Some(sub) && sub.status == .Done
+            assert snap.entries.lookup(eid) is .Some(e) && e.conversation_id == root.id && e.kind == "pi.user"
+            assert snap.submissions.lookup(marrow.cyto_core.SubmissionId.new(999_999u64)) is .None
+        }
+    }
+}
+
+test "parity(durable): [harness-submit-in-commit.test.ts] [#23225] queues a model-visible write while busy and places it at the next boundary" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w28g-sic225-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "s225.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "s225_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("s225", 1000, 10_000, r13_key(17u64)) else { assert false; return }
+            let .Ok(root) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let .Ok(first) = try h.submit_in_commit(root.id, .UserMessage, "work", .None, 1002, []) else { assert false; return }
+            assert first.started_run
+
+            let note = context_message_user("a note the model sees")
+            let .Ok(wr_r) = try h.submit_write_entry(root.id, "test.note", .None, [note], [], .None, .None, 1003) else { assert false; return }
+            let .Ok(wr) = wr_r else { assert false; return }
+            assert wr.submission.status == .Queued
+            assert wr.placed_entry_id is .None
+            let .Ok(queued) = try h.list_queued_submissions(root.id) else { assert false; return }
+            assert queued.len() == 1u64 && queued[0u64].id == wr.submission.id
+
+            let .Ok(drained) = try h.drain_post_tools_boundary(root.id, 1004) else { assert false; return }
+            assert drained.placed_writes == [wr.submission.id]
+            let .Ok(snap) = try session_snapshot() else { assert false; return }
+            assert snap.submissions.lookup(wr.submission.id) is .Some(ws) && ws.status == .Done
+        }
+    }
+}
+
+// ===========================================================================
+// 5. harness-task-graph.test.ts
+// ===========================================================================
+
+test "parity(durable): [harness-task-graph.test.ts] [#23240] builds from committed tasks, shows surviving tasks as pending after reopen, and marks aborts" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w28g-tg240-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "tg240.db")
+        let fg_id = marrow.cyto_core.TaskId.new(0u64)
+        let bg_id = marrow.cyto_core.TaskId.new(0u64)
+        let owned_id = marrow.cyto_core.ConversationId.new(0u64)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "tg240_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("tg240", 1000, 10_000, r13_key(18u64)) else { assert false; return }
+            let .Ok(root) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let .Ok(fg) = try r13_spawn_root_task(mut h, root.id, "graph-work", false, 1002) else { assert false; return }
+            let .Ok(bg) = try r13_spawn_root_task(mut h, root.id, "graph-work", true, 1003) else { assert false; return }
+            let .Ok(owned) = try h.session.create_conversation(.Some(root.id), .Some(fg), "{}", 1004) else { assert false; return }
+            fg_id = fg
+            bg_id = bg
+            owned_id = owned.id
+            h.session.close("restart")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "tg240_", 20_000) } {
+            let .Ok(hr) = try DurableHarness.open("tg240-reopen", 20_000, 10_000, r13_key(18u64)) else { assert false; return }
+            let .Ok(rr) = try hr.reconcile_restart_limit(3u32, true, 20_001) else { assert false; return }
+            assert rr.clean_close_resumed == 2u64
+            let .Ok(snap) = try session_snapshot() else { assert false; return }
+            let g = TaskGraphView.from_snapshot(snap)
+            assert g.nodes.lookup(fg_id) is .Some(fn1) && fn1.task.state == .Pending && fn1.owned_conversations == [owned_id]
+            assert g.nodes.lookup(bg_id) is .Some(bn1) && bn1.task.state == .Pending && bn1.task.background
+
+            let .Ok(mr) = try hr.mark_task_abort_requested(bg_id, 20_002) else { assert false; return }
+            assert mr is .Ok(_)
+            let .Ok(snap2) = try session_snapshot() else { assert false; return }
+            let g2 = TaskGraphView.from_snapshot(snap2)
+            assert g2.nodes.lookup(bg_id) is .Some(bn2) && bn2.task.abort_requested
+        }
+    }
+}
+
+test "parity(durable): [harness-task-graph.test.ts] [#23241] lists owned conversations in ID order whatever order one commit creates them in" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w28g-tg241-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "tg241.db")
+        let spawner_id = marrow.cyto_core.TaskId.new(0u64)
+        let low_id = marrow.cyto_core.ConversationId.new(10u64)
+        let high_id = marrow.cyto_core.ConversationId.new(20u64)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "tg241_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("tg241", 1000, 10_000, r13_key(19u64)) else { assert false; return }
+            let .Ok(root) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let .Ok(spawner) = try r13_spawn_root_task(mut h, root.id, "graph-spawner", false, 1002) else { assert false; return }
+            spawner_id = spawner
+            let .Ok(snap) = try session_snapshot() else { assert false; return }
+            let conv_high = marrow.cyto_core.ConversationRecord {
+                id: high_id
+                owner_conversation_id: .Some(root.id)
+                owner_task_id: .Some(spawner)
+                run_epoch: marrow.cyto_core.RunEpoch.new(0u64)
+                active_submission: .None
+                budget: marrow.cyto_core.TurnBudget.default()
+                usage: marrow.cyto_core.TurnUsage.zero()
+                meta_json: "{\"role\":\"forked\"}"
+            }
+            let conv_low = marrow.cyto_core.ConversationRecord {
+                id: low_id
+                owner_conversation_id: .Some(root.id)
+                owner_task_id: .Some(spawner)
+                run_epoch: marrow.cyto_core.RunEpoch.new(0u64)
+                active_submission: .None
+                budget: marrow.cyto_core.TurnBudget.default()
+                usage: marrow.cyto_core.TurnUsage.zero()
+                meta_json: "{\"role\":\"fresh\"}"
+            }
+            // Write higher ID first inside the same single commit.
+            let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                wtx.put_conversation(conv_high.clone())
+                wtx.put_conversation(conv_low.clone())
+                marrow.cyto_core.WriteTx.finish(move wtx)
+            }
+            let .Ok(_) = try h.session.coord.commit_one(plan, 1003) else { assert false; return }
+            let .Ok(snap1) = try session_snapshot() else { assert false; return }
+            let g1 = TaskGraphView.from_snapshot(snap1)
+            assert g1.nodes.lookup(spawner_id) is .Some(n1) && n1.owned_conversations == [low_id, high_id]
+            h.session.close("restart")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "tg241_", 20_000) } {
+            let .Ok(_hr) = try DurableHarness.open("tg241-reopen", 20_000, 10_000, r13_key(19u64)) else { assert false; return }
+            let .Ok(snap2) = try session_snapshot() else { assert false; return }
+            let g2 = TaskGraphView.from_snapshot(snap2)
+            assert g2.nodes.lookup(spawner_id) is .Some(n2) && n2.owned_conversations == [low_id, high_id]
+        }
+    }
+}
+
+// ===========================================================================
+// 6. harness-tasks-recovery.test.ts
+// ===========================================================================
+
+test "parity(durable): [harness-tasks-recovery.test.ts] [#23250] crash while the abort handler runs: a fresh abort invocation settles the task" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w28g-tr250-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "tr250.db")
+        let tid = marrow.cyto_core.TaskId.new(0u64)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "tr250_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("tr250", 1000, 10_000, r13_key(20u64)) else { assert false; return }
+            let .Ok(root) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let .Ok(t) = try r13_spawn_pending_task(mut h, root.id, "crash", false, 1002) else { assert false; return }
+            tid = t
+            let .Ok(mr) = try h.mark_task_abort_requested(tid, 1003) else { assert false; return }
+            assert mr is .Ok(_)
+            let .Ok(rr) = try h.task_reserve_run(tid, 3u32, 1004) else { assert false; return }
+            assert rr == .Running
+            let .Ok(cr) = try h.task_abort_handler_crash(tid, 3u32, 1005) else { assert false; return }
+            assert cr == .Running
+            h.session.close("crash")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "tr250_", 20_000) } {
+            let .Ok(hr) = try DurableHarness.open("tr250-reopen", 20_000, 10_000, r13_key(20u64)) else { assert false; return }
+            let .Ok(snap0) = try session_snapshot() else { assert false; return }
+            assert snap0.tasks.lookup(tid) is .Some(t0) && t0.abort_requested && t0.state == .Running
+            let .Ok(rec) = try hr.reconcile_structured_recovery(20_001) else { assert false; return }
+            assert rec.aborted_cascades >= 1u64
+            let .Ok(snap1) = try session_snapshot() else { assert false; return }
+            assert snap1.tasks.lookup(tid) is .Some(t1) && t1.state is .Terminal { outcome: .Aborted { .. } }
+        }
+    }
+}
+
+test "parity(durable): [harness-tasks-recovery.test.ts] [#23251] crash while the abort outcome is in storage: the abort handler runs again" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w28g-tr251-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "tr251.db")
+        let tid = marrow.cyto_core.TaskId.new(0u64)
+        let ctrl = marrow.cyto_store.FaultController.new(.None)
+        defer marrow.cyto_store.FaultController.close(move ctrl)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "tr251_", 1000), marrow.cyto_store.FaultInjectLayer(ctrl.handle()) } {
+            let .Ok(h) = try DurableHarness.open("tr251", 1000, 10_000, r13_key(21u64)) else { assert false; return }
+            let .Ok(root) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let .Ok(t) = try r13_spawn_root_task(mut h, root.id, "crash", false, 1002) else { assert false; return }
+            tid = t
+            let .Ok(mr) = try h.mark_task_abort_requested(tid, 1003) else { assert false; return }
+            assert mr is .Ok(_)
+            let target = marrow.cyto_store.FaultController.commits_seen(ctrl)
+            marrow.cyto_store.FaultController.set_rule(ctrl, .CrashBeforeCommit { target_commit: target })
+            let failed = try h.abort_task_bottom_up(tid, "lost", 1004)
+            assert failed is .Err(_)
+            marrow.cyto_store.FaultController.set_rule(ctrl, .None)
+            h.session.close("crash")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "tr251_", 20_000) } {
+            let .Ok(hr) = try DurableHarness.open("tr251-reopen", 20_000, 10_000, r13_key(21u64)) else { assert false; return }
+            let .Ok(snap0) = try session_snapshot() else { assert false; return }
+            assert snap0.tasks.lookup(tid) is .Some(t0) && t0.abort_requested && !t0.state.is_terminal()
+            let .Ok(rec) = try hr.reconcile_structured_recovery(20_001) else { assert false; return }
+            assert rec.aborted_cascades >= 1u64
+            let .Ok(snap1) = try session_snapshot() else { assert false; return }
+            assert snap1.tasks.lookup(tid) is .Some(t1) && t1.state is .Terminal { outcome: .Aborted { .. } }
+        }
+    }
+}
+
+test "parity(durable): [harness-tasks-recovery.test.ts] [#23253] crash while the reservation commit is in storage: the task is still pending" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w28g-tr253-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "tr253.db")
+        let tid = marrow.cyto_core.TaskId.new(0u64)
+        let ctrl = marrow.cyto_store.FaultController.new(.None)
+        defer marrow.cyto_store.FaultController.close(move ctrl)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "tr253_", 1000), marrow.cyto_store.FaultInjectLayer(ctrl.handle()) } {
+            let .Ok(h) = try DurableHarness.open("tr253", 1000, 10_000, r13_key(22u64)) else { assert false; return }
+            let .Ok(root) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let .Ok(t) = try r13_spawn_pending_task(mut h, root.id, "crash", false, 1002) else { assert false; return }
+            tid = t
+            let target = marrow.cyto_store.FaultController.commits_seen(ctrl)
+            marrow.cyto_store.FaultController.set_rule(ctrl, .CrashBeforeCommit { target_commit: target })
+            let failed = try h.task_reserve_run(tid, 3u32, 1003)
+            assert failed is .Err(_)
+            marrow.cyto_store.FaultController.set_rule(ctrl, .None)
+            h.session.close("crash")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "tr253_", 20_000) } {
+            let .Ok(_hr) = try DurableHarness.open("tr253-reopen", 20_000, 10_000, r13_key(22u64)) else { assert false; return }
+            let .Ok(snap) = try session_snapshot() else { assert false; return }
+            assert snap.tasks.lookup(tid) is .Some(t0) && t0.state == .Pending
+        }
+    }
+}
+
+// ===========================================================================
+// 7. harness-tasks.test.ts
+// ===========================================================================
+
+test "parity(durable): [harness-tasks.test.ts] [#23304] starts no abort handler whose reservation settles while closing" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w28g-tk304-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "tk304.db")
+        let tid = marrow.cyto_core.TaskId.new(0u64)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "tk304_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("tk304", 1000, 10_000, r13_key(23u64)) else { assert false; return }
+            let .Ok(root) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let .Ok(t) = try r13_spawn_pending_task(mut h, root.id, "close-abort", false, 1002) else { assert false; return }
+            tid = t
+            let .Ok(mr) = try h.mark_task_abort_requested(tid, 1003) else { assert false; return }
+            assert mr is .Ok(_)
+            let .Ok(rr) = try h.task_reserve_run(tid, 3u32, 1004) else { assert false; return }
+            assert rr == .Running
+            let ws = TaskWaitState.new()
+            let closed_res = h.close_harness_tasks_sealed(mut ws, 1005)
+            assert ws.admission_sealed
+            assert closed_res is .Ok(reset_ids) && reset_ids.contains(tid)
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "tk304_", 20_000) } {
+            let .Ok(_hr) = try DurableHarness.open("tk304-reopen", 20_000, 10_000, r13_key(23u64)) else { assert false; return }
+            let .Ok(snap) = try session_snapshot() else { assert false; return }
+            assert snap.tasks.lookup(tid) is .Some(t0) && t0.state == .Pending && t0.abort_requested && t0.attempt == 1u32
+        }
+    }
+}
+
+test "parity(durable): [harness-tasks.test.ts] [#23306] starts no next phase when close seals during a step that decided to continue" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w28g-tk306-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "tk306.db")
+        let tid = marrow.cyto_core.TaskId.new(0u64)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "tk306_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("tk306", 1000, 10_000, r13_key(24u64)) else { assert false; return }
+            let .Ok(root) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let .Ok(t) = try r13_spawn_pending_task(mut h, root.id, "close-step", false, 1002) else { assert false; return }
+            tid = t
+            let .Ok(rr) = try h.task_reserve_run(tid, 3u32, 1003) else { assert false; return }
+            assert rr == .Running
+            let ws = TaskWaitState.new()
+            let closed_res = h.close_harness_tasks_sealed(mut ws, 1004)
+            assert closed_res is .Ok(reset_ids) && reset_ids.contains(tid)
+            assert check_invocation_runtime_op(ws, false, false, true, tid.raw) is .Err(.Closed { .. })
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "tk306_", 20_000) } {
+            let .Ok(_hr) = try DurableHarness.open("tk306-reopen", 20_000, 10_000, r13_key(24u64)) else { assert false; return }
+            let .Ok(snap) = try session_snapshot() else { assert false; return }
+            assert snap.tasks.lookup(tid) is .Some(t0) && t0.state == .Pending && t0.attempt == 1u32
+        }
+    }
+}
+
+// ===========================================================================
+// 8. harness-tool-gates.test.ts
+// ===========================================================================
+
+test "parity(durable): [harness-tool-gates.test.ts] [#23344] blocks on a denial, and on the deadline, after which a late answer is closed" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w28g-tg344-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "tg344.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "tg344_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("tg344", 1000, 10_000, r13_key(25u64)) else { assert false; return }
+            let .Ok(root) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+
+            let .Ok(t1) = try h.begin_tool_call(root.id, .None, "c1", "bash", .Unsafe, 1000u64, false, 1002) else { assert false; return }
+            let .Ok(g1) = try h.evaluate_tool_gates(
+                t1.id,
+                [.Park { signal_key: .Some("approval/rm"), deadline_ms: .Some(5000), checkpoint_json: "{}" }],
+                1003
+            ) else { assert false; return }
+            assert g1 is .Parked { .. }
+            let .Ok(d1) = try h.resume_parked_tool(t1.id, .Signal { key: "approval/rm" }, .Some(false), "{}", 1004) else { assert false; return }
+            assert d1 is .Denied { .. }
+            let .Ok(snap1) = try session_snapshot() else { assert false; return }
+            assert snap1.tasks.lookup(t1.id) is .Some(tr1) && tr1.state == .Terminal { outcome: .Failed { error: "gate_denied" } }
+
+            let .Ok(t2) = try h.begin_tool_call(root.id, .None, "c2", "bash", .Unsafe, 1000u64, false, 1005) else { assert false; return }
+            let .Ok(g2) = try h.evaluate_tool_gates(
+                t2.id,
+                [.Park { signal_key: .Some("approval/rm2"), deadline_ms: .Some(5000), checkpoint_json: "{}" }],
+                1006
+            ) else { assert false; return }
+            assert g2 is .Parked { .. }
+            let .Ok(d2) = try h.resume_parked_tool(t2.id, .Deadline, .None, "{}", 5000) else { assert false; return }
+            assert d2 is .DeadlineExpired
+            let .Ok(late) = try h.resume_parked_tool(t2.id, .Signal { key: "approval/rm2" }, .Some(true), "{}", 5001) else { assert false; return }
+            assert late is .AlreadyClosed { .. }
+        }
+    }
+}
+
+test "parity(durable): [harness-tool-gates.test.ts] [#23345] asks every gate again on each wake, in extension order, and stops at the first that sleeps" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w28g-tg345-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "tg345.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "tg345_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("tg345", 1000, 10_000, r13_key(26u64)) else { assert false; return }
+            let .Ok(root) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let .Ok(t1) = try h.begin_tool_call(root.id, .None, "c1", "bash", .Unsafe, 1000u64, false, 1002) else { assert false; return }
+            // Gate 1 allows, Gate 2 parks; Gate 3 (Deny) must not fire during pass 1.
+            let .Ok(g1) = try h.evaluate_tool_gates(
+                t1.id,
+                [
+                    .Allow,
+                    .Park { signal_key: .Some("approval/k1"), deadline_ms: .None, checkpoint_json: "{\"pass\":1}" },
+                    .Deny { reason: "must not run" }
+                ],
+                1003
+            ) else { assert false; return }
+            assert g1 is .Parked { .. }
+            let .Ok(w1) = try h.resume_parked_tool(t1.id, .Signal { key: "approval/k1" }, .Some(true), "{\"ok\":true}", 1004) else { assert false; return }
+            assert w1 is .Resumed { gate_phase: true, .. }
+            let .Ok(g2) = try h.evaluate_tool_gates(t1.id, [.Allow, .Allow, .Allow], 1005) else { assert false; return }
+            assert g2 is .Allowed
+            let .Ok(snap) = try session_snapshot() else { assert false; return }
+            assert snap.tasks.lookup(t1.id) is .Some(tr) && tr.kind is .ToolCall { phase: .IntentCommitted, .. }
+        }
+    }
+}
+
+test "parity(durable): [harness-tool-gates.test.ts] [#23349] wake a call parked at its gates at open, before its deadline, so a gate removed meanwhile lets it run" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w28g-tg349-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "tg349.db")
+        let tid = marrow.cyto_core.TaskId.new(0u64)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "tg349_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("tg349", 1000, 10_000, r13_key(27u64)) else { assert false; return }
+            let .Ok(root) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let .Ok(t1) = try h.begin_tool_call(root.id, .None, "c1", "bash", .Unsafe, 1000u64, false, 1002) else { assert false; return }
+            let .Ok(g1) = try h.evaluate_tool_gates(
+                t1.id,
+                [.Park { signal_key: .Some("approval/open"), deadline_ms: .Some(50_000), checkpoint_json: "{\"k\":1}" }],
+                1003
+            ) else { assert false; return }
+            assert g1 is .Parked { .. }
+            tid = t1.id
+            h.session.close("restart")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "tg349_", 20_000) } {
+            let .Ok(hr) = try DurableHarness.open("tg349-reopen", 20_000, 10_000, r13_key(27u64)) else { assert false; return }
+            let .Ok(res) = try hr.resume_parked_tool(tid, .Signal { key: "approval/open" }, .Some(true), "{}", 20_001) else { assert false; return }
+            assert res is .Resumed { checkpoint_json: "{\"k\":1}", gate_phase: true, .. }
+            let .Ok(allowed) = try hr.evaluate_tool_gates(tid, [], 20_002) else { assert false; return }
+            assert allowed is .Allowed
+        }
+    }
+}
+
+test "parity(durable): [harness-tool-gates.test.ts] [#23350] leave a call parked in execute() alone" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w28g-tg350-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "tg350.db")
+        let tid = marrow.cyto_core.TaskId.new(0u64)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "tg350_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("tg350", 1000, 10_000, r13_key(28u64)) else { assert false; return }
+            let .Ok(root) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let .Ok(t1) = try h.begin_tool_call(root.id, .None, "c1", "bash", .Unsafe, 1000u64, false, 1002) else { assert false; return }
+            let .Ok(parked) = try h.park_tool_call(t1.id, .Some("done/sig"), .None, "{\"phase\":\"parked\"}", 1003) else { assert false; return }
+            assert parked is .Ok(_)
+            tid = t1.id
+            h.session.close("restart")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "tg350_", 20_000) } {
+            let .Ok(hr) = try DurableHarness.open("tg350-reopen", 20_000, 10_000, r13_key(28u64)) else { assert false; return }
+            let .Ok(rr) = try hr.reconcile_restart_limit(3u32, true, 20_001) else { assert false; return }
+            assert rr.preserved_parked == 1u64
+            let .Ok(snap) = try session_snapshot() else { assert false; return }
+            assert snap.tasks.lookup(tid) is .Some(tr) && tr.state.is_sleeping()
+        }
+    }
+}
+
+test "parity(durable): [harness-tool-gates.test.ts] [#23351] take the deadline path for a gate whose deadline passed, so its keys expire" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w28g-tg351-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "tg351.db")
+        let tid = marrow.cyto_core.TaskId.new(0u64)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "tg351_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("tg351", 1000, 10_000, r13_key(29u64)) else { assert false; return }
+            let .Ok(root) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let .Ok(t1) = try h.begin_tool_call(root.id, .None, "c1", "bash", .Unsafe, 1000u64, false, 1002) else { assert false; return }
+            let .Ok(g1) = try h.evaluate_tool_gates(
+                t1.id,
+                [.Park { signal_key: .Some("approval/dl"), deadline_ms: .Some(5000), checkpoint_json: "{}" }],
+                1003
+            ) else { assert false; return }
+            assert g1 is .Parked { .. }
+            tid = t1.id
+            h.session.close("restart")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "tg351_", 20_000) } {
+            let .Ok(hr) = try DurableHarness.open("tg351-reopen", 20_000, 10_000, r13_key(29u64)) else { assert false; return }
+            let .Ok(res) = try hr.resume_parked_tool(tid, .Signal { key: "approval/dl" }, .None, "{}", 20_001) else { assert false; return }
+            assert res is .DeadlineExpired
+            let .Ok(late) = try hr.resume_parked_tool(tid, .Signal { key: "approval/dl" }, .Some(true), "{}", 20_002) else { assert false; return }
+            assert late is .AlreadyClosed { .. }
+        }
+    }
+}
+
+// ===========================================================================
+// 9. harness-tool-parks.test.ts
+// ===========================================================================
+
+test "parity(durable): [harness-tool-parks.test.ts] [#23370] holds no invocation, shows the slot sleeping without output, and runs again once woken" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w28g-tp370-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "tp370.db")
+        let tid = marrow.cyto_core.TaskId.new(0u64)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "tp370_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("tp370", 1000, 10_000, r13_key(30u64)) else { assert false; return }
+            let .Ok(root) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let .Ok(t1) = try h.begin_tool_call(root.id, .None, "c1", "ci", .Unsafe, 1000u64, false, 1002) else { assert false; return }
+            let .Ok(parked) = try h.park_tool_call(t1.id, .Some("test.done/done"), .None, "{\"build\":1}", 1003) else { assert false; return }
+            assert parked is .Ok(_)
+            tid = t1.id
+            let .Ok(rr) = try h.reconcile_restart_limit(3u32, false, 1004) else { assert false; return }
+            assert rr.preserved_parked == 1u64 && rr.charged_tasks == 0u64
+            h.session.close("restart")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "tp370_", 20_000) } {
+            let .Ok(hr) = try DurableHarness.open("tp370-reopen", 20_000, 10_000, r13_key(30u64)) else { assert false; return }
+            let .Ok(snap0) = try session_snapshot() else { assert false; return }
+            assert snap0.tasks.lookup(tid) is .Some(t0) && t0.state.is_sleeping()
+            let .Ok(res) = try hr.resume_parked_tool(tid, .Signal { key: "test.done/done" }, .None, "{\"text\":\"passed\"}", 20_001) else { assert false; return }
+            assert res is .Resumed { checkpoint_json: "{\"build\":1}", resume_payload_json: "{\"text\":\"passed\"}", gate_phase: false }
+            let .Ok(snap1) = try session_snapshot() else { assert false; return }
+            assert snap1.tasks.lookup(tid) is .Some(t1) && t1.state == .Running && t1.kind is .ToolCall { phase: .Executing, .. }
+        }
+    }
+}
+
+// ===========================================================================
+// 10. harness-tools-recovery.test.ts
+// ===========================================================================
+
+test "parity(durable): [harness-tools-recovery.test.ts] [#23397] clears the interrupted attempt's progress before a safe rerun" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w28g-tr397-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "tr397.db")
+        let root_id = marrow.cyto_core.ConversationId.new(0u64)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "tr397_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("tr397", 1000, 10_000, r13_key(31u64)) else { assert false; return }
+            let .Ok(root) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            root_id = root.id
+            let .Ok(()) = try h.record_tool_progress(root.id, "c1", "safe", "first", 1002) else { assert false; return }
+            let .Ok(()) = try h.record_tool_progress(root.id, "c2", "unsafe", "partial", 1003) else { assert false; return }
+            h.session.close("crash")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "tr397_", 20_000) } {
+            let .Ok(hr) = try DurableHarness.open("tr397-reopen", 20_000, 10_000, r13_key(31u64)) else { assert false; return }
+            let .Ok(rec_safe) = try hr.recover_tool_progress(root_id, "c1", 20_001) else { assert false; return }
+            assert rec_safe.action == "rerun" && rec_safe.cleared && rec_safe.final_text == ""
+            let .Ok(st_safe_o) = try hr.get_tool_progress_state(root_id, "c1") else { assert false; return }
+            assert st_safe_o is .Some(st_safe) && st_safe.output == "" && !st_safe.committed && st_safe.clears == 1u32
+
+            let .Ok(rec_unsafe) = try hr.recover_tool_progress(root_id, "c2", 20_002) else { assert false; return }
+            assert rec_unsafe.action == "interrupted" && !rec_unsafe.cleared && rec_unsafe.final_text.contains("partial")
+        }
+    }
+}

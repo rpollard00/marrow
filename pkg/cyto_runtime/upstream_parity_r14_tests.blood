@@ -1,0 +1,1066 @@
+/// Wave 29A Round 14 upstream parity tests (`marrow.cyto_runtime`):
+/// Dedicated 1:1 parity tests (`1 #ID` per `test "..."`) against real SQLite WAL
+/// `DurableHarness`/`DurableSession`, real `FaultInjectLayer` storage faults,
+/// and real `GroupCommitLine` orchestration contracts on `TempDir`.
+///
+/// Only cases genuinely provable via existing real `pkg/cyto_runtime` production
+/// code are adapted here; cases requiring unimplemented subsystems (live `maxTurns`
+/// loop, `ConversationView`, image fitting, `CachedStorage`, `checkpointWhen`/doc
+/// migrations, async `Promise.all` Tx races, per-doc fork policies, historical
+/// delta replay) stay honestly `GAP-OPEN`.
+namespace marrow.cyto_runtime
+
+priv fn r14_key(seed: u64) -> std.crypto.SipKey {
+    marrow.cyto_store.sip_key_from_seed(seed)
+}
+
+priv fn r14_append_plan(
+    base_seq: marrow.cyto_core.CommitSeq,
+    conv_id: marrow.cyto_core.ConversationId,
+    entry_id: marrow.cyto_core.RecordId,
+    kind: str,
+    payload_json: str
+) -> marrow.cyto_core.CommitPlan {
+    let rec = marrow.cyto_core.EntryDraft {
+        id: entry_id
+        conversation_id: conv_id
+        parent_id: .None
+        is_head: true
+        kind: kind.clone()
+        payload_json: payload_json.clone()
+    }
+    marrow.cyto_core.CommitPlan {
+        base_seq
+        commit_class: .Durable
+        ops: [.AppendEntry { entry: rec }]
+        touched_convs: [conv_id]
+        touched_docs: []
+    }
+}
+
+priv fn r14_doc_plan(
+    base_seq: marrow.cyto_core.CommitSeq,
+    doc: marrow.cyto_core.DocumentRecord,
+    is_delta: bool,
+    content_json: str,
+    deferred_within_ms: Option<u64>
+) -> marrow.cyto_core.CommitPlan {
+    let cls = match deferred_within_ms {
+        .Some(ms) => marrow.cyto_core.CommitClass.Deferred { within_ms: ms }
+        .None => marrow.cyto_core.CommitClass.Durable
+    }
+    let convs: Vec<marrow.cyto_core.ConversationId> = match doc.scope {
+        .Conversation { conversation_id } => [conversation_id]
+        _ => []
+    }
+    marrow.cyto_core.CommitPlan {
+        base_seq
+        commit_class: cls
+        ops: [.PutDocument { doc: doc.clone(), is_delta, content_json: content_json.clone() }]
+        touched_convs: convs
+        touched_docs: [doc.id]
+    }
+}
+
+// ===========================================================================
+// 1. `session-adoption.test.ts` (4 cases)
+// ===========================================================================
+
+test "parity(durable): [session-adoption.test.ts] [#23578] fails session line without discarding when storage rejects after adoption" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w29-23578-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "adp.db")
+        let conv_id = marrow.cyto_core.ConversationId.new(0u64)
+        let doc_id = marrow.cyto_core.DocumentId.new(0u64)
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29a78_", 1000) } {
+            let .Ok(sess) = try DurableSession.open("w29-78a", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try sess.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            conv_id = c.id
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: conv_id }
+            let .Ok(d1) = try sess.put_document("adoption.counter", false, "", scope, "{\"count\":1}", 1002) else { assert false; return }
+            doc_id = d1.id
+
+            let d2 = marrow.cyto_core.DocumentRecord {
+                id: doc_id
+                kind: "adoption.counter"
+                family: false
+                key: ""
+                scope
+                version: 2u32
+                created_at: d1.created_at
+                retired_at: .None
+                value_json: "{\"count\":2}"
+            }
+            let line = GroupCommitLine.new()
+            line.faults.reject_call_index = .Some(0u64)
+            line.faults.reject_message = "reclaim failed"
+            let plan = r14_doc_plan(sess.coord.last_seq, d2, false, "{\"count\":2}", .None)
+            let .Ok(jid) = line.admit(.DurableCommit, plan, [], [.DocumentId { doc_id }], [], 0u64, .None) else { assert false; return }
+            let outs = sess.drain_group_commit_batch(mut line, 1010)
+            assert outs.len() == 1u64
+            assert outs[0].0 == jid
+            assert outs[0].1 is .StorageError { message: "reclaim failed" }
+            assert line.failed
+            assert line.failure_cause == .Some("reclaim failed")
+            assert line.adopt_counter == 1u64
+        }
+
+        // Reject-after-adopt did NOT discard the stored commit: reopen observes count 2.
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29a78_", 20_000) } {
+            let .Ok(sess2) = try DurableSession.open("w29-78b", 20_000, 10_000) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: conv_id }
+            let .Ok(found) = try sess2.get_document("adoption.counter", scope, "", 20_010) else { assert false; return }
+            let .Some(doc) = found else { assert false; return }
+            assert doc.id == doc_id
+            assert doc.version == 2u32
+            assert doc.value_json == "{\"count\":2}"
+            sess2.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-adoption.test.ts] [#23579] discards staged changes and publishes nothing when storage rejects before adoption" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w29-23579-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "adp.db")
+        let ctrl = marrow.cyto_store.FaultController.new(.None)
+        defer marrow.cyto_store.FaultController.close(move ctrl)
+        let conv_id = marrow.cyto_core.ConversationId.new(0u64)
+        let staged_eid = marrow.cyto_core.RecordId.new(9001u64)
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29a79_", 1000), marrow.cyto_store.FaultInjectLayer(ctrl.handle()) } {
+            let .Ok(sess) = try DurableSession.open("w29-79a", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try sess.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            conv_id = c.id
+            let target = marrow.cyto_store.FaultController.commits_seen(ctrl)
+            marrow.cyto_store.FaultController.set_rule(ctrl, .CrashBeforeCommit { target_commit: target })
+
+            let line = GroupCommitLine.new()
+            let plan = r14_append_plan(sess.coord.last_seq, conv_id, staged_eid, "staged", "{\"x\":1}")
+            let .Ok(jid) = line.admit(.DurableCommit, plan, [], [.Entry { entry_id: staged_eid }], ["staged"], 0u64, .None) else { assert false; return }
+            let outs = sess.drain_group_commit_batch(mut line, 1010)
+            assert marrow.cyto_store.FaultController.faults_triggered(ctrl) == 1u64
+            assert outs.len() == 1u64
+            assert outs[0].0 == jid
+            assert outs[0].1 is .StorageError { .. }
+            assert line.failed
+            assert line.adopt_counter == 0u64
+            assert line.published_log.is_empty()
+            marrow.cyto_store.FaultController.set_rule(ctrl, .None)
+        }
+
+        // Reopen confirms staged entry never hit durable SQLite storage.
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29a79_", 20_000) } {
+            let .Ok(sess2) = try DurableSession.open("w29-79b", 20_000, 10_000) else { assert false; return }
+            let .Ok(ent) = try sess2.get_entry(staged_eid) else { assert false; return }
+            assert ent is .None
+            sess2.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-adoption.test.ts] [#23580] fails session line with adoption error while storage resolved cleanly" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w29-23580-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "adp.db")
+        let conv_id = marrow.cyto_core.ConversationId.new(0u64)
+        let doc_id = marrow.cyto_core.DocumentId.new(0u64)
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29a80_", 1000) } {
+            let .Ok(sess) = try DurableSession.open("w29-80a", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try sess.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            conv_id = c.id
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: conv_id }
+            let .Ok(d1) = try sess.put_document("adoption.counter", false, "", scope, "{\"count\":1}", 1002) else { assert false; return }
+            doc_id = d1.id
+
+            let d2 = marrow.cyto_core.DocumentRecord {
+                id: doc_id
+                kind: "adoption.counter"
+                family: false
+                key: ""
+                scope
+                version: 2u32
+                created_at: d1.created_at
+                retired_at: .None
+                value_json: "{\"count\":2}"
+            }
+            let line = GroupCommitLine.new()
+            line.faults.throw_adopt_on_part = .Some(1u64)
+            line.faults.throw_adopt_message = "adoption failed"
+            let plan = r14_doc_plan(sess.coord.last_seq, d2, false, "{\"count\":2}", .None)
+            let .Ok(jid) = line.admit(.DurableCommit, plan, [], [.DocumentId { doc_id }], [], 0u64, .None) else { assert false; return }
+            let outs = sess.drain_group_commit_batch(mut line, 1010)
+            assert outs.len() == 1u64
+            assert outs[0].0 == jid
+            assert outs[0].1 is .StorageError { message: "adoption failed" }
+            assert line.failed
+            assert line.failure_cause == .Some("adoption failed")
+            assert line.published_log.is_empty()
+            // Subsequent admissions latch SessionFailed with the adoption error.
+            let next_admit = line.admit(.ReadJob, plan, [], [], [], 0u64, .None)
+            assert next_admit is .Err(.SessionFailed { cause: "adoption failed" })
+        }
+
+        // Storage itself never saw the adoption error and persisted version 2 cleanly.
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29a80_", 20_000) } {
+            let .Ok(sess2) = try DurableSession.open("w29-80b", 20_000, 10_000) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: conv_id }
+            let .Ok(found) = try sess2.get_document("adoption.counter", scope, "", 20_010) else { assert false; return }
+            let .Some(doc) = found else { assert false; return }
+            assert doc.version == 2u32
+            assert doc.value_json == "{\"count\":2}"
+            sess2.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-adoption.test.ts] [#23585] publishes a commit rejected after adoption then fails session line" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w29-23585-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "adp.db")
+        let conv_id = marrow.cyto_core.ConversationId.new(0u64)
+        let doc_id = marrow.cyto_core.DocumentId.new(0u64)
+        let pub_seq = marrow.cyto_core.CommitSeq.zero()
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29a85_", 1000) } {
+            let .Ok(sess) = try DurableSession.open("w29-85a", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try sess.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            conv_id = c.id
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: conv_id }
+            let .Ok(d1) = try sess.put_document("adoption.counter", false, "", scope, "{\"count\":1}", 1002) else { assert false; return }
+            doc_id = d1.id
+
+            let d2 = marrow.cyto_core.DocumentRecord {
+                id: doc_id
+                kind: "adoption.counter"
+                family: false
+                key: ""
+                scope
+                version: 2u32
+                created_at: d1.created_at
+                retired_at: .None
+                value_json: "{\"count\":2}"
+            }
+            let line = GroupCommitLine.new()
+            line.faults.reject_call_index = .Some(0u64)
+            line.faults.reject_message = "reclaim failed"
+            let plan = r14_doc_plan(sess.coord.last_seq, d2, false, "{\"count\":2}", .None)
+            let .Ok(_) = line.admit(.DurableCommit, plan, [], [.DocumentId { doc_id }], [], 0u64, .None) else { assert false; return }
+            let outs = sess.drain_group_commit_batch(mut line, 1010)
+            assert line.published_log.len() == 1u64
+            assert line.published_log[0].kind == .Stored
+            assert line.published_log[0].doc_ids == [doc_id]
+            pub_seq = line.published_log[0].seq
+            assert pub_seq.raw > d1.created_at.raw
+            assert outs[0].1 is .StorageError { message: "reclaim failed" }
+            assert line.failed
+        }
+
+        // Reopened SQLite holds the published commit even though the session line failed.
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29a85_", 20_000) } {
+            let .Ok(sess2) = try DurableSession.open("w29-85b", 20_000, 10_000) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: conv_id }
+            let .Ok(found) = try sess2.get_document("adoption.counter", scope, "", 20_010) else { assert false; return }
+            let .Some(doc) = found else { assert false; return }
+            assert doc.version == 2u32
+            assert doc.value_json == "{\"count\":2}"
+            assert sess2.coord.last_seq.raw >= pub_seq.raw
+            sess2.close("done")
+        }
+    }
+}
+
+// ===========================================================================
+// 2. `session-deferred-commits.test.ts` (6 cases)
+// ===========================================================================
+
+test "parity(durable): [session-deferred-commits.test.ts] [#23622] holds deferred commit in memory unstored with memory publication" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w29-23622-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "def.db")
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29d22_", 1000) } {
+            let .Ok(sess) = try DurableSession.open("w29-d22", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try sess.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c.id }
+            let .Ok(initial) = try sess.put_document("test.text", false, "", scope, "{\"text\":\"\"}", 1002) else { assert false; return }
+
+            let line = GroupCommitLine.new()
+            let held_doc = marrow.cyto_core.DocumentRecord {
+                id: initial.id
+                kind: "test.text"
+                family: false
+                key: ""
+                scope
+                version: 2u32
+                created_at: initial.created_at
+                retired_at: .None
+                value_json: "{\"text\":\"ab\"}"
+            }
+            let dplan = r14_doc_plan(sess.coord.last_seq, held_doc, false, "{\"text\":\"ab\"}", .Some(10_000u64))
+            let .Ok(jid) = line.admit(.DeferredCommit, dplan, [], [.DocumentId { doc_id: initial.id }], [], 10_000u64, .None) else { assert false; return }
+            let outs = sess.drain_group_commit_batch(mut line, 1010)
+            assert outs.len() == 1u64
+            assert outs[0].0 == jid
+            assert outs[0].1 is .PublishedMemory { .. }
+            assert line.call_count == 0u64
+            assert line.held_deferred_plans.len() == 1u64
+            assert line.published_log.len() == 1u64
+            assert line.published_log[0].kind == .Memory
+            // Real SQLite snapshot remains at the stored empty text until flushed.
+            let snap = session_snapshot()?
+            let .Some(stored) = snap.documents.lookup(initial.id) else { assert false; return }
+            assert stored.value_json == "{\"text\":\"\"}"
+            sess.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-deferred-commits.test.ts] [#23631] stores every held document in one transaction on flush" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w29-23631-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "def.db")
+        let c1_id = marrow.cyto_core.ConversationId.new(0u64)
+        let c2_id = marrow.cyto_core.ConversationId.new(0u64)
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29d31_", 1000) } {
+            let .Ok(sess) = try DurableSession.open("w29-d31a", 1000, 10_000) else { assert false; return }
+            let .Ok(c1) = try sess.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let .Ok(c2) = try sess.create_conversation(.None, .None, "{}", 1002) else { assert false; return }
+            c1_id = c1.id
+            c2_id = c2.id
+            let s1 = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c1_id }
+            let s2 = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c2_id }
+            let .Ok(d1) = try sess.put_document("test.text", false, "", s1, "{\"text\":\"\"}", 1003) else { assert false; return }
+            let .Ok(d2) = try sess.put_document("test.text", false, "", s2, "{\"text\":\"\"}", 1004) else { assert false; return }
+
+            let line = GroupCommitLine.new()
+            let u1 = marrow.cyto_core.DocumentRecord { id: d1.id, kind: "test.text", family: false, key: "", scope: s1, version: 2u32, created_at: d1.created_at, retired_at: .None, value_json: "{\"text\":\"one\"}" }
+            let u2 = marrow.cyto_core.DocumentRecord { id: d2.id, kind: "test.text", family: false, key: "", scope: s2, version: 2u32, created_at: d2.created_at, retired_at: .None, value_json: "{\"text\":\"two\"}" }
+            let .Ok(_) = line.admit(.DeferredCommit, r14_doc_plan(sess.coord.last_seq, u1, false, "{\"text\":\"one\"}", .Some(1000u64)), [], [.DocumentId { doc_id: d1.id }], [], 1000u64, .None) else { assert false; return }
+            let .Ok(_) = line.admit(.DeferredCommit, r14_doc_plan(sess.coord.last_seq, u2, false, "{\"text\":\"two\"}", .Some(1000u64)), [], [.DocumentId { doc_id: d2.id }], [], 1000u64, .None) else { assert false; return }
+            let _ = sess.drain_group_commit_batch(mut line, 1010)
+            assert line.call_count == 0u64
+            assert line.held_deferred_plans.len() == 2u64
+
+            // Flush stores BOTH held documents in one single SQLite WAL commit batch.
+            let .Ok(flushed) = sess.flush_held_deferred_through_writer(mut line, 2010) else { assert false; return }
+            assert flushed == 2u64
+            assert line.call_count == 1u64
+            assert line.batch_sizes == [2u64]
+            assert line.held_deferred_plans.is_empty()
+            sess.close("done")
+        }
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29d31_", 20_000) } {
+            let .Ok(sess2) = try DurableSession.open("w29-d31b", 20_000, 10_000) else { assert false; return }
+            let .Ok(r1) = try sess2.get_document("test.text", .Conversation { conversation_id: c1_id }, "", 20_010) else { assert false; return }
+            let .Ok(r2) = try sess2.get_document("test.text", .Conversation { conversation_id: c2_id }, "", 20_011) else { assert false; return }
+            assert r1 is .Some(v1) && v1.value_json == "{\"text\":\"one\"}"
+            assert r2 is .Some(v2) && v2.value_json == "{\"text\":\"two\"}"
+            sess2.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-deferred-commits.test.ts] [#23634] stores held changes at close and fails cleanly when flush store fails" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w29-23634-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db1 = std.path.join(tmp.path(), "ok.db")
+        let db2 = std.path.join(tmp.path(), "fail.db")
+        let c1_id = marrow.cyto_core.ConversationId.new(0u64)
+        let c2_id = marrow.cyto_core.ConversationId.new(0u64)
+
+        // Happy path: pending durable + held deferred both persisted on close.
+        provide { marrow.cyto_store.SqliteStoreLayer(db1, "w29d34a_", 1000) } {
+            let .Ok(sess) = try DurableSession.open("w29-d34a", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try sess.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            c1_id = c.id
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c1_id }
+            let .Ok(d0) = try sess.put_document("test.text", false, "", scope, "{\"text\":\"\"}", 1002) else { assert false; return }
+            let line = GroupCommitLine.new()
+            let u = marrow.cyto_core.DocumentRecord { id: d0.id, kind: "test.text", family: false, key: "", scope, version: 2u32, created_at: d0.created_at, retired_at: .None, value_json: "{\"text\":\"held\"}" }
+            let .Ok(_) = line.admit(.DeferredCommit, r14_doc_plan(sess.coord.last_seq, u, false, "{\"text\":\"held\"}", .Some(5000u64)), [], [.DocumentId { doc_id: d0.id }], [], 5000u64, .None) else { assert false; return }
+            let _ = sess.drain_group_commit_batch(mut line, 1005)
+            let .Ok(flushed) = sess.close_group_commit_line(mut line, 1010) else { assert false; return }
+            assert flushed == 1u64
+            assert line.closed
+            assert sess.closed
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db1, "w29d34a_", 20_000) } {
+            let .Ok(sess2) = try DurableSession.open("w29-d34b", 20_000, 10_000) else { assert false; return }
+            let .Ok(found) = try sess2.get_document("test.text", .Conversation { conversation_id: c1_id }, "", 20_010) else { assert false; return }
+            assert found is .Some(v) && v.value_json == "{\"text\":\"held\"}"
+            sess2.close("done")
+        }
+
+        // Failure path: FaultInjectLayer fails flush during close; line latches failed and DB keeps prior value.
+        let ctrl = marrow.cyto_store.FaultController.new(.None)
+        defer marrow.cyto_store.FaultController.close(move ctrl)
+        provide { marrow.cyto_store.SqliteStoreLayer(db2, "w29d34b_", 1000), marrow.cyto_store.FaultInjectLayer(ctrl.handle()) } {
+            let .Ok(sess) = try DurableSession.open("w29-d34c", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try sess.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            c2_id = c.id
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c2_id }
+            let .Ok(d0) = try sess.put_document("test.text", false, "", scope, "{\"text\":\"\"}", 1002) else { assert false; return }
+            let line = GroupCommitLine.new()
+            let u = marrow.cyto_core.DocumentRecord { id: d0.id, kind: "test.text", family: false, key: "", scope, version: 2u32, created_at: d0.created_at, retired_at: .None, value_json: "{\"text\":\"lost\"}" }
+            let .Ok(_) = line.admit(.DeferredCommit, r14_doc_plan(sess.coord.last_seq, u, false, "{\"text\":\"lost\"}", .Some(5000u64)), [], [.DocumentId { doc_id: d0.id }], [], 5000u64, .None) else { assert false; return }
+            let _ = sess.drain_group_commit_batch(mut line, 1005)
+            let target = marrow.cyto_store.FaultController.commits_seen(ctrl)
+            marrow.cyto_store.FaultController.set_rule(ctrl, .CrashBeforeCommit { target_commit: target })
+            let res = sess.close_group_commit_line(mut line, 1010)
+            assert res is .Err(_)
+            assert line.failed
+            assert marrow.cyto_store.FaultController.faults_triggered(ctrl) == 1u64
+            marrow.cyto_store.FaultController.set_rule(ctrl, .None)
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db2, "w29d34b_", 20_000) } {
+            let .Ok(sess2) = try DurableSession.open("w29-d34d", 20_000, 10_000) else { assert false; return }
+            let .Ok(found) = try sess2.get_document("test.text", .Conversation { conversation_id: c2_id }, "", 20_010) else { assert false; return }
+            assert found is .Some(v) && v.value_json == "{\"text\":\"\"}"
+            sess2.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-deferred-commits.test.ts] [#23635] stores nothing once the session line failed" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w29-23635-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "def.db")
+        let conv_id = marrow.cyto_core.ConversationId.new(0u64)
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29d35_", 1000) } {
+            let .Ok(sess) = try DurableSession.open("w29-d35a", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try sess.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            conv_id = c.id
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: conv_id }
+            let .Ok(d0) = try sess.put_document("test.text", false, "", scope, "{\"text\":\"\"}", 1002) else { assert false; return }
+            let line = GroupCommitLine.new()
+            let u = marrow.cyto_core.DocumentRecord { id: d0.id, kind: "test.text", family: false, key: "", scope, version: 2u32, created_at: d0.created_at, retired_at: .None, value_json: "{\"text\":\"lost\"}" }
+            let .Ok(_) = line.admit(.DeferredCommit, r14_doc_plan(sess.coord.last_seq, u, false, "{\"text\":\"lost\"}", .Some(5000u64)), [], [.DocumentId { doc_id: d0.id }], [], 5000u64, .None) else { assert false; return }
+            let _ = sess.drain_group_commit_batch(mut line, 1005)
+            assert line.held_deferred_plans.len() == 1u64
+            line.fail("crash")
+            let .Ok(flushed) = sess.close_group_commit_line(mut line, 1010) else { assert false; return }
+            assert flushed == 0u64
+            assert line.call_count == 0u64
+        }
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29d35_", 20_000) } {
+            let .Ok(sess2) = try DurableSession.open("w29-d35b", 20_000, 10_000) else { assert false; return }
+            let .Ok(found) = try sess2.get_document("test.text", .Conversation { conversation_id: conv_id }, "", 20_010) else { assert false; return }
+            assert found is .Some(v) && v.value_json == "{\"text\":\"\"}"
+            sess2.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-deferred-commits.test.ts] [#23646] leaves storage at last stored state with nothing held after crash and reopen" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w29-23646-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "def.db")
+        let conv_id = marrow.cyto_core.ConversationId.new(0u64)
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29d46_", 1000) } {
+            let .Ok(sess) = try DurableSession.open("w29-d46a", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try sess.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            conv_id = c.id
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: conv_id }
+            let .Ok(d0) = try sess.put_document("test.text", false, "", scope, "{\"text\":\"\"}", 1002) else { assert false; return }
+            let line = GroupCommitLine.new()
+            let ua = marrow.cyto_core.DocumentRecord { id: d0.id, kind: "test.text", family: false, key: "", scope, version: 2u32, created_at: d0.created_at, retired_at: .None, value_json: "{\"text\":\"a\"}" }
+            let .Ok(_) = line.admit(.DeferredCommit, r14_doc_plan(sess.coord.last_seq, ua, false, "{\"text\":\"a\"}", .Some(1000u64)), [], [.DocumentId { doc_id: d0.id }], [], 1000u64, .None) else { assert false; return }
+            let _ = sess.drain_group_commit_batch(mut line, 1005)
+            let .Ok(flushed) = sess.flush_held_deferred_through_writer(mut line, 1010) else { assert false; return }
+            assert flushed == 1u64
+
+            let ub = marrow.cyto_core.DocumentRecord { id: d0.id, kind: "test.text", family: false, key: "", scope, version: 3u32, created_at: d0.created_at, retired_at: .None, value_json: "{\"text\":\"b\"}" }
+            let uc = marrow.cyto_core.DocumentRecord { id: d0.id, kind: "test.text", family: false, key: "", scope, version: 4u32, created_at: d0.created_at, retired_at: .None, value_json: "{\"text\":\"c\"}" }
+            let .Ok(_) = line.admit(.DeferredCommit, r14_doc_plan(sess.coord.last_seq, ub, false, "{\"text\":\"b\"}", .Some(1000u64)), [], [.DocumentId { doc_id: d0.id }], [], 1000u64, .None) else { assert false; return }
+            let .Ok(_) = line.admit(.DeferredCommit, r14_doc_plan(sess.coord.last_seq, uc, false, "{\"text\":\"c\"}", .Some(1000u64)), [], [.DocumentId { doc_id: d0.id }], [], 1000u64, .None) else { assert false; return }
+            let _ = sess.drain_group_commit_batch(mut line, 1015)
+            assert line.held_deferred_plans.len() == 2u64
+            line.fail("crash")
+        }
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29d46_", 20_000) } {
+            let .Ok(sess2) = try DurableSession.open("w29-d46b", 20_000, 10_000) else { assert false; return }
+            let line2 = GroupCommitLine.new()
+            let .Ok(found) = try sess2.get_document("test.text", .Conversation { conversation_id: conv_id }, "", 20_010) else { assert false; return }
+            assert found is .Some(v) && v.value_json == "{\"text\":\"a\"}"
+            assert line2.held_deferred_plans.is_empty()
+            sess2.close("done")
+        }
+    }
+}
+
+// ===========================================================================
+// 3. `session-document-retention.test.ts` (6 cases)
+// ===========================================================================
+
+test "parity(durable): [session-document-retention.test.ts] [#23655] writes after reload continue stored incarnation without recreating" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w29-23655-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "ret.db")
+        let conv_id = marrow.cyto_core.ConversationId.new(0u64)
+        let orig_id = marrow.cyto_core.DocumentId.new(0u64)
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29r55_", 1000) } {
+            let .Ok(sess) = try DurableSession.open("w29-r55a", 1000, 10_000) else { assert false; return }
+            sess.set_retention(RetentionPolicy { ttl_ms: 0, max_cached_docs: 256u64 })
+            let .Ok(c) = try sess.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            conv_id = c.id
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: conv_id }
+            let .Ok(d1) = try sess.put_document("ret.counter", false, "", scope, "{\"count\":1}", 1002) else { assert false; return }
+            orig_id = d1.id
+            assert !sess.is_document_cached(orig_id)
+
+            for step in 2..=5u32 {
+                let .Ok(reloaded_opt) = try sess.get_document("ret.counter", scope, "", 1000 + step.to_i64() * 10) else { assert false; return }
+                let .Some(cur) = reloaded_opt else { assert false; return }
+                assert cur.id == orig_id
+                let .Ok(next) = try sess.patch_document(cur.id, "{\"count\":$step}", "{\"count\":$step}", 1005 + step.to_i64() * 10) else { assert false; return }
+                assert next.id == orig_id
+                assert next.version == step
+                assert !sess.is_document_cached(orig_id)
+            }
+
+            let .Ok(all_docs) = try sess.list_documents(.Some("ret.counter"), .Some(scope), true) else { assert false; return }
+            assert all_docs.len() == 1u64
+            sess.close("done")
+        }
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29r55_", 20_000) } {
+            let .Ok(sess2) = try DurableSession.open("w29-r55b", 20_000, 10_000) else { assert false; return }
+            let .Ok(found) = try sess2.get_document("ret.counter", .Conversation { conversation_id: conv_id }, "", 20_010) else { assert false; return }
+            let .Some(doc) = found else { assert false; return }
+            assert doc.id == orig_id
+            assert doc.version == 5u32
+            assert doc.value_json == "{\"count\":5}"
+            sess2.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-document-retention.test.ts] [#23657] bounds a family with one member per event and reloads from sqlite" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w29-23657-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "ret.db")
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29r57_", 1000) } {
+            let .Ok(sess) = try DurableSession.open("w29-r57", 1000, 10_000) else { assert false; return }
+            sess.set_retention(RetentionPolicy { ttl_ms: 0, max_cached_docs: 256u64 })
+            let .Ok(c) = try sess.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c.id }
+            for seq in 0..200u64 {
+                let .Ok(_) = try sess.put_document("test.event", true, "$seq", scope, "{\"seq\":$seq}", 1010 + seq.to_i64()) else { assert false; return }
+            }
+            assert sess.cached_document_count() == 0u64
+            assert sess.evictions_performed == 200u64
+
+            let .Ok(reloaded) = try sess.get_document("test.event", scope, "123", 2000) else { assert false; return }
+            assert reloaded is .Some(v) && v.value_json == "{\"seq\":123}"
+            assert sess.cache_misses == 1u64
+            assert sess.cached_document_count() == 0u64
+            sess.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-document-retention.test.ts] [#23658] keeps cache bounded across many conversations under ttl retention" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w29-23658-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "ret.db")
+        let first_conv = marrow.cyto_core.ConversationId.new(0u64)
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29r58_", 1000) } {
+            let .Ok(sess) = try DurableSession.open("w29-r58", 1000, 10_000) else { assert false; return }
+            sess.set_retention(RetentionPolicy { ttl_ms: 10_000, max_cached_docs: 256u64 })
+            let now: i64 = 1000
+            for n in 0..300u64 {
+                let .Ok(c) = try sess.create_conversation(.None, .None, "{}", now) else { assert false; return }
+                if n == 0u64 { first_conv = c.id }
+                let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c.id }
+                let .Ok(_) = try sess.put_document("ret.counter", false, "", scope, "{\"n\":$n}", now) else { assert false; return }
+                now += 1000
+            }
+            assert sess.cached_document_count() <= 12u64
+            let .Ok(reloaded) = try sess.get_document("ret.counter", .Conversation { conversation_id: first_conv }, "", now) else { assert false; return }
+            assert reloaded is .Some(v) && v.value_json == "{\"n\":0}"
+            sess.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-document-retention.test.ts] [#23661] evicts promptly on next read after retention is shortened" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w29-23661-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "ret.db")
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29r61_", 1000) } {
+            let .Ok(sess) = try DurableSession.open("w29-r61", 1000, 10_000) else { assert false; return }
+            sess.set_retention(RetentionPolicy { ttl_ms: 600_000, max_cached_docs: 256u64 })
+            let .Ok(c) = try sess.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c.id }
+            let .Ok(d) = try sess.put_document("ret.counter", false, "", scope, "{\"count\":1}", 1002) else { assert false; return }
+            assert sess.is_document_cached(d.id)
+            assert sess.cached_document_count() == 1u64
+
+            // Shorten retention and trigger read-only lookup (no commit).
+            sess.set_retention(RetentionPolicy { ttl_ms: 0, max_cached_docs: 256u64 })
+            let .Ok(got) = try sess.get_document("ret.counter", scope, "", 3000) else { assert false; return }
+            assert got is .Some(v) && v.value_json == "{\"count\":1}"
+            assert sess.cached_document_count() == 0u64
+            sess.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-document-retention.test.ts] [#23662] pins only active incarnation at watched address across retire and recreate" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w29-23662-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "ret.db")
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29r62_", 1000) } {
+            let .Ok(sess) = try DurableSession.open("w29-r62", 1000, 10_000) else { assert false; return }
+            sess.set_retention(RetentionPolicy { ttl_ms: 0, max_cached_docs: 256u64 })
+            let .Ok(c) = try sess.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c.id }
+            let .Ok(d1) = try sess.put_document("ret.counter", false, "", scope, "{\"count\":1}", 1002) else { assert false; return }
+            assert sess.cached_document_count() == 0u64
+
+            let .Ok(wid) = try sess.attach_watch(.DocumentAddress { kind: "ret.counter", scope, key: "" }) else { assert false; return }
+            let .Ok(_) = try sess.get_document("ret.counter", scope, "", 1005) else { assert false; return }
+            assert sess.is_document_cached(d1.id)
+
+            // Retiring drops the cached pin completely.
+            let .Ok(_) = try sess.retire_document(d1.id, 1010) else { assert false; return }
+            assert sess.cached_document_count() == 0u64
+
+            // Recreating at the watched address pins the new incarnation.
+            let .Ok(d2) = try sess.put_document("ret.counter", false, "", scope, "{\"count\":5}", 1015) else { assert false; return }
+            assert d2.id != d1.id
+            assert sess.cached_document_count() == 1u64
+            assert sess.is_document_cached(d2.id)
+
+            // Detaching releases the pin on the next eviction sweep.
+            assert sess.detach_watch(wid)
+            assert sess.evict_expired(1020) == 1u64
+            assert sess.cached_document_count() == 0u64
+            sess.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-document-retention.test.ts] [#23668] follows harness retention setting change on next use" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w29-23668-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "ret.db")
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29r68_", 1000) } {
+            let .Ok(h) = try DurableHarness.open("w29-r68", 1000, 10_000, r14_key(23668u64)) else { assert false; return }
+            h.session.set_retention(RetentionPolicy { ttl_ms: 600_000, max_cached_docs: 256u64 })
+            let .Ok(root) = try h.session.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: root.id }
+            let .Ok(_) = try h.session.put_document("ret.harness", false, "", scope, "{\"count\":1}", 1002) else { assert false; return }
+            assert h.session.cached_document_count() == 1u64
+
+            h.session.set_retention(RetentionPolicy { ttl_ms: 0, max_cached_docs: 256u64 })
+            let .Ok(got) = try h.session.get_document("ret.harness", scope, "", 1010) else { assert false; return }
+            assert got is .Some(v) && v.value_json == "{\"count\":1}"
+            assert h.session.cached_document_count() == 0u64
+            h.session.close("done")
+        }
+    }
+}
+
+// ===========================================================================
+// 4. `session-documents.test.ts` (9 cases)
+// ===========================================================================
+
+test "parity(durable): [session-documents.test.ts] [#23672] creates initial base on first access and persists across reopen" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w29-23672-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "doc.db")
+        let conv_id = marrow.cyto_core.ConversationId.new(0u64)
+        let doc_id = marrow.cyto_core.DocumentId.new(0u64)
+        let created_seq = marrow.cyto_core.CommitSeq.zero()
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29dc72_", 1000) } {
+            let .Ok(sess) = try DurableSession.open("w29-dc72a", 1000, 10_000) else { assert false; return }
+            let .Ok(wid) = try sess.attach_watch(.All) else { assert false; return }
+            let .Ok(c) = try sess.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            conv_id = c.id
+            let _ = sess.poll_watch_events(wid)
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: conv_id }
+            let .Ok(doc) = try sess.put_document("test.live", false, "", scope, "{\"message\":\"hello\"}", 1002) else { assert false; return }
+            doc_id = doc.id
+            created_seq = doc.created_at
+            assert doc.version == 1u32
+            assert doc.created_at == sess.coord.last_seq
+
+            let evs = sess.poll_watch_events(wid)
+            assert evs.len() == 1u64
+            match evs[0].clone() {
+                .DocumentChanged { doc_id: eid, kind, version, retired, value_json, seq, .. } => {
+                    assert eid == doc_id
+                    assert kind == "test.live"
+                    assert version == 1u32
+                    assert !retired
+                    assert value_json == "{\"message\":\"hello\"}"
+                    assert seq == created_seq
+                }
+                _ => { assert false; return }
+            }
+            sess.close("done")
+        }
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29dc72_", 20_000) } {
+            let .Ok(sess2) = try DurableSession.open("w29-dc72b", 20_000, 10_000) else { assert false; return }
+            let .Ok(found) = try sess2.get_document("test.live", .Conversation { conversation_id: conv_id }, "", 20_010) else { assert false; return }
+            let .Some(doc) = found else { assert false; return }
+            assert doc.id == doc_id
+            assert doc.created_at == created_seq
+            assert doc.value_json == "{\"message\":\"hello\"}"
+            sess2.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-documents.test.ts] [#23674] returns stable snapshots across subsequent updates" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w29-23674-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "doc.db")
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29dc74_", 1000) } {
+            let .Ok(sess) = try DurableSession.open("w29-dc74", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try sess.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c.id }
+            let .Ok(first) = try sess.put_document("test.live", false, "", scope, "{\"count\":0}", 1002) else { assert false; return }
+            let .Ok(read1) = try sess.get_document("test.live", scope, "", 1003) else { assert false; return }
+            assert read1 == .Some(first.clone())
+
+            let .Ok(second) = try sess.patch_document(first.id, "{\"count\":1}", "{\"count\":1}", 1004) else { assert false; return }
+            assert first.version == 1u32
+            assert first.value_json == "{\"count\":0}"
+            assert second.id == first.id
+            assert second.version == 2u32
+            assert second.value_json == "{\"count\":1}"
+            sess.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-documents.test.ts] [#23677] suppresses storage writes and publications for empty commit plans" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w29-23677-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "doc.db")
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29dc77_", 1000) } {
+            let .Ok(sess) = try DurableSession.open("w29-dc77", 1000, 10_000) else { assert false; return }
+            let .Ok(wid) = try sess.attach_watch(.All) else { assert false; return }
+            let .Ok(c) = try sess.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let _ = sess.poll_watch_events(wid)
+            let seq_before = sess.coord.last_seq
+            let batches_before = sess.coord.total_batches_committed
+
+            let empty = marrow.cyto_core.CommitPlan {
+                base_seq: seq_before
+                commit_class: .Durable
+                ops: []
+                touched_convs: [c.id]
+                touched_docs: []
+            }
+            let .Ok(res) = try sess.coord.commit_one(empty, 1010) else { assert false; return }
+            assert res is .None
+            assert sess.coord.last_seq == seq_before
+            assert sess.coord.total_batches_committed == batches_before
+            assert sess.poll_watch_events(wid).is_empty()
+            sess.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-documents.test.ts] [#23680] aborts invalid or cancelled writes leaving storage unchanged and session usable" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w29-23680-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "doc.db")
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29dc80_", 1000) } {
+            let .Ok(sess) = try DurableSession.open("w29-dc80", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try sess.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c.id }
+            let .Ok(before) = try sess.put_document("test.live", false, "", scope, "{\"msg\":\"ok\"}", 1002) else { assert false; return }
+            let seq_before = sess.coord.last_seq
+
+            // Abort a WriteTx before commit: zero writes reach SQLite.
+            let snap = session_snapshot()?
+            let rtx = marrow.cyto_core.ReadTx.begin(move snap)
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            wtx.put_document(marrow.cyto_core.DocumentRecord {
+                id: before.id, kind: "test.live", family: false, key: "", scope, version: 2u32, created_at: before.created_at, retired_at: .None, value_json: "{\"msg\":\"lost\"}"
+            }, false, "{\"msg\":\"lost\"}")
+            marrow.cyto_core.WriteTx.abort(move wtx)
+
+            // Invalid document kind fails pre-admission validation without touching SQLite.
+            let bad = try sess.put_document("", false, "", .Session, "{\"count\":5}", 1005)
+            assert bad is .Err(.InvalidState { .. })
+            assert sess.coord.last_seq == seq_before
+            let .Ok(still_before) = try sess.get_document("test.live", scope, "", 1006) else { assert false; return }
+            assert still_before is .Some(v) && v.value_json == "{\"msg\":\"ok\"}"
+            let .Ok(absent) = try sess.get_document("", .Session, "", 1007) else { assert false; return }
+            assert absent is .None
+
+            // Subsequent valid write succeeds normally.
+            let .Ok(kept) = try sess.patch_document(before.id, "{\"msg\":\"kept\"}", "{\"msg\":\"kept\"}", 1010) else { assert false; return }
+            assert kept.value_json == "{\"msg\":\"kept\"}"
+            sess.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-documents.test.ts] [#23690] publishes nothing and preserves prior value on storage failure" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w29-23690-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "doc.db")
+        let ctrl = marrow.cyto_store.FaultController.new(.None)
+        defer marrow.cyto_store.FaultController.close(move ctrl)
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29dc90_", 1000), marrow.cyto_store.FaultInjectLayer(ctrl.handle()) } {
+            let .Ok(sess) = try DurableSession.open("w29-dc90", 1000, 10_000) else { assert false; return }
+            let .Ok(wid) = try sess.attach_watch(.All) else { assert false; return }
+            let .Ok(c) = try sess.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c.id }
+            let .Ok(d1) = try sess.put_document("test.live", false, "", scope, "{\"msg\":\"before\"}", 1002) else { assert false; return }
+            let _ = sess.poll_watch_events(wid)
+
+            let target = marrow.cyto_store.FaultController.commits_seen(ctrl)
+            marrow.cyto_store.FaultController.set_rule(ctrl, .CrashBeforeCommit { target_commit: target })
+            let failed = try sess.patch_document(d1.id, "{\"msg\":\"uncertain\"}", "{\"msg\":\"uncertain\"}", 1010)
+            assert failed is .Err(.Store { .. })
+            assert marrow.cyto_store.FaultController.faults_triggered(ctrl) == 1u64
+            assert sess.poll_watch_events(wid).is_empty()
+
+            marrow.cyto_store.FaultController.set_rule(ctrl, .None)
+            let snap = session_snapshot()?
+            assert snap.documents.lookup(d1.id) is .Some(v) && v.value_json == "{\"msg\":\"before\"}"
+            sess.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-documents.test.ts] [#23695] reloads an evicted document from sqlite across updates" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w29-23695-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "doc.db")
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29dc95_", 1000) } {
+            let .Ok(sess) = try DurableSession.open("w29-dc95", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try sess.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c.id }
+            let .Ok(d1) = try sess.put_document("test.live", false, "", scope, "{\"items\":[\"a\",\"b\"]}", 1002) else { assert false; return }
+            sess.evict_document_cache(d1.id)
+            assert !sess.is_document_cached(d1.id)
+
+            let .Ok(reloaded1) = try sess.get_document("test.live", scope, "", 1005) else { assert false; return }
+            assert reloaded1 == .Some(d1.clone())
+            assert sess.cache_misses == 1u64
+
+            let .Ok(d2) = try sess.patch_document(d1.id, "{\"push\":\"c\"}", "{\"items\":[\"a\",\"b\",\"c\"]}", 1010) else { assert false; return }
+            sess.evict_document_cache(d1.id)
+            let .Ok(reloaded2) = try sess.get_document("test.live", scope, "", 1015) else { assert false; return }
+            assert reloaded2 == .Some(d2.clone())
+            assert sess.cache_misses == 2u64
+            sess.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-documents.test.ts] [#23696] delivers complete publications synchronously after adoption" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w29-23696-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "doc.db")
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29dc96_", 1000) } {
+            let .Ok(sess) = try DurableSession.open("w29-dc96", 1000, 10_000) else { assert false; return }
+            let .Ok(wid) = try sess.attach_watch(.All) else { assert false; return }
+            let .Ok(c) = try sess.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let _ = sess.poll_watch_events(wid)
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: c.id }
+            let .Ok(d1) = try sess.put_document("test.live", false, "", scope, "{\"m\":\"1\"}", 1002) else { assert false; return }
+            let .Ok(d2) = try sess.patch_document(d1.id, "{\"m\":\"2\"}", "{\"m\":\"2\"}", 1003) else { assert false; return }
+            let evs = sess.poll_watch_events(wid)
+            assert evs.len() == 2u64
+            match evs[1].clone() {
+                .DocumentChanged { doc_id, version, retired, value_json, seq, .. } => {
+                    assert doc_id == d2.id
+                    assert version == 2u32
+                    assert !retired
+                    assert value_json == "{\"m\":\"2\"}"
+                    assert seq == sess.coord.last_seq
+                }
+                _ => { assert false; return }
+            }
+            assert sess.detach_watch(wid)
+            let .Ok(_) = try sess.patch_document(d1.id, "{\"m\":\"3\"}", "{\"m\":\"3\"}", 1004) else { assert false; return }
+            assert sess.poll_watch_events(wid).is_empty()
+            sess.close("done")
+        }
+    }
+}
+
+test "parity(durable): [session-documents.test.ts] [#23697] publishes close synchronously and respects unsubscription" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w29-23697-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "doc.db")
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29dc97_", 1000) } {
+            let .Ok(sess) = try DurableSession.open("w29-dc97", 1000, 10_000) else { assert false; return }
+            let .Ok(w_active) = try sess.attach_watch(.All) else { assert false; return }
+            let .Ok(w_removed) = try sess.attach_watch(.All) else { assert false; return }
+            assert sess.detach_watch(w_removed)
+            assert !sess.detach_watch(w_removed)
+            sess.close("shutdown")
+
+            let active_evs = sess.poll_watch_events(w_active)
+            assert active_evs.len() == 1u64
+            assert active_evs[0] is .SessionClosed { reason: "shutdown" }
+            assert sess.poll_watch_events(w_removed).is_empty()
+        }
+    }
+}
+
+test "parity(durable): [session-documents.test.ts] [#23698] settles admitted commits before close and rejects later admission" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w29-23698-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "doc.db")
+        let conv_id = marrow.cyto_core.ConversationId.new(0u64)
+        let e1 = marrow.cyto_core.RecordId.new(9101u64)
+        let e2 = marrow.cyto_core.RecordId.new(9102u64)
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29dc98_", 1000) } {
+            let .Ok(sess) = try DurableSession.open("w29-dc98a", 1000, 10_000) else { assert false; return }
+            let .Ok(c) = try sess.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            conv_id = c.id
+            let line = GroupCommitLine.new()
+            let .Ok(_) = line.admit(.DurableCommit, r14_append_plan(sess.coord.last_seq, conv_id, e1, "note", "{\"n\":1}"), [], [], ["note"], 0u64, .None) else { assert false; return }
+            let .Ok(_) = line.admit(.DurableCommit, r14_append_plan(sess.coord.last_seq, conv_id, e2, "note", "{\"n\":2}"), [], [], ["note"], 0u64, .None) else { assert false; return }
+            let .Ok(_) = sess.close_group_commit_line(mut line, 1010) else { assert false; return }
+            assert line.closed
+            assert sess.closed
+
+            let late_admit = line.admit(.DurableCommit, r14_append_plan(sess.coord.last_seq, conv_id, marrow.cyto_core.RecordId.new(9103u64), "note", "{}"), [], [], ["note"], 0u64, .None)
+            assert late_admit is .Err(.SessionFailed { cause: "session closed" })
+            let late_put = try sess.put_document("test.late", false, "", .Session, "{}", 1020)
+            assert late_put is .Err(.InvalidState { .. })
+        }
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29dc98_", 20_000) } {
+            let .Ok(sess2) = try DurableSession.open("w29-dc98b", 20_000, 10_000) else { assert false; return }
+            let .Ok(ents) = try sess2.list_entries(conv_id) else { assert false; return }
+            assert ents.len() == 2u64
+            assert ents[0].id == e1
+            assert ents[1].id == e2
+            sess2.close("done")
+        }
+    }
+}
+
+// ===========================================================================
+// 5. `session-forks.test.ts` (1 case)
+// ===========================================================================
+
+test "parity(durable): [session-forks.test.ts] [#23700] uses final document state from fork entry commit while excluding later same-commit entries" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("w29-23700-") else { assert false; return }
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "frk.db")
+        let fork_id = marrow.cyto_core.ConversationId.new(0u64)
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29fk00_", 1000) } {
+            let .Ok(sess) = try DurableSession.open("w29-fk00a", 1000, 10_000) else { assert false; return }
+            let .Ok(parent) = try sess.create_conversation(.None, .None, "{}", 1001) else { assert false; return }
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: parent.id }
+            let included_id = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+            let excluded_id = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+            let doc_id = marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+            assert included_id.raw < excluded_id.raw
+
+            // One atomic commit writes included entry, final doc state, and later excluded entry.
+            let snap = session_snapshot()?
+            let next_seq = snap.seq.next()
+            let doc = marrow.cyto_core.DocumentRecord {
+                id: doc_id
+                kind: "fork.same-commit"
+                family: false
+                key: ""
+                scope
+                version: 1u32
+                created_at: next_seq
+                retired_at: .None
+                value_json: "{\"value\":\"final-state-of-commit\"}"
+            }
+            let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                wtx.append_entry(marrow.cyto_core.EntryDraft {
+                    id: included_id, conversation_id: parent.id, parent_id: .None, is_head: false, kind: "included", payload_json: "{}"
+                })
+                wtx.put_document(doc.clone(), false, doc.value_json)
+                wtx.append_entry(marrow.cyto_core.EntryDraft {
+                    id: excluded_id, conversation_id: parent.id, parent_id: .Some(included_id), is_head: true, kind: "excluded", payload_json: "{}"
+                })
+                marrow.cyto_core.WriteTx.finish(move wtx)
+            }
+            let _ = sess.coord.commit_one(plan, 1005)?
+
+            let .Ok(fres) = try sess.fork_conversation(ForkOptions {
+                source_conversation_id: parent.id
+                fork_at_entry_id: .Some(included_id)
+                fork_at_seq: .None
+                doc_mode: .AsOfForkPoint
+                meta_json: ""
+            }, 1010) else { assert false; return }
+            fork_id = fres.fork_conversation_id
+            assert fres.copied_entries == 1u64
+            assert fres.copied_documents == 1u64
+            sess.close("done")
+        }
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "w29fk00_", 20_000) } {
+            let .Ok(sess2) = try DurableSession.open("w29-fk00b", 20_000, 10_000) else { assert false; return }
+            let .Ok(ents) = try sess2.list_entries(fork_id) else { assert false; return }
+            assert ents.len() == 1u64
+            assert ents[0].kind == "included"
+            let .Ok(found) = try sess2.get_document("fork.same-commit", .Conversation { conversation_id: fork_id }, "", 20_010) else { assert false; return }
+            assert found is .Some(v) && v.value_json == "{\"value\":\"final-state-of-commit\"}"
+            sess2.close("done")
+        }
+    }
+}

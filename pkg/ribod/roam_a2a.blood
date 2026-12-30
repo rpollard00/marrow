@@ -1,0 +1,1826 @@
+/// Native Blood SQLite WAL implementation of `apps/roam/plugins/agent-to-agent/`:
+/// - `store.ts`: `pi_a2a_inboxes`, `pi_a2a_grants` (`by_pair`, `by_from`), `pi_a2a_sends` (`by_from`, `by_to`),
+///   plus `pi_a2a_tool_switches` and durable `pi_a2a_inputs` queue.
+/// - `rules.ts`: pure `a2a_decide`, `a2a_start_refusal`, `a2a_refusal_text`, `a2a_inbox_state`.
+/// - `facts.ts`: reads real `marrow.ribo_things` `roam_arch_*` SQLite tables (never toy maps).
+/// - `list.ts`: three-pass cursor-paginated `a2a_broker_list` (`network`, `admin`, `replies`).
+/// - `broker.ts`: idempotent `a2a:<S>:<task>` `a2a_broker_send`, `a2a_broker_answer`, `a2a_broker_stop`.
+/// - `contract.server.ts` & `inbox-object.ts`: `a2a_set_session_inbox`, `a2a_inbox_read`, `a2a_inbox_set`.
+/// - `network-object.ts` & `network-follower.ts`: `a2a_network_in_effect`, `A2aNetworkFollower`.
+namespace marrow.ribod
+
+pub const A2A_KIND_NAME: str = "pi.agent-to-agent.messages"
+pub const A2A_SESSION_KIND: str = "pi.sessions.session"
+pub const A2A_LIST_PAGE: u64 = 50u64
+
+@derive(Eq, Show)
+pub enum A2aError {
+    Forbidden { message: str }
+    Invalid { message: str }
+    OutcomeUnknown { message: str }
+    Refused { message: str }
+    Db { message: str }
+}
+
+@derive(Eq, Show)
+pub enum A2aInbox {
+    Open
+    Replies
+}
+
+pub fn A2aInbox.as_str(i: A2aInbox) -> str {
+    match i {
+        .Open => "open"
+        .Replies => "replies"
+    }
+}
+
+pub fn A2aInbox.from_str(s: str) -> Result<A2aInbox, A2aError> {
+    if s == "open" { return .Ok(.Open) }
+    if s == "replies" { return .Ok(.Replies) }
+    .Err(.Invalid { message: "agent-to-agent: invalid inbox value '$s'" })
+}
+
+@derive(Eq, Show)
+pub struct A2aInboxRow {
+    pub inbox: A2aInbox
+    pub while_private: bool
+}
+
+@derive(Eq, Show)
+pub struct A2aInboxState {
+    pub inbox: A2aInbox
+    pub set: bool
+    pub is_private: bool
+}
+
+@derive(Eq, Show)
+pub struct A2aInboxView {
+    pub state: A2aInboxState
+    pub can_edit: bool
+}
+
+@derive(Eq, Show)
+pub struct A2aGrantRow {
+    pub request: str
+    pub from_session: str
+    pub to_session: str
+    pub at_ms: i64
+}
+
+@derive(Eq, Show)
+pub enum A2aRepliedResult {
+    Spent { grant: A2aGrantRow }
+    Known { as_kind: str }
+    None
+}
+
+@derive(Eq, Show)
+pub enum A2aVerb {
+    Send
+    Answer
+    Stop
+}
+
+pub fn A2aVerb.as_str(v: A2aVerb) -> str {
+    match v {
+        .Send => "send"
+        .Answer => "answer"
+        .Stop => "stop"
+    }
+}
+
+@derive(Eq, Show)
+pub enum A2aTarget {
+    Gone
+    Live {
+        name: str
+        network: Option<str>
+        inbox: A2aInbox
+        admin: bool
+    }
+}
+
+@derive(Eq, Show)
+pub enum A2aRefusal {
+    NotInEffect
+    SwitchedOff
+    SelfSession
+    Gone
+    NoThing
+    OtherNetwork
+    RepliesOnly
+}
+
+@derive(Eq, Show)
+pub enum A2aDecision {
+    Start
+    Reply
+    Refused { why: A2aRefusal }
+}
+
+@derive(Eq, Show)
+pub struct A2aInEffect {
+    pub thing_id: str
+    pub place_id: str
+}
+
+@derive(Eq, Show)
+pub struct A2aLiveSession {
+    pub name: str
+    pub is_private: bool
+}
+
+@derive(Eq, Show)
+pub struct A2aListedSession {
+    pub may: str
+    pub by: str
+    pub session: str
+    pub name: str
+}
+
+@derive(Eq, Show)
+pub struct A2aListPage {
+    pub sessions: Vec<A2aListedSession>
+    pub next: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct A2aInputRecord {
+    pub request_id: str
+    pub to_session: str
+    pub from_session: str
+    pub author_name: str
+    pub text: str
+    pub when_busy: str
+    pub created_at_ms: i64
+}
+
+@derive(Eq, Show)
+pub struct A2aAnswerEntry {
+    pub text: str
+    pub author_session: str
+    pub author_name: str
+}
+
+@derive(Eq, Show)
+pub struct A2aAnswers {
+    pub state: str
+    pub answers: Vec<A2aAnswerEntry>
+}
+
+@derive(Eq, Show)
+pub enum A2aSendOutcome {
+    Placed
+    Refused { message: str }
+    Lost { message: str }
+    Unreachable { message: str }
+}
+
+@derive(Eq, Show)
+pub enum A2aNetworkShown {
+    None
+    Network {
+        thing_id: str
+        place_id: str
+        place_kind: str
+        place_name: str
+    }
+}
+
+@derive(Eq, Show)
+pub enum A2aFollowerEvent {
+    Value { shown: A2aNetworkShown }
+    Failed { message: str }
+}
+
+/// Real session-control service used by the A2A broker to place inputs, read answers, and stop runs.
+pub service A2aControl {
+    fn send(
+        to_session: str,
+        text: str,
+        author_session: str,
+        author_name: str,
+        request_id: str,
+        when_busy: str,
+    ) -> A2aSendOutcome
+    fn answer(to_session: str, entries: i64) -> A2aAnswers
+    fn stop(to_session: str) -> bool
+}
+
+/// Optional read-stage observer service invoked after a hold resolves (matches `facts.ts`'s `whileLive`).
+pub service A2aHoldObserver {
+    fn after_hold(contract_name: str, target_id: str) -> Option<str>
+}
+
+/// No-op observer layer used in ordinary daemon dispatch.
+pub layer A2aNoopHoldObserver: A2aHoldObserver {
+    fn after_hold(_contract_name: str, _target_id: str) -> Option<str> {
+        .None
+    }
+}
+
+/// Default SQLite-backed `A2aControl` layer wired into `roamd` (`plugins_builtin.blood`).
+pub layer A2aSqliteControlLayer(db: marrow.cyto_sqlite.Db, now_ms: i64): A2aControl
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    fn send(
+        to_session: str,
+        text: str,
+        author_session: str,
+        author_name: str,
+        request_id: str,
+        when_busy: str,
+    ) -> A2aSendOutcome {
+        let rec = A2aInputRecord {
+            request_id: request_id.clone(),
+            to_session: to_session.clone(),
+            from_session: author_session.clone(),
+            author_name: author_name.clone(),
+            text: text.clone(),
+            when_busy: when_busy.clone(),
+            created_at_ms: now_ms,
+        }
+        match try a2a_record_input(db, rec) {
+            .Ok(_) => .Placed
+            .Err(e) => .Unreachable { message: "$e" }
+        }
+    }
+    fn answer(to_session: str, _entries: i64) -> A2aAnswers {
+        let items = (try a2a_inputs_of(db, to_session)).ok() ?? []
+        let answers: Vec<A2aAnswerEntry> = []
+        for i in 0..items.len() {
+            answers.push(A2aAnswerEntry {
+                text: items[i].text.clone(),
+                author_session: items[i].from_session.clone(),
+                author_name: items[i].author_name.clone(),
+            })
+        }
+        A2aAnswers { state: "idle", answers }
+    }
+    fn stop(_to_session: str) -> bool {
+        false
+    }
+}
+
+priv fn a2a_sql_err(e: marrow.cyto_sqlite.SqlError) -> A2aError {
+    match e {
+        .Busy => .Db { message: "sqlite busy" }
+        .DiskFull => .Db { message: "sqlite disk full" }
+        .Constraint { msg } => .Db { message: msg.clone() }
+        .LeaseLost { expected } => .Db { message: "lease lost ($expected)" }
+        .LockedByOtherWriter { owner_id, .. } => .Db { message: "locked by $owner_id" }
+        .Sqlite { msg, .. } => .Db { message: msg.clone() }
+    }
+}
+
+priv fn a2a_esc(s: str) -> str {
+    s.replace("'", "''")
+}
+
+priv fn a2a_json_esc(s: str) -> str {
+    s.replace("\\", "\\\\")
+        .replace("\"", "\\\"")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+}
+
+priv fn a2a_json_obj_get(obj: std.json.Value, name: str) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == name {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Initializes `pi_a2a_*` tables and indexes in SQLite WAL (plus `roam_arch_*` if missing).
+pub fn a2a_store_init(db: marrow.cyto_sqlite.Db) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { A2aError }
+{
+    match try marrow.ribo_things.init_archive_store(db) {
+        .Ok(_) => ()
+        .Err(e) => fail .Db { message: "$e" }
+    }
+    let ddl = "
+        CREATE TABLE IF NOT EXISTS pi_a2a_inboxes (
+            session TEXT PRIMARY KEY,
+            inbox TEXT NOT NULL,
+            while_private INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS pi_a2a_grants (
+            request TEXT PRIMARY KEY,
+            from_session TEXT NOT NULL,
+            to_session TEXT NOT NULL,
+            at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS pi_a2a_grants_by_pair ON pi_a2a_grants (to_session, from_session, at_ms);
+        CREATE INDEX IF NOT EXISTS pi_a2a_grants_by_from ON pi_a2a_grants (from_session);
+        CREATE TABLE IF NOT EXISTS pi_a2a_sends (
+            request TEXT PRIMARY KEY,
+            from_session TEXT NOT NULL,
+            to_session TEXT NOT NULL,
+            as_kind TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS pi_a2a_sends_by_from ON pi_a2a_sends (from_session);
+        CREATE INDEX IF NOT EXISTS pi_a2a_sends_by_to ON pi_a2a_sends (to_session);
+        CREATE TABLE IF NOT EXISTS pi_a2a_tool_switches (
+            thing_id TEXT NOT NULL,
+            tool_name TEXT NOT NULL,
+            is_off INTEGER NOT NULL,
+            PRIMARY KEY (thing_id, tool_name)
+        );
+        CREATE TABLE IF NOT EXISTS pi_a2a_inputs (
+            request_id TEXT PRIMARY KEY,
+            to_session TEXT NOT NULL,
+            from_session TEXT NOT NULL,
+            author_name TEXT NOT NULL,
+            message_text TEXT NOT NULL,
+            when_busy TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS pi_a2a_inputs_by_to ON pi_a2a_inputs (to_session, created_at_ms);
+    "
+    match try db.exec(ddl) {
+        .Ok(_) => ()
+        .Err(e) => fail a2a_sql_err(e)
+    }
+}
+
+/// Runs `EXPLAIN QUERY PLAN` for `sql` and returns detail lines.
+pub fn a2a_store_explain_plan(db: marrow.cyto_sqlite.Db, sql: str) -> Vec<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { A2aError }
+{
+    let st = match try db.prepare("EXPLAIN QUERY PLAN $sql") {
+        .Ok(s) => s
+        .Err(e) => fail a2a_sql_err(e)
+    }
+    defer st.finalize()
+    let out: Vec<str> = []
+    loop {
+        match try st.step() {
+            .Ok(.Row) => {
+                let detail = match try st.col_text(3) {
+                    .Ok(t) => t
+                    .Err(e) => fail a2a_sql_err(e)
+                }
+                out.push(detail)
+            }
+            .Ok(.Done) => break
+            .Err(e) => fail a2a_sql_err(e)
+        }
+    }
+    out
+}
+
+pub fn a2a_store_inbox_of(db: marrow.cyto_sqlite.Db, session: str) -> Option<A2aInboxRow>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { A2aError }
+{
+    let s = a2a_esc(session)
+    let st = match try db.prepare("SELECT inbox, while_private FROM pi_a2a_inboxes WHERE session = '$s';") {
+        .Ok(s2) => s2
+        .Err(e) => fail a2a_sql_err(e)
+    }
+    defer st.finalize()
+    match try st.step() {
+        .Ok(.Row) => {
+            let ib = match try st.col_text(0) { .Ok(t) => t, .Err(e) => fail a2a_sql_err(e) }
+            let wp = st.col_i64(1) != 0
+            .Some(A2aInboxRow { inbox: A2aInbox.from_str(ib)?, while_private: wp })
+        }
+        .Ok(.Done) => .None
+        .Err(e) => fail a2a_sql_err(e)
+    }
+}
+
+pub fn a2a_store_set_inbox(
+    db: marrow.cyto_sqlite.Db,
+    session: str,
+    inbox: A2aInbox,
+    while_private: bool,
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { A2aError }
+{
+    let s = a2a_esc(session)
+    let ib = A2aInbox.as_str(inbox)
+    let wp: i64 = if while_private { 1i64 } else { 0i64 }
+    let sql = "INSERT INTO pi_a2a_inboxes(session, inbox, while_private) VALUES ('$s', '$ib', $wp) ON CONFLICT(session) DO UPDATE SET inbox = '$ib', while_private = $wp;"
+    match try db.exec(sql) {
+        .Ok(_) => ()
+        .Err(e) => fail a2a_sql_err(e)
+    }
+}
+
+pub fn a2a_store_sent(db: marrow.cyto_sqlite.Db, request: str) -> Option<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { A2aError }
+{
+    let r = a2a_esc(request)
+    let st = match try db.prepare("SELECT as_kind FROM pi_a2a_sends WHERE request = '$r';") {
+        .Ok(s) => s
+        .Err(e) => fail a2a_sql_err(e)
+    }
+    defer st.finalize()
+    match try st.step() {
+        .Ok(.Row) => {
+            let as_k = match try st.col_text(0) { .Ok(t) => t, .Err(e) => fail a2a_sql_err(e) }
+            .Some(as_k)
+        }
+        .Ok(.Done) => .None
+        .Err(e) => fail a2a_sql_err(e)
+    }
+}
+
+pub fn a2a_store_started(
+    db: marrow.cyto_sqlite.Db,
+    request: str,
+    from_session: str,
+    to_session: str,
+    now_ms: i64,
+) -> str
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { A2aError }
+{
+    if a2a_store_sent(db, request)? is .Some(existing) {
+        return existing
+    }
+    let r = a2a_esc(request)
+    let f = a2a_esc(from_session)
+    let t = a2a_esc(to_session)
+    let sql = "BEGIN IMMEDIATE; INSERT OR IGNORE INTO pi_a2a_sends(request, from_session, to_session, as_kind) VALUES ('$r', '$f', '$t', 'message'); INSERT OR IGNORE INTO pi_a2a_grants(request, from_session, to_session, at_ms) VALUES ('$r', '$f', '$t', $now_ms); COMMIT;"
+    match try db.exec(sql) {
+        .Ok(_) => ()
+        .Err(e) => fail a2a_sql_err(e)
+    }
+    a2a_store_sent(db, request)? ?? "message"
+}
+
+pub fn a2a_store_replied(
+    db: marrow.cyto_sqlite.Db,
+    request: str,
+    from_session: str,
+    to_session: str,
+) -> A2aRepliedResult
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { A2aError }
+{
+    let r = a2a_esc(request)
+    let f = a2a_esc(from_session)
+    let t = a2a_esc(to_session)
+    match try db.exec("BEGIN IMMEDIATE;") {
+        .Ok(_) => ()
+        .Err(e) => fail a2a_sql_err(e)
+    }
+    let existing = a2a_store_sent(db, request)?
+    if existing is .Some(ak) {
+        let _ = (try db.exec("COMMIT;")).ok()
+        return .Known { as_kind: ak }
+    }
+    // `from_session` replies to `to_session`: consumes grant created when `to_session` sent `from_session`.
+    let oldest_sql = "SELECT request, from_session, to_session, at_ms FROM pi_a2a_grants WHERE to_session = '$f' AND from_session = '$t' ORDER BY at_ms ASC LIMIT 1;"
+    let oldest_opt: Option<A2aGrantRow> = match try db.prepare(oldest_sql) {
+        .Ok(st) => {
+            defer st.finalize()
+            match try st.step() {
+                .Ok(.Row) => {
+                    let gr = match try st.col_text(0) { .Ok(v) => v, .Err(e) => { let _ = (try db.exec("ROLLBACK;")).ok(); fail a2a_sql_err(e) } }
+                    let gf = match try st.col_text(1) { .Ok(v) => v, .Err(e) => { let _ = (try db.exec("ROLLBACK;")).ok(); fail a2a_sql_err(e) } }
+                    let gt = match try st.col_text(2) { .Ok(v) => v, .Err(e) => { let _ = (try db.exec("ROLLBACK;")).ok(); fail a2a_sql_err(e) } }
+                    let ga = st.col_i64(3)
+                    .Some(A2aGrantRow { request: gr, from_session: gf, to_session: gt, at_ms: ga })
+                }
+                .Ok(.Done) => .None
+                .Err(e) => { let _ = (try db.exec("ROLLBACK;")).ok(); fail a2a_sql_err(e) }
+            }
+        }
+        .Err(e) => { let _ = (try db.exec("ROLLBACK;")).ok(); fail a2a_sql_err(e) }
+    }
+    let .Some(grant) = oldest_opt else {
+        let _ = (try db.exec("COMMIT;")).ok()
+        return .None
+    }
+    let gr_esc = a2a_esc(grant.request)
+    let upd = "DELETE FROM pi_a2a_grants WHERE request = '$gr_esc'; INSERT INTO pi_a2a_sends(request, from_session, to_session, as_kind) VALUES ('$r', '$f', '$t', 'pending'); COMMIT;"
+    match try db.exec(upd) {
+        .Ok(_) => ()
+        .Err(e) => {
+            let _ = (try db.exec("ROLLBACK;")).ok()
+            fail a2a_sql_err(e)
+        }
+    }
+    .Spent { grant }
+}
+
+pub fn a2a_store_placed(db: marrow.cyto_sqlite.Db, request: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { A2aError }
+{
+    let r = a2a_esc(request)
+    match try db.exec("UPDATE pi_a2a_sends SET as_kind = 'reply' WHERE request = '$r';") {
+        .Ok(_) => ()
+        .Err(e) => fail a2a_sql_err(e)
+    }
+}
+
+pub fn a2a_store_unreplied(
+    db: marrow.cyto_sqlite.Db,
+    request: str,
+    grant: A2aGrantRow,
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { A2aError }
+{
+    let r = a2a_esc(request)
+    let gr = a2a_esc(grant.request)
+    let gf = a2a_esc(grant.from_session)
+    let gt = a2a_esc(grant.to_session)
+    let ga = grant.at_ms
+    let sql = "BEGIN IMMEDIATE; DELETE FROM pi_a2a_sends WHERE request = '$r'; INSERT OR REPLACE INTO pi_a2a_grants(request, from_session, to_session, at_ms) VALUES ('$gr', '$gf', '$gt', $ga); COMMIT;"
+    match try db.exec(sql) {
+        .Ok(_) => ()
+        .Err(e) => fail a2a_sql_err(e)
+    }
+}
+
+pub fn a2a_store_owes(db: marrow.cyto_sqlite.Db, from_session: str, to_session: str) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { A2aError }
+{
+    let f = a2a_esc(from_session)
+    let t = a2a_esc(to_session)
+    let sql = "SELECT request FROM pi_a2a_grants WHERE to_session = '$t' AND from_session = '$f' ORDER BY at_ms ASC LIMIT 1;"
+    let st = match try db.prepare(sql) {
+        .Ok(s) => s
+        .Err(e) => fail a2a_sql_err(e)
+    }
+    defer st.finalize()
+    match try st.step() {
+        .Ok(.Row) => true
+        .Ok(.Done) => false
+        .Err(e) => fail a2a_sql_err(e)
+    }
+}
+
+pub fn a2a_store_owed_to(
+    db: marrow.cyto_sqlite.Db,
+    to_session: str,
+    after: Option<str>,
+    limit: u64,
+) -> Vec<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { A2aError }
+{
+    let t = a2a_esc(to_session)
+    let found: Vec<str> = []
+    let last = after.clone()
+    while found.len() < limit {
+        let sql = match last.clone() {
+            .None => "SELECT from_session FROM pi_a2a_grants WHERE to_session = '$t' ORDER BY from_session ASC, at_ms ASC LIMIT 1;"
+            .Some(l) => {
+                let le = a2a_esc(l)
+                "SELECT from_session FROM pi_a2a_grants WHERE to_session = '$t' AND from_session > '$le' ORDER BY from_session ASC, at_ms ASC LIMIT 1;"
+            }
+        }
+        let next_opt: Option<str> = match try db.prepare(sql) {
+            .Ok(st) => {
+                defer st.finalize()
+                match try st.step() {
+                    .Ok(.Row) => .Some(match try st.col_text(0) { .Ok(v) => v, .Err(e) => fail a2a_sql_err(e) })
+                    .Ok(.Done) => .None
+                    .Err(e) => fail a2a_sql_err(e)
+                }
+            }
+            .Err(e) => fail a2a_sql_err(e)
+        }
+        let .Some(sender) = next_opt else { break }
+        found.push(sender.clone())
+        last = .Some(sender)
+    }
+    found
+}
+
+pub fn a2a_store_forget(db: marrow.cyto_sqlite.Db, session: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { A2aError }
+{
+    let s = a2a_esc(session)
+    let sql = "BEGIN IMMEDIATE; DELETE FROM pi_a2a_inboxes WHERE session = '$s'; DELETE FROM pi_a2a_grants WHERE to_session = '$s'; DELETE FROM pi_a2a_grants WHERE from_session = '$s'; DELETE FROM pi_a2a_sends WHERE from_session = '$s'; DELETE FROM pi_a2a_sends WHERE to_session = '$s'; COMMIT;"
+    match try db.exec(sql) {
+        .Ok(_) => ()
+        .Err(e) => fail a2a_sql_err(e)
+    }
+}
+
+pub fn a2a_set_tool_switch(
+    db: marrow.cyto_sqlite.Db,
+    thing_id: str,
+    tool_name: str,
+    on: bool,
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { A2aError }
+{
+    let th = a2a_esc(thing_id)
+    let tn = a2a_esc(tool_name)
+    let off: i64 = if on { 0i64 } else { 1i64 }
+    let sql = "INSERT INTO pi_a2a_tool_switches(thing_id, tool_name, is_off) VALUES ('$th', '$tn', $off) ON CONFLICT(thing_id, tool_name) DO UPDATE SET is_off = $off;"
+    match try db.exec(sql) {
+        .Ok(_) => ()
+        .Err(e) => fail a2a_sql_err(e)
+    }
+}
+
+pub fn a2a_disabled_tools(db: marrow.cyto_sqlite.Db, thing_id: str) -> Vec<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { A2aError }
+{
+    let th = a2a_esc(thing_id)
+    let st = match try db.prepare("SELECT tool_name FROM pi_a2a_tool_switches WHERE thing_id = '$th' AND is_off = 1 ORDER BY tool_name ASC;") {
+        .Ok(s) => s
+        .Err(e) => fail a2a_sql_err(e)
+    }
+    defer st.finalize()
+    let out: Vec<str> = []
+    loop {
+        match try st.step() {
+            .Ok(.Row) => {
+                out.push(match try st.col_text(0) { .Ok(v) => move v, .Err(e) => fail a2a_sql_err(e) })
+            }
+            .Ok(.Done) => break
+            .Err(e) => fail a2a_sql_err(e)
+        }
+    }
+    out
+}
+
+pub fn a2a_has_tool_off(db: marrow.cyto_sqlite.Db, thing_id: str, tool_name: str) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { A2aError }
+{
+    let th = a2a_esc(thing_id)
+    let tn = a2a_esc(tool_name)
+    let st = match try db.prepare("SELECT is_off FROM pi_a2a_tool_switches WHERE thing_id = '$th' AND tool_name = '$tn';") {
+        .Ok(s) => s
+        .Err(e) => fail a2a_sql_err(e)
+    }
+    defer st.finalize()
+    match try st.step() {
+        .Ok(.Row) => st.col_i64(0) != 0
+        .Ok(.Done) => false
+        .Err(e) => fail a2a_sql_err(e)
+    }
+}
+
+pub fn a2a_all_acting_off(db: marrow.cyto_sqlite.Db, thing_id: str) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { A2aError }
+{
+    a2a_has_tool_off(db, thing_id, "send")?
+        && a2a_has_tool_off(db, thing_id, "answer")?
+        && a2a_has_tool_off(db, thing_id, "stop")?
+}
+
+pub fn a2a_record_input(
+    db: marrow.cyto_sqlite.Db,
+    rec: A2aInputRecord,
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { A2aError }
+{
+    let rq = a2a_esc(rec.request_id)
+    let to_s = a2a_esc(rec.to_session)
+    let fr = a2a_esc(rec.from_session)
+    let an = a2a_esc(rec.author_name)
+    let tx = a2a_esc(rec.text)
+    let wb = a2a_esc(rec.when_busy)
+    let ts = rec.created_at_ms
+    let sql = "INSERT OR IGNORE INTO pi_a2a_inputs(request_id, to_session, from_session, author_name, message_text, when_busy, created_at_ms) VALUES ('$rq', '$to_s', '$fr', '$an', '$tx', '$wb', $ts);"
+    match try db.exec(sql) {
+        .Ok(_) => ()
+        .Err(e) => fail a2a_sql_err(e)
+    }
+}
+
+pub fn a2a_inputs_of(db: marrow.cyto_sqlite.Db, to_session: str) -> Vec<A2aInputRecord>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { A2aError }
+{
+    let to_s = a2a_esc(to_session)
+    let st = match try db.prepare("SELECT request_id, to_session, from_session, author_name, message_text, when_busy, created_at_ms FROM pi_a2a_inputs WHERE to_session = '$to_s' ORDER BY created_at_ms ASC;") {
+        .Ok(s) => s
+        .Err(e) => fail a2a_sql_err(e)
+    }
+    defer st.finalize()
+    let out: Vec<A2aInputRecord> = []
+    loop {
+        match try st.step() {
+            .Ok(.Row) => {
+                out.push(A2aInputRecord {
+                    request_id: match try st.col_text(0) { .Ok(v) => v, .Err(e) => fail a2a_sql_err(e) },
+                    to_session: match try st.col_text(1) { .Ok(v) => v, .Err(e) => fail a2a_sql_err(e) },
+                    from_session: match try st.col_text(2) { .Ok(v) => v, .Err(e) => fail a2a_sql_err(e) },
+                    author_name: match try st.col_text(3) { .Ok(v) => v, .Err(e) => fail a2a_sql_err(e) },
+                    text: match try st.col_text(4) { .Ok(v) => v, .Err(e) => fail a2a_sql_err(e) },
+                    when_busy: match try st.col_text(5) { .Ok(v) => v, .Err(e) => fail a2a_sql_err(e) },
+                    created_at_ms: st.col_i64(6),
+                })
+            }
+            .Ok(.Done) => break
+            .Err(e) => fail a2a_sql_err(e)
+        }
+    }
+    out
+}
+
+// ===========================================================================
+// Pure rules (`rules.ts`)
+// ===========================================================================
+
+pub fn a2a_inbox_state(row: Option<A2aInboxRow>, is_private: bool) -> A2aInboxState {
+    match row {
+        .Some(r) if r.while_private == is_private => A2aInboxState {
+            inbox: r.inbox,
+            set: true,
+            is_private,
+        }
+        _ => A2aInboxState {
+            inbox: if is_private { .Replies } else { .Open },
+            set: false,
+            is_private,
+        }
+    }
+}
+
+pub fn a2a_start_refusal(
+    network: str,
+    target_network: Option<str>,
+    target_inbox: A2aInbox,
+    target_admin: bool,
+) -> Option<A2aRefusal> {
+    let .Some(tn) = target_network else { return .Some(.NoThing) }
+    if target_admin { return .None }
+    if tn != network { return .Some(.OtherNetwork) }
+    if target_inbox == .Open { .None } else { .Some(.RepliesOnly) }
+}
+
+pub fn a2a_decide(
+    verb: A2aVerb,
+    network: str,
+    is_self: bool,
+    target: A2aTarget,
+    grant: bool,
+) -> A2aDecision {
+    if is_self { return .Refused { why: .SelfSession } }
+    match target {
+        .Gone => .Refused { why: .Gone }
+        .Live { network: tn, inbox, admin, .. } => {
+            match a2a_start_refusal(network, tn, inbox, admin) {
+                .None => .Start
+                .Some(why) => {
+                    if verb == .Send && grant { .Reply } else { .Refused { why } }
+                }
+            }
+        }
+    }
+}
+
+pub fn a2a_refusal_text(why: A2aRefusal, session: str) -> str {
+    match why {
+        .NotInEffect => "agent-to-agent: the Agent to agent tools thing these tools came from is no longer in effect for your session"
+        .SwitchedOff => "agent-to-agent: this tool is switched off here"
+        .SelfSession => "agent-to-agent: that is your own session"
+        .Gone => "agent-to-agent: no live session $session (archived, removed or never made)"
+        .NoThing => "agent-to-agent: session $session has no Agent to agent tools in effect, so it takes no messages"
+        .OtherNetwork => "agent-to-agent: session $session is in another Agent to agent network than yours"
+        .RepliesOnly => "agent-to-agent: session $session takes only replies: it may be written to once it wrote to you"
+    }
+}
+
+// ===========================================================================
+// Real SQLite-backed World facts (`facts.ts`) over `roam_arch_*`
+// ===========================================================================
+
+priv fn a2a_ws_info(
+    db: marrow.cyto_sqlite.Db,
+    ws_id: str,
+) -> Option<(str, str, str, bool, i64, str)>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { A2aError }
+{
+    let w = a2a_esc(ws_id)
+    let st = match try db.prepare("SELECT kind_name, name, parent_id, is_private, archived_at, cut_by FROM roam_arch_workspaces WHERE workspace_id = '$w';") {
+        .Ok(s) => s
+        .Err(e) => fail a2a_sql_err(e)
+    }
+    defer st.finalize()
+    match try st.step() {
+        .Ok(.Row) => {
+            let kind_name = match try st.col_text(0) { .Ok(v) => v, .Err(e) => fail a2a_sql_err(e) }
+            let name = match try st.col_text(1) { .Ok(v) => v, .Err(e) => fail a2a_sql_err(e) }
+            let parent_id = match try st.col_text(2) { .Ok(v) => v, .Err(e) => fail a2a_sql_err(e) }
+            let is_priv = st.col_i64(3) != 0
+            let arch = st.col_i64(4)
+            let cut_by = match try st.col_text(5) { .Ok(v) => v, .Err(e) => fail a2a_sql_err(e) }
+            .Some((kind_name, name, parent_id, is_priv, arch, cut_by))
+        }
+        .Ok(.Done) => .None
+        .Err(e) => fail a2a_sql_err(e)
+    }
+}
+
+/// Ancestor chain from `workspace_id` up to root (nearest first). Stops on archived or removed node.
+priv fn a2a_ancestors(db: marrow.cyto_sqlite.Db, workspace_id: str) -> Vec<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { A2aError }
+{
+    let chain: Vec<str> = []
+    let cur = workspace_id.clone()
+    let depth: u64 = 0u64
+    while !cur.is_empty() && depth < 64u64 {
+        match a2a_ws_info(db, cur)? {
+            .Some((_, _, parent_id, _, arch, cut_by)) => {
+                if arch != 0 || !cut_by.is_empty() { break }
+                chain.push(cur.clone())
+                cur = parent_id
+            }
+            .None => break
+        }
+        depth += 1u64
+    }
+    chain
+}
+
+priv fn a2a_thing_hidden_at(db: marrow.cyto_sqlite.Db, ws_id: str, thing_id: str) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { A2aError }
+{
+    let w = a2a_esc(ws_id)
+    let t = a2a_esc(thing_id)
+    let sql = "SELECT shown FROM roam_arch_switches WHERE workspace_id = '$w' AND (item_key = 'thing:$t' OR item_key = '$t') AND archived_at = 0 LIMIT 1;"
+    let st = match try db.prepare(sql) {
+        .Ok(s) => s
+        .Err(e) => fail a2a_sql_err(e)
+    }
+    defer st.finalize()
+    match try st.step() {
+        .Ok(.Row) => st.col_i64(0) == 0
+        .Ok(.Done) => false
+        .Err(e) => fail a2a_sql_err(e)
+    }
+}
+
+priv fn a2a_thing_shown_override(db: marrow.cyto_sqlite.Db, ws_id: str, thing_id: str) -> Option<bool>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { A2aError }
+{
+    let w = a2a_esc(ws_id)
+    let t = a2a_esc(thing_id)
+    let sql = "SELECT shown FROM roam_arch_switches WHERE workspace_id = '$w' AND (item_key = 'thing:$t' OR item_key = '$t') AND archived_at = 0 LIMIT 1;"
+    let st = match try db.prepare(sql) {
+        .Ok(s) => s
+        .Err(e) => fail a2a_sql_err(e)
+    }
+    defer st.finalize()
+    match try st.step() {
+        .Ok(.Row) => .Some(st.col_i64(0) != 0)
+        .Ok(.Done) => .None
+        .Err(e) => fail a2a_sql_err(e)
+    }
+}
+
+/// Checks whether a live `pi.agent-to-agent.messages` thing is in effect at `workspace_id`,
+/// skipping any thing hidden by `roam_arch_switches` along the path from the thing's home down to `workspace_id`.
+pub fn a2a_in_effect_at(db: marrow.cyto_sqlite.Db, workspace_id: str) -> Option<A2aInEffect>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { A2aError }
+{
+    let chain = a2a_ancestors(db, workspace_id)?
+    if chain.is_empty() { return .None }
+    let i: u64 = 0u64
+    while i < chain.len() {
+        let place = chain[i]
+        let pe = a2a_esc(place)
+        let sql = "SELECT t.thing_id FROM roam_arch_places p INNER JOIN roam_arch_things t ON t.thing_id = p.thing_id WHERE p.workspace_id = '$pe' AND t.kind_name = '$A2A_KIND_NAME' AND p.archived_at = 0 AND t.archived_at = 0 ORDER BY t.thing_id DESC;"
+        let candidates: Vec<str> = match try db.prepare(sql) {
+            .Ok(st) => {
+                defer st.finalize()
+                let rows: Vec<str> = []
+                loop {
+                    match try st.step() {
+                        .Ok(.Row) => rows.push(match try st.col_text(0) { .Ok(v) => move v, .Err(e) => fail a2a_sql_err(e) }),
+                        .Ok(.Done) => break,
+                        .Err(e) => fail a2a_sql_err(e),
+                    }
+                }
+                rows
+            }
+            .Err(e) => fail a2a_sql_err(e)
+        }
+        for ci in 0..candidates.len() {
+            let tid = candidates[ci]
+            // Check switches along `place` -> ... -> `workspace_id` (nearest wins).
+            let hidden = false
+            let j = i
+            loop {
+                match a2a_thing_shown_override(db, chain[j], tid)? {
+                    .Some(true) => { hidden = false }
+                    .Some(false) => { hidden = true }
+                    .None => {}
+                }
+                if j == 0u64 { break }
+                j -= 1u64
+            }
+            if !hidden {
+                return .Some(A2aInEffect { thing_id: tid.clone(), place_id: place.clone() })
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Checks whether a live `workspace_id` is a session (`kind_name == pi.sessions.session`).
+pub fn a2a_session_now(db: marrow.cyto_sqlite.Db, workspace_id: str) -> Option<A2aLiveSession>
+    needs { marrow.cyto_sqlite.SqlSys, A2aHoldObserver }
+    fails { A2aError }
+{
+    let info = a2a_ws_info(db, workspace_id)?
+    let .Some((kind_name, name, _, is_priv, arch, cut_by)) = info else { return .None }
+    if arch != 0 || !cut_by.is_empty() { return .None }
+    if A2aHoldObserver.after_hold("pi.things.workspace", workspace_id) is .Some(_) {
+        return .None
+    }
+    // Re-check liveness after the hold observer ran (matches `whileLive` in `facts.ts`).
+    let after = a2a_ws_info(db, workspace_id)?
+    let .Some((_, _, _, _, arch2, cut2)) = after else { return .None }
+    if arch2 != 0 || !cut2.is_empty() { return .None }
+    if kind_name != A2A_SESSION_KIND { return .None }
+    .Some(A2aLiveSession { name, is_private: is_priv })
+}
+
+/// Effective live role rank (`none`=0, `viewer`=1, `participant`=2, `editor`=3, `admin`=4, `owner`=5).
+priv fn a2a_role_rank(role: str) -> i64 {
+    if role == "owner" { 5 }
+    else if role == "admin" { 4 }
+    else if role == "editor" { 3 }
+    else if role == "participant" { 2 }
+    else if role == "viewer" { 1 }
+    else { 0 }
+}
+
+/// Returns the effective role of `party_key` at `workspace_id` considering ancestor rows and `is_private`.
+pub fn a2a_role_at(db: marrow.cyto_sqlite.Db, party_key: str, workspace_id: str) -> Option<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { A2aError }
+{
+    let chain = a2a_ancestors(db, workspace_id)?
+    if chain.is_empty() { return .None }
+    let pk = a2a_esc(party_key)
+    let best: Option<str> = .None
+    let best_rank: i64 = -1
+    let saw_private = false
+    for i in 0..chain.len() {
+        let ws = chain[i]
+        let ws_e = a2a_esc(ws)
+        let role_opt: Option<str> = match try db.prepare("SELECT role FROM roam_arch_roles WHERE at_id = '$ws_e' AND party_key = '$pk' AND archived_at = 0 LIMIT 1;") {
+            .Ok(st) => {
+                defer st.finalize()
+                match try st.step() {
+                    .Ok(.Row) => .Some(match try st.col_text(0) { .Ok(v) => v, .Err(e) => fail a2a_sql_err(e) }),
+                    .Ok(.Done) => .None,
+                    .Err(e) => fail a2a_sql_err(e),
+                }
+            }
+            .Err(e) => fail a2a_sql_err(e)
+        }
+        if role_opt is .Some(r) {
+            if r == "none" && i == 0u64 { return .None }
+            let rk = a2a_role_rank(r)
+            if i == 0u64 && rk > best_rank {
+                best = .Some(r.clone())
+                best_rank = rk
+            } else if (!saw_private || rk >= 4) && rk > best_rank {
+                best = .Some(r.clone())
+                best_rank = rk
+            }
+        }
+        if a2a_ws_info(db, ws)? is .Some((_, _, _, true, _, _)) {
+            saw_private = true
+        }
+    }
+    // A session's own agents always hold at least `editor` on their own session (unless explicitly `none`).
+    if party_key == "agent/$workspace_id" {
+        if a2a_ws_info(db, workspace_id)? is .Some((kind_name, _, _, _, _, _)) {
+            if kind_name == A2A_SESSION_KIND && best_rank < 3 {
+                return .Some("editor")
+            }
+        }
+    }
+    best
+}
+
+pub fn a2a_agents_admin_at(
+    db: marrow.cyto_sqlite.Db,
+    from_session: str,
+    at_workspace: str,
+) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { A2aError }
+{
+    match a2a_role_at(db, "agent/$from_session", at_workspace)? {
+        .Some(r) => a2a_role_rank(r) >= 4
+        .None => false
+    }
+}
+
+pub fn a2a_inbox_now(
+    db: marrow.cyto_sqlite.Db,
+    session_id: str,
+    is_private: bool,
+) -> A2aInboxState
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { A2aError }
+{
+    a2a_inbox_state(a2a_store_inbox_of(db, session_id)?, is_private)
+}
+
+pub fn a2a_target_of(
+    db: marrow.cyto_sqlite.Db,
+    from_session: str,
+    target_session: str,
+) -> A2aTarget
+    needs { marrow.cyto_sqlite.SqlSys, A2aHoldObserver }
+    fails { A2aError }
+{
+    let .Some(live) = a2a_session_now(db, target_session)? else {
+        return .Gone
+    }
+    if A2aHoldObserver.after_hold("pi.things.things-list", target_session) is .Some(_) {
+        return .Gone
+    }
+    // Re-check liveness after the things-list hold (matches `targetOf` catching forbidden).
+    match a2a_ws_info(db, target_session)? {
+        .Some((_, _, _, _, arch, cut)) if arch == 0 && cut.is_empty() => ()
+        _ => return .Gone
+    }
+    let net = a2a_in_effect_at(db, target_session)?.map { move e => e.thing_id }
+    let ib = a2a_inbox_now(db, target_session, live.is_private)?
+    let admin = a2a_agents_admin_at(db, from_session, target_session)?
+    .Live {
+        name: live.name,
+        network: net,
+        inbox: ib.inbox,
+        admin,
+    }
+}
+
+/// Checks whether a principal can `hide` a thing at `workspace_id` or `remove` a thing from `workspace_id`:
+/// requires `admin` (rank >= 4) at that workspace (`placeAtLeast` rule from `server.test.ts` #261).
+pub fn a2a_can_manage_place_things(
+    db: marrow.cyto_sqlite.Db,
+    party_key: str,
+    workspace_id: str,
+) -> Result<(), A2aError>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let rk = match try a2a_role_at(db, party_key, workspace_id) {
+        .Ok(.Some(r)) => a2a_role_rank(r)
+        .Ok(.None) => 0
+        .Err(e) => return .Err(e)
+    }
+    if rk >= 4 {
+        return .Ok(())
+    }
+    .Err(.Forbidden { message: "agent-to-agent: needsAdmin" })
+}
+
+/// Returns the granted member names on a `MessagesKind` thing for `party_key` at `workspace_id` (#259, #260, #262).
+pub fn a2a_thing_granted_members(
+    db: marrow.cyto_sqlite.Db,
+    party_key: str,
+    workspace_id: str,
+) -> Vec<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { A2aError }
+{
+    let rk = match a2a_role_at(db, party_key, workspace_id)? {
+        .Some(r) => a2a_role_rank(r)
+        .None => 0
+    }
+    let out: Vec<str> = []
+    if rk >= 1 {
+        out.push("disabled")
+    }
+    // Only a session's agents hold Use (the broker). People never get send/answer/stop/list.
+    if party_key.starts_with("agent/") && rk >= 1 {
+        out.push("answer")
+        out.push("list")
+        out.push("send")
+        out.push("stop")
+    }
+    if rk >= 4 {
+        out.push("switchTool")
+    }
+    out
+}
+
+// ===========================================================================
+// Server contract & Settings inbox object (`contract.server.ts`, `inbox-object.ts`)
+// ===========================================================================
+
+/// Server-only setter for a live session's inbox (`setSessionInbox`).
+pub fn a2a_set_session_inbox(
+    db: marrow.cyto_sqlite.Db,
+    session_id: str,
+    inbox: A2aInbox,
+) -> A2aInboxState
+    needs { marrow.cyto_sqlite.SqlSys, A2aHoldObserver }
+    fails { A2aError }
+{
+    let .Some(live) = a2a_session_now(db, session_id)? else {
+        fail .Forbidden { message: "agent-to-agent: no live session $session_id (archived, removed or never made)" }
+    }
+    a2a_store_set_inbox(db, session_id, inbox, live.is_private)?
+    A2aInboxState { inbox: inbox.clone(), set: true, is_private: live.is_private }
+}
+
+priv fn a2a_no_session_oracle_error() -> A2aError {
+    .Forbidden { message: "agent-to-agent: no session of yours there" }
+}
+
+/// Reads a session's inbox for Settings/Share. Denies non-session ids, unknown ids, and non-members identically.
+pub fn a2a_inbox_read(
+    db: marrow.cyto_sqlite.Db,
+    party_key: str,
+    session_id: str,
+) -> A2aInboxView
+    needs { marrow.cyto_sqlite.SqlSys, A2aHoldObserver }
+    fails { A2aError }
+{
+    let .Some(live) = a2a_session_now(db, session_id)? else {
+        fail a2a_no_session_oracle_error()
+    }
+    let role_opt = a2a_role_at(db, party_key, session_id)?
+    let .Some(role) = role_opt else {
+        fail a2a_no_session_oracle_error()
+    }
+    let rk = a2a_role_rank(role)
+    if rk < 1 {
+        fail a2a_no_session_oracle_error()
+    }
+    // People set at Editor+; agents set at Admin+ only (a session's own agents at Editor read only).
+    let can_edit = if party_key.starts_with("agent/") { rk >= 4 } else { rk >= 3 }
+    let state = a2a_inbox_now(db, session_id, live.is_private)?
+    A2aInboxView { state, can_edit }
+}
+
+/// Sets a session's inbox through its Settings object with role enforcement.
+pub fn a2a_inbox_set(
+    db: marrow.cyto_sqlite.Db,
+    party_key: str,
+    session_id: str,
+    inbox: A2aInbox,
+) -> A2aInboxView
+    needs { marrow.cyto_sqlite.SqlSys, A2aHoldObserver }
+    fails { A2aError }
+{
+    let view = a2a_inbox_read(db, party_key, session_id)?
+    if !view.can_edit {
+        if party_key.starts_with("agent/") {
+            fail .Forbidden {
+                message: "agent-to-agent: setting session $session_id's inbox needs Admin there (pi__things__workspace__ask_elevation asks for Admin for your session or a place above it)",
+            }
+        }
+        fail .Forbidden { message: "agent-to-agent: setting session $session_id's inbox needs Editor there" }
+    }
+    let state = a2a_set_session_inbox(db, session_id, inbox)?
+    A2aInboxView { state, can_edit: true }
+}
+
+// ===========================================================================
+// List (`list.ts`)
+// ===========================================================================
+
+priv fn a2a_all_live_sessions(db: marrow.cyto_sqlite.Db) -> Vec<(str, str)>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { A2aError }
+{
+    let st = match try db.prepare("SELECT workspace_id, name FROM roam_arch_workspaces WHERE kind_name = '$A2A_SESSION_KIND' AND archived_at = 0 AND cut_by = '' ORDER BY workspace_id ASC;") {
+        .Ok(s) => s
+        .Err(e) => fail a2a_sql_err(e)
+    }
+    defer st.finalize()
+    let out: Vec<(str, str)> = []
+    loop {
+        match try st.step() {
+            .Ok(.Row) => {
+                let id = match try st.col_text(0) { .Ok(v) => v, .Err(e) => fail a2a_sql_err(e) }
+                let nm = match try st.col_text(1) { .Ok(v) => v, .Err(e) => fail a2a_sql_err(e) }
+                out.push((id, nm))
+            }
+            .Ok(.Done) => break
+            .Err(e) => fail a2a_sql_err(e)
+        }
+    }
+    out
+}
+
+priv fn a2a_parse_cursor(text: str) -> (str, Option<str>) fails { A2aError } {
+    let trimmed = text.trim()
+    if !trimmed.starts_with("{") || !trimmed.ends_with("}") {
+        fail .Invalid { message: "agent-to-agent: `cursor` is no cursor list answered: pass its `next` as it came" }
+    }
+    let parsed = match try std.json.decode<std.json.Value>(trimmed) {
+        .Ok(v) => v
+        .Err(_) => fail .Invalid { message: "agent-to-agent: `cursor` is no cursor list answered: pass its `next` as it came" }
+    }
+    let pass_opt: Option<str> = match a2a_json_obj_get(parsed, "pass") {
+        .Some(.Str { value: p }) => .Some(p)
+        _ => .None
+    }
+    let .Some(pass) = pass_opt else {
+        fail .Invalid { message: "agent-to-agent: `cursor` is no cursor list answered: pass its `next` as it came" }
+    }
+    if pass != "network" && pass != "admin" && pass != "replies" {
+        fail .Invalid { message: "agent-to-agent: `cursor` is no cursor list answered: pass its `next` as it came" }
+    }
+    let after_opt: Option<str> = match a2a_json_obj_get(parsed, "after") {
+        .Some(.Str { value: a }) => .Some(a)
+        .None => .None
+        _ => fail .Invalid { message: "agent-to-agent: `cursor` is no cursor list answered: pass its `next` as it came" }
+    }
+    (pass, after_opt)
+}
+
+priv fn a2a_format_cursor(pass: str, after: Option<str>) -> str {
+    match after {
+        .None => "{\"pass\":\"$pass\"}"
+        .Some(a) => {
+            let ae = a2a_json_esc(a)
+            "{\"pass\":\"$pass\",\"after\":\"$ae\"}"
+        }
+    }
+}
+
+priv fn a2a_called_through(
+    db: marrow.cyto_sqlite.Db,
+    from_session: str,
+    thing_id: str,
+    tool_name: str,
+) -> (A2aInEffect, A2aLiveSession)
+    needs { marrow.cyto_sqlite.SqlSys, A2aHoldObserver }
+    fails { A2aError }
+{
+    let .Some(own) = a2a_session_now(db, from_session)? else {
+        fail .Forbidden { message: "agent-to-agent: your session's work ended" }
+    }
+    let mine_opt = a2a_in_effect_at(db, from_session)?
+    let .Some(mine) = mine_opt else {
+        fail .Forbidden { message: a2a_refusal_text(.NotInEffect, from_session) }
+    }
+    if mine.thing_id != thing_id {
+        fail .Forbidden { message: a2a_refusal_text(.NotInEffect, from_session) }
+    }
+    if a2a_has_tool_off(db, thing_id, tool_name)? {
+        fail .Forbidden { message: a2a_refusal_text(.SwitchedOff, from_session) }
+    }
+    (mine, own)
+}
+
+priv fn a2a_decided(
+    db: marrow.cyto_sqlite.Db,
+    from_session: str,
+    thing_id: str,
+    verb: A2aVerb,
+    target_session: str,
+) -> (A2aDecision, A2aLiveSession)
+    needs { marrow.cyto_sqlite.SqlSys, A2aHoldObserver }
+    fails { A2aError }
+{
+    let (_, own) = a2a_called_through(db, from_session, thing_id, A2aVerb.as_str(verb))?
+    let is_self = target_session == from_session
+    let target = if is_self {
+        A2aTarget.Gone
+    } else {
+        a2a_target_of(db, from_session, target_session)?
+    }
+    let grant = if !is_self && verb == .Send {
+        a2a_store_owes(db, target_session, from_session)?
+    } else {
+        false
+    }
+    let decision = a2a_decide(verb, thing_id, is_self, target, grant)
+    if decision is .Refused { why } {
+        fail .Forbidden { message: a2a_refusal_text(why, target_session) }
+    }
+    (decision, own)
+}
+
+/// Lists sessions the caller may `start` with (`network`, then `admin`) and `reply` to (`replies`),
+/// reading at most `A2A_LIST_PAGE` candidates per page.
+pub fn a2a_broker_list(
+    db: marrow.cyto_sqlite.Db,
+    from_session: str,
+    thing_id: str,
+    cursor: Option<str>,
+) -> A2aListPage
+    needs { marrow.cyto_sqlite.SqlSys, A2aHoldObserver }
+    fails { A2aError }
+{
+    let (mine, _) = a2a_called_through(db, from_session, thing_id, "list")?
+    let replies_on = !a2a_has_tool_off(db, thing_id, "send")?
+    let (pass, after) = match cursor {
+        .None => ("network", Option<str>.None)
+        .Some(c) => a2a_parse_cursor(c)?
+    }
+    let sessions: Vec<A2aListedSession> = []
+    let budget = A2A_LIST_PAGE
+    let all_live = a2a_all_live_sessions(db)?
+    let cur_pass = pass
+    let cur_after = after
+    loop {
+        if cur_pass == "network" {
+            let candidates: Vec<(str, str)> = []
+            let more_after = false
+            for i in 0..all_live.len() {
+                let (sid, sname) = all_live[i]
+                if cur_after is .Some(a) && sid <= a { continue }
+                let chain = a2a_ancestors(db, sid)?
+                let in_subtree = false
+                for ci in 0..chain.len() {
+                    if chain[ci] == mine.place_id { in_subtree = true }
+                }
+                if !in_subtree { continue }
+                if candidates.len() >= budget {
+                    more_after = true
+                    break
+                }
+                candidates.push((sid.clone(), sname.clone()))
+            }
+            let read_count = candidates.len()
+            for i in 0..candidates.len() {
+                let (sid, _) = candidates[i]
+                if sid == from_session { continue }
+                let target = a2a_target_of(db, from_session, sid)?
+                if target is .Live { name: tname, network: tn, inbox: ti, admin: ta } {
+                    if tn == .Some(mine.thing_id.clone()) && a2a_start_refusal(mine.thing_id, tn, ti, ta).is_none() {
+                        sessions.push(A2aListedSession {
+                            may: "start",
+                            by: if ti == .Open { "network" } else { "admin" },
+                            session: sid.clone(),
+                            name: tname,
+                        })
+                    }
+                }
+            }
+            budget = if budget > read_count { budget - read_count } else { 0u64 }
+            if more_after && read_count > 0u64 {
+                let (last_sid, _) = candidates[read_count - 1u64]
+                return A2aListPage { sessions, next: .Some(a2a_format_cursor("network", .Some(last_sid.clone()))) }
+            }
+            cur_pass = "admin"
+            cur_after = .None
+            if budget == 0u64 {
+                return A2aListPage { sessions, next: .Some(a2a_format_cursor("admin", .None)) }
+            }
+        } else if cur_pass == "admin" {
+            let candidates: Vec<(str, str)> = []
+            let more_after = false
+            for i in 0..all_live.len() {
+                let (sid, sname) = all_live[i]
+                if sid == from_session { continue }
+                if cur_after is .Some(a) && sid <= a { continue }
+                if !a2a_agents_admin_at(db, from_session, sid)? { continue }
+                if candidates.len() >= budget {
+                    more_after = true
+                    break
+                }
+                candidates.push((sid.clone(), sname.clone()))
+            }
+            let read_count = candidates.len()
+            for i in 0..candidates.len() {
+                let (sid, _) = candidates[i]
+                let target = a2a_target_of(db, from_session, sid)?
+                if target is .Live { name: tname, network: tn, admin: ta, .. } {
+                    if ta && tn is .Some(tn_id) && tn_id != mine.thing_id {
+                        sessions.push(A2aListedSession {
+                            may: "start",
+                            by: "admin",
+                            session: sid.clone(),
+                            name: tname,
+                        })
+                    }
+                }
+            }
+            budget = if budget > read_count { budget - read_count } else { 0u64 }
+            if more_after && read_count > 0u64 {
+                let (last_sid, _) = candidates[read_count - 1u64]
+                return A2aListPage { sessions, next: .Some(a2a_format_cursor("admin", .Some(last_sid.clone()))) }
+            }
+            cur_pass = "replies"
+            cur_after = .None
+            if budget == 0u64 {
+                return A2aListPage { sessions, next: .Some(a2a_format_cursor("replies", .None)) }
+            }
+        } else {
+            if !replies_on {
+                return A2aListPage { sessions, next: .None }
+            }
+            let owed = a2a_store_owed_to(db, from_session, cur_after, budget + 1u64)?
+            let has_more = owed.len() > budget
+            let take = if owed.len() > budget { budget } else { owed.len() }
+            for i in 0..take {
+                let sid = owed[i]
+                let target = a2a_target_of(db, from_session, sid)?
+                if target is .Live { name: tname, network: tn, inbox: ti, admin: ta } {
+                    if a2a_start_refusal(mine.thing_id, tn, ti, ta).is_some() {
+                        sessions.push(A2aListedSession {
+                            may: "reply",
+                            by: "",
+                            session: sid.clone(),
+                            name: tname,
+                        })
+                    }
+                }
+            }
+            if has_more && take > 0u64 {
+                return A2aListPage { sessions, next: .Some(a2a_format_cursor("replies", .Some(owed[take - 1u64].clone()))) }
+            }
+            return A2aListPage { sessions, next: .None }
+        }
+    }
+}
+
+// ===========================================================================
+// Broker (`broker.ts`)
+// ===========================================================================
+
+priv fn a2a_forget_if_removed(db: marrow.cyto_sqlite.Db, s1: str, s2: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { A2aError }
+{
+    let pair = [s1.clone(), s2.clone()]
+    for i in 0..pair.len() {
+        let s = pair[i]
+        let removed = match a2a_ws_info(db, s)? {
+            .None => true
+            .Some((_, _, _, _, _, cut_by)) => !cut_by.is_empty()
+        }
+        if removed {
+            a2a_store_forget(db, s)?
+        }
+    }
+}
+
+priv fn a2a_outcome_unknown(session: str, why: Option<str>) -> A2aError {
+    let suffix = match why {
+        .Some(w) if !w.is_empty() => " ($w)"
+        _ => ""
+    }
+    .OutcomeUnknown {
+        message: "agent-to-agent: the reply to session $session is under way or its outcome is unknown$suffix; its grant is spent",
+    }
+}
+
+priv fn a2a_answered(as_kind: str, session: str) -> str fails { A2aError } {
+    if as_kind == "pending" {
+        fail a2a_outcome_unknown(session, .None)
+    }
+    as_kind.clone()
+}
+
+/// Sends a message or reply from `from_session` through `thing_id` to `target_session`.
+/// Returns `"message"` or `"reply"` matching upstream `{ as }`.
+pub fn a2a_broker_send(
+    db: marrow.cyto_sqlite.Db,
+    from_session: str,
+    thing_id: str,
+    target_session: str,
+    message: str,
+    call_id: str,
+    steer: bool,
+    now_ms: i64,
+) -> str
+    needs { marrow.cyto_sqlite.SqlSys, A2aControl, A2aHoldObserver }
+    fails { A2aError }
+{
+    let request = "a2a:$from_session:$call_id"
+    if a2a_store_sent(db, request)? is .Some(existing) {
+        return a2a_answered(existing, target_session)?
+    }
+    let (decision, own) = a2a_decided(db, from_session, thing_id, .Send, target_session)?
+    let when_busy = if steer { "steer" } else { "followUp" }
+    if decision == .Start {
+        let outcome = A2aControl.send(target_session, message, from_session, own.name, request, when_busy)
+        match outcome {
+            .Placed => {
+                let ak = a2a_store_started(db, request, from_session, target_session, now_ms)?
+                a2a_forget_if_removed(db, from_session, target_session)?
+                return a2a_answered(ak, target_session)?
+            }
+            .Refused { message: msg } => fail .Refused { message: msg }
+            .Lost { message: msg } => fail a2a_outcome_unknown(target_session, .Some(msg))
+            .Unreachable { message: msg } => fail .Refused { message: msg }
+        }
+    }
+    let spent = a2a_store_replied(db, request, from_session, target_session)?
+    let grant = match spent {
+        .Known { as_kind } => return a2a_answered(as_kind, target_session)?
+        .None => fail .Forbidden { message: a2a_refusal_text(.RepliesOnly, target_session) }
+        .Spent { grant } => grant
+    }
+    a2a_forget_if_removed(db, from_session, target_session)?
+    let outcome = A2aControl.send(target_session, message, from_session, own.name, request, when_busy)
+    match outcome {
+        .Placed => {
+            a2a_store_placed(db, request)?
+            "reply"
+        }
+        .Refused { message: msg } => {
+            a2a_store_unreplied(db, request, grant)?
+            a2a_forget_if_removed(db, from_session, target_session)?
+            fail .Refused { message: msg }
+        }
+        .Unreachable { message: msg } => {
+            a2a_store_unreplied(db, request, grant)?
+            a2a_forget_if_removed(db, from_session, target_session)?
+            fail .Refused { message: msg }
+        }
+        .Lost { message: msg } => {
+            fail a2a_outcome_unknown(target_session, .Some(msg))
+        }
+    }
+}
+
+pub fn a2a_broker_answer(
+    db: marrow.cyto_sqlite.Db,
+    from_session: str,
+    thing_id: str,
+    target_session: str,
+    entries: i64,
+) -> A2aAnswers
+    needs { marrow.cyto_sqlite.SqlSys, A2aControl, A2aHoldObserver }
+    fails { A2aError }
+{
+    let _ = a2a_decided(db, from_session, thing_id, .Answer, target_session)?
+    A2aControl.answer(target_session, entries)
+}
+
+pub fn a2a_broker_stop(
+    db: marrow.cyto_sqlite.Db,
+    from_session: str,
+    thing_id: str,
+    target_session: str,
+) -> bool
+    needs { marrow.cyto_sqlite.SqlSys, A2aControl, A2aHoldObserver }
+    fails { A2aError }
+{
+    let _ = a2a_decided(db, from_session, thing_id, .Stop, target_session)?
+    A2aControl.stop(target_session)
+}
+
+// ===========================================================================
+// Network in effect & follower (`network-object.ts`, `network-follower.ts`)
+// ===========================================================================
+
+/// Reads the agent network in effect at `workspace_id` for a person/agent present there.
+pub fn a2a_network_in_effect_view(
+    db: marrow.cyto_sqlite.Db,
+    party_key: str,
+    workspace_id: str,
+) -> A2aNetworkShown
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { A2aError }
+{
+    let role_opt = a2a_role_at(db, party_key, workspace_id)?
+    let .Some(role) = role_opt else {
+        fail .Forbidden { message: "agent-to-agent: no access to workspace $workspace_id" }
+    }
+    if a2a_role_rank(role) < 1 {
+        fail .Forbidden { message: "agent-to-agent: no access to workspace $workspace_id" }
+    }
+    let .Some(eff) = a2a_in_effect_at(db, workspace_id)? else {
+        return .None
+    }
+    if a2a_all_acting_off(db, eff.thing_id)? {
+        return .None
+    }
+    let (place_kind, place_name) = match a2a_ws_info(db, eff.place_id)? {
+        .Some((k, n, _, _, _, _)) => (k, n)
+        .None => ("", "")
+    }
+    .Network {
+        thing_id: eff.thing_id,
+        place_id: eff.place_id,
+        place_kind,
+        place_name,
+    }
+}
+
+// ===========================================================================
+// Built-in JSON dispatch helpers wired into `plugins_builtin.blood`
+// ===========================================================================
+
+priv fn a2a_opt_str(parsed_opt: Option<std.json.Value>, key: str) -> Option<str> {
+    match parsed_opt {
+        .Some(root) => match a2a_json_obj_get(root, key) {
+            .Some(.Str { value: s }) => .Some(s)
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn a2a_opt_bool(parsed_opt: Option<std.json.Value>, key: str) -> bool {
+    match parsed_opt {
+        .Some(root) => match a2a_json_obj_get(root, key) {
+            .Some(.Bool { value: b }) => b
+            _ => false
+        }
+        .None => false
+    }
+}
+
+priv fn a2a_opt_i64(parsed_opt: Option<std.json.Value>, key: str, fallback: i64) -> i64 {
+    match parsed_opt {
+        .Some(root) => match a2a_json_obj_get(root, key) {
+            .Some(.Number { value: num }) => (try std.num.parse_i64(num.text)).ok() ?? fallback
+            _ => fallback
+        }
+        .None => fallback
+    }
+}
+
+pub fn a2a_dispatch_json(
+    db: marrow.cyto_sqlite.Db,
+    method: str,
+    principal: str,
+    args_json: str,
+    now_ms: i64,
+) -> Result<str, A2aError>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    if (try a2a_store_init(db)) is .Err(e) {
+        return .Err(e)
+    }
+    let parsed_opt: Option<std.json.Value> = (try std.json.decode<std.json.Value>(args_json.trim())).ok()
+    if method == "a2a.send" {
+        let from_s = a2a_opt_str(parsed_opt.clone(), "fromSession") ?? principal.clone()
+        let thing_id = a2a_opt_str(parsed_opt.clone(), "thing") ?? return .Err(.Invalid { message: "a2a.send requires 'thing'" })
+        let target = a2a_opt_str(parsed_opt.clone(), "session") ?? return .Err(.Invalid { message: "a2a.send requires 'session'" })
+        let msg = a2a_opt_str(parsed_opt.clone(), "message") ?? return .Err(.Invalid { message: "a2a.send requires 'message'" })
+        let call_id = a2a_opt_str(parsed_opt.clone(), "call") ?? return .Err(.Invalid { message: "a2a.send requires 'call'" })
+        let steer = a2a_opt_bool(parsed_opt, "steer")
+        let res = provide { A2aSqliteControlLayer(db, now_ms), A2aNoopHoldObserver } {
+            try a2a_broker_send(db, from_s, thing_id, target, msg, call_id, steer, now_ms)
+        }
+        return res.map { move as_k => "{\"as\":\"$as_k\"}" }
+    }
+    if method == "a2a.answer" {
+        let from_s = a2a_opt_str(parsed_opt.clone(), "fromSession") ?? principal.clone()
+        let thing_id = a2a_opt_str(parsed_opt.clone(), "thing") ?? return .Err(.Invalid { message: "a2a.answer requires 'thing'" })
+        let target = a2a_opt_str(parsed_opt.clone(), "session") ?? return .Err(.Invalid { message: "a2a.answer requires 'session'" })
+        let entries = a2a_opt_i64(parsed_opt, "entries", 10)
+        let res = provide { A2aSqliteControlLayer(db, now_ms), A2aNoopHoldObserver } {
+            try a2a_broker_answer(db, from_s, thing_id, target, entries)
+        }
+        return res.map { move ans =>
+            let parts = ""
+            for i in 0..ans.answers.len() {
+                if i > 0u64 { parts.push(",") }
+                let a = ans.answers[i]
+                let tx = a2a_json_esc(a.text)
+                let asn = a2a_json_esc(a.author_session)
+                let an = a2a_json_esc(a.author_name)
+                parts.push("{\"text\":\"$tx\",\"author\":{\"kind\":\"agent\",\"session\":\"$asn\",\"name\":\"$an\"}}")
+            }
+            "{\"state\":\"${ans.state}\",\"answers\":[$parts]}"
+        }
+    }
+    if method == "a2a.stop" {
+        let from_s = a2a_opt_str(parsed_opt.clone(), "fromSession") ?? principal.clone()
+        let thing_id = a2a_opt_str(parsed_opt.clone(), "thing") ?? return .Err(.Invalid { message: "a2a.stop requires 'thing'" })
+        let target = a2a_opt_str(parsed_opt, "session") ?? return .Err(.Invalid { message: "a2a.stop requires 'session'" })
+        let res = provide { A2aSqliteControlLayer(db, now_ms), A2aNoopHoldObserver } {
+            try a2a_broker_stop(db, from_s, thing_id, target)
+        }
+        return res.map { move stopped => "{\"stopped\":$stopped}" }
+    }
+    if method == "a2a.list" {
+        let from_s = a2a_opt_str(parsed_opt.clone(), "fromSession") ?? principal.clone()
+        let thing_id = a2a_opt_str(parsed_opt.clone(), "thing") ?? return .Err(.Invalid { message: "a2a.list requires 'thing'" })
+        let cursor = a2a_opt_str(parsed_opt, "cursor")
+        let res = provide { A2aNoopHoldObserver } {
+            try a2a_broker_list(db, from_s, thing_id, cursor)
+        }
+        return res.map { move page =>
+            let parts = ""
+            for i in 0..page.sessions.len() {
+                if i > 0u64 { parts.push(",") }
+                let row = page.sessions[i]
+                let sid = a2a_json_esc(row.session)
+                let nm = a2a_json_esc(row.name)
+                if row.may == "start" {
+                    parts.push("{\"may\":\"start\",\"by\":\"${row.by}\",\"session\":\"$sid\",\"name\":\"$nm\"}")
+                } else {
+                    parts.push("{\"may\":\"reply\",\"session\":\"$sid\",\"name\":\"$nm\"}")
+                }
+            }
+            match page.next {
+                .Some(n) => {
+                    let ne = a2a_json_esc(n)
+                    "{\"sessions\":[$parts],\"next\":\"$ne\"}"
+                }
+                .None => "{\"sessions\":[$parts]}"
+            }
+        }
+    }
+    if method == "a2a.inbox" {
+        let session = a2a_opt_str(parsed_opt, "session") ?? return .Err(.Invalid { message: "a2a.inbox requires 'session'" })
+        let res = provide { A2aNoopHoldObserver } {
+            try a2a_inbox_read(db, principal, session)
+        }
+        return res.map { move v =>
+            let ib = A2aInbox.as_str(v.state.inbox)
+            "{\"inbox\":\"$ib\",\"set\":${v.state.set},\"private\":${v.state.is_private},\"canEdit\":${v.can_edit}}"
+        }
+    }
+    if method == "a2a.set_inbox" {
+        let session = a2a_opt_str(parsed_opt.clone(), "session") ?? return .Err(.Invalid { message: "a2a.set_inbox requires 'session'" })
+        let raw_ib = a2a_opt_str(parsed_opt, "inbox") ?? return .Err(.Invalid { message: "a2a.set_inbox requires 'inbox'" })
+        let ib = match A2aInbox.from_str(raw_ib) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let res = provide { A2aNoopHoldObserver } {
+            try a2a_inbox_set(db, principal, session, ib)
+        }
+        return res.map { move v =>
+            let ibs = A2aInbox.as_str(v.state.inbox)
+            "{\"inbox\":\"$ibs\",\"set\":${v.state.set},\"private\":${v.state.is_private}}"
+        }
+    }
+    if method == "a2a.switch_tool" {
+        let ws_id = a2a_opt_str(parsed_opt.clone(), "workspace") ?? return .Err(.Invalid { message: "a2a.switch_tool requires 'workspace'" })
+        let thing_id = a2a_opt_str(parsed_opt.clone(), "thing") ?? return .Err(.Invalid { message: "a2a.switch_tool requires 'thing'" })
+        let tool = a2a_opt_str(parsed_opt.clone(), "tool") ?? return .Err(.Invalid { message: "a2a.switch_tool requires 'tool'" })
+        let on = a2a_opt_bool(parsed_opt, "on")
+        if a2a_can_manage_place_things(db, principal, ws_id) is .Err(e) {
+            return .Err(e)
+        }
+        if (try a2a_set_tool_switch(db, thing_id, tool, on)) is .Err(e) {
+            return .Err(e)
+        }
+        return .Ok("{\"ok\":true}")
+    }
+    if method == "a2a.disabled" {
+        let thing_id = a2a_opt_str(parsed_opt, "thing") ?? return .Err(.Invalid { message: "a2a.disabled requires 'thing'" })
+        return (try a2a_disabled_tools(db, thing_id)).map { move list =>
+            let parts = ""
+            for i in 0..list.len() {
+                if i > 0u64 { parts.push(",") }
+                let item = a2a_json_esc(list[i])
+                parts.push("\"$item\"")
+            }
+            "{\"disabled\":[$parts]}"
+        }
+    }
+    if method == "a2a.network" {
+        let ws_id = a2a_opt_str(parsed_opt, "workspace") ?? return .Err(.Invalid { message: "a2a.network requires 'workspace'" })
+        return (try a2a_network_in_effect_view(db, principal, ws_id)).map { move shown =>
+            match shown {
+                .None => "{\"kind\":\"none\"}"
+                .Network { thing_id, place_id, place_kind, place_name } => {
+                    let t = a2a_json_esc(thing_id)
+                    let pid = a2a_json_esc(place_id)
+                    let pk = a2a_json_esc(place_kind)
+                    let pn = a2a_json_esc(place_name)
+                    "{\"kind\":\"network\",\"thing\":\"$t\",\"place\":{\"workspace\":\"$pid\",\"kind\":\"$pk\",\"name\":\"$pn\"}}"
+                }
+            }
+        }
+    }
+    if method == "a2a.granted" {
+        let ws_id = a2a_opt_str(parsed_opt, "workspace") ?? return .Err(.Invalid { message: "a2a.granted requires 'workspace'" })
+        return (try a2a_thing_granted_members(db, principal, ws_id)).map { move members =>
+            let parts = ""
+            for i in 0..members.len() {
+                if i > 0u64 { parts.push(",") }
+                let item = a2a_json_esc(members[i])
+                parts.push("\"$item\"")
+            }
+            "{\"granted\":[$parts]}"
+        }
+    }
+    .Err(.Invalid { message: "unknown a2a method: $method" })
+}
