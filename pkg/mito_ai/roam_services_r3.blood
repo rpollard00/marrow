@@ -1342,3 +1342,250 @@ pub fn roam_lazy_provider_get(
     }
     .Err("unreachable")
 }
+
+// ============================================================================
+// 14. Key resolution retry on mid-flight key switch (`store-configuration.ts`)
+// ============================================================================
+
+/// Resolves a provider's active key through `RoamSharedStore`, running any key command
+/// outside the mutex. If the provider's active key source changed while the command was
+/// running (for example, the person signed in again), resolves once more against the
+/// new key source so the returned grant reflects the winning credential.
+pub fn roam_resolve_key_with_retry(
+    shared: RoamSharedStore,
+    provider: str,
+    cancel: std.tasks.CancelSource
+) -> std.Result<RoamAuthGrant, RoamStoreError>
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+{
+    let attempt = 0u64
+    while attempt < 3u64 {
+        attempt = attempt + 1u64
+        let snap: Option<(str, RoamKeyFrom, Option<str>, Option<str>, Vec<(str, str)>, Option<str>)> =
+            std.sync.Shared.with_mutex(shared.inner) { st =>
+                let .Some(idx) = rps_find_row(st, provider) else { return .None }
+                let row = st.rows[idx].clone()
+                let src = st.active_key_source(provider)
+                let secret_key: Option<str> = match st.read_credential(provider) {
+                    .Some(.ApiKey { key, .. }) => .Some(key)
+                    .Some(.OAuth { access, .. }) => .Some(access)
+                    .None => .None
+                }
+                .Some((src, row.key_from, row.key_value.clone(), row.route.base_url.clone(), row.headers.clone(), secret_key))
+            }
+        let .Some((start_src, key_from, key_val_opt, base_url, headers, secret_key_opt)) = snap else {
+            return .Err(RoamStoreError { code: ROAM_ERR_NOT_OFFERED, message: "provider not found" })
+        }
+        let resolved_key: str = match key_from {
+            .ConfigValue => {
+                let expr = key_val_opt ?? ""
+                if expr.starts_with("!") {
+                    let cmd = expr[1u64..expr.len()].clone()
+                    match roam_run_key_command(cmd, cancel) {
+                        .Value { value } => value
+                        .Stopped => return .Err(RoamStoreError { code: "abort", message: "keyStopped" })
+                        .Failed { .. } => return .Err(RoamStoreError { code: ROAM_ERR_AUTH_FAILED, message: "keyFailed" })
+                    }
+                } else {
+                    match resolve_secret_expr(expr) {
+                        .Some(v) => v
+                        .None => return .Err(RoamStoreError { code: ROAM_ERR_AUTH_FAILED, message: "keyFailed" })
+                    }
+                }
+            }
+            .Secret => {
+                let .Some(k) = secret_key_opt else {
+                    return .Err(RoamStoreError { code: ROAM_ERR_SIGN_IN_AGAIN, message: "sign in again" })
+                }
+                k
+            }
+            .None => return .Err(RoamStoreError { code: ROAM_ERR_SIGN_IN_AGAIN, message: "sign in again" })
+        }
+        let current_src = std.sync.Shared.with_mutex(shared.inner) { st =>
+            st.active_key_source(provider)
+        }
+        if current_src == start_src {
+            return .Ok(RoamAuthGrant {
+                api_key: resolved_key,
+                base_url,
+                headers,
+                token: current_src,
+            })
+        }
+    }
+    .Err(RoamStoreError { code: ROAM_ERR_STALE, message: "key switched repeatedly during resolution" })
+}
+
+// ============================================================================
+// 15. Thinking levels shown & clamped (`thinking-levels.ts`)
+// ============================================================================
+
+/// Returns all seven upstream thinking levels in canonical order.
+pub fn roam_all_thinking_levels() -> Vec<ThinkingLevel> {
+    [.Off, .Minimal, .Low, .Medium, .High, .XHigh, .Max]
+}
+
+/// Returns the thinking levels offered by `model` (or all levels when `model` is not offered).
+pub fn roam_offered_levels(model: Option<RoamModelInfo>) -> Vec<ThinkingLevel> {
+    let .Some(info) = model else {
+        return roam_all_thinking_levels()
+    }
+    let out: Vec<ThinkingLevel> = []
+    for raw in info.thinking_levels {
+        if ThinkingLevel.parse(raw) is .Some(lvl) {
+            out.push(lvl)
+        }
+    }
+    if out.is_empty() { [.Off] } else { out }
+}
+
+priv fn r3_model_for_thinking_clamp(info: RoamModelInfo) -> Model {
+    let map: Vec<(str, Option<str>)> = []
+    for lvl in roam_all_thinking_levels() {
+        let name = ThinkingLevel.as_str(lvl)
+        let present = false
+        for offered in info.thinking_levels {
+            if offered == name {
+                present = true
+                break
+            }
+        }
+        if present {
+            map.push((name.clone(), .Some(name)))
+        } else {
+            map.push((name, .None))
+        }
+    }
+    Model {
+        id: info.model.clone(),
+        name: info.name.clone(),
+        api: .OpenAiCompletions,
+        provider: "test",
+        base_url: "https://example.com",
+        reasoning: info.reasoning,
+        thinking_level_map: map,
+        context_window: info.context_window,
+        max_tokens: 100u64,
+    }
+}
+
+/// Returns the thinking level that `level` actually runs at on `model`, delegated to
+/// `mito_ai.clamp_thinking_for_model` so picker display matches runtime clamping.
+pub fn roam_level_run_at(level: ThinkingLevel, model: Option<RoamModelInfo>) -> ThinkingLevel {
+    let .Some(info) = model else { return level }
+    clamp_thinking_for_model(r3_model_for_thinking_clamp(info), level)
+}
+
+/// Returns `(display_name, effective_thinking_level)` for a chosen `(provider, model_id, thinking)`:
+/// uses the offered model's name and clamped level when present, else raw id and saved level.
+pub fn roam_shown_choice(
+    rows: Option<Vec<RoamProviderRows>>,
+    provider: str,
+    model_id: str,
+    thinking: ThinkingLevel
+) -> (str, ThinkingLevel) {
+    let .Some(list) = rows else {
+        return (model_id.clone(), thinking)
+    }
+    for pr in list {
+        if pr.provider == provider {
+            for m in pr.models {
+                if m.model == model_id {
+                    return (m.name.clone(), roam_level_run_at(thinking, .Some(m.clone())))
+                }
+            }
+        }
+    }
+    (model_id.clone(), thinking)
+}
+
+// ============================================================================
+// 16. Per-key FIFO turn queue (`turns.ts`)
+// ============================================================================
+
+pub struct RoamTurnQueueState {
+    pub next_ticket: u64 = 1u64
+    /// Entries of `(key, ticket)` currently active or waiting in FIFO order.
+    pub queues: Vec<(str, u64)> = []
+}
+
+/// Concurrent per-key FIFO serializer backed by `Shared<Mutex<RoamTurnQueueState>>`.
+/// Work on one key runs strictly in order (failures included); different keys run at once;
+/// a cancelled waiter drops its ticket immediately and never executes.
+pub struct RoamTurns {
+    pub state: std.sync.Shared<std.sync.Mutex<RoamTurnQueueState>>
+}
+
+pub fn RoamTurns.new() -> RoamTurns {
+    RoamTurns {
+        state: std.sync.Shared.new_mutex<RoamTurnQueueState>(RoamTurnQueueState {}),
+    }
+}
+
+pub fn RoamTurns.share(t: RoamTurns) -> RoamTurns {
+    RoamTurns {
+        state: std.sync.Shared.share(t.state),
+    }
+}
+
+pub fn RoamTurns.close(move t: RoamTurns) -> () {
+    std.sync.Shared.release_mutex(move t.state)
+}
+
+priv fn r3_turn_is_head(st: RoamTurnQueueState, key: str, ticket: u64) -> bool {
+    for entry in st.queues {
+        if entry.0 == key {
+            return entry.1 == ticket
+        }
+    }
+    false
+}
+
+priv fn r3_turn_drop(mut st: RoamTurnQueueState, key: str, ticket: u64) -> () {
+    let keep: Vec<(str, u64)> = []
+    for entry in st.queues {
+        if !(entry.0 == key && entry.1 == ticket) {
+            keep.push(entry.clone())
+        }
+    }
+    st.queues = keep
+}
+
+pub fn RoamTurns.run(
+    turns: RoamTurns,
+    key: str,
+    cancel: std.tasks.CancelSource,
+    work: () -> std.Result<str, str>
+) -> std.Result<str, str>
+    needs { std.sys.Clock, std.tasks.Tasks }
+{
+    if cancel.is_cancelled() {
+        return .Err("ended")
+    }
+    let ticket: u64 = std.sync.Shared.with_mutex(turns.state) { mut st =>
+        let tk = st.next_ticket
+        st.next_ticket = tk + 1u64
+        st.queues.push((key.clone(), tk))
+        tk
+    }
+    while true {
+        if cancel.is_cancelled() {
+            std.sync.Shared.with_mutex(turns.state) { mut st =>
+                r3_turn_drop(mut st, key, ticket)
+            }
+            return .Err("cancelled")
+        }
+        let is_head = std.sync.Shared.with_mutex(turns.state) { st =>
+            r3_turn_is_head(st, key, ticket)
+        }
+        if is_head {
+            break
+        }
+        std.time.sleep(std.time.millis(1))
+    }
+    let res = work()
+    std.sync.Shared.with_mutex(turns.state) { mut st =>
+        r3_turn_drop(mut st, key, ticket)
+    }
+    res
+}

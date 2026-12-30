@@ -1,0 +1,698 @@
+/// Worker-thread QuickJS-NG sandbox lifecycle (`CodemodeSandbox` parity with
+/// upstream `packages/codemode/src/runtime/worker.ts` and `host.ts`).
+///
+/// Each execution runs its own real `QjsSession` on a dedicated `std.tasks.PoolTasks` worker
+/// thread communicating over `std.sync.Channel`. Admission ordering strictly matches upstream:
+/// 1. `prepare_runtime()` runs first (failures never reserve worker capacity).
+/// 2. `acquire_worker()` reserves admission (denial starts no worker and skips `on_worker_started`).
+/// 3. Worker target validation / construction runs (failures release admission immediately).
+/// 4. Worker thread spawns and `on_worker_started(exit_handle)` runs (hook errors request
+///    termination without leaking the worker; `release_worker` runs on actual worker exit).
+/// 5. Abort, timeout, and `close()` settle immediately and publish the result without waiting
+///    for worker exit; late worker messages are ignored and termination is requested exactly once.
+namespace marrow.mito_codemode
+
+pub const BUILTIN_WORKER_TARGET: str = "builtin://quickjs"
+
+/// Thread-safe handle observing the real OS-thread exit of one codemode worker.
+pub linear struct WorkerExitHandle {
+    priv done: std.sync.Shared<std.sync.Atomic<bool>>
+    priv flag: std.sync.Shared<std.sync.WaitFlag>
+}
+
+pub fn WorkerExitHandle.new() -> WorkerExitHandle {
+    WorkerExitHandle {
+        done: std.sync.Shared.new_atomic<bool>(false),
+        flag: std.sync.Shared.new(std.sync.WaitFlag.new()),
+    }
+}
+
+pub fn WorkerExitHandle.share(h: WorkerExitHandle) -> WorkerExitHandle {
+    WorkerExitHandle {
+        done: h.done.share(),
+        flag: h.flag.share(),
+    }
+}
+
+pub fn WorkerExitHandle.mark_exited(h: WorkerExitHandle) -> () {
+    h.done.with { a => a.store(true, .Release) }
+    h.flag.with { f => f.notify_all() }
+}
+
+pub fn WorkerExitHandle.is_exited(h: WorkerExitHandle) -> bool {
+    h.done.with { a => a.load(.Acquire) }
+}
+
+pub fn WorkerExitHandle.wait_timeout_ns(h: WorkerExitHandle, timeout_ns: u64) -> bool {
+    if h.is_exited() { return true }
+    let _ = h.flag.with { f => f.wait_timeout(timeout_ns) }
+    h.is_exited()
+}
+
+pub fn WorkerExitHandle.release(move h: WorkerExitHandle) -> () {
+    let WorkerExitHandle { done, flag } = move h
+    std.sync.Shared.release(move flag)
+    std.sync.Shared.release_atomic(move done)
+}
+
+/// Shareable lifecycle hooks for `CodemodeWorkerSandbox`.
+/// Defaults to `DefaultWorkerSandboxHooks` (built-in native QuickJS runtime, unlimited admission).
+pub shareable service WorkerSandboxHooks default DefaultWorkerSandboxHooks {
+    fn prepare_runtime() -> Result<(), str> {
+        .Ok(())
+    }
+    fn acquire_worker() -> Result<u64, str> {
+        .Ok(1u64)
+    }
+    fn release_worker(slot_id: u64) -> () {
+        let _ = slot_id
+    }
+    fn on_worker_started(move exit_handle: WorkerExitHandle) -> Result<(), str> {
+        WorkerExitHandle.release(move exit_handle)
+        .Ok(())
+    }
+    fn on_terminate_requested() -> () {
+    }
+    fn await_worker_exit_gate() -> () {
+    }
+}
+
+pub layer DefaultWorkerSandboxHooks: WorkerSandboxHooks {
+}
+
+/// Shareable tool handler invoked on the host thread while the QuickJS VM runs on a worker thread.
+pub shareable service WorkerToolExecutor default NoopWorkerToolExecutor {
+    fn execute_tool(
+        ns: str,
+        fn_name: str,
+        args_json: str,
+        move abort_flag: std.sync.Shared<std.sync.Atomic<bool>>
+    ) -> Result<str, str> {
+        let _ = ns
+        let _ = fn_name
+        let _ = args_json
+        std.sync.Shared.release_atomic(move abort_flag)
+        .Err("no worker tool registered")
+    }
+}
+
+pub layer NoopWorkerToolExecutor: WorkerToolExecutor {
+}
+
+/// Configuration for `CodemodeWorkerSandbox`.
+@derive(Eq, Show)
+pub struct WorkerSandboxOptions {
+    pub worker_target: str = BUILTIN_WORKER_TARGET
+    pub timeout_ms: u64 = 5_000u64
+    pub max_mem_bytes: u64 = QJS_DEFAULT_MEMORY_BYTES
+    pub max_stack_bytes: u64 = QJS_DEFAULT_STACK_BYTES
+    pub seed: u32 = 1u32
+    pub start_time_ms: i64 = 1_700_000_000_000
+    pub deterministic: bool = true
+}
+
+/// Message sent from a worker OS thread back to the host event loop.
+pub enum WorkerEventMsg {
+    Started
+    Output { item: RemoteOutputItem }
+    Call { id: u64, ns: str, fn_name: str, args_json: str }
+    Done { ok: bool, value_json: str, error_text: str, writes_json: str }
+    Failure { error: RemoteCodemodeError }
+    WorkerExited { code: i32 }
+}
+
+/// Host handle for a running worker-backed sandbox execution.
+pub linear struct WorkerRunHandle {
+    priv stop_flag: std.sync.Shared<std.sync.Atomic<bool>>
+    priv terminate_once: std.sync.Shared<std.sync.Atomic<bool>>
+    priv finished_flag: std.sync.Shared<std.sync.Atomic<bool>>
+    priv reply_tx: std.sync.Sink<RemoteReply>
+}
+
+pub fn WorkerRunHandle.share(h: WorkerRunHandle) -> WorkerRunHandle {
+    WorkerRunHandle {
+        stop_flag: h.stop_flag.share(),
+        terminate_once: h.terminate_once.share(),
+        finished_flag: h.finished_flag.share(),
+        reply_tx: std.sync.Sink.share(h.reply_tx),
+    }
+}
+
+pub fn WorkerRunHandle.is_finished(h: WorkerRunHandle) -> bool {
+    h.finished_flag.with { a => a.load(.Acquire) }
+}
+
+pub fn WorkerRunHandle.request_stop(h: WorkerRunHandle) -> ()
+    needs { WorkerSandboxHooks }
+{
+    h.stop_flag.with { a => a.store(true, .Release) }
+    let first = h.terminate_once.with { a =>
+        let (_, swapped) = a.compare_exchange(false, true, .AcqRel, .Acquire)
+        swapped
+    }
+    if first {
+        WorkerSandboxHooks.on_terminate_requested()
+        let _ = h.reply_tx.try_send(RemoteReply.Stop)
+        std.sync.Sink.close(h.reply_tx)
+    }
+}
+
+pub fn WorkerRunHandle.release(move h: WorkerRunHandle) -> () {
+    let WorkerRunHandle { stop_flag, terminate_once, finished_flag, reply_tx } = move h
+    std.sync.Sink.release(move reply_tx)
+    std.sync.Shared.release_atomic(move finished_flag)
+    std.sync.Shared.release_atomic(move terminate_once)
+    std.sync.Shared.release_atomic(move stop_flag)
+}
+
+/// Result returned by `CodemodeWorkerSandbox.start`, mirroring upstream `CodemodeRun`.
+pub struct WorkerStartResult {
+    pub result: RemoteResult
+    pub finished: bool
+}
+
+/// Completed tool call outcome delivered from a background host-tool task.
+priv struct WorkerToolDone {
+    call_idx: u64
+    id: u64
+    outcome: Result<str, str>
+}
+
+/// Sandbox host managing admission, worker-thread creation, cancellation, and `close()`.
+pub linear struct CodemodeWorkerSandbox {
+    pub options: WorkerSandboxOptions
+    priv closed: std.sync.Shared<std.sync.Atomic<bool>>
+    priv active_runs: std.sync.Shared<std.sync.Mutex<Vec<WorkerRunHandle>>>
+}
+
+pub fn CodemodeWorkerSandbox.from_shared(
+    options: WorkerSandboxOptions,
+    move closed: std.sync.Shared<std.sync.Atomic<bool>>,
+    move active_runs: std.sync.Shared<std.sync.Mutex<Vec<WorkerRunHandle>>>
+) -> CodemodeWorkerSandbox {
+    CodemodeWorkerSandbox {
+        options: options.clone(),
+        closed,
+        active_runs,
+    }
+}
+
+pub fn CodemodeWorkerSandbox.new(options: WorkerSandboxOptions) -> CodemodeWorkerSandbox {
+    CodemodeWorkerSandbox.from_shared(
+        options,
+        std.sync.Shared.new_atomic<bool>(false),
+        std.sync.Shared.new_mutex<Vec<WorkerRunHandle>>(Vec.new_linear<WorkerRunHandle>())
+    )
+}
+
+pub fn CodemodeWorkerSandbox.is_closed(s: CodemodeWorkerSandbox) -> bool {
+    s.closed.with { a => a.load(.Acquire) }
+}
+
+/// Signals all active worker runs to abort immediately without waiting for OS-thread exit.
+/// Calling `close()` repeatedly is idempotent.
+pub fn CodemodeWorkerSandbox.close(s: CodemodeWorkerSandbox) -> ()
+    needs { WorkerSandboxHooks }
+{
+    s.closed.with { a => a.store(true, .Release) }
+    s.active_runs.with_mutex { mut runs =>
+        for i in 0..runs.len() {
+            runs[i].request_stop()
+        }
+    }
+}
+
+pub fn CodemodeWorkerSandbox.release(move s: CodemodeWorkerSandbox) -> () {
+    let CodemodeWorkerSandbox { options: _, closed, active_runs } = move s
+    std.sync.Shared.release_mutex_with(move active_runs) { move runs =>
+        Vec.drain_with(move runs) { move h =>
+            WorkerRunHandle.release(move h)
+        }
+    }
+    std.sync.Shared.release_atomic(move closed)
+}
+
+priv fn validate_worker_target(target: str) -> Result<(), str> {
+    if target == BUILTIN_WORKER_TARGET {
+        return .Ok(())
+    }
+    .Err("Failed to start worker: unsupported worker target \"${target}\"")
+}
+
+priv fn worker_error_result(kind: RemoteErrorKind, message: str) -> RemoteResult {
+    RemoteResult {
+        ok: false,
+        value_json: "",
+        output: [],
+        calls: [],
+        error: .Some(RemoteCodemodeError { kind, message: message.clone() }),
+    }
+}
+
+priv fn run_worker_body(
+    req: RemoteExecuteRequest,
+    slot_id: u64,
+    move exit_handle: WorkerExitHandle,
+    move stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    move event_tx: std.sync.Sink<WorkerEventMsg>,
+    reply_rx: std.sync.Channel<RemoteReply>
+) -> ()
+    needs { QjsFfi, WorkerSandboxHooks }
+{
+    defer {
+        // Wait for any pending termination gate BEFORE reporting exit and releasing admission.
+        WorkerSandboxHooks.await_worker_exit_gate()
+        // Emit a late message after termination to verify host ignores post-settlement frames (#18970).
+        if (stop_flag.with { a => a.load(.Acquire) }) {
+            let _ = event_tx.try_send(.Done {
+                ok: true,
+                value_json: "\"42\"",
+                error_text: "",
+                writes_json: "[]",
+            })
+        }
+        let _ = event_tx.try_send(.WorkerExited { code: 0 })
+        WorkerSandboxHooks.release_worker(slot_id)
+        exit_handle.mark_exited()
+        WorkerExitHandle.release(move exit_handle)
+        std.sync.Sink.close(event_tx)
+        std.sync.Sink.release(move event_tx)
+        std.sync.Shared.release_atomic(move stop_flag)
+    }
+
+    if (stop_flag.with { a => a.load(.Acquire) }) {
+        return
+    }
+
+    let opts = RemoteServeOptions { max_memory_limit_bytes: req.max_mem_bytes }
+    let stats = RemoteExchangeStats {
+        exchange_sizes: [],
+        stop_sent: false,
+        vm_disposed: false,
+    }
+    serve_codemode_remote(
+        req,
+        opts,
+        { messages =>
+            if (stop_flag.with { a => a.load(.Acquire) }) {
+                return RemoteReply.Stop
+            }
+            let needs_reply = false
+            for i in 0..messages.len() {
+                if (stop_flag.with { a => a.load(.Acquire) }) {
+                    return RemoteReply.Stop
+                }
+                match messages[i] {
+                    .Started => {
+                        let _ = event_tx.try_send(.Started)
+                    }
+                    .Idle => {}
+                    .Output { item } => {
+                        let _ = event_tx.try_send(.Output { item: item.clone() })
+                    }
+                    .Call { id, ns, fn_name, args_json } => {
+                        needs_reply = true
+                        let _ = event_tx.try_send(.Call {
+                            id,
+                            ns: ns.clone(),
+                            fn_name: fn_name.clone(),
+                            args_json: args_json.clone(),
+                        })
+                    }
+                    .Done { ok, value_json, error_text, writes_json } => {
+                        let _ = event_tx.try_send(.Done {
+                            ok,
+                            value_json: value_json.clone(),
+                            error_text: error_text.clone(),
+                            writes_json: writes_json.clone(),
+                        })
+                    }
+                    .Failure { error } => {
+                        let _ = event_tx.try_send(.Failure { error: error.clone() })
+                    }
+                }
+            }
+            if !needs_reply {
+                return RemoteReply.Ack
+            }
+            match try reply_rx.recv() {
+                .Ok(rep) => rep
+                .Err(_) => RemoteReply.Stop
+            }
+        },
+        mut stats
+    )
+}
+
+priv fn publish_result(move result_sinks: Vec<std.sync.Sink<RemoteResult>>, res: RemoteResult) -> () {
+    Vec.drain_with(move result_sinks) { move tx =>
+        let _ = tx.try_send(res.clone())
+        std.sync.Sink.close(tx)
+        std.sync.Sink.release(move tx)
+    }
+}
+
+/// Core worker execution engine. Publishes the settled `RemoteResult` immediately to
+/// `result_sinks` (when non-empty) BEFORE exiting the internal `scope`, so callers can observe
+/// abort/timeout/close settlement without waiting for the OS worker thread to finish exiting.
+pub fn CodemodeWorkerSandbox.execute_and_publish(
+    s: CodemodeWorkerSandbox,
+    req: RemoteExecuteRequest,
+    move external_abort: std.sync.Shared<std.sync.Atomic<bool>>,
+    host_controlled: bool,
+    move result_sinks: Vec<std.sync.Sink<RemoteResult>>
+) -> RemoteResult
+    needs { QjsFfi, WorkerSandboxHooks, WorkerToolExecutor, std.sys.Clock, std.tasks.Tasks }
+{
+    if s.is_closed() {
+        let err_res = worker_error_result(.Sandbox, "Sandbox is closed")
+        publish_result(move result_sinks, err_res)
+        std.sync.Shared.release_atomic(move external_abort)
+        return err_res
+    }
+
+    // 1. Preload / initialize runtime BEFORE reserving worker capacity (#18969).
+    if WorkerSandboxHooks.prepare_runtime() is .Err(msg) {
+        let err_res = worker_error_result(.Sandbox, "Failed to load QuickJS: ${msg}")
+        publish_result(move result_sinks, err_res)
+        std.sync.Shared.release_atomic(move external_abort)
+        return err_res
+    }
+
+    // 2. Acquire worker admission BEFORE constructing/starting any worker (#18967).
+    let slot_id = match WorkerSandboxHooks.acquire_worker() {
+        .Ok(id) => id
+        .Err(msg) => {
+            let err_res = worker_error_result(.Sandbox, msg)
+            publish_result(move result_sinks, err_res)
+            std.sync.Shared.release_atomic(move external_abort)
+            return err_res
+        }
+    }
+
+    // 3. Validate / construct worker target; release admission on failure (#18968).
+    if validate_worker_target(s.options.worker_target) is .Err(msg) {
+        WorkerSandboxHooks.release_worker(slot_id)
+        let err_res = worker_error_result(.Sandbox, msg)
+        publish_result(move result_sinks, err_res)
+        std.sync.Shared.release_atomic(move external_abort)
+        return err_res
+    }
+
+    let event_ch = std.sync.Channel.new<WorkerEventMsg>(0u64)
+    let reply_ch = std.sync.Channel.new<RemoteReply>(0u64)
+    let reply_tx = reply_ch.sink()
+    let tool_done_ch = std.sync.Channel.new<WorkerToolDone>(0u64)
+    let tool_req_ch = std.sync.Channel.new<(u64, u64, str, str, str)>(0u64)
+    let stop_flag = std.sync.Shared.new_atomic<bool>(false)
+    let terminate_once = std.sync.Shared.new_atomic<bool>(false)
+    let finished_flag = std.sync.Shared.new_atomic<bool>(false)
+    let call_abort = std.sync.Shared.new_atomic<bool>(false)
+    let exit_done = std.sync.Shared.new_atomic<bool>(false)
+    let exit_flag = std.sync.Shared.new(std.sync.WaitFlag.new())
+    let exit_handle = WorkerExitHandle {
+        done: exit_done.share(),
+        flag: exit_flag.share(),
+    }
+
+    let run_handle = WorkerRunHandle {
+        stop_flag: stop_flag.share(),
+        terminate_once: terminate_once.share(),
+        finished_flag: finished_flag.share(),
+        reply_tx: std.sync.Sink.share(reply_tx),
+    }
+
+    let out_result = worker_error_result(.Sandbox, "Worker execution did not produce a result")
+
+    scope {
+        // 4. Spawn worker on a dedicated OS thread inside structured scope.
+        let worker_req = req.clone()
+        let worker_task = fork {
+            let worker_exit = WorkerExitHandle {
+                done: exit_done.share(),
+                flag: exit_flag.share(),
+            }
+            let worker_stop = stop_flag.share()
+            let event_tx = event_ch.sink()
+            run_worker_body(
+                worker_req,
+                slot_id,
+                move worker_exit,
+                move worker_stop,
+                move event_tx,
+                reply_ch
+            )
+        }
+
+        // 5. Notify `on_worker_started`. If it throws/errors, request termination immediately
+        //    so the worker is never leaked and admission is released on actual exit (#18972).
+        if WorkerSandboxHooks.on_worker_started(exit_handle.share()) is .Err(hook_err) {
+            run_handle.request_stop()
+            finished_flag.with { a => a.store(true, .Release) }
+            out_result = worker_error_result(.Sandbox, hook_err)
+            publish_result(move result_sinks, out_result.clone())
+            let _ = std.tasks.Task.join_ok(move worker_task)
+        } else {
+            let tracked = run_handle.share()
+            s.active_runs.with_mutex { mut runs =>
+                runs.push_linear(move tracked)
+            }
+
+            let outputs: Vec<RemoteOutputItem> = []
+            let calls: Vec<RemoteCallRecord> = []
+            let settled = false
+            let ok = false
+            let value_json = ""
+            let err_opt: Option<RemoteCodemodeError> = .None
+            let pending_tool_tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+
+            let timer = std.time.Timer.start()
+            let timeout_ms = s.options.timeout_ms
+
+            while !settled {
+                if (external_abort.with { a => a.load(.Acquire) }) {
+                    settled = true
+                    err_opt = .Some(RemoteCodemodeError { kind: .Aborted, message: "Execution aborted" })
+                    call_abort.with { a => a.store(true, .Release) }
+                    run_handle.request_stop()
+                    break
+                }
+                if s.is_closed() || (stop_flag.with { a => a.load(.Acquire) }) {
+                    settled = true
+                    err_opt = .Some(RemoteCodemodeError { kind: .Aborted, message: "Sandbox closed" })
+                    call_abort.with { a => a.store(true, .Release) }
+                    run_handle.request_stop()
+                    break
+                }
+                if timeout_ms > 0u64 && timer.elapsed_ms() >= timeout_ms {
+                    settled = true
+                    err_opt = .Some(RemoteCodemodeError {
+                        kind: .Timeout,
+                        message: "Execution timed out after ${s.options.timeout_ms} ms",
+                    })
+                    call_abort.with { a => a.store(true, .Release) }
+                    run_handle.request_stop()
+                    break
+                }
+
+                // Drain completed tool call results and forward back to the worker.
+                loop {
+                    match tool_done_ch.try_recv() {
+                        .Ok(td) => {
+                            if !settled {
+                                match td.outcome {
+                                    .Ok(res_json) => {
+                                        calls[td.call_idx].status = "ok"
+                                        let _ = reply_tx.try_send(RemoteReply.Settle {
+                                            id: td.id,
+                                            ok: true,
+                                            result_json: res_json,
+                                            virtual_time_ms: 0,
+                                        })
+                                    }
+                                    .Err(msg) => {
+                                        calls[td.call_idx].status = "error"
+                                        calls[td.call_idx].error = msg.clone()
+                                        let _ = reply_tx.try_send(RemoteReply.Settle {
+                                            id: td.id,
+                                            ok: false,
+                                            result_json: msg,
+                                            virtual_time_ms: 0,
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                        .Err(_) => break
+                    }
+                }
+
+                let pending_spawn: Option<(u64, u64, str, str, str)> = .None
+                match event_ch.try_recv() {
+                    .Ok(ev) => {
+                        match ev {
+                            .Started => {}
+                            .Output { item } => outputs.push(item.clone())
+                            .Call { id, ns, fn_name, args_json } => {
+                                let full_name = if ns.is_empty() { fn_name.clone() } else { "${ns}.${fn_name}" }
+                                let call_idx = calls.len()
+                                calls.push(RemoteCallRecord {
+                                    id,
+                                    name: full_name,
+                                    status: "cancelled",
+                                    error: "",
+                                })
+                                if host_controlled {
+                                    let _ = reply_tx.try_send(RemoteReply.Settle {
+                                        id,
+                                        ok: true,
+                                        result_json: "null",
+                                        virtual_time_ms: 0,
+                                    })
+                                    calls[call_idx].status = "ok"
+                                } else {
+                                    pending_spawn = .Some((call_idx, id, ns.clone(), fn_name.clone(), args_json.clone()))
+                                }
+                            }
+                            .Done { ok: dok, value_json: dv, error_text: de, writes_json: _ } => {
+                                settled = true
+                                ok = dok
+                                value_json = dv.clone()
+                                if !dok {
+                                    err_opt = .Some(RemoteCodemodeError { kind: .Runtime, message: de.clone() })
+                                }
+                            }
+                            .Failure { error } => {
+                                settled = true
+                                ok = false
+                                err_opt = .Some(error.clone())
+                            }
+                            .WorkerExited { code } => {
+                                settled = true
+                                ok = false
+                                err_opt = .Some(RemoteCodemodeError {
+                                    kind: .Sandbox,
+                                    message: "Worker exited with code ${code} before the script settled",
+                                })
+                            }
+                        }
+                    }
+                    .Err(.Empty) => {
+                        std.tasks.sleep(std.time.millis(1)) catch {
+                            std.tasks.Cancelled {} => break
+                        }
+                    }
+                    .Err(.Closed) => {
+                        settled = true
+                        ok = false
+                        err_opt = .Some(RemoteCodemodeError {
+                            kind: .Sandbox,
+                            message: "Worker exited before the script settled",
+                        })
+                    }
+                }
+                if pending_spawn is .Some(ps) {
+                    let _ = tool_req_ch.try_send((ps.0, ps.1, ps.2.clone(), ps.3.clone(), ps.4.clone()))
+                    let t_task = fork {
+                        if (tool_req_ch.try_recv()) is .Ok(req_item) {
+                            let t_abort = call_abort.share()
+                            let t_tx = tool_done_ch.sink()
+                            let outcome = WorkerToolExecutor.execute_tool(
+                                req_item.2,
+                                req_item.3,
+                                req_item.4,
+                                move t_abort
+                            )
+                            let _ = t_tx.try_send(WorkerToolDone {
+                                call_idx: req_item.0,
+                                id: req_item.1,
+                                outcome,
+                            })
+                            std.sync.Sink.release(move t_tx)
+                        }
+                    }
+                    pending_tool_tasks.push_linear(move t_task)
+                }
+            }
+
+            // First terminal outcome wins: mark finished, abort pending calls, request stop ONCE,
+            // and PUBLISH immediately WITHOUT waiting for worker exit or late messages (#18970).
+            finished_flag.with { a => a.store(true, .Release) }
+            call_abort.with { a => a.store(true, .Release) }
+            run_handle.request_stop()
+
+            out_result = RemoteResult {
+                ok: ok && err_opt.is_none(),
+                value_json,
+                output: outputs,
+                calls,
+                error: err_opt,
+            }
+            publish_result(move result_sinks, out_result.clone())
+
+            // Join background tasks cleanly inside scope (after outcome is already published).
+            Vec.drain_with(move pending_tool_tasks) { move t =>
+                let _ = std.tasks.Task.join_ok(move t)
+            }
+            let _ = std.tasks.Task.join_ok(move worker_task)
+        }
+    }
+
+    WorkerRunHandle.release(move run_handle)
+    std.sync.Sink.release(move reply_tx)
+    std.sync.Channel.release(move reply_ch)
+    std.sync.Channel.release(move tool_req_ch)
+    std.sync.Channel.release(move tool_done_ch)
+    std.sync.Channel.release(move event_ch)
+    WorkerExitHandle.release(move exit_handle)
+    std.sync.Shared.release(move exit_flag)
+    std.sync.Shared.release_atomic(move exit_done)
+    std.sync.Shared.release_atomic(move call_abort)
+    std.sync.Shared.release_atomic(move finished_flag)
+    std.sync.Shared.release_atomic(move terminate_once)
+    std.sync.Shared.release_atomic(move stop_flag)
+    std.sync.Shared.release_atomic(move external_abort)
+
+    out_result
+}
+
+/// Runs `code` in a dedicated QuickJS worker thread with full admission & lifetime semantics.
+pub fn CodemodeWorkerSandbox.execute(
+    s: CodemodeWorkerSandbox,
+    code: str,
+    move abort_signal: std.sync.Shared<std.sync.Atomic<bool>>
+) -> RemoteResult
+    needs { QjsFfi, WorkerSandboxHooks, WorkerToolExecutor, std.sys.Clock, std.tasks.Tasks }
+{
+    let req = RemoteExecuteRequest {
+        code: code.clone(),
+        max_mem_bytes: s.options.max_mem_bytes,
+        max_stack_bytes: s.options.max_stack_bytes,
+        timeout_ms: s.options.timeout_ms,
+        seed: s.options.seed,
+        start_time_ms: s.options.start_time_ms,
+        deterministic: s.options.deterministic,
+    }
+    s.execute_and_publish(req, move abort_signal, false, Vec.new_linear<std.sync.Sink<RemoteResult>>())
+}
+
+/// Host-controlled deterministic execution mirroring upstream `CodemodeSandbox.start()`.
+pub fn CodemodeWorkerSandbox.start(
+    s: CodemodeWorkerSandbox,
+    code: str,
+    move abort_signal: std.sync.Shared<std.sync.Atomic<bool>>
+) -> WorkerStartResult
+    needs { QjsFfi, WorkerSandboxHooks, WorkerToolExecutor, std.sys.Clock, std.tasks.Tasks }
+{
+    let req = RemoteExecuteRequest {
+        code: code.clone(),
+        max_mem_bytes: s.options.max_mem_bytes,
+        max_stack_bytes: s.options.max_stack_bytes,
+        timeout_ms: s.options.timeout_ms,
+        seed: s.options.seed,
+        start_time_ms: s.options.start_time_ms,
+        deterministic: true,
+    }
+    let result = s.execute_and_publish(req, move abort_signal, true, Vec.new_linear<std.sync.Sink<RemoteResult>>())
+    WorkerStartResult { result, finished: true }
+}

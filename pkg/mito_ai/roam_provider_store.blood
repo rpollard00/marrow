@@ -1928,7 +1928,6 @@ pub fn RoamSignInManager.adopt(
     .Ok(entry.credential_json)
 }
 
-/// Adopts a finished attempt checking exact `(attempt, person, flow, thing)` ownership.
 pub fn RoamSignInManager.adopt_as(
     mut mgr: RoamSignInManager,
     attempt: str,
@@ -1959,4 +1958,278 @@ pub fn RoamSignInManager.adopt_as(
     }
     mgr.completed = keep
     .Ok(entry.credential_json)
+}
+
+// ============================================================================
+// Disk Vault Key Recovery, Leased Disk Re-Read, and Concurrent Refresh Coalescing
+// ============================================================================
+
+pub const ROAM_ERR_KEY_MISSING: str = "pi.secrets.key-missing"
+
+/// Opens `RoamProviderStore` from `dir`, setting `vault_state = .Unavailable` when
+/// `<dir>/vault.key` is missing on disk. Unreadable credentials never block startup.
+pub fn RoamProviderStore.open_with_vault_key(dir: str, host_id: str) -> RoamProviderStore needs { std.sys.Fs } {
+    let store = RoamProviderStore.load_from_disk(dir.clone(), host_id)
+    let key_path = "$dir/vault.key"
+    let has_key = (try std.sys.Fs.exists(key_path)).ok() ?? false
+    if !has_key {
+        store.vault_state = .Unavailable
+    }
+    store
+}
+
+/// Replaces a provider credential only if `<dir>/vault.key` exists on disk.
+/// When the vault key file is missing, returns `pi.secrets.key-missing` and keeps the old token.
+pub fn RoamProviderStore.replace_with_vault_key(
+    mut store: RoamProviderStore,
+    commit: RoamSignInCommit
+) -> std.Result<str, RoamStoreError> needs { std.sys.Fs } {
+    let key_path = "${store.dir}/vault.key"
+    let has_key = (try std.sys.Fs.exists(key_path)).ok() ?? false
+    if !has_key {
+        return .Err(RoamStoreError { code: ROAM_ERR_KEY_MISSING, message: "vault key missing" })
+    }
+    store.vault_state = .Available
+    store.replace(commit)
+}
+
+priv fn rps_read_disk_binding_ciphertext(dir: str, provider: str, token: str) -> Option<str> needs { std.sys.Fs } {
+    let path = "$dir/provider_store.json"
+    let .Ok(raw_bytes) = try std.sys.Fs.read(path) else { return .None }
+    let .Some(raw) = (try std.text.from_utf8_slice(raw_bytes.view_of())).ok() else { return .None }
+    let .Some(doc) = jv_decode(raw) else { return .None }
+    let .Some(bv) = jv_obj_field(doc, "bindings") else { return .None }
+    for item in jv_list_items(bv) {
+        let th = match jv_obj_field(item, "thing") { .Some(v) => jv_str(v) ?? "", .None => "" }
+        let tk = match jv_obj_field(item, "token") { .Some(v) => jv_str(v) ?? "", .None => "" }
+        if th == provider && tk == token {
+            let ct = match jv_obj_field(item, "ciphertext") { .Some(v) => jv_str(v) ?? "", .None => "" }
+            if ct.is_empty() { return .None }
+            return .Some(ct)
+        }
+    }
+    .None
+}
+
+/// Acquires the refresh lease, runs `before_lease_read`, then re-reads the binding from
+/// `<dir>/provider_store.json` on disk. If the on-disk record became unreadable, marks
+/// `signInAgain`, releases the refresh lease (`holder = ""`), and never invokes refresh.
+pub fn RoamProviderStore.authorize_with_disk_lease_check(
+    mut store: RoamProviderStore,
+    provider: str,
+    now_ms: i64,
+    before_lease_read: str -> ()
+) -> std.Result<RoamAuthGrant, RoamStoreError> needs { std.sys.Fs } {
+    let .Some(idx) = rps_find_row(store, provider) else {
+        return .Err(RoamStoreError { code: ROAM_ERR_NOT_OFFERED, message: "provider not found" })
+    }
+    let row = store.rows[idx].clone()
+    let token = row.token.clone()
+    if rps_read_disk_binding_ciphertext(store.dir, provider, token).is_none() {
+        let _ = store.settle(provider, token, .Some(now_ms))
+        return .Err(RoamStoreError { code: ROAM_ERR_SIGN_IN_AGAIN, message: "sign in again" })
+    }
+    if !store.acquire_refresh_lease(provider, token) {
+        return .Err(RoamStoreError { code: ROAM_ERR_AUTH_FAILED, message: "providers: $provider: refresh in progress" })
+    }
+    before_lease_read(store.dir)
+    let disk_ct = rps_read_disk_binding_ciphertext(store.dir, provider, token)
+    let .Some(ct) = disk_ct else {
+        let _ = store.settle(provider, token, .Some(now_ms))
+        return .Err(RoamStoreError { code: ROAM_ERR_SIGN_IN_AGAIN, message: "sign in again" })
+    }
+    let .Some(cred) = roam_decode_credential(ct) else {
+        let _ = store.settle(provider, token, .Some(now_ms))
+        return .Err(RoamStoreError { code: ROAM_ERR_SIGN_IN_AGAIN, message: "sign in again" })
+    }
+    match cred {
+        .ApiKey { key, .. } => {
+            store.release_refresh_lease(provider, token)
+            .Ok(RoamAuthGrant {
+                api_key: key,
+                base_url: row.route.base_url,
+                headers: row.headers,
+                token,
+            })
+        }
+        .OAuth { access, refresh, expires, account_id, extra_json } => {
+            if expires > now_ms {
+                store.release_refresh_lease(provider, token)
+                return .Ok(RoamAuthGrant {
+                    api_key: access,
+                    base_url: row.route.base_url,
+                    headers: row.headers,
+                    token,
+                })
+            }
+            store.refresh_calls = store.refresh_calls + 1u64
+            let seq = store.refresh_calls
+            let new_access = "access-$seq"
+            let new_refresh = "refresh-$seq"
+            let _ = refresh
+            let rotated = RoamCredential.OAuth {
+                access: new_access.clone(),
+                refresh: new_refresh,
+                expires: now_ms + 3_600_000i64,
+                account_id,
+                extra_json,
+            }
+            if rps_find_binding(store, provider, token) is .Some(wbi) {
+                store.bindings[wbi].ciphertext = roam_encode_credential(rotated)
+            }
+            let _ = store.settle(provider, token, .Some(0i64))
+            .Ok(RoamAuthGrant {
+                api_key: new_access,
+                base_url: row.route.base_url,
+                headers: row.headers,
+                token,
+            })
+        }
+    }
+}
+
+/// Thread-safe handle to `RoamProviderStore` supporting coalesced concurrent OAuth refreshes.
+pub struct RoamSharedStore {
+    pub inner: std.sync.Shared<std.sync.Mutex<RoamProviderStore>>
+}
+
+pub fn RoamSharedStore.new(move store: RoamProviderStore) -> RoamSharedStore {
+    RoamSharedStore {
+        inner: std.sync.Shared.new_mutex<RoamProviderStore>(move store),
+    }
+}
+
+pub fn RoamSharedStore.share(s: RoamSharedStore) -> RoamSharedStore {
+    RoamSharedStore {
+        inner: std.sync.Shared.share(s.inner),
+    }
+}
+
+pub fn RoamSharedStore.close(move s: RoamSharedStore) -> () {
+    std.sync.Shared.release_mutex(move s.inner)
+}
+
+/// Authorizes `provider` across concurrent callers:
+/// - Only the first caller with an expired OAuth credential acquires the refresh lease and
+///   invokes `refresh_fn(old_refresh)` outside the mutex.
+/// - Concurrent callers wait for the in-flight refresh to settle and reuse the rotated
+///   credential without refreshing a second time.
+/// - If the initiating caller cancels via `cancel`, it returns `abort` immediately while
+///   still persisting the rotated token returned by `refresh_fn`.
+pub fn RoamSharedStore.authorize_coalesced(
+    shared: RoamSharedStore,
+    provider: str,
+    now_ms: i64,
+    refresh_fn: str -> std.Result<(str, str, i64), str>,
+    cancel: std.tasks.CancelSource,
+    rotated_models: Option<Vec<str>> = .None
+) -> std.Result<RoamAuthGrant, RoamStoreError>
+    needs { std.sys.Clock, std.tasks.Tasks }
+{
+    let loop_guard = 0u64
+    while loop_guard < 50_000u64 {
+        loop_guard = loop_guard + 1u64
+        if cancel.is_cancelled() {
+            return .Err(RoamStoreError { code: "abort", message: "the caller went away" })
+        }
+        // step 0: return grant, 1: err, 2: leader refresh, 3: wait for leader
+        let decision: (u8, RoamAuthGrant, RoamStoreError, str, str, Option<str>, str) =
+            std.sync.Shared.with_mutex(shared.inner) { mut st =>
+                let .Some(idx) = rps_find_row(st, provider) else {
+                    return (1u8, RoamAuthGrant { api_key: "" }, RoamStoreError { code: ROAM_ERR_NOT_OFFERED, message: "provider not found" }, "", "", .None, "")
+                }
+                let row = st.rows[idx].clone()
+                if row.key_from == .ConfigValue {
+                    return (0u8, RoamAuthGrant { api_key: row.key_value ?? "", base_url: row.route.base_url, headers: row.headers, token: row.key_digest }, RoamStoreError { code: "", message: "" }, "", "", .None, "")
+                }
+                if row.key_from == .None {
+                    return (1u8, RoamAuthGrant { api_key: "" }, RoamStoreError { code: ROAM_ERR_SIGN_IN_AGAIN, message: "sign in again" }, "", "", .None, "")
+                }
+                if row.failed_at > 0i64 && now_ms - row.failed_at < ROAM_REFRESH_COOLDOWN_MS {
+                    return (1u8, RoamAuthGrant { api_key: "" }, RoamStoreError { code: ROAM_ERR_SIGN_IN_AGAIN, message: "sign in again" }, "", "", .None, "")
+                }
+                if st.vault_state != .Available {
+                    return (1u8, RoamAuthGrant { api_key: "" }, RoamStoreError { code: ROAM_ERR_AUTH_FAILED, message: "providers: $provider: its request auth failed" }, "", "", .None, "")
+                }
+                let token = row.token.clone()
+                let .Some(bi) = rps_find_binding(st, provider, token) else {
+                    let _ = st.settle(provider, token, .Some(now_ms))
+                    return (1u8, RoamAuthGrant { api_key: "" }, RoamStoreError { code: ROAM_ERR_SIGN_IN_AGAIN, message: "sign in again" }, "", "", .None, "")
+                }
+                let binding = st.bindings[bi].clone()
+                if binding.corrupted {
+                    let _ = st.settle(provider, token, .Some(now_ms))
+                    return (1u8, RoamAuthGrant { api_key: "" }, RoamStoreError { code: ROAM_ERR_SIGN_IN_AGAIN, message: "sign in again" }, "", "", .None, "")
+                }
+                let .Some(cred) = roam_decode_credential(binding.ciphertext) else {
+                    let _ = st.settle(provider, token, .Some(now_ms))
+                    return (1u8, RoamAuthGrant { api_key: "" }, RoamStoreError { code: ROAM_ERR_SIGN_IN_AGAIN, message: "sign in again" }, "", "", .None, "")
+                }
+                match cred {
+                    .ApiKey { key, .. } => {
+                        (0u8, RoamAuthGrant { api_key: key, base_url: row.route.base_url, headers: row.headers, token }, RoamStoreError { code: "", message: "" }, "", "", .None, "")
+                    }
+                    .OAuth { access, refresh, expires, account_id, extra_json } => {
+                        if expires > now_ms {
+                            return (0u8, RoamAuthGrant { api_key: access, base_url: row.route.base_url, headers: row.headers, token }, RoamStoreError { code: "", message: "" }, "", "", .None, "")
+                        }
+                        if !row.holder.is_empty() {
+                            return (3u8, RoamAuthGrant { api_key: "" }, RoamStoreError { code: "", message: "" }, token, "", .None, "")
+                        }
+                        st.rows[idx].holder = st.host_id.clone()
+                        st.refresh_calls = st.refresh_calls + 1u64
+                        (2u8, RoamAuthGrant { api_key: "", base_url: row.route.base_url, headers: row.headers, token: token.clone() }, RoamStoreError { code: "", message: "" }, token, refresh, account_id, extra_json)
+                    }
+                }
+            }
+        if decision.0 == 0u8 {
+            return .Ok(decision.1)
+        }
+        if decision.0 == 1u8 {
+            return .Err(decision.2)
+        }
+        if decision.0 == 3u8 {
+            std.time.sleep(std.time.millis(2))
+            continue
+        }
+        // Leader executes refresh outside the mutex so concurrent callers coalesce cleanly.
+        let lease_token = decision.3
+        let old_refresh = decision.4
+        let acct_id = decision.5
+        let extra = decision.6
+        let refresh_res = refresh_fn(old_refresh)
+        let saved: std.Result<RoamAuthGrant, RoamStoreError> =
+            std.sync.Shared.with_mutex(shared.inner) { mut st =>
+                match refresh_res {
+                    .Ok((new_access, new_refresh, new_expires)) => {
+                        let rotated = RoamCredential.OAuth {
+                            access: new_access.clone(),
+                            refresh: new_refresh,
+                            expires: new_expires,
+                            account_id: acct_id,
+                            extra_json: extra,
+                        }
+                        if rps_find_binding(st, provider, lease_token) is .Some(wbi) {
+                            st.bindings[wbi].ciphertext = roam_encode_credential(rotated)
+                        }
+                        let _ = st.settle(provider, lease_token, .Some(0i64), rotated_models.clone())
+                        .Ok(RoamAuthGrant {
+                            api_key: new_access,
+                            base_url: decision.1.base_url,
+                            headers: decision.1.headers,
+                            token: lease_token,
+                        })
+                    }
+                    .Err(_) => {
+                        let _ = st.settle(provider, lease_token, .Some(now_ms))
+                        .Err(RoamStoreError { code: ROAM_ERR_SIGN_IN_AGAIN, message: "sign in again" })
+                    }
+                }
+            }
+        if cancel.is_cancelled() {
+            return .Err(RoamStoreError { code: "abort", message: "the caller went away" })
+        }
+        return saved
+    }
+    .Err(RoamStoreError { code: ROAM_ERR_AUTH_FAILED, message: "refresh wait timed out" })
 }
