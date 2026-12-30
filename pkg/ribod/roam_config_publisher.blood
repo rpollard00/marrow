@@ -1,0 +1,563 @@
+/// Pure-Blood port of `apps/roam/src/config/publisher.ts`:
+/// serializes observations per config declaration (dropping overtaken results), settles
+/// transient conditions (bad bytes, empty file, missing/unreadable source, unstable writes)
+/// over `CONFIG_SETTLE_MS = 500`, retains per-source last-good values and per-layer held values
+/// across unreadable/unlistable states (cleared on confirmed absence), checks merged-layer
+/// schema validity, manages generation-scoped reports, and ends followers on close.
+namespace marrow.ribod
+
+pub const CONFIG_SETTLE_MS: u64 = 500u64
+
+@derive(Eq, Show)
+pub struct PubSyntaxProblem {
+    pub kind: str
+    pub line: u64
+    pub column: u64
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub enum PubSourceOutcome {
+    Good { hash: str, value_json: str, empty: bool, dropped: Vec<str> }
+    Bad { hash: str, problems: Vec<PubSyntaxProblem> }
+    Unreadable { cause: str, text: str }
+}
+
+@derive(Eq, Show)
+pub struct PubSourceSeen {
+    pub key: str
+    pub outcome: PubSourceOutcome
+}
+
+@derive(Eq, Show)
+pub struct PubLayerSeen {
+    pub looked: Vec<str> = []
+    pub sources: Vec<PubSourceSeen> = []
+}
+
+@derive(Eq, Show)
+pub enum PubObservation {
+    Stable { admin: PubLayerSeen, pi: PubLayerSeen }
+    Unstable
+}
+
+@derive(Eq, Show)
+pub struct PubProblem {
+    pub layer: str
+    pub source_key: str
+    pub kind: str
+    pub text: str
+    pub applied: str
+}
+
+@derive(Eq, Show)
+pub struct PubSourceRead {
+    pub source_key: str
+    pub value_json: str
+    pub kept: bool
+}
+
+@derive(Eq, Show)
+pub enum PubLayerState {
+    Absent
+    Read { value_json: str, sources: Vec<PubSourceRead> }
+    Unreadable { problems: Vec<PubProblem>, held_json: Option<str> }
+}
+
+@derive(Eq, Show)
+pub struct PubReportEntry {
+    pub at: str
+    pub status: str
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub struct PubState {
+    pub name: str
+    pub generation: u64
+    pub admin: PubLayerState
+    pub pi: PubLayerState
+    pub problems: Vec<PubProblem> = []
+}
+
+/// Recursively merges `later` JSON over `earlier`: objects merge key-by-key; everything else replaces.
+pub fn pub_merge_json_values(earlier: std.json.Value, later: std.json.Value) -> str {
+    match (earlier, later) {
+        (.Object { keys: ek, values: ev }, .Object { keys: lk, values: lv }) => {
+            let parts: Vec<str> = []
+            for i in 0..ek.len() {
+                let k = ek[i]
+                let override_idx: Option<u64> = .None
+                for j in 0..lk.len() {
+                    if lk[j] == k { override_idx = .Some(j); break }
+                }
+                let kw = std.json.Writer.new()
+                kw.str(k)
+                let kj = kw.finish()
+                let vj = match override_idx {
+                    .Some(idx) => pub_merge_json_values(ev[i].clone(), lv[idx].clone())
+                    .None => std.json.encode(ev[i].clone())
+                }
+                parts.push("$kj:$vj")
+            }
+            for j in 0..lk.len() {
+                let k = lk[j]
+                let exists = false
+                for i in 0..ek.len() {
+                    if ek[i] == k { exists = true; break }
+                }
+                if !exists {
+                    let kw = std.json.Writer.new()
+                    kw.str(k)
+                    let kj = kw.finish()
+                    let vj = std.json.encode(lv[j].clone())
+                    parts.push("$kj:$vj")
+                }
+            }
+            let body = std.text.join(parts, ",")
+            "{$body}"
+        }
+        _ => std.json.encode(later)
+    }
+}
+
+pub fn pub_merge_json(earlier_json: str, later_json: str) -> str {
+    let Ok(ea) = try std.json.decode<std.json.Value>(earlier_json.trim()) else {
+        return later_json.clone()
+    }
+    let Ok(la) = try std.json.decode<std.json.Value>(later_json.trim()) else {
+        return later_json.clone()
+    }
+    pub_merge_json_values(ea, la)
+}
+
+priv fn pub_same_source_outcome(a: PubSourceOutcome, b: PubSourceOutcome) -> bool {
+    match (a, b) {
+        (.Good { hash: ha, empty: ea, .. }, .Good { hash: hb, empty: eb, .. }) => ha == hb && ea == eb
+        (.Bad { hash: ha, .. }, .Bad { hash: hb, .. }) => ha == hb
+        (.Unreadable { cause: ca, text: ta }, .Unreadable { cause: cb, text: tb }) => ca == cb && ta == tb
+        _ => false
+    }
+}
+
+priv fn pub_same_layer_seen(a: PubLayerSeen, b: PubLayerSeen) -> bool {
+    if a.sources.len() != b.sources.len() { return false }
+    for i in 0..a.sources.len() {
+        if a.sources[i].key != b.sources[i].key { return false }
+        if !pub_same_source_outcome(a.sources[i].outcome, b.sources[i].outcome) { return false }
+    }
+    true
+}
+
+priv fn pub_same_observation(a: PubObservation, b: PubObservation) -> bool {
+    match (a, b) {
+        (.Stable { admin: aa, pi: ap }, .Stable { admin: ba, pi: bp }) => {
+            pub_same_layer_seen(aa, ba) && pub_same_layer_seen(ap, bp)
+        }
+        _ => false
+    }
+}
+
+priv fn pub_layer_has_key(seen: PubLayerSeen, key: str) -> bool {
+    for i in 0..seen.sources.len() {
+        if seen.sources[i].key == key { return true }
+    }
+    false
+}
+
+priv fn pub_needs_settle_layer(before_opt: Option<PubLayerSeen>, now: PubLayerSeen) -> bool {
+    for i in 0..now.sources.len() {
+        match now.sources[i].outcome {
+            .Good { empty, .. } => {
+                if empty { return true }
+            }
+            _ => return true
+        }
+    }
+    if before_opt is .Some(before) {
+        for i in 0..before.sources.len() {
+            if !pub_layer_has_key(now, before.sources[i].key) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn pub_key_under_unlisted(full_key: str, unlisted_prefixes: [str]) -> bool {
+    for i in 0..unlisted_prefixes.len() {
+        if full_key.starts_with(unlisted_prefixes[i]) { return true }
+    }
+    false
+}
+
+pub struct ConfigPublisher {
+    pub name: str
+    pub pi_source_key: str
+    pub state: Option<PubState> = .None
+    pub published_count: u64 = 0u64
+    pub observations: u64 = 0u64
+    pub observing: bool = false
+    pub again: bool = false
+    pub timer_armed: bool = false
+    pub timer_remaining_ms: u64 = 0u64
+    pub closed: bool = false
+    pub observer_ended: bool = false
+    pub waiters_pending: u64 = 0u64
+    pub reports: Map<str, Vec<PubReportEntry>> = Map.new()
+    pub dropped_keys: Vec<str> = []
+    pub next_generation: u64 = 1u64
+    priv published_seen: Option<PubObservation> = .None
+    priv pending_seen: Option<PubObservation> = .None
+    priv last_good: Map<str, str> = Map.new()
+    priv held_layer: Map<str, str> = Map.new()
+    priv changing: bool = false
+    priv unstable_count: u64 = 0u64
+    priv last_extra_problems: Vec<PubProblem> = []
+}
+
+pub fn ConfigPublisher.new(name: str, pi_source_key: str) -> ConfigPublisher {
+    ConfigPublisher { name: name.clone(), pi_source_key: pi_source_key.clone() }
+}
+
+pub fn ConfigPublisher.is_current(p: ConfigPublisher, generation: u64) -> bool {
+    if p.closed { return false }
+    match p.state {
+        .Some(st) => st.generation == generation
+        .None => false
+    }
+}
+
+pub fn ConfigPublisher.quiet(p: ConfigPublisher) -> bool {
+    !p.observing && !p.again && !p.timer_armed
+}
+
+pub fn ConfigPublisher.request(mut p: ConfigPublisher) -> bool {
+    if p.closed { return false }
+    if p.observing {
+        p.again = true
+        return false
+    }
+    if p.timer_armed { return false }
+    p.observing = true
+    true
+}
+
+pub fn ConfigPublisher.begin_settled_wait(mut p: ConfigPublisher) -> bool {
+    if p.closed { return false }
+    p.waiters_pending += 1u64
+    if p.observing {
+        p.again = true
+        return false
+    }
+    if p.timer_armed {
+        return false
+    }
+    p.observing = true
+    true
+}
+
+priv fn pub_build_layer(
+    mut p: ConfigPublisher,
+    layer: str,
+    seen: PubLayerSeen,
+    mut problems: Vec<PubProblem>,
+    merged_schema_ok: bool,
+) -> PubLayerState {
+    let prefix = "$layer\n"
+    let present: Set<str> = Set.new()
+    let unlisted: Vec<str> = []
+    for i in 0..seen.sources.len() {
+        let s = seen.sources[i]
+        let _ = present.insert("$prefix${s.key}")
+        if s.outcome is .Unreadable { .. } {
+            unlisted.push("$prefix${s.key}/")
+        }
+    }
+    // Remove last-good values for confirmed-absent sources (except those under an unlistable drop-in folder).
+    let lg_view = p.last_good.keys_view()
+    let lg_keys: Vec<str> = []
+    for i in 0..lg_view.len() { lg_keys.push(lg_view[i].clone()) }
+    for i in 0..lg_keys.len() {
+        let k = lg_keys[i]
+        if k.starts_with(prefix) && !present.contains(k) && !pub_key_under_unlisted(k, unlisted.view_of()) {
+            let _ = p.last_good.remove(k)
+        }
+    }
+    if seen.sources.is_empty() {
+        let _ = p.held_layer.remove(layer)
+        return .Absent
+    }
+    let reads: Vec<PubSourceRead> = []
+    let layer_probs: Vec<PubProblem> = []
+    let missing_good = false
+    for i in 0..seen.sources.len() {
+        let s = seen.sources[i]
+        let full_key = "$prefix${s.key}"
+        match s.outcome {
+            .Good { value_json, .. } => {
+                p.last_good.insert(full_key, value_json.clone())
+                reads.push(PubSourceRead { source_key: s.key.clone(), value_json: value_json.clone(), kept: false })
+            }
+            .Bad { problems: bprobs, .. } => {
+                let last_opt = p.last_good.lookup(full_key)
+                let applied = match last_opt {
+                    .Some(lg) => {
+                        reads.push(PubSourceRead { source_key: s.key.clone(), value_json: lg, kept: true })
+                        "last-good"
+                    }
+                    .None => {
+                        missing_good = true
+                        if p.held_layer.contains(layer) { "held" } else { "left-out" }
+                    }
+                }
+                for j in 0..bprobs.len() {
+                    let bp = bprobs[j]
+                    layer_probs.push(PubProblem {
+                        layer: layer.clone(),
+                        source_key: s.key.clone(),
+                        kind: bp.kind.clone(),
+                        text: bp.text.clone(),
+                        applied: applied.clone(),
+                    })
+                }
+            }
+            .Unreadable { cause, text } => {
+                missing_good = true
+                let applied = if p.held_layer.contains(layer) { "held" } else { "left-out" }
+                layer_probs.push(PubProblem {
+                    layer: layer.clone(),
+                    source_key: s.key.clone(),
+                    kind: cause.clone(),
+                    text: text.clone(),
+                    applied,
+                })
+            }
+        }
+    }
+    for i in 0..layer_probs.len() {
+        problems.push(layer_probs[i].clone())
+    }
+    if missing_good {
+        let held = p.held_layer.lookup(layer)
+        return .Unreadable { problems: layer_probs, held_json: held }
+    }
+    let merged = reads[0].value_json.clone()
+    for i in 1u64..reads.len() {
+        merged = pub_merge_json(merged, reads[i].value_json)
+    }
+    if reads.len() > 1u64 && !merged_schema_ok {
+        let applied = if p.held_layer.contains(layer) { "held" } else { "left-out" }
+        let last_src = reads[reads.len() - 1u64].source_key.clone()
+        let sp = PubProblem {
+            layer: layer.clone(),
+            source_key: last_src,
+            kind: "schema",
+            text: "the layer's files together: does not match schema",
+            applied,
+        }
+        problems.push(sp.clone())
+        let held = p.held_layer.lookup(layer)
+        return .Unreadable { problems: [sp], held_json: held }
+    }
+    p.held_layer.insert(layer.clone(), merged.clone())
+    .Read { value_json: merged, sources: reads }
+}
+
+priv fn pub_arm_timer(mut p: ConfigPublisher) -> () {
+    p.timer_armed = true
+    p.timer_remaining_ms = CONFIG_SETTLE_MS
+}
+
+priv fn pub_settle_waiters(mut p: ConfigPublisher) -> () {
+    p.waiters_pending = 0u64
+}
+
+priv fn pub_keeps_changing(mut p: ConfigPublisher) -> () {
+    let text = "the file keeps changing"
+    if p.state is .Some(before) {
+        for i in 0..before.problems.len() {
+            if before.problems[i].text == text {
+                pub_settle_waiters(mut p)
+                return
+            }
+        }
+    }
+    p.changing = true
+    let prob = PubProblem {
+        layer: "pi",
+        source_key: p.pi_source_key.clone(),
+        kind: "unreadable",
+        text,
+        applied: "held",
+    }
+    let gen = p.next_generation
+    p.next_generation += 1u64
+    let (admin_l, pi_l, probs): (PubLayerState, PubLayerState, Vec<PubProblem>) = match p.state {
+        .Some(before) => {
+            let ps = before.problems.clone()
+            ps.push(prob)
+            (before.admin.clone(), before.pi.clone(), ps)
+        }
+        .None => {
+            let ah = p.held_layer.lookup("admin")
+            let ph = p.held_layer.lookup("pi")
+            (
+                .Unreadable { problems: [prob.clone()], held_json: ah },
+                .Unreadable { problems: [prob.clone()], held_json: ph },
+                [prob],
+            )
+        }
+    }
+    p.reports.clear()
+    p.state = .Some(PubState {
+        name: p.name.clone(),
+        generation: gen,
+        admin: admin_l,
+        pi: pi_l,
+        problems: probs,
+    })
+    p.published_count += 1u64
+    pub_settle_waiters(mut p)
+}
+
+/// Completes the in-flight observation. Returns `true` if the publisher immediately wants
+/// another observation (because a request arrived while it ran — overtaken observation dropped).
+pub fn ConfigPublisher.complete_observation(
+    mut p: ConfigPublisher,
+    obs: PubObservation,
+    extra_problems: [PubProblem] = [],
+    merged_schema_ok: bool = true,
+) -> bool {
+    if p.closed {
+        p.observing = false
+        p.again = false
+        return false
+    }
+    p.observations += 1u64
+    p.observing = false
+    if p.again {
+        p.again = false
+        p.observing = true
+        return true
+    }
+    match obs {
+        .Unstable => {
+            p.unstable_count += 1u64
+            if p.unstable_count >= 2u64 {
+                pub_keeps_changing(mut p)
+            }
+            pub_arm_timer(mut p)
+            false
+        }
+        .Stable { admin, pi } => {
+            p.unstable_count = 0u64
+            let same_extra = extra_problems.len() == p.last_extra_problems.len()
+            if same_extra {
+                for i in 0..extra_problems.len() {
+                    if extra_problems[i] != p.last_extra_problems[i] {
+                        same_extra = false
+                        break
+                    }
+                }
+            }
+            if !p.changing && same_extra {
+                if p.published_seen is .Some(prev) {
+                    if pub_same_observation(prev, obs) {
+                        p.pending_seen = .None
+                        pub_settle_waiters(mut p)
+                        return false
+                    }
+                }
+            }
+            let (prev_admin, prev_pi): (Option<PubLayerSeen>, Option<PubLayerSeen>) = match p.published_seen {
+                .Some(.Stable { admin: pa, pi: pp }) => (.Some(pa.clone()), .Some(pp.clone()))
+                _ => (.None, .None)
+            }
+            let needs_settle = pub_needs_settle_layer(prev_admin, admin) || pub_needs_settle_layer(prev_pi, pi)
+            if needs_settle {
+                let confirmed = match p.pending_seen {
+                    .Some(pend) => pub_same_observation(pend, obs)
+                    .None => false
+                }
+                if !confirmed {
+                    p.pending_seen = .Some(obs.clone())
+                    pub_arm_timer(mut p)
+                    return false
+                }
+            }
+            p.pending_seen = .None
+            let probs: Vec<PubProblem> = []
+            for i in 0..extra_problems.len() {
+                probs.push(extra_problems[i].clone())
+            }
+            let admin_state = pub_build_layer(mut p, "admin", admin, mut probs, merged_schema_ok)
+            let pi_state = pub_build_layer(mut p, "pi", pi, mut probs, merged_schema_ok)
+            p.published_seen = .Some(obs.clone())
+            p.last_extra_problems = []
+            for i in 0..extra_problems.len() {
+                p.last_extra_problems.push(extra_problems[i].clone())
+            }
+            p.changing = false
+            p.dropped_keys = if pi.sources.is_empty() {
+                []
+            } else {
+                match pi.sources[0].outcome {
+                    .Good { dropped, .. } => dropped.clone()
+                    _ => p.dropped_keys.clone()
+                }
+            }
+            let gen = p.next_generation
+            p.next_generation += 1u64
+            p.reports.clear()
+            p.state = .Some(PubState {
+                name: p.name.clone(),
+                generation: gen,
+                admin: admin_state,
+                pi: pi_state,
+                problems: probs,
+            })
+            p.published_count += 1u64
+            pub_settle_waiters(mut p)
+            false
+        }
+    }
+}
+
+/// Advances the settle timer by `elapsed_ms`. Returns `true` if the timer fired and started an observation.
+pub fn ConfigPublisher.tick(mut p: ConfigPublisher, elapsed_ms: u64) -> bool {
+    if p.closed || !p.timer_armed { return false }
+    if elapsed_ms >= p.timer_remaining_ms {
+        p.timer_armed = false
+        p.timer_remaining_ms = 0u64
+        p.request()
+    } else {
+        p.timer_remaining_ms -= elapsed_ms
+        false
+    }
+}
+
+pub fn ConfigPublisher.report(
+    mut p: ConfigPublisher,
+    generation: u64,
+    reporter: str,
+    entries: [PubReportEntry],
+) -> bool {
+    if !p.is_current(generation) { return false }
+    let copied: Vec<PubReportEntry> = []
+    for i in 0..entries.len() {
+        copied.push(entries[i].clone())
+    }
+    p.reports.insert(reporter.clone(), copied)
+    true
+}
+
+pub fn ConfigPublisher.close(mut p: ConfigPublisher) -> () {
+    if p.closed { return }
+    p.closed = true
+    p.timer_armed = false
+    p.timer_remaining_ms = 0u64
+    p.observer_ended = true
+    p.reports.clear()
+    pub_settle_waiters(mut p)
+}

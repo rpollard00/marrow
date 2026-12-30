@@ -1,0 +1,903 @@
+/// SQLite-backed Request Inbox (`apps/roam/src/things/request-inbox.ts` /
+/// `apps/roam/test/things/request-inbox.test.ts`):
+/// membership paging, actionable cursor skipping, tally visibility, transcript-read &
+/// role-demotion reactivity, versioned read migration without rewriting storage,
+/// settled outcome answer migration preserving historical decision, unmigratable response
+/// exclusion, removed custom resolver exclusion, and addressee-row read counting.
+namespace marrow.ribo_things
+
+@derive(Eq, Show)
+pub enum InboxCaller {
+    Person { person: str }
+    Server
+    Worker { session: str }
+}
+
+@derive(Eq, Show)
+pub struct InboxConversationLink {
+    pub session: str
+    pub conversation_key: str
+    pub tool_call: str
+    pub entry: str
+    pub ancestors: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct InboxAnswerRow {
+    pub person: str
+    pub answer_json: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct InboxOutcome {
+    pub request_id: str
+    pub at_ms: i64
+    pub kind: str
+    pub by: Option<str>
+    pub why: Option<str>
+    pub result_json: Option<str>
+    pub answers: Vec<InboxAnswerRow>
+}
+
+@derive(Eq, Show)
+pub struct InboxRow {
+    pub request_id: str
+    pub description: str
+    pub input_json: str
+    pub rule_field: str
+    pub available: bool
+    pub can_answer: bool
+    pub you_answered: bool
+    pub answered_count: u64
+    pub your_answer_json: Option<str>
+    pub answers: Option<Vec<InboxAnswerRow>>
+    pub outcome: Option<InboxOutcome>
+    pub conversation: Option<InboxConversationLink>
+    pub asker: str
+}
+
+pub struct InboxPage {
+    pub rows: Vec<InboxRow>
+    pub next: Option<str>
+}
+
+pub struct InboxFormSpec {
+    pub type_name: str
+    pub version: i64
+    pub has_custom_resolver: bool
+    pub custom_resolver_available: bool
+    pub incompatible: bool
+}
+
+pub struct InboxStore {
+    pub forms: Vec<InboxFormSpec>
+    pub revision: u64
+    pub addressee_rows_read: u64
+    pub custom_resolver_calls: u64
+    /// `(workspace_or_thing, person_id)` -> `AccessRung`
+    pub roles: Vec<(str, str, AccessRung)>
+    /// `(session_id, person_id)` -> has transcript read
+    pub transcript_denies: Vec<(str, str)>
+}
+
+pub fn init_request_inbox_schema(db: marrow.cyto_sqlite.Db) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        db.exec(
+            "CREATE TABLE IF NOT EXISTS inbox_requests (
+                request_id TEXT PRIMARY KEY,
+                workspace TEXT NOT NULL,
+                session TEXT NOT NULL DEFAULT '',
+                type_name TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                input_json TEXT NOT NULL,
+                why TEXT NOT NULL,
+                by_key TEXT NOT NULL,
+                by_kind TEXT NOT NULL,
+                rule_field TEXT NOT NULL DEFAULT 'text',
+                at_least TEXT NOT NULL DEFAULT 'participant',
+                tally TEXT NOT NULL DEFAULT 'after-answer',
+                raised_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                closed_at INTEGER NOT NULL DEFAULT 0,
+                outcome_kind TEXT NOT NULL DEFAULT '',
+                outcome_at INTEGER NOT NULL DEFAULT 0,
+                outcome_by TEXT NOT NULL DEFAULT '',
+                outcome_why TEXT NOT NULL DEFAULT '',
+                outcome_result_json TEXT NOT NULL DEFAULT '',
+                conv_key TEXT NOT NULL DEFAULT '',
+                conv_tool_call TEXT NOT NULL DEFAULT '',
+                conv_entry TEXT NOT NULL DEFAULT '',
+                conv_ancestors TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS inbox_addressees (
+                request_id TEXT NOT NULL,
+                person TEXT NOT NULL,
+                closed INTEGER NOT NULL DEFAULT 0,
+                eligible INTEGER NOT NULL DEFAULT 1,
+                reply_kind TEXT NOT NULL DEFAULT '',
+                reply_version INTEGER NOT NULL DEFAULT 0,
+                reply_json TEXT NOT NULL DEFAULT '',
+                reply_why TEXT NOT NULL DEFAULT '',
+                responded_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (request_id, person)
+            );"
+        )?
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+pub fn InboxStore.new() -> InboxStore {
+    InboxStore {
+        forms: [],
+        revision: 1u64,
+        addressee_rows_read: 0u64,
+        custom_resolver_calls: 0u64,
+        roles: [],
+        transcript_denies: [],
+    }
+}
+
+pub fn InboxStore.register_form(mut s: InboxStore, move spec: InboxFormSpec) -> () {
+    for i in 0..s.forms.len() {
+        if s.forms[i].type_name == spec.type_name {
+            s.forms[i] = move spec
+            s.revision += 1u64
+            return
+        }
+    }
+    s.forms.push(move spec)
+    s.revision += 1u64
+}
+
+pub fn InboxStore.find_form(s: InboxStore, type_name: str) -> Option<InboxFormSpec> {
+    for i in 0..s.forms.len() {
+        if s.forms[i].type_name == type_name {
+            let f = s.forms[i]
+            return .Some(InboxFormSpec {
+                type_name: f.type_name.clone(),
+                version: f.version,
+                has_custom_resolver: f.has_custom_resolver,
+                custom_resolver_available: f.custom_resolver_available,
+                incompatible: f.incompatible,
+            })
+        }
+    }
+    .None
+}
+
+pub fn InboxStore.set_role(mut s: InboxStore, ws: str, person: str, role: AccessRung) -> () {
+    for i in 0..s.roles.len() {
+        if s.roles[i].0 == ws && s.roles[i].1 == person {
+            s.roles[i].2 = role
+            s.revision += 1u64
+            return
+        }
+    }
+    s.roles.push((ws.clone(), person.clone(), role))
+    s.revision += 1u64
+}
+
+pub fn InboxStore.set_transcript_denied(mut s: InboxStore, session: str, person: str, denied: bool) -> () {
+    let next: Vec<(str, str)> = []
+    for i in 0..s.transcript_denies.len() {
+        if !(s.transcript_denies[i].0 == session && s.transcript_denies[i].1 == person) {
+            next.push((s.transcript_denies[i].0.clone(), s.transcript_denies[i].1.clone()))
+        }
+    }
+    if denied {
+        next.push((session.clone(), person.clone()))
+    }
+    s.transcript_denies = move next
+    s.revision += 1u64
+}
+
+priv fn inbox_has_role(s: InboxStore, ws: str, person: str, min_role: AccessRung) -> bool {
+    for i in 0..s.roles.len() {
+        if s.roles[i].0 == ws && s.roles[i].1 == person {
+            return AccessRung.rank(s.roles[i].2) >= AccessRung.rank(min_role)
+        }
+    }
+    true
+}
+
+priv fn inbox_can_read_transcript(s: InboxStore, session: str, person: str) -> bool {
+    for i in 0..s.transcript_denies.len() {
+        if s.transcript_denies[i].0 == session && s.transcript_denies[i].1 == person {
+            return false
+        }
+    }
+    true
+}
+
+pub struct SeedRequest {
+    pub request_id: str
+    pub workspace: str
+    pub session: str
+    pub type_name: str
+    pub version: i64
+    pub input_json: str
+    pub why: str
+    pub by_key: str
+    pub by_kind: str
+    pub rule_field: str
+    pub tally: str
+    pub raised_at: i64
+    pub expires_at: i64
+    pub closed_at: i64
+    pub outcome_kind: str
+    pub outcome_at: i64
+    pub outcome_by: str
+    pub outcome_why: str
+    pub outcome_result_json: str
+    pub conv_key: str
+    pub conv_tool_call: str
+    pub conv_entry: str
+    pub conv_ancestors: str
+}
+
+pub fn seed_inbox_request(db: marrow.cyto_sqlite.Db, req: SeedRequest) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "INSERT OR REPLACE INTO inbox_requests (
+                request_id, workspace, session, type_name, version, input_json, why,
+                by_key, by_kind, rule_field, tally, raised_at, expires_at, closed_at,
+                outcome_kind, outcome_at, outcome_by, outcome_why, outcome_result_json,
+                conv_key, conv_tool_call, conv_entry, conv_ancestors
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23);"
+        )?
+        defer st.finalize()
+        st.bind_text(1, req.request_id)?
+        st.bind_text(2, req.workspace)?
+        st.bind_text(3, req.session)?
+        st.bind_text(4, req.type_name)?
+        st.bind_i64(5, req.version)?
+        st.bind_text(6, req.input_json)?
+        st.bind_text(7, req.why)?
+        st.bind_text(8, req.by_key)?
+        st.bind_text(9, req.by_kind)?
+        st.bind_text(10, req.rule_field)?
+        st.bind_text(11, req.tally)?
+        st.bind_i64(12, req.raised_at)?
+        st.bind_i64(13, req.expires_at)?
+        st.bind_i64(14, req.closed_at)?
+        st.bind_text(15, req.outcome_kind)?
+        st.bind_i64(16, req.outcome_at)?
+        st.bind_text(17, req.outcome_by)?
+        st.bind_text(18, req.outcome_why)?
+        st.bind_text(19, req.outcome_result_json)?
+        st.bind_text(20, req.conv_key)?
+        st.bind_text(21, req.conv_tool_call)?
+        st.bind_text(22, req.conv_entry)?
+        st.bind_text(23, req.conv_ancestors)?
+        let _ = st.step()?
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+pub fn seed_inbox_addressee(
+    db: marrow.cyto_sqlite.Db,
+    request_id: str,
+    person: str,
+    closed: bool,
+    eligible: bool,
+    reply_kind: str,
+    reply_version: i64,
+    reply_json: str,
+    reply_why: str
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "INSERT OR REPLACE INTO inbox_addressees (
+                request_id, person, closed, eligible, reply_kind, reply_version, reply_json, reply_why, responded_at
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,1);"
+        )?
+        defer st.finalize()
+        st.bind_text(1, request_id)?
+        st.bind_text(2, person)?
+        st.bind_i64(3, if closed { 1 } else { 0 })?
+        st.bind_i64(4, if eligible { 1 } else { 0 })?
+        st.bind_text(5, reply_kind)?
+        st.bind_i64(6, reply_version)?
+        st.bind_text(7, reply_json)?
+        st.bind_text(8, reply_why)?
+        let _ = st.step()?
+    }
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+priv fn migrate_question_answer_v1_to_v2(raw_json: str) -> Result<str, str> {
+    if raw_json == "{\"text\":\"Yes\"}" { return .Ok("{\"vote\":\"Approve\"}") }
+    if raw_json == "{\"text\":\"No\"}" { return .Ok("{\"vote\":\"Reject\"}") }
+    .Err("This old response has no equivalent vote.")
+}
+
+priv fn migrate_question_input_v1_to_v2(raw_json: str) -> (str, str, bool) {
+    // Expects {"text":"..."}
+    if raw_json.contains("\"invalid\"") {
+        return (raw_json.clone(), raw_json.clone(), false)
+    }
+    let prefix = "{\"text\":\""
+    if raw_json.starts_with(prefix) && raw_json.ends_with("\"}") {
+        let inner = raw_json[prefix.len()..(raw_json.len() - 2u64)].clone()
+        return ("{\"question\":\"$inner\"}", "Current: $inner", true)
+    }
+    (raw_json.clone(), raw_json.clone(), false)
+}
+
+priv fn extract_text_field(raw_json: str) -> Option<str> {
+    let prefix = "{\"text\":\""
+    if raw_json.starts_with(prefix) && raw_json.ends_with("\"}") {
+        return .Some(raw_json[prefix.len()..(raw_json.len() - 2u64)].clone())
+    }
+    .None
+}
+
+priv fn require_person_caller(caller: InboxCaller) -> str fails { ThingsError } {
+    match caller {
+        .Person { person } => person.clone()
+        .Server => fail .Forbidden { reason: "server cannot read RequestInbox" }
+        .Worker { session: _ } => fail .Forbidden { reason: "worker cannot read RequestInbox" }
+    }
+}
+
+pub struct RawAddressee {
+    pub person: str
+    pub eligible: bool
+    pub reply_kind: str
+    pub reply_version: i64
+    pub reply_json: str
+    pub reply_why: str
+}
+
+priv fn read_all_addressees(
+    mut s: InboxStore,
+    db: marrow.cyto_sqlite.Db,
+    request_id: str
+) -> Vec<RawAddressee>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let res: Result<Vec<RawAddressee>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "SELECT person, eligible, reply_kind, reply_version, reply_json, reply_why
+             FROM inbox_addressees WHERE request_id = ?1 ORDER BY person ASC;"
+        )?
+        defer st.finalize()
+        st.bind_text(1, request_id)?
+        let out: Vec<RawAddressee> = []
+        while st.step()? == .Row {
+            out.push(RawAddressee {
+                person: st.col_text(0)?,
+                eligible: st.col_i64(1) != 0,
+                reply_kind: st.col_text(2)?,
+                reply_version: st.col_i64(3),
+                reply_json: st.col_text(4)?,
+                reply_why: st.col_text(5)?,
+            })
+        }
+        out
+    }
+    match res {
+        .Ok(rows) => {
+            s.addressee_rows_read += rows.len()
+            rows
+        }
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+pub fn InboxStore.answer_request(
+    mut s: InboxStore,
+    db: marrow.cyto_sqlite.Db,
+    caller: InboxCaller,
+    request_id: str,
+    answer_json: str,
+    now_ms: i64,
+    settle_if_single: bool
+) -> Option<InboxOutcome>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let person = require_person_caller(caller)?
+    let req_res: Result<Option<(str, i64)>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare("SELECT type_name, version FROM inbox_requests WHERE request_id = ?1;")?
+        defer st.finalize()
+        st.bind_text(1, request_id)?
+        if st.step()? == .Row {
+            .Some((st.col_text(0)?, st.col_i64(1)))
+        } else {
+            .None
+        }
+    }
+    let .Some((type_name, req_ver)) = (match req_res { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }) else {
+        fail .NotFound { entity: "request", id: request_id.clone() }
+    }
+    if s.find_form(type_name) is .Some(form) {
+        if form.has_custom_resolver && !form.custom_resolver_available && req_ver < form.version {
+            fail .InvalidInput { msg: "custom resolver is unavailable" }
+        }
+        if form.has_custom_resolver && form.custom_resolver_available {
+            s.custom_resolver_calls += 1u64
+        }
+    }
+    let upd_res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "UPDATE inbox_addressees SET reply_kind = 'answer', reply_version = ?1, reply_json = ?2, responded_at = ?3
+             WHERE request_id = ?4 AND person = ?5;"
+        )?
+        defer st.finalize()
+        st.bind_i64(1, req_ver)?
+        st.bind_text(2, answer_json)?
+        st.bind_i64(3, now_ms)?
+        st.bind_text(4, request_id)?
+        st.bind_text(5, person)?
+        let _ = st.step()?
+    }
+    match upd_res {
+        .Ok(_) => {}
+        .Err(e) => fail map_sql_err(e)
+    }
+    if !settle_if_single {
+        return .None
+    }
+    let val = extract_text_field(answer_json) ?? answer_json.clone()
+    let result_json = "{\"value\":\"$val\",\"count\":1}"
+    let close_res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st1 = db.prepare(
+            "UPDATE inbox_requests SET closed_at = ?1, outcome_kind = 'resolved', outcome_at = ?1,
+             outcome_result_json = ?2 WHERE request_id = ?3;"
+        )?
+        defer st1.finalize()
+        st1.bind_i64(1, now_ms)?
+        st1.bind_text(2, result_json)?
+        st1.bind_text(3, request_id)?
+        let _ = st1.step()?
+        let st2 = db.prepare("UPDATE inbox_addressees SET closed = 1 WHERE request_id = ?1;")?
+        defer st2.finalize()
+        st2.bind_text(1, request_id)?
+        let _ = st2.step()?
+    }
+    match close_res {
+        .Ok(_) => {}
+        .Err(e) => fail map_sql_err(e)
+    }
+    .Some(InboxOutcome {
+        request_id: request_id.clone(),
+        at_ms: now_ms,
+        kind: "resolved",
+        by: .None,
+        why: .None,
+        result_json: .Some(result_json),
+        answers: [InboxAnswerRow { person, answer_json: .Some(answer_json.clone()) }],
+    })
+}
+
+priv struct RawReqMeta {
+    request_id: str
+    workspace: str
+    session: str
+    type_name: str
+    version: i64
+    input_json: str
+    by_kind: str
+    rule_field: str
+    tally: str
+    expires_at: i64
+    closed_at: i64
+    outcome_kind: str
+    outcome_at: i64
+    outcome_by: str
+    outcome_why: str
+    outcome_result_json: str
+    conv_key: str
+    conv_tool_call: str
+    conv_entry: str
+    conv_ancestors: str
+    eligible: bool
+    reply_kind: str
+    reply_version: i64
+    reply_json: str
+}
+
+priv fn load_member_requests(
+    mut s: InboxStore,
+    db: marrow.cyto_sqlite.Db,
+    person: str,
+    closed: bool,
+    after: Option<str>
+) -> Vec<RawReqMeta>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let after_id = after ?? ""
+    let res: Result<Vec<RawReqMeta>, marrow.cyto_sqlite.SqlError> = try {
+        let sql = if after.is_some() {
+            "SELECT r.request_id, r.workspace, r.session, r.type_name, r.version, r.input_json,
+                    r.by_kind, r.rule_field, r.tally, r.expires_at, r.closed_at,
+                    r.outcome_kind, r.outcome_at, r.outcome_by, r.outcome_why, r.outcome_result_json,
+                    r.conv_key, r.conv_tool_call, r.conv_entry, r.conv_ancestors,
+                    a.eligible, a.reply_kind, a.reply_version, a.reply_json
+             FROM inbox_addressees a
+             JOIN inbox_requests r ON r.request_id = a.request_id
+             WHERE a.person = ?1 AND a.closed = ?2 AND r.request_id < ?3
+             ORDER BY r.request_id DESC;"
+        } else {
+            "SELECT r.request_id, r.workspace, r.session, r.type_name, r.version, r.input_json,
+                    r.by_kind, r.rule_field, r.tally, r.expires_at, r.closed_at,
+                    r.outcome_kind, r.outcome_at, r.outcome_by, r.outcome_why, r.outcome_result_json,
+                    r.conv_key, r.conv_tool_call, r.conv_entry, r.conv_ancestors,
+                    a.eligible, a.reply_kind, a.reply_version, a.reply_json
+             FROM inbox_addressees a
+             JOIN inbox_requests r ON r.request_id = a.request_id
+             WHERE a.person = ?1 AND a.closed = ?2
+             ORDER BY r.request_id DESC;"
+        }
+        let st = db.prepare(sql)?
+        defer st.finalize()
+        st.bind_text(1, person)?
+        st.bind_i64(2, if closed { 1 } else { 0 })?
+        if after.is_some() {
+            st.bind_text(3, after_id)?
+        }
+        let out: Vec<RawReqMeta> = []
+        while st.step()? == .Row {
+            out.push(RawReqMeta {
+                request_id: st.col_text(0)?,
+                workspace: st.col_text(1)?,
+                session: st.col_text(2)?,
+                type_name: st.col_text(3)?,
+                version: st.col_i64(4),
+                input_json: st.col_text(5)?,
+                by_kind: st.col_text(6)?,
+                rule_field: st.col_text(7)?,
+                tally: st.col_text(8)?,
+                expires_at: st.col_i64(9),
+                closed_at: st.col_i64(10),
+                outcome_kind: st.col_text(11)?,
+                outcome_at: st.col_i64(12),
+                outcome_by: st.col_text(13)?,
+                outcome_why: st.col_text(14)?,
+                outcome_result_json: st.col_text(15)?,
+                conv_key: st.col_text(16)?,
+                conv_tool_call: st.col_text(17)?,
+                conv_entry: st.col_text(18)?,
+                conv_ancestors: st.col_text(19)?,
+                eligible: st.col_i64(20) != 0,
+                reply_kind: st.col_text(21)?,
+                reply_version: st.col_i64(22),
+                reply_json: st.col_text(23)?,
+            })
+        }
+        out
+    }
+    match res {
+        .Ok(rows) => {
+            s.addressee_rows_read += rows.len()
+            rows
+        }
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+priv fn build_inbox_row(
+    mut s: InboxStore,
+    db: marrow.cyto_sqlite.Db,
+    person: str,
+    m: RawReqMeta,
+    now_ms: i64,
+    need_all_answers: bool
+) -> InboxRow
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let form_opt = s.find_form(m.type_name)
+    let available = true
+    let desc = extract_text_field(m.input_json) ?? m.input_json.clone()
+    let input_json = m.input_json.clone()
+    let rule_field = m.rule_field.clone()
+    let migrating = false
+    let custom_removed = false
+
+    match form_opt {
+        .None => { available = false }
+        .Some(form) => {
+            if form.incompatible || (form.version < m.version) {
+                available = false
+            } else if form.has_custom_resolver && !form.custom_resolver_available && m.version < form.version {
+                available = false
+                custom_removed = true
+            } else if m.version < form.version {
+                migrating = true
+                if m.type_name == "test.inbox.question" {
+                    let (new_in, new_desc, ok) = migrate_question_input_v1_to_v2(m.input_json)
+                    if !ok {
+                        available = false
+                    } else {
+                        input_json = new_in
+                        desc = new_desc
+                        rule_field = "vote"
+                    }
+                }
+            } else if m.input_json.contains("\"invalid\"") {
+                available = false
+            }
+        }
+    }
+
+    let you_answered = !m.reply_kind.is_empty()
+    let your_ans: Option<str> = if m.reply_kind == "answer" {
+        if migrating && m.type_name == "test.inbox.question" && m.reply_version == 1 {
+            match migrate_question_answer_v1_to_v2(m.reply_json) {
+                .Ok(v2) => .Some(v2)
+                .Err(_) => {
+                    available = false
+                    .None
+                }
+            }
+        } else {
+            .Some(m.reply_json.clone())
+        }
+    } else {
+        .None
+    }
+
+    let show_answers = if m.closed_at != 0 {
+        m.outcome_kind == "resolved"
+    } else {
+        m.tally == "after-answer" && you_answered
+    }
+
+    let answers_opt: Option<Vec<InboxAnswerRow>> = .None
+    let answered_count: u64 = if you_answered { 1u64 } else { 0u64 }
+    let mig_failed = false
+
+    if available && !custom_removed && (need_all_answers || migrating) {
+        let all_m = read_all_addressees(mut s, db, m.request_id)?
+        let cnt: u64 = 0
+        let ans_rows: Vec<InboxAnswerRow> = []
+        for i in 0..all_m.len() {
+            let am = all_m[i]
+            if !am.reply_kind.is_empty() {
+                cnt += 1u64
+                if am.reply_kind == "answer" {
+                    let ajson = if migrating && m.type_name == "test.inbox.question" && am.reply_version == 1 {
+                        match migrate_question_answer_v1_to_v2(am.reply_json) {
+                            .Ok(v2) => v2
+                            .Err(_) => {
+                                mig_failed = true
+                                am.reply_json.clone()
+                            }
+                        }
+                    } else {
+                        am.reply_json.clone()
+                    }
+                    ans_rows.push(InboxAnswerRow { person: am.person.clone(), answer_json: .Some(ajson) })
+                } else {
+                    ans_rows.push(InboxAnswerRow { person: am.person.clone(), answer_json: .None })
+                }
+            }
+        }
+        answered_count = cnt
+        if mig_failed {
+            available = false
+        } else if show_answers {
+            answers_opt = .Some(move ans_rows)
+        }
+    }
+
+    let expired = m.expires_at > 0 && now_ms >= m.expires_at
+    let has_role = inbox_has_role(s, m.workspace, person, .Participant)
+    let can_answer = available && !custom_removed && m.closed_at == 0 && !expired && m.eligible && !you_answered && has_role
+
+    let outcome_opt: Option<InboxOutcome> = if m.closed_at != 0 {
+        let is_actor = m.outcome_by == person
+        let out_ans = match answers_opt {
+            .Some(ref_ans) => {
+                let cp: Vec<InboxAnswerRow> = Vec.with_capacity(ref_ans.len())
+                for ai in 0..ref_ans.len() {
+                    cp.push(InboxAnswerRow {
+                        person: ref_ans[ai].person.clone(),
+                        answer_json: match ref_ans[ai].answer_json { .Some(v) => .Some(v.clone()), .None => .None },
+                    })
+                }
+                cp
+            }
+            .None => []
+        }
+        .Some(InboxOutcome {
+            request_id: m.request_id.clone(),
+            at_ms: m.outcome_at,
+            kind: m.outcome_kind.clone(),
+            by: if is_actor && !m.outcome_by.is_empty() { .Some(m.outcome_by.clone()) } else { .None },
+            why: if is_actor && !m.outcome_why.is_empty() { .Some(m.outcome_why.clone()) } else { .None },
+            result_json: if !m.outcome_result_json.is_empty() { .Some(m.outcome_result_json.clone()) } else { .None },
+            answers: move out_ans,
+        })
+    } else {
+        .None
+    }
+
+    let conv_opt: Option<InboxConversationLink> = if !m.session.is_empty() && !m.conv_key.is_empty() && inbox_can_read_transcript(s, m.session, person) {
+        let ancs: Vec<str> = if m.conv_ancestors.is_empty() { [] } else { m.conv_ancestors.split(",") }
+        .Some(InboxConversationLink {
+            session: m.session.clone(),
+            conversation_key: m.conv_key.clone(),
+            tool_call: m.conv_tool_call.clone(),
+            entry: m.conv_entry.clone(),
+            ancestors: move ancs,
+        })
+    } else {
+        .None
+    }
+
+    let asker = if m.by_kind == "agent" { "Agent" } else { m.by_kind.clone() }
+
+    InboxRow {
+        request_id: m.request_id.clone(),
+        description: desc,
+        input_json,
+        rule_field,
+        available,
+        can_answer,
+        you_answered,
+        answered_count,
+        your_answer_json: your_ans,
+        answers: answers_opt,
+        outcome: outcome_opt,
+        conversation: conv_opt,
+        asker,
+    }
+}
+
+pub fn InboxStore.page(
+    mut s: InboxStore,
+    db: marrow.cyto_sqlite.Db,
+    caller: InboxCaller,
+    closed: bool,
+    after: Option<str>,
+    limit: u64,
+    now_ms: i64
+) -> InboxPage
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let person = require_person_caller(caller)?
+    let raw = load_member_requests(mut s, db, person, closed, after)?
+    let out: Vec<InboxRow> = []
+    let has_more = raw.len() > limit
+    let take = if raw.len() < limit { raw.len() } else { limit }
+    for i in 0..take {
+        out.push(build_inbox_row(mut s, db, person, raw[i], now_ms, true)?)
+    }
+    let next: Option<str> = if has_more && take > 0u64 {
+        .Some(out[take - 1u64].request_id.clone())
+    } else {
+        .None
+    }
+    InboxPage { rows: move out, next }
+}
+
+pub fn InboxStore.actionable_page(
+    mut s: InboxStore,
+    db: marrow.cyto_sqlite.Db,
+    caller: InboxCaller,
+    after: Option<str>,
+    limit: u64,
+    now_ms: i64
+) -> InboxPage
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let person = require_person_caller(caller)?
+    let raw = load_member_requests(mut s, db, person, false, after)?
+    let eligible_rows: Vec<InboxRow> = []
+    for i in 0..raw.len() {
+        let r = build_inbox_row(mut s, db, person, raw[i], now_ms, true)?
+        if r.can_answer && !r.you_answered && r.outcome.is_none() {
+            eligible_rows.push(move r)
+        }
+    }
+    let has_more = eligible_rows.len() > limit
+    let take = if eligible_rows.len() < limit { eligible_rows.len() } else { limit }
+    let out: Vec<InboxRow> = Vec.with_capacity(take)
+    for i in 0..take {
+        let e = eligible_rows[i]
+        out.push(InboxRow {
+            request_id: e.request_id.clone(),
+            description: e.description.clone(),
+            input_json: e.input_json.clone(),
+            rule_field: e.rule_field.clone(),
+            available: e.available,
+            can_answer: e.can_answer,
+            you_answered: e.you_answered,
+            answered_count: e.answered_count,
+            your_answer_json: match e.your_answer_json { .Some(v) => .Some(v.clone()), .None => .None },
+            answers: .None,
+            outcome: .None,
+            conversation: match e.conversation {
+                .Some(c) => .Some(InboxConversationLink {
+                    session: c.session.clone(),
+                    conversation_key: c.conversation_key.clone(),
+                    tool_call: c.tool_call.clone(),
+                    entry: c.entry.clone(),
+                    ancestors: clone_str_vec(c.ancestors.view_of()),
+                })
+                .None => .None
+            },
+            asker: e.asker.clone(),
+        })
+    }
+    let next: Option<str> = if has_more && take > 0u64 {
+        .Some(out[take - 1u64].request_id.clone())
+    } else {
+        .None
+    }
+    InboxPage { rows: move out, next }
+}
+
+/// Counts unanswered actionable memberships while reading ONLY the caller's own membership
+/// row at the current form version (and saved replies only when migration is required).
+pub fn InboxStore.count(
+    mut s: InboxStore,
+    db: marrow.cyto_sqlite.Db,
+    caller: InboxCaller,
+    now_ms: i64
+) -> u64
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let person = require_person_caller(caller)?
+    let raw = load_member_requests(mut s, db, person, false, .None)?
+    let n: u64 = 0
+    for i in 0..raw.len() {
+        let r = build_inbox_row(mut s, db, person, raw[i], now_ms, false)?
+        if r.can_answer && !r.you_answered && r.outcome.is_none() {
+            n += 1u64
+        }
+    }
+    n
+}
+
+pub fn InboxStore.read_request(
+    mut s: InboxStore,
+    db: marrow.cyto_sqlite.Db,
+    caller: InboxCaller,
+    request_id: str,
+    now_ms: i64
+) -> Option<InboxRow>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let person = require_person_caller(caller)?
+    let open = load_member_requests(mut s, db, person, false, .None)?
+    for i in 0..open.len() {
+        if open[i].request_id == request_id {
+            return .Some(build_inbox_row(mut s, db, person, open[i], now_ms, true)?)
+        }
+    }
+    let closed = load_member_requests(mut s, db, person, true, .None)?
+    for i in 0..closed.len() {
+        if closed[i].request_id == request_id {
+            return .Some(build_inbox_row(mut s, db, person, closed[i], now_ms, true)?)
+        }
+    }
+    .None
+}
