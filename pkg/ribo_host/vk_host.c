@@ -2534,6 +2534,26 @@ void blood_host_headless_set_theme(uint64_t h, uint32_t light) {
     if (t) bp_vk_target_set_theme(t, light != 0);
 }
 
+uint32_t blood_host_window_upload_image(uint64_t h, uint32_t slot, const uint8_t *rgba,
+                                        uint64_t len, uint32_t w, uint32_t h_px) {
+    BpVkTarget *target = bp_wl_window_vk_target(h);
+    if (!target) return 0;
+    if (slot == 0) {
+        for (uint32_t i = 0; i < BP_MAX_IMAGES; i++) {
+            if (!target->textures[i].valid) {
+                slot = i + 1;
+                break;
+            }
+        }
+    }
+    return bp_vk_target_upload_image(target, slot, rgba, len, w, h_px);
+}
+
+void blood_host_window_release_image(uint64_t h, uint32_t slot) {
+    if (slot > 0 && slot <= BP_MAX_IMAGES)
+        bp_vk_target_release_image(bp_wl_window_vk_target(h), slot);
+}
+
 uint32_t blood_host_headless_upload_image(uint64_t h, uint32_t slot, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h_px) {
     BpVkTarget *t = bp_hl_get(h);
     return t ? bp_vk_target_upload_image(t, slot, rgba, len, w, h_px) : 0;

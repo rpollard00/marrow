@@ -62,6 +62,7 @@ struct BpWlWindow {
     double pointer_x;
     double pointer_y;
 
+    char *ime_preedit;
     char *dnd_payload;
     size_t dnd_payload_len;
     bool dnd_is_uris;
@@ -127,6 +128,7 @@ struct BpWlDisplay {
 
     BpWlWindow *ti_focus;
     char *ti_pending_preedit;
+    int32_t ti_preedit_cursor;
     char *ti_pending_commit;
     bool ti_has_preedit;
     bool ti_has_commit;
@@ -868,10 +870,11 @@ static void on_ti_leave(void *data, struct zwp_text_input_v3 *ti, struct wl_surf
 
 static void on_ti_preedit_string(void *data, struct zwp_text_input_v3 *ti,
                                  const char *text, int32_t cursor_begin, int32_t cursor_end) {
-    (void)ti; (void)cursor_begin; (void)cursor_end;
+    (void)ti; (void)cursor_end;
     BpWlDisplay *d = (BpWlDisplay *)data;
     free(d->ti_pending_preedit);
     d->ti_pending_preedit = text ? strdup(text) : NULL;
+    d->ti_preedit_cursor = cursor_begin;
     d->ti_has_preedit = true;
 }
 
@@ -898,8 +901,10 @@ static void on_ti_done(void *data, struct zwp_text_input_v3 *ti, uint32_t serial
             bp_win_push_ev(w, BP_EV_COMMIT, d->mods, (int32_t)strlen(d->ti_pending_commit), 0);
         }
         if (d->ti_has_preedit) {
-            int32_t plen = d->ti_pending_preedit ? (int32_t)strlen(d->ti_pending_preedit) : 0;
-            bp_win_push_ev(w, BP_EV_PREEDIT, d->mods, plen, 0);
+            free(w->ime_preedit);
+            w->ime_preedit = d->ti_pending_preedit;
+            d->ti_pending_preedit = NULL;
+            bp_win_push_ev(w, BP_EV_PREEDIT, d->mods, d->ti_preedit_cursor, 0);
         }
     }
     free(d->ti_pending_preedit); d->ti_pending_preedit = NULL; d->ti_has_preedit = false;
@@ -1204,6 +1209,8 @@ void bp_wl_display_shutdown(void) {
 }
 
 static void bp_wl_destroy_window_proxies(BpWlDisplay *d, BpWlWindow *w) {
+    free(w->ime_preedit);
+    w->ime_preedit = NULL;
     free(w->dnd_payload);
     w->dnd_payload = NULL;
     w->dnd_payload_len = 0;
@@ -1437,6 +1444,15 @@ void blood_host_window_set_cursor(uint64_t h, uint32_t cursor) {
     default: break;
     }
     wp_cursor_shape_device_v1_set_shape(g_wl->cursor_dev, g_wl->last_pointer_serial, shape);
+}
+
+uint64_t blood_host_window_ime_preedit(uint64_t h, uint8_t *out, uint64_t cap) {
+    BpWlWindow *w = bp_wl_get_win(h);
+    if (!w || !w->ime_preedit || !out) return 0u;
+    size_t len = strlen(w->ime_preedit);
+    if (len > cap) return 0u;
+    memcpy(out, w->ime_preedit, len);
+    return len;
 }
 
 void blood_host_window_set_ime_rect(uint64_t h, int32_t x, int32_t y, int32_t w_pt, int32_t h_pt) {
