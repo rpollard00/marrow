@@ -3330,7 +3330,7 @@ async function main() {
       const tool = after.tasks.find(t => t.id === pending.id);
       assert(tool?.status === "terminal" && tool.record.includes("Interrupted"), "unsafe tool was not interrupted");
       const results = llm.requests[before + 1].messages.filter(m => m.role === "tool" && m.tool_call_id === id);
-      assert(results.length === 1 && JSON.stringify(results).includes("not replayed"), "provider missing interrupted result");
+      assert(results.length === 1 && JSON.stringify(results).includes("may have partially run"), "provider missing interrupted result");
       assert(readFileSync(marker, "utf8") === "once\n", "replayed unsafe command");
       assert(after.tasks.every(t => t.status === "terminal"), "unfinished task after tool crash");
     });

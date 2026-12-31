@@ -1341,9 +1341,9 @@ async function batchTwo() {
     });
   });
 
-  await scenario("Unsupported offline flag returns usage before opening a TCP connection", async fixture => {
+  await scenario("Offline flag skips update before opening a TCP connection", async fixture => {
     await withTcpServer(socket => socket.destroy(), async (url, count) => {
-      fails(await fixture.cli(updateArgs(url, "--offline")), 2, /unknown option for 'marrow update': --offline/);
+      assert.match(ok(await fixture.cli(updateArgs(url, "--offline"))), /^Offline: update/);
       assert.equal(count(), 0);
       fails(await fixture.cli(updateArgs(url)), 1, /^update check failed: .*Network/);
       assert.equal(count(), 1);

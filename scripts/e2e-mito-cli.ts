@@ -3168,14 +3168,14 @@ await cliScenario("[#19054] Batch 9 -h exits after printing available options", 
   await batch9Help(fixture, "-h");
 });
 
-await cliScenario("[#19056] Batch 9 -p prints the reply and exits", async (fixture) => {
+await cliScenario("Batch 9 -p prints the reply and exits", async (fixture) => {
   const run = await batch9Cli(fixture, ["-p", ...modelArgs, "--no-session", "Say hi."]);
   assert.equal(run.code, 0, run.stderr);
   assert.equal(run.stdout.trim(), "loopback reply");
   assert.deepEqual(fixture.requests.map(userText), [["Say hi."]]);
 });
 
-await cliScenario("[#19059] Batch 9 --continue sends the latest saved transcript on the next turn", async (fixture) => {
+await cliScenario("Batch 9 --continue sends the latest saved transcript on the next turn", async (fixture) => {
   const seed = await batch9Cli(fixture, ["--print", ...modelArgs, "previous turn"]);
   assert.equal(seed.code, 0, seed.stderr);
   const run = await batch9Cli(fixture, ["--print", "--continue", "next turn"]);
@@ -3239,7 +3239,7 @@ await cliScenario("[#19074] Batch 9 --models cycles through the comma-separated 
   assert.deepEqual(replies.map(({ data }) => data.model.id), ["third", "second", "fixture"]);
 });
 
-await cliScenario("[#19077] Batch 9 invalid and empty output modes are rejected", async (fixture) => {
+await cliScenario("Batch 9 invalid and empty output modes are rejected", async (fixture) => {
   for (const mode of ["yaml", ""]) {
     const run = await batch9Cli(fixture, ["--mode", mode, "--version"]);
     assert.notEqual(run.code, 0);
@@ -3249,7 +3249,7 @@ await cliScenario("[#19077] Batch 9 invalid and empty output modes are rejected"
   }
 });
 
-await cliScenario("[#19079] Batch 9 --mode reports a missing value before another option", async (fixture) => {
+await cliScenario("Batch 9 --mode reports a missing value before another option", async (fixture) => {
   const run = await batch9Cli(fixture, ["--mode", "--version"]);
   assert.notEqual(run.code, 0);
   assert.match(run.stderr, /(?:--mode requires|missing value.*--mode)/i);
@@ -3319,7 +3319,7 @@ await cliScenario("[#19094] Batch 9 --no-mcp prevents configured MCP discovery",
   });
 });
 
-await cliScenario("[#19104] Batch 9 --no-prompt-templates suppresses auto-discovered templates", async (fixture) => {
+await cliScenario("Batch 9 --no-prompt-templates suppresses auto-discovered templates", async (fixture) => {
   const directory = join(fixture.agentDir, "prompts");
   mkdirSync(directory);
   writeFileSync(join(directory, "compose.md"), "Expand this template with $1.");
@@ -3390,7 +3390,7 @@ await cliScenario("[#19117] Batch 9 the old --ui-mode spelling remains available
   assert.deepEqual(fixture.requests, []);
 });
 
-await cliScenario("[#19118] Batch 9 --no-tools removes tools from the provider request", async (fixture) => {
+await cliScenario("Batch 9 --no-tools removes tools from the provider request", async (fixture) => {
   assert((await batch9Print(fixture, [])).includes("read"));
   assert.deepEqual(await batch9Print(fixture, ["--no-tools"]), []);
 });
@@ -3420,11 +3420,11 @@ await cliScenario("[#19122] Batch 9 --tools selects the exact built-in list", as
   assert.deepEqual(await batch9Print(fixture, ["--tools", "read,bash"]), ["bash", "read"]);
 });
 
-await cliScenario("[#19123] Batch 9 -t selects the exact built-in list", async (fixture) => {
+await cliScenario("Batch 9 -t selects the exact built-in list", async (fixture) => {
   assert.deepEqual(await batch9Print(fixture, ["-t", "read,bash"]), ["bash", "read"]);
 });
 
-await cliScenario("[#19124] Batch 9 tool modifiers add and remove named tools without replacing the list", async (fixture) => {
+await cliScenario("Batch 9 tool modifiers add and remove named tools without replacing the list", async (fixture) => {
   updateSettings(fixture, { defaultTools: ["read", "write"] });
   assert.deepEqual(await batch9Print(fixture, ["-t", "+codemode,-write"]), ["codemode", "read"]);
 });
@@ -3631,7 +3631,7 @@ await cliScenario("[#21741] Batch 9 token-limited compaction output is rejected 
   });
 });
 
-await cliScenario("[#18973] Batch 9 the configured agent directory is used without an override", async (fixture) => {
+await cliScenario("Batch 9 the configured agent directory is used without an override", async (fixture) => {
   const supplied = join(fixture.root, "configured-agent");
   renameSync(fixture.agentDir, supplied);
   const run = await batch9Cli(fixture, ["-p", ...modelArgs, "--session-id", "in-configured-dir", "hello"],
@@ -3751,7 +3751,7 @@ await cliScenario("[#21308] Batch 9 streaming bash results are deferred and beco
   });
 });
 
-await cliScenario("[#21309] Batch 9 bash executes in the session cwd and records the result", async (fixture) => {
+await cliScenario("Batch 9 bash executes in the session cwd and records the result", async (fixture) => {
   await withTimedRpc(fixture, async (rpc) => {
     writeFileSync(join(fixture.root, "shell-input.txt"), "hello");
     const result = await rpc.command<{ output: string; exitCode: number }>("bash", { command: "cat shell-input.txt" });
@@ -3780,7 +3780,7 @@ await cliScenario("[#21310] Batch 9 abort_bash cancels the running shell command
   });
 });
 
-await cliScenario("[#20964] Batch 9 repeated compaction projects only the newest summary", async (fixture) => {
+await cliScenario("Batch 9 repeated compaction projects only the newest summary", async (fixture) => {
   await withTimedRpc(fixture, async (rpc) => {
     await rpc.prompt("first");
     await rpc.prompt("second");
@@ -3941,7 +3941,7 @@ await cliScenario("[#21196] Batch 9 the legacy uiMode setting does not change th
   });
 });
 
-await cliScenario("[#21206] Batch 9 trusted project defaultTools replaces the global selection", async (fixture) => {
+await cliScenario("Batch 9 trusted project defaultTools replaces the global selection", async (fixture) => {
   updateSettings(fixture, { defaultTools: ["read", "bash"] });
   assert.deepEqual(await batch9Print(fixture, []), ["bash", "read"]);
   const project = join(fixture.root, ".pi");

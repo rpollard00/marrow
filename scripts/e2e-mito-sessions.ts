@@ -11587,7 +11587,7 @@ async function main() {
       return "the first system block is the prompt and the later block lists its instruction, section, and tool changes";
     });
 
-    await runScenario("[#19559] A compaction snapshot makes the next system record an update in export", async env => {
+    await runScenario("A compaction snapshot makes the next system record an update in export", async env => {
       const html = await exportRestoredHtml(env, [
         { ...savedCompaction("Checkpoint", "e1"), systemMessage: systemInstruction("Earlier prompt").message },
         systemInstruction("Later instructions"), user("Continue"),

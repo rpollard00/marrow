@@ -4488,7 +4488,7 @@ async function main() {
     const jumpForward = "\x1d";
     const jumpBackward = "\x1b\x1d";
     const hello = "hello world";
-    await live("wave12.editor.jump-forward-first [#24969]", async (s) => {
+    await live("wave12.editor.jump-forward-first", async (s) => {
       await s.write(hello + KEY.CTRL_A);
       await draft(s, hello, 3);
       await s.write(jumpForward + "o");
@@ -4496,8 +4496,8 @@ async function main() {
     });
 
     for (const [name, setup, jump, initial, destination, column] of [
-      ["forward-across-lines [#24971]", KEY.UP.repeat(2) + KEY.CTRL_A, jumpForward + "g", "abc", "ghi", 0],
-      ["backward-across-lines [#24973]", "", jumpBackward + "a", "ghi", "abc", 3],
+      ["forward-across-lines", KEY.UP.repeat(2) + KEY.CTRL_A, jumpForward + "g", "abc", "ghi", 0],
+      ["backward-across-lines", "", jumpBackward + "a", "ghi", "abc", 3],
     ] as const) {
       await live("wave12.editor.jump-" + name, async (s) => {
         const at = (line: string, col: number) =>
@@ -4510,14 +4510,14 @@ async function main() {
       });
     }
 
-    await live("wave12.editor.jump-cancel-forward [#24977]", async (s) => {
+    await live("wave12.editor.jump-cancel-forward", async (s) => {
       await s.write(hello + KEY.CTRL_A);
       await draft(s, hello, 3);
       await s.write(jumpForward.repeat(2) + "o");
       await draft(s, "ohello world", 4);
     });
 
-    await live("wave12.editor.jump-cancel-escape [#24978]", async (s) => {
+    await live("wave12.editor.jump-cancel-escape", async (s) => {
       await s.write(hello + KEY.CTRL_A + jumpForward);
       await draft(s, hello, 3);
       await s.write(KEY.ESC);
@@ -4527,7 +4527,7 @@ async function main() {
       await draft(s, "ohello world", 4);
     });
 
-    await live("wave12.editor.jump-case-sensitive [#24976]", async (s) => {
+    await live("wave12.editor.jump-case-sensitive", async (s) => {
       await s.write("Hello World" + KEY.CTRL_A);
       await draft(s, "Hello World", 3);
       await s.write(jumpForward + "h" + jumpForward + "w!");
@@ -4618,7 +4618,7 @@ async function main() {
     };
 
     for (const [name, input, path, files, wrongPath] of [
-      ["case-insensitive-query [#24758]", "@re", "README.md", [], ""],
+      ["case-insensitive-query", "@re", "README.md", [], ""],
       ["deep-path-disambiguation [#24761]", "@tui/src/auto", "packages/tui/src/autocomplete.ts",
         ["packages/tui/src/autocomplete.ts", "packages/ai/src/autocomplete.ts"], "packages/ai/src/autocomplete.ts"],
       ["middle-directory-query [#24762]", "@components/", "src/components/Button.tsx",

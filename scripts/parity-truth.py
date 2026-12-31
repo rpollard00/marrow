@@ -250,7 +250,8 @@ WRAPPERS = {
     "e2e-mito-tui-pty": {
         "live": "", "direct": "", "liveEditor": "",
         "batch6": "batch6.", "batch7": "batch7.", "batch7Resume": "batch7.resume.",
-        "batch8": "batch8.", "batch9": "batch9.",
+        "batch8": "batch8.", "batch9": "batch9.", "batch10": "batch10.",
+        "batch11": "batch11.", "batch12": "batch12.",
     },
 }
 INCLUDES = {"e2e-mito-tui-pty": ("e2e-mito-tui",)}
