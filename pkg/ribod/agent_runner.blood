@@ -1280,7 +1280,8 @@ priv fn run_durable_chat_core(
         // Shutdown stops transport only. Leave the interrupted attempt to
         // fenced startup recovery, preserving its task id and attempt budget.
         if st.interrupted && result.is_err() { return .None }
-        .Some(try h.finish_generation(task.id, turns, outcome, std.sys.Clock.wall().ns / 1_000_000))
+        let now = std.sys.Clock.wall().ns / 1_000_000
+        .Some(try settle_chat_generation(mut h, conv_id, task.id, st.live_id, cfg.model_id, turns, outcome, now))
     }
     let settled = settlement ?? fail .Ai { err: .Cancelled }
     let seq = match settled {
@@ -1803,6 +1804,125 @@ priv struct LiveDeltaObsState {
     changes: Vec<marrow.cyto_runtime.SessionEvent> = []
 }
 
+// Add the partial only to the generation's terminal write. The harness
+// retains its normal fencing, child cleanup, unanswered input and outbox.
+priv layer AbortedAnswer(task_id: marrow.cyto_core.TaskId, draft: marrow.cyto_core.EntryDraft,
+    assistant: marrow.cyto_core.DocumentRecord): marrow.cyto_store.DurableStore needs { marrow.cyto_store.DurableStore } {
+    fn commit_batch(req: marrow.cyto_store.BatchCommitRequest) -> marrow.cyto_store.BatchCommitResult
+        fails { marrow.cyto_store.StoreError } {
+        let batch = req.clone()
+        for i in 0..req.plans.len() {
+            let plan = req.plans[i]
+            if !plan.ops.any(|op| op is .PutTask { task } && task.id == task_id
+                && task.state is .Terminal { outcome: .Aborted { .. } }) { continue }
+            let entry = draft.clone()
+            for op in plan.ops {
+                if op is .AppendEntry { entry: prior } && prior.conversation_id == entry.conversation_id && prior.is_head {
+                    entry.parent_id = .Some(prior.id)
+                }
+            }
+            batch.plans[i].ops.push(.AppendEntry { entry })
+            batch.plans[i].ops.push(.PutDocument { doc: assistant.clone(), is_delta: false, content_json: assistant.value_json.clone() })
+            batch.plans[i].touched_docs.push(assistant.id)
+        }
+        marrow.cyto_store.DurableStore.commit_batch(batch)?
+    }
+    fn acquire_lease(owner_id: str, now_ms: i64, ttl_ms: i64) -> marrow.cyto_core.FenceToken fails { marrow.cyto_store.StoreError } {
+        marrow.cyto_store.DurableStore.acquire_lease(owner_id, now_ms, ttl_ms)?
+    }
+    fn heartbeat_lease(fence: marrow.cyto_core.FenceToken, owner_id: str, now_ms: i64, ttl_ms: i64) -> () fails { marrow.cyto_store.StoreError } {
+        marrow.cyto_store.DurableStore.heartbeat_lease(fence, owner_id, now_ms, ttl_ms)?
+    }
+    fn current_lease() -> Option<marrow.cyto_core.LeaseInfo> fails { marrow.cyto_store.StoreError } {
+        marrow.cyto_store.DurableStore.current_lease()?
+    }
+    fn snapshot() -> marrow.cyto_core.SnapshotView fails { marrow.cyto_store.StoreError } {
+        marrow.cyto_store.DurableStore.snapshot()?
+    }
+    fn allocate_id(record_type: str) -> u64 fails { marrow.cyto_store.StoreError } {
+        marrow.cyto_store.DurableStore.allocate_id(record_type)?
+    }
+    fn due_wakes(now_ms: i64, limit: u64) -> Vec<marrow.cyto_core.WakeEntry> fails { marrow.cyto_store.StoreError } {
+        marrow.cyto_store.DurableStore.due_wakes(now_ms, limit)?
+    }
+    fn next_wake_ms() -> Option<i64> fails { marrow.cyto_store.StoreError } {
+        marrow.cyto_store.DurableStore.next_wake_ms()?
+    }
+    fn signal_waiters(signal_key: str) -> Vec<marrow.cyto_core.SignalWaitEntry> fails { marrow.cyto_store.StoreError } {
+        marrow.cyto_store.DurableStore.signal_waiters(signal_key)?
+    }
+    fn pending_outbox(limit: u64) -> Vec<marrow.cyto_core.OutboxEvent> fails { marrow.cyto_store.StoreError } {
+        marrow.cyto_store.DurableStore.pending_outbox(limit)?
+    }
+    fn ack_outbox(
+        ids: Vec<marrow.cyto_core.OutboxId>,
+        fence: marrow.cyto_core.FenceToken,
+        owner_id: str,
+        now_ms: i64,
+        ttl_ms: i64
+    ) -> () fails { marrow.cyto_store.StoreError } {
+        marrow.cyto_store.DurableStore.ack_outbox(ids, fence, owner_id, now_ms, ttl_ms)?
+    }
+}
+
+priv fn settle_chat_generation(mut h: marrow.cyto_runtime.DurableHarness, cid: marrow.cyto_core.ConversationId,
+    task: marrow.cyto_core.TaskId, live_id: Option<marrow.cyto_core.DocumentId>, model: str, turns: u32,
+    outcome: marrow.cyto_core.TaskOutcome, now: i64)
+    -> u64 needs { marrow.cyto_store.DurableStore } fails { marrow.cyto_runtime.RuntimeError } {
+    if outcome is .Aborted { .. } && live_id is .Some(doc)
+        && aborted_partial(h, cid, task, doc, model, now)? is .Some((draft, assistant)) {
+        let end = provide { AbortedAnswer(task, draft, assistant) } {
+            h.finish_generation(task, turns, outcome, now)?
+        }
+        let seq = marrow.cyto_core.CommitSeq.new(end)
+        h.session.coord.queue_watch_events([
+            .EntryAppended { conversation_id: cid, entry_id: draft.id, kind: draft.kind, seq },
+            .DocumentChanged { doc_id: assistant.id, kind: assistant.kind, scope: assistant.scope, key: assistant.key,
+                version: assistant.version, retired: false, value_json: assistant.value_json, seq }
+        ])
+        return end
+    }
+    h.finish_generation(task, turns, outcome, now)?
+}
+
+priv fn aborted_partial(h: marrow.cyto_runtime.DurableHarness, cid: marrow.cyto_core.ConversationId,
+    task: marrow.cyto_core.TaskId, doc: marrow.cyto_core.DocumentId, model: str, now: i64)
+    -> Option<(marrow.cyto_core.EntryDraft, marrow.cyto_core.DocumentRecord)>
+    needs { marrow.cyto_store.DurableStore } fails { marrow.cyto_runtime.RuntimeError } {
+    let tx = marrow.cyto_runtime.SessionTableTx.open(h.session)?
+    let live = tx.snap.documents.lookup(doc) ?? return .None
+    let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: cid }
+    if live.scope != scope || live.retired_at.is_some() { return .None }
+    let run = roam_raw(live.value_json, "run") ?? return .None
+    if json_opt_u64_field(run, "taskId") != .Some(task.raw) { return .None }
+    let gen = roam_raw(live.value_json, "generation") ?? return .None
+    let message = roam_raw(gen, "message") ?? return .None
+    let content = roam_raw(message, "content") ?? return .None
+    let .Ok(.List { items }) = try std.json.Value.parse(content) else { return .None }
+    let text = ""
+    let thinking = ""
+    for i in 0..items.len() {
+        let block = items[i]
+        if pm_json_obj_lookup(block, "text") is .Some(.Str { value }) { text.push(value) }
+        if pm_json_obj_lookup(block, "thinking") is .Some(.Str { value }) { thinking.push(value) }
+    }
+    if text.is_empty() && thinking.is_empty() { return .None }
+    let payload = encode_assistant_entry_json(text, [], model, "aborted", now, marrow.mito_ai.Usage {}, thinking)
+    let assistant = match tx.acquire_doc("pi.assistant", scope, "", payload)? {
+        .Ok(d) => d
+        .Err(msg) => fail .InvalidState { msg }
+    }
+    if tx.snap.documents.contains(assistant.id) { assistant.version += 1u32 }
+    assistant.value_json = payload.clone()
+    let draft = match tx.append_entry(cid, "assistant_message", .Some(payload.clone()))? {
+        .Ok(entry) => entry
+        .Err(msg) => fail .InvalidState { msg }
+    }
+    draft.parent_id = h.session.get_tail(cid, 1)?.head_entry_id
+    live.value_json = "{\"run\":$run}"
+    .Some((draft, assistant))
+}
+
 // Use the run and attempt from the committed watch, never the Wire call id.
 // Checkpoint the first frame and then at most once per second during transport.
 priv fn stream_frame(
@@ -2247,6 +2367,30 @@ test "live checkpoints advance the attached conversation watch and preserve the 
             assert st.changes[0] is .DocumentChanged { doc_id, kind, value_json, .. }
                 && st.live_id == .Some(doc_id) && kind == "pi.live" && value_json == frame
             assert json_opt_u64_field(roam_raw(frame, "run") ?? "{}", "taskId") == .Some(task.id.raw)
+            let .Some(session) = move st.session else { assert false; return }
+            h.session = move session
+            let .Some(doc) = st.live_id else { assert false; return }
+            let _ = h.mark_task_abort_requested(task.id, now + 2)?
+            let end = settle_chat_generation(mut h, cid, task.id, .Some(doc), "local", 0,
+                .Aborted { forced: true, reason: "aborted" }, now + 3)?
+            let entries = h.session.list_entries(cid)?
+            assert entries.len() == 2 && entries[1].kind == "assistant_message"
+            assert entries[1].commit_seq.raw == end
+            let ended = false
+            let appended = false
+            for ev in h.session.poll_watch_events(watch) {
+                if ev is .DocumentChanged { kind, value_json, seq, .. } && kind == "pi.live" {
+                    assert seq.raw == end && roam_raw(value_json, "run").is_none()
+                    ended = json_opt_str_field(roam_raw(value_json, "runFailure") ?? "{}", "reason") == .Some("aborted")
+                }
+                if ev is .EntryAppended { kind, seq, .. } && kind == "assistant_message" {
+                    assert seq.raw == end && !appended
+                    appended = true
+                }
+            }
+            assert ended && appended
+            assert json_opt_str_field(entries[1].payload_json, "text") == .Some("chunk")
+            assert json_opt_str_field(entries[1].payload_json, "stopReason") == .Some("aborted")
         }
     }
 }
