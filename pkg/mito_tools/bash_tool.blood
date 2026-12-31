@@ -260,18 +260,28 @@ pub fn sanitize_bash_text(raw: str) -> str {
 pub fn open_spill_file() -> Option<(str, std.os.Fd)>
     needs { std.sys.Fs, marrow.sys.PiSysFfi }
 {
-    for _ in 0..8u64 {
+    try_open_bash_spill().ok()
+}
+
+priv fn try_open_bash_spill() -> Result<(str, std.os.Fd), str>
+    needs { std.sys.Fs, marrow.sys.PiSysFfi }
+{
+    for attempt in 0..8u64 {
         let suffix = match try marrow.sys.random_bytes(8u64) {
             .Ok(rb) => bytes_to_hex(rb.view_of())
             .Err(_) => "fallback"
         }
         let path = "/tmp/pi-bash-${suffix}.log"
         match try std.sys.Fs.open(path, std.sys.OpenHow.CreateNew) {
-            .Ok(fd) => return .Some((path, move fd))
-            .Err(_) => ()
+            .Ok(fd) => return .Ok((path, move fd))
+            .Err(err) => {
+                if err.kind != .Exists || attempt == 7u64 {
+                    return .Err("opening the log failed (${format_io_error_code(err)})")
+                }
+            }
         }
     }
-    .None
+    .Err("opening the log failed (EEXIST)")
 }
 
 pub fn close_spill_fd(move fd_opt: Option<std.os.Fd>) -> () needs { std.sys.Fs } {
@@ -351,11 +361,20 @@ pub fn exec_bash_with_ops(
 
 /// Serializes bash truncation metadata and optional `fullOutputPath` matching upstream `BashToolDetails`.
 pub fn format_bash_details_json(trunc: TruncationResult, full_output_path: Option<str>) -> str {
+    format_bash_details_with_spill(trunc, full_output_path, .None)
+}
+
+priv fn format_bash_details_with_spill(
+    trunc: TruncationResult, full_output_path: Option<str>, spill_error: Option<str>,
+) -> str {
     let w = std.json.Writer.new()
     w.object { mut w =>
         write_truncation_field(mut w, trunc)
         if full_output_path is .Some(fp) {
             w.field_str("fullOutputPath", fp)
+        }
+        if spill_error is .Some(reason) {
+            w.field_str("fullOutputError", reason)
         }
     }
     w.finish()
@@ -375,9 +394,44 @@ priv struct BashCaptureState {
     total_newlines: u64 = 0u64
     last_byte: u8 = 0u8
     trimmed_front: bool = false
-    spilled: bool = false
     spill_path_opt: Option<str> = .None
     spill_fd_opt: Option<std.os.Fd> = .None
+    spill_error: Option<str> = .None
+}
+
+priv fn remove_owned_bash_spill(path: str, opened: std.sys.Stat) -> () needs { std.sys.Fs } {
+    let .Ok(named) = try std.sys.Fs.lstat(path) else { return }
+    if named.dev == opened.dev && named.inode == opened.inode && named.inode_hi == opened.inode_hi {
+        let _ = (try std.sys.Fs.remove(path)).ok()
+    }
+}
+
+priv fn discard_bash_spill(mut cap: BashCaptureState, reason: str) -> () needs { std.sys.Fs } {
+    let path_opt = std.mem.replace(mut cap.spill_path_opt, .None)
+    if move std.mem.replace(mut cap.spill_fd_opt, .None) is .Some(fd) {
+        if path_opt is .Some(path) && (try std.sys.Fs.stat_fd(fd)) is .Ok(opened) {
+            remove_owned_bash_spill(path, opened)
+        }
+        close_spill_fd(.Some(move fd))
+    }
+    cap.spill_error = .Some(reason.clone())
+}
+
+priv fn start_bash_spill(mut cap: BashCaptureState) -> ()
+    needs { std.sys.Fs, marrow.sys.PiSysFfi }
+{
+    match try_open_bash_spill() {
+        .Ok((path, fd)) => {
+            cap.spill_path_opt = .Some(move path)
+            close_spill_fd(move std.mem.replace(mut cap.spill_fd_opt, .Some(move fd)))
+            if cap.spill_fd_opt is .Some(active_fd) {
+                if (try std.sys.Fs.write_all(active_fd, cap.tail_ring.view_of())) is .Err(err) {
+                    discard_bash_spill(mut cap, "writing the log failed (${format_io_error_code(err)})")
+                }
+            }
+        }
+        .Err(reason) => cap.spill_error = .Some(move reason)
+    }
 }
 
 priv fn ingest_bash_chunk(mut cap: BashCaptureState, view_chunk: [u8]) -> ()
@@ -393,25 +447,19 @@ priv fn ingest_bash_chunk(mut cap: BashCaptureState, view_chunk: [u8]) -> ()
     cap.total_newlines = cap.total_newlines + count_newlines_in_slice(view_chunk)
     cap.last_byte = view_chunk[n - 1u64]
 
-    if !cap.spilled && (cap.total_bytes > DEFAULT_MAX_BYTES || cap.total_decoded_bytes > DEFAULT_MAX_BYTES || cap.total_newlines > DEFAULT_MAX_LINES) {
-        if open_spill_file() is .Some((sp_path, sp_fd)) {
-            if cap.tail_ring.len() > 0u64 {
-                let _ = (try std.sys.Fs.write_all(sp_fd, cap.tail_ring.view_of())).ok()
-            }
-            let _ = (try std.sys.Fs.write_all(sp_fd, view_chunk)).ok()
-            cap.spilled = true
-            cap.spill_path_opt = .Some(sp_path)
-            let prev_fd = std.mem.replace(mut cap.spill_fd_opt, .Some(move sp_fd))
-            close_spill_fd(move prev_fd)
-        }
-    } else if cap.spilled {
-        if cap.spill_fd_opt is .Some(sp_fd) {
-            let _ = (try std.sys.Fs.write_all(sp_fd, view_chunk)).ok()
+    if cap.spill_path_opt.is_none() && cap.spill_error.is_none()
+        && (cap.total_bytes > DEFAULT_MAX_BYTES || cap.total_decoded_bytes > DEFAULT_MAX_BYTES || cap.total_newlines > DEFAULT_MAX_LINES)
+    {
+        start_bash_spill(mut cap)
+    }
+    if cap.spill_fd_opt is .Some(fd) {
+        if (try std.sys.Fs.write_all(fd, view_chunk)) is .Err(err) {
+            discard_bash_spill(mut cap, "writing the log failed (${format_io_error_code(err)})")
         }
     }
 
     cap.tail_ring.push_bytes(view_chunk)
-    if cap.spilled && cap.tail_ring.len() > TAIL_RING_TRIM_AT {
+    if cap.tail_ring.len() > TAIL_RING_TRIM_AT {
         trim_tail_ring(mut cap.tail_ring, TAIL_RING_KEEP_BYTES)
         cap.trimmed_front = true
     }
@@ -703,27 +751,33 @@ priv fn exec_bash_local_live(
 
     // Handle 2001 lines with no trailing newline (total_newlines == 2000, total_lines_exact == 2001)
     // or invalid-byte expansion pushing decoded output over the byte cap.
-    if !cap.spilled && (total_lines_exact > DEFAULT_MAX_LINES || total_bytes > DEFAULT_MAX_BYTES) {
-        if open_spill_file() is .Some((sp_path, sp_fd)) {
-            if cap.tail_ring.len() > 0u64 {
-                let _ = (try std.sys.Fs.write_all(sp_fd, cap.tail_ring.view_of())).ok()
-            }
-            cap.spilled = true
-            cap.spill_path_opt = .Some(sp_path)
-            let prev_fd = std.mem.replace(mut cap.spill_fd_opt, .Some(move sp_fd))
-            close_spill_fd(move prev_fd)
-        }
+    if cap.spill_path_opt.is_none() && cap.spill_error.is_none()
+        && (total_lines_exact > DEFAULT_MAX_LINES || total_bytes > DEFAULT_MAX_BYTES)
+    {
+        start_bash_spill(mut cap)
     }
 
-    close_spill_fd(move cap.spill_fd_opt)
+    let spill_path_opt = cap.spill_path_opt
+    let spill_error = cap.spill_error
+    if move cap.spill_fd_opt is .Some(fd) {
+        // Save the descriptor's identity before close consumes it.
+        let opened_opt = (try std.sys.Fs.stat_fd(fd)).ok()
+        if (try std.sys.Fs.close(move fd)) is .Err(err) {
+            if spill_path_opt is .Some(path) && opened_opt is .Some(opened) {
+                remove_owned_bash_spill(path, opened)
+            }
+            spill_path_opt = .None
+            spill_error = .Some("closing the log failed (${format_io_error_code(err)})")
+        }
+    }
 
     let raw_tail_text = decode_utf8_lossy_bytes(cap.tail_ring.view_of(), cap.trimmed_front)
     let trunc = truncate_tail(raw_tail_text, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES)
 
-    let was_truncated = trunc.truncated || cap.trimmed_front || cap.spilled || total_bytes > DEFAULT_MAX_BYTES || total_lines_exact > DEFAULT_MAX_LINES
+    let was_truncated = trunc.truncated || cap.trimmed_front || spill_path_opt.is_some()
+        || spill_error.is_some() || total_bytes > DEFAULT_MAX_BYTES || total_lines_exact > DEFAULT_MAX_LINES
     let out_text = trunc.content.clone()
     let details_opt: Option<str> = .None
-    let spill_path_opt = cap.spill_path_opt
 
     if was_truncated {
         let final_trunc = TruncationResult {
@@ -739,7 +793,7 @@ priv fn exec_bash_local_live(
             max_lines: trunc.max_lines,
             max_bytes: trunc.max_bytes,
         }
-        details_opt = .Some(format_bash_details_json(final_trunc, spill_path_opt))
+        details_opt = .Some(format_bash_details_with_spill(final_trunc, spill_path_opt, spill_error))
 
         let start_line: u64 = if total_lines_exact >= trunc.output_lines {
             total_lines_exact - trunc.output_lines + 1u64
@@ -749,7 +803,10 @@ priv fn exec_bash_local_live(
         let end_line = total_lines_exact
         let full_note = match spill_path_opt {
             .Some(sp) => "Full output: ${sp}"
-            .None => "Full output was not saved"
+            .None => match spill_error {
+                .Some(reason) => "Could not save the full output: ${reason}"
+                .None => "Full output was not saved"
+            }
         }
         if trunc.last_line_partial {
             let shown_sz = format_size(trunc.output_bytes)

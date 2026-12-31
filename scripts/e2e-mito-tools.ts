@@ -7598,6 +7598,279 @@ async function main() {
       return "context rendered malformed bytes as U+FFFD while literal search matched the encoded character only";
     });
 
+    await runScenario("[#19510] edit.matches_the_full_diff_for_distinct_lines", async (env) => {
+      const path = "distinct.txt";
+      const lines = Array.from({ length: 25 }, (_, i) => "line " + (i + 1));
+      const before = lines.join("\n") + "\n";
+      const after = before.replace("line 6\n", "first change\n").replace("line 20\n", "second change\n");
+      seedPaths(env.cwd, { [path]: before });
+      const { event, text, details } = await invoke(env, "edit", { path, edits: [
+        { oldText: "line 6\n", newText: "first change\n" },
+        { oldText: "line 20\n", newText: "second change\n" },
+      ] });
+      assert(event.isError === false, text);
+      const unchanged = (start: number, end: number) => lines.slice(start - 1, end).map((line, i) =>
+        " " + String(start + i).padStart(2) + " " + line);
+      deepStrictEqual(details?.diff, [
+        "    ...", ...unchanged(2, 5), "- 6 line 6", "+ 6 first change", ...unchanged(7, 10),
+        "    ...", ...unchanged(16, 19), "-20 line 20", "+20 second change", ...unchanged(21, 24), "    ...",
+      ].join("\n"));
+      deepStrictEqual(details?.firstChangedLine, 6);
+      deepStrictEqual(readFileSync(join(env.cwd, path), "utf8"), after);
+      assertAppliedPatch(env, path, details?.patch, before, after);
+      return "both changes retained four lines of context and the patch reproduced the result";
+    });
+
+    await runScenario("[#19511] edit.returns_an_applicable_patch_with_repeated_lines", async (env) => {
+      const path = "repeated.txt";
+      const block = "same\n}\n\n";
+      const before = block.repeat(12) + "middle\n" + block.repeat(12) + "end\n";
+      const after = before.replace("middle\n", block).replace("end\n", "last\n");
+      seedPaths(env.cwd, { [path]: before });
+      const { event, text, details } = await invoke(env, "edit", { path, edits: [
+        { oldText: "middle\n", newText: block }, { oldText: "end\n", newText: "last\n" },
+      ] });
+      assert(event.isError === false, text);
+      deepStrictEqual(readFileSync(join(env.cwd, path), "utf8"), after);
+      assertAppliedPatch(env, path, details?.patch, before, after);
+      return "a patch applied cleanly even when the inserted block repeated its surrounding context";
+    });
+
+    await runScenario("[#19791] read.encodes_a_resized_jpeg_as_png", async (env) => {
+      writeFileSync(join(env.cwd, "gray.jpg"), createMinimalBaselineJpeg(2100, 16));
+      const { event, text, messages } = await invoke(env, "read", { path: "gray.jpg" });
+      const pngs = findImagePayloads(messages, "image/png");
+      assert(event.isError === false && text.includes("[image/png]") && pngs.length === 1, text);
+      const png = Buffer.from(pngs[0], "base64");
+      assertPngMagic(png, "resized grayscale JPEG");
+      deepStrictEqual(parseImageDimsFromBytes(png), { width: 2000, height: 15 });
+      return "the model received a PNG with the expected magic bytes and dimensions";
+    });
+
+    await runScenario("[#19792] read.honors_exif_after_xmp_before_applying_a_height_cap", async (env) => {
+      writeFileSync(join(env.cwd, "portrait.jpg"), createJpegWithExifOrientation(2200, 5, 6, true));
+      const { event, text, messages } = await invoke(env, "read", { path: "portrait.jpg" });
+      const pngs = findImagePayloads(messages, "image/png");
+      assert(event.isError === false && pngs.length === 1 && text.includes("original 5x2200, displayed at 5x2000"), text);
+      deepStrictEqual(parseImageDimsFromBytes(Buffer.from(pngs[0], "base64")), { width: 5, height: 2000 });
+      return "the EXIF orientation changed which axis crossed the inline image limit";
+    });
+
+    await runScenario("[#19794] read.can_return_the_original_bytes_after_a_resize", async (env) => {
+      const path = "input.png";
+      const original = Buffer.from(createSolidRgbPng(2160, 16, 22, 44, 66));
+      writeFileSync(join(env.cwd, path), original);
+      const resized = await invoke(env, "read", { path });
+      assert(resized.event.isError === false && resized.text.includes("displayed at 2000x15"), resized.text);
+      writeFileSync(join(env.agentDir, "settings.json"), JSON.stringify({ images: { autoResize: false } }));
+      const unchanged = await invoke(env, "read", { path });
+      assert(unchanged.event.isError === false, unchanged.text);
+      deepStrictEqual(findImagePayloads(unchanged.messages, "image/png"), [original.toString("base64")]);
+      deepStrictEqual(readFileSync(join(env.cwd, path)), original);
+      return "resizing left the source available byte for byte on a subsequent read";
+    });
+
+    await runScenario("[#19799] read.keeps_a_resized_photo_in_the_smaller_jpeg_format", async (env) => {
+      writeFileSync(join(env.cwd, "noise.png"), createNoiseRgbPng(2100, 120));
+      const source = await invoke(env, "read", { path: "noise.png" });
+      const originals = findImagePayloads(source.messages, "image/jpeg");
+      assert(source.event.isError === false && originals.length === 1, source.text);
+      const original = Buffer.from(originals[0], "base64");
+      // Legal APP1 segments push the JPEG above the inline cap without increasing its pixel count.
+      const padding = jpegApp1Segment(Buffer.alloc(65_000, 0x61));
+      const padded = Buffer.concat([original.subarray(0, 2), ...Array(56).fill(padding), original.subarray(2)]);
+      writeFileSync(join(env.cwd, "photo.jpg"), padded);
+      const resized = await invoke(env, "read", { path: "photo.jpg" });
+      const jpegs = findImagePayloads(resized.messages, "image/jpeg");
+      assert(resized.event.isError === false && jpegs.length === 1 && jpegs[0].length < originals[0].length * 2, resized.text);
+      assert(resized.text.includes("displayed at 2000x114"), resized.text);
+      deepStrictEqual(parseImageDimsFromBytes(Buffer.from(jpegs[0], "base64")), { width: 2000, height: 114 });
+      return "re-encoding to fit the inline cap selected JPEG even though a PNG would also fit";
+    });
+
+    await runScenario("[#20539] read.resolves_an_existing_relative_path_from_the_workspace", async (env) => {
+      const path = "nested/test-file.txt";
+      seedPaths(env.cwd, { [path]: "workspace copy" });
+      seedPaths(env.home, { [path]: "home copy" });
+      await expectRead(env, "./" + path, "workspace copy");
+      return "the requested relative path resolved against the working directory";
+    });
+
+    await runScenario("[#20550] read.tries_distinct_spelling_variants_in_order", async (env) => {
+      const path = "d'é\u3000AM.txt";
+      const plain = "d'é AM.txt";
+      const variants = [path, path.normalize("NFD"), path.replace("'", "’"),
+        path.normalize("NFD").replace("'", "’"), plain, "d'é\u202fAM.txt",
+        plain.normalize("NFD"), plain.replace("'", "’"), plain.normalize("NFD").replace("'", "’")];
+      seedPaths(env.cwd, Object.fromEntries(variants.map((variant, i) => [variant, String(i)])));
+      for (const [i, variant] of variants.entries()) {
+        await expectRead(env, path, String(i));
+        rmSync(join(env.cwd, variant));
+      }
+      const missing = await invoke(env, "read", { path });
+      assert(missing.event.isError === true && missing.text.includes(path) && missing.text.includes("ENOENT"), missing.text);
+      return "each successful spelling took precedence over all remaining entries";
+    });
+
+    await runScenario("[#20554] read.opens_a_single_spelling_without_an_extra_path_probe", async (env) => {
+      const path = "single.txt";
+      seedPaths(env.cwd, { [path]: "single spelling" });
+      const gate = pauseFileOperation(env, "lookup", join(env.cwd, path));
+      gate.afterAbort();
+      await expectRead(env, path, "single spelling");
+      assert(!existsSync(join(env.cwd, "io-started")), "read probed the single path before opening it");
+      return "the read used the open descriptor without a preliminary pathname lookup";
+    });
+
+    await runScenario("[#20556] read.stops_on_enotdir_in_a_fallback_spelling", async (env) => {
+      const dir = "d'é\u00a0docs";
+      const blocker = dir.normalize("NFD");
+      const later = dir.replace("\u00a0", " ");
+      seedPaths(env.cwd, { [blocker]: "not a directory", [later + "/entry"]: "too late" });
+      const { event, text } = await invoke(env, "read", { path: dir + "/entry" });
+      assert(event.isError === true && text.includes(blocker + "/entry") && text.includes("ENOTDIR"), text);
+      return "lookup stopped at the decomposed spelling with a file where a directory was expected";
+    });
+
+    await runScenario("[#20560] read.cancels_between_spelling_probes", async (env) => {
+      const path = "café\u00a0notes.txt";
+      seedPaths(env.cwd, { [path.normalize("NFD")]: "must not open" });
+      const gate = pauseFileOperation(env, "lookup", join(env.cwd, path));
+      try {
+        const { toolEnd, text } = await runRpcAbortToolScenario(bin, env, mock,
+          { id: "cancel_spelling", name: "read", args: { path } }, gate);
+        assert(toolEnd.isError === true && text === "Operation aborted", text);
+      } finally {
+        gate.afterAbort();
+      }
+      return "cancellation after the first lookup prevented use of the available fallback";
+    });
+
+    await runScenario("[#21676] bash.drains_ordered_stdout_and_stderr_after_the_shell_exits", async (env) => {
+      const pidPath = join(env.cwd, "drain.pid");
+      try {
+        const { event, text } = await invoke(env, "bash", {
+          command: "echo head; bash -c 'for i in 1 2 3 4 5 6; do sleep .04; echo output-$i; echo error-$i >&2; done' & echo $! > drain.pid; exit 0",
+          timeout: 5,
+        });
+        assert(event.isError === false, text);
+        deepStrictEqual(text, "head\n" + Array.from({ length: 6 }, (_, i) =>
+          "output-" + (i + 1) + "\nerror-" + (i + 1) + "\n").join(""));
+      } finally {
+        await stopFixtureProcess(pidPath);
+      }
+      return "the shell exited before the descendant finished and the tool collected each pipe write";
+    });
+
+    await runScenario("[#20319] bash.keeps_the_output_tail_when_the_spill_cannot_be_saved", async (env) => {
+      const source = join(env.cwd, "fail-spill.c");
+      const library = join(env.cwd, "fail-spill.so");
+      const attempted = join(env.cwd, "attempted-spill");
+      writeFileSync(source, String.raw`
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int reject_spill(const char *operation, const char *path) {
+    const char prefix[] = "/tmp/pi-bash-";
+    const char *selected = getenv("MITO_TEST_SPILL_OPERATION");
+    if (strncmp(path, prefix, sizeof(prefix) - 1) != 0 ||
+        selected == NULL || strcmp(selected, operation) != 0)
+        return 0;
+    FILE *marker = fopen(getenv("MITO_TEST_SPILL_ATTEMPT"), "w");
+    if (marker != NULL) {
+        fputs(path, marker);
+        fclose(marker);
+    }
+    errno = EACCES;
+    return 1;
+}
+
+int open(const char *path, int flags, ...) {
+    int (*real_open)(const char *, int, ...) = dlsym(RTLD_NEXT, "open");
+    if ((flags & O_CREAT) == 0 && (flags & O_TMPFILE) != O_TMPFILE) return real_open(path, flags);
+    va_list args;
+    va_start(args, flags);
+    int mode = va_arg(args, int);
+    va_end(args);
+    return reject_spill("open", path) ? -1 : real_open(path, flags, mode);
+}
+
+int openat(int dir, const char *path, int flags, ...) {
+    int (*real_openat)(int, const char *, int, ...) = dlsym(RTLD_NEXT, "openat");
+    if ((flags & O_CREAT) == 0 && (flags & O_TMPFILE) != O_TMPFILE) return real_openat(dir, path, flags);
+    va_list args;
+    va_start(args, flags);
+    int mode = va_arg(args, int);
+    va_end(args);
+    return reject_spill("open", path) ? -1 : real_openat(dir, path, flags, mode);
+}
+
+ssize_t write(int fd, const void *data, size_t size) {
+    ssize_t (*real_write)(int, const void *, size_t) = dlsym(RTLD_NEXT, "write");
+    char link[64], path[4096];
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    ssize_t len = readlink(link, path, sizeof(path) - 1);
+    if (len >= 0) {
+        path[len] = '\0';
+        if (reject_spill("write", path)) return -1;
+    }
+    return real_write(fd, data, size);
+}
+`);
+      const build = Bun.spawnSync(["clang", "-shared", "-fPIC", source, "-o", library, "-ldl"]);
+      assert(build.exitCode === 0, build.stderr.toString());
+      env.env.LD_PRELOAD = library;
+      env.env.MITO_TEST_SPILL_ATTEMPT = attempted;
+      for (const operation of ["open", "write"]) {
+        env.env.MITO_TEST_SPILL_OPERATION = operation;
+        rmSync(attempted, { force: true });
+        try {
+          const { event, text, details } = await invoke(env, "bash", { command: "seq 300000" });
+          assert(event.isError === false && text.includes("\n299999\n300000\n"), text.slice(-200));
+          deepStrictEqual(details?.fullOutputPath, undefined);
+          assert(String(details?.fullOutputError).includes("EACCES"),
+            operation + " failure reported " + String(details?.fullOutputError));
+          const truncation = details?.truncation as Record<string, unknown> | undefined;
+          assert(truncation?.truncated === true && truncation.totalLines === 300000, "missing truncation totals");
+          assert(text.includes("Could not save the full output:") && text.includes("EACCES"), text.slice(-200));
+          const path = readFileSync(attempted, "utf8");
+          assert(!existsSync(path), "a failed spill left a partial log at " + path);
+        } finally {
+          if (existsSync(attempted)) {
+            const path = readFileSync(attempted, "utf8");
+            if (/^\/tmp\/pi-bash-[0-9a-f]+\.log$/.test(path)) rmSync(path, { force: true });
+          }
+        }
+      }
+      return "open and write failures preserved the tail, reported EACCES, and left no partial log";
+    });
+
+    await runScenario("[#22125] grep.drops_an_emoji_that_straddles_the_utf16_line_limit", async (env) => {
+      const prefix = "a".repeat(499);
+      seedPaths(env.cwd, { "split.txt": "before\n" + prefix + "😀tail\nafter\n" });
+      const { event, text, details } = await invoke(env, "grep", { path: "split.txt", pattern: "^a{499}", context: 1 });
+      assert(event.isError === false && details?.linesTruncated === true, text);
+      deepStrictEqual(text.split("\n").slice(0, 3), ["split.txt-1- before",
+        "split.txt:2: " + prefix + "... [truncated]", "split.txt-3- after"]);
+      return "one remaining UTF-16 code unit left the entire emoji out of the match";
+    });
+
+    await runScenario("[#22126] grep.keeps_an_emoji_ending_at_the_utf16_line_limit", async (env) => {
+      const prefix = "文".repeat(498) + "😀";
+      seedPaths(env.cwd, { "exact.txt": prefix + "tail\n" });
+      const { event, text, details } = await invoke(env, "grep", { path: "exact.txt", pattern: "tail", literal: true });
+      assert(event.isError === false && details?.linesTruncated === true, text);
+      deepStrictEqual(text.split("\n")[0], "exact.txt:1: " + prefix + "... [truncated]");
+      return "all 500 UTF-16 units fit even with multibyte characters";
+    });
+
   } finally {
     mock.stop();
     for (const sp of spillFilesToClean) {
