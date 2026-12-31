@@ -197,7 +197,7 @@ const live = (name: string, fn: (s: ReturnType<typeof screen>, f: Fixture) => Pr
 
 const direct = (name: string, opts: Options, fn: (p: {
   raw: () => string, send: (text: string) => void, see: (text: string) => Promise<string>,
-  quit: () => Promise<void>,
+  resize: (cols: number, rows: number) => void, quit: () => Promise<void>,
 }) => Promise<void>) => run(name, opts, async f => {
   let raw = "";
   const decoder = new TextDecoder();
@@ -209,11 +209,17 @@ const direct = (name: string, opts: Options, fn: (p: {
   const see = (text: string) => until(() => raw, text);
   try {
     await see("local/probe");
-    await fn({ raw: () => raw, send: text => term.write(text), see, quit: async () => {
-      term.write("/quit\r");
-      await see(csi + "?1049l");
-      assert.equal(await proc.exited, 0);
-    } });
+    await fn({
+      raw: () => raw,
+      send: text => term.write(text),
+      see,
+      resize: (cols, rows) => term.resize(cols, rows),
+      quit: async () => {
+        term.write("/quit\r");
+        await see(csi + "?1049l");
+        assert.equal(await proc.exited, 0);
+      },
+    });
   } finally {
     if (proc.exitCode === null) proc.kill(9);
     await proc.exited;
@@ -881,6 +887,198 @@ await live("manager.footer.wide-name", async s => {
   assert(rows.at(-1)?.includes("local/probe"));
   s.resize(100, 36);
   await s.see("~ • " + name);
+});
+
+const paste = (text: string) => csi + "200~" + text + csi + "201~";
+const editorRows = (s: ReturnType<typeof screen>) =>
+  s.read().split("\n").map(line => line.trim()).filter(line => line.startsWith("> "));
+
+for (const [name, keys, expected] of [
+  ["word-left-punctuation", "base::tail" + esc + "b!", "base::!tail"],
+  ["word-left-unicode", "lead 東京" + csi + "1;5D!", "lead !東京"],
+  ["word-right-whitespace", "a    beta gamma\x01" + esc + "f" + esc + "f!", "a    beta! gamma"],
+  ["delete-word-back", "one two\x17!", "one !"],
+  ["delete-word-forward", "one two\x01" + esc + "d!", "! two"],
+  ["consecutive-kills", "one two\x17\x17\x19!", "one two!"],
+  ["yank-pop", "first\x15second\x15\x19" + esc + "y!", "first!"],
+  ["undo-kill", "some words\x17\x1f!", "some words!"],
+  ["redo-kill", "some words\x17\x1f" + csi + "45;6u!", "some !"],
+  ["word-across-newline", paste("first\nsecond") + "\x01" + esc + "b!", "first!"],
+] as const) {
+  await live("p8.editor." + name, async (s, f) => {
+    s.send(keys);
+    await until(() => editorRows(s).join("\n"), "> " + expected);
+    assert.equal(f.calls(), 0);
+  });
+}
+
+const drag = (row: number, col: number) => csi + "<32;" + col + ";" + row + "M";
+const press = (row: number, col: number) => csi + "<0;" + col + ";" + row + "M";
+const release = (row: number, col: number) => csi + "<0;" + col + ";" + row + "m";
+const wheel = (button: number, row: number, col = 10) => csi + "<" + button + ";" + col + ";" + row + "M";
+
+await live("p8.pointer.remapped-model-confirm", async s => {
+  await openMenu(s, "/model", "Model Selector");
+  s.send("plum");
+  await s.see("→   plum");
+  s.send(mouse(s.row("→   plum"), 12));
+  await s.see("Switched model to local/plum");
+}, { models: true, keys: { "tui.select.confirm": ["ctrl+y"], "tui.select.down": ["enter"] } });
+
+await live("p8.pointer.remapped-model-cancel", async s => {
+  await openMenu(s, "/model", "Model Selector");
+  s.send(mouse(1, 12));
+  await s.gone("Model Selector");
+  s.send("restored");
+  await s.see("> restored");
+}, { models: true, keys: { "tui.select.cancel": ["ctrl+y"], "tui.select.up": ["escape"] } });
+
+await live("p8.pointer.remapped-settings-confirm", async s => {
+  await openMenu(s, "/settings", "Settings");
+  s.send("theme");
+  await s.see("→ Theme");
+  s.send(mouse(s.row("→ Theme"), 10));
+  await s.see("Theme Selector");
+}, { keys: { "tui.select.confirm": ["ctrl+y"] } });
+
+await live("p8.pointer.remapped-settings-cancel", async s => {
+  await openMenu(s, "/settings", "Settings");
+  s.send(mouse(1, 10));
+  await s.gone("Settings");
+  s.send("settings-closed");
+  await s.see("> settings-closed");
+}, { keys: { "tui.select.cancel": ["ctrl+y"] } });
+
+await live("p8.pointer.drag-back-does-not-confirm", async s => {
+  await openMenu(s, "/model", "Model Selector");
+  s.send("azure");
+  await s.see("→   azure");
+  const row = s.row("→   azure");
+  s.send(press(row, 12) + drag(row, 16) + release(row, 12));
+  s.send("loc");
+  await s.see("> azureloc");
+  assert(!s.read().includes("Switched model"));
+}, { models: true });
+
+for (const [name, report] of [
+  ["wheel-release", row => wheel(65, row).slice(0, -1) + "m"],
+  ["horizontal-wheel", row => wheel(66, row) + wheel(67, row)],
+  ["malformed-button", row => csi + "<;10;" + row + "M" + release(row, 10)],
+  ["extra-field", row => csi + "<0;10;" + row + ";2M" + release(row, 10)],
+] satisfies [string, (row: number) => string][]) {
+  await live("p8.pointer." + name, async s => {
+    await openMenu(s, "/model", "Model Selector");
+    s.send("local");
+    const model = (await s.see("[local]")).match(/→\s+(?:✓ )?(\S+) \[local\]/)?.[1];
+    assert(model);
+    s.send(report(s.row("→")) + "\r");
+    await s.see("Switched model to local/" + model);
+  }, { models: true });
+}
+
+for (const [name, text, column, count, copied] of [
+  ["word", "start middle end", 12, 2, "middle"],
+  ["path", "path=a/b.txt end", 12, 2, "a/b.txt"],
+  ["wide", "word: 東京/名 end", 11, 2, "東京/名"],
+  ["emoji", "tag: 👩‍💻/file end", 10, 2, "👩‍💻/file"],
+  ["line", "start middle end", 12, 3, "start middle end"],
+  ["space", "left   right", 9, 2, "   "],
+] as const) {
+  await direct("p8.selection." + name, {}, async p => {
+    p.send(text);
+    await p.see(text);
+    // The direct PTY uses 32 rows. A one-line draft sits above its border and two footer rows.
+    p.send(mouse(29, column).repeat(count));
+    await p.see(esc + "]52;c;" + Buffer.from(copied).toString("base64"));
+  });
+}
+
+for (const [name, markdown, expected, missing] of [
+  ["table-alignment", "| Axis | Value |\n| :--- | ---: |\n| wide | 42 |", "│ wide │    42 │", "| :---"],
+  ["table-escape", "| A | B |\n| --- | --- |\n| a\\|b | two |", "a|b", "a\\|b"],
+  ["table-quote", "> | City | Count |\n> | --- | ---: |\n> | 東京 | 6 |", "│ │ 東京", "| ---:"],
+  ["table-wide-link", "| Link | Note |\n| --- | --- |\n| [東京](https://example.test) | done |", "│ 東京", "[東京]"],
+  ["fenced-list", "4. first\n~~~text\n1. literal number\n~~~\n1. last", "5. last", "5. literal"],
+  ["fence-length", "\`\`\`\`text\n\`\`\`\nfence contents\n\`\`\`\`", "fence contents", "\`\`\`\`text"],
+  ["nested-bullet", "3. parent item\n   - child item\n1. next item", "4. next item", "1. next item"],
+] as const) {
+  await live("p8.markdown." + name, async (s, f) => {
+    s.send("render\r");
+    await s.see("Markdown rendering complete");
+    const output = await s.see(expected);
+    assert(!output.includes(missing), output);
+    assert.equal(f.calls(), 1);
+  }, { turns: [markdown + "\n\nMarkdown rendering complete"] });
+}
+
+for (const [name, env, clipboard, expected] of [
+  ["mime-priority", { WAYLAND_DISPLAY: "probe" }, {
+    "wl-paste": 'if [ "$1" = --list-types ]; then printf "image/jpeg\\nimage/png\\n"; elif [ "$2" = image/png ]; then printf PNG; fi',
+  }, "Attached clipboard image (image/png, 3 bytes)"],
+  ["mime-parameter", { WAYLAND_DISPLAY: "probe" }, {
+    "wl-paste": 'if [ "$1" = --list-types ]; then echo "image/png;variant=test"; elif [ "$2" = "image/png;variant=test" ]; then printf PNG; fi',
+  }, "Attached clipboard image (image/png, 3 bytes)"],
+  ["wayland-transfer-failure", { WAYLAND_DISPLAY: "probe", DISPLAY: ":77" }, {
+    "wl-paste": 'if [ "$1" = --list-types ]; then echo image/png; else exit 1; fi',
+    xclip: 'case "$*" in *TARGETS*) echo image/jpeg;; *) printf JPG;; esac',
+  }, "Attached clipboard image (image/jpeg, 3 bytes)"],
+  ["x11-targets", { DISPLAY: ":77" }, {
+    xclip: 'case "$*" in *TARGETS*) printf "UTF8_STRING\\nimage/webp\\n";; *image/webp*) printf WEBP;; esac',
+  }, "Attached clipboard image (image/webp, 4 bytes)"],
+] as const) {
+  await live("p8.clipboard." + name, async s => {
+    s.send("\x16");
+    await s.see(expected);
+  }, { env, clipboard });
+}
+
+const colorNotify = csi + "?2031";
+await direct("p8.theme.preview-system-keeps-explicit-mode", { theme: "light" }, async p => {
+  p.send("/theme\r");
+  await p.see("Theme Selector");
+  const before = p.raw().length;
+  p.send(down);
+  await until(() => p.raw().slice(before).replaceAll(/\x1b\[[0-9;]*m/g, ""), "→   system");
+  assert(!p.raw().includes(colorNotify + "h"));
+  p.send("\r");
+  await p.see(colorNotify + "h");
+  await p.see(query);
+});
+await direct("p8.theme.preview-light-keeps-system-watch", { theme: "system" }, async p => {
+  await p.see(colorNotify + "h");
+  p.send("/theme\r");
+  await p.see("Theme Selector");
+  const before = p.raw().length;
+  p.send(up);
+  await until(() => p.raw().slice(before).replaceAll(/\x1b\[[0-9;]*m/g, ""), "→   light");
+  assert(!p.raw().includes(colorNotify + "l"));
+  p.send(csi + "27u" + "restored");
+  await p.see("restored");
+  assert(!p.raw().includes(colorNotify + "l"));
+});
+
+await direct("p8.resize.synchronized-width-redraw", {}, async p => {
+  p.send("resize draft");
+  await p.see("resize draft");
+  const before = p.raw().length;
+  p.resize(54, 20);
+  const render = await until(() => p.raw().slice(before), csi + "?2026l");
+  assert(render.includes(csi + "?2026h"));
+  assert(render.includes("resize draft"));
+  assert(!render.includes(csi + "?1049"));
+});
+
+await live("p8.overlay.non-capturing-paste-after-selector-resize", async s => {
+  s.send("/radius\r");
+  await s.see(logo);
+  s.send("draft\x0c");
+  await s.see("Model Selector");
+  s.resize(80, 26);
+  s.send(esc);
+  await s.gone("Model Selector");
+  s.send(paste(" preserved"));
+  await s.see("> draft preserved");
+  await s.see(logo);
 });
 
 assert(passed + failed > 0, "filter matched no tests");
