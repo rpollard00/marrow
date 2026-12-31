@@ -9516,6 +9516,242 @@ async function main() {
       }),
     );
 
+    // Batch 8 — upstream prompt expansion and context in actual model requests.
+    // See plugins/prompt/test/{template-args,template-fill,project-context,skills-section}.test.ts.
+    for (const { title, body, examples } of [
+      {
+        title: "[#4047] Template positions past the last argument expand to empty text",
+        body: "Fix $1 in $2 ($3)",
+        examples: [["bug parser", "Fix bug in parser ()"]],
+      },
+      {
+        title: "[#4048] Both all-argument placeholders join the shell-split words",
+        body: "$@ / $ARGUMENTS",
+        examples: [["a  b\tc", "a b c / a b c"]],
+      },
+      {
+        title: "[#4057] Template expansion never substitutes placeholders in an inserted argument or default",
+        body: '$1 ${2:-$ARGUMENTS}',
+        examples: [["$2 x", "$2 x"], ["$2", "$2 $ARGUMENTS"]],
+      },
+      {
+        title: "[#4059] Template arguments keep spaces and newlines inside both kinds of quotes",
+        body: "[$1][$2][$3]",
+        examples: [[`"first arg" 'second arg' "line1\nline2"`, "[first arg][second arg][line1\nline2]"]],
+      },
+      {
+        title: "[#4060] A quoted empty template argument keeps its position",
+        body: "[$1][$2][$3]",
+        examples: [["a '' c", "[a][][c]"]],
+      },
+      {
+        title: "[#4063] Template arguments escape their enclosing quote and keep other backslashes",
+        body: "[$1][$2]",
+        examples: [
+          [String.raw`"quoted \"text\"" 'it\'s here'`, `[quoted "text"][it's here]`],
+          [String.raw`"C:\dir\file" 'a\"b'`, String.raw`[C:\dir\file][a\"b]`],
+          [String.raw`say \"hi`, String.raw`[say][\"hi]`],
+        ],
+      },
+      {
+        title: "[#4064] Template arguments preserve Unicode and special characters",
+        body: "[$1][$2][$3][$4]",
+        examples: [["日本語 🎉 $100 @user", "[日本語][🎉][$100][@user]"]],
+      },
+    ]) {
+      await run(title, () => withPromptRequest(async ({ work, send }) => {
+        putReviewTemplate(work, body);
+        for (const [args, expected] of examples) {
+          deepEqual((await send(args ? `/review ${args}` : "/review")).user, expected);
+        }
+      }));
+    }
+
+    function assertPromptOrder(system: string, ...sections: string[]) {
+      let cursor = 0;
+      for (const section of sections) {
+        const index = system.indexOf(section, cursor);
+        assert(index >= 0, `missing or out-of-order prompt text: ${section}\n${system}`);
+        cursor = index + section.length;
+      }
+    }
+
+    await run("[#3917] The model receives global AGENTS.md before the working folder's file", () =>
+      withPromptRequest(async ({ home, work, send }) => {
+        const global = putSkillFixture(join(home, ".config/pi/AGENTS.md"), "Answer briefly.");
+        const local = putPromptFile(join(work, "AGENTS.md"), "Use pnpm.");
+        assertPromptOrder((await send("Read the rules")).system, `${global}\nAnswer briefly.`, `${local}\nUse pnpm.`);
+      }),
+    );
+
+    await run("[#3918] The model receives ancestor AGENTS.md files from the top down", () =>
+      withPromptRequest(async ({ home, work, send }) => {
+        const top = putPromptFile(join(home, "AGENTS.md"), "Run the tests before committing.");
+        const local = putPromptFile(join(work, "AGENTS.md"), "Use pnpm.");
+        assertPromptOrder((await send("Read the rules")).system, `${top}\nRun the tests before committing.`, `${local}\nUse pnpm.`);
+      }),
+    );
+
+    for (const { title, switches, globalVisible, workingVisible } of [
+      {
+        title: "[#3925] The server-global switch alone can hide the global file on This device",
+        switches: { serverGlobal: false }, globalVisible: false, workingVisible: true,
+      },
+      {
+        title: "[#3926] The machine-global switch leaves the server's global file on This device",
+        switches: { machineGlobal: false }, globalVisible: true, workingVisible: true,
+      },
+      {
+        title: "[#3928] Turning off working-folder files leaves the server's global file in the request",
+        switches: { workingFolder: false }, globalVisible: true, workingVisible: false,
+      },
+    ]) {
+      await run(title, () => withPromptRequest(async ({ peer, home, work, send }) => {
+        const global = putSkillFixture(join(home, ".config/pi/AGENTS.md"), "Answer briefly.");
+        const local = putPromptFile(join(work, "AGENTS.md"), "Use pnpm.");
+        const globalSection = `${global}\nAnswer briefly.`;
+        const workingSection = `${local}\nUse pnpm.`;
+        assertPromptOrder((await send("Before changing the switch")).system, globalSection, workingSection);
+        const { holdId } = await peer.hold("pi.prompt.agents-files", { thing: "pi.prompt.agents-files" });
+        await peer.call(holdId, 0, switches);
+        const { system } = await send("After changing the switch");
+        deepEqual(system.includes(globalSection), globalVisible);
+        deepEqual(system.includes(workingSection), workingVisible);
+      }));
+    }
+
+    for (const { title, useGlobal } of [
+      { title: "[#3931] A working-folder AGENTS.override.md replaces AGENTS.md in the request", useGlobal: false },
+      { title: "[#3932] A global AGENTS.override.md replaces the global AGENTS.md in the request", useGlobal: true },
+    ]) {
+      await run(title, () => withPromptRequest(async ({ home, work, send }) => {
+        const folder = useGlobal ? join(home, ".config/pi") : work;
+        const original = putSkillFixture(join(folder, "AGENTS.md"), "Use npm.");
+        const override = putSkillFixture(join(folder, "AGENTS.override.md"), "Use pnpm.");
+        const { system } = await send("Read the rules");
+        assertPromptOrder(system, `${override}\nUse pnpm.`);
+        assert(!system.includes(original + "\n") && !system.includes("Use npm."), system);
+      }));
+    }
+
+    await run("[#3936] Editing AGENTS.md changes the next request in the same session", () =>
+      withPromptRequest(async ({ work, send }) => {
+        const file = putPromptFile(join(work, "AGENTS.md"), "Use npm.");
+        assertPromptOrder((await send("Read the original")).system, `${file}\nUse npm.`);
+        writeFileSync(file, "Use pnpm.");
+        const { system } = await send("Read the edited file");
+        assertPromptOrder(system, `${file}\nUse pnpm.`);
+        assert(!system.includes("Use npm."), system);
+      }),
+    );
+
+    await run("[#3938] An empty AGENTS.override.md suppresses its folder's AGENTS.md", () =>
+      withPromptRequest(async ({ work, send }) => {
+        const original = putPromptFile(join(work, "AGENTS.md"), "Use npm.");
+        assertPromptOrder((await send("Read the original")).system, `${original}\nUse npm.`);
+        const override = putPromptFile(join(work, "AGENTS.override.md"), "");
+        const { system } = await send("Read after the override");
+        assert(!system.includes("Use npm.") && !system.includes(original + "\n") && !system.includes(override + "\n"), system);
+      }),
+    );
+
+    await run("[#3939] The model gets AGENTS.md text with its byte-order mark stripped", () =>
+      withPromptRequest(async ({ work, send }) => {
+        const file = putPromptFile(join(work, "AGENTS.md"), "\uFEFFUse pnpm.");
+        assertPromptOrder((await send("Read the rules")).system, `${file}\nUse pnpm.`);
+      }),
+    );
+
+    await run("[#3940] A directory named AGENTS.override.md leaves the adjacent AGENTS.md in effect", () =>
+      withPromptRequest(async ({ work, send }) => {
+        putPromptFile(join(work, "AGENTS.override.md", "notes.txt"), "A directory is not a rules file.");
+        const original = putPromptFile(join(work, "AGENTS.md"), "Use pnpm.");
+        const { system } = await send("Read the rules");
+        assertPromptOrder(system, `${original}\nUse pnpm.`);
+        assert(!system.includes("A directory is not a rules file."), system);
+      }),
+    );
+
+    await run("[#4026] The first request names the project and user skills with their files and read hint", () =>
+      withPromptRequest(async ({ home, work, send }) => {
+        const project = putListedSkill(work, ".pi/skills/review/SKILL.md", "Reviews code.");
+        const user = putListedSkill(home, ".agents/skills/commit/SKILL.md", "Writes commits.");
+        const { system } = await send("First request");
+        assertPromptOrder(system, "Use the read tool to load a skill's file", "<available_skills>",
+          "<name>review</name>", "<description>Reviews code.</description>", `<location>${project}</location>`,
+          "<name>commit</name>", "<description>Writes commits.</description>", `<location>${user}</location>`,
+          "</available_skills>");
+      }),
+    );
+
+    await run("[#4028] The model sees only the project skill when a user skill has the same name", () =>
+      withPromptRequest(async ({ home, work, send }) => {
+        const project = putListedSkill(work, ".pi/skills/review/SKILL.md", "Project review.");
+        const user = putListedSkill(home, ".config/pi/skills/review/SKILL.md", "User review.");
+        const { system } = await send("Review the change");
+        assertPromptOrder(system, "<name>review</name>", "<description>Project review.</description>", `<location>${project}</location>`);
+        assert(!system.includes("User review.") && !system.includes(user), system);
+      }),
+    );
+
+    await run("[#4030] A brand-new skill appears in a later request in the same session", () =>
+      withPromptRequest(async ({ work, send }) => {
+        const { system: before } = await send("Before installing a skill");
+        assert(!before.includes("<available_skills>"), before);
+        const file = putListedSkill(work, ".pi/skills/review/SKILL.md", "Reviews the change.");
+        const { system } = await send("After installing a skill");
+        assertPromptOrder(system, "<name>review</name>", "<description>Reviews the change.</description>", `<location>${file}</location>`);
+      }),
+    );
+
+    await run("[#4108] Turning off project templates makes a project-only command reach the model as typed", () =>
+      withPromptRequest(async ({ peer, work, send }) => {
+        putReviewTemplate(work);
+        deepEqual((await send("/review auth.ts")).user, "Review auth.ts for correctness.");
+        const { holdId } = await peer.hold("pi.prompt.templates", { thing: "pi.prompt.templates" });
+        await peer.call(holdId, 0, { project: false });
+        await peer.waitForMember(holdId, 2, value => value === false);
+        deepEqual((await send("/review auth.ts")).user, "/review auth.ts");
+      }),
+    );
+
+    // The prompt plugin seeds these Things before any settings are supplied.
+    for (const { title, thing, kind, name, switches, members } of [
+      {
+        title: "[#3842] Pi seeds AGENTS.md files with all three switches on",
+        thing: "pi-agents-files", kind: "pi.prompt.agents-files", name: "AGENTS.md files",
+        switches: agentsSwitches, members: [1, 3, 4],
+      },
+      {
+        title: "[#4034] Pi seeds Skills with both switches on",
+        thing: "pi-skills", kind: "pi.prompt.skills", name: "Skills",
+        switches: resourceSwitches, members: [2, 3],
+      },
+      {
+        title: "[#4137] Pi seeds Prompt templates with both switches on",
+        thing: "pi-templates", kind: "pi.prompt.templates", name: "Prompt templates",
+        switches: resourceSwitches, members: [2, 3],
+      },
+    ] as const) {
+      await run(title, () => withLiveDaemon(async ({ port }, { dir }) => {
+        await withOwnerPeer(port, dir, async peer => {
+          const { holdId } = await peer.hold(kind, { thing: kind });
+          deepEqual(members.map(member => peer.getMember(holdId, member)), members.map(() => true));
+          deepEqual(storedPromptSwitches(dir, thing), switches);
+
+          const db = new Database(join(dir, "server", "store.sqlite"), { readonly: true });
+          try {
+            const rows = db.query(
+              "SELECT thing, name, made_by_kind, made_by_id FROM roam_prompt_things WHERE workspace = 'pi' AND kind = ?",
+            ).all(kind);
+            deepEqual(rows, [{ thing, name, made_by_kind: "plugin", made_by_id: "pi.prompt" }]);
+          } finally {
+            db.close();
+          }
+        });
+      }));
+    }
+
     await run("71. POST /_pi-roam/sign-out revokes token (204) & closes active WS", async () => {
       const so = await fetch(`http://127.0.0.1:${daemon!.port}/_pi-roam/sign-out`, {
         method: "POST",
