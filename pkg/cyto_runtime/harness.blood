@@ -10,6 +10,7 @@
 namespace marrow.cyto_runtime
 
 priv const TOOL_PARK_DOC_KIND: str = "durable.tool_park"
+priv const TOOL_PARK_WAKE_COMMITTED: str = "wake_committed"
 priv const RUN_END_PENDING_DOC_KIND: str = "durable.run_end_pending"
 priv const COMPACTION_DOC_KIND: str = "durable.compaction"
 
@@ -2033,6 +2034,74 @@ priv fn find_tool_park_doc(
     found
 }
 
+priv fn tool_park_wake_document(
+    previous: marrow.cyto_core.DocumentRecord, parked: ToolParkRecord,
+    signal_key: Option<str>, approved: Option<bool>, payload_json: str
+) -> marrow.cyto_core.DocumentRecord {
+    let doc = previous.clone()
+    let park = parked.clone()
+    if signal_key is .Some(key) { park.woken_keys.push(key.clone()) }
+    park.approved = approved
+    park.resume_payload_json = .Some(payload_json.clone())
+    doc.version += 1u32
+    doc.value_json = std.json.encode(park)
+    if park.gate_phase && park.deadline_ms.is_some() {
+        // Keep provenance in the stored document without changing ToolParkRecord.
+        let .Ok(.Object { keys, values }) = try std.json.Value.parse(doc.value_json) else { return doc }
+        let fields = Vec { items: move keys }
+        let contents = Vec { items: move values }
+        fields.push(TOOL_PARK_WAKE_COMMITTED.clone())
+        contents.push(std.json.Value.Bool { value: true })
+        doc.value_json = std.json.Value.encode(.Object { keys: move fields.items, values: move contents.items })
+    }
+    doc
+}
+
+priv fn tool_gate_has_unmarked_null_wake(doc: marrow.cyto_core.DocumentRecord, park: ToolParkRecord) -> bool {
+    if park.resume_payload_json != .Some("null") { return false }
+    if park.signal_key is .Some(key) && park.woken_keys.contains(key) { return false }
+    let .Ok(committed) = try std.json.Cursor.new(doc.value_json).field(TOOL_PARK_WAKE_COMMITTED) else { return true }
+    (try committed.as_bool()).ok() != .Some(true)
+}
+
+priv fn tool_gate_deadline_reserved(
+    task: marrow.cyto_core.TaskRecord, doc: marrow.cyto_core.DocumentRecord, park: ToolParkRecord
+) -> bool {
+    if !park.gate_phase || park.closed || task.state != .Pending { return false }
+    let .Some(deadline) = park.deadline_ms else { return false }
+    if task.updated_at_ms < deadline { return false }
+    if park.resume_payload_json.is_none() { return true }
+    // Older timer reservations stored null. A real null signal consumed the
+    // current park's key in the same commit as the Pending transition.
+    tool_gate_has_unmarked_null_wake(doc, park)
+}
+
+priv fn expire_tool_park(
+    mut harness: DurableHarness, move snap: marrow.cyto_core.SnapshotView,
+    task: marrow.cyto_core.TaskRecord, park_doc: marrow.cyto_core.DocumentRecord, park_rec: ToolParkRecord, now_ms: i64
+) -> () needs { marrow.cyto_store.DurableStore } fails { RuntimeError } {
+    let park = park_rec.clone()
+    park.closed = true
+    park.closed_reason = .Some("deadline_expired")
+    park.approved = .None
+    park.resume_payload_json = .None
+    let doc = park_doc.clone()
+    doc.version += 1u32
+    doc.value_json = std.json.encode(park)
+    let ended = task.clone()
+    ended.state = .Terminal { outcome: .Failed { error: "gate_deadline_expired" } }
+    ended.updated_at_ms = now_ms
+    let plan = plan_task_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_task(ended.clone())
+        wtx.put_document(doc.clone(), false, doc.value_json.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
+        harness.wakes.apply_delta(res.delta)
+    }
+}
+
 priv fn park_tool_internal(
     mut harness: DurableHarness,
     task_id: marrow.cyto_core.TaskId,
@@ -2212,6 +2281,9 @@ priv fn park_tool_internal(
     if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
         harness.wakes.apply_delta(res.delta)
     }
+    if updated_task.state is .WaitingSignal { .. } && deadline_ms is .Some(wake_at_ms) {
+        harness.wakes.timers.push(marrow.cyto_core.WakeEntry { task_id, conversation_id: task.conversation_id, wake_at_ms })
+    }
     if harness.telemetry.enabled {
         if harness.telemetry.task_active_span_idx.lookup(task_id.raw) is .Some(si) {
             harness.telemetry.end_phase_span(task_id.raw, "pi.tool", si, "waiting", .None, now_ms)
@@ -2246,6 +2318,10 @@ pub fn DurableHarness.evaluate_tool_gates(
         if parent.abort_requested || parent.state.is_terminal() {
             fail .InvalidState { msg: "tool task ${task_id.raw} has an ended or canceled parent" }
         }
+    }
+    if find_tool_park_doc(snap, task_id) is .Some((doc, park)) && tool_gate_deadline_reserved(task, doc, park) {
+        expire_tool_park(mut harness, move snap, task, doc, park, now_ms)?
+        return .Denied { reason: "gate_deadline_expired" }
     }
     for i in 0..decisions.len() {
         match decisions[i].clone() {
@@ -2298,14 +2374,27 @@ pub fn DurableHarness.evaluate_tool_gates(
         updated_at_ms: now_ms
     }
     let slot = slot_change(snap, task, "running", .None, .None)?
+    let upgraded: Option<marrow.cyto_core.DocumentRecord> = .None
+    if legacy_model_call(snap, task) is .Some((doc, legacy)) && (legacy.version == 1u32 || legacy.version == 2u32) {
+        let migrated = migrate_tool_task_to_v5(legacy.version,
+            .Model { assistant_entry_id: legacy.assistant_entry_id, call_id: call_id.clone() },
+            legacy.phase, false, tool_name)
+        legacy.version = migrated.target_version
+        legacy.upgraded_kind = .Some("model")
+        doc.version += 1u32
+        doc.value_json = std.json.encode(legacy)
+        upgraded = .Some(doc)
+    }
     let plan = plan_task_commit(move snap) { move rtx =>
         let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
         if slot is .Some((doc, delta, content)) { wtx.put_document(doc.clone(), delta, content.clone()) }
+        if upgraded is .Some(doc) { wtx.put_document(doc.clone(), false, doc.value_json.clone()) }
         wtx.put_task(committed.clone())
         marrow.cyto_core.WriteTx.finish(move wtx)
     }
     if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
         harness.wakes.apply_delta(res.delta)
+        if upgraded is .Some(doc) { harness.session.evict_document_cache(doc.id) }
         publish_slot(mut harness.session, slot, res.new_seq)
     }
     .Allowed
@@ -2363,18 +2452,20 @@ pub fn DurableHarness.resume_parked_tool(
         return .AlreadyClosed { reason: "task ended" }
     }
     let reason = if task.abort_requested { ToolWakeReason.Aborted } else { reason }
-    if park_rec.resume_payload_json.is_some() && !(reason is .Aborted) {
+    // Running owns this delivery for the active lease. Recovery can return
+    // the task to Pending while keeping the checkpoint and wake intact.
+    if task.state != .Pending && !task.state.is_sleeping() && !(reason is .Aborted) {
         return .AlreadyClosed { reason: "park already resumed" }
     }
+    let expired_wake = tool_gate_deadline_reserved(task, park_doc, park_rec)
+    let previous_wake: Option<str> = if expired_wake { .None } else { park_rec.resume_payload_json.clone() }
 
-    // Check deadline expiration or denial or abort first.
-    // A timer wake during execute() (`!gate_phase` with explicit `approved: .Some(true)`)
-    // resumes the tool with wake reason `"time"`, whereas an approval-gate deadline or
-    // explicit `.Deadline` with `approved: .None` expires the park.
+    // An execute-phase timer may resume with explicit approval. Gate deadlines
+    // close unanswered parks, including when a late answer supplies approval.
     let deadline_hit = match reason {
         .Deadline => park_rec.gate_phase || approved is .None
         _ => match park_rec.deadline_ms {
-            .Some(dl) => now_ms >= dl && park_rec.gate_phase && approved is .None
+            .Some(dl) => now_ms >= dl && park_rec.gate_phase
             .None => false
         }
     }
@@ -2419,47 +2510,12 @@ pub fn DurableHarness.resume_parked_tool(
         return .Aborted
     }
 
-    if deadline_hit {
-        park_rec.closed = true
-        park_rec.closed_reason = .Some("deadline_expired")
-        let pjson = std.json.encode(park_rec)
-        let upd_doc = marrow.cyto_core.DocumentRecord {
-            id: park_doc.id
-            kind: park_doc.kind
-            family: park_doc.family
-            key: park_doc.key
-            scope: park_doc.scope
-            version: park_doc.version + 1u32
-            created_at: park_doc.created_at
-            retired_at: .None
-            value_json: pjson.clone()
-        }
-        let upd_task = marrow.cyto_core.TaskRecord {
-            id: task.id
-            conversation_id: task.conversation_id
-            parent_task_id: task.parent_task_id
-            kind: task.kind
-            state: .Terminal { outcome: .Failed { error: "gate_deadline_expired" } }
-            abort_requested: task.abort_requested
-            background: task.background
-            attempt: task.attempt
-            max_attempts: task.max_attempts
-            created_at_ms: task.created_at_ms
-            updated_at_ms: now_ms
-        }
-        let plan = plan_task_commit(move snap) { move rtx =>
-            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
-            wtx.put_task(upd_task.clone())
-            wtx.put_document(upd_doc.clone(), false, pjson.clone())
-            marrow.cyto_core.WriteTx.finish(move wtx)
-        }
-        if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
-            harness.wakes.apply_delta(res.delta)
-        }
+    if expired_wake || (deadline_hit && previous_wake.is_none()) {
+        expire_tool_park(mut harness, move snap, task, park_doc, park_rec, now_ms)?
         return .DeadlineExpired
     }
 
-    if approved == .Some(false) {
+    if approved == .Some(false) && previous_wake.is_none() {
         park_rec.closed = true
         park_rec.approved = .Some(false)
         park_rec.closed_reason = .Some("denied")
@@ -2500,26 +2556,15 @@ pub fn DurableHarness.resume_parked_tool(
         return .Denied { reason: "approval denied" }
     }
 
-    // Approved / woken cleanly -> record wake key, transition back to Running/Executing!
-    if reason is .Signal { key } {
-        park_rec.woken_keys.push(key.clone())
-    }
-    park_rec.approved = approved
-    park_rec.resume_payload_json = .Some(resume_payload_json.clone())
+    // Persist a new wake alongside Running. A reservation or recovery that
+    // already has a wake must reuse it without consuming its signal again.
+    let upd_doc: Option<marrow.cyto_core.DocumentRecord> = if previous_wake.is_none() {
+        let signal_key: Option<str> = if reason is .Signal { key } { .Some(key.clone()) } else { .None }
+        .Some(tool_park_wake_document(park_doc, park_rec, signal_key, approved, resume_payload_json))
+    } else { .None }
+    let payload = previous_wake ?? resume_payload_json
     let ckpt = park_rec.checkpoint_json.clone()
     let was_gate = park_rec.gate_phase
-    let pjson = std.json.encode(park_rec)
-    let upd_doc = marrow.cyto_core.DocumentRecord {
-        id: park_doc.id
-        kind: park_doc.kind
-        family: park_doc.family
-        key: park_doc.key
-        scope: park_doc.scope
-        version: park_doc.version + 1u32
-        created_at: park_doc.created_at
-        retired_at: .None
-        value_json: pjson.clone()
-    }
     let upd_task = marrow.cyto_core.TaskRecord {
         id: task.id
         conversation_id: task.conversation_id
@@ -2543,7 +2588,7 @@ pub fn DurableHarness.resume_parked_tool(
     let plan = plan_task_commit(move snap) { move rtx =>
         let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
         wtx.put_task(upd_task.clone())
-        wtx.put_document(upd_doc.clone(), false, pjson.clone())
+        if upd_doc is .Some(doc) { wtx.put_document(doc.clone(), false, doc.value_json.clone()) }
         marrow.cyto_core.WriteTx.finish(move wtx)
     }
     if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
@@ -2562,7 +2607,7 @@ pub fn DurableHarness.resume_parked_tool(
         let _ = harness.telemetry.record_checkpoint_if_changed(task_id.raw, si, "execute")
     }
 
-    .Resumed { checkpoint_json: ckpt, resume_payload_json: resume_payload_json.clone(), gate_phase: was_gate }
+    .Resumed { checkpoint_json: ckpt, resume_payload_json: payload, gate_phase: was_gate }
 }
 
 /// Runs the `after_tool` hook and atomically commits the tool result entry + `.Terminal` task state.
@@ -2652,6 +2697,13 @@ priv fn commit_tool_result(
     let .ToolCall { call_id, tool_name, replay, cancel_grace_ms, .. } = task.kind else {
         fail .InvalidState { msg: "expected a tool task" }
     }
+    let result_docs = docs.clone()
+    if legacy_model_call(snap, task) is .Some((doc, legacy)) && legacy.version == 5u32 && legacy.upgraded_kind == .Some("model") {
+        legacy.phase = "done"
+        doc.version += 1u32
+        doc.value_json = std.json.encode(legacy)
+        result_docs.push(doc)
+    }
     let head_opt = latest_head_entry_id(snap, task.conversation_id)
     let final_task = marrow.cyto_core.TaskRecord {
         id: task.id
@@ -2712,7 +2764,7 @@ priv fn commit_tool_result(
         for park in parks { wtx.put_document(park.clone(), false, park.value_json.clone()) }
         if live is .Some((doc, raw)) { wtx.put_document(doc.clone(), false, raw.clone()) }
         if hold is .Some(doc) { wtx.put_document(doc.clone(), false, doc.value_json.clone()) }
-        for doc in docs { wtx.put_document(doc.clone(), false, doc.value_json.clone()) }
+        for doc in result_docs { wtx.put_document(doc.clone(), false, doc.value_json.clone()) }
         wtx.put_task(final_task.clone())
         wtx.append_entry(draft.clone())
         apply_compaction_writes(boundary, mut wtx)
@@ -2724,7 +2776,7 @@ priv fn commit_tool_result(
         publish_events(mut harness.session, [.EntryAppended {
             conversation_id: task.conversation_id, entry_id: eid, kind: "tool_result", seq: res.new_seq
         }])
-        for doc in docs {
+        for doc in result_docs {
             harness.session.evict_document_cache(doc.id)
             publish_events(mut harness.session, [document_change(doc, res.new_seq)])
         }
@@ -2733,6 +2785,15 @@ priv fn commit_tool_result(
     // Recheck against a post-commit snapshot: a child may have settled after
     // this snapshot but before the hold committed. In that case no other
     // settler observed our hold, so finalize ready owners here.
+    if hold.is_some() && is_outcome_failure(final_outcome) {
+        // The result and held outcome are durable before cascading. Startup
+        // can finish the cascade if the writer stops between these commits.
+        if (try harness.abort_task_bottom_up(task_id, "owner failed", now_ms)) is .Err(err) {
+            seal_after_terminal_commit(mut harness, err)
+            return final_task
+        }
+        return session_snapshot()?.tasks.lookup(task_id) ?? final_task
+    }
     let _ = finalize_ready_holds(mut harness, now_ms)?
     final_task
 }
@@ -3607,7 +3668,7 @@ pub fn DurableHarness.wake_gate_parked_tools(
             if (try std.json.decode<ToolParkRecord>(doc.value_json)) is .Ok(rec) {
                 if rec.gate_phase && !rec.closed {
                     if snap.tasks.lookup(rec.task_id) is .Some(task) {
-                        if !task.state.is_terminal() {
+                        if task.state.is_sleeping() && !task.abort_requested {
                             to_wake.push((task.clone(), rec))
                         }
                     }
@@ -3633,7 +3694,7 @@ pub fn DurableHarness.wake_gate_parked_tools(
             conversation_id: task.conversation_id
             parent_task_id: task.parent_task_id
             kind: .ToolCall { call_id, tool_name, replay, cancel_grace_ms, phase: .PendingIntent }
-            state: .Running
+            state: if rec.deadline_ms is .Some(deadline) && now_ms >= deadline { .Pending } else { .Running }
             abort_requested: task.abort_requested
             background: task.background
             attempt: task.attempt
@@ -3740,10 +3801,7 @@ priv fn stage_tool_continuations(
         if !touched || (spec.policy != "any" && spec.ended_task_ids.len() != spec.on_task_ids.len()) { return }
         let .Some((park_doc, park)) = find_tool_park_doc(snap, id) else { return }
         if park.closed || park.resume_payload_json.is_some() || park.signal_key != parent.state.signal_key() { return }
-        park.approved = .Some(true)
-        park.resume_payload_json = .Some(std.json.encode(spec.ended_task_ids))
-        park_doc.version += 1u32
-        park_doc.value_json = std.json.encode(park)
+        let wake = tool_park_wake_document(park_doc, park, .None, .Some(true), std.json.encode(spec.ended_task_ids))
         let receipt = doc.clone()
         receipt.version += 1u32
         receipt.value_json = std.json.encode(spec)
@@ -3751,9 +3809,9 @@ priv fn stage_tool_continuations(
         parent.updated_at_ms = now_ms
         plan.ops.push(.PutTask { task: parent })
         plan.ops.push(.PutMemo { full_key: "durable.task-revision:${id.raw}", value_json: "${snap.seq.next().raw}" })
-        plan.ops.push(.PutDocument { doc: park_doc.clone(), is_delta: false, content_json: park_doc.value_json.clone() })
+        plan.ops.push(.PutDocument { doc: wake.clone(), is_delta: false, content_json: wake.value_json.clone() })
         plan.ops.push(.PutDocument { doc: receipt.clone(), is_delta: false, content_json: receipt.value_json.clone() })
-        plan.touched_docs.push(park_doc.id)
+        plan.touched_docs.push(wake.id)
         plan.touched_docs.push(receipt.id)
     }
 }
