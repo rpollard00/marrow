@@ -1863,7 +1863,7 @@ async function main() {
         await s.write(KEY.ENTER);
         await s.waitForText("Session ID:");
         assert(
-          !s.vt.screenText().includes("Type to filter · Enter to change/open"),
+          !s.vt.screenText().includes("Type to search ·"),
           `Down+Enter executed /settings (first) instead of /session (second):\n${s.vt.screenText()}`,
         );
         assert(mock.requests.length === 0, "/session must execute locally");
@@ -2243,7 +2243,7 @@ async function main() {
         );
         await s.write(KEY.ESC);
         await sleep(80);
-        await s.waitForNoText("Type to filter · Enter to change/open");
+        await s.waitForNoText("Type to search ·");
         await s.write("/help" + KEY.ENTER);
         await s.waitForText("/settings");
         return "/settings overlay filter, column gap, Escape close OK";
@@ -4028,20 +4028,20 @@ async function main() {
     // program-resume.test.ts. Authenticate the live app's own report using a fixture token.
     const resumeReports = (s: PtySession) => [...s.vt.rawLog.matchAll(/\x1b\]7577;([^\x1b]+)\x1b\\/g)];
     const resumeToken = "pty-fixture-token";
+    const verifyResumeReport = (wire: string, token: string) => {
+      const at = wire.lastIndexOf(":mac=");
+      assert(at > 0, "missing resume MAC");
+      const body = wire.slice(0, at);
+      const expected = new Bun.CryptoHasher("sha256").update(body + ":" + token).digest("hex");
+      assert(wire.slice(at + 5) === expected, "resume report failed the OSC 7577 integrity check");
+      return Object.fromEntries(body.split(":").map((entry) => {
+        const delimiter = entry.indexOf("=");
+        return [entry.slice(0, delimiter), entry.slice(delimiter + 1)];
+      }));
+    };;
     await live("parity4.resume.advertise_and_clear", async (s, env) => {
-      const verifyReport = (wire: string) => {
-        const at = wire.lastIndexOf(":mac=");
-        assert(at > 0, "missing resume MAC");
-        const body = wire.slice(0, at);
-        const expected = new Bun.CryptoHasher("sha256").update(body + ":" + resumeToken).digest("hex");
-        assert(wire.slice(at + 5) === expected, "resume report failed the OSC 7577 integrity check");
-        return Object.fromEntries(body.split(":").map((entry) => {
-          const delimiter = entry.indexOf("=");
-          return [entry.slice(0, delimiter), entry.slice(delimiter + 1)];
-        }));
-      };
       await s.waitForPredicate(() => resumeReports(s).length === 1, "startup resume advertisement");
-      const report = verifyReport(resumeReports(s)[0][1]);
+      const report = verifyResumeReport(resumeReports(s)[0][1], resumeToken);
       const argv = report.argv.split(",").map((part) => Buffer.from(part, "base64").toString("utf8"));
       assert(argv[0] === "pi" && argv[1] === "--session" && argv[2]?.endsWith(".jsonl") && argv[2].startsWith(env.agentDir + "/"),
         `resume report did not carry the isolated session path: ${JSON.stringify(argv)}`);
@@ -4053,7 +4053,7 @@ async function main() {
       await s.write(KEY.CTRL_D);
       assert(await s.waitForExit() === 0, "Ctrl+D failed to exit");
       const reports = resumeReports(s);
-      assert(reports.length === 2 && verifyReport(reports[1][1]).clear === "1", "exit did not clear the resume advertisement");
+      assert(reports.length === 2 && verifyResumeReport(reports[1][1], resumeToken).clear === "1", "exit did not clear the resume advertisement");
     }, 85, 28, (env) => { env.env.OSC7577_TOKEN = resumeToken; });
 
     for (const [name, token] of [["missing", undefined], ["empty", ""]] as const) {
@@ -4063,6 +4063,252 @@ async function main() {
         assert(resumeReports(s).length === 0, "resume report emitted without a token");
       }, 85, 28, (env) => {
         if (token !== undefined) env.env.OSC7577_TOKEN = token;
+      });
+    }
+
+    // Exercise the live reporter using real persisted and ephemeral sessions.
+    const resumeArgv = (report: Record<string, string>) =>
+      report.argv.split(",").map((part) => Buffer.from(part, "base64").toString("utf8"));
+
+    await live("parity5.resume.unicode_cwd_round_trip", async (s, env) => {
+      const report = verifyResumeReport(resumeReports(s)[0][1], resumeToken);
+      assert(Buffer.from(report.cwd, "base64").toString("utf8") === env.cwd, "Unicode cwd was altered");
+      assert(resumeArgv(report)[2].startsWith(env.agentDir + "/"), "cwd changed the session storage root");
+    }, 85, 28, (env) => {
+      env.cwd = join(env.cwd, "研究 café");
+      mkdirSync(env.cwd);
+      env.env.OSC7577_TOKEN = resumeToken;
+    });
+
+    await live("parity5.resume.opaque_utf8_token", async (s) => {
+      const token = "fixture:日本=token";
+      const report = verifyResumeReport(resumeReports(s)[0][1], token);
+      assert(Math.abs(Number(report.time) - Date.now() / 1000) < 60, "resume timestamp is not current wall time");
+      await s.write("/quit" + KEY.ENTER);
+      assert(await s.waitForExit() === 0, "/quit did not exit cleanly");
+      const clear = verifyResumeReport(resumeReports(s).at(-1)![1], token);
+      assert(clear.clear === "1" && clear.pid === report.pid && !clear.argv, "clear did not identify the advertising sender");
+    }, 85, 28, (env) => { env.env.OSC7577_TOKEN = "fixture:日本=token"; });
+
+    await live("parity5.resume.rejects_control_in_cwd", async (s) => {
+      await s.write(KEY.CTRL_D);
+      assert(await s.waitForExit() === 0 && resumeReports(s).length === 0,
+        "reporter emitted a command or clear for a cwd containing a control character");
+    }, 85, 28, (env) => {
+      env.cwd = join(env.cwd, "bad\x1bname");
+      mkdirSync(env.cwd);
+      env.env.OSC7577_TOKEN = resumeToken;
+    });
+
+    for (const kind of ["ephemeral", "oversize_session_path"] as const) {
+      await runScenario("parity5.resume." + kind, async (env) => {
+        env.env.OSC7577_TOKEN = resumeToken;
+        const path = join(env.root, ...Array.from({ length: 9 }, () => "a".repeat(180)), "session.jsonl");
+        if (kind === "oversize_session_path") mkdirSync(resolve(path, ".."), { recursive: true });
+        const args = kind === "ephemeral" ? ["--no-session"] : ["--session", path];
+        const s = await launchMito(bin, env, 85, 28, args);
+        try {
+          await exactPromptAfterTyping(s, "Run without a reportable session");
+          await s.waitForText("↑55");
+          if (kind === "oversize_session_path") assert(existsSync(path), "the oversized session path was not used");
+          await s.waitForIdlePrompt();
+          await s.write(KEY.CTRL_D);
+          assert(await s.waitForExit() === 0 && resumeReports(s).length === 0,
+            "session without a reportable path advertised or cleared an OSC 7577 command");
+          s.vt.assertCleanFrame();
+          return "live session completed without an OSC 7577 report";
+        } finally {
+          await s.killAndClose();
+        }
+      });
+    }
+
+    await runScenario("parity5.resume.advertised_session_reopens", async (env) => {
+      env.env.OSC7577_TOKEN = resumeToken;
+      const s = await launchMito(bin, env, 88, 28);
+      let args: string[];
+      try {
+        const report = verifyResumeReport(resumeReports(s)[0][1], resumeToken);
+        args = resumeArgv(report).slice(1);
+        await exactPromptAfterTyping(s, "persisted turn marker");
+        await s.waitForText("↑55");
+        await s.waitForIdlePrompt();
+        await s.write(KEY.CTRL_D);
+        assert(await s.waitForExit() === 0, "first process did not exit");
+      } finally {
+        await s.killAndClose();
+      }
+      const reopened = await launchMito(bin, env, 88, 28, args);
+      try {
+        await reopened.waitForText("persisted turn marker");
+        const report = verifyResumeReport(resumeReports(reopened)[0][1], resumeToken);
+        assert(JSON.stringify(resumeArgv(report).slice(1)) === JSON.stringify(args), "reopened session advertised a different file");
+        reopened.vt.assertCleanFrame();
+        return "new process loaded the transcript using the advertised session arguments";
+      } finally {
+        await reopened.killAndClose();
+      }
+    });
+
+    for (const [kind, open, close] of [["brackets", "\\[", "\\]"], ["dollars", "$$", "$$"]] as const) {
+      await live("parity5.math.single_line_" + kind, async (s) => {
+        const expression = String.raw`\frac{abcdefghijklmnopqrstuvwxyz1234567890}{abcdef}`;
+        await markdownTurn(s, open + expression + close + "\n\n" + open + String.raw`\text{*math*}` + close + "\n\nMath tail");
+        assert(s.vt.lines().some((row) => row.includes("─".repeat(36))), "single-line display did not stack the fraction");
+        await s.waitForText("*math*");
+        assert(!s.vt.tokenIsBold("math"), "Markdown restyled literal math");
+        await reflow(s, 32, 26, "Math tail");
+        const raw = s.vt.lines().map((row) => row.trim()).join("");
+        assert(raw.includes(open + expression + close), "narrow terminal lost the source delimiters or formula");
+        await reflow(s, 68, 26, "Math tail");
+        await s.waitForText("─".repeat(36));
+        await s.waitForText("*math*");
+      }, 68, 26);
+    }
+
+    // visible-width.test.ts. Check terminal cells after the app styles and wraps the text.
+    for (const [name, text, widths] of [
+      ["styled_ascii", "hello world", [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]],
+      ["cjk_arrows", "日本─→", [2, 2, 1, 1]],
+      ["emoji_zwj", "A👩‍💻Z", [1, 2, 1]],
+      ["emoji_vs16", "A❤️Z", [1, 2, 1]],
+      ["combining", "│́│café é →", [1, 1, 1, 1, 1, 1, 1, 1, 1, 1]],
+      ["styled_tab", "a   b", [1, 1, 1, 1, 1]],
+    ] as const) {
+      await live("parity5.width." + name, async (s) => {
+        const probe = "WIDTH ";
+        await markdownTurn(s, "**" + probe + (name === "styled_tab" ? "a\tb" : text) + "**");
+        const y = rowOf(s, probe + text);
+        const row = s.vt.grid[y];
+        let col = s.vt.lines()[y].indexOf(probe) + probe.length;
+        const clusters = [...graphemes.segment(text)];
+        assert(clusters.length === widths.length, "invalid width fixture");
+        for (let i = 0; i < widths.length; i++) {
+          const cell = row[col];
+          assert(cell.ch === clusters[i].segment && cell.width === widths[i] && cell.bold,
+            `unexpected styled cell at column ${col}: ${JSON.stringify(cell)}`);
+          if (widths[i] === 2) assert(row[col + 1].width === 0, "missing wide continuation");
+          col += widths[i];
+        }
+        assert(row[col].ch === " " && !row[col].bold, "style or glyph leaked past the measured text");
+      }, 48, 24);
+    }
+
+    await live("parity5.width.framed_box_drawing", async (s) => {
+      const glyphs = Array.from({ length: 160 }, (_, i) => String.fromCodePoint(0x2500 + i));
+      const lines = Array.from({ length: 8 }, (_, i) =>
+        `│ ${i} café → 日本 ${glyphs.slice(i * 20, (i + 1) * 20).join("")} │`);
+      await markdownTurn(s, lines.map((line) => "**" + line + "**").join("\n"));
+      for (const line of lines) {
+        const y = rowOf(s, line);
+        const frame = s.vt.grid[y].filter((cell) => cell.bold);
+        assert(frame.length === 38, "framed line did not fill exactly 38 columns: " + line);
+        assert(frame.filter((cell) => cell.width === 0).length === 2, "box or block element consumed two columns");
+      }
+    }, 46, 26);
+
+    await live("parity5.width.control_sequences_and_link_cells", async (s) => {
+      const url = "https://example.test/width";
+      const source = "\x1b[38;5;4mhello\x1b[39m world\x1b]133;A\x1b\\\x1b_pi:c\x07";
+      await markdownTurn(s, source + "\n\n[│link│](" + url + ")\n\nIncomplete \x1b[31");
+      const y = rowOf(s, "hello world");
+      assert(s.vt.lines()[y].trim() === "hello world", "raw terminal controls occupied visible columns");
+      const linked = s.vt.grid[rowOf(s, "│link│")].filter((cell) => cell.link === url);
+      assert(linked.length === 6 && linked.map((cell) => cell.ch).join("") === "│link│",
+        "OSC 8 link delimiters consumed visible cells");
+      assert(s.vt.lines()[rowOf(s, "Incomplete")].trim() === "Incomplete [31", "incomplete CSI swallowed printable text");
+    }, 42, 25, hyperlinkEnv);
+
+    // truncated-text.test.ts. The app clips and pads its own styled selector rows.
+    for (const [name, cols, source, expected] of [
+      ["fits_and_pads", 80, "fit marker", "  → fit marker"],
+      ["cjk_boundary", 23, "a".repeat(16) + "界Z", "  → " + "a".repeat(16)],
+      ["narrow_width", 17, "a".repeat(24), "  → " + "a".repeat(11)],
+      ["first_line_only", 41, "first row\nsecond row", "  → first row"],
+    ] as const) {
+      await live("parity5.truncated_text." + name, async (s) => {
+        await s.write(KEY.PASTE_START + source + KEY.PASTE_END);
+        await exactPrompt(s, source);
+        await s.waitForText("↑55");
+        await s.waitForIdlePrompt();
+        await openSelector(s, "/resume", "Resume Session (Current Folder)");
+        await reflow(s, cols, 12, cols < 20 ? "Resume Sessi" : "Resume Session");
+        const y = s.vt.lines().findIndex((line) => line.startsWith("  →"));
+        assert(y >= 0 && (name === "fits_and_pads"
+          ? s.vt.lines()[y].startsWith(expected + " (") && !s.vt.lines()[y].includes("second row")
+          : s.vt.lines()[y].trimEnd() === expected),
+          "clipped row changed the contiguous prefix: " + s.vt.lines()[y]);
+        const row = s.vt.grid[y];
+        assert(row.length === cols && row.every((cell) => cell.width === 1), "clipped row left a broken wide cell");
+        assert(row[2].bg !== "" && row[cols - 2].bg === row[2].bg && row[cols - 1].bg !== row[2].bg,
+          "selection style failed to pad to its edge or leaked beyond it");
+      });
+    }
+
+    // regression-overlay-cjk-boundary.test.ts. The slash popup ends at column 66.
+    for (const [name, offset, glyph, right] of [
+      ["inside_wide_glyph", 65, "让", " "],
+      ["at_wide_glyph", 66, "让", "让"],
+      ["same_ascii_boundary", 65, "G", " "],
+    ] as const) {
+      await live("parity5.overlay." + name, async (s) => {
+        const prefix = "a".repeat(offset);
+        const lines = Array.from({ length: 18 }, (_, i) => prefix + glyph + " TAIL" + i);
+        await markdownTurn(s, lines.join("\n"));
+        const screen = s.vt.lines();
+        const underlying = screen.flatMap((row, y) => lines.some((line) => row.includes(line)) ? [y] : []);
+        assert(underlying.length > 0, "underlying transcript rows are missing");
+        await s.write("/se");
+        await selected(s, "/settings");
+        await s.waitForStable();
+        const covered = underlying.filter((y) => s.vt.grid[y][66].ch === "│");
+        assert(covered.length > 0, "popup did not overlap fixture rows");
+        for (const y of covered) {
+          const row = s.vt.grid[y];
+          assert(row[67].ch === right && row[67].width === (right === "让" ? 2 : 1),
+            "popup displaced or left half a character at its right edge");
+          assert(s.vt.lines()[y].trimEnd().endsWith(screen[y].trimEnd().slice(-5)),
+            "popup changed the visible tail outside its edge");
+        }
+        await s.write(KEY.ESC);
+        await s.waitForPredicate(() => underlying.every((y) => s.vt.lines()[y] === screen[y]), "restored wide transcript rows");
+      }, 83, 28);
+    }
+
+    // colors.test.ts. Render colors from a real theme file at each terminal depth.
+    for (const [name, term, colorterm, noColor, foreground, background] of [
+      ["truecolor", "xterm-256color", "truecolor", "", "38;2;170;187;204", "rgb:255,0,0"],
+      ["indexed", "xterm-256color", "", "", "38;5;152", "256:196"],
+      ["basic", "xterm", "", "", "37", "sgr:101"],
+      ["no_color", "xterm-256color", "truecolor", "1", "", ""],
+    ] as const) {
+      await live("parity5.colors." + name, async (s) => {
+        await markdownTurn(s, "**COLOR_PROBE** normal");
+        const y = rowOf(s, "COLOR_PROBE");
+        const row = s.vt.grid[y];
+        assert(s.vt.tokenIsBold("COLOR_PROBE"), "color depth dropped bold");
+        assert(row.some((cell) => cell.ch === "n" && !cell.bold), "bold leaked past the closing style");
+        const raw = s.vt.rawLog;
+        if (foreground) {
+          assert(raw.split("COLOR_PROBE").some((part) => part.endsWith(";" + foreground + "m")),
+            "Markdown text did not get the expected foreground at " + name);
+        } else {
+          const sgrParams = [...raw.matchAll(/\x1b\[([\d;]+)m/g)].flatMap((match) => match[1].split(";").map(Number));
+          assert(sgrParams.every((parameter) => parameter < 30 || parameter === 39 || parameter === 49),
+            "NO_COLOR emitted colored SGR");
+        }
+        const prompt = s.vt.grid[rowOf(s, "Render the formatting sample")];
+        assert(prompt.some((cell) => cell.ch === "R" && cell.bg === background), "theme background did not map at " + name);
+      }, 70, 28, (env) => {
+        env.env.TERM = term;
+        env.env.COLORTERM = colorterm;
+        env.env.NO_COLOR = noColor;
+        const themes = join(env.agentDir, "themes");
+        mkdirSync(themes);
+        writeFileSync(join(themes, "phase5.json"), JSON.stringify({
+          name: "phase5", colors: { text: "#abc", userMessageBg: "oklch(62.7955% 0.257683 29.2339)" },
+        }));
+        writeFileSync(join(env.agentDir, "settings.json"), JSON.stringify({ theme: "phase5" }));
       });
     }
 
