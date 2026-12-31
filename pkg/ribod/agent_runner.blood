@@ -369,7 +369,7 @@ priv fn encode_assistant_entry_json(
     w.finish()
 }
 
-priv fn encode_tool_result_entry_json(call_id: str, tool_name: str, output: str, is_error: bool, at: i64 = 0) -> str {
+priv fn encode_tool_result_entry_json(call_id: str, tool_name: str, output: str, is_error: bool, at: i64 = 0, handoff: Option<str> = .None) -> str {
     let w = std.json.Writer.new()
     w.object { mut w =>
         w.field_str("role", "tool_result")
@@ -378,8 +378,42 @@ priv fn encode_tool_result_entry_json(call_id: str, tool_name: str, output: str,
         w.field_str("toolName", tool_name)
         w.field_str("output", output)
         w.field_bool("isError", is_error)
+        if handoff is .Some(note) { w.field_str("handoff", note) }
     }
     w.finish()
+}
+
+priv fn handoff_outcome(args: str) -> (marrow.mito_tools.ToolOutcome, Option<str>) {
+    match try context_validate_handoff(json_opt_str_field(args, "text")) {
+        .Ok(note) => (marrow.mito_tools.ToolOutcome.ok_text("Context handoff"), .Some(note))
+        .Err(.Invalid { message }) => (marrow.mito_tools.ToolOutcome.err_text(message), .None)
+        .Err(e) => (marrow.mito_tools.ToolOutcome.err_text("$e"), .None)
+    }
+}
+
+priv fn complete_chat_handoff(
+    mut h: marrow.cyto_runtime.DurableHarness, cid: marrow.cyto_core.ConversationId, now: i64,
+    on_change: (marrow.cyto_runtime.SessionEvent) -> ()
+) -> Vec<marrow.cyto_runtime.ViewEntryItem>
+    needs { marrow.cyto_store.DurableStore } fails { marrow.cyto_runtime.RuntimeError } {
+    let entries = provider_entries(h, cid)?
+    let note: Option<str> = .None
+    for row in entries {
+        if row.kind == "reset" || row.kind == "pi.reset" || row.kind == "assistant_message" || row.kind == "user_message" {
+            note = .None
+        } else if row.kind == "tool_result" && json_opt_str_field(row.payload_json, "toolName") == .Some(CONTEXT_HANDOFF_TOOL)
+            && json_opt_bool_field(row.payload_json, "isError") == .Some(false) {
+            if json_opt_str_field(row.payload_json, "handoff") is .Some(text) { note = .Some(text) }
+        }
+    }
+    if note.is_some() {
+        let boundary = h.apply_handoff_boundary(cid, [note], false, now)?
+        if boundary.reset_entry_id is .Some(entry_id) {
+            on_change(.EntryAppended { conversation_id: cid, entry_id, kind: "reset", seq: h.session.coord.last_seq })
+        }
+        return provider_entries(h, cid)?
+    }
+    move entries
 }
 
 priv fn extract_assistant_tool_calls(json_text: str) -> Vec<(str, str, str)> {
@@ -420,11 +454,18 @@ priv fn build_history_messages(entries: [marrow.cyto_runtime.ViewEntryItem]) -> 
     let msgs: Vec<marrow.mito_ai.Message> = []
     // A placed summary stands in for entries before the cut, even when
     // the marker was appended after the retained assistant tool requests.
+    let reset = 0u64
     let cut = 0u64
     for row in entries {
+        if row.kind == "reset" && json_opt_str_field(row.payload_json, "handoff") is .Some(note) {
+            msgs.clear()
+            reset = row.id
+            cut = reset
+            msgs.push(.User { msg: marrow.mito_ai.UserMessage { content: [.Text { text: note }] } })
+        }
         if row.kind == "compaction_summary" && json_opt_str_field(row.payload_json, "summary") is .Some(summary) {
             msgs.clear()
-            cut = json_opt_u64_field(row.payload_json, "cut_entry_id") ?? 0u64
+            cut = std.num.max(reset, json_opt_u64_field(row.payload_json, "cut_entry_id") ?? 0u64)
             msgs.push(.User { msg: marrow.mito_ai.UserMessage { content: [.Text { text: summary }] } })
         }
     }
@@ -1341,13 +1382,23 @@ priv fn execute_generation(
             if installed.contains(tool.name) { tools.push(tool.clone()) }
         }
         parts.close()
+        let handoff_allowed = chat_tool_allowed(req, agent_cfg, CONTEXT_HANDOFF_TOOL)
+        if handoff_allowed {
+            tools.push(marrow.mito_ai.ToolDef {
+                name: CONTEXT_HANDOFF_TOOL,
+                description: "Start a fresh context in this conversation when the person asks for a handoff. Include the work, decisions and next steps in your note.",
+                parameters_schema_json: r#"{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}"#,
+            })
+        }
         let eff_mcp_servers = merge_mcp_server_specs(req.mcp_servers.view_of(), agent_cfg.mcp_servers.view_of())
         if req.subagent is .Some(sa) && sa.tools is .Some(names) && names.is_empty() {
             eff_mcp_servers = []
         }
         let (mcp_defs, mcp_routes) = discover_mcp_tools_for_chat(eff_mcp_servers.view_of(), agent_cfg.mcp_http_opts.view_of(), req.web_session)
         for mi in 0..mcp_defs.len() {
-            if chat_tool_allowed(req, agent_cfg, mcp_defs[mi].name) { tools.push(mcp_defs[mi].clone()) }
+            if mcp_defs[mi].name != CONTEXT_HANDOFF_TOOL && chat_tool_allowed(req, agent_cfg, mcp_defs[mi].name) {
+                tools.push(mcp_defs[mi].clone())
+            }
         }
         let delta_seq: u64 = 1u64
         let pending_calls: Vec<(str, str, str)> = []
@@ -1387,6 +1438,7 @@ priv fn execute_generation(
             pending_calls = remaining
         }
 
+        let recover_boundary = req.resume_task_id.is_some()
         loop () {
             for ti in 0..pending_calls.len() {
                 let tc = pending_calls[ti].clone()
@@ -1408,10 +1460,15 @@ priv fn execute_generation(
                 }
 
                 // Execute via MCP server if discovered from MCP, otherwise local ToolExecutor
+                let handoff: Option<str> = .None
                 let outcome = if (abort_flag.with { a => a.load(.Acquire) }) {
                     marrow.mito_tools.ToolOutcome.err_text("Turn cancelled before tool execution")
                 } else if !tools.any({ def => def.name == tc.1 }) || (tool.kind is .ToolCall { replay: .Safe, .. } && !is_safe) {
                     marrow.mito_tools.ToolOutcome.err_text("Tool disabled in Coding settings")
+                } else if tc.1 == CONTEXT_HANDOFF_TOOL {
+                    let (result, note) = handoff_outcome(tc.2)
+                    handoff = note
+                    move result
                 } else { match find_mcp_tool_route(mcp_routes.view_of(), tc.1) {
                     .Some((remote, mcp_spec)) => execute_mcp_tool_to_outcome(mcp_spec, remote, tc.2, agent_cfg.mcp_http_opts.view_of())
                     .None => marrow.mito_tools.ToolExecutor.execute(tc.1, tc.2, cwd, agent_cfg.tool_timeout_ms)
@@ -1419,7 +1476,7 @@ priv fn execute_generation(
                 let out_text = outcome.text_concat()
                 tool_calls_run += 1u64
 
-                let tr_json = encode_tool_result_entry_json(tc.0, tc.1, out_text, outcome.is_error, now_ms + turns_done.to_i64())
+                let tr_json = encode_tool_result_entry_json(tc.0, tc.1, out_text, outcome.is_error, now_ms + turns_done.to_i64(), handoff)
                 if (try h.finish_tool_call(tool.id, tr_json, outcome.is_error, { _, _ => .Keep }, now_ms)) is .Err(e) {
                     fail .Runtime { err: e.clone() }
                 }
@@ -1432,21 +1489,21 @@ priv fn execute_generation(
                     },
                 })
             }
-            if !pending_calls.is_empty() {
-                let latest = match try provider_entries(h, conv_id) {
+            if !pending_calls.is_empty() || recover_boundary {
+                let latest = match try complete_chat_handoff(mut h, conv_id, now_ms, on_change) {
                     .Ok(rows) => rows
                     .Err(e) => fail .Runtime { err: e.clone() }
                 }
-                // Preserve the rich in-memory tool results unless compaction
-                // changed the durable provider context during this batch.
+                // Preserve rich tool results until a durable context boundary replaces them.
                 for row in latest {
-                    if row.id > last_entry && row.kind == "compaction_summary" {
+                    if row.id > last_entry && (row.kind == "compaction_summary" || row.kind == "reset") {
                         history = build_history_messages(latest.view_of())
                         break
                     }
                 }
                 if !latest.is_empty() { last_entry = latest[latest.len() - 1u64].id }
             }
+            recover_boundary = false
             pending_calls = []
             if turns_done >= agent_cfg.max_turns { break }
             let is_aborted_now = abort_flag.with { a => a.load(.Acquire) }
@@ -1592,6 +1649,7 @@ priv fn execute_generation(
 pub enum ChatWorkerEvent {
     Document { change: marrow.cyto_runtime.SessionEvent }
     Delta { event: LiveDeltaEvent, live_json: str }
+    Transcript { seq: marrow.cyto_core.CommitSeq }
     Completed { result: ChatSendResult }
     Aborted { reason: str }
     Failed { error: str }
@@ -1813,6 +1871,9 @@ priv fn execute_chat_worker_args(move args: ChatWorkerArgs) -> ()
                                 std.sync.Shared.with_mutex(obs_state) { mut st => st.live = value_json.clone(); st.live_id = .Some(doc_id) }
                             }
                             let _ = event_sink.send(.Document { change: change.clone() })
+                            RoamNetFfi.wake_signal(wake_write_fd)
+                        } else if change is .EntryAppended { kind: "reset", seq, .. } {
+                            let _ = event_sink.send(.Transcript { seq })
                             RoamNetFfi.wake_signal(wake_write_fd)
                         }
                     }
