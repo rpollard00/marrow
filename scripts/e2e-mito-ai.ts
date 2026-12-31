@@ -20,6 +20,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
+const TINY_PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lK3Q6wAAAABJRU5ErkJggg==";
+
 interface ToolCallTurn {
   id: string;
   name: string;
@@ -869,6 +872,15 @@ function defaultModelsConfig(origin: string) {
             contextWindow: 128000,
             maxTokens: 2048,
           },
+          {
+            id: "mistral-strict",
+            name: "S5 Mistral Strict",
+            reasoning: false,
+            input: ["text"],
+            contextWindow: 128000,
+            maxTokens: 2048,
+            compat: { supportsStrictMode: true },
+          },
         ],
       },
       openrouter: {
@@ -878,6 +890,15 @@ function defaultModelsConfig(origin: string) {
       groq: {
         baseUrl: `${origin}/openai/v1`,
         apiKey: "gsk-loopback-key",
+        modelOverrides: {
+          "openai/gpt-oss-20b": {
+            compat: {
+              supportsDeveloperRole: true,
+              maxTokensField: "max_completion_tokens",
+              requiresToolResultName: true,
+            },
+          },
+        },
       },
       cerebras: {
         baseUrl: `${origin}/v1`,
@@ -898,6 +919,19 @@ function defaultModelsConfig(origin: string) {
         api: "openai-completions",
         models: [
           { id: "llama-local", name: "S5 Local Llama", reasoning: false, contextWindow: 64000, maxTokens: 2048 },
+          {
+            id: "llama-compat",
+            name: "S5 Local Llama Compat",
+            reasoning: true,
+            contextWindow: 64000,
+            maxTokens: 2048,
+            compat: {
+              supportsDeveloperRole: false,
+              maxTokensField: "max_tokens",
+              requiresToolResultName: true,
+              thinkingFormat: "openai",
+            },
+          },
         ],
       },
       "s5-azdep": {
@@ -965,6 +999,97 @@ function defaultModelsConfig(origin: string) {
         models: [
           { id: "gem-cust", name: "S5 Gemini Custom Model", reasoning: false, contextWindow: 64000, maxTokens: 2048 },
         ],
+      },
+      "s5-gcli": {
+        name: "S5 Gemini CLI Loopback",
+        baseUrl: `${origin}/v1internal`,
+        api: "google-gemini-cli",
+        apiKey: "sk-gcli-key",
+        models: [
+          { id: "gemini-2.5-flash", name: "S5 Gemini CLI Flash", reasoning: true, contextWindow: 1048576, maxTokens: 8192 },
+        ],
+      },
+      "s5-compat": {
+        name: "S5 Compat Overrides Loopback",
+        baseUrl: `${origin}/v1`,
+        api: "openai-completions",
+        apiKey: "sk-compat-key",
+        models: [
+          {
+            id: "dev-max",
+            name: "S5 Dev Max",
+            reasoning: true,
+            input: ["text", "image"],
+            contextWindow: 64000,
+            maxTokens: 2048,
+            compat: {
+              supportsDeveloperRole: true,
+              maxTokensField: "max_completion_tokens",
+              requiresToolResultName: true,
+              supportsStore: false,
+              supportsUsageInStreaming: true,
+              supportsStrictMode: true,
+              thinkingFormat: "openai",
+            },
+          },
+          {
+            id: "deepseek-style",
+            name: "S5 DeepSeek Style",
+            reasoning: true,
+            input: ["text"],
+            contextWindow: 64000,
+            maxTokens: 2048,
+            compat: {
+              supportsDeveloperRole: false,
+              maxTokensField: "max_tokens",
+              requiresToolResultName: true,
+              requiresReasoningContentOnAssistantMessages: true,
+              thinkingFormat: "deepseek",
+              supportsUsageInStreaming: false,
+            },
+          },
+          {
+            id: "qwen-style",
+            name: "S5 Qwen Style",
+            reasoning: true,
+            input: ["text"],
+            contextWindow: 64000,
+            maxTokens: 2048,
+            compat: {
+              supportsDeveloperRole: false,
+              maxTokensField: "max_tokens",
+              thinkingFormat: "qwen",
+            },
+          },
+          {
+            id: "zai-style",
+            name: "S5 Zai Style",
+            reasoning: true,
+            input: ["text"],
+            contextWindow: 64000,
+            maxTokens: 2048,
+            compat: {
+              supportsDeveloperRole: false,
+              maxTokensField: "max_tokens",
+              thinkingFormat: "zai",
+              zaiToolStream: true,
+            },
+          },
+        ],
+      },
+      "github-copilot": {
+        baseUrl: `${origin}`,
+        apiKey: "gh-copilot-key",
+        modelOverrides: {
+          "gemini-4-carbon": {
+            compat: {
+              supportsDeveloperRole: false,
+              maxTokensField: "max_tokens",
+              requiresToolResultName: true,
+              thinkingFormat: "openai",
+            },
+          },
+        },
       },
     },
   };
@@ -3414,7 +3539,7 @@ async function main() {
     });
 
     await runScenario("80. Gemini truncated SSE without finish reason errors then clean follow-up", async (env) => {
-      return rpcTruncatedThenFollowUpScenario(env, "s5-google", "gemini-2.5-flash", "Google stream ended without a finish reason after receiving 1 chunks");
+      return rpcTruncatedThenFollowUpScenario(env, "s5-google", "gemini-2.5-flash", "Google stream ended without a finish reason after receiving 1 chunk");
     });
 
     await runScenario("81. Malformed SSE JSON frames are ignored and valid frame completes (Completions + Gemini)", async (env) => {
@@ -3481,6 +3606,728 @@ async function main() {
       assert(res.code !== 0, `expected non-zero exit for provider error stop, got ${res.code}`);
       assert(combined.includes("Provider stopped with: error"), `missing Mistral provider error: ${combined.slice(0, 500)}`);
       return `Mistral finish_reason=error surfaced cleanly (exit=${res.code})`;
+    });
+
+    // ======================================================================
+    // Helium follow-ups + remaining live packages/ai wire contracts
+    // ======================================================================
+
+    await runScenario("84. Mistral stream EOF without finish_reason surfaces clean provider error", async (env) => {
+      mock.setTurns([
+        {
+          rawSse: [
+            sseFrame({ id: "m-eof", choices: [{ index: 0, delta: { content: "partial" } }] }),
+            "data: [DONE]\n\n",
+          ],
+        },
+      ]);
+      const res = await runMito(bin, modelArgs("s5-mistral", "mistral-plain", ["--print", "missing finish"]), env);
+      const combined = `${res.stdout}\n${res.stderr}`;
+      assert(res.code !== 0, `expected non-zero exit for missing finish_reason, got ${res.code}`);
+      assert(
+        combined.includes("Mistral stream ended without a finish reason"),
+        `missing Mistral EOF error: ${combined.slice(0, 500)}`,
+      );
+      return `missing finish_reason EOF surfaced cleanly (exit=${res.code})`;
+    });
+
+    await runScenario("85. Mistral non-image model strips @image attachment from live wire", async (env) => {
+      writeFileSync(join(env.cwd, "shot.png"), Buffer.from(TINY_PNG_BASE64, "base64"));
+      mock.setTurns([{ text: "MISTRAL_NO_IMAGE_OK" }]);
+      const res = await runMito(
+        bin,
+        modelArgs("s5-mistral", "mistral-effort", ["--print", "@shot.png", "describe image"]),
+        env,
+      );
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      assert(res.stdout.includes("MISTRAL_NO_IMAGE_OK"), `stdout=${JSON.stringify(res.stdout)}`);
+      const raw = mock.requests[0].rawBody;
+      assert(!raw.includes("image_url"), `non-image Mistral leaked image_url: ${raw.slice(0, 800)}`);
+      assert(!raw.includes("data:image"), `non-image Mistral leaked data URL: ${raw.slice(0, 800)}`);
+      assert(raw.includes("describe image"), `user prompt text missing: ${raw.slice(0, 600)}`);
+      return "non-image Mistral omitted image parts and preserved text";
+    });
+
+    await runScenario("86. Mistral strict tools gated by compat.supportsStrictMode", async (env) => {
+      mock.setTurns([{ text: "MISTRAL_PLAIN_TOOLS" }, { text: "MISTRAL_STRICT_TOOLS" }]);
+      const rPlain = await runMito(
+        bin,
+        modelArgs("s5-mistral", "mistral-plain", ["--tools", "read", "--print", "plain tools"]),
+        env,
+      );
+      assert(rPlain.code === 0, `plain exit ${rPlain.code}: ${rPlain.stderr}`);
+      const plainTools = mock.requests[0].body.tools as Array<Record<string, any>>;
+      assert(plainTools.length >= 1, "plain tools missing");
+      assert(plainTools[0].function.strict === false, `expected strict=false: ${JSON.stringify(plainTools[0])}`);
+
+      const rStrict = await runMito(
+        bin,
+        modelArgs("s5-mistral", "mistral-strict", ["--tools", "read", "--print", "strict tools"]),
+        env,
+      );
+      assert(rStrict.code === 0, `strict exit ${rStrict.code}: ${rStrict.stderr}`);
+      const strictTools = mock.requests[1].body.tools as Array<Record<string, any>>;
+      assert(strictTools.length >= 1, "strict tools missing");
+      assert(strictTools[0].function.strict === true, `expected strict=true: ${JSON.stringify(strictTools[0])}`);
+      return "Mistral strict=false by default and strict=true with compat supportsStrictMode";
+    });
+
+    await runScenario(
+      "87. provider retry retries HTTP 409 Conflict honoring Retry-After-Ms",
+      async (env) => {
+        mock.setTurns([
+          { httpStatus: 409, retryAfterMs: "10", httpBody: JSON.stringify({ error: { message: "conflict 409" } }) },
+          { text: "AFTER_409_OK" },
+        ]);
+        const res = await runMito(bin, modelArgs("s5-oai", "mock-model", ["--print", "retry 409"]), env);
+        assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+        assert(res.stdout.includes("AFTER_409_OK"), `stdout=${JSON.stringify(res.stdout)}`);
+        assert(mock.requests.length === 2, `expected 2 attempts, got ${mock.requests.length}`);
+        return "409 retried then recovered on attempt 2";
+      },
+      { settingsRaw: retrySettings(2, 2000) },
+    );
+
+    await runScenario(
+      "88. provider retry honors fractional Retry-After seconds",
+      async (env) => {
+        mock.setTurns([
+          { httpStatus: 429, retryAfter: "0.05", httpBody: JSON.stringify({ error: { message: "fractional wait" } }) },
+          { text: "AFTER_FLOAT_RETRY_OK" },
+        ]);
+        const t0 = performance.now();
+        const res = await runMito(bin, modelArgs("s5-oai", "mock-model", ["--print", "float retry"]), env);
+        const elapsed = Math.round(performance.now() - t0);
+        assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+        assert(res.stdout.includes("AFTER_FLOAT_RETRY_OK"), `stdout=${JSON.stringify(res.stdout)}`);
+        assert(mock.requests.length === 2, `expected 2 attempts, got ${mock.requests.length}`);
+        assert(elapsed < 400, `fractional Retry-After not honored (used exponential backoff?): ${elapsed}ms`);
+        return `honored Retry-After: 0.05 in ${elapsed}ms`;
+      },
+      { settingsRaw: retrySettings(1, 3000) },
+    );
+
+    await runScenario(
+      "89. provider retry applies default 60s max delay when maxRetryDelayMs is omitted",
+      async (env) => {
+        mock.setTurns([
+          { httpStatus: 429, retryAfter: "120", httpBody: JSON.stringify({ error: { message: "over default cap" } }) },
+          { text: "SHOULD_NOT_REACH" },
+        ]);
+        const res = await runMito(bin, modelArgs("s5-oai", "mock-model", ["--print", "default cap"]), env);
+        const combined = `${res.stdout}\n${res.stderr}`;
+        assert(mock.requests.length === 1, `expected 1 attempt, got ${mock.requests.length}`);
+        assert(
+          combined.includes("Server requested 120s retry delay (max: 60s)"),
+          `missing default 60s cap diagnostic: ${combined.slice(0, 500)}`,
+        );
+        assert(res.code !== 0, `expected failure exit, got ${res.code}`);
+        return "omitted maxRetryDelayMs enforced 60s default cap after 1 attempt";
+      },
+      {
+        settingsRaw: `${JSON.stringify({
+          retry: { enabled: false, maxRetries: 0, provider: { maxRetries: 2 } },
+          cacheWarming: "off",
+          autoCompact: false,
+        })}\n`,
+      },
+    );
+
+    await runScenario("90. Gemini promptFeedback.blockReason surfaces blocked prompt error", async (env) => {
+      mock.setTurns([
+        {
+          rawSse: [
+            sseFrame({
+              promptFeedback: {
+                blockReason: "PROHIBITED_CONTENT",
+                safetyRatings: [{ category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", probability: "HIGH" }],
+              },
+            }),
+          ],
+        },
+      ]);
+      const res = await runMito(
+        bin,
+        modelArgs("s5-google", "gemini-2.5-flash", ["--print", "blocked prompt"]),
+        env,
+      );
+      const combined = `${res.stdout}\n${res.stderr}`;
+      assert(res.code !== 0, `expected non-zero exit for blocked prompt, got ${res.code}`);
+      assert(
+        combined.includes(
+          "Google prompt blocked: PROHIBITED_CONTENT. Safety rating: HARM_CATEGORY_SEXUALLY_EXPLICIT (HIGH)",
+        ),
+        `missing Gemini prompt block error: ${combined.slice(0, 500)}`,
+      );
+      return `Gemini promptFeedback block surfaced (exit=${res.code})`;
+    });
+
+    await runScenario("91. Gemini prompt block errors only while pending; finishReason STOP wins", async (env) => {
+      mock.setTurns([
+        {
+          rawSse: [
+            sseFrame({ promptFeedback: { blockReason: "SAFETY", blockReasonMessage: "Blocked by policy" } }),
+            sseFrame({ promptFeedback: { blockReason: "PROHIBITED_CONTENT" } }),
+          ],
+        },
+      ]);
+      const blocked = await runMito(
+        bin,
+        modelArgs("s5-google", "gemini-2.5-flash", ["--print", "blocked pending"]),
+        env,
+      );
+      const blockedCombined = `${blocked.stdout}\n${blocked.stderr}`;
+      assert(blocked.code !== 0, `expected error for pending block, got ${blocked.code}`);
+      assert(
+        blockedCombined.includes("Google prompt blocked: SAFETY. Blocked by policy"),
+        `missing first prompt block error: ${blockedCombined.slice(0, 500)}`,
+      );
+      assert(
+        !blockedCombined.includes("PROHIBITED_CONTENT"),
+        `later prompt block overrode first: ${blockedCombined.slice(0, 500)}`,
+      );
+
+      mock.setTurns([
+        {
+          rawSse: [
+            sseFrame({ promptFeedback: { blockReason: "SAFETY", blockReasonMessage: "Blocked by policy" } }),
+            sseFrame({
+              candidates: [
+                {
+                  content: { role: "model", parts: [{ text: "LATE_BLOCK_OK" }] },
+                  finishReason: "STOP",
+                },
+              ],
+            }),
+          ],
+        },
+      ]);
+      const recovered = await runMito(
+        bin,
+        modelArgs("s5-google", "gemini-2.5-flash", ["--print", "finished candidate"]),
+        env,
+      );
+      const recoveredCombined = `${recovered.stdout}\n${recovered.stderr}`;
+      assert(recovered.code === 0, `expected clean stop despite early promptFeedback, got ${recovered.code}: ${recoveredCombined}`);
+      assert(recovered.stdout.includes("LATE_BLOCK_OK"), `final text missing: ${recovered.stdout}`);
+      assert(
+        !recoveredCombined.includes("Google prompt blocked"),
+        `prompt block poisoned finished stream: ${recoveredCombined.slice(0, 500)}`,
+      );
+      return "pending prompt block used first blockReason; late finishReason STOP succeeded cleanly";
+    });
+
+    await runScenario("92. Gemini truncated SSE with 2 chunks uses plural wording", async (env) => {
+      mock.setTurns([
+        {
+          rawSse: [
+            sseFrame({ candidates: [{ content: { role: "model", parts: [{ text: "one" }] } }] }),
+            sseFrame({ candidates: [{ content: { role: "model", parts: [{ text: "two" }] } }] }),
+          ],
+        },
+      ]);
+      const res = await runMito(bin, modelArgs("s5-google", "gemini-2.5-flash", ["--print", "two chunks"]), env);
+      const combined = `${res.stdout}\n${res.stderr}`;
+      assert(res.code !== 0, `expected error for truncated Gemini stream, got ${res.code}`);
+      assert(
+        combined.includes("Google stream ended without a finish reason after receiving 2 chunks"),
+        `missing plural chunk wording: ${combined.slice(0, 500)}`,
+      );
+      return "2-chunk EOF error used plural wording";
+    });
+
+    await runScenario("93. Gemini 3 multi-turn parallel tool replay preserves IDs + thought signatures", async (env) => {
+      mock.setTurns([
+        {
+          rawSse: [
+            sseFrame({
+              candidates: [
+                {
+                  content: {
+                    role: "model",
+                    parts: [
+                      { thought: true, text: "g3 plan", thoughtSignature: "sig_thought_g3==" },
+                      {
+                        functionCall: { id: "g3_read_a", name: "read", args: { path: "a.txt" } },
+                        thoughtSignature: "sig_g3_a",
+                      },
+                      { functionCall: { id: "g3_read_b", name: "read", args: { path: "b.txt" } } },
+                    ],
+                  },
+                  finishReason: "STOP",
+                },
+              ],
+            }),
+          ],
+        },
+        { text: "GEMINI3_REPLAY_DONE" },
+      ]);
+      const res = await runMito(
+        bin,
+        modelArgs("s5-google", "gemini-3.5-flash", ["--mode", "json", "--tools", "read", "Read both G3"]),
+        env,
+      );
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const events = parseJsonLines(res.stdout);
+      const { ends } = toolExecutions(events);
+      assert(ends.get("g3_read_a")?.isError === false && ends.get("g3_read_a")!.text.includes("ALPHA_FILE_CONTENT"), "g3_read_a failed");
+      assert(ends.get("g3_read_b")?.isError === false && ends.get("g3_read_b")!.text.includes("BETA_FILE_CONTENT"), "g3_read_b failed");
+      assert(messageText(lastAssistant(events)).includes("GEMINI3_REPLAY_DONE"), "final text missing");
+      assert(mock.requests.length === 2, `expected 2 requests, got ${mock.requests.length}`);
+      const req2Raw = mock.requests[1].rawBody;
+      assert(req2Raw.includes('"id":"g3_read_a"') && req2Raw.includes('"id":"g3_read_b"'), `Gemini3 functionCall IDs missing: ${req2Raw.slice(0, 1200)}`);
+      assert((req2Raw.match(/\"id\":\"g3_read_/g) ?? []).length >= 4, `expected functionCall+functionResponse IDs: ${req2Raw.slice(0, 1400)}`);
+      assert(req2Raw.includes("sig_thought_g3==") && req2Raw.includes("sig_g3_a"), `thought signatures not replayed: ${req2Raw.slice(0, 1200)}`);
+      assert(!req2Raw.includes("skip_thought_signature_validator"), "must not inject skip sentinel");
+      assert((req2Raw.match(/functionResponse/g) ?? []).length === 2, `expected 2 functionResponse parts: ${req2Raw.slice(0, 1200)}`);
+      return "Gemini 3 replayed thought/text signatures, IDs, and parallel functionResponses";
+    });
+
+    await runScenario("94. Google Gemini CLI wraps request in model/request and unwraps response chunks", async (env) => {
+      mock.setTurns([
+        {
+          rawSse: [
+            sseFrame({
+              response: {
+                candidates: [
+                  {
+                    content: { role: "model", parts: [{ text: "GCLI_WRAPPED_OK", thoughtSignature: "sig_cli_txt" }] },
+                    finishReason: "STOP",
+                  },
+                ],
+                usageMetadata: { promptTokenCount: 6, candidatesTokenCount: 4, totalTokenCount: 10 },
+              },
+            }),
+          ],
+        },
+      ]);
+      const res = await runMito(
+        bin,
+        modelArgs("s5-gcli", "gemini-2.5-flash", ["--print", "gemini cli wrapped"]),
+        env,
+      );
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      assert(res.stdout.includes("GCLI_WRAPPED_OK"), `stdout=${JSON.stringify(res.stdout)}`);
+      const req = mock.requests[0];
+      assert(req.protocol === "google", `protocol=${req.protocol}`);
+      assert(req.path === "/v1internal:streamGenerateContent", `path=${req.path}`);
+      assert(req.query === "?alt=sse", `query=${req.query}`);
+      assert(req.headers.authorization === "Bearer sk-gcli-key", `auth=${req.headers.authorization}`);
+      const body = req.body as Record<string, any>;
+      assert(body.model === "gemini-2.5-flash", `model=${body.model}`);
+      assert(body.request && Array.isArray(body.request.contents), `wrapped request missing: ${req.rawBody.slice(0, 500)}`);
+      return "Gemini CLI body wrapped {model,request}; wrapped SSE response parsed";
+    });
+
+    await runScenario("95. GitHub Copilot completions wire: baseUrl override, dynamic headers, compat effort", async (env) => {
+      mock.setTurns([{ text: "COPILOT_OK" }]);
+      const res = await runMito(
+        bin,
+        modelArgs("github-copilot", "gemini-4-carbon", [
+          "--thinking", "high",
+          "--tools", "read",
+          ...sysTextArg("Copilot system."),
+          "--print", "copilot prompt",
+        ]),
+        env,
+      );
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      assert(res.stdout.includes("COPILOT_OK"), `stdout=${JSON.stringify(res.stdout)}`);
+      const req = mock.requests[0];
+      assert(req.path === "/chat/completions", `path=${req.path}`);
+      assert(req.headers.authorization === "Bearer gh-copilot-key", `auth=${req.headers.authorization}`);
+      assert(headerValue(req, "x-initiator") === "user", `x-initiator=${headerValue(req, "x-initiator")}`);
+      assert(headerValue(req, "openai-intent") === "conversation-edits", `openai-intent=${headerValue(req, "openai-intent")}`);
+      const body = req.body as Record<string, any>;
+      const msgs = body.messages as Array<Record<string, any>>;
+      assert(msgs[0].role === "system", `expected system role: ${JSON.stringify(msgs[0])}`);
+      assert(body.reasoning_effort === "high", `reasoning_effort=${JSON.stringify(body.reasoning_effort)}`);
+      return "Copilot path/auth/X-Initiator/Openai-Intent/system/reasoning_effort verified";
+    });
+
+    await runScenario("96. OpenAI Completions compat: developer role + tool result name + reasoning replay", async (env) => {
+      mock.setTurns([
+        {
+          reasoning: ["dev plan"],
+          reasoningField: "reasoning",
+          toolCalls: [{ id: "call_dev_1", name: "read", arguments: { path: "a.txt" } }],
+        },
+        { text: "DEV_MAX_DONE" },
+      ]);
+      const res = await runMito(
+        bin,
+        modelArgs("s5-compat", "dev-max", [
+          "--thinking", "high",
+          "--tools", "read",
+          ...sysTextArg("Dev max system."),
+          "--mode", "json", "Read dev",
+        ]),
+        env,
+      );
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const events = parseJsonLines(res.stdout);
+      const { ends } = toolExecutions(events);
+      assert(ends.get("call_dev_1")?.isError === false && ends.get("call_dev_1")!.text.includes("ALPHA_FILE_CONTENT"), "tool read failed");
+      assert(messageText(lastAssistant(events)).includes("DEV_MAX_DONE"), "final text missing");
+      assert(mock.requests.length === 2, `expected 2 requests, got ${mock.requests.length}`);
+      const req1 = mock.requests[0].body as Record<string, any>;
+      assert(req1.max_tokens === undefined, `dev-max must not send max_tokens: ${JSON.stringify({ mt: req1.max_tokens })}`);
+      assert(
+        req1.max_completion_tokens === undefined,
+        `unrequested max_completion_tokens should be omitted: ${JSON.stringify({ mc: req1.max_completion_tokens })}`,
+      );
+      assert(req1.messages[0].role === "developer", `expected developer role: ${JSON.stringify(req1.messages[0])}`);
+      const req2 = mock.requests[1].body as Record<string, any>;
+      const msgs2 = req2.messages as Array<Record<string, any>>;
+      const asst = msgs2.find((m) => m.role === "assistant" && Array.isArray(m.tool_calls));
+      assert(asst?.reasoning === "dev plan" && asst?.reasoning_content === undefined, `reasoning replay=${JSON.stringify(asst)}`);
+      const toolMsg = msgs2.find((m) => m.role === "tool");
+      assert(toolMsg?.tool_call_id === "call_dev_1" && toolMsg?.name === "read", `tool result name/id=${JSON.stringify(toolMsg)}`);
+      assert(String(toolMsg?.content).includes("ALPHA_FILE_CONTENT"), "tool content missing");
+      return "developer role + requiresToolResultName + reasoning field replay verified; maxTokensField=max_completion_tokens omits unrequested field";
+    });
+
+    await runScenario("97. OpenAI Completions compat: deepseek thinkingFormat + empty reasoning_content replay", async (env) => {
+      mock.setTurns([
+        {
+          toolCalls: [{ id: "call_ds_1", name: "read", arguments: { path: "b.txt" } }],
+        },
+        { text: "DEEPSEEK_COMPAT_DONE" },
+      ]);
+      const res = await runMito(
+        bin,
+        modelArgs("s5-compat", "deepseek-style", [
+          "--thinking", "high",
+          "--tools", "read",
+          ...sysTextArg("DeepSeek system."),
+          "--mode", "json", "Read ds",
+        ]),
+        env,
+      );
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const events = parseJsonLines(res.stdout);
+      const { ends } = toolExecutions(events);
+      assert(ends.get("call_ds_1")?.isError === false && ends.get("call_ds_1")!.text.includes("BETA_FILE_CONTENT"), "tool read failed");
+      assert(mock.requests.length === 2, `expected 2 requests, got ${mock.requests.length}`);
+      const req1 = mock.requests[0];
+      const body1 = req1.body as Record<string, any>;
+      assert(
+        body1.max_completion_tokens === undefined,
+        `deepseek-style must not send max_completion_tokens: ${JSON.stringify({ mc: body1.max_completion_tokens })}`,
+      );
+      assert(body1.max_tokens === undefined, `unrequested max_tokens should be omitted: ${JSON.stringify({ mt: body1.max_tokens })}`);
+      assert(body1.messages[0].role === "system", `expected system role: ${JSON.stringify(body1.messages[0])}`);
+      assert(JSON.stringify(body1.thinking) === '{"type":"enabled"}', `thinking=${JSON.stringify(body1.thinking)}`);
+      assert(body1.reasoning_effort === "high", `reasoning_effort=${JSON.stringify(body1.reasoning_effort)}`);
+      assert(body1.stream_options === undefined, `stream_options should be omitted: ${JSON.stringify(body1.stream_options)}`);
+      const req2 = mock.requests[1];
+      const body2 = req2.body as Record<string, any>;
+      const msgs2 = body2.messages as Array<Record<string, any>>;
+      const asst = msgs2.find((m) => m.role === "assistant" && Array.isArray(m.tool_calls));
+      assert(asst?.reasoning_content === "" && asst?.reasoning === undefined, `expected empty reasoning_content: ${JSON.stringify(asst)}`);
+      const toolMsg = msgs2.find((m) => m.role === "tool");
+      assert(toolMsg?.name === "read" && toolMsg?.tool_call_id === "call_ds_1", `tool name/id=${JSON.stringify(toolMsg)}`);
+      assert(!req1.rawBody.includes('"strict"'), "deepseek-style should omit strict tools");
+      return "deepseek thinking block + no stream_options + requiresReasoningContentOnAssistantMessages verified; maxTokensField=max_tokens omits unrequested field";
+    });
+
+    await runScenario("98. OpenAI Completions compat: qwen/zai thinkingFormat wire fields", async (env) => {
+      mock.setTurns([{ text: "QWEN_HIGH_OK" }, { text: "QWEN_OFF_OK" }, { text: "ZAI_HIGH_OK" }]);
+      const rHigh = await runMito(
+        bin,
+        modelArgs("s5-compat", "qwen-style", ["--thinking", "high", "--print", "qwen high"]),
+        env,
+      );
+      assert(rHigh.code === 0, `qwen high exit ${rHigh.code}: ${rHigh.stderr}`);
+      const qHigh = mock.requests[0].body as Record<string, any>;
+      assert(qHigh.enable_thinking === true && qHigh.reasoning_effort === "high", `qwen high=${JSON.stringify({ e: qHigh.enable_thinking, r: qHigh.reasoning_effort })}`);
+      assert(qHigh.messages[0].role === "system", "qwen system role mismatch");
+
+      const rOff = await runMito(
+        bin,
+        modelArgs("s5-compat", "qwen-style", ["--thinking", "off", "--print", "qwen off"]),
+        env,
+      );
+      assert(rOff.code === 0, `qwen off exit ${rOff.code}: ${rOff.stderr}`);
+      const qOff = mock.requests[1].body as Record<string, any>;
+      assert(qOff.enable_thinking === false && qOff.reasoning_effort === undefined, `qwen off=${JSON.stringify({ e: qOff.enable_thinking, r: qOff.reasoning_effort })}`);
+
+      const rZai = await runMito(
+        bin,
+        modelArgs("s5-compat", "zai-style", ["--thinking", "high", "--tools", "read", "--print", "zai high"]),
+        env,
+      );
+      assert(rZai.code === 0, `zai exit ${rZai.code}: ${rZai.stderr}`);
+      const zai = mock.requests[2].body as Record<string, any>;
+      assert(JSON.stringify(zai.thinking) === '{"type":"enabled","clear_thinking":false}', `zai thinking=${JSON.stringify(zai.thinking)}`);
+      assert(zai.reasoning_effort === "high", `zai effort=${JSON.stringify(zai.reasoning_effort)}`);
+      assert(zai.tool_stream === true, `zai tool_stream=${JSON.stringify(zai.tool_stream)}`);
+      assert(!mock.requests[2].rawBody.includes('"strict"'), "zai should omit strict");
+      return "qwen enable_thinking on/off + zai thinking/clear_thinking/tool_stream verified";
+    });
+
+    await runScenario("99. Completions reasoning_text field streams and replays on tool-call loop", async (env) => {
+      mock.setTurns([
+        {
+          reasoning: ["opaque say"],
+          reasoningField: "reasoning_text",
+          toolCalls: [{ id: "call_rt_1", name: "read", arguments: { path: "a.txt" } }],
+        },
+        { text: "REASONING_TEXT_DONE" },
+      ]);
+      const res = await runMito(
+        bin,
+        modelArgs("s5-oai", "reasoning-model", ["--mode", "json", "--tools", "read", "Read reason"]),
+        env,
+      );
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const events = parseJsonLines(res.stdout);
+      assert(thinkingDeltas(events) === "opaque say", `thinking=${JSON.stringify(thinkingDeltas(events))}`);
+      const { ends } = toolExecutions(events);
+      assert(ends.get("call_rt_1")?.isError === false, "tool failed");
+      assert(mock.requests.length === 2, `expected 2 requests, got ${mock.requests.length}`);
+      const msgs2 = mock.requests[1].body.messages as Array<Record<string, any>>;
+      const asst = msgs2.find((m) => m.role === "assistant" && Array.isArray(m.tool_calls));
+      assert(asst?.reasoning_text === "opaque say" && asst?.reasoning_content === undefined, `reasoning_text replay=${JSON.stringify(asst)}`);
+      return "reasoning_text delta parsed and replayed in its original field on next turn";
+    });
+
+    await runScenario("100. Ollama local compat tool loop: no auth, system role, tool name, reasoning field", async (env) => {
+      mock.setTurns([
+        {
+          reasoning: ["local think"],
+          reasoningField: "reasoning",
+          toolCalls: [{ id: "call_ol_1", name: "read", arguments: { path: "b.txt" } }],
+        },
+        { text: "OLLAMA_COMPAT_DONE" },
+      ]);
+      const res = await runMito(
+        bin,
+        modelArgs("s5-ollama", "llama-compat", [
+          "--thinking", "high",
+          "--tools", "read",
+          ...sysTextArg("Local system."),
+          "--mode", "json", "Read local",
+        ]),
+        env,
+      );
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const events = parseJsonLines(res.stdout);
+      const { ends } = toolExecutions(events);
+      assert(ends.get("call_ol_1")?.isError === false && ends.get("call_ol_1")!.text.includes("BETA_FILE_CONTENT"), "local tool read failed");
+      assert(mock.requests.length === 2, `expected 2 requests, got ${mock.requests.length}`);
+      const req1 = mock.requests[0];
+      for (const h of ["authorization", "x-api-key", "api-key", "x-goog-api-key"]) {
+        assert(req1.headers[h] === undefined, `unexpected auth header ${h}=${req1.headers[h]}`);
+      }
+      const body1 = req1.body as Record<string, any>;
+      assert(
+        body1.max_completion_tokens === undefined,
+        `Ollama compat must not send max_completion_tokens: ${JSON.stringify({ mc: body1.max_completion_tokens })}`,
+      );
+      assert(body1.max_tokens === undefined, `unrequested max_tokens should be omitted: ${JSON.stringify({ mt: body1.max_tokens })}`);
+      assert(body1.messages[0].role === "system", `expected system role: ${JSON.stringify(body1.messages[0])}`);
+      assert(body1.reasoning_effort === "high", `reasoning_effort=${JSON.stringify(body1.reasoning_effort)}`);
+      const body2 = mock.requests[1].body as Record<string, any>;
+      const msgs2 = body2.messages as Array<Record<string, any>>;
+      const asst = msgs2.find((m) => m.role === "assistant" && Array.isArray(m.tool_calls));
+      assert(asst?.reasoning === "local think", `Ollama reasoning replay=${JSON.stringify(asst)}`);
+      const toolMsg = msgs2.find((m) => m.role === "tool");
+      assert(toolMsg?.name === "read" && toolMsg?.tool_call_id === "call_ol_1", `Ollama tool result=${JSON.stringify(toolMsg)}`);
+      return "Ollama local compat: no auth, system role, max_tokens omitted when unrequested, reasoning replay, tool result name";
+    });
+
+    await runScenario("101. OpenAI Completions compat: Groq modelOverrides developer role + tool name + no strict", async (env) => {
+      mock.setTurns([
+        {
+          toolCalls: [{ id: "call_groq_1", name: "read", arguments: { path: "a.txt" } }],
+        },
+        { text: "GROQ_OVERRIDE_DONE" },
+      ]);
+      const res = await runMito(
+        bin,
+        modelArgs("groq", "openai/gpt-oss-20b", [
+          "--thinking", "high",
+          "--tools", "read",
+          ...sysTextArg("Groq override system."),
+          "--mode", "json", "Read groq",
+        ]),
+        env,
+      );
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const events = parseJsonLines(res.stdout);
+      const { ends } = toolExecutions(events);
+      assert(ends.get("call_groq_1")?.isError === false && ends.get("call_groq_1")!.text.includes("ALPHA_FILE_CONTENT"), "groq tool read failed");
+      assert(mock.requests.length === 2, `expected 2 requests, got ${mock.requests.length}`);
+      const req1 = mock.requests[0];
+      assert(req1.path === "/openai/v1/chat/completions", `groq path=${req1.path}`);
+      assert(req1.headers.authorization === "Bearer gsk-loopback-key", `groq auth=${req1.headers.authorization}`);
+      const body1 = req1.body as Record<string, any>;
+      assert(
+        body1.max_tokens === undefined,
+        `groq modelOverrides must not send max_tokens: ${JSON.stringify({ mt: body1.max_tokens })}`,
+      );
+      assert(
+        body1.max_completion_tokens === undefined,
+        `unrequested max_completion_tokens should be omitted: ${JSON.stringify({ mc: body1.max_completion_tokens })}`,
+      );
+      assert(body1.messages[0].role === "developer", `groq override expected developer: ${JSON.stringify(body1.messages[0])}`);
+      assert(!req1.rawBody.includes('"strict"'), "groq override should still omit strict");
+      const body2 = mock.requests[1].body as Record<string, any>;
+      const toolMsg = (body2.messages as Array<Record<string, any>>).find((m) => m.role === "tool");
+      assert(toolMsg?.name === "read" && toolMsg?.tool_call_id === "call_groq_1", `groq tool result=${JSON.stringify(toolMsg)}`);
+      return "Groq modelOverrides applied developer role and requiresToolResultName; maxTokensField=max_completion_tokens omits unrequested field";
+    });
+
+    await runScenario("102. Cross-provider handoff Responses -> Completions -> Gemini -> Mistral preserves tool history", async (env) => {
+      mock.setTurns([
+        {
+          reasoning: ["handoff plan"],
+          reasoningEncrypted: "enc_handoff_reasoning",
+          toolCalls: [{ id: "call_handoff_resp", name: "read", arguments: { path: "a.txt" } }],
+        },
+        { text: "RESP_HANDOFF_STEP1_DONE" },
+        { text: "COMPLETIONS_HANDOFF_DONE" },
+        { text: "GEMINI_HANDOFF_DONE" },
+        { text: "MISTRAL_HANDOFF_DONE" },
+      ]);
+      const rpc = new RpcClient(
+        bin,
+        [
+          ...BASE_FLAGS,
+          "--provider", "s5-responses",
+          "--model", "resp-model",
+          "--mode", "rpc",
+          "--session-dir", env.sessionsDir,
+          "--tools", "read",
+        ],
+        env,
+      );
+      try {
+        const setModel = async (id: string, provider: string, modelId: string) => {
+          rpc.send({ id, type: "set_model", provider, modelId });
+          const resp = await rpc.waitForResponse(id);
+          assert(resp.success === true, `set_model ${provider}/${modelId} failed: ${JSON.stringify(resp)}`);
+        };
+        const runPrompt = async (id: string, message: string, expectedText: string) => {
+          rpc.send({ id, type: "prompt", message });
+          const resp = await rpc.waitForResponse(id);
+          assert(resp.success === true, `prompt ${id} failed: ${JSON.stringify(resp)}`);
+          const assistantEnd = await rpc.waitFor(
+            (ev) =>
+              ev.type === "message_end" &&
+              (ev.message as Record<string, unknown> | undefined)?.role === "assistant" &&
+              JSON.stringify(ev).includes(expectedText),
+            `assistant message containing ${expectedText} for ${id}`,
+            20_000,
+          );
+          assert(
+            messageStopReason(assistantEnd.message as Record<string, unknown>) === "stop",
+            `assistant ${id} did not stop cleanly: ${JSON.stringify(assistantEnd)}`,
+          );
+          await rpc.waitFor(
+            (ev) => ev.type === "agent_end" && ev.aborted === false,
+            `agent_end for ${id}`,
+            20_000,
+          );
+          assert(
+            mock.requests.length >= 1 && JSON.stringify(mock.requests[mock.requests.length - 1]).length > 0,
+            `no request captured for ${id}`,
+          );
+          return expectedText;
+        };
+
+        await runPrompt("p1", "Read a.txt through Responses", "RESP_HANDOFF_STEP1_DONE");
+        assert(mock.requests.length === 2, `expected 2 Responses requests, got ${mock.requests.length}`);
+        assert(mock.requests[1].rawBody.includes('"call_id":"call_handoff_resp"'), "Responses tool call id not replayed");
+        assert(mock.requests[1].rawBody.includes("ALPHA_FILE_CONTENT"), "Responses tool output missing");
+
+        await setModel("m-oai", "s5-oai", "mock-model");
+        await runPrompt("p2", "Completions handoff", "COMPLETIONS_HANDOFF_DONE");
+        assert(mock.requests.length === 3, `expected 3 requests after Completions prompt, got ${mock.requests.length}`);
+        const compMsgs = mock.requests[2].body.messages as Array<Record<string, any>>;
+        const compAsst = compMsgs.find((m) => m.role === "assistant" && Array.isArray(m.tool_calls));
+        assert(compAsst?.tool_calls?.[0]?.id === "call_handoff_resp", `Completions handoff tool id lost: ${JSON.stringify(compAsst?.tool_calls)}`);
+        const compTool = compMsgs.find((m) => m.role === "tool");
+        assert(compTool?.tool_call_id === "call_handoff_resp" && String(compTool?.content).includes("ALPHA_FILE_CONTENT"), `Completions handoff tool result lost: ${JSON.stringify(compTool)}`);
+
+        await setModel("m-gem", "s5-google", "gemini-2.5-flash");
+        await runPrompt("p3", "Gemini handoff", "GEMINI_HANDOFF_DONE");
+        assert(mock.requests.length === 4, `expected 4 requests after Gemini prompt, got ${mock.requests.length}`);
+        const gemRaw = mock.requests[3].rawBody;
+        assert(gemRaw.includes('"functionCall"') && gemRaw.includes('"name":"read"'), `Gemini handoff lost functionCall: ${gemRaw.slice(0, 1200)}`);
+        assert(gemRaw.includes('"functionResponse"') && gemRaw.includes("ALPHA_FILE_CONTENT"), `Gemini handoff lost functionResponse: ${gemRaw.slice(0, 1200)}`);
+        assert(gemRaw.includes("RESP_HANDOFF_STEP1_DONE") && gemRaw.includes("COMPLETIONS_HANDOFF_DONE"), "Gemini handoff lost prior assistant text");
+
+        await setModel("m-mis", "s5-mistral", "mistral-effort");
+        await runPrompt("p4", "Mistral handoff", "MISTRAL_HANDOFF_DONE");
+        assert(mock.requests.length === 5, `expected 5 requests after Mistral prompt, got ${mock.requests.length}`);
+        const misBody = mock.requests[4].body as Record<string, any>;
+        const misMsgs = misBody.messages as Array<Record<string, any>>;
+        const misAsst = misMsgs.find((m) => m.role === "assistant" && Array.isArray(m.tool_calls));
+        const normId = String(misAsst?.tool_calls?.[0]?.id ?? "");
+        assert(/^[A-Za-z0-9]{9}$/.test(normId), `Mistral handoff normalized tool id invalid: ${normId}`);
+        const misTool = misMsgs.find((m) => m.role === "tool");
+        assert(misTool?.tool_call_id === normId, `Mistral handoff tool_call_id mismatch: ${JSON.stringify(misTool)}`);
+        assert(String(misTool?.content).includes("ALPHA_FILE_CONTENT"), "Mistral handoff tool output missing");
+        assert(mock.requests[4].rawBody.includes("GEMINI_HANDOFF_DONE"), "Mistral handoff lost prior assistant text");
+        assert(mock.requests[4].rawBody.includes("COMPLETIONS_HANDOFF_DONE"), "Mistral handoff lost Completions assistant text");
+
+        const code = await rpc.close();
+        assert(code === 0, `rpc exited ${code}: stderr=${rpc.stderr}`);
+        return `5 requests; tool id/output preserved across Responses->Completions->Gemini->Mistral (Mistral id=${normId})`;
+      } finally {
+        await rpc.close().catch(() => {});
+      }
+    });
+
+    await runScenario("103. compaction summary wire honors maxTokensField max_completion_tokens vs max_tokens", async (env) => {
+      mock.setTurns([
+        { text: "COMPACT_SEED_ONE" },
+        { text: "COMPACT_SUMMARY_ONE" },
+        { text: "COMPACT_SEED_TWO" },
+        { text: "COMPACT_SUMMARY_TWO" },
+      ]);
+      const runCompact = async (provider: string, model: string, promptId: string, compactId: string) => {
+        const rpc = new RpcClient(
+          bin,
+          [
+            ...BASE_FLAGS,
+            "--provider", provider,
+            "--model", model,
+            "--mode", "rpc",
+            "--session-dir", env.sessionsDir,
+            "--tools", "none",
+          ],
+          env,
+        );
+        try {
+          rpc.send({ id: promptId, type: "prompt", message: "Seed compaction message" });
+          const p = await rpc.waitForResponse(promptId);
+          assert(p.success === true, `seed prompt failed: ${JSON.stringify(p)}`);
+          await rpc.waitFor((ev) => ev.type === "agent_end" && ev.aborted === false, `agent_end ${promptId}`, 15_000);
+          rpc.send({ id: compactId, type: "compact", keepTail: 0 });
+          const c = await rpc.waitForResponse(compactId);
+          assert(c.success === true, `compact failed for ${provider}/${model}: ${JSON.stringify(c)}`);
+          const code = await rpc.close();
+          assert(code === 0, `rpc exited ${code}: ${rpc.stderr}`);
+        } finally {
+          await rpc.close().catch(() => {});
+        }
+      };
+
+      await runCompact("s5-compat", "dev-max", "p1", "c1");
+      assert(mock.requests.length === 2, `expected prompt+compact requests, got ${mock.requests.length}`);
+      const maxComp = mock.requests[1].body as Record<string, any>;
+      assert(maxComp.max_completion_tokens === 1024 && maxComp.max_tokens === undefined, `dev-max compaction max field=${JSON.stringify({ mc: maxComp.max_completion_tokens, mt: maxComp.max_tokens })}`);
+      assert(maxComp.stream_options !== undefined, "dev-max compaction missing stream_options");
+
+      await runCompact("s5-compat", "deepseek-style", "p2", "c2");
+      assert(mock.requests.length === 4, `expected second prompt+compact requests, got ${mock.requests.length}`);
+      const maxTok = mock.requests[3].body as Record<string, any>;
+      assert(maxTok.max_tokens === 1024 && maxTok.max_completion_tokens === undefined, `deepseek compaction max field=${JSON.stringify({ mc: maxTok.max_completion_tokens, mt: maxTok.max_tokens })}`);
+      assert(maxTok.stream_options === undefined, "deepseek-style should omit stream_options");
+      return "compaction summary body honored max_completion_tokens vs max_tokens (1024)";
     });
   } finally {
     mock.stop();
