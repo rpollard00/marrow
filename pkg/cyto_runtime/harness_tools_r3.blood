@@ -596,16 +596,28 @@ pub fn DurableHarness.execute_durable_tool_call_with_raw_hook(
         .None => ToolOutputLimits.default_head()
     }
 
-    let task = harness.begin_tool_call(
-        conv_id,
-        parent_task_id,
-        req.call_id,
-        req.tool_name,
-        .Safe,
-        1000u64,
-        false,
-        req.started_at_ms
-    )?
+    // The startup reconciler resets safe intents to Pending. Claim the
+    // original ID through the same fenced gate as a newly admitted call.
+    let pending: Option<marrow.cyto_core.TaskRecord> = .None
+    let interrupted = false
+    snap0.tasks.for_each { _, t =>
+        if t.conversation_id != conv_id || t.parent_task_id != parent_task_id { return }
+        let .ToolCall { call_id, tool_name, replay, phase, .. } = t.kind else { return }
+        if call_id != req.call_id { return }
+        if t.state is .Terminal { outcome: .Interrupted { .. } } { interrupted = true }
+        if t.state == .Pending && replay == .Safe && phase == .PendingIntent && tool_name == req.tool_name
+            && !t.background && t.attempt > 1u32 && find_tool_park_doc(snap0, t.id).is_none() {
+            pending = .Some(t.clone())
+        }
+    }
+    if interrupted { fail .InvalidState { msg: "interrupted tool call cannot be replayed" } }
+    let task = match pending {
+        .Some(saved) => saved
+        .None => harness.begin_tool_call(conv_id, parent_task_id, req.call_id, req.tool_name, .Safe, 1000u64, false, req.started_at_ms)?
+    }
+    if harness.evaluate_tool_gates(task.id, [.Allow], now_ms)? != .Allowed {
+        fail .InvalidState { msg: "tool intent could not be claimed" }
+    }
 
     let raw_out = ToolExecutionOutput {
         is_error: false
@@ -700,7 +712,10 @@ pub fn DurableHarness.execute_durable_tool_call_with_raw_hook(
     let duration_ms = if ended_at_ms >= req.started_at_ms { ended_at_ms - req.started_at_ms } else { 0i64 }
     let snap = session_snapshot()?
     let eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
-    let head_opt = latest_head_entry_id(snap, conv_id)
+    let claimed = tool_for_settlement(snap, task.id)?
+    if claimed.state != .Running || claimed.attempt != task.attempt || !(claimed.kind is .ToolCall { phase: .IntentCommitted, .. }) {
+        fail .InvalidState { msg: "tool intent is no longer current" }
+    }
     let result_rec = ToolResultRecord {
         call_id: req.call_id.clone()
         tool_name: req.tool_name.clone()
@@ -716,37 +731,10 @@ pub fn DurableHarness.execute_durable_tool_call_with_raw_hook(
         entry_id: eid
     }
     let rec_json = std.json.encode(result_rec)
-    let entry_draft = marrow.cyto_core.EntryDraft {
-        id: eid
-        conversation_id: conv_id
-        parent_id: head_opt
-        is_head: true
-        kind: "tool_result"
-        payload_json: rec_json.clone()
-    }
     let outcome = if is_error {
         marrow.cyto_core.TaskOutcome.Failed { error: final_text.clone() }
     } else {
         marrow.cyto_core.TaskOutcome.Completed { result_json: rec_json.clone() }
-    }
-    let final_task = marrow.cyto_core.TaskRecord {
-        id: task.id
-        conversation_id: task.conversation_id
-        parent_task_id: task.parent_task_id
-        kind: .ToolCall {
-            call_id: req.call_id.clone()
-            tool_name: req.tool_name.clone()
-            replay: .Safe
-            cancel_grace_ms: 1000u64
-            phase: .AfterTool
-        }
-        state: .Terminal { outcome }
-        abort_requested: task.abort_requested
-        background: task.background
-        attempt: task.attempt
-        max_attempts: task.max_attempts
-        created_at_ms: task.created_at_ms
-        updated_at_ms: ended_at_ms
     }
     let res_doc_id = marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
     let res_doc = marrow.cyto_core.DocumentRecord {
@@ -762,7 +750,7 @@ pub fn DurableHarness.execute_durable_tool_call_with_raw_hook(
     }
 
     let existing_tools_opt = find_agent_tools_doc(snap, conv_id)
-    let tools_doc_opt: Option<(marrow.cyto_core.DocumentRecord, str)> = .None
+    let docs: Vec<marrow.cyto_core.DocumentRecord> = [res_doc]
     if !add_tools.is_empty() {
         let empty_tools: Vec<str> = []
         let (td_id, td_ver, td_created, prev_list) = match existing_tools_opt {
@@ -771,35 +759,20 @@ pub fn DurableHarness.execute_durable_tool_call_with_raw_hook(
         }
         let merged = merge_added_tools(prev_list, add_tools)
         let tjson = std.json.encode(AgentToolsDoc { tools: merged })
-        tools_doc_opt = .Some((
-            marrow.cyto_core.DocumentRecord {
-                id: td_id
-                kind: AGENT_TOOLS_DOC_KIND
-                family: false
-                key: ""
-                scope: .Conversation { conversation_id: conv_id }
-                version: td_ver
-                created_at: td_created
-                retired_at: .None
-                value_json: tjson.clone()
-            },
-            tjson
-        ))
+        docs.push(marrow.cyto_core.DocumentRecord {
+            id: td_id
+            kind: AGENT_TOOLS_DOC_KIND
+            family: false
+            key: ""
+            scope: .Conversation { conversation_id: conv_id }
+            version: td_ver
+            created_at: td_created
+            retired_at: .None
+            value_json: tjson
+        })
     }
 
-    let plan = plan_task_commit(move snap) { move rtx =>
-        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
-        wtx.put_task(final_task.clone())
-        wtx.append_entry(entry_draft.clone())
-        wtx.put_document(res_doc.clone(), false, rec_json.clone())
-        if tools_doc_opt is .Some((td, tj)) {
-            wtx.put_document(td.clone(), false, tj.clone())
-        }
-        marrow.cyto_core.WriteTx.finish(move wtx)
-    }
-    if harness.session.coord.commit_one(plan, ended_at_ms)? is .Some(res) {
-        harness.wakes.apply_delta(res.delta)
-    }
+    let _ = commit_tool_result(mut harness, move snap, claimed, eid, rec_json, outcome, docs, ended_at_ms)?
     result_rec
 }
 

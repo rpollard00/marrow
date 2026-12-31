@@ -7,7 +7,69 @@ pub fn DurableHarness.recover_stale_running_tasks(
     needs { marrow.cyto_store.DurableStore, marrow.sys.PiSysFfi }
     fails { RuntimeError }
 {
+    let .Recovered { report } = h.recover_or_advance_tool_batch(.Recover { key }, now_ms)? else {
+        fail .InvalidState { msg: "expected startup recovery" }
+    }
+    report
+}
+
+pub enum ToolBatchStep {
+    Recover { key: std.crypto.SipKey }
+    // Root batches in the durable tool engine use ReplayPolicy.Safe.
+    ExecuteSafe {
+        conversation_id: marrow.cyto_core.ConversationId
+        assistant_entry_id: marrow.cyto_core.RecordId
+        mode: ToolExecutionMode
+        specs: Vec<ToolCallSpec>
+        calls: Vec<ToolCallRequest>
+        execute: fn(ToolCallRequest, str) -> ToolExecutionOutput
+    }
+    Nested {
+        parent_task_id: marrow.cyto_core.TaskId
+        parent_call_id: str
+        specs: Vec<ToolCallSpec>
+        tool_name: str
+        args_json: str
+        options: NestedCallOptions
+        before_hooks: Vec<BeforeToolHookResult>
+        execute: fn(str) -> NestedCallExecutionOutput
+    }
+}
+
+pub enum ToolBatchOutcome {
+    Recovered { report: RecoveryReport }
+    Executed { round: ToolRoundOutcome }
+    Nested { result: NestedToolResult }
+}
+
+/// Recover once after acquiring the writer lease. Subsequent execution
+/// reuses settled result documents instead of invoking those handlers again.
+pub fn DurableHarness.recover_or_advance_tool_batch(
+    mut h: DurableHarness, step: ToolBatchStep, now_ms: i64
+) -> ToolBatchOutcome
+    needs { marrow.cyto_store.DurableStore, marrow.sys.PiSysFfi } fails { RuntimeError }
+{
     h.resume_checked()?
+    match step {
+        .Recover { key } => .Recovered { report: recover_harness_tasks(mut h, now_ms, key)? }
+        .ExecuteSafe { conversation_id, assistant_entry_id, mode, specs, calls, execute } => {
+            let round = h.execute_tool_round(conversation_id, assistant_entry_id, mode, specs, calls,
+                { req, args => execute(req.clone(), args.clone()).clone() }, now_ms)?
+            .Executed { round }
+        }
+        .Nested { parent_task_id, parent_call_id, specs, tool_name, args_json, options, before_hooks, execute } => {
+            match h.execute_nested_tool_call(parent_task_id, parent_call_id, specs, tool_name, args_json,
+                options, before_hooks, { args => execute(args.clone()).clone() }, now_ms)? {
+                .Ok(result) => .Nested { result }
+                .Err(msg) => fail .InvalidState { msg }
+            }
+        }
+    }
+}
+
+priv fn recover_harness_tasks(mut h: DurableHarness, now_ms: i64, key: std.crypto.SipKey) -> RecoveryReport
+    needs { marrow.cyto_store.DurableStore, marrow.sys.PiSysFfi } fails { RuntimeError }
+{
     // Preserve the interrupted child's last details before generic restart
     // recovery rewrites running tasks as pending. No handler may run yet.
     let before = session_snapshot()?
@@ -119,10 +181,10 @@ pub fn DurableHarness.start_generation(
                     meta_json: meta_json.clone()
                 })
             }
-            let parent = latest_head_entry_id(tx.snap, cid)
             // A failed or aborted run leaves its summary for the next input.
-            tx.admission_summary = plan_queued_compactions(tx.snap, cid, parent)?
-            if tx.admission_summary.summary is .Some(pair) { parent = .Some(pair.0.id) }
+            let boundary = h.run_compaction_orchestrator(mut tx, cid)?
+            let parent = boundary.placed_summary_entry_id
+            if parent.is_none() { parent = latest_head_entry_id(tx.snap, cid) }
             for row in prefix {
                 let id = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
                 tx.staged_entries.push(marrow.cyto_core.EntryDraft {
@@ -166,7 +228,10 @@ pub fn DurableHarness.start_generation(
         }
     }
     if tx.commit_with_harness(mut h, .None, now_ms) is .Err(e) { fail e }
-    match h.task_reserve_run(task.id, task.max_attempts, now_ms)? {
+    let .Reserved { result } = h.step_harness_lifecycle(.Reserve { task_id: task.id, restart_limit: task.max_attempts }, now_ms)? else {
+        fail .InvalidState { msg: "expected task reservation" }
+    }
+    match result {
         .AlreadyTerminal => fail .InvalidState { msg: "generation already settled" }
         .Faulted { message } => fail .InvalidState { msg: message }
         .Running => task.state = .Running
@@ -201,12 +266,17 @@ pub fn DurableHarness.append_tool_requests(
 priv fn outstanding_tool_calls(
     snap: marrow.cyto_core.SnapshotView, cid: marrow.cyto_core.ConversationId
 ) -> Vec<(str, str)> {
-    let entries = list_conv_entries_sorted(snap, cid)
+    let entries: Vec<ViewEntryItem> = []
+    append_view_entries(mut entries, snap, cid, .None)
+    unanswered_calls(entries)
+}
+
+priv fn unanswered_calls(entries: Vec<ViewEntryItem>) -> Vec<(str, str)> {
     let answered = Set.new<str>()
     let pending: Vec<(str, str)> = []
     for i in 0..entries.len() {
         let entry = entries[entries.len() - 1u64 - i]
-        if entry.kind == "user_message" || entry.kind == "reset" { break }
+        if entry.kind == "user_message" || entry.kind == "reset" || entry.kind == "pi.reset" { break }
         if entry.kind == "tool_result" || entry.kind == "tool_result_synthetic" {
             if extract_json_str_field(entry.payload_json, "toolCallId") is .Some(id) { let _ = answered.insert(id) }
         }
@@ -259,7 +329,16 @@ pub fn DurableHarness.finish_generation(
     mut h: DurableHarness, id: marrow.cyto_core.TaskId, turns: u32,
     outcome: marrow.cyto_core.TaskOutcome, now_ms: i64
 ) -> u64 needs { marrow.cyto_store.DurableStore } fails { RuntimeError } {
-    h.resume_checked()?
+    let .Finished { seq } = h.step_harness_lifecycle(.Finish { task_id: id, turns, outcome: outcome.clone() }, now_ms)? else {
+        fail .InvalidState { msg: "expected generation settlement" }
+    }
+    seq
+}
+
+priv fn settle_generation(
+    mut h: DurableHarness, id: marrow.cyto_core.TaskId, turns: u32,
+    outcome: marrow.cyto_core.TaskOutcome, now_ms: i64
+) -> u64 needs { marrow.cyto_store.DurableStore } fails { RuntimeError } {
     // Settle any held owned work whose children already drained before
     // rejecting completion for live owned work.
     let _ = finalize_ready_holds(mut h, now_ms)?

@@ -2538,17 +2538,7 @@ pub fn DurableHarness.finish_tool_call(
 {
     ensure_session_writable(harness.session)?
     let snap = session_snapshot()?
-    let .Some(task) = snap.tasks.lookup(task_id) else {
-        fail .InvalidState { msg: "tool task ${task_id.raw} not found" }
-    }
-    let (call_id, tool_name, replay, cancel_grace_ms) = match task.kind.clone() {
-        .ToolCall { call_id, tool_name, replay, cancel_grace_ms, phase: _ } => (call_id, tool_name, replay, cancel_grace_ms)
-        _ => fail .InvalidState { msg: "task ${task_id.raw} is not a ToolCall" }
-    }
-
-    if task.state.is_terminal() || task.state.is_sleeping() || task.abort_requested || is_task_completing(snap, task_id) {
-        fail .InvalidState { msg: "tool task ${task_id.raw} cannot commit a result in its current state" }
-    }
+    let task = tool_for_settlement(snap, task_id)?
     let decision = after_tool_hook(raw_output_json.clone(), is_error)
     let final_output = raw_output_json.clone()
     let terminate_round = false
@@ -2575,6 +2565,52 @@ pub fn DurableHarness.finish_tool_call(
     }
 
     let eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+    let final_task = commit_tool_result(mut harness, move snap, task, eid, final_output, final_outcome, [], now_ms)?
+    if harness.telemetry.enabled {
+        if harness.telemetry.task_active_span_idx.lookup(task_id.raw) is .Some(si) {
+            let outcome_label = if blocked || is_error { "faulted" } else { "done" }
+            let err_opt: Option<(str, str)> = if blocked || is_error {
+                .Some(("task_failed", final_output.clone()))
+            } else {
+                .None
+            }
+            harness.telemetry.end_phase_span(task_id.raw, "pi.tool", si, outcome_label, err_opt, now_ms)
+        }
+    }
+
+    ToolFinishOutcome {
+        task: final_task
+        entry_id: eid
+        final_output_json: final_output
+        terminate_round
+        blocked
+    }
+}
+
+priv fn tool_for_settlement(
+    snap: marrow.cyto_core.SnapshotView, task_id: marrow.cyto_core.TaskId
+) -> marrow.cyto_core.TaskRecord fails { RuntimeError } {
+    let .Some(task) = snap.tasks.lookup(task_id) else {
+        fail .InvalidState { msg: "tool task ${task_id.raw} not found" }
+    }
+    if !(task.kind is .ToolCall { .. }) { fail .InvalidState { msg: "expected a tool task" } }
+    if task.state.is_terminal() || task.state.is_sleeping() || task.abort_requested || is_task_completing(snap, task_id) {
+        fail .InvalidState { msg: "tool task ${task_id.raw} cannot commit a result in its current state" }
+    }
+    task
+}
+
+/// Both host-provided results and durable tool rounds settle ownership,
+/// nested slots, the entry and any result documents in one fenced commit.
+priv fn commit_tool_result(
+    mut harness: DurableHarness, move snap: marrow.cyto_core.SnapshotView,
+    task: marrow.cyto_core.TaskRecord, eid: marrow.cyto_core.RecordId, final_output: str,
+    final_outcome: marrow.cyto_core.TaskOutcome, docs: Vec<marrow.cyto_core.DocumentRecord>, now_ms: i64
+) -> marrow.cyto_core.TaskRecord needs { marrow.cyto_store.DurableStore } fails { RuntimeError } {
+    let task_id = task.id
+    let .ToolCall { call_id, tool_name, replay, cancel_grace_ms, .. } = task.kind else {
+        fail .InvalidState { msg: "expected a tool task" }
+    }
     let head_opt = latest_head_entry_id(snap, task.conversation_id)
     let final_task = marrow.cyto_core.TaskRecord {
         id: task.id
@@ -2618,7 +2654,8 @@ pub fn DurableHarness.finish_tool_call(
     if hold.is_none() && task.parent_task_id is .Some(pid) && snap.tasks.lookup(pid) is .Some(parent)
         && parent.kind is .Generation { .. } && !parent.abort_requested
         && has_queued_compactions(snap, task.conversation_id) {
-        let pending = outstanding_tool_calls(snap, task.conversation_id)
+        let view = harness.project_conversation_view(snap, task.conversation_id, [])?
+        let pending = unanswered_calls(view.entries)
         if pending.len() == 1u64 && pending[0].0 == call_id {
             boundary = plan_queued_compactions(snap, task.conversation_id, .Some(eid))?
         }
@@ -2630,6 +2667,7 @@ pub fn DurableHarness.finish_tool_call(
         for park in parks { wtx.put_document(park.clone(), false, park.value_json.clone()) }
         if live is .Some((doc, raw)) { wtx.put_document(doc.clone(), false, raw.clone()) }
         if hold is .Some(doc) { wtx.put_document(doc.clone(), false, doc.value_json.clone()) }
+        for doc in docs { wtx.put_document(doc.clone(), false, doc.value_json.clone()) }
         wtx.put_task(final_task.clone())
         wtx.append_entry(draft.clone())
         apply_compaction_writes(boundary, mut wtx)
@@ -2640,32 +2678,19 @@ pub fn DurableHarness.finish_tool_call(
         publish_events(mut harness.session, [.EntryAppended {
             conversation_id: task.conversation_id, entry_id: eid, kind: "tool_result", seq: res.new_seq
         }])
+        for doc in docs {
+            harness.session.evict_document_cache(doc.id)
+            publish_events(mut harness.session, [document_change(doc, res.new_seq)])
+        }
         publish_compaction_writes(boundary, mut harness.session, res.new_seq)
     }
     // Recheck against a post-commit snapshot: a child may have settled after
     // this snapshot but before the hold committed. In that case no other
     // settler observed our hold, so finalize ready owners here.
     let _ = finalize_ready_holds(mut harness, now_ms)?
-    if harness.telemetry.enabled {
-        if harness.telemetry.task_active_span_idx.lookup(task_id.raw) is .Some(si) {
-            let outcome_label = if blocked || is_error { "faulted" } else { "done" }
-            let err_opt: Option<(str, str)> = if blocked || is_error {
-                .Some(("task_failed", final_output.clone()))
-            } else {
-                .None
-            }
-            harness.telemetry.end_phase_span(task_id.raw, "pi.tool", si, outcome_label, err_opt, now_ms)
-        }
-    }
-
-    ToolFinishOutcome {
-        task: final_task
-        entry_id: eid
-        final_output_json: final_output
-        terminate_round
-        blocked
-    }
+    final_task
 }
+
 
 // ---------------------------------------------------------------------------
 // 3. Ownership Cascades, Cancellation Barriers & Handover
@@ -3281,12 +3306,6 @@ pub fn DurableHarness.settle_after_run_if_ready(
 // Compaction Checkpoint Persistence & Replay
 // ---------------------------------------------------------------------------
 
-priv fn estimate_entry_tokens(e: marrow.cyto_core.EntryRecord) -> u64 {
-    let chars = e.payload_json.len()
-    let tok = (chars + 3u64) / 4u64
-    if tok == 0u64 { 1u64 } else { tok }
-}
-
 priv fn is_valid_compaction_cut_kind(kind: str) -> bool {
     // Never cut at tool_result, tool_result_synthetic, system, display_only, or summary markers.
     kind == "user" || kind == "assistant"
@@ -3312,7 +3331,7 @@ pub fn compute_compaction_cut(
         if e.kind == "display_only" {
             continue
         }
-        acc += estimate_entry_tokens(e)
+        acc += estimate_compaction_tokens(e)
         if acc >= keep_recent_tokens && is_valid_compaction_cut_kind(e.kind) {
             // Ensure we never cut right before an orphaned tool_result that follows a user entry.
             if idx + 1u64 < entries.len() {
@@ -3362,76 +3381,21 @@ pub fn DurableHarness.commit_compaction_checkpoint(
     }
 
     // Check existing compaction checkpoint: furthest cut wins!
-    let existing_doc_opt: Option<(marrow.cyto_core.DocumentRecord, CompactionCheckpoint)> = .None
-    snap.documents.for_each { _, doc =>
-        if doc.retired_at is .None && doc.kind == COMPACTION_DOC_KIND {
-            if doc.scope is .Conversation { conversation_id: cid } {
-                if cid == conv_id {
-                    if (try std.json.decode<CompactionCheckpoint>(doc.value_json)) is .Ok(cp) {
-                        existing_doc_opt = .Some((doc.clone(), cp))
-                    }
-                }
-            }
-        }
-    }
+    let existing_doc_opt = find_compaction_checkpoint_doc(snap, conv_id)
     if existing_doc_opt is .Some((_, existing_cp)) {
         if existing_cp.cut_entry_id.raw >= cut_entry_id.raw {
             return .SupersededByFurtherCut { existing_cut_entry_id: existing_cp.cut_entry_id }
         }
     }
 
-    let compacted_cnt: u64 = 0u64
-    for i in 0..entries.len() {
-        if entries[i].id.raw < cut_entry_id.raw {
-            compacted_cnt += 1u64
-        }
-    }
-
-    let summary_eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
-    let head_opt = latest_head_entry_id(snap, conv_id)
-    let next_seq = snap.seq.next()
-
-    let checkpoint = CompactionCheckpoint {
-        conversation_id: conv_id
-        cut_entry_id
-        summary_entry_id: summary_eid
-        summary_text: summary_text.clone()
-        kept_recent_tokens
-        compacted_entry_count: compacted_cnt
-        run_epoch: conv.run_epoch
-        created_seq: next_seq
-    }
-    let cp_json = std.json.encode(checkpoint)
-
-    let (doc_id, next_ver, created_at) = match existing_doc_opt {
-        .Some((prev_doc, _)) => (prev_doc.id, prev_doc.version + 1u32, prev_doc.created_at)
-        .None => (marrow.cyto_core.DocumentId.new(session_alloc_id("document")?), 1u32, next_seq)
-    }
-
-    let doc_rec = marrow.cyto_core.DocumentRecord {
-        id: doc_id
-        kind: COMPACTION_DOC_KIND
-        family: false
-        key: ""
-        scope: .Conversation { conversation_id: conv_id }
-        version: next_ver
-        created_at
-        retired_at: .None
-        value_json: cp_json.clone()
-    }
-    let summary_draft = marrow.cyto_core.EntryDraft {
-        id: summary_eid
-        conversation_id: conv_id
-        parent_id: head_opt
-        is_head: true
-        kind: "compaction_summary"
-        payload_json: "{\"cut_entry_id\":${cut_entry_id.raw},\"summary\":${std.json.encode(summary_text)}}"
-    }
-
+    let (checkpoint, summary_draft, doc_rec) = build_compaction_checkpoint(
+        conv, entries, existing_doc_opt, cut_entry_id, summary_text, kept_recent_tokens,
+        latest_head_entry_id(snap, conv_id), snap.seq.next())?
+    let summary_eid = checkpoint.summary_entry_id
     let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
         let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
         wtx.append_entry(summary_draft.clone())
-        wtx.put_document(doc_rec.clone(), false, cp_json.clone())
+        wtx.put_document(doc_rec.clone(), false, doc_rec.value_json.clone())
         marrow.cyto_core.WriteTx.finish(move wtx)
     }
     let _ = harness.session.coord.commit_one(plan, now_ms)?
@@ -3473,44 +3437,14 @@ pub fn assemble_compacted_context(
     let latest_reset_idx: Option<u64> = .None
     let latest_reset_seq: u64 = 0u64
     for i in 0..entries.len() {
-        if entries[i].kind == "reset" {
+        if entries[i].kind == "reset" || entries[i].kind == "pi.reset" {
             latest_reset_idx = .Some(i)
             latest_reset_seq = entries[i].commit_seq.raw
         }
     }
 
-    let cp_opt: Option<CompactionCheckpoint> = .None
-    snap.documents.for_each { _, doc =>
-        if doc.retired_at is .None && doc.kind == COMPACTION_DOC_KIND {
-            if doc.scope is .Conversation { conversation_id: cid } {
-                if cid == conv_id {
-                    if (try std.json.decode<CompactionCheckpoint>(doc.value_json)) is .Ok(cp) {
-                        cp_opt = .Some(cp)
-                    }
-                }
-            }
-        }
-    }
-
-    match cp_opt {
-        .Some(cp) if cp.created_seq.raw >= latest_reset_seq => {
-            let out: Vec<marrow.cyto_core.EntryRecord> = []
-            // 1. Place the summary entry first.
-            for i in 0..entries.len() {
-                if entries[i].id == cp.summary_entry_id {
-                    out.push(entries[i].clone())
-                    break
-                }
-            }
-            // 2. Append all non-summary entries from cut_entry_id onward.
-            for i in 0..entries.len() {
-                let e = entries[i].clone()
-                if e.id.raw >= cp.cut_entry_id.raw && e.kind != "compaction_summary" {
-                    out.push(e)
-                }
-            }
-            out
-        }
+    match find_compaction_checkpoint_doc(snap, conv_id) {
+        .Some((_, cp)) if cp.created_seq.raw >= latest_reset_seq => assemble_compacted_retry_context(entries, cp, .None)
         _ => {
             match latest_reset_idx {
                 .Some(idx) => entries.slice(idx, entries.len())
