@@ -3703,6 +3703,501 @@ async function main() {
       await exactPrompt(s, "hi 東京！！X ok");
     });
 
+    // keys.test.ts, stdin-buffer.test.ts, and input.test.ts
+    for (const [name, input, expected] of [
+      ["kitty_shifted_printable", "\x1b[99:67:99;2u", "C"],
+      ["xterm_shifted_printable", "\x1b[27;2;69~", "E"],
+      ["xterm_shift_enter", "one\x1b[27;2;13~two", "one\ntwo"],
+      ["kitty_ctrl_latin_codepoint", "abc\x1b[97::113;5uX", "Xabc"],
+      ["kitty_ctrl_base_layout", "abc\x1b[1092::97;5uX", "Xabc"],
+      ["xterm_ctrl_right", "one two" + KEY.HOME + "\x1b[1;5C!", "one! two"],
+      ["kitty_shift_backspace", "ab\x1b[127;2u!", "a!"],
+      ["shift_delete", "abc" + KEY.HOME + "\x1b[3;2~X", "Xbc"],
+    ] as const) {
+      await live("parity4.input." + name, async (s) => {
+        await s.write(input);
+        await exactPrompt(s, expected);
+      });
+    }
+
+    for (const [name, sequence] of [["kitty", "\x1b[127;5u"], ["xterm", "\x1b[27;5;127~"]] as const) {
+      await live("parity4.input." + name + "_ctrl_backspace_binding", async (s) => {
+        await s.write("one two" + KEY.BS);
+        await draft(s, "one tw");
+        await s.write(sequence);
+        await draft(s, "");
+        await exactPromptAfterTyping(s, "fresh input");
+      }, 80, 26, (env) => {
+        writeFileSync(join(env.agentDir, "keybindings.json"), JSON.stringify({ "app.clear": "ctrl+backspace" }));
+      });
+    }
+
+    for (const [name, character] of [["two", "é"], ["three", "界"], ["four", "🙂"]] as const) {
+      await live("parity4.input.split_utf8_" + name, async (s) => {
+        const bytes = Buffer.from(character);
+        const pasted = name === "four";
+        await s.write("start " + (pasted ? KEY.PASTE_START : ""));
+        await draft(s, "start");
+        for (const byte of bytes) {
+          await s.write(Uint8Array.of(byte));
+          await sleep(35);
+        }
+        await s.write((pasted ? KEY.PASTE_END : "") + " end");
+        await draft(s, "start " + character + " end");
+        await exactPrompt(s, "start " + character + " end");
+      });
+    }
+
+    for (const [name, sequence] of [["kitty", "\x1b[9;2u"], ["xterm", "\x1b[27;2;9~"]] as const) {
+      await live("parity4.input." + name + "_shift_tab", async (s) => {
+        await s.write("draft" + sequence);
+        await s.waitForText("local/mock-model · minimal");
+        await exactPrompt(s, "draft");
+        assert(mock.requests[0].body.reasoning_effort === "minimal", "Shift+Tab did not cycle thinking");
+      });
+    }
+
+    await live("parity4.input.delayed_terminal_reply", async (s) => {
+      await s.write("before\x1b]4;1;");
+      await draft(s, "before");
+      await sleep(240);
+      await s.write("rgb:eaea/6c6c/6d6d\x07after");
+      await draft(s, "beforeafter");
+      await exactPrompt(s, "beforeafter");
+    });
+
+    await live("parity4.input.unmodified_backspace_is_not_word_kill", async (s) => {
+      await s.write("one two" + KEY.BS + KEY.CTRL_Y);
+      await exactPrompt(s, "one tw");
+    });
+
+    await live("parity4.input.ctrl_home_end_scroll_transcript", async (s) => {
+      const lines = Array.from({ length: 45 }, (_, i) => `CTRL_NAV_${i}`).join("\n");
+      await markdownTurn(s, lines);
+      await s.waitForText("CTRL_NAV_44");
+      await s.write("\x1b[1;5H");
+      await s.waitForNoText("CTRL_NAV_44");
+      await s.waitForText("CTRL_NAV_0");
+      await s.write("\x1b[1;5F");
+      await s.waitForText("CTRL_NAV_44");
+      await s.waitForNoText("CTRL_NAV_0");
+    }, 64, 22);
+
+    await live("parity4.input.kitty_cyrillic_clear", async (s) => {
+      await s.write("draft");
+      await draft(s, "draft");
+      await s.write("\x1b[1089::99;5u");
+      await draft(s, "");
+      await exactPromptAfterTyping(s, "new draft");
+    });
+
+    await live("parity4.input.kitty_keypad_printables", async (s) => {
+      await s.write("Keypad " + [57399, 57400, 57409, 57410, 57411, 57412, 57413, 57415, 57416]
+        .map((key) => `\x1b[${key}u`).join(""));
+      await exactPrompt(s, "Keypad 01./*-+=,");
+    });
+
+    await live("parity4.input.kitty_keypad_navigation", async (s) => {
+      await s.write("abc" + "\x1b[57417u" + "\x1b[57426u" + "\x1b[57423u" + "X");
+      await s.write("\x1b[57424u" + "Y");
+      await exactPrompt(s, "XabY");
+    });
+
+    await live("parity4.input.kitty_unmapped_function_keys", async (s) => {
+      await s.write("one\x1b[57376u\x1b[57398;2u\x1b[57382utwo");
+      await draft(s, "onetwo");
+      await exactPrompt(s, "onetwo");
+    });
+
+    await live("parity4.input.legacy_double_bracket_page_up", async (s) => {
+      await markdownTurn(s, Array.from({ length: 32 }, (_, i) => `PAGE_${i}`).join("\n"));
+      await s.waitForText("PAGE_31");
+      await s.write("\x1b[[5~");
+      await s.waitForText(" lines");
+      await s.waitForNoText("PAGE_31");
+      await s.write(KEY.PGDN.repeat(3));
+      await s.waitForText("PAGE_31");
+    }, 65, 21);
+
+    await live("parity4.input.ctrl_j_is_a_newline", async (s) => {
+      await s.write("first" + KEY.CTRL_J + "second");
+      await s.waitForText("second");
+      assert(mock.requests.length === 0, "Ctrl+J submitted the draft");
+      await exactPrompt(s, "first\nsecond");
+    });
+
+    await live("parity4.input.ctrl_p_cycles_model_with_history_available", async (s) => {
+      await exactPromptAfterTyping(s, "Saved prompt history");
+      await s.waitForText("↑55");
+      await s.waitForIdlePrompt();
+      await s.waitForStable();
+      await s.write("keep draft");
+      await draft(s, "keep draft");
+      await s.write(KEY.CTRL_P);
+      await s.waitForText("local/mock-fast");
+      await draft(s, "keep draft");
+      await exactPrompt(s, "keep draft", 2);
+      assert(mock.requests[1].model === "mock-fast", "Ctrl+P browsed history instead of changing the model");
+    });
+
+    await live("parity4.input.undo_evicts_oldest_edits", async (s) => {
+      await s.write("prefix" + (KEY.PASTE_START + "." + KEY.PASTE_END).repeat(105));
+      await s.waitForPredicate(() => s.vt.lines().filter((line) => /^[ >]*prefix\.+ *$|^ +\.+ *$/.test(line))
+        .reduce((count, line) => count + (line.match(/\./g)?.length ?? 0), 0) === 105,
+        "all 105 separate edits reached the composer");
+      await s.write(KEY.CTRL_UNDERSCORE.repeat(102));
+      await draft(s, "prefix.....");
+      await exactPrompt(s, "prefix.....");
+    }, 70, 26);
+
+    await live("parity4.input.yank_pop_stops_after_cursor_move", async (s) => {
+      await s.write("first" + KEY.CTRL_W + "second" + KEY.CTRL_W + "ab");
+      await s.write(KEY.LEFT + KEY.CTRL_Y + KEY.ALT_Y);
+      await draft(s, "afirstb");
+      await s.write(KEY.LEFT + KEY.ALT_Y);
+      await exactPrompt(s, "afirstb");
+    });
+
+    // markdown.test.ts and latex.test.ts
+    for (const [name, source, rendered] of [
+      ["math_inline_delimiters", String.raw`Map $\mathbb{C}^3$ then \(x \to \infty\).`, ["Map ℂ³ then x → ∞."]],
+      ["math_display_dollars", "\n$$\n" + String.raw`\frac{a+b}{c+d}` + "\n$$", ["a+b", "─", "c+d"]],
+      ["math_display_brackets", "\\[\n" + String.raw`x \neq 0` + "\n\\]", ["x ≠ 0"]],
+      ["math_matrix", "\n$$\n" + String.raw`\begin{pmatrix}1&2\\3&4\end{pmatrix}` + "\n$$", ["⎛", "1", "2", "3", "4", "⎠"]],
+      ["math_in_table", "| Form |\n| --- |\n| $x^2$ |", ["│ x²", "└"]],
+      ["math_currency_and_shell", "Costs $5 and $10. Set `$HOME`.", ["Costs $5 and $10.", "$HOME"]],
+      ["math_inside_fence_is_literal", "```text\n$$\n\\frac{a}{b}\n$$\n```", [String.raw`\frac{a}{b}`, "$$"]],
+      ["math_unsupported_is_literal", String.raw`Unknown $\unknown{x}$ remains.`, [String.raw`$\unknown{x}$`]],
+      ["math_orphan_before_table", "$$\nOrphan opener\n\n| City |\n| --- |\n| Oslo |", ["$$", "│ Oslo", "└"]],
+      ["comment_does_not_hide_following_text", "First <!-- hidden sentinel --> second\n\nThird", ["First", "second", "Third"]],
+    ] as const) {
+      await live("parity4.markdown." + name, async (s) => {
+        await markdownTurn(s, "Markdown start\n\n" + source + "\n\nMarkdown end");
+        const body = s.vt.lines().slice(rowOf(s, "Markdown start") + 1, rowOf(s, "Markdown end"));
+        for (const token of rendered) assert(body.some((line) => line.includes(token)), `missing ${token} in \n${body.join("\n")}`);
+        assert(!body.some((line) => line.includes("hidden sentinel")), "comment was rendered");
+      }, 62, 28);
+    }
+
+    await live("parity4.markdown.streamed_math_closer", async (s) => {
+      let finish!: () => void;
+      const pending = new Promise<void>((resolve) => { finish = resolve; });
+      mock.pushTurn({
+        chunks: ["Equation: \\(\\mathbb{C}^3", "\\)."],
+        beforeChunk: async (index) => { if (index === 1) await pending; },
+      });
+      try {
+        await exactPromptAfterTyping(s, "Check the streamed delimiter");
+        await s.waitForText(String.raw`Equation: \(\mathbb{C}^3`);
+      } finally {
+        finish();
+      }
+      await s.waitForText("Equation: ℂ³.");
+      await s.waitForNoText(String.raw`\(\mathbb{C}^3`);
+    });
+
+    await live("parity4.markdown.display_math_falls_back_on_resize", async (s) => {
+      const expression = String.raw`\frac{abcdefghijklmnopqrstuvwxyz1234567890}{abcdef}`;
+      await markdownTurn(s, "Math before\n\n\\[\n" + expression + "\n\\]\n\nMath after");
+      const formulaRows = () => s.vt.lines().slice(rowOf(s, "Math before") + 1, rowOf(s, "Math after"));
+      assert(formulaRows().some((row) => row.includes("─".repeat(36))), "wide terminal did not show the stacked fraction");
+      await reflow(s, 32, 26, "Math after");
+      const raw = formulaRows().map((row) => row.trim()).filter(Boolean);
+      assert(raw[0] === "\\[" && raw.at(-1) === "\\]", "narrow terminal lost the source delimiters");
+      assert(raw.slice(1, -1).join("") === expression, "narrow terminal lost part of the LaTeX source");
+      await reflow(s, 68, 26, "Math after");
+      assert(formulaRows().some((row) => row.includes("─".repeat(36))), "widening did not restore the fraction");
+    }, 68, 26);
+
+    for (const [name, diagram, expected] of [
+      ["flowchart", "graph LR\nA[Start] --> B[Finish]", ["┌", "Start", "▶", "Finish", "┘"]],
+      ["pie", 'pie title Planets\n"Inner" : 2\n"Outer" : 3', ["Planets", "█", "Inner", "Outer"]],
+    ] as const) {
+      await live("parity4.markdown.mermaid_" + name, async (s) => {
+        await markdownTurn(s, "```mermaid\n" + diagram + "\n```\n\nDiagram end");
+        const body = s.vt.lines().slice(0, rowOf(s, "Diagram end")).join("\n");
+        for (const token of expected) assert(body.includes(token), `diagram missing ${token}:\n${body}`);
+        assert(!body.includes(diagram.split("\n")[1]), "diagram source was displayed");
+      }, 65, 28);
+    }
+
+    await live("parity4.markdown.table_long_inline_code", async (s) => {
+      const code = "Token界".repeat(7);
+      await markdownTurn(s, "| Code | Value |\n| --- | ---: |\n| `" + code + "` | 42 |\n\nTable tail");
+      const body = s.vt.lines().slice(rowOf(s, "42"), rowOf(s, "└"));
+      const parts = body.map((line) => line.split("│"));
+      assert(parts.length > 1 && parts.every((cells) => cells.length === 4), "wrapped code broke a table border");
+      assert(parts.map((cells) => cells[1].trim()).join("") === code, "wrapped code lost characters");
+    }, 34, 27);
+
+    // settings-list.test.ts, select-list.test.ts, and fuzzy.test.ts
+    const overlayChoice = (s: PtySession) => s.vt.lines().find((line) => line.startsWith("  → "))?.trim();
+    const fullscreenSettings = "Fullscreen wheel scrolling";
+
+    await live("parity4.settings.active_search_keeps_space", async (s) => {
+      await openSelector(s, "/settings", "Settings");
+      await s.write("Fullscreen wheel");
+      await selected(s, fullscreenSettings);
+      assert(overlayChoice(s)?.endsWith("3"), "typing Space changed a setting");
+      await s.write(KEY.ENTER);
+      await s.waitForText(fullscreenSettings + "  5");
+    });
+
+    await live("parity4.settings.space_activates_empty_search", async (s) => {
+      await openSelector(s, "/settings", "Settings");
+      await selected(s, "Theme");
+      await s.write(" ");
+      await s.waitForText("── Theme Selector ─");
+    });
+
+    await live("parity4.settings.cursor_preserves_selection", async (s) => {
+      await openSelector(s, "/settings", "Settings");
+      await s.write("fullscreen");
+      await s.waitForText("Fullscreen scrollbar");
+      const first = overlayChoice(s);
+      await s.write(KEY.DOWN);
+      await s.waitForPredicate(() => !!overlayChoice(s) && overlayChoice(s) !== first, "second matching setting");
+      const choice = overlayChoice(s);
+      await s.write(KEY.LEFT + KEY.HOME);
+      await s.waitForPredicate(() => s.vt.cx === 4, "settings search cursor moved to the start");
+      assert(overlayChoice(s) === choice, "moving the search cursor reset selection");
+    });
+
+    await live("parity4.settings.custom_confirm_cancel", async (s) => {
+      await openSelector(s, "/settings", "Settings");
+      await s.waitForText("ctrl+y/space");
+      await s.waitForText("ctrl+q to cancel");
+      await s.write("wheel" + KEY.CTRL_Y);
+      await s.waitForText(fullscreenSettings + "  5");
+      await s.write("\x11");
+      await s.waitForNoText("── Settings ─");
+    }, 85, 28, (env) => {
+      writeFileSync(join(env.agentDir, "keybindings.json"), JSON.stringify({
+        "tui.select.confirm": "ctrl+y", "tui.select.cancel": "ctrl+q",
+      }));
+    });
+
+    await live("parity4.settings.page_clamps_and_returns", async (s) => {
+      await openSelector(s, "/settings", "Settings");
+      await selected(s, "Theme");
+      await s.write(KEY.PGDN);
+      await s.waitForPredicate(() => !!overlayChoice(s) && !overlayChoice(s)!.includes("Theme"), "next settings page");
+      const page = overlayChoice(s);
+      await s.write(KEY.PGDN.repeat(5));
+      await selected(s, "Notices");
+      await s.write(KEY.PGUP.repeat(5));
+      await selected(s, "Theme");
+      await s.write(KEY.PGDN);
+      await s.waitForPredicate(() => overlayChoice(s) === page, "reproducible page step from the top");
+    });
+
+    await live("parity4.model.case_insensitive_fuzzy", async (s) => {
+      await openSelector(s, "/model", "Model Selector");
+      await s.write("FAST");
+      await s.waitForText("→   mock-fast");
+      assert(!s.vt.lines().some((line) => line.includes("mock-model [local]")), "non-matching model stayed in list");
+      await s.write(KEY.ENTER);
+      await s.waitForText("Switched model to local/mock-fast");
+    });
+
+    await live("parity4.model.pages_by_visible_rows_after_resize", async (s) => {
+      await openSelector(s, "/model", "Model Selector");
+      await s.write("paged-");
+      await s.waitForText("→   paged-00");
+      await reflow(s, 72, 13, "→   paged-00");
+      const pageSize = s.vt.lines().filter((line) => /paged-\d+ \[local\]/.test(line)).length;
+      assert(pageSize > 1 && pageSize < 10, "short viewport did not shrink the model list");
+      await s.write(KEY.PGDN);
+      const expected = "paged-" + String(pageSize).padStart(2, "0");
+      await s.waitForText("→   " + expected);
+      await s.write(KEY.PGUP);
+      await s.waitForText("→   paged-00");
+      await s.write(KEY.ENTER);
+      await s.waitForText("Switched model to local/paged-00");
+    }, 76, 26, (env) => {
+      const path = join(env.agentDir, "models.json");
+      const config = JSON.parse(readFileSync(path, "utf8"));
+      const models = config.providers.local.models;
+      for (let index = 0; index < 14; index++) {
+        const id = "paged-" + String(index).padStart(2, "0");
+        models.push({ ...models[1], id, name: id });
+      }
+      writeFileSync(path, JSON.stringify(config));
+    });
+
+    // program-resume.test.ts. Authenticate the live app's own report using a fixture token.
+    const resumeReports = (s: PtySession) => [...s.vt.rawLog.matchAll(/\x1b\]7577;([^\x1b]+)\x1b\\/g)];
+    const resumeToken = "pty-fixture-token";
+    await live("parity4.resume.advertise_and_clear", async (s, env) => {
+      const verifyReport = (wire: string) => {
+        const at = wire.lastIndexOf(":mac=");
+        assert(at > 0, "missing resume MAC");
+        const body = wire.slice(0, at);
+        const expected = new Bun.CryptoHasher("sha256").update(body + ":" + resumeToken).digest("hex");
+        assert(wire.slice(at + 5) === expected, "resume report failed the OSC 7577 integrity check");
+        return Object.fromEntries(body.split(":").map((entry) => {
+          const delimiter = entry.indexOf("=");
+          return [entry.slice(0, delimiter), entry.slice(delimiter + 1)];
+        }));
+      };
+      await s.waitForPredicate(() => resumeReports(s).length === 1, "startup resume advertisement");
+      const report = verifyReport(resumeReports(s)[0][1]);
+      const argv = report.argv.split(",").map((part) => Buffer.from(part, "base64").toString("utf8"));
+      assert(argv[0] === "pi" && argv[1] === "--session" && argv[2]?.endsWith(".jsonl") && argv[2].startsWith(env.agentDir + "/"),
+        `resume report did not carry the isolated session path: ${JSON.stringify(argv)}`);
+      await exactPromptAfterTyping(s, "Create the advertised session");
+      await s.waitForText("↑55");
+      await s.waitForStable();
+      assert(existsSync(argv[2]), "advertised session was not persisted on the first turn");
+      assert(Buffer.from(report.cwd, "base64").toString("utf8") === env.cwd, "resume report did not carry the live cwd");
+      await s.write(KEY.CTRL_D);
+      assert(await s.waitForExit() === 0, "Ctrl+D failed to exit");
+      const reports = resumeReports(s);
+      assert(reports.length === 2 && verifyReport(reports[1][1]).clear === "1", "exit did not clear the resume advertisement");
+    }, 85, 28, (env) => { env.env.OSC7577_TOKEN = resumeToken; });
+
+    for (const [name, token] of [["missing", undefined], ["empty", ""]] as const) {
+      await live("parity4.resume." + name + "_token", async (s) => {
+        await s.write(KEY.CTRL_D);
+        assert(await s.waitForExit() === 0, "Ctrl+D failed to exit");
+        assert(resumeReports(s).length === 0, "resume report emitted without a token");
+      }, 85, 28, (env) => {
+        if (token !== undefined) env.env.OSC7577_TOKEN = token;
+      });
+    }
+
+    // program-status.test.ts
+    const oscStatus = (body: string) => "\x1b]7501;" + body + "\x1b\\";
+    await live("parity4.status.negotiates_and_reports_blocked_dialog", async (s) => {
+      assert(s.vt.rawLog.includes(oscStatus("?")), "startup omitted the status query");
+      assert(!s.vt.rawLog.includes(oscStatus("state=idle:app=pi")), "status enabled before terminal confirmation");
+      await s.write("\x1b]7501;?");
+      await sleep(50);
+      await s.write("future=1\x1b\\");
+      await s.waitForPredicate(() => s.vt.rawLog.includes(oscStatus("state=idle:app=pi")), "negotiated idle status");
+      await s.write("/trust" + KEY.ENTER);
+      const blocked = "state=blocked:app=pi:kind=permission:msg=" + Buffer.from("Trust project folder?").toString("base64");
+      await s.waitForPredicate(() => s.vt.rawLog.includes(oscStatus(blocked)), "blocked trust status with message");
+      const offset = s.vt.rawLog.length;
+      await s.write(KEY.ESC);
+      await s.waitForPredicate(() => s.vt.rawLog.slice(offset).includes(oscStatus("state=idle:app=pi")), "trust dismissal reported idle");
+      await s.write(KEY.CTRL_D);
+      assert(await s.waitForExit() === 0 && s.vt.rawLog.includes(oscStatus("state=clear")), "exit did not clear program status");
+    });
+
+    await live("parity4.status.working_message_truncates_at_utf8_boundary", async (s) => {
+      const parts = ["/name " + "a".repeat(900), "a".repeat(900), "a".repeat(247) + "東京"];
+      await s.write(parts.map((part) => KEY.PASTE_START + part + KEY.PASTE_END).join(""));
+      await s.waitForText("東京");
+      await s.write(KEY.ENTER);
+      await s.waitForText("Session name set to:");
+      await s.waitForIdlePrompt();
+      await s.waitForStable();
+      let finish!: () => void;
+      const pending = new Promise<void>((resolve) => { finish = resolve; });
+      mock.pushTurn({ chunks: ["Status pending"], beforeChunk: () => pending });
+      try {
+        await exactPromptAfterTyping(s, "Start a named turn");
+        const msg = Buffer.from("a".repeat(2047)).toString("base64");
+        await s.waitForPredicate(
+          () => s.vt.rawLog.includes(oscStatus("state=working:app=pi:msg=" + msg)),
+          "working status ended at the last complete UTF-8 character",
+        );
+      } finally {
+        finish();
+      }
+      await s.waitForText("Status pending");
+      await s.waitForPredicate(() => s.vt.rawLog.includes("\x1b]7501;state=done:app=pi:msg="), "finished turn status");
+    }, 90, 40, (env) => { env.env.PI_PROGRAM_STATUS = "1"; });
+
+    await live("parity4.status.explicit_opt_out", async (s) => {
+      await s.write(oscStatus("?future=1"));
+      await draft(s, "");
+      await s.write("/trust" + KEY.ENTER);
+      await s.waitForText("── Project Trust ─");
+      await s.write(KEY.ESC);
+      await s.waitForIdlePrompt();
+      await s.write(KEY.CTRL_D);
+      assert(await s.waitForExit() === 0 && !s.vt.rawLog.includes("\x1b]7501;"), "opted-out terminal emitted status");
+    }, 90, 28, (env) => { env.env.PI_PROGRAM_STATUS = "0"; });
+
+    // tui-render.test.ts and tui-shrink.test.ts
+    await live("parity4.render.styled_tab_columns_survive_reflow", async (s) => {
+      await markdownTurn(s, "Tab width\n\n```ts\nconst key\t= \"東京\";\n```\n\nTab end");
+      const assertLayout = () => {
+        const y = rowOf(s, "const key");
+        const row = s.vt.grid[y];
+        const start = s.vt.lines()[y].indexOf("const key");
+        assert(row[start + 9].ch === " " && row[start + 10].ch === " " && row[start + 11].ch === " ",
+          "tab did not expand into three cells");
+        assert(row[start + 12].ch === "=" && row[start + 15].ch === "東" && row[start + 16].width === 0,
+          "tab or syntax style shifted the wide glyphs");
+        assert(!s.vt.rawLog.includes("\t"), "renderer emitted a literal terminal tab");
+      };
+      assertLayout();
+      await reflow(s, 38, 24, "Tab end");
+      assertLayout();
+    }, 60, 25);
+
+    await live("parity4.render.only_changed_composer_cells", async (s) => {
+      await s.write("steady draft");
+      await draft(s, "steady draft");
+      await s.waitForStable();
+      const offset = s.vt.rawLog.length;
+      await s.write("!");
+      await draft(s, "steady draft!");
+      await s.waitForStable();
+      const output = s.vt.rawLog.slice(offset);
+      assert(output.includes("!") && !output.includes("local/mock-model") && !output.includes("\x1b[2J"),
+        "one edited cell caused a full repaint");
+      assertSyncFrames(s, offset);
+    });
+
+    await live("parity4.render.shrink_multiline_composer", async (s) => {
+      await s.write(KEY.PASTE_START + "FIRST\nSTALE_MIDDLE\nSTALE_LAST" + KEY.PASTE_END);
+      await s.waitForText("STALE_LAST");
+      await s.write(KEY.CTRL_C);
+      await draft(s, "", 3);
+      await s.waitForNoText("STALE_MIDDLE");
+      await s.waitForNoText("STALE_LAST");
+      await s.write("new draft");
+      await draft(s, "new draft", 12);
+    });
+
+    await live("parity4.render.replace_wide_with_narrow", async (s) => {
+      await s.write("a界Z");
+      await draft(s, "a界Z", 7);
+      await s.write(KEY.LEFT + KEY.BS + "x");
+      await draft(s, "axZ", 5);
+      const row = s.vt.grid[rowOf(s, "> axZ")];
+      assert(row[5].ch === "Z" && row[5].width === 1 && row[6].ch === " " && row[6].width === 1,
+        "replacement left a remnant or continuation of the wide cell");
+    });
+
+    await live("parity4.render.overlay_restore_cursor_and_content", async (s) => {
+      await s.write("under overlay");
+      await draft(s, "under overlay", 16);
+      const y = s.vt.cy;
+      await s.write("\x18"); // configured app.model.select
+      await s.waitForText("── Model Selector ─");
+      assert(s.vt.cy !== y, "cursor stayed on the obscured composer");
+      await s.write(KEY.ESC);
+      await draft(s, "under overlay", 16);
+      assert(s.vt.cursorVisible && s.vt.cy === y, "overlay did not restore the focused cursor");
+    }, 75, 24, (env) => {
+      writeFileSync(join(env.agentDir, "keybindings.json"), JSON.stringify({ "app.model.select": "ctrl+x" }));
+    });
+
+    await live("parity4.render.height_only_resize_recovers", async (s) => {
+      await s.write("Retained draft 界");
+      await draft(s, "Retained draft 界", 20);
+      const y = s.vt.cy;
+      await reflow(s, 77, 15, "Retained draft 界");
+      await draft(s, "Retained draft 界", 20);
+      assert(s.vt.cy !== y, "cursor did not move with the composer after height change");
+      await exactPrompt(s, "Retained draft 界");
+    }, 77, 28);
+
   } finally {
     mock.stop();
   }
