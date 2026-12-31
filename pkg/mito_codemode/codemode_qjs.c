@@ -1361,6 +1361,9 @@ static void bp_session_free_internal(BpQjsSession *s) {
         free(s->reqs);
     }
     if (s->ctx) {
+        // Interrupts and failures while formatting a thrown value may leave
+        // an exception pending even after the host has chosen a final status.
+        if (JS_HasException(s->ctx)) JS_FreeValue(s->ctx, JS_GetException(s->ctx));
         if (!JS_IsUndefined(s->prelude_configure_sandbox)) JS_FreeValue(s->ctx, s->prelude_configure_sandbox);
         if (!JS_IsUndefined(s->prelude_configure)) JS_FreeValue(s->ctx, s->prelude_configure);
         if (!JS_IsUndefined(s->prelude_run)) JS_FreeValue(s->ctx, s->prelude_run);
@@ -1455,11 +1458,26 @@ uint64_t bp_qjs_create(uint64_t max_mem_bytes, uint64_t max_stack_bytes, uint64_
         bp_session_free_internal(s);
         return 0;
     }
-    JS_SetPropertyStr(s->ctx, bridge, "output", JS_NewCFunction(s->ctx, js_bridge_output, "output", 3));
-    JS_SetPropertyStr(s->ctx, bridge, "request", JS_NewCFunction(s->ctx, js_bridge_request, "request", 5));
-    JS_SetPropertyStr(s->ctx, bridge, "done", JS_NewCFunction(s->ctx, js_bridge_done, "done", 6));
-    JS_SetPropertyStr(s->ctx, bridge, "virtualNow", JS_NewCFunction(s->ctx, js_bridge_virtual_now, "virtualNow", 0));
-    JS_SetPropertyStr(s->ctx, bridge, "virtualElapsed", JS_NewCFunction(s->ctx, js_bridge_virtual_elapsed, "virtualElapsed", 0));
+    static const struct {
+        const char *name;
+        JSCFunction *fn;
+        int arity;
+    } bindings[] = {
+        {"output", js_bridge_output, 3},
+        {"request", js_bridge_request, 5},
+        {"done", js_bridge_done, 6},
+        {"virtualNow", js_bridge_virtual_now, 0},
+        {"virtualElapsed", js_bridge_virtual_elapsed, 0},
+    };
+    for (size_t i = 0; i < sizeof(bindings) / sizeof(bindings[0]); ++i) {
+        JSValue fn = JS_NewCFunction(s->ctx, bindings[i].fn, bindings[i].name, bindings[i].arity);
+        // JS_SetPropertyStr consumes fn on both success and failure.
+        if (JS_IsException(fn) || JS_SetPropertyStr(s->ctx, bridge, bindings[i].name, fn) < 0) {
+            JS_FreeValue(s->ctx, bridge);
+            bp_session_free_internal(s);
+            return 0;
+        }
+    }
 
     JSValue prelude_fn = JS_Eval(s->ctx, PRELUDE_JS, strlen(PRELUDE_JS), "codemode-prelude.js", JS_EVAL_TYPE_GLOBAL);
     if (JS_IsException(prelude_fn)) {

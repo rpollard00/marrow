@@ -1,0 +1,262 @@
+namespace marrow.mito_codemode
+
+test "engine validates the source header before admitting side effects" {
+    provide { std.sys.Host, QjsFfi } {
+        let engine = create_default_engine(ApiCatalog.new())?
+        let calls = 0u64
+        let outcome = engine.execute_with("// @options: {\"timeout_ms\":0}\nreturn await tools.write({})") { _ =>
+            calls += 1u64
+            HostCallResponse.ok("1")
+        }?
+        assert calls == 0u64
+        assert outcome.status == .Exception
+        assert outcome.error_text.contains("timeout_ms")
+    }
+}
+
+test "durable replay refuses to release a recorded tool result to changed arguments" {
+    provide { std.sys.Host, QjsFfi } {
+        let doc = make_started_doc(1u32, 1000, "{}", [
+            make_journal_tool_entry(1u64, 2000, true, 2u64, "echo", "{\"text\":\"old\"}", "old")
+        ])
+        let store = DurableStore.new()
+        let calls = 0u64
+        let out = run_durable_codemode(
+            "await tools.echo({text:'new'}); return await tools.echo({text:'late'})",
+            base_tools(), [], [], [], mut doc, mut store, 3000, DEFAULT_MAX_OUTPUT_TOKENS,
+            1u32, CODEMODE_SANDBOX_FINGERPRINT, "", no_op_write,
+            { name, args => calls += 1u64; default_tool_handler(name, args) }, no_global
+        )?
+        assert calls == 0u64
+        assert out.is_error
+        assert out.body_text.contains("different path")
+    }
+}
+
+priv fn checkpoint_step(path: str, event: InvocationEvent, now: i64 = 1000) -> InvocationStep
+    needs { marrow.cyto_sqlite.SqlSys, QjsFfi, std.sys.Random }
+    fails { marrow.cyto_sqlite.SqlError, CodemodeError, CodemodeSourceError }
+{
+    let db = marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_SYNC_FULL)?
+    defer marrow.cyto_sqlite.Db.close(move db)
+    let engine = create_default_engine(ApiCatalog.new())?
+    engine.step(db, "model:c1", event, now)?
+}
+
+test "checkpoint reopens the model-issued call by key and replays completed remote tools exactly once" {
+    provide { std.sys.Host, QjsFfi, marrow.cyto_sqlite.SqlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cm-wal")?
+        defer { let _ = try tmp.close() }
+        let path = std.path.join(tmp.path(), "calls.db")
+        let source = """
+            const echoed = await tools.peer.echo({text: load('text')});
+            store('last', echoed);
+            return [echoed, await tools.wait({}), Date.now()];
+        """
+        let first = checkpoint_step(path, .Start { source, store_json: "{\"text\":\"old\"}" })?
+        assert first.dispatch == [RemoteMessage.Call { id: 1, ns: "peer", fn_name: "echo", args_json: "{\"text\":\"old\"}" }]
+        let reply = RemoteReply.Settle { id: 1, ok: true, result_json: "\"echo old\"", virtual_time_ms: 1100 }
+        let second = checkpoint_step(path, .Reply { reply }, 1100)?
+        assert second.dispatch.len() == 1
+        assert second.dispatch[0] is .Call { id: 2, fn_name: "wait", .. }
+        assert checkpoint_step(path, .Park { id: 2, checkpoint: "waiting" }, 1110)?.parked
+        let reopened = checkpoint_step(path, .Resume, 1150)?
+        assert reopened.parked && reopened.pending[0].checkpoint == .Some("waiting")
+        assert reopened.dispatch.is_empty()
+        assert reopened.pending.len() == 1
+        assert reopened.store_json == "{\"text\":\"old\"}"
+        let wake = checkpoint_step(path, .Wake { id: 2 }, 1170)?
+        assert wake.dispatch == second.dispatch
+        assert !wake.parked
+        let done = checkpoint_step(path, .Reply { reply: .Settle { id: 2, ok: true, result_json: "42", virtual_time_ms: 1200 } }, 1200)?
+        assert done.pending.is_empty()
+        assert done.outcome is .Some(.Done { ok: true, value_json: "[\"echo old\",42,1200]", .. })
+        assert same_json(done.store_json, "{\"text\":\"old\",\"last\":\"echo old\"}")
+        assert checkpoint_step(path, .Resume, 1300)?.outcome == done.outcome
+    }
+}
+
+test "checkpoint holds a QuickJS failure until remaining child cleanup survives reopen" {
+    provide { std.sys.Host, QjsFfi, marrow.cyto_sqlite.SqlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cm-hold")?
+        defer { let _ = try tmp.close() }
+        let path = std.path.join(tmp.path(), "calls.db")
+        let first = checkpoint_step(path, .Start { source: "return await Promise.all([tools.fail({}),tools.child({})])", store_json: "{}" })?
+        assert first.dispatch.len() == 2
+        let held = checkpoint_step(path, .Reply { reply: .Settle { id: 1, ok: false, result_json: "failed", virtual_time_ms: 1000 } })?
+        assert held.outcome.is_none()
+        assert held.cleanup == [InvocationCleanup.Stop { id: 2 }]
+        let abort = checkpoint_step(path, .Reply { reply: .Stop })?
+        assert abort.cleanup == held.cleanup
+        let end = checkpoint_step(path, .Cleaned { action: held.cleanup[0].clone() })?
+        assert end.outcome is .Some(.Done { ok: false, error_text, .. }) && error_text.contains("failed")
+    }
+}
+
+test "checkpoint stops woken work before cancelling the original tool checkpoint" {
+    provide { std.sys.Host, QjsFfi, marrow.cyto_sqlite.SqlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cm-wake")?
+        defer { let _ = try tmp.close() }
+        let path = std.path.join(tmp.path(), "calls.db")
+        let first = checkpoint_step(path, .Start { source: "return await tools.ci({})", store_json: "{}" })?
+        assert first.dispatch.len() == 1
+        let parked = checkpoint_step(path, .Park { id: 1, checkpoint: "first" })?
+        assert parked.parked
+        let waking = checkpoint_step(path, .Wake { id: 1 })?
+        assert !waking.parked && waking.dispatch.len() == 1
+        let abort = checkpoint_step(path, .Reply { reply: .Stop })?
+        assert abort.cleanup == [InvocationCleanup.Stop { id: 1 }]
+        let cancel = checkpoint_step(path, .Cleaned { action: abort.cleanup[0].clone() })?
+        assert cancel.cleanup == [InvocationCleanup.Cancel { id: 1, checkpoint: "first" }]
+        assert cancel.outcome.is_none()
+        let end = checkpoint_step(path, .Cleaned { action: cancel.cleanup[0].clone() })?
+        assert end.outcome is .Some(.Failure { error }) && error.kind == .Aborted
+        assert checkpoint_step(path, .Resume)?.cleanup.is_empty()
+    }
+}
+
+test "checkpoint cancels a child that reports its park at or after the deadline" {
+    provide { std.sys.Host, QjsFfi, marrow.cyto_sqlite.SqlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cm-late")?
+        defer { let _ = try tmp.close() }
+        for now in [1250i64, 1251i64] {
+            let path = std.path.join(tmp.path(), "calls-$now.db")
+            let first = checkpoint_step(path, .Start { source: "// @options: {\"timeout_ms\":250}\nreturn await tools.ci({})", store_json: "{}" })?
+            assert first.deadline == .Some(1250)
+            let expired = checkpoint_step(path, .Park { id: 1, checkpoint: "child" }, now)?
+            let cancel = InvocationCleanup.Cancel { id: 1, checkpoint: "child" }
+            assert expired.cleanup == [cancel.clone()]
+            assert expired.dispatch.is_empty() && expired.outcome.is_none()
+            let reopened = checkpoint_step(path, .Resume, now + 1)?
+            assert reopened.pending.len() == 1
+            assert reopened.pending[0].sleeping && reopened.pending[0].checkpoint == .Some("child")
+            assert reopened.cleanup == expired.cleanup
+            let end = checkpoint_step(path, .Cleaned { action: cancel }, now + 2)?
+            assert end.pending.is_empty() && end.cleanup.is_empty()
+            assert end.outcome is .Some(.Failure { error }) && error.kind == .Timeout
+        }
+    }
+}
+
+test "checkpoint deadline expires while parked without dispatching a wake" {
+    provide { std.sys.Host, QjsFfi, marrow.cyto_sqlite.SqlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cm-time")?
+        defer { let _ = try tmp.close() }
+        let path = std.path.join(tmp.path(), "calls.db")
+        let first = checkpoint_step(path, .Start { source: "// @options: {\"timeout_ms\":250}\nreturn await tools.ci({})", store_json: "{}" })?
+        assert first.deadline == .Some(1250)
+        assert checkpoint_step(path, .Park { id: 1, checkpoint: "original" })?.parked
+        let expired = checkpoint_step(path, .Wake { id: 1 }, 1250)?
+        assert expired.dispatch.is_empty()
+        assert expired.cleanup == [InvocationCleanup.Cancel { id: 1, checkpoint: "original" }]
+        let end = checkpoint_step(path, .Cleaned { action: expired.cleanup[0].clone() }, 1251)?
+        assert end.outcome is .Some(.Failure { error }) && error.kind == .Timeout
+    }
+}
+
+test "checkpoint staggered parks of 32 concurrent QuickJS calls advance the slot cursor" {
+    provide { std.sys.Host, QjsFfi, marrow.cyto_sqlite.SqlSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("cm-batch")?
+        defer { let _ = try tmp.close() }
+        let path = std.path.join(tmp.path(), "batch.db")
+        let first = checkpoint_step(path, .Start {
+            source: "return (await Promise.all(Array.from({length:32}, (_,i) => tools.fast({label:String(i)})))).length",
+            store_json: "{}"
+        })?
+        assert first.dispatch.len() == 32
+        let go = std.sync.Channel.new<u64>(1)
+        defer std.sync.Channel.release(move go)
+        let reads = std.sync.Channel.new<u64>(1)
+        defer std.sync.Channel.release(move reads)
+        scope {
+            let worker = fork {
+                for _ in 0..32u64 {
+                    let .Ok(id) = go.recv_timeout(5_000_000_000) else { assert false; break }
+                    let result: Option<InvocationStep> = try checkpoint_step(path, .Park { id, checkpoint: "gate-$id" })
+                    let .Some(step) = result else { assert false; break }
+                    assert step.parked == (id == 32)
+                    let _ = reads.try_send(step.slot_reads)
+                }
+            }
+            for id in 1..=32u64 {
+                let _ = go.try_send(id)
+                let .Ok(count) = reads.recv_timeout(5_000_000_000) else { assert false; break }
+                assert count >= id && count <= 96
+            }
+            worker.join()
+        }
+        let stop = checkpoint_step(path, .Reply { reply: .Stop })?
+        assert stop.cleanup.len() == 32
+        assert stop.dispatch.is_empty()
+    }
+}
+
+test "source bundle replays parallel replies in delivery order and publishes output once" {
+    provide { std.sys.Host, QjsFfi, marrow.cyto_sqlite.SqlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cm-order")?
+        defer { let _ = try tmp.close() }
+        let path = std.path.join(tmp.path(), "calls.db")
+        let json = """
+            {"code":"const a=[load('label')]; text('once'); await Promise.all([tools.left({}).then(x=>a.push(x)),tools.right({}).then(x=>a.push(x))]); return a","store":{"label":"start"}}
+        """
+        let first = checkpoint_step(path, .Bundle { json })?
+        assert first.dispatch.len() == 2
+        let right = RemoteReply.Settle { id: 2, ok: true, result_json: "2", virtual_time_ms: 1010 }
+        let partial = checkpoint_step(path, .Reply { reply: right.clone() }, 1010)?
+        assert partial.dispatch.is_empty() && partial.pending.len() == 1
+        let duplicate: Option<InvocationStep> = try checkpoint_step(path, .Reply { reply: right }, 1010)
+        assert duplicate.is_none()
+        let left = RemoteReply.Settle { id: 1, ok: true, result_json: "1", virtual_time_ms: 1020 }
+        let done = checkpoint_step(path, .Reply { reply: left }, 1020)?
+        assert done.outcome is .Some(.Done { ok: true, value_json: "[\"start\",2,1]", .. })
+        assert done.output.len() == 1 && done.output[0].text == "once"
+    }
+}
+
+test "checkpoint rolls back the revision and child state on SQLite AFTER UPDATE FAIL" {
+    provide { std.sys.Host, QjsFfi, marrow.cyto_sqlite.SqlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cm-fail")?
+        defer { let _ = try tmp.close() }
+        let path = std.path.join(tmp.path(), "calls.db")
+        let first = checkpoint_step(path, .Start { source: "return await tools.ci({})", store_json: "{}" })?
+        let db = marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_SYNC_FULL)?
+        defer marrow.cyto_sqlite.Db.close(move db)
+        db.exec("CREATE TRIGGER fail_write AFTER UPDATE ON codemode_invocations BEGIN SELECT RAISE(FAIL, 'denied'); END")?
+        let engine = create_default_engine(ApiCatalog.new())?
+        let event = InvocationEvent.Park { id: 1, checkpoint: "child" }
+        let rejected: Option<InvocationStep> = try engine.step(db, "model:c1", event, 1010)
+        assert rejected.is_none()
+        assert !db.in_transaction()
+        {
+            let stmt = db.prepare("SELECT revision FROM codemode_invocations WHERE run_id='model:c1'")?
+            defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+            assert stmt.step()? == .Row
+            assert stmt.col_i64(0) == 1
+        }
+        assert checkpoint_step(path, .Resume, 1020)?.pending == first.pending
+        db.exec("DROP TRIGGER fail_write")?
+        assert engine.step(db, "model:c1", event, 1030)?.parked
+    }
+}
+
+test "failed SQLite commit leaves the previous checkpoint and admits no new dispatch" {
+    provide { std.sys.Host, QjsFfi, marrow.cyto_sqlite.SqlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("cm-commit")?
+        defer { let _ = try tmp.close() }
+        let path = std.path.join(tmp.path(), "calls.db")
+        let first = checkpoint_step(path, .Start {
+            source: "await tools.one({}); return await tools.two({})", store_json: "{}"
+        })?
+        let db = marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_SYNC_FULL)?
+        defer marrow.cyto_sqlite.Db.close(move db)
+        db.exec("CREATE TRIGGER deny_write BEFORE UPDATE ON codemode_invocations BEGIN SELECT RAISE(ABORT, 'denied'); END")?
+        let event = InvocationEvent.Reply { reply: .Settle { id: 1, ok: true, result_json: "1", virtual_time_ms: 1010 } }
+        let rejected: Option<InvocationStep> = try checkpoint_step(path, event, 1010)
+        assert rejected.is_none()
+        assert checkpoint_step(path, .Resume, 1020)?.pending == first.pending
+        db.exec("DROP TRIGGER deny_write")?
+        let next = checkpoint_step(path, event, 1030)?
+        assert next.dispatch.len() == 1
+        assert next.dispatch[0] is .Call { id: 2, fn_name: "two", .. }
+    }
+}

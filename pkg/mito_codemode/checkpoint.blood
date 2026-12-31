@@ -1,0 +1,343 @@
+/// Durable remote invocation. A step owns a fresh VM only while computing the
+/// next checkpoint. The database owns the source, admissions and deliveries.
+/// Hosts dispatch newly committed calls by (run_id, id), and reattach pending
+/// calls by the same key after restart. Never blindly retry an external effect.
+namespace marrow.mito_codemode
+
+pub enum InvocationEvent {
+    Start { source: str, store_json: str }
+    Bundle { json: str }
+    Resume
+    Reply { reply: RemoteReply }
+    Park { id: u64, checkpoint: str }
+    Wake { id: u64 }
+    Cleaned { action: InvocationCleanup }
+}
+
+@derive(Eq, Show)
+pub enum InvocationCleanup {
+    Stop { id: u64 }
+    Cancel { id: u64, checkpoint: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InvocationCall {
+    pub id: u64
+    pub message: RemoteMessage
+    pub checkpoint: Option<str> = .None
+    pub sleeping: bool = false
+}
+
+pub struct InvocationStep {
+    pub dispatch: Vec<RemoteMessage>
+    pub pending: Vec<InvocationCall>
+    pub cleanup: Vec<InvocationCleanup>
+    pub parked: bool
+    pub slot_reads: u64
+    pub deadline: Option<i64>
+    pub max_output_tokens: u64
+    pub outcome: Option<RemoteMessage>
+    pub output: Vec<RemoteOutputItem>
+    pub store_json: str
+}
+
+@derive(std.Json)
+priv struct InvocationDoc {
+    source: str
+    start: DurableStartState
+    tools_json: str
+    admitted: Vec<RemoteMessage> = []
+    calls: Vec<InvocationCall> = []
+    cursor: u64 = 0
+    slot_reads: u64 = 0
+    replies: Vec<RemoteReply> = []
+    issued: Vec<u64> = []
+    held: Option<RemoteMessage> = .None
+    output: Vec<RemoteOutputItem> = []
+}
+
+priv fn invalid_checkpoint(msg: str) -> CodemodeError {
+    .JournalDecodeFailed { msg: msg.clone() }
+}
+
+priv fn load_invocation(db: marrow.cyto_sqlite.Db, key: str) -> Option<(i64, InvocationDoc)>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { marrow.cyto_sqlite.SqlError, CodemodeError }
+{
+    let stmt = db.prepare("SELECT revision, doc FROM codemode_invocations WHERE run_id=?1")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    stmt.bind_text(1, key)?
+    if stmt.step()? == .Done { return .None }
+    let .Ok(doc) = try std.json.decode<InvocationDoc>(stmt.col_text(1)?) else {
+        fail invalid_checkpoint("invalid Code Mode invocation")
+    }
+    .Some((stmt.col_i64(0), doc))
+}
+
+// Compare and swap after leaving QuickJS. No write lock is held during VM
+// execution, and a competing wake or abort cannot publish a stale admission.
+priv fn save_invocation(db: marrow.cyto_sqlite.Db, key: str, revision: i64, doc: InvocationDoc) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { marrow.cyto_sqlite.SqlError, CodemodeError }
+{
+    let sql = if revision == 0 {
+        "INSERT INTO codemode_invocations(run_id,doc,revision) VALUES(?1,?2,1) ON CONFLICT DO NOTHING RETURNING revision"
+    } else {
+        "UPDATE codemode_invocations SET doc=?2,revision=revision+1 WHERE run_id=?1 AND revision=?3 RETURNING revision"
+    }
+    let json = std.json.encode(doc)
+    // RAISE(FAIL) can keep an UPDATE's changes even when step reports an error.
+    db.begin_immediate()?
+    errdefer { let _ = try db.try_rollback() }
+    {
+        let stmt = db.prepare(sql)?
+        defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+        stmt.bind_text(1, key)?
+        stmt.bind_text(2, json)?
+        if revision != 0 { stmt.bind_i64(3, revision)? }
+        if stmt.step()? != .Row { fail invalid_checkpoint("concurrent Code Mode update, reload the invocation") }
+        if stmt.step()? != .Done { fail invalid_checkpoint("unexpected Code Mode revision") }
+    }
+    db.commit()?
+}
+
+priv fn pending_index(calls: Vec<InvocationCall>, id: u64) -> u64 fails { CodemodeError } {
+    for i in 0..calls.len() {
+        if calls[i].id == id { return i }
+    }
+    fail invalid_checkpoint("unknown or already completed tool call $id")
+}
+
+priv fn record_park(mut doc: InvocationDoc, id: u64, checkpoint: str) -> () fails { CodemodeError } {
+    let i = pending_index(doc.calls, id)?
+    if doc.calls[i].sleeping { fail invalid_checkpoint("call already parked") }
+    doc.calls[i].checkpoint = .Some(checkpoint.clone())
+    doc.calls[i].sleeping = true
+}
+
+priv fn remove_pending(mut doc: InvocationDoc, index: u64) -> () {
+    let remaining: Vec<InvocationCall> = []
+    for i in 0..doc.calls.len() {
+        if i != index { remaining.push(doc.calls[i].clone()) }
+    }
+    if index < doc.cursor { doc.cursor -= 1 }
+    doc.calls = remaining
+}
+
+priv fn cleanup_actions(doc: InvocationDoc) -> Vec<InvocationCleanup> {
+    let actions: Vec<InvocationCleanup> = []
+    if doc.held.is_none() { return actions }
+    for call in doc.calls {
+        if !call.sleeping {
+            actions.push(.Stop { id: call.id })
+        } else if call.checkpoint is .Some(cp) {
+            actions.push(.Cancel { id: call.id, checkpoint: cp.clone() })
+        }
+    }
+    actions
+}
+
+priv fn cleanup_done(mut doc: InvocationDoc, action: InvocationCleanup) -> () fails { CodemodeError } {
+    if !cleanup_actions(doc).contains(action) { fail invalid_checkpoint("unexpected cleanup acknowledgement") }
+    match action {
+        .Stop { id } => {
+            let i = pending_index(doc.calls, id)?
+            if doc.calls[i].checkpoint.is_some() {
+                doc.calls[i].sleeping = true
+            } else {
+                remove_pending(mut doc, i)
+            }
+        }
+        .Cancel { id, .. } => {
+            let i = pending_index(doc.calls, id)?
+            remove_pending(mut doc, i)
+        }
+    }
+}
+
+priv fn invocation_view(doc: InvocationDoc, move dispatch: Vec<RemoteMessage>) -> InvocationStep {
+    let finished = doc.held.is_some() && doc.calls.is_empty()
+    let store = DurableStore { json: doc.start.store_json.clone() }
+    if finished && doc.held is .Some(.Done { ok: true, writes_json, .. }) {
+        store.apply_writes(writes_json)
+    }
+    let parked = doc.held.is_none() && !doc.calls.is_empty() && doc.cursor == doc.calls.len()
+    InvocationStep {
+        dispatch, pending: doc.calls.clone(), cleanup: cleanup_actions(doc), parked, slot_reads: doc.slot_reads,
+        deadline: if doc.held.is_none() && doc.start.has_deadline { .Some(doc.start.deadline) } else { .None },
+        max_output_tokens: doc.start.max_output_tokens,
+        outcome: if finished { doc.held.clone() } else { .None },
+        output: if finished { doc.output.clone() } else { [] },
+        store_json: store.json
+    }
+}
+
+// Drain the entire turn before delivering a reply. Promise.all may complete
+// out of issue order. Validate the complete admission prefix before exposing
+// any newly issued work to the transport.
+priv fn run_invocation(engine: CodemodeEngine, mut doc: InvocationDoc, now: i64) -> Vec<RemoteMessage>
+    needs { QjsFfi }
+    fails { CodemodeError }
+{
+    let cfg = engine.config
+    let timeout = if doc.start.has_deadline {
+        std.num.min((doc.start.deadline - now).to_u64(), if cfg.timeout_ms == 0 { QJS_DEFAULT_TIMEOUT_MS } else { cfg.timeout_ms })
+    } else { cfg.timeout_ms }
+    let req = RemoteExecuteRequest {
+        code: doc.source.clone(), store_json: doc.start.store_json.clone(), tools_json: doc.tools_json.clone(),
+        seed: doc.start.seed, start_time_ms: doc.start.started_at, timeout_ms: timeout,
+        max_mem_bytes: cfg.max_mem_bytes, max_stack_bytes: cfg.max_stack_bytes, interrupt_budget: cfg.interrupt_budget
+    }
+    let stats = RemoteExchangeStats { exchange_sizes: [], stop_sent: false, vm_disposed: false }
+    let fingerprint = ""
+    let seen: Vec<RemoteMessage> = []
+    let delivered = 0u64
+    let idle = false
+    let diverged = false
+    let end: Option<RemoteMessage> = .None
+    let output: Vec<RemoteOutputItem> = []
+    serve_session(req, RemoteServeOptions {}, { handle =>
+        fingerprint = read_c_string(handle) { h, mut buf, mut len =>
+            QjsFfi.get_fingerprint(h, mut buf, mut len)
+        }
+        !fingerprint.is_empty() && (doc.start.fingerprint.is_empty() || doc.start.fingerprint == fingerprint)
+    }, { batch =>
+        for message in batch {
+            match message {
+                .Started => {}
+                .Output { item } => output.push(item.clone())
+                .Call { .. } => {
+                    if seen.len() < doc.admitted.len() && message != doc.admitted[seen.len()] {
+                        diverged = true
+                        return .Stop
+                    }
+                    seen.push(message.clone())
+                }
+                .Idle => {
+                    if delivered < doc.replies.len() {
+                        if delivered >= doc.issued.len() || doc.issued[delivered] != seen.len() {
+                            diverged = true
+                            return .Stop
+                        }
+                        let reply = doc.replies[delivered].clone()
+                        delivered += 1
+                        return reply
+                    }
+                    idle = true
+                }
+                .Done { .. } => end = .Some(message.clone())
+                .Failure { .. } => end = .Some(message.clone())
+            }
+        }
+        .Ack
+    }, mut stats)
+    if fingerprint.is_empty() { fail .RuntimeCreateFailed }
+    if !doc.start.fingerprint.is_empty() && doc.start.fingerprint != fingerprint {
+        fail invalid_checkpoint("sandbox changed since the script started")
+    }
+    doc.start.fingerprint = fingerprint
+    // An interrupt can terminate a fresh VM before it drains the replay
+    // prefix. Keep the failure and unwind children even in that case.
+    if end is .Some(.Failure { .. }) {
+        doc.held = end
+        doc.output = output
+        return []
+    }
+    if diverged || seen.len() < doc.admitted.len() || delivered != doc.replies.len() {
+        fail invalid_checkpoint("script ended before replay completed")
+    }
+    let dispatch: Vec<RemoteMessage> = []
+    if end.is_some() {
+        doc.held = end
+        doc.output = output
+    } else {
+        if !idle { fail invalid_checkpoint("remote stopped without a checkpoint") }
+        for i in doc.admitted.len()..seen.len() {
+            let .Call { id, .. } = seen[i] else { fail .InvalidHandle }
+            doc.calls.push(InvocationCall { id, message: seen[i].clone() })
+            dispatch.push(seen[i].clone())
+        }
+        doc.admitted = seen
+    }
+    dispatch
+}
+
+/// Start with a unique run ID, then submit park/wake notifications, remote
+/// replies or cleanup acknowledgements. Resume reads the durable outstanding
+/// work without redispatching it. The host schedules the returned deadline,
+/// applies max_output_tokens when presenting output, and acknowledges each
+/// cleanup only after the child stops or its cancellation hook completes.
+/// Use a dedicated autocommit WAL connection. No host I/O occurs before commit.
+pub fn CodemodeEngine.step(
+    engine: CodemodeEngine, db: marrow.cyto_sqlite.Db, run_id: str, event: InvocationEvent, now_ms: i64
+) -> InvocationStep
+    needs { QjsFfi, marrow.cyto_sqlite.SqlSys }
+    fails { CodemodeError, CodemodeSourceError, marrow.cyto_sqlite.SqlError }
+{
+    if run_id.is_empty() || db.in_transaction() || now_ms < 0 || now_ms > 9_007_199_254_740_991 {
+        fail invalid_checkpoint("expected a run ID, autocommit connection and valid timestamp")
+    }
+    db.exec("CREATE TABLE IF NOT EXISTS codemode_invocations(run_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, doc TEXT NOT NULL) STRICT")?
+    let (revision, doc) = match load_invocation(db, run_id)? {
+        .Some(saved) => saved
+        .None => {
+            let (source, store_json) = match event {
+                .Start { source, store_json } => (source.clone(), store_json.clone())
+                .Bundle { json } => load_source_bundle(json)?
+                _ => fail invalid_checkpoint("unknown Code Mode invocation")
+            }
+            let parsed = parse_codemode_source(source)?
+            if !((try std.json.decode<std.json.Value>(store_json)) is .Ok(.Object { .. })) {
+                fail invalid_checkpoint("expected a Code Mode store object")
+            }
+            let start = durable_start(parsed.options, now_ms, engine.config.seed, "", store_json)
+            (0i64, InvocationDoc { source: parsed.code, start, tools_json: engine.index.all_tools_json() })
+        }
+    }
+    let dispatch: Vec<RemoteMessage> = []
+    if revision != 0 && (event is .Start { .. } || event is .Bundle { .. }) {
+        fail invalid_checkpoint("Code Mode invocation already exists")
+    }
+    if doc.held.is_some() {
+        if event is .Cleaned { action } {
+            cleanup_done(mut doc, action)?
+        } else {
+            return invocation_view(doc, move dispatch)
+        }
+    } else if event is .Reply { reply: .Stop } {
+        doc.held = .Some(.Failure { error: RemoteCodemodeError { kind: .Aborted, message: "Script aborted" } })
+    } else if doc.start.has_deadline && now_ms >= doc.start.deadline {
+        // The child has already parked. Cleanup needs its cancellation checkpoint.
+        if event is .Park { id, checkpoint } { record_park(mut doc, id, checkpoint)? }
+        doc.held = .Some(.Failure { error: RemoteCodemodeError { kind: .Timeout, message: "Script deadline passed" } })
+    } else if doc.start.version != CODEMODE_MODULE_VERSION {
+        fail invalid_checkpoint("incompatible Code Mode module version")
+    } else {
+        match event {
+            .Start { .. } | .Bundle { .. } => {
+                dispatch = run_invocation(engine, mut doc, now_ms)?
+            }
+            .Resume => return invocation_view(doc, move dispatch)
+            .Reply { reply } => {
+                let .Settle { id, .. } = reply else { fail invalid_checkpoint("expected a tool result") }
+                let i = pending_index(doc.calls, id)?
+                remove_pending(mut doc, i)
+                doc.issued.push(doc.admitted.len())
+                doc.replies.push(reply.clone())
+                dispatch = run_invocation(engine, mut doc, now_ms)?
+            }
+            .Park { id, checkpoint } => record_park(mut doc, id, checkpoint)?
+            .Wake { id } => {
+                let i = pending_index(doc.calls, id)?
+                if !doc.calls[i].sleeping { fail invalid_checkpoint("call is not parked") }
+                doc.cursor = std.num.min(i, doc.cursor)
+                doc.calls[i].sleeping = false
+                dispatch.push(doc.calls[i].message.clone())
+            }
+            .Cleaned { .. } => fail invalid_checkpoint("script has not ended")
+        }
+    }
+    if doc.held.is_none() { advance_park_cursor(mut doc) }
+    save_invocation(db, run_id, revision, doc)?
+    invocation_view(doc, move dispatch)
+}
