@@ -17,6 +17,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { symlinkSync } from "node:fs";
+import { utimesSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 
 interface ToolCallTurn {
@@ -665,6 +666,7 @@ async function navigateTreeWithSummary(
   prompt: string,
   reply: string,
   checkSummary: () => void,
+  waitForSummaryDialog = false,
 ) {
   const ttyEnv: Record<string, string> = { ...env.env, TERM: "xterm-256color", COLORTERM: "truecolor" };
   delete ttyEnv.NO_COLOR;
@@ -684,6 +686,10 @@ async function navigateTreeWithSummary(
   );
   const write = (input: string) => proc.terminal.write(input);
   const waitFor = async (token: string) => {
+    if (waitForSummaryDialog && token.startsWith("Switch to entry ")) {
+      await waitUntil(() => output.includes("Switch without summary"), 8_000, token);
+      return;
+    }
     try {
       await waitUntil(() => output.includes(token) || proc.exitCode !== null, 8_000, token);
       assert(output.includes(token), `TUI exited with ${proc.exitCode}`);
@@ -8587,6 +8593,365 @@ async function main() {
         return "the provider and stored system declaration both reflected the no-tools session configuration";
       });
     }
+
+    for (const [title, target, targetId, parent, forked] of [
+      ["[#19034] Summarizing to the root user creates a root-level summary", "First question", "e1", null, false],
+      ["[#19035] Summarizing to a nested user creates a sibling of that user", "Second question", "e3", "e2", false],
+      ["[#19036] Summarizing to an assistant attaches the summary to that assistant", "First answer", "e2", "e2", false],
+      ["[#19041] Moving to a sibling branch summarizes the branch being left", "Second question", "e3", "e2", true],
+    ] as const) {
+      await runScenario(title, async env => {
+        const history = [user("First question"), restoredAssistant("First answer"), user("Second question"), restoredAssistant("Second answer")];
+        if (forked) history.push({ ...user("Offshoot question"), parentId: "e2" }, restoredAssistant("Offshoot answer"));
+        else if (targetId === "e3") history.push(user("Third question"), restoredAssistant("Third answer"));
+        const path = restoredTranscript(env, history);
+        const before = readSession(path);
+        mock.setTurns([{ text: "Abandoned context summary" }, { text: "Branch answer" }]);
+        let summaryId: unknown;
+        await navigateTreeWithSummary(bin, env, path, target, targetId, "After navigation", "Branch answer", () => {
+          const saved = readSession(path);
+          const summary = saved.entries.at(-1);
+          assert(saved.raw.startsWith(before.raw) && saved.entries.length === before.entries.length + 1, saved.raw);
+          assert(summary?.type === "branch_summary" && summary.parentId === parent &&
+            summary.fromId === before.entries.at(-1)?.id && summary.summary === "Abandoned context summary", JSON.stringify(summary));
+          summaryId = summary.id;
+          if (targetId === "e3" && !forked) {
+            assert(Bun.deepEquals(saved.entries.filter(row => row.parentId === parent).map(row => row.type), ["message", "branch_summary"]),
+              "the summary did not become the selected user's sibling");
+          }
+        }, true);
+        const next = entriesOfRole(readSession(path).entries, "user").at(-1);
+        assert(next?.parentId === summaryId && entryMessageText(next!) === "After navigation", JSON.stringify(next));
+        assert(mock.requests.length === 2 && requestMessagesJson(mock.requests[1]).includes("Abandoned context summary"),
+          "the next turn did not start from the summary");
+        if (forked) {
+          const summarized = requestMessagesJson(mock.requests[0]);
+          assert(summarized.includes("Offshoot question") && !summarized.includes("Second question"), summarized);
+        }
+        return "the summary attached at the selected branch position and became the parent of the next prompt";
+      });
+    }
+
+    await runScenario("[#18986] Forking at the first user entry defers writing the empty branch", async env => {
+      const path = restoredTranscript(env, [user("Say hello"), restoredAssistant("Hello")]);
+      const { raw } = readSession(path);
+      mock.setTurns([{ text: "Edited answer" }]);
+      await withSessionRpc(env, path, async rpc => {
+        const prompts = await forkOptions(rpc);
+        assert(Bun.deepEquals(prompts.map(prompt => prompt.text), ["Say hello"]), JSON.stringify(prompts));
+        const fork = await sessionCommand(rpc, "fork", { entryId: prompts[0].entryId });
+        const { sessionFile } = await sessionCommand(rpc, "get_state");
+        assert(fork.cancelled === false && fork.text === "Say hello" && typeof sessionFile === "string" &&
+          sessionFile !== path && !existsSync(sessionFile), JSON.stringify({ fork, sessionFile }));
+        const { messages } = await sessionCommand(rpc, "get_messages");
+        assert(Bun.deepEquals(messages, []) && jsonlFiles(env).length === 1, JSON.stringify(messages));
+        await settledPrompt(rpc, "Edited prompt");
+        const saved = readSession(sessionFile);
+        assert(saved.header.parentSession === path && entryMessageText(saved.entries.at(-1)!) === "Edited answer",
+          JSON.stringify(saved.header));
+      });
+      assert(readFileSync(path, "utf8") === raw, "forking changed the original transcript");
+      return "the fork returned editable text and wrote a new transcript only after receiving its first prompt";
+    });
+
+    const batchFiveOverflow: MockTurn = { httpStatus: 400, httpBody: '{"error":{"message":"prompt is too long"}}' };
+    for (const [title, stop, input] of [
+      ["[#21402] Repeated overflow errors get a single recovery attempt", "error", 0],
+      ["[#18981] A repeated context overflow does not launch a second summary", "overflow", 0],
+      ["[#21397] A second short length stop exhausts truncated-response recovery", "length", 100],
+      ["[#21398] A second length stop at the context limit retains overflow wording", "length", 128_000],
+    ] as const) {
+      await runScenario(title, async env => {
+        const failure: MockTurn = stop === "error" ? batchFiveOverflow : stop === "overflow"
+          ? { httpStatus: 400, httpBody: '{"error":{"message":"maximum context length exceeded"}}' } : {
+          text: "Partial response", finishReason: "length", usage: { input, output: input === 128_000 ? 0 : 1 },
+        };
+        const path = restoredTranscript(env, [
+          user("Old prompt"), restoredAssistant("Old reply"), user("Another question"), restoredAssistant("Another answer"),
+          user("Recent question"), restoredAssistant("Recent answer"),
+        ]);
+        mock.setTurns([failure, { text: "Recovery summary" }, failure]);
+        await withSessionRpc(env, path, async rpc => {
+          await settledPrompt(rpc, "x".repeat(5000));
+          const starts = rpc.transcript.filter(e => e.type === "compaction_start");
+          const ends = rpc.transcript.filter(e => e.type === "compaction_end");
+          assert(starts.length === 1 && starts[0].reason === "overflow" && ends.length === 2, JSON.stringify({ starts, ends }));
+          assert(ends[0].reason === "overflow" && ends[0].willRetry === true && ends[0].aborted === false, JSON.stringify(ends[0]));
+          const message = stop === "length" && input === 100
+            ? "Truncated response recovery failed after one compact-and-retry attempt."
+            : "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.";
+          assert(ends[1].reason === "overflow" && ends[1].errorMessage === message, JSON.stringify(ends[1]));
+        });
+        const { entries } = readSession(path);
+        assert(mock.requests.length === 3 && compactions(entries).length === 1 &&
+          (entriesOfRole(entries, "assistant").at(-1)?.message as RpcRow)?.stopReason === (stop === "overflow" ? "error" : stop), JSON.stringify(entries));
+        return "one summary and one retry preceded the upstream terminal diagnostic";
+      }, { settingsObj: { compaction: { enabled: true, reserveTokens: 0, keepRecentTokens: 1 } } });
+    }
+
+    await runScenario("[#21393] An early length stop compacts and retries the active prompt", async env => {
+      const path = join(env.sessionsDir, "short-length.jsonl");
+      mock.setTurns([
+        { text: "Truncated answer", finishReason: "length", usage: { input: 80, output: 4 } },
+        { text: "Shortened history" },
+        { text: "Completed response" },
+      ]);
+      await withSessionRpc(env, path, async rpc => {
+        await settledPrompt(rpc, "Pending prompt " + "x".repeat(5000));
+        const ends = rpc.transcript.filter(event => event.type === "compaction_end");
+        assert(ends.length === 1 && ends[0].reason === "overflow" && ends[0].aborted === false &&
+          ends[0].willRetry === true, JSON.stringify(ends));
+      });
+      assert(mock.requests.length === 3 && entryMessageText(readSession(path).entries.at(-1)!) === "Completed response",
+        "recovery did not finish the active prompt");
+      return "the length stop below the output limit produced one summary and a completed retry";
+    });
+
+    await runScenario("[#21405] A terminal provider error triggers threshold compaction from the last successful usage", async env => {
+      const path = restoredTranscript(env, [user("Earlier question"), restoredAssistant("Earlier answer", 112_000, 1)]);
+      mock.setTurns([nonRetryableFailure, { text: "Compacted after error" }]);
+      await withSessionRpc(env, path, async rpc => {
+        await settledPrompt(rpc, "Recent question " + "x".repeat(80_000));
+        const starts = rpc.transcript.filter(e => e.type === "compaction_start");
+        const ends = rpc.transcript.filter(e => e.type === "compaction_end");
+        assert(starts.length === 1 && starts[0].reason === "threshold" && ends.length === 1 &&
+          ends[0].reason === "threshold" && ends[0].willRetry === false, JSON.stringify({ starts, ends }));
+      });
+      const { entries } = readSession(path);
+      assert(mock.requests.length === 2 && compactions(entries).length === 1 && compactions(entries)[0].summary === "Compacted after error",
+        "the prior usage did not produce a persisted summary");
+      return "the preceding successful token count drove a threshold summary without retrying the error";
+    });
+
+    await runScenario("[#21390] A provider-generated manual compaction persists its reported usage", async env => {
+      const path = restoredTranscript(env, [
+        user("Earlier question"), restoredAssistant("Earlier answer"),
+        user("Recent question"), restoredAssistant("Recent answer"),
+      ]);
+      mock.setTurns([{ text: "Manual usage summary", usage: { input: 10, output: 3, cacheRead: 2, total: 15 } }]);
+      await withSessionRpc(env, path, async rpc => {
+        const response = await sessionCommand(rpc, "compact", { keepTail: 2 });
+        assert(response.summary === "Manual usage summary", JSON.stringify(response));
+        const event = await rpc.waitFor(e => e.type === "compaction_end", "manual summary usage");
+        const summaries = compactions(readSession(path).entries);
+        const usage = summaries[0]?.usage as RpcRow;
+        assert(summaries.length === 1 && usage?.input === 10 && usage.output === 3 && usage.cacheRead === 2 &&
+          usage.cacheWrite === 0 && usage.totalTokens === 15 && Bun.deepEquals((event.result as RpcRow)?.usage, usage),
+          JSON.stringify({ event, summaries }));
+      });
+      assert(mock.requests.length === 1, "manual compaction made extra provider calls");
+      return "the result event and persisted compaction both reported the summarizer's token usage";
+    });
+
+    await runScenario("[#21811] Reopening a length stop compacts before requesting a new prompt", async env => {
+      const old = restoredAssistant("Length-stopped response", 128_000, 1);
+      const path = restoredTranscript(env, [user("Previous prompt"), { ...old, message: { ...old.message, stopReason: "length" } }]);
+      mock.setTurns([{ text: "Pre-prompt summary" }, { text: "Answered next prompt" }]);
+      await withSessionRpc(env, path, async rpc => {
+        await settledPrompt(rpc, "Next prompt");
+        const ends = rpc.transcript.filter(e => e.type === "compaction_end");
+        assert(ends.length === 1 && ends[0].reason === "overflow" && ends[0].aborted === false &&
+          ends[0].willRetry === true, JSON.stringify(ends));
+      });
+      assert(mock.requests.length === 2 && requestUserTexts(mock.requests[1]).at(-1) === "Next prompt" &&
+        !requestMessagesJson(mock.requests[0]).includes("Next prompt"), JSON.stringify(mock.requests));
+      return "summarization preceded the request ending in the new user prompt";
+    }, { settingsObj: { compaction: { enabled: true, reserveTokens: 0, keepRecentTokens: 1 } } });
+
+    await runScenario("[#21582] Recovering a saved length stop omits its tool call and matching result", async env => {
+      const partial = restoredAssistant("Partial", 100, 16);
+      const path = restoredTranscript(env, [
+        user("Check status"),
+        { ...partial, message: { ...partial.message, stopReason: "length", content: [
+          { type: "toolCall", id: "call_truncated", name: "bash", arguments: { command: "echo" } },
+        ] } },
+        { type: "message", message: { role: "toolResult", toolCallId: "call_truncated", toolName: "bash",
+          isError: true, content: [{ type: "text", text: "Not executed: output token limit reached." }], timestamp: 3 } },
+      ]);
+      mock.setTurns([{ text: "Recovery summary" }, { text: "Done" }]);
+      await withSessionRpc(env, path, async rpc => {
+        await settledPrompt(rpc, "Continue");
+        const request = mock.requests.at(-1)!;
+        assert(requestUserTexts(request).at(-1) === "Continue", requestMessagesJson(request));
+        assert((request.body.messages as RpcRow[]).every(row => row.role !== "tool" && !row.tool_calls),
+          requestMessagesJson(request));
+        assert(!requestMessagesJson(request).includes("Not executed: output token limit reached."), requestMessagesJson(request));
+      });
+      return "the resumed provider context excluded the truncated call and its orphaned result";
+    });
+
+    await runScenario("[#20985] Continuing selects the newest conversation by message timestamp", async env => {
+      const older = fixture(env.sessionsDir, "older.jsonl", "");
+      const newer = fixture(env.sessionsDir, "newer.jsonl", "");
+      for (const [path, id, day, mtime] of [
+        [newer, "newer-message", 2, new Date("2000-01-01")],
+        [older, "older-message", 1, new Date("2030-01-01")],
+      ] as const) {
+        const timestamp = new Date(Date.UTC(2025, 0, day)).toISOString();
+        const header = { type: "session", version: 3, id, timestamp: "2025-01-01T00:00:00.000Z", cwd: env.cwd };
+        const reply = restoredAssistant(id);
+        writeFileSync(path, [header, {
+          ...reply, id: "reply", parentId: null, timestamp, message: { ...reply.message, timestamp: Date.parse(timestamp) },
+        }].map(row => JSON.stringify(row)).join("\n") + "\n");
+        utimesSync(path, mtime, mtime);
+      }
+      await withRpcArgs(env, ["--session-dir", env.sessionsDir, "--continue"], async rpc => {
+        const state = await sessionCommand(rpc, "get_state");
+        assert(state.sessionFile === newer && state.sessionId === "newer-message", JSON.stringify(state));
+      });
+      return "the transcript with the newer message won despite its older filesystem timestamp";
+    });
+
+    for (const [title, raw] of [
+      ["[#21017] Continuing skips an empty transcript", ""],
+      ["[#21018] Continuing skips a transcript without a session header", '{"type":"message","id":"orphan"}\n'],
+      ["[#21019] Continuing skips a transcript containing only malformed JSON", "not json\n"],
+    ] as const) {
+      await runScenario(title, async env => {
+        const invalid = fixture(env.sessionsDir, "invalid.jsonl", raw);
+        const args = ["--session-dir", env.sessionsDir, "--continue"];
+        await withRpcArgs(env, args, async rpc => {
+          const state = await sessionCommand(rpc, "get_state");
+          assert(state.sessionFile !== invalid && (await conversation(rpc)).length === 0, JSON.stringify(state));
+          assert(jsonlFiles(env).length === 1, "continuing an empty listing wrote a session");
+        });
+        assert(readFileSync(invalid, "utf8") === raw && mock.requests.length === 0,
+          "session discovery modified the invalid transcript or called the provider");
+        return "discovery ignored the invalid file and opened an empty deferred session";
+      });
+    }
+
+    await runScenario("[#21843] A restored transcript gains its system declaration on the first new request", async env => {
+      const path = restoredTranscript(env, [user("existing")]);
+      const { raw } = readSession(path);
+      mock.setTurns([{ text: "New answer" }]);
+      await withSessionRpc(env, path, async rpc => {
+        const before = await sessionCommand(rpc, "get_messages");
+        assert(Bun.deepEquals((before.messages as RpcRow[]).map(message => message.role), ["user"]) &&
+          readFileSync(path, "utf8") === raw, JSON.stringify(before));
+        await settledPrompt(rpc, "New prompt");
+        const wire = mock.requests[0].body.messages as RpcRow[];
+        assert(wire[0].role === "system" && typeof wire[0].content === "string" && wire[0].content.length > 0, JSON.stringify(wire));
+      });
+      return "opening left the original messages alone and the first request declared the system prompt";
+    });
+
+    await runScenario("[#19000] An asynchronous message_end handler preserves the persisted tool-turn order", async env => {
+      const path = join(env.sessionsDir, "delayed-message-end.jsonl");
+      const entered = join(env.root, "entered");
+      const release = join(env.root, "release");
+      const source = `
+        import { existsSync, writeFileSync } from "node:fs";
+        export default pi => {
+          ${echoTool}
+          pi.on("message_end", async ({ message }) => {
+            if (message.role !== "assistant" || message.stopReason !== "toolUse") return;
+            writeFileSync(${JSON.stringify(entered)}, "");
+            while (!existsSync(${JSON.stringify(release)})) await Bun.sleep(25);
+          });
+        };
+      `;
+      mock.setTurns([{ toolCalls: [{ id: "ordered-call", name: "echo", arguments: { text: "x" } }] }, { text: "Done" }]);
+      await withTestExtension(env, path, source, async rpc => {
+        try {
+          await sessionCommand(rpc, "prompt", { message: "Call the tool" });
+          await waitUntil(() => existsSync(entered), 15_000, "assistant message_end handler");
+          assert(mock.requests.length === 1 && !entriesOfRole(readSession(path).entries, "toolResult").length,
+            "the tool turn overtook the pending assistant handler");
+        } finally {
+          writeFileSync(release, "");
+        }
+        await rpc.waitFor(e => e.type === "agent_settled", "tool turn settled");
+        const messages = readSession(path).entries.filter(row => row.type === "message");
+        assert(Bun.deepEquals(messages.map(entryRole), ["system", "user", "assistant", "toolResult", "assistant"]), JSON.stringify(messages));
+        assert((messages[3].message as RpcRow).toolCallId === "ordered-call" &&
+          messages[3].parentId === messages[2].id && entryMessageText(messages[4]) === "Done", JSON.stringify(messages));
+      }, ["--tools", "echo"]);
+      return "the assistant's async hook finished before its persisted tool result and final reply";
+    });
+
+    await runScenario("[#18999] Both tool calls see the assistant already persisted before their results", async env => {
+      const path = join(env.sessionsDir, "tool-call-snapshots.jsonl");
+      const log = join(env.root, "snapshots.jsonl");
+      const source = `
+        import { appendFileSync, readFileSync } from "node:fs";
+        export default pi => {
+          ${echoTool}
+          pi.on("tool_call", event => {
+            const rows = readFileSync(${JSON.stringify(path)}, "utf8").trim().split("\\n").map(row => JSON.parse(row));
+            const roles = rows.filter(row => row.type === "message").map(row => row.message.role);
+            appendFileSync(${JSON.stringify(log)}, JSON.stringify([event.toolCallId, roles]) + "\\n");
+          });
+        };
+      `;
+      const calls = ["first", "second"].map(id => ({ id, name: "echo", arguments: { text: id } }));
+      mock.setTurns([{ toolCalls: calls }, { text: "Done" }]);
+      await withTestExtension(env, path, source, rpc => settledPrompt(rpc, "Call both tools"), ["--tools", "echo"]);
+      const snapshots = readFileSync(log, "utf8").trim().split("\n").map(row => JSON.parse(row));
+      assert(Bun.deepEquals(snapshots, calls.map(call => [call.id, ["system", "user", "assistant"]])), JSON.stringify(snapshots));
+      return "both preflight callbacks saw the complete assistant entry before any tool result";
+    });
+
+    await runScenario("[#21384] A new prompt can start as soon as manual compaction ends", async env => {
+      const path = restoredTranscript(env, [
+        user("Old question"), restoredAssistant("Old answer"),
+        user("Last question"), restoredAssistant("Last answer"),
+      ]);
+      mock.setTurns([{ text: "Manual summary" }, { text: "Queued response" }]);
+      await withSessionRpc(env, path, async rpc => {
+        rpc.send({ id: "manual-compaction", type: "compact", keepTail: 2 });
+        const end = await rpc.waitFor(e => e.type === "compaction_end", "manual compaction completion");
+        assert(end.reason === "manual" && (end.result as RpcRow)?.summary === "Manual summary", JSON.stringify(end));
+        await settledPrompt(rpc, "Queued after compaction");
+        assert((await rpc.waitForResponse("manual-compaction")).success === true, "manual compaction failed");
+      });
+      const rows = readSession(path).entries;
+      assert(compactions(rows).length === 1 && mock.requests.length === 2 &&
+        requestUserTexts(mock.requests[1]).at(-1) === "Queued after compaction" && entryMessageText(rows.at(-1)!) === "Queued response",
+        "the queued prompt did not run when manual compaction ended");
+      return "the completion event let the waiting prompt start and reach the provider";
+    });
+
+    await runScenario("[#21494] An image attached to an RPC prompt reaches the provider context", async env => {
+      const config = defaultModelsConfig(mock.origin);
+      config.providers["s9-oai"].models[0].input.push("image");
+      writeFileSync(env.modelsJsonPath, JSON.stringify(config));
+      const data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR1sAAAAASUVORK5CYII=";
+      mock.setTurns([{ text: "Image received" }]);
+      await withSessionRpc(env, undefined, async rpc => {
+        await sessionCommand(rpc, "prompt", { message: "Describe", images: [{ type: "image", mimeType: "image/png", data }] });
+        await rpc.waitFor(e => e.type === "agent_settled", "image prompt settlement");
+        const request = mock.requests[0]?.body.messages as RpcRow[];
+        const message = request?.find(row => row.role === "user");
+        assert(Array.isArray(message?.content) && (message.content as RpcRow[]).some(part =>
+          part.type === "image_url" && (part.image_url as RpcRow).url === `data:image/png;base64,${data}`), JSON.stringify(message));
+      });
+      return "the user message sent the complete image attachment on the provider request";
+    });
+
+    await runScenario("[#21796] Aborting an over-threshold response suppresses post-run compaction", async env => {
+      const gate = makeGate();
+      const path = restoredTranscript(env, [
+        user("Earlier prompt"), restoredAssistant("Earlier answer", 112_000, 1),
+        user("Recent prompt"), restoredAssistant("Recent answer", 112_000, 1),
+      ]);
+      mock.setTurns([{ text: "Partial answer", hold: gate.hold }]);
+      await withSessionRpc(env, path, async rpc => {
+        try {
+          await sessionCommand(rpc, "prompt", { message: "x".repeat(80_000) });
+          await rpc.waitFor(e => e.type === "message_update", "active assistant response");
+          await sessionCommand(rpc, "abort");
+          await rpc.waitFor(e => e.type === "agent_settled", "aborted response settled");
+        } finally {
+          gate.release();
+        }
+        assert(!rpc.transcript.some(event => event.type === "compaction_start"), "the aborted turn triggered compaction");
+      });
+      const { entries } = readSession(path);
+      assert(mock.requests.length === 1 && compactions(entries).length === 0 &&
+        (entriesOfRole(entries, "assistant").at(-1)?.message as RpcRow)?.stopReason === "aborted", "the aborted turn did not settle cleanly");
+      return "the prior successful usage stayed above threshold without starting a summary after the abort";
+    });
 
   } finally {
     mock.stop();
