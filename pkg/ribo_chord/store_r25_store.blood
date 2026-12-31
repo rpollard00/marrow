@@ -85,6 +85,7 @@ pub enum R25Write {
 }
 
 pub linear struct R25Store {
+    pub reads: R32ReadRegistry = r32_registry_new()
     pub db: marrow.cyto_sqlite.Db
     pub last_seq: i64
     pub next_id: i64
@@ -93,6 +94,7 @@ pub linear struct R25Store {
     pub tables: Vec<R25TableRec>
     pub closed: bool
     pub export_holds: u64
+    pub export_waiters: Vec<R25ExportWait> = Vec.new_linear()
     pub pending_commits: Vec<(u64, Vec<R25Write>)>
     pub completed_tickets: Vec<u64>
     pub next_ticket_id: u64
@@ -104,9 +106,10 @@ pub linear struct R25Store {
 pub fn R25Store.close(move store: R25Store) -> () needs { marrow.cyto_sqlite.SqlSys } {
     let R25Store {
         db, last_seq: _, next_id: _, outbox_on: _, outbox_floor: _, tables: _,
-        closed: _, export_holds: _, pending_commits: _, completed_tickets: _,
+        closed: _, export_holds: _, export_waiters, pending_commits: _, completed_tickets: _,
         next_ticket_id: _, commits_count: _, cache_registry: _, next_cache_id: _,
     } = move store
+    export_waiters.drain_with { move waiter => waiter.finish(.Released) }
     db.close()
 }
 
@@ -989,6 +992,15 @@ pub fn r25_commit_checked(
             }
         }
     }
+    // Compute against the writer's snapshot. Publish only after COMMIT.
+    let runs = match try store.refresh_key_pages(writes) {
+        .Ok(pages) => pages
+        .Err(e) => {
+            store.db.rollback()
+            store.tables = prev_tables
+            fail e
+        }
+    }
     match try store.db.commit() {
         .Ok(_) => {}
         .Err(e) => {
@@ -1000,6 +1012,7 @@ pub fn r25_commit_checked(
     store.last_seq = seq
     store.next_id = cur_next_id
     store.commits_count += 1u64
+    for run in move runs { store.reads.deliver_keys(move run) }
     for wi in 0..writes.len() {
         match writes[wi] {
             .Table { table, def, state } => {
@@ -2655,6 +2668,43 @@ pub fn r25_import_store_parts(
     parts: [std.json.Value],
     outbox_on: bool
 ) -> R25Store needs { marrow.cyto_sqlite.SqlSys } fails { R25Err } {
+    let input = std.sync.Channel.new<std.json.Value>(parts.len())
+    defer input.release()
+    for part in parts {
+        if input.try_send(part.clone()).is_err() { fail .Aborted { msg: "import input closed" } }
+    }
+    input.close()
+    r25_import_channel(outbox_on, input)?
+}
+
+/// Consume an archive stream. Closing the input signals EOF to the importer,
+/// and the importer closes it on exit so an upstream sender can stop.
+pub fn r25_import_channel(outbox_on: bool, input: std.sync.Channel<std.json.Value>)
+    -> R25Store needs { marrow.cyto_sqlite.SqlSys } fails { R25Err }
+{
+    r25_import_archive(outbox_on, { _ => (try input.recv()).ok() }, { => input.close() })?
+}
+
+/// Pull the archive before creating any schema. Check cancellation after
+/// each pull because a cancelled receive reports the same closure as EOF.
+pub fn r25_import_archive(
+    outbox_on: bool, next: u64 -> Option<std.json.Value>, close: () -> ()
+) -> R25Store needs { marrow.cyto_sqlite.SqlSys } fails { R25Err } {
+    defer close()
+    let parts: Vec<std.json.Value> = []
+    loop {
+        if std.tasks.scope_cancelled() { fail .Aborted { msg: "import aborted" } }
+        let part = next(parts.len())
+        if std.tasks.scope_cancelled() { fail .Aborted { msg: "import aborted" } }
+        let .Some(value) = part else { break }
+        parts.push(move value)
+    }
+    r25_import_collected(parts.view_of(), outbox_on)?
+}
+
+priv fn r25_import_collected(parts: [std.json.Value], outbox_on: bool)
+    -> R25Store needs { marrow.cyto_sqlite.SqlSys } fails { R25Err }
+{
     r25_validate_archive_parts(parts)?
     let db = match try marrow.cyto_sqlite.Db.open(":memory:", marrow.cyto_sqlite.OPEN_READ_WRITE) {
         .Ok(d) => d
@@ -2772,7 +2822,46 @@ pub enum R25ExportNext {
     Failed { err: R25Err }
 }
 
+// Each pending next has a single delivery slot. A shared receiver can be
+// awaited without borrowing the store or preventing the owner from returning.
+pub linear struct R25ExportWait {
+    pub ticket: u64
+    pub wake: std.sync.Shared<std.sync.Channel<R25ExportNext>>
+}
+
+enum ExportWake {
+    Retry
+    Released
+    Aborted
+}
+
+fn R25ExportWait.finish(move waiter: R25ExportWait, reason: ExportWake) {
+    let R25ExportWait { ticket: _, wake } = move waiter
+    wake.with { channel =>
+        let _ = channel.try_send(match reason {
+            .Retry => .Waiting
+            .Released => .Failed { err: .Released { msg: "export is closed" } }
+            .Aborted => .Failed { err: .Aborted { msg: "export aborted" } }
+        })
+        channel.close()
+    }
+    wake.release_with { move channel => channel.release() }
+}
+
+fn wake_exports(mut store: R25Store, ticket: Option<u64>, reason: ExportWake) {
+    if store.export_waiters.is_empty() { return }
+    let pending = std.mem.replace(mut store.export_waiters, Vec.new_linear<R25ExportWait>())
+    pending.drain_with { move waiter =>
+        if ticket.is_none() || ticket == .Some(waiter.ticket) {
+            waiter.finish(reason)
+        } else {
+            store.export_waiters.push_linear(move waiter)
+        }
+    }
+}
+
 pub struct R25ExportIter {
+    priv wait_ticket: Option<u64> = .None
     pub selection_host: Option<str>
     pub started: bool
     pub finished: bool
@@ -2793,16 +2882,42 @@ pub fn R25ExportIter.new(selection_host: Option<str>) -> R25ExportIter {
     }
 }
 
+/// Dispose the iterator. Pending wake channels belong to the store.
+pub fn R25ExportIter.release(move it: R25ExportIter) {
+    let _ = move it
+}
+
+fn R25ExportIter.clear_wait(mut it: R25ExportIter) {
+    it.wait_ticket = .None
+    it.waiting = false
+    it.abort_listeners = 0u64
+}
+
+/// A pending iterator can share its wake channel with a waiting task.
+/// The slot remains valid until the owner next changes the queue.
+pub fn R25ExportIter.waiter_index(it: R25ExportIter, store: R25Store) -> Option<u64> {
+    let id = it.wait_ticket ?? return .None
+    for i in 0..store.export_waiters.len() {
+        if store.export_waiters[i].ticket == id { return .Some(i) }
+    }
+    .None
+}
+
 pub fn r25_export_next(mut store: R25Store, mut it: R25ExportIter) -> R25ExportNext
     needs { marrow.cyto_sqlite.SqlSys }
 {
     if store.closed {
+        it.clear_wait()
         it.aborted = true
         it.parts.clear()
         it.buffered_bytes = 0u64
         return .Failed { err: .Released { msg: "store is closed" } }
     }
     if it.aborted {
+        if it.wait_ticket.is_some() {
+            wake_exports(mut store, it.wait_ticket, .Aborted)
+            it.clear_wait()
+        }
         return .Failed { err: .Aborted { msg: "export aborted" } }
     }
     if it.returned {
@@ -2813,10 +2928,20 @@ pub fn r25_export_next(mut store: R25Store, mut it: R25ExportIter) -> R25ExportN
     }
     if !it.started {
         if store.export_holds > 0u64 {
+            if it.waiter_index(store).is_some() { return .Waiting }
+            let ticket = store.next_ticket_id
+            store.next_ticket_id += 1u64
+            it.clear_wait()
+            let channel = std.sync.Channel.new<R25ExportNext>(1u64)
+            store.export_waiters.push_linear(R25ExportWait {
+                ticket, wake: std.sync.Shared.new(move channel)
+            })
+            it.wait_ticket = .Some(ticket)
             it.waiting = true
             it.abort_listeners = 1u64
             return .Waiting
         }
+        it.clear_wait()
         // Acquire the queue and build the parts.
         store.export_holds = 1u64
         it.started = true
@@ -2847,6 +2972,7 @@ pub fn r25_export_next(mut store: R25Store, mut it: R25ExportIter) -> R25ExportN
     if r25_jget_str(part.clone(), "kind") == .Some("end") {
         store.export_holds = 0u64
         r25_flush_pending_commits(mut store)
+        wake_exports(mut store, .None, .Retry)
         it.finished = true
         it.parts.clear()
         it.buffered_bytes = 0u64
@@ -2854,19 +2980,32 @@ pub fn r25_export_next(mut store: R25Store, mut it: R25ExportIter) -> R25ExportN
     .Part { value: part }
 }
 
+/// Abort a queued export and immediately remove its waiter from the store.
+pub fn r25_export_abort_waiting_in_store(mut store: R25Store, mut it: R25ExportIter) -> () {
+    r25_export_abort_waiting(mut it)
+    if it.wait_ticket.is_some() {
+        wake_exports(mut store, it.wait_ticket, .Aborted)
+        it.clear_wait()
+    }
+}
+
 pub fn r25_export_cancel(mut store: R25Store, mut it: R25ExportIter) -> () needs { marrow.cyto_sqlite.SqlSys } {
-    it.aborted = true
-    it.abort_listeners = 0u64
+    r25_export_abort_waiting_in_store(mut store, mut it)
     it.parts.clear()
     it.buffered_bytes = 0u64
     if it.started && !it.finished && store.export_holds > 0u64 {
         store.export_holds = 0u64
         r25_flush_pending_commits(mut store)
+        wake_exports(mut store, .None, .Retry)
         it.finished = true
     }
 }
 
 pub fn r25_export_return(mut store: R25Store, mut it: R25ExportIter) -> () needs { marrow.cyto_sqlite.SqlSys } {
+    if it.wait_ticket.is_some() {
+        wake_exports(mut store, it.wait_ticket, .Released)
+        it.clear_wait()
+    }
     it.returned = true
     it.abort_listeners = 0u64
     it.parts.clear()
@@ -2874,10 +3013,12 @@ pub fn r25_export_return(mut store: R25Store, mut it: R25ExportIter) -> () needs
     if it.started && !it.finished && store.export_holds > 0u64 {
         store.export_holds = 0u64
         r25_flush_pending_commits(mut store)
+        wake_exports(mut store, .None, .Retry)
         it.finished = true
     }
 }
 
+/// Mark the iterator aborted. Polling it with the store removes any pending waiter.
 pub fn r25_export_abort_waiting(mut it: R25ExportIter) -> () {
     it.aborted = true
     it.abort_listeners = 0u64
@@ -2885,20 +3026,11 @@ pub fn r25_export_abort_waiting(mut it: R25ExportIter) -> () {
 }
 
 pub fn r25_export_wait_result(mut store: R25Store, mut it: R25ExportIter) -> R25ExportNext needs { marrow.cyto_sqlite.SqlSys } {
-    if store.closed {
-        it.aborted = true
-        it.parts.clear()
-        it.buffered_bytes = 0u64
-        return .Failed { err: .Released { msg: "store is closed" } }
-    }
-    if it.aborted {
-        return .Failed { err: .Aborted { msg: "export aborted" } }
-    }
-    it.waiting = false
     r25_export_next(mut store, mut it)
 }
 
 pub fn r25_store_mark_closed(mut store: R25Store) -> () {
+    wake_exports(mut store, .None, .Released)
     store.closed = true
     store.export_holds = 0u64
 }

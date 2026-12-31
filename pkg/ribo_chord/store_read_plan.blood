@@ -396,13 +396,13 @@ priv fn val_matches_type(v: RpVal, t: RpColType) -> bool {
     }
 }
 
-/// Encodes a list of `RpVal` as a JSON array string (normalizing lone surrogates once).
+/// Encodes already-normalized values as a JSON array string.
 pub fn encode_list_json(vals: [RpVal]) -> str {
     let out = "["
     for i in 0..vals.len() {
         if i > 0u64 { out.push(",") }
         match vals[i] {
-            .Str { s } => out.push(std.json.encode(normalize_lone_surrogates(s)))
+            .Str { s } => out.push(std.json.encode(s))
             .Int { n } => std.text.push_i64(mut out, n)
             .NumText { text } => out.push(text)
             .Bool { b } => out.push(if b { "1" } else { "0" })
@@ -892,9 +892,11 @@ pub struct RpPlan {
     pub lead_in_json: Option<str>
     pub has_multi_value_lead: bool
     pub lead_visits: u64 = 0u64
+    priv compiled_condition: Option<RpWhereNode> = .None
     priv residual: Option<RpWhereNode> = .None
     pub list_encode_count: u64
     pub equality_normalize_count: u64
+    priv index_filters: Vec<(str, Vec<str>)> = []
     pub template_key: str
     pub probe_texts: Vec<str>
     pub probe_map_built: bool
@@ -947,35 +949,86 @@ pub fn RpWhereNode.clone_node(node: RpWhereNode) -> RpWhereNode {
     }
 }
 
-priv fn rp_find_eq_values_node(node: RpWhereNode, mut out: Vec<(str, Vec<RpVal>)>) -> () {
+priv fn normalize_equality(value: RpVal, mut normalized: u64) -> RpVal {
+    match value {
+        .Str { s } => {
+            normalized += 1u64
+            .Str { s: normalize_lone_surrogates(s) }
+        }
+        other => RpVal.clone_val(other)
+    }
+}
+
+priv fn normalize_condition_items(items: [RpWhereNode], mut normalized: u64) -> Vec<RpWhereNode> {
+    let out: Vec<RpWhereNode> = Vec.with_capacity(items.len())
+    for item in items { out.push(normalize_condition(item, mut normalized)) }
+    out
+}
+
+priv fn normalize_condition(node: RpWhereNode, mut normalized: u64) -> RpWhereNode {
     match node {
         .Eq { col, val, partner } => {
-            if !partner {
-                let norm: RpVal = match val {
-                    .Str { s } => .Str { s: normalize_lone_surrogates(s) }
-                    other => RpVal.clone_val(other)
+            .Eq { col: col.clone(), val: normalize_equality(val, mut normalized), partner }
+        }
+        .InArray { col, vals, partner, encoded_json } => {
+            let values: Vec<RpVal> = Vec.with_capacity(vals.len())
+            for value in vals { values.push(normalize_equality(value, mut normalized)) }
+            .InArray { col: col.clone(), vals: move values, partner, encoded_json: encoded_json.clone() }
+        }
+        .And { items } => .And { items: normalize_condition_items(items.view_of(), mut normalized) }
+        .Or { items } => .Or { items: normalize_condition_items(items.view_of(), mut normalized) }
+        .Not { inner } => .Not { inner: normalize_condition_items(inner.view_of(), mut normalized) }
+        .Exists { set_name, matches, partner_outer, inner } => .Exists {
+            set_name: set_name.clone(), matches: matches.clone(), partner_outer,
+            inner: normalize_condition_items(inner.view_of(), mut normalized),
+        }
+        _ => node.clone()
+    }
+}
+
+priv fn rp_find_eq_values_node(
+    node: RpWhereNode, mut out: Vec<(str, Vec<RpVal>)>, mut lists: Vec<(u64, u64)>
+) {
+    match node {
+        .Eq { col, val, partner } if !partner => {
+            for i in 0..out.len() {
+                if out[i].0 == col {
+                    out[i].1.push(RpVal.clone_val(val))
+                    return
                 }
-                for i in 0..out.len() {
-                    if out[i].0 == col {
-                        out[i].1.push(norm)
-                        return
-                    }
-                }
-                out.push((col.clone(), [norm]))
             }
+            out.push((col.clone(), [RpVal.clone_val(val)]))
+        }
+        .InArray { col, vals, partner, .. } if !partner => {
+            if !vals.is_empty() { lists.push((out.len(), vals.len())) }
+            out.push((col.clone(), vals.clone()))
         }
         .And { items } => {
-            for i in 0..items.len() {
-                rp_find_eq_values_node(items[i], mut out)
-            }
+            for item in items { rp_find_eq_values_node(item, mut out, mut lists) }
         }
         _ => {}
     }
 }
 
-priv fn rp_find_eq_values(cond: Option<RpWhereNode>, mut out: Vec<(str, Vec<RpVal>)>) -> () {
-    let .Some(node) = cond else { return }
-    rp_find_eq_values_node(node, mut out)
+// The read index falls back to checking every write above the bucket
+// threshold. Do not copy an oversized IN list into each page registration.
+priv fn index_filters(eqs: [(str, Vec<RpVal>)]) -> Vec<(str, Vec<str>)> {
+    let filters: Vec<(str, Vec<str>)> = []
+    for (name, values) in eqs {
+        if values.len() > READ_BUCKET_LIMIT { continue }
+        let bucket: Vec<str> = []
+        for val in values {
+            bucket.push(match val {
+                .Str { s } => s.clone()
+                .Int { n } => "$n"
+                .NumText { text } => text.clone()
+                .Bool { b } => if b { "1" } else { "0" }
+                .Null => "\u{0001}NULL"
+            })
+        }
+        filters.push((name.clone(), move bucket))
+    }
+    move filters
 }
 
 priv fn rp_is_fixed_col(eqs: [(str, Vec<RpVal>)], col: str) -> bool {
@@ -1084,17 +1137,17 @@ priv fn rp_collect_cols(
 // Split out exactly one conjunct for the materialized list. Keep duplicate
 // restrictions on the same column and never lift terms through OR or NOT.
 priv fn split_lead(
-    node: RpWhereNode, lead: str, mut vals: Vec<RpVal>, mut visits: u64
+    node: RpWhereNode, lead: str, mut found: bool, mut visits: u64
 ) -> RpWhereNode {
     visits += 1u64
     match node {
-        .InArray { col, vals: list, partner, .. } if !partner && col == lead && vals.is_empty() && !list.is_empty() => {
-            vals = list.clone()
+        .InArray { col, vals: list, partner, .. } if !partner && col == lead && !found && !list.is_empty() => {
+            found = true
             .And { items: [] }
         }
         .And { items } => {
             let rest: Vec<RpWhereNode> = Vec.with_capacity(items.len())
-            for item in items { rest.push(split_lead(item, lead, mut vals, mut visits)) }
+            for item in items { rest.push(split_lead(item, lead, mut found, mut visits)) }
             .And { items: move rest }
         }
         _ => node.clone()
@@ -1199,7 +1252,14 @@ pub fn RpPlan.compile(
 
     // 4. Normalize equalities ONCE per plan (not per read registration!).
     let eqs: Vec<(str, Vec<RpVal>)> = []
-    rp_find_eq_values(q.condition, mut eqs)
+    let normalized = 0u64
+    let compiled_condition: Option<RpWhereNode> = match q.condition {
+        .Some(node) => .Some(normalize_condition(node, mut normalized))
+        .None => .None
+    }
+    let lists: Vec<(u64, u64)> = []
+    if compiled_condition is .Some(node) { rp_find_eq_values_node(node, mut eqs, mut lists) }
+    let filters = index_filters(eqs.view_of())
 
     // 5. Find lead `inArray` in a single pass and encode its JSON ONCE (even for count!).
     let lead_candidate = ""
@@ -1210,10 +1270,13 @@ pub fn RpPlan.compile(
         }
     }
     let lead_visits = 0u64
-    let lead_vals: Vec<RpVal> = []
+    let lead_vals = for (i, len) in lists {
+        if eqs[i].0 == lead_candidate { break eqs[i].1.slice(0u64, len) }
+    } else { [] }
     let residual: Option<RpWhereNode> = .None
-    if !lead_candidate.is_empty() && q.condition is .Some(node) {
-        let rest = split_lead(node, lead_candidate, mut lead_vals, mut lead_visits)
+    if !lead_vals.is_empty() && compiled_condition is .Some(node) {
+        let found = false
+        let rest = split_lead(node, lead_candidate, mut found, mut lead_visits)
         if lead_vals.len() > 1u64 { residual = .Some(move rest) }
     }
     let lead_col: Option<str> = if lead_vals.is_empty() { .None } else { .Some(lead_candidate) }
@@ -1372,9 +1435,9 @@ pub fn RpPlan.compile(
             lead_in_vals: move lead_vals,
             lead_in_json: lead_json,
             has_multi_value_lead: has_multi_lead,
-            lead_visits, residual: move residual,
+            lead_visits, compiled_condition: move compiled_condition, residual: move residual,
             list_encode_count: encode_count,
-            equality_normalize_count: 1u64,
+            equality_normalize_count: normalized, index_filters: move filters,
             template_key: tkey,
             probe_texts: [],
             probe_map_built: false,
@@ -1477,16 +1540,13 @@ priv fn rp_render_where(
     outer_alias: str,
     bindings: RpBindingMap,
     mut params: Vec<RpVal>,
-    mut exists_seq: u64
+    mut exists_seq: u64,
+    mut normalized: u64
 ) -> str {
     match node {
         .Eq { col, val, partner } => {
             let a = if partner { "p" } else { outer_alias }
-            let norm: RpVal = match val {
-                .Str { s } => .Str { s: normalize_lone_surrogates(s) }
-                other => RpVal.clone_val(other)
-            }
-            params.push(norm)
+            params.push(RpVal.clone_val(val))
             "$a.\"$col\" = ?"
         }
         .Ne { col, val, partner } => {
@@ -1520,22 +1580,14 @@ priv fn rp_render_where(
         .InArray { col, vals, partner, encoded_json: _ } => {
             let a = if partner { "p" } else { outer_alias }
             if vals.len() == 1u64 {
-                let norm: RpVal = match vals[0] {
-                    .Str { s } => .Str { s: normalize_lone_surrogates(s) }
-                    other => RpVal.clone_val(other)
-                }
-                params.push(norm)
+                params.push(RpVal.clone_val(vals[0]))
                 "$a.\"$col\" = ?"
             } else {
                 let qs = ""
                 for i in 0..vals.len() {
                     if i > 0u64 { qs = "$qs, " }
                     qs = "$qs?"
-                    let norm: RpVal = match vals[i] {
-                        .Str { s } => .Str { s: normalize_lone_surrogates(s) }
-                        other => RpVal.clone_val(other)
-                    }
-                    params.push(norm)
+                    params.push(RpVal.clone_val(vals[i]))
                 }
                 "$a.\"$col\" IN ($qs)"
             }
@@ -1549,7 +1601,7 @@ priv fn rp_render_where(
             let buf = "("
             for i in 0..items.len() {
                 if i > 0u64 { buf = "$buf AND " }
-                buf = "$buf${rp_render_where(items[i], outer_alias, bindings, mut params, mut exists_seq)}"
+                buf = "$buf${rp_render_where(items[i], outer_alias, bindings, mut params, mut exists_seq, mut normalized)}"
             }
             "$buf)"
         }
@@ -1558,7 +1610,7 @@ priv fn rp_render_where(
             let buf = "("
             for i in 0..items.len() {
                 if i > 0u64 { buf = "$buf OR " }
-                buf = "$buf${rp_render_where(items[i], outer_alias, bindings, mut params, mut exists_seq)}"
+                buf = "$buf${rp_render_where(items[i], outer_alias, bindings, mut params, mut exists_seq, mut normalized)}"
             }
             "$buf)"
         }
@@ -1566,7 +1618,7 @@ priv fn rp_render_where(
             if inner.is_empty() {
                 "1 = 1"
             } else {
-                "(NOT ${rp_render_where(inner[0], outer_alias, bindings, mut params, mut exists_seq)})"
+                "(NOT ${rp_render_where(inner[0], outer_alias, bindings, mut params, mut exists_seq, mut normalized)})"
             }
         }
         .Exists { set_name, matches, partner_outer, inner } => {
@@ -1583,7 +1635,7 @@ priv fn rp_render_where(
                 cond = "$cond$ea.\"${matches[i].0}\" = $oa.\"${matches[i].1}\""
             }
             if !inner.is_empty() {
-                let ic = rp_render_where(inner[0], ea, bindings, mut params, mut exists_seq)
+                let ic = rp_render_where(inner[0], ea, bindings, mut params, mut exists_seq, mut normalized)
                 cond = "$cond AND $ic"
             }
             "EXISTS (SELECT 1 FROM \"$tbl\" AS $ea WHERE $cond)"
@@ -1736,6 +1788,11 @@ priv fn rp_order_clause_unqualified(plan: RpPlan) -> str {
 /// Emits `SELECT` with seekable bounds BEFORE the condition, `BOUND_LIMIT` last,
 /// and `WITH l0(value) AS MATERIALIZED (...) UNION ALL` arms for multi-value leading lists.
 pub fn RpPlan.select(plan: RpPlan, range: RpRange, bindings: RpBindingMap) -> RpStatement {
+    let normalized = 0u64
+    plan.select_measured(range, bindings, mut normalized)
+}
+
+fn RpPlan.select_measured(plan: RpPlan, range: RpRange, bindings: RpBindingMap, mut normalized: u64) -> RpStatement {
     let params: Vec<RpVal> = []
     let from = rp_from_clause(plan, bindings)
     let cols = rp_select_cols(plan)
@@ -1757,7 +1814,7 @@ pub fn RpPlan.select(plan: RpPlan, range: RpRange, bindings: RpBindingMap) -> Rp
             }
             let eseq: u64 = 0u64
             if plan.residual is .Some(cond) {
-                extra_where.push(rp_render_where(cond, "t", bindings, mut params, mut eseq))
+                extra_where.push(rp_render_where(cond, "t", bindings, mut params, mut eseq, mut normalized))
             }
             let wc = if extra_where.is_empty() { "" } else { " WHERE ${rp_join_str(extra_where.view_of(), " AND ")}" }
             let lead_col = match plan.lead_in_col {
@@ -1784,8 +1841,8 @@ pub fn RpPlan.select(plan: RpPlan, range: RpRange, bindings: RpBindingMap) -> Rp
         if !b.is_empty() { clauses.push(b) }
     }
     let eseq: u64 = 0u64
-    if plan.query.condition is .Some(cond) {
-        clauses.push(rp_render_where(cond, "t", bindings, mut params, mut eseq))
+    if plan.compiled_condition is .Some(cond) {
+        clauses.push(rp_render_where(cond, "t", bindings, mut params, mut eseq, mut normalized))
     }
     let wc = if clauses.is_empty() { "" } else { " WHERE ${rp_join_str(clauses.view_of(), " AND ")}" }
     params.push(.Int { n: range.limit })
@@ -1799,9 +1856,10 @@ pub fn RpPlan.select(plan: RpPlan, range: RpRange, bindings: RpBindingMap) -> Rp
 pub fn RpPlan.count(plan: RpPlan, bindings: RpBindingMap) -> RpStatement {
     let params: Vec<RpVal> = []
     let from = rp_from_clause(plan, bindings)
+    let normalized = 0u64
     let eseq: u64 = 0u64
-    let wc = match plan.query.condition {
-        .Some(cond) => " WHERE ${rp_render_where(cond, "t", bindings, mut params, mut eseq)}"
+    let wc = match plan.compiled_condition {
+        .Some(cond) => " WHERE ${rp_render_where(cond, "t", bindings, mut params, mut eseq, mut normalized)}"
         .None => ""
     }
     RpStatement {
@@ -1855,9 +1913,10 @@ pub fn RpPlan.probe(
         let b = rp_render_bound(plan, th.view_of(), false, mut params)
         if !b.is_empty() { clauses.push(b) }
     }
+    let normalized = 0u64
     let eseq: u64 = 0u64
-    if plan.query.condition is .Some(cond) {
-        clauses.push(rp_render_where(cond, "t", bindings, mut params, mut eseq))
+    if plan.compiled_condition is .Some(cond) {
+        clauses.push(rp_render_where(cond, "t", bindings, mut params, mut eseq, mut normalized))
     }
     for i in 0..match_cols.len() {
         clauses.push("t.\"${match_cols[i]}\" = ?")
@@ -1887,9 +1946,10 @@ pub fn RpPlan.paired(
         let b = rp_render_bound(plan, th.view_of(), false, mut params)
         if !b.is_empty() { clauses.push(b) }
     }
+    let normalized = 0u64
     let eseq: u64 = 0u64
-    if plan.query.condition is .Some(cond) {
-        clauses.push(rp_render_where(cond, "t", bindings, mut params, mut eseq))
+    if plan.compiled_condition is .Some(cond) {
+        clauses.push(rp_render_where(cond, "t", bindings, mut params, mut eseq, mut normalized))
     }
     for i in 0..match_cols.len() {
         clauses.push("t.\"${match_cols[i]}\" = ?")
