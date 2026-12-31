@@ -6,12 +6,16 @@
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -30,6 +34,7 @@ static const uint8_t BP_IPC_FLAG_HAS_FD = 1u;
 static const size_t BP_IPC_HEADER_SIZE = 12u;
 static const uint32_t BP_IPC_MAX_FRAME_BYTES = 16u * 1024u * 1024u;
 static const size_t BP_IPC_CMSG_MAX_FDS = 4u;
+static const size_t BP_IPC_INITIAL_PAYLOAD_CAP = 4096u;
 static const uint64_t BP_IPC_WRITE_TIMEOUT_MS = 2000u;
 
 typedef struct BpRxPartial {
@@ -176,66 +181,262 @@ static int32_t wait_fd_event(int32_t fd, short events, bool has_deadline, uint64
  * 1. Listen / Accept / Connect with SO_PEERCRED verification
  * ============================================================================ */
 
-int32_t bp_chord_sock_listen(const uint8_t *path, uint64_t path_len, int32_t *out_fd) {
-    if (out_fd) *out_fd = -1;
-    if (!out_fd) return -EINVAL;
+static int open_socket_parent(const char *path, const char **name) {
+    const char *slash = strrchr(path, '/');
+    *name = slash ? slash + 1 : path;
+    if (**name == '\0') return -EINVAL;
 
-    struct sockaddr_un addr;
-    int32_t rc = fill_sockaddr_un(path, path_len, &addr);
-    if (rc < 0) return rc;
-
-    /* Cleanly detect stale sockets without clobbering active listeners or non-socket files. */
-    struct stat st;
-    if (lstat(addr.sun_path, &st) == 0) {
-        if (!S_ISSOCK(st.st_mode)) {
-            return -EEXIST;
-        }
-        int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-        if (probe < 0) return -errno;
-        int crc = connect(probe, (const struct sockaddr *)&addr, sizeof(addr));
-        int cerr = errno;
-        close(probe);
-        if (crc == 0 || cerr == EINPROGRESS || cerr == EAGAIN || cerr == EWOULDBLOCK || cerr == EACCES) {
-            return -EADDRINUSE;
-        }
-        if (cerr != ECONNREFUSED && cerr != ENOENT) {
-            return -cerr;
-        }
-        if (unlink(addr.sun_path) != 0 && errno != ENOENT) {
-            return -errno;
-        }
-    } else if (errno != ENOENT) {
-        return -errno;
+    char parent[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    if (!slash) {
+        strcpy(parent, ".");
+    } else {
+        size_t len = (size_t)(slash - path) + 1u;
+        memcpy(parent, path, len);
+        parent[len] = '\0';
     }
+    int fd = open(parent, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    return fd < 0 ? -errno : fd;
+}
 
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+static bool same_inode(const struct stat *a, const struct stat *b) {
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
+}
+
+static int lock_socket_path(int parent_fd, const char *name) {
+    /* The persistent sidecar is a filesystem name, so sun_path does not limit it. */
+    char lock_name[sizeof(((struct sockaddr_un *)0)->sun_path) + sizeof(".lock")];
+    (void)snprintf(lock_name, sizeof(lock_name), "%s.lock", name);
+    int flags = O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
+    int fd = openat(parent_fd, lock_name, flags | O_CREAT | O_EXCL, 0600);
+    bool created = fd >= 0;
+    if (fd < 0 && errno == EEXIST) fd = openat(parent_fd, lock_name, flags);
     if (fd < 0) return -errno;
 
-    /* Best-effort pre-bind mode restriction; authoritative 0600 chmod follows immediately. */
-    (void)fchmod(fd, (mode_t)0600);
+    struct stat st;
+    int err;
+    if (fstat(fd, &st) != 0) {
+        err = errno;
+        goto fail;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 ||
+        (st.st_mode & 07777 & ~0600) != 0) {
+        err = EACCES;
+        goto fail;
+    }
+    if (created && fchmod(fd, 0600) != 0) {
+        err = errno;
+        goto fail;
+    }
+    while (flock(fd, LOCK_EX) != 0) {
+        if (errno == EINTR) continue;
+        err = errno;
+        goto fail;
+    }
+    struct stat current;
+    if (fstatat(parent_fd, lock_name, &current, AT_SYMLINK_NOFOLLOW) != 0) {
+        err = errno;
+        goto fail;
+    }
+    if (!same_inode(&st, &current)) {
+        err = EAGAIN;
+        goto fail;
+    }
+    return fd;
 
-    if (bind(fd, (const struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        int err = errno;
-        close(fd);
-        return -err;
+fail:
+    close(fd);
+    return -err;
+}
+
+/* Callers hold the sidecar lock across the identity check and unlink. */
+static int unlink_socket_node(int parent_fd, const char *name, const struct stat *node) {
+    struct stat current;
+    if (fstatat(parent_fd, name, &current, AT_SYMLINK_NOFOLLOW) != 0) {
+        return errno == ENOENT ? 0 : -errno;
+    }
+    if (!S_ISSOCK(current.st_mode) || !same_inode(&current, node)) return -EADDRINUSE;
+    return unlinkat(parent_fd, name, 0) == 0 ? 0 : -errno;
+}
+
+static int clear_stale_socket(int parent_fd, const char *name, const struct sockaddr_un *addr) {
+    struct stat st;
+    if (fstatat(parent_fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        return errno == ENOENT ? 0 : -errno;
+    }
+    if (!S_ISSOCK(st.st_mode)) return -EEXIST;
+    int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (probe < 0) return -errno;
+    int rc = connect(probe, (const struct sockaddr *)addr, sizeof(*addr));
+    int err = errno;
+    close(probe);
+    if (rc == 0 || err == EINPROGRESS || err == EAGAIN || err == EWOULDBLOCK || err == EACCES) {
+        return -EADDRINUSE;
+    }
+    if (err != ECONNREFUSED && err != ENOENT) return -err;
+    if (st.st_uid != geteuid()) return -EACCES;
+    return unlink_socket_node(parent_fd, name, &st);
+}
+
+static int bind_socket_node(int parent_fd, const char *name, int32_t *out_fd, int32_t *out_node_fd) {
+    /* Bind inside a private directory on the same filesystem. The procfs path
+     * keeps the temporary address short regardless of the public path's length. */
+    char stage_dir[64];
+    (void)snprintf(stage_dir, sizeof(stage_dir), "/proc/self/fd/%d/.chord-XXXXXX", parent_fd);
+    if (!mkdtemp(stage_dir)) return -errno;
+
+    struct sockaddr_un stage_addr = { .sun_family = AF_UNIX };
+    (void)snprintf(stage_addr.sun_path, sizeof(stage_addr.sun_path), "%s/socket", stage_dir);
+    int fd = -1;
+    int node_fd = -1;
+    bool bound = false;
+    int rc = 0;
+    fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0 || bind(fd, (const struct sockaddr *)&stage_addr, sizeof(stage_addr)) != 0) {
+        rc = -errno;
+        goto done;
+    }
+    bound = true;
+    node_fd = open(stage_addr.sun_path, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (node_fd < 0) {
+        rc = -errno;
+        goto done;
     }
 
-    if (chmod(addr.sun_path, (mode_t)0600) != 0) {
-        int err = errno;
-        unlink(addr.sun_path);
-        close(fd);
-        return -err;
+    /* The filesystem inode differs from the socket fd's inode. Keeping it
+     * pinned prevents inode reuse across unlink/rebind until close. */
+    struct stat st;
+    if (fstat(node_fd, &st) != 0) {
+        rc = -errno;
+        goto done;
     }
-
-    if (listen(fd, 64) != 0) {
-        int err = errno;
-        unlink(addr.sun_path);
-        close(fd);
-        return -err;
+    if (!S_ISSOCK(st.st_mode) || st.st_uid != geteuid()) {
+        rc = -EACCES;
+        goto done;
     }
-
+    char pinned_path[64];
+    (void)snprintf(pinned_path, sizeof(pinned_path), "/proc/self/fd/%d", node_fd);
+    if (chmod(pinned_path, 0600) != 0 || listen(fd, 64) != 0 ||
+        renameat2(AT_FDCWD, stage_addr.sun_path, parent_fd, name, RENAME_NOREPLACE) != 0) {
+        rc = -errno;
+        goto done;
+    }
     *out_fd = fd;
-    return 0;
+    *out_node_fd = node_fd;
+
+done:
+    if (rc < 0) {
+        if (bound) (void)unlink(stage_addr.sun_path);
+        if (node_fd >= 0) close(node_fd);
+        if (fd >= 0) close(fd);
+    }
+    (void)rmdir(stage_dir);
+    return rc;
+}
+
+int32_t bp_chord_sock_listen_owned(const uint8_t *path, uint64_t path_len,
+                                   int32_t *out_fd, int32_t *out_node_fd, int32_t *out_parent_fd) {
+    if (out_fd) *out_fd = -1;
+    if (out_node_fd) *out_node_fd = -1;
+    if (out_parent_fd) *out_parent_fd = -1;
+    if (!out_fd || !out_node_fd) return -EINVAL;
+
+    struct sockaddr_un addr;
+    int rc = fill_sockaddr_un(path, path_len, &addr);
+    if (rc < 0) return rc;
+
+    const char *name;
+    int parent_fd = open_socket_parent(addr.sun_path, &name);
+    if (parent_fd < 0) return parent_fd;
+    int lock_fd = lock_socket_path(parent_fd, name);
+    if (lock_fd >= 0) {
+        rc = clear_stale_socket(parent_fd, name, &addr);
+        if (rc == 0) rc = bind_socket_node(parent_fd, name, out_fd, out_node_fd);
+        close(lock_fd);
+    } else {
+        rc = lock_fd;
+    }
+    if (rc == 0 && out_parent_fd) {
+        *out_parent_fd = parent_fd;
+    } else {
+        close(parent_fd);
+    }
+    return rc;
+}
+
+int32_t bp_chord_sock_listen(const uint8_t *path, uint64_t path_len, int32_t *out_fd) {
+    int32_t node_fd;
+    int32_t rc = bp_chord_sock_listen_owned(path, path_len, out_fd, &node_fd, NULL);
+    if (rc == 0) close(node_fd);
+    return rc;
+}
+
+void bp_chord_sock_close_listener(int32_t fd, int32_t node_fd, int32_t parent_fd,
+                                  const uint8_t *path, uint64_t path_len) {
+    struct sockaddr_un addr;
+    struct stat st;
+    if (fill_sockaddr_un(path, path_len, &addr) == 0 && fstat(node_fd, &st) == 0) {
+        const char *slash = strrchr(addr.sun_path, '/');
+        const char *name = slash ? slash + 1 : addr.sun_path;
+        int lock_fd = lock_socket_path(parent_fd, name);
+        if (lock_fd == -EMFILE || lock_fd == -ENFILE) {
+            /* The parent is already pinned, so close only needs one free slot. */
+            close(fd);
+            fd = -1;
+            lock_fd = lock_socket_path(parent_fd, name);
+        }
+        if (lock_fd >= 0) {
+            if (fd >= 0) close(fd);
+            fd = -1;
+            (void)unlink_socket_node(parent_fd, name, &st);
+            close(lock_fd);
+        }
+    }
+    close(parent_fd);
+    close(node_fd);
+    if (fd >= 0) close(fd);
+}
+
+/* The Blood regression runs the descriptor limit in a child so the test
+ * runner and other threads keep their normal limit. */
+int32_t bp_chord_sock_test_pin_exhaustion(const uint8_t *path, uint64_t path_len) {
+    pid_t pid = fork();
+    if (pid < 0) return -errno;
+    if (pid == 0) {
+        /* Leave three descriptor slots for the parent directory, lock, and
+         * listening socket. Opening the bound filesystem node must fail. */
+        struct rlimit limit = { .rlim_cur = 6, .rlim_max = 7 };
+        if (setrlimit(RLIMIT_NOFILE, &limit) != 0) _exit(1);
+        for (int inherited = 3; inherited < 6; inherited++) (void)close(inherited);
+        int32_t fd, node_fd, parent_fd;
+        int32_t rc = bp_chord_sock_listen_owned(path, path_len, &fd, &node_fd, &parent_fd);
+        if (rc != -EMFILE || fd != -1 || node_fd != -1 || parent_fd != -1) _exit(2);
+        for (int expected = 3; expected < 6; expected++) {
+            if (open("/dev/null", O_RDONLY | O_CLOEXEC) != expected) _exit(3);
+        }
+        for (int inherited = 3; inherited < 7; inherited++) (void)close(inherited);
+        limit.rlim_cur = 7;
+        if (setrlimit(RLIMIT_NOFILE, &limit) != 0) _exit(4);
+        if (bp_chord_sock_listen_owned(path, path_len, &fd, &node_fd, &parent_fd) != 0) _exit(5);
+        int fillers[4];
+        int count = 0;
+        while (count < 4) {
+            int filler = open("/dev/null", O_RDONLY | O_CLOEXEC);
+            if (filler < 0) break;
+            fillers[count++] = filler;
+        }
+        if (count == 4 || errno != EMFILE) _exit(6);
+        bp_chord_sock_close_listener(fd, node_fd, parent_fd, path, path_len);
+        for (int i = 0; i < count; i++) close(fillers[i]);
+        for (int expected = 3; expected < 7; expected++) {
+            if (open("/dev/null", O_RDONLY | O_CLOEXEC) != expected) _exit(7);
+        }
+        _exit(0);
+    }
+    int status;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -errno;
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -EIO;
 }
 
 int32_t bp_chord_sock_accept_expect_uid(int32_t listen_fd,
@@ -792,17 +993,21 @@ int32_t bp_chord_sock_recv_frame(int32_t fd,
         return rx_frame_failure(&cur, -EMSGSIZE);
     }
 
-    if (cur.payload_len > 0u) {
-        if (cur.payload_cap < (size_t)cur.payload_len) {
-            uint8_t *next = (uint8_t *)realloc(cur.payload, (size_t)cur.payload_len);
+    while (cur.payload_got < (size_t)cur.payload_len) {
+        if (cur.payload_got == cur.payload_cap) {
+            /* Grow only after receiving the previous chunk. An idle peer
+             * with a large header reserves at most the initial chunk. */
+            size_t cap = cur.payload_cap == 0u ? BP_IPC_INITIAL_PAYLOAD_CAP : cur.payload_cap * 2u;
+            if (cap > (size_t)cur.payload_len) cap = (size_t)cur.payload_len;
+            uint8_t *next = (uint8_t *)realloc(cur.payload, cap);
             if (!next) return rx_partial_save(&cur, -ENOMEM);
             cur.payload = next;
-            cur.payload_cap = (size_t)cur.payload_len;
+            cur.payload_cap = cap;
         }
         int32_t rc = recv_progress_cmsg(
             fd,
             cur.payload,
-            (size_t)cur.payload_len,
+            cur.payload_cap,
             &cur.payload_got,
             false,
             false,
@@ -814,6 +1019,8 @@ int32_t bp_chord_sock_recv_frame(int32_t fd,
             if (rc == -ETIMEDOUT) return rx_partial_save(&cur, rc);
             return rx_frame_failure(&cur, rc);
         }
+    }
+    if (cur.payload_len > 0u) {
         if ((uint64_t)cur.payload_len > buf_cap) {
             *out_len = (uint64_t)cur.payload_len;
             return rx_partial_save(&cur, -ENOBUFS);
