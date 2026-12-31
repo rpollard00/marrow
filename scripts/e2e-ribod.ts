@@ -1567,6 +1567,7 @@ async function main() {
   async function withLiveDaemon(
     check: (daemon: StartedDaemon, fixture: { dir: string; home: string; restart: () => Promise<StartedDaemon> }) => Promise<void>,
     prepare: (root: string) => string[] = () => [],
+    overrides: Record<string, string | undefined> = {},
   ) {
     const root = mkdtempSync(join(tmpdir(), "rbl-"));
     const dir = join(root, "data");
@@ -1578,6 +1579,7 @@ async function main() {
       XDG_CACHE_HOME: join(root, "cache"),
       XDG_DATA_HOME: join(root, "share"),
       PI_CODING_AGENT_DIR: join(root, "agent"),
+      ...overrides,
     };
     let running: StartedDaemon | undefined;
     try {
@@ -9191,6 +9193,326 @@ async function main() {
         const result = await peer.waitForMember<{ skills: ListedSkill[] }>(holdId, 0,
           value => value.skills?.[0]?.description === "New review.");
         deepEqual(descriptions(result), [["review", "New review."]]);
+      }),
+    );
+
+    // Batch 7 — upstream Roam prompt and Markdown document contracts.
+    async function withOwnerPeer(
+      port: number,
+      dir: string,
+      check: (peer: ChordWsClient) => Promise<void>,
+    ) {
+      const peer = await ChordWsClient.connect(port, await liveBrowserToken(port, dir));
+      try {
+        await peer.hello();
+        await check(peer);
+      } finally {
+        peer.close();
+      }
+    }
+
+    type Switches = Record<string, boolean>;
+    async function promptSwitchCommands(peer: ChordWsClient) {
+      const { holdId } = await peer.holdRaw("things", 1, "0000000000000000", {});
+      return async (method: string, args: Record<string, unknown>) =>
+        JSON.parse((await peer.call(holdId, 0, { method, ...args }))!);
+    }
+
+    function storedPromptSwitches(dir: string, thing: string): Switches | null {
+      const db = new Database(join(dir, "server", "store.sqlite"), { readonly: true });
+      try {
+        const row = db.query<{ sw_json: string }, [string]>(
+          "SELECT sw_json FROM roam_prompt_switches WHERE thing = ?",
+        ).get(thing);
+        return row ? JSON.parse(row.sw_json) : null;
+      } finally {
+        db.close();
+      }
+    }
+
+    const agentsSwitches = { serverGlobal: true, machineGlobal: true, workingFolder: true };
+    const resourceSwitches = { user: true, project: true };
+    const promptSwitchKinds = [
+      {
+        kind: "pi.prompt.agents-files",
+        make: ["[#3844] Making AGENTS.md settings fills the unspecified switches", { workingFolder: false }],
+        remove: "[#3845] Removing a nearer AGENTS.md setting deletes its switches",
+        restart: ["[#3846] AGENTS.md switches persist across a daemon restart", { machineGlobal: false }],
+        defaults: agentsSwitches,
+      },
+      {
+        kind: "pi.prompt.skills",
+        make: ["[#4035] Making skills settings fills the unspecified switch", { user: false }],
+        remove: "[#4036] Removing a nearer skills setting deletes its switches",
+        restart: ["[#4037] Skills switches persist across a daemon restart", { project: false }],
+        defaults: resourceSwitches,
+      },
+      {
+        kind: "pi.prompt.templates",
+        make: ["[#4138] Making template settings fills the unspecified switch", { user: false }],
+        remove: "[#4139] Removing a nearer template setting deletes its switches",
+        restart: ["[#4140] Template switches persist across a daemon restart", { project: false }],
+        defaults: resourceSwitches,
+      },
+    ] as const;
+
+    async function makePromptSwitches(peer: ChordWsClient, home: string, kind: string, switches: Switches) {
+      const { session: workspace } = await openParitySession(peer, home);
+      const command = await promptSwitchCommands(peer);
+      const { thing } = await command("prompt.switches.make", { kind, workspace, name: "Sandbox", switches });
+      assert(typeof thing === "string" && thing.length > 0, "the daemon did not make a prompt setting");
+      return { command, thing, workspace };
+    }
+
+    for (const { kind, make, remove, restart: kept, defaults } of promptSwitchKinds) {
+      await run(make[0], () => withLiveDaemon(async ({ port }, { dir, home }) => {
+        await withOwnerPeer(port, dir, async peer => {
+          const { thing } = await makePromptSwitches(peer, home, kind, make[1]);
+          deepEqual(storedPromptSwitches(dir, thing), { ...defaults, ...make[1] });
+        });
+      }));
+
+      await run(remove, () => withLiveDaemon(async ({ port }, { dir, home }) => {
+        await withOwnerPeer(port, dir, async peer => {
+          const { thing, command, workspace } = await makePromptSwitches(peer, home, kind, make[1]);
+          deepEqual(storedPromptSwitches(dir, thing), { ...defaults, ...make[1] });
+          deepEqual(await command("prompt.remove", { workspace, thing }), {});
+          deepEqual(storedPromptSwitches(dir, thing), null);
+        });
+      }));
+
+      await run(kept[0], () => withLiveDaemon(async ({ port }, { dir, home, restart }) => {
+        let thing = "";
+        const expected = { ...defaults, ...kept[1] };
+        await withOwnerPeer(port, dir, async peer => {
+          ({ thing } = await makePromptSwitches(peer, home, kind, kept[1]));
+          deepEqual(storedPromptSwitches(dir, thing), expected);
+        });
+        const next = await restart();
+        await withOwnerPeer(next.port, dir, async peer => {
+          const command = await promptSwitchCommands(peer);
+          deepEqual((await command("prompt.switches.config", { thing })).switches, expected);
+          deepEqual(storedPromptSwitches(dir, thing), expected);
+        });
+      }));
+    }
+
+    for (const { title, initial, expected } of [
+      {
+        title: "[#3851] Switching off working-folder AGENTS.md keeps both global switches on",
+        initial: {},
+        expected: { ...agentsSwitches, workingFolder: false },
+      },
+      {
+        title: "[#3852] Switching off working-folder AGENTS.md preserves a previous off switch",
+        initial: { machineGlobal: false },
+        expected: { ...agentsSwitches, machineGlobal: false, workingFolder: false },
+      },
+    ] satisfies { title: string; initial: Switches; expected: Switches }[]) {
+      await run(title, () => withLiveDaemon(async ({ port }, { dir, home }) => {
+        await withOwnerPeer(port, dir, async peer => {
+          const { command, thing, workspace } = await makePromptSwitches(peer, home, "pi.prompt.agents-files", initial);
+          deepEqual(storedPromptSwitches(dir, thing), { ...agentsSwitches, ...initial });
+          const result = await command("prompt.switches.configure", { workspace, thing, switches: { workingFolder: false } });
+          deepEqual(result.switches, expected);
+          deepEqual(storedPromptSwitches(dir, thing), expected);
+        });
+      }));
+    }
+
+    for (const { title, thing, before, change, written } of [
+      {
+        title: "[#3853] Applying Pi's AGENTS.md configuration reports each written switch",
+        thing: "pi-agents-files",
+        before: agentsSwitches,
+        change: { machineGlobal: false, workingFolder: false },
+        written: { machineGlobal: { kind: "written" }, workingFolder: { kind: "written" } },
+      },
+      {
+        title: "[#4041] Applying Pi's skills configuration writes only the configured switch",
+        thing: "pi-skills",
+        before: resourceSwitches,
+        change: { project: false },
+        written: { project: { kind: "written" } },
+      },
+    ]) {
+      await run(title, () => withLiveDaemon(async ({ port }, { dir }) => {
+        await withOwnerPeer(port, dir, async peer => {
+          const command = await promptSwitchCommands(peer);
+          deepEqual((await command("prompt.switches.config", { thing })).switches, before);
+          deepEqual(await command("prompt.policy.apply", { thing, switches: change }), written);
+          const expected = { ...before, ...change };
+          deepEqual((await command("prompt.switches.config", { thing })).switches, expected);
+          deepEqual(storedPromptSwitches(dir, thing), expected);
+        });
+      }));
+    }
+
+    const reviewTemplate = '---\ndescription: Review a change\nargument-hint: "[focus]"\n---\nReview $1 for ${2:-correctness}.\n';
+
+    async function withPromptRequest(check: (fixture: {
+      peer: ChordWsClient;
+      home: string;
+      work: string;
+      send: (text: string) => Promise<{ user: unknown; system: string }>;
+    }) => Promise<void>, prepare: (work: string) => void = () => {}) {
+      const model = createMockOpenAIServer();
+      try {
+        await withLiveDaemon(async ({ port }, { dir, home }) => {
+          await withOwnerPeer(port, dir, async peer => {
+            const work = join(home, "work");
+            mkdirSync(work);
+            prepare(work);
+            const { session, chat } = await openParitySession(peer, work);
+            const agent = await peer.hold("pi.sessions.agent", { session, thing: await findAgentThing(peer, session) });
+            let turn = 0;
+            const send = async (text: string) => {
+              const requestIndex = model.requests.length;
+              const reply = `Prompt fixture reply ${++turn}.`;
+              model.enqueue({ text: reply });
+              await peer.call(chat.holdId, 2, { parts: [text], to: "agent" });
+              await peer.waitForMember<ChatView>(chat.holdId, 1, view => JSON.stringify(view.entries).includes(reply));
+              await peer.waitForMember<{ rows: { run: { kind: string } }[] }>(
+                agent.holdId, 1, state => state.rows[0]?.run.kind === "idle", 12000, "conversation idle",
+              );
+              const messages = model.requests[requestIndex]?.messages;
+              assert(messages, "no provider request for this turn");
+              const user = messages.filter(message => message.role === "user").at(-1)?.content;
+              const system = messages.filter(message => message.role === "system").map(message => message.content).join("\n");
+              return { user, system };
+            };
+            await check({ peer, home, work, send });
+          });
+        }, undefined, {
+          PI_BASE_URL: model.baseUrl,
+          PI_ROAM_MODEL_CATALOG: new URL(model.baseUrl).origin,
+        });
+      } finally {
+        model.close();
+      }
+    }
+
+    function putReviewTemplate(root: string, text = reviewTemplate) {
+      return putSkillFixture(join(root, ".pi/prompts/review.md"), text);
+    }
+
+    for (const { title, text, expected } of [
+      { title: "[#4100] A live prompt expands every supplied template argument", text: "/review plan.md clarity", expected: "Review plan.md for clarity." },
+      { title: "[#4104] An unknown template name reaches the provider unchanged", text: "/unknown something", expected: "/unknown something" },
+      { title: "[#4105] A template name preceded by a space reaches the provider unchanged", text: " /review plan.md", expected: " /review plan.md" },
+    ]) {
+      await run(title, () => withPromptRequest(async ({ work, send }) => {
+        putReviewTemplate(work);
+        deepEqual((await send(text)).user, expected);
+      }));
+    }
+
+    await run("[#4106] A changed template is read from disk on the next send", () =>
+      withPromptRequest(async ({ work, send }) => {
+        const path = putReviewTemplate(work);
+        deepEqual((await send("/review draft")).user, "Review draft for correctness.");
+        writeFileSync(path, "Inspect $ARGUMENTS again.");
+        deepEqual((await send("/review the tests")).user, "Inspect the tests again.");
+      }),
+    );
+
+    await run("[#4109] Disabling project templates reveals the user's template of the same name", () =>
+      withPromptRequest(async ({ peer, work, home, send }) => {
+        putReviewTemplate(work, "Project review of $1.");
+        putSkillFixture(join(home, ".config/pi/prompts/review.md"), "User review of $1.");
+        deepEqual((await send("/review plan.md")).user, "Project review of plan.md.");
+        const { holdId } = await peer.hold("pi.prompt.templates", { thing: "pi.prompt.templates" });
+        await peer.call(holdId, 0, { project: false });
+        await peer.waitForMember(holdId, 2, value => value === false);
+        deepEqual((await send("/review plan.md")).user, "User review of plan.md.");
+      }),
+    );
+
+    await run("[#4110] The first message in a new session can expand a template", () =>
+      withPromptRequest(async ({ send }) => {
+        deepEqual((await send("/review naming")).user, "Review naming for correctness.");
+      }, work => { putReviewTemplate(work); }),
+    );
+
+    await run("[#4027] Switching off user skills keeps the project skill in the model request", () =>
+      withPromptRequest(async ({ peer, home, work, send }) => {
+        putListedSkill(work, ".pi/skills/review/SKILL.md", "Reviews the code.");
+        putListedSkill(home, ".config/pi/skills/commit/SKILL.md", "Writes commits.");
+        const before = (await send("First request")).system;
+        assert(before.includes("<name>review</name>") && before.includes("<name>commit</name>"), before);
+        const { holdId } = await peer.hold("pi.prompt.skills", { thing: "pi.prompt.skills" });
+        await peer.call(holdId, 0, { user: false });
+        await peer.waitForMember(holdId, 3, value => value === false);
+        const after = (await send("Second request")).system;
+        assert(after.includes("<name>review</name>") && !after.includes("<name>commit</name>"), after);
+      }),
+    );
+
+    await run("[#4029] Turning off project skills lets the model see the user's skill of the same name", () =>
+      withPromptRequest(async ({ peer, home, work, send }) => {
+        putListedSkill(work, ".pi/skills/review/SKILL.md", "Project review.");
+        const user = putListedSkill(home, ".config/pi/skills/review/SKILL.md", "User review.");
+        const { holdId } = await peer.hold("pi.prompt.skills", { thing: "pi.prompt.skills" });
+        await peer.call(holdId, 0, { project: false });
+        await peer.waitForMember(holdId, 2, value => value === false);
+        const { system } = await send("Review the changes");
+        assert(system.includes(`<location>${user}</location>`) && !system.includes("Project review."), system);
+      }),
+    );
+
+    await run("[#4031] A skill with model invocation disabled stays out of the model request", () =>
+      withPromptRequest(async ({ work, send }) => {
+        putListedSkill(work, ".pi/skills/review/SKILL.md", "Reviews the code.");
+        putSkillFixture(join(work, ".pi/skills/deploy/SKILL.md"),
+          "---\ndescription: Deploys the release.\ndisable-model-invocation: true\n---\nDeploy.\n");
+        const { system } = await send("Show available skills");
+        assert(system.includes("<name>review</name>") && !system.includes("deploy"), system);
+      }),
+    );
+
+    const planMarkdown = "# Plan\n\nShip the **first** step.\n";
+    async function withDocumentWorkspace(
+      check: (peer: ChordWsClient, workspace: number, dir: string) => Promise<void>,
+    ) {
+      await withLiveDaemon(async ({ port }, { dir }) => {
+        await withOwnerPeer(port, dir, async peer => {
+          const { holdId } = await peer.hold("pi.things.workspace", { workspace: "home" });
+          await check(peer, holdId, dir);
+        });
+      });
+    }
+
+    function storedMarkdown(dir: string, thing: string) {
+      const db = new Database(join(dir, "server", "store.sqlite"), { readonly: true });
+      try {
+        return db.query<{ markdown: string }, [string]>(
+          "SELECT markdown FROM roam_agent_docs WHERE doc_id = ?",
+        ).get(thing)?.markdown;
+      } finally {
+        db.close();
+      }
+    }
+
+    for (const { title, input, expected } of [
+      { title: "[#3277] The initial Markdown is readable as soon as a document make answers", input: { markdown: planMarkdown }, expected: planMarkdown },
+      { title: "[#3278] A document made without Markdown starts empty", input: {}, expected: "" },
+    ]) {
+      await run(title, () => withDocumentWorkspace(async (peer, workspace, dir) => {
+        const { thing } = JSON.parse((await peer.call(workspace, 1, { kind: documentKind, name: "Plan", input }))!);
+        const { holdId } = await peer.hold(documentKind, { thing });
+        deepEqual(JSON.parse((await peer.call(holdId, 1, {}))!).markdown, expected);
+        deepEqual(storedMarkdown(dir, thing), expected);
+      }));
+    }
+
+    await run("[#3279] A document make refuses a non-string Markdown value", () =>
+      withDocumentWorkspace(async (peer, workspace) => {
+        const failure = await peer.callExpectError(workspace, 1, {
+          kind: documentKind, name: "Number", input: { markdown: 1 },
+        });
+        assert(failure.includes("Invalid Markdown"), failure);
+        const list = await peer.hold("pi.things.things-list", { workspace: "home", kind: documentKind, from: "here" });
+        deepEqual(peer.getMember<{ rows: unknown[] }>(list.holdId, 0).rows, []);
       }),
     );
 
