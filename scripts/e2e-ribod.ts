@@ -23,6 +23,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -1117,6 +1118,7 @@ function runCli(bin: string, args: string[], env: Record<string, string | undefi
 
 interface StartedDaemon {
   proc: ChildProcess;
+  exited: Promise<void>;
   port: number;
   pid: number;
   readyLine: string;
@@ -1163,6 +1165,7 @@ async function startDaemonWithReadyFd(
     assert(parsed.pid === proc.pid, `Invalid ready pid: ${readyLine}`);
     return {
       proc,
+      exited,
       port: parsed.port,
       pid: parsed.pid,
       readyLine,
@@ -1171,6 +1174,10 @@ async function startDaemonWithReadyFd(
     };
   } catch (err) {
     if (proc.pid !== undefined) {
+      if (proc.exitCode === null && proc.signalCode === null) {
+        proc.kill("SIGTERM");
+        await waitWithDeadline(exited, "daemon shutdown after failed startup", 5000).catch(() => undefined);
+      }
       if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
       await exited;
     }
@@ -1190,6 +1197,30 @@ async function waitForExit(proc: ChildProcess, timeoutMs = 5000): Promise<number
       resolve(code);
     });
   });
+}
+
+async function stopLiveDaemon({ proc, exited }: StartedDaemon) {
+  try {
+    if (proc.exitCode === null && proc.signalCode === null) {
+      proc.kill("SIGTERM");
+      await waitWithDeadline(exited, "daemon shutdown", 5000).catch(() => undefined);
+    }
+  } finally {
+    if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
+    await exited;
+  }
+}
+
+async function waitWithDeadline<T>(work: Promise<T>, label: string, timeoutMs = 10000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), timeoutMs);
+    });
+    return await Promise.race([work, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function withSessionFixture(
@@ -1222,6 +1253,7 @@ async function withSessionFixture(
       daemon.proc.kill("SIGKILL");
       await waitForExit(daemon.proc);
     }
+    await stopLiveDaemon(daemon);
     assert(stopped.status === 0 && exit === 0, `fixture stop failed: ${stopped.stderr}`);
   }
 }
@@ -1510,6 +1542,56 @@ async function main() {
     await peer.call(things.holdId, 1, { method: "places.create", id: placeId, name: "Uploads", directory: home });
     const files = await peer.hold("pi.files.files", { machine: "local" });
     return { things, placeId, folder, files };
+  }
+
+  async function withLiveDaemon(
+    check: (daemon: StartedDaemon, fixture: { dir: string; home: string; restart: () => Promise<StartedDaemon> }) => Promise<void>,
+    prepare: (root: string) => string[] = () => [],
+  ) {
+    const root = mkdtempSync(join(tmpdir(), "rbl-"));
+    const dir = join(root, "data");
+    const home = join(root, "home");
+    const env = {
+      ...baseEnv,
+      HOME: home,
+      XDG_CONFIG_HOME: join(root, "config"),
+      XDG_CACHE_HOME: join(root, "cache"),
+      XDG_DATA_HOME: join(root, "share"),
+      PI_CODING_AGENT_DIR: join(root, "agent"),
+    };
+    let running: StartedDaemon | undefined;
+    try {
+      mkdirSync(home);
+      const extra = prepare(root);
+      const restart = async () => {
+        if (running) await stopLiveDaemon(running);
+        running = await startDaemonWithReadyFd(bin, ["--dir", dir, "--home", home, "--port", "0", ...extra], env);
+        return running;
+      };
+      await check(await restart(), { dir, home, restart });
+    } finally {
+      try {
+        if (running) await stopLiveDaemon(running);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+  }
+
+  const getLive = (port: number, path: string, init?: RequestInit) =>
+    fetch(`http://127.0.0.1:${port}${path}`, { signal: AbortSignal.timeout(10000), ...init });
+
+  async function liveBrowserToken(port: number, dir: string): Promise<string> {
+    const { token: link } = JSON.parse(await unixExchange(join(dir, "server.sock"), { kind: "owner-link" }));
+    const response = await getLive(port, "/_pi-roam/sign-in/owner/", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: link }),
+    });
+    assert(response.status === 200, `owner sign-in returned ${response.status}`);
+    const { token } = await response.json() as { token: string };
+    assert(typeof token === "string" && token.length > 0, "owner sign-in did not return a token");
+    return token;
   }
 
   try {
@@ -4713,6 +4795,16 @@ async function main() {
         }));
         const policy = join(dir, "policy.json");
         writeFileSync(policy, JSON.stringify({ plugins: { required } }), { mode: 0o600 });
+        if (required.length) {
+          // An owner's copy cannot satisfy a device requirement. Install this copy through the admin source.
+          const adminRoot = join(dir, "admin-plugins");
+          mkdirSync(adminRoot);
+          chmodSync(adminRoot, 0o755);
+          const adminPlugin = join(adminRoot, "board");
+          renameSync(plugin, adminPlugin);
+          chmodSync(adminPlugin, 0o755);
+          writeFileSync(policy, JSON.stringify({ plugins: { required, sources: [adminRoot] } }));
+        }
         const pd = await startDaemonWithReadyFd(bin, ["--dir", dir, "--port", "0", "--policy", policy], baseEnv);
         try {
           counts.push(JSON.parse((await rawHttpGet(pd.port, "/health")).body).plugins);
@@ -7699,6 +7791,230 @@ async function main() {
       const fullPatch = JSON.parse((await client!.call(vcs.holdId, 4, { at, range: { from: "working", to: "working" }, path: "ctx.txt", full: true }))!);
       assert(!shortPatch.text.includes("line-1\n") && fullPatch.text.includes("line-1\n"), JSON.stringify({ shortPatch, fullPatch }));
     });
+
+    await run("[#1887] The plugin-switch socket command refuses invalid switch arguments", async () => {
+      const answer = JSON.parse(await unixExchange(join(dataDir, "server.sock"), {
+        kind: "command", name: "plugin-switch", args: { plugins: [], on: false },
+      }));
+      assert(answer.ok === false && /^pi-roam: not a switch: /.test(answer.lines?.[0] ?? ""), JSON.stringify(answer));
+    });
+
+    await run("[#5945] Revoking one browser sign-in closes its WebSocket and leaves the other connected", async () => {
+      const unauthenticated = await rawHttpGet(daemon!.port, "/chord", {
+        Connection: "Upgrade",
+        Upgrade: "websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Protocol": "pi-roam",
+        "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+      });
+      assert(unauthenticated.status === 401, `tokenless WebSocket returned ${unauthenticated.status}`);
+      const laptop = await anotherBrowser();
+      try {
+        const phone = await anotherBrowser();
+        try {
+          assert(laptop.signIn !== phone.signIn, "the two browsers share a sign-in");
+          assert(laptop.ws.selectedProtocol === "pi-roam" && phone.ws.selectedProtocol === "pi-roam", "wrong link protocol");
+          const mine = await phone.ws.hold("pi.sign-in.mine");
+          type SignIns = { rows: { signIn: string }[] };
+          const has = (list: SignIns, id: string) => list.rows.some(row => row.signIn === id);
+          const before = phone.ws.getMember<SignIns>(mine.holdId, 0);
+          assert(has(before, laptop.signIn) && has(before, phone.signIn), "the two sign-ins are not listed for the same person");
+          assert(await phone.ws.call(mine.holdId, 2, { signIn: laptop.signIn }) === "true", "revocation failed");
+          await waitWithDeadline(laptop.ws.closePromise, "revoked browser to close");
+          await phone.ws.waitForMember<SignIns>(mine.holdId, 0, list => !has(list, laptop.signIn) && has(list, phone.signIn));
+          await phone.ws.ping();
+        } finally {
+          phone.ws.close();
+        }
+      } finally {
+        laptop.ws.close();
+      }
+    });
+
+    await run("[#5946] WebSocket answers the link subprotocol the client offered", async () => {
+      const token = await liveBrowserToken(daemon!.port, dataDir);
+      for (const offered of ["pi-roam", "another"]) {
+        const socket = new WebSocket(`ws://127.0.0.1:${daemon!.port}/chord`, [offered, `pi.token.${token}`]);
+        const closed = new Promise<void>(resolve => socket.addEventListener("close", () => resolve(), { once: true }));
+        try {
+          await waitWithDeadline(new Promise<void>((resolve, reject) => {
+            socket.addEventListener("open", () => resolve(), { once: true });
+            socket.addEventListener("error", () => reject(new Error(`WebSocket refused ${offered}`)), { once: true });
+          }), `WebSocket to open with ${offered}`);
+          assert(socket.protocol === offered, `expected ${offered} as the selected protocol`);
+        } finally {
+          socket.close();
+          await waitWithDeadline(closed, "WebSocket to close");
+        }
+      }
+    });
+
+    await run("[#5947] Signed-out clients can load the page and script, and a cookie alone is anonymous", () =>
+      withLiveDaemon(async ({ port }, { dir }) => {
+        const response = await getLive(port, "/");
+        assert(response.status === 200, `anonymous page returned ${response.status}`);
+        const path = (await response.text()).match(/<script\s+src="(\/_chord\/web\/[^"/]+\.js)"/)?.[1];
+        assert(path, "page did not name its script");
+        const script = await getLive(port, path);
+        assert(script.status === 200 && (await script.text()).length > 0, "anonymous script was unavailable");
+        const token = await liveBrowserToken(port, dir);
+        const cookie = await getLive(port, "/_pi-roam/signed-in", { headers: { cookie: `p3.sign-in=${token}` } });
+        assert(cookie.status === 401, `cookie-only request returned ${cookie.status}`);
+        const bearer = await getLive(port, "/_pi-roam/signed-in", { headers: { authorization: `Bearer ${token}` } });
+        assert(bearer.status === 200, `the same token as a bearer returned ${bearer.status}`);
+      }),
+    );
+
+    await run("[#8449] Installable assets load anonymously with their upstream media and cache headers", () =>
+      withLiveDaemon(async ({ port }) => {
+        const paths = [
+          ["/manifest.webmanifest", "application/manifest+json"],
+          ["/icons/favicon.svg", "image/svg+xml"],
+          ["/icons/apple-touch-icon.png", "image/png"],
+          ["/icons/icon-192.png", "image/png"],
+          ["/icons/icon-512.png", "image/png"],
+          ["/apple-touch-icon.png", "image/png"],
+          ["/apple-touch-icon-precomposed.png", "image/png"],
+          ["/sw.js", "text/javascript; charset=utf-8"],
+        ];
+        for (const [path, type] of paths) {
+          const response = await getLive(port, path);
+          const worker = path === "/sw.js";
+          const cache = worker ? "no-cache" : "public, max-age=86400";
+          assert(response.status === 200, `${path} returned ${response.status}`);
+          assert(response.headers.get("content-type") === type, `${path} expected ${type}`);
+          assert(response.headers.get("cache-control") === cache, `${path} expected ${cache}`);
+          const bytes = await response.arrayBuffer();
+          assert(bytes.byteLength > 0, `${path} was empty`);
+          if (worker) {
+            assert(/addEventListener\("fetch"/.test(dec.decode(bytes)), "service worker has no fetch handler");
+            assert(!/\bsandbox\b/.test(response.headers.get("content-security-policy") ?? ""), "service worker is sandboxed");
+          }
+        }
+      }),
+    );
+
+    await run("[#8450] The installable manifest names Pi Roam and its PNGs declare their actual sizes", () =>
+      withLiveDaemon(async ({ port }) => {
+        const response = await getLive(port, "/manifest.webmanifest");
+        assert(response.status === 200, `manifest returned ${response.status}`);
+        const manifest = await response.json() as {
+          name: string; start_url: string; display: string;
+          icons: { src: string; sizes: string; type: string; purpose: string }[];
+        };
+        assert(manifest.name === "Pi Roam" && manifest.start_url === "/" && manifest.display === "standalone", JSON.stringify(manifest));
+        assert(manifest.icons.map(icon => icon.purpose).join() === "any,any,maskable", "unexpected manifest icon purposes");
+        for (const icon of manifest.icons) {
+          const response = await getLive(port, icon.src);
+          assert(response.status === 200 && response.headers.get("content-type") === icon.type, `${icon.src} unavailable`);
+          const png = Buffer.from(await response.arrayBuffer());
+          assert(png.length >= 24 && png.subarray(0, 8).toString("hex") === "89504e470d0a1a0a" &&
+            png.toString("ascii", 12, 16) === "IHDR", `${icon.src} has no PNG header`);
+          assert(`${png.readUInt32BE(16)}x${png.readUInt32BE(20)}` === icon.sizes, `${icon.src} does not match ${icon.sizes}`);
+        }
+      }),
+    );
+
+    await run("[#8451] The page head names the manifest, icons, theme colours, and base bundle", () =>
+      withLiveDaemon(async ({ port }) => {
+        const page = await getLive(port, "/");
+        assert(page.status === 200, `page returned ${page.status}`);
+        const head = (await page.text()).match(/<head>[\s\S]*?<\/head>/)?.[0];
+        assert(head, "page has no head");
+        for (const tag of [
+          '<link rel="manifest" href="/manifest.webmanifest?v=3">',
+          '<link rel="icon" href="/icons/favicon.svg" type="image/svg+xml">',
+          '<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">',
+          '<meta name="color-scheme" content="light dark">',
+          '<meta name="theme-color" media="(prefers-color-scheme: light)" content="#fcfcfc">',
+          '<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#1b1b1b">',
+          '<meta name="apple-mobile-web-app-title" content="Pi Roam">',
+        ]) {
+          assert(head.includes(tag), `missing ${tag}`);
+        }
+        assert(/src="\/_chord\/web\/base\.[^"/]+\.js"/.test(head), "the page did not name the base bundle for the worker");
+      }),
+    );
+
+    await run("[#8452] The workspace page CSP permits the same-origin manifest and service worker", () =>
+      withLiveDaemon(async ({ port }) => {
+        const response = await getLive(port, "/w/pi");
+        assert(response.status === 200, `workspace page returned ${response.status}`);
+        const policy = response.headers.get("content-security-policy") ?? "";
+        const directives = new Map(policy.split(";").map(directive => {
+          const [name, ...sources] = directive.trim().split(/\s+/);
+          return [name, sources] as const;
+        }));
+        assert(directives.get("manifest-src")?.join() === "'self'", `unexpected manifest-src in ${policy}`);
+        assert(directives.get("worker-src")?.join() === "'self'", `unexpected worker-src in ${policy}`);
+        await response.body?.cancel();
+      }),
+    );
+
+    await run("[#9597] Concurrent stop requests release the data directory for another daemon", () =>
+      withLiveDaemon(async (first, { dir, restart }) => {
+        const socket = join(dir, "server.sock");
+        const stop = { kind: "command", name: "stop" };
+        const replies = await Promise.allSettled([unixExchange(socket, stop), unixExchange(socket, stop)]);
+        assert(replies.some(reply => reply.status === "fulfilled" && JSON.parse(reply.value).value === "stopping"),
+          "the daemon did not acknowledge either stop request");
+        await waitWithDeadline(first.exited, "the first daemon to exit");
+        assert(first.exitCode() === 0, `first daemon exit code was ${first.exitCode()}`);
+        assert(!existsSync(join(dir, "port.json")) && !existsSync(socket) && !existsSync(join(dir, "chord.sock")),
+          "the first daemon left its port file or sockets behind");
+        const next = await restart();
+        const health = await getLive(next.port, "/health");
+        assert(health.status === 200 && (await health.json()).ok === true, "replacement daemon did not start on the same data directory");
+      }),
+    );
+
+    await run("[#11669] A session below This device's home reads a relative file from its own working folder", () =>
+      withParityModel(async ({ peer, home }, model) => {
+        const folder = join(home, "webshop");
+        mkdirSync(folder);
+        const note = "hello from the webshop";
+        writeFileSync(join(folder, "note.txt"), note);
+        writeFileSync(join(home, "note.txt"), "wrong working folder");
+        const { chat } = await openParitySession(peer, folder);
+        model.enqueue(
+          { toolCalls: [{ id: "read-webshop-note", name: "read", args: { path: "note.txt" } }] },
+          { text: "Read it." },
+        );
+        await peer.call(chat.holdId, 2, { parts: ["Read the note."], to: "agent" });
+        await peer.waitForMember<{ entries: unknown[] }>(
+          chat.holdId, 1, view => JSON.stringify(view.entries).includes("Read it."), 15000,
+        );
+        const toolResults = model.requests.at(-1)!.messages.filter(message => message.role === "tool");
+        assert(toolResults.length === 1 && toolResults[0].tool_call_id === "read-webshop-note", "missing read tool result");
+        assert(toolResults[0].content === note, `unexpected relative read result: ${JSON.stringify(toolResults[0].content)}`);
+      }),
+    );
+
+    await run("[#11670] Files under This device's home list, read, and complete with canonical paths", () =>
+      withParityFixture(async ({ peer, home, dir }) => {
+        const src = join(home, "src");
+        mkdirSync(src);
+        const app = join(src, "app.ts");
+        writeFileSync(app, "export {};\n");
+        const files = await peer.hold("pi.files.files", { workspace: "home", machine: "local" });
+        const location = peer.getMember<{ kind: string; home: string; scratch: string }>(files.holdId, 1);
+        assert(location.kind === "found" && location.home === home && location.scratch === join(dir, "scratch"), JSON.stringify(location));
+        const folder = await peer.hold("pi.files.folder", {
+          workspace: "home", machine: "local", path: home, folders: false, hidden: true, screen: "s1",
+        });
+        const status = peer.getMember<{ kind: string; count: number }>(folder.holdId, 1);
+        const { rows } = peer.getMember<{ rows: { name: string; path: string; kind: string }[] }>(folder.holdId, 0);
+        assert(status.kind === "read" && status.count === 1, JSON.stringify(status));
+        assert(rows.length === 1 && rows[0].name === "src" && rows[0].path === src && rows[0].kind === "directory", JSON.stringify(rows));
+        const read = JSON.parse((await peer.call(files.holdId, 9, { path: app }))!);
+        assert(read.kind === "text" && read.text === "export {};\n" && read.size === 11, JSON.stringify(read));
+        const info = JSON.parse((await peer.call(files.holdId, 5, { path: app }))!);
+        assert(info.kind === "file" && info.path === app, JSON.stringify(info));
+        for (const path of [src, `${home}/./src//`]) {
+          const result = JSON.parse((await peer.call(files.holdId, 1, { folder: path, prefix: "ap" }))!);
+          assert(result.folder === src && result.entries.length === 1 &&
+            result.entries[0].name === "app.ts" && result.entries[0].kind === "file", JSON.stringify(result));
+        }
+      }),
+    );
 
     await run("71. POST /_pi-roam/sign-out revokes token (204) & closes active WS", async () => {
       const so = await fetch(`http://127.0.0.1:${daemon!.port}/_pi-roam/sign-out`, {
