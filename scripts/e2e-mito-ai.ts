@@ -66,6 +66,7 @@ interface MockTurn {
   rawSse?: string[];
   holdStreamMs?: number;
   headerDelayMs?: number;
+  headerGate?: Promise<void>;
   frameDelayMs?: number;
   /** OpenAI Responses encrypted reasoning replay payload on output_item.done. */
   reasoningEncrypted?: string;
@@ -237,6 +238,7 @@ function createMockAiServer() {
       }
 
       const turn = queue.shift() ?? { text: "mock default response" };
+      if (turn.headerGate) await turn.headerGate;
       if (turn.headerDelayMs) await Bun.sleep(turn.headerDelayMs);
 
       if (turn.httpStatus !== undefined) {
@@ -5179,6 +5181,60 @@ async function main() {
         return "the provider settings applied a real response-header deadline";
       }, { settingsRaw: timeoutSettings });
     }
+
+    await runScenario("140a. Codex distinguishes a header timeout from caller cancellation", async (env) => {
+      const headers = Promise.withResolvers<void>();
+      mock.setTurns([{ headerGate: headers.promise, text: "Unexpected reply" }]);
+      try {
+        const res = await runMito(bin, codexArgs("Stall before headers"), env);
+        const message = lastAssistant(parseJsonLines(res.stdout));
+        assert(res.code !== 0 && mock.requests.length === 1 && messageStopReason(message) === "error" &&
+          String(message.errorMessage).includes("response headers timed out after 150ms"), JSON.stringify(message));
+      } finally {
+        headers.resolve();
+      }
+
+      const pending = Promise.withResolvers<void>();
+      mock.reset();
+      mock.setTurns([{ headerGate: pending.promise, text: "Unexpected reply" }]);
+      writeFileSync(env.settingsJsonPath, JSON.stringify({
+        ...JSON.parse(timeoutSettings),
+        retry: { enabled: false, provider: { maxRetries: 0, timeoutMs: 10_000 } },
+      }));
+      const rpc = new RpcClient(bin, modelArgs("s5-codex", "gpt-5.5", ["--mode", "rpc"]), env);
+      try {
+        rpc.send({ id: "timeout-prompt", type: "prompt", message: "Cancel before headers" });
+        assert((await rpc.waitForResponse("timeout-prompt")).success === true, "prompt rejected");
+        await waitUntil(() => mock.requests.length === 1, 5_000, "request awaiting headers");
+        rpc.send({ id: "timeout-abort", type: "abort" });
+        assert((await rpc.waitForResponse("timeout-abort")).success === true, "abort rejected");
+        const end = await rpc.waitFor((ev) => ev.type === "agent_end", "aborted turn");
+        assert(end.aborted === true && !JSON.stringify(end).includes("headers timed out"), JSON.stringify(end));
+        return "the same stalled response produced a timeout error or an aborted turn";
+      } finally {
+        pending.resolve();
+        await rpc.close();
+      }
+    }, { settingsRaw: timeoutSettings });
+
+    await runScenario("140b. Codex starts a new header deadline after retry backoff", async (env) => {
+      mock.setTurns([
+        { httpStatus: 500, retryAfterMs: "1500" },
+        { text: "Retry received a fresh deadline" },
+      ]);
+      const res = await runMito(bin, codexArgs("Retry after backoff"), env);
+      const message = lastAssistant(parseJsonLines(res.stdout));
+      assert(res.code === 0 && messageStopReason(message) === "stop" &&
+        messageText(message) === "Retry received a fresh deadline", JSON.stringify(message));
+      assert(mock.requests.length === 2 && mock.requests[0].rawBody === mock.requests[1].rawBody,
+        "expected one retry with the original request body");
+      const delay = mock.requests[1].receivedAt - mock.requests[0].receivedAt;
+      assert(delay >= 1000, `expected at least 1000ms between requests, got ${delay}ms`);
+      return `the provider replied after a ${Math.round(delay)}ms retry delay`;
+    }, { settingsRaw: JSON.stringify({
+      ...JSON.parse(timeoutSettings),
+      retry: { enabled: false, provider: { maxRetries: 1, maxRetryDelayMs: 2_000, timeoutMs: 750 } },
+    }) });
 
     await runScenario("141. Google Interactions keeps streaming after the header deadline", async (env) => {
       mock.setTurns([{ ...interactionAnswer("Slow but valid"), frameDelayMs: 200 }]);
