@@ -872,6 +872,11 @@ priv layer R4FinishTurnHook(
         ToolResultHookOutcome {}
     }
 
+    fn prepare_next_turn(_turn_index: u32, _context_messages: Vec<marrow.mito_ai.Message>) -> NextTurnSnapshot {
+        trace.with_mutex { mut events => events.push("prepare_next_turn") }
+        NextTurnSnapshot {}
+    }
+
     fn finish_turn(
         turn_index: u32,
         message: marrow.mito_ai.AssistantMessage,
@@ -912,14 +917,36 @@ priv layer R4CountingQueue(
     }
 }
 
-priv layer R4ParallelExec: ParallelToolExecutor {
-    fn execute_call(tool_call_id: str, tool_name: str, args_json: str) -> ToolDispatchResult {
-        let _ = tool_name
+priv layer R4SequentialExec(trace: std.sync.Shared<std.sync.Mutex<Vec<str>>>): ParallelToolExecutor {
+    fn execute_call(tool_call_id: str, _tool_name: str, _args_json: str) -> ToolDispatchResult {
+        trace.with_mutex { mut ids => ids.push(tool_call_id.clone()) }
+        ToolDispatchResult { content: [] }
+    }
+}
+
+priv layer R4ParallelExec(second_finished: std.sync.Channel<bool>): ParallelToolExecutor {
+    fn execute_call(tool_call_id: str, _tool_name: str, args_json: str) -> ToolDispatchResult {
+        if tool_call_id == "c1" {
+            assert (try second_finished.recv()) == .Ok(true)
+        }
+        if tool_call_id == "c2" {
+            assert second_finished.try_send(true).is_ok()
+        }
         ToolDispatchResult { content: [.Text { text: "$tool_call_id:$args_json" }] }
     }
 }
 
-test "parity(agent): [agent-loop.test.ts] finish_turn action:end stops after tool results and skips queue polling" {
+priv layer R4FinishObserver(trace: std.sync.Shared<std.sync.Mutex<Vec<str>>>): SessionObserver {
+    fn on_event(ev: SessionEvent) -> () {
+        match ev {
+            .MessageEnd { message: .ToolResult { .. } } => trace.with_mutex { mut events => events.push("message_end:toolResult") }
+            .TurnEnd { .. } => trace.with_mutex { mut events => events.push("turn_end") }
+            _ => ()
+        }
+    }
+}
+
+priv fn r4_run_finished_turn() -> (Vec<SessionEvent>, Vec<str>, u64, u64, u64) needs { std.sys.Fs, std.sys.Clock } {
     let m = r4_model()
     let turn1 = marrow.mito_ai.AssistantMessage {
         content: [.ToolCall { id: "tool-1", name: "noop", arguments_json: "{}" }],
@@ -949,13 +976,12 @@ test "parity(agent): [agent-loop.test.ts] finish_turn action:end stops after too
     }
 
     provide {
-        std.sys.Host,
         marrow.mito_ai.ScriptedTransport(scripted),
         marrow.mito_ai.NoopAbortSignal,
         R4CountingQueue(steer_polls, follow_polls),
         R4FinishTurnHook(.Some(.End), trace),
         R4NoopTool,
-        NoopObserver,
+        R4FinishObserver(trace),
     } {
         let store = SessionStore.in_memory("r4-ft-end", "/tmp", "2026-12-29T00:00:00Z")
         let eng = SessionEngine.new(
@@ -966,15 +992,31 @@ test "parity(agent): [agent-loop.test.ts] finish_turn action:end stops after too
             store
         )
         let events: Vec<SessionEvent> = []
-        let .Ok(_) = try eng.prompt_live_with_hooks("run", "2026-12-29T00:00:01Z", mut events) else {
-            assert false
-            return
-        }
-        // Only 1 turn executed; queues were NOT polled because finish_turn returned End
-        assert steer_polls.with_mutex { n => n } == 0u64
-        assert follow_polls.with_mutex { n => n } == 0u64
-        let calls = trace.with_mutex { v => v.clone() }
-        assert calls == ["finish_turn:tr=1:ctx=3"]
+        assert (try eng.prompt_live_with_hooks("run", "2026-12-29T00:00:01Z", mut events)).is_ok()
+        (
+            events,
+            trace.with_mutex { v => v.clone() },
+            steer_polls.with_mutex { n => n },
+            follow_polls.with_mutex { n => n },
+            scripted.with_mutex { state => state.captured_requests.len() },
+        )
+    }
+}
+
+test "parity: [agent-loop.test.ts] #11874 runs finishTurn after tool-result messages and before turn_end" {
+    provide { std.sys.Host } {
+        let (_, trace, _, _, _) = r4_run_finished_turn()
+        assert trace == ["message_end:toolResult", "finish_turn:tr=1:ctx=3", "turn_end"]
+    }
+}
+
+test "parity: [agent-loop.test.ts] #11875 action:end skips queue polling and next-turn preparation" {
+    provide { std.sys.Host } {
+        let (events, trace, steering, follow_up, requests) = r4_run_finished_turn()
+        assert steering == 0u64
+        assert follow_up == 0u64
+        assert requests == 1u64
+        assert !trace.contains("prepare_next_turn")
         let turn_ends: u64 = 0u64
         for ev in events {
             if ev is .TurnEnd { .. } { turn_ends = turn_ends + 1u64 }
@@ -983,26 +1025,49 @@ test "parity(agent): [agent-loop.test.ts] finish_turn action:end stops after too
     }
 }
 
-test "parity(agent): [agent-loop.test.ts] resolve_batch_execution_mode and execute_tool_batch_in_order preserve source order" {
-    assert resolve_batch_execution_mode(
-        ["read", "grep"],
-        [("read", .Parallel), ("grep", .Parallel)],
-        .Sequential
-    ) == .Parallel
-    assert resolve_batch_execution_mode(
+test "parity: [agent-loop.test.ts] #11883 action:end receives finalized turn context and stops before queue polling" {
+    provide { std.sys.Host } {
+        let (_, trace, steering, follow_up, requests) = r4_run_finished_turn()
+        assert trace == ["message_end:toolResult", "finish_turn:tr=1:ctx=3", "turn_end"]
+        assert steering == 0u64
+        assert follow_up == 0u64
+        assert requests == 1u64
+    }
+}
+
+test "parity: [agent-loop.test.ts] #11872 should force sequential execution when one of multiple tools has executionMode=sequential" {
+    let mode = resolve_batch_execution_mode(
         ["read", "bash"],
         [("read", .Parallel), ("bash", .Sequential)],
         .Parallel
-    ) == .Sequential
+    )
+    assert mode == .Sequential
     assert resolve_batch_execution_mode([], [], .Parallel) == .Sequential
+    let trace = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move trace)
+    provide { std.tasks.PoolTasks, R4SequentialExec(trace), NoopEngineHooks } {
+        let results = execute_tool_batch_in_order([("a", "read", "{}"), ("b", "bash", "{}")], mode == .Parallel)
+        assert results.len() == 2u64
+        assert trace.with_mutex { ids => ids.clone() } == ["a", "b"]
+    }
+}
 
-    provide { std.tasks.PoolTasks, R4ParallelExec, NoopEngineHooks } {
+test "parity: [agent-loop.test.ts] #11873 should allow parallel execution when all tools have executionMode=parallel" {
+    let mode = resolve_batch_execution_mode(
+        ["read", "grep"],
+        [("read", .Parallel), ("grep", .Parallel)],
+        .Sequential
+    )
+    assert mode == .Parallel
+    let second_finished = std.sync.Channel.new<bool>(1u64)
+    defer std.sync.Channel.release(move second_finished)
+    provide { std.tasks.PoolTasks, R4ParallelExec(second_finished), NoopEngineHooks } {
         let batch: Vec<(str, str, str)> = [
             ("c1", "echo", "first"),
             ("c2", "echo", "second"),
             ("c3", "echo", "third"),
         ]
-        let results = execute_tool_batch_in_order(batch, true)
+        let results = execute_tool_batch_in_order(batch, mode == .Parallel)
         assert results.len() == 3u64
         assert results[0].0 == "c1"
         assert results[1].0 == "c2"
