@@ -1,0 +1,168 @@
+namespace marrow.cyto_runtime
+
+/// Changes captured after adoption, once per stored commit. A registry-only
+/// refresh has no commit sequence and does not advance the WAL.
+@derive(Eq, Show)
+pub struct ObservedCommit {
+    pub seq: Option<u64>
+    pub live: Vec<(marrow.cyto_core.ConversationId, Vec<DocOp>)> = []
+    pub entries: Vec<marrow.cyto_core.EntryDraft> = []
+    pub submissions: Vec<marrow.cyto_core.SubmissionRecord> = []
+    pub changed: Vec<marrow.cyto_core.TaskRecord> = []
+    pub removed: Vec<marrow.cyto_core.TaskId> = []
+    pub blocked: Vec<marrow.cyto_core.TaskId> = []
+    pub unblocked: Vec<marrow.cyto_core.TaskId> = []
+}
+
+pub struct CommitProjection {
+    pub epoch: u64 = 0
+    pub revision: u64 = 0
+    pub tasks: Map<marrow.cyto_core.TaskId, marrow.cyto_core.TaskRecord> = Map.new()
+    pub blocked: Map<marrow.cyto_core.TaskId, str> = Map.new()
+    priv names: Option<Vec<str>> = .None
+    priv live: Map<marrow.cyto_core.DocumentId, ProjectedLive> = Map.new()
+    priv subscribers: Vec<WatchId> = []
+    priv pending: Map<WatchId, Vec<ObservedCommit>> = Map.new()
+}
+
+priv fn definition_missing(task: marrow.cyto_core.TaskRecord, names: Option<Vec<str>>) -> bool {
+    if names is .Some(available) && task.kind is .Generation { model_id, .. } { return !available.contains(model_id) }
+    false
+}
+
+priv fn mount_projection(
+    mut projection: CommitProjection, watch: WatchId, snap: marrow.cyto_core.SnapshotView, names: Option<Vec<str>>
+) -> () {
+    if projection.subscribers.is_empty() {
+        projection.epoch += 1
+        projection.names = names.clone()
+        snap.documents.for_each { id, doc =>
+            if doc.kind == "pi.live" && doc.retired_at.is_none() && doc.scope is .Conversation { conversation_id } {
+                projection.live.insert(id, ProjectedLive { cid: conversation_id, value: doc.value_json.clone() })
+            }
+        }
+        snap.tasks.for_each { id, t =>
+            if !t.state.is_terminal() {
+                projection.tasks.insert(id, t.clone())
+                if definition_missing(t, names) { projection.blocked.insert(id, "missing_task") }
+            }
+        }
+    }
+    projection.subscribers.push(watch)
+}
+
+priv fn detach_projection(mut projection: CommitProjection, watch: WatchId) -> () {
+    if !projection.subscribers.contains(watch) { return }
+    let _ = projection.pending.remove(watch)
+    let kept: Vec<WatchId> = []
+    for id in projection.subscribers { if id != watch { kept.push(id) } }
+    if kept.is_empty() { projection = CommitProjection { epoch: projection.epoch } }
+    else { projection.subscribers = kept }
+}
+
+priv fn deliver_projection(mut projection: CommitProjection, frame: ObservedCommit) -> () {
+    if !frame.changed.is_empty() || !frame.removed.is_empty() || !frame.blocked.is_empty() || !frame.unblocked.is_empty() {
+        projection.revision += 1
+    } else if frame.live.is_empty() && frame.entries.is_empty() && frame.submissions.is_empty() { return }
+    for watch in projection.subscribers {
+        let pending = projection.pending.remove(watch) ?? []
+        pending.push(frame.clone())
+        projection.pending.insert(watch, pending)
+    }
+}
+
+priv fn refresh_projection(mut projection: CommitProjection, names: Vec<str>) -> () {
+    if projection.subscribers.is_empty() || projection.names.is_none() { return }
+    let next: Option<Vec<str>> = .Some(names.clone())
+    let frame = ObservedCommit { seq: .None }
+    projection.tasks.for_each { id, task =>
+        let missing = definition_missing(task, next)
+        if missing && !projection.blocked.contains(id) { frame.blocked.push(id) }
+        if !missing && projection.blocked.contains(id) { frame.unblocked.push(id) }
+    }
+    for id in frame.unblocked { let _ = projection.blocked.remove(id) }
+    for id in frame.blocked { projection.blocked.insert(id, "missing_task") }
+    projection.names = next
+    deliver_projection(mut projection, frame)
+}
+
+priv fn publish_adopted(
+    mut projection: CommitProjection, plans: Vec<marrow.cyto_core.CommitPlan>, seq: marrow.cyto_core.CommitSeq
+) -> () {
+    if projection.subscribers.is_empty() { return }
+    let frame = ObservedCommit { seq: .Some(seq.raw) }
+    let changed = Map.new<marrow.cyto_core.TaskId, marrow.cyto_core.TaskRecord>()
+    for plan in plans {
+        for op in plan.ops {
+            match op {
+                .AppendEntry { entry } => frame.entries.push(entry.clone())
+                .PutSubmission { sub } => frame.submissions.push(sub.clone())
+                .PutTask { task } => changed.insert(task.id, task.clone())
+                .PutDocument { doc, is_delta, content_json } => {
+                    if doc.kind == "pi.live" && doc.scope is .Conversation { conversation_id } {
+                        let old = projection.live.remove(doc.id) ?? ProjectedLive { cid: conversation_id, value: "{}" }
+                        let value = if is_delta { (try replay_live_delta(old.value, content_json)).ok() ?? doc.value_json.clone() }
+                            else { doc.value_json.clone() }
+                        project_live_ops(mut old, value, mut frame)
+                        projection.live.insert(doc.id, old)
+                    }
+                }
+                .RetireDocument { id } => {
+                    if projection.live.remove(id) is .Some(old) { project_live_ops(mut old, "{}", mut frame) }
+                }
+                _ => ()
+            }
+        }
+    }
+    changed.for_each { id, task =>
+        if task.state.is_terminal() {
+            if projection.tasks.remove(id).is_some() { frame.removed.push(id) }
+            let _ = projection.blocked.remove(id)
+        } else if projection.tasks.lookup(id) != .Some(task.clone()) {
+            projection.tasks.insert(id, task.clone())
+            frame.changed.push(task.clone())
+            if definition_missing(task, projection.names) && !projection.blocked.contains(id) {
+                projection.blocked.insert(id, "missing_task")
+                frame.blocked.push(id)
+            }
+        }
+    }
+    deliver_projection(mut projection, frame)
+}
+
+priv struct ProjectedLive {
+    cid: marrow.cyto_core.ConversationId
+    value: str
+    held: Vec<DocOp> = []
+}
+
+// Run admission and request attempts can share a storage record. Only
+// publish the attempt with the request's first visible change. A running
+// status with no progress folds into the next update for the same slot.
+priv fn project_live_ops(mut old: ProjectedLive, value: str, mut frame: ObservedCommit) -> () {
+    let delta: Vec<DocOp> = []
+    live_diff(old.value, value, [], mut delta)
+    if delta.is_empty() { return }
+    if delta.len() == 1 && delta[0] is .Set { path, value_json } && path.len() == 3
+        && path[0] == "tools" && path[2] == "status" && value_json == "\"running\"" { return }
+    let changes = old.held.clone()
+    old.held = []
+    let run_turns: Vec<DocOp> = []
+    for op in delta {
+        if op is .Set { path, value_json } {
+            if path == ["generation"] && json_field_get(value_json, "attempt").is_some()
+                && parse_json_object_fields(value_json) is .Ok(fields) && fields.len() == 1 {
+                old.held.push(op.clone())
+                continue
+            }
+            if path == ["run","turns"] {
+                run_turns.push(op.clone())
+                continue
+            }
+        }
+        changes.push(op.clone())
+    }
+    for op in run_turns { changes.push(op.clone()) }
+    old.value = value.clone()
+    if !changes.is_empty() { frame.live.push((old.cid, changes)) }
+}

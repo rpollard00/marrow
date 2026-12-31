@@ -210,8 +210,32 @@ priv fn live_owned_work(
     collect_live_owned_tasks(snap, TaskGraphView.from_snapshot(snap), owner_tid)
 }
 
+// Keep only chains with foreground descendants. Walk up from live work, so
+// even a long prefix of ended owners costs nothing once its last leaf ends.
+// The set belongs to this snapshot and cannot leak across rejected commits.
+priv fn foreground_owners(snap: marrow.cyto_core.SnapshotView) -> Set<marrow.cyto_core.TaskId> {
+    let owners = Set.new<marrow.cyto_core.TaskId>()
+    snap.tasks.for_each { _, leaf =>
+        if leaf.background || leaf.state.is_terminal() { return }
+        let parent = leaf.parent_task_id
+        let cid = leaf.conversation_id
+        loop {
+            if parent.is_none() {
+                let .Some(c) = snap.conversations.get_view(cid) else { break }
+                parent = c.owner_task_id
+            }
+            let .Some(id) = parent else { break }
+            let .Some(task) = snap.tasks.get_view(id) else { break }
+            if !owners.insert(id) || task.background { break }
+            parent = task.parent_task_id
+            cid = task.conversation_id
+        }
+    }
+    owners
+}
+
 priv fn has_live_owned_work(snap: marrow.cyto_core.SnapshotView, owner_tid: marrow.cyto_core.TaskId) -> bool {
-    !live_owned_work(snap, owner_tid).is_empty()
+    foreground_owners(snap).contains(owner_tid)
 }
 
 /// Checks if `owner_tid` transitively owns `candidate_tid` (via task parent edges or owned conversations).
@@ -458,7 +482,11 @@ pub fn DurableHarness.run_task_phase_isolated(
                 return .Rejected { reason: "task ${task_id.raw} does not exist" }
             }
             if task.state is .Terminal { outcome } {
-                return .AlreadyTerminalPreserved { outcome, late_error: .Some(err_msg) }
+                return .AlreadyTerminalPreserved { outcome: outcome.clone(), late_error: .Some(err_msg) }
+            }
+            if has_live_owned_work(snap, task_id) {
+                let _ = harness.try_complete_task(task_id, .Failed { error: err_msg.clone() }, now_ms)?
+                return .Faulted { error: err_msg }
             }
             let (doc_id, ver, created_at, meta) = match get_task_meta(snap, task_id) {
                 .Some((d, m)) => (d.id, d.version + 1u32, d.created_at, m)
@@ -492,7 +520,7 @@ pub fn DurableHarness.run_task_phase_isolated(
                 id: task.id
                 conversation_id: task.conversation_id
                 parent_task_id: task.parent_task_id
-                kind: task.kind
+                kind: task.kind.clone()
                 state: .Terminal { outcome: .Failed { error: err_msg.clone() } }
                 abort_requested: task.abort_requested
                 background: task.background
@@ -501,14 +529,19 @@ pub fn DurableHarness.run_task_phase_isolated(
                 created_at_ms: task.created_at_ms
                 updated_at_ms: now_ms
             }
+            let resumed = generation_after_tool(snap, task, now_ms)
+            let slot = slot_change(snap, task, "done", .None, .None)?
             let plan = plan_task_commit(move snap) { move rtx =>
                 let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
                 wtx.put_task(faulted.clone())
+                if resumed is .Some(parent) { wtx.put_task(parent.clone()) }
+                if slot is .Some((doc, delta, content)) { wtx.put_document(doc.clone(), delta, content.clone()) }
                 wtx.put_document(doc_rec.clone(), false, meta_json.clone())
                 marrow.cyto_core.WriteTx.finish(move wtx)
             }
             if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
                 harness.wakes.apply_delta(res.delta)
+                publish_slot(mut harness.session, slot, res.new_seq)
             }
             .Faulted { error: err_msg }
         }
@@ -1139,7 +1172,7 @@ priv fn finalize_task_internal(
         id: task.id
         conversation_id: task.conversation_id
         parent_task_id: task.parent_task_id
-        kind: task.kind
+        kind: task.kind.clone()
         state: .Terminal { outcome: outcome.clone() }
         abort_requested: task.abort_requested
         background: task.background
@@ -1148,15 +1181,38 @@ priv fn finalize_task_internal(
         created_at_ms: task.created_at_ms
         updated_at_ms: now_ms
     }
+    let aborted: Option<marrow.cyto_core.EntryDraft> = .None
+    if outcome is .Aborted { .. } && task.kind is .ToolCall { call_id, .. } && live_tool_slot(snap, task).is_some() {
+        for raw in aborted_tool_results(snap, task.conversation_id, now_ms) {
+            if extract_json_str_field(raw, "toolCallId") != .Some(call_id.clone()) { continue }
+            aborted = .Some(marrow.cyto_core.EntryDraft {
+                id: marrow.cyto_core.RecordId.new(session_alloc_id("entry")?), conversation_id: task.conversation_id,
+                parent_id: latest_head_entry_id(snap, task.conversation_id), is_head: true,
+                kind: "tool_result", payload_json: raw.clone()
+            })
+            break
+        }
+    }
+    let eid: Option<marrow.cyto_core.RecordId> = match aborted { .Some(e) => .Some(e.id), .None => .None }
+    let resumed = generation_after_tool(snap, task, now_ms)
+    let slot = slot_change(snap, task, "done", eid, .None)?
     let ret_p = docs_to_retire.clone()
     let plan = plan_task_commit(move snap) { move rtx =>
         let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
         wtx.put_task(final_task.clone())
+        if resumed is .Some(parent) { wtx.put_task(parent.clone()) }
+        if slot is .Some((doc, delta, content)) { wtx.put_document(doc.clone(), delta, content.clone()) }
+        if aborted is .Some(e) { wtx.append_entry(e.clone()) }
         for i in 0..ret_p.len() { wtx.retire_document(ret_p[i]) }
         marrow.cyto_core.WriteTx.finish(move wtx)
     }
     if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
         harness.wakes.apply_delta(res.delta)
+        if aborted is .Some(e) {
+            publish_events(mut harness.session, [.EntryAppended { conversation_id: e.conversation_id,
+                entry_id: e.id, kind: e.kind.clone(), seq: res.new_seq }])
+        }
+        publish_slot(mut harness.session, slot, res.new_seq)
     }
     harness.on_task_change_context_cache(final_task.conversation_id, now_ms)?
     if harness.telemetry.enabled {
@@ -1183,8 +1239,12 @@ priv fn complete_and_release_owners(
     outcome: marrow.cyto_core.TaskOutcome, now_ms: i64
 ) -> TaskCompleteOutcome needs { marrow.cyto_store.DurableStore } fails { RuntimeError } {
     let (task, retired_docs) = finalize_task_internal(mut harness, task_id, outcome, now_ms)?
-    let _ = harness.propagate_sibling_failure(now_ms)?
-    let _ = finalize_ready_holds(mut harness, now_ms)?
+    // A sealed admission cannot start another cascade. Its owner pass runs
+    // during recovery, and the durable terminal receipt remains successful.
+    if !session_sealed(harness.session) {
+        let _ = harness.propagate_sibling_failure(now_ms)?
+        let _ = finalize_ready_holds(mut harness, now_ms)?
+    }
     .CompletedNow { task, retired_docs, ended_at_ms: now_ms }
 }
 
@@ -1386,7 +1446,16 @@ pub fn DurableHarness.abort_task_bottom_up(
             .Some((_, hd)) => hd.outcome
             .None => marrow.cyto_core.TaskOutcome.Aborted { forced: false, reason: reason.clone() }
         }
-        let _ = finalize_task_internal(mut harness, tid, outcome, now_ms)?
+        // A handle may have admitted a new run in an owned conversation
+        // while the abort mark was in storage. Settle its input and live doc
+        // through the generation transaction before releasing the owner.
+        if s_now.tasks.lookup(tid) is .Some(t) && t.kind is .Generation { turn_index, .. }
+            && (t.state == .Running || generation_waiting_on_tools(t))
+            && s_now.conversations.lookup(t.conversation_id) is .Some(c) && c.active_submission.is_some() {
+            let _ = harness.finish_generation(tid, turn_index, outcome, now_ms)?
+        } else {
+            let _ = finalize_task_internal(mut harness, tid, outcome, now_ms)?
+        }
         aborted_order.push(tid)
     }
 
@@ -1406,12 +1475,13 @@ priv fn finalize_ready_holds(mut harness: DurableHarness, now_ms: i64) -> Vec<ma
     // Finalizing one level may release its owner in the same scheduler pass.
     loop {
         let snap = session_snapshot()?
+        let owners = foreground_owners(snap)
         let ready_holds: Vec<(marrow.cyto_core.TaskId, marrow.cyto_core.TaskOutcome)> = []
         snap.documents.for_each { _, doc =>
             if doc.retired_at is .None && doc.kind == TASK_HOLD_DOC_KIND {
                 if (try std.json.decode<TaskHoldDoc>(doc.value_json)) is .Ok(hd) {
                     if snap.tasks.lookup(hd.task_id) is .Some(task) && !task.state.is_terminal()
-                        && !has_live_owned_work(snap, hd.task_id) {
+                        && !owners.contains(hd.task_id) {
                         ready_holds.push((hd.task_id, hd.outcome))
                     }
                 }
@@ -1465,7 +1535,8 @@ pub fn DurableHarness.reconcile_structured_recovery(
         let snap = session_snapshot()?
         let abort_roots: Vec<marrow.cyto_core.TaskId> = []
         snap.tasks.for_each { tid, t =>
-            if !t.state.is_terminal() && t.abort_requested {
+            if t.state.is_terminal() { return }
+            if t.abort_requested || (get_task_hold(snap, tid) is .Some((_, hold)) && is_outcome_failure(hold.outcome)) {
                 abort_roots.push(tid)
             }
         }

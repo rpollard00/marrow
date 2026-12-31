@@ -1,0 +1,474 @@
+namespace marrow.cyto_runtime
+
+priv fn watched_live(h: DurableHarness, cid: marrow.cyto_core.ConversationId) -> marrow.cyto_core.DocumentRecord
+    needs { marrow.cyto_store.DurableStore } fails { RuntimeError } {
+    ensure_session_open(h.session)?
+    let .Some(doc) = find_active_doc_in_snap(session_snapshot()?, "pi.live", .Conversation { conversation_id: cid }, "")
+        else { fail .InvalidState { msg: "no live document" } }
+    doc
+}
+
+test "parity(durable): [harness-live-deltas.test.ts] [#22811] assistant, both intents, waiting generation and slots land in the same transaction" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("intent")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { marrow.cyto_store.SqliteStoreLayer(std.path.join(tmp.path(), "live.db"), "", 1000) } {
+            let h = DurableHarness.open("owner", 1000, 60_000, retained_key())?
+            let cid = marrow.cyto_core.ConversationId.new(1)
+            let gen = h.start_generation(cid, "{}", "local", [], "go", "{}", .None, 1001)?
+            let watch = h.session.attach_watch(.Conversation { conversation_id: cid })?
+            h.append_tool_requests(cid, "{\"toolCalls\":[{\"id\":\"a\",\"name\":\"noop\"},{\"id\":\"b\",\"name\":\"noop\"}]}", 1002)?
+            let snap = session_snapshot()?
+            let entry = h.session.list_entries(cid)?[1]
+            assert entry.kind == "assistant_message" && entry.commit_seq == snap.seq
+            let live = watched_live(h, cid)?
+            let slots = json_field_get(live.value_json, "tools") ?? ""
+            let .Ok(items) = parse_json_array_items(slots) else { assert false; return }
+            assert items.len() == 2 && snap.tasks.len() == 3
+            for item in items {
+                let tid = std.json.Cursor.new(item).field("taskId")?.as_u64()?
+                assert snap.tasks.lookup(marrow.cyto_core.TaskId.new(tid)) is .Some(t) && t.parent_task_id == .Some(gen.id) && t.state == .Pending
+                assert json_field_get(item, "status") == .Some("\"pending\"")
+            }
+            assert snap.tasks.lookup(gen.id) is .Some(t) && t.kind is .Generation { turn_index: 1, .. } && t.state is .WaitingSignal { .. }
+            assert json_get_at_path(live.value_json, ["run", "turns"]) == .Some("1")
+            assert json_field_get(live.value_json, "generation").is_none()
+            let events = h.session.poll_watch_events(watch)
+            assert events.any({ e => e is .DocumentChanged { kind: "pi.live", seq, .. } && seq == entry.commit_seq })
+        }
+    }
+}
+
+test "parity(durable): [harness-view-run.test.ts] [#23452] pending, running output and the paired result entry reach the conversation watch" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("output")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { marrow.cyto_store.SqliteStoreLayer(std.path.join(tmp.path(), "live.db"), "", 1000) } {
+            let h = DurableHarness.open("owner", 1000, 60_000, retained_key())?
+            let cid = marrow.cyto_core.ConversationId.new(1)
+            let gen = h.start_generation(cid, "{}", "local", [], "go", "{}", .None, 1001)?
+            let watch = h.session.attach_watch(.Conversation { conversation_id: cid })?
+            h.append_tool_requests(cid, "{\"toolCalls\":[{\"id\":\"c1\",\"name\":\"print\"}]}", 1002)?
+            let t = h.begin_tool_call(cid, .Some(gen.id), "c1", "print", .Safe, 1000, false, 1003)?
+            assert h.evaluate_tool_gates(t.id, [], 1004)? == .Allowed
+            h.record_tool_progress(cid, "c1", "safe", "one\n", 1005)?
+            h.record_tool_progress(cid, "c1", "safe", "one\ntwo\n", 1006)?
+            let result = h.finish_tool_call(t.id, "{\"toolCallId\":\"c1\"}", false, { _, _ => .Keep }, 1007)?
+            let statuses: Vec<str> = []
+            let outputs: Vec<str> = []
+            let rows = h.session.list_entries(cid)?
+            assert rows[2].id == result.entry_id && rows[2].kind == "tool_result"
+            for event in h.session.poll_watch_events(watch) {
+                if event is .DocumentChanged { kind: "pi.live", value_json, seq, .. } {
+                    let slot = std.json.Cursor.new(value_json).field("tools")?.index(0)?
+                    assert slot.field("taskId")?.as_u64()? == t.id.raw
+                    statuses.push(slot.field("status")?.as_str()?)
+                    outputs.push(slot.str_or("output", "")?)
+                    if seq == rows[2].commit_seq { assert slot.field("entry")?.as_u64()? == result.entry_id.raw }
+                }
+            }
+            assert statuses == ["pending", "running", "running", "running", "done"]
+            assert outputs == ["", "", "one\n", "one\ntwo\n", ""]
+            assert session_snapshot()?.tasks.lookup(gen.id) is .Some(parent) && parent.state == .Running
+            let _ = h.finish_generation(gen.id, 2, .Completed { result_json: "{}" }, 1008)?
+        }
+    }
+}
+
+test "parity(durable): [harness-live-deltas.test.ts] [#22807] details change by leaf and diagnostics append by splice before settlement" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("detail")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { marrow.cyto_store.SqliteStoreLayer(std.path.join(tmp.path(), "live.db"), "", 1000) } {
+            let h = DurableHarness.open("owner", 1000, 60_000, retained_key())?
+            let cid = marrow.cyto_core.ConversationId.new(1)
+            let gen = h.start_generation(cid, "{}", "local", [], "go", "{}", .None, 1001)?
+            h.append_tool_requests(cid, "{\"toolCalls\":[{\"id\":\"a\",\"name\":\"noop\"}]}", 1002)?
+            let t = h.begin_tool_call(cid, .Some(gen.id), "a", "noop", .Safe, 1000, false, 1003)?
+            assert h.evaluate_tool_gates(t.id, [], 1004)? == .Allowed
+            let mount = hydrate_conversation_view_mount(h.session, cid, ["pi.live"])?
+            let .Ok((id, view)) = mount.attach_observer(ViewWindow.default()) else { assert false; return }
+            let live = watched_live(h, cid)?
+            let details: Vec<str> = ["tools", "0", "details"]
+            let diag: Vec<str> = ["tools", "0", "diagnostics"]
+            let first = "{\"severity\":\"info\",\"message\":\"first\"}"
+            let second = "{\"severity\":\"warn\",\"message\":\"second\"}"
+            let steps: Vec<DocOp> = [
+                .Set { path: details.clone(), value_json: "{\"step\":1,\"log\":\"a\"}" },
+                .Set { path: details.clone(), value_json: "{\"step\":2,\"log\":\"ab\"}" },
+                .Set { path: details.clone(), value_json: "{\"step\":2}" },
+                .Set { path: diag.clone(), value_json: "[$first]" },
+                .Set { path: diag.clone(), value_json: "[$first,$second]" }
+            ]
+            for step in steps {
+                let .Ok(raw) = apply_doc_op(live.value_json, step) else { assert false; return }
+                live = h.session.patch_document(live.id, raw, raw, 1005)?
+                assert mount.apply_commit(cid.raw, [], [("pi.live", .Some(live.value_json.clone()), [])], true)
+            }
+            let _ = h.finish_tool_call(t.id, "{}", false, { _, _ => .Keep }, 1006)?
+            let done = watched_live(h, cid)?
+            assert mount.apply_commit(cid.raw, [], [("pi.live", .Some(done.value_json.clone()), [])], true)
+            let frames = mount.observer_frames(id)
+            assert frames[1].ops == [
+                .Set { path: ["docs","pi.live","tools","0","details","step"], value_json: "2" },
+                .Append { path: ["docs","pi.live","tools","0","details","log"], text: "b" }
+            ]
+            assert frames[2].ops == [.Delete { path: ["docs","pi.live","tools","0","details","log"] }]
+            assert frames[4].ops == [.Splice { path: ["docs","pi.live","tools","0","diagnostics"], index: 1, remove_count: 0, insert_json: [second] }]
+            assert frames[5].ops.len() == 4
+            let replay = view.to_json()
+            for frame in frames {
+                let .Ok(value) = apply_view_ops(replay, frame.ops) else { assert false; return }
+                assert value == frame.view.to_json()
+                replay = value
+            }
+        }
+    }
+}
+
+test "parity(durable): [harness-view-run.test.ts] [#23454] replay committed thinking, text and tool argument partials from view operations" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("stream")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { marrow.cyto_store.SqliteStoreLayer(std.path.join(tmp.path(), "live.db"), "", 1000) } {
+            let h = DurableHarness.open("owner", 1000, 60_000, retained_key())?
+            let cid = marrow.cyto_core.ConversationId.new(1)
+            let _ = h.start_generation(cid, "{}", "local", [], "go", "{}", .None, 1001)?
+            let live = watched_live(h, cid)?
+            let mount = hydrate_conversation_view_mount(h.session, cid, ["pi.live"])?
+            let .Ok((id, view)) = mount.attach_observer(ViewWindow.default()) else { assert false; return }
+            let watch = h.session.attach_watch(.DocumentId { doc_id: live.id })?
+            for text in ["a","ab","abc","abcd"] {
+                let raw = "{\"content\":[{\"thinking\":\"$text\"},{\"text\":\"$text\"},{\"arguments\":{\"key\":\"$text\"}}]}"
+                let .Ok(value) = apply_doc_op(live.value_json, .Set { path: ["generation","message"], value_json: raw })
+                    else { assert false; return }
+                live = h.session.patch_document(live.id, value, value, 1002)?
+            }
+            for e in h.session.poll_watch_events(watch) {
+                let .DocumentChanged { value_json, .. } = e else { assert false; return }
+                assert mount.apply_commit(cid.raw, [], [("pi.live", .Some(value_json.clone()), [])], true)
+            }
+            let frames = mount.observer_frames(id)
+            assert frames.len() == 4
+            let rebuilt = view.to_json()
+            let appends: u64 = 0
+            for frame in frames {
+                let .Ok(value) = apply_view_ops(rebuilt, frame.ops) else { assert false; return }
+                assert value == frame.view.to_json()
+                rebuilt = value
+                for op in frame.ops { if op is .Append { .. } { appends += 1 } }
+            }
+            assert appends == 9
+        }
+    }
+}
+
+test "parity(durable): [harness-live-deltas.test.ts] [#22809] WAL revisions checkpoint pending and finished tools and replay running deltas" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("base")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "live.db")
+        let revisions: Vec<(marrow.cyto_core.CommitSeq, str, bool)> = []
+        let did = marrow.cyto_core.DocumentId.new(0)
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "", 1000) } {
+            let h = DurableHarness.open("owner", 1000, 60_000, retained_key())?
+            let cid = marrow.cyto_core.ConversationId.new(1)
+            let gen = h.start_generation(cid, "{}", "local", [], "go", "{}", .None, 1001)?
+            did = watched_live(h, cid)?.id
+            let watch = h.session.attach_watch(.DocumentId { doc_id: did })?
+            h.append_tool_requests(cid, "{\"toolCalls\":[{\"id\":\"a\",\"name\":\"one\"},{\"id\":\"b\",\"name\":\"two\"}]}", 1002)?
+            for (id, name) in [("a","one"), ("b","two")] {
+                let t = h.begin_tool_call(cid, .Some(gen.id), id, name, .Safe, 1000, false, 1003)?
+                assert h.evaluate_tool_gates(t.id, [], 1004)? == .Allowed
+                h.record_tool_progress(cid, id, "safe", "one\n", 1005)?
+                h.record_tool_progress(cid, id, "safe", "one\ntwo\n", 1006)?
+                let _ = h.finish_tool_call(t.id, "{\"toolCallId\":\"$id\"}", false, { _, _ => .Keep }, 1007)?
+            }
+            for event in h.session.poll_watch_events(watch) {
+                if event is .DocumentChanged { seq, value_json, .. } {
+                    revisions.push((seq, value_json.clone(), !value_json.contains("\"running\"")))
+                }
+            }
+        }
+        let store = marrow.cyto_store.SqliteDurableStore.open(path, "", 2000)?
+        defer marrow.cyto_store.SqliteDurableStore.close(move store)
+        assert revisions.len() == 9
+        for (seq, raw, base) in revisions {
+            let .Some(doc) = store.materialize_document(did, .Some(seq))? else { assert false; return }
+            assert (doc.deltas_since_base == 0) == base
+            assert doc.value == marrow.cyto_store.parse_json_val(raw)?
+        }
+    }
+}
+
+test "parity(durable): [harness-live-deltas.test.ts] [#22810] unoffered task and faulted slot without a result entry" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("fault")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { marrow.cyto_store.SqliteStoreLayer(std.path.join(tmp.path(), "live.db"), "", 1000) } {
+            let h = DurableHarness.open("owner", 1000, 60_000, retained_key())?
+            let cid = marrow.cyto_core.ConversationId.new(1)
+            let gen = h.start_generation(cid, "{}", "local", [], "go", "{}", .None, 1001)?
+            h.set_agent_tools(cid, ["bad"], 1002)?
+            h.append_tool_requests(cid, "{\"toolCalls\":[{\"id\":\"g\",\"name\":\"ghost\"},{\"id\":\"b\",\"name\":\"bad\"}]}", 1003)?
+            let handover = watched_live(h, cid)?
+            assert json_get_at_path(handover.value_json, ["tools","0","unoffered"]) == .Some("true")
+            assert json_get_at_path(handover.value_json, ["tools","1","unoffered"]).is_none()
+            let task = h.begin_tool_call(cid, .Some(gen.id), "b", "bad", .Safe, 1000, false, 1004)?
+            assert h.evaluate_tool_gates(task.id, [], 1005)? == .Allowed
+            let before = watched_live(h,cid)?
+            assert h.run_task_phase_isolated(task.id, { => .Err("non-JSON tool result") }, 1006)? is .Faulted { .. }
+            let ops: Vec<DocOp> = []
+            live_diff(before.value_json, watched_live(h,cid)?.value_json, [], mut ops)
+            assert ops == [.Set { path: ["tools","1","status"], value_json: "\"done\"" }]
+            assert h.session.list_entries(cid)?.len() == 2
+        }
+    }
+}
+
+test "parity(durable): [harness-live-deltas.test.ts] [#22812] abort writes the result and clears exactly the transient slot fields" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("abort")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { marrow.cyto_store.SqliteStoreLayer(std.path.join(tmp.path(), "live.db"), "", 1000) } {
+            let h = DurableHarness.open("owner", 1000, 60_000, retained_key())?
+            let cid = marrow.cyto_core.ConversationId.new(1)
+            let gen = h.start_generation(cid, "{}", "local", [], "go", "{}", .None, 1001)?
+            h.append_tool_requests(cid, "{\"toolCalls\":[{\"id\":\"a\",\"name\":\"print\"}]}", 1002)?
+            let t = h.begin_tool_call(cid, .Some(gen.id), "a", "print", .Safe, 1000, false, 1003)?
+            assert h.evaluate_tool_gates(t.id, [], 1004)? == .Allowed
+            h.record_tool_progress(cid, "a", "safe", "partial\n", 1005)?
+            let doc = watched_live(h, cid)?
+            let .Ok(raw) = apply_doc_op(doc.value_json, .Set { path: ["tools","0","details"], value_json: "{\"n\":1}" }) else { assert false; return }
+            let _ = h.session.patch_document(doc.id, raw, raw, 1006)?
+            let _ = h.abort_task_bottom_up(t.id, "cancelled", 1007)?
+            let ops: Vec<DocOp> = []
+            live_diff(raw, watched_live(h,cid)?.value_json, [], mut ops)
+            let entries = h.session.list_entries(cid)?
+            assert entries.len() == 3 && entries[2].payload_json.contains("partial")
+            assert ops == [
+                .Set { path: ["tools","0","status"], value_json: "\"done\"" },
+                .Set { path: ["tools","0","entry"], value_json: std.text.show(entries[2].id.raw) },
+                .Delete { path: ["tools","0","output"] },
+                .Delete { path: ["tools","0","details"] }
+            ]
+        }
+    }
+}
+
+test "parity(durable): [harness-view-run.test.ts] [#23457] an unoffered call and an executing call both close with their own results before the run abort" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("aborted")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { marrow.cyto_store.SqliteStoreLayer(std.path.join(tmp.path(), "live.db"), "", 1000) } {
+            let h = DurableHarness.open("owner", 1000, 60_000, retained_key())?
+            let cid = marrow.cyto_core.ConversationId.new(1)
+            let gen = h.start_generation(cid, "{}", "local", [], "go", "{}", .None, 1001)?
+            let inputs = json_get_at_path(watched_live(h,cid)?.value_json, ["run","inputs"])
+            h.set_agent_tools(cid, ["wait"], 1002)?
+            let watch = h.session.attach_watch(.DocumentAddress { kind: "pi.live", scope: .Conversation { conversation_id: cid }, key: "" })?
+            h.append_tool_requests(cid, "{\"toolCalls\":[{\"id\":\"a\",\"name\":\"ghost\"},{\"id\":\"b\",\"name\":\"wait\"}]}", 1003)?
+            let a = h.begin_tool_call(cid, .Some(gen.id), "a", "ghost", .Unsafe, 1000, false, 1004)?
+            let _ = h.finish_tool_call(a.id, "{\"toolCallId\":\"a\",\"isError\":true}", true, { _, _ => .Keep }, 1005)?
+            let b = h.begin_tool_call(cid, .Some(gen.id), "b", "wait", .Safe, 1000, false, 1006)?
+            assert h.evaluate_tool_gates(b.id, [], 1007)? == .Allowed
+            let seq = h.finish_generation(gen.id, 1, .Aborted { forced: false, reason: "abort" }, 1008)?
+            let events = h.session.poll_watch_events(watch)
+            let rows = h.session.list_entries(cid)?
+            assert rows.len() == 4 && rows[3].payload_json.contains("aborted")
+            assert events[0] is .DocumentChanged { value_json, seq: at, .. } && at == rows[1].commit_seq
+                && json_get_at_path(value_json, ["tools","0","unoffered"]) == .Some("true")
+            for i in 0..2 {
+                let result = rows[i + 2]
+                assert result.commit_seq.raw < seq
+                assert events.any({ e => e is .DocumentChanged { value_json, seq: at, .. } && at == result.commit_seq
+                    && json_get_at_path(value_json, ["tools", "$i", "status"]) == .Some("\"done\"")
+                    && json_get_at_path(value_json, ["tools", "$i", "entry"]) == .Some(std.text.show(result.id.raw)) })
+            }
+            let failed = watched_live(h,cid)?
+            assert json_get_at_path(failed.value_json, ["runFailure","inputs"]) == inputs
+            assert json_get_at_path(failed.value_json, ["runFailure","reason"]) == .Some("\"aborted\"")
+            assert json_field_get(failed.value_json, "run").is_none()
+        }
+    }
+}
+
+test "parity(durable): [harness-view-run.test.ts] [#23456] one publication pairs the first answer with the queued input and hands over the run" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("follow")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { marrow.cyto_store.SqliteStoreLayer(std.path.join(tmp.path(), "live.db"), "", 1000) } {
+            let h = DurableHarness.open("owner", 1000, 60_000, retained_key())?
+            let cid = marrow.cyto_core.ConversationId.new(1)
+            let first = h.start_generation(cid, "{}", "local", [], "a", "{\"text\":\"a\"}", .None, 1001)?
+            let input = json_get_at_path(watched_live(h,cid)?.value_json, ["run","inputs"])
+            let follow = h.submit_in_commit(cid, .FollowUp, "f", .None, 1002, [])?
+            assert follow.submission.status == .Queued
+            assert h.get_inbox_state(cid)?.items[0].id == follow.submission.id.raw
+            let watch = h.session.attach_watch(.Conversation { conversation_id: cid })?
+            let seq = h.finish_generation(first.id, 1, .Completed { result_json: "{\"text\":\"first\"}" }, 1003)?
+            let changes = h.session.poll_watch_events(watch)
+            let values: Vec<str> = []
+            for event in changes {
+                if event is .DocumentChanged { kind: "pi.live", seq: at, value_json, retired, .. } {
+                    assert at.raw == seq && !retired
+                    values.push(value_json.clone())
+                }
+            }
+            assert values.len() == 1
+            let inputs = json_get_at_path(values[0], ["run","inputs"])
+            assert inputs != input && inputs == .Some("[${follow.submission.id.raw}]")
+            let rows = h.session.list_entries(cid)?
+            assert rows.len() == 3
+            assert rows[1].kind == "assistant_message" && rows[1].commit_seq.raw == seq && rows[1].payload_json.contains("first")
+            assert rows[2].kind == "user_message" && rows[2].commit_seq.raw == seq && rows[2].parent_id == .Some(rows[1].id)
+            assert json_field_get(rows[2].payload_json, "text") == .Some("\"f\"")
+            assert h.get_inbox_state(cid)?.items.is_empty()
+            let next = std.json.Cursor.new(values[0]).field("run")?.field("taskId")?.as_u64()?
+            let second = h.start_generation(cid, "{}", "local", [], "", "{}", .Some(marrow.cyto_core.TaskId.new(next)), 1004)?
+            let _ = h.finish_generation(second.id, 1, .Completed { result_json: "{\"text\":\"second\"}" }, 1005)?
+            require_answer(h, follow.submission.id, h.session.list_entries(cid)?[3].id)
+        }
+    }
+}
+
+test "parity(durable): [harness-view-run.test.ts] [#23453] queued input moves from the inbox into a run with visible retry and second attempt" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("retry")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { marrow.cyto_store.SqliteStoreLayer(std.path.join(tmp.path(), "retry.db"), "", 1000) } {
+            let h = DurableHarness.open("owner", 1000, 60_000, retained_key())?
+            let cid = marrow.cyto_core.ConversationId.new(1)
+            let watch = h.session.attach_watch(.Conversation { conversation_id: cid })?
+            let first = h.start_generation(cid, "{}", "m", [], "a", "{}", .None, 1001)?
+            let .Some(c) = session_snapshot()?.conversations.lookup(cid) else { assert false; return }
+            let .Some(fst) = c.active_submission else { assert false; return }
+            let follow = h.submit_in_commit(cid, .UserMessage, "f", .None, 1002, [])?
+            let item = h.get_inbox_state(cid)?.items[0].clone()
+            assert item.id == follow.submission.id.raw && item.mode == "followUp"
+            let _ = h.finish_generation(first.id, 1, .Completed { result_json: "{\"text\":\"first\"}" }, 1003)?
+            let live = watched_live(h,cid)?
+            let next = std.json.Cursor.new(live.value_json).field("run")?.field("taskId")?.as_u64()?
+            let _ = h.start_generation(cid, "{}", "m", [], "", "{}", .Some(marrow.cyto_core.TaskId.new(next)), 1004)?
+            let .Ok((entry, _)) = h.execute_generation_turn_with_providers(cid, "f", 2, 1005, hook_models,
+                { => HostSettingsSnapshot { stream_timeout_ms: 0, retry_base_delay_ms: 1 } },
+                { _, _, _, attempt => if attempt == 0 { .Err("503 Service Unavailable") } else { .Ok("second") } })?
+                else { assert false; return }
+            require_answer(h, follow.submission.id, entry.id)
+            let runs: Vec<str> = []
+            let retry = false
+            let retried = false
+            for event in h.session.poll_watch_events(watch) {
+                if event is .DocumentChanged { kind: "pi.live", value_json, retired: false, .. } {
+                    if json_get_at_path(value_json, ["run","inputs"]) is .Some(ids) && !runs.contains(ids) { runs.push(ids) }
+                    if json_get_at_path(value_json, ["generation","retry","error"]) == .Some("\"503 Service Unavailable\"") { retry = true }
+                    if retry && json_get_at_path(value_json, ["generation","attempt"]) == .Some("2") { retried = true }
+                }
+            }
+            assert runs == ["[${fst.raw}]", "[${follow.submission.id.raw}]"]
+            assert retried && h.get_inbox_state(cid)?.items.is_empty()
+        }
+    }
+}
+
+test "parity(durable): [harness-live-deltas.test.ts] [#22803] attempt, intent, folded status, next generation and answer publish five ordered operation lists" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("handoff")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { marrow.cyto_store.SqliteStoreLayer(std.path.join(tmp.path(), "ops.db"), "", 1000) } {
+            let h = DurableHarness.open("owner", 1000, 60_000, retained_key())?
+            let cid = marrow.cyto_core.ConversationId.new(1)
+            let watch = h.session.attach_watch_with_projection(.All, .Some(session_snapshot()?), .None)?
+            let first = h.start_generation(cid, "{}", "m", [], "go", "{}", .None, 1001)?
+            let .Some(conv) = session_snapshot()?.conversations.lookup(cid) else { assert false; return }
+            let .Some(sid) = conv.active_submission else { assert false; return }
+            h.append_tool_requests(cid, "{\"toolCalls\":[{\"id\":\"c1\",\"name\":\"noop\"}]}", 1002)?
+            let tool = h.begin_tool_call(cid, .Some(first.id), "c1", "noop", .Safe, 1000, false, 1003)?
+            assert h.evaluate_tool_gates(tool.id, [], 1004)? == .Allowed
+            let result = h.finish_tool_call(tool.id, "{}", false, { _, _ => .Keep }, 1005)?
+            assert h.execute_generation_turn_with_providers(cid, "go", 1, 1006, hook_models, { => HostSettingsSnapshot.default() },
+                { _, _, _, _ => .Ok("done") })?.is_ok()
+            let snap = session_snapshot()?
+            let generations: Vec<u64> = []
+            snap.tasks.for_each { tid, task =>
+                if task.kind is .Generation { .. } && tid != first.id && task.state.is_terminal() { generations.push(tid.raw) }
+            }
+            assert generations.len() == 1 && snap.tasks.len() == 3
+            let next = generations[0]
+            let commits: Vec<Vec<DocOp>> = []
+            let (_, frames) = h.session.poll_watch_publications(watch)
+            for frame in frames {
+                for (target, ops) in frame.live {
+                    assert target == cid
+                    commits.push(ops.clone())
+                }
+            }
+            let user = h.session.list_entries(cid)?[0].id.raw
+            let run = "{\"taskId\":${first.id.raw},\"inputs\":[${sid.raw}],\"turns\":0,\"first\":$user}"
+            let slots = "[{\"callId\":\"c1\",\"name\":\"noop\",\"taskId\":${tool.id.raw},\"status\":\"pending\"}]"
+            let attempt = DocOp.Set { path: ["generation"], value_json: "{\"attempt\":1}" }
+            assert commits.len() == 5
+            assert commits[0] == [.Set { path: ["run"], value_json: run }]
+            assert commits[1] == [attempt.clone(), .Set { path: ["tools"], value_json: slots },
+                .Delete { path: ["generation"] }, .Set { path: ["run","turns"], value_json: "1" }]
+            assert commits[2] == [.Set { path: ["tools","0","status"], value_json: "\"done\"" },
+                .Set { path: ["tools","0","entry"], value_json: "${result.entry_id.raw}" }]
+            assert commits[3].len() == 2 && commits[3].contains(.Delete { path: ["tools"] })
+            assert commits[3].contains(.Set { path: ["run","taskId"], value_json: "$next" })
+            assert commits[4] == [attempt, .Delete { path: ["run"] }, .Delete { path: ["generation"] }]
+        }
+    }
+}
+
+test "concurrent live slot edits from one snapshot preserve both outputs in SQLite and replay" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("slots")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "live.db")
+        let cid = marrow.cyto_core.ConversationId.new(1)
+        let (requests, doc_id) = provide { marrow.cyto_store.SqliteStoreLayer(path, "", 1000) } {
+            let h = DurableHarness.open("owner", 1000, 60_000, retained_key())?
+            let _ = h.start_generation(cid, "{}", "m", [], "go", "{}", .None, 1001)?
+            h.append_tool_requests(cid, "{\"toolCalls\":[{\"id\":\"a\",\"name\":\"print\"},{\"id\":\"b\",\"name\":\"print\"}]}", 1002)?
+            let snap = session_snapshot()?
+            let live = watched_live(h, cid)?
+            let plans: Vec<marrow.cyto_store.BatchCommitRequest> = []
+            let tools = std.json.Cursor.new(live.value_json).field("tools")?
+            for marker in ["first", "second"] {
+                let .Some(slot) = tools.next_elem()? else { assert false; return }
+                let id = marrow.cyto_core.TaskId.new(slot.field("taskId")?.as_u64()?)
+                let .Some(task) = snap.tasks.lookup(id) else { assert false; return }
+                let .Some((doc, is_delta, content_json)) = slot_change(snap, task, "running", .None, .Some(marker.clone()))?
+                    else { assert false; return }
+                let plan = marrow.cyto_core.CommitPlan {
+                    base_seq: snap.seq, commit_class: .Durable,
+                    ops: [.PutDocument { doc: doc.clone(), is_delta, content_json }],
+                    touched_convs: [cid], touched_docs: [doc.id]
+                }
+                plans.push(marrow.cyto_store.BatchCommitRequest {
+                    fence_token: h.session.coord.fence_token, owner_id: "owner", now_ms: 1003,
+                    lease_ttl_ms: 60_000, plans: [plan]
+                })
+            }
+            (plans, live.id)
+        }
+        scope {
+            let first = fork {
+                provide { marrow.cyto_store.SqliteStoreLayer(path, "", 1003) } { commit_checked(requests[0])? }
+            }
+            let second = fork {
+                provide { marrow.cyto_store.SqliteStoreLayer(path, "", 1003) } { commit_checked(requests[1])? }
+            }
+            let one = first.join()
+            let two = second.join()
+            assert (move one)?.new_seq != (move two)?.new_seq
+        }
+        let store = marrow.cyto_store.SqliteDurableStore.open(path, "", 1004)?
+        defer marrow.cyto_store.SqliteDurableStore.close(move store)
+        let .Some(stored) = store.snapshot()?.documents.lookup(doc_id) else { assert false; return }
+        let .Some(replay) = store.materialize_document(doc_id, .None)? else { assert false; return }
+        assert marrow.cyto_store.parse_json_val(stored.value_json)? == replay.value
+        assert json_get_at_path(stored.value_json, ["tools", "0", "output"]) == .Some("\"first\"")
+        assert json_get_at_path(stored.value_json, ["tools", "1", "output"]) == .Some("\"second\"")
+    }
+}

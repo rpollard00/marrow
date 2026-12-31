@@ -1,0 +1,287 @@
+namespace marrow.cyto_runtime
+
+priv fn close_during_read(path: str, terminal: bool) -> ()
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi, std.sys.Random, std.tasks.Tasks }
+    fails { RuntimeError, marrow.cyto_store.StoreError } {
+    let armed = std.sync.Shared.new_mutex<bool>(false)
+    defer std.sync.Shared.release_mutex(move armed)
+    let entered = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    defer std.sync.Shared.release(move entered)
+    let release = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    defer std.sync.Shared.release(move release)
+    let seal = std.hot.box_new_shared<std.sync.Atomic<bool>>(std.sync.Atomic.new(false))
+    defer std.hot.box_drop<std.sync.Atomic<bool>>(seal)
+    let point = if terminal { CommitHoldPoint.AfterTaskCommit } else { CommitHoldPoint.AfterSnapshot }
+    let tid = marrow.cyto_core.TaskId.new(0)
+    provide { marrow.cyto_store.SqliteStoreLayer(path, "", 1000) } {
+        provide { R45HoldStore(point, armed.share(), entered.share(), release.share()) } {
+            let h = DurableHarness.open("owner", 1000, 100, retained_key())?
+            let root = h.session.create_conversation(.None, .None, "{}", 1001)?.id
+            let sub = h.submit_in_commit(root, .UserMessage, "go", .None, 1002, [])?
+            let task = new_work(mut h, root, 1003)?
+            tid = task.id
+            h.session.close_seal_box = seal
+            let ws = TaskWaitState.new()
+            assert h.wait_for_task_checked(ws, tid, .None).is_ok()
+            std.sync.Shared.with_mutex(armed) { mut a => a = true }
+            scope {
+                let closer = fork {
+                    let _ = entered.with { f => f.wait_timeout(5_000_000_000u64) }
+                    let engine = SessionDocEngine.new_with_seal_box(seal)
+                    doc_engine_set_close_sealed(mut engine)
+                    release.with { f => f.notify_all() }
+                }
+                if terminal {
+                    assert (try h.try_complete_task(tid, completed_work(), 1005)).is_ok()
+                    assert h.wait_for_task_checked(ws, tid, .None) is .Err(.Closed { .. })
+                } else {
+                    assert h.wait_for_submission_checked(ws, sub.submission.id, .None) is .Err(.Closed { .. })
+                }
+                let _ = closer.join()
+            }
+            assert !(std.sync.Shared.with_mutex(armed) { a => a })
+        }
+    }
+    if terminal {
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "", 2000) } {
+            let h = DurableHarness.open("next", 2000, 100, retained_key())?
+            assert h.wait_for_task_checked(TaskWaitState.new(), tid, .None) is .Ok(t) && t.state.is_terminal()
+        }
+    }
+}
+
+test "parity(durable): [harness-submissions.test.ts] [#23209] submission read crossing the close seal rejects its wait" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("seal")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        close_during_read(std.path.join(tmp.path(), "wait.db"), false)?
+    }
+}
+
+test "parity(durable): [harness-tasks.test.ts] [#23315] a terminal commit landing during close persists while its unresolved wait ends" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("seal")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        close_during_read(std.path.join(tmp.path(), "wait.db"), true)?
+    }
+}
+
+test "parity(durable): [harness-lifecycle.test.ts] [#22795] cancellation inside Storage cannot undo an admitted entry or lose its receipt" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("cancel")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "cancel.db")
+        let armed = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move armed)
+        let entered = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+        defer std.sync.Shared.release(move entered)
+        let release = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+        defer std.sync.Shared.release(move release)
+        let producer = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move producer)
+        let seq: u64 = 0
+        let root = marrow.cyto_core.ConversationId.new(0)
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "", 1000) } {
+            provide { R45HoldStore(.BeforeCommit, armed.share(), entered.share(), release.share()) } {
+                let h = DurableHarness.open("owner", 1000, 100, retained_key())?
+                root = h.session.create_conversation(.None, .None, "{}", 1001)?.id
+                let eng = SessionDocEngine.new()
+                let ctx = WatchCommitContext { values: [], abort_signal: .Some(producer.share()) }
+                std.sync.Shared.with_mutex(armed) { mut a => a = true }
+                scope {
+                    let committer = fork {
+                        let _ = entered.with { f => f.wait_timeout(5_000_000_000u64) }
+                        producer.with { a => a.store(true, .Release) }
+                        release.with { f => f.notify_all() }
+                    }
+                    let receipt = try eng.commit_doc_mutations_with_ctx(mut h.session, [], [(root, "note", "{}")],
+                        .Immediate, 1002, move ctx, r45_noop_mig, r45_always_false_cp)
+                    let _ = committer.join()
+                    assert producer.with { a => a.load(.Acquire) }
+                    let .Ok(.Ok(stored)) = receipt else { assert false; return }
+                    assert stored.stored_to_db
+                    seq = stored.commit_seq
+                }
+            }
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "", 2000) } {
+            let h = DurableHarness.open("next", 2000, 100, retained_key())?
+            let rows = h.session.list_entries(root)?
+            assert rows.len() == 1 && rows[0].kind == "note" && rows[0].commit_seq.raw == seq
+        }
+    }
+}
+
+test "parity(durable): [harness-lifecycle.test.ts] [#22799] only completed reads and absent acquisitions can cross a close seal" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("closed")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let seal = std.hot.box_new_shared<std.sync.Atomic<bool>>(std.sync.Atomic.new(false))
+        defer std.hot.box_drop<std.sync.Atomic<bool>>(seal)
+        provide { marrow.cyto_store.SqliteStoreLayer(std.path.join(tmp.path(), "session.db"), "", 1000) } {
+            let h = DurableHarness.open("owner", 1000, 100, retained_key())?
+            h.session.close_seal_box = seal
+            let cid = h.session.create_conversation(.None, .None, "{}", 1001)?.id
+            let saved = h.submit_in_commit(cid, .Write, "note", .None, 1002, [])?
+            let task = new_work(mut h, cid, 1003)?
+            let def = r45_note_def()
+            let eng = SessionDocEngine.new_with_seal_box(seal)
+            let note = DocTxMutation { def: def.clone(), scope: .Session, key: "",
+                ops: [.Set { path: ["text"], value_json: "\"before\"" }], retire: false, recreate_after_retire: false }
+            assert eng.commit_doc_mutations(mut h.session, [note], [], .Immediate, 1004, r45_noop_mig, r45_always_false_cp)?.is_ok()
+            let closing = SessionDocEngine.new_with_seal_box(seal)
+            doc_engine_set_close_sealed(mut closing)
+            let ws = TaskWaitState.new()
+            let absent = def.clone()
+            absent.kind = "absent"
+            assert h.session.list_entries(cid)?.len() == 1
+            assert eng.snapshot_doc(mut h.session, def, .Session, "", 1005, r45_noop_snap_mig)? == .Ok(.Some("{\"text\":\"before\"}"))
+            assert h.wait_for_submission_checked(ws, saved.submission.id, .None) is .Ok(s) && s.status == .Done
+            assert eng.watch_doc(mut h.session, absent, .Session, "", 1006, r45_noop_snap_mig)? == .Ok(.None)
+            assert h.wait_for_task_checked(ws, task.id, .None) is .Err(.Closed { .. })
+            assert eng.watch_doc(mut h.session, def, .Session, "", 1006, r45_noop_snap_mig)? == .Err("Harness is closed")
+            assert (try h.session.attach_watch(.Conversation { conversation_id: cid })).is_err()
+            assert (try h.session.attach_watch(.All)).is_err()
+        }
+    }
+}
+
+test "parity(durable): [store-storage.test.ts] [#23885] a followed document sees deferred then immediate commits in order and reopens at the final value" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("follow")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "follow.db")
+        let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: marrow.cyto_core.ConversationId.new(1) }
+        let def = r40_state_def()
+        def.kind = "pi.live"
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "", 1000) } {
+            let s = DurableSession.open("owner", 1000, 100)?
+            let cid = s.create_conversation(.None, .None, "{}", 1001)?.id
+            scope = .Conversation { conversation_id: cid }
+            let eng = SessionDocEngine.new()
+            assert eng.commit_doc_mutations(mut s, [r40_set_def(def, scope, "0")], [], .Immediate, 1002, r40_noop_mig, r40_false_cp)?.is_ok()
+            let .Ok(.Some(w)) = eng.watch_doc(mut s, def, scope, "", 1003, r40_noop_snap_mig)? else { assert false; return }
+            assert eng.start_watch(w).is_ok()
+            let first = eng.commit_doc_mutations(mut s, [r40_set_def(def, scope, "1")], [], .Deferred { within_ms: 10000 }, 1004, r40_noop_mig, r40_false_cp)?
+            assert first is .Ok(held) && held.held_in_memory
+            let second = eng.commit_doc_mutations(mut s, [r40_set_def(def, scope, "2")], [], .Immediate, 1005, r40_noop_mig, r40_false_cp)?
+            assert second is .Ok(done) && done.stored_to_db
+            let values: Vec<str> = []
+            while eng.deliver_watch_next(w, { d => values.push(d.value_json.clone()); .Ok(()) }) {}
+            assert !values.is_empty() && values[values.len() - 1] == "{\"value\":2}"
+            assert eng.watch_value(w) == .Some(values[values.len() - 1].clone())
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "", 2000) } {
+            let s = DurableSession.open("next", 2000, 100)?
+            let eng = SessionDocEngine.new()
+            assert eng.snapshot_doc(mut s, def, scope, "", 2001, r40_noop_snap_mig)? is .Ok(.Some(value)) && value == "{\"value\":2}"
+        }
+    }
+}
+
+test "parity(durable): [harness-storage-failure.test.ts] [#23111] a caught read error prevents adoption of a subsequent write from the same transaction" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("poison")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "fail.db")
+        let armed = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move armed)
+        let fault = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move fault)
+        let root = marrow.cyto_core.ConversationId.new(0)
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "", 1000) } {
+            provide { R40ReadFaultStore(armed.share(), fault.share()) } {
+                let h = DurableHarness.open("owner", 1000, 100, retained_key())?
+                root = h.session.create_conversation(.None, .None, "{}", 1001)?.id
+                let tx = SessionTableTx.open(h.session)?
+                let before = h.session.coord.total_batches_committed
+                std.sync.Shared.with_mutex(armed) { mut a => a = true }
+                let read = h.build_context_with_cancel(root, .None, move std.sync.Shared.new_atomic<bool>(false))?
+                assert read is .Err(msg) && msg.contains("disk gone")
+                assert fault.with { a => a.load(.Acquire) }
+                assert tx.append_entry(root, "note", .None)?.is_ok()
+                assert tx.commit_with_harness(mut h, .None, 1002) is .Err(.InvalidState { msg }) && msg.contains("disk gone")
+                assert h.session.coord.total_batches_committed == before && h.session.closed
+            }
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "", 2000) } {
+            let session = DurableSession.open("next", 2000, 100)?
+            assert session.list_entries(root)?.is_empty()
+        }
+    }
+}
+
+test "parity(durable): [harness-lifecycle.test.ts] [#22801] all seven progress calls resume a paused scheduler" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("progress")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        for call in ["submit", "compact", "abort", "conversationIdle", "submissionWait", "waitForTask", "harnessIdle"] {
+            provide { marrow.cyto_store.SqliteStoreLayer(std.path.join(tmp.path(), "$call.db"), "", 1000) } {
+                let h = DurableHarness.open("owner", 1000, 60_000, retained_key())?
+                let cid = h.session.create_conversation(.None, .None, "{}", 1001)?.id
+                let sub = h.submit_in_commit(cid, .Write, "first", .None, 1002, [])?
+                let .Ok(tid) = h.create_task_bound_to_conversation(cid, "paused", 1003)? else { assert false; return }
+                let ws = TaskWaitState.new()
+                h.scheduling_enabled.store(false, .Release)
+                assert h.reserve_scheduled_task(mut ws, tid, 3, 1004).is_none()
+                match call {
+                    "submit" => { let _ = h.submit_write_entry(cid, "note", .Some("{}"), [], [], .None, .None, 1005)? }
+                    "compact" => { let _ = h.begin_manual_compaction_task(cid, 1005)? }
+                    "abort" => { let _ = h.abort_conversation_inbox(cid, 1005)? }
+                    "conversationIdle" => { let _ = h.wait_for_idle_checked(ws, .Some(cid), .None) }
+                    "submissionWait" => { let _ = h.wait_for_submission_checked(ws, sub.submission.id, .None) }
+                    "waitForTask" => { let _ = h.wait_for_task_checked(ws, tid, .None) }
+                    _ => { let _ = h.wait_for_idle_checked(ws, .None, .None) }
+                }
+                assert h.reserve_scheduled_task(mut ws, tid, 3, 1006) == .Some(.RunPhaseOne)
+                assert session_snapshot()?.tasks.lookup(tid) is .Some(t) && t.state == .Running
+                let _ = h.try_complete_task(tid, completed_work(), 1007)?
+                h.close_harness("done")
+            }
+        }
+    }
+}
+
+test "parity(durable): [harness-storage-failure.test.ts] [#23116] a failed store interrupts an abort join and the report can reenter idle before the run returns" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("join")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let armed = std.sync.Shared.new_mutex<bool>(false)
+        defer std.sync.Shared.release_mutex(move armed)
+        let entered = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move entered)
+        let release = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move release)
+        let stopped = std.sync.Atomic.new(false)
+        provide { marrow.cyto_store.SqliteStoreLayer(std.path.join(tmp.path(), "join.db"), "", 1000) } {
+            provide { R45FailStore(armed.share()) } {
+                let h = DurableHarness.open("owner", 1000, 60_000, retained_key())?
+                let cid = h.session.create_conversation(.None, .None, "{}", 1001)?.id
+                let task = new_work(mut h, cid, 1002)?
+                let ws = TaskWaitState.new()
+                scope {
+                    let run = fork {
+                        entered.notify_all()
+                        let _ = release.wait_timeout(5_000_000_000u64)
+                        stopped.store(true, .Release)
+                    }
+                    assert entered.wait_timeout(5_000_000_000u64)
+                    assert h.abort_task_lifecycle(mut ws, task.id, "stop", 1003, .None) == .Ok(.Marked)
+                    assert h.poll_abort_join(mut ws, task.id, { _, _ => assert false }) == .Ok(false)
+                    std.sync.Shared.with_mutex(armed) { mut a => a = true }
+                    assert (try h.session.append_entry(cid, .None, true, "note", "{}", 1004)) is .Err(.Store { .. })
+                    let seen: Vec<Result<bool, TaskLifecycleError>> = []
+                    let joined = h.poll_abort_join(mut ws, task.id, { failed, _ =>
+                        seen.push(h.wait_for_idle_checked(failed, .None, .None))
+                    })
+                    let failure = TaskLifecycleError.SessionFailed { cause: "disk gone" }
+                    assert joined == .Err(failure.clone()) && seen == [.Err(failure.clone())]
+                    assert !stopped.load(.Acquire)
+                    release.notify_all()
+                    let _ = run.join()
+                }
+                assert stopped.load(.Acquire) && ws.reports == ["disk gone"]
+            }
+        }
+    }
+}

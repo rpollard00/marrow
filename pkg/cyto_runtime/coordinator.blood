@@ -84,6 +84,7 @@ pub struct CommitCoordinator {
     priv pending_plans: Vec<marrow.cyto_core.CommitPlan>
     priv deferred_live: Map<marrow.cyto_core.ConversationId, DeferredLiveUpdate>
     priv pending_watch_events: Vec<SessionEvent>
+    pub projection: CommitProjection = CommitProjection {}
 }
 
 pub fn CommitCoordinator.with_lease(
@@ -543,6 +544,7 @@ priv fn execute_prepared_batch(
                 coord.total_plans_committed += prepared.plans.len()
                 coord.causal_flushes += prepared.causal_count
                 coord.confirm_deferred_plans(prepared.deferred_convs)
+                publish_adopted(mut coord.projection, prepared.plans, res.new_seq)
                 return .Some(res.clone())
             }
             .Err(.Busy) => {
@@ -682,6 +684,7 @@ pub fn CommitCoordinator.flush_batches_with_receipts(
                 coord.total_batches_committed += 1u64
                 coord.total_plans_committed += batch.len()
                 committed_count += 1u64
+                publish_adopted(mut coord.projection, batch, res.new_seq)
                 on_receipt(i, res.new_seq)
             }
             .Err(.Fenced { expected }) => {
@@ -945,11 +948,11 @@ priv fn commit_checked(req: marrow.cyto_store.BatchCommitRequest) -> marrow.cyto
         .Some(enter_writer_queue(req, "writer", before, !claims.is_empty())?)
     } else { .None }
     errdefer { if admission is .Some((key, _)) { release_writer_ticket(req, key) } }
-    // SQLite reads snapshot tables separately. Read again after admission
-    // so task rows cannot predate an earlier writer's atomic release.
+    // Read the current snapshot after admission, including the preceding writer's changes.
     let current = if transition { marrow.cyto_store.DurableStore.snapshot()? } else { before }
     let batch = req.clone()
     let seen = Map.new<u64, marrow.cyto_core.TaskRecord>()
+    let live_values = Map.new<marrow.cyto_core.DocumentId, str>()
     for i in 0..req.plans.len() {
         let plan = req.plans[i].clone()
         batch.plans[i].ops = []
@@ -969,6 +972,7 @@ priv fn commit_checked(req: marrow.cyto_store.BatchCommitRequest) -> marrow.cyto
                     fail .InvalidRequest { msg: STALE_TRANSITION }
                 }
             }
+            let op_index = batch.plans[i].ops.len()
             batch.plans[i].ops.push(op.clone())
             if op is .PutTask { task } {
                 let rev_key = "durable.task-revision:${task.id.raw}"
@@ -1002,12 +1006,41 @@ priv fn commit_checked(req: marrow.cyto_store.BatchCommitRequest) -> marrow.cyto
                     fail .InvalidRequest { msg: STALE_TRANSITION }
                 }
             }
-            if op is .PutDocument { doc, .. } && doc.kind == "pi.live" {
+            if op is .PutDocument { doc, is_delta, content_json } && doc.kind == "pi.live" {
                 if current.documents.lookup(doc.id) is .Some(stored) && stored.retired_at.is_some() {
                     fail .InvalidRequest { msg: STALE_TRANSITION }
                 }
                 if find_active_doc_in_snap(current, doc.kind, doc.scope, doc.key) is .Some(active) && active.id != doc.id {
                     fail .InvalidRequest { msg: STALE_TRANSITION }
+                }
+                if is_delta {
+                    let prior = live_values.lookup(doc.id)
+                    let stored = current.documents.lookup(doc.id)
+                    let value = prior ?? (stored.map { move old => old.value_json.clone() })
+                        ?? fail .InvalidRequest { msg: STALE_TRANSITION }
+                    let rebased = doc.clone()
+                    let (as_delta, content) = if (try std.json.decode<Vec<DocOp>>(content_json)) is .Ok(edits) {
+                        // SessionDocEngine plans carry typed ops. Normalize
+                        // them against the adopted base before SQLite replay.
+                        let .Ok(next) = apply_doc_ops(value, edits)
+                            else { fail .InvalidRequest { msg: STALE_TRANSITION } }
+                        rebased.value_json = next.clone()
+                        match wire_live_diff(value, next) {
+                            .Some(wire) => (true, wire)
+                            .None => (false, next.clone())
+                        }
+                    } else {
+                        let slots = check_live_slot_patch(value, doc.value_json, content_json)
+                        if slots == .Stale { fail .InvalidRequest { msg: STALE_TRANSITION } }
+                        rebased.value_json = replay_live_delta(value, content_json)?
+                        if slots == .Current && live_checkpoint_ready(rebased.value_json) {
+                            (false, rebased.value_json.clone())
+                        } else { (true, content_json.clone()) }
+                    }
+                    batch.plans[i].ops[op_index] = .PutDocument { doc: rebased.clone(), is_delta: as_delta, content_json: content }
+                    live_values.insert(doc.id, rebased.value_json.clone())
+                } else {
+                    live_values.insert(doc.id, doc.value_json.clone())
                 }
             }
         }

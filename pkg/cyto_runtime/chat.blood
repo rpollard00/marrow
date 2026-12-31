@@ -7,10 +7,32 @@ pub fn DurableHarness.recover_stale_running_tasks(
     needs { marrow.cyto_store.DurableStore, marrow.sys.PiSysFfi }
     fails { RuntimeError }
 {
-    h.cleanup_execution_env("recovery")
     let .Recovered { report } = h.recover_or_advance_tool_batch(.Recover { key }, now_ms)? else {
         fail .InvalidState { msg: "expected startup recovery" }
     }
+    report
+}
+
+/// Keep the recovery alarm active until the entire fenced pass succeeds.
+pub fn DurableHarness.recover_with_wake(
+    mut h: DurableHarness, now_ms: i64, key: std.crypto.SipKey,
+    on_wake: (bool, Option<i64>) -> Result<(), str>
+) -> RecoveryReport needs { marrow.cyto_store.DurableStore, marrow.sys.PiSysFfi } fails { RuntimeError } {
+    h.resume_checked()?
+    h.cleanup_execution_env("recovery")
+    let _ = h.offer_host_wake(true, .None, on_wake)
+    let report = match try recover_harness_tasks(mut h, now_ms, key) {
+        .Ok(r) => r
+        .Err(e) => {
+            let msg = runtime_error_message(e)
+            h.session.close("failed: $msg")
+            emit_harness_storage_failed(mut h, msg)
+            fail e
+        }
+    }
+    let active = h.wakes.active_workers > 0
+    let wake = h.wakes.next_wake_ms()
+    let _ = h.offer_host_wake(active, wake, on_wake)
     report
 }
 
@@ -52,7 +74,13 @@ pub fn DurableHarness.recover_or_advance_tool_batch(
 {
     h.resume_checked()?
     match step {
-        .Recover { key } => .Recovered { report: recover_harness_tasks(mut h, now_ms, key)? }
+        .Recover { key } => {
+            // No host callback was registered. Leave the latest wake
+            // available for the first explicit delivery, including on error.
+            defer { h.host_dispatch.wake_delivered = false }
+            let report = h.recover_with_wake(now_ms, key, { _, _ => .Ok(()) })?
+            .Recovered { report }
+        }
         .ExecuteSafe { conversation_id, assistant_entry_id, mode, specs, calls, execute } => {
             let round = h.execute_tool_round(conversation_id, assistant_entry_id, mode, specs, calls,
                 { req, args => execute(req.clone(), args.clone()).clone() }, now_ms)?
@@ -140,7 +168,7 @@ priv fn chat_document(
     }
     if existing is .Some(prev) {
         let doc = prev.clone()
-        doc.version += 1u32
+        if kind != "pi.live" { doc.version += 1u32 }
         doc.value_json = value.clone()
         return doc
     }
@@ -222,7 +250,13 @@ pub fn DurableHarness.start_generation(
             pending
         }
     }
-    let live_json = "{\"run\":{\"taskId\":${task.id.raw},\"inputs\":[],\"turns\":0},\"generation\":{\"attempt\":${task.attempt}}}"
+    let inputs: Vec<u64> = []
+    if tx.snap.conversations.lookup(cid) is .Some(conv) && conv.active_submission is .Some(id) { inputs.push(id.raw) }
+    for sub in tx.staged_submissions { if sub.conversation_id == cid { inputs.push(sub.id.raw) } }
+    let inputs_json = std.json.encode(inputs)
+    let first = if !tx.staged_entries.is_empty() { tx.staged_entries[tx.staged_entries.len() - 1].id.raw }
+        else { match latest_head_entry_id(tx.snap, cid) { .Some(e) => e.raw, .None => 0u64 } }
+    let live_json = "{\"run\":{\"taskId\":${task.id.raw},\"inputs\":$inputs_json,\"turns\":0,\"first\":$first},\"generation\":{\"attempt\":${task.attempt}}}"
     let live = chat_document(tx.snap, cid, "pi.live", live_json)?
     tx.staged_docs.push((live, false, live_json))
     let provider = match provider_session_in(tx.snap, cid) {
@@ -264,6 +298,7 @@ pub fn DurableHarness.append_tool_requests(
     mut h: DurableHarness, cid: marrow.cyto_core.ConversationId, payload: str, now_ms: i64
 ) -> () needs { marrow.cyto_store.DurableStore } fails { RuntimeError } {
     let tx = SessionTableTx.open(h.session)?
+    stage_tool_round(mut tx, cid, payload, now_ms)?
     tx.staged_entries.push(assistant_draft(tx.snap, cid, payload)?)
     let doc = chat_document(tx.snap, cid, "pi.assistant", payload)?
     tx.staged_docs.push((doc, false, payload.clone()))
@@ -332,6 +367,32 @@ priv fn aborted_tool_results(
     results
 }
 
+/// Owned by the dispatcher until its listener settles. The session owner
+/// keeps its shared close seal alive until all posted work has drained.
+pub struct RunEndNotice {
+    pub seq: u64
+    pub task_id: marrow.cyto_core.TaskId
+    priv seal: u64
+    priv sealed_at_dispatch: bool
+}
+
+pub fn RunEndNotice.is_aborted(n: RunEndNotice) -> bool {
+    n.sealed_at_dispatch || (n.seal != 0 && std.hot.with_box_mut<std.sync.Atomic<bool>, bool>(n.seal, { mut cell => cell.load(.Acquire) }))
+}
+
+pub enum RunListenerError {
+    Cancelled
+    Rejected { message: str }
+}
+
+pub fn DurableHarness.settle_run_listener(mut h: DurableHarness, notice: RunEndNotice, result: Result<(), RunListenerError>) -> () {
+    if result is .Err(.Rejected { message }) {
+        emit_harness_listener_error(mut h, message.clone(), .None)
+    } else if result is .Err(.Cancelled) && !notice.is_aborted() {
+        emit_harness_listener_error(mut h, "run end listener cancelled", .None)
+    }
+}
+
 /// The final answer, task outcome, submission settlement, live retirement and
 /// outbox receipt must survive or roll back together, including during SIGKILL.
 pub fn DurableHarness.finish_generation(
@@ -344,6 +405,64 @@ pub fn DurableHarness.finish_generation(
     seq
 }
 
+/// Post after the commit has been adopted. The dispatcher may report an
+/// immediate failure or deliver the eventual result via settle_run_listener.
+priv fn finish_generation_notifying(
+    mut h: DurableHarness, id: marrow.cyto_core.TaskId, turns: u32,
+    outcome: marrow.cyto_core.TaskOutcome, now_ms: i64,
+    post: (RunEndNotice) -> Result<(), RunListenerError>
+) -> u64 needs { marrow.cyto_store.DurableStore } fails { RuntimeError } {
+    let seq = h.finish_generation(id, turns, outcome, now_ms)?
+    let notice = RunEndNotice { seq, task_id: id, seal: h.session.close_seal_box, sealed_at_dispatch: session_sealed(h.session) }
+    let result = post(notice.clone())
+    h.settle_run_listener(notice, result)
+    seq
+}
+
+priv linear struct RunEndDelivery {
+    cid: marrow.cyto_core.ConversationId
+    task_id: marrow.cyto_core.TaskId
+    seq: marrow.cyto_core.CommitSeq
+    seal: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv fn release_run_end_delivery(move delivery: RunEndDelivery) -> () {
+    let RunEndDelivery { cid: _, task_id: _, seq: _, seal } = move delivery
+    std.sync.Shared.release_atomic(move seal)
+}
+
+priv fn dispatch_run_end(
+    mut h: DurableHarness, cid: marrow.cyto_core.ConversationId,
+    id: marrow.cyto_core.TaskId, seq: marrow.cyto_core.CommitSeq
+) -> () {
+    // Delivery to the host's watch queues is synchronous. Listener work
+    // happens after polling, with its own copy of the delivery event.
+    let seal = std.sync.Shared.new_atomic<bool>(session_sealed(h.session))
+    defer std.sync.Shared.release_atomic(move seal)
+    let channel = std.sync.Channel.new<RunEndDelivery>(1)
+    defer std.sync.Channel.close_drain(move channel, release_run_end_delivery)
+    let delivery = RunEndDelivery { cid, task_id: id, seq, seal: seal.share() }
+    let received = match channel.try_send(move delivery) {
+        .Ok(()) => match channel.try_recv() {
+            .Ok(item) => move item
+            .Err(_) => {
+                emit_harness_listener_error(mut h, "run end dispatcher could not receive delivery", .None)
+                RunEndDelivery { cid, task_id: id, seq, seal: seal.share() }
+            }
+        }
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            // Transfer the returned item directly to the host watch queue.
+            emit_harness_listener_error(mut h, "run end dispatcher could not enqueue delivery", .None)
+            move item
+        }
+    }
+    let RunEndDelivery { cid: delivered_cid, task_id, seq: delivered_seq, seal: delivered_seal } = move received
+    defer std.sync.Shared.release_atomic(move delivered_seal)
+    if session_sealed(h.session) { seal.with { cell => cell.store(true, .Release) } }
+    let close_sealed = delivered_seal.with { cell => cell.load(.Acquire) }
+    publish_events(mut h.session, [.RunEnded { conversation_id: delivered_cid, task_id, seq: delivered_seq, close_sealed }])
+}
+
 priv fn validate_settle_target(
     snap: marrow.cyto_core.SnapshotView,
     id: marrow.cyto_core.TaskId,
@@ -352,7 +471,7 @@ priv fn validate_settle_target(
     let .Some(task) = snap.tasks.lookup(id) else { fail .InvalidState { msg: "unknown generation" } }
     let .Generation { model_id, .. } = task.kind else { fail .InvalidState { msg: "expected generation" } }
     let model_owned = model_id.clone()
-    if task.state != .Running && task.state != .Cancelling {
+    if task.state != .Running && task.state != .Cancelling && !generation_waiting_on_tools(task) {
         fail .InvalidState { msg: "generation is not running" }
     }
     if outcome is .Completed { .. } && !task.abort_requested && task.state != .Cancelling && has_live_owned_work(snap, id) {
@@ -389,6 +508,25 @@ priv fn settle_generation(
     let outcome = if (task.abort_requested || task.state == .Cancelling) && !(outcome is .Aborted { .. }) {
         marrow.cyto_core.TaskOutcome.Aborted { forced: false, reason: "generation canceled" }
     } else { outcome.clone() }
+    if outcome is .Aborted { .. } && generation_waiting_on_tools(task) {
+        let running: Vec<marrow.cyto_core.TaskId> = []
+        snap.tasks.for_each { tid, t =>
+            if t.parent_task_id == .Some(id) && t.state == .Running && !t.background
+                && t.kind is .ToolCall { phase, .. } && (phase == .Executing || phase == .IntentCommitted) {
+                running.push(tid)
+            }
+        }
+        if !running.is_empty() {
+            // Persist cancellation before finalizing running calls. Recovery
+            // can finish the rest of this round at any intervening crash.
+            let _ = h.mark_task_abort_requested(id, now_ms)?
+            for tid in running { let _ = h.abort_task_bottom_up(tid, "generation ended", now_ms)? }
+            snap = session_snapshot()?
+            let (after, model) = validate_settle_target(snap, id, outcome)?
+            task = after
+            model_id = model
+        }
+    }
     let aborted_order: Vec<marrow.cyto_core.TaskId> = []
     let aborted_tasks: Vec<marrow.cyto_core.TaskRecord> = []
     let closed_parks: Vec<marrow.cyto_core.DocumentRecord> = []
@@ -429,12 +567,15 @@ priv fn settle_generation(
     task.state = .Terminal { outcome: outcome.clone() }
     task.abort_requested = outcome is .Aborted { .. }
     task.updated_at_ms = now_ms
+    let yielded = yield_answer(snap, task)
     let assistant: Option<(marrow.cyto_core.EntryDraft, marrow.cyto_core.DocumentRecord)> = match outcome {
-        .Completed { result_json } => .Some((assistant_draft(snap, cid, result_json)?, chat_document(snap, cid, "pi.assistant", result_json)?))
+        .Completed { result_json } => if yielded.is_some() { .None }
+            else { .Some((assistant_draft(snap, cid, result_json)?, chat_document(snap, cid, "pi.assistant", result_json)?)) }
         _ => .None
     }
-    let boundary = match assistant {
-        .Some(pair) => plan_queued_compactions(snap, cid, .Some(pair.0.id))?
+    let answer = match assistant { .Some(pair) => Option.Some(pair.0.id), .None => yielded }
+    let boundary = match answer {
+        .Some(eid) => plan_queued_compactions(snap, cid, .Some(eid))?
         .None => empty_compaction_writes()
     }
     let live: Vec<marrow.cyto_core.DocumentRecord> = []
@@ -442,6 +583,18 @@ priv fn settle_generation(
         if doc.kind == "pi.live" && doc.retired_at.is_none() && doc.scope == (.Conversation { conversation_id: cid }) {
             live.push(doc.clone())
         }
+    }
+    let follow: Option<PlacedFollowUp> = .None
+    if answer is .Some(eid) && outcome is .Completed { .. } && !live.is_empty() {
+        let head = match boundary.summary { .Some(summary) => summary.0.id, .None => eid }
+        follow = next_live_input(snap, mut conv, task, head, now_ms)?
+    }
+    let failure: Option<marrow.cyto_core.DocumentRecord> = .None
+    if answer.is_none() && outcome is .Aborted { .. } && sub is .Some(input) && !live.is_empty() {
+        let doc = live[0].clone()
+        let inputs = json_get_at_path(doc.value_json, ["run","inputs"]) ?? "[${input.id.raw}]"
+        doc.value_json = "{\"runFailure\":{\"inputs\":$inputs,\"reason\":\"aborted\"}}"
+        failure = .Some(doc)
     }
     let event = marrow.cyto_core.OutboxEvent {
         id: marrow.cyto_core.OutboxId.new(session_alloc_id("outbox")?), kind: .RunEnded, conversation_id: cid,
@@ -462,7 +615,15 @@ priv fn settle_generation(
         wtx.put_conversation(conv.clone())
         if sub is .Some(active) {
             let s = active.clone()
-            s.status = if outcome is .Completed { .. } { .Done } else { .Unanswered }
+            if answer is .Some(eid) { answer_input(mut s, eid) }
+            else {
+                s.status = .Unanswered
+                if outcome is .Aborted { .. } {
+                    let payload = decode_inbox_payload(s)
+                    payload.unanswered_reason = .Some("aborted")
+                    s.payload_json = std.json.encode(payload)
+                }
+            }
             wtx.put_submission(s)
         }
         if assistant is .Some(pair) {
@@ -471,7 +632,13 @@ priv fn settle_generation(
         }
         for draft in canceled_results { wtx.append_entry(draft.clone()) }
         apply_compaction_writes(boundary, mut wtx)
-        for d in live { wtx.retire_document(d.id) }
+        if follow is .Some(next) {
+            wtx.put_submission(next.sub.clone())
+            wtx.put_task(next.task.clone())
+            wtx.append_entry(next.entry.clone())
+            for doc in next.docs { wtx.put_document(doc.clone(), false, doc.value_json.clone()) }
+        } else if failure is .Some(doc) { wtx.put_document(doc.clone(), false, doc.value_json.clone()) }
+        else { for d in live { wtx.retire_document(d.id) } }
         wtx.enqueue_outbox(event.clone())
         marrow.cyto_core.WriteTx.finish(move wtx)
     }
@@ -480,6 +647,7 @@ priv fn settle_generation(
     let kinds: Vec<str> = if assistant.is_some() { ["assistant_message"] } else { [] }
     for _ in canceled_results { kinds.push("tool_result") }
     if boundary.summary.is_some() { kinds.push("compaction_summary") }
+    if follow is .Some(next) { kinds.push(next.entry.kind.clone()) }
     if line.admit(.DurableCommit, plan, [gate.clone()], [gate], kinds, 0u64, .None) is .Err(e) {
         fail .InvalidState { msg: "generation admission: $e" }
     }
@@ -512,14 +680,24 @@ priv fn settle_generation(
         events.push(.EntryAppended { conversation_id: cid, entry_id: pair.0.id, kind: pair.0.kind.clone(), seq })
         events.push(document_change(pair.1, seq))
     }
-    for d in live {
+    if follow is .Some(next) {
+        events.push(.EntryAppended { conversation_id: cid, entry_id: next.entry.id, kind: next.entry.kind.clone(), seq })
+        for doc in next.docs {
+            h.session.evict_document_cache(doc.id)
+            events.push(document_change(doc, seq))
+        }
+    } else if failure is .Some(doc) {
+        h.session.evict_document_cache(doc.id)
+        events.push(document_change(doc, seq))
+    } else { for d in live {
         let retired = d.clone()
         retired.retired_at = .Some(seq)
         h.session.evict_document_cache(d.id)
         events.push(document_change(retired, seq))
-    }
+    } }
     publish_events(mut h.session, events)
     publish_compaction_writes(boundary, mut h.session, seq)
+    dispatch_run_end(mut h, cid, id, seq)
     seq.raw
 }
 

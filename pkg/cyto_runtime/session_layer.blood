@@ -75,6 +75,12 @@ pub enum SessionEvent {
         value_json: str
         seq: marrow.cyto_core.CommitSeq
     }
+    RunEnded {
+        conversation_id: marrow.cyto_core.ConversationId
+        task_id: marrow.cyto_core.TaskId
+        seq: marrow.cyto_core.CommitSeq
+        close_sealed: bool
+    }
     SessionClosed { reason: str }
 }
 
@@ -104,11 +110,14 @@ pub struct DurableSession {
     pub close_reason: Option<str>
     pub retention: RetentionPolicy
     pub evictions_performed: u64
+    pub queued_submission_scans: u64 = 0
     pub cache_hits: u64
     pub cache_misses: u64
     priv doc_cache: Map<marrow.cyto_core.DocumentId, CachedDocument>
     priv watches: Vec<SessionWatch>
     priv next_watch_id: u64
+    // Optional atomic supplied by the owning host for concurrent worker handles.
+    pub close_seal_box: u64 = 0
 }
 
 pub fn DurableSession.open(
@@ -185,6 +194,12 @@ pub fn DurableSession.is_document_cached(sess: DurableSession, doc_id: marrow.cy
     sess.doc_cache.contains(doc_id)
 }
 
+priv fn session_sealed(sess: DurableSession) -> bool {
+    sess.closed || (sess.close_seal_box != 0 && std.hot.with_box_mut<std.sync.Atomic<bool>, bool>(sess.close_seal_box, { mut cell =>
+        cell.load(.Acquire)
+    }))
+}
+
 priv fn ensure_session_open(sess: DurableSession) -> () fails { RuntimeError } {
     if sess.closed {
         let reason = sess.close_reason.clone() ?? "session closed"
@@ -194,6 +209,7 @@ priv fn ensure_session_open(sess: DurableSession) -> () fails { RuntimeError } {
 
 priv fn ensure_session_writable(sess: DurableSession) -> () fails { RuntimeError } {
     ensure_session_open(sess)?
+    if session_sealed(sess) { fail .InvalidState { msg: "Harness is closed" } }
     if sess.coord.read_only {
         fail .ReadOnly
     }
@@ -237,6 +253,7 @@ priv fn watch_matches_event(filter: WatchFilter, ev: SessionEvent) -> bool {
         .Conversation { conversation_id } => {
             match ev {
                 .ConversationUpdated { conversation_id: cid, .. } => cid == conversation_id
+                .RunEnded { conversation_id: cid, .. } => cid == conversation_id
                 .EntryAppended { conversation_id: cid, .. } => cid == conversation_id
                 .DocumentChanged { scope, .. } => {
                     match scope {
@@ -330,9 +347,21 @@ priv fn publish_pending_coordinator_events(mut sess: DurableSession) -> () {
 /// Attaches a post-commit watch/observer. Matching documents are pinned in the retention cache
 /// until the watch is detached.
 pub fn DurableSession.attach_watch(mut sess: DurableSession, filter: WatchFilter) -> WatchId fails { RuntimeError } {
+    sess.attach_watch_with_projection(filter, .None, .None)?
+}
+
+/// A pinned initial snapshot opts a session-wide watch into shared task
+/// graph updates and a single publication for both tables.
+pub fn DurableSession.attach_watch_with_projection(
+    mut sess: DurableSession, filter: WatchFilter, seed: Option<marrow.cyto_core.SnapshotView>,
+    names: Option<Vec<str>>
+) -> WatchId fails { RuntimeError } {
     ensure_session_open(sess)?
+    if session_sealed(sess) { fail .InvalidState { msg: "Harness is closed" } }
+    if seed.is_some() && filter != .All { fail .InvalidState { msg: "graph watches require session scope" } }
     publish_pending_coordinator_events(mut sess)
     let wid = WatchId.new(sess.next_watch_id)
+    if seed is .Some(snap) { mount_projection(mut sess.coord.projection, wid, snap, names) }
     sess.next_watch_id += 1u64
     sess.watches.push(SessionWatch {
         id: wid
@@ -347,6 +376,7 @@ pub fn DurableSession.attach_watch(mut sess: DurableSession, filter: WatchFilter
 pub fn DurableSession.detach_watch(mut sess: DurableSession, watch_id: WatchId) -> bool {
     for i in 0..sess.watches.len() {
         if sess.watches[i].id == watch_id {
+            detach_projection(mut sess.coord.projection, watch_id)
             let was_active = sess.watches[i].active
             sess.watches[i].active = false
             sess.watches[i].pending = []
@@ -358,15 +388,21 @@ pub fn DurableSession.detach_watch(mut sess: DurableSession, watch_id: WatchId) 
 
 /// Drains and returns all committed events queued for `watch_id`.
 pub fn DurableSession.poll_watch_events(mut sess: DurableSession, watch_id: WatchId) -> Vec<SessionEvent> {
+    sess.poll_watch_publications(watch_id).0
+}
+
+pub fn DurableSession.poll_watch_publications(
+    mut sess: DurableSession, watch_id: WatchId
+) -> (Vec<SessionEvent>, Vec<ObservedCommit>) {
     publish_pending_coordinator_events(mut sess)
     for i in 0..sess.watches.len() {
         if sess.watches[i].id == watch_id {
             let out = sess.watches[i].pending.clone()
             sess.watches[i].pending = []
-            return out
+            return (out, sess.coord.projection.pending.remove(watch_id) ?? [])
         }
     }
-    []
+    ([], [])
 }
 
 /// Drains queued events for `watch_id` with non-adjacent updates for the same
@@ -405,6 +441,9 @@ pub fn DurableSession.poll_watch_folded(mut sess: DurableSession, watch_id: Watc
 /// and rejects subsequent mutations.
 pub fn DurableSession.close(mut sess: DurableSession, reason: str) -> () {
     if sess.closed { return }
+    if sess.close_seal_box != 0 {
+        std.hot.with_box_mut<std.sync.Atomic<bool>, ()>(sess.close_seal_box, { mut cell => cell.store(true, .Release) })
+    }
     sess.closed = true
     sess.close_reason = .Some(reason.clone())
     publish_events(mut sess, [.SessionClosed { reason: reason.clone() }])
@@ -479,6 +518,12 @@ pub fn DurableSession.create_conversation(
         meta_json: meta_json.clone()
     }
     let snap = session_snapshot()?
+    if owner_task_id is .Some(tid) && json_field_get(meta_json, "extensions").is_none()
+        && snap.tasks.lookup(tid) is .Some(t) && snap.conversations.lookup(t.conversation_id) is .Some(parent)
+        && json_field_get(parent.meta_json, "extensions") is .Some(extensions)
+        && json_set_at_path(meta_json, ["extensions"], 0, extensions) is .Ok(inherited) {
+        conv.meta_json = inherited
+    }
     let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
         let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
         wtx.put_conversation(conv.clone())
@@ -533,7 +578,7 @@ pub fn DurableSession.append_entry(
     let res_opt = match try sess.coord.commit_one(plan, now_ms) {
         .Ok(r) => r
         .Err(e) => {
-            sess.close("failed: $e")
+            sess.close("failed: ${runtime_error_message(e)}")
             fail e
         }
     }
@@ -840,20 +885,23 @@ pub fn DurableSession.patch_document(
     if !(existing.retired_at is .None) {
         fail .InvalidState { msg: "cannot patch retired document ${doc_id.raw}" }
     }
+    let (as_delta, content) = if existing.kind == "pi.live" && delta_json == new_value_json {
+        live_revision(existing.value_json, new_value_json)
+    } else { (true, delta_json.clone()) }
     let patched = marrow.cyto_core.DocumentRecord {
         id: existing.id
         kind: existing.kind.clone()
         family: existing.family
         key: existing.key.clone()
         scope: existing.scope
-        version: existing.version + 1u32
+        version: if existing.kind == "pi.live" { existing.version } else { existing.version + 1u32 }
         created_at: existing.created_at
         retired_at: .None
         value_json: new_value_json.clone()
     }
     let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
         let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
-        wtx.put_document(patched.clone(), true, delta_json.clone())
+        wtx.put_document(patched.clone(), as_delta, content.clone())
         marrow.cyto_core.WriteTx.finish(move wtx)
     }
     let res_opt = match try sess.coord.commit_one(plan, now_ms) {
@@ -2038,16 +2086,14 @@ pub fn SessionTableTx.submit_in_commit(
             }
         }
     }
-    let queued_existing = 0u64
-    tx.snap.submissions.for_each { _, s =>
-        if s.conversation_id == conv_id && s.status == .Queued {
-            queued_existing += 1u64
+    let queued_existing = false
+    if !busy {
+        harness.session.queued_submission_scans += 1
+        tx.snap.submissions.for_each { _, s =>
+            if s.conversation_id == conv_id && s.status == .Queued { queued_existing = true }
         }
-    }
-    for i in 0..tx.staged_submissions.len() {
-        let s = tx.staged_submissions[i].clone()
-        if s.conversation_id == conv_id && s.status == .Queued {
-            queued_existing += 1u64
+        for sub in tx.staged_submissions {
+            if sub.conversation_id == conv_id && sub.status == .Queued { queued_existing = true; break }
         }
     }
     let sub_id = marrow.cyto_core.SubmissionId.new(session_alloc_id("submission")?)
@@ -2071,7 +2117,7 @@ pub fn SessionTableTx.submit_in_commit(
     let updated_conv = conv.clone()
     let sub_status = marrow.cyto_core.SubmissionStatus.Queued
     let sub_epoch = conv.run_epoch
-    if !busy && queued_existing == 0u64 {
+    if !busy && !queued_existing {
         match kind.clone() {
             .Write => {
                 let eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
@@ -2199,6 +2245,31 @@ pub fn SessionTableTx.submit_in_commit(
     })
 }
 
+// Resolve terminal candidates against the transaction's final ownership
+// graph. Direct children are forbidden during settlement. New work inside
+// an owned conversation instead defers the owner's terminal transition.
+priv fn stage_owner_holds(mut tx: SessionTableTx, now_ms: i64) -> ()
+    needs { marrow.cyto_store.DurableStore } fails { RuntimeError } {
+    if tx.terminal_candidates.is_empty() { return }
+    let projected = tx.snap.clone()
+    for conv in tx.staged_convs { projected.conversations.insert(conv.id, conv.clone()) }
+    for task in tx.staged_tasks { projected.tasks.insert(task.id, task.clone()) }
+    let owners = foreground_owners(projected)
+    for task in tx.staged_tasks {
+        if !tx.snap.tasks.contains(task.id) && task.parent_task_id is .Some(pid) && tx.terminal_candidates.contains(pid) {
+            fail .InvalidState { msg: "cannot create a child of a finishing task" }
+        }
+    }
+    for i in 0..tx.staged_tasks.len() {
+        let task = tx.staged_tasks[i].clone()
+        if task.state is .Terminal { outcome } && owners.contains(task.id) {
+            let hold = task_hold_record(tx.snap, task.id, outcome, now_ms)?
+            tx.staged_docs.push((hold.clone(), false, hold.value_json.clone()))
+            tx.staged_tasks[i].state = .Running
+        }
+    }
+}
+
 /// Atomically commits all staged conversations, submissions, entries, tasks, and documents to
 /// real SQLite WAL and marks `tx` settled.
 pub fn SessionTableTx.commit(
@@ -2220,6 +2291,7 @@ pub fn SessionTableTx.commit(
         return .Ok(sess.coord.last_seq.raw)
     }
     if sess.is_read_only() { return .Err(.ReadOnly) }
+    if (try stage_owner_holds(mut tx, now_ms)) is .Err(e) { return .Err(e) }
     let convs_cp = tx.staged_convs.clone()
     let subs_cp = tx.staged_submissions.clone()
     let entries_cp = tx.staged_entries.clone()
@@ -2278,6 +2350,7 @@ pub fn SessionTableTx.commit_with_harness(
         return .Ok(harness.session.coord.last_seq.raw)
     }
     if harness.session.is_read_only() { return .Err(.ReadOnly) }
+    if (try stage_owner_holds(mut tx, now_ms)) is .Err(e) { return .Err(e) }
     let convs_cp = tx.staged_convs.clone()
     let subs_cp = tx.staged_submissions.clone()
     let entries_cp = tx.staged_entries.clone()

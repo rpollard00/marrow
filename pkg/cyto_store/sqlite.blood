@@ -187,8 +187,25 @@ priv linear struct SqliteInner {
     stmt_cache: StmtCache
     trace: Option<Vec<RecordedStmt>>
     tx_count: u64
+    host_ranges: Vec<HostIdRange>
     stopped: bool
     stopped_reason: str
+}
+
+@derive(Copy)
+priv struct HostIdRange {
+    first: i64
+    next: i64
+    end: i64
+}
+
+priv const MAX_RECORD_ID: i64 = 9_007_199_254_740_991
+
+priv fn owns_host_id(ranges: Vec<HostIdRange>, id: i64) -> bool {
+    for range in ranges {
+        if id >= range.first && id < range.next { return true }
+    }
+    false
 }
 
 /// Shared host batch publication state and metadata cache attached to a
@@ -319,7 +336,8 @@ priv fn col_text(st: marrow.cyto_sqlite.Stmt, col: i32) -> str needs { marrow.cy
 }
 
 priv fn schema_initialized(db: marrow.cyto_sqlite.Db, s: SqliteSchema) -> bool needs { marrow.cyto_sqlite.SqlSys } {
-    let .Ok(st) = try db.prepare("SELECT COALESCE(MAX(version), 0) FROM ${s.durable_schema};") else {
+    let .Ok(st) = try db.prepare("SELECT COALESCE(MAX(version), 0) FROM ${s.durable_schema}
+        WHERE EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '${s.record_ids}_host_ranges');") else {
         return false
     }
     defer marrow.cyto_sqlite.Stmt.finalize(move st)
@@ -552,11 +570,17 @@ priv fn init_schema(db: marrow.cyto_sqlite.Db, s: SqliteSchema, now_ms: i64) -> 
         }
     }
 
+    // Existing stores gain the allocator table in the same initialization
+    // transaction. Their current high-water mark remains the first usable ID.
+    exec_sql(db, "CREATE TABLE IF NOT EXISTS ${s.record_ids}_host_ranges (
+        first_id INTEGER PRIMARY KEY, end_id INTEGER NOT NULL CHECK (end_id > first_id)
+    ) STRICT;")?
+
     exec_sql(db, "COMMIT;")?
 }
 
 /// Opens a `SqliteDurableStore` at `path` with optional table `prefix` and initializes
-/// all 13 `STRICT` WAL tables. Seeds `SecureMap` via OpenSSL CSPRNG (`marrow.sys`).
+/// the `STRICT` WAL tables. Seeds `SecureMap` via OpenSSL CSPRNG (`marrow.sys`).
 pub fn SqliteDurableStore.open(path: str, prefix: str, now_ms: i64) -> SqliteDurableStore
     needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
     fails { StoreError }
@@ -588,6 +612,7 @@ pub fn SqliteDurableStore.open(path: str, prefix: str, now_ms: i64) -> SqliteDur
         stmt_cache: StmtCache.new()
         trace: .None
         tx_count: 0u64
+        host_ranges: []
         stopped: false
         stopped_reason: ""
     }
@@ -637,6 +662,7 @@ pub fn SqliteDurableStore.open_with_gate(
         stmt_cache: StmtCache.new()
         trace: .None
         tx_count: 0u64
+        host_ranges: []
         stopped: false
         stopped_reason: ""
     }
@@ -675,7 +701,7 @@ pub fn SqliteDurableStore.close(move store: SqliteDurableStore) -> () needs { ma
     std.sync.Shared.release_mutex(move batch_host)
     std.sync.Shared.release_mutex(move close_gate)
     let st = std.sync.Mutex.into_inner(move inner)
-    let SqliteInner { db, schema: _, memo_key: _, stmt_cache, trace: _, tx_count: _, stopped: _, stopped_reason: _ } = move st
+    let SqliteInner { db, schema: _, memo_key: _, stmt_cache, trace: _, tx_count: _, host_ranges: _, stopped: _, stopped_reason: _ } = move st
     StmtCache.close(move stmt_cache)
     marrow.cyto_sqlite.Db.close(move db)
 }
@@ -712,7 +738,7 @@ pub fn SqliteDurableStore.attach_batch_host(store: SqliteDurableStore) -> ()
     std.sync.Shared.with_mutex(store.batch_host) { mut b =>
         b.attached = true
         b.meta_valid = true
-        b.cached_next_id = next_id
+        b.cached_next_id = std.num.max(b.cached_next_id, next_id)
         b.cached_next_seq = next_seq
     }
 }
@@ -746,28 +772,29 @@ priv fn park_gate_ms(ms_ns: u64) -> () {
 /// Marks a shared close gate closed, waits until all admitted reads, active writes,
 /// and active exports drain, and then releases all owner claims.
 pub fn request_close_on_gate(gate: std.sync.Shared<std.sync.Mutex<CloseGateState>>) -> () {
-    let need_wait = std.sync.Shared.with_mutex(gate) { mut g =>
-        g.closed = true
-        if g.admitted_reads > 0u64 || g.admitted_writes > 0u64 || g.exporting {
-            true
-        } else {
-            g.drain_sent = true
-            g.claims = []
-            false
-        }
+    let _ = await_close_on_gate(gate, { => false })
+}
+
+priv fn finish_close_if_idle(mut g: CloseGateState) -> () {
+    if g.closed && g.admitted_reads == 0 && g.admitted_writes == 0 && !g.exporting {
+        g.claims = []
+        g.drain_sent = true
     }
-    if need_wait {
-        loop {
-            let done = std.sync.Shared.with_mutex(gate) { mut g =>
-                g.admitted_reads == 0u64 && g.admitted_writes == 0u64 && !g.exporting
-            }
-            if done { break }
-            park_gate_ms(1_000_000u64)
-        }
-        std.sync.Shared.with_mutex(gate) { mut g =>
-            g.drain_sent = true
-            g.claims = []
-        }
+}
+
+// Cancellation releases only the caller. The last read, writer or export
+// retains responsibility for completing the drain and releasing claims.
+priv fn await_close_on_gate(
+    gate: std.sync.Shared<std.sync.Mutex<CloseGateState>>, cancelled: () -> bool
+) -> bool {
+    std.sync.Shared.with_mutex(gate) { mut g =>
+        g.closed = true
+        finish_close_if_idle(mut g)
+    }
+    loop {
+        if (std.sync.Shared.with_mutex(gate) { g => g.drain_sent }) { return true }
+        if cancelled() { return false }
+        park_gate_ms(1_000_000u64)
     }
 }
 
@@ -954,9 +981,7 @@ priv fn end_admitted_write(gate: std.sync.Shared<std.sync.Mutex<CloseGateState>>
         if g.admitted_writes > 0u64 {
             g.admitted_writes -= 1u64
         }
-        if g.closed && g.admitted_reads == 0u64 && g.admitted_writes == 0u64 && !g.exporting {
-            g.drain_sent = true
-        }
+        finish_close_if_idle(mut g)
     }
 }
 
@@ -985,9 +1010,7 @@ priv fn begin_export_gate(gate: std.sync.Shared<std.sync.Mutex<CloseGateState>>)
 priv fn end_export_gate(gate: std.sync.Shared<std.sync.Mutex<CloseGateState>>) -> () {
     std.sync.Shared.with_mutex(gate) { mut g =>
         g.exporting = false
-        if g.closed && g.admitted_reads == 0u64 && g.admitted_writes == 0u64 {
-            g.drain_sent = true
-        }
+        finish_close_if_idle(mut g)
     }
 }
 
@@ -1010,9 +1033,7 @@ priv fn end_admitted_read_on_gate(gate: std.sync.Shared<std.sync.Mutex<CloseGate
         if g.admitted_reads > 0u64 {
             g.admitted_reads -= 1u64
         }
-        if g.closed && g.admitted_reads == 0u64 && g.admitted_writes == 0u64 && !g.exporting {
-            g.drain_sent = true
-        }
+        finish_close_if_idle(mut g)
     }
 }
 
@@ -1105,6 +1126,7 @@ pub fn SqliteDurableStore.commit_batches_ex(
             mut st.stopped,
             mut st.stopped_reason,
             store.batch_host,
+            st.host_ranges,
             batches,
             fence,
             owner_id,
@@ -1114,17 +1136,7 @@ pub fn SqliteDurableStore.commit_batches_ex(
             outbox_owner
         ) { () }?
     }
-    let stored: u64 = match res.clone() {
-        .Stored { stored: n, .. } => n
-        .Refused { stored: n, .. } => n
-    }
-    if stored > 0u64 {
-        publishing_on_host(store.batch_host) {
-            std.sync.Shared.with_mutex(store.batch_host) { mut b =>
-                b.published_commits += stored
-            }
-        }
-    }
+    publish_receipts(store.batch_host, res, { _, _ => () })
     res
 }
 
@@ -1156,6 +1168,7 @@ pub fn SqliteDurableStore.commit_batches_barrier(
             mut st.stopped,
             mut st.stopped_reason,
             store.batch_host,
+            st.host_ranges,
             batches,
             fence,
             owner_id,
@@ -1165,17 +1178,7 @@ pub fn SqliteDurableStore.commit_batches_barrier(
             outbox_owner
         ) { wait_on_tx_barrier(barrier) }?
     }
-    let stored: u64 = match res.clone() {
-        .Stored { stored: n, .. } => n
-        .Refused { stored: n, .. } => n
-    }
-    if stored > 0u64 {
-        publishing_on_host(store.batch_host) {
-            std.sync.Shared.with_mutex(store.batch_host) { mut b =>
-                b.published_commits += stored
-            }
-        }
-    }
+    publish_receipts(store.batch_host, res, { _, _ => () })
     res
 }
 
@@ -1207,6 +1210,7 @@ pub fn SqliteDurableStore.commit_batches_with_receipts(
             mut st.stopped,
             mut st.stopped_reason,
             store.batch_host,
+            st.host_ranges,
             batches,
             fence,
             owner_id,
@@ -1216,21 +1220,27 @@ pub fn SqliteDurableStore.commit_batches_with_receipts(
             outbox_owner
         ) { () }?
     }
-    let seqs: Vec<marrow.cyto_core.CommitSeq> = match res.clone() {
-        .Stored { seqs: s, .. } => s
-        .Refused { seqs: s, .. } => s
+    publish_receipts(store.batch_host, res, on_receipt)
+    res
+}
+
+// One database transaction can store a prefix of many logical commits. End
+// the host batch before publishing the next revision so followers see each.
+priv fn publish_receipts(
+    host: std.sync.Shared<std.sync.Mutex<PublishBatchState>>,
+    result: MultiBatchResult,
+    on_receipt: (u64, marrow.cyto_core.CommitSeq) -> ()
+) -> () {
+    let seqs = match result {
+        .Stored { seqs, .. } => seqs
+        .Refused { seqs, .. } => seqs
     }
-    if !seqs.is_empty() {
-        publishing_on_host(store.batch_host) {
-            std.sync.Shared.with_mutex(store.batch_host) { mut b =>
-                b.published_commits += seqs.len()
-            }
-            for i in 0u64..seqs.len() {
-                on_receipt(i, seqs[i])
-            }
+    for i in 0..seqs.len() {
+        publishing_on_host(host) {
+            std.sync.Shared.with_mutex(host) { mut b => b.published_commits += 1 }
+            on_receipt(i, seqs[i])
         }
     }
-    res
 }
 
 /// Materializes a document at `at_seq` (`None` = current) by replaying stored delta revisions.
@@ -1460,32 +1470,37 @@ pub fn SqliteDurableStore.scan_entries_checked(
 }
 
 /// First statement inside EVERY `BEGIN IMMEDIATE` write batch: verifies monotonic
-/// fence ownership and renews lease heartbeat; if `changes() != 1`, rolls back
-/// and fails `StoreError.Fenced`.
+/// fence ownership and renews the lease heartbeat. The enclosing transaction
+/// rolls back if SQLite finds no matching fence.
 priv fn verify_sql_fence(
     db: marrow.cyto_sqlite.Db,
     s: SqliteSchema,
     fence: marrow.cyto_core.FenceToken,
     owner_id: str,
     now_ms: i64,
-    ttl_ms: i64
-) -> () needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
-    {
-        let upd = prep_sql(
-            db,
-            "UPDATE ${s.durable_leases} SET heartbeat_at_ms = ?1, expires_at_ms = ?2 WHERE singleton = 1 AND fence_token = ?3 AND owner_id = ?4;"
-        )?
-        defer marrow.cyto_sqlite.Stmt.finalize(move upd)
-        bind_i64(upd, 1, now_ms)?
-        bind_i64(upd, 2, now_ms + ttl_ms)?
-        bind_i64(upd, 3, fence.raw.to_i64())?
-        bind_text(upd, 4, owner_id)?
-        let _ = step_stmt(upd)?
+    ttl_ms: i64,
+    read_metadata: bool = false
+) -> (i64, i64) needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    let sql = "UPDATE ${s.durable_leases} SET heartbeat_at_ms = ?1, expires_at_ms = ?2
+        WHERE singleton = 1 AND fence_token = ?3 AND owner_id = ?4 RETURNING "
+    if read_metadata {
+        sql.push("(SELECT next_id FROM ${s.durable_metadata} WHERE singleton = 1),
+                  (SELECT next_seq FROM ${s.durable_metadata} WHERE singleton = 1);")
+    } else {
+        sql.push("1, 0;")
     }
-    if db.changes() != 1 {
-        db.rollback()
-        fail .Fenced { expected: fence }
-    }
+    let upd = prep_sql(db, sql)?
+    defer marrow.cyto_sqlite.Stmt.finalize(move upd)
+    bind_i64(upd, 1, now_ms)?
+    bind_i64(upd, 2, now_ms + ttl_ms)?
+    bind_i64(upd, 3, fence.raw.to_i64())?
+    bind_text(upd, 4, owner_id)?
+    if step_stmt(upd)? != .Row { fail .Fenced { expected: fence } }
+    let next_id = upd.col_i64(0)
+    let seq = upd.col_i64(1)
+    let _ = step_stmt(upd)?
+    if read_metadata && next_id < 2 { fail .Corruption { msg: "missing durable_metadata singleton row" } }
+    (next_id, seq)
 }
 
 priv fn bump_next_id(db: marrow.cyto_sqlite.Db, s: SqliteSchema, min_next: i64) -> () needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
@@ -1495,11 +1510,26 @@ priv fn bump_next_id(db: marrow.cyto_sqlite.Db, s: SqliteSchema, min_next: i64) 
     let _ = step_stmt(st)?
 }
 
-priv fn register_record_id(db: marrow.cyto_sqlite.Db, s: SqliteSchema, id: i64, record_type: str) -> () needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
-    let st = prep_sql(db, "INSERT OR IGNORE INTO ${s.record_ids} (id, record_type) VALUES (?1, ?2);")?
+priv fn register_record_id(
+    db: marrow.cyto_sqlite.Db, s: SqliteSchema, id: i64, record_type: str, reserved_here: bool = false
+) -> () needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    // Keep the legacy per-table write behavior outside reserved ranges.
+    // Only the minting handle may claim an unused ID inside a host range.
+    let st = prep_sql(db, "WITH reservation AS (
+        SELECT COALESCE((SELECT end_id FROM ${s.record_ids}_host_ranges
+            WHERE first_id <= ?1 ORDER BY first_id DESC LIMIT 1), 0) AS end_id
+    )
+    INSERT INTO ${s.record_ids} (id, record_type)
+    SELECT ?1, ?2 FROM reservation WHERE ?3 OR ?1 >= end_id
+        OR EXISTS (SELECT 1 FROM ${s.record_ids} WHERE id = ?1 AND record_type = ?2)
+    ON CONFLICT(id) DO UPDATE SET record_type = record_type
+        WHERE record_type = excluded.record_type OR ?1 >= (SELECT end_id FROM reservation)
+    RETURNING id;")?
     defer marrow.cyto_sqlite.Stmt.finalize(move st)
     bind_i64(st, 1, id)?
     bind_text(st, 2, record_type)?
+    bind_i64(st, 3, if reserved_here { 1 } else { 0 })?
+    if step_stmt(st)? != .Row { fail .InvalidRequest { msg: "ID $id already reserved or assigned" } }
     let _ = step_stmt(st)?
 }
 
@@ -1637,7 +1667,7 @@ priv fn sql_heartbeat_lease(
         exec_sql(db, "BEGIN IMMEDIATE;")?
         errdefer db.rollback()
         st.tx_count += 1u64
-        verify_sql_fence(db, s, fence, owner_id, now_ms, ttl_ms)?
+        let _ = verify_sql_fence(db, s, fence, owner_id, now_ms, ttl_ms)?
         commit_or_stop(db, mut st.stopped, mut st.stopped_reason)?
     }
 }
@@ -1669,46 +1699,64 @@ priv fn sql_current_lease(inner: std.sync.Mutex<SqliteInner>) -> Option<marrow.c
     }
 }
 
-priv fn sql_allocate_id(inner: std.sync.Mutex<SqliteInner>, record_type: str) -> u64
-    needs { marrow.cyto_sqlite.SqlSys }
-    fails { StoreError }
-{
-    std.sync.Mutex.with(inner) { mut st =>
-        assert_not_stopped(st.stopped, st.stopped_reason)?
-        let db = st.db
-        let s = st.schema.clone()
-        exec_sql(db, "BEGIN IMMEDIATE;")?
-        errdefer db.rollback()
-        st.tx_count += 1u64
-
-        let next_id: i64 = 2
-        {
-            let sel = prep_sql(db, "SELECT next_id FROM ${s.durable_metadata} WHERE singleton = 1;")?
-            defer marrow.cyto_sqlite.Stmt.finalize(move sel)
-            if step_stmt(sel)? == .Row {
-                next_id = sel.col_i64(0)
-            }
-        }
-        {
-            let upd = prep_sql(db, "UPDATE ${s.durable_metadata} SET next_id = ?1 WHERE singleton = 1;")?
-            defer marrow.cyto_sqlite.Stmt.finalize(move upd)
-            bind_i64(upd, 1, next_id + 1)?
-            let _ = step_stmt(upd)?
-        }
-        register_record_id(db, s, next_id, record_type)?
-        commit_or_stop(db, mut st.stopped, mut st.stopped_reason)?
-        next_id.to_u64()
+// Both allocation modes advance the same durable high-water mark. Reserve a
+// host range in one transaction, then dispense its IDs under the handle lock.
+priv fn sql_reserve_ids(mut st: SqliteInner, record_type: Option<str>)
+    -> HostIdRange needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    assert_not_stopped(st.stopped, st.stopped_reason)?
+    let db = st.db
+    let s = st.schema.clone()
+    exec_sql(db, "BEGIN IMMEDIATE;")?
+    errdefer db.rollback()
+    st.tx_count += 1u64
+    let first = read_next_record_id(db, s)?
+    if first > MAX_RECORD_ID { fail .InvalidRequest { msg: "ID space is exhausted" } }
+    let size: i64 = if record_type.is_some() { 1 } else { 64 }
+    let end = std.num.min(first + size, MAX_RECORD_ID + 1)
+    bump_next_id(db, s, end)?
+    if record_type is .Some(kind) {
+        register_record_id(db, s, first, kind)?
+    } else {
+        let ins = prep_sql(db, "INSERT INTO ${s.record_ids}_host_ranges (first_id, end_id) VALUES (?1, ?2);")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move ins)
+        bind_i64(ins, 1, first)?
+        bind_i64(ins, 2, end)?
+        let _ = step_stmt(ins)?
     }
+    commit_or_stop(db, mut st.stopped, mut st.stopped_reason)?
+    HostIdRange { first, next: first, end }
 }
 
-priv fn sql_snapshot(inner: std.sync.Mutex<SqliteInner>) -> marrow.cyto_core.SnapshotView
+priv fn read_next_record_id(db: marrow.cyto_sqlite.Db, s: SqliteSchema) -> i64
+    needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    let sel = prep_sql(db, "SELECT next_id FROM ${s.durable_metadata} WHERE singleton = 1;")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move sel)
+    if step_stmt(sel)? != .Row { fail .Corruption { msg: "Durable SQLite metadata is missing" } }
+    let next_id = sel.col_i64(0)
+    if next_id < 2 { fail .Corruption { msg: "invalid next record ID" } }
+    next_id
+}
+
+priv fn sql_allocate_id(inner: std.sync.Mutex<SqliteInner>, record_type: str) -> u64
+    needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    std.sync.Mutex.with(inner) { mut st => sql_reserve_ids(mut st, .Some(record_type.clone()))?.first.to_u64() }
+}
+
+priv fn paged_snapshot(
+    inner: std.sync.Mutex<SqliteInner>, gate: std.sync.Shared<std.sync.Mutex<CloseGateState>>,
+    on_page: (u64) -> ()
+) -> marrow.cyto_core.SnapshotView
     needs { marrow.cyto_sqlite.SqlSys }
     fails { StoreError }
 {
+    begin_admitted_read_on_gate(gate)?
+    defer end_admitted_read_on_gate(gate)
     std.sync.Mutex.with(inner) { mut st =>
         assert_not_stopped(st.stopped, st.stopped_reason)?
         let db = st.db
         let s = st.schema.clone()
+        exec_sql(db, "BEGIN;")?
+        defer db.rollback()
         let snap = marrow.cyto_core.SnapshotView.empty(st.memo_key)
 
         {
@@ -1735,6 +1783,8 @@ priv fn sql_snapshot(inner: std.sync.Mutex<SqliteInner>) -> marrow.cyto_core.Sna
         }
 
         {
+            // Step a single WAL cursor so page boundaries never change the read snapshot.
+            let count: u64 = 0
             let sel = prep_sql(db, "SELECT record FROM ${s.entries};")?
             defer marrow.cyto_sqlite.Stmt.finalize(move sel)
             while step_stmt(sel)? == .Row {
@@ -1745,6 +1795,13 @@ priv fn sql_snapshot(inner: std.sync.Mutex<SqliteInner>) -> marrow.cyto_core.Sna
                 }
                 let id = rec.id
                 snap.entries.insert(id, move rec)
+                count += 1
+                if count % 256 == 0 {
+                    on_page(count)
+                    if (std.sync.Shared.with_mutex(gate) { g => g.closed }) {
+                        fail .Io { msg: "SqliteStorage is closed" }
+                    }
+                }
             }
         }
 
@@ -1800,6 +1857,36 @@ priv fn sql_snapshot(inner: std.sync.Mutex<SqliteInner>) -> marrow.cyto_core.Sna
     }
 }
 
+priv fn adopt_live_revision(
+    db: marrow.cyto_sqlite.Db, s: SqliteSchema, proposed: marrow.cyto_core.DocumentRecord,
+    is_delta: bool, content_json: str, mut live_written: Set<marrow.cyto_core.DocumentId>
+) -> (marrow.cyto_core.DocumentRecord, bool, str) needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    let doc = proposed.clone()
+    let did = doc.id
+    let delta_revision = is_delta
+    let revision = content_json.clone()
+    if doc.kind == "pi.live" {
+        if is_delta {
+            let sel = prep_sql(db, "SELECT record FROM ${s.documents} WHERE id = ?1 AND retired_at IS NULL;")?
+            defer marrow.cyto_sqlite.Stmt.finalize(move sel)
+            bind_i64(sel, 1, did.raw.to_i64())?
+            if step_stmt(sel)? != .Row { fail .InvalidRequest { msg: "missing live document for delta" } }
+            let .Ok(previous) = try std.json.decode<marrow.cyto_core.DocumentRecord>(col_text(sel, 0)?)
+                else { fail .Corruption { msg: "invalid stored live document" } }
+            doc.value_json = encode_json_val(apply_delta_ops(parse_json_val(previous.value_json)?, content_json)?)
+        } else {
+            doc.value_json = content_json.clone()
+        }
+        // A document has one revision per sequence. If the batch
+        // patches it again, keep the combined value as a base.
+        if !live_written.insert(did) {
+            delta_revision = false
+            revision = doc.value_json.clone()
+        }
+    }
+    (doc, delta_revision, revision)
+}
+
 priv fn sql_commit_batch(
     inner: std.sync.Mutex<SqliteInner>,
     req: BatchCommitRequest
@@ -1812,18 +1899,8 @@ priv fn sql_commit_batch(
         exec_sql(db, "BEGIN IMMEDIATE;")?
         errdefer db.rollback()
         st.tx_count += 1u64
-        verify_sql_fence(db, s, req.fence_token, req.owner_id, req.now_ms, req.lease_ttl_ms)?
-
-        let cur_seq: i64 = 0
-        let next_id: i64 = 2
-        {
-            let sel = prep_sql(db, "SELECT next_id, next_seq FROM ${s.durable_metadata} WHERE singleton = 1;")?
-            defer marrow.cyto_sqlite.Stmt.finalize(move sel)
-            if step_stmt(sel)? == .Row {
-                next_id = sel.col_i64(0)
-                cur_seq = sel.col_i64(1)
-            }
-        }
+        let (first_id, cur_seq) = verify_sql_fence(db, s, req.fence_token, req.owner_id, req.now_ms, req.lease_ttl_ms, true)?
+        let next_id = first_id
         let pre_next_id = plan_max_explicit_next_id(req.plans, next_id)
         if pre_next_id > next_id {
             next_id = pre_next_id
@@ -1840,6 +1917,7 @@ priv fn sql_commit_batch(
 
         let delta = marrow.cyto_core.CommitDelta.empty(new_seq, req.fence_token)
         let signal_changes = Set.new<marrow.cyto_core.TaskId>()
+        let live_written = Set.new<marrow.cyto_core.DocumentId>()
 
         for p_idx in 0..req.plans.len() {
             let plan = req.plans[p_idx].clone()
@@ -1848,7 +1926,7 @@ priv fn sql_commit_batch(
                     .PutConversation { conv } => {
                         let cid = conv.id
                         let rec_json = std.json.encode(conv)
-                        register_record_id(db, s, cid.raw.to_i64(), "conversation")?
+                        register_record_id(db, s, cid.raw.to_i64(), "conversation", owns_host_id(st.host_ranges, cid.raw.to_i64()))?
                         bump_next_id_local(db, s, mut next_id, cid.raw.to_i64() + 1)?
                         let ins = prep_sql(
                             db,
@@ -1881,7 +1959,7 @@ priv fn sql_commit_batch(
                             payload_json: entry.payload_json
                         }
                         let rec_json = std.json.encode(rec)
-                        register_record_id(db, s, eid.raw.to_i64(), "entry")?
+                        register_record_id(db, s, eid.raw.to_i64(), "entry", owns_host_id(st.host_ranges, eid.raw.to_i64()))?
                         bump_next_id_local(db, s, mut next_id, eid.raw.to_i64() + 1)?
                         let ins = prep_sql(
                             db,
@@ -1905,7 +1983,7 @@ priv fn sql_commit_batch(
                         let bg_int: i64 = if task.background { 1 } else { 0 }
                         let rec_json = std.json.encode(task)
 
-                        register_record_id(db, s, tid.raw.to_i64(), "task")?
+                        register_record_id(db, s, tid.raw.to_i64(), "task", owns_host_id(st.host_ranges, tid.raw.to_i64()))?
                         bump_next_id_local(db, s, mut next_id, tid.raw.to_i64() + 1)?
                         {
                             let ins = prep_sql(
@@ -2002,7 +2080,7 @@ priv fn sql_commit_batch(
                     .PutSubmission { sub } => {
                         let sid = sub.id
                         let rec_json = std.json.encode(sub)
-                        register_record_id(db, s, sid.raw.to_i64(), "submission")?
+                        register_record_id(db, s, sid.raw.to_i64(), "submission", owns_host_id(st.host_ranges, sid.raw.to_i64()))?
                         bump_next_id_local(db, s, mut next_id, sid.raw.to_i64() + 1)?
                         let ins = prep_sql(
                             db,
@@ -2023,8 +2101,11 @@ priv fn sql_commit_batch(
                     }
                     .PutDocument { doc, is_delta, content_json } => {
                         let did = doc.id
+                        let (doc, delta_revision, revision) = adopt_live_revision(
+                            db, s, doc, is_delta, content_json, mut live_written
+                        )?
                         let rec_json = std.json.encode(doc)
-                        register_record_id(db, s, did.raw.to_i64(), "document")?
+                        register_record_id(db, s, did.raw.to_i64(), "document", owns_host_id(st.host_ranges, did.raw.to_i64()))?
                         bump_next_id_local(db, s, mut next_id, did.raw.to_i64() + 1)?
                         {
                             let ins = prep_sql(
@@ -2054,9 +2135,9 @@ priv fn sql_commit_batch(
                             defer marrow.cyto_sqlite.Stmt.finalize(move rev)
                             bind_i64(rev, 1, did.raw.to_i64())?
                             bind_i64(rev, 2, new_seq_i64)?
-                            bind_text(rev, 3, if is_delta { "delta" } else { "base" })?
+                            bind_text(rev, 3, if delta_revision { "delta" } else { "base" })?
                             bind_i64(rev, 4, doc.version.to_i64())?
-                            bind_text(rev, 5, content_json)?
+                            bind_text(rev, 5, revision)?
                             let _ = step_stmt(rev)?
                         }
                         delta.documents_changed.push(did)
@@ -2137,7 +2218,7 @@ priv fn sql_commit_batch(
                     }
                     .EnqueueOutbox { event } => {
                         let oid = event.id
-                        register_record_id(db, s, oid.raw.to_i64(), "outbox")?
+                        register_record_id(db, s, oid.raw.to_i64(), "outbox", owns_host_id(st.host_ranges, oid.raw.to_i64()))?
                         bump_next_id_local(db, s, mut next_id, oid.raw.to_i64() + 1)?
                         let ins = prep_sql(
                             db,
@@ -2294,7 +2375,7 @@ priv fn sql_ack_outbox(
         exec_sql(db, "BEGIN IMMEDIATE;")?
         errdefer db.rollback()
         st.tx_count += 1u64
-        verify_sql_fence(db, s, fence, owner_id, now_ms, ttl_ms)?
+        let _ = verify_sql_fence(db, s, fence, owner_id, now_ms, ttl_ms)?
 
         for i in 0..ids.len() {
             let upd = prep_sql(db, "UPDATE ${s.durable_outbox} SET delivered_at_ms = ?1 WHERE id = ?2;")?
@@ -2343,21 +2424,45 @@ pub fn SqliteDurableStore.allocate_id(store: SqliteDurableStore, record_type: st
     needs { marrow.cyto_sqlite.SqlSys }
     fails { StoreError }
 {
+    store.mint_id(record_type, .Durable)?
+}
+
+@derive(Copy, Eq)
+pub enum IdReservation {
+    Host
+    Durable
+}
+
+/// Host IDs come from ranges reserved durably by this handle. A durable
+/// reservation also records the ID's type before returning.
+pub fn SqliteDurableStore.mint_id(
+    store: SqliteDurableStore, record_type: str, reservation: IdReservation = .Host
+) -> u64 needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
     begin_admitted_write(store.close_gate)?
     defer end_admitted_write(store.close_gate)
+    if reservation == .Host && store.has_batch_host() {
+        return std.sync.Mutex.with(store.inner) { mut st =>
+            assert_not_stopped(st.stopped, st.stopped_reason)?
+            let n = st.host_ranges.len()
+            if n == 0 || st.host_ranges[n - 1].next == st.host_ranges[n - 1].end {
+                let reserved = sql_reserve_ids(mut st, .None)?
+                st.host_ranges.push(reserved)
+            }
+            let index = st.host_ranges.len() - 1
+            let id = st.host_ranges[index].next
+            st.host_ranges[index].next += 1
+            id.to_u64()
+        }
+    }
     invalidate_batch_host_meta(store.batch_host)
-    let id = sql_allocate_id(store.inner, record_type)?
-    invalidate_batch_host_meta(store.batch_host)
-    id
+    sql_allocate_id(store.inner, record_type)?
 }
 
 pub fn SqliteDurableStore.snapshot(store: SqliteDurableStore) -> marrow.cyto_core.SnapshotView
     needs { marrow.cyto_sqlite.SqlSys }
     fails { StoreError }
 {
-    store.begin_admitted_read()?
-    defer store.end_admitted_read()
-    sql_snapshot(store.inner)?
+    paged_snapshot(store.inner, store.close_gate, { _ => () })?
 }
 
 pub fn SqliteDurableStore.commit_batch(
@@ -2477,7 +2582,7 @@ priv fn close_sqlite_parts(
     std.sync.Shared.release_mutex(move batch_host)
     std.sync.Shared.release_mutex(move close_gate)
     let st = std.sync.Mutex.into_inner(move inner)
-    let SqliteInner { db, schema: _, memo_key: _, stmt_cache, trace: _, tx_count: _, stopped: _, stopped_reason: _ } = move st
+    let SqliteInner { db, schema: _, memo_key: _, stmt_cache, trace: _, tx_count: _, host_ranges: _, stopped: _, stopped_reason: _ } = move st
     StmtCache.close(move stmt_cache)
     marrow.cyto_sqlite.Db.close(move db)
 }
@@ -2509,9 +2614,7 @@ pub layer SqliteStoreLayer(path: str, prefix: str, now_ms: i64): DurableStore
         sql_current_lease(inner)?
     }
     fn snapshot() -> marrow.cyto_core.SnapshotView fails { StoreError } {
-        begin_admitted_read_on_gate(close_gate)?
-        defer end_admitted_read_on_gate(close_gate)
-        sql_snapshot(inner)?
+        paged_snapshot(inner, close_gate, { _ => () })?
     }
     fn allocate_id(record_type: str) -> u64 fails { StoreError } {
         begin_admitted_write(close_gate)?

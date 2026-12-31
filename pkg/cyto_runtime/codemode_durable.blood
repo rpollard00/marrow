@@ -1251,6 +1251,57 @@ priv fn journal_waiting_all_done(j: CodemodeJournalDoc, waiting_calls: Vec<str>)
     true
 }
 
+priv struct CodemodeParkCursor {
+    task: marrow.cyto_core.TaskId
+    keys: Vec<str>
+    slots: Vec<marrow.cyto_core.TaskId>
+    next: u64
+}
+
+priv fn slot_parked(snap: marrow.cyto_core.SnapshotView, tid: marrow.cyto_core.TaskId, mut reads: u64) -> bool {
+    reads += 1
+    let .Some(child) = snap.tasks.lookup(tid) else { return false }
+    !child.abort_requested && (child.state is .WaitingSignal { .. } || child.state is .WaitingTimer { .. })
+}
+
+// Advance over a sleeping prefix only once. Revalidate it in the final
+// transaction snapshot in case a child woke up while a sibling was running.
+priv fn nested_slots_parked(
+    mut h: DurableHarness, snap: marrow.cyto_core.SnapshotView,
+    task: marrow.cyto_core.TaskId, keys: Vec<str>
+) -> bool {
+    if !(h.park_cursor is .Some(c) && c.task == task && c.keys == keys) {
+        let index = Map.new<str, marrow.cyto_core.TaskId>()
+        snap.documents.for_each { _, d =>
+            if d.retired_at.is_none() && d.scope == (.Task { task_id: task }) && d.kind == NESTED_CALL_DOC_KIND {
+                if (try std.json.decode<NestedCallDoc>(d.value_json)) is .Ok(call) {
+                    index.insert(d.key.clone(), call.child_task_id)
+                }
+            }
+        }
+        let slots: Vec<marrow.cyto_core.TaskId> = []
+        for k in keys {
+            if index.lookup(k) is .Some(tid) { slots.push(tid) }
+        }
+        if slots.is_empty() { return true }
+        h.park_cursor = .Some(CodemodeParkCursor { task, keys: keys.clone(), slots, next: 0 })
+    }
+    let .Some(cursor) = h.park_cursor.clone() else { return false }
+    let prefix = cursor.next
+    while cursor.next < cursor.slots.len() {
+        if !slot_parked(snap, cursor.slots[cursor.next], mut h.park_slot_reads) {
+            h.park_cursor = .Some(cursor)
+            return false
+        }
+        cursor.next += 1
+    }
+    h.park_cursor = .None
+    for i in 0..prefix {
+        if !slot_parked(snap, cursor.slots[i], mut h.park_slot_reads) { return false }
+    }
+    true
+}
+
 /// Decides whether to park the script on `waiting_calls`. Returns false (no park) if any
 /// wait already resolved, or if the script ended, or if the sandbox closed.
 pub fn DurableHarness.codemode_decide_park(
@@ -1264,50 +1315,28 @@ pub fn DurableHarness.codemode_decide_park(
     fails { RuntimeError }
 {
     ensure_session_open(harness.session)?
-    let .Some(run) = harness.codemode_get_run(task_id)? else { return false }
-    if sandbox_closed || run.status != "running" { return false }
-    if run.waiting_calls.len() > 0u64 && run.waiting { return true }
-    let .Some(journal) = harness.codemode_get_journal(task_id)? else { return false }
-    for i in 0..waiting_calls.len() {
-        let key = waiting_calls[i].clone()
-        for k in 0..journal.entries.len() {
-            let e = journal.entries[k].clone()
-            if e.key == key && (e.status == "ok" || e.status == "error" || e.status == "interrupted") {
-                // A resolved call wins over the park: no wait, replay delivers it immediately.
-                return false
-            }
-        }
-    }
+    if sandbox_closed { harness.park_cursor = .None; return false }
     let snap = session_snapshot()?
     let scope = marrow.cyto_core.DocumentScope.Task { task_id }
-    let .Some(run_rec) = cm_find_doc(snap.clone(), CODEMODE_RUN_DOC_KIND, scope) else { return false }
-    let nr = run
+    let .Some(run_rec) = cm_find_doc(snap, CODEMODE_RUN_DOC_KIND, scope) else { return false }
+    let .Ok(nr) = try std.json.decode<CodemodeRunDoc>(run_rec.value_json) else { return false }
+    if nr.status != "running" { return false }
+    if !nr.waiting_calls.is_empty() && nr.waiting { return true }
+    if !nested_slots_parked(mut harness, snap, task_id, waiting_calls) { return false }
+    let .Some(jrec) = cm_find_doc(snap, CODEMODE_JOURNAL_DOC_KIND, scope) else { return false }
+    let .Ok(jr) = try std.json.decode<CodemodeJournalDoc>(jrec.value_json) else { return false }
+    let waiting = Set.new<str>()
+    for key in waiting_calls { let _ = waiting.insert(key.clone()) }
+    for i in 0..jr.entries.len() {
+        if !waiting.contains(jr.entries[i].key) { continue }
+        let status = jr.entries[i].status.clone()
+        if status == "ok" || status == "error" || status == "interrupted" { return false }
+        if status == "running" { jr.entries[i].status = "parked" }
+    }
     nr.waiting = true
     nr.waiting_calls = waiting_calls.clone()
-    let jr = journal.clone()
-    for i in 0..waiting_calls.len() {
-        let key = waiting_calls[i].clone()
-        for k in 0..jr.entries.len() {
-            if jr.entries[k].key == key && jr.entries[k].status == "running" {
-                let prev = jr.entries[k].clone()
-                jr.entries[k] = CodemodeJournalEntry {
-                    id: prev.id
-                    key: prev.key
-                    call_id: prev.call_id
-                    name: prev.name
-                    args_json: prev.args_json
-                    subject_json: prev.subject_json
-                    status: "parked"
-                    result_json: prev.result_json
-                    issued_after: prev.issued_after
-                }
-            }
-        }
-    }
     let rjson = std.json.encode(nr)
     let jjson = std.json.encode(jr)
-    let scope_doc = scope
-    let .Some(jrec) = cm_find_doc(snap.clone(), CODEMODE_JOURNAL_DOC_KIND, scope_doc) else { return false }
     let new_r = marrow.cyto_core.DocumentRecord {
         id: run_rec.id
         kind: run_rec.kind.clone()
@@ -1419,6 +1448,7 @@ pub fn DurableHarness.codemode_end_script(
     fails { RuntimeError }
 {
     ensure_session_open(harness.session)?
+    if harness.park_cursor is .Some(c) && c.task == task_id { harness.park_cursor = .None }
     let .Some(run) = harness.codemode_get_run(task_id)? else { return .Err("codemode run not found") }
     if run.status != "running" {
         return .Err("script_ended")
@@ -1697,7 +1727,7 @@ pub fn DurableHarness.codemode_limit_output(
 ) -> CodemodeOutputResult
     needs { std.sys.Fs, std.sys.Env }
 {
-    let _ = harness
+    let _ = harness.session.closed
     let _ = now_ms
     let total_bytes = raw_output.len()
     let lines = split_content_lines(raw_output)

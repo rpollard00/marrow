@@ -1,0 +1,394 @@
+namespace marrow.cyto_runtime
+
+// A live update carries the full value for snapshot readers. Generate
+// field-level operations once for revision replay and windowed observers.
+priv fn live_diff(before: str, after: str, path: Vec<str>, mut ops: Vec<DocOp>) -> () {
+    if before == after { return }
+    if path.len() < 64 {
+        if parse_json_object_fields(before) is .Ok(old) && parse_json_object_fields(after) is .Ok(next) {
+            let prior = Map.new<str, str>()
+            for (k, v) in old { prior.insert(k.clone(), v.clone()) }
+            for (k, v) in next {
+                let child = path.clone()
+                child.push(k.clone())
+                if prior.remove(k) is .Some(prev) { live_diff(prev, v, child, mut ops) }
+                else { ops.push(.Set { path: child, value_json: v.clone() }) }
+            }
+            for (k, _) in old {
+                if prior.contains(k) {
+                    let child = path.clone()
+                    child.push(k.clone())
+                    ops.push(.Delete { path: child })
+                }
+            }
+            return
+        }
+        if parse_json_array_items(before) is .Ok(old) && parse_json_array_items(after) is .Ok(next) {
+            let common = std.num.min(old.len(), next.len())
+            for i in 0..common {
+                let child = path.clone()
+                child.push("$i")
+                live_diff(old[i], next[i], child, mut ops)
+            }
+            if old.len() != next.len() {
+                ops.push(.Splice { path: path.clone(), index: common, remove_count: old.len() - common,
+                    insert_json: next.slice(common, next.len()) })
+            }
+            return
+        }
+        if doc_op_unquote(before) is .Some(old) && doc_op_unquote(after) is .Some(next) && next.starts_with(old) {
+            ops.push(.Append { path: path.clone(), text: next[old.len()..next.len()].clone() })
+            return
+        }
+    }
+    ops.push(.Set { path: path.clone(), value_json: after.clone() })
+}
+
+// Chord paths distinguish a numeric object key from an array index.
+priv fn live_wire_path(base: str, path: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    let parent = base.clone()
+    for key in path {
+        if (try std.json.Cursor.new(parent).kind()) is .Ok(.Array) {
+            parts.push(key.clone())
+        } else {
+            parts.push(std.json.encode(key))
+        }
+        parent = json_get_at_path(parent, [key.clone()]) ?? ""
+    }
+    encode_json_array_items(parts)
+}
+
+priv fn live_checkpoint_ready(after: str) -> bool {
+    let statuses: Vec<str> = []
+    let c = std.json.Cursor.new(after)
+    if (try c.field("tools")) is .Ok(list) {
+        let tools = list
+        while (tools.next_elem() ?? .None) is .Some(tool) {
+            statuses.push(tool.str_or("status", "") ?? "")
+        }
+    }
+    live_doc_checkpoint_when((try c.field("generation")).is_ok(), statuses)
+}
+
+priv fn live_revision(before: str, after: str) -> (bool, str) {
+    if live_checkpoint_ready(after) { return (false, after.clone()) }
+    match wire_live_diff(before, after) {
+        .Some(content) => (true, content)
+        .None => (false, after.clone())
+    }
+}
+
+priv fn wire_live_diff(before: str, after: str) -> Option<str> {
+    let ops: Vec<DocOp> = []
+    live_diff(before, after, [], mut ops)
+    encode_live_ops(before, ops)
+}
+
+priv fn encode_live_ops(before: str, ops: Vec<DocOp>) -> Option<str> {
+    let encoded: Vec<str> = []
+    for op in ops {
+        let row: Vec<str> = match op {
+            .Set { path, value_json } => ["\"s\"", live_wire_path(before, path), value_json.clone()]
+            .Delete { path } => ["\"d\"", live_wire_path(before, path)]
+            .Append { path, text } => ["\"a\"", live_wire_path(before, path), std.json.encode(text)]
+            .Splice { path, index, remove_count, insert_json } => [
+                "\"p\"", live_wire_path(before, path), "$index", "$remove_count", encode_json_array_items(insert_json)
+            ]
+            _ => return .None
+        }
+        encoded.push(encode_json_array_items(row))
+    }
+    .Some(encode_json_array_items(encoded))
+}
+
+priv fn stage_tool_round(
+    mut tx: SessionTableTx, cid: marrow.cyto_core.ConversationId, payload: str, now_ms: i64
+) -> () needs { marrow.cyto_store.DurableStore } fails { RuntimeError } {
+    let .Some(live) = find_active_doc_in_snap(tx.snap, "pi.live", .Conversation { conversation_id: cid }, "") else { return }
+    let .Some(run) = json_field_get(live.value_json, "run") else { return }
+    let .Some(raw_id) = json_field_get(run, "taskId") else { return }
+    let gen_id = marrow.cyto_core.TaskId.new(raw_id.parse_u64() ?? return)
+    let .Some(gen) = tx.snap.tasks.lookup(gen_id) else { return }
+    let .Generation { model_id, turn_index, .. } = gen.kind else { return }
+    if gen.conversation_id != cid || gen.abort_requested || gen.state != .Running || has_live_owned_work(tx.snap, gen_id) {
+        fail .InvalidState { msg: "generation cannot start another tool round" }
+    }
+    let .Ok(calls) = try std.json.Cursor.new(payload).field("toolCalls") else { return }
+    let tools = find_agent_tools_doc(tx.snap, cid)
+    let slots: Vec<str> = []
+    let ids = Set.new<str>()
+    while (calls.next_elem() ?? fail .InvalidState { msg: "invalid tool calls" }) is .Some(call) {
+        let id = call.str_or("id", "") ?? ""
+        let name = call.str_or("name", "") ?? ""
+        if id.is_empty() || name.is_empty() || !ids.insert(id.clone()) {
+            fail .InvalidState { msg: "invalid or duplicate tool call" }
+        }
+        let tid = marrow.cyto_core.TaskId.new(session_alloc_id("task")?)
+        // Only the execution host knows the resolved replay policy. Keep
+        // unclaimed intents conservative until begin_tool_call binds it.
+        tx.staged_tasks.push(marrow.cyto_core.TaskRecord {
+            id: tid, parent_task_id: .Some(gen_id), conversation_id: cid,
+            kind: .ToolCall { call_id: id.clone(), tool_name: name.clone(), replay: .Unsafe, cancel_grace_ms: 2000, phase: .PendingIntent },
+            state: .Pending, abort_requested: false, background: false, attempt: 1, max_attempts: 3,
+            created_at_ms: now_ms, updated_at_ms: now_ms
+        })
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("callId", id)
+            w.field_str("name", name)
+            w.field_u64("taskId", tid.raw)
+            w.field_str("status", "pending")
+            if tools is .Some((_, offered)) && !offered.tools.contains(name) { w.field_bool("unoffered", true) }
+        }
+        slots.push(w.finish())
+    }
+    if slots.is_empty() { return }
+    let turns = turn_index + 1
+    gen.kind = .Generation { model_id, turn_index: turns, phase: .Streaming }
+    gen.state = .WaitingSignal { signal_key: "pi.tools:${gen.id.raw}" }
+    gen.updated_at_ms = now_ms
+    tx.staged_tasks.push(gen)
+    let ops: Vec<DocOp> = [
+        .Set { path: ["tools"], value_json: encode_json_array_items(slots) },
+        .Delete { path: ["generation"] },
+        .Set { path: ["run","turns"], value_json: "$turns" }
+    ]
+    let .Ok(value) = apply_doc_ops(live.value_json, ops) else { fail .InvalidState { msg: "invalid tool round" } }
+    live.value_json = value.clone()
+    tx.staged_docs.push((live, false, value))
+}
+
+priv fn replay_live_delta(base: str, content: str) -> str fails { marrow.cyto_store.StoreError } {
+    let value = marrow.cyto_store.parse_json_val(base)?
+    marrow.cyto_store.encode_json_val(marrow.cyto_store.apply_delta_ops(value, content)?)
+}
+
+@derive(Copy, Eq)
+priv enum SlotPatch {
+    Other
+    Current
+    Stale
+}
+
+priv fn check_live_slot_patch(before: str, after: str, content: str) -> SlotPatch {
+    let ops = std.json.Cursor.new(content)
+    let result = SlotPatch.Other
+    while (ops.next_elem() ?? .None) is .Some(item) {
+        let op = item
+        let _ = op.next_elem() ?? .None
+        let .Some(path) = op.next_elem() ?? .None else { continue }
+        let .Some(first) = path.next_elem() ?? .None else { continue }
+        if (first.as_str() ?? "") != "tools" { continue }
+        let .Some(index) = path.next_elem() ?? .None else { continue }
+        let .Ok(i) = try index.as_u64() else { continue }
+        if (path.next_elem() ?? .None).is_none() { continue }
+        let identity: Vec<str> = ["tools", "$i", "taskId"]
+        if json_get_at_path(before, identity) != json_get_at_path(after, identity)
+            || json_get_at_path(before, ["run", "taskId"]) != json_get_at_path(after, ["run", "taskId"]) {
+            return .Stale
+        }
+        result = .Current
+    }
+    result
+}
+
+priv fn live_tool_slot(
+    snap: marrow.cyto_core.SnapshotView, task: marrow.cyto_core.TaskRecord
+) -> Option<(marrow.cyto_core.DocumentRecord, u64)> {
+    let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: task.conversation_id }
+    let .Some(doc) = find_active_doc_in_snap(snap, "pi.live", scope, "") else { return .None }
+    let tools = std.json.Cursor.new(doc.value_json).field("tools") ?? return .None
+    let index: u64 = 0
+    while (tools.next_elem() ?? .None) is .Some(slot) {
+        if (slot.u64_or("taskId", 0) ?? 0) == task.id.raw { return .Some((doc.clone(), index)) }
+        index += 1
+    }
+    .None
+}
+
+priv fn slot_change(
+    snap: marrow.cyto_core.SnapshotView, task: marrow.cyto_core.TaskRecord,
+    status: str, result: Option<marrow.cyto_core.RecordId>, output: Option<str>
+) -> Option<(marrow.cyto_core.DocumentRecord, bool, str)> fails { RuntimeError } {
+    let .Some((doc, i)) = live_tool_slot(snap, task) else { return .None }
+    let ops: Vec<DocOp> = [.Set { path: ["tools", "$i", "status"], value_json: std.json.encode(status) }]
+    if output is .Some(text) {
+        ops.push(.Set { path: ["tools", "$i", "output"], value_json: std.json.encode(text) })
+    }
+    if result is .Some(id) { ops.push(.Set { path: ["tools", "$i", "entry"], value_json: "${id.raw}" }) }
+    if status == "done" {
+        for key in ["output", "details", "diagnostics"] { ops.push(.Delete { path: ["tools", "$i", key.clone()] }) }
+    }
+    let .Ok(value) = apply_doc_ops(doc.value_json, ops) else { fail .InvalidState { msg: "invalid live tool slot" } }
+    // A slot write must remain a patch even when its local view has no running
+    // slots. Another worker may have changed a different slot since that view.
+    let .Some(content) = encode_live_ops(doc.value_json, ops) else { fail .InvalidState { msg: "invalid live tool patch" } }
+    doc.value_json = value
+    .Some((doc, true, content))
+}
+
+priv fn publish_slot(mut session: DurableSession, slot: Option<(marrow.cyto_core.DocumentRecord, bool, str)>, seq: marrow.cyto_core.CommitSeq) -> () {
+    if slot is .Some((doc, _, _)) {
+        session.evict_document_cache(doc.id)
+        publish_events(mut session, [document_change(doc, seq)])
+    }
+}
+
+priv fn generation_waiting_on_tools(task: marrow.cyto_core.TaskRecord) -> bool {
+    task.kind is .Generation { .. } && task.state is .WaitingSignal { signal_key } && signal_key == "pi.tools:${task.id.raw}"
+}
+
+// Resume only the generation waiting for this batch. The last result and
+// the wake share a commit. A held tool resumes its owner at finalization.
+priv fn generation_after_tool(
+    snap: marrow.cyto_core.SnapshotView, tool: marrow.cyto_core.TaskRecord, now: i64
+) -> Option<marrow.cyto_core.TaskRecord> {
+    let .Some(id) = tool.parent_task_id else { return .None }
+    let .Some(gen) = snap.tasks.lookup(id) else { return .None }
+    if !generation_waiting_on_tools(gen) || gen.abort_requested { return .None }
+    let busy = false
+    snap.tasks.for_each { tid, t =>
+        if tid != tool.id && t.parent_task_id == .Some(id) && !t.state.is_terminal() && !t.background { busy = true }
+    }
+    if busy { return .None }
+    gen.state = .Running
+    gen.updated_at_ms = now
+    .Some(gen)
+}
+
+priv fn queued_live_input(
+    snap: marrow.cyto_core.SnapshotView, sub: marrow.cyto_core.SubmissionRecord, input: InboxPayload
+) -> Option<marrow.cyto_core.DocumentRecord> needs { marrow.cyto_store.DurableStore } fails { RuntimeError } {
+    if sub.status != .Queued || !(input.kind is .UserMessage || input.kind is .FollowUp) { return .None }
+    let cid = sub.conversation_id
+    if find_active_doc_in_snap(snap, "pi.live", .Conversation { conversation_id: cid }, "").is_none() { return .None }
+    let state = match find_inbox_doc(snap, cid) {
+        .Some(pair) => pair.1.clone()
+        .None => InboxDocState.empty()
+    }
+    state.items.push(InboxQueueItem { id: sub.id.raw, mode: "followUp", content: input.text.clone(), target_head_id: .None })
+    .Some(chat_document(snap, cid, INBOX_DOC_KIND, std.json.encode(state))?)
+}
+
+priv struct PlacedFollowUp {
+    sub: marrow.cyto_core.SubmissionRecord
+    task: marrow.cyto_core.TaskRecord
+    entry: marrow.cyto_core.EntryDraft
+    docs: Vec<marrow.cyto_core.DocumentRecord>
+}
+
+priv fn next_live_input(
+    snap: marrow.cyto_core.SnapshotView, mut conv: marrow.cyto_core.ConversationRecord,
+    previous: marrow.cyto_core.TaskRecord, head: marrow.cyto_core.RecordId, now: i64
+) -> Option<PlacedFollowUp> needs { marrow.cyto_store.DurableStore } fails { RuntimeError } {
+    let .Some((inbox, queue)) = find_inbox_doc(snap, conv.id) else { return .None }
+    if queue.items.is_empty() { return .None }
+    let .Generation { model_id, .. } = previous.kind else { return .None }
+    let sid = marrow.cyto_core.SubmissionId.new(queue.items[0].id)
+    let .Some(sub) = snap.submissions.lookup(sid) else { return .None }
+    if sub.status != .Queued || sub.conversation_id != conv.id { return .None }
+    let input = decode_inbox_payload(sub)
+    if !(input.kind is .UserMessage || input.kind is .FollowUp) { return .None }
+    let earlier = false
+    snap.submissions.for_each { id, s =>
+        if s.conversation_id == conv.id && s.status == .Queued && id.raw < sid.raw { earlier = true }
+    }
+    if earlier { return .None }
+    let tid = marrow.cyto_core.TaskId.new(session_alloc_id("task")?)
+    let eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+    input.placed_entry_id = .Some(eid)
+    conv.run_epoch = conv.run_epoch.next()
+    conv.active_submission = .Some(sid)
+    sub.run_epoch = conv.run_epoch
+    sub.status = .Placed
+    sub.payload_json = std.json.encode(input)
+    let payload = inbox_payload_json_for(input, "{\"text\":${std.json.encode(input.text)}}")
+    let live = "{\"run\":{\"taskId\":${tid.raw},\"inputs\":[${sid.raw}],\"turns\":0},\"generation\":{\"attempt\":1}}"
+    let remaining = queue.items.slice(1, queue.items.len())
+    let updated = inbox.clone()
+    updated.value_json = std.json.encode(InboxDocState { items: remaining })
+    updated.version += 1
+    let docs: Vec<marrow.cyto_core.DocumentRecord> = [
+        updated, chat_document(snap, conv.id, "pi.live", live)?, chat_document(snap, conv.id, "pi.user", payload)?
+    ]
+    .Some(PlacedFollowUp {
+        sub, docs,
+        entry: marrow.cyto_core.EntryDraft {
+            id: eid, parent_id: .Some(head), conversation_id: conv.id, is_head: true,
+            kind: inbox_payload_kind(input, "user_message"), payload_json: payload
+        },
+        task: marrow.cyto_core.TaskRecord {
+            id: tid, conversation_id: conv.id, parent_task_id: .None,
+            kind: .Generation { model_id: model_id.clone(), turn_index: 0, phase: .Preparing },
+            state: .Pending, abort_requested: false, background: false, attempt: 1, max_attempts: previous.max_attempts,
+            created_at_ms: now, updated_at_ms: now
+        }
+    })
+}
+
+priv fn retry_live_request(
+    mut h: DurableHarness, id: marrow.cyto_core.TaskId, error: str, delay: u64, now: i64
+) -> i64 needs { marrow.cyto_store.DurableStore } fails { RuntimeError } {
+    let tx = SessionTableTx.open(h.session)?
+    let .Some(task) = tx.snap.tasks.lookup(id) else { fail .InvalidState { msg: "unknown generation" } }
+    if task.abort_requested || task.state != .Running { fail .InvalidState { msg: "generation cannot retry" } }
+    let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: task.conversation_id }
+    let .Some(doc) = find_active_doc_in_snap(tx.snap, "pi.live", scope, "") else { fail .InvalidState { msg: "missing live run" } }
+    let deadline = now + std.num.min<u64>(delay, 120_000).to_i64()
+    let retry = "{\"error\":${std.json.encode(error)},\"at\":$deadline}"
+    let .Ok(raw) = json_set_at_path(doc.value_json, ["generation","retry"], 0, retry)
+        else { fail .InvalidState { msg: "invalid live generation" } }
+    let (delta, content) = live_revision(doc.value_json, raw)
+    doc.value_json = raw
+    tx.staged_docs.push((doc.clone(), delta, content))
+    task.attempt += 1
+    task.updated_at_ms = now
+    task.state = .WaitingTimer { wake_at_ms: deadline }
+    if tx.set_task(task) is .Err(msg) { fail .InvalidState { msg } }
+    if tx.commit_with_harness(mut h, .None, now) is .Err(e) { fail e }
+    // The synchronous provider adapter advances its logical clock. A process
+    // interrupted before the next request still has the durable timer.
+    let reserved = h.step_harness_lifecycle(.Reserve { task_id: id, restart_limit: task.max_attempts }, deadline)?
+    if !(reserved is .Reserved { result: .Running }) { fail .InvalidState { msg: "retry was cancelled" } }
+    let .Ok(attempt) = json_set_at_path(doc.value_json, ["generation"], 0, "{\"attempt\":${task.attempt}}")
+        else { fail .InvalidState { msg: "invalid live generation" } }
+    let _ = h.session.patch_document(doc.id, attempt, attempt, deadline)?
+    deadline
+}
+
+/// Transfer a completed tool round to the next provider request. The active
+/// submission stays placed until that request produces an answer.
+priv fn handoff_tool_round(
+    mut h: DurableHarness, old: marrow.cyto_core.TaskId, now_ms: i64
+) -> (marrow.cyto_core.TaskId, u32) needs { marrow.cyto_store.DurableStore } fails { RuntimeError } {
+    let tx = SessionTableTx.open(h.session)?
+    let .Some(task) = tx.snap.tasks.lookup(old) else { fail .InvalidState { msg: "missing tool round" } }
+    let .Generation { model_id, turn_index, .. } = task.kind else { fail .InvalidState { msg: "expected generation" } }
+    let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: task.conversation_id }
+    let .Some(doc) = find_active_doc_in_snap(tx.snap, "pi.live", scope, "") else { fail .InvalidState { msg: "missing live run" } }
+    if task.abort_requested || task.state != .Running || has_live_owned_work(tx.snap, old)
+        || json_get_at_path(doc.value_json, ["run", "taskId"]) != .Some("${old.raw}") {
+        fail .InvalidState { msg: "tool round is not ready" }
+    }
+    let id = marrow.cyto_core.TaskId.new(session_alloc_id("task")?)
+    let next = task.clone()
+    next.id = id
+    next.kind = .Generation { model_id: model_id.clone(), turn_index, phase: .Streaming }
+    next.attempt = 1
+    next.created_at_ms = now_ms
+    next.updated_at_ms = now_ms
+    task.state = .Terminal { outcome: .Completed { result_json: "null" } }
+    task.updated_at_ms = now_ms
+    let .Ok(raw) = apply_doc_ops(doc.value_json, [
+        .Delete { path: ["tools"] },
+        .Set { path: ["run","taskId"], value_json: "${id.raw}" },
+        .Set { path: ["generation"], value_json: "{\"attempt\":1}" }
+    ]) else { fail .InvalidState { msg: "invalid tool round" } }
+    doc.value_json = raw.clone()
+    tx.staged_docs.push((doc, false, raw))
+    tx.staged_tasks.push(task)
+    tx.staged_tasks.push(next)
+    if tx.commit_with_harness(mut h, .None, now_ms) is .Err(e) { fail e }
+    (id, turn_index)
+}

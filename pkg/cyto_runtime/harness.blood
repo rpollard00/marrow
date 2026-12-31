@@ -265,11 +265,23 @@ pub struct DurableHarness {
     pub settings: Option<ResolvedHarnessSettings> = .None
     pub session: DurableSession
     pub wakes: WakeDaemon
+    pub scheduling_enabled: std.sync.Atomic<bool> = std.sync.Atomic.new(true)
+    pub park_slot_reads: u64 = 0
+    priv park_cursor: Option<CodemodeParkCursor> = .None
     pub telemetry: TelemetryTracker
     pub context_cache: HarnessContextCache
     pub host_dispatch: HarnessHostDispatchState
     pub provider_resources: ProviderResourceState
     pub provider_nonce: str
+}
+
+pub struct GenerationCallbacks {
+    pub extension: str
+    pub section: Option<fn(HostModelsSnapshot) -> Result<(str, str), str>> = .None
+    pub before_request: Option<fn(HostModelsSnapshot, str) -> Result<str, str>> = .None
+    pub on_response: Option<fn(u64, str) -> ()> = .None
+    pub context: u64 = 0
+    pub on_yield: Option<fn(str) -> Result<Option<str>, str>> = .None
 }
 
 pub fn DurableHarness.open(
@@ -314,6 +326,7 @@ pub fn DurableHarness.resume_checked(harness: DurableHarness) -> () fails { Runt
     if harness.session.coord.read_only {
         fail .ReadOnly
     }
+    request_progress(harness)
 }
 
 pub fn DurableHarness.from_session(
@@ -515,15 +528,22 @@ pub fn TaskGraphView.from_snapshot(snap: marrow.cyto_core.SnapshotView) -> TaskG
     let conv_tasks: Map<marrow.cyto_core.ConversationId, Vec<marrow.cyto_core.TaskId>> = Map.new()
     let conv_children: Map<marrow.cyto_core.ConversationId, Vec<marrow.cyto_core.ConversationId>> = Map.new()
 
+    let holds = Set.new<marrow.cyto_core.TaskId>()
+    snap.documents.for_each { _, doc =>
+        if doc.retired_at.is_none() && doc.kind == TASK_HOLD_DOC_KIND
+            && doc.scope is .Task { task_id } && (try std.json.decode<TaskHoldDoc>(doc.value_json)).is_ok() {
+            let _ = holds.insert(task_id)
+        }
+    }
     snap.tasks.for_each { tid, t =>
-        let held = is_task_completing(snap, tid)
+        let held = holds.contains(tid)
         nodes.insert(tid, TaskGraphNode {
             task: t.clone()
             child_tasks: []
             owned_conversations: []
             completing: held
         })
-        let list = conv_tasks.lookup(t.conversation_id) ?? []
+        let list = conv_tasks.remove(t.conversation_id) ?? []
         list.push(tid)
         conv_tasks.insert(t.conversation_id, list)
     }
@@ -531,7 +551,7 @@ pub fn TaskGraphView.from_snapshot(snap: marrow.cyto_core.SnapshotView) -> TaskG
     // Wire parent_task -> child_tasks edges.
     snap.tasks.for_each { tid, t =>
         if t.parent_task_id is .Some(pid) {
-            if nodes.lookup(pid) is .Some(pnode) {
+            if nodes.remove(pid) is .Some(pnode) {
                 pnode.child_tasks.push(tid)
                 nodes.insert(pid, pnode)
             }
@@ -541,13 +561,13 @@ pub fn TaskGraphView.from_snapshot(snap: marrow.cyto_core.SnapshotView) -> TaskG
     // Wire owner_task -> owned_conversations and owner_conversation -> child_conversations.
     snap.conversations.for_each { cid, conv =>
         if conv.owner_task_id is .Some(otid) {
-            if nodes.lookup(otid) is .Some(tnode) {
+            if nodes.remove(otid) is .Some(tnode) {
                 tnode.owned_conversations.push(cid)
                 nodes.insert(otid, tnode)
             }
         }
         if conv.owner_conversation_id is .Some(ocid) {
-            let clist = conv_children.lookup(ocid) ?? []
+            let clist = conv_children.remove(ocid) ?? []
             clist.push(cid)
             conv_children.insert(ocid, clist)
         }
@@ -856,6 +876,7 @@ pub fn DurableHarness.submit_in_commit_spec(
     fails { RuntimeError }
 {
     ensure_session_writable(harness.session)?
+    request_progress(harness)
     if request_id is .Some(rid) {
         match try marrow.cyto_core.validate_identity("submission.request_id", rid, false) {
             .Ok(()) => ()
@@ -905,10 +926,11 @@ pub fn DurableHarness.submit_in_commit_spec(
     }
 
     let busy = is_conversation_busy_after_ops(snap, conv_id, extra_ops)
-    let queued_existing = 0u64
-    snap.submissions.for_each { _, s =>
-        if s.conversation_id == conv_id && s.status == .Queued {
-            queued_existing += 1u64
+    let queued_existing = false
+    if !busy {
+        harness.session.queued_submission_scans += 1
+        snap.submissions.for_each { _, s =>
+            if s.conversation_id == conv_id && s.status == .Queued { queued_existing = true }
         }
     }
     let sub_id = marrow.cyto_core.SubmissionId.new(session_alloc_id("submission")?)
@@ -933,7 +955,7 @@ pub fn DurableHarness.submit_in_commit_spec(
     let sub_status = marrow.cyto_core.SubmissionStatus.Queued
     let sub_epoch = conv.run_epoch
 
-    if !busy && queued_existing == 0u64 {
+    if !busy && !queued_existing {
         match kind.clone() {
             .Write => {
                 let eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
@@ -1005,6 +1027,7 @@ pub fn DurableHarness.submit_in_commit_spec(
         payload_json: std.json.encode(payload)
     }
 
+    let inbox = queued_live_input(snap, sub, payload)?
     let conv_for_plan = updated_conv
     let sub_for_plan = sub.clone()
     let draft_for_plan = entry_draft_opt.clone()
@@ -1014,6 +1037,7 @@ pub fn DurableHarness.submit_in_commit_spec(
         let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
         wtx.put_conversation(conv_for_plan.clone())
         wtx.put_submission(sub_for_plan.clone())
+        if inbox is .Some(doc) { wtx.put_document(doc.clone(), false, doc.value_json.clone()) }
         if draft_for_plan is .Some(d) {
             wtx.append_entry(d.clone())
         }
@@ -1042,6 +1066,10 @@ pub fn DurableHarness.submit_in_commit_spec(
         let evs: Vec<SessionEvent> = [.ConversationUpdated { conversation_id: conv_id, seq: res.new_seq }]
         if entry_draft_opt is .Some(d) {
             evs.push(.EntryAppended { conversation_id: conv_id, entry_id: d.id, kind: d.kind.clone(), seq: res.new_seq })
+        }
+        if inbox is .Some(doc) {
+            harness.session.evict_document_cache(doc.id)
+            evs.push(document_change(doc, res.new_seq))
         }
         publish_events(mut harness.session, evs)
         if harness.telemetry.enabled {
@@ -1184,6 +1212,7 @@ pub fn DurableHarness.submit_write_entry(
     fails { RuntimeError }
 {
     ensure_session_writable(harness.session)?
+    request_progress(harness)
     if entry_kind.is_empty() {
         return .Err("A write entry's kind must be a non-empty string")
     }
@@ -1382,6 +1411,7 @@ pub fn DurableHarness.abort_conversation_inbox(
     fails { RuntimeError }
 {
     ensure_session_writable(harness.session)?
+    request_progress(harness)
     let snap = session_snapshot()?
     let .Some(conv) = snap.conversations.lookup(conv_id) else {
         fail .InvalidState { msg: "conversation ${conv_id.raw} not found" }
@@ -1910,14 +1940,22 @@ pub fn DurableHarness.begin_tool_call(
             fail .InvalidState { msg: "tool owner cannot accept new work" }
         }
     }
-    let existing = false
+    let reserved: Option<marrow.cyto_core.TaskId> = .None
+    let duplicate = false
     snap.tasks.for_each { _, child =>
-        if child.parent_task_id == parent_task_id && child.conversation_id == conv_id && !child.state.is_terminal() {
-            if child.kind is .ToolCall { call_id: active_call, .. } && active_call == call_id { existing = true }
-        }
+        if child.parent_task_id != parent_task_id || child.conversation_id != conv_id || child.state.is_terminal() { return }
+        let .ToolCall { call_id: active, tool_name: name, phase, .. } = child.kind else { return }
+        if active != call_id { return }
+        if child.state == .Pending && !child.abort_requested && phase == .PendingIntent && name == tool_name
+            && !background && live_tool_slot(snap, child).is_some() && reserved.is_none() {
+            reserved = .Some(child.id)
+        } else { duplicate = true }
     }
-    if existing { fail .InvalidState { msg: "tool call $call_id already has live work" } }
-    let tid = marrow.cyto_core.TaskId.new(session_alloc_id("task")?)
+    if duplicate { fail .InvalidState { msg: "tool call $call_id already has live work" } }
+    let tid = match reserved {
+        .Some(id) => id
+        .None => marrow.cyto_core.TaskId.new(session_alloc_id("task")?)
+    }
     let task = marrow.cyto_core.TaskRecord {
         id: tid
         conversation_id: conv_id
@@ -2259,13 +2297,16 @@ pub fn DurableHarness.evaluate_tool_gates(
         created_at_ms: task.created_at_ms
         updated_at_ms: now_ms
     }
+    let slot = slot_change(snap, task, "running", .None, .None)?
     let plan = plan_task_commit(move snap) { move rtx =>
         let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        if slot is .Some((doc, delta, content)) { wtx.put_document(doc.clone(), delta, content.clone()) }
         wtx.put_task(committed.clone())
         marrow.cyto_core.WriteTx.finish(move wtx)
     }
     if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
         harness.wakes.apply_delta(res.delta)
+        publish_slot(mut harness.session, slot, res.new_seq)
     }
     .Allowed
 }
@@ -2660,8 +2701,12 @@ priv fn commit_tool_result(
             boundary = plan_queued_compactions(snap, task.conversation_id, .Some(eid))?
         }
     }
+    let resumed: Option<marrow.cyto_core.TaskRecord> = if hold.is_none() { generation_after_tool(snap, task, now_ms) } else { .None }
+    let slot = slot_change(snap, task, "done", .Some(eid), .None)?
     let plan = plan_task_commit(move snap) { move rtx =>
         let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        if resumed is .Some(parent) { wtx.put_task(parent.clone()) }
+        if slot is .Some((doc, delta, content)) { wtx.put_document(doc.clone(), delta, content.clone()) }
         for child in children { wtx.put_task(child.clone()) }
         for id in retired { wtx.retire_document(id) }
         for park in parks { wtx.put_document(park.clone(), false, park.value_json.clone()) }
@@ -2675,6 +2720,7 @@ priv fn commit_tool_result(
     }
     if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
         harness.wakes.apply_delta(res.delta)
+        publish_slot(mut harness.session, slot, res.new_seq)
         publish_events(mut harness.session, [.EntryAppended {
             conversation_id: task.conversation_id, entry_id: eid, kind: "tool_result", seq: res.new_seq
         }])
@@ -3770,9 +3816,31 @@ pub fn DurableHarness.cancel_parked_tool(
     needs { marrow.cyto_store.DurableStore }
     fails { RuntimeError }
 {
+    harness.cancel_parked_tool_with_cleanup(task_id, tool_registered, env_cwd, { _ => () }, cancel_fn, now_ms)?
+}
+
+/// A resumed invocation owns its cleanup. Signal it before invoking the
+/// original park's cancel callback, which receives no wake payload.
+pub fn DurableHarness.cancel_parked_tool_with_cleanup(
+    mut harness: DurableHarness,
+    task_id: marrow.cyto_core.TaskId,
+    tool_registered: bool,
+    env_cwd: Option<str>,
+    on_execute_abort: (EnvContext) -> (),
+    cancel_fn: (str, Option<str>) -> Result<(), str>,
+    now_ms: i64
+) -> ParkCancelReport
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
     let snap = session_snapshot()?
     let .Some((_park_doc, park_rec)) = find_tool_park_doc(snap, task_id) else {
         fail .InvalidState { msg: "no durable park state found for tool task ${task_id.raw}" }
+    }
+    if !park_rec.closed && park_rec.resume_payload_json.is_some() && snap.tasks.lookup(task_id) is .Some(t) && t.state == .Running {
+        if harness.mark_task_abort_requested(task_id, now_ms)? == .Ok(true) {
+            on_execute_abort(EnvContext.aborted("parked tool aborted"))
+        }
     }
     let reported: Vec<str> = []
     let cancelled = false

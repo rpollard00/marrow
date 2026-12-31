@@ -1562,10 +1562,46 @@ pub fn DurableHarness.execute_generation_turn_with_providers(
     needs { marrow.cyto_store.DurableStore }
     fails { RuntimeError }
 {
-    let _ = harness.session.append_entry(conv_id, .None, true, "pi.user", input_text, now_ms)?
+    harness.execute_generation_turn_with_hooks(conv_id, input_text, max_attempts, now_ms,
+        models_fn, settings_fn, { => [] }, call_model)?
+}
+
+/// Snapshot installed extensions once for each request. A reload affects the next
+/// request, including its response and yield hooks, never the in-flight one.
+pub fn DurableHarness.execute_generation_turn_with_hooks(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    input_text: str,
+    max_attempts: u32,
+    now_ms: i64,
+    models_fn: () -> HostModelsSnapshot,
+    settings_fn: () -> HostSettingsSnapshot,
+    callbacks_fn: () -> Vec<GenerationCallbacks>,
+    call_model: (HostModelsSnapshot, HostSettingsSnapshot, str, u32) -> Result<str, str>,
+    build_env: Option<fn(NodeExecutionEnv) -> Result<NodeExecutionEnv, str>> = .None
+) -> Result<(marrow.cyto_core.EntryRecord, Vec<u64>), RuntimeError>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let prompt = input_text.clone()
+    let live = find_active_doc_in_snap(session_snapshot()?, "pi.live", .Conversation { conversation_id: conv_id }, "")
+    let active: Option<marrow.cyto_core.TaskId> = .None
+    let turns: u32 = 0
+    if live is .Some(doc) && json_get_at_path(doc.value_json, ["run","taskId"]) is .Some(raw)
+    {
+        let id = raw.parse_u64() ?? fail .InvalidState { msg: "invalid live generation ID" }
+        if json_field_get(doc.value_json, "tools").is_some() {
+            let (next, prior) = handoff_tool_round(mut harness, marrow.cyto_core.TaskId.new(id), now_ms)?
+            active = .Some(next)
+            turns = prior
+        } else { active = .Some(marrow.cyto_core.TaskId.new(id)) }
+    } else {
+        let _ = harness.session.append_entry(conv_id, .None, true, "pi.user", input_text, now_ms)?
+    }
+    let request_ms = now_ms
     let seen_timeouts: Vec<u64> = []
     let attempt: u32 = 0u32
-    let tid = generation_task_id_for(harness, conv_id)?
+    let tid = match active { .Some(id) => id.raw, .None => generation_task_id_for(harness, conv_id)? }
     bind_generation_trace_from_submission(mut harness, conv_id, tid)?
     if harness.telemetry.enabled {
         let ps = harness.telemetry.begin_phase_span(tid, "pi.generation", "run", "prepare", .None, .None, now_ms)
@@ -1576,29 +1612,88 @@ pub fn DurableHarness.execute_generation_turn_with_providers(
         let cur_settings = settings_fn()
         seen_timeouts.push(cur_settings.stream_timeout_ms)
         let req_span_opt: Option<u64> = if harness.telemetry.enabled {
-            let rs = harness.telemetry.begin_phase_span(tid, "pi.generation", "run", "request", .None, .None, now_ms + attempt.to_i64())
-            let ai_s = harness.telemetry.start_span("pi.ai.request", .Some(rs), .None, [], [("attempt", tel_u64_str(attempt.to_u64()))], now_ms + attempt.to_i64())
-            harness.telemetry.end_span_ok(ai_s, now_ms + attempt.to_i64())
+            let rs = harness.telemetry.begin_phase_span(tid, "pi.generation", "run", "request", .None, .None, request_ms)
+            let ai_s = harness.telemetry.start_span("pi.ai.request", .Some(rs), .None, [], [("attempt", tel_u64_str(attempt.to_u64()))], request_ms)
+            harness.telemetry.end_span_ok(ai_s, request_ms)
             .Some(rs)
         } else {
             .None
         }
-        match call_model(cur_models, cur_settings, input_text, attempt) {
-            .Ok(answer) => {
-                let entry = harness.session.append_entry(conv_id, .None, true, "pi.assistant", answer, now_ms + attempt.to_i64())?
-                if req_span_opt is .Some(rs) {
-                    harness.telemetry.end_phase_span(tid, "pi.generation", rs, "done", .None, now_ms + attempt.to_i64())
+        let request = prompt.clone()
+        let _ = prepare_invocation_env(mut harness, build_env, conv_id, tid, BUILTIN_TASK_GENERATION)
+        let hooks = selected_callbacks(session_snapshot()?, conv_id, callbacks_fn())
+        let sections: Vec<(str, str)> = []
+        for ext in hooks {
+            if ext.section is .Some(render) {
+                match render(cur_models) {
+                    .Ok((key, body)) => sections.push((key.clone(), "<$key>\n$body\n</$key>"))
+                    .Err(msg) => { let _ = harness.report_generation_hook_failure(ext.extension, .Some(conv_id.raw), .Some(tid), msg.clone()) }
                 }
+            }
+        }
+        if !sections.is_empty() { let _ = harness.plan_and_commit_system_entry(conv_id, sections, [], now_ms)? }
+        for ext in hooks {
+            if ext.before_request is .Some(hook) {
+                match hook(cur_models, request) {
+                    .Ok(replacement) => request = replacement.clone()
+                    .Err(msg) => { let _ = harness.report_generation_hook_failure(ext.extension, .Some(conv_id.raw), .Some(tid), msg.clone()) }
+                }
+            }
+        }
+        match call_model(cur_models, cur_settings, request, attempt) {
+            .Ok(answer) => {
+                observe_generation_response(hooks, answer)
+                if req_span_opt is .Some(rs) {
+                    harness.telemetry.end_phase_span(tid, "pi.generation", rs, "done", .None, request_ms)
+                }
+                let now = request_ms
+                if active is .Some(gen) {
+                    turns += 1
+                    let payload = "{\"text\":${std.json.encode(answer)}}"
+                    if !hooks.any({ ext => ext.on_yield.is_some() }) {
+                        let seq = harness.finish_generation(gen, turns, .Completed { result_json: payload }, now)?
+                        for row in harness.session.list_entries(conv_id)? {
+                            if row.commit_seq.raw == seq && row.kind == "assistant_message" {
+                                return .Ok((row.clone(), seen_timeouts))
+                            }
+                        }
+                        fail .InvalidState { msg: "generation settled without an answer" }
+                    }
+                    let eid = checkpoint_yield(mut harness, gen, payload, now)?
+                    let continuation: Option<str> = .None
+                    for ext in hooks {
+                        if ext.on_yield is .Some(hook) {
+                            match hook(answer) {
+                                .Err(msg) => { let _ = harness.report_generation_hook_failure(ext.extension, .Some(conv_id.raw), .Some(gen.raw), msg.clone()) }
+                                .Ok(.Some(text)) => { continuation = .Some(text.clone()); break }
+                                .Ok(.None) => ()
+                            }
+                        }
+                    }
+                    if continuation is .Some(text) {
+                        continue_yield(mut harness, gen, eid, text, now)?
+                        prompt = text.clone()
+                        attempt = 0
+                        continue
+                    }
+                    let _ = harness.finish_generation(gen, turns, .Completed { result_json: payload }, now)?
+                    let .Some(row) = harness.session.get_entry(eid)? else { fail .InvalidState { msg: "missing answer" } }
+                    return .Ok((row, seen_timeouts))
+                }
+                let entry = harness.session.append_entry(conv_id, .None, true, "pi.assistant", answer, now)?
                 return .Ok((entry, seen_timeouts))
             }
             .Err(err_msg) => {
                 if req_span_opt is .Some(rs) {
-                    harness.telemetry.end_phase_span(tid, "pi.generation", rs, "faulted", .Some(("task_failed", err_msg.clone())), now_ms + attempt.to_i64())
+                    harness.telemetry.end_phase_span(tid, "pi.generation", rs, "faulted", .Some(("task_failed", err_msg.clone())), request_ms)
                 }
                 if attempt + 1u32 >= max_attempts {
-                    let _ = harness.session.append_entry(conv_id, .None, true, "pi.error", err_msg, now_ms + attempt.to_i64())?
+                    let _ = harness.session.append_entry(conv_id, .None, true, "pi.error", err_msg, request_ms)?
                     fail .InvalidState { msg: "generation exhausted: $err_msg" }
                 }
+                if active is .Some(gen) {
+                    request_ms = retry_live_request(mut harness, gen, err_msg, cur_settings.retry_base_delay_ms, request_ms)?
+                } else { request_ms += 1 }
                 attempt += 1u32
             }
         }
@@ -1618,6 +1713,22 @@ pub fn DurableHarness.execute_tool_with_models_provider(
     needs { marrow.cyto_store.DurableStore }
     fails { RuntimeError }
 {
+    harness.execute_tool_with_models_and_hook(conv_id, tool_name, now_ms, models_handle, { _ => () }, run_tool)?
+}
+
+pub fn DurableHarness.execute_tool_with_models_and_hook(
+    mut harness: DurableHarness,
+    conv_id: marrow.cyto_core.ConversationId,
+    tool_name: str,
+    now_ms: i64,
+    models_handle: std.sync.Shared<std.sync.Mutex<HostModelsSnapshot>>,
+    before_tool: (std.sync.Shared<std.sync.Mutex<HostModelsSnapshot>>) -> (),
+    run_tool: (std.sync.Shared<std.sync.Mutex<HostModelsSnapshot>>) -> str
+) -> marrow.cyto_core.EntryRecord
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    before_tool(models_handle)
     let result_text = run_tool(models_handle)
     harness.session.append_entry(conv_id, .None, true, "pi.tool-result", "$tool_name:$result_text", now_ms)?
 }
@@ -2019,3 +2130,36 @@ pub fn DurableHarness.read_clock_safely(
     }
 }
 
+
+priv fn observe_generation_response(hooks: Vec<GenerationCallbacks>, answer: str) -> () {
+    for ext in hooks {
+        if ext.on_response is .Some(observe) { observe(ext.context, answer) }
+    }
+}
+
+priv fn selected_callbacks(
+    snap: marrow.cyto_core.SnapshotView, cid: marrow.cyto_core.ConversationId, installed: Vec<GenerationCallbacks>
+) -> Vec<GenerationCallbacks> {
+    let .Some(conv) = snap.conversations.lookup(cid) else { return [] }
+    let .Some(raw) = json_field_get(conv.meta_json, "extensions") else { return installed.clone() }
+    let .Ok(names) = try std.json.decode<Vec<str>>(raw) else { return [] }
+    let selected: Vec<GenerationCallbacks> = []
+    for ext in installed { if names.contains(ext.extension) { selected.push(ext.clone()) } }
+    selected
+}
+
+priv fn prepare_invocation_env(
+    mut harness: DurableHarness, build: Option<fn(NodeExecutionEnv) -> Result<NodeExecutionEnv, str>>,
+    cid: marrow.cyto_core.ConversationId, tid: u64, kind: str
+) -> Option<str> {
+    let .Some(prepare) = build else { return .None }
+    match prepare(harness.session.coord.env.clone()) {
+        .Ok(env) => { harness.session.coord.env = env.clone(); .None }
+        .Err(message) => {
+            let report = HarnessReport.host_error(message.clone(), "env", .Some(cid.raw), .Some(kind.clone()))
+            report.task_id = .Some(tid)
+            harness.telemetry.emit_report(report, .None)
+            .Some(message.clone())
+        }
+    }
+}

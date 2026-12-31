@@ -1,0 +1,251 @@
+namespace marrow.cyto_store
+
+test "parity(durable): [store-storage-commit.test.ts] [#23865] publishes one host batch per receipt after the whole SQL transaction" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("host")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "host.db")
+        let store = SqliteDurableStore.open(path, "", 1000)?
+        defer SqliteDurableStore.close(move store)
+        let fence = store.acquire_lease("owner", 1000, 60_000)?
+        store.attach_batch_host()?
+        let _ = store.commit_batches([[.Conversation { conv: r3_conv(1) }]], fence, "owner", 1001, 60_000)?
+        let host = store.batch_host_handle()
+        defer std.sync.Shared.release_mutex(move host)
+        let gate = store.close_gate_handle()
+        defer std.sync.Shared.release_mutex(move gate)
+        let barrier = new_tx_barrier()
+        defer std.sync.Shared.release_mutex(move barrier)
+        let before = std.sync.Shared.with_mutex(host) { b => b.batches_run }
+        let first = store.last_seq()? + 1
+        scope {
+            let held = fork {
+                let writer = SqliteDurableStore.open_with_host(path, "", 1002, gate, host)?
+                defer SqliteDurableStore.close(move writer)
+                let start = writer.tx_count()
+                let result = writer.commit_batches_barrier([[r3_entry(10, 1, "a", .None, "{}")]],
+                    fence, "owner", 1002, 60_000, true, "owner", barrier)?
+                assert result is .Stored { stored: 1, .. }
+                assert writer.tx_count() == start + 1
+            }
+            assert r3_wait_in_tx(barrier)
+            let pending = fork {
+                let store = SqliteDurableStore.open_with_host(path, "", 1003, gate, host)?
+                defer SqliteDurableStore.close(move store)
+                let entries: Vec<Vec<BatchWriteOp>> = []
+                for i in 11u64..14 { entries.push([r3_entry(i, 1, "b", .None, "{}")]) }
+                let tx = store.tx_count()
+                let receipts: Vec<(u64, u64)> = []
+                let _ = store.commit_batches_with_receipts(entries, fence, "owner", 1003, 60_000, true, "owner") { _, seq =>
+                    let state = std.sync.Shared.with_mutex(host) { b => b }
+                    assert state.running && state.depth == 1
+                    assert (try store.last_seq()) is .Ok(v) && v == first + 3
+                    receipts.push((seq.raw, state.batches_run - before))
+                }?
+                assert store.tx_count() == tx + 1
+                assert receipts == [(first + 1, 2), (first + 2, 3), (first + 3, 4)]
+            }
+            r3_release(barrier)
+            let first_result = held.join()
+            pending.join()?
+            assert first_result.is_ok()
+        }
+        assert !store.batch_running()
+    }
+}
+
+test "parity(durable): [sqlite-facade.test.ts] [#23827] WAL readers and the host adopt explicit IDs only after settlement" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("settle")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "settle.db")
+        let store = SqliteDurableStore.open(path, "", 1000)?
+        defer SqliteDurableStore.close(move store)
+        let fence = store.acquire_lease("owner", 1000, 60_000)?
+        store.attach_batch_host()?
+        let _ = store.commit_batches([[.Conversation { conv: r3_conv(1) }]], fence, "owner", 1001, 60_000)?
+        let host = store.batch_host_handle()
+        defer std.sync.Shared.release_mutex(move host)
+        let gate = store.close_gate_handle()
+        defer std.sync.Shared.release_mutex(move gate)
+        let reader = marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_ONLY)?
+        defer marrow.cyto_sqlite.Db.close(move reader)
+        assert store.mint_id("entry")? == 2
+        let reserved_high = r3_sql_i64(reader, "SELECT next_id FROM durable_metadata") ?? 0
+        assert reserved_high > 2 && reserved_high < 101
+        for id in [100u64, 200u64] {
+            let barrier = new_tx_barrier()
+            defer std.sync.Shared.release_mutex(move barrier)
+            scope {
+                let pending = fork {
+                    let writer = SqliteDurableStore.open_with_host(path, "", 1002, gate, host)?
+                    defer SqliteDurableStore.close(move writer)
+                    if id == 200 {
+                        // A deferred constraint fails at COMMIT, after staging all rows and metadata.
+                        std.sync.Mutex.with(writer.inner) { mut st =>
+                            exec_sql(st.db, "PRAGMA foreign_keys=ON; CREATE TABLE parent(id INTEGER PRIMARY KEY); CREATE TABLE child(id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED); CREATE TRIGGER reject_entry AFTER INSERT ON entries BEGIN INSERT INTO child VALUES(NEW.id); END;")?
+                        }
+                    }
+                    let result = try writer.commit_batches_barrier([[r3_entry(id, 1, "note", .None, "{}")]],
+                        fence, "owner", 1002, 60_000, false, "", barrier)
+                    if id == 100 { assert result is .Ok(.Stored { stored: 1, .. }) }
+                    else { assert result is .Err(.Io { msg }) && msg.contains("COMMIT") }
+                }
+                assert r3_wait_in_tx(barrier)
+                let prior: i64 = if id == 100 { reserved_high } else { 101 }
+                assert r3_sql_i64(reader, "SELECT next_id FROM durable_metadata") == .Some(prior)
+                r3_release(barrier)
+                pending.join()?
+            }
+            assert store.mint_id("entry")? == (if id == 100 { 3u64 } else { 4u64 })
+        }
+        assert store.allocate_id("entry")? == 101
+        assert store.get_entry(marrow.cyto_core.RecordId.new(200))?.is_none()
+    }
+}
+
+test "parity(durable): [harness-storage-failure.test.ts] [#23106] close drains the admitted page and prevents the next page from starting" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("paged")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let store = SqliteDurableStore.open(std.path.join(tmp.path(), "page.db"), "", 1000)?
+        defer SqliteDurableStore.close(move store)
+        let fence = store.acquire_lease("owner", 1000, 60_000)?
+        let rows: Vec<BatchWriteOp> = [.Conversation { conv: r3_conv(1) }]
+        for i in 2u64..302 { rows.push(r3_entry(i, 1, "note", .None, "{}")) }
+        let _ = store.commit_batches([rows], fence, "owner", 1001, 60_000)?
+        assert store.snapshot()?.entries.len() == 300
+        let gate = store.close_gate_handle()
+        defer std.sync.Shared.release_mutex(move gate)
+        let entered = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+        defer std.sync.Shared.release(move entered)
+        let pages: Vec<u64> = []
+        scope {
+            let closer = fork {
+                let _ = entered.with { f => f.wait_timeout(5_000_000_000u64) }
+                request_close_on_gate(gate)
+            }
+            let read = try paged_snapshot(store.inner, store.close_gate) { n =>
+                pages.push(n)
+                entered.with { f => f.notify_all() }
+                for _ in 0..5000 {
+                    if store.is_closed() { break }
+                    park_gate_ms(1_000_000)
+                }
+                assert (std.sync.Shared.with_mutex(store.close_gate) { g => g.closed && !g.drain_sent && g.admitted_reads == 1 })
+            }
+            assert read is .Err(.Io { msg }) && msg.contains("closed")
+            let _ = closer.join()
+        }
+        assert pages == [256]
+        assert (std.sync.Shared.with_mutex(gate) { g => g.drain_sent && g.admitted_reads == 0 })
+    }
+}
+
+test "parity(durable): [harness-lifecycle.test.ts] [#22794] cancelled close seals admission and another closer joins the original drain" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("shutdown")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let store = SqliteDurableStore.open(std.path.join(tmp.path(), "close.db"), "", 1000)?
+        defer SqliteDurableStore.close(move store)
+        let gate = store.close_gate_handle()
+        defer std.sync.Shared.release_mutex(move gate)
+        store.begin_admitted_read()?
+        assert !await_close_on_gate(gate, { => true })
+        assert (try store.begin_admitted_read()) is .Err(.Io { msg }) && msg.contains("closed")
+        let joined = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+        defer std.sync.Shared.release(move joined)
+        scope {
+            let second = fork {
+                assert await_close_on_gate(gate, { =>
+                    joined.with { f => f.notify_all() }
+                    false
+                })
+            }
+            let _ = joined.with { f => f.wait_timeout(5_000_000_000u64) }
+            assert (std.sync.Shared.with_mutex(gate) { g => g.closed && !g.drain_sent })
+            store.end_admitted_read()
+            let _ = second.join()
+        }
+        assert (std.sync.Shared.with_mutex(gate) { g => g.drain_sent && g.claims.is_empty() })
+    }
+}
+
+test "SQLite host IDs survive sibling handles, explicit claims and reopen" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("ids")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "ids.db")
+        let previous = 0u64
+        let abandoned = 0u64
+        {
+            let a = SqliteDurableStore.open(path, "", 1000)?
+            defer SqliteDurableStore.close(move a)
+            let b = SqliteDurableStore.open(path, "", 1000)?
+            defer SqliteDurableStore.close(move b)
+            a.attach_batch_host()?
+            b.attach_batch_host()?
+            let fence = a.acquire_lease("owner", 1000, 60_000)?
+            let first = a.mint_id("entry")?
+            let second = b.mint_id("entry")?
+            assert second > first + 1
+            abandoned = a.mint_id("entry")?
+            let refused = b.commit_batches([[.Conversation { conv: r3_conv(first + 1) }]], fence, "owner", 1001, 60_000)?
+            assert refused is .Refused { stored: 0, .. }
+            let direct = BatchCommitRequest {
+                fence_token: fence, owner_id: "owner", now_ms: 1001, lease_ttl_ms: 60_000,
+                plans: [marrow.cyto_core.CommitPlan {
+                    base_seq: marrow.cyto_core.CommitSeq.new(0), commit_class: .Durable,
+                    ops: [.PutConversation { conv: r3_conv(abandoned) }], touched_convs: [], touched_docs: []
+                }]
+            }
+            assert (try b.commit_batch(direct)) is .Err(.InvalidRequest { .. })
+            let explicit = second + 100
+            let a_commit = a.commit_batches([[.Conversation { conv: r3_conv(1) }, r3_entry(first, 1, "a", .None, "{}")]],
+                fence, "owner", 1002, 60_000)?
+            assert a_commit is .Stored { seqs, .. } && seqs[0].raw == 1
+            let b_commit = b.commit_batches([[r3_entry(second, 1, "b", .None, "{}"), r3_entry(explicit, 1, "explicit", .None, "{}")]],
+                fence, "owner", 1003, 60_000)?
+            assert b_commit is .Stored { seqs, .. } && seqs[0].raw == 2
+            assert b.allocate_id("entry")? == explicit + 1
+            previous = explicit + 1
+        }
+        let reopened = SqliteDurableStore.open(path, "", 1004)?
+        defer SqliteDurableStore.close(move reopened)
+        reopened.attach_batch_host()?
+        assert reopened.mint_id("entry")? > previous
+        assert reopened.snapshot()?.entries.len() == 3
+        let fence = reopened.acquire_lease("owner", 1004, 60_000)?
+        assert reopened.commit_batches([[r3_entry(abandoned, 1, "abandoned", .None, "{}")]],
+            fence, "owner", 1004, 60_000)? is .Refused { stored: 0, .. }
+    }
+}
+
+test "a paged SQLite snapshot keeps its metadata and auxiliary rows in the entries cursor's WAL view" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("walpage")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "page.db")
+        let reader = SqliteDurableStore.open(path, "", 1000)?
+        defer SqliteDurableStore.close(move reader)
+        let writer = SqliteDurableStore.open(path, "", 1000)?
+        defer SqliteDurableStore.close(move writer)
+        let fence = writer.acquire_lease("owner", 1000, 60_000)?
+        let rows: Vec<BatchWriteOp> = [.Conversation { conv: r3_conv(1) }]
+        for id in 2u64..302 { rows.push(r3_entry(id, 1, "note", .None, "{}")) }
+        assert writer.commit_batches([rows], fence, "owner", 1001, 60_000)? is .Stored { stored: 1, .. }
+        let published = false
+        let read = paged_snapshot(reader.inner, reader.close_gate) { page =>
+            assert page == 256
+            let doc = r3_doc(303, "aux", .Session, "", 1, "{}")
+            let result = try writer.commit_batches([[r3_entry(302, 1, "note", .None, "{}"),
+                .DocumentCreate { doc, is_delta: false, content_json: "{}", history_latest: false }]],
+                fence, "owner", 1002, 60_000)
+            published = result is .Ok(.Stored { stored: 1, .. })
+        }?
+        assert published
+        assert read.seq.raw == 1 && read.entries.len() == 300 && read.documents.is_empty()
+        let fresh = reader.snapshot()?
+        assert fresh.seq.raw == 2 && fresh.entries.len() == 301 && fresh.documents.len() == 1
+    }
+}

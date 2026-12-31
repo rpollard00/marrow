@@ -164,6 +164,36 @@ pub fn TaskWaitState.fail_session_with_report(
     }
 }
 
+// Progress is a one-way transition for a paused host. Immutable wait
+// handles may request it concurrently with the scheduler's next poll.
+priv fn request_progress(h: DurableHarness) -> () {
+    if !session_sealed(h.session) && !h.session.is_read_only() {
+        h.scheduling_enabled.store(true, .Release)
+    }
+}
+
+pub fn DurableHarness.reserve_scheduled_task(
+    mut h: DurableHarness, mut ws: TaskWaitState, id: marrow.cyto_core.TaskId, limit: u32, now_ms: i64
+) -> Option<TaskReservationAction> needs { marrow.cyto_store.DurableStore } {
+    if !h.scheduling_enabled.load(.Acquire) || session_sealed(h.session) { return .None }
+    .Some(reserve_active_task(mut h, mut ws, id, limit, now_ms))
+}
+
+/// Check the Session before the task. A failed backend can no longer
+/// publish the terminal record, even if an invocation ignores cancellation.
+pub fn DurableHarness.poll_abort_join(
+    h: DurableHarness, mut ws: TaskWaitState, id: marrow.cyto_core.TaskId,
+    on_report: (TaskWaitState, str) -> ()
+) -> Result<bool, TaskLifecycleError> needs { marrow.cyto_store.DurableStore } {
+    if h.session.closed && h.session.close_reason is .Some(reason) && reason.starts_with("failed:") {
+        ws.fail_session_with_report(reason[7u64..reason.len()].trim(), on_report)
+    }
+    match h.wait_for_task_checked(ws, id, .None) {
+        .Err(err) => .Err(err)
+        .Ok(task) => .Ok(task.state.is_terminal())
+    }
+}
+
 /// Checks a submission wait honoring caller cancellation isolation and closed/failed guards (`#23207`).
 pub fn DurableHarness.wait_for_submission_checked(
     harness: DurableHarness,
@@ -177,6 +207,7 @@ pub fn DurableHarness.wait_for_submission_checked(
     if caller_cancelled is .Some(reason) {
         return .Err(.CallerCancelled { reason: reason.clone() })
     }
+    request_progress(harness)
     if ws.session_failed {
         let cause = ws.session_failure_cause.clone() ?? "session failed"
         return .Err(.SessionFailed { cause })
@@ -189,7 +220,12 @@ pub fn DurableHarness.wait_for_submission_checked(
         .Err(e) => return .Err(.Runtime { err: e })
     }
     match snap.submissions.lookup(sub_id) {
-        .Some(sr) => .Ok(sr.clone())
+        .Some(sr) => {
+            if (session_sealed(harness.session) || ws.admission_sealed) && (sr.status == .Placed || sr.status == .Queued) {
+                return .Err(.Closed { msg: "Harness is closed" })
+            }
+            .Ok(sr.clone())
+        }
         .None => .Err(.NotFound { task_id: marrow.cyto_core.TaskId.new(sub_id.raw) })
     }
 }
@@ -239,6 +275,7 @@ pub fn DurableHarness.wait_for_task_checked(
     if caller_cancelled is .Some(reason) {
         return .Err(.CallerCancelled { reason: reason.clone() })
     }
+    request_progress(harness)
     let was_resolved = ws.resolved_task_ids.contains(task_id.raw)
     if !was_resolved {
         if ws.session_failed {
@@ -252,6 +289,9 @@ pub fn DurableHarness.wait_for_task_checked(
     let snap = match try session_snapshot() {
         .Ok(s) => s
         .Err(e) => return .Err(.Runtime { err: e })
+    }
+    if !was_resolved && ((harness.session.close_seal_box != 0 && session_sealed(harness.session)) || ws.admission_sealed) {
+        return .Err(.Closed { msg: "Harness is closed" })
     }
     match snap.tasks.lookup(task_id) {
         .Some(t) => .Ok(t.clone())
@@ -271,6 +311,7 @@ pub fn DurableHarness.wait_for_idle_checked(
     if caller_cancelled is .Some(reason) {
         return .Err(.CallerCancelled { reason: reason.clone() })
     }
+    request_progress(harness)
     if harness.session.is_read_only() { return .Err(.Runtime { err: .ReadOnly }) }
     harness.is_idle_checked(ws, conv_filter)
 }
@@ -305,8 +346,12 @@ pub fn DurableHarness.abort_task_lifecycle(
 ) -> Result<TaskAbortOutcome, TaskLifecycleError>
     needs { marrow.cyto_store.DurableStore }
 {
-    harness.abort_task_with_sleep_handler(mut ws, task_id, reason, now_ms, caller_cancelled_after_mark,
+    let marked = harness.abort_task_with_sleep_handler(mut ws, task_id, reason, now_ms, caller_cancelled_after_mark,
         { _, requested => requested.clone() })
+    if marked == .Ok(.Marked) && harness.poll_abort_join(mut ws, task_id, { _, _ => () }) is .Err(err) {
+        return .Err(err)
+    }
+    marked
 }
 
 /// A sleeping invocation has already released its worker. Run its abort phase
@@ -543,6 +588,9 @@ priv fn close_harness_tasks_sealed_impl(
     needs { marrow.cyto_store.DurableStore }
 {
     ws.admission_sealed = true
+    if harness.session.close_seal_box != 0 {
+        std.hot.with_box_mut<std.sync.Atomic<bool>, ()>(harness.session.close_seal_box, { mut cell => cell.store(true, .Release) })
+    }
     doc_engine_set_close_sealed(mut eng)
     ws.order_log.push("seal_admission")
     ws.order_log.push("stop_watches")
@@ -991,6 +1039,18 @@ pub fn reservation_action(abort_requested: bool, terminal: bool, faulted: bool) 
 /// Wraps `task_reserve_run`, failing the Harness state and reporting when its reservation
 /// commit fails instead of running the task again.
 pub fn DurableHarness.reserve_task_checked(
+    mut harness: DurableHarness,
+    mut ws: TaskWaitState,
+    task_id: marrow.cyto_core.TaskId,
+    restart_limit: u32,
+    now_ms: i64
+) -> TaskReservationAction
+    needs { marrow.cyto_store.DurableStore }
+{
+    harness.reserve_scheduled_task(mut ws, task_id, restart_limit, now_ms) ?? .Faulted
+}
+
+priv fn reserve_active_task(
     mut harness: DurableHarness,
     mut ws: TaskWaitState,
     task_id: marrow.cyto_core.TaskId,
