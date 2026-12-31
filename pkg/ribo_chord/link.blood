@@ -1618,9 +1618,7 @@ pub fn HostAdmission.new(
     HostAdmission { allowed, optional: watched }
 }
 
-priv fn HostAdmission.snapshots(
-    policy: HostAdmission, values: [str], follows: Option<HoldFollows>
-) -> Vec<(u64, std.json.Value)> fails { ChordError } {
+priv fn HostAdmission.validate_follows(policy: HostAdmission, follows: Option<HoldFollows>) -> () fails { ChordError } {
     if follows is .Some(f) {
         for member in f.members {
             if !policy.optional.contains(member) {
@@ -1628,14 +1626,23 @@ priv fn HostAdmission.snapshots(
             }
         }
     }
+}
+
+priv fn HostAdmission.visible(policy: HostAdmission, member: u64, follows: Option<HoldFollows>) -> bool {
+    if !policy.allowed.contains(member) { return false }
+    if !policy.optional.contains(member) { return true }
+    let .Some(f) = follows else { return false }
+    f.members.contains(member)
+}
+
+priv fn HostAdmission.snapshots(
+    policy: HostAdmission, values: [str], follows: Option<HoldFollows>
+) -> Vec<(u64, std.json.Value)> fails { ChordError } {
+    policy.validate_follows(follows)?
     // Validate the entire visible batch before touching any tracker or dictionary.
     let parsed: Vec<(u64, std.json.Value)> = []
     for i in 0..values.len() {
-        if !policy.allowed.contains(i) { continue }
-        if policy.optional.contains(i) {
-            let .Some(f) = follows else { continue }
-            if !f.members.contains(i) { continue }
-        }
+        if !policy.visible(i, follows) { continue }
         let .Ok(value) = try std.json.Value.parse(values[i]) else {
             fail .InvalidJson { msg: "invalid snapshot for member $i" }
         }
@@ -1654,8 +1661,14 @@ pub fn HostFollow.bind(
     flow: OriginFlow, hold: u64, granted: Vec<u64>, values: [str],
     admission: HostAdmission, follows: Option<HoldFollows>
 ) -> (HostFollow, BoundEntry) fails { ChordError } {
+    HostFollow.bind_values(flow, hold, granted, admission.snapshots(values, follows)?, follows)
+}
+
+priv fn HostFollow.bind_values(
+    flow: OriginFlow, hold: u64, granted: Vec<u64>, values: [(u64, std.json.Value)], follows: Option<HoldFollows>
+) -> (HostFollow, BoundEntry) {
     let provider = ProviderHold.new_with_key(hold, granted.clone(), 0u64, flow.sip_key)
-    for (member, value) in admission.snapshots(values, follows)? {
+    for (member, value) in values {
         provider.set_initial_member(member, value)
     }
     let bound = provider.emit_bound(false)
@@ -1668,9 +1681,22 @@ pub fn HostFollow.bind(
 pub fn HostFollow.refresh(
     mut sub: HostFollow, values: [str], admission: HostAdmission, next: Option<HoldFollows>
 ) -> Option<StateEntry> fails { ChordError } {
-    if next is .Some(f) && sub.follows is .Some(old) && f.n <= old.n { return .None }
-    let follows = if next.is_some() { next.clone() } else { sub.follows.clone() }
-    let parsed = admission.snapshots(values, follows)?
+    if sub.stale_follow(next) { return .None }
+    let follows = sub.effective_follows(next)
+    sub.refresh_values(admission.snapshots(values, follows)?, admission, follows)?
+}
+
+priv fn HostFollow.stale_follow(sub: HostFollow, next: Option<HoldFollows>) -> bool {
+    next is .Some(f) && sub.follows is .Some(old) && f.n <= old.n
+}
+
+priv fn HostFollow.effective_follows(sub: HostFollow, next: Option<HoldFollows>) -> Option<HoldFollows> {
+    if next.is_some() { next.clone() } else { sub.follows.clone() }
+}
+
+priv fn HostFollow.refresh_values(
+    mut sub: HostFollow, parsed: [(u64, std.json.Value)], admission: HostAdmission, follows: Option<HoldFollows>
+) -> Option<StateEntry> fails { ChordError } {
     let retired: Vec<u64> = []
     let fresh: Vec<FreshEntry> = []
     let slots = std.mem.replace(mut sub.provider.slots, [])
@@ -1698,7 +1724,7 @@ pub fn HostFollow.refresh(
         }
         sub.provider.slots[i].tracker = .Some(move tracker)
     }
-    sub.follows = move follows
+    sub.follows = follows.clone()
     let state = sub.provider.take_state(false, true) ?? StateEntry {
         hold: sub.provider.hold_id, members: [], failed: [], retired: [], fresh: [],
     }
@@ -1706,4 +1732,139 @@ pub fn HostFollow.refresh(
     state.retired = move retired
     state.fresh = move fresh
     .Some(move state)
+}
+
+/// Owns a daemon's contract registry, scoped object table, plugins, and SQLite store.
+/// The transport supplies principal scopes and policy decisions, owns each hold, and
+/// sends the returned entries through its Wire v6 link.
+pub linear struct HostRuntime {
+    pub store: R25Store
+    pub objects: HostObjectTable
+    pub plugins: PluginManager
+    priv contracts: Map<str, RichContract>
+}
+
+/// A projection bound to one scoped object instance and one link hold. A change to
+/// the grants requires a new Bound entry from the transport.
+pub struct HostRuntimeHold {
+    priv key: str
+    priv instance_id: u64
+    priv state: Vec<(str, std.json.Value)>
+    priv admission: HostAdmission
+    priv follow: HostFollow
+}
+
+pub fn HostRuntime.open(
+    path: str, outbox: bool, plugin_roots: [PluginRoot], plugin_kinds: [str], drain_bound_ms: u64
+) -> HostRuntime needs { marrow.cyto_sqlite.SqlSys } fails { R25Err } {
+    HostRuntime {
+        store: r25_store_open(path, outbox)?,
+        objects: HostObjectTable.new(drain_bound_ms),
+        plugins: PluginManager.new(plugin_roots, plugin_kinds),
+        contracts: Map.new(),
+    }
+}
+
+pub fn HostRuntime.close(move runtime: HostRuntime) -> () needs { marrow.cyto_sqlite.SqlSys } {
+    let HostRuntime { store, objects, plugins, contracts: _ } = move runtime
+    let _ = objects.close_all()
+    plugins.close()
+    store.close()
+}
+
+/// Register an immutable contract and return the fingerprint advertised on the wire.
+pub fn HostRuntime.register(mut runtime: HostRuntime, move decl: RichDecl) -> str fails { ChordError } {
+    if runtime.contracts.contains_str(decl.name) {
+        fail .InvalidOp { msg: "contract ${decl.name} is already registered" }
+    }
+    let contract = declare_rich(move decl)?
+    let fingerprint = contract.versions[0].fingerprint.clone()
+    runtime.contracts.insert(contract.name.clone(), move contract)
+    fingerprint
+}
+
+/// Discover filesystem plugins and apply optional daemon plugin choices.
+pub fn HostRuntime.discover(
+    mut runtime: HostRuntime, choices: Option<Vec<PluginChoiceEntry>>
+) -> PluginsDiscovery needs { std.sys.Fs, marrow.sys.PiSysFfi } fails { ChordError } {
+    match choices {
+        .Some(selected) => runtime.plugins.discover(selected.view_of(), true, .None)?
+        .None => runtime.plugins.discover([], false, .None)?
+    }
+}
+
+priv fn HostRuntime.live_instance(runtime: HostRuntime, key: str) -> u64 fails { ChordError } {
+    runtime.objects.live_instance(key) ?? fail .NotFound { msg: "no live object $key" }
+}
+
+priv fn HostRuntime.snapshot(
+    runtime: HostRuntime, key: str, state: [(str, std.json.Value)],
+    admission: HostAdmission, follows: Option<HoldFollows>
+) -> Vec<(u64, std.json.Value)> fails { ChordError } {
+    admission.validate_follows(follows)?
+    let values: Vec<(u64, std.json.Value)> = []
+    for i in 0..state.len() {
+        if !admission.visible(i, follows) { continue }
+        let (name, schema) = state[i]
+        let value = runtime.objects.read_member(key, name) ?? fail .NotFound { msg: "state member $name" }
+        validate_schema_payload(schema, value, name)?
+        values.push((i, move value))
+    }
+    values
+}
+
+/// Bind a live object opened with HostScope.open. List providers publish their
+/// ProjectedList.to_json() results as state, with the same scope as the object.
+/// Only tick names granted by the daemon's principal policy may be supplied.
+pub fn HostRuntime.bind(
+    runtime: HostRuntime, scope: HostScope, flow: OriginFlow, hold: u64,
+    version: u64, fingerprint: str, ticks: [str], follows: Option<HoldFollows>
+) -> (HostRuntimeHold, BoundEntry) fails { ChordError } {
+    let contract = runtime.contracts.lookup(scope.type_name)
+        ?? fail .Protocol { msg: "unknown contract ${scope.type_name}" }
+    let meta = rich_contract_version(contract, version)
+        ?? fail .Protocol { msg: "unsupported contract ${scope.type_name} version $version" }
+    if contract.kind != .Remote || meta.fingerprint != fingerprint {
+        fail .Protocol { msg: "incompatible wire contract ${scope.type_name} version $version" }
+    }
+
+    let defs: Vec<TickDef> = []
+    for tick in meta.ticks {
+        defs.push(TickDef { name: tick.name.clone(), gives: tick.gives.clone() })
+    }
+    let names = member_order_view(contract).state
+    let table = ContractTickTable.new(fingerprint, defs.view_of(), names.view_of())
+    let closure = table.expand_closure(ticks)?
+    let granted = grant_indexes(contract, version, grant_set_new(0u64, closure.view_of()))
+    let admission = HostAdmission { allowed: [], optional: [] }
+    let state: Vec<(str, std.json.Value)> = []
+    for i in 0..names.len() {
+        let name = names[i]
+        for member in meta.members {
+            if member.name != name { continue }
+            state.push((name.clone(), clone_json(member.schema)))
+            if member.kind is .State { followed: true } { admission.optional.push(i) }
+            if !meta.grantable.contains(name) || closure.contains(name) { admission.allowed.push(i) }
+            break
+        }
+    }
+    let key = scope.key()
+    let instance_id = runtime.live_instance(key)?
+    let values = runtime.snapshot(key, state.view_of(), admission, follows)?
+    let (follow, bound) = HostFollow.bind_values(flow, hold, granted, values.view_of(), follows)
+    (HostRuntimeHold { key: move key, instance_id, state: move state, admission: move admission, follow: move follow }, move bound)
+}
+
+/// Refresh the hold after a source commit or a Follow frame. Each live hold keeps
+/// its own path dictionary and last accepted follow sequence.
+pub fn HostRuntime.refresh(
+    runtime: HostRuntime, mut binding: HostRuntimeHold, next: Option<HoldFollows>
+) -> Option<StateEntry> fails { ChordError } {
+    if binding.follow.stale_follow(next) { return .None }
+    if runtime.live_instance(binding.key)? != binding.instance_id {
+        fail .Protocol { msg: "object instance changed while held" }
+    }
+    let follows = binding.follow.effective_follows(next)
+    let values = runtime.snapshot(binding.key, binding.state.view_of(), binding.admission, follows)?
+    binding.follow.refresh_values(values.view_of(), binding.admission, follows)?
 }
