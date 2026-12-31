@@ -233,7 +233,7 @@ class Peer {
   }
 }
 
-async function unix(path: string) {
+async function unix(path: string, answerHeartbeats = false) {
   const socket = createConnection(path);
   const inbox = new Inbox();
   let pending = Buffer.alloc(0);
@@ -243,7 +243,15 @@ async function unix(path: string) {
       eq([...pending.subarray(0, 4)], [0x43, 0x49, 1, 0]);
       const size = pending.readUInt32LE(8);
       if (pending.length < 12 + size) break;
-      inbox.push({ type: pending.readUInt32LE(4), body: pending.subarray(12, 12 + size) });
+      const type = pending.readUInt32LE(4);
+      const body = pending.subarray(12, 12 + size);
+      // A cold Blood build for a second WAL writer can outlast the idle interval.
+      // packages/chord/test/link/channel.test.ts:171-185,239-249
+      if (answerHeartbeats && type === IPC.wire && body.equals(wire(W.ping))) {
+        socket.write(ipc(IPC.wire, wire(W.pong)));
+      } else {
+        inbox.push({ type, body });
+      }
       pending = pending.subarray(12 + size);
     }
   });
@@ -311,6 +319,33 @@ async function upgradeHeaders(port: number, protocols: string, origin = `http://
   }
 }
 
+// Use a fresh socket for sign-in and sign-out across daemon restarts. These are
+// single-response HTTP/1.1 exchanges (apps/roam/test/boot.test.ts:70-76,134-141).
+async function authPost(port: number, path: string, header: string, body: string, status: number) {
+  const socket = createConnection({ host: "127.0.0.1", port });
+  try {
+    const response = await within(new Promise<string>((resolve, reject) => {
+      let raw = "";
+      socket.on("error", reject);
+      socket.on("data", chunk => { raw += chunk.toString("latin1"); });
+      socket.on("end", () => resolve(raw));
+      socket.on("connect", () => socket.write([
+        `POST /_pi-roam/${path} HTTP/1.1`, `Host: 127.0.0.1:${port}`, header,
+        `Content-Length: ${Buffer.byteLength(body)}`, "Connection: close", "", body,
+      ].join("\r\n")));
+    }), `POST ${path}`);
+    const split = response.indexOf("\r\n\r\n");
+    ok(split > 0);
+    const head = response.slice(0, split);
+    eq(head.split(" ")[1], String(status));
+    const data = Buffer.from(response.slice(split + 4), "latin1");
+    eq(data.length, Number(/^content-length: (\d+)$/im.exec(head)?.[1]));
+    return data.toString();
+  } finally {
+    socket.destroy();
+  }
+}
+
 async function ownerToken(port: number, commandSocket: string): Promise<string> {
   const socket = createConnection(commandSocket);
   try {
@@ -325,12 +360,8 @@ async function ownerToken(port: number, commandSocket: string): Promise<string> 
     }), "owner link");
     const reply = JSON.parse(link);
     ok(typeof reply.token === "string");
-    const response = await fetch(`http://127.0.0.1:${port}/_pi-roam/sign-in/owner/`, {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ token: reply.token }), signal: AbortSignal.timeout(4_000),
-    });
-    eq(response.status, 200);
-    const session = await response.json() as { token: string };
+    const session = JSON.parse(await authPost(port, "sign-in/owner/", "Content-Type: application/json",
+      JSON.stringify({ token: reply.token }), 200));
     ok(session.token);
     return session.token;
   } finally {
@@ -386,8 +417,8 @@ async function main() {
     if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
     await reapChild(child, once(child, "exit"));
   }
-  async function local(greet = true) {
-    const peer = await unix(path);
+  async function local(greet = true, { answerHeartbeats = false } = {}) {
+    const peer = await unix(path, answerHeartbeats);
     peers.add(peer);
     if (greet) await peer.greet();
     return peer;
@@ -632,7 +663,8 @@ async function main() {
       await c.bound(2);
       c.send(wire(W.release, v(1)));
       c.send(call(1, 1, 0));
-      ok(JSON.stringify(await c.error(1)).includes("Unbound hold"));
+      // packages/chord/src/remote/provider.ts:774-775 ignores the released Hold.
+      await c.ping();
       c.send(call(2, 2, 0));
       ok(Array.isArray((await c.result(2)).body));
       c.send(hold(1, PLACES));
@@ -984,7 +1016,8 @@ async function main() {
         c.send(call(65, 1, 0));
         c.send(hold(1, PLACES));
         for (const id of ids) eq(((await c.result(id)).body as { id: string }).id, "wire-persisted");
-        eq(await c.error(65), { kind: "plugin", code: "invalid_request", message: "Unbound hold" });
+        // packages/chord/src/remote/provider.ts:774-775 ignores Call 65 after Release.
+        // The next frame must be the new Bound, with no intervening Error.
         await c.bound(1);
         c.send(call(66, 1, 0, { method: "places.get", id: "wire-persisted" }));
         eq(((await c.result(66)).body as { id: string }).id, "wire-persisted");
@@ -1197,7 +1230,7 @@ async function main() {
         eq(((await c.result(2)).body as { id: string }).id, "wire-persisted");
         await c.ping();
       });
-      await run(`${transport} isolates released hold errors while sibling keeps receiving deltas`, async () => {
+      await run(`${transport} ignores Calls on a released Hold while its sibling keeps receiving deltas`, async () => {
         const c = await open();
         c.send(hold(1, PLACES));
         c.send(hold(2, PLACES));
@@ -1205,7 +1238,8 @@ async function main() {
         await c.bound(2);
         c.send(wire(W.release, v(1)));
         c.send(call(1, 1, 0, { method: "places.get", id: "wire-persisted" }));
-        ok(JSON.stringify(await c.error(1)).includes("Unbound hold"));
+        // packages/chord/src/remote/provider.ts:774-775
+        await c.ping();
         c.send(call(2, 2, 1, { id: `iso-${transport.toLowerCase()}`, name: "Isolated", directory: dirs.home }));
         const [st] = await c.states();
         eq(st.id, 2);
@@ -1479,6 +1513,11 @@ async function main() {
     ] as const) {
       await run(`reject ${name} on Unix and WebSocket`, async () => {
         const links = await Promise.all([local(), web()]);
+        // packages/chord/src/remote/provider.ts:774-775 opens arguments only for a known Hold.
+        if ((bad[0] & 31) === W.call) {
+          for (const c of links) c.send(hold(1, PLACES));
+          await Promise.all(links.map(c => c.bound(1)));
+        }
         for (const c of links) c.send(bad);
         const [, code] = await within(Promise.all(links.map(c => c.ended)), name);
         eq(code, 1002);
@@ -1648,7 +1687,7 @@ async function main() {
     // delta.test.ts / state-diff.test.ts — sparse path definitions, nested
     // deletions, root replacement and splice beyond the tail during replay.
     await run("Unix and WebSocket clients replay a second WAL writer's seven-op commit and stale guard refusal", async () => {
-      const clients = await Promise.all([local(), web()]);
+      const clients = await Promise.all([local(true, { answerHeartbeats: true }), web()]);
       for (const c of clients) {
         c.send(hold(1, PLACES));
         const rows = (await c.bound(1)).members.get(0) as Array<{ id: string }>;
@@ -1669,7 +1708,7 @@ async function main() {
       eq(a[0].members.get(0), [["r", (await clients[0].result(2)).body]]);
     });
     await run("Live readers see a second WAL writer's replacement bases after a rolled-back series", async () => {
-      const clients = await Promise.all([local(), web()]);
+      const clients = await Promise.all([local(true, { answerHeartbeats: true }), web()]);
       for (const c of clients) c.send(hold(1, PLACES));
       await Promise.all(clients.map(c => c.bound(1)));
       await writeWal("ChordStore prunes superseded bases");
@@ -1687,7 +1726,7 @@ async function main() {
     // store/store.test.ts — retire before create. store/outbox.test.ts — read
     // consecutive pages after reopening the second writer on the daemon WAL.
     await run("retirement and same-key recreation reach both live transports", async () => {
-      const clients = await Promise.all([local(), web()]);
+      const clients = await Promise.all([local(true, { answerHeartbeats: true }), web()]);
       for (const c of clients) c.send(hold(1, PLACES));
       await Promise.all(clients.map(c => c.bound(1)));
       await writeWal("ChordStore retires by history");
@@ -2357,12 +2396,14 @@ async function main() {
         ok(JSON.stringify(await page.error(1)).includes("revoked"));
         await failedHold(page, 1, 3, "forbidden");
         eq((await target.inbox.read()).body, upstream(origin, wire(W.release, v(1))));
+        // packages/chord/src/remote/provider.ts:269-275,550-558 retires the idle origin.
+        await expectWire(target, upstream(origin, wire(14)));
         target.send(upstream(origin, wire(W.result, v(1), v(1), part("late"))));
         await target.ping();
         page.send(routed(1, "revoked"));
         await failedHold(page, 1, 3, "forbidden");
         setAccess("revoked", true);
-        eq(await bindPeer(page, target, "revoked"), origin);
+        ok(await bindPeer(page, target, "revoked") !== origin);
       });
       await run("#11694 concurrent links for one caller share a single session admission read", async () => {
         seedSession("counted");
@@ -2826,7 +2867,7 @@ async function main() {
           const session = code;
           seedSession(session);
           const [page, first] = await Promise.all([web(), worker(session)]);
-          const origin = await bindPeer(page, first, session);
+          let origin = await bindPeer(page, first, session);
           const replacement = await worker(session);
           const loading = await page.frame(12);
           eq(loading.uint(), 1);
@@ -2841,8 +2882,12 @@ async function main() {
           if (code === "contract_mismatch") {
             page.send(wire(W.release, v(1)));
             eq((await replacement.inbox.read()).body, upstream(origin, wire(W.release, v(1))));
+            // packages/chord/src/remote/provider.ts:550-558 never reuses an idle origin.
+            await expectWire(replacement, upstream(origin, wire(14)));
             page.send(routed(1, session, 2));
-            eq(await receivedHold(replacement, session, 1, "person", 2), origin);
+            const fresh = await receivedHold(replacement, session, 1, "person", 2);
+            ok(fresh !== origin);
+            origin = fresh;
           }
           replacement.send(upstream(origin, snapshot(1, "fresh")));
           eq((await page.bound(1)).members.get(0), "fresh");
@@ -2852,7 +2897,15 @@ async function main() {
       await run("A released old hold cannot consume a sibling's credit for a filtered Bound", async () => {
         seedSession("credit");
         const [page, target] = await Promise.all([web(), worker("credit")]);
-        const origin = await bindPeer(page, target, "credit");
+        // packages/chord/test/remote/relay.test.ts:559-626,700-726 keeps a sibling live.
+        seedSession("credit-sibling");
+        const sibling = await worker("credit-sibling");
+        const origin = await bindPeer(page, target, "credit", 2);
+        page.send(routed(1, "credit"));
+        eq(await receivedHold(target, "credit"), origin);
+        eq(await bindPeer(page, sibling, "credit-sibling", 3), origin);
+        sibling.send(upstream(origin, wire(W.state, v(1), stateEntry(3, "active"))));
+        await expectWire(page, wire(W.state, v(1), stateEntry(3, "active")));
         page.send(wire(W.release, v(1)));
         eq((await target.inbox.read()).body, upstream(origin, wire(W.release, v(1))));
         target.send(upstream(origin, snapshot(1, "stale")));
@@ -2860,7 +2913,11 @@ async function main() {
         eq(empty.uint(), 0);
         empty.done();
         page.send(wire(W.ack));
+        await credit(sibling, origin);
+        await target.ping();
+        page.send(wire(W.ack));
         await credit(target, origin);
+        await sibling.ping();
       });
       await run("A disconnected worker settles its pending call and leaves sibling routes live", async () => {
         seedSession("leaving");
@@ -3036,10 +3093,11 @@ async function main() {
         await credit(target, origin);
         page.send(wire(W.release, v(2)));
         await expectWire(target, upstream(origin, wire(W.release, v(2))));
+        // packages/chord/test/remote/relay.test.ts:1092-1126 drops crossing messages.
+        await expectWire(target, upstream(origin, wire(14)));
         target.send(upstream(origin, snapshot(2, "late")));
-        await expectWire(page, wire(W.bound, v(0)));
-        page.send(wire(W.ack));
-        await credit(target, origin);
+        await target.ping();
+        await page.ping();
       });
       await run("[#15720] two tabs of the same person retain distinct incarnations at the worker", async () => {
         const session = "batchTabs";
@@ -3390,11 +3448,11 @@ async function main() {
         const origin = await bindPeer(page, target, session, 2);
         page.send(wire(W.release, v(2)));
         await expectWire(target, upstream(origin, wire(W.release, v(2))));
+        // packages/chord/test/remote/relay.test.ts:1116-1126
+        await expectWire(target, upstream(origin, wire(14)));
         target.send(upstream(origin, wire(W.state, v(1), stateEntry(2, "late"))));
-        await expectWire(page, wire(W.state, v(0)));
-        page.send(wire(W.ack));
-        await credit(target, origin);
         await target.ping();
+        await page.ping();
       });
       await run("[#17405] a plain JSON Call and Result preserve a literal $bytes field", async () => {
         const session = "b5-json-bytes-key";
@@ -3959,13 +4017,12 @@ async function main() {
         const release = wire(W.release, v(1));
         page.send(release);
         await expectWire(target, upstream(origin, release));
+        // packages/chord/test/remote/relay.test.ts:1116-1126, src/remote/provider.ts:550-558
+        await expectWire(target, upstream(origin, wire(14)));
         target.send(upstream(origin, snapshot(1, "discarded")));
-        const stale = await page.frame(W.bound);
-        eq(stale.uint(), 0);
-        stale.done();
-        page.send(wire(W.ack));
-        await credit(target, origin);
-        eq(await bindPeer(page, target, session), origin);
+        await target.ping();
+        await page.ping();
+        ok(await bindPeer(page, target, session) !== origin);
       });
       await run("[#17564] a third unacknowledged local State waits and folds to the newest value", async () => {
         const { page } = await unixRoute("b7ProviderWindow");
@@ -4065,10 +4122,12 @@ async function main() {
         const release = wire(W.release, v(1));
         page.send(release);
         await expectWire(target, upstream(origin, release));
+        // packages/chord/src/remote/provider.ts:269-275,550-558
+        await expectWire(target, upstream(origin, wire(14)));
         target.send(upstream(origin, wire(W.result, v(23), v(1), v(3), Buffer.of(255))));
         await target.ping();
         await page.ping();
-        eq(await bindPeer(page, target, session, 2), origin);
+        ok(await bindPeer(page, target, session, 2) !== origin);
       });
 
       // Batch 8: Unix relay outcomes from the Chord remote suites.
@@ -6103,23 +6162,40 @@ async function main() {
       eq(state.id, 1);
       ok(state.members.size > 0);
     }
+    // apps/roam/plugins/markdown-documents/test/server.test.ts:191-220,235-247
+    async function documentRefusal(peer: Peer, id: number, method: number, body: object,
+      key: "tooLarge" | "textNotUnique" | "textNotFound", markdown?: string) {
+      peer.send(call(id, 1, method, body));
+      const error = await peer.error(id);
+      eq([error.kind, error.code], ["plugin", "invalid"]);
+      eq(error.details.message, {
+        namespace: key === "tooLarge" ? "pi.markdown-documents" : "pi.things", key, params: [],
+      });
+      if (key === "tooLarge") {
+        ok(markdown);
+        const bytes = Buffer.byteLength(markdown);
+        eq(error.message, `markdown-documents: the document is ${(bytes / 1024 / 1024).toFixed(1)} MiB (${bytes} bytes of UTF-8); at most 2 MiB`);
+      } else {
+        ok(typeof error.message === "string" && error.message.length > 0);
+      }
+    }
     await run("[case-3290] document Make, replacement and edit enforce the two-MiB UTF-8 bound", async () => {
       const value = "界".repeat(Math.floor((2 * 1024 * 1024) / 3));
       const workspace = await workspacePeer("home");
       for (const [i, markdown] of [value + "界", value + "😀"].entries()) {
-        await refusal(workspace, i + 1, 1, { kind: documentContract[0], name: "Too large", input: { markdown } });
+        await documentRefusal(workspace, i + 1, 1, { kind: documentContract[0], name: "Too large", input: { markdown } }, "tooLarge", markdown);
       }
       const { peer } = await makeDocument("Batch 7 bounded doc", "replace-me");
-      eq(await refusal(peer, 1, 3, { markdown: value + "界" }), "Could not write document");
-      eq(await refusal(peer, 2, 0, { edits: [{ old: "replace-me", new: value + "界" }] }),
-        "Invalid document operation or ambiguous edit");
+      const markdown = value + "界";
+      await documentRefusal(peer, 1, 3, { markdown }, "tooLarge", markdown);
+      await documentRefusal(peer, 2, 0, { edits: [{ old: "replace-me", new: markdown }] }, "tooLarge", markdown);
       eq(await callMethod(peer, 3, 1, {}), { markdown: "replace-me" });
     });
     await run("[case-3288] a document edit applies exact matches in order and rejects a batch atomically", async () => {
       const { peer } = await makeDocument("Batch 7 edit order", "alpha beta alpha");
       await editDocument(peer, 1, [{ old: "beta", new: "middle" }, { old: "alpha middle", new: "first" }]);
       eq(await callMethod(peer, 2, 1, {}), { markdown: "first alpha" });
-      await refusal(peer, 3, 0, { edits: [{ old: "first", new: "changed" }, { old: "absent", new: "never" }] });
+      await documentRefusal(peer, 3, 0, { edits: [{ old: "first", new: "changed" }, { old: "absent", new: "never" }] }, "textNotFound");
       eq(await callMethod(peer, 4, 1, {}), { markdown: "first alpha" });
     });
     await run("[#3308] a document made without Markdown opens with empty text", async () => {
@@ -6164,7 +6240,7 @@ async function main() {
     });
     await run("[#3311] an ambiguous document edit is refused and leaves the original text", async () => {
       const { peer } = await makeDocument("Batch 7 ambiguous edit", "same and same");
-      await refusal(peer, 1, 0, { edits: [{ old: "same", new: "different" }] });
+      await documentRefusal(peer, 1, 0, { edits: [{ old: "same", new: "different" }] }, "textNotUnique");
       eq(await callMethod(peer, 2, 1, {}), { markdown: "same and same" });
     });
     await run("[#11408] the first text open returns the document's make input", async () => {
@@ -7004,6 +7080,24 @@ async function main() {
     await run("[#17600] compressed arguments on unknown and released Holds do not reach the provider", async () => {
       const peer = await unixPlaces();
       const pending = { id: "b8-discarded-compressed", name: "Must never be created" };
+      // packages/chord/test/remote/provider.test.ts:1450-1461. WebSocket delivers
+      // opaque arguments to the provider even when their DEFLATE stream is corrupt.
+      const provider = await web();
+      const corrupt = (id: number) => wire(W.call, v(id), v(10), v(1), v(1), v(7), Buffer.of(255, 255, 255));
+      provider.send(corrupt(1));
+      await provider.ping();
+      provider.send(hold(10, [WORKSPACE[0], 1, PLACES[2]], { workspace: "home" }));
+      const failed = await provider.frame(W.failed);
+      eq([failed.uint(), failed.uint()], [10, 1]);
+      const refusal = JSON.parse(failed.text());
+      eq(refusal.code, "unsupported_contract");
+      eq(failed.uint(), 0);
+      failed.done();
+      provider.send(corrupt(2));
+      eq(await provider.error(2), refusal);
+      provider.send(wire(W.release, v(10)));
+      provider.send(corrupt(3));
+      await provider.ping();
       peer.send(call(1, 10, 1, pending, true));
       await peer.ping();
       peer.send(wire(W.release, v(1)));
@@ -7429,10 +7523,7 @@ async function main() {
       const c = await web();
       c.send(hold(1, WORKSPACE, { workspace: "home" }));
       await c.bound(1);
-      const response = await fetch(`http://127.0.0.1:${port}/_pi-roam/sign-out`, {
-        method: "POST", headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(4_000),
-      });
-      eq(response.status, 204);
+      eq(await authPost(port, "sign-out", `Authorization: Bearer ${token}`, "", 204), "");
       eq(await within(c.ended, "revoked link closing"), 4401);
       await rejects(websocket(port, token), /upgrade rejected/);
     });

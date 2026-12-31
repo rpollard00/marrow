@@ -2560,7 +2560,9 @@ async function main() {
       const { v, fp } = CONTRACTS[contract];
       const remote = await client!.holdRaw(contract, v, fp, project, undefined, "foreign-server");
       assert(remote.frame.kind === "failed" && remote.frame.error.includes("no_route"), JSON.stringify(remote.frame));
-      await client!.callExpectError(remote.holdId, 0, {});
+      // packages/chord/src/remote/hold.ts:263-272 preserves the refusal for crossing Calls.
+      deepEqual(JSON.parse(await client!.callExpectError(remote.holdId, 0, {})), JSON.parse(remote.frame.error));
+      client!.release(remote.holdId);
       const local = await client!.holdRaw(contract, v, fp, project, undefined, "server");
       assert(local.frame.kind === "bound", JSON.stringify(local.frame));
       client!.release(local.holdId);
@@ -2679,18 +2681,23 @@ async function main() {
       try {
         await peer.hello();
         const other = await peer.holdRaw("things", 1, "0000000000000000", {});
-        const { ticket } = await pluginCall("control.preview", { source });
-        const request = { method: "control.install_ticket", ticket };
+        // apps/roam/plugins/control/test/sources-object.test.ts:169-170,260-265
+        const fresh = join(fakeHome, "control-claim");
+        mkdirSync(fresh);
+        writeFileSync(join(fresh, "plugin.json"), JSON.stringify({
+          name: "test.claim", version: "1", title: "Ticket claim", description: "Concurrent install",
+        }));
+        const preview = await pluginCall("control.preview", { source: fresh });
+        assert(preview.kind === "ready" && preview.plugin === "test.claim" && preview.ticket, JSON.stringify(preview));
+        const request = { method: "control.install_ticket", ticket: preview.ticket };
         const results = await Promise.allSettled([
           client!.call(liveThings, 0, request),
           peer.call(other.holdId, 0, request),
         ]);
         assert(results.filter(r => r.status === "fulfilled" && JSON.parse(r.value!).kind === "installed").length === 1, JSON.stringify(results));
         assert(results.some(r => r.status === "rejected" && String(r.reason).includes("unknown ticket")), JSON.stringify(results));
-        const next = await pluginCall("control.preview", { source });
-        assert(next.ticket !== ticket, "preview revived spent ticket");
+        deepEqual(await pluginCall("control.preview", { source: fresh }), { kind: "listed", source: "dir:" + fresh });
         assert((await peer.callExpectError(other.holdId, 0, request)).includes("unknown ticket"), "old ticket replayed");
-        await pluginCall("control.install_ticket", { ticket: next.ticket });
       } finally {
         peer.close();
       }
