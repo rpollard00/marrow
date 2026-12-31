@@ -18,6 +18,7 @@
 
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { statSync } from "node:fs";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -6394,6 +6395,304 @@ async function main() {
           await pty.proc.exited;
         }
       }
+    });
+
+    await runScenario("[#13269] Pi Image calculates missing usage cost from configured model pricing", async (env) => {
+      const config = defaultModelsConfig(mock.origin);
+      writeFileSync(env.modelsJsonPath, JSON.stringify({ providers: {
+        ...config.providers,
+        studio: {
+          baseUrl: mock.origin + "/v1", apiKey: "studio-key",
+          models: [{ type: "image", id: "nano-banana", api: "pi-image",
+            cost: { input: 0.3, output: 2.5, cacheRead: 0.03, cacheWrite: 0.083333 } }],
+        },
+      } }));
+      mock.setTurns([
+        { toolCalls: [{ id: "image_call", name: "codemode", arguments: {
+          code: `
+            const model = await models.getModelOfType("image", "studio", "nano-banana");
+            const result = await models.generateImages(model, { input: [{ type: "text", text: "A red fox in the snow" }] });
+            for (const block of result.output) if (block.type === "image") image(block);
+            return result;
+          `,
+        } }] },
+        { httpStatus: 200, httpBody: JSON.stringify({
+          output: [{ type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" }],
+          usage: { input: 1000, output: 2000, cacheRead: 0, cacheWrite: 0, totalTokens: 3000 },
+        }) },
+        { text: "Image complete" },
+      ]);
+      const res = await runMito(bin, chatArgs("Generate a picture", ["--tools", "codemode"]), env);
+      const tool = toolExecutions(parseJsonLines(res.stdout)).ends.get("image_call");
+      assert(res.code === 0 && tool && !tool.isError, res.stderr || res.stdout);
+      const image = mock.requests.find((request) => request.path === "/v1/image");
+      assert(mock.requests.length === 3 && image && image.headers.authorization === "Bearer studio-key" &&
+        image.body.model === "nano-banana" && JSON.stringify(image.body.context) ===
+        JSON.stringify({ input: [{ type: "text", text: "A red fox in the snow" }] }), JSON.stringify(mock.requests));
+      const encodedResult = tool.text.split("\n").find((line) => line.startsWith("{"));
+      assert(encodedResult, tool.text);
+      const result = JSON.parse(encodedResult);
+      assert(result.stopReason === "stop" && result.output[0]?.mimeType === "image/png" &&
+        result.output[0]?.data === TINY_PNG_BASE64, tool.text);
+      const usage = result.usage;
+      assert(Math.abs(usage?.cost.input - 0.0003) < 1e-10 && Math.abs(usage?.cost.output - 0.005) < 1e-10 &&
+        Math.abs(usage?.cost.total - 0.0053) < 1e-10 && usage.reasoning === undefined && usage.imageOutput === undefined,
+        tool.text);
+      return "the image result reported a calculated cost of 0.0053";
+    });
+
+    const authCheckCases = [
+      ["[#19156] Auth check reports a stored API key as ready", { type: "api_key", key: "stored-key" },
+        0, { status: "ready", provider: "openai", authType: "api_key" }],
+      ["[#19161] Auth check reports an unresolved stored environment reference as not ready",
+        { type: "api_key", key: "$MISSING_AUTH_CHECK_KEY" },
+        1, { status: "not_ready", provider: "openai", reason: "credentials_not_configured" }],
+      ["[#19162] Auth check reports malformed auth state as invalid", null,
+        2, { status: "invalid", provider: "openai", reason: "invalid_state" }],
+    ] as const;
+    for (const [title, credential, code, expected] of authCheckCases) {
+      await runScenario(title, async (env) => {
+        writeFileSync(join(env.agentDir, "auth.json"), credential === null
+          ? "{invalid-json"
+          : JSON.stringify({ openai: credential }));
+        const res = await runMito(bin, ["auth", "check", "--provider", "openai", "--no-refresh", "--json"], env);
+        const output = JSON.parse(res.stdout);
+        assert(res.code === code && Object.keys(output).length === Object.keys(expected).length &&
+          Object.entries(expected).every(([key, value]) => output[key] === value), res.stderr || res.stdout);
+        assert(mock.requests.length === 0, "auth check made a network request");
+        return JSON.stringify(output);
+      }, { modelsRaw: JSON.stringify({ providers: {} }) });
+    }
+
+    const logoutNotice = "Environment variables and models.json config are unchanged.";
+    await runScenario("[#19190] Auth logout removes the API key by provider name and preserves the OAuth credential", async (env) => {
+      const path = join(env.agentDir, "auth.json");
+      const radius = { type: "oauth", access: "radius-access", refresh: "radius-refresh", expires: 4_102_444_800_000 };
+      writeFileSync(path, JSON.stringify({ openai: { type: "api_key", key: "stored-key" }, radius }));
+      const res = await runMito(bin, ["auth", "logout", "OpenAI"], env);
+      assert(res.code === 0 && res.stdout.trim() === `Removed stored API key for OpenAI. ${logoutNotice}`,
+        res.stderr || res.stdout);
+      const remaining = JSON.parse(readFileSync(path, "utf8"));
+      assert(Object.keys(remaining).length === 1 &&
+        Object.entries(radius).every(([key, value]) => remaining.radius?.[key] === value), JSON.stringify(remaining));
+      return "only the Radius OAuth credential remained";
+    });
+
+    await runScenario("[#19191] Auth logout is repeatable with no stored credential", async (env) => {
+      const path = join(env.agentDir, "auth.json");
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const res = await runMito(bin, ["auth", "logout", "radius"], env);
+        assert(res.code === 0 && res.stdout.trim() === `No stored credentials for Radius. ${logoutNotice}`,
+          res.stderr || res.stdout);
+        assert(!existsSync(path), "logout created an auth file");
+      }
+      return "both logout attempts reported success";
+    });
+
+    const printStoredKey = (env: IsolatedEnv) =>
+      runMito(bin, ["auth", "print-api-key", "--provider", "openai"], env);
+    await runScenario("[#19197] A persisted command-backed credential resolves to its output", async (env) => {
+      const path = join(env.agentDir, "auth.json");
+      const stored = JSON.stringify({ openai: { type: "api_key", key: "!printf command-key" } });
+      writeFileSync(path, stored);
+      const res = await printStoredKey(env);
+      assert(res.code === 0 && res.stdout.trimEnd() === "command-key", res.stderr || res.stdout);
+      assert(readFileSync(path, "utf8") === stored, "resolution rewrote the stored command");
+      return "the CLI returned command-key and kept the credential expression";
+    }, routed("openai"));
+
+    await runScenario("[#19203] API-key login creates an owner-only auth file", async (env) => {
+      const path = join(env.agentDir, "auth.json");
+      assert(!existsSync(path), "auth file already exists");
+      const pty = startPty([
+        "sh", "-c", 'umask 022; exec "$@"', "auth-login", bin, "auth", "login", "openai", "--api-key",
+      ], env.env, env.cwd);
+      try {
+        await waitPtyText(pty, "API key");
+        pty.terminal.write("test-key\r");
+        const code = await waitPtyExit(pty);
+        assert(code === 0, pty.raw());
+        const { openai } = JSON.parse(readFileSync(path, "utf8"));
+        assert(openai?.type === "api_key" && openai?.key === "test-key", "the new file is missing the credential");
+        const mode = statSync(path).mode & 0o777;
+        assert(mode === 0o600, `auth.json mode is ${mode.toString(8)}`);
+        return "the newly written auth.json has mode 0600";
+      } finally {
+        if (pty.proc.exitCode === null) pty.kill();
+        pty.close();
+        await pty.proc.exited;
+      }
+    }, routed("openai"));
+
+    const compositionCases = [
+      ["[#20094] Model composition reports my-custom-provider", { "my-custom-provider": {
+        apiKey: "test-key",
+        models: [{ id: "my-model", api: "openai-completions", reasoning: false, input: ["text"] }],
+      } }, ['Provider "my-custom-provider"', "baseUrl"]],
+      ["[#20095] Model composition reports broken-one and broken-two", {
+        "broken-one": { api: "openai-completions", models: [{ id: "one" }] },
+        "broken-two": { api: "openai-completions", models: [{ id: "two" }] },
+      }, ['Provider "broken-one"', 'Provider "broken-two"']],
+    ] as const;
+    for (const [title, providers, diagnostics] of compositionCases) {
+      await runScenario(title, async (env) => {
+        const res = await runMito(bin, [...BASE_FLAGS, "--list-models"], env);
+        assert(res.code === 0 && diagnostics.every((diagnostic) => res.stderr.includes(diagnostic)), res.stderr);
+        assert(res.stdout.includes("valid-provider\tvalid-model\t"), res.stdout);
+        assert(!res.stdout.split("\n").some((row) => Object.keys(providers).includes(row.split(/\s+/)[0])),
+          "a rejected provider appeared in the model list");
+        return "reported each expected composition error";
+      }, { modelsRaw: JSON.stringify({ providers: {
+        ...providers,
+        "valid-provider": { baseUrl: mock.origin + "/v1", api: "openai-completions", apiKey: "test-key",
+          models: [{ id: "valid-model" }] },
+      } }) });
+    }
+
+    await runScenario("[#20099] The same configured provider URL applies to built-in and custom models", async (env) => {
+      const models = ["gpt-5.5", "custom-completions"];
+      mock.setTurns(models.map((id) => ({ text: `Response for ${id}` })));
+      for (const id of models) {
+        const res = await runMito(bin, modelArgs("openai", id, ["--print", "Ping"]), env);
+        assert(res.code === 0 && res.stdout.trim() === `Response for ${id}`, res.stderr || res.stdout);
+      }
+      assert(mock.requests.length === 2 && mock.requests[0].path === "/override/responses" &&
+        mock.requests[1].path === "/override/chat/completions" &&
+        models.every((id, index) => mock.requests[index].body.model === id), JSON.stringify(mock.requests));
+      return "both APIs used the configured /override endpoint";
+    }, { modelsRaw: JSON.stringify({ providers: { openai: {
+      baseUrl: mock.origin + "/override", apiKey: "test-key",
+      models: [{ id: "custom-completions", api: "openai-completions" }],
+    } } }) });
+
+    await runScenario("[#20118] Model override forwards OpenRouter provider routing preferences", async (env) => {
+      const models = ["moonshotai/kimi-k2.6", "openai/gpt-4o"];
+      mock.setTurns(models.map((id) => ({ text: `Response for ${id}` })));
+      for (const id of models) {
+        const res = await runMito(bin, modelArgs("openrouter", id, ["--print", "Ping"]), env);
+        assert(res.code === 0 && res.stdout.trim() === `Response for ${id}`, res.stderr || res.stdout);
+      }
+      assert(mock.requests.length === 2, `expected two chat requests, got ${mock.requests.length}`);
+      const [overridden, sibling] = mock.requests;
+      assert(overridden.body.model === models[0] &&
+        JSON.stringify(overridden.body.provider) === JSON.stringify({ only: ["amazon-bedrock"] }),
+        JSON.stringify({ model: overridden.body.model, provider: overridden.body.provider }));
+      assert(sibling.body.model === models[1] && !("provider" in sibling.body),
+        JSON.stringify({ model: sibling.body.model, provider: sibling.body.provider }));
+      return "only the overridden model sent provider.only";
+    }, { modelsRaw: JSON.stringify({ providers: { openrouter: {
+      baseUrl: mock.origin + "/v1", apiKey: "test-key",
+      modelOverrides: { "moonshotai/kimi-k2.6": { compat: { openRouterRouting: { only: ["amazon-bedrock"] } } } },
+    } } }) });
+
+    await runScenario("[#20168] Copilot OAuth account allowlist filters the available model list", async (env) => {
+      const path = join(env.agentDir, "auth.json");
+      const credential = {
+        type: "oauth", access: "tid=test;exp=9999999999;proxy-ep=proxy.individual.githubcopilot.com;",
+        refresh: "github-token", expires: 4_102_444_800_000,
+      };
+      const listCopilot = async () => {
+        const res = await runMito(bin, [...BASE_FLAGS, "--list-models", "github-copilot"], env);
+        assert(res.code === 0, res.stderr);
+        return res.stdout.split("\n").filter((row) => row.startsWith("github-copilot\t")).map((row) => row.split("\t")[1]);
+      };
+      writeFileSync(path, JSON.stringify({ "github-copilot": credential }));
+      const all = await listCopilot();
+      assert(all.length > 1, "expected several Copilot models without the account allowlist");
+      const allowed = all[0];
+      writeFileSync(path, JSON.stringify({ "github-copilot": { ...credential, availableModelIds: [allowed] } }));
+      const filtered = await listCopilot();
+      assert(filtered.length === 1 && filtered[0] === allowed, JSON.stringify(filtered));
+      assert(mock.requests.length === 0, "model listing made a provider request");
+      return `only the account's ${allowed} model was available`;
+    }, routed("github-copilot"));
+
+    await runScenario("[#20806] Stored credentials resolve literals, environment templates, and escapes", async (env) => {
+      const path = join(env.agentDir, "auth.json");
+      env.env.TEST_CONFIG_LEFT = "left";
+      env.env.TEST_CONFIG_RIGHT = "right";
+      for (const [key, expected] of [
+        ["literal-key", "literal-key"],
+        ["$TEST_CONFIG_LEFT", "left"],
+        ["${TEST_CONFIG_LEFT}_$TEST_CONFIG_RIGHT", "left_right"],
+        ["$$TEST_CONFIG_LEFT", "$TEST_CONFIG_LEFT"],
+        ["$!literal-$TEST_CONFIG_RIGHT", "!literal-right"],
+      ]) {
+        writeFileSync(path, JSON.stringify({ openai: { type: "api_key", key } }));
+        const res = await printStoredKey(env);
+        assert(res.code === 0 && res.stdout === `${expected}\n`, `${key}: ${res.stderr || JSON.stringify(res.stdout)}`);
+      }
+      return "all five credential expressions returned the upstream values";
+    }, routed("openai"));
+
+    await runScenario("[#20807] Credential-scoped environment takes precedence over process environment", async (env) => {
+      env.env.TEST_CONFIG_SCOPED = "process";
+      writeFileSync(join(env.agentDir, "auth.json"), JSON.stringify({
+        openai: { type: "api_key", key: "$TEST_CONFIG_SCOPED", env: { TEST_CONFIG_SCOPED: "credential" } },
+      }));
+      const res = await printStoredKey(env);
+      assert(res.code === 0 && res.stdout === "credential\n", res.stderr || res.stdout);
+      return "the stored credential used its own variable value";
+    }, routed("openai"));
+
+    await runScenario("[#20808] Command-backed credential values support shell pipelines and trim output", async (env) => {
+      const path = join(env.agentDir, "auth.json");
+      for (const [key, expected] of [
+        ["!echo '  spaced-key  '", "spaced-key"],
+        ["!printf 'line1\\nline2'", "line1\nline2"],
+        ["!echo 'hello world' | tr ' ' '-'", "hello-world"],
+      ]) {
+        writeFileSync(path, JSON.stringify({ openai: { type: "api_key", key } }));
+        const res = await printStoredKey(env);
+        assert(res.code === 0 && res.stdout === `${expected}\n`, `${key}: ${res.stderr || JSON.stringify(res.stdout)}`);
+      }
+      return "trimmed surrounding whitespace and preserved interior newlines";
+    }, routed("openai"));
+
+    await runScenario("[#20954] Provider retries honor the configured retry count and delay cap", async (env) => {
+      const expectRetries = async (retryAfterMs: string, expectedRequests: number) => {
+        mock.reset();
+        mock.setTurns(Array.from({ length: 3 }, () => ({
+          httpStatus: 429, httpBody: '{"error":{"message":"Too many requests"}}', retryAfterMs,
+        })));
+        const res = await runMito(bin, chatArgs("Retry probe"), env);
+        const message = lastAssistant(parseJsonLines(res.stdout));
+        assert(res.code !== 0 && messageStopReason(message) === "error" && mock.requests.length === expectedRequests,
+          `retry-after-ms=${retryAfterMs}: ${mock.requests.length} requests, ${JSON.stringify(message)}`);
+      };
+      await expectRetries("1", 3);
+      await expectRetries("3001", 1);
+      return "two retries below the configured cap and no retry above it";
+    }, { settingsRaw: retrySettings(2, 3000) });
+
+    await runScenario("[#21181] The global project trust default takes precedence over the project setting", async (env) => {
+      const projectDir = join(env.cwd, ".pi");
+      mkdirSync(projectDir);
+      writeFileSync(join(projectDir, "settings.json"), JSON.stringify({
+        defaultProjectTrust: "never", defaultProvider: "s5-oai", defaultModel: "reasoning-model",
+      }));
+      for (const [policy, expectedModel] of [["always", "reasoning-model"], ["never", "mock-model"]]) {
+        writeFileSync(env.settingsJsonPath, JSON.stringify({
+          defaultProjectTrust: policy, defaultProvider: "s5-oai", defaultModel: "mock-model", cacheWarming: "off",
+        }));
+        mock.setTurns([{ text: expectedModel }]);
+        const res = await runMito(bin, [...BASE_FLAGS, "--print", "Ping"], env);
+        assert(res.code === 0 && res.stdout.trim() === expectedModel &&
+          mock.requests.at(-1)?.body.model === expectedModel, res.stderr || res.stdout);
+      }
+      assert(mock.requests.length === 2, `expected one request per trust policy, got ${mock.requests.length}`);
+      return "the project model loaded only when global settings granted trust";
+    });
+
+    await runScenario("[#21183] Reading project settings leaves an absent .pi directory absent", async (env) => {
+      const projectDir = join(env.cwd, ".pi");
+      assert(!existsSync(projectDir), "project configuration directory already exists");
+      mock.setTurns([{ text: "Configuration loaded" }]);
+      const res = await runMito(bin, chatArgs("Ping"), env);
+      assert(res.code === 0 && messageText(lastAssistant(parseJsonLines(res.stdout))) === "Configuration loaded",
+        res.stderr || res.stdout);
+      assert(!existsSync(projectDir), "startup created a project configuration directory");
+      return "the prompt completed without creating .pi in the workspace";
     });
 
   } finally {
