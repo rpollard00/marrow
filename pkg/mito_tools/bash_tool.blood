@@ -8,6 +8,7 @@ namespace marrow.mito_tools
 
 priv const TAIL_RING_KEEP_BYTES: u64 = 65_536u64
 priv const TAIL_RING_TRIM_AT: u64 = 81_920u64
+priv const STRUCTURED_OUTPUT_MAX_BYTES: u64 = 1_048_576u64
 pub const DEFAULT_EXIT_STDIO_GRACE_NS: u64 = 100_000_000u64
 
 @derive(Copy)
@@ -272,7 +273,7 @@ priv fn try_open_bash_spill() -> Result<(str, std.os.Fd), str>
             .Err(_) => "fallback"
         }
         let path = "/tmp/pi-bash-${suffix}.log"
-        match try std.sys.Fs.open(path, std.sys.OpenHow.CreateNew) {
+        match try std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNew) {
             .Ok(fd) => return .Ok((path, move fd))
             .Err(err) => {
                 if err.kind != .Exists || attempt == 7u64 {
@@ -465,6 +466,55 @@ priv fn ingest_bash_chunk(mut cap: BashCaptureState, view_chunk: [u8]) -> ()
     }
 }
 
+priv fn decode_structured_output(raw: [u8], trimmed_front: bool) -> str {
+    let text = decode_utf8_lossy_bytes(raw, trimmed_front)
+    // Pi uses TextDecoder for structured output, which strips an initial UTF-8 BOM.
+    if text.starts_with("\u{FEFF}") {
+        return text[3u64..text.len()].clone()
+    }
+    text
+}
+
+priv fn read_structured_spill(fd: std.os.Fd, size: u64) -> (str, bool)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    if size <= STRUCTURED_OUTPUT_MAX_BYTES {
+        let raw = std.sys.Fs.read_exact_at(fd, 0u64, size)?
+        return (decode_structured_output(raw.view_of(), false), false)
+    }
+    let half = STRUCTURED_OUTPUT_MAX_BYTES / 2u64
+    let head = std.sys.Fs.read_exact_at(fd, 0u64, half)?
+    let tail = std.sys.Fs.read_exact_at(fd, size - half, half)?
+    let head_view = head.view_of()
+    let end = std.bytes.utf8_safe_prefix_len(head_view, half)
+    let head_text = decode_structured_output(head_view[0u64..end], false)
+    let tail_text = decode_structured_output(tail.view_of(), true)
+    let omitted = size - STRUCTURED_OUTPUT_MAX_BYTES
+    ("${head_text}\n\n[... ${omitted} bytes omitted ...]\n\n${tail_text}", true)
+}
+
+priv fn format_bash_structured_json(
+    output: str, truncated: bool, exit_code: i64, elapsed_ns: u64,
+    full_output_path: Option<str>, spill_error: Option<str>,
+) -> str {
+    let tenths = (elapsed_ns + 50_000_000u64) / 100_000_000u64
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("output", output)
+        w.field_bool("truncated", truncated)
+        if truncated && full_output_path is .Some(path) {
+            w.field_str("full_output_path", path)
+        }
+        if truncated && spill_error is .Some(reason) {
+            w.field_str("full_output_error", reason)
+        }
+        w.field_i64("exit_code", exit_code)
+        w.field_f64("wall_time_seconds", tenths.to_f64() / 10.0)
+    }
+    w.finish()
+}
+
 pub fn exec_bash_abortable(args_json: str, cwd: str, timeout_ms: u64) -> ToolOutcome
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, marrow.sys.PiSysFfi, marrow.mito_ai.AbortSignal }
 {
@@ -557,7 +607,13 @@ priv fn exec_bash_local_live(
 
     let cmd = std.sys.command(shell_bin)
     std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, command_str)
+    // The executor receives a cwd without the session's project trust decision.
+    let prefix = match read_global_tool_settings() {
+        .Some(settings) => settings.shell_command_prefix ?? ""
+        .None => ""
+    }
+    let shell_command = if prefix.is_empty() { command_str.clone() } else { "${prefix}\n${command_str}" }
+    std.sys.arg(mut cmd, shell_command)
     cmd.cwd = cwd.clone()
 
     let opts = std.sys.SpawnOptions.piped()
@@ -566,6 +622,7 @@ priv fn exec_bash_local_live(
     opts.stderr = std.sys.Stream.MergeStdout
     opts.own_group = true
 
+    let started_ns = std.sys.Clock.now()
     let spawn_res = try std.sys.spawn_io(cmd, opts)
     let .Ok(child) = spawn_res else {
         return ToolOutcome.err_text("Failed to spawn shell command")
@@ -653,7 +710,7 @@ priv fn exec_bash_local_live(
                     ingest_bash_chunk(mut cap, chunk.view_of()[0..n])
                 }
 
-                // Re-arm the post-exit idle grace on every received chunk (#5303).
+                // Re-arm the post-exit idle grace on every received chunk for #5303.
                 if shell_exit_opt.is_some() {
                     post_exit_deadline_ns = std.sys.Clock.now() + grace_ns
                 }
@@ -759,7 +816,16 @@ priv fn exec_bash_local_live(
 
     let spill_path_opt = cap.spill_path_opt
     let spill_error = cap.spill_error
+    let structured_spill: Option<(str, bool)> = .None
+    let finished_ns = std.sys.Clock.now()
     if move cap.spill_fd_opt is .Some(fd) {
+        // Read from the file we opened, even if the pathname has since been replaced.
+        if !timed_out && !aborted {
+            match try read_structured_spill(fd, cap.total_bytes) {
+                .Ok(output) => structured_spill = .Some(move output)
+                .Err(err) => spill_error = .Some("reading the log failed (${format_io_error_code(err)})")
+            }
+        }
         // Save the descriptor's identity before close consumes it.
         let opened_opt = (try std.sys.Fs.stat_fd(fd)).ok()
         if (try std.sys.Fs.close(move fd)) is .Err(err) {
@@ -867,22 +933,31 @@ priv fn exec_bash_local_live(
         out_text = "(no output)"
     }
 
+    let (structured_output, structured_truncated) = match structured_spill {
+        .Some(output) => output
+        .None => {
+            if cap.trimmed_front {
+                let omitted = total_bytes - raw_tail_text.len()
+                ("[... ${omitted} bytes omitted ...]\n\n${raw_tail_text}", true)
+            } else {
+                (decode_structured_output(cap.tail_ring.view_of(), false), false)
+            }
+        }
+    }
+    let elapsed_ns = if finished_ns >= started_ns { finished_ns - started_ns } else { 0u64 }
+    let structured_json = format_bash_structured_json(
+        structured_output, structured_truncated, exit_code, elapsed_ns, spill_path_opt, spill_error,
+    )
     if exit_code != 0 {
         out_text.push("\n\nCommand exited with code ${exit_code}")
-        return ToolOutcome {
-            content: [marrow.mito_ai.ContentBlock.Text { text: out_text }],
-            is_error: true,
-            truncated: was_truncated,
-            spill_path: spill_path_opt,
-            details_json: details_opt,
-        }
     }
 
     ToolOutcome {
         content: [marrow.mito_ai.ContentBlock.Text { text: out_text }],
-        is_error: false,
+        is_error: exit_code != 0,
         truncated: was_truncated,
         spill_path: spill_path_opt,
         details_json: details_opt,
+        structured_content_json: .Some(structured_json),
     }
 }
