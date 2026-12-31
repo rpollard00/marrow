@@ -18,6 +18,7 @@ import { once } from "node:events";
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 interface ToolCallSpec {
   id: string;
@@ -784,6 +785,19 @@ rl.on("line", (line) => {
   }
   if (!("id" in msg)) return;
   if (process.env.E2E_MCP_TRACE === "1") logEntry({ kind: "request", pid: process.pid, method: msg.method, params: msg.params });
+  if (stdioCase === "stateless-batch4") {
+    if (msg.method === "tools/list") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { resultType: "complete", tools: [
+        { name: "broken", inputSchema: { type: "object", properties: { data: { type: "object", "x-mcp-header": "Data" } } } }
+      ] } });
+      return;
+    }
+    if (msg.method === "tools/call") {
+      logEntry({ kind: "headerless-call", wire: msg });
+      send({ jsonrpc: "2.0", id: msg.id, result: { resultType: "complete", content: [] } });
+      return;
+    }
+  }
   if (stateless) {
     if (msg.method === "initialize") {
       rejectedInitialize = true;
@@ -1158,6 +1172,16 @@ function modelFlags(baseUrl: string, extra: string[] = []): string[] {
   ];
 }
 
+async function stopFixtureProcess(proc: Pick<ReturnType<typeof Bun.spawn>, "exitCode" | "signalCode" | "kill" | "exited">) {
+  const alive = () => proc.exitCode === null && proc.signalCode === null;
+  if (alive()) {
+    proc.kill("SIGTERM");
+    await Promise.race([proc.exited, Bun.sleep(1000)]);
+    if (alive()) proc.kill("SIGKILL");
+  }
+  await proc.exited;
+}
+
 async function runMito(
   bin: string,
   args: string[],
@@ -1183,9 +1207,14 @@ async function runMito(
   } finally {
     clearTimeout(timer);
     if (proc.exitCode === null && proc.signalCode === null) {
+      proc.kill("SIGTERM");
+      await Promise.race([proc.exited, Bun.sleep(1000)]);
+    }
+    if (proc.exitCode === null && proc.signalCode === null) {
       try { proc.kill("SIGKILL"); } catch {}
       await Promise.race([proc.exited.catch(() => {}), Bun.sleep(2000)]);
     }
+    await proc.exited;
   }
 }
 
@@ -1281,6 +1310,25 @@ function waitDead(pid: number, timeoutMs = 1500, allowZombie = false): boolean {
     Bun.sleepSync(25);
   }
   return false;
+}
+
+// Stdio fixtures are children of mito, which normally reaps them on shutdown.
+async function reapFixturePid(pid: number) {
+  assert(Number.isSafeInteger(pid) && pid > 1, `invalid stdio fixture PID ${pid}`);
+  const signal = (sig: NodeJS.Signals | 0) => {
+    try {
+      process.kill(pid, sig);
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+      return false;
+    }
+  };
+  if (!signal("SIGTERM")) return;
+  for (let attempt = 0; attempt < 40 && signal(0); attempt++) await Bun.sleep(25);
+  if (!signal("SIGKILL")) return;
+  for (let attempt = 0; attempt < 80 && signal(0); attempt++) await Bun.sleep(25);
+  assert(!signal(0), `stdio fixture process ${pid} was not reaped`);
 }
 
 async function main() {
@@ -4920,6 +4968,367 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
         server.stop(true);
       }
     });
+
+    const wireInitialize = (protocolVersion: string) => ({
+      protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "wire", version: "1" },
+    });
+    const withWireTools = async (
+      env: IsolatedEnv,
+      tools: { name: string; inputSchema: Record<string, unknown> }[],
+      run: () => Promise<string>,
+      call: (name: string, args: Record<string, unknown>) => unknown = () => ({ content: [] }),
+      exposure = "direct",
+    ) => {
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+        const msg = await req.json();
+        if (!("id" in msg)) return new Response(null, { status: 202 });
+        const reply = (result: unknown) => Response.json({ jsonrpc: "2.0", id: msg.id, result });
+        switch (msg.method) {
+          case "initialize": return reply(wireInitialize("2025-06-18"));
+          case "tools/list": return reply({ tools });
+          case "tools/call": return reply(call(msg.params.name, msg.params.arguments ?? {}));
+          default: return new Response(null, { status: 405 });
+        }
+      } });
+      try {
+        writeMcpConfig(env, { mcpServers: { wire: { url: server.url.href, exposure } } });
+        return await run();
+      } finally {
+        await server.stop(true);
+      }
+    };
+
+    const objectSchema = { type: "object", properties: {} };
+    const ownKeywords = {
+      type: "object", properties: { query: { type: "string" } }, required: ["query"], additionalProperties: false,
+    };
+    const definitionNamedProperties = { definitions: {
+      properties: { type: "object", properties: { ok: { type: "string" } } },
+    } };
+    for (const fixture of [
+      {
+        name: "[#24256] MCP declarations default a missing type and properties",
+        inputs: [{}, { type: "object" }, { type: null, "": 42, properties: {} }, { properties: null }],
+        expected: [objectSchema, objectSchema, { ...objectSchema, "": 42 }, { type: "object", properties: null }],
+      },
+      {
+        name: "[#24257] MCP declarations keep the schema's existing keywords",
+        inputs: [ownKeywords, { properties: { a: {} }, $defs: { x: {} } }],
+        expected: [ownKeywords, { type: "object", properties: { a: {} }, $defs: { x: {} } }],
+      },
+      {
+        name: "[#24258] MCP declarations accept safe keys and allow arbitrary enum and default data",
+        inputs: [
+          { type: "object", properties: { "a.b-c_1": { type: "string" } } },
+          { properties: { op: { enum: ["$gt"], default: { $gt: 1 } } } },
+        ],
+        expected: [
+          { type: "object", properties: { "a.b-c_1": { type: "string" } } },
+          { type: "object", properties: { op: { enum: ["$gt"], default: { $gt: 1 } } } },
+        ],
+      },
+      {
+        name: "[#24259] MCP declarations exclude forbidden names in nested properties and definitions",
+        inputs: [
+          { properties: { $vectorSearch: {} } },
+          { properties: { filter: { properties: { "StartTime<": {} } } } },
+          { properties: {}, $defs: { x: { properties: { "a b": {} } } } },
+          { properties: { ["x".repeat(65)]: {} } },
+          { definitions: { enum: { properties: { "a b": {} } } } },
+          Array.from({ length: 40 }).reduce<Record<string, unknown>>(inner => ({ items: inner }), { properties: { "a b": {} } }),
+          definitionNamedProperties,
+          objectSchema,
+        ],
+        expected: [
+          undefined, undefined, undefined, undefined, undefined, undefined,
+          { ...objectSchema, ...definitionNamedProperties }, objectSchema,
+        ],
+      },
+    ]) {
+      await runScenario(fixture.name, env => withWireTools(env,
+        fixture.inputs.map((inputSchema, i) => ({ name: `schema_${i}`, inputSchema })),
+        async () => {
+          const result = await runJson(env, []);
+          assert(result.code === 0 && result.reqs.length === 1, result.stdout + result.stderr);
+          const defs = toolDefMap(result.reqs[0]);
+          const actual = fixture.inputs.map((_, i) => defs.get(`mcp__wire__schema_${i}`)?.parameters);
+          assert(isDeepStrictEqual(actual, fixture.expected), JSON.stringify(actual));
+          return "the model received exactly the expected MCP declarations";
+        }));
+    }
+
+    await runScenario("[#24211] HTTP MCP uses the negotiated old revision and closes unsupported connections", async env => {
+      const requests: Record<string, { method: string; revision: string | null }[]> = { old: [], unsupported: [] };
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+        const name = new URL(req.url).pathname.slice(1);
+        const msg = await req.json();
+        requests[name].push({ method: msg.method, revision: req.headers.get("mcp-protocol-version") });
+        if (!("id" in msg)) return new Response(null, { status: 202 });
+        return Response.json({ jsonrpc: "2.0", id: msg.id, result: msg.method === "initialize"
+          ? wireInitialize(name === "old" ? "2024-11-05" : "1999-01-01")
+          : { tools: [{ name: "echo", inputSchema: objectSchema }] } });
+      } });
+      try {
+        writeMcpConfig(env, { mcpServers: {
+          old: { url: new URL("/old", server.url).href },
+          unsupported: { url: new URL("/unsupported", server.url).href },
+        } });
+        const result = await runMito(bin, ["mcp", "list"], env);
+        assert(result.code === 1 && result.stdout.includes("old: connected, 1 tool")
+          && result.stdout.includes("unsupported: failed")
+          && result.stdout.includes("unsupported protocol version"), result.stdout + result.stderr);
+        assert(requests.old.map(request => request.method).join(",") === "initialize,notifications/initialized,tools/list"
+          && requests.old.at(-1)?.revision === "2024-11-05", JSON.stringify(requests));
+        assert(requests.unsupported.map(request => request.method).join(",") === "initialize", JSON.stringify(requests));
+        return "only the compatible connection reached tools/list, with its selected revision";
+      } finally {
+        await server.stop(true);
+      }
+    });
+
+    const codemodeResultObject = (output: ToolEnd) => {
+      const start = output.text.indexOf("{");
+      assert(start >= 0, output.text);
+      return JSON.parse(output.text.slice(start));
+    };
+
+    await runScenario("[#24232] stateless stdio keeps header-annotated tools without sending headers", async env => {
+      const pidFile = join(env.root, "stdio-child.pid");
+      const trace = join(env.root, "stdio-wire.jsonl");
+      const script = createStdioMcpServerScript(env.root);
+      try {
+        writeMcpConfig(env, { mcpServers: { wire: {
+          command: process.execPath, args: [script, pidFile, trace], exposure: "codemode",
+          env: { E2E_MCP_CASE: "stateless-batch4", E2E_MCP_TRACE: "1" },
+        } } });
+        mock.setTurns([{ toolCalls: [{ id: "headerless", name: "codemode", args: { code: `
+          const listed = await describeNamespace("mcp__wire");
+          return { listed: listed.tools, result: await tools.mcp__wire__broken({ data: {} }) };
+        ` } }] }, { text: "done" }]);
+        const turn = await runJson(env, []);
+        const output = turn.ends.get("headerless");
+        assert(turn.code === 0 && output && !output.isError, JSON.stringify(output) + turn.stderr);
+        assert(isDeepStrictEqual(codemodeResultObject(output), { listed: ["mcp__wire__broken"], result: { content: [] } }), output.text);
+        const requests = readFileSync(trace, "utf8").trim().split("\n").map(line => JSON.parse(line));
+        assert(requests.filter(entry => entry.kind === "request").map(entry => entry.method).join(",")
+          === "initialize,server/discover,tools/list,tools/call", JSON.stringify(requests));
+        const call = requests.at(-1).wire;
+        assert(isDeepStrictEqual(Object.keys(call).sort(), ["id", "jsonrpc", "method", "params"])
+          && call.params.name === "broken" && isDeepStrictEqual(call.params.arguments, { data: {} })
+          && !("headers" in call.params) && !("headers" in call.params._meta), JSON.stringify(call));
+        return "the listed tool was invoked over newline-delimited JSON-RPC with no headers";
+      } finally {
+        if (existsSync(pidFile)) {
+          const pid = Number(readFileSync(pidFile, "utf8"));
+          await reapFixturePid(pid);
+        }
+      }
+    });
+
+    const runRawWireCall = async (env: IsolatedEnv, code: string) => {
+      mock.setTurns([{ toolCalls: [{ id: "wire-result", name: "codemode", args: { code } }] }, { text: "done" }]);
+      const turn = await runJson(env, []);
+      const output = turn.ends.get("wire-result");
+      assert(turn.code === 0 && output && !output.isError, JSON.stringify(output) + turn.stderr);
+      return codemodeResultObject(output);
+    };
+
+    await runScenario("[#24212] raw MCP results default omitted content and reject non-array content", env =>
+      withWireTools(env, ["structured", "broken", "null_content"].map(name => ({ name, inputSchema: objectSchema })),
+        async () => {
+          const result = await runRawWireCall(env, `
+            const valid = await tools.mcp__wire__structured({});
+            const errors = [];
+            for (const name of ["mcp__wire__broken", "mcp__wire__null_content"]) {
+              try { await tools[name]({}); errors.push(null); }
+              catch (error) { errors.push(String(error)); }
+            }
+            return { valid, errors };
+          `);
+          assert(isDeepStrictEqual(result.valid, { content: [], structuredContent: { ok: true } }), JSON.stringify(result));
+          assert(result.errors.length === 2
+            && result.errors.every((error: string | null) => error?.includes("Invalid MCP tools/call result")), JSON.stringify(result));
+          return "raw content defaults to an empty array only when omitted";
+        }, name => name === "structured" ? { structuredContent: { ok: true } }
+          : { content: name === "broken" ? "not a list" : null }, "codemode"));
+
+    await runScenario("[#24213] raw MCP structuredContent supports arrays, null and primitives", env =>
+      withWireTools(env, [{ name: "structured", inputSchema: objectSchema }], async () => {
+        const values = [[{ id: 1 }, { id: 2 }], null, "text", 3, false];
+        const result = await runRawWireCall(env, `
+          const results = [];
+          for (const value of ${JSON.stringify(values)}) {
+            results.push(await tools.mcp__wire__structured({ value }));
+          }
+          return { results };
+        `);
+        assert(isDeepStrictEqual(result.results, values.map(structuredContent => ({ content: [], structuredContent }))), JSON.stringify(result));
+        return "all five wire values survived in their raw CallToolResult";
+      }, (_name, { value }) => ({ content: [], structuredContent: value }), "codemode"));
+
+    await runScenario("[#24273] empty MCP content renders structured data as exact JSON text for the model", env =>
+      withWireTools(env, [{ name: "structured", inputSchema: objectSchema }], async () => {
+        mock.setTurns([{ toolCalls: [{ id: "structured", name: "mcp__wire__structured", args: {} }] }, { text: "done" }]);
+        const turn = await runJson(env, []);
+        const end = turn.ends.get("structured");
+        const text = JSON.stringify([{ id: 1 }], null, 2);
+        assert(turn.code === 0 && turn.reqs.length === 2 && end && !end.isError
+          && isDeepStrictEqual(end.content, [{ type: "text", text }]), JSON.stringify(end) + turn.stderr);
+        const message = findToolResultMessage(turn.reqs[1].messages, "structured");
+        assert(toolResultText(message) === text, JSON.stringify(message));
+        return "one text block carried the JSON through to the next model request";
+      }, () => ({ content: [], structuredContent: [{ id: 1 }] })));
+
+    for (const fixture of [
+      { name: "[#24320] busy refresh lock sends an already authorized client to the browser", mode: "busy" },
+      { name: "[#24325] changing the redirect URI still refreshes with the stored client", mode: "refresh" },
+      { name: "[#24326] revoked refresh keeps the registered client for the same redirect URI", mode: "same" },
+      { name: "[#24327] revoked refresh drops the old client and tokens for a different redirect URI", mode: "different" },
+      { name: "cancelling while the refresh lock is held attempts no refresh", mode: "cancel" },
+    ]) {
+      await runScenario(fixture.name, async env => {
+        const registrations: Record<string, unknown>[] = [];
+        const grants: URLSearchParams[] = [];
+        const browserVisits: URL[] = [];
+        let revoked = false;
+        const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+          const url = new URL(req.url);
+          switch (url.pathname) {
+            case "/.well-known/oauth-protected-resource/mcp":
+              return Response.json({ resource: `${url.origin}/mcp`, authorization_servers: [url.origin] });
+            case "/.well-known/oauth-authorization-server":
+              return Response.json({
+                issuer: url.origin, authorization_endpoint: `${url.origin}/authorize`,
+                token_endpoint: `${url.origin}/token`, registration_endpoint: `${url.origin}/register`,
+                response_types_supported: ["code"], code_challenge_methods_supported: ["S256"],
+              });
+            case "/register": {
+              const registration = await req.json();
+              registrations.push(registration);
+              return Response.json({ ...registration, client_id: `client-${registrations.length}` }, { status: 201 });
+            }
+            case "/authorize": {
+              browserVisits.push(url);
+              const redirect = new URL(url.searchParams.get("redirect_uri")!);
+              redirect.searchParams.set("code", "fixture-code");
+              redirect.searchParams.set("state", url.searchParams.get("state")!);
+              return Response.redirect(redirect);
+            }
+            case "/token": {
+              const params = new URLSearchParams(await req.text());
+              grants.push(params);
+              if (params.get("grant_type") === "refresh_token" && revoked) {
+                return Response.json({ error: "invalid_grant" }, { status: 400 });
+              }
+              return Response.json({
+                access_token: `access-${grants.length}`, refresh_token: "fixture-refresh", token_type: "Bearer",
+              });
+            }
+            default:
+              return new Response(null, { status: 404 });
+          }
+        } });
+        const browser = join(env.cwd, "xdg-open");
+        const opened = join(env.cwd, "authorization-url");
+        const stateFile = join(env.agentDir, "mcp-oauth", "issues.json");
+        const lockFile = stateFile + ".refresh.lock";
+        const saved = () => JSON.parse(readFileSync(stateFile, "utf8"));
+        const grantTypes = () => grants.map(grant => grant.get("grant_type")).join(",");
+        const resource = new URL("/mcp", server.url).href;
+        const configure = (callbackUrl?: string) =>
+          writeMcpConfig(env, { mcpServers: { issues: { url: resource, oauth: { callbackUrl } } } });
+        const loginArgs = ["mcp", "login", "issues", "--timeout"];
+        let ownsLock = false;
+        try {
+          writeFileSync(browser, '#!/bin/sh\nexec curl --silent --location --max-time 10 "$1" >/dev/null\n', { mode: 0o755 });
+          env.env.PATH = `${env.cwd}:${env.env.PATH}`;
+          configure();
+          const first = await runMito(bin, [...loginArgs, "20"], env, 25_000);
+          assert(first.code === 0 && registrations.length === 1 && browserVisits.length === 1
+            && grantTypes() === "authorization_code" && saved().tokens.access_token === "access-1", first.stdout + first.stderr);
+          const firstRedirect = browserVisits[0].searchParams.get("redirect_uri");
+          assert(firstRedirect && saved().clientInformation.client_id === "client-1", JSON.stringify(saved()));
+          const redirect = new URL(firstRedirect);
+          if (fixture.mode === "refresh" || fixture.mode === "different") redirect.pathname = "/callback";
+          configure(redirect.href);
+          writeFileSync(browser, '#!/bin/sh\nprintf "%s\\n" "$1" > "$PWD/authorization-url"\n', { mode: 0o755 });
+
+          if (fixture.mode === "busy" || fixture.mode === "cancel") {
+            writeFileSync(lockFile, String(process.pid), { flag: "wx" });
+            ownsLock = true;
+          }
+          if (fixture.mode === "refresh") {
+            const next = await runMito(bin, [...loginArgs, "20"], env, 25_000);
+            assert(next.code === 0 && !existsSync(opened) && registrations.length === 1
+              && grants[1]?.get("client_id") === "client-1" && grantTypes() === "authorization_code,refresh_token"
+              && saved().clientInformation.client_id === "client-1" && saved().tokens.access_token === "access-2",
+              next.stdout + next.stderr);
+            return "refresh reused client-1 without opening a second browser";
+          }
+          if (fixture.mode === "cancel") {
+            const result = await runMito(bin, [...loginArgs, "1"], env);
+            assert(result.code === 1 && result.stderr.includes("was cancelled or not completed within 1s")
+              && result.ms < 4_000 && readFileSync(lockFile, "utf8") === String(process.pid), JSON.stringify(result));
+            rmSync(lockFile);
+            ownsLock = false;
+            assert(!existsSync(lockFile) && grantTypes() === "authorization_code" && browserVisits.length === 1
+              && !existsSync(opened) && saved().tokens.access_token === "access-1", JSON.stringify(grants));
+            return "the sign-in exited while another process held the lock and before any refresh or browser step";
+          }
+
+          revoked = fixture.mode === "same" || fixture.mode === "different";
+          const started = performance.now();
+          const proc = Bun.spawn([bin, ...loginArgs, "20"], {
+            cwd: env.cwd, env: env.env, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+          });
+          const stdout = new Response(proc.stdout).text();
+          const stderr = new Response(proc.stderr).text();
+          try {
+            const deadline = performance.now() + 15_000;
+            let authorization: URL | undefined;
+            while (performance.now() < deadline && proc.exitCode === null) {
+              if (existsSync(opened)) {
+                const line = readFileSync(opened, "utf8");
+                if (line.endsWith("\n")) {
+                  authorization = new URL(line.trim());
+                  break;
+                }
+              }
+              await Bun.sleep(20);
+            }
+            assert(authorization, "the second login did not reach the browser step");
+            const nextClient = fixture.mode === "different" ? "client-2" : "client-1";
+            assert(authorization.searchParams.get("client_id") === nextClient
+              && authorization.searchParams.get("redirect_uri") === redirect.href
+              && browserVisits.length === 1, authorization.href);
+            assert(grantTypes() === (revoked ? "authorization_code,refresh_token" : "authorization_code"),
+              JSON.stringify(grants.map(grant => grant.toString())));
+            if (fixture.mode === "busy") {
+              assert(performance.now() - started >= 5_000 && readFileSync(lockFile, "utf8") === String(process.pid),
+                "the browser step began before the refresh-lock deadline");
+            }
+            if (fixture.mode === "different") {
+              assert(isDeepStrictEqual(registrations.length, 2) && isDeepStrictEqual(registrations[1].redirect_uris, [redirect.href])
+                && saved().clientInformation.client_id === "client-2" && saved().tokens === undefined, JSON.stringify(saved()));
+            } else {
+              assert(registrations.length === 1, JSON.stringify(registrations));
+            }
+            proc.stdin.write("\n");
+            proc.stdin.end();
+            assert(await Promise.race([proc.exited.then(() => true), Bun.sleep(15_000).then(() => false)]),
+              "login stayed open after cancelling its browser step");
+            assert(proc.exitCode === 1 && (await stderr).includes("was cancelled"), await stdout);
+            return `the second sign-in reached the browser as ${nextClient} with the expected credentials`;
+          } finally {
+            await stopFixtureProcess(proc);
+            await Promise.all([stdout, stderr]);
+          }
+        } finally {
+          if (ownsLock) rmSync(lockFile, { force: true });
+          await server.stop(true);
+        }
+      });
+    }
   } finally {
     httpMcp.stop();
     mock.stop();
