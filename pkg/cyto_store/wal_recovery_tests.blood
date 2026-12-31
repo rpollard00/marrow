@@ -1,0 +1,164 @@
+namespace marrow.cyto_store
+
+priv fn wal_commit_request(
+    fence: marrow.cyto_core.FenceToken, seq: u64, ops: Vec<marrow.cyto_core.WriteOp>
+) -> BatchCommitRequest {
+    BatchCommitRequest {
+        fence_token: fence
+        owner_id: "writer"
+        now_ms: 1001
+        lease_ttl_ms: 30_000
+        plans: [marrow.cyto_core.CommitPlan {
+            base_seq: marrow.cyto_core.CommitSeq.new(seq)
+            commit_class: .Durable
+            ops: ops.clone()
+            touched_convs: []
+            touched_docs: []
+        }]
+    }
+}
+
+test "WAL recovery rejects missing metadata on reopen" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("walmeta")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "store.db")
+        let seed = SqliteDurableStore.open_migrated(path, "test_", 1000)?
+        defer SqliteDurableStore.close(move seed)
+        let db = marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_WRITE)?
+        defer marrow.cyto_sqlite.Db.close(move db)
+        db.exec("DELETE FROM test_durable_metadata;")?
+
+        match try SqliteDurableStore.open_migrated(path, "test_", 1001) {
+            .Ok(store) => {
+                SqliteDurableStore.close(move store)
+                assert false
+            }
+            .Err(e) => assert e is .Corruption { .. }
+        }
+    }
+}
+
+test "WAL recovery rejects a snapshot whose metadata was removed by another connection" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("walsnap")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "store.db")
+        let store = SqliteDurableStore.open_migrated(path, "", 1000)?
+        defer SqliteDurableStore.close(move store)
+        let db = marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_WRITE)?
+        defer marrow.cyto_sqlite.Db.close(move db)
+        db.exec("DELETE FROM durable_metadata;")?
+        let snapshot = try store.snapshot()
+        assert snapshot is .Err(.Corruption { .. })
+
+        db.exec("INSERT INTO durable_metadata VALUES (1, 40, 7);")?
+        let recovered = store.snapshot()?
+        assert recovered.seq.raw == 7
+        assert recovered.next_record_id == 40
+    }
+}
+
+test "WAL recovery rolls back allocator schema creation when a migration fails" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("walmig")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "store.db")
+        {
+            let seed = SqliteDurableStore.open(path, "", 1000)?
+            defer SqliteDurableStore.close(move seed)
+            let fence = seed.acquire_lease("writer", 1000, 30_000)?
+            let _ = seed.commit_batch(wal_commit_request(fence, 0, [.PutConversation { conv: r3_conv(1) }]))?
+        }
+        let db = marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_WRITE)?
+        defer marrow.cyto_sqlite.Db.close(move db)
+        db.exec("DROP TABLE record_ids_host_ranges;
+            CREATE TRIGGER reject_migration BEFORE INSERT ON durable_schema WHEN NEW.version = 3
+            BEGIN SELECT RAISE(ABORT, 'reject migration'); END;")?
+
+        match try SqliteDurableStore.open_migrated(path, "", 1001) {
+            .Ok(store) => {
+                SqliteDurableStore.close(move store)
+                assert false
+            }
+            .Err(e) => assert e is .InvalidRequest { msg } && msg.contains("reject migration")
+        }
+        assert r3_sql_i64(db, "SELECT MAX(version) FROM durable_schema;") == .Some(1)
+        assert r3_sql_i64(db, "SELECT COUNT(*) FROM sqlite_schema WHERE name = 'record_ids_host_ranges';") == .Some(0)
+        assert r3_sql_i64(db, "SELECT next_seq FROM durable_metadata;") == .Some(1)
+
+        db.exec("DROP TRIGGER reject_migration;")?
+        let store = SqliteDurableStore.open_migrated(path, "", 1002)?
+        defer SqliteDurableStore.close(move store)
+        assert store.schema_version()? == CURRENT_SCHEMA_VERSION
+        assert store.snapshot()?.conversations.contains(marrow.cyto_core.ConversationId.new(1))
+        assert store.mint_id("entry")? == 2
+    }
+}
+
+test "WAL recovery rejects commits whose sequence update SQLite ignored" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("walseq")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "store.db")
+        let store = SqliteDurableStore.open_migrated(path, "", 1000)?
+        defer SqliteDurableStore.close(move store)
+        let db = marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_WRITE)?
+        defer marrow.cyto_sqlite.Db.close(move db)
+        let fence = store.acquire_lease("writer", 1000, 30_000)?
+        db.exec("CREATE TRIGGER ignore_seq BEFORE UPDATE OF next_seq ON durable_metadata
+            BEGIN SELECT RAISE(IGNORE); END;")?
+
+        let request = wal_commit_request(fence, 0, [.PutConversation { conv: r3_conv(10) }])
+        let single = try store.commit_batch(request)
+        assert single is .Err(.Corruption { .. })
+        let multi = try store.commit_batches([[.Conversation { conv: r3_conv(10) }]], fence, "writer", 1001, 30_000)
+        assert multi is .Err(.Corruption { .. })
+        assert r3_sql_i64(db, "SELECT COUNT(*) FROM conversations;") == .Some(0)
+        assert r3_sql_i64(db, "SELECT COUNT(*) FROM record_ids;") == .Some(0)
+        assert r3_sql_i64(db, "SELECT next_seq FROM durable_metadata;") == .Some(0)
+        assert r3_sql_i64(db, "SELECT next_id FROM durable_metadata;") == .Some(2)
+        assert r3_sql_i64(db, "SELECT heartbeat_at_ms FROM durable_leases;") == .Some(1000)
+
+        db.exec("DROP TRIGGER ignore_seq;")?
+        let committed = store.commit_batch(request)?
+        assert committed.new_seq.raw == 1
+    }
+}
+
+test "WAL recovery rejects a live delta crossing a version without a base" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("walrev")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "store.db")
+        let store = SqliteDurableStore.open_migrated(path, "", 1000)?
+        defer SqliteDurableStore.close(move store)
+        let fence = store.acquire_lease("writer", 1000, 30_000)?
+        let doc = marrow.cyto_core.DocumentRecord {
+            id: marrow.cyto_core.DocumentId.new(2)
+            kind: "pi.live"
+            family: false
+            key: "live/key"
+            scope: .Session
+            version: 1
+            created_at: marrow.cyto_core.CommitSeq.new(1)
+            retired_at: .None
+            value_json: "{}"
+        }
+        let base = store.commit_batch(wal_commit_request(fence, 0, [.PutDocument { doc: doc.clone(), is_delta: false, content_json: "{}" }]))?
+        assert base.new_seq.raw == 1
+        doc.version = 2
+        let delta = try store.commit_batch(wal_commit_request(fence, 1, [.PutDocument { doc: doc.clone(), is_delta: true, content_json: "[]" }]))
+        assert delta is .Err(.InvalidRequest { .. })
+        let reader = SqliteDurableStore.open_migrated(path, "", 1002)?
+        defer SqliteDurableStore.close(move reader)
+        assert reader.snapshot()?.seq.raw == 1
+        let .Some(stored) = reader.materialize_document(doc.id, .None)? else { assert false; return }
+        assert stored.version == 1
+
+        let replacement = store.commit_batch(wal_commit_request(fence, 1, [.PutDocument { doc: doc.clone(), is_delta: false, content_json: "{}" }]))?
+        assert replacement.new_seq.raw == 2
+        let .Some(updated) = reader.materialize_document(doc.id, .None)? else { assert false; return }
+        assert updated.version == 2
+    }
+}
