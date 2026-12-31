@@ -1095,7 +1095,7 @@ async function runRpcAbortToolScenario(
   env: IsolatedEnv,
   mock: ReturnType<typeof createMockOpenAIServer>,
   toolCall: ToolCallSpec,
-  afterStart: number | {
+  afterStart: number | (() => Promise<void>) | {
     beforeAbort: (pid: number) => Promise<void>;
     afterAbort: () => void;
     afterEnd?: (pid: number) => void;
@@ -1108,7 +1108,6 @@ async function runRpcAbortToolScenario(
     { cwd: env.cwd, env: env.env, stdin: "pipe", stdout: "pipe", stderr: "pipe" },
   );
   const lines: string[] = [];
-  let readDone = false;
   const readerPromise = (async () => {
     const reader = proc.stdout.getReader();
     const dec = new TextDecoder();
@@ -1124,7 +1123,6 @@ async function runRpcAbortToolScenario(
         if (line) lines.push(line);
       }
     }
-    readDone = true;
   })();
   try {
     proc.stdin.write(JSON.stringify({ id: "p1", type: "prompt", message: "run-abort-tool" }) + "\n");
@@ -1142,12 +1140,14 @@ async function runRpcAbortToolScenario(
       if (afterStart > 0) {
         await new Promise((res) => setTimeout(res, afterStart));
       }
+    } else if (typeof afterStart === "function") {
+      await afterStart();
     } else {
       await afterStart.beforeAbort(proc.pid);
     }
     const tAbort = performance.now();
     proc.stdin.write(JSON.stringify({ id: "ab1", type: "abort" }) + "\n");
-    if (typeof afterStart !== "number") {
+    if (typeof afterStart === "object") {
       await waitForFixture(() => lines.some((line) =>
         line.includes('"id":"ab1"') && line.includes('"success":true')
       ), "abort acknowledgement");
@@ -1160,7 +1160,7 @@ async function runRpcAbortToolScenario(
       if (lines.some((l) => l.includes('"type":"agent_end"'))) break;
       await new Promise((res) => setTimeout(res, 15));
     }
-    if (typeof afterStart !== "number" && afterStart.afterEnd) {
+    if (typeof afterStart === "object" && afterStart.afterEnd) {
       assert(lines.some((line) => line.includes('"type":"agent_end"')), "aborted turn did not settle");
       afterStart.afterEnd(proc.pid);
     }
@@ -1180,14 +1180,14 @@ async function runRpcAbortToolScenario(
     const text = extractMessageText(resObj?.content);
     return { toolEnd, text, abortMs };
   } finally {
-    try {
-      proc.kill("SIGKILL");
-    } catch {
-      // already gone
+    if (proc.exitCode === null && proc.signalCode === null) {
+      proc.kill("SIGTERM");
+      const forceKill = setTimeout(() => {
+        if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
+      }, 1000);
+      await proc.exited.finally(() => clearTimeout(forceKill));
     }
-    if (!readDone) {
-      await Promise.race([proc.exited, new Promise((res) => setTimeout(res, 500))]);
-    }
+    await proc.exited;
   }
 }
 
@@ -4195,18 +4195,48 @@ async function main() {
     });
 
     await runScenario("grep.abort_signal_rpc", async (env) => {
-      const block = Array.from({ length: 200 }, (_, i) => `line-${i}-nothing-matches-this-token`).join("\n") + "\n";
-      writeFileSync(join(env.cwd, "big_grep.txt"), block.repeat(4000), "utf8");
-      const { toolEnd, text, abortMs } = await runRpcAbortToolScenario(
-        bin,
-        env,
-        mock,
-        { id: "g_ab", name: "grep", args: { pattern: "ZZZ_NEVER_PRESENT_987654", path: "big_grep.txt" } },
-        25,
-      );
-      assert(toolEnd.isError === true && text.includes("Operation aborted"), `expected grep Operation aborted, got: ${text.slice(-200)}`);
-      assert(abortMs < 5000, `grep abort took too long: ${abortMs}ms`);
-      return `RPC abort cancelled live grep mid-scan in ${abortMs}ms`;
+      const rg = Bun.which("rg");
+      assert(rg, "ripgrep is required");
+      const fifo = join(env.cwd, "pending.txt");
+      const made = Bun.spawnSync(["mkfifo", fifo], { timeout: 3000 });
+      assert(made.exitCode === 0, made.stderr.toString());
+      const pidPath = join(env.cwd, "rg.pid");
+      const managedBin = join(env.agentDir, "bin");
+      mkdirSync(managedBin);
+      env.env.RG_EXECUTABLE = realpathSync(rg);
+      env.env.RG_PID_PATH = pidPath;
+      writeFileSync(join(managedBin, "rg"),
+        '#!/bin/sh\nset -eu\nprintf "%s\\n" "$$" > "$RG_PID_PATH"\nexec "$RG_EXECUTABLE" "$@"\n',
+        { mode: 0o700 });
+      let rgPid = 0;
+      try {
+        const { toolEnd, text, abortMs } = await runRpcAbortToolScenario(
+          bin,
+          env,
+          mock,
+          { id: "g_ab", name: "grep", args: { pattern: "needle", path: "pending.txt" } },
+          async () => {
+            // With no writer, the real rg stays blocked opening the FIFO.
+            await waitForFixture(() => {
+              if (!existsSync(pidPath)) return false;
+              rgPid = Number(readFileSync(pidPath, "utf8").trim());
+              if (!Number.isSafeInteger(rgPid) || rgPid <= 1) return false;
+              try {
+                return readlinkSync(`/proc/${rgPid}/exe`) === env.env.RG_EXECUTABLE;
+              } catch (error) {
+                if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+                throw error;
+              }
+            }, "ripgrep to start");
+          },
+        );
+        assert(toolEnd.isError === true && text.includes("Operation aborted"), `expected grep Operation aborted, got: ${text.slice(-200)}`);
+        assert(abortMs < 5000, `grep abort took too long: ${abortMs}ms`);
+        assert(await waitForProcessExit(rgPid), "ripgrep survived the RPC abort");
+        return `RPC abort cancelled blocked ripgrep in ${abortMs}ms`;
+      } finally {
+        await stopFixtureProcess(pidPath);
+      }
     });
 
     await runScenario("find.abort_signal_rpc", async (env) => {
@@ -8714,6 +8744,1330 @@ ssize_t write(int fd, const void *data, size_t size) {
       return "the shell output was returned and recorded as the latest Bash execution";
     });
 
+
+    // Batch 13. Exercise Pi's durable tools and coding-agent contracts through
+    // Mito's local tools. Each parameter from the spelling fixtures gets its
+    // own process and working directory. A family shares its upstream ID.
+    const batch13Cjk = "会議\u3000メモ.md";
+    const batch13Nbsp = "my\u00a0notes.md";
+    const batch13Shot = "Screenshot 2024-01-01 at 10.00.00\u202fAM.png";
+    const batch13Plain = (path: string) => path.replace(/[\u00a0\u202f\u3000]/g, " ");
+    const batch13Edit = async (env: IsolatedEnv, path: string, oldText = "before", newText = "after") => {
+      const result = await invoke(env, "edit", { path, edits: [{ oldText, newText }] });
+      assert(result.event.isError === false, result.text);
+      return result;
+    };
+    const batch13EditExact = async (env: IsolatedEnv, path: string) => {
+      const plain = batch13Plain(path);
+      seedPaths(env.cwd, { [path]: "before: real", [plain]: "before: sibling" });
+      await expectRead(env, path, "before: real");
+      await batch13Edit(env, path);
+      deepStrictEqual(readFileSync(join(env.cwd, path), "utf8"), "after: real");
+      deepStrictEqual(readFileSync(join(env.cwd, plain), "utf8"), "before: sibling");
+      return "read and edit selected the exact spelling beside its plain-space sibling";
+    };
+
+    await runScenario("[#23926] batch13.edit_exact_ideographic_space", async (env) => {
+      return batch13EditExact(env, batch13Cjk);
+    });
+
+    await runScenario("batch13.edit_exact_no_break_space", async (env) => {
+      return batch13EditExact(env, batch13Nbsp);
+    });
+
+    await runScenario("batch13.edit_exact_narrow_no_break_space", async (env) => {
+      return batch13EditExact(env, batch13Shot);
+    });
+
+    const batch13ReadOnlySpelling = async (env: IsolatedEnv, path: string) => {
+      seedPaths(env.cwd, { [path]: "only" });
+      await expectRead(env, path, "only");
+      return "read found the exact Unicode spelling without a sibling";
+    };
+
+    await runScenario("[#23927] batch13.read_ideographic_space_without_sibling", async (env) => {
+      return batch13ReadOnlySpelling(env, batch13Cjk);
+    });
+
+    await runScenario("batch13.read_no_break_space_without_sibling", async (env) => {
+      return batch13ReadOnlySpelling(env, batch13Nbsp);
+    });
+
+    await runScenario("batch13.read_narrow_no_break_space_without_sibling", async (env) => {
+      return batch13ReadOnlySpelling(env, batch13Shot);
+    });
+
+    await runScenario("[#23928] batch13.read_reports_the_requested_missing_path", async (env) => {
+      const { event, text } = await invoke(env, "read", { path: batch13Cjk });
+      assert(event.isError === true && text.includes("ENOENT") && text.includes(batch13Cjk), text);
+      assert(!text.includes(batch13Plain(batch13Cjk)), text);
+      return "the failure named the original path";
+    });
+
+    await runScenario("[#23929] batch13.read_and_edit_screenshot_through_plain_space", async (env) => {
+      const plain = batch13Plain(batch13Shot);
+      seedPaths(env.cwd, { [batch13Shot]: "before: shot" });
+      await expectRead(env, plain, "before: shot");
+      await batch13Edit(env, plain);
+      deepStrictEqual(readdirSync(env.cwd), [batch13Shot]);
+      deepStrictEqual(readFileSync(join(env.cwd, batch13Shot), "utf8"), "after: shot");
+      return "both tools used the existing narrow-space screenshot path";
+    });
+
+    await runScenario("[#23930] batch13.read_falls_back_from_ideographic_and_no_break_space", async (env) => {
+      seedPaths(env.cwd, { [batch13Plain(batch13Nbsp)]: "notes", [batch13Plain(batch13Cjk)]: "memo" });
+      await expectRead(env, batch13Nbsp, "notes");
+      await expectRead(env, batch13Cjk, "memo");
+      return "both requested Unicode spaces resolved to their plain-space counterparts";
+    });
+
+    await runScenario("[#23931] batch13.read_combines_apostrophe_and_space_fallbacks", async (env) => {
+      seedPaths(env.cwd, { "Capture d’écran 2024-01-01.png": "capture" });
+      await expectRead(env, "Capture d'écran\u00a02024-01-01.png", "capture");
+      return "the existing path used a curly apostrophe and a plain space";
+    });
+
+    const batch13WriteExact = async (env: IsolatedEnv, path: string) => {
+      const plain = batch13Plain(path);
+      seedPaths(env.cwd, { [plain]: "sibling" });
+      const { event, text } = await invoke(env, "write", { path, content: "written" });
+      assert(event.isError === false, text);
+      deepStrictEqual(readdirSync(env.cwd).sort(), [path, plain].sort());
+      deepStrictEqual(readFileSync(join(env.cwd, path), "utf8"), "written");
+      deepStrictEqual(readFileSync(join(env.cwd, plain), "utf8"), "sibling");
+      return "write created the exact spelling beside the existing sibling";
+    };
+
+    await runScenario("[#23932] batch13.write_exact_ideographic_space", async (env) => {
+      return batch13WriteExact(env, batch13Cjk);
+    });
+
+    await runScenario("batch13.write_exact_no_break_space", async (env) => {
+      return batch13WriteExact(env, batch13Nbsp);
+    });
+
+    await runScenario("batch13.write_exact_narrow_no_break_space", async (env) => {
+      return batch13WriteExact(env, batch13Shot);
+    });
+
+    await runScenario("[#23933] batch13.write_creates_plain_screenshot_spelling", async (env) => {
+      const path = batch13Plain(batch13Shot);
+      seedPaths(env.cwd, { [batch13Shot]: "shot" });
+      const { event, text } = await invoke(env, "write", { path, content: "new" });
+      assert(event.isError === false, text);
+      deepStrictEqual(readdirSync(env.cwd).sort(), [batch13Shot, path].sort());
+      deepStrictEqual(readFileSync(join(env.cwd, batch13Shot), "utf8"), "shot");
+      deepStrictEqual(readFileSync(join(env.cwd, path), "utf8"), "new");
+      return "write created the plain spelling and preserved the original screenshot";
+    });
+
+    const batch13EditUrl = async (env: IsolatedEnv, name: string) => {
+      seedPaths(env.cwd, { [name]: "before" });
+      await batch13Edit(env, pathToFileURL(join(env.cwd, name)).href);
+      deepStrictEqual(readFileSync(join(env.cwd, name), "utf8"), "after");
+      return "the URL selected the file with a literal percent in its name";
+    };
+
+    await runScenario("[#23937] batch13.edit_file_url_with_literal_percent", async (env) => {
+      return batch13EditUrl(env, "100%.md");
+    });
+
+    await runScenario("batch13.edit_file_url_with_percent_and_ideographic_space", async (env) => {
+      return batch13EditUrl(env, "100%\u3000done.md");
+    });
+
+    await runScenario("[#23940] batch13.edit_enotdir_wins_over_plain_space_folder", async (env) => {
+      const path = "my\u3000dir";
+      seedPaths(env.cwd, { [path]: "a file", "my dir/note.txt": "before" });
+      const { event, text } = await invoke(env, "edit", {
+        path: path + "/note.txt", edits: [{ oldText: "before", newText: "after" }],
+      });
+      assert(event.isError === true && text.includes("ENOTDIR"), text);
+      deepStrictEqual(readFileSync(join(env.cwd, "my dir/note.txt"), "utf8"), "before");
+      return "the non-directory parent blocked the edit before reaching the alternate spelling";
+    });
+
+    await runScenario("[#23943] batch13.edit_keeps_the_working_directory_spelling", async (env) => {
+      const cwd = join(env.cwd, "O'Brien");
+      mkdirSync(cwd);
+      seedPaths(env.cwd, { "O’Brien/plan.md": "before" });
+      const id = "batch13-cwd";
+      const result = await runToolCalls(bin, { ...env, cwd }, mock, [{
+        id, name: "edit", args: { path: "plan.md", edits: [{ oldText: "before", newText: "after" }] },
+      }], { mode: "json" });
+      const { event } = getToolEndDetails(result.jsonEvents, id);
+      assert(event.isError === true && result.toolTextById.get(id)?.includes("ENOENT"), JSON.stringify(event));
+      deepStrictEqual(readFileSync(join(env.cwd, "O’Brien/plan.md"), "utf8"), "before");
+      return "the relative edit stayed within the literal working directory";
+    });
+
+    const batch13SpellingOrder = async (env: IsolatedEnv, space: string) => {
+      const path = "10 AM.d'é" + space + "memo";
+      const forms = (name: string) => [
+        name,
+        name.replace(" AM.", "\u202fAM."),
+        name.normalize("NFD"),
+        name.replace("'", "’"),
+        name.normalize("NFD").replace("'", "’"),
+      ];
+      const names = [...new Set([...forms(path), ...forms(path.replace(space, " "))])];
+      for (const [index, name] of names.entries()) writeFileSync(join(env.cwd, name), "spelling " + index);
+      for (const [index, name] of names.entries()) {
+        await expectRead(env, path, "spelling " + index);
+        rmSync(join(env.cwd, name));
+      }
+      const { event, text } = await invoke(env, "read", { path });
+      assert(event.isError === true && text.includes("ENOENT") && text.includes(path), text);
+      return "removing each winning spelling exposed the next candidate in order";
+    };
+
+    await runScenario("[#23944] batch13.read_spelling_order_with_no_break_space", async (env) => {
+      return batch13SpellingOrder(env, "\u00a0");
+    });
+
+    await runScenario("batch13.read_spelling_order_with_en_quad", async (env) => {
+      return batch13SpellingOrder(env, "\u2000");
+    });
+
+    await runScenario("batch13.read_spelling_order_with_em_quad", async (env) => {
+      return batch13SpellingOrder(env, "\u2001");
+    });
+
+    await runScenario("batch13.read_spelling_order_with_en_space", async (env) => {
+      return batch13SpellingOrder(env, "\u2002");
+    });
+
+    await runScenario("batch13.read_spelling_order_with_em_space", async (env) => {
+      return batch13SpellingOrder(env, "\u2003");
+    });
+
+    await runScenario("batch13.read_spelling_order_with_three_per_em_space", async (env) => {
+      return batch13SpellingOrder(env, "\u2004");
+    });
+
+    await runScenario("batch13.read_spelling_order_with_four_per_em_space", async (env) => {
+      return batch13SpellingOrder(env, "\u2005");
+    });
+
+    await runScenario("batch13.read_spelling_order_with_six_per_em_space", async (env) => {
+      return batch13SpellingOrder(env, "\u2006");
+    });
+
+    await runScenario("batch13.read_spelling_order_with_figure_space", async (env) => {
+      return batch13SpellingOrder(env, "\u2007");
+    });
+
+    await runScenario("batch13.read_spelling_order_with_punctuation_space", async (env) => {
+      return batch13SpellingOrder(env, "\u2008");
+    });
+
+    await runScenario("batch13.read_spelling_order_with_thin_space", async (env) => {
+      return batch13SpellingOrder(env, "\u2009");
+    });
+
+    await runScenario("batch13.read_spelling_order_with_hair_space", async (env) => {
+      return batch13SpellingOrder(env, "\u200a");
+    });
+
+    await runScenario("batch13.read_spelling_order_with_narrow_no_break_space", async (env) => {
+      return batch13SpellingOrder(env, "\u202f");
+    });
+
+    await runScenario("batch13.read_spelling_order_with_medium_mathematical_space", async (env) => {
+      return batch13SpellingOrder(env, "\u205f");
+    });
+
+    await runScenario("batch13.read_spelling_order_with_ideographic_space", async (env) => {
+      return batch13SpellingOrder(env, "\u3000");
+    });
+
+    await runScenario("[#23945] batch13.directory_takes_precedence_over_plain_space_file", async (env) => {
+      const plain = batch13Plain(batch13Cjk);
+      seedPaths(env.cwd, { [plain]: "before" });
+      mkdirSync(join(env.cwd, batch13Cjk));
+      const read = await invoke(env, "read", { path: batch13Cjk });
+      const edit = await invoke(env, "edit", {
+        path: batch13Cjk, edits: [{ oldText: "before", newText: "after" }],
+      });
+      assert(read.event.isError === true, read.text);
+      assert(edit.event.isError === true, edit.text);
+      deepStrictEqual(readFileSync(join(env.cwd, plain), "utf8"), "before");
+      return "read and edit failed on the exact directory and left its sibling intact";
+    });
+
+    await runScenario("[#23946] batch13.edit_through_exact_symlink_leaves_plain_sibling", async (env) => {
+      const plain = batch13Plain(batch13Cjk);
+      seedPaths(env.cwd, { target: "before", [plain]: "before" });
+      symlinkSync("target", join(env.cwd, batch13Cjk));
+      await batch13Edit(env, batch13Cjk);
+      deepStrictEqual(readFileSync(join(env.cwd, "target"), "utf8"), "after");
+      deepStrictEqual(readFileSync(join(env.cwd, plain), "utf8"), "before");
+      deepStrictEqual(readlinkSync(join(env.cwd, batch13Cjk)), "target");
+      return "the edit reached the symlink target and preserved the link and sibling";
+    });
+
+    await runScenario("[#23947] batch13.edit_fallback_names_the_resolved_path_in_patch", async (env) => {
+      const plain = batch13Plain(batch13Cjk);
+      seedPaths(env.cwd, { [plain]: "before" });
+      const { text, details } = await batch13Edit(env, batch13Cjk);
+      deepStrictEqual(text, "Successfully replaced 1 block(s) in " + plain + ".");
+      assert(String(details?.patch).includes(plain) && !String(details?.patch).includes(batch13Cjk), String(details?.patch));
+      deepStrictEqual(readFileSync(join(env.cwd, plain), "utf8"), "after");
+      return "both the result and the patch named the existing plain-space path";
+    });
+
+    await runScenario("[#23961] batch13.write_creates_missing_parents_and_persists_content", async (env) => {
+      const path = "nested/dir/file.txt";
+      const { event, text } = await invoke(env, "write", { path, content: "hello" });
+      assert(event.isError === false, text);
+      deepStrictEqual(text, "Successfully wrote to " + path);
+      deepStrictEqual(readFileSync(join(env.cwd, path), "utf8"), "hello");
+      return "the reported write created both parent directories and the five-byte file";
+    });
+
+    await runScenario("[#23957] batch13.read_rejects_an_offset_beyond_three_lines", async (env) => {
+      seedPaths(env.cwd, { "short.txt": "one\ntwo\nthree" });
+      const { event, text } = await invoke(env, "read", { path: "short.txt", offset: 100 });
+      assert(event.isError === true && text.includes("Offset 100 is beyond end of file (3 lines total)"), text);
+      return "the error reported the requested offset and the complete file's line count";
+    });
+
+    await runScenario("[#23954] batch13.read_does_not_count_terminal_newline_as_an_extra_line", async (env) => {
+      const content = "x\n".repeat(2000);
+      seedPaths(env.cwd, { "exact.txt": content });
+      const { event, text, details } = await invoke(env, "read", { path: "exact.txt" });
+      assert(event.isError === false && !details?.truncation, JSON.stringify(details));
+      deepStrictEqual(text, content);
+      return "all 2,000 lines fit without a truncation notice";
+    });
+
+    const batch13ReadByteBoundary = async (env: IsolatedEnv, character: string, visible: string) => {
+      const path = "multibyte.txt";
+      const original = visible + "\n" + character + "\nend";
+      seedPaths(env.cwd, { [path]: original });
+      const { event, text, details } = await invoke(env, "read", { path });
+      assert(event.isError === false, JSON.stringify(details));
+      const [body, notice] = text.split("\n\n");
+      deepStrictEqual(body, visible);
+      assert(notice?.includes("Use offset=2 to continue"), text.slice(-150));
+      const truncation = details?.truncation as Record<string, unknown> | undefined;
+      assert(truncation?.truncatedBy === "bytes" && truncation.totalBytes === Buffer.byteLength(original)
+        && truncation.outputBytes === Buffer.byteLength(visible) && truncation.outputLines === 1
+        && truncation.firstLineExceedsLimit === false, JSON.stringify(truncation));
+      return "the byte limit kept a complete UTF-8 line and reported the next offset";
+    };
+
+    await runScenario("[#22428] batch13.read_byte_limit_preserves_a_complete_accented_line", async (env) => {
+      return batch13ReadByteBoundary(env, "é", "é".repeat(25_600));
+    });
+
+    await runScenario("[#22086] batch13.edit_matches_lf_old_text_against_crlf", async (env) => {
+      return checkEditBytes(env, "line one\r\nline two\r\nline three\r\n", "line two\n",
+        "replaced line\n", "line one\r\nreplaced line\r\nline three\r\n");
+    });
+
+    await runScenario("[#23974] batch13.edit_preserves_bom_and_crlf_for_inline_replacement", async (env) => {
+      return checkEditBytes(env, "\ufeffone\r\ntwo\r\n", "two", "TWO", "\ufeffone\r\nTWO\r\n");
+    });
+
+    await runScenario("[#23973] batch13.edit_updates_regular_file_through_relative_symlink", async (env) => {
+      seedPaths(env.cwd, { "dir/target.txt": "before\n" });
+      symlinkSync("dir/target.txt", join(env.cwd, "link.txt"));
+      await batch13Edit(env, "link.txt");
+      deepStrictEqual(readFileSync(join(env.cwd, "dir/target.txt"), "utf8"), "after\n");
+      deepStrictEqual(readlinkSync(join(env.cwd, "link.txt")), "dir/target.txt");
+      return "the edit preserved the relative link and changed the target on disk";
+    });
+
+    await runScenario("[#23966] batch13.edit_rejects_overlaps_against_the_original_content", async (env) => {
+      const path = "overlap.txt";
+      const original = "one\ntwo\nthree\n";
+      seedPaths(env.cwd, { [path]: original });
+      const { event, text } = await invoke(env, "edit", { path, edits: [
+        { oldText: "one\ntwo\n", newText: "ONE\nTWO\n" },
+        { oldText: "two\nthree\n", newText: "TWO\nTHREE\n" },
+      ] });
+      assert(event.isError === true && /overlap/i.test(text), text);
+      deepStrictEqual(readFileSync(join(env.cwd, path), "utf8"), original);
+      return "both edits were matched against the original and the overlapping write was rejected";
+    });
+
+    await runScenario("[#23967] batch13.edit_rejects_missing_and_triplicate_target_text", async (env) => {
+      const path = "ambiguous.txt";
+      const original = "foo foo foo";
+      seedPaths(env.cwd, { [path]: original });
+      for (const [oldText, expected] of [["bar", "Could not find the exact text"], ["foo", "Found 3 occurrences"]]) {
+        const { event, text } = await invoke(env, "edit", { path, edits: [{ oldText, newText: "replacement" }] });
+        assert(event.isError === true && text.includes(expected), text);
+        deepStrictEqual(readFileSync(join(env.cwd, path), "utf8"), original);
+      }
+      return "missing and ambiguous targets produced distinct errors and left the file untouched";
+    });
+
+    await runScenario("batch13.edit_fuzzy_replacement_keeps_untouched_crlf_lines", async (env) => {
+      return checkEditBytes(env, "one\r\n“caf\u0065\u0301”\u00a0— note\r\nthree\r\n",
+        '"café" - note', "updated", "one\r\nupdated\r\nthree\r\n");
+    });
+
+    await runScenario("[#23951] batch13.read_recognizes_both_complete_gif_signatures", async (env) => {
+      for (const version of ["87", "89"]) {
+        const path = version + ".txt";
+        const input = Buffer.from(createMinimalGif89a(1, 1));
+        input.write("GIF" + version + "a", "ascii");
+        writeFileSync(join(env.cwd, path), input);
+        const { event, messages } = await invoke(env, "read", { path });
+        assert(event.isError === false, JSON.stringify(event));
+        deepStrictEqual(findImagePayloads(messages, "image/gif"), [input.toString("base64")]);
+      }
+      seedPaths(env.cwd, { "incomplete.txt": "GIF89" });
+      await expectRead(env, "incomplete.txt", "GIF89");
+      return "both complete signatures produced GIF attachments and the incomplete prefix stayed text";
+    });
+
+    await runScenario("[#23984] batch13.bash_reports_the_complete_spill_after_timeout", async (env) => {
+      const { event, details, text } = await invoke(env, "bash", {
+        command: "seq -f 'line-%.0f' 3000; sleep 2",
+        timeout: 0.4,
+      });
+      assert(event.isError === true && text.endsWith("Command timed out after 0.4 seconds"), text.slice(-200));
+      const path = details?.fullOutputPath;
+      assert(typeof path === "string" && text.includes("Full output: " + path), JSON.stringify(details));
+      const expected = Array.from({ length: 3000 }, (_, index) => "line-" + (index + 1) + "\n").join("");
+      deepStrictEqual(readFileSync(path, "utf8"), expected);
+      return "the timeout reported a spill containing every line emitted before the command blocked";
+    });
+
+    const batch13LineOutput = Array.from({ length: 3000 }, (_, index) => (index + 1) + "\n").join("");
+    await runScenario("[#22016] batch13.bash_spills_the_entire_line_limited_output", async (env) => {
+      const { event, details, text } = await invoke(env, "bash", { command: "seq 3000" });
+      const truncation = details?.truncation as Record<string, unknown> | undefined;
+      const path = details?.fullOutputPath;
+      assert(event.isError === false && truncation?.truncated === true && truncation.truncatedBy === "lines"
+        && typeof path === "string", JSON.stringify(details));
+      assert(text.includes("[Showing lines 1001-3000 of 3000. Full output: " + path + "]"), text.slice(-200));
+      deepStrictEqual(readFileSync(path, "utf8"), batch13LineOutput);
+      return "the result showed the bounded tail and the spill retained all 3,000 lines";
+    });
+
+    await runScenario("[#22017] batch13.rpc_bash_spills_the_entire_line_limited_output", async (env) => {
+      const result = await invokeUserBash(env, "seq 3000");
+      const path = result.fullOutputPath;
+      assert(typeof path === "string" && path.startsWith("/tmp/pi-bash-"), JSON.stringify(result).slice(-300));
+      try {
+        deepStrictEqual(result.truncated, true);
+        deepStrictEqual(result.output, batch13LineOutput.trimEnd().split("\n").slice(1000).join("\n"));
+        deepStrictEqual(readFileSync(path, "utf8"), batch13LineOutput);
+      } finally {
+        rmSync(path, { force: true });
+      }
+      return "the user Bash RPC reported truncation and kept the complete output on disk";
+    });
+
+    await runScenario("[#22008] batch13.bash_includes_prefix_output_before_command_output", async (env) => {
+      writeFileSync(join(env.agentDir, "settings.json"), JSON.stringify({ shellCommandPrefix: "echo prefix-output" }));
+      const { event, text } = await invoke(env, "bash", { command: "echo command-output" });
+      assert(event.isError === false, text);
+      deepStrictEqual(text.trim(), "prefix-output\ncommand-output");
+      return "the configured prefix and the command ran in the same shell";
+    });
+
+    await runScenario("[#23986] batch13.bash_command_inherits_variables_from_configured_prefix", async (env) => {
+      writeFileSync(join(env.agentDir, "settings.json"), JSON.stringify({ shellCommandPrefix: "value=hello" }));
+      const { event, text } = await invoke(env, "bash", { command: 'printf "%s" "$value"' });
+      assert(event.isError === false, text);
+      deepStrictEqual(text, "hello");
+      return "the shell variable assigned by the prefix was visible to the command";
+    });
+
+    await runScenario("[#23990] batch13.bash_keeps_small_output_without_a_spill", async (env) => {
+      const { event, text, details } = await invoke(env, "bash", { command: "printf small" });
+      assert(event.isError === false && !details?.fullOutputPath && !details?.fullOutputError, JSON.stringify(details));
+      deepStrictEqual(text, "small");
+      return "small shell output arrived intact without a spill diagnostic";
+    });
+
+    await runScenario("[#21245] batch13.bash_rejects_a_missing_explicit_shell", async (env) => {
+      const shell = join(env.root, "missing-shell");
+      writeFileSync(join(env.agentDir, "settings.json"), JSON.stringify({ shellPath: shell }));
+      const { event, text } = await invoke(env, "bash", { command: "touch should-not-exist" });
+      assert(event.isError === true && text.includes("Custom shell path not found") && text.includes(shell), text);
+      assert(!existsSync(join(env.cwd, "should-not-exist")), text);
+      return "an invalid explicit shell failed before running the command";
+    });
+
+    const batch13CustomShell = async (env: IsolatedEnv, configured: string, path: string) => {
+      writeFileSync(path, '#!/bin/sh\nprintf "custom shell\\n"\nexec /bin/bash "$@"\n', { mode: 0o700 });
+      writeFileSync(join(env.agentDir, "settings.json"), JSON.stringify({ shellPath: configured }));
+      const { event, text } = await invoke(env, "bash", { command: "printf command" });
+      assert(event.isError === false, text);
+      deepStrictEqual(text, "custom shell\ncommand");
+      return "the configured custom shell executed the command";
+    };
+
+    await runScenario("[#21216] batch13.bash_uses_the_absolute_configured_shell_path", async (env) => {
+      const shell = join(env.root, "custom shell");
+      return batch13CustomShell(env, shell, shell);
+    });
+
+    await runScenario("[#21217] batch13.bash_expands_home_in_the_configured_shell_path", async (env) => {
+      return batch13CustomShell(env, "~/custom shell", join(env.home, "custom shell"));
+    });
+
+    await runScenario("[#21243] batch13.bash_works_with_bin_bash_without_a_path_entry", async (env) => {
+      env.env.PATH = env.home;
+      const { event, text } = await invoke(env, "bash", { command: 'printf "%s" "$BASH"' });
+      assert(event.isError === false, text);
+      deepStrictEqual(text, "/bin/bash");
+      return "the executable absolute Bash path resolved with an empty search path";
+    });
+
+    await runScenario("[#20317] batch13.bash_spill_preserves_stdout_and_stderr_byte_for_byte", async (env) => {
+      const first = "out ".repeat(13_000) + "\n";
+      const last = "err ".repeat(1300) + "\n";
+      seedPaths(env.cwd, { stdout: first, stderr: last });
+      const { event, details, text } = await invoke(env, "bash", { command: "cat stdout; cat stderr >&2" });
+      const path = details?.fullOutputPath;
+      assert(event.isError === false && typeof path === "string", text.slice(-200));
+      deepStrictEqual(readFileSync(path), Buffer.from(first + last));
+      return "the saved output contained both complete streams in execution order";
+    });
+
+    const batch13OfflineSearch = async (env: IsolatedEnv, name: "grep" | "find", offline: string) => {
+      seedPaths(env.cwd, { "project/.hidden.txt": "needle\n", "project/ignored.txt": "needle\n", "project/.gitignore": "ignored.txt\n" });
+      env.env.PI_OFFLINE = offline;
+      env.env.PATH = env.home;
+      const args = { path: "project", pattern: name === "grep" ? "needle" : "*.txt" };
+      const { event, details, text } = await invoke(env, name, args);
+      assert(event.isError === false, text);
+      deepStrictEqual(text, name === "grep" ? ".hidden.txt:1: needle" : ".hidden.txt");
+      deepStrictEqual(details?.warning, (name === "grep" ? "ripgrep" : "fd") + " not found. Offline mode enabled, skipping download.");
+      assert(!existsSync(join(env.agentDir, "bin")), "offline search created an installation directory");
+      return "offline search used the fallback, respected ignore rules, and reported the missing executable";
+    };
+
+    await runScenario("batch13.grep_offline_fallback_with_numeric_flag", async (env) => {
+      return batch13OfflineSearch(env, "grep", "1");
+    });
+
+    await runScenario("batch13.find_offline_fallback_with_uppercase_flag", async (env) => {
+      return batch13OfflineSearch(env, "find", "TRUE");
+    });
+
+    await runScenario("[#21963] batch13.find_reports_missing_offline_fd_as_structured_warning", async (env) => {
+      env.env.PATH = env.home;
+      env.env.PI_OFFLINE = "1";
+      const id = "offline-fd";
+      const warning = "fd not found. Offline mode enabled, skipping download.";
+      const result = await runToolCalls(bin, env, mock, [{
+        id, name: "find", args: { pattern: "*.txt" },
+      }], { mode: "json" });
+      const { event, details } = getToolEndDetails(result.jsonEvents, id);
+      assert(event.isError === false && !result.stderr.includes(warning), result.stderr);
+      deepStrictEqual(details, { warning });
+      deepStrictEqual(result.toolTextById.get(id), "No files found matching pattern");
+      assert(!existsSync(join(env.agentDir, "bin")), "offline search created an installation directory");
+      return "the offline warning appeared only in the tool event details";
+    });
+
+    await runScenario("batch13.find_managed_uses_a_component_boundary_for_sibling_prefixes", async (env) => {
+      seedPaths(env.cwd, { "Models/keep": "", "Models2/file.txt": "" });
+      env.env.PATH = env.home;
+      return findManagedPath(env, join(env.cwd, "Models"), [join(env.cwd, "Models2/file.txt")], "../Models2/file.txt");
+    });
+
+    await runScenario("batch13.find_managed_preserves_relative_posix_backslashes", async (env) => {
+      seedPaths(env.cwd, { "project/file\\": "" });
+      env.env.PATH = env.home;
+      return findManagedPath(env, join(env.cwd, "project"), [join(env.cwd, "project/file\\")], "file\\");
+    });
+
+    await runScenario("batch13.find_managed_takes_precedence_over_path", async (env) => {
+      env.env.PATH = env.home;
+      env.env.BATCH13_PATH_LOG = join(env.root, "path-fd-ran");
+      writeFileSync(join(env.home, "fd"), '#!/bin/sh\n: > "$BATCH13_PATH_LOG"\nexit 2\n', { mode: 0o700 });
+      seedPaths(env.cwd, { "selected.txt": "" });
+      await findManagedPath(env, env.cwd, [join(env.cwd, "selected.txt")], "selected.txt");
+      assert(!existsSync(env.env.BATCH13_PATH_LOG), "the PATH executable took precedence");
+      return "find selected the managed program even with an executable on PATH";
+    });
+
+    await runScenario("batch13.find_uses_fdfind_alias_on_path_offline", async (env) => {
+      env.env.PI_OFFLINE = "1";
+      env.env.PATH = env.home;
+      env.env.BATCH13_ALIAS_LOG = join(env.root, "fdfind-ran");
+      env.env.BATCH13_MATCH = join(env.cwd, "target.txt");
+      seedPaths(env.cwd, { "target.txt": "" });
+      writeFileSync(join(env.home, "fdfind"),
+        '#!/bin/sh\n: > "$BATCH13_ALIAS_LOG"\nprintf "%s\\000" "$BATCH13_MATCH"\n', { mode: 0o700 });
+      const { event, text, details } = await invoke(env, "find", { path: env.cwd, pattern: "*.txt" });
+      assert(event.isError === false && !details?.warning && existsSync(env.env.BATCH13_ALIAS_LOG), text);
+      deepStrictEqual(text, "target.txt");
+      return "the PATH alias ran successfully while downloads were disabled";
+    });
+
+    await runScenario("batch13.grep_managed_ignores_user_ripgrep_config", async (env) => {
+      const rg = Bun.which("rg");
+      assert(rg, "ripgrep is required");
+      env.env.PATH = env.home;
+      env.env.BATCH13_RG = rg;
+      env.env.BATCH13_RG_LOG = join(env.root, "rg-ran");
+      env.env.RIPGREP_CONFIG_PATH = join(env.home, "ripgrep.conf");
+      writeFileSync(env.env.RIPGREP_CONFIG_PATH, "--glob=!*.txt\n");
+      installSearchFixture(env, "rg", ': > "$BATCH13_RG_LOG"\nexec "$BATCH13_RG" "$@"\n');
+      seedPaths(env.cwd, { "main.txt": "needle\n" });
+      const { event, text } = await invoke(env, "grep", { path: ".", pattern: "needle" });
+      assert(event.isError === false && existsSync(env.env.BATCH13_RG_LOG), text);
+      deepStrictEqual(text, "main.txt:1: needle");
+      return "managed ripgrep matched the file excluded by the ordinary user config";
+    });
+
+    await runScenario("batch13.ls_reports_exact_directory_without_search_executables", async (env) => {
+      env.env.PI_OFFLINE = "1";
+      env.env.PATH = env.home;
+      seedPaths(env.cwd, { "my\u3000dir/.hidden": "", "my\u3000dir/sub/file": "", "my dir/sibling": "" });
+      const { event, text } = await invoke(env, "ls", { path: "my\u3000dir" });
+      assert(event.isError === false, text);
+      deepStrictEqual(text, ".hidden\nsub/");
+      return "ls kept the exact directory spelling, dotfile, and directory suffix";
+    });
+
+    await runScenario("batch13.ls_stops_at_an_inaccessible_exact_directory", async (env) => {
+      const path = "my\u3000dir";
+      const denied = join(env.cwd, path);
+      seedPaths(env.cwd, { [path + "/private.txt"]: "", "my dir/sibling": "" });
+      chmodSync(denied, 0o000);
+      try {
+        const { event, text } = await invoke(env, "ls", { path });
+        assert(event.isError === true && text.includes("EACCES") && !text.includes("sibling"), text);
+      } finally {
+        chmodSync(denied, 0o700);
+      }
+      return "ls reported the inaccessible directory without reading the accessible sibling";
+    });
+
+    await runScenario("[#23939] batch13.read_resolves_file_url_exactly_before_decoded_fallback", async (env) => {
+      const name = "café 10 AM.txt";
+      const fallback = "café 10\u202fAM.txt";
+      const url = pathToFileURL(join(env.cwd, name)).href;
+      seedPaths(env.cwd, { [name]: "exact", [fallback]: "needle" });
+      await expectRead(env, url, "exact");
+      rmSync(join(env.cwd, name));
+      await expectRead(env, url, "needle");
+      return "the URL used the decoded fallback only after the exact target was removed";
+    });
+
+    await runScenario("[#23964] batch13.edit_disjoint_blocks_returns_an_applicable_patch", async (env) => {
+      const path = "edit.txt";
+      const original = "alpha\nbeta\ngamma\ndelta\n";
+      const expected = "ALPHA\nbeta\nGAMMA\ndelta\n";
+      seedPaths(env.cwd, { [path]: original, "patch-copy/edit.txt": original });
+      const { event, details, text } = await invoke(env, "edit", { path, edits: [
+        { oldText: "alpha\n", newText: "ALPHA\n" },
+        { oldText: "gamma\n", newText: "GAMMA\n" },
+      ] });
+      assert(event.isError === false, text);
+      deepStrictEqual(text, "Successfully replaced 2 block(s) in " + path + ".");
+      const { diff, patch } = details ?? {};
+      assert(typeof diff === "string" && diff.includes("ALPHA") && diff.includes("GAMMA"), String(diff));
+      assert(typeof patch === "string" && patch.length > 0, String(patch));
+      writeFileSync(join(env.cwd, "changes.patch"), patch);
+      const applied = await invoke(env, "bash", { command: "cd patch-copy && git apply ../changes.patch" });
+      assert(applied.event.isError === false, applied.text);
+      deepStrictEqual(readFileSync(join(env.cwd, "patch-copy", path), "utf8"), expected);
+      deepStrictEqual(readFileSync(join(env.cwd, path), "utf8"), expected);
+      return "the displayed diff contained both edits and the patch independently reproduced the on-disk result";
+    });
+
+    // Batch 14: Pi coding-agent tools and the durable environment contracts they expose.
+    const readBatch14 = async (env: IsolatedEnv, input: string, expected: string,
+      args: Record<string, unknown> = {}) => {
+      seedPaths(env.cwd, { "fixture.txt": input });
+      const { event, text, details } = await invoke(env, "read", { path: "fixture.txt", ...args });
+      assert(event.isError === false, text.slice(-200));
+      deepStrictEqual(text, expected);
+      return details;
+    };
+
+    await runScenario("[#22367] read.keeps_an_interior_bom_at_the_selected_offset", async (env) => {
+      await readBatch14(env, "first\n\uFEFFsecond\nthird", "\uFEFFsecond\nthird", { offset: 2 });
+      return "an interior BOM survived selection";
+    });
+
+    await runScenario("[#22368] read.decodes_mixed_utf8_across_stream_boundaries", async (env) => {
+      const input = ("aé界😀".repeat(827) + "\n").repeat(50).slice(0, -1);
+      await readBatch14(env, input, ("aé界😀".repeat(827) + "\n").repeat(3).slice(0, -1) +
+        "\n\n[10 more lines in file. Use offset=41 to continue.]", { offset: 38, limit: 3 });
+      return "the paged stream preserved all four UTF-8 widths";
+    });
+
+    await runScenario("[#22369] read.streaming_pages_agree_with_whole_text_across_line_endings", async (env) => {
+      const input = Array.from({ length: 2800 }, (_, index) => index + " café\rinside" +
+        (index % 2 === 0 ? "\r\n" : "\n")).join("") + "end";
+      const lines = input.split("\n");
+      for (const [offset, limit] of [[2, 7], [1200, 21], [2799, 6]]) {
+        const end = Math.min(offset - 1 + limit, lines.length);
+        const remaining = lines.length - end;
+        const expected = lines.slice(offset - 1, end).join("\n") +
+          (remaining ? "\n\n[" + remaining + " more lines in file. Use offset=" + (end + 1) + " to continue.]" : "");
+        await readBatch14(env, input, expected, { offset, limit });
+      }
+      return "the three page windows agreed with splitting the original bytes at LF";
+    });
+
+    await runScenario("[#22372] read.returns_a_range_across_multiple_internal_chunks", async (env) => {
+      const line = "λ".repeat(4500);
+      const input = Array.from({ length: 30 }, (_, index) => index + line);
+      await readBatch14(env, input.join("\n"), input.slice(13, 17).join("\n") +
+        "\n\n[13 more lines in file. Use offset=18 to continue.]", { offset: 14, limit: 4 });
+      return "a multi-chunk range contained the exact four requested lines";
+    });
+
+    await runScenario("[#22377] read.expands_home_and_decodes_file_urls", async (env) => {
+      const file = join(env.home, "report #100%.txt");
+      writeFileSync(file, "home");
+      await expectRead(env, "~/report #100%.txt", "home");
+      await expectRead(env, pathToFileURL(file).href, "home");
+      return "home expansion and URL decoding reached the same file";
+    });
+
+    await runScenario("[#22380] read.stops_at_the_requested_line_limit", async (env) => {
+      await readBatch14(env, "first\nsecond\n\nfourth", "first\nsecond\n\n[2 more lines in file. Use offset=3 to continue.]", { limit: 2 });
+      return "a small limit ended before the blank third line";
+    });
+
+    await runScenario("[#22381] file_tools_report_a_missing_path_consistently", async (env) => {
+      const path = join(env.cwd, "missing");
+      const read = await invoke(env, "read", { path });
+      const ls = await invoke(env, "ls", { path });
+      assert(read.event.isError === true && read.text.includes("ENOENT") && read.text.includes(path), read.text);
+      assert(ls.event.isError === true && ls.text.includes(path), ls.text);
+      assert(!existsSync(path), "tool created the missing path");
+      return "both requests reported the missing path";
+    });
+
+    await runScenario("[#22382] ls.rejects_a_real_file_as_a_listing_path", async (env) => {
+      const path = join(env.cwd, "data.txt");
+      writeFileSync(path, "content");
+      const { event, text } = await invoke(env, "ls", { path });
+      assert(event.isError === true && /not a directory/i.test(text) && text.includes(path), text);
+      return "listing a regular file reported the directory error";
+    });
+
+    await runScenario("[#22397] read.preserves_cr_and_terminal_newline", async (env) => {
+      await readBatch14(env, "first\r\nsecond\rliteral\nlast\r\n", "first\r\nsecond\rliteral\nlast\r\n");
+      return "CRLF, embedded CR, and the terminal newline were preserved byte for byte";
+    });
+
+    await runScenario("[#22398] read.distinguishes_empty_file_from_empty_line", async (env) => {
+      const path = "fixture.txt";
+      writeFileSync(join(env.cwd, path), "");
+      const empty = await invoke(env, "read", { path });
+      assert(empty.event.isError === false, empty.text);
+      deepStrictEqual((empty.event.result as { content: Array<Record<string, unknown>> }).content,
+        [{ type: "text", text: "" }]);
+      writeFileSync(join(env.cwd, path), "\n");
+      const blank = await invoke(env, "read", { path });
+      assert(blank.event.isError === false, blank.text);
+      deepStrictEqual((blank.event.result as { content: Array<Record<string, unknown>> }).content,
+        [{ type: "text", text: "\n" }]);
+      return "an empty file and one terminated empty line produced different results";
+    });
+
+    await runScenario("[#22399] read.preserves_utf8_split_across_read_chunks", async (env) => {
+      const line = "x".repeat(16_383) + "😀" + "é".repeat(8200);
+      await readBatch14(env, "header\n" + line + "\n", line + "\n", { offset: 2 });
+      return "a long line spanning read buffers preserved its multibyte characters";
+    });
+
+    await runScenario("[#22402] read.reports_a_missing_intermediate_directory", async (env) => {
+      const path = "missing-parent/child.txt";
+      const { event, text } = await invoke(env, "read", { path });
+      assert(event.isError === true && text.includes("ENOENT") && text.includes(path), text);
+      assert(!existsSync(join(env.cwd, "missing-parent")), "read created a directory");
+      return "read reported the complete missing path";
+    });
+
+    await runScenario("[#22423] read.reports_utf8_byte_counts_in_truncation", async (env) => {
+      const line = "界".repeat(10_000);
+      const details = await readBatch14(env, line + "\n" + line, line +
+        "\n\n[Showing lines 1-1 of 2 (50.0KB limit). Use offset=2 to continue.]");
+      const truncation = details?.truncation as Record<string, unknown>;
+      deepStrictEqual(truncation.totalBytes, 60_001);
+      deepStrictEqual(truncation.outputBytes, 30_000);
+      return "the truncation details counted three bytes per code point";
+    });
+
+    await runScenario("[#22425] read.truncation_ignores_a_terminal_newline_in_total_lines", async (env) => {
+      const input = "row\n".repeat(2000);
+      const details = await readBatch14(env, input, input);
+      deepStrictEqual(details, undefined);
+      return "the final newline did not add a phantom line at the truncation threshold";
+    });
+
+    await runScenario("[#22426] read.keeps_the_head_under_the_line_cap", async (env) => {
+      const lines = Array.from({ length: 2003 }, (_, index) => "record-" + (index + 1));
+      const details = await readBatch14(env, lines.join("\n"), lines.slice(0, 2000).join("\n") +
+        "\n\n[Showing lines 1-2000 of 2003. Use offset=2001 to continue.]");
+      const truncation = details?.truncation as Record<string, unknown>;
+      deepStrictEqual([truncation.truncatedBy, truncation.outputLines], ["lines", 2000]);
+      return "the line-capped head retained the complete first 2000 records";
+    });
+
+    await runScenario("[#22429] read.reports_when_the_first_line_exceeds_the_byte_cap", async (env) => {
+      const input = "界".repeat(18_000) + "\nunreachable";
+      const details = await readBatch14(env, input,
+        "[Line 1 is 52.7KB, exceeds 50.0KB limit. Use bash: sed -n '1p' fixture.txt | head -c 51200]");
+      deepStrictEqual((details?.truncation as Record<string, unknown>).firstLineExceedsLimit, true);
+      return "an oversized first line gave an explicit extraction command";
+    });
+
+    await runScenario("[#22430] read.formats_an_oversized_line_in_mebibytes", async (env) => {
+      await readBatch14(env, "x".repeat(1_572_864),
+        "[Line 1 is 1.5MB, exceeds 50.0KB limit. Use bash: sed -n '1p' fixture.txt | head -c 51200]");
+      return "the line size and byte ceiling used the upstream display units";
+    });
+
+    await runScenario("[#23948] read.streaming_and_whole_file_agree_on_an_unterminated_tail", async (env) => {
+      const lines = Array.from({ length: 2320 }, (_, index) => index + "\t🧪");
+      const input = lines.join("\n");
+      for (const [offset, limit] of [[2000, 10], [2318, 10], [2320, 1]]) {
+        const end = Math.min(offset - 1 + limit, lines.length);
+        const more = end < lines.length
+          ? "\n\n[" + (lines.length - end) + " more lines in file. Use offset=" + (end + 1) + " to continue.]"
+          : "";
+        await readBatch14(env, input, lines.slice(offset - 1, end).join("\n") + more, { offset, limit });
+      }
+      return "all three live read windows agreed with the original file";
+    });
+
+    await runScenario("[#23952] read.continuation_walks_past_blank_lines", async (env) => {
+      const input = "skip\none\n\ntwo\nthree\nfour";
+      await readBatch14(env, input, "one\n\n\n[3 more lines in file. Use offset=4 to continue.]", { offset: 2, limit: 2 });
+      await readBatch14(env, input, "two\nthree\nfour", { offset: 4, limit: 3 });
+      return "resuming from the returned offset began immediately after the blank line";
+    });
+
+    await runScenario("[#23953] read.truncates_a_large_window_at_the_line_cap", async (env) => {
+      const lines = Array.from({ length: 2200 }, (_, index) => "r" + (index + 1));
+      await readBatch14(env, lines.join("\n"), lines.slice(100, 2100).join("\n") +
+        "\n\n[Showing lines 101-2100 of 2200. Use offset=2101 to continue.]", { offset: 101 });
+      return "the 2000-line cap applied from a noninitial offset";
+    });
+
+    await runScenario("[#23965] edit.repairs_all_three_supported_legacy_argument_shapes", async (env) => {
+      const edits = { oldText: "before", newText: "after" };
+      const fixtures = {
+        "serialized.txt": { edits: JSON.stringify([edits]) },
+        "object.txt": { edits },
+        "legacy.txt": edits,
+      };
+      for (const [path, args] of Object.entries(fixtures)) {
+        seedPaths(env.cwd, { [path]: "\uFEFFbefore\r\npreserved\r\n" });
+        const result = await invoke(env, "edit", { path, ...args });
+        assert(result.event.isError === false && result.text.includes("Successfully replaced 1 block(s)"), result.text);
+        deepStrictEqual(readFileSync(join(env.cwd, path), "utf8"), "\uFEFFafter\r\npreserved\r\n");
+      }
+      return "string, object, and top-level edit inputs made the same byte-exact replacement";
+    });
+
+    await runScenario("[#19519] edit.rejects_primitive_input_without_changing_a_file", async (env) => {
+      const path = join(env.cwd, "kept.txt");
+      writeFileSync(path, "before");
+      for (const args of ["null", "17", '"edit"']) {
+        const { event, text } = await invoke(env, "edit", args);
+        assert(event.isError === true && /validation|argument|invalid/i.test(text), text);
+        deepStrictEqual(readFileSync(path, "utf8"), "before");
+      }
+      return "primitive arguments failed before a mutation";
+    });
+
+    await runScenario("[#22051] edit.rejects_an_exact_directory_before_considering_its_sibling", async (env) => {
+      const path = "sprint\u00a0notes";
+      seedPaths(env.cwd, { "sprint notes": "before" });
+      mkdirSync(join(env.cwd, path));
+      const { event, text, details } = await invoke(env, "edit", {
+        path, edits: [{ oldText: "before", newText: "after" }],
+      });
+      assert(event.isError === true && /EISDIR|directory|regular file/i.test(text), text);
+      assert(details?.diff === undefined, "an inaccessible edit produced a diff");
+      deepStrictEqual(readFileSync(join(env.cwd, "sprint notes"), "utf8"), "before");
+      return "edit stopped at the exact directory and produced no preview or sibling mutation";
+    });
+
+    await runScenario("[#23969] edit.serializes_the_symlink_and_canonical_operands", async (env) => {
+      await checkMutationOrder(env, { path: "alias.txt", tool: "edit" });
+      return "both edits survived the ordered rename and the symbolic link stayed intact";
+    });
+
+    await runScenario("[#23934] read.tries_alternate_paths_in_order_until_the_first_hit", async (env) => {
+      const input = "café\u00a0'notes'.txt";
+      const nfd = input.normalize("NFD");
+      const asciiSpaces = nfd.replace("\u00a0", " ");
+      const curly = asciiSpaces.replaceAll("'", "’");
+      seedPaths(env.cwd, { [input]: "original", [nfd]: "normalized", [curly]: "last" });
+      await expectRead(env, input, "original");
+      rmSync(join(env.cwd, input));
+      await expectRead(env, input, "normalized");
+      rmSync(join(env.cwd, nfd));
+      await expectRead(env, input, "last");
+      return "literal and canonical spellings were tried before the quote and space fallback";
+    });
+
+    await runScenario("[#23935] read.considers_the_next_spelling_after_a_missing_one", async (env) => {
+      const written = "report\u00a0next.md";
+      const alternate = join(env.cwd, "report next.md");
+      seedPaths(env.cwd, { [written]: "exact", "report next.md": "alternate" });
+      const gate = pauseFileOperation(env, "lookup", alternate);
+      // If resolution touches the alternate at all, the fixture will record it.
+      gate.afterAbort();
+      await expectRead(env, written, "exact");
+      assert(!existsSync(join(env.cwd, "io-started")), "lookup probed an alternate after the exact hit");
+      return "the exact hit stopped resolution before the next filesystem probe";
+    });
+
+    await runScenario("[#22055] search_reports_a_failed_fallback_probe_under_the_resolved_name", async (env) => {
+      const path = "folder\u3000name/child";
+      const alternative = join(env.cwd, "folder name");
+      mkdirSync(alternative, { mode: 0o000 });
+      try {
+        // Keep the exact spelling absent, so the second probe hits EACCES.
+        for (const [name, args] of [["grep", { pattern: "needle" }], ["find", { pattern: "*" }], ["ls", {}]] as const) {
+          const result = await invoke(env, name, { path, ...args });
+          assert(result.event.isError === true && /EACCES|permission denied/i.test(result.text), result.text);
+          assert(result.text.includes("folder name"), result.text);
+        }
+      } finally {
+        chmodSync(alternative, 0o700);
+      }
+      return "permission errors identified the failed fallback spelling";
+    });
+
+    await runScenario("[#22039] find.only_reports_a_limit_after_observing_one_extra_match", async (env) => {
+      env.env.PI_OFFLINE = "1";
+      seedPaths(env.cwd, { "a.md": "", "b.md": "", "c.txt": "" });
+      let result = await invoke(env, "find", { pattern: "*.md", limit: 2 });
+      assert(result.event.isError === false, result.text);
+      deepStrictEqual(result.text.split("\n").sort(), ["a.md", "b.md"]);
+      deepStrictEqual(result.details?.resultLimitReached, undefined);
+      seedPaths(env.cwd, { "d.md": "" });
+      result = await invoke(env, "find", { pattern: "*.md", limit: 2 });
+      assert(result.event.isError === false && result.text.includes("2 results limit reached"), result.text);
+      deepStrictEqual(result.details?.resultLimitReached, 2);
+      return "one extra matching file triggered the result notice while the nonmatch did not";
+    });
+
+    await runScenario("[#22379] find.includes_symlink_entries_without_walking_their_targets", async (env) => {
+      env.env.PI_OFFLINE = "1";
+      seedPaths(env.cwd, { "original/secret.txt": "", "visible.txt": "" });
+      symlinkSync("original", join(env.cwd, "alias"));
+      symlinkSync("visible.txt", join(env.cwd, "second.txt"));
+      const result = await invoke(env, "find", { pattern: "**" });
+      assert(result.event.isError === false, result.text);
+      const entries = result.text.split("\n");
+      assert(entries.includes("alias/") || entries.includes("alias"), result.text);
+      assert(entries.includes("second.txt") && entries.includes("original/secret.txt"), result.text);
+      assert(!entries.includes("alias/secret.txt"), result.text);
+      return "the directory alias was listed without traversing its contents";
+    });
+
+    await runScenario("[#22002] bash.reports_the_configured_executable_that_failed_to_spawn", async (env) => {
+      const path = join(env.root, "broken-shell");
+      writeFileSync(path, "#!/no-such-interpreter\n", { mode: 0o700 });
+      writeFileSync(join(env.agentDir, "settings.json"), JSON.stringify({ shellPath: path }));
+      const { event, text } = await invoke(env, "bash", { command: ": > invoked" });
+      assert(event.isError === true && /ENOENT|not found|spawn/i.test(text), text);
+      assert(!existsSync(join(env.cwd, "invoked")), "command executed through a fallback shell");
+      return "an executable with a missing interpreter failed before the command ran";
+    });
+
+    await runScenario("[#22003] bash.passes_configured_shell_path_and_command_to_process_launch", async (env) => {
+      const shell = join(env.home, "special shell");
+      const log = join(env.root, "argv");
+      env.env.SHELL_ARGV = log;
+      writeFileSync(shell, '#!/bin/sh\nprintf "%s\\n" "$@" > "$SHELL_ARGV"\nexec /bin/bash "$@"\n', { mode: 0o700 });
+      writeFileSync(join(env.agentDir, "settings.json"), JSON.stringify({ shellPath: shell }));
+      const command = "printf '%s' 'left; right'";
+      const { event, text } = await invoke(env, "bash", { command });
+      assert(event.isError === false, text);
+      deepStrictEqual(text, "left; right");
+      deepStrictEqual(readFileSync(log, "utf8"), "-c\n" + command + "\n");
+      return "the configured shell received the complete command as a single argument";
+    });
+
+    await runScenario("[#22007] bash.prepends_configured_exports_to_the_command", async (env) => {
+      writeFileSync(join(env.agentDir, "settings.json"), JSON.stringify({ shellCommandPrefix: "export STEP=setup" }));
+      const { event, text } = await invoke(env, "bash", { command: "/bin/sh -c 'printf %s \"$STEP\"'" });
+      assert(event.isError === false, text);
+      deepStrictEqual(text, "setup");
+      return "the nested shell inherited the variable exported by the prefix";
+    });
+
+    await runScenario("[#22403] bash.combines_the_working_directory_with_environment_overrides", async (env) => {
+      const cwd = join(env.cwd, "sub directory");
+      mkdirSync(cwd);
+      env.env.MITO_TEST_CONTEXT = "override value";
+      const output = await invokeInWorkspace(env, cwd, "bash", { command: 'printf "%s\\n" "$PWD" "$MITO_TEST_CONTEXT"' });
+      deepStrictEqual(output, cwd + "\noverride value\n");
+      return "the shell observed both the explicit workspace and the inherited test override";
+    });
+
+    await runScenario("[#22406] bash.combines_stdout_and_stderr_in_write_order", async (env) => {
+      const { event, text } = await invoke(env, "bash", {
+        command: "printf 'one\\n'; printf 'two\\n' >&2; printf 'three\\n'; printf 'four\\n' >&2",
+      });
+      assert(event.isError === false, text);
+      deepStrictEqual(text, "one\ntwo\nthree\nfour\n");
+      return "alternating writes from both streams arrived byte for byte";
+    });
+
+    await runScenario("[#22407] bash.decodes_utf8_split_between_output_writes", async (env) => {
+      const { event, text } = await invoke(env, "bash", {
+        command: "printf '\\360\\237'; sleep 0.08; printf '\\247'; sleep 0.08; printf '\\252\\n' >&2",
+      });
+      assert(event.isError === false, text);
+      deepStrictEqual(text, "🧪\n");
+      return "a four-byte character split across stdout and stderr survived decoding";
+    });
+
+    await runScenario("[#22409] bash.returns_nonzero_exit_as_an_rpc_result", async (env) => {
+      const result = await invokeUserBash(env, "printf 'seen\\n'; exit 37");
+      deepStrictEqual([result.output, result.exitCode, result.cancelled], ["seen\n", 37, false]);
+      return "the RPC completed with stdout and the nonzero process exit code";
+    });
+
+    await runScenario("[#22410] bash.reports_signal_exit_and_keeps_partial_output", async (env) => {
+      const { event, text } = await invoke(env, "bash", { command: "printf survives; kill -TERM $$" });
+      assert(event.isError === true, text);
+      deepStrictEqual(text, "survives\n\nCommand exited with code 143");
+      return "the tool retained partial output and the conventional SIGTERM exit code";
+    });
+
+    await runScenario("[#22411] bash.times_out_a_real_process_after_retaining_output", async (env) => {
+      const { event, text } = await invoke(env, "bash", { command: "printf 'running'; exec sleep 30", timeout: 0.25 });
+      assert(event.isError === true && text.startsWith("running") &&
+        text.endsWith("Command timed out after 0.25 seconds"), text);
+      return "the tool retained the output produced before the timeout";
+    });
+
+    await runScenario("[#22417] bash.does_not_spill_at_the_exact_byte_threshold", async (env) => {
+      const { event, text, details } = await invoke(env, "bash", {
+        command: "head -c 51200 /dev/zero | tr '\\000' z",
+      });
+      assert(event.isError === false, text.slice(-160));
+      deepStrictEqual(text, "z".repeat(51_200));
+      deepStrictEqual(details?.fullOutputPath, undefined);
+      return "exactly 50 KiB produced neither truncation text nor a spill";
+    });
+
+    const assertBatch14Spill = (details: Record<string, unknown> | undefined, expected: Buffer) => {
+      const path = details?.fullOutputPath;
+      assert(typeof path === "string" && existsSync(path), JSON.stringify(details));
+      spillFilesToClean.add(path);
+      deepStrictEqual(readFileSync(path), expected);
+    };
+
+    await runScenario("[#22418] bash.spill_preserves_unsanitized_process_bytes", async (env) => {
+      const content = Buffer.from("\x1b[31mred\x1b[0m\r\n" + "é".repeat(26_000) + "\n", "utf8");
+      writeFileSync(join(env.cwd, "raw.txt"), content);
+      const { event, text, details } = await invoke(env, "bash", { command: "cat raw.txt" });
+      assert(event.isError === false && text.includes("Full output:"), text.slice(-160));
+      assertBatch14Spill(details, content);
+      return "the oversized raw spill kept its ANSI bytes, CRLF, and UTF-8 bytes";
+    });
+
+    await runScenario("[#22419] bash.keeps_a_complete_spill_when_the_process_times_out", async (env) => {
+      const input = "é output\n".repeat(7000);
+      seedPaths(env.cwd, { "spill-source.txt": input });
+      const { event, text, details } = await invoke(env, "bash", {
+        command: "cat spill-source.txt; exec sleep 30", timeout: 1,
+      });
+      assert(event.isError === true && text.includes("Command timed out after 1 seconds") &&
+        text.includes("Full output:"), text.slice(-260));
+      assertBatch14Spill(details, Buffer.from(input));
+      return "the timeout diagnostic pointed to the complete pre-timeout output";
+    });
+
+    await runScenario("[#22421] bash.spills_the_complete_large_output_over_multiple_chunks", async (env) => {
+      const input = "λ".repeat(480) + "\nshort tail\n";
+      const content = input.repeat(250);
+      seedPaths(env.cwd, { "source": content });
+      const { event, text, details } = await invoke(env, "bash", { command: "cat source" });
+      assert(event.isError === false && text.includes("short tail\n") && text.includes("Full output:"), text.slice(-160));
+      assertBatch14Spill(details, Buffer.from(content));
+      return "the complete byte-limited spill preserved every output chunk";
+    });
+
+    await runScenario("[#22422] bash.spills_every_line_when_only_the_line_cap_is_crossed", async (env) => {
+      const lines = Array.from({ length: 2051 }, (_, index) => "row-" + (index + 1));
+      seedPaths(env.cwd, { "source": lines.join("\n") });
+      const { event, text, details } = await invoke(env, "bash", { command: "cat source" });
+      assert(event.isError === false && text.startsWith("row-52\n") &&
+        text.includes("[Showing lines 52-2051 of 2051. Full output:"), text.slice(-180));
+      assertBatch14Spill(details, Buffer.from(lines.join("\n")));
+      return "the line cap kept the last 2000 rows and the spill retained the unterminated final row";
+    });
+
+    await runScenario("[#21318] rpc_bash.strips_a_color_reset_split_inside_its_parameters", async (env) => {
+      const result = await invokeUserBash(env, "printf '\\033[31mred\\033[0'; sleep 0.1; printf 'm plain'");
+      deepStrictEqual(result.output, "red plain");
+      return "the RPC output sanitizer combined the split reset";
+    });
+
+    await runScenario("[#21319] rpc_bash.strips_a_color_code_split_immediately_after_escape", async (env) => {
+      const result = await invokeUserBash(env, "printf 'a\\033'; sleep 0.1; printf '[32mb\\033[0mc'");
+      deepStrictEqual(result.output, "abc");
+      return "an escape byte at the end of a chunk started the sequence in the next chunk";
+    });
+
+    await runScenario("[#21588] bash.reports_shell_runtime_without_counting_the_background_wait", async (env) => {
+      const pidPath = join(env.cwd, "ticker.pid");
+      try {
+        const { event, text } = await invoke(env, "bash", {
+          command: "bash -c 'while :; do echo running; sleep 0.05; done' & echo $! > ticker.pid; sleep 0.3; exit 4", timeout: 2,
+        });
+        const timing = text.match(/The shell exited with code 4 after ([\d.]+) seconds/);
+        assert(event.isError === true && timing && Number(timing[1]) >= 0.2 && Number(timing[1]) < 1.8, text);
+      } finally {
+        await stopFixtureProcess(pidPath);
+      }
+      return "the reported shell duration covered its runtime and excluded the surviving child's wait";
+    });
+
+    await runScenario("[#23981] bash.returns_the_same_combined_stream_to_programmatic_callers", async (env) => {
+      const command = "printf out; printf err >&2";
+      const direct = await invoke(env, "bash", { command });
+      const result = await invokeUserBash(env, command);
+      assert(direct.event.isError === false, direct.text);
+      deepStrictEqual([direct.text, result.output, result.truncated, result.exitCode], ["outerr", "outerr", false, 0]);
+      return "the tool and shell RPC received the same ordered combined output";
+    });
+
+    const checkBatch14Image = async (env: IsolatedEnv, path: string, bytes: Uint8Array,
+      mime: string, expectedSize?: { width: number; height: number }) => {
+      writeFileSync(join(env.cwd, path), bytes);
+      const { event, text, messages, details } = await invoke(env, "read", { path });
+      assert(event.isError === false, text);
+      const images = findImagePayloads(messages, mime);
+      deepStrictEqual(countImageBlocks(messages), 1);
+      deepStrictEqual(images.length, 1);
+      const content = (event.result as { content: Array<Record<string, unknown>> }).content;
+      deepStrictEqual(content.filter(block => block.type === "image"),
+        [{ type: "image", mimeType: mime, data: images[0] }]);
+      const decoded = Buffer.from(images[0], "base64");
+      if (expectedSize) {
+        deepStrictEqual(parseImageDimsFromBytes(decoded), expectedSize);
+      } else {
+        deepStrictEqual(decoded, Buffer.from(bytes));
+      }
+      return { text, details, decoded };
+    };
+
+    await runScenario("[#23907] read.keeps_supported_png_and_gif_payloads_unchanged", async (env) => {
+      for (const [path, bytes, mime] of [
+        ["grid.bin", createSolidRgbPng(8, 6, 90, 40, 10), "image/png"],
+        ["icon.bin", createMinimalGif89a(2, 3), "image/gif"],
+      ] as const) {
+        const { text } = await checkBatch14Image(env, path, bytes, mime);
+        deepStrictEqual(text, "Read image file " + path + " [" + mime + "]");
+      }
+      return "both supported formats reached the model with their original bytes";
+    });
+
+    await runScenario("[#23897] read.keeps_a_small_upright_jpeg_byte_for_byte", async (env) => {
+      const { text } = await checkBatch14Image(env, "tile.jpg", createMinimalBaselineJpeg(13, 17), "image/jpeg");
+      deepStrictEqual(text, "Read image file tile.jpg [image/jpeg]");
+      return "the normalizer passed through a small JPEG without a conversion or resize note";
+    });
+
+    await runScenario("[#23487] read.keeps_an_upright_webp_within_the_inline_limits", async (env) => {
+      const { text } = await checkBatch14Image(env, "tile.webp", createMinimalWebpVp8l(4, 3), "image/webp");
+      deepStrictEqual(text, "Read image file tile.webp [image/webp]");
+      return "the in-bounds WebP passed through with its actual MIME type";
+    });
+
+    await runScenario("[#23491] read.rounds_half_up_when_downscaling_an_image", async (env) => {
+      const width = 4000;
+      const height = 9;
+      const { text } = await checkBatch14Image(env, "half.png", createSolidRgbPng(width, height, 4, 5, 6),
+        "image/png", { width: 2000, height: 5 });
+      assert(text.includes("original 4000x9, displayed at 2000x5"), text);
+      return "the aspect calculation rounded 4.5 pixels to five";
+    });
+
+    await runScenario("[#23900] read.keeps_a_pixel_on_the_short_side_of_a_tall_image", async (env) => {
+      const { text } = await checkBatch14Image(env, "thin.png", createSolidRgbPng(1, 5000, 4, 5, 6),
+        "image/png", { width: 1, height: 2000 });
+      assert(text.includes("original 1x5000, displayed at 1x2000"), text);
+      return "the height cap kept the minimum valid width";
+    });
+
+    await runScenario("[#23903] read.uses_file_bytes_when_the_extension_indicates_another_image_type", async (env) => {
+      const bmp = await checkBatch14Image(env, "sample.webp", createTinyBmp1x1Red24bpp(), "image/png",
+        { width: 1, height: 1 });
+      assert(bmp.text.includes("Image converted from image/bmp to image/png"), bmp.text);
+      const png = await checkBatch14Image(env, "sample.jpg", createSolidRgbPng(2, 3, 4, 5, 6), "image/png");
+      deepStrictEqual(png.text, "Read image file sample.jpg [image/png]");
+      return "the real BMP was converted and the real PNG retained its bytes and MIME type";
+    });
+
+    await runScenario("[#23920] read.base64_matches_the_original_bytes_across_remainder_lengths", async (env) => {
+      const plain = createSolidRgbPng(8, 6, 4, 5, 6);
+      for (const remainder of [0, 1, 2]) {
+        const data = new Uint8Array((remainder + 3 - plain.length % 3) % 3);
+        const bytes = Buffer.concat([plain.subarray(0, 33), pngChunk("tEXt", data), plain.subarray(33)]);
+        deepStrictEqual(bytes.length % 3, remainder);
+        await checkBatch14Image(env, "base64.png", bytes, "image/png");
+      }
+      return "all three base64 padding cases decoded to exactly the input bytes";
+    });
+
+    await runScenario("[#23959] read.exposes_image_content_in_its_programmatic_result", async (env) => {
+      const path = "payload.dat";
+      writeFileSync(join(env.cwd, path), Buffer.from(TINY_1X1_PNG_B64, "base64"));
+      const result = await invokeProgrammaticTool(env, 'text(JSON.stringify(await tools.read({ path: "payload.dat" })));');
+      deepStrictEqual(result, {
+        type: "image", data: TINY_1X1_PNG_B64, mimeType: "image/png",
+        note: "Read image file payload.dat [image/png]",
+      });
+      return "the programmatic read returned the complete typed image block";
+    });
+
+    await runScenario("[#19804] attachment.omits_an_image_that_cannot_be_prepared_safely", async (env) => {
+      const path = join(env.cwd, "damaged.jpg");
+      writeFileSync(path, createCorruptJpegHeader(80, 90));
+      const result = await runCliPrompt(bin, env, mock, ["examine", "@" + path]);
+      deepStrictEqual(result.code, 0);
+      assert(result.requests.length === 1, "missing prompt request");
+      const messages = result.requests[0].messages;
+      deepStrictEqual(countImageBlocks(messages), 0);
+      const user = messages.filter(message => message.role === "user").map(message => extractMessageText(message.content)).join("\n");
+      assert(user.includes("examine") && /Image omitted/i.test(user), user);
+      return "the request retained the prompt and omitted a structurally corrupt attachment";
+    });
+
+    await runScenario("[#23489] read.rejects_passthrough_under_the_wrong_image_type", async (env) => {
+      const actual = createMinimalWebpVp8l(4, 3);
+      const { text } = await checkBatch14Image(env, "webp.png", actual, "image/webp");
+      deepStrictEqual(text, "Read image file webp.png [image/webp]");
+      return "the source bytes reached the model only under their detected WebP type";
+    });
+
+    await runScenario("[#23495] read.leaves_resize_and_conversion_notes_unset_for_an_unchanged_image", async (env) => {
+      const bytes = createSolidRgbPng(20, 12, 4, 5, 6);
+      const { text, details } = await checkBatch14Image(env, "unchanged.png", bytes, "image/png");
+      deepStrictEqual(text, "Read image file unchanged.png [image/png]");
+      deepStrictEqual(details, undefined);
+      return "an unchanged size and format produced no resize or conversion metadata";
+    });
+
+    await runScenario("[#23904] read.converts_bmp_to_a_provider_supported_png", async (env) => {
+      const { text, decoded } = await checkBatch14Image(env, "bitmap.dat", createTinyBmp1x1Red24bpp(),
+        "image/png", { width: 1, height: 1 });
+      assertPngMagic(decoded, "bitmap.dat");
+      assert(text.includes("Image converted from image/bmp to image/png"), text);
+      return "the emitted bytes were a real PNG with the BMP's original dimensions";
+    });
+
+
+    await runScenario("[#23971] writes_to_a_new_file_serialize_across_a_symlinked_parent", async (env) => {
+      mkdirSync(join(env.cwd, "real"));
+      const alias = join(env.cwd, "alias");
+      symlinkSync("real", alias);
+      const target = join(env.cwd, "real/new.txt");
+      const other = join(env.cwd, "separate.txt");
+      const gate = pauseFileOperation(env, "rename", "new.txt", 15_000);
+      const id = "serialize-new";
+      const running = runToolCalls(bin, env, mock, [{ id, name: "codemode", args: { code: [
+        "return await Promise.all([",
+        "  tools.write({ path: 'alias/new.txt', content: 'first' }),",
+        "  tools.write({ path: 'real/new.txt', content: 'second' }),",
+        "  tools.write({ path: 'separate.txt', content: 'ready' }),",
+        "]);",
+      ].join("\n") } }], { mode: "json", timeoutMs: 45_000 }, ["--codemode"]);
+      void running.catch(() => {});
+      try {
+        await gate.beforeAbort();
+        await waitForFixture(() => existsSync(other), "unrelated write", 15_000);
+        assert(!existsSync(target), "an alias write reached the destination while its predecessor was paused");
+      } finally {
+        gate.afterAbort();
+        await running.catch(() => {});
+      }
+      const outcome = await running;
+      assert(getToolEndDetails(outcome.jsonEvents, id).event.isError === false, outcome.toolTextById.get(id)!);
+      deepStrictEqual(readFileSync(target, "utf8"), "second");
+      deepStrictEqual(readlinkSync(alias), "real");
+      return "a new file used one mutation queue through a symlinked or canonical parent";
+    });
+
+    await runScenario("[#22414] bash.reports_launch_failure_for_a_directory_configured_as_the_shell", async (env) => {
+      const shell = join(env.home, "directory shell");
+      mkdirSync(shell);
+      writeFileSync(join(env.agentDir, "settings.json"), JSON.stringify({ shellPath: shell }));
+      const { event, text } = await invoke(env, "bash", { command: ": > unexpected" });
+      assert(event.isError === true && text === "Failed to spawn shell command", text);
+      assert(!existsSync(join(env.cwd, "unexpected")), "the invalid shell ran a command");
+      return "the tool rejected a configured directory in place of an executable shell";
+    });
+
+    await runScenario("[#22000] bash.retains_the_complete_spill_on_timeout_and_abort", async (env) => {
+      const content = Buffer.from("prelude\n" + "line\n".repeat(3000) + "tail\n");
+      writeFileSync(join(env.cwd, "output"), content);
+      const timed = await invoke(env, "bash", { command: "cat output; exec sleep 30", timeout: 1 });
+      assert(timed.event.isError === true && timed.text.includes("Command timed out") && timed.text.includes("Full output:"), timed.text.slice(-250));
+      assertBatch14Spill(timed.details, content);
+      const signalPath = join(env.cwd, "output-written");
+      const aborted = await runRpcAbortToolScenario(bin, env, mock, {
+        id: "abort-spill",
+        name: "bash",
+        args: { command: "cat output; : > output-written; exec sleep 30" },
+      }, () => waitForFixture(() => existsSync(signalPath), "Bash output to finish"));
+      const result = aborted.toolEnd.result as { details?: Record<string, unknown> };
+      assert(aborted.toolEnd.isError === true && aborted.text.includes("Command aborted") &&
+        aborted.text.includes("Full output:"), aborted.text.slice(-250));
+      assertBatch14Spill(result.details, content);
+      return "timeout and cancellation each exposed a byte-exact spill file";
+    });
+
+    await runScenario("[#23987] bash.spills_beyond_default_limits_without_losing_any_stream_bytes", async (env) => {
+      const lines = Array.from({ length: 2500 }, (_, index) => "λ " + index.toString().padStart(4, "0"));
+      const input = lines.join("\n") + "\n";
+      seedPaths(env.cwd, { "stdout": lines.slice(0, 1800).join("\n") + "\n", "stderr": lines.slice(1800).join("\n") + "\n" });
+      const { event, text, details } = await invoke(env, "bash", { command: "cat stdout; cat stderr >&2" });
+      assert(event.isError === false && text.startsWith("λ 0500\n") && text.includes("λ 2499\n"), text.slice(-200));
+      assertBatch14Spill(details, Buffer.from(input));
+      return "the combined spill kept every byte from the two shell streams";
+    });
+
+    await runScenario("[#21949] reads_preserve_text_blocks_when_no_image_is_present", async (env) => {
+      const content = "first\n\n🐚\n  last  \n";
+      seedPaths(env.cwd, { "text.png": content });
+      const { event, text, messages } = await invoke(env, "read", { path: "text.png" });
+      assert(event.isError === false, text);
+      deepStrictEqual((event.result as { content: unknown[] }).content, [{ type: "text", text: content }]);
+      deepStrictEqual(text, content);
+      deepStrictEqual(countImageBlocks(messages), 0);
+      return "the non-image result retained its whitespace and text block";
+    });
+
+    await runScenario("[#23500] read.reports_an_image_preparation_failure_without_an_attachment", async (env) => {
+      const path = "truncated.bmp";
+      const short = createTinyBmp1x1Red24bpp().subarray(0, 55);
+      writeFileSync(join(env.cwd, path), short);
+      const { event, text, messages } = await invoke(env, "read", { path });
+      assert(event.isError === false && text.includes("Image omitted:"), text);
+      deepStrictEqual(countImageBlocks(messages), 0);
+      const blocks = (event.result as { content: Array<{ type: string }> }).content;
+      deepStrictEqual(blocks.map(block => block.type), ["text"]);
+      return "the missing bitmap pixel produced an omission note and no attachment";
+    });
+
+    await runScenario("[#23492] read.does_not_enlarge_an_image_with_a_one_pixel_side", async (env) => {
+      const bytes = createSolidRgbPng(1, 17, 60, 25, 16);
+      const { text } = await checkBatch14Image(env, "stripe.png", bytes, "image/png");
+      deepStrictEqual(text, "Read image file stripe.png [image/png]");
+      return "the image retained its one-pixel width and original encoded data";
+    });
 
   } finally {
     mock.stop();
