@@ -126,12 +126,11 @@ pub fn init_chord_schema(db: marrow.cyto_sqlite.Db, outbox_enabled: bool) -> (i6
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ChordError }
 {
-    match try db.exec(
-        "CREATE TABLE IF NOT EXISTS chord_store_schema (
-            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-            version INTEGER NOT NULL CHECK (version >= 0)
-        ) STRICT;
-        CREATE TABLE IF NOT EXISTS chord_meta (
+    // store/schema.ts — bootstrap and all pending steps share a transaction.
+    // In particular, the host index must not be created before v3 adds host.
+    let flag: i64 = if outbox_enabled { 1 } else { 0 }
+    let migrations: Vec<SqliteMigration> = [
+        SqliteMigration.new(1u64, ["CREATE TABLE IF NOT EXISTS chord_meta (
             singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
             last_seq INTEGER NOT NULL,
             next_id INTEGER NOT NULL,
@@ -154,17 +153,10 @@ pub fn init_chord_schema(db: marrow.cyto_sqlite.Db, outbox_enabled: bool) -> (i6
             meta TEXT,
             revision INTEGER NOT NULL,
             version INTEGER NOT NULL,
-            fingerprint TEXT NOT NULL,
-            host TEXT
+            fingerprint TEXT NOT NULL
         ) STRICT;
         CREATE UNIQUE INDEX IF NOT EXISTS chord_documents_live
             ON chord_documents (owner, namespace, kind, key) WHERE retired_at IS NULL;
-        CREATE INDEX IF NOT EXISTS chord_documents_address
-            ON chord_documents (owner, namespace, kind, key, created_at);
-        CREATE INDEX IF NOT EXISTS chord_documents_scope
-            ON chord_documents (owner, namespace, id);
-        CREATE INDEX IF NOT EXISTS chord_documents_host
-            ON chord_documents (host) WHERE host IS NOT NULL;
         CREATE TABLE IF NOT EXISTS chord_revisions (
             document_id INTEGER NOT NULL,
             seq INTEGER NOT NULL,
@@ -173,52 +165,39 @@ pub fn init_chord_schema(db: marrow.cyto_sqlite.Db, outbox_enabled: bool) -> (i6
             content TEXT NOT NULL,
             PRIMARY KEY (document_id, seq)
         ) STRICT, WITHOUT ROWID;
-        CREATE INDEX IF NOT EXISTS chord_revisions_bases
-            ON chord_revisions (document_id, seq) WHERE kind = 'base';
         CREATE TABLE IF NOT EXISTS chord_outbox (
             seq INTEGER PRIMARY KEY,
             format INTEGER NOT NULL,
             next_id INTEGER NOT NULL,
             writes TEXT NOT NULL
-        ) STRICT;"
-    ) {
-        .Ok(_) => {}
-        .Err(e) => fail map_sql_err(e)
-    }
-
-    match try db.begin_immediate() {
-        .Ok(_) => {}
-        .Err(e) => fail map_sql_err(e)
-    }
-
-    let outbox_flag: i64 = if outbox_enabled { 1 } else { 0 }
-    let init_res = try {
-        let s1 = db.prepare("INSERT OR IGNORE INTO chord_store_schema (singleton, version) VALUES (1, ?1);")?
-        defer s1.finalize()
-        s1.bind_i64(1, STORE_SCHEMA)?
-        let _ = s1.step()?
-
-        let s2 = db.prepare("INSERT OR IGNORE INTO chord_meta (singleton, last_seq, next_id, outbox, outbox_floor) VALUES (1, 0, ?1, ?2, 0);")?
-        defer s2.finalize()
-        s2.bind_i64(1, FIRST_ID)?
-        s2.bind_i64(2, outbox_flag)?
-        let _ = s2.step()?
-
+        ) STRICT;
+        INSERT OR IGNORE INTO chord_meta (singleton, last_seq, next_id, outbox, outbox_floor)
+            VALUES (1, 0, $FIRST_ID, $flag, 0);"]),
+        SqliteMigration.new(2u64, ["CREATE INDEX IF NOT EXISTS chord_documents_address
+            ON chord_documents (owner, namespace, kind, key, created_at);
+        CREATE INDEX IF NOT EXISTS chord_documents_scope
+            ON chord_documents (owner, namespace, id);
+        CREATE INDEX IF NOT EXISTS chord_revisions_bases
+            ON chord_revisions (document_id, seq) WHERE kind = 'base';"]),
+        SqliteMigration.new(3u64, ["ALTER TABLE chord_documents ADD COLUMN host TEXT;
+        CREATE INDEX IF NOT EXISTS chord_documents_host
+            ON chord_documents (host) WHERE host IS NOT NULL;"]),
+        SqliteMigration.new(4u64, []),
+    ]
+    apply_sqlite_migrations(db, migrations.view_of(), "chord_store_schema")?
+    let meta: Result<Option<(i64, i64, bool)>, marrow.cyto_sqlite.SqlError> = try {
         let sel = db.prepare("SELECT last_seq, next_id, outbox FROM chord_meta WHERE singleton = 1;")?
         defer sel.finalize()
-        let _ = sel.step()?
-        let ls = sel.col_i64(0)
-        let nid = sel.col_i64(1)
-        let ob = sel.col_i64(2) != 0
-        db.commit()?
-        (ls, nid, ob)
-    }
-    match init_res {
-        .Ok(meta) => meta
-        .Err(e) => {
-            db.rollback()
-            fail map_sql_err(e)
+        if sel.step()? == .Row {
+            .Some((sel.col_i64(0), sel.col_i64(1), sel.col_i64(2) != 0))
+        } else {
+            .None
         }
+    }
+    match meta {
+        .Ok(.Some(row)) => row
+        .Ok(.None) => fail .Storage { msg: "missing chord metadata" }
+        .Err(e) => fail map_sql_err(e)
     }
 }
 
@@ -342,11 +321,17 @@ pub fn ChordStore.commit_series(mut store: ChordStore, commits: [SeriesCommit]) 
         let created_ids: Vec<i64> = []
         let outbox_tags: Vec<str> = []
 
-        for wi in 0..ws.len() {
-            let wr_res = try execute_write(store.db, cur_seq, mut cur_next_id, ws[wi], mut created_ids, mut outbox_tags)
-            match wr_res {
-                .Ok(_) => {}
-                .Err(e) => {
+        // Free live keys before creating their next incarnation. Preserve
+        // submission order within each group, including in the outbox.
+        for phase in 0..3u64 {
+            for wi in 0..ws.len() {
+                let order = match ws[wi] {
+                    .RetireDocument { .. } => 0u64
+                    .CreateDocument { .. } => 1u64
+                    _ => 2u64
+                }
+                if order != phase { continue }
+                if (try execute_write(store.db, cur_seq, mut cur_next_id, ws[wi], mut created_ids, mut outbox_tags)) is .Err(e) {
                     store.db.rollback()
                     fail e
                 }
@@ -597,6 +582,22 @@ priv fn execute_write(
             if db.changes() != 1 {
                 fail .NotFound { msg: "cannot retire document $document_id (missing or already retired)" }
             }
+            // The update, history cleanup and outbox entry share the series
+            // transaction. A later write failure restores the entire lifetime.
+            let cleanup = try {
+                let revisions = db.prepare(
+                    "DELETE FROM chord_revisions WHERE document_id = ?1
+                       AND EXISTS (SELECT 1 FROM chord_documents WHERE id = ?1 AND history != 'rewindable');"
+                )?
+                defer revisions.finalize()
+                revisions.bind_i64(1, document_id)?
+                let _ = revisions.step()?
+                let row = db.prepare("DELETE FROM chord_documents WHERE id = ?1 AND history = 'none';")?
+                defer row.finalize()
+                row.bind_i64(1, document_id)?
+                let _ = row.step()?
+            }
+            if cleanup is .Err(e) { fail map_sql_err(e) }
             outbox_tags.push("retire:$document_id")
         }
     }

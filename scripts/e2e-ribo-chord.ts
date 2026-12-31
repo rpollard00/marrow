@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 // Run from the workspace with Blood on PATH against a compiled daemon with RIBOD_BIN=/path/to/ribod bun run scripts/e2e-ribo-chord.ts.
 import { deepStrictEqual as eq, ok, rejects } from "node:assert/strict";
+import { Database } from "bun:sqlite";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
@@ -11,7 +12,7 @@ import { deflateRawSync, inflateRawSync } from "node:zlib";
 import { randomBytes, randomUUID } from "node:crypto";
 
 const IPC = { hello: 1, wire: 2, ping: 5, pong: 6 } as const;
-const W = { hello: 0, hold: 1, release: 2, call: 3, bound: 5, state: 6,
+const W = { hello: 0, hold: 1, release: 2, call: 3, abort: 4, bound: 5, state: 6,
   failed: 7, result: 8, error: 9, gone: 10, retry: 11, ack: 13, ping: 15,
   pong: 16, revoke: 17, event: 18, follow: 19, principal: 20 } as const;
 const WORKSPACE = ["pi.things.workspace", 1, "b5e0f084cdba4c33"] as const;
@@ -480,7 +481,22 @@ async function main() {
       eq((await c.inbox.read()).body, Buffer.of(0x81, 8));
     });
 
+    // link/ipc.test.ts — ordered binary messages and a disconnect mid-send.
+    // Exercise the native Unix header and CBOR checks before Wire dispatch.
+    const header = (kind: number, flags: number, length: number) => {
+      const bytes = ipc(kind, Buffer.alloc(0));
+      bytes[3] = flags;
+      bytes.writeUInt32LE(length, 8);
+      return bytes;
+    };
     for (const [name, frame] of [
+      ["unknown IPC type before its body arrives", header(7, 0, 4096)],
+      ["reserved IPC flag", header(IPC.wire, 2, 1)],
+      ["missing descriptor promised by IPC flags", header(3, 1, 32)],
+      ["IPC frame above the 16 MiB limit", header(IPC.wire, 0, 2 ** 24 + 1)],
+      ["negative CBOR capability mask", ipc(IPC.hello, Buffer.of(0x81, 0x20))],
+      ["truncated CBOR uint64", ipc(IPC.ping, Buffer.of(0x81, 0x1b, 1))],
+      ["indefinite CBOR ping tuple", ipc(IPC.ping, Buffer.of(0x9f, 1, 0xff))],
       ["bad IPC header", Buffer.alloc(12)],
       ["unknown IPC type", ipc(39, Buffer.of(0))],
       ["trailing CBOR bytes", ipc(IPC.ping, Buffer.of(0x81, 0, 0))],
@@ -659,7 +675,29 @@ async function main() {
       const principal = (json: string) => wire(W.principal, v(1), v(1), text(json));
       const withHoldPrincipal = (json: string) =>
         wire(W.hold, hold(1, PLACES).subarray(1, -1), v(1), text(json));
+      // link/message.test.ts — unknown kinds and flags, safe varints, optional
+      // Hold fields and bounded lists. link/values.test.ts — strict UTF-8 JSON
+      // where a value is owned. link/websocket.test.ts — isolate a bad peer.
+      const holdFlags = (flags: number, ...fields: Buffer[]) =>
+        wire(W.hold, hold(9, PLACES).subarray(1, -1), Buffer.of(flags), ...fields);
+      const holdPart = (params: Buffer) => wire(W.hold, v(9), text(PLACES[0]), v(1),
+        Buffer.from(PLACES[2], "hex"), params, text("local"), text("{}"), v(0));
       for (const [label, frame] of [
+        ["Principal shadowed by a numeric kind", principal('{"kind":"person","kind":42}')],
+        ["Hold principal shadowed by an escaped kind", withHoldPrincipal('{"kind":"person","k\\u0069nd":null}')],
+        ["unknown Wire kind after Hello", wire(21)],
+        ["unknown high Hold flag", holdFlags(128)],
+        ["Hold chain longer than 32", holdFlags(4, v(33), Buffer.alloc(33 * 16))],
+        ["truncated incarnation on Hold", holdFlags(2, Buffer.alloc(15))],
+        ["invalid JSON Hold parameters", holdPart(rawPart("["))],
+        ["invalid deflated Hold parameters", holdPart(rawPart("not JSON", true))],
+        ["invalid UTF-8 Hold parameters", holdPart(wire(6, Buffer.of(34, 255, 34)))],
+        ["unsafe eighth byte of a call ID", wire(W.call, v(2 ** 53), v(1), v(0), v(0))],
+        ["unterminated Follow generation", wire(W.follow, v(1), v(0), Buffer.alloc(8, 128))],
+        ["impossible Bound grant count", wire(W.bound, v(1), v(1), v(Number.MAX_SAFE_INTEGER), v(0), v(0))],
+        ["State missing a fresh generation", wire(W.state, v(1), v(1), v(0), v(2), v(1), v(0))],
+        ["Result with reserved payload bits", wire(W.result, v(1), v(5), part({}))],
+        ["invalid UTF-8 in a Wire error string", wire(W.error, v(1), v(3), Buffer.of(34, 255, 34))],
         ["plain malformed call JSON", wire(W.call, v(1), v(1), v(0), v(1), rawPart('{"id":'))],
         ["deflated malformed call JSON", wire(W.call, v(1), v(1), v(0), v(1), rawPart('{"id":', true))],
         ["non-object Principal", principal("null")],
@@ -679,6 +717,75 @@ async function main() {
           await good.ping();
         });
       }
+      await run(`${transport} uses final duplicate properties for Hold, Principal and Call trace`, async () => {
+        const c = await open();
+        c.send(withHoldPrincipal('{"kind":false,"kind":"person"}'));
+        await c.bound(1);
+        c.send(principal('{"kind":{},"kind":"owner"}'));
+        c.send(wire(W.call | 64, text('{"id":null,"id":"ok"}'),
+          call(1, 1, 0, { method: "places.get", id: "wire-persisted" }).subarray(1)));
+        eq(((await c.result(1)).body as { id: string }).id, "wire-persisted");
+      });
+      // remote/consumer.test.ts — a reply crossing cancellation and stale
+      // bound/state after release. remote/remote-object.test.ts — sibling
+      // references survive a release. remote/hold.test.ts — re-follow fences.
+      await run(`${transport} late Abort does not cancel a reused call ID`, async () => {
+        const c = await open();
+        c.send(hold(1, PLACES));
+        await c.bound(1);
+        const get = call(7, 1, 0, { method: "places.get", id: "wire-persisted" });
+        c.send(get);
+        c.send(wire(W.abort, v(7)));
+        const original = await c.result(7);
+        await c.ping();
+        c.send(get);
+        eq(await c.result(7), original);
+      });
+      await run(`${transport} stale Follow, State and Event after release leave the sibling unchanged`, async () => {
+        const c = await open();
+        for (const id of [1, 2]) c.send(hold(id, WORKSPACE, { workspace: "home" }, [2]));
+        await c.bound(1);
+        const sibling = await c.bound(2);
+        c.send(wire(W.release, v(1)));
+        c.send(follow(1, 9, [0]));
+        c.send(wire(W.state, v(1), v(1), v(1), v(2), part([["r", null]]), v(0)));
+        c.send(wire(W.event, v(1), v(1), v(2), v(1), part({ stale: true }, true)));
+        await c.ping();
+        c.send(follow(2, 2, [2]));
+        const [state] = await c.states();
+        eq(state.id, 2);
+        eq(state.members.get(2), [["r", sibling.members.get(2)]]);
+      });
+      await run(`${transport} re-follow after an empty set ignores a duplicate generation`, async () => {
+        const c = await open();
+        c.send(hold(1, WORKSPACE, { workspace: "home" }, [0, 1]));
+        const first = await c.bound(1);
+        c.send(follow(1, 2, []));
+        const [empty] = await c.states();
+        eq(empty.retired, [0, 1]);
+        eq(empty.members.size, 0);
+        c.send(follow(1, 2, [0]));
+        c.send(follow(1, 3, [1]));
+        const [fresh] = await c.states();
+        eq(fresh.fresh, [[1, 3]]);
+        eq(fresh.retired, []);
+        eq(fresh.members.get(1), [["r", first.members.get(1)]]);
+        await c.ping();
+      });
+      await run(`${transport} a re-held ID starts a new Follow generation after release`, async () => {
+        const c = await open();
+        c.send(hold(1, WORKSPACE, { workspace: "home" }, [1]));
+        await c.bound(1);
+        c.send(follow(1, Number.MAX_SAFE_INTEGER, [2]));
+        eq((await c.states())[0].fresh, [[2, Number.MAX_SAFE_INTEGER]]);
+        c.send(wire(W.release, v(1)));
+        c.send(hold(1, WORKSPACE, { workspace: "home" }, [0]));
+        eq((await c.bound(1)).follows, 1);
+        c.send(follow(1, 2, [1]));
+        const [state] = await c.states();
+        eq(state.retired, [0]);
+        eq(state.fresh, [[1, 2]]);
+      });
       await run(`${transport} accepts a principal record with extension fields`, async () => {
         const c = await open();
         c.send(withHoldPrincipal('{"kind":"person","person":"unrecognized","extension":true}'));
@@ -837,7 +944,8 @@ async function main() {
       await run(`reject ${name} on Unix and WebSocket`, async () => {
         const links = await Promise.all([local(), web()]);
         for (const c of links) c.send(bad);
-        await within(Promise.all(links.map(c => c.ended)), name);
+        const [, code] = await within(Promise.all(links.map(c => c.ended)), name);
+        eq(code, 1002);
         await (await local()).ping();
       });
     }
@@ -1001,6 +1109,8 @@ async function main() {
       (await c.frame(W.pong)).done();
       await c.ping();
     });
+    // delta.test.ts / state-diff.test.ts — sparse path definitions, nested
+    // deletions, root replacement and splice beyond the tail during replay.
     await run("Unix and WebSocket clients replay a second WAL writer's seven-op commit and stale guard refusal", async () => {
       const clients = await Promise.all([local(), web()]);
       for (const c of clients) {
@@ -1037,6 +1147,22 @@ async function main() {
         }
       }));
     });
+    // store/engine.test.ts — a retired address takes a new incarnation.
+    // store/store.test.ts — retire before create. store/outbox.test.ts — read
+    // consecutive pages after reopening the second writer on the daemon WAL.
+    await run("retirement and same-key recreation reach both live transports", async () => {
+      const clients = await Promise.all([local(), web()]);
+      for (const c of clients) c.send(hold(1, PLACES));
+      await Promise.all(clients.map(c => c.bound(1)));
+      await writeWal("ChordStore retires by history");
+      for (const c of clients) {
+        c.send(call(1, 1, 0));
+        const rows = (await c.result(1)).body as Array<{ id: string; name: string }>;
+        for (const history of ["none", "latest", "rewindable"]) {
+          eq(rows.filter(row => row.id === `wal-retire-${history}`).map(row => row.name), ["New"]);
+        }
+      }
+    });
     await run("restart closes existing links and new holds restore committed state", async () => {
       const c = await local(false);
       const before = await c.greet();
@@ -1051,12 +1177,56 @@ async function main() {
       const states = await Promise.all([a.bound(1), b.bound(1)]);
       for (const state of states) {
         const rows = state.members.get(0) as Array<{ id: string }>;
-        for (const id of ["wire-persisted", "wal-patch", "wal-base-latest"]) {
+        for (const id of ["wire-persisted", "wal-patch", "wal-base-latest", "wal-retire-none", "wal-retire-latest", "wal-retire-rewindable"]) {
           ok(rows.some(row => row.id === id), `missing ${id} after reopening WAL`);
         }
       }
     });
-    await run("LocalPi authenticates, falls back on masked sockets and detects a new incarnation", async () => {
+    // sqlite/migrations.test.ts — preserve records across a pending migration,
+    // then skip it on the next open. Only edit the stopped fixture's database.
+    await run("ribod upgrades a v2 store and preserves its outbox and patch history", async () => {
+      await stop();
+      const dbPath = join(dirs.data, "server", "store.sqlite");
+      const old = new Database(dbPath, { readwrite: true });
+      const history = (db: Database) => ({
+        meta: db.query("SELECT * FROM chord_meta").get() as { last_seq: number; next_id: number },
+        outbox: db.query("SELECT * FROM chord_outbox ORDER BY seq").all(),
+        revisions: db.query("SELECT * FROM chord_revisions ORDER BY document_id, seq").all(),
+      });
+      let before: ReturnType<typeof history>;
+      try {
+        before = history(old);
+        ok(before.outbox.length > 0 && before.revisions.length > 0);
+        eq(old.query("SELECT id FROM chord_documents WHERE host IS NOT NULL").all(), []);
+        old.exec(`BEGIN IMMEDIATE;
+          DROP INDEX chord_documents_host;
+          ALTER TABLE chord_documents DROP COLUMN host;
+          UPDATE chord_store_schema SET version = 2;
+          COMMIT;`);
+      } finally {
+        old.close();
+      }
+      await start();
+      const current = new Database(dbPath, { readonly: true });
+      try {
+        eq(current.query("SELECT version FROM chord_store_schema").get(), { version: 4 });
+        eq(current.query("SELECT id FROM chord_documents WHERE host IS NOT NULL").all(), []);
+        // Each daemon start registers its two tables in one new commit.
+        const after = history(current);
+        const seq = before.meta.last_seq + 1;
+        eq(after.meta, { ...before.meta, last_seq: seq });
+        eq(after.revisions, before.revisions);
+        eq(after.outbox, [...before.outbox, { seq, format: 1, next_id: before.meta.next_id,
+          writes: JSON.stringify(["table:places", "table:things"]) }]);
+      } finally {
+        current.close();
+      }
+      const c = await web();
+      c.send(hold(1, PLACES));
+      const rows = (await c.bound(1)).members.get(0) as Array<{ id: string; name: string }>;
+      eq(rows.find(row => row.id === "wal-patch")?.name, "WAL replay");
+    });
+    await run("LocalPi fences late Bound and State across release, socket masking and restart", async () => {
       const probe = spawn("blood", ["test", "pkg/ribo_client", "-k", "LocalPi rejects masked", "--timeout", "60"], {
         env: { ...process.env, MARROW_CHORD_E2E_DIR: dirs.data, BLOOD_NO_VERDICT_CACHE: "1" },
         stdio: ["ignore", "pipe", "pipe"],

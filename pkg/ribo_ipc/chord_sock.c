@@ -684,6 +684,12 @@ int32_t bp_chord_sock_recv_frame(int32_t fd,
         }
 
         cur.msg_type = read_u32_le(cur.hdr + 4u);
+        /* MSG_HELLO through MSG_PONG in lib.blood are contiguous. Reject
+         * unknown types before allocating or waiting for their payload. */
+        if (cur.msg_type < 1u || cur.msg_type > 6u) {
+            rx_partial_discard(&cur);
+            return -EPROTO;
+        }
         cur.payload_len = read_u32_le(cur.hdr + 8u);
         if (cur.payload_len > BP_IPC_MAX_FRAME_BYTES) {
             rx_partial_discard(&cur);

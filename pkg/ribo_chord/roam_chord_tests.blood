@@ -869,7 +869,7 @@ test "ChordStore replays all seven patch operations after a guarded partial seri
         let guard = SeriesGuard.DocRevision { document_id: id, expected_revision: 1, expected_version: 1 }
         let patch = SeriesCommit { guard: guard.clone(), writes: [.WriteDelta {
             document_id: id, expected_revision: 1, expected_version: 1,
-            delta_wire_json: "[[\"r\",{\"id\":\"wal-patch\",\"name\":\"old:WAL\",\"directory\":\"/\",\"status\":\"active\",\"tags\":[1,2]}],[\"a\",[\"name\"],\" replay\"],[\"t\",4],[\"s\",[\"pinned\"],true],[\"p\",[\"tags\"],1,1,[3,4]],[\"m\",[2,1,0]],[\"d\",[\"tags\"]]]",
+            delta_wire_json: "[[\"r\",null],[\"r\",{\"id\":\"wal-patch\",\"name\":\"old:WAL\",\"directory\":\"/\",\"status\":\"active\",\"tags\":[1,2]}],[\"#\",88,[\"name\"]],[\"a\",88,\" replay\"],[\"t\",4],[\"s\",[\"pinned\"],true],[\"#\",88,[\"tags\"]],[\"p\",88,99,1,[{\"x\":null}]],[\"m\",[2,1,0]],[\"d\",[\"tags\",0,\"x\"]],[\"d\",[\"tags\"]]]",
         }] }
         let stale = SeriesCommit { guard, writes: [.RetireDocument { document_id: id, retired_at: 2 }] }
         let outcome = store.commit_series([patch, stale])?
@@ -971,4 +971,282 @@ test "Wire principal updates carry an open object with a string kind" {
         let frame = std.bytes.Bytes.into_vec(move bytes)
         assert (try decode_wire_envelope(frame.view_of())).is_ok() == value.contains("person")
     }
+}
+
+// link/message.test.ts — schema checks see the object after JSON.parse.
+test "Wire uses the last decoded principal and trace property" {
+    let invalid = WireEnvelope.plain(.Principal { holds: [1u64], principal_json: "{\"kind\":\"person\",\"k\\u0069nd\":42}" })
+    assert (try encode_wire_envelope(invalid)).is_err()
+    let valid = WireEnvelope.plain(.Principal { holds: [1u64], principal_json: "{\"kind\":null,\"kind\":\"person\"}" })
+    assert decode_wire_envelope(encode_wire_envelope(valid)?.view_of())? == valid
+    let trace = std.bytes.of_str("{\"id\":false,\"id\":\"last\"}")
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte(KIND_CALL | FLAG_TRACE)
+    bytes.push_byte(trace.len().to_u8())
+    bytes.push_bytes(trace.view_of())
+    bytes.push_bytes([1u8, 1u8, 0u8, 0u8])
+    let decoded = decode_wire_envelope(bytes.view_of())?
+    assert decoded.trace == .Some([TraceEntry { key: "id", value: "last" }])
+}
+
+// delta.test.ts / state-diff.test.ts — replacements reset path references, even
+// inside a batch, and a splice past the tail appends without making holes.
+test "Delta replay handles sparse path ids, replacement, nested removal and null" {
+    provide { marrow.sys.PiSysFfi } {
+        let dec = DeltaDecoder.new()
+        let ops = dec.decode_json("[[\"r\",null],[\"r\",{\"items\":[{\"gone\":true,\"keep\":null}]}],[\"#\",99,[\"items\",0,\"gone\"]],[\"d\",99],[\"#\",99,[\"items\"]],[\"p\",99,9,3,[{},null]],[\"m\",[2,0,1]]]")?
+        let value = apply_batch(.Null, ops.view_of())?
+        assert value.encode() == "{\"items\":[null,{\"keep\":null},{}]}"
+        let enc = DeltaEncoder.new()?
+        let replay = dec.decode_json(enc.encode_json(ops.view_of()))?
+        assert apply_batch(.Null, replay.view_of())? == value
+        assert (try dec.decode_json("[[\"r\",[]],[\"p\",99,0,0,[]]]")).is_err()
+        assert (try dec.decode_json("[[\"m\",[],[1,1]]]")).is_err()
+        assert (try dec.decode_json("[[\"m\",[],[1]]]")).is_err()
+    }
+}
+
+// store/engine.test.ts, store/store.test.ts and store/outbox.test.ts
+test "ChordStore retires by history and resumes the ordered outbox after reopen" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("chret")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = if std.sys.Env.var("MARROW_CHORD_E2E_DIR") is .Some(dir) {
+            assert dir.contains("/rchord-") && dir.ends_with("/data")
+            "$dir/server/store.sqlite"
+        } else { "${tmp.path()}/store.sqlite" }
+        for history in ["none", "latest", "rewindable"] {
+            let (start, id, cursor) = {
+                let store = ChordStore.open(path, true)?
+                defer store.close()
+                let start = store.last_seq
+                let key = "wal-retire-$history"
+                let create = ChordWrite.CreateDocument {
+                    owner: "roam", namespace_name: "things", kind: "places", key: key.clone(), history: history.clone(),
+                    created_at: start + 1, version: 1, fingerprint: "0123456789abcdef", host: .None,
+                    initial_json: "{\"id\":\"$key\",\"name\":\"New\",\"directory\":\"/\",\"status\":\"active\"}",
+                }
+                let id = store.next_id
+                let delta = ChordWrite.WriteDelta { document_id: id, expected_revision: 1, expected_version: 1,
+                    delta_wire_json: "[[\"s\",[\"name\"],\"Old\"]]" }
+                let _ = store.commit_series([SeriesCommit { guard: .None, writes: [create.clone()] },
+                    SeriesCommit { guard: .None, writes: [delta] }])?
+                let retire = ChordWrite.RetireDocument { document_id: id, retired_at: start + 3 }
+                let duplicate = SeriesCommit { guard: .None, writes: [retire.clone(), retire.clone()] }
+                assert (try store.commit_series([duplicate])) is .Err(.NotFound { .. })
+                assert store.load_document_state(id)?.encode().contains("Old")
+                let _ = store.commit_series([SeriesCommit { guard: .None, writes: [create, retire] }])?
+                let first = read_store_outbox(store, start, 2)?
+                assert first.len() == 2u64 && first[0].seq == start + 1 && first[1].seq == start + 2
+                let cursor = first[1].seq
+                (start, id, cursor)
+            }
+            let reopened = ChordStore.open(path, true)?
+            defer reopened.close()
+            let rest = read_store_outbox(reopened, cursor, 2)?
+            let next = id + 1
+            assert rest.len() == 1u64 && rest[0].seq == start + 3
+            assert rest[0].writes == ["retire:$id", "create:$next"]
+            assert read_store_outbox(reopened, rest[0].seq, 2)?.is_empty()
+            assert reopened.load_document_state(next)?.encode().contains("New")
+            let st = reopened.db.prepare("SELECT (SELECT count(*) FROM chord_documents WHERE id=?1 AND retired_at=?2),
+                (SELECT count(*) FROM chord_revisions WHERE document_id=?1);")?
+            defer st.finalize()
+            st.bind_i64(1, id)?
+            st.bind_i64(2, start + 3)?
+            assert st.step()? == .Row
+            assert st.col_i64(0) == (if history == "none" { 0 } else { 1 })
+            assert st.col_i64(1) == (if history == "rewindable" { 2 } else { 0 })
+            if history == "rewindable" {
+                assert reopened.load_document_state(id)?.encode().contains("Old")
+            } else {
+                assert (try reopened.load_document_state(id)) is .Err(.NotFound { .. })
+            }
+        }
+    }
+}
+
+test "Wire endpoints open Hold parameters while relays preserve their bytes" {
+    for compressed in [true, false] {
+        let raw = std.bytes.of_str("{")
+        let params = if compressed {
+            Part { raw: node_compression_deflate(raw.view_of()), deflated: true }
+        } else { Part.from_str("{", false) }
+        let env = WireEnvelope.plain(.Hold { hold: 1u64, contract_type: "places", version: 1u64,
+            fingerprint: "0123456789abcdef", params, address_kind: "local", address_params_json: "{}",
+            principal_json: .None, incarnation: .None, chain: [], limit: .None, follows: .None, rebind: false })
+        let bytes = encode_wire_envelope(env)?
+        assert decode_wire_envelope_with_limit(bytes.view_of(), DEFAULT_MAX_PART_BYTES)? == env
+        assert (try decode_wire_envelope(bytes.view_of())) is .Err(.InvalidJson { .. })
+    }
+}
+
+test "Wire retry delay reserves zero without overflowing the varint" {
+    for ms in [MAX_SAFE_INTEGER - 1u64, MAX_SAFE_INTEGER, 18446744073709551615u64] {
+        let env = WireEnvelope.plain(.Failed { hold: 1u64, cause_kind: .Transient,
+            error_json: "{}", retry_in_ms: .Some(ms) })
+        assert (try encode_wire_envelope(env)).is_ok() == (ms < MAX_SAFE_INTEGER)
+    }
+}
+
+test "An earlier fence clears before a later heartbeat and a cancelled fence consumes its own Pong" {
+    let channel = LinkChannel.new("0195a3b0-1111-7222-8333-abcdef012345", .None, true, 0u64)
+    let _ = channel.on_receive(WireEnvelope.plain(.Hello { protocol: 6u64,
+        incarnation: "0195a3b0-aaaa-7bbb-8ccc-0123456789ab", calls: .None }), 0u64)
+    let (a, _) = channel.fence()
+    assert channel.tick(15000u64) == [.Send { env: WireEnvelope.plain(.Ping) }]
+    let (b, _) = channel.fence()
+    channel.cancel_fence(b)
+    let (c, _) = channel.fence()
+    assert channel.on_receive(WireEnvelope.plain(.Pong), 15001u64) == [.FenceCleared { fence_id: a }]
+    assert channel.on_receive(WireEnvelope.plain(.Pong), 15002u64).is_empty()
+    assert channel.on_receive(WireEnvelope.plain(.Pong), 15003u64).is_empty()
+    assert channel.on_receive(WireEnvelope.plain(.Pong), 15004u64) == [.FenceCleared { fence_id: c }]
+}
+
+// sqlite/migrations.test.ts — skip applied steps, preserve records, reject
+// unknown newer versions. The daemon opens ChordStore directly.
+test "ChordStore migrates a v2 WAL once and preserves its document and cursor" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("chmig")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = "${tmp.path()}/store.sqlite"
+        for pass in 0..3u64 {
+            let store = ChordStore.open(path, true)?
+            defer store.close()
+            if pass == 0u64 {
+                let _ = store.commit_series([SeriesCommit { guard: .None, writes: [.CreateDocument {
+                    owner: "roam", namespace_name: "things", kind: "places", key: "old", history: "latest",
+                    created_at: 1, version: 1, fingerprint: "0123456789abcdef", host: .None, initial_json: "{\"n\":1}",
+                }] }])?
+                store.db.exec("DROP INDEX chord_documents_host; ALTER TABLE chord_documents DROP COLUMN host;
+                    UPDATE chord_store_schema SET version = 2;")?
+            } else {
+                assert store.load_document_state(FIRST_ID)?.encode() == "{\"n\":1}"
+                assert store.last_seq == 1 && store.next_id == FIRST_ID + 1
+                assert read_store_outbox(store, 0, 1)?[0].writes == ["create:$FIRST_ID"]
+                let st = store.db.prepare("SELECT version FROM chord_store_schema WHERE EXISTS
+                    (SELECT 1 FROM chord_documents WHERE host IS NULL);")?
+                defer st.finalize()
+                assert st.step()? == .Row && st.col_i64(0) == STORE_SCHEMA
+                if pass == 2u64 { store.db.exec("UPDATE chord_store_schema SET version = 99;")? }
+            }
+        }
+        match try ChordStore.open(path, true) {
+            .Ok(store) => { store.close(); assert false }
+            .Err(e) => assert e is .Storage { .. }
+        }
+    }
+}
+
+// state/framed.test.ts and state-diff.test.ts — each frame must be a valid
+// patch from the last delivered value, even when intermediate puts disappear.
+test "Framed and dense diffs replay nested removals, empty values and Unicode" {
+    let w = FramedWorld.new()
+    let source = w.add_source("state")
+    let sub = w.new_subscriber(source)
+    w.subscribe(source, sub)
+    let before = std.json.Value.Null
+    for text in ["{\"x\":{\"constructor\":null,\"keep\":[]}}", "{\"x\":{\"keep\":[null]}}",
+        "{\"x\":{\"keep\":[]}}", "{}", "null", "[]", "\"one\"", "\"one more\"",
+        "{\"name\":\"🍊hello\"}", "{\"name\":\"hello world\"}"] {
+        let after = std.json.Value.parse(text)?
+        w.begin_batch()
+        w.put(source, .Null)
+        w.put(source, after)
+        w.commit()
+        let calls = w.subscriber_calls(sub)
+        let last = calls.len() - 1u64
+        assert calls[last].value == after
+        assert apply_batch(before, calls[last].ops.view_of())? == after
+        let dense = diff_with_dense_regions(before, after, 3u64)
+        assert apply_batch(before, dense.view_of())? == after
+        before = clone_json(after)
+    }
+}
+
+// remote/consumer.test.ts and remote/remote-object.test.ts — a late reply
+// cannot revive a released reference or affect a live sibling.
+test "Remote holds ignore terminal deliveries and keep sibling calls and events" {
+    let obj = SharedRemoteObject.new(1u64, 1u64, "notes", 1024u64)
+    let a = obj.join_binding("p", 1u64, .None, 0u64, .None)
+    let b = obj.join_binding("p", 1u64, .None, 0u64, .None)
+    obj.bind_snapshot([("x", .Null)], [], false)
+    assert obj.subscribe_event(a, "change").is_some()
+    assert obj.subscribe_event(b, "change").is_some()
+    let ca = obj.invoke_call(a, "read")
+    let cb = obj.invoke_call(b, "read")
+    assert obj.release_binding(a) == 1u64
+    assert !obj.complete_call(ca, 1u64, .Null)
+    assert obj.complete_call(cb, 1u64, .Null)
+    assert obj.subscribe_event(a, "change").is_none()
+    assert obj.deliver_event("change", 1u64) == 1u64
+    assert obj.release_binding(b) == 0u64
+    obj.bind_snapshot([("x", .Bool { value: true })], [], false)
+    assert obj.apply_member_deltas([RemoteMemberDelta { name: "x", ops: [.Replace { value: .Bool { value: false } }],
+        retired: false, deflated_part: false, part_bytes: 5u64 }]) == .Ok(0u64)
+    assert obj.phase == .Released
+    assert obj.read_member("x") == .Ok(.Some(.Null))
+    assert obj.reconnect_rehold(2u64, 3u64).is_empty()
+    assert obj.phase == .Released
+}
+
+// store/outbox.test.ts — a stale cursor must fail even on an empty page, and
+// a newer format stays intact when the reader refuses it.
+test "SQLite outbox refuses trimmed cursors and unknown formats across reopen" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("chpage")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = "${tmp.path()}/store.sqlite"
+        for pass in 0..2u64 {
+            let store = ChordStore.open(path, true)?
+            defer store.close()
+            if pass == 0u64 {
+                let _ = store.commit_series([SeriesCommit { guard: .None,
+                    writes: [.RegisterTable { name: "notes", definition_json: "{}" }] }])?
+                store.db.exec("UPDATE chord_outbox SET format = 2 WHERE seq = 1;")?
+            }
+            assert (try read_store_outbox(store, 0, 1)) is .Err(.Storage { .. })
+            assert store.outbox_count()? == 1
+            if pass == 1u64 {
+                store.db.exec("BEGIN IMMEDIATE; DELETE FROM chord_outbox; UPDATE chord_meta SET outbox_floor = 1; COMMIT;")?
+                assert (try read_store_outbox(store, 0, 1)) is .Err(.Storage { .. })
+                assert read_store_outbox(store, 1, 1)?.is_empty()
+            }
+        }
+    }
+}
+
+test "Outbox acknowledgements and namespace claims are idempotent" {
+    let s = SyncStore.new(true)
+    for n in [1i64, 2i64] {
+        assert s.commit_rows([SyncRow { id: "a", n, pad: "" }]) == n
+    }
+    assert s.trim_outbox(1).is_ok()
+    assert s.trim_outbox(1).is_ok()
+    assert s.trim_outbox(0).is_ok()
+    assert s.trim_outbox(3).is_err()
+    assert s.outbox_floor == 1 && s.outbox.len() == 1u64 && s.outbox[0].seq == 2
+    let claims = Claims25.new()
+    for _i in 0..2u64 {
+        assert claims.documents("app", "notes", r25_claimant(1u64, "a")).is_ok()
+    }
+    assert claims.documents("app", "notes", r25_claimant(2u64, "b")).is_err()
+    claims.release(1u64)
+    claims.release(1u64)
+    assert claims.documents("app", "notes", r25_claimant(2u64, "b")).is_ok()
+}
+
+test "Gone freezes the last value against delayed fresh starts and failures" {
+    let obj = SharedRemoteObject.new(1u64, 1u64, "notes", 1024u64)
+    let binding = obj.join_binding("owner", 1u64, .None, 0u64, .None)
+    let gen = obj.follow_member(binding, "name")
+    obj.bind_snapshot([("name", .Str { value: "old" })], [], true)
+    assert obj.mark_gone("ended") == 1u64
+    assert !obj.apply_fresh_start("name", gen, .Null)
+    assert !obj.apply_fresh_failure("name", gen, "late")
+    obj.mark_failed("late")
+    assert obj.phase == .Gone && obj.last_error == .Some("ended")
+    assert obj.read_member("name") == .Ok(.Some(.Str { value: "old" }))
+    assert !obj.members[0].watch_open
 }
