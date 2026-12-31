@@ -18,6 +18,7 @@ pub linear struct DriverProcess {
     priv identity: Option<marrow.sys.ProcIdentity>
     priv stdout_buf: std.bytes.Bytes
     priv stdout_eof: bool
+    priv discarding_oversized: bool
     priv stderr_tail: std.bytes.Bytes
 }
 
@@ -40,6 +41,7 @@ pub fn DriverProcess.spawn(cmd: std.sys.Command) -> DriverProcess
         identity,
         stdout_buf: std.bytes.Bytes.with_capacity(4096u64),
         stdout_eof: false,
+        discarding_oversized: false,
         stderr_tail: std.bytes.Bytes.with_capacity(1024u64),
     }
 }
@@ -75,6 +77,7 @@ pub fn DriverProcess.close_stdin(mut p: DriverProcess) -> () needs { std.sys.Pro
 
 /// Reads the next newline-delimited UTF-8 line from stdout within `timeout_ms`.
 /// Returns `.None` on clean EOF once all buffered data has been yielded.
+/// After reporting an oversized line, the next read drains its remainder through the newline.
 pub fn DriverProcess.read_line_within(mut p: DriverProcess, timeout_ms: u64) -> Option<str>
     needs { std.sys.Clock }
     fails { DriverError }
@@ -82,21 +85,24 @@ pub fn DriverProcess.read_line_within(mut p: DriverProcess, timeout_ms: u64) -> 
     let start_ns = std.sys.Clock.now()
     let budget_ns = timeout_ms * NS_PER_MS
     let deadline_ns = start_ns + budget_ns
+    let scanned: u64 = 0
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
 
     loop {
-        if take_buffered_line(mut p.stdout_buf) is .Some(line) {
-            return .Some(line)
+        let buffered = p.stdout_buf.view_of()
+        let size = buffered.len()
+        let newline = std.bytes.find_byte(buffered, scanned, size, '\n')
+        if newline < size || (p.stdout_eof && size > 0u64) {
+            return .Some(take_buffered_line(mut p.stdout_buf)?)
         }
-        if p.stdout_eof {
-            if p.stdout_buf.is_empty() {
-                return .None
-            }
-            let tail = drain_buf_as_line(mut p.stdout_buf)?
-            return .Some(tail)
-        }
-        if p.stdout_buf.len() > MAX_NDJSON_LINE_BYTES {
+        if p.stdout_eof { return .None }
+        // An optional CR immediately before the newline does not count against the limit.
+        if size > MAX_NDJSON_LINE_BYTES && (size > MAX_NDJSON_LINE_BYTES + 1u64 || buffered[size - 1u64] != '\r') {
+            p.stdout_buf.clear()
+            p.discarding_oversized = true
             fail .Protocol { detail: "NDJSON line exceeded ${MAX_NDJSON_LINE_BYTES} bytes" }
         }
+        scanned = size
 
         let now_ns = std.sys.Clock.now()
         if timeout_ms > 0u64 && now_ns >= deadline_ns {
@@ -108,14 +114,23 @@ pub fn DriverProcess.read_line_within(mut p: DriverProcess, timeout_ms: u64) -> 
             deadline_ns - now_ns
         }
 
-        let chunk = std.bytes.Bytes.with_capacity(4096u64)
+        chunk.clear()
         match try p.child.read_stdout_within(mut chunk, rem_ns) {
             .Ok(n) => {
                 if n == 0u64 {
                     p.stdout_eof = true
-                } else {
-                    p.stdout_buf.push_bytes(chunk.view_of()[0..n])
+                    continue
                 }
+                let bytes = chunk.view_of()[0..n]
+                let start = if p.discarding_oversized {
+                    let newline = std.bytes.find_byte(bytes, 0u64, n, '\n')
+                    if newline == n { continue }
+                    p.discarding_oversized = false
+                    newline + 1u64
+                } else {
+                    0u64
+                }
+                p.stdout_buf.push_bytes(bytes[start..n])
             }
             .Err(e) => {
                 if e.kind == .TimedOut {
@@ -152,11 +167,7 @@ pub fn DriverProcess.finish(move p: DriverProcess) -> DriverExit
     needs { std.sys.Process }
     fails { DriverError }
 {
-    let DriverProcess { child, pgid, identity, stdout_buf, stdout_eof, stderr_tail } = move p
-    let _ = pgid
-    let _ = identity
-    let _ = stdout_buf
-    let _ = stdout_eof
+    let DriverProcess { child, stderr_tail, .. } = move p
     drain_stderr_tail(mut child, mut stderr_tail)
     let exit = match try child.wait() {
         .Ok(ex) => ex
@@ -177,11 +188,7 @@ pub fn DriverProcess.finish(move p: DriverProcess) -> DriverExit
 pub fn DriverProcess.abort(move p: DriverProcess, grace_ms: u64) -> ()
     needs { std.sys.Process, marrow.sys.PiSysFfi }
 {
-    let DriverProcess { child, pgid, identity, stdout_buf, stdout_eof, stderr_tail } = move p
-    let _ = identity
-    let _ = stdout_buf
-    let _ = stdout_eof
-    let _ = stderr_tail
+    let DriverProcess { child, pgid, .. } = move p
     child.close_stdin()
     if pgid > 0u32 {
         let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGTERM)).ok()
@@ -193,44 +200,20 @@ pub fn DriverProcess.abort(move p: DriverProcess, grace_ms: u64) -> ()
     child.abort()
 }
 
-priv fn take_buffered_line(mut buf: std.bytes.Bytes) -> Option<str> {
+priv fn take_buffered_line(mut buf: std.bytes.Bytes) -> str fails { DriverError } {
     let view = buf.view_of()
-    let nl_pos: Option<u64> = .None
-    for i in 0..view.len() {
-        if view[i] == 10u8 {
-            nl_pos = .Some(i)
-            break
-        }
+    let consumed: u64 = 0
+    let end = std.bytes.next_line(view, mut consumed)
+    if end > MAX_NDJSON_LINE_BYTES {
+        buf.consume(consumed)
+        fail .Protocol { detail: "NDJSON line exceeded ${MAX_NDJSON_LINE_BYTES} bytes" }
     }
-    let .Some(pos) = nl_pos else { return .None }
-    let end = if pos > 0u64 && view[pos - 1u64] == 13u8 { pos - 1u64 } else { pos }
-    let line = (try std.text.from_utf8_slice(view[0..end])).ok() ?? ""
-    let rest_start = pos + 1u64
-    let rest_len = view.len() - rest_start
-    let next = std.bytes.Bytes.with_capacity(if rest_len > 256u64 { rest_len } else { 256u64 })
-    if rest_len > 0u64 {
-        next.push_bytes(view[rest_start..view.len()])
-    }
-    buf.clear()
-    if !next.is_empty() {
-        buf.push_bytes(next.view_of())
-    }
-    .Some(line)
-}
-
-priv fn drain_buf_as_line(mut buf: std.bytes.Bytes) -> str fails { DriverError } {
-    let view = buf.view_of()
-    let end = if view.len() > 0u64 && view[view.len() - 1u64] == 13u8 {
-        view.len() - 1u64
-    } else {
-        view.len()
-    }
-    let line = match try std.text.from_utf8_slice(view[0..end]) {
+    let decoded = try std.text.from_utf8_slice(view[0..end])
+    buf.consume(consumed)
+    match decoded {
         .Ok(s) => s
         .Err(_) => fail .Protocol { detail: "driver emitted invalid UTF-8 on stdout" }
     }
-    buf.clear()
-    line
 }
 
 priv fn io_error_detail(e: std.sys.IoError) -> str {
