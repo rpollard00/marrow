@@ -397,7 +397,7 @@ priv fn init_schema(db: marrow.cyto_sqlite.Db, s: SqliteSchema, now_ms: i64) -> 
     }
     let p = s.prefix
     begin_write(db)?
-    errdefer db.rollback()
+    errdefer db.try_rollback() ?? ()
 
     // 1. durable_schema
     exec_sql(
@@ -587,7 +587,7 @@ priv fn init_schema(db: marrow.cyto_sqlite.Db, s: SqliteSchema, now_ms: i64) -> 
             let ins = prep_sql(db, "INSERT INTO ${s.durable_schema} (version, applied_at_ms) VALUES (1, ?1);")?
             defer marrow.cyto_sqlite.Stmt.finalize(move ins)
             bind_i64(ins, 1, now_ms)?
-            let _ = step_stmt(ins)?
+            finish_row_write(db, ins)?
         }
     }
 
@@ -1476,6 +1476,7 @@ priv fn verify_sql_fence(
     ttl_ms: i64,
     read_metadata: bool = false
 ) -> (i64, i64) needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    if fence.raw == 0 || fence.raw > std.i64.MAX.to_u64() { fail .Fenced { expected: fence } }
     let sql = "UPDATE ${s.durable_leases} SET heartbeat_at_ms = ?1, expires_at_ms = ?2
         WHERE singleton = 1 AND fence_token = ?3 AND owner_id = ?4 RETURNING "
     if read_metadata {
@@ -1487,7 +1488,7 @@ priv fn verify_sql_fence(
     let upd = prep_sql(db, sql)?
     defer marrow.cyto_sqlite.Stmt.finalize(move upd)
     bind_i64(upd, 1, now_ms)?
-    bind_i64(upd, 2, now_ms + ttl_ms)?
+    bind_i64(upd, 2, lease_deadline(now_ms, ttl_ms)?)?
     bind_i64(upd, 3, fence.raw.to_i64())?
     bind_text(upd, 4, owner_id)?
     if step_stmt(upd)? != .Row { fail .Fenced { expected: fence } }
@@ -1501,11 +1502,20 @@ priv fn verify_sql_fence(
     (next_id, seq)
 }
 
+// An ignored trigger also returns SQLITE_DONE. A mandatory write must
+// affect its row before we can publish the corresponding change.
+priv fn finish_row_write(db: marrow.cyto_sqlite.Db, stmt: marrow.cyto_sqlite.Stmt) -> ()
+    needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    if step_stmt(stmt)? != .Done || db.changes() != 1 {
+        fail .Corruption { msg: "durable SQLite write did not affect exactly one row" }
+    }
+}
+
 priv fn bump_next_id(db: marrow.cyto_sqlite.Db, s: SqliteSchema, min_next: i64) -> () needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
     let st = prep_sql(db, "UPDATE ${s.durable_metadata} SET next_id = MAX(next_id, ?1) WHERE singleton = 1;")?
     defer marrow.cyto_sqlite.Stmt.finalize(move st)
     bind_i64(st, 1, min_next)?
-    let _ = step_stmt(st)?
+    finish_metadata_update(db, st)?
 }
 
 priv fn register_record_id(
@@ -1528,7 +1538,15 @@ priv fn register_record_id(
     bind_text(st, 2, record_type)?
     bind_i64(st, 3, if reserved_here { 1 } else { 0 })?
     if step_stmt(st)? != .Row { fail .InvalidRequest { msg: "ID $id already reserved or assigned" } }
-    let _ = step_stmt(st)?
+    if step_stmt(st)? != .Done { fail .Corruption { msg: "multiple record ids registered" } }
+}
+
+priv fn rollback_or_stop(db: marrow.cyto_sqlite.Db, mut stopped: bool, mut reason: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys } {
+    if db.in_transaction() && (try db.try_rollback()) is .Err(e) {
+        stopped = true
+        reason = "ROLLBACK failed: $e"
+    }
 }
 
 priv fn commit_or_stop(
@@ -1541,7 +1559,7 @@ priv fn commit_or_stop(
         .Err(e) => {
             stopped = true
             stopped_reason = "COMMIT failed: $e"
-            db.rollback()
+            rollback_or_stop(db, mut stopped, mut stopped_reason)
             fail .Io { msg: "storage_failed: COMMIT failed: $e" }
         }
     }
@@ -1580,6 +1598,11 @@ priv fn plan_max_explicit_next_id(plans: Vec<marrow.cyto_core.CommitPlan>, curre
     min_next
 }
 
+priv fn lease_deadline(now_ms: i64, ttl_ms: i64) -> i64 fails { StoreError } {
+    if ttl_ms < 0 || now_ms > std.i64.MAX - ttl_ms { fail .InvalidRequest { msg: "invalid lease deadline" } }
+    now_ms + ttl_ms
+}
+
 priv fn sql_acquire_lease(
     inner: std.sync.Mutex<SqliteInner>,
     owner_id: str,
@@ -1590,8 +1613,8 @@ priv fn sql_acquire_lease(
         assert_not_stopped(st.stopped, st.stopped_reason)?
         let db = st.db
         let s = st.schema.clone()
-        exec_sql(db, "BEGIN IMMEDIATE;")?
-        errdefer db.rollback()
+        begin_write(db)?
+        errdefer rollback_or_stop(db, mut st.stopped, mut st.stopped_reason)
         st.tx_count += 1u64
 
         let found = false
@@ -1604,6 +1627,7 @@ priv fn sql_acquire_lease(
             if step_stmt(sel)? == .Row {
                 found = true
                 cur_fence = sel.col_i64(0)
+                if cur_fence < 1 || cur_fence == std.i64.MAX { fail .Corruption { msg: "invalid or exhausted lease fence" } }
                 cur_owner = col_text(sel, 1)?
                 cur_exp = sel.col_i64(2)
             }
@@ -1618,8 +1642,8 @@ priv fn sql_acquire_lease(
                 defer marrow.cyto_sqlite.Stmt.finalize(move ins)
                 bind_text(ins, 1, owner_id)?
                 bind_i64(ins, 2, now_ms)?
-                bind_i64(ins, 3, now_ms + ttl_ms)?
-                let _ = step_stmt(ins)?
+                bind_i64(ins, 3, lease_deadline(now_ms, ttl_ms)?)?
+                finish_row_write(db, ins)?
             }
             1
         } else {
@@ -1636,9 +1660,9 @@ priv fn sql_acquire_lease(
                 bind_i64(upd, 1, nf)?
                 bind_text(upd, 2, owner_id)?
                 bind_i64(upd, 3, now_ms)?
-                bind_i64(upd, 4, now_ms + ttl_ms)?
+                bind_i64(upd, 4, lease_deadline(now_ms, ttl_ms)?)?
                 bind_i64(upd, 5, cur_fence)?
-                let _ = step_stmt(upd)?
+                if step_stmt(upd)? != .Done { fail .Corruption { msg: "unexpected lease update row" } }
             }
             if db.changes() != 1 {
                 fail .Busy
@@ -1662,8 +1686,8 @@ priv fn sql_heartbeat_lease(
         assert_not_stopped(st.stopped, st.stopped_reason)?
         let db = st.db
         let s = st.schema.clone()
-        exec_sql(db, "BEGIN IMMEDIATE;")?
-        errdefer db.rollback()
+        begin_write(db)?
+        errdefer rollback_or_stop(db, mut st.stopped, mut st.stopped_reason)
         st.tx_count += 1u64
         let _ = verify_sql_fence(db, s, fence, owner_id, now_ms, ttl_ms)?
         commit_or_stop(db, mut st.stopped, mut st.stopped_reason)?
@@ -1684,6 +1708,7 @@ priv fn sql_current_lease(inner: std.sync.Mutex<SqliteInner>) -> Option<marrow.c
         )?
         defer marrow.cyto_sqlite.Stmt.finalize(move sel)
         if step_stmt(sel)? == .Row {
+            if sel.col_i64(0) < 1 { fail .Corruption { msg: "invalid lease fence" } }
             .Some(marrow.cyto_core.LeaseInfo {
                 fence_token: marrow.cyto_core.FenceToken.new(sel.col_i64(0).to_u64())
                 owner_id: col_text(sel, 1)?
@@ -1704,8 +1729,8 @@ priv fn sql_reserve_ids(mut st: SqliteInner, record_type: Option<str>)
     assert_not_stopped(st.stopped, st.stopped_reason)?
     let db = st.db
     let s = st.schema.clone()
-    exec_sql(db, "BEGIN IMMEDIATE;")?
-    errdefer db.rollback()
+    begin_write(db)?
+    errdefer rollback_or_stop(db, mut st.stopped, mut st.stopped_reason)
     st.tx_count += 1u64
     let first = read_next_record_id(db, s)?
     if first > MAX_RECORD_ID { fail .InvalidRequest { msg: "ID space is exhausted" } }
@@ -1719,7 +1744,7 @@ priv fn sql_reserve_ids(mut st: SqliteInner, record_type: Option<str>)
         defer marrow.cyto_sqlite.Stmt.finalize(move ins)
         bind_i64(ins, 1, first)?
         bind_i64(ins, 2, end)?
-        let _ = step_stmt(ins)?
+        finish_row_write(db, ins)?
     }
     commit_or_stop(db, mut st.stopped, mut st.stopped_reason)?
     HostIdRange { first, next: first, end }
@@ -1783,7 +1808,7 @@ priv fn paged_snapshot(
             .Ok(name) => name
             .Err(e) => fail map_sql_err(e)
         }
-        errdefer db.try_rollback() ?? ()
+        errdefer rollback_or_stop(db, mut st.stopped, mut st.stopped_reason)
         let snap = marrow.cyto_core.SnapshotView.empty(st.memo_key)
         let (next_id, seq) = read_store_metadata(db, s)?
         snap.next_record_id = next_id.to_u64()
@@ -1942,7 +1967,7 @@ priv fn sql_commit_batch(
         let s = st.schema.clone()
 
         begin_write(db)?
-        errdefer db.rollback()
+        errdefer rollback_or_stop(db, mut st.stopped, mut st.stopped_reason)
         st.tx_count += 1u64
         let (first_id, cur_seq) = verify_sql_fence(db, s, req.fence_token, req.owner_id, req.now_ms, req.lease_ttl_ms, true)?
         let next_id = first_id
@@ -1951,6 +1976,7 @@ priv fn sql_commit_batch(
             next_id = pre_next_id
             bump_next_id(db, s, next_id)?
         }
+        if cur_seq == std.i64.MAX { fail .Corruption { msg: "commit sequence exhausted" } }
         let new_seq_i64 = cur_seq + 1
         let new_seq = marrow.cyto_core.CommitSeq.new(new_seq_i64.to_u64())
         write_commit_sequence(db, s, new_seq_i64)?
@@ -1985,7 +2011,7 @@ priv fn sql_commit_batch(
                         }
                         bind_i64(ins, 4, conv.run_epoch.raw.to_i64())?
                         bind_text(ins, 5, rec_json)?
-                        let _ = step_stmt(ins)?
+                        finish_row_write(db, ins)?
                         delta.conversations_changed.push(cid)
                     }
                     .AppendEntry { entry } => {
@@ -2012,7 +2038,7 @@ priv fn sql_commit_batch(
                         if entry.is_head { bind_i64(ins, 3, 1)? } else { bind_null(ins, 3)? }
                         bind_i64(ins, 4, new_seq_i64)?
                         bind_text(ins, 5, rec_json)?
-                        let _ = step_stmt(ins)?
+                        finish_row_write(db, ins)?
                         delta.entries_appended.push(eid)
                     }
                     .PutTask { task } => {
@@ -2043,7 +2069,7 @@ priv fn sql_commit_batch(
                             bind_i64(ins, 6, abort_int)?
                             bind_i64(ins, 7, bg_int)?
                             bind_text(ins, 8, rec_json)?
-                            let _ = step_stmt(ins)?
+                            finish_row_write(db, ins)?
                         }
 
                         begin_wake_change(mut delta, mut wake_changes, tid)
@@ -2057,14 +2083,14 @@ priv fn sql_commit_batch(
                                 bind_i64(w_ins, 1, wake_at_ms)?
                                 bind_i64(w_ins, 2, tid.raw.to_i64())?
                                 bind_i64(w_ins, 3, cid.raw.to_i64())?
-                                let _ = step_stmt(w_ins)?
+                                finish_row_write(db, w_ins)?
                                 delta.wakes_added.push(marrow.cyto_core.WakeEntry { wake_at_ms, task_id: tid, conversation_id: cid })
                             }
                             .None => {
                                 let w_del = prep_sql(db, "DELETE FROM ${s.durable_wakes} WHERE task_id = ?1;")?
                                 defer marrow.cyto_sqlite.Stmt.finalize(move w_del)
                                 bind_i64(w_del, 1, tid.raw.to_i64())?
-                                let _ = step_stmt(w_del)?
+                                if step_stmt(w_del)? != .Done { fail .Corruption { msg: "unexpected wait deletion row" } }
                                 if db.changes() > 0 {
                                     delta.wakes_removed.push(tid)
                                 }
@@ -2091,7 +2117,7 @@ priv fn sql_commit_batch(
                             let s_del = prep_sql(db, "DELETE FROM ${s.durable_signal_waits} WHERE task_id = ?1;")?
                             defer marrow.cyto_sqlite.Stmt.finalize(move s_del)
                             bind_i64(s_del, 1, tid.raw.to_i64())?
-                            let _ = step_stmt(s_del)?
+                            if step_stmt(s_del)? != .Done { fail .Corruption { msg: "unexpected wait deletion row" } }
                             let removed_sig = db.changes() > 0
                             if removed_sig || !wait_keys.is_empty() {
                                 begin_signal_wait_change(mut delta, mut signal_changes, tid)
@@ -2111,7 +2137,7 @@ priv fn sql_commit_batch(
                                     bind_text(s_ins, 1, signal_key)?
                                     bind_i64(s_ins, 2, tid.raw.to_i64())?
                                     bind_i64(s_ins, 3, cid.raw.to_i64())?
-                                    let _ = step_stmt(s_ins)?
+                                    finish_row_write(db, s_ins)?
                                     delta.signal_waits_added.push(marrow.cyto_core.SignalWaitEntry { signal_key, task_id: tid, conversation_id: cid })
                                 }
                             }
@@ -2138,7 +2164,7 @@ priv fn sql_commit_batch(
                         bind_i64(ins, 4, sub.run_epoch.raw.to_i64())?
                         bind_text(ins, 5, sub.status.status_str())?
                         bind_text(ins, 6, rec_json)?
-                        let _ = step_stmt(ins)?
+                        finish_row_write(db, ins)?
                         delta.submissions_changed.push(sid)
                     }
                     .PutDocument { doc, is_delta, content_json } => {
@@ -2167,7 +2193,7 @@ priv fn sql_commit_batch(
                                 .None => bind_null(ins, 8)?
                             }
                             bind_text(ins, 9, rec_json)?
-                            let _ = step_stmt(ins)?
+                            finish_row_write(db, ins)?
                         }
                         {
                             let rev = prep_sql(
@@ -2180,7 +2206,7 @@ priv fn sql_commit_batch(
                             bind_text(rev, 3, if delta_revision { "delta" } else { "base" })?
                             bind_i64(rev, 4, doc.version.to_i64())?
                             bind_text(rev, 5, revision)?
-                            let _ = step_stmt(rev)?
+                            finish_row_write(db, rev)?
                         }
                         delta.documents_changed.push(did)
                     }
@@ -2216,7 +2242,7 @@ priv fn sql_commit_batch(
                             bind_i64(upd, 1, new_seq_i64)?
                             bind_text(upd, 2, retired_json)?
                             bind_i64(upd, 3, id.raw.to_i64())?
-                            let _ = step_stmt(upd)?
+                            finish_row_write(db, upd)?
                             delta.documents_changed.push(id)
                         }
                     }
@@ -2237,9 +2263,10 @@ priv fn sql_commit_batch(
                                 defer marrow.cyto_sqlite.Stmt.finalize(move upd)
                                 bind_text(upd, 1, value_json)?
                                 bind_i64(upd, 2, mid)?
-                                let _ = step_stmt(upd)?
+                                finish_row_write(db, upd)?
                             }
                             .None => {
+                                if next_id > MAX_RECORD_ID { fail .InvalidRequest { msg: "ID space is exhausted" } }
                                 let mid = next_id
                                 next_id += 1
                                 bump_next_id(db, s, next_id)?
@@ -2254,7 +2281,7 @@ priv fn sql_commit_batch(
                                 bind_text(ins, 3, full_key)?
                                 bind_i64(ins, 4, new_seq_i64)?
                                 bind_text(ins, 5, value_json)?
-                                let _ = step_stmt(ins)?
+                                finish_row_write(db, ins)?
                             }
                         }
                     }
@@ -2276,7 +2303,7 @@ priv fn sql_commit_batch(
                             .Some(d) => bind_i64(ins, 6, d)?
                             .None => bind_null(ins, 6)?
                         }
-                        let _ = step_stmt(ins)?
+                        finish_row_write(db, ins)?
                         delta.outbox_enqueued.push(oid)
                     }
                     .EmitSignal { signal_key, payload_json: _ } => {
@@ -2417,7 +2444,7 @@ priv fn sql_ack_outbox(
         let s = st.schema.clone()
 
         begin_write(db)?
-        errdefer db.rollback()
+        errdefer rollback_or_stop(db, mut st.stopped, mut st.stopped_reason)
         st.tx_count += 1u64
         let _ = verify_sql_fence(db, s, fence, owner_id, now_ms, ttl_ms)?
 

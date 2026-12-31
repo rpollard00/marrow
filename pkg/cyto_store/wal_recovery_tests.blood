@@ -268,3 +268,120 @@ test "Infrastructure regression: repeated outbox acknowledgement preserves first
         assert r3_sql_i64(db, "SELECT delivered_at_ms FROM durable_outbox WHERE id = 10;") == .Some(1002)
     }
 }
+
+test "WAL admission cannot return a phantom fence" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("waladm")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "store.db")
+        let store = SqliteDurableStore.open_migrated(path, "", 1000)?
+        defer SqliteDurableStore.close(move store)
+        let db = marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_WRITE)?
+        defer marrow.cyto_sqlite.Db.close(move db)
+        db.exec("CREATE TRIGGER refuse BEFORE INSERT ON durable_leases BEGIN SELECT RAISE(IGNORE); END;")?
+        assert (try store.acquire_lease("writer", 1000, 100)).is_err()
+        db.exec("DROP TRIGGER refuse;")?
+        let fence = store.acquire_lease("writer", 1000, 100)?
+        assert fence.raw == 1
+        db.exec("UPDATE durable_leases SET fence_token = -1;")?
+        assert (try store.current_lease()) is .Err(.Corruption { .. })
+        assert (try store.acquire_lease("writer", 1001, 100)) is .Err(.Corruption { .. })
+        db.exec("UPDATE durable_leases SET fence_token = 9223372036854775807;")?
+        assert (try store.acquire_lease("writer", 1002, 100)) is .Err(.Corruption { .. })
+    }
+}
+
+test "WAL admission rejects silently ignored record and index writes before publishing" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("walrows")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "store.db")
+        let store = SqliteDurableStore.open_migrated(path, "", 1000)?
+        defer SqliteDurableStore.close(move store)
+        let db = marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_WRITE)?
+        defer marrow.cyto_sqlite.Db.close(move db)
+        let fence = store.acquire_lease("writer", 1000, 30_000)?
+        let cid = marrow.cyto_core.ConversationId.new(1)
+        let ops: Vec<marrow.cyto_core.WriteOp> = [
+            .PutConversation { conv: r3_conv(1) },
+            .PutTask { task: lsp_task(10, .WaitingTimer { wake_at_ms: 2000 }) },
+            .PutTask { task: lsp_task(11, .WaitingSignal { signal_key: "result" }) },
+            .AppendEntry { entry: marrow.cyto_core.EntryDraft {
+                id: marrow.cyto_core.RecordId.new(12), conversation_id: cid, parent_id: .None,
+                is_head: true, kind: "user_message", payload_json: "{}"
+            } },
+            .PutDocument { doc: wired_doc(13, "pi.live", .Conversation { conversation_id: cid }, "", 1, "{}"),
+                is_delta: false, content_json: "{}" },
+            .EnqueueOutbox { event: marrow.cyto_core.OutboxEvent {
+                id: marrow.cyto_core.OutboxId.new(14), kind: .RunEnded, conversation_id: cid,
+                payload_json: "{}", created_at_ms: 1001, delivered_at_ms: .None
+            } }
+        ]
+        let req = wal_commit_request(fence, 0, ops)
+        for table in ["conversations", "tasks", "durable_wakes", "durable_signal_waits", "entries", "documents", "document_revisions", "durable_outbox"] {
+            db.exec("CREATE TRIGGER refuse BEFORE INSERT ON $table BEGIN SELECT RAISE(IGNORE); END;")?
+            assert (try store.commit_batch(req)) is .Err(.Corruption { .. })
+            db.exec("DROP TRIGGER refuse;")?
+            assert store.snapshot()?.seq.raw == 0
+            assert store.current_lease()? is .Some(lease) && lease.heartbeat_at_ms == 1000
+            assert store.due_wakes(3000, 10)?.is_empty()
+            assert store.signal_waiters("result")?.is_empty()
+            assert store.pending_outbox(10)?.is_empty()
+        }
+        assert store.commit_batch(req)?.new_seq.raw == 1
+        let reader = SqliteDurableStore.open_migrated(path, "", 1002)?
+        defer SqliteDurableStore.close(move reader)
+        assert reader.due_wakes(3000, 10)?.len() == 1
+        assert reader.signal_waiters("result")?.len() == 1
+        assert reader.pending_outbox(10)?.len() == 1
+    }
+}
+
+test "WAL admission checks every row before publishing multi-batch receipts" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("walrows")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "store.db")
+        let store = SqliteDurableStore.open_migrated(path, "", 1000)?
+        defer SqliteDurableStore.close(move store)
+        let db = marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_WRITE)?
+        defer marrow.cyto_sqlite.Db.close(move db)
+        let fence = store.acquire_lease("writer", 1000, 30_000)?
+        db.exec("CREATE TRIGGER refuse BEFORE INSERT ON conversations WHEN NEW.id = 11 BEGIN SELECT RAISE(IGNORE); END;")?
+        let writes: Vec<Vec<BatchWriteOp>> = [[.Conversation { conv: r3_conv(10) }], [.Conversation { conv: r3_conv(11) }]]
+        assert (try store.commit_batches(writes, fence, "writer", 1001, 30_000)) is .Err(.Corruption { .. })
+        assert store.snapshot()?.conversations.is_empty()
+        assert store.snapshot()?.seq.raw == 0
+        db.exec("DROP TRIGGER refuse;")?
+        let _ = store.commit_batches(writes, fence, "writer", 1002, 30_000)?
+        assert store.snapshot()?.conversations.len() == 2
+    }
+}
+
+test "WAL admission rolls back allocator, lease and sequence boundary failures" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("walids")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "store.db")
+        let store = SqliteDurableStore.open_migrated(path, "", 1000)?
+        defer SqliteDurableStore.close(move store)
+        let db = marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_WRITE)?
+        defer marrow.cyto_sqlite.Db.close(move db)
+        let fence = store.acquire_lease("writer", 1000, 30_000)?
+        assert (try store.heartbeat_lease(fence, "writer", std.i64.MAX, 1)) is .Err(.InvalidRequest { .. })
+        assert (try store.acquire_lease("writer", std.i64.MAX, 1)) is .Err(.InvalidRequest { .. })
+        db.exec("CREATE TRIGGER refuse BEFORE UPDATE OF next_id ON durable_metadata BEGIN SELECT RAISE(IGNORE); END;")?
+        assert (try store.allocate_id("task")) is .Err(.Corruption { .. })
+        db.exec("DROP TRIGGER refuse;")?
+        assert store.snapshot()?.next_record_id == 2
+        assert store.allocate_id("task")? == 2
+        db.exec("UPDATE durable_metadata SET next_seq = 9223372036854775807;")?
+        let req = wal_commit_request(fence, 0, [.PutConversation { conv: r3_conv(10) }])
+        assert (try store.commit_batch(req)) is .Err(.Corruption { .. })
+        assert (try store.commit_batches([[.Conversation { conv: r3_conv(10) }]], fence, "writer", 1001, 30_000)) is .Err(.Corruption { .. })
+        assert store.current_lease()? is .Some(lease) && lease.heartbeat_at_ms == 1000 && lease.fence_token == fence
+        let snap = store.snapshot()?
+        assert snap.next_record_id == 3 && snap.seq.raw == std.i64.MAX.to_u64()
+        assert snap.conversations.is_empty()
+    }
+}
