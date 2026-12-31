@@ -1,0 +1,182 @@
+namespace marrow.ribo_radius
+
+priv fn poll_tunnel_fixture<T: ?Discard>(
+    stop: std.sync.WaitFlag,
+    deadline: u64,
+    io: () -> Result<T, std.sys.IoError>,
+) -> T
+    fails { std.sys.IoError }
+{
+    loop {
+        let now = std.perf.now_ns()
+        if now >= deadline {
+            fail std.sys.IoError { kind: .TimedOut, path: "loopback WebSocket" }
+        }
+        if stop.is_set() {
+            fail std.sys.IoError { kind: .Other { code: std.os.ECANCELED }, path: "loopback WebSocket" }
+        }
+        let result = io()
+        match move result {
+            .Ok(value) => return move value
+            .Err(e) => {
+                if e.kind != .WouldBlock { fail e }
+                let _ = stop.wait_timeout(std.num.min(deadline - now, 1_000_000u64))
+            }
+        }
+    }
+}
+
+priv fn serve_tunnel_close(listener: std.os.Fd, first_frame: std.bytes.Bytes, stop: std.sync.WaitFlag) -> http.WsFrame
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let deadline = std.perf.now_ns() + 2_000_000_000u64
+    std.sys.Net.set_nonblocking(listener, true)?
+    let peer = poll_tunnel_fixture(stop, deadline) { try std.sys.Net.accept_nonblocking(listener) }?
+    defer std.sys.Net.close_quiet(move peer)
+    let rx = std.bytes.Bytes.new()
+    let scanned: u64 = 0u64
+    let end = loop {
+        if (try http.scan_head(rx.view_of(), mut scanned)) is .Ok(end) { break end }
+        let got = poll_tunnel_fixture(stop, deadline) { try std.sys.Net.recv_upto(peer, mut rx, 2048u64) }?
+        assert got > 0u64
+    }
+    let head = http.parse_head(rx.view_of(), end) ?? fail std.sys.IoError { kind: .Other { code: 0 }, path: "loopback WebSocket" }
+    let key = http.header(rx.view_of(), head, "sec-websocket-key") ?? fail std.sys.IoError { kind: .Other { code: 0 }, path: "loopback WebSocket" }
+    let key_text = http.text(rx.view_of(), key.off.to_u64(), key.off.to_u64() + key.len.to_u64()) ?? fail std.sys.IoError { kind: .Other { code: 0 }, path: "loopback WebSocket" }
+    let accept = http.websocket_accept_key(key_text)
+    let response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\nSec-WebSocket-Protocol: $RADIUS_SUBPROTOCOL\r\n\r\n"
+    let wire = std.bytes.Bytes.new()
+    wire.push_str(response)
+    wire.push_bytes(first_frame.view_of())
+    std.sys.Net.send(peer, wire.view_of())?
+
+    rx.clear()
+    while (poll_tunnel_fixture(stop, deadline) { try std.sys.Net.recv_upto(peer, mut rx, 2048u64) }?) > 0u64 {}
+    match http.ws_decode_frame(rx.view_of(), 125u64) {
+        .Frame { frame, consumed } => {
+            assert rx.len() == consumed
+            frame
+        }
+        _ => fail std.sys.IoError { kind: .Other { code: 0 }, path: "loopback WebSocket" }
+    }
+}
+
+priv fn tunnel_close_exchange(first_frame: std.bytes.Bytes) -> (Result<TunnelFrame, RadiusError>, http.WsFrame)
+    needs { std.tasks.Tasks, http.Tls, http.HostLookup, std.sys.Net, marrow.sys.PiSysFfi }
+    fails { std.sys.IoError }
+{
+    let ports = std.sync.Channel.new<u16>(1u64)
+    defer std.sync.Channel.release(move ports)
+    let stop = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move stop)
+    scope {
+        let peer = fork {
+            defer ports.close()
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            assert ports.try_send(port).is_ok()
+            serve_tunnel_close(listener, first_frame, stop)?
+        }
+        let .Ok(port) = ports.recv_timeout(2_000_000_000u64) else {
+            stop.notify_all()
+            std.tasks.Task.cancel(move peer)
+            fail std.sys.IoError { kind: .TimedOut, path: "loopback WebSocket listener setup" }
+        }
+        let cfg = RadiusConfig {
+            gateway_url: "http://127.0.0.1:$port",
+            server_id: "12345678-1234-1234-1234-123456789abc",
+            host_secret: "loopback-test",
+            enabled: true,
+        }
+        let client = match try RadiusTunnelClient.connect(cfg) {
+            .Ok(client) => client
+            .Err(e) => {
+                // Wake the peer before scope exit waits for its socket cleanup.
+                stop.notify_all()
+                std.tasks.Task.cancel(move peer)
+                fail std.sys.IoError { kind: .Other { code: 0 }, path: "loopback WebSocket connect: $e" }
+            }
+        }
+        let received = try {
+            defer RadiusTunnelClient.close(move client)
+            client.recv_frame()?
+        }
+        (received, std.tasks.Task.join(move peer)?)
+    }
+}
+
+test "Radius live tunnel replies to peer Close exactly once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.sys.PiSysFfi, marrow.sys.OpenSslTls, http.DnsLookup } {
+        let wire = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, [0x0fu8, 0xa0u8], .None)
+        let (received, reply) = tunnel_close_exchange(wire)?
+        assert received is .Err(.Network { .. })
+        assert reply.masked && reply.opcode == http.WS_OPCODE_CLOSE
+        assert reply.payload == [0x0fu8, 0xa0u8]
+    }
+}
+
+test "Radius live tunnel sends protocol-error Close for a malformed Close payload" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.sys.PiSysFfi, marrow.sys.OpenSslTls, http.DnsLookup } {
+        let wire = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, [0x03u8], .None)
+        let (received, reply) = tunnel_close_exchange(wire)?
+        assert received is .Err(.Protocol { .. })
+        assert reply.masked && reply.opcode == http.WS_OPCODE_CLOSE
+        assert reply.payload == [0x03u8, 0xeau8]
+    }
+}
+
+test "Radius live tunnel sends invalid-payload Close for non-UTF-8 text" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.sys.PiSysFfi, marrow.sys.OpenSslTls, http.DnsLookup } {
+        let wire = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, [0xffu8], .None)
+        let (received, reply) = tunnel_close_exchange(wire)?
+        assert received is .Err(.Protocol { .. })
+        assert reply.masked && reply.opcode == http.WS_OPCODE_CLOSE
+        assert reply.payload == [0x03u8, 0xefu8]
+    }
+}
+
+test "Radius live tunnel sends protocol-error Close for a reserved Close code" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.sys.PiSysFfi, marrow.sys.OpenSslTls, http.DnsLookup } {
+        let wire = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, [0x03u8, 0xedu8], .None)
+        let (received, reply) = tunnel_close_exchange(wire)?
+        assert received is .Err(.Protocol { .. })
+        assert reply.masked && reply.opcode == http.WS_OPCODE_CLOSE
+        assert reply.payload == [0x03u8, 0xeau8]
+    }
+}
+
+test "Radius live tunnel sends protocol-error Close for an oversized Close frame" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.sys.PiSysFfi, marrow.sys.OpenSslTls, http.DnsLookup } {
+        let payload = std.bytes.Bytes.new()
+        payload.push_u16_be(1000u16)
+        payload.push_bytes(Vec.filled(124u64, 0u8))
+        let wire = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, payload.view_of(), .None)
+        let (received, reply) = tunnel_close_exchange(wire)?
+        assert received is .Err(.Protocol { .. })
+        assert reply.masked && reply.opcode == http.WS_OPCODE_CLOSE
+        assert reply.payload == [0x03u8, 0xeau8]
+    }
+}
+
+test "Radius live tunnel sends invalid-payload Close for a non-UTF-8 Close reason" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.sys.PiSysFfi, marrow.sys.OpenSslTls, http.DnsLookup } {
+        let wire = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, [0x03u8, 0xe8u8, 0xffu8], .None)
+        let (received, reply) = tunnel_close_exchange(wire)?
+        assert received is .Err(.Protocol { .. })
+        assert reply.masked && reply.opcode == http.WS_OPCODE_CLOSE
+        assert reply.payload == [0x03u8, 0xefu8]
+    }
+}
+
+test "Radius gateway configuration canonicalizes a pasted HTTPS URL" {
+    let cfg = RadiusConfig {
+        gateway_url: "  HTTPS://Radius.Example.COM:443/a%20path?x=1#top  ",
+        server_id: "12345678-1234-1234-1234-123456789abc",
+        host_secret: "loopback-test",
+        enabled: true,
+    }
+    assert (try validate_radius_config(cfg)).is_ok()
+    assert radius_gateway(.Some(cfg.gateway_url))? == "https://radius.example.com"
+}

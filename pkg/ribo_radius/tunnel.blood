@@ -122,7 +122,10 @@ priv linear enum TunnelTransport {
 pub linear struct RadiusTunnelClient {
     pub config: RadiusConfig
     priv transport: TunnelTransport
+    priv ws: http.WsClient
     priv rx: std.bytes.Bytes
+    priv pending: Vec<http.WsEvent>
+    priv receive_error: Option<http.WsError>
 }
 
 priv fn close_transport(move transport: TunnelTransport) -> () needs { std.sys.Net, http.Tls } {
@@ -194,42 +197,52 @@ priv fn transport_read_some(transport: TunnelTransport, mut into: std.bytes.Byte
     }
 }
 
-priv fn validate_tunnel_config(config: RadiusConfig) -> marrow.ribo_core.Origin fails { RadiusError } {
+priv fn validate_tunnel_config(config: RadiusConfig) -> std.url.Url fails { RadiusError } {
     if !config.enabled {
         fail .InvalidConfig { detail: "radius is disabled" }
     }
-    let origin = marrow.ribo_core.Origin.parse(config.gateway_url) ?? fail .InvalidConfig {
+    let url = std.url.parse(config.gateway_url) ?? fail .InvalidConfig {
         detail: "malformed gateway_url"
     }
-    if origin.scheme == "ws" || origin.scheme == "wss" {
-        let http_scheme = if origin.scheme == "wss" { "https" } else { "http" }
-        let rest_start: u64 = if origin.scheme == "wss" { 3u64 } else { 2u64 }
-        let rest = config.gateway_url[rest_start..config.gateway_url.len()].clone()
-        let normalized = RadiusConfig {
-            gateway_url: "$http_scheme$rest",
-            server_id: config.server_id.clone(),
-            host_secret: config.host_secret.clone(),
-            enabled: config.enabled,
-        }
-        validate_radius_config(normalized)?
-    } else {
-        validate_radius_config(config)?
+    let scheme = match url.scheme {
+        "ws" => "http"
+        "wss" => "https"
+        _ => url.scheme.clone()
     }
-    origin
+    if !radius_gateway_allowed(scheme, url.host) {
+        fail .InvalidConfig {
+            detail: "PI_ROAM_RADIUS_GATEWAY must be an https: or loopback http: origin, not ${config.gateway_url}"
+        }
+    }
+    validate_radius_credentials(config)?
+    url
+}
+
+priv fn flush_tunnel_ws(transport: TunnelTransport, mut ws: http.WsClient) -> ()
+    needs { std.sys.Net, http.Tls }
+    fails { RadiusError }
+{
+    let n = ws.tx_view().len()
+    transport_write_all(transport, ws.tx_view())?
+    ws.consume_tx(n)
 }
 
 priv fn perform_ws_upgrade(
     transport: TunnelTransport,
     config: RadiusConfig,
     host_header: str
-) -> std.bytes.Bytes
+) -> (http.WsClient, std.bytes.Bytes)
     needs { std.sys.Net, http.Tls, marrow.sys.PiSysFfi }
     fails { RadiusError }
 {
     let nonce = random_ws_nonce()?
     let auth_val = "Bearer ${config.host_secret}"
     let extra: [(str, str)] = [("Authorization", auth_val)]
-    let ws_cfg = http.WsClientConfig { max_header_bytes: MAX_UPGRADE_HEAD_BYTES }
+    let ws_cfg = http.WsClientConfig {
+        max_header_bytes: MAX_UPGRADE_HEAD_BYTES,
+        max_frame_bytes: MAX_TUNNEL_FRAME_BYTES,
+        max_message_bytes: MAX_TUNNEL_FRAME_BYTES,
+    }
     let ws = match try http.WsClient.connect(
         host_header,
         "/v1/servers/${config.server_id}/tunnel",
@@ -242,9 +255,7 @@ priv fn perform_ws_upgrade(
         .Err(e) => fail .Protocol { detail: "$e" }
     }
 
-    let req_len = ws.tx_view().len()
-    transport_write_all(transport, ws.tx_view())?
-    ws.consume_tx(req_len)
+    flush_tunnel_ws(transport, mut ws)?
 
     let rx = std.bytes.Bytes.with_capacity(2048u64)
     let scan: u64 = 0u64
@@ -278,11 +289,8 @@ priv fn perform_ws_upgrade(
         .Err(e) => fail .Protocol { detail: "$e" }
     }
 
-    let rem = std.bytes.Bytes.new()
-    if head_end < rx.len() {
-        rem.push_bytes(rx.view_of()[head_end..rx.len()])
-    }
-    rem
+    consume_prefix(mut rx, head_end)
+    (ws, rx)
 }
 
 priv fn dial_first(
@@ -364,10 +372,13 @@ pub fn RadiusTunnelClient.connect(config: RadiusConfig) -> RadiusTunnelClient
     }
 
     match try perform_ws_upgrade(transport, config, host_header) {
-        .Ok(rx) => RadiusTunnelClient {
+        .Ok((ws, rx)) => RadiusTunnelClient {
             config: config.clone(),
             transport,
+            ws,
             rx,
+            pending: [],
+            receive_error: .None,
         }
         .Err(e) => {
             close_transport(move transport)
@@ -383,13 +394,10 @@ pub fn RadiusTunnelClient.send_frame(mut client: RadiusTunnelClient, frame: Tunn
 {
     let json = encode_tunnel_frame(frame)
     let mask = random_ws_mask()?
-    let wire = http.ws_encode_frame(
-        true,
-        http.WS_OPCODE_TEXT,
-        std.bytes.of_str(json).view_of(),
-        .Some(mask)
-    )
-    transport_write_all(client.transport, wire.view_of())?
+    match try client.ws.send_text(json, mask) {
+        .Ok(_) => flush_tunnel_ws(client.transport, mut client.ws)?
+        .Err(e) => fail .Protocol { detail: "$e" }
+    }
 }
 
 /// Sends the initial `hello` tunnel frame announcing `RADIUS_SUBPROTOCOL` and `server_id`.
@@ -410,92 +418,53 @@ pub fn RadiusTunnelClient.recv_frame(mut client: RadiusTunnelClient) -> TunnelFr
     needs { std.sys.Net, http.Tls, marrow.sys.PiSysFfi }
     fails { RadiusError }
 {
-    let frag = std.bytes.Bytes.new()
-    let in_frag = false
     loop {
-        match http.ws_decode_frame(client.rx.view_of(), MAX_TUNNEL_FRAME_BYTES) {
-            .Incomplete => {
-                let got = transport_read_some(client.transport, mut client.rx, 16_384u64)?
-                if got == 0u64 {
-                    fail .Network { detail: "tunnel connection closed (EOF)" }
-                }
+        if (try client.pending.pop()) is .Ok(event) {
+            match move event {
+                .Message(.Text(text)) => return decode_tunnel_frame(text)?
+                .Message(.Binary(_)) => fail .Protocol { detail: "unsupported binary message on tunnel" }
+                .Closed(_) => fail .Network { detail: "tunnel closed by peer" }
+                _ => continue
             }
-            .TooLarge { len, max } => {
-                fail .Protocol { detail: "tunnel WS frame too large ($len > $max)" }
+        }
+        if client.receive_error is .Some(e) {
+            fail .Protocol { detail: "$e" }
+        }
+        if client.ws.phase() == .Closed {
+            fail .Network { detail: "tunnel closed by peer" }
+        }
+        if client.rx.is_empty() {
+            let got = transport_read_some(client.transport, mut client.rx, 16_384u64)?
+            if got == 0u64 {
+                client.ws.on_eof(mut client.pending)
+                fail .Network { detail: "tunnel connection closed (EOF)" }
             }
-            .Malformed => {
-                fail .Protocol { detail: "malformed WS frame on tunnel" }
-            }
-            .Frame { frame, consumed } => {
-                consume_prefix(mut client.rx, consumed)
-                if frame.masked {
-                    fail .Protocol { detail: "server WS frame must not be masked" }
-                }
-                if frame.opcode == http.WS_OPCODE_PING {
-                    let mask = random_ws_mask()?
-                    let pong = http.ws_encode_frame(
-                        true,
-                        http.WS_OPCODE_PONG,
-                        frame.payload.view_of(),
-                        .Some(mask)
-                    )
-                    transport_write_all(client.transport, pong.view_of())?
-                } else if frame.opcode == http.WS_OPCODE_PONG {
-                    // Ignore unsolicited WS-level Pong control frames.
-                } else if frame.opcode == http.WS_OPCODE_CLOSE {
-                    if (try random_ws_mask()) is .Ok(mask) {
-                        let reply = http.ws_encode_frame(
-                            true,
-                            http.WS_OPCODE_CLOSE,
-                            frame.payload.view_of(),
-                            .Some(mask)
-                        )
-                        let _ = (try transport_write_all(client.transport, reply.view_of())).ok()
-                    }
-                    fail .Network { detail: "tunnel closed by peer" }
-                } else if frame.opcode == http.WS_OPCODE_TEXT {
-                    if in_frag {
-                        fail .Protocol { detail: "unexpected TEXT frame during fragmented message" }
-                    }
-                    if frame.fin {
-                        let text = (try std.text.from_utf8(frame.payload)).ok() ?? fail .Protocol {
-                            detail: "invalid UTF-8 in tunnel TEXT frame"
-                        }
-                        return decode_tunnel_frame(text)?
-                    }
-                    in_frag = true
-                    frag.push_bytes(frame.payload.view_of())
-                } else if frame.opcode == 0u8 {
-                    if !in_frag {
-                        fail .Protocol { detail: "unexpected continuation WS frame" }
-                    }
-                    if frag.len() + frame.payload.len() > MAX_TUNNEL_FRAME_BYTES {
-                        fail .Protocol { detail: "fragmented tunnel frame exceeds limit" }
-                    }
-                    frag.push_bytes(frame.payload.view_of())
-                    if frame.fin {
-                        let text = (try frag.to_str()).ok() ?? fail .Protocol {
-                            detail: "invalid UTF-8 in fragmented tunnel TEXT frame"
-                        }
-                        return decode_tunnel_frame(text)?
-                    }
-                } else {
-                    fail .Protocol { detail: "unsupported WS opcode ${frame.opcode} on tunnel" }
-                }
-            }
+        }
+        client.receive_error = (try client.ws.receive(client.rx.view_of(), mut client.pending)).err()
+        client.rx.clear()
+        while client.ws.has_pending_reply() {
+            let mask = random_ws_mask()?
+            let _ = client.ws.encode_next_reply(mask)
+        }
+        flush_tunnel_ws(client.transport, mut client.ws)?
+
+        // Deliver completed messages in wire order, even if a later frame in the read failed.
+        let count = client.pending.len()
+        for i in 0..(count / 2u64) {
+            client.pending.swap(i, count - 1u64 - i)
         }
     }
 }
 
-/// Sends a best-effort RFC 6455 Close frame and closes the underlying transport.
+/// Sends a best-effort RFC 6455 Close frame if still open, then closes the transport.
 pub fn RadiusTunnelClient.close(move client: RadiusTunnelClient) -> ()
     needs { std.sys.Net, http.Tls, marrow.sys.PiSysFfi }
 {
-    let RadiusTunnelClient { config: _, transport, rx: _ } = move client
-    if (try random_ws_mask()) is .Ok(mask) {
-        let close_payload: [u8; 2] = [0x03u8, 0xe8u8] // 1000 Normal Closure
-        let wire = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, close_payload, .Some(mask))
-        let _ = (try transport_write_all(transport, wire.view_of())).ok()
+    let RadiusTunnelClient { config: _, transport, ws, rx: _, pending: _, receive_error: _ } = move client
+    if ws.phase() == .Open && (try random_ws_mask()) is .Ok(mask) {
+        if (try ws.close(http.WsClose.normal(), mask)).is_ok() {
+            let _ = (try flush_tunnel_ws(transport, mut ws)).ok()
+        }
     }
     close_transport(move transport)
 }
