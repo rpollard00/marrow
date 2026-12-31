@@ -287,6 +287,11 @@ pub struct NativeWorkspaceState {
     pub last_chat_by_place: Map<str, str> = Map.new<str, str>()
     pub conversation_ids_by_thing: Map<str, u64> = Map.new<str, u64>()
     pub composer_text: str = ""
+    priv composer_segments: Vec<marrow.ribo_widgets.DraftSegment> = []
+    priv composer_paste_range: Option<ui.doc.Selection> = .None
+    priv composer_uploads: Map<str, (str, str)> = Map.new()
+    priv composer_upload_calls: Map<u64, str> = Map.new()
+    priv composer_next_upload: u64 = 0u64
     pub mounted_widgets: Vec<MountedWidgetInfo> = []
     pub active_place_id: str = ""
     pub active_thing_id: str = ""
@@ -593,6 +598,8 @@ pub enum NativeWorkspaceMsg {
     SelectModel { provider: str, model_id: str }
     SelectThinkingLevel { level: str }
     ComposerChanged { text: str }
+    ComposerPaste { text: str, mentions_json: Option<str>, origin: str = NWS_CLIPBOARD_ORIGIN }
+    ComposerAttach { path: str }
     ComposerInsertNewline
     SubmitPrompt
     AbortTurn
@@ -651,6 +658,7 @@ pub enum NativeWorkspaceMsg {
 pub enum PendingNativeRpc {
     ChangeChat { id: str, change: ChatChange }
     PingServer
+    UploadComposerFile { id: str, place_id: str, path: str }
     SendChat {
         text: str
         place_id: str
@@ -2224,38 +2232,189 @@ priv fn nws_draft_key(state: NativeWorkspaceState) -> str {
     marrow.ribo_widgets.conversation_draft_name(target, state.active_place_id)
 }
 
-priv fn nws_save_active_draft(mut state: NativeWorkspaceState) {
-    let store = marrow.ribo_widgets.DraftStore.open(state.composer_state.reader_id.clone(), nws_draft_key(state),
-        state.composer_drafts, state.composer_drafts.write_attempts.to_i64())
+priv const NWS_CLIPBOARD_ORIGIN: str = "ribo://native"
+
+priv fn nws_paste_segments(
+    text: str, copied: Option<[marrow.ribo_widgets.CopiedMentionPart]>
+) -> Vec<marrow.ribo_widgets.DraftSegment> {
     let parts: Vec<marrow.ribo_widgets.DraftSegment> = []
-    if !state.composer_text.is_empty() {
-        for part in marrow.ribo_widgets.resolve_pasted_value(state.composer_text, .None) {
-            match part {
-                .PasteChip { label, text } => parts.push(.Paste { id: "body", label: label.clone(), text: text.clone() })
-                .Text { text } => parts.push(.Words { text: text.clone() })
-                .Mention { .. } => () // No copied mention metadata in the native text field.
+    if text.is_empty() && copied.is_none() { return parts }
+    for part in marrow.ribo_widgets.resolve_pasted_value(text, copied) {
+        match part {
+            .PasteChip { label, text } => parts.push(.Paste { id: "body", label: label.clone(), text: text.clone() })
+            .Text { text } => parts.push(.Words { text: text.clone() })
+            .Mention { part } => {
+                if marrow.ribo_widgets.JVal.parse_json(part.subject_json) is .Ok(subject) {
+                    parts.push(.Mention {
+                        id: "paste-${parts.len()}", label: part.label.clone(), mention_type: part.type_name.clone(), subject
+                    })
+                }
             }
         }
     }
+    parts
+}
+
+priv fn nws_segment_text(seg: marrow.ribo_widgets.DraftSegment) -> str {
+    match seg {
+        .Words { text } | .Paste { text, .. } | .Quote { text, .. } => text.clone()
+        .Mention { label, .. } => "@$label"
+        .Upload { .. } => ""
+    }
+}
+
+priv fn nws_segments_text(parts: [marrow.ribo_widgets.DraftSegment]) -> str {
+    let out = ""
+    for part in parts { out.push(nws_segment_text(part)) }
+    out
+}
+
+priv fn nws_draft_segments(state: NativeWorkspaceState) -> Vec<marrow.ribo_widgets.DraftSegment> {
+    // Older callers can still set the plain field directly.
+    if nws_segments_text(state.composer_segments.view_of()) != state.composer_text {
+        return nws_paste_segments(state.composer_text, .None)
+    }
+    marrow.ribo_widgets.clone_draft_message(state.composer_segments.view_of())
+}
+
+priv fn nws_set_draft(mut state: NativeWorkspaceState, move parts: Vec<marrow.ribo_widgets.DraftSegment>) {
+    state.composer_text = nws_segments_text(parts.view_of())
+    state.composer_segments = move parts
+}
+
+priv fn nws_draft_slice(
+    parts: [marrow.ribo_widgets.DraftSegment], lo: u64, hi: u64
+) -> Vec<marrow.ribo_widgets.DraftSegment> {
+    let out: Vec<marrow.ribo_widgets.DraftSegment> = []
+    let at = 0u64
+    for part in parts {
+        if at >= hi { break }
+        let text = nws_segment_text(part)
+        let end = at + text.len()
+        let start = std.num.max(lo, at)
+        let stop = std.num.min(hi, end)
+        if start < stop {
+            if start == at && stop == end {
+                out.push(part.clone_seg())
+            } else {
+                out.push(.Words { text: text[(start - at)..(stop - at)].clone() })
+            }
+        }
+        at = end
+    }
+    out
+}
+
+priv fn nws_shift_refused_spans(mut state: NativeWorkspaceState, lo: u64, hi: u64, text: str) {
+    if !state.composer_state.refused_spans.is_empty() {
+        let old = state.composer_text.clone()
+        let _ = composer_apply_edit(mut state.composer_state, old, cp_len(old[0..lo]), cp_len(old[lo..hi]), text)
+    }
+}
+
+priv fn nws_splice_draft(
+    parts: [marrow.ribo_widgets.DraftSegment], selection: ui.doc.Selection, draft_len: u64,
+    inserted: [marrow.ribo_widgets.DraftSegment]
+) -> Vec<marrow.ribo_widgets.DraftSegment> {
+    let next = nws_draft_slice(parts, 0u64, selection.start())
+    for part in inserted { next.push(part.clone_seg()) }
+    for part in nws_draft_slice(parts, selection.end(), draft_len) { next.push(part.clone_seg()) }
+    next
+}
+
+priv fn nws_change_draft(mut state: NativeWorkspaceState, text: str) {
+    if text == state.composer_text { return }
+    let old = state.composer_text.clone()
+    let edit = marrow.ribo_widgets.minimal_document_diff(old, text)
+    let end = edit.start + edit.delete_len
+    nws_shift_refused_spans(mut state, edit.start, end, edit.insert_text)
+    let parts = nws_draft_segments(state)
+    if parts.is_empty() || (parts.len() == 1u64 && parts[0] is .Words { .. }) {
+        nws_set_draft(mut state, move nws_paste_segments(text, .None))
+        return
+    }
+    let inserted = nws_paste_segments(edit.insert_text, .None)
+    let selection = ui.doc.Selection { anchor: edit.start, caret: end }
+    nws_set_draft(mut state, move nws_splice_draft(parts.view_of(), selection, old.len(), inserted.view_of()))
+}
+
+priv fn nws_send_text(state: NativeWorkspaceState) -> Result<str, str> {
+    let segments = nws_draft_segments(state)
+    let key = nws_draft_key(state)
+    for id in state.composer_uploads.keys_view() {
+        if state.composer_uploads.lookup(id) is .Some((draft, label)) && draft == key {
+            segments.push(.Upload { id: id.clone(), label })
+        }
+    }
+    match marrow.ribo_widgets.draft_send_parts(segments.view_of()) {
+        .Err(reason) => .Err(reason)
+        .Ok(parts) => {
+            let out = ""
+            for part in parts {
+                match part {
+                    .Text { text } => out.push(text)
+                    // Native chat and thread RPCs accept a string prompt.
+                    .Mention { part } => out.push(marrow.ribo_widgets.mention_part_to_jval(part).encode())
+                }
+            }
+            .Ok(out)
+        }
+    }
+}
+
+priv fn nws_draft_store(state: NativeWorkspaceState, key: str) -> marrow.ribo_widgets.DraftStore {
+    marrow.ribo_widgets.DraftStore.open(state.composer_state.reader_id.clone(), key.clone(),
+        state.composer_drafts, state.composer_drafts.write_attempts.to_i64())
+}
+
+priv fn nws_save_active_draft(mut state: NativeWorkspaceState) {
+    let store = nws_draft_store(state, nws_draft_key(state))
+    let parts = nws_draft_segments(state)
     store.edit(mut state.composer_drafts, parts)
     if store.unsaved { state.composer_state.notice_error = .Some(marrow.ribo_widgets.DRAFT_NOT_SAVED_MSG) }
 }
 
 priv fn nws_draft_text(state: NativeWorkspaceState, key: str) -> str {
-    let store = marrow.ribo_widgets.DraftStore.open(state.composer_state.reader_id.clone(), key.clone(), state.composer_drafts, 0i64)
-    let out = ""
-    for part in store.words {
-        match part {
-            .Words { text } | .Paste { text, .. } | .Quote { text, .. } => out.push(text)
-            .Mention { label, .. } => out.push("@$label")
-            .Upload { .. } => ()
-        }
-    }
-    out
+    nws_segments_text(nws_draft_store(state, key).words.view_of())
 }
 
 priv fn nws_load_active_draft(mut state: NativeWorkspaceState) {
+    let store = nws_draft_store(state, nws_draft_key(state))
     state.composer_text = nws_draft_text(state, nws_draft_key(state))
+    state.composer_segments = store.words
+}
+
+priv fn nws_append_attachment(
+    mut parts: Vec<marrow.ribo_widgets.DraftSegment>, id: str, label: str, path: str
+) {
+    if !parts.is_empty() { parts.push(.Words { text: "\n" }) }
+    parts.push(.Mention {
+        id: id.clone(), label: label.clone(), mention_type: "pi.files.file"
+        subject: .Obj { keys: ["path"], values: [.Str { value: path.clone() }] }
+    })
+    parts.push(.Words { text: " " })
+}
+
+priv fn nws_finish_composer_upload(mut state: NativeWorkspaceState, id: str, result: Result<str, str>) {
+    let .Some((key, label)) = state.composer_uploads.remove(id) else { return }
+    match result {
+        .Err(error) => state.error_text = .Some("Could not attach $label: $error")
+        .Ok(path) => {
+            if key == nws_draft_key(state) {
+                let parts = nws_draft_segments(state)
+                nws_append_attachment(mut parts, id, label, path)
+                nws_set_draft(mut state, move parts)
+                nws_save_active_draft(mut state)
+                state.error_text = .None
+            } else {
+                let store = nws_draft_store(state, key)
+                let parts = store.value()
+                nws_append_attachment(mut parts, id, label, path)
+                store.edit(mut state.composer_drafts, parts)
+                if store.unsaved { state.composer_state.notice_error = .Some(marrow.ribo_widgets.DRAFT_NOT_SAVED_MSG) }
+            }
+        }
+    }
 }
 
 priv fn nws_thread_draft_prefix(person: str, tid: str) -> str {
@@ -2264,6 +2423,14 @@ priv fn nws_thread_draft_prefix(person: str, tid: str) -> str {
 }
 
 priv fn nws_rekey_thread_drafts(mut state: NativeWorkspaceState, local_tid: str, real_tid: str) {
+    let old_target = "thread:${local_tid.len()}:$local_tid/"
+    let new_target = "thread:${real_tid.len()}:$real_tid/"
+    let ids = state.composer_uploads.keys_view().to_vec()
+    for id in ids {
+        if state.composer_uploads.lookup(id) is .Some((key, label)) && key.starts_with(old_target) {
+            state.composer_uploads.insert(id.clone(), ("$new_target${key[old_target.len()..]}", label))
+        }
+    }
     let old = nws_thread_draft_prefix(state.composer_state.reader_id, local_tid)
     let new = nws_thread_draft_prefix(state.composer_state.reader_id, real_tid)
     let keys: Vec<str> = []
@@ -3232,7 +3399,31 @@ pub fn apply_native_workspace_msg(
                 }
                 return .None
             }
-            state.composer_text = nws_apply_mention_insertion(state.composer_text, label.clone())
+            let draft = state.composer_text.clone()
+            let insertion = nws_apply_mention_insertion(draft, label)
+            let .Some((at, _)) = nws_active_mention_token(draft) else { return .None }
+            let picks = state.mention_candidates()
+            let choice: Option<MentionCandidate> = .None
+            for pick in picks {
+                if pick.label == label { choice = .Some(pick.clone()); break }
+            }
+            if choice is .Some(candidate) && candidate.kind != "Skill" {
+                let parts = nws_draft_segments(state)
+                let next = nws_draft_slice(parts.view_of(), 0u64, at)
+                let (mention_type, field, subject_id) = match candidate.kind {
+                    "File" => ("pi.files.file", "path", candidate.label.clone())
+                    "Place" => ("pi.mentions.workspace", "workspace", candidate.id[6..].clone())
+                    _ => ("pi.mentions.thing", "thing", candidate.id[6..].clone())
+                }
+                next.push(.Mention {
+                    id: candidate.id.clone(), label: label.clone(), mention_type,
+                    subject: .Obj { keys: [field], values: [.Str { value: subject_id }] }
+                })
+                next.push(.Words { text: " " })
+                nws_set_draft(mut state, move next)
+            } else {
+                nws_change_draft(mut state, insertion)
+            }
             mention_marks_track(mut state.mention_marks, [MentionMarkChip { id: label.clone(), subject_key: label.clone() }], 0u64)
             let ask = mention_marks_tick(mut state.mention_marks, MENTION_CHECK_PAUSE_MS)
             if ask.is_none() { ask = mention_marks_recheck(mut state.mention_marks) }
@@ -3289,7 +3480,8 @@ pub fn apply_native_workspace_msg(
         }
         .CopyCodeBlock { block_key, code } => {
             state.copied_code_block_key = block_key
-            state.last_copied_code = code
+            let spans: Vec<marrow.ribo_widgets.TranscriptCopySpan> = [.Text { text: code.clone() }]
+            state.last_copied_code = marrow.ribo_widgets.copy_transcript_selection("", spans.view_of(), 0u64, code.len()).text
             .None
         }
         .SelectTab { id } => {
@@ -3637,7 +3829,7 @@ pub fn apply_native_workspace_msg(
             } else {
                 "${state.composer_text.trim()}\n\n$prompt"
             }
-            state.composer_text = combined
+            nws_change_draft(mut state, combined)
             apply_native_workspace_msg(mut state, .SubmitPrompt)
         }
         .Plugin { action } => {
@@ -4028,23 +4220,43 @@ pub fn apply_native_workspace_msg(
             if text != state.mention_dismissed_text {
                 state.mention_dismissed_text = ""
             }
-            if text != state.composer_text {
-                state.mention_selected_idx = 0u64
-                if !state.composer_state.refused_spans.is_empty() {
-                    // The shared diff returns UTF-8 byte boundaries. Refused spans use scalars.
-                    let old = state.composer_text.clone()
-                    let edit = marrow.ribo_widgets.minimal_document_diff(old, text)
-                    let start = cp_len(old[0..edit.start])
-                    let removed = cp_len(old[edit.start..(edit.start + edit.delete_len)])
-                    let _ = composer_apply_edit(mut state.composer_state, old, start, removed, edit.insert_text)
-                }
-            }
-            state.composer_text = text
+            if text != state.composer_text { state.mention_selected_idx = 0u64 }
+            nws_change_draft(mut state, text)
             state.focused_field = .Composer
             .None
         }
+        .ComposerPaste { text, mentions_json, origin } => {
+            let end = state.composer_text.len()
+            let range = std.mem.take(mut state.composer_paste_range) ?? ui.doc.Selection { anchor: end, caret: end }
+            let copied: Option<Vec<marrow.ribo_widgets.CopiedMentionPart>> = if mentions_json is .Some(json) {
+                marrow.ribo_widgets.parse_pasted_mention_parts(json, origin)
+            } else { .None }
+            let pasted = match copied {
+                .Some(items) => nws_paste_segments(text, .Some(items.view_of()))
+                .None => nws_paste_segments(text, .None)
+            }
+            if pasted.is_empty() { return .None }
+            let parts = nws_draft_segments(state)
+            nws_shift_refused_spans(mut state, range.start(), range.end(), nws_segments_text(pasted.view_of()))
+            nws_set_draft(mut state, move nws_splice_draft(parts.view_of(), range, end, pasted.view_of()))
+            state.mention_dismissed_text = state.composer_text.clone()
+            state.mention_selected_idx = 0u64
+            state.focused_field = .Composer
+            .None
+        }
+        .ComposerAttach { path } => {
+            if !nws_can_submit_prompt(state) { return .None }
+            let label = nws_path_basename(path)
+            if !marrow.ribo_client.valid_upload_name(label) { return .None }
+            state.composer_next_upload += 1u64
+            let id = "attachment-${state.composer_next_upload}"
+            let place_id = if state.active_place_id.is_empty() { "home" } else { state.active_place_id.clone() }
+            state.composer_uploads.insert(id.clone(), (nws_draft_key(state), label))
+            .Some(.UploadComposerFile { id, place_id, path })
+        }
         .ComposerInsertNewline => {
-            state.composer_text.push("\n")
+            let next = "${state.composer_text}\n"
+            nws_change_draft(mut state, next)
             state.mention_dismissed_text = ""
             state.mention_selected_idx = 0u64
             state.focused_field = .Composer
@@ -4052,11 +4264,15 @@ pub fn apply_native_workspace_msg(
         }
         .SubmitPrompt => {
             if !nws_can_submit_prompt(state) { return .None }
-            // Strict empty/whitespace no-op: never repeats prior message or emits RPC.
-            if state.composer_text.trim().is_empty() {
-                return .None
+            let displayed_prompt = state.composer_text.clone()
+            let raw_prompt = match nws_send_text(state) {
+                .Ok(text) => text
+                .Err(reason) => {
+                    state.error_text = .Some(reason)
+                    return .None
+                }
             }
-            let raw_prompt = state.composer_text.clone()
+            if raw_prompt.trim().is_empty() { return .None }
             let prompt = raw_prompt.clone()
             // Expand matching `/template <args>` using `fill_template` before sending (disk re-read runs at send boundary in `main.blood`).
             if state.templates_enabled && pr_parse_slash_command(raw_prompt) is .Some((cmd_name, cmd_args, _)) {
@@ -4082,6 +4298,7 @@ pub fn apply_native_workspace_msg(
             if !state.discovered_skills.is_empty() && prompt.contains("@") {
                 prompt = prompt_expand_skill_mentions_cached(prompt, state.discovered_skills.clone(), state.skills_switches)
             }
+            let transcript_prompt = if displayed_prompt != raw_prompt { displayed_prompt } else { prompt.clone() }
             // Route through `composer_state` for `/compact`, schema length check, and send tracking.
             match composer_begin_send(mut state.composer_state, prompt, .Steer) {
                 .Err(reason) => {
@@ -4091,7 +4308,7 @@ pub fn apply_native_workspace_msg(
                 .Ok((_, .None)) => {
                     // Handled as `/compact` (when `can_configure == true`).
                     nws_refresh_transcript_caches(mut state)
-                    state.composer_text = ""
+                    nws_set_draft(mut state, move [])
                     nws_save_active_draft(mut state)
                     state.error_text = .None
                     state.close_popovers()
@@ -4121,7 +4338,7 @@ pub fn apply_native_workspace_msg(
             let last_decl = state.slots.declare("ribo.composer.last_prompt", "", true, 1u64, .Last, "")
             let _ = state.slots.set(last_decl, state.active_thing_id.clone(), prompt.clone())
             // Clear draft immediately so double-clicking Send cannot send duplicates.
-            state.composer_text = ""
+            nws_set_draft(mut state, move [])
             nws_save_active_draft(mut state)
             state.error_text = .None
             state.close_popovers()
@@ -4130,7 +4347,7 @@ pub fn apply_native_workspace_msg(
                 if state.active_thread_id is .Some(tid) && !tid.is_empty() {
                     let tid_owned = tid.clone()
                     let env_opt = nws_thread_environment_id(state, tid_owned)
-                    nws_append_input(mut state, prompt)
+                    nws_append_input(mut state, transcript_prompt)
                     state.messages_by_thread.insert(tid_owned.clone(), state.messages.clone())
                     state.is_streaming = true
                     if nws_is_provisional_thread_id(state, tid_owned) {
@@ -4184,7 +4401,7 @@ pub fn apply_native_workspace_msg(
                 .Some(state.active_thing_id.clone())
             }
 
-            nws_append_input(mut state, prompt)
+            nws_append_input(mut state, transcript_prompt)
             if target_thing_opt is .Some(active_tid) {
                 state.messages_by_thing.insert(active_tid.clone(), state.messages.clone())
             }
@@ -4393,29 +4610,37 @@ pub fn apply_native_workspace_msg(
             .None
         }
         .ComposerFill { text } => {
-            state.composer_text = composer_fill(mut state.composer_state, state.composer_text, text)
+            let next = composer_fill(mut state.composer_state, state.composer_text, text)
+            if composer_can_render(state.composer_state) { nws_set_draft(mut state, move nws_paste_segments(next, .None)) }
             .None
         }
         .ComposerQuote { text } => {
-            state.composer_text = composer_quote_answer(mut state.composer_state, state.composer_text, text)
+            let next = composer_quote_answer(mut state.composer_state, state.composer_text, text)
+            nws_change_draft(mut state, next)
             .None
         }
         .ComposerSendWithMode { mode } => {
             if !composer_can_render(state.composer_state) { return .None }
-            let prompt = state.composer_text.clone()
+            let prompt = match nws_send_text(state) {
+                .Ok(text) => text
+                .Err(reason) => {
+                    state.error_text = .Some(reason)
+                    return .None
+                }
+            }
             match composer_begin_send(mut state.composer_state, prompt, mode) {
                 .Err(reason) => {
                     state.error_text = .Some(reason.clone())
                     .None
                 }
                 .Ok((next_draft, .None)) => {
-                    state.composer_text = next_draft
+                    nws_change_draft(mut state, next_draft)
                     nws_save_active_draft(mut state)
                     nws_refresh_transcript_caches(mut state)
                     .None
                 }
                 .Ok((next_draft, .Some(_seq))) => {
-                    state.composer_text = next_draft
+                    nws_change_draft(mut state, next_draft)
                     nws_save_active_draft(mut state)
                     state.error_text = .None
                     state.close_popovers()
@@ -4451,7 +4676,8 @@ pub fn apply_native_workspace_msg(
             }
         }
         .ComposerCancelQueued { item_id } => {
-            state.composer_text = composer_withdraw_own_queued(mut state.composer_state, state.composer_text, item_id)
+            let next = composer_withdraw_own_queued(mut state.composer_state, state.composer_text, item_id)
+            nws_change_draft(mut state, next)
             .None
         }
         .ComposerCancelCompaction => {
@@ -6885,6 +7111,15 @@ pub fn apply_chord_frame(mut state: NativeWorkspaceState, frame: marrow.ribo_cho
             false
         }
         .Result { call_id, payload } => {
+            if state.composer_upload_calls.remove(call_id) is .Some(id) {
+                let path: Option<str> = if payload is .Some(p)
+                    && (try p.body.into_str(marrow.ribo_chord.DEFAULT_MAX_DECODED_BYTES)) is .Ok(json) {
+                    plugin_row_field(std.json.Cursor.new(std.bytes.of_str(json)), "path")
+                } else { .None }
+                let result: Result<str, str> = if path is .Some(name) && !name.is_empty() { .Ok(name) } else { .Err("Missing uploaded file path.") }
+                nws_finish_composer_upload(mut state, id, result)
+                return false
+            }
             if state.sign_ins_call.clone() is .Some((id, target)) && id == call_id {
                 state.sign_ins_call = .None
                 state.me_modal.sign_out_in_flight = false
@@ -6989,6 +7224,10 @@ pub fn apply_chord_frame(mut state: NativeWorkspaceState, frame: marrow.ribo_cho
             false
         }
         .Error { call_id, error_json } => {
+            if state.composer_upload_calls.remove(call_id) is .Some(id) {
+                nws_finish_composer_upload(mut state, id, .Err(nws_extract_error_message(error_json)))
+                return false
+            }
             if state.sign_ins_call.clone() is .Some((id, target)) && id == call_id {
                 state.sign_ins_call = .None
                 let err_msg = nws_extract_error_message(error_json)
@@ -9459,14 +9698,27 @@ priv fn draw_nws_composer_block(
     let cs_view = state.composer_state.clone()
     cs_view.agent_busy = streaming
     let show_stop = composer_shows_stop(cs_view, state.composer_text)
-    let can_send = !state.composer_text.trim().is_empty()
+    let key = nws_draft_key(state)
+    let uploading = false
+    for id in state.composer_uploads.keys_view() {
+        if state.composer_uploads.lookup(id) is .Some((draft, _)) && draft == key {
+            uploading = true
+            break
+        }
+    }
     let (model_name, model_prov) = nws_active_model_parts(state)
     let think_disp = if nws_thinking_levels(state).is_empty() { "" } else { state.thinking_level.clone() }
     let next_think = nws_next_thinking_level(state)
     let max_model_chars: u64 = if block_w >= 560.0f32 { 44u64 } else if block_w >= 400.0f32 { 28u64 } else { 18u64 }
     let short_model = nws_truncate_title(model_name, max_model_chars)
 
+    let can_send = !uploading && !state.composer_text.trim().is_empty()
+
     v.col("nws-composer-block", ui.Box { w: .Fixed { pt: block_w }, h: .Hug, gap: 8.0 }, |mut v| {
+        if uploading {
+            let st = v.style(ui.Style { color: .Some(p.text_muted), font: nws_font(p, 11.5, ui.FACE_MEDIUM) })
+            v.text("nws-composer-upload", "Uploading attachment…", st)
+        }
         if state.composer_state.notice_error is .Some(err_msg) && !err_msg.is_empty() {
             let nst = v.style(ui.Style {
                 color: .Some(p.error)
