@@ -2757,6 +2757,253 @@ printf 'BASH_FINISHED\\n'
       return "startup, provider authorization, and credential resolution all preserved literal values";
     });
 
+    // Pi 1.12.0 args.test.ts and package-command-paths.test.ts.
+    for (const fixture of [
+      { title: "[#19078] --mode requires an operand", args: ["--mode"], code: 2, error: "missing value for option '--mode'" },
+      { title: "--mode does not consume the next flag", args: ["--mode", "--version"], code: 2, error: "missing value for option '--mode'" },
+      { title: "[#19080] A second --mode still validates its operand", args: ["--mode", "json", "--mode", "yaml"], code: 2, error: "invalid value 'yaml' for '--mode'" },
+      { title: "[#18978] --agent-dir requires a directory", args: ["--agent-dir"], code: 2, error: "missing value for option '--agent-dir'" },
+      { title: "[#20351] Install rejects an unknown option", args: ["install", "--unknown"], code: 1,
+        error: 'Unknown option --unknown for "install".\nUse "pi --help" or "pi install <source> [-l] [--approve|--no-approve]".\n' },
+      { title: "[#20352] Install reports a missing source with usage", args: ["install"], code: 1,
+        error: "Missing install source.\nUsage: pi install <source> [-l]\n" },
+      { title: "[#20347] Model catalog refresh rejects a second update target", args: ["update", "--models", "--self"], code: 1,
+        error: "--models cannot be combined with --self" },
+    ]) {
+      await runScenario(fixture.title, async (env) => {
+        const result = await runLiveCommand(bin, fixture.args, env);
+        assert(result.code === fixture.code && result.stdout === "" && result.stderr.includes(fixture.error), JSON.stringify(result));
+        assert(!result.stderr.includes("\n    at "), result.stderr);
+        return result.stderr.trim();
+      });
+    }
+
+    await runScenario("[#19052] --version takes precedence over help and a prompt", async (env) => {
+      const result = await runLiveCommand(bin, ["--version", "--help", "some message"], env);
+      assert(result.code === 0 && /^mito \S+[^\n]*\n$/.test(result.stdout) && result.stderr === "", JSON.stringify(result));
+      assert(mock.requests.length === 0, "a version query contacted the model");
+      return result.stdout.trim();
+    });
+
+    await runScenario("[#21287] Redirected help writes plain usage to stdout", async (env) => {
+      const result = await runLiveCommand(bin, ["--help"], env);
+      assert(result.code === 0 && result.stdout.includes("Usage:") && !result.stdout.includes("\x1b"), JSON.stringify(result));
+      assert(result.stderr === "" && mock.requests.length === 0, JSON.stringify(result));
+      return "piped stdout contained plain usage and stderr was empty";
+    });
+
+    await runScenario("[#20343] Install help prints usage on stdout", async (env) => {
+      const result = await runLiveCommand(bin, ["install", "--help"], env);
+      assert(result.code === 0 && result.stderr === "" && result.stdout.includes("Usage:") &&
+        result.stdout.includes("pi install <source> [-l]"), JSON.stringify(result));
+      return "install help exited successfully";
+    });
+
+    // Pi 1.12.0 agent-dir-arg.test.ts. Give each agent directory distinct models.
+    for (const fixture of [
+      { title: "[#18975] The last --agent-dir takes precedence", args: ["--agent-dir", "first-agent", "--agent-dir", "second-agent"] },
+      { title: "[#18979] Startup lists models from the requested agent directory", args: ["--agent-dir", "second-agent"] },
+    ]) {
+      await runScenario(fixture.title, async (env) => {
+        for (const directory of ["first-agent", "second-agent"]) {
+          const agentDir = join(env.cwd, directory);
+          mkdirSync(agentDir);
+          writeFileSync(join(agentDir, "models.json"), JSON.stringify({
+            providers: { local: { baseUrl: mock.baseUrl, api: "openai-completions", apiKey: "test", models: [{ id: `${directory}-model` }] } },
+          }));
+        }
+        const result = await runLiveCommand(bin, ["--list-models", "agent-model", ...fixture.args], env);
+        assert(result.code === 0 && result.stderr === "" && result.stdout.includes("second-agent-model") &&
+          !result.stdout.includes("first-agent-model"), JSON.stringify(result));
+        return "the model listing used the selected directory's models.json";
+      });
+    }
+
+    // Pi 1.12.0 args.test.ts. Check the model-facing messages.
+    const messageText = (request: CapturedRequest, role: string): string[] =>
+      request.messages.filter(message => message.role === role).map(({ content }) => {
+        if (typeof content === "string") return content;
+        assert(Array.isArray(content), JSON.stringify(content));
+        return content.map(block => block.text ?? "").join("");
+      });
+
+    await runScenario("[#19057] A print prompt can start with YAML frontmatter", async (env) => {
+      const prompt = "---\ntitle: hello\n---\nSay hi.";
+      const result = await runLiveCommand(bin, ["--offline", "--no-session", "--provider", "local", "--model", "mock-model", "-p", prompt], env);
+      assert(result.code === 0 && mock.requests.length === 1, JSON.stringify(result));
+      deepStrictEqual(messageText(mock.requests[0], "user"), [prompt]);
+      return "the model received the whole prompt verbatim";
+    });
+
+    await runScenario("[#19058] Options after -p select the provider without becoming prompt text", async (env) => {
+      const path = join(env.agentDir, "models.json");
+      const config = JSON.parse(readFileSync(path, "utf8"));
+      config.providers.alternate = {
+        ...config.providers.local, apiKey: "alternate-key",
+      };
+      writeFileSync(path, JSON.stringify(config));
+      for (const [provider, key] of [["local", "test-key"], ["alternate", "alternate-key"]]) {
+        mock.reset();
+        const result = await runLiveCommand(bin, [
+          "--offline", "--no-session", "--model", "mock-model", "-p", "--provider", provider, "Say hi.",
+        ], env);
+        assert(result.code === 0 && result.stdout.includes("mock default response") && mock.requests.length === 1, JSON.stringify(result));
+        assert(mock.requests[0].headers.authorization === `Bearer ${key}`, `the request did not use provider ${provider}`);
+        deepStrictEqual(messageText(mock.requests[0], "user"), ["Say hi."]);
+      }
+      return "each provider received only the positional prompt and used its configured credential";
+    });
+
+    await runScenario("[#19065] --api-key supplies the bearer credential for the run", async (env) => {
+      const result = await runLiveCommand(bin, [
+        "--offline", "--no-session", "--provider", "local", "--model", "mock-model", "--api-key", "sk-test-key", "-p", "hello",
+      ], env);
+      assert(result.code === 0 && mock.requests.length === 1, JSON.stringify(result));
+      assert(mock.requests[0].headers.authorization === "Bearer sk-test-key", "request did not use the explicit API key");
+      return "the loopback provider received the CLI credential";
+    });
+
+    await runScenario("[#19068] Repeated --append-system-prompt flags retain both values in order", async (env) => {
+      const result = await runLiveCommand(bin, modelArgs(mock.baseUrl, [
+        "--offline", "--no-session", "--append-system-prompt", "Context A", "--append-system-prompt", "Context B", "-p", "hello",
+      ]), env);
+      assert(result.code === 0 && mock.requests.length === 1, JSON.stringify(result));
+      const system = messageText(mock.requests[0], "system").join("\n");
+      assert(system.indexOf("Context A") >= 0 && system.indexOf("Context B") > system.indexOf("Context A"), system);
+      return "both appended contexts appeared in order in the system prompt";
+    });
+
+    await runScenario("[#19132] @file operands are read in argument order", async (env) => {
+      const first = join(env.cwd, "README.md");
+      const second = join(env.cwd, "main.ts");
+      writeFileSync(first, "first file fixture");
+      writeFileSync(second, "second file fixture");
+      const result = await runLiveCommand(bin, modelArgs(mock.baseUrl, [
+        "--offline", "--no-session", "-p", "@README.md", "@main.ts",
+      ]), env);
+      assert(result.code === 0 && mock.requests.length === 1, JSON.stringify(result));
+      deepStrictEqual(messageText(mock.requests[0], "user"), [
+        `<file name="${first}">\nfirst file fixture\n</file>\n<file name="${second}">\nsecond file fixture\n</file>`,
+      ]);
+      return "both files were expanded in the order given";
+    });
+
+    await runScenario("[#19076] Text, JSON, and RPC modes produce their respective outputs", async (env) => {
+      const text = await runLiveCommand(bin, modelArgs(mock.baseUrl, ["--offline", "--no-session", "--mode", "text", "hello"]), env);
+      deepStrictEqual(text, { code: 0, stdout: "mock default response\n", stderr: "" });
+      const json = await runLiveCommand(bin, modelArgs(mock.baseUrl, ["--offline", "--no-session", "--mode", "json", "hello"]), env);
+      assert(json.code === 0 && json.stderr === "" && parseJsonLines(json.stdout).some(event => event.type === "agent_end"), JSON.stringify(json));
+      const rpc = await runLiveCommand(bin, modelArgs(mock.baseUrl, ["--offline", "--no-session", "--mode", "rpc"]), env,
+        JSON.stringify({ id: "state", type: "get_state" }) + "\n");
+      assert(rpc.code === 0 && rpc.stderr === "" && parseJsonLines(rpc.stdout).some(event =>
+        event.id === "state" && event.type === "response" && event.command === "get_state" && event.success === true), JSON.stringify(rpc));
+      return "all three output modes completed with their expected protocol";
+    });
+
+    await runScenario("[#19073] --thinking initializes the RPC session at the requested level", async (env) => {
+      const result = await runLiveCommand(bin, ["--offline", "--no-session", "--provider", "local", "--model", "mock-model",
+        "--mode", "rpc", "--thinking", "high"], env, JSON.stringify({ id: "state", type: "get_state" }) + "\n");
+      assert(result.code === 0, JSON.stringify(result));
+      const state = parseJsonLines(result.stdout).find(event => event.id === "state");
+      assert(state?.success === true, JSON.stringify(state));
+      assert((state.data as Record<string, unknown>).thinkingLevel === "high", JSON.stringify(state));
+      return "get_state returned thinkingLevel high";
+    });
+
+    // Pi 1.12.0 args.test.ts and session-file-invalid.test.ts. Use real transcript files.
+    await runScenario("[#19072] --export writes the input transcript as HTML", async (env) => {
+      const session = join(env.cwd, "session.jsonl");
+      mock.setTurns([{ text: "exported assistant reply" }]);
+      const seed = await runLiveCommand(bin, modelArgs(mock.baseUrl, ["--offline", "--session", session, "-p", "exported user prompt"]), env);
+      assert(seed.code === 0 && existsSync(session), JSON.stringify(seed));
+      const result = await runLiveCommand(bin, ["--export", "session.jsonl"], env);
+      const output = join(env.cwd, "session.html");
+      deepStrictEqual(result, { code: 0, stdout: `Exported to ${output}\n`, stderr: "" });
+      const html = readFileSync(output, "utf8");
+      assert(/<!doctype html>/i.test(html) && html.includes("exported user prompt") &&
+        html.includes("exported assistant reply"), "HTML export omitted the transcript");
+      return "both messages were present in the default HTML output";
+    });
+
+    await runScenario("[#20978] An invalid session reports an error and preserves its contents", async (env) => {
+      const path = join(env.cwd, "not-a-session.log");
+      const original = '{"type":"event","data":"not a session"}\n';
+      writeFileSync(path, original);
+      const result = await runLiveCommand(bin, modelArgs(mock.baseUrl, ["--offline", "--session", path, "-p", "hi"]), env);
+      assert(result.code === 1 && result.stderr.includes(`Session file is not a valid pi session: ${path}`), JSON.stringify(result));
+      assert(!result.stderr.includes("SessionManager.open") && !result.stderr.includes("\n    at "), result.stderr);
+      assert(readFileSync(path, "utf8") === original && mock.requests.length === 0, "invalid session was used or rewritten");
+      return "the friendly diagnostic left the input file intact";
+    });
+
+    // Pi 1.12.0 export-html-cost.test.ts.
+    await runScenario("[#19549] Export uses recorded costs and sums components for legacy entries", async (env) => {
+      const timestamp = new Date(0).toISOString();
+      const entries = [
+        { type: "session", version: 3, id: "cost-fixture", cwd: env.cwd, timestamp },
+        ...[
+          { input: 0.1, output: 0.2, cacheRead: 0, cacheWrite: 0, total: 0.9 },
+          { input: 0.4, output: 0.1, cacheRead: 0, cacheWrite: 0 },
+        ].map((cost, index) => ({
+          type: "message",
+          id: `reply-${index}`,
+          parentId: index === 0 ? null : "reply-0",
+          timestamp,
+          message: { role: "assistant", content: [], usage: { cost }, timestamp: index },
+        })),
+      ];
+      writeFileSync(join(env.cwd, "cost.jsonl"), entries.map(entry => JSON.stringify(entry)).join("\n") + "\n");
+      const result = await runLiveCommand(bin, ["--export", "cost.jsonl"], env);
+      assert(result.code === 0 && result.stderr === "", JSON.stringify(result));
+      const html = readFileSync(join(env.cwd, "cost.html"), "utf8");
+      const embedded = html.match(/<script id="session-data" type="application\/json">([^<]+)<\/script>/);
+      assert(embedded, "HTML export is missing session data");
+      const { cost } = JSON.parse(embedded[1]).stats.usage;
+      for (const [key, expected] of Object.entries({ input: 0.5, output: 0.3, total: 1.4 })) {
+        assert(Math.abs(cost[key] - expected) < 1e-9, JSON.stringify(cost));
+      }
+      return "HTML carried the expected input, output, and total cost";
+    });
+
+    // Pi 1.12.0 default-tools-setting.test.ts.
+    await runScenario("[#19479] Explicit tool options take precedence over configured defaults", async (env) => {
+      for (const fixture of [
+        { defaults: ["grep"], flags: ["--tools", "read"], expected: ["read"] },
+        { defaults: ["read", "grep"], flags: ["--exclude-tools", "read"], expected: ["grep"] },
+        { defaults: ["read"], flags: ["--no-tools"], expected: [] },
+      ]) {
+        writeFileSync(join(env.agentDir, "settings.json"), JSON.stringify({ defaultTools: fixture.defaults }));
+        mock.reset();
+        const result = await runLiveCommand(bin, modelArgs(mock.baseUrl, ["--offline", "--no-session", ...fixture.flags, "-p", "hello"]), env);
+        assert(result.code === 0 && mock.requests.length === 1, JSON.stringify(result));
+        const tools = (mock.requests[0].body.tools ?? []) as Array<{ function: { name: string } }>;
+        deepStrictEqual(tools.map(tool => tool.function.name), fixture.expected);
+      }
+      return "allowlist, exclusion, and tool disabling all overrode settings";
+    });
+
+    // Pi 1.12.0 print-mode.test.ts.
+    await runScenario("[#20646] Print emits session_shutdown and exits one on an assistant error", async (env) => {
+      const ext = join(env.cwd, "shutdown.mjs");
+      const capture = join(env.cwd, "shutdown.jsonl");
+      writeFileSync(ext, `
+        import { appendFileSync } from "node:fs";
+        export default pi => pi.on("session_shutdown", event =>
+          appendFileSync(${JSON.stringify(capture)}, JSON.stringify(event) + "\\n"));
+      `);
+      writeFileSync(join(env.agentDir, "settings.json"), JSON.stringify({
+        retry: { enabled: false, maxRetries: 0, provider: { maxRetries: 0 } },
+      }));
+      mock.setTurns([{ status: 400 }]);
+      const result = await runLiveCommand(bin, [
+        "--offline", "--provider", "local", "--model", "mock-model", "--no-session", "-e", ext, "-p", "hello",
+      ], env);
+      assert(result.code === 1 && result.stderr.includes("Server overloaded") && mock.requests.length === 1, JSON.stringify(result));
+      const events = parseJsonLines(readFileSync(capture, "utf8"));
+      assert(events.length === 1 && events[0].type === "session_shutdown" && events[0].reason === "quit", JSON.stringify(events));
+      return "the provider error reached stderr and shutdown ran once";
+    });
+
   } finally {
     mock.stop();
     for (const sp of spillFilesToClean) {
