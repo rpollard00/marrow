@@ -5326,6 +5326,217 @@ exec "$REAL_BUN" "$@"
       }
     });
 
+    // Capture the real subprocess argv while keeping package operations off the public network.
+    function recordPackageCommand(ie: IsolatedEnv, executable: string, action = "") {
+      const dir = join(ie.root, "package-bin");
+      const log = join(ie.root, "package-command.jsonl");
+      writeExecutable(join(dir, executable), `#!${process.execPath}
+import { appendFileSync, writeFileSync } from "node:fs";
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(log)}, JSON.stringify({ args, cwd: process.cwd() }) + "\\n");
+${action}
+`);
+      ie.env.PATH = dir + ":" + ie.env.PATH;
+      if (executable === "npm") {
+        const guard = join(dir, "unexpected-bun");
+        writeExecutable(guard, "#!/bin/sh\necho 'unexpected Bun package command' >&2\nexit 99\n");
+        ie.env.PI_BUN_BIN = guard;
+      }
+      return () => existsSync(log) ? readJsonLines(log) : [];
+    }
+
+    const npmPeerFlags = ["--legacy-peer-deps", "--no-audit", "--no-fund"];
+    const gitNpmArgs = ["install", "--omit=dev", ...npmPeerFlags];
+    const gitPnpmArgs = [
+      "install", "--prod", "--config.auto-install-peers=false",
+      "--config.strict-peer-dependencies=false", "--config.strict-dep-builds=false",
+    ];
+    for (const [title, wrapper, prefixFlag, flags] of [
+      ["[#20415] npm install preserves the configured wrapper argv", ["exec", "node@20", "--", "npm"], "--prefix", npmPeerFlags],
+      ["[#20418] a Bun wrapper uses --cwd for managed npm installs", ["exec", "bun@1", "--", "bun"], "--cwd", ["--omit=peer"]],
+    ] as const) {
+      await isolated(title, async ie => {
+        const calls = recordPackageCommand(ie, "mise");
+        setSettings(ie, { npmCommand: ["mise", ...wrapper] });
+        const result = await runMito(bin, ["install", "npm:@scope/pkg"], ie);
+        assert(result.exitCode === 0, result.stderr);
+        deepStrictEqual(calls(), [{
+          args: [...wrapper, "install", "@scope/pkg", prefixFlag, realpathSync(join(ie.agentDir, "npm")), ...flags],
+          cwd: ie.cwd,
+        }]);
+      });
+    }
+
+    await isolated("[#20416] default npm uninstall passes --legacy-peer-deps", async ie => {
+      const calls = recordPackageCommand(ie, "npm");
+      mkdirSync(join(ie.agentDir, "npm"), { recursive: true });
+      setSettings(ie, { packages: ["npm:@scope/pkg"] });
+      const result = await runMito(bin, ["remove", "npm:@scope/pkg"], ie);
+      assert(result.exitCode === 0, result.stderr);
+      deepStrictEqual(calls(), [{
+        args: ["uninstall", "@scope/pkg", "--prefix", realpathSync(join(ie.agentDir, "npm")), ...npmPeerFlags],
+        cwd: ie.cwd,
+      }]);
+    });
+
+    await isolated("[#20417] default npm install and uninstall use the real managed prefix", async ie => {
+      const link = join(ie.root, "linked-agent");
+      symlinkSync(ie.agentDir, link, "dir");
+      ie.env.PI_CODING_AGENT_DIR = link;
+      const calls = recordPackageCommand(ie, "npm");
+      for (const verb of ["install", "remove"]) {
+        const result = await runMito(bin, [verb, "npm:@scope/pkg"], ie);
+        assert(result.exitCode === 0, result.stderr);
+      }
+      const prefix = realpathSync(join(ie.agentDir, "npm"));
+      deepStrictEqual(calls(), ["install", "uninstall"].map(verb => ({
+        args: [verb, "@scope/pkg", "--prefix", prefix, ...npmPeerFlags],
+        cwd: ie.cwd,
+      })));
+    });
+
+    const dependencyRepo = gitd.createRepo("batch-four-dependencies", {
+      "package.json": JSON.stringify({ name: "repo", version: "1.0.0", peerDependencies: { peer: "*" } }),
+    });
+    for (const [title, executable, wrapper, args] of [
+      ["[#20419] Git dependency install suppresses npm peer resolution", "npm", [], gitNpmArgs],
+      ["[#20424] the package manager after -- controls Git dependency flags", "npm", ["exec", "--", "pnpm"], gitPnpmArgs],
+      ["[#20425] a corepack pnpm wrapper receives pnpm dependency flags", "corepack", ["pnpm"], gitPnpmArgs],
+      ["[#20426] Bun Git dependency install omits development and peer dependencies", "bun", [], ["install", "--omit=dev", "--omit=peer"]],
+    ] as const) {
+      await isolated(title, async ie => {
+        const url = "https://github.com/user/repo";
+        offlineGit(ie, url, dependencyRepo.bareDir);
+        const calls = recordPackageCommand(ie, executable);
+        if (wrapper.length || executable !== "npm") setSettings(ie, { npmCommand: [executable, ...wrapper] });
+        const result = await runMito(bin, ["install", "git:github.com/user/repo"], ie);
+        assert(result.exitCode === 0, result.stderr);
+        const checkout = singleCheckout(ie);
+        deepStrictEqual(calls(), [{ args: [...wrapper, ...args], cwd: checkout }]);
+        deepStrictEqual(runGit(["rev-parse", "HEAD"], checkout), dependencyRepo.initialSha);
+      });
+    }
+
+    await isolated("[#20421] a dependency install failure cleans up a new Git checkout", async ie => {
+      const url = "https://github.com/user/repo";
+      offlineGit(ie, url, dependencyRepo.bareDir);
+      const calls = recordPackageCommand(ie, "npm", `
+console.error("simulated dependency install failure");
+process.exit(9);
+`);
+      const source = "git:github.com/user/repo";
+      const result = await runMito(bin, ["install", source], ie);
+      assert(result.exitCode !== 0 && result.stderr.includes("simulated dependency install failure"), result.stderr);
+      assert(calls().length === 1, JSON.stringify(calls()));
+      const checkout = String(calls()[0].cwd);
+      assert(!existsSync(checkout), `Failed checkout still exists at ${checkout}`);
+      assert(!readSettings(join(ie.agentDir, "settings.json")).packages, "Failed install changed settings");
+    });
+
+    await isolated("[#20336] update skips project trust prompts and the project_trust extension hook", async ie => {
+      const calls = recordPackageCommand(ie, "project-npm");
+      const marker = join(ie.cwd, "trust-hook");
+      writeText(join(ie.agentDir, "extensions", "trust.js"), `
+import { writeFileSync } from "node:fs";
+export default pi => pi.on("project_trust", () => {
+  writeFileSync(${JSON.stringify(marker)}, "");
+  return { trusted: "yes" };
+});
+`);
+      setSettings(ie, { defaultProjectTrust: "always" });
+      writeText(join(ie.cwd, ".pi/settings.json"), JSON.stringify({
+        packages: ["npm:fake-package"], npmCommand: ["project-npm"],
+      }));
+      const result = await runMito(bin, ["update", "--extensions"], ie);
+      assert(result.exitCode === 0 && !existsSync(marker), result.stderr + result.stdout);
+      deepStrictEqual(result.stdout.trim(), "Packages are already up to date");
+      deepStrictEqual(calls(), []);
+    });
+
+    await isolated("[#20509] update includes a project-only package with autoload disabled", async ie => {
+      const calls = recordPackageCommand(ie, "npm");
+      const piDir = join(ie.cwd, ".pi");
+      writeText(join(ie.agentDir, "trust.json"), JSON.stringify({ [ie.cwd]: true }));
+      writeText(join(piDir, "settings.json"), JSON.stringify({
+        packages: [{ source: "npm:pi-tools", autoload: false }],
+      }));
+      const result = await runMito(bin, ["update", "--extensions"], ie);
+      assert(result.exitCode === 0, result.stderr + result.stdout);
+      deepStrictEqual(calls(), [{
+        args: ["install", "pi-tools@latest", "--prefix", realpathSync(join(piDir, "npm")), ...npmPeerFlags],
+        cwd: ie.cwd,
+      }]);
+    });
+
+    for (const [title, source, installed, registry, shouldInstall] of [
+      ["npm update queries and installs the configured range through the inherited wrapper", "example@^1.0.0", "1.0.0", ["1.2.0", "1.0.0"], true],
+      ["[#20504] npm skips a project update when the installed version matches the highest registry match", "example@^1.0.0", "1.3.1", ["1.0.0", "1.3.1", "1.0.2"], false],
+      ["[#20505] npm skips a project update when the installed version is newer than the registry", "example", "2.0.0", "1.9.0", false],
+    ] as const) {
+      await isolated(title, async ie => {
+        const piDir = join(ie.cwd, ".pi");
+        const prefix = join(piDir, "npm");
+        const manifest = join(prefix, "node_modules/example/package.json");
+        writeText(manifest, JSON.stringify({ name: "example", version: installed }));
+        writeText(join(ie.agentDir, "trust.json"), JSON.stringify({ [ie.cwd]: true }));
+        writeText(join(piDir, "settings.json"), JSON.stringify({ packages: [`npm:${source}`] }));
+        if (shouldInstall) setSettings(ie, { npmCommand: ["custom-npm"] });
+        const calls = recordPackageCommand(ie, shouldInstall ? "custom-npm" : "npm", `
+if (args[0] === "view") {
+  console.log(JSON.stringify(args[1] === ${JSON.stringify(source)} ? ${JSON.stringify(registry)} : "1.0.0"));
+} else if (args[0] === "install") {
+  writeFileSync(${JSON.stringify(manifest)}, JSON.stringify({ name: "example", version: "1.2.0" }));
+}
+`);
+        const result = await runMito(bin, ["update", "npm:example"], ie);
+        assert(result.exitCode === 0, result.stderr + result.stdout);
+        const expected = [{ args: ["view", source, "version", "--json"], cwd: ie.cwd }];
+        if (shouldInstall) {
+          expected.push({ args: ["install", source, "--prefix", realpathSync(prefix), ...npmPeerFlags], cwd: ie.cwd });
+        }
+        deepStrictEqual(calls(), expected);
+        deepStrictEqual(readSettings(manifest).version, shouldInstall ? "1.2.0" : installed);
+        assert(result.stdout.includes(shouldInstall ? "Updated 1 package" : "already up to date"), result.stdout);
+      });
+    }
+
+    for (const [title, reasoning, map, levels] of [
+      ["[#21481] a non-reasoning model clamps thinking to off and cannot cycle", false, {}, []],
+      ["[#21482] RPC thinking levels cycle from high through xhigh and max to off", true, { xhigh: "xhigh", max: "max" }, ["xhigh", "max", "off"]],
+    ] as const) {
+      await isolated(title, async ie => {
+        const path = join(ie.agentDir, "models.json");
+        const models = JSON.parse(readFileSync(path, "utf8"));
+        Object.assign(models.providers.local.models[0], { reasoning, thinkingLevelMap: map });
+        writeText(path, JSON.stringify(models));
+        const rpc = new LiveRpcClient(bin, ie, ["--no-session"]);
+        async function command(type: string, fields: Record<string, unknown> = {}) {
+          rpc.send({ id: type, type, ...fields });
+          const response = await rpc.waitForResponse(type);
+          assert(response.success === true, JSON.stringify(response));
+          return response.data;
+        }
+        try {
+          if (reasoning) {
+            deepStrictEqual(await command("get_available_thinking_levels"), {
+              levels: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+            });
+          }
+          await command("set_thinking_level", { level: "high" });
+          const state = await command("get_state") as { thinkingLevel: string };
+          deepStrictEqual(state.thinkingLevel, reasoning ? "high" : "off");
+          if (reasoning) {
+            for (const level of levels) deepStrictEqual(await command("cycle_thinking_level"), { level });
+          } else {
+            deepStrictEqual(await command("cycle_thinking_level"), null);
+          }
+        } finally {
+          assert(await rpc.close() === 0, rpc.stderr);
+        }
+      });
+    }
+
+
   } finally {
     try {
       await gitDaemon?.stop();
