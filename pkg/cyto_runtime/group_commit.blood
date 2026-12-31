@@ -331,6 +331,44 @@ priv fn make_publication_record(job: GroupCommitJob, pub_kind: PublicationKind, 
     }
 }
 
+/// Store earlier deferred writes in the first durable transaction that reads or
+/// changes them. Independent documents keep their original flush deadlines.
+priv fn depends_on_held(job: GroupCommitJob, held: GroupCommitJob) -> bool {
+    for did in held.plan.touched_docs {
+        if job.plan.touched_docs.contains(did) { return true }
+    }
+    for written in held.writes_keys {
+        for read in job.gate_keys {
+            if gate_keys_conflict(read, written) { return true }
+        }
+        for changed in job.writes_keys {
+            if gate_keys_conflict(changed, written) { return true }
+        }
+    }
+    false
+}
+
+/// Edges always point to an earlier admission. Walking backwards visits
+/// each candidate after every dependent that could pull it into the batch.
+priv fn held_dependencies(job: GroupCommitJob, held: Vec<GroupCommitJob>, absorbed: Set<u64>) -> Vec<u64> {
+    let selected: Vec<u64> = []
+    for offset in 0..held.len() {
+        let i = held.len() - 1u64 - offset
+        if absorbed.contains(held[i].job_id) { continue }
+        let needed = depends_on_held(job, held[i])
+        if !needed {
+            for later in selected {
+                if depends_on_held(held[later], held[i]) {
+                    needed = true
+                    break
+                }
+            }
+        }
+        if needed { selected.push(i) }
+    }
+    selected
+}
+
 /// Drains one group-commit batch through `DurableStore` with full per-part receipt, refusal,
 /// adoption, cache write-through, deferred-commit ordering, and publication scope semantics.
 /// Every durable write commits through the real `DurableStore` (SQLite WAL in production).
@@ -375,15 +413,53 @@ pub fn DurableSession.drain_group_commit_batch_with_hook(
     // preserving strict admission order.
     let admitted = line.pending_jobs.clone()
     line.pending_jobs = []
+    if sess.closed || sess.is_read_only() {
+        for j in admitted {
+            if !sess.closed && j.kind == .ReadJob {
+                outcomes.push((j.job_id, .ReadOnly))
+            } else if !sess.closed && j.kind == .NoWriteJob {
+                outcomes.push((j.job_id, .NoWrite))
+            } else {
+                let msg = if sess.closed { "session closed" } else { "ReadOnlySession" }
+                outcomes.push((j.job_id, .SessionFailed { cause: msg }))
+            }
+        }
+        line.active_reads = 0u64
+        return outcomes
+    }
     let durable_parts: Vec<GroupCommitJob> = []
+    let held = line.held_deferred_plans.clone()
+    let absorbed = Set.new<u64>()
     let call_idx = line.call_count
+    let refused_at: Option<u64> = .None
+    let plans_to_store: Vec<marrow.cyto_core.CommitPlan> = []
 
     for i in 0..admitted.len() {
         let j = admitted[i].clone()
-        if j.kind == .DurableCommit {
-            line.in_flight_job_ids.push(j.job_id)
-            durable_parts.push(j)
+        if j.kind == .DeferredCommit { held.push(j.clone()) }
+        if j.kind != .DurableCommit { continue }
+        line.in_flight_job_ids.push(j.job_id)
+        if refused_at.is_none() {
+            let selected = held_dependencies(j, held, absorbed)
+            if !selected.is_empty() {
+                let prefix: Vec<marrow.cyto_core.WriteOp> = []
+                for offset in 0..selected.len() {
+                    let earlier = selected[selected.len() - 1u64 - offset]
+                    for op in held[earlier].plan.ops { prefix.push(op.clone()) }
+                }
+                for op in j.plan.ops { prefix.push(op.clone()) }
+                j.plan.ops = prefix
+            }
+            // Check the complete part, including its prefix, before reserving
+            // any held jobs. Only the accepted prefix goes to storage.
+            if line.faults.refuse_entry_kind is .Some(kind) && job_has_refused_entry(j, kind) {
+                refused_at = .Some(durable_parts.len())
+            } else {
+                for index in selected { let _ = absorbed.insert(held[index].job_id) }
+                plans_to_store.push(j.plan.clone())
+            }
         }
+        durable_parts.push(j)
     }
 
     let reject_this_call = match line.faults.reject_call_index {
@@ -392,21 +468,9 @@ pub fn DurableSession.drain_group_commit_batch_with_hook(
     }
 
     // Commit durable parts in ONE batch call against DurableStore (stopping before any refused part).
-    let refused_at: Option<u64> = .None
     if !durable_parts.is_empty() {
         line.call_count += 1u64
         line.batch_sizes.push(durable_parts.len())
-
-        let plans_to_store: Vec<marrow.cyto_core.CommitPlan> = []
-        for i in 0..durable_parts.len() {
-            if line.faults.refuse_entry_kind is .Some(ref_kind) {
-                if job_has_refused_entry(durable_parts[i].clone(), ref_kind) {
-                    refused_at = .Some(i)
-                    break
-                }
-            }
-            plans_to_store.push(durable_parts[i].plan.clone())
-        }
 
         if !plans_to_store.is_empty() {
             let req = marrow.cyto_store.BatchCommitRequest {
@@ -418,6 +482,12 @@ pub fn DurableSession.drain_group_commit_batch_with_hook(
             }
             match try commit_checked(req) {
                 .Ok(res) => {
+                    for id in res.delta.documents_changed { sess.evict_document_cache(id) }
+                    let retained: Vec<GroupCommitJob> = []
+                    for prior in line.held_deferred_plans {
+                        if !absorbed.contains(prior.job_id) { retained.push(prior.clone()) }
+                    }
+                    line.held_deferred_plans = retained
                     // Assign strictly ascending unique seq per received part (store bumps new_seq once per batch).
                     let base = if res.new_seq.raw > sess.coord.last_seq.raw {
                         res.new_seq.raw
@@ -510,12 +580,7 @@ pub fn DurableSession.drain_group_commit_batch_with_hook(
                         let scope_ok = run_in_publication_scope(mut line, pub_rec)
                         let _ = scope_ok
                         on_publish(j.job_id, line.published_log.len())
-                        if j.within_ms == 0u64 {
-                            // Immediate deadline: stage into held list for writer flush right after this call.
-                            line.held_deferred_plans.push(j.clone())
-                        } else {
-                            line.held_deferred_plans.push(j.clone())
-                        }
+                        if !absorbed.contains(j.job_id) { line.held_deferred_plans.push(j.clone()) }
                         outcomes.push((j.job_id, .PublishedMemory { seq: mem_seq }))
                     }
                 }
@@ -650,6 +715,8 @@ pub fn DurableSession.flush_held_deferred_through_writer(
     if line.held_deferred_plans.is_empty() {
         return .Ok(0u64)
     }
+    if line.failed { return .Err(.InvalidState { msg: line.failure_cause.clone() ?? "session failed" }) }
+    if (try ensure_session_writable(sess)) is .Err(e) { return .Err(e) }
     let plans: Vec<marrow.cyto_core.CommitPlan> = []
     for i in 0..line.held_deferred_plans.len() {
         plans.push(line.held_deferred_plans[i].plan.clone())
@@ -664,6 +731,7 @@ pub fn DurableSession.flush_held_deferred_through_writer(
     }
     match try commit_checked(req) {
         .Ok(res) => {
+            for id in res.delta.documents_changed { sess.evict_document_cache(id) }
             sess.coord.last_seq = res.new_seq
             sess.coord.total_batches_committed += 1u64
             sess.coord.total_plans_committed += count

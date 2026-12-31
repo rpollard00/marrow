@@ -2881,7 +2881,7 @@ pub fn DurableHarness.persist_legacy_v1_tool_task(
     needs { marrow.cyto_store.DurableStore }
     fails { RuntimeError }
 {
-    ensure_session_open(harness.session)?
+    ensure_session_writable(harness.session)?
     let tid = marrow.cyto_core.TaskId.new(session_alloc_id("task")?)
     let task = marrow.cyto_core.TaskRecord {
         id: tid
@@ -2934,6 +2934,42 @@ pub fn DurableHarness.persist_legacy_v1_tool_task(
     tid
 }
 
+/// Upgrade pending model calls without invoking a tool during startup. An
+/// interrupted safe invocation can later reacquire the same intent gate.
+priv fn migrate_pending_model_calls(mut harness: DurableHarness, now_ms: i64) -> ()
+    needs { marrow.cyto_store.DurableStore } fails { RuntimeError }
+{
+    let snap = session_snapshot()?
+    let upgrades: Vec<marrow.cyto_core.DocumentRecord> = []
+    snap.documents.for_each { _, doc =>
+        if doc.kind != LEGACY_TOOL_TASK_DOC_KIND || doc.retired_at.is_some() { return }
+        let .Ok(legacy) = try std.json.decode<LegacyToolTaskDoc>(doc.value_json) else { return }
+        if legacy.version != 1u32 || legacy.phase != "call" { return }
+        let id = marrow.cyto_core.TaskId.new(legacy.task_id)
+        let .Some(task) = snap.tasks.lookup(id) else { return }
+        if task.state != .Pending || task.abort_requested || doc.key != "${id.raw}"
+            || doc.scope != (.Conversation { conversation_id: task.conversation_id }) { return }
+        let .ToolCall { call_id, tool_name, phase: .PendingIntent, .. } = task.kind else { return }
+        if legacy.call_id != call_id || legacy.tool_name != tool_name { return }
+        let migrated = migrate_tool_task_to_v5(legacy.version,
+            .Model { assistant_entry_id: legacy.assistant_entry_id, call_id: call_id.clone() },
+            legacy.phase, false, tool_name)
+        legacy.version = migrated.target_version
+        legacy.upgraded_kind = .Some("model")
+        let updated = doc.clone()
+        updated.version += 1u32
+        updated.value_json = std.json.encode(legacy)
+        upgrades.push(updated)
+    }
+    if upgrades.is_empty() { return }
+    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        for doc in upgrades { wtx.put_document(doc.clone(), false, doc.value_json.clone()) }
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = harness.session.coord.commit_one(plan, now_ms)?
+}
+
 /// Reads a stored legacy v1 task after SQLite reopen, migrates it to v5, runs it as
 /// a model-issued call, and commits the upgraded record + `tool_result` entry (`#22882`).
 pub fn DurableHarness.migrate_and_run_legacy_tool_task(
@@ -2946,7 +2982,8 @@ pub fn DurableHarness.migrate_and_run_legacy_tool_task(
     needs { marrow.cyto_store.DurableStore }
     fails { RuntimeError }
 {
-    ensure_session_open(harness.session)?
+    ensure_session_writable(harness.session)?
+    migrate_pending_model_calls(mut harness, now_ms)?
     let snap = session_snapshot()?
     let key = "${tid.raw}"
     let found_doc: Option<(marrow.cyto_core.DocumentRecord, LegacyToolTaskDoc)> = .None
@@ -2960,51 +2997,30 @@ pub fn DurableHarness.migrate_and_run_legacy_tool_task(
     let .Some((rec, legacy)) = found_doc else {
         return .Err("Legacy task $key not found")
     }
-    let migrated = migrate_tool_task_to_v5(
-        legacy.version,
-        .Model { assistant_entry_id: legacy.assistant_entry_id, call_id: legacy.call_id.clone() },
-        legacy.phase,
-        false,
-        legacy.tool_name
-    )
+    let .Some(task) = snap.tasks.lookup(tid) else { return .Err("Task $key missing") }
+    if task.conversation_id != conv_id || task.state != .Pending || task.abort_requested
+        || rec.scope != (.Conversation { conversation_id: conv_id }) || legacy.task_id != tid.raw
+        || legacy.version != 5u32 || legacy.upgraded_kind != .Some("model") || legacy.phase != "call" {
+        return .Err("Task $key is not a pending legacy call")
+    }
+    if harness.evaluate_tool_gates(tid, [], now_ms)? != .Allowed {
+        return .Err("Task $key could not reserve its tool intent")
+    }
+    let claimed = session_snapshot()?
+    let .Some(done_task) = claimed.tasks.lookup(tid) else { return .Err("Task $key missing") }
+    if done_task.abort_requested || done_task.state != .Running
+        || !(done_task.kind is .ToolCall { phase: .IntentCommitted, .. }) {
+        return .Err("Task $key lost its tool intent")
+    }
     let out_text = exec_fn(legacy.tool_name.clone())
-    let upd_legacy = LegacyToolTaskDoc {
-        task_id: legacy.task_id
-        version: migrated.target_version
-        assistant_entry_id: legacy.assistant_entry_id
-        call_id: legacy.call_id.clone()
-        tool_name: legacy.tool_name.clone()
-        phase: "done"
-        upgraded_kind: .Some("model")
-    }
-    let upd_json = std.json.encode(upd_legacy)
-    let upd_doc = marrow.cyto_core.DocumentRecord {
-        id: rec.id
-        kind: LEGACY_TOOL_TASK_DOC_KIND
-        family: true
-        key: rec.key.clone()
-        scope: rec.scope
-        version: rec.version + 1u32
-        created_at: rec.created_at
-        retired_at: .None
-        value_json: upd_json.clone()
-    }
-    let done_task = match snap.tasks.lookup(tid) {
-        .Some(t) => marrow.cyto_core.TaskRecord {
-            id: t.id
-            conversation_id: t.conversation_id
-            parent_task_id: t.parent_task_id
-            kind: t.kind.clone()
-            state: .Terminal { outcome: .Completed { result_json: "{\"kind\":\"model\"}" } }
-            abort_requested: false
-            background: t.background
-            attempt: t.attempt
-            max_attempts: t.max_attempts
-            created_at_ms: t.created_at_ms
-            updated_at_ms: now_ms
-        }
-        .None => return .Err("Task $key missing")
-    }
+    let finished = legacy.clone()
+    finished.phase = "done"
+    let upd_json = std.json.encode(finished)
+    let upd_doc = rec.clone()
+    upd_doc.version += 1u32
+    upd_doc.value_json = upd_json.clone()
+    done_task.state = .Terminal { outcome: .Completed { result_json: "{\"kind\":\"model\"}" } }
+    done_task.updated_at_ms = now_ms
     let eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
     let tool_res = ToolResultRecord {
         call_id: legacy.call_id.clone()
@@ -3023,12 +3039,12 @@ pub fn DurableHarness.migrate_and_run_legacy_tool_task(
     let entry_draft = marrow.cyto_core.EntryDraft {
         id: eid
         conversation_id: conv_id
-        parent_id: latest_head_entry_id(snap, conv_id)
+        parent_id: latest_head_entry_id(claimed, conv_id)
         is_head: true
         kind: "tool_result"
         payload_json: std.json.encode(tool_res)
     }
-    let plan = plan_task_commit(move snap) { move rtx =>
+    let plan = plan_task_commit(move claimed) { move rtx =>
         let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
         wtx.put_task(done_task.clone())
         wtx.put_document(upd_doc.clone(), false, upd_json.clone())
@@ -3036,7 +3052,7 @@ pub fn DurableHarness.migrate_and_run_legacy_tool_task(
         marrow.cyto_core.WriteTx.finish(move wtx)
     }
     let _ = harness.session.coord.commit_one(plan, now_ms)?
-    .Ok((migrated.target_version, "model", tool_res))
+    .Ok((legacy.version, "model", tool_res))
 }
 
 // --- Cluster 3: Restart abandonment of replay-unsafe nested calls & owned work ---
