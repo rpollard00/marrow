@@ -729,6 +729,16 @@ def emit(obj):
         sys.stdout.flush()
 
 stop_flag = False
+def terminate_helper(_signum, _frame):
+    global stop_flag
+    stop_flag = True
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+
+signal.signal(signal.SIGTERM, terminate_helper)
+
 def cmd_reader():
     global stop_flag
     for raw in sys.stdin:
@@ -776,6 +786,11 @@ def cmd_reader():
             attrs = termios.tcgetattr(slave_fd)
             mask = termios.ICANON | termios.ECHO | termios.ISIG
             emit({"type": "termios", "raw": (attrs[3] & mask) == 0})
+        elif t == "terminate":
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
         elif t == "kill":
             stop_flag = True
             try:
@@ -791,7 +806,14 @@ t_in = threading.Thread(target=cmd_reader, daemon=True)
 t_in.start()
 
 try:
+    deadline = time.monotonic() + 60
     while not stop_flag:
+        if time.monotonic() >= deadline:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            break
         r, _, _ = select.select([master_fd], [], [], 0.02)
         if master_fd in r:
             try:
@@ -823,6 +845,10 @@ finally:
     try:
         rc = proc.wait(timeout=2.0)
     except Exception:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
         try:
             proc.kill()
         except Exception:
@@ -1021,6 +1047,11 @@ class PtySession {
     this.closed = true;
     try {
       if (this.exitCode === null) {
+        this.proc.stdin.write('{"type":"terminate"}\n');
+        this.proc.stdin.flush();
+        await Promise.race([this.exitPromise, sleep(500)]);
+      }
+      if (this.exitCode === null) {
         this.proc.stdin.write(JSON.stringify({ type: "kill" }) + "\n");
         this.proc.stdin.flush();
       }
@@ -1037,6 +1068,14 @@ class PtySession {
       this.proc.kill();
     } catch {
       // ignore
+    } finally {
+      try {
+        if (await Promise.race([this.proc.exited, sleep(2500).then(() => null)]) === null) {
+          this.proc.kill("SIGKILL");
+        }
+      } finally {
+        await this.proc.exited;
+      }
     }
   }
 }
@@ -4444,6 +4483,253 @@ async function main() {
       assert(s.vt.cy !== y, "cursor did not move with the composer after height change");
       await exactPrompt(s, "Retained draft 界");
     }, 77, 28);
+
+    // editor.test.ts: exercise the default jump bindings at the physical caret.
+    const jumpForward = "\x1d";
+    const jumpBackward = "\x1b\x1d";
+    const hello = "hello world";
+    await live("wave12.editor.jump-forward-first [#24969]", async (s) => {
+      await s.write(hello + KEY.CTRL_A);
+      await draft(s, hello, 3);
+      await s.write(jumpForward + "o");
+      await draft(s, hello, 7);
+    });
+
+    for (const [name, setup, jump, initial, destination, column] of [
+      ["forward-across-lines [#24971]", KEY.UP.repeat(2) + KEY.CTRL_A, jumpForward + "g", "abc", "ghi", 0],
+      ["backward-across-lines [#24973]", "", jumpBackward + "a", "ghi", "abc", 3],
+    ] as const) {
+      await live("wave12.editor.jump-" + name, async (s) => {
+        const at = (line: string, col: number) =>
+          s.waitForPredicate(() => s.vt.lineText(s.vt.cy).trim().replace(/^> /, "") === line && s.vt.cx === 3 + col,
+            "caret on " + line + " at " + col);
+        await s.write(KEY.PASTE_START + "abc\ndef\nghi" + KEY.PASTE_END + setup);
+        await at(initial, column);
+        await s.write(jump);
+        await at(destination, 0);
+      });
+    }
+
+    await live("wave12.editor.jump-cancel-forward [#24977]", async (s) => {
+      await s.write(hello + KEY.CTRL_A);
+      await draft(s, hello, 3);
+      await s.write(jumpForward.repeat(2) + "o");
+      await draft(s, "ohello world", 4);
+    });
+
+    await live("wave12.editor.jump-cancel-escape [#24978]", async (s) => {
+      await s.write(hello + KEY.CTRL_A + jumpForward);
+      await draft(s, hello, 3);
+      await s.write(KEY.ESC);
+      // Let the terminal decoder settle the standalone Escape key.
+      await sleep(120);
+      await s.write("o");
+      await draft(s, "ohello world", 4);
+    });
+
+    await live("wave12.editor.jump-case-sensitive [#24976]", async (s) => {
+      await s.write("Hello World" + KEY.CTRL_A);
+      await draft(s, "Hello World", 3);
+      await s.write(jumpForward + "h" + jumpForward + "w!");
+      await draft(s, "!Hello World", 4);
+      await s.write(KEY.BS + jumpForward + "W");
+      await draft(s, "Hello World", 9);
+    });
+
+    const paste = (text: string) => KEY.PASTE_START + text + KEY.PASTE_END;
+    const twentyLines = "line\n".repeat(20).trimEnd();
+    const pasteMarker = "[paste #1 +20 lines]";
+    const markedDraft = "A" + pasteMarker + "B";
+    const beforeMarker = 4;
+    const afterMarker = beforeMarker + pasteMarker.length;
+
+    for (const [name, steps] of [
+      ["right-by-one-unit [#25003]", [[KEY.CTRL_A, 3], [KEY.RIGHT, beforeMarker], [KEY.RIGHT, afterMarker], [KEY.RIGHT, afterMarker + 1]]],
+      ["left-by-one-unit [#25004]", [[KEY.LEFT, afterMarker], [KEY.LEFT, beforeMarker], [KEY.LEFT, 3]]],
+    ] as const) {
+      await live("wave12.editor.paste-marker-" + name, async (s) => {
+        await s.write("A" + paste(twentyLines) + "B");
+        await draft(s, markedDraft, afterMarker + 1);
+        for (const [key, column] of steps) {
+          await s.write(key);
+          await draft(s, markedDraft, column);
+        }
+      });
+    }
+
+    for (const [name, position, column, deletion] of [
+      ["backspace [#25005]", KEY.LEFT, afterMarker, KEY.BS],
+      ["delete [#25006]", KEY.CTRL_A + KEY.RIGHT, beforeMarker, KEY.DEL],
+    ] as const) {
+      await live("wave12.editor.paste-marker-" + name, async (s) => {
+        await s.write("A" + paste(twentyLines) + "B");
+        await draft(s, markedDraft, afterMarker + 1);
+        await s.write(position);
+        await draft(s, markedDraft, column);
+        await s.write(deletion);
+        await draft(s, "AB", beforeMarker);
+      });
+    }
+
+    await live("wave12.editor.undo-restores-paste-registry [#25009]", async (s) => {
+      const text = Array.from({ length: 12 }, (_, i) => "alpha" + i).join("\n");
+      await s.write(paste(text));
+      await draft(s, "[paste #1 +12 lines]");
+      await s.write(KEY.BS);
+      await draft(s, "");
+      await s.write(KEY.CTRL_MINUS_CSI_U);
+      await draft(s, "[paste #1 +12 lines]");
+      await exactPrompt(s, text);
+    });
+
+    await live("wave12.editor.typed-paste-marker-is-ordinary-text [#25015]", async (s) => {
+      const text = "[paste #99 +5 lines]";
+      for (const ch of text) await s.write(ch);
+      await draft(s, text, 3 + text.length);
+      await s.write(KEY.CTRL_A + KEY.RIGHT);
+      await draft(s, text, 4);
+    });
+
+    await live("wave12.editor.paste-submits-dollar-sequences-literally [#25024]", async (s) => {
+      const text = Array.from({ length: 10 }, (_, i) => "line " + (i + 1))
+        .concat("tokens $1 $2 $& $$ $` $' end").join("\n");
+      await s.write(paste(text));
+      await draft(s, "[paste #1 +11 lines]");
+      await exactPrompt(s, text);
+    });
+
+    await live("wave12.editor.typing-after-backslash-stays-literal [#24840]", async (s) => {
+      await s.write("\\");
+      await draft(s, "\\", 4);
+      await s.write("x");
+      await draft(s, "\\x", 5);
+    });
+
+    // autocomplete.test.ts: inspect completions in the popup and in the composer.
+    const completionPaths = (s: PtySession) => s.vt.lines().flatMap((line) => {
+      const item = /^\s*│\s*(?:→ )?@(.+?)\s*│/.exec(line);
+      return item ? [item[1]] : [];
+    });
+    const addPaths = (env: IsolatedEnv, files: readonly string[]) => {
+      for (const file of files) {
+        mkdirSync(join(env.cwd, file, ".."), { recursive: true });
+        writeFileSync(join(env.cwd, file), "Completion fixture\n");
+      }
+    };
+
+    for (const [name, input, path, files, wrongPath] of [
+      ["case-insensitive-query [#24758]", "@re", "README.md", [], ""],
+      ["deep-path-disambiguation [#24761]", "@tui/src/auto", "packages/tui/src/autocomplete.ts",
+        ["packages/tui/src/autocomplete.ts", "packages/ai/src/autocomplete.ts"], "packages/ai/src/autocomplete.ts"],
+      ["middle-directory-query [#24762]", "@components/", "src/components/Button.tsx",
+        ["src/components/Button.tsx", "src/utils/helpers.ts"], "src/utils/helpers.ts"],
+    ] as const) {
+      await live("wave12.autocomplete." + name, async (s) => {
+        await s.write(input);
+        await s.waitForPredicate(() => completionPaths(s).includes(path), "completion popup contains " + path);
+        const paths = completionPaths(s);
+        if (wrongPath) assert(!paths.includes(wrongPath), "unrelated path appeared in results: " + wrongPath);
+        if (input === "@re") assert(paths.length === 1, "unexpected case-insensitive matches: " + paths.join(", "));
+        await s.write(KEY.TAB);
+        await draft(s, "@" + path, 5 + strDisplayWidth(path));
+      }, 108, 28, (env) => addPaths(env, files));
+    }
+
+    await live("wave12.autocomplete.quoted-path-keeps-one-closing-quote [#24773]", async (s) => {
+      await s.write('@"my folder/te"' + KEY.LEFT);
+      await s.waitForPredicate(() => completionPaths(s).includes("my folder/test.txt"), "quoted attachment result");
+      await s.write(KEY.TAB);
+      await draft(s, '@"my folder/test.txt"', 25);
+    }, 100, 28, (env) => addPaths(env, ["my folder/test.txt"]));
+
+    // editor.test.ts: exercise argument completion through the built-in command.
+    await live("wave12.command.enter-keeps-exact-model [#24965]", async (s) => {
+      const command = "/model local/mock-fast";
+      await s.write(command);
+      await draft(s, command);
+      await selected(s, "local/mock-fast");
+      await s.write(KEY.ENTER);
+      await s.waitForNoText("→ local/mock-fast");
+      await draft(s, command);
+      assert(mock.requests.length === 0, "accepting the argument submitted a prompt");
+      await s.write(KEY.ENTER);
+      await s.waitForText("Switched model to local/mock-fast");
+      await s.waitForIdlePrompt();
+      assert(mock.requests.length === 0, "model command went to the provider");
+      await exactPromptAfterTyping(s, "Use the exact model");
+      assert(mock.requests[0].model === "mock-fast", "Enter chose a different model");
+    });
+
+    // overlay-short-content.test.ts: render an overlay over an empty transcript.
+    await live("wave12.overlay.short-transcript [#25421]", async (s) => {
+      await openSelector(s, "/model", "Model Selector");
+      assertOverlay(s, "Model Selector", /mock-model \[local\]/);
+      await s.write(KEY.ESC);
+      await s.waitForNoText("── Model Selector ─");
+      await s.waitForIdlePrompt();
+      assert(mock.requests.length === 0, "opening the overlay submitted a prompt");
+    }, 80, 24);
+
+    // latex.test.ts: compare the complete rendered expressions in the transcript.
+    for (const [name, expressions] of [
+      ["symbols-roots-and-integrals [#25167]", [
+        ["\\sum_{i=0}^n \\alpha_i + \\int_0^\\infty e^{-x^2}\\,dx = \\sqrt{\\pi}", "∑ᵢ₌₀ⁿ αᵢ + ∫₀^∞ e^(-x²) dx = √π"],
+      ]],
+      ["relational-joins [#25170]", [
+        ["R\\bowtie S,\\quad R\\Join S", "R ⋈ S, R ⋈ S"],
+        ["R\\ltimes S,\\quad R\\rtimes S", "R ⋉ S, R ⋊ S"],
+        ["R\\leftouterjoin S,\\quad R\\rightouterjoin S,\\quad R\\fullouterjoin S", "R ⟕ S, R ⟖ S, R ⟗ S"],
+      ]],
+    ] as const) {
+      await live("wave12.markdown.math-" + name, async (s) => {
+        const rows = expressions.map(([source], i) => "Equation " + (i + 1) + ": \\(" + source + "\\)");
+        await markdownTurn(s, rows.join("\n\n"));
+        for (const [i, [, rendered]] of expressions.entries()) {
+          const label = "Equation " + (i + 1) + ": ";
+          const row = s.vt.lines()[rowOf(s, label)].trim();
+          assert(row === label + rendered, "unexpected rendered equation: " + row);
+        }
+      });
+    }
+
+    // markdown.test.ts: use the painted cells to verify syntax and style.
+    await live("wave12.markdown.single-tilde-is-literal [#25301]", async (s) => {
+      const text = "Use ~strikethrough~ literally";
+      await markdownTurn(s, text);
+      const y = rowOf(s, text);
+      assert(s.vt.lineText(y).trim() === text, "unexpected rendering of single tildes");
+      assert(s.vt.grid[y].every((cell) => !cell.strike), "single tildes applied strikethrough");
+    });
+
+    await live("wave12.markdown.html-comments-preserve-spacing [#25322]", async (s) => {
+      const clean = "## [1.0.0]\n\nFixed a bug.\n\nSee the docs.";
+      const source = "## [1.0.0]\n\n<!-- release-notes:start -->\nFixed a bug.\n\nSee <!-- todo: link --> the docs.";
+      const actual = () => s.vt.lines().slice(rowOf(s, "[1.0.0]"), rowOf(s, "See the docs.") + 1)
+        .map((row) => row.trim()).join("\n");
+      await markdownTurn(s, clean);
+      const expected = actual();
+      await s.write("/new" + KEY.ENTER);
+      await s.waitForNoText("Fixed a bug.");
+      mock.pushTurn({ text: source });
+      await s.write("Render the version with comments");
+      await exactPrompt(s, "Render the version with comments", 2);
+      await s.waitForText("See the docs.");
+      assert(actual() === expected, "HTML comments changed the rendered spacing");
+    }, 80, 26);
+
+    // tui-alt-screen.test.ts: horizontal wheel events leave the viewport fixed.
+    await live("wave12.render.ignores-horizontal-wheel [#25761]", async (s) => {
+      await markdownTurn(s, wheelHistory);
+      await s.waitForText("VIEW_74");
+      await s.waitForStable();
+      const visible = s.vt.lines().filter((line) => /VIEW_\d\d/.test(line));
+      const y = rowOf(s, "VIEW_74");
+      assert(visible.length > 1 && !s.vt.screenText().includes("VIEW_00"), "transcript did not overflow the viewport");
+      await s.write(sgrMouse(66, 3, y) + sgrMouse(67, 3, y) + "still at the end");
+      await draft(s, "still at the end");
+      assert(s.vt.lines().filter((line) => /VIEW_\d\d/.test(line)).join("\n") === visible.join("\n"),
+        "horizontal wheel changed the transcript viewport");
+    }, 80, 24);
 
   } finally {
     mock.stop();
