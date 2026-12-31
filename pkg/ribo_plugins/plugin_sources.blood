@@ -912,7 +912,15 @@ priv fn find_effective_source(list: EffectiveList, source: str) -> Option<Effect
 /// Discards a staged copy directory from `b.copies` (if it is a managed copy, never a user folder).
 pub fn SourcesBase.discard_staged(b: SourcesBase, staged: StagedSource) -> () needs { std.sys.Fs } {
     if staged.copy_id is .Some(cid) {
+        if cid.is_empty() || cid == "." || cid == ".." || path_basename(cid) != cid { return }
+        for record in b.records {
+            if record.copy_id == .Some(cid.clone()) || record.target_copy_id == .Some(cid.clone()) { return }
+        }
         let folder = std.path.join_in(.Posix, b.copies, cid)
+        let .Ok(info) = try std.sys.Fs.lstat(folder) else { return }
+        if info.kind != .Dir { return }
+        let .Ok(marker) = try std.sys.Fs.lstat(std.path.join(folder, COPY_MARK)) else { return }
+        if marker.kind != .File { return }
         let _ = (try std.sys.Fs.remove_tree(folder)).ok()
     }
 }
@@ -1098,10 +1106,64 @@ priv fn disk_error_why(err: DiskError) -> str {
     }
 }
 
+// Check the selected names at the commit turn, before replacing the serving link.
+// Chord owns repository layout, facet discovery and package.json selection.
+priv fn check_candidate(
+    copies: str, staged: StagedSource, existing_names: [str]
+) -> Result<(), str> needs { std.sys.Fs, marrow.sys.PiSysFfi } {
+    for name in staged.plugins {
+        if str_vec_contains(existing_names, name) {
+            return .Err("plugin $name is already provided by another source")
+        }
+    }
+    let root = staged_disk_target(copies, staged)
+    let .Ok(discovery) = try marrow.ribo_chord.discover_repository(
+        root, staged.link, copies, false, ["server", "worker", "web"]
+    ) else { return .Err("cannot inspect ${staged.label}") }
+    if !discovery.problems.is_empty() { return .Err(discovery.problems[0].error.clone()) }
+    if discovery.plugins.is_empty() { return .Err("${staged.label} holds no plugin") }
+    let seen: Vec<str> = []
+    for plugin in discovery.plugins {
+        let manifest = match read_folder_manifest(plugin.dir) {
+            .Refused { error, .. } => return .Err(error)
+            .Read { manifest, .. } => manifest
+        }
+        if !staged.plugins.contains(manifest.name) || seen.contains(manifest.name) {
+            return .Err("plugin ${manifest.name} changed since preview: look it up again")
+        }
+        seen.push(manifest.name.clone())
+        for dep in manifest.reqs {
+            if !str_vec_contains(existing_names, dep) && !staged.plugins.contains(dep) {
+                return .Err("${manifest.name} requires $dep, which is missing or from an unadmitted source")
+            }
+        }
+    }
+    if seen.len() != staged.plugins.len() {
+        return .Err("plugins changed since preview: look it up again")
+    }
+    .Ok(())
+}
+
+priv fn check_published_plugin_names(root: str, candidate_names: [str]) -> Result<(), str>
+    needs { std.sys.Fs, marrow.sys.PiSysFfi }
+{
+    let installed_root = marrow.ribo_chord.PluginRoot.path_only(root)
+    let .Ok(discovery) = try marrow.ribo_chord.discover_plugins(
+        [installed_root], ["server", "worker", "web"]
+    ) else { return .Err("cannot inspect installed plugins") }
+    for plugin in discovery.plugins {
+        if read_folder_manifest(plugin.dir) is .Read { manifest, .. } && str_vec_contains(candidate_names, manifest.name) {
+            return .Err("plugin ${manifest.name} is already provided by another source")
+        }
+    }
+    .Ok(())
+}
+
 priv fn submit_change_inner(
     mut b: SourcesBase,
     move change: SourceChangeRequest,
-    notify: Option<view std.sync.Sink<str>>
+    notify: Option<view std.sync.Sink<str>>,
+    existing_names: Option<[str]>
 ) -> SubmitResult needs { std.sys.Fs, marrow.sys.PiSysFfi } fails { std.sys.IoError } {
     // Re-read pi.json at the commit turn (pre-commit fence!).
     let _ = b.reconcile_pi_json()
@@ -1121,6 +1183,14 @@ priv fn submit_change_inner(
             if str_vec_contains(b.denied_sources.view_of(), staged.source) {
                 b.discard_staged(staged)
                 return SubmitResult { source: staged.source, label: staged.label, outcome: .Refused { why: "${staged.label}: not allowed by device policy" }, published_links: [], generation: gen_now }
+            }
+            if existing_names is .Some(names) {
+                let checked = check_published_plugin_names(b.root, staged.plugins.view_of())
+                let valid = if checked.is_ok() { check_candidate(b.copies, staged, names) } else { checked }
+                if valid is .Err(why) {
+                    b.discard_staged(staged)
+                    return SubmitResult { source: staged.source, label: staged.label, outcome: .Refused { why }, published_links: [], generation: gen_now }
+                }
             }
             let before = find_record_entry(b.records.view_of(), staged.source)
             let rev = match before { .Some(r) => r.revision + 1, .None => 1 }
@@ -1216,6 +1286,10 @@ priv fn submit_change_inner(
                 b.discard_staged(staged)
                 return SubmitResult { source: staged.source, label: staged.label, outcome: .Refused { why: "${staged.label}: pi.json changed since it was looked at" }, published_links: [], generation: gen_now }
             }
+            if existing_names is .Some(names) && check_candidate(b.copies, staged, names) is .Err(why) {
+                b.discard_staged(staged)
+                return SubmitResult { source: staged.source, label: staged.label, outcome: .Refused { why }, published_links: [], generation: gen_now }
+            }
             let prior_running: Option<SourceArtifact> = match before { .Some(r) => r.running.clone(), .None => .None }
             let committed = SourceRecordEntry {
                 source: staged.source.clone(),
@@ -1305,7 +1379,22 @@ priv fn submit_change_inner(
                     }
                     match staged_opt {
                         .Some(st) => {
-                            if staged_is_valid(b.copies, st) is .Err(why) {
+                            // The app approval reappears when pi.json drops its override.
+                            // That transition can have been staged against the new file generation.
+                            let unshadowed = view.case_kind == "unshadowed" && st.against_generation == gen_now
+                            if st.source != source || st.request != view.request || (st.against_generation != view.generation && !unshadowed) {
+                                b.discard_staged(st)
+                                return SubmitResult { source, label: view.label, outcome: .Refused { why: "${view.label}: pi.json changed since it was looked at" }, published_links: [], generation: gen_now }
+                            }
+                            if view.case_kind == "current" {
+                                b.discard_staged(st)
+                                return SubmitResult { source, label: view.label, outcome: .Refused { why: "${view.label} is current already: nothing to follow" }, published_links: [], generation: gen_now }
+                            }
+                            let valid = match (staged_is_valid(b.copies, st), existing_names) {
+                                (.Ok(_), .Some(names)) => check_candidate(b.copies, st, names)
+                                (res, _) => res
+                            }
+                            if valid is .Err(why) {
                                 b.discard_staged(st)
                                 if view.case_kind == "unshadowed" && view.wanted is .Some(approved) {
                                     let base_rec = match before {
@@ -1357,15 +1446,10 @@ priv fn submit_change_inner(
                                         }
                                     }
                                 }
+                                if view.layer == "admin" && view.case_kind == "changed" {
+                                    let _ = b.record_stage_failure(source, view.request, view.generation, why.clone())?
+                                }
                                 return SubmitResult { source, label: view.label, outcome: .Refused { why }, published_links: [], generation: gen_now }
-                            }
-                            if st.request != view.request || st.against_generation != view.generation {
-                                b.discard_staged(st)
-                                return SubmitResult { source, label: view.label, outcome: .Refused { why: "${view.label}: pi.json changed since it was looked at" }, published_links: [], generation: gen_now }
-                            }
-                            if view.case_kind == "current" {
-                                b.discard_staged(st)
-                                return SubmitResult { source, label: view.label, outcome: .Refused { why: "${view.label} is current already: nothing to follow" }, published_links: [], generation: gen_now }
                             }
                             let prior_running: Option<SourceArtifact> = match before { .Some(r) => r.running.clone(), .None => .None }
                             let committed = SourceRecordEntry {
@@ -1513,7 +1597,7 @@ pub fn SourcesBase.submit_change(
     mut b: SourcesBase,
     move change: SourceChangeRequest
 ) -> SubmitResult needs { std.sys.Fs, marrow.sys.PiSysFfi } fails { std.sys.IoError } {
-    submit_change_inner(mut b, move change, .None)?
+    submit_change_inner(mut b, move change, .None, .None)?
 }
 
 /// Submits a change request, notifying `notify` once the commit is listed (before symlink flip).
@@ -1522,7 +1606,7 @@ pub fn SourcesBase.submit_change_notifying_sink(
     move change: SourceChangeRequest,
     notify: view std.sync.Sink<str>
 ) -> SubmitResult needs { std.sys.Fs, marrow.sys.PiSysFfi } fails { std.sys.IoError } {
-    submit_change_inner(mut b, move change, .Some(notify))?
+    submit_change_inner(mut b, move change, .Some(notify), .None)?
 }
 
 /// Recomputes the startup plan against the latest `pi.json` on disk, keeps any source that
@@ -1781,77 +1865,5 @@ pub fn SourcesBase.submit_change_checked(
     move change: SourceChangeRequest,
     existing_names: [str]
 ) -> SubmitResult needs { std.sys.Fs, marrow.sys.PiSysFfi } fails { std.sys.IoError } {
-    if change is .Follow { source, staged: .Some(st), revision } {
-        let _ = b.reconcile_pi_json()
-        let eff = b.effective()
-        let gen_now = b.file_generation
-        if find_effective_source(eff, source) is .Some(view) {
-            if view.case_kind == "unshadowed" && view.wanted is .Some(approved) {
-                let conflict: Option<str> = .None
-                for pname in st.plugins {
-                    if str_vec_contains(existing_names, pname) {
-                        conflict = .Some("plugin $pname is already provided by another source")
-                        break
-                    }
-                }
-                if conflict is .Some(why) {
-                    let before = find_record_entry(b.records.view_of(), source)
-                    let cur_rev = match before { .Some(r) => r.revision, .None => 0 }
-                    if revision == cur_rev && st.against_revision == cur_rev {
-                        b.discard_staged(st)
-                        let base_rec = match before {
-                            .Some(r) => r.clone()
-                            .None => SourceRecordEntry {
-                                source: source.clone(),
-                                layer: view.layer.clone(),
-                                request: view.request.clone(),
-                                running: .None,
-                                running_request: .None,
-                                copy_id: .None,
-                                target: .None,
-                                target_copy_id: .None,
-                                pending: .None,
-                                pending_why: .None,
-                                failed_request: .None,
-                                failed_generation: 0,
-                                failed_why: .None,
-                                revision: cur_rev,
-                            }
-                        }
-                        let stopped = SourceRecordEntry {
-                            source: source.clone(),
-                            layer: view.layer.clone(),
-                            request: view.request.clone(),
-                            running: .None,
-                            running_request: .None,
-                            copy_id: .None,
-                            target: .Some(approved),
-                            target_copy_id: .None,
-                            pending: .None,
-                            pending_why: .None,
-                            failed_request: .Some(view.request.clone()),
-                            failed_generation: view.generation,
-                            failed_why: .Some(why.clone()),
-                            revision: cur_rev + 1,
-                        }
-                        match try remove_link(b.root, view.link) {
-                            .Ok(_) => {
-                                put_record_entry(mut b.records, stopped)
-                                b.save_state()?
-                                return SubmitResult { source: source.clone(), label: view.label, outcome: .Refused { why }, published_links: [view.link], generation: gen_now }
-                            }
-                            .Err(derr) => {
-                                let dwhy = disk_error_why(derr)
-                                put_record_entry(mut b.records, flip_failed_record(.Some(base_rec), stopped, true, dwhy.clone()))
-                                b.save_state()?
-                                return SubmitResult { source: source.clone(), label: view.label, outcome: .Pending { why: dwhy }, published_links: [], generation: gen_now }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        return b.submit_change(.Follow { source: source.clone(), staged: .Some(st.clone()), revision })?
-    }
-    b.submit_change(move change)?
+    submit_change_inner(mut b, move change, .None, .Some(existing_names))?
 }
