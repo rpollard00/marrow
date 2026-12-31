@@ -5721,6 +5721,297 @@ async function main() {
       assert(mock.requests.length === 2 && requestMessagesJson(mock.requests[1]).includes("ALPHA_FILE_CONTENT"), "missing valid result");
       return "only the permitted, valid tool ran";
     });
+
+    // Record extension activity separately from RPC events. An invalid call still
+    // emits a result on the wire, but neither tool hook nor execute should run.
+    async function schemaRound(env: IsolatedEnv, calls: ToolCallTurn[]) {
+      const log = join(env.root, "tool-log");
+      const ext = fixture(env.root, "validation.mjs", `
+        import { appendFileSync } from "node:fs";
+        const record = (...parts) => appendFileSync(${JSON.stringify(log)}, JSON.stringify(parts) + "\\n");
+        export default pi => {
+          for (const event of ["tool_call", "tool_result"]) {
+            pi.on(event, ev => { record(event, ev.toolCallId, ev.input); });
+          }
+          pi.registerTool({
+            name: "choose", label: "Choose", description: "Select a mode",
+            parameters: {
+              type: "object", required: ["mode"], additionalProperties: false,
+              properties: {
+                mode: { type: "string", enum: ["fast", "slow"] },
+                count: { type: "integer" }, active: { type: "boolean" },
+                tags: { type: "array", items: { type: "string" } }, values: { type: "array" }
+              }
+            },
+            execute: async (id, params) => {
+              record("execute", id, params);
+              return { content: [{ type: "text", text: JSON.stringify(params) }] };
+            }
+          });
+        };
+      `);
+      mock.setTurns([{ toolCalls: calls }, { text: "ANSWER" }]);
+      const tools = [...new Set(calls.map(c => c.name))].join(",");
+      const args = cliArgs("s9-oai", "mock-model", ["--tools", tools, "-e", ext, "--mode", "rpc"]);
+      const rpc = new RpcClient(bin, args.filter(arg => arg !== "--no-extensions"), env);
+      try {
+        rpc.send({ id: "round", type: "prompt", message: "use tools" });
+        assert((await rpc.waitForResponse("round")).success, rpc.stderr);
+        await rpc.waitFor(e => e.type === "agent_settled", "tool round");
+        const ends = rpc.transcript.filter(e => e.type === "tool_execution_end");
+        assert(mock.requests.length === 2 && ends.length === calls.length, rpc.stderr || JSON.stringify(ends));
+        const messages = mock.requests[1].body.messages as Record<string, unknown>[];
+        const results = messages.filter(m => m.role === "tool");
+        assert(Bun.deepEquals(results.map(m => m.tool_call_id), calls.map(c => c.id)), JSON.stringify(results));
+        const trace: [string, string, unknown][] = existsSync(log)
+          ? readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line)) : [];
+        return { ends, texts: results.map(m => contentText(m.content)), trace };
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+    }
+
+    for (const [title, name, args, detail] of [
+      ["237. schema requires read path", "read", {}, "path: missing"],
+      ["238. schema rejects nonnumeric read limit", "read", { path: "a.txt", limit: "many" }, "limit: expected integer"],
+      ["239. schema requires write content", "write", { path: "unsafe.txt" }, "content: missing"],
+      ["240. schema rejects write object content", "write", { path: "unsafe.txt", content: {} }, "content: expected string"],
+      ["241. schema checks nested edit pairs", "edit", { path: "a.txt", edits: [{ oldText: "ALPHA" }] }, "edits.0.newText: missing"],
+      ["242. schema rejects bash timeout before side effects", "bash", { command: "touch unsafe.txt", timeout: {} }, "timeout: expected number"],
+      ["243. schema requires grep pattern", "grep", { path: "." }, "pattern: missing"],
+      ["244. schema rejects find array pattern", "find", { pattern: ["*"] }, "pattern: expected string"],
+      ["245. schema rejects ls object path", "ls", { path: {} }, "path: expected string"],
+      ["246. schema checks required extension option", "choose", {}, "mode: missing"],
+      ["247. schema rejects unknown enum value", "choose", { mode: "turbo" }, 'mode: expected one of ["fast","slow"]'],
+      ["248. schema rejects extra field on closed tool", "choose", { mode: "fast", typo: 1 }, "typo: unknown field"],
+      ["249. schema rejects invalid boolean", "choose", { mode: "fast", active: "perhaps" }, "active: expected boolean"],
+    ] as const) {
+      await runScenario(title, async env => {
+        const { ends, texts, trace } = await schemaRound(env, [
+          { id: "invalid", name, arguments: args },
+          { id: "control", name: "choose", arguments: { mode: "slow" } },
+        ]);
+        assert(ends[0].isError === true && ends[1].isError === false, JSON.stringify(ends));
+        assert(texts[0].startsWith(`Validation failed for tool "${name}":\n  - ${detail}`) &&
+          texts[0].endsWith("Received arguments:\n" + JSON.stringify(args, null, 2)), texts[0]);
+        assert(JSON.parse(texts[1]).mode === "slow", texts[1]);
+        assert(Bun.deepEquals(trace.map(([event, id]) => [event, id]), [
+          ["tool_call", "control"], ["execute", "control"], ["tool_result", "control"],
+        ]), JSON.stringify(trace));
+        assert(!existsSync(join(env.cwd, "unsafe.txt")), "invalid call touched the filesystem");
+        return "only the valid sibling ran and fired hooks, model received both results";
+      });
+    }
+
+    for (const [title, raw, expected] of [
+      ["250. schema coerces string integer", { count: "42" }, { count: 42 }],
+      ["251. schema coerces string boolean", { active: "false" }, { active: false }],
+      ["252. schema wraps scalar array member", { tags: "blue" }, { tags: ["blue"] }],
+      ["253. schema omits optional null", { count: null }, {}],
+      ["254. schema preserves valid arrays and false values", { tags: ["a", "β"], active: false }, { tags: ["a", "β"], active: false }],
+    ] as const) {
+      await runScenario(title, async env => {
+        const args = { mode: "fast", ...raw };
+        const normalized = { mode: "fast", ...expected };
+        const { ends, texts, trace } = await schemaRound(env, [{ id: "valid", name: "choose", arguments: args }]);
+        assert(!ends[0].isError && Bun.deepEquals(JSON.parse(texts[0]), normalized), texts[0]);
+        assert(Bun.deepEquals(trace, ["tool_call", "execute", "tool_result"].map(event => [event, "valid", normalized])), JSON.stringify(trace));
+        const rows = readSession(jsonlFiles(env)[0]).entries;
+        const original = entriesOfRole(rows, "assistant")[0].message as { content: { arguments: unknown }[] };
+        assert(Bun.deepEquals(original.content[0].arguments, args), JSON.stringify(original));
+        return "hooks and execution saw coerced values, transcript retained raw arguments";
+      });
+    }
+
+    for (const [title, payload] of [
+      ["255. schema accepts legacy top-level edit", { oldText: "ALPHA", newText: "NEW" }],
+      ["256. schema accepts stringified edit array", { edits: '[{"oldText":"ALPHA","newText":"NEW"}]' }],
+      ["257. schema accepts a single edit object", { edits: { oldText: "ALPHA", newText: "NEW" } }],
+    ] as const) {
+      await runScenario(title, async env => {
+        const { ends, trace } = await schemaRound(env, [{ id: "edit", name: "edit", arguments: { path: "a.txt", ...payload } }]);
+        assert(!ends[0].isError && readFileSync(join(env.cwd, "a.txt"), "utf8") === "NEW_FILE_CONTENT\n", JSON.stringify(ends));
+        assert(Bun.deepEquals(trace[0][2], { path: "a.txt", edits: [{ oldText: "ALPHA", newText: "NEW" }] }), JSON.stringify(trace));
+        return "normalized edit reached hook and changed file";
+      });
+    }
+
+    await runScenario("258. schema preserves extra fields for open tools", async env => {
+      const args = { path: "a.txt", limit: "1", extra: { keep: true } };
+      const { ends, trace, texts } = await schemaRound(env, [{ id: "read", name: "read", arguments: args }]);
+      assert(!ends[0].isError && texts[0].includes("ALPHA_FILE_CONTENT"), texts[0]);
+      assert(Bun.deepEquals(trace[0][2], { ...args, limit: 1 }), JSON.stringify(trace));
+      return "extra property preserved alongside numeric coercion";
+    });
+
+    for (const [title, project] of [
+      ["259. filtered user prompt yields to same-scope explicit path", false],
+      ["260. filtered project prompt yields to same-scope explicit path", true],
+    ] as const) {
+      await runScenario(title, async env => {
+        const base = project ? join(env.cwd, ".pi") : env.agentDir;
+        fixture(base, "prompts/shared.md", "EXCLUDED");
+        fixture(base, "team/shared.md", "SELECTED $1");
+        fixture(base, "settings.json", JSON.stringify({ prompts: ["-prompts/shared.md", "team"] }));
+        const req = await printOnce(env, "/shared item", [...resourceArgs, "--approve"]);
+        assert(requestUserTexts(req).at(-1) === "SELECTED item", requestMessagesJson(req));
+        return "explicit prompt expanded after filtering";
+      });
+    }
+
+    await runScenario("261. filtered skill yields to same-name explicit skill", async env => {
+      for (const dir of ["skills", "team"]) {
+        fixture(env.agentDir, dir + "/shared/SKILL.md", "---\ndescription: Shared\n---\nBODY_" + dir);
+      }
+      const req = await printOnce(env, "/skill:shared");
+      const text = requestUserTexts(req).at(-1) ?? "";
+      assert(text.includes("BODY_team") && !text.includes("BODY_skills"), text);
+      return "explicit skill loaded despite same name in excluded directory";
+    }, { settingsObj: { skills: ["team", "-skills/shared"] } });
+
+    await runScenario("262. resumed session in a different cwd replaces generated instructions", async env => {
+      const path = join(env.sessionsDir, "moving.jsonl");
+      const moved = join(env.root, "new place");
+      fixture(env.cwd, "AGENTS.md", "ORIGINAL_PROJECT");
+      fixture(moved, "AGENTS.md", "CURRENT_PROJECT");
+      mock.setTurns([{ text: "PREVIOUS_REPLY" }, { text: "NEW_REPLY" }]);
+      for (const cwd of [env.cwd, moved]) {
+        const res = await runMito(bin, [...resourceArgs, "--approve", "--session", path, "--print", "continue"], { ...env, cwd });
+        assert(res.code === 0, res.stderr);
+      }
+      assert(requestMessagesJson(mock.requests[0]).includes("ORIGINAL_PROJECT"), "original context missing");
+      const wire = requestMessagesJson(mock.requests[1]);
+      assert(wire.includes("PREVIOUS_REPLY") && wire.includes("CURRENT_PROJECT") && wire.includes(moved) &&
+        !wire.includes("ORIGINAL_PROJECT") && !wire.includes(env.cwd) && wire.split("<cwd>").length === 2, wire);
+      return "history retained with only the new project context and cwd";
+    });
+
+    await runScenario("263. completed answer over context window compacts without a retry", async env => {
+      const path = seed(env, [user("EARLY"), assistant("EARLY_REPLY")]);
+      mock.setTurns([{ text: "ANSWER_TO_KEEP", usage: { input: 128001, output: 1 } }, { text: "OVERFLOW_SUMMARY" }]);
+      const result = await runMito(bin, [...sessionArgs(path), "--mode", "json", "x".repeat(80000)], env);
+      const rows = readSession(path).entries;
+      assert(result.code === 0 && mock.requests.length === 2, result.stderr || "wrong number of requests");
+      assert(entriesOfRole(rows, "assistant").filter(e => entryMessageText(e) === "ANSWER_TO_KEEP").length === 1, "answer lost");
+      assert(rows.at(-1)?.type === "compaction" && rows.at(-1)?.summary === "OVERFLOW_SUMMARY", "summary missing");
+      assert(requestMessagesJson(mock.requests[1]).includes("EARLY_REPLY"), "incorrect summary input");
+      return "answer persisted once followed by a summary";
+    });
+
+    await runScenario("264. schema validation guards direct MCP dispatch and coerces valid sibling", async env => {
+      const log = join(env.root, "mcp-calls");
+      const server = fixture(env.root, "mcp.mjs", `
+        import { createInterface } from "node:readline";
+        import { appendFileSync } from "node:fs";
+        for await (const line of createInterface({ input: process.stdin })) {
+          const { id, method, params } = JSON.parse(line);
+          if (id === undefined) continue;
+          let result = {};
+          if (method === "initialize") result = {
+            protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "demo", version: "1" }
+          };
+          if (method === "tools/list") result = { tools: [{ name: "count", description: "Count", inputSchema: {
+            type: "object", required: ["n"], properties: { n: { type: "integer" } }
+          } }] };
+          if (method === "tools/call") {
+            appendFileSync(${JSON.stringify(log)}, JSON.stringify(params.arguments) + "\\n");
+            result = { content: [{ type: "text", text: "COUNT=" + params.arguments.n }] };
+          }
+          console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+        }
+      `);
+      fixture(env.agentDir, "mcp.json", JSON.stringify({ mcpServers: {
+        demo: { command: process.execPath, args: [server], exposure: "direct" },
+      } }));
+      const name = "mcp__demo__count";
+      mock.setTurns([{ toolCalls: [
+        { id: "bad", name, arguments: {} }, { id: "good", name, arguments: { n: "12" } },
+      ] }, { text: "DONE" }]);
+      const args = cliArgs("s9-oai", "mock-model", ["--print", "count"]).filter(arg => arg !== "--no-mcp");
+      const res = await runMito(bin, args, env);
+      assert(res.code === 0 && mock.requests.length === 2 && existsSync(log), res.stderr || res.stdout);
+      const wire = requestMessagesJson(mock.requests[1]);
+      assert(wire.includes("n: missing") && wire.includes("COUNT=12"), wire);
+      assert(readFileSync(log, "utf8") === '{"n":12}\n', "unexpected MCP dispatch");
+      return "MCP server received one call with a numeric n";
+    });
+
+    for (const [title, output, enabled, retry] of [
+      ["265. recoverable length stop retries with summary and omits partial text", 10, true, true],
+      ["266. length stop at desired output limit keeps answer", 4096, true, false],
+      ["267. disabled compaction leaves a short length stop untouched", 10, false, false],
+    ] as const) {
+      await runScenario(title, async env => {
+        const path = seed(env, [user("HISTORY"), assistant("OLD_REPLY")]);
+        mock.setTurns([
+          { text: "PARTIAL_TEXT", finishReason: "length", usage: { input: 100, output } },
+          { text: "RETRY_SUMMARY" }, { text: "RECOVERED" },
+        ]);
+        const res = await runMito(bin, [...sessionArgs(path), "--mode", "json", "finish"], env);
+        assert(res.code === (retry ? 0 : 1) && mock.requests.length === (retry ? 3 : 1), res.stderr || res.stdout);
+        assert(res.stderr.includes("stopReason=length") === !retry, res.stderr);
+        const rows = readSession(path).entries;
+        assert(rows.filter(e => e.type === "compaction").length === Number(retry), "unexpected compaction count");
+        assert(entryMessageText(rows.at(-1)!) === (retry ? "RECOVERED" : "PARTIAL_TEXT"), "wrong final answer");
+        if (retry) {
+          const summary = requestMessagesJson(mock.requests[1]);
+          const next = requestMessagesJson(mock.requests[2]);
+          assert(summary.includes("OLD_REPLY") && !summary.includes("PARTIAL_TEXT"), summary);
+          assert(next.includes("RETRY_SUMMARY") && !next.includes("PARTIAL_TEXT"), next);
+        }
+        return "verified provider requests and persisted history at output limit";
+      }, { settingsObj: { autoCompact: enabled } });
+    }
+
+    await runScenario("268. second short length stop exhausts the recovery budget", async env => {
+      const partial = { text: "PARTIAL", finishReason: "length", usage: { input: 100, output: 3 } };
+      mock.setTurns([partial, { text: "SUMMARY" }, partial]);
+      const res = await runMito(bin, cliArgs("s9-oai", "mock-model", ["--mode", "json", "go"]), env);
+      const ends = parseJsonLines(res.stdout).filter(e => e.type === "auto_compaction_end");
+      assert(res.code === 1 && res.stderr.includes("stopReason=length"), res.stderr);
+      assert(mock.requests.length === 3 && ends.length === 2, JSON.stringify(ends));
+      assert(String(ends[1].summary).startsWith("Truncated response recovery failed"), JSON.stringify(ends));
+      return "one summary, one retry and terminal failure";
+    });
+
+    await runScenario("269. schema wraps an unconstrained array scalar", async env => {
+      const { texts, trace } = await schemaRound(env, [
+        { id: "array", name: "choose", arguments: { mode: "fast", values: 42 } },
+      ]);
+      const expected = { mode: "fast", values: [42] };
+      assert(Bun.deepEquals(JSON.parse(texts[0]), expected) && Bun.deepEquals(trace[0][2], expected), texts[0]);
+      return "array without items accepted a numeric element";
+    });
+
+    for (const [title, stale] of [
+      ["270. terminal error compacts from the preceding successful usage", false],
+      ["271. terminal error ignores usage retained across compaction", true],
+    ] as const) {
+      await runScenario(title, async env => {
+        const prior = assistant("OLD_ANSWER");
+        const path = seed(env, [
+          user("EARLY_INPUT"),
+          { ...prior, message: { ...prior.message, usage: { input: 112000, output: 1, totalTokens: 112001 } } },
+          ...(stale ? [{ type: "compaction", summary: "PREVIOUS", firstKeptEntryId: "e2", tokensBefore: 112001 }] : []),
+        ]);
+        mock.setTurns([{ httpStatus: 401, httpBody: '{"error":{"message":"invalid_api_key"}}' }, { text: "AFTER_ERROR" }]);
+        const rpc = new RpcClient(bin, [...sessionArgs(path), "--mode", "rpc"], env);
+        try {
+          rpc.send({ id: "error", type: "prompt", message: "x".repeat(80000) });
+          assert((await rpc.waitForResponse("error")).success, rpc.stderr);
+          await rpc.waitFor(e => e.type === "agent_settled", "error settlement");
+          const rows = readSession(path).entries;
+          const last = entriesOfRole(rows, "assistant").at(-1)?.message as Record<string, unknown>;
+          assert(last.stopReason === "error", JSON.stringify(last));
+          assert(mock.requests.length === (stale ? 1 : 2), "unexpected number of requests");
+          const summaries = rows.filter(row => row.type === "compaction").map(row => row.summary);
+          assert(Bun.deepEquals(summaries, [stale ? "PREVIOUS" : "AFTER_ERROR"]), JSON.stringify(summaries));
+        } finally {
+          assert((await rpc.close()) === 0, rpc.stderr);
+        }
+        return "checked the usage boundary and preserved the failed turn";
+      });
+    }
   } finally {
     mock.stop();
   }

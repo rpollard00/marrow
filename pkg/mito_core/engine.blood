@@ -960,18 +960,25 @@ priv fn tool_failure(message: str, terminate: bool = false) -> ToolDispatchResul
 priv fn prepare_tool_call(
     id: str, name: str, args: str, allowed: Vec<marrow.mito_ai.ToolDef>, parse_error: Option<str> = .None
 ) -> Result<str, ToolDispatchResult> needs { EngineHooks } {
-    if !is_tool_allowed(allowed, name) {
+    let .Some(tool) = find_tool_def(allowed, name) else {
         return .Err(tool_failure(EngineHooks.missing_tool_error(name) ?? "Tool $name not found"))
     }
-    if parse_error is .Some(err) { return .Err(tool_failure(err)) }
+    if parse_error is .Some(err) { return .Err(tool_failure("Invalid arguments for tool \"$name\": $err")) }
     let prepared = EngineHooks.prepare_tool_args(name, args)
+    if name == "edit" && tool.parameters_schema_json == marrow.mito_tools.edit_tool_spec().parameters_schema_json {
+        prepared = marrow.mito_tools.prepare_edit_arguments_json(prepared)
+    }
     if EngineHooks.validate_tool_args(name, prepared) is .Some(err) { return .Err(tool_failure(err)) }
-    let hook = EngineHooks.before_tool_call(id, name, prepared)
+    let validated = match validate_registered_call(tool, prepared) {
+        .Ok(value) => value
+        .Err(message) => return .Err(tool_failure(message))
+    }
+    let hook = EngineHooks.before_tool_call(id, name, validated)
     if hook.block {
         let reason = if hook.reason.trim().is_empty() { "Tool execution was blocked" } else { hook.reason.clone() }
         return .Err(tool_failure(reason, hook.terminate))
     }
-    .Ok(hook.mutated_args_json ?? prepared)
+    .Ok(hook.mutated_args_json ?? validated)
 }
 
 /// Executes a single tool call following upstream `runToolCall` contract:
@@ -2083,15 +2090,6 @@ priv fn replace_stored_entry_message(
             return
         }
     }
-}
-
-priv fn is_tool_allowed(tools: Vec<marrow.mito_ai.ToolDef>, name: str) -> bool {
-    for td in tools {
-        if td.name == name {
-            return true
-        }
-    }
-    false
 }
 
 /// Resolves a real non-zero epoch ms timestamp from an RFC3339 string or numeric epoch string.
@@ -3469,9 +3467,9 @@ priv fn SessionEngine.run_turn_loop(
         }
 
         // Auto-compaction recovery on context overflow (LLM-backed; rejects cleanly on failure)
-        if eng.config.auto_compaction
+        let overflow = eng.config.auto_compaction
             && marrow.mito_ai.is_context_overflow(assistant, eng.effective_limits_model().context_window)
-        {
+        if overflow && assistant.stop_reason == .Error {
             if compacted_once {
                 emit_session_event_live(mut events, .CompactionEnd {
                     summary: "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.",
@@ -3604,6 +3602,9 @@ priv fn SessionEngine.run_turn_loop(
                 tool_results: [],
             })
             turn_index = turn_index + 1u32
+            if !compacted_once && eng.should_trigger_projected_threshold() {
+                let _ = attempt_recovery_compaction(mut eng, "threshold", timestamp, mut events)
+            }
             break
         }
         // Only append assistant message into ctx_override after passing retry/error/abort exits.
@@ -3612,11 +3613,11 @@ priv fn SessionEngine.run_turn_loop(
         // Collect tool calls ONLY if stop_reason != .Length (truncated tool-call guard!)
         // Preserve `arguments_error` so malformed streamed JSON never reaches ToolRunner.
         let tool_calls: Vec<(str, str, str, Option<str>)> = []
-        if assistant.stop_reason != .Length {
-            for b in assistant.content {
-                if b is .ToolCall { id, name, arguments_json, arguments_error, .. } {
-                    tool_calls.push((id.clone(), name.clone(), arguments_json.clone(), arguments_error.clone()))
-                }
+        let truncated_tool = false
+        for b in assistant.content {
+            if b is .ToolCall { id, name, arguments_json, arguments_error, .. } {
+                if assistant.stop_reason == .Length { truncated_tool = true; break }
+                tool_calls.push((id.clone(), name.clone(), arguments_json.clone(), arguments_error.clone()))
             }
         }
 
@@ -3738,20 +3739,46 @@ priv fn SessionEngine.run_turn_loop(
             break
         }
 
+        if !tool_calls.is_empty() && all_calls_terminated { break }
+
+        // Compare with the model's original output limit, not a clamped request
+        // budget. Keep the partial attempt on disk but omit it from recovery.
+        if assistant.stop_reason == .Length && eng.config.auto_compaction
+            && (overflow || (!truncated_tool && marrow.mito_ai.is_recoverable_length(assistant, eff_model.max_tokens)))
+        {
+            if compacted_once {
+                let summary = if overflow {
+                    "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model."
+                } else { "Truncated response recovery failed after one compact-and-retry attempt." }
+                emit_session_event_live(mut events, .CompactionEnd { summary, kept_entries: 0u64 })
+                break
+            }
+            if (try eng.store.append_context_edit(asst_entry_id, .None, timestamp)) is .Err(err) {
+                fail .Store { err }
+            }
+            if !attempt_recovery_compaction(mut eng, "overflow", timestamp, mut events, true) { break }
+            compacted_once = true
+            pending_failed_route = .Some(marrow.mito_ai.FailedRouteSnapshot {
+                model: eff_model.clone(), thinking_level: .Some(eff_thinking), message: assistant.clone(),
+            })
+            length_retry_pending = true
+            prev_fin_ctx = eng.store.build_context_messages(.None)
+            ctx_override = .None
+            need_prepare_next_turn = true
+            continue
+        }
+
         // A completed response can cross the reserve threshold without an
         // overflow error. Keep the response and compact without retrying it.
-        if !compacted_once && assistant.stop_reason == .Stop && eng.should_trigger_projected_threshold() {
-            if attempt_recovery_compaction(mut eng, "threshold", timestamp, mut events) {
+        if !compacted_once && assistant.stop_reason == .Stop && (overflow || eng.should_trigger_projected_threshold()) {
+            let reason = if overflow { "overflow" } else { "threshold" }
+            if attempt_recovery_compaction(mut eng, reason, timestamp, mut events) {
                 prev_fin_ctx = eng.store.build_context_messages(.None)
                 ctx_override = .None
             }
         }
 
         if fin_decision.action == .Some(.End) {
-            break
-        }
-
-        if !tool_calls.is_empty() && all_calls_terminated {
             break
         }
 
