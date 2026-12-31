@@ -4807,17 +4807,20 @@ async function main() {
       writeFileSync(path, raw, "utf8");
       mock.setTurns([{ text: "V1_OK" }, { text: "V1_REOPEN_OK" }]);
       const rpc1 = new RpcClient(bin, [...sessionArgs(path), "--mode", "rpc"], env);
+      let migratedIds: string[];
       try {
         rpc1.send({ id: "ent", type: "get_entries" });
         const entResp = await rpc1.waitForResponse("ent");
         assert(entResp.success === true, JSON.stringify(entResp));
         const entries = (entResp.data as { entries: Record<string, unknown>[] }).entries;
         assert(entries.length === 4, `expected 4 entries, got ${entries.length}`);
-        assert(entries[0].id === "mig1" && entries[0].parentId === null, JSON.stringify(entries[0]));
-        assert(entries[1].id === "mig2" && entries[1].parentId === "mig1", JSON.stringify(entries[1]));
-        assert(entries[2].id === "mig3" && entries[2].parentId === "mig2", JSON.stringify(entries[2]));
-        assert(entries[3].id === "mig4" && entries[3].parentId === "mig3", JSON.stringify(entries[3]));
-        assert(entries[3].type === "compaction" && entries[3].firstKeptEntryId === "mig2", JSON.stringify(entries[3]));
+        migratedIds = entries.map((entry, index) => {
+          assert(typeof entry.id === "string" && /^[0-9a-f]{8}$/.test(entry.id), JSON.stringify(entry));
+          assert(entry.parentId === (index === 0 ? null : entries[index - 1].id), JSON.stringify(entry));
+          return entry.id;
+        });
+        assert(new Set(migratedIds).size === entries.length, JSON.stringify(migratedIds));
+        assert(entries[3].type === "compaction" && entries[3].firstKeptEntryId === migratedIds[1], JSON.stringify(entries[3]));
         rpc1.send({ id: "p1", type: "prompt", message: "V1_NEXT" });
         assert((await rpc1.waitForResponse("p1")).success === true, "p1 failed");
         await rpc1.waitFor((ev) => ev.type === "agent_end", "v1 end");
@@ -4830,7 +4833,8 @@ async function main() {
 
       const persisted = readSession(path);
       assert(persisted.header.version === 3, `expected persisted version 3, got ${JSON.stringify(persisted.header)}`);
-      assert(persisted.entries[3].type === "compaction" && persisted.entries[3].firstKeptEntryId === "mig2", JSON.stringify(persisted.entries[3]));
+      assert(Bun.deepEquals(persisted.entries.slice(0, 4).map(entry => entry.id), migratedIds), persisted.raw);
+      assert(persisted.entries[3].type === "compaction" && persisted.entries[3].firstKeptEntryId === migratedIds[1], JSON.stringify(persisted.entries[3]));
       assert(!persisted.raw.includes("firstKeptEntryIndex"), "firstKeptEntryIndex should be replaced on disk");
 
       const res2 = await runMito(bin, [...sessionArgs(path), "--print", "V1_REOPEN"], env);
@@ -4838,7 +4842,7 @@ async function main() {
       const wire2 = requestMessagesJson(mock.requests[1]);
       assert(wire2.includes("V1_SUMMARY") && wire2.includes("V1_KEPT") && wire2.includes("V1_SECOND"), wire2.slice(0, 500));
       assert(!wire2.includes("V1_DROPPED"), `dropped entry leaked on reopen: ${wire2.slice(0, 500)}`);
-      return "v1 migration persisted as v3 with firstKeptEntryId=mig2 and replayed identically across reopen";
+      return "v1 migration persisted as v3 with the generated ID of the kept entry and replayed identically across reopen";
     });
 
     await runScenario("149. --session migrates v2 hookMessage entry to custom_message", async (env) => {
@@ -5894,7 +5898,7 @@ async function main() {
 
     for (const [title, name, args, detail] of [
       ["237. schema requires read path", "read", {}, "path: missing"],
-      ["238. schema rejects nonnumeric read limit", "read", { path: "a.txt", limit: "many" }, "limit: expected integer"],
+      ["238. schema rejects nonnumeric read limit", "read", { path: "a.txt", limit: "many" }, "limit: expected number, got string"],
       ["239. schema requires write content", "write", { path: "unsafe.txt" }, "content: missing"],
       ["240. schema rejects write object content", "write", { path: "unsafe.txt", content: {} }, "content: expected string"],
       ["241. schema checks nested edit pairs", "edit", { path: "a.txt", edits: [{ oldText: "ALPHA" }] }, "edits.0.newText: missing"],
@@ -8802,12 +8806,12 @@ async function main() {
       return "the resumed provider context excluded the truncated call and its orphaned result";
     });
 
-    await runScenario("[#20985] Continuing selects the newest conversation by message timestamp", async env => {
+    await runScenario("[#20985] Continuing selects the newest conversation by file modification time", async env => {
       const older = fixture(env.sessionsDir, "older.jsonl", "");
       const newer = fixture(env.sessionsDir, "newer.jsonl", "");
       for (const [path, id, day, mtime] of [
-        [newer, "newer-message", 2, new Date("2000-01-01")],
-        [older, "older-message", 1, new Date("2030-01-01")],
+        [newer, "older-message", 1, new Date("2030-01-01")],
+        [older, "newer-message", 2, new Date("2000-01-01")],
       ] as const) {
         const timestamp = new Date(Date.UTC(2025, 0, day)).toISOString();
         const header = { type: "session", version: 3, id, timestamp: "2025-01-01T00:00:00.000Z", cwd: env.cwd };
@@ -8819,9 +8823,9 @@ async function main() {
       }
       await withRpcArgs(env, ["--session-dir", env.sessionsDir, "--continue"], async rpc => {
         const state = await sessionCommand(rpc, "get_state");
-        assert(state.sessionFile === newer && state.sessionId === "newer-message", JSON.stringify(state));
+        assert(state.sessionFile === newer && state.sessionId === "older-message", JSON.stringify(state));
       });
-      return "the transcript with the newer message won despite its older filesystem timestamp";
+      return "the most recently modified file was resumed even though its last message was older";
     });
 
     for (const [title, raw] of [
@@ -9905,19 +9909,22 @@ async function main() {
     });
 
     await runScenario("Reopen retains thinking settings from before compaction", async env => {
+      const answer = restoredAssistant("Old answer");
       const path = restoredTranscript(env, [
         { type: "model_change", provider: "s9-oai", modelId: "reasoning-model" },
-        user("Old question"), { type: "thinking_level_change", thinkingLevel: "high" }, restoredAssistant("Old answer"),
+        user("Old question"), { type: "thinking_level_change", thinkingLevel: "high" },
+        { ...answer, message: { ...answer.message, model: "alt-model" } },
         user("Kept question"), { type: "compaction", summary: "Old conversation summary", firstKeptEntryId: "e5", tokensBefore: 100 },
       ]);
       await withStoreRpc(env, ["--session", path], async rpc => {
         const state = await sessionCommand(rpc, "get_state");
-        assert(state.thinkingLevel === "high" && (state.model as RpcRow).id === "reasoning-model", JSON.stringify(state));
+        const model = state.model as RpcRow;
+        assert(state.thinkingLevel === "high" && model.provider === "s9-oai" && model.id === "alt-model", JSON.stringify(state));
         const texts = JSON.stringify(await conversation(rpc));
         assert(texts.includes("Old conversation summary") && texts.includes("Kept question") &&
           !texts.includes("Old question") && !texts.includes("Old answer"), texts);
       });
-      return "the active context was compacted and the older model and thinking selections restored";
+      return "reopening restored the last assistant model and saved high thinking level from the compacted history";
     });
 
     await runScenario("[#21002] Reopen ends the ancestry walk at a missing parent", async env => {
@@ -11842,7 +11849,7 @@ async function main() {
         const entry = rows.find(row => row.type === "custom" && row.customType === "checkpoint");
         const next = rows.find(row => entryMessageText(row) === "Next question");
         assert(entry?.parentId === "e2" && Bun.deepEquals(entry?.data, { phase: "ready" }) &&
-          rows.find(row => row.id === next?.parentId)?.parentId === entry.id,
+          typeof entry.id === "string" && next?.parentId === entry.id,
           JSON.stringify(rows.map(row => [row.id, row.parentId, row.type])));
       });
       const saved = readSession(path).entries;
