@@ -393,11 +393,7 @@ async function startLoopbackGitDaemon(root: string): Promise<GitDaemonHandle> {
     { detached: true, stdout: "pipe", stderr: "pipe" },
   );
   async function stop() {
-    killProcessGroup(proc.pid);
-    try {
-      proc.kill("SIGKILL");
-    } catch {}
-    await Promise.race([proc.exited, Bun.sleep(2000)]);
+    await stopMito(proc);
   }
   let ready = false;
   try {
@@ -879,6 +875,7 @@ async function runTui(
   run: (tty: {
     write(input: string): void;
     waitFor(expected: string, read?: () => string): Promise<void>;
+    waitForIdleAfter(reply: string): Promise<void>;
   }) => Promise<void>,
 ): Promise<void> {
   let output = "";
@@ -909,7 +906,14 @@ async function runTui(
   }
   try {
     await waitFor("local/mock-model");
-    await run({ write: (input) => { proc.terminal.write(input); }, waitFor });
+    await run({
+      write(input) { proc.terminal.write(input); },
+      waitFor,
+      async waitForIdleAfter(reply) {
+        await waitFor(reply);
+        await waitFor("mito… (/ for", () => output.slice(output.lastIndexOf(reply) + reply.length));
+      },
+    });
     // Use the TUI exit binding so teardown also works while the last turn is settling.
     proc.terminal.write("\x04");
     const status = await Promise.race([proc.exited, Bun.sleep(4000).then(() => null)]);
@@ -4230,7 +4234,7 @@ exit 0
       deepStrictEqual(readSettings(config), { mcpServers: afterAdd, metadata: { keep: true } });
       const sentry = await runMito(bin, [
         "mcp", "add", "sentry", "--url", "https://mcp.sentry.dev/mcp",
-        "--oauth-client-id", "pi", "--oauth-client-name", "Claude Code",
+        "--oauth-client-id", "pi", "--oauth-client-name", "Marrow Client",
       ], ie);
       assert(sentry.exitCode === 0 && sentry.stdout.includes("If it requires sign-in: pi mcp login sentry"), sentry.stdout + sentry.stderr);
       const linear = await runMito(bin, [
@@ -4241,7 +4245,7 @@ exit 0
         metadata: { keep: true },
         mcpServers: {
           ...afterAdd,
-          sentry: { url: "https://mcp.sentry.dev/mcp", oauth: { clientId: "pi", clientName: "Claude Code" } },
+          sentry: { url: "https://mcp.sentry.dev/mcp", oauth: { clientId: "pi", clientName: "Marrow Client" } },
           linear: { url: "https://mcp.linear.app/mcp", oauth: { clientRegistration: "dcr" } },
         },
       });
@@ -5647,9 +5651,9 @@ if (args[0] === "view") {
       }));
       await runTui(bin, ie, ["-e", ext], async tty => {
         tty.write("SELECT_THIS_BRANCH\r");
-        await tty.waitFor("FIRST_BRANCH_REPLY");
+        await tty.waitForIdleAfter("FIRST_BRANCH_REPLY");
         tty.write("CURRENT_BRANCH_MESSAGE\r");
-        await tty.waitFor("CURRENT_BRANCH_REPLY");
+        await tty.waitForIdleAfter("CURRENT_BRANCH_REPLY");
         tty.write("/tree\r");
         await tty.waitFor("Session Tree");
         tty.write("SELECT_THIS_BRANCH\r");
@@ -5669,6 +5673,192 @@ if (args[0] === "view") {
       ]);
       deepStrictEqual(server.requests[2].messages.filter(message => message.role === "assistant").map(msgContentText),
         ["FIRST_BRANCH_REPLY", "CURRENT_BRANCH_REPLY"]);
+    });
+
+    for (const [title, args, expected] of [
+      ["[#19089] --extension loads a relative extension file", ["--extension", "./one.js"], ["first_tool", "discovered_tool"]],
+      ["[#19091] repeated long and short extension flags load both files", ["--extension", "./one.js", "-e", "./two.js"], ["first_tool", "second_tool", "discovered_tool"]],
+      ["[#19092] --no-extensions suppresses discovery", ["--no-extensions"], []],
+      ["[#19093] --no-extensions keeps both explicitly named extensions", ["--no-extensions", "-e", "./one.js", "-e", "./two.js"], ["first_tool", "second_tool"]],
+    ] as const) {
+      await isolated(title, async ie => {
+        writeText(join(ie.cwd, "one.js"), makeExtToolCode("first_tool", "First explicit tool"));
+        writeText(join(ie.cwd, "two.js"), makeExtToolCode("second_tool", "Second explicit tool"));
+        writeText(join(ie.agentDir, "extensions", "auto.js"), makeExtToolCode("discovered_tool", "Discovered tool"));
+        if (args[0] === "--no-extensions") {
+          const control = await runMitoPrompt(bin, ie, server, [], "Check discovery");
+          assertTools(control.req, ["discovered_tool"]);
+        }
+        const { req } = await runMitoPrompt(bin, ie, server, [...args], "Check extension selection");
+        deepStrictEqual(toolNames(req).filter(name => /^(first|second|discovered)_tool$/.test(name)).sort(),
+          [...expected].sort());
+      });
+    }
+
+    for (const [title, args, expected] of [
+      ["[#19095] --skill loads a relative skill directory", ["--skill", "./skill-a"], ["skill-a", "global-skill"]],
+      ["[#19096] repeated --skill flags load both skill directories", ["--skill", "./skill-a", "--skill", "./skill-b"], ["skill-a", "skill-b", "global-skill"]],
+      ["[#19103] --no-skills suppresses both global and project discovery", ["--no-skills"], []],
+    ] as const) {
+      await isolated(title, async ie => {
+        const skills = {
+          "skill-a": join(ie.cwd, "skill-a"),
+          "skill-b": join(ie.cwd, "skill-b"),
+          "global-skill": join(ie.agentDir, "skills", "global-skill"),
+          "project-skill": join(ie.cwd, ".pi", "skills", "project-skill"),
+        };
+        for (const [name, dir] of Object.entries(skills)) writeText(join(dir, "SKILL.md"), skillText(name, `Use ${name}`));
+        if (expected.length === 0) {
+          const control = await runMitoPrompt(bin, ie, server, [], "Check skill discovery");
+          for (const name of ["global-skill", "project-skill"]) {
+            assert(allSystemText(control.req).includes(`<name>${name}</name>`), allSystemText(control.req));
+          }
+        }
+        const { req } = await runMitoPrompt(bin, ie, server, [...args], "Check skill selection");
+        const system = allSystemText(req);
+        const wanted = expected.length ? [...expected, "project-skill"] : [];
+        deepStrictEqual(Object.keys(skills).filter(name => system.includes(`<name>${name}</name>`)).sort(), wanted.sort());
+        if (!expected.length) assert(!system.includes("<available_skills>"), system);
+      });
+    }
+
+    for (const [title, args, expansions] of [
+      ["[#19097] --prompt-template loads a relative directory", ["--prompt-template", "./first"], ["FIRST:value"]],
+      ["[#19098] repeated --prompt-template flags keep both directories", ["--prompt-template", "./first", "--prompt-template", "./second"], ["FIRST:value", "SECOND:value"]],
+    ] as const) {
+      await isolated(title, async ie => {
+        writeText(join(ie.cwd, "first", "first.md"), "FIRST:$1");
+        writeText(join(ie.cwd, "second", "second.md"), "SECOND:$1");
+        for (const [index, name] of ["first", "second"].entries()) {
+          const input = `/${name} value`;
+          const { req } = await runMitoPrompt(bin, ie, server, [...args], input);
+          deepStrictEqual(allUserText(req), expansions[index] ?? input);
+        }
+      });
+    }
+
+    await isolated("[#20330] package list hides untrusted project settings", async ie => {
+      const source = "npm:@project/pkg";
+      writeText(join(ie.cwd, ".pi", "settings.json"), JSON.stringify({ packages: [source] }));
+      const untrusted = await runMito(bin, ["list"], ie);
+      deepStrictEqual(untrusted.exitCode, 0);
+      deepStrictEqual(untrusted.stdout.trim(), "No packages installed.");
+      const trusted = await runMito(bin, ["list", "--approve"], ie);
+      assert(trusted.exitCode === 0 && trusted.stdout.includes("Project packages:") && trusted.stdout.includes(source),
+        trusted.stdout + trusted.stderr);
+    });
+
+    await isolated("[#20338] offline package update reports a skip and leaves a stale install intact", async ie => {
+      const manifest = join(ie.agentDir, "npm", "node_modules", "stale", "package.json");
+      const npm = join(ie.root, "npm");
+      const trace = join(ie.root, "npm-called");
+      writeText(manifest, '{"version":"1.2.0"}');
+      writeExecutable(npm, `#!/bin/sh
+: > "${trace}"
+printf '"1.3.0"\\n'
+`);
+      setSettings(ie, { packages: ["npm:stale"], npmCommand: [npm] });
+      const update = await runMito(bin, ["update", "--extensions"], ie, { PI_OFFLINE: "1", PI_SKIP_VERSION_CHECK: "1" });
+      deepStrictEqual(update.exitCode, 0);
+      deepStrictEqual(update.stdout.trim(), "Skipped package updates (offline mode)");
+      assert(!existsSync(trace), "Offline update invoked the package manager");
+      deepStrictEqual(readSettings(manifest).version, "1.2.0");
+    });
+
+    await isolated("[#20342] local package install creates fresh project settings", async ie => {
+      const projectSettings = join(ie.cwd, ".pi", "settings.json");
+      const pkg = join(ie.cwd, "package");
+      writeText(join(pkg, "prompts", "probe.md"), "Fresh project package: $1");
+      assert(!existsSync(projectSettings), "Project settings already exist");
+      const install = await runMito(bin, ["install", "-l", "./package"], ie);
+      assert(install.exitCode === 0, install.stdout + install.stderr);
+      const sources = readSettings(projectSettings).packages as string[];
+      deepStrictEqual(sources.length, 1);
+      deepStrictEqual(realpathSync(resolve(ie.cwd, ".pi", sources[0])), realpathSync(pkg));
+      deepStrictEqual(readSettings(join(ie.agentDir, "settings.json")).packages, undefined);
+      const { req } = await runMitoPrompt(bin, ie, server, [], "/probe loaded");
+      deepStrictEqual(allUserText(req), "Fresh project package: loaded");
+    });
+
+    await isolated("[#20372] update suggests the configured npm prefix without changing settings", async ie => {
+      const packages = ["npm:pi-formatter"];
+      setSettings(ie, { packages });
+      const update = await runMito(bin, ["update", "pi-formatter"], ie);
+      deepStrictEqual(update.exitCode, 1);
+      assert(update.stderr.includes("Did you mean npm:pi-formatter?"), update.stderr);
+      deepStrictEqual(update.stdout.trim(), "");
+      deepStrictEqual(readSettings(join(ie.agentDir, "settings.json")).packages, packages);
+    });
+
+    for (const [title, args, active, declaredBuiltins] of [
+      ["[#21670] explicit tool exclusions override the allowlist",
+        ["--tools", "read,bash,ask_question", "--exclude-tools", "read,ask_question"], ["bash"], ["bash"]],
+      ["[#21671] tool allowlist and denylist patterns filter late registrations",
+        ["--tools", "*_tool,ask_*,re*", "--exclude-tools", "ask*"], ["dynamic_tool", "read"], ["read"]],
+    ] as const) {
+      await isolated(title, async ie => {
+        const ext = join(ie.cwd, "tool-selection.js");
+        writeText(ext, `
+          export default pi => {
+            pi.on("session_start", () => {
+              for (const [name, description] of [
+                ["dynamic_tool", "Run dynamic test behavior"], ["ask_question", "Ask a question"],
+              ]) {
+                pi.registerTool({ name, label: name, description,
+                  parameters: { type: "object" }, execute: async () => ({ content: [] }) });
+              }
+            });
+          };
+        `);
+        const { req } = await runMitoPrompt(bin, ie, server, ["--plugin", "none", "-e", ext, ...args], "Check selected tools");
+        deepStrictEqual(toolNames(req).sort(), [...active]);
+        const system = allSystemText(req);
+        deepStrictEqual(["bash", "read"].filter(name => system.includes(`- ${name}:`)), [...declaredBuiltins]);
+        assert(!system.includes("ask_question"), system);
+      });
+    }
+
+    await isolated("[#21298] native subagent rejects mixed single and parallel modes as a tool error", async ie => {
+      const toolCall = {
+        id: "mixed-modes",
+        name: "subagent",
+        args: { agent: "worker", task: "single", tasks: [{ agent: "worker", task: "parallel" }] },
+      };
+      server.reset("done", (_req, index) => index === 0 ? { toolCall } : undefined);
+      const result = await runMito(bin,
+        ["--mode", "json", "--no-session", "--plugin", "none", "--tools", "subagent", "Check delegation modes"], ie);
+      assert(result.exitCode === 0 && server.requests.length === 2, result.stderr + result.stdout);
+      deepStrictEqual(toolNames(server.requests[0]), ["subagent"]);
+      const events = result.stdout.trim().split("\n").map(line => JSON.parse(line));
+      const end = events.find(event => event.type === "tool_execution_end" && event.toolCallId === toolCall.id);
+      assert(end?.isError === true, JSON.stringify(end));
+      const tool = server.requests[1].messages.find(message => message.tool_call_id === toolCall.id);
+      assert(msgContentText(tool).includes("Provide exactly one mode"), JSON.stringify(tool));
+    });
+
+    await isolated("[#21809] resource reload reevaluates extension modules and reruns factories", async ie => {
+      const ext = join(ie.agentDir, "extensions", "reload-probe.js");
+      const trace = join(ie.cwd, "reload-trace");
+      const writeExtension = (version: string) => writeText(ext, `
+        import { appendFileSync } from "node:fs";
+        const log = event => appendFileSync(${JSON.stringify(trace)}, ${JSON.stringify(version)} + " " + event + "\\n");
+        log("module");
+        export default pi => {
+          log("factory");
+          pi.on("session_start", () => log("start"));
+        };
+      `);
+      writeExtension("original");
+      const original = "original module\noriginal factory\noriginal start\n";
+      const edited = "edited module\nedited factory\nedited start\n";
+      const readTrace = () => existsSync(trace) ? readFileSync(trace, "utf8") : "";
+      await runTui(bin, ie, [], async tty => {
+        await tty.waitFor(original, readTrace);
+        writeExtension("edited");
+        tty.write("/reload\r");
+        await tty.waitFor(edited, readTrace);
+      });
+      deepStrictEqual(readTrace(), original + edited);
     });
 
   } finally {
