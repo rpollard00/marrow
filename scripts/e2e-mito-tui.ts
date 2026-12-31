@@ -4753,7 +4753,7 @@ async function main() {
       await draft(s, "latest");
     });
 
-    await live("batch13.editor.consecutive-prompt-history-deduplication [#24828]", async (s) => {
+    await live("batch13.editor.consecutive-prompt-history-deduplication [case-24828]", async (s) => {
       await submitHistory(s, ["older", "same", "same", "same"]);
       await s.write(KEY.UP);
       await draft(s, "same");
@@ -4800,7 +4800,7 @@ async function main() {
       await exactPrompt(s, "prefix\nsuffix");
     });
 
-    await live("batch13.editor.single-line-paste-does-not-complete [#24922]", async (s) => {
+    await live("batch13.editor.single-line-paste-does-not-complete [case-24922]", async (s) => {
       await s.write(paste("Inspect @REA"));
       await draft(s, "Inspect @REA", 15);
       await s.waitForStable(200);
@@ -4811,7 +4811,7 @@ async function main() {
       await draft(s, "Inspect @README.md", 22);
     });
 
-    await live("batch13.editor.paste-marker-threshold [#25002]", async (s) => {
+    await live("batch13.editor.paste-marker-threshold [case-25002]", async (s) => {
       const short = Array.from({ length: 4 }, (_, i) => "Probe line " + i).join("\n");
       await s.write(paste(short));
       await s.waitForText("Probe line 3");
@@ -4824,7 +4824,7 @@ async function main() {
       await exactPrompt(s, long);
     });
 
-    await live("batch13.editor.alt-word-motion-crosses-whole-paste-marker [#25007]", async (s) => {
+    await live("batch13.editor.alt-word-motion-crosses-whole-paste-marker [case-25007]", async (s) => {
       await s.write("prefix " + paste(twentyLines) + " suffix");
       await draft(s, "prefix " + pasteMarker + " suffix");
       await s.write(KEY.ALT_B);
@@ -4845,13 +4845,13 @@ async function main() {
         [["查看，@readme.txt", "README.txt"], ["查看。@readme.txt", "README.txt"]]],
       ["batch13.complete.attachment-after-opening-wrapper [#24751]", ["README.txt"],
         [["see (@readme.txt", "README.txt"], ["see `@readme.txt", "README.txt"]]],
-      ["batch13.complete.non-ascii-path-with-embedded-at-sign [#24752]", ["文档/资料@附件.md"],
+      ["batch13.complete.non-ascii-path-with-embedded-at-sign [case-24752]", ["文档/资料@附件.md"],
         [["查看：@文档/资料@", "文档/资料@附件.md"]]],
-      ["batch13.complete.literal-pattern-metacharacters [#24756]", ["pages/[id].tsx", "pages/index.tsx", "pages/(group).ts"],
+      ["batch13.complete.literal-pattern-metacharacters [case-24756]", ["pages/[id].tsx", "pages/index.tsx", "pages/(group).ts"],
         [["@pages/[", "pages/[id].tsx"], ["@pages/(", "pages/(group).ts"], ["@[id", "pages/[id].tsx"]]],
       ["batch13.complete.leading-hyphen-query [#24757]", ["src/-config.ts", "-top.ts", "flag--no-ignore.ts"],
         [["@src/-config", "src/-config.ts"], ["@-top", "-top.ts"], ["@--no-ignore", "flag--no-ignore.ts"]]],
-      ["batch13.complete.nested-path-by-basename [#24760]", ["packages/ui/index.ts"],
+      ["batch13.complete.nested-path-by-basename [case-24760]", ["packages/ui/index.ts"],
         [["@index", "packages/ui/index.ts"]]],
     ] as const) {
       await live(name, async (s) => {
@@ -4869,7 +4869,7 @@ async function main() {
       }, 100, 28, (env) => addPaths(env, files));
     }
 
-    await live("batch13.complete.empty-at-lists-files-and-directories [#24747]", async (s) => {
+    await live("batch13.complete.empty-at-lists-files-and-directories [case-24747]", async (s) => {
       await s.write("@");
       await awaitPaths(s, ["src/", "README.md"]);
       const paths = completionPaths(s).sort();
@@ -4894,7 +4894,7 @@ async function main() {
       await awaitPaths(s, ["example.com"]);
     }, 100, 28, (env) => addPaths(env, ["example.com"]));
 
-    await live("batch13.complete.ranks-directories-before-files [#24759]", async (s) => {
+    await live("batch13.complete.ranks-directories-before-files [case-24759]", async (s) => {
       await s.write("@src");
       await awaitPaths(s, ["src/", "src.txt"]);
       assert(completionPaths(s)[0] === "src/", "directory did not rank first");
@@ -4931,13 +4931,13 @@ async function main() {
     for (const [name, files, cases] of [
       ["batch13.complete.cjk-force-prefix [#24777]", ["文档/说明.md"],
         [["查看 文档/说", "查看 文档/说明.md"], ["查看，文档/说", "查看，文档/说明.md"]]],
-      ["batch13.complete.force-path-after-wrappers [#24780]", ["src/main.ts"],
+      ["batch13.complete.force-path-after-wrappers [case-24780]", ["src/main.ts"],
         [["see (./src/main.t", "see (./src/main.ts"], ["see [src/main.t", "see [src/main.ts"],
           ["see {src/main.t", "see {src/main.ts"], ["see <src/main.t", "see <src/main.ts"],
           ["see `src/main.t", "see `src/main.ts"]]],
-      ["batch13.complete.quoted-force-path-after-wrapper [#24781]", ["my dir/main.ts"],
+      ["batch13.complete.quoted-force-path-after-wrapper [case-24781]", ["my dir/main.ts"],
         [['see ("my dir/ma', 'see ("my dir/main.ts"']]],
-      ["batch13.complete.balanced-wrappers-are-path-characters [#24782]", ["[slug]/page.tsx", "(group)/layout.tsx"],
+      ["batch13.complete.balanced-wrappers-are-path-characters [case-24782]", ["[slug]/page.tsx", "(group)/layout.tsx"],
         [["see [slug]/pa", "see [slug]/page.tsx"], ["see (group)/la", "see (group)/layout.tsx"],
           ["see ./[slug]/pa", "see ./[slug]/page.tsx"]]],
     ] as const) {
@@ -5102,16 +5102,16 @@ R\left(\frac{\pi}{4}\right)
     for (const [name, source, expected] of [
       ["batch13.markdown.normalizes-ordered-markers [#25222]",
         "1. alpha\n1. beta\n1. gamma", ["1. alpha", "2. beta", "3. gamma"]],
-      ["batch13.markdown.loose-list-keeps-blank-rows [#25225]",
+      ["batch13.markdown.loose-list-keeps-blank-rows [case-25225]",
         "- alpha\n\n- beta\n\n- gamma", ["- alpha", "", "- beta", "", "- gamma"]],
       ["batch13.markdown.display-bracket-delimiters [#25254]",
         "\\[\nE \\approx \\frac{0.1\\ \\text{lux}}{100\\ \\text{lm/W}}\n\\]",
         ["    0.1 lux", "E ≈ ────────", "    100 lm/W"]],
-      ["batch13.markdown.currency-shell-variables-and-code-are-literal [#25258]",
+      ["batch13.markdown.currency-shell-variables-and-code-are-literal [case-25258]",
         "Price $5, then $10. Read $HOME and `$x^2$`.", ["Price $5, then $10. Read $HOME and $x^2$."]],
-      ["batch13.markdown.unclosed-currency-dollars-preserve-list [#25259]",
+      ["batch13.markdown.unclosed-currency-dollars-preserve-list [case-25259]",
         "- **A:** costs +$50 (once).\n- **B:** next.", ["- A: costs +$50 (once).", "- B: next."]],
-      ["batch13.markdown.unsupported-and-incomplete-math-stays-literal [#25260]",
+      ["batch13.markdown.unsupported-and-incomplete-math-stays-literal [case-25260]",
         "Unknown $x + \\unknown{y}$ after\n\nStreaming $\\mathbb{C}^3",
         ["Unknown $x + \\unknown{y}$ after", "", "Streaming $\\mathbb{C}^3"]],
       ["batch13.markdown.escaped-math-and-code-fences-stay-literal [#25262]",
@@ -5126,7 +5126,7 @@ R\left(\frac{\pi}{4}\right)
         "$$\nx^2\n\nValue\n| --- |\n1", ["$$", "x^2", "", "┌───────┐", "│ Value │", "├───────┤", "│ 1     │", "└───────┘"]],
       ["batch13.markdown.table-after-closed-multiline-math [#25272]",
         "$$\na\n+ b\n$$\n\n" + mathTableSource, ["a + b", "", ...mathTableRows]],
-      ["batch13.markdown.one-blank-row-after-heading [#25284]", "## Title\n\nParagraph", ["Title", "", "Paragraph"]],
+      ["batch13.markdown.one-blank-row-after-heading [case-25284]", "## Title\n\nParagraph", ["Title", "", "Paragraph"]],
       ["batch13.markdown.one-blank-row-after-quote [#25286]", "> Quoted\n\nParagraph", ["│ Quoted", "", "Paragraph"]],
       ["batch13.markdown.comment-only-blocks-collapse-blank-rows [#25323]",
         "<!-- start -->\n\n## [1.0.0]\n\n<!-- a -->\n\n- item\n\n<!-- b -->\n\n## [0.9.0]\n\n<!-- end -->",

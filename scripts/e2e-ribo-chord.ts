@@ -5335,7 +5335,7 @@ async function main() {
       eq((await replayList(peer, page, 1)).rows, []);
       eq((await workspaceInfo(leaf)).value.present, false);
     });
-    await run("[#11514] Archive refuses a target outside the held parent's direct children", async () => {
+    await run("[case-11514] Archive refuses a target outside the held parent's direct children", async () => {
       const root = await createWorkspace("home", "Batch 6 wrong parent");
       const middle = await createWorkspace(root, "Direct child");
       const leaf = await createWorkspace(middle, "Grandchild");
@@ -5345,7 +5345,7 @@ async function main() {
       await changeWorkspace(middle, leaf, true);
       eq((await workspaceInfo(leaf)).value.present, false);
     });
-    await run("[#11518] a live children Hold loses an archived child and sees its restore", async () => {
+    await run("[case-11518] a live children Hold loses an archived child and sees its restore", async () => {
       const root = await createWorkspace("home", "Batch 6 archive visibility");
       const a = await createWorkspace(root, "A");
       const b = await createWorkspace(root, "B");
@@ -5381,7 +5381,7 @@ async function main() {
       const current = (await peer.bound(1)).members.get(1) as { rows: { workspace: string }[] };
       eq(current.rows.map(row => row.workspace), [child]);
     });
-    await run("[#11528] workspace info exposes its parent separately from its activity", async () => {
+    await run("[case-11528] workspace info exposes its parent separately from its activity", async () => {
       const root = await createWorkspace("home", "Batch 6 metadata");
       const child = await createWorkspace(root, "Child metadata");
       const home = await childrenWatch("home", [0]);
@@ -5394,7 +5394,7 @@ async function main() {
       ok(Number.isSafeInteger(activity.touchedAt));
       ok(!Object.hasOwn(activity, "parent") && !Object.hasOwn(info, "touchedAt"));
     });
-    await run("[#10445] a session's make offers omit workspace kinds and its held Call refuses them", async () => {
+    await run("[case-10445] a session's make offers omit workspace kinds and its held Call refuses them", async () => {
       const root = await createWorkspace("home", "Batch 6 leaf offers");
       const session = await createWorkspace(root, "Session leaf", "pi.sessions.session");
       const leaf = await workspaceInfo(session);
@@ -5473,7 +5473,7 @@ async function main() {
       await peer.ping();
     });
     // The Files provider consumes real paths and returns its results over Unix.
-    await run("[#2332] a Files Hold with Use lists, inspects, and reads its folder", async () => {
+    await run("[case-2332] a Files Hold with Use lists, inspects, and reads its folder", async () => {
       const dir = fileFixture("b6-use-");
       const path = join(dir, "note.txt");
       writeFileSync(path, "read me");
@@ -5484,7 +5484,7 @@ async function main() {
       eq([stat.path, stat.kind], [path, "file"]);
       eq(await callMethod(peer, 2, 9, { path }), { kind: "text", text: "read me", size: 7 });
     });
-    await run("[#2345] folder and completion Calls resolve a typed path through its symlink", async () => {
+    await run("[case-2345] folder and completion Calls resolve a typed path through its symlink", async () => {
       const dir = fileFixture("b6-path-");
       const target = join(dir, "target");
       mkdirSync(join(target, "sub"), { recursive: true });
@@ -5496,7 +5496,7 @@ async function main() {
       eq(await callMethod(peer, 2, 1, { folder: alias + "/sub/../", prefix: "no" }),
         { folder: target, partial: false, entries: [{ name: "note.txt", kind: "file" }] });
     });
-    await run("[#2347] making a folder through an existing file fails without mutating it", async () => {
+    await run("[case-2347] making a folder through an existing file fails without mutating it", async () => {
       const dir = fileFixture("b6-make-");
       const path = join(dir, "block");
       writeFileSync(path, "unchanged");
@@ -5505,7 +5505,7 @@ async function main() {
       eq(readFileSync(path, "utf8"), "unchanged");
       eq((await folderView(peer, 2, dir)).page.rows.map(row => row.name), ["block"]);
     });
-    await run("[#2349] nearest-folder refuses a file or dangling symlink on the path", async () => {
+    await run("[case-2349] nearest-folder refuses a file or dangling symlink on the path", async () => {
       const dir = fileFixture("b6-near-");
       const path = join(dir, "block");
       const dangling = join(dir, "dangling");
@@ -5516,7 +5516,7 @@ async function main() {
       await refusal(peer, 2, 7, { path: dangling + "/child" });
       eq(await callMethod(peer, 3, 7, { path: dir + "/future/child" }), { missing: ["future", "child"] });
     });
-    await run("[#2350] make and nearest-folder refuse a Windows drive spelling on Unix", async () => {
+    await run("[case-2350] make and nearest-folder refuse a Windows drive spelling on Unix", async () => {
       const peer = await filesPeer();
       for (const [id, method] of [[1, 6], [2, 7]]) {
         eq(await refusal(peer, id, method, { path: "Q:\\b6-example\\nested" }), "An absolute path is required");

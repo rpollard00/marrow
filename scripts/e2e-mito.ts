@@ -3575,100 +3575,100 @@ printf 'BASH_FINISHED\\n'
     };
 
     // prompt-templates.test.ts. Inspect the exact model-facing prompt.
-    await runScenario("[#20670] Both all-argument placeholders expand the same argument list", async (env) => {
+    await runScenario("[case-20670] Both all-argument placeholders expand the same argument list", async (env) => {
       deepStrictEqual(await expandTemplate(env, "Test: $@", "foo bar baz"), ["Test: foo bar baz"]);
       deepStrictEqual(await expandTemplate(env, "Test: $ARGUMENTS", "foo bar baz"), ["Test: foo bar baz"]);
       return "each placeholder produced the same exact prompt";
     });
 
-    await runScenario("[#20679] A template can mix both all-argument placeholders", async (env) => {
+    await runScenario("[case-20679] A template can mix both all-argument placeholders", async (env) => {
       deepStrictEqual(await expandTemplate(env, "$@ and $ARGUMENTS", "a b"), ["a b and a b"]);
       return "both placeholders expanded in one model request";
     });
 
-    await runScenario("[#20685] Expansion keeps spaces inside multiple quoted arguments", async (env) => {
+    await runScenario("[case-20685] Expansion keeps spaces inside multiple quoted arguments", async (env) => {
       deepStrictEqual(await expandTemplate(env, "$ARGUMENTS", '"first arg" "second arg"'), ["first arg second arg"]);
       return "the model received both arguments without their quote delimiters";
     });
 
-    await runScenario("[#20686] The long all-arguments form expands a single value", async (env) => {
+    await runScenario("[case-20686] The long all-arguments form expands a single value", async (env) => {
       deepStrictEqual(await expandTemplate(env, "Test: $ARGUMENTS", "only"), ["Test: only"]);
       return "one word replaced the long placeholder";
     });
 
-    await runScenario("[#20687] The short all-arguments form expands a single value", async (env) => {
+    await runScenario("[case-20687] The short all-arguments form expands a single value", async (env) => {
       deepStrictEqual(await expandTemplate(env, "Test: $@", "only"), ["Test: only"]);
       return "one word replaced the short placeholder";
     });
 
-    await runScenario("[#20699] Numbered placeholders use one-based positions", async (env) => {
+    await runScenario("[case-20699] Numbered placeholders use one-based positions", async (env) => {
       deepStrictEqual(await expandTemplate(env, "$1 $2 $3", "a b c"), ["a b c"]);
       return "three distinct positions reached the model in order";
     });
 
-    await runScenario("[#20702] Numbered and wildcard placeholders expand together", async (env) => {
+    await runScenario("[case-20702] Numbered and wildcard placeholders expand together", async (env) => {
       deepStrictEqual(await expandTemplate(env, "$1: $@ ($ARGUMENTS)", "first second third"), [
         "first: first second third (first second third)",
       ]);
       return "the positional value and both complete lists expanded";
     });
 
-    await runScenario("[#20703] Arguments do not change a template with no placeholders", async (env) => {
+    await runScenario("[case-20703] Arguments do not change a template with no placeholders", async (env) => {
       deepStrictEqual(await expandTemplate(env, "Just plain text", "a b"), ["Just plain text"]);
       return "the prompt consisted of the template body alone";
     });
 
-    await runScenario("[#20704] A template may consist entirely of placeholders", async (env) => {
+    await runScenario("[case-20704] A template may consist entirely of placeholders", async (env) => {
       deepStrictEqual(await expandTemplate(env, "$1 $2 $@", "a b c"), ["a b a b c"]);
       return "the substituted arguments formed the entire prompt";
     });
 
-    await runScenario("[#20715] Slices without a length consume every argument from the start index", async (env) => {
+    await runScenario("[case-20715] Slices without a length consume every argument from the start index", async (env) => {
       deepStrictEqual(await expandTemplate(env, "${@:2}", "a b c d"), ["b c d"]);
       deepStrictEqual(await expandTemplate(env, "${@:1}", "a b c"), ["a b c"]);
       deepStrictEqual(await expandTemplate(env, "${@:3}", "a b c d"), ["c d"]);
       return "starting at the first, second, or third argument retained the full suffix";
     });
 
-    await runScenario("[#20722] Array slices can follow numbered arguments", async (env) => {
+    await runScenario("[case-20722] Array slices can follow numbered arguments", async (env) => {
       deepStrictEqual(await expandTemplate(env, "$1: ${@:2}", "cmd arg1 arg2"), ["cmd: arg1 arg2"]);
       deepStrictEqual(await expandTemplate(env, "$1 $2 ${@:3}", "a b c d"), ["a b c d"]);
       return "explicit leading arguments combined with the remaining suffix";
     });
 
-    await runScenario("[#20724] A slice expands to empty when the command has no arguments", async (env) => {
+    await runScenario("[case-20724] A slice expands to empty when the command has no arguments", async (env) => {
       deepStrictEqual(await expandTemplate(env, "before[${@:1}][${@:2}]after"), ["before[][]after"]);
       return "both slice positions expanded to empty strings";
     });
 
-    await runScenario("[#20725] A one-argument list has an empty slice at position two", async (env) => {
+    await runScenario("[case-20725] A one-argument list has an empty slice at position two", async (env) => {
       deepStrictEqual(await expandTemplate(env, "[${@:1}][${@:2}]", "only"), ["[only][]"]);
       return "only the slice starting at position one contained the argument";
     });
 
-    await runScenario("[#20726] A slice expands inside surrounding template text", async (env) => {
+    await runScenario("[case-20726] A slice expands inside surrounding template text", async (env) => {
       deepStrictEqual(await expandTemplate(env, "Process ${@:2} with $1", "tool file1 file2"), [
         "Process file1 file2 with tool",
       ]);
       return "the argument suffix landed between the literal words";
     });
 
-    await runScenario("[#20733] An oversized slice length stops at the last argument", async (env) => {
+    await runScenario("[case-20733] An oversized slice length stops at the last argument", async (env) => {
       deepStrictEqual(await expandTemplate(env, "[${@:2:9999}]", "a b c"), ["[b c]"]);
       return "the large length produced the available suffix";
     });
 
-    await runScenario("[#20734] Ordinary spaces split positional template arguments", async (env) => {
+    await runScenario("[case-20734] Ordinary spaces split positional template arguments", async (env) => {
       deepStrictEqual(await expandTemplate(env, "[$1][$2][$3][$4]", "a b c"), ["[a][b][c][]"]);
       return "three separate fields were populated";
     });
 
-    await runScenario("[#20735] A double-quoted argument occupies one template slot", async (env) => {
+    await runScenario("[case-20735] A double-quoted argument occupies one template slot", async (env) => {
       deepStrictEqual(await expandTemplate(env, "[$1][$2][$3]", '"first arg" second'), ["[first arg][second][]"]);
       return "the embedded space stayed in the first argument";
     });
 
-    await runScenario("[#20736] A single-quoted argument occupies one template slot", async (env) => {
+    await runScenario("[case-20736] A single-quoted argument occupies one template slot", async (env) => {
       deepStrictEqual(await expandTemplate(env, "[$1][$2][$3]", "'first arg' second"), ["[first arg][second][]"]);
       return "the single-quoted text stayed in the first argument";
     });
@@ -3678,22 +3678,22 @@ printf 'BASH_FINISHED\\n'
       return "neither positional nor wildcard expansion found an argument";
     });
 
-    await runScenario("[#20739] Consecutive spaces do not create extra template slots", async (env) => {
+    await runScenario("[case-20739] Consecutive spaces do not create extra template slots", async (env) => {
       deepStrictEqual(await expandTemplate(env, "[$1][$2][$3][$4]", "a  b   c"), ["[a][b][c][]"]);
       return "repeated interior spaces acted as single separators";
     });
 
-    await runScenario("[#20740] Tabs split unquoted template arguments", async (env) => {
+    await runScenario("[case-20740] Tabs split unquoted template arguments", async (env) => {
       deepStrictEqual(await expandTemplate(env, "[$1][$2][$3]", "a\tb\tc"), ["[a][b][c]"]);
       return "each tab-delimited field landed in its own position";
     });
 
-    await runScenario("[#20743] Template arguments preserve CJK text, emoji, and accents", async (env) => {
+    await runScenario("[case-20743] Template arguments preserve CJK text, emoji, and accents", async (env) => {
       deepStrictEqual(await expandTemplate(env, "[$1][$2][$3]", "日本語 🎉 café"), ["[日本語][🎉][café]"]);
       return "all three Unicode arguments reached the provider intact";
     });
 
-    await runScenario("[#20745] Blank lines separate unquoted template arguments", async (env) => {
+    await runScenario("[case-20745] Blank lines separate unquoted template arguments", async (env) => {
       deepStrictEqual(await expandTemplate(env, "[$1][$2][$3][$4]", "label-2\n\nHere is some description"), [
         "[label-2][Here][is][some]",
       ]);
@@ -3710,7 +3710,7 @@ printf 'BASH_FINISHED\\n'
       return "the all-arguments value started at the first word";
     });
 
-    await runScenario("[#20755] Quoted arguments and positional substitution compose in a real print prompt", async (env) => {
+    await runScenario("[case-20755] Quoted arguments and positional substitution compose in a real print prompt", async (env) => {
       deepStrictEqual(await expandTemplate(env, "Create component $1 with features: $ARGUMENTS",
         'Button "onClick handler" "disabled support"'), [
         "Create component Button with features: Button onClick handler disabled support",
@@ -3798,7 +3798,7 @@ printf 'BASH_FINISHED\\n'
       return "the exact unfenced template reached the provider";
     });
 
-    await runScenario("[#20763] A malformed Unicode-named prompt leaves its valid sibling usable", async (env) => {
+    await runScenario("[case-20763] A malformed Unicode-named prompt leaves its valid sibling usable", async (env) => {
       const invalid = writeResource(env.agentDir, "prompts/壊れた.md", "---\ndescription: Broken: value\n---\nInvalid body.");
       const valid = writeResource(env.agentDir, "prompts/確認.md", "Valid Unicode prompt.");
       const { commands, stderr } = await batchCommands(env);
@@ -3819,7 +3819,7 @@ printf 'BASH_FINISHED\\n'
         `---\nname: ${name}\ndescription: ${description}\n${metadata}---\nInstructions for ${name}.\n`);
 
     // resource-loader.test.ts and skills.test.ts
-    await runScenario("[#20823] A standalone Markdown skill is discovered under the active agent directory", async (env) => {
+    await runScenario("[case-20823] A standalone Markdown skill is discovered under the active agent directory", async (env) => {
       const path = writeResource(env.agentDir, "skills/standalone.md",
         "---\nname: standalone\ndescription: Standalone instructions\n---\nA direct skill.");
       const system = await batchSystem(env);
@@ -3840,7 +3840,7 @@ printf 'BASH_FINISHED\\n'
       return "the live resource catalog listed each trusted project winner once";
     });
 
-    await runScenario("[#20834] Directory context candidates are ignored in favor of an ancestor file", async (env) => {
+    await runScenario("[case-20834] Directory context candidates are ignored in favor of an ancestor file", async (env) => {
       mkdirSync(join(env.cwd, "AGENTS.md"));
       mkdirSync(join(env.cwd, "AGENTS.override.md"));
       const path = writeResource(env.root, "AGENTS.md", "Ancestor instructions for directory candidates.");
@@ -3850,7 +3850,7 @@ printf 'BASH_FINISHED\\n'
       return "only the regular ancestor context file appeared in the prompt";
     });
 
-    await runScenario("[#20835] No-context mode omits both global and project context files", async (env) => {
+    await runScenario("[case-20835] No-context mode omits both global and project context files", async (env) => {
       writeResource(env.agentDir, "AGENTS.md", "Global context marker");
       writeResource(env.cwd, "AGENTS.override.md", "Project override marker");
       const normal = await batchSystem(env, ["--approve"]);
@@ -3861,7 +3861,7 @@ printf 'BASH_FINISHED\\n'
       return "context discovery was disabled in both scopes";
     });
 
-    await runScenario("[#20837] An untrusted workspace does not supply project prompts or skills", async (env) => {
+    await runScenario("[case-20837] An untrusted workspace does not supply project prompts or skills", async (env) => {
       skillFile(env.agentDir, "user-skill", "Global skill marker");
       skillFile(join(env.cwd, ".pi"), "project-skill", "Project skill marker");
       writeResource(join(env.cwd, ".pi"), "prompts/project-prompt.md", "Untrusted project prompt.");
@@ -3874,7 +3874,7 @@ printf 'BASH_FINISHED\\n'
       return "the resource catalog added the project entries only with approval";
     });
 
-    await runScenario("[#20839] Trusted project SYSTEM.md supplies the model's system instructions", async (env) => {
+    await runScenario("[case-20839] Trusted project SYSTEM.md supplies the model's system instructions", async (env) => {
       writeResource(env.agentDir, "SYSTEM.md", "Global system marker.");
       writeResource(join(env.cwd, ".pi"), "SYSTEM.md", "Project system marker.");
       const system = await batchSystem(env, ["--approve"]);
@@ -3882,14 +3882,14 @@ printf 'BASH_FINISHED\\n'
       return "the project source supplied the system prefix";
     });
 
-    await runScenario("[#20840] Global SYSTEM.md supplies the system instructions without a project override", async (env) => {
+    await runScenario("[case-20840] Global SYSTEM.md supplies the system instructions without a project override", async (env) => {
       writeResource(env.agentDir, "SYSTEM.md", "Global custom system marker.");
       const system = await batchSystem(env);
       assert(system.startsWith("Global custom system marker."), system);
       return "the provider received the configured global system prefix";
     });
 
-    await runScenario("[#20843] A discovered APPEND_SYSTEM.md adds instructions after the global system prompt", async (env) => {
+    await runScenario("[case-20843] A discovered APPEND_SYSTEM.md adds instructions after the global system prompt", async (env) => {
       writeResource(env.agentDir, "SYSTEM.md", "Primary system marker.");
       writeResource(join(env.cwd, ".pi"), "APPEND_SYSTEM.md", "Append system marker.");
       const system = await batchSystem(env, ["--approve"]);
@@ -3898,7 +3898,7 @@ printf 'BASH_FINISHED\\n'
       return "the addendum wrapped the discovered append instructions";
     });
 
-    await runScenario("[#20849] No-skills mode removes discovered skills and keeps explicit paths", async (env) => {
+    await runScenario("[case-20849] No-skills mode removes discovered skills and keeps explicit paths", async (env) => {
       skillFile(env.agentDir, "automatic", "Automatic skill marker");
       const explicit = skillFile(env.root, "manual", "Explicit skill marker");
       const normal = await batchSystem(env);
@@ -3920,7 +3920,7 @@ printf 'BASH_FINISHED\\n'
       return "the shared instructions appeared once at the global source path";
     });
 
-    await runScenario("[#21246] A valid directory skill is cataloged and can be invoked", async (env) => {
+    await runScenario("[case-21246] A valid directory skill is cataloged and can be invoked", async (env) => {
       const path = skillFile(env.agentDir, "valid-skill", "A valid skill description");
       const { commands, stderr } = await batchCommands(env);
       assert(stderr === "", stderr);
@@ -3947,7 +3947,7 @@ printf 'BASH_FINISHED\\n'
       return "all six valid skills appeared and the two missing descriptions were diagnosed";
     });
 
-    await runScenario("[#21261] Model-hidden skills can still be invoked explicitly", async (env) => {
+    await runScenario("[case-21261] Model-hidden skills can still be invoked explicitly", async (env) => {
       const path = skillFile(env.agentDir, "private-skill", "A model-hidden skill", "disable-model-invocation: true\n");
       const request = await printTurn(env, [...ephemeralArgs, "/skill:private-skill"]);
       const system = messageText(request, "system").join("\n");
@@ -3957,7 +3957,7 @@ printf 'BASH_FINISHED\\n'
       return "the hidden skill was absent from discovery instructions and available by command";
     });
 
-    await runScenario("[#21262] Skills are model-visible by default", async (env) => {
+    await runScenario("[case-21262] Skills are model-visible by default", async (env) => {
       skillFile(env.agentDir, "visible-by-default", "Default invocation policy");
       const system = await batchSystem(env);
       assert(system.includes("<name>visible-by-default</name>") && system.includes("Default invocation policy"), system);
@@ -3980,7 +3980,7 @@ printf 'BASH_FINISHED\\n'
       return "skill metadata used XML elements and escaped ordinary punctuation";
     });
 
-    await runScenario("[#21270] An explicit skill file outside the discovery roots reaches the provider", async (env) => {
+    await runScenario("[case-21270] An explicit skill file outside the discovery roots reaches the provider", async (env) => {
       const path = skillFile(env.root, "external", "External skill marker");
       const normal = await batchSystem(env);
       const explicit = await batchSystem(env, ["--skill", path]);
@@ -3996,7 +3996,7 @@ printf 'BASH_FINISHED\\n'
       return "the RPC catalog stayed available and identified the missing path";
     });
 
-    await runScenario("[#21272] Explicit skill paths can start with a home shortcut", async (env) => {
+    await runScenario("[case-21272] Explicit skill paths can start with a home shortcut", async (env) => {
       const path = skillFile(env.home, "home-only", "Home skill marker");
       const system = await batchSystem(env, ["--skill", "~/skills/home-only/SKILL.md"]);
       assert(system.includes("<name>home-only</name>") && system.includes(`<location>${path}</location>`), system);
@@ -4021,7 +4021,7 @@ printf 'BASH_FINISHED\\n'
     });
 
     // default-tools-setting.test.ts
-    await runScenario("[#19475] defaultTools narrows the initial model-facing built-in selection", async (env) => {
+    await runScenario("[case-19475] defaultTools narrows the initial model-facing built-in selection", async (env) => {
       batchSettings(env, { defaultTools: ["grep", "find"] });
       const request = await printTurn(env, [...ephemeralArgs, "Check the available tools."]);
       deepStrictEqual(toolNames(request), ["grep", "find"]);
@@ -4060,7 +4060,7 @@ printf 'BASH_FINISHED\\n'
     });
 
     // system-prompt.test.ts
-    await runScenario("[#21858] Nonblank tool snippets appear in the prompt and blank snippets are omitted", async (env) => {
+    await runScenario("[case-21858] Nonblank tool snippets appear in the prompt and blank snippets are omitted", async (env) => {
       const request = await runToolExtension(env, [
         { name: "dynamic_tool", promptSnippet: "Run dynamic test behavior" },
         { name: "blank_snippet", promptSnippet: " \t　" },
@@ -4099,7 +4099,7 @@ printf 'BASH_FINISHED\\n'
       return "the same process expanded the old and new settings-backed prompts on either side of reload";
     });
 
-    await runScenario("[#21178] Untrusted project settings cannot override global startup settings", async (env) => {
+    await runScenario("[case-21178] Untrusted project settings cannot override global startup settings", async (env) => {
       batchSettings(env, { defaultThinkingLevel: "low" });
       batchSettings(env, { defaultThinkingLevel: "high" }, join(env.cwd, ".pi"));
       const restricted = await rpcState(env, ephemeralArgs);
@@ -4115,7 +4115,7 @@ printf 'BASH_FINISHED\\n'
       return "RPC exposed the enabled default";
     });
 
-    await runScenario("[#21158] A saved compaction toggle preserves the per-model override", async (env) => {
+    await runScenario("[case-21158] A saved compaction toggle preserves the per-model override", async (env) => {
       const settings = batchSettings(env, {
         compaction: { modelOverrides: { "local/mock-model": { enabled: false, reserveTokens: 9000 } } },
       });
@@ -4283,7 +4283,7 @@ printf 'BASH_FINISHED\\n'
       return "offline mode bypassed the update endpoint and still contacted the local provider";
     });
 
-    await runScenario("[#19480] CLI tool modifiers operate on the configured default selection", async (env) => {
+    await runScenario("[case-19480] CLI tool modifiers operate on the configured default selection", async (env) => {
       batchSettings(env, { defaultTools: ["read", "bash"] });
       const request = await printTurn(env, [...ephemeralArgs, "--tools", "+grep,-bash", "Inspect."]);
       const tools = request.body.tools as Array<{ function: { name: string } }>;
@@ -4309,7 +4309,7 @@ printf 'BASH_FINISHED\\n'
     });
 
     // Prompt templates and project context.
-    await runScenario("[#20697] The short and long template placeholders both expand quoted input", async (env) => {
+    await runScenario("[case-20697] The short and long template placeholders both expand quoted input", async (env) => {
       const args = '"one two" three';
       const shortFirst = await expandTemplate(env, "$@ and $ARGUMENTS", args);
       const longFirst = await expandTemplate(env, "$ARGUMENTS and $@", args);
@@ -4318,14 +4318,14 @@ printf 'BASH_FINISHED\\n'
       return "both spellings expanded the same quoted argument list";
     });
 
-    await runScenario("[#20757] Both template spellings expand the same ten arguments", async (env) => {
+    await runScenario("[case-20757] Both template spellings expand the same ten arguments", async (env) => {
       const args = "one two three four five six seven eight nine ten";
       deepStrictEqual(await expandTemplate(env, "Test: $@", args), [`Test: ${args}`]);
       deepStrictEqual(await expandTemplate(env, "Test: $ARGUMENTS", args), [`Test: ${args}`]);
       return "each spelling retained all ten arguments";
     });
 
-    await runScenario("[#20388] User prompt discovery applies an exclusion from settings", async (env) => {
+    await runScenario("[case-20388] User prompt discovery applies an exclusion from settings", async (env) => {
       const visible = writeResource(env.agentDir, "prompts/visible.md", "Visible template.");
       writeResource(env.agentDir, "prompts/hidden.md", "Hidden template.");
       batchSettings(env, { prompts: ["!prompts/hidden.md"] });
@@ -4360,7 +4360,7 @@ printf 'BASH_FINISHED\\n'
       [...system.matchAll(/<project_instructions path="([^"]+)">/g)].map(match => match[1]);
     const writeContext = (root: string, marker: string) => writeResource(root, "AGENTS.md", marker);
 
-    await runScenario("[#20864] A nested worktree's context takes precedence over the main checkout", async (env) => {
+    await runScenario("[case-20864] A nested worktree's context takes precedence over the main checkout", async (env) => {
       const { main, worktree } = linkedContext(env);
       writeContext(main, "Main checkout instructions.");
       const chosen = writeContext(worktree, "Nested worktree instructions.");
@@ -4370,7 +4370,7 @@ printf 'BASH_FINISHED\\n'
       return "only the worktree instructions reached the provider";
     });
 
-    await runScenario("[#20865] A worktree context symlink uses the worktree source path once", async (env) => {
+    await runScenario("[case-20865] A worktree context symlink uses the worktree source path once", async (env) => {
       const { main, worktree } = linkedContext(env);
       const source = writeContext(main, "Shared worktree instructions.");
       const linked = join(worktree, "AGENTS.md");
@@ -4381,7 +4381,7 @@ printf 'BASH_FINISHED\\n'
       return "the shared file was labeled with the worktree path";
     });
 
-    await runScenario("[#20866] Two context symlinks to a shared file use the worktree path", async (env) => {
+    await runScenario("[case-20866] Two context symlinks to a shared file use the worktree path", async (env) => {
       const { main, worktree } = linkedContext(env);
       const source = writeResource(env.cwd, "shared.md", "Shared context through two links.");
       const linked = join(worktree, "AGENTS.md");
@@ -4393,7 +4393,7 @@ printf 'BASH_FINISHED\\n'
       return "only the worktree link contributed context";
     });
 
-    await runScenario("[#20867] A nested worktree without context inherits the main checkout file", async (env) => {
+    await runScenario("[case-20867] A nested worktree without context inherits the main checkout file", async (env) => {
       const { main, worktree } = linkedContext(env);
       const inherited = writeContext(main, "Inherited main checkout instructions.");
       const system = await contextAt(env, worktree);
@@ -4411,7 +4411,7 @@ printf 'BASH_FINISHED\\n'
       return "the ancestor and worktree supplied distinct context files";
     });
 
-    await runScenario("[#20871] A sibling worktree still loads the common ancestor context", async (env) => {
+    await runScenario("[case-20871] A sibling worktree still loads the common ancestor context", async (env) => {
       const { main, worktree } = linkedContext(env, true);
       const outer = writeContext(dirname(main), "Shared ancestor instructions.");
       writeContext(main, "Unrelated main checkout instructions.");
@@ -4422,7 +4422,7 @@ printf 'BASH_FINISHED\\n'
       return "the ancestor and sibling context paths were present in order";
     });
 
-    await runScenario("[#20872] A submodule keeps the superproject's context", async (env) => {
+    await runScenario("[case-20872] A submodule keeps the superproject's context", async (env) => {
       const superproject = join(env.cwd, "superproject");
       const module = join(superproject, "vendor", "module");
       const gitDir = join(superproject, ".git", "modules", "module");
@@ -4434,7 +4434,7 @@ printf 'BASH_FINISHED\\n'
       return "the submodule and superproject both contributed context";
     });
 
-    await runScenario("[#20873] Context loading continues through an ordinary Git root", async (env) => {
+    await runScenario("[case-20873] Context loading continues through an ordinary Git root", async (env) => {
       const repo = join(env.cwd, "repo");
       const leaf = join(repo, "src");
       writeResource(repo, ".git/HEAD", "ref: refs/heads/main\n");
@@ -4445,7 +4445,7 @@ printf 'BASH_FINISHED\\n'
       return "all three ancestors contributed context in order";
     });
 
-    await runScenario("[#20874] A missing gitdir target does not interrupt context loading", async (env) => {
+    await runScenario("[case-20874] A missing gitdir target does not interrupt context loading", async (env) => {
       const repo = join(env.cwd, "repo");
       const leaf = join(repo, "src");
       writeResource(repo, ".git", `gitdir: ${join(env.root, "missing")}\n`);
@@ -4456,7 +4456,7 @@ printf 'BASH_FINISHED\\n'
     });
 
     // Skill discovery and package resource filters.
-    await runScenario("[#21259] A missing configured skill directory contributes no commands", async (env) => {
+    await runScenario("[case-21259] A missing configured skill directory contributes no commands", async (env) => {
       batchSettings(env, { skills: ["extra/skills"] });
       const missing = await batchCommands(env);
       deepStrictEqual(missing.commands.filter(command => command.source === "skill"), []);
@@ -4466,7 +4466,7 @@ printf 'BASH_FINISHED\\n'
       return "the configured directory contributed commands after it existed";
     });
 
-    await runScenario("[#20385] Configured skill directories contribute model-visible skills", async (env) => {
+    await runScenario("[case-20385] Configured skill directories contribute model-visible skills", async (env) => {
       const path = skillFile(join(env.agentDir, "extra"), "configured", "Configured skill description");
       batchSettings(env, { skills: ["extra/skills"] });
       const system = await batchSystem(env);
@@ -4504,13 +4504,13 @@ printf 'BASH_FINISHED\\n'
       return { paths, found: commands.filter(command => command.source === "skill").map(command => command.path) };
     };
 
-    await runScenario("[#20467] A package skill manifest can exclude a skill with a glob", async (env) => {
+    await runScenario("[case-20467] A package skill manifest can exclude a skill with a glob", async (env) => {
       const { paths, found } = await packageSkills(env, ["kept", "excluded"], [], ["skills", "!**/excluded"]);
       deepStrictEqual(found, [paths.kept]);
       return "only the manifest-enabled skill became a command";
     });
 
-    await runScenario("[#20468] Positive manifest globs expand before skill discovery", async (env) => {
+    await runScenario("[case-20468] Positive manifest globs expand before skill discovery", async (env) => {
       const source = join(env.cwd, "glob-package");
       const first = skillFile(join(source, "plugins", "first"), "first-skill", "First plugin skill");
       const second = skillFile(join(source, "plugins", "second"), "second-skill", "Second plugin skill");
@@ -4522,7 +4522,7 @@ printf 'BASH_FINISHED\\n'
       return "both matched plugin directories supplied skills";
     });
 
-    await runScenario("[#20479] One package filter can force-include two skills", async (env) => {
+    await runScenario("[case-20479] One package filter can force-include two skills", async (env) => {
       const { paths, found } = await packageSkills(env, ["alpha", "beta", "gamma"],
         ["!**/*", "+skills/alpha", "+skills/gamma"]);
       deepStrictEqual(found.sort(), [paths.alpha, paths.gamma]);
@@ -4553,14 +4553,14 @@ printf 'BASH_FINISHED\\n'
     const packageManifest = (source: string, pi: Record<string, unknown>) =>
       writeResource(source, "package.json", JSON.stringify({ name: "batch-package", pi }));
 
-    await runScenario("[#20383] Explicit local extension files in settings are loaded", async (env) => {
+    await runScenario("[case-20383] Explicit local extension files in settings are loaded", async (env) => {
       extensionMarker(env.agentDir, "extra/configured.ts", "configured");
       batchSettings(env, { extensions: ["extra/configured.ts"] });
       deepStrictEqual(await loadedExtensions(env), ["configured"]);
       return "the configured extension received session_start";
     });
 
-    await runScenario("[#20387] Project resource paths resolve from the project settings directory", async (env) => {
+    await runScenario("[case-20387] Project resource paths resolve from the project settings directory", async (env) => {
       const project = join(env.cwd, ".pi");
       extensionMarker(project, "extra/project.ts", "project");
       extensionMarker(env.cwd, "extra/project.ts", "wrong-base");
@@ -4569,7 +4569,7 @@ printf 'BASH_FINISHED\\n'
       return "only the extension relative to the project settings file ran";
     });
 
-    await runScenario("[#20409] A manifest with only changelog metadata keeps convention discovery", async (env) => {
+    await runScenario("[case-20409] A manifest with only changelog metadata keeps convention discovery", async (env) => {
       const source = join(env.cwd, "convention-package");
       extensionMarker(source, "extensions/index.ts", "convention");
       writeResource(source, "CHANGELOG.md", "## 1.0.0\n\nInitial release.");
@@ -4589,7 +4589,7 @@ printf 'BASH_FINISHED\\n'
       return "the command persisted the source and printed only the installation result";
     });
 
-    await runScenario("[#20465] A literal extension path needs no filter syntax", async (env) => {
+    await runScenario("[case-20465] A literal extension path needs no filter syntax", async (env) => {
       extensionMarker(env.agentDir, "manual/chosen.ts", "chosen");
       extensionMarker(env.agentDir, "manual/other.ts", "other");
       batchSettings(env, { extensions: ["manual/chosen.ts"] });
@@ -4622,7 +4622,7 @@ printf 'BASH_FINISHED\\n'
       return "the exact extension order and both skill sources reached startup";
     });
 
-    await runScenario("[#20470] Settings filters add exclusions on top of package manifest exclusions", async (env) => {
+    await runScenario("[case-20470] Settings filters add exclusions on top of package manifest exclusions", async (env) => {
       const source = join(env.cwd, "filtered-package");
       for (const name of ["kept", "user-excluded", "manifest-excluded"]) extensionMarker(source, `extensions/${name}.ts`, name);
       packageManifest(source, { extensions: ["extensions", "!**/manifest-excluded.ts"] });
@@ -4656,7 +4656,7 @@ printf 'BASH_FINISHED\\n'
       return "only the explicitly enabled extension loaded";
     });
 
-    await runScenario("[#20478] Package settings can restore one extension after a blanket exclusion", async (env) => {
+    await runScenario("[case-20478] Package settings can restore one extension after a blanket exclusion", async (env) => {
       const source = join(env.cwd, "filtered-package");
       for (const name of ["alpha", "beta", "gamma"]) extensionMarker(source, `extensions/${name}.ts`, name);
       batchSettings(env, { packages: [{ source, extensions: ["!**/*.ts", "+extensions/beta.ts"] }] });
@@ -4664,7 +4664,7 @@ printf 'BASH_FINISHED\\n'
       return "the force-include restored exactly one extension";
     });
 
-    await runScenario("[#20480] A top-level force-include overrides a specific extension exclusion", async (env) => {
+    await runScenario("[case-20480] A top-level force-include overrides a specific extension exclusion", async (env) => {
       extensionMarker(env.agentDir, "extra/first.ts", "first");
       extensionMarker(env.agentDir, "extra/second.ts", "second");
       batchSettings(env, { extensions: ["extra", "!extra/second.ts", "+extra/second.ts"] });
@@ -4672,7 +4672,7 @@ printf 'BASH_FINISHED\\n'
       return "the restored file and its ordinary sibling both loaded";
     });
 
-    await runScenario("[#20481] Package manifests can force-include an excluded extension", async (env) => {
+    await runScenario("[case-20481] Package manifests can force-include an excluded extension", async (env) => {
       const source = join(env.cwd, "filtered-package");
       for (const name of ["alpha", "beta", "gamma"]) extensionMarker(source, `extensions/${name}.ts`, name);
       packageManifest(source, { extensions: ["extensions", "!**/beta.ts", "+extensions/beta.ts"] });
@@ -4691,7 +4691,7 @@ printf 'BASH_FINISHED\\n'
       return "the project filter won and the shared hook fired once";
     });
 
-    await runScenario("[#20493] Package extension subdirectories load index modules but skip their helpers", async (env) => {
+    await runScenario("[case-20493] Package extension subdirectories load index modules but skip their helpers", async (env) => {
       const source = join(env.cwd, "module-package");
       const helper = extensionMarker(source, "extensions/nested/helper.ts", "standalone-helper");
       appendFileSync(helper, "\nexport const helper = 'imported';\n");
@@ -4706,7 +4706,7 @@ printf 'BASH_FINISHED\\n'
       return "the helper was imported by the entry point without being loaded as an extension";
     });
 
-    await runScenario("[#20494] An extension subdirectory can declare a non-index entry point", async (env) => {
+    await runScenario("[case-20494] An extension subdirectory can declare a non-index entry point", async (env) => {
       const source = join(env.cwd, "module-package");
       const folder = join(source, "extensions", "nested");
       extensionMarker(folder, "main.ts", "main");
@@ -4717,7 +4717,7 @@ printf 'BASH_FINISHED\\n'
       return "the inner manifest selected the main module only";
     });
 
-    await runScenario("[#20495] Package discovery loads both loose modules and directory entry points", async (env) => {
+    await runScenario("[case-20495] Package discovery loads both loose modules and directory entry points", async (env) => {
       const source = join(env.cwd, "module-package");
       extensionMarker(source, "extensions/simple.ts", "simple");
       extensionMarker(source, "extensions/complex/index.ts", "complex");
@@ -4728,7 +4728,7 @@ printf 'BASH_FINISHED\\n'
       return "the package loaded precisely the two entry points";
     });
 
-    await runScenario("[#20496] Package extension folders with no declared entry point are ignored", async (env) => {
+    await runScenario("[case-20496] Package extension folders with no declared entry point are ignored", async (env) => {
       const source = join(env.cwd, "module-package");
       extensionMarker(source, "extensions/no-entry/helper.ts", "helper");
       extensionMarker(source, "extensions/no-entry/other.ts", "other");
@@ -4738,7 +4738,7 @@ printf 'BASH_FINISHED\\n'
       return "the loose extension loaded and the entryless folder supplied nothing";
     });
 
-    await runScenario("[#20513] Offline startup does not install a missing package source", async (env) => {
+    await runScenario("[case-20513] Offline startup does not install a missing package source", async (env) => {
       batchSettings(env, { packages: ["npm:batch7-offline-fixture", "git:example.invalid/team/batch7-offline"] });
       env.env.PI_OFFLINE = "1";
       const result = await runLiveCommand(bin, ["--no-mcp", "--print", ...ephemeralArgs, "Work offline."], env);
@@ -4769,7 +4769,7 @@ printf 'BASH_FINISHED\\n'
       return "the package filter left the intended theme selectable";
     });
 
-    await runScenario("[#20411] A directory package discovers extensions and themes without a manifest", async (env) => {
+    await runScenario("[case-20411] A directory package discovers extensions and themes without a manifest", async (env) => {
       const source = join(env.cwd, "convention-package");
       extensionMarker(source, "extensions/main.ts", "auto-extension");
       themeFile(source, "auto-theme");
@@ -4795,14 +4795,14 @@ printf 'BASH_FINISHED\\n'
       return "the project directory and local package entry were created";
     });
 
-    await runScenario("[#20511] Package update suggests the npm prefix for a configured source", async (env) => {
+    await runScenario("[case-20511] Package update suggests the npm prefix for a configured source", async (env) => {
       batchSettings(env, { packages: ["npm:batch-update-example"] });
       const result = await runLiveCommand(bin, ["update", "batch-update-example"], env);
       assert(result.code !== 0 && /did you mean.*npm:batch-update-example/i.test(result.stderr), JSON.stringify(result));
       return "the update diagnostic spelled out the configured npm source";
     });
 
-    await runScenario("[#20512] Package update suggests the git prefix for a configured source", async (env) => {
+    await runScenario("[case-20512] Package update suggests the git prefix for a configured source", async (env) => {
       batchSettings(env, { packages: ["git:example.invalid/team/batch-update"] });
       const result = await runLiveCommand(bin, ["update", "example.invalid/team/batch-update"], env);
       assert(result.code !== 0 && /did you mean.*git:example\.invalid\/team\/batch-update/i.test(result.stderr), JSON.stringify(result));
@@ -4835,7 +4835,7 @@ printf 'BASH_FINISHED\\n'
       return JSON.parse(readFileSync(join(env.agentDir, "settings.json"), "utf8")).packages;
     };
 
-    await runScenario("[#20445] Reinstalling the same Git source and ref keeps one settings entry", async (env) => {
+    await runScenario("[case-20445] Reinstalling the same Git source and ref keeps one settings entry", async (env) => {
       const source = (await gitFixture(env)) + "@v1";
       deepStrictEqual(await installBatchPackage(env, source), [source]);
       const path = join(env.agentDir, "settings.json");
@@ -4845,14 +4845,14 @@ printf 'BASH_FINISHED\\n'
       return "the second successful install left the registration unchanged";
     });
 
-    await runScenario("[#20446] Installing a different Git ref replaces the prior package source", async (env) => {
+    await runScenario("[case-20446] Installing a different Git ref replaces the prior package source", async (env) => {
       const source = await gitFixture(env);
       deepStrictEqual(await installBatchPackage(env, source + "@v1"), [source + "@v1"]);
       deepStrictEqual(await installBatchPackage(env, source + "@v2"), [source + "@v2"]);
       return "the new ref replaced the old registration";
     });
 
-    await runScenario("[#20447] Replacing a Git ref preserves the package's resource filters", async (env) => {
+    await runScenario("[case-20447] Replacing a Git ref preserves the package's resource filters", async (env) => {
       const source = await gitFixture(env);
       const filters = { extensions: ["extensions/main.ts"], skills: [], prompts: ["prompts/review.md"], themes: ["themes/dark.json"] };
       batchSettings(env, { packages: [{ source: source + "@v1", ...filters }] });
@@ -4860,7 +4860,7 @@ printf 'BASH_FINISHED\\n'
       return "all four filter arrays survived the ref change";
     });
 
-    await runScenario("[#20422] Installing a pinned Git ref switches an already installed checkout", async (env) => {
+    await runScenario("[case-20422] Installing a pinned Git ref switches an already installed checkout", async (env) => {
       const source = await gitFixture(env);
       await installBatchPackage(env, source);
       deepStrictEqual(await loadedExtensions(env), ["version-two"]);
@@ -4870,7 +4870,7 @@ printf 'BASH_FINISHED\\n'
       return "normal startup loaded the extension from the newly pinned revision";
     });
 
-    await runScenario("[#20420] A failed local Git clone leaves no package registration or checkout", async (env) => {
+    await runScenario("[case-20420] A failed local Git clone leaves no package registration or checkout", async (env) => {
       const source = `git:file://${join(env.root, "missing-repo")}`;
       const result = await runLiveCommand(bin, ["install", source], env);
       assert(result.code !== 0 && /clone/i.test(result.stderr), JSON.stringify(result));
@@ -4881,7 +4881,7 @@ printf 'BASH_FINISHED\\n'
       return "the real Git error left no installed package state";
     });
 
-    await runScenario("[#20522] An offline package update avoids contacting configured remote sources", async (env) => {
+    await runScenario("[case-20522] An offline package update avoids contacting configured remote sources", async (env) => {
       const source = "npm:batch7-offline-update";
       const path = batchSettings(env, { packages: [source] });
       const before = readFileSync(path, "utf8");
@@ -4913,14 +4913,14 @@ printf 'BASH_FINISHED\\n'
       return "the real shell inherited the prefix's exported variable";
     });
 
-    await runScenario("[#21216] An absolute shellPath selects that shell executable", async (env) => {
+    await runScenario("[case-21216] An absolute shellPath selects that shell executable", async (env) => {
       const shell = shellFixture(env.cwd, "custom-shell");
       batchSettings(env, { shellPath: shell });
       deepStrictEqual(await bashSettingOutput(env), "custom-shell");
       return "the absolute executable ran the requested bash tool command";
     });
 
-    await runScenario("[#21217] A home-relative shellPath selects the shell under HOME", async (env) => {
+    await runScenario("[case-21217] A home-relative shellPath selects the shell under HOME", async (env) => {
       shellFixture(env.home, "bin/custom-shell");
       batchSettings(env, { shellPath: "~/bin/custom-shell" });
       deepStrictEqual(await bashSettingOutput(env), "custom-shell");
