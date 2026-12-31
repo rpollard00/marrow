@@ -1,0 +1,290 @@
+namespace marrow.mito_tools
+
+test "parity(coding-agent): [file-mutation-queue.test.ts] #19688 reserves every overlapping path through failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.sys.PiSysFfi } {
+        let td = std.r#test.TempDir.with_prefix("mtqueue")?
+        defer { let _ = (try std.r#test.TempDir.close(move td)).ok() }
+        let cwd = td.path()
+        let locks = new_shared_path_lock_table()
+        defer release_path_lock_table(move locks)
+        let a = "${cwd}/a"
+        let b = "${cwd}/b"
+        let c = "${cwd}/c"
+        let d = "${cwd}/d"
+        let first = reserve_path_mutation(locks, [a.clone(), b.clone(), a.clone()])
+        let first_unblocked = first.predecessors.is_empty()
+        let recorded = std.sync.Shared.new_mutex<Vec<u64>>([1u64])
+        defer std.sync.Shared.release_mutex(move recorded)
+        let second_queued = std.sync.Latch.new(1u64)
+        let third_queued = std.sync.Latch.new(1u64)
+        let third_inspected = std.sync.Latch.new(1u64)
+        let disjoint_done = std.sync.Latch.new(1u64)
+        let second_started = std.sync.Latch.new(1u64)
+        let release_second = std.sync.Latch.new(1u64)
+        scope {
+            let two = fork {
+                let mutation = reserve_path_mutation(locks, [c.clone(), b.clone()])
+                defer finish_path_mutation(move mutation)
+                second_queued.count_down()
+                wait_path_mutation(mutation)
+                recorded.with_mutex { mut xs => xs.push(2u64) }
+                second_started.count_down()
+                release_second.wait()
+                (try std.sys.write_text(b, "2")).is_ok()
+            }
+            let queued_two = second_queued.wait_timeout(std.time.seconds(2))
+            let three = fork {
+                let mutation = reserve_path_mutation(locks, [a.clone(), c.clone()])
+                defer finish_path_mutation(move mutation)
+                third_queued.count_down()
+                let waits_for_both = if mutation.predecessors.len() == 2u64 {
+                    mutation.predecessors[0u64].with { latch => latch.wait() }
+                    !mutation.predecessors[1u64].with { latch => latch.try_wait() }
+                } else {
+                    false
+                }
+                third_inspected.count_down()
+                wait_path_mutation(mutation)
+                let ok = (try std.sys.write_text(c, "3")).is_ok()
+                recorded.with_mutex { mut xs => xs.push(3u64) }
+                ok && waits_for_both
+            }
+            let queued_three = third_queued.wait_timeout(std.time.seconds(2))
+            let four = fork {
+                let mutation = reserve_path_mutation(locks, [d.clone()])
+                defer finish_path_mutation(move mutation)
+                wait_path_mutation(mutation)
+                let ok = (try std.sys.write_text(d, "4")).is_ok()
+                recorded.with_mutex { mut xs => xs.push(4u64) }
+                disjoint_done.count_down()
+                ok
+            }
+            let disjoint_ran = disjoint_done.wait_timeout(std.time.seconds(2))
+            let before_release = recorded.with_mutex { xs => xs.clone() }
+            // A filesystem failure settles the first operation and frees its whole reservation.
+            let failed = (try std.sys.write_text(cwd, "cannot replace a directory")).is_err()
+            finish_path_mutation(move first)
+            let started_two = second_started.wait_timeout(std.time.seconds(2))
+            let inspected_three = third_inspected.wait_timeout(std.time.seconds(2))
+            release_second.count_down()
+            let two_ok = std.tasks.Task.join_ok(move two)
+            let three_ok = std.tasks.Task.join_ok(move three)
+            let four_ok = std.tasks.Task.join_ok(move four)
+            assert first_unblocked && queued_two && queued_three && disjoint_ran && started_two && inspected_three
+            assert failed && two_ok && three_ok && four_ok
+            assert before_release == [1u64, 4u64]
+            assert recorded.with_mutex { xs => xs.clone() } == [1u64, 4u64, 2u64, 3u64]
+        }
+    }
+}
+
+priv fn observe_blocked_mutation(locks: std.sync.Shared<std.sync.Mutex<PathLockTable>>)
+    -> std.sync.Shared<std.sync.Latch>
+{
+    let queued = std.sync.Shared.new(std.sync.Latch.new(1u64))
+    locks.with_mutex { mut table =>
+        let prior = std.mem.replace(mut table.mutation_wait_observer, .Some(queued.share()))
+        match move prior {
+            .Some(observer) => std.sync.Shared.release(move observer)
+            .None => ()
+        }
+    }
+    move queued
+}
+
+// Pause inside the reservation, after the first lookup probe when there are alternate spellings.
+priv layer PausedEditLookup(
+    checks: std.sync.Shared<std.sync.Atomic<u64>>,
+    started: std.sync.Shared<std.sync.Latch>,
+    resume: std.sync.Shared<std.sync.Latch>,
+): marrow.mito_ai.AbortSignal {
+    fn is_aborted() -> bool {
+        let check = checks.with { a => a.fetch_add(1u64, .Relaxed) }
+        if check == 2u64 {
+            started.with { latch => latch.count_down() }
+            resume.with { latch => latch.wait() }
+        }
+        false
+    }
+}
+
+priv fn check_edit_lookup_contention(edit_path: str, next_tool: str, next_path: str, expected: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, marrow.sys.PiSysFfi }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let td = std.r#test.TempDir.with_prefix("mthold")?
+    defer { let _ = (try std.r#test.TempDir.close(move td)).ok() }
+    let cwd = td.path()
+    let target = "${cwd}/meeting notes.md"
+    std.sys.write_text(target, "before\nbeta\n")?
+    std.sys.Fs.symlink("meeting notes.md", "${cwd}/alias")?
+
+    let locks = new_shared_path_lock_table()
+    defer release_path_lock_table(move locks)
+    let checks = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move checks)
+    let started = std.sync.Shared.new(std.sync.Latch.new(1u64))
+    defer std.sync.Shared.release(move started)
+    let resume = std.sync.Shared.new(std.sync.Latch.new(1u64))
+    defer std.sync.Shared.release(move resume)
+    let next_queued = observe_blocked_mutation(locks)
+    defer std.sync.Shared.release(move next_queued)
+    let next_done = std.sync.Latch.new(1u64)
+    let edit_args = "{\"path\":\"${edit_path}\",\"oldText\":\"before\",\"newText\":\"after\"}"
+    let next_args = if next_tool == "edit" {
+        "{\"path\":\"${next_path}\",\"oldText\":\"after\\nbeta\",\"newText\":\"after\\nBETA\"}"
+    } else {
+        "{\"path\":\"${next_path}\",\"content\":\"replacement\\n\"}"
+    }
+    scope {
+        let edit = fork {
+            provide { PausedEditLookup(checks, started, resume) } {
+                exec_edit(edit_args, cwd, locks)
+            }
+        }
+        let entered = started.with { latch => latch.wait_timeout(std.time.seconds(2)) }
+        let next = fork {
+            let out = dispatch_local_tool(next_tool, next_args, cwd, 0u64, locks)
+            next_done.count_down()
+            out
+        }
+        let progressed_as_expected = if next_path == "other.md" {
+            next_done.wait_timeout(std.time.seconds(2))
+        } else {
+            next_queued.with { latch => latch.wait_timeout(std.time.seconds(2)) } && !next_done.try_wait()
+        }
+        resume.with { latch => latch.count_down() }
+        let edit_out = std.tasks.Task.join_ok(move edit)
+        let next_out = std.tasks.Task.join_ok(move next)
+        assert entered && progressed_as_expected
+        assert !edit_out.is_error && !next_out.is_error
+    }
+    assert std.sys.Fs.read_text(target)? == expected
+    if next_path == "alias" {
+        assert (std.sys.Fs.stat("${cwd}/alias")?).kind == std.sys.FileKind.Symlink
+    }
+    if next_path == "other.md" {
+        assert std.sys.Fs.read_text("${cwd}/other.md")? == "replacement\n"
+    }
+}
+
+test "parity(coding-agent): [file-mutation-queue.test.ts] #19677 serializes edits on the same file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.sys.PiSysFfi } {
+        check_edit_lookup_contention("meeting notes.md", "edit", "meeting notes.md", "after\nBETA\n")?
+    }
+}
+
+test "parity(coding-agent): [file-mutation-queue.test.ts] #19678 permits concurrent mutations on different files" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.sys.PiSysFfi } {
+        check_edit_lookup_contention("meeting notes.md", "write", "other.md", "after\nbeta\n")?
+    }
+}
+
+test "parity(coding-agent): [file-mutation-queue.test.ts] #19679 serializes edits through a symlink alias" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.sys.PiSysFfi } {
+        check_edit_lookup_contention("meeting notes.md", "edit", "alias", "after\nBETA\n")?
+    }
+}
+
+test "parity(coding-agent): [file-mutation-queue.test.ts] #19682 shares the edit and write queue" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.sys.PiSysFfi } {
+        check_edit_lookup_contention("meeting notes.md", "write", "meeting notes.md", "replacement\n")?
+    }
+}
+
+test "parity(coding-agent): [file-mutation-queue.test.ts] #19685 orders an edit and write for both path spellings" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.sys.PiSysFfi } {
+        for spelling in ["meeting notes.md", "meeting\u{3000}notes.md"] {
+            check_edit_lookup_contention(spelling, "write", "meeting notes.md", "replacement\n")?
+        }
+    }
+}
+
+test "parity(coding-agent): [file-mutation-queue.test.ts] #19686 permits a disjoint write during alternate-path lookup" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.sys.PiSysFfi } {
+        check_edit_lookup_contention("meeting\u{3000}notes.md", "write", "other.md", "after\nbeta\n")?
+    }
+}
+
+priv layer PauseAtMutationSettlement(
+    path: str,
+    contents: str,
+    started: std.sync.Shared<std.sync.Latch>,
+    resume: std.sync.Shared<std.sync.Latch>,
+    abort: std.sync.Shared<std.sync.Atomic<bool>>,
+): marrow.mito_ai.AbortSignal needs { std.sys.Fs } {
+    fn is_aborted() -> bool {
+        if (try std.sys.Fs.read_text(path)).ok() == .Some(contents.clone()) {
+            started.with { latch => latch.count_down() }
+            resume.with { latch => latch.wait() }
+        }
+        abort.with { a => a.load(.Acquire) }
+    }
+}
+
+priv fn check_aborted_mutation_queue(tool: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, marrow.sys.PiSysFfi }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let td = std.r#test.TempDir.with_prefix("mtabort")?
+    defer { let _ = (try std.r#test.TempDir.close(move td)).ok() }
+    let cwd = td.path()
+    let path = "${cwd}/target"
+    std.sys.write_text(path, "alpha\nbeta\n")?
+    let locks = new_shared_path_lock_table()
+    defer release_path_lock_table(move locks)
+    let abort = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move abort)
+    let started = std.sync.Shared.new(std.sync.Latch.new(1u64))
+    defer std.sync.Shared.release(move started)
+    let resume = std.sync.Shared.new(std.sync.Latch.new(1u64))
+    defer std.sync.Shared.release(move resume)
+    let next_queued = observe_blocked_mutation(locks)
+    defer std.sync.Shared.release(move next_queued)
+    let next_done = std.sync.Latch.new(1u64)
+    let first_args = if tool == "write" {
+        "{\"path\":\"target\",\"content\":\"ALPHA\\nbeta\\n\"}"
+    } else {
+        "{\"path\":\"target\",\"oldText\":\"alpha\",\"newText\":\"ALPHA\"}"
+    }
+    let next_args = if tool == "write" {
+        "{\"path\":\"target\",\"content\":\"ALPHA\\nBETA\\n\"}"
+    } else {
+        "{\"path\":\"target\",\"oldText\":\"beta\",\"newText\":\"BETA\"}"
+    }
+    scope {
+        let first = fork {
+            provide { PauseAtMutationSettlement(path, "ALPHA\nbeta\n", started, resume, abort) } {
+                dispatch_local_tool_abortable(tool, first_args, cwd, 0u64, locks)
+            }
+        }
+        let entered = started.with { latch => latch.wait_timeout(std.time.seconds(2)) }
+        abort.with { a => a.store(true, .Release) }
+        let next = fork {
+            let out = dispatch_local_tool(tool, next_args, cwd, 0u64, locks)
+            next_done.count_down()
+            out
+        }
+        let queued = next_queued.with { latch => latch.wait_timeout(std.time.seconds(2)) }
+        let waiting_for_settlement = queued && !next_done.try_wait()
+        resume.with { latch => latch.count_down() }
+        let first_out = std.tasks.Task.join_ok(move first)
+        let next_out = std.tasks.Task.join_ok(move next)
+        assert entered && waiting_for_settlement
+        assert first_out.is_error && first_out.text_concat() == "Operation aborted"
+        assert !next_out.is_error
+    }
+    assert std.sys.Fs.read_text(path)? == "ALPHA\nBETA\n"
+}
+
+test "parity(coding-agent): [file-mutation-queue.test.ts] #19683 aborted writes hold their reservation until settlement" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.sys.PiSysFfi } {
+        check_aborted_mutation_queue("write")?
+    }
+}
+
+test "parity(coding-agent): [file-mutation-queue.test.ts] #19684 aborted edits hold their reservation until settlement" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.sys.PiSysFfi } {
+        check_aborted_mutation_queue("edit")?
+    }
+}

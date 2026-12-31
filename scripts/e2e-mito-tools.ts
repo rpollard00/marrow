@@ -5558,6 +5558,66 @@ async function main() {
       return "BMP conversion hint emitted exactly once";
     });
 
+    await runScenario("mutqueue.same_path_edit_then_write_request_order", async (env) => {
+      const path = "same.txt";
+      const target = join(env.cwd, path);
+      writeFileSync(target, "before");
+      const r = await runToolCalls(bin, env, mock, [
+        { id: "queue_edit", name: "edit", args: { path, edits: [{ oldText: "before", newText: "after" }] } },
+        { id: "queue_write", name: "write", args: { path, content: "before replacement" } },
+      ], { mode: "json" });
+      for (const id of ["queue_edit", "queue_write"]) {
+        assert(getToolEndDetails(r.jsonEvents, id).event.isError === false, r.toolTextById.get(id) ?? id);
+      }
+      assert(readFileSync(target, "utf8") === "before replacement", "the later write lost request order");
+      return "same-spelling edit completed before the later write";
+    });
+
+    await runScenario("mutqueue.edit_batch_preserves_both_changes_through_alias", async (env) => {
+      const target = join(env.cwd, "target");
+      const alias = join(env.cwd, "alias");
+      writeFileSync(target, "alpha\nbeta\n");
+      symlinkSync("target", alias);
+      const r = await runToolCalls(bin, env, mock, [
+        { id: "queue_alpha", name: "edit", args: { path: "target", edits: [{ oldText: "alpha", newText: "ALPHA" }] } },
+        { id: "queue_beta", name: "edit", args: { path: "alias", edits: [{ oldText: "beta", newText: "BETA" }] } },
+      ], { mode: "json" });
+      for (const id of ["queue_alpha", "queue_beta"]) {
+        assert(getToolEndDetails(r.jsonEvents, id).event.isError === false, r.toolTextById.get(id) ?? id);
+      }
+      assert(readFileSync(target, "utf8") === "ALPHA\nBETA\n", "a same-file edit was lost");
+      assert(readlinkSync(alias) === "target", "the edit replaced the symlink");
+      return "both edits survived and the alias still points to the target";
+    });
+
+    await runScenario("bash.linux_timeout_kills_group_without_sigterm", async (env) => {
+      const { event, text } = await invoke(env, "bash", {
+        command: "(trap 'echo TERM > signalled; exit' TERM; echo ready; sleep 10) & echo $! > group-child.pid; wait",
+        timeout: 0.5,
+      });
+      assert(event.isError === true && text.startsWith("ready\n") && text.endsWith("Command timed out after 0.5 seconds"), text);
+      assert(!existsSync(join(env.cwd, "signalled")), "timed-out group received SIGTERM");
+      const child = Number(readFileSync(join(env.cwd, "group-child.pid"), "utf8").trim());
+      assert(Number.isInteger(child) && child > 0 && await waitForProcessExit(child), `group child ${child} survived`);
+      return "SIGKILL reached the group without running a TERM handler";
+    });
+
+    await runScenario("read.baseline_jpeg_converts_to_png_at_dimension_limit", async (env) => {
+      const jpeg = createMinimalBaselineJpeg(2001, 8);
+      const path = join(env.cwd, "wide.jpg");
+      writeFileSync(path, jpeg);
+      const { event, text, messages } = await invoke(env, "read", { path: "wide.jpg" });
+      assert(event.isError === false && text.includes("[image/png]"), text);
+      const pngs = findImagePayloads(messages, "image/png");
+      assert(pngs.length === 1, `expected one converted PNG payload, got ${pngs.length}`);
+      const png = Buffer.from(pngs[0], "base64");
+      assertPngMagic(png, "baseline JPEG conversion");
+      const dims = parseImageDimsFromBytes(png);
+      assert(dims?.width === 2000 && dims.height === 8, JSON.stringify(dims));
+      assert(readFileSync(path).equals(jpeg), "original JPEG changed");
+      return "baseline JPEG decoded and transmitted as a valid PNG";
+    });
+
   } finally {
     mock.stop();
     for (const sp of spillFilesToClean) {

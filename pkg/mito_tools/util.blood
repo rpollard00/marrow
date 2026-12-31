@@ -766,6 +766,9 @@ pub linear struct PathLockEntry {
 pub linear struct PathLockTable {
     pub index: std.SecureMap<str, u64>
     pub entries: Vec<PathLockEntry>
+    // Indexed alongside entries, including empty slots for mutex-only users.
+    priv mutation_tails: Vec<Option<std.sync.Shared<std.sync.Latch>>> = Vec.new_linear()
+    priv mutation_wait_observer: Option<std.sync.Shared<std.sync.Latch>> = .None
 }
 
 pub fn PathLockTable.new() -> PathLockTable needs { marrow.sys.PiSysFfi } {
@@ -787,10 +790,20 @@ pub fn PathLockTable.new() -> PathLockTable needs { marrow.sys.PiSysFfi } {
 
 pub fn release_path_lock_table(move table: std.sync.Shared<std.sync.Mutex<PathLockTable>>) -> () {
     std.sync.Shared.release_mutex_with(move table) { move t =>
-        let PathLockTable { index: _, entries } = move t
+        let PathLockTable { index: _, entries, mutation_tails, mutation_wait_observer } = move t
         entries.drain_with { move entry =>
             let PathLockEntry { path: _, lock } = move entry
             std.sync.Shared.release_mutex(move lock)
+        }
+        mutation_tails.drain_with { move tail =>
+            match move tail {
+                .Some(done) => std.sync.Shared.release(move done)
+                .None => ()
+            }
+        }
+        match move mutation_wait_observer {
+            .Some(observer) => std.sync.Shared.release(move observer)
+            .None => ()
         }
     }
 }
@@ -800,21 +813,89 @@ pub fn acquire_path_lock(
     canonical_path: str
 ) -> std.sync.Shared<std.sync.Mutex<()>> {
     table.with_mutex { mut t =>
-        if t.index.get_cloned_str(canonical_path) is .Some(idx) {
-            return t.entries[idx].lock.share()
-        }
-        let m = std.sync.Shared.new_mutex(())
-        let handle = m.share()
-        let next_idx = t.entries.len()
-        t.entries.push_linear(PathLockEntry {
-            path: canonical_path.clone(),
-            lock: move m,
-        })
-        t.index.insert(canonical_path.clone(), next_idx)
-        move handle
+        let idx = path_lock_entry(mut t, canonical_path)
+        t.entries[idx].lock.share()
     }
 }
 
+priv fn path_lock_entry(mut table: PathLockTable, path: str) -> u64 {
+    if table.index.get_cloned_str(path) is .Some(idx) {
+        return idx
+    }
+    let idx = table.entries.len()
+    table.entries.push_linear(PathLockEntry {
+        path: path.clone(),
+        lock: std.sync.Shared.new_mutex(()),
+    })
+    table.index.insert(path.clone(), idx)
+    idx
+}
+
+priv linear struct PathMutation {
+    priv predecessors: Vec<std.sync.Shared<std.sync.Latch>>
+    priv done: std.sync.Shared<std.sync.Latch>
+    priv wait_observer: Option<std.sync.Shared<std.sync.Latch>>
+}
+
+// Install the same completion latch for every candidate under the table lock.
+// Reserving one key at a time lets a later write overtake an edit on a key it
+// has yet to acquire. The table lock is released before waiting or doing I/O.
+priv fn reserve_path_mutation(
+    table: std.sync.Shared<std.sync.Mutex<PathLockTable>>,
+    keys: [str],
+) -> PathMutation {
+    let done = std.sync.Shared.new(std.sync.Latch.new(1u64))
+    let (predecessors, wait_observer) = table.with_mutex { mut t =>
+        let prior = Vec.new_linear<std.sync.Shared<std.sync.Latch>>()
+        let seen: Set<str> = Set.new()
+        for key in keys {
+            if !seen.insert(key.clone()) { continue }
+            let idx = path_lock_entry(mut t, key)
+            let need = idx + 1u64
+            if t.mutation_tails.len() < need {
+                t.mutation_tails.reserve(need - t.mutation_tails.len())
+                while t.mutation_tails.len() < need {
+                    t.mutation_tails.push_linear(.None)
+                }
+            }
+            let old = std.mem.replace(mut t.mutation_tails[idx], .Some(done.share()))
+            match move old {
+                .Some(prev) => prior.push_linear(move prev)
+                .None => ()
+            }
+        }
+        let observer: Option<std.sync.Shared<std.sync.Latch>> = if t.mutation_wait_observer is .Some(latch) {
+            .Some(latch.share())
+        } else {
+            .None
+        }
+        (move prior, move observer)
+    }
+    PathMutation { predecessors: move predecessors, done: move done, wait_observer: move wait_observer }
+}
+
+priv fn wait_path_mutation(mutation: PathMutation) -> () {
+    for prev in mutation.predecessors {
+        prev.with { latch =>
+            // Signal contention only after reservation and only for an unfinished predecessor.
+            if mutation.wait_observer is .Some(observer) && !latch.try_wait() {
+                observer.with { queued => queued.count_down() }
+            }
+            latch.wait()
+        }
+    }
+}
+
+priv fn finish_path_mutation(move mutation: PathMutation) -> () {
+    let PathMutation { predecessors, done, wait_observer } = move mutation
+    done.with { latch => latch.count_down() }
+    std.sync.Shared.release(move done)
+    predecessors.drain_with { move prev => std.sync.Shared.release(move prev) }
+    match move wait_observer {
+        .Some(observer) => std.sync.Shared.release(move observer)
+        .None => ()
+    }
+}
 
 // ============================================================================
 // Glob Matcher (supports `*`, `**`, `?`, `[abc]`, `[a-z]`, `[!a-z]`, `\`)
