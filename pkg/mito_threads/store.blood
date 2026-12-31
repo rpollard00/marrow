@@ -475,7 +475,8 @@ pub fn ThreadStore.mark_thread_workspace_destroyed(s: ThreadStore, id: ThreadId,
     fails { ThreadError }
 {
     let stmt = match try s.db.prepare(
-        "UPDATE pi_threads SET workspace_dir = '', worktree_owned = 0, updated_at_ms = ?1 WHERE id = ?2;"
+        "UPDATE pi_threads SET workspace_dir = '', worktree_owned = 0, updated_at_ms = ?1
+         WHERE id = ?2 AND status = 'cancelled' AND worktree_owned = 1;"
     ) {
         .Ok(st) => st
         .Err(e) => fail map_sql_err(e)
@@ -878,10 +879,13 @@ pub fn ThreadStore.commit_send_message(
     if thread.status == .HandedOff {
         fail .Conflict { detail: "thread ${target_thread_id.raw} was handed off and is read-only here" }
     }
-    // A cancelled thread whose locally-owned isolated worktree was removed has no usable
-    // workspace; reject queueing sends instead of leaving a stale deleted path for ribod.
-    if thread.isolation is .Worktree { .. } && thread.workspace_dir.trim().is_empty() {
-        fail .Conflict { detail: "thread ${target_thread_id.raw} isolated worktree was removed" }
+    if thread.isolation is .Worktree { .. } {
+        if thread.workspace_dir.trim().is_empty() {
+            fail .Conflict { detail: "thread ${target_thread_id.raw} isolated worktree was removed" }
+        }
+        if thread.status == .Cancelled && s.is_thread_worktree_owned(target_thread_id)? {
+            fail .Conflict { detail: "thread ${target_thread_id.raw} isolated worktree cleanup is pending" }
+        }
     }
 
     let effective_mode: SendMode = match requested_mode {
@@ -1102,6 +1106,9 @@ pub fn ThreadStore.commit_worktree_handoff(
     }
     errdefer s.db.rollback()
 
+    if s.get_thread(thread_id)? is .Some(thread) && thread.status == .Cancelled && s.is_thread_worktree_owned(thread_id)? {
+        fail .Conflict { detail: "thread ${thread_id.raw} isolated worktree cleanup is pending" }
+    }
     s.update_thread_workspace(thread_id.clone(), workspace_dir.clone(), isolation, now_ms)?
     set_thread_worktree_owned_in_tx(s, thread_id.clone(), worktree_owned)?
     let _ = append_message_in_tx(
@@ -1188,6 +1195,101 @@ pub fn ThreadStore.commit_complete_child_task(
         .Err(e) => fail map_sql_err(e)
     }
     (updated, true)
+}
+
+/// Cancels the task tree and updates the parent in one SQLite transaction.
+/// Workspace ownership stays durable until the filesystem cleanup is confirmed.
+pub fn ThreadStore.cancel_task_tree(
+    s: ThreadStore,
+    task_id: TaskId,
+    cancel_msg: str,
+    now: i64
+) -> (CancelTaskResult, Vec<ThreadRecord>)
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    match try s.db.begin_immediate() {
+        .Ok(()) => ()
+        .Err(e) => fail map_sql_err(e)
+    }
+    errdefer s.db.rollback()
+
+    let .Some(root_task) = s.get_task(task_id.clone())? else {
+        fail .NotFound { entity: "task", id: task_id.raw.clone() }
+    }
+    let cancelled_tasks: Vec<str> = []
+    let cancelled_threads: Vec<str> = []
+
+    // Collect root child + all descendants across arbitrary depth (parent -> child -> grandchild...).
+    let target_threads: Vec<ThreadId> = [root_task.child_thread_id.clone()]
+    let desc = s.descendants_of(root_task.child_thread_id.clone())?
+    for i in 0..desc.len() {
+        target_threads.push(desc[i].id.clone())
+    }
+
+    // Cancel root task ONLY if not already terminal (never overwrite Completed/Failed/HandedOff!).
+    if !root_task.status.is_terminal() {
+        s.update_task_result(
+            root_task.task_id.clone(),
+            .Cancelled,
+            .Cancelled,
+            .Some("Cancelled: $cancel_msg"),
+            now
+        )?
+        cancelled_tasks.push(root_task.task_id.raw.clone())
+    }
+
+    // Cancel every descendant thread and any task attached to it.
+    let cancelled_records: Vec<ThreadRecord> = []
+    for i in 0..target_threads.len() {
+        let tid = target_threads[i].clone()
+        if s.get_thread(tid.clone())? is .Some(trec) {
+            if !trec.status.is_terminal() {
+                s.update_thread_state(tid.clone(), .Cancelled, .Cancelled, now)?
+                let _ = append_message_in_tx(
+                    s,
+                    tid.clone(),
+                    "activity",
+                    "activity",
+                    "cancelled: $cancel_msg",
+                    .None,
+                    .None,
+                    now
+                )?
+                cancelled_threads.push(tid.raw.clone())
+            }
+            if !trec.status.is_terminal() || trec.status == .Cancelled {
+                cancelled_records.push(trec.clone())
+            }
+        }
+        // Cancel any child tasks owned by this thread.
+        let child_tasks = s.tasks_of_parent(tid.clone())?
+        for j in 0..child_tasks.len() {
+            let ct = child_tasks[j].clone()
+            if !ct.status.is_terminal() {
+                s.update_task_result(
+                    ct.task_id.clone(),
+                    .Cancelled,
+                    .Cancelled,
+                    .Some("Cancelled by ancestor cascade: $cancel_msg"),
+                    now
+                )?
+                cancelled_tasks.push(ct.task_id.raw.clone())
+            }
+        }
+    }
+
+    let _ = s.recompute_parent_work_state(root_task.parent_thread_id.clone(), now)?
+    match try s.db.commit() {
+        .Ok(()) => ()
+        .Err(e) => fail map_sql_err(e)
+    }
+    let result = CancelTaskResult {
+        root_task_id: root_task.task_id.raw,
+        cancelled_task_ids: cancelled_tasks,
+        cancelled_thread_ids: cancelled_threads,
+    }
+    (result, cancelled_records)
 }
 
 pub fn ThreadStore.read_messages(

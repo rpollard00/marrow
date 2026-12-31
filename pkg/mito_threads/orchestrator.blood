@@ -723,7 +723,7 @@ pub fn ThreadOrchestrator.send_message(
 }
 
 /// Reads messages or activity from a thread with pagination (`after_position` / `before_position`).
-/// Reading a delegated child's final result automatically marks its task `delivered = true`.
+/// Projects messages for viewers and marks an available delegated result as delivered.
 pub fn ThreadOrchestrator.read_thread(
     mut orch: ThreadOrchestrator,
     req: ReadThreadRequest
@@ -774,7 +774,7 @@ pub fn ThreadOrchestrator.read_thread(
             next_position: .None,
             earlier_position: .None,
             delivered_task_id: .None,
-            remote_response: .Some(resp),
+            remote_response: .Some(sanitize_remote_thread_page(resp)?),
         }
     }
 
@@ -821,7 +821,7 @@ pub fn ThreadOrchestrator.read_thread(
 
     ReadThreadPage {
         thread,
-        messages: msgs,
+        messages: sanitize_thread_messages(msgs.view_of()),
         next_position: next_pos,
         earlier_position: earlier_pos,
         delivered_task_id: delivered_tid,
@@ -986,77 +986,22 @@ pub fn ThreadOrchestrator.cancel_task(
     needs { marrow.cyto_sqlite.SqlSys, std.sys.Clock, std.sys.Process }
     fails { ThreadError }
 {
-    let .Some(root_task) = orch.store.get_task(task_id.clone())? else {
-        fail .NotFound { entity: "task", id: task_id.raw.clone() }
-    }
     let now = now_unix_ms()
-    let cancelled_tasks: Vec<str> = []
-    let cancelled_threads: Vec<str> = []
     let cancel_msg = if reason.trim().is_empty() { "cancelled" } else { reason.trim().clone() }
-
-    // Collect root child + all descendants across arbitrary depth (parent -> child -> grandchild...).
-    let target_threads: Vec<ThreadId> = [root_task.child_thread_id.clone()]
-    let desc = orch.store.descendants_of(root_task.child_thread_id.clone())?
-    for i in 0..desc.len() {
-        target_threads.push(desc[i].id.clone())
+    let (result, cancelled_records) = orch.store.cancel_task_tree(task_id, cancel_msg, now)?
+    for id in result.cancelled_thread_ids {
+        record_signal(mut orch, thread_signal_key(ThreadId.new(id)), "{\"event\":\"cancelled\"}")
     }
 
-    // Cancel root task ONLY if not already terminal (never overwrite Completed/Failed/HandedOff!).
-    if !root_task.status.is_terminal() {
-        orch.store.update_task_result(
-            root_task.task_id.clone(),
-            .Cancelled,
-            .Cancelled,
-            .Some("Cancelled: $cancel_msg"),
-            now
-        )?
-        cancelled_tasks.push(root_task.task_id.raw.clone())
-    }
-
-    // Cancel every descendant thread and any task attached to it.
-    let cancelled_records: Vec<ThreadRecord> = []
-    for i in 0..target_threads.len() {
-        let tid = target_threads[i].clone()
-        if orch.store.get_thread(tid.clone())? is .Some(trec) {
-            if !trec.status.is_terminal() {
-                orch.store.update_thread_state(tid.clone(), .Cancelled, .Cancelled, now)?
-                let _ = orch.store.append_message(
-                    tid.clone(),
-                    "activity",
-                    "activity",
-                    "cancelled: $cancel_msg",
-                    .None,
-                    .None,
-                    now
-                )?
-                cancelled_threads.push(tid.raw.clone())
-                cancelled_records.push(trec.clone())
-                record_signal(mut orch, thread_signal_key(tid.clone()), "{\"event\":\"cancelled\"}")
-            }
-        }
-        // Cancel any child tasks owned by this thread.
-        let child_tasks = orch.store.tasks_of_parent(tid.clone())?
-        for j in 0..child_tasks.len() {
-            let ct = child_tasks[j].clone()
-            if !ct.status.is_terminal() {
-                orch.store.update_task_result(
-                    ct.task_id.clone(),
-                    .Cancelled,
-                    .Cancelled,
-                    .Some("Cancelled by ancestor cascade: $cancel_msg"),
-                    now
-                )?
-                cancelled_tasks.push(ct.task_id.raw.clone())
-            }
-        }
-    }
-
-    // Best-effort cleanup of isolated worktrees/branches owned by newly cancelled local
-    // threads, deepest-first so nested worktrees still resolve their parent repo root.
-    // Remote-delegation mirrors and worktrees we did not create locally are never deleted.
+    // Clean up local worktrees deepest-first. An ancestor's checkout may still be
+    // needed to run Git on behalf of a descendant whose cleanup must be retried.
+    let retained_ancestors: Set<str> = Set.new()
     for idx in 0..cancelled_records.len() {
         let ri = cancelled_records.len() - 1u64 - idx
         let trec = cancelled_records[ri].clone()
+        if retained_ancestors.contains(trec.id.raw) {
+            continue
+        }
         let is_local_thread = match trec.environment_id {
             .Some(env_id) => env_id.raw.is_empty() || env_id.raw == orch.local_environment_id,
             .None => true
@@ -1080,30 +1025,24 @@ pub fn ThreadOrchestrator.cancel_task(
                 if parent_ws.trim().is_empty() || trec.workspace_dir.trim().is_empty() || branch.trim().is_empty() {
                     continue
                 }
-                if !is_safe_worktree_removal_target(parent_ws.clone(), trec.workspace_dir.clone()) {
-                    continue
+                let safe = is_safe_worktree_removal_target(parent_ws, trec.workspace_dir)
+                // Failed removal keeps the durable ownership record. Confirmed absence
+                // also lets a retry finish after a crash between removal and this update.
+                if safe && (cleanup_failed_worktree(parent_ws, trec.workspace_dir, branch, true)
+                    || worktree_path_is_absent(trec.workspace_dir))
+                {
+                    orch.store.mark_thread_workspace_destroyed(trec.id.clone(), now)?
+                } else {
+                    for ancestor in orch.store.ancestors_of(trec.id)? {
+                        retained_ancestors.insert(ancestor.id.raw.clone())
+                    }
                 }
-                if !worktree_is_owned_checkout(parent_ws.clone(), trec.workspace_dir.clone(), branch.clone()) {
-                    continue
-                }
-                // Persist the cleared workspace BEFORE deleting the git worktree on disk
-                // (and propagate DB errors) so a crash or failed update never leaves a
-                // deleted path eligible for sends.
-                orch.store.mark_thread_workspace_destroyed(trec.id.clone(), now)?
-                let _removed = cleanup_failed_worktree(parent_ws, trec.workspace_dir.clone(), branch.clone(), true)
             }
             .Shared => ()
         }
     }
 
-    // Recompute parent work_state after cancellation cascade.
-    let _ = orch.store.recompute_parent_work_state(root_task.parent_thread_id.clone(), now)?
-
-    CancelTaskResult {
-        root_task_id: root_task.task_id.raw,
-        cancelled_task_ids: cancelled_tasks,
-        cancelled_thread_ids: cancelled_threads,
-    }
+    result
 }
 
 /// Exports a thread into a cryptographically signed `HandoffBundle` (metadata + transcript JSONL
@@ -1336,8 +1275,7 @@ priv fn extract_json_str_opt(json_text: str, key: str) -> Option<str> {
     (try fv.as_str()).ok()
 }
 
-/// Reads a thread page with viewer sanitization applied via `sanitize_thread_messages`,
-/// ensuring inline system prompts are never returned over viewer feeds.
+/// Reads a viewer-facing thread page.
 pub fn ThreadOrchestrator.read_thread_sanitized(
     mut orch: ThreadOrchestrator,
     req: ReadThreadRequest
@@ -1352,13 +1290,5 @@ pub fn ThreadOrchestrator.read_thread_sanitized(
     }
     fails { ThreadError }
 {
-    let page = orch.read_thread(req)?
-    ReadThreadPage {
-        thread: page.thread,
-        messages: sanitize_thread_messages(page.messages.view_of()),
-        next_position: page.next_position,
-        earlier_position: page.earlier_position,
-        delivered_task_id: page.delivered_task_id,
-        remote_response: page.remote_response,
-    }
+    orch.read_thread(req)?
 }
