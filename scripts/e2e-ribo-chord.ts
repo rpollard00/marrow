@@ -462,10 +462,10 @@ async function main() {
       c.send(hello(5));
       eq(await within(c.ended, "version rejection"), 1002);
     });
-    await run("WebSocket prefers pi-roam without echoing the credential subprotocol", async () => {
+    await run("WebSocket selects the first offered non-credential subprotocol without echoing the credential", async () => {
       const [status, ...headers] = await upgradeHeaders(port, `pi.token.${token}, other, pi-roam`);
       ok(status.startsWith("http/1.1 101 "));
-      eq(headers.filter(header => header.startsWith("sec-websocket-protocol:")), ["sec-websocket-protocol: pi-roam"]);
+      eq(headers.filter(header => header.startsWith("sec-websocket-protocol:")), ["sec-websocket-protocol: other"]);
       ok(!headers.some(header => header.includes("pi.token.")));
     });
     await run("WebSocket accepts a token-only offer with no selected subprotocol", async () => {
@@ -1363,10 +1363,10 @@ async function main() {
       ok(!headers.some(h => h.startsWith("sec-websocket-protocol:")));
       await (await web()).ping();
     });
-    await run("WebSocket negotiates pi-roam with mixed subprotocol order without leaking token", async () => {
+    await run("WebSocket selects the first offered application subprotocol when the credential comes last", async () => {
       const [status, ...headers] = await upgradeHeaders(port, `custom, pi-roam, pi.token.${token}`);
       ok(status.startsWith("http/1.1 101 "));
-      eq(headers.filter(h => h.startsWith("sec-websocket-protocol:")), ["sec-websocket-protocol: pi-roam"]);
+      eq(headers.filter(h => h.startsWith("sec-websocket-protocol:")), ["sec-websocket-protocol: custom"]);
       ok(!headers.some(h => h.includes("pi.token.")));
     });
     await run("WebSocket reassembles fragmented binary continuation frames for Hello and Ping", async () => {
@@ -2855,9 +2855,359 @@ async function main() {
         page.send(wire(W.release, v(2)));
         eq((await b.inbox.read()).body, upstream(origin, wire(W.release, v(2))));
       });
+      // Batch 3 uses raw endpoints so that routing and byte preservation are
+      // measured through ribod without a client codec normalizing the frames.
+      await run("[#17618] relay preserves Hold and Call ids and forwards Retry with its hop budget", async () => {
+        const session = "batchIds";
+        seedSession(session);
+        const [page, target] = await Promise.all([web(), worker(session)]);
+        const origin = await bindPeer(page, target, session, 300);
+        const request = call(16_384, 300, 7, { text: "keep ids" });
+        page.send(request);
+        await expectWire(target, upstream(origin, request));
+        const reply = wire(W.result, v(16_384), v(1), part("done"));
+        target.send(upstream(origin, reply));
+        await expectWire(page, reply);
+        const retry = wire(W.retry, v(300), v(5));
+        page.send(retry);
+        await expectWire(target, upstream(origin, retry));
+      });
+      await run("[#17619] only a trusted downstream retains a Call's old-work flag", async () => {
+        const session = "batchOld";
+        seedSession(session);
+        const [page, server, target] = await Promise.all([web(), attach(await issueTicket()), worker(session)]);
+        const browserOrigin = await bindPeer(page, target, session);
+        server.send(routed(1, session));
+        const serverOrigin = await receivedHold(target, session, 1, "server");
+        target.send(upstream(serverOrigin, snapshot(1, "server")));
+        await server.bound(1);
+        await credit(target, serverOrigin);
+        const plain = call(1, 1, 1, "old work");
+        const old = wire(W.call | 32, plain.subarray(1));
+        page.send(old);
+        await expectWire(target, upstream(browserOrigin, plain));
+        server.send(old);
+        await expectWire(target, upstream(serverOrigin, old));
+        for (const [endpoint, origin] of [[page, browserOrigin], [server, serverOrigin]] as const) {
+          target.send(upstream(origin, wire(W.result, v(1), v(1), part(origin))));
+          eq((await endpoint.result(1)).body, origin);
+        }
+      });
+      await run("[#17620] a replacement downstream receives a new origin while the other tab stays live", async () => {
+        const session = "batchOrigins";
+        seedSession(session);
+        const [a, b, target] = await Promise.all([web(), web(), worker(session)]);
+        const first = await bindPeer(a, target, session);
+        const second = await bindPeer(b, target, session);
+        ok(first !== second);
+        b.close();
+        await expectWire(target, upstream(second, wire(14)));
+        const c = await web();
+        const third = await bindPeer(c, target, session);
+        ok(third !== first && third !== second);
+        target.send(upstream(second, snapshot(1, "closed tab")));
+        await target.ping();
+        await Promise.all([a.ping(), c.ping()]);
+      });
+      await run("[#17621] relay filters mixed worker entries and returns credit to their sender", async () => {
+        seedSession("batchFilterA");
+        seedSession("batchFilterB");
+        const [page, a, b] = await Promise.all([web(), worker("batchFilterA"), worker("batchFilterB")]);
+        const origin = await bindPeer(page, a, "batchFilterA");
+        eq(await bindPeer(page, b, "batchFilterB", 2), origin);
+        const request = call(7, 1, 0);
+        page.send(request);
+        await expectWire(a, upstream(origin, request));
+        b.send(upstream(origin, wire(W.state, v(2), stateEntry(1, "wrong"), stateEntry(2, "own"))));
+        b.send(upstream(origin, wire(12, v(1))));
+        b.send(upstream(origin, wire(W.result, v(7), v(1), part("wrong"))));
+        b.send(upstream(origin, wire(W.gone, v(1), text('{"kind":"plugin","code":"unavailable","message":"ended"}'))));
+        b.send(upstream(origin, snapshot(1, "wrong")));
+        await expectWire(page, wire(W.state, v(1), stateEntry(2, "own")));
+        await expectWire(page, wire(W.bound, v(0)));
+        for (let i = 0; i < 2; i++) {
+          page.send(wire(W.ack));
+          await credit(b, origin);
+        }
+        await a.ping();
+        a.send(upstream(origin, wire(W.result, v(7), v(1), part("right"))));
+        eq((await page.result(7)).body, "right");
+      });
+      await run("[#17623] relay preserves opaque Hold, Bound, State, Call and Result payload bytes", async () => {
+        const session = "batchJson";
+        seedSession(session);
+        const [page, target] = await Promise.all([web(), worker(session)]);
+        const opaquePart = (marker: number) => {
+          const bytes = Buffer.of(0xff, marker);
+          return Buffer.concat([v(bytes.length * 2), bytes]);
+        };
+        const params = opaquePart(1);
+        page.send(wire(W.hold, v(1), text("probe"), v(1), Buffer.alloc(8), params,
+          text("session"), text('{"session":"batchJson"}'), v(0)));
+        const r = await target.frame(W.hold | 128);
+        const origin = r.uint();
+        eq([r.uint(), r.text(), r.uint()], [1, "probe", 1]);
+        r.raw(8);
+        eq(r.raw(params.length), params);
+        const bound = wire(W.bound, v(1), v(1), v(0), v(1), v(0), opaquePart(2), v(0));
+        target.send(upstream(origin, bound));
+        await expectWire(page, bound);
+        const state = wire(W.state, v(1), v(1), v(1), v(0), opaquePart(3), v(0));
+        target.send(upstream(origin, state));
+        await expectWire(page, state);
+        const request = wire(W.call, v(1), v(1), v(0), v(1), opaquePart(4));
+        page.send(request);
+        await expectWire(target, upstream(origin, request));
+        const reply = wire(W.result, v(1), v(1), opaquePart(5));
+        target.send(upstream(origin, reply));
+        await expectWire(page, reply);
+      });
+      await run("[#17630] a filtered first Bound credits its worker without bypassing the local State window", async () => {
+        const session = "batchFilteredBound";
+        seedSession(session);
+        const [page, writer, target] = await Promise.all([web(), local(), worker(session)]);
+        writer.send(hold(1, PLACES));
+        await writer.bound(1);
+        for (const [id, contract] of [[1, PLACES], [2, ["threads", 1, PLACES[2]]]] as const) {
+          page.send(hold(id, contract));
+          const r = await page.frame(W.bound);
+          eq(r.list(() => decodeBound(r).id), [id]);
+          r.done();
+        }
+        page.send(routed(3, session));
+        const origin = await receivedHold(target, session, 3);
+        writer.send(call(1, 1, 1, { id: "filtered-bound-window", name: "Window" }));
+        await writer.states();
+        const { body } = await writer.result(1);
+        await page.ping();
+        page.send(wire(W.release, v(3)));
+        await expectWire(target, upstream(origin, wire(W.release, v(3))));
+        target.send(upstream(origin, snapshot(3, "released")));
+        await expectWire(page, wire(W.bound, v(0)));
+        await page.ping();
+        page.send(wire(W.ack));
+        await expectPlace(page, body);
+        await target.ping();
+        page.send(wire(W.ack));
+        await target.ping();
+        page.send(wire(W.ack));
+        await credit(target, origin);
+      });
+      await run("release cancels a parked Hold and only releases a sent Hold upstream", async () => {
+        const session = "batchParked";
+        seedSession(session);
+        const [runner, page] = await Promise.all([local(), web()]);
+        runner.send(hold(1, ticketContract, { kind: "worker", session, whenNeeded: true }));
+        await runner.ping();
+        page.send(routed(1, session));
+        const ticket = (await runner.bound(1)).members.get(0);
+        ok(typeof ticket === "string");
+        page.send(wire(W.release, v(1)));
+        await page.ping();
+        const target = await attach(ticket);
+        await target.ping();
+        page.send(routed(2, session));
+        const origin = await receivedHold(target, session, 2);
+        target.send(upstream(origin, snapshot(2, "active")));
+        eq((await page.bound(2)).members.get(0), "active");
+        await credit(target, origin);
+        page.send(wire(W.release, v(2)));
+        await expectWire(target, upstream(origin, wire(W.release, v(2))));
+        target.send(upstream(origin, snapshot(2, "late")));
+        await expectWire(page, wire(W.bound, v(0)));
+        page.send(wire(W.ack));
+        await credit(target, origin);
+      });
+      await run("[#15720] two tabs of the same person retain distinct incarnations at the worker", async () => {
+        const session = "batchTabs";
+        seedSession(session);
+        const [a, b, target] = await Promise.all([web(false), web(false), worker(session)]);
+        const incarnations = [Buffer.from("0192f5e27c3a7def8abc0123456789ab", "hex"),
+          Buffer.from("0192f5e27c3a7def8abc0123456789ac", "hex")];
+        for (const [i, page] of [a, b].entries()) {
+          page.send(wire(W.hello, v(6), incarnations[i], v(20)));
+          const response = await page.frame(W.hello);
+          eq(response.uint(), 6);
+          response.raw(16);
+          ok(response.uint() > 0);
+          response.done();
+          page.send(routed(1, session));
+          const r = await target.frame(W.hold | 128);
+          const origin = r.uint();
+          eq([r.uint(), r.text(), r.uint()], [1, "probe", 1]);
+          r.raw(8);
+          eq(r.jsonPart(), { session });
+          eq([r.text(), JSON.parse(r.text())], ["session", { session }]);
+          eq(r.uint(), 11);
+          eq(JSON.parse(r.text()), { kind: "person", person: "owner" });
+          eq(r.raw(16), incarnations[i]);
+          eq(r.uint(), 64 * 1024 * 1024);
+          r.done();
+          target.send(upstream(origin, snapshot(1, i)));
+          eq((await page.bound(1)).members.get(0), i);
+          await credit(target, origin);
+        }
+      });
+      await run("[#16320] all six routed Wire payload slots preserve raw DEFLATE", async () => {
+        const session = "batchDeflate";
+        seedSession(session);
+        const [page, target] = await Promise.all([web(), worker(session)]);
+        const params = part({ session }, true);
+        page.send(wire(W.hold, v(1), text("probe"), v(1), Buffer.alloc(8), params,
+          text("session"), text(JSON.stringify({ session })), v(0)));
+        const r = await target.frame(W.hold | 128);
+        const origin = r.uint();
+        eq([r.uint(), r.text(), r.uint()], [1, "probe", 1]);
+        r.raw(8);
+        eq(r.raw(params.length), params);
+        const frames = [
+          wire(W.bound, v(1), v(1), v(0), v(1), v(0), part("bound", true), v(0)),
+          wire(W.state, v(1), v(1), v(1), v(0), part([["r", "state"]], true), v(0)),
+          wire(W.event, v(1), v(1), v(0), v(500), part({ y: 1 }, true)),
+        ];
+        for (const frame of frames) {
+          target.send(upstream(origin, frame));
+          await expectWire(page, frame);
+        }
+        const request = call(1, 1, 0, { args: "deflated" }, true);
+        page.send(request);
+        await expectWire(target, upstream(origin, request));
+        const reply = wire(W.result, v(1), v(1), part("result", true));
+        target.send(upstream(origin, reply));
+        await expectWire(page, reply);
+      });
+      await run("[#16322] differently sized binary segments stay in order through both relay directions", async () => {
+        const session = "batchSegments";
+        seedSession(session);
+        const [page, target] = await Promise.all([web(), worker(session)]);
+        const origin = await bindPeer(page, target, session);
+        const args = part({ data: { $bytes: 0 }, thumbnails: [{ $bytes: 1 }, { $bytes: 2 }] });
+        const segments = [Buffer.alloc(1024, 7), Buffer.of(1, 2), Buffer.of(255)];
+        const tail = Buffer.concat([v(segments.length), ...segments.map(s => v(s.length)), ...segments]);
+        const request = wire(W.call, v(1), v(1), v(0), v(3), args, tail);
+        page.send(request);
+        await expectWire(target, upstream(origin, request));
+        const reply = wire(W.result, v(1), v(3), args, tail);
+        target.send(upstream(origin, reply));
+        await expectWire(page, reply);
+      });
+      await run("[#16328] a leading U+FEFF survives a routed contract name, argument key and result", async () => {
+        const session = "batchBom";
+        seedSession(session);
+        const [page, target] = await Promise.all([web(), worker(session)]);
+        page.send(wire(W.hold, v(1), text("\uFEFFprobe"), v(1), Buffer.alloc(8),
+          part({ "\uFEFFkey": "\uFEFFvalue" }), text("session"), text(JSON.stringify({ session })), v(0)));
+        const r = await target.frame(W.hold | 128);
+        const origin = r.uint();
+        eq([r.uint(), r.text(), r.uint()], [1, "\uFEFFprobe", 1]);
+        r.raw(8);
+        eq(r.jsonPart(), { "\uFEFFkey": "\uFEFFvalue" });
+        target.send(upstream(origin, snapshot(1, "bound")));
+        await page.bound(1);
+        await credit(target, origin);
+        page.send(call(1, 1, 0));
+        await expectWire(target, upstream(origin, call(1, 1, 0)));
+        target.send(upstream(origin, wire(W.result, v(1), v(1), part("\uFEFF"))));
+        eq((await page.result(1)).body, "\uFEFF");
+      });
+      await run("[#16337] the routed Call trace comes immediately after the origin", async () => {
+        const session = "batchTrace";
+        seedSession(session);
+        const [page, target] = await Promise.all([web(), worker(session)]);
+        const origin = await bindPeer(page, target, session);
+        const fields = call(130, 1, 2, { input: "trace" }).subarray(1);
+        const carrier = text('{"a":"b"}');
+        page.send(wire(W.call | 64, carrier, fields));
+        await expectWire(target, wire(W.call | 128 | 64, v(origin), carrier, fields));
+        target.send(upstream(origin, wire(W.result, v(130), v(0))));
+        eq((await page.result(130)).body, undefined);
+      });
     } finally {
       relayDb.close();
     }
+    await run("[#16279] a second Unix Hello closes the link before a pipelined Hold", async () => {
+      const [bad, good] = await Promise.all([local(), local()]);
+      bad.write(Buffer.concat([ipc(IPC.wire, hello()), ipc(IPC.wire, hold(300, PLACES))]));
+      await within(bad.ended, "second Unix Hello");
+      await rejects(bad.inbox.read(), /connection closed/);
+      good.send(hold(300, PLACES));
+      await good.bound(300);
+    });
+    await run("[#16281] protocol 3 is refused on trusted Unix and untrusted WebSocket links", async () => {
+      const [trusted, untrusted] = await Promise.all([local(false), web(false)]);
+      trusted.send(hello(3));
+      untrusted.send(hello(3));
+      const [, code] = await within(Promise.all([trusted.ended, untrusted.ended]), "protocol 3 rejection");
+      eq(code, 1002);
+      await (await web()).ping();
+    });
+    await run("concurrent Unix and WebSocket Ping bursts each receive one Pong per Ping", async () => {
+      const [a, b] = await Promise.all([local(), web()]);
+      await Promise.all([a, b].map(async peer => {
+        for (let i = 0; i < 8; i++) peer.send(wire(W.ping));
+        for (let i = 0; i < 8; i++) (await peer.frame(W.pong)).done();
+        peer.send(hold(1, PLACES));
+        await peer.bound(1);
+      }));
+    });
+    await run("[#16323] invalid frame boundaries close the link after an earlier valid frame", async () => {
+      for (const frame of [Buffer.alloc(0), Buffer.of(31), wire(W.ping, v(0))]) {
+        const peer = await web();
+        await peer.ping();
+        peer.send(frame);
+        eq(await within(peer.ended, "invalid frame boundary"), 1002);
+      }
+      await (await web()).ping();
+    });
+    await run("[#16352] a Hold containing invalid UTF-8 in a required string closes only that link", async () => {
+      const [bad, good] = await Promise.all([web(), web()]);
+      bad.send(wire(W.hold, v(1), v(2), Buffer.of(0xc3, 0x28), v(1), Buffer.alloc(8),
+        part({}), text("local"), text("{}"), v(0)));
+      eq(await within(bad.ended, "invalid contract UTF-8"), 1002);
+      good.send(hold(1, PLACES));
+      await good.bound(1);
+    });
+    async function runCommand(args: string[]) {
+      const child = Bun.spawn([resolve(bin!), ...args], { env, stdout: "pipe", stderr: "pipe" });
+      try {
+        const [code, stdout, stderr] = await within(Promise.all([
+          child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
+        ]), `ribod ${args[0]}`);
+        return { code, stdout, stderr };
+      } finally {
+        try {
+          if (child.exitCode === null && child.signalCode === null) {
+            child.kill("SIGTERM");
+            try {
+              await within(child.exited, "command SIGTERM", 2_000);
+            } catch {
+              if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+            }
+          }
+        } finally {
+          await child.exited;
+        }
+      }
+    }
+    await run("[#8031] ribod refuses unrecognized commands and flags without interrupting its live instance", async () => {
+      for (const args of [["bogus"], ["status", "--port", "1"], ["status", "--json"]]) {
+        const { code, stdout, stderr } = await runCommand(args);
+        eq(code, 2, stdout + stderr);
+      }
+      await (await local()).ping();
+    });
+    await run("[#8044] a second server cannot claim the first daemon's data directory", async () => {
+      const peer = await local();
+      peer.send(hold(1, PLACES));
+      await peer.bound(1);
+      const { code, stdout, stderr } = await runCommand([
+        "start", "--dir", dirs.data, "--home", dirs.home, "--port", "0",
+      ]);
+      eq(code, 1, stdout + stderr);
+      ok((stdout + stderr).includes("server.sock"), stdout + stderr);
+      await peer.ping();
+      await (await local()).ping();
+    });
     await run("invalid browser credentials cannot open a mutation channel", async () => {
       await rejects(websocket(port, "invalid"), /upgrade rejected/);
       await (await web()).ping();
