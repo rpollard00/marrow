@@ -25,7 +25,14 @@ if (!filter) {
 }
 
 type ChunkGate = { after: number; file: string };
-type Turn = string | { name: string, args: Record<string, unknown> } | { chunks: string[], gates?: ChunkGate[] };
+type StreamTurn = {
+  chunks: string[];
+  gates?: ChunkGate[];
+  finish?: "length";
+  thinking?: boolean;
+  usage?: Record<string, unknown>;
+};
+type Turn = string | { name: string, args: Record<string, unknown> } | StreamTurn;
 type Options = {
   env?: Record<string, string>;
   theme?: string;
@@ -38,7 +45,13 @@ type Options = {
   widgets?: boolean;
   resumeAlias?: boolean;
   clipboard?: Record<string, string>;
-  files?: string[];
+  files?: string[] | Record<string, string>;
+  settings?: Record<string, unknown>;
+  extraModels?: { id: string; name?: string }[];
+  reasoning?: boolean;
+  sessionNames?: Record<string, string>;
+  args?: string[];
+  probeCost?: { input: number; output: number; cacheRead: number; cacheWrite: number };
 };
 const esc = "\x1b";
 const csi = esc + "[";
@@ -62,14 +75,17 @@ function fixture(root: string, opts: Options) {
     XDG_RUNTIME_DIR: root, TERM: "xterm-256color", LANG: "C.UTF-8", PI_OFFLINE: "1", ...opts.env,
   };
   const cmd = [bin, "--provider", "local", "--model", "probe", "--no-approve", "--session-dir", sessions];
+  cmd.push(...(opts.args ?? []).map(arg => arg.replace("{root}", root)));
   writeFileSync(join(agent, "settings.json"), JSON.stringify({
     quietStartup: false, theme: opts.theme ?? "dark", markdown: { mermaid: opts.mermaid ?? "streaming" },
+    ...opts.settings,
   }));
   writeFileSync(join(root, "sample.txt"), "TOP-SECRET-ROW\ntwo\nthree\nfour\nfive\nsix\nEND-OF-FILE\n");
-  for (const name of opts.files ?? []) {
+  const files = Array.isArray(opts.files) ? opts.files.map(name => [name, name]) : Object.entries(opts.files ?? {});
+  for (const [name, contents] of files) {
     const path = join(root, name);
     mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, name);
+    writeFileSync(path, contents);
   }
   for (const [name, body] of Object.entries(opts.clipboard ?? {})) {
     writeFileSync(join(root, name), "#!/bin/sh\n" + body + "\n", { mode: 0o700 });
@@ -119,7 +135,7 @@ function fixture(root: string, opts: Options) {
         { type: "session", version: 3, id, timestamp, cwd: root },
         { type: "message", id: "abc12345", parentId: null, timestamp,
           message: { role: "user", content: [{ type: "text", text: id }], timestamp: Date.parse(timestamp) } },
-        { type: "session_info", id: "bcd23456", parentId: "abc12345", timestamp, name: id },
+        { type: "session_info", id: "bcd23456", parentId: "abc12345", timestamp, name: opts.sessionNames?.[id] ?? id },
       ].map(row => JSON.stringify(row)).join("\n") + "\n");
     }
   }
@@ -138,8 +154,10 @@ function fixture(root: string, opts: Options) {
         const enc = new TextEncoder();
         const frames = [
           { delta: { role: "assistant" }, finish: null },
-          ...turn.chunks.map(content => ({ delta: { content }, finish: null })),
-          { delta: {}, finish: "stop" },
+          ...turn.chunks.map(content => ({
+            delta: turn.thinking ? { reasoning_content: content } : { content }, finish: null,
+          })),
+          { delta: {}, finish: turn.finish ?? "stop" },
         ];
         const stream = new ReadableStream({
           async start(controller) {
@@ -148,6 +166,7 @@ function fixture(root: string, opts: Options) {
               controller.enqueue(enc.encode("data: " + JSON.stringify({
                 id: "chatcmpl-live", object: "chat.completion.chunk", model: "probe", created: 1700000000,
                 choices: [{ index: 0, delta: f.delta, finish_reason: f.finish }],
+                ...(f.finish && turn.usage ? { usage: turn.usage } : {}),
               }) + "\n\n"));
               const gate = turn.gates?.find(g => g.after + 1 === i);
               if (gate) {
@@ -184,10 +203,12 @@ function fixture(root: string, opts: Options) {
   });
   writeFileSync(join(agent, "models.json"), JSON.stringify({ providers: { local: {
     api: "openai-completions", apiKey: "local", baseUrl: "http://127.0.0.1:" + server.port + "/v1",
-    models: [{ id: "probe", name: "Probe", input: ["text", "image"], contextWindow: 128000, maxTokens: 4096 },
+    models: [{ id: "probe", name: "Probe", input: ["text", "image"], contextWindow: 128000, maxTokens: 4096,
+      ...(opts.reasoning ? { reasoning: true } : {}), ...(opts.probeCost ? { cost: opts.probeCost } : {}) },
       ...(opts.models ? ["amber", "azure", "plum"].map(id => ({
         id, name: id === "azure" ? "Ocean Blue" : id, contextWindow: 1000000, maxTokens: 4096,
-      })) : [])],
+      })) : []),
+      ...(opts.extraModels ?? []).map(model => ({ contextWindow: 1000000, maxTokens: 4096, ...model }))],
   } } }));
   return {
     root, sessions, env, cmd, calls: () => calls, stop: () => server.stop(true),
@@ -1996,6 +2017,368 @@ await liveEditor("batch3.mouse.click-toggles-settings-row [#25330]", {}, async (
   s.send(esc);
   await s.gone("── Settings ");
   assert.equal(f.calls(), 0);
+});
+
+const catalogPath = "accounts/fireworks/models/";
+const rankingModels = [
+  { id: "mistral-small-2603", name: "Mistral Small 4" },
+  { id: "openai/gpt-oss-120b", name: "OpenAI: gpt-oss-120b" },
+  { id: "gemini-3.1-flash-lite-image", name: "Nano Banana 2 Lite" },
+  { id: "openrouter/o-p-u-s" },
+  { id: "openrouter/opus-4.1" },
+  { id: "opus-4-1" },
+  { id: catalogPath + "deepseek-v4-flash-0731" },
+  { id: catalogPath + "kimi-k3" },
+  { id: "accounts/fireworks/routers/firerouter", name: "FireRouter" },
+];
+const modelRows = (pane: string) => pane.split("\n").filter(row => row.includes("[local]"));
+
+await liveEditor("batch4.model.hides-redundant-display-name [#20265]", {
+  extraModels: rankingModels,
+}, async (s, f) => {
+  await openMenu(s, "/model", "Model Selector");
+  s.send("gpt-oss");
+  const pane = await s.see("→   openai/gpt-oss-120b [local]");
+  assert(!pane.includes("OpenAI: gpt-oss-120b"), pane);
+  assert.equal(f.calls(), 0);
+  s.send(esc);
+  await s.gone("Model Selector");
+});
+
+for (const [name, query, id, label] of [
+  ["shows-distinct-name [#20266]", "Nano Banana", "gemini-3.1-flash-lite-image", "Nano Banana 2 Lite"],
+  ["requires-whole-single-character-token [#20267]", "Mistral Small 4", "mistral-small-2603", "Mistral Small 4"],
+] as const) {
+  await liveEditor("batch4.model." + name, { extraModels: rankingModels }, async (s, f) => {
+    await openMenu(s, "/model", "Model Selector");
+    s.send(query);
+    await s.see("→   " + id + " [local]");
+    await s.see("Model Name: " + label);
+    s.send("\r");
+    await s.see("Switched model to local/" + id);
+    assert.equal(f.calls(), 0);
+  });
+}
+
+await liveEditor("batch4.model.contiguous-query-outranks-scattered-characters [#20268]", {
+  extraModels: rankingModels,
+}, async (s, f) => {
+  await openMenu(s, "/model", "Model Selector");
+  s.send("opus");
+  const pane = await s.see("openrouter/o-p-u-s [local]");
+  assert.deepEqual(modelRows(pane).slice(0, 2).map(row => row.match(/\S+(?= \[local\])/u)?.[0]).sort(),
+    ["openrouter/opus-4.1", "opus-4-1"]);
+  s.send(esc);
+  await s.gone("Model Selector");
+  assert.equal(f.calls(), 0);
+});
+
+await liveEditor("batch4.model.query-outranks-shared-provider-prefix [#20269]", {
+  extraModels: rankingModels,
+}, async (s, f) => {
+  await openMenu(s, "/model", "Model Selector");
+  s.send("firerouter");
+  await s.see("→   accounts/fireworks/routers/firerouter [local]");
+  s.send("\r");
+  await s.see("Switched model to local/accounts/fireworks/routers/firerouter");
+  assert.equal(f.calls(), 0);
+});
+
+await liveEditor("batch4.scoped-models.search-selects-best-match-after-navigation [#20931]", {
+  extraModels: [
+    { id: "gpt-4o" }, { id: "gpt-4o-mini" }, { id: "gemini" },
+  ],
+}, async (s, f) => {
+  await openMenu(s, "/scoped-models", scopedModelTitle);
+  s.send("\x01");
+  await s.see("all enabled");
+  s.send(down.repeat(3));
+  await s.see("→ ✓ gemini [local]");
+  s.send("gpt-4o");
+  await s.see("→ ✓ gpt-4o [local]");
+  s.send("\r");
+  const pane = await s.see("→   gpt-4o [local]");
+  assert(pane.includes("✓ gpt-4o-mini [local]"), pane);
+  assert.equal(f.calls(), 0);
+  s.send(esc);
+  await s.gone(scopedModelTitle);
+});
+
+for (const [name, draft, keys, confirm] of [
+  ["ctrl-backspace-edits-search [#21111]", "orchix", csi + "127;5u", false],
+  ["ctrl-d-confirms-delete-with-search [#21112]", "iris", "\x04", true],
+  ["ctrl-backspace-confirms-delete-without-search [#21113]", "", csi + "127;5u", true],
+] as const) {
+  await liveEditor("batch4.resume." + name, { sessions: true }, async (s, f) => {
+    await openMenu(s, "/resume", "Resume Session");
+    await s.see("→ orchid");
+    if (draft) {
+      s.send(draft);
+      await s.see("> " + draft);
+    }
+    s.send(keys);
+    const target = draft === "iris" ? "iris" : "orchid";
+    if (confirm) {
+      const confirmation = await s.see("Delete session");
+      assert(confirmation.split("\n").some(row => row.includes("Delete session") && row.includes(target)), confirmation);
+      if (draft) {
+        s.send(esc);
+        await s.gone("Delete session");
+        await s.see("> " + draft);
+      } else {
+        s.send("\r");
+        await s.gone("→ orchid");
+        await s.see("→ iris");
+      }
+    } else {
+      const edited = await s.see("→ orchid");
+      assert(!edited.includes("Delete session"), edited);
+    }
+    assert.equal(existsSync(join(f.sessions, "orchid.jsonl")), Boolean(draft));
+    assert(existsSync(join(f.sessions, "iris.jsonl")));
+    assert.equal(f.calls(), 0);
+    s.send(esc);
+    await s.gone("Resume Session");
+  });
+}
+
+for (const [name, keys, submit, hint] of [
+  ["rename-prefilled-name-with-enter [#21122]", undefined, "\r", "enter to save"],
+  ["rename-hint-follows-input-submit-binding [#21123]", { "tui.input.submit": ["ctrl+s"] }, "\x13", "ctrl+s to save"],
+] satisfies [string, Options["keys"], string, string][]) {
+  await liveEditor("batch4.resume." + name, { sessions: true, keys }, async (s, f) => {
+    await openMenu(s, "/resume", "Resume Session");
+    s.send("iris");
+    await s.see("→ iris");
+    s.send("\x12");
+    const pane = await s.see("Rename: iris");
+    assert(pane.includes("Rename Session") && !pane.includes("Resume Session"), pane);
+    assert(pane.toLowerCase().includes(hint), pane);
+    s.send("X" + submit);
+    await s.see("Resume Session");
+    const renamed = await until(() => readFileSync(join(f.sessions, "iris.jsonl"), "utf8"), '"name":"irisX"');
+    assert.equal(JSON.parse(renamed.trim().split("\n").at(-1)!).name, "irisX");
+    assert.equal(f.calls(), 0);
+    s.send(esc);
+    await s.gone("Resume Session");
+  });
+}
+
+for (const [name, preserve] of [
+  ["query-resets-to-best-match-after-scrolling [#21139]", false],
+  ["cursor-motion-preserves-filtered-selection [#21140]", true],
+] as const) {
+  await liveEditor("batch4.resume." + name, {
+    sessions: true, sessionNames: { orchid: "fix login", iris: "fix logout" },
+  }, async (s, f) => {
+    await openMenu(s, "/resume", "Resume Session");
+    await s.see("→ fix login");
+    s.send(preserve ? "fix" + down : down);
+    await s.see("→ fix logout");
+    s.send(preserve ? left + "\r" : "fix\r");
+    await s.gone("Resume Session");
+    const selected = await s.see("~ • fix " + (preserve ? "logout" : "login"));
+    assert(!selected.includes("~ • fix " + (preserve ? "login" : "logout")), selected);
+    assert.equal(f.calls(), 0);
+  });
+}
+
+const selectedSetting = (s: Screen) =>
+  s.read().split("\n").find(row => row.trimStart().startsWith("→ "))?.trim().replaceAll(/ {2,}/g, " ") ?? "";
+
+await liveEditor("batch4.settings.cycles-fullscreen-options [#21219]", {
+  settings: { fullscreenWheelScrollLines: 7 },
+}, async (s, f) => {
+  for (const [label, values] of [
+    ["Fullscreen exit output", ["transcript", "resume-hint", "transcript"]],
+    ["Fullscreen scrollbar", ["auto", "always", "hidden", "auto"]],
+    ["Fullscreen copy on select", ["true", "false", "true"]],
+    ["Fullscreen wheel scrolling", ["7", "10", "auto", "1"]],
+  ] as const) {
+    await openMenu(s, "/settings", "Settings");
+    s.send(label);
+    for (const [index, value] of values.entries()) {
+      if (index) s.send("\r");
+      await until(() => selectedSetting(s) + "\n", "→ " + label + " " + value + "\n");
+    }
+    s.send(esc);
+    await s.gone("── Settings ");
+  }
+  assert.equal(f.calls(), 0);
+});
+
+await liveEditor("batch4.settings.cycles-share-destinations [#21220]", {}, async (s, f) => {
+  await openMenu(s, "/settings", "Settings");
+  s.send("Share destination");
+  for (const [index, value] of ["auto", "gist", "radius", "auto"].entries()) {
+    if (index) s.send("\r");
+    await until(() => selectedSetting(s) + "\n", "→ Share destination " + value + "\n");
+  }
+  assert.equal(f.calls(), 0);
+  s.send(esc);
+  await s.gone("── Settings ");
+});
+
+await liveEditor("batch4.thinking.current-marker-survives-navigation [#21920]", {
+  reasoning: true, args: ["--thinking", "medium"],
+}, async (s, f) => {
+  await openMenu(s, "/thinking", "Thinking Level");
+  await s.see("→ ✓ medium");
+  s.send(down);
+  const pane = await s.see("→   high");
+  assert(pane.includes("  ✓ medium") && !pane.includes("→ ✓ high"), pane);
+  s.send(esc);
+  await s.gone("Thinking Level");
+  assert.equal(f.calls(), 0);
+});
+
+await liveEditor("batch4.thinking.save-follows-configured-binding [#21921]", {
+  reasoning: true, args: ["--thinking", "medium"], keys: { "app.thinking.save": ["ctrl+r"] },
+}, async (s, f) => {
+  await openMenu(s, "/thinking", "Thinking Level");
+  await s.see("Ctrl+R to set as default");
+  const settingsPath = join(f.root, "agent", "settings.json");
+  s.send(down + "\x13");
+  await s.see("→   high");
+  assert(!readFileSync(settingsPath, "utf8").includes('"high"'));
+  s.send("\x12");
+  await until(() => {
+    const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+    return String(settings.defaultThinkingLevel);
+  }, "high");
+  if (s.read().includes("Thinking Level")) {
+    s.send(esc);
+    await s.gone("Thinking Level");
+  }
+  assert.equal(f.calls(), 0);
+});
+
+await run("batch4.footer.abbreviates-home-and-descendants [#19716]", {
+  files: ["project/fixture.txt"],
+}, async f => {
+  for (const [relative, footer] of [["", "~"], ["project", "~/project"]]) {
+    const s = screen({ ...f, cmd: [...f.cmd, "--cwd", join(f.root, relative)] });
+    s.start();
+    try {
+      await s.see("local/probe");
+      const rows = s.read().trimEnd().split("\n");
+      assert.equal(rows.at(-2)?.trim(), footer);
+    } finally { s.stop(); }
+  }
+  assert.equal(f.calls(), 0);
+});
+
+await liveEditor("batch4.footer.updates-usage-when-a-turn-is-appended [#19721]", {
+  probeCost: { input: 50000, output: 0, cacheRead: 0, cacheWrite: 0 },
+  turns: ["USAGE-ONE", "USAGE-TWO"].map(text => ({
+    chunks: [text], usage: { prompt_tokens: 10, completion_tokens: 1 },
+  })),
+}, async (s, f) => {
+  s.send("usage sample one\r");
+  await s.see("USAGE-ONE");
+  const first = await s.see("$0.500");
+  assert.match(first.trimEnd().split("\n").at(-1)!, /↑10 .*↓1 .*\$0\.500/);
+  s.send("usage sample two\r");
+  await s.see("USAGE-TWO");
+  const second = await s.see("$1.000");
+  assert.match(second.trimEnd().split("\n").at(-1)!, /↑20 .*↓2 .*\$1\.000/);
+  assert.equal(f.calls(), 2);
+});
+
+await liveEditor("batch4.footer.displays-cache-hit-rate [#19722]", {
+  turns: [{
+    chunks: ["CACHE-USAGE"],
+    usage: { prompt_tokens: 200, completion_tokens: 10, prompt_tokens_details: { cached_tokens: 50, cache_write_tokens: 50 } },
+  }],
+}, async (s, f) => {
+  s.send("cache usage sample\r");
+  await s.see("CACHE-USAGE");
+  const pane = await s.see("CH25.0%");
+  assert.match(pane.trimEnd().split("\n").at(-1)!, /R50 W50 CH25\.0%/);
+  assert.equal(f.calls(), 1);
+});
+
+await liveEditor("batch4.assistant.length-stop-uses-neutral-wording [#19144]", {
+  reasoning: true, settings: { hideThinkingBlock: true, compaction: { enabled: false } },
+  turns: [{ chunks: ["Unfinished reasoning"], thinking: true, finish: "length" }],
+}, async (s, f) => {
+  s.send("request a response\r");
+  const pane = await s.see("Response was truncated before completion.");
+  assert(pane.includes("Thinking...") && !pane.includes("Unfinished reasoning"), pane);
+  assert.equal(f.calls(), 1);
+});
+
+await liveEditor("batch4.assistant.compaction-summary-toggles-on-click [#19351]", {
+  turns: ["Reply one", "Reply two", "Reply three", "Hidden compaction details"],
+}, async (s, f) => {
+  const sessionFiles = new Bun.Glob("*.jsonl");
+  for (const [i, reply] of ["Reply one", "Reply two", "Reply three"].entries()) {
+    s.send("Prompt " + i + "\r");
+    await s.see(reply);
+    await until(() => {
+      const paths = sessionFiles.scanSync({ cwd: f.sessions, absolute: true });
+      return Array.from(paths, path => readFileSync(path, "utf8")).join("\n");
+    }, JSON.stringify(reply));
+    await s.see("> Message mito…");
+  }
+  s.send("/compact\r");
+  const label = "[compaction] Compacted from";
+  const pane = await s.see(label);
+  assert(!pane.includes("Hidden compaction details"), pane);
+  s.send(mouse(s.row(label)));
+  await s.see("Hidden compaction details");
+  s.send(mouse(s.row(label)));
+  await s.gone("Hidden compaction details");
+  assert.equal(f.calls(), 4);
+});
+
+const programStatus = (state: string) => esc + "]7501;state=" + state;
+await direct("batch4.status.reports-idle-working-and-done [#20658]", {
+  env: { PI_PROGRAM_STATUS: "1" }, turns: [{ chunks: ["STATUS-WORKING", "STATUS-FINISHED"] }],
+}, async p => {
+  await p.see(programStatus("idle:app=pi"));
+  const start = p.raw().length;
+  p.send("status probe\r");
+  await p.see("STATUS-FINISHED");
+  const statuses = await until(() => p.raw().slice(start), programStatus("done:app=pi"));
+  assert.match(statuses, /\x1b\]7501;state=working:app=pi[\s\S]*\x1b\]7501;state=done:app=pi/);
+  await p.quit();
+});
+
+await liveEditor("batch4.theme.uses-theme-name-from-file-content [#21912]", {
+  files: { "agent/themes/different-file-name.json": JSON.stringify({
+    name: "catalog-theme-label", colors: { text: "#aabbcc" },
+  }) },
+}, async (s, f) => {
+  await openMenu(s, "/theme", "Theme Selector");
+  const pane = await s.see("catalog-theme-label");
+  assert(!pane.includes("different-file-name"), pane);
+  s.send(esc);
+  await s.gone("Theme Selector");
+  assert.equal(f.calls(), 0);
+});
+
+await run("batch4.theme.uses-terminal-color-capability [#21907]", { theme: "dark" }, async f => {
+  for (const [colorterm, foreground] of [["", "38;5;"], ["truecolor", "38;2;"]]) {
+    let output = "";
+    const decoder = new TextDecoder();
+    const proc = Bun.spawn(f.cmd, {
+      cwd: f.root, env: { ...f.env, COLORTERM: colorterm },
+      terminal: { cols: 100, rows: 32, data(_, data) { output += decoder.decode(data, { stream: true }); } },
+    });
+    const term = proc.terminal!;
+    try {
+      const frame = await until(() => output, "local/probe");
+      assert(frame.includes(foreground), JSON.stringify(frame));
+      term.write("\x04");
+      await until(() => proc.exitCode === null ? "running" : "exited after Ctrl-D", "exited after Ctrl-D");
+      assert.equal(await proc.exited, 0);
+    } finally {
+      if (proc.exitCode === null) proc.kill(9);
+      term.close();
+      await proc.exited;
+    }
+  }
 });
 
 assert(passed + failed > 0, "filter matched no tests");
