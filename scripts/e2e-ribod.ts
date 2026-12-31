@@ -14,6 +14,7 @@
  */
 
 import { Database } from "bun:sqlite";
+import { deepStrictEqual as deepEqual } from "node:assert";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -8449,6 +8450,225 @@ async function main() {
         const moved = JSON.parse((await peer.call(agent.holdId, 2, { location: { machine: "local", folder: typed } }))!);
         assert(moved.machine === initial.machine && moved.folder === initial.folder, JSON.stringify(moved));
         await peer.waitForMember<typeof initial>(agent.holdId, 2, location => location.folder === folder);
+      }),
+    );
+
+    interface PromptProject extends ParityFixture {
+      root: string;
+      work: string;
+      params: { workspace: string; machine: string; folder: string };
+    }
+
+    async function withPromptProject(check: (fixture: PromptProject) => Promise<void>) {
+      await withParityFixture(async fixture => {
+        const { peer, home } = fixture;
+        const root = dirname(home);
+        const work = join(root, "work");
+        const piConfig = join(home, ".config/pi");
+        mkdirSync(piConfig, { recursive: true });
+        chmodSync(piConfig, 0o755);
+        mkdirSync(work);
+        const parent = await peer.hold("pi.things.workspace", { workspace: "home" });
+        const { workspace } = JSON.parse((await peer.call(parent.holdId, 2, {
+          kind: "pi.coding.project", name: "webshop", input: { machine: "local", folder: work },
+        }))!) as { workspace: string };
+        await check({ ...fixture, root, work, params: { workspace, machine: "local", folder: work } });
+      });
+    }
+
+    function putPromptFile(path: string, content: string) {
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, content);
+      return path;
+    }
+
+    type FoundAgents = { kind: "found"; files: { path: string; source: string; same: number }[] };
+    type FoundSkills = { kind: "found"; skills: { name: string }[]; skipped: { path: string; source: string }[] };
+    type FoundTemplates = { kind: "found"; templates: {
+      name: string; path: string; source: string; description: string; argumentHint?: string;
+    }[] };
+
+    async function withAgentsFiles(
+      check: (fixture: PromptProject & { global: string; workFile: string }) => Promise<void>,
+    ) {
+      await withPromptProject(async fixture => {
+        const global = putPromptFile(join(fixture.home, ".config/pi/AGENTS.md"), "Answer briefly.");
+        const workFile = putPromptFile(join(fixture.work, "AGENTS.md"), "Use npm.");
+        await check({ ...fixture, global, workFile });
+      });
+    }
+
+    function fixtureAgents(value: FoundAgents, root: string) {
+      assert(value.kind === "found", JSON.stringify(value));
+      return value.files.filter(file => file.path.startsWith(root + "/"));
+    }
+
+    await run("[#3827] A missing working folder still lists the global and existing ancestor AGENTS files", () =>
+      withAgentsFiles(async ({ peer, params, root, work, global, workFile }) => {
+        const hold = await peer.hold("pi.prompt.agents-files-list", { ...params, folder: join(work, "gone") });
+        deepEqual(fixtureAgents(peer.getMember<FoundAgents>(hold.holdId, 0), root).map(file => file.path), [global, workFile]);
+      }),
+    );
+
+    await run("[#3830] The AGENTS files list gives global and working files in prompt order with their switches", () =>
+      withAgentsFiles(async ({ peer, params, root, global, workFile }) => {
+        const hold = await peer.hold("pi.prompt.agents-files-list", params);
+        const files = fixtureAgents(peer.getMember<FoundAgents>(hold.holdId, 0), root);
+        deepEqual(files.map(({ path, source }) => [path, source]), [[global, "serverGlobal"], [workFile, "workingFolder"]]);
+      }),
+    );
+
+    await run("[#3831] The AGENTS files list picks the first filename in each folder", () =>
+      withAgentsFiles(async ({ peer, params, root, work, workFile }) => {
+        const fallback = putPromptFile(join(root, "CLAUDE.md"), "Be brief.");
+        const shadowed = putPromptFile(join(work, "CLAUDE.md"), "Be kind.");
+        const hold = await peer.hold("pi.prompt.agents-files-list", params);
+        const paths = fixtureAgents(peer.getMember<FoundAgents>(hold.holdId, 0), root).map(file => file.path);
+        assert(paths.includes(fallback) && paths.includes(workFile) && !paths.includes(shadowed), JSON.stringify(paths));
+      }),
+    );
+
+    await run("[#3832] The AGENTS files list leaves out an empty file", () =>
+      withAgentsFiles(async ({ peer, params, root, global, workFile }) => {
+        putPromptFile(join(root, "AGENTS.md"), "");
+        const hold = await peer.hold("pi.prompt.agents-files-list", params);
+        deepEqual(fixtureAgents(peer.getMember<FoundAgents>(hold.holdId, 0), root).map(file => file.path), [global, workFile]);
+      }),
+    );
+
+    await run("[#3833] Creating an ancestor AGENTS file updates the same hold in prompt order", () =>
+      withAgentsFiles(async ({ peer, params, root, global, workFile }) => {
+        const hold = await peer.hold("pi.prompt.agents-files-list", params);
+        deepEqual(fixtureAgents(peer.getMember<FoundAgents>(hold.holdId, 0), root).map(file => file.path), [global, workFile]);
+        const added = putPromptFile(join(root, "AGENTS.md"), "Use tabs.");
+        const updated = await peer.waitForMember<FoundAgents>(hold.holdId, 0,
+          value => value.kind === "found" && value.files.some(file => file.path === added));
+        deepEqual(fixtureAgents(updated, root).map(file => file.path), [global, added, workFile]);
+      }),
+    );
+
+    async function checkAgentsFileDropped(edit: (path: string) => void) {
+      await withAgentsFiles(async ({ peer, params, root, global, workFile }) => {
+        const hold = await peer.hold("pi.prompt.agents-files-list", params);
+        deepEqual(fixtureAgents(peer.getMember<FoundAgents>(hold.holdId, 0), root).map(file => file.path), [global, workFile]);
+        edit(workFile);
+        const updated = await peer.waitForMember<FoundAgents>(hold.holdId, 0,
+          value => value.kind === "found" && value.files.every(file => file.path !== workFile));
+        deepEqual(fixtureAgents(updated, root).map(file => file.path), [global]);
+      });
+    }
+
+    await run("[#3834] Removing an AGENTS file drops it from the same hold", () =>
+      checkAgentsFileDropped(path => rmSync(path)),
+    );
+
+    await run("[#3835] Emptying an AGENTS file drops it from the same hold", () =>
+      checkAgentsFileDropped(path => writeFileSync(path, "")),
+    );
+
+    await run("[#3836] With no folder the AGENTS files list looks from the machine home", () =>
+      withAgentsFiles(async ({ peer, params, root, global }) => {
+        const hold = await peer.hold("pi.prompt.agents-files-list", { ...params, folder: "" });
+        const files = fixtureAgents(peer.getMember<FoundAgents>(hold.holdId, 0), root);
+        deepEqual(files.map(({ path, source }) => [path, source]), [[global, "serverGlobal"]]);
+      }),
+    );
+
+    async function promptTemplates({ peer, params }: PromptProject) {
+      const hold = await peer.hold("pi.prompt.templates-list", params);
+      const result = peer.getMember<FoundTemplates>(hold.holdId, 0);
+      assert(result.kind === "found", JSON.stringify(result));
+      return result.templates;
+    }
+
+    await run("[#4118] Prompt templates list project first and sort each folder by name", () =>
+      withPromptProject(async fixture => {
+        const { home, work } = fixture;
+        const b = putPromptFile(join(home, ".config/pi/prompts/b.md"), "Do it.");
+        const a = putPromptFile(join(home, ".config/pi/prompts/a.md"), "Do it.");
+        const review = putPromptFile(join(work, ".pi/prompts/review.md"), "Do it.");
+        deepEqual((await promptTemplates(fixture)).map(({ name, source, path }) => [name, source, path]),
+          [["review", "project", review], ["a", "user", a], ["b", "user", b]]);
+      }),
+    );
+
+    await run("[#4119] Prompt templates include only direct Markdown files", () =>
+      withPromptProject(async fixture => {
+        const dir = join(fixture.work, ".pi/prompts");
+        putPromptFile(join(dir, "top.md"), "Do it.");
+        putPromptFile(join(dir, "group/below.md"), "Do it.");
+        putPromptFile(join(dir, "notes.txt"), "Do it.");
+        deepEqual((await promptTemplates(fixture)).map(file => file.name), ["top"]);
+      }),
+    );
+
+    await run("[#4120] Prompt template symlinks retain the listed path", () =>
+      withPromptProject(async fixture => {
+        const real = putPromptFile(join(fixture.root, "elsewhere/linked.md"), "Do it.");
+        const dir = join(fixture.work, ".pi/prompts");
+        mkdirSync(dir, { recursive: true });
+        const linked = join(dir, "linked.md");
+        symlinkSync(real, linked);
+        deepEqual((await promptTemplates(fixture)).map(({ name, source, path }) => [name, source, path]),
+          [["linked", "project", linked]]);
+      }),
+    );
+
+    await run("[#4121] Prompt templates ignore Pi's own prompts and parent folders", () =>
+      withPromptProject(async fixture => {
+        putPromptFile(join(fixture.home, ".pi/agent/prompts/pi.md"), "Do it.");
+        putPromptFile(join(fixture.root, ".pi/prompts/above.md"), "Do it.");
+        deepEqual(await promptTemplates(fixture), []);
+      }),
+    );
+
+    await run("[#4122] Prompt template filenames, descriptions and argument hints appear on the wire", () =>
+      withPromptProject(async fixture => {
+        const dir = join(fixture.work, ".pi/prompts");
+        putPromptFile(join(dir, "review.md"), '---\ndescription: Reviews.\nargument-hint: "[focus]"\n---\nReview.\n');
+        putPromptFile(join(dir, "plain.md"), "Explain it.\n");
+        deepEqual((await promptTemplates(fixture)).map(({ name, description, argumentHint }) => [name, description, argumentHint]),
+          [["plain", "Explain it.", undefined], ["review", "Reviews.", "[focus]"]]);
+      }),
+    );
+
+    await run("[#4123] Prompt templates with the same name retain both sources, project first", () =>
+      withPromptProject(async fixture => {
+        const project = putPromptFile(join(fixture.work, ".pi/prompts/commit.md"), "The project's.\n");
+        const user = putPromptFile(join(fixture.home, ".config/pi/prompts/commit.md"), "The user's.\n");
+        deepEqual((await promptTemplates(fixture)).map(({ description, path }) => [description, path]),
+          [["The project's.", project], ["The user's.", user]]);
+      }),
+    );
+
+    await run("[#4016] The skills list reports a declared skill file without a description as skipped", () =>
+      withPromptProject(async ({ peer, params, work }) => {
+        const bare = putPromptFile(join(work, ".pi/skills/bare/SKILL.md"), "# No frontmatter\n");
+        const hold = await peer.hold("pi.prompt.skills-list", params);
+        deepEqual(peer.getMember<FoundSkills>(hold.holdId, 0),
+          { kind: "found", skills: [], skipped: [{ path: bare, source: "project" }] });
+      }),
+    );
+
+    const reviewSkill = "---\ndescription: The review skill.\n---\nDo it.\n";
+    await run("[#4017] Creating a skill updates an initially empty hold", () =>
+      withPromptProject(async ({ peer, params, work }) => {
+        const hold = await peer.hold("pi.prompt.skills-list", params);
+        deepEqual(peer.getMember<FoundSkills>(hold.holdId, 0), { kind: "found", skills: [], skipped: [] });
+        putPromptFile(join(work, ".pi/skills/review/SKILL.md"), reviewSkill);
+        await peer.waitForMember<FoundSkills>(hold.holdId, 0,
+          value => value.kind === "found" && value.skills.some(skill => skill.name === "review"));
+      }),
+    );
+
+    await run("[#4018] Removing a skill drops it from the same hold", () =>
+      withPromptProject(async ({ peer, params, work }) => {
+        const path = putPromptFile(join(work, ".pi/skills/review/SKILL.md"), reviewSkill);
+        const hold = await peer.hold("pi.prompt.skills-list", params);
+        const initial = peer.getMember<FoundSkills>(hold.holdId, 0);
+        assert(initial.kind === "found" && initial.skills.some(skill => skill.name === "review"), JSON.stringify(initial));
+        rmSync(dirname(path), { recursive: true });
+        await peer.waitForMember<FoundSkills>(hold.holdId, 0, value => value.kind === "found" && value.skills.length === 0);
       }),
     );
 
