@@ -125,6 +125,35 @@ static void apply_socket_timeouts(int fd, int32_t timeout_ms) {
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
+static void close_preserving_errno(int fd) {
+    int error = errno;
+    close(fd);
+    errno = error;
+}
+
+static int open_command_dir(char *path, uid_t uid, int *out) {
+    // A trailing slash would make the kernel follow a final symlink.
+    size_t len = strlen(path);
+    while (len > 1 && path[len - 1] == '/') {
+        path[--len] = '\0';
+    }
+    int fd = open(path, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return BP_NO_PI;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        close_preserving_errno(fd);
+        return BP_NO_PI;
+    }
+    if (st.st_uid != uid || (st.st_mode & 0077) != 0) {
+        close_preserving_errno(fd);
+        return BP_NOT_OWNERS;
+    }
+    *out = fd;
+    return BP_OK;
+}
+
 int32_t bp_unix_exchange(
     const uint8_t *dir_ptr, size_t dir_len,
     const uint8_t *sock_ptr, size_t sock_len,
@@ -145,59 +174,77 @@ int32_t bp_unix_exchange(
         return BP_UNEXPECTED;
     }
 
-    char sock_path[4096];
-    if (sock_ptr != NULL && sock_len > 0) {
-        if (copy_c_path(sock_ptr, sock_len, sock_path, sizeof(sock_path)) != 0) {
-            return BP_UNEXPECTED;
-        }
-    } else {
-        size_t trimmed = dir_len;
-        while (trimmed > 1 && dir_path[trimmed - 1] == '/') {
-            trimmed--;
-        }
-        int n = snprintf(sock_path, sizeof(sock_path), "%.*s/server.sock", (int)trimmed, dir_path);
-        if (n < 0 || (size_t)n >= sizeof(sock_path)) {
-            return BP_UNEXPECTED;
-        }
-    }
-
-    struct stat st;
-    if (stat(dir_path, &st) != 0) {
-        return BP_NO_PI;
-    }
-    if (!S_ISDIR(st.st_mode)) {
-        return BP_NO_PI;
-    }
     uid_t my_uid = getuid();
-    if (st.st_uid != my_uid || (st.st_mode & 0077) != 0) {
-        return BP_NOT_OWNERS;
+    int dir_fd;
+    int rc = open_command_dir(dir_path, my_uid, &dir_fd);
+    if (rc != BP_OK) {
+        return rc;
     }
 
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    size_t slen = strlen(sock_path);
-    if (slen == 0 || slen >= sizeof(addr.sun_path)) {
+    const uint8_t *name = (const uint8_t *)"server.sock";
+    size_t name_len = sizeof("server.sock") - 1;
+    if (sock_len > 0) {
+        // The override selects a different socket. Its parent must also be private
+        // and held open until connect, even when the path fits in sun_path.
+        close_preserving_errno(dir_fd);
+        if (sock_ptr == NULL) {
+            return BP_UNEXPECTED;
+        }
+        const uint8_t *slash = memrchr(sock_ptr, '/', sock_len);
+        if (slash == NULL) {
+            strcpy(dir_path, ".");
+            name = sock_ptr;
+        } else {
+            size_t parent_len = slash == sock_ptr ? 1 : (size_t)(slash - sock_ptr);
+            if (copy_c_path(sock_ptr, parent_len, dir_path, sizeof(dir_path)) != 0) {
+                return BP_UNEXPECTED;
+            }
+            name = slash + 1;
+        }
+        name_len = sock_len - (size_t)(name - sock_ptr);
+        rc = open_command_dir(dir_path, my_uid, &dir_fd);
+        if (rc != BP_OK) {
+            return rc;
+        }
+    }
+
+    // Resolve the socket relative to the verified inode for every connect.
+    // Without procfs, connect returns ENOENT and the exchange reports BP_NO_PI.
+    struct sockaddr_un addr = { .sun_family = AF_UNIX };
+    int prefix_len = snprintf(addr.sun_path, sizeof(addr.sun_path), "/proc/self/fd/%d/", dir_fd);
+    if (prefix_len < 0 || (size_t)prefix_len >= sizeof(addr.sun_path) ||
+        name_len >= sizeof(addr.sun_path) - (size_t)prefix_len ||
+        copy_c_path(name, name_len, addr.sun_path + prefix_len, sizeof(addr.sun_path) - (size_t)prefix_len) != 0) {
+        close_preserving_errno(dir_fd);
         return BP_UNEXPECTED;
     }
-    memcpy(addr.sun_path, sock_path, slen + 1);
+
+    // Only the verified directory's owner can replace this socket entry.
+    struct stat st;
+    if (fstatat(dir_fd, addr.sun_path + prefix_len, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISSOCK(st.st_mode)) {
+        close_preserving_errno(dir_fd);
+        return BP_NO_PI;
+    }
 
     int64_t deadline_ms = monotonic_ms() + (int64_t)timeout_ms;
 
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
+        close_preserving_errno(dir_fd);
         return BP_UNEXPECTED;
     }
     apply_socket_timeouts(fd, timeout_ms);
 
-    socklen_t addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + slen + 1);
-    if (connect(fd, (const struct sockaddr *)&addr, addr_len) != 0) {
-        int err = errno;
-        close(fd);
-        if (err == ENOENT || err == ECONNREFUSED || err == ENOTSOCK || err == ENOTDIR) {
+    socklen_t addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + (size_t)prefix_len + name_len + 1);
+    int connected = connect(fd, (const struct sockaddr *)&addr, addr_len);
+    int connect_error = errno;
+    close_preserving_errno(dir_fd);
+    if (connected != 0) {
+        close_preserving_errno(fd);
+        if (connect_error == ENOENT || connect_error == ECONNREFUSED || connect_error == ENOTSOCK || connect_error == ENOTDIR) {
             return BP_NO_PI;
         }
-        if (err == ETIMEDOUT || err == EAGAIN) {
+        if (connect_error == ETIMEDOUT || connect_error == EAGAIN) {
             return BP_SILENT;
         }
         return BP_UNEXPECTED;
