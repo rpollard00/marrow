@@ -223,6 +223,10 @@ function screen(f: Fixture) {
     resize: (width: number, height: number) => tmux("resize-window", "-x", String(width), "-y", String(height)),
     send: (keys: string) => tmux("send-keys", "-H", ...Array.from(Buffer.from(keys), b => b.toString(16))),
     see: (text: string) => until(read, text), gone: (text: string) => until(read, text, true),
+    cursorColumn: () => Number(tmux("display-message", "-p", "#{cursor_x}").trim()),
+    retainExitedPane: () => tmux("set-option", "remain-on-exit", "on"),
+    panePid: () => Number(tmux("display-message", "-p", "#{pane_pid}").trim()),
+    exitStatus: () => tmux("display-message", "-p", "#{?pane_dead,exited:#{pane_dead_status},running}").trim(),
     row: (text: string) => {
       const row = read().split("\n").findIndex(line => line.includes(text));
       assert(row >= 0, "missing row " + text);
@@ -1257,6 +1261,217 @@ await live("p9.compaction.settings-auto-compact-toggle", async s => {
   s.send("after-settings");
   await s.see("> after-settings");
 });
+
+await run("terminal.lifecycle.selects-alternate-screen-only-in-fullscreen [#19926]", {}, async f => {
+  for (const mode of ["regular", "fullscreen"]) {
+    let raw = "";
+    const decoder = new TextDecoder();
+    const proc = Bun.spawn([...f.cmd, "--tui-mode", mode], {
+      cwd: f.root, env: f.env,
+      terminal: { cols: 100, rows: 32, data(_, bytes) { raw += decoder.decode(bytes, { stream: true }); } },
+    });
+    const term = proc.terminal!;
+    try {
+      await until(() => raw, "local/probe");
+      const startup = raw;
+      const fullscreen = mode === "fullscreen";
+      assert.equal(startup.includes(csi + "?1049h"), fullscreen, mode);
+      for (const sequence of ["?25l", "?2004h", ">1u"]) {
+        assert(startup.includes(csi + sequence), mode + " missing startup " + sequence);
+      }
+
+      term.write("\x04"); // Ctrl+D on an empty prompt.
+      await until(() => proc.exitCode === null ? "running" : "exited", "exited");
+      assert.equal(await proc.exited, 0, mode);
+      const cleanup = await until(() => raw.slice(startup.length),
+        fullscreen ? csi + "?1049l" : csi + "0m" + csi + "?25h");
+      const restores = ["<u", "?2004l", "?25h"];
+      if (fullscreen) restores.push("?1049l");
+      let offset = 0;
+      for (const sequence of restores) {
+        const at = cleanup.indexOf(csi + sequence, offset);
+        assert(at >= 0, mode + " missing ordered cleanup " + sequence + " in " + JSON.stringify(cleanup));
+        offset = at + csi.length + sequence.length;
+      }
+      assert.equal(raw.split(csi + "?1049h").length - 1, Number(fullscreen), mode);
+      assert.equal(raw.split(csi + "?1049l").length - 1, Number(fullscreen), mode);
+      assert.equal(raw.split(csi + ">1u").length - 1, 1, mode);
+      assert.equal(raw.split(csi + "<u").length - 1, 1, mode);
+    } finally {
+      if (proc.exitCode === null) proc.kill(9);
+      await proc.exited;
+      term.close();
+    }
+  }
+});
+
+const liveEditor = (name: string, opts: Options, fn: (s: Screen, f: Fixture) => Promise<void>) =>
+  run(name, opts, async f => {
+    const s = screen(f);
+    s.start();
+    try {
+      s.retainExitedPane();
+      const pid = s.panePid();
+      assert(Number.isInteger(pid) && pid > 0, "expected the mito pane PID");
+      try {
+        await s.see("local/probe");
+        await fn(s, f);
+        s.send("\x04"); // The scenario leaves the editor empty and focused.
+        assert.equal(await until(s.exitStatus, "exited:"), "exited:0");
+      } finally {
+        if (s.exitStatus() === "running") {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== "ESRCH") throw err;
+          }
+          await until(s.exitStatus, "exited:");
+        }
+      }
+    } finally { s.stop(); }
+  });
+
+await liveEditor("editor.history.explicit-binding-precedes-model-cycling [#19469]", {
+  models: true,
+  turns: ["History response"],
+  keys: { "tui.editor.historyPrevious": ["ctrl+p"], "tui.editor.historyNext": ["ctrl+n"] },
+}, async (s, f) => {
+  s.send("previous prompt\r");
+  await s.see("History response");
+  s.send("draft");
+  await s.see("> draft");
+  s.send("\x10"); // Ctrl+P
+  await until(() => editorRows(s).join("\n"), "> previous prompt");
+  assert(s.read().includes("local/probe"));
+  assert(!s.read().includes("Switched model"));
+  s.send("\x0e"); // Ctrl+N
+  await s.see("> draft");
+  assert.equal(f.calls(), 1);
+  s.send("\x03"); // Clear the draft before exiting.
+  await s.gone("> draft");
+});
+
+const lineStart = "\x01", lineEnd = "\x05", killWord = "\x17", yank = "\x19";
+const killStart = "\x15", killEnd = "\x0b", killNext = esc + "d", yankPop = esc + "y";
+const undo = csi + "45;5u";
+
+// The model selector's search uses the same single-line widget as the upstream Input tests.
+// Each phase waits for the entire search field to match. Use the cursor column to distinguish
+// trailing input spaces from the overlay's padding, and type a witness after no-op shortcuts.
+const modelInputCases: [string, [keys: string, value: string][]][] = [
+  ["ascii-backward-word-boundaries [#25063]", [
+    ["foo.bar" + lineEnd + killWord, "foo."],
+    [lineStart + killEnd + "foo:bar" + lineEnd + killWord, "foo:"],
+  ]],
+  ["unicode-backward-word-boundaries [#25064]", [
+    ["你好世界。你好，世界" + lineEnd + killWord, "你好世界。你好，"],
+    [killWord, "你好世界。你好"],
+    [killWord, "你好世界。"],
+    [killWord, "你好世界"],
+    [killWord, "你好"],
+    [killWord, ""],
+  ]],
+  ["yank-empty-ring [#25067]", [
+    ["test", "test"],
+    [lineEnd + yank + "!", "test!"],
+  ]],
+  ["yank-pop-single-entry [#25070]", [
+    ["only", "only"],
+    [lineEnd + killWord, ""],
+    [yank, "only"],
+    [yankPop + "!", "only!"],
+  ]],
+  ["typing-breaks-kill-accumulation [#25072]", [
+    ["foo bar baz" + lineEnd + killWord, "foo bar "],
+    ["x", "foo bar x"],
+    [killWord, "foo bar "],
+    [yank, "foo bar x"],
+    [yankPop, "foo bar baz"],
+  ]],
+  ["typing-breaks-yank-pop-chain [#25073]", [
+    ["first", "first"],
+    [lineEnd + killWord, ""],
+    ["second", "second"],
+    [lineEnd + killWord, ""],
+    [yank, "second"],
+    ["x", "secondx"],
+    [yankPop + "!", "secondx!"],
+  ]],
+  ["restores-killed-line-suffix [#25075]", [
+    ["prefix|suffix" + lineStart + right.repeat(6) + killEnd, "prefix"],
+    [yank, "prefix|suffix"],
+  ]],
+  ["forward-kills-accumulate [#25076]", [
+    ["hello world test" + lineStart + killNext, " world test"],
+    [killNext, " test"],
+    [yank, "hello world test"],
+  ]],
+  ["ascii-forward-word-boundaries [#25077]", [
+    ["foo.bar baz" + lineStart + killNext, ".bar baz"],
+    [killNext, "bar baz"],
+    [killNext, " baz"],
+  ]],
+  ["undo-backspace [#25084]", [
+    ["hello\x7f", "hell"],
+    [undo, "hello"],
+  ]],
+  ["undo-forward-delete [#25085]", [
+    ["hello" + lineStart + right + csi + "3~", "hllo"],
+    [undo, "hello"],
+  ]],
+  ["undo-backward-word-kill [#25086]", [
+    ["hello world" + killWord, "hello "],
+    [undo, "hello world"],
+  ]],
+  ["undo-kill-to-line-end [#25087]", [
+    ["hello world" + lineStart + right.repeat(6) + killEnd, "hello "],
+    [undo, "hello world"],
+  ]],
+  ["undo-kill-to-line-start [#25088]", [
+    ["hello world" + lineStart + right.repeat(6) + killStart, "world"],
+    [undo, "hello world"],
+  ]],
+  ["undo-yank [#25089]", [
+    ["hello ", "hello "],
+    [killWord, ""],
+    [yank, "hello "],
+    [undo, ""],
+  ]],
+  ["undo-forward-word-kill [#25091]", [
+    ["hello world" + lineStart + killNext, " world"],
+    [undo, "hello world"],
+  ]],
+  ["movement-breaks-typing-undo-group [#25092]", [
+    ["abc" + lineStart + lineEnd + "de", "abcde"],
+    [undo, "abc"],
+    [undo, ""],
+  ]],
+];
+
+for (const [name, steps] of modelInputCases) {
+  await liveEditor("editor.model-search." + name, {
+    keys: { "app.models.save": ["ctrl+s"] }, turns: [],
+  }, async (s, f) => {
+    await openMenu(s, "/model", "Model Selector");
+    await s.see("Type to filter models...");
+    for (const [keys, value] of steps) {
+      s.send(keys);
+      const expected = value === "" ? "Type to filter models..." : value.trimEnd();
+      await until(() => {
+        const pane = s.read();
+        const rows = pane.split("\n");
+        const heading = rows.findIndex(row => row.includes("Model Selector"));
+        const field = heading >= 0 ? rows[heading + 2] : undefined;
+        if (field?.startsWith("  > ") && field.slice(4).trimEnd() === expected &&
+            (!value.endsWith(" ") || s.cursorColumn() === 4 + value.length)) return "matched search value";
+        return "waiting for search value " + JSON.stringify(value) + "\n" + pane;
+      }, "matched search value");
+    }
+    assert.equal(f.calls(), 0);
+    s.send(esc);
+    await s.gone("Model Selector");
+  });
+}
 
 assert(passed + failed > 0, "filter matched no tests");
 console.log("[e2e-mito-tui-pty] " + passed + " passed, " + failed + " failed, 0 skipped (" + (passed + failed) + " total)");
