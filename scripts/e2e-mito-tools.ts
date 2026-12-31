@@ -15,6 +15,7 @@
  */
 
 import { dlopen, FFIType } from "bun:ffi";
+import { deepStrictEqual } from "node:assert";
 import {
   appendFileSync,
   chmodSync,
@@ -975,6 +976,7 @@ async function runToolCalls(
   mock: ReturnType<typeof createMockOpenAIServer>,
   calls: ToolCallSpec[],
   options: { timeoutMs?: number; mode?: "print" | "json" } = {},
+  extraArgs: string[] = [],
 ): Promise<{
   code: number;
   stdout: string;
@@ -999,6 +1001,7 @@ async function runToolCalls(
     "all",
     "--no-session",
   ];
+  cliArgs.push(...extraArgs);
   if (mode === "json") {
     cliArgs.push("--mode", "json", "run-tools");
   } else {
@@ -1169,8 +1172,8 @@ async function runRpcAbortToolScenario(
   }
 }
 
-async function waitForFixture(ready: () => boolean, name: string): Promise<void> {
-  const deadline = performance.now() + 4000;
+async function waitForFixture(ready: () => boolean, name: string, timeoutMs = 4000): Promise<void> {
+  const deadline = performance.now() + timeoutMs;
   while (performance.now() < deadline) {
     if (ready()) return;
     await Bun.sleep(5);
@@ -1180,7 +1183,12 @@ async function waitForFixture(ready: () => boolean, name: string): Promise<void>
 
 // Pause one real filesystem operation so another process can act at a known
 // point in the tool call. The fixture still delegates each operation to libc.
-function pauseFileOperation(env: IsolatedEnv, operation: "rename" | "pread", target: string) {
+function pauseFileOperation(
+  env: IsolatedEnv,
+  operation: "rename" | "pread",
+  target: string,
+  readyTimeoutMs?: number,
+) {
   const source = join(env.cwd, "pause-io.c");
   const library = join(env.cwd, "pause-io.so");
   const started = join(env.cwd, "io-started");
@@ -1208,7 +1216,8 @@ static int wait_for_release(void) {
         return errno == EEXIST ? 0 : -1;
     close(fd);
 
-    for (int i = 0; i < 2500; i++) {
+    // Allow up to 30 seconds for the test to release a stuck operation.
+    for (int i = 0; i < 15000; i++) {
         if (access(getenv("MITO_TEST_IO_RELEASE"), F_OK) == 0)
             return 0;
         usleep(2000);
@@ -1264,7 +1273,7 @@ ssize_t pread(int fd, void *buf, size_t size, off_t offset) {
   env.env.MITO_TEST_IO_RELEASE = release;
   env.env.MITO_TEST_IO_LATER_READ = laterRead;
   return {
-    beforeAbort: () => waitForFixture(() => existsSync(started), operation),
+    beforeAbort: () => waitForFixture(() => existsSync(started), operation, readyTimeoutMs),
     afterAbort: () => writeFileSync(release, ""),
     assertNoLaterRead: () => assert(!existsSync(laterRead), "read consumed another chunk after cancellation"),
   };
@@ -1278,6 +1287,67 @@ function assertFileClosed(pid: number, path: string): void {
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     }
+  }
+}
+
+async function capturePreparedEdit(
+  bin: string,
+  env: IsolatedEnv,
+  mock: ReturnType<typeof createMockOpenAIServer>,
+  args: Record<string, unknown>,
+): Promise<unknown> {
+  const extension = join(env.cwd, "observe-edit.js");
+  const captured = join(env.cwd, "prepared-edit.json");
+  writeFileSync(extension, `
+    import { writeFileSync } from "node:fs";
+    export default function (pi) {
+      pi.on("tool_call", (event) => {
+        if (event.toolCallId === "observe_edit" && event.toolName === "edit") {
+          writeFileSync(${JSON.stringify(captured)}, JSON.stringify(event.input));
+          return { block: true, reason: "Observed prepared edit" };
+        }
+      });
+    }
+  `);
+  env.env.PI_BUN_BIN = process.execPath;
+  const result = await runToolCalls(
+    bin, env, mock, [{ id: "observe_edit", name: "edit", args }],
+    { mode: "json" }, ["--approve", "-e", extension],
+  );
+  const { event } = getToolEndDetails(result.jsonEvents, "observe_edit");
+  assert(event.isError === true && result.toolTextById.get("observe_edit") === "Observed prepared edit",
+    result.toolTextById.get("observe_edit") ?? "missing observation");
+  return JSON.parse(readFileSync(captured, "utf8"));
+}
+
+async function runShortUserBash(bin: string, env: IsolatedEnv): Promise<unknown> {
+  const proc = Bun.spawn(
+    [bin, "--provider", "local", "--model", "mock-model", "--no-session", "--mode", "rpc"],
+    { cwd: env.cwd, env: env.env, stdin: "pipe", stdout: "pipe", stderr: "inherit" },
+  );
+  const watchdog = setTimeout(() => proc.kill("SIGKILL"), 20_000);
+  try {
+    proc.stdin.write(JSON.stringify({ id: "user-bash", type: "bash", command: "echo done" }) + "\n");
+    let pending = "";
+    let response: Record<string, unknown> | undefined;
+    for await (const chunk of proc.stdout.pipeThrough(new TextDecoderStream())) {
+      const lines = (pending + chunk).split("\n");
+      pending = lines.pop() ?? "";
+      for (const line of lines) {
+        const event = JSON.parse(line);
+        if (event.type === "response" && event.id === "user-bash") {
+          assert(response === undefined, "duplicate user Bash response");
+          response = event;
+          proc.stdin.end();
+        }
+      }
+    }
+    assert(await proc.exited === 0 && response?.success === true, JSON.stringify(response));
+    return response.data;
+  } finally {
+    clearTimeout(watchdog);
+    if (proc.exitCode === null) proc.kill("SIGKILL");
+    await proc.exited;
   }
 }
 
@@ -5616,6 +5686,150 @@ async function main() {
       assert(dims?.width === 2000 && dims.height === 8, JSON.stringify(dims));
       assert(readFileSync(path).equals(jpeg), "original JPEG changed");
       return "baseline JPEG decoded and transmitted as a valid PNG";
+    });
+
+    await runScenario("[#19242] rpc_bash.short_output_is_not_truncated", async (env) => {
+      deepStrictEqual(await runShortUserBash(bin, env), {
+        output: "done\n",
+        exitCode: 0,
+        cancelled: false,
+        truncated: false,
+      });
+      return "user Bash returned its full output without a spill path";
+    });
+
+    await runScenario("[#19515] edit.public_parameters_omit_legacy_fields", async (env) => {
+      const { code, stderr, requests } = await runCliPrompt(bin, env, mock, ["inspect tool schema"]);
+      assert(code === 0 && requests.length === 1, stderr || "missing provider request");
+      const tools = requests[0].body.tools as Array<{
+        function: { name: string; parameters: { properties: Record<string, unknown> } };
+      }>;
+      const props = tools.find((tool) => tool.function?.name === "edit")?.function.parameters.properties;
+      assert(props && "path" in props && "edits" in props, "missing edit tool schema");
+      assert(!("oldText" in props) && !("newText" in props), JSON.stringify(props));
+      return "the provider received an edit schema without top-level legacy fields";
+    });
+
+    await runScenario("[#19516] edit.prepares_top_level_legacy_replacement", async (env) => {
+      const path = "file.txt";
+      const replacement = { oldText: "before", newText: "after" };
+      const actual = await capturePreparedEdit(bin, env, mock, { path, ...replacement });
+      deepStrictEqual(actual, { path, edits: [replacement] });
+      return "the extension received one canonical edit and no legacy fields";
+    });
+
+    await runScenario("[#19517] edit.prepares_legacy_replacement_after_existing_edits", async (env) => {
+      const path = "file.txt";
+      const first = { oldText: "a", newText: "b" };
+      const legacy = { oldText: "c", newText: "d" };
+      const actual = await capturePreparedEdit(bin, env, mock, { path, edits: [first], ...legacy });
+      deepStrictEqual(actual, { path, edits: [first, legacy] });
+      return "the extension received both replacements in order and no legacy fields";
+    });
+
+    await runScenario("[#19520] edit.executes_prepared_legacy_replacement", async (env) => {
+      const path = "legacy.txt";
+      const target = join(env.cwd, path);
+      writeFileSync(target, "before\n");
+      const { event } = await invoke(env, "edit", { path, oldText: "before", newText: "after" });
+      assert(event.isError === false, JSON.stringify(event));
+      deepStrictEqual((event.result as Record<string, unknown>).content, [
+        { type: "text", text: "Successfully replaced 1 block(s) in legacy.txt." },
+      ]);
+      assert(readFileSync(target, "utf8") === "after\n", "prepared edit did not update the file exactly");
+      return "the legacy edit produced the expected result block and file contents";
+    });
+
+    await runScenario("[#19521] edit.prepares_stringified_edits_as_an_array", async (env) => {
+      const path = "file.txt";
+      const edits = [{ oldText: "a", newText: "b" }];
+      const actual = await capturePreparedEdit(bin, env, mock, { path, edits: JSON.stringify(edits) });
+      deepStrictEqual(actual, { path, edits });
+      return "the extension received the parsed array";
+    });
+
+    await runScenario("[#19522] edit.leaves_invalid_edits_string_unchanged_before_validation", async (env) => {
+      const args = { path: "file.txt", edits: "not json" };
+      const target = join(env.cwd, args.path);
+      writeFileSync(target, "before\n");
+      const { event, text } = await invoke(env, "edit", args);
+      const marker = "\n\nReceived arguments:\n";
+      const start = text.indexOf(marker);
+      assert(event.isError === true && start >= 0 && text.startsWith('Validation failed for tool "edit":'), text);
+      deepStrictEqual(JSON.parse(text.slice(start + marker.length)), args);
+      assert(readFileSync(target, "utf8") === "before\n", "invalid input changed the file");
+      return "validation received the unchanged string and rejected the edit";
+    });
+
+    await runScenario("[#19538] bash.signal_delivered_by_command_reports_128_plus_signal", async (env) => {
+      for (const [signal, exitCode] of [["KILL", 137], ["TERM", 143]] as const) {
+        const { event, text, details } = await invoke(env, "bash", { command: `kill -${signal} $$` });
+        assert(
+          event.isError === true && text === `(no output)\n\nCommand exited with code ${exitCode}`,
+          `SIG${signal}: ${text}`,
+        );
+        assert(details?.truncation === undefined && details?.fullOutputPath === undefined, JSON.stringify(details));
+      }
+      return "SIGKILL and SIGTERM produced exit codes 137 and 143";
+    });
+
+    await runScenario("[#19681] mutqueue.parallel_edits_preserve_both_replacements", async (env) => {
+      const path = "parallel-edit.txt";
+      const target = join(env.cwd, path);
+      const disjoint = join(env.cwd, "disjoint.txt");
+      writeFileSync(target, "alpha\nbeta\ngamma\n");
+      const fixtureTimeoutMs = 15_000;
+      const pause = pauseFileOperation(env, "rename", path, fixtureTimeoutMs);
+      const result = runToolCalls(bin, env, mock, [{
+        id: "parallel_edits",
+        name: "codemode",
+        args: { code: `
+          const results = await Promise.all([
+            tools.edit({ path: ${JSON.stringify(path)}, edits: [{ oldText: "alpha", newText: "ALPHA" }] }),
+            tools.edit({ path: ${JSON.stringify(path)}, edits: [{ oldText: "beta", newText: "BETA" }] }),
+            tools.write({ path: "disjoint.txt", content: "finished" }),
+          ]);
+          return results;
+        ` },
+      }], { mode: "json", timeoutMs: 45_000 }, ["--codemode"]);
+      // Observe failures immediately while the fixture is waiting for the first rename.
+      void result.catch(() => {});
+      try {
+        await Promise.race([pause.beforeAbort(), result.then(() => {
+          throw new Error("the batch settled before the first edit reached its rename");
+        })]);
+        await waitForFixture(
+          () => existsSync(disjoint) && readFileSync(disjoint, "utf8") === "finished",
+          "parallel write",
+          fixtureTimeoutMs,
+        );
+      } finally {
+        pause.afterAbort();
+        await result.catch(() => {});
+      }
+      const outcome = await result;
+      const { event } = getToolEndDetails(outcome.jsonEvents, "parallel_edits");
+      const text = outcome.toolTextById.get("parallel_edits") ?? "";
+      assert(event.isError === false && text.match(/Successfully replaced 1 block\(s\)/g)?.length === 2, text);
+      assert(readFileSync(target, "utf8") === "ALPHA\nBETA\ngamma\n", "a parallel edit was lost");
+      return "concurrent built-in edits kept both changes while a separate mutation completed";
+    });
+
+    await runScenario("[#19687] mutqueue.unused_unresolvable_spellings_do_not_block_edit", async (env) => {
+      const loop = join(env.cwd, "meeting notes.md");
+      symlinkSync("meeting notes.md", loop);
+      const tooLongAlias = `${"a".repeat(250)} AM.x`;
+      for (const path of ["meeting\u3000notes.md", tooLongAlias]) {
+        const target = join(env.cwd, path);
+        writeFileSync(target, "before");
+        const { event, text } = await invoke(env, "edit", {
+          path, edits: [{ oldText: "before", newText: "after" }],
+        });
+        assert(event.isError === false, text);
+        assert(readFileSync(target, "utf8") === "after", `edit did not update ${path}`);
+      }
+      assert(readlinkSync(loop) === "meeting notes.md", "edit altered the unused symlink loop");
+      return "a symlink loop and a path component exceeding NAME_MAX were irrelevant to the edits";
     });
 
   } finally {
