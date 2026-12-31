@@ -34,6 +34,7 @@ interface ToolCallSpec {
 }
 
 interface MockTurn {
+  textChunkSize?: number;
   text?: string;
   reasoning?: string;
   toolCalls?: ToolCallSpec[];
@@ -239,6 +240,11 @@ function createMockOpenAIServer() {
                 if (!send(baseChunk({ content: `chunk-${i} ` }))) return;
                 captured.contentChunksSent++;
                 await Bun.sleep(delay);
+              }
+            } else if (turn.text && turn.textChunkSize) {
+              for (let offset = 0; offset < turn.text.length; offset += turn.textChunkSize) {
+                if (!send(baseChunk({ content: turn.text.slice(offset, offset + turn.textChunkSize) }))) return;
+                captured.contentChunksSent++;
               }
             } else if (turn.text) {
               const mid = Math.ceil(turn.text.length / 2);
@@ -3002,6 +3008,297 @@ printf 'BASH_FINISHED\\n'
       const events = parseJsonLines(readFileSync(capture, "utf8"));
       assert(events.length === 1 && events[0].type === "session_shutdown" && events[0].reason === "quit", JSON.stringify(events));
       return "the provider error reached stderr and shutdown ran once";
+    });
+
+    // Batch 4: Pi 1.12.0 CLI, print, export, and startup configuration.
+    const runPrint = (env: IsolatedEnv, args: string[]) =>
+      runLiveCommand(bin, ["--offline", "--no-mcp", "--no-extensions", "--print", ...args], env);
+
+    const writeModels = (directory: string, providers: Record<string, unknown>) => {
+      mkdirSync(directory, { recursive: true });
+      writeFileSync(join(directory, "models.json"), JSON.stringify({ providers }));
+    };
+    const localProvider = {
+      baseUrl: mock.baseUrl, api: "openai-completions", apiKey: "batch-fixture-key",
+      models: [{ id: "mock-model", reasoning: true }],
+    };
+    const printTurn = async (env: IsolatedEnv, args: string[]) => {
+      const priorRequests = mock.requests.length;
+      const result = await runPrint(env, args);
+      deepStrictEqual(result, { code: 0, stdout: "mock default response\n", stderr: "" });
+      assert(mock.requests.length === priorRequests + 1, "expected one new model request");
+      return mock.requests[priorRequests];
+    };
+    const rpcState = async (env: IsolatedEnv, args: string[], stderr = "") => {
+      const result = await runLiveCommand(bin, ["--offline", "--no-mcp", "--no-extensions", "--mode", "rpc", ...args],
+        env, '{"id":"batch-state","type":"get_state"}\n');
+      assert(result.code === 0 && result.stderr === stderr, JSON.stringify(result));
+      const state = parseJsonLines(result.stdout).find(event => event.id === "batch-state");
+      assert(state?.type === "response" && state.success === true, JSON.stringify(state));
+      return state.data as Record<string, unknown>;
+    };
+
+    // agent-dir-arg.test.ts
+    await runScenario("[#18974] Global agent-dir is consumed before subcommand and session dispatch", async (env) => {
+      const alternate = join(env.cwd, "alternate-agent");
+      writeModels(alternate, { local: localProvider });
+      const result = await runLiveCommand(bin, ["--agent-dir", "alternate-agent", "auth", "print-api-key", "--provider", "local"], env);
+      deepStrictEqual(result, { code: 0, stdout: "batch-fixture-key\n", stderr: "" });
+      const session = join(env.cwd, "override.jsonl");
+      const request = await printTurn(env, ["--session", session, "--agent-dir", "alternate-agent", "--provider", "local", "--model", "mock-model", "hello"]);
+      assert(existsSync(session) && request.headers.authorization === "Bearer batch-fixture-key", JSON.stringify(request.headers));
+      return "both dispatch paths used the override and print wrote the requested session";
+    });
+
+    await runScenario("[#18976] Relative and home-prefixed agent directories resolve at startup", async (env) => {
+      for (const fixture of [
+        { arg: "relative/agent", directory: join(env.cwd, "relative", "agent"), model: "relative-model" },
+        { arg: "~/custom-agent", directory: join(env.home, "custom-agent"), model: "home-model" },
+      ]) {
+        writeModels(fixture.directory, { local: { ...localProvider, models: [{ id: fixture.model }] } });
+        const result = await runLiveCommand(bin, ["--offline", "--agent-dir", fixture.arg, "--list-models"], env);
+        assert(result.code === 0 && result.stderr === "" && result.stdout.includes(fixture.model) &&
+          !result.stdout.includes("mock-model"), JSON.stringify(result));
+      }
+      return "each path selected the corresponding models.json";
+    });
+
+    await runScenario("[#18977] Agent-dir after the option terminator remains prompt text", async (env) => {
+      const request = await printTurn(env, ["--no-session", "--provider", "local", "--model", "mock-model", "--", "--agent-dir", "missing-agent"]);
+      deepStrictEqual(messageText(request, "user").join(" "), "--agent-dir missing-agent");
+      assert(request.headers.authorization === "Bearer test-key", JSON.stringify(request.headers));
+      return "the option-like text reached the original configured provider";
+    });
+
+    // args.test.ts
+    await runScenario("[#19055] --print sends one prompt and exits with the reply", async (env) => {
+      const request = await printTurn(env, ["--no-session", "--provider", "local", "--model", "mock-model", "Say done."]);
+      deepStrictEqual(messageText(request, "user"), ["Say done."]);
+      return "one prompt produced one plain-text reply";
+    });
+
+    await runScenario("[#19060] -c continues the most recent saved conversation", async (env) => {
+      const args = ["--session-dir", env.sessionsDir, "--provider", "local", "--model", "mock-model"];
+      await printTurn(env, [...args, "saved prompt"]);
+      const request = await printTurn(env, [...args, "-c", "follow-up"]);
+      deepStrictEqual(messageText(request, "user"), ["saved prompt", "follow-up"]);
+      deepStrictEqual(messageText(request, "assistant"), ["mock default response"]);
+      return "the request included both sides of the saved conversation";
+    });
+
+    await runScenario("[#19066] --system-prompt replaces the default instructions", async (env) => {
+      const args = ["--no-session", "--provider", "local", "--model", "mock-model"];
+      const baseline = messageText(await printTurn(env, [...args, "hello"]), "system").join("\n");
+      const custom = "You are a helpful assistant. Use short replies.";
+      const replaced = messageText(await printTurn(env, [...args, "--system-prompt", custom, "hello"]), "system").join("\n");
+      const defaultPersona = baseline.split("\n")[0];
+      assert(defaultPersona.length > 0 && replaced.startsWith(custom) && !replaced.includes(defaultPersona), replaced);
+      return "the custom instructions replaced the built-in prompt";
+    });
+
+    await runScenario("[#19067] --append-system-prompt keeps the built-in instructions", async (env) => {
+      const args = ["--no-session", "--provider", "local", "--model", "mock-model"];
+      const baseline = messageText(await printTurn(env, [...args, "hello"]), "system").join("\n");
+      const appended = messageText(await printTurn(env, [...args, "--append-system-prompt", "Additional context", "hello"]), "system").join("\n");
+      const addendum = "\n\n<addendum>\nAdditional context\n</addendum>";
+      assert(appended.includes(addendum), appended);
+      deepStrictEqual(appended.replace(addendum, ""), baseline);
+      return "the model received the original instructions followed by the addition";
+    });
+
+    await runScenario("[#19070] --session-id becomes the saved transcript ID", async (env) => {
+      await printTurn(env, ["--session-dir", env.sessionsDir, "--session-id", "orchestrated-session", "--provider", "local", "--model", "mock-model", "hello"]);
+      const files = [...new Bun.Glob("**/*.jsonl").scanSync({ cwd: env.sessionsDir, absolute: true })];
+      assert(files.length === 1, JSON.stringify(files));
+      const [header] = parseJsonLines(readFileSync(files[0], "utf8"));
+      assert(header?.type === "session" && header.id === "orchestrated-session", JSON.stringify(header));
+      return "the persisted session header retained the exact ID";
+    });
+
+    for (const fixture of [
+      { title: "[#19085] Missing session name reports a CLI error", args: ["--name"], error: "missing value for option '--name'" },
+      { title: "[#19115] Invalid TUI mode is rejected", args: ["--tui-mode", "other"], error: "invalid value 'other' for '--tui-mode' (expected regular|fullscreen)" },
+    ]) {
+      await runScenario(fixture.title, async (env) => {
+        const result = await runLiveCommand(bin, fixture.args, env);
+        assert(result.code === 2 && result.stdout === "" && result.stderr.includes(fixture.error), JSON.stringify(result));
+        assert(mock.requests.length === 0, "invalid arguments reached the model");
+        return "Mito rejected the argument and identified the option on stderr";
+      });
+    }
+
+    await runScenario("[#19082] -n names the session before the first prompt", async (env) => {
+      const state = await rpcState(env, ["--provider", "local", "--model", "mock-model", "-n", "quick-session"]);
+      assert(state.sessionName === "quick-session", JSON.stringify(state));
+      return "RPC state exposed the requested session name";
+    });
+
+    await runScenario("[#19087] --no-session prevents transcript persistence", async (env) => {
+      const args = ["--session-dir", env.sessionsDir, "--provider", "local", "--model", "mock-model"];
+      const files = new Bun.Glob("**/*.jsonl");
+      await printTurn(env, [...args, "--no-session", "ephemeral prompt"]);
+      deepStrictEqual([...files.scanSync({ cwd: env.sessionsDir })], []);
+      await printTurn(env, [...args, "persistent prompt"]);
+      assert([...files.scanSync({ cwd: env.sessionsDir })].length === 1, "control run did not persist a transcript");
+      return "only the control run created a transcript";
+    });
+
+    await runScenario("[#19107] -nc suppresses project context files", async (env) => {
+      const marker = "Project context fixture must be visible.";
+      writeFileSync(join(env.cwd, "AGENTS.md"), marker);
+      const args = ["--no-session", "--provider", "local", "--model", "mock-model", "--approve"];
+      const normal = await printTurn(env, [...args, "hello"]);
+      const disabled = await printTurn(env, [...args, "-nc", "hello"]);
+      assert(messageText(normal, "system").join("\n").includes(marker), JSON.stringify(normal.messages));
+      assert(!messageText(disabled, "system").join("\n").includes(marker), JSON.stringify(disabled.messages));
+      return "only the control request included the project context";
+    });
+
+    const toolNames = (request: CapturedRequest) =>
+      ((request.body.tools ?? []) as Array<{ function: { name: string } }>).map(tool => tool.function.name);
+    await runScenario("[#19128] -xt excludes every named tool", async (env) => {
+      const args = ["--no-session", "--provider", "local", "--model", "mock-model"];
+      const baseline = toolNames(await printTurn(env, [...args, "hello"]));
+      assert(baseline.includes("read") && baseline.includes("bash"), JSON.stringify(baseline));
+      const filtered = toolNames(await printTurn(env, [...args, "-xt", "read,bash", "hello"]));
+      deepStrictEqual(filtered, baseline.filter(name => name !== "read" && name !== "bash"));
+      return "both named tools were removed and every other tool stayed available";
+    });
+
+    // settings-manager.test.ts
+    await runScenario("[#21212] Global settings sessionDir controls the transcript path", async (env) => {
+      const directory = join(env.root, "global-sessions");
+      writeFileSync(join(env.agentDir, "settings.json"), JSON.stringify({ sessionDir: directory }));
+      const args = ["--provider", "local", "--model", "mock-model"];
+      const state = await rpcState(env, args);
+      assert(typeof state.sessionFile === "string" && dirname(state.sessionFile) === directory, JSON.stringify(state));
+      await printTurn(env, [...args, "save to the configured directory"]);
+      const files = [...new Bun.Glob("*.jsonl").scanSync({ cwd: directory, absolute: true })];
+      assert(files.length === 1 && readFileSync(files[0], "utf8").includes("save to the configured directory"),
+        JSON.stringify(files));
+      return "RPC and the persisted transcript used the exact configured directory";
+    });
+
+    // model-resolver.test.ts and model-registry.test.ts
+    await runScenario("[#20180] Explicit provider prefix is stripped once from an unlisted model ID", async (env) => {
+      const result = await runPrint(env, ["--no-session", "--provider", "local", "--model", "local/vendor/ghost-model", "hello"]);
+      deepStrictEqual(result, { code: 0, stdout: "mock default response\n",
+        stderr: 'Model "vendor/ghost-model" not found for provider "local". Using custom model id.\n' });
+      assert(mock.requests.length === 1, "expected one model request");
+      const [request] = mock.requests;
+      assert(request.body.model === "vendor/ghost-model" && request.headers.authorization === "Bearer test-key", JSON.stringify(request.body));
+      return "the request used the selected provider and retained the vendor prefix";
+    });
+
+    for (const fixture of [
+      { title: "[#20179] An unrecognized thinking suffix remains in the model ID", model: "mock-model:extended", flags: [], expected: "mock-model:extended", level: "off" },
+      { title: "[#20189] A valid thinking suffix selects the level for an explicit provider", model: "vendor/custom:high", flags: [], expected: "vendor/custom", level: "high" },
+      { title: "[#20190] Explicit thinking preserves the colon suffix as part of the model ID", model: "vendor/custom:high", flags: ["--thinking", "medium"], expected: "vendor/custom:high", level: "medium" },
+    ]) {
+      await runScenario(fixture.title, async (env) => {
+        const state = await rpcState(env, ["--no-session", "--provider", "local", "--model", fixture.model, ...fixture.flags],
+          `Model "${fixture.expected}" not found for provider "local". Using custom model id.\n`);
+        const model = state.model as Record<string, unknown>;
+        assert(model?.provider === "local" && model.id === fixture.expected && state.thinkingLevel === fixture.level, JSON.stringify(state));
+        return "RPC state reported the expected provider, model ID, and thinking level";
+      });
+    }
+
+    await runScenario("[#20108] A custom model can override its provider endpoint", async (env) => {
+      const modelUrl = mock.baseUrl.replace(/\/v1$/, "/model");
+      writeModels(env.agentDir, { local: { ...localProvider, models: [
+        { id: "model-endpoint", baseUrl: modelUrl }, { id: "provider-endpoint" },
+      ] } });
+      for (const [model, path] of [["model-endpoint", "/model/chat/completions"], ["provider-endpoint", "/v1/chat/completions"]]) {
+        const request = await printTurn(env, ["--no-session", "--provider", "local", "--model", model, "hello"]);
+        assert(request.path === path && request.body.model === model, JSON.stringify({ path: request.path, model: request.body.model }));
+      }
+      return "the selected model used its own endpoint and its sibling inherited the provider endpoint";
+    });
+
+    await runScenario("[#20155] A literal models.json key authenticates without an environment variable", async (env) => {
+      writeModels(env.agentDir, { local: { ...localProvider, apiKey: "literal_api_key_value" } });
+      const request = await printTurn(env, ["--no-session", "--provider", "local", "--model", "mock-model", "hello"]);
+      assert(request.headers.authorization === "Bearer literal_api_key_value", JSON.stringify(request.headers));
+      return "the config key reached the provider verbatim";
+    });
+
+    // export-html-cost.test.ts and export-html-embedded-scripts.test.ts
+    const exportFixture = async (env: IsolatedEnv, entries: Array<Record<string, unknown>>) => {
+      const timestamp = new Date(0).toISOString();
+      const header = { type: "session", version: 3, id: "usage-fixture", cwd: env.cwd, timestamp };
+      const lines = entries.map((entry, i) => ({ id: `entry-${i}`, parentId: i === 0 ? null : `entry-${i - 1}`, timestamp, ...entry }));
+      writeFileSync(join(env.cwd, "usage.jsonl"), [header, ...lines].map(entry => JSON.stringify(entry)).join("\n") + "\n");
+      const result = await runLiveCommand(bin, ["--export", "usage.jsonl"], env);
+      deepStrictEqual(result, { code: 0, stdout: `Exported to ${join(env.cwd, "usage.html")}\n`, stderr: "" });
+      return readFileSync(join(env.cwd, "usage.html"), "utf8");
+    };
+    const recordedUsage = (input: number, output: number, total: number) => ({
+      input, output, cacheRead: 0, cacheWrite: 0,
+      cost: { input: total / 2, output: total / 2, cacheRead: 0, cacheWrite: 0, total },
+    });
+
+    await runScenario("[#19550] HTML export counts usage outside assistant messages", async (env) => {
+      const html = await exportFixture(env, [
+        { type: "message", message: { role: "assistant", content: [], usage: recordedUsage(1000, 100, 0.1) } },
+        { type: "message", message: { role: "toolResult", content: [], usage: recordedUsage(300, 30, 0.01) } },
+        { type: "usage", usage: recordedUsage(2000, 10, 0.02) },
+        { type: "compaction", firstKeptEntryId: "entry-0", usage: recordedUsage(4000, 400, 0.05) },
+        { type: "branch_summary", fromId: "entry-0", usage: recordedUsage(500, 50, 0.004) },
+        { type: "compaction", firstKeptEntryId: "entry-0" },
+        { type: "message", message: { role: "toolResult", content: [] } },
+      ]);
+      const embedded = html.match(/<script id="session-data" type="application\/json">([^<]+)<\/script>/);
+      assert(embedded, "HTML export is missing session data");
+      const { entryCount, usage } = JSON.parse(embedded[1]).stats;
+      assert(entryCount === 7 && usage.input === 7800 && usage.output === 590 &&
+        Math.abs(usage.cost.total - 0.184) < 1e-9, JSON.stringify({ entryCount, usage }));
+      return "all seven entries and the non-assistant costs appeared in export statistics";
+    });
+
+    await runScenario("[#19552] HTML export retains the dollar sign in the displayed cost", async (env) => {
+      const html = await exportFixture(env, [
+        { type: "message", message: { role: "assistant", content: [], usage: recordedUsage(100, 10, 0.125) } },
+      ]);
+      assert(html.includes("Cost: $0.125</span>"), "HTML header omitted the currency prefix or the recorded cost");
+      return "the HTML header displayed the exact cost with its currency prefix";
+    });
+
+    // suite/regressions/7290-json-stream-linear.test.ts
+    await runScenario("[#21751] JSON message updates carry deltas and grow linearly", async (env) => {
+      const measure = async (size: number) => {
+        const reply = "x".repeat(size);
+        mock.reset();
+        mock.setTurns([{ text: reply, textChunkSize: 100 }]);
+        const result = await runLiveCommand(bin, ["--offline", "--no-session", "--provider", "local",
+          "--model", "mock-model", "--mode", "json", "respond"], env);
+        assert(result.code === 0 && result.stderr === "", JSON.stringify(result));
+        const updates = parseJsonLines(result.stdout).filter(event => event.type === "message_update");
+        const deltas: string[] = [];
+        for (const update of updates) {
+          const event = update.assistantMessageEvent as Record<string, unknown>;
+          assert(event && !("message" in update) && !("partial" in event), JSON.stringify(update));
+          if (event.type === "text_delta" && typeof event.delta === "string") deltas.push(event.delta);
+        }
+        assert(deltas.length > 1 && deltas.join("") === reply, "JSON deltas did not reconstruct the streamed reply");
+        return updates.reduce((bytes, event) => bytes + Buffer.byteLength(JSON.stringify(event)), 0);
+      };
+      const small = await measure(2_000);
+      const large = await measure(4_000);
+      assert(large > small && large / small < 2.2, `update bytes: ${small} for 2,000 and ${large} for 4,000`);
+      return "doubling the reply kept serialized updates below 2.2 times the size";
+    });
+
+    // flush-stdout.test.ts
+    await runScenario("[#19705] Print flushes output larger than the OS pipe buffer before exiting", async (env) => {
+      const reply = "x".repeat(4 * 1024 * 1024) + "END";
+      mock.setTurns([{ text: reply, textChunkSize: 32_768 }]);
+      const result = await runPrint(env, ["--no-session", "--provider", "local", "--model", "mock-model", "long reply"]);
+      assert(result.code === 0 && result.stderr === "", `exit=${result.code}: ${result.stderr}`);
+      assert(mock.requests.length === 1 && mock.requests[0].contentChunksSent === Math.ceil(reply.length / 32_768),
+        "the fixture did not complete its response in one request");
+      assert(result.stdout === reply + "\n", `expected ${reply.length + 1} output bytes, got ${result.stdout.length}`);
+      return "the full 4 MiB reply and end marker reached stdout";
     });
 
   } finally {
