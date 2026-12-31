@@ -108,6 +108,7 @@ function charDisplayWidth(cp: number): number {
   if (cp < 32 || (cp >= 0x7f && cp <= 0x9f)) return 0;
   if (
     (cp >= 0x0300 && cp <= 0x036f) ||
+    (cp >= 0x0483 && cp <= 0x0489) ||
     (cp >= 0x1ab0 && cp <= 0x1aff) ||
     (cp >= 0x1dc0 && cp <= 0x1dff) ||
     (cp >= 0x200b && cp <= 0x200f) ||
@@ -197,6 +198,9 @@ interface VtCell {
   ch: string;
   width: number; // 0 = continuation, 1 = narrow, 2 = wide
   bold: boolean;
+  underline?: boolean;
+  strike?: boolean;
+  link?: string;
   bg: string;
 }
 
@@ -223,6 +227,10 @@ class VirtualTerminal {
   overflowedCols = false;
   overflowCount = 0;
   private curBold = false;
+  private curUnderline = false;
+  private curStrike = false;
+  private curLink = "";
+  private oscBuf = "";
   private curBg = "";
   private state: "ground" | "esc" | "csi" | "osc" | "osc_esc" | "dcs" | "dcs_esc" | "charset" = "ground";
   private csiBuf = "";
@@ -319,7 +327,10 @@ class VirtualTerminal {
       } else if (prev.width === 2 && this.cx + 1 < this.cols) {
         this.grid[this.cy][this.cx + 1] = { ch: " ", width: 1, bold: false, bg: "" };
       }
-      this.grid[this.cy][this.cx] = { ch, width: w, bold: this.curBold, bg: this.curBg };
+      this.grid[this.cy][this.cx] = {
+        ch, width: w, bold: this.curBold, bg: this.curBg,
+        underline: this.curUnderline, strike: this.curStrike, link: this.curLink,
+      };
       this.lastGlyph = { x: this.cx, y: this.cy };
       if (w === 2 && this.cx + 1 < this.cols) {
         const nextCell = this.grid[this.cy][this.cx + 1];
@@ -381,6 +392,7 @@ class VirtualTerminal {
         this.csiBuf = "";
         this.state = "csi";
       } else if (ch === "]") {
+        this.oscBuf = "";
         this.state = "osc";
       } else if (ch === "P" || ch === "_" || ch === "^" || ch === "X") {
         this.state = "dcs";
@@ -409,13 +421,17 @@ class VirtualTerminal {
       return;
     }
     if (this.state === "osc") {
-      if (code === 0x07) this.state = "ground";
+      if (code === 0x07) this.finishOsc();
       else if (code === 0x1b) this.state = "osc_esc";
+      else this.oscBuf += ch;
       return;
     }
     if (this.state === "osc_esc") {
-      if (ch !== "\\") this.malformedSequences++;
-      this.state = ch === "\\" ? "ground" : "osc";
+      if (ch === "\\") this.finishOsc();
+      else {
+        this.malformedSequences++;
+        this.state = "osc";
+      }
       return;
     }
     if (this.state === "dcs") {
@@ -545,9 +561,17 @@ class VirtualTerminal {
     }
   }
 
+  private finishOsc(): void {
+    const hyperlink = /^8;[^;]*;(.*)$/.exec(this.oscBuf);
+    if (hyperlink) this.curLink = hyperlink[1];
+    this.state = "ground";
+  }
+
   private applySgr(parts: number[]): void {
     if (parts.length === 0) {
       this.curBold = false;
+      this.curUnderline = false;
+      this.curStrike = false;
       this.curBg = "";
       return;
     }
@@ -555,9 +579,15 @@ class VirtualTerminal {
       const p = parts[i];
       if (p === 0) {
         this.curBold = false;
+        this.curUnderline = false;
+        this.curStrike = false;
         this.curBg = "";
       } else if (p === 1) {
         this.curBold = true;
+      } else if (p === 4 || p === 24) {
+        this.curUnderline = p === 4;
+      } else if (p === 9 || p === 29) {
+        this.curStrike = p === 9;
       } else if (p === 22) {
         this.curBold = false;
       } else if (p === 49) {
@@ -2164,10 +2194,8 @@ async function main() {
         await s.write("turn before" + KEY.ENTER);
         const req1 = await mock.waitForRequestCount(1);
         await s.waitForText("THINK_BEFORE");
-        // Wait for Turn 1 to return to Idle (usage footer updated) before Shift+Tab;
-        // tui_driver.blood currently drops .ToggleThinking while streaming while view.blood
-        // already updates sess.state.thinking in the footer.
         await s.waitForText("↑55");
+        await s.waitForIdlePrompt();
         const eff1 = req1.body.reasoning_effort;
         assert(
           eff1 === "low",
@@ -2878,6 +2906,393 @@ async function main() {
       await s.waitForNoText("── Settings ─");
       await draft(s, "", 3);
       assert(mock.requests.length === 0, "settings overlays reached the model server");
+    });
+
+    const sgrMouse = (button: number, x: number, y: number, release = false) =>
+      "\x1b[<" + button + ";" + (x + 1) + ";" + (y + 1) + (release ? "m" : "M");
+
+    const rowOf = (s: PtySession, text: string) => {
+      const row = s.vt.lines().findIndex((line) => line.includes(text));
+      assert(row >= 0, "no painted row for " + text);
+      return row;
+    };
+
+    const clickRow = async (s: PtySession, text: string) => {
+      await s.waitForText(text);
+      const y = rowOf(s, text);
+      await s.write(sgrMouse(0, 7, y) + sgrMouse(0, 7, y, true));
+    };
+
+    const openSelector = async (s: PtySession, command: string, title: string) => {
+      await s.waitForIdlePrompt();
+      await s.write(command);
+      await draft(s, command);
+      await s.write(KEY.ENTER);
+      await s.waitForText("── " + title + " ─");
+    };
+
+    const modelRows = async (s: PtySession) => {
+      await openSelector(s, "/model", "Model Selector");
+      await s.write("mock");
+      await s.waitForPredicate(() => s.vt.lines().some((line) => /^  > mock +$/.test(line)), "painted model query");
+      const rows = s.vt.lines().flatMap((line, y) => {
+        const model = /(mock-model|mock-fast) \[local\]/.exec(line);
+        return model ? [{ model: model[1], y, selected: line.startsWith("  →") }] : [];
+      });
+      assert(rows.length === 2, "expected two filtered models");
+      return rows;
+    };
+
+    await live("parity2.mouse.transcript_fixed_wheel", async (s) => {
+      mock.pushTurn({ text: Array.from({ length: 36 }, (_, i) => "WHEEL_" + i).join("\n") });
+      await exactPromptAfterTyping(s, "Scroll this transcript");
+      await s.waitForText("↑55");
+      await s.write(sgrMouse(64, 8, 8));
+      await s.waitForText("↑ 3 lines");
+      await s.waitForNoText("WHEEL_35");
+      await s.write(sgrMouse(64, 8, 8).repeat(2));
+      await s.waitForText("↑ 9 lines");
+      await s.write(sgrMouse(65, 8, 8).repeat(3));
+      await s.waitForText("WHEEL_35");
+      await s.waitForNoText("↑ 9 lines");
+    });
+
+    await live("parity2.mouse.model_row_press_then_activate", async (s) => {
+      const rows = await modelRows(s);
+      const fast = rows.find((row) => row.model === "mock-fast")!;
+      if (fast.selected) {
+        await s.write(KEY.DOWN);
+        await s.waitForPredicate(() => /^  →.*mock-model \[local\]/m.test(s.vt.screenText()), "model selected before click");
+      }
+      const y = fast.y;
+      await s.write(sgrMouse(0, 7, y));
+      await s.waitForText("→   mock-fast");
+      assert(s.vt.screenText().includes("── Model Selector ─"), "press activated before release");
+      await s.write(sgrMouse(0, 7, y, true));
+      await s.waitForText("Switched model to local/mock-fast");
+      mock.pushTurn({ text: "Clicked model used" });
+      await exactPromptAfterTyping(s, "Check the clicked model");
+      assert(mock.requests[0].model === "mock-fast", "clicked model missing from request");
+      await s.waitForText("Clicked model used");
+    });
+
+    await live("parity2.mouse.model_wheel_clamps", async (s) => {
+      const [first, last] = await modelRows(s);
+      await s.write(sgrMouse(65, 7, first.y).repeat(4));
+      await s.waitForPredicate(() => s.vt.lines()[last.y].startsWith("  →"), "wheel stopped at last model");
+      await s.write(sgrMouse(64, 7, first.y).repeat(4));
+      await s.waitForPredicate(() => s.vt.lines()[first.y].startsWith("  →"), "wheel stopped at first model");
+      await s.write(KEY.ENTER);
+      await s.waitForText("Switched model to local/" + first.model);
+    });
+
+    await live("parity2.mouse.settings_scrolled_row_and_hover", async (s) => {
+      await openSelector(s, "/settings", "Settings");
+      const y = rowOf(s, "Search settings...");
+      await s.write(sgrMouse(65, 7, y + 1).repeat(18));
+      await s.waitForPredicate(() => !s.vt.lines().some((line) => line.includes("Theme") && line.includes("▸")), "settings scrolled past the first page");
+      const rows = s.vt.lines();
+      const target = rows.findIndex((line) => line.includes("Fullscreen wheel scrolling"));
+      assert(target >= 0, "expected the wheel setting in the scrolled window");
+      const before = rows.find((line) => line.startsWith("  → "));
+      await s.write(sgrMouse(35, 7, target));
+      await s.waitForStable();
+      assert(s.vt.lines().includes(before!), "hover moved the selected setting");
+      await clickRow(s, "Fullscreen wheel scrolling");
+      await s.waitForText("Fullscreen wheel scrolling  5");
+    });
+
+    await live("parity2.mouse.settings_submenu_returns_parent_focus", async (s) => {
+      await openSelector(s, "/settings", "Settings");
+      await s.write("theme");
+      await s.waitForPredicate(() => s.vt.lines().some((line) => /^  > theme +$/.test(line)), "painted theme filter");
+      await clickRow(s, "→ Theme");
+      await s.waitForText("── Theme Selector ─");
+      await clickRow(s, "light");
+      await s.waitForNoText("── Theme Selector ─");
+      await s.waitForText("light ▸");
+      await s.write(KEY.ENTER);
+      await s.waitForText("── Theme Selector ─");
+      await s.write(KEY.ESC);
+      await s.waitForText("light ▸");
+    });
+
+    await live("parity2.mouse.outside_restores_prompt", async (s) => {
+      await openSelector(s, "/model", "Model Selector");
+      await s.write(sgrMouse(0, 7, 0) + sgrMouse(0, 7, 0, true));
+      await s.waitForNoText("── Model Selector ─");
+      mock.pushTurn({ text: "Prompt retained focus" });
+      await exactPromptAfterTyping(s, "After outside click");
+      await s.waitForText("Prompt retained focus");
+      assert(mock.requests.length === 1, "outside click submitted a prompt");
+    });
+
+    await live("parity2.mouse.session_tree_click_and_back", async (s) => {
+      mock.pushTurn({ text: "Mouse tree answer" });
+      await exactPromptAfterTyping(s, "Mouse tree question");
+      await s.waitForText("↑55");
+      await openSelector(s, "/tree", "Session Tree");
+      await clickRow(s, "user: Mouse tree question");
+      await s.waitForText("── Summarize Branch? ─");
+      await s.write(KEY.ESC);
+      await s.waitForText("── Session Tree ─");
+      assert(s.vt.lines().some((line) => line.startsWith("  → ") && line.includes("user: Mouse tree question")),
+        "tree selection lost when returning from branch choices");
+      await s.write(KEY.ESC);
+      await s.waitForNoText("── Session Tree ─");
+      await s.waitForText("Mouse tree answer");
+    });
+
+    await live("parity2.mouse.split_wheel_report", async (s) => {
+      const [first, last] = await modelRows(s);
+      const report = sgrMouse(65, 7, first.y);
+      await s.write(report.slice(0, -2));
+      await sleep(75);
+      assert(s.vt.lines()[first.y].startsWith("  →"), "incomplete report moved selection");
+      await s.write(report.slice(-2));
+      await s.waitForPredicate(() => s.vt.lines()[last.y].startsWith("  →"), "completed wheel report moved selection");
+    });
+
+    const prepareSkills = (env: IsolatedEnv) => {
+      for (const name of ["brainstorm", "invent-deep-experiment-a", "research-idea", "to-sidecar"]) {
+        const dir = join(env.agentDir, "skills", name);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, "SKILL.md"), "---\nname: " + name + "\ndescription: Live completion fixture\n---\nUse this when requested.\n");
+      }
+    };
+
+    await live("parity2.autocomplete.skill_bare_name_ranking", async (s) => {
+      await s.write("/idea");
+      await selected(s, "/skill:research-idea");
+      const ranked = s.vt.lines().filter((line) => /^\s*│\s+\/skill:/.test(line));
+      assert(ranked.findIndex((line) => line.includes("/skill:invent-deep-experiment-a")) > 0,
+        "contiguous match must precede the scattered candidate");
+      await s.write(KEY.TAB);
+      await draft(s, "/skill:research-idea");
+    }, 82, 32, prepareSkills);
+
+    await live("parity2.autocomplete.ordinary_command_with_skills", async (s) => {
+      await s.write("/mod");
+      await selected(s, "/model");
+      await s.write(KEY.ENTER);
+      await s.waitForText("── Model Selector ─");
+    }, 82, 32, prepareSkills);
+
+    await live("parity2.autocomplete.leading_whitespace", async (s) => {
+      await s.write("  /mod");
+      await selected(s, "/model");
+      await s.write(KEY.TAB);
+      await draft(s, "  /model");
+      assert(s.vt.cx === 12, "cursor did not land after the completed command and trailing space");
+      await s.write(KEY.ENTER);
+      await s.waitForText("── Model Selector ─");
+    });
+
+    await live("parity2.autocomplete.explicit_skill_query", async (s) => {
+      await s.write("/skill:side");
+      await selected(s, "/skill:to-sidecar");
+      await s.write(KEY.TAB);
+      await draft(s, "/skill:to-sidecar");
+    }, 82, 32, prepareSkills);
+
+    await live("parity2.autocomplete.skill_prefix", async (s) => {
+      await s.write("/skill");
+      await selected(s, "/skill:brainstorm");
+      const order = s.vt.lines().filter((line) => /^\s*│\s+\/skill:/.test(line))
+        .map((line) => line.match(/\/skill:[a-z-]+/)?.[0]);
+      assert(order.join() === ["/skill:brainstorm", "/skill:invent-deep-experiment-a",
+        "/skill:research-idea", "/skill:to-sidecar"].join(), "equal scores changed discovery order");
+    }, 82, 32, prepareSkills);
+
+    await live("parity2.autocomplete.fuzzy_shorthand_highlights_alignment", async (s) => {
+      await s.write("/skbra");
+      await selected(s, "/skill:brainstorm");
+      const y = rowOf(s, "/skill:brainstorm");
+      const x = s.vt.lines()[y].indexOf("/skill:brainstorm");
+      const hits = s.vt.grid[y].slice(x, x + "/skill:brainstorm".length)
+        .filter((cell) => cell.underline).map((cell) => cell.ch).join("");
+      assert(hits === "skbra", "fuzzy highlight selected the wrong characters: " + hits);
+    }, 82, 32, prepareSkills);
+
+    await live("parity2.autocomplete.argument_hint_wrap", async (s) => {
+      await s.write("/upgrade");
+      await selected(s, "/upgrade");
+      await s.waitForText("Marrow updates");
+      const start = rowOf(s, "[check|list|rollback <ver>]");
+      const end = rowOf(s, "Marrow updates");
+      assert(end > start && s.vt.lines().slice(start, end + 1).every((line) => /^\s*│.*│\s*$/.test(line)),
+        "wrapped hint escaped the completion frame");
+    }, 40);
+
+    const hyperlinkEnv = (env: IsolatedEnv) => { env.env.PI_HYPERLINKS = "1"; };
+    const markdownTurn = async (s: PtySession, text: string) => {
+      mock.pushTurn({ text });
+      await exactPromptAfterTyping(s, "Render the formatting sample");
+      await s.waitForText("↑55");
+    };
+
+    await live("parity2.markdown.blockquote_table", async (s) => {
+      await markdownTurn(s, "> | City | Count |\n> | --- | ---: |\n> | 東京 | 42 |\n> | Oslo | 7 |\n\nAfter quoted table");
+      const top = rowOf(s, "│ ┌");
+      const bottom = rowOf(s, "│ └");
+      const box = s.vt.lines().slice(top, bottom + 1);
+      assert(box.length === 7 && box.every((line) => line.trimStart().startsWith("│ ")), "quote prefix or table divider missing");
+      assert(box.some((line) => line.includes("東京") && line.includes("42 │")), "quoted cell text or alignment is wrong");
+    }, 52);
+
+    await live("parity2.markdown.table_row_dividers", async (s) => {
+      await markdownTurn(s, "| Key | Value |\n| --- | --- |\n| First | A |\n| Second | B |");
+      const y = rowOf(s, "First");
+      assert(s.vt.lines()[y + 1].includes("├") && s.vt.lines()[y + 2].includes("Second"), "missing divider between data rows");
+    }, 52);
+
+    for (const [name, prefix, continuation] of [
+      ["blockquote", "> ", "│ "],
+      ["list", "- ", "  "],
+      ["list_blockquote", "- > ", "  │ "],
+    ] as const) {
+      await live("parity2.markdown.osc8_wrapped_" + name, async (s) => {
+        const url = "https://example.test/" + "opaque-target-".repeat(15);
+        const label = "WrapLabel" + "abcdefghij".repeat(9);
+        await markdownTurn(s, prefix + "[" + label + "](" + url + ")\n\nPlain after link");
+        const start = rowOf(s, "WrapLabel");
+        const end = rowOf(s, "Plain after link");
+        let actual = "";
+        let linkedRows = 0;
+        for (let y = start; y < end; y++) {
+          const linked = s.vt.grid[y].filter((cell) => cell.link === url && cell.width > 0);
+          if (!linked.length) continue;
+          if (y !== start) {
+            const column = s.vt.grid[y].findIndex((cell) => cell.link === url);
+            assert(s.vt.lines()[y].slice(column - continuation.length, column) === continuation,
+              "link continuation lost its hanging prefix");
+          }
+          linkedRows++;
+          actual += linked.map((cell) => cell.ch).join("");
+        }
+        assert(actual === label && linkedRows >= 2, "OSC 8 target affected width or disappeared on continuation");
+        assert(s.vt.grid[end].every((cell) => !cell.link), "hyperlink leaked into text after the link");
+        assert(!s.vt.screenText().includes("opaque-target"), "OSC target appeared as visible text");
+      }, 44, 32, hyperlinkEnv);
+    }
+
+    await live("parity2.markdown.osc8_fallback_target", async (s) => {
+      const url = "https://example.test/fallback";
+      await markdownTurn(s, "[Described target](" + url + ")");
+      await s.waitForText("Described target (" + url + ")");
+      assert(!s.vt.rawLog.includes("\x1b]8;;" + url), "fallback emitted OSC 8 despite disabled capability");
+    }, 70, 32, (env) => { env.env.PI_HYPERLINKS = "0"; });
+
+    await live("parity2.markdown.singleton_regional_indicator", async (s) => {
+      const edge = "a".repeat(41);
+      await markdownTurn(s, edge + "🇨Z\n\nFlag tail");
+      const row = rowOf(s, edge);
+      assert(s.vt.lines()[row].trim() === edge && s.vt.lines()[row + 1].trim() === "🇨Z",
+        "partial flag did not wrap as a two-column grapheme");
+    }, 44);
+
+    await live("parity2.markdown.cyrillic_combining_columns", async (s) => {
+      const text = "a".repeat(41) + "и\u0483";
+      await markdownTurn(s, text + "Z\n\nCyrillic tail");
+      const row = rowOf(s, text);
+      assert(s.vt.lines()[row].trim() === text && s.vt.lines()[row + 1].trim() === "Z",
+        "combining Cyrillic mark consumed a column or split from its base");
+    }, 44);
+
+    await live("parity2.markdown.outer_tilde_fence", async (s) => {
+      await markdownTurn(s, "~~~~md\n```js\nconst inside = true;\n```\nStill in outer fence\n~~~~\n\nFence tail");
+      const start = rowOf(s, "```md");
+      const tail = rowOf(s, "Fence tail");
+      const contents = s.vt.lines().slice(start, tail).map((line) => line.trim()).filter(Boolean);
+      assert(contents.join("\n") === "```md\n```js\nconst inside = true;\n```\nStill in outer fence\n```",
+        "inner backticks closed the outer tilde fence");
+    }, 58);
+
+    await live("parity2.markdown.thematic_break_spacing", async (s) => {
+      await markdownTurn(s, "Before rule\n\n---\nAfter rule");
+      const after = rowOf(s, "After rule");
+      assert(s.vt.lines()[after - 1].trim() === "" && /─{8,}/.test(s.vt.lines()[after - 2]),
+        "divider did not leave one blank row before the next paragraph");
+    }, 52);
+
+    await live("parity2.markdown.strike_wrap_does_not_bleed", async (s) => {
+      const strike = "StrikeStart" + "abcdefghij".repeat(10);
+      await markdownTurn(s, "~~" + strike + "~~ PlainSame\n\nPlainTail");
+      const start = rowOf(s, "StrikeStart");
+      const end = rowOf(s, "PlainTail");
+      const marked = s.vt.grid.slice(start, end).flatMap((row) => row.filter((cell) => cell.strike).map((cell) => cell.ch)).join("");
+      assert(marked === strike, "strikethrough did not survive wrapping cleanly");
+      assert(s.vt.grid[end].every((cell) => !cell.strike), "strikethrough leaked into the next paragraph");
+    }, 46);
+
+    await live("parity2.input.split_csi_in_many_writes", async (s) => {
+      await s.write("abcd\x1b[");
+      await draft(s, "abcd");
+      await s.write("1;");
+      await sleep(35);
+      await s.write("1");
+      await sleep(35);
+      await s.write("D" + "!");
+      await exactPrompt(s, "abc!d");
+    });
+
+    await live("parity2.input.kitty_releases_do_not_submit_or_duplicate", async (s) => {
+      await s.write("\x1b[104;1:1u\x1b[104;1:3u\x1b[105;1:1u\x1b[105;1:3u\x1b[13;1:3u");
+      await draft(s, "hi");
+      assert(mock.requests.length === 0, "Kitty Enter release submitted input");
+      await exactPrompt(s, "hi");
+    });
+
+    await live("parity2.input.kitty_duplicate_across_writes", async (s) => {
+      await s.write("Start \x1b[224uà\x1b[64u");
+      await draft(s, "Start à@");
+      await s.write("@");
+      await s.write("z");
+      await exactPrompt(s, "Start à@z");
+    });
+
+    await live("parity2.input.kitty_repeat_and_distinct_raw", async (s) => {
+      await s.write("\x1b[97;1:1u\x1b[97;1:2ub\x1b[97;1:3u");
+      await exactPrompt(s, "aab");
+    });
+
+    await live("parity2.input.rapid_consecutive_pastes", async (s) => {
+      const bracket = (text: string) => KEY.PASTE_START + text + KEY.PASTE_END;
+      await s.write("pre " + bracket("one") + bracket(" two\nthree") + bracket(" four") + " end");
+      await s.waitForText("three four end");
+      assert(mock.requests.length === 0, "batched pastes submitted input");
+      await exactPrompt(s, "pre one two\nthree four end");
+    });
+
+    await live("parity2.input.split_paste_markers_and_crlf", async (s) => {
+      await s.write("pre\x1b[20");
+      await draft(s, "pre");
+      for (const chunk of ["0~A\r", "\nB\r", "C\x1b[", "201", "~post"]) {
+        await s.write(chunk);
+        await sleep(30);
+      }
+      await s.waitForText("Cpost");
+      await exactPrompt(s, "preA\nB\nCpost");
+    });
+
+    await live("parity2.input.session_tree_stacked_focus", async (s) => {
+      mock.pushTurn({ text: "Stacked tree turn" });
+      await exactPromptAfterTyping(s, "Stacked tree original");
+      await s.waitForText("↑55");
+      await openSelector(s, "/tree", "Session Tree");
+      await s.write("original" + KEY.ENTER);
+      await s.waitForText("── Summarize Branch? ─");
+      await s.write(KEY.DOWN.repeat(2) + KEY.ENTER);
+      await s.waitForText("── Summarize with Custom Prompt ─");
+      await s.write("custom draft" + KEY.ESC);
+      await s.waitForText("── Summarize Branch? ─");
+      await s.write(KEY.ESC);
+      await s.waitForText("── Session Tree ─");
+      assert(s.vt.lines().some((line) => /^  > original +$/.test(line)), "tree filter lost its focus or text");
+      await s.write(KEY.ESC);
+      await s.waitForNoText("── Session Tree ─");
+      await draft(s, "");
+      assert(mock.requests.length === 1, "canceling nested prompts sent a request");
     });
   } finally {
     mock.stop();
