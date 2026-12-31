@@ -1,4 +1,4 @@
-/// Radius relay support: view-cookie exchange (one HTTP stream per grant, no cookie jar, no redirects),
+/// Radius relay support: view-cookie exchange (one HTTP stream per grant, no shared cookie jar, no redirects),
 /// 12h cookie TTL / 6h renewal / 5m retry schedule, `/pi/forward` loss detection, `RadiusSource`,
 /// and `RadiusConnection`.
 namespace marrow.ribo_client
@@ -76,7 +76,7 @@ pub fn strip_path_query_param(grant_url: str) -> str {
         if item.is_empty() { continue }
         let eq = (try item.find("=")).ok() ?? item.len()
         let key = item[0..eq].clone()
-        if key != "path" {
+        if strict_percent_decode(key) != .Some("path") {
             kept.push(item.clone())
         }
     }
@@ -92,55 +92,32 @@ pub fn strip_path_query_param(grant_url: str) -> str {
     out
 }
 
-/// Parses a `Set-Cookie` header value into a `ViewCookie`, defaulting `domain` to the grant's host.
-pub fn parse_set_cookie_header(header_value: str, grant_url: str) -> Option<ViewCookie> {
-    let origin = marrow.ribo_core.Origin.parse(grant_url) ?? return .None
-    let parts = header_value.split(";")
-    if parts.is_empty() { return .None }
-    let first = parts[0u64].trim()
-    let eq = (try first.find("=")).ok() ?? return .None
-    let name = first[0..eq].trim()
-    let value = first[(eq + 1u64)..first.len()].trim()
-    if name.is_empty() { return .None }
-    let domain = origin.host.clone()
-    let path = "/"
-    let max_age: Option<u64> = .None
-    let secure = false
-    let http_only = false
-    let same_site: Option<str> = .None
-    for i in 1..parts.len() {
-        let attr = parts[i].trim()
-        if attr.is_empty() { continue }
-        if (try attr.find("=")) is .Ok(aeq) {
-            let ak = std.text.ascii_lower_str(attr[0..aeq].trim())
-            let av = attr[(aeq + 1u64)..attr.len()].trim()
-            if ak == "domain" && !av.is_empty() {
-                domain = av
-            } else if ak == "path" && !av.is_empty() {
-                path = av
-            } else if ak == "max-age" {
-                max_age = (try std.num.parse_u64(av)).ok()
-            } else if ak == "samesite" && !av.is_empty() {
-                same_site = .Some(av)
-            }
-        } else {
-            let ak = std.text.ascii_lower_str(attr)
-            if ak == "secure" {
-                secure = true
-            } else if ak == "httponly" {
-                http_only = true
-            }
-        }
+/// Parse one response field in isolation. The cookie must be usable on the
+/// grant URL. No cookies are retained or sent with later grant requests.
+pub fn parse_set_cookie_header(header_value: str, grant_url: str, now_secs: i64 = 0) -> Option<ViewCookie> {
+    if now_secs < 0 { return .None }
+    let grant = http.parse_url(grant_url) ?? return .None
+    let https = grant.scheme == .Https
+    // The index contains at most one entry, so there can be no key collisions.
+    let jar = http.CookieJar.with_key(std.crypto.SipKey.from_bytes([0u8; 16]))
+    if !jar.store_set_cookie(grant.host, grant.target, https, header_value, now_secs) { return .None }
+    let cookies = jar.matching_cookies(grant.host, grant.target, https, now_secs)
+    if cookies.is_empty() { return .None }
+    let cookie = cookies[0]
+    let same_site: Option<str> = match cookie.same_site {
+        .Some(.Strict) => .Some("Strict")
+        .Some(.Lax) => .Some("Lax")
+        .Some(.None) => .Some("None")
+        .None => .None
     }
+    let max_age: Option<u64> = if cookie.expires_at is .Some(end) {
+        // WPE hands this value to soup_cookie_new as a signed 32-bit age.
+        .Some(std.num.min((end - now_secs).to_u64(), 2_147_483_647u64))
+    } else { .None }
     .Some(ViewCookie {
-        name,
-        value,
-        domain,
-        path,
-        max_age_secs: max_age,
-        secure,
-        http_only,
-        same_site,
+        name: cookie.name.clone(), value: cookie.value.clone(), domain: cookie.domain.clone(),
+        path: cookie.path.clone(), max_age_secs: max_age, secure: cookie.secure,
+        http_only: cookie.http_only, same_site,
     })
 }
 
@@ -172,13 +149,14 @@ priv layer RadiusExchange: ViewCookieExchange needs { std.sys.Net, std.sys.Clock
             }
             defer http.HttpStream.close(move stream)
             let status = stream.status().to_i32()
+            if status != 204 { fail .Refused { status } }
+            let now = std.sys.Clock.wall().ns / 1_000_000_000
             let headers = stream.headers()
             for field in headers.entries() {
                 if !std.text.eq_ignore_ascii_case(field.name, "set-cookie") || field.value.is_empty() { continue }
                 if field.value.len() > 8192u64 { fail .Transport { why: "view cookie too large" } }
-                if status != 204 { fail .Refused { status } }
-                let header = std.text.from_utf8_slice(field.value.view_of()) ?? fail .Refused { status }
-                return parse_set_cookie_header(header, grant_url) ?? fail .Refused { status }
+                let header = std.text.from_utf8_slice(field.value.view_of()) ?? continue
+                if parse_set_cookie_header(header, grant_url, now) is .Some(cookie) { return cookie }
             }
             fail .Refused { status }
         }
@@ -251,13 +229,14 @@ pub fn radius_loss_route(url: str, origin: str) -> Option<Option<str>> {
         let q_end = (try url.find_from("#", path_end)).ok() ?? url.len()
         let query = url[(path_end + 1u64)..q_end].clone()
         for item in query.split("&") {
-            if item.starts_with("path=") {
-                let raw_val = item[5..item.len()].clone()
-                if raw_val.starts_with("/") && marrow.ribo_core.is_page_route(raw_val) {
-                    safe_route = .Some(raw_val)
-                }
-                break
+            let eq = item.find("=") ?? item.len()
+            if strict_percent_decode(item[0..eq]) != .Some("path") { continue }
+            if eq == item.len() { break }
+            let route = strict_percent_decode(item[(eq + 1u64)..item.len()]) ?? break
+            if route.starts_with("/") && marrow.ribo_core.is_page_route(route) {
+                safe_route = .Some(route)
             }
+            break
         }
     }
     .Some(safe_route)

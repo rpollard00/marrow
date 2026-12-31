@@ -527,6 +527,41 @@ async function main() {
       });
     }
 
+    for (const kind of ["hello", "ping", "pong"] as const) {
+      for (const length of [1, 19]) {
+        await run(`Unix IPC rejects impossible ${kind} length ${length} before the body arrives`, async () => {
+          const [bad, sibling] = await Promise.all([local(false), local()]);
+          bad.write(header(IPC[kind], 0, length));
+          await within(bad.ended, "control header rejection");
+          await sibling.ping();
+        });
+      }
+    }
+    await run("Unix IPC accepts the widest definite CBOR tuple and sequence", async () => {
+      const c = await local(false);
+      const tuple = Buffer.from("9b00000000000000011bffffffffffffffff", "hex");
+      c.write(ipc(IPC.ping, tuple));
+      eq(await c.inbox.read(), { type: IPC.pong, body: Buffer.from("811bffffffffffffffff", "hex") });
+      await c.greet();
+    });
+    // remote/host-link.ts rejects relay origins on direct child links. In
+    // particular, never drop the origin and reuse the direct binding's ID.
+    for (const [name, frame] of [
+      ["Hold", hold(2, PLACES)],
+      ["Call", call(1, 1, 0)],
+      ["Release", wire(W.release, v(1))],
+    ] as const) {
+      await run(`Unix IPC rejects a relay ${name} on a direct connection`, async () => {
+        const [c, sibling] = await Promise.all([local(), local()]);
+        for (const peer of [c, sibling]) peer.send(hold(1, PLACES));
+        const [, snapshot] = await Promise.all([c.bound(1), sibling.bound(1)]);
+        c.send(wire(frame[0] | 128, v(7), frame.subarray(1)));
+        await within(c.ended, "direct link origin rejection");
+        sibling.send(call(1, 1, 0));
+        eq((await sibling.result(1)).body, snapshot.members.get(0));
+      });
+    }
+
     await run("truncated Wire payload closes only its WebSocket connection", async () => {
       const [bad, good] = await Promise.all([web(), web()]);
       bad.send(wire(W.call, v(1), v(1), v(0), v(1), v(4), Buffer.of(0x7b)));
@@ -696,7 +731,26 @@ async function main() {
         wire(W.hold, hold(9, PLACES).subarray(1, -1), Buffer.of(flags), ...fields);
       const holdPart = (params: Buffer) => wire(W.hold, v(9), text(PLACES[0]), v(1),
         Buffer.from(PLACES[2], "hex"), params, text("local"), text("{}"), v(0));
+      const plugin = text('{"kind":"plugin","code":"busy","message":"later","details":{"retry":1}}');
+      const chord = text('{"kind":"chord","error":{"code":"too_large","reason":"part","message":"large"}}');
+      const badMember = text('{"kind":"plugin","message":"missing code"}');
       for (const [label, frame] of [
+        ["Error without a tagged failure", wire(W.error, v(1), text("{}"))],
+        ["Error with unknown kind", wire(W.error, v(1), text('{"kind":"other","error":null}'))],
+        ["Error with plugin code shadowed by a number", wire(W.error, v(1),
+          text('{"kind":"plugin","code":"ok","message":"m","co\\u0064e":1}'))],
+        ["Gone with a non-string plugin message", wire(W.gone, v(1), text('{"kind":"plugin","code":"c","message":[]}'))],
+        ["Gone with a stack outside plugin details", wire(W.gone, v(1),
+          text('{"kind":"plugin","code":"c","message":"m","stack":"private"}'))],
+        ["Failed missing its Chord error", wire(W.failed, v(1), v(0), text('{"kind":"chord"}'), v(1))],
+        ["Failed mixing Chord and plugin fields", wire(W.failed, v(1), v(3),
+          text('{"kind":"chord","error":{},"code":"forbidden"}'), v(0))],
+        ["Bound with a malformed second failed member", wire(W.bound, v(1), v(1), v(0), v(0),
+          v(5), v(0), plugin, v(1), badMember, v(2))],
+        ["State with a malformed failure on a later hold", wire(W.state, v(2),
+          v(1), v(0), v(4), v(0), chord, v(2), v(0), v(4), v(1), badMember)],
+        ["State with a null failure and a fresh generation", wire(W.state, v(1), v(1), v(0),
+          v(6), v(1), text("null"), v(1), v(1), v(2))],
         ["Principal shadowed by a numeric kind", principal('{"kind":"person","kind":42}')],
         ["Hold principal shadowed by an escaped kind", withHoldPrincipal('{"kind":"person","k\\u0069nd":null}')],
         ["unknown Wire kind after Hello", wire(21)],
@@ -731,6 +785,69 @@ async function main() {
           await good.ping();
         });
       }
+      await run(`${transport} keeps the last escaped plugin fields and opaque Chord payloads`, async () => {
+        const c = await open();
+        c.send(wire(W.error, v(99), text('{"kind":0,"kind":"plugin","code":[],"co\\u0064e":"c","message":""}')));
+        c.send(wire(W.gone, v(99), text('{"kind":"chord","error":null}')));
+        await c.ping();
+      });
+      await run(`${transport} reads member failures beside Follow, retirement and fresh fields`, async () => {
+        const c = await open();
+        c.send(hold(1, PLACES));
+        const snapshot = await c.bound(1);
+        c.send(wire(W.bound, v(1), v(99), v(0), v(0), v(5), v(0), plugin, v(1), chord, v(128)));
+        c.send(wire(W.state, v(1), v(99), v(0), v(7), v(0), chord, v(1), v(1), v(1), v(0), v(129)));
+        c.send(call(1, 1, 0));
+        eq((await c.result(1)).body, snapshot.members.get(0));
+      });
+      await run(`${transport} retires each duplicated Hold index once on an empty Follow`, async () => {
+        const c = await open();
+        c.send(hold(1, WORKSPACE, { workspace: "home" }, [1, 0, 1, 0]));
+        const snapshot = await c.bound(1);
+        ok(snapshot.members.has(0) && snapshot.members.has(1));
+        c.send(follow(1, 2, []));
+        const [state] = await c.states();
+        eq(state.retired, [0, 1]);
+        eq(state.fresh, []);
+        eq(state.members.size, 0);
+        await c.ping();
+      });
+      await run(`${transport} starts repeated Follow members once in binding order`, async () => {
+        const c = await open();
+        c.send(hold(1, WORKSPACE, { workspace: "home" }, []));
+        const before = await c.bound(1);
+        ok(!before.members.has(0) && !before.members.has(1));
+        c.send(follow(1, 128, [1, 1, 0, 1]));
+        const [state] = await c.states();
+        eq([...state.members.keys()], [0, 1]);
+        eq(state.fresh, [[0, 128], [1, 128]]);
+        c.send(follow(1, 129, []));
+        eq((await c.states())[0].retired, [0, 1]);
+      });
+      await run(`${transport} rebind with all Hold flags preserves a maximum chain and Follow generation boundary`, async () => {
+        const c = await open();
+        const base = hold(1, WORKSPACE, { workspace: "home" });
+        c.send(wire(W.hold, base.subarray(1, -1), v(63), text('{"kind":"person","person":"peer"}'),
+          randomBytes(16), v(32), randomBytes(32 * 16), v(0), v(2), v(1), v(1), v(Number.MAX_SAFE_INTEGER)));
+        const initial = await c.bound(1);
+        eq(initial.follows, Number.MAX_SAFE_INTEGER);
+        ok(initial.members.has(1) && !initial.members.has(0));
+        c.send(follow(1, Number.MAX_SAFE_INTEGER - 1, [0]));
+        await c.ping();
+        c.send(wire(W.release, v(1)));
+        c.send(hold(1, WORKSPACE, { workspace: "home" }, [0]));
+        const rebound = await c.bound(1);
+        eq(rebound.follows, 1);
+        ok(rebound.members.has(0) && !rebound.members.has(1));
+      });
+      await run(`${transport} exposes a native missing-place failure as a Wire plugin error`, async () => {
+        const c = await open();
+        c.send(hold(1, PLACES));
+        await c.bound(1);
+        c.send(call(1, 1, 0, { method: "places.get", id: "wire-missing" }));
+        eq(await c.error(1), { kind: "plugin", code: "not_found", message: "place not found: wire-missing" });
+        await c.ping();
+      });
       await run(`${transport} uses final duplicate properties for Hold, Principal and Call trace`, async () => {
         const c = await open();
         c.send(withHoldPrincipal('{"kind":false,"kind":"person"}'));

@@ -776,6 +776,15 @@ int32_t bp_chord_sock_recv_frame(int32_t fd,
             rx_partial_discard(&cur);
             return -EMSGSIZE;
         }
+        /* Hello, Ping and Pong encode a definite one-element CBOR array
+         * followed by an unsigned integer. Each item occupies 1..9 bytes,
+         * including non-minimal encodings. Never reserve a Wire-sized buffer
+         * or park the connection for an impossible control body. */
+        if ((cur.msg_type == 1u || cur.msg_type == 5u || cur.msg_type == 6u) &&
+            (cur.payload_len < 2u || cur.payload_len > 18u)) {
+            rx_partial_discard(&cur);
+            return -EPROTO;
+        }
         cur.hdr_validated = true;
     }
 
