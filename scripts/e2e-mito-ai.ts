@@ -193,7 +193,9 @@ function createMockAiServer() {
       const rawBody = await req.text();
       let body: Record<string, unknown> = {};
       try {
-        body = JSON.parse(rawBody) as Record<string, unknown>;
+        body = req.headers.get("content-type")?.startsWith("application/x-www-form-urlencoded")
+          ? Object.fromEntries(new URLSearchParams(rawBody))
+          : JSON.parse(rawBody) as Record<string, unknown>;
       } catch {
         return new Response("Invalid JSON", { status: 400 });
       }
@@ -826,7 +828,7 @@ function defaultModelsConfig(origin: string) {
         api: "bedrock-converse-stream",
         apiKey: "bedrock-loopback-key",
         headers: { "X-Bedrock-Route": "mock-bedrock" },
-        models: [{ id: "us.mock-v1:0", name: "Bedrock proxy", maxTokens: 4096 }],
+        models: [{ id: "us.mock-v1:0", name: "Bedrock proxy", maxTokens: 4096, cost: { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5 } }],
       },
       "s5-cache": {
         baseUrl: `${origin}/cache/v1`,
@@ -5148,6 +5150,210 @@ async function main() {
       return "Codex finished after a 300ms pause with a 150ms header timeout";
     }, { settingsRaw: timeoutSettings });
 
+    // Override only the endpoint. Keep the model catalog, capabilities and credential lookup live.
+    const routed = (provider: string) => ({
+      modelsRaw: JSON.stringify({ providers: { [provider]: { baseUrl: mock.origin + "/v1" } } }),
+    });
+    for (const [provider, planKey, sharedKey] of [
+      ["qwen-token-plan", "QWEN_TOKEN_PLAN_TEAM_API_KEY", "QWEN_TOKEN_PLAN_API_KEY"],
+      ["qwen-token-plan-cn", "QWEN_TOKEN_PLAN_TEAM_CN_API_KEY", "QWEN_TOKEN_PLAN_CN_API_KEY"],
+      ["qwen-token-plan-individual", "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY", "QWEN_TOKEN_PLAN_API_KEY"],
+      ["qwen-token-plan-individual-cn", "QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY", "QWEN_TOKEN_PLAN_CN_API_KEY"],
+    ]) {
+      for (const [id, level, effort, budget] of [
+        ["qwen3.8-max", "xhigh", "xhigh", undefined],
+        ["qwen3.8-flash", "off", undefined, undefined],
+        ["qwen3.7-plus", "medium", undefined, 8192],
+        ["glm-5.2", "high", "high", undefined],
+        ["deepseek-v4-pro", "max", "max", undefined],
+      ] as const) {
+        await runScenario(`146. ${provider}/${id} ${level}`, async (env) => {
+          mock.setTurns([{ text: "PLAN_OK" }]);
+          env.env[sharedKey] = "shared";
+          if (level !== "off") env.env[planKey] = "plan";
+          const res = await runMito(bin, modelArgs(provider, id, ["--thinking", level, "--print", "Plan"]), env);
+          assert(res.code === 0 && res.stdout.includes("PLAN_OK") && mock.requests.length === 1, res.stderr || res.stdout);
+          const req = mock.requests[0];
+          assert(req.path === "/v1/chat/completions" && req.body.model === id, req.rawBody);
+          assert(req.headers.authorization === (level === "off" ? "Bearer shared" : "Bearer plan"), "wrong plan key");
+          assert(req.body.enable_thinking === (level !== "off") && !("thinking" in req.body)
+            && req.body.reasoning_effort === effort && req.body.thinking_budget === budget, req.rawBody);
+          return "plan key, toggle, effort and budget verified";
+        }, routed(provider));
+      }
+    }
+
+    for (const [provider, id, requested, expected] of [
+      ["openai", "gpt-5.5-pro", "low", "medium"],
+      ["openai", "gpt-6.2-sol", "max", "max"],
+      ["openai", "gpt-6.1-terra", "minimal", "low"],
+      ["azure", "gpt-6.3-astra", "max", "max"],
+      ["azure", "gpt-6-luna", "xhigh", "xhigh"],
+      ["openrouter", "openai/gpt-5.5-pro", "minimal", "medium"],
+      ["openrouter", "deepseek/deepseek-v4-flash", "low", "high"],
+      ["openrouter", "deepseek/deepseek-v4.1-flash", "xhigh", "max"],
+    ]) {
+      await runScenario(`147. ${provider}/${id} maps ${requested} to ${expected}`, async (env) => {
+        mock.setTurns([{ text: "EFFORT_OK" }]);
+        const res = await runMito(bin, modelArgs(provider, id, ["--api-key", "sk-effort", "--thinking", requested, "--print", "Effort"]), env);
+        assert(res.code === 0 && res.stdout.includes("EFFORT_OK") && mock.requests.length === 1, res.stderr || res.stdout);
+        const req = mock.requests[0];
+        assert(req.body.model === id && (req.body.reasoning as { effort?: string })?.effort === expected, req.rawBody);
+        return "built-in effort reached " + req.path;
+      }, routed(provider));
+    }
+
+    for (const [status, nested] of [[413, true], [413, false], [400, true]] as const) {
+      await runScenario(`148. Copilot HTTP ${status} nested=${nested}`, async (env) => {
+        const error = { message: "failed to parse request", code: "" };
+        mock.setTurns([{ httpStatus: status, httpBody: JSON.stringify(nested ? { error } : error) }]);
+        const res = await runMito(bin, modelArgs("github-copilot", "gpt-5.4", ["--mode", "json", "Continue"]), env);
+        const msg = lastAssistant(parseJsonLines(res.stdout));
+        assert(res.code !== 0 && mock.requests.length === 1 && msg.provider === "github-copilot"
+          && messageStopReason(msg) === "error" && messageUsage(msg).totalTokens === 0
+          && String(msg.errorMessage).includes(`(${status})`) && String(msg.errorMessage).includes(error.message), JSON.stringify(msg));
+        return "error preserved status, message and zero usage";
+      });
+    }
+
+    await runScenario("149. Bedrock mixed cache TTL pricing", async (env) => {
+      mock.setTurns([{ rawSse: [
+        sseFrame({ contentBlockDelta: { contentBlockIndex: 0, delta: { text: "Cached" } } }),
+        sseFrame({ messageStop: { stopReason: "end_turn" } }),
+        sseFrame({ metadata: { usage: { inputTokens: 100, outputTokens: 5, totalTokens: 1000105,
+          cacheWriteInputTokens: 1000000, cacheDetails: [
+            { ttl: "1h", inputTokens: 150000 }, { ttl: "5m", inputTokens: 600000 }, { ttl: "1h", inputTokens: 250000 },
+          ] } } }),
+      ] }]);
+      const res = await runMito(bin, modelArgs("s5-bedrock", "us.mock-v1:0", ["--mode", "json", "Cache"]), env);
+      const usage = messageUsage(lastAssistant(parseJsonLines(res.stdout)));
+      const cost = usage.cost as Record<string, number>;
+      assert(res.code === 0 && usage.cacheWrite === 1000000 && usage.totalTokens === 1000105
+        && Math.abs(cost.cacheWrite - 3.1) < 1e-8, JSON.stringify(usage));
+      return "400000 one-hour writes at twice input price";
+    });
+
+    for (const recorded of ["current", "legacy", "other"]) {
+      await runScenario(`150. Radius refresh with ${recorded} gateway`, async (env) => {
+        const auth = join(env.agentDir, "auth.json");
+        const gateway = recorded === "legacy" ? undefined : recorded === "current" ? mock.origin : mock.origin + "/other";
+        writeFileSync(auth, JSON.stringify({ radius: { type: "oauth", access: "expired", refresh: "r+&=% /", expires: 1, gateway } }));
+        mock.setTurns([{ httpStatus: 200, httpBody: JSON.stringify({ access_token: "renewed", refresh_token: "rotated", expires_in: 3600 }) }]);
+        const res = await runMito(bin, ["auth", "print-bearer-token", "--provider", "radius"], env);
+        const stored = JSON.parse(readFileSync(auth, "utf8")).radius;
+        if (recorded === "other") {
+          assert(res.code !== 0 && res.stderr.includes("sign-in is from") && mock.requests.length === 0
+            && stored.access === "expired", res.stderr);
+          return "refused a mismatched credential before sending";
+        }
+        assert(res.code === 0 && res.stdout.trim() === "renewed" && mock.requests.length === 1, res.stderr || res.stdout);
+        const req = mock.requests[0];
+        assert(req.path === "/v1/oauth/token" && req.body.grant_type === "refresh_token"
+          && req.body.client_id === "pi-gateway" && req.body.refresh_token === "r+&=% /", req.rawBody);
+        assert(stored.refresh === "rotated" && stored.gateway === mock.origin && stored.expires > Date.now(), "refresh not persisted");
+        return "direct gateway exchange and credential rotation";
+      }, routed("radius"));
+    }
+
+    for (const [provider, id] of [["openrouter", "openai/gpt-4o"], ["github-copilot", "gpt-5.4"], ["openai", "gpt-6-sol"]]) {
+      await runScenario(`151. ${provider} stored OAuth access reaches chat`, async (env) => {
+        writeFileSync(join(env.agentDir, "auth.json"), JSON.stringify({ [provider]: {
+          type: "oauth", access: "fixture-access", refresh: "fixture-refresh", expires: Date.now() + 3600000,
+        } }));
+        mock.setTurns([{ text: "ACCESS_OK" }]);
+        const res = await runMito(bin, modelArgs(provider, id, ["--print", "Access"]), env);
+        assert(res.code === 0 && res.stdout.includes("ACCESS_OK") && mock.requests.length === 1, res.stderr || res.stdout);
+        const req = mock.requests[0];
+        assert(req.headers.authorization === "Bearer fixture-access" && !req.rawBody.includes("fixture-refresh"), "unexpected auth");
+        return "stored access token only";
+      }, routed(provider));
+    }
+
+    for (const input of [272000, 272001]) {
+      await runScenario(`152. Azure GPT-6 Sol pricing at ${input} prompt tokens`, async (env) => {
+        mock.setTurns([{ text: "Tier", usage: { input: input - 100, cacheRead: 100, output: 1000 } }]);
+        const res = await runMito(bin, modelArgs("azure", "gpt-6-sol", ["--api-key", "sk-tier", "--mode", "json", "Tier"]), env);
+        const usage = messageUsage(lastAssistant(parseJsonLines(res.stdout)));
+        const cost = usage.cost as Record<string, number>;
+        const long = input > 272000;
+        assert(res.code === 0 && mock.requests.length === 1 && usage.input === input - 100 &&
+          Math.abs(cost.input - (input - 100) * (long ? 4 : 2) / 1e6) < 1e-8 &&
+          Math.abs(cost.output - (long ? 0.015 : 0.01)) < 1e-8, JSON.stringify(usage));
+        return "cached tokens contribute to the prompt threshold";
+      }, routed("azure"));
+    }
+
+    await runScenario("153. Bedrock split arguments execute and replay exactly once", async (env) => {
+      mock.setTurns([{ rawSse: [
+        ...["AQI=", "Aw=="].map((redactedContent) => sseFrame({ contentBlockDelta: {
+          contentBlockIndex: 0, delta: { reasoningContent: { redactedContent } },
+        } })),
+        sseFrame({ contentBlockStop: { contentBlockIndex: 0 } }),
+        sseFrame({ contentBlockStart: { contentBlockIndex: 2, start: { toolUse: { name: "read", toolUseId: "bed-read" } } } }),
+        ...['{"pa', 'th":"a.', 'txt"}'].map((input) => sseFrame({ contentBlockDelta: { contentBlockIndex: 2, delta: { toolUse: { input } } } })),
+        sseFrame({ contentBlockStop: { contentBlockIndex: 2 } }),
+        sseFrame({ messageStop: { stopReason: "tool_use" } }),
+      ] }, { rawSse: [
+        sseFrame({ contentBlockDelta: { contentBlockIndex: 0, delta: { text: "Read complete" } } }),
+        sseFrame({ messageStop: { stopReason: "end_turn" } }),
+      ] }]);
+      const res = await runMito(bin, modelArgs("s5-bedrock", "us.mock-v1:0", ["--mode", "json", "--tools", "read", "Read file"]), env);
+      const messages = mock.requests[1]?.body.messages as Array<{ content: Array<Record<string, any>> }>;
+      assert(res.code === 0 && mock.requests.length === 2 && messages && res.stdout.includes("Read complete"), res.stderr || res.stdout.slice(-650));
+      const blocks = messages.flatMap((m) => m.content);
+      assert(blocks.filter((b) => b.reasoningContent?.redactedContent === "AQID").length === 1, JSON.stringify(blocks));
+      const calls = blocks.filter((b) => b.toolUse?.toolUseId === "bed-read");
+      assert(calls.length === 1 && JSON.stringify(calls[0].toolUse.input) === '{"path":"a.txt"}'
+        && blocks.some((b) => b.toolResult?.toolUseId === "bed-read" && JSON.stringify(b).includes("ALPHA_FILE_CONTENT")), JSON.stringify(blocks));
+      return "streamed read arguments and result survived Bedrock replay";
+    });
+
+    await runScenario("154. Resume null and missing content from a legacy session", async (env) => {
+      const session = join(env.root, "history.jsonl");
+      const args = modelArgs("s5-oai", "mock-model", ["--session", session, "--print"]).filter((arg) => arg !== "--no-session");
+      mock.setTurns([{ text: "Prior reply" }, { text: "Resumed safely" }]);
+      const first = await runMito(bin, [...args, "Prior prompt"], env);
+      assert(first.code === 0 && existsSync(session), first.stderr);
+      const entries = parseJsonLines(readFileSync(session, "utf8"));
+      const previous = entries.filter((e) => e.type === "message").map((e) => e.message as Record<string, unknown>);
+      const user = previous.find((m) => m.role === "user");
+      const assistant = previous.find((m) => m.role === "assistant");
+      assert(user && assistant, JSON.stringify(previous.map((m) => m.role)));
+      user.content = null;
+      delete assistant.content;
+      writeFileSync(session, entries.map((e) => JSON.stringify(e)).join("\n") + "\n");
+      const res = await runMito(bin, [...args, "Continue safely"], env);
+      assert(res.code === 0 && res.stdout.includes("Resumed safely") && mock.requests.length === 2, res.stderr || res.stdout);
+      const messages = mock.requests[1].body.messages as Array<Record<string, unknown>>;
+      assert(messages.every((m) => m.content != null) && JSON.stringify(messages).includes("Continue safely"), JSON.stringify(messages));
+      return "null and missing content normalized on resume";
+    });
+    for (const [label, rates, expected] of [
+      ["negative completion", { completion: "-1" }, [3, 0, 0.5, 4]],
+      ["missing completion", {}, [3, 0, 0.5, 4]],
+      ["negative prompt", { prompt: "-1", completion: "0.000002" }, [0, 2, 0.5, 4]],
+      ["prompt tier", { overrides: [
+        { min_prompt_tokens: 1199, prompt: "-1", completion: "0.000008", input_cache_read: "0.000001" },
+        { min_prompt_tokens: 1199, utc_days: [], prompt: "0.01" },
+      ] }, [3, 8, 1, 4]],
+    ] as const) {
+      await runScenario(`155. OpenRouter account pricing with ${label}`, async (env) => {
+        const id = "openai/gpt-4o";
+        const pricing = { prompt: "0.000003", input_cache_read: "0.0000005", input_cache_write: "0.000004", ...rates };
+        writeFileSync(join(env.agentDir, "models-store.json"), JSON.stringify({
+          openrouter: { lastModified: Date.now(), models: [{ id, pricing }] },
+        }));
+        mock.setTurns([{ text: "Account", usage: { input: 900, output: 500, cacheRead: 100, cacheWrite: 200 } }]);
+        const res = await runMito(bin, modelArgs("openrouter", id, ["--api-key", "sk-account", "--mode", "json", "Account"]), env);
+        assert(res.code === 0 && mock.requests.length === 1, res.stderr || res.stdout);
+        const usage = messageUsage(lastAssistant(parseJsonLines(res.stdout)));
+        const cost = usage.cost as Record<string, number>;
+        for (const [i, key] of ["input", "output", "cacheRead", "cacheWrite"].entries()) {
+          assert(Math.abs(cost[key] - expected[i] * [900, 500, 100, 200][i] / 1e6) < 1e-9, JSON.stringify(usage));
+        }
+        return "per-key input, output and cache charges verified";
+      }, routed("openrouter"));
+    }
   } finally {
     mock.stop();
   }

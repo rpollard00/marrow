@@ -736,8 +736,12 @@ pub fn build_openai_completions_body(req: StreamRequest) -> str {
     let req_thinking_as_text = req.model.compat.requires_thinking_as_text ?? false
     let strict_supported = req.model.compat.supports_strict_mode ?? false
     let thinking_fmt = req.model.compat.thinking_format ?? "openai"
-    let eff_thinking = clamp_thinking_for_model(req.model, req.thinking)
-    let eff_effort = resolve_thinking_effort(req.model, req.thinking)
+    // An omitted effort leaves mandatory reasoning at the provider default.
+    // Qwen uses an explicit toggle, including on always-on models.
+    let eff_thinking: ThinkingLevel = if req.thinking == .Off && thinking_fmt != "qwen" { .Off } else {
+        clamp_thinking_for_model(req.model, req.thinking)
+    }
+    let eff_effort = resolve_thinking_effort(req.model, eff_thinking)
     let cache_retention = request_cache_retention(req)
     let use_anthropic_cache_ctrl = (req.model.compat.cache_control_format ?? "") == "anthropic" && cache_retention != "none"
     let last_conv_marker_idx: Option<u64> = .None
@@ -4386,7 +4390,15 @@ pub fn build_bedrock_converse_body(req: StreamRequest) -> str {
                                             w.object { mut w => w.field_str("text", text) }
                                         }
                                         .Thinking { thinking, thinking_signature, redacted } => {
-                                            if !redacted {
+                                            if redacted {
+                                                if thinking_signature is .Some(sig) && !sig.is_empty() {
+                                                    w.object { mut w =>
+                                                        w.field_object("reasoningContent") { mut w =>
+                                                            w.field_str("redactedContent", sig)
+                                                        }
+                                                    }
+                                                }
+                                            } else {
                                                 w.object { mut w =>
                                                     w.field_object("reasoningContent") { mut w =>
                                                         w.field_object("reasoningText") { mut w =>
@@ -4462,9 +4474,37 @@ pub struct BedrockConverseAcc {
     pub msg: AssistantMessage
     /// Maps Bedrock `contentBlockIndex` -> `msg.content` index
     pub block_map: Vec<(u64, u64)> = []
+    pub redacted_buffers: Vec<(u64, Vec<u8>)> = []
     pub tool_arg_streams: Vec<(u64, ToolCallArgumentsStream)> = []
     pub tool_call_arg_errors: Vec<(u64, str)> = []
     pub finalized_tool_cis: Vec<u64> = []
+}
+
+// A proxy serializes each binary event as an independently padded base64
+// string or a byte array. Join the bytes before encoding the replay signature.
+priv fn bedrock_redacted_bytes(value: std.json.Cursor) -> Vec<u8> {
+    if c_kind(value) == .Array {
+        let iter = value
+        let bytes: Vec<u8> = []
+        while ((try iter.next_elem()).ok() ?? .None) is .Some(item) {
+            let .Some(n) = c_u64(item) else { return [] }
+            if n > 255u64 { return [] }
+            bytes.push(n.to_u8())
+        }
+        return bytes
+    }
+    let .Some(encoded) = c_str(value) else { return [] }
+    (try std.enc.base64_decode_vec(std.bytes.of_str(encoded).view_of(), .Standard)).ok() ?? []
+}
+
+priv fn bedrock_finish_redacted(mut acc: BedrockConverseAcc, ci: u64) -> () {
+    for i in 0..acc.redacted_buffers.len() {
+        if acc.redacted_buffers[i].0 != ci || acc.redacted_buffers[i].1.is_empty() { continue }
+        let signature = std.enc.base64_str(acc.redacted_buffers[i].1.view_of(), .Standard)
+        append_sig_block(mut acc.msg, ci, signature)
+        acc.redacted_buffers[i] = (ci, [])
+        break
+    }
 }
 
 priv fn bedrock_find_stream_pos(acc: BedrockConverseAcc, ci: u64) -> Option<u64> {
@@ -4569,9 +4609,25 @@ pub fn BedrockConverseAcc.feed(
                         events.push(.ThinkingDelta { content_index: ci, delta: chunk })
                     }
                 }
-                if obj_field(rc, "signature") is .Some(sv) {
+                if obj_field(rc, "signature") is .Some(sv) && acc.msg.content[ci] is .Thinking { redacted, .. } && !redacted {
                     if c_str(sv) is .Some(sig) && !sig.is_empty() {
                         append_sig_block(mut acc.msg, ci, sig)
+                    }
+                }
+                if obj_field(rc, "redactedContent") is .Some(value) {
+                    let chunk = bedrock_redacted_bytes(value)
+                    if !chunk.is_empty() {
+                        let pos = for i in 0..acc.redacted_buffers.len() {
+                            if acc.redacted_buffers[i].0 == ci { break i }
+                        } else {
+                            acc.redacted_buffers.push((ci, []))
+                            if acc.msg.content[ci] is .Thinking { thinking, .. } {
+                                acc.msg.content[ci] = .Thinking { thinking: "${thinking}[Reasoning redacted]", redacted: true }
+                            }
+                            events.push(.ThinkingDelta { content_index: ci, delta: "[Reasoning redacted]" })
+                            acc.redacted_buffers.len() - 1u64
+                        }
+                        for b in chunk { acc.redacted_buffers[pos].1.push(b) }
                     }
                 }
             }
@@ -4607,6 +4663,7 @@ pub fn BedrockConverseAcc.feed(
     if stop_obj is .Some(stb) {
         let api_idx = if obj_field(stb, "contentBlockIndex") is .Some(v) { c_u64(v) ?? 0u64 } else { 0u64 }
         if bedrock_find_ci(acc, api_idx) is .Some(ci) {
+            bedrock_finish_redacted(mut acc, ci)
             match acc.msg.content[ci].clone() {
                 .Text { text, .. } => events.push(.TextEnd { content_index: ci, text: text.clone() })
                 .Thinking { thinking, .. } => events.push(.ThinkingEnd { content_index: ci, thinking: thinking.clone() })
@@ -4692,6 +4749,10 @@ pub fn BedrockConverseAcc.feed(
 }
 
 pub fn BedrockConverseAcc.finish(mut acc: BedrockConverseAcc, mut events: Vec<AiEvent>) -> AssistantMessage {
+    for i in 0..acc.redacted_buffers.len() {
+        let ci = acc.redacted_buffers[i].0
+        bedrock_finish_redacted(mut acc, ci)
+    }
     for p in acc.block_map {
         let seen_done = false
         for fci in acc.finalized_tool_cis {
@@ -5138,12 +5199,21 @@ priv fn interactions_http_error(
     .Some(classify_google_interactions_error(status, headers, body, model.id))
 }
 
-priv fn emit_interactions_http_error(
-    model: Model, error: GoogleInteractionsError, sink: std.sync.Sink<AiEvent>
+priv fn copilot_http_error(status: u16, body: str) -> str {
+    let bytes = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(bytes)
+    let detail = if c_kind(root) == .Object {
+        extract_sse_error_text(obj_field(root, "error") ?? root)
+    } else { body.clone() }
+    "GitHub Copilot API error ($status): $detail"
+}
+
+priv fn emit_provider_http_error(
+    model: Model, detail: str, sink: std.sync.Sink<AiEvent>
 ) -> AssistantMessage needs { AiStreamObserver } {
     let msg = AssistantMessage {
         api: model.api, provider: model.provider.clone(), model: model.id.clone(),
-        stop_reason: .Error, error_message: .Some(error.message.clone()),
+        stop_reason: .Error, error_message: .Some(detail.clone()),
     }
     emit_one(sink, .Error { reason: .Error, message: msg.clone() })
     msg
@@ -5214,7 +5284,7 @@ priv fn run_http_stream(
         http.HttpStream.close(move opened)
         let classified = interactions_http_error(req.model, status, retry_after, err_body)
         if classified is .Some(error) && error.final_error {
-            return emit_interactions_http_error(req.model, error, sink)
+            return emit_provider_http_error(req.model, error.message, sink)
         }
         let retryable = match xsr {
             .Some(v) if std.text.ascii_lower_str(v.trim()) == "false" => false
@@ -5239,7 +5309,10 @@ priv fn run_http_stream(
             }
         }
         if classified is .Some(error) {
-            return emit_interactions_http_error(req.model, error, sink)
+            return emit_provider_http_error(req.model, error.message, sink)
+        }
+        if req.model.provider == "github-copilot" && (status == 413u16 || status == 400u16) {
+            return emit_provider_http_error(req.model, copilot_http_error(status, err_body), sink)
         }
         fail .HttpStatus { status, body: err_body }
     }
@@ -5571,7 +5644,7 @@ priv fn run_http_stream_cancellable(
         }
         let classified = interactions_http_error(req.model, status, retry_after, err_body)
         if classified is .Some(error) && error.final_error {
-            return emit_interactions_http_error(req.model, error, sink)
+            return emit_provider_http_error(req.model, error.message, sink)
         }
         let retryable = match xsr {
             .Some(v) if std.text.ascii_lower_str(v.trim()) == "false" => false
@@ -5607,7 +5680,10 @@ priv fn run_http_stream_cancellable(
             }
         }
         if classified is .Some(error) {
-            return emit_interactions_http_error(req.model, error, sink)
+            return emit_provider_http_error(req.model, error.message, sink)
+        }
+        if req.model.provider == "github-copilot" && (status == 413u16 || status == 400u16) {
+            return emit_provider_http_error(req.model, copilot_http_error(status, err_body), sink)
         }
         fail .HttpStatus { status, body: err_body }
     }
