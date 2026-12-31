@@ -146,6 +146,124 @@ function parseImageDimsFromBytes(raw: Uint8Array): { width: number; height: numb
   return null;
 }
 
+const STREAM_MAX_LINES = 2000;
+const STREAM_MAX_BYTES = 51_200;
+
+function streamSplitLinesForCounting(content: string): string[] {
+  if (content.length === 0) return [];
+  const lines = content.split("\n");
+  if (content.endsWith("\n")) lines.pop();
+  return lines;
+}
+
+function streamFormatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes}B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
+}
+
+function streamTruncateHead(content: string, maxLines = STREAM_MAX_LINES, maxBytes = STREAM_MAX_BYTES) {
+  const totalBytes = Buffer.byteLength(content, "utf-8");
+  const lines = streamSplitLinesForCounting(content);
+  const totalLines = lines.length;
+  if (totalLines <= maxLines && totalBytes <= maxBytes) {
+    return {
+      content,
+      truncated: false,
+      truncatedBy: null as "lines" | "bytes" | null,
+      totalLines,
+      totalBytes,
+      outputLines: totalLines,
+      outputBytes: totalBytes,
+      firstLineExceedsLimit: false,
+    };
+  }
+  const firstLineBytes = Buffer.byteLength(lines[0] ?? "", "utf-8");
+  if (firstLineBytes > maxBytes) {
+    return {
+      content: "",
+      truncated: true,
+      truncatedBy: "bytes" as "lines" | "bytes" | null,
+      totalLines,
+      totalBytes,
+      outputLines: 0,
+      outputBytes: 0,
+      firstLineExceedsLimit: true,
+    };
+  }
+  const kept: string[] = [];
+  let outputBytesCount = 0;
+  let truncatedBy: "lines" | "bytes" = "lines";
+  for (let i = 0; i < lines.length && i < maxLines; i++) {
+    const line = lines[i];
+    const lineBytes = Buffer.byteLength(line, "utf-8") + (i > 0 ? 1 : 0);
+    if (outputBytesCount + lineBytes > maxBytes) {
+      truncatedBy = "bytes";
+      break;
+    }
+    kept.push(line);
+    outputBytesCount += lineBytes;
+  }
+  if (kept.length >= maxLines && outputBytesCount <= maxBytes) truncatedBy = "lines";
+  const outputContent = kept.join("\n");
+  return {
+    content: outputContent,
+    truncated: true,
+    truncatedBy,
+    totalLines,
+    totalBytes,
+    outputLines: kept.length,
+    outputBytes: Buffer.byteLength(outputContent, "utf-8"),
+    firstLineExceedsLimit: false,
+  };
+}
+
+function streamReferenceRead(
+  textContent: string,
+  path: string,
+  offset: number | undefined,
+  limit: number | undefined,
+): { text: string } | { error: string } {
+  const allLines = textContent.split("\n");
+  const totalFileLines = allLines.length;
+  const startLine = offset ? Math.max(0, offset - 1) : 0;
+  const startLineDisplay = startLine + 1;
+  if (startLine >= allLines.length) {
+    return { error: `Offset ${offset} is beyond end of file (${allLines.length} lines total)` };
+  }
+  let selectedContent: string;
+  let userLimitedLines: number | undefined;
+  if (limit !== undefined) {
+    const endLine = Math.min(startLine + limit, allLines.length);
+    selectedContent = allLines.slice(startLine, endLine).join("\n");
+    userLimitedLines = endLine - startLine;
+  } else {
+    selectedContent = allLines.slice(startLine).join("\n");
+  }
+  const truncation = streamTruncateHead(selectedContent);
+  let outputText: string;
+  if (truncation.firstLineExceedsLimit) {
+    const firstLineSize = streamFormatSize(Buffer.byteLength(allLines[startLine], "utf-8"));
+    outputText = `[Line ${startLineDisplay} is ${firstLineSize}, exceeds ${streamFormatSize(STREAM_MAX_BYTES)} limit. Use bash: sed -n '${startLineDisplay}p' ${path} | head -c ${STREAM_MAX_BYTES}]`;
+  } else if (truncation.truncated) {
+    const endLineDisplay = startLineDisplay + truncation.outputLines - 1;
+    const nextOffset = endLineDisplay + 1;
+    outputText = truncation.content;
+    if (truncation.truncatedBy === "lines") {
+      outputText += `\n\n[Showing lines ${startLineDisplay}-${endLineDisplay} of ${totalFileLines}. Use offset=${nextOffset} to continue.]`;
+    } else {
+      outputText += `\n\n[Showing lines ${startLineDisplay}-${endLineDisplay} of ${totalFileLines} (${streamFormatSize(STREAM_MAX_BYTES)} limit). Use offset=${nextOffset} to continue.]`;
+    }
+  } else if (userLimitedLines !== undefined && startLine + userLimitedLines < allLines.length) {
+    const remaining = allLines.length - (startLine + userLimitedLines);
+    const nextOffset = startLine + userLimitedLines + 1;
+    outputText = `${truncation.content}\n\n[${remaining} more lines in file. Use offset=${nextOffset} to continue.]`;
+  } else {
+    outputText = truncation.content;
+  }
+  return { text: outputText };
+}
+
 function createMinimalBaselineJpeg(width: number, height: number): Uint8Array {
   // Minimal valid baseline 4:4:4 grayscale SOF0 JPEG (all zero DC/AC coefficients = mid-gray),
   // using standard JPEG Annex K luminance DC/AC Huffman tables so every decoder accepts it.
@@ -3362,19 +3480,21 @@ async function main() {
         r.toolTextById.get("r_neg_lim") === "one\ntwo\nthree\n\n[5 more lines in file. Use offset=0 to continue.]",
         `limit -1 mismatch: ${JSON.stringify(r.toolTextById.get("r_neg_lim"))}`,
       );
+      // The published schema is integer; LLM validation truncates 2.5 -> 2 and 1.5 -> 1.
+      // Direct fractional handling is covered by Blood unit tests (exec_read).
       assert(
-        r.toolTextById.get("r_frac_off") === "two\n\n[1.5 more lines in file. Use offset=3.5 to continue.]",
-        `offset 2.5 mismatch: ${JSON.stringify(r.toolTextById.get("r_frac_off"))}`,
+        r.toolTextById.get("r_frac_off") === "two\n\n[2 more lines in file. Use offset=3 to continue.]",
+        `offset 2.5 schema truncation mismatch: ${JSON.stringify(r.toolTextById.get("r_frac_off"))}`,
       );
       assert(
-        r.toolTextById.get("r_frac_lim") === "one\n\n[2.5 more lines in file. Use offset=2.5 to continue.]",
-        `limit 1.5 mismatch: ${JSON.stringify(r.toolTextById.get("r_frac_lim"))}`,
+        r.toolTextById.get("r_frac_lim") === "one\n\n[3 more lines in file. Use offset=2 to continue.]",
+        `limit 1.5 schema truncation mismatch: ${JSON.stringify(r.toolTextById.get("r_frac_lim"))}`,
       );
       assert(
         r.toolTextById.get("r_neg_off") === "one\ntwo\n\n[2 more lines in file. Use offset=3 to continue.]",
         `offset -2 mismatch: ${JSON.stringify(r.toolTextById.get("r_neg_off"))}`,
       );
-      return "negative limit/offset and fractional offset/limit match JS slice reference";
+      return "negative limit/offset and schema-truncated fractional ranges match reference";
     });
 
     await runScenario("read.negative_sub_one_limit_empty_selection", async (env) => {
@@ -3384,17 +3504,19 @@ async function main() {
         { id: "r_neg_off_half", name: "read", args: { path: "four.txt", offset: 2, limit: -1.5 } },
         { id: "r_huge_off", name: "read", args: { path: "four.txt", offset: 1e30 } },
       ]);
+      // LLM schema `integer` truncates toward zero: -0.5 -> 0, -1.5 -> -1. Direct
+      // fractional/negative handling is covered by Blood unit tests (exec_read).
       assert(
-        r.toolTextById.get("r_neg_half") === "\n\n[4.5 more lines in file. Use offset=0.5 to continue.]",
-        `offset=1 limit=-0.5 must select zero lines: ${JSON.stringify(r.toolTextById.get("r_neg_half"))}`,
+        r.toolTextById.get("r_neg_half") === "\n\n[4 more lines in file. Use offset=1 to continue.]",
+        `offset=1 limit=-0.5 schema truncation mismatch: ${JSON.stringify(r.toolTextById.get("r_neg_half"))}`,
       );
       assert(
-        r.toolTextById.get("r_neg_off_half") === "\n\n[4.5 more lines in file. Use offset=0.5 to continue.]",
-        `offset=2 limit=-1.5 must select zero lines: ${JSON.stringify(r.toolTextById.get("r_neg_off_half"))}`,
+        r.toolTextById.get("r_neg_off_half") === "\n\n[4 more lines in file. Use offset=1 to continue.]",
+        `offset=2 limit=-1.5 schema truncation mismatch: ${JSON.stringify(r.toolTextById.get("r_neg_off_half"))}`,
       );
       const huge = r.toolTextById.get("r_huge_off") ?? "";
       assert(huge.includes("is beyond end of file (4 lines total)"), `huge offset must fail cleanly: ${JSON.stringify(huge)}`);
-      return "sub-one negative limits select no lines (JS slice truncation toward zero) and huge offsets fail cleanly";
+      return "schema-truncated sub-one negative limits select no lines and huge offsets fail cleanly";
     });
 
     await runScenario("read.empty_file_limit_fractional", async (env) => {
@@ -3576,13 +3698,17 @@ async function main() {
         { id: "b_null", name: "bash", args: { command: "printf ok", timeout: null } },
         { id: "b_neg", name: "bash", args: { command: "echo hi", timeout: -1 } },
         { id: "b_str", name: "bash", args: { command: "echo hi", timeout: "fast" } },
-        { id: "b_bool", name: "bash", args: { command: "echo hi", timeout: true } },
+        { id: "b_bool_false", name: "bash", args: { command: "echo hi", timeout: false } },
+        { id: "b_bool_true", name: "bash", args: { command: "printf hi", timeout: true } },
       ]);
       assert(r.toolTextById.get("b_null") === "ok", `null timeout mismatch: ${JSON.stringify(r.toolTextById.get("b_null"))}`);
       assert(/greater than 0|timeout/i.test(r.toolTextById.get("b_neg") ?? ""), `negative timeout not rejected: ${r.toolTextById.get("b_neg")}`);
       assert((r.toolTextById.get("b_str") ?? "").includes("timeout"), `string timeout not rejected: ${r.toolTextById.get("b_str")}`);
-      assert((r.toolTextById.get("b_bool") ?? "").includes("timeout"), `bool timeout not rejected: ${r.toolTextById.get("b_bool")}`);
-      return "timeout null falls back; negative/string/bool rejected";
+      // The published number schema coerces booleans (false -> 0 rejected, true -> 1s);
+      // raw boolean timeout rejection is covered by Blood unit tests (ToolExecutor).
+      assert((r.toolTextById.get("b_bool_false") ?? "").includes("timeout"), `bool false timeout not rejected: ${r.toolTextById.get("b_bool_false")}`);
+      assert(r.toolTextById.get("b_bool_true") === "hi", `bool true timeout mismatch: ${JSON.stringify(r.toolTextById.get("b_bool_true"))}`);
+      return "timeout null falls back; negative/string rejected; boolean schema-coerced";
     });
 
     await runScenario("bash.env_special_chars_and_utf8_output", async (env) => {
@@ -4746,6 +4872,229 @@ async function main() {
       assert(r.toolTextById.get("rz") === "one\ntwo\nthree", JSON.stringify(r.toolTextById.get("rz")));
       assert(r.toolTextById.get("rh") === "one\ntwo\nthree", JSON.stringify(r.toolTextById.get("rh")));
       return "offset=0 and saturating huge limit clamp match whole-file range";
+    });
+
+
+    // =========================================================================
+    // FINAL REACHABILITY: 6104 FIND ROOT, READ STREAMING MATRIX, 5208 LATE BASH
+    // =========================================================================
+
+    const streamLines = (count: number, make: (i: number) => string): string =>
+      Array.from({ length: count }, (_, i) => make(i)).join("\n");
+    const fiftyKbOfLines = `${streamLines(512, () => "y".repeat(99))}y`;
+    const streamTextCases: Array<[string, string]> = [
+      ["empty", ""],
+      ["no_trailing_newline", "alpha\nbeta\ngamma"],
+      ["trailing_newline", "alpha\nbeta\n"],
+      ["crlf", "alpha\r\nbeta\r\n\r\ngamma\r\n"],
+      ["bom_multibyte", "\uFEFFé€😀\nñ\u{10348}字\n😀😀😀"],
+      ["lines_2001", streamLines(2001, (i) => `line ${i}`)],
+      ["lines_2001_empty_more", `${streamLines(2001, (i) => `line ${i}`)}\n\nmore`],
+      ["first_line_over_50kb", `${"é".repeat(STREAM_MAX_BYTES / 2 + 1)}\nsecond`],
+      ["line_over_50kb_after_short", `a\nb\n${"z".repeat(60 * 1024)}\nc`],
+      ["exact_50kb_trailing_newline", `${fiftyKbOfLines}\n`],
+      ["exact_50kb_empty_more", `${fiftyKbOfLines}\n\nmore`],
+      ["multibyte_over_50kb", streamLines(700, (i) => `${i} ${"€😀".repeat(13)}`)],
+    ];
+    for (const [label, text] of streamTextCases) {
+      await runScenario(`read.streaming_matrix_${label}`, async (env) => {
+        const path = "subject.txt";
+        writeFileSync(join(env.cwd, path), Buffer.from(text, "utf-8"));
+        const total = text.split("\n").length;
+        const offsets: Array<number | undefined> = [undefined, 2, 3, total, total + 1];
+        const limits: Array<number | undefined> = [undefined, 0, 1, total];
+        const specs: Array<{ id: string; offset: number | undefined; limit: number | undefined }> = [];
+        for (const offset of offsets) {
+          for (const limit of limits) {
+            specs.push({ id: `s_${specs.length}`, offset, limit });
+          }
+        }
+        const calls: ToolCallSpec[] = specs.map((spec) => {
+          const args: Record<string, unknown> = { path };
+          if (spec.offset !== undefined) args.offset = spec.offset;
+          if (spec.limit !== undefined) args.limit = spec.limit;
+          return { id: spec.id, name: "read", args };
+        });
+        const r = await runToolCalls(bin, env, mock, calls, { timeoutMs: 30_000 });
+        for (const spec of specs) {
+          const expected = streamReferenceRead(text, path, spec.offset, spec.limit);
+          const expectedText = "error" in expected ? expected.error : expected.text;
+          const actual = r.toolTextById.get(spec.id) ?? "";
+          const normalizedActual = expectedText === "" && actual === "(no tool output)" ? "" : actual;
+          assert(
+            normalizedActual === expectedText,
+            `${label} offset=${spec.offset} limit=${spec.limit}: expected ${JSON.stringify(expectedText)}, got ${JSON.stringify(actual)}`,
+          );
+        }
+        return `${label}: ${specs.length} streaming offsets/limits match upstream reference`;
+      });
+    }
+
+    await runScenario("read.streaming_details_key_order", async (env) => {
+      writeFileSync(join(env.cwd, "order.txt"), streamLines(2001, (i) => `line ${i}`), "utf8");
+      const r = await runToolCalls(bin, env, mock, [
+        { id: "ord", name: "read", args: { path: "order.txt", offset: 1 } },
+      ], { mode: "json" });
+      const stdoutLine = r.stdout.split("\n").find((l) => l.includes("tool_execution_end") && l.includes("\"truncation\"")) ?? "";
+      assert(stdoutLine.length > 0, "missing truncation JSON event");
+      const keys = [
+        "\"content\":",
+        "\"truncated\":",
+        "\"truncatedBy\":",
+        "\"totalLines\":",
+        "\"totalBytes\":",
+        "\"outputLines\":",
+        "\"outputBytes\":",
+        "\"lastLinePartial\":",
+        "\"firstLineExceedsLimit\":",
+        "\"maxLines\":",
+        "\"maxBytes\":",
+      ];
+      let prev = -1;
+      for (const key of keys) {
+        const idx = stdoutLine.indexOf(key);
+        assert(idx > prev, `truncation key order mismatch at ${key} (idx=${idx}, prev=${prev})`);
+        prev = idx;
+      }
+      return "truncation details serialize in upstream key order";
+    });
+
+    await runScenario("read.streaming_invalid_utf8_maximal_subparts", async (env) => {
+      const raw = Buffer.concat([
+        Buffer.from("aé€😀\n😀b\u{10348}\n", "utf-8"),
+        Buffer.from([0x61, 0xc3, 0x0a, 0xe2, 0x82, 0x0a, 0xff, 0xfe, 0x80, 0xf0, 0x9f, 0x98, 0x0a, 0xed, 0xa0, 0x80]),
+      ]);
+      const path = "invalid-utf8.bin";
+      writeFileSync(join(env.cwd, path), raw);
+      const expected = streamReferenceRead(raw.toString("utf-8"), path, undefined, undefined);
+      const { text } = await invoke(env, "read", { path });
+      assert("text" in expected && text === expected.text, `invalid UTF-8 decode mismatch: ${JSON.stringify(text)}`);
+      return "invalid UTF-8 replaced like Buffer.toString";
+    });
+
+    await runScenario("find.6104_posix_root_file_first_segment", async (env) => {
+      const { event, text } = await invoke(env, "find", { pattern: "etc/passwd", path: "/", limit: 1 });
+      assert(event.isError === false && text === "etc/passwd", text);
+      return "root search preserved first path segment";
+    });
+
+    await runScenario("find.6104_posix_root_dir_single_trailing_slash", async (env) => {
+      const { event, text } = await invoke(env, "find", { pattern: "etc", path: "/", limit: 1 });
+      const firstLine = text.split("\n")[0] ?? "";
+      assert(event.isError === false && firstLine === "etc/", text);
+      assert(!firstLine.includes("//"), `double slash leaked: ${firstLine}`);
+      return "root directory result has one trailing slash";
+    });
+
+    await runScenario("find.6104_posix_backslash_filename_preserved", async (env) => {
+      const name = "file\\";
+      writeFileSync(join(env.cwd, name), "x", "utf8");
+      const { event, text } = await invoke(env, "find", { pattern: name });
+      assert(event.isError === false && text === name, JSON.stringify(text));
+      return "backslash in POSIX filename preserved";
+    });
+
+    await runScenario("find.6104_sibling_prefix_absolute_pattern_not_stripped", async (env) => {
+      mkdirSync(join(env.cwd, "models", "2"), { recursive: true });
+      writeFileSync(join(env.cwd, "models", "2", "file.txt"), "wrong");
+      mkdirSync(join(env.cwd, "models2"), { recursive: true });
+      writeFileSync(join(env.cwd, "models2", "file.txt"), "right");
+      const { event, text } = await invoke(env, "find", {
+        pattern: `${env.cwd}/models2/file.txt`,
+        path: "models",
+      });
+      assert(event.isError === false && text === "No files found matching pattern", text);
+      return "shared-prefix sibling search path did not strip prefix";
+    });
+
+    await runScenario("find.6104_symlink_root_canonical_absolute_pattern", async (env) => {
+      mkdirSync(join(env.cwd, "real", "sub"), { recursive: true });
+      writeFileSync(join(env.cwd, "real", "sub", "leaf.txt"), "leaf");
+      symlinkSync("real", join(env.cwd, "link"));
+      const { event, text } = await invoke(env, "find", {
+        pattern: `${env.cwd}/real/sub/*.txt`,
+        path: "link",
+      });
+      assert(event.isError === false && text === "sub/leaf.txt", text);
+      return "canonical absolute pattern stripped through symlinked search root";
+    });
+
+    await runScenario("find.6104_escaped_metachar_absolute_pattern", async (env) => {
+      mkdirSync(join(env.cwd, "a[b]"), { recursive: true });
+      writeFileSync(join(env.cwd, "a[b]", "x.txt"), "x");
+      const pattern = `${env.cwd}/a\\[b\\]/*.txt`;
+      const { event, text } = await invoke(env, "find", { pattern });
+      assert(event.isError === false && text === "a[b]/x.txt", text);
+      return "escaped glob metacharacters in absolute pattern matched";
+    });
+
+    await runScenario("find.6104_relative_escaped_backslash_name", async (env) => {
+      const name = "AI\\Models\\TextGen\\gemma4";
+      writeFileSync(join(env.cwd, name), "x");
+      const { event, text } = await invoke(env, "find", { pattern: "AI\\\\Models\\\\TextGen\\\\gemma4" });
+      assert(event.isError === false && text === name, JSON.stringify(text));
+      return "relative custom glob preserved literal backslash path";
+    });
+
+    await runScenario("find.6104_nested_absolute_pattern_prefix", async (env) => {
+      mkdirSync(join(env.cwd, "deep", "a", "b"), { recursive: true });
+      writeFileSync(join(env.cwd, "deep", "a", "b", "leaf.txt"), "leaf");
+      const { event, text } = await invoke(env, "find", {
+        pattern: `${env.cwd}/deep/a/b/*.txt`,
+        path: env.cwd,
+      });
+      assert(event.isError === false && text === "deep/a/b/leaf.txt", text);
+      return "deeper absolute pattern under search root kept relative path";
+    });
+
+    await runScenario("bash.late_output_after_operations_resolve_ignored", async (env) => {
+      const t0 = performance.now();
+      const command = "(sleep 0.25; echo late) & echo before; exit 0";
+      const { event, text } = await invoke(env, "bash", { command });
+      const elapsed = Math.round(performance.now() - t0);
+      assert(event.isError === false && text.trim() === "before", JSON.stringify(text));
+      assert(elapsed < 1000, `bash waited for late callback: ${elapsed}ms`);
+      return `late callback ignored; resolved in ${elapsed}ms`;
+    });
+
+    await runScenario("bash.background_output_within_grace_captured", async (env) => {
+      const command = "(sleep 0.03; echo tick) & echo head; exit 0";
+      const { event, text } = await invoke(env, "bash", { command });
+      assert(event.isError === false && text.includes("head") && text.includes("tick"), JSON.stringify(text));
+      assert(text.indexOf("head") < text.indexOf("tick"), text);
+      return "post-exit output during grace captured";
+    });
+
+    await runScenario("bash.late_output_after_timeout_resolution_ignored", async (env) => {
+      const command = "(sleep 0.4; echo late) & echo start; sleep 10";
+      const { event, text } = await invoke(env, "bash", { command, timeout: 0.2 });
+      assert(event.isError === true, text);
+      assert(text.includes("start") && text.includes("Command timed out after 0.2 seconds"), text);
+      assert(!text.includes("late"), `late output leaked: ${text}`);
+      return "timeout result never includes late background output";
+    });
+
+    await runScenario("read.image_resized_dimension_hint_once", async (env) => {
+      const path = "wide.png";
+      writeFileSync(join(env.cwd, path), createSolidRgbPng(2100, 12, 1, 2, 3));
+      const { text, messages } = await invoke(env, "read", { path });
+      const hits = (text.match(/displayed at/g) ?? []).length;
+      assert(hits === 1, `dimension hint repeated ${hits} times: ${text}`);
+      assert(text.includes("displayed at 2000x11"), text);
+      const payloads = [...findImagePayloads(messages, "image/png"), ...findImagePayloads(messages, "image/jpeg")];
+      assert(payloads.length === 1, `expected one processed image payload, got ${payloads.length}`);
+      return "resized image normalized once with one dimension hint";
+    });
+
+    await runScenario("read.image_bmp_conversion_hint_once", async (env) => {
+      const path = "tiny.bmp";
+      writeFileSync(join(env.cwd, path), createTinyBmp1x1Red24bpp());
+      const { text, messages } = await invoke(env, "read", { path });
+      assert(text === "Read image file tiny.bmp [image/png]\n[Image converted from image/bmp to image/png.]", text);
+      const hits = (text.match(/Image converted/g) ?? []).length;
+      assert(hits === 1, `conversion hint repeated ${hits} times: ${text}`);
+      assert(findImagePayloads(messages, "image/png").length === 1, "expected one converted PNG payload");
+      return "BMP conversion hint emitted exactly once";
     });
 
   } finally {
