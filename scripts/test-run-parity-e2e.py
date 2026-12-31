@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import subprocess
 import sys
@@ -41,7 +42,7 @@ SUMMARIES = {
 class SuiteTests(unittest.TestCase):
     def test_discover_and_map_every_suite(self):
         expected = {
-            "e2e-marrow-cli": ("marrow",),
+            "e2e-marrow-cli": ("marrow", "ribod"),
             "e2e-mito": ("mito",),
             "e2e-mito-ai": ("mito",),
             "e2e-mito-cli": ("mito",),
@@ -150,8 +151,8 @@ class RunnerTests(unittest.TestCase):
     def run_simulated(self, output, exit_code):
         with patch.object(runner, "suite_command", return_value=self.simulated_suite(output, exit_code)):
             return runner.run_suite(
-                "e2e-marrow-cli", {"marrow": self.binary}, self.work,
-                self.work / "suite", self.artifacts, 5, False,
+                "e2e-marrow-cli", {"marrow": self.binary, "ribod": Path("/unused/ribod")},
+                self.work, self.work / "suite", self.work / "home", self.artifacts, 5, False,
             )
 
     def truth_report(self):
@@ -184,13 +185,18 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(verified["runs"][0]["binary"], str(self.binary))
 
     def test_nonzero_exit_cannot_verify_even_with_passing_counts(self):
-        result = self.run_simulated(SUMMARIES["e2e-marrow-cli"][0], 7)
+        failures = ["[FAIL] first case", "  FAIL second case", "AssertionError: third case"]
+        failures.extend(f"[FAIL] case {number}" for number in range(4, 202))
+        output = "\n".join([*failures, "x" * 9000, SUMMARIES["e2e-marrow-cli"][0]])
+        result = self.run_simulated(output, 7)
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["passed"], 25)
         self.assertEqual(result["exit_code"], 7)
         self.assertEqual(self.truth_report()["passing_runs"], 0)
         record = json.loads(Path(result["artifact"]).read_text())
         self.assertEqual(record["exit_code"], 7)
+        self.assertEqual(result["failure_lines"], failures[:200])
+        self.assertNotIn(failures[0], result["output_tail"])
 
     def test_failure_count_cannot_verify_even_with_zero_exit(self):
         result = self.run_simulated("marrow CLI: 24 passed, 1 failed, 0 skipped", 0)
@@ -219,19 +225,58 @@ class RunnerTests(unittest.TestCase):
         self.assertNotIn("build --release pkg/ribod", plan)
         self.assertFalse(self.artifacts.exists())
 
+    def test_dry_run_uses_companion_binary_container_and_mounts_host_tools(self):
+        output = io.StringIO()
+        host_rg = self.work / "rg"
+        host_rg.symlink_to(self.binary)
+        host_fd = self.work / "fd"
+        host_fd.symlink_to("/opt/tools/fd")
+        tools = {"rg": str(host_rg), "fd": str(host_fd)}
+        with (contextlib.redirect_stdout(output),
+              patch.object(runner, "container_binaries", return_value={"ribod"}),
+              patch.object(runner.shutil, "which", side_effect=tools.get),
+              patch.object(runner, "execute", side_effect=AssertionError("ran a command"))):
+            code = runner.main(["--suites", "e2e-marrow-cli", "--dry-run",
+                                "--artifacts-dir", str(self.artifacts)])
+        self.assertEqual(code, 0)
+        argv = shlex.split(output.getvalue().splitlines()[-1])
+        self.assertEqual(argv[:2], ["docker", "run"])
+        for value in ("MARROW_BIN=", "RIBOD_BIN="):
+            self.assertTrue(any(arg.startswith(value) for arg in argv))
+        home = Path(next(arg.removeprefix("HOME=") for arg in argv if arg.startswith("HOME=")))
+        self.assertFalse(home.is_relative_to("/tmp"))
+        self.assertIn(f"{home}:{home}:rw", argv)
+        self.assertIn("TMPDIR=/tmp/pe-XXXXXX/0/t", argv)
+        self.assertIn("XDG_RUNTIME_DIR=/tmp/pe-XXXXXX/0/r", argv)
+        self.assertIn(f"{self.binary.resolve()}:/usr/local/bin/rg:ro", argv)
+        self.assertIn("/opt/tools/fd:/usr/local/bin/fd:ro", argv)
+
     def test_json_mode_runs_parity_truth(self):
         binaries_dir = self.work / "bin"
         binaries_dir.mkdir()
         (binaries_dir / "marrow").symlink_to(self.binary)
+        (binaries_dir / "ribod").symlink_to(self.binary)
         output = io.StringIO()
         simulated = self.simulated_suite(SUMMARIES["e2e-marrow-cli"][0], 0)
-        with contextlib.redirect_stdout(output), patch.object(runner, "suite_command", return_value=simulated):
+        with (contextlib.redirect_stdout(output),
+              patch.object(runner, "container_binaries", return_value={"ribod"}),
+              patch.object(runner, "suite_command", return_value=simulated) as suite_command,
+              patch.object(runner, "execute", wraps=runner.execute) as execute):
             code = runner.main(["--suites", "e2e-marrow-cli", "--binaries-dir", str(binaries_dir),
                                 "--artifacts-dir", str(self.artifacts), "--json"])
         self.assertEqual(code, 0)
         data = json.loads(output.getvalue())
         self.assertEqual(data["runs"][0]["passed"], 25)
+        self.assertEqual(data["runs"][0]["binary"], str(binaries_dir / "marrow"))
         self.assertEqual(data["verified"]["passing_runs"], 1)
+        _, _, work, env, container = suite_command.call_args.args
+        self.assertTrue(container)
+        self.assertEqual(execute.call_args.args[3], 1800)
+        home = Path(env["HOME"])
+        self.assertFalse(home.is_relative_to("/tmp"))
+        self.assertFalse(home.parent.parent.exists())
+        for key in ("TMPDIR", "XDG_RUNTIME_DIR"):
+            self.assertTrue(Path(env[key]).is_relative_to(work))
 
     def test_timeout_terminates_group_and_reaps_leader(self):
         # Both processes observe TERM. The leader exits and the worker stays

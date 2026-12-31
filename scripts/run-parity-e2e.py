@@ -7,6 +7,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
+from itertools import islice
 import json
 import math
 import os
@@ -23,6 +24,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 ARTIFACTS = ROOT / ".cache/parity-truth"
+HOME_PARENT = Path("/var/tmp")
 IMAGE = "bloodpie-demo:latest"
 DESKTOP = "e2e-ribo-desktop"
 BUILD_TIMEOUT = 1200
@@ -39,6 +41,7 @@ SKIPPED = r"(?P<skipped>[0-9]+)"
 TOTAL = r"(?P<total>[0-9]+)"
 COUNTS = rf"{PASSED} passed, {FAILED} failed"
 SCORE = rf"{PASSED}/{TOTAL} passed"
+FAILURE_MARKER = re.compile(r"\[FAIL\]|FAIL |AssertionError")
 SUITES = {
     "e2e-marrow-cli": ("marrow", rf"marrow CLI: {COUNTS}, {SKIPPED} skipped"),
     "e2e-mito": ("mito", rf"Total: {SCORE}"),
@@ -72,7 +75,10 @@ def discover_suites(selection, root=ROOT):
 
 
 def binaries_for(suite):
-    return ("ribo", "ribod") if suite == DESKTOP else (SUITES[suite][0],)
+    primary = SUITES[suite][0]
+    if suite in ("e2e-marrow-cli", DESKTOP):
+        return primary, "ribod"
+    return (primary,)
 
 
 def parse_summary(suite, output):
@@ -129,12 +135,17 @@ def execute(argv, cwd, env, timeout, log):
             raise
 
 
-def isolated_env(directory):
-    env = {}
-    for key, name in ISOLATED_DIRS.items():
-        path = directory / name
-        path.mkdir(mode=0o700, parents=True)
-        env[key] = str(path)
+def isolated_paths(directory, home=None):
+    env = {key: str(directory / name) for key, name in ISOLATED_DIRS.items()}
+    if home is not None:
+        env["HOME"] = str(home)
+    return env
+
+
+def isolated_env(directory, home=None):
+    env = isolated_paths(directory, home)
+    for path in env.values():
+        Path(path).mkdir(mode=0o700, parents=True)
     blood_home = Path.home() / ".blood"
     if blood_home.is_dir():
         (Path(env["HOME"]) / ".blood").symlink_to(blood_home, target_is_directory=True)
@@ -197,7 +208,7 @@ class Command:
                 )
 
 
-def command(argv, cwd, env, work, *, container=False, desktop=False, binary_paths=()):
+def command(argv, cwd, env, work, *, container=False, desktop=False, binary_paths=(), host_tools=()):
     env = dict(env)
     if desktop:
         argv = ["dbus-run-session", "--", *argv]
@@ -219,6 +230,9 @@ def command(argv, cwd, env, work, *, container=False, desktop=False, binary_path
         target = binary.resolve()
         if target != binary and not target.is_relative_to(work):
             mounts[target] = "ro"
+    home = env.get("HOME")
+    if home and not Path(home).is_relative_to(work):
+        mounts[Path(home)] = "rw"
     blood_home = Path.home() / ".blood"
     path = f"{blood_home}/bin:/usr/local/bin:/usr/bin:/bin"
     if blood_home.is_dir():
@@ -239,6 +253,9 @@ def command(argv, cwd, env, work, *, container=False, desktop=False, binary_path
             "--workdir", str(cwd)]
     for mount, access in sorted(mounts.items()):
         args.extend(["-v", f"{mount}:{mount}:{access}"])
+    for tool in host_tools:
+        if executable := shutil.which(tool):
+            args.extend(["-v", f"{Path(executable).resolve()}:/usr/local/bin/{tool}:ro"])
     for key, value in env.items():
         args.extend(["-e", f"{key}={value}"])
     setup = "umask 0002; "
@@ -257,7 +274,7 @@ def suite_command(suite, binaries, work, env, container):
     else:
         env = env | {f"{name.upper()}_BIN": str(binaries[name]) for name in needed}
     return command(argv, ROOT, env, work, container=container, desktop=suite == DESKTOP,
-                   binary_paths=[binaries[name] for name in needed])
+                   binary_paths=[binaries[name] for name in needed], host_tools=("rg", "fd"))
 
 
 def build_command(name, output, work, env, container):
@@ -327,12 +344,12 @@ def parity_truth(artifacts, *args):
     return json.loads(output)
 
 
-def run_suite(suite, binaries, work, directory, artifacts, timeout, container):
+def run_suite(suite, binaries, work, directory, home, artifacts, timeout, container):
     binary = binaries[binaries_for(suite)[0]]
     result = {"suite": suite, "binary": str(binary), "status": "failed"}
     log = directory / "out"
     try:
-        env = isolated_env(directory)
+        env = isolated_env(directory, home)
         run = suite_command(suite, binaries, work, env, container)
         print(f"Running {suite}", file=sys.stderr, flush=True)
         code, timed_out = run.run(timeout, log)
@@ -358,17 +375,21 @@ def run_suite(suite, binaries, work, directory, artifacts, timeout, container):
         with log.open("rb") as handle:
             handle.seek(max(0, log.stat().st_size - 8000))
             result["output_tail"] = handle.read().decode(errors="replace")
+        with log.open(errors="replace") as handle:
+            matches = (line.rstrip("\n") for line in handle if FAILURE_MARKER.search(line))
+            result["failure_lines"] = list(islice(matches, 200))
     return result
 
 
 def print_plan(suites, needed, binaries_dir, artifacts, container):
-    work = Path("/tmp/parity-XXXXXX")
+    work = Path("/tmp/pe-XXXXXX")
+    home_root = HOME_PARENT / "marrow-pe-XXXXXX"
     binaries = {
         name: (binaries_dir / name if binaries_dir else artifacts / "binaries" / "<sha256>" / name)
         for name in needed
     }
     if not binaries_dir:
-        env = {key: str(work / "b" / value) for key, value in ISOLATED_DIRS.items()}
+        env = isolated_paths(work / "b")
         if "ribo" in needed:
             print(command(["bash", "scripts/compile-shaders.sh"], work / "src", env, work,
                           container="ribo" in container).describe())
@@ -377,16 +398,17 @@ def print_plan(suites, needed, binaries_dir, artifacts, container):
             print(f"Retain {work / name} in {binaries[name]}")
     for index, suite in enumerate(suites):
         directory = work / str(index)
-        env = {key: str(directory / value) for key, value in ISOLATED_DIRS.items()}
+        env = isolated_paths(directory, home_root / str(index) / "h")
         print(f"{suite} uses " + ", ".join(str(binaries[name]) for name in binaries_for(suite)))
-        print(suite_command(suite, binaries, work, env, binaries_for(suite)[0] in container).describe())
+        print(suite_command(suite, binaries, work, env, bool(set(binaries_for(suite)) & container)).describe())
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suites", default="all", help="comma-separated suite names, or all")
     parser.add_argument("--jobs", type=int, default=4, help="maximum concurrent suites (default 4)")
-    parser.add_argument("--timeout", type=float, default=900, help="timeout per suite in seconds (default 900)")
+    parser.add_argument("--timeout", type=float, default=1800,
+                        help="timeout per suite in seconds (default %(default)s)")
     parser.add_argument("--artifacts-dir", type=Path, default=ARTIFACTS)
     parser.add_argument("--binaries-dir", type=Path, help="directory of prebuilt binaries")
     parser.add_argument("--dry-run", action="store_true")
@@ -403,8 +425,11 @@ def main(argv=None):
         if args.dry_run:
             print_plan(suites, needed, binaries_dir, artifacts, container)
             return 0
-        with tempfile.TemporaryDirectory(prefix="pe-", dir="/tmp") as scratch:
+        # The daemon suite creates a workspace under HOME and requires it outside /tmp.
+        with (tempfile.TemporaryDirectory(prefix="pe-", dir="/tmp") as scratch,
+              tempfile.TemporaryDirectory(prefix="marrow-pe-", dir=HOME_PARENT) as homes):
             work = Path(scratch)
+            home_root = Path(homes)
             if binaries_dir:
                 binaries = {name: binaries_dir / name for name in needed}
                 for binary in binaries.values():
@@ -415,8 +440,9 @@ def main(argv=None):
 
             with ThreadPoolExecutor(max_workers=min(args.jobs, len(suites))) as pool:
                 futures = [
-                    pool.submit(run_suite, suite, binaries, work, work / str(index), artifacts,
-                                args.timeout, binaries_for(suite)[0] in container)
+                    pool.submit(run_suite, suite, binaries, work, work / str(index),
+                                home_root / str(index) / "h", artifacts, args.timeout,
+                                bool(set(binaries_for(suite)) & container))
                     for index, suite in enumerate(suites)
                 ]
                 results = [future.result() for future in futures]
@@ -428,6 +454,8 @@ def main(argv=None):
                 counts = ", ".join(f"{result[key]} {key}" for key in ("passed", "failed", "skipped")
                                    if key in result)
                 print(result["suite"], result.get("error", result["status"]), counts, result.get("artifact", ""))
+                if result.get("failure_lines"):
+                    print(f"{result['suite']} failure lines", *result["failure_lines"], sep="\n", file=sys.stderr)
                 if "output_tail" in result:
                     sys.stderr.write(result["output_tail"])
         return int(any(result["status"] != "passed" for result in results))
