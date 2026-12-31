@@ -3301,6 +3301,265 @@ printf 'BASH_FINISHED\\n'
       return "the full 4 MiB reply and end marker reached stdout";
     });
 
+    // Batch 5: Pi 1.12.0 CLI, print, settings, model/auth resolution, and export.
+    const localArgs = ["--provider", "local", "--model", "mock-model"];
+    const ephemeralArgs = ["--no-session", ...localArgs];
+
+    // agent-dir-arg.test.ts and args.test.ts
+    await runScenario("[#18973] Startup uses the configured agent directory without a CLI override", async (env) => {
+      const configured = join(env.root, "configured-agent");
+      writeModels(configured, { local: { ...localProvider, models: [{ id: "configured-model" }] } });
+      env.env.PI_CODING_AGENT_DIR = configured;
+      const request = await printTurn(env, ["--no-session", "--provider", "local", "--model", "configured-model", "hello"]);
+      assert(request.body.model === "configured-model" && request.headers.authorization === "Bearer batch-fixture-key", JSON.stringify(request.body));
+      return "startup took both the model and the credential from the configured directory";
+    });
+
+    await runScenario("[#19056] -p selects print even with an explicit TUI mode", async (env) => {
+      const result = await runLiveCommand(bin, ["--offline", ...ephemeralArgs, "--mode", "tui", "-p", "hello"], env);
+      deepStrictEqual(result, { code: 0, stdout: "mock default response\n", stderr: "" });
+      assert(mock.requests.length === 1, "expected exactly one non-interactive turn");
+      deepStrictEqual(messageText(mock.requests[0], "user"), ["hello"]);
+      return "the shorthand ran one turn and returned its reply on stdout";
+    });
+
+    await runScenario("[#19059] --continue loads the latest saved conversation", async (env) => {
+      const args = ["--session-dir", env.sessionsDir, ...localArgs];
+      await printTurn(env, [...args, "first saved message"]);
+      const request = await printTurn(env, [...args, "--continue", "continue now"]);
+      deepStrictEqual(messageText(request, "user"), ["first saved message", "continue now"]);
+      deepStrictEqual(messageText(request, "assistant"), ["mock default response"]);
+      return "the continued request included the saved prompt and reply";
+    });
+
+    await runScenario("[#19077] Invalid and empty --mode values are rejected even before --version", async (env) => {
+      for (const mode of ["yaml", ""]) {
+        const result = await runLiveCommand(bin, ["--mode", mode, "--version"], env);
+        assert(result.code === 2 && result.stdout === "" &&
+          result.stderr.includes(`invalid value '${mode}' for '--mode' (expected text|json|rpc|tui)`), JSON.stringify(result));
+      }
+      deepStrictEqual(mock.requests, []);
+      return "both values produced a mode diagnostic before dispatch";
+    });
+
+    await runScenario("[#19079] --mode recognizes a following option as a missing value", async (env) => {
+      const result = await runLiveCommand(bin, ["--mode", "--version"], env);
+      assert(result.code === 2 && result.stdout === "" &&
+        result.stderr.includes("missing value for option '--mode'"), JSON.stringify(result));
+      deepStrictEqual(mock.requests, []);
+      return "the diagnostic identified the missing mode value";
+    });
+
+    await runScenario("[#19104] --no-prompt-templates sends a slash prompt through literally", async (env) => {
+      const prompts = join(env.agentDir, "prompts");
+      mkdirSync(prompts);
+      writeFileSync(join(prompts, "compose.md"), "Expanded prompt: $1");
+      const normal = await printTurn(env, [...ephemeralArgs, "/compose fixture"]);
+      const disabled = await printTurn(env, [...ephemeralArgs, "--no-prompt-templates", "/compose fixture"]);
+      deepStrictEqual(messageText(normal, "user"), ["Expanded prompt: fixture"]);
+      deepStrictEqual(messageText(disabled, "user"), ["/compose fixture"]);
+      return "template expansion happened only in the control turn";
+    });
+
+    await runScenario("[#19118] --no-tools suppresses the available tools", async (env) => {
+      const baseline = toolNames(await printTurn(env, [...ephemeralArgs, "hello"]));
+      assert(baseline.includes("read") && baseline.includes("bash"), JSON.stringify(baseline));
+      deepStrictEqual(toolNames(await printTurn(env, [...ephemeralArgs, "--no-tools", "hello"])), []);
+      return "the model received no tool definitions with the flag enabled";
+    });
+
+    await runScenario("[#19123] -t sends only the requested built-in tools", async (env) => {
+      const request = await printTurn(env, [...ephemeralArgs, "-t", "read,bash", "hello"]);
+      deepStrictEqual(toolNames(request).sort(), ["bash", "read"]);
+      return "the model saw both named tools";
+    });
+
+    await runScenario("[#19124] -t accepts additive and subtractive tool modifiers", async (env) => {
+      const baseline = toolNames(await printTurn(env, [...ephemeralArgs, "hello"]));
+      assert(baseline.includes("write") && !baseline.includes("grep"), JSON.stringify(baseline));
+      const modified = toolNames(await printTurn(env, [...ephemeralArgs, "-t", "+grep,-write", "hello"]));
+      deepStrictEqual(modified.sort(), [...baseline.filter(name => name !== "write"), "grep"].sort());
+      return "the model gained grep and lost write while keeping the other tools";
+    });
+
+    // settings-manager.test.ts
+    await runScenario("[#21206] Approved project settings replace the global default tool selection", async (env) => {
+      writeFileSync(join(env.agentDir, "settings.json"), JSON.stringify({ defaultTools: ["read", "bash"] }));
+      const initial = await printTurn(env, [...ephemeralArgs, "--approve", "hello"]);
+      deepStrictEqual(toolNames(initial).sort(), ["bash", "read"]);
+      const project = join(env.cwd, ".pi");
+      mkdirSync(project);
+      writeFileSync(join(project, "settings.json"), JSON.stringify({ defaultTools: ["grep"] }));
+      const overridden = await printTurn(env, [...ephemeralArgs, "--approve", "hello"]);
+      deepStrictEqual(toolNames(overridden), ["grep"]);
+      return "the project replaced the global list in the model request";
+    });
+
+    await runScenario("[#21209] Project and CLI modifiers layer over configured defaults", async (env) => {
+      writeFileSync(join(env.agentDir, "settings.json"), JSON.stringify({ defaultTools: ["read", "bash", "+find"] }));
+      const project = join(env.cwd, ".pi");
+      mkdirSync(project);
+      writeFileSync(join(project, "settings.json"), JSON.stringify({ defaultTools: ["-find", "+grep"] }));
+      const args = [...ephemeralArgs, "--approve"];
+      deepStrictEqual(toolNames(await printTurn(env, [...args, "hello"])).sort(), ["bash", "grep", "read"]);
+      deepStrictEqual(toolNames(await printTurn(env, [...args, "--tools", "+find", "hello"])).sort(), ["bash", "find", "grep", "read"]);
+      return "project modifiers applied first and the CLI could restore the removed tool";
+    });
+
+    // auth-storage.test.ts and model-registry.test.ts
+    const printKey = (env: IsolatedEnv, provider = "local") =>
+      runLiveCommand(bin, ["auth", "print-api-key", "--provider", provider], env);
+
+    await runScenario("[#19196] Auth storage resolves an environment-backed API key", async (env) => {
+      env.env.TEST_AUTH_STORAGE_KEY = "environment-key";
+      const auth = { local: { type: "api_key", key: "$TEST_AUTH_STORAGE_KEY" } };
+      const path = join(env.agentDir, "auth.json");
+      writeFileSync(path, JSON.stringify(auth), { mode: 0o600 });
+      deepStrictEqual(await printKey(env), { code: 0, stdout: "environment-key\n", stderr: "" });
+      deepStrictEqual(JSON.parse(readFileSync(path, "utf8")), auth);
+      return "the CLI resolved the stored reference and left the stored reference intact";
+    });
+
+    await runScenario("[#19227] Auth mutation rejects a malformed credential file and preserves its bytes", async (env) => {
+      const path = join(env.agentDir, "auth.json");
+      const malformed = "{invalid-json";
+      writeFileSync(path, malformed, { mode: 0o600 });
+      const result = await runLiveCommand(bin, ["auth", "logout", "openai"], env);
+      assert(result.code === 1 && result.stdout === "" && result.stderr.includes("auth"), JSON.stringify(result));
+      deepStrictEqual(readFileSync(path, "utf8"), malformed);
+      return "logout failed and the malformed file remained byte-for-byte intact";
+    });
+
+    await runScenario("[#20143] A command-backed models.json key uses command stdout", async (env) => {
+      writeModels(env.agentDir, { local: { ...localProvider, apiKey: "!printf 'command-key\\n'" } });
+      const request = await printTurn(env, [...ephemeralArgs, "hello"]);
+      assert(request.headers.authorization === "Bearer command-key", JSON.stringify(request.headers));
+      return "the provider received the credential emitted by the configured command";
+    });
+
+    await runScenario("[#20145] A multiline command-backed key retains its interior newline", async (env) => {
+      writeModels(env.agentDir, { local: { ...localProvider, apiKey: "!printf 'line1\\nline2'" } });
+      deepStrictEqual(await printKey(env), { code: 0, stdout: "line1\nline2\n", stderr: "" });
+      return "auth print returned both lines in the resolved key";
+    });
+
+    await runScenario("[#20149] A models.json key can reference an environment variable", async (env) => {
+      env.env.TEST_API_KEY_12345 = "env-api-key-value";
+      writeModels(env.agentDir, { local: { ...localProvider, apiKey: "$TEST_API_KEY_12345" } });
+      const request = await printTurn(env, [...ephemeralArgs, "hello"]);
+      assert(request.headers.authorization === "Bearer env-api-key-value", JSON.stringify(request.headers));
+      return "the configured variable became the request credential";
+    });
+
+    await runScenario("[#20097] A custom catalog entry replaces a built-in model with the same ID", async (env) => {
+      env.env.OPENAI_API_KEY = "catalog-key";
+      const args = ["--offline", "--list-models", "gpt-4o"];
+      const exactRows = (stdout: string) => stdout.split("\n").filter(line => line.startsWith("openai\tgpt-4o\t"));
+      const baseline = await runLiveCommand(bin, args, env);
+      assert(baseline.code === 0 && baseline.stderr === "" && exactRows(baseline.stdout).length === 1, JSON.stringify(baseline));
+      writeModels(env.agentDir, {
+        openai: { ...localProvider, models: [{ id: "gpt-4o", contextWindow: 12345, maxTokens: 512 }] },
+      });
+      const list = await runLiveCommand(bin, args, env);
+      assert(list.code === 0 && list.stderr === "", JSON.stringify(list));
+      deepStrictEqual(exactRows(list.stdout).map(line => line.split("\t").slice(0, 4)), [["openai", "gpt-4o", "12345", "512"]]);
+      const request = await printTurn(env, ["--no-session", "--provider", "openai", "--model", "gpt-4o", "hello"]);
+      assert(request.body.model === "gpt-4o" && request.path === "/v1/chat/completions", JSON.stringify(request.body));
+      return "one replacement row remained and the selected model called the replacement endpoint";
+    });
+
+    // model-resolver.test.ts
+    await runScenario("[#20188] An invalid fallback thinking suffix stays in the custom model ID", async (env) => {
+      const id = "vendor/custom:invalid";
+      const result = await runPrint(env, ["--no-session", "--model", `local/${id}`, "hello"]);
+      deepStrictEqual(result, { code: 0, stdout: "mock default response\n",
+        stderr: `Model "${id}" not found for provider "local". Using custom model id.\n` });
+      assert(mock.requests.length === 1 && mock.requests[0].body.model === id, JSON.stringify(mock.requests));
+      const state = await rpcState(env, ["--no-session", "--model", `local/${id}`], result.stderr);
+      const model = state.model as { provider: string; id: string };
+      assert(model?.provider === "local" && model.id === id && state.thinkingLevel === "off", JSON.stringify(state));
+      return "implicit provider resolution preserved the suffix and left thinking off";
+    });
+
+    // export-html-skill-block.test.ts and export-html-whitespace.test.ts
+    const exportSkill = (env: IsolatedEnv, prompt = "Inspect the fixture.") => exportFixture(env, [{
+      type: "message", message: {
+        role: "user",
+        content: [{ type: "text", text: `<skill name="inspect" location="/fixture/SKILL.md">\n# Skill instructions\n\nUse **care**.\n</skill>\n\n${prompt}` }],
+      },
+    }]);
+    const transcriptHtml = (html: string) => {
+      const section = html.match(/<section id="messages">([\s\S]*?)<\/section>/);
+      assert(section, "the export omitted the transcript section");
+      return section[1];
+    };
+
+    await runScenario("[#19553] HTML renders the prompt without its structural skill wrapper", async (env) => {
+      const transcript = transcriptHtml(await exportSkill(env));
+      assert(transcript.includes("Inspect the fixture.") && !/<\/?skill[\s>]|&lt;\/?skill[\s&]/.test(transcript), transcript);
+      return "the visible transcript included the prompt and omitted the wrapper tags";
+    });
+
+    await runScenario("[#19554] HTML renders the skill and user prompt as separate sibling blocks", async (env) => {
+      const transcript = transcriptHtml(await exportSkill(env));
+      assert(/class="skill-invocation"[\s\S]*?<\/div><\/div>\s*<div class="msg user user-message"[\s\S]*?Inspect the fixture\./.test(transcript), transcript);
+      const skillOnly = transcriptHtml(await exportSkill(env, ""));
+      assert(skillOnly.includes('class="skill-invocation"') && !skillOnly.includes("user-message"), skillOnly);
+      return "a sibling user block appeared only with a user prompt";
+    });
+
+    await runScenario("[#19555] HTML renders skill instructions as Markdown", async (env) => {
+      const transcript = transcriptHtml(await exportSkill(env));
+      assert(transcript.includes("<h1>Skill instructions</h1>") && transcript.includes("Use <strong>care</strong>."), transcript);
+      return "the skill body rendered both its Markdown heading and emphasis";
+    });
+
+    await runScenario("[#19556] HTML sidebar shows both the skill name and its user prompt", async (env) => {
+      const sidebar = (await exportSkill(env)).match(/<aside id="sidebar">([\s\S]*?)<\/aside>/);
+      assert(sidebar?.[1].match(/tree-role-skill[\s\S]*?inspect[\s\S]*?Inspect the fixture\./), JSON.stringify(sidebar));
+      return "the exported tree displayed the skill badge, name, and prompt";
+    });
+
+    await runScenario("[#19561] HTML preserves tool output whitespace on the line elements", async (env) => {
+      const html = await exportFixture(env, [{
+        type: "message", message: { role: "toolResult", toolName: "bash", toolCallId: "fixture",
+          content: [{ type: "text", text: "  keep  spaces\n    keep indentation" }], isError: false },
+      }]);
+      const css = html.match(/<style>([\s\S]*?)<\/style>/)?.[1];
+      assert(css?.match(/\.output-preview > div:not\(\.expand-hint\),\s*\.output-full > div:not\(\.expand-hint\)\s*\{[^}]*white-space:\s*pre-wrap/), "line-level wrapping rule missing");
+      assert(/\.ansi-line\s*\{[^}]*white-space:\s*pre;/.test(css), "the ANSI line rule did not preserve whitespace");
+      assert(!/\.output-preview,\s*\.output-full\s*\{[^}]*white-space:\s*pre-wrap/.test(css), "container-level wrapping would preserve template whitespace");
+      const transcript = transcriptHtml(html);
+      assert(transcript.includes(">  keep  spaces</div>") && transcript.includes(">    keep indentation</div>"), transcript);
+      return "the generated CSS applies whitespace preservation to individual lines, and the content kept its spaces";
+    });
+
+    await runScenario("[#19562] HTML emits adjacent ANSI lines without inserted source whitespace", async (env) => {
+      const html = await exportFixture(env, [{
+        type: "message", message: { role: "toolResult", toolName: "bash", toolCallId: "fixture",
+          content: [{ type: "text", text: "one\ntwo" }], isError: false },
+      }]);
+      const transcript = transcriptHtml(html);
+      assert(transcript.includes('<div class="ansi-line">one</div><div class="ansi-line">two</div>'), transcript);
+      return "the two output lines occupied adjacent ANSI line elements";
+    });
+
+    // export-html-system-messages.test.ts
+    await runScenario("[#19559] HTML treats a compaction snapshot as earlier system state", async (env) => {
+      const system = { type: "message", message: { role: "system", content: "Post-compaction system instructions" } };
+      const control = transcriptHtml(await exportFixture(env, [system]));
+      assert(control.includes("<summary>System Prompt</summary>"), control);
+      const snapshot = { role: "system", content: "Earlier system instructions" };
+      const html = await exportFixture(env, [
+        { type: "compaction", firstKeptEntryId: "entry-0", summary: "Earlier conversation", tokensBefore: 42, systemMessage: snapshot },
+        system,
+      ]);
+      const after = transcriptHtml(html);
+      const update = after.match(/<article class="msg system" id="entry-entry-1"[\s\S]*?<\/article>/)?.[0];
+      assert(update?.includes("<summary>System Update</summary>") && update.includes(system.message.content), after);
+      return "the same system entry was labeled as an update after the compaction snapshot";
+    });
+
   } finally {
     mock.stop();
     for (const sp of spillFilesToClean) {
