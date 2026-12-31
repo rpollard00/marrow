@@ -16,7 +16,9 @@
  *     `--thinking`, `--tools`, `--model`, and `--api-key` against that server.
  */
 
+import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -225,6 +227,14 @@ function createMockAiServer() {
         aborted: false,
       };
       requests.push(captured);
+
+      if (url.pathname === "/oauth/token") {
+        return Response.json({
+          access_token: "oauth-live-access",
+          refresh_token: "oauth-live-refresh",
+          expires_in: 3600,
+        });
+      }
 
       const turn = queue.shift() ?? { text: "mock default response" };
       if (turn.headerDelayMs) await Bun.sleep(turn.headerDelayMs);
@@ -1815,6 +1825,100 @@ async function main() {
       null,
       2,
     )}\n`;
+
+  const startPty = (argv: string[], ptyEnv: Record<string, string>, cwd: string) => {
+    let raw = "";
+    const decoder = new TextDecoder();
+    const proc = Bun.spawn(argv, {
+      cwd,
+      env: ptyEnv,
+      terminal: {
+        cols: 120,
+        rows: 40,
+        data(_terminal, data) {
+          raw += decoder.decode(data, { stream: true });
+        },
+      },
+    });
+    const terminal = proc.terminal!;
+    return {
+      proc,
+      terminal,
+      raw: () => raw,
+      kill: () => {
+        try {
+          proc.kill(9);
+        } catch {
+          // already exited
+        }
+      },
+      close: () => {
+        try {
+          terminal.close();
+        } catch {
+          // already closed
+        }
+      },
+    };
+  };
+  const waitPtyText = async (pty: { raw: () => string }, needle: string, timeoutMs = 8000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (pty.raw().includes(needle)) return;
+      await Bun.sleep(20);
+    }
+    throw new Error(`Timed out waiting for PTY text ${JSON.stringify(needle)}; tail=${pty.raw().slice(-1200)}`);
+  };
+  const waitPtyExit = async (pty: ReturnType<typeof startPty>, timeoutMs = 12000) => {
+    const res = await Promise.race([pty.proc.exited, Bun.sleep(timeoutMs).then(() => -999)]);
+    if (res === -999) {
+      pty.kill();
+      pty.close();
+      throw new Error(`Timed out waiting for PTY exit; tail=${pty.raw().slice(-1200)}`);
+    }
+    await Bun.sleep(50);
+    pty.close();
+    return res;
+  };
+  const authLoginCallback = async (
+    env: IsolatedEnv,
+    provider: string,
+    extraArgs: string[] = [],
+    extraEnv: Record<string, string> = {},
+  ) => {
+    const pty = startPty(
+      [bin, "auth", "login", provider, ...extraArgs],
+      {
+        ...env.env,
+        PI_OAUTH_TOKEN_URL: `${mock.origin}/oauth/token`,
+        PI_OAUTH_AUTHORIZE_URL: `${mock.origin}/oauth/authorize`,
+        ...extraEnv,
+      },
+      env.cwd,
+    );
+    try {
+      await waitPtyText(pty, "Open this URL to sign in:", 8000);
+      const raw = pty.raw();
+      const match = raw.match(/Open this URL to sign in:\s*\n?\s*(https?:\/\/\S+)/);
+      assert(match, `missing login URL in PTY output: ${raw.slice(-1200)}`);
+      const authUrl = new URL(match![1]);
+      const state = authUrl.searchParams.get("state") ?? "";
+      const redirectRaw =
+        authUrl.searchParams.get("redirect_uri") ?? authUrl.searchParams.get("callback_url") ?? "";
+      assert(redirectRaw, `missing redirect_uri/callback_url in login URL: ${authUrl.toString()}`);
+      return { pty, authUrl, redirectUrl: new URL(redirectRaw), state };
+    } catch (err) {
+      pty.kill();
+      pty.close();
+      throw err;
+    }
+  };
+  const oauthCallbackUrl = (redirectUrl: URL, code: string, state: string): string => {
+    const url = new URL(redirectUrl.toString());
+    url.searchParams.set("code", code);
+    if (state) url.searchParams.set("state", state);
+    return url.toString();
+  };
 
   const runSurrogateToolLoop = async (
     env: IsolatedEnv,
@@ -5944,6 +6048,167 @@ async function main() {
         res.stderr || res.stdout);
       return "openai-codex bearer token came from stored OAuth credential";
     }, { modelsRaw: JSON.stringify({ providers: { "openai-codex": { baseUrl: mock.origin + "/backend-api/codex" } } }) });
+
+    // ======================================================================
+    // 182-185: OAuth callback and stored credential flows.
+    // ======================================================================
+
+    await runScenario("182. OAuth callback completes alongside an idle socket and releases the port", async (env) => {
+      let spare: ReturnType<typeof createConnection> | undefined;
+      let first: Awaited<ReturnType<typeof authLoginCallback>> | undefined;
+      let second: Awaited<ReturnType<typeof authLoginCallback>> | undefined;
+      try {
+        first = await authLoginCallback(env, "radius", ["--no-browser"]);
+        const port = Number(first.redirectUrl.port);
+        assert(first.redirectUrl.hostname === "127.0.0.1" && port > 0, `unexpected radius redirect ${first.redirectUrl}`);
+        spare = createConnection({ host: "127.0.0.1", port });
+        await new Promise<void>((resolveConnect, rejectConnect) => {
+          const timer = setTimeout(() => rejectConnect(new Error("spare connection connect timeout")), 3_000);
+          spare!.once("connect", () => {
+            clearTimeout(timer);
+            resolveConnect();
+          });
+          spare!.once("error", (err) => {
+            clearTimeout(timer);
+            rejectConnect(err);
+          });
+        });
+        const closedPromise = new Promise<void>((resolveClosed) => spare!.once("close", resolveClosed));
+        spare.resume();
+        // The preconnect must survive the former 250 ms idle cutoff.
+        await Bun.sleep(400);
+        assert(!spare.destroyed && !spare.readableEnded, "idle socket closed before callback");
+
+        const response = await fetch(oauthCallbackUrl(first.redirectUrl, "first-code", first.state), {
+          headers: { Connection: "close" },
+          signal: AbortSignal.timeout(1_000),
+        });
+        const page = await response.text();
+        assert(response.status === 200 && page.includes("Signed in to Radius Gateway."),
+          `first callback status=${response.status} body=${page.slice(0, 200)}`);
+        const closeOutcome = await Promise.race([
+          closedPromise.then(() => "closed"),
+          Bun.sleep(3_000).then(() => "still-open"),
+        ]);
+        assert(closeOutcome === "closed", "idle keepalive socket remained open after callback");
+        const firstCode = await waitPtyExit(first.pty);
+        assert(firstCode === 0 && first.pty.raw().includes("Logged in to Radius Gateway"),
+          `first login exit=${firstCode} out=${first.pty.raw().slice(-800)}`);
+        const stored = JSON.parse(readFileSync(join(env.agentDir, "auth.json"), "utf8"));
+        assert(stored.radius?.type === "oauth" && stored.radius?.access === "oauth-live-access" &&
+          stored.radius?.refresh === "oauth-live-refresh", JSON.stringify(stored));
+        assert(mock.requests.some((req) => req.path === "/oauth/token" && req.rawBody.includes("code=first-code")),
+          "first token exchange did not reach loopback token endpoint");
+
+        second = await authLoginCallback(env, "radius", ["--no-browser"]);
+        assert(second.redirectUrl.port === String(port), `second login did not reuse port ${port}`);
+        const response2 = await fetch(oauthCallbackUrl(second.redirectUrl, "second-code", second.state));
+        const page2 = await response2.text();
+        assert(response2.status === 200 && page2.includes("Signed in to Radius Gateway."),
+          `second callback status=${response2.status} body=${page2.slice(0, 200)}`);
+        const secondCode = await waitPtyExit(second.pty);
+        assert(secondCode === 0 && second.pty.raw().includes("Logged in to Radius Gateway"),
+          `second login exit=${secondCode} out=${second.pty.raw().slice(-800)}`);
+        assert(mock.requests.some((req) => req.path === "/oauth/token" && req.rawBody.includes("code=second-code")),
+          "second token exchange did not reach loopback token endpoint");
+        return "callback completed alongside idle socket, then the same port completed a second OAuth login";
+      } finally {
+        if (spare && !spare.destroyed) spare.destroy();
+        for (const login of [first, second]) {
+          if (login && login.pty.proc.exitCode === null) {
+            login.pty.kill();
+            login.pty.close();
+          }
+        }
+      }
+    });
+
+    await runScenario("183. OAuth callback live login rejects timed out callback wait", async (env) => {
+      let login: Awaited<ReturnType<typeof authLoginCallback>> | undefined;
+      try {
+        login = await authLoginCallback(env, "radius", ["--no-browser"], { PI_OAUTH_TIMEOUT_MS: "150" });
+        const code = await waitPtyExit(login.pty, 8_000);
+        const out = login.pty.raw();
+        assert(code === 1 && (out.includes("TimedOut") || out.toLowerCase().includes("timed out")),
+          `expected timeout exit=1, got exit=${code} out=${out.slice(-800)}`);
+        const authPath = join(env.agentDir, "auth.json");
+        assert(!existsSync(authPath) || !readFileSync(authPath, "utf8").includes("oauth-live-access"),
+          "timed out login persisted OAuth credentials");
+        return "callback wait timed out without persisting credentials";
+      } finally {
+        if (login && login.pty.proc.exitCode === null) {
+          login.pty.kill();
+          login.pty.close();
+        }
+      }
+    });
+
+    await runScenario("184a. OpenAI accepts interactive API-key login alongside ChatGPT OAuth", async (env) => {
+      const pty = startPty([bin, "auth", "login", "openai", "--api-key"], env.env, env.cwd);
+      try {
+        await waitPtyText(pty, "API key", 8_000);
+        pty.terminal.write("sk-openai-login-key\r");
+        const code = await waitPtyExit(pty);
+        assert(code === 0, `OpenAI API-key login failed exit=${code} out=${pty.raw().slice(-800)}`);
+      } finally {
+        if (pty.proc.exitCode === null) {
+          pty.kill();
+          pty.close();
+        }
+      }
+      const stored = JSON.parse(readFileSync(join(env.agentDir, "auth.json"), "utf8"));
+      assert(stored.openai?.type === "api_key" && stored.openai?.key === "sk-openai-login-key", JSON.stringify(stored));
+      const printed = await runMito(bin, ["auth", "print-api-key", "--provider", "openai"], env);
+      assert(printed.code === 0 && printed.stdout.trim() === "sk-openai-login-key", printed.stderr || printed.stdout);
+      return "OpenAI API-key login stored and resolved through auth print-api-key";
+    }, routed("openai"));
+
+    await runScenario("184b. OpenAI ChatGPT OAuth login exchanges PKCE callback and reaches chat", async (env) => {
+      let login: Awaited<ReturnType<typeof authLoginCallback>> | undefined;
+      try {
+        login = await authLoginCallback(env, "openai", ["--no-browser"]);
+        assert(login.redirectUrl.hostname === "127.0.0.1" && login.redirectUrl.port === "1455",
+          `unexpected OpenAI redirect ${login.redirectUrl}`);
+        const response = await fetch(oauthCallbackUrl(login.redirectUrl, "openai-code", login.state));
+        const page = await response.text();
+        assert(response.status === 200 && page.includes("Signed in to OpenAI"),
+          `OpenAI callback status=${response.status} body=${page.slice(0, 200)}`);
+        const code = await waitPtyExit(login.pty);
+        assert(code === 0 && login.pty.raw().includes("Logged in to OpenAI"),
+          `OpenAI OAuth login exit=${code} out=${login.pty.raw().slice(-800)}`);
+      } finally {
+        if (login && login.pty.proc.exitCode === null) {
+          login.pty.kill();
+          login.pty.close();
+        }
+      }
+      const stored = JSON.parse(readFileSync(join(env.agentDir, "auth.json"), "utf8"));
+      assert(stored.openai?.type === "oauth" && stored.openai?.access === "oauth-live-access" &&
+        stored.openai?.refresh === "oauth-live-refresh", JSON.stringify(stored));
+      assert(mock.requests.some((req) => req.path === "/oauth/token" && req.rawBody.includes("code=openai-code")),
+        "OpenAI token exchange did not reach loopback token endpoint");
+      mock.setTurns([{ text: "OPENAI_CHATGPT_LOGIN_OK" }]);
+      const res = await runMito(bin, modelArgs("openai", "gpt-6-sol", ["--print", "Ping"]), env);
+      const req = mock.requests.find((item) => item.protocol === "responses");
+      assert(res.code === 0 && res.stdout.includes("OPENAI_CHATGPT_LOGIN_OK") && req &&
+        req.headers.authorization === "Bearer oauth-live-access" && !req.rawBody.includes("oauth-live-refresh"),
+        res.stderr || res.stdout);
+      return "ChatGPT OAuth login persisted and reached the live chat wire";
+    }, routed("openai"));
+
+    await runScenario("185. xAI stored OAuth toAuth resolves the access token for bearer output", async (env) => {
+      writeFileSync(join(env.agentDir, "auth.json"), JSON.stringify({
+        xai: { type: "oauth", access: "xai-access-tok", refresh: "xai-refresh-secret", expires: Date.now() + 3600_000 },
+      }));
+      const res = await runMito(bin, ["auth", "print-bearer-token", "--provider", "xai", "--min-expiry", "1m"], env);
+      assert(res.code === 0 && res.stdout.trim() === "xai-access-tok" && mock.requests.length === 0 &&
+        !res.stdout.includes("xai-refresh-secret"), res.stderr || res.stdout);
+      for (const req of mock.requests) {
+        assert(!req.rawBody.includes("xai-refresh-secret") && req.headers.authorization !== "Bearer xai-refresh-secret",
+          "refresh token leaked");
+      }
+      return "xAI OAuth access token resolved via toAuth without refresh";
+    });
   } finally {
     mock.stop();
   }

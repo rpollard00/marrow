@@ -3,6 +3,7 @@
 namespace marrow.mito_ai
 
 pub const DEFAULT_HTTPS_CONNECT_ATTEMPT_TIMEOUT_MS: u64 = 2_000u64
+priv const PROXY_CONNECT_MAX_HEAD: u64 = 32_768u64
 
 /// Parses an `httpIdleTimeoutMs` setting (`number`, numeric string, or `"disabled"`).
 pub fn parse_http_idle_timeout_ms(raw: str) -> Option<u64> {
@@ -58,38 +59,121 @@ priv fn parse_origin_url(url: str) -> std.Result<(bool, str, u16, str), str> {
     .Ok((parsed.scheme == .Https, parsed.host, parsed.port, parsed.target))
 }
 
-priv fn parse_ipv4_octets(host: str) -> std.Result<[u8; 4], str> {
-    let parts = host.split(".")
-    let octs: Vec<u8> = []
-    for p in parts {
-        let p_opt: Option<u64> = try p.parse_u64()
-        let v = match p_opt {
-            .Some(n) if n <= 255u64 => n.to_u8()
-            _ => return .Err("Expected IPv4 address, got: $host")
-        }
-        octs.push(v)
+priv fn parse_ipv4_addr(host: str) -> std.Result<u32, str> {
+    match http.parse_ip(host) {
+        .Some(.V4 { addr }) => .Ok(addr)
+        _ => .Err("Expected IPv4 address, got: $host")
     }
-    if octs.len() != 4u64 {
-        return .Err("Expected IPv4 address, got: $host")
-    }
-    .Ok([octs[0u64], octs[1u64], octs[2u64], octs[3u64]])
 }
 
-priv fn hd_read_http_status(head: str) -> u16 {
-    let lines = head.lines()
-    if lines.is_empty() { return 0u16 }
-    let idx = 0u64
-    for part in lines[0u64].split(" ") {
-        if idx == 1u64 {
-            let v_opt: Option<u64> = try part.parse_u64()
-            return match v_opt {
-                .Some(v) if v <= 999u64 => v.to_u16()
-                _ => 0u16
+// Poll in short intervals so an AbortSignal without a pollable waker can interrupt CONNECT.
+priv fn proxy_wait_ready(
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    timer: std.time.Timer
+) -> Result<(), str> needs { std.sys.Clock, std.sys.Poll, AbortSignal } {
+    loop {
+        if AbortSignal.is_aborted() { return .Err("Proxy CONNECT cancelled") }
+        let elapsed = timer.elapsed_ms()
+        if elapsed >= DEFAULT_HTTPS_CONNECT_ATTEMPT_TIMEOUT_MS { return .Err("Proxy CONNECT timed out") }
+        let wait_ms = std.num.min(25u64, DEFAULT_HTTPS_CONNECT_ATTEMPT_TIMEOUT_MS - elapsed)
+        match try std.sys.Poll.wait(mut poller, mut events, .Some(wait_ms * 1_000_000u64)) {
+            .Ok(n) if n > 0u64 => {
+                if AbortSignal.is_aborted() { return .Err("Proxy CONNECT cancelled") }
+                if timer.elapsed_ms() >= DEFAULT_HTTPS_CONNECT_ATTEMPT_TIMEOUT_MS {
+                    return .Err("Proxy CONNECT timed out")
+                }
+                return .Ok(())
             }
+            .Ok(_) => ()
+            .Err(e) => return .Err("Proxy CONNECT poll failed: $e")
         }
-        idx = idx + 1u64
     }
-    0u16
+}
+
+priv fn check_proxy_connect_head(
+    mut head: std.bytes.Bytes
+) -> Result<(), str> {
+    let bad_head = "Malformed proxy CONNECT response headers"
+    let line_end = http.line_end_of(head.view_of(), 0u64, head.len())
+    let status_line = std.bytes.Bytes.new()
+    status_line.push_bytes(head.view_of()[0u64..line_end])
+    status_line.push_str("\r\n\r\n")
+    let .Ok(status_head) = try http.parse_reply_head_span(status_line.view_of(), true) else {
+        return .Err(bad_head)
+    }
+    let status = status_head.status
+    if status >= 200u16 && status < 300u16 {
+        // RFC 9112 §6.3 ignores framing fields on 2xx CONNECT. Rename just those field
+        // names so the HTTP parser still validates every byte of the field lines.
+        let line = line_end + 2u64
+        while line < head.len() - 2u64 {
+            let end = http.line_end_of(head.view_of(), line, head.len())
+            let colon = std.bytes.find_byte(head.view_of(), line, end, ':')
+            let rx = head.view_of()
+            if std.bytes.eq_ignore_ascii_case(rx, line, colon, "content-length")
+                || std.bytes.eq_ignore_ascii_case(rx, line, colon, "transfer-encoding") {
+                head.set(line, 'X')
+            }
+            line = end + 2u64
+        }
+    }
+    if (try http.parse_reply_head(head.view_of(), true)).is_err() { return .Err(bad_head) }
+    if status < 200u16 || status >= 300u16 { return .Err("Proxy CONNECT rejected with status $status") }
+    .Ok(())
+}
+
+priv fn establish_proxy_connect(
+    fd: std.os.Fd,
+    request: std.bytes.Bytes,
+    timer: std.time.Timer
+) -> Result<(), str> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, AbortSignal } {
+    let .Ok(poller) = try std.sys.Poll.open() else { return .Err("Could not open proxy CONNECT poller") }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let token = std.sys.Token { raw: 0u64 }
+    let writable = std.sys.Interest.of(.Writable)
+    if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), token, writable)).is_err() {
+        return .Err("Could not poll proxy CONNECT socket")
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    proxy_wait_ready(mut poller, mut events, timer)?
+    if (try std.sys.Net.connect_finish(fd)) is .Err(e) { return .Err("Proxy connect failed: $e") }
+    let sent: u64 = 0u64
+    while sent < request.len() {
+        proxy_wait_ready(mut poller, mut events, timer)?
+        match try std.sys.Net.send_from(fd, request, sent) {
+            .Ok(0u64) => return .Err("Proxy closed during CONNECT send")
+            .Ok(n) => { sent += n }
+            .Err(e) if e.kind == .WouldBlock => ()
+            .Err(e) => return .Err("Proxy CONNECT send failed: $e")
+        }
+    }
+    let readable = std.sys.Interest.of(.Readable)
+    if (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), token, readable)).is_err() {
+        return .Err("Could not poll proxy CONNECT reply")
+    }
+    let head = std.bytes.Bytes.with_capacity(1024u64)
+    let scan: u64 = 0u64
+    proxy_wait_ready(mut poller, mut events, timer)?
+    while head.len() < PROXY_CONNECT_MAX_HEAD {
+        if AbortSignal.is_aborted() { return .Err("Proxy CONNECT cancelled") }
+        if timer.elapsed_ms() >= DEFAULT_HTTPS_CONNECT_ATTEMPT_TIMEOUT_MS {
+            return .Err("Proxy CONNECT timed out")
+        }
+        // The first byte after the head belongs to the tunnel. Leave it in the socket
+        // for HttpStream.open_fd, which takes a descriptor and has no preread buffer.
+        match try std.sys.Net.recv_upto(fd, mut head, 1u64) {
+            .Ok(0u64) => return .Err("Proxy CONNECT closed before response headers"),
+            .Ok(_) => {
+                if (try http.scan_head(head.view_of(), mut scan)).is_ok() {
+                    return check_proxy_connect_head(mut head)
+                }
+            }
+            .Err(e) if e.kind == .WouldBlock => { proxy_wait_ready(mut poller, mut events, timer)? }
+            .Err(e) => return .Err("Proxy CONNECT read failed: $e")
+        }
+    }
+    .Err("Proxy CONNECT response headers too large")
 }
 
 /// Sends an HTTP GET through an HTTP proxy using an explicit `CONNECT host:port HTTP/1.1`
@@ -101,53 +185,30 @@ pub fn http_proxy_tunnel_get(
     origin_url: str,
     headers: Vec<(str, str)> = []
 ) -> std.Result<(u16, str), str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, AbortSignal }
 {
     let (_, origin_host, origin_port, _path) = parse_origin_url(origin_url)?
-    let octs = parse_ipv4_octets(proxy_host)?
+    let proxy_bits = parse_ipv4_addr(proxy_host)?
     let proxy_addr = std.sys.SocketAddr.v4(
-        std.sys.Ipv4Addr.from_octets([octs[0u64], octs[1u64], octs[2u64], octs[3u64]]),
+        std.sys.Ipv4Addr.from_bits(proxy_bits),
         proxy_port
     )
-    let fd = match try std.sys.Net.connect(proxy_addr, .None) {
-        .Ok(s) => s
+    let timer = std.time.Timer.start()
+    if AbortSignal.is_aborted() { return .Err("Proxy CONNECT cancelled") }
+    let fd = match try std.sys.Net.connect_start(proxy_addr) {
+        .Ok(.Connected { fd }) => move fd
+        .Ok(.InProgress { fd }) => move fd
         .Err(e) => return .Err("Proxy connect failed: $e")
     }
-    let connect_req = "CONNECT $origin_host:$origin_port HTTP/1.1\r\nHost: $origin_host:$origin_port\r\n\r\n"
-    if (try std.sys.Net.send(fd, std.bytes.of_str(connect_req))) is .Err(e) {
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
         std.sys.Net.close_quiet(move fd)
-        return .Err("Proxy CONNECT send failed: $e")
+        return .Err("Could not set proxy CONNECT socket non-blocking: $e")
     }
-    let buf = std.bytes.Bytes.with_capacity(1024u64)
-    let resp_bytes = std.bytes.Bytes.new()
-    let got_head = false
-    for _ in 0..32 {
-        buf.clear()
-        match try std.sys.Net.recv_upto(fd, mut buf, 1024u64) {
-            .Ok(0u64) => break
-            .Ok(_) => {
-                resp_bytes.push_bytes(buf.view_of())
-                let cur = (try std.text.from_utf8_slice(resp_bytes.view_of())).ok() ?? ""
-                if cur.contains("\r\n\r\n") {
-                    got_head = true
-                    break
-                }
-            }
-            .Err(e) => {
-                std.sys.Net.close_quiet(move fd)
-                return .Err("Proxy CONNECT read failed: $e")
-            }
-        }
-    }
-    if !got_head {
+    let connect_req = std.bytes.Bytes.new()
+    connect_req.push_str("CONNECT $origin_host:$origin_port HTTP/1.1\r\nHost: $origin_host:$origin_port\r\n\r\n")
+    if establish_proxy_connect(fd, connect_req, timer) is .Err(e) {
         std.sys.Net.close_quiet(move fd)
-        return .Err("Proxy CONNECT closed before response headers")
-    }
-    let head_str = (try std.text.from_utf8_slice(resp_bytes.view_of())).ok() ?? ""
-    let status = hd_read_http_status(head_str)
-    if status < 200u16 || status >= 300u16 {
-        std.sys.Net.close_quiet(move fd)
-        return .Err("Proxy CONNECT rejected with status $status")
+        return .Err(e)
     }
     let req = http.ClientRequest.get(origin_url.clone())
     for h in headers {
