@@ -8716,6 +8716,1220 @@ async function main() {
       });
     }
 
+    // Batch 10. Exercise the production codecs, credential store and provider catalog.
+    const loopbackProvider = (provider: string, config: object) => ({
+      modelsRaw: JSON.stringify({ providers: { [provider]: {
+        baseUrl: mock.origin + "/v1", apiKey: "batch10-key", ...config,
+      } } }),
+    });
+    const streamProbe = async (
+      env: IsolatedEnv, provider: string, model: string, turns: MockTurn[],
+      extra: string[] = [], vars: Record<string, string> = {},
+    ) => {
+      mock.setTurns(turns);
+      const res = await runMito(bin, modelArgs(provider, model,
+        ["--mode", "json", "--tools", "none", ...extra, "Provider probe"]).filter(
+        arg => arg !== "--no-session" || !extra.includes("--session")), env, 8_000, vars);
+      const events = parseJsonLines(res.stdout);
+      assert(assistantMessages(events).length > 0, res.stderr || res.stdout);
+      return { res, events, msg: lastAssistant(events) };
+    };
+    const completeProbe = async (
+      env: IsolatedEnv, provider: string, model: string,
+      extra: string[] = [], vars: Record<string, string> = {},
+    ) => {
+      const before = mock.requests.length;
+      const { res, msg } = await streamProbe(env, provider, model, [{ text: "Wire checked" }], extra, vars);
+      const req = mock.requests[before];
+      assert(res.code === 0 && msg.stopReason === "stop" && messageText(msg) === "Wire checked" &&
+        mock.requests.length === before + 1, res.stderr || JSON.stringify(msg));
+      return req;
+    };
+    const writeProbeSession = (env: IsolatedEnv, id: string, history: object[] = []) => {
+      const path = join(env.sessionsDir, "batch10.jsonl");
+      const timestamp = new Date().toISOString();
+      writeFileSync(path, [
+        { type: "session", version: 3, id, cwd: env.cwd, timestamp },
+        ...history.map((message, index) => ({
+          type: "message", id: "entry-" + index, parentId: index ? "entry-" + (index - 1) : null, timestamp, message,
+        })),
+      ].map(row => JSON.stringify(row)).join("\n") + "\n");
+      return ["--session", path];
+    };
+
+    for (const [title, sessionId, retention, compat, expectedKey, expectedRetention] of [
+      ["[#13007] Completions omits cache settings on a proxy without long retention",
+        "session-proxy", "long", { supportsLongCacheRetention: false }, undefined, undefined],
+      ["[#13011] A Completions proxy can disable the key and retain 24-hour caching",
+        "session-proxy", "long", { promptCacheKeyMode: "disabled", supportsLongCacheRetention: true }, undefined, "24h"],
+      ["[#13013] Completions truncates the proxy cache key by Unicode characters",
+        "𐐀".repeat(67), "short", { promptCacheKeyMode: "enabled" }, "𐐀".repeat(64), undefined],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        const req = await completeProbe(env, "batch-proxy", "probe", sessionId ? writeProbeSession(env, sessionId) : [],
+          retention ? { PI_CACHE_RETENTION: retention } : {});
+        assert(req.protocol === "completions" && req.body.prompt_cache_key === expectedKey &&
+          req.body.prompt_cache_retention === expectedRetention, req.rawBody);
+        return "the proxy sent the expected cache fields";
+      }, loopbackProvider("batch-proxy", { api: "openai-completions", models: [{ id: "probe", compat }] }));
+    }
+
+    for (const [title, provider, model, compat, retention, headers, expected] of [
+      ["[#13015] Completions emits all opted-in cache-affinity headers", "batch-proxy", "probe",
+        { sendSessionAffinityHeaders: true }, "short", {}, ["affinity-probe", "affinity-probe", "affinity-probe", undefined]],
+      ["[#13016] Baseten enables cache-affinity headers from its built-in catalog", "baseten", "zai-org/GLM-5.2",
+        undefined, "short", {}, [undefined, "affinity-probe", "affinity-probe", undefined]],
+      ["[#13017] Completions supports OpenAI affinity without the session-id header", "openai", "gpt-4o-mini",
+        { sendSessionAffinityHeaders: true, sessionAffinityFormat: "openai-nosession", promptCacheKeyMode: "enabled" },
+        "short", {}, [undefined, "affinity-probe", "affinity-probe", undefined]],
+      ["[#13018] Completions proxies can opt into OpenRouter affinity", "batch-proxy", "probe",
+        { sendSessionAffinityHeaders: true, sessionAffinityFormat: "openrouter" },
+        "short", {}, [undefined, undefined, undefined, "affinity-probe"]],
+      ["[#13019] OpenRouter Completions uses its session header by default", "openrouter", "auto",
+        undefined, "short", {}, [undefined, undefined, undefined, "affinity-probe"]],
+      ["[#13020] OpenRouter Completions lets the model disable affinity", "openrouter", "auto",
+        { sendSessionAffinityHeaders: false }, "short", {}, [undefined, undefined, undefined, undefined]],
+      ["[#13022] Explicit Completions headers override generated affinity", "batch-proxy", "probe",
+        { sendSessionAffinityHeaders: true }, "short",
+        { session_id: "override-session", "x-client-request-id": "override-request", "x-session-affinity": "override-affinity" },
+        ["override-session", "override-request", "override-affinity", undefined]],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        const req = await completeProbe(env, provider, model, writeProbeSession(env, "affinity-probe"),
+          { PI_CACHE_RETENTION: retention });
+        const actual = ["session_id", "x-client-request-id", "x-session-affinity", "x-session-id"].map(
+          key => req.headers[key]);
+        assert(req.protocol === "completions" && Bun.deepEquals(actual, [...expected]), JSON.stringify(req.headers));
+        if (compat && "sessionAffinityFormat" in compat && compat.sessionAffinityFormat === "openai-nosession") {
+          assert(req.body.prompt_cache_key === "affinity-probe" && req.body.session_id === undefined, req.rawBody);
+        }
+        if (expected[3] || provider === "openrouter") {
+          assert(req.body.prompt_cache_key === undefined && req.body.session_id === undefined, req.rawBody);
+        }
+        return "the wire headers matched the selected affinity policy";
+      }, loopbackProvider(provider, { api: "openai-completions", headers,
+        ...(provider === "batch-proxy" ? { models: [{ id: model, compat }] } : { modelOverrides: { [model]: { compat } } }),
+      }));
+    }
+
+    for (const [title, compat, retention, expectedHeaders, expectedKey] of [
+      ["[#13147] Responses proxy affinity uses the same session in the body and headers",
+        {}, "short", ["affinity-probe", "affinity-probe", undefined], "affinity-probe"],
+      ["[#13152] Responses can suppress the session header while keeping other affinity",
+        { sessionAffinityFormat: "openai-nosession" }, "short", [undefined, "affinity-probe", undefined], "affinity-probe"],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        const req = await completeProbe(env, "batch-proxy", "probe", writeProbeSession(env, "affinity-probe"),
+          { PI_CACHE_RETENTION: retention });
+        const headers = ["session-id", "x-client-request-id", "x-session-id"].map(key => req.headers[key]);
+        assert(req.protocol === "responses" && req.body.session_id === undefined && req.body.prompt_cache_key === expectedKey &&
+          Bun.deepEquals(headers, [...expectedHeaders]), JSON.stringify({ body: req.body, headers }));
+        return "the request body and headers used the expected Responses affinity";
+      }, loopbackProvider("batch-proxy", { api: "openai-responses", models: [{ id: "probe", compat }] }));
+    }
+
+    const batchCompletions = loopbackProvider("openai", { api: "openai-completions" });
+    for (const [title, useHistory, historyEnabled] of [
+      ["[#12988] Completions omits tools for an empty enabled tool set", false, false],
+      ["[#12998] Completions omits tools with completed tool history by default", true, false],
+      ["[#12999] Completions emits an empty tools array when tool history requires it", true, true],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        const timestamp = Date.now();
+        const session = useHistory ? writeProbeSession(env, "finished-tools", [
+          { role: "user", content: [{ type: "text", text: "Read the file" }], timestamp },
+          { role: "assistant", content: [{ type: "toolCall", id: "call_history", name: "read", arguments: { path: "a.txt" } }],
+            api: "openai-completions", provider: "openai", model: "gpt-4o-mini", stopReason: "toolUse", timestamp },
+          { role: "toolResult", toolCallId: "call_history", toolName: "read", content: [{ type: "text", text: "Read completed" }],
+            isError: false, timestamp },
+        ]) : [];
+        const req = await completeProbe(env, "openai", "gpt-4o-mini", session);
+        assert(req.protocol === "completions" && Bun.deepEquals(req.body.tools, historyEnabled ? [] : undefined), req.rawBody);
+        if (useHistory) {
+          const messages = req.body.messages as Array<{ role: string; tool_call_id?: string }>;
+          assert(messages.some(msg => msg.role === "tool" && msg.tool_call_id === "call_history"), req.rawBody);
+        }
+        return "the tools field matched the active declarations and transcript history";
+      }, loopbackProvider("openai", { api: "openai-completions",
+        modelOverrides: { "gpt-4o-mini": { compat: { requiresToolsWithToolHistory: historyEnabled } } },
+      }));
+    }
+
+    const bedrockStop = { rawSse: [
+      sseFrame({ contentBlockDelta: { contentBlockIndex: 0, delta: { text: "Wire checked" } } }),
+      sseFrame({ messageStop: { stopReason: "end_turn" } }),
+    ] };
+    for (const [title, model] of [
+      ["[#12234] Bedrock omits GPT-6 reasoning controls when off",
+        "global.openai.gpt-6-sol"],
+      ["[#12236] Bedrock omits reasoning controls when GLM hides off",
+        "global.zai.glm-5.3"],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        const { res, msg } = await streamProbe(env, "amazon-bedrock", model, [bedrockStop], ["--thinking", "off"]);
+        const [req] = mock.requests;
+        assert(res.code === 0 && msg.stopReason === "stop" && messageText(msg) === "Wire checked" &&
+          mock.requests.length === 1 && req.path.endsWith("/converse-stream") &&
+          req.body.additionalModelRequestFields === undefined, res.stderr || req?.rawBody);
+        return "the ConverseStream request omitted reasoning fields when thinking was off";
+      }, loopbackProvider("amazon-bedrock", {}));
+    }
+
+    for (const [title, headers, apiKey, expected] of [
+      ["[#12179] Bedrock forwards custom headers on the normal agent request",
+        { "X-Custom": "agent-header" }, "batch10-key", "agent-header"],
+      ["[#12188] Bedrock treats the explicit API key as a bearer token",
+        {}, "explicit-bedrock-key", undefined],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        const { res, msg } = await streamProbe(env, "amazon-bedrock", "global.openai.gpt-6-sol", [bedrockStop], ["--api-key", apiKey]);
+        const [req] = mock.requests;
+        assert(res.code === 0 && msg.stopReason === "stop" && messageText(msg) === "Wire checked" &&
+          mock.requests.length === 1 && req.path.endsWith("/converse-stream") &&
+          req.headers["x-custom"] === expected && req.headers.authorization === "Bearer " + apiKey,
+          res.stderr || JSON.stringify(req?.headers));
+        return "the ConverseStream request carried the expected bearer and configured headers";
+      }, loopbackProvider("amazon-bedrock", { headers }));
+    }
+
+    await runScenario("[#12629] Gemini and Vertex end a continuation turn after one request", async (env) => {
+      for (const provider of googleAdapters) {
+        writeFileSync(env.modelsJsonPath, loopbackProvider(provider, {
+          api: provider === "google-vertex" ? "google-vertex" : "google-generative-ai",
+          models: [{ id: "gemini-2.5-flash" }],
+        }).modelsRaw);
+        const before = mock.requests.length;
+        const { msg } = await streamProbe(env, provider, "gemini-2.5-flash", [{ rawSse: [sseFrame({
+          candidates: [{ content: { role: "model", parts: [{ text: "partial" }] },
+            finishReason: "CONTINUATION", continuationToken: "token-1" }],
+        })] }]);
+        assert(mock.requests.length === before + 1 && mock.requests[before].protocol === "google" &&
+          msg.stopReason === "length" && messageText(msg) === "partial", JSON.stringify(msg));
+      }
+      return "both Google transports returned a length stop without continuing";
+    });
+
+    for (const [title, basePath, headers, userAgent] of [
+      ["[#12663] Vertex sends a real API key on the API-key route", "/v1", {}, /^pi\/1\.12\.0\b/],
+      ["[#12665] Vertex preserves the configured User-Agent", "/v1", { "User-Agent": "custom-agent" }, /^custom-agent$/],
+      ["[#12667] Vertex routes API-key requests to a custom base URL", "/custom/collection", {}, /^pi\/1\.12\.0\b/],
+      ["[#12668] Vertex keeps a versioned custom URL without appending another version",
+        "/teams/vertex/v1beta1", {}, /^pi\/1\.12\.0\b/],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        const model = "gemini-2.5-flash";
+        const req = await completeProbe(env, "google-vertex", model, ["--api-key", "AIzaSyExampleRealisticLookingApiKey123456"]);
+        assert(req.protocol === "google" && req.path === `${basePath}/models/${model}:streamGenerateContent` &&
+          new URLSearchParams(req.query).get("alt") === "sse" && userAgent.test(req.headers["user-agent"] ?? "") &&
+          req.headers["x-goog-api-key"] === "AIzaSyExampleRealisticLookingApiKey123456" && req.headers.authorization === undefined,
+          JSON.stringify(req));
+        return "the key and request path reached the Vertex endpoint";
+      }, loopbackProvider("google-vertex", { baseUrl: mock.origin + basePath, headers,
+        api: "google-vertex", models: [{ id: "gemini-2.5-flash" }],
+      }));
+    }
+
+    const agentRetrySettings = { settingsRaw: JSON.stringify({
+      retry: { enabled: true, maxRetries: 1, baseDelayMs: 10, provider: { maxRetries: 1, maxRetryDelayMs: 500 } },
+      cacheWarming: "off", autoCompact: false,
+    }) };
+    const allowanceText = "You've reached your monthly Google AI Ultra allowance in third-party apps. Switch to a Gemini API key (https://aistudio.google.com/apikey) or wait for it to reset.";
+    const allowanceError = { code: "too_many_requests", message: allowanceText };
+    const zeroLimitText = "Rate limit exceeded for model gemini-4-argon (limit: 0 tokens per day)";
+    const quotaError = (quotaId: string, quotaValue: string) => ({
+      message: "Resource exhausted.",
+      details: [{ "@type": "type.googleapis.com/google.rpc.QuotaFailure", violations: [{ quotaId, quotaValue }] }],
+    });
+    const unavailable = "gemini-4-hydrogen is not available on the Google AI Ultra plan. Choose another model.";
+    const allowanceGuide = "Learn more: https://ai.dev/connect";
+    for (const [title, cases] of [
+      ["[#12569] Google Interactions preserves allowance text and adds only a meaningful reset",
+        [[429, allowanceError, "1050000", `429 ${allowanceText} Resets in 12d 3h. ${allowanceGuide}`],
+          [429, allowanceError, "30", `429 ${allowanceText} ${allowanceGuide}`]]],
+      ["[#12570] Google Interactions identifies monthly quota errors from three provider forms",
+        [[429, quotaError("GenerateTokensPer30DaysPerUser", "1000000"), "0", "429 Resource exhausted. Monthly Google AI Ultra allowance reached."],
+          [429, { message: "Rate limit exceeded (usage per month)" }, "0", "Monthly Google AI Ultra allowance reached"],
+          [429, { message: "Too many requests." }, "19104", "429 Too many requests. Monthly Google AI Ultra allowance reached (resets in 5h 19m)."]]],
+      ["[#12573] Google Interactions explains both unsupported-model response forms",
+        ["Model gemini-4-argon is not supported for per-user quota requests.", "Model gemini-4-argon isn't supported for this request."]
+          .map(message => [400, { message, code: "invalid_request" }, "0", `400 ${message} ${unavailable}`] as const)],
+      ["[#12577] Google Interactions monthly allowance stops request and agent retries",
+        [[429, allowanceError, "0", allowanceText]]],
+      ["[#12578] Google Interactions excluded model stops request and agent retries",
+        [[429, { message: zeroLimitText }, "0", unavailable]]],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        for (const [httpStatus, error, retryAfter, diagnostic] of cases) {
+          const before = mock.requests.length;
+          mock.setTurns([{ httpStatus, httpBody: JSON.stringify({ error }), retryAfter }, { text: "unexpected retry" }]);
+          const res = await runMito(bin, interactionsArgs("Check allowance", ["--tools", "none"]), env, 8_000);
+          const msg = lastAssistant(parseJsonLines(res.stdout));
+          assert(res.code !== 0 && msg.stopReason === "error" && String(msg.errorMessage).includes(diagnostic) &&
+            mock.requests.length === before + 1 && mock.requests[before].protocol === "interactions", JSON.stringify(msg));
+        }
+        return "the provider diagnostic was surfaced after one attempt for each response";
+      }, agentRetrySettings);
+    }
+
+    await runScenario("[#12579] Google Interactions retries a per-minute limit and streams the answer", async (env) => {
+      mock.setTurns([
+        { httpStatus: 429, httpBody: JSON.stringify({ error: { message: "Too many requests." } }), retryAfter: "0" },
+        { rawSse: [interactionStart(0, "model_output"), interactionDelta(0, "text", { text: "hello" }),
+          interactionStop(0), interactionEnd("completed")] },
+      ]);
+      const res = await runMito(bin, interactionsArgs("Retry this turn", ["--tools", "none"]), env, 8_000);
+      const events = parseJsonLines(res.stdout);
+      const msg = lastAssistant(events);
+      assert(res.code === 0 && mock.requests.length === 2 && mock.requests.every(req => req.protocol === "interactions") &&
+        mock.requests[0].rawBody === mock.requests[1].rawBody && msg.stopReason === "stop" &&
+        Bun.deepEquals(msg.content, [{ type: "text", text: "hello" }]) && textDeltas(events) === "hello", JSON.stringify(msg));
+      return "the same request was retried once and yielded one text block";
+    }, agentRetrySettings);
+
+    const mistralTransport = loopbackProvider("mistral", {});
+    const mistralModel = "mistral-large-latest";
+    const mistralDelta = (delta: object, finish_reason: string | null = null, usage?: object) =>
+      sseFrame({ id: "mistral-batch10", choices: [{ index: 0, delta, finish_reason }], usage });
+    const nativeThought = (text: string) => ({ type: "thinking", thinking: [{ type: "text", text }] });
+    const mistralTimeout = { ...mistralTransport, settingsRaw: JSON.stringify({
+      retry: { enabled: false, provider: { maxRetries: 0, timeoutMs: 170 } }, cacheWarming: "off",
+    }) };
+    await runScenario("[#12796] Mistral reports its timeout waiting for response headers", async (env) => {
+      const { res, msg } = await streamProbe(env, "mistral", mistralModel, [{ headerDelayMs: 650, text: "too late" }]);
+      assert(res.code !== 0 && mock.requests.length === 1 && msg.stopReason === "error" &&
+        String(msg.errorMessage).endsWith("Mistral response headers timed out after 170ms"), JSON.stringify(msg));
+      return "the header timeout terminated the single request";
+    }, mistralTimeout);
+
+    await runScenario("[#12797] Mistral keeps an active response open longer than the header timeout", async (env) => {
+      const { res, events, msg } = await streamProbe(env, "mistral", mistralModel, [{ frameDelayMs: 90, rawSse: [
+        ...Array.from({ length: 5 }, () => mistralDelta({ content: [nativeThought("x")] })),
+        mistralDelta({}, "stop"), "data: [DONE]\n\n",
+      ] }]);
+      const content = msg.content as Array<Record<string, unknown>>;
+      assert(res.code === 0 && mock.requests.length === 1 && mock.requests[0].sseChunksSent === 7 &&
+        msg.stopReason === "stop" && thinkingDeltas(events) === "xxxxx" &&
+        content.length === 1 && content[0].type === "thinking" && content[0].thinking === "xxxxx", JSON.stringify(msg));
+      return "every thinking delta survived a response longer than the header deadline";
+    }, mistralTimeout);
+
+    await runScenario("[#12798] Mistral preserves an HTTP rejection status and JSON body", async (env) => {
+      const httpBody = '{"message":"blocked by gateway"}';
+      const { res, msg } = await streamProbe(env, "mistral", mistralModel, [{ httpStatus: 403, httpBody }]);
+      assert(res.code !== 0 && mock.requests.length === 1 && msg.stopReason === "error" &&
+        msg.errorMessage === `Mistral API error (403): ${httpBody}`, JSON.stringify(msg));
+      return "the full gateway response reached the assistant error";
+    }, mistralTransport);
+
+    for (const [title, thinking, promptMode] of [
+      ["[#12802] Mistral Magistral sends reasoning prompt mode for an unmapped model", "medium", "reasoning"],
+      ["[#12803] Mistral Magistral omits both reasoning controls with thinking omitted", undefined, undefined],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        const req = await completeProbe(env, "mistral", "magistral-medium-latest", thinking ? ["--thinking", thinking] : []);
+        assert(req.protocol === "completions" && req.body.prompt_mode === promptMode &&
+          req.body.reasoning_effort === undefined, req.rawBody);
+        return "the Magistral request used the expected reasoning toggle";
+      }, mistralTransport);
+    }
+
+    await runScenario("[#12795] Mistral aborts while waiting for an SSE data chunk", async (env) => {
+      mock.setTurns([{ rawSse: [": opened\n\n"], holdStreamMs: 4_000 }]);
+      const rpc = new RpcClient(bin, modelArgs("mistral", mistralModel, ["--mode", "rpc", "--tools", "none"]), env);
+      try {
+        rpc.send({ id: "waiting", type: "prompt", message: "Wait for the first chunk" });
+        assert((await rpc.waitForResponse("waiting")).success, "Mistral prompt rejected");
+        await waitUntil(() => mock.requests[0]?.sseChunksSent === 1, 3_000, "open Mistral SSE response");
+        rpc.send({ id: "abort-wait", type: "abort" });
+        assert((await rpc.waitForResponse("abort-wait")).success, "Mistral abort rejected");
+        const event = await rpc.waitFor(ev => ev.type === "message_end" &&
+          (ev.message as Record<string, unknown>)?.stopReason === "aborted", "aborted assistant", 4_000);
+        assert(messageText(event.message as Record<string, unknown>) === "" && mock.requests.length === 1,
+          JSON.stringify(event));
+        await waitUntil(() => mock.abortedCount === 1, 2_000, "Mistral disconnect");
+        return "the live RPC abort closed the stalled SSE connection";
+      } finally {
+        await rpc.close();
+      }
+    }, mistralTransport);
+
+    await runScenario("[#12791] Empty Mistral deltas do not split thought, text or fragmented tool calls", async (env) => {
+      const toolDelta = (args: string, first = false) => ({ content: "", tool_calls: [{
+        index: 0, ...(first ? { id: "abc123456" } : {}), function: { name: first ? "read" : "", arguments: args },
+      }] });
+      const { res, events } = await streamProbe(env, "mistral", "zai-glm-5-3", [{ rawSse: [
+        mistralDelta({ content: "" }), mistralDelta({ content: [nativeThought("first part,")] }),
+        mistralDelta({ content: "" }), mistralDelta({ content: [{ type: "text", text: "" }] }),
+        mistralDelta({ content: [nativeThought(" second part."), { type: "text", text: "Reading." }] }),
+        mistralDelta(toolDelta("", true)), mistralDelta(toolDelta('{"path":')), mistralDelta(toolDelta('"a.txt"}')),
+        mistralDelta({ content: "" }, "tool_calls"), "data: [DONE]\n\n",
+      ] }, { text: "Wire checked" }], ["--tools", "read"]);
+      const [first] = assistantMessages(events);
+      assert(res.code === 0 && mock.requests.length === 2 && first.stopReason === "toolUse" &&
+        Bun.deepEquals(first.content, [{ type: "thinking", thinking: "first part, second part." },
+          { type: "text", text: "Reading." }, { type: "toolCall", id: "abc123456", name: "read", arguments: { path: "a.txt" } }]) &&
+        toolExecutions(events).ends.get("abc123456")?.text.includes("ALPHA_FILE_CONTENT"), JSON.stringify(first));
+      return "the assistant retained exactly three blocks and executed the complete read arguments";
+    }, mistralTransport);
+
+    const callbackFetch = (url: URL | string, method = "GET") =>
+      fetch(url, { method, signal: AbortSignal.timeout(3_000), headers: { Connection: "close" } });
+
+    await runScenario("[#12912] OAuth callback ignores stray requests until the correct state and code", async (env) => {
+      const { pty, redirectUrl, state } = await authLoginCallback(env, "radius", ["--no-browser"]);
+      try {
+        assert(redirectUrl.hostname === "127.0.0.1" && state.length > 0, redirectUrl.toString());
+        const wrongPath = await callbackFetch(new URL("/other", redirectUrl));
+        await wrongPath.text();
+        const wrongState = await callbackFetch(oauthCallbackUrl(redirectUrl, "stray", "wrong-state"));
+        const mismatch = await wrongState.text();
+        const wrongMethod = await callbackFetch(oauthCallbackUrl(redirectUrl, "stray", state), "POST");
+        await wrongMethod.text();
+        const missingCode = new URL(redirectUrl);
+        missingCode.searchParams.set("state", state);
+        const missing = await callbackFetch(missingCode);
+        await missing.text();
+        assert(wrongPath.status === 404 && wrongState.status === 400 && mismatch.includes("State mismatch.") &&
+          wrongMethod.status === 404 && missing.status === 400 && mock.requests.length === 0, mismatch);
+        const valid = await callbackFetch(oauthCallbackUrl(redirectUrl, "the-code", state));
+        const page = await valid.text();
+        assert(valid.status === 200 && valid.headers.get("content-type") === "text/html; charset=utf-8" &&
+          page.includes("Sign-in Complete") && page.includes("Signed in to Radius Gateway.") &&
+          await waitPtyExit(pty, 5_000) === 0 && mock.requests.length === 1 &&
+          mock.requests[0].body.code === "the-code" && existsSync(join(env.agentDir, "auth.json")), page);
+        return "four stray requests were ignored and only the valid code was exchanged";
+      } finally {
+        await disposePty(pty);
+      }
+    });
+
+    await runScenario("[#12915] OAuth callback reports a provider redirect error without exchanging a token", async (env) => {
+      const { pty, redirectUrl, state } = await authLoginCallback(env, "radius", ["--no-browser"]);
+      try {
+        redirectUrl.searchParams.set("state", state);
+        redirectUrl.searchParams.set("error", "access_denied");
+        redirectUrl.searchParams.set("error_description", "User denied access");
+        const response = await callbackFetch(redirectUrl);
+        const page = await response.text();
+        assert(response.status === 400 && page.includes("User denied access") &&
+          await waitPtyExit(pty, 5_000) !== 0 && pty.raw().includes("User denied access") &&
+          mock.requests.length === 0 && !existsSync(join(env.agentDir, "auth.json")), page + pty.raw());
+        return "the browser and CLI reported the same denial without storing a credential";
+      } finally {
+        await disposePty(pty);
+      }
+    });
+
+    await runScenario("[#12874] A stored OpenAI API key takes precedence over the environment", async (env) => {
+      const stored = join(env.agentDir, "auth.json");
+      writeFileSync(stored, JSON.stringify({ openai: { type: "api_key", key: "stored-key" } }));
+      const ambient = { OPENAI_API_KEY: "env-key" };
+      const selected = await completeProbe(env, "openai", "gpt-4o-mini", [], ambient);
+      rmSync(stored);
+      const fallback = await completeProbe(env, "openai", "gpt-4o-mini", [], ambient);
+      assert(selected.headers.authorization === "Bearer stored-key" && fallback.headers.authorization === "Bearer env-key",
+        "stored and ambient authentication precedence differed on the wire");
+      return "removing the stored key restored the environment fallback";
+    }, { modelsRaw: JSON.stringify({ providers: { openai: { baseUrl: mock.origin + "/v1", api: "openai-completions" } } }) });
+
+    const priceImageResponse = async (env: IsolatedEnv, usage: object) => {
+      const before = mock.requests.length;
+      const imageModel = "google/gemini-3-pro-image";
+      const result = await runModelTool(env, {
+        baseUrl: mock.origin + "/studio/v1", apiKey: "image-pricing-key",
+        models: [{ id: imageModel, type: "image", api: "openrouter-chat-images", output: ["image"],
+          cost: { input: 2, output: 12, imageOutput: 120, cacheRead: 0.2, cacheWrite: 0.375 } }],
+      }, `
+        const model = await models.getModelOfType("image", "studio", ${JSON.stringify(imageModel)});
+        return await models.generateImages(model, { input: [{ type: "text", text: "A compass rose" }] });
+      `, [{ httpStatus: 200, httpBody: JSON.stringify({
+        id: "image-pricing-response", usage, choices: [{ finish_reason: "stop", message: {
+          content: null, images: [{ image_url: `data:image/png;base64,${TINY_PNG_BASE64}` }],
+        } }],
+      }) }]);
+      const request = mock.requests[before + 1];
+      assert(mock.requests.length === before + 3 && request.path === "/studio/v1/chat/completions" &&
+        request.body.model === imageModel && request.body.stream === false &&
+        request.headers.authorization === "Bearer image-pricing-key" &&
+        result.stopReason === "stop", JSON.stringify(result));
+      return result;
+    };
+
+    await runScenario("[#13209] OpenRouter prices reasoning and image tokens as subsets of output", async (env) => {
+      const { usage } = await priceImageResponse(env, {
+        prompt_tokens: 15, completion_tokens: 2290,
+        completion_tokens_details: { reasoning_tokens: 1000, image_tokens: 1120 },
+      });
+      assert(usage.output === 2290 && usage.reasoning === 1000 && usage.imageOutput === 1120 &&
+        Math.abs(usage.cost.output - (1120 * 120 + 1170 * 12) / 1e6) < 1e-9 &&
+        usage.cost.totalFromProvider !== true, JSON.stringify(usage));
+      return "image and other output tokens used different catalog rates without double-counting reasoning";
+    });
+
+    const upstreamCostParts = { upstream_inference_prompt_cost: 0.6, upstream_inference_completions_cost: 0.3 };
+    for (const [title, accounting, expected, reported] of [
+      ["[#13212] OpenRouter favors a reported non-BYOK total over catalog rates",
+        [{ cost: 0, is_byok: false, cost_details: { upstream_inference_cost: 0 } }], 0, true],
+      ["[#13213] OpenRouter adds upstream inference cost to a BYOK charge",
+        [{ cost: 0.1, is_byok: true, cost_details: { ...upstreamCostParts, upstream_inference_cost: 0.9 } }], 1, true],
+      ["[#13214] OpenRouter sums BYOK components when the upstream total is missing",
+        [{ cost: 0.1, is_byok: true, cost_details: { ...upstreamCostParts, upstream_inference_cost: null } }], 1, true],
+      ["[#13215] OpenRouter keeps catalog prices for incomplete accounting",
+        [{ cost: null, is_byok: false, cost_details: null }, { cost: 0.1, is_byok: true, cost_details: null }],
+        (15 * 2 + 1290 * 120) / 1e6, false],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        for (const report of accounting) {
+          const result = await priceImageResponse(env, { prompt_tokens: 15, completion_tokens: 1290, ...report });
+          assert(result.output.length === 1 && result.output[0].type === "image" &&
+            Math.abs(result.usage.cost.total - expected) < 1e-9 &&
+            (result.usage.cost.totalFromProvider === true) === reported, JSON.stringify(result.usage));
+        }
+        return "the live result retained the correct total and the accounting source";
+      });
+    }
+
+    await runScenario("[#12880] OAuth refresh rotates an expired credential and returns its new bearer", async (env) => {
+      const path = join(env.agentDir, "auth.json");
+      writeFileSync(path, JSON.stringify({ radius: {
+        type: "oauth", access: "old-token", refresh: "old-refresh", expires: 1, gateway: mock.origin,
+      } }));
+      mock.setTurns([{ httpStatus: 200, httpBody: JSON.stringify({
+        access_token: "new-token", refresh_token: "new-refresh", expires_in: 3600,
+      }) }]);
+      const res = await runMito(bin, ["auth", "print-bearer-token", "--provider", "radius"], env, 8_000);
+      const stored = JSON.parse(readFileSync(path, "utf8")).radius;
+      const [req] = mock.requests;
+      assert(res.code === 0 && res.stdout.trim() === "new-token" && mock.requests.length === 1 &&
+        req.body.grant_type === "refresh_token" && req.body.refresh_token === "old-refresh" &&
+        stored.access === "new-token" && stored.refresh === "new-refresh" && stored.expires > Date.now(),
+        res.stderr || "the credential store or refresh form differed from the expected values");
+      return "one refresh exchanged the expired credential and persisted both rotated tokens";
+    }, routed("radius"));
+
+    await runScenario("[#12198] The Bedrock CLI catalog includes provider models", async (env) => {
+      const res = await runMito(bin, [...BASE_FLAGS, "--list-models", "amazon-bedrock"], env);
+      const rows = res.stdout.split("\n").filter(line => line.startsWith("amazon-bedrock\t"));
+      assert(res.code === 0 && rows.some(line => line.includes("\tglobal.openai.gpt-6-sol\t")) &&
+        rows.some(line => line.includes("\topenai.gpt-oss-120b-1:0\t")) && mock.requests.length === 0, res.stderr || res.stdout);
+      return `${rows.length} Bedrock models came from the live catalog without a request`;
+    }, loopbackProvider("amazon-bedrock", {}));
+
+    await runScenario("[#12149] The Baseten GLM 5.2 catalog lists only text input", async (env) => {
+      const res = await runMito(bin, [...BASE_FLAGS, "--list-models", "zai-org/GLM-5.2"], env);
+      const row = res.stdout.split("\n").find(line => line.startsWith("baseten\tzai-org/GLM-5.2\t"));
+      assert(res.code === 0 && row?.split("\t").at(-1) === "no" && mock.requests.length === 0, res.stderr || res.stdout);
+      return "the built-in GLM 5.2 row excludes image input";
+    }, loopbackProvider("baseten", {}));
+
+    for (const [title, provider, extraEnv, token] of [
+      ["[#12454] Copilot does not accept generic GitHub environment credentials",
+        "github-copilot", { GH_TOKEN: "gh-token", GITHUB_TOKEN: "github-token" }, undefined],
+      ["[#12455] Copilot resolves COPILOT_GITHUB_TOKEN even with generic tokens set",
+        "github-copilot", { COPILOT_GITHUB_TOKEN: "copilot-token", GH_TOKEN: "gh-token", GITHUB_TOKEN: "github-token" }, "copilot-token"],
+      ["[#12456] ZAI China Coding Plan resolves its dedicated environment key",
+        "zai-coding-cn", { ZAI_CODING_CN_API_KEY: "zai-coding-cn-token" }, "zai-coding-cn-token"],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        const res = await runMito(bin, ["auth", "print-api-key", "--provider", provider], env, 5_000, extraEnv);
+        assert(mock.requests.length === 0 && (token === undefined ? res.code !== 0 && !res.stdout.trim() :
+          res.code === 0 && res.stdout.trim() === token), res.stderr || res.stdout);
+        return "the CLI resolved only the provider's supported environment key";
+      }, routed(provider));
+    }
+
+    for (const [title, provider, model, compat] of [
+      ["[#13076] Completions leaves strict off when model compatibility disables it",
+        "openai", "gpt-4o-mini", { supportsStrictMode: false }],
+      ["[#13077] Unknown Completions endpoints keep optional schema properties optional",
+        "batch-proxy", "probe", {}],
+      ["[#13078] DeepSeek Completions retains strict tools on the built-in model",
+        "deepseek", "deepseek-v4-pro", undefined],
+      ["[#13079] Groq Completions sends a non-strict tool schema", "groq", "openai/gpt-oss-20b", undefined],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        const req = await completeProbe(env, provider, model, ["--tools", "read"]);
+        const tools = req.body.tools as Array<{ function: { name: string; strict?: boolean; parameters: { required: string[] } } }>;
+        assert(req.protocol === "completions" && tools.length === 1 && tools[0].function.name === "read" &&
+          tools[0].function.strict === (provider === "deepseek" ? true : undefined) &&
+          Bun.deepEquals(tools[0].function.parameters.required, provider === "deepseek" ?
+            ["path", "offset", "limit"] : ["path"]), req.rawBody);
+        return "the read schema kept the required fields and strictness appropriate for the provider";
+      }, loopbackProvider(provider, { api: "openai-completions", ...(provider === "batch-proxy" ?
+        { models: [{ id: model, compat }] } : { modelOverrides: { [model]: { compat } } }),
+      }));
+    }
+
+    for (const [title, finishReason, delta, diagnostic, supportsFinishReason] of [
+      ["[#13089] Completions surfaces an unknown provider finish reason as an error",
+        "network_error", "partial", "Provider finish_reason: network_error", true],
+      ["[#13091] Completions rejects EOF after only null finish reasons",
+        null, "partial answer", "Stream ended without finish_reason", true],
+      ["[#13092] Completions accepts a finish-reasonless stream when compatibility allows it",
+        null, "complete answer", undefined, false],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        const frames = [sseFrame({ choices: [{ delta: { content: delta }, finish_reason: null }] })];
+        if (finishReason) frames.push(sseFrame({ choices: [{ delta: {}, finish_reason: finishReason }] }));
+        else if (supportsFinishReason) frames.push(frames[0]);
+        const { res, events, msg } = await streamProbe(env, "batch-proxy", "probe", [{ rawSse: frames }]);
+        assert(mock.requests.length === 1 && textDeltas(events).includes(delta) &&
+          (diagnostic ? res.code !== 0 && msg.stopReason === "error" && msg.errorMessage === diagnostic :
+            res.code === 0 && msg.stopReason === "stop" && messageText(msg) === delta), JSON.stringify(msg));
+        return "the codec applied the configured terminal-frame requirement";
+      }, loopbackProvider("batch-proxy", { api: "openai-completions", models: [{ id: "probe", compat: { supportsFinishReason } }] }));
+    }
+
+    await runScenario("[#13090] Completions ignores a JSON null SSE frame without losing identity or usage", async (env) => {
+      const { res, msg } = await streamProbe(env, "openai", "gpt-4o-mini", [{ rawSse: [
+        sseFrame(null),
+        sseFrame({ id: "chatcmpl-test", choices: [{ delta: { content: "OK" }, finish_reason: null }] }),
+        sseFrame({ id: "chatcmpl-test", choices: [{ delta: {}, finish_reason: "stop" }],
+          usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 } }),
+      ] }]);
+      assert(res.code === 0 && mock.requests.length === 1 && msg.stopReason === "stop" && msg.errorMessage === undefined &&
+        msg.responseId === "chatcmpl-test" && messageUsage(msg).totalTokens === 4 &&
+        Bun.deepEquals(msg.content, [{ type: "text", text: "OK" }]), JSON.stringify(msg));
+      return "the valid chunks alone determined identity, usage and content";
+    }, batchCompletions);
+
+    for (const [title, provider, model, api, thinking] of [
+      ["[#11951] Mistral keeps partial output on abort and accepts a follow-up",
+        "mistral", "mistral-medium-latest", "mistral-conversations", "off"],
+      ["[#11953] Together keeps partial output on abort and accepts a follow-up",
+        "together", "moonshotai/Kimi-K3", "openai-completions", "high"],
+      ["[#11955] Baseten keeps partial output on abort and accepts a follow-up",
+        "baseten", "zai-org/GLM-5.2", "openai-completions", "high"],
+      ["[#11957] MiniMax keeps partial output on abort and accepts a follow-up",
+        "minimax", "MiniMax-M2.7", "openai-completions", "off"],
+      ["[#11959] Xiaomi keeps partial output on abort and accepts a follow-up",
+        "xiaomi", "mimo-v2.6-pro", "openai-completions", "off"],
+      ["[#11967] Qwen Token Plan keeps partial output on abort and accepts a follow-up",
+        "qwen-token-plan", "qwen3.7-max", "openai-completions", "off"],
+      ["[#11969] Qwen Individual keeps partial output on abort and accepts a follow-up",
+        "qwen-token-plan-individual", "qwen3.8-max", "openai-completions", "off"],
+      ["[#11971] Qwen China keeps partial output on abort and accepts a follow-up",
+        "qwen-token-plan-cn", "qwen3.7-max", "openai-completions", "off"],
+      ["[#11973] Qwen Individual China keeps partial output on abort and accepts a follow-up",
+        "qwen-token-plan-individual-cn", "qwen3.8-max", "openai-completions", "off"],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        const partial = "Partial provider output that has at least fifty characters.";
+        mock.setTurns([{ rawSse: [mistralDelta({ content: partial })], holdStreamMs: 6_000 }, { text: "Follow-up answer" }]);
+        const rpc = new RpcClient(bin, modelArgs(provider, model, ["--mode", "rpc", "--tools", "none", "--thinking", thinking]), env);
+        try {
+          rpc.send({ id: "first", type: "prompt", message: "Think step by step, then list fifty names." });
+          assert((await rpc.waitForResponse("first")).success, "initial prompt rejected");
+          await rpc.waitFor(ev => textDeltas([ev]) === partial, "first fifty characters", 5_000);
+          rpc.send({ id: "cancel", type: "abort" });
+          assert((await rpc.waitForResponse("cancel")).success, "abort rejected");
+          const aborted = await rpc.waitFor(ev => ev.type === "agent_end" && ev.aborted === true, "aborted turn", 5_000);
+          const messages = aborted.messages as Array<Record<string, unknown>>;
+          const assistant = messages.find(message => message.role === "assistant");
+          assert(assistant?.stopReason === "aborted" && messageText(assistant) === partial, JSON.stringify(aborted));
+          await waitUntil(() => mock.abortedCount === 1, 2_000, "abort on provider connection");
+          rpc.send({ id: "next", type: "prompt", message: "Please continue with five names." });
+          assert((await rpc.waitForResponse("next")).success, "follow-up prompt rejected");
+          const finished = await rpc.waitFor(ev => ev.type === "agent_end" && ev.aborted === false, "completed follow-up", 5_000);
+          const followUp = (finished.messages as Array<Record<string, unknown>>).filter(message => message.role === "assistant").at(-1);
+          assert(followUp?.stopReason === "stop" && messageText(followUp) === "Follow-up answer" &&
+            mock.requests.length === 2 && mock.requests.every(req => req.protocol === "completions" && req.body.model === model) &&
+            mock.requests[1].rawBody.includes("Please continue with five names."), JSON.stringify(finished));
+          return "the first response stopped with its partial text and the next turn completed";
+        } finally {
+          await rpc.close();
+        }
+      }, loopbackProvider(provider, { api }));
+    }
+
+    // Batch 11. Override vendor endpoints while keeping built-in models and codecs.
+    const vendorKey = "vendor-probe-key";
+    const vendorProbe = (provider: string, config: object = {}) =>
+      loopbackProvider(provider, { apiKey: vendorKey, ...config });
+    const providerEvents = (events: Array<Record<string, unknown>>) =>
+      events.filter(event => event.type === "message_update").map(event =>
+        event.assistantMessageEvent as Record<string, unknown>);
+
+    const assertVendorRequest = (
+      request: CapturedRequest, protocol: "completions" | "responses",
+      model: string, prompt: string,
+    ) => {
+      assert(request.protocol === protocol && request.method === "POST" && request.body.model === model &&
+        request.body.stream === true && request.headers.authorization === "Bearer " + vendorKey &&
+        request.rawBody.includes(prompt), JSON.stringify(request));
+    };
+
+    for (const { provider, model, scenarios } of [
+      {
+        provider: "deepseek", model: "deepseek-flash",
+        scenarios: [
+          ["[#13444] DeepSeek completes two successive text prompts", "text"],
+          ["[#13445] DeepSeek assembles streamed tool arguments", "tool"],
+          ["[#13446] DeepSeek emits ordered text stream events", "stream"],
+          ["[#13447] DeepSeek streams thinking separately from the answer", "thinking", "high"],
+          ["[#13448] DeepSeek continues after two tool results in a thinking turn", "multi", "high"],
+        ],
+      },
+      {
+        provider: "xai", model: "grok-4.7",
+        scenarios: [
+          ["[#13463] xAI completes two successive Responses prompts", "text"],
+          ["[#13464] xAI assembles streamed Responses tool arguments", "tool"],
+          ["[#13465] xAI emits ordered Responses text stream events", "stream"],
+          ["[#13466] xAI streams a separate reasoning summary", "thinking", "medium"],
+          ["[#13467] xAI continues a reasoning turn after two tool results", "multi", "medium"],
+        ],
+      },
+      {
+        provider: "groq", model: "openai/gpt-oss-20b",
+        scenarios: [
+          ["[#13468] Groq completes two successive text prompts", "text"],
+          ["[#13469] Groq assembles streamed tool arguments", "tool"],
+          ["[#13470] Groq emits ordered text stream events", "stream"],
+          ["[#13471] Groq streams thinking separately from the answer", "thinking", "medium"],
+          ["[#13472] Groq continues after two tool results in a thinking turn", "multi", "medium"],
+        ],
+      },
+      {
+        provider: "cerebras", model: "gpt-oss-120b",
+        scenarios: [
+          ["[#13473] Cerebras completes two successive text prompts", "text"],
+          ["[#13474] Cerebras assembles streamed tool arguments", "tool"],
+          ["[#13475] Cerebras emits ordered text stream events", "stream"],
+          ["[#13476] Cerebras streams thinking separately from the answer", "thinking", "medium"],
+          ["[#13477] Cerebras continues after two tool results in a thinking turn", "multi", "medium"],
+        ],
+      },
+      {
+        provider: "together", model: "moonshotai/Kimi-K3",
+        scenarios: [
+          ["[#13503] Together completes two successive text prompts", "text"],
+          ["[#13504] Together assembles streamed tool arguments", "tool"],
+          ["[#13505] Together emits ordered text stream events", "stream"],
+          ["[#13506] Together streams thinking separately from the answer", "thinking", "high"],
+          ["[#13507] Together continues after two tool results in a thinking turn", "multi", "high"],
+        ],
+      },
+      {
+        provider: "baseten", model: "zai-org/GLM-5.2",
+        scenarios: [
+          ["[#13509] Baseten completes two successive text prompts", "text"],
+          ["[#13510] Baseten assembles streamed tool arguments", "tool"],
+          ["[#13511] Baseten emits ordered text stream events", "stream"],
+          ["[#13512] Baseten streams thinking separately from the answer", "thinking", "high"],
+          ["[#13513] Baseten continues after two tool results in a thinking turn", "multi", "high"],
+        ],
+      },
+      {
+        provider: "zai", model: "glm-5.4",
+        scenarios: [
+          ["[#13540] Z.AI completes two successive text prompts", "text"],
+          ["[#13541] Z.AI assembles streamed tool arguments", "tool"],
+          ["[#13542] Z.AI emits ordered text stream events", "stream"],
+          ["[#13543] Z.AI streams thinking separately from the answer", "thinking", "medium"],
+          ["[#13544] Z.AI continues after two tool results in a thinking turn", "multi", "medium"],
+        ],
+      },
+      {
+        provider: "mistral", model: "mistral-medium-latest",
+        scenarios: [
+          ["[#13546] Mistral Medium completes two successive text prompts", "text"],
+        ],
+      },
+      {
+        provider: "mistral", model: "ministral-14b-latest",
+        scenarios: [
+          ["[#13551] Ministral completes two successive text prompts", "text"],
+        ],
+      },
+    ] as const) {
+      for (const [title, operation, level] of scenarios) {
+        await runScenario(title, async (env) => {
+          const protocol = provider === "xai" ? "responses" : "completions";
+          const toolEnabled = operation === "tool" || operation === "multi";
+          const args = ["--mode", "json", "--tools", toolEnabled ? "read" : "none"];
+          if (level) args.push("--thinking", level);
+
+          if (operation === "text") {
+            const session = writeProbeSession(env, "provider-conversation");
+            for (const [index, prompt, answer] of [
+              [0, "Say hello", "Hello test successful"],
+              [1, "Say goodbye", "Goodbye test successful"],
+            ] as const) {
+              mock.setTurns([{ text: answer, usage: { input: 23, output: 7 } }]);
+              const res = await runMito(bin, modelArgs(provider, model, [...args, ...session, prompt])
+                .filter(arg => arg !== "--no-session"), env, 8_000);
+              const msg = lastAssistant(parseJsonLines(res.stdout));
+              const request = mock.requests[index];
+              assert(res.code === 0 && msg.provider === provider && msg.model === model && msg.stopReason === "stop" &&
+                messageText(msg) === answer && msg.errorMessage === undefined && mock.requests.length === index + 1,
+                res.stderr || JSON.stringify(msg));
+              const usage = messageUsage(msg);
+              assert(usage.input === 23 && usage.output === 7, JSON.stringify(usage));
+              assertVendorRequest(request, protocol, model, prompt);
+              if (index > 0) {
+                assert(request.rawBody.includes("Say hello") && request.rawBody.includes("Hello test successful"), request.rawBody);
+              }
+            }
+            return "both completions reported usage and the second request replayed the first exchange";
+          }
+
+          const text = ["one, ", "two, ", "three"];
+          const thought = ["Inspect ", "the input."];
+          const calls = [
+            { id: "a12345678", name: "read", arguments: { path: "a.txt" }, chunks: ['{"path":', '"a.txt"}'] },
+            { id: "b12345678", name: "read", arguments: { path: "b.txt" }, chunks: ['{"path":', '"b.txt"}'] },
+          ].slice(0, operation === "multi" ? 2 : 1);
+          if (toolEnabled) {
+            mock.setTurns([{ toolCalls: calls, ...(operation === "multi" ? { reasoning: thought } : {}) }, { text }]);
+          } else {
+            mock.setTurns([{ text, ...(operation === "thinking" ? { reasoning: thought } : {}) }]);
+          }
+
+          const prompt = toolEnabled ? "Read the requested files" : "Count to three";
+          const res = await runMito(bin, modelArgs(provider, model, [...args, prompt]), env, 8_000);
+          const events = parseJsonLines(res.stdout);
+          const updates = providerEvents(events);
+          const messages = assistantMessages(events);
+          const final = lastAssistant(events);
+          assert(res.code === 0 && final.provider === provider && final.model === model &&
+            final.stopReason === "stop" && messageText(final) === text.join("") &&
+            mock.requests.length === (toolEnabled ? 2 : 1), res.stderr || JSON.stringify({ final, requests: mock.requests }));
+          mock.requests.forEach(request => assertVendorRequest(request, protocol, model, prompt));
+
+          if (operation === "stream") {
+            const textUpdates = updates.filter(event => String(event.type).startsWith("text_"));
+            assert(Bun.deepEquals(textUpdates.map(event => event.type),
+              ["text_start", "text_delta", "text_delta", "text_delta", "text_end"]) &&
+              Bun.deepEquals(textUpdates.filter(event => event.type === "text_delta").map(event => event.delta), text),
+              JSON.stringify(textUpdates));
+          }
+          if (level) {
+            const thinking = updates.filter(event => String(event.type).startsWith("thinking_"));
+            const blocks = messages[0].content as Array<Record<string, unknown>>;
+            assert(Bun.deepEquals(thinking.map(event => event.type),
+              ["thinking_start", "thinking_delta", "thinking_delta", "thinking_end"]) &&
+              thinkingDeltas(events) === thought.join("") &&
+              blocks.some(block => block.type === "thinking" && block.thinking === thought.join("")),
+              JSON.stringify({ thinking, blocks }));
+          }
+          if (toolEnabled) {
+            const toolEnds = toolCallEndEvents(events);
+            const executions = toolExecutions(events).ends;
+            const initial = messages[0];
+            const toolBlocks = (initial.content as Array<Record<string, unknown>>).filter(block => block.type === "toolCall");
+            assert(messages.length === 2 && initial.stopReason === "toolUse" &&
+              toolEnds.length === calls.length && toolBlocks.length === calls.length && executions.size === calls.length,
+              JSON.stringify({ initial, toolEnds }));
+            const followUp = mock.requests[1];
+            for (const [index, call] of calls.entries()) {
+              const block = toolBlocks[index];
+              const id = String(block.id);
+              const marker = index === 0 ? "ALPHA_FILE_CONTENT" : "BETA_FILE_CONTENT";
+              const execution = executions.get(id);
+              const deltas = updates.filter(event => event.type === "toolcall_delta" &&
+                event.contentIndex === toolEnds[index].contentIndex);
+              const start = updates.find(event => event.type === "toolcall_start" &&
+                event.contentIndex === toolEnds[index].contentIndex);
+              assert(start?.id === call.id && start.toolName === "read" && id === call.id && block.name === "read" && Bun.deepEquals(block.arguments, call.arguments) &&
+                Bun.deepEquals(toolEnds[index].toolCall, block) &&
+                deltas.map(event => event.delta).join("") === call.chunks.join("") &&
+                execution?.toolName === "read" && !execution.isError && execution.text.includes(marker),
+                JSON.stringify({ start, block, deltas, execution }));
+              const history = (protocol === "responses" ? followUp.body.input : followUp.body.messages) as Array<Record<string, unknown>>;
+              const replay = history.find(item => protocol === "responses"
+                ? item.type === "function_call_output" && item.call_id === call.id
+                : item.role === "tool" && item.tool_call_id === id);
+              assert(replay && String(replay.content ?? replay.output).includes(marker), followUp.rawBody);
+            }
+          }
+          return "the live model route preserved the expected stream events and final result";
+        }, vendorProbe(provider));
+      }
+    }
+
+    for (const [title, mode, retention, expected] of [
+      ["[#13175] Responses sends a cache key by default", undefined, "short", "cache-session"],
+      ["[#13176] Responses sends a cache key when explicitly enabled", "enabled", "short", "cache-session"],
+      ["[#13177] Responses omits an explicitly disabled cache key", "disabled", "short", undefined],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        const request = await completeProbe(env, "cache-proxy", "cache-model", writeProbeSession(env, "cache-session"),
+          { PI_CACHE_RETENTION: retention });
+        assert(request.protocol === "responses" && request.body.prompt_cache_key === expected, request.rawBody);
+        return "the Responses payload followed the cache key policy";
+      }, vendorProbe("cache-proxy", { api: "openai-responses",
+        models: [{ id: "cache-model", compat: { promptCacheKeyMode: mode } }] }));
+    }
+
+    await runScenario("[#13008] Completions keeps omitted and auto proxy cache modes equivalent", async (env) => {
+      for (const model of ["default-key", "auto-key"]) {
+        for (const retention of ["short", "long"]) {
+          const request = await completeProbe(env, "cache-proxy", model, writeProbeSession(env, "cache-session"),
+            { PI_CACHE_RETENTION: retention });
+          assert(request.protocol === "completions" && request.body.model === model &&
+            request.body.prompt_cache_key === (retention === "long" ? "cache-session" : undefined) &&
+            request.body.prompt_cache_retention === (retention === "long" ? "24h" : undefined), request.rawBody);
+        }
+      }
+      return "both proxy defaults send a key only with long retention";
+    }, vendorProbe("cache-proxy", { api: "openai-completions",
+      models: [{ id: "default-key" }, { id: "auto-key", compat: { promptCacheKeyMode: "auto" } }] }));
+
+    await runScenario("[#13010] Completions disables the key independently of short or long caching", async (env) => {
+      for (const retention of ["short", "long"]) {
+        const request = await completeProbe(env, "openai", "gpt-4o-mini", writeProbeSession(env, "cache-session"),
+          { PI_CACHE_RETENTION: retention });
+        assert(request.protocol === "completions" && request.body.prompt_cache_key === undefined &&
+          request.body.prompt_cache_retention === (retention === "long" ? "24h" : undefined), request.rawBody);
+      }
+      return "long retention retained its lifetime with no prompt cache key";
+    }, vendorProbe("openai", { api: "openai-completions",
+      modelOverrides: { "gpt-4o-mini": { compat: { promptCacheKeyMode: "disabled", supportsLongCacheRetention: true } } },
+    }));
+
+    for (const [title, headers, userAgent] of [
+      ["[#12595] Google streaming sends the Pi user agent", {}, /^pi\/1\.12\.0\b/],
+      ["[#12596] Google streaming honors a configured user agent", { "User-Agent": "google-loopback-client" },
+        /^google-loopback-client$/],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        const request = await completeProbe(env, "google", "gemini-2.5-flash");
+        assert(request.protocol === "google" && request.path.endsWith("/gemini-2.5-flash:streamGenerateContent") &&
+          request.headers["x-goog-api-key"] === vendorKey &&
+          userAgent.test(request.headers["user-agent"] ?? ""), JSON.stringify(request));
+        return "the live Google request sent the expected user agent";
+      }, vendorProbe("google", { baseUrl: mock.origin + "/v1beta", headers }));
+    }
+
+    await runScenario("[#12628] A Gemini continuation finish ends the turn for length", async (env) => {
+      const { res, msg } = await streamProbe(env, "google", "gemini-2.5-flash",
+        [{ text: "Partial response", finishReason: "CONTINUATION" }]);
+      assert(res.code !== 0 && res.stderr.includes("stopReason=length") &&
+        mock.requests.length === 1 && mock.requests[0].protocol === "google" &&
+        msg.stopReason === "length" && messageText(msg) === "Partial response", JSON.stringify({ res, msg }));
+      return "the continuation ended after one request with the streamed text intact";
+    }, vendorProbe("google", { baseUrl: mock.origin + "/v1beta" }));
+
+    for (const [title, provider, model, status, body] of [
+      ["[#12622] Google does not retry a terminal bad request", "google", "gemini-2.5-flash", 400, "Invalid Gemini argument"],
+      ["[#13294] Bedrock preserves a plain-text gateway failure", "amazon-bedrock", "global.openai.gpt-6-sol",
+        502, "The upstream gateway could not complete this request"],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        const { res, msg } = await streamProbe(env, provider, model,
+          [{ httpStatus: status, httpBody: body, contentType: "text/plain" }], ["--thinking", "off"]);
+        const request = mock.requests[0];
+        assert(res.code !== 0 && msg.stopReason === "error" && mock.requests.length === 1 &&
+          String(msg.errorMessage).includes(String(status)) && String(msg.errorMessage).includes(body) &&
+          (provider === "google" ? request.protocol === "google" : request.path.endsWith("/converse-stream")),
+          res.stderr || JSON.stringify({ msg, request }));
+        return "the single streaming request preserved the provider diagnostic";
+      }, { ...vendorProbe(provider, provider === "google" ? { baseUrl: mock.origin + "/v1beta" } : {}),
+        settingsRaw: retrySettings(provider === "google" ? 2 : 0, 500) });
+    }
+
+    await runScenario("[#12242] Bedrock sends the configured user agent unchanged", async (env) => {
+      const { res, msg } = await streamProbe(env, "amazon-bedrock", "global.openai.gpt-6-sol", [bedrockStop]);
+      const request = mock.requests[0];
+      assert(res.code === 0 && msg.stopReason === "stop" && messageText(msg) === "Wire checked" &&
+        mock.requests.length === 1 && request.path.endsWith("/converse-stream") &&
+        request.headers["user-agent"] === "bedrock-loopback-client", res.stderr || JSON.stringify(request));
+      return "the Bedrock request retained its explicit user agent";
+    }, vendorProbe("amazon-bedrock", { headers: { "User-Agent": "bedrock-loopback-client" } }));
+
+    for (const [title, reason] of [
+      ["[#13190] Responses stops without retrying an incomplete content-filtered turn", "content_filter"],
+      ["[#13191] Responses preserves an unknown terminal incomplete reason", "max_time_limit"],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        const { res, msg } = await streamProbe(env, "openai", "gpt-4o", [{ rawSse: [
+          sseFrame({ type: "response.incomplete", response: {
+            id: "resp_incomplete", status: "incomplete", incomplete_details: { reason },
+          } }),
+        ] }]);
+        assert(res.code !== 0 && mock.requests.length === 1 && mock.requests[0].protocol === "responses" &&
+          msg.stopReason === "error" && msg.responseId === "resp_incomplete" &&
+          msg.errorMessage === "Response incomplete: " + reason, res.stderr || JSON.stringify(msg));
+        return "the binary surfaced the terminal reason and made no retry";
+      }, { ...vendorProbe("openai", { api: "openai-responses" }), settingsRaw: JSON.stringify({
+        cacheWarming: "off", retry: { enabled: true, maxRetries: 2, baseDelayMs: 10, provider: { maxRetries: 0 } },
+      }) });
+    }
+
+    const charge = (msg: Record<string, unknown>) => messageUsage(msg).cost as Record<string, unknown>;
+    const agentRetryOptions = (enabled: boolean) => ({
+      ...vendorProbe("openai", { api: "openai-completions" }),
+      settingsRaw: JSON.stringify({
+        cacheWarming: "off", retry: { enabled, maxRetries: 2, baseDelayMs: 20, provider: { maxRetries: 0 } },
+      }),
+    });
+    for (const [title, enabled, status, diagnostics, expectedAttempts] of [
+      ["[#13407] Agent retry stops on billing quota errors", true, 429, ["You exceeded your current quota, check your plan and billing details"], 1],
+      ["[#13408] Agent retry surfaces the last failure when the attempt budget runs out", true, 503,
+        ["Service unavailable initially", "Service unavailable again", "Service unavailable finally"], 3],
+      ["[#13412] A disabled agent retry policy leaves transient failures terminal", false, 503, ["Service unavailable"], 1],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        const { res, msg } = await streamProbe(env, "openai", "gpt-4o-mini",
+          diagnostics.map(message => ({ httpStatus: status, httpBody: JSON.stringify({ error: { message } }) })));
+        assert(res.code !== 0 && msg.stopReason === "error" && mock.requests.length === expectedAttempts &&
+          mock.requests.every(request => request.protocol === "completions" && request.body.model === "gpt-4o-mini") &&
+          String(msg.errorMessage).includes(diagnostics.at(-1)!), res.stderr || JSON.stringify({ msg, requests: mock.requests }));
+        return "the agent made exactly the expected attempts and returned the last failure";
+      }, agentRetryOptions(enabled));
+    }
+
+    await runScenario("[#13405] Agent retry leaves a successful first attempt alone", async (env) => {
+      const request = await completeProbe(env, "openai", "gpt-4o-mini");
+      assert(request.protocol === "completions" && request.body.model === "gpt-4o-mini", request.rawBody);
+      return "a successful stream used one attempt with retry enabled";
+    }, agentRetryOptions(true));
+
+    await runScenario("[#13059] Completions makes no transport retries by default", async (env) => {
+      const { res, msg } = await streamProbe(env, "openai", "gpt-4o-mini", [
+        { httpStatus: 429, httpBody: '{"error":{"message":"Transient rate limit"}}' }, { text: "Unexpected retry" },
+      ]);
+      assert(res.code !== 0 && msg.stopReason === "error" && String(msg.errorMessage).includes("Transient rate limit") &&
+        mock.requests.length === 1 && mock.requests[0].protocol === "completions", res.stderr || JSON.stringify(msg));
+      return "the default transport issued one request for the rate limit";
+    }, { ...vendorProbe("openai", { api: "openai-completions" }), settingsRaw: JSON.stringify({
+      cacheWarming: "off", retry: { enabled: false },
+    }) });
+
+    for (const [title, modelCompat, expectedField] of [
+      ["[#20100] Custom models inherit their provider token limit field", undefined, "max_tokens"],
+      ["[#20101] A custom model can override its provider token limit field",
+        { maxTokensField: "max_completion_tokens", supportsUsageInStreaming: true }, "max_completion_tokens"],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        mock.setTurns([{ text: "Before compaction" }, { text: "Compacted history" }]);
+        const rpc = new RpcClient(bin, modelArgs("registry-probe", "overlay-model",
+          ["--mode", "rpc", "--tools", "none", "--session-dir", env.sessionsDir]), env);
+        try {
+          await routedPrompt(rpc, "seed", "Seed the compaction history");
+          rpc.send({ id: "compact", type: "compact", keepTail: 1 });
+          const result = await rpc.waitForResponse("compact");
+          assert(result.success === true, JSON.stringify(result));
+        } finally {
+          await rpc.close();
+        }
+        assert(mock.requests.length === 2 && mock.requests[1].rawBody.includes("Seed the compaction history"),
+          JSON.stringify(mock.requests));
+        const request = mock.requests[1];
+        const otherField = expectedField === "max_tokens" ? "max_completion_tokens" : "max_tokens";
+        assert(request.protocol === "completions" && request.body.model === "overlay-model" &&
+          request.body[expectedField] === 1024 && request.body[otherField] === undefined &&
+          Bun.deepEquals(request.body.stream_options, modelCompat ? { include_usage: true } : undefined), request.rawBody);
+        return "the resolved compatibility field reached the wire at the configured limit";
+      }, vendorProbe("registry-probe", {
+        api: "openai-completions", compat: { maxTokensField: "max_tokens", supportsUsageInStreaming: false },
+        models: [{ id: "overlay-model", maxTokens: 4096, compat: modelCompat }],
+      }));
+    }
+
+    await runScenario("[#20122] Multiple OpenRouter overrides keep their model-specific routing", async (env) => {
+      for (const [model, only] of [["openai/gpt-4o", ["openai"]], ["moonshotai/kimi-k3", ["together"]]] as const) {
+        const request = await completeProbe(env, "openrouter", model);
+        assert(request.protocol === "completions" && request.body.model === model &&
+          Bun.deepEquals(request.body.provider, { only }), request.rawBody);
+      }
+      return "each built-in model used its own routing override";
+    }, vendorProbe("openrouter", { modelOverrides: {
+      "openai/gpt-4o": { compat: { openRouterRouting: { only: ["openai"] } } },
+      "moonshotai/kimi-k3": { compat: { openRouterRouting: { only: ["together"] } } },
+    } }));
+
+    await runScenario("[#20124] An override for an unknown model does not add a catalog row", async (env) => {
+      const result = await runMito(bin, [...BASE_FLAGS, "--list-models", "openai"], env, 8_000);
+      const models = result.stdout.split("\n").filter(row => row.startsWith("openai\t")).map(row => row.split("\t")[1]);
+      assert(result.code === 0 && models.includes("gpt-4o") && !models.includes("no-such-model") &&
+        mock.requests.length === 0, result.stderr || result.stdout);
+      return "the known model remained available and the unknown override created no model";
+    }, vendorProbe("openai", { modelOverrides: { "no-such-model": { maxTokens: 777 } } }));
+
+    await runScenario("[#20125] A partial model cost override preserves the inherited output rate", async (env) => {
+      const { res, msg } = await streamProbe(env, "openai", "gpt-4o-mini", [
+        { text: "Catalog price", usage: { input: 10_000, output: 5_000 } },
+      ]);
+      const usage = messageUsage(msg);
+      const cost = charge(msg);
+      assert(res.code === 0 && msg.stopReason === "stop" && messageText(msg) === "Catalog price" &&
+        mock.requests.length === 1 && usage.input === 10_000 && usage.output === 5_000 &&
+        Math.abs(Number(cost.input) - 0.04) < 1e-10 && Math.abs(Number(cost.output) - 0.003) < 1e-10 &&
+        Math.abs(Number(cost.total) - 0.043) < 1e-10 && cost.totalFromProvider !== true, JSON.stringify(usage));
+      return "the override changed input pricing while output used the model's built-in rate";
+    }, vendorProbe("openai", { api: "openai-completions",
+      modelOverrides: { "gpt-4o-mini": { cost: { input: 4 } } },
+    }));
+
+    for (const [title, apiKey] of [
+      ["[#20146] A failing key command cannot configure the provider", "!printf unusable; exit 1"],
+      ["[#20147] A missing key command cannot configure the provider", "!missing-mito-ai-test-command"],
+      ["[#20148] An empty key command cannot configure the provider", "!printf '  '"],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        const result = await runMito(bin, ["auth", "print-api-key", "--provider", "registry-probe"], env, 8_000);
+        assert(result.code !== 0 && result.stdout.trim() === "" && mock.requests.length === 0 &&
+          result.stderr.includes("No API key found for provider 'registry-probe'"), JSON.stringify(result));
+        return "the credential command rejected the provider and printed no key";
+      }, vendorProbe("registry-probe", { apiKey, api: "openai-completions", models: [{ id: "overlay-model" }] }));
+    }
+
+    await runScenario("[#12112] Azure GPT-6 Sol retains the long-context pricing tier", async (env) => {
+      for (const [index, input, inputRate, outputRate, cacheRate] of [
+        [0, 271_000, 2, 10, 0.2], [1, 273_000, 4, 15, 0.4],
+      ]) {
+        const { res, msg } = await streamProbe(env, "azure", "gpt-6-sol", [
+          { text: "Azure priced", usage: { input, output: 100, cacheRead: 50 } },
+        ], ["--thinking", "off"]);
+        const request = mock.requests[index];
+        const cost = charge(msg);
+        const charges = { input: input * inputRate, output: 100 * outputRate, cacheRead: 50 * cacheRate };
+        assert(res.code === 0 && msg.stopReason === "stop" && messageText(msg) === "Azure priced" &&
+          mock.requests.length === index + 1 && request.protocol === "responses" && request.body.model === "gpt-6-sol" &&
+          request.headers["api-key"] === vendorKey, res.stderr || JSON.stringify(request));
+        assert(Object.entries({ ...charges, total: charges.input + charges.output + charges.cacheRead }).every(
+          ([key, amount]) => Math.abs(Number(cost[key]) - amount / 1e6) < 1e-10), JSON.stringify({ input, cost }));
+      }
+      return "the Azure model applied both the base rates and the inherited long-context rates";
+    }, vendorProbe("azure", { baseUrl: mock.origin + "/openai/v1" }));
+
+    for (const [title, error] of [
+      ["[#13397] The agent retries a gateway stream reporting a closed connection",
+        { rawSse: [sseFrame({ type: "error", error: { type: "api_error", message: "Connection closed." } })] }],
+      ["[#13398] The agent retries an OpenAI Responses stream that ends before its terminal event",
+        { rawSse: [sseFrame({ type: "response.created", response: { id: "resp_interrupted", status: "in_progress" } })] }],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        const rawSse = [...error.rawSse];
+        const { res, msg } = await streamProbe(env, "openai", "gpt-4o", [{ rawSse }, { text: "Recovered" }]);
+        assert(res.code === 0 && msg.stopReason === "stop" && messageText(msg) === "Recovered" &&
+          mock.requests.length === 2 && mock.requests.every(request => request.protocol === "responses") &&
+          mock.requests[0].rawBody === mock.requests[1].rawBody, res.stderr || JSON.stringify({ msg, requests: mock.requests }));
+        return "the retry replayed the request and returned the complete second response";
+      }, { ...agentRetryOptions(true), ...vendorProbe("openai") });
+    }
+
+    await runScenario("[#13410] The agent stops retrying as soon as an attempt succeeds", async (env) => {
+      const { res, events, msg } = await streamProbe(env, "openai", "gpt-4o-mini", [
+        { httpStatus: 503, httpBody: '{"error":{"message":"Service unavailable"}}' },
+        { text: "Available again" },
+        { httpStatus: 503, httpBody: '{"error":{"message":"Unexpected further attempt"}}' },
+      ]);
+      assert(res.code === 0 && msg.stopReason === "stop" && messageText(msg) === "Available again" &&
+        mock.requests.length === 2 && mock.requests[0].rawBody === mock.requests[1].rawBody &&
+        assistantMessages(events).filter(message => message.stopReason === "stop").length === 1,
+        res.stderr || JSON.stringify({ msg, requests: mock.requests }));
+      return "the successful retry was the last request despite remaining retry budget";
+    }, agentRetryOptions(true));
+
+    for (const [title, body, overflow] of [
+      ["[#13242] Ollama's explicit prompt-too-long error triggers compaction",
+        "prompt too long; exceeded max context length by 100918 tokens", true],
+      ["[#13251] An Ollama runner crash does not trigger context compaction", "model runner crashed unexpectedly", false],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        const prompt = "Continue the conversation.";
+        const timestamp = Date.now();
+        const history = Array.from({ length: 6 }, (_, index) => [
+          { role: "user", content: [{ type: "text", text: "Prior question " + index }], timestamp },
+          { role: "assistant", content: [{ type: "text", text: "Prior answer " + index }], timestamp,
+            api: "openai-completions", model: "gpt-oss:20b", provider: "ollama", stopReason: "stop" },
+        ]).flat();
+        const session = writeProbeSession(env, "ollama-conversation", history);
+        mock.setTurns([
+          { httpStatus: overflow ? 400 : 500, httpBody: JSON.stringify({ error: { message: body } }) },
+          { text: "Summary of earlier turns" }, { text: "Compacted reply" },
+        ]);
+        const res = await runMito(bin, modelArgs("ollama", "gpt-oss:20b",
+          ["--mode", "json", "--tools", "none", ...session, prompt]).filter(arg => arg !== "--no-session"), env, 8_000);
+        const events = parseJsonLines(res.stdout);
+        const msg = lastAssistant(events);
+        assert(mock.requests.every(request => request.protocol === "completions" && request.body.model === "gpt-oss:20b"),
+          JSON.stringify(mock.requests));
+        if (overflow) {
+          assert(res.code === 0 && mock.requests.length === 3 && msg.stopReason === "stop" &&
+            messageText(msg) === "Compacted reply" && mock.requests[1].rawBody.includes("Prior question 0") &&
+            mock.requests[2].rawBody.includes("Summary of earlier turns"), res.stderr || JSON.stringify({ msg, requests: mock.requests }));
+        } else {
+          assert(res.code !== 0 && mock.requests.length === 1 && msg.stopReason === "error" &&
+            String(msg.errorMessage).includes(body), res.stderr || JSON.stringify(msg));
+        }
+        return "the recovered history or terminal error matched the provider's failure class";
+      }, { ...vendorProbe("ollama", { api: "openai-completions",
+        models: [{ id: "gpt-oss:20b", contextWindow: 128_000, maxTokens: 16_000 }] }),
+        settingsRaw: JSON.stringify({ cacheWarming: "off", compaction: { enabled: true, keepRecentTokens: 24 },
+          retry: { enabled: false, provider: { maxRetries: 0 } },
+        }),
+      });
+    }
+
+    await runScenario("[#13080] Groq uses ordinary reasoning effort for a model without a level map", async (env) => {
+      const request = await completeProbe(env, "groq", "openai/gpt-oss-20b", ["--thinking", "medium"]);
+      assert(request.protocol === "completions" && request.body.model === "openai/gpt-oss-20b" &&
+        request.body.reasoning_effort === "medium", request.rawBody);
+      return "the unmodified Groq model sent medium reasoning effort";
+    }, vendorProbe("groq"));
+
+    for (const [title, tools, expected] of [
+      ["[#13081] Z.AI enables tool streaming when tools are declared", "read", true],
+      ["[#13088] Z.AI omits tool streaming when no tools are declared", "none", undefined],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        mock.setTurns([{ text: "Z.AI probe" }]);
+        const result = await runMito(bin, modelArgs("zai", "glm-5.4",
+          ["--mode", "json", "--tools", tools, "Check tool streaming"]), env, 8_000);
+        const msg = lastAssistant(parseJsonLines(result.stdout));
+        const request = mock.requests[0];
+        const declarations = request?.body.tools as Array<{ function: { name: string } }> | undefined;
+        assert(result.code === 0 && msg.stopReason === "stop" && messageText(msg) === "Z.AI probe" &&
+          mock.requests.length === 1 && request.protocol === "completions" && request.body.tool_stream === expected &&
+          (tools === "read" ? declarations?.length === 1 && declarations[0].function.name === "read" : declarations === undefined),
+          result.stderr || request?.rawBody);
+        return "the tool-stream flag followed the actual tool declarations";
+      }, vendorProbe("zai"));
+    }
+
+    const completionsToolFrame = (tool: object, finishReason: string | null = null) =>
+      sseFrame({ id: "chatcmpl-tool", choices: [{ index: 0, delta: { tool_calls: [tool] }, finish_reason: finishReason }] });
+    const completionToolArgs = modelArgs("openai", "gpt-4o-mini", ["--mode", "json", "--tools", "read", "Read a.txt"]);
+
+    for (const [title, callId, frames] of [
+      ["[#13093] A function tool delta ignores an empty custom object", "call_read", [
+        completionsToolFrame({ index: 0, id: "call_read", type: "function",
+          function: { name: "read", arguments: '{"path":"a.txt"}' }, custom: {} }, "tool_calls"),
+      ]],
+      ["[#13094] Tool arguments stay together when a provider mutates the ID at the same index", "functions.read:0", [
+        completionsToolFrame({ index: 0, id: "functions.read:0", type: "function",
+          function: { name: "read", arguments: "" } }),
+        completionsToolFrame({ index: 0, id: "chatcmpl-tool-a", type: "function",
+          function: { name: null, arguments: '{"path":"a' } }),
+        completionsToolFrame({ index: 0, id: "chatcmpl-tool-b", type: "function",
+          function: { name: null, arguments: '.txt"}' } }, "tool_calls"),
+      ]],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        mock.setTurns([{ rawSse: [...frames, "data: [DONE]\n\n"] }, { text: "Finished reading" }]);
+        const result = await runMito(bin, completionToolArgs, env, 8_000);
+        const events = parseJsonLines(result.stdout);
+        const [toolTurn, final] = assistantMessages(events);
+        const expectedCall = { type: "toolCall", id: callId, name: "read", arguments: { path: "a.txt" } };
+        const execution = toolExecutions(events).ends.get(callId);
+        const updates = providerEvents(events).filter(event => String(event.type).startsWith("toolcall_"));
+        assert(result.code === 0 && mock.requests.length === 2 && toolTurn.stopReason === "toolUse" &&
+          Bun.deepEquals(toolTurn.content, [expectedCall]) && Bun.deepEquals(toolCallEndEvents(events)[0]?.toolCall, expectedCall) &&
+          updates[0]?.type === "toolcall_start" && updates.every(event => event.contentIndex === 0) &&
+          updates.filter(event => event.type === "toolcall_delta").map(event => event.delta).join("") === '{"path":"a.txt"}' &&
+          execution && !execution.isError && execution.text.includes("ALPHA_FILE_CONTENT") &&
+          final.stopReason === "stop" && messageText(final) === "Finished reading", result.stderr || JSON.stringify({ toolTurn, updates }));
+        const history = mock.requests[1].body.messages as Array<Record<string, unknown>>;
+        assert(history.some(message => message.role === "tool" && message.tool_call_id === callId &&
+          String(message.content).includes("ALPHA_FILE_CONTENT")), mock.requests[1].rawBody);
+        return "one stable tool call executed and replayed the real file contents";
+      }, vendorProbe("openai", { api: "openai-completions" }));
+    }
+
   } finally {
     mock.stop();
   }
