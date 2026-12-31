@@ -8080,6 +8080,330 @@ async function main() {
       return "the reasoning delta streamed before EOF ended the turn with the missing-terminal error";
     });
 
+    // Batch 8: provider streams, request serialization, pricing and OAuth refresh.
+    for (const [title, parts, expectedThinking, expectedText, signature] of [
+      ["[#12655] Google classifies explicit thought parts with or without a signature",
+        [{ thought: true, text: "Unsigned thought" }, { thought: true, text: " then signed", thoughtSignature: "c2lnLTE=" }],
+        "Unsigned thought then signed", "Answer", "c2lnLTE="],
+      ["[#12656] Google leaves signed parts without a true thought flag as text",
+        [{ text: "Unset flag ", thoughtSignature: "c2lnLTE=" }, { thought: false, text: "false flag ", thoughtSignature: "c2lnLTI=" }],
+        "", "Unset flag false flag Answer", undefined],
+      ["[#12657] Google leaves parts with empty or missing signatures as text",
+        [{ text: "Missing signature " }, { thought: false, text: "empty signature ", thoughtSignature: "" }],
+        "", "Missing signature empty signature Answer", undefined],
+      ["[#12659] Google replaces a thinking signature when a new non-empty one arrives",
+        [{ thought: true, text: "First", thoughtSignature: "c2lnLTE=" }, { thought: true, text: " second", thoughtSignature: "c2lnLTI=" }],
+        "First second", "Answer", "c2lnLTI="],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        mock.setTurns([{ googleParts: [...parts, { text: "Answer" }] }]);
+        const args = modelArgs("s5-google", "gemini-2.5-flash", ["--thinking", "low", "--mode", "json", "Classify streamed parts"]);
+        const res = await runMito(bin, args, env);
+        const events = parseJsonLines(res.stdout);
+        const msg = lastAssistant(events);
+        const thinking = (msg.content as Array<Record<string, unknown>>).filter(block => block.type === "thinking");
+        assert(res.code === 0 && mock.requests.length === 1 && mock.requests[0].protocol === "google" &&
+          mock.requests[0].contentChunksSent === parts.length + 1 && msg.stopReason === "stop" &&
+          thinkingDeltas(events) === expectedThinking && textDeltas(events) === expectedText &&
+          messageText(msg) === expectedText, res.stderr || JSON.stringify(msg));
+        assert(expectedThinking === "" ? thinking.length === 0 :
+          thinking.length === 1 && thinking[0].thinking === expectedThinking && thinking[0].thinkingSignature === signature,
+          JSON.stringify(thinking));
+        return "the stream deltas and final blocks agreed on the thought flags and signature";
+      });
+    }
+
+    await runScenario("[#13118] Completions sends Qwen chat template thinking and preservation kwargs", async (env) => {
+      for (const [level, enabled] of [["high", true], ["off", false]] as const) {
+        const before = mock.requests.length;
+        mock.setTurns([{ text: "Template applied" }]);
+        const res = await runMito(bin, localArgs(["--thinking", level, "--tools", "none"]), env);
+        const req = mock.requests[before];
+        assert(res.code === 0 && res.stdout.includes("Template applied") && mock.requests.length === before + 1 &&
+          req.protocol === "completions", res.stderr || res.stdout);
+        assert(Bun.deepEquals(req.body.chat_template_kwargs, { enable_thinking: enabled, preserve_thinking: true }) &&
+          !("reasoning_effort" in req.body), JSON.stringify(req.body.chat_template_kwargs));
+      }
+      return "the high and off requests both preserved thinking history and sent the correct toggle";
+    }, localCatalog({ compat: { supportsReasoningEffort: false, thinkingFormat: "qwen-chat-template" } }));
+
+    const budgetCompat = { thinkingFormat: "zai", supportsThinkingTokenBudget: true };
+    const templateBudgetCompat = {
+      thinkingFormat: "chat-template",
+      chatTemplateKwargs: { enable_thinking: { $var: "thinking.enabled" }, thinking_budget: { $var: "thinking.budget" } },
+    };
+    for (const [title, compat, level, expectedBudget, expectedKwargs] of [
+      ["[#13069] Completions reserves answer tokens when thinking reaches the ceiling",
+        budgetCompat, "high", 15360, undefined],
+      ["[#13072] Completions substitutes the clamped thinking budget into chat template kwargs",
+        templateBudgetCompat, "high", undefined, { enable_thinking: true, thinking_budget: 15360 }],
+      ["[#13073] Completions omits the chat template budget with thinking disabled",
+        templateBudgetCompat, "off", undefined, { enable_thinking: false }],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        mock.setTurns([{ text: "Budget applied" }]);
+        const res = await runMito(bin, localArgs(["--thinking", level, "--tools", "none"]), env);
+        const req = mock.requests[0];
+        assert(res.code === 0 && res.stdout.includes("Budget applied") && mock.requests.length === 1 &&
+          req.protocol === "completions" && req.body.thinking_token_budget === expectedBudget &&
+          !("thinking_budget" in req.body) && !("thinking_budget_tokens" in req.body) &&
+          Bun.deepEquals(req.body.chat_template_kwargs, expectedKwargs), res.stderr || req?.rawBody || res.stdout);
+        return `verified ${level} budget placement with a 16384-token response cap`;
+      }, localCatalog({ maxTokens: 16384, compat }));
+    }
+
+    for (const [title, delta, expectedThinking] of [
+      ["[#13044] Completions places reasoning_content before text from the same delta",
+        { role: "assistant", reasoning_content: "thinking", content: "answer" },
+        { type: "thinking", thinking: "thinking", thinkingSignature: "reasoning_content" }],
+      ["[#13045] Completions places reasoning_details before text from the same delta",
+        { reasoning_details: [{ type: "reasoning.encrypted", id: "call_1", data: "encrypted-signature" }], content: "answer" },
+        undefined],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        mock.setTurns([{ rawSse: [sseFrame({ id: "chatcmpl-mixed", choices: [{ index: 0, delta, finish_reason: "stop" }] }),
+          "data: [DONE]\n\n"] }]);
+        const res = await runMito(bin, chatArgs("Decode a mixed delta", ["--tools", "none"]), env);
+        const msg = lastAssistant(parseJsonLines(res.stdout));
+        const blocks = msg.content as Array<Record<string, unknown>>;
+        assert(res.code === 0 && mock.requests.length === 1 && msg.stopReason === "stop" &&
+          Bun.deepEquals(blocks.map(block => block.type), ["thinking", "text"]) && messageText(msg) === "answer",
+          res.stderr || JSON.stringify(msg));
+        if (expectedThinking) assert(Bun.deepEquals(blocks[0], expectedThinking), JSON.stringify(blocks));
+        return "the final assistant content preserves thinking-before-text order";
+      });
+    }
+
+    await runScenario("[#13060] Completions honors two provider retries and both advertised delays", async (env) => {
+      mock.setTurns([
+        { httpStatus: 429, retryAfterMs: "100", httpBody: '{"error":{"message":"rate limited"}}' },
+        { httpStatus: 500, retryAfterMs: "100", httpBody: '{"error":{"message":"server error"}}' },
+        { text: "Recovered on the third attempt" },
+      ]);
+      const res = await runMito(bin, chatArgs("Try the provider again"), env);
+      const msg = lastAssistant(parseJsonLines(res.stdout));
+      assert(res.code === 0 && msg.stopReason === "stop" && messageText(msg) === "Recovered on the third attempt" &&
+        mock.requests.length === 3, res.stderr || JSON.stringify(msg));
+      const [first, second, third] = mock.requests;
+      assert(second.receivedAt - first.receivedAt >= 100 && third.receivedAt - second.receivedAt >= 100 &&
+        second.rawBody === first.rawBody && third.rawBody === first.rawBody,
+        JSON.stringify(mock.requests.map(req => [req.receivedAt - first.receivedAt, req.rawBody])));
+      return "three identical requests observed with both 100ms retry delays";
+    }, { settingsRaw: retrySettings(2, 100) });
+
+    await runScenario("[#13061] Completions rejects a Retry-After above the delay cap before retrying", async (env) => {
+      mock.setTurns([
+        { httpStatus: 429, retryAfter: "277403", httpBody: '{"error":{"message":"rate limited"}}' },
+        { text: "Unexpected retry" },
+      ]);
+      const res = await runMito(bin, chatArgs("Check the retry delay cap"), env, 5_000);
+      const msg = lastAssistant(parseJsonLines(res.stdout));
+      assert(res.code !== 0 && mock.requests.length === 1 && msg.stopReason === "error" &&
+        String(msg.errorMessage).includes("Server requested 277403s retry delay (max: 1s)") &&
+        String(msg.errorMessage).includes("rate limited"), JSON.stringify(msg));
+      return "one request produced the provider diagnostic and delay-limit error";
+    }, { settingsRaw: retrySettings(2, 1000) });
+
+    for (const [title, compat, expected] of [
+      ["[#13155] Responses forwards an explicit output limit by default", {}, 1024],
+      ["[#13156] Responses omits the output limit when compat disables it", { supportsMaxOutputTokens: false }, undefined],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        mock.setTurns([{ text: "Conversation to compact" }, { text: "Compaction finished" }]);
+        // The explicit 1024-token limit enters the provider request through compaction.
+        const rpc = new RpcClient(bin, modelArgs("openai", "gpt-5.4", ["--mode", "rpc", "--tools", "none"]), env);
+        try {
+          await routedPrompt(rpc, "limit-prompt", "Seed the conversation");
+          rpc.send({ id: "limit-compact", type: "compact", keepTail: 1 });
+          const compact = await rpc.waitForResponse("limit-compact");
+          assert(compact.success === true, JSON.stringify(compact));
+        } finally {
+          await rpc.close();
+        }
+        const req = mock.requests[1];
+        assert(mock.requests.length === 2 && req.protocol === "responses" && req.body.model === "gpt-5.4" &&
+          req.body.max_output_tokens === expected, req?.rawBody || JSON.stringify(mock.requests));
+        return expected === undefined ? "the capped compaction request omitted max_output_tokens" : "compaction sent max_output_tokens=1024";
+      }, { modelsRaw: JSON.stringify({ providers: { openai: {
+        baseUrl: mock.origin + "/v1", apiKey: "compaction-key", modelOverrides: { "gpt-5.4": { compat } },
+      } } }) });
+    }
+
+    for (const [title, provider, model, compat, headers, sessionId, key, sessionHeader, clientHeader, routerHeader] of [
+      ["[#13146] Responses truncates the prompt cache key to 64 characters",
+        "openai", "gpt-5.4", {}, {}, "x".repeat(67), "x".repeat(64), "x".repeat(64), "x".repeat(64), undefined],
+      ["[#13148] Responses honors explicit OpenRouter affinity format",
+        "response-proxy", "test", { sessionAffinityFormat: "openrouter" }, {}, "session-proxy",
+        "session-proxy", undefined, undefined, "session-proxy"],
+      ["[#13150] Responses honors explicit OpenAI no-session affinity format",
+        "response-proxy", "test", { sessionAffinityFormat: "openai-nosession" }, {}, "session-proxy",
+        "session-proxy", undefined, "session-proxy", undefined],
+      ["[#13153] Responses honors explicit overrides for both affinity headers",
+        "openai", "gpt-5.4", {}, { "session-id": "override-session", "x-client-request-id": "override-request" },
+        "session-123", "session-123", "override-session", "override-request", undefined],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        mock.setTurns([{ text: "Affinity checked" }]);
+        const session = join(env.sessionsDir, "affinity.jsonl");
+        writeFileSync(session, JSON.stringify({
+          type: "session", version: 3, id: sessionId, timestamp: new Date().toISOString(), cwd: env.cwd,
+        }) + "\n");
+        const args = modelArgs(provider, model, ["--session", session, "--tools", "none", "--print", "Check Responses affinity"])
+          .filter(arg => arg !== "--no-session");
+        const res = await runMito(bin, args, env, 20_000, { PI_CACHE_RETENTION: "short" });
+        const req = mock.requests[0];
+        assert(res.code === 0 && res.stdout.includes("Affinity checked") && mock.requests.length === 1 &&
+          req.protocol === "responses", res.stderr || res.stdout);
+        assert(req.body.prompt_cache_key === key && !("session_id" in req.body) &&
+          req.headers["session-id"] === sessionHeader && req.headers["x-client-request-id"] === clientHeader &&
+          req.headers["x-session-id"] === routerHeader,
+          JSON.stringify({ cacheKey: req.body.prompt_cache_key, session: req.headers["session-id"],
+            client: req.headers["x-client-request-id"], router: req.headers["x-session-id"] }));
+        return "the cache key and each affinity header matched the configured format and persisted session ID";
+      }, { modelsRaw: JSON.stringify({ providers: { [provider]: {
+        baseUrl: mock.origin + "/v1", api: "openai-responses", apiKey: "affinity-key", headers,
+        ...(provider === "openai" ? {} : { models: [{ id: model, compat }] }),
+      } } }) });
+    }
+
+    await runScenario("[#13173] Responses removes partial JSON from the finalized tool call", async (env) => {
+      const finalJson = '{"path":"a.txt"}';
+      const item = { type: "function_call", id: "fc_batch8", call_id: "call_batch8", name: "read" };
+      mock.setTurns([{ rawSse: [
+        sseFrame({ type: "response.output_item.added", output_index: 0, item: { ...item, arguments: "" } }),
+        sseFrame({ type: "response.function_call_arguments.delta", output_index: 0, item_id: item.id, delta: '{"path":' }),
+        sseFrame({ type: "response.function_call_arguments.delta", output_index: 0, item_id: item.id, delta: '"a.txt"}' }),
+        sseFrame({ type: "response.function_call_arguments.done", output_index: 0, item_id: item.id, arguments: finalJson }),
+        sseFrame({ type: "response.output_item.done", output_index: 0, item: { ...item, arguments: finalJson } }),
+        sseFrame({ type: "response.completed", response: { id: "resp_batch8", status: "completed" } }),
+      ] }, { text: "Tool turn finished" }]);
+      const session = join(env.sessionsDir, "tool-finalization.jsonl");
+      const args = modelArgs("s5-responses", "resp-model",
+        ["--session", session, "--tools", "read", "--mode", "json", "Read the file"])
+        .filter(arg => arg !== "--no-session");
+      const res = await runMito(bin, args, env);
+      const events = parseJsonLines(res.stdout);
+      assert(res.code === 0 && mock.requests.length === 2 &&
+        messageText(lastAssistant(events)) === "Tool turn finished", res.stderr || res.stdout);
+      const [assistant] = assistantMessages(events);
+      const [endEvent, ...extraEnds] = toolCallEndEvents(events);
+      const frames = parseJsonLines(readFileSync(session, "utf8"));
+      const persisted = frames.map(frame => frame.message as Record<string, unknown> | undefined)
+        .find(message => message?.role === "assistant");
+      const blocks = persisted?.content as Array<Record<string, unknown>> | undefined;
+      assert(blocks?.length === 1 && extraEnds.length === 0 && endEvent &&
+        Bun.deepEquals([blocks[0]], assistant.content) && Bun.deepEquals(blocks[0], endEvent.toolCall) &&
+        blocks[0].type === "toolCall" && blocks[0].name === "read" &&
+        Bun.deepEquals(blocks[0].arguments, { path: "a.txt" }) && !("partialJson" in blocks[0]),
+        JSON.stringify({ blocks, assistant, endEvent }));
+      const result = toolExecutions(events).ends.get(String(blocks[0].id));
+      assert(result && !result.isError && result.text.includes("ALPHA_FILE_CONTENT"), JSON.stringify(result));
+      return "the finalized event and persisted tool call match and the parsed arguments reach the read tool";
+    });
+
+    await runScenario("[#12819] OpenRouter pricing tiers inherit omitted cache rates", async (env) => {
+      const model = "openai/gpt-4o";
+      writeFileSync(join(env.agentDir, "models-store.json"), JSON.stringify({
+        openrouter: { lastModified: Date.now(), models: [{ id: model, pricing: {
+          prompt: "0.000002", completion: "0.000012",
+          input_cache_read: "0.0000002", input_cache_write: "0.000000375",
+          overrides: [{ min_prompt_tokens: 200000, prompt: "0.000004", completion: "0.000018" }],
+        } }] },
+      }));
+      for (const [promptTokens, inputRate, outputRate] of [[199999, 2, 12], [200001, 4, 18]]) {
+        const before = mock.requests.length;
+        const cacheRead = 1000;
+        const cacheWrite = 2000;
+        const output = 500;
+        const input = promptTokens - cacheRead - cacheWrite;
+        mock.setTurns([{ text: "Priced", usage: { input, output, cacheRead, cacheWrite } }]);
+        const res = await runMito(bin, modelArgs("openrouter", model,
+          ["--api-key", "pricing-loopback-key", "--mode", "json", "--tools", "none", "Price this request"]), env);
+        const msg = lastAssistant(parseJsonLines(res.stdout));
+        const usage = messageUsage(msg);
+        assert(res.code === 0 && mock.requests.length === before + 1 && mock.requests[before].protocol === "completions" &&
+          msg.stopReason === "stop" && messageText(msg) === "Priced" &&
+          Bun.deepEquals([usage.input, usage.output, usage.cacheRead, usage.cacheWrite], [input, output, cacheRead, cacheWrite]),
+          res.stderr || JSON.stringify(msg));
+        const charges = { input: input * inputRate, output: output * outputRate, cacheRead: cacheRead * 0.2, cacheWrite: cacheWrite * 0.375 };
+        const cost = usage.cost as Record<string, number>;
+        const expected = { ...charges, total: Object.values(charges).reduce((sum, charge) => sum + charge, 0) };
+        assert(Object.entries(expected).every(([key, charge]) => Math.abs(cost[key] - charge / 1e6) < 1e-10),
+          JSON.stringify({ promptTokens, cost }));
+      }
+      return "the higher tier raised prompt and completion charges while preserving both base cache rates";
+    }, routed("openrouter"));
+
+    await runScenario("[#12903] Codex derives request authentication from the stored OAuth access token", async (env) => {
+      writeFileSync(join(env.agentDir, "auth.json"), JSON.stringify({
+        "openai-codex": { type: "oauth", access: CODEX_TOKEN, refresh: "unused-refresh", expires: Date.now() + 3_600_000 },
+      }));
+      mock.setTurns([{ text: "Codex authenticated" }]);
+      const res = await runMito(bin, modelArgs("openai-codex", "gpt-5.5", ["--print", "Check Codex OAuth"]), env);
+      const req = mock.requests[0];
+      assert(res.code === 0 && res.stdout.includes("Codex authenticated") && mock.requests.length === 1 &&
+        req.path === "/backend-api/codex/responses" && req.headers.authorization === `Bearer ${CODEX_TOKEN}` &&
+        req.headers["chatgpt-account-id"] === "phase-four-account" && !req.rawBody.includes("unused-refresh"),
+        res.stderr || req?.path || res.stdout);
+      return "the Responses request used the stored access token and its account ID";
+    }, { modelsRaw: JSON.stringify({ providers: { "openai-codex": { baseUrl: mock.origin + "/backend-api/codex" } } }) });
+
+    const xaiClientId = "b1a00492-073a-47ea-816f-4c329264a828";
+    const xaiAuthPath = (env: IsolatedEnv) => join(env.agentDir, "auth.json");
+    const refreshXai = async (env: IsolatedEnv, refresh: string, status: number, body: object) => {
+      const credential = { type: "oauth", access: "old-access", refresh, expires: 1 };
+      writeFileSync(xaiAuthPath(env), JSON.stringify({ xai: credential }));
+      mock.setTurns([{ httpStatus: status, httpBody: JSON.stringify(body) }]);
+      const before = mock.requests.length;
+      const res = await runMito(bin, ["auth", "print-bearer-token", "--provider", "xai"], env, 10_000, {
+        PI_OAUTH_TOKEN_URL: mock.origin + "/oauth/xai/token",
+      });
+      const req = mock.requests[before];
+      assert(mock.requests.length === before + 1 && req.path === "/oauth/xai/token" &&
+        req.headers["content-type"]?.startsWith("application/x-www-form-urlencoded") &&
+        Bun.deepEquals(req.body, { grant_type: "refresh_token", refresh_token: refresh, client_id: xaiClientId }),
+        res.stderr || JSON.stringify(req));
+      const stored = JSON.parse(readFileSync(xaiAuthPath(env), "utf8")).xai;
+      return { res, stored, credential };
+    };
+
+    await runScenario("[#13966] xAI refresh rotates a supplied token and preserves an omitted one", async (env) => {
+      for (const [previous, reply, expected] of [
+        ["old-refresh", { access_token: "new-access", refresh_token: "new-refresh", expires_in: 3600 }, "new-refresh"],
+        ["keep-refresh", { access_token: "newer-access", expires_in: 3600 }, "keep-refresh"],
+      ] as const) {
+        const { res, stored } = await refreshXai(env, previous, 200, reply);
+        assert(res.code === 0 && res.stdout.trim() === reply.access_token && stored.type === "oauth" &&
+          stored.access === reply.access_token && stored.refresh === expected, res.stderr || JSON.stringify(stored));
+      }
+      return "both refresh responses produced the new bearer and the correct stored refresh token";
+    });
+
+    await runScenario("[#13967] xAI refresh defaults a missing expiry to one hour with a five-minute margin", async (env) => {
+      const before = Date.now();
+      const { res, stored } = await refreshXai(env, "old-refresh", 200, { access_token: "new-access" });
+      const after = Date.now();
+      assert(res.code === 0 && res.stdout.trim() === "new-access" && stored.expires >= before + 3_300_000 &&
+        stored.expires <= after + 3_300_000, res.stderr || JSON.stringify({ expires: stored.expires, before, after }));
+      return "the persisted expiry matched the default lifetime and safety margin";
+    });
+
+    for (const [title, status, body, diagnostic] of [
+      ["[#13968] xAI refresh rejects a successful token response with no access token",
+        200, { refresh_token: "replacement-refresh", expires_in: 3600 }, "Invalid xAI OAuth response field: access_token"],
+      ["[#13969] xAI refresh reports the upstream error code and description",
+        400, { error: "invalid_grant", error_description: "refresh token revoked" },
+        "xAI OAuth token refresh failed (HTTP 400): invalid_grant: refresh token revoked"],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        const { res, stored, credential } = await refreshXai(env, "old-refresh", status, body);
+        assert(res.code !== 0 && res.stdout.trim() === "" && res.stderr.includes(diagnostic) &&
+          Bun.deepEquals(stored, credential), res.stderr || res.stdout);
+        return "the refresh failed with the provider diagnostic and preserved the original credential";
+      });
+    }
+
+
   } finally {
     mock.stop();
   }
