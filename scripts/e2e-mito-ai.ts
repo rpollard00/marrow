@@ -8404,6 +8404,318 @@ async function main() {
     }
 
 
+    // Batch 9. Keep the production provider, model and authentication paths on loopback.
+    const azureBatchOptions = (baseUrl: string, headers?: Record<string, string>) => ({
+      modelsRaw: JSON.stringify({ providers: { azure: {
+        baseUrl, apiKey: "azure-batch-key", api: "azure-openai-responses", headers,
+        models: [{ id: "gpt-4o-mini" }],
+      } } }),
+    });
+    const azureBatchArgs = (extra: string[] = []) =>
+      modelArgs("azure", "gpt-4o-mini", ["--mode", "json", "--tools", "none", ...extra, "Azure probe"]);
+
+    for (const [title, basePath, targetPath, query] of [
+      ["[#12119] Azure Responses preserves a custom proxy path", "/teams/custom/v1", "/teams/custom/v1/responses", ""],
+      ["[#12121] Azure Responses preserves a custom proxy query", "/teams/v1?custom=true", "/teams/v1/responses", "true"],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        mock.setTurns([{ text: "Azure proxy response" }]);
+        const res = await runMito(bin, azureBatchArgs(), env);
+        const [req] = mock.requests;
+        assert(res.code === 0 && messageText(lastAssistant(parseJsonLines(res.stdout))) === "Azure proxy response" &&
+          mock.requests.length === 1 && req.path === targetPath &&
+          (new URLSearchParams(req.query).get("custom") ?? "") === query,
+          res.stderr || JSON.stringify(mock.requests));
+        return "the explicit proxy URL reached the loopback Responses endpoint";
+      }, azureBatchOptions(mock.origin + basePath));
+    }
+
+    for (const [title, headers, expected] of [
+      ["[#12128] Azure Responses uses the default Pi User-Agent", undefined, /^pi\/1\.12\.0\b/],
+      ["[#12129] Azure Responses honors an explicit User-Agent", { "User-Agent": "custom-agent" }, /^custom-agent$/],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        mock.setTurns([{ text: "Azure header response" }]);
+        const res = await runMito(bin, azureBatchArgs(), env);
+        const [req] = mock.requests;
+        assert(res.code === 0 && mock.requests.length === 1 && req.protocol === "responses" &&
+          expected.test(req.headers["user-agent"] ?? ""), res.stderr || JSON.stringify(req?.headers));
+        return "the Responses request carried the expected User-Agent";
+      }, azureBatchOptions(mock.origin + "/v1", headers));
+    }
+
+    await runScenario("[#12804] Mistral mapped models send high effort without prompt_mode", async (env) => {
+      for (const model of effortModels) {
+        const before = mock.requests.length;
+        mock.setTurns([{ text: "Mistral control response" }]);
+        const res = await runMito(bin, modelArgs("s5-mistral", model,
+          ["--thinking", "high", "--tools", "none", "--print", "Mistral probe"]), env);
+        const req = mock.requests[before];
+        assert(res.code === 0 && res.stdout.includes("Mistral control response") && mock.requests.length === before + 1 &&
+          req.protocol === "completions" && req.body.model === model &&
+          req.body.prompt_mode === undefined && req.body.reasoning_effort === "high", res.stderr || req?.rawBody);
+      }
+      return "all three mapped models sent high reasoning effort without prompt_mode";
+    }, mistralThinkingOptions);
+
+    await runScenario("[#12811] Mistral uses the session ID as its cache key", async (env) => {
+      const session = join(env.sessionsDir, "mistral-cache.jsonl");
+      mock.setTurns([{ text: "Mistral cache response" }]);
+      const res = await runMito(bin, modelArgs("s5-mistral", "mistral-large-latest",
+        ["--session", session, "--tools", "none", "--print", "Mistral cache probe"]).filter(arg => arg !== "--no-session"), env);
+      assert(res.code === 0 && mock.requests.length === 1 && res.stdout.includes("Mistral cache response"), res.stderr);
+      const sessionId = parseJsonLines(readFileSync(session, "utf8"))[0]?.id;
+      const req = mock.requests[0];
+      assert(typeof sessionId === "string" && sessionId.length > 0 && req.body.prompt_cache_key === sessionId, req.rawBody);
+      return "the cache key matched the persisted session ID";
+    }, { modelsRaw: JSON.stringify({ providers: { "s5-mistral": {
+      baseUrl: mock.origin + "/v1", api: "mistral-conversations", apiKey: "mistral-batch-key",
+      models: [{ id: "mistral-large-latest" }],
+    } } }) });
+
+    await runScenario("[#13970] xAI excludes redundant Grok variants from its catalog", async (env) => {
+      const res = await runMito(bin, [...BASE_FLAGS, "--list-models", "xai"], env);
+      const ids = res.stdout.split("\n").map(line => line.split("\t")).filter(([provider]) => provider === "xai")
+        .map(([, id]) => id);
+      assert(res.code === 0 && ids.includes("grok-4.7") && !ids.includes("grok-4.20-0309-non-reasoning") &&
+        !ids.includes("grok-4.20-0309-reasoning"), res.stderr || res.stdout);
+      return "the built-in xAI model listing omitted both redundant variants";
+    }, routed("xai"));
+
+    await runScenario("[#13972] Grok 4.7 exposes its capabilities and applies long-context pricing", async (env) => {
+      const listed = await runMito(bin, [...BASE_FLAGS, "--list-models", "grok-4.7"], env);
+      assert(listed.code === 0 && listed.stdout.split("\n").includes("xai\tgrok-4.7\t500000\t500000\tyes\tyes"),
+        listed.stderr || listed.stdout);
+      for (const [prompt, inputRate, outputRate, cacheReadRate] of [[200_000, 2, 6, 0.5], [200_001, 4, 12, 1]]) {
+        const before = mock.requests.length;
+        const output = 10;
+        const cacheRead = 20;
+        const cacheWrite = 30;
+        const input = prompt - cacheRead - cacheWrite;
+        mock.setTurns([{ text: "Grok pricing response", usage: { input, output, cacheRead, cacheWrite } }]);
+        const res = await runMito(bin, modelArgs("xai", "grok-4.7",
+          ["--api-key", "xai-batch-key", "--mode", "json", "--tools", "none", "Grok pricing probe"]), env);
+        const msg = lastAssistant(parseJsonLines(res.stdout));
+        const usage = messageUsage(msg);
+        assert(res.code === 0 && mock.requests.length === before + 1 && mock.requests[before].protocol === "responses" &&
+          msg.stopReason === "stop" && messageText(msg) === "Grok pricing response" &&
+          Bun.deepEquals([usage.input, usage.output, usage.cacheRead, usage.cacheWrite], [input, output, cacheRead, cacheWrite]),
+          res.stderr || JSON.stringify(msg));
+        const rates = [input * inputRate, output * outputRate, cacheRead * cacheReadRate, 0].map(charge => charge / 1e6);
+        const cost = usage.cost as Record<string, number>;
+        const actual = [cost.input, cost.output, cost.cacheRead, cost.cacheWrite, cost.total];
+        assert([...rates, rates.reduce((sum, charge) => sum + charge)].every((charge, i) => Math.abs(actual[i] - charge) < 1e-10),
+          JSON.stringify({ prompt, expected: rates, cost }));
+      }
+      return "the catalog exposed thinking, image input and token limits, and one extra prompt token switched rates";
+    }, routed("xai"));
+
+    for (const [title, model, level, effort] of [
+      ["[#13975] Grok 4.7 sends xhigh effort and encrypted reasoning over Responses", "grok-4.7", "xhigh", "xhigh"],
+      ["[#13976] Grok 4.3 sends low effort over Responses", "grok-4.3", "low", "low"],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        mock.setTurns([{ text: "Grok response" }]);
+        const res = await runMito(bin, modelArgs("xai", model,
+          ["--api-key", "xai-batch-key", "--thinking", level, "--print", "Grok probe"]), env);
+        const [req] = mock.requests;
+        assert(res.code === 0 && res.stdout.includes("Grok response") && mock.requests.length === 1 &&
+          req.path === "/v1/responses" && req.body.model === model && req.body.store === false && req.body.stream === true &&
+          Bun.deepEquals(req.body.reasoning, effort === undefined ? undefined : { effort }) &&
+          Bun.deepEquals(req.body.include, ["reasoning.encrypted_content"]), res.stderr || req?.rawBody);
+        return "the Responses body matched the model, effort and encrypted reasoning contract";
+      }, routed("xai"));
+    }
+
+    for (const [title, provider, model, protocol, headers, expected] of [
+      ["[#13977] OpenAI Responses sends the Pi User-Agent by default", "openai", "gpt-4o-mini", "responses",
+        undefined, /^pi\/1\.12\.0\b/],
+      ["[#13978] Responses honors an explicit xAI User-Agent", "xai", "grok-4.5", "responses",
+        { "User-Agent": "custom-agent" }, /^custom-agent$/],
+      ["[#13979] OpenAI Completions sends the Pi User-Agent by default", "openai", "gpt-4o-mini", "completions",
+        undefined, /^pi\/1\.12\.0\b/],
+      ["[#13980] OpenAI Completions honors an explicit User-Agent", "openai", "gpt-4o-mini", "completions",
+        { "User-Agent": "custom-agent" }, /^custom-agent$/],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        mock.setTurns([{ text: "Header response" }]);
+        const res = await runMito(bin, modelArgs(provider, model,
+          ["--api-key", "header-batch-key", "--mode", "json", "--tools", "none", "Check identity"]), env);
+        const [req] = mock.requests;
+        assert(res.code === 0 && messageText(lastAssistant(parseJsonLines(res.stdout))) === "Header response" &&
+          mock.requests.length === 1 && req.protocol === protocol && expected.test(req.headers["user-agent"] ?? ""),
+          res.stderr || JSON.stringify(req?.headers));
+        return "the request carried the expected User-Agent and completed the stream";
+      }, { modelsRaw: JSON.stringify({ providers: { [provider]: {
+        baseUrl: mock.origin + "/v1", api: `openai-${protocol}`, headers,
+      } } }) });
+    }
+
+    await runScenario("[#12904] OpenRouter uses its permanent OAuth key for requests and bearer output", async (env) => {
+      const authPath = join(env.agentDir, "auth.json");
+      const credential = { type: "oauth", access: "permanent-key", refresh: "", expires: Number.MAX_SAFE_INTEGER };
+      writeFileSync(authPath, JSON.stringify({ openrouter: credential }));
+      mock.setTurns([{ text: "OpenRouter OAuth response" }]);
+      const res = await runMito(bin, modelArgs("openrouter", "openai/gpt-4o", ["--print", "OAuth probe"]), env);
+      const bearer = await runMito(bin, ["auth", "print-bearer-token", "--provider", "openrouter", "--min-expiry", "24h"], env);
+      assert(res.code === 0 && res.stdout.includes("OpenRouter OAuth response") &&
+        bearer.code === 0 && bearer.stdout.trim() === credential.access && mock.requests.length === 1 &&
+        mock.requests[0].headers.authorization === `Bearer ${credential.access}` &&
+        Bun.deepEquals(JSON.parse(readFileSync(authPath, "utf8")).openrouter, credential), res.stderr || bearer.stderr);
+      return "chat and the bearer command used the same stored credential without a refresh request";
+    }, routed("openrouter"));
+
+    for (const [title, interval, completeUri, trusted] of [
+      ["[#13962] xAI waits five seconds when the device interval is zero", 0, undefined, true],
+      ["[#13963] xAI displays the complete device verification URI", 5,
+        "https://accounts.x.ai/oauth2/device?user_code=ABCD-1234", true],
+      ["[#13964] xAI rejects a non-HTTPS complete device verification URI", 1,
+        "http://accounts.x.ai/oauth2/device?user_code=ABCD-1234", false],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        const verificationUri = "https://accounts.x.ai/oauth2/device";
+        mock.setTurns([
+          { httpStatus: 200, httpBody: JSON.stringify({
+            device_code: "batch-device", user_code: "ABCD-1234", verification_uri: verificationUri,
+            verification_uri_complete: completeUri, interval, expires_in: 900,
+          }) },
+          { httpStatus: 200, httpBody: JSON.stringify({
+            access_token: "device-access", refresh_token: "device-refresh", expires_in: 21600,
+          }) },
+        ]);
+        const pty = startPty([bin, "auth", "login", "xai", "--no-browser"], { ...env.env,
+          PI_OAUTH_DEVICE_CODE_URL: mock.origin + "/oauth/device", PI_OAUTH_DEVICE_TOKEN_URL: mock.origin + "/oauth/device-token",
+        }, env.cwd);
+        try {
+          if (!trusted) {
+            assert(await waitPtyExit(pty, 5_000) === 1 && pty.raw().includes("Untrusted verification URI") &&
+              mock.requests.length === 1 && mock.requests[0].path === "/oauth/device" && !existsSync(xaiAuthPath(env)),
+              pty.raw());
+            return "the unsafe URI failed before polling or saving an OAuth credential";
+          }
+          await waitPtyText(pty, `Open ${completeUri ?? verificationUri} and enter code: ABCD-1234`);
+          assert(await waitPtyExit(pty, 9_000) === 0 && mock.requests.length === 2, pty.raw());
+          const [grant, poll] = mock.requests;
+          const delay = poll.receivedAt - grant.receivedAt;
+          assert(grant.path === "/oauth/device" && poll.path === "/oauth/device-token" &&
+            poll.body.grant_type === "urn:ietf:params:oauth:grant-type:device_code" &&
+            poll.body.device_code === "batch-device" && delay >= 4_990 && delay < 6_500,
+            JSON.stringify({ delay, grant: grant.path, poll: poll.body }));
+          const stored = JSON.parse(readFileSync(xaiAuthPath(env), "utf8")).xai;
+          assert(stored.type === "oauth" && stored.access === "device-access" && stored.refresh === "device-refresh",
+            "successful polling did not save the OAuth credential");
+        } finally {
+          await disposePty(pty);
+        }
+        return "the verification link was displayed and one token poll saved the grant";
+      });
+    }
+
+    await runScenario("[#12585] Google Interactions lets the body outlive its header timeout", async (env) => {
+      mock.setTurns([{ rawSse: [...interactionText("Hello"), interactionEnd("completed")], frameDelayMs: 175 }]);
+      const res = await runMito(bin, interactionsArgs("Stream after headers", ["--tools", "none"]), env);
+      const events = parseJsonLines(res.stdout);
+      const msg = lastAssistant(events);
+      assert(res.code === 0 && mock.requests.length === 1 && msg.stopReason === "stop" &&
+        Bun.deepEquals(msg.content, [{ type: "text", text: "Hello" }]) && textDeltas(events) === "Hello",
+        res.stderr || JSON.stringify(msg));
+      return "the complete text streamed after the response-header deadline elapsed";
+    }, { settingsRaw: timeoutSettings });
+
+    await runScenario("[#13143] Copilot Responses omits reasoning for an off request", async (env) => {
+      mock.setTurns([{ text: "Copilot response" }]);
+      const res = await runMito(bin, modelArgs("github-copilot", "gpt-6-sol",
+        ["--api-key", "copilot-batch-key", "--thinking", "off", "--print", "Copilot probe"]), env);
+      const [req] = mock.requests;
+      assert(res.code === 0 && res.stdout.includes("Copilot response") && mock.requests.length === 1 &&
+        req.protocol === "responses" && !("reasoning" in req.body), res.stderr || req?.rawBody);
+      return "the Copilot Responses request omitted the reasoning object";
+    }, routed("github-copilot"));
+
+    await runScenario("[#13066] Completions omits thinking budgets with no compatible field", async (env) => {
+      mock.setTurns([{ text: "Budget response" }]);
+      const res = await runMito(bin, localArgs(["--thinking", "medium"]), env);
+      const [req] = mock.requests;
+      assert(res.code === 0 && res.stdout.includes("Budget response") && mock.requests.length === 1 &&
+        req.protocol === "completions" && ["thinking_token_budget", "thinking_budget", "thinking_budget_tokens"]
+          .every(field => !(field in req.body)), res.stderr || req?.rawBody);
+      return "the request did not send any thinking budget field";
+    }, localCatalog({ compat: { thinkingFormat: "zai" } }));
+
+    await runScenario("[#12818] OpenRouter prompt-length overrides price all four token categories", async (env) => {
+      const model = "openai/gpt-4o";
+      writeFileSync(join(env.agentDir, "models-store.json"), JSON.stringify({
+        openrouter: { lastModified: Date.now(), models: [{ id: model, pricing: {
+          prompt: "0.0000001", completion: "0.0000005", input_cache_read: "0.00000001", input_cache_write: "0.000000125",
+          overrides: [{ min_prompt_tokens: 100000, prompt: "0.0000005", completion: "0.0000025",
+            input_cache_read: "0.00000005", input_cache_write: "0.000000625" }],
+        } }] },
+      }));
+      for (const [prompt, rates] of [
+        [100000, [0.1, 0.5, 0.01, 0.125]], [100001, [0.5, 2.5, 0.05, 0.625]],
+      ] as const) {
+        const before = mock.requests.length;
+        const counts = [prompt - 30, 5, 10, 20];
+        const [input, output, cacheRead, cacheWrite] = counts;
+        mock.setTurns([{ text: "OpenRouter pricing response", usage: { input, output, cacheRead, cacheWrite } }]);
+        const res = await runMito(bin, modelArgs("openrouter", model,
+          ["--api-key", "pricing-batch-key", "--mode", "json", "--tools", "none", "Price all token categories"]), env);
+        const msg = lastAssistant(parseJsonLines(res.stdout));
+        const usage = messageUsage(msg);
+        assert(res.code === 0 && mock.requests.length === before + 1 && mock.requests[before].protocol === "completions" &&
+          msg.stopReason === "stop" && messageText(msg) === "OpenRouter pricing response" &&
+          Bun.deepEquals([usage.input, usage.output, usage.cacheRead, usage.cacheWrite], counts),
+          res.stderr || JSON.stringify(msg));
+        const charges = counts.map((count, i) => count * rates[i] / 1e6);
+        const { cost } = usage as { cost: Record<string, number> };
+        const expected = [...charges, charges.reduce((sum, charge) => sum + charge, 0)];
+        assert([cost.input, cost.output, cost.cacheRead, cost.cacheWrite, cost.total]
+          .every((charge, i) => Math.abs(charge - expected[i]) < 1e-10), JSON.stringify({ prompt, cost, expected }));
+      }
+      return "crossing the prompt boundary applied all four override rates and the correct total";
+    }, routed("openrouter"));
+
+    await runScenario("[#12584] Google Interactions sends stateless tools and thinking without sampling", async (env) => {
+      mock.setTurns([interactionAnswer("Interaction response")]);
+      const res = await runMito(bin, interactionsArgs("Inspect the request",
+        ["--tools", "read", "--thinking", "minimal", "--system-prompt", "Be brief."]), env);
+      const [req] = mock.requests;
+      assert(res.code === 0 && mock.requests.length === 1 && req.protocol === "interactions" &&
+        messageText(lastAssistant(parseJsonLines(res.stdout))) === "Interaction response", res.stderr || res.stdout);
+      const { generation_config, tools } = req.body as {
+        generation_config: Record<string, unknown>; tools: Array<Record<string, unknown>>;
+      };
+      assert(req.body.model === "gemini-4-hydrogen" && req.body.store === false && req.body.stream === true &&
+        req.body.system_instruction === `Be brief.\n\n<cwd>\n${env.cwd}\n</cwd>` && tools.length === 1 && tools[0].type === "function" &&
+        tools[0].name === "read" && typeof tools[0].description === "string" &&
+        generation_config.thinking_level === "low" && generation_config.thinking_summaries === "auto" &&
+        !("temperature" in generation_config), req.rawBody);
+      return "the wire request included the system instruction, one tool, and supported thinking settings";
+    }, { modelsRaw: JSON.stringify({ providers: { "s5-interactions": {
+      ...defaultModelsConfig(mock.origin).providers["s5-interactions"],
+      models: [{ ...defaultModelsConfig(mock.origin).providers["s5-interactions"].models[0], samplingParams: { temperature: 0.5 } }],
+    } } }) });
+
+    for (const [title, turn, diagnostic] of [
+      ["[#12574] Google Interactions reads an authentication failure from a JSON array",
+        { httpStatus: 401, httpBody: JSON.stringify([
+          { error: { code: 401, message: "Request had invalid authentication credentials.", status: "UNAUTHENTICATED" } },
+        ]) }, "401 Request had invalid authentication credentials. Please sign in again."],
+      ["[#12576] Google Interactions extracts an HTTP error message from SSE",
+        { httpStatus: 400, contentType: "text/event-stream", httpBody: interactionFrame("error", { error: {
+          message: "Function call is missing a thought_signature.", code: "invalid_request",
+        } }) }, "400 Function call is missing a thought_signature."],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        mock.setTurns([turn]);
+        const res = await runMito(bin, interactionsArgs("Provider error", ["--tools", "none"]), env);
+        const msg = lastAssistant(parseJsonLines(res.stdout));
+        assert(res.code !== 0 && mock.requests.length === 1 && mock.requests[0].protocol === "interactions" &&
+          msg.stopReason === "error" && msg.errorMessage === diagnostic, JSON.stringify(msg));
+        return "the provider diagnostic reached the final assistant error";
+      });
+    }
+
   } finally {
     mock.stop();
   }
