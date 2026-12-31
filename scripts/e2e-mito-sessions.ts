@@ -10323,6 +10323,267 @@ async function main() {
       return "saving the theme retained both externally added settings";
     }, { settingsObj: { defaultModel: "mock-model" } });
 
+    // Live E2E Batch 10
+    async function batchCommand(env: IsolatedEnv, args: string[]) {
+      const child = Bun.spawn([bin, ...args], { cwd: env.cwd, env: env.env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      const term = setTimeout(() => child.kill("SIGTERM"), 15_000);
+      const kill = setTimeout(() => child.kill("SIGKILL"), 17_000);
+      try {
+        const [code, stdout, stderr] = await Promise.all([
+          child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
+        ]);
+        return { code, stdout, stderr, signal: child.signalCode };
+      } finally {
+        await child.exited;
+        clearTimeout(term);
+        clearTimeout(kill);
+      }
+    }
+
+    await runScenario("[#20979] Help with a custom session ID leaves no persisted session", async env => {
+      const id = "read-only-help";
+      const result = await batchCommand(env, ["--session-id", id, "--help"]);
+      assert(result.code === 0 && result.signal === null, JSON.stringify(result));
+      const files = walkFiles(join(env.agentDir, "sessions"), ".jsonl");
+      assert(!files.some(path => readSession(path).header.id === id), JSON.stringify(files));
+      return "the help command exited successfully without persisting the supplied ID";
+    });
+
+    await runScenario("[#21275] Startup saves the trimmed name before model validation", async env => {
+      const path = restoredTranscript(env, [user("Existing conversation"), restoredAssistant("Existing response")]);
+      const result = await batchCommand(env, [
+        ...COMMON_FLAGS, "--session", path, "--name", "  CLI Named Session  ", "--model", "missing-model", "--print", "hi",
+      ]);
+      assert(result.code === 1 && result.signal === null, JSON.stringify(result));
+      const names = readSession(path).entries.filter(entry => entry.type === "session_info").map(entry => entry.name);
+      assert(Bun.deepEquals(names, ["CLI Named Session"]) && mock.requests.length === 0, JSON.stringify(names));
+      return "the existing transcript received the name before startup rejected the unknown model";
+    });
+
+    await runScenario("[#18995] Steering an active stream is accepted and adds exactly one pending message", async env => {
+      const gate = makeGate();
+      mock.setTurns([{ text: "Held answer", hold: gate.hold }]);
+      await withStoreRpc(env, ["--no-session"], async rpc => {
+        try {
+          await sessionCommand(rpc, "prompt", { message: "First message" });
+          await rpc.waitFor(event => event.type === "message_update", "held response");
+          const before = await sessionCommand(rpc, "get_state");
+          assert(before.isStreaming === true && before.pendingMessageCount === 0, JSON.stringify(before));
+          const steering = await sessionCommand(rpc, "steer", { message: "Steering message" });
+          assert(steering.disposition === "queued", JSON.stringify(steering));
+          const after = await sessionCommand(rpc, "get_state");
+          assert(after.pendingMessageCount === 1, JSON.stringify(after));
+          await sessionCommand(rpc, "abort");
+        } finally {
+          gate.release();
+        }
+        await rpc.waitFor(event => event.type === "agent_settled", "aborted stream");
+      });
+      return "the live steering command succeeded and the pending count increased from zero to one";
+    });
+
+    await runScenario("[#21023] Opening a transcript terminates its malformed final fragment without removing it", async env => {
+      const header = { type: "session", version: 3, id: "abc", timestamp: "2025-01-01T00:00:00Z", cwd: env.cwd };
+      const raw = JSON.stringify(header) + '\n{"type":"message"';
+      const path = fixture(env.sessionsDir, "malformed-tail.jsonl", raw);
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        const state = await sessionCommand(rpc, "get_state");
+        const { entries } = await sessionCommand(rpc, "get_entries");
+        assert(state.sessionId === header.id && Bun.deepEquals(entries, []), JSON.stringify({ state, entries }));
+        assert(readFileSync(path, "utf8") === raw + "\n", "opening changed bytes other than the missing newline");
+      });
+      return "the session contained just the header and the malformed bytes gained one newline";
+    });
+
+    await runScenario("A stale torn-tail repair preserves a record appended by another writer", async env => {
+      const path = restoredTranscript(env, [user("original user")]);
+      const raw = readFileSync(path, "utf8") + '{"type":"message"';
+      writeFileSync(path, raw);
+      const external = JSON.stringify({
+        ...user("external user"), id: "external", parentId: "e1", timestamp: "2025-01-01T00:00:01Z",
+      });
+      const updated = raw + "\n" + external + "\n";
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        const before = await sessionCommand(rpc, "get_entries");
+        assert(before.leafId === "e1", JSON.stringify(before));
+        assert(readFileSync(path, "utf8") === raw + "\n", "opening did not terminate the torn record");
+        writeFileSync(path, external + "\n", { flag: "a" });
+        await sessionCommand(rpc, "prompt", { message: "stale writer" });
+        await rpc.waitFor(event => event.type === "agent_settled", "stale writer settlement");
+        const after = await sessionCommand(rpc, "get_entries");
+        assert(Bun.deepEquals(after, before) && mock.requests.length === 0, JSON.stringify(after));
+        assert(readFileSync(path, "utf8") === updated, "the stale repair replaced another writer's record");
+      });
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        assert(Bun.deepEquals(transcriptTexts(await conversation(rpc)), [
+          ["user", "original user"], ["user", "external user"],
+        ]), "a fresh open did not recover both committed records");
+      });
+      return "the stale write left the file and its in-memory branch intact, and reopening replayed the new record";
+    });
+
+    await runScenario("A missing model scope pattern is reported once across session replacement", async env => {
+      const rpc = new RpcClient(bin, [...COMMON_FLAGS, "--mode", "rpc", "--no-session"], env);
+      try {
+        await sessionCommand(rpc, "new_session");
+      } finally {
+        assert(await rpc.closeWithEscalation() === 0, rpc.stderr);
+      }
+      const warnings = rpc.stderr.match(/No models match pattern "github-copilot\/missing-model"/g) ?? [];
+      assert(warnings.length === 1, rpc.stderr);
+      return "stderr contained one diagnostic after startup and new_session";
+    }, { settingsObj: { defaultProvider: "s9-oai", defaultModel: "mock-model",
+      enabledModels: ["s9-oai/mock-model", "github-copilot/missing-model"] } });
+
+    await runScenario("[#20084] Switching to a missing saved model reports the fallback only on stderr", async env => {
+      const missing = restoredAssistant("hi");
+      missing.message.provider = "gone";
+      missing.message.model = "missing-model";
+      const path = restoredTranscript(env, [user("hello"), missing]);
+      const rpc = new RpcClient(bin, [...COMMON_FLAGS, "--mode", "rpc", "--no-session"], env);
+      try {
+        await sessionCommand(rpc, "switch_session", { sessionPath: path });
+        const { model } = await sessionCommand(rpc, "get_state");
+        assert((model as RpcRow)?.id === "mock-model", JSON.stringify(model));
+      } finally {
+        assert(await rpc.closeWithEscalation() === 0, rpc.stderr);
+      }
+      assert(rpc.stderr.includes("Warning: Could not restore model gone/missing-model. Using s9-oai/mock-model") &&
+        !JSON.stringify(rpc.transcript).includes("Could not restore model"), rpc.stderr);
+      return "switch_session retained the configured available model and kept the diagnostic off the RPC channel";
+    }, { settingsObj: { defaultProvider: "s9-oai", defaultModel: "mock-model" } });
+
+    await runScenario("[#20899] A diagnostic first detected on replacement goes only to stderr once", async env => {
+      const rpc = new RpcClient(bin, [...COMMON_FLAGS, "--mode", "rpc", "--no-session"], env);
+      try {
+        await sessionCommand(rpc, "new_session");
+        const current = JSON.parse(readFileSync(env.settingsJsonPath, "utf8"));
+        writeFileSync(env.settingsJsonPath, JSON.stringify({
+          ...current, enabledModels: ["s9-oai/mock-model", "github-copilot/missing-model"],
+        }));
+        await sessionCommand(rpc, "new_session");
+        await sessionCommand(rpc, "new_session");
+      } finally {
+        assert(await rpc.closeWithEscalation() === 0, rpc.stderr);
+      }
+      assert((rpc.stderr.match(/Warning: No models match pattern "github-copilot\/missing-model"/g) ?? []).length === 1 &&
+        !JSON.stringify(rpc.transcript).includes("No models match pattern"), rpc.stderr);
+      return "only the first replacement after the settings change emitted the diagnostic";
+    }, { settingsObj: { defaultProvider: "s9-oai", defaultModel: "mock-model", enabledModels: ["s9-oai/mock-model"] } });
+
+    await runScenario("[#21073] Resuming a version-two hook message migrates its role and retains its ID", async env => {
+      const path = fixture(env.sessionsDir, "v2-hook.jsonl", [
+        { type: "session", version: 2, id: "v2-session", timestamp: "2026-01-01T00:00:00Z", cwd: env.cwd },
+        { type: "message", id: "abc12345", parentId: null, timestamp: "2026-01-01T00:00:01Z",
+          message: { role: "hookMessage", content: "from a hook", timestamp: 1 } },
+      ].map(row => JSON.stringify(row)).join("\n") + "\n");
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        const { entries } = await sessionCommand(rpc, "get_entries");
+        const [restored] = entries as RpcRow[];
+        assert(restored?.id === "abc12345" && restored.type === "custom_message", JSON.stringify(restored));
+        const messages = await conversation(rpc);
+        assert(messages.length === 1 && contentText(messages[0].content) === "from a hook",
+          JSON.stringify(messages));
+        const saved = readSession(path);
+        assert(saved.header.version === 3 &&
+          saved.entries[0]?.id === "abc12345" && saved.entries[0].type === "custom_message", saved.raw);
+      });
+      return "the v3 transcript retained the entry ID and exposed the old hook message as custom";
+    });
+
+    for (const [title, messages] of [
+      ["[#20987] A saved context with one user message replays just that message", [["user", "hello"]]],
+      ["[#20988] A saved two-turn conversation replays its exact role sequence",
+        [["user", "hello"], ["assistant", "hi there"], ["user", "how are you"], ["assistant", "great"]]],
+    ] as const) {
+      await runScenario(title, async env => {
+        const path = restoredTranscript(env, messages.map(([role, text]) => role === "user" ? user(text) : restoredAssistant(text)));
+        await withStoreRpc(env, ["--session", path], async rpc => {
+          const { messages: replayed } = await sessionCommand(rpc, "get_messages");
+          assert(Bun.deepEquals(transcriptTexts(replayed as RpcRow[]), messages), JSON.stringify(replayed));
+        });
+        return "replay returned the saved messages in their original order and roles";
+      });
+    }
+
+    await runScenario("[#20990] A transcript without model-change entries restores the assistant's saved model", async env => {
+      const reply = restoredAssistant("hi");
+      reply.message.model = "reasoning-model";
+      const path = restoredTranscript(env, [user("hello"), reply]);
+      mock.setTurns([{ text: "Continuing" }]);
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        const { model } = await sessionCommand(rpc, "get_state");
+        assert((model as RpcRow)?.provider === "s9-oai" && (model as RpcRow)?.id === "reasoning-model", JSON.stringify(model));
+        await settledPrompt(rpc, "Continue");
+      });
+      assert(mock.requests.length === 1 && mock.requests[0].body.model === "reasoning-model", JSON.stringify(mock.requests.map(request => request.body.model)));
+      return "the saved assistant identity supplied both the active model and the next request's model";
+    }, { settingsObj: { defaultProvider: "s9-oai", defaultModel: "mock-model" } });
+
+    await runScenario("[#20994] A transcript with two compactions replays the latest summary and its kept messages", async env => {
+      const path = restoredTranscript(env, [
+        user("a"), restoredAssistant("b"),
+        { type: "compaction", summary: "First summary", firstKeptEntryId: "e1", tokensBefore: 1000 },
+        user("c"), restoredAssistant("d"),
+        { type: "compaction", summary: "Second summary", firstKeptEntryId: "e4", tokensBefore: 1000 },
+        user("e"),
+      ]);
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        const { messages } = await sessionCommand(rpc, "get_messages");
+        const [summary, ...kept] = messages as RpcRow[];
+        assert(contentText(summary?.content).includes("Second summary") &&
+          !JSON.stringify(messages).includes("First summary") &&
+          Bun.deepEquals(transcriptTexts(kept), [["user", "c"], ["assistant", "d"], ["user", "e"]]),
+          JSON.stringify(messages));
+      });
+      return "only the second summary and the three entries at or after its keep point were replayed";
+    });
+
+    await runScenario("[#20996] Compaction keeps earlier thinking settings while replaying only retained messages", async env => {
+      const path = restoredTranscript(env, [
+        user("first"), { type: "thinking_level_change", thinkingLevel: "high" },
+        restoredAssistant("response1"), user("second"),
+        { type: "compaction", summary: "Summary", firstKeptEntryId: "e4", tokensBefore: 1000 },
+      ]);
+      await withStoreRpc(env, ["--session", path, "--provider", "s9-oai", "--model", "reasoning-model"], async rpc => {
+        const state = await sessionCommand(rpc, "get_state");
+        const { messages } = await sessionCommand(rpc, "get_messages");
+        const [summary, kept] = messages as RpcRow[];
+        assert(state.thinkingLevel === "high" && (messages as RpcRow[]).length === 2 &&
+          contentText(summary?.content).includes("Summary") && kept?.role === "user" && contentText(kept.content) === "second",
+          JSON.stringify({ state, messages }));
+      });
+      return "the thinking option survived even though replay kept just the summary and the second prompt";
+    });
+
+    await runScenario("[#20177] A bracketed model ID is resolved exactly before glob matching", async env => {
+      const config = defaultModelsConfig(mock.origin);
+      config.providers["s9-oai"].models[0].id = "deepseek-v3.2[think]";
+      config.providers["s9-oai"].models[1].id = "deepseek-v3.2t";
+      writeFileSync(env.modelsJsonPath, JSON.stringify(config));
+      const rpc = new RpcClient(bin, [...COMMON_FLAGS, "--mode", "rpc", "--no-session", "--models", "s9-oai/deepseek-v3.2[think]"], env);
+      try {
+        const state = await sessionCommand(rpc, "get_state");
+        assert((state.model as RpcRow)?.id === "deepseek-v3.2[think]", JSON.stringify(state));
+        assert(await sessionCommand(rpc, "cycle_model") === null, "the scope unexpectedly offered a second model");
+      } finally {
+        assert(await rpc.closeWithEscalation() === 0, rpc.stderr);
+      }
+      assert(rpc.stderr.trim() === "", rpc.stderr);
+      return "the scoped model list selected only the literal bracketed ID";
+    });
+
+    await runScenario("[#21207] An explicitly empty tool list delivers no tools to the provider", async env => {
+      mock.setTurns([{ text: "Done" }, { text: "Done again" }]);
+      await withStoreRpc(env, ["--no-session"], rpc => settledPrompt(rpc, "Use no tools"));
+      writeFileSync(env.settingsJsonPath, JSON.stringify(defaultSettingsObj()));
+      await withStoreRpc(env, ["--no-session"], rpc => settledPrompt(rpc, "Use the default tools"));
+      const toolLists = mock.requests.map(providerToolNames);
+      assert(toolLists.length === 2 && toolLists[0].length === 0 &&
+        ["bash", "edit", "read", "write"].every(name => toolLists[1].includes(name)), JSON.stringify(toolLists));
+      return "explicit emptiness reached the provider and omitting the setting restored the defaults";
+    }, { settingsObj: { defaultTools: [] } });
+
   } finally {
     mock.stop();
   }

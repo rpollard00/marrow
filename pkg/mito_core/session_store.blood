@@ -938,6 +938,9 @@ pub struct SessionStore {
     pub next_seq: u64 = 1u64
     // A failed rollback can leave bytes beyond the committed in-memory entries.
     pub dirty_on_disk: bool = false
+    // The pre-write end and the file observed after rollback failed.
+    pub failed_write: Option<(Option<u64>, std.sys.Stat)> = .None
+    pub torn_tail: Option<(u64, std.sys.Stat)> = .None
 }
 
 pub fn SessionStore.in_memory(id: str, cwd: str, timestamp: str) -> SessionStore {
@@ -1031,6 +1034,24 @@ priv fn encode_store_lines(
     buf
 }
 
+// Keep the sibling lock file in place across writes that replace the session inode.
+priv fn lock_session_writer(path: str) -> (str, std.os.Fd) needs { std.sys.Fs } fails { StoreError } {
+    let .Ok(resolved) = try std.sys.Fs.resolve(path) else {
+        fail .Io { detail: "failed to resolve session file $path" }
+    }
+    if (try std.path.parent_in(std.path.host_flavor(), resolved)) is .Ok(parent_dir) {
+        let _ = (try std.sys.Fs.make_dir_all(parent_dir)).ok()
+    }
+    let .Ok(lock_fd) = try std.sys.Fs.open("$resolved.lock", .ReadWriteCreate) else {
+        fail .Io { detail: "failed to open session lock $path" }
+    }
+    if (try std.sys.Fs.lock(lock_fd, .Exclusive)).is_err() {
+        let _ = (try std.sys.Fs.close(move lock_fd)).ok()
+        fail .Io { detail: "failed to lock session file $path" }
+    }
+    (resolved, lock_fd)
+}
+
 priv fn write_store_atomic(
     path: str,
     header: SessionHeader,
@@ -1100,9 +1121,20 @@ priv fn SessionFileReader.read_line(
     .None
 }
 
-// Preserve the original bytes before the torn line without buffering the whole file.
-priv fn repair_session_tail(path: str, fd: std.os.Fd, end: u64) needs { std.sys.Fs } fails { StoreError } {
-    let .Ok(staged) = try std.sys.AtomicFile.create(path, 0o644u32) else {
+// Replace the torn tail on the next write, keeping the committed prefix byte for byte.
+priv fn replace_session_tail(path: str, end: u64, snapshot: std.sys.Stat, line: str)
+    needs { std.sys.Fs } fails { StoreError }
+{
+    let .Ok(fd) = try std.sys.Fs.open(path, .Read) else {
+        fail .Io { detail: "failed to open session file for repair $path" }
+    }
+    defer { let _ = (try std.sys.Fs.close(move fd)).ok() }
+    if (try std.sys.Fs.stat_fd(fd)).ok() != .Some(snapshot) ||
+        (try std.sys.Fs.stat(path)).ok() != .Some(snapshot)
+    {
+        fail .Io { detail: "session file changed since opening $path" }
+    }
+    let .Ok(staged) = try std.sys.AtomicFile.create(path, snapshot.mode.to_u32() & 0o777u32) else {
         fail .Io { detail: "failed to stage session repair $path" }
     }
     let copied = try {
@@ -1121,6 +1153,17 @@ priv fn repair_session_tail(path: str, fd: std.os.Fd, end: u64) needs { std.sys.
                 fail StoreError.Io { detail: "failed to write session repair $path" }
             }
             offset += count
+            if offset == end && chunk.view_of()[count - 1u64] != 10u8 {
+                if (try std.sys.AtomicFile.write_all(staged, b"\n")).is_err() {
+                    fail StoreError.Io { detail: "failed to separate session records $path" }
+                }
+            }
+        }
+        if (try std.sys.AtomicFile.write_all(staged, std.bytes.of_str(line))).is_err() {
+            fail StoreError.Io { detail: "failed to write session repair $path" }
+        }
+        if (try std.sys.Fs.stat(path)).ok() != .Some(snapshot) {
+            fail StoreError.Io { detail: "session file changed during repair $path" }
         }
     }
     if copied is .Err(err) {
@@ -1153,6 +1196,10 @@ priv fn open_file_impl(
         fail .Io { detail: "failed to read session file $path" }
     }
     defer { let _ = (try std.sys.Fs.close(move fd)).ok() }
+    // A repair may only consume bytes from the file version this read started on.
+    let read_snapshot: Option<std.sys.Stat> = if persist_migration || repair_tail {
+        (try std.sys.Fs.stat_fd(fd)).ok()
+    } else { .None }
     let reader = SessionFileReader { chunk: std.bytes.Bytes.with_capacity(SESSION_READ_CHUNK_BYTES) }
     let header_opt: Option<SessionHeader> = .None
     let entries: Vec<SessionEntry> = []
@@ -1225,17 +1272,34 @@ priv fn open_file_impl(
     } else {
         .Some(entries[entries.len() - 1u64].id.clone())
     }
-    let dirty_on_disk = false
-    if persist_migration && migrated {
-        write_store_atomic(path, hdr, entries)?
-    } else if repair_tail {
-        if trailing_corrupt_start is .Some(start) {
-            repair_session_tail(path, fd, start)?
-        } else if !terminated {
-            // Match upstream session-manager behavior: repair a missing trailing newline by
-            // appending one (never rewriting or destroying existing history), propagating errors.
-            append_line_atomic(path, std.bytes.of_str("\n"), mut dirty_on_disk)?
+    let torn_tail: Option<(u64, std.sys.Stat)> = .None
+    let write_migration = persist_migration && migrated
+    if write_migration || (repair_tail && !terminated) {
+        let (writer_path, lock_fd) = lock_session_writer(path)?
+        defer { let _ = (try std.sys.Fs.close(move lock_fd)).ok() }
+        if read_snapshot.is_none() || (try std.sys.Fs.stat(writer_path)).ok() != read_snapshot {
+            fail .Io { detail: "session file changed while opening $path" }
         }
+        if write_migration {
+            write_store_atomic(writer_path, hdr, entries)?
+        } else {
+            // Opening a valid session adds only the missing record separator, even
+            // when the final fragment cannot be parsed.
+            let dirty_on_disk = false
+            let failed_write: Option<(Option<u64>, std.sys.Stat)> = .None
+            append_line_atomic(writer_path, std.bytes.of_str("\n"), mut dirty_on_disk, mut failed_write)?
+            if trailing_corrupt_start is .Some(start) {
+                let .Ok(snapshot) = try std.sys.Fs.stat_fd(fd) else {
+                    fail .Io { detail: "failed to stat session file $path" }
+                }
+                torn_tail = .Some((start, snapshot))
+            }
+        }
+    } else if trailing_corrupt_start is .Some(start) {
+        let .Some(snapshot) = read_snapshot else {
+            fail .Io { detail: "failed to stat session file $path" }
+        }
+        torn_tail = .Some((start, snapshot))
     }
     let next_seq = compute_next_seq(entries)
     SessionStore {
@@ -1245,6 +1309,7 @@ priv fn open_file_impl(
         file_path: .Some(path.clone()),
         flushed: true,
         next_seq,
+        torn_tail,
     }
 }
 
@@ -1261,39 +1326,67 @@ priv fn should_trigger_flush(payload: EntryPayload) -> bool {
     false
 }
 
-priv fn append_line_atomic(path: str, bytes: [u8], mut dirty_on_disk: bool, create_new: bool = false) -> ()
+priv fn append_line_atomic(
+    path: str,
+    bytes: [u8],
+    mut dirty_on_disk: bool,
+    mut failed_write: Option<(Option<u64>, std.sys.Stat)>,
+    create_new: bool = false,
+    separate_tail: bool = false,
+) -> ()
     needs { std.sys.Fs }
     fails { StoreError }
 {
-    if (try std.path.parent_in(std.path.host_flavor(), path)) is .Ok(parent_dir) && !parent_dir.is_empty() {
-        let _ = (try std.sys.Fs.make_dir_all(parent_dir)).ok()
-    }
     let mode = if create_new { std.sys.OpenHow.CreateNew } else { std.sys.OpenHow.Append }
     let .Ok(fd) = try std.sys.Fs.open(path, mode) else {
         fail .Io { detail: "failed to open session file $path" }
     }
     defer { let _ = (try std.sys.Fs.close(move fd)).ok() }
     let prev_size_opt = (try std.sys.Fs.size(fd)).ok()
-    match try std.sys.Fs.write_all(fd, bytes) {
+    let needs_separator = if separate_tail {
+        let .Some(prev_size) = prev_size_opt else {
+            fail .Io { detail: "failed to size session file $path" }
+        }
+        if prev_size == 0u64 { false } else {
+            // The sibling lock protects the current tail, even for stores opened before it changed.
+            // The append descriptor is write-only.
+            let .Ok(reader) = try std.sys.Fs.open(path, .Read) else {
+                fail .Io { detail: "failed to open session file for tail check $path" }
+            }
+            defer { let _ = (try std.sys.Fs.close(move reader)).ok() }
+            let last_byte = std.bytes.Bytes.new()
+            if (try std.sys.Fs.read_at(reader, prev_size - 1u64, 1u64, mut last_byte)).ok() != .Some(1u64) {
+                fail .Io { detail: "failed to read session file tail $path" }
+            }
+            last_byte.view_of()[0u64] != 10u8
+        }
+    } else { false }
+    match try {
+        if needs_separator { std.sys.Fs.write_all(fd, b"\n")? }
+        std.sys.Fs.write_all(fd, bytes)?
+    } {
         .Ok(()) => ()
         .Err(_) => {
             if create_new {
                 if (try std.sys.Fs.remove(path)).is_ok() {
                     fail .Io { detail: "failed to write new session file $path; removed incomplete file" }
                 }
-                dirty_on_disk = true
-                fail .Io { detail: "failed to write new session file $path; could not remove incomplete file" }
-            }
-            if prev_size_opt is .Some(prev_size) {
-                match try std.sys.Fs.truncate(fd, prev_size) {
-                    .Ok(()) => fail .Io { detail: "write failed on session file $path; rolled back" }
-                    .Err(_) => {
-                        dirty_on_disk = true
-                        fail .Io { detail: "write failed on session file $path; rollback truncate failed (partial trailing line may remain)" }
-                    }
+            } else if prev_size_opt is .Some(prev_size) {
+                if (try std.sys.Fs.truncate(fd, prev_size)).is_ok() {
+                    fail .Io { detail: "write failed on session file $path; rolled back" }
                 }
             }
+            // The caller still holds the sibling lock and fd still identifies the failed write.
             dirty_on_disk = true
+            if (try std.sys.Fs.stat_fd(fd)) is .Ok(snapshot) {
+                failed_write = .Some((prev_size_opt, snapshot))
+            }
+            if create_new {
+                fail .Io { detail: "failed to write new session file $path; could not remove incomplete file" }
+            }
+            if prev_size_opt.is_some() {
+                fail .Io { detail: "write failed on session file $path; rollback truncate failed (partial trailing line may remain)" }
+            }
             fail .Io { detail: "write failed on session file $path" }
         }
     }
@@ -1331,9 +1424,8 @@ priv fn append_recorded_entry(
     compaction_details_json: str = ""
 ) -> str needs { std.sys.Fs } fails { StoreError } {
     let seq = next_unused_seq(store.entries, store.next_seq)
-    let id = "e$seq"
     let entry = SessionEntry {
-        id: id.clone(),
+        id: "e$seq",
         parent_id: parent_id.clone(),
         timestamp: timestamp.clone(),
         payload: match payload {
@@ -1348,18 +1440,54 @@ priv fn append_recorded_entry(
     // Persist FIRST; mutate in-memory state only after the disk write succeeds so a failed
     // write never leaves an entry (or dangling leaf pointer) that was never append-logged.
     if store.file_path is .Some(path) && (store.flushed || trigger) {
+        let (writer_path, lock_fd) = lock_session_writer(path)?
+        defer { let _ = (try std.sys.Fs.close(move lock_fd)).ok() }
         let line = "${encode_entry_line(entry)}\n"
         if store.dirty_on_disk {
-            write_store_atomic(path, store.header, store.entries, line)?
+            let .Some((prev_size, failed_snapshot)) = store.failed_write else {
+                fail .Io { detail: "cannot verify failed session write $path" }
+            }
+            let .Ok(snapshot) = try std.sys.Fs.stat(writer_path) else {
+                fail .Io { detail: "failed to stat session file $path" }
+            }
+            if snapshot != failed_snapshot {
+                if !store.flushed {
+                    fail .Io { detail: "session file changed after failed creation $path" }
+                }
+                // Load without repairs so the sibling lock stays held through the replacement.
+                let reloaded = open_file_impl(writer_path, false, false, .None)?
+                if reloaded.header.id != store.header.id ||
+                    (parent_id is .Some(parent) && !id_exists_in_entries(reloaded.entries, parent))
+                {
+                    fail .Io { detail: "session changed after failed append $path" }
+                }
+                seq = next_unused_seq(reloaded.entries, std.num.max(store.next_seq, reloaded.next_seq))
+                entry.id = "e$seq"
+                replace_session_tail(writer_path, snapshot.len, snapshot, "${encode_entry_line(entry)}\n")?
+                store.header = reloaded.header
+                store.entries = reloaded.entries
+            } else if store.flushed {
+                let .Some(end) = prev_size else {
+                    fail .Io { detail: "cannot locate failed session append $path" }
+                }
+                replace_session_tail(writer_path, end, snapshot, line)?
+            } else {
+                write_store_atomic(writer_path, store.header, store.entries, line)?
+            }
             store.dirty_on_disk = false
+            store.failed_write = .None
+        } else if store.torn_tail is .Some((start, snapshot)) {
+            replace_session_tail(writer_path, start, snapshot, line)?
+            store.torn_tail = .None
         } else if !store.flushed {
             let buf = encode_store_lines(store.header, store.entries, line)
-            append_line_atomic(path, buf.view_of(), mut store.dirty_on_disk, true)?
+            append_line_atomic(writer_path, buf.view_of(), mut store.dirty_on_disk, mut store.failed_write, true)?
         } else {
-            append_line_atomic(path, std.bytes.of_str(line), mut store.dirty_on_disk)?
+            append_line_atomic(writer_path, std.bytes.of_str(line), mut store.dirty_on_disk, mut store.failed_write, false, true)?
         }
         store.flushed = true
     }
+    let id = entry.id.clone()
     store.next_seq = if seq < U64_MAX_MINUS_ONE { seq + 1u64 } else { 1u64 }
     store.entries.push(entry)
     store.leaf_id = .Some(id.clone())
@@ -2025,16 +2153,33 @@ pub fn new_persisted_session_path(sessions_dir: str, timestamp: str, id: str) ->
     "$sessions_dir/${safe_ts}_${id}.jsonl"
 }
 
-/// Restores the latest `(provider, model_id)` from `ModelChange` entries on the active branch.
-pub fn SessionStore.last_model_change(store: SessionStore) -> Option<(str, str)> {
-    let branch = store.branch_entries(.None)
-    let found: Option<(str, str)> = .None
-    for e in branch {
-        if e.payload is .ModelChange { provider, model_id } {
-            found = .Some((provider.clone(), model_id.clone()))
+priv fn last_explicit_model_change(branch: Vec<SessionEntry>) -> Option<(str, str)> {
+    let i = branch.len()
+    while i > 0u64 {
+        i -= 1u64
+        if branch[i].payload is .ModelChange { provider, model_id } {
+            return .Some((provider.clone(), model_id.clone()))
         }
     }
-    found
+    .None
+}
+
+/// Restores a recorded model selection, falling back to assistant identity for
+/// imported transcripts without an explicit selection on the active branch.
+pub fn SessionStore.last_model_change(store: SessionStore) -> Option<(str, str)> {
+    let branch = store.branch_entries(.None)
+    let selection = last_explicit_model_change(branch)
+    if selection.is_some() { return selection }
+    let i = branch.len()
+    while i > 0u64 {
+        i -= 1u64
+        if branch[i].payload is .Message { message: .Assistant { msg } } &&
+            !msg.provider.is_empty() && !msg.model.is_empty()
+        {
+            return .Some((msg.provider.clone(), msg.model.clone()))
+        }
+    }
+    .None
 }
 
 /// Restores the latest `ThinkingLevel` from `ThinkingLevelChange` entries on the active branch.
@@ -2373,24 +2518,24 @@ pub fn find_session(sessions_dir: str, id_or_path: str) -> Option<str> needs { s
     .None
 }
 
+priv fn write_session_text(path: str, text: str) -> ()
+    needs { std.sys.Fs }
+    fails { StoreError }
+{
+    let (writer_path, lock_fd) = lock_session_writer(path)?
+    defer { let _ = (try std.sys.Fs.close(move lock_fd)).ok() }
+    if (try std.sys.write_text(writer_path, text)).is_err() {
+        fail .Io { detail: "failed to write session file $path" }
+    }
+}
+
 priv fn write_full_store_to_file(store: SessionStore, path: str) -> ()
     needs { std.sys.Fs }
     fails { StoreError }
 {
-    if (try std.path.parent_in(std.path.host_flavor(), path)) is .Ok(parent_dir) && !parent_dir.is_empty() {
-        let _ = (try std.sys.Fs.make_dir_all(parent_dir)).ok()
-    }
-    let buf = std.bytes.Bytes.new()
-    buf.push_str(encode_header_line(store.header))
-    buf.push_byte(10u8)
-    for e in store.entries {
-        buf.push_str(encode_entry_line(e))
-        buf.push_byte(10u8)
-    }
+    let buf = encode_store_lines(store.header, store.entries, "")
     let text = (try std.text.from_utf8_slice(buf.view_of())).ok() ?? ""
-    if (try std.sys.write_text(path, text)).is_err() {
-        fail .Io { detail: "failed to write session file $path" }
-    }
+    write_session_text(path, text)?
 }
 
 /// Forks `store` at `entry_id` into a new persisted session file at `new_path` with `new_id`.
@@ -2517,12 +2662,7 @@ pub fn import_session_copy(
     let .Some(raw_text) = raw_opt else {
         fail .Io { detail: "failed to read source session file $source_path" }
     }
-    if (try std.path.parent_in(std.path.host_flavor(), dest_path)) is .Ok(parent_dir) && !parent_dir.is_empty() {
-        let _ = (try std.sys.Fs.make_dir_all(parent_dir)).ok()
-    }
-    if (try std.sys.write_text(dest_path, raw_text)).is_err() {
-        fail .Io { detail: "failed to write imported session copy $dest_path" }
-    }
+    write_session_text(dest_path, raw_text)?
     SessionStore.open_file(dest_path)?
 }
 
@@ -4275,6 +4415,8 @@ pub fn SessionStore.new_session(
     store.leaf_id = .None
     store.flushed = false
     store.dirty_on_disk = false
+    store.failed_write = .None
+    store.torn_tail = .None
     store.next_seq = 1u64
     new_id
 }
@@ -4325,6 +4467,8 @@ pub fn SessionStore.branch_session(
     store.leaf_id = if store.entries.is_empty() { .None } else { .Some(store.entries[store.entries.len() - 1u64].id.clone()) }
     store.flushed = false
     store.dirty_on_disk = false
+    store.failed_write = .None
+    store.torn_tail = .None
     store.next_seq = store.entries.len() + 1u64
     new_id
 }
@@ -4369,9 +4513,6 @@ pub fn fork_session_from_file(
         parent_session: .Some(source_path.clone()),
     }
     let new_path = new_persisted_session_path(sessions_dir, timestamp, new_id)
-    if (try std.path.parent_in(std.path.host_flavor(), new_path)) is .Ok(parent_dir) && !parent_dir.is_empty() {
-        let _ = (try std.sys.Fs.make_dir_all(parent_dir)).ok()
-    }
     let buf = std.bytes.Bytes.new()
     buf.push_str(encode_header_line(header))
     buf.push_byte(10u8)
@@ -4380,9 +4521,7 @@ pub fn fork_session_from_file(
         buf.push_byte(10u8)
     }
     let out_text = (try std.text.from_utf8_slice(buf.view_of())).ok() ?? ""
-    if (try std.sys.write_text(new_path, out_text)).is_err() {
-        fail .Io { detail: "failed to write forked session file $new_path" }
-    }
+    write_session_text(new_path, out_text)?
     SessionStore.open_file(new_path)?
 }
 
