@@ -1204,7 +1204,7 @@ static const char *PRELUDE_JS =
 "        entry.resolve(payload);\n"
 "        return;\n"
 "      }\n"
-"      if (payload === undefined) {\n"
+"      if (payload === '') {\n"
 "        entry.resolve(undefined);\n"
 "        return;\n"
 "      }\n"
