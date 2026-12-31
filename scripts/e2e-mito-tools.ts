@@ -1017,20 +1017,38 @@ async function runToolCalls(
   });
 
   let timedOut = false;
+  let forceKill: ReturnType<typeof setTimeout> | undefined;
+  const signalChild = (signal: "SIGTERM" | "SIGKILL") => {
+    if (proc.exitCode !== null || proc.signalCode !== null) return;
+    try {
+      proc.kill(signal);
+    } catch {
+      // The child may have exited before Bun recorded its status.
+    }
+  };
+  const terminate = () => {
+    if (forceKill !== undefined || proc.exitCode !== null || proc.signalCode !== null) return;
+    forceKill = setTimeout(() => signalChild("SIGKILL"), 2_000);
+    signalChild("SIGTERM");
+  };
   const timer = setTimeout(() => {
     timedOut = true;
-    try {
-      proc.kill("SIGKILL");
-    } catch {
-      // ignore
-    }
+    terminate();
   }, timeoutMs);
-  const [stdout, stderr, code] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  clearTimeout(timer);
+  let stdout: string;
+  let stderr: string;
+  let code: number;
+  try {
+    [stdout, stderr, code] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+  } finally {
+    clearTimeout(timer);
+    terminate();
+    await proc.exited.finally(() => clearTimeout(forceKill));
+  }
   if (timedOut) {
     throw new Error(`mito timed out after ${timeoutMs}ms\nstdout=${stdout}\nstderr=${stderr}`);
   }
@@ -6342,6 +6360,261 @@ async function main() {
       return "the absolute directory was reported relative to root with one trailing slash";
     });
 
+    // Pi's path-glob and spelling regressions against the compiled tools.
+    const seedPaths = (root: string, paths: Record<string, string>) => {
+      for (const [path, content] of Object.entries(paths)) {
+        const file = join(root, path);
+        mkdirSync(resolve(file, ".."), { recursive: true });
+        writeFileSync(file, content);
+      }
+    };
+    const expectFind = async (env: IsolatedEnv, path: string, pattern: string, expected: string[]) => {
+      const { event, text } = await invoke(env, "find", { path, pattern });
+      assert(event.isError === false, text);
+      deepStrictEqual(text === "No files found matching pattern" ? [] : text.split("\n").sort(), expected);
+    };
+    const expectRead = async (env: IsolatedEnv, path: string, expected: string) => {
+      const { event, text } = await invoke(env, "read", { path });
+      assert(event.isError === false && text === expected, JSON.stringify({ path, text }));
+    };
+    const sourceTree = { "src/a.ts": "", "lib/b.ts": "", "test/c.ts": "", "pkg/src/d.ts": "" };
+    const specTree = {
+      "src/direct.spec.ts": "",
+      "src/foo/bar/example.spec.ts": "",
+      "some/parent/child/test.spec.ts": "",
+      "some/parent/child/file.ext": "",
+    };
+
+    await runScenario("[#21597] find.ancestor_names_cannot_satisfy_relative_globs", async (env) => {
+      seedPaths(join(env.cwd, "src/app"), sourceTree);
+      await expectFind(env, "src/app", "src/**/*.ts", ["src/a.ts"]);
+      await expectFind(env, "src/app", "app/**/*.ts", []);
+      return "only directories below the search root satisfied the relative patterns";
+    });
+
+    await runScenario("[#21598] find.anchored_relative_and_absolute_globs", async (env) => {
+      const root = join(env.cwd, "src/app");
+      seedPaths(root, { ...sourceTree, "lib/nested/deeper.ts": "", "pkg/src/nested/e.ts": "" });
+      await expectFind(env, root, "src/*.ts", ["src/a.ts"]);
+      await expectFind(env, root, "./src/*.ts", ["src/a.ts"]);
+      await expectFind(env, root, "pkg/src/*.ts", ["pkg/src/d.ts"]);
+      await expectFind(env, root, "**/src/*.ts", ["pkg/src/d.ts", "src/a.ts"]);
+      await expectFind(env, root, "**/src/**/*.ts", ["pkg/src/d.ts", "pkg/src/nested/e.ts", "src/a.ts"]);
+      await expectFind(env, root, "*.ts", [
+        "lib/b.ts", "lib/nested/deeper.ts", "pkg/src/d.ts", "pkg/src/nested/e.ts", "src/a.ts", "test/c.ts",
+      ]);
+      await expectFind(env, root, join(root, "lib/*.ts"), ["lib/b.ts"]);
+      await expectFind(env, join(root, "lib"), join(root, "lib/*.ts"), ["b.ts"]);
+      await expectFind(env, join(root, "lib"), join(root, "l?b/*.ts"), ["b.ts"]);
+      return "relative and absolute paths stayed anchored, while basename and globstar patterns reached deeper files";
+    });
+
+    await runScenario("[#21599] find.relative_glob_with_metacharacters_in_search_directory", async (env) => {
+      const path = "w*?[1]{x,y}/src";
+      seedPaths(join(env.cwd, path), sourceTree);
+      seedPaths(join(env.cwd, "waax1x/src"), { "src/decoy.ts": "" });
+      await expectFind(env, path, "src/*.ts", ["src/a.ts"]);
+      return "the search directory's metacharacters were treated as literal filename bytes";
+    });
+
+    await runScenario("[#21600] find.relative_smart_case_under_uppercase_directory", async (env) => {
+      seedPaths(join(env.cwd, "Upper"), { "src/A.ts": "", "src/b.ts": "" });
+      await expectFind(env, "Upper", "src/a.ts", ["src/A.ts"]);
+      await expectFind(env, "Upper", "src/B.ts", []);
+      await expectFind(env, "Upper", join(env.cwd, "Upper/src/a.ts"), []);
+      return "only the relative pattern controlled smart case";
+    });
+
+    await runScenario("[#21601] find.relative_path_glob_through_a_symlinked_root", async (env) => {
+      seedPaths(join(env.cwd, "src/app"), sourceTree);
+      symlinkSync("app", join(env.cwd, "src/link"));
+      await expectFind(env, "src/link", "src/**/*.ts", ["src/a.ts"]);
+      await expectFind(env, "src/link", join(env.cwd, "src/link/src/*.ts"), ["src/a.ts"]);
+      await expectFind(env, "src/link", join(env.cwd, "src/app/src/*.ts"), ["src/a.ts"]);
+      return "the symlink target was searched and results stayed relative to the selected root";
+    });
+
+    await runScenario("[#21633] find.basename_glob_matches_at_every_depth", async (env) => {
+      seedPaths(env.cwd, specTree);
+      await expectFind(env, ".", "*.spec.ts", [
+        "some/parent/child/test.spec.ts", "src/direct.spec.ts", "src/foo/bar/example.spec.ts",
+      ]);
+      return "the basename pattern reached both subtrees at different depths";
+    });
+
+    await runScenario("[#21634] find.trailing_globstar_excludes_its_parent", async (env) => {
+      seedPaths(env.cwd, { ...specTree, "some/parent/child/sub/leaf": "" });
+      await expectFind(env, ".", "some/parent/child/**", [
+        "some/parent/child/file.ext", "some/parent/child/sub/", "some/parent/child/sub/leaf",
+        "some/parent/child/test.spec.ts",
+      ]);
+      return "the trailing globstar matched descendants with the directory suffix intact";
+    });
+
+    await runScenario("[#21635] find.leading_globstar_matches_path_segments_at_multiple_depths", async (env) => {
+      seedPaths(env.cwd, { ...specTree, "parent/child/top.txt": "", "some/parent/other/no.txt": "" });
+      await expectFind(env, ".", "**/parent/child/*", [
+        "parent/child/top.txt", "some/parent/child/file.ext", "some/parent/child/test.spec.ts",
+      ]);
+      return "the leading globstar consumed zero or more directory components";
+    });
+
+    await runScenario("[#21636] find.middle_globstar_matches_direct_and_nested_files", async (env) => {
+      seedPaths(env.cwd, specTree);
+      await expectFind(env, ".", "src/**/*.spec.ts", ["src/direct.spec.ts", "src/foo/bar/example.spec.ts"]);
+      return "a globstar inside the pattern reached both direct and nested spec files";
+    });
+
+    await runScenario("[#21637] find.single_star_stays_within_one_directory_component", async (env) => {
+      seedPaths(env.cwd, specTree);
+      await expectFind(env, ".", "src/*.spec.ts", ["src/direct.spec.ts"]);
+      await expectFind(env, ".", "src/**.spec.ts", ["src/direct.spec.ts"]);
+      await expectFind(env, ".", "src/***/example.spec.ts", []);
+      return "only a whole double-star segment can cross directories";
+    });
+
+    await runScenario("[#21639] find.braces_and_negated_classes_in_path_globs", async (env) => {
+      seedPaths(env.cwd, { ...specTree, "src/a&b (1).ts": "", "src/x&b (1).ts": "" });
+      await expectFind(env, ".", "{src,some}/**/[et]*.spec.ts", [
+        "some/parent/child/test.spec.ts", "src/foo/bar/example.spec.ts",
+      ]);
+      await expectFind(env, ".", "src/[!x]&b (1).ts", ["src/a&b (1).ts"]);
+      return "brace alternatives, character classes, and literal shell punctuation each matched the intended paths";
+    });
+
+    await runScenario("[#21640] find.path_glob_counts_one_result_past_the_limit", async (env) => {
+      seedPaths(env.cwd, specTree);
+      const { event, text, details } = await invoke(env, "find", { pattern: "src/**/*.spec.ts", limit: 1 });
+      const [match] = text.split("\n");
+      assert(event.isError === false && details?.resultLimitReached === 1, text);
+      assert(["src/direct.spec.ts", "src/foo/bar/example.spec.ts"].includes(match), text);
+      assert(text === `${match}\n\n[1 results limit reached. Use limit=2 for more, or refine pattern]`, text);
+      const exact = await invoke(env, "find", { pattern: "src/**/*.spec.ts", limit: 2 });
+      assert(exact.event.isError === false && exact.details?.resultLimitReached === undefined, exact.text);
+      deepStrictEqual(exact.text.split("\n").sort(), ["src/direct.spec.ts", "src/foo/bar/example.spec.ts"]);
+      return "overflow reported a structured limit notice, and exactly two matches had no notice";
+    });
+
+    await runScenario("[#21641] find.posix_backslash_escapes_a_literal_star_in_a_path", async (env) => {
+      seedPaths(env.cwd, { "src/*.ts": "", "src/other.ts": "" });
+      await expectFind(env, ".", String.raw`src/\*.ts`, ["src/*.ts"]);
+      return "the escaped star matched the filename containing a star";
+    });
+
+    await runScenario("[#21643] find.deep_gitignore_rules_stay_inside_their_subtrees", async (env) => {
+      seedPaths(env.cwd, {
+        "a/.gitignore": "ignored.txt\n",
+        "a/deep/.gitignore": "secret.txt\n",
+        "a/ignored.txt": "", "a/kept.txt": "",
+        "a/deep/ignored.txt": "", "a/deep/secret.txt": "", "a/deep/kept.txt": "",
+        "b/ignored.txt": "", "b/secret.txt": "", "b/kept.txt": "", "root.txt": "",
+      });
+      await expectFind(env, ".", "**/*.txt", [
+        "a/deep/kept.txt", "a/kept.txt", "b/ignored.txt", "b/kept.txt", "b/secret.txt", "root.txt",
+      ]);
+      return "both ignore files applied under a/ while b/ retained its identically named files";
+    });
+
+    await runScenario("[#20530] read.home_relative_path_uses_the_isolated_home", async (env) => {
+      seedPaths(env.home, { "Documents/file.txt": "from home" });
+      seedPaths(env.cwd, { "~/Documents/file.txt": "from cwd" });
+      await expectRead(env, "~/Documents/file.txt", "from home");
+      return "tilde and slash selected the file below HOME";
+    });
+
+    await runScenario("[#20536] write.tilde_prefixed_filename_is_relative_to_cwd", async (env) => {
+      const path = "~draft.md";
+      seedPaths(env.home, { [path]: "home copy" });
+      const { event, text } = await invoke(env, "write", { path, content: "cwd copy" });
+      assert(event.isError === false, text);
+      assert(readFileSync(join(env.cwd, path), "utf8") === "cwd copy", text);
+      assert(readFileSync(join(env.home, path), "utf8") === "home copy", text);
+      return "the write kept the leading tilde and used the working directory";
+    });
+
+    await runScenario("[#20546] read.normalized_space_is_tried_with_curly_apostrophe", async (env) => {
+      seedPaths(env.cwd, { "Capture d’écran 2024-01-01.png": "plain space, curly quote" });
+      await expectRead(env, "Capture d'écran\u00a02024-01-01.png", "plain space, curly quote");
+      return "a single lookup combined the space and apostrophe fallbacks";
+    });
+
+    await runScenario("read.spelling_priority_follows_files_removed_from_disk", async (env) => {
+      const requested = "d'é\u3000 AM.txt";
+      const spellings = [
+        requested, "d'é\u3000\u202fAM.txt", "d'e\u0301\u3000 AM.txt", "d’é\u3000 AM.txt", "d’e\u0301\u3000 AM.txt",
+        "d'é  AM.txt", "d'é \u202fAM.txt", "d'e\u0301  AM.txt", "d’é  AM.txt", "d’e\u0301  AM.txt",
+      ];
+      seedPaths(env.cwd, Object.fromEntries(spellings.map((name, i) => [name, `candidate ${i}`])));
+      for (const [i, name] of spellings.entries()) {
+        await expectRead(env, requested, `candidate ${i}`);
+        rmSync(join(env.cwd, name));
+      }
+      const { event, text } = await invoke(env, "read", { path: requested });
+      assert(event.isError === true && text.includes("ENOENT") && text.includes(requested), text);
+      return "each successive read chose the first spelling still on disk";
+    });
+
+    await runScenario("[#20553] read.spelling_fallback_preserves_the_working_directory_and_home", async (env) => {
+      const cwd = join(env.cwd, "O'Brien café 10 AM.d");
+      const home = join(env.home, "O'Brien café 10 AM.d");
+      env.env.HOME = home;
+      const exactHome = "plan\u00a0b.md";
+      seedPaths(cwd, { "plan.md": "cwd" });
+      seedPaths(home, { [exactHome]: "exact home", "plan b.md": "plain-space home" });
+      const alternateBases = (path: string) => [
+        path.replace("'", "’"), path.normalize("NFD"), path.replace(" AM", "\u202fAM"),
+      ];
+      for (const path of alternateBases(cwd)) {
+        seedPaths(path, { "plan.md": "unexpected cwd" });
+      }
+      for (const path of alternateBases(home)) {
+        seedPaths(path, { [exactHome]: "unexpected home" });
+      }
+      const workEnv = { ...env, cwd };
+      await expectRead(workEnv, "plan.md", "cwd");
+      await expectRead(workEnv, `~/${exactHome}`, "exact home");
+      rmSync(join(home, exactHome));
+      await expectRead(workEnv, `~/${exactHome}`, "plain-space home");
+      rmSync(join(cwd, "plan.md"));
+      rmSync(join(home, "plan b.md"));
+      for (const path of ["plan.md", `~/${exactHome}`]) {
+        const { event, text } = await invoke(workEnv, "read", { path });
+        assert(event.isError === true && text.includes("ENOENT"), text);
+      }
+      return "the working directory and home kept their literal names even with matching files in variant directories";
+    });
+
+    await runScenario("[#20555] read.exact_directory_and_dangling_link_win_over_file_siblings", async (env) => {
+      mkdirSync(join(env.cwd, "a\u00a0b"));
+      symlinkSync("missing", join(env.cwd, "c\u00a0d"));
+      seedPaths(env.cwd, { "a b": "plain file", "c d": "plain file" });
+      for (const [path, code] of [["a\u00a0b", "EISDIR"], ["c\u00a0d", "ENOENT"]]) {
+        const { event, text } = await invoke(env, "read", { path });
+        assert(event.isError === true && text.includes(code) && text.includes(path), text);
+      }
+      return "entries found by lstat kept precedence, including the dangling link";
+    });
+
+    await runScenario("[#20558] read.file_url_fallback_uses_decoded_path_with_exact_precedence", async (env) => {
+      const exact = "café 10 AM.txt";
+      const nfd = exact.normalize("NFD");
+      const narrow = exact.replace(" AM", "\u202fAM");
+      const url = pathToFileURL(join(env.cwd, exact)).href;
+      seedPaths(env.cwd, { [exact]: "exact URL target", [nfd]: "NFD URL target", [narrow]: "narrow space target" });
+      await expectRead(env, url, "exact URL target");
+      rmSync(join(env.cwd, exact));
+      await expectRead(env, url, "narrow space target");
+      rmSync(join(env.cwd, narrow));
+      await expectRead(env, url, "NFD URL target");
+      return "one URL selected the exact path first, followed by the narrow-space and NFD spellings";
+    });
+
+    await runScenario("[#20559] read.all_spelling_misses_report_the_first_path", async (env) => {
+      const path = "a\u00a0b";
+      const { event, text } = await invoke(env, "read", { path });
+      assert(event.isError === true && text.includes("ENOENT") && text.includes(path) && !text.includes("a b"), text);
+      return "the error kept the exact requested spelling when every spelling was absent";
+    });
   } finally {
     mock.stop();
     for (const sp of spillFilesToClean) {
