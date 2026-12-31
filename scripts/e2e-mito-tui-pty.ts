@@ -3721,6 +3721,285 @@ await batch7("edit.failed-edit-has-no-diff", {
   assert.equal(f.calls(), 2);
 });
 
+// Reuse the reaped tmux PTY and a session log poll that tolerates missing or partial rows.
+const batch8 = (name: string, opts: Options, test: (s: Screen, f: Fixture) => Promise<void>) =>
+  run("batch8." + name, opts, f => withBatch6Pane(f, s => test(s, f)));
+
+async function batch8Prompt(s: Screen, expected: string) {
+  await until(() => {
+    const rows = editorRows(s);
+    const actual = rows.at(-1);
+    const matches = expected === "" ? actual?.startsWith("> Message mito…") : actual === "> " + expected;
+    return matches ? "matched prompt" : "waiting for " + JSON.stringify(expected) + "\n" + rows.join("\n");
+  }, "matched prompt");
+}
+
+async function batch8Submit(s: Screen, prompt: string, reply: string) {
+  s.send(prompt + "\r");
+  await batch6Reply(s, reply);
+}
+
+async function batch8ExpectPrompts(f: Fixture, reply: string, expected: string[]) {
+  const rows = await jsonlRows(() => sessionPaths(f)[0], rows =>
+    rows.some(row => row.message?.role === "assistant" && row.message.content[0]?.text === reply));
+  assert.deepEqual(conversationRows(rows).filter(row => row.message.role === "user")
+    .map(row => row.message.content[0].text), expected);
+}
+
+await batch8("history.empty-up-keeps-prompt-empty [#24820]", { turns: ["Received draft"] }, async (s, f) => {
+  s.send(up + "first draft");
+  await batch8Prompt(s, "first draft");
+  assert.equal(f.calls(), 0);
+  await batch8Submit(s, "", "Received draft");
+  await expectBatch6Exchange(f, "first draft", "Received draft");
+});
+
+await batch8("history.up-stops-at-oldest-entry [#24822]", {
+  turns: ["Reply one", "Reply two", "Reply three"],
+}, async (s, f) => {
+  await batch8Submit(s, "first prompt", "Reply one");
+  await batch8Submit(s, "second prompt", "Reply two");
+  await batch8Submit(s, "third prompt", "Reply three");
+  for (const prompt of ["third prompt", "second prompt", "first prompt", "!first prompt"]) {
+    s.send(up + (prompt.startsWith("!") ? "!" : ""));
+    await batch8Prompt(s, prompt);
+  }
+  assert.equal(f.calls(), 3);
+  s.send("\x03");
+  await batch8Prompt(s, "");
+});
+
+await batch8("history.down-restores-the-draft [#24824]", {
+  turns: ["Reply one", "Reply two", "Reply three", "Received draft"],
+}, async (s, f) => {
+  const prompts = ["first prompt", "second prompt", "third prompt"];
+  for (const [i, reply] of ["Reply one", "Reply two", "Reply three"].entries()) {
+    await batch8Submit(s, prompts[i], reply);
+  }
+  s.send("original draft" + up.repeat(4));
+  await batch8Prompt(s, "first prompt");
+  for (const prompt of ["second prompt", "third prompt", "original draft"]) {
+    s.send(down);
+    await batch8Prompt(s, prompt);
+  }
+  await batch8Submit(s, "", "Received draft");
+  await batch8ExpectPrompts(f, "Received draft", [...prompts, "original draft"]);
+});
+
+await batch8("history.typing-exits-browsing [#24825]", {
+  turns: ["Old reply", "Edited reply"],
+}, async (s, f) => {
+  await batch8Submit(s, "old prompt", "Old reply");
+  s.send(up);
+  await batch8Prompt(s, "old prompt");
+  s.send("x" + down + "!");
+  await batch8Prompt(s, "x!old prompt");
+  await batch8Submit(s, "", "Edited reply");
+  await batch8ExpectPrompts(f, "Edited reply", ["old prompt", "x!old prompt"]);
+});
+
+const historyReplies = Array.from({ length: 105 }, (_, i) => "History reply " + String(i).padStart(3, "0"));
+await batch8("history.retains-the-last-hundred-prompts [#24832]", {
+  turns: historyReplies,
+}, async (s, f) => {
+  for (const [i, reply] of historyReplies.entries()) {
+    await batch8Submit(s, "history prompt " + i, reply);
+  }
+  assert.equal(f.calls(), 105);
+  s.send(up.repeat(100));
+  await batch8Prompt(s, "history prompt 5");
+  // The insert witnesses that the extra Up was processed and left the oldest entry in place.
+  s.send(up + "!");
+  await batch8Prompt(s, "!history prompt 5");
+  s.send("\x03");
+  await batch8Prompt(s, "");
+});
+
+await batch8("editor.shows-backslash-before-the-next-key [#24838]", {
+  turns: ["Literal received"],
+}, async (s, f) => {
+  s.send("\\");
+  await batch8Prompt(s, "\\");
+  assert.equal(f.calls(), 0);
+  await batch8Submit(s, "x", "Literal received");
+  await expectBatch6Exchange(f, "\\x", "Literal received");
+});
+
+await batch8("editor.backslash-enter-inserts-a-newline [#24839]", {
+  turns: ["Continuation received"],
+}, async (s, f) => {
+  // Follow the continuation with visible text, then add text to the first line using Up.
+  s.send("\\\rsecond line" + up + "first line");
+  await batch8Prompt(s, "first line");
+  await s.see("second line");
+  assert.equal(f.calls(), 0);
+  await batch8Submit(s, "", "Continuation received");
+  await expectBatch6Exchange(f, "first line\nsecond line", "Continuation received");
+});
+
+await batch8("editor.backslash-away-from-cursor-does-not-continue [#24841]", {
+  turns: ["Literal received"],
+}, async (s, f) => {
+  await batch8Submit(s, "\\x", "Literal received");
+  await expectBatch6Exchange(f, "\\x", "Literal received");
+});
+
+await batch8("editor.continuation-consumes-only-the-last-backslash [#24842]", {
+  turns: ["Continuation received"],
+}, async (s, f) => {
+  s.send("prefix" + "\\".repeat(3) + "\rsecond line");
+  await batch8Prompt(s, "prefix" + "\\".repeat(2));
+  await s.see("second line");
+  assert.equal(f.calls(), 0);
+  await batch8Submit(s, "", "Continuation received");
+  await expectBatch6Exchange(f, "prefix" + "\\".repeat(2) + "\nsecond line", "Continuation received");
+});
+
+const batch8EditorCases = [
+  ["literal-ascii-umlauts-and-emoji [#24846]", "Hello äöü 😀", "Hello äöü 😀"],
+  ["backspace-removes-one-umlaut [#24847]", "äöü\x7f", "äö"],
+  ["backspace-removes-one-emoji [#24848]", "😀👍🎉\x7f", "😀👍"],
+  ["preserves-umlauts-across-a-newline [#24851]", "äöü" + csi + "13;2u" + "ÄÖÜ", "äöü\nÄÖÜ"],
+  ["ctrl-a-inserts-at-the-start [#24853]", "ab" + lineStart + "x", "xab"],
+  ["paste-decodes-tmux-csi-u-newlines [#24923]", paste("line1" + csi + "106;5u" + "line2" + csi + "106;5u" + "line3"),
+    "line1\nline2\nline3"],
+] as const;
+for (const [name, keys, expected] of batch8EditorCases) {
+  await batch8("editor." + name, { turns: ["Edit received"] }, async (s, f) => {
+    s.send(keys);
+    const [firstLine, ...continuation] = expected.split("\n");
+    await batch8Prompt(s, firstLine);
+    for (const line of continuation) await s.see(line);
+    assert.equal(f.calls(), 0);
+    await batch8Submit(s, "", "Edit received");
+    await expectBatch6Exchange(f, expected, "Edit received");
+  });
+}
+
+await batch8("editor.no-op-kills-leave-previous-undo-intact [#24933]", {
+  turns: ["Restored reply"],
+}, async (s, f) => {
+  s.send("hello");
+  await batch8Prompt(s, "hello");
+  s.send(killWord);
+  await batch8Prompt(s, "");
+  s.send(killWord.repeat(2) + undo);
+  await batch8Prompt(s, "hello");
+  await batch8Submit(s, "", "Restored reply");
+  await expectBatch6Exchange(f, "hello", "Restored reply");
+});
+
+await batch8("editor.submit-clears-the-undo-stack [#24929]", {
+  turns: ["First reply", "Second reply"],
+}, async (s, f) => {
+  await batch8Submit(s, "first draft", "First reply");
+  s.send(undo + "new draft");
+  await batch8Prompt(s, "new draft");
+  await batch8Submit(s, "", "Second reply");
+  await batch8ExpectPrompts(f, "Second reply", ["first draft", "new draft"]);
+});
+
+await batch8("history.undo-exits-browsing-and-restores-the-previous-edit [#24930]", {
+  turns: ["First reply", "Restored reply"],
+}, async (s, f) => {
+  await batch8Submit(s, "old prompt", "First reply");
+  s.send("draft" + killWord + up);
+  await batch8Prompt(s, "old prompt");
+  s.send(undo);
+  await batch8Prompt(s, "");
+  s.send(down + undo);
+  await batch8Prompt(s, "draft");
+  await batch8Submit(s, "", "Restored reply");
+  await batch8ExpectPrompts(f, "Restored reply", ["old prompt", "draft"]);
+});
+
+await batch8("model.moves-by-one-page-using-remapped-keys [#20275]", {
+  extraModels: Array.from({ length: 12 }, (_, i) => ({ id: "page-" + String(i).padStart(2, "0") })),
+  turns: [],
+  keys: { "tui.select.pageUp": ["alt+v"], "tui.select.pageDown": ["ctrl+v"] },
+}, async (s, f) => {
+  await openMenu(s, "/model", "Model Selector");
+  s.send("page-");
+  const first = await s.see("→   page-00 [local]");
+  const shown = first.split("\n").filter(row => /page-\d\d \[local\]/.test(row)).length;
+  assert(shown > 1 && shown < 11, first);
+  s.send("\x16");
+  await s.see("→   page-" + String(shown).padStart(2, "0") + " [local]");
+  s.send("\x16");
+  await s.see("→   page-11 [local]");
+  const expected = "page-" + String(11 - shown).padStart(2, "0");
+  s.send(esc + "v");
+  await s.see("→   " + expected + " [local]");
+  s.send("\r");
+  await s.see("Switched model to local/" + expected);
+  assert.equal(f.calls(), 0);
+});
+
+await batch8("model.cursor-only-keys-keep-the-filtered-selection [#20276]", {
+  extraModels: ["alpha-1", "alpha-2", "alpha-3"].map(id => ({ id })),
+  turns: [],
+}, async (s, f) => {
+  await openMenu(s, "/model", "Model Selector");
+  s.send("alpha" + down.repeat(2));
+  await s.see("→   alpha-3 [local]");
+  const previousColumn = s.cursorColumn();
+  s.send(left + csi + "H");
+  await until(() => s.cursorColumn() < previousColumn ? "moved" : "waiting for search cursor", "moved");
+  await s.see("→   alpha-3 [local]");
+  s.send("\r");
+  await s.see("Switched model to local/alpha-3");
+  assert.equal(f.calls(), 0);
+});
+
+await batch8("model.saves-default-only-with-configured-key [#20278]", {
+  models: true, keys: { "app.models.save": ["ctrl+r"] }, turns: [],
+}, async (s, f) => {
+  await openMenu(s, "/model", "Model Selector");
+  s.send("plum");
+  await s.see("ctrl+r default");
+  await s.see("→   plum [local]");
+  s.send("\x13\x7f");
+  await until(() => s.read().split("\n").map(line => line.trim()).join("\n") + "\n", "> plu\n");
+  assert.equal(getBatch7Settings(f).defaultModel, undefined);
+  s.send("m");
+  await s.see("> plum");
+  s.send("\x12");
+  await s.see("saved as default");
+  assert.equal(getBatch7Settings(f).defaultModel, "plum");
+  if (s.read().includes("Model Selector")) {
+    s.send(esc);
+    await s.gone("Model Selector");
+  }
+  assert.equal(f.calls(), 0);
+});
+
+await batch8("keys.invalid-json-reports-file-and-keeps-default-exit [#19949]", {
+  files: { "agent/keybindings.json": '{"app.exit": ["ctrl+q"],}\n' }, turns: [],
+}, async (s, f) => {
+  const path = join(f.root, "agent", "keybindings.json");
+  await s.see("Invalid keybindings file " + path);
+  assert.equal(f.calls(), 0);
+  // withBatch6Pane then requires Ctrl+D to exit the empty prompt with status 0.
+});
+
+await run("batch8.theme.initial-override-is-not-persisted [#21894]", { theme: "dark" }, async f => {
+  const path = batch7Settings(f);
+  const original = readFileSync(path, "utf8");
+  await withBatch6Pane({ ...f, cmd: [...f.cmd, "--use-theme", "light"] }, async s => {
+    await openMenu(s, "/theme", "Theme Selector");
+    await s.see("→ ✓ light");
+    s.send(esc);
+    await s.gone("Theme Selector");
+  });
+  assert.equal(readFileSync(path, "utf8"), original);
+  await withBatch6Pane(f, async s => {
+    await openMenu(s, "/theme", "Theme Selector");
+    await s.see("→ ✓ dark");
+    s.send(esc);
+    await s.gone("Theme Selector");
+  });
+});
+
 assert(passed + failed > 0, "filter matched no tests");
 console.log("[e2e-mito-tui-pty] " + passed + " passed, " + failed + " failed, 0 skipped (" + (passed + failed) + " total)");
 if (failed) process.exitCode = 1;
