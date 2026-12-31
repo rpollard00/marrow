@@ -106,9 +106,19 @@ priv fn read_refusal_log(
     format_refusal_log(status, rx.view_of(), bearer, MAX_CLIENT_REFUSAL_BODY_BYTES, MAX_CLIENT_REFUSAL_LOG_BYTES)
 }
 
+priv fn cr_flush_ws(fd: std.os.Fd, mut ws: http.WsClient) -> bool needs { std.sys.Net } {
+    if !ws.has_tx() { return true }
+    let len = ws.tx_view().len()
+    if (try std.sys.Net.send(fd, ws.tx_view())).is_err() { return false }
+    ws.consume_tx(len)
+    true
+}
+
 pub linear struct RadiusClientChannel {
     priv fd: std.os.Fd
+    priv ws: http.WsClient
     priv rx: std.bytes.Bytes
+    priv pending: Vec<http.WsEvent>
     pub server_id: str
 }
 
@@ -130,19 +140,17 @@ pub fn open_client_channel(
         fail radius_problem("connectFailed", "aborted before opening channel")
     }
     let origin = marrow.ribo_core.Origin.parse(acc.gateway) ?? fail radius_problem("connectFailed", "invalid gateway URL")
-    let port: u16 = origin.port ?? (if origin.scheme == "https" || origin.scheme == "wss" { 443u16 } else { 80u16 })
-    let host_hdr = if (origin.scheme == "http" && port == 80u16) || (origin.scheme == "https" && port == 443u16) {
+    // This channel owns a plain socket. Refuse gateways that require TLS before sending credentials.
+    if !(origin.scheme == "http" || origin.scheme == "ws") || !r_is_loopback(origin.host) {
+        fail radius_problem("connectFailed", "the client channel requires loopback HTTP")
+    }
+    let port: u16 = origin.port ?? 80u16
+    let host_hdr = if port == 80u16 {
         origin.host.clone()
     } else {
         "${origin.host}:$port"
     }
-    let sa = if r_is_loopback(origin.host) {
-        parse_loopback_socket_addr(origin.host, port) ?? fail radius_problem("unreachable", "invalid loopback address")
-    } else {
-        let ips = (try http.HostLookup.resolve(origin.host)).ok() ?? fail radius_problem("unreachable", "DNS lookup failed")
-        if ips.is_empty() { fail radius_problem("unreachable", "no host addresses") }
-        (try std.sys.SocketAddr.parse_ip(ips[0], port)).ok() ?? fail radius_problem("unreachable", "invalid IP address")
-    }
+    let sa = parse_loopback_socket_addr(origin.host, port) ?? fail radius_problem("unreachable", "invalid loopback address")
     let fd = (try std.sys.Net.connect(sa, .Some(std.os.Timespec { sec: 10, nsec: 0 }))).ok() ?? fail radius_problem(
         "unreachable",
         "the connection failed"
@@ -156,7 +164,11 @@ pub fn open_client_channel(
     }
     let auth_val = "Bearer ${acc.bearer}"
     let extra: [(str, str)] = [("Authorization", auth_val)]
-    let ws_cfg = http.WsClientConfig { max_header_bytes: MAX_CLIENT_HEAD_BYTES }
+    let ws_cfg = http.WsClientConfig {
+        max_frame_bytes: MAX_CLIENT_WS_FRAME_BYTES,
+        max_message_bytes: MAX_CLIENT_WS_FRAME_BYTES,
+        max_header_bytes: MAX_CLIENT_HEAD_BYTES,
+    }
     let ws = match try http.WsClient.connect(
         host_hdr,
         "/v1/servers/${percent_encode(server)}/connect",
@@ -171,12 +183,10 @@ pub fn open_client_channel(
             fail radius_problem("connectFailed", "invalid WebSocket upgrade request")
         }
     }
-    let req_len = ws.tx_view().len()
-    if (try std.sys.Net.send(fd, ws.tx_view())).is_err() {
+    if !cr_flush_ws(fd, mut ws) {
         std.sys.Net.close_quiet(move fd)
         fail radius_problem("unreachable", "send failed")
     }
-    ws.consume_tx(req_len)
 
     let rx = std.bytes.Bytes.with_capacity(2048u64)
     let scan: u64 = 0u64
@@ -231,24 +241,21 @@ pub fn open_client_channel(
             fail radius_problem("connectFailed", "CSPRNG failed")
         }
     }
-    let frame = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, std.bytes.of_str(head_json).view_of(), .Some(mask))
-    if (try std.sys.Net.send(fd, frame.view_of())).is_err() {
+    if (try ws.send_text(head_json, mask)).is_err() || !cr_flush_ws(fd, mut ws) {
         std.sys.Net.close_quiet(move fd)
         fail radius_problem("connectFailed", "failed to send pi-env head")
     }
-    RadiusClientChannel { fd, rx, server_id: server.clone() }
+    RadiusClientChannel { fd, ws, rx, pending: [], server_id: server.clone() }
 }
 
 pub fn RadiusClientChannel.send_binary(mut ch: RadiusClientChannel, data: [u8]) -> ()
     needs { std.sys.Net, marrow.sys.PiSysFfi }
     fails { RadiusProblem }
 {
-    let mask = match try random_ws_mask() {
-        .Ok(m) => m
-        .Err(_) => fail radius_problem("connectFailed", "CSPRNG failed")
+    let mask = (try random_ws_mask()).ok() ?? fail radius_problem("connectFailed", "CSPRNG failed")
+    if (try ch.ws.send_binary(data, mask)).is_err() || !cr_flush_ws(ch.fd, mut ch.ws) {
+        fail radius_problem("connectFailed", "send failed")
     }
-    let wire = http.ws_encode_frame(true, http.WS_OPCODE_BINARY, data, .Some(mask))
-    let _ = (try std.sys.Net.send(ch.fd, wire.view_of())).ok() ?? fail radius_problem("connectFailed", "send failed")
 }
 
 pub fn RadiusClientChannel.recv_binary(mut ch: RadiusClientChannel) -> Vec<u8>
@@ -256,37 +263,39 @@ pub fn RadiusClientChannel.recv_binary(mut ch: RadiusClientChannel) -> Vec<u8>
     fails { RadiusProblem }
 {
     loop {
-        match http.ws_decode_frame(ch.rx.view_of(), MAX_CLIENT_WS_FRAME_BYTES) {
-            .Incomplete => {
-                let got = (try std.sys.Net.recv_upto(ch.fd, mut ch.rx, 8192u64)).ok() ?? 0u64
-                if got == 0u64 {
-                    fail radius_problem("connectFailed", "channel closed")
-                }
+        if (try ch.pending.pop()) is .Ok(event) {
+            match move event {
+                .Message(.Binary(payload)) => return move payload
+                .Message(.Text(_)) => fail radius_problem(
+                    "connectFailed",
+                    "Something other than pi-env answered on the machine's channel through Radius"
+                )
+                .Closed(_) => fail radius_problem("connectFailed", "channel closed by peer")
+                _ => continue
             }
-            .Frame { frame, consumed } => {
-                consume_prefix(mut ch.rx, consumed)
-                if frame.masked {
-                    fail radius_problem("connectFailed", "server WS frame must not be masked")
-                }
-                if frame.opcode == http.WS_OPCODE_BINARY {
-                    return frame.payload
-                }
-                if frame.opcode == http.WS_OPCODE_TEXT {
-                    fail radius_problem("connectFailed", "Something other than pi-env answered on the machine's channel through Radius")
-                }
-                if frame.opcode == http.WS_OPCODE_PING {
-                    let mask = match try random_ws_mask() {
-                        .Ok(m) => m
-                        .Err(_) => fail radius_problem("connectFailed", "CSPRNG failed")
-                    }
-                    let pong = http.ws_encode_frame(true, http.WS_OPCODE_PONG, frame.payload.view_of(), .Some(mask))
-                    let _ = (try std.sys.Net.send(ch.fd, pong.view_of())).ok()
-                }
-                if frame.opcode == http.WS_OPCODE_CLOSE {
-                    fail radius_problem("connectFailed", "channel closed by peer")
-                }
+        }
+        if ch.rx.is_empty() {
+            let got = (try std.sys.Net.recv_upto(ch.fd, mut ch.rx, 8192u64)).ok() ?? 0u64
+            if got == 0u64 {
+                fail radius_problem("connectFailed", "channel closed")
             }
-            _ => fail radius_problem("connectFailed", "malformed WS frame")
+        }
+        let decoded = try ch.ws.receive(ch.rx.view_of(), mut ch.pending)
+        ch.rx.clear()
+        while ch.ws.has_pending_reply() {
+            let mask = (try random_ws_mask()).ok() ?? fail radius_problem("connectFailed", "CSPRNG failed")
+            let _ = ch.ws.encode_next_reply(mask)
+        }
+        if !cr_flush_ws(ch.fd, mut ch.ws) {
+            fail radius_problem("connectFailed", "send failed")
+        }
+        if decoded.is_err() {
+            fail radius_problem("connectFailed", "malformed WS frame")
+        }
+        // Pop the oldest decoded event first without shifting the queue.
+        let count = ch.pending.len()
+        for i in 0..(count / 2u64) {
+            ch.pending.swap(i, count - 1u64 - i)
         }
     }
 }
@@ -294,11 +303,11 @@ pub fn RadiusClientChannel.recv_binary(mut ch: RadiusClientChannel) -> Vec<u8>
 pub fn RadiusClientChannel.close(move ch: RadiusClientChannel) -> ()
     needs { std.sys.Net, marrow.sys.PiSysFfi }
 {
-    let RadiusClientChannel { fd, rx: _, server_id: _ } = move ch
+    let RadiusClientChannel { fd, ws, rx: _, pending: _, server_id: _ } = move ch
     if (try random_ws_mask()) is .Ok(mask) {
-        let payload: [u8; 2] = [0x03u8, 0xe8u8]
-        let wire = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, payload, .Some(mask))
-        let _ = (try std.sys.Net.send(fd, wire.view_of())).ok()
+        if (try ws.close(http.WsClose.normal(), mask)).is_ok() {
+            let _ = cr_flush_ws(fd, mut ws)
+        }
     }
     std.sys.Net.close_quiet(move fd)
 }
@@ -502,6 +511,26 @@ pub fn validate_open_args(args: Option<RadiusOpenArgs>) -> RadiusOpenArgs fails 
     if a.path.is_empty() || a.path.len() > 4096u64 || !a.path.starts_with("/") || a.path.starts_with("//") {
         fail radius_problem("invalid", "radius-open: path must start with single /")
     }
+    if has_header_ctl(a.path) || a.path.contains("\\") {
+        fail radius_problem("invalid", "radius-open: invalid page path")
+    }
+    // Resolution normalizes dot segments, so inspect the original path component first.
+    let path_end = std.num.min(a.path.find("?") ?? a.path.len(), a.path.find("#") ?? a.path.len())
+    let raw_path = a.path[0..path_end].clone()
+    for segment in raw_path.split("/") {
+        if segment == "." || segment == ".." {
+            fail radius_problem("invalid", "radius-open: invalid page path")
+        }
+        let decoded = ""
+        if (try std.enc.push_percent_decode(mut decoded, segment)).is_ok() && (decoded == "." || decoded == "..") {
+            fail radius_problem("invalid", "radius-open: invalid page path")
+        }
+    }
+    let page_origin = "https://radius.invalid"
+    let page = (try std.url.resolve(page_origin, a.path)).ok() ?? fail radius_problem("invalid", "radius-open: invalid page path")
+    if page.origin() != page_origin {
+        fail radius_problem("invalid", "radius-open: path must stay on the Pi's origin")
+    }
     if a.organization is .Some(org) {
         if org.is_empty() || org.len() > 256u64 {
             fail radius_problem("invalid", "radius-open: invalid organization")
@@ -521,6 +550,17 @@ priv fn cr_error_field_of(body: str) -> Option<str> {
 
 priv fn cr_validate_status_str(s: str) -> bool {
     s == "online" || s == "offline" || s == "unknown"
+}
+
+priv fn cr_catalog_optional_str(row: std.json.Cursor, key: str) -> Option<str> fails { RadiusProblem } {
+    let field = (try row.field(key)).ok() ?? return .None
+    let value = (try field.as_str()).ok() ?? fail radius_problem("radiusFailed", "unexpected answer: $key not string")
+    .Some(value)
+}
+
+priv fn cr_log_pi_refusal(mut logs: Vec<str>, status: u16, body: str, bearer: str) -> () {
+    let safe = clip_utf8_bytes(redact_secret(body, bearer), MAX_CLIENT_REFUSAL_LOG_BYTES)
+    logs.push("radius: Radius refused a request ($status): $safe")
 }
 
 /// Calls `GET /v1/pi/servers?kind=pi` for `radius-pis`, filtering strictly per upstream contract.
@@ -544,11 +584,11 @@ pub fn run_radius_pis(
         fail radius_problem("radiusFailed", "Radius answered 404")
     }
     if status == 401u16 {
-        log_lines.push("radius: Radius refused a request (401): ${redact_secret(body, acc.bearer)}")
+        cr_log_pi_refusal(mut log_lines, status, body, acc.bearer)
         fail radius_problem("sessionEnded", "Radius answered 401")
     }
     if status < 200u16 || status >= 300u16 {
-        log_lines.push("radius: Radius refused a request ($status): ${redact_secret(body, acc.bearer)}")
+        cr_log_pi_refusal(mut log_lines, status, body, acc.bearer)
         fail radius_problem("radiusFailed", "Radius answered $status")
     }
     let bytes = std.bytes.of_str(body)
@@ -572,15 +612,16 @@ pub fn run_radius_pis(
                 if !cr_validate_status_str(st) {
                     fail radius_problem("radiusFailed", "unexpected answer: invalid server status")
                 }
+                let _ = r_json_req_str_prob(e, "lastSeenAt")?
                 let org_obj = (try e.field("organization")).ok() ?? fail radius_problem("radiusFailed", "unexpected answer: missing organization")
                 let org_id = r_json_req_str_prob(org_obj, "id")?
                 let o_name = r_json_req_str_prob(org_obj, "name")?
                 let shared = match (try e.field("shared")).ok() {
-                    .Some(sf) => (try sf.as_bool()).ok() ?? false
+                    .Some(sf) => (try sf.as_bool()).ok() ?? fail radius_problem("radiusFailed", "unexpected answer: shared not boolean")
                     .None => false
                 }
-                let bridge = r_json_opt_str(e, "bridge")
-                let name = r_json_opt_str(e, "name")
+                let bridge = cr_catalog_optional_str(e, "bridge")?
+                let name = cr_catalog_optional_str(e, "name")?
                 if skind == "pi" && (shared || org_id == acc.organization) && is_radius_server_id(sid) {
                     pis.push(ListedPi {
                         server: sid,
@@ -592,7 +633,8 @@ pub fn run_radius_pis(
                     })
                 }
             }
-            _ => break
+            .Ok(.None) => break
+            .Err(_) => fail radius_problem("radiusFailed", "unexpected answer: malformed servers array")
         }
     }
     .Pis {
@@ -626,11 +668,11 @@ pub fn run_radius_open(
         return .NotFound
     }
     if status == 401u16 {
-        log_lines.push("radius: Radius refused a request (401): ${redact_secret(body, acc.bearer)}")
+        cr_log_pi_refusal(mut log_lines, status, body, acc.bearer)
         fail radius_problem("sessionEnded", "Radius answered 401")
     }
     if status < 200u16 || status >= 300u16 {
-        log_lines.push("radius: Radius refused a request ($status): ${redact_secret(body, acc.bearer)}")
+        cr_log_pi_refusal(mut log_lines, status, body, acc.bearer)
         fail radius_problem("radiusFailed", "Radius answered $status")
     }
     let bytes = std.bytes.of_str(body)
