@@ -358,6 +358,7 @@ pub layer NoopObserver: SessionObserver {
 pub shareable service LiveQueueSource default NoopQueueSource {
     fn drain_steering(mode: QueueMode) -> Vec<str>
     fn drain_follow_up(mode: QueueMode) -> Vec<str>
+
 }
 
 /// Default no-op `LiveQueueSource` layer (no external queued prompts).
@@ -377,7 +378,7 @@ pub layer NoopQueueSource: LiveQueueSource {
 pub layer SharedQueueSource(
     steering: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
     follow_up: std.sync.Shared<std.sync.Mutex<Vec<str>>>
-): LiveQueueSource {
+): LiveQueueSource needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     fn drain_steering(mode: QueueMode) -> Vec<str> {
         steering.with_mutex { mut q => drain_queue(mut q, mode) }
     }
@@ -385,6 +386,8 @@ pub layer SharedQueueSource(
     fn drain_follow_up(mode: QueueMode) -> Vec<str> {
         follow_up.with_mutex { mut q => drain_queue(mut q, mode) }
     }
+
+
 }
 
 @derive(Eq, Show)
@@ -1307,6 +1310,8 @@ pub struct SessionEngine {
     pub scoped_models: Vec<marrow.mito_ai.Model> = []
     pub routing_seq: u64 = 0u64
     pub cache_warmer: CacheWarmer = CacheWarmer.new()
+    pub cache_agent_dir: str = ""
+    pub cache_env_retention: Option<str> = .None
     pub virtual_models: Vec<marrow.mito_ai.Model> = []
     pub routed_model: Option<ActiveRoutedModel> = .None
     pub last_routed_response: Option<marrow.mito_ai.RoutedModelSnapshot> = .None
@@ -1340,10 +1345,26 @@ pub fn atomic_is_stream_flag_active(flag: std.sync.Shared<std.sync.Atomic<bool>>
 }
 
 pub fn SessionEngine.new(config: EngineConfig, store: SessionStore) -> SessionEngine {
-    SessionEngine {
+    let eng = SessionEngine {
         config: config.clone(),
         store: store.clone(),
+    };
+    // SystemMessage sections with empty text are invisible to render/wire prompts; the live
+    // CLI builder rides env-resolved cache settings there so pure engine constructors keep
+    // their zero-needs public signature.
+    for sec in config.system.sections {
+        if sec.id.starts_with("__marrow_cache_agent_dir:") {
+            let prefix = "__marrow_cache_agent_dir:"
+            eng.cache_agent_dir = sec.id[prefix.len()..sec.id.len()].trim().clone()
+        } else if sec.id.starts_with("__marrow_cache_env_retention:") {
+            let prefix = "__marrow_cache_env_retention:"
+            let val = sec.id[prefix.len()..sec.id.len()].trim().clone()
+            if !val.is_empty() {
+                eng.cache_env_retention = .Some(val)
+            }
+        }
     }
+    eng
 }
 
 /// Atomically claims the shared in-flight streaming guard via `EngineHooks.try_acquire_streaming`.
@@ -1841,6 +1862,100 @@ priv fn engine_context_fingerprint(eng: SessionEngine) -> str {
     "${eng.config.model.provider}/${eng.config.model.id}:$count:$first_tag"
 }
 
+priv fn parse_cache_warming_mode_name(raw: str) -> Option<CacheWarmingMode> {
+    let clean = std.text.ascii_lower_str(raw.trim())
+    if clean == "off" { return .Some(.Off) }
+    if clean == "streaming" { return .Some(.Streaming) }
+    if clean == "idle" { return .Some(.Idle) }
+    .None
+}
+
+priv fn cache_warm_now_ms() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() / 1_000_000u64).to_i64()
+}
+
+priv fn cache_warm_prompt_tokens(usage: marrow.mito_ai.Usage) -> u64 {
+    let sum1 = match try std.u64.checked_add(usage.input, usage.cache_read) {
+        .Ok(v) => v
+        .Err(_) => std.u64.MAX
+    }
+    match try std.u64.checked_add(sum1, usage.cache_write) {
+        .Ok(v) => v
+        .Err(_) => std.u64.MAX
+    }
+}
+
+/// Reads the global `settings.json` cacheWarming mode for the resolved agent dir using
+/// upstream's own settings loader (which returns upstream defaults when absent).
+/// Returns `.None` only when no live agent dir is available (unit-only engine config).
+priv fn resolve_live_cache_warming_mode(agent_dir: str) -> Option<CacheWarmingMode> needs { std.sys.Fs } {
+    let clean = agent_dir.trim()
+    if clean.is_empty() { return .None }
+    let path = resolve_settings_path(clean.clone())
+    let settings = match try marrow.mito_ai.load_settings_file(path) {
+        .Ok(s) => s
+        .Err(_) => marrow.mito_ai.PiSettings.defaults()
+    }
+    .Some(parse_cache_warming_mode_name(settings.cache_warming) ?? .Idle)
+}
+
+priv fn apply_live_cache_warming_settings(mut eng: SessionEngine) needs { std.sys.Fs } {
+    let .Some(mode) = resolve_live_cache_warming_mode(eng.cache_agent_dir.clone()) else {
+        return
+    }
+    let prev = eng.config.cache_warming_mode
+    if prev != mode {
+        eng.cache_warmer.cancel("cache warming settings changed")
+        eng.cache_warmer.on_mode_changed(mode)
+    }
+    eng.config.cache_warming_mode = mode
+}
+
+/// Captures the schedule inputs from the last successful provider response.
+priv fn maybe_start_cache_warm(
+    mut eng: SessionEngine,
+    assistant: marrow.mito_ai.AssistantMessage,
+    eff_model: marrow.mito_ai.Model,
+    eff_thinking: marrow.mito_ai.ThinkingLevel
+) -> () needs { std.sys.Clock, EngineHooks } {
+    if assistant.stop_reason != .Stop || eng.config.cache_warming_mode == .Off {
+        return
+    }
+    let now_ms = cache_warm_now_ms()
+    let cw_tokens = cache_warm_prompt_tokens(assistant.usage)
+    let cw_req = CacheWarmRequest {
+        provider: eff_model.provider.clone(),
+        model_id: eff_model.id.clone(),
+        cache_short_s: eff_model.prompt_cache_short_s,
+        cache_long_s: eff_model.prompt_cache_long_s,
+        cache_retention: eng.config.cache_retention.clone(),
+        env_cache_retention: eng.cache_env_retention.clone(),
+        reasoning_active: eff_thinking != .Off,
+        has_budget_thinking: eff_model.compat.supports_thinking_token_budget ?? false,
+        session_id: .Some(eng.store.header.id.clone()),
+        context_fingerprint: engine_context_fingerprint(eng),
+    }
+    let cw_pricing = CacheWarmPricing {
+        input_per_m: eff_model.cost.input,
+        output_per_m: eff_model.cost.output,
+        cache_read_per_m: eff_model.cost.cache_read,
+        cache_write_per_m: eff_model.cost.cache_write,
+    }
+    if eng.cache_warmer.start(
+        cw_req,
+        cw_pricing,
+        cw_tokens,
+        eng.config.cache_warming_mode,
+        now_ms
+    ) {
+        if eng.cache_warmer.status.decision is .Some(decision) {
+            if EngineHooks.on_cache_warming_decision(decision) is .Some(.Stop) {
+                eng.cache_warmer.cancel("stopped by extension")
+            }
+        }
+    }
+}
+
 /// Returns current cache-warming status, marking the run inactive when the active context changed.
 pub fn SessionEngine.cache_warming_status(eng: SessionEngine) -> CacheWarmingStatus {
     if eng.cache_warmer.active_run is .Some(run) {
@@ -2241,7 +2356,8 @@ pub fn SessionEngine.queue_streaming_prompt_with_images(
     }
 }
 
-pub fn SessionEngine.clear_queues(mut eng: SessionEngine) -> (Vec<str>, Vec<str>) {
+pub fn SessionEngine.clear_queues(mut eng: SessionEngine) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    eng.cache_warmer.cancel("new session")
     let s = eng.steering_queue.clone()
     let f = eng.follow_up_queue.clone()
     eng.steering_queue = []
@@ -2851,13 +2967,45 @@ pub fn SessionEngine.summarize_branch_with_llm_hooks(
         }
     }
 
-    let .Ok(_) = try eng.store.append(timestamp, .BranchSummary {
+    // Tree navigation with summarization selects a user/custom target, switches leaf there,
+    // then summarizes the abandoned branch. Upstream attaches the summary to the resolved
+    // navigation target's parent position (root .None for the first user message), not as a
+    // child of the target itself. A failed append must not mutate leaf_id, so persist first
+    // with append_with_parent and update the leaf only after the write succeeds.
+    let summary_parent_id: Option<str> = eng.store.leaf_id.clone()
+    let leaf_target: Option<SessionEntry> = match eng.store.leaf_id {
+        .Some(lid) => for e in eng.store.entries {
+            if e.id == lid { break .Some(e.clone()) }
+        } else { .None }
+        .None => .None
+    }
+    if leaf_target is .Some(target_entry) {
+        let is_user_or_custom = match target_entry.payload {
+            .Message { message: .User { .. } } => true
+            .CustomMessage { .. } => true
+            _ => false
+        }
+        if is_user_or_custom {
+            let from_on_active_branch = false
+            for e in eng.store.branch_entries(.None) {
+                if e.id == from_id {
+                    from_on_active_branch = true
+                    break
+                }
+            }
+            if target_entry.id == from_id || !from_on_active_branch {
+                summary_parent_id = target_entry.parent_id.clone()
+            }
+        }
+    }
+    match try eng.store.append_with_parent(timestamp, .BranchSummary {
         from_id: from_id.clone(),
         summary: summary.clone(),
         from_hook,
         usage: summary_usage,
-    }) else {
-        fail .Store { err: .Io { detail: "failed to append branch summary entry" } }
+    }, summary_parent_id) {
+        .Ok(_) => ()
+        .Err(_) => fail .Store { err: .Io { detail: "failed to append branch summary entry" } }
     }
     (summary, summary_usage)
 }
@@ -2938,6 +3086,10 @@ pub fn SessionEngine.prompt_live_with_hooks(
     }
     fails { EngineError }
 {
+    apply_live_cache_warming_settings(mut eng)
+    if !eng.is_streaming && !eng.is_compacting {
+        eng.cache_warmer.cancel("next prompt")
+    }
     // Manual `/compact [custom instructions]` slash command (interactive/RPC prompt path):
     // runs an LLM-backed compaction without starting an agent turn.
     let compact_cmd = prompt_text.trim()
@@ -3109,6 +3261,9 @@ pub fn SessionEngine.prompt_live_with_hooks(
     })
     eng.end_streaming()
     EngineHooks.on_streaming_changed(false)
+    if !final_aborted {
+        eng.cache_warmer.on_agent_settled(.Some(cache_warm_now_ms()))
+    }
     final_last
 }
 
@@ -3417,6 +3572,7 @@ priv fn SessionEngine.run_turn_loop(
         let live_transport = marrow.mito_ai.LlmTransport.streams_live_to_observer()
         let ai_ch = std.sync.Channel.new<marrow.mito_ai.AiEvent>(256u64)
         let ai_sink = ai_ch.sink()
+        eng.cache_warmer.cancel("next provider request")
         let stream_res = try marrow.mito_ai.LlmTransport.stream(req, ai_sink)
         std.sync.Sink.release(move ai_sink)
         let drained = std.sync.Channel.into_vec(move ai_ch)
@@ -3525,6 +3681,9 @@ priv fn SessionEngine.run_turn_loop(
                 thinking_level: .Some(eff_thinking),
             })
             finish_retry_if_in_flight(mut eng, mut retry_in_flight, mut retry_attempt, true, .None)
+            if assistant.stop_reason == .Stop {
+                maybe_start_cache_warm(mut eng, assistant, eff_model, eff_thinking)
+            }
         }
 
         let is_aborted_turn = assistant.stop_reason == .Aborted || eng.aborted || marrow.mito_ai.AbortSignal.is_aborted()
@@ -3841,6 +4000,10 @@ pub fn SessionEngine.continue_live_with_hooks(
     }
     fails { EngineError }
 {
+    apply_live_cache_warming_settings(mut eng)
+    if !eng.is_streaming && !eng.is_compacting {
+        eng.cache_warmer.cancel("next prompt")
+    }
     if eng.is_streaming || !eng.try_begin_streaming() {
         fail .Ai {
             err: .Config {
@@ -3881,6 +4044,9 @@ pub fn SessionEngine.continue_live_with_hooks(
     })
     eng.end_streaming()
     EngineHooks.on_streaming_changed(false)
+    if !final_aborted {
+        eng.cache_warmer.on_agent_settled(.Some(cache_warm_now_ms()))
+    }
     final_last
 }
 
@@ -4258,15 +4424,17 @@ priv fn attempt_recovery_compaction(
     reason: str,
     timestamp: str,
     mut events: Vec<SessionEvent>,
-    will_retry: bool = false
-) -> bool needs { std.sys.Fs, marrow.mito_ai.LlmTransport, EngineHooks, SessionObserver } {
+    will_retry: bool = false,
+    keep_tail: Option<u64> = .None
+) -> bool needs { std.sys.Fs, marrow.mito_ai.LlmTransport, marrow.mito_ai.AbortSignal, EngineHooks, SessionObserver } {
     if eng.aborted || eng.compaction_aborted {
         eng.last_compaction_aborted = true
         return false
     }
     let branch = eng.store.branch_entries(.None)
     let eff_keep_recent = eng.effective_compaction_keep_recent_tokens()
-    let .Some(prep) = prepare_compaction(branch, eff_keep_recent) else {
+    let prep_opt = prepare_compaction(branch.clone(), eff_keep_recent)
+    if prep_opt is .None && keep_tail is .None {
         return false
     }
     eng_set_compacting(mut eng, true)
@@ -4277,26 +4445,48 @@ priv fn attempt_recovery_compaction(
         return false
     }
     eng.last_compaction_reasons.push(reason.clone())
-    let custom: Option<CustomCompactionResult> = match EngineHooks.on_compaction_override(prep, reason) {
-        .Some((cancelled, summary, first_kept)) => {
-            if cancelled {
-                eng.last_compaction_aborted = true
+    if prep_opt is .Some(prep) {
+        let custom: Option<CustomCompactionResult> = match EngineHooks.on_compaction_override(prep, reason) {
+            .Some((cancelled, summary, first_kept)) => {
+                if cancelled {
+                    eng.last_compaction_aborted = true
+                    return false
+                }
+                .Some(CustomCompactionResult { summary, first_kept_entry_id: first_kept, tokens_before: 0u64 })
+            }
+            .None => EngineHooks.on_session_before_compact(SessionBeforeCompactEvent {
+                preparation: prep.clone(),
+                branch_entries: branch.clone(),
+                custom_instructions: .None,
+                reason: reason.clone(),
+                will_retry,
+            })
+        }
+        if custom is .Some(result) {
+            emit_session_event_live(mut events, .CompactionStart)
+            return persist_recovery_compaction(mut eng, result, true, reason, timestamp, mut events, will_retry)
+        }
+    }
+    if keep_tail is .Some(tail) {
+        let cmp_res = try eng.compact_with_llm_live_abortable(timestamp, tail, mut events)
+        match cmp_res {
+            .Ok(_) => return true,
+            .Err(err) => {
+                let was_aborted = eng.aborted
+                    || eng.compaction_aborted
+                    || eng.last_compaction_aborted
+                    || marrow.mito_ai.AbortSignal.is_aborted()
+                let end_summary = if was_aborted {
+                    "Compaction aborted"
+                } else {
+                    "Compaction failed: ${format_engine_error(err)}"
+                }
+                emit_session_event_live(mut events, .CompactionEnd { summary: end_summary, kept_entries: 0u64 })
                 return false
             }
-            .Some(CustomCompactionResult { summary, first_kept_entry_id: first_kept, tokens_before: 0u64 })
         }
-        .None => EngineHooks.on_session_before_compact(SessionBeforeCompactEvent {
-            preparation: prep.clone(),
-            branch_entries: branch.clone(),
-            custom_instructions: .None,
-            reason: reason.clone(),
-            will_retry,
-        })
     }
-    if custom is .Some(result) {
-        emit_session_event_live(mut events, .CompactionStart)
-        return persist_recovery_compaction(mut eng, result, true, reason, timestamp, mut events, will_retry)
-    }
+    let .Some(prep) = prep_opt else { return false }
     // Default LLM-backed summary without silent extractive fallback on explicit error
     // so failed recovery compaction keeps omissions and does NOT retry!
     let history = build_extractive_summary(prep.messages_to_summarize, prep.messages_to_summarize.len(), "")
@@ -4448,6 +4638,10 @@ pub fn SessionEngine.prompt_with_options(
         SessionObserver
     }
 {
+    apply_live_cache_warming_settings(mut eng)
+    if !eng.is_streaming && !eng.is_compacting {
+        eng.cache_warmer.cancel("next prompt")
+    }
     let reported_behavior: Option<StreamingBehavior> = if eng.is_streaming_active() {
         opts.streaming_behavior
     } else {
@@ -5115,6 +5309,7 @@ priv fn SessionEngine.run_actionable_run(
 
         let ai_ch = std.sync.Channel.new<marrow.mito_ai.AiEvent>(256u64)
         let ai_sink = ai_ch.sink()
+        eng.cache_warmer.cancel("next provider request")
         let stream_res = try marrow.mito_ai.LlmTransport.stream(req, ai_sink)
         std.sync.Sink.release(move ai_sink)
         let drained = std.sync.Channel.into_vec(move ai_ch)
@@ -5400,52 +5595,21 @@ priv fn SessionEngine.run_actionable_run(
                 eng.is_retrying = false
                 EngineHooks.on_auto_retry_end(true, prev_attempt, .None)
             }
-            if assistant.stop_reason == .Stop && eng.config.cache_warming_mode != .Off {
-                let cw_tokens = if assistant.usage.cache_read > 0u64 {
-                    assistant.usage.cache_read
-                } else {
-                    calculate_context_tokens(assistant.usage)
-                }
-                let cw_req = CacheWarmRequest {
-                    provider: eff_model.provider.clone(),
-                    model_id: eff_model.id.clone(),
-                    cache_short_s: eff_model.prompt_cache_short_s,
-                    cache_long_s: eff_model.prompt_cache_long_s,
-                    cache_retention: eng.config.cache_retention.clone(),
-                    reasoning_active: eff_thinking != .Off,
-                    has_budget_thinking: eff_model.compat.supports_thinking_token_budget ?? false,
-                    session_id: .Some(eng.store.header.id.clone()),
-                    context_fingerprint: engine_context_fingerprint(eng),
-                }
-                let cw_pricing = CacheWarmPricing {
-                    input_per_m: eff_model.cost.input,
-                    output_per_m: eff_model.cost.output,
-                    cache_read_per_m: eff_model.cost.cache_read,
-                    cache_write_per_m: eff_model.cost.cache_write,
-                }
-                if eng.cache_warmer.start(
-                    cw_req,
-                    cw_pricing,
-                    cw_tokens,
-                    eng.config.cache_warming_mode,
-                    turn_ts_ms
-                ) {
-                    if eng.cache_warmer.status.decision is .Some(d) {
-                        if EngineHooks.on_cache_warming_decision(d) is .Some(.Stop) {
-                            eng.cache_warmer.cancel("stopped by extension")
-                        }
-                    }
-                }
+            if assistant.stop_reason == .Stop {
+                maybe_start_cache_warm(mut eng, assistant, eff_model, eff_thinking)
             }
         }
 
         // Explicit overflow error (even after retained boundary replacement) or StopReason.Length recovery!
-        if (is_error_turn && is_explicit_overflow_error(assistant, eng.effective_limits_model().context_window)) {
+        if is_error_turn && eng.config.auto_compaction
+            && is_explicit_overflow_error(assistant, eng.effective_limits_model().context_window)
+        {
             if overflow_recovery_attempted {
                 emit_session_event_live(mut events, .CompactionEnd {
                     summary: "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.",
                     kept_entries: 0u64,
                 })
+                EngineHooks.on_agent_end_hook(run_messages, false)
                 break
             }
             overflow_recovery_attempted = true
@@ -5457,10 +5621,11 @@ priv fn SessionEngine.run_actionable_run(
             if !asst_entry_id.is_empty() {
                 let _ = (try eng.store.append_context_edit(asst_entry_id, .None, timestamp)).ok()
             }
-            if attempt_recovery_compaction(mut eng, "overflow", timestamp, mut events, true) {
+            if attempt_recovery_compaction(mut eng, "overflow", timestamp, mut events, true, .Some(4u64)) {
                 length_retry_pending = true
                 continue
             }
+            EngineHooks.on_agent_end_hook(run_messages, false)
             break
         }
 
@@ -5474,7 +5639,17 @@ priv fn SessionEngine.run_actionable_run(
                 })).ok()
                 continue
             }
-            if !eng.length_recovery_used {
+            if eng.config.auto_compaction
+                && marrow.mito_ai.is_recoverable_length(assistant, eff_model.max_tokens)
+            {
+                if eng.length_recovery_used {
+                    emit_session_event_live(mut events, .CompactionEnd {
+                        summary: "Truncated response recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.",
+                        kept_entries: 0u64,
+                    })
+                    EngineHooks.on_agent_end_hook(run_messages, false)
+                    break
+                }
                 eng.length_recovery_used = true
                 pending_failed_route = .Some(marrow.mito_ai.FailedRouteSnapshot {
                     model: eff_model.clone(),
@@ -5488,9 +5663,11 @@ priv fn SessionEngine.run_actionable_run(
                     length_retry_pending = true
                     continue
                 }
+                EngineHooks.on_agent_end_hook(run_messages, false)
                 // Keep omission and do NOT retry when recovery compaction fails!
                 break
             }
+            EngineHooks.on_agent_end_hook(run_messages, false)
             break
         }
 
@@ -5675,6 +5852,9 @@ priv fn SessionEngine.run_actionable_run(
     })
     eng.end_streaming()
     EngineHooks.on_agent_settled(run_aborted)
+    if !run_aborted {
+        eng.cache_warmer.on_agent_settled(.Some(cache_warm_now_ms()))
+    }
 
     // #21330: runs triggered by agent_settled handlers are deferred until every settled handler completes.
     let deferred_triggers = EngineHooks.drain_settled_triggers()

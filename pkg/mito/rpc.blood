@@ -2846,6 +2846,7 @@ priv fn handle_rpc_async_line(
     ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>,
     job_sink: std.sync.Sink<RpcPromptJob>,
     bash_sink: std.sync.Sink<RpcBashJob>,
+    warm: IdleCacheWarmer,
     cwd: str,
     allowed_tools: Option<Vec<str>>
 ) -> bool
@@ -2890,6 +2891,7 @@ priv fn handle_rpc_async_line(
     }
 
     if cmd == "abort" {
+        warm.cancel()
         abort_requested.with { a => a.store(true, .SeqCst) }
         cancel_box.with_mutex { opt =>
             if opt is .Some(cs) {
@@ -3019,6 +3021,7 @@ priv fn handle_rpc_async_line(
         }
         // N16: Expand prompt templates and `/skill:*` before dispatching!
         let message = expand_prompt_template_or_skill(raw_message, resources)
+        warm.cancel()
         abort_requested.with { a => a.store(false, .SeqCst) }
         streaming_flag.with { a => a.store(true, .SeqCst) }
         if !write_jsonl_lines_locked(stdout_lock, [encode_rpc_ok_disposition(req_id_raw, cmd, "started")]) {
@@ -3054,6 +3057,11 @@ priv fn handle_rpc_async_line(
             encode_state_response_with_pending(s, req_id_raw, extra_pending)
         }
         return write_jsonl_lines_locked(stdout_lock, [line])
+    }
+
+    let warm_invalidating_commands: Vec<str> = ["new_session", "switch_session", "set_model", "cycle_model", "set_thinking_level", "cycle_thinking_level", "fork", "compact"]
+    if warm_invalidating_commands.contains(cmd) {
+        warm.cancel()
     }
 
     // Wait briefly for in-flight turn to settle before mutating/inspecting state
@@ -3188,7 +3196,17 @@ pub fn run_rpc_stdio_async(
 
     let agy_spec = marrow.mito_drivers.discover_agy_acp_binary()
 
+    let warm = IdleCacheWarmer.new()
+    defer IdleCacheWarmer.close(move warm)
+    let warm_jobs = warm.jobs()
+    let warm_results = warm.results()
+    let warm_control = warm.control()
     let rpc_exit_code = scope {
+        let warm_worker = fork {
+            provide { marrow.sys.OpenSslTls, http.DnsLookup } {
+                run_idle_cache_worker(warm_jobs, warm_results, warm_control)
+            }
+        }
         let bash_worker = fork {
             let bw_sess = sess_box.share()
             let bw_out = stdout_lock.share()
@@ -3357,6 +3375,9 @@ pub fn run_rpc_stdio_async(
             } {
                 loop {
                     let .Ok(job) = try job_ch.recv() else { break }
+                    let warm_generation = idle_cache_generation(warm_control)
+                    let receipt = std.sync.Shared.new_mutex(Option<marrow.mito_ai.StreamRequest>.None)
+                    defer std.sync.Shared.release_mutex(move receipt)
                     let cs = std.tasks.CancelSource.new()
                     if (w_abort.with { a => a.load(.SeqCst) }) {
                         cs.cancel()
@@ -3402,7 +3423,7 @@ pub fn run_rpc_stdio_async(
                         provide {
                             marrow.mito_ai.CancelAbortSignal(cs_sig),
                             RpcRetryObserver(w_out, w_retry, retry_policy),
-                            ImageAttachingCancellableHttpTransport(cs_http, job.images, w_proxy, w_ext),
+                            CacheCapturingTurnTransport(cs_http, job.images, w_proxy, w_ext, receipt),
                             marrow.mito_core.SharedQueueSource(w_steer, w_followup),
                             ExtensionEngineHooks(w_ext, w_cwd, "rpc", sg_flag, first_context)
                         } {
@@ -3444,7 +3465,10 @@ pub fn run_rpc_stdio_async(
                     for f_item in queued_f { eng.follow_up(f_item) }
 
                     w_sess.with_mutex { mut s =>
-                        s.engine = eng
+                        s.engine = eng.clone()
+                        if !was_aborted && !(w_abort.with { a => a.load(.SeqCst) }) {
+                            schedule_idle_cache_refresh(warm_jobs, warm_control, s.engine, warm_generation, receipt)
+                        }
                         s.engine.config.retry_enabled = s.auto_retry
                         s.is_streaming = false
                     }
@@ -3466,6 +3490,9 @@ pub fn run_rpc_stdio_async(
         let shutdown_by_sig = false
 
         while keep_reading {
+            if !(streaming_flag.with { a => a.load(.SeqCst) }) {
+                sess_box.with_mutex { mut s => warm.commit_usage(mut s.engine.store) }
+            }
             if sig_reg.try_recv() is .Some(_) {
                 shutdown_by_sig = true
                 keep_reading = false
@@ -3518,6 +3545,7 @@ pub fn run_rpc_stdio_async(
                         ext_host,
                         job_sink,
                         bash_sink,
+                        warm,
                         cwd,
                         allowed_tools
                     ) {
@@ -3550,6 +3578,7 @@ pub fn run_rpc_stdio_async(
                 ext_host,
                 job_sink,
                 bash_sink,
+                warm,
                 cwd,
                 allowed_tools
             )
@@ -3558,6 +3587,8 @@ pub fn run_rpc_stdio_async(
         std.sync.Sink.close(job_sink)
         std.sync.Sink.release(move job_sink)
         std.tasks.Task.join_ok(move worker)
+        warm.stop_and_join(move warm_worker)
+        sess_box.with_mutex { mut s => warm.commit_usage(mut s.engine.store) }
         // After dispose/active turn finishes on stdin EOF, kill any tracked detached shell trees.
         bash_aborted.with { a => a.store(true, .SeqCst) }
         kill_tracked_detached_bash_groups(bash_pgid, tracked_pgids)

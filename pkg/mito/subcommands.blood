@@ -424,31 +424,89 @@ pub layer ImageAttachingCancellableHttpTransport(
         req: marrow.mito_ai.StreamRequest,
         sink: std.sync.Sink<marrow.mito_ai.AiEvent>
     ) -> marrow.mito_ai.AssistantMessage fails { marrow.mito_ai.AiError } {
-        let patched = attach_images_to_request(req, images)
-        refresh_request_tool_schemas(mut patched, ext_host)
-        match proxy_opts {
-            .Some(opts) => {
-                provide {
-                    marrow.mito_core.NoopProxyDeltaObserver,
-                    marrow.mito_core.ProxyLlmTransport(opts)
-                } {
-                    marrow.mito_ai.LlmTransport.stream(patched, sink)?
-                }
-            }
-            .None => {
-                let cs = cancel.share()
-                defer std.tasks.CancelSource.close(move cs)
-                let live_sink = live_only_ai_sink()
-                defer std.sync.Sink.release(move live_sink)
-                provide { marrow.mito_ai.ObservedCancellableHttpTransport(cs) } {
-                    marrow.mito_ai.LlmTransport.stream(patched, live_sink)?
-                }
-            }
-        }
+        stream_prepared_turn(req, sink, cancel, images, proxy_opts, ext_host, { _request => () })?
     }
 
     fn streams_live_to_observer() -> bool {
         proxy_opts.is_none()
+    }
+}
+
+pub layer CacheCapturingTurnTransport(
+    cancel: std.tasks.CancelSource,
+    images: Vec<marrow.mito_ai.ContentBlock>,
+    proxy_opts: Option<marrow.mito_core.ProxyStreamOptions>,
+    ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>,
+    capture: std.sync.Shared<std.sync.Mutex<Option<marrow.mito_ai.StreamRequest>>>
+): marrow.mito_ai.LlmTransport
+    needs {
+        std.sys.Net,
+        std.sys.Poll,
+        http.Tls,
+        http.HostLookup,
+        std.sys.Clock,
+        std.tasks.Tasks,
+        marrow.mito_ai.AbortSignal,
+        marrow.mito_ai.AiStreamObserver
+    }
+{
+    fn stream(
+        req: marrow.mito_ai.StreamRequest,
+        sink: std.sync.Sink<marrow.mito_ai.AiEvent>
+    ) -> marrow.mito_ai.AssistantMessage fails { marrow.mito_ai.AiError } {
+        let response = stream_prepared_turn(req, sink, cancel, images, proxy_opts, ext_host, { request =>
+            capture.with_mutex { mut saved =>
+                saved = if proxy_opts.is_none() && (request.model.prompt_cache_short_s.is_some() || request.model.prompt_cache_long_s.is_some()) {
+                    .Some(request.clone())
+                } else {
+                    .None
+                }
+            }
+        })?
+        if response.stop_reason != .Stop {
+            capture.with_mutex { mut saved => saved = .None }
+        }
+        response
+    }
+
+    fn streams_live_to_observer() -> bool {
+        proxy_opts.is_none()
+    }
+}
+
+priv fn stream_prepared_turn(
+    req: marrow.mito_ai.StreamRequest,
+    sink: std.sync.Sink<marrow.mito_ai.AiEvent>,
+    cancel: std.tasks.CancelSource,
+    images: Vec<marrow.mito_ai.ContentBlock>,
+    proxy_opts: Option<marrow.mito_core.ProxyStreamOptions>,
+    ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>,
+    capture: (marrow.mito_ai.StreamRequest) -> ()
+) -> marrow.mito_ai.AssistantMessage
+    needs { std.sys.Net, std.sys.Poll, http.Tls, http.HostLookup, std.sys.Clock, std.tasks.Tasks, marrow.mito_ai.AbortSignal, marrow.mito_ai.AiStreamObserver }
+    fails { marrow.mito_ai.AiError }
+{
+    let patched = attach_images_to_request(req, images)
+    refresh_request_tool_schemas(mut patched, ext_host)
+    capture(patched)
+    match proxy_opts {
+        .Some(opts) => {
+            provide {
+                marrow.mito_core.NoopProxyDeltaObserver,
+                marrow.mito_core.ProxyLlmTransport(opts)
+            } {
+                marrow.mito_ai.LlmTransport.stream(patched, sink)?
+            }
+        }
+        .None => {
+            let cs = cancel.share()
+            defer std.tasks.CancelSource.close(move cs)
+            let live_sink = live_only_ai_sink()
+            defer std.sync.Sink.release(move live_sink)
+            provide { marrow.mito_ai.ObservedCancellableHttpTransport(cs) } {
+                marrow.mito_ai.LlmTransport.stream(patched, live_sink)?
+            }
+        }
     }
 }
 
@@ -1554,7 +1612,7 @@ priv fn start_extension_host_lazy_with_diagnostics(
     .Ok(move hosts)
 }
 
-/// Prompt settings selectors apply in order, so a later rule can override a directory rule.
+/// Exact force exclusions take precedence. Directory rules apply in order.
 priv fn prompt_entry_enabled(entry: marrow.mito_extensions.PackageResourceEntry, rules: Vec<str>) -> bool {
     if entry.source == "package" { return entry.enabled }
     let enabled = entry.enabled
@@ -1565,7 +1623,9 @@ priv fn prompt_entry_enabled(entry: marrow.mito_extensions.PackageResourceEntry,
         if !rule.starts_with("+") && !rule.starts_with("-") && !rule.starts_with("!") { continue }
         let pattern = std.path.normalize(rule[1u64..rule.len()].trim())
         if pattern.is_empty() || pattern == "." { continue }
-        if rel == pattern || entry.path == pattern
+        let exact = rel == pattern || entry.path == pattern
+        if exact && rule.starts_with("-") { return false }
+        if exact
             || rel.starts_with("$pattern/") || entry.path.starts_with("$pattern/")
             || walk.glob_at(pattern, 0u64, rel, 0u64, .Sensitive)
             || walk.glob_at(pattern, 0u64, leaf, 0u64, .Sensitive)
@@ -1585,6 +1645,22 @@ test "Prompt selectors apply directory exclusions and ordered file overrides" {
     assert prompt_entry_enabled(entry, ["-prompts", "+prompts/review.md"])
     assert !prompt_entry_enabled(entry, ["+prompts/review.md", "-prompts"])
     assert !prompt_entry_enabled(entry, ["-prompts/../prompts/*.md"])
+    assert !prompt_entry_enabled(entry, ["-prompts/review.md", "+prompts/review.md"])
+}
+
+priv fn append_file_url_prompt_paths(
+    rules: Vec<str>,
+    base: str,
+    scope: str,
+    mut paths: Vec<str>
+) {
+    for rule in rules {
+        let .Some(path) = marrow.mito_core.file_url_to_resource_path(rule) else { continue }
+        let entry = marrow.mito_extensions.PackageResourceEntry {
+            path: path.clone(), base_dir: base.clone(), scope: scope.clone(), source: "local", enabled: true,
+        }
+        if prompt_entry_enabled(entry, rules) { paths.push(path) }
+    }
 }
 
 /// Loads the same settings-resolved resource catalog at startup and after a trust change or reload.
@@ -1617,6 +1693,10 @@ pub fn load_cli_resources(
         } else {
             marrow.mito_ai.PiSettings.defaults()
         }
+        if project_trusted {
+            append_file_url_prompt_paths(project_settings.prompts, "$cwd/.pi", "project", mut prompt_paths)
+        }
+        append_file_url_prompt_paths(user_settings.prompts, agent_dir, "user", mut prompt_paths)
         for entry in resolved.prompts {
             let rules = if entry.scope == "project" { project_settings.prompts } else { user_settings.prompts }
             if prompt_entry_enabled(entry, rules) { prompt_paths.push(entry.path.clone()) }
@@ -4670,5 +4750,341 @@ priv fn run_exec_subcommand(args: Vec<str>, cwd: str) -> u8
         .Ok(.Code { code }) => code
         .Ok(.Signal { number }) => (128u32 + number.to_u32()).to_u8()
         _ => 1u8
+    }
+}
+
+pub struct IdleCacheWarmJob {
+    generation: u64,
+    schedule: marrow.mito_core.ActiveCacheWarmRun,
+    request: marrow.mito_ai.StreamRequest,
+}
+
+pub struct IdleCacheWarmResult {
+    session_id: Option<str>,
+    payload: marrow.mito_core.EntryPayload,
+}
+
+pub linear struct IdleCacheWarmState {
+    generation: u64 = 0u64,
+    cancel: Option<std.tasks.CancelSource> = .None,
+}
+
+pub linear struct IdleCacheWarmer {
+    jobs: std.sync.Channel<IdleCacheWarmJob>,
+    results: std.sync.Channel<IdleCacheWarmResult>,
+    control: std.sync.Shared<std.sync.Mutex<IdleCacheWarmState>>,
+}
+
+pub fn IdleCacheWarmer.jobs(warmer: IdleCacheWarmer) -> view std.sync.Channel<IdleCacheWarmJob> from { warmer } {
+    warmer.jobs
+}
+
+pub fn IdleCacheWarmer.results(warmer: IdleCacheWarmer) -> view std.sync.Channel<IdleCacheWarmResult> from { warmer } {
+    warmer.results
+}
+
+pub fn IdleCacheWarmer.control(warmer: IdleCacheWarmer) -> view std.sync.Shared<std.sync.Mutex<IdleCacheWarmState>> from { warmer } {
+    warmer.control
+}
+
+pub fn IdleCacheWarmer.new() -> IdleCacheWarmer {
+    IdleCacheWarmer {
+        jobs: std.sync.Channel.new(0u64),
+        results: std.sync.Channel.new(0u64),
+        control: std.sync.Shared.new_mutex(IdleCacheWarmState {}),
+    }
+}
+
+pub fn IdleCacheWarmer.cancel(warmer: IdleCacheWarmer) {
+    warmer.control.with_mutex { mut state =>
+        state.generation += 1u64
+        let previous = std.mem.take(mut state.cancel)
+        match move previous {
+            .Some(cancel) => {
+                cancel.cancel()
+                std.tasks.CancelSource.close(move cancel)
+            }
+            .None => ()
+        }
+    }
+}
+
+pub fn IdleCacheWarmer.close(move warmer: IdleCacheWarmer) {
+    warmer.cancel()
+    let IdleCacheWarmer { jobs, results, control } = move warmer
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move results)
+    std.sync.Shared.release_mutex_with(move control) { move state =>
+        let IdleCacheWarmState { generation: _, cancel } = move state
+        match move cancel {
+            .Some(source) => std.tasks.CancelSource.close(move source)
+            .None => ()
+        }
+    }
+}
+
+pub fn IdleCacheWarmer.stop_and_join(
+    warmer: IdleCacheWarmer,
+    move worker: std.tasks.Task<(), std.tasks.NoError>
+) needs { std.tasks.Tasks } {
+    warmer.cancel()
+    warmer.jobs.close()
+    std.tasks.Task.join_ok(move worker)
+}
+
+pub fn schedule_idle_cache_refresh(
+    jobs: std.sync.Channel<IdleCacheWarmJob>,
+    control: std.sync.Shared<std.sync.Mutex<IdleCacheWarmState>>,
+    engine: marrow.mito_core.SessionEngine,
+    generation: u64,
+    receipt: std.sync.Shared<std.sync.Mutex<Option<marrow.mito_ai.StreamRequest>>>
+) {
+    let .Some(schedule) = engine.cache_warmer.active_run else { return }
+    if schedule.phase != .Idle || engine.aborted || engine.is_streaming { return }
+    let .Some(request) = receipt.with_mutex { mut saved => std.mem.take(mut saved) } else { return }
+    control.with_mutex { mut state =>
+        if state.generation != generation { return }
+        let prev = std.mem.replace(mut state.cancel, .Some(std.tasks.CancelSource.new()))
+        match move prev {
+            .Some(source) => {
+                source.cancel()
+                std.tasks.CancelSource.close(move source)
+            }
+            .None => ()
+        }
+        let _ = jobs.try_send(IdleCacheWarmJob { generation: state.generation, schedule: schedule.clone(), request })
+    }
+}
+
+/// Only the session owner calls this, under its normal session lock in RPC.
+pub fn IdleCacheWarmer.commit_usage(
+    warmer: IdleCacheWarmer,
+    mut store: marrow.mito_core.SessionStore
+) needs { std.sys.Clock, std.sys.Fs } {
+    // Cancellation invalidates scheduled work. Completed usage belongs to its session.
+    while warmer.results.try_recv() is .Ok(result) {
+        if result.session_id is .Some(id) && id == store.header.id {
+            let timestamp = std.time.format_rfc3339(std.sys.Clock.wall())
+            let _ = (try store.append(timestamp, result.payload)).ok()
+        }
+    }
+}
+
+pub fn IdleCacheWarmer.finish(
+    warmer: IdleCacheWarmer,
+    move worker: std.tasks.Task<(), std.tasks.NoError>,
+    mut store: marrow.mito_core.SessionStore
+) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
+    warmer.stop_and_join(move worker)
+    warmer.commit_usage(mut store)
+}
+
+pub fn run_idle_cache_worker(
+    jobs: std.sync.Channel<IdleCacheWarmJob>,
+    results: std.sync.Channel<IdleCacheWarmResult>,
+    control: std.sync.Shared<std.sync.Mutex<IdleCacheWarmState>>
+)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup, std.tasks.Tasks }
+{
+    while (try jobs.recv()) is .Ok(job) {
+        let pending: Option<std.tasks.CancelSource> = control.with_mutex { state =>
+            if state.generation == job.generation && state.cancel is .Some(cancel) {
+                .Some(cancel.share())
+            } else {
+                .None
+            }
+        }
+        match move pending {
+            .Some(cancel) => {
+                defer std.tasks.CancelSource.close(move cancel)
+                provide { marrow.mito_ai.NoopAiObserver, marrow.mito_ai.ObservedCancellableHttpTransport(cancel) } {
+                    run_idle_cache_warm(job, cancel, results)
+                }
+            }
+            .None => ()
+        }
+    }
+}
+
+pub fn idle_cache_generation(control: std.sync.Shared<std.sync.Mutex<IdleCacheWarmState>>) -> u64 {
+    control.with_mutex { state => state.generation }
+}
+
+priv fn run_idle_cache_warm(
+    job: IdleCacheWarmJob,
+    cancel: std.tasks.CancelSource,
+    results: std.sync.Channel<IdleCacheWarmResult>
+) needs { std.sys.Clock, std.tasks.Tasks, marrow.mito_ai.LlmTransport } {
+    let warmer = marrow.mito_core.CacheWarmer {
+        active_run: .Some(job.schedule.clone()),
+    }
+    let token = cancel.token()
+    let idle_limit = job.schedule.started_at_ms + marrow.mito_core.CACHE_WARMING_MAX_IDLE_AGE_MS.to_i64()
+    while warmer.active_run is .Some(run) {
+        let due = run.next_warm_at_ms
+        if due > idle_limit || cancel.is_cancelled() { return }
+        let now = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+        if due > now && token.wait_timeout((due - now).to_u64() * 1_000_000u64) { return }
+        let started = (std.sys.Clock.now() / 1_000_000u64).to_i64()
+        if started > idle_limit || cancel.is_cancelled() { return }
+        if warmer.try_refresh(started, .Idle, job.schedule.context_fingerprint, .None, .None, false).is_none() { return }
+        let .Some(message) = marrow.mito_core.replay_idle_cache_request(job.request, cancel) else { return }
+        warmer.confirm_refresh_success()
+        let _ = results.try_send(IdleCacheWarmResult {
+            session_id: job.schedule.request.session_id.clone(),
+            payload: .Usage {
+                kind: "cache_warm",
+                provider: message.provider.clone(),
+                model: message.response_model ?? message.model.clone(),
+                usage: message.usage,
+                note: warmer.last_warm_note.clone(),
+            },
+        })
+        warmer.reschedule_after_refresh((std.sys.Clock.now() / 1_000_000u64).to_i64())
+    }
+}
+
+priv layer CancelOnWarmCompletion(
+    cancel: std.tasks.CancelSource,
+    response: marrow.mito_ai.AssistantMessage
+): marrow.mito_ai.LlmTransport {
+    fn stream(
+        req: marrow.mito_ai.StreamRequest,
+        _sink: std.sync.Sink<marrow.mito_ai.AiEvent>
+    ) -> marrow.mito_ai.AssistantMessage fails { marrow.mito_ai.AiError } {
+        assert req.max_tokens == .Some(1u64)
+        assert !cancel.is_cancelled()
+        let completed = response.clone()
+        cancel.cancel()
+        completed
+    }
+
+    fn streams_live_to_observer() -> bool { false }
+}
+
+test "Idle cache stream completion records paid usage when cancellation arrives before return" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("warm-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let path = "${tmp.path()}/session.jsonl"
+        let header = marrow.mito_core.SessionHeader { id: "current", timestamp: "2026-01-01T00:00:00Z", cwd: tmp.path() }
+        std.sys.write_text(path, "${marrow.mito_core.encode_header_line(header)}\n")?
+        let store = marrow.mito_core.SessionStore.open_file(path)?
+        let warm = IdleCacheWarmer.new()
+        defer IdleCacheWarmer.close(move warm)
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let response = marrow.mito_ai.AssistantMessage {
+            provider: "openai",
+            model: "gpt-5",
+            response_model: .Some("gpt-5-snapshot"),
+            usage: marrow.mito_ai.Usage {
+                cache_read: 100_000u64,
+                cost: marrow.mito_ai.Cost { cache_read: 0.025, total: 0.025 },
+            },
+        }
+        let request = marrow.mito_ai.StreamRequest {
+            model: marrow.mito_ai.Model {
+                id: "gpt-5",
+                name: "GPT-5",
+                api: .OpenAiResponses,
+                provider: "openai",
+                base_url: "https://api.openai.com/v1",
+                context_window: 200_000u64,
+                max_tokens: 4096u64,
+            },
+            messages: [],
+            session_id: .Some("current"),
+        }
+        let settled = (std.sys.Clock.now() / 1_000_000u64).to_i64() - 270_000
+        let warmer = marrow.mito_core.CacheWarmer.new()
+        assert warmer.start(
+            marrow.mito_core.CacheWarmRequest {
+                provider: "openai", model_id: "gpt-5", session_id: .Some("current"), cache_short_s: .Some(300u64),
+            },
+            marrow.mito_core.CacheWarmPricing { input_per_m: 10.0, output_per_m: 50.0, cache_read_per_m: 0.25 },
+            100_000u64,
+            .Idle,
+            settled
+        )
+        warmer.on_agent_settled()
+        let .Some(schedule) = warmer.active_run else { assert false; return }
+        provide { CancelOnWarmCompletion(cancel, response) } {
+            run_idle_cache_warm(IdleCacheWarmJob { generation: 0u64, schedule, request }, cancel, warm.results())
+        }
+        assert cancel.is_cancelled()
+        warm.commit_usage(mut store)
+        let reopened = marrow.mito_core.SessionStore.open_file(path)?
+        assert reopened.entries.len() == 1u64
+        assert reopened.entries[0].payload == .Usage {
+            kind: "cache_warm", provider: "openai", model: "gpt-5-snapshot", usage: response.usage,
+        }
+    }
+}
+
+test "Idle cache usage survives cancellation for the matching session" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("warm-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let path = "${tmp.path()}/session.jsonl"
+        let header = marrow.mito_core.SessionHeader { id: "current", timestamp: "2026-01-01T00:00:00Z", cwd: tmp.path() }
+        std.sys.write_text(path, "${marrow.mito_core.encode_header_line(header)}\n")?
+        let store = marrow.mito_core.SessionStore.open_file(path)?
+        let warm = IdleCacheWarmer.new()
+        defer IdleCacheWarmer.close(move warm)
+        let payload = marrow.mito_core.EntryPayload.Usage {
+            kind: "cache_warm",
+            provider: "openai",
+            model: "gpt-5",
+            usage: marrow.mito_ai.Usage {
+                cache_read: 1000u64,
+                cost: marrow.mito_ai.Cost { cache_read: 0.01, total: 0.01 },
+            },
+        }
+        assert warm.results().try_send(IdleCacheWarmResult { session_id: .Some("current"), payload: payload.clone() }).is_ok()
+        warm.cancel()
+        assert warm.results().try_send(IdleCacheWarmResult {
+            session_id: .Some("previous"),
+            payload: .Usage {
+                kind: "cache_warm",
+                provider: "openai",
+                model: "previous-model",
+                usage: marrow.mito_ai.Usage { cache_read: 500u64 },
+            },
+        }).is_ok()
+
+        warm.commit_usage(mut store)
+        warm.commit_usage(mut store)
+        let reopened = marrow.mito_core.SessionStore.open_file(path)?
+        assert reopened.entries.len() == 1u64
+        assert reopened.entries[0].payload == payload
+    }
+}
+
+test "Idle cache shutdown drains a completion published as the worker exits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let warm = IdleCacheWarmer.new()
+        defer IdleCacheWarmer.close(move warm)
+        let store = marrow.mito_core.SessionStore.in_memory("current", "/tmp", "2026-01-01T00:00:00Z")
+        let jobs = warm.jobs()
+        let results = warm.results()
+        scope {
+            let worker = fork {
+                // Closing the job channel starts teardown while this completion is still pending.
+                assert (try jobs.recv()).is_err()
+                assert results.try_send(IdleCacheWarmResult {
+                    session_id: .Some("current"),
+                    payload: .Usage {
+                        kind: "cache_warm",
+                        provider: "openai",
+                        model: "gpt-5",
+                        usage: marrow.mito_ai.Usage { cache_read: 1000u64 },
+                    },
+                }).is_ok()
+            }
+            warm.finish(move worker, mut store)
+        }
+        assert store.entries.len() == 1u64
+        assert store.entries[0].payload is .Usage { kind: "cache_warm", .. }
     }
 }

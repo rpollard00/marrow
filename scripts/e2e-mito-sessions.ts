@@ -357,6 +357,26 @@ function defaultModelsConfig(origin: string) {
             maxTokens: 4096,
             thinkingLevelMap: { xhigh: "xhigh" },
           },
+          {
+            id: "cache-model",
+            name: "S9 Cache Warm Model",
+            reasoning: false,
+            input: ["text"],
+            contextWindow: 128000,
+            maxTokens: 4096,
+            cost: { input: 15, output: 75, cacheRead: 1.5, cacheWrite: 18.75 },
+            promptCache: { short: 11, long: 3600 },
+          },
+          {
+            id: "low-cache-model",
+            name: "S9 Low Value Cache Model",
+            reasoning: false,
+            input: ["text"],
+            contextWindow: 128000,
+            maxTokens: 4096,
+            cost: { input: 0.001, output: 0.001, cacheRead: 0.001, cacheWrite: 0.001 },
+            promptCache: { short: 11, long: 3600 },
+          },
         ],
       },
       "s9-alt": {
@@ -587,6 +607,14 @@ function entriesOfRole(entries: Array<Record<string, unknown>>, role: string): A
   return entries.filter((e) => entryRole(e) === role);
 }
 
+function usageEntriesOfKind(path: string, kind: string): Array<Record<string, unknown>> {
+  return readSession(path).entries.filter((e) => e.type === "usage" && e.kind === kind);
+}
+
+function cacheWarmRequestCount(requests: CapturedRequest[]): number {
+  return requests.filter((r) => r.body.max_tokens === 1 || r.body.max_completion_tokens === 1).length;
+}
+
 function requestMessagesJson(req: CapturedRequest): string {
   return JSON.stringify(req.body.messages ?? []);
 }
@@ -624,6 +652,65 @@ async function waitUntil(pred: () => boolean, timeoutMs = 4_000, label = "condit
     await Bun.sleep(15);
   }
   throw new Error(`Timed out waiting for ${label}`);
+}
+
+async function navigateTreeWithSummary(
+  bin: string,
+  env: IsolatedEnv,
+  path: string,
+  target: string,
+  entryId: string,
+  prompt: string,
+  reply: string,
+  checkSummary: () => void,
+) {
+  const ttyEnv: Record<string, string> = { ...env.env, TERM: "xterm-256color", COLORTERM: "truecolor" };
+  delete ttyEnv.NO_COLOR;
+  let output = "";
+  const decoder = new TextDecoder();
+  const proc = Bun.spawn(
+    [bin, ...cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "tui", "--offline", "--approve", "--session", path])],
+    {
+      cwd: env.cwd,
+      env: ttyEnv,
+      terminal: {
+        cols: 110,
+        rows: 32,
+        data(_, data) { output += decoder.decode(data, { stream: true }); },
+      },
+    },
+  );
+  const write = (input: string) => proc.terminal.write(input);
+  const waitFor = async (token: string) => {
+    try {
+      await waitUntil(() => output.includes(token) || proc.exitCode !== null, 8_000, token);
+      assert(output.includes(token), `TUI exited with ${proc.exitCode}`);
+    } catch (error) {
+      throw new Error(`${error}: ${JSON.stringify(output.slice(-2500))}`);
+    }
+  };
+  try {
+    await waitFor("s9-oai/mock-model");
+    write("/tree\r");
+    await waitFor("Session Tree");
+    write(`${target}\r`);
+    await waitFor(`Switch to entry ${entryId}`);
+    write("\x1b[B\r");
+    await waitFor(`Switched branch leaf to ${entryId}`);
+    checkSummary();
+    write(`\x01\x0b${prompt}\r`);
+    await waitUntil(() => {
+      const lastAssistant = entriesOfRole(readSession(path).entries, "assistant").at(-1);
+      return lastAssistant !== undefined && JSON.stringify(lastAssistant.message).includes(reply);
+    }, 8_000, `persisted TUI reply ${reply}`);
+    write("\x04");
+    const code = await Promise.race([proc.exited, Bun.sleep(4000).then(() => null)]);
+    assert(code === 0, `TUI did not exit cleanly (${code}): ${JSON.stringify(output.slice(-1000))}`);
+  } finally {
+    if (proc.exitCode === null) proc.kill();
+    await proc.exited;
+    proc.terminal.close();
+  }
 }
 
 class RpcClient {
@@ -5327,6 +5414,10 @@ async function main() {
         writeFileSync(env.settingsJsonPath, JSON.stringify(defaultSettingsObj({ prompts: [source] })));
         const req = await printOnce(env, "/task argument");
         assert(requestUserTexts(req).at(-1) === "SELECTED argument", requestMessagesJson(req));
+        if (spec === "url") {
+          const names = (await commands(env, [...resourceArgs, "--no-prompt-templates"])).map(c => c.name);
+          assert(!names.includes("task"), "disabled prompts included the configured file URL");
+        }
         return "configured template expanded on wire";
       });
     }
@@ -6012,6 +6103,702 @@ async function main() {
         return "checked the usage boundary and preserved the failed turn";
       });
     }
+
+    // ======================================================================
+    // Phase 3: cache-warmer live parity (upstream cache-warmer.test.ts)
+    // ======================================================================
+
+    await runScenario("272. cacheWarming=off settings suppresses scheduled warm request despite profitable model", async (env) => {
+      const sessPath = join(env.sessionsDir, "cache-off.jsonl");
+      mock.setTurns([
+        { text: "CACHE_OFF_A", usage: { input: 12, output: 5, cacheRead: 100000, cacheWrite: 500 } },
+        { text: "CACHE_OFF_B" },
+      ]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "cache-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "CACHE_OFF_PROMPT_1" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "cache off p1");
+        await rpc.waitFor((ev) => ev.type === "agent_settled", "cache off p1 settled");
+        await Bun.sleep(1150);
+        rpc.send({ id: "p2", type: "prompt", message: "CACHE_OFF_PROMPT_2" });
+        await rpc.waitForResponse("p2");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "cache off p2");
+        assert(mock.requests.length === 2, `off settings issued ${mock.requests.length} requests`);
+        assert(cacheWarmRequestCount(mock.requests) === 0, "cacheWarming=off still issued max_tokens=1 warm request");
+        assert(usageEntriesOfKind(sessPath, "cache_warm").length === 0, "off settings persisted cache_warm usage");
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      return "cacheWarming=off suppressed warming even with a profitable cache-model";
+    }, { settingsObj: { cacheWarming: "off" } });
+
+    await runScenario("273. cacheWarming=idle schedules and emits max_tokens=1 warm replay with persisted usage", async (env) => {
+      const sessPath = join(env.sessionsDir, "cache-idle.jsonl");
+      mock.setTurns([
+        { text: "CACHE_IDLE_A", usage: { input: 12, output: 5, cacheRead: 100000, cacheWrite: 500 } },
+        { text: "WARM_REPLY", usage: { input: 0, output: 1, cacheRead: 100000 } },
+      ]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "cache-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "CACHE_IDLE_PROMPT_1" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "cache idle p1");
+        await rpc.waitFor((ev) => ev.type === "agent_settled", "cache idle p1 settled");
+        const updateBaseline = rpc.transcript.filter((e) => e.type === "message_update").length;
+        await waitUntil(() => cacheWarmRequestCount(mock.requests) === 1, 8_000, "prompt-independent idle cache warm");
+        assert(mock.requests.length === 2, `expected real+warm requests without another prompt, got ${mock.requests.length}`);
+        const warmReq = mock.requests[1];
+        assert(warmReq.body.max_tokens === 1, `warm request max_tokens=${String(warmReq.body.max_tokens)}`);
+        assert(warmReq.body.model === "cache-model", `warm request model=${String(warmReq.body.model)}`);
+        const warmUsers = requestUserTexts(warmReq);
+        assert(Bun.deepEquals(warmUsers, ["CACHE_IDLE_PROMPT_1"]), `warm replay messages=${JSON.stringify(warmUsers)}`);
+        assert(!requestMessagesJson(warmReq).includes("WARM_REPLY"), "warm replay included the assistant reply it was meant to preserve the prefix before");
+        await waitUntil(() => usageEntriesOfKind(sessPath, "cache_warm").length === 1, 4_000, "cache_warm usage entry");
+        const assts = entriesOfRole(readSession(sessPath).entries, "assistant");
+        assert(assts.length === 1 && !assts.some((a) => entryMessageText(a) === "WARM_REPLY"), "warm reply leaked into conversation messages");
+        assert(rpc.transcript.filter((e) => e.type === "message_update").length === updateBaseline, "warm refresh leaked MessageUpdate events into the session transcript");
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      return "idle mode replayed prompt cache with max_tokens=1 and recorded cache_warm usage without another prompt or leaked updates";
+    }, { settingsObj: { cacheWarming: "idle" } });
+
+    await runScenario("274. idle warming repeats across cycles and preserves session options each refresh", async (env) => {
+      const sessPath = join(env.sessionsDir, "cache-repeat.jsonl");
+      const usage = { input: 2, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 3 };
+      writeFileSync(sessPath, [
+        { type: "session", version: 3, id: "cache-repeat", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd },
+        { type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "user", content: [{ type: "text", text: "Read an earlier file" }], timestamp: 1 } },
+        { type: "message", id: "e2", parentId: "e1", timestamp: "t2", message: { role: "assistant", content: [{ type: "toolCall", id: "tc1", name: "read", arguments: { path: "retained-tool-args.txt" } }], api: "openai-completions", provider: "s9-oai", model: "cache-model", stopReason: "toolUse", usage, timestamp: 2 } },
+        { type: "message", id: "e3", parentId: "e2", timestamp: "t3", message: { role: "toolResult", toolCallId: "tc1", toolName: "read", content: [{ type: "text", text: "Earlier file contents" }], isError: false, timestamp: 3 } },
+      ].map(row => JSON.stringify(row)).join("\n") + "\n");
+      const warmTurn = { text: "WARM_REPEAT", usage: { input: 0, output: 1, cacheRead: 100000 } };
+      mock.setTurns([
+        { text: "REPEAT_A", usage: { input: 12, output: 5, cacheRead: 100000 } },
+        warmTurn,
+        warmTurn,
+      ]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "cache-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "REPEAT_PROMPT_1" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "repeat p1");
+        await rpc.waitFor((ev) => ev.type === "agent_settled", "repeat p1 settled");
+        const updates = rpc.transcript.filter((e) => e.type === "message_update").length;
+        await waitUntil(() => usageEntriesOfKind(sessPath, "cache_warm").length === 2, 8_000, "two idle refreshes after one prompt");
+        assert(mock.requests.length === 3 && cacheWarmRequestCount(mock.requests) === 2, "expected one real request and two idle refreshes");
+        const [original, ...refreshes] = mock.requests;
+        assert(requestMessagesJson(original).includes("retained-tool-args.txt"), "the real request dropped the seeded tool arguments");
+        assert(refreshes.every((r) => r.body.model === original.body.model
+          && r.headers["user-agent"] === original.headers["user-agent"]
+          && Bun.deepEquals(r.body.messages, original.body.messages)), "warm refresh changed the captured request context or client identity");
+        const usages = usageEntriesOfKind(sessPath, "cache_warm");
+        assert(usages.every((u) => u.provider === "s9-oai" && u.model === "cache-model"), `usage entries mismatch: ${JSON.stringify(usages)}`);
+        assert(rpc.transcript.filter((e) => e.type === "message_update").length === updates, "warm refresh leaked MessageUpdate events");
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      return "two consecutive idle refresh cycles fired without extra trigger prompts, preserved request options, and persisted 2 usage entries";
+    }, { settingsObj: { cacheWarming: "idle" } });
+
+    await runScenario("275. safe refresh deadline is computed from response completion after a slow response", async (env) => {
+      const sessPath = join(env.sessionsDir, "cache-deadline.jsonl");
+      const gate = makeGate();
+      mock.setTurns([
+        { text: "DEADLINE_A", usage: { input: 12, output: 5, cacheRead: 100000 }, hold: gate.hold },
+        { text: "WARM_REPLY", usage: { input: 0, output: 1, cacheRead: 100000 } },
+      ]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "cache-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "DEADLINE_PROMPT_1" });
+        await rpc.waitForResponse("p1");
+        await gate.entered;
+        // Hold the response past the 6s safe-deadline cutoff computed from prompt start.
+        await Bun.sleep(6500);
+        gate.release();
+        await rpc.waitFor((ev) => ev.type === "agent_end", "deadline slow p1", 20_000);
+        await rpc.waitFor((ev) => ev.type === "agent_settled", "deadline slow p1 settled");
+        await waitUntil(() => cacheWarmRequestCount(mock.requests) === 1, 8_000, "fresh-deadline cache warm after slow response");
+        assert(mock.requests.length === 2, `fresh deadline issued ${mock.requests.length} requests`);
+        await waitUntil(() => usageEntriesOfKind(sessPath, "cache_warm").length === 1, 4_000, "fresh-deadline cache_warm usage");
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      return "slow response completed beyond prompt-start deadline and freshly scheduled a warm replay";
+    }, { settingsObj: { cacheWarming: "idle" } });
+
+    await runScenario("276. unprofitable expected savings stops warming without a replay request", async (env) => {
+      const sessPath = join(env.sessionsDir, "cache-unprofitable.jsonl");
+      mock.setTurns([
+        { text: "LOW_A", usage: { input: 12, output: 5, cacheRead: 100000 } },
+        { text: "LOW_B" },
+      ]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "low-cache-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "LOW_PROMPT_1" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "low p1");
+        await rpc.waitFor((ev) => ev.type === "agent_settled", "low p1 settled");
+        await Bun.sleep(1150);
+        rpc.send({ id: "p2", type: "prompt", message: "LOW_PROMPT_2" });
+        await rpc.waitForResponse("p2");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "low p2");
+        assert(mock.requests.length === 2, `unprofitable refresh issued ${mock.requests.length} requests`);
+        assert(usageEntriesOfKind(sessPath, "cache_warm").length === 0, "unprofitable refresh recorded usage");
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      return "below-threshold economics stopped refresh with no warm request or usage";
+    }, { settingsObj: { cacheWarming: "idle" } });
+
+    await runScenario("277. PI_CACHE_RETENTION=none defaults to short retention and keeps idle warming active", async (env) => {
+      env.env.PI_CACHE_RETENTION = "none";
+      const sessPath = join(env.sessionsDir, "cache-none.jsonl");
+      mock.setTurns([
+        { text: "NONE_A", usage: { input: 12, output: 5, cacheRead: 100000 } },
+        { text: "WARM_NONE_REPLY", usage: { input: 0, output: 1, cacheRead: 100000 } },
+      ]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "cache-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "NONE_PROMPT_1" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "none p1");
+        await rpc.waitFor((ev) => ev.type === "agent_settled", "none p1 settled");
+        await waitUntil(() => cacheWarmRequestCount(mock.requests) === 1, 8_000, "env none defaults to short warm");
+        assert(mock.requests.length === 2 && cacheWarmRequestCount(mock.requests) === 1, "env none unexpectedly disabled warming");
+        await waitUntil(() => usageEntriesOfKind(sessPath, "cache_warm").length === 1, 4_000, "env none cache_warm usage");
+        const warmReq = mock.requests[1];
+        assert(!JSON.stringify(warmReq.body).includes("\"prompt_cache_retention\":\"24h\""), "env none must not request 24h retention");
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      return "PI_CACHE_RETENTION=none resolved to short (not disabled) and warmed cache with default short retention";
+    }, { settingsObj: { cacheWarming: "idle" } });
+
+    await runScenario("278. cacheWarming=streaming stops pending warming when agent settles", async (env) => {
+      const sessPath = join(env.sessionsDir, "cache-streaming.jsonl");
+      mock.setTurns([
+        { text: "STREAM_A", usage: { input: 12, output: 5, cacheRead: 100000 } },
+        { text: "STREAM_B" },
+      ]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "cache-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "STREAM_PROMPT_1" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "stream p1");
+        await rpc.waitFor((ev) => ev.type === "agent_settled", "stream p1 settled");
+        await Bun.sleep(1150);
+        rpc.send({ id: "p2", type: "prompt", message: "STREAM_PROMPT_2" });
+        await rpc.waitForResponse("p2");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "stream p2");
+        assert(mock.requests.length === 2 && cacheWarmRequestCount(mock.requests) === 0, "streaming mode warmed after agent settled");
+        assert(usageEntriesOfKind(sessPath, "cache_warm").length === 0, "streaming mode persisted cache_warm usage");
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      return "streaming mode stopped warming on agent_settled with zero warm requests";
+    }, { settingsObj: { cacheWarming: "streaming" } });
+
+    await runScenario("279. new_session cancels previously scheduled cache warming before replacement", async (env) => {
+      const sessPath = join(env.sessionsDir, "cache-reset.jsonl");
+      mock.setTurns([
+        { text: "RESET_A", usage: { input: 12, output: 5, cacheRead: 100000 } },
+        { text: "RESET_B" },
+      ]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "cache-model", [...noTools(), "--mode", "rpc", "--session", sessPath, "--session-dir", env.sessionsDir]), env);
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "RESET_PROMPT_1" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "reset p1");
+        rpc.send({ id: "ns", type: "new_session" });
+        assert((await rpc.waitForResponse("ns")).success === true, "new_session failed");
+        await Bun.sleep(1150);
+        rpc.send({ id: "p2", type: "prompt", message: "RESET_PROMPT_2" });
+        await rpc.waitForResponse("p2");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "reset p2");
+        assert(mock.requests.length === 2 && cacheWarmRequestCount(mock.requests) === 0, "old session cache warming survived new_session");
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      return "new_session disposal discarded the old scheduled warm run";
+    }, { settingsObj: { cacheWarming: "idle" } });
+
+    await runScenario("280. model change cancels an in-flight cache refresh", async (env) => {
+      const sessPath = join(env.sessionsDir, "cache-model-change.jsonl");
+      const heldRefresh = makeGate();
+      mock.setTurns([
+        { text: "CTX_A", usage: { input: 12, output: 5, cacheRead: 100000 } },
+        { text: "CANCELLED_WARM_REPLY", hold: heldRefresh.hold },
+        { text: "CTX_B" },
+      ]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "cache-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "CTX_PROMPT_1" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "ctx p1");
+        await waitUntil(() => cacheWarmRequestCount(mock.requests) === 1, 8_000, "in-flight refresh");
+        await heldRefresh.entered;
+        rpc.send({ id: "sm", type: "set_model", provider: "s9-oai", modelId: "alt-model" });
+        assert((await rpc.waitForResponse("sm")).success === true, "set_model failed");
+        rpc.send({ id: "p2", type: "prompt", message: "CTX_PROMPT_2" });
+        await rpc.waitForResponse("p2");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "ctx p2");
+        assert(mock.requests.length === 3 && cacheWarmRequestCount(mock.requests) === 1, "expected one cancelled refresh and two real requests");
+        assert(mock.requests[2].body.model === "alt-model", `expected alt-model request, got ${String(mock.requests[2].body.model)}`);
+      } finally {
+        try {
+          assert((await rpc.close()) === 0, rpc.stderr);
+        } finally {
+          heldRefresh.release();
+        }
+      }
+      assert(usageEntriesOfKind(sessPath, "cache_warm").length === 0, "cancelled refresh recorded usage");
+      return "the model changed and RPC shut down while the provider held the cancelled refresh open";
+    }, { settingsObj: { cacheWarming: "idle" } });
+
+    await runScenario("281. model without promptCache metadata cannot schedule cache warming", async (env) => {
+      const sessPath = join(env.sessionsDir, "cache-no-meta.jsonl");
+      mock.setTurns([
+        { text: "META_A", usage: { input: 12, output: 5, cacheRead: 100000 } },
+        { text: "META_B" },
+      ]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "META_PROMPT_1" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "meta p1");
+        await Bun.sleep(1150);
+        rpc.send({ id: "p2", type: "prompt", message: "META_PROMPT_2" });
+        await rpc.waitForResponse("p2");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "meta p2");
+        assert(mock.requests.length === 2 && cacheWarmRequestCount(mock.requests) === 0, "model without promptCache still warmed");
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      return "missing promptCache TTL metadata kept warming inactive";
+    }, { settingsObj: { cacheWarming: "idle" } });
+
+    // ======================================================================
+    // Phase 4: crash-log live parity (upstream crash-log.test.ts)
+    // ======================================================================
+
+    const crashPath = (env: IsolatedEnv) => join(env.agentDir, "crashes.json");
+
+    await runScenario("282. startup announces a recent unnotified crash exactly once and marks it notified", async (env) => {
+      writeFileSync(crashPath(env), JSON.stringify([
+        { timestamp: new Date(Date.now() - 60_000).toISOString(), version: "1.12.0", kind: "uncaught_exception", message: "boom once", stack: "Error: boom\n at x", sessionFile: null, cwd: env.cwd, notified: false },
+      ]), "utf8");
+      const first = await runMito(bin, ["--list-models"], env);
+      assert(first.code === 0, first.stderr || first.stdout);
+      assert(first.stderr.includes("previous run ended with uncaught_exception: boom once"), `missing startup crash notice: ${first.stderr}`);
+      const after = JSON.parse(readFileSync(crashPath(env), "utf8")) as Array<Record<string, unknown>>;
+      assert(after.length === 1 && after[0].notified === true, `crash record not marked notified: ${JSON.stringify(after)}`);
+      const second = await runMito(bin, ["--list-models"], env);
+      assert(second.code === 0 && !second.stderr.includes("previous run ended"), `second startup repeated notice: ${second.stderr}`);
+      return "recent unnotified crash announced once and persisted notified=true";
+    });
+
+    await runScenario("283. terminal_lost crash kind round-trips through announcement without becoming a generic crash", async (env) => {
+      writeFileSync(crashPath(env), JSON.stringify([
+        { timestamp: new Date(Date.now() - 60_000).toISOString(), version: "1.12.0", kind: "terminal_lost", message: "write EPIPE", stack: null, sessionFile: "s.jsonl", cwd: env.cwd, notified: false },
+      ]), "utf8");
+      const res = await runMito(bin, ["--list-models"], env);
+      assert(res.code === 0, res.stderr || res.stdout);
+      assert(res.stderr.includes("terminal_lost: write EPIPE"), `terminal_lost not preserved: ${res.stderr}`);
+      assert(!res.stderr.includes("uncaught_exception"), "terminal_lost misclassified");
+      const records = JSON.parse(readFileSync(crashPath(env), "utf8")) as Array<Record<string, unknown>>;
+      assert(records[0].kind === "terminal_lost" && records[0].sessionFile === "s.jsonl" && records[0].notified === true, JSON.stringify(records));
+      return "terminal_lost kind + metadata preserved and announced";
+    });
+
+    await runScenario("284. fatal startup failure records fatal_error then next start announces it", async (env) => {
+      const res = await runMito(bin, [...COMMON_FLAGS, "--provider", "bogus", "--model", "bogus", "--print", "hello"], env);
+      assert(res.code === 1, `expected startup failure, got ${res.code}`);
+      const records = JSON.parse(readFileSync(crashPath(env), "utf8")) as Array<Record<string, unknown>>;
+      assert(records.length === 1, `expected one crash record, got ${JSON.stringify(records)}`);
+      const rec = records[0];
+      assert(rec.kind === "fatal_error" && String(rec.message).includes("Provider not found: bogus"), JSON.stringify(rec));
+      assert(rec.cwd === env.cwd && rec.stack === null && rec.notified === false, JSON.stringify(rec));
+      assert(typeof rec.timestamp === "string" && typeof rec.version === "string", JSON.stringify(rec));
+      const next = await runMito(bin, ["--list-models"], env);
+      assert(next.code === 0 && next.stderr.includes("previous run ended with fatal_error: Provider not found: bogus"), `fatal crash not announced: ${next.stderr}`);
+      return "fatal startup error persisted fatal_error metadata and announced on next start";
+    });
+
+    await runScenario("285. crash log rotation keeps only the newest five records and drops the oldest", async (env) => {
+      const existing = Array.from({ length: 5 }, (_, i) => ({
+        timestamp: `2026-12-30T0${i + 1}:00:00Z`, version: "1.12.0", kind: "fatal_error",
+        message: `old-crash-${i + 1}`, stack: null, sessionFile: null, cwd: env.cwd, notified: true,
+      }));
+      writeFileSync(crashPath(env), JSON.stringify(existing), "utf8");
+      const res = await runMito(bin, [...COMMON_FLAGS, "--provider", "bogus", "--model", "bogus", "--print", "hello"], env);
+      assert(res.code === 1, `expected startup failure, got ${res.code}`);
+      const records = JSON.parse(readFileSync(crashPath(env), "utf8")) as Array<Record<string, unknown>>;
+      assert(records.length === 5, `rotation kept ${records.length} records`);
+      assert(!records.some((r) => r.message === "old-crash-1"), "oldest crash record was not rotated out");
+      assert(records.some((r) => r.message === "old-crash-2"), "second oldest record was lost");
+      assert(records[4].kind === "fatal_error" && records[4].notified === false, JSON.stringify(records[4]));
+      return "rotation capped crash log at 5 newest records and dropped old-crash-1";
+    });
+
+    await runScenario("286. stale and far-future crash records are not announced or marked notified", async (env) => {
+      writeFileSync(crashPath(env), JSON.stringify([
+        { timestamp: "2020-01-01T00:00:00Z", version: "1.12.0", kind: "fatal_error", message: "stale-crash", stack: null, sessionFile: null, cwd: env.cwd, notified: false },
+        { timestamp: "2099-01-01T00:00:00Z", version: "1.12.0", kind: "fatal_error", message: "future-crash", stack: null, sessionFile: null, cwd: env.cwd, notified: false },
+      ]), "utf8");
+      const res = await runMito(bin, ["--list-models"], env);
+      assert(res.code === 0 && !res.stderr.includes("previous run ended"), `stale/future crash was announced: ${res.stderr}`);
+      const records = JSON.parse(readFileSync(crashPath(env), "utf8")) as Array<Record<string, unknown>>;
+      assert(records.every((r) => r.notified === false), `stale records mutated: ${JSON.stringify(records)}`);
+      return "7-day age window excluded stale and far-future records without mutation";
+    });
+
+    await runScenario("287. malformed crashes.json is ignored and next failure rewrites a clean JSON log", async (env) => {
+      writeFileSync(crashPath(env), "{ this is not json", "utf8");
+      const clean = await runMito(bin, ["--list-models"], env);
+      assert(clean.code === 0 && !clean.stderr.includes("previous run ended"), `malformed crash log warned: ${clean.stderr}`);
+      assert(readFileSync(crashPath(env), "utf8") === "{ this is not json", "read should not mutate malformed crash log");
+      const fail = await runMito(bin, [...COMMON_FLAGS, "--provider", "bogus", "--model", "bogus", "--print", "hello"], env);
+      assert(fail.code === 1, "expected startup failure");
+      const records = JSON.parse(readFileSync(crashPath(env), "utf8")) as Array<Record<string, unknown>>;
+      assert(records.length === 1 && records[0].kind === "fatal_error" && !records[0].notified, JSON.stringify(records));
+      return "malformed crash log ignored on read and replaced by valid array on next fatal";
+    });
+
+    await runScenario("288. crash reader filters out records missing timestamp or message fields", async (env) => {
+      writeFileSync(crashPath(env), JSON.stringify([
+        { version: "1.12.0", kind: "fatal_error", message: "missing-ts", notified: false },
+        { timestamp: new Date(Date.now() - 120_000).toISOString(), version: "1.12.0", kind: "fatal_error" },
+        { timestamp: new Date(Date.now() - 60_000).toISOString(), version: "1.12.0", kind: "fatal_error", message: "valid-crash", notified: false },
+      ]), "utf8");
+      const res = await runMito(bin, ["--list-models"], env);
+      assert(res.code === 0, res.stderr || res.stdout);
+      assert(res.stderr.includes("valid-crash") && !res.stderr.includes("missing-ts"), `filtering failed: ${res.stderr}`);
+      const records = JSON.parse(readFileSync(crashPath(env), "utf8")) as Array<Record<string, unknown>>;
+      assert(records.every((r) => r.notified === true), `filtered record rewrite mismatch: ${JSON.stringify(records)}`);
+      return "records lacking timestamp/message were dropped while valid record announced and marked";
+    });
+
+    // ======================================================================
+    // Phase 5: session runtime + tree navigation live parity
+    // ======================================================================
+
+    await runScenario("289. switch_session restores destination model and thinking level on next turn", async (env) => {
+      const targetPath = join(env.sessionsDir, "runtime-model-target.jsonl");
+      writeFileSync(targetPath, [
+        JSON.stringify({ type: "session", version: 3, id: "rt-model", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "model_change", id: "e1", parentId: null, timestamp: "t1", provider: "s9-oai", modelId: "alt-model" }),
+        JSON.stringify({ type: "thinking_level_change", id: "e2", parentId: "e1", timestamp: "t2", thinkingLevel: "low" }),
+        JSON.stringify({ type: "message", id: "e3", parentId: "e2", timestamp: "t3", message: { role: "user", content: [{ type: "text", text: "TARGET_HISTORY" }], timestamp: 1 } }),
+        JSON.stringify({ type: "message", id: "e4", parentId: "e3", timestamp: "t4", message: { role: "assistant", content: [{ type: "text", text: "TARGET_REPLY" }], api: "openai-completions", provider: "s9-oai", model: "alt-model", stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 }, timestamp: 2 } }),
+      ].join("\n") + "\n", "utf8");
+      mock.setTurns([{ text: "RESTORED_MODEL_REPLY" }]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", join(env.sessionsDir, "runtime-origin.jsonl")]), env);
+      try {
+        rpc.send({ id: "sw", type: "switch_session", sessionPath: targetPath });
+        assert((await rpc.waitForResponse("sw")).success === true, "switch_session failed");
+        rpc.send({ id: "st", type: "get_state" });
+        const st = await rpc.waitForResponse("st");
+        const data = st.data as Record<string, unknown>;
+        const model = data.model as Record<string, unknown>;
+        assert(model.id === "alt-model", `restored model=${JSON.stringify(model)}`);
+        assert(data.thinkingLevel === "low", `restored thinking=${String(data.thinkingLevel)}`);
+        rpc.send({ id: "p", type: "prompt", message: "AFTER_MODEL_RESTORE" });
+        await rpc.waitForResponse("p");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "restored model turn");
+        assert(mock.requests[0].body.model === "alt-model", `wire model=${String(mock.requests[0].body.model)}`);
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      return "switch_session restored alt-model + low thinking in state and on next wire";
+    });
+
+    await runScenario("290. switch_session across cwd preserves destination cwd header and conversation", async (env) => {
+      const otherDir = join(env.root, "other-cwd");
+      mkdirSync(otherDir, { recursive: true });
+      const targetPath = join(env.sessionsDir, "runtime-cwd-target.jsonl");
+      writeFileSync(targetPath, [
+        JSON.stringify({ type: "session", version: 3, id: "rt-cwd", timestamp: "2026-12-31T00:00:00Z", cwd: otherDir }),
+        JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "user", content: [{ type: "text", text: "OTHER_CWD_MSG" }], timestamp: 1 } }),
+      ].join("\n") + "\n", "utf8");
+      mock.setTurns([{ text: "OTHER_CWD_REPLY" }]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", join(env.sessionsDir, "runtime-cwd-origin.jsonl")]), env);
+      try {
+        rpc.send({ id: "sw", type: "switch_session", sessionPath: targetPath });
+        assert((await rpc.waitForResponse("sw")).success === true, "switch_session failed");
+        rpc.send({ id: "ge", type: "get_entries" });
+        const ge = await rpc.waitForResponse("ge");
+        assert(JSON.stringify(ge.data).includes("OTHER_CWD_MSG"), `switched entries missing destination message: ${JSON.stringify(ge.data).slice(0, 400)}`);
+        rpc.send({ id: "p", type: "prompt", message: "AFTER_CWD_SWITCH" });
+        await rpc.waitForResponse("p");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "cwd switch turn");
+        const wire = requestMessagesJson(mock.requests[0]);
+        assert(wire.includes("OTHER_CWD_MSG") && wire.includes("AFTER_CWD_SWITCH"), `cross-cwd switch wire lost history: ${wire.slice(0, 500)}`);
+        const after = readSession(targetPath);
+        assert(after.header.cwd === otherDir, `header cwd=${String(after.header.cwd)} expected=${otherDir}`);
+        assert(after.raw.includes("OTHER_CWD_REPLY") && after.raw.includes("AFTER_CWD_SWITCH"), "cross-cwd switch did not persist next turn");
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      return "cross-cwd switch_session kept destination cwd header and replayed history";
+    });
+
+    await runScenario("291. fork at current leaf duplicates full active branch into parent-linked file", async (env) => {
+      const origPath = join(env.sessionsDir, "runtime-fork-leaf.jsonl");
+      mock.setTurns([
+        { text: "LEAF_ANSWER_1" },
+        { text: "LEAF_ANSWER_2" },
+        { text: "LEAF_FORK_ANSWER" },
+      ]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", origPath]), env);
+      try {
+        for (let i = 1; i <= 2; i++) {
+          rpc.send({ id: `p${i}`, type: "prompt", message: `LEAF_QUESTION_${i}` });
+          await rpc.waitForResponse(`p${i}`);
+          await rpc.waitFor((ev) => ev.type === "agent_end", `leaf p${i}`);
+        }
+        const orig = readSession(origPath);
+        const leafId = String(orig.entries[orig.entries.length - 1].id);
+        rpc.send({ id: "fk", type: "fork", entryId: leafId });
+        const fk = await rpc.waitForResponse("fk");
+        assert(fk.success === true, JSON.stringify(fk));
+        assert((fk.data as Record<string, unknown>).text === undefined, "assistant fork should not return editor text");
+        rpc.send({ id: "st", type: "get_state" });
+        const st = await rpc.waitForResponse("st");
+        const newPath = String((st.data as Record<string, unknown>).sessionFile);
+        const cloned = readSession(newPath);
+        assert(cloned.header.parentSession === origPath && newPath !== origPath, "fork missing parent link/path");
+        assert(entryMessageText(cloned.entries.find((e) => e.type === "message" && (e.message as Record<string, unknown>).role === "user")!) === "LEAF_QUESTION_1", "fork dropped first question");
+        assert(cloned.raw.includes("LEAF_ANSWER_1") && cloned.raw.includes("LEAF_QUESTION_2") && cloned.raw.includes("LEAF_ANSWER_2"), "fork dropped active branch history");
+        rpc.send({ id: "p3", type: "prompt", message: "LEAF_FORK_QUESTION" });
+        await rpc.waitForResponse("p3");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "leaf fork p3");
+        const wire = requestMessagesJson(mock.requests[2]);
+        assert(wire.includes("LEAF_QUESTION_1") && wire.includes("LEAF_ANSWER_2") && wire.includes("LEAF_FORK_QUESTION"), `fork wire lost history: ${wire.slice(0, 500)}`);
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      return "fork at leaf cloned full active branch with parent link and replayed it";
+    });
+
+    await runScenario("292. CLI --fork copies a persisted session into a new file and continues with its history", async (env) => {
+      const origPath = join(env.sessionsDir, "cli-fork-source.jsonl");
+      mock.setTurns([{ text: "CLI_FORK_BASE_REPLY" }, { text: "CLI_FORK_NEXT_REPLY" }]);
+      const first = await runMito(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--session", origPath, "CLI_FORK_BASE_Q"]), env);
+      assert(first.code === 0, first.stderr || first.stdout);
+      const origRaw = readFileSync(origPath, "utf8");
+      const second = await runMito(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--session-dir", env.sessionsDir, "--fork", origPath, "CLI_FORK_CONT_Q"]), env);
+      assert(second.code === 0, second.stderr || second.stdout);
+      const files = jsonlFiles(env);
+      const forked = files.map((f) => ({ f, data: readSession(f) })).filter((x) => x.f !== origPath && x.data.header.parentSession === origPath);
+      assert(forked.length === 1, `expected one forked session, got ${JSON.stringify(files)}`);
+      assert(forked[0].data.raw.includes("CLI_FORK_BASE_Q") && forked[0].data.raw.includes("CLI_FORK_NEXT_REPLY"), "forked session missing history or next turn");
+      assert(readFileSync(origPath, "utf8") === origRaw, "original session file morphed during --fork");
+      const wire = requestMessagesJson(mock.requests[1]);
+      assert(wire.includes("CLI_FORK_BASE_Q") && wire.includes("CLI_FORK_BASE_REPLY") && wire.includes("CLI_FORK_CONT_Q"), `fork continuation wire missing history: ${wire.slice(0, 500)}`);
+      return "--fork cloned persisted history into a new parent-linked file and continued it";
+    });
+
+    await runScenario("293. unflushed RPC fork and clone reject with exact unsaved message and zero files", async (env) => {
+      const freshPath = join(env.sessionsDir, "runtime-unflushed.jsonl");
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", freshPath]), env);
+      try {
+        rpc.send({ id: "fk", type: "fork", entryId: "e1" });
+        const fk = await rpc.waitForResponse("fk");
+        assert(fk.success === false, JSON.stringify(fk));
+        assert(String(fk.error ?? "").includes("This session has not been saved yet. Send a message before cloning or forking it."), `fork error=${String(fk.error)}`);
+        rpc.send({ id: "cl", type: "clone" });
+        const cl = await rpc.waitForResponse("cl");
+        assert(cl.success === false, JSON.stringify(cl));
+        assert(String(cl.error ?? "").includes("This session has not been saved yet. Send a message before cloning or forking it."), `clone error=${String(cl.error)}`);
+        assert(!existsSync(freshPath), "unflushed fork/clone touched session file");
+        assert(walkFiles(env.sessionsDir, ".jsonl").length === 0, "unflushed fork/clone created another session file");
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      return "unflushed fork/clone both rejected with exact unsaved-session error and zero files";
+    });
+
+    await runScenario("294. custom --session-dir survives switch_session, new_session and fork", async (env) => {
+      const fileA = join(env.sessionsDir, "runtime-custom-a.jsonl");
+      mock.setTurns([
+        { text: "CUSTOM_A_REPLY" },
+        { text: "CUSTOM_NEW_REPLY" },
+        { text: "CUSTOM_A2_REPLY" },
+        { text: "CUSTOM_FORK_REPLY" },
+      ]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", fileA, "--session-dir", env.sessionsDir]), env);
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "CUSTOM_A_Q" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "custom p1");
+        rpc.send({ id: "ns", type: "new_session" });
+        assert((await rpc.waitForResponse("ns")).success === true, "new_session failed");
+        rpc.send({ id: "stn", type: "get_state" });
+        const newPath = String(((await rpc.waitForResponse("stn")).data as Record<string, unknown>).sessionFile);
+        assert(newPath.startsWith(env.sessionsDir + "/"), `new session path outside custom dir: ${newPath}`);
+        rpc.send({ id: "p2", type: "prompt", message: "CUSTOM_NEW_Q" });
+        await rpc.waitForResponse("p2");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "custom p2");
+        rpc.send({ id: "sw", type: "switch_session", sessionPath: fileA });
+        assert((await rpc.waitForResponse("sw")).success === true, "switch_session failed");
+        rpc.send({ id: "p3", type: "prompt", message: "CUSTOM_A2_Q" });
+        await rpc.waitForResponse("p3");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "custom p3");
+        rpc.send({ id: "fm", type: "get_fork_messages" });
+        const fm = await rpc.waitForResponse("fm");
+        const firstUser = ((fm.data as Record<string, unknown>).messages as Array<Record<string, unknown>>)[0];
+        rpc.send({ id: "fk", type: "fork", entryId: String(firstUser.entryId) });
+        assert((await rpc.waitForResponse("fk")).success === true, "fork failed");
+        rpc.send({ id: "stf", type: "get_state" });
+        const forkPath = String(((await rpc.waitForResponse("stf")).data as Record<string, unknown>).sessionFile);
+        assert(forkPath.startsWith(env.sessionsDir + "/") && forkPath !== fileA, `fork path outside custom dir: ${forkPath}`);
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      return "custom session directory preserved through new_session and fork after resume";
+    });
+
+    await runScenario("295. fork from nested user returns editable text and retains only its parent chain", async (env) => {
+      const path = join(env.sessionsDir, "runtime-fork-nested.jsonl");
+      writeFileSync(path, [
+        JSON.stringify({ type: "session", version: 3, id: "rt-nested", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "user", content: [{ type: "text", text: "FIRST_Q" }], timestamp: 1 } }),
+        JSON.stringify({ type: "message", id: "e2", parentId: "e1", timestamp: "t2", message: { role: "assistant", content: [{ type: "text", text: "FIRST_A" }], api: "openai-completions", provider: "s9-oai", model: "mock-model", stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 }, timestamp: 2 } }),
+        JSON.stringify({ type: "message", id: "e3", parentId: "e2", timestamp: "t3", message: { role: "user", content: [{ type: "text", text: "SECOND_Q_EDITABLE" }], timestamp: 3 } }),
+        JSON.stringify({ type: "message", id: "e4", parentId: "e3", timestamp: "t4", message: { role: "assistant", content: [{ type: "text", text: "SECOND_A" }], api: "openai-completions", provider: "s9-oai", model: "mock-model", stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 }, timestamp: 4 } }),
+      ].join("\n") + "\n", "utf8");
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", path]), env);
+      try {
+        rpc.send({ id: "fk", type: "fork", entryId: "e3" });
+        const fk = await rpc.waitForResponse("fk");
+        assert(fk.success === true && (fk.data as Record<string, unknown>).text === "SECOND_Q_EDITABLE", JSON.stringify(fk));
+        rpc.send({ id: "ge", type: "get_entries" });
+        const ge = await rpc.waitForResponse("ge");
+        const data = ge.data as Record<string, unknown>;
+        assert(data.leafId === "e2", `forked leaf=${String(data.leafId)} expected=e2`);
+        const entries = data.entries as Array<Record<string, unknown>>;
+        assert(entries.some((e) => e.id === "e1") && entries.some((e) => e.id === "e2") && !entries.some((e) => e.id === "e3" || e.id === "e4"), `unexpected fork entries: ${JSON.stringify(entries.map((e) => e.id))}`);
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      return "nested user fork returned editor text and truncated to parent chain";
+    });
+
+    await runScenario("296. fork from assistant entry returns no editor text and keeps entries through that node", async (env) => {
+      const path = join(env.sessionsDir, "runtime-fork-assistant.jsonl");
+      writeFileSync(path, [
+        JSON.stringify({ type: "session", version: 3, id: "rt-asst", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "user", content: [{ type: "text", text: "ASSIST_Q1" }], timestamp: 1 } }),
+        JSON.stringify({ type: "message", id: "e2", parentId: "e1", timestamp: "t2", message: { role: "assistant", content: [{ type: "text", text: "ASSIST_A1" }], api: "openai-completions", provider: "s9-oai", model: "mock-model", stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 }, timestamp: 2 } }),
+        JSON.stringify({ type: "message", id: "e3", parentId: "e2", timestamp: "t3", message: { role: "user", content: [{ type: "text", text: "ASSIST_Q2" }], timestamp: 3 } }),
+      ].join("\n") + "\n", "utf8");
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", path]), env);
+      try {
+        rpc.send({ id: "fk", type: "fork", entryId: "e2" });
+        const fk = await rpc.waitForResponse("fk");
+        assert(fk.success === true, JSON.stringify(fk));
+        assert((fk.data as Record<string, unknown>).text === undefined, `assistant fork returned text: ${JSON.stringify(fk)}`);
+        rpc.send({ id: "ge", type: "get_entries" });
+        const data = (await rpc.waitForResponse("ge")).data as Record<string, unknown>;
+        assert(data.leafId === "e2", `assistant fork leaf=${String(data.leafId)}`);
+        const ids = (data.entries as Array<Record<string, unknown>>).map((e) => e.id);
+        assert(ids.includes("e1") && ids.includes("e2") && !ids.includes("e3"), `assistant fork ids=${JSON.stringify(ids)}`);
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      return "assistant-entry fork kept history through e2 with no editor text";
+    });
+
+    await runScenario("297. get_tree exposes sibling branches, labels, and active leaf from a seeded tree", async (env) => {
+      const treePath = join(env.sessionsDir, "runtime-tree-siblings.jsonl");
+      writeFileSync(treePath, [
+        JSON.stringify({ type: "session", version: 3, id: "rt-tree-sib", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "user", content: [{ type: "text", text: "SIB_ROOT_Q" }], timestamp: 1 } }),
+        JSON.stringify({ type: "message", id: "e2", parentId: "e1", timestamp: "t2", message: { role: "assistant", content: [{ type: "text", text: "SIB_ROOT_A" }], api: "openai-completions", provider: "s9-oai", model: "mock-model", stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 }, timestamp: 2 } }),
+        JSON.stringify({ type: "message", id: "e3", parentId: "e2", timestamp: "t3", message: { role: "user", content: [{ type: "text", text: "SIB_MAIN_Q" }], timestamp: 3 } }),
+        JSON.stringify({ type: "message", id: "e4", parentId: "e3", timestamp: "t4", message: { role: "assistant", content: [{ type: "text", text: "SIB_MAIN_A" }], api: "openai-completions", provider: "s9-oai", model: "mock-model", stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 }, timestamp: 4 } }),
+        JSON.stringify({ type: "message", id: "e5", parentId: "e2", timestamp: "t5", message: { role: "user", content: [{ type: "text", text: "SIB_FORK_Q" }], timestamp: 5 } }),
+        JSON.stringify({ type: "message", id: "e6", parentId: "e5", timestamp: "t6", message: { role: "assistant", content: [{ type: "text", text: "SIB_FORK_A" }], api: "openai-completions", provider: "s9-oai", model: "mock-model", stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 }, timestamp: 6 } }),
+        JSON.stringify({ type: "label", id: "e7", parentId: "e6", timestamp: "t7", targetId: "e5", label: "sibling-label" }),
+      ].join("\n") + "\n", "utf8");
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", treePath]), env);
+      try {
+        rpc.send({ id: "gt", type: "get_tree" });
+        const tree = (await rpc.waitForResponse("gt")).data as Record<string, unknown>;
+        const text = JSON.stringify(tree);
+        assert(text.includes("SIB_MAIN_Q") && text.includes("SIB_FORK_Q") && text.includes("sibling-label"), `tree missing sibling branches or label: ${text.slice(0, 800)}`);
+        const leafId = String(tree.leafId);
+        assert(leafId === "e7", `expected active leaf e7 (winning label on last branch), got ${leafId}`);
+        assert(text.includes('"id":"e5"') && text.includes('"id":"e6"') && text.includes('"id":"e7"'), `tree missing sibling nodes: ${text.slice(0, 800)}`);
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      return "get_tree exposed sibling branches, label, and active leaf from multi-branch JSONL";
+    });
+
+    await runScenario("298. TUI tree navigation attaches a nested summary to the selected user entry’s parent", async (env) => {
+      const path = join(env.sessionsDir, "runtime-tree-summary-nested.jsonl");
+      writeFileSync(path, [
+        JSON.stringify({ type: "session", version: 3, id: "rt-sum-nested", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "user", content: [{ type: "text", text: "SUM_Q1" }], timestamp: 1 } }),
+        JSON.stringify({ type: "message", id: "e2", parentId: "e1", timestamp: "t2", message: { role: "assistant", content: [{ type: "text", text: "SUM_A1" }], api: "openai-completions", provider: "s9-oai", model: "mock-model", stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 }, timestamp: 2 } }),
+        JSON.stringify({ type: "message", id: "e5", parentId: "e2", timestamp: "t5", message: { role: "user", content: [{ type: "text", text: "SELECTED_TARGET_298" }], timestamp: 5 } }),
+        JSON.stringify({ type: "message", id: "e3", parentId: "e2", timestamp: "t3", message: { role: "user", content: [{ type: "text", text: "ABANDONED_Q" }], timestamp: 3 } }),
+        JSON.stringify({ type: "message", id: "e4", parentId: "e3", timestamp: "t4", message: { role: "assistant", content: [{ type: "text", text: "ABANDONED_A" }], api: "openai-completions", provider: "s9-oai", model: "mock-model", stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 }, timestamp: 4 } }),
+      ].join("\n") + "\n", "utf8");
+      mock.setTurns([{ text: "LLM_NESTED_SUMMARY_298" }, { text: "AFTER_SUMMARY_298_REPLY" }]);
+      await navigateTreeWithSummary(bin, env, path, "SELECTED_TARGET_298", "e5", "AFTER_SUMMARY_PROMPT", "AFTER_SUMMARY_298_REPLY", () => {
+        const last = readSession(path).entries.at(-1);
+        assert(last?.type === "branch_summary" && last.parentId === "e2" && last.fromId === "e4", `summary placement wrong: ${JSON.stringify(last)}`);
+        assert(String(last.summary).includes("LLM_NESTED_SUMMARY_298"), `summary text missing: ${JSON.stringify(last)}`);
+      });
+      const wire = requestMessagesJson(mock.requests[1]);
+      assert(wire.includes("[Branch Summary]") && wire.includes("LLM_NESTED_SUMMARY_298"), `branch summary missing from wire: ${wire.slice(0, 600)}`);
+      assert(!wire.includes("SELECTED_TARGET_298") && !wire.includes("ABANDONED_Q"), `unexpected branch messages: ${wire.slice(0, 600)}`);
+      return "tree selection moved to e5 and saved the summary under its parent e2";
+    });
+
+    await runScenario("299. TUI tree navigation attaches a summary at the root for a selected root user entry", async (env) => {
+      const path = join(env.sessionsDir, "runtime-tree-summary-root.jsonl");
+      writeFileSync(path, [
+        JSON.stringify({ type: "session", version: 3, id: "rt-sum-root", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "user", content: [{ type: "text", text: "ROOT_SUM_Q" }], timestamp: 1 } }),
+      ].join("\n") + "\n", "utf8");
+      mock.setTurns([{ text: "LLM_ROOT_SUMMARY_299" }, { text: "ROOT_SUM_REPLY" }]);
+      await navigateTreeWithSummary(bin, env, path, "ROOT_SUM_Q", "e1", "ROOT_SUM_CONTINUE", "ROOT_SUM_REPLY", () => {
+        const last = readSession(path).entries.at(-1);
+        assert(last?.type === "branch_summary" && last.parentId === null && last.fromId === "e1", `root summary placement wrong: ${JSON.stringify(last)}`);
+        assert(String(last.summary).includes("LLM_ROOT_SUMMARY_299"), `root summary text missing: ${JSON.stringify(last)}`);
+      });
+      const wire = requestMessagesJson(mock.requests[1]);
+      assert(wire.includes("LLM_ROOT_SUMMARY_299") && !wire.includes("ROOT_SUM_Q"), `root summary branch replay wrong: ${wire.slice(0, 600)}`);
+      return "tree selection saved a root-level summary and the next turn used the summarized branch";
+    });
+
+    await runScenario("300. get_fork_messages follows active branch order after forking a nested user turn", async (env) => {
+      const path = join(env.sessionsDir, "runtime-fork-messages-order.jsonl");
+      writeFileSync(path, [
+        JSON.stringify({ type: "session", version: 3, id: "rt-fm", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "user", content: [{ type: "text", text: "FM_FIRST" }], timestamp: 1 } }),
+        JSON.stringify({ type: "message", id: "e2", parentId: "e1", timestamp: "t2", message: { role: "assistant", content: [{ type: "text", text: "FM_A1" }], api: "openai-completions", provider: "s9-oai", model: "mock-model", stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 }, timestamp: 2 } }),
+        JSON.stringify({ type: "message", id: "e3", parentId: "e2", timestamp: "t3", message: { role: "user", content: [{ type: "text", text: "FM_SECOND_EDIT" }], timestamp: 3 } }),
+      ].join("\n") + "\n", "utf8");
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", path]), env);
+      try {
+        rpc.send({ id: "fk", type: "fork", entryId: "e3" });
+        const fk = await rpc.waitForResponse("fk");
+        assert(fk.success === true && (fk.data as Record<string, unknown>).text === "FM_SECOND_EDIT", JSON.stringify(fk));
+        rpc.send({ id: "fm", type: "get_fork_messages" });
+        const fm = await rpc.waitForResponse("fm");
+        const msgs = (fm.data as Record<string, unknown>).messages as Array<Record<string, unknown>>;
+        assert(msgs.length === 1 && msgs[0].entryId === "e1" && msgs[0].text === "FM_FIRST", `fork messages after branch truncation: ${JSON.stringify(msgs)}`);
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      return "get_fork_messages listed only active-branch user prompts in order after nested fork";
+    });
   } finally {
     mock.stop();
   }
