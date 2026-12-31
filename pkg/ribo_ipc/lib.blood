@@ -492,19 +492,36 @@ pub fn ChordUnixConn.send(c: ChordUnixConn, move msg: ChordIpcMessage) -> ()
     }
 }
 
+priv const HEARTBEAT_PING_MS: u64 = marrow.ribo_chord.DEFAULT_HEARTBEAT_PING_MS
+priv const HEARTBEAT_GRACE_MS: u64 = marrow.ribo_chord.DEFAULT_HEARTBEAT_CLOSE_MS - HEARTBEAT_PING_MS
+
 pub fn ChordUnixConn.recv(mut c: ChordUnixConn, timeout_ms: i32) -> ChordIpcMessage
     needs { ChordSockFfi }
     fails { IpcError }
 {
     if c.recv_closed { fail .Closed }
+    let started = monotonic_ns() / 1_000_000u64
+    let deadline = if timeout_ms < 0 { std.u64.MAX } else { started + timeout_ms.to_u64() }
     let out_type: Vec<u32> = [0u32]
     let out_len: Vec<u64> = [0u64]
     let out_fd: Vec<i32> = [-1]
+    let handled_pings: u32 = 0u32
     loop () {
+        let now = monotonic_ns() / 1_000_000u64
+        let wake_at = if c.peer_incarnation.is_none() {
+            deadline
+        } else if c.ping_sent_ms is .Some(sent) {
+            std.num.min(deadline, sent + HEARTBEAT_GRACE_MS)
+        } else {
+            std.num.min(deadline, c.last_wire_rx_ms + HEARTBEAT_PING_MS)
+        }
+        let wait_ms = if wake_at == std.u64.MAX { -1i32 } else {
+            std.num.min(std.u64.saturating_sub(wake_at, now), std.i32.MAX.to_u64()).to_i32()
+        }
         let cap = c.recv_buf.len()
         let rc = ChordSockFfi.recv_frame(
             c.fd,
-            timeout_ms,
+            wait_ms,
             mut out_type.items.slice_mut(0u64, 1u64),
             mut c.recv_buf.items.slice_mut(0u64, cap),
             c.frame_limit,
@@ -515,42 +532,60 @@ pub fn ChordUnixConn.recv(mut c: ChordUnixConn, timeout_ms: i32) -> ChordIpcMess
         if rc == -LINUX_ENOBUFS && len > cap {
             // The native transport has the entire frame buffered, including any descriptor.
             c.recv_buf = Vec.filled(len, 0u8)
-        } else {
-            if rc == -LINUX_ETIMEDOUT && c.peer_incarnation.is_some() {
-                // Drain queued data before a heartbeat write can fail on peer close.
-                let now = monotonic_ns() / 1000000u64
+            continue()
+        }
+        if rc == -LINUX_ETIMEDOUT {
+            // Drain queued data before a heartbeat write can fail on peer close.
+            let tick = monotonic_ns() / 1_000_000u64
+            if c.peer_incarnation.is_some() {
                 if c.ping_sent_ms is .Some(sent) {
-                    let grace = marrow.ribo_chord.DEFAULT_HEARTBEAT_CLOSE_MS - marrow.ribo_chord.DEFAULT_HEARTBEAT_PING_MS
-                    if now >= sent + grace {
+                    if tick >= sent + HEARTBEAT_GRACE_MS {
                         c.recv_closed = true
                         fail .Closed
                     }
-                } else if marrow.ribo_chord.heartbeat_ping_due(c.last_wire_rx_ms, now, marrow.ribo_chord.DEFAULT_HEARTBEAT_PING_MS) {
+                } else if marrow.ribo_chord.heartbeat_ping_due(c.last_wire_rx_ms, tick, HEARTBEAT_PING_MS) {
                     c.send(.ChordFrame { frame: .Ping })?
-                    c.ping_sent_ms = .Some(now)
+                    c.ping_sent_ms = .Some(monotonic_ns() / 1_000_000u64)
                 }
             }
-            if rc < 0 {
-                // Linux may still return bytes queued before a local shutdown.
-                if rc == -LINUX_EPROTO || rc == -LINUX_EMSGSIZE || rc == -LINUX_ECONNRESET || rc == -LINUX_ENODATA {
-                    c.recv_closed = true
-                }
-                fail map_errno(rc)
-            }
-            let msg = decode_ipc_message(out_type[0], c.recv_buf[0..len], out_fd[0])?
-            if msg is .ChordFrame { frame } {
-                if frame is .Hello { incarnation, .. } {
-                    if c.peer_incarnation.is_some() {
-                        c.recv_closed = true
-                        fail .Protocol { msg: "handshake: a second hello" }
-                    }
-                    c.peer_incarnation = .Some(incarnation.clone())
-                }
-                c.last_wire_rx_ms = monotonic_ns() / 1000000u64
-                c.ping_sent_ms = .None
-            }
-            return msg
+            if tick < deadline { continue() }
+            fail .TimedOut
         }
+        if rc < 0 {
+            // Linux may still return bytes queued before a local shutdown.
+            if rc == -LINUX_EPROTO || rc == -LINUX_EMSGSIZE || rc == -LINUX_ECONNRESET || rc == -LINUX_ENODATA {
+                c.recv_closed = true
+            }
+            fail map_errno(rc)
+        }
+        let msg = decode_ipc_message(out_type[0], c.recv_buf[0..len], out_fd[0])?
+        if msg is .ChordFrame { frame } {
+            if frame is .Hello { incarnation, .. } {
+                if c.peer_incarnation.is_some() {
+                    c.recv_closed = true
+                    fail .Protocol { msg: "handshake: a second hello" }
+                }
+                c.peer_incarnation = .Some(incarnation.clone())
+            }
+            let received = monotonic_ns() / 1_000_000u64
+            let reply_ping = frame is .Ping && c.peer_incarnation.is_some()
+            if reply_ping && c.ping_sent_ms.is_none() &&
+                marrow.ribo_chord.heartbeat_ping_due(c.last_wire_rx_ms, received, HEARTBEAT_PING_MS) {
+                // A readiness-driven caller may first wake after the idle deadline
+                // on the peer's own Ping. Send our overdue probe before its Pong.
+                c.send(.ChordFrame { frame: .Ping })?
+            }
+            c.last_wire_rx_ms = received
+            c.ping_sent_ms = .None
+            if reply_ping {
+                c.send(.ChordFrame { frame: .Pong })?
+                handled_pings += 1u32
+                // Yield a read slot to the caller if a peer floods the link with pings.
+                if handled_pings == 32u32 || (timeout_ms > 0 && received >= deadline) { fail .TimedOut }
+                continue()
+            }
+        }
+        return msg
     }
 }
 

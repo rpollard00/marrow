@@ -274,10 +274,20 @@ static int bp_qjs_random_bytes(void *opaque, uint8_t *buf, size_t len) {
     return 0;
 }
 
+static uint64_t bp_virtual_elapsed_ms(const BpQjsSession *s) {
+    if (s->virtual_time_ms <= s->start_time_ms) return 0;
+    return (uint64_t)s->virtual_time_ms - (uint64_t)s->start_time_ms;
+}
+
 static int64_t bp_qjs_realtime_clock(void *opaque) {
     BpQjsSession *s = (BpQjsSession *)opaque;
     if (s && s->deterministic) {
-        return s->virtual_time_ms * 1000000LL;
+        // QuickJS rounds nanoseconds down to milliseconds. Clamp to an exact
+        // millisecond so rounding the negative limit cannot underflow.
+        int64_t ms = s->virtual_time_ms;
+        if (ms > INT64_MAX / 1000000LL) ms = INT64_MAX / 1000000LL;
+        if (ms < INT64_MIN / 1000000LL) ms = INT64_MIN / 1000000LL;
+        return ms * 1000000LL;
     }
     return now_realtime_ns();
 }
@@ -285,9 +295,9 @@ static int64_t bp_qjs_realtime_clock(void *opaque) {
 static int64_t bp_qjs_monotonic_clock(void *opaque) {
     BpQjsSession *s = (BpQjsSession *)opaque;
     if (s && s->deterministic) {
-        int64_t delta = s->virtual_time_ms - s->start_time_ms;
-        if (delta < 0) delta = 0;
-        return delta * 1000000LL;
+        uint64_t elapsed = bp_virtual_elapsed_ms(s);
+        if (elapsed > (uint64_t)(INT64_MAX / 1000000LL)) return INT64_MAX;
+        return (int64_t)elapsed * 1000000LL;
     }
     return (int64_t)now_monotonic_ns();
 }
@@ -515,8 +525,7 @@ static JSValue js_bridge_virtual_elapsed(JSContext *ctx, JSValueConst this_val, 
     BpQjsSession *s = (BpQjsSession *)JS_GetContextOpaque(ctx);
     if (!s) return JS_NewFloat64(ctx, 0.0);
     if (s->deterministic) {
-        int64_t d = s->virtual_time_ms - s->start_time_ms;
-        return JS_NewFloat64(ctx, (double)(d < 0 ? 0 : d));
+        return JS_NewFloat64(ctx, (double)bp_virtual_elapsed_ms(s));
     }
     return JS_NewFloat64(ctx, (double)(now_monotonic_ns() / 1000000ULL));
 }
@@ -1189,10 +1198,13 @@ static const char *PRELUDE_JS =
 "        const err = new ErrorCtor(payload);\n"
 "        if (typeof errStruct === 'string' && errStruct !== '') {\n"
 "          if (mode === 3) {\n"
-"            const props = parse(errStruct);\n"
-"            for (const key of Object.keys(props)) {\n"
-"              if (key === 'name' || key === 'message' || key === 'stack') continue;\n"
-"              Object.defineProperty(err, key, { value: props[key], writable: true, enumerable: true, configurable: true });\n"
+"            let props;\n"
+"            try { props = parse(errStruct); } catch {}\n"
+"            if (props && typeof props === 'object' && !Array.isArray(props)) {\n"
+"              for (const key of Object.keys(props)) {\n"
+"                if (key === 'name' || key === 'message' || key === 'stack') continue;\n"
+"                Object.defineProperty(err, key, { value: props[key], writable: true, enumerable: true, configurable: true });\n"
+"              }\n"
 "            }\n"
 "          } else {\n"
 "            try { err.structuredOutput = parse(errStruct); } catch { err.structuredOutput = errStruct; }\n"
