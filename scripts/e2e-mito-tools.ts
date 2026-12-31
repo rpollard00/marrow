@@ -20,7 +20,6 @@ import {
   appendFileSync,
   chmodSync,
   closeSync,
-  constants,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -1100,7 +1099,7 @@ async function runRpcAbortToolScenario(
   afterStart: number | (() => Promise<void>) | {
     beforeAbort: (pid: number) => Promise<void>;
     afterAbort: () => void;
-    afterEnd?: (pid: number) => void;
+    afterEnd?: (pid: number) => void | Promise<void>;
   },
 ): Promise<{ toolEnd: Record<string, unknown>; text: string; abortMs: number }> {
   mock.reset();
@@ -1164,7 +1163,7 @@ async function runRpcAbortToolScenario(
     }
     if (typeof afterStart === "object" && afterStart.afterEnd) {
       assert(lines.some((line) => line.includes('"type":"agent_end"')), "aborted turn did not settle");
-      afterStart.afterEnd(proc.pid);
+      await afterStart.afterEnd(proc.pid);
     }
     const abortMs = Math.round(performance.now() - tAbort);
     proc.stdin.end();
@@ -1206,7 +1205,7 @@ async function waitForFixture(ready: () => boolean, name: string, timeoutMs = 40
 // point in the tool call. The fixture still delegates each operation to libc.
 function pauseFileOperation(
   env: IsolatedEnv,
-  operation: "rename" | "pread" | "lookup",
+  operation: "open" | "rename" | "pread" | "lookup",
   target: string,
   readyTimeoutMs?: number,
   waitForRenameBeforeFollowing?: string,
@@ -1221,6 +1220,7 @@ function pauseFileOperation(
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1249,6 +1249,21 @@ static int wait_for_release(void) {
     }
     errno = ETIMEDOUT;
     return -1;
+}
+
+int open(const char *path, int flags, ...) {
+    int (*real_open)(const char *, int, ...) = dlsym(RTLD_NEXT, "open");
+    if ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE) {
+        va_list args;
+        va_start(args, flags);
+        mode_t mode = va_arg(args, mode_t);
+        va_end(args);
+        return real_open(path, flags, mode);
+    }
+    const char *kind = getenv("MITO_TEST_IO_KIND");
+    if (kind != NULL && strcmp(kind, "open") == 0 && is_target(path) && wait_for_release() != 0)
+        return -1;
+    return real_open(path, flags);
 }
 
 static int pause_rename(const char *to) {
@@ -3769,21 +3784,21 @@ async function main() {
         r.toolTextById.get("r_neg_lim") === "one\ntwo\nthree\n\n[5 more lines in file. Use offset=0 to continue.]",
         `limit -1 mismatch: ${JSON.stringify(r.toolTextById.get("r_neg_lim"))}`,
       );
-      // The published schema is integer; LLM validation truncates 2.5 -> 2 and 1.5 -> 1.
-      // Direct fractional handling is covered by Blood unit tests (exec_read).
+      // The upstream read-streaming reference slices at integer indices and
+      // computes continuation notices from the original fractional bounds.
       assert(
-        r.toolTextById.get("r_frac_off") === "two\n\n[2 more lines in file. Use offset=3 to continue.]",
-        `offset 2.5 schema truncation mismatch: ${JSON.stringify(r.toolTextById.get("r_frac_off"))}`,
+        r.toolTextById.get("r_frac_off") === "two\n\n[1.5 more lines in file. Use offset=3.5 to continue.]",
+        `offset 2.5 mismatch: ${JSON.stringify(r.toolTextById.get("r_frac_off"))}`,
       );
       assert(
-        r.toolTextById.get("r_frac_lim") === "one\n\n[3 more lines in file. Use offset=2 to continue.]",
-        `limit 1.5 schema truncation mismatch: ${JSON.stringify(r.toolTextById.get("r_frac_lim"))}`,
+        r.toolTextById.get("r_frac_lim") === "one\n\n[2.5 more lines in file. Use offset=2.5 to continue.]",
+        `limit 1.5 mismatch: ${JSON.stringify(r.toolTextById.get("r_frac_lim"))}`,
       );
       assert(
         r.toolTextById.get("r_neg_off") === "one\ntwo\n\n[2 more lines in file. Use offset=3 to continue.]",
         `offset -2 mismatch: ${JSON.stringify(r.toolTextById.get("r_neg_off"))}`,
       );
-      return "negative limit/offset and schema-truncated fractional ranges match reference";
+      return "negative and fractional ranges preserved slice output and continuation bounds";
     });
 
     await runScenario("read.negative_sub_one_limit_empty_selection", async (env) => {
@@ -3793,19 +3808,17 @@ async function main() {
         { id: "r_neg_off_half", name: "read", args: { path: "four.txt", offset: 2, limit: -1.5 } },
         { id: "r_huge_off", name: "read", args: { path: "four.txt", offset: 1e30 } },
       ]);
-      // LLM schema `integer` truncates toward zero: -0.5 -> 0, -1.5 -> -1. Direct
-      // fractional/negative handling is covered by Blood unit tests (exec_read).
       assert(
-        r.toolTextById.get("r_neg_half") === "\n\n[4 more lines in file. Use offset=1 to continue.]",
-        `offset=1 limit=-0.5 schema truncation mismatch: ${JSON.stringify(r.toolTextById.get("r_neg_half"))}`,
+        r.toolTextById.get("r_neg_half") === "\n\n[4.5 more lines in file. Use offset=0.5 to continue.]",
+        `offset=1 limit=-0.5 mismatch: ${JSON.stringify(r.toolTextById.get("r_neg_half"))}`,
       );
       assert(
-        r.toolTextById.get("r_neg_off_half") === "\n\n[4 more lines in file. Use offset=1 to continue.]",
-        `offset=2 limit=-1.5 schema truncation mismatch: ${JSON.stringify(r.toolTextById.get("r_neg_off_half"))}`,
+        r.toolTextById.get("r_neg_off_half") === "\n\n[4.5 more lines in file. Use offset=0.5 to continue.]",
+        `offset=2 limit=-1.5 mismatch: ${JSON.stringify(r.toolTextById.get("r_neg_off_half"))}`,
       );
       const huge = r.toolTextById.get("r_huge_off") ?? "";
       assert(huge.includes("is beyond end of file (4 lines total)"), `huge offset must fail cleanly: ${JSON.stringify(huge)}`);
-      return "schema-truncated sub-one negative limits select no lines and huge offsets fail cleanly";
+      return "negative fractional bounds selected no lines and retained their continuation; huge offsets failed cleanly";
     });
 
     await runScenario("read.empty_file_limit_fractional", async (env) => {
@@ -4685,29 +4698,29 @@ async function main() {
     });
 
     await runScenario("read.abort_while_opening_file", async (env) => {
-      const path = "read-pipe";
-      const fifo = join(env.cwd, path);
-      const created = Bun.spawnSync(["mkfifo", fifo]);
+      const fifo = "read-pipe";
+      const created = Bun.spawnSync(["mkfifo", join(env.cwd, fifo)]);
       assert(created.exitCode === 0, created.stderr.toString());
+      const rejected = await invoke(env, "read", { path: fifo });
+      assert(rejected.event.isError === true, rejected.text);
+      deepStrictEqual(rejected.text, "Cannot read FIFO as file: read-pipe");
+
+      const path = "abort-on-open.txt";
+      const file = join(env.cwd, path);
+      writeFileSync(file, "line\n");
+      const gate = pauseFileOperation(env, "open", file);
       const { toolEnd, text } = await runRpcAbortToolScenario(
         bin, env, mock, { id: "cancel_open", name: "read", args: { path } }, {
-          beforeAbort: (pid) => waitForFixture(() => {
-            const tasks = `/proc/${pid}/task`;
-            return readdirSync(tasks).some((tid) => {
-              try {
-                return readFileSync(join(tasks, tid, "wchan"), "utf8").trim() === "wait_for_partner";
-              } catch (err) {
-                if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-                return false;
-              }
-            });
-          }, "read blocked in FIFO open"),
-          afterAbort: () => closeSync(openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK)),
-          afterEnd: (pid) => assertFileClosed(pid, fifo),
+          ...gate,
+          afterEnd: async (pid) => {
+            // Upstream waits for errors that might surface after the read rejects.
+            await Bun.sleep(20);
+            assertFileClosed(pid, file);
+          },
         },
       );
       assert(toolEnd.isError === true && text === "Operation aborted", text);
-      return "abort during open closed the descriptor and let the RPC turn settle";
+      return "the writerless FIFO was rejected and abort during regular-file open settled cleanly";
     });
 
     for (const name of ["write", "edit"]) {
@@ -10007,9 +10020,10 @@ ssize_t write(int fd, const void *data, size_t size) {
       mkdirSync(shell);
       writeFileSync(join(env.agentDir, "settings.json"), JSON.stringify({ shellPath: shell }));
       const { event, text } = await invoke(env, "bash", { command: ": > unexpected" });
-      assert(event.isError === true && text === "Failed to spawn shell command", text);
+      assert(event.isError === true, text);
+      deepStrictEqual(text, `Failed to spawn shell command: ${shell} (EACCES)`);
       assert(!existsSync(join(env.cwd, "unexpected")), "the invalid shell ran a command");
-      return "the tool rejected a configured directory in place of an executable shell";
+      return "the spawn error identified the configured path and its EACCES code";
     });
 
     await runScenario("[#22000] bash.retains_the_complete_spill_on_timeout_and_abort", async (env) => {
@@ -10093,16 +10107,39 @@ ssize_t write(int fd, const void *data, size_t size) {
       return "cancelling a pending read stopped later reads and closed the file";
     });
 
-    await runScenario("[#23949] read.preserves_png_with_an_animation_control_beyond_the_header", async (env) => {
+    await runScenario("[#23949] read.detects_png_animation_control_beyond_the_header", async (env) => {
       const source = createSolidRgbPng(8, 6, 4, 5, 6);
+      const ancillary = new Uint8Array(200_000);
+      // Put a line break before acTL so a follow-up read can return its bytes.
+      ancillary[ancillary.length - 1] = 0x0a;
       const bytes = Buffer.concat([
         source.subarray(0, 33),
-        pngChunk("iTXt", new Uint8Array(200_000)),
+        pngChunk("iTXt", ancillary),
         pngChunk("acTL", new Uint8Array([0, 0, 0, 1, 0, 0, 0, 0])),
         source.subarray(33),
       ]);
-      await checkBatch14Image(env, "animated.png", bytes, "image/png");
-      return "a PNG with a late animation control chunk retained its complete encoded payload";
+      const path = "animated.png";
+      writeFileSync(join(env.cwd, path), bytes);
+      const decoded = new TextDecoder().decode(bytes);
+      const expected = streamReferenceRead(decoded, path, undefined, undefined);
+      const truncation = streamTruncateHead(decoded);
+      assert("text" in expected, "the upstream text fallback must succeed");
+      const { event, text, details, messages } = await invoke(env, "read", { path });
+      assert(event.isError === false, text);
+      deepStrictEqual(text, expected.text);
+      deepStrictEqual((event.result as { content: unknown[] }).content, [{ type: "text", text: expected.text }]);
+      deepStrictEqual(details, {
+        truncation: { ...truncation, lastLinePartial: false, maxLines: STREAM_MAX_LINES, maxBytes: STREAM_MAX_BYTES },
+      });
+      deepStrictEqual(countImageBlocks(messages), 0);
+
+      const lines = decoded.split("\n");
+      const controlLine = lines.findIndex(line => line.includes("acTL"));
+      assert(controlLine >= truncation.outputLines, "the first read must truncate before acTL");
+      deepStrictEqual(await invokeProgrammaticTool(env,
+        "text(JSON.stringify(await tools.read(" + JSON.stringify({ path, offset: controlLine + 1 }) + ")));"),
+        lines.slice(controlLine).join("\n"));
+      return "the late animation control chunk routed the payload through the upstream text fallback";
     });
 
     await runScenario("[#23898] read.reports_coordinate_scale_after_downsampling", async (env) => {
