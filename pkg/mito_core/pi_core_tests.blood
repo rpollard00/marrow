@@ -3180,3 +3180,954 @@ test "branch traversal visits each entry only once on cyclic parent links" {
     let path = store.branch_entries(.Some("b"))
     assert path.len() == 2u64 && path[0].id == "a" && path[1].id == "b"
 }
+
+priv struct P5RetryState {
+    pub stream_calls: u64 = 0u64
+    pub route_reasons: Vec<str> = []
+    pub route_failed_msgs: Vec<str> = []
+    pub retry_events: Vec<str> = []
+    pub agent_end_will_retry: Vec<bool> = []
+    pub ext_msg_events: Vec<str> = []
+    pub fail_route: bool = false
+    pub fail_route_on_retry: bool = false
+    pub abort_on_retry_start: bool = false
+    pub abort_on_second_error: bool = false
+    pub error_msg_count: u64 = 0u64
+    pub captured_req_asst_texts: Vec<Vec<str>> = []
+    pub provide_ctx_override_once: bool = false
+    pub ctx_override_sent: bool = false
+}
+
+priv layer P5AbortFlag(flag: std.sync.Shared<std.sync.Atomic<bool>>): marrow.mito_ai.AbortSignal {
+    fn is_aborted() -> bool {
+        flag.with { a => a.load(.SeqCst) }
+    }
+}
+
+priv layer P5Transport(
+    st: std.sync.Shared<std.sync.Mutex<P5RetryState>>,
+    responses: Vec<marrow.mito_ai.AssistantMessage>
+): marrow.mito_ai.LlmTransport needs { marrow.mito_ai.AbortSignal } {
+    fn stream(
+        req: marrow.mito_ai.StreamRequest,
+        sink: std.sync.Sink<marrow.mito_ai.AiEvent>
+    ) -> marrow.mito_ai.AssistantMessage
+        fails { marrow.mito_ai.AiError }
+    {
+        let _ = sink
+        let asst_texts: Vec<str> = []
+        for rm in req.messages {
+            if rm is .Assistant { msg } {
+                for b in msg.content {
+                    if b is .Text { text, .. } {
+                        asst_texts.push(text.clone())
+                    }
+                }
+            }
+        }
+        let idx = st.with_mutex { mut s =>
+            s.captured_req_asst_texts.push(asst_texts)
+            let i = s.stream_calls
+            s.stream_calls = i + 1u64
+            i
+        }
+        let m = if idx < responses.len() {
+            responses[idx].clone()
+        } else {
+            marrow.mito_ai.AssistantMessage {
+                content: [.Text { text: "fallback-ok" }],
+                api: req.model.api,
+                provider: req.model.provider.clone(),
+                model: req.model.id.clone(),
+                stop_reason: .Stop,
+            }
+        }
+        m
+    }
+    fn streams_live_to_observer() -> bool { false }
+}
+
+priv layer P5Hooks(
+    st: std.sync.Shared<std.sync.Mutex<P5RetryState>>,
+    abort_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    phys_model: marrow.mito_ai.Model
+): EngineHooks {
+    fn before_agent_start(prompt: str, system_prompt: str) -> BeforeAgentStartOutcome {
+        let _ = prompt
+        let _ = system_prompt
+        BeforeAgentStartOutcome {}
+    }
+    fn before_tool_call(tool_call_id: str, tool_name: str, args_json: str) -> ToolCallHookOutcome {
+        let _ = tool_call_id
+        let _ = tool_name
+        let _ = args_json
+        ToolCallHookOutcome {}
+    }
+    fn after_tool_result(
+        tool_call_id: str,
+        tool_name: str,
+        args_json: str,
+        result: ToolDispatchResult
+    ) -> ToolResultHookOutcome {
+        let _ = tool_call_id
+        let _ = tool_name
+        let _ = args_json
+        let _ = result
+        ToolResultHookOutcome {}
+    }
+    fn on_extension_message_event(event_type: str, role: str, message: marrow.mito_ai.Message) -> () {
+        let _ = message
+        st.with_mutex { mut s =>
+            s.ext_msg_events.push("ext:$event_type:$role")
+            if event_type == "message_end" && role == "assistant" && s.abort_on_second_error {
+                if message is .Assistant { msg } && msg.stop_reason == .Error {
+                    s.error_msg_count = s.error_msg_count + 1u64
+                    if s.error_msg_count == 2u64 {
+                        abort_flag.with { a => a.store(true, .SeqCst) }
+                    }
+                }
+            }
+        }
+    }
+    fn on_agent_end_hook(messages: Vec<marrow.mito_ai.Message>, will_retry: bool) -> () {
+        let _ = messages
+        st.with_mutex { mut s =>
+            s.agent_end_will_retry.push(will_retry)
+        }
+    }
+    fn on_auto_retry_start(attempt: u32, error_message: str) -> () {
+        let _ = error_message
+        st.with_mutex { mut s =>
+            s.retry_events.push("start:$attempt")
+            if s.abort_on_retry_start {
+                abort_flag.with { a => a.store(true, .SeqCst) }
+            }
+        }
+    }
+    fn on_auto_retry_end(success: bool, attempt: u32, final_error: Option<str>) -> () {
+        let _ = attempt
+        let _ = final_error
+        st.with_mutex { mut s =>
+            s.retry_events.push("end:$success")
+        }
+    }
+    fn on_abort_retry_check() -> bool {
+        abort_flag.with { a => a.load(.SeqCst) }
+    }
+    fn prepare_next_turn(
+        turn_index: u32,
+        prev_context_messages: Vec<marrow.mito_ai.Message>
+    ) -> NextTurnSnapshot {
+        let _ = turn_index
+        let send_ov = st.with_mutex { mut s =>
+            if s.provide_ctx_override_once && !s.ctx_override_sent {
+                s.ctx_override_sent = true
+                true
+            } else {
+                false
+            }
+        }
+        if send_ov {
+            NextTurnSnapshot { context_messages: .Some(prev_context_messages.clone()) }
+        } else {
+            NextTurnSnapshot {}
+        }
+    }
+    fn on_route_virtual_model(
+        provider: str,
+        model_id: str,
+        req: marrow.mito_ai.ModelRouteRequest,
+        state_json: Option<str>
+    ) -> Option<std.Result<VirtualRouteDecision, str>> {
+        let _ = provider
+        let _ = model_id
+        let should_fail = st.with_mutex { mut s =>
+            s.route_reasons.push(req.reason.clone())
+            if req.failed is .Some(fr) {
+                s.route_failed_msgs.push(fr.message.error_message.clone() ?? "")
+            }
+            s.fail_route || (s.fail_route_on_retry && req.reason == "retry")
+        }
+        if should_fail {
+            return .Some(.Err("router unavailable"))
+        }
+        let next_st = match state_json {
+            .Some("1") => "2"
+            .Some("2") => "3"
+            _ => "1"
+        }
+        .Some(.Ok(VirtualRouteDecision {
+            model: phys_model.clone(),
+            thinking_level: .High,
+            state_json: .Some(next_st),
+        }))
+    }
+}
+
+priv layer P5Observer(st: std.sync.Shared<std.sync.Mutex<P5RetryState>>): SessionObserver {
+    fn on_event(ev: SessionEvent) -> () {
+        match ev {
+            .MessageStart { message } => {
+                let role = match message {
+                    .User { .. } => "user"
+                    .Assistant { .. } => "assistant"
+                    .ToolResult { .. } => "toolResult"
+                }
+                st.with_mutex { mut s =>
+                    s.ext_msg_events.push("pub:message_start:$role")
+                }
+            }
+            .MessageEnd { message } => {
+                let role = match message {
+                    .User { .. } => "user"
+                    .Assistant { .. } => "assistant"
+                    .ToolResult { .. } => "toolResult"
+                }
+                st.with_mutex { mut s =>
+                    s.ext_msg_events.push("pub:message_end:$role")
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv layer P5ToolRunner(): ToolRunner {
+    fn execute(name: str, args_json: str) -> ToolDispatchResult {
+        let _ = args_json
+        ToolDispatchResult { content: [.Text { text: "ok:$name" }] }
+    }
+}
+
+priv layer P5NoopQueues(): LiveQueueSource {
+    fn drain_steering(mode: QueueMode) -> Vec<str> { let _ = mode; [] }
+    fn drain_follow_up(mode: QueueMode) -> Vec<str> { let _ = mode; [] }
+}
+
+test "SessionStore.open_file skips leading blank/malformed lines and migrates v1/v2 hookMessage to v3" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("p5-mig-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+
+        let leading_path = "${tmp.path()}/leading.jsonl"
+        let leading_raw = "\n  \nnot json\n{broken json\n{\"type\":\"session\",\"version\":3,\"id\":\"lead-id\",\"timestamp\":\"t0\",\"cwd\":\"/proj\"}\n{\"type\":\"message\",\"id\":\"m1\",\"parentId\":null,\"timestamp\":\"t1\",\"message\":{\"role\":\"user\",\"content\":\"hi\",\"timestamp\":1}}\n"
+        assert (try std.sys.write_text(leading_path, leading_raw)).is_ok()
+        let opened_lead = SessionStore.open_file(leading_path)?
+        assert opened_lead.header.id == "lead-id"
+        assert opened_lead.header.cwd == "/proj"
+        assert opened_lead.entries.len() == 1u64
+        assert opened_lead.leaf_id == .Some("m1")
+        // Leading malformed lines must not rewrite the file when tail is valid.
+        assert ((try std.sys.Fs.read_text(leading_path)).ok() ?? "") == leading_raw
+
+        let bad_path = "${tmp.path()}/bad.jsonl"
+        let bad_raw = "not json\n{\"type\":\"message\",\"id\":\"m1\"}\n"
+        assert (try std.sys.write_text(bad_path, bad_raw)).is_ok()
+        assert (try SessionStore.open_file(bad_path)).is_err()
+        assert ((try std.sys.Fs.read_text(bad_path)).ok() ?? "") == bad_raw
+
+        let v1_path = "${tmp.path()}/v1.jsonl"
+        let v1_raw = "{\"type\":\"session\",\"id\":\"v1-id\",\"timestamp\":\"t0\",\"cwd\":\"/proj\"}\n{\"type\":\"message\",\"timestamp\":\"t1\",\"message\":{\"role\":\"user\",\"content\":\"first\",\"timestamp\":1}}\n{\"type\":\"message\",\"timestamp\":\"t2\",\"message\":{\"role\":\"hookMessage\",\"customType\":\"notice\",\"content\":\"from hook\",\"display\":true,\"timestamp\":2}}\n"
+        assert (try std.sys.write_text(v1_path, v1_raw)).is_ok()
+        let v1_store = SessionStore.open_file(v1_path)?
+        assert v1_store.header.version == SESSION_VERSION
+        assert v1_store.entries.len() == 2u64
+        assert v1_store.entries[0].id == "mig1"
+        assert v1_store.entries[0].parent_id.is_none()
+        assert v1_store.entries[1].id == "mig2"
+        assert v1_store.entries[1].parent_id == .Some("mig1")
+        assert v1_store.leaf_id == .Some("mig2")
+        assert v1_store.entries[1].payload is .CustomMessage { custom_type: "notice", content: "from hook", display: true, .. }
+
+        let v3_hook_path = "${tmp.path()}/v3-hook.jsonl"
+        let v3_hook_raw = "{\"type\":\"session\",\"version\":3,\"id\":\"v3-id\",\"timestamp\":\"t0\",\"cwd\":\"/proj\"}\n{\"type\":\"message\",\"id\":\"h1\",\"parentId\":null,\"timestamp\":\"t1\",\"message\":{\"role\":\"hookMessage\",\"content\":\"keep\",\"timestamp\":1}}\n"
+        assert (try std.sys.write_text(v3_hook_path, v3_hook_raw)).is_ok()
+        let v3_store = SessionStore.open_file(v3_hook_path)?
+        assert v3_store.entries[0].payload is .Unknown { .. }
+
+        let v2_lenient_path = "${tmp.path()}/v2-len.jsonl"
+        let v2_raw = "junk\n{\"type\":\"session\",\"version\":2,\"id\":\"v2-id\",\"timestamp\":\"t0\",\"cwd\":\"/proj\"}\n{\"type\":\"message\",\"id\":\"abc1\",\"parentId\":null,\"timestamp\":\"t1\",\"message\":{\"role\":\"hookMessage\",\"content\":\"from v2\",\"timestamp\":1}}\n"
+        assert (try std.sys.write_text(v2_lenient_path, v2_raw)).is_ok()
+        let v2_store = SessionStore.open_file_lenient(v2_lenient_path)?
+        assert v2_store.header.version == SESSION_VERSION
+        assert v2_store.entries[0].id == "abc1"
+        assert v2_store.entries[0].payload is .CustomMessage { content: "from v2", .. }
+    }
+}
+
+test "find_session_by_id skips malformed prefixes and oversized corrupt files; list_sessions is read-only" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("p5-scan-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+
+        let pref_path = "${tmp.path()}/prefixed.jsonl"
+        let pref_raw = "not json\n{\"type\":\"session\",\"version\":3,\"id\":\"pref-id\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/proj\"}"
+        assert (try std.sys.write_text(pref_path, pref_raw)).is_ok()
+
+        let huge_path = "${tmp.path()}/huge.jsonl"
+        let big = std.bytes.Bytes.with_capacity(1_050_000u64)
+        for _ in 0..1_049_000u64 { big.push_byte(120u8) }
+        big.push_str("\n{\"type\":\"session\",\"version\":3,\"id\":\"huge-id\",\"timestamp\":\"2026-01-02T00:00:00Z\",\"cwd\":\"/proj\"}\n")
+        assert (try std.sys.Fs.write(huge_path, std.bytes.Bytes.into_vec(move big))).is_ok()
+
+        assert find_session_by_id(tmp.path(), "pref-id", .Some("/proj")) == .Some(pref_path.clone())
+        assert find_session_by_id(tmp.path(), "huge-id", .Some("/proj")).is_none()
+
+        let listed = list_sessions(tmp.path())
+        assert listed.len() == 1u64
+        assert listed[0].id == "pref-id"
+        // Read-only listing must not mutate the file on disk (no trailing newline appended).
+        assert ((try std.sys.Fs.read_text(pref_path)).ok() ?? "") == pref_raw
+    }
+}
+
+priv fn run_p5_prompt(
+    mut eng: SessionEngine,
+    prompt_text: str,
+    timestamp: str,
+    st: std.sync.Shared<std.sync.Mutex<P5RetryState>>,
+    af: std.sync.Shared<std.sync.Atomic<bool>>,
+    phys: marrow.mito_ai.Model,
+    responses: Vec<marrow.mito_ai.AssistantMessage>,
+    mut evs: Vec<SessionEvent>
+) -> std.Result<Option<marrow.mito_ai.AssistantMessage>, EngineError>
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    let st_t = st.share()
+    let st_h = st.share()
+    let st_o = st.share()
+    let af_s = af.share()
+    let af_h = af.share()
+    let out = provide {
+        P5AbortFlag(af_s),
+        P5Transport(st_t, responses),
+        P5NoopQueues(),
+        P5Hooks(st_h, af_h, phys),
+        P5ToolRunner(),
+        P5Observer(st_o)
+    } {
+        try eng.prompt_live_with_hooks(prompt_text, timestamp, mut evs)
+    }
+    std.sync.Shared.release_mutex(move st_t)
+    std.sync.Shared.release_mutex(move st_h)
+    std.sync.Shared.release_mutex(move st_o)
+    std.sync.Shared.release_atomic(move af_s)
+    std.sync.Shared.release_atomic(move af_h)
+    out
+}
+
+test "set_active_tools_by_name ignores pure reordering and duplicates (#11495)" {
+    let eng = SessionEngine.new(
+        EngineConfig { model: dummy_model() },
+        SessionStore.in_memory("reorder-11495", "/tmp", "t0")
+    )
+    for name in ["read", "bash", "edit", "write"] {
+        eng.register_tool(RegisteredToolEntry {
+            def: marrow.mito_ai.ToolDef { name: name.clone(), description: name.clone(), parameters_schema_json: "{}" },
+            source_info: ToolSourceInfo { path: "<builtin>", source: .Builtin },
+        })
+    }
+    let _ = eng.set_active_tools_by_name(["read", "bash", "edit", "write"])
+    let before_names = eng.get_active_tool_names()
+    let before_sys = marrow.mito_ai.SystemMessage.render(eng.config.system)
+    let after_sys = eng.set_active_tools_by_name(["write", "edit", "read", "bash", "read"])
+    assert eng.get_active_tool_names() == before_names
+    assert marrow.mito_ai.SystemMessage.render(after_sys) == before_sys
+}
+
+test "prompt_live_with_hooks routes virtual models across user, retry, continuation and persists state" {
+    provide { std.sys.Host } {
+        let phys = marrow.mito_ai.Model {
+            id: "large",
+            name: "Large",
+            api: .OpenAiCompletions,
+            provider: "faux",
+            base_url: "https://capture.invalid/v1",
+            context_window: 50_000u64,
+            max_tokens: 4000u64,
+            reasoning: true,
+        }
+        let virt = marrow.mito_ai.Model {
+            id: "auto",
+            name: "Auto",
+            api: .OpenAiCompletions,
+            provider: "router",
+            base_url: "https://capture.invalid/v1",
+            context_window: 1000u64,
+            max_tokens: 1000u64,
+            is_virtual: true,
+        }
+        let eng = SessionEngine.new(
+            EngineConfig {
+                model: virt,
+                thinking: .High,
+                retry_enabled: true,
+                max_retries: 3u32,
+                retry_base_delay_ms: 1u64,
+                tools: [marrow.mito_ai.ToolDef { name: "echo", description: "echo", parameters_schema_json: "{}" }],
+            },
+            SessionStore.in_memory("p5-virt", "/tmp", "t0")
+        )
+        let st = std.sync.Shared.new_mutex<P5RetryState>(P5RetryState {})
+        let af = std.sync.Shared.new_atomic<bool>(false)
+        let responses: Vec<marrow.mito_ai.AssistantMessage> = [
+            marrow.mito_ai.AssistantMessage {
+                api: .OpenAiCompletions, provider: "faux", model: "large",
+                stop_reason: .Error, error_message: .Some("overloaded_error"),
+            },
+            marrow.mito_ai.AssistantMessage {
+                content: [.ToolCall { id: "tc1", name: "echo", arguments_json: "{}" }],
+                api: .OpenAiCompletions, provider: "faux", model: "large",
+                stop_reason: .ToolUse,
+            },
+            marrow.mito_ai.AssistantMessage {
+                content: [.Text { text: "done" }],
+                api: .OpenAiCompletions, provider: "faux", model: "large",
+                stop_reason: .Stop,
+            },
+        ]
+        let evs: Vec<SessionEvent> = []
+        let r1 = run_p5_prompt(mut eng, "hello", "t1", st, af, phys, responses, mut evs)
+        assert r1.is_ok()
+        let (reasons, failed_msgs, retries, ends) = st.with_mutex { s =>
+            (s.route_reasons.clone(), s.route_failed_msgs.clone(), s.retry_events.clone(), s.agent_end_will_retry.clone())
+        }
+        assert reasons == ["user", "retry", "continuation"]
+        assert failed_msgs == ["overloaded_error"]
+        assert retries == ["start:1", "end:true"]
+        assert ends == [true]
+        assert eng.config.model.is_virtual
+        assert eng.get_context_usage().context_window == 50_000u64
+        assert find_branch_virtual_model_state(eng.store.branch_entries(.None), "router", "auto") == .Some("3")
+
+        // Routing failure persists error response without stray MessageStart.
+        st.with_mutex { mut s => s.fail_route = true; s.stream_calls = 0u64 }
+        let evs_fail: Vec<SessionEvent> = []
+        let r2 = run_p5_prompt(mut eng, "again", "t2", st, af, phys, [], mut evs_fail)
+        assert r2 is .Ok(.Some(m)) && m.stop_reason == .Error && (m.error_message ?? "").contains("router unavailable")
+        let asst_starts: u64 = 0u64
+        for ev in evs_fail {
+            if ev is .MessageStart { message: .Assistant { .. } } { asst_starts = asst_starts + 1u64 }
+        }
+        assert asst_starts == 1u64
+        assert st.with_mutex { s => s.stream_calls } == 0u64
+        assert eng.get_context_usage().context_window == 50_000u64
+        std.sync.Shared.release_mutex(move st)
+        std.sync.Shared.release_atomic(move af)
+    }
+}
+
+test "prompt_live_with_hooks retry honors abort_retry and skips non-retryable errors (#21538)" {
+    provide { std.sys.Host } {
+        let eng = SessionEngine.new(
+            EngineConfig {
+                model: dummy_model(),
+                retry_enabled: true,
+                max_retries: 3u32,
+                retry_base_delay_ms: 50u64,
+            },
+            SessionStore.in_memory("p5-retry-abort", "/tmp", "t0")
+        )
+        let st = std.sync.Shared.new_mutex<P5RetryState>(P5RetryState { abort_on_retry_start: true })
+        let af = std.sync.Shared.new_atomic<bool>(false)
+        let evs: Vec<SessionEvent> = []
+        let r1 = run_p5_prompt(mut eng, "hi", "t1", st, af, dummy_model(), [marrow.mito_ai.AssistantMessage {
+            api: .OpenAiCompletions, provider: "test", model: "m",
+            stop_reason: .Error, error_message: .Some("overloaded_error"),
+        }], mut evs)
+        assert r1.is_ok()
+        assert !eng.is_retrying
+        assert eng.retry_attempt == 0u32
+        let (retries, calls) = st.with_mutex { s => (s.retry_events.clone(), s.stream_calls) }
+        assert retries == ["start:1", "end:false"]
+        assert calls == 1u64
+
+        // Non-retryable error makes exactly 1 call and emits zero retry events.
+        let eng2 = SessionEngine.new(
+            EngineConfig { model: dummy_model(), retry_enabled: true, max_retries: 3u32, retry_base_delay_ms: 1u64 },
+            SessionStore.in_memory("p5-nonretry", "/tmp", "t0")
+        )
+        let st2 = std.sync.Shared.new_mutex<P5RetryState>(P5RetryState {})
+        let af2 = std.sync.Shared.new_atomic<bool>(false)
+        let evs2: Vec<SessionEvent> = []
+        let r2 = run_p5_prompt(mut eng2, "hi", "t1", st2, af2, dummy_model(), [marrow.mito_ai.AssistantMessage {
+            api: .OpenAiCompletions, provider: "test", model: "m",
+            stop_reason: .Error, error_message: .Some("invalid_api_key"),
+        }], mut evs2)
+        assert r2.is_ok()
+        assert st2.with_mutex { s => s.retry_events.is_empty() && s.stream_calls == 1u64 }
+
+        // Exhausting max_retries emits start:1, start:2, end:false with 3 attempts.
+        let eng3 = SessionEngine.new(
+            EngineConfig { model: dummy_model(), retry_enabled: true, max_retries: 2u32, retry_base_delay_ms: 1u64 },
+            SessionStore.in_memory("p5-exhaust", "/tmp", "t0")
+        )
+        let st3 = std.sync.Shared.new_mutex<P5RetryState>(P5RetryState {})
+        let af3 = std.sync.Shared.new_atomic<bool>(false)
+        let err_resp = marrow.mito_ai.AssistantMessage {
+            api: .OpenAiCompletions, provider: "test", model: "m",
+            stop_reason: .Error, error_message: .Some("overloaded_error"),
+        }
+        let evs3: Vec<SessionEvent> = []
+        let r3_res = run_p5_prompt(mut eng3, "hi", "t1", st3, af3, dummy_model(), [err_resp.clone(), err_resp.clone(), err_resp], mut evs3)
+        assert r3_res.is_ok()
+        let (r3, c3, e3) = st3.with_mutex { s => (s.retry_events.clone(), s.stream_calls, s.agent_end_will_retry.clone()) }
+        assert r3 == ["start:1", "start:2", "end:false"]
+        assert c3 == 3u64
+        assert e3 == [true, true]
+        assert !eng3.is_retrying
+
+        std.sync.Shared.release_mutex(move st)
+        std.sync.Shared.release_atomic(move af)
+        std.sync.Shared.release_mutex(move st2)
+        std.sync.Shared.release_atomic(move af2)
+        std.sync.Shared.release_mutex(move st3)
+        std.sync.Shared.release_atomic(move af3)
+    }
+}
+
+test "prompt_live_with_hooks emits extension message events before public events for queued steer" {
+    provide { std.sys.Host } {
+        let eng = SessionEngine.new(
+            EngineConfig { model: dummy_model() },
+            SessionStore.in_memory("p5-queue-ext", "/tmp", "t0")
+        )
+        eng.steer("queued steer")
+        let st = std.sync.Shared.new_mutex<P5RetryState>(P5RetryState {})
+        let af = std.sync.Shared.new_atomic<bool>(false)
+        let evs: Vec<SessionEvent> = []
+        let r = run_p5_prompt(mut eng, "start", "t1", st, af, dummy_model(), [
+            marrow.mito_ai.AssistantMessage { content: [.Text { text: "first" }], api: .OpenAiCompletions, provider: "test", model: "m", stop_reason: .Stop },
+            marrow.mito_ai.AssistantMessage { content: [.Text { text: "second" }], api: .OpenAiCompletions, provider: "test", model: "m", stop_reason: .Stop },
+        ], mut evs)
+        assert r.is_ok()
+        let order = st.with_mutex { s => s.ext_msg_events.clone() }
+        let ext_start: Option<u64> = .None
+        let pub_start: Option<u64> = .None
+        let ext_end: Option<u64> = .None
+        let pub_end: Option<u64> = .None
+        for i in 0..order.len() {
+            if order[i] == "ext:message_start:user" && ext_start.is_none() { ext_start = .Some(i) }
+            if order[i] == "pub:message_start:user" && i > 1u64 && pub_start.is_none() { pub_start = .Some(i) }
+            if order[i] == "ext:message_end:user" && ext_end.is_none() { ext_end = .Some(i) }
+            if order[i] == "pub:message_end:user" && i > 1u64 && pub_end.is_none() { pub_end = .Some(i) }
+        }
+        assert ext_start is .Some(es) && pub_start is .Some(ps) && es < ps
+        assert ext_end is .Some(ee) && pub_end is .Some(pe) && ee < pe
+        std.sync.Shared.release_mutex(move st)
+        std.sync.Shared.release_atomic(move af)
+    }
+}
+
+test "SessionStore persists v1/v2 migration with firstKeptEntryIndex and keeps read-only discovery untouched" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("p5-mig-persist-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+
+        let v1_path = "${tmp.path()}/v1-comp.jsonl"
+        let v1_body = marrow.mito_ai.join_strs([
+            "{\"type\":\"session\",\"id\":\"v1-comp-id\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/proj\"}",
+            "{\"type\":\"message\",\"timestamp\":\"t1\",\"message\":{\"role\":\"user\",\"content\":\"DROP_ME\",\"timestamp\":1}}",
+            "{\"type\":\"message\",\"timestamp\":\"t2\",\"message\":{\"role\":\"user\",\"content\":\"KEEP_ME\",\"timestamp\":2}}",
+            "{\"type\":\"message\",\"timestamp\":\"t3\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"KEEP_REPLY\"}],\"provider\":\"p\",\"api\":\"openai-completions\",\"model\":\"m\",\"stopReason\":\"stop\",\"timestamp\":3}}",
+            "{\"type\":\"compaction\",\"timestamp\":\"t4\",\"summary\":\"SUM_V1\",\"firstKeptEntryIndex\":2,\"tokensBefore\":10}",
+        ], "\n")
+        let v1_raw = "$v1_body\n"
+        assert (try std.sys.write_text(v1_path, v1_raw)).is_ok()
+
+        // Read-only discovery must not rewrite the v1 file on disk.
+        let ro_list = list_sessions(tmp.path())
+        assert ro_list.len() == 1u64
+        assert ro_list[0].id == "v1-comp-id"
+        assert ((try std.sys.Fs.read_text(v1_path)).ok() ?? "") == v1_raw
+
+        // Writable open persists v3 and converts firstKeptEntryIndex -> firstKeptEntryId.
+        let migrated = SessionStore.open_file(v1_path)?
+        assert migrated.header.version == SESSION_VERSION
+        assert migrated.entries[3].payload is .Compaction { first_kept_entry_id: "mig2", .. }
+
+        let disk_after = (try std.sys.Fs.read_text(v1_path)).ok() ?? ""
+        assert disk_after.contains("\"version\":3")
+        assert disk_after.contains("\"firstKeptEntryId\":\"mig2\"")
+        assert !disk_after.contains("firstKeptEntryIndex")
+
+        // Reopening loads persisted v3 and preserves retained messages only.
+        let reopened = SessionStore.open_file(v1_path)?
+        assert reopened.header.version == SESSION_VERSION
+        let ctx = reopened.build_context_messages(.None)
+        assert ctx.len() == 3u64
+        assert ctx[0] is .User { .. }
+        assert ctx[1] is .User { .. }
+        assert ctx[2] is .Assistant { .. }
+
+        // open_file_lenient also persists v2 -> v3 migration atomically.
+        let v2_path = "${tmp.path()}/v2-hook.jsonl"
+        let v2_raw = "{\"type\":\"session\",\"version\":2,\"id\":\"v2-persist\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/proj\"}\n{\"type\":\"message\",\"id\":\"h1\",\"parentId\":null,\"timestamp\":\"t1\",\"message\":{\"role\":\"hookMessage\",\"customType\":\"n\",\"content\":\"v2-note\",\"display\":true,\"timestamp\":1}}\n"
+        assert (try std.sys.write_text(v2_path, v2_raw)).is_ok()
+        let v2_open = SessionStore.open_file_lenient(v2_path)?
+        assert v2_open.header.version == SESSION_VERSION
+        let v2_disk = (try std.sys.Fs.read_text(v2_path)).ok() ?? ""
+        assert v2_disk.contains("\"version\":3")
+        assert v2_disk.contains("\"type\":\"custom_message\"")
+        assert !v2_disk.contains("\"role\":\"hookMessage\"")
+    }
+}
+
+test "session header discovery charges leading whitespace against 1 MiB cap and rejects first valid non-header record" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("p5-hdr-cap-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+
+        // Leading whitespace alone exceeding 1 MiB must be rejected.
+        let ws_path = "${tmp.path()}/ws-huge.jsonl"
+        let ws = std.bytes.Bytes.with_capacity(1_050_000u64)
+        for _ in 0..1_049_000u64 { ws.push_byte(32u8) }
+        ws.push_str("\n{\"type\":\"session\",\"version\":3,\"id\":\"ws-huge-id\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/proj\"}\n")
+        assert (try std.sys.Fs.write(ws_path, std.bytes.Bytes.into_vec(move ws))).is_ok()
+        assert find_session_by_id(tmp.path(), "ws-huge-id", .Some("/proj")).is_none()
+
+        // Valid header within 1 MiB followed by >1 MiB payload MUST still resolve.
+        let big_body_path = "${tmp.path()}/big-body.jsonl"
+        let bb = std.bytes.Bytes.with_capacity(1_052_000u64)
+        bb.push_str("{\"type\":\"session\",\"version\":3,\"id\":\"big-body-id\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/proj\"}\n")
+        bb.push_str("{\"type\":\"message\",\"id\":\"e1\",\"parentId\":null,\"timestamp\":\"t1\",\"message\":{\"role\":\"user\",\"content\":\"")
+        for _ in 0..1_049_000u64 { bb.push_byte(97u8) }
+        bb.push_str("\",\"timestamp\":1}}\n")
+        assert (try std.sys.Fs.write(big_body_path, std.bytes.Bytes.into_vec(move bb))).is_ok()
+        assert find_session_by_id(tmp.path(), "big-body-id", .Some("/proj")) == .Some(big_body_path.clone())
+
+        // First valid JSON record that is not a session header must reject even if a header follows.
+        let nonhdr_path = "${tmp.path()}/nonhdr-first.jsonl"
+        let nonhdr_raw = "not json\n{\"type\":\"message\",\"id\":\"m1\",\"message\":{\"role\":\"user\",\"content\":\"x\"}}\n{\"type\":\"session\",\"version\":3,\"id\":\"after-nonhdr\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/proj\"}\n"
+        assert (try std.sys.write_text(nonhdr_path, nonhdr_raw)).is_ok()
+        assert find_session_by_id(tmp.path(), "after-nonhdr", .Some("/proj")).is_none()
+        assert (try SessionStore.open_file(nonhdr_path)).is_err()
+        assert (try SessionStore.open_file_lenient(nonhdr_path)).is_err()
+
+        // Header missing string id is a valid non-header record and must reject.
+        let noid_path = "${tmp.path()}/noid.jsonl"
+        let noid_raw = "{\"type\":\"session\",\"version\":3}\n{\"type\":\"session\",\"version\":3,\"id\":\"after-noid\",\"timestamp\":\"t0\",\"cwd\":\"/proj\"}\n"
+        assert (try std.sys.write_text(noid_path, noid_raw)).is_ok()
+        assert find_session_by_id(tmp.path(), "after-noid", .Some("/proj")).is_none()
+        assert (try SessionStore.open_file(noid_path)).is_err()
+
+        // Only ws-huge and nonhdr/noid fail; big-body resolves in list_sessions.
+        let listed = list_sessions(tmp.path())
+        assert listed.len() == 1u64
+        assert listed[0].id == "big-body-id"
+    }
+}
+
+test "compute_engine_retry_delay_ms uses capped exponential backoff and saturates on overflow" {
+    let cfg = EngineConfig {
+        model: dummy_model(),
+        retry_enabled: true,
+        max_retries: 5u32,
+        retry_base_delay_ms: 10u64,
+        retry_max_delay_ms: .Some(35u64),
+    }
+    assert compute_engine_retry_delay_ms(cfg, 1u32) == 10u64
+    assert compute_engine_retry_delay_ms(cfg, 2u32) == 20u64
+    assert compute_engine_retry_delay_ms(cfg, 3u32) == 35u64
+    assert compute_engine_retry_delay_ms(cfg, 4u32) == 35u64
+    assert compute_engine_retry_delay_ms(cfg, 100u32) == 35u64
+
+    let default_cap = EngineConfig {
+        model: dummy_model(),
+        retry_enabled: true,
+        max_retries: 10u32,
+        retry_base_delay_ms: 20_000u64,
+    }
+    assert compute_engine_retry_delay_ms(default_cap, 1u32) == 20_000u64
+    assert compute_engine_retry_delay_ms(default_cap, 2u32) == 40_000u64
+    assert compute_engine_retry_delay_ms(default_cap, 3u32) == 60_000u64
+    assert compute_engine_retry_delay_ms(default_cap, 1000u32) == 60_000u64
+}
+
+test "run_turn_loop clears is_retrying and emits on_auto_retry_end(false) on virtual router error and max_turns" {
+    provide { std.sys.Host } {
+        let phys = marrow.mito_ai.Model {
+            id: "large", name: "Large", api: .OpenAiCompletions, provider: "faux",
+            base_url: "https://capture.invalid/v1", context_window: 50_000u64, max_tokens: 4000u64,
+        }
+        let virt = marrow.mito_ai.Model {
+            id: "auto", name: "Auto", api: .OpenAiCompletions, provider: "router",
+            base_url: "https://capture.invalid/v1", context_window: 1000u64, max_tokens: 1000u64,
+            is_virtual: true,
+        }
+        let eng1 = SessionEngine.new(
+            EngineConfig { model: virt, retry_enabled: true, max_retries: 2u32, retry_base_delay_ms: 1u64 },
+            SessionStore.in_memory("p5-retry-route-err", "/tmp", "t0")
+        )
+        let st1 = std.sync.Shared.new_mutex<P5RetryState>(P5RetryState { fail_route_on_retry: true })
+        let af1 = std.sync.Shared.new_atomic<bool>(false)
+        let evs1: Vec<SessionEvent> = []
+        let r1 = run_p5_prompt(mut eng1, "hi", "t1", st1, af1, phys, [
+            marrow.mito_ai.AssistantMessage {
+                api: .OpenAiCompletions, provider: "faux", model: "large",
+                stop_reason: .Error, error_message: .Some("overloaded_error"),
+            },
+        ], mut evs1)
+        assert r1 is .Ok(.Some(m)) && m.stop_reason == .Error
+        assert !eng1.is_retrying
+        assert eng1.retry_attempt == 0u32
+        let retries1 = st1.with_mutex { s => s.retry_events.clone() }
+        assert retries1 == ["start:1", "end:false"]
+
+        // max_turns reached while retry_in_flight must also clear is_retrying and emit end:false.
+        let eng2 = SessionEngine.new(
+            EngineConfig { model: dummy_model(), max_turns: 1u32, retry_enabled: true, max_retries: 3u32, retry_base_delay_ms: 1u64 },
+            SessionStore.in_memory("p5-retry-max-turns", "/tmp", "t0")
+        )
+        let st2 = std.sync.Shared.new_mutex<P5RetryState>(P5RetryState {})
+        let af2 = std.sync.Shared.new_atomic<bool>(false)
+        let evs2: Vec<SessionEvent> = []
+        let r2 = run_p5_prompt(mut eng2, "hi", "t1", st2, af2, dummy_model(), [
+            marrow.mito_ai.AssistantMessage {
+                api: .OpenAiCompletions, provider: "test", model: "m",
+                stop_reason: .Error, error_message: .Some("overloaded_error"),
+            },
+        ], mut evs2)
+        assert r2 is .Err(.MaxTurnsReached { .. })
+        assert !eng2.is_retrying
+        assert eng2.retry_attempt == 0u32
+        let retries2 = st2.with_mutex { s => s.retry_events.clone() }
+        assert retries2 == ["start:1", "end:false"]
+
+        std.sync.Shared.release_mutex(move st1)
+        std.sync.Shared.release_atomic(move af1)
+        std.sync.Shared.release_mutex(move st2)
+        std.sync.Shared.release_atomic(move af2)
+    }
+}
+
+test "virtual model routes queued steering and follow-up messages as user and omits failed assistant from ctx_override on retry" {
+    provide { std.sys.Host } {
+        let phys = marrow.mito_ai.Model {
+            id: "large", name: "Large", api: .OpenAiCompletions, provider: "faux",
+            base_url: "https://capture.invalid/v1", context_window: 50_000u64, max_tokens: 4000u64,
+        }
+        let virt = marrow.mito_ai.Model {
+            id: "auto", name: "Auto", api: .OpenAiCompletions, provider: "router",
+            base_url: "https://capture.invalid/v1", context_window: 1000u64, max_tokens: 1000u64,
+            is_virtual: true,
+        }
+        let eng = SessionEngine.new(
+            EngineConfig {
+                model: virt,
+                retry_enabled: true,
+                max_retries: 2u32,
+                retry_base_delay_ms: 1u64,
+                tools: [marrow.mito_ai.ToolDef { name: "echo", description: "echo", parameters_schema_json: "{}" }],
+            },
+            SessionStore.in_memory("p5-steer-route-ov", "/tmp", "t0")
+        )
+        eng.steer("steer-user-msg")
+        eng.follow_up("followup-user-msg")
+        let st = std.sync.Shared.new_mutex<P5RetryState>(P5RetryState { provide_ctx_override_once: true })
+        let af = std.sync.Shared.new_atomic<bool>(false)
+        let evs: Vec<SessionEvent> = []
+        let r = run_p5_prompt(mut eng, "initial-user-msg", "t1", st, af, phys, [
+            // Turn 0: initial user message -> Stop (triggers steering delivery for turn 1 with ctx_override active)
+            marrow.mito_ai.AssistantMessage {
+                content: [.Text { text: "first-ok" }],
+                api: .OpenAiCompletions, provider: "faux", model: "large", stop_reason: .Stop,
+            },
+            // Turn 1: steered user message -> retryable Error with partial text
+            marrow.mito_ai.AssistantMessage {
+                content: [.Text { text: "PARTIAL_FAILED_LEAK" }],
+                api: .OpenAiCompletions, provider: "faux", model: "large",
+                stop_reason: .Error, error_message: .Some("overloaded_error"),
+            },
+            // Turn 2: retry turn -> Stop (must NOT see PARTIAL_FAILED_LEAK in request messages!)
+            marrow.mito_ai.AssistantMessage {
+                content: [.Text { text: "retry-ok" }],
+                api: .OpenAiCompletions, provider: "faux", model: "large", stop_reason: .Stop,
+            },
+            // Turn 3: follow-up user message -> Stop
+            marrow.mito_ai.AssistantMessage {
+                content: [.Text { text: "followup-ok" }],
+                api: .OpenAiCompletions, provider: "faux", model: "large", stop_reason: .Stop,
+            },
+        ], mut evs)
+        assert r.is_ok()
+        let (reasons, reqs) = st.with_mutex { s => (s.route_reasons.clone(), s.captured_req_asst_texts.clone()) }
+        assert reasons == ["user", "user", "retry", "user"]
+        assert reqs.len() == 4u64
+        // Request index 2 is the retry turn; it must not contain PARTIAL_FAILED_LEAK.
+        let saw_leak = false
+        for t in reqs[2] {
+            if t.contains("PARTIAL_FAILED_LEAK") { saw_leak = true }
+        }
+        assert !saw_leak
+
+        std.sync.Shared.release_mutex(move st)
+        std.sync.Shared.release_atomic(move af)
+    }
+}
+
+test "SessionStore persists assigned id and parentId for migrated unknown v1 entries kept by compaction" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("p5-unk-mig-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+
+        let v1_path = "${tmp.path()}/v1-unknown-comp.jsonl"
+        let v1_body = marrow.mito_ai.join_strs([
+            "{\"type\":\"session\",\"id\":\"v1-unk-id\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/proj\"}",
+            "{\"type\":\"message\",\"timestamp\":\"t1\",\"message\":{\"role\":\"user\",\"content\":\"DROP_ME\",\"timestamp\":1}}",
+            "{\"type\":\"future_v4\",\"timestamp\":\"t2\",\"extra\":42,\"nested\":{\"keep\":true}}",
+            "{\"type\":\"message\",\"timestamp\":\"t3\",\"message\":{\"role\":\"user\",\"content\":\"CHILD_AFTER_UNKNOWN\",\"timestamp\":3}}",
+            "{\"type\":\"compaction\",\"timestamp\":\"t4\",\"summary\":\"SUM_UNK\",\"firstKeptEntryIndex\":2,\"tokensBefore\":12}",
+        ], "\n")
+        assert (try std.sys.write_text(v1_path, "$v1_body\n")).is_ok()
+
+        let migrated = SessionStore.open_file(v1_path)?
+        assert migrated.header.version == SESSION_VERSION
+        assert migrated.entries[1].id == "mig2"
+        assert migrated.entries[1].parent_id == .Some("mig1")
+        assert migrated.entries[1].payload is .Unknown { entry_type: "future_v4", .. }
+        assert migrated.entries[2].id == "mig3"
+        assert migrated.entries[2].parent_id == .Some("mig2")
+        assert migrated.entries[3].payload is .Compaction { first_kept_entry_id: "mig2", .. }
+
+        let disk_after = (try std.sys.Fs.read_text(v1_path)).ok() ?? ""
+        assert disk_after.contains("\"version\":3")
+        assert disk_after.contains("\"id\":\"mig2\"")
+        assert disk_after.contains("\"parentId\":\"mig1\"")
+        assert disk_after.contains("\"extra\":42")
+        assert disk_after.contains("\"nested\":{\"keep\":true}")
+        assert disk_after.contains("\"id\":\"mig3\"")
+        assert disk_after.contains("\"parentId\":\"mig2\"")
+        assert disk_after.contains("\"firstKeptEntryId\":\"mig2\"")
+
+        let reopened = SessionStore.open_file(v1_path)?
+        assert reopened.header.version == SESSION_VERSION
+        assert reopened.entries.len() == 4u64
+        assert reopened.entries[1].id == "mig2"
+        assert reopened.entries[1].parent_id == .Some("mig1")
+        assert reopened.entries[1].payload is .Unknown { entry_type: "future_v4", .. }
+        assert reopened.entries[2].id == "mig3"
+        assert reopened.entries[2].parent_id == .Some("mig2")
+        assert reopened.entries[3].payload is .Compaction { first_kept_entry_id: "mig2", .. }
+        let chain = reopened.branch_entries(.None)
+        assert chain.len() == 4u64
+        assert chain[0].id == "mig1"
+        assert chain[1].id == "mig2"
+        assert chain[2].id == "mig3"
+        assert chain[3].id == "mig4"
+        let ctx = reopened.build_context_messages(.None)
+        assert ctx.len() == 2u64
+        assert ctx[0] is .User { .. }
+        assert ctx[1] is .User { .. }
+
+        // Unknown entry with empty id and stale parentId must replace both keys without duplicates.
+        let v1_replace_path = "${tmp.path()}/v1-unk-replace.jsonl"
+        let v1_replace_body = marrow.mito_ai.join_strs([
+            "{\"type\":\"session\",\"id\":\"v1-unk-rep\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/proj\"}",
+            "{\"type\":\"message\",\"timestamp\":\"t1\",\"message\":{\"role\":\"user\",\"content\":\"ROOT\",\"timestamp\":1}}",
+            "{\"type\":\"future_v4\",\"id\":\"\",\"parentId\":\"stale\",\"timestamp\":\"t2\",\"flag\":true}",
+        ], "\n")
+        assert (try std.sys.write_text(v1_replace_path, "$v1_replace_body\n")).is_ok()
+        let rep_open = SessionStore.open_file(v1_replace_path)?
+        assert rep_open.entries[1].id == "mig2"
+        assert rep_open.entries[1].parent_id == .Some("mig1")
+        let rep_disk = (try std.sys.Fs.read_text(v1_replace_path)).ok() ?? ""
+        assert !rep_disk.contains("\"stale\"")
+        assert !rep_disk.contains("\"id\":\"\"")
+        let rep_reopen = SessionStore.open_file(v1_replace_path)?
+        assert rep_reopen.branch_entries(.None).len() == 2u64
+        assert rep_reopen.entries[1].id == "mig2"
+        assert rep_reopen.entries[1].parent_id == .Some("mig1")
+        assert rep_reopen.entries[1].payload is .Unknown { entry_type: "future_v4", .. }
+    }
+}
+
+test "parse_entry_line and SessionStore reject malformed JSONL lines with trailing tokens or junk" {
+    let valid_entry = "{\"type\":\"message\",\"id\":\"e1\",\"parentId\":null,\"timestamp\":\"t1\",\"message\":{\"role\":\"user\",\"content\":\"ok\",\"timestamp\":1}}"
+    let second_entry = "{\"type\":\"message\",\"id\":\"e2\",\"parentId\":null,\"timestamp\":\"t2\",\"message\":{\"role\":\"user\",\"content\":\"two\",\"timestamp\":2}}"
+    let valid_header = "{\"type\":\"session\",\"version\":3,\"id\":\"s1\",\"timestamp\":\"t0\",\"cwd\":\"/proj\"}"
+
+    assert (try parse_entry_line(valid_entry, 1u64)).is_ok()
+    assert (try parse_entry_line("$valid_entry garbage", 1u64)).is_err()
+    assert (try parse_entry_line("$valid_entry$second_entry", 1u64)).is_err()
+    assert (try parse_entry_line("$valid_entry 123", 1u64)).is_err()
+    assert (try parse_header_line("$valid_header trailing", 1u64)).is_err()
+    assert (try parse_header_line("$valid_header{}", 1u64)).is_err()
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("p5-trailing-junk-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+
+        let p = "${tmp.path()}/trailing.jsonl"
+        let third_entry = "{\"type\":\"message\",\"id\":\"e3\",\"parentId\":\"e1\",\"timestamp\":\"t3\",\"message\":{\"role\":\"user\",\"content\":\"after\",\"timestamp\":3}}"
+        let raw = "$valid_header\n$valid_entry\n$second_entry garbage\n$third_entry\n"
+        assert (try std.sys.write_text(p, raw)).is_ok()
+
+        let store = SessionStore.open_file(p)?
+        assert store.entries.len() == 2u64
+        assert store.entries[0].id == "e1"
+        assert store.entries[1].id == "e3"
+
+        let tail_path = "${tmp.path()}/trailing-tail.jsonl"
+        let tail_raw = "$valid_header\n$valid_entry\n$second_entry$third_entry\n"
+        assert (try std.sys.write_text(tail_path, tail_raw)).is_ok()
+        let tail_store = SessionStore.open_file(tail_path)?
+        assert tail_store.entries.len() == 1u64
+        assert tail_store.entries[0].id == "e1"
+        let repaired = (try std.sys.Fs.read_text(tail_path)).ok() ?? ""
+        assert !repaired.contains("\"id\":\"e2\"")
+        assert !repaired.contains("\"id\":\"e3\"")
+    }
+}
+
+test "run_actionable_run clears retry state and emits on_auto_retry_end(false) on MaxTurnsReached" {
+    provide { std.sys.Host } {
+        let eng = SessionEngine.new(
+            EngineConfig {
+                model: dummy_model(),
+                max_turns: 1u32,
+                retry_enabled: true,
+                max_retries: 3u32,
+                retry_base_delay_ms: 1u64,
+            },
+            SessionStore.in_memory("p5-actionable-max-turns", "/tmp", "t0")
+        )
+        let st = std.sync.Shared.new_mutex<P5RetryState>(P5RetryState {})
+        let af = std.sync.Shared.new_atomic<bool>(false)
+        let st_t = st.share()
+        let st_h = st.share()
+        let st_o = st.share()
+        let af_s = af.share()
+        let af_h = af.share()
+        let evs: Vec<SessionEvent> = []
+        let (res, streaming_after) = provide {
+            P5AbortFlag(af_s),
+            P5Transport(st_t, [marrow.mito_ai.AssistantMessage {
+                api: .OpenAiCompletions, provider: "test", model: "m",
+                stop_reason: .Error, error_message: .Some("overloaded_error"),
+            }]),
+            P5NoopQueues(),
+            P5Hooks(st_h, af_h, dummy_model()),
+            P5ToolRunner(),
+            P5Observer(st_o)
+        } {
+            let r = eng.prompt_with_options("hi", PromptOptions {}, [], [], "t1", mut evs)
+            (r, eng.is_streaming_active())
+        }
+        std.sync.Shared.release_mutex(move st_t)
+        std.sync.Shared.release_mutex(move st_h)
+        std.sync.Shared.release_mutex(move st_o)
+        std.sync.Shared.release_atomic(move af_s)
+        std.sync.Shared.release_atomic(move af_h)
+
+        assert res is .Err(.Engine { err: .MaxTurnsReached { turns: 1u32 } })
+        assert !eng.is_retrying
+        assert eng.retry_attempt == 0u32
+        assert !streaming_after
+        let retries = st.with_mutex { s => s.retry_events.clone() }
+        assert retries == ["start:1", "end:false"]
+
+        std.sync.Shared.release_mutex(move st)
+        std.sync.Shared.release_atomic(move af)
+    }
+}

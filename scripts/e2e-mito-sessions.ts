@@ -4651,6 +4651,651 @@ async function main() {
       }
       return "tool metadata and read result reached both follow-up requests";
     });
+
+    // ======================================================================
+    // Phase 5: File-ops/migration, settings merge/BOM, model resolution,
+    //          queue/retry RPC events, system prompt sections & tree nav
+    // ======================================================================
+
+    await runScenario("147. --session opens file with leading blank and malformed lines without rewriting", async (env) => {
+      const path = join(env.sessionsDir, "leading-junk.jsonl");
+      const raw = [
+        "",
+        "  ",
+        "not json",
+        "{broken json",
+        JSON.stringify({ type: "session", version: 3, id: "lead-147", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "user", content: "LEAD_BEFORE", timestamp: 1 } }),
+        JSON.stringify({ type: "message", id: "e2", parentId: "e1", timestamp: "t2", message: { role: "assistant", content: [{ type: "text", text: "LEAD_REPLY" }], provider: "s9-oai", api: "openai-completions", model: "mock-model", stopReason: "stop", timestamp: 2 } }),
+      ].join("\n") + "\n";
+      writeFileSync(path, raw, "utf8");
+      mock.setTurns([{ text: "LEAD_OK" }]);
+      const res = await runMito(bin, [...sessionArgs(path), "--print", "LEAD_AFTER"], env);
+      assert(res.code === 0, res.stderr || res.stdout);
+      const wire = requestMessagesJson(mock.requests[0]);
+      assert(wire.includes("LEAD_BEFORE") && wire.includes("LEAD_REPLY"), wire.slice(0, 400));
+      assert(readFileSync(path, "utf8").startsWith("\n  \nnot json\n{broken json\n"), "leading prefix was rewritten");
+      return "leading blank/malformed lines skipped and preserved";
+    });
+
+    await runScenario("148. --session persists v1->v3 migration to disk and maps compaction firstKeptEntryIndex across reopen", async (env) => {
+      const path = join(env.sessionsDir, "v1-migrate.jsonl");
+      const raw = [
+        JSON.stringify({ type: "session", id: "v1-148", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "message", timestamp: "t1", message: { role: "user", content: "V1_DROPPED", timestamp: 1 } }),
+        JSON.stringify({ type: "message", timestamp: "t2", message: { role: "user", content: "V1_KEPT", timestamp: 2 } }),
+        JSON.stringify({ type: "message", timestamp: "t3", message: { role: "assistant", content: [{ type: "text", text: "V1_SECOND" }], provider: "s9-oai", api: "openai-completions", model: "mock-model", stopReason: "stop", timestamp: 3 } }),
+        JSON.stringify({ type: "compaction", timestamp: "t4", summary: "V1_SUMMARY", firstKeptEntryIndex: 2, tokensBefore: 42 }),
+      ].join("\n") + "\n";
+      writeFileSync(path, raw, "utf8");
+      mock.setTurns([{ text: "V1_OK" }, { text: "V1_REOPEN_OK" }]);
+      const rpc1 = new RpcClient(bin, [...sessionArgs(path), "--mode", "rpc"], env);
+      try {
+        rpc1.send({ id: "ent", type: "get_entries" });
+        const entResp = await rpc1.waitForResponse("ent");
+        assert(entResp.success === true, JSON.stringify(entResp));
+        const entries = (entResp.data as { entries: Record<string, unknown>[] }).entries;
+        assert(entries.length === 4, `expected 4 entries, got ${entries.length}`);
+        assert(entries[0].id === "mig1" && entries[0].parentId === null, JSON.stringify(entries[0]));
+        assert(entries[1].id === "mig2" && entries[1].parentId === "mig1", JSON.stringify(entries[1]));
+        assert(entries[2].id === "mig3" && entries[2].parentId === "mig2", JSON.stringify(entries[2]));
+        assert(entries[3].id === "mig4" && entries[3].parentId === "mig3", JSON.stringify(entries[3]));
+        assert(entries[3].type === "compaction" && entries[3].firstKeptEntryId === "mig2", JSON.stringify(entries[3]));
+        rpc1.send({ id: "p1", type: "prompt", message: "V1_NEXT" });
+        assert((await rpc1.waitForResponse("p1")).success === true, "p1 failed");
+        await rpc1.waitFor((ev) => ev.type === "agent_end", "v1 end");
+        const wire1 = requestMessagesJson(mock.requests[0]);
+        assert(wire1.includes("V1_SUMMARY") && wire1.includes("V1_KEPT") && wire1.includes("V1_SECOND"), wire1.slice(0, 500));
+        assert(!wire1.includes("V1_DROPPED"), `dropped entry leaked: ${wire1.slice(0, 500)}`);
+      } finally {
+        assert((await rpc1.close()) === 0, rpc1.stderr);
+      }
+
+      const persisted = readSession(path);
+      assert(persisted.header.version === 3, `expected persisted version 3, got ${JSON.stringify(persisted.header)}`);
+      assert(persisted.entries[3].type === "compaction" && persisted.entries[3].firstKeptEntryId === "mig2", JSON.stringify(persisted.entries[3]));
+      assert(!persisted.raw.includes("firstKeptEntryIndex"), "firstKeptEntryIndex should be replaced on disk");
+
+      const res2 = await runMito(bin, [...sessionArgs(path), "--print", "V1_REOPEN"], env);
+      assert(res2.code === 0, res2.stderr || res2.stdout);
+      const wire2 = requestMessagesJson(mock.requests[1]);
+      assert(wire2.includes("V1_SUMMARY") && wire2.includes("V1_KEPT") && wire2.includes("V1_SECOND"), wire2.slice(0, 500));
+      assert(!wire2.includes("V1_DROPPED"), `dropped entry leaked on reopen: ${wire2.slice(0, 500)}`);
+      return "v1 migration persisted as v3 with firstKeptEntryId=mig2 and replayed identically across reopen";
+    });
+
+    await runScenario("149. --session migrates v2 hookMessage entry to custom_message", async (env) => {
+      const path = join(env.sessionsDir, "v2-hook.jsonl");
+      const raw = [
+        JSON.stringify({ type: "session", version: 2, id: "v2-149", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "message", id: "h1", parentId: null, timestamp: "t1", message: { role: "hookMessage", customType: "hook-note", content: "HOOK_V2_TEXT", display: true, timestamp: 1 } }),
+        JSON.stringify({ type: "message", id: "u1", parentId: "h1", timestamp: "t2", message: { role: "user", content: "AFTER_HOOK", timestamp: 2 } }),
+      ].join("\n") + "\n";
+      writeFileSync(path, raw, "utf8");
+      mock.setTurns([{ text: "HOOK_OK" }]);
+      const rpc = new RpcClient(bin, [...sessionArgs(path), "--mode", "rpc"], env);
+      try {
+        rpc.send({ id: "ent", type: "get_entries" });
+        const entResp = await rpc.waitForResponse("ent");
+        assert(entResp.success === true, JSON.stringify(entResp));
+        const entries = (entResp.data as { entries: Record<string, unknown>[] }).entries;
+        assert(entries[0].type === "custom_message", JSON.stringify(entries[0]));
+        assert(entries[0].content === "HOOK_V2_TEXT", JSON.stringify(entries[0]));
+        rpc.send({ id: "p1", type: "prompt", message: "CHECK_HOOK" });
+        assert((await rpc.waitForResponse("p1")).success === true, "p1 failed");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "hook end");
+        assert(requestMessagesJson(mock.requests[0]).includes("HOOK_V2_TEXT"), "migrated hookMessage missing on wire");
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      return "v2 hookMessage migrated to custom_message and replayed";
+    });
+
+    await runScenario("150. v3 session preserves hookMessage unmigrated", async (env) => {
+      const path = join(env.sessionsDir, "v3-hook.jsonl");
+      const raw = [
+        JSON.stringify({ type: "session", version: 3, id: "v3-150", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "message", id: "h1", parentId: null, timestamp: "t1", message: { role: "hookMessage", content: "STAY_RAW", timestamp: 1 } }),
+      ].join("\n") + "\n";
+      writeFileSync(path, raw, "utf8");
+      const rpc = new RpcClient(bin, [...sessionArgs(path), "--mode", "rpc"], env);
+      try {
+        rpc.send({ id: "ent", type: "get_entries" });
+        const entResp = await rpc.waitForResponse("ent");
+        assert(entResp.success === true, JSON.stringify(entResp));
+        const entries = (entResp.data as { entries: Record<string, unknown>[] }).entries;
+        assert(entries.length === 1 && entries[0].type !== "custom_message", JSON.stringify(entries[0]));
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      return "v3 hookMessage kept unmigrated";
+    });
+
+    await runScenario("151. --session <id> resolves session with leading malformed lines", async (env) => {
+      const path = join(env.sessionsDir, "prefixed-id.jsonl");
+      writeFileSync(
+        path,
+        "garbage\n{broken\n" +
+          JSON.stringify({ type: "session", version: 3, id: "pref-id-151", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }) + "\n" +
+          JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "user", content: "PREF_FOUND", timestamp: 1 } }) + "\n",
+        "utf8",
+      );
+      mock.setTurns([{ text: "OK_151" }]);
+      const res = await runMito(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--session-dir", env.sessionsDir, "--session", "pref-id-151", "--print", "PING"]), env);
+      assert(res.code === 0, res.stderr || res.stdout);
+      assert(requestMessagesJson(mock.requests[0]).includes("PREF_FOUND"), "did not reopen prefixed session by id");
+      return "session ID lookup skipped malformed prefix";
+    });
+
+    await runScenario("152. --session <id> skips oversized corrupt file (>1 MiB) and opens valid sibling", async (env) => {
+      const huge = join(env.sessionsDir, "aaa-huge.jsonl");
+      writeFileSync(huge, "x".repeat(1_049_000) + "\n" + JSON.stringify({ type: "session", version: 3, id: "huge-152", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }) + "\n", "utf8");
+      const valid = join(env.sessionsDir, "zzz-valid.jsonl");
+      writeFileSync(
+        valid,
+        JSON.stringify({ type: "session", version: 3, id: "valid-152", timestamp: "2026-12-31T00:00:01Z", cwd: env.cwd }) + "\n" +
+          JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "user", content: "SIBLING_152", timestamp: 1 } }) + "\n",
+        "utf8",
+      );
+      mock.setTurns([{ text: "OK_152" }]);
+      const miss = await runMito(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--session-dir", env.sessionsDir, "--session", "huge-152", "--print", "PING"]), env);
+      assert(miss.code !== 0, "oversized header beyond scan limit should not resolve by id");
+      const hit = await runMito(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--session-dir", env.sessionsDir, "--session", "valid-152", "--print", "PING"]), env);
+      assert(hit.code === 0, hit.stderr || hit.stdout);
+      assert(requestMessagesJson(mock.requests[0]).includes("SIBLING_152"), "valid sibling not opened");
+      return "oversized corrupt file skipped; valid sibling resolved";
+    });
+
+    await runScenario("153. --continue discovery does not mutate older file missing trailing newline", async (env) => {
+      const older = join(env.sessionsDir, "older-nonl.jsonl");
+      const olderRaw =
+        JSON.stringify({ type: "session", version: 3, id: "old-nonl-153", timestamp: "2026-12-30T00:00:00Z", cwd: env.cwd }) + "\n" +
+        JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "2026-12-30T00:00:01Z", message: { role: "user", content: "OLD_NONL", timestamp: 1 } });
+      writeFileSync(older, olderRaw, "utf8");
+      const newer = join(env.sessionsDir, "newer.jsonl");
+      writeFileSync(
+        newer,
+        JSON.stringify({ type: "session", version: 3, id: "new-153", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }) + "\n" +
+          JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "2026-12-31T00:00:01Z", message: { role: "user", content: "NEW_153", timestamp: 2 } }) + "\n",
+        "utf8",
+      );
+      mock.setTurns([{ text: "OK_153" }]);
+      const res = await runMito(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--session-dir", env.sessionsDir, "--continue", "--print", "NEXT"]), env);
+      assert(res.code === 0, res.stderr || res.stdout);
+      assert(requestMessagesJson(mock.requests[0]).includes("NEW_153"), "did not continue newest");
+      assert(readFileSync(older, "utf8") === olderRaw, "read-only discovery mutated older session file");
+      return "read-only listing left non-selected file untouched";
+    });
+
+    await runScenario("154. --session repairs missing trailing newline and appends cleanly", async (env) => {
+      const path = join(env.sessionsDir, "nonl-open.jsonl");
+      const raw =
+        JSON.stringify({ type: "session", version: 3, id: "nonl-154", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }) + "\n" +
+        JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "user", content: "FIRST_154", timestamp: 1 } });
+      writeFileSync(path, raw, "utf8");
+      mock.setTurns([{ text: "SECOND_154" }]);
+      const res = await runMito(bin, [...sessionArgs(path), "--print", "FOLLOW_154"], env);
+      assert(res.code === 0, res.stderr || res.stdout);
+      const after = readSession(path);
+      assert(after.raw.endsWith("\n"), "missing trailing newline");
+      assert(after.entries.some((e) => entryMessageText(e) === "FIRST_154"), "lost first entry");
+      assert(after.entries.some((e) => entryMessageText(e) === "FOLLOW_154"), "missing appended entry");
+      return "missing newline repaired and new turn appended cleanly";
+    });
+
+    await runScenario("155. --session skips corrupt interior JSONL line like upstream Pi and keeps valid entries", async (env) => {
+      const path = join(env.sessionsDir, "interior-bad.jsonl");
+      const raw = [
+        JSON.stringify({ type: "session", version: 3, id: "int-155", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        "{interior-corrupt-json",
+        JSON.stringify({ type: "message", id: "e2", parentId: null, timestamp: "t2", message: { role: "user", content: "AFTER", timestamp: 2 } }),
+      ].join("\n") + "\n";
+      writeFileSync(path, raw, "utf8");
+      mock.setTurns([{ text: "INTERIOR_SKIP_OK" }]);
+      const res = await runMito(bin, [...sessionArgs(path), "--print", "AFTER_BAD"], env);
+      assert(res.code === 0, res.stderr || res.stdout);
+      assert(requestMessagesJson(mock.requests[0]).includes("AFTER"), "valid entry after corrupt interior line missing on wire");
+      assert(readFileSync(path, "utf8").startsWith(raw), "existing corrupt interior line was rewritten");
+      return "interior malformed line skipped cleanly while valid entries replayed";
+    });
+
+    await runScenario("156. RPC set_session_name allows reopening via --session <name>", async (env) => {
+      const path = join(env.sessionsDir, "named-156.jsonl");
+      mock.setTurns([{ text: "NAMED_REPLY" }, { text: "REOPENED_REPLY" }]);
+      const rpc = new RpcClient(bin, [...sessionArgs(path), "--mode", "rpc"], env);
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "NAMED_MARKER" });
+        assert((await rpc.waitForResponse("p1")).success === true, "p1 failed");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "named end");
+        rpc.send({ id: "rn", type: "set_session_name", name: "alpha-release-156" });
+        assert((await rpc.waitForResponse("rn")).success === true, "rename failed");
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      const res = await runMito(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--session-dir", env.sessionsDir, "--session", "alpha-release-156", "--print", "CHECK_NAME"]), env);
+      assert(res.code === 0, res.stderr || res.stdout);
+      assert(requestMessagesJson(mock.requests[1]).includes("NAMED_MARKER"), "did not resolve session by name");
+      return "renamed session reopened by display name";
+    });
+
+    await runScenario("157. global settings default model/provider persist with partial project thinking override", async (env) => {
+      const path = join(env.sessionsDir, "merge-157.jsonl");
+      writeFileSync(
+        join(env.agentDir, "settings.json"),
+        JSON.stringify(defaultSettingsObj({ defaultProvider: "s9-oai", defaultModel: "reasoning-model", defaultThinkingLevel: "low" })),
+        "utf8",
+      );
+      writeProjectSettings(env, { defaultThinkingLevel: "high" });
+      mock.setTurns([{ text: "MERGE_157_OK" }]);
+      const res = await runMito(bin, [...noTools(), "--approve", "--session", path, "--print", "MERGE_157"], env);
+      assert(res.code === 0, res.stderr || res.stdout);
+      assert(mock.requests[0].body.model === "reasoning-model", String(mock.requests[0].body.model));
+      assert(mock.requests[0].body.reasoning_effort === "high", String(mock.requests[0].body.reasoning_effort));
+      const entries = readSession(path).entries;
+      assert(entries.some((e) => e.type === "model_change" && e.modelId === "reasoning-model"), "missing model_change");
+      assert(entries.some((e) => e.type === "thinking_level_change" && e.thinkingLevel === "high"), "missing thinking_level_change");
+      return "global model/provider retained while trusted project overrode thinking level";
+    });
+
+    await runScenario("158. global settings with notices/retry/enabledModels load cleanly alongside project overrides", async (env) => {
+      writeFileSync(
+        join(env.agentDir, "settings.json"),
+        JSON.stringify(defaultSettingsObj({
+          defaultProvider: "s9-oai",
+          defaultModel: "mock-model",
+          autoCompact: false,
+          enabledModels: ["s9-oai/mock-model", "s9-oai/reasoning-model"],
+          retry: { enabled: true, maxRetries: 2, baseDelayMs: 5 },
+          notices: { cacheMisses: false },
+        })),
+        "utf8",
+      );
+      writeProjectSettings(env, { defaultModel: "reasoning-model", defaultThinkingLevel: "medium" });
+      mock.setTurns([{ text: "PROJ_158_OK" }]);
+      const res = await runMito(bin, [...noTools(), "--approve", "--print", "PROJ_158"], env);
+      assert(res.code === 0, res.stderr || res.stdout);
+      assert(mock.requests[0].body.model === "reasoning-model", String(mock.requests[0].body.model));
+      assert(mock.requests[0].body.reasoning_effort === "medium", String(mock.requests[0].body.reasoning_effort));
+      return "nested settings objects preserved while trusted project overrides applied";
+    });
+
+    await runScenario("159. --no-approve ignores project settings.json and retains global defaults", async (env) => {
+      writeFileSync(
+        join(env.agentDir, "settings.json"),
+        JSON.stringify(defaultSettingsObj({ defaultProvider: "s9-oai", defaultModel: "mock-model", defaultThinkingLevel: "off" })),
+        "utf8",
+      );
+      writeProjectSettings(env, { defaultModel: "reasoning-model", defaultThinkingLevel: "high" });
+      mock.setTurns([{ text: "NO_APPROVE_OK" }]);
+      const res = await runMito(bin, [...noTools(), "--no-approve", "--print", "UNTRUSTED"], env);
+      assert(res.code === 0, res.stderr || res.stdout);
+      assert(mock.requests[0].body.model === "mock-model", String(mock.requests[0].body.model));
+      assert(mock.requests[0].body.reasoning_effort === undefined, String(mock.requests[0].body.reasoning_effort));
+      return "project settings skipped under --no-approve";
+    });
+
+    await runScenario("160. CLI --thinking overrides both global and trusted project defaults", async (env) => {
+      writeFileSync(
+        join(env.agentDir, "settings.json"),
+        JSON.stringify(defaultSettingsObj({ defaultProvider: "s9-oai", defaultModel: "reasoning-model", defaultThinkingLevel: "low" })),
+        "utf8",
+      );
+      writeProjectSettings(env, { defaultThinkingLevel: "medium" });
+      mock.setTurns([{ text: "CLI_THINK_OK" }]);
+      const res = await runMito(bin, [...noTools(), "--approve", "--thinking", "high", "--print", "THINK_OVERRIDE"], env);
+      assert(res.code === 0, res.stderr || res.stdout);
+      assert(mock.requests[0].body.reasoning_effort === "high", String(mock.requests[0].body.reasoning_effort));
+      return "CLI --thinking took precedence over global and project";
+    });
+
+    await runScenario("161. CLI --model overrides both global and trusted project defaultModel", async (env) => {
+      writeFileSync(
+        join(env.agentDir, "settings.json"),
+        JSON.stringify(defaultSettingsObj({ defaultProvider: "s9-oai", defaultModel: "reasoning-model", defaultThinkingLevel: "off" })),
+        "utf8",
+      );
+      writeProjectSettings(env, { defaultModel: "reasoning-model" });
+      mock.setTurns([{ text: "CLI_MODEL_OK" }]);
+      const res = await runMito(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--approve", "--print", "MODEL_OVERRIDE"]), env);
+      assert(res.code === 0, res.stderr || res.stdout);
+      assert(mock.requests[0].body.model === "mock-model", String(mock.requests[0].body.model));
+      return "CLI --model took precedence over global and project";
+    });
+
+    await runScenario("162. global settings.json sessionDir controls persisted session location", async (env) => {
+      const customDir = join(env.root, "global-sessions");
+      writeFileSync(
+        join(env.agentDir, "settings.json"),
+        JSON.stringify(defaultSettingsObj({ defaultProvider: "s9-oai", defaultModel: "mock-model", sessionDir: customDir })),
+        "utf8",
+      );
+      mock.setTurns([{ text: "SESS_DIR_GLOBAL_OK" }]);
+      const res = await runMito(bin, [...noTools(), "--print", "GLOBAL_DIR"], env);
+      assert(res.code === 0, res.stderr || res.stdout);
+      assert(walkFiles(customDir, ".jsonl").length === 1, `expected 1 session in ${customDir}`);
+      return "session persisted into global settings.sessionDir";
+    });
+
+    await runScenario("163. trusted project settings.json sessionDir overrides global sessionDir", async (env) => {
+      const globalDir = join(env.root, "g-sess-163");
+      const projDir = join(env.root, "p-sess-163");
+      writeFileSync(
+        join(env.agentDir, "settings.json"),
+        JSON.stringify(defaultSettingsObj({ defaultProvider: "s9-oai", defaultModel: "mock-model", sessionDir: globalDir })),
+        "utf8",
+      );
+      writeProjectSettings(env, { sessionDir: projDir });
+      mock.setTurns([{ text: "SESS_DIR_PROJ_OK" }]);
+      const res = await runMito(bin, [...noTools(), "--approve", "--print", "PROJ_DIR"], env);
+      assert(res.code === 0, res.stderr || res.stdout);
+      assert(walkFiles(projDir, ".jsonl").length === 1, `expected 1 session in ${projDir}`);
+      assert(existsSync(globalDir) ? walkFiles(globalDir, ".jsonl").length === 0 : true, "should not write to global dir");
+      return "trusted project sessionDir overrode global sessionDir";
+    });
+
+    await runScenario("164. settings.json with unknown extension keys loads cleanly", async (env) => {
+      writeFileSync(
+        join(env.agentDir, "settings.json"),
+        JSON.stringify(defaultSettingsObj({ defaultProvider: "s9-oai", defaultModel: "mock-model", customExtensionFlag: { nested: [1, 2, 3] } })),
+        "utf8",
+      );
+      mock.setTurns([{ text: "EXT_KEYS_OK" }]);
+      const res = await runMito(bin, [...noTools(), "--print", "EXT_KEYS"], env);
+      assert(res.code === 0 && res.stdout.includes("EXT_KEYS_OK"), res.stderr || res.stdout);
+      return "unknown extension settings ignored without error";
+    });
+
+    await runScenario("165. provider/model:high suffix sets reasoning_effort=high on live wire", async (env) => {
+      mock.setTurns([{ text: "SUFFIX_HIGH_OK" }]);
+      const res = await runMito(bin, [...noTools(), "--model", "s9-oai/reasoning-model:high", "--print", "SUFFIX_HI"], env);
+      assert(res.code === 0, res.stderr || res.stdout);
+      assert(mock.requests[0].body.model === "reasoning-model", String(mock.requests[0].body.model));
+      assert(mock.requests[0].body.reasoning_effort === "high", String(mock.requests[0].body.reasoning_effort));
+      return "provider/model:high resolved model and reasoning effort";
+    });
+
+    await runScenario("166. provider/model:off overrides high defaultThinkingLevel in settings", async (env) => {
+      writeFileSync(
+        join(env.agentDir, "settings.json"),
+        JSON.stringify(defaultSettingsObj({ defaultProvider: "s9-oai", defaultModel: "reasoning-model", defaultThinkingLevel: "high" })),
+        "utf8",
+      );
+      mock.setTurns([{ text: "SUFFIX_OFF_OK" }]);
+      const res = await runMito(bin, [...noTools(), "--model", "s9-oai/reasoning-model:off", "--print", "SUFFIX_OFF"], env);
+      assert(res.code === 0, res.stderr || res.stdout);
+      assert(mock.requests[0].body.reasoning_effort === undefined, String(mock.requests[0].body.reasoning_effort));
+      return "explicit :off suffix overrode settings defaultThinkingLevel";
+    });
+
+    await runScenario("167. RPC set_model switches wire model and records model_change", async (env) => {
+      const path = join(env.sessionsDir, "switch-model.jsonl");
+      mock.setTurns([{ text: "M1" }, { text: "M2" }]);
+      const rpc = new RpcClient(bin, [...sessionArgs(path), "--mode", "rpc"], env);
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "FIRST_MODEL" });
+        assert((await rpc.waitForResponse("p1")).success === true, "p1 failed");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "m1 end");
+        rpc.send({ id: "sm", type: "set_model", provider: "s9-oai", modelId: "reasoning-model" });
+        assert((await rpc.waitForResponse("sm")).success === true, "set_model failed");
+        rpc.send({ id: "p2", type: "prompt", message: "SECOND_MODEL" });
+        assert((await rpc.waitForResponse("p2")).success === true, "p2 failed");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "m2 end");
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      assert(mock.requests[0].body.model === "mock-model", String(mock.requests[0].body.model));
+      assert(mock.requests[1].body.model === "reasoning-model", String(mock.requests[1].body.model));
+      const mc = readSession(path).entries.filter((e) => e.type === "model_change");
+      assert(mc.length === 2 && mc[0].modelId === "mock-model" && mc[1].modelId === "reasoning-model", JSON.stringify(mc));
+      return "wire model switched and model_change entries recorded";
+    });
+
+    await runScenario("168. RPC get_available_models lists configured models without mutating session", async (env) => {
+      const path = join(env.sessionsDir, "avail-models.jsonl");
+      const rpc = new RpcClient(bin, [...sessionArgs(path), "--mode", "rpc"], env);
+      try {
+        rpc.send({ id: "gm", type: "get_available_models" });
+        const resp = await rpc.waitForResponse("gm");
+        assert(resp.success === true, JSON.stringify(resp));
+        const models = (resp.data as { models: Record<string, unknown>[] }).models;
+        assert(models.some((m) => m.id === "mock-model") && models.some((m) => m.id === "reasoning-model"), JSON.stringify(models));
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      assert(!existsSync(path), "get_available_models must not create session file");
+      return "available models listed with zero disk writes";
+    });
+
+    await runScenario("169. RPC busy prompt with streamingBehavior=followUp waits until turn ends", async (env) => {
+      const gate = makeGate();
+      mock.setTurns([{ text: "FIRST_169", hold: gate.hold }, { text: "FOLLOW_169" }]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc"]), env);
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "START_169" });
+        await gate.entered;
+        rpc.send({ id: "p2", type: "prompt", message: "QUEUED_FOLLOW_169", streamingBehavior: "followUp" });
+        assert((await rpc.waitForResponse("p2")).success === true, "followUp enqueue failed");
+        gate.release();
+        await rpc.waitFor((ev) => ev.type === "agent_settled", "settled 169", 15_000);
+        assert(mock.requests.length === 2, `expected 2 requests, got ${mock.requests.length}`);
+        assert(!requestMessagesJson(mock.requests[0]).includes("QUEUED_FOLLOW_169"), "followUp leaked into first request");
+        assert(requestMessagesJson(mock.requests[1]).includes("QUEUED_FOLLOW_169"), "followUp missing from second request");
+      } finally {
+        gate.release();
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      return "streamingBehavior=followUp delivered cleanly on next turn";
+    });
+
+    await runScenario("170. RPC steer during active stream emits message_start and message_end", async (env) => {
+      const gate = makeGate();
+      mock.setTurns([{ text: "FIRST_170", hold: gate.hold }, { text: "STEERED_170" }]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc"]), env);
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "START_170" });
+        await gate.entered;
+        rpc.send({ id: "st", type: "steer", message: "STEER_PAYLOAD_170" });
+        assert((await rpc.waitForResponse("st")).success === true, "steer failed");
+        gate.release();
+        await rpc.waitFor((ev) => ev.type === "agent_settled", "settled 170", 15_000);
+        const userStarts = rpc.transcript.filter((ev) => ev.type === "message_start" && (ev.message as Record<string, unknown>)?.role === "user");
+        const userEnds = rpc.transcript.filter((ev) => ev.type === "message_end" && (ev.message as Record<string, unknown>)?.role === "user");
+        assert(userStarts.length >= 2 && userEnds.length >= 2, `expected >=2 user start/end events, got ${userStarts.length}/${userEnds.length}`);
+        assert(requestMessagesJson(mock.requests[1]).includes("STEER_PAYLOAD_170"), "steer missing on wire");
+      } finally {
+        gate.release();
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      return "queued steer delivered with matching user message_start/message_end";
+    });
+
+    await runScenario("171. RPC set_steering_mode rejects invalid mode without altering current mode", async (env) => {
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc"]), env);
+      try {
+        rpc.send({ id: "ok", type: "set_steering_mode", mode: "all" });
+        assert((await rpc.waitForResponse("ok")).success === true, "valid set_steering_mode failed");
+        rpc.send({ id: "bad", type: "set_steering_mode", mode: "random" });
+        assert((await rpc.waitForResponse("bad")).success === false, "invalid mode should fail");
+        rpc.send({ id: "st", type: "get_state" });
+        const st = await rpc.waitForResponse("st");
+        assert((st.data as { steeringMode: string }).steeringMode === "all", JSON.stringify(st.data));
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      return "invalid steeringMode rejected; prior mode retained";
+    });
+
+    await runScenario("172. RPC set_follow_up_mode rejects invalid mode without altering current mode", async (env) => {
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc"]), env);
+      try {
+        rpc.send({ id: "ok", type: "set_follow_up_mode", mode: "all" });
+        assert((await rpc.waitForResponse("ok")).success === true, "valid set_follow_up_mode failed");
+        rpc.send({ id: "bad", type: "set_follow_up_mode", mode: "later" });
+        assert((await rpc.waitForResponse("bad")).success === false, "invalid mode should fail");
+        rpc.send({ id: "st", type: "get_state" });
+        const st = await rpc.waitForResponse("st");
+        assert((st.data as { followUpMode: string }).followUpMode === "all", JSON.stringify(st.data));
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      return "invalid followUpMode rejected; prior mode retained";
+    });
+
+    await runScenario("173. RPC HTTP 401 non-retryable error persists stopReason=error in 1 request", async (env) => {
+      const path = join(env.sessionsDir, "http-401.jsonl");
+      mock.setTurns([{ httpStatus: 401, httpBody: JSON.stringify({ error: { message: "invalid_api_key" } }) }]);
+      const rpc = new RpcClient(bin, [...sessionArgs(path), "--mode", "rpc"], env);
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "AUTH_FAIL" });
+        assert((await rpc.waitForResponse("p1")).success === true, "p1 start failed");
+        await rpc.waitFor((ev) => ev.type === "agent_settled", "401 settled", 15_000);
+        assert(mock.requests.length === 1, `expected 1 request, got ${mock.requests.length}`);
+        const assts = entriesOfRole(readSession(path).entries, "assistant");
+        assert(assts.length === 1 && (assts[0].message as Record<string, unknown>).stopReason === "error", JSON.stringify(assts));
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      return "non-retryable HTTP 401 stopped after 1 request with stopReason=error";
+    });
+
+    await runScenario("174. RPC abort during active stream leaves session idle and reopenable", async (env) => {
+      const path = join(env.sessionsDir, "abort-idle.jsonl");
+      const gate = makeGate();
+      mock.setTurns([{ text: "PARTIAL_174", hold: gate.hold }, { text: "REOPENED_174" }]);
+      const rpc = new RpcClient(bin, [...sessionArgs(path), "--mode", "rpc"], env);
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "STOP_ME" });
+        await gate.entered;
+        rpc.send({ id: "ab", type: "abort" });
+        await rpc.waitFor((ev) => ev.type === "agent_settled", "aborted settled", 15_000);
+        rpc.send({ id: "st", type: "get_state" });
+        const st = await rpc.waitForResponse("st");
+        assert((st.data as { isStreaming: boolean }).isStreaming === false, JSON.stringify(st.data));
+      } finally {
+        gate.release();
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      const res = await runMito(bin, [...sessionArgs(path), "--print", "AFTER_ABORT"], env);
+      assert(res.code === 0 && res.stdout.includes("REOPENED_174"), res.stderr || res.stdout);
+      return "aborted stream returned to idle and reopened cleanly";
+    });
+
+    await runScenario("175. RPC get_messages returns exact role sequence across tool loop", async (env) => {
+      fixture(env.cwd, "note.txt", "ROLE_SEQ_BODY");
+      mock.setTurns([
+        { toolCalls: [{ id: "tc_175", name: "read", arguments: { path: "note.txt" } }] },
+        { text: "ROLE_SEQ_DONE" },
+      ]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", ["--tools", "read", "--mode", "rpc"]), env);
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "READ_NOTE" });
+        assert((await rpc.waitForResponse("p1")).success === true, "p1 failed");
+        await rpc.waitFor((ev) => ev.type === "agent_settled", "tool loop settled", 15_000);
+        rpc.send({ id: "gm", type: "get_messages" });
+        const gm = await rpc.waitForResponse("gm");
+        assert(gm.success === true, JSON.stringify(gm));
+        const roles = (gm.data as { messages: Record<string, unknown>[] }).messages.map((m) => m.role);
+        assert(roles.join(",") === "system,user,assistant,toolResult,assistant", roles.join(","));
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      return "role sequence matched system,user,assistant,toolResult,assistant";
+    });
+
+    await runScenario("176. RPC set_auto_retry accepts booleans and rejects non-boolean input", async (env) => {
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc"]), env);
+      try {
+        rpc.send({ id: "off", type: "set_auto_retry", enabled: false });
+        assert((await rpc.waitForResponse("off")).success === true, "disable failed");
+        rpc.send({ id: "on", type: "set_auto_retry", enabled: true });
+        assert((await rpc.waitForResponse("on")).success === true, "enable failed");
+        rpc.send({ id: "bad", type: "set_auto_retry", enabled: "yes" });
+        assert((await rpc.waitForResponse("bad")).success === false, "non-boolean should fail");
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      return "set_auto_retry accepted booleans and rejected invalid input";
+    });
+
+    await runScenario("177. --system-prompt overrides default preamble and omits <tools>", async (env) => {
+      const wire = await printOnce(env, "SYS_OVERRIDE", [...resourceArgs, "--system-prompt", "EXACT_CUSTOM_177"]);
+      const sys = requestMessagesJson(wire);
+      assert(sys.includes("EXACT_CUSTOM_177"), sys.slice(0, 400));
+      assert(!sys.includes("<tools>"), "custom system prompt should omit default <tools> section");
+      return "custom --system-prompt replaced default prompt";
+    });
+
+    await runScenario("178. --append-system-prompt appears inside <addendum>", async (env) => {
+      const wire = await printOnce(env, "SYS_APPEND", [...resourceArgs, "--append-system-prompt", "APPENDED_RULE_178"]);
+      const sys = requestMessagesJson(wire);
+      assert(sys.includes("<addendum>\\nAPPENDED_RULE_178\\n</addendum>"), sys.slice(0, 800));
+      return "append prompt rendered inside <addendum>";
+    });
+
+    await runScenario("179. --no-tools renders (none) inside <tools> section on wire", async (env) => {
+      const wire = await printOnce(env, "NO_TOOLS_WIRE", cliArgs("s9-oai", "mock-model", ["--no-tools"]));
+      const sys = requestMessagesJson(wire);
+      assert(sys.includes("<tools>\\n(none)"), sys.slice(0, 800));
+      return "empty tool selection rendered (none) in <tools>";
+    });
+
+    await runScenario("180. --tools read,bash omits edit and write from <tools> section", async (env) => {
+      const wire = await printOnce(env, "SUBSET_TOOLS", cliArgs("s9-oai", "mock-model", ["--tools", "read,bash"]));
+      const sys = requestMessagesJson(wire);
+      assert(sys.includes("- read:") && sys.includes("- bash:"), sys.slice(0, 1000));
+      assert(!sys.includes("- edit:") && !sys.includes("- write:"), "excluded tools appeared in <tools>");
+      return "tool subset accurately reflected in system prompt";
+    });
+
+    await runScenario("181. AGENTS.md in cwd appears inside <project_context> with file path", async (env) => {
+      const agentsPath = fixture(env.cwd, "AGENTS.md", "PROJECT_GUIDELINE_181");
+      const wire = await printOnce(env, "CHECK_AGENTS", [...resourceArgs, "--approve"]);
+      const sys = requestMessagesJson(wire);
+      assert(sys.includes("<project_context>") && sys.includes("PROJECT_GUIDELINE_181") && sys.includes(agentsPath), sys.slice(0, 1200));
+      return "AGENTS.md loaded into <project_context> with path attribute";
+    });
+
+    await runScenario("182. AGENTS.md and --append-system-prompt occupy distinct XML sections", async (env) => {
+      fixture(env.cwd, "AGENTS.md", "CTX_MARKER_182");
+      const wire = await printOnce(env, "CHECK_BOTH", [...resourceArgs, "--approve", "--append-system-prompt", "ADD_MARKER_182"]);
+      const sys = requestMessagesJson(wire);
+      assert(sys.includes("<addendum>") && sys.includes("ADD_MARKER_182"), "missing addendum");
+      assert(sys.includes("<project_context>") && sys.includes("CTX_MARKER_182"), "missing project_context");
+      return "addendum and project_context sections both present";
+    });
+
+    await runScenario("183. RPC fork from assistant entry keeps sibling branch intact when source continues", async (env) => {
+      const path = seed(env, [user("ROOT_183"), assistant("ANS_183"), user("TAIL_183"), assistant("TAIL_ANS_183")]);
+      const child = await branchCopy(env, path, "e2");
+      assert(child.entries.length === 2, `expected 2 forked entries, got ${child.entries.length}`);
+      const src = readSession(path);
+      assert(src.entries.length === 4, `source mutated: ${src.entries.length}`);
+      return "forked child retained e1..e2 while source retained e1..e4";
+    });
+
+    await runScenario("184. resumed session with session_info, label, and branch_summary replays active branch", async (env) => {
+      const path = seed(env, [
+        { type: "session_info", name: "combo-184" },
+        user("BRANCH_A_Q"),
+        assistant("BRANCH_A_A"),
+        label("e2", "keep-label"),
+        { type: "branch_summary", fromId: "e3", summary: "SUMMARY_184", fromHook: false },
+      ]);
+      mock.setTurns([{ text: "COMBO_OK" }]);
+      const rpc = new RpcClient(bin, [...sessionArgs(path), "--mode", "rpc"], env);
+      try {
+        rpc.send({ id: "st", type: "get_state" });
+        const st = await rpc.waitForResponse("st");
+        assert((st.data as { sessionName: string }).sessionName === "combo-184", JSON.stringify(st.data));
+        rpc.send({ id: "p1", type: "prompt", message: "AFTER_SUMMARY" });
+        assert((await rpc.waitForResponse("p1")).success === true, "p1 failed");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "combo end");
+        assert(requestMessagesJson(mock.requests[0]).includes("SUMMARY_184"), "branch_summary missing on wire");
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      return "session_info name, label, and branch_summary preserved on resume";
+    });
   } finally {
     mock.stop();
   }

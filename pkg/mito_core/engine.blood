@@ -1277,6 +1277,7 @@ pub struct EngineConfig {
     pub retry_enabled: bool = false
     pub max_retries: u32 = 0u32
     pub retry_base_delay_ms: u64 = 1u64
+    pub retry_max_delay_ms: Option<u64> = .None
     pub identity: Option<ClientIdentity> = .None
     pub enabled_models: Option<Vec<str>> = .None
     pub http_idle_timeout_ms: Option<u64> = .None
@@ -1656,18 +1657,37 @@ pub fn SessionEngine.set_active_tools_by_name(
     start_base_sys: Option<str> = .None,
     start_override_sys: Option<str> = .None
 ) -> marrow.mito_ai.SystemMessage {
+    let seen: Set<str> = Set.new()
     let next_tools: Vec<marrow.mito_ai.ToolDef> = []
     for n in names {
-        if !eng.is_tool_permitted(n) { continue }
+        if seen.contains(n) || !eng.is_tool_permitted(n) { continue }
         for entry in eng.registered_tools {
             if entry.def.name == n {
+                seen.insert(n.clone())
                 next_tools.push(entry.def.clone())
                 break
             }
         }
     }
-    eng.config.tools = next_tools
-    eng.declared_tools = eng.config.tools.clone()
+    // #11495: do not patch the prompt or reorder active tools when only the order changed.
+    let same_set = next_tools.len() == eng.config.tools.len()
+    if same_set {
+        let cur_names: Set<str> = Set.new()
+        for t in eng.config.tools { cur_names.insert(t.name.clone()) }
+        for nt in next_tools {
+            if !cur_names.contains(nt.name) {
+                same_set = false
+                break
+            }
+        }
+        if same_set && start_override_sys.is_none() {
+            return eng.config.system.clone()
+        }
+    }
+    if !same_set {
+        eng.config.tools = next_tools
+        eng.declared_tools = eng.config.tools.clone()
+    }
     let refreshed = eng.build_system_message_with_tools()
     let refreshed_text = marrow.mito_ai.SystemMessage.render(refreshed)
     let final_sys = match start_override_sys {
@@ -2902,7 +2922,7 @@ pub fn SessionEngine.prompt_live(
     timestamp: str,
     mut events: Vec<SessionEvent>
 ) -> Option<marrow.mito_ai.AssistantMessage>
-    needs { std.sys.Fs, marrow.mito_ai.LlmTransport, ToolRunner, SessionObserver }
+    needs { std.sys.Fs, std.sys.Clock, marrow.mito_ai.LlmTransport, ToolRunner, SessionObserver }
     fails { EngineError }
 {
     provide { marrow.mito_ai.NoopAbortSignal } {
@@ -2920,7 +2940,7 @@ pub fn SessionEngine.prompt_live_abortable(
     timestamp: str,
     mut events: Vec<SessionEvent>
 ) -> Option<marrow.mito_ai.AssistantMessage>
-    needs { std.sys.Fs, marrow.mito_ai.LlmTransport, marrow.mito_ai.AbortSignal, ToolRunner, SessionObserver }
+    needs { std.sys.Fs, std.sys.Clock, marrow.mito_ai.LlmTransport, marrow.mito_ai.AbortSignal, ToolRunner, SessionObserver }
     fails { EngineError }
 {
     provide { NoopQueueSource, NoopEngineHooks } {
@@ -2939,6 +2959,7 @@ pub fn SessionEngine.prompt_live_with_hooks(
 ) -> Option<marrow.mito_ai.AssistantMessage>
     needs {
         std.sys.Fs,
+        std.sys.Clock,
         marrow.mito_ai.LlmTransport,
         marrow.mito_ai.AbortSignal,
         LiveQueueSource,
@@ -3090,6 +3111,7 @@ pub fn SessionEngine.prompt_live_with_hooks(
         run_messages.push(im)
     }
 
+    eng.last_prompt_was_user = true
     let loop_res = try eng.run_turn_loop(
         timestamp,
         effective_system,
@@ -3128,6 +3150,50 @@ priv fn push_ctx_override(
     }
 }
 
+priv fn compute_engine_retry_delay_ms(cfg: EngineConfig, attempt: u32) -> u64 {
+    marrow.mito_ai.retry_delay_ms(
+        marrow.mito_ai.RetryPolicy {
+            enabled: cfg.retry_enabled,
+            max_retries: cfg.max_retries.to_u64(),
+            base_delay_ms: cfg.retry_base_delay_ms,
+            max_agent_delay_ms: cfg.retry_max_delay_ms,
+        },
+        attempt.to_u64()
+    )
+}
+
+priv fn has_user_turn_after_last_assistant(entries: Vec<SessionEntry>) -> bool {
+    let i = entries.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if entries[i].payload is .Message { message } {
+            match message {
+                .Assistant { .. } => return false
+                .User { .. } => return true
+                _ => ()
+            }
+        }
+    }
+    false
+}
+
+priv fn finish_retry_if_in_flight(
+    mut eng: SessionEngine,
+    mut retry_in_flight: bool,
+    mut retry_attempt: u32,
+    success: bool,
+    final_error: Option<str>
+) -> () needs { EngineHooks } {
+    if retry_in_flight {
+        let prev_attempt = retry_attempt
+        retry_attempt = 0u32
+        eng.retry_attempt = 0u32
+        eng.is_retrying = false
+        retry_in_flight = false
+        EngineHooks.on_auto_retry_end(success, prev_attempt, final_error)
+    }
+}
+
 priv fn SessionEngine.run_turn_loop(
     mut eng: SessionEngine,
     timestamp: str,
@@ -3137,6 +3203,7 @@ priv fn SessionEngine.run_turn_loop(
 ) -> (u32, Option<marrow.mito_ai.AssistantMessage>, bool)
     needs {
         std.sys.Fs,
+        std.sys.Clock,
         marrow.mito_ai.LlmTransport,
         marrow.mito_ai.AbortSignal,
         LiveQueueSource,
@@ -3150,6 +3217,10 @@ priv fn SessionEngine.run_turn_loop(
     let last_assistant: Option<marrow.mito_ai.AssistantMessage> = .None
     let compacted_once = false
     let run_aborted = false
+    let retry_attempt: u32 = 0u32
+    let retry_in_flight = false
+    let length_retry_pending = false
+    let pending_failed_route: Option<marrow.mito_ai.FailedRouteSnapshot> = .None
     let pending_user_msgs: Vec<str> = []
     let pending_snapshot_msgs: Vec<marrow.mito_ai.Message> = []
     let cur_system = effective_system.clone()
@@ -3158,6 +3229,7 @@ priv fn SessionEngine.run_turn_loop(
     let ctx_override: Option<Vec<marrow.mito_ai.Message>> = .None
     let prev_fin_ctx: Vec<marrow.mito_ai.Message> = []
     let need_prepare_next_turn = false
+    eng.length_recovery_used = false
     if EngineHooks.wants_startup_steering_poll() {
         let init_steered = drain_live_steering(mut eng)
         for s in init_steered {
@@ -3167,6 +3239,7 @@ priv fn SessionEngine.run_turn_loop(
 
     loop {
         if turn_index >= eng.config.max_turns {
+            finish_retry_if_in_flight(mut eng, mut retry_in_flight, mut retry_attempt, false, .Some("Maximum turns reached"))
             fail .MaxTurnsReached { turns: turn_index }
         }
         let turn_ts_ms = resolve_epoch_ms(timestamp)
@@ -3222,6 +3295,7 @@ priv fn SessionEngine.run_turn_loop(
             for sm in to_snap {
                 emit_session_event_live(mut events, .MessageStart { message: sm.clone() })
                 let .Ok(_) = try eng.store.append(timestamp, .Message { message: sm.clone() }) else {
+                    finish_retry_if_in_flight(mut eng, mut retry_in_flight, mut retry_attempt, false, .Some("failed to append prepareNextTurn message"))
                     fail .Store { err: .Io { detail: "failed to append prepareNextTurn message" } }
                 }
                 emit_session_event_live(mut events, .MessageEnd { message: sm.clone() })
@@ -3239,18 +3313,23 @@ priv fn SessionEngine.run_turn_loop(
                         timestamp_ms: turn_ts_ms,
                     },
                 }
+                EngineHooks.on_extension_message_event("message_start", "user", pm.clone())
                 emit_session_event_live(mut events, .MessageStart { message: pm.clone() })
                 let .Ok(_) = try eng.store.append(timestamp, .Message { message: pm.clone() }) else {
+                    finish_retry_if_in_flight(mut eng, mut retry_in_flight, mut retry_attempt, false, .Some("failed to append queued message"))
                     fail .Store { err: .Io { detail: "failed to append queued message" } }
                 }
+                EngineHooks.on_extension_message_event("message_end", "user", pm.clone())
                 emit_session_event_live(mut events, .MessageEnd { message: pm.clone() })
                 run_messages.push(pm.clone())
                 push_ctx_override(mut ctx_override, pm)
+                eng.last_prompt_was_user = true
             }
         }
 
         if eng.aborted || marrow.mito_ai.AbortSignal.is_aborted() {
             run_aborted = true
+            finish_retry_if_in_flight(mut eng, mut retry_in_flight, mut retry_attempt, false, .Some("Retry cancelled"))
             let aborted_msg = marrow.mito_ai.AssistantMessage {
                 api: eng.config.model.api,
                 provider: eng.config.model.provider.clone(),
@@ -3274,16 +3353,6 @@ priv fn SessionEngine.run_turn_loop(
             break
         }
 
-        let partial_start = marrow.mito_ai.AssistantMessage {
-            api: eng.config.model.api,
-            provider: eng.config.model.provider.clone(),
-            model: eng.config.model.id.clone(),
-            timestamp_ms: turn_ts_ms,
-        }
-        emit_session_event_live(mut events, .MessageStart {
-            message: marrow.mito_ai.Message.Assistant { msg: partial_start },
-        })
-
         let raw_ctx_msgs = match ctx_override {
             .Some(ov) => ov.clone()
             .None => eng.store.build_context_messages(.None)
@@ -3297,9 +3366,78 @@ priv fn SessionEngine.run_turn_loop(
         )
         let eff_model = req_ov.model ?? cur_model.clone()
         let eff_thinking = req_ov.thinking ?? cur_thinking
-        cur_model = eff_model.clone()
-        cur_thinking = eff_thinking
+        if !marrow.mito_ai.is_virtual_model(cur_model) {
+            cur_model = eff_model.clone()
+            cur_thinking = eff_thinking
+        }
         let eff_msgs = req_ov.messages ?? llm_msgs
+
+        if marrow.mito_ai.is_virtual_model(eff_model) && req_ov.model.is_none() {
+            let route_reason = if retry_in_flight || length_retry_pending {
+                "retry"
+            } else if eng.last_prompt_was_user || has_user_turn_after_last_assistant(eng.store.branch_entries(.None)) {
+                "user"
+            } else {
+                "continuation"
+            }
+            eng.last_prompt_was_user = false
+            length_retry_pending = false
+            let route_failed_arg: Option<marrow.mito_ai.FailedRouteSnapshot> = if route_reason == "retry" {
+                pending_failed_route.clone()
+            } else {
+                .None
+            }
+            match eng.resolve_virtual_route_via_hooks(
+                route_reason,
+                eff_msgs,
+                route_failed_arg,
+                timestamp
+            ) {
+                .Ok(active) => {
+                    eff_model = active.model.clone()
+                    eff_thinking = active.thinking_level
+                }
+                .Err(route_err) => {
+                    finish_retry_if_in_flight(mut eng, mut retry_in_flight, mut retry_attempt, false, .Some(route_err.clone()))
+                    let err_msg = marrow.mito_ai.AssistantMessage {
+                        api: eng.config.model.api,
+                        provider: eng.config.model.provider.clone(),
+                        model: eng.config.model.id.clone(),
+                        stop_reason: .Error,
+                        error_message: .Some(route_err),
+                        timestamp_ms: turn_ts_ms,
+                    }
+                    let err_asst = marrow.mito_ai.Message.Assistant { msg: err_msg.clone() }
+                    emit_session_event_live(mut events, .MessageStart { message: err_asst.clone() })
+                    let _ = (try eng.store.append(timestamp, .Message { message: err_asst.clone() })).ok()
+                    emit_session_event_live(mut events, .MessageEnd { message: err_asst.clone() })
+                    run_messages.push(err_asst)
+                    emit_session_event_live(mut events, .TurnEnd {
+                        turn_index,
+                        message: err_msg.clone(),
+                        tool_results: [],
+                    })
+                    last_assistant = .Some(err_msg)
+                    turn_index = turn_index + 1u32
+                    break
+                }
+            }
+        } else {
+            eng.last_prompt_was_user = false
+            length_retry_pending = false
+        }
+
+        let partial_start = marrow.mito_ai.AssistantMessage {
+            api: eff_model.api,
+            provider: eff_model.provider.clone(),
+            model: eff_model.id.clone(),
+            stop_reason: .Pending,
+            timestamp_ms: turn_ts_ms,
+        }
+        emit_session_event_live(mut events, .MessageStart {
+            message: marrow.mito_ai.Message.Assistant { msg: partial_start },
+        })
+
         let req = eng.build_stream_request(eff_model, cur_system, eff_msgs)
         req.thinking = marrow.mito_ai.clamp_thinking_for_model(eff_model, eff_thinking)
 
@@ -3357,7 +3495,7 @@ priv fn SessionEngine.run_turn_loop(
 
         // Auto-compaction recovery on context overflow (LLM-backed; rejects cleanly on failure)
         if eng.config.auto_compaction
-            && marrow.mito_ai.is_context_overflow(assistant, eng.config.model.context_window)
+            && marrow.mito_ai.is_context_overflow(assistant, eng.effective_limits_model().context_window)
         {
             if compacted_once {
                 emit_session_event_live(mut events, .CompactionEnd {
@@ -3366,9 +3504,17 @@ priv fn SessionEngine.run_turn_loop(
                 })
             } else {
                 compacted_once = true
+                pending_failed_route = .Some(marrow.mito_ai.FailedRouteSnapshot {
+                    model: eff_model.clone(),
+                    thinking_level: .Some(eff_thinking),
+                    message: assistant.clone(),
+                })
                 let cmp_res = try eng.compact_with_llm_live_abortable(timestamp, 4u64, mut events)
                 match cmp_res {
-                    .Ok(_) => continue
+                    .Ok(_) => {
+                        length_retry_pending = true
+                        continue
+                    }
                     .Err(err) => {
                         let was_aborted = eng.aborted
                             || eng.compaction_aborted
@@ -3390,17 +3536,31 @@ priv fn SessionEngine.run_turn_loop(
 
         add_usage(mut eng.total_usage, assistant.usage)
         let asst_entry_msg = marrow.mito_ai.Message.Assistant { msg: assistant.clone() }
-        let .Ok(_) = try eng.store.append(timestamp, .Message { message: asst_entry_msg.clone() }) else {
+        let .Ok(asst_entry_id) = try eng.store.append(timestamp, .Message { message: asst_entry_msg.clone() }) else {
+            finish_retry_if_in_flight(mut eng, mut retry_in_flight, mut retry_attempt, false, .Some("failed to append assistant message"))
             fail .Store { err: .Io { detail: "failed to append assistant message" } }
         }
         emit_session_event_live(mut events, .MessageEnd { message: asst_entry_msg.clone() })
         run_messages.push(asst_entry_msg.clone())
-        push_ctx_override(mut ctx_override, asst_entry_msg)
         last_assistant = .Some(assistant.clone())
 
-        if assistant.stop_reason == .Aborted || assistant.stop_reason == .Error || eng.aborted || marrow.mito_ai.AbortSignal.is_aborted() {
-            if assistant.stop_reason == .Aborted || eng.aborted || marrow.mito_ai.AbortSignal.is_aborted() {
-                run_aborted = true
+        if assistant.stop_reason == .Stop || assistant.stop_reason == .ToolUse {
+            eng.length_recovery_used = false
+            pending_failed_route = .None
+            eng.last_routed_response = .Some(marrow.mito_ai.RoutedModelSnapshot {
+                model: eff_model.clone(),
+                thinking_level: .Some(eff_thinking),
+            })
+            finish_retry_if_in_flight(mut eng, mut retry_in_flight, mut retry_attempt, true, .None)
+        }
+
+        let is_aborted_turn = assistant.stop_reason == .Aborted || eng.aborted || marrow.mito_ai.AbortSignal.is_aborted()
+        let is_error_turn = assistant.stop_reason == .Error
+        if is_aborted_turn {
+            run_aborted = true
+            if retry_in_flight {
+                EngineHooks.on_agent_end_hook(run_messages, false)
+                finish_retry_if_in_flight(mut eng, mut retry_in_flight, mut retry_attempt, false, .Some("Retry cancelled"))
             }
             let err_ctx = eng.store.build_context_messages(.None)
             let _ = EngineHooks.finish_turn(turn_index, assistant.clone(), [], err_ctx)
@@ -3412,6 +3572,67 @@ priv fn SessionEngine.run_turn_loop(
             turn_index = turn_index + 1u32
             break
         }
+        if is_error_turn {
+            pending_failed_route = .Some(marrow.mito_ai.FailedRouteSnapshot {
+                model: eff_model.clone(),
+                thinking_level: .Some(eff_thinking),
+                message: assistant.clone(),
+            })
+            let err_txt = assistant.error_message.clone() ?? ""
+            if eng.config.retry_enabled && is_retryable_error_message(err_txt) && retry_attempt < eng.config.max_retries {
+                // Omit failed partial assistant message from both store and active context override
+                // so it never leaks into the retry request.
+                if !asst_entry_id.is_empty() {
+                    let _ = (try eng.store.append_context_edit(asst_entry_id, .None, timestamp)).ok()
+                }
+                retry_attempt = retry_attempt + 1u32
+                eng.retry_attempt = retry_attempt
+                eng.is_retrying = true
+                retry_in_flight = true
+                emit_session_event_live(mut events, .TurnEnd {
+                    turn_index,
+                    message: assistant.clone(),
+                    tool_results: [],
+                })
+                turn_index = turn_index + 1u32
+                EngineHooks.on_agent_end_hook(run_messages, true)
+                EngineHooks.on_auto_retry_start(retry_attempt, err_txt)
+                let rem_ms = compute_engine_retry_delay_ms(eng.config, retry_attempt)
+                let cancelled_sleep = false
+                while rem_ms > 0u64 {
+                    if is_retry_abort_requested(eng) {
+                        cancelled_sleep = true
+                        break
+                    }
+                    let step_ms = if rem_ms < 5u64 { rem_ms } else { 5u64 }
+                    std.time.sleep(std.time.millis(step_ms.to_i64()))
+                    rem_ms = rem_ms - step_ms
+                }
+                if !cancelled_sleep && is_retry_abort_requested(eng) {
+                    cancelled_sleep = true
+                }
+                if cancelled_sleep {
+                    EngineHooks.on_agent_end_hook(run_messages, false)
+                    finish_retry_if_in_flight(mut eng, mut retry_in_flight, mut retry_attempt, false, .Some("Retry cancelled"))
+                    run_aborted = true
+                    break
+                }
+                need_prepare_next_turn = true
+                continue
+            }
+            finish_retry_if_in_flight(mut eng, mut retry_in_flight, mut retry_attempt, false, assistant.error_message.clone())
+            let err_ctx = eng.store.build_context_messages(.None)
+            let _ = EngineHooks.finish_turn(turn_index, assistant.clone(), [], err_ctx)
+            emit_session_event_live(mut events, .TurnEnd {
+                turn_index,
+                message: assistant.clone(),
+                tool_results: [],
+            })
+            turn_index = turn_index + 1u32
+            break
+        }
+        // Only append assistant message into ctx_override after passing retry/error/abort exits.
+        push_ctx_override(mut ctx_override, asst_entry_msg)
 
         // Collect tool calls ONLY if stop_reason != .Length (truncated tool-call guard!)
         // Preserve `arguments_error` so malformed streamed JSON never reaches ToolRunner.
@@ -3619,6 +3840,7 @@ priv fn SessionEngine.run_turn_loop(
                 }
                 emit_session_event_live(mut events, .MessageStart { message: tr_msg.clone() })
                 let .Ok(_) = try eng.store.append(timestamp, .Message { message: tr_msg.clone() }) else {
+                    finish_retry_if_in_flight(mut eng, mut retry_in_flight, mut retry_attempt, false, .Some("failed to append tool result"))
                     fail .Store { err: .Io { detail: "failed to append tool result" } }
                 }
                 emit_session_event_live(mut events, .MessageEnd { message: tr_msg.clone() })
@@ -3707,6 +3929,14 @@ priv fn SessionEngine.run_turn_loop(
         break
     }
 
+    finish_retry_if_in_flight(
+        mut eng,
+        mut retry_in_flight,
+        mut retry_attempt,
+        false,
+        if run_aborted { .Some("Retry cancelled") } else { .None }
+    )
+
     (turn_index, last_assistant, run_aborted)
 }
 
@@ -3719,6 +3949,7 @@ pub fn SessionEngine.continue_live_with_hooks(
 ) -> Option<marrow.mito_ai.AssistantMessage>
     needs {
         std.sys.Fs,
+        std.sys.Clock,
         marrow.mito_ai.LlmTransport,
         marrow.mito_ai.AbortSignal,
         LiveQueueSource,
@@ -3778,7 +4009,7 @@ pub fn SessionEngine.prompt(
     timestamp: str,
     mut events: Vec<SessionEvent>
 ) -> Option<marrow.mito_ai.AssistantMessage>
-    needs { std.sys.Fs, marrow.mito_ai.LlmTransport, ToolRunner }
+    needs { std.sys.Fs, std.sys.Clock, marrow.mito_ai.LlmTransport, ToolRunner }
     fails { EngineError }
 {
     provide { NoopObserver } {
@@ -4779,6 +5010,7 @@ priv fn SessionEngine.run_actionable_run(
 
     loop {
         if turn_index >= eng.config.max_turns {
+            finish_retry_if_in_flight(mut eng, mut retry_in_flight, mut retry_attempt, false, .Some("Maximum turns reached"))
             eng.end_streaming()
             fail .MaxTurnsReached { turns: turn_index }
         }
@@ -4797,8 +5029,10 @@ priv fn SessionEngine.run_actionable_run(
                         timestamp_ms: turn_ts_ms,
                     },
                 }
+                EngineHooks.on_extension_message_event("message_start", "user", pm.clone())
                 emit_session_event_live(mut events, .MessageStart { message: pm.clone() })
                 let _ = (try eng.store.append(timestamp, .Message { message: pm.clone() })).ok()
+                EngineHooks.on_extension_message_event("message_end", "user", pm.clone())
                 emit_session_event_live(mut events, .MessageEnd { message: pm.clone() })
                 run_messages.push(pm)
             }
@@ -4818,6 +5052,7 @@ priv fn SessionEngine.run_actionable_run(
 
         if eng.aborted || marrow.mito_ai.AbortSignal.is_aborted() {
             run_aborted = true
+            finish_retry_if_in_flight(mut eng, mut retry_in_flight, mut retry_attempt, false, .Some("Retry cancelled"))
             let aborted_msg = marrow.mito_ai.AssistantMessage {
                 api: eng.config.model.api,
                 provider: eng.config.model.provider.clone(),
@@ -4885,7 +5120,7 @@ priv fn SessionEngine.run_actionable_run(
         if marrow.mito_ai.is_virtual_model(eff_model) && req_ov.model.is_none() {
             let route_reason = if retry_in_flight || length_retry_pending {
                 "retry"
-            } else if eng.last_prompt_was_user {
+            } else if eng.last_prompt_was_user || has_user_turn_after_last_assistant(eng.store.branch_entries(.None)) {
                 "user"
             } else {
                 "continuation"
@@ -4924,6 +5159,7 @@ priv fn SessionEngine.run_actionable_run(
                     }
                 }
                 .Err(route_err) => {
+                    finish_retry_if_in_flight(mut eng, mut retry_in_flight, mut retry_attempt, false, .Some(route_err.clone()))
                     let err_msg = marrow.mito_ai.AssistantMessage {
                         api: eng.config.model.api,
                         provider: eng.config.model.provider.clone(),
@@ -5424,7 +5660,7 @@ priv fn SessionEngine.run_actionable_run(
                 EngineHooks.on_agent_end_hook(run_messages, true)
                 EngineHooks.on_auto_retry_start(retry_attempt, err_txt)
                 // Interruptible retry delay (#21538): abort_retry cancels sleep without hanging.
-                let rem_ms = eng.config.retry_base_delay_ms
+                let rem_ms = compute_engine_retry_delay_ms(eng.config, retry_attempt)
                 let cancelled_sleep = false
                 while rem_ms > 0u64 {
                     if is_retry_abort_requested(eng) {
@@ -5502,6 +5738,10 @@ priv fn SessionEngine.run_actionable_run(
         if settle_pending_continue {
             settle_pending_continue = false
             let follow_ups = drain_live_follow_up(mut eng)
+            let adm_follow_ups = EngineHooks.on_drain_admitted_follow_ups()
+            for af in adm_follow_ups {
+                follow_ups.push(af.clone())
+            }
             if !follow_ups.is_empty() {
                 eng.length_recovery_used = false
                 pending_user_msgs = follow_ups
@@ -5562,6 +5802,14 @@ priv fn SessionEngine.run_actionable_run(
 
         break
     }
+
+    finish_retry_if_in_flight(
+        mut eng,
+        mut retry_in_flight,
+        mut retry_attempt,
+        false,
+        if run_aborted { .Some("Retry cancelled") } else { .None }
+    )
 
     emit_session_event_live(mut events, .AgentEnd {
         turns: turn_index,
