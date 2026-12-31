@@ -5,7 +5,7 @@
 // for raw protocol assertions that a multiplexer would otherwise intercept.
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import assert from "node:assert/strict";
 
 const bin = resolve(process.env.MITO_BIN ?? "");
@@ -38,6 +38,7 @@ type Options = {
   widgets?: boolean;
   resumeAlias?: boolean;
   clipboard?: Record<string, string>;
+  files?: string[];
 };
 const esc = "\x1b";
 const csi = esc + "[";
@@ -65,6 +66,11 @@ function fixture(root: string, opts: Options) {
     quietStartup: false, theme: opts.theme ?? "dark", markdown: { mermaid: opts.mermaid ?? "streaming" },
   }));
   writeFileSync(join(root, "sample.txt"), "TOP-SECRET-ROW\ntwo\nthree\nfour\nfive\nsix\nEND-OF-FILE\n");
+  for (const name of opts.files ?? []) {
+    const path = join(root, name);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, name);
+  }
   for (const [name, body] of Object.entries(opts.clipboard ?? {})) {
     writeFileSync(join(root, name), "#!/bin/sh\n" + body + "\n", { mode: 0o700 });
   }
@@ -1317,7 +1323,8 @@ const liveEditor = (name: string, opts: Options, fn: (s: Screen, f: Fixture) => 
         await s.see("local/probe");
         await fn(s, f);
         s.send("\x04"); // The scenario leaves the editor empty and focused.
-        assert.equal(await until(s.exitStatus, "exited:"), "exited:0");
+        // tmux can mark the pane dead before it records the process exit status.
+        assert.equal(await until(s.exitStatus, "exited:0"), "exited:0");
       } finally {
         if (s.exitStatus() === "running") {
           try {
@@ -1477,6 +1484,8 @@ for (const [name, steps] of modelInputCases) {
 for (const [name, width, chunks] of [
   ["space-at-margin [#24875]", 12, ["hello world ", "test"]],
   ["word-fits-next-row [#24877]", 12, ["      ", "aaaaaaaaaaaa"]],
+  ["group-fits-next-row [#24878]", 30, ["Lorem ipsum dolor sit ", "amet,    consectetur"]],
+  ["group-exactly-fills-next-row [#24879]", 30, ["Lorem ipsum dolor sit ", "amet," + " ".repeat(14) + "consectetur"]],
   ["word-and-spaces-overflow [#24880]", 30, ["Lorem ipsum dolor sit ", "amet," + " ".repeat(15), "consectetur"]],
   ["spaces-fill-wrapped-row [#24881]", 30, ["Lorem ipsum dolor sit ", "amet," + " ".repeat(25), "consectetur"]],
 ] as const) {
@@ -1700,6 +1709,293 @@ await direct("live-candidate.fullscreen.external-editor-transcript-and-draft [#1
   }
   p.send("\x03");
   await p.quit();
+});
+
+await liveEditor("batch3.autocomplete.alt-enter-runs-slash-command [#19471]", {}, async (s, f) => {
+  s.send("/set");
+  await s.see("│ /settings ");
+  s.send(esc + "\r");
+  await s.see("Search settings...");
+  assert.equal(f.calls(), 0);
+  s.send(esc);
+  await s.gone("Search settings...");
+});
+
+await liveEditor("batch3.autocomplete.alt-enter-completes-file-without-follow-up [#19472]", {}, async (s, f) => {
+  s.send("check @sam");
+  await s.see("→ @sample.txt");
+  s.send(esc + "\r" + "next");
+  await s.see("> check @sample.txt next");
+  await s.gone("→ @sample.txt");
+  assert.equal(f.calls(), 0);
+  s.send("\x03");
+  await s.see("Message mito");
+});
+
+// EditorAutocompleteController.debounce_ms is 20 ms. Allow another 150 ms for the PTY to render.
+const autocompleteObservationMs = 20 + 150;
+
+await liveEditor("batch3.autocomplete.path-after-cjk-punctuation-needs-tab [#24938]", {
+  files: ["文档/说明.md"],
+}, async (s, f) => {
+  s.send("查看，./文档/说");
+  await s.see("> 查看，./文档/说");
+  await Bun.sleep(autocompleteObservationMs);
+  const draft = s.read();
+  assert.doesNotMatch(draft, /说明\.md|╭─ (?:files|suggestions)/);
+  s.send("\t");
+  await s.see("> 查看，./文档/说明.md");
+  assert.equal(f.calls(), 0);
+  s.send("\x03");
+  await s.see("Message mito");
+});
+
+await liveEditor("batch3.autocomplete.cjk-directory-then-file [#24939]", {
+  files: ["文档/说明.md"],
+}, async (s, f) => {
+  for (const separator of [" ", "\u3000", "\u00a0", "，", "。"]) {
+    const prefix = "查看" + separator;
+    s.send(prefix + "文\t");
+    await s.see("> " + prefix + "文档/");
+    s.send("说\t!");
+    await s.see("> " + prefix + "文档/说明.md!");
+    s.send("\x03");
+    await s.see("Message mito");
+  }
+  assert.equal(f.calls(), 0);
+});
+
+await liveEditor("batch3.autocomplete.command-without-argument-completer [#24968]", {}, async (s, f) => {
+  s.send("/hotk");
+  await s.see("│ /hotkeys ");
+  s.send("\tdraft");
+  await s.see("> /hotkeys draft");
+  await Bun.sleep(autocompleteObservationMs);
+  const pane = s.read();
+  assert(!pane.includes("╭─ suggestions"), pane);
+  assert(!pane.includes("╭─ commands"), pane);
+  assert.equal(f.calls(), 0);
+  s.send("\x03");
+  await s.see("Message mito");
+});
+
+await liveEditor("batch3.autocomplete.cjk-letters-and-plain-paths-do-not-trigger [#24937]", {
+  files: ["文档/说明.md"],
+}, async (s, f) => {
+  for (const text of ["查看@sam", "张三@example.com", "查看，./文档/说", "文档/说"]) {
+    s.send(text);
+    await s.see("> " + text);
+    await Bun.sleep(autocompleteObservationMs);
+    const pane = s.read();
+    assert(!pane.includes("╭─ files"), pane);
+    assert(!pane.includes("╭─ suggestions"), pane);
+    s.send("\x03");
+    await s.see("Message mito");
+  }
+  s.send("查看 @sam");
+  await s.see("→ @sample.txt");
+  s.send("\x03");
+  await s.see("Message mito");
+  assert.equal(f.calls(), 0);
+});
+
+await liveEditor("batch3.fullscreen.autocomplete-returns-page-keys-to-transcript [#25773]", {
+  turns: [dockTranscript],
+}, async (s, f) => {
+  s.send("populate viewport\r");
+  await s.see("viewport-row-49");
+  s.send(csi + "5~");
+  await s.gone("viewport-row-49");
+  s.send("/");
+  await s.see("╭─ commands");
+  const firstChoice = (pane: string) => pane.split("\n").find(row => row.includes("│ /"));
+  const topRow = (pane: string) => pane.split("\n").find(row => row.includes("viewport-row-"));
+  const before = s.read();
+  const initialChoice = firstChoice(before);
+  const initialTop = topRow(before);
+  assert(initialTop, before);
+  s.send(csi + "6~");
+  const paged = await until(() => {
+    const pane = s.read();
+    return firstChoice(pane) !== initialChoice ? pane : "";
+  }, "╭─ commands");
+  assert.equal(topRow(paged), initialTop);
+  s.send(esc);
+  await s.gone("╭─ commands");
+  s.send(csi + "5~");
+  await until(() => {
+    const pane = s.read();
+    return topRow(pane) !== initialTop ? pane : "";
+  }, "viewport-row-");
+  s.send(csi + "1;5F");
+  await s.see("viewport-row-49");
+  assert.equal(f.calls(), 1);
+  s.send("\x03");
+  await s.see("Message mito");
+});
+
+await liveEditor("batch3.fullscreen.overlay-restores-entire-covered-viewport [#25818]", {
+  models: true, turns: [dockTranscript],
+}, async (s, f) => {
+  s.send("populate viewport\r");
+  const before = await s.see("viewport-row-49");
+  const transcript = (pane: string) => pane.split("\n").filter(row => row.includes("viewport-row-"));
+  await openMenu(s, "/model", "Model Selector");
+  assert(transcript(s.read()).length < transcript(before).length);
+  s.send(esc);
+  await s.gone("Model Selector");
+  assert.deepEqual(transcript(s.read()), transcript(before));
+  assert.equal(f.calls(), 1);
+});
+
+await liveEditor("batch3.mouse.multiline-editor-click-sets-insertion-point [#25335]", {}, async (s, f) => {
+  s.send(paste("hello\nworld"));
+  await s.see("world");
+  s.send(mouse(s.row("> hello"), 6) + "X");
+  const pane = await s.see("> heXllo");
+  assert(pane.includes("world"), pane);
+  assert.equal(f.calls(), 0);
+  s.send("\x03");
+  await s.see("Message mito");
+});
+
+await liveEditor("batch3.keys.legacy-ctrl-c-and-ctrl-d [#25160]", {}, async (s, f) => {
+  s.send("draft to discard");
+  await s.see("> draft to discard");
+  s.send("\x03");
+  await s.see("Message mito");
+  assert(!s.read().includes("draft to discard"));
+  assert.equal(s.exitStatus(), "running");
+  assert.equal(f.calls(), 0);
+  // liveEditor sends legacy Ctrl+D and verifies the process exits cleanly.
+});
+
+await liveEditor("batch3.keys.rebinding-submit-keeps-selector-enter [#25099]", {
+  models: true, keys: { "tui.input.submit": ["enter", "ctrl+enter"] }, turns: ["MODIFIED-ENTER-OK"],
+}, async (s, f) => {
+  s.send("submit with a modifier" + csi + "13;5u");
+  await s.see("MODIFIED-ENTER-OK");
+  await openMenu(s, "/model", "Model Selector");
+  s.send("azure");
+  await s.see("→   azure");
+  s.send("\r");
+  await s.see("Switched model to local/azure");
+  await s.gone("Model Selector");
+  assert.equal(f.calls(), 1);
+});
+
+await liveEditor("batch3.model.current-marker-stays-on-active-model [#20270]", { models: true }, async (s, f) => {
+  await openMenu(s, "/model", "Model Selector");
+  await s.see("→ ✓ probe [local]");
+  s.send(down);
+  const pane = await s.gone("→ ✓ probe [local]");
+  assert(pane.includes("  ✓ probe [local]"), pane);
+  assert.match(pane, /→   (?:amber|azure|plum) \[local\]/);
+  s.send(esc);
+  await s.gone("Model Selector");
+  assert.equal(f.calls(), 0);
+});
+
+await liveEditor("batch3.model.prefilled-query-continues-at-end [#20277]", { models: true }, async (s, f) => {
+  s.send(paste("/model az") + "\r");
+  await s.see("Model Selector");
+  await s.see("> az");
+  s.send("ure");
+  await s.see("> azure");
+  s.send("\r");
+  await s.see("Switched model to local/azure");
+  assert.equal(f.calls(), 0);
+});
+
+const scopedModelTitle = "Scoped Models (Ctrl+P)";
+const scopedModelIds = ["amber", "azure", "plum", "probe"];
+const nonCurrentScopedModelIds = scopedModelIds.filter(id => id !== "probe");
+async function seeScopedModelMarks(s: Screen, enabled: string[]) {
+  await until(() => {
+    const pane = s.read();
+    const rows = pane.split("\n");
+    const matches = scopedModelIds.every(id => {
+      const markedId = (enabled.includes(id) ? "✓ " : "  ") + id + " ";
+      return rows.some(row => row.startsWith("  → " + markedId) || row.startsWith("    " + markedId));
+    });
+    return matches ? "matched scoped model checkmarks" : pane;
+  }, "matched scoped model checkmarks");
+}
+
+const scopedModelCases: [string, [keys: string, enabled: string[]][]][] = [
+  ["enable-all [#20926]", [["\r", ["probe"]], ["\x01", scopedModelIds]]],
+  ["disable-selected-after-enabling-all [#20927]", [["\x01", scopedModelIds], ["\r", nonCurrentScopedModelIds]]],
+  ["enable-only-selected-after-clear [#20928]", [["\x01", scopedModelIds], ["\x18", []], ["\r", ["probe"]]]],
+  ["restore-all-enabled-after-last-toggle [#20929]", [
+    ["\x01", scopedModelIds], ["\r", nonCurrentScopedModelIds],
+    [down.repeat(3) + "\r", scopedModelIds],
+  ]],
+];
+for (const [name, steps] of scopedModelCases) {
+  await liveEditor("batch3.scoped-models." + name, { models: true }, async (s, f) => {
+    await openMenu(s, "/scoped-models", scopedModelTitle);
+    await seeScopedModelMarks(s, []);
+    await s.see("→   probe [local]");
+    for (const [keys, enabled] of steps) {
+      s.send(keys);
+      await seeScopedModelMarks(s, enabled);
+      if (enabled.length === scopedModelIds.length) await s.see("all enabled");
+      else await s.gone("all enabled");
+    }
+    assert.equal(f.calls(), 0);
+    s.send(esc);
+    await s.gone(scopedModelTitle);
+  });
+}
+
+await liveEditor("batch3.scoped-models.names-beside-ids [#20925]", { models: true }, async (s, f) => {
+  await openMenu(s, "/scoped-models", scopedModelTitle);
+  const pane = await s.see("azure (Ocean Blue) [local]");
+  assert.match(pane, /amber \[local\]/);
+  s.send(esc);
+  await s.gone(scopedModelTitle);
+  assert.equal(f.calls(), 0);
+});
+
+await liveEditor("batch3.scoped-models.cursor-key-preserves-selection [#20932]", { models: true }, async (s, f) => {
+  await openMenu(s, "/scoped-models", scopedModelTitle);
+  s.send("\x01");
+  await s.see("all enabled");
+  s.send("a");
+  await s.see("→ ✓ amber [local]");
+  s.send(down);
+  await s.see("→ ✓ azure (Ocean Blue) [local]");
+  s.send(left + "\r");
+  const pane = await s.see("→   azure (Ocean Blue) [local]");
+  assert(pane.includes("✓ amber [local]"), pane);
+  s.send(esc);
+  await s.gone(scopedModelTitle);
+  assert.equal(f.calls(), 0);
+});
+
+await liveEditor("batch3.resume.interactive-picker-shows-rename-hint [#21121]", { sessions: true }, async (s, f) => {
+  await openMenu(s, "/resume", "Resume Session");
+  await s.see("ctrl+r rename");
+  s.send(esc);
+  await s.gone("Resume Session");
+  assert.equal(f.calls(), 0);
+});
+
+await liveEditor("batch3.mouse.click-toggles-settings-row [#25330]", {}, async (s, f) => {
+  await openMenu(s, "/settings", "Settings");
+  await s.see("→ Theme");
+  const before = await s.see("Quiet startup");
+  const row = s.row("Quiet startup");
+  assert.match(before.split("\n")[row - 1], /Quiet startup\s+false/);
+  s.send(mouse(row, 8));
+  await until(() => s.read().split("\n")[row - 1].replace(/ +/g, " "), "→ Quiet startup true");
+  await until(() => {
+    const settings = JSON.parse(readFileSync(join(f.root, "agent", "settings.json"), "utf8"));
+    return String(settings.quietStartup);
+  }, "true");
+  s.send(esc);
+  await s.gone("── Settings ");
+  assert.equal(f.calls(), 0);
 });
 
 assert(passed + failed > 0, "filter matched no tests");
