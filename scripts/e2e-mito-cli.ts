@@ -121,6 +121,11 @@ class Rpc {
     if (this.#child.exitCode === null) this.#child.kill("SIGKILL");
     await Promise.all([this.#child.exited, this.#stderr, this.#output]);
   }
+
+  async terminate() {
+    await stopParityChild(this.#child);
+    await Promise.all([this.#stderr, this.#output]);
+  }
 }
 
 type Fixture = {
@@ -158,6 +163,7 @@ async function scenario(name: string, test: (fixture: Fixture) => Promise<void>)
     const env = {
       HOME: home,
       PI_CODING_AGENT_DIR: agentDir,
+      PI_BUN_BIN: process.execPath,
       PATH: process.env.PATH ?? "/usr/bin:/bin",
       NO_COLOR: "1",
     };
@@ -1530,6 +1536,295 @@ await cliScenario("[#21426] codemode-only MCP tools stay callable after navigati
     const branchTurn = modelRequest(fixture, 2);
     assert(!JSON.stringify(branchTurn.messages).includes("LaterReply"));
   });
+});
+
+async function stopParityChild(child: {
+  exitCode: number | null;
+  exited: Promise<number>;
+  kill: (signal: "SIGTERM" | "SIGKILL") => void;
+}) {
+  if (child.exitCode !== null) {
+    await child.exited;
+    return;
+  }
+  try { child.kill("SIGTERM"); } catch { /* The process may have exited. */ }
+  const timer = setTimeout(() => {
+    try { child.kill("SIGKILL"); } catch { /* The process may have exited. */ }
+  }, 1000);
+  try {
+    await child.exited;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function runParityCli(fixture: CliFixture, args: string[]) {
+  const child = spawnCli(fixture, args);
+  const output = Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    child.stdin.end();
+    const [code, stdout, stderr] = await Promise.race([
+      output,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Timed out waiting for mito to exit")), 25_000);
+      }),
+    ]);
+    return { code, stdout, stderr };
+  } finally {
+    clearTimeout(timer);
+    await stopParityChild(child);
+    await output;
+  }
+}
+
+async function withParityRpc(fixture: CliFixture, test: (rpc: Rpc) => Promise<void>) {
+  const rpc = new Rpc(bin, fixture.root, { ...fixture.env, PI_OFFLINE: "1" }, fixture.session);
+  try {
+    await test(rpc);
+  } finally {
+    await rpc.terminate();
+  }
+}
+
+function updateSettings(fixture: CliFixture, changes: Frame) {
+  const path = join(fixture.agentDir, "settings.json");
+  writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, "utf8")), ...changes }));
+}
+
+function wireSystemPrompt(fixture: CliFixture, index?: number) {
+  return modelRequest(fixture, index).messages.find((message) => message.role === "system")?.content ?? "";
+}
+
+await cliScenario("[#21420] --no-tools initializes MCP and declares no tools", async (fixture) => {
+  await withDocs(fixture, { exposure: "direct" }, async ({ methods, calls }) => {
+    const search = { name: searchTool, args: { query: "found" } };
+    mockTurns(fixture, search, "done");
+    const { tools: [result] } = await runToolJson(fixture, ["--no-tools", "--no-session"]);
+    assert.equal(methods.filter((method) => method === "initialize").length, 1);
+    assert.deepEqual(wireTools(modelRequest(fixture, 0)), []);
+    assert.equal(result.toolName, searchTool);
+    assert.equal(result.isError, true);
+    assert.deepEqual(calls, []);
+  });
+});
+
+await cliScenario("[#21356] codemode only inlines hidden read guidelines even with a zero budget", async (fixture) => {
+  updateSettings(fixture, { codemode: { mode: "only", inlineBudget: 0 } });
+  writeFileSync(join(fixture.root, "note.txt"), "nested read");
+  const result = await runScript(fixture, 'text(await api("read")); text(await tools.read({ path: "note.txt" }));', "read,codemode");
+  const prompt = wireSystemPrompt(fixture, 0);
+  const section = prompt.match(/<codemode>\n[\s\S]*?\n<\/codemode>/)?.[0];
+  assert(section, prompt);
+  assert(section.includes("### `read`"));
+  const guideline = "Use read to examine files instead of cat or sed.";
+  assert(section.includes("- " + guideline));
+  assert(!prompt.replace(section, "").includes(guideline));
+  assert(scriptOutput(result).includes("// - " + guideline));
+  assert(scriptOutput(result).endsWith("\nnested read"));
+  assert.deepEqual(wireTools(modelRequest(fixture, 0)).map(({ name }) => name), ["codemode"]);
+});
+
+await cliScenario("[#20914] get_entries returns only entries after a valid cursor", async (fixture) => {
+  await withParityRpc(fixture, async (rpc) => {
+    await rpc.prompt("Record a turn");
+    const full = await rpc.command<{ entries: Entry[]; leafId: string }>("get_entries");
+    assert(full.entries.length >= 2);
+    assert(full.entries.every(({ id }) => id));
+    assert.equal(full.leafId, full.entries.at(-1)?.id);
+    const after = await rpc.command<typeof full>("get_entries", { since: full.entries[0].id });
+    assert.deepEqual(after, { entries: full.entries.slice(1), leafId: full.leafId });
+    const unknown = await rpc.response("get_entries", { since: "nonexistent-id" });
+    assert.equal(unknown.success, false);
+    assert.match(String(unknown.error), /Entry not found/);
+  });
+});
+
+await cliScenario("setActiveTools makes a startup-hidden codemode tool directly callable on the next turn", async (fixture) => {
+  updateSettings(fixture, { codemode: { mode: "only" } });
+  writeFileSync(join(fixture.root, "note.txt"), "live active tool result");
+  extend(fixture, `
+    export default pi => {
+      pi.on("tool_result", (event) => {
+        if (event.toolName === "codemode" && !event.isError) pi.setActiveTools(["read"]);
+      });
+    };
+  `);
+  const read = { name: "read", args: { path: "note.txt" } };
+  mockTurns(fixture, read, scriptCall('return "switch tools";'), read, "done");
+  const { tools } = await runToolJson(fixture, ["--tools", "read,codemode", "--no-session"]);
+
+  assert.deepEqual(wireTools(modelRequest(fixture, 0)).map(({ name }) => name), ["codemode"]);
+  assert.deepEqual(wireTools(modelRequest(fixture, 2)).map(({ name }) => name), ["read"]);
+  assert.deepEqual(tools.map(({ toolName, isError }) => [toolName, isError]), [
+    ["read", true], ["codemode", false], ["read", false],
+  ]);
+  assert.equal(tools[0].result.content[0].text, "Tool read not found");
+  assert.deepEqual(tools[2].result.content, [{ type: "text", text: "live active tool result" }]);
+});
+
+for (const [id, mode] of [["[#20285]", "text"], ["[#20286]", "json"]] as const) {
+  await cliScenario(`${id} warns about the invalid models.json once on stderr in ${mode} mode`, async (fixture) => {
+    writeFileSync(join(fixture.agentDir, "models.json"), JSON.stringify({
+      providers: {
+        local: {
+          baseUrl: "http://127.0.0.1:9/v1", api: "openai-completions", apiKey: "test",
+          models: [{ id: "local-model", contextWindow: "32000" }],
+        },
+      },
+    }));
+    const modeArgs = mode === "text" ? ["--print"] : ["--mode", "json"];
+    const result = await runParityCli(fixture, [...modeArgs, "--model", "local/local-model", "hi"]);
+    assert.equal(result.stderr.match(/Warning: models\.json error:/g)?.length, 1, result.stderr);
+    assert.equal(result.stderr.match(/providers\.local\.models\.0\.contextWindow/g)?.length, 1, result.stderr);
+    assert.doesNotMatch(result.stdout, /models\.json error/);
+  });
+}
+
+function registerAllowlistTools(fixture: CliFixture) {
+  extend(fixture, `
+    export default function(pi) {
+      pi.on("session_start", () => {
+        pi.registerTool({
+          name: "dynamic_tool", label: "Dynamic tool", description: "Tool registered from session_start",
+          promptSnippet: "Run dynamic test behavior", parameters: { type: "object", properties: {} },
+          execute: async () => ({ content: [{ type: "text", text: "dynamic result" }] }),
+        });
+      });
+    }
+  `);
+}
+
+async function runLateExtensionTool(fixture: CliFixture, flags: string[]) {
+  const request = fixture.requests.length;
+  mockTurns(fixture, { name: "dynamic_tool", args: {} }, "done");
+  const { tools } = await runToolJson(fixture, [...flags, "--no-session"]);
+  assert.equal(tools.length, 1);
+  assert.equal(tools[0].toolName, "dynamic_tool");
+  return { result: tools[0], wire: wireTools(modelRequest(fixture, request)), prompt: wireSystemPrompt(fixture, request) };
+}
+
+await cliScenario("[#21627] an empty allowlist blocks a tool registered during session_start", async (fixture) => {
+  registerAllowlistTools(fixture);
+  const allowed = await runLateExtensionTool(fixture, ["--tools", "dynamic_tool"]);
+  assert.deepEqual(allowed.wire.map(({ name }) => name), ["dynamic_tool"]);
+  assert.equal(allowed.result.isError, false);
+  assert.deepEqual(allowed.result.result.content, [{ type: "text", text: "dynamic result" }]);
+
+  const denied = await runLateExtensionTool(fixture, ["--tools", ""]);
+  assert.deepEqual(denied.wire, []);
+  assert.match(denied.prompt, /<tools>\n\(none\)\n/);
+  assert.doesNotMatch(denied.prompt, /dynamic_tool/);
+  assert.equal(denied.result.isError, true);
+  assert.equal(denied.result.result.content[0].text, "Tool dynamic_tool not found");
+});
+
+await cliScenario("[#21646] --no-builtin-tools keeps late extension tools active and --no-tools removes them", async (fixture) => {
+  registerAllowlistTools(fixture);
+  const builtinDisabled = await runLateExtensionTool(fixture, ["--no-builtin-tools"]);
+  assert.deepEqual(builtinDisabled.wire.map(({ name }) => name), ["dynamic_tool"]);
+  assert.doesNotMatch(builtinDisabled.prompt, /^- (read|bash):/m);
+  assert.equal(builtinDisabled.result.isError, false);
+  assert.deepEqual(builtinDisabled.result.result.content, [{ type: "text", text: "dynamic result" }]);
+
+  const allDisabled = await runLateExtensionTool(fixture, ["--no-tools"]);
+  assert.deepEqual(allDisabled.wire, []);
+  assert.match(allDisabled.prompt, /<tools>\n\(none\)\n/);
+  assert.equal(allDisabled.result.isError, true);
+  assert.equal(allDisabled.result.result.content[0].text, "Tool dynamic_tool not found");
+});
+
+await cliScenario("[#21760] project provider retry count preserves the global timeout and delay cap", async (fixture) => {
+  updateSettings(fixture, { retry: { enabled: false, provider: { timeoutMs: 1000, maxRetries: 0, maxRetryDelayMs: 40 } } });
+  const project = join(fixture.root, ".pi");
+  mkdirSync(project);
+  writeFileSync(join(project, "settings.json"), JSON.stringify({ retry: { provider: { maxRetries: 2 } } }));
+  fixture.reply = () => fixture.requests.length <= 2
+    ? new Response("retry", { status: 429, headers: { "Retry-After-Ms": "10" } })
+    : "recovered";
+  const recovered = await runParityCli(fixture, [...printArgs, "--approve", "retry"]);
+  assert.equal(recovered.code, 0, recovered.stderr);
+  assert.equal(recovered.stdout.trim(), "recovered");
+  assert.equal(fixture.requests.length, 3);
+
+  fixture.reply = () => new Response("over the cap", { status: 429, headers: { "Retry-After-Ms": "100" } });
+  const capped = await runParityCli(fixture, [...printArgs, "--approve", "respect delay cap"]);
+  assert.notEqual(capped.code, 0);
+  assert.equal(fixture.requests.length, 4);
+
+  // The Mistral HTTP adapter applies the provider timeout to its response headers.
+  const modelsPath = join(fixture.agentDir, "models.json");
+  const models = JSON.parse(readFileSync(modelsPath, "utf8"));
+  models.providers["cli-test"].api = "mistral-conversations";
+  writeFileSync(modelsPath, JSON.stringify(models));
+  const release = Promise.withResolvers<void>();
+  fixture.hold = release.promise;
+  try {
+    const timedOut = await runParityCli(fixture, [...printArgs, "--approve", "respect timeout"]);
+    assert.equal(timedOut.code, 1, timedOut.stderr);
+    assert.match(timedOut.stderr, /Mistral response headers timed out after 1000ms/);
+    assert.equal(fixture.requests.length, 5);
+  } finally {
+    release.resolve();
+  }
+});
+
+await cliScenario("[#21765] JSON toolcall_start includes the call id and tool name", async (fixture) => {
+  mockTurns(fixture, { name: "write", args: { path: "output.txt", content: "x".repeat(100) } });
+  const result = await runParityCli(fixture, ["--mode", "json", ...modelArgs, "--no-session", "--tools", "write", "write a file"]);
+  assert.equal(result.code, 0, result.stderr);
+  const events = result.stdout.trim().split("\n").map((line) => JSON.parse(line));
+  const update = events.find((event) => event.type === "message_update" && event.assistantMessageEvent.type === "toolcall_start");
+  assert(update);
+  const start = events.find((event) => event.type === "message_start" && event.message?.role === "assistant");
+  assert(start?.message.usage);
+  assert.deepEqual(update, {
+    type: "message_update",
+    usage: start.message.usage,
+    assistantMessageEvent: { type: "toolcall_start", contentIndex: 0, id: "live-tool-0", toolName: "write" },
+  });
+  assert.equal(readFileSync(join(fixture.root, "output.txt"), "utf8"), "x".repeat(100));
+});
+
+await cliScenario("[#21575] RPC streams the extension entry from startup session_start once", async (fixture) => {
+  const marker = join(fixture.root, "rpc-starts");
+  extend(fixture, `
+    import { appendFileSync } from "node:fs";
+    export default pi => {
+      let count = 0;
+      pi.on("session_start", (event) => {
+        const reason = event.reason + ":" + count++;
+        appendFileSync(${JSON.stringify(marker)}, reason + "\\n");
+        pi.appendEntry("start-marker", reason);
+      });
+    };
+  `);
+  await withParityRpc(fixture, async (rpc) => {
+    const data = await rpc.command<{ entries: Entry[] }>("get_entries");
+    const isMarker = (entry: Frame) => entry.type === "custom" && entry.customType === "start-marker";
+    const markers = rpc.transcript.filter((entry) => entry.type === "entry_appended" && isMarker(entry.entry as Frame));
+    assert.deepEqual(markers.map((event) => (event.entry as Frame).data), ["startup:0"]);
+    assert.deepEqual(data.entries.filter(isMarker), markers.map((event) => event.entry));
+    assert.equal(readFileSync(marker, "utf8"), "startup:0\n");
+  });
+});
+
+await cliScenario("[#21572] JSON print mode streams session_start entries for startup and ctx.newSession()", async (fixture) => {
+  extend(fixture, `
+    export default pi => {
+      pi.on("session_start", (event) => pi.appendEntry("start-marker", event.reason));
+      pi.registerCommand("renew", {
+        description: "Start a new session",
+        handler: async (_args, ctx) => { await ctx.newSession(); },
+      });
+    };
+  `);
+  const result = await runParityCli(fixture, ["--mode", "json", ...modelArgs, "--no-session", "/renew"]);
+  assert.equal(result.code, 0, result.stderr);
+  const [header, ...events] = result.stdout.trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(header.type, "session");
+  const markers = events.filter((event) => event.type === "entry_appended" && event.entry?.customType === "start-marker");
+  assert.deepEqual(markers.map(({ entry }) => [entry.type, entry.data]), [["custom", "startup"], ["custom", "new"]]);
 });
 
 console.log(`mito CLI/RPC: ${passed} passed, ${failed} failed`);
