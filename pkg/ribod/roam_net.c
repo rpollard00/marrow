@@ -887,6 +887,14 @@ void bp_roam_net_wake_drain(int32_t read_fd) {
     }
 }
 
+int32_t bp_roam_net_check_writable(int32_t fd) {
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0) return -errno;
+    int mode = flags & O_ACCMODE;
+    if (mode != O_WRONLY && mode != O_RDWR) return -EBADF;
+    return 0;
+}
+
 int32_t bp_roam_net_dup_cloexec(int32_t fd) {
     if (fd < 0) return -EBADF;
     int nfd = fcntl(fd, F_DUPFD_CLOEXEC, 0);

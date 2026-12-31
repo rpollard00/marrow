@@ -96,6 +96,10 @@ pub fn control_init_db(db: marrow.cyto_sqlite.Db) -> ()
     )?
     cp_exec(
         db,
+        "CREATE TABLE IF NOT EXISTS roam_ctrl_apply_records (seq INTEGER PRIMARY KEY, outcome TEXT NOT NULL) STRICT;"
+    )?
+    cp_exec(
+        db,
         "CREATE TABLE IF NOT EXISTS roam_ctrl_tickets (ticket TEXT PRIMARY KEY, source_path TEXT NOT NULL, plugin_name TEXT NOT NULL, version TEXT NOT NULL, requires_csv TEXT NOT NULL DEFAULT '', offered_csv TEXT NOT NULL DEFAULT '') STRICT;"
     )?
 }
@@ -296,10 +300,18 @@ priv fn cp_web_status(db: marrow.cyto_sqlite.Db, data: str, admin: marrow.ribo_a
         .Updates { count } => "{\"kind\":\"updates\",\"count\":$count}"
         .None => "{\"kind\":\"none\"}"
     }
-    let seq = control_last_apply_seq(db)?
-    let last = if seq is .Some(n) { "{\"seq\":$n}" }
-        else if view.last_apply is .Some(record) { "{\"seq\":${record.seq}}" } else { "null" }
+    let last = cp_last_apply_record(db, data)
     ("{\"rows\":${rows.finish()},\"moreAfter\":false}", status, state.to_apply, last, marks)
+}
+
+// Rows written by older daemons only contained a count and timestamp. They
+// still contribute to the sequence, but cannot be used to publish a rollout.
+priv fn cp_last_apply_record(db: marrow.cyto_sqlite.Db, data: str) -> str
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs } {
+    let raw = (try std.sys.Fs.read_text("$data/server/last-apply.json")).ok() ?? ""
+    let file = marrow.ribo_plugins.parse_apply_record_json(raw).ok()
+    web_lookup(db, "SELECT outcome FROM roam_ctrl_apply_records WHERE seq > CAST(?1 AS INTEGER) ORDER BY seq DESC LIMIT 1;",
+        if file is .Some(record) { "${record.seq}" } else { "0" }) ?? (if file.is_some() { raw } else { "null" })
 }
 
 pub fn control_to_apply_count(db: marrow.cyto_sqlite.Db, data: str, admin: marrow.ribo_auth.AdminPluginsPolicy = marrow.ribo_auth.AdminPluginsPolicy.default())
@@ -336,75 +348,88 @@ pub fn control_apply(db: marrow.cyto_sqlite.Db) -> u64
     needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs }
     fails { ControlPluginError }
 {
-    control_apply_only(db, .None)?
+    let (applied, _) = control_apply_only(db, .None)?
+    applied
 }
 
-priv fn control_apply_only(db: marrow.cyto_sqlite.Db, only: Option<Vec<str>>) -> u64
+priv fn control_apply_only(db: marrow.cyto_sqlite.Db, only: Option<Vec<str>>,
+    outcome: Option<marrow.ribo_plugins.ApplyRecord> = .None) -> (u64, i64)
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs } fails { ControlPluginError } {
+    let (updates, _, blocked) = cp_prepare_apply(db, only)?
+    errdefer db.rollback()
+    if blocked is .Some(message) { fail .Invalid { message } }
+    let seq = cp_save_apply(db, updates.view_of(), outcome, only)?
+    (updates.len(), seq)
+}
+
+priv fn cp_prepare_apply(db: marrow.cyto_sqlite.Db, only: Option<Vec<str>>)
+    -> (Vec<(str, str)>, marrow.ribo_plugins.PendingInstalls, Option<str>)
     needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs } fails { ControlPluginError } {
     control_init_db(db)?
-    match try db.begin_immediate() {
-        .Ok(_) => ()
-        .Err(e) => fail cp_sql_err(e)
-    }
-    let updates = match try cp_changes(db, only) {
-        .Ok(rows) => rows
-        .Err(e) => { db.rollback(); fail e }
-    }
-    let rows = match try cp_store_rows(db) {
-        .Ok(v) => if only is .Some(names) { v.filter { row => names.contains(row.plugin) } } else { v }
-        .Err(e) => { db.rollback(); fail e }
-    }
+    if (try db.begin_immediate()) is .Err(e) { fail cp_sql_err(e) }
+    errdefer db.rollback()
+    let updates = cp_changes(db, only)?
+    let rows = cp_store_rows(db)?
     let marks = marrow.ribo_plugins.empty_plugin_marks()
     for change in updates { marks.dirty.push(change.0.clone()) }
     cp_install_marks(mut marks, rows.view_of())
-    if !marks.install.is_empty() || !marks.restart.is_empty() {
-        db.rollback()
-        if !marks.install.is_empty() {
-            let names = std.text.join(marks.install, ", ")
-            fail .Invalid { message: "Install dependencies for $names before applying" }
+    let blocked: Option<str> = if !marks.install.is_empty() {
+        .Some("Install dependencies for ${std.text.join(marks.install, ", ")} before applying")
+    } else if !marks.restart.is_empty() {
+        .Some("Restart required for ${std.text.join(marks.restart, ", ")}")
+    } else { .None }
+    (updates, marrow.ribo_plugins.PendingInstalls { waiting: marks.install, restart: marks.restart }, blocked)
+}
+
+priv fn cp_save_apply(db: marrow.cyto_sqlite.Db, updates: [(str, str)], outcome: Option<marrow.ribo_plugins.ApplyRecord>,
+    only: Option<Vec<str>>) -> i64 needs { marrow.cyto_sqlite.SqlSys } fails { ControlPluginError } {
+    let saved = try {
+        for update in updates {
+            let st = db.prepare("UPDATE roam_ctrl_plugins SET file_digest = ?1 WHERE name = ?2;")?
+            defer st.finalize()
+            st.bind_text(1, update.1)?
+            st.bind_text(2, update.0)?
+            let _ = st.step()?
         }
-        let names = std.text.join(marks.restart, ", ")
-        fail .Invalid { message: "Restart required for $names" }
+        let seq = cp_insert_apply(db, updates.len(), outcome, only)?
+        db.commit()?
+        seq
     }
-    for i in 0..updates.len() {
-        let stu = match try db.prepare("UPDATE roam_ctrl_plugins SET file_digest = ?1 WHERE name = ?2;") {
-            .Ok(s) => s
-            .Err(e) => {
-                db.rollback()
-                fail cp_sql_err(e)
-            }
-        }
-        let _ = try stu.bind_text(1, updates[i].1)
-        let _ = try stu.bind_text(2, updates[i].0)
-        let step_res = try stu.step()
-        stu.finalize()
-        if step_res is .Err(e) {
-            db.rollback()
-            fail cp_sql_err(e)
-        }
+    match saved {
+        .Ok(seq) => seq
+        .Err(e) => fail cp_sql_err(e)
     }
-    let rec = match try db.prepare("INSERT INTO roam_ctrl_applies(applied_count, at_ms) VALUES(?1, 0);") {
-        .Ok(s) => s
-        .Err(e) => {
-            db.rollback()
-            fail cp_sql_err(e)
-        }
+}
+
+// Keep the rollout and its sequence in the same WAL transaction as the file
+// baselines. The imported file's sequence is a floor when moving an existing Pi.
+priv fn cp_insert_apply(db: marrow.cyto_sqlite.Db, count: u64, outcome: Option<marrow.ribo_plugins.ApplyRecord>,
+    only: Option<Vec<str>>) -> i64
+    needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    let st = db.prepare("INSERT INTO roam_ctrl_applies(seq, applied_count, at_ms)
+        VALUES((SELECT max(?1, coalesce((SELECT seq FROM sqlite_sequence WHERE name = 'roam_ctrl_applies'), 0)) + 1),
+        ?2, CAST(round((julianday('now') - 2440587.5) * 86400000) AS INTEGER))
+        RETURNING seq, at_ms;")?
+    defer st.finalize()
+    st.bind_i64(1, if outcome is .Some(record) { record.seq } else { 0i64 })?
+    st.bind_i64(2, count.to_i64())?
+    let _ = st.step()?
+    let seq = st.col_i64(0)
+    let at = st.col_i64(1)
+    let _ = st.step()?
+    if outcome is .Some(draft) {
+        let record = draft.clone()
+        record.seq = seq
+        record.applied_at = at
+        let result = db.prepare("INSERT INTO roam_ctrl_apply_records(seq, outcome) VALUES(?1,
+            CASE WHEN ?3 IS NULL THEN ?2 ELSE json_set(?2, '$.scope', json_object('kind', 'recheck', 'plugins', json(?3))) END);")?
+        defer result.finalize()
+        result.bind_i64(1, seq)?
+        result.bind_text(2, marrow.ribo_plugins.apply_record_to_json(record))?
+        if only is .Some(names) { result.bind_text(3, std.json.encode(names))? }
+        let _ = result.step()?
     }
-    let _ = try rec.bind_i64(1, updates.len().to_i64())
-    let rec_res = try rec.step()
-    rec.finalize()
-    if rec_res is .Err(e) {
-        db.rollback()
-        fail cp_sql_err(e)
-    }
-    match try db.commit() {
-        .Ok(_) => ()
-        .Err(e) => {
-            db.rollback()
-            fail cp_sql_err(e)
-        }
-    }
-    updates.len()
+    seq
 }
 
 /// Switches plugins on/off, refusing empty lists or unknown names without writing (`#1880`, `#1883`, `#1887`).
@@ -943,7 +968,10 @@ pub fn control_dispatch_json(
 {
     if method == "control.apply" {
         let _ = stage_control_apply(data_dir, admin, db_path)?
-        return record_control_apply(db)?
+        // A standalone dispatch has no running host to publish to.
+        let record = cp_apply_outcome(data_dir, [], .None)
+        let (applied, seq) = control_apply_only(db, .None, .Some(record))?
+        return "{\"seq\":$seq,\"applied\":$applied}"
     }
     control_init_db(db)?
     if method == "control.to_apply" {
@@ -1115,15 +1143,10 @@ pub fn control_dispatch_json(
         return cp_write_config_json(files.view_of())
     }
     if method == "control.last_apply" {
-        let last = control_last_apply_seq(db)?
-        let w = std.json.Writer.new()
-        w.object { mut w =>
-            match last {
-                .Some(seq) => w.field_u64("seq", seq)
-                .None => w.field_null("seq")
-            }
-        }
-        return w.finish()
+        let last = cp_last_apply_record(db, data_dir)
+        if last != "null" { return last }
+        if control_last_apply_seq(db)? is .Some(seq) { return "{\"seq\":$seq}" }
+        return "{\"seq\":null}"
     }
     fail .Invalid { message: "control: unknown method '$method'" }
 }
@@ -1140,11 +1163,4 @@ priv fn stage_control_apply(data_dir: str, admin: marrow.ribo_auth.AdminPluginsP
         .Ok(staged) => staged
         .Err(e) => fail .Invalid { message: "$e" },
     }
-}
-
-priv fn record_control_apply(db: marrow.cyto_sqlite.Db, only: Option<Vec<str>> = .None) -> str
-    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs } fails { ControlPluginError } {
-    let applied = control_apply_only(db, only)?
-    let seq = db.last_insert_rowid().to_u64()
-    "{\"seq\":$seq,\"applied\":$applied}"
 }

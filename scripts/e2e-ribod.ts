@@ -18,9 +18,11 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
+  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -30,6 +32,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createConnection } from "node:net";
+import { createServer, type Socket } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { inflateRawSync } from "node:zlib";
@@ -1126,11 +1129,27 @@ interface StartedDaemon {
   exitCode: () => number | null;
 }
 
+function spawnWithReadyPipe(
+  program: string,
+  args: string[],
+  options: { env: Record<string, string | undefined>; stdio: ["ignore", "pipe", "pipe", "pipe"] },
+): ChildProcess {
+  // Use Bun's stdout pipe exclusively for readiness. Ordinary stdout goes to
+  // stderr, and exec keeps the child PID equal to the reported daemon PID.
+  const child: ChildProcess = spawn(
+    "/bin/bash", ["-c", 'exec 3>&1 1>&2; exec "$@"', "ribod-ready", program, ...args],
+    { env: options.env, stdio: options.stdio.slice(0, 3) },
+  );
+  child.stdio[3] = child.stdout;
+  return child;
+}
+
 async function startDaemonWithReadyFd(
   bin: string,
   extraArgs: string[],
   env: Record<string, string | undefined>,
 ): Promise<StartedDaemon> {
+  const spawn = spawnWithReadyPipe;
   const proc = spawn(bin, ["start", ...extraArgs, "--ready-fd", "3"], {
     env,
     stdio: ["ignore", "pipe", "pipe", "pipe"],
@@ -8016,6 +8035,423 @@ async function main() {
       }),
     );
 
+    await run("[#1839] Control Apply returns and publishes the persisted rollout record", () =>
+      withLiveDaemon(async ({ port }, { dir, restart }) => {
+        const token = await liveBrowserToken(port, dir);
+        const peer = await ChordWsClient.connect(port, token);
+        let observer: ChordWsClient | undefined;
+        const base = join(dirname(dir), "web-dist", "_chord", "web", "base");
+        const folder = join(dirname(dir), "apply-fixture");
+        type ApplyRecord = {
+          seq: number; appliedAt: number;
+          steps: { name: string; hosts: { kind: string; host: string; failed?: unknown[] }[] }[];
+          stopped: { step: string; lines: string[] } | null;
+          restartNeeded: string[];
+          comparison: { kind: string; failed?: { base: string; error: string }[] };
+          installs?: { waiting: string[]; restart: string[] };
+        };
+        let last: ApplyRecord;
+        try {
+          observer = await ChordWsClient.connect(port, token);
+          await Promise.all([peer.hello(), observer.hello()]);
+          const ref = await peer.hold("pi.control.plugins");
+          const observed = await observer.hold("pi.control.plugins");
+          const things = await peer.holdRaw("things", 1, "0000000000000000", {});
+          const pluginCall = async (method: string, args: Record<string, unknown> = {}) =>
+            JSON.parse((await peer.call(things.holdId, 0, { method, ...args }))!);
+          assert(peer.getMember(ref.holdId, 1) === null && observer.getMember(observed.holdId, 1) === null,
+            "fresh Pi already has an apply record");
+          const apply = async (seq: number) => {
+            const result = JSON.parse((await peer.call(ref.holdId, 0, {}))!);
+            assert(JSON.stringify(result) === JSON.stringify({ seq }), JSON.stringify(result));
+            const [record, ownRecord] = await Promise.all([
+              observer!.waitForMember<ApplyRecord | null>(observed.holdId, 1, value => value?.seq === seq),
+              peer.waitForMember<ApplyRecord | null>(ref.holdId, 1, value => value?.seq === seq),
+            ]);
+            assert(record && Number.isInteger(record.appliedAt) && record.appliedAt > 0, JSON.stringify(record));
+            assert(JSON.stringify(ownRecord) === JSON.stringify(record), "holders received different apply records");
+            assert(JSON.stringify(await pluginCall("control.last_apply")) === JSON.stringify(record), "read returned another record");
+            return record;
+          };
+          const { ticket } = await pluginCall("control.preview", { source: folder });
+          await pluginCall("control.install_ticket", { ticket });
+          writeFileSync(base, '"hash-v2"');
+          const rolled = await apply(1);
+          assert(rolled.steps.map(step => step.name).join() === "server,workers,web" &&
+            rolled.steps[0].hosts.some(host => host.kind === "reloaded" && host.host === "server") &&
+            rolled.steps[1].hosts.length === 0 &&
+            rolled.stopped === null && rolled.restartNeeded.join() === base &&
+            rolled.comparison.kind === "compared", JSON.stringify(rolled));
+
+          writeFileSync(base, "invalid JSON");
+          const dependencies = { fixture: "1.0.0" };
+          writeFileSync(join(folder, "package.json"), JSON.stringify({ dependencies }));
+          writeFileSync(join(folder, "package-lock.json"), JSON.stringify({
+            lockfileVersion: 3, packages: { "": { dependencies }, "node_modules/fixture": { version: "1.0.0" } },
+          }));
+          last = await apply(2);
+          assert(last.steps.length === 0 && last.stopped?.step === "server" &&
+            last.stopped.lines.some(line => line.includes("Install dependencies for test.apply")) &&
+            last.installs?.waiting.join() === "test.apply" &&
+            last.comparison.kind === "not_compared" && last.comparison.failed?.length === 1 &&
+            last.comparison.failed[0].base === "web" && last.comparison.failed[0].error.includes(base),
+            JSON.stringify(last));
+        } finally {
+          observer?.close();
+          peer.close();
+        }
+        const fresh = await restart();
+        const holder = await ChordWsClient.connect(fresh.port, await liveBrowserToken(fresh.port, dir));
+        try {
+          await holder.hello();
+          const ref = await holder.hold("pi.control.plugins");
+          assert(JSON.stringify(holder.getMember(ref.holdId, 1)) === JSON.stringify(last!), "restart lost the apply record");
+        } finally {
+          holder.close();
+        }
+      }, root => {
+        const folder = join(root, "apply-fixture");
+        mkdirSync(folder);
+        writeFileSync(join(folder, "plugin.json"), JSON.stringify({
+          name: "test.apply", title: "Apply fixture", description: "Apply fixture", version: "1",
+        }));
+        writeFileSync(join(folder, "server.ts"), "export default () => {};");
+        return ["--web-dir", makeWebFixture(root)];
+      }),
+    );
+
+    await run("[#6024] HTTP sign-out ends just the request's browser sign-in", () =>
+      withLiveDaemon(async ({ port }, { dir }) => {
+        const laptopToken = await liveBrowserToken(port, dir);
+        const phoneToken = await liveBrowserToken(port, dir);
+        const laptop = await ChordWsClient.connect(port, laptopToken);
+        let phone: ChordWsClient | undefined;
+        try {
+          phone = await ChordWsClient.connect(port, phoneToken);
+          await Promise.all([laptop.hello(), phone.hello()]);
+          const mine = await phone.hold("pi.sign-in.mine");
+          type SignIns = { rows: { signIn: string; kind: string }[] };
+          const browserIds = (list: SignIns) => list.rows.filter(row => row.kind === "browser").map(row => row.signIn);
+          assert(browserIds(phone.getMember(mine.holdId, 0)).length === 2, "expected two browser sign-ins");
+          const signOut = (token?: string) => getLive(port, "/_pi-roam/sign-out", {
+            method: "POST",
+            headers: token ? { authorization: `Bearer ${token}` } : {},
+          });
+          assert((await signOut(laptopToken)).status === 204, "laptop sign-out failed");
+          await waitWithDeadline(laptop.closePromise, "signed-out laptop link to close");
+          const [laptopId] = laptopToken.split(".");
+          const [phoneId] = phoneToken.split(".");
+          const kept = await phone.waitForMember<SignIns>(mine.holdId, 0, list => browserIds(list).length === 1);
+          assert(browserIds(kept).join() === phoneId && phoneId !== laptopId, JSON.stringify(kept));
+          assert((await signOut(laptopToken)).status === 401, "ended token still signs out");
+          assert((await signOut()).status === 401, "anonymous sign-out accepted");
+          const stillSignedIn = await getLive(port, "/_pi-roam/signed-in", { headers: { authorization: `Bearer ${phoneToken}` } });
+          assert(stillSignedIn.status === 200, "other browser's sign-in ended");
+          // The local authenticator's sign-in is valid, but the browser endpoint cannot revoke it.
+          const localSecret = randomUUID();
+          const db = new Database(join(dir, "server", "store.sqlite"));
+          try {
+            const now = Date.now();
+            db.run("PRAGMA busy_timeout = 5000");
+            db.run(`INSERT INTO roam_sign_ins
+              (sign_in,hash,provider,subject,label,kind,person,name,created_at,last_used_at)
+              SELECT 'si-local',?,'local',subject,'This device','device',person,name,?,?
+              FROM roam_sign_ins WHERE sign_in = ?`,
+              [createHash("sha256").update(localSecret).digest("hex"), now, now, phoneId]);
+            const localToken = `si-local.${localSecret}`;
+            assert((await signOut(localToken)).status === 403, "browser sign-out accepted the local sign-in");
+            assert((await getLive(port, "/_pi-roam/signed-in", {
+              headers: { authorization: `Bearer ${localToken}` },
+            })).status === 200, "refused sign-out ended the local sign-in");
+            const browserRows = db.query("SELECT sign_in FROM roam_sign_ins WHERE kind = 'browser'").all();
+            assert(JSON.stringify(browserRows) === JSON.stringify([{ sign_in: phoneId }]), JSON.stringify(browserRows));
+          } finally {
+            db.close();
+          }
+          await phone.ping();
+        } finally {
+          phone?.close();
+          laptop.close();
+        }
+      }),
+    );
+
+    await run("[#6949] The live model sees Durable's coding-tool order and the switch list ends with manage", () =>
+      withParityModel(async ({ peer, home }, model) => {
+        const { chat } = await openParitySession(peer, home);
+        model.enqueue({ text: "Tools received." });
+        await peer.call(chat.holdId, 2, { parts: ["List the coding tools."], to: "agent" });
+        await peer.waitForMember<ChatView>(chat.holdId, 1, view => JSON.stringify(view.entries).includes("Tools received."));
+        const coding = ["read", "write", "edit", "bash"];
+        const sent = model.requests[0]?.body.tools as { function: { name: string } }[];
+        assert(Array.isArray(sent), "model request had no tools");
+        const advertised = sent.map(tool => tool.function.name);
+        const offered = advertised.filter((name: string) => coding.includes(name));
+        assert(!advertised.includes("manage"), "manage was offered as a coding tool");
+        assert(JSON.stringify(offered) === JSON.stringify(coding), JSON.stringify(offered));
+
+        const tools = await peer.hold("pi.tools.coding", { thing: "pi.tools.coding" });
+        const switches = [...coding, "manage"];
+        for (const tool of switches.toReversed()) {
+          const disabled = JSON.parse((await peer.call(tools.holdId, 0, { tool, on: false }))!) as string[];
+          assert(disabled.join() === switches.slice(switches.indexOf(tool)).join(), JSON.stringify(disabled));
+        }
+        await peer.waitForMember<string[]>(tools.holdId, 0, disabled => disabled.join() === switches.join());
+      }),
+    );
+
+    async function checkLocalStatus(
+      respond: (socket: Socket) => void,
+      assertTiming: (elapsedMs: number) => void,
+    ) {
+      const dir = mkdtempSync(join(tmpdir(), "rls-"));
+      const sockets = new Set<Socket>();
+      const server = createServer(socket => {
+        sockets.add(socket);
+        socket.on("error", () => {});
+        socket.once("close", () => sockets.delete(socket));
+        socket.once("data", () => respond(socket));
+      });
+      try {
+        await new Promise<void>((resolve, reject) => {
+          server.once("error", reject);
+          server.listen(join(dir, "server.sock"), resolve);
+        });
+        const startedAt = performance.now();
+        const child = Bun.spawn([bin, "status", "--dir", dir], {
+          env: baseEnv, stdout: "pipe", stderr: "pipe",
+        });
+        try {
+          const [code, output, error] = await waitWithDeadline(Promise.all([
+            child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
+          ]), "status probe to finish", 3500);
+          assertTiming(performance.now() - startedAt);
+          assert(code === 1 && output === "" && error.trim() === "not answering", JSON.stringify({ code, output, error }));
+        } finally {
+          if (child.exitCode === null && child.signalCode === null) {
+            child.kill("SIGTERM");
+            await waitWithDeadline(child.exited, "status process to terminate", 5000).catch(() => undefined);
+          }
+          if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+          await child.exited;
+        }
+      } finally {
+        for (const socket of sockets) socket.destroy();
+        if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()));
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+
+    await run("[#8551] A local status holder's non-JSON answer is rejected cleanly", () =>
+      checkLocalStatus(socket => socket.end("not json\n"), elapsed => {
+        assert(elapsed < 1500, `invalid JSON waited for the timeout: ${elapsed} ms`);
+      }),
+    );
+
+    await run("[#8554] A local status holder that keeps sending without a line still reaches the probe deadline", async () => {
+      let writes = 0;
+      await checkLocalStatus(socket => {
+        const interval = setInterval(() => { socket.write(" "); writes++; }, 10);
+        socket.once("close", () => clearInterval(interval));
+      }, elapsed => assert(elapsed >= 1500 && writes >= 5, `holder was not still sending: ${elapsed} ms, ${writes} writes`));
+    });
+
+    await run("An unmatched policy deny is accepted and only chosen off plugins are published", () =>
+      withLiveDaemon(async (first, { dir, restart }) => {
+        const checkOffPlugins = async (port: number, expected: string[]) => {
+          const peer = await ChordWsClient.connect(port, await liveBrowserToken(port, dir));
+          try {
+            await peer.hello();
+            const off = await peer.hold("pi.things.off-plugins");
+            const names = peer.getMember<string[]>(off.holdId, 0);
+            assert(names.join() === expected.join(), JSON.stringify(names));
+          } finally {
+            peer.close();
+          }
+        };
+        await checkOffPlugins(first.port, ["acme.off"]);
+        const policy = join(dirname(dir), "policy", "pi.json");
+        writeFileSync(policy, JSON.stringify({ plugins: { deny: ["acme.nothing", "acme.denied"] } }));
+        await checkOffPlugins((await restart()).port, ["acme.denied", "acme.off"]);
+      }, root => {
+        const policyDir = join(root, "policy");
+        const policy = join(policyDir, "pi.json");
+        const plugins = join(root, "data", "plugins");
+        mkdirSync(policyDir, { mode: 0o755 });
+        chmodSync(policyDir, 0o755);
+        for (const [short, defaultState] of [["off", "off"], ["denied", "on"], ["active", "on"]]) {
+          const dir = join(plugins, short);
+          mkdirSync(dir, { recursive: true, mode: 0o755 });
+          writeFileSync(join(dir, "plugin.json"), JSON.stringify({
+            name: `acme.${short}`, title: short, description: "Fixture", version: "1", default: defaultState,
+          }));
+          writeFileSync(join(dir, "server.ts"), "export default () => {};");
+        }
+        writeFileSync(policy, JSON.stringify({ plugins: { deny: ["acme.nothing"] } }), { mode: 0o600 });
+        return ["--policy", policy];
+      }),
+    );
+
+    await run("[#9631] A failed start is saved as version one, reported by status, and cleared on listen", async () => {
+      const root = mkdtempSync(join(tmpdir(), "rst-"));
+      const dir = join(root, "data");
+      const policyDir = join(root, "policy");
+      const policy = join(policyDir, "pi.json");
+      let started: StartedDaemon | undefined;
+      try {
+        mkdirSync(policyDir, { mode: 0o755 });
+        chmodSync(policyDir, 0o755);
+        assert(!existsSync(join(dir, "start.json")), "fresh Pi already has a start failure");
+        const badFd = runCli(bin, ["start", "--dir", dir, "--port", "0", "--ready-fd", "99999"], baseEnv);
+        assert(badFd.status === 1 && badFd.stderr.includes("invalid --ready-fd") &&
+          !existsSync(join(dir, "port.json")), badFd.stderr);
+        for (const [path, mode, message] of [
+          ["/dev/null", "r", "invalid --ready-fd"],
+          ["/dev/full", "w", "failed to write readiness"],
+        ] as const) {
+          const fd = openSync(path, mode);
+          try {
+            const probe = spawnSync(bin, ["start", "--dir", dir, "--port", "0", "--ready-fd", "3"], {
+              env: baseEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe", fd], timeout: 5000,
+            });
+            assert(probe.status === 1 && probe.stderr.includes(message),
+              JSON.stringify({ path, status: probe.status, stderr: probe.stderr, error: probe.error?.message }));
+            if (mode === "r") assert(!existsSync(dir), "read-only readiness descriptor reached daemon startup");
+            for (const artifact of ["port.json", "server.sock", "chord.sock"]) {
+              assert(!existsSync(join(dir, artifact)), `${path} failure left ${artifact}`);
+            }
+          } finally {
+            closeSync(fd);
+          }
+        }
+        writeFileSync(policy, '{"unexpected":true}', { mode: 0o600 });
+        const failed = runCli(bin, ["start", "--dir", dir, "--port", "0", "--policy", policy], baseEnv);
+        assert(failed.status === 1 && failed.stderr.includes("unknown key"), failed.stderr);
+        const record = join(dir, "start.json");
+        const { v, at, failure } = JSON.parse(readFileSync(record, "utf8"));
+        assert(v === 1 && Number.isFinite(at) && failure.code === "policy", JSON.stringify({ v, at, failure }));
+        assert(failure.problems.length === 1 && failure.problems[0].path === policy &&
+          failure.problems[0].text.includes("unknown key"), JSON.stringify(failure));
+        assert((statSync(record).mode & 0o777) === 0o600, "failure record is not private");
+        const status = runCli(bin, ["status", "--dir", dir], baseEnv);
+        assert(status.status === 1 && status.stderr.includes(policy) && status.stderr.includes("unknown key"), status.stderr);
+        writeFileSync(policy, "{}");
+        started = await startDaemonWithReadyFd(bin, ["--dir", dir, "--port", "0", "--policy", policy], baseEnv);
+        assert(!existsSync(record), "a successful start kept the old failure record");
+        const ready = started.proc.stdout!;
+        if (!ready.readableEnded) {
+          await waitWithDeadline(new Promise<void>((resolve, reject) => {
+            ready.once("end", resolve);
+            ready.once("error", reject);
+          }), "daemon to close the readiness pipe", 2000);
+        }
+        assert(started.exitCode() === null && started.proc.signalCode === null, "daemon exited after readiness");
+      } finally {
+        try {
+          if (started) await stopLiveDaemon(started);
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      }
+    });
+
+    await run("[#9632] Status ignores an invalid version or shape for a kept start failure", () => {
+      const dir = mkdtempSync(join(tmpdir(), "rsf-"));
+      try {
+        const marker = "message from the record";
+        const failure = { code: "config", problems: [{ text: marker }] };
+        const invalid = [
+          JSON.stringify({ v: 2, at: 1, failure }),
+          JSON.stringify({ v: 1, at: 1, failure: { code: "x", problems: [] } }),
+          JSON.stringify({ v: 1, at: 1, failure: { ...failure, problems: [{ text: marker, path: 42 }] } }),
+          JSON.stringify({ v: 1, at: 1e300, failure }),
+          "null", "{ not json", '"v"',
+        ];
+        for (const record of invalid) {
+          writeFileSync(join(dir, "start.json"), record, { mode: 0o600 });
+          const status = runCli(bin, ["status", "--dir", dir], baseEnv);
+          assert(status.status === 1 && status.stderr.trim() === "not running" && status.stdout === "", JSON.stringify(status));
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    await run("[#9863] Removing an ancestor clears its archived subtree and the things inside it", () =>
+      withParityFixture(async ({ peer, dir }) => {
+        const make = async (parent: string, kind: string, name: string) => {
+          const ref = await peer.hold("pi.things.workspace", { workspace: parent });
+          return JSON.parse((await peer.call(ref.holdId, 2, { kind, name, input: {} }))!).workspace as string;
+        };
+        const team = await make("home", "pi.things.folder", "Team");
+        const kids = await make(team, "pi.things.folder", "Kids");
+        const inner = await make(kids, "pi.sessions.session", "Inner");
+        const innerRef = await peer.hold("pi.things.workspace", { workspace: inner });
+        const { thing } = JSON.parse((await peer.call(innerRef.holdId, 1, {
+          kind: "pi.markdown-documents.document", name: "Plan", input: { markdown: "# Plan" },
+        }))!) as { thing: string };
+        const teamRef = await peer.hold("pi.things.workspace", { workspace: team });
+        const homeRef = await peer.hold("pi.things.workspace", { workspace: "home" });
+        const archive = await peer.hold("pi.things.archived-list", { workspace: "home" });
+        type Archive = { rows: { workspace: string }[] };
+        const db = new Database(join(dir, "server", "store.sqlite"));
+        try {
+          db.exec("PRAGMA busy_timeout = 5000");
+          db.query(`INSERT INTO roam_arch_roles
+            (at_id, workspace_id, party_key, role, source_key) VALUES (?, ?, 'person/ada', 'viewer', 'fixture')`)
+            .run(inner, inner);
+          const storedThing = db.query("SELECT thing_id FROM roam_arch_things WHERE thing_id = ?");
+          const storedPlace = db.query("SELECT thing_id FROM roam_arch_places WHERE thing_id = ?");
+          const storedRoles = db.query("SELECT party_key FROM roam_arch_roles WHERE at_id = ?");
+          const storedPlaces = db.query("SELECT thing_id FROM roam_arch_places WHERE workspace_id = ?");
+          assert(storedThing.get(thing) && storedPlace.get(thing), "the Plan is missing from the archive projection");
+          await peer.call(teamRef.holdId, 0, { workspace: kids, archived: true });
+          await peer.waitForMember<Archive>(archive.holdId, 0, list => list.rows.some(row => row.workspace === kids));
+          assert(storedRoles.all(inner).length === 1, "archiving did not keep the role for restoration");
+          await peer.call(homeRef.holdId, 4, { workspace: team });
+          await peer.waitForMember<Archive>(archive.holdId, 0, list => list.rows.length === 0);
+          const storedWorkspace = db.query("SELECT workspace_id FROM roam_arch_workspaces WHERE workspace_id = ?");
+          for (const workspace of [team, kids, inner]) {
+            assert(!storedWorkspace.get(workspace), `workspace ${workspace} was not swept`);
+            assert(storedRoles.all(workspace).length === 0, `roles in ${workspace} were not swept`);
+            assert(storedPlaces.all(workspace).length === 0, `places in ${workspace} were not swept`);
+          }
+          assert(!storedThing.get(thing) && !storedPlace.get(thing), "the Plan was not swept with its place");
+          assert(storedRoles.all(inner).length === 0, "the role below the archived workspace was not swept");
+        } finally {
+          db.close();
+        }
+        for (const workspace of [kids, inner]) {
+          const contract = CONTRACTS["pi.things.archived-place"];
+          const gone = await peer.holdRaw("pi.things.archived-place", contract.v, contract.fp, { workspace });
+          assert(gone.frame.kind === "failed", `archived workspace ${workspace} still resolves`);
+        }
+        const contract = CONTRACTS["pi.things.thing-place"];
+        const gone = await peer.holdRaw("pi.things.thing-place", contract.v, contract.fp, { thing });
+        assert(gone.frame.kind === "failed", "thing in the removed subtree still resolves");
+      }),
+    );
+
+    await run("[#11668] Session creation and moving a session resolve the same spelling for a local folder", () =>
+      withParityFixture(async ({ peer, home }) => {
+        const folder = join(home, "WebShop");
+        mkdirSync(folder);
+        const typed = `${home}/./WebShop/`;
+        const workspace = await peer.hold("pi.things.workspace", { workspace: "home" });
+        const { workspace: session } = JSON.parse((await peer.call(workspace.holdId, 2, {
+          kind: "pi.sessions.session", name: "Work in WebShop", input: { location: { machine: "local", folder: typed } },
+        }))!);
+        const agent = await peer.hold("pi.sessions.agent", { session, thing: await findAgentThing(peer, session) });
+        const initial = peer.getMember<{ machine: string; folder: string }>(agent.holdId, 2);
+        assert(initial.machine === "local" && initial.folder === folder, JSON.stringify(initial));
+        await peer.call(agent.holdId, 2, { location: { machine: "local", folder: home } });
+        await peer.waitForMember<typeof initial>(agent.holdId, 2, location => location.folder === home);
+        const moved = JSON.parse((await peer.call(agent.holdId, 2, { location: { machine: "local", folder: typed } }))!);
+        assert(moved.machine === initial.machine && moved.folder === initial.folder, JSON.stringify(moved));
+        await peer.waitForMember<typeof initial>(agent.holdId, 2, location => location.folder === folder);
+      }),
+    );
+
     await run("71. POST /_pi-roam/sign-out revokes token (204) & closes active WS", async () => {
       const so = await fetch(`http://127.0.0.1:${daemon!.port}/_pi-roam/sign-out`, {
         method: "POST",
@@ -8044,6 +8480,7 @@ async function main() {
         await waitForExit(d.proc, 3000);
         if (d.exitCode() === null) d.proc.kill("SIGKILL");
       }
+      if (d) await stopLiveDaemon(d);
     }
     mcp.stop(true);
     llm.close();
