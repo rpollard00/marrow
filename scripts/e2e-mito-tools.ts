@@ -7401,6 +7401,203 @@ async function main() {
       return "the remembered trust decision allowed the project's configured npm executable to run";
     });
 
+    const gitFixture = (env: IsolatedEnv, cwd: string, ...args: string[]) => {
+      const result = Bun.spawnSync(["git", ...args], {
+        cwd,
+        env: { ...env.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      assert(result.exitCode === 0, result.stderr.toString());
+      return result.stdout.toString().trim();
+    };
+
+    // Keep the original URL in the real checkout's config, while Git routes
+    // transport to an isolated origin. A second commit distinguishes the ref from HEAD.
+    for (const [name, source, transport, ref] of [
+      ["[#19763] install.git_https_url", "https://github.com/user/repo", "https://github.com/user/repo"],
+      ["[#19764] install.git_ssh_url", "ssh://git@github.com/user/repo", "ssh://git@github.com/user/repo"],
+      ["[#19765] install.git_https_url_with_ref", "https://github.com/user/repo@v1.0.0", "https://github.com/user/repo", "v1.0.0"],
+      ["[#19766] install.git_scp_shorthand", "git:git@github.com:user/repo", "git@github.com:user/repo"],
+      ["[#19767] install.git_host_path_shorthand", "git:github.com/user/repo", "https://github.com/user/repo"],
+      ["[#19768] install.git_scp_shorthand_with_ref", "git:git@github.com:user/repo@v1.0.0", "git@github.com:user/repo", "v1.0.0"],
+    ] as const) {
+      await runScenario(name, async (env) => {
+        const origin = join(env.root, "origin");
+        mkdirSync(origin);
+        gitFixture(env, origin, "init", "-q", "-b", "main");
+        gitFixture(env, origin, "config", "user.name", "Tool Parity");
+        gitFixture(env, origin, "config", "user.email", "parity@example.test");
+        gitFixture(env, origin, "commit", "-q", "--allow-empty", "-m", "tagged");
+        gitFixture(env, origin, "tag", "v1.0.0");
+        gitFixture(env, origin, "commit", "-q", "--allow-empty", "-m", "latest");
+        const wanted = gitFixture(env, origin, "rev-parse", ref ?? "HEAD");
+        const trace = join(env.root, "git-trace.jsonl");
+
+        Object.assign(env.env, {
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_ALLOW_PROTOCOL: "file",
+          GIT_CONFIG_COUNT: "1",
+          GIT_CONFIG_KEY_0: "url." + pathToFileURL(origin).href + ".insteadOf",
+          GIT_CONFIG_VALUE_0: transport,
+          GIT_TRACE2_EVENT: trace,
+        });
+        const { code, stderr } = await packageCommand(env, "install", source);
+        assert(code === 0, stderr);
+        if (ref) {
+          const commands = readFileSync(trace, "utf8").trim().split("\n")
+            .map((line) => JSON.parse(line)).filter((event) => event.event === "start");
+          assert(commands.some(({ argv }) => argv?.slice(1).join(" ") === "fetch origin " + ref),
+            "Git did not receive the parsed ref: " + JSON.stringify(commands));
+        }
+        delete env.env.GIT_TRACE2_EVENT;
+        const checkout = join(env.agentDir, "packages", "git", "git_github.com_user_repo");
+        deepStrictEqual(gitFixture(env, checkout, "config", "--local", "--get", "remote.origin.url"), transport);
+        deepStrictEqual(gitFixture(env, checkout, "rev-parse", "HEAD"), wanted);
+        deepStrictEqual(readPackageSources(env), [source]);
+        return "the parsed host and path selected the checkout, with the expected transport and revision";
+      });
+    }
+
+    for (const [name, source] of [
+      ["[#19770] install.treats_unprefixed_scp_as_local", "git@github.com:user/repo"],
+      ["[#19771] install.treats_unprefixed_host_path_as_local", "github.com/user/repo"],
+      ["[#19772] install.treats_owner_repo_shorthand_as_local", "user/repo"],
+    ] as const) {
+      await runScenario(name, async (env) => {
+        const local = join(env.cwd, source);
+        mkdirSync(local, { recursive: true });
+        env.env.GIT_ALLOW_PROTOCOL = "file";
+        const { code, stderr } = await packageCommand(env, "install", source);
+        assert(code === 0, stderr);
+        const sources = readPackageSources(env);
+        assert(sources?.length === 1, JSON.stringify(sources));
+        deepStrictEqual(realpathSync(join(env.agentDir, sources[0])), realpathSync(local));
+        assert(!existsSync(join(env.agentDir, "packages", "git")), "install created a managed Git checkout");
+        return "the spelling installed from the existing local directory";
+      });
+    }
+
+    await runScenario("[#22043] read_and_edit.prefer_the_written_ideographic_space", async (env) => {
+      const path = "会議\u3000メモ.md";
+      const sibling = "会議 メモ.md";
+      seedPaths(env.cwd, { [path]: "before: real", [sibling]: "before: sibling" });
+      await expectRead(env, path, "before: real");
+      const { event, text } = await invoke(env, "edit", {
+        path, edits: [{ oldText: "before", newText: "after" }],
+      });
+      assert(event.isError === false, text);
+      deepStrictEqual(readFileSync(join(env.cwd, path), "utf8"), "after: real");
+      deepStrictEqual(readFileSync(join(env.cwd, sibling), "utf8"), "before: sibling");
+      return "read and edit selected the U+3000 filename even with a plain-space sibling";
+    });
+
+    await runScenario("[#22044] write.preserves_ideographic_and_no_break_spaces", async (env) => {
+      for (const [path, plain] of [["会議\u3000メモ.md", "会議 メモ.md"], ["my\u00a0notes.md", "my notes.md"]]) {
+        const { event, text } = await invoke(env, "write", { path, content: "written" });
+        assert(event.isError === false, text);
+        deepStrictEqual(readFileSync(join(env.cwd, path), "utf8"), "written");
+        assert(!existsSync(join(env.cwd, plain)), "write created " + plain);
+      }
+      return "both Unicode space spellings were created verbatim";
+    });
+
+    await runScenario("[#22045] edit_and_write.use_different_rules_for_a_screenshot_spelling", async (env) => {
+      const screenshot = "Screenshot 2024-01-01 at 10.00.00\u202fAM.txt";
+      const path = screenshot.replace("\u202f", " ");
+      seedPaths(env.cwd, { [screenshot]: "before: shot" });
+      const edit = await invoke(env, "edit", { path, edits: [{ oldText: "before", newText: "after" }] });
+      assert(edit.event.isError === false, edit.text);
+      deepStrictEqual(readFileSync(join(env.cwd, screenshot), "utf8"), "after: shot");
+      const write = await invoke(env, "write", { path, content: "new" });
+      assert(write.event.isError === false, write.text);
+      deepStrictEqual(readFileSync(join(env.cwd, screenshot), "utf8"), "after: shot");
+      deepStrictEqual(readFileSync(join(env.cwd, path), "utf8"), "new");
+      return "edit found the narrow-space screenshot and write created the supplied plain-space spelling";
+    });
+
+    await runScenario("[#22046] ls.lists_a_directory_named_with_an_ideographic_space", async (env) => {
+      const path = "会議\u3000資料";
+      seedPaths(env.cwd, { [path + "/a.txt"]: "a" });
+      const { event, text } = await invoke(env, "ls", { path });
+      assert(event.isError === false, text);
+      deepStrictEqual(text, "a.txt");
+      return "ls returned the single entry from the U+3000 directory";
+    });
+
+    await runScenario("[#22047] grep_and_find.resolve_a_directory_typed_with_nbsp", async (env) => {
+      seedPaths(env.cwd, { "my dir/a.txt": "needle" });
+      const path = "my\u00a0dir";
+      const grep = await invoke(env, "grep", { path, pattern: "needle" });
+      const find = await invoke(env, "find", { path, pattern: "*.txt" });
+      assert(grep.event.isError === false && grep.text.includes("a.txt:1: needle"), grep.text);
+      assert(find.event.isError === false, find.text);
+      deepStrictEqual(find.text, "a.txt");
+      return "both tools found a.txt under the plain-space directory";
+    });
+
+    await runScenario("[#22056] edit.resolves_literal_percent_names_from_file_urls", async (env) => {
+      for (const path of ["100%.md", "100%\u3000done.md"]) {
+        seedPaths(env.cwd, { [path]: "before" });
+        const target = join(env.cwd, path);
+        const { event, text } = await invoke(env, "edit", {
+          path: pathToFileURL(target).href, edits: [{ oldText: "before", newText: "after" }],
+        });
+        assert(event.isError === false, text);
+        deepStrictEqual(readFileSync(target, "utf8"), "after");
+      }
+      return "both file URLs addressed names containing a literal percent sign";
+    });
+
+    await runScenario("[#22057] read.finds_a_narrow_space_screenshot_through_a_file_url", async (env) => {
+      seedPaths(env.cwd, { "10\u202fAM.txt": "needle" });
+      await expectRead(env, pathToFileURL(join(env.cwd, "10 AM.txt")).href, "needle");
+      return "the plain-space URL resolved the narrow-space screenshot";
+    });
+
+    await runScenario("[#22060] edit.names_the_resolved_spelling_in_its_message_and_patch", async (env) => {
+      const path = "meeting\u3000notes.md";
+      const actual = "meeting notes.md";
+      seedPaths(env.cwd, { [actual]: "before" });
+      const { event, text, details } = await invoke(env, "edit", {
+        path, edits: [{ oldText: "before", newText: "after" }],
+      });
+      assert(event.isError === false, text);
+      deepStrictEqual(text, "Successfully replaced 1 block(s) in meeting notes.md.");
+      assert(typeof details?.patch === "string" && details.patch.includes(actual) && !details.patch.includes(path),
+        JSON.stringify(details));
+      deepStrictEqual(readFileSync(join(env.cwd, actual), "utf8"), "after");
+      return "the result and patch identified the file that was changed";
+    });
+
+    await runScenario("[#22073] edit.matches_a_multiline_block_with_trailing_whitespace", async (env) => {
+      const path = "trailing-ws.txt";
+      seedPaths(env.cwd, { [path]: "line one   \nline two  \nline three\n" });
+      const { event, text } = await invoke(env, "edit", {
+        path, edits: [{ oldText: "line one\nline two\n", newText: "replaced\n" }],
+      });
+      assert(event.isError === false && text.includes("Successfully replaced"), text);
+      deepStrictEqual(readFileSync(join(env.cwd, path), "utf8"), "replaced\nline three\n");
+      return "a single replacement consumed both lines and their trailing spaces";
+    });
+
+    await runScenario("grep.searches_malformed_utf8_before_decoding_output", async (env) => {
+      const path = "malformed.txt";
+      writeFileSync(join(env.cwd, path), Buffer.concat([
+        Buffer.from("before "), Buffer.from([0xff]),
+        Buffer.from("\nneedle "), Buffer.from([0xe2, 0x82]), Buffer.from("\r\nafter �\n"),
+      ]));
+      const match = await invoke(env, "grep", { path, pattern: "needle", context: 1 });
+      assert(match.event.isError === false, match.text);
+      deepStrictEqual(match.text, "malformed.txt-1- before �\nmalformed.txt:2: needle �\nmalformed.txt-3- after �");
+      const replacement = await invoke(env, "grep", { path, pattern: "�", literal: true });
+      assert(replacement.event.isError === false, replacement.text);
+      deepStrictEqual(replacement.text, "malformed.txt:3: after �");
+      return "context rendered malformed bytes as U+FFFD while literal search matched the encoded character only";
+    });
+
   } finally {
     mock.stop();
     for (const sp of spillFilesToClean) {
