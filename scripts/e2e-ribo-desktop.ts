@@ -2,6 +2,7 @@
 // Run from the repo with Cage, Vulkan 1.4 and WPE WebKit installed:
 //   dbus-run-session -- bun run scripts/e2e-ribo-desktop.ts
 // See marrow-verify for the Arch container and WebKit sandbox settings.
+// The live desktop cases also use wlr-randr, wtype, and grim.
 // RIBO_BIN and RIBOD_BIN independently override the temporary release builds
 // (the desktop build also needs glslc).
 
@@ -299,6 +300,8 @@ async function main() {
       launch: (args: string[], env: NodeJS.ProcessEnv) => Promise<Running>;
       compositor: () => Promise<NodeJS.ProcessEnv>;
       daemon: (dataDir: string) => Promise<Running>;
+      command: (args: string[], env: NodeJS.ProcessEnv) => Promise<Running>;
+      start: (args: string[], env: NodeJS.ProcessEnv) => Running;
     }) => Promise<void>) {
       const dir = mkdtempSync(join(root, "t-"));
       const children: Running[] = [];
@@ -312,6 +315,12 @@ async function main() {
         const env = isolatedEnv(dir);
         await test({
           dir, env,
+          start,
+          async command(args, env) {
+            const child = start(args, env);
+            await child.expectExit(0, startupMs);
+            return child;
+          },
           async cli(args, code = 0, bin = ribo) {
             const child = start([bin, ...args], env);
             await child.expectExit(code, startupMs);
@@ -329,9 +338,12 @@ async function main() {
           async launch(args, desktopEnv) {
             const child = start([ribo, "--no-update-check", ...args], desktopEnv);
             const id = args.includes("--dev") ? `${appId}.dev` : appId;
+            // The inventory scanner recognizes regex literals after unary operators.
             await waitFor("configured Wayland toplevel with a submitted buffer", () =>
               child.stderr.includes(`set_app_id("${id}")`) &&
+              !!
               /xdg_surface[#@]\d+\.ack_configure\(/.test(child.stderr) &&
+              !!
               /wl_surface[#@]\d+\.attach\(wl_buffer[#@]/.test(child.stderr), child);
             const socket = desktopSocket(desktopEnv, id);
             ok(isSocket(socket), `Missing desktop control socket ${socket}`);
@@ -551,6 +563,456 @@ async function main() {
         equal(readFileSync(join(env.XDG_CONFIG_HOME!, "bloodpie/quit_preference"), "utf8"), `${preference}\n`);
         ok(existsSync(join(env.XDG_CACHE_HOME!, "bloodpie/native-chord")));
       }
+    });
+
+    type DesktopCase = Parameters<Parameters<typeof run>[1]>[0];
+
+    const defaultDir = (env: NodeJS.ProcessEnv) => join(env.XDG_DATA_HOME!, "pi/pis/default");
+    const deepLink = (route: string) => `${appId}://open/default${route}`;
+    const forward = (ctx: DesktopCase, url: string) => ctx.cli(["--no-update-check", "--url", url]);
+
+    async function stopDaemon(ctx: DesktopCase, dataDir: string, server: Running) {
+      await ctx.cli(["stop", "--dir", dataDir], 0, ribod);
+      await server.expectExit(0);
+      noDaemonSockets(dataDir);
+    }
+
+    async function withNativeWorkspace(ctx: DesktopCase, route: string, check: (session: {
+      desktop: Running;
+      server: Running;
+      display: NodeJS.ProcessEnv;
+      dataDir: string;
+      sent: Buffer[];
+      received: Buffer[];
+      active: Set<Socket>;
+    }) => Promise<void>) {
+      const dataDir = defaultDir(ctx.env);
+      const server = await ctx.daemon(dataDir);
+      const display = await ctx.compositor();
+      const chord = join(ctx.dir, "relay.sock");
+      await withChordRelay(chord, join(dataDir, "chord.sock"), async (trace, active) => {
+        const desktop = await ctx.launch(["--dir", dataDir, "--native-chord", chord, "--url", deepLink(route)], display);
+        const sent = trace.get("desktop")!;
+        const received = trace.get("daemon")!;
+        await waitFor("daemon Wire v6 handshake and native places hold", () =>
+          observedFrame(received, 2, [0, 6]) && observedFrame(received, 2, [5]) &&
+          observedFrame(sent, 2, [1], "places"), desktop);
+        await check({ desktop, server, display, dataDir, sent, received, active });
+      });
+    }
+
+    type PageEvent = {
+      doc: string;
+      order: number;
+      href: string;
+      length: number;
+      barWidth: number;
+      message: {
+        kind: string;
+        version: number;
+        sequence?: number;
+        key?: string;
+        entry?: string;
+        capabilities?: string[];
+        values?: { titlebarArea: { width: number } };
+      };
+    };
+
+    async function withBridge(ctx: DesktopCase, check: (session: {
+      desktop: Running;
+      display: NodeJS.ProcessEnv;
+      server: Running;
+      events: PageEvent[];
+      expect: (label: string, predicate: (event: PageEvent) => boolean) => Promise<PageEvent>;
+    }) => Promise<void>) {
+      const dataDir = defaultDir(ctx.env);
+      const server = await ctx.daemon(dataDir);
+      const display = await ctx.compositor();
+      const events: PageEvent[] = [];
+      const beacon = Bun.serve({
+        hostname: "127.0.0.1", port: 0,
+        fetch(request) {
+          const url = new URL(request.url);
+          const event = url.searchParams.get("event");
+          if (url.pathname === "/event" && event) events.push(JSON.parse(event));
+          return new Response(null, { status: 204 });
+        },
+      });
+      try {
+        const source = join(repo, "fixtures/host-bridge");
+        const fixture = join(ctx.dir, "fixtures/host-bridge");
+        mkdirSync(fixture, { recursive: true });
+        const script = readFileSync(join(source, "stand-in.js"), "utf8");
+        // Observe the fixture's outgoing messages before the real WebKit handler.
+        const instrumented = script.replace(
+          "const send = (message) => channel.postMessage(message);",
+          "const send = (message) => { record(message); channel.postMessage(message); };",
+        );
+        ok(instrumented !== script, "Stand-in WebKit transport hook not found");
+        writeFileSync(join(fixture, "stand-in.js"), `
+const doc = crypto.randomUUID();
+let order = 0;
+function record(message) {
+  const event = {
+    doc, order: ++order, href: location.pathname + location.search,
+    length: history.length, message,
+    barWidth: document.querySelector(".bar")?.getBoundingClientRect().width ?? 0,
+  };
+  const url = new URL("/event", ${JSON.stringify(beacon.url.href)});
+  url.searchParams.set("event", JSON.stringify(event));
+  fetch(url, { mode: "no-cors" }).catch(() => {});
+}
+addEventListener("pi-host", ({ detail }) => {
+  // Sample after the upstream fixture applies values or changes the address.
+  setTimeout(() => {
+    record({ ...detail, kind: "host:" + detail.kind });
+    if (detail.kind === "navigate" && detail.key === "/stand-in.html?replace-document") {
+      location.replace("/stand-in.html?second-document");
+    }
+  });
+});
+` + instrumented);
+        copyFileSync(join(source, "stand-in.html"), join(fixture, "stand-in.html"));
+        const desktop = await ctx.launch(["--dir", dataDir, "--stand-in", "--shm"], display);
+        async function expect(label: string, predicate: (event: PageEvent) => boolean) {
+          await waitFor(label, () => events.some(predicate), desktop).catch(error => {
+            throw new Error(`${error.message}\nBridge events: ${JSON.stringify(events.slice(-12))}`);
+          });
+          return events.find(predicate)!;
+        }
+        await expect("stand-in ready from the live page", event => event.message.kind === "ready");
+        await check({ desktop, display, server, events, expect });
+      } finally {
+        beacon.stop(true);
+      }
+    }
+
+    async function resize(ctx: DesktopCase, display: NodeJS.ProcessEnv, desktop: Running, w: number, h: number) {
+      const offset = desktop.stderr.length;
+      await ctx.command(["wlr-randr", "--output", "HEADLESS-1", "--custom-mode", `${w}x${h}`], display);
+      await waitFor(`Wayland to configure and attach a ${w}×${h} frame`, () => {
+        const log = desktop.stderr.slice(offset);
+        const configure = new RegExp(`xdg_toplevel[#@]\\d+\\.configure\\(${w}, ${h},`).exec(log);
+        const attach = /wl_surface[#@]\d+\.attach\(wl_buffer[#@]/;
+        return configure !== null && attach.test(log.slice(configure.index));
+      }, desktop);
+    }
+
+    async function screenshot(ctx: DesktopCase, display: NodeJS.ProcessEnv, name: string) {
+      const path = join(ctx.dir, `${name}.png`);
+      await ctx.command(["grim", path], display);
+      return png(path);
+    }
+
+    async function localWebDaemon(ctx: DesktopCase, titlePrefix = "ribo-local") {
+      const dataDir = defaultDir(ctx.env);
+      const webDir = join(ctx.dir, "web");
+      mkdirSync(join(webDir, "_chord/web"), { recursive: true });
+      writeFileSync(join(webDir, "_chord/web/base"), "{}");
+      writeFileSync(join(webDir, "index.html"), `<!doctype html><title>Live desktop fixture</title>
+<div id="root"></div><script src="/probe.js"></script><script src="/stand-in.js"></script>`);
+      copyFileSync(join(repo, "fixtures/host-bridge/stand-in.js"), join(webDir, "stand-in.js"));
+      writeFileSync(join(webDir, "probe.js"), `
+const visit = Number(localStorage.getItem("desktop-visit")) + 1;
+localStorage.setItem("desktop-visit", String(visit));
+document.title = ${JSON.stringify(titlePrefix + "-visit-")} + visit;
+`);
+      const server = ctx.start([ribod, "start", "--dir", dataDir, "--home", ctx.env.HOME!,
+        "--port", "0", "--web-dir", webDir], ctx.env);
+      await waitFor("ribod's real WebView endpoint and Chord socket", () =>
+        isSocket(join(dataDir, "chord.sock")) && existsSync(join(dataDir, "port.json")), server);
+      const status = JSON.parse((await ctx.cli(["status", "--dir", dataDir], 0, ribod)).stdout);
+      equal(status.kind, "running");
+      equal(status.pid, server.pid);
+      return { dataDir, server };
+    }
+
+    function pageTitle(desktop: Running, expected: string, ms = startupMs) {
+      return waitFor(`WebKit page route report for ${expected}`, () =>
+        desktop.stderr.includes(`set_title("${expected}")`), desktop, ms);
+    }
+
+    await run("native startup resolves the encoded app query key and receives the home workspace", async ctx => {
+      await withNativeWorkspace(ctx, "/at/w/h%6Fme?%61pp=pi.coding.app", async ({ desktop, sent, received }) => {
+        await waitFor("encoded workspace resolved to home by ribod", () =>
+          observedFrame(sent, 2, [1], "pi.things.locate") &&
+          observedFrame(received, 2, [], '"kind":"ready","placement":"workspace","row":{"workspace":"home"'), desktop);
+      });
+    });
+
+    await run("native desktop can resolve another route after an unavailable workspace", async ctx => {
+      await withNativeWorkspace(ctx, "/at/w/absent-workspace?app=pi.coding.app", async ({ desktop, sent, received }) => {
+        await waitFor("daemon denial of the absent workspace", () =>
+          observedFrame(sent, 2, [1], "absent-workspace") &&
+          observedFrame(received, 2, [], '{"kind":"denied"}'), desktop);
+        const denials = () => Buffer.concat(received).toString().split('{"kind":"denied"}').length - 1;
+        const before = denials();
+        await forward(ctx, deepLink("/at/w/another-absent-workspace?from=pi.coding.app"));
+        await waitFor("another lookup and denial on the same connection", () =>
+          observedFrame(sent, 2, [1], "another-absent-workspace") && denials() > before, desktop);
+      });
+    });
+
+    await run("native shutdown via SIGINT releases its active workspace holds", async ctx => {
+      await withNativeWorkspace(ctx, "/at/w/home?app=pi.coding.app", async ({ desktop, server, dataDir, display, active, received }) => {
+        await waitFor("ready workspace reply", () =>
+          observedFrame(received, 2, [], '"kind":"ready","placement":"workspace"'), desktop);
+        await desktop.signalAndExpectExit("SIGINT");
+        await waitFor("both Chord relay endpoints to close", () => active.size === 0, server);
+        ok(!existsSync(desktopSocket(display)));
+        await stopDaemon(ctx, dataDir, server);
+      });
+    });
+
+    await run("native desktop reconnects after ribod and the desktop are restarted", async ctx => {
+      const dataDir = defaultDir(ctx.env);
+      const chord = join(dataDir, "chord.sock");
+      const display = await ctx.compositor();
+      const first = await ctx.daemon(dataDir);
+      const desktop = await ctx.launch(["--dir", dataDir, "--ui", "native"], display);
+      await waitFor("first daemon Chord client", () => daemonHasChordClient(first, chord), desktop);
+      await stopDaemon(ctx, dataDir, first);
+      match((await ctx.cli(["status", "--dir", dataDir], 1, ribod)).stderr, /not running/);
+      desktop.assertRunning();
+      const second = await ctx.daemon(dataDir);
+      const status = JSON.parse((await ctx.cli(["status", "--dir", dataDir], 0, ribod)).stdout);
+      equal(status.kind, "running");
+      equal(status.pid, second.pid);
+      await desktop.signalAndExpectExit("SIGTERM");
+      const relaunched = await ctx.launch(["--dir", dataDir, "--ui", "native"], display);
+      await waitFor("relaunched desktop Chord client on replacement daemon", () =>
+        daemonHasChordClient(second, chord), relaunched);
+      await relaunched.signalAndExpectExit("SIGTERM");
+      await stopDaemon(ctx, dataDir, second);
+    });
+
+    await run("a running desktop WebView connects when ribod becomes available", async ctx => {
+      const display = await ctx.compositor();
+      // Hide the sibling ribod so the desktop waits for the daemon this case starts.
+      const bin = join(ctx.dir, "ribo");
+      copyFileSync(ribo, bin);
+      const desktop = ctx.start([bin, "--no-update-check", "--dir", defaultDir(ctx.env), "--ui", "webview", "--shm"], display);
+      await waitFor("desktop control socket while the daemon is offline", () => isSocket(desktopSocket(display)), desktop);
+      const { dataDir, server } = await localWebDaemon(ctx);
+      await pageTitle(desktop, "ribo-local-visit-1");
+      await desktop.signalAndExpectExit("SIGTERM");
+      await stopDaemon(ctx, dataDir, server);
+    });
+
+    await run("WebKit reload recovers on the replacement daemon in the same desktop process", async ctx => {
+      const first = await localWebDaemon(ctx);
+      const display = await ctx.compositor();
+      const desktop = await ctx.launch(["--dir", first.dataDir, "--ui", "webview", "--shm"], display);
+      await pageTitle(desktop, "ribo-local-visit-1");
+      await stopDaemon(ctx, first.dataDir, first.server);
+      match((await ctx.cli(["status", "--dir", first.dataDir], 1, ribod)).stderr, /not running/);
+      const second = await localWebDaemon(ctx, "ribo-restarted");
+      await ctx.command(["wtype", "-M", "ctrl", "-s", "150", "-k", "r", "-m", "ctrl"], display);
+      await pageTitle(desktop, "ribo-restarted-visit-1");
+      await desktop.signalAndExpectExit("SIGTERM");
+      await stopDaemon(ctx, second.dataDir, second.server);
+    });
+
+    await run("local WebKit storage survives a desktop restart in its isolated XDG profile", async ctx => {
+      const { dataDir, server } = await localWebDaemon(ctx);
+      const display = await ctx.compositor();
+      const args = ["--dir", dataDir, "--ui", "webview", "--shm"];
+      const first = await ctx.launch(args, display);
+      await pageTitle(first, "ribo-local-visit-1");
+      await first.signalAndExpectExit("SIGTERM");
+      const second = await ctx.launch(args, display);
+      await pageTitle(second, "ribo-local-visit-2");
+      await second.signalAndExpectExit("SIGINT");
+      ok(!existsSync(desktopSocket(display)));
+      await stopDaemon(ctx, dataDir, server);
+    });
+
+    await run("native zoom starts at the saved value after a desktop restart", async ctx => {
+      const dataDir = defaultDir(ctx.env);
+      const server = await ctx.daemon(dataDir);
+      const display = await ctx.compositor();
+      const prefs = join(dataDir, "ribo-ui-prefs.json");
+      writeFileSync(prefs, '{"ui_mode":"native","text_scale":"default"}');
+      const zoom = async (desktop: Running, key: string, expected: string) => {
+        await ctx.command(["wtype", "-M", "ctrl", "-s", "150", "-k", key, "-m", "ctrl"], display);
+        await waitFor(`native zoom to write ${expected} in the Pi profile`, () =>
+          JSON.parse(readFileSync(prefs, "utf8")).text_scale === expected, desktop);
+      };
+      const chord = join(dataDir, "chord.sock");
+      const first = await ctx.launch(["--dir", dataDir], display);
+      await waitFor("native connection selected by stored UI mode", () => daemonHasChordClient(server, chord), first);
+      await zoom(first, "equal", "large");
+      await first.signalAndExpectExit("SIGTERM");
+      const second = await ctx.launch(["--dir", dataDir], display);
+      await waitFor("native connection selected again", () => daemonHasChordClient(server, chord), second);
+      await zoom(second, "minus", "default");
+      equal(JSON.parse(readFileSync(prefs, "utf8")).ui_mode, "native");
+      await second.signalAndExpectExit("SIGTERM");
+      await stopDaemon(ctx, dataDir, server);
+    });
+
+    await run("live WebKit hello and ready precede resized values without a new ready", async ctx => {
+      await withBridge(ctx, async ({ desktop, display, expect, events }) => {
+        const ready = await expect("the real fixture to answer the handshake", e => e.message.kind === "ready");
+        const hello = await expect("the hello whose values were acknowledged", e =>
+          e.doc === ready.doc && e.message.kind === "host:hello" && e.message.sequence === ready.message.sequence);
+        const pageHello = await expect("the page's initial greeting", e =>
+          e.doc === ready.doc && e.message.kind === "hello");
+        equal(hello.message.version, 1);
+        ok(pageHello.order < hello.order && hello.order < ready.order);
+        ok(hello.message.capabilities?.includes("route"));
+        const before = hello.message.values!.titlebarArea.width;
+        await resize(ctx, display, desktop, 960, 600);
+        const values = await expect("the page to receive and apply resized safe areas", e =>
+          e.doc === ready.doc && e.message.kind === "host:values" &&
+          e.message.sequence! > ready.message.sequence! && e.message.values!.titlebarArea.width < before);
+        ok(values.barWidth > 0 && values.barWidth < hello.barWidth, JSON.stringify({ hello, values }));
+        await forward(ctx, deepLink("/stand-in.html?after-resize=1"));
+        await expect("the same document to report its next route", e =>
+          e.doc === ready.doc && e.message.kind === "route" && e.message.key === "/stand-in.html?after-resize=1");
+        equal(events.filter(e => e.doc === ready.doc && e.message.kind === "ready").length, 1);
+      });
+    });
+
+    await run("WebKit opens an encoded route with its modal query intact in the existing document", async ctx => {
+      await withBridge(ctx, async ({ expect }) => {
+        const ready = await expect("original document", e => e.message.kind === "ready");
+        const route = "/w/my%20ws?%74ab=2&x=%2F&modal=pi.chrome.me";
+        await forward(ctx, deepLink(route));
+        const move = await expect("host navigate preserving the complete encoded address", e =>
+          e.message.kind === "host:navigate" && e.message.key === route);
+        const report = await expect("upstream stand-in reporting the new complete address", e =>
+          e.message.kind === "route" && e.message.key === route);
+        equal(move.message.entry, "push");
+        equal(report.message.entry, "push");
+        equal(report.href, route);
+        equal(report.doc, ready.doc);
+        equal(move.length, ready.length + 1);
+      });
+    });
+
+    await run("invalid deep links leave the current WebKit document and its history intact", async ctx => {
+      await withBridge(ctx, async ({ expect, events }) => {
+        const ready = await expect("original document", e => e.message.kind === "ready");
+        for (const url of [
+          `${appId}://close/default/w/wrong-host`,
+          `${appId}://open:80/default/w/wrong-port`,
+          deepLink("/w/%2E%2e/other"),
+          deepLink("/w/a%2Fb"),
+          deepLink("/%5Fp4/private"),
+        ]) {
+          await forward(ctx, url);
+        }
+        const route = "/stand-in.html?after-invalid=1";
+        await forward(ctx, deepLink(route));
+        const report = await expect("valid sentinel route after the rejected requests", e =>
+          e.message.kind === "route" && e.message.key === route);
+        equal(report.doc, ready.doc);
+        const move = await expect("the sentinel is the only host navigation", e =>
+          e.message.kind === "host:navigate" && e.message.key === route);
+        equal(move.length, ready.length + 1);
+        deepStrictEqual(events.filter(e => e.message.kind === "host:navigate").map(e => e.message.key), [route]);
+      });
+    });
+
+    await run("WebKit Back replaces the current route without adding a history entry [#2955]", async ctx => {
+      await withBridge(ctx, async ({ display, expect }) => {
+        const initial = await expect("initial route", e => e.message.kind === "route");
+        const route = "/stand-in.html?tab=next";
+        await forward(ctx, deepLink(route));
+        await expect("pushed route", e => e.message.kind === "route" && e.message.key === route);
+        await ctx.command(["wtype", "-M", "alt", "-s", "150", "-k", "Left", "-m", "alt"], display);
+        const back = await expect("host Back to replace the page address", e =>
+          e.message.kind === "host:navigate" && e.message.entry === "replace" && e.message.key === initial.href);
+        equal(back.doc, initial.doc);
+        equal(back.href, initial.href);
+        equal(back.length, initial.length + 1);
+        await expect("the page to report the replacement from the same document", e =>
+          e.doc === initial.doc && e.order > initial.order && e.message.kind === "route" &&
+          e.message.entry === "replace" && e.message.key === initial.href);
+      });
+    });
+
+    await run("replacement WebKit document greets and receives later navigation on the same desktop", async ctx => {
+      await withBridge(ctx, async ({ expect }) => {
+        const first = await expect("original document ready", e => e.message.kind === "ready");
+        await forward(ctx, deepLink("/stand-in.html?replace-document"));
+        const next = await expect("replacement document ready", e =>
+          e.doc !== first.doc && e.href === "/stand-in.html?second-document" && e.message.kind === "ready");
+        const route = "/stand-in.html?after-replacement=1";
+        await forward(ctx, deepLink(route));
+        const later = await expect("replacement document reports a later host navigation", e =>
+          e.doc === next.doc && e.message.kind === "route" && e.message.key === route);
+        equal(later.href, route);
+      });
+    });
+
+    await run("active WebKit and native Chord desktops shut down cleanly on SIGTERM", async ctx => {
+      await withBridge(ctx, async ({ desktop, display, server, expect }) => {
+        const dataDir = defaultDir(ctx.env);
+        const native = await ctx.launch(["--dev", "--dir", dataDir, "--ui", "native"], display);
+        await waitFor("native holds while WebKit is live", () =>
+          daemonHasChordClient(server, join(dataDir, "chord.sock")), native);
+        const route = "/stand-in.html?before-term=1";
+        await forward(ctx, deepLink(route));
+        await expect("WebKit still navigating while native Chord is connected", e =>
+          e.message.kind === "route" && e.message.key === route);
+        await desktop.signalAndExpectExit("SIGTERM");
+        await native.signalAndExpectExit("SIGTERM");
+        ok(!existsSync(desktopSocket(display)));
+        ok(!existsSync(desktopSocket(display, `${appId}.dev`)));
+      });
+    });
+
+    await run("live local WebKit shuts down on SIGINT while ribod remains available", async ctx => {
+      const { dataDir, server } = await localWebDaemon(ctx);
+      const display = await ctx.compositor();
+      const desktop = await ctx.launch(["--dir", dataDir, "--ui", "webview", "--shm"], display);
+      await pageTitle(desktop, "ribo-local-visit-1");
+      await desktop.signalAndExpectExit("SIGINT");
+      ok(!existsSync(desktopSocket(display)));
+      const status = JSON.parse((await ctx.cli(["status", "--dir", dataDir], 0, ribod)).stdout);
+      equal(status.pid, server.pid);
+      await stopDaemon(ctx, dataDir, server);
+    });
+
+    await run("native Vulkan submits frames across two live Cage output sizes with Chord connected", async ctx => {
+      await withNativeWorkspace(ctx, "/at/w/home?app=pi.coding.app", async ({ desktop, server, dataDir, display }) => {
+        for (const [w, h] of [[960, 600], [1360, 800]]) {
+          await resize(ctx, display, desktop, w, h);
+          const frame = await screenshot(ctx, display, `workspace-${w}`);
+          deepStrictEqual([frame.readUInt32BE(16), frame.readUInt32BE(20)], [w, h]);
+        }
+        ok(daemonHasChordClient(server, join(dataDir, "chord.sock")));
+      });
+    });
+
+    await run("live Vulkan draws distinct dark and light frames with no usable Chord endpoint", async ctx => {
+      await ctx.daemon(defaultDir(ctx.env));
+      const display = await ctx.compositor();
+      const frames: Buffer[] = [];
+      for (const theme of ["dark", "light"]) {
+        const desktop = await ctx.launch(["--native-chord", join(ctx.dir, "unavailable.sock"), "--theme", theme], display);
+        await resize(ctx, display, desktop, 960, 600);
+        frames.push(await screenshot(ctx, display, theme));
+        await desktop.signalAndExpectExit("SIGTERM");
+        await ctx.command(["wlr-randr", "--output", "HEADLESS-1", "--custom-mode", "1280x720"], display);
+      }
+      notDeepStrictEqual(frames[0], frames[1]);
+    });
+
+    await run("offscreen Vulkan draws a live Chord workspace differently from the stopped cover", async ctx => {
+      const dataDir = defaultDir(ctx.env);
+      await ctx.daemon(dataDir);
+      const active = join(ctx.dir, "active.png");
+      const cover = join(ctx.dir, "cover.png");
+      await ctx.cli(["--headless-render", active, "--native-chord", join(dataDir, "chord.sock"), "--frames", "12"]);
+      await ctx.cli(["--headless-render", cover, "--headless-state", "cover", "--frames", "12"]);
+      const frames = [png(active), png(cover)];
+      for (const frame of frames) {
+        deepStrictEqual([frame.readUInt32BE(16), frame.readUInt32BE(20)], [1100, 720]);
+      }
+      notDeepStrictEqual(frames[0], frames[1]);
     });
   } finally {
     rmSync(root, { recursive: true, force: true });
