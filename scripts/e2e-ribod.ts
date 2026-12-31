@@ -21,6 +21,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -1250,6 +1251,8 @@ async function main() {
   const baseEnv: Record<string, string | undefined> = {
     PATH: process.env.PATH,
     HOME: fakeHome,
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
     XDG_DATA_HOME: join(fakeHome, ".local", "share"),
     XDG_CONFIG_HOME: join(fakeHome, ".config"),
     XDG_CACHE_HOME: join(fakeHome, ".cache"),
@@ -3383,6 +3386,944 @@ async function main() {
       } finally {
         runCli(bin, ["stop", "--dir", refDir], baseEnv, 4000);
         await waitForExit(rd.proc, 3000);
+      }
+    });
+
+    // ========================================================================
+    // S8 Audit Follow-Ups, Things Lifecycle, Mentions Card Access & Deep Edges
+    // ========================================================================
+
+    await run("72. Audit: guest/non-owner WS session is rejected on owner-only holds and mutations", async () => {
+      const dbPath = join(dataDir, "server", "store.sqlite");
+      const guestSignIn = `gst_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+      const guestSecret = `gsec_${randomUUID().replaceAll("-", "")}`;
+      const guestHash = createHash("sha256").update(guestSecret).digest("hex");
+      const nowMs = Date.now();
+      const db = new Database(dbPath);
+      try {
+        db.run(
+          "INSERT INTO roam_sign_ins(sign_in,hash,provider,subject,label,kind,person,name,created_at,last_used_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+          [guestSignIn, guestHash, "local", "guest-e2e", "Guest", "browser", "guest-e2e", "Guest User", nowMs, nowMs],
+        );
+      } finally {
+        db.close();
+      }
+      const guestToken = `${guestSignIn}.${guestSecret}`;
+      const gc = await ChordWsClient.connect(daemon!.port, guestToken);
+      try {
+        await gc.hello();
+        const me = await gc.hold("pi.things.me");
+        const meJson = JSON.parse(me.members.get(0)!) as { owner: boolean; person: string };
+        assert(meJson.owner === false && meJson.person === "guest-e2e", `expected non-owner me: ${JSON.stringify(meJson)}`);
+        for (const [ct, params] of [
+          ["pi.prompt.instructions", { thing: "missing" }],
+          ["pi.backup.backup", { thing: "pi.backup.backup" }],
+          ["pi.mcp.files", { thing: "pi.mcp.files" }],
+          ["pi.things.workspace", { workspace: "home" }],
+        ] as const) {
+          const spec = CONTRACTS[ct];
+          const res = await gc.holdRaw(ct, spec.v, spec.fp, params);
+          assert(res.frame.kind === "failed", `guest unexpectedly bound ${ct}: ${JSON.stringify(res.frame)}`);
+        }
+      } finally {
+        gc.close();
+        const db2 = new Database(dbPath);
+        try {
+          db2.run("DELETE FROM roam_sign_ins WHERE sign_in=?", [guestSignIn]);
+        } finally {
+          db2.close();
+        }
+      }
+    });
+
+    await run("73. Audit: policy.plugins.deny blocks individual prompt instructions without blocking AGENTS.md or skills", async () => {
+      const polDir = join(tempRoot, "pol-data");
+      const polFile = join(tempRoot, "pol.json");
+      const polWs = join(wsBase, "pol-proj");
+      mkdirSync(polDir, { recursive: true });
+      mkdirSync(join(polWs, ".agents", "skills", "pol-skill"), { recursive: true });
+      writeFileSync(join(polWs, "AGENTS.md"), "Policy AGENTS marker 314.\n");
+      writeFileSync(
+        join(polWs, ".agents", "skills", "pol-skill", "SKILL.md"),
+        "---\nname: pol-skill\ndescription: Policy skill 271\n---\nInstructions.\n",
+      );
+      writeFileSync(
+        polFile,
+        JSON.stringify({ plugins: { deny: ["pi.prompt.instructions", "pi.backup.backup", "pi.mcp.files"] } }),
+      );
+      chmodSync(polFile, 0o600);
+      const pd = await startDaemonWithReadyFd(
+        bin,
+        ["--dir", polDir, "--home", fakeHome, "--port", "0", "--policy", polFile],
+        baseEnv,
+      );
+      try {
+        const minted = JSON.parse(await unixExchange(join(polDir, "server.sock"), { kind: "owner-link" }));
+        const login = await fetch(`http://127.0.0.1:${pd.port}/_pi-roam/sign-in/owner/`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ token: minted.token }),
+        });
+        const tok = ((await login.json()) as { token: string }).token;
+        const pc = await ChordWsClient.connect(pd.port, tok);
+        try {
+          await pc.hello();
+          const deniedInst = await pc.holdRaw("pi.prompt.instructions", CONTRACTS["pi.prompt.instructions"].v, CONTRACTS["pi.prompt.instructions"].fp, { thing: "any" });
+          assert(deniedInst.frame.kind === "failed", "expected pi.prompt.instructions denied by policy");
+          const agentsList = await pc.hold("pi.prompt.agents-files-list", { workspace: "home", machine: "local", folder: polWs });
+          assert(agentsList.members.get(0)!.includes("AGENTS.md"), `agents-files-list blocked: ${agentsList.members.get(0)}`);
+          const skillsList = await pc.hold("pi.prompt.skills-list", { workspace: "home", machine: "local", folder: polWs });
+          assert(skillsList.members.get(0)!.includes("pol-skill"), `skills-list blocked: ${skillsList.members.get(0)}`);
+          const homePol = await pc.hold("pi.things.workspace", { workspace: "home" });
+          const made = JSON.parse(
+            (await pc.call(homePol.holdId, 2, {
+              kind: "pi.sessions.session",
+              name: "Policy Chat",
+              input: {
+                model: { provider: "openai", model: "gpt-4o-mini", thinking: "off" },
+                location: { kind: "folder", location: { machine: "local", folder: polWs } },
+              },
+            }))!,
+          ) as { workspace: string };
+          const conv = await pc.hold("pi.sessions.agent-conversation", { session: made.workspace, conversation: "1" });
+          const reqStart = llm.requests.length;
+          llm.enqueue({ text: "Policy prompt ok." });
+          await pc.call(conv.holdId, 2, { parts: ["Check policy prompt"], to: "agent" });
+          await pc.waitForMember<{ entries: unknown[] }>(conv.holdId, 1, (v) => JSON.stringify(v).includes("Policy prompt ok."), 12000);
+          const sys = JSON.stringify(llm.requests[reqStart].messages.filter((m) => m.role === "system" || m.role === "developer"));
+          assert(sys.includes("Policy AGENTS marker 314") && sys.includes("pol-skill"), `policy prompt missing agents/skills: ${sys.slice(0, 400)}`);
+        } finally {
+          pc.close();
+        }
+      } finally {
+        runCli(bin, ["stop", "--dir", polDir], baseEnv, 4000);
+        await waitForExit(pd.proc, 3000);
+      }
+    });
+
+    await run("74. Audit: policy.plugins.deny blocks pi.backup.backup and pi.mcp.files holds", async () => {
+      const polDir = join(tempRoot, "pol-data2");
+      const polFile = join(tempRoot, "pol2.json");
+      mkdirSync(polDir, { recursive: true });
+      writeFileSync(polFile, JSON.stringify({ plugins: { deny: ["pi.backup.backup", "pi.mcp.files"] } }));
+      chmodSync(polFile, 0o600);
+      const pd = await startDaemonWithReadyFd(
+        bin,
+        ["--dir", polDir, "--home", fakeHome, "--port", "0", "--policy", polFile],
+        baseEnv,
+      );
+      try {
+        const minted = JSON.parse(await unixExchange(join(polDir, "server.sock"), { kind: "owner-link" }));
+        const login = await fetch(`http://127.0.0.1:${pd.port}/_pi-roam/sign-in/owner/`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ token: minted.token }),
+        });
+        const tok = ((await login.json()) as { token: string }).token;
+        const pc = await ChordWsClient.connect(pd.port, tok);
+        try {
+          await pc.hello();
+          const bDeny = await pc.holdRaw("pi.backup.backup", CONTRACTS["pi.backup.backup"].v, CONTRACTS["pi.backup.backup"].fp, { thing: "pi.backup.backup" });
+          assert(bDeny.frame.kind === "failed", "expected pi.backup.backup denied");
+          const mDeny = await pc.holdRaw("pi.mcp.files", CONTRACTS["pi.mcp.files"].v, CONTRACTS["pi.mcp.files"].fp, { thing: "pi.mcp.files" });
+          assert(mDeny.frame.kind === "failed", "expected pi.mcp.files denied");
+        } finally {
+          pc.close();
+        }
+      } finally {
+        runCli(bin, ["stop", "--dir", polDir], baseEnv, 4000);
+        await waitForExit(pd.proc, 3000);
+      }
+    });
+
+    await run("75. Audit: fresh Pi rejects corrupt SQLite snapshot file", async () => {
+      const corruptSnap = snapshot;
+      const saved = readFileSync(corruptSnap);
+      writeFileSync(corruptSnap, "CORRUPT_NOT_SQLITE_HEADER_1234567890");
+      const dir = join(tempRoot, "restore-corrupt");
+      mkdirSync(dir, { recursive: true });
+      const fresh = await startDaemonWithReadyFd(bin, ["--dir", dir, "--home", fakeHome, "--port", "0"], baseEnv);
+      try {
+        const minted = JSON.parse(await unixExchange(join(dir, "server.sock"), { kind: "owner-link" }));
+        const login = await fetch(`http://127.0.0.1:${fresh.port}/_pi-roam/sign-in/owner/`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ token: minted.token }),
+        });
+        const peer = await ChordWsClient.connect(fresh.port, ((await login.json()) as { token: string }).token);
+        try {
+          await peer.hello();
+          const h = (await peer.hold(backupKind, { thing: backupKind })).holdId;
+          const err = await peer.callExpectError(h, 3, { target: folderChoice, device });
+          assert(err.toLowerCase().includes("corrupt"), `expected corrupt snapshot rejection, got: ${err}`);
+        } finally {
+          peer.close();
+        }
+      } finally {
+        writeFileSync(corruptSnap, saved);
+        runCli(bin, ["stop", "--dir", dir], baseEnv, 4000);
+        await waitForExit(fresh.proc, 3000);
+      }
+    });
+
+    await run("76. Audit: MCP URL rejects whitespace and ASCII control chars", async () => {
+      const badUrls = [
+        `http://127.0.0.1:${mcp.port}/m cp`,
+        `http://127.0.0.1:${mcp.port}/m\ncp`,
+        `http://127.0.0.1:${mcp.port}/m\tcp`,
+        `http://127.0.0.1:${mcp.port}/m\x7fcp`,
+      ];
+      for (const bad of badUrls) {
+        await client!.callExpectError(await workspace(projectId), 1, {
+          kind: "pi.mcp.server",
+          name: "badurl",
+          input: { transport: { kind: "http", url: bad } },
+        });
+      }
+    });
+
+    let tempMcpSrv: ReturnType<typeof Bun.serve> | null = null;
+    let tempMcpPort = 0;
+    let tempMcpId = "";
+    let tempMcpHold = 0;
+    const makeTempHttpMcp = (port: number) =>
+      Bun.serve({
+        hostname: "127.0.0.1",
+        port,
+        async fetch(req) {
+          const rpc = (await req.json()) as { id?: number; method: string };
+          if (rpc.id == null) return new Response("", { status: 202 });
+          const result =
+            rpc.method === "initialize"
+              ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "ephemeral", version: "1" } }
+              : rpc.method === "tools/list"
+                ? { tools: [{ name: "ping", description: "Ping", inputSchema: { type: "object" } }] }
+                : { content: [{ type: "text", text: "pong" }] };
+          return Response.json({ jsonrpc: "2.0", id: rpc.id, result });
+        },
+      });
+
+    await run("77. Audit: MCP setAlias rejects control chars and padded whitespace", async () => {
+      tempMcpSrv = makeTempHttpMcp(0);
+      tempMcpPort = tempMcpSrv.port;
+      tempMcpId = await makeThing(projectId, "pi.mcp.server", "ephemeral", {
+        transport: { kind: "http", url: `http://127.0.0.1:${tempMcpPort}/mcp` },
+      });
+      tempMcpHold = await holdThing("pi.mcp.server", tempMcpId);
+      for (const bad of ["bad\nalias", "  padded", "padded  ", "del\x7fchar"]) {
+        await client!.callExpectError(tempMcpHold, 2, { alias: bad });
+      }
+      assert(client!.getMember(tempMcpHold, 0) === "", `bad alias mutated state: ${String(client!.getMember(tempMcpHold, 0))}`);
+    });
+
+    await run("78. Audit: MCP unreachable HTTP server transitions status to failed with error detail", async () => {
+      assert(client!.getMember<{ kind: string }>(tempMcpHold, 7).kind === "connected", "expected initial connected status");
+      tempMcpSrv?.stop(true);
+      tempMcpSrv = null;
+      await client!.callExpectError(tempMcpHold, 1);
+      const st = await client!.waitForMember<{ kind: string; message?: string }>(
+        tempMcpHold,
+        7,
+        (v) => v?.kind === "failed",
+        5000,
+        "HTTP MCP failed status",
+      );
+      assert(typeof st.message === "string" && st.message.length > 0, `expected error detail: ${JSON.stringify(st)}`);
+      return `status=${JSON.stringify(st)}`;
+    });
+
+    await run("79. Audit: MCP HTTP server recovers status from failed back to connected", async () => {
+      tempMcpSrv = makeTempHttpMcp(tempMcpPort);
+      try {
+        await client!.call(tempMcpHold, 1);
+        await client!.waitForMember<{ kind: string }>(
+          tempMcpHold,
+          7,
+          (v) => v?.kind === "connected",
+          5000,
+          "HTTP MCP recovered status",
+        );
+      } finally {
+        tempMcpSrv.stop(true);
+        tempMcpSrv = null;
+        await client!.call(await workspace(projectId), 3, { thing: tempMcpId });
+      }
+    });
+
+    await run("80. Audit: MCP exiting stdio server transitions status to failed and recovers", async () => {
+      const script = join(tempRoot, "flaky-mcp.mjs");
+      const goodScript = `
+        import { createInterface } from "node:readline";
+        for await (const line of createInterface({ input: process.stdin })) {
+          const { id, method } = JSON.parse(line);
+          if (id == null) continue;
+          const result = method === "initialize"
+            ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "flaky", version: "1" } }
+            : { tools: [{ name: "echo", description: "Echo", inputSchema: { type: "object" } }] };
+          console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+        }`;
+      writeFileSync(script, goodScript);
+      const sid = await makeThing(projectId, "pi.mcp.server", "flaky", {
+        transport: { kind: "stdio", command: process.execPath, args: [script], folder: customWs },
+      });
+      const sh = await holdThing("pi.mcp.server", sid);
+      try {
+        writeFileSync(script, "process.exit(1);\n");
+        await client!.callExpectError(sh, 1);
+        const st = await client!.waitForMember<{ kind: string; message?: string }>(
+          sh,
+          7,
+          (v) => v?.kind === "failed",
+          5000,
+          "stdio MCP failed status",
+        );
+        assert(typeof st.message === "string" && st.message.length > 0, `expected stdio error detail: ${JSON.stringify(st)}`);
+        writeFileSync(script, goodScript);
+        await client!.call(sh, 1);
+        await client!.waitForMember<{ kind: string }>(
+          sh,
+          7,
+          (v) => v?.kind === "connected",
+          5000,
+          "stdio MCP recovered status",
+        );
+      } finally {
+        await client!.call(await workspace(projectId), 3, { thing: sid });
+      }
+    });
+
+    await run("81. Audit: colliding sanitized MCP tool names (a_b vs a-b) are disambiguated instead of skipped", async () => {
+      const script = join(tempRoot, "coll-mcp.mjs");
+      writeFileSync(
+        script,
+        `import { createInterface } from "node:readline";
+         for await (const line of createInterface({ input: process.stdin })) {
+           const { id, method } = JSON.parse(line);
+           if (id == null) continue;
+           const result = method === "initialize"
+             ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "coll", version: "1" } }
+             : { tools: [
+                 { name: "a_b", description: "Underscore", inputSchema: { type: "object" } },
+                 { name: "a-b", description: "Hyphen", inputSchema: { type: "object" } },
+               ] };
+           console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+         }`,
+      );
+      const cid = await makeThing(projectId, "pi.mcp.server", "coll", {
+        transport: { kind: "stdio", command: process.execPath, args: [script], folder: customWs },
+      });
+      try {
+        const { first } = await pluginTurn("List colliding tools", "Collision check ok.");
+        const names = ((first.body.tools ?? []) as Array<{ function?: { name?: string }; name?: string }>)
+          .map((t) => t.function?.name ?? t.name ?? "")
+          .filter((n) => n.startsWith("mcp__coll__a_b"));
+        assert(names.length === 2, `expected 2 disambiguated colliding tools, got: ${JSON.stringify(names)}`);
+        assert(names[0] !== names[1], `duplicate tool names: ${JSON.stringify(names)}`);
+        return `disambiguated=${names.join(",")}`;
+      } finally {
+        await client!.call(await workspace(projectId), 3, { thing: cid });
+      }
+    });
+
+    await run("82. Audit: .agents/skills and ~/.agents/skills are discovered and injected into live LLM prompt", async () => {
+      const projAg = join(customWs, ".agents", "skills", "proj-agents-sk");
+      const userAg = join(fakeHome, ".agents", "skills", "user-agents-sk");
+      mkdirSync(projAg, { recursive: true });
+      mkdirSync(userAg, { recursive: true });
+      writeFileSync(join(projAg, "SKILL.md"), "---\nname: proj-agents-sk\ndescription: Project agents marker 601\n---\nBody\n");
+      writeFileSync(join(userAg, "SKILL.md"), "---\nname: user-agents-sk\ndescription: User agents marker 602\n---\nBody\n");
+      try {
+        const h = await client!.hold("pi.prompt.skills-list", location);
+        const listRaw = h.members.get(0)!;
+        assert(listRaw.includes("proj-agents-sk") && listRaw.includes("user-agents-sk"), `missing .agents skills: ${listRaw}`);
+        const { system } = await pluginTurn("Check agents skills", "Agents skills ok.");
+        assert(system.includes("Project agents marker 601") && system.includes("User agents marker 602"), "missing .agents skills in LLM prompt");
+      } finally {
+        rmSync(join(customWs, ".agents"), { recursive: true, force: true });
+        rmSync(join(fakeHome, ".agents"), { recursive: true, force: true });
+      }
+    });
+
+    // ---- Group B: Things Wire v6 Lifecycle (0/3/4) ----
+    const thingsHold = (await client!.holdRaw("things", 1, "0000000000000000", {})).holdId;
+    let lifeThingId = "";
+    await run("83. Things: create and list active things over Wire v6", async () => {
+      const created = JSON.parse(
+        (await client!.call(thingsHold, 1, {
+          method: "things.create",
+          kind: "note",
+          title: "Lifecycle Alpha",
+          body: "Initial body",
+          placeId: projectId,
+        }))!,
+      ) as { id: string; title: string };
+      lifeThingId = created.id;
+      assert(lifeThingId.length > 0 && created.title === "Lifecycle Alpha", JSON.stringify(created));
+      const list = JSON.parse((await client!.call(thingsHold, 0, { placeId: projectId }))!) as Array<{ id: string }>;
+      assert(list.some((t) => t.id === lifeThingId), `created thing missing from list: ${JSON.stringify(list)}`);
+    });
+
+    await run("84. Things: update renames thing and broadcasts delta to peer WS client", async () => {
+      client2 = await ChordWsClient.connect(daemon!.port, ownerToken);
+      await client2.hello();
+      const peerThings = (await client2.holdRaw("things", 1, "0000000000000000", {})).holdId;
+      try {
+        const updated = JSON.parse(
+          (await client!.call(thingsHold, 3, { id: lifeThingId, title: "Lifecycle Beta" }))!,
+        ) as { id: string; title: string };
+        assert(updated.title === "Lifecycle Beta", JSON.stringify(updated));
+        await client2.waitFor(
+          (f) => f.kind === "state" && f.holds.some((h) => h.hold === peerThings && JSON.stringify(Array.from(h.members.values())).includes("Lifecycle Beta")),
+          5000,
+          "things.update peer delta broadcast",
+        );
+      } finally {
+        client2.close();
+        client2 = null;
+      }
+    });
+
+    await run("85. Things: archive hides thing from default list and includeArchived:true restores it", async () => {
+      const archived = JSON.parse((await client!.call(thingsHold, 3, { id: lifeThingId, archived: true }))!) as { state: string };
+      assert(archived.state === "archived", JSON.stringify(archived));
+      const activeOnly = JSON.parse((await client!.call(thingsHold, 0, { placeId: projectId }))!) as Array<{ id: string }>;
+      assert(!activeOnly.some((t) => t.id === lifeThingId), "archived thing leaked into default list");
+      const withArch = JSON.parse((await client!.call(thingsHold, 0, { placeId: projectId, includeArchived: true }))!) as Array<{ id: string; state: string }>;
+      assert(withArch.some((t) => t.id === lifeThingId && t.state === "archived"), `includeArchived missing thing: ${JSON.stringify(withArch)}`);
+    });
+
+    await run("86. Things: unarchive returns thing to default active list", async () => {
+      const unarch = JSON.parse((await client!.call(thingsHold, 3, { id: lifeThingId, archived: false }))!) as { state: string };
+      assert(unarch.state === "active", JSON.stringify(unarch));
+      const activeOnly = JSON.parse((await client!.call(thingsHold, 0, { placeId: projectId }))!) as Array<{ id: string }>;
+      assert(activeOnly.some((t) => t.id === lifeThingId), "unarchived thing missing from default list");
+    });
+
+    await run("87. Things: delete returns deletedThingId and broadcasts removal to peer client", async () => {
+      client2 = await ChordWsClient.connect(daemon!.port, ownerToken);
+      await client2.hello();
+      const peerThings = (await client2.holdRaw("things", 1, "0000000000000000", {})).holdId;
+      try {
+        const del = JSON.parse((await client!.call(thingsHold, 4, { id: lifeThingId }))!) as { deletedThingId: string };
+        assert(del.deletedThingId === lifeThingId, JSON.stringify(del));
+        await client2.waitFor(
+          (f) => f.kind === "state" && f.holds.some((h) => h.hold === peerThings && JSON.stringify(Array.from(h.members.values())).includes("null")),
+          5000,
+          "things.delete peer delta broadcast",
+        );
+        const afterDel = JSON.parse((await client!.call(thingsHold, 0, { placeId: projectId, includeArchived: true }))!) as Array<{ id: string }>;
+        assert(!afterDel.some((t) => t.id === lifeThingId), `deleted thing still present in list: ${JSON.stringify(afterDel)}`);
+      } finally {
+        client2.close();
+        client2 = null;
+      }
+    });
+
+    await run("88. Things: delete and get on removed thing return not_found", async () => {
+      const delErr = await client!.callExpectError(thingsHold, 4, { id: lifeThingId });
+      assert(delErr.includes("not_found"), `expected not_found on double delete: ${delErr}`);
+      const getErr = await client!.callExpectError(thingsHold, 2, { id: lifeThingId });
+      assert(getErr.includes("not_found"), `expected not_found on deleted get: ${getErr}`);
+    });
+
+    // ---- Group C: Live Roam Mentions & Card Access ----
+    const callPlugin = async (method: string, args: Record<string, unknown> = {}) => {
+      const raw = await client!.call(thingsHold, 0, { method, ...args });
+      return JSON.parse(raw ?? "{}") as Record<string, unknown>;
+    };
+
+    await run("89. Mentions: submit is idempotent on duplicate requestId", async () => {
+      const reqId = `mreq-${randomUUID().slice(0, 8)}`;
+      const r1 = await callPlugin("mentions.submit", {
+        requestId: reqId,
+        conversationId: "conv-m-1",
+        sender: "<sender/>",
+        text: "Hello @card",
+        mentions: "[]",
+      });
+      const r2 = await callPlugin("mentions.submit", {
+        requestId: reqId,
+        conversationId: "conv-m-1",
+        sender: "<sender/>",
+        text: "Hello @card",
+        mentions: "[]",
+      });
+      assert(r1.inserted === true && r2.inserted === false && r1.count === r2.count, JSON.stringify({ r1, r2 }));
+    });
+
+    await run("90. Mentions: cut_text truncates cleanly on UTF-8 boundaries and line budget", async () => {
+      const cut = await callPlugin("mentions.cut_text", {
+        text: "line1 🍐\nline2 🍎\nline3",
+        maxLines: 2,
+        maxBytes: 20,
+      });
+      assert(typeof cut.text === "string" && (cut.lines as number) <= 2 && (cut.bytes as number) <= 20, JSON.stringify(cut));
+      assert(!cut.text.includes("\ufffd"), `invalid UTF-8 replacement char: ${JSON.stringify(cut)}`);
+    });
+
+    await run("91. Mentions: card_grant persists granted card and card_expand includes content", async () => {
+      const g = await callPlugin("mentions.card_grant", {
+        conversationId: "conv-card-e2e",
+        cardId: "card-orchard-1",
+        title: "Orchard Secrets",
+        content: "golden-pear-secret-88",
+      });
+      assert(g.ok === true && g.granted === true, JSON.stringify(g));
+      const exp = await callPlugin("mentions.card_expand", {
+        conversationId: "conv-card-e2e",
+        cardId: "card-orchard-1",
+      });
+      assert(exp.granted === true && exp.available === true && exp.content === "golden-pear-secret-88", JSON.stringify(exp));
+    });
+
+    await run("92. Mentions: card_list includes content for granted cards", async () => {
+      const list = await callPlugin("mentions.card_list", { conversationId: "conv-card-e2e" });
+      const raw = JSON.stringify(list);
+      assert(raw.includes("card-orchard-1") && raw.includes("golden-pear-secret-88"), raw);
+    });
+
+    await run("93. Mentions: card_withdraw omits content in card_expand and card_list", async () => {
+      const wd = await callPlugin("mentions.card_withdraw", {
+        conversationId: "conv-card-e2e",
+        cardId: "card-orchard-1",
+      });
+      assert(wd.ok === true && wd.granted === false && wd.withdrawn === true, JSON.stringify(wd));
+      const exp = await callPlugin("mentions.card_expand", {
+        conversationId: "conv-card-e2e",
+        cardId: "card-orchard-1",
+      });
+      assert(exp.granted === false && exp.available === false && !("content" in exp), JSON.stringify(exp));
+      assert(!JSON.stringify(exp).includes("golden-pear-secret-88"), "withdrawn card leaked content in expand");
+      const list = await callPlugin("mentions.card_list", { conversationId: "conv-card-e2e" });
+      assert(!JSON.stringify(list).includes("golden-pear-secret-88"), "withdrawn card leaked content in list");
+    });
+
+    await run("94. Mentions: card_revoke alias reports withdrawn=false on unknown card", async () => {
+      const wd = await callPlugin("mentions.card_revoke", {
+        conversationId: "conv-card-e2e",
+        cardId: "card-does-not-exist",
+      });
+      assert(wd.ok === true && wd.granted === false && wd.withdrawn === false, JSON.stringify(wd));
+    });
+
+    // ---- Group D: Files, Git/VCS, Search, Terminals & Scheduling ----
+    const gitPlaceDir = join(wsBase, "git-repo-e2e");
+    const gitFixtureEnv: Record<string, string | undefined> = {
+      PATH: process.env.PATH,
+      HOME: fakeHome,
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_AUTHOR_NAME: "E2E Tester",
+      GIT_AUTHOR_EMAIL: "e2e@example.invalid",
+      GIT_COMMITTER_NAME: "E2E Tester",
+      GIT_COMMITTER_EMAIL: "e2e@example.invalid",
+    };
+    const runGitFixture = (args: string[]) => {
+      const r = spawnSync("git", args, { cwd: gitPlaceDir, env: gitFixtureEnv, encoding: "utf8" });
+      assert(r.status === 0, `git ${args.join(" ")} failed (status=${r.status}): ${r.stderr}`);
+    };
+    mkdirSync(gitPlaceDir, { recursive: true });
+    runGitFixture(["init", "-b", "main"]);
+    runGitFixture(["config", "user.email", "e2e@example.invalid"]);
+    runGitFixture(["config", "user.name", "E2E Tester"]);
+    writeFileSync(join(gitPlaceDir, "README.md"), "# Initial Repo\n");
+    runGitFixture(["add", "README.md"]);
+    runGitFixture(["commit", "-m", "init"]);
+    const gitPlaceId = `gitplace-${randomUUID().slice(0, 8)}`;
+    await client!.call(thingsHold, 1, {
+      method: "places.create",
+      id: gitPlaceId,
+      name: "Git E2E Place",
+      directory: gitPlaceDir,
+    });
+
+    await run("95. Files: plugin files.write, files.read, files.list round-trip with nested dirs", async () => {
+      const w = await callPlugin("files.write", { placeId: gitPlaceId, path: "notes/hello.txt", content: "orchard-note-42" });
+      assert(w.ok === true, JSON.stringify(w));
+      const r = await callPlugin("files.read", { placeId: gitPlaceId, path: "notes/hello.txt" });
+      assert(r.content === "orchard-note-42" && r.bytes === 15, JSON.stringify(r));
+      const ls = await callPlugin("files.list", { placeId: gitPlaceId, path: "notes" });
+      assert(JSON.stringify(ls.entries).includes("hello.txt"), JSON.stringify(ls));
+    });
+
+    await run("96. Files: plugin files.read and files.write reject path traversal", async () => {
+      await client!.callExpectError(thingsHold, 0, { method: "files.read", placeId: gitPlaceId, path: "../../etc/passwd" });
+      await client!.callExpectError(thingsHold, 0, { method: "files.write", placeId: gitPlaceId, path: "../escape.txt", content: "x" });
+    });
+
+    await run("97. Files: multi-client edit visibility across two WS sessions", async () => {
+      client2 = await ChordWsClient.connect(daemon!.port, ownerToken);
+      await client2.hello();
+      try {
+        const peerThings = (await client2.holdRaw("things", 1, "0000000000000000", {})).holdId;
+        await callPlugin("files.write", { placeId: gitPlaceId, path: "notes/shared.txt", content: "rev-1" });
+        const peerRead1 = JSON.parse((await client2.call(peerThings, 0, { method: "files.read", placeId: gitPlaceId, path: "notes/shared.txt" }))!) as { content: string };
+        assert(peerRead1.content === "rev-1", JSON.stringify(peerRead1));
+        await client2.call(peerThings, 0, { method: "files.write", placeId: gitPlaceId, path: "notes/shared.txt", content: "rev-2" });
+        const mainRead2 = await callPlugin("files.read", { placeId: gitPlaceId, path: "notes/shared.txt" });
+        assert(mainRead2.content === "rev-2", JSON.stringify(mainRead2));
+      } finally {
+        client2.close();
+        client2 = null;
+      }
+    });
+
+    await run("98. Git: git.status reports branch and untracked files on real temp git repo", async () => {
+      const st = await callPlugin("git.status", { placeId: gitPlaceId });
+      assert(st.ok === true && String(st.branch).includes("main") && st.dirty === true, JSON.stringify(st));
+    });
+
+    await run("99. Git: git.diff reports unstaged and staged changes after edit and git add", async () => {
+      writeFileSync(join(gitPlaceDir, "README.md"), "# Initial Repo\nadded-e2e-line\n");
+      const unstaged = await callPlugin("git.diff", { placeId: gitPlaceId, staged: false, path: "README.md" });
+      assert(String(unstaged.diff).includes("+added-e2e-line"), JSON.stringify(unstaged));
+      runGitFixture(["add", "README.md"]);
+      const staged = await callPlugin("git.diff", { placeId: gitPlaceId, staged: true, path: "README.md" });
+      assert(String(staged.diff).includes("+added-e2e-line"), JSON.stringify(staged));
+    });
+
+    await run("100. Git: git.status reports clean after commit", async () => {
+      rmSync(join(gitPlaceDir, "notes"), { recursive: true, force: true });
+      runGitFixture(["commit", "-m", "add line"]);
+      const st = await callPlugin("git.status", { placeId: gitPlaceId });
+      assert(st.ok === true && st.dirty === false, JSON.stringify(st));
+    });
+
+    await run("101. Git: git.diff rejects flag-injection paths starting with '-'", async () => {
+      await client!.callExpectError(thingsHold, 0, { method: "git.diff", placeId: gitPlaceId, path: "--output=/tmp/bad" });
+    });
+
+    await run("102. Search: FTS5 search.index_retry and search.matches find indexed entries", async () => {
+      await callPlugin("search.index_retry", {
+        session: "fts-e2e-sess",
+        conversation: 1,
+        after: 0,
+        through: 1,
+        entry: 1,
+        text: "quince marmalade recipe 774",
+        role: "user",
+      });
+      const res = await callPlugin("search.matches", { query: "marmalade", limit: 10 });
+      assert(JSON.stringify(res.hits).includes("quince marmalade"), JSON.stringify(res));
+      const miss = await callPlugin("search.matches", { query: "nonexistenttoken8844", limit: 10 });
+      assert((miss.hits as unknown[]).length === 0, JSON.stringify(miss));
+    });
+
+    await run("103. Mentions & Search: withdrawn card and FTS5 index persist across SIGKILL restart", async () => {
+      client!.close();
+      client = null;
+      daemon!.proc.kill("SIGKILL");
+      await waitForExit(daemon!.proc, 4000);
+      daemon = null;
+
+      daemon = await startDaemonWithReadyFd(
+        bin,
+        ["--dir", dataDir, "--home", fakeHome, "--port", "0", "--web-dir", webDir],
+        baseEnv,
+      );
+      client = await ChordWsClient.connect(daemon.port, ownerToken);
+      await client.hello();
+      const thAfter = (await client.holdRaw("things", 1, "0000000000000000", {})).holdId;
+      const exp = JSON.parse(
+        (await client.call(thAfter, 0, { method: "mentions.card_expand", conversationId: "conv-card-e2e", cardId: "card-orchard-1" }))!,
+      ) as Record<string, unknown>;
+      assert(exp.granted === false && exp.available === false && !("content" in exp), JSON.stringify(exp));
+      const listAfter = JSON.parse(
+        (await client.call(thAfter, 0, { method: "mentions.card_list", conversationId: "conv-card-e2e" }))!,
+      ) as { cards: Array<Record<string, unknown>> };
+      const withdrawnRow = listAfter.cards.find((c) => c.cardId === "card-orchard-1");
+      assert(withdrawnRow !== undefined, `withdrawn card row disappeared from SQLite after restart: ${JSON.stringify(listAfter)}`);
+      assert(withdrawnRow.granted === false && withdrawnRow.available === false && !("content" in withdrawnRow), JSON.stringify(withdrawnRow));
+      assert(!JSON.stringify(listAfter).includes("golden-pear-secret-88"), "withdrawn card leaked content in list after restart");
+      const hits = JSON.parse(
+        (await client.call(thAfter, 0, { method: "search.session_search", query: "marmalade", limit: 10 }))!,
+      ) as { hits: unknown[] };
+      assert(JSON.stringify(hits.hits).includes("marmalade"), JSON.stringify(hits));
+    });
+
+    await run("104. Terminals: PTY resize sends new dimensions and updates stty size", async () => {
+      const th = await client!.hold("pi.terminals.terminals", { session: sessionA });
+      const made = JSON.parse(
+        (await client!.call(th.holdId, 2, {
+          name: "resize-pty",
+          at: { machine: "local", folder: customWs },
+          size: { cols: 80, rows: 24 },
+        }))!,
+      ) as { terminal: string };
+      const ticketRes = JSON.parse((await client!.call(th.holdId, 0, { terminal: made.terminal }))!) as { url: string };
+      const tws = new WebSocket(`ws://127.0.0.1:${daemon!.port}${ticketRes.url}`, {
+        headers: { Origin: `http://127.0.0.1:${daemon!.port}` },
+      } as unknown as string[]);
+      tws.binaryType = "arraybuffer";
+      let outText = "";
+      let gotSizeEvt = false;
+      try {
+        await new Promise<void>((res, rej) => {
+          const timer = setTimeout(() => rej(new Error(`PTY resize timeout (gotSize=${gotSizeEvt}, out=${outText.slice(0, 200)})`)), 5000);
+          tws.addEventListener("open", async () => {
+            await client!.call(th.holdId, 4, { terminal: made.terminal, size: { cols: 111, rows: 37 } });
+            setTimeout(() => tws.send(enc.encode("stty size\n")), 150);
+          });
+          tws.addEventListener("message", (ev) => {
+            if (ev.data instanceof ArrayBuffer) {
+              outText += dec.decode(new Uint8Array(ev.data));
+            } else if (typeof ev.data === "string") {
+              if (ev.data.includes('"size"') && ev.data.includes("111") && ev.data.includes("37")) gotSizeEvt = true;
+              else if (!ev.data.startsWith("{")) outText += ev.data;
+            }
+            if (gotSizeEvt && outText.includes("37 111")) {
+              clearTimeout(timer);
+              res();
+            }
+          });
+        });
+      } finally {
+        tws.close();
+        await client!.call(th.holdId, 1, { terminal: made.terminal, force: true }).catch(() => {});
+      }
+      assert(gotSizeEvt && outText.includes("37 111"), `expected size evt + stty size 37 111, got: ${outText.slice(0, 300)}`);
+    });
+
+    await run("105. Terminals: PTY Ctrl-C interrupts running sleep without killing shell", async () => {
+      const th = await client!.hold("pi.terminals.terminals", { session: sessionA });
+      const made = JSON.parse(
+        (await client!.call(th.holdId, 2, {
+          name: "ctrlc-pty",
+          at: { machine: "local", folder: customWs },
+          size: { cols: 80, rows: 24 },
+        }))!,
+      ) as { terminal: string };
+      const ticketRes = JSON.parse((await client!.call(th.holdId, 0, { terminal: made.terminal }))!) as { url: string };
+      const tws = new WebSocket(`ws://127.0.0.1:${daemon!.port}${ticketRes.url}`, {
+        headers: { Origin: `http://127.0.0.1:${daemon!.port}` },
+      } as unknown as string[]);
+      tws.binaryType = "arraybuffer";
+      let outText = "";
+      const startedAt = Date.now();
+      try {
+        await new Promise<void>((res, rej) => {
+          const timer = setTimeout(() => rej(new Error(`PTY Ctrl-C timeout (out=${outText.slice(0, 200)})`)), 6000);
+          tws.addEventListener("open", () => {
+            tws.send(enc.encode("sleep 30\n"));
+            setTimeout(() => tws.send(new Uint8Array([0x03])), 300);
+            setTimeout(() => tws.send(enc.encode("echo RC=$? STILL_ALIVE_91\n")), 550);
+          });
+          tws.addEventListener("message", (ev) => {
+            if (ev.data instanceof ArrayBuffer) outText += dec.decode(new Uint8Array(ev.data));
+            else if (typeof ev.data === "string" && !ev.data.startsWith("{")) outText += ev.data;
+            if (outText.includes("RC=130 STILL_ALIVE_91")) {
+              clearTimeout(timer);
+              res();
+            }
+          });
+        });
+      } finally {
+        tws.close();
+        await client!.call(th.holdId, 1, { terminal: made.terminal, force: true }).catch(() => {});
+      }
+      const elapsedMs = Date.now() - startedAt;
+      assert(elapsedMs < 5000, `sleep 30 was not interrupted promptly (elapsed=${elapsedMs}ms)`);
+      assert(outText.includes("RC=130 STILL_ALIVE_91"), `expected SIGINT exit code 130 and surviving shell, got: ${outText.slice(0, 300)}`);
+    });
+
+    await run("106. Terminals: PTY non-zero exit code marks terminal ended", async () => {
+      const th = await client!.hold("pi.terminals.terminals", { session: sessionA });
+      const made = JSON.parse(
+        (await client!.call(th.holdId, 2, {
+          name: "nonzero-pty",
+          at: { machine: "local", folder: customWs },
+          size: { cols: 80, rows: 24 },
+        }))!,
+      ) as { terminal: string };
+      const ticketRes = JSON.parse((await client!.call(th.holdId, 0, { terminal: made.terminal }))!) as { url: string };
+      const tws = new WebSocket(`ws://127.0.0.1:${daemon!.port}${ticketRes.url}`, {
+        headers: { Origin: `http://127.0.0.1:${daemon!.port}` },
+      } as unknown as string[]);
+      let endedMsg = "";
+      try {
+        await new Promise<void>((res, rej) => {
+          const timer = setTimeout(() => rej(new Error("PTY non-zero exit timeout")), 5000);
+          tws.addEventListener("open", () => tws.send(enc.encode("exit 7\n")));
+          tws.addEventListener("message", (ev) => {
+            if (typeof ev.data === "string" && ev.data.includes('"ended"')) {
+              endedMsg = ev.data;
+              clearTimeout(timer);
+              res();
+            }
+          });
+        });
+      } finally {
+        tws.close();
+      }
+      assert(endedMsg.includes("ended"), `missing ended message: ${endedMsg}`);
+      await client!.waitForMember<{ rows: Array<{ terminal: string; run: { kind: string } }> }>(
+        th.holdId,
+        1,
+        (v) => v.rows.some((r) => r.terminal === made.terminal && r.run.kind === "ended"),
+        5000,
+        "nonzero PTY ended in reactive hold",
+      );
+    });
+
+    const schedThingsHold = (await client!.holdRaw("things", 1, "0000000000000000", {})).holdId;
+    let schedTaskId = 0;
+    await run("107. Schedule: schedule.add creates sleeping timer visible in schedule.list", async () => {
+      const added = JSON.parse(
+        (await client!.call(schedThingsHold, 0, { method: "schedule.add", delayMs: 600_000 }))!,
+      ) as { ok: boolean; taskId: number; sleepingTimers: number };
+      schedTaskId = added.taskId;
+      assert(added.ok === true && schedTaskId > 0 && added.sleepingTimers >= 1, JSON.stringify(added));
+      const listed = JSON.parse(
+        (await client!.call(schedThingsHold, 0, { method: "schedule.list" }))!,
+      ) as { ok: boolean; schedules: Array<{ taskId: number }> };
+      assert(listed.ok === true && listed.schedules.some((s) => s.taskId === schedTaskId), JSON.stringify(listed));
+    });
+
+    await run("108. Schedule: schedule.cancel aborts timer and refuses non-schedule task IDs", async () => {
+      await client!.callExpectError(schedThingsHold, 0, { method: "schedule.cancel", taskId: 999_888_777, reason: "forged" });
+      const cancelled = JSON.parse(
+        (await client!.call(schedThingsHold, 0, { method: "schedule.cancel", taskId: schedTaskId, reason: "e2e-cancel" }))!,
+      ) as { ok: boolean; cancelled: boolean; sleepingTimers: number };
+      assert(cancelled.ok === true && cancelled.cancelled === true, JSON.stringify(cancelled));
+      const listed = JSON.parse(
+        (await client!.call(schedThingsHold, 0, { method: "schedule.list" }))!,
+      ) as { schedules: Array<{ taskId: number }> };
+      assert(!listed.schedules.some((s) => s.taskId === schedTaskId), `cancelled timer still listed: ${JSON.stringify(listed)}`);
+    });
+
+    await run("109. Backup: snapshot export rejects symlink/missing target and cleans staging dir", async () => {
+      const badRoot = join(tempRoot, "gone-exports");
+      const symIntoData = join(tempRoot, "sym-into-data");
+      const realExportDir = join(tempRoot, "real-export-target");
+      mkdirSync(realExportDir, { recursive: true });
+      symlinkSync(dataDir, symIntoData);
+      const bHold = await holdThing(backupKind, backupKind);
+      await client!.callExpectError(bHold, 5, { type: "folder", settings: { machine: "local", path: badRoot } });
+      assert(!existsSync(badRoot), "failed target unexpectedly created dir");
+      await client!.callExpectError(bHold, 5, { type: "folder", settings: { machine: "local", path: symIntoData } });
+      await client!.call(bHold, 5, { type: "folder", settings: { machine: "local", path: realExportDir } });
+      await client!.call(bHold, 4, true);
+      const expRes = JSON.parse((await client!.call(bHold, 6, {}))!) as { device: string; path: string; sessions: number };
+      assert(existsSync(expRes.path), `expected exported store.sqlite at ${expRes.path}`);
+      assert(!existsSync(join(dirname(expRes.path), ".tmp")), `leftover .tmp staging dir in ${dirname(expRes.path)}`);
+      const topEntries = readdirSync(realExportDir);
+      assert(topEntries.some((e) => e.startsWith("export-")), `missing export dir in ${JSON.stringify(topEntries)}`);
+      await client!.call(bHold, 4, false);
+    });
+
+    await run("110. Mentions: unknown card expand reports available=false and XML escapes special chars", async () => {
+      const exp = JSON.parse(
+        (await client!.call(schedThingsHold, 0, { method: "mentions.card_expand", conversationId: "conv-card-e2e", cardId: "never-granted" }))!,
+      ) as Record<string, unknown>;
+      assert(exp.granted === false && exp.available === false && !("content" in exp), JSON.stringify(exp));
+      await client!.call(schedThingsHold, 0, {
+        method: "mentions.card_grant",
+        conversationId: "conv-card-xml-e2e",
+        cardId: "card-xml-1",
+        title: 'Title "A" <B> & C',
+        content: "Body <script>alert(1)</script> & more",
+      });
+      const xmlExp = JSON.parse(
+        (await client!.call(schedThingsHold, 0, { method: "mentions.card_expand", conversationId: "conv-card-xml-e2e", cardId: "card-xml-1" }))!,
+      ) as { xml: string; available: boolean };
+      assert(xmlExp.available === true, JSON.stringify(xmlExp));
+      assert(xmlExp.xml.includes("&lt;script&gt;alert(1)&lt;/script&gt; &amp; more"), xmlExp.xml);
+      assert(xmlExp.xml.includes("&quot;A&quot; &lt;B&gt; &amp; C"), xmlExp.xml);
+    });
+
+    await run("111. Mentions: cross-place mismatch rejected and non-owner cannot grant/withdraw cards", async () => {
+      await client!.callExpectError(schedThingsHold, 0, {
+        method: "mentions.card_grant",
+        placeId: gitPlaceId,
+        conversationId: "conv-card-xml-e2e",
+        cardId: "card-wrong-place",
+        title: "Nope",
+        content: "Nope",
+      });
+      await client!.callExpectError(schedThingsHold, 0, {
+        method: "mentions.card_expand",
+        placeId: gitPlaceId,
+        conversationId: "conv-card-xml-e2e",
+        cardId: "card-xml-1",
+      });
+      const dbPath = join(dataDir, "server", "store.sqlite");
+      const guestSignIn = `gst_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+      const guestSecret = `gsec_${randomUUID().replaceAll("-", "")}`;
+      const guestHash = createHash("sha256").update(guestSecret).digest("hex");
+      const nowMs = Date.now();
+      const db = new Database(dbPath);
+      try {
+        db.run(
+          "INSERT INTO roam_sign_ins(sign_in,hash,provider,subject,label,kind,person,name,created_at,last_used_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+          [guestSignIn, guestHash, "local", "guest-auth", "Guest", "browser", "guest-auth", "Guest Auth", nowMs, nowMs],
+        );
+      } finally {
+        db.close();
+      }
+      const gc = await ChordWsClient.connect(daemon!.port, `${guestSignIn}.${guestSecret}`);
+      try {
+        await gc.hello();
+        const gThings = (await gc.holdRaw("things", 1, "0000000000000000", {})).holdId;
+        await gc.callExpectError(gThings, 0, {
+          method: "mentions.card_grant",
+          conversationId: "conv-card-xml-e2e",
+          cardId: "card-guest",
+          title: "G",
+          content: "G",
+        });
+        await gc.callExpectError(gThings, 0, {
+          method: "mentions.card_withdraw",
+          conversationId: "conv-card-xml-e2e",
+          cardId: "card-xml-1",
+        });
+      } finally {
+        gc.close();
+        const db2 = new Database(dbPath);
+        try {
+          db2.run("DELETE FROM roam_sign_ins WHERE sign_in=?", [guestSignIn]);
+        } finally {
+          db2.close();
+        }
+      }
+    });
+
+    await run("112. Schedule: non-owner cannot cancel a scheduled task", async () => {
+      const added = JSON.parse(
+        (await client!.call(schedThingsHold, 0, { method: "schedule.add", delayMs: 600_000 }))!,
+      ) as { ok: boolean; taskId: number };
+      assert(added.ok === true && added.taskId > 0, JSON.stringify(added));
+      const dbPath = join(dataDir, "server", "store.sqlite");
+      const guestSignIn = `gst_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+      const guestSecret = `gsec_${randomUUID().replaceAll("-", "")}`;
+      const guestHash = createHash("sha256").update(guestSecret).digest("hex");
+      const nowMs = Date.now();
+      const db = new Database(dbPath);
+      try {
+        db.run(
+          "INSERT INTO roam_sign_ins(sign_in,hash,provider,subject,label,kind,person,name,created_at,last_used_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+          [guestSignIn, guestHash, "local", "guest-sched", "Guest", "browser", "guest-sched", "Guest Sched", nowMs, nowMs],
+        );
+      } finally {
+        db.close();
+      }
+      const gc = await ChordWsClient.connect(daemon!.port, `${guestSignIn}.${guestSecret}`);
+      try {
+        await gc.hello();
+        const gThings = (await gc.holdRaw("things", 1, "0000000000000000", {})).holdId;
+        await gc.callExpectError(gThings, 0, {
+          method: "schedule.cancel",
+          taskId: added.taskId,
+          reason: "unauthorized",
+        });
+      } finally {
+        gc.close();
+        const db2 = new Database(dbPath);
+        try {
+          db2.run("DELETE FROM roam_sign_ins WHERE sign_in=?", [guestSignIn]);
+        } finally {
+          db2.close();
+        }
+        await client!.call(schedThingsHold, 0, { method: "schedule.cancel", taskId: added.taskId, reason: "cleanup" });
       }
     });
 
