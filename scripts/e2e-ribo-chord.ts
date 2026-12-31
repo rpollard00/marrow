@@ -1817,6 +1817,12 @@ async function main() {
         socket.destroy();
       }
     }
+    async function rejectedUnixFrame(frame: Buffer, greeted = true) {
+      const peer = await local(greeted);
+      peer.write(Buffer.concat([ipc(IPC.wire, frame), ipc(IPC.wire, hold(937, PLACES))]));
+      await within(peer.ended, "protocol rejection");
+      await rejects(peer.inbox.read(), /connection closed/);
+    }
     const ticketContract: Contract = ["chord.relay.ticket", 1, PLACES[2]];
     const relayDb = new Database(join(dirs.data, "server/store.sqlite"));
     relayDb.run("PRAGMA busy_timeout=4000");
@@ -3122,6 +3128,143 @@ async function main() {
         target.send(upstream(origin, wire(W.result, v(130), v(0))));
         eq((await page.result(130)).body, undefined);
       });
+      async function batch4Route(session: string, id = 1) {
+        seedSession(session);
+        const [page, target] = await Promise.all([web(), worker(session)]);
+        return { page, target, origin: await bindPeer(page, target, session, id) };
+      }
+      await run("[#16321] a routed Result preserves its original JSON bytes", async () => {
+        const { page, target, origin } = await batch4Route("batch4RawResult");
+        page.send(call(1, 1, 0));
+        await expectWire(target, upstream(origin, call(1, 1, 0)));
+        const result = wire(W.result, v(1), v(1), rawPart(' { "n" : 1 } '));
+        target.send(upstream(origin, result));
+        await expectWire(page, result);
+      });
+      await run("[#16325] trace carriers retain their maximum fields and reject invalid shapes and bytes", async () => {
+        const { page, target, origin } = await batch4Route("batch4Carrier");
+        const largest = Object.fromEntries(Array.from({ length: 8 }, (_, i) => [String(i).repeat(256), "v".repeat(256)]));
+        for (const [index, carrier] of [largest, { k: "a=1, b=2" }].entries()) {
+          const fields = call(index, 1, 0).subarray(1);
+          const trace = text(JSON.stringify(carrier));
+          page.send(wire(W.call | 64, trace, fields));
+          await expectWire(target, wire(W.call | 128 | 64, v(origin), trace, fields));
+          target.send(upstream(origin, wire(W.result, v(index), v(0))));
+          await page.result(index);
+        }
+        for (const carrier of [{ ...largest, nine: "x" }, { ["k".repeat(257)]: "v" },
+          { k: "v".repeat(257) }, { k: 1 }, ["k"], { k: "a\u001b[2J" }, { "k\u0007": "v" }, { "a b": "v" }, { k: "é" }]) {
+          await rejectedUnixFrame(wire(W.call | 64, text(JSON.stringify(carrier)), call(1, 1, 0).subarray(1)));
+        }
+        await rejectedUnixFrame(wire(W.abort | 64, text('{"k":"v"}'), v(0)));
+        await page.ping();
+      });
+      await run("[#16326] a routed Call carries a trace and a raw byte segment together", async () => {
+        const { page, target, origin } = await batch4Route("batch4TracedSegment");
+        const trace = text('{"a":"b"}');
+        const payload = wire(3, part({ data: { $bytes: 0 } }), v(1), v(3), Buffer.of(1, 2, 3));
+        const fields = Buffer.concat([v(0), v(1), v(0), payload]);
+        page.send(wire(W.call | 64, trace, fields));
+        await expectWire(target, wire(W.call | 128 | 64, v(origin), trace, fields));
+      });
+      await run("[#16331] all four Failed causes preserve their byte and an unknown cause closes the worker", async () => {
+        const { page, target, origin } = await batch4Route("batch4FailureKind");
+        const error = text('{"kind":"chord","error":{"code":"unavailable","message":"m"}}');
+        for (const cause of [0, 1, 2, 3]) {
+          const frame = wire(W.failed, v(1), Buffer.of(cause), error, v(0));
+          target.send(upstream(origin, frame));
+          await expectWire(page, frame);
+        }
+        target.send(upstream(origin, wire(W.failed, v(1), Buffer.of(4), error, v(0))));
+        await within(target.ended, "unknown failure cause");
+        await rejects(target.inbox.read(), /connection closed/);
+      });
+      await run("[#16332] State packs the failure count and writes retirements before fresh members", async () => {
+        const { page, target, origin } = await batch4Route("batch4StateFlags");
+        const error = text('{"kind":"chord","error":{"code":"unavailable","message":"m"}}');
+        for (const [flags, tail] of [[0, []], [1, [1, 3]], [2, [1, 2, 5]], [3, [1, 3, 1, 2, 5]],
+          [7, [0, error, 1, 3, 1, 2, 5]]] as const) {
+          const state = wire(W.state, v(1), v(1), v(0), v(flags),
+            ...tail.map(field => typeof field === "number" ? v(field) : field));
+          target.send(upstream(origin, state));
+          await expectWire(page, state);
+          page.send(wire(W.ack));
+          await credit(target, origin);
+        }
+      });
+      await run("[#16333] routed Result parts keep the doubled length and DEFLATE bit", async () => {
+        const { page, target, origin } = await batch4Route("batch4PartTag");
+        const compressed = deflateRawSync(Buffer.from("12"));
+        for (const [id, tag, bytes] of [[1, 4, Buffer.from("12")], [2, compressed.length * 2 + 1, compressed]] as const) {
+          page.send(call(id, 1, 0));
+          await expectWire(target, upstream(origin, call(id, 1, 0)));
+          target.send(upstream(origin, wire(W.result, v(id), v(1), v(tag), bytes)));
+          const result = await page.frame(W.result);
+          eq([result.uint(), result.uint(), result.uint()], [id, 1, tag]);
+          eq(result.raw(bytes.length), bytes);
+          result.done();
+        }
+      });
+      await run("[#16334] the relay does not parse a malformed JSON part in a matching Result", async () => {
+        const { page, target, origin } = await batch4Route("batch4OpaqueResult");
+        page.send(call(1, 1, 0));
+        await expectWire(target, upstream(origin, call(1, 1, 0)));
+        const result = wire(W.result, v(1), v(1), rawPart("{not json"));
+        target.send(upstream(origin, result));
+        await expectWire(page, result);
+        await Promise.all([page.ping(), target.ping()]);
+      });
+      await run("[#16338] the old-work bit survives a trusted Call and is invalid on Release", async () => {
+        const session = "batch4OldCall";
+        seedSession(session);
+        const [caller, target] = await Promise.all([attach(await issueTicket()), worker(session)]);
+        caller.send(routed(1, session));
+        const origin = await receivedHold(target, session, 1, "server");
+        target.send(upstream(origin, snapshot(1, "bound")));
+        await caller.bound(1);
+        await credit(target, origin);
+        const old = wire(W.call | 32, call(1, 1, 0).subarray(1));
+        caller.send(old);
+        await expectWire(target, upstream(origin, old));
+        target.send(upstream(origin, wire(W.result, v(1), v(0))));
+        await caller.result(1);
+        caller.send(wire(W.release | 32, v(1)));
+        await within(caller.ended, "old-work flag on Release");
+        await rejects(caller.inbox.read(), /connection closed/);
+      });
+      await run("[#16353] routed Retry and Loading preserve their kinds and Failed distinguishes zero delay from absent", async () => {
+        const { page, target, origin } = await batch4Route("batch4RetryDelay", 300);
+        const retry = Buffer.of(11, 0xac, 0x02, 16);
+        page.send(retry);
+        await expectWire(target, wire(11 | 128, v(origin), retry.subarray(1)));
+        const loading = Buffer.of(12, 0xac, 0x02);
+        target.send(upstream(origin, loading));
+        await expectWire(page, loading);
+        const cause = text('{"kind":"chord","error":{"code":"released","message":""}}');
+        for (const retryDelay of [0, 1]) {
+          const frame = wire(W.failed, v(300), v(1), cause, v(retryDelay));
+          target.send(upstream(origin, frame));
+          await expectWire(page, frame);
+        }
+      });
+      await run("[#16372] routed Hold strings survive each multibyte length around the first varint boundary", async () => {
+        const session = "batch4Utf8Length";
+        seedSession(session);
+        const [page, target] = await Promise.all([web(), worker(session)]);
+        for (const [index, size] of [0, 1, 41, 42, 43].entries()) {
+          const name = "€".repeat(size);
+          const fingerprint = Buffer.from("0123456789abcdef", "hex");
+          const address = JSON.stringify({ session });
+          page.send(wire(W.hold, v(index), text(name), v(1), fingerprint, part(name), text("session"), text(address), v(0)));
+          const r = await target.frame(W.hold | 128);
+          const origin = r.uint();
+          eq([r.uint(), r.uint(), r.raw(size * 3), r.uint(), r.raw(8)], [index, size * 3, Buffer.from(name), 1, fingerprint]);
+          eq([r.jsonPart(), r.text(), r.text()], [name, "session", address]);
+          target.send(upstream(origin, snapshot(index, name)));
+          eq((await page.bound(index)).members.get(0), name);
+          await credit(target, origin);
+        }
+      });
     } finally {
       relayDb.close();
     }
@@ -3207,6 +3350,173 @@ async function main() {
       ok((stdout + stderr).includes("server.sock"), stdout + stderr);
       await peer.ping();
       await (await local()).ping();
+    });
+    // Batch 4 checks the Chord binary link through the daemon's Unix provider.
+    await run("[#16280] the next protocol version is refused during Hello", async () => {
+      await rejectedUnixFrame(hello(7), false);
+      const peer = await local();
+      peer.send(hold(1, PLACES));
+      await peer.bound(1);
+    });
+    await run("[#16282] an unknown Error tag closes a greeted link", async () => {
+      await rejectedUnixFrame(wire(W.error, v(1), text('{"kind":"nope"}')));
+      await (await local()).ping();
+    });
+    await run("[#16324] link-local Ping, zero-origin Ack and originless Closed are refused", async () => {
+      for (const frame of [wire(W.ping | 128, v(1)), wire(W.ack | 128, v(0)), wire(14)]) {
+        await rejectedUnixFrame(frame);
+      }
+      await (await local()).ping();
+    });
+    await run("[#16327] the Hold type and address kind each allow 256 code points", async () => {
+      const type = "字".repeat(256);
+      const kind = "界".repeat(256);
+      const accepted = await local();
+      accepted.send(hold(1, [type, 1, PLACES[2]], {}, undefined, kind));
+      await accepted.bound(1);
+      await accepted.ping();
+      await rejectedUnixFrame(hold(1, [type + "字", 1, PLACES[2]], {}, undefined, kind));
+      await rejectedUnixFrame(hold(1, [type, 1, PLACES[2]], {}, undefined, kind + "界"));
+    });
+    await run("[#16335] unsafe Wire integers and string lengths past the frame are refused", async () => {
+      await rejectedUnixFrame(wire(W.release, Buffer.alloc(8, 0xff), Buffer.of(0x7f)));
+      await rejectedUnixFrame(wire(W.hold, v(0), v(9), Buffer.of(0x61)));
+    });
+    await run("[#16336] a State count cannot take more than eight varint bytes", async () => {
+      await rejectedUnixFrame(wire(W.state, Buffer.alloc(150, 0x80), v(0)));
+    });
+    await run("[#16339] a reserved Hold flag closes the link after a normal Hold binds", async () => {
+      const peer = await local();
+      peer.send(hold(1, PLACES));
+      await peer.bound(1);
+      const valid = hold(2, PLACES);
+      peer.send(Buffer.concat([valid.subarray(0, -1), v(64)]));
+      await within(peer.ended, "unknown Hold flag");
+      await rejects(peer.inbox.read(), /connection closed/);
+    });
+    await run("[#16377] native result parts above 16 KiB use raw DEFLATE", async () => {
+      const peer = await local();
+      peer.send(hold(1, PLACES));
+      await peer.bound(1);
+      for (const [id, size, compressed] of [[1, 5_400, 0], [2, 16_385, 1]]) {
+        const name = "x".repeat(size);
+        peer.send(call(id, 1, 1, { id: `batch4-ascii-${id}`, name }));
+        await peer.states();
+        const reply = await peer.frame(W.result);
+        eq([reply.uint(), reply.uint()], [id, 1]);
+        const start = reply.offset;
+        const tag = reply.uint();
+        eq(tag % 2, compressed);
+        if (compressed) ok(Math.floor(tag / 2) < 200);
+        reply.offset = start;
+        eq((reply.jsonPart() as { name: string }).name, name);
+        reply.done();
+      }
+    });
+    await run("[#16378] native result compression measures UTF-8 bytes", async () => {
+      const peer = await local();
+      peer.send(hold(1, PLACES));
+      await peer.bound(1);
+      for (const [id, char, compressed] of [[1, "x", 0], [2, "界", 1]] as const) {
+        const name = char.repeat(6_000);
+        peer.send(call(id, 1, 1, { id: `batch4-utf8-${id}`, name }));
+        await peer.states();
+        const result = await peer.result(id);
+        eq(result.compressed, compressed);
+        eq((result.body as { name: string }).name, name);
+      }
+    });
+    await run("[#16381] the provider opens a raw-deflated argument within the decoded limit", async () => {
+      const peer = await local();
+      peer.send(hold(1, PLACES));
+      await peer.bound(1);
+      const name = "x".repeat(99_000);
+      const request = call(1, 1, 1, { id: "batch4-inflated", name }, true);
+      ok(request.length < 1_000);
+      peer.send(request);
+      const [state] = await peer.states();
+      const { body } = await peer.result(1);
+      eq((body as { name: string }).name, name);
+      eq(state.members.get(0), [["r", body]]);
+    });
+    await run("[#16385] a corrupt raw DEFLATE argument is a protocol error", async () => {
+      const peer = await local();
+      peer.send(hold(1, PLACES));
+      await peer.bound(1);
+      peer.send(wire(W.call, v(1), v(1), v(0), v(1), v(7), Buffer.of(255, 255, 255)));
+      await within(peer.ended, "corrupt raw DEFLATE");
+      await rejects(peer.inbox.read(), /connection closed/);
+      await (await local()).ping();
+    });
+    await run("[#16397] owned parts reject both invalid JSON and invalid UTF-8", async () => {
+      for (const args of [rawPart("{"), wire(6, Buffer.of(0x22, 0xff, 0x22))]) {
+        const peer = await local();
+        peer.send(hold(1, PLACES));
+        await peer.bound(1);
+        peer.send(wire(W.call, v(1), v(1), v(0), v(1), args));
+        await within(peer.ended, "invalid owned part");
+        await rejects(peer.inbox.read(), /connection closed/);
+      }
+    });
+    await run("[#17551] an undecodable binary message closes a bound provider link", async () => {
+      const peer = await local();
+      peer.send(hold(1, PLACES));
+      await peer.bound(1);
+      peer.send(Buffer.of(0xff, 0xff));
+      await within(peer.ended, "undecodable message on bound link");
+      await rejects(peer.inbox.read(), /connection closed/);
+    });
+    await run("[#17555] each observer gets one State and the survivor keeps updating", async () => {
+      const [a, b, writer] = await Promise.all([local(), local(), local()]);
+      for (const peer of [a, b, writer]) {
+        peer.send(hold(1, PLACES));
+        await peer.bound(1);
+      }
+      async function put(id: string) {
+        writer.send(call(1, 1, 1, { id, name: id }));
+        await writer.states();
+        return (await writer.result(1)).body;
+      }
+      const first = await put("batch4-observer-first");
+      for (const peer of [a, b]) {
+        const [entry, ...rest] = await peer.states();
+        eq(rest, []);
+        eq(entry.members.get(0), [["r", first]]);
+        await peer.ping();
+      }
+      a.close();
+      await within(a.ended, "departing observer");
+      const second = await put("batch4-observer-second");
+      const [entry, ...rest] = await b.states();
+      eq(rest, []);
+      eq(entry.members.get(0), [["r", second]]);
+      await b.ping();
+    });
+    await run("[#17561] a commit concurrent with a new Hold is counted exactly once", async () => {
+      const [reader, writer] = await Promise.all([local(), local()]);
+      writer.send(hold(1, PLACES));
+      await writer.bound(1);
+      const id = "batch4-binding-race";
+      reader.send(hold(1, PLACES));
+      writer.send(call(1, 1, 1, { id, name: id }));
+      const bound = await reader.bound(1);
+      await writer.states();
+      const { body } = await writer.result(1);
+      reader.send(wire(W.ping));
+      let seen = (bound.members.get(0) as { id: string }[]).filter(value => value.id === id);
+      for (;;) {
+        const packet = await reader.inbox.read();
+        eq(packet.type, IPC.wire);
+        if (packet.body.equals(wire(W.pong))) break;
+        const r = new Reader(packet.body);
+        eq(r.raw(1)[0], W.state);
+        const entries = r.list(() => decodeState(r));
+        r.done();
+        eq(entries.map(entry => entry.id), [1]);
+        const ops = entries[0].members.get(0) as [["r", { id: string }]];
+        seen = seen.concat(ops.map(([, value]) => value));
+      }
+      eq(seen, [body]);
     });
     await run("invalid browser credentials cannot open a mutation channel", async () => {
       await rejects(websocket(port, "invalid"), /upgrade rejected/);
