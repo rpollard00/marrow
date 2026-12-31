@@ -1,0 +1,410 @@
+namespace marrow.cyto_runtime
+
+test "reopened model round reserves its original v2 task and settles it once" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("modelround")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "model.db")
+        let cid = marrow.cyto_core.ConversationId.new(0)
+        let tid = marrow.cyto_core.TaskId.new(0)
+        let aid = marrow.cyto_core.RecordId.new(0)
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "", 1000) } {
+            let h = DurableHarness.open("before", 1000, 100, retained_key())?
+            cid = h.session.create_conversation(.None, .None, "{}", 1001)?.id
+            aid = h.session.append_entry(cid, .None, true, "assistant", "{\"callId\":\"c1\"}", 1002)?.id
+            tid = h.persist_legacy_v1_tool_task(cid, aid.raw, "c1", "echo", 1003)?
+            let snap = session_snapshot()?
+            let .Some((doc, legacy)) = legacy_model_call(snap, snap.tasks.get(tid)?) else { assert false; return }
+            legacy.version = 2
+            let _ = h.session.put_document(doc.kind, true, doc.key, doc.scope, std.json.encode(legacy), 1004)?
+            h.session.close("restart")
+        }
+        let runs = 0u64
+        for now in [2000i64, 3000i64] {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "", now) } {
+                let h = DurableHarness.open("next", now, 100, retained_key())?
+                let _ = h.recover_stale_running_tasks(now, retained_key())?
+                let req = ToolCallRequest { call_id: "c1", tool_name: "echo", arguments_json: "{\"text\":\"old\"}", started_at_ms: now }
+                let round = h.execute_tool_round(cid, aid, .Sequential, [r5_spec("echo", true, ["text"])], [req.clone()], { _, args =>
+                    runs += 1
+                    assert args == req.arguments_json
+                    mk_ok_out("echo old", now + 1)
+                }, now + 2)?
+                assert round.results.len() == 1 && round.results[0].task_id == tid && round.results[0].text == "echo old"
+                let snap = session_snapshot()?
+                assert snap.tasks.len() == 1 && snap.tasks.lookup(tid) is .Some(task)
+                    && task.state is .Terminal { outcome: .Completed { result_json } } && result_json == "{\"kind\":\"model\"}"
+                let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: cid }
+                let .Some(saved) = find_active_doc_in_snap(snap, LEGACY_TOOL_TASK_DOC_KIND, scope, std.text.show(tid.raw)) else { assert false; return }
+                let upgraded = std.json.decode<LegacyToolTaskDoc>(saved.value_json)?
+                assert upgraded.version == 5 && upgraded.upgraded_kind == .Some("model") && upgraded.phase == "done"
+                assert upgraded.assistant_entry_id == aid.raw && upgraded.call_id == "c1"
+                assert runs == 1 && h.session.list_entries(cid)?.len() == 2
+                h.session.close("restart")
+            }
+        }
+    }
+}
+
+test "due sleeps keep the recovery alarm active until dispatch" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("alarm")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "alarm.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "", 1000) } {
+            let h = DurableHarness.open("alarm", 1000, 10000, retained_key())?
+            let root = h.session.create_conversation(.None, .None, "{}", 1001)?
+            let id = h.create_managed_task(root.id, "nap", .None, false, "test", 1002)?
+            assert h.sleep_task_on_signals(id, [], .Some(2000), "{}", .None, 1003)?.is_ok()
+            let offered: Vec<bool> = []
+            let _ = h.recover_with_wake(2000, retained_key(), { active, _ => offered.push(active); .Ok(()) })?
+            assert offered == [true]
+            assert h.host_dispatch.last_offered_active && h.wakes.next_wake_ms().is_none()
+        }
+    }
+}
+
+test "park cancellation joins cleanup and hook before publishing terminal state" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("joinpark")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "park.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "", 1000) } {
+            let h = DurableHarness.open("join", 1000, 10000, retained_key())?
+            let root = h.session.create_conversation(.None, .None, "{}", 1001)?
+            let t = h.begin_tool_call(root.id, .None, "c", "ci", .Unsafe, 1000, false, 1002)?
+            assert h.park_tool_call(t.id, .Some("done"), .Some(2000), "42", 1003)?.is_ok()
+            assert h.wakes.deliver_signal(mut h.session.coord, "done", "7", 1004)? == [t.id]
+            let pass = h.dispatch_host_timers(1005, .None, .Delegated, { _, _ => .Ok(()) })?
+            assert pass.ready == [t.id] && pass.parks.len() == 1 && pass.parks[0].call_id == "c"
+            assert pass.parks[0].checkpoint_json == "42" && pass.parks[0].resume_payload_json == .Some("7")
+            assert h.wake_parked_tool_checked(t.id, true, false, .Unsafe, .Deadline, "8", { _ => .Ok(()) }, 1005)?
+                is .Resumed { resume_payload_json, woken_reason, .. } && resume_payload_json == "7" && woken_reason == "signal:done"
+            let running = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move running)
+            let abort = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move abort)
+            let cleaned = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move cleaned)
+            let fence = h.session.coord.fence_token
+            let seq = h.session.coord.last_seq
+            let worker_hook = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move worker_hook)
+            let order: Vec<str> = []
+            scope {
+                let worker = fork {
+                    let coord = CommitCoordinator.with_lease("join", fence, 10000, seq)
+                    let peer = DurableHarness.from_session(move DurableSession.with_coordinator(move coord), retained_key())?
+                    running.notify_all()
+                    assert abort.wait_timeout(5_000_000_000)
+                    assert (try session_snapshot()) is .Ok(snap) && snap.tasks.lookup(t.id) is .Some(row) && row.state == .Cancelling
+                    let attempt = try peer.park_tool_call_abort_aware(t.id, .Some("again"), .None, "99",
+                        { _ => worker_hook.notify_all() }, 1006)
+                    // A generic worker completion must respect the same claim.
+                    let finish = try peer.try_complete_task(t.id, .Aborted { forced: false, reason: "worker" }, 1006)
+                    cleaned.notify_all()
+                    assert attempt is .Ok((.Err(_), false))
+                    assert finish is .Err(.InvalidState { .. })
+                }
+                assert running.wait_timeout(5_000_000_000)
+                let result = try h.cancel_parked_tool_with_cleanup(t.id, true, .None, { ctx =>
+                    assert ctx.is_aborted()
+                    abort.notify_all()
+                    assert cleaned.wait_timeout(5_000_000_000)
+                    assert !worker_hook.is_set()
+                }, { checkpoint, _ =>
+                    assert cleaned.is_set()
+                    assert (try session_snapshot()) is .Ok(snap) && snap.tasks.lookup(t.id) is .Some(row) && row.state == .Cancelling
+                    order.push(checkpoint.clone())
+                    .Ok(())
+                }, 1006)
+                worker.join()?
+                assert result is .Ok(report) && report.cancelled && order == ["42"]
+            }
+            assert session_snapshot()?.tasks.lookup(t.id) is .Some(row) && row.state is .Terminal { outcome: .Aborted { .. } }
+            assert !h.cancel_parked_tool(t.id, true, .None, { _, _ => order.push("again"); .Ok(()) }, 1007)?.cancelled
+            assert order.len() == 1 && h.wakes.next_wake_ms().is_none()
+        }
+    }
+}
+
+test "early signal survives reopen and is dequeued only by a committed wake" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("earlysignal")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "signal.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "", 1000) } {
+            let h = DurableHarness.open("early", 1000, 100, retained_key())?
+            assert h.wakes.deliver_signal(mut h.session.coord, "done", "17", 1001)?.is_empty()
+            h.session.close("restart")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "", 2000) } {
+            let h = DurableHarness.open("wait", 2000, 100, retained_key())?
+            assert h.wakes.buffered_signal_count("done") == 1
+            let root = h.session.create_conversation(.None, .None, "{}", 2001)?
+            let t = h.begin_tool_call(root.id, .None, "c", "ci", .Unsafe, 1000, false, 2002)?
+            assert h.park_tool_call(t.id, .Some("done"), .None, "42", 2003)?.is_ok()
+            let reader = CommitCoordinator.open_read_only()?
+            assert (try h.wakes.poll_buffered_signals(mut reader, "done", 2004)) is .Err(.ReadOnly)
+            assert h.wakes.buffered_signal_count("done") == 1
+            let pass = h.dispatch_host_timers(2005, .None, .Delegated, { _, _ => .Ok(()) })?
+            assert pass.ready == [t.id] && pass.parks.len() == 1 && pass.parks[0].resume_payload_json == .Some("17")
+            assert h.wakes.poll_buffered_signals(mut h.session.coord, "done", 2006)?.is_empty()
+            h.session.close("restart")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "", 3000) } {
+            let h = DurableHarness.open("settled", 3000, 100, retained_key())?
+            assert h.wakes.buffered_signal_count("done") == 0
+            assert h.wakes.deliver_signal(mut h.session.coord, "done", "17", 3001)?.is_empty()
+            assert h.wakes.buffered_signal_count("done") == 1
+            let root = h.session.create_conversation(.None, .None, "{}", 3002)?
+            let next = h.begin_tool_call(root.id, .None, "next", "ci", .Unsafe, 1000, false, 3003)?
+            assert h.park_tool_call(next.id, .Some("done"), .None, "43", 3004)?.is_ok()
+            let peer = WakeDaemon.from_snapshot(session_snapshot()?, retained_key())
+            assert h.wakes.poll_buffered_signals(mut h.session.coord, "done", 3005)? == [(next.id, "17")]
+            assert h.wakes.buffered_signal_count("done") == 0
+            // A peer can still index the waiter whose wake just committed.
+            assert peer.deliver_signal(mut h.session.coord, "done", "17", 3006)?.is_empty()
+            assert WakeDaemon.from_snapshot(session_snapshot()?, retained_key()).buffered_signal_count("done") == 1
+        }
+    }
+}
+
+priv fn decline_nap_timer(delay_ms: u64) -> Result<bool, str> {
+    assert delay_ms == 10
+    .Ok(false)
+}
+
+test "host timer pass retries an undelivered wake and paces both naps despite a missing task" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("napdispatch")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "nap.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "", 1000) } {
+            let h = DurableHarness.open("naps", 1000, 10000, retained_key())?
+            let root = h.session.create_conversation(.None, .None, "{}", 1001)?
+            let missing = h.create_managed_task(root.id, "missing", .None, false, "test", 1002)?
+            let names: Option<Vec<str>> = .Some(["nap"])
+            let mode = HostTimerMode.Foreground { set_timer: decline_nap_timer }
+            for i in 0..2u64 {
+                if i == 1 { h.resume_checked()? }
+                let pass = h.dispatch_host_timers(1003, names, mode, { _, _ => .Ok(()) })?
+                assert !pass.active && pass.ready.is_empty() && pass.fallback_ms.is_none()
+            }
+            let ids: Vec<marrow.cyto_core.TaskId> = []
+            for i in 0..2u64 {
+                let id = h.create_managed_task(root.id, "nap", .None, false, "test", 1004)?
+                ids.push(id)
+                assert h.sleep_task_on_signals(id, [], .Some(1020), "{\"phase\":\"after\"}", .None, 1005)?.is_ok()
+            }
+            let offered: Vec<Option<i64>> = []
+            for i in 0..2u64 {
+                let pass = h.dispatch_host_timers(1010, names, mode, { active, at =>
+                    assert !active
+                    offered.push(at)
+                    if i == 0 { .Err("alarm failed") } else { .Ok(()) }
+                })?
+                assert pass.fallback_ms == .Some(10) && pass.ready.is_empty()
+            }
+            assert offered == [.Some(1020), .Some(1020)]
+            assert h.host_dispatch.reports.len() == 2 && h.host_dispatch.decline_reported && h.host_dispatch.wake_delivered
+            let pass = h.dispatch_host_timers(1020, names, mode, { _, _ => .Ok(()) })?
+            assert pass.active && pass.ready == ids && pass.fallback_ms.is_none()
+            for id in pass.ready {
+                assert h.task_reserve_run(id, 2, 1021)? is .Running
+                assert h.get_task_meta_doc(id)? is .Some(meta) && meta.checkpoint_json == "{\"phase\":\"after\"}"
+                let _ = h.try_complete_task(id, .Completed { result_json: "null" }, 1022)?
+            }
+            assert !h.dispatch_host_timers(1023, names, mode, { _, _ => .Ok(()) })?.active
+            assert session_snapshot()?.tasks.lookup(missing) is .Some(row) && row.state == .Pending
+        }
+    }
+}
+
+test "lifecycle reservation migrates a pending model input without resetting its stored checkpoint" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("modelclaim")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "claim.db")
+        let tid = marrow.cyto_core.TaskId.new(0)
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "", 1000) } {
+            let h = DurableHarness.open("create", 1000, 100, retained_key())?
+            let root = h.session.create_conversation(.None, .None, "{}", 1001)?
+            tid = h.persist_legacy_v1_tool_task(root.id, 7, "c1", "echo", 1002)?
+            let snap = session_snapshot()?
+            let .Some((doc, legacy)) = legacy_model_call(snap, snap.tasks.get(tid)?) else { assert false; return }
+            legacy.version = 2
+            let .Ok(value) = json_set_at_path(std.json.encode(legacy), ["checkpoint"], 0, "{\"phase\":\"call\"}") else { assert false; return }
+            let _ = h.session.put_document(doc.kind, true, doc.key, doc.scope, value, 1003)?
+            h.session.close("restart")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "", 2000) } {
+            let h = DurableHarness.open("claim", 2000, 100, retained_key())?
+            assert h.task_reserve_run(tid, 2, 2001)? == .Running
+            let snap = session_snapshot()?
+            let .Some((doc, upgraded)) = legacy_model_call(snap, snap.tasks.get(tid)?) else { assert false; return }
+            assert upgraded.version == 5 && upgraded.upgraded_kind == .Some("model") && upgraded.assistant_entry_id == 7
+            assert std.json.Cursor.new(doc.value_json).field("checkpoint")?.field("phase")?.as_str()? == "call"
+            assert h.evaluate_tool_gates(tid, [], 2002)? == .Allowed
+            let _ = h.finish_tool_call(tid, "{}", false, { _, _ => .Keep }, 2003)?
+            let .Some(saved) = session_snapshot()?.documents.lookup(doc.id) else { assert false; return }
+            assert std.json.Cursor.new(saved.value_json).field("checkpoint")?.field("phase")?.as_str()? == "call"
+        }
+    }
+}
+
+test "stale FIFO update cannot replace a concurrent signal" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("fiforace")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "race.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "", 1000) } {
+            let h = DurableHarness.open("writer", 1000, 10000, retained_key())?
+            assert h.wakes.deliver_signal(mut h.session.coord, "ready", "1", 1001)?.is_empty()
+            let snap = session_snapshot()?
+            let .Some(doc) = find_active_doc_in_snap(snap, BUFFERED_SIGNALS_KIND, .Session, "ready") else { assert false; return }
+            doc.version += 1
+            let stale = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+                let tx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                tx.put_document(doc, false, doc.value_json)
+                marrow.cyto_core.WriteTx.finish(move tx)
+            }
+            assert h.wakes.deliver_signal(mut h.session.coord, "ready", "2", 1002)?.is_empty()
+            assert (try h.session.coord.commit_one(stale, 1003)) is .Err(.InvalidState { .. })
+            let recovered = WakeDaemon.from_snapshot(session_snapshot()?, retained_key())
+            assert recovered.buffered_signal_count("ready") == 2
+        }
+    }
+}
+
+test "recovery excludes a managed task missing from the attached registry" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("registrywake")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "missing.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "", 1000) } {
+            let h = DurableHarness.open("host", 1000, 10000, retained_key())?
+            let root = h.session.create_conversation(.None, .None, "{}", 1001)?
+            let watch = graph_watch(mut h, .Some(["nap"]))?
+            let id = h.create_managed_task(root.id, "missing", .None, false, "test", 1002)?
+            let _ = h.recover_with_wake(1003, retained_key(), { _, _ => .Ok(()) })?
+            assert h.session.coord.projection.blocked.contains(id) && !h.host_dispatch.last_offered_active
+            assert h.session.detach_watch(watch)
+        }
+    }
+}
+
+test "host dispatch separates ordinary pending work from timer reservations" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("hostpending")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "pending.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "", 1000) } {
+            let h = DurableHarness.open("host", 1000, 10000, retained_key())?
+            let root = h.session.create_conversation(.None, .None, "{}", 1001)?
+            let gen = h.start_generation(root.id, "{}", "model", [], "turn", "{}", .None, 1002)?
+            let work = h.dispatch_host_timers(1003, .Some(["nap"]), .Delegated, { _, _ => .Ok(()) })?
+            assert work.active && work.ready.is_empty()
+            let _ = h.create_managed_task(root.id, "nap", .None, false, "test", 1004)?
+            let pending = h.dispatch_host_timers(1005, .Some(["nap"]), .Delegated, { _, _ => .Ok(()) })?
+            assert pending.active && pending.ready.is_empty()
+            assert session_snapshot()?.tasks.lookup(gen.id) is .Some(task) && task.state == .Running
+        }
+    }
+}
+
+test "identical signals before wake claim survive as separate deliveries" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("twosigs")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "signals.db")
+        let id = marrow.cyto_core.TaskId.new(0)
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "", 1000) } {
+            let h = DurableHarness.open("send", 1000, 100, retained_key())?
+            let root = h.session.create_conversation(.None, .None, "{}", 1001)?
+            id = h.begin_tool_call(root.id, .None, "c", "ci", .Unsafe, 1000, false, 1002)?.id
+            assert h.park_tool_call(id, .Some("done"), .None, "42", 1003)?.is_ok()
+            assert h.wakes.deliver_signal(mut h.session.coord, "done", "17", 1004)? == [id]
+            assert h.wakes.deliver_signal(mut h.session.coord, "done", "17", 1005)?.is_empty()
+            assert h.wakes.buffered_signal_count("done") == 1
+            h.session.close("restart")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "", 2000) } {
+            let h = DurableHarness.open("claim", 2000, 100, retained_key())?
+            assert h.wake_parked_tool_checked(id, true, false, .Unsafe, .Signal { key: "done" }, "null",
+                { _ => .Ok(()) }, 2001)? is .Resumed { resume_payload_json: "17", .. }
+            // Each call may consume a key only once. The next call can wait on it.
+            let first = session_snapshot()?.tasks.get(id)?
+            let next = h.begin_tool_call(first.conversation_id, .None, "next", "ci", .Unsafe, 1000, false, 2002)?
+            assert h.park_tool_call(next.id, .Some("done"), .None, "43", 2003)?.is_ok()
+            let pass = h.dispatch_host_timers(2004, .None, .Delegated, { _, _ => .Ok(()) })?
+            assert pass.ready == [next.id] && pass.parks.len() == 1 && pass.parks[0].checkpoint_json == "43"
+            assert pass.parks[0].resume_payload_json == .Some("17") && h.wakes.buffered_signal_count("done") == 0
+        }
+    }
+}
+
+test "recovered generation retry stays ready across host passes until claimed" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("retry")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "retry.db")
+        let id = marrow.cyto_core.TaskId.new(0)
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "", 1000) } {
+            let h = DurableHarness.open("retry", 1000, 100, retained_key())?
+            let root = h.session.create_conversation(.None, .None, "{}", 1001)?
+            let gen = h.generation_begin(root.id, "faux", "faux-1", .None, .None, 1002)?
+            id = marrow.cyto_core.TaskId.new(gen.task_id)
+            let _ = h.generation_fail_retryable(root.id, "interrupted", true, 2, 997, 1003)?
+            let snap = session_snapshot()?
+            assert snap.tasks.lookup(id) is .Some(row) && row.state == .WaitingTimer { wake_at_ms: 2000 }
+            assert find_sleep_doc(snap, id).is_none() && find_tool_park_doc(snap, id).is_none()
+            h.session.close("restart")
+        }
+        for now in [2000i64, 3000i64] {
+            provide { marrow.cyto_store.SqliteStoreLayer(path, "", now) } {
+                let h = DurableHarness.open("host", now, 100, retained_key())?
+                let _ = h.recover_stale_running_tasks(now, retained_key())?
+                let pass = h.dispatch_host_timers(now + 1, .None, .Delegated, { _, _ => .Ok(()) })?
+                assert pass.active && pass.ready == [id] && pass.parks.is_empty()
+                if now == 3000 {
+                    assert h.task_reserve_run(id, 2, now + 2)? == .Running
+                    assert h.dispatch_host_timers(now + 3, .None, .Delegated, { _, _ => .Ok(()) })?.ready.is_empty()
+                }
+                h.session.close("restart")
+            }
+        }
+    }
+}
+
+test "a new lease recovers a park interrupted after its cancel hook without replaying it" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("hookend")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "hook.db")
+        let id = marrow.cyto_core.TaskId.new(0)
+        let hooks: Vec<str> = []
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "", 1000) } {
+            let h = DurableHarness.open("first", 1000, 100, retained_key())?
+            let root = h.session.create_conversation(.None, .None, "{}", 1001)?
+            id = h.begin_tool_call(root.id, .None, "c", "ci", .Unsafe, 1000, false, 1002)?.id
+            assert h.park_tool_call(id, .Some("go"), .None, "42", 1003)?.is_ok()
+            let result = try h.cancel_parked_tool(id, true, .None, { checkpoint, _ =>
+                hooks.push(checkpoint.clone())
+                // Fence the writer between the external hook and terminal commit.
+                assert (try marrow.cyto_store.DurableStore.acquire_lease("takeover", 2000, 100)) is .Ok(_)
+                .Ok(())
+            }, 1004)
+            assert result is .Err(.Fenced { .. })
+            assert session_snapshot()?.tasks.lookup(id) is .Some(row) && row.state == .Cancelling
+            h.session.close("restart")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "", 3000) } {
+            let h = DurableHarness.open("recover", 3000, 100, retained_key())?
+            let _ = h.recover_stale_running_tasks(3001, retained_key())?
+            assert session_snapshot()?.tasks.lookup(id) is .Some(row) && row.state is .Terminal { outcome: .Aborted { .. } }
+            assert !h.cancel_parked_tool(id, true, .None, { _, _ => hooks.push("again"); .Ok(()) }, 3002)?.cancelled
+            assert hooks == ["42"]
+        }
+    }
+}

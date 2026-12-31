@@ -610,6 +610,18 @@ pub fn CommitCoordinator.flush_batch(
     flush_batch_inner(mut coord, now_ms, true)?
 }
 
+priv fn drain_full_batches(mut coord: CommitCoordinator, now_ms: i64) -> ()
+    needs { marrow.cyto_store.DurableStore } fails { RuntimeError }
+{
+    // A receipt from an earlier full batch says nothing about this plan.
+    // Drain those batches before admission so a failed predecessor cannot
+    // leave the caller's unacknowledged write queued behind it.
+    if coord.max_batch_size == 0 { fail .InvalidState { msg: "empty commit batch capacity" } }
+    while coord.pending_count() >= coord.max_batch_size {
+        let _ = flush_batch_inner(mut coord, now_ms, false)?
+    }
+}
+
 /// Commits a single `CommitPlan` immediately (honoring strict causal `pi.live` barrier)
 /// without sweeping unrelated conversations' deferred `pi.live` updates.
 pub fn CommitCoordinator.commit_one(
@@ -620,13 +632,7 @@ pub fn CommitCoordinator.commit_one(
     needs { marrow.cyto_store.DurableStore }
     fails { RuntimeError }
 {
-    // A receipt from an earlier full batch says nothing about this plan.
-    // Drain those batches before admission so a failed predecessor cannot
-    // leave the caller's unacknowledged write queued behind it.
-    if coord.max_batch_size == 0 { fail .InvalidState { msg: "empty commit batch capacity" } }
-    while coord.pending_count() >= coord.max_batch_size {
-        let _ = flush_batch_inner(mut coord, now_ms, false)?
-    }
+    drain_full_batches(mut coord, now_ms)?
     coord.enqueue(plan)?
     flush_batch_inner(mut coord, now_ms, false)?
 }
@@ -920,7 +926,7 @@ priv fn commit_checked(req: marrow.cyto_store.BatchCommitRequest) -> marrow.cyto
     for plan in req.plans {
         for op in plan.ops {
             if op is .PutTask { .. } || op is .RetireDocument { .. } { guarded = true }
-            if op is .PutDocument { doc, .. } && doc.kind == "pi.live" { guarded = true }
+            if op is .PutDocument { doc, .. } && (doc.kind == "pi.live" || doc.kind == BUFFERED_SIGNALS_KIND) { guarded = true }
         }
     }
     if !guarded { return marrow.cyto_store.DurableStore.commit_batch(req)? }
@@ -953,6 +959,10 @@ priv fn commit_checked(req: marrow.cyto_store.BatchCommitRequest) -> marrow.cyto
                     }
                 }
             }
+            if op is .PutDocument { doc, .. } && doc.kind == BUFFERED_SIGNALS_KIND {
+                transition = true
+                exclusive = true
+            }
             if op is .PutDocument { doc, .. } && doc.kind == "pi.live" {
                 if plan.commit_class is .Durable || before.documents.contains(doc.id) { transition = true }
             }
@@ -960,7 +970,7 @@ priv fn commit_checked(req: marrow.cyto_store.BatchCommitRequest) -> marrow.cyto
                 // Compaction queue items and held outcomes are single-use, even
                 // when the batch has no streaming task to order its writers.
                 if doc.kind == "pi.live" { transition = true }
-                if doc.kind == COMPACTION_QUEUE_DOC_KIND || doc.kind == TASK_HOLD_DOC_KIND {
+                if doc.kind == COMPACTION_QUEUE_DOC_KIND || doc.kind == TASK_HOLD_DOC_KIND || doc.kind == BUFFERED_SIGNALS_KIND {
                     if doc.retired_at.is_some() || claims.contains(id) {
                         fail .InvalidRequest { msg: STALE_TRANSITION }
                     }
@@ -1035,7 +1045,33 @@ priv fn commit_checked(req: marrow.cyto_store.BatchCommitRequest) -> marrow.cyto
                     }
                     if duplicate { fail .InvalidRequest { msg: STALE_TRANSITION } }
                 }
+                if current.tasks.get_view(task.id) is .Some(prev) {
+                    // Workers can share the cancelling caller's lease. Only
+                    // its cleanup acknowledgement may change this task until
+                    // a new lease takes over crash recovery.
+                    if prev.state == .Cancelling && prev.kind is .ToolCall { .. } {
+                        let key = "durable.park-cleanup:${task.id.raw}"
+                        if current.memos.get_cloned_str(key) == .Some("${req.fence_token.raw}")
+                            && !plan.ops.contains(.PutMemo { full_key: key, value_json: "null" }) {
+                            fail .InvalidRequest { msg: STALE_TRANSITION }
+                        }
+                    }
+                    // Tie timer readiness to this exact Pending revision. A
+                    // later reservation invalidates it without a second write.
+                    if prev.state is .WaitingTimer { wake_at_ms } && wake_at_ms <= req.now_ms && task.state == .Pending {
+                        batch.plans[i].ops.push(.PutMemo {
+                            full_key: "durable.timer-ready:${task.id.raw}", value_json: "${current.seq.next().raw}"
+                        })
+                    }
+                }
                 batch.plans[i].ops.push(.PutMemo { full_key: rev_key, value_json: "${current.seq.next().raw}" })
+            }
+            // Appending or consuming a FIFO head replaces the whole queue.
+            // A writer that lost admission must retry from the newer version.
+            if op is .PutDocument { doc, .. } && doc.kind == BUFFERED_SIGNALS_KIND {
+                if find_active_doc_in_snap(current, doc.kind, doc.scope, doc.key) is .Some(old) {
+                    if old.id != doc.id || old.version >= doc.version { fail .InvalidRequest { msg: STALE_TRANSITION } }
+                } else if doc.version != 1 { fail .InvalidRequest { msg: STALE_TRANSITION } }
             }
             if op is .PutDocument { doc, .. } && doc.kind == NESTED_CALL_DOC_KIND && doc.scope is .Task { task_id } {
                 if find_nested_call_doc(current, task_id, doc.key) is .Some((old, _)) && old.id != doc.id {

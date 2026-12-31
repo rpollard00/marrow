@@ -145,6 +145,7 @@ pub fn WakeDaemon.from_snapshot(
 ) -> WakeDaemon {
     let daemon = WakeDaemon.new(sip_key)
     snap.tasks.for_each { _, task =>
+        if task.abort_requested { return }
         match task.state.wake_at_ms() {
             .Some(wake_at_ms) => {
                 daemon.timers.push(marrow.cyto_core.WakeEntry {
@@ -161,6 +162,12 @@ pub fn WakeDaemon.from_snapshot(
         }
     }
     snap.documents.for_each { _, doc =>
+        if doc.retired_at.is_none() && doc.kind == BUFFERED_SIGNALS_KIND && doc.scope == .Session {
+            if (try std.json.decode<Vec<str>>(doc.value_json)) is .Ok(queue) && !queue.is_empty() {
+                daemon.buffered_signals.insert(doc.key.clone(), move queue)
+            }
+            return
+        }
         if doc.retired_at.is_some() || (doc.kind != TOOL_PARK_DOC_KIND && doc.kind != TASK_SIGNAL_SLEEP_DOC_KIND) { return }
         if doc.scope is .Task { task_id } {
             let .Some(task) = snap.tasks.lookup(task_id) else { return }
@@ -309,37 +316,29 @@ pub fn WakeDaemon.buffered_signal_count(daemon: WakeDaemon, signal_key: str) -> 
     }
 }
 
-priv fn WakeDaemon.buffer_signal(mut daemon: WakeDaemon, signal_key: str, payload_json: str) -> () {
-    match daemon.buffered_signals.get_cloned_str(signal_key) {
-        .Some(q) => {
-            q.push(payload_json.clone())
-            daemon.buffered_signals.insert(signal_key.clone(), move q)
-        }
-        .None => {
-            daemon.buffered_signals.insert(signal_key.clone(), [payload_json.clone()])
-        }
-    }
-}
+priv const BUFFERED_SIGNALS_KIND: str = "durable.buffered_signals"
 
-priv fn WakeDaemon.pop_buffered_signal(mut daemon: WakeDaemon, signal_key: str) -> Option<str> {
-    let .Some(q) = daemon.buffered_signals.get_cloned_str(signal_key) else {
-        return .None
+/// Do not leave an unacknowledged wake queued in the coordinator after a
+/// failed flush. The caller retries from the durable snapshot instead.
+priv fn commit_wake(
+    mut coord: CommitCoordinator, plan: marrow.cyto_core.CommitPlan, now_ms: i64
+) -> marrow.cyto_store.BatchCommitResult needs { marrow.cyto_store.DurableStore } fails { RuntimeError } {
+    // Earlier full batches have independent receipts. Keep their adoption
+    // even if the following wake fails and its isolated writer is dropped.
+    drain_full_batches(mut coord, now_ms)?
+    let writer = coord.clone()
+    writer.enqueue(plan)?
+    match try flush_batch_inner(mut writer, now_ms, false) {
+        .Ok(.Some(receipt)) => {
+            coord = writer
+            receipt
+        }
+        .Ok(.None) => fail .InvalidState { msg: "wake not committed" }
+        .Err(e) => {
+            if e is .Fenced { .. } { coord.fenced = true }
+            fail e
+        }
     }
-    if q.is_empty() {
-        let _ = daemon.buffered_signals.remove(signal_key)
-        return .None
-    }
-    let head = q[0].clone()
-    let rest: Vec<str> = []
-    for i in 1..q.len() {
-        rest.push(q[i].clone())
-    }
-    if rest.is_empty() {
-        let _ = daemon.buffered_signals.remove(signal_key)
-    } else {
-        daemon.buffered_signals.insert(signal_key.clone(), move rest)
-    }
-    .Some(head)
 }
 
 /// Pops up to `limit` due timers in O(K log N) and produces a single `CommitPlan`
@@ -369,7 +368,7 @@ priv fn plan_due_timer_entries(
     let park_wakes: Vec<marrow.cyto_core.DocumentRecord> = []
     for entry in due {
         let .Some(task) = snap.tasks.lookup(entry.task_id) else { continue }
-        if !task.state.is_sleeping() { continue }
+        if !task.state.is_sleeping() || task.abort_requested { continue }
         let deadline = task.state.wake_at_ms()
         let park: Option<(marrow.cyto_core.DocumentRecord, ToolParkRecord)> = .None
         if task.kind is .ToolCall { .. }
@@ -377,6 +376,9 @@ priv fn plan_due_timer_entries(
             && !parked.closed && parked.resume_payload_json.is_none() {
             if deadline.is_none() { deadline = parked.deadline_ms }
             park = .Some((doc, parked))
+        }
+        if deadline.is_none() && find_sleep_doc(snap, task.id) is .Some((_, sleep)) && sleep.wake.is_none() {
+            deadline = sleep.until_ms
         }
         let .Some(wake_at_ms) = deadline else { continue }
         let current = marrow.cyto_core.WakeEntry { task_id: task.id, conversation_id: task.conversation_id, wake_at_ms }
@@ -412,9 +414,18 @@ priv fn resume_due_sleeps(mut harness: DurableHarness, now_ms: i64) -> ()
     needs { marrow.cyto_store.DurableStore } fails { RuntimeError }
 {
     harness.resume_checked()?
+    let _ = drain_due_timers(mut harness, now_ms)?
+}
+
+priv fn drain_due_timers(mut harness: DurableHarness, now_ms: i64) -> Set<marrow.cyto_core.TaskId>
+    needs { marrow.cyto_store.DurableStore } fails { RuntimeError }
+{
+    let ready = Set.new<marrow.cyto_core.TaskId>()
     while harness.wakes.next_wake_ms() is .Some(deadline) && deadline <= now_ms {
-        let _ = harness.wakes.poll_due_timers(mut harness.session.coord, now_ms, 128u64)?
+        let batch = harness.wakes.poll_due_timers(mut harness.session.coord, now_ms, 128u64)?
+        for id in batch { let _ = ready.insert(id) }
     }
+    ready
 }
 
 /// Polls due timer wakes in O(K log N) and commits their transition to `.Pending` atomically.
@@ -453,15 +464,10 @@ pub fn WakeDaemon.poll_due_timers(
                 plan.ops.push(.PutDocument { doc: doc.clone(), is_delta: false, content_json: doc.value_json.clone() })
             }
         }
-        let writer = coord.clone()
-        match try writer.commit_one(plan, now_ms) {
-            .Ok(res) => {
-                coord = writer
-                if res is .Some(adopted) { daemon.apply_delta(adopted.delta) }
-            }
+        match try commit_wake(mut coord, plan, now_ms) {
+            .Ok(res) => daemon.apply_delta(res.delta)
             .Err(e) => {
                 for entry in woken { daemon.timers.push(entry) }
-                if e is .Fenced { .. } { coord.fenced = true }
                 fail e
             }
         }
@@ -469,10 +475,8 @@ pub fn WakeDaemon.poll_due_timers(
     woken.map { entry => entry.task_id }
 }
 
-/// O(1) signal delivery: looks up all tasks waiting on `signal_key`, commits their
-/// transition to `.Pending` + `EmitSignal`, and updates the daemon index.
-/// If no tasks are waiting yet, buffers `payload_json` in FIFO order for `signal_key`
-/// and still records `EmitSignal` durably so a subsequent waiter wakes immediately.
+/// Commit matching waits and their payloads together before updating the index.
+/// Early arrivals persist in a per-key session FIFO until registration or reopen.
 pub fn WakeDaemon.deliver_signal(
     mut daemon: WakeDaemon,
     mut coord: CommitCoordinator,
@@ -483,21 +487,63 @@ pub fn WakeDaemon.deliver_signal(
     needs { marrow.cyto_store.DurableStore }
     fails { RuntimeError }
 {
-    let waiters = daemon.signal_waiters(signal_key)
-    let snap = match try marrow.cyto_store.DurableStore.snapshot() {
-        .Ok(s) => s
-        .Err(e) => fail map_store_err(e)
+    deliver_wake_signal(mut daemon, mut coord, signal_key, .Some(payload_json.clone()), now_ms)?
+}
+
+/// A missing input consumes the durable FIFO head. Its removal and every
+/// awakened checkpoint share a single WAL commit.
+priv fn deliver_wake_signal(
+    mut daemon: WakeDaemon, mut coord: CommitCoordinator, signal_key: str, input: Option<str>, now_ms: i64
+) -> Vec<marrow.cyto_core.TaskId> needs { marrow.cyto_store.DurableStore } fails { RuntimeError } {
+    if coord.read_only { fail .ReadOnly }
+    let snap = session_snapshot()?
+    // A peer may already have reserved the indexed wait. Decide whether to
+    // buffer from the durable state, even if this index missed its delta.
+    let waiters = daemon.signal_waiters(signal_key).filter { id =>
+        snap.tasks.get_view(id) is .Some(task) && task.state.is_sleeping() && !task.abort_requested
+    }
+    let previous = find_active_doc_in_snap(snap, BUFFERED_SIGNALS_KIND, .Session, signal_key)
+    let queue: Vec<str> = []
+    if previous is .Some(doc) {
+        let .Ok(saved) = try std.json.decode<Vec<str>>(doc.value_json) else {
+            fail .InvalidState { msg: "invalid buffered signal queue" }
+        }
+        queue = saved
+    }
+    let payload_json = match input {
+        .Some(payload) => payload.clone()
+        .None => {
+            if waiters.is_empty() || queue.is_empty() { return [] }
+            if daemon.buffered_signals.get_view_str(signal_key) is .Some(local) && local[0] != queue[0] {
+                fail .InvalidState { msg: STALE_TRANSITION }
+            }
+            queue[0].clone()
+        }
     }
     if waiters.is_empty() {
-        daemon.buffer_signal(signal_key, payload_json)
-        let buf_plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        // This API has no delivery ID. Equal payloads are independent arrivals.
+        queue.push(payload_json.clone())
+        let doc = match previous {
+            .Some(saved) => {
+                saved.version += 1
+                saved.value_json = std.json.encode(queue)
+                saved
+            }
+            .None => marrow.cyto_core.DocumentRecord {
+                id: marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+                kind: BUFFERED_SIGNALS_KIND, family: true, key: signal_key.clone(), scope: .Session,
+                version: 1, created_at: snap.seq.next(), retired_at: .None, value_json: std.json.encode(queue)
+            }
+        }
+        let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
             let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
             wtx.emit_signal(signal_key, payload_json)
+            wtx.put_document(doc.clone(), false, doc.value_json.clone())
             marrow.cyto_core.WriteTx.finish(move wtx)
         }
-        if coord.commit_one(buf_plan, now_ms)? is .Some(res) {
-            daemon.apply_delta(res.delta)
-        }
+        let res = commit_wake(mut coord, plan, now_ms)?
+        daemon.apply_delta(res.delta)
+        daemon.buffered_signals.insert(signal_key.clone(), move queue)
         return []
     }
     let sleep_updates: Vec<marrow.cyto_core.DocumentRecord> = []
@@ -574,10 +620,21 @@ pub fn WakeDaemon.deliver_signal(
             }
         }
     }
+    if tasks_to_wake.is_empty() { return [] }
     let woken: Vec<marrow.cyto_core.TaskId> = []
+    let rest = if input.is_none() { queue.slice(1, queue.len()) } else { [] }
     let plan = plan_task_commit(move snap) { move rtx =>
         let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
-        wtx.emit_signal(signal_key, payload_json)
+        if input.is_some() { wtx.emit_signal(signal_key, payload_json) }
+        else if previous is .Some(doc) {
+            let doc = doc.clone()
+            // Check the planned version even when retiring the last item.
+            // An append before writer admission must survive this dequeue.
+            doc.version += 1
+            doc.value_json = std.json.encode(rest)
+            wtx.put_document(doc, false, doc.value_json)
+            if rest.is_empty() { wtx.retire_document(doc.id) }
+        }
         for i in 0..signal_docs.len() {
             let sdoc = signal_docs[i].clone()
             wtx.put_document(sdoc.clone(), false, sdoc.value_json.clone())
@@ -595,8 +652,11 @@ pub fn WakeDaemon.deliver_signal(
         }
         marrow.cyto_core.WriteTx.finish(move wtx)
     }
-    if coord.commit_one(plan, now_ms)? is .Some(res) {
-        daemon.apply_delta(res.delta)
+    let res = commit_wake(mut coord, plan, now_ms)?
+    daemon.apply_delta(res.delta)
+    if input.is_none() {
+        if rest.is_empty() { let _ = daemon.buffered_signals.remove(signal_key) }
+        else { daemon.buffered_signals.insert(signal_key.clone(), move rest) }
     }
     woken
 }
@@ -617,12 +677,117 @@ pub fn WakeDaemon.poll_buffered_signals(
     if waiters.is_empty() {
         return out
     }
-    let .Some(payload_json) = daemon.pop_buffered_signal(signal_key) else {
-        return out
-    }
-    let woken = daemon.deliver_signal(mut coord, signal_key, payload_json, now_ms)?
+    let .Some(queue) = daemon.buffered_signals.get_view_str(signal_key) else { return out }
+    let payload_json = queue[0].clone()
+    let woken = deliver_wake_signal(mut daemon, mut coord, signal_key, .None, now_ms)?
     for i in 0..woken.len() {
         out.push((woken[i], payload_json.clone()))
     }
     out
+}
+
+/// A waiter may have parked after delivery or before a crash. Reconcile
+/// only keys with both a durable payload and an indexed waiter.
+priv fn drain_buffered_wakes(
+    mut h: DurableHarness, mut due: Set<marrow.cyto_core.TaskId>, now_ms: i64
+) -> () needs { marrow.cyto_store.DurableStore } fails { RuntimeError } {
+    let keys: Vec<str> = []
+    h.wakes.buffered_signals.for_each { key, queue =>
+        if !queue.is_empty() && h.wakes.signal_waits.get_view_str(key).is_some() { keys.push(key.clone()) }
+    }
+    for key in keys {
+        let batch = h.wakes.poll_buffered_signals(mut h.session.coord, key, now_ms)?
+        for item in batch { let _ = due.insert(item.0) }
+    }
+}
+
+/// A delegated host schedules the absolute deadline received through on_wake.
+/// Foreground hosts can arm a relative timer or use the returned poll delay.
+pub enum HostTimerMode {
+    Delegated
+    Foreground { set_timer: fn(u64) -> Result<bool, str> }
+}
+
+pub struct HostTimerPass {
+    pub active: bool
+    pub ready: Vec<marrow.cyto_core.TaskId>
+    /// Use wake_parked_tool_checked to claim each reserved park before executing.
+    pub parks: Vec<ToolParkRecord>
+    pub fallback_ms: Option<u64>
+}
+
+/// Offer work only after the fenced wake commit. Pending IDs remain visible
+/// until reserved, including after a crash between commit and dispatch.
+pub fn DurableHarness.dispatch_host_timers(
+    mut h: DurableHarness, now_ms: i64, registered_names: Option<Vec<str>>, mode: HostTimerMode,
+    on_wake: (bool, Option<i64>) -> Result<(), str>
+) -> HostTimerPass needs { marrow.cyto_store.DurableStore } fails { RuntimeError } {
+    ensure_session_writable(h.session)?
+    if now_ms < 0 { fail .InvalidState { msg: "negative host clock" } }
+    let enabled = h.scheduling_enabled.load(.Acquire)
+    let due = if enabled { drain_due_timers(mut h, now_ms)? } else { Set.new<marrow.cyto_core.TaskId>() }
+    if enabled { drain_buffered_wakes(mut h, mut due, now_ms)? }
+    let (active, deadline, ready, parks) = host_work(h.wakes, session_snapshot()?, registered_names, move due, enabled)
+    let _ = h.offer_host_wake(active, deadline, on_wake)
+    let fallback: Option<u64> = .None
+    if mode is .Foreground { set_timer } && deadline is .Some(at) && at > now_ms {
+        let _ = h.arm_host_pacing_timer_result((at - now_ms).to_u64(), { delay => set_timer(delay) },
+            { delay => fallback = .Some(delay) })
+    }
+    HostTimerPass { active, ready, parks, fallback_ms: fallback }
+}
+
+priv fn host_work(
+    wakes: WakeDaemon, snap: marrow.cyto_core.SnapshotView, registered_names: Option<Vec<str>>,
+    move due: Set<marrow.cyto_core.TaskId>, enabled: bool
+) -> (bool, Option<i64>, Vec<marrow.cyto_core.TaskId>, Vec<ToolParkRecord>) {
+    let blocked = Set.new<marrow.cyto_core.TaskId>()
+    let pending_parks = Map.new<marrow.cyto_core.TaskId, ToolParkRecord>()
+    snap.documents.for_each { _, doc =>
+        if doc.retired_at.is_some() { return }
+        let .Task { task_id } = doc.scope else { return }
+        if doc.kind == TASK_HOLD_DOC_KIND { let _ = blocked.insert(task_id) }
+        if doc.kind == TASK_WAIT_DOC_KIND && (try std.json.decode<TaskWaitDoc>(doc.value_json)) is .Ok(wait)
+            && !task_wait_ready(snap, wait) { let _ = blocked.insert(task_id) }
+        let .Some(task) = snap.tasks.lookup(task_id) else { return }
+        // Only managed tasks store their definition name in model_id.
+        if doc.kind == TASK_RESTART_DOC_KIND && (try std.json.decode<TaskRestartState>(doc.value_json)) is .Ok(st)
+            && (definition_missing(task, registered_names) || st.blocked_reason.is_some() || st.abort_reason == .Some("restart")) {
+            let _ = blocked.insert(task_id)
+        }
+        if task.state != .Pending { return }
+        if doc.kind == TASK_SIGNAL_SLEEP_DOC_KIND && (try std.json.decode<SignalSleepDoc>(doc.value_json)) is .Ok(sleep)
+            && sleep.wake.is_some() && sleep.checkpoint_consumed != .Some(true) { let _ = due.insert(task_id) }
+        if doc.kind == TOOL_PARK_DOC_KIND && (try std.json.decode<ToolParkRecord>(doc.value_json)) is .Ok(park)
+            && !park.closed && (park.resume_payload_json.is_some() || tool_gate_deadline_reserved(task, doc, park)) {
+            let _ = due.insert(task_id)
+            pending_parks.insert(task_id, park.clone())
+        }
+    }
+    let ready: Vec<marrow.cyto_core.TaskId> = []
+    let active = wakes.active_workers > 0
+    let deadline: Option<i64> = .None
+    snap.tasks.for_each { id, task =>
+        if task.state.is_terminal() || blocked.contains(id) { return }
+        if task.state.is_sleeping() && !task.abort_requested {
+            if wakes.timers.active.lookup(id) is .Some(at) && (deadline.is_none() || at < (deadline ?? at)) {
+                deadline = .Some(at)
+            }
+            return
+        }
+        active = true
+        if !enabled || task.state != .Pending || task.abort_requested { return }
+        // Recovery may already have drained this timer. A bare retry has no
+        // sleep or park document, so use the revision of its durable wake.
+        if due.contains(id) || (snap.memos.get_cloned_str("durable.timer-ready:${id.raw}") is .Some(revision)
+            && snap.memos.get_cloned_str("durable.task-revision:${id.raw}") == .Some(revision)) {
+            ready.push(id)
+        }
+    }
+    ready.sort_by { a, b => cmp_u64_asc(a.raw, b.raw) }
+    let parks: Vec<ToolParkRecord> = []
+    for id in ready {
+        if pending_parks.remove(id) is .Some(park) { parks.push(park.clone()) }
+    }
+    (active, deadline, ready, parks)
 }
