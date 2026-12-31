@@ -1,0 +1,219 @@
+namespace marrow.ribo_chord
+
+struct TableRename {
+    table: str
+    from: str
+    to: str
+}
+
+/// The projected field names stay stable while the source columns evolve.
+struct TableView {
+    provider: str
+    table: str
+    columns: Vec<(str, str)>
+    gate: Option<str>
+    first: u64
+    descending: bool
+    reader: str
+    member: str
+    query: u64 = 0u64
+}
+
+priv fn quoted_name(s: str) -> str { "\"${r32_sql_escape_ident(s)}\"" }
+
+priv fn TableView.open(mut spec: TableView, mut store: R25Store, owner: u64)
+    needs { marrow.cyto_sqlite.SqlSys } fails { R25Err }
+{
+    let rec = r25_store_find_table(store, spec.table) ?? fail r25_invalid("missing view table")
+    let def = rec.definition
+    if rec.state != "ready" || def.key.len() != 1u64 || spec.first == 0u64 || spec.first > MAX_SAFE_INTEGER {
+        fail r25_invalid("a row view requires a ready, single-key table and a positive limit")
+    }
+    let key = quoted_name(def.key[0])
+    let projected: Vec<str> = []
+    let label: Option<str> = .None
+    for (name, column) in spec.columns {
+        let col = r25_table_find_col(def, column) ?? fail r25_invalid("unknown column $column")
+        if col.kind != .Int && col.kind != .Str { fail r25_invalid("expected a text or integer column") }
+        if column == def.key[0] { label = .Some(name.clone()) }
+        projected.push("'${r32_sql_escape_lit(name)}', t.${quoted_name(column)}")
+    }
+    if label.is_none() { fail r25_invalid("a row view must include the key") }
+    let sql = "SELECT json_object(${std.text.join(projected, ", ")}) FROM ${quoted_name(spec.table)} t"
+    if spec.gate is .Some(table) {
+        let gate = r25_store_find_table(store, table) ?? fail r25_invalid("missing gate table")
+        if gate.state != "ready" || gate.definition.key != def.key || r32_reg_table_held(store.reads, table) {
+            fail r25_invalid("gate is not ready or has a different key")
+        }
+        sql.push(" WHERE EXISTS (SELECT 1 FROM ${quoted_name(table)} g WHERE g.$key=t.$key)")
+    }
+    sql.push(" ORDER BY t.$key ${if spec.descending { "DESC" } else { "ASC" }} LIMIT ?")
+    let statement = RpStatement { sql: move sql, params: [.Int { n: spec.first.to_i64() }] }
+    spec.query = match try store.register_page(owner, spec.table, def.key, [], move statement, label) {
+        .Ok(id) => id
+        .Err(e) => fail r25_err_from_chord(e)
+    }
+    if spec.gate is .Some(table) {
+        let qi = store.reads.queries.len() - 1u64
+        store.reads.queries[qi].tables.push(table.clone())
+    }
+}
+
+priv fn HostRuntime.publish_views(mut h: HostRuntime) fails { R25Err } {
+    for spec in h.views {
+        let qi = r32_reg_find_query(h.store.reads, spec.query) ?? continue
+        if h.store.reads.queries[qi].closed { continue }
+        let value = r25_jarr(h.store.reads.queries[qi].rows.view_of())
+        if h.objects.read_member(spec.reader, spec.member) == .Some(value.clone()) { continue }
+        let .Ok(tx) = h.objects.begin_tx(spec.reader) else { continue }
+        if h.objects.tx_set(mut tx, spec.member, move value) is .Err(e) { fail r25_invalid(e) }
+        if h.objects.commit_tx(mut tx) is .Err(e) { fail r25_invalid(e) }
+    }
+}
+
+/// An admitted transaction and its computed pages outlive the calling method.
+fn HostRuntime.admit_put(mut h: HostRuntime, owner: str, table: str, row: std.json.Value)
+    needs { marrow.cyto_sqlite.SqlSys } fails { R25Err }
+{
+    let .Ok(tx) = h.objects.begin_tx(owner) else { fail .Released { msg: "provider sealed" } }
+    let rec = r25_store_find_table(h.store, table) ?? fail r25_invalid("unknown table")
+    if !table.starts_with(owner) || rec.state != "ready" { fail r25_invalid("table not writable by provider") }
+    let key = r25_key_obj_from_row(rec.definition, row)
+    let write = if r25_table_get(h.store, table, key)?.is_some() {
+        R25Write.UpdateWhere { table: table.clone(), where_json: r25_eq_where_for_key(rec.definition, key), set_json: row.clone() }
+    } else { r25_put_row_write(table, rec.definition, row) }
+    h.store.stage_writes([move write])?
+    h.admitted_put = .Some(move tx)
+}
+
+fn HostRuntime.publish_put(mut h: HostRuntime) needs { marrow.cyto_sqlite.SqlSys } fails { R25Err } {
+    let .Some(tx) = std.mem.replace(mut h.admitted_put, .None) else { fail r25_invalid("no admitted put") }
+    if !h.objects.can_publish_put(tx) {
+        h.store.discard_writes()
+        h.flush_storage_queue()
+        fail .Released { msg: "provider activation ended" }
+    }
+    let _ = h.store.finish_writes()?
+    if h.objects.commit_tx(mut tx) is .Err(e) { fail r25_invalid(e) }
+    h.publish_views()?
+    h.flush_storage_queue()
+}
+
+priv fn HostObjectTable.can_publish_put(objects: HostObjectTable, tx: ObjTx) -> bool {
+    let idx = objects.find_idx(tx.obj_key) ?? return false
+    let node = objects.nodes[idx]
+    node.phase != .Ended && (node.instance_id == tx.instance_id || node.old_instance_draining == .Some(tx.instance_id))
+}
+
+fn HostRuntime.put_table(mut h: HostRuntime, owner: str, table: str, row: std.json.Value)
+    needs { marrow.cyto_sqlite.SqlSys } fails { R25Err }
+{
+    h.admit_put(owner, table, row)?
+    h.publish_put()?
+}
+
+fn HostRuntime.progress_storage(mut h: HostRuntime)
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Clock } fails { R25Err }
+{
+    if h.admitted_put.is_some() { h.publish_put()? }
+    h.poll_storage_drains(std.sys.Clock.now() / 1_000_000u64)
+    h.advance_storage()?
+}
+
+fn HostRuntime.poll_storage_drains(mut h: HostRuntime, now: u64) {
+    h.objects.now_ms = now
+    for key in h.objects.poll_drain_bound(now) {
+        let pending = h.objects.storage_pending.lookup(key) ?? continue
+        r32_reg_retire_owner(mut h.store.reads, pending.predecessor)
+        let _ = h.storage.remove(key)
+    }
+}
+
+/// Yield after committing DDL so other owners can keep writing during the data step.
+fn HostRuntime.advance_storage(mut h: HostRuntime) needs { marrow.cyto_sqlite.SqlSys } fails { R25Err } {
+    if h.admitted_put.is_some() { h.publish_put()? }
+    h.flush_storage_queue()
+    if h.store.staged.is_some() || h.store.export_holds > 0u64 { return }
+    let keys = h.objects.storage_pending.keys_view().to_vec()
+    for key in keys { h.advance_storage_owner(key)? }
+}
+
+priv fn HostRuntime.advance_storage_owner(mut h: HostRuntime, key: str)
+    needs { marrow.cyto_sqlite.SqlSys } fails { R25Err }
+{
+    let idx = h.objects.find_idx(key) ?? return
+    let pending = h.objects.storage_pending.lookup(key) ?? return
+    if h.objects.nodes[idx].phase != .Loading || h.objects.nodes[idx].old_instance_calls != 0u64
+        || h.objects.nodes[idx].waiting_service.is_some() { return }
+    let factory = pending.factory
+    if factory.rename is .Some(rename) {
+        if !h.advance_rename(key, pending.predecessor, rename)? { return }
+    }
+    let instance = h.objects.nodes[idx].instance_id
+    let opened: Vec<TableView> = []
+    let before = h.store.reads.queries.len()
+    errdefer {
+        for i in before..h.store.reads.queries.len() {
+            let query = h.store.reads.queries[i].qid
+            r32_reg_close_query(mut h.store.reads, query)
+        }
+    }
+    for spec in factory.views {
+        if spec.provider != key { fail r25_invalid("view belongs to another provider") }
+        let view_ = spec.clone()
+        view_.open(mut h.store, instance)?
+        opened.push(move view_)
+    }
+    h.open_storage(key, factory)?
+    r32_reg_retire_owner(mut h.store.reads, pending.predecessor)
+    let previous = std.mem.replace(mut h.views, [])
+    for view_ in move previous {
+        if view_.provider != key { h.views.push(move view_) }
+    }
+    let _ = h.objects.storage_pending.remove(key)
+    if h.objects.nodes[idx].old_instance_draining.is_some() && !h.objects.finish_old_drain(key) {
+        fail .Released { msg: "provider drain ended" }
+    }
+    if h.objects.nodes[idx].instance_id != instance || !h.objects.activate_live(key, 0u64, 0u64) {
+        fail .Released { msg: "provider activation ended" }
+    }
+    for view_ in opened { h.views.push(view_.clone()) }
+    h.publish_views()?
+}
+
+priv fn HostRuntime.advance_rename(mut h: HostRuntime, key: str, old: u64, rename: TableRename)
+    -> bool needs { marrow.cyto_sqlite.SqlSys } fails { R25Err }
+{
+    let table = rename.table
+    let rec = r25_store_find_table(h.store, table) ?? fail r25_invalid("migration table missing")
+    if !table.starts_with(key) { fail r25_invalid("migration belongs to another provider") }
+    let has_source = r25_table_find_col(rec.definition, rename.from).is_some()
+    let has_target = r25_table_find_col(rec.definition, rename.to).is_some()
+    if rec.state == "ready" {
+        if !has_source && has_target { return true }
+        let edits: Vec<R25Edit> = [.Rename { from: rename.from.clone(), to: rename.to.clone() }]
+        let next = match r25_evolve_table(rec.definition, edits, .None) {
+            .Ok(def) => def
+            .Err(e) => fail e
+        }
+        r32_reg_hold(mut h.store.reads, table)
+        let sql = "ALTER TABLE ${quoted_name(table)} RENAME COLUMN ${quoted_name(rename.from)} TO ${quoted_name(rename.to)}"
+        let result = try r25_commit_writes(mut h.store, [
+            .RawSql { sql: move sql }, .Table { table: table.clone(), def: move next, state: "migrating" },
+        ])
+        if result is .Err(e) {
+            r32_reg_ready(mut h.store.reads, table)
+            fail copy_r25_err(e)
+        }
+        r32_reg_retire_owner(mut h.store.reads, old)
+        return false
+    }
+    if rec.state != "migrating" || has_source || !has_target { fail r25_invalid("unexpected migration schema") }
+    let version = rec.definition.version
+    let sql = "UPDATE ${quoted_name(table)} SET __v=$version WHERE __v<$version"
+    let _ = r25_commit_writes(mut h.store, [
+        .RawSql { sql: move sql }, .Table { table: table.clone(), def: r25_clone_table(rec.definition), state: "ready" },
+    ])?
+    r32_reg_ready(mut h.store.reads, table)
+    true
+}

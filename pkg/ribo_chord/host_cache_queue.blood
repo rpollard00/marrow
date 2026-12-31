@@ -1,0 +1,131 @@
+namespace marrow.ribo_chord
+
+linear struct CacheLoad {
+    ticket: u64
+    instance: u64
+    table: str
+    spec: R25CacheSpec
+    result: std.sync.Shared<std.sync.Channel<Result<u64, R25Err>>>
+}
+
+fn CacheLoad.finish(move load: CacheLoad, move outcome: Result<u64, R25Err>) {
+    let CacheLoad { ticket: _, instance: _, table: _, spec: _, result } = move load
+    result.with { channel =>
+        let _ = channel.try_send(outcome.clone())
+        channel.close()
+    }
+    result.release_with { move channel => channel.release() }
+}
+
+fn CacheLoad.cancel(move load: CacheLoad) {
+    load.finish(.Err(.Released { msg: "cache activation ended" }))
+}
+
+fn HostRuntime.end_attempts(mut host: HostRuntime) needs { marrow.cyto_sqlite.SqlSys } {
+    let _ = host.objects.close_all()
+    host.store.release_caches()
+    host.flush_storage_queue()
+}
+
+fn R25Store.release_caches(mut store: R25Store) {
+    let pending = std.mem.replace(mut store.pending_loads, Vec.new_linear<CacheLoad>())
+    pending.drain_with { move load => load.cancel() }
+    let caches: Vec<(str, u64)> = []
+    for cache in store.caches { caches.push((cache.sql_table.clone(), cache.id)) }
+    store.caches = []
+    for (table, id) in caches { r25_store_unregister_cache(mut store, table, id) }
+}
+
+/// The store owns the loaded rows. Only the registration id crosses tasks.
+fn HostRuntime.load_cache(mut host: HostRuntime, key: str, table: str, move spec: R25CacheSpec)
+    -> std.sync.Shared<std.sync.Channel<Result<u64, R25Err>>>
+    needs { marrow.cyto_sqlite.SqlSys } fails { R25Err }
+{
+    let idx = host.objects.find_idx(key) ?? fail r25_invalid("unknown cache owner")
+    if host.objects.closed || !host.objects.nodes[idx].can_load_cache() || host.store.closed {
+        fail .Released { msg: "cache activation ended" }
+    }
+    if !table.starts_with(key) { fail r25_invalid("cache belongs to another owner") }
+    let owner = host.objects.nodes[idx]
+    let instance = owner.instance_id
+    if owner.old_instance_draining is .Some(old) && host.objects.call_chain.contains("$key#$old") {
+        instance = old
+    }
+    let ticket = host.store.allocate_ticket() ?? fail .Unavailable { msg: "store ticket space exhausted" }
+    let result = std.sync.Shared.new(std.sync.Channel.new<Result<u64, R25Err>>(1u64))
+    host.store.pending_loads.push_linear(CacheLoad {
+        ticket, instance,
+        table: table.clone(), spec: move spec, result: result.share(),
+    })
+    host.flush_storage_queue()
+    move result
+}
+
+priv fn ObjNode.can_load_cache(node: ObjNode) -> bool {
+    node.phase == .Loading || node.phase == .Live || node.phase == .Lingering
+}
+
+/// Only the host can authorize registration for a queued activation.
+fn HostRuntime.flush_storage_queue(mut host: HostRuntime) needs { marrow.cyto_sqlite.SqlSys } {
+    if host.store.pending_loads.is_empty() {
+        r25_flush_pending_commits(mut host.store)
+        return
+    }
+    let live: Set<u64> = Set.new()
+    if !host.objects.closed {
+        for node in host.objects.nodes {
+            if node.can_load_cache() { let _ = live.insert(node.instance_id) }
+        }
+    }
+    host.store.flush_queue(.Some(move live))
+}
+
+fn R25Store.install_cache(mut store: R25Store, table: str, spec: R25CacheSpec)
+    -> u64 needs { marrow.cyto_sqlite.SqlSys } fails { R25Err }
+{
+    let record = r25_store_find_table(store, table) ?? fail r25_invalid("unknown table $table")
+    if record.state != "ready" { fail .Unavailable { msg: "table $table is migrating" } }
+    let cache = r25_cache_new(record.definition, table, spec)?
+    r25_cache_load(mut store, mut cache)?
+    let id = cache.id
+    for i in 0..store.caches.len() {
+        if store.caches[i].sql_table == table {
+            store.caches[i] = move cache
+            return id
+        }
+    }
+    store.caches.push(move cache)
+    id
+}
+
+/// Read back the writer's final rows inside the transaction. A bulk
+/// expression may change keys, so reconcile both sides of the change.
+fn R25Store.refresh_caches(store: R25Store, writes: [R25Write]) -> Vec<(u64, R25Cache25)>
+    needs { marrow.cyto_sqlite.SqlSys } fails { R25Err }
+{
+    let updates: Vec<(u64, R25Cache25)> = []
+    for i in 0..store.caches.len() {
+        let old = store.caches[i]
+        if r25_store_cache_id(store, old.sql_table) != .Some(old.id) { continue }
+        let affected: Vec<std.json.Value> = []
+        let bulk = false
+        for write in writes {
+            match write {
+                .Put { table, row, .. } if table == old.sql_table => affected.push(r25_key_obj_from_row(old.table, row))
+                .UpdateWhere { table, .. } if table == old.sql_table => bulk = true
+                .DeleteWhere { table, .. } if table == old.sql_table => bulk = true
+                .RawSql { .. } => bulk = true
+                _ => {}
+            }
+        }
+        if bulk {
+            for row in old.rows { affected.push(r25_key_obj_from_row(old.table, row.record)) }
+            for row in r25_table_rows(store, old.sql_table)? { affected.push(r25_key_obj_from_row(old.table, row)) }
+        }
+        if affected.is_empty() { continue }
+        let cache = old.clone()
+        let _ = refresh_cache_rows(store, mut cache, affected.view_of(), true)?
+        updates.push((i, move cache))
+    }
+    move updates
+}

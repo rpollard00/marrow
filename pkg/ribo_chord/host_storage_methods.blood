@@ -1,0 +1,202 @@
+namespace marrow.ribo_chord
+
+struct ArrayDocument {
+    name: str
+    field: str
+    count: Option<str>
+    version: u64
+}
+
+/// Worker modules are explicit native bindings, never inferred from a
+/// discovered plugin or a method argument.
+struct StorageFactory {
+    views: Vec<TableView> = []
+    caches: Vec<(str, R25CacheSpec)> = []
+    methods: Vec<(str, Vec<StorageAction>)> = []
+    workers: Vec<(str, str)> = []
+    document: Option<ArrayDocument> = .None
+    rename: Option<TableRename> = .None
+}
+
+struct StorageHandover {
+    predecessor: u64
+    factory: StorageFactory
+}
+
+struct StorageAttempt {
+    instance: u64
+    factory: StorageFactory
+    jobs: JobQueue
+}
+
+enum StorageAction {
+    Append { document: str, value: std.json.Value }
+    Read { document: str }
+    Put { table: str, row: std.json.Value }
+    Start { job: str, args: std.json.Value }
+    Member { name: str }
+}
+
+fn HostRuntime.reload_storage(mut h: HostRuntime, move facets: Vec<StagingPlugin>)
+    needs { marrow.cyto_sqlite.SqlSys } fails { R25Err }
+{
+    if h.applying {
+        h.queued_facets.push(move facets)
+        return
+    }
+    h.facets = move facets
+    let found = PluginsDiscovery.clone_pd(h.plugins.discovery)
+    h.apply_rollout(mut found)?
+}
+
+fn HostRuntime.open_storage(mut h: HostRuntime, key: str, factory: StorageFactory)
+    needs { marrow.cyto_sqlite.SqlSys } fails { R25Err }
+{
+    let jobs = JobQueue.new(key, 0u64)
+    let i = h.objects.find_idx(key) ?? fail r25_invalid("missing storage owner")
+    let (_, _, plugin) = h.objects.declarations.lookup(h.objects.nodes[i].type_name) ?? fail r25_invalid("unknown storage owner")
+    let pi = hs_plugin_by_name(h.staging.plugins, plugin) ?? fail r25_invalid("missing storage plugin")
+    for d in h.staging.plugins[pi].decls {
+        if d.kind != "job" { continue }
+        if (try jobs.declare(JobDef {
+            name: d.name.clone(), version: d.version, required_arg_key: .Some(d.schema.clone()),
+            concurrency: 0u64, has_finish: false, initial_state_error: .None,
+        })) is .Err(e) { fail r25_err_from_chord(e) }
+    }
+    if factory.document is .Some(doc) {
+        if h.read_draft(key, doc.name)? is .Some((record, loaded)) {
+            if loaded.version > doc.version { fail r25_invalid("cannot downgrade a document") }
+            if loaded.version < doc.version {
+                let upgraded = doc.project(loaded.value)?
+                let content = r25_base_content(doc.version, "", upgraded)
+                let _ = r25_commit_writes(mut h.store, [r25_change_document(record.id, record.revision, content)])?
+                h.objects.adopt_document(key, doc.name, upgraded)
+            }
+        }
+    }
+    for (table, spec) in factory.caches {
+        let loaded = h.load_cache(key, table, spec.clone())?
+        defer loaded.release_with { move channel => channel.release() }
+        let outcome = loaded.with { channel => channel.try_recv() }
+        match outcome {
+            .Ok(.Ok(_)) => {}
+            .Ok(.Err(e)) => fail copy_r25_err(e)
+            .Err(_) => fail .Unavailable { msg: "cache load still queued" }
+        }
+    }
+    h.storage.insert(key.clone(), StorageAttempt { instance: h.objects.nodes[i].instance_id, factory: factory.clone(), jobs: move jobs })
+}
+
+priv fn ArrayDocument.project(doc: ArrayDocument, value: std.json.Value) -> std.json.Value fails { R25Err } {
+    let .Some(.List { items }) = r25_jget(value, doc.field) else { fail r25_invalid("expected an array") }
+    if doc.count is .Some(name) { return r32_jobj_set(value, name, r25_int(items.len().to_i64())) }
+    value.clone()
+}
+
+priv fn StorageAttempt.run(mut attempt: StorageAttempt, job: str, args: std.json.Value)
+    -> std.json.Value needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { ChordError, R25Err }
+{
+    let path = for (name, module) in attempt.factory.workers {
+        if name == job { break module.clone() }
+    } else { fail r25_invalid("job has no worker") }
+    let (id, _) = attempt.jobs.start_job(job, args, .None)?
+    let cmd = std.sys.command(r38_resolve_bun_bin())
+    cmd.args = [path, args.encode()]
+    let result: Result<std.json.Value, R25Err> = try {
+        let output = std.sys.Process.run(cmd) ?? fail .Unavailable { msg: "job worker failed" }
+        r25_jparse(output.stdout)?
+    }
+    match result {
+        .Ok(value) => { let _ = attempt.jobs.complete_run(id, .Some(value.clone()), .None)? }
+        .Err(e) => {
+            let _ = attempt.jobs.complete_run(id, .None, .Some(r25_err_msg(e)))?
+            fail copy_r25_err(e)
+        }
+    }
+    attempt.jobs.handle_outcome(id)?.result ?? fail r25_invalid("job did not complete")
+}
+
+/// Dispatch a named method on an admitted native reference. The normal turn
+/// is reserved before dispatch so reload can still finish previously admitted work.
+fn HostRuntime.dispatch_method(
+    mut h: HostRuntime, key: str, ref_id: u64, method: str,
+    fallback: fn(mut HostObjectTable, str, std.json.Value) -> (), move value: std.json.Value
+) -> Vec<std.json.Value>
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs }
+    fails { R25Err, ChordError }
+{
+    h.progress_storage()?
+    let idx = h.objects.find_idx(key) ?? fail .Released { msg: "method unavailable" }
+    if h.storage.lookup(key) is .Some(attempt) && attempt.instance == h.objects.nodes[idx].instance_id
+        && attempt.factory.methods.any(|entry| entry.0 == method) {
+        let turn = h.objects.enter_method(key, ref_id, false) ?? fail .Released { msg: "method unavailable" }
+        return h.run_storage_method(turn, method)?
+    }
+    if h.objects.storage_pending.lookup(key) is .Some(pending) && pending.factory.methods.any(|entry| entry.0 == method) {
+        fail .Unavailable { msg: "storage method is waiting for activation" }
+    }
+    h.objects.dispatch(key, ref_id, fallback, move value)
+    []
+}
+
+fn HostRuntime.run_storage_method(mut h: HostRuntime, turn: MethodTurn, method: str)
+    -> Vec<std.json.Value> needs { marrow.cyto_sqlite.SqlSys, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs }
+    fails { R25Err, ChordError }
+{
+    h.poll_storage_drains(std.sys.Clock.now() / 1_000_000u64)
+    if !h.objects.resume_method(turn) {
+        h.objects.leave_method(turn)
+        fail .Released { msg: "method ended" }
+    }
+    let result = {
+        errdefer { let _ = try h.progress_storage() }
+        h.dispatch_storage(turn, method)?
+    }
+    h.progress_storage()?
+    move result
+}
+
+priv fn HostRuntime.dispatch_storage(mut h: HostRuntime, turn: MethodTurn, method: str)
+    -> Vec<std.json.Value> needs { marrow.cyto_sqlite.SqlSys, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs }
+    fails { R25Err, ChordError }
+{
+    defer { h.objects.leave_method(turn) }
+    let key = turn.key
+    let attempt = h.storage.remove(key) ?? fail r25_invalid("missing storage attempt")
+    defer { h.storage.insert(key.clone(), move attempt) }
+    if attempt.instance != turn.instance { fail .Released { msg: "storage attempt ended" } }
+    let steps = for (name, actions) in attempt.factory.methods {
+        if name == method { break actions.clone() }
+    } else { fail r25_invalid("unknown storage method") }
+    let call = h.objects.contexts.begin_method_call(0u64, "guest", key, .None)
+    defer { h.objects.contexts.settle_call(call) }
+    let results: Vec<std.json.Value> = []
+    for step in steps {
+        match step {
+            .Append { document, value } => {
+                let doc = attempt.factory.document ?? fail r25_invalid("no document")
+                if doc.name != document { fail r25_invalid("undeclared document") }
+                let prior = h.read_draft(key, document)?
+                let next = match prior {
+                    .Some((_, loaded)) => loaded.value.clone()
+                    .None => r25_jobj([(doc.field.clone(), r25_jarr([]))])
+                }
+                let .Some(.List { items }) = r25_jget(next, doc.field) else { fail r25_invalid("expected an array") }
+                let appended = Vec { items: items.clone() }
+                appended.push(value.clone())
+                let projected = doc.project(r32_jobj_set(next, doc.field, r25_jarr(appended.view_of())))?
+                let ticket = h.objects.begin_document(key, document, call, .None)?
+                if h.finish_document(ticket, projected)? is .Err(_) { fail .Released { msg: "change refused" } }
+                results.push(move projected)
+            }
+            .Read { document } => {
+                let (_, loaded) = h.read_draft(key, document)? ?? fail r25_invalid("missing document")
+                results.push(loaded.value.clone())
+            }
+            .Put { table, row } => h.put_table(key, table, row)?
+            .Start { job, args } => results.push(attempt.run(job, args)?)
+            .Member { name } => results.push(h.objects.read_member(key, name) ?? fail r25_invalid("missing member"))
+        }
+    }
+    move results
+}

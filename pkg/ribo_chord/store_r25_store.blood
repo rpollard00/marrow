@@ -84,7 +84,20 @@ pub enum R25Write {
     RawSql { sql: str }
 }
 
+struct StagedCommit {
+    seq: i64
+    next_id: i64
+    created: Vec<i64>
+    previous: Vec<R25TableRec>
+    pages: Vec<PageRun>
+    caches: Vec<(u64, R25Cache25)>
+}
+
 pub linear struct R25Store {
+    flushing: bool = false
+    staged: Option<StagedCommit> = .None
+    caches: Vec<R25Cache25> = []
+    pending_loads: Vec<CacheLoad> = Vec.new_linear()
     pub reads: R32ReadRegistry = r32_registry_new()
     pub db: marrow.cyto_sqlite.Db
     pub last_seq: i64
@@ -105,10 +118,11 @@ pub linear struct R25Store {
 
 pub fn R25Store.close(move store: R25Store) -> () needs { marrow.cyto_sqlite.SqlSys } {
     let R25Store {
-        db, last_seq: _, next_id: _, outbox_on: _, outbox_floor: _, tables: _,
+        pending_loads, db, last_seq: _, next_id: _, outbox_on: _, outbox_floor: _, tables: _,
         closed: _, export_holds: _, export_waiters, pending_commits: _, completed_tickets: _,
         next_ticket_id: _, commits_count: _, cache_registry: _, next_cache_id: _,
     } = move store
+    pending_loads.drain_with { move load => load.cancel() }
     export_waiters.drain_with { move waiter => waiter.finish(.Released) }
     db.close()
 }
@@ -925,6 +939,17 @@ pub fn r25_commit_checked(
     if writes.len() == 0u64 {
         return []
     }
+    store.stage_writes(writes)?
+    store.finish_writes()?
+}
+
+/// A writer may yield between running its reads and publishing the batch.
+/// Its transaction stays on this connection until the host settles it.
+fn R25Store.stage_writes(mut store: R25Store, writes: [R25Write])
+    needs { marrow.cyto_sqlite.SqlSys } fails { R25Err }
+{
+    if store.closed { fail .Released { msg: "store is closed" } }
+    if store.staged.is_some() || store.export_holds != 0u64 { fail .Unavailable { msg: "store queue busy" } }
     let new_docs = 0i64
     for i in 0..writes.len() {
         match writes[i] {
@@ -1001,30 +1026,49 @@ pub fn r25_commit_checked(
             fail e
         }
     }
-    match try store.db.commit() {
-        .Ok(_) => {}
+    let caches = match try store.refresh_caches(writes) {
+        .Ok(items) => items
         .Err(e) => {
             store.db.rollback()
             store.tables = prev_tables
-            fail .Storage { msg: "$e" }
+            fail e
         }
     }
-    store.last_seq = seq
-    store.next_id = cur_next_id
+    store.staged = .Some(StagedCommit {
+        seq, next_id: cur_next_id, created: move created, previous: move prev_tables,
+        pages: move runs, caches: move caches,
+    })
+}
+
+fn R25Store.finish_writes(mut store: R25Store) -> Vec<i64>
+    needs { marrow.cyto_sqlite.SqlSys } fails { R25Err }
+{
+    let .Some(step) = store.staged.clone() else { fail r25_invalid("no admitted commit") }
+    store.staged = .None
+    defer { r25_flush_pending_commits(mut store) }
+    if (try store.db.commit()) is .Err(e) {
+        store.db.rollback()
+        store.tables = move step.previous
+        fail .Storage { msg: "$e" }
+    }
+    store.last_seq = step.seq
+    store.next_id = step.next_id
     store.commits_count += 1u64
-    for run in move runs { store.reads.deliver_keys(move run) }
-    for wi in 0..writes.len() {
-        match writes[wi] {
-            .Table { table, def, state } => {
-                r25_catalog_adopt(mut store, table, def, state)
-            }
-            .Index { table, name, columns } => {
-                r25_catalog_adopt_index(mut store, table, name, columns)
-            }
-            _ => {}
+    for run in move step.pages { store.reads.deliver_keys(move run) }
+    for (index, cache) in move step.caches {
+        if index < store.caches.len() && store.caches[index].id == cache.id {
+            store.caches[index] = move cache
         }
     }
-    created
+    move step.created
+}
+
+fn R25Store.discard_writes(mut store: R25Store) needs { marrow.cyto_sqlite.SqlSys } {
+    let .Some(staged) = store.staged.clone() else { return }
+    store.db.rollback()
+    store.staged = .None
+    store.tables = move staged.previous
+    r25_flush_pending_commits(mut store)
 }
 
 const R25_MAX_SAFE_ID: i64 = 9007199254740991i64
@@ -1086,6 +1130,7 @@ fn r25_apply_write(
                 cs = "$cs\"${columns[j]}\""
             }
             r25_sql_exec(store.db, "CREATE INDEX IF NOT EXISTS \"${table}:${name}\" ON \"${table}\" ($cs);")?
+            r25_catalog_adopt_index(mut store, table, name, columns)
         }
         .Put { table, row, version, columns } => {
             let rec = match r25_store_find_table(store, table.clone()) {
@@ -2256,6 +2301,7 @@ fn r25_export_record_parts(store: R25Store, host: Option<str>) -> Vec<std.json.V
 pub fn r25_export_parts(store: R25Store, host: Option<str>) -> Vec<std.json.Value>
     needs { marrow.cyto_sqlite.SqlSys } fails { R25Err }
 {
+    if store.staged.is_some() || store.db.in_transaction() { fail .Unavailable { msg: "a write is staged" } }
     let parts: Vec<std.json.Value> = []
     parts.push(r25_manifest_part(store, host.clone()))
     let tnames: Vec<str> = []
@@ -2771,18 +2817,12 @@ fn store_cleanup_failed_import(db: marrow.cyto_sqlite.Db) -> () needs { marrow.c
 // ============================================================================
 
 pub fn r25_commit_async(mut store: R25Store, writes: [R25Write]) -> u64 needs { marrow.cyto_sqlite.SqlSys } {
-    let id = store.next_ticket_id
-    store.next_ticket_id += 1u64
+    // Zero is reserved for a write that could not obtain a ticket.
+    let id = store.allocate_ticket() ?? return 0u64
     let ws: Vec<R25Write> = []
     for i in 0..writes.len() { ws.push(r25_bind_write(writes[i])) }
-    if store.export_holds == 0u64 {
-        match try r25_commit_writes(mut store, ws.view_of()) {
-            .Ok(_) => store.completed_tickets.push(id)
-            .Err(_) => {}
-        }
-    } else {
-        store.pending_commits.push((id, ws))
-    }
+    store.pending_commits.push((id, move ws))
+    r25_flush_pending_commits(mut store)
     id
 }
 
@@ -2793,22 +2833,49 @@ pub fn r25_ticket_committed(store: R25Store, id: u64) -> bool {
     false
 }
 
+fn R25Store.allocate_ticket(mut store: R25Store) -> Option<u64> {
+    if store.next_ticket_id == std.u64.MAX { return .None }
+    let ticket = store.next_ticket_id
+    store.next_ticket_id += 1u64
+    .Some(ticket)
+}
+
 fn r25_flush_pending_commits(mut store: R25Store) -> () needs { marrow.cyto_sqlite.SqlSys } {
-    let pending: Vec<(u64, Vec<R25Write>)> = []
-    for i in 0..store.pending_commits.len() {
-        let (id, ws) = store.pending_commits[i]
-        let cp: Vec<R25Write> = []
-        for j in 0..ws.len() { cp.push(r25_bind_write(ws[j])) }
-        pending.push((id, cp))
-    }
+    store.flush_queue(.None)
+}
+
+fn R25Store.flush_queue(mut store: R25Store, live: Option<Set<u64>>) needs { marrow.cyto_sqlite.SqlSys } {
+    if store.flushing || store.export_holds != 0u64 || store.staged.is_some() { return }
+    defer { wake_exports(mut store, .None, .Retry) }
+    if store.pending_commits.is_empty() && store.pending_loads.is_empty() { return }
+    store.flushing = true
+    defer { store.flushing = false }
+    // Keep both kinds of work in ticket order. A load owns a linear reply
+    // channel, so reverse its stack once and merge it with the write tickets.
+    let loads = Vec.new_linear<CacheLoad>()
+    while (try Vec.pop_linear(mut store.pending_loads)) is .Ok(load) { loads.push_linear(move load) }
+    let writes = store.pending_commits.clone()
     store.pending_commits.clear()
-    for i in 0..pending.len() {
-        let (id, ws) = pending[i]
-        match try r25_commit_writes(mut store, ws.view_of()) {
-            .Ok(_) => store.completed_tickets.push(id)
-            .Err(_) => {}
+    let wi = 0u64
+    while wi < writes.len() || !loads.is_empty() {
+        if !loads.is_empty() && (wi == writes.len() || loads[loads.len() - 1u64].ticket < writes[wi].0) {
+            // A store-only caller can publish earlier writers, then waits for
+            // the host to validate the activation before advancing this ticket.
+            let owners = live ?? break
+            let .Ok(load) = try Vec.pop_linear(mut loads) else { break }
+            if owners.contains(load.instance) {
+                let outcome = try store.install_cache(load.table, load.spec)
+                load.finish(move outcome)
+            } else { load.cancel() }
+        } else {
+            let (ticket, batch) = writes[wi]
+            if (try r25_commit_writes(mut store, batch.view_of())).is_ok() { store.completed_tickets.push(ticket) }
+            wi += 1u64
         }
     }
+    while (try Vec.pop_linear(mut loads)) is .Ok(load) { store.pending_loads.push_linear(move load) }
+    loads.drain_with { move load => load.cancel() }
+    for i in wi..writes.len() { store.pending_commits.push(writes[i].clone()) }
 }
 
 // ============================================================================
@@ -2848,11 +2915,19 @@ fn R25ExportWait.finish(move waiter: R25ExportWait, reason: ExportWake) {
     wake.release_with { move channel => channel.release() }
 }
 
+fn R25Store.export_blocked(store: R25Store, ticket: u64) -> bool {
+    // Both queues retain ascending ticket order after a partial flush.
+    store.export_holds > 0u64
+        || (!store.pending_loads.is_empty() && store.pending_loads[0].ticket < ticket)
+        || (!store.pending_commits.is_empty() && store.pending_commits[0].0 < ticket)
+}
+
 fn wake_exports(mut store: R25Store, ticket: Option<u64>, reason: ExportWake) {
     if store.export_waiters.is_empty() { return }
     let pending = std.mem.replace(mut store.export_waiters, Vec.new_linear<R25ExportWait>())
     pending.drain_with { move waiter =>
-        if ticket.is_none() || ticket == .Some(waiter.ticket) {
+        let blocked = reason is .Retry && store.export_blocked(waiter.ticket)
+        if !blocked && (ticket.is_none() || ticket == .Some(waiter.ticket)) {
             waiter.finish(reason)
         } else {
             store.export_waiters.push_linear(move waiter)
@@ -2926,12 +3001,16 @@ pub fn r25_export_next(mut store: R25Store, mut it: R25ExportIter) -> R25ExportN
     if it.finished {
         return .Done
     }
+    if store.staged.is_some() || store.db.in_transaction() {
+        return .Failed { err: .Unavailable { msg: "a write is staged" } }
+    }
     if !it.started {
-        if store.export_holds > 0u64 {
+        if store.export_blocked(it.wait_ticket ?? store.next_ticket_id) {
             if it.waiter_index(store).is_some() { return .Waiting }
-            let ticket = store.next_ticket_id
-            store.next_ticket_id += 1u64
-            it.clear_wait()
+            let ticket = match it.wait_ticket {
+                .Some(id) => id
+                .None => store.allocate_ticket() ?? return .Failed { err: .Unavailable { msg: "store ticket space exhausted" } }
+            }
             let channel = std.sync.Channel.new<R25ExportNext>(1u64)
             store.export_waiters.push_linear(R25ExportWait {
                 ticket, wake: std.sync.Shared.new(move channel)
@@ -2957,6 +3036,7 @@ pub fn r25_export_next(mut store: R25Store, mut it: R25ExportIter) -> R25ExportN
             }
             .Err(e) => {
                 store.export_holds = 0u64
+                r25_flush_pending_commits(mut store)
                 it.finished = true
                 return .Failed { err: e }
             }
@@ -2972,7 +3052,6 @@ pub fn r25_export_next(mut store: R25Store, mut it: R25ExportIter) -> R25ExportN
     if r25_jget_str(part.clone(), "kind") == .Some("end") {
         store.export_holds = 0u64
         r25_flush_pending_commits(mut store)
-        wake_exports(mut store, .None, .Retry)
         it.finished = true
         it.parts.clear()
         it.buffered_bytes = 0u64
@@ -2996,7 +3075,6 @@ pub fn r25_export_cancel(mut store: R25Store, mut it: R25ExportIter) -> () needs
     if it.started && !it.finished && store.export_holds > 0u64 {
         store.export_holds = 0u64
         r25_flush_pending_commits(mut store)
-        wake_exports(mut store, .None, .Retry)
         it.finished = true
     }
 }
@@ -3013,7 +3091,6 @@ pub fn r25_export_return(mut store: R25Store, mut it: R25ExportIter) -> () needs
     if it.started && !it.finished && store.export_holds > 0u64 {
         store.export_holds = 0u64
         r25_flush_pending_commits(mut store)
-        wake_exports(mut store, .None, .Retry)
         it.finished = true
     }
 }
@@ -3031,6 +3108,7 @@ pub fn r25_export_wait_result(mut store: R25Store, mut it: R25ExportIter) -> R25
 
 pub fn r25_store_mark_closed(mut store: R25Store) -> () {
     wake_exports(mut store, .None, .Released)
+    store.release_caches()
     store.closed = true
     store.export_holds = 0u64
 }

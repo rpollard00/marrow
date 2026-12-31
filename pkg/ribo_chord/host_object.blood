@@ -154,6 +154,7 @@ pub struct ObjNode {
     pub reported_parked: bool = false
     pub old_instance_draining: Option<u64>
     pub old_instance_calls: u64
+    reference_calls: u64 = 0u64
     pub old_instance_deadline_ms: Option<u64>
     pub previous_close_done: bool
     pub waiting_for_prev_close: bool
@@ -206,6 +207,7 @@ pub struct HostCompute {
 }
 
 pub struct HostObjectTable {
+    storage_pending: Map<str, StorageHandover> = Map.new()
     pub reference_lists: Vec<HostReferenceList> = []
     pub routes: Map<str, HostRoute> = Map.new()
     pub principals: Map<str, str> = Map.new()
@@ -561,7 +563,7 @@ priv fn HostObjectTable.open_attempt(mut t: HostObjectTable, key: str, idx: u64)
 pub fn HostObjectTable.activate_live(mut t: HostObjectTable, key: str, natives_opened: u64, docs_opened: u64) -> bool {
     if t.computing { return false }
     let .Some(idx) = t.find_idx(key) else { return false }
-    if t.nodes[idx].phase == .Ended || t.nodes[idx].waiting_for_prev_close || t.closed { return false }
+    if t.nodes[idx].phase == .Ended || t.nodes[idx].waiting_for_prev_close || t.storage_pending.contains(key) || t.closed { return false }
     if t.nodes[idx].phase == .Live { return true }
     let instance = t.nodes[idx].instance_id
     if t.opening_instances.contains(instance) { return false }
@@ -1381,40 +1383,50 @@ pub fn HostObjectTable.reload_restart(
 /// Completes the draining old instance's teardown, unblocking the waiting successor.
 pub fn HostObjectTable.finish_old_drain(mut t: HostObjectTable, key: str) -> bool {
     let .Some(idx) = t.find_idx(key) else { return false }
+    if t.storage_pending.contains(key) || t.nodes[idx].old_instance_calls != 0u64 { return false }
+    t.close_old_drain(idx)
+}
+
+priv fn HostObjectTable.close_old_drain(mut t: HostObjectTable, idx: u64) -> bool {
     let old = t.nodes[idx].old_instance_draining ?? return false
-    t.seal_natives(old, false)
-    if t.nodes[idx].old_instance_draining != .Some(old) { return false }
+    let key = t.nodes[idx].key.clone()
+    t.nodes[idx].old_instance_draining = .None
+    t.nodes[idx].old_instance_calls = 0u64
+    t.nodes[idx].old_instance_deadline_ms = .None
+    if t.call_chain.contains("$key#$old") { t.call_chain.clear() }
+    for _ in 0..t.nodes[idx].reference_calls { t.contexts.activity.call_finished() }
+    t.nodes[idx].reference_calls = 0u64
     t.contexts.end_documents(key, "drained", "$key: reloaded")
     if t.nodes[idx].natives_open > t.nodes[idx].natives_closed {
         t.nodes[idx].natives_closed = t.nodes[idx].natives_open
         t.nodes[idx].close_order.push("natives")
     }
-    t.nodes[idx].old_instance_draining = .None
-    t.nodes[idx].old_instance_calls = 0u64
-    t.nodes[idx].old_instance_deadline_ms = .None
-    t.nodes[idx].previous_close_done = true
-    t.nodes[idx].waiting_for_prev_close = false
+    // Invalidate the old turn before calling release callbacks. Keep the
+    // activation barrier in place while those callbacks are running.
+    let successor = t.nodes[idx].instance_id
+    t.seal_natives(old, false)
+    let current = t.find_idx(key) ?? return true
+    if t.nodes[current].instance_id == successor && t.nodes[current].old_instance_draining.is_none() {
+        t.nodes[current].previous_close_done = true
+        t.nodes[current].waiting_for_prev_close = false
+    }
     true
 }
 
 /// Checks if a draining old attempt exceeded `drain_bound_ms`, detaching stuck calls.
 pub fn HostObjectTable.poll_drain_bound(mut t: HostObjectTable, now_ms: u64) -> Vec<str> {
     let forced: Vec<str> = []
-    for i in 0..t.nodes.len() {
-        match t.nodes[i].old_instance_deadline_ms {
-            .Some(dl) => {
-                if now_ms >= dl && t.nodes[i].old_instance_draining.is_some() {
-                    let key = t.nodes[i].key.clone()
-                    let _ = t.finish_old_drain(key)
-                    t.reports.push(ObjReport {
-                        kind: "drain_timeout",
-                        subject: t.nodes[i].key.clone(),
-                        detail: "old attempt forced closed",
-                    })
-                    forced.push(t.nodes[i].key.clone())
-                }
-            }
-            .None => {}
+    let keys: Vec<str> = []
+    for node in t.nodes {
+        if node.old_instance_deadline_ms is .Some(deadline) && now_ms >= deadline {
+            keys.push(node.key.clone())
+        }
+    }
+    for key in keys {
+        let i = t.find_idx(key) ?? continue
+        if t.nodes[i].old_instance_deadline_ms is .Some(deadline) && now_ms >= deadline && t.close_old_drain(i) {
+            t.reports.push(ObjReport { kind: "drain_timeout", subject: key.clone(), detail: "old attempt forced closed" })
+            forced.push(key.clone())
         }
     }
     forced
@@ -1432,6 +1444,7 @@ pub fn HostObjectTable.detach_ref_from_old(mut t: HostObjectTable, key: str, ref
 
 priv fn HostObjectTable.end_object_idx(mut t: HostObjectTable, idx: u64) -> () {
     let owner = t.nodes[idx].key.clone()
+    let _ = t.storage_pending.remove(owner)
     t.contexts.end_documents(owner, "discarded", "$owner: ended")
     t.nodes[idx].phase = .Ended
     let instance = t.nodes[idx].instance_id
@@ -1666,6 +1679,7 @@ fn HostObjectTable.apply_facets(mut table: HostObjectTable, staging: HostStaging
         let name = table.nodes[i].type_name.clone()
         let key = table.nodes[i].key.clone()
         if diff.retired_types.contains(name) {
+            let _ = table.storage_pending.remove(key)
             let _ = table.park_on_dependency(key, name, "$name is not served here")
             table.nodes[i].facet_wait = true
             continue
@@ -1705,9 +1719,16 @@ fn HostObjectTable.apply_facets(mut table: HostObjectTable, staging: HostStaging
         let now = table.now_ms
         let _ = table.reload_restart(key, .Restart, refused.view_of(), [], now)
         table.nodes[i].waiting_service = move barrier
-        if table.nodes[i].old_instance_calls == 0u64 && table.nodes[i].waiting_service.is_none() {
-            let _ = table.finish_old_drain(key)
-            if table.nodes[i].phase == .Loading { let _ = table.activate_live(key, 0u64, 0u64) }
+        let _ = table.storage_pending.remove(key)
+        if hs_plugin_by_name(staging.plugins, spec.plugin) is .Some(pi) {
+            if staging.plugins[pi].object_label == name && staging.plugins[pi].storage is .Some(factory) {
+                let old = table.nodes[i].old_instance_draining ?? continue
+                table.storage_pending.insert(key.clone(), StorageHandover { predecessor: old, factory: factory.clone() })
+                continue
+            }
+        }
+        if table.nodes[i].waiting_service.is_none() && table.finish_old_drain(key) && table.nodes[i].phase == .Loading {
+            let _ = table.activate_live(key, 0u64, 0u64)
         }
     }
 }

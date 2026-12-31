@@ -1,0 +1,296 @@
+namespace marrow.ribo_chord
+
+priv fn mb5_load(mut host: HostRuntime, ready: std.sync.WaitFlag, settle: fn(mut HostRuntime) -> ())
+    -> Result<u64, R25Err> needs { marrow.cyto_sqlite.SqlSys, std.tasks.Tasks } fails { R25Err, ChordError }
+{
+    let links = r25_links_def()?
+    let table = "app.store:links"
+    r25_store_table_in(mut host.store, links, table, "ready")?
+    let (_, _, _) = host.objects.get_object("app.store", "", false, "guest", 1u64, 0u64, 0u64)?
+    let first = r25_link_row("w", "a", "p/", 1i64, true)
+    host.store.stage_writes([r25_put_row_write(table, links, first)])?
+    let before = host.store.last_seq
+    let load = host.load_cache("app.store:", table, r25_cache_spec())?
+    defer load.release_with { move channel => channel.release() }
+    assert host.store.cache_registry.is_empty()
+    let outcome = scope {
+        let waiting = fork {
+            load.with { channel =>
+                ready.notify_all()
+                channel.recv_timeout(5_000_000_000u64)
+            }
+        }
+        assert ready.wait_timeout(5_000_000_000u64)
+        settle(mut host)
+        assert (try host.store.finish_writes()).is_ok()
+        host.flush_storage_queue()
+        std.tasks.Task.join(move waiting)
+    }
+    assert host.store.last_seq == before + 1i64
+    assert host.store.pending_loads.is_empty()
+    let .Ok(.Ok(result)) = outcome else { fail r25_invalid("no load result") }
+    result.clone()
+}
+
+test "cache [#18084] load waits behind the admitted commit and follows ordinary writes" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, std.tasks.PoolTasks } {
+        let host = HostRuntime.open(":memory:", false, [], [], 100u64)?
+        defer host.close()
+        let ready = std.sync.WaitFlag.new()
+        defer ready.close()
+        let result = mb5_load(mut host, ready) { current =>
+            assert current.store.cache_registry.is_empty() && current.store.pending_loads.len() == 1u64
+        }?
+        let .Ok(id) = result else { assert false; return }
+        let table = "app.store:links"
+        assert r25_store_cache_id(host.store, table) == .Some(id)
+        assert r25_cache_rows(host.store.caches[0])?.len() == 1u64
+        assert r25_cache_get(host.store.caches[0], r25_link_key("w", "a"))?.is_some()
+        let second = r25_link_row("w", "b", "p/", 2i64, true)
+        r25_table_put(mut host.store, table, second)?
+        assert host.store.caches[0].id == id && host.store.caches[0].loaded_rows == 1u64
+        assert r25_cache_rows(host.store.caches[0])?.len() == 2u64
+        assert r25_cache_get(host.store.caches[0], r25_link_key("w", "b"))?.is_some()
+        r25_table_delete_key(mut host.store, table, r25_link_key("w", "a"))?
+        assert r25_cache_rows(host.store.caches[0])?.len() == 1u64
+    }
+}
+
+test "cache [#14877] ending one activation during a queued load leaves no registration" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, std.tasks.PoolTasks } {
+        let host = HostRuntime.open(":memory:", false, [], [], 100u64)?
+        defer host.close()
+        let ready = std.sync.WaitFlag.new()
+        defer ready.close()
+        let result = mb5_load(mut host, ready) { current =>
+            assert current.store.cache_registry.is_empty() && current.store.pending_loads.len() == 1u64
+            let ref = current.objects.nodes[0].refs[0].ref_id
+            let instance = current.objects.nodes[0].instance_id
+            assert current.objects.release_ref("app.store:", ref, 0u64)
+            assert current.objects.nodes[0].phase == .Ended && !current.objects.closed
+            let .Ok((_, successor, _)) = try current.objects.get_object("app.store", "", false, "guest", 1u64, 0u64, 0u64) else {
+                assert false
+                return
+            }
+            assert successor != instance
+            assert current.objects.activate_live("app.store:", 0u64, 0u64)
+        }?
+        assert result is .Err(.Released { .. })
+        assert !host.objects.closed && host.store.caches.is_empty() && host.store.cache_registry.is_empty()
+    }
+}
+
+test "read [#18332] a page retired between its SQL run and commit receives that final result once" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys } {
+        let store = r25_store_open(":memory:", false)?
+        defer store.close()
+        let notes = r25_res(r25_define_table("notes", 1u64, [("id", r25_c_int()), ("text", r25_c_str())], ["id"], []))?
+        r25_store_table_in(mut store, notes, "notes", "ready")?
+        let table = r28t_rp_def("notes", [("id", .Int), ("text", .Str)], ["id"], [])
+        let bindings = RpBindingMap.new()
+        let plan = r26_rp_compile(RpQuery.new(table), bindings)?
+        let range = RpRange { after: .None, through: .None, limit: 5i64 }
+        let id = store.open_key_page(1u64, plan, range, bindings)?
+        let row = r25_jobj([("id", r25_int(1i64)), ("text", r25_str("t"))])
+        store.stage_writes([r25_put_row_write("notes", notes, row)])?
+        assert store.reads.queries[0].keys.is_empty()
+        r32_reg_close_query(mut store.reads, id)
+        assert r32_reg_on_table_count(store.reads, "notes") == 0u64
+        let _ = store.finish_writes()?
+        assert store.reads.queries[0].keys == ["1"]
+        r25_table_put(mut store, "notes", r25_jobj([("id", r25_int(2i64)), ("text", r25_str("u"))]))?
+        assert store.reads.queries[0].keys == ["1"] && store.reads.queries[0].runs.len() == 2u64
+    }
+}
+
+test "a cache queued between two writers sees the first in its snapshot and the second as a change" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys } {
+        let h = HostRuntime.open(":memory:", false, [], [], 100u64)?
+        defer h.close()
+        let links = r25_links_def()?
+        let table = "app.store:links"
+        r25_store_table_in(mut h.store, links, table, "ready")?
+        let _ = h.objects.get_object("app.store", "", true, "guest", 1u64, 0u64, 0u64)?
+        let hold = R25ExportIter.new(.None)
+        assert r25_export_next(mut h.store, mut hold) is .Part { .. }
+        let a = r25_put_row_write(table, links, r25_link_row("w", "a", "p/", 1i64, true))
+        let b = r25_put_row_write(table, links, r25_link_row("w", "b", "p/", 2i64, true))
+        let before = r25_commit_async(mut h.store, [a])
+        let result = h.load_cache("app.store:", table, r25_cache_spec())?
+        defer result.release_with { move channel => channel.release() }
+        let after = r25_commit_async(mut h.store, [b])
+        assert h.store.cache_registry.is_empty()
+        r25_export_return(mut h.store, mut hold)
+        h.flush_storage_queue()
+        assert result.with { ch => ch.try_recv() } is .Ok(.Ok(_))
+        assert r25_ticket_committed(h.store, before) && r25_ticket_committed(h.store, after)
+        assert h.store.caches[0].loaded_rows == 1u64 && h.store.caches[0].rows.len() == 2u64
+        assert h.store.caches[0].feed_batches.len() == 1u64 && h.store.caches[0].feed_batches[0][0].thing == "b"
+    }
+}
+
+test "exports wait for an earlier cache load and write before taking a snapshot" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys } {
+        let host = HostRuntime.open(":memory:", false, [], [], 100u64)?
+        defer host.close()
+        let links = r25_links_def()?
+        let table = "app.store:links"
+        r25_store_table_in(mut host.store, links, table, "ready")?
+        let _ = host.objects.get_object("app.store", "", true, "guest", 1u64, 0u64, 0u64)?
+        let first = R25ExportIter.new(.None)
+        assert r25_export_next(mut host.store, mut first) is .Part { .. }
+        let load = host.load_cache("app.store:", table, r25_cache_spec())?
+        defer load.release_with { move channel => channel.release() }
+        let row = r25_link_row("w", "queued", "p/", 1i64, true)
+        let write = r25_commit_async(mut host.store, [r25_put_row_write(table, links, row)])
+        let second = R25ExportIter.new(.None)
+        assert r25_export_next(mut host.store, mut second) is .Waiting
+        let wake = host.store.export_waiters[0].wake.share()
+        defer wake.release_with { move channel => channel.release() }
+
+        r25_export_return(mut host.store, mut first)
+        assert host.store.export_holds == 0u64
+        assert load.with { ch => ch.try_recv() }.is_err()
+        assert !r25_ticket_committed(host.store, write)
+        assert wake.with { ch => ch.try_recv() }.is_err()
+        assert r25_export_wait_result(mut host.store, mut second) is .Waiting
+        assert !second.started && second.parts.is_empty()
+        let third = R25ExportIter.new(.None)
+        assert r25_export_next(mut host.store, mut third) is .Waiting
+        assert !third.started && third.parts.is_empty()
+
+        host.flush_storage_queue()
+        assert load.with { ch => ch.try_recv() } is .Ok(.Ok(_))
+        assert r25_ticket_committed(host.store, write)
+        assert wake.with { ch => ch.try_recv() } is .Ok(.Waiting)
+        assert r25_export_wait_result(mut host.store, mut second) is .Part { .. }
+        assert second.parts.any { part =>
+            r25_jget_str(part, "kind") == .Some("put") &&
+            r25_jget_str(part, "table") == .Some(table.clone()) &&
+            r25_jget_str(r25_jget(part, "row") ?? .Null, "thing") == .Some("queued")
+        }
+        r25_export_return(mut host.store, mut second)
+        r25_export_return(mut host.store, mut third)
+    }
+}
+
+test "detaching a host commits a write behind a canceled cache load and wakes the waiting export" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys } {
+        let host = HostRuntime.open(":memory:", false, [], [], 100u64)?
+        errdefer host.close()
+        let links = r25_links_def()?
+        let table = "app.store:links"
+        r25_store_table_in(mut host.store, links, table, "ready")?
+        let _ = host.objects.get_object("app.store", "", true, "guest", 1u64, 0u64, 0u64)?
+        let first = R25ExportIter.new(.None)
+        assert r25_export_next(mut host.store, mut first) is .Part { .. }
+        let load = host.load_cache("app.store:", table, r25_cache_spec())?
+        defer load.release_with { move ch => ch.release() }
+        let row = r25_link_row("w", "queued", "p/", 1i64, true)
+        let write = r25_commit_async(mut host.store, [r25_put_row_write(table, links, row)])
+        let second = R25ExportIter.new(.None)
+        assert r25_export_next(mut host.store, mut second) is .Waiting
+        let wake = host.store.export_waiters[0].wake.share()
+        defer wake.release_with { move ch => ch.release() }
+
+        r25_export_return(mut host.store, mut first)
+        assert host.store.export_holds == 0u64
+        assert !r25_ticket_committed(host.store, write)
+        assert wake.with { ch => ch.try_recv() }.is_err()
+
+        let store = host.detach_store()
+        defer store.close()
+        assert load.with { ch => ch.try_recv() } is .Ok(.Err(.Released { .. }))
+        assert r25_ticket_committed(store, write)
+        assert wake.with { ch => ch.try_recv() } is .Ok(.Waiting)
+        assert r25_export_wait_result(mut store, mut second) is .Part { .. }
+        assert second.parts.any { part =>
+            r25_jget_str(part, "kind") == .Some("put") &&
+            r25_jget_str(part, "table") == .Some(table.clone()) &&
+            r25_jget_str(r25_jget(part, "row") ?? .Null, "thing") == .Some("queued")
+        }
+        r25_export_return(mut store, mut second)
+    }
+}
+
+test "detaching a host wakes an export behind a canceled cache load with no writes queued" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys } {
+        let host = HostRuntime.open(":memory:", false, [], [], 100u64)?
+        errdefer host.close()
+        let links = r25_links_def()?
+        let table = "app.store:links"
+        r25_store_table_in(mut host.store, links, table, "ready")?
+        let _ = host.objects.get_object("app.store", "", true, "guest", 1u64, 0u64, 0u64)?
+        let first = R25ExportIter.new(.None)
+        assert r25_export_next(mut host.store, mut first) is .Part { .. }
+        let load = host.load_cache("app.store:", table, r25_cache_spec())?
+        defer load.release_with { move ch => ch.release() }
+        let second = R25ExportIter.new(.None)
+        assert r25_export_next(mut host.store, mut second) is .Waiting
+        let wake = host.store.export_waiters[0].wake.share()
+        defer wake.release_with { move ch => ch.release() }
+
+        r25_export_return(mut host.store, mut first)
+        assert host.store.export_holds == 0u64 && host.store.pending_commits.is_empty()
+        assert wake.with { ch => ch.try_recv() }.is_err()
+
+        let store = host.detach_store()
+        defer store.close()
+        assert load.with { ch => ch.try_recv() } is .Ok(.Err(.Released { .. }))
+        assert wake.with { ch => ch.try_recv() } is .Ok(.Waiting)
+        assert r25_export_wait_result(mut store, mut second) is .Part { .. }
+        r25_export_return(mut store, mut second)
+    }
+}
+
+test "an archive cannot capture a staged write before it commits" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys } {
+        let store = r25_store_open(":memory:", false)?
+        defer store.close()
+        let links = r25_links_def()?
+        r25_store_table_in(mut store, links, "links", "ready")?
+        let row = r25_link_row("w", "a", "p/", 1i64, true)
+        store.stage_writes([r25_put_row_write("links", links, row)])?
+        assert r25_table_get(store, "links", r25_link_key("w", "a"))?.is_some()
+        let it = R25ExportIter.new(.None)
+        assert r25_export_next(mut store, mut it) is .Failed { err: .Unavailable { .. } }
+        assert !it.started && it.parts.is_empty() && store.export_holds == 0u64
+        assert (try r25_export_parts(store, .None)) is .Err(.Unavailable { .. })
+        store.discard_writes()
+        assert r25_export_next(mut store, mut it) is .Part { .. }
+        assert !it.parts.any { part => r25_jget_str(part, "kind") == .Some("put") }
+        r25_export_return(mut store, mut it)
+    }
+}
+
+test "cache and export queue allocation checks the ticket limit" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys } {
+        let host = HostRuntime.open(":memory:", false, [], [], 100u64)?
+        defer host.close()
+        let links = r25_links_def()?
+        let table = "app.store:links"
+        r25_store_table_in(mut host.store, links, table, "ready")?
+        let _ = host.objects.get_object("app.store", "", true, "guest", 1u64, 0u64, 0u64)?
+        let hold = R25ExportIter.new(.None)
+        assert r25_export_next(mut host.store, mut hold) is .Part { .. }
+        host.store.next_ticket_id = std.u64.MAX - 1u64
+        let load = host.load_cache("app.store:", table, r25_cache_spec())?
+        defer load.release_with { move ch => ch.release() }
+        assert host.store.pending_loads[0].ticket == std.u64.MAX - 1u64
+        match try host.load_cache("app.store:", table, r25_cache_spec()) {
+            .Ok(unexpected) => {
+                unexpected.release_with { move ch => ch.release() }
+                assert false
+            }
+            .Err(err) => assert err is .Unavailable { .. }
+        }
+        let waiter = R25ExportIter.new(.None)
+        assert r25_export_next(mut host.store, mut waiter) is .Failed { err: .Unavailable { .. } }
+        assert r25_commit_async(mut host.store, []) == 0u64
+        assert host.store.next_ticket_id == std.u64.MAX && host.store.pending_loads.len() == 1u64
+        assert host.store.export_waiters.is_empty() && host.store.pending_commits.is_empty()
+        r25_export_return(mut host.store, mut hold)
+        host.flush_storage_queue()
+        assert load.with { ch => ch.try_recv() } is .Ok(.Ok(_))
+    }
+}
