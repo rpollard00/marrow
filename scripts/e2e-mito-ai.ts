@@ -5766,15 +5766,15 @@ async function main() {
     // registry & store filtering, OpenRouter vision/cost, cache/abort/llama)
     // ======================================================================
 
-    await runScenario("175a. auth print-bearer-token --no-refresh rejects expired OAuth credential", async (env) => {
+    await runScenario("175a. auth print-bearer-token --no-refresh prints stored expired OAuth token", async (env) => {
       const auth = join(env.agentDir, "auth.json");
       writeFileSync(auth, JSON.stringify({
         radius: { type: "oauth", access: "expired-tok", refresh: "ref-tok", expires: 1, gateway: mock.origin },
       }));
       const res = await runMito(bin, ["auth", "print-bearer-token", "--provider", "radius", "--no-refresh"], env);
-      const out = res.stdout + res.stderr;
-      assert(res.code !== 0 && mock.requests.length === 0 && out.toLowerCase().includes("expired"), out);
-      return "rejected expired OAuth token without contacting token endpoint";
+      assert(res.code === 0 && res.stdout.trim() === "expired-tok" && mock.requests.length === 0,
+        res.stderr || res.stdout);
+      return "printed the stored OAuth token without contacting the token endpoint";
     }, routed("radius"));
 
     await runScenario("175b. auth print-bearer-token --min-expiry 2h triggers refresh when expiring in 1h", async (env) => {
@@ -5860,14 +5860,16 @@ async function main() {
       return "reported ready OAuth status without leaking token";
     }, routed("radius"));
 
-    await runScenario("176e. auth check --provider radius --no-refresh --json reports expired OAuth", async (env) => {
+    await runScenario("176e. auth check --provider radius --no-refresh --json reports stored expired OAuth as ready", async (env) => {
       writeFileSync(join(env.agentDir, "auth.json"), JSON.stringify({
         radius: { type: "oauth", access: "exp-rad", refresh: "ref-rad", expires: 1, gateway: mock.origin },
       }));
       const res = await runMito(bin, ["auth", "check", "--provider", "radius", "--no-refresh", "--json"], env);
-      assert(res.code !== 0 && res.stdout.includes("radius") && res.stdout.toLowerCase().includes("expired") &&
-        mock.requests.length === 0, res.stderr || res.stdout);
-      return "reported expired OAuth status with non-zero exit";
+      assert(res.code === 0, res.stderr || res.stdout);
+      const status = JSON.parse(res.stdout);
+      assert(status.status === "ready" && status.provider === "radius" && status.authType === "oauth" &&
+        !res.stdout.includes("exp-rad") && mock.requests.length === 0, res.stdout);
+      return "reported ready OAuth status without refreshing or exposing the token";
     }, routed("radius"));
 
     for (const [label, api, expected] of [
