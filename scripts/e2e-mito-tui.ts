@@ -1379,7 +1379,8 @@ async function launchMito(
 ): Promise<PtySession> {
   const sess = new PtySession(
     bin,
-    ["--provider", "local", "--model", "mock-model", "--no-approve", ...extraArgs],
+    ["--provider", "local", "--model", "mock-model",
+      ...(extraArgs.includes("--no-approve") ? [] : ["--no-approve"]), ...extraArgs],
     env.cwd,
     env.env,
     cols,
@@ -1694,12 +1695,12 @@ async function main() {
         await s.write(KEY.CTRL_UNDERSCORE); // restores "drop"
         await s.write(" extra");
         await sleep(60);
-        await s.write(KEY.CTRL_MINUS_CSI_U); // undoes coalesced "extra" (space starts its own undo entry)
+        await s.write(KEY.CTRL_MINUS_CSI_U); // undoes the space and "extra" together
         await s.write(KEY.ENTER);
         const req = await mock.waitForRequestCount(1);
-        assert(req.userText === "keep drop ", `expected exact "keep drop ", got ${JSON.stringify(req.userText)}`);
+        assert(req.userText === "keep drop", `expected exact "keep drop", got ${JSON.stringify(req.userText)}`);
         await s.waitForText("ACK_UNDO");
-        return "Ctrl+_ and CSI-u Ctrl+- undo OK (exact trailing space preserved)";
+        return "Ctrl+_ and CSI-u Ctrl+- undo OK (space grouped with the following word)";
       } finally {
         await s.killAndClose();
       }

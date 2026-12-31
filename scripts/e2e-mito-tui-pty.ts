@@ -618,7 +618,7 @@ await live("manager.mcp.disabled", async s => {
   await openMenu(s, "/mcp", "MCP servers");
   await s.see("→ srv00  disabled");
   s.send("\r" + up + "\r");
-  await s.see("Enable srv00 in mcp.json");
+  await s.see("Run /mcp enable srv00 to connect for this session.");
 }, { mcp: "many" });
 
 await live("manager.mcp.paging", async s => {
@@ -1472,6 +1472,235 @@ for (const [name, steps] of modelInputCases) {
     await s.gone("Model Selector");
   });
 }
+
+// These widths exclude the fullscreen composer's four gutter and padding cells.
+for (const [name, width, chunks] of [
+  ["space-at-margin [#24875]", 12, ["hello world ", "test"]],
+  ["word-fits-next-row [#24877]", 12, ["      ", "aaaaaaaaaaaa"]],
+  ["word-and-spaces-overflow [#24880]", 30, ["Lorem ipsum dolor sit ", "amet," + " ".repeat(15), "consectetur"]],
+  ["spaces-fill-wrapped-row [#24881]", 30, ["Lorem ipsum dolor sit ", "amet," + " ".repeat(25), "consectetur"]],
+] as const) {
+  await liveEditor("live-candidate.editor.wrap." + name, {}, async (s, f) => {
+    s.resize(width + 4, 36);
+    s.send(chunks.join(""));
+    const expected = chunks.map((chunk, i) => ((i === 0 ? " > " : "   ") + chunk).trimEnd());
+    await until(() => {
+      const rows = s.read().split("\n");
+      const bottomBorder = rows.length - 4;
+      const editor = rows.slice(bottomBorder - expected.length, bottomBorder);
+      return rows[bottomBorder] === "─".repeat(width + 4) &&
+        editor.every((row, i) => row === expected[i]) ? "matched editor rows" : rows.join("\n");
+    }, "matched editor rows");
+    s.send("\x03");
+    await s.see("Message mito");
+    assert.equal(f.calls(), 0);
+  });
+}
+
+await liveEditor("live-candidate.editor.centered-scroll-indicators [#24858]", {}, async (s, f) => {
+  s.resize(40, 36);
+  s.send(Array.from({ length: 20 }, (_, i) => "line " + i).join(csi + "13;2u"));
+  await s.see("line 19");
+  s.send(up.repeat(10));
+  const top = "─".repeat(15) + " ↑ 2 more " + "─".repeat(15);
+  const bottom = "─".repeat(14) + " ↓ 10 more " + "─".repeat(15);
+  const grid = await s.see(bottom);
+  assert(grid.split("\n").includes(top), grid);
+  s.send("\x03");
+  await s.see("Message mito");
+  assert.equal(f.calls(), 0);
+});
+
+await liveEditor("live-candidate.editor.cursor-after-wide-cell [#24865]", {}, async (s, f) => {
+  s.send("A✅B");
+  await s.see("> A✅B");
+  assert.equal(s.cursorColumn(), 7);
+  s.send("!");
+  await s.see("> A✅B!");
+  s.send("\x03");
+  await s.see("Message mito");
+  assert.equal(f.calls(), 0);
+});
+
+await liveEditor("live-candidate.editor.migrates-legacy-keybindings [#19940]", {
+  keys: { cursorUp: ["up", "ctrl+p"], expandTools: ["ctrl+x"] },
+}, async (s, f) => {
+  const keys = join(f.env.PI_CODING_AGENT_DIR, "keybindings.json");
+  assert.deepEqual(JSON.parse(readFileSync(keys, "utf8")), {
+    "tui.editor.cursorUp": ["up", "ctrl+p"], "app.tools.expand": ["ctrl+x"],
+  });
+  s.send(paste("first\nsecond") + up + "!");
+  await s.see("> first!");
+  s.send("\x03");
+  await s.see("Message mito");
+});
+
+await liveEditor("live-candidate.editor.prefers-namespaced-keybinding [#19941]", {
+  keys: { expandTools: ["ctrl+x"], "app.tools.expand": ["ctrl+y"] },
+  turns: [{ name: "read", args: { path: "sample.txt" } }, "Read completed"],
+}, async (s, f) => {
+  assert.deepEqual(JSON.parse(readFileSync(join(f.env.PI_CODING_AGENT_DIR, "keybindings.json"), "utf8")), {
+    "app.tools.expand": ["ctrl+y"],
+  });
+  s.send("read the sample\r");
+  await s.see("Read completed");
+  s.send("\x18!");
+  const before = await s.see("> !");
+  assert(!before.includes("END-OF-FILE"), before);
+  s.send("\x19");
+  await s.see("END-OF-FILE");
+  s.send("\x03");
+  await s.see("Message mito");
+});
+
+for (const [name, input, expected] of [
+  ["raw-backspace [#25139]", "one two\x7f\x08!", "one t!"],
+  ["kitty-cyrillic-base-layout [#25154]", "discard" + csi + "1089::99;5u" + "kept", "kept"],
+  ["kitty-key-without-base-layout [#25157]", "discard" + csi + "99;5u" + "kept", "kept"],
+  ["kitty-unsupported-modifiers [#25159]", "kept" + csi + "99;17u" + "!", "kept!"],
+] as const) {
+  await liveEditor("live-candidate.terminal.input." + name, {
+    env: { WT_SESSION: "" },
+  }, async (s, f) => {
+    s.send(input);
+    const output = await s.see("> " + expected);
+    assert(editorRows(s).includes("> " + expected), output);
+    assert.equal(f.calls(), 0);
+    s.send("\x03");
+    await s.see("Message mito");
+  });
+}
+
+for (const [name, sequence, key] of [
+  ["kitty-symbol-beats-base-layout [#25156]", csi + "47::91;5u", "ctrl+/"],
+  ["kitty-uppercase-shift-binding [#25158]", csi + "69;2u", "shift+e"],
+] as const) {
+  await liveEditor("live-candidate.terminal.input." + name, {
+    keys: { "app.model.select": [key] },
+  }, async (s, f) => {
+    s.send(csi + "?1u" + sequence);
+    await s.see("Model Selector");
+    s.send(esc);
+    await s.gone("Model Selector");
+    assert.equal(f.calls(), 0);
+  });
+}
+
+await liveEditor("live-candidate.terminal.lone-escape-dispatch [#25487]", {
+  turns: ["Escape then Enter handled"],
+}, async (s, f) => {
+  s.send("keep draft\x0c");
+  await s.see("Model Selector");
+  s.send(esc);
+  await s.gone("Model Selector");
+  await s.see("> keep draft");
+  assert.equal(f.calls(), 0);
+  s.send("\r");
+  await s.see("Escape then Enter handled");
+  assert.equal(f.calls(), 1);
+});
+
+await liveEditor("live-candidate.editor.selector-keeps-default-cursor-binding [#25100]", {
+  keys: { "tui.select.up": ["up", "ctrl+p"], "tui.select.down": ["down", "ctrl+n"] },
+  mcp: "many",
+}, async (s, f) => {
+  await openMenu(s, "/mcp", "MCP servers");
+  await s.see("→ srv00");
+  s.send("\x0e");
+  await s.see("→ srv01");
+  s.send("\x10");
+  await s.see("→ srv00");
+  s.send(esc);
+  await s.gone("MCP servers");
+  s.send(paste("first\nsecond") + up + "!");
+  await s.see("> first!");
+  s.send("\x03");
+  await s.see("Message mito");
+  assert.equal(f.calls(), 0);
+});
+
+await direct("live-candidate.terminal.color-query-batch [#25555]", {
+  theme: "system", turns: ["REPLIES-CONSUMED"],
+}, async p => {
+  const palette = Array.from({ length: 16 }, (_, i) => esc + "]4;" + i);
+  const queryBatch = esc + "]10;?\x07" + query + palette.map(slot => slot + ";?\x07").join("") + csi + "c";
+  await p.see(queryBatch);
+  p.send(esc + "]10;#ffffff\x07" + esc + "]11;rgb:0000/0000/0000" + esc + "\\" +
+    palette.map(slot => slot + ";#000000\x07").join("") + csi + "?62;22c" + "color input");
+  await until(() => p.raw().replaceAll(/\x1b\[[0-9;]*m/g, ""), "> color input" + csi + "K");
+  p.send("\r");
+  await p.see("REPLIES-CONSUMED");
+  await p.quit();
+});
+
+const dockTranscript = Array.from({ length: 50 }, (_, i) => "viewport-row-" + i).join("\n\n");
+
+await liveEditor("live-candidate.fullscreen.fixed-dock-while-scrolling [#25705]", {
+  turns: [dockTranscript],
+}, async (s, f) => {
+  s.send("populate viewport\r");
+  await s.see("viewport-row-49");
+  s.send("draft remains in dock");
+  const grid = await s.see("> draft remains in dock");
+  const dock = grid.split("\n").slice(-6);
+  s.send(wheel(64, s.row("local/probe")));
+  await s.gone("viewport-row-49");
+  assert.deepEqual(s.read().split("\n").slice(-6), dock);
+  s.send(wheel(65, s.row("local/probe")));
+  await s.see("viewport-row-49");
+  assert.deepEqual(s.read().split("\n").slice(-6), dock);
+  assert.equal(f.calls(), 1);
+  s.send("\x03");
+  await s.see("Message mito");
+});
+
+await liveEditor("live-candidate.fullscreen.focused-list-consumes-page-keys [#25772]", {
+  turns: [dockTranscript], mcp: "many",
+}, async (s, f) => {
+  s.send("populate viewport\r");
+  await s.see("viewport-row-49");
+  await openMenu(s, "/mcp", "MCP servers");
+  await s.see("→ srv00");
+  const transcriptRows = () => s.read().split("\n").filter(row => row.includes("viewport-row-"));
+  const before = transcriptRows();
+  assert(before.length > 0);
+  s.send(csi + "6~" + csi + "1;5H");
+  await s.see("→ srv12");
+  assert.deepEqual(transcriptRows(), before);
+  s.send(esc);
+  await s.gone("MCP servers");
+  assert.equal(f.calls(), 1);
+});
+
+await direct("live-candidate.fullscreen.external-editor-transcript-and-draft [#19929]", {
+  env: { VISUAL: "probe-editor" },
+  clipboard: { "probe-editor": [
+    'case "$(cat "$1")" in',
+    '  "initial draft") printf "FIRST-EDIT" > "$1" ;;',
+    '  "FIRST-EDIT") printf "second edit" > "$1" ;;',
+    '  *) exit 1 ;;',
+    'esac',
+  ].join("\n") },
+  turns: [dockTranscript],
+}, async p => {
+  p.send("populate viewport\r");
+  await p.see("viewport-row-49");
+  p.send("initial draft");
+  await p.see("initial draft");
+  for (const draft of ["FIRST-EDIT", "second edit"]) {
+    const before = p.raw().length;
+    p.send("\x07");
+    await until(() => p.raw().slice(before), draft);
+    const output = p.raw().slice(before);
+    const leave = output.indexOf(csi + "?1049l");
+    const enter = output.indexOf(csi + "?1049h", leave + 1);
+    assert(leave >= 0 && enter > leave && output.indexOf(draft, enter) > enter, output);
+    assert.deepEqual(output.slice(0, leave).match(/viewport-row-\d+/g),
+      Array.from({ length: 50 }, (_, i) => "viewport-row-" + i));
+  }
+  p.send("\x03");
+  await p.quit();
+});
 
 assert(passed + failed > 0, "filter matched no tests");
 console.log("[e2e-mito-tui-pty] " + passed + " passed, " + failed + " failed, 0 skipped (" + (passed + failed) + " total)");
