@@ -2759,14 +2759,14 @@ async function withTimedRpc(fixture: CliFixture, test: (rpc: Rpc) => Promise<voi
   }
 }
 
-await cliScenario("[#19082] -n persists the display name of the selected session", async (fixture) => {
+await cliScenario("-n persists the display name of the selected session", async (fixture) => {
   const run = await runParityCli(fixture, ["--print", ...modelArgs, "--session", fixture.session, "-n", "my-session", "hello"]);
   assert.equal(run.code, 0, run.stderr);
   const names = entriesOnDisk(fixture.session).filter((entry) => entry.type === "session_info");
   assert.deepEqual(names.map((entry) => (entry as Entry & { name: string }).name), ["my-session"]);
 });
 
-await cliScenario("[#19087] --no-session keeps the prompt and response in memory", async (fixture) => {
+await cliScenario("--no-session keeps the prompt and response in memory", async (fixture) => {
   const run = await runParityCli(fixture, [...printArgs, "keep this in memory"]);
   assert.equal(run.code, 0, run.stderr);
   assert.equal(run.stdout.trim(), "loopback reply");
@@ -2923,7 +2923,7 @@ async function jsonTextRun(fixture: CliFixture, chunks: string[]) {
   return updates;
 }
 
-await cliScenario("[#21751] JSON delta-only updates grow linearly with streamed reply size", async (fixture) => {
+await cliScenario("JSON delta-only updates grow linearly with streamed reply size", async (fixture) => {
   const measure = async (count: number) => {
     const updates = await jsonTextRun(fixture, Array(count).fill("x".repeat(100)));
     return updates.reduce((bytes, event) => bytes + Buffer.byteLength(JSON.stringify(event)), 0);
@@ -2948,13 +2948,13 @@ await cliScenario("[#21586] resumed thinking clamps to the model without replaci
   });
 });
 
-await cliScenario("[#19066] --system-prompt supplies the provider system prompt", async (fixture) => {
+await cliScenario("--system-prompt supplies the provider system prompt", async (fixture) => {
   const run = await runParityCli(fixture, [...printArgs, "--system-prompt", "You are a helpful assistant", "hello"]);
   assert.equal(run.code, 0, run.stderr);
   assert.equal(wireSystemPrompt(fixture), `You are a helpful assistant\n\n<cwd>\n${fixture.root}\n</cwd>`);
 });
 
-await cliScenario("[#19067] --append-system-prompt retains the normal prompt and appends the given text", async (fixture) => {
+await cliScenario("--append-system-prompt retains the normal prompt and appends the given text", async (fixture) => {
   writeFileSync(join(fixture.agentDir, "SYSTEM.md"), "Fixture base instructions");
   const run = await runParityCli(fixture, [...printArgs, "--append-system-prompt", "Additional context", "hello"]);
   assert.equal(run.code, 0, run.stderr);
@@ -2962,7 +2962,7 @@ await cliScenario("[#19067] --append-system-prompt retains the normal prompt and
   assert.equal(system, `Fixture base instructions\n\n<addendum>\nAdditional context\n</addendum>\n\n<cwd>\n${fixture.root}\n</cwd>`);
 });
 
-await cliScenario("[#19128] the -xt shorthand excludes both named tools from the provider request", async (fixture) => {
+await cliScenario("the -xt shorthand excludes both named tools from the provider request", async (fixture) => {
   const run = await runParityCli(fixture, ["--print", ...modelArgs, "--no-session",
     "--tools", "read,bash,write", "-xt", "read,bash", "hello"]);
   assert.equal(run.code, 0, run.stderr);

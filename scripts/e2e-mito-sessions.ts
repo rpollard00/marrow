@@ -8169,7 +8169,7 @@ async function main() {
       return "the missing content normalized to an empty list on disk and in RPC without stopping the provider loop";
     });
 
-    await runScenario("[#21567] A null assistant content replacement is normalized before storage", async env => {
+    await runScenario("A null assistant content replacement is normalized before storage", async env => {
       const source = `
         export default pi => pi.on("message_end", event => event.message.role === "assistant"
           ? { message: { ...event.message, content: null } }
