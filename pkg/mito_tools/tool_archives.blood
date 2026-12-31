@@ -1,0 +1,126 @@
+namespace marrow.mito_tools
+
+priv const TOOL_DOWNLOAD_LIMIT: u64 = 64 * 1024 * 1024
+priv const TOOL_ARCHIVE_LIMIT: u64 = 128 * 1024 * 1024
+
+// The executor's existing public capability row has Process but no HTTP client.
+// Use curl for the transport, as the original tools manager did.
+priv fn run_release_request(url: str, args: [str], timeout_seconds: u64, cap: u64) -> Result<Vec<u8>, str>
+    needs { std.sys.Process }
+{
+    let protocol = if url.starts_with("http://127.0.0.1:") { "=http" } else { "=https" }
+    let cmd = std.sys.command("curl")
+    cmd.args = ["--disable", "--silent", "--show-error", "--proto", protocol.clone(), "--proto-redir", protocol,
+        "--max-time", "${timeout_seconds}", "--noproxy", "127.0.0.1", "--url", url.clone()]
+    cmd.timeout_ns = timeout_seconds * 1_000_000_000u64
+    for arg in args { cmd.args.push(arg.clone()) }
+    let result = match try std.sys.run_bytes(cmd, cap) {
+        .Ok(output) => output
+        .Err(err) => return .Err("curl: ${format_io_error_code(err)}"),
+    }
+    if result.truncated { return .Err("Release response exceeded ${cap} bytes") }
+    if result.timed_out { return .Err("Release request timed out: ${url}") }
+    if result.status != .Code(0u8) {
+        let detail = std.text.from_utf8_lossy(result.stderr.view_of())
+        return .Err("curl: ${detail.trim()}")
+    }
+    .Ok(move result.stdout)
+}
+
+priv fn release_version(cfg: ManagedToolConfig, origin: str) -> Result<str, str> needs { std.sys.Process } {
+    let url = "${origin}/${cfg.repo}/releases/latest"
+    let output = run_release_request(url, ["--output", "/dev/null", "--write-out", "%{response_code}\n%{redirect_url}"], 10u64, 4096u64)?
+    let fields = std.text.from_utf8_lossy(output.view_of()).split("
+")
+    let status_text = fields.get_cloned(0u64) ?? ""
+    let status = (try std.num.parse_u64(status_text)).ok() ?? 0u64
+    let location = fields.get_cloned(1u64) ?? ""
+    if status >= 300u64 && status < 400u64 && !location.is_empty() {
+        return parse_latest_release_tag(cfg.repo, location)
+    }
+    .Err("Failed to resolve latest ${cfg.repo} release: HTTP ${status} without redirect")
+}
+
+priv fn fetch_tool_archive(url: str) -> Result<Vec<u8>, str> needs { std.sys.Process } {
+    run_release_request(
+        url, ["--fail", "--location", "--max-redirs", "5", "--max-filesize", "${TOOL_DOWNLOAD_LIMIT}"],
+        120u64, TOOL_DOWNLOAD_LIMIT,
+    )
+}
+
+priv fn candidate_rank(path: str, asset_stem: str, binary: str) -> u8 {
+    if path == "${asset_stem}/${binary}" { return 3u8 }
+    if path == binary { return 2u8 }
+    if path.ends_with("/${binary}") { return 1u8 }
+    0u8
+}
+
+priv fn unpack_tool_tar(bytes: [u8], asset_stem: str, binary: str) -> Result<Vec<u8>, str> {
+    let .Ok(raw) = try std.compress.gzip.decompress(bytes, TOOL_ARCHIVE_LIMIT) else {
+        return .Err("Invalid gzip archive")
+    }
+    let archive = tar.Reader.with_options(tar.Options.extract())
+    archive.push(raw.view_of())
+    archive.finish()
+    let best: u8 = 0u8
+    let rank: u8 = 0u8
+    let payload = std.bytes.Bytes.new()
+    loop {
+        let .Ok(step) = try archive.next() else { return .Err("Unsafe or invalid tar archive") }
+        match step {
+            .Entry { header } => {
+                rank = 0u8
+                match header.kind {
+                    .Directory => (),
+                    .Regular => {
+                        rank = candidate_rank(header.path, asset_stem, binary)
+                        if rank > best { payload.clear() }
+                    }
+                    _ => return .Err("Archive contains an unsupported member: ${header.path}"),
+                }
+            }
+            .Data { at, len } => {
+                if rank > best {
+                    payload.push_bytes(archive.buffer()[at..at + len])
+                }
+            }
+            .EntryEnd => {
+                if rank > best { best = rank }
+            }
+            .End => break,
+            .NeedMore => return .Err("Incomplete tar archive"),
+        }
+    }
+    if best == 0u8 || payload.is_empty() { return .Err("Binary not found in archive: ${binary}") }
+    .Ok(std.bytes.Bytes.into_vec(move payload))
+}
+
+priv fn download_and_install_tool(cfg: ManagedToolConfig, bin_dir: str, target: str, origin: str) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, marrow.sys.PiSysFfi }
+{
+    let version = if cfg.id == "fd" && target == "x86_64-apple-darwin.tar.gz" {
+        "10.3.0"
+    } else {
+        release_version(cfg, origin)?
+    }
+    let asset_name = managed_tool_asset_name(cfg, version, target)
+    let download_url = "${origin}/${cfg.repo}/releases/download/${cfg.tag_prefix}${version}/${asset_name}"
+    let contents = fetch_tool_archive(download_url)?
+    let stem = asset_name[0u64..asset_name.len() - 7u64]
+    let payload = unpack_tool_tar(contents.view_of(), stem, cfg.binary_name)?
+
+    if (try std.sys.Fs.make_dir_all(bin_dir)) is .Err(err) {
+        return .Err("Failed to create ${bin_dir}: ${format_io_error_code(err)}")
+    }
+    let paths = make_tool_install_paths(bin_dir, cfg.binary_name, asset_name, unique_install_suffix())
+    if (try std.sys.Fs.create_dir_mode(paths.extract_dir, 0o700u32)) is .Err(err) {
+        return .Err("Failed to create staging directory: ${format_io_error_code(err)}")
+    }
+    defer { let _ = (try std.sys.Fs.remove_tree(paths.extract_dir)).ok() }
+    let staged = std.path.join(paths.extract_dir, cfg.binary_name)
+    if (try std.sys.Fs.write(staged, payload)) is .Err(err) {
+        return .Err("Failed to stage ${cfg.binary_name}: ${format_io_error_code(err)}")
+    }
+    install_extracted_binary(staged, paths.binary_path)?
+    .Ok(paths.binary_path.clone())
+}

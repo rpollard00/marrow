@@ -1,0 +1,196 @@
+namespace marrow.mito_tools
+
+priv fn managed_agent_bin() -> str needs { std.sys.Fs } {
+    // The executor's legacy signature doesn't carry the agent directory.
+    let agent = ""
+    let raw_args = (try std.sys.Fs.read("/proc/self/cmdline")).ok() ?? []
+    let args = std.text.from_utf8_lossy(raw_args.view_of()).split("\0")
+    let i = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--" { break }
+        if arg == "--agent-dir" && i + 1u64 < args.len() {
+            i += 1u64
+            agent = args[i].trim()
+        } else if arg.starts_with("--agent-dir=") {
+            agent = arg[12u64..arg.len()].trim()
+        }
+        i += 1u64
+    }
+    if agent.is_empty() {
+        agent = read_proc_env_var("PI_CODING_AGENT_DIR") ?? ""
+    }
+    let home = read_proc_env_var("HOME") ?? ""
+    if agent.is_empty() {
+        if home.is_empty() { return "" }
+        agent = std.path.join(std.path.join(home, ".pi"), "agent")
+    } else if agent == "~" && !home.is_empty() {
+        agent = home.clone()
+    } else if agent.starts_with("~/") && !home.is_empty() {
+        let relative = agent[2u64..agent.len()].clone()
+        agent = std.path.join(home, relative)
+    }
+    let base = (try std.sys.Fs.resolve(".")).ok() ?? "."
+    let absolute = if agent.starts_with("/") { agent.clone() } else { std.path.join(base, agent) }
+    std.path.normalize(std.path.join(absolute, "bin"))
+}
+
+priv fn managed_search_program(tool: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, marrow.sys.PiSysFfi }
+{
+    let bin = managed_agent_bin()
+    let path = read_proc_env_var("PATH") ?? ""
+    let resolved = ensure_tool_for_host(tool, bin, path, read_proc_env_var("PI_OFFLINE"), { _ => () })?
+    // Resolve relative PATH entries against the caller before a tool changes cwd.
+    if resolved.path.starts_with("/") { return .Some(resolved.path.clone()) }
+    let cwd = (try std.sys.Fs.resolve(".")).ok() ?? return .None
+    .Some(std.path.join(cwd, resolved.path))
+}
+
+priv fn capture_search(move cmd: std.sys.Command, timeout_ms: u64) -> Result<(i32, str), str>
+    needs { std.sys.Process, std.sys.Clock, marrow.sys.PiSysFfi, marrow.mito_ai.AbortSignal }
+{
+    cmd.stderr = .Null
+    let ms = if timeout_ms == 0u64 { 120_000u64 } else { timeout_ms }
+    run_tool_command(cmd, std.u64.saturating_mul(ms, 1_000_000u64), 32u64 * 1024u64 * 1024u64)
+}
+
+priv fn decode_rg_field(data: std.json.Cursor, name: str) -> str {
+    let field = (try data.field(name)).ok() ?? return ""
+    if (try field.opt_str("text")).ok() is .Some(.Some(text)) { return text }
+    let encoded = (try field.opt_str("bytes")).ok().unwrap_or(.None) ?? return ""
+    let bytes = (try std.enc.base64_decode_vec(std.bytes.of_str(encoded).view_of(), .Standard)).ok() ?? return ""
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn read_rg_events(output: str, mut st: GrepState) {
+    let last_path = ""
+    let trailing_end = 0u64
+    for row in output.lines() {
+        let event = std.json.Cursor.new(std.bytes.of_str(row).view_of())
+        let kind = ((try event.opt_str("type")).ok() ?? .None) ?? ""
+        let is_match = kind == "match"
+        if !is_match && kind != "context" { continue }
+        let data = (try event.field("data")).ok() ?? continue
+        let line_no = (try { data.field("line_number")?.as_u64()? }).ok() ?? continue
+        let path = decode_rg_field(data, "path")
+        if path.is_empty() { continue }
+        let after_limit = st.match_count == st.limit
+        if after_limit && is_match { st.match_limit_reached = true }
+        let in_window = path == last_path && line_no <= trailing_end
+        if !after_limit || in_window {
+            let label = if path.starts_with("/") {
+                (try std.path.file_name_in(std.path.host_flavor(), path)).ok() ?? path.clone()
+            } else {
+                strip_leading_dot_slash(path)
+            }
+            let line = decode_rg_field(data, "lines")
+            let end = if line.ends_with("\r\n") { line.len() - 2u64 }
+                else if line.ends_with("\n") { line.len() - 1u64 }
+                else { line.len() }
+            push_grep_line(mut st, label, line_no, line[0u64..end], is_match && !after_limit)
+        }
+        if st.match_limit_reached && !(in_window && line_no < trailing_end) { break }
+        if !after_limit && is_match {
+            st.match_count += 1u64
+            last_path = path.clone()
+            trailing_end = std.u64.saturating_add(line_no, st.context)
+        }
+    }
+}
+
+priv fn exec_managed_grep(args_json: str, cwd: str, timeout_ms: u64) -> Option<ToolOutcome>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, marrow.sys.PiSysFfi, marrow.mito_ai.AbortSignal }
+{
+    let cur = std.json.Cursor.new(std.bytes.of_str(args_json).view_of())
+    let pattern = ((try cur.opt_str("pattern")).ok() ?? .None) ?? return .None
+    if pattern.is_empty() { return .None }
+    let path = ((try cur.opt_str("path")).ok() ?? .None) ?? "."
+    let (_, target, _, _) = lookup_path(path, cwd, .None, never_abort_probe).ok() ?? return .None
+    let stat = stat_follow(target).ok() ?? return .None
+    if marrow.mito_ai.AbortSignal.is_aborted() { return .Some(ToolOutcome.err_text("Operation aborted")) }
+    let program = managed_search_program("rg")?
+    let cmd = std.sys.command(program)
+    let directory = stat.kind == .Dir
+    if directory { cmd.cwd = target.clone() }
+    let limit = parse_positive_limit_arg(cur, "limit", GREP_DEFAULT_LIMIT)
+    let context = parse_saturating_u64_arg(cur, "context", 0u64)
+    let ignore_case = ((try cur.opt_bool("ignoreCase")).ok() ?? .None) ?? false
+    let glob = (try cur.opt_str("glob")).ok() ?? .None
+    let literal = ((try cur.opt_bool("literal")).ok() ?? .None) ?? false
+    cmd.args = ["--no-config", "--json", "--line-number", "--color=never", "--hidden", "--sort=path",
+        "--glob=!**/.git", "--glob=!**/node_modules", "--max-count", "${std.u64.saturating_add(limit, 1u64)}"]
+    if ignore_case { cmd.args.push("--ignore-case") }
+    if literal { cmd.args.push("--fixed-strings") }
+    if context > 0u64 {
+        cmd.args.push("--context")
+        cmd.args.push("${context}")
+    }
+    if glob is .Some(pattern_glob) && !pattern_glob.is_empty() {
+        let normalized = if pattern_glob.starts_with("!") {
+            "!${strip_leading_dot_slash(pattern_glob[1u64..pattern_glob.len()].clone())}"
+        } else { strip_leading_dot_slash(pattern_glob) }
+        cmd.args.push("--glob")
+        cmd.args.push(normalized)
+    }
+    cmd.args.push("--")
+    cmd.args.push(pattern.clone())
+    cmd.args.push(if directory { "." } else { target.clone() })
+    let result = capture_search(move cmd, timeout_ms)
+    if marrow.mito_ai.AbortSignal.is_aborted() { return .Some(ToolOutcome.err_text("Operation aborted")) }
+    let .Ok((code, output)) = result else { return .None }
+    if code != 0i32 && code != 1i32 { return .None }
+    let st = GrepState { limit, context }
+    read_rg_events(output, mut st)
+    .Some(finalize_grep_outcome(st))
+}
+
+priv fn escape_fd_root(root: str) -> str {
+    let result = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(root) {
+        if b == '\\' || b == '*' || b == '?' || b == '[' || b == ']' || b == '{' || b == '}' {
+            result.push_byte('\\')
+        }
+        result.push_byte(b)
+    }
+    (try result.to_str()).ok() ?? root.clone()
+}
+
+priv fn exec_managed_find(args_json: str, cwd: str, timeout_ms: u64) -> Option<ToolOutcome>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, marrow.sys.PiSysFfi, marrow.mito_ai.AbortSignal }
+{
+    let cur = std.json.Cursor.new(std.bytes.of_str(args_json).view_of())
+    let pattern = ((try cur.opt_str("pattern")).ok() ?? .None) ?? return .None
+    if pattern.is_empty() || validate_glob_pattern(pattern).is_err() { return .None }
+    let path = ((try cur.opt_str("path")).ok() ?? .None) ?? "."
+    let (_, root, _) = resolve_read_path_with_ops(path, cwd, .None, never_abort_probe).ok() ?? return .None
+    let stat = stat_follow(root).ok() ?? return .None
+    if stat.kind != .Dir { return .None }
+    let (repo, _) = find_git_repo_root_cancellable(root, never_abort_probe).ok() ?? return .None
+    let program = managed_search_program("fd")?
+    let cmd = std.sys.command(program)
+    let limit = parse_positive_limit_arg(cur, "limit", FIND_DEFAULT_LIMIT)
+    cmd.args = ["--color=never", "--hidden", "--glob", "--print0", "--max-results", "${std.u64.saturating_add(limit, 1u64)}"]
+    if repo.is_none() { cmd.args.push("--no-require-git") }
+    let effective = strip_leading_dot_slash(pattern)
+    if effective.contains("/") {
+        cmd.args.push("--full-path")
+        if !effective.starts_with("/") {
+            if !has_ascii_upper(effective) { cmd.args.push("--ignore-case") }
+            let prefix = if root.ends_with("/") { root.clone() } else { "${root}/" }
+            effective = "${escape_fd_root(prefix)}${effective}"
+        }
+    }
+    cmd.args.push("--")
+    cmd.args.push(effective.clone())
+    cmd.args.push(root.clone())
+    let result = capture_search(move cmd, timeout_ms)
+    if marrow.mito_ai.AbortSignal.is_aborted() { return .Some(ToolOutcome.err_text("Operation aborted")) }
+    let .Ok((code, output)) = result else { return .None }
+    let entries: Vec<str> = []
+    for entry in output.split("\0") {
+        if !entry.is_empty() { entries.push(entry.clone()) }
+    }
+    if code != 0i32 && entries.is_empty() { return .None }
+    .Some(finalize_find_outcome(entries, root, limit, entries.len() > limit))
+}

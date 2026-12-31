@@ -57,6 +57,8 @@ test "tools_manager: bin_dir lookup, PATH lookup (incl fdfind), PI_OFFLINE and u
 
         // Local bin_dir takes precedence over PATH
         assert (try std.sys.write_text("${bin_dir}/fd", "#!/bin/sh\n")).is_ok()
+        assert get_tool_path_in_env("fd", bin_dir, sys_dir) == .Some("fdfind")
+        assert run_cmd_capture("chmod", ["0755", "${bin_dir}/fd"]) is .Ok((0i32, _))
         assert get_tool_path_in_env("fd", bin_dir, sys_dir) == .Some("${bin_dir}/fd")
         assert ensure_tool("fd", bin_dir, { _ => () }) == .Some("${bin_dir}/fd")
 
@@ -147,5 +149,162 @@ test "tools_manager: hung --version probe on PATH is killed at 5s timeout" {
         let elapsed_ns = std.sys.Clock.now() - t0
         assert found.is_none()
         assert elapsed_ns < 7_500_000_000u64
+    }
+}
+
+priv layer ManagedToolAgentDir(agent: str): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if path == "/proc/self/environ" {
+            return std.bytes.of_str("PI_CODING_AGENT_DIR=${agent}\0PI_OFFLINE=1\0")
+        }
+        std.sys.Fs.read(path)?
+    }
+    ..
+}
+
+test "managed search: production executor uses agent bin rg and fd" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("mt-cli")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let root = tmp.path()
+        let agent = std.path.join(root, "agent")
+        let bin = std.path.join(agent, "bin")
+        std.sys.Fs.make_dir_all(bin)?
+        let rg_path = std.path.join(bin, "rg")
+        let fd_path = std.path.join(bin, "fd")
+        let event = "{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"./cli.txt\"},\"lines\":{\"text\":\"rg ran\"},\"line_number\":1}}"
+        std.sys.write_text(rg_path, "#!/bin/sh\nprintf '%s\\n' '${event}'\n")?
+        std.sys.write_text(fd_path, "#!/bin/sh\nprintf '%s\\0' '${root}/fd-ran.txt'\n")?
+        assert run_cmd_capture("chmod", ["0755", rg_path.clone(), fd_path.clone()]) is .Ok((0i32, _))
+        provide { ManagedToolAgentDir(agent), LocalToolExecutor } {
+            let grep = ToolExecutor.execute("grep", "{\"pattern\":\"managed\"}", root, 0u64)
+            assert grep.text_concat() == "cli.txt:1: rg ran"
+            let find = ToolExecutor.execute("find", "{\"pattern\":\"*.txt\"}", root, 0u64)
+            assert find.text_concat() == "fd-ran.txt"
+            std.sys.Fs.remove(rg_path)?
+            std.sys.Fs.remove(fd_path)?
+            std.sys.write_text(std.path.join(root, "fallback.txt"), "managed fallback\n")?
+            let grep_fallback = ToolExecutor.execute("grep", "{\"pattern\":\"managed\"}", root, 0u64)
+            assert grep_fallback.text_concat() == "fallback.txt:1: managed fallback"
+            let find_fallback = ToolExecutor.execute("find", "{\"pattern\":\"*.txt\"}", root, 0u64)
+            assert find_fallback.text_concat() == "fallback.txt"
+        }
+    }
+}
+
+priv fn release_fixture(listener: std.os.Fd, archive: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let paths = [
+        "/BurntSushi/ripgrep/releases/latest",
+        "/BurntSushi/ripgrep/releases/download/1.2.3/ripgrep-1.2.3-x86_64-unknown-linux-musl.tar.gz",
+        "/archive",
+    ]
+    let locations = ["/BurntSushi/ripgrep/releases/tag/1.2.3", "/archive"]
+    for i in 0u64..paths.len() {
+        let conn = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move conn)
+        let req = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(conn, mut req, 4096u64)?
+        let head = (try req.to_str()).ok() ?? ""
+        assert head.starts_with("GET ${paths[i]} HTTP/1.1\r\n")
+        let response = std.bytes.Bytes.new()
+        if i < locations.len() {
+            response.push_str("HTTP/1.1 302 Found\r\nLocation: ${locations[i]}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        } else {
+            response.push_str("HTTP/1.1 200 OK\r\nContent-Length: ${archive.len()}\r\nConnection: close\r\n\r\n")
+            response.push_bytes(archive)
+        }
+        std.sys.Net.send(conn, response.view_of())?
+    }
+}
+
+priv fn install_tool_fixture(bin: str, archive: Vec<u8>) -> Option<str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.tasks.Tasks, marrow.sys.PiSysFfi }
+    fails { std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let server = fork { release_fixture(listener, archive.view_of())? }
+        let result = ensure_missing_tool("rg", bin, .None, "linux", "x86_64", "http://127.0.0.1:${port}", { _ => () })
+        std.tasks.Task.join(move server)?
+        result
+    }
+}
+
+test "managed search: loopback release downloads, validates and atomically installs a 0755 tar binary" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("mt-http")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let bin = std.path.join(root, "bin")
+        let target = std.path.join(bin, "rg")
+        let script = b"#!/bin/sh\nprintf '%s\\n' installed\n"
+        let writer = tar.Writer.new()
+        let raw: Vec<u8> = []
+        writer.write_entry(tar.Header.file("ripgrep-1.2.3-x86_64-unknown-linux-musl/rg", script.len()), script, mut raw)?
+        tar.Writer.finish(move writer, mut raw)?
+        assert install_tool_fixture(bin, std.compress.gzip.compress(raw.view_of()))? == .Some(target.clone())
+        assert std.sys.Fs.stat(target)?.mode & 0o777u16 == 0o755u16
+        assert std.sys.Process.run(std.sys.command(target))?.stdout == "installed\n"
+        assert std.sys.Fs.list(bin)?.len() == 1u64
+    }
+}
+
+test "managed search: loopback archives reject traversal, absolute paths, and links before replacing the installed binary" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("mt-bad")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let bin = std.path.join(root, "bin")
+        std.sys.Fs.make_dir_all(bin)?
+        let target = std.path.join(bin, "rg")
+        std.sys.write_text(target, "previous")?
+        let outside = std.path.join(root, "outside")
+        let dangerous = [
+            tar.Header.file("../outside", 0u64),
+            tar.Header.file(outside, 0u64),
+            tar.Header.symlink("link", "../outside"),
+            tar.Header.hardlink("hard", "../outside"),
+        ]
+        for header in dangerous {
+            let writer = tar.Writer.for_format(.Pax, tar.Options.raw())
+            let raw: Vec<u8> = []
+            writer.write_entry(tar.Header.file("rg", 3u64), b"new", mut raw)?
+            writer.write_entry(header, b"", mut raw)?
+            tar.Writer.finish(move writer, mut raw)?
+            assert install_tool_fixture(bin, std.compress.gzip.compress(raw.view_of()))?.is_none()
+            assert !std.sys.Fs.exists(outside)?
+            assert std.sys.Fs.read_text(target)? == "previous"
+            assert std.sys.Fs.list(bin)?.len() == 1u64
+        }
+    }
+}
+
+test "managed search: PI_OFFLINE=1 reports how to recover without opening the release connection" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("mt-off")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let bin = std.path.join(tmp.path(), "bin")
+        let warnings = 0u64
+        let result = ensure_missing_tool("rg", bin, .Some("1"), "linux", "x86_64", "http://127.0.0.1:${port}", { status =>
+            assert status.kind == .Warning
+            assert status.message.contains("unset PI_OFFLINE")
+            warnings += 1u64
+        })
+        assert result.is_none()
+        assert warnings == 1u64
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(connection) => {
+                std.sys.Net.close_quiet(move connection)
+                assert false
+            }
+            .Err(err) => assert err.kind == .WouldBlock,
+        }
+        assert !std.sys.Fs.exists(bin)?
     }
 }
