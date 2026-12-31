@@ -46,6 +46,7 @@ priv struct HttpClientSlot {
 
 priv linear struct ChordIpcSlot {
     conn: marrow.ribo_ipc.ChordUnixConn
+    heartbeat_ns: u64 = 0
     session: ChordSession
 }
 
@@ -90,17 +91,22 @@ pub linear struct RoamDaemon {
     priv chord_clients: Vec<ChordIpcSlot>
     priv radius_streams: Vec<RadiusStreamSlot>
     priv ptys: Vec<WebPty> = []
+    priv restore_terminals: Vec<StoredTerminal> = []
+    priv widget_workers: Vec<WidgetWorker> = []
     priv web_dirty: bool = false
     priv next_prompt_refresh_ns: u64 = 0u64
     priv active_chats: Vec<ActiveChatJob>
     priv active_threads: Vec<ActiveThreadJob>
+    priv child_job_ch: std.sync.Channel<ChatWorkerArgs>
     priv chat_job_ch: std.sync.Channel<ChatWorkerArgs>
     priv thread_job_ch: std.sync.Channel<ThreadWorkerArgs>
     priv radius_in_ch: std.sync.Channel<RadiusInboundEvent>
     priv radius_out_ch: std.sync.Channel<marrow.ribo_radius.TunnelFrame>
+    priv radius_owner: std.sync.Channel<RadiusCommand>
     priv radius_state: RadiusTunnelState
     priv pending_recovery_tasks: Set<u64>
     priv last_recovery_poll_ms: i64
+    pub thread_signal_error: Option<DaemonError> = .None
     priv last_remote_sync_ms: i64
     priv next_link_id: u64
     priv sip_key: std.crypto.SipKey
@@ -349,7 +355,8 @@ pub fn RoamDaemon.start(options: DaemonOptions) -> RoamDaemon
     let now_ms = RoamNetFfi.wall_ms()
     let pid = RoamNetFfi.getpid()
     let expected_uid = options.expected_uid ?? RoamNetFfi.geteuid()
-    let incarnation = mint_uuid_v4()?
+    let entropy = marrow.sys.random_bytes(10u64) ?? fail .Protocol { msg: "Cannot generate daemon incarnation" }
+    let incarnation = marrow.mito_core.generate_uuid_v7_from_parts(now_ms, entropy.view_of())
     let sip_key = match try marrow.ribo_auth.random_sip_key() {
         .Ok(k) => k
         .Err(e) => fail .Auth { err: e }
@@ -413,14 +420,16 @@ pub fn RoamDaemon.start(options: DaemonOptions) -> RoamDaemon
     if (try marrow.ribo_auth.init_secrets_schema(chord_store.db)).is_err()
         || (try marrow.ribo_auth.secrets_recover_writes(chord_store.db)).is_err()
         || !web_init_lists(chord_store, RoamNetFfi.wall_ms()) || !web_builtin_init(chord_store.db, options.data_dir, prompt_admin_entries(policy)) || tool_sets_init_db(chord_store.db).is_err()
-        || (try web_chat_init(chord_store.db)).is_err() || (try terminals_store_init(chord_store.db)).is_err() {
+        || (try subagents_init_db(chord_store.db)).is_err() || (try web_chat_init(chord_store.db)).is_err() || (try terminals_store_init(chord_store.db)).is_err() {
         marrow.ribo_chord.ChordStore.close(move chord_store)
         fail .Io { msg: "Could not initialize plugin stores" }
     }
-    // No PTY survives its daemon. Recover rows left running by an unclean exit.
+    let restore_terminals: Vec<StoredTerminal> = []
     if (try terminals_store_all(chord_store.db)) is .Ok(rows) {
         for t in rows {
-            if t.run == .Running {
+            if t.run == .Running && t.location.machine == "local" && t.kept == t.terminal && (try std.Uuid.parse(t.kept)).is_ok() {
+                restore_terminals.push(t.clone())
+            } else if t.run == .Running && t.kept.is_empty() {
                 let _ = try terminals_store_set_ended(chord_store.db, t.session, t.terminal, .None, RoamNetFfi.wall_ms())
             }
         }
@@ -463,6 +472,14 @@ pub fn RoamDaemon.start(options: DaemonOptions) -> RoamDaemon
             marrow.ribo_chord.ChordStore.close(move chord_store)
             fail e
         }
+    }
+
+    let reconciled: Option<()> = try reconcile_carrier_launches(chord_store.db, durable_store, db_path, mut harness.session, now_ms)
+    if reconciled.is_none() {
+        marrow.cyto_store.SqliteDurableStore.close(move durable_store)
+        marrow.mito_threads.ThreadOrchestrator.close(move thread_orch)
+        marrow.ribo_chord.ChordStore.close(move chord_store)
+        fail .Io { msg: "Cannot reconcile carrier launches" }
     }
 
     // Ensure default "home" Place exists idempotently.
@@ -581,6 +598,7 @@ pub fn RoamDaemon.start(options: DaemonOptions) -> RoamDaemon
     let radius_in_ch = std.sync.Channel.unbounded<RadiusInboundEvent>()
     let radius_out_ch = std.sync.Channel.unbounded<marrow.ribo_radius.TunnelFrame>()
     let radius_state = RadiusTunnelState.new()
+    let radius_owner = std.sync.Channel.new<RadiusCommand>(16)
 
     RoamDaemon {
         data_dir,
@@ -608,6 +626,7 @@ pub fn RoamDaemon.start(options: DaemonOptions) -> RoamDaemon
         web_dir: web_dir_norm,
         agent_config: eff_agent_cfg,
         widget_registry: WidgetRegistry.new(),
+        restore_terminals,
         http_fd,
         server_sock_fd,
         wake_read_fd: wake_r[0],
@@ -618,11 +637,13 @@ pub fn RoamDaemon.start(options: DaemonOptions) -> RoamDaemon
         radius_streams: [],
         active_chats: Vec.new_linear<ActiveChatJob>(),
         active_threads: Vec.new_linear<ActiveThreadJob>(),
+        child_job_ch: std.sync.Channel.unbounded<ChatWorkerArgs>(),
         chat_job_ch: move chat_job_ch,
         thread_job_ch: move thread_job_ch,
         radius_in_ch: move radius_in_ch,
         radius_out_ch: move radius_out_ch,
         radius_state: move radius_state,
+        radius_owner: move radius_owner,
         pending_recovery_tasks,
         last_recovery_poll_ms: 0,
         last_remote_sync_ms: 0,
@@ -823,8 +844,8 @@ priv fn handle_ws_buffer(
         )
         match move dec {
             .Incomplete => return true
-            .Error { msg: _ } => {
-                let close_payload: Vec<u8> = [0x03u8, 0xeau8] // 1002 protocol error
+            .Error { msg } => {
+                let close_payload: Vec<u8> = [3u8, if msg == WS_OVERSIZE { 241u8 } else { 234u8 }]
                 let frame = encode_ws_server_frame(WS_OP_CLOSE, close_payload.view_of())
                 let _ = write_socket_all(client.fd, frame.view_of(), 1000)
                 return false
@@ -848,9 +869,9 @@ priv fn handle_ws_buffer(
                 }
 
                 let continuing = frame.opcode == WS_OP_CONT
-                if continuing != (client.ws_frag_op != 0u8) ||
-                    client.ws_frag_buf.len() + frame.payload.len() > marrow.ribo_chord.DEFAULT_MAX_PART_BYTES {
-                    let close = encode_ws_server_frame(WS_OP_CLOSE, [3u8, 234u8])
+                let oversized = client.ws_frag_buf.len() + frame.payload.len() > marrow.ribo_chord.DEFAULT_MAX_PART_BYTES
+                if continuing != (client.ws_frag_op != 0u8) || oversized {
+                    let close = encode_ws_server_frame(WS_OP_CLOSE, [3u8, if oversized { 241u8 } else { 234u8 }])
                     let _ = write_socket_all(client.fd, close.view_of(), 1000)
                     return false
                 }
@@ -1318,7 +1339,7 @@ priv fn reap_failed_links(mut d: RoamDaemon) needs { RoamNetFfi, marrow.ribo_ipc
         chord_clients.drain_with { move slot =>
             if failed.contains(slot.session.link_id) {
                 release_session(mut d.host, mut d.admission, slot.session)
-                let ChordIpcSlot { conn, session: _ } = move slot
+                let ChordIpcSlot { conn, .. } = move slot
                 marrow.ribo_ipc.ChordUnixConn.close(move conn)
             } else { d.chord_clients.push_linear(move slot) }
         }
@@ -1460,6 +1481,7 @@ priv fn apply_client_effects(mut d: RoamDaemon, fx: PendingClientEffects, now_ms
 
     for ci in 0..fx.chats.len() {
         let (lid, is_ws, launch) = fx.chats[ci].clone()
+        launch.req.carrier_tools = carrier_tools_allowed(d, launch.req)
         let cwd = resolve_chat_cwd(d.chord_store, launch.req.place_id)
         let eff_cfg = d.agent_config.clone()
         if launch.req.web_session {
@@ -1477,7 +1499,7 @@ priv fn apply_client_effects(mut d: RoamDaemon, fx: PendingClientEffects, now_ms
             eff_cfg.mcp_servers = d.mcp_servers.clone()
         }
         match try enqueue_chat_job(
-            d.chat_job_ch,
+            d.chat_job_ch, d.child_job_ch,
             launch.call_id,
             launch.hold_id,
             launch.origin,
@@ -1740,12 +1762,64 @@ priv fn format_server_sock_chat_error(msg: str) -> str {
     line
 }
 
+// A crash may precede generation admission or follow generation settlement.
+// Only unadmitted launches go back to the queue. The recovery pump owns
+// admitted, unfinished generations, including those still in backoff.
+priv fn reconcile_carrier_launches(db: marrow.cyto_sqlite.Db, store: marrow.cyto_store.SqliteDurableStore,
+    path: str, mut session: marrow.cyto_runtime.DurableSession, now: i64) -> ()
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { marrow.cyto_sqlite.SqlError, marrow.cyto_store.StoreError, SubagentsError }
+{
+    let rows: Vec<(str, u64, u64, str, str)> = []
+    {
+        let st = db.prepare("SELECT q.conversation,d.durable_cid,d.anchor_task_id,r.name,COALESCE(r.parent_conv,'')
+            FROM roam_subagent_launches q JOIN pi_subagent_rows r USING(conversation)
+            LEFT JOIN roam_subagent_durable d USING(conversation)
+            WHERE r.archived=0 AND r.status IN ('idle','running')")?
+        defer st.finalize()
+        while st.step()? == .Row {
+            rows.push((st.col_text(0)?, st.col_i64(1).to_u64(), st.col_i64(2).to_u64(), st.col_text(3)?, st.col_text(4)?))
+        }
+    }
+    if rows.is_empty() { return }
+    let snap = store.snapshot()?
+    let latest = Map.new<u64, marrow.cyto_core.TaskRecord>()
+    snap.tasks.for_each { _, task =>
+        if task.kind is .Generation { .. } {
+            let cid = task.conversation_id.raw
+            if latest.lookup(cid) is .Some(old) && old.id.raw > task.id.raw { return }
+            latest.insert(cid, task.clone())
+        }
+    }
+    for row in rows {
+        let (conv, cid, anchor, name, parent) = row.clone()
+        let .Some(task) = latest.lookup(cid) else {
+            subagents_set_status(db, conv, "idle", "")?
+            continue
+        }
+        let .Terminal { outcome } = task.state else {
+            subagents_set_status(db, conv, "running", "")?
+            continue
+        }
+        let (status, text) = match outcome {
+            .Completed { result_json } => ("completed", json_opt_str_field(result_json, "text") ?? result_json.clone())
+            .Aborted { reason, .. } => ("cancelled", reason.clone())
+            .Failed { error } => ("failed", error.clone())
+            .Interrupted { reason, .. } => ("failed", reason.clone())
+        }
+        if !settle_subagent_anchor(path, mut session, anchor, status, text, now)
+            || !subagents_complete_from_turn(db, conv, .Some(parent), name, status, text, now) {
+            fail .Db { message: "cannot settle interrupted carrier" }
+        }
+    }
+}
+
 priv fn settle_subagent_anchor(
-    mut d: RoamDaemon, anchor_id: u64, status: str, text: str, now_ms: i64
+    path: str, mut session: marrow.cyto_runtime.DurableSession, anchor_id: u64, status: str, text: str, now_ms: i64
 ) -> bool needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
     let result = try {
-        provide { marrow.cyto_store.SqliteStoreLayer(d.db_path, "", now_ms) } {
-            let .Ok(tx) = try marrow.cyto_runtime.SessionTableTx.open(d.harness.session) else { return false }
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "", now_ms) } {
+            let .Ok(tx) = try marrow.cyto_runtime.SessionTableTx.open(session) else { return false }
             let id = marrow.cyto_core.TaskId.new(anchor_id)
             let task = tx.snap.tasks.lookup(id) ?? return false
             if task.state.is_terminal() { return true }
@@ -1758,7 +1832,7 @@ priv fn settle_subagent_anchor(
             task.abort_requested = status == "cancelled"
             task.updated_at_ms = now_ms
             if tx.set_task(task).is_err() { return false }
-            tx.commit(mut d.harness.session, now_ms).is_ok()
+            tx.commit(mut session, now_ms).is_ok()
         }
     }
     result.ok() ?? false
@@ -1770,7 +1844,7 @@ priv fn finish_subagent(
     // An explicit cancel may already have updated the row before the worker exits.
     let cancelled = web_lookup(d.chord_store.db, "SELECT status FROM pi_subagent_rows WHERE conversation=?1", sa.conversation) == .Some("cancelled")
     let final_status = if cancelled { "cancelled" } else { status.clone() }
-    if !settle_subagent_anchor(mut d, sa.anchor_task_id, final_status, text, now_ms) {
+    if !settle_subagent_anchor(d.db_path, mut d.harness.session, sa.anchor_task_id, final_status, text, now_ms) {
         let _ = try subagents_set_status(d.chord_store.db, sa.conversation, "failed", "could not settle durable task")
         return
     }
@@ -2003,6 +2077,85 @@ priv fn drain_active_chats(mut d: RoamDaemon, now_ms: i64) -> ()
     }
 }
 
+// The worker outbox is an ordered AUTOINCREMENT FIFO with one daemon
+// consumer. Its last committed sequence covers every earlier arrival.
+// Stage the receipt on an isolated coordinator with room for both plans.
+// deliver_signal commits the receipt and the wake in one group commit.
+priv fn deliver_thread_wake(mut wakes: marrow.cyto_runtime.WakeDaemon,
+    mut coord: marrow.cyto_runtime.CommitCoordinator, seq: i64, key: str, payload: str, now: i64) -> ()
+    needs { marrow.cyto_store.DurableStore } fails { marrow.cyto_runtime.RuntimeError }
+{
+    if seq == 0 {
+        let _ = wakes.deliver_signal(mut coord, key, payload, now)?
+        return
+    }
+    if coord.max_batch_size < 2 { fail .InvalidState { msg: "worker delivery requires two plans" } }
+    if coord.pending_count() > 0 { let _ = coord.flush_all(now)? }
+    let snap = match try marrow.cyto_store.DurableStore.snapshot() {
+        .Ok(view_state) => view_state
+        .Err(err) => fail .Store { err }
+    }
+    let ns = (try marrow.cyto_core.MemoNamespace.parse("ribod.worker")).ok()
+        ?? fail .InvalidState { msg: "invalid worker namespace" }
+    if snap.memos.get_cloned_str(ns.key("delivered")) is .Some(saved) {
+        let last = (try std.num.parse_i64(saved)).ok() ?? fail .InvalidState { msg: "invalid worker receipt" }
+        if last >= seq { return }
+    }
+    let receipt = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let tx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        tx.put_memo(ns, "delivered", "$seq")
+        marrow.cyto_core.WriteTx.finish(move tx)
+    }
+    let writer = coord.clone()
+    writer.enqueue(receipt)?
+    if (try wakes.deliver_signal(mut writer, key, payload, now)) is .Err(err) {
+        if writer.fenced { coord.fenced = true }
+        fail err
+    }
+    // An expired waiter can result in no commit. Never acknowledge it.
+    if writer.pending_count() != 0 { fail .InvalidState { msg: "worker signal not committed" } }
+    coord = move writer
+}
+
+// The daemon owns the recovered signal index. Deliver a bounded prefix in
+// order, retaining a failed item and its successors for the next poll.
+priv fn flush_thread_signals(mut d: RoamDaemon, now: i64) -> ()
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+    fails { marrow.cyto_store.StoreError }
+{
+    let wake = match try d.thread_orch.store.next_worker_wake() {
+        .Ok(row) => row
+        .Err(err) => { d.thread_signal_error = .Some(.Threads { err }); return }
+    }
+    if d.thread_orch.emitted_signals.is_empty() && wake.is_none() { return }
+    provide { marrow.cyto_store.SqliteStoreLayer(d.db_path, "", now) } {
+        for _n in 0..32u64 {
+            let (seq, key, payload) = if !d.thread_orch.emitted_signals.is_empty() {
+                let (k, v) = d.thread_orch.emitted_signals[0].clone()
+                (0i64, k, v)
+            } else { std.mem.replace(mut wake, .None) ?? break }
+            // deliver_signal may buffer before a commit fails. Publish the
+            // changed index only once the durable coordinator accepts it.
+            let next = d.harness.wakes.clone()
+            match try deliver_thread_wake(mut next, mut d.harness.session.coord, seq, key, payload, now) {
+                .Ok(_) => {
+                    d.harness.wakes = move next
+                    d.thread_signal_error = .None
+                    if seq != 0 {
+                        if (try d.thread_orch.store.ack_worker_wake(seq)) is .Err(err) { d.thread_signal_error = .Some(.Threads { err }) }
+                        break
+                    }
+                    let _ = try d.thread_orch.emitted_signals.remove(0)
+                }
+                .Err(err) => {
+                    d.thread_signal_error = .Some(.Runtime { err })
+                    break
+                }
+            }
+        }
+    }
+}
+
 priv fn drain_active_threads(mut d: RoamDaemon, now_ms: i64) -> ()
     needs {
         RoamNetFfi,
@@ -2014,78 +2167,26 @@ priv fn drain_active_threads(mut d: RoamDaemon, now_ms: i64) -> ()
     let changed = false
     let old_jobs = std.mem.replace(mut d.active_threads, Vec.new_linear<ActiveThreadJob>())
     old_jobs.drain_with { move job =>
-        match job.result_ch.try_recv() {
-            .Ok(res) => {
-                changed = true
-                let tid = marrow.mito_threads.ThreadId.new(res.thread_id.clone())
-                let is_still_cancelled = match try d.thread_orch.store.get_thread(tid.clone()) {
-                    .Ok(.Some(tr)) => tr.status == .Cancelled || tr.status == .HandedOff
-                    _ => false
-                }
-                if !is_still_cancelled {
-                    if res.ok {
-                        let _ = (try d.thread_orch.store.append_message(
-                            tid.clone(),
-                            "assistant",
-                            "message",
-                            res.response_text.clone(),
-                            .None,
-                            .None,
-                            now_ms
-                        )).ok()
-                        // If this thread is a delegated child task, complete the task & update parent!
-                        if (try d.thread_orch.store.find_task_by_child_thread(tid.clone())).ok() is .Some(.Some(task)) {
-                            let _ = (try d.thread_orch.store.update_task_result(
-                                task.task_id,
-                                .Completed,
-                                .ResultAvailable,
-                                .Some(truncate_preview(res.response_text, 240u64)),
-                                now_ms
-                            )).ok()
-                            let _ = (try d.thread_orch.store.update_thread_state(tid.clone(), .Completed, .ResultAvailable, now_ms)).ok()
-                            let _ = (try d.thread_orch.store.recompute_parent_work_state(task.parent_thread_id, now_ms)).ok()
-                        } else {
-                            let pending_children = (try d.thread_orch.store.pending_child_count(tid.clone())).ok() ?? 0u64
-                            if pending_children > 0u64 {
-                                let _ = (try d.thread_orch.store.update_thread_state(tid.clone(), .WaitingForChildren, .WaitingForChildren, now_ms)).ok()
-                            } else {
-                                let _ = (try d.thread_orch.store.update_thread_state(tid.clone(), .Idle, .ResultAvailable, now_ms)).ok()
-                            }
-                        }
-                    } else if res.aborted {
-                        let _ = (try d.thread_orch.store.update_thread_state(tid.clone(), .Cancelled, .Cancelled, now_ms)).ok()
-                    } else {
-                        let _ = (try d.thread_orch.store.append_message(
-                            tid.clone(),
-                            "activity",
-                            "activity",
-                            "error: ${res.error_msg}",
-                            .None,
-                            .None,
-                            now_ms
-                        )).ok()
-                        if (try d.thread_orch.store.find_task_by_child_thread(tid.clone())).ok() is .Some(.Some(task)) {
-                            let _ = (try d.thread_orch.store.update_task_result(
-                                task.task_id,
-                                .Failed,
-                                .ResultAvailable,
-                                .Some("Failed: ${res.error_msg}"),
-                                now_ms
-                            )).ok()
-                            let _ = (try d.thread_orch.store.update_thread_state(tid.clone(), .Failed, .ResultAvailable, now_ms)).ok()
-                            let _ = (try d.thread_orch.store.recompute_parent_work_state(task.parent_thread_id, now_ms)).ok()
-                        } else {
-                            let _ = (try d.thread_orch.store.update_thread_state(tid.clone(), .Failed, .ResultAvailable, now_ms)).ok()
-                        }
-                    }
-                }
+        let res = if std.mem.replace(mut job.pending_result, .None) is .Some(saved) { saved.clone() } else {
+            match job.result_ch.try_recv() {
+                .Ok(value) => value.clone()
+                .Err(.Empty) => { d.active_threads.push_linear(move job); return }
+                .Err(.Closed) => ThreadWorkerResult { thread_id: job.thread_id.clone(), ok: false, aborted: false,
+                    response_text: "", error_msg: "worker closed without a result" }
+            }
+        }
+        let body = if res.ok { res.response_text.clone() } else { res.error_msg.clone() }
+        let preview = if res.ok { truncate_preview(body, 240u64) } else { "Failed: $body" }
+        match try d.thread_orch.commit_worker_result(marrow.mito_threads.ThreadId.new(job.thread_id.clone()),
+            if res.aborted { .Aborted } else if res.ok { .Succeeded } else { .Failed }, body, preview, now_ms) {
+            .Ok(updated) => {
+                changed = changed || updated
                 ActiveThreadJob.finish(move job)
             }
-            .Err(.Empty) => {
+            .Err(err) => {
+                job.pending_result = .Some(res)
+                job.commit_error = .Some(err)
                 d.active_threads.push_linear(move job)
-            }
-            .Err(.Closed) => {
-                ActiveThreadJob.finish(move job)
             }
         }
     }
@@ -2327,8 +2428,9 @@ priv fn pump_pending_durable_generations(mut d: RoamDaemon, now_ms: i64) -> ()
 
     for i in 0..pending_reqs.len() {
         let (task_raw, req) = pending_reqs[i].clone()
+        req.carrier_tools = carrier_tools_allowed(d, req)
         if req.subagent is .Some(sa) {
-            let status = web_lookup(d.chord_store.db, "SELECT status FROM pi_subagent_rows WHERE conversation=?1", sa.conversation)
+            let status = web_lookup(d.chord_store.db, "SELECT CASE WHEN archived=1 THEN 'cancelled' ELSE status END FROM pi_subagent_rows WHERE conversation=?1", sa.conversation)
             if status == .Some("cancelled") || (try authorize_builtin_plugin(d.admission, req.principal, .LocalLoopback, req.place_id, "subagents.spawn")).is_err() {
                 finish_subagent(mut d, sa, "cancelled", "subagent cancelled or access revoked", now_ms)
                 let _ = d.pending_recovery_tasks.remove(task_raw)
@@ -2347,7 +2449,7 @@ priv fn pump_pending_durable_generations(mut d: RoamDaemon, now_ms: i64) -> ()
             eff_cfg.mcp_servers = d.mcp_servers.clone()
         }
         if (try enqueue_chat_job(
-            d.chat_job_ch,
+            d.chat_job_ch, d.child_job_ch,
             0u64,
             0u64,
             .None,
@@ -2552,13 +2654,17 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
     refresh_relay_access(mut d.host, d.chord_store.db)
     let pre_fx = new_client_effects()
     drain_radius_inbound(mut d, mut pre_fx, now_tick)
+    pump_carrier_launch(mut d, mut pre_fx, now_tick)
     apply_client_effects(mut d, pre_fx, now_tick)
     drain_active_chats(mut d, now_tick)
     drain_active_threads(mut d, now_tick)
+    if (try flush_thread_signals(mut d, now_tick)) is .Err(err) { d.thread_signal_error = .Some(.Durable { err }) }
     pump_queued_thread_mailbox(mut d, now_tick)
     pump_pending_durable_generations(mut d, now_tick)
     pump_remote_thread_mirrors(mut d, now_tick)
 
+    pump_widget_workers(mut d.widget_registry, mut d.widget_workers, d.chord_sock_path)
+    restore_web_terminals(mut d, now_tick)
     pump_web_terminals(mut d, now_tick)
     web_poll_devices(mut d, now_tick)
     let snapshot_now = RoamNetFfi.monotonic_ns()
@@ -2605,7 +2711,8 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
         mut revents.items.slice_mut(0u64, total_fds),
         timeout_ms
     )
-    if rc <= 0 {
+    let poll_ns = RoamNetFfi.monotonic_ns()
+    if rc < 0 || (rc == 0 && !d.chord_clients.any(|s| s.session.hello_received && poll_ns >= s.heartbeat_ns)) {
         if RoamNetFfi.stop_requested() != 0 {
             d.stop_requested = true
             return false
@@ -2653,7 +2760,12 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
                 .Ok(.Some((cfd, _, _))) => {
                     if read_line_with_timeout(cfd, 1000) is .Some(line) {
                         let resp = if parse_server_sock_request(line) is .Some(request) {
-                            if request.effective_cmd == "apply" {
+                            if request.effective_cmd.starts_with("radius-client-") {
+                                let job = RadiusCommand { fd: cfd, name: request.effective_cmd[14..request.effective_cmd.len()].clone(),
+                                    body: request.raw_args_json.clone() ?? "{}" }
+                                if d.radius_owner.try_send(move job).is_ok() { continue() }
+                                ServerSockResponse { json_line: "{\"kind\":\"error\",\"key\":\"busy\"}\n", should_stop: false }
+                            } else if request.effective_cmd == "apply" {
                                 let out = ChordDispatchOutput {}
                                 let result = try apply_host_plugins(mut d.host, d.chord_store.db,
                                     d.admission.policy.plugins, d.db_path, mut out)
@@ -2685,14 +2797,16 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
                         } else {
                             unknown_server_sock_response()
                         }
-                        if resp.start_chat is .Some(chat_req) {
+                        if resp.start_chat is .Some(requested_chat) {
+                            let chat_req = requested_chat.clone()
+                            chat_req.carrier_tools = carrier_tools_allowed(d, chat_req)
                             let cwd = resolve_chat_cwd(d.chord_store, chat_req.place_id)
                             let eff_cfg = d.agent_config.clone()
                             if eff_cfg.mcp_servers.is_empty() && !d.mcp_servers.is_empty() {
                                 eff_cfg.mcp_servers = d.mcp_servers.clone()
                             }
                             match try enqueue_chat_job(
-                                d.chat_job_ch,
+                                d.chat_job_ch, d.child_job_ch,
                                 0u64,
                                 0u64,
                                 .None,
@@ -2823,9 +2937,11 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
         old_ipc.drain_with { move slot =>
             let ev = if idx < chord_count { revents[4u64 + http_count + idx] } else { 0u32 }
             idx += 1u64
-            if ev == 0u32 {
+            // recv(0) owns Ping and its grace timeout. Pump idle links too.
+            let due = slot.session.hello_received && poll_ns >= slot.heartbeat_ns
+            if ev == 0u32 && !due {
                 d.chord_clients.push_linear(move slot)
-            } else if (ev & POLL_EVENT_READ) != 0u32 {
+            } else if ev == 0u32 || (ev & POLL_EVENT_READ) != 0u32 {
                 let alive = handle_chord_ipc_slot_readable(
                     mut slot,
                     d.incarnation,
@@ -2845,15 +2961,16 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
                     now_ms
                 )
                 if alive {
+                    slot.heartbeat_ns = RoamNetFfi.monotonic_ns() + marrow.ribo_chord.DEFAULT_HEARTBEAT_PING_MS * 1000000u64
                     d.chord_clients.push_linear(move slot)
                 } else {
                     release_session(mut d.host, mut d.admission, slot.session)
-                    let ChordIpcSlot { conn, session: _ } = move slot
+                    let ChordIpcSlot { conn, .. } = move slot
                     marrow.ribo_ipc.ChordUnixConn.close(move conn)
                 }
             } else {
                 release_session(mut d.host, mut d.admission, slot.session)
-                let ChordIpcSlot { conn, session: _ } = move slot
+                let ChordIpcSlot { conn, .. } = move slot
                 marrow.ribo_ipc.ChordUnixConn.close(move conn)
             }
         }
@@ -2901,8 +3018,12 @@ pub fn RoamDaemon.run(mut d: RoamDaemon) -> ()
     }
 {
     let radius_cfg_opt = d.radius_config.clone()
+    let child_ch = d.child_job_ch
     let chat_ch = d.chat_job_ch
     let thread_ch = d.thread_job_ch
+    let owner_ch = d.radius_owner
+    let owner_port = d.port
+    let endpoint = d.server_sock_path.clone()
     let r_in_ch = d.radius_in_ch
     let r_out_ch = d.radius_out_ch
     let r_wake_fd = d.wake_write_fd
@@ -2912,8 +3033,9 @@ pub fn RoamDaemon.run(mut d: RoamDaemon) -> ()
     let r_cancel = std.tasks.CancelSource.share(d.radius_state.cancel_source)
 
     scope {
-        let cw1 = fork { run_chat_worker_loop(chat_ch) }
-        let cw2 = fork { run_chat_worker_loop(chat_ch) }
+        let owner = fork { radius_owner_loop(owner_ch, owner_port, endpoint) }
+        let cw1 = fork { run_chat_worker_loop(chat_ch, child_ch) }
+        let cw2 = fork { run_chat_worker_loop(chat_ch, child_ch) }
         let tw1 = fork { run_thread_worker_loop(thread_ch) }
         let tw2 = fork { run_thread_worker_loop(thread_ch) }
         let rw = fork {
@@ -2926,6 +3048,7 @@ pub fn RoamDaemon.run(mut d: RoamDaemon) -> ()
 
         // Signal all background workers to stop and join cleanly before returning.
         d.radius_state.request_stop()
+        std.sync.Channel.close(d.radius_owner)
         std.sync.Channel.close(d.radius_in_ch)
         loop () {
             match d.radius_in_ch.try_recv() {
@@ -2941,12 +3064,14 @@ pub fn RoamDaemon.run(mut d: RoamDaemon) -> ()
             d.active_threads[ti].request_abort()
         }
         std.sync.Channel.close(d.chat_job_ch)
+        std.sync.Channel.close(d.child_job_ch)
         std.sync.Channel.close(d.thread_job_ch)
 
         let _ = std.tasks.Task.join_ok(move cw1)
         let _ = std.tasks.Task.join_ok(move cw2)
         let _ = std.tasks.Task.join_ok(move tw1)
         let _ = std.tasks.Task.join_ok(move tw2)
+        let _ = std.tasks.Task.join_ok(move owner)
         let _ = std.tasks.Task.join_ok(move rw)
     }
 
@@ -2959,7 +3084,7 @@ pub fn RoamDaemon.run(mut d: RoamDaemon) -> ()
 /// Gracefully shuts down `RoamDaemon`, stopping background workers, removing `port.json`,
 /// unlinking sockets, and closing all connections and SQLite stores cleanly.
 pub fn RoamDaemon.close(move d: RoamDaemon) -> ()
-    needs { pty.PtySys, std.os.Libc, std.sys.Fs, marrow.ribo_client.SshEnvPosix,
+    needs { marrow.ribo_widgets.WidgetFfi, pty.PtySys, std.os.Libc, std.sys.Fs, marrow.ribo_client.SshEnvPosix,
         RoamNetFfi,
         marrow.ribo_ipc.ChordSockFfi,
         marrow.cyto_sqlite.SqlSys
@@ -3001,35 +3126,43 @@ pub fn RoamDaemon.close(move d: RoamDaemon) -> ()
         chord_clients,
         radius_streams: _,
         ptys,
+        restore_terminals: _,
+        widget_workers,
         web_dirty: _,
         next_prompt_refresh_ns: _,
         active_chats,
         active_threads,
         chat_job_ch,
+        child_job_ch,
         thread_job_ch,
         radius_in_ch,
         radius_out_ch,
         radius_state,
+        radius_owner,
         pending_recovery_tasks: _,
         last_recovery_poll_ms: _,
         last_remote_sync_ms: _,
+        thread_signal_error: _,
         next_link_id: _,
         sip_key: _,
     } = move d
 
+    close_widget_workers(move widget_workers)
     ptys.drain_with { move t =>
         LivePty.close(move t.pty)
-        let _ = try terminals_store_set_ended(chord_store.db, t.session, t.id, .None, RoamNetFfi.wall_ms())
+        if !t.kept { let _ = try terminals_store_set_ended(chord_store.db, t.session, t.id, .None, RoamNetFfi.wall_ms()) }
     }
     // Remove `port.json` first so observers immediately see shutdown.
     let _ = RoamNetFfi.unlink(std.bytes.of_str(port_json_path).view_of())
 
+    std.sync.Channel.close_drain(move radius_owner) { move job => RoamNetFfi.close(job.fd) }
     radius_state.request_stop()
     RadiusTunnelState.close(move radius_state)
     std.sync.Channel.close_drain(move radius_in_ch) { move item =>
         RadiusInboundEvent.discard(move item)
     }
     std.sync.Channel.release(move radius_out_ch)
+    std.sync.Channel.close_drain(move child_job_ch) { move item => ChatWorkerArgs.discard(move item) }
     std.sync.Channel.close_drain(move chat_job_ch) { move item =>
         ChatWorkerArgs.discard(move item)
     }
@@ -3051,7 +3184,7 @@ pub fn RoamDaemon.close(move d: RoamDaemon) -> ()
         RoamNetFfi.close(http_clients[i].fd)
     }
     chord_clients.drain_with { move slot =>
-        let ChordIpcSlot { conn, session: _ } = move slot
+        let ChordIpcSlot { conn, .. } = move slot
         marrow.ribo_ipc.ChordUnixConn.close(move conn)
     }
 
@@ -3067,4 +3200,53 @@ pub fn RoamDaemon.close(move d: RoamDaemon) -> ()
     marrow.mito_threads.ThreadOrchestrator.close(move thread_orch)
     marrow.cyto_store.SqliteDurableStore.close(move durable_store)
     marrow.ribo_chord.ChordStore.close(move chord_store)
+}
+
+priv fn carrier_tools_allowed(d: RoamDaemon, req: ChatSendRequest) -> bool needs { marrow.cyto_sqlite.SqlSys } {
+    let .Ok(flags) = try subagents_effective_switches(d.chord_store.db, "pi.subagents.default") else { return false }
+    if !flags.enabled || flags.disabled.contains("manage") { return false }
+    for action in ["subagents.spawn","subagents.send","subagents.list"] {
+        if (try authorize_builtin_plugin(d.admission, req.principal, .LocalLoopback, req.place_id, action)).is_err() { return false }
+    }
+    true
+}
+
+priv fn pump_carrier_launch(mut d: RoamDaemon, mut fx: PendingClientEffects, now: i64) -> ()
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+{
+    let db = d.chord_store.db
+    let .Ok(st) = try db.prepare("SELECT q.conversation,q.place,q.principal,q.prompt,r.name,r.parent_conv,r.model_id
+        FROM roam_subagent_launches q JOIN pi_subagent_rows r USING(conversation)
+        WHERE r.archived=0 AND r.status='idle' ORDER BY q.rowid LIMIT 1") else { return }
+    let fields: Vec<str> = []
+    {
+        defer st.finalize()
+        if (try st.step()) != .Ok(.Row) { return }
+        for col in 0..7 { fields.push(st.col_text(col.to_i32()) ?? return) }
+    }
+    let conv = fields[0]
+    let place = fields[1]
+    let principal = fields[2]
+    let name = fields[4]
+    let parent = (try std.num.parse_u64(fields[5])).ok()
+    if (try authorize_builtin_plugin(d.admission, principal, .LocalLoopback, place, "subagents.spawn")).is_err() {
+        let _ = subagents_complete_from_turn(db, conv, .Some(fields[5].clone()), name, "failed", "Access withdrawn", now)
+        return
+    }
+    let cid = if subagents_lookup_durable(db, conv) is .Some((id, _)) { id } else {
+        match allocate_conversation_for_subagent(db, principal, d.db_path, place, conv, parent, name, mut d.harness.session.coord, now) {
+            .Ok((id, _)) => id
+            .Err(msg) => {
+                let _ = subagents_complete_from_turn(db, conv, .Some(fields[5].clone()), name, "failed", msg, now)
+                return
+            }
+        }
+    }
+    if d.active_chats.any(|job| job.req.conversation_id == .Some(cid)) { return }
+    let meta = subagents_run_meta(db, conv, cid, place) ?? return
+    fx.chats.push((0, false, PendingChatLaunch {
+        call_id: 0, hold_id: 0, origin: .None,
+        req: ChatSendRequest { conversation_id: .Some(cid), thing_id: .Some(conv.clone()), place_id: place.clone(),
+            prompt: fields[3].clone(), model: .Some(fields[6].clone()), principal: principal.clone(), subagent: .Some(meta) },
+    }))
 }

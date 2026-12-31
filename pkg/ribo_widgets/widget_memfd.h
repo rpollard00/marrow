@@ -254,7 +254,12 @@ int32_t bp_widget_validate_mapped_ro(
 uint64_t bp_widget_memfd_copy_bytes(uint64_t handle, uint8_t *dst, uint64_t dst_cap);
 
 // Linux widget sandbox (PR_SET_NO_NEW_PRIVS + RLIMIT_AS + Landlock v1..v5 + seccomp-bpf)
-int32_t bp_widget_apply_sandbox(uint64_t rlimit_as_bytes, const char *ro_dir, uint32_t *out_status_mask);
+int32_t bp_widget_apply_sandbox(uint64_t rlimit_as_bytes, const char *ro_dir, uint32_t *out_status_mask, int exec_fd);
+
+int32_t bp_widget_launch(const char *binary, const char *folder, const char *socket_env,
+                         const char *widget_env, const char *worker_env, int32_t *output);
+int32_t bp_widget_read(int32_t fd, uint8_t *dst, uint64_t cap, int32_t timeout_ms);
+int32_t bp_widget_reap(int32_t pid, int32_t stop);
 
 // Forked child verification harness for sandbox isolation
 int32_t bp_widget_sandbox_selftest(

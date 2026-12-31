@@ -1,0 +1,126 @@
+namespace marrow.ribod
+
+test "worker recovery keeps one buffered arrival across a failed deletion and restart" {
+    provide { marrow.ribo_widgets.WidgetFfi, std.sys.Host, pty.PtySys, std.os.Libc, RoamNetFfi, marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi, marrow.ribo_ipc.ChordSockFfi, marrow.ribo_client.SshEnvPosix } {
+        let t = std.r#test.TempDir.with_prefix("wake")?
+        defer { let _ = try t.close() }
+        let opts = DaemonOptions { data_dir: "${t.path()}/pi", home_dir: t.path(), port: 0u16 }
+        {
+            let d = RoamDaemon.start(opts)?
+            defer RoamDaemon.close(move d)
+            d.chord_store.db.exec("INSERT INTO pi_thread_worker_wakes(signal_key,payload) VALUES('job','42');
+                CREATE TRIGGER block_ack BEFORE DELETE ON pi_thread_worker_wakes BEGIN SELECT RAISE(ABORT,'blocked'); END;")?
+            flush_thread_signals(mut d, RoamNetFfi.wall_ms())?
+            assert d.harness.wakes.buffered_signal_count("job") == 1
+            assert d.thread_signal_error.is_some()
+            d.chord_store.db.exec("DROP TRIGGER block_ack")?
+        }
+        let d = RoamDaemon.start(opts)?
+        defer RoamDaemon.close(move d)
+        flush_thread_signals(mut d, RoamNetFfi.wall_ms())?
+        assert d.thread_orch.store.next_worker_wake()?.is_none()
+        assert d.harness.wakes.buffered_signal_count("job") == 1
+        d.chord_store.db.exec("INSERT INTO pi_thread_worker_wakes(signal_key,payload) VALUES('job','42')")?
+        flush_thread_signals(mut d, RoamNetFfi.wall_ms())?
+        assert d.harness.wakes.buffered_signal_count("job") == 2
+    }
+}
+
+test "worker recovery readmits a running carrier interrupted before generation admission" {
+    provide { marrow.ribo_widgets.WidgetFfi, std.sys.Host, pty.PtySys, std.os.Libc, RoamNetFfi, marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi, marrow.ribo_ipc.ChordSockFfi, marrow.ribo_client.SshEnvPosix } {
+        let t = std.r#test.TempDir.with_prefix("launch")?
+        defer { let _ = try t.close() }
+        let opts = DaemonOptions { data_dir: "${t.path()}/pi", home_dir: t.path(), port: 0u16 }
+        let conv = {
+            let d = RoamDaemon.start(opts)?
+            defer RoamDaemon.close(move d)
+            let req = ChatSendRequest { prompt: "work", mailbox_path: .Some(d.db_path.clone()), carrier_tools: true }
+            let args = r#"{"name":"reader","prompt":"read"}"#
+            let _ = carrier_tool_call(d.chord_store.db, req, d.agent_config, 17, "spawn", args, RoamNetFfi.wall_ms())?
+            let fx = new_client_effects()
+            pump_carrier_launch(mut d, mut fx, RoamNetFfi.wall_ms())
+            assert fx.chats.len() == 1
+            let child = fx.chats[0].2.req.thing_id.clone() ?? ""
+            subagents_set_status(d.chord_store.db, child, "running", "")?
+            child
+        }
+        {
+            let d = RoamDaemon.start(opts)?
+            defer RoamDaemon.close(move d)
+            let fx = new_client_effects()
+            let now = RoamNetFfi.wall_ms()
+            pump_carrier_launch(mut d, mut fx, now)
+            assert fx.chats.len() == 1
+            assert fx.chats[0].2.req.thing_id == .Some(conv.clone())
+            subagents_set_status(d.chord_store.db, conv, "running", "")?
+            // A second crash after the generation commits must settle the
+            // original launch without enqueuing a duplicate turn.
+            let cid = marrow.cyto_core.ConversationId.new(fx.chats[0].2.req.conversation_id ?? 0)
+            provide { marrow.cyto_store.SqliteStoreLayer(d.db_path, "", now) } {
+                let task = d.harness.start_generation(cid, "{}", "test", [], "read", "{}", .None, now)?
+                let answer = encode_assistant_entry_json("finished", [], "test", "stop", now)
+                let _ = d.harness.finish_generation(task.id, 1, .Completed { result_json: answer }, now)?
+            }
+        }
+        let d = RoamDaemon.start(opts)?
+        defer RoamDaemon.close(move d)
+        let fx = new_client_effects()
+        pump_carrier_launch(mut d, mut fx, RoamNetFfi.wall_ms())
+        assert fx.chats.is_empty()
+        assert subagents_read_answer(d.chord_store.db, conv)? == ("completed", .Some("finished"))
+    }
+}
+
+test "worker recovery uses TLS for a signed in HTTPS gateway before sending bearer" {
+    provide { std.sys.Host, marrow.sys.OpenSslTlsFfi, marrow.sys.OpenSslTls, http.DnsLookup, marrow.sys.PiSysFfi } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let access = radius_access("{\"gateway\":\"https://127.0.0.1:$port\",\"principal\":\"u\",\"organization\":\"o\",\"bearer\":\"secret\"}")?
+        assert (try radius_client_open(access, "server", "abc")).is_err()
+        let peer = std.sys.Net.accept_nonblocking(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let hello = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(peer, mut hello, 4096)? > 5
+        assert hello.view_of()[0] == 22 && hello.view_of()[1] == 3
+    }
+}
+
+priv fn one_shot_parent(path: str, cid: u64) -> bool
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi, std.sys.Clock }
+{
+    let req = ChatSendRequest { prompt: "work", mailbox_path: .Some(path.clone()), carrier_tools: true }
+    let cfg = AgentRuntimeConfig.default()
+    cfg.tool_timeout_ms = 1500
+    let abort = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move abort)
+    let args = "{\"name\":\"reader$cid\",\"prompt\":\"read\",\"once\":true}"
+    let result = carrier_tool_outcome(path, req, cfg, cid, "${SUBAGENTS_NAMESPACE}__spawn", args, 1, abort) {
+        let .Ok(db) = try marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_WRITE) else { return }
+        defer db.close()
+        let conv = web_lookup(db, "SELECT conversation FROM pi_subagent_rows WHERE name=?1", "reader$cid") ?? return
+        let _ = subagents_complete_from_turn(db, conv, .Some("$cid"), "reader$cid", "completed", "answer$cid", 2)
+    }
+    !result.is_error && result.content == marrow.mito_tools.ToolOutcome.ok_text("answer$cid").content
+}
+
+test "worker recovery lends both concurrent one-shot parent slots to child work" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let t = std.r#test.TempDir.with_prefix("slots")?
+        defer { let _ = try t.close() }
+        let path = "${t.path()}/db"
+        let db = marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_WRITE)?
+        defer db.close()
+        subagents_init_db(db)?
+        scope {
+            let a = fork { one_shot_parent(path, 17) }
+            let b = fork { one_shot_parent(path, 18) }
+            let first = std.tasks.Task.join_ok(move a)
+            let second = std.tasks.Task.join_ok(move b)
+            assert first && second
+        }
+    }
+}

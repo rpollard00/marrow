@@ -1,0 +1,326 @@
+namespace marrow.ribo_auth
+
+priv const PROVIDER_SIGN_IN_MS: u64 = 600_000
+priv const PROVIDER_CREDENTIAL_HOLD_MS: u64 = 900_000
+
+/// Server-owned actions on one authenticated person's provider attempt.
+/// The host supplies registered endpoints and the destination for adoption.
+pub enum ProviderOAuthAction {
+    Start { info: marrow.mito_ai.OAuthProviderInfo, redirect_uri: Option<str>, thing: Option<str>, target: str }
+    Tick
+    Answer { prompt_id: str, pasted: str }
+    Cancel { attempt_id: str }
+    Adopt { attempt_id: str, flow: str, thing: Option<str>, target: str, path: str }
+}
+
+/// Private to the trusted host. Never serialize the verifier to a peer.
+pub struct ProviderOAuthBrowser {
+    pub pkce: marrow.mito_ai.PkcePair
+    pub state: str
+    pub redirect: str
+    pub url: str
+}
+
+priv struct ProviderOAuthDevice {
+    grant: marrow.mito_ai.DeviceCodeGrant
+    interval_secs: u64
+    next_poll_ms: u64
+}
+
+pub struct ProviderOAuthAttempt {
+    priv view: AttemptSnapshot
+    priv info: marrow.mito_ai.OAuthProviderInfo
+    priv browser: Option<ProviderOAuthBrowser> = .None
+    priv device: Option<ProviderOAuthDevice> = .None
+    priv credential: Option<marrow.mito_ai.AuthCredential> = .None
+    priv deadline_ms: u64
+}
+
+pub fn ProviderOAuthAttempt.browser_flow(a: ProviderOAuthAttempt) -> Option<ProviderOAuthBrowser> {
+    a.browser.clone()
+}
+
+pub fn ProviderOAuthAttempt.device_grant(a: ProviderOAuthAttempt) -> Option<marrow.mito_ai.DeviceCodeGrant> {
+    if a.device is .Some(d) { .Some(d.grant.clone()) } else { .None }
+}
+
+/// The daemon persists through its existing account writer, which also merges
+/// account metadata and updates the live provider configuration.
+pub fn ProviderOAuthAttempt.completed_credential(a: ProviderOAuthAttempt) -> Option<marrow.mito_ai.AuthCredential> {
+    a.credential.clone()
+}
+
+/// Advances a single provider attempt and returns its public view.
+/// The owner serializes actions on one slot per person and supplies monotonic time in milliseconds.
+pub fn advance_provider_oauth(
+    mut attempt: Option<ProviderOAuthAttempt>,
+    action: ProviderOAuthAction,
+    now_ms: u64,
+) -> Option<AttemptSnapshot>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { AuthError }
+{
+    if action is .Start { info, redirect_uri, thing, target } {
+        attempt = .None
+        let started = start_provider_oauth(info, redirect_uri, thing, target, now_ms)?
+        let view = clone_snapshot(started.view)
+        attempt = .Some(started)
+        return .Some(view)
+    }
+    let current = attempt.clone()
+    let .Some(a) = current else {
+        if action is .Tick { return .None }
+        fail .InvalidToken { msg: "Unknown provider sign-in attempt" }
+    }
+    if now_ms >= a.deadline_ms {
+        if action is .Tick && a.view.status == .Working {
+            settle_provider_oauth(mut a, .None, "expired", now_ms)
+            let view = clone_snapshot(a.view)
+            attempt = .Some(a)
+            return .Some(view)
+        }
+        attempt = .None
+        if action is .Tick { return .None }
+        fail .Expired
+    }
+    match action {
+        .Start { .. } => {}
+        .Tick => poll_provider_oauth(mut a, now_ms)
+        .Answer { prompt_id, pasted } => answer_provider_oauth(mut a, prompt_id, pasted, now_ms)?
+        .Cancel { attempt_id } => {
+            if a.view.attempt_id != attempt_id {
+                fail .InvalidToken { msg: "Unknown provider sign-in attempt" }
+            }
+            attempt = .None
+            return .None
+        }
+        .Adopt { attempt_id, flow, thing, target, path } => {
+            if a.view.attempt_id != attempt_id || a.view.flow != flow || a.view.thing != thing || a.view.target != target {
+                fail .InvalidToken { msg: "Unknown provider sign-in attempt" }
+            }
+            let cred = a.credential ?? fail .InvalidToken { msg: "Provider sign-in is incomplete" }
+            if cred.expires_at_ms > 0i64 && cred.expires_at_ms <= std.time.wall_ns() / 1_000_000 {
+                attempt = .None
+                fail .Expired
+            }
+            try {
+                store_provider_oauth(path, cred)?
+            } catch {
+                std.sys.IoError { .. } => fail .Storage { msg: "Could not save provider credential" }
+            }
+            attempt = .None
+            return .None
+        }
+    }
+    let view = clone_snapshot(a.view)
+    attempt = .Some(a)
+    .Some(view)
+}
+
+priv fn provider_oauth_url(raw: str) -> std.url.Url fails { AuthError } {
+    let url = std.url.parse(raw) ?? fail .InvalidToken { msg: "Invalid OAuth URL" }
+    if (url.scheme != "https" && url.scheme != "http") || url.host.is_empty() || !url.userinfo.is_empty() {
+        fail .InvalidToken { msg: "Invalid OAuth URL" }
+    }
+    url
+}
+
+priv fn start_provider_oauth(
+    info: marrow.mito_ai.OAuthProviderInfo, redirect_uri: Option<str>, thing: Option<str>, target: str, now_ms: u64,
+) -> ProviderOAuthAttempt
+    needs { std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { AuthError }
+{
+    let attempt_id = marrow.mito_ai.generate_oauth_state() ?? fail .Crypto { msg: "Could not generate OAuth attempt ID" }
+    let flow = "pi.providers.${info.id}"
+    let view = AttemptSnapshot {
+        status: .Working, attempt_id, flow, method: "oauth", thing: thing.clone(), target: target.clone(),
+        chose: .None, prompt: .None, notices: [], failure: .None,
+    }
+    let attempt = ProviderOAuthAttempt { view, info: info.clone(), deadline_ms: now_ms + PROVIDER_SIGN_IN_MS }
+    if redirect_uri is .Some(redirect) {
+        let callback = provider_oauth_url(redirect)?
+        let authorize = provider_oauth_url(info.authorize_url)?
+        let token_url = provider_oauth_url(info.token_url)?
+        if callback.query.is_some() || callback.fragment.is_some() || authorize.fragment.is_some() || token_url.fragment.is_some() {
+            fail .InvalidToken { msg: "Invalid provider OAuth endpoint" }
+        }
+        let pkce = marrow.mito_ai.generate_pkce() ?? fail .Crypto { msg: "Could not generate PKCE verifier" }
+        let state = marrow.mito_ai.generate_oauth_state() ?? fail .Crypto { msg: "Could not generate OAuth state" }
+        let prompt_id = marrow.mito_ai.generate_oauth_state() ?? fail .Crypto { msg: "Could not generate OAuth prompt ID" }
+        let url = marrow.mito_ai.build_oauth_authorize_url(info, pkce, state, redirect)
+        attempt.browser = .Some(ProviderOAuthBrowser { pkce, state, redirect: redirect.clone(), url: url.clone() })
+        attempt.view.notices.push(.AuthUrl { url })
+        attempt.view.prompt = .Some(FormPrompt {
+            prompt_id, kind: .ManualCode { return_to: .Some(redirect.clone()) },
+            said: .Known { key: "pasteProviderCode" }, placeholder: .None, options: [], default_option: .None,
+        })
+    }
+    if !info.device_code_url.is_empty() {
+        let device_endpoint = provider_oauth_url(info.device_code_url)?
+        let token_endpoint = provider_oauth_url(info.device_token_url)?
+        if device_endpoint.fragment.is_some() || token_endpoint.fragment.is_some() {
+            fail .InvalidToken { msg: "Invalid provider device endpoint" }
+        }
+        let grant = marrow.mito_ai.request_device_code(info.device_code_url, info.client_id, info.scopes)
+            ?? fail .Unauthorized { msg: "Could not request a provider device code" }
+        let verification = provider_oauth_url(grant.verification_uri)?
+        if grant.verification_uri_complete is .Some(uri) {
+            let complete = provider_oauth_url(uri)?
+            if complete.origin() != verification.origin() {
+                fail .InvalidToken { msg: "Invalid provider device verification URL" }
+            }
+        }
+        attempt.view.notices.push(.DeviceCode {
+            user_code: grant.user_code.clone(),
+            verification_uri: grant.verification_uri.clone(),
+            verification_uri_complete: grant.verification_uri_complete.clone(),
+        })
+        let lifetime_secs = std.num.min(grant.expires_in_secs, PROVIDER_SIGN_IN_MS / 1000u64)
+        attempt.deadline_ms = now_ms + lifetime_secs * 1000u64
+        let interval_secs = std.num.clamp(grant.interval_secs, 1u64, PROVIDER_SIGN_IN_MS / 1000u64)
+        attempt.device = .Some(ProviderOAuthDevice { grant, interval_secs, next_poll_ms: now_ms + interval_secs * 1000u64 })
+    }
+    if attempt.browser.is_none() && attempt.device.is_none() {
+        fail .InvalidToken { msg: "Provider has no OAuth flow for this request" }
+    }
+    attempt
+}
+
+priv fn settle_provider_oauth(
+    mut attempt: ProviderOAuthAttempt, credential: Option<marrow.mito_ai.AuthCredential>, message_key: str, now_ms: u64,
+) -> () {
+    attempt.view.prompt = .None
+    attempt.browser = .None
+    attempt.device = .None
+    attempt.credential = credential.clone()
+    attempt.deadline_ms = now_ms + PROVIDER_CREDENTIAL_HOLD_MS
+    if credential.is_some() {
+        attempt.view.status = .Done
+    } else {
+        attempt.view.status = .Ended
+        attempt.view.failure = .Some(SanitizedFailure { said: .Known { key: message_key.clone() }, detail: .None, retry: .Same })
+    }
+}
+
+priv fn poll_provider_oauth(mut attempt: ProviderOAuthAttempt, now_ms: u64) -> ()
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+{
+    let .Some(device) = attempt.device.clone() else { return }
+    if now_ms < device.next_poll_ms { return }
+    let info = attempt.info
+    let step = marrow.mito_ai.poll_device_token_once(marrow.mito_ai.DevicePollRequest {
+        provider: info.id.clone(), client_id: info.client_id.clone(),
+        token_url: info.device_token_url.clone(), device_code: device.grant.device_code.clone(),
+    })
+    match step {
+        .Pending => {}
+        .SlowDown { interval_secs } => {
+            let next = interval_secs ?? (device.interval_secs + 5u64)
+            device.interval_secs = std.num.clamp(next, 1u64, PROVIDER_SIGN_IN_MS / 1000u64)
+        }
+        .Complete { cred } => {
+            let credential: Option<marrow.mito_ai.AuthCredential> = if info.id == "github-copilot" {
+                (try marrow.mito_ai.exchange_github_copilot_token(cred.key, info.copilot_token_url)).ok()
+            } else {
+                .Some(cred)
+            }
+            settle_provider_oauth(mut attempt, credential, "refused", now_ms)
+            return
+        }
+        .Expired { .. } => {
+            settle_provider_oauth(mut attempt, .None, "expired", now_ms)
+            return
+        }
+        .Denied { .. } | .Failed { .. } => {
+            settle_provider_oauth(mut attempt, .None, "refused", now_ms)
+            return
+        }
+    }
+    device.next_poll_ms = now_ms + device.interval_secs * 1000u64
+    attempt.device = .Some(device)
+}
+
+priv fn answer_provider_oauth(mut attempt: ProviderOAuthAttempt, prompt_id: str, pasted: str, now_ms: u64) -> ()
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { AuthError }
+{
+    let prompt = attempt.view.prompt ?? fail .InvalidToken { msg: "Unknown OAuth prompt" }
+    let browser = attempt.browser ?? fail .InvalidToken { msg: "Unknown OAuth prompt" }
+    if prompt.prompt_id != prompt_id || pasted.len() > 16384u64 || pasted.contains("\r") || pasted.contains("\n") || pasted.contains("\t") {
+        fail .InvalidToken { msg: "Invalid OAuth answer" }
+    }
+    let value = pasted.trim()
+    if value.contains("?") && !value.starts_with("?") && parse_url(value).is_none() {
+        fail .InvalidToken { msg: "Invalid OAuth pasted URL" }
+    }
+    let callback = provider_oauth_url(pasted_return(value, browser.redirect))?
+    if callback.fragment.is_some() { fail .InvalidToken { msg: "Invalid OAuth callback fragment" } }
+    let query = callback.query ?? fail .InvalidToken { msg: "Missing OAuth callback query" }
+    let returns = OAuthReturns.new()
+    let handle_id = expect_oauth_return(mut returns, browser.state, browser.redirect)?
+    match receive_oauth_return(mut returns, callback.origin(), callback.path, query) {
+        .Invalid => fail .InvalidToken { msg: "Invalid OAuth callback address, state, or code" }
+        .Denied => settle_provider_oauth(mut attempt, .None, "refused", now_ms)
+        .Received => {
+            let .Some(.Some(payload)) = oauth_return_result(returns, handle_id) else {
+                fail .InvalidToken { msg: "Missing OAuth authorization code" }
+            }
+            let credential = (try marrow.mito_ai.complete_oauth_pkce_exchange(
+                attempt.info, browser.pkce, payload.code, browser.redirect,
+            )).ok()
+            settle_provider_oauth(mut attempt, credential, "refused", now_ms)
+        }
+    }
+}
+
+priv fn store_provider_oauth(path: str, cred: marrow.mito_ai.AuthCredential) -> ()
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let parent = std.path.parent(path) ?? fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    let dir = std.sys.Fs.resolve(parent)?
+    let existing = try std.sys.Fs.create_dir_mode(dir, 0o700u32)
+    if existing is .Err(e) && e.kind != .Exists { fail e }
+    let st = std.sys.Fs.lstat(dir)?
+    let mode = st.mode & 0o777u16
+    if st.kind != .Dir || (mode != 0o700u16 && mode != 0o755u16) {
+        fail std.sys.IoError { kind: .Invalid, path: dir }
+    }
+
+    let name = std.path.file_name_in(.Posix, path) ?? fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    if name.is_empty() || name == "." || name == ".." {
+        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+    let target = std.path.join(dir, name)
+    let json = std.json.Writer.new()
+    json.object { mut json =>
+        json.field_str("type", cred.kind)
+        json.field_str("access", cred.key)
+        json.field_i64("expires", cred.expires_at_ms)
+        if cred.refresh_token is .Some(refresh) { json.field_str("refresh", refresh) }
+        if cred.account_id is .Some(account) { json.field_str("accountId", account) }
+        if cred.enterprise_url is .Some(enterprise) { json.field_str("enterpriseUrl", enterprise) }
+        if cred.client_id is .Some(client) { json.field_str("clientId", client) }
+        if cred.gateway_url is .Some(gateway) { json.field_str("gateway", gateway) }
+        if !cred.scopes.is_empty() {
+            json.field_array("scopes") { mut json =>
+                for scope in cred.scopes { json.str(scope) }
+            }
+        }
+        if cred.available_model_ids is .Some(models) {
+            json.field_array("availableModelIds") { mut json =>
+                for model in models { json.str(model) }
+            }
+        }
+    }
+    let body = json.finish()
+    let staged = std.sys.AtomicFile.create(target, 0o600u32)?
+    match try std.sys.AtomicFile.write_all(staged, std.bytes.of_str(body)) {
+        .Ok(_) => std.sys.AtomicFile.commit_durable(move staged, .Stable)?
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move staged)
+            fail e
+        }
+    }
+}

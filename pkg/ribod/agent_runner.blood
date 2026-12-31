@@ -136,6 +136,7 @@ priv fn infer_provider_and_api(model_id: str, base_url: str) -> (str, marrow.mit
 
 @derive(Eq, Show)
 pub struct SubagentRunMeta {
+    pub reply_schema: Option<str> = .None
     pub conversation: str
     pub parent_conv: Option<str> = .None
     pub name: str
@@ -146,6 +147,8 @@ pub struct SubagentRunMeta {
 
 @derive(Eq, Show)
 pub struct ChatSendRequest {
+    priv mailbox_path: Option<str> = .None
+    priv carrier_tools: bool = false
     pub fork_before: Option<(u64, u64)> = .None
     pub web_session: bool = false
     pub conversation_id: Option<u64> = .None
@@ -472,7 +475,7 @@ priv fn build_history_messages(entries: [marrow.cyto_runtime.ViewEntryItem]) -> 
     for i in 0..entries.len() {
         if entries[i].id < cut { continue }
         let e = entries[i]
-        if e.kind == "user_message" {
+        if e.kind == "user_message" || e.kind == "steer" {
             if json_opt_str_field(e.payload_json, "text") is .Some(txt) {
                 msgs.push(.User {
                     msg: marrow.mito_ai.UserMessage { content: [.Text { text: txt }] },
@@ -991,7 +994,7 @@ pub fn run_durable_chat_turn(
         cwd,
         mut coord,
         now_ms,
-        no_abort, obs_state,
+        no_abort, obs_state, no_child_work,
         { _ => () }
     )?
     let (actual_thing_id, thing_delta_json) = upsert_conversation_thing(
@@ -1129,6 +1132,7 @@ priv fn run_durable_chat_core(
     now_ms: i64,
     abort_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     obs_state: std.sync.Shared<std.sync.Mutex<LiveDeltaObsState>>,
+    yield_slot: () -> (),
     on_change: (marrow.cyto_runtime.SessionEvent) -> ()
 ) -> ChatSendResult
     needs {
@@ -1219,7 +1223,7 @@ priv fn run_durable_chat_core(
     }
     for change in h.session.poll_watch_events(watch) { on_change(change.clone()) }
     let result = try execute_generation(req, cfg, cwd, mut h, task.id, conv_id, thing_id,
-        now_ms, abort_flag, watch, obs_state, on_change)
+        now_ms, abort_flag, watch, obs_state, yield_slot, on_change)
     let (outcome, turns): (marrow.cyto_core.TaskOutcome, u32) = match result {
         .Ok(pair) => (marrow.cyto_core.TaskOutcome.Completed { result_json: pair.1.clone() }, pair.0.turns)
         .Err(e) => {
@@ -1296,6 +1300,7 @@ priv fn execute_generation(
     now_ms: i64,
     abort_flag: std.sync.Shared<std.sync.Atomic<bool>>, watch: marrow.cyto_runtime.WatchId,
     obs_state: std.sync.Shared<std.sync.Mutex<LiveDeltaObsState>>,
+    yield_slot: () -> (),
     on_change: (marrow.cyto_runtime.SessionEvent) -> ()
 ) -> (ChatSendResult, str)
     needs {
@@ -1385,6 +1390,29 @@ priv fn execute_generation(
             if installed.contains(tool.name) { tools.push(tool.clone()) }
         }
         parts.close()
+        if req.carrier_tools && req.mailbox_path.is_some() {
+            for action in ["spawn","send","list"] {
+                let name = subagent_tool_name(action)
+                if !chat_tool_allowed(req, agent_cfg, name) || (action == "spawn" && req.subagent.is_some()) { continue }
+                let schema = match action {
+                    "spawn" => r#"{"type":"object","properties":{"name":{"type":"string"},"prompt":{"type":"string"},"once":{"type":"boolean"},"schema":{"type":"object"},"tools":{"type":"array","items":{"type":"string"}}},"required":["name","prompt"]}"#
+                    "send" => r#"{"type":"object","properties":{"to":{"type":"string"},"text":{"type":"string"}},"required":["to","text"]}"#
+                    _ => r#"{"type":"object","properties":{}}"#
+                }
+                let description = match action {
+                    "spawn" => "Start a named subagent. With once, wait for its reply and archive it."
+                    "send" => "Send a message to an agent by name, including main."
+                    _ => "List this session's subagents and their status."
+                }
+                tools.push(marrow.mito_ai.ToolDef { name, description, parameters_schema_json: schema })
+            }
+        }
+        let reply_schema: Option<str> = if req.subagent is .Some(sa) { sa.reply_schema.clone() } else { .None }
+        if reply_schema is .Some(schema) {
+            tools.push(marrow.mito_ai.ToolDef {
+                name: SUBAGENT_REPLY_TOOL, description: SUBAGENT_ASK_REPLY, parameters_schema_json: schema.clone(),
+            })
+        }
         let handoff_allowed = chat_tool_allowed(req, agent_cfg, CONTEXT_HANDOFF_TOOL)
         if handoff_allowed {
             tools.push(marrow.mito_ai.ToolDef {
@@ -1399,7 +1427,8 @@ priv fn execute_generation(
         }
         let (mcp_defs, mcp_routes) = discover_mcp_tools_for_chat(eff_mcp_servers.view_of(), agent_cfg.mcp_http_opts.view_of(), req.web_session)
         for mi in 0..mcp_defs.len() {
-            if mcp_defs[mi].name != CONTEXT_HANDOFF_TOOL && chat_tool_allowed(req, agent_cfg, mcp_defs[mi].name) {
+            if mcp_defs[mi].name != CONTEXT_HANDOFF_TOOL && !mcp_defs[mi].name.starts_with("${SUBAGENTS_NAMESPACE}__")
+                && !(mcp_defs[mi].name == SUBAGENT_REPLY_TOOL && reply_schema.is_some()) && chat_tool_allowed(req, agent_cfg, mcp_defs[mi].name) {
                 tools.push(mcp_defs[mi].clone())
             }
         }
@@ -1441,6 +1470,16 @@ priv fn execute_generation(
             pending_calls = remaining
         }
 
+        let reply: Option<str> = .None
+        if reply_schema.is_some() && req.resume_task_id.is_some() {
+            for row in admitted {
+                if row.kind == "assistant_message" { reply = .None }
+                if row.kind == "tool_result" && json_opt_str_field(row.payload_json, "toolName") == .Some(SUBAGENT_REPLY_TOOL)
+                    && ht_json_bool(row.payload_json, "isError") == .Some(false) {
+                    reply = json_opt_str_field(row.payload_json, "output")
+                }
+            }
+        }
         let recover_boundary = req.resume_task_id.is_some()
         loop () {
             for ti in 0..pending_calls.len() {
@@ -1468,6 +1507,17 @@ priv fn execute_generation(
                     marrow.mito_tools.ToolOutcome.err_text("Turn cancelled before tool execution")
                 } else if !tools.any({ def => def.name == tc.1 }) || (tool.kind is .ToolCall { replay: .Safe, .. } && !is_safe) {
                     marrow.mito_tools.ToolOutcome.err_text("Tool disabled in Coding settings")
+                } else if req.carrier_tools && tc.1.starts_with("${SUBAGENTS_NAMESPACE}__") && req.mailbox_path is .Some(path) {
+                    carrier_tool_outcome(path, req, agent_cfg, conv_id.raw, tc.1, tc.2, now_ms, abort_flag, yield_slot)
+                } else if tc.1 == SUBAGENT_REPLY_TOOL && reply_schema is .Some(schema) {
+                    if reply.is_some() {
+                        marrow.mito_tools.ToolOutcome.err_text("Already replied")
+                    } else if marrow.cyto_runtime.validate_json_against_schema(tc.2, schema) is .Err(problem) {
+                        marrow.mito_tools.ToolOutcome.err_text(problem)
+                    } else {
+                        reply = .Some(tc.2.clone())
+                        marrow.mito_tools.ToolOutcome.ok_text(tc.2)
+                    }
                 } else if tc.1 == CONTEXT_HANDOFF_TOOL {
                     let (result, note) = handoff_outcome(tc.2)
                     handoff = note
@@ -1493,18 +1543,40 @@ priv fn execute_generation(
                 })
             }
             if !pending_calls.is_empty() || recover_boundary {
+                if req.mailbox_path is .Some(path) {
+                    submit_carrier_inputs(mut h, path, req, conv_id, now_ms)?
+                }
+                let .Ok(boundary) = try h.drain_post_tools_boundary(conv_id, now_ms) else {
+                    fail .Protocol { msg: "Could not place post-tool input" }
+                }
                 let latest = match try complete_chat_handoff(mut h, conv_id, now_ms, on_change) {
                     .Ok(rows) => rows
                     .Err(e) => fail .Runtime { err: e.clone() }
                 }
                 // Preserve rich tool results until a durable context boundary replaces them.
                 for row in latest {
-                    if row.id > last_entry && (row.kind == "compaction_summary" || row.kind == "reset") {
+                    if row.id > last_entry && (row.kind == "compaction_summary" || row.kind == "reset" || row.kind == "steer" || !boundary.placed_steers.is_empty()) {
                         history = build_history_messages(latest.view_of())
                         break
                     }
                 }
                 if !latest.is_empty() { last_entry = latest[latest.len() - 1u64].id }
+            }
+            if reply is .Some(value) {
+                // The tool round already owns an assistant entry. Finish against
+                // that entry after every sibling result has committed.
+                let .Ok(rows) = try provider_entries(h, conv_id) else { fail .Protocol { msg: "Cannot read reply round" } }
+                let answer = 0u64
+                for row in rows { if row.kind == "assistant_message" { answer = row.id } }
+                let .Ok(.Some(live)) = try h.session.get_document("pi.live", .Conversation { conversation_id: conv_id }, "", now_ms)
+                    else { fail .Protocol { msg: "Missing live reply run" } }
+                let .Ok(patched) = marrow.cyto_runtime.apply_doc_op(live.value_json,
+                    .Set { path: ["run", "yield"], value_json: "{\"answer\":$answer}" })
+                    else { fail .Protocol { msg: "Cannot mark reply" } }
+                if (try h.session.patch_document(live.id, patched, patched, now_ms)) is .Err(e) { fail .Runtime { err: e } }
+                final_text = value.clone()
+                final_json = value.clone()
+                break
             }
             recover_boundary = false
             pending_calls = []
@@ -1791,7 +1863,9 @@ pub linear struct ActiveChatJob {
     pub aborted_notified: bool
 }
 
-priv fn execute_chat_worker_args(move args: ChatWorkerArgs) -> ()
+priv fn no_child_work() -> () {}
+
+priv fn execute_chat_worker_args(move args: ChatWorkerArgs, yield_slot: () -> ()) -> ()
     needs {
         std.tasks.Tasks,
         std.sys.Fs,
@@ -1833,6 +1907,7 @@ priv fn execute_chat_worker_args(move args: ChatWorkerArgs) -> ()
     let res: Result<ChatSendResult, DaemonError> = match try {
         provide { marrow.cyto_store.SqliteStoreLayer(db_path, "", now_ms) } {
             let eff_req = req.clone()
+            eff_req.mailbox_path = .Some(db_path.clone())
             let cid_hint: u64 = match eff_req.conversation_id {
                 .Some(id) if id > 0u64 => id
                 _ => match try allocate_durable_id("conversation") {
@@ -1867,7 +1942,7 @@ priv fn execute_chat_worker_args(move args: ChatWorkerArgs) -> ()
                     cwd,
                     mut coord,
                     now_ms,
-                    abort_flag, obs_state,
+                    abort_flag, obs_state, yield_slot,
                     { change =>
                         if change is .DocumentChanged { doc_id, kind, value_json, .. } {
                             if kind == "pi.live" {
@@ -1913,7 +1988,7 @@ priv fn execute_chat_worker_args(move args: ChatWorkerArgs) -> ()
 }
 
 /// Pool worker loop that executes enqueued `ChatWorkerArgs` concurrently off the main `poll()` loop.
-pub fn run_chat_worker_loop(job_ch: std.sync.Channel<ChatWorkerArgs>) -> ()
+pub fn run_chat_worker_loop(job_ch: std.sync.Channel<ChatWorkerArgs>, children: std.sync.Channel<ChatWorkerArgs>) -> ()
     needs {
         std.tasks.Tasks,
         std.sys.Fs,
@@ -1930,17 +2005,24 @@ pub fn run_chat_worker_loop(job_ch: std.sync.Channel<ChatWorkerArgs>) -> ()
         marrow.mito_tools.ToolExecutor
     }
 {
-    loop () {
-        match try job_ch.recv() {
-            .Ok(args) => execute_chat_worker_args(move args)
-            .Err(_) => break
+    // Only top-level turns may spawn. When a one-shot call parks, use
+    // its slot for a child. Never recurse into another waiting parent.
+    while !job_ch.is_closed() {
+        if children.try_recv() is .Ok(child) {
+            execute_chat_worker_args(move child, no_child_work)
+        } else if job_ch.recv_timeout(20000000) is .Ok(args) {
+            execute_chat_worker_args(move args) {
+                if children.recv_timeout(20_000_000) is .Ok(child) {
+                    execute_chat_worker_args(move child, no_child_work)
+                }
+            }
         }
-        continue()
     }
 }
 
 pub fn enqueue_chat_job(
     job_ch: std.sync.Channel<ChatWorkerArgs>,
+    children: std.sync.Channel<ChatWorkerArgs>,
     call_id: u64,
     hold_id: u64,
     origin: Option<u64>,
@@ -1981,7 +2063,8 @@ pub fn enqueue_chat_job(
         event_sink,
     }
 
-    match job_ch.try_send(move args) {
+    let sent = if req.subagent.is_some() { children.try_send(move args) } else { job_ch.try_send(move args) }
+    match move sent {
         .Ok(()) => ActiveChatJob {
             call_id,
             hold_id,

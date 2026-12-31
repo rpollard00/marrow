@@ -1,0 +1,274 @@
+namespace marrow.ribo_auth
+
+priv fn wait_for_oauth_fixture<T: ?Discard>(
+    stop: std.sync.WaitFlag, deadline: u64, io: () -> Result<T, std.sys.IoError>,
+) -> T fails { std.sys.IoError } {
+    loop {
+        let now = std.perf.now_ns()
+        if stop.is_set() || now >= deadline {
+            fail std.sys.IoError { kind: .TimedOut, path: "OAuth fixture" }
+        }
+        let result = io()
+        match move result {
+            .Ok(value) => return move value
+            .Err(e) => {
+                if e.kind != .WouldBlock { fail e }
+                let _ = stop.wait_timeout(std.num.min(deadline - now, 1_000_000u64))
+            }
+        }
+    }
+}
+
+priv fn oauth_fixture_request(
+    listener: std.os.Fd, stop: std.sync.WaitFlag, deadline: u64, status: u16, body: str,
+) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = wait_for_oauth_fixture(stop, deadline) { try std.sys.Net.accept_nonblocking(listener) }?
+    defer std.sys.Net.close_quiet(move peer)
+    let rx = std.bytes.Bytes.new()
+    let scanned: u64 = 0
+    let end = loop {
+        if (try http.scan_head(rx.view_of(), mut scanned)) is .Ok(end) { break end }
+        oauth_fixture_read(peer, stop, deadline, mut rx)?
+    }
+    let head = http.parse_head(rx.view_of(), end)
+        ?? fail std.sys.IoError { kind: .Invalid, path: "OAuth fixture request head" }
+    let length = http.header(rx.view_of(), head, "content-length")
+        ?? fail std.sys.IoError { kind: .Invalid, path: "OAuth fixture content-length" }
+    let length_text = http.text(rx.view_of(), length.off.to_u64(), length.off.to_u64() + length.len.to_u64()) ?? ""
+    let size = (try std.num.parse_u64(length_text)).ok() ?? 0u64
+    if size == 0u64 || size > 8192u64 {
+        fail std.sys.IoError { kind: .Invalid, path: "OAuth fixture body size" }
+    }
+    while rx.len() < end + size {
+        oauth_fixture_read(peer, stop, deadline, mut rx)?
+    }
+    let tx = std.bytes.Bytes.new()
+    let response = http.Response { status, content_type: "application/json", headers: "", body: .Text(body.clone()) }
+    http.write_response(mut tx, move response, [], true, .Full)
+    let sent: u64 = 0
+    while sent < tx.len() {
+        let count = wait_for_oauth_fixture(stop, deadline) { try std.sys.Net.send_from(peer, tx, sent) }?
+        if count == 0u64 { fail std.sys.IoError { kind: .Invalid, path: "OAuth fixture short write" } }
+        sent += count
+    }
+    (try rx.to_str()).ok() ?? ""
+}
+
+priv fn oauth_fixture_read(
+    peer: std.os.Fd, stop: std.sync.WaitFlag, deadline: u64, mut rx: std.bytes.Bytes,
+) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    if rx.len() >= 16384u64 {
+        fail std.sys.IoError { kind: .Invalid, path: "OAuth fixture request too large" }
+    }
+    let received = wait_for_oauth_fixture(stop, deadline) { try std.sys.Net.recv_upto(peer, mut rx, 2048u64) }?
+    if received == 0u64 {
+        fail std.sys.IoError { kind: .Invalid, path: "OAuth fixture incomplete request" }
+    }
+}
+
+@inline
+priv fn oauth_provider_fixture<T>(
+    replies: [(u16, str)], run: u16 -> Result<T, AuthError>,
+) -> (T, Vec<str>) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, AuthError } {
+    let ports = std.sync.Channel.new<u16>(1u64)
+    defer std.sync.Channel.release(move ports)
+    let stop = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move stop)
+    scope {
+        let peer = fork {
+            defer ports.close()
+            let deadline = std.perf.now_ns() + 3_000_000_000u64
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Net.set_nonblocking(listener, true)?
+            let port = std.sys.Net.local_port(listener)?
+            if ports.try_send(port).is_err() {
+                fail std.sys.IoError { kind: .Invalid, path: "OAuth fixture port" }
+            }
+            let seen: Vec<str> = []
+            for (status, body) in replies {
+                seen.push(oauth_fixture_request(listener, stop, deadline, status, body)?)
+            }
+            seen
+        }
+        let .Ok(port) = ports.recv_timeout(3_000_000_000u64) else {
+            stop.notify_all()
+            std.tasks.Task.cancel(move peer)
+            fail std.sys.IoError { kind: .TimedOut, path: "OAuth fixture listener" }
+        }
+        let result = run(port)
+        match move result {
+            .Ok(value) => (value, std.tasks.Task.join(move peer)?)
+            .Err(e) => {
+                stop.notify_all()
+                std.tasks.Task.cancel(move peer)
+                fail e
+            }
+        }
+    }
+}
+
+priv const FIXTURE_GRANT: str = "{\"device_code\":\"hidden+device\",\"user_code\":\"ABCD-1234\",\"verification_uri\":\"https://example.test/device\",\"expires_in\":45,\"interval\":1}"
+priv const FIXTURE_TOKEN: str = "{\"access_token\":\"hidden-access\",\"refresh_token\":\"hidden-refresh\",\"expires_in\":3600}"
+
+priv fn oauth_fixture_info(port: u16, manual: bool) -> marrow.mito_ai.OAuthProviderInfo {
+    let base = "http://127.0.0.1:$port"
+    marrow.mito_ai.OAuthProviderInfo {
+        id: "example",
+        name: "Example",
+        login_label: "Example OAuth",
+        flow: if manual { .PkceOrDeviceCode } else { .DeviceCode },
+        client_id: "client",
+        scopes: "scope one",
+        authorize_url: if manual { "$base/authorize" } else { "" },
+        device_code_url: "$base/device",
+        device_token_url: "$base/poll",
+        token_url: "$base/token",
+    }
+}
+
+test "device OAuth polls the provider, waits on pending and slows down before adopting a token" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let tmp = std.r#test.TempDir.with_prefix("devauth")?
+        defer { let _ = try tmp.close() }
+        let dir = "${tmp.path()}/accounts"
+        let path = "$dir/example.json"
+        let (_, requests) = (
+            oauth_provider_fixture([
+                (200u16, FIXTURE_GRANT),
+                (400u16, "{\"error\":\"authorization_pending\"}"),
+                (400u16, "{\"error\":\"slow_down\"}"),
+                (400u16, "{\"error\":\"slow_down\",\"interval\":9}"),
+                (200u16, FIXTURE_TOKEN),
+            ]) { port =>
+                try {
+                    let active: Option<ProviderOAuthAttempt> = .None
+                    let started = advance_provider_oauth(mut active, .Start {
+                        info: oauth_fixture_info(port, false), redirect_uri: .None, thing: .Some("account"), target: "main",
+                    }, 0u64)? ?? fail AuthError.Unauthorized { msg: "Expected device attempt" }
+                    assert started.notices == [.DeviceCode {
+                        user_code: "ABCD-1234", verification_uri: "https://example.test/device", verification_uri_complete: .None,
+                    }]
+                    for now in [999u64, 1000u64, 1999u64, 2000u64, 7999u64, 8000u64, 16999u64] {
+                        let view = advance_provider_oauth(mut active, .Tick, now)?
+                        assert view is .Some(a) && a.status == .Working
+                    }
+                    let done = advance_provider_oauth(mut active, .Tick, 17000u64)?
+                    assert done is .Some(a) && a.status == .Done && a.prompt.is_none()
+                    assert (try std.sys.Fs.exists(path)) is .Ok(false)
+                    assert (try advance_provider_oauth(mut active, .Adopt {
+                        attempt_id: started.attempt_id.clone(), flow: started.flow.clone(), thing: .None, target: "main", path: path.clone(),
+                    }, 17001u64)).is_err()
+                    assert (try advance_provider_oauth(mut active, .Adopt {
+                        attempt_id: started.attempt_id.clone(), flow: started.flow.clone(), thing: .Some("account"),
+                        target: "main", path: "$dir/missing/example.json",
+                    }, 17001u64)) is .Err(.Storage { .. })
+                    let adopt = ProviderOAuthAction.Adopt {
+                        attempt_id: started.attempt_id, flow: started.flow, thing: .Some("account"), target: "main", path: path.clone(),
+                    }
+                    assert (advance_provider_oauth(mut active, adopt, 17001u64)?).is_none()
+                    assert (try advance_provider_oauth(mut active, adopt, 17002u64)).is_err()
+                }
+            }
+        )?
+        assert requests.len() == 5u64
+        assert requests[0].starts_with("POST /device ") && requests[0].contains("client_id=client") && requests[0].contains("scope=scope%20one")
+        for i in 1..requests.len() {
+            assert requests[i].starts_with("POST /poll ") && requests[i].contains("device_code=hidden%2Bdevice")
+        }
+        let stored = std.sys.Fs.read_text(path)?
+        let json = std.json.Cursor.new(std.bytes.of_str(stored))
+        assert json.field("access")?.as_str()? == "hidden-access"
+        assert json.field("refresh")?.as_str()? == "hidden-refresh"
+        assert json.field("expires")?.as_i64()? > 0i64
+        assert (std.sys.Fs.stat(path)?.mode & 0o777u16) == 0o600u16
+        assert (std.sys.Fs.stat(dir)?.mode & 0o777u16) == 0o700u16
+    }
+}
+
+test "provider OAuth publishes both notices and exchanges only the matching pasted code" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let tmp = std.r#test.TempDir.with_prefix("paste")?
+        defer { let _ = try tmp.close() }
+        let path = "${tmp.path()}/example.json"
+        std.sys.write_text(path, "previous credential")?
+        let prior = std.sys.Fs.stat(path)?
+        let (challenge, requests) = (
+            oauth_provider_fixture([(200u16, FIXTURE_GRANT), (200u16, FIXTURE_TOKEN)]) { port =>
+                try {
+                    let active: Option<ProviderOAuthAttempt> = .None
+                    let redirect = "http://127.0.0.1:9123/callback"
+                    let started = advance_provider_oauth(mut active, .Start {
+                        info: oauth_fixture_info(port, true), redirect_uri: .Some(redirect.clone()), thing: .None, target: "",
+                    }, 0u64)? ?? fail AuthError.Unauthorized { msg: "Expected manual attempt" }
+                    assert started.notices.len() == 2u64
+                    let .AuthUrl { url } = started.notices[0] else { fail AuthError.Unauthorized { msg: "Expected authorize URL" } }
+                    assert started.notices[1] is .DeviceCode { user_code: "ABCD-1234", .. }
+                    let prompt = started.prompt ?? fail AuthError.Unauthorized { msg: "Expected manual prompt" }
+                    assert prompt.kind is .ManualCode { return_to: .Some(_) }
+                    let parsed = std.url.parse(url) ?? fail AuthError.Unauthorized { msg: "Expected valid authorize URL" }
+                    let query = parsed.query ?? ""
+                    let state = std.url.query_param(query, "state") ?? fail AuthError.Unauthorized { msg: "Expected OAuth state" }
+                    let challenge = std.url.query_param(query, "code_challenge") ?? ""
+                    assert !challenge.is_empty()
+                    for pasted in [
+                        "code", "code#old", "#$state", "code=%ZZ&state=$state", "code=one&code=two&state=$state",
+                        "http://127.0.0.1:9124/callback?code=one&state=$state", "$redirect?code=one&state=$state#extra",
+                        "unparseable?code=one&state=$state",
+                    ] {
+                        assert (try advance_provider_oauth(mut active, .Answer { prompt_id: prompt.prompt_id.clone(), pasted: pasted.clone() }, 1u64))
+                            is .Err(.InvalidToken { .. })
+                    }
+                    let answer = ProviderOAuthAction.Answer { prompt_id: prompt.prompt_id, pasted: "?code=a%2Bb&state=$state" }
+                    let done = advance_provider_oauth(mut active, answer, 2u64)?
+                    assert done is .Some(a) && a.status == .Done && a.prompt.is_none()
+                    assert (try advance_provider_oauth(mut active, answer, 3u64)).is_err()
+                    assert (advance_provider_oauth(mut active, .Adopt {
+                        attempt_id: started.attempt_id, flow: started.flow, thing: .None, target: "", path: path.clone(),
+                    }, 4u64)?).is_none()
+                    challenge
+                }
+            }
+        )?
+        assert requests.len() == 2u64
+        assert requests[1].starts_with("POST /token ") && requests[1].contains("grant_type=authorization_code")
+        assert requests[1].contains("code=a%2Bb") && requests[1].contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A9123%2Fcallback")
+        let body_start = requests[1].find("\r\n\r\n")? + 4u64
+        let verifier = std.url.query_param(requests[1][body_start..], "code_verifier")?
+        assert marrow.mito_ai.compute_pkce_challenge(verifier) == challenge
+        let after = std.sys.Fs.stat(path)?
+        assert prior.inode != after.inode
+        assert (after.mode & 0o777u16) == 0o600u16
+        let saved = std.sys.Fs.read_text(path)?
+        assert std.json.Cursor.new(std.bytes.of_str(saved)).field("access")?.as_str()? == "hidden-access"
+    }
+}
+
+test "device OAuth drops expired and denied grants and hides provider response details" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        for (error, message) in [("expired_token", "expired"), ("access_denied", "refused")] {
+            let (_, requests) = (
+                oauth_provider_fixture([
+                    (200u16, FIXTURE_GRANT),
+                    (400u16, "{\"error\":\"$error\",\"error_description\":\"secret from provider\"}"),
+                ]) { port =>
+                    try {
+                        let active: Option<ProviderOAuthAttempt> = .None
+                        let started = advance_provider_oauth(mut active, .Start {
+                            info: oauth_fixture_info(port, false), redirect_uri: .None, thing: .None, target: "",
+                        }, 0u64)? ?? fail AuthError.Unauthorized { msg: "Expected device attempt" }
+                        let ended = advance_provider_oauth(mut active, .Tick, 1000u64)?
+                            ?? fail AuthError.Unauthorized { msg: "Expected ended device attempt" }
+                        assert ended.status == .Ended
+                        assert ended.failure is .Some(failure) && failure.said == .Known { key: message.clone() } && failure.detail.is_none()
+                        assert (try advance_provider_oauth(mut active, .Adopt {
+                            attempt_id: started.attempt_id, flow: started.flow, thing: .None, target: "", path: "",
+                        }, 1001u64)) is .Err(.InvalidToken { .. })
+                        assert advance_provider_oauth(mut active, .Tick, 2000u64)? == .Some(ended)
+                    }
+                }
+            )?
+            assert requests.len() == 2u64 && requests[1].starts_with("POST /poll ")
+        }
+    }
+}

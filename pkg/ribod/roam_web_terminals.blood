@@ -21,6 +21,7 @@ priv struct WebPty {
     expires: i64 = 0
     sign_in: Option<str> = .None
     closed: bool = false
+    kept: bool = false
 }
 
 priv fn terminal_text(fd: i32, text: str) -> bool needs { RoamNetFfi } {
@@ -47,15 +48,28 @@ priv fn web_terminal_call(mut d: RoamDaemon, t: WebTerminalCall, now: i64) -> ma
         let cwd = json_opt_str_field(at, "folder") ?? resolve_chat_cwd(d.chord_store, t.session)
         let .Ok(folder) = try web_folder(cwd) else { return web_failure(call, "Folder unavailable") }
         let .Ok(key) = try mint_uuid_v4() else { return web_failure(call, "Cannot allocate terminal") }
-        let .Ok(pty) = pty_spawn_shell("/bin/bash", folder, cols.to_u16(), rows.to_u16()) else { return web_failure(call, "Shell unavailable") }
-        let location = TerminalLocation { machine: "local", folder }
+
+        let location = TerminalLocation { machine: "local", folder: folder.clone() }
         let name = json_opt_str_field(t.body, "name") ?? ""
         if (try terminals_store_insert(d.chord_store.db, t.session, key, name, location, t.principal, now)).is_err() {
-            LivePty.close(move pty)
             return web_failure(call, "Cannot save terminal")
         }
+        let socket = "${d.data_dir}/server/terminals.sock"
+        let kept = (try std.sys.Fs.exists("/usr/bin/tmux")).ok() ?? false
+        if kept && ((try terminals_store_set_kept(d.chord_store.db, t.session, key, key)).is_err()
+            || !start_kept(socket, d.home_dir, folder, key, cols, rows)) {
+            let _ = try terminals_store_remove(d.chord_store.db, t.session, key)
+            return web_failure(call, "Cannot start kept terminal")
+        }
+        let opened = if kept { attach_kept(socket, key, cols, rows) }
+            else { pty_spawn_shell("/bin/bash", folder, cols.to_u16(), rows.to_u16()) }
+        let .Ok(pty) = move opened else {
+            if kept { let _ = close_kept(socket, key) }
+            let _ = try terminals_store_remove(d.chord_store.db, t.session, key)
+            return web_failure(call, "Shell unavailable")
+        }
         let palette = terminal_palette(PageColors { foreground: 0xe6e6e6u32, background: 0x141414u32 })
-        d.ptys.push_linear(WebPty { id: key.clone(), session: t.session.clone(), pty, screen: MinimalVt.new(cols, rows, palette) })
+        d.ptys.push_linear(WebPty { kept, id: key.clone(), session: t.session.clone(), pty, screen: MinimalVt.new(cols, rows, palette) })
         d.web_dirty = true
         return web_result(call, "{\"terminal\":\"$key\"}")
     }
@@ -71,12 +85,17 @@ priv fn web_terminal_call(mut d: RoamDaemon, t: WebTerminalCall, now: i64) -> ma
         }
         if t.method == 1u64 {
             if !(ht_json_bool(t.body, "force") ?? false) {
-                let program = d.ptys[i].pty.foreground_name()
+                let program = if d.ptys[i].kept {
+                    kept_query("${d.data_dir}/server/terminals.sock", id, "#{pane_current_command}")
+                } else { d.ptys[i].pty.foreground_name() }
                 let unknown = program.is_none()
                 let foreground: Option<str> = if program == .Some("bash") { .None } else { program }
                 if terminals_host_close_check(foreground, unknown, false) is .Some((_, busy)) {
                     return web_result(call, "{\"kind\":\"busy\",\"program\":${std.json.encode(busy)}}")
                 }
+            }
+            if d.ptys[i].kept && !close_kept("${d.data_dir}/server/terminals.sock", id) {
+                return web_failure(call, "Cannot close kept terminal")
             }
             if (try terminals_store_remove(d.chord_store.db, t.session, id)).is_err() { return web_failure(call, "Cannot close terminal") }
             d.ptys[i].closed = true
@@ -186,4 +205,67 @@ priv fn pump_web_terminals(mut d: RoamDaemon, now: i64) -> () needs { pty.PtySys
             d.web_dirty = true
         } else { d.ptys.push_linear(move t) }
     }
+}
+
+// The private tmux server owns the shell. The daemon owns only an attachment.
+// Never use new-session -A on recovery: a missing program must stay ended.
+priv fn kept_command(args: Vec<str>, home: str, folder: str) -> Option<str> needs { RoamNetFfi } {
+    let env = Map.new<str, str>()
+    env.insert("HOME", home.clone())
+    env.insert("SHELL", "/bin/bash")
+    env.insert("PATH", "/usr/bin:/bin")
+    env.insert("TERM", "xterm-256color")
+    let opts = ProgramOptions {
+        env, cwd: folder.clone(), timeout_ms: 1000, max_bytes: 4096, cancel_fd: -1, aborted: false, texts: shell_env_texts(),
+    }
+    let .Ok(out) = run_program("/usr/bin/tmux", args.view_of(), opts) else { return .None }
+    if out.code != .Some(0) { return .None }
+    let line = (try std.text.from_utf8_slice(out.stdout.view_of())).ok() ?? return .None
+    .Some(line.trim().clone())
+}
+
+priv fn start_kept(sock: str, home: str, folder: str, id: str, cols: u64, rows: u64) -> bool needs { RoamNetFfi } {
+    kept_command(["-S",sock.clone(),"-f","/dev/null","new-session","-d","-s",id.clone(),"-x","$cols","-y","$rows","/bin/bash"], home, folder).is_some()
+}
+
+priv fn kept_query(sock: str, id: str, format: str) -> Option<str> needs { RoamNetFfi } {
+    kept_command(["-S",sock.clone(),"display-message","-p","-t","=$id:",format.clone()], "/", "/")
+}
+
+priv fn close_kept(sock: str, id: str) -> bool needs { RoamNetFfi } {
+    kept_command(["-S",sock.clone(),"kill-session","-t","=$id"], "/", "/").is_some()
+}
+
+priv fn attach_kept(sock: str, id: str, cols: u64, rows: u64) -> Result<LivePty, i32> needs { pty.PtySys, std.os.Libc } {
+    let opts = pty.SpawnOptions {
+        cwd: "/", size: pty.WinSize.new(rows.to_u16(), cols.to_u16()),
+        env: .Clear([("TERM","xterm-256color"),("PATH","/usr/bin:/bin")]),
+    }
+    spawn_live_pty("/usr/bin/tmux", ["-S",sock.clone(),"attach-session","-d","-t","=$id"], opts)
+}
+
+priv fn restore_web_terminals(mut d: RoamDaemon, now: i64) -> ()
+    needs { pty.PtySys, std.os.Libc, RoamNetFfi, marrow.cyto_sqlite.SqlSys }
+{
+    if d.restore_terminals.is_empty() { return }
+    let row = d.restore_terminals.pop() ?? return
+    let sock = "${d.data_dir}/server/terminals.sock"
+    let size = kept_query(sock, row.terminal, "#{window_width} #{window_height}") ?? ""
+    let parts = size.split(" ")
+    if parts.len() == 2 {
+        let cols = (try std.num.parse_u64(parts[0])).ok() ?? 0
+        let rows = (try std.num.parse_u64(parts[1])).ok() ?? 0
+        if cols >= 1 && cols <= 512 && rows >= 1 && rows <= 512 {
+            if attach_kept(sock, row.terminal, cols, rows) is .Ok(pty) {
+                let palette = terminal_palette(PageColors { foreground: 0xe6e6e6u32, background: 0x141414u32 })
+                d.ptys.push_linear(WebPty { kept: true, id: row.terminal, session: row.session, pty, screen: MinimalVt.new(cols, rows, palette) })
+                d.web_dirty = true
+                return
+            }
+            d.restore_terminals.push(row)
+            return
+        }
+    }
+    let _ = try terminals_store_set_ended(d.chord_store.db, row.session, row.terminal, .None, now)
+    d.web_dirty = true
 }

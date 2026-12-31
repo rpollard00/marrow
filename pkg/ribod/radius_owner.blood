@@ -1,0 +1,391 @@
+namespace marrow.ribod
+
+// Only the UID-checked server socket may submit these commands. The client
+// bearer never travels on a Chord link or doubles as the host tunnel secret.
+priv struct RadiusCommand {
+    fd: i32
+    name: str
+    body: str
+}
+
+priv struct RadiusPipe {
+    holder: str
+    child: marrow.mito_drivers.DriverProcess
+}
+
+priv struct RadiusOwner {
+    access: Option<marrow.ribo_radius.RadiusAccessValue> = .None
+    machines: marrow.ribo_radius.RadiusMachinesService
+    forwards: marrow.ribo_radius.DeviceForwardCarrier
+    kept: marrow.ribo_radius.KeptSyncEngine
+    relay: marrow.ribo_radius.RadiusRelay
+    clients: Vec<RadiusPipe> = []
+}
+
+priv fn new_radius_owner(port: u16, endpoint: str) -> RadiusOwner {
+    RadiusOwner {
+        machines: marrow.ribo_radius.RadiusMachinesService.new(""),
+        forwards: marrow.ribo_radius.DeviceForwardCarrier.new(.Some(port)),
+        kept: marrow.ribo_radius.KeptSyncEngine.new("tools", marrow.ribo_radius.MCP_SERVER_KIND,
+            marrow.ribo_radius.MCP_KEY, marrow.ribo_radius.MCP_NAME, "home"),
+        relay: marrow.ribo_radius.RadiusRelay.new(endpoint),
+    }
+}
+
+priv fn RadiusOwner.revoke(mut s: RadiusOwner, holder: str) -> () needs { std.sys.Process, marrow.sys.PiSysFfi } {
+    s.relay.revoke(holder)
+    let old = std.mem.replace(mut s.clients, [])
+    old.drain_with { move p =>
+        if p.holder == holder { marrow.mito_drivers.DriverProcess.abort(move p.child, 0) }
+        else { s.clients.push_linear(move p) }
+    }
+}
+
+priv fn RadiusOwner.reset(mut s: RadiusOwner) -> () needs { std.sys.Process, marrow.sys.PiSysFfi } {
+    let old = std.mem.replace(mut s.clients, [])
+    old.drain_with { move p => marrow.mito_drivers.DriverProcess.abort(move p.child, 0) }
+    s.relay = marrow.ribo_radius.RadiusRelay.new(s.relay.endpoint)
+    s.machines.sign_out()
+    s.machines = marrow.ribo_radius.RadiusMachinesService.new("")
+    s.forwards = marrow.ribo_radius.DeviceForwardCarrier.new(s.forwards.own_port)
+    s.kept.sign_out()
+    s.access = .None
+}
+
+priv fn radius_key(key: str) -> marrow.ribo_radius.RadiusProblem {
+    marrow.ribo_radius.radius_problem(key, "")
+}
+
+priv fn radius_required(body: str, key: str) -> str fails { marrow.ribo_radius.RadiusProblem } {
+    let v = json_opt_str_field(body, key) ?? fail radius_key("invalid")
+    if v.trim().is_empty() || v.contains("\r") || v.contains("\n") || v.contains("\0") { fail radius_key("invalid") }
+    v
+}
+
+// recv_binary is blocking. The isolated helper owns the socket. A stalled
+// Radius peer cannot block the daemon loop or prevent shutdown and reaping.
+priv fn radius_roundtrip(mut child: marrow.mito_drivers.DriverProcess, line: str) -> str
+    needs { std.sys.Clock } fails { marrow.ribo_radius.RadiusProblem }
+{
+    if (try child.write_line(line)).is_err() { fail radius_key("connectFailed") }
+    let .Ok(.Some(reply)) = try child.read_line_within(3000) else { fail radius_key("connectFailed") }
+    if json_opt_str_field(reply, "error") is .Some(key) { fail radius_key(key) }
+    reply
+}
+
+priv fn RadiusOwner.open(mut s: RadiusOwner, access: marrow.ribo_radius.RadiusAccessValue, body: str) -> str
+    needs { std.sys.Process, std.sys.Clock, marrow.sys.PiSysFfi } fails { marrow.ribo_radius.RadiusProblem }
+{
+    let ticket = radius_required(body, "ticket")?
+    let token = radius_required(body, "token")?
+    let idx = for j in 0..s.relay.tickets.len() { if s.relay.tickets[j].ticket == ticket { break j } } else { fail radius_key("staleTarget") }
+    let server = s.relay.tickets[idx].machine_id.clone()
+    let .Ok(holder) = s.relay.authorize_line("$ticket $token\n") else { fail radius_key("staleTarget") }
+    if (ht_json_bool(body, "aborted") ?? false) || s.clients.len() >= 32 || s.clients.any(|c| c.holder == holder) {
+        let _ = s.relay.active_holders.try_pop()
+        fail radius_key("connectFailed")
+    }
+    let cmd = std.sys.command("/proc/self/exe")
+    std.sys.arg(mut cmd, "--radius-client-pipe")
+    let .Ok(child) = try marrow.mito_drivers.DriverProcess.spawn(cmd) else {
+        let _ = s.relay.active_holders.try_pop()
+        fail radius_key("connectFailed")
+    }
+    let head = std.json.Writer.new()
+    head.object { mut w =>
+        w.field_str("server", server)
+        w.field_str("token", token)
+        w.field_str("gateway", access.gateway)
+        w.field_str("bearer", access.bearer)
+        w.field_str("principal", access.principal)
+        w.field_str("organization", access.organization)
+    }
+    if (try radius_roundtrip(mut child, head.finish())) is .Err(e) {
+        marrow.mito_drivers.DriverProcess.abort(move child, 0)
+        let _ = s.relay.active_holders.try_pop()
+        fail e
+    }
+    s.clients.push_linear(RadiusPipe { holder, child })
+    "null"
+}
+
+priv fn radius_owner_command(mut s: RadiusOwner, name: str, body: str) -> str
+    needs { std.sys.Process, std.sys.Clock, marrow.sys.PiSysFfi } fails { marrow.ribo_radius.RadiusProblem }
+{
+    if name == "sign-out" { s.reset(); return "null" }
+    if name == "sign-in" {
+        let access = radius_access(body)?
+        s.reset()
+        s.machines = marrow.ribo_radius.RadiusMachinesService.new(access.gateway)
+        s.machines.signed_in = true
+        s.kept.sign_in(access.gateway, access.bearer)
+        let _ = s.forwards.set_state(true, ht_json_bool(body, "remote") ?? false)
+        let _ = s.forwards.set_origins(marrow.ribo_radius.RelayForwardOrigins {
+            forward_template: json_opt_str_field(body, "forwardTemplate"),
+            public_forward_template: json_opt_str_field(body, "publicForwardTemplate"),
+        })
+        s.access = .Some(access)
+        return "null"
+    }
+    let access = s.access.clone() ?? fail radius_key("notSignedIn")
+    if name == "sync" || name == "machines" {
+        if name == "sync" {
+            let _ = marrow.ribo_radius.parse_machines_listing_json(body)?
+            s.machines.sync_listing(.Ok(body.clone()))
+            for ticket in s.relay.tickets.clone() {
+                if !s.machines.live_rows.any(|row| row.server == ticket.machine_id) { s.revoke(ticket.holder_key) }
+            }
+            s.kept.follow()?
+        }
+        let w = std.json.Writer.new()
+        w.array { mut a =>
+            for row in s.machines.live_rows {
+                a.object { mut item =>
+                    item.field_str("server", row.server)
+                    item.field_str("name", row.name)
+                    item.field_str("status", row.status)
+                }
+            }
+        }
+        return w.finish()
+    }
+    if name == "target" {
+        let server = radius_required(body, "server")?
+        let holder = radius_required(body, "holder")?
+        let _ = s.machines.target_for(.ServerHolder, "thing-$server")?
+        if s.relay.tickets.any(|e| e.holder_key == holder && e.machine_id != server) { s.revoke(holder) }
+        let target = s.relay.issue(holder, server)?
+        return "{\"endpoint\":${std.json.encode(target.endpoint)},\"ticket\":${std.json.encode(target.ticket)}}"
+    }
+    if name == "open" { return s.open(access, body)? }
+    if name == "revoke" { s.revoke(radius_required(body,"holder")?); return "null" }
+    if name == "exchange" {
+        let holder = radius_required(body, "holder")?
+        let payload = radius_required(body, "data")?
+        for i in 0..s.clients.len() {
+            if s.clients[i].holder != holder { continue }
+            match try radius_roundtrip(mut s.clients[i].child, "{\"data\":${std.json.encode(payload)}}") {
+                .Ok(reply) => return reply
+                .Err(e) => { s.revoke(holder); fail e }
+            }
+        }
+        fail radius_key("staleTarget")
+    }
+    if name == "kept" {
+        if ht_json_bool(body, "on") is .Some(on) { s.kept.write_switch(on)? }
+        return "{\"on\":${s.kept.doc.on},\"available\":${s.kept.mcp_source_url().is_some()}}"
+    }
+    if name == "forward-open" {
+        let port = json_opt_u64_field(body,"port") ?? 0
+        if port == 0 || port > 65535 { fail radius_key("invalid") }
+        let _ = s.forwards.open(port.to_u16(), json_opt_str_field(body,"name"), ht_json_bool(body,"public"), .Person { person: access.principal })?
+    } else if name == "forward-close" {
+        s.forwards.close(radius_required(body,"forward")?)
+    } else if name == "forward-public" {
+        let _ = s.forwards.set_public(radius_required(body,"forward")?, ht_json_bool(body,"public") ?? fail radius_key("invalid"))?
+    } else if name != "forwards" { fail radius_key("invalid") }
+    let snap = s.forwards.read()
+    let w = std.json.Writer.new()
+    w.array { mut a =>
+        for row in snap.forwards {
+            a.object { mut item =>
+                item.field_str("forward", row.forward)
+                item.field_str("name", row.name)
+                item.field_u64("port", row.port.to_u64())
+                item.field_bool("public", row.is_public)
+                if row.url is .Some(url) { item.field_str("url", url) }
+                if row.public_url is .Some(url) { item.field_str("publicUrl", url) }
+            }
+        }
+    }
+    w.finish()
+}
+
+priv fn radius_access(body: str) -> marrow.ribo_radius.RadiusAccessValue fails { marrow.ribo_radius.RadiusProblem } {
+    let gateway = radius_required(body,"gateway")?
+    let origin = marrow.ribo_core.Origin.parse(gateway) ?? fail radius_key("invalid")
+    let parsed = (try std.url.parse(gateway)).ok() ?? fail radius_key("invalid")
+    if !parsed.userinfo.is_empty() || !(origin.scheme == "https" || origin.scheme == "wss"
+        || ((origin.scheme == "http" || origin.scheme == "ws") && marrow.ribo_core.is_loopback(gateway))) {
+        fail radius_key("invalid")
+    }
+    marrow.ribo_radius.RadiusAccessValue {
+        gateway, bearer: radius_required(body,"bearer")?, principal: radius_required(body,"principal")?,
+        organization: radius_required(body,"organization")?,
+    }
+}
+
+// Strict stop-and-wait. The parent sends the next line only after the reply.
+priv fn radius_pipe_input() -> Option<str> needs { std.sys.Stdio } {
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < MAX_SERVER_SOCK_LINE_BYTES {
+        if ((try std.sys.Stdio.read_in_max(mut bytes, 8192)).ok() ?? 0) == 0 { return .None }
+        if bytes.view_of()[bytes.len() - 1] == 10u8 { return (try bytes.to_str()).ok() }
+    }
+    .None
+}
+
+priv fn radius_pipe() -> () needs { std.sys.Stdio, http.Tls, http.HostLookup, std.sys.Net, marrow.sys.PiSysFfi }
+    fails { marrow.ribo_radius.RadiusProblem }
+{
+    let input = radius_pipe_input() ?? fail radius_key("invalid")
+    let access = radius_access(input)?
+    let server = radius_required(input, "server")?
+    let token = radius_required(input, "token")?
+    radius_client_open(access, server, token)?
+}
+
+priv fn radius_exchange(exchange: ([u8]) -> Result<Vec<u8>, marrow.ribo_radius.RadiusProblem>) -> ()
+    needs { std.sys.Stdio } fails { marrow.ribo_radius.RadiusProblem }
+{
+    write_stdout("{}\n")
+    while radius_pipe_input() is .Some(request) {
+        let encoded = radius_required(request,"data")?
+        let bytes = (try std.enc.base64_decode_vec(std.bytes.of_str(encoded), .Standard)).ok() ?? fail radius_key("invalid")
+        let data = exchange(bytes.view_of())?
+        let reply = std.enc.base64_str(data.view_of(), .Standard)
+        write_stdout("{\"data\":\"$reply\"}\n")
+    }
+}
+
+priv fn radius_owner_loop(ch: std.sync.Channel<RadiusCommand>, port: u16, endpoint: str) -> ()
+    needs { std.sys.Process, std.sys.Clock, marrow.sys.PiSysFfi, RoamNetFfi }
+{
+    let s = new_radius_owner(port, endpoint)
+    defer close_radius_owner(move s)
+    while (try ch.recv()) is .Ok(job) {
+        if !ch.is_closed() {
+            let reply = match try radius_owner_command(mut s, job.name, job.body) {
+                .Ok(value) => "{\"kind\":\"answer\",\"value\":$value}\n"
+                .Err(problem) => "{\"kind\":\"error\",\"key\":${std.json.encode(problem.key)}}\n"
+            }
+            let _ = write_socket_all(job.fd, std.bytes.of_str(reply).view_of(), 200)
+        }
+        RoamNetFfi.close(job.fd)
+    }
+}
+
+priv fn close_radius_owner(move s: RadiusOwner) -> () needs { std.sys.Process, marrow.sys.PiSysFfi } {
+    let RadiusOwner { clients, .. } = move s
+    clients.drain_with { move p => marrow.mito_drivers.DriverProcess.abort(move p.child, 0) }
+}
+
+priv fn radius_client_open(access: marrow.ribo_radius.RadiusAccessValue, server: str, token: str) -> ()
+    needs { std.sys.Stdio, http.HostLookup, http.Tls, std.sys.Net, marrow.sys.PiSysFfi }
+    fails { marrow.ribo_radius.RadiusProblem }
+{
+    let origin = marrow.ribo_core.Origin.parse(access.gateway) ?? fail radius_key("invalid")
+    if origin.scheme == "https" || origin.scheme == "wss" {
+        let stream = radius_tls_connect(origin)?
+        defer http.Tls.close(move stream)
+        let raw = (try marrow.sys.random_bytes(16)).ok() ?? fail radius_key("connectFailed")
+        let nonce: [u8; 16] = [raw[0],raw[1],raw[2],raw[3],raw[4],raw[5],raw[6],raw[7],
+            raw[8],raw[9],raw[10],raw[11],raw[12],raw[13],raw[14],raw[15]]
+        let host = if origin.port is .Some(port) && port != 443 { "${origin.host}:$port" } else { origin.host.clone() }
+        let extra: [(str,str)] = [("Authorization", "Bearer ${access.bearer}")]
+        let ws = (try http.WsClient.connect(host, "/v1/servers/${marrow.ribo_radius.percent_encode(server)}/connect",
+            nonce, extra, .Some(marrow.ribo_radius.CLIENT_SUBPROTOCOL), http.WsClientConfig {
+                max_header_bytes: 16384, max_frame_bytes: 16777216, max_message_bytes: 16777216
+            })).ok() ?? fail radius_key("connectFailed")
+        let pending: Vec<http.WsEvent> = []
+        radius_tls_flush(stream, mut ws)?
+        loop {
+            radius_tls_receive(stream, mut ws, mut pending)?
+            if ws.phase() == .Open { break }
+            if ws.phase() == .Closed { fail radius_key("connectFailed") }
+        }
+        if !pending.any(|e| e is .Opened { protocol: .Some(p) } && p == marrow.ribo_radius.CLIENT_SUBPROTOCOL) {
+            fail radius_key("connectFailed")
+        }
+        let head = "{\"type\":\"pi-env\",\"token\":${std.json.encode(token)}}"
+        let mask = radius_pipe_mask()?
+        if (try ws.send_text(head, mask)).is_err() { fail radius_key("connectFailed") }
+        radius_tls_flush(stream, mut ws)?
+        radius_exchange { data =>
+            try radius_tls_exchange(stream, mut ws, mut pending, data)
+        }?
+        return
+    }
+    let logs: Vec<str> = []
+    let channel = marrow.ribo_radius.open_client_channel(.Some(access.clone()), server, token, false, mut logs)?
+    defer marrow.ribo_radius.RadiusClientChannel.close(move channel)
+    radius_exchange { data =>
+        try { channel.send_binary(data)?; channel.recv_binary()? }
+    }?
+}
+
+priv fn radius_pipe_mask() -> [u8; 4] needs { marrow.sys.PiSysFfi } fails { marrow.ribo_radius.RadiusProblem } {
+    let bytes = (try marrow.sys.random_bytes(4)).ok() ?? fail radius_key("connectFailed")
+    [bytes[0], bytes[1], bytes[2], bytes[3]]
+}
+
+priv fn radius_tls_connect(origin: marrow.ribo_core.Origin) -> http.TlsStream
+    needs { http.HostLookup, http.Tls, std.sys.Net } fails { marrow.ribo_radius.RadiusProblem }
+{
+    let port = origin.port ?? 443u16
+    let host = if origin.host.starts_with("[") { origin.host[1..origin.host.len()-1].clone() } else { origin.host.clone() }
+    let ips: Vec<str> = if (try std.sys.SocketAddr.parse_ip(host, port)).is_ok() { [host.clone()] }
+        else { (try http.HostLookup.resolve(host)).ok() ?? fail radius_key("unreachable") }
+    for ip in ips {
+        let .Ok(addr) = try std.sys.SocketAddr.parse_ip(ip, port) else { continue }
+        let .Ok(fd) = try std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2, nsec: 0 })) else { continue }
+        let cfg = http.TlsConnectConfig { server_name: host.clone(), alpn_h2: false, timeout_ms: 2000 }
+        let .Ok(opened) = try http.Tls.connect(fd.borrow().raw_fd().to_u64(), cfg) else {
+            std.sys.Net.close_quiet(move fd)
+            fail radius_key("connectFailed")
+        }
+        let _ = std.os.into_raw(move fd)
+        let http.TlsOpened { stream, alpn: _ } = move opened
+        return move stream
+    }
+    fail radius_key("unreachable")
+}
+
+// The owner bounds the entire helper round trip. Also bound each TLS I/O
+// operation here and drain automatic pong/close frames before waiting again.
+priv fn radius_tls_flush(stream: http.TlsStream, mut ws: http.WsClient) -> ()
+    needs { http.Tls } fails { marrow.ribo_radius.RadiusProblem }
+{
+    while !ws.tx_view().is_empty() {
+        let .Ok(.Some(n)) = try http.Tls.write_some_within(stream, ws.tx_view(), .Some(2000000000))
+            else { fail radius_key("connectFailed") }
+        if n == 0 { fail radius_key("connectFailed") }
+        ws.consume_tx(n)
+    }
+}
+
+priv fn radius_tls_receive(stream: http.TlsStream, mut ws: http.WsClient, mut pending: Vec<http.WsEvent>) -> ()
+    needs { http.Tls, marrow.sys.PiSysFfi } fails { marrow.ribo_radius.RadiusProblem }
+{
+    let .Ok(.Some(bytes)) = try http.Tls.read_within(stream, 16384, .Some(2000000000))
+        else { fail radius_key("connectFailed") }
+    if bytes.is_empty() { fail radius_key("connectFailed") }
+    if (try ws.receive(bytes.view_of(), mut pending)) is .Err(err) {
+        if err is .BadUpgrade { status, .. } {
+            if status == 401 { fail radius_key("sessionEnded") }
+            if status == 404 { fail radius_key("machineRemoved") }
+            if status == 503 { fail radius_key("machineOffline") }
+        }
+        fail radius_key("connectFailed")
+    }
+    while ws.has_pending_reply() { let _ = ws.encode_next_reply(radius_pipe_mask()?) }
+    radius_tls_flush(stream, mut ws)?
+}
+
+priv fn radius_tls_exchange(stream: http.TlsStream, mut ws: http.WsClient, mut pending: Vec<http.WsEvent>, data: [u8]) -> Vec<u8>
+    needs { http.Tls, marrow.sys.PiSysFfi } fails { marrow.ribo_radius.RadiusProblem }
+{
+    let key = radius_pipe_mask()?
+    if (try ws.send_binary(data, key)).is_err() { fail radius_key("connectFailed") }
+    radius_tls_flush(stream, mut ws)?
+    loop {
+        while (try pending.remove(0)) is .Ok(event) {
+            match move event {
+                .Message(.Binary(bytes)) => return move bytes
+                .Message(.Text(_)) | .Closed(_) => fail radius_key("connectFailed")
+                _ => ()
+            }
+        }
+        radius_tls_receive(stream, mut ws, mut pending)?
+    }
+}

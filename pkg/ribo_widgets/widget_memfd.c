@@ -9,6 +9,9 @@
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/landlock.h>
+#include <linux/openat2.h>
+#include <poll.h>
+#include <signal.h>
 #include <linux/seccomp.h>
 #include <math.h>
 #include <stddef.h>
@@ -849,7 +852,20 @@ static int bp_landlock_probe_abi(void) {
     return (int)abi;
 }
 
-static int bp_apply_landlock_ro(const char *ro_dir, int *out_abi) {
+static int bp_allow_fd(int rules, int fd, uint64_t rights) {
+    struct landlock_path_beneath_attr rule = { .allowed_access = rights, .parent_fd = fd };
+    return syscall(SYS_landlock_add_rule, rules, LANDLOCK_RULE_PATH_BENEATH, &rule, 0) ? -errno : 0;
+}
+
+static int bp_allow_path(int rules, const char *path, uint64_t rights) {
+    int fd = open(path, O_PATH | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    int rc = bp_allow_fd(rules, fd, rights);
+    close(fd);
+    return rc;
+}
+
+static int bp_apply_landlock_ro(const char *ro_dir, int *out_abi, int exec_fd) {
     int abi = bp_landlock_probe_abi();
     if (out_abi) *out_abi = abi > 0 ? abi : 0;
     if (abi <= 0) {
@@ -891,17 +907,25 @@ static int bp_apply_landlock_ro(const char *ro_dir, int *out_abi) {
         return -errno;
     }
 
-    if (ro_dir && ro_dir[0] != '\0') {
-        int dir_fd = open(ro_dir, O_PATH | O_CLOEXEC);
-        if (dir_fd >= 0) {
-            struct landlock_path_beneath_attr rule = {
-                .allowed_access = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR,
-                .parent_fd = dir_fd,
-            };
-            (void)syscall(SYS_landlock_add_rule, ruleset_fd, LANDLOCK_RULE_PATH_BENEATH, &rule, 0);
-            close(dir_fd);
-        }
+    int rc = 0;
+    if (ro_dir && *ro_dir)
+        rc = bp_allow_path(ruleset_fd, ro_dir, LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR);
+    if (!rc && exec_fd >= 0) {
+        // ABI 3 is the first to mediate O_TRUNC. Grant execution on the
+        // pinned program and ELF interpreter only, never the build tree.
+        if (abi < 3) rc = -EOPNOTSUPP;
+        uint64_t rx = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_EXECUTE;
+        if (!rc) rc = bp_allow_fd(ruleset_fd, exec_fd, rx);
+#if defined(__x86_64__)
+        const char *loader = "/lib64/ld-linux-x86-64.so.2";
+#else
+        const char *loader = "/lib/ld-linux-aarch64.so.1";
+#endif
+        if (!rc) rc = bp_allow_path(ruleset_fd, loader, rx);
+        if (!rc) rc = bp_allow_path(ruleset_fd, "/usr/lib", LANDLOCK_ACCESS_FS_READ_FILE);
+        if (!rc) rc = bp_allow_path(ruleset_fd, "/lib", LANDLOCK_ACCESS_FS_READ_FILE);
     }
+    if (rc) { close(ruleset_fd); return rc; }
 
     if (syscall(SYS_landlock_restrict_self, ruleset_fd, 0) != 0) {
         int e = errno;
@@ -921,7 +945,7 @@ static int bp_apply_landlock_ro(const char *ro_dir, int *out_abi) {
 #error "Unsupported architecture for widget seccomp-bpf filter"
 #endif
 
-static int bp_apply_seccomp_filter(void) {
+static int bp_apply_seccomp_filter(int exec_fd) {
     struct sock_filter filter[96];
     uint16_t n = 0;
 
@@ -933,10 +957,24 @@ static int bp_apply_seccomp_filter(void) {
     // Load syscall number
     filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)offsetof(struct seccomp_data, nr));
 
-    // Explicit allowlist of safe memory/write/futex/clock/exit/read-only syscalls.
-    // Anything not listed (including execve, execveat, socket, connect, ptrace, mount, fork, clone)
-    // falls through to SECCOMP_RET_ERRNO | EPERM.
+    // Only the launch filter admits execveat on the pinned descriptor.
+    // Landlock also checks the executable and interpreter at exec time.
+    if (exec_fd >= 0) {
+        filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_execveat, 0, 6);
+        filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
+        filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)exec_fd, 0, 3);
+        filter[n++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[4]));
+        filter[n++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AT_EMPTY_PATH, 0, 1);
+        filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+        filter[n++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
+    }
+
     const uint32_t allowed[] = {
+        // Dynamic loader and single-threaded libc startup.
+        SYS_pread64, SYS_set_tid_address, SYS_set_robust_list, SYS_rt_sigaction,
+#ifdef SYS_arch_prctl
+        SYS_arch_prctl,
+#endif
         SYS_read,
         SYS_write,
         SYS_writev,
@@ -1016,7 +1054,7 @@ static int bp_apply_seccomp_filter(void) {
     return 0;
 }
 
-int32_t bp_widget_apply_sandbox(uint64_t rlimit_as_bytes, const char *ro_dir, uint32_t *out_status_mask) {
+int32_t bp_widget_apply_sandbox(uint64_t rlimit_as_bytes, const char *ro_dir, uint32_t *out_status_mask, int exec_fd) {
     uint32_t mask = 0u;
     if (out_status_mask) *out_status_mask = 0u;
 
@@ -1041,7 +1079,7 @@ int32_t bp_widget_apply_sandbox(uint64_t rlimit_as_bytes, const char *ro_dir, ui
 
     // 3. Landlock ABI v1..v5 read-only ruleset (graceful if kernel/container lacks Landlock)
     int ll_abi = 0;
-    int ll_rc = bp_apply_landlock_ro(ro_dir, &ll_abi);
+    int ll_rc = bp_apply_landlock_ro(ro_dir, &ll_abi, exec_fd);
     if (ll_rc == 0) {
         mask |= BP_SANDBOX_LANDLOCK;
     } else if (ll_rc == -ENOSYS || ll_rc == -EOPNOTSUPP || ll_rc == -EPERM || ll_rc == -EACCES) {
@@ -1052,7 +1090,7 @@ int32_t bp_widget_apply_sandbox(uint64_t rlimit_as_bytes, const char *ro_dir, ui
     }
 
     // 4. seccomp-bpf strict syscall filter
-    int sc_rc = bp_apply_seccomp_filter();
+    int sc_rc = bp_apply_seccomp_filter(exec_fd);
     if (sc_rc != 0) {
         if (out_status_mask) *out_status_mask = mask;
         return sc_rc;
@@ -1062,6 +1100,82 @@ int32_t bp_widget_apply_sandbox(uint64_t rlimit_as_bytes, const char *ro_dir, ui
     if (out_status_mask) *out_status_mask = mask;
     return 0;
 }
+
+// The host also embeds this file with renamed mapping symbols. Only the
+// widget package exports the worker process API.
+#ifndef bp_widget_apply_sandbox
+int32_t bp_widget_launch(const char *binary, const char *folder, const char *socket_env,
+                         const char *widget_env, const char *worker_env, int32_t *output) {
+    // Reject symlinks in every component, including replacements since
+    // the daemon resolved these paths under the workspace root.
+    struct open_how how = { .flags = O_PATH | O_CLOEXEC, .resolve = RESOLVE_NO_SYMLINKS };
+    int exe = syscall(SYS_openat2, AT_FDCWD, binary, &how, sizeof(how));
+    if (exe < 0) return -errno;
+    // A detached daemon may start with closed standard descriptors.
+    // Keep the executable clear of the child's stdio redirection.
+    if (exe <= STDERR_FILENO) {
+        int pinned = fcntl(exe, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        int err = errno;
+        close(exe);
+        if (pinned < 0) return -err;
+        exe = pinned;
+    }
+    how.flags |= O_DIRECTORY;
+    int dir = syscall(SYS_openat2, AT_FDCWD, folder, &how, sizeof(how));
+    int pipefd[2];
+    if (dir < 0 || pipe2(pipefd, O_CLOEXEC) < 0) {
+        int err = errno;
+        close(exe);
+        if (dir >= 0) close(dir);
+        return -err;
+    }
+    pid_t parent = getpid();
+    pid_t pid = fork();
+    if (pid == 0) {
+        // No libc allocation, environment mutation or path lookup via PATH
+        // after fork. The only inherited descriptors are diagnostic output.
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) || getppid() != parent ||
+            fchdir(dir) || syscall(SYS_close_range, 3u, ~0u, CLOSE_RANGE_CLOEXEC) ||
+            dup2(pipefd[1], STDOUT_FILENO) < 0 || dup2(pipefd[1], STDERR_FILENO) < 0 ||
+            fcntl(STDOUT_FILENO, F_SETFD, 0) || fcntl(STDERR_FILENO, F_SETFD, 0))
+            _exit(126);
+        close(STDIN_FILENO);
+        uint32_t mask = 0;
+        if (bp_widget_apply_sandbox(512ULL << 20, ".", &mask, exe) ||
+            !(mask & BP_SANDBOX_LANDLOCK)) _exit(126);
+        char *argv[] = { (char *)binary, NULL };
+        char *env[] = { (char *)socket_env, (char *)widget_env, (char *)worker_env, NULL };
+        syscall(SYS_execveat, exe, "", argv, env, AT_EMPTY_PATH);
+        _exit(127);
+    }
+    int err = errno;
+    close(exe);
+    close(dir);
+    close(pipefd[1]);
+    if (pid < 0) { close(pipefd[0]); return -err; }
+    *output = pipefd[0];
+    return pid;
+}
+
+int32_t bp_widget_read(int32_t fd, uint8_t *dst, uint64_t cap, int32_t timeout_ms) {
+    struct pollfd p = { .fd = fd, .events = POLLIN };
+    if (poll(&p, 1, timeout_ms) <= 0) return 0;
+    ssize_t n = read(fd, dst, cap);
+    return n > 0 ? (int32_t)n : 0;
+}
+
+int32_t bp_widget_reap(int32_t pid, int32_t stop) {
+    if (pid <= 0) return 1;
+    int status;
+    pid_t result;
+    do { result = waitpid(pid, &status, WNOHANG); } while (result < 0 && errno == EINTR);
+    if (result == 0 && stop) {
+        kill(pid, SIGKILL);
+        do { result = waitpid(pid, &status, 0); } while (result < 0 && errno == EINTR);
+    }
+    return result != 0;
+}
+#endif
 
 int32_t bp_widget_sandbox_selftest(
     uint64_t rlimit_as_bytes,
@@ -1107,7 +1221,7 @@ int32_t bp_widget_sandbox_selftest(
         rep.landlock_abi = ll_abi > 0 ? ll_abi : 0;
 
         uint32_t status_mask = 0u;
-        rep.apply_rc = bp_widget_apply_sandbox(rlimit_as_bytes, dir_ptr, &status_mask);
+        rep.apply_rc = bp_widget_apply_sandbox(rlimit_as_bytes, dir_ptr, &status_mask, -1);
         rep.status_mask = status_mask;
         rep.no_new_privs = prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0);
 

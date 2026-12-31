@@ -166,6 +166,27 @@ pub fn subagents_init_db(db: marrow.cyto_sqlite.Db) -> ()
             kind TEXT NOT NULL,
             created_at INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS roam_subagent_launches (
+            conversation TEXT PRIMARY KEY, principal TEXT NOT NULL, place TEXT NOT NULL, prompt TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS roam_subagent_inputs (
+            message_id INTEGER PRIMARY KEY, target TEXT NOT NULL
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS roam_subagent_inputs_target ON roam_subagent_inputs(target, message_id);
+        CREATE TRIGGER IF NOT EXISTS clear_archived_carrier AFTER UPDATE OF archived ON pi_subagent_rows
+        WHEN NEW.archived=1
+        BEGIN
+            DELETE FROM roam_subagent_inputs WHERE target=NEW.conversation;
+            DELETE FROM roam_subagent_launches WHERE conversation=NEW.conversation;
+        END;
+        CREATE TRIGGER IF NOT EXISTS queue_subagent_input AFTER INSERT ON pi_subagent_messages
+        WHEN NEW.kind IN ('message','result','cancelled')
+        BEGIN
+            INSERT INTO roam_subagent_inputs(message_id,target) VALUES(NEW.id,NEW.to_conv);
+        END;
+        CREATE TABLE IF NOT EXISTS roam_subagent_once (
+            conversation TEXT PRIMARY KEY, schema_json TEXT, settled INTEGER NOT NULL DEFAULT 0
+        ) STRICT;
         CREATE TABLE IF NOT EXISTS roam_subagent_durable (
             conversation TEXT PRIMARY KEY,
             durable_cid INTEGER NOT NULL,
@@ -533,8 +554,17 @@ pub fn subagents_set_archived(db: marrow.cyto_sqlite.Db, conversation: str, arch
     fails { SubagentsError }
 {
     let arch_i: i64 = if archived { 1 } else { 0 }
-    let sql = "UPDATE pi_subagent_rows SET archived = $arch_i WHERE conversation = '${sa_esc(conversation)}';"
-    match try db.exec(sql) { .Ok(_) => (), .Err(e) => fail sa_sql_err(e) }
+    let .Ok(st) = try db.prepare("UPDATE pi_subagent_rows AS r SET archived=?1 WHERE conversation=?2 AND
+        (?1=1 OR NOT EXISTS (SELECT 1 FROM pi_subagent_rows n WHERE n.session=r.session AND n.name=r.name
+            AND n.archived=0 AND n.conversation<>r.conversation))") else { fail .Db { message: "cannot prepare archive" } }
+    defer st.finalize()
+    if (try st.bind_i64(1,arch_i)) is .Err(e) { fail sa_sql_err(e) }
+    if (try st.bind_text(2,conversation)) is .Err(e) { fail sa_sql_err(e) }
+    match try st.step() {
+        .Ok(.Done) => { if db.changes() != 1 { fail .Invalid { message: "subagent missing or name in use" } } }
+        .Err(e) => fail sa_sql_err(e)
+        _ => fail .Db { message: "unexpected archive result" }
+    }
 }
 
 /// Updates a subagent's live status and last text (`working` returns working, never partial text).
@@ -717,6 +747,7 @@ priv fn subagents_run_meta(db: marrow.cyto_sqlite.Db, conv: str, cid: u64, place
     }
     .Some(SubagentRunMeta {
         conversation: conv.clone(), name, place_id: place.clone(), anchor_task_id: anchor, tools,
+        reply_schema: web_lookup(db, "SELECT schema_json FROM roam_subagent_once WHERE conversation=?1", conv),
         parent_conv: if parent.is_empty() { .None } else { .Some(parent) },
     })
 }
@@ -735,31 +766,37 @@ pub fn subagents_complete_from_turn(
     needs { marrow.cyto_sqlite.SqlSys }
 {
     if (try subagents_init_db(db)).is_err() { return false }
-    let .Ok(chk) = try db.prepare("SELECT status FROM pi_subagent_rows WHERE conversation=?1 LIMIT 1;") else { return false }
-    let cur_status = ""
-    let found = false
-    let _ = try chk.bind_text(1, conv)
-    if (try chk.step()) is .Ok(.Row) {
-        found = true
-        cur_status = (try chk.col_text(0)).ok() ?? ""
+    if (try db.begin_immediate()).is_err() { return false }
+    let committed = false
+    defer { if !committed && db.in_transaction() { let _ = try db.try_rollback() } }
+    let .Ok(chk) = try db.prepare("SELECT r.status, COALESCE(o.settled,-1) FROM pi_subagent_rows r LEFT JOIN roam_subagent_once o USING(conversation) WHERE r.conversation=?1")
+        else { return false }
+    let once = false
+    {
+        defer chk.finalize()
+        if (try chk.bind_text(1, conv)).is_err() || (try chk.step()) != .Ok(.Row) { return false }
+        let current = (try chk.col_text(0)).ok() ?? return false
+        once = chk.col_i64(1) >= 0
+        if current == "cancelled" && !once || current == "completed" || current == "failed" || (once && chk.col_i64(1) != 0) { return false }
     }
-    chk.finalize()
-    if !found || cur_status == "cancelled" {
-        return false
+    if (try subagents_set_status(db, conv, status, text)).is_err() || db.changes() != 1 { return false }
+    if once {
+        let carrier = CarrierTaskModel.new(conv, conv, name, parent_conv, true, true, false, true)
+        carrier.step_deliver(1)
+        let delivery = DeliveredDocModel.new()
+        let _ = carrier.step_settled(mut delivery, SettledSubagentInput {
+            submission_id: conv.clone(), is_done: status == "completed", answer_text: text.clone(), reason: status.clone()
+        }, 0, false, "main", false, .None)
+        if !(carrier.phase is .Archive { .. }) || (try subagents_set_archived(db, conv, true)).is_err() { return false }
+        if !web_sql(db, "UPDATE roam_subagent_once SET settled=1 WHERE conversation=?1 AND settled=0", [conv.clone()]) || db.changes() != 1 { return false }
+        carrier.step_archive()
+    } else if parent_conv is .Some(pconv) && !pconv.is_empty() {
+        let msg_kind = if status == "cancelled" { "cancelled" } else { "result" }
+        if (try subagents_send_message(db, pconv, conv, name, text, msg_kind, false, false, now_ms)).is_err() { return false }
     }
-    if cur_status == "completed" && status != "completed" {
-        return false
-    }
-    if (try subagents_set_status(db, conv, status, text)).is_err() {
-        return false
-    }
-    if parent_conv is .Some(pconv) {
-        if !pconv.is_empty() {
-            let msg_kind = if status == "cancelled" { "cancelled" } else { "result" }
-            let _ = try subagents_send_message(db, pconv, conv, name, text, msg_kind, false, false, now_ms)
-        }
-    }
-    true
+    if !web_sql(db, "DELETE FROM roam_subagent_launches WHERE conversation=?1", [conv.clone()]) { return false }
+    committed = (try db.commit()).is_ok()
+    committed
 }
 
 priv fn sa_verify_place(db: marrow.cyto_sqlite.Db, conv: str, args_json: str) -> ()
@@ -818,6 +855,13 @@ pub fn subagents_dispatch_json(
 ) -> str
     needs { marrow.cyto_sqlite.SqlSys }
     fails { SubagentsError }
+{
+    dispatch_carrier(db, method, args_json, now_ms, authorized_place, .None)?
+}
+
+priv fn dispatch_carrier(db: marrow.cyto_sqlite.Db, method: str, args_json: str, now_ms: i64,
+    authorized_place: Option<str>, model_principal: Option<str>) -> str
+    needs { marrow.cyto_sqlite.SqlSys } fails { SubagentsError }
 {
     subagents_init_db(db)?
     let place = authorized_place ?? (sa_json_opt_str(args_json, "placeId") ?? marrow.ribo_things.DEFAULT_HOME_PLACE_ID)
@@ -894,6 +938,7 @@ pub fn subagents_dispatch_json(
         return w.finish()
     }
     if method == "subagents.send" {
+        if roam_raw(args_json, "schema").is_some() { fail .Invalid { message: "schema is for spawn" } }
         let to_c = sa_json_opt_str(args_json, "to") ?? fail .Invalid { message: "to required" }
         sa_verify_place(db, to_c, args_json)?
         let from_c = sa_json_opt_str(args_json, "from") ?? "main"
@@ -930,7 +975,7 @@ pub fn subagents_dispatch_json(
         }
         if (try db.begin_immediate()) is .Err(e) { fail sa_sql_err(e) }
         let committed = false
-        defer { if !committed { db.rollback() } }
+        defer { if !committed && db.in_transaction() { let _ = try db.try_rollback() } }
         sa_bind_place(db, "subagent_session", session, place)?
         sa_bind_place(db, "subagent", conv, place)?
         if parent_conv is .Some(parent) {
@@ -950,10 +995,31 @@ pub fn subagents_dispatch_json(
             allowlist,
             .None
         )?
+        let once = sa_json_opt_bool(args_json, "once") ?? false
+        let schema = roam_raw(args_json, "schema")
+        if schema.is_some() && !once { fail .Invalid { message: "schema requires once" } }
+        if once {
+            if schema is .Some(raw) && !((try std.json.Value.parse(raw)) is .Ok(.Object { .. })) {
+                fail .Invalid { message: "expected reply schema" }
+            }
+            let .Ok(st) = try db.prepare("INSERT INTO roam_subagent_once(conversation, schema_json) VALUES(?1,?2)") else {
+                fail .Db { message: "cannot prepare one-shot" }
+            }
+            defer st.finalize()
+            if (try st.bind_text(1, conv)).is_err() { fail .Db { message: "cannot bind one-shot" } }
+            if schema is .Some(raw) && (try st.bind_text(2, raw)).is_err() { fail .Db { message: "cannot bind schema" } }
+            if (try st.step()) != .Ok(.Done) { fail .Db { message: "cannot save one-shot" } }
+        }
         if sa_json_opt_str(args_json, "prompt") is .Some(prompt) {
             if !prompt.is_empty() {
                 let from_c = parent_conv ?? "main"
                 subagents_send_message(db, row.conversation, from_c, "main", prompt, "spawn", false, false, now_ms)?
+                if model_principal is .Some(principal) {
+                    if !web_sql(db, "INSERT INTO roam_subagent_launches(conversation,principal,place,prompt) VALUES(?1,?2,?3,?4)",
+                        [conv.clone(),principal.clone(),place.clone(),prompt.clone()]) || db.changes() != 1 {
+                        fail .Db { message: "could not queue carrier" }
+                    }
+                }
             }
         }
         if (try db.commit()) is .Err(e) { fail sa_sql_err(e) }
@@ -1140,4 +1206,120 @@ pub fn subagents_dispatch_json(
         return w.finish()
     }
     fail .Invalid { message: "unknown subagents method: $method" }
+}
+// A stable message ID bridges the mailbox and the harness's separate WAL
+// commit. Replaying after a crash between those commits is idempotent.
+priv fn submit_carrier_inputs(mut h: marrow.cyto_runtime.DurableHarness, path: str, req: ChatSendRequest,
+    cid: marrow.cyto_core.ConversationId, now: i64) -> ()
+    needs { marrow.cyto_sqlite.SqlSys, marrow.cyto_store.DurableStore } fails { DaemonError }
+{
+    let db = marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_WRITE)
+        ?? fail .Io { msg: "Cannot open carrier inbox" }
+    defer db.close()
+    if web_lookup(db, "SELECT name FROM sqlite_master WHERE type='table' AND name=?1", "roam_subagent_inputs").is_none() { return }
+    let target = if req.subagent is .Some(sa) { sa.conversation.clone() } else { "${cid.raw}" }
+    if lookup_subagent_stored_place(db, target) != .Some(req.place_id.clone()) { return }
+    let batch: Vec<(i64,str)> = []
+    {
+        let st = db.prepare("SELECT m.id, m.text FROM roam_subagent_inputs q JOIN pi_subagent_messages m ON m.id=q.message_id
+            WHERE q.target=?1 ORDER BY q.message_id LIMIT 128") ?? fail .Io { msg: "Cannot read carrier inbox" }
+        defer st.finalize()
+        st.bind_text(1, target) ?? fail .Io { msg: "Cannot select carrier" }
+        loop () {
+            match try st.step() {
+                .Ok(.Done) => break
+                .Ok(.Row) => batch.push((st.col_i64(0), st.col_text(1) ?? fail .Io { msg: "Cannot read message" }))
+                .Err(e) => fail .Io { msg: "Cannot read carrier input: $e" }
+            }
+        }
+    }
+    for item in batch {
+        let request_id = "subagent:${cid.raw}:${item.0}"
+        match try h.submit_input_entry(cid, .Steer, item.1, .None, .Some(request_id), true, now, []) {
+            .Ok(.Ok(_)) => ()
+            .Ok(.Err(msg)) => fail .Protocol { msg }
+            .Err(e) => fail .Runtime { err: e }
+        }
+        if !web_sql(db, "DELETE FROM roam_subagent_inputs WHERE message_id=?1 AND target=?2", ["${item.0}",target.clone()]) {
+            fail .Io { msg: "Cannot acknowledge carrier input" }
+        }
+    }
+}
+
+// Construct arguments from the live conversation. Never accept a model-supplied
+// principal, place, session, caller flag, parent or conversation ID.
+priv fn carrier_tool_call(db: marrow.cyto_sqlite.Db, req: ChatSendRequest, cfg: AgentRuntimeConfig,
+    cid: u64, action: str, args: str, now: i64) -> str
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } fails { SubagentsError }
+{
+    subagents_init_db(db)?
+    let switches = subagents_effective_switches(db, "pi.subagents.default")?
+    if !req.carrier_tools || !switches.enabled || switches.disabled.contains("manage") {
+        fail .Forbidden { message: "subagent tools are disabled" }
+    }
+    let main = if req.subagent is .Some(sa) { sa.parent_conv.clone() ?? fail .Invalid { message: "missing parent" } } else { "$cid" }
+    let session = if req.subagent is .Some(sa) {
+        web_lookup(db, "SELECT session FROM pi_subagent_rows WHERE conversation=?1 AND archived=0", sa.conversation)
+            ?? fail .Forbidden { message: "subagent is not active" }
+    } else { "conversation:$cid" }
+    if lookup_resource_place(db, "subagent_session", session) is .Some(place) && place != req.place_id {
+        fail .Forbidden { message: "session is outside caller place" }
+    }
+    let base = "\"placeId\":${std.json.encode(req.place_id)},\"session\":${std.json.encode(session)}"
+    if action == "list" { return subagents_dispatch_json(db, "subagents.list", "{$base}", now, .Some(req.place_id.clone()))? }
+    if action == "spawn" {
+        if req.subagent.is_some() { fail .Forbidden { message: "subagents start no subagents" } }
+        let name = sa_json_opt_str(args, "name") ?? fail .Invalid { message: "name required" }
+        let prompt = sa_json_opt_str(args, "prompt") ?? fail .Invalid { message: "prompt required" }
+        if prompt.trim().is_empty() { fail .Invalid { message: "prompt required" } }
+        let once = sa_json_opt_bool(args, "once") ?? false
+        let tools = sa_requested_tools(args)? ?? "null"
+        let rnd = (try marrow.sys.random_bytes(16)).ok() ?? fail .Db { message: "cannot allocate conversation" }
+        let conv = "sub-${std.enc.hex_str(rnd.view_of())}"
+        let body = "{$base,\"conversation\":\"$conv\",\"name\":${std.json.encode(name)},\"parentConversation\":\"$cid\",\"prompt\":${std.json.encode(prompt)},\"once\":$once,\"tools\":$tools,\"model\":${std.json.encode(cfg.model_id)},\"provider\":${std.json.encode(cfg.provider)}"
+        if roam_raw(args, "schema") is .Some(schema) { body.push(",\"schema\":$schema") }
+        body.push("}")
+        return dispatch_carrier(db, "subagents.spawn", body, now, .Some(req.place_id.clone()), .Some(req.principal.clone()))?
+    }
+    let to = sa_json_opt_str(args, "to") ?? fail .Invalid { message: "recipient required" }
+    let target = if to == "main" && req.subagent.is_some() { main.clone() } else {
+        let rows = subagents_list_rows(db, session)?
+        for row in rows {
+            if row.name == to && !row.archived { break row.conversation.clone() }
+        } else { fail .Invalid { message: "unknown recipient" } }
+    }
+    if lookup_subagent_stored_place(db, target) != .Some(req.place_id.clone()) { fail .Forbidden { message: "recipient unavailable" } }
+    let sender = if req.subagent is .Some(sa) { sa.conversation.clone() } else { main }
+    let author = if req.subagent is .Some(sa) { sa.name.clone() } else { "main" }
+    let text = sa_json_opt_str(args, "text") ?? fail .Invalid { message: "message required" }
+    subagents_send_message(db, target, sender, author, text, "message", false, false, now)?
+    "{\"ok\":true}"
+}
+
+priv fn carrier_tool_outcome(path: str, req: ChatSendRequest, cfg: AgentRuntimeConfig, cid: u64, name: str, args: str,
+    now: i64, abort: std.sync.Shared<std.sync.Atomic<bool>>, yield_slot: () -> ()) -> marrow.mito_tools.ToolOutcome
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi, std.sys.Clock }
+{
+    let .Ok(db) = try marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_WRITE)
+        else { return marrow.mito_tools.ToolOutcome.err_text("Carrier database unavailable") }
+    defer db.close()
+    let action = name["${SUBAGENTS_NAMESPACE}__".len()..]
+    let result = match try carrier_tool_call(db, req, cfg, cid, action, args, now) {
+        .Ok(body) => body
+        .Err(err) => return marrow.mito_tools.ToolOutcome.err_text("$err")
+    }
+    if action != "spawn" || !(sa_json_opt_bool(args,"once") ?? false) { return marrow.mito_tools.ToolOutcome.ok_text(result) }
+    let conv = sa_json_opt_str(result, "conversation") ?? return marrow.mito_tools.ToolOutcome.err_text("Missing child")
+    // Cancellation detaches this waiter only. The independently owned launch
+    // still settles and archives the one-shot, including after a restart.
+    let deadline = std.sys.Clock.now() + std.num.min(60000u64, cfg.tool_timeout_ms) * 1000000u64
+    while std.sys.Clock.now() < deadline && !(abort.with { a => a.load(.Acquire) }) {
+        if (try subagents_read_answer(db, conv)) is .Ok((status, answer)) {
+            if status == "completed" { return marrow.mito_tools.ToolOutcome.ok_text(answer ?? "") }
+            if status == "failed" || status == "cancelled" { return marrow.mito_tools.ToolOutcome.err_text(answer ?? status) }
+        }
+        // Park on the child queue, lending this worker to an admitted child.
+        yield_slot()
+    }
+    marrow.mito_tools.ToolOutcome.err_text("Subagent waiter detached")
 }
