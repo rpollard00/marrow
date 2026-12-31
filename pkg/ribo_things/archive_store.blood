@@ -334,10 +334,9 @@ pub fn arch_set_role(
     }
     match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
     // Setting an agent's role outside its session workspace makes the session Private.
-    if party_key.starts_with("agent/") {
+    if party_key.starts_with("agent/") && AccessRung.from_str(role) != .None {
         let sess_id = party_key[6..party_key.len()].clone()
-        let is_outside = !arch_is_in_subtree(db, workspace_id, sess_id)
-        if is_outside {
+        if workspace_id != sess_id {
             arch_set_private(db, sess_id, true)?
         }
     }
@@ -476,17 +475,33 @@ priv fn arch_path_of(db: marrow.cyto_sqlite.Db, workspace_id: str) -> Option<str
     match res { .Ok(v) => v, .Err(_) => Option.None }
 }
 
-priv fn arch_is_in_subtree(db: marrow.cyto_sqlite.Db, candidate_ws: str, root_ws: str) -> bool
-    needs { marrow.cyto_sqlite.SqlSys }
-{
-    let .Some(rp) = arch_path_of(db, root_ws) else { return false }
-    let .Some(cp) = arch_path_of(db, candidate_ws) else { return false }
-    cp.starts_with(rp)
-}
-
 priv fn path_upper_bound(path_text: str) -> str {
     if path_text.len() == 0u64 { return "0" }
     "${path_text[0..path_text.len() - 1u64]}0"
+}
+
+priv fn arch_workspace_location(db: marrow.cyto_sqlite.Db, workspace_id: str) -> (str, str, i64, bool)
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
+    let found: Result<Option<(str, str, i64, bool)>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "SELECT parent_id, path_text, archived_at, is_leaf FROM roam_arch_workspaces
+             WHERE workspace_id = ?1 AND cut_by = '';"
+        )?
+        defer st.finalize()
+        st.bind_text(1, workspace_id)?
+        if st.step()? == .Row {
+            .Some((st.col_text(0)?, st.col_text(1)?, st.col_i64(2), st.col_i64(3) != 0))
+        } else {
+            .None
+        }
+    }
+    match found {
+        .Ok(.Some(location)) => location
+        .Ok(.None) => fail .NotFound { entity: "workspace", id: workspace_id.clone() }
+        .Err(e) => fail map_sql_err(e)
+    }
 }
 
 /// Archives a workspace subtree atomically with one unique monotonic `archived_at` value.
@@ -499,16 +514,22 @@ pub fn arch_archive_workspace(
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThingsError }
 {
+    arch_exec_sql(db, "BEGIN IMMEDIATE;")?
+    errdefer db.rollback()
+    let (actual_parent, target_path, archived_at, _) = arch_workspace_location(db, workspace_id)?
+    if parent_id.is_empty() || parent_id != actual_parent {
+        fail .InvalidInput { msg: "$workspace_id is not directly below $parent_id" }
+    }
     let parent_arch = arch_workspace_archived_at(db, parent_id)?
     if parent_arch != 0 {
         fail .Archived { entity: "workspace", id: parent_id.clone() }
     }
-    let .Some(target_path) = arch_path_of(db, workspace_id) else {
-        fail .NotFound { entity: "workspace", id: workspace_id.clone() }
+    if archived_at != 0 {
+        arch_exec_sql(db, "COMMIT;")?
+        return archived_at
     }
     let upper = path_upper_bound(target_path)
     let stamp = next_archive_stamp(db, now_ms)?
-    arch_exec_sql(db, "BEGIN IMMEDIATE;")?
 
     let sub_ids: Vec<str> = []
     let sub_res: Result<(), marrow.cyto_sqlite.SqlError> = try {
@@ -523,10 +544,7 @@ pub fn arch_archive_workspace(
             sub_ids.push(st.col_text(0)?)
         }
     }
-    if sub_res is .Err(e) {
-        let _ = try db.exec("ROLLBACK;")
-        fail map_sql_err(e)
-    }
+    if sub_res is .Err(e) { fail map_sql_err(e) }
 
     let thing_ids: Vec<str> = []
     let body_res: Result<(), marrow.cyto_sqlite.SqlError> = try {
@@ -598,10 +616,7 @@ pub fn arch_archive_workspace(
             }
         }
     }
-    if body_res is .Err(e) {
-        let _ = try db.exec("ROLLBACK;")
-        fail map_sql_err(e)
-    }
+    if body_res is .Err(e) { fail map_sql_err(e) }
     arch_exec_sql(db, "COMMIT;")?
     stamp
 }
@@ -617,42 +632,38 @@ pub fn arch_restore_workspace(
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThingsError }
 {
-    let parent_arch = arch_workspace_archived_at(db, parent_id)?
+    arch_exec_sql(db, "BEGIN IMMEDIATE;")?
+    errdefer db.rollback()
+    let (_, parent_path, parent_arch, _) = arch_workspace_location(db, parent_id)?
     if parent_arch != 0 {
         fail .Archived { entity: "workspace", id: parent_id.clone() }
     }
+    let (_, target_path, target_stamp, _) = arch_workspace_location(db, workspace_id)?
+    if target_path == parent_path || !target_path.starts_with(parent_path) {
+        fail .InvalidInput { msg: "$workspace_id is not below $parent_id" }
+    }
     let stats = RestoreStats { read_keys: 0u64, updated_agent_keys: 0u64, restored_workspaces: 0u64 }
-
-    // 1. Walk ancestors from target up to live parent (reads only).
-    let to_restore_ws: Vec<str> = []
-    let involved_stamps: Vec<i64> = []
-    let target_stamp = arch_workspace_archived_at(db, workspace_id)?
     if target_stamp == 0 {
+        arch_exec_sql(db, "COMMIT;")?
         return stats
     }
+
+    // Walk to the nearest live ancestor before writing any rows.
+    let to_restore_ws: Vec<str> = []
+    let involved_stamps: Vec<i64> = []
     let cur = workspace_id.clone()
-    while !cur.is_empty() && cur != parent_id {
-        let r: Result<Option<(str, i64)>, marrow.cyto_sqlite.SqlError> = try {
-            let st = db.prepare("SELECT parent_id, archived_at FROM roam_arch_workspaces WHERE workspace_id = ?1 AND cut_by = '';")?
-            defer st.finalize()
-            st.bind_text(1, cur)?
-            if st.step()? == .Row { .Some((st.col_text(0)?, st.col_i64(1))) } else { .None }
-        }
-        let .Some((next_p, st_val)) = (match r { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }) else {
-            fail .NotFound { entity: "workspace", id: cur }
-        }
+    while cur != parent_id {
+        let (next_p, _, st_val, _) = arch_workspace_location(db, cur)?
         stats.read_keys = stats.read_keys + 1u64
-        if st_val != 0 {
-            push_unique_str(mut to_restore_ws, cur.clone())
-            push_unique_i64(mut involved_stamps, st_val)
+        if st_val == 0 {
+            fail .InvalidInput { msg: "$workspace_id must be restored through its nearest live ancestor" }
         }
+        push_unique_str(mut to_restore_ws, cur)
+        push_unique_i64(mut involved_stamps, st_val)
         cur = next_p
     }
 
-    // 2. Include descendants inside target subtree stamped with target's own archive stamp.
-    let .Some(target_path) = arch_path_of(db, workspace_id) else {
-        fail .NotFound { entity: "workspace", id: workspace_id.clone() }
-    }
+    // Include descendants in the target's own archive.
     let upper = path_upper_bound(target_path)
     let desc_res: Result<(), marrow.cyto_sqlite.SqlError> = try {
         let st = db.prepare(
@@ -686,8 +697,7 @@ pub fn arch_restore_workspace(
     }
     if all_ws_res is .Err(e) { fail map_sql_err(e) }
 
-    // 4. Write phase (all reads completed).
-    arch_exec_sql(db, "BEGIN IMMEDIATE;")?
+    // 4. Restore the planned rows.
     let wr_res: Result<(), marrow.cyto_sqlite.SqlError> = try {
         for i in 0..to_restore_ws.len() {
             let wid = to_restore_ws[i]
@@ -711,12 +721,12 @@ pub fn arch_restore_workspace(
         // Restore roles in involved_stamps iff BOTH workspace_id and agent's session workspace are live.
         for si in 0..involved_stamps.len() {
             let sv = involved_stamps[si]
-            let r_rows: Vec<(str, str, str)> = []
-            let sel = db.prepare("SELECT at_id, workspace_id, party_key FROM roam_arch_roles WHERE archived_at = ?1;")?
+            let r_rows: Vec<(str, str, str, str)> = []
+            let sel = db.prepare("SELECT at_id, workspace_id, party_key, role FROM roam_arch_roles WHERE archived_at = ?1;")?
             defer sel.finalize()
             sel.bind_i64(1, sv)?
             while sel.step()? == .Row {
-                r_rows.push((sel.col_text(0)?, sel.col_text(1)?, sel.col_text(2)?))
+                r_rows.push((sel.col_text(0)?, sel.col_text(1)?, sel.col_text(2)?, sel.col_text(3)?))
             }
             for ri in 0..r_rows.len() {
                 let at_id = r_rows[ri].0
@@ -748,10 +758,9 @@ pub fn arch_restore_workspace(
                 upd.bind_text(3, pk)?
                 let _ = upd.step()?
                 // If an outside agent role row became live again, make its session Private in this commit (#10489).
-                if blocker == 0 && pk.starts_with("agent/") {
+                if blocker == 0 && pk.starts_with("agent/") && AccessRung.from_str(r_rows[ri].3) != .None {
                     let sess_id = pk[6..pk.len()].clone()
-                    let is_outside = !arch_is_in_subtree(db, wid, sess_id)
-                    if is_outside {
+                    if wid != sess_id {
                         let priv_upd = db.prepare("UPDATE roam_arch_workspaces SET is_private = 1 WHERE workspace_id = ?1;")?
                         defer priv_upd.finalize()
                         priv_upd.bind_text(1, sess_id)?
@@ -789,10 +798,7 @@ pub fn arch_restore_workspace(
             let _ = um.step()?
         }
     }
-    if wr_res is .Err(e) {
-        let _ = try db.exec("ROLLBACK;")
-        fail map_sql_err(e)
-    }
+    if wr_res is .Err(e) { fail map_sql_err(e) }
     arch_exec_sql(db, "COMMIT;")?
     stats
 }
@@ -870,42 +876,38 @@ pub fn arch_move_workspace(db: marrow.cyto_sqlite.Db, workspace_id: str, to_pare
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThingsError }
 {
-    let .Some(old_path) = arch_path_of(db, workspace_id) else {
-        fail .NotFound { entity: "workspace", id: workspace_id.clone() }
+    arch_exec_sql(db, "BEGIN IMMEDIATE;")?
+    errdefer db.rollback()
+    let (parent, old_path, archived_at, _) = arch_workspace_location(db, workspace_id)?
+    let (_, new_parent_path, destination_archived_at, destination_is_leaf) = arch_workspace_location(db, to_parent_id)?
+    if archived_at != 0 {
+        fail .Archived { entity: "workspace", id: workspace_id.clone() }
     }
-    let .Some(new_parent_path) = arch_path_of(db, to_parent_id) else {
-        fail .NotFound { entity: "workspace", id: to_parent_id.clone() }
+    if destination_archived_at != 0 {
+        fail .Archived { entity: "workspace", id: to_parent_id.clone() }
+    }
+    if parent.is_empty() || destination_is_leaf || new_parent_path.starts_with(old_path) {
+        fail .InvalidInput { msg: "cannot move $workspace_id below $to_parent_id" }
     }
     let new_prefix = "$new_parent_path$workspace_id/"
     let upper = path_upper_bound(old_path)
-    let rows: Vec<(str, str)> = []
-    let sel: Result<(), marrow.cyto_sqlite.SqlError> = try {
-        let st = db.prepare("SELECT workspace_id, path_text FROM roam_arch_workspaces WHERE path_text >= ?1 AND path_text < ?2;")?
+    let updated: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "UPDATE roam_arch_workspaces
+             SET parent_id = CASE WHEN workspace_id = ?1 THEN ?2 ELSE parent_id END,
+                 path_text = ?3 || substr(path_text, length(?4) + 1)
+             WHERE path_text >= ?4 AND path_text < ?5;"
+        )?
         defer st.finalize()
-        st.bind_text(1, old_path)?
-        st.bind_text(2, upper)?
-        while st.step()? == .Row { rows.push((st.col_text(0)?, st.col_text(1)?)) }
+        st.bind_text(1, workspace_id)?
+        st.bind_text(2, to_parent_id)?
+        st.bind_text(3, new_prefix)?
+        st.bind_text(4, old_path)?
+        st.bind_text(5, upper)?
+        let _ = st.step()?
     }
-    if sel is .Err(e) { fail map_sql_err(e) }
-    let upd: Result<(), marrow.cyto_sqlite.SqlError> = try {
-        for i in 0..rows.len() {
-            let wid = rows[i].0
-            let pt = rows[i].1
-            let suffix = pt[old_path.len()..pt.len()].clone()
-            let updated_path = "$new_prefix$suffix"
-            let st = if wid == workspace_id {
-                db.prepare("UPDATE roam_arch_workspaces SET parent_id = ?1, path_text = ?2 WHERE workspace_id = ?3;")?
-            } else {
-                db.prepare("UPDATE roam_arch_workspaces SET path_text = ?2 WHERE workspace_id = ?3 AND ?1 = ?1;")?
-            }
-            defer st.finalize()
-            st.bind_text(1, to_parent_id)?
-            st.bind_text(2, updated_path)?
-            st.bind_text(3, wid)?
-            let _ = st.step()?
-        }
-    }
-    match upd { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
+    if updated is .Err(e) { fail map_sql_err(e) }
+    arch_exec_sql(db, "COMMIT;")?
 }
 
 /// Refuses removing a thing in an archived workspace or a fixed thing.
@@ -1010,81 +1012,59 @@ priv fn caller_party_keys(db: marrow.cyto_sqlite.Db, caller: WorldCaller) -> Vec
     }
 }
 
-priv fn role_at_for_keys(
-    db: marrow.cyto_sqlite.Db,
-    ws_id: str,
-    keys: [str],
-    now_ms: i64,
-    include_archived_stamp: i64
-) -> Option<AccessRung>
-    needs { marrow.cyto_sqlite.SqlSys }
-{
-    let best: Option<AccessRung> = .None
-    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
-        let st = db.prepare(
-            "SELECT party_key, role, expires_at_ms, archived_at FROM roam_arch_roles WHERE at_id = ?1;"
-        )?
-        defer st.finalize()
-        st.bind_text(1, ws_id)?
-        while st.step()? == .Row {
-            let pk = st.col_text(0)?
-            let role_str = st.col_text(1)?
-            let exp = st.col_i64(2)
-            let arch = st.col_i64(3)
-            if !str_vec_contains(keys, pk) { continue }
-            if exp > 0 && now_ms >= exp { continue }
-            if arch != 0 && arch != include_archived_stamp { continue }
-            let rung = AccessRung.from_str(role_str)
-            best = match best {
-                .None => .Some(rung)
-                .Some(prev) => if AccessRung.rank(rung) > AccessRung.rank(prev) { .Some(rung) } else { .Some(prev) }
-            }
-        }
-    }
-    let _ = res
-    best
-}
-
 priv fn is_present_in_workspace(
     db: marrow.cyto_sqlite.Db,
     ws_id: str,
     keys: [str],
     now_ms: i64,
-    include_archived_stamp: i64
-) -> bool
-    needs { marrow.cyto_sqlite.SqlSys }
-{
+    include_archived_stamp: i64,
+    private_on_restore: bool
+) -> bool needs { marrow.cyto_sqlite.SqlSys } {
+    if keys.is_empty() { return false }
     let cur = ws_id.clone()
-    let is_target = true
-    let passed_private = false
-    while !cur.is_empty() {
-        let info_res: Result<Option<(str, bool)>, marrow.cyto_sqlite.SqlError> = try {
-            let st = db.prepare("SELECT parent_id, is_private FROM roam_arch_workspaces WHERE workspace_id = ?1 AND cut_by = '';")?
-            defer st.finalize()
-            st.bind_text(1, cur)?
-            if st.step()? == .Row { .Some((st.col_text(0)?, st.col_i64(1) != 0)) } else { .None }
-        }
-        let .Some((parent_id, is_priv)) = (match info_res { .Ok(v) => v, .Err(_) => Option<(str, bool)>.None }) else {
-            return false
-        }
-        let st_filter = if is_target { include_archived_stamp } else { 0 }
-        let row = role_at_for_keys(db, cur, keys, now_ms, st_filter)
-        if row is .Some(rung) {
-            if rung == .None { return false }
-            if !passed_private {
-                return true
+    let stamp = include_archived_stamp
+    let walk: Vec<str> = []
+    let privates: Vec<str> = []
+    let rows: Vec<RoleAtRow> = []
+    let read: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let workspace = db.prepare(
+            "SELECT parent_id, is_private FROM roam_arch_workspaces
+             WHERE workspace_id = ?1 AND archived_at = ?2 AND cut_by = '';"
+        )?
+        defer workspace.finalize()
+        let roles = db.prepare(
+            "SELECT party_key, role FROM roam_arch_roles WHERE at_id = ?1 AND archived_at = ?2
+             AND (expires_at_ms <= 0 OR expires_at_ms > ?3);"
+        )?
+        defer roles.finalize()
+        while !cur.is_empty() {
+            workspace.bind_text(1, cur)?
+            workspace.bind_i64(2, stamp)?
+            if workspace.step()? != .Row { return false }
+            let parent = workspace.col_text(0)?
+            walk.push(cur.clone())
+            if workspace.col_i64(1) != 0 || (cur == ws_id && private_on_restore) {
+                privates.push(cur.clone())
             }
-            if rung == .Admin {
-                return true
+            workspace.reset()?
+            roles.bind_text(1, cur)?
+            roles.bind_i64(2, stamp)?
+            roles.bind_i64(3, now_ms)?
+            while roles.step()? == .Row {
+                let party = roles.col_text(0)?
+                if str_vec_contains(keys, party) {
+                    let rank = AccessRung.from_str(roles.col_text(1)?).rank() + 1
+                    rows.push(RoleAtRow { at: cur.clone(), party_key: party, role_rank: rank })
+                }
             }
+            roles.reset()?
+            cur = parent
+            stamp = 0
         }
-        if is_priv {
-            passed_private = true
-        }
-        is_target = false
-        cur = parent_id
     }
-    false
+    if read.is_err() { return false }
+    let answer = role_at_pure(keys[0], keys[1u64..keys.len()], walk.view_of(), privates.view_of(), rows.view_of(), [])
+    answer.role_rank > 0
 }
 
 priv fn would_restore_make_private(
@@ -1098,27 +1078,18 @@ priv fn would_restore_make_private(
     let ak = "agent/$ws_id"
     let res: Result<bool, marrow.cyto_sqlite.SqlError> = try {
         let st = db.prepare(
-            "SELECT r.workspace_id, r.expires_at_ms, r.archived_at, w.archived_at
-             FROM roam_arch_roles r
-             LEFT JOIN roam_arch_workspaces w ON w.workspace_id = r.workspace_id
-             WHERE r.party_key = ?1;"
+            "SELECT 1 FROM roam_arch_roles r
+             JOIN roam_arch_workspaces w ON w.workspace_id = r.workspace_id
+             WHERE r.party_key = ?1 AND r.workspace_id != ?2 AND r.role != 'none'
+             AND (r.expires_at_ms <= 0 OR r.expires_at_ms > ?3) AND r.archived_at = ?4
+             AND w.cut_by = '' AND w.archived_at IN (0, ?4) LIMIT 1;"
         )?
         defer st.finalize()
         st.bind_text(1, ak)?
-        let outside = false
-        while st.step()? == .Row {
-            let r_ws = st.col_text(0)?
-            let exp = st.col_i64(1)
-            let r_arch = st.col_i64(2)
-            let w_arch = st.col_i64(3)
-            if r_ws == ws_id { continue }
-            if exp > 0 && now_ms >= exp { continue }
-            if r_arch == 0 || (r_arch == ws_stamp && w_arch == 0) {
-                outside = true
-                break
-            }
-        }
-        outside
+        st.bind_text(2, ws_id)?
+        st.bind_i64(3, now_ms)?
+        st.bind_i64(4, ws_stamp)?
+        st.step()? == .Row
     }
     match res { .Ok(v) => v, .Err(_) => false }
 }
@@ -1131,7 +1102,7 @@ priv fn is_inert_or_present_at(
 ) -> bool
     needs { marrow.cyto_sqlite.SqlSys }
 {
-    if is_present_in_workspace(db, ws_id, keys, now_ms, 0) {
+    if is_present_in_workspace(db, ws_id, keys, now_ms, 0, false) {
         return true
     }
     // Check if caller has any live non-None role row in a descendant workspace.
@@ -1250,15 +1221,7 @@ pub fn arch_query_archived_list(
             continue
         }
         let restore_priv = is_priv || would_restore_make_private(db, wid, arch_at, now_ms)
-        let own_role = role_at_for_keys(db, wid, keys.view_of(), now_ms, arch_at)
-        let allowed = match own_role {
-            .Some(rung) => rung != .None
-            .None => {
-                if restore_priv { false }
-                else { is_present_in_workspace(db, pid, keys.view_of(), now_ms, 0) }
-            }
-        }
-        if allowed {
+        if is_present_in_workspace(db, wid, keys.view_of(), now_ms, arch_at, restore_priv) {
             visible.push(ArchiveRow {
                 workspace_id: wid.clone(),
                 kind_name: kind_n.clone(),
@@ -1365,12 +1328,7 @@ pub fn arch_get_archived_place(
         fail .Forbidden { reason: "archived place denied" }
     }
     let restore_priv = is_priv || would_restore_make_private(db, workspace_id, arch_at, now_ms)
-    let own_role = role_at_for_keys(db, workspace_id, keys.view_of(), now_ms, arch_at)
-    let allowed = match own_role {
-        .Some(rung) => rung != .None
-        .None => !restore_priv && is_present_in_workspace(db, pid, keys.view_of(), now_ms, 0)
-    }
-    if !allowed {
+    if !is_present_in_workspace(db, workspace_id, keys.view_of(), now_ms, arch_at, restore_priv) {
         fail .Forbidden { reason: "archived place denied" }
     }
     (pid, wname)
