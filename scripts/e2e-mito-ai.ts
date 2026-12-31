@@ -7659,6 +7659,185 @@ async function main() {
       }) });
     }
 
+    const azureDeepSeek = "deepseek-v4-pro";
+    const azureDeepSeekOptions = { modelsRaw: JSON.stringify({ providers: {
+      azure: {
+        baseUrl: `${mock.origin}/openai/v1`, apiKey: "azure-loopback",
+        models: [{
+          id: azureDeepSeek, api: "openai-completions", reasoning: true,
+          thinkingLevelMap: { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: null, max: null },
+          compat: { supportsDeveloperRole: true, thinkingFormat: "deepseek",
+            promptCacheKeyMode: "enabled", supportsLongCacheRetention: true },
+        }],
+      },
+    } }) };
+    for (const [title, level, expectedEffort] of [
+      ["[#12130] Azure DeepSeek uses reasoning effort for high thinking", "high", "high"],
+      ["[#12131] Azure DeepSeek clamps max thinking to the highest supported effort", "max", "high"],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        mock.setTurns([{ text: "Azure DeepSeek reply" }]);
+        const res = await runMito(bin, modelArgs("azure", azureDeepSeek, ["--thinking", level, "--print", "Azure thinking"]), env);
+        assert(res.code === 0 && res.stdout.includes("Azure DeepSeek reply") && mock.requests.length === 1, res.stderr || res.stdout);
+        const req = mock.requests[0];
+        assert(req.protocol === "completions" && req.body.model === azureDeepSeek &&
+          req.body.reasoning_effort === expectedEffort && !("thinking" in req.body), req.rawBody);
+        return `wire reasoning effort: ${expectedEffort}`;
+      }, azureDeepSeekOptions);
+    }
+
+    await runScenario("[#12133] Azure DeepSeek omits prompt cache fields with long retention from the environment", async (env) => {
+      mock.setTurns([{ text: "Azure cache reply" }]);
+      const session = join(env.sessionsDir, "azure-cache.jsonl");
+      const args = modelArgs("azure", azureDeepSeek, ["--session", session, "--print", "Azure cache"]);
+      const res = await runMito(bin, args.filter(arg => arg !== "--no-session"), env, 20_000, { PI_CACHE_RETENTION: "long" });
+      assert(res.code === 0 && res.stdout.includes("Azure cache reply") && mock.requests.length === 1, res.stderr || res.stdout);
+      assert(existsSync(session), "expected a persisted session for the cache key");
+      const req = mock.requests[0];
+      assert(req.protocol === "completions" && !("prompt_cache_key" in req.body) &&
+        !("prompt_cache_retention" in req.body), req.rawBody);
+      return "the persisted session sent neither prompt cache field";
+    }, azureDeepSeekOptions);
+
+    await runScenario("[#12134] Azure DeepSeek sends the configured prompt under the system role", async (env) => {
+      mock.setTurns([{ text: "Azure system reply" }]);
+      const prompt = "Follow the Azure system instructions.";
+      const res = await runMito(bin, modelArgs("azure", azureDeepSeek,
+        ["--thinking", "low", "--system-prompt", prompt, "--print", "Azure system"]), env);
+      assert(res.code === 0 && res.stdout.includes("Azure system reply") && mock.requests.length === 1, res.stderr || res.stdout);
+      const req = mock.requests[0];
+      const messages = req.body.messages as Array<{ role: string; content: string }>;
+      assert(req.body.reasoning_effort === "low" && messages[0]?.role === "system" &&
+        messages[0].content.includes(prompt), req.rawBody);
+      return "the configured system prompt reached the provider alongside low reasoning effort";
+    }, azureDeepSeekOptions);
+
+    await runScenario("[#12137] Azure DeepSeek replays reasoning_content on the prior assistant turn", async (env) => {
+      mock.setTurns([{ reasoning: "internal reasoning", text: "first answer" }, { text: "second answer" }]);
+      const rpc = new RpcClient(bin, modelArgs("azure", azureDeepSeek, ["--thinking", "high", "--mode", "rpc"]), env);
+      try {
+        await routedPrompt(rpc, "azure-first", "First Azure question");
+        await routedPrompt(rpc, "azure-second", "Second Azure question");
+      } finally {
+        await rpc.close();
+      }
+      assert(mock.requests.length === 2, `expected two Azure requests, got ${mock.requests.length}`);
+      const messages = mock.requests[1].body.messages as Array<Record<string, unknown>>;
+      const prior = messages.find(message => message.role === "assistant");
+      assert(prior?.content === "first answer" && prior.reasoning_content === "internal reasoning", JSON.stringify(messages));
+      return "the second request included the first answer and its reasoning_content";
+    }, azureDeepSeekOptions);
+
+    for (const [title, thinking, effort] of [
+      ["[#12150] Baseten enables GLM thinking and sends the requested effort", "high", "high"],
+      ["[#12151] Baseten explicitly disables opt-in GLM thinking when off", "off", "none"],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        mock.setTurns([{ text: "Baseten reply" }]);
+        const res = await runMito(bin, modelArgs("baseten", "zai-org/GLM-5.2", ["--thinking", thinking, "--print", "Baseten thinking"]),
+          env, 20_000, { BASETEN_API_KEY: "baseten-loopback" });
+        assert(res.code === 0 && res.stdout.includes("Baseten reply") && mock.requests.length === 1, res.stderr || res.stdout);
+        const req = mock.requests[0];
+        assert(req.protocol === "completions" && req.body.model === "zai-org/GLM-5.2" &&
+          Bun.deepEquals(req.body.chat_template_args, { enable_thinking: thinking !== "off" }) &&
+          req.body.reasoning_effort === effort, req.rawBody);
+        return `the built-in GLM model sent its Baseten thinking toggle and ${effort} effort`;
+      }, { modelsRaw: JSON.stringify({ providers: { baseten: { baseUrl: `${mock.origin}/v1` } } }) });
+    }
+
+    const authFixture = (apiKey: string) => ({
+      modelsRaw: JSON.stringify({ providers: { "batch-auth": {
+        baseUrl: `${mock.origin}/v1`, api: "openai-completions", apiKey,
+        models: [{ id: "auth-model" }],
+      } } }),
+    });
+    for (const [title, expression, expectedKey] of [
+      ["[#20144] Provider auth trims whitespace around command output", "!printf '  spaced-key  \\n'", "spaced-key"],
+      ["[#20150] Provider auth resolves a braced environment reference", "${S5_AI_ENV_KEY}", "sk-from-env"],
+      ["[#20151] Provider auth interpolates multiple braced references", "${S5_AI_ENV_KEY}_${S5_HEADER_ENV}", "sk-from-env_header-from-env"],
+      ["[#20152] Provider auth preserves an escaped leading dollar", "$$S5_AI_ENV_KEY", "$S5_AI_ENV_KEY"],
+      ["[#20153] Provider auth preserves an escaped bang and expands the later variable", "$!literal-$S5_AI_ENV_KEY", "!literal-sk-from-env"],
+      ["[#20154] Provider auth treats a bare environment variable name as a literal key", "S5_AI_ENV_KEY", "S5_AI_ENV_KEY"],
+      ["[#20156] Provider auth supports shell pipelines in key commands", "!printf 'hello world' | tr ' ' '-'", "hello-world"],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        mock.setTurns([{ text: "Authenticated reply" }]);
+        const res = await runMito(bin, modelArgs("batch-auth", "auth-model", ["--print", "Resolve credential"]), env);
+        assert(res.code === 0 && res.stdout.includes("Authenticated reply") && mock.requests.length === 1, res.stderr || res.stdout);
+        assert(mock.requests[0].headers.authorization === `Bearer ${expectedKey}`, "provider received an unexpected Authorization header");
+        return "the resolved key authenticated the loopback request";
+      }, authFixture(expression));
+    }
+
+    await runScenario("[#20171] Stored credentials bypass a lower-priority provider key command", async (env) => {
+      writeFileSync(join(env.agentDir, "auth.json"), JSON.stringify({ "batch-auth": { type: "api_key", key: "stored-key" } }));
+      mock.setTurns([{ text: "Stored key reply" }]);
+      const res = await runMito(bin, modelArgs("batch-auth", "auth-model", ["--print", "Use stored key"]), env);
+      assert(res.code === 0 && res.stdout.includes("Stored key reply") && mock.requests.length === 1, res.stderr || res.stdout);
+      assert(mock.requests[0].headers.authorization === "Bearer stored-key" && !existsSync(join(env.cwd, "fallback-ran")),
+        "the request did not bypass configured key execution");
+      return "the stored key authenticated the request and the fallback command never ran";
+    }, authFixture("!touch fallback-ran && printf fallback-key"));
+
+    const samplingModels = { modelsRaw: JSON.stringify({ providers: { "batch-sampling": {
+      baseUrl: `${mock.origin}/v1`, api: "openai-completions", apiKey: "sampling-loopback",
+      models: [
+        { id: "no-sampling" },
+        { id: "clamped-sampling", reasoning: true,
+          thinkingLevelMap: { off: null, minimal: null, low: null, medium: null, high: "high", xhigh: null, max: null },
+          samplingParams: { temperature: 1, top_p: 0.95 },
+          samplingParamsByThinkingLevel: { high: { temperature: 0.8, top_k: 64 } } },
+        { id: "off-sampling", samplingParamsByThinkingLevel: { off: { temperature: 0.7 } } },
+      ],
+    } } }) };
+    for (const [title, model, args, expected] of [
+      ["[#13416] Completions omits sampling params when none are configured", "no-sampling", [],
+        [undefined, undefined, undefined, undefined]],
+      ["[#13418] Completions applies sampling overrides for the clamped thinking level", "clamped-sampling", ["--thinking", "low"],
+        [0.8, 0.95, 64, "high"]],
+      ["[#13419] Completions applies the off sampling override on a non-reasoning model", "off-sampling", [],
+        [0.7, undefined, undefined, undefined]],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        mock.setTurns([{ text: "Sampling reply" }]);
+        const res = await runMito(bin, modelArgs("batch-sampling", model, [...args, "--print", "Sampling request"]), env);
+        assert(res.code === 0 && res.stdout.includes("Sampling reply") && mock.requests.length === 1, res.stderr || res.stdout);
+        const req = mock.requests[0];
+        assert(Bun.deepEquals([req.body.temperature, req.body.top_p, req.body.top_k, req.body.reasoning_effort], [...expected]),
+          req.rawBody);
+        return "the sampling fields matched the effective model configuration";
+      }, samplingModels);
+    }
+
+    await runScenario("[#13423] Completions SSE framing survives different chunk sizes and line endings", async (env) => {
+      const encoder = new TextEncoder();
+      let streams = 0;
+      await withChunkedCompletions(bin, env, async (check) => {
+        for (const separator of ["\n", "\r\n", "\r"]) {
+          const bytes = encoder.encode([
+            ": ping", "event: delta", 'data: {"choices":', 'data:  [{"delta":{"content":"é😀"}}]}', "",
+            'data:{"choices":[{"delta":{"content":"!"},"finish_reason":"stop"}]}',
+          ].join(separator));
+          for (let size = 1; size <= bytes.length; size++) {
+            const chunks: Uint8Array[] = [];
+            for (let i = 0; i < bytes.length; i += size) chunks.push(bytes.subarray(i, i + size));
+            await check(chunks, ["é😀", "!"], `${JSON.stringify(separator)}, chunk size ${size}/${bytes.length}`);
+            streams++;
+          }
+        }
+      });
+      return `${streams} streams matched both deltas, including the event flushed at EOF`;
+    });
+
+    await runScenario("[#13424] Completions keeps a multiline SSE event intact across a split CRLF", async (env) => {
+      const encoder = new TextEncoder();
+      await withChunkedCompletions(bin, env, check => check([
+        encoder.encode('data: {"choices":\r'),
+        encoder.encode('\ndata: [{"delta":{"content":"same event"},"finish_reason":"stop"}]}\r\n\r\n'),
+      ], ["same event"], "split CRLF", 25));
+      return "the split CRLF joined both data lines into one completion delta";
+    });
+
   } finally {
     mock.stop();
   }
@@ -7680,6 +7859,84 @@ function extractFinalText(stdout: string, mode: "json" | "text"): string {
   const msgs = assistantMessages(events);
   if (msgs.length === 0) return stdout;
   return messageText(msgs[msgs.length - 1]);
+}
+
+async function withChunkedCompletions(
+  bin: string,
+  env: IsolatedEnv,
+  run: (check: (chunks: Uint8Array[], expected: string[], label: string, delayMs?: number) => Promise<void>) => Promise<void>,
+) {
+  let chunks: Uint8Array[] = [];
+  let delayMs = 0;
+  let requests = 0;
+  let writes = 0;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      if (req.method !== "POST" || new URL(req.url).pathname !== "/v1/chat/completions") {
+        return new Response(null, { status: 404 });
+      }
+      await req.arrayBuffer();
+      requests++;
+      let index = 0;
+      const stream = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (index === chunks.length) {
+            controller.close();
+            return;
+          }
+          if (index > 0) {
+            if (delayMs > 0) await Bun.sleep(delayMs);
+            else await new Promise<void>(resolve => setImmediate(resolve));
+          }
+          controller.enqueue(chunks[index++]);
+          writes++;
+        },
+      });
+      return new Response(stream, { headers: { "Content-Type": "text/event-stream" } });
+    },
+  });
+  try {
+    writeFileSync(env.modelsJsonPath, JSON.stringify(defaultModelsConfig(`http://127.0.0.1:${server.port}`)));
+    const rpc = new RpcClient(bin, modelArgs("s5-oai", "mock-model", ["--mode", "rpc"]), env);
+    try {
+      await run(async (responseChunks, expected, label, frameDelayMs = 0) => {
+        const expectedRequests = requests + 1;
+        const id = String(expectedRequests);
+        rpc.send({ id: `session-${id}`, type: "new_session" });
+        const session = await rpc.waitForResponse(`session-${id}`);
+        assert(session.success === true, `${label}: ${JSON.stringify(session)}`);
+
+        chunks = responseChunks;
+        delayMs = frameDelayMs;
+        const previousWrites = writes;
+        rpc.send({ id, type: "prompt", message: "Decode SSE" });
+        const result = await rpc.waitForResponse(id);
+        assert(result.success === true, `${label}: ${JSON.stringify(result)}`);
+        await rpc.waitFor(event => event.type === "agent_settled", `${label}: settled turn`);
+        assert(requests === expectedRequests && writes - previousWrites === chunks.length,
+          `${label}: expected ${chunks.length} writes on one response stream`);
+
+        const deltas: string[] = [];
+        while (true) {
+          const event = await rpc.waitFor(event => textDeltas([event]) !== "" || assistantMessages([event]).length > 0,
+            `${label}: completion event`);
+          const message = assistantMessages([event])[0];
+          if (message) {
+            assert(message.stopReason === "stop" && messageText(message) === expected.join("") && Bun.deepEquals(deltas, expected),
+              `${label}: ${JSON.stringify({ deltas, message })}`);
+            break;
+          }
+          deltas.push(textDeltas([event]));
+        }
+      });
+    } finally {
+      await rpc.close();
+    }
+  } finally {
+    await server.stop(true);
+  }
 }
 
 await main();
