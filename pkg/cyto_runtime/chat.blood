@@ -120,6 +120,9 @@ pub fn DurableHarness.start_generation(
                 })
             }
             let parent = latest_head_entry_id(tx.snap, cid)
+            // A failed or aborted run leaves its summary for the next input.
+            tx.admission_summary = plan_queued_compactions(tx.snap, cid, parent)?
+            if tx.admission_summary.summary is .Some(pair) { parent = .Some(pair.0.id) }
             for row in prefix {
                 let id = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
                 tx.staged_entries.push(marrow.cyto_core.EntryDraft {
@@ -154,7 +157,7 @@ pub fn DurableHarness.start_generation(
     let provider = match provider_session_in(tx.snap, cid) {
         .Some(sid) => sid
         .None => {
-            let sid = provider_id_for(h.provider_nonce.clone(), cid)
+            let sid = provider_id_for(h.provider_nonce, cid, now_ms)?
             let raw = std.json.encode(ProviderStateDoc { session_id: sid.clone() })
             let doc = chat_document(tx.snap, cid, PROVIDER_STATE_DOC_KIND, raw)?
             doc.key = "current"
@@ -193,6 +196,63 @@ pub fn DurableHarness.append_tool_requests(
     if tx.commit_with_harness(mut h, .None, now_ms) is .Err(e) { fail e }
 }
 
+/// Match the current provider batch against result entries already committed
+/// after it. Sequential calls may have no task yet when the generation aborts.
+priv fn outstanding_tool_calls(
+    snap: marrow.cyto_core.SnapshotView, cid: marrow.cyto_core.ConversationId
+) -> Vec<(str, str)> {
+    let entries = list_conv_entries_sorted(snap, cid)
+    let answered = Set.new<str>()
+    let pending: Vec<(str, str)> = []
+    for i in 0..entries.len() {
+        let entry = entries[entries.len() - 1u64 - i]
+        if entry.kind == "user_message" || entry.kind == "reset" { break }
+        if entry.kind == "tool_result" || entry.kind == "tool_result_synthetic" {
+            if extract_json_str_field(entry.payload_json, "toolCallId") is .Some(id) { let _ = answered.insert(id) }
+        }
+        if entry.kind != "assistant_message" { continue }
+        let raw = std.bytes.of_str(entry.payload_json)
+        let cur = std.json.Cursor.new(raw)
+        let .Ok(calls) = try cur.field("toolCalls") else { break }
+        while ((try calls.next_elem()).ok() ?? .None) is .Some(call) {
+            let .Ok(id_field) = try call.field("id") else { continue }
+            let .Ok(name_field) = try call.field("name") else { continue }
+            let .Ok(id) = try id_field.as_str() else { continue }
+            let .Ok(name) = try name_field.as_str() else { continue }
+            if !id.is_empty() && !answered.contains(id) {
+                pending.push((id.clone(), name.clone()))
+                let _ = answered.insert(id)
+            }
+        }
+        break
+    }
+    pending
+}
+
+priv fn aborted_tool_results(
+    snap: marrow.cyto_core.SnapshotView, cid: marrow.cyto_core.ConversationId, now_ms: i64
+) -> Vec<str> {
+    let results: Vec<str> = []
+    for (id, name) in outstanding_tool_calls(snap, cid) {
+        let progress = tool_progress_in(snap, cid, id)
+        let diagnostic = "<harness>\n[error] Tool $name was aborted\n</harness>"
+        let output = if progress is .Some(saved) && saved.committed && !saved.output.is_empty() {
+            "${saved.output}|$diagnostic"
+        } else { diagnostic }
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("role", "tool_result")
+            w.field_str("toolCallId", id)
+            w.field_str("toolName", name)
+            w.field_str("output", output)
+            w.field_bool("isError", true)
+            w.field_i64("timestamp", now_ms)
+        }
+        results.push(w.finish())
+    }
+    results
+}
+
 /// The final answer, task outcome, submission settlement, live retirement and
 /// outbox receipt must survive or roll back together, including during SIGKILL.
 pub fn DurableHarness.finish_generation(
@@ -200,11 +260,17 @@ pub fn DurableHarness.finish_generation(
     outcome: marrow.cyto_core.TaskOutcome, now_ms: i64
 ) -> u64 needs { marrow.cyto_store.DurableStore } fails { RuntimeError } {
     h.resume_checked()?
+    // Settle any held owned work whose children already drained before
+    // rejecting completion for live owned work.
+    let _ = finalize_ready_holds(mut h, now_ms)?
     let snap = session_snapshot()?
     let .Some(task) = snap.tasks.lookup(id) else { fail .InvalidState { msg: "unknown generation" } }
     let .Generation { model_id, .. } = task.kind else { fail .InvalidState { msg: "expected generation" } }
     if task.state != .Running && task.state != .Cancelling {
         fail .InvalidState { msg: "generation is not running" }
+    }
+    if outcome is .Completed { .. } && !task.abort_requested && task.state != .Cancelling && has_live_owned_work(snap, id) {
+        fail .InvalidState { msg: "generation still has live owned work" }
     }
     // ribod invokes settlement after execute_generation has joined its handlers.
     // A worker harness is turn-scoped and need not receive a later close().
@@ -216,21 +282,36 @@ pub fn DurableHarness.finish_generation(
     let aborted_order: Vec<marrow.cyto_core.TaskId> = []
     let aborted_tasks: Vec<marrow.cyto_core.TaskRecord> = []
     let closed_parks: Vec<marrow.cyto_core.DocumentRecord> = []
+    let ended_holds: Vec<marrow.cyto_core.DocumentRecord> = []
+    let withdrawn: Vec<marrow.cyto_core.SubmissionRecord> = []
     if !(outcome is .Completed { .. }) {
         let visited_tasks = Map.new<marrow.cyto_core.TaskId, bool>()
         let visited_convs = Map.new<marrow.cyto_core.ConversationId, bool>()
         let skipped_background: Vec<marrow.cyto_core.TaskId> = []
-        collect_bottom_up_abort(TaskGraphView.from_snapshot(snap), id, true,
+        collect_bottom_up_abort(TaskGraphView.from_snapshot(snap), id,
             mut visited_tasks, mut visited_convs, mut aborted_order, mut skipped_background)
+        withdrawn = withdrawn_owned_inputs(snap, visited_convs, "generation ended")
         for child in aborted_order {
             if child == id { continue }
             let .Some(active) = snap.tasks.lookup(child) else { continue }
             let (ended, closed_park) = task_abortion(snap, active, true, "generation ended", now_ms)
+            if get_task_hold(snap, child) is .Some((doc, _)) { ended_holds.push(doc) }
             aborted_tasks.push(ended)
             if closed_park is .Some(doc) { closed_parks.push(doc.clone()) }
         }
     }
     let cid = task.conversation_id
+    let canceled_results: Vec<marrow.cyto_core.EntryDraft> = []
+    if outcome is .Aborted { .. } {
+        let parent = latest_head_entry_id(snap, cid)
+        for payload in aborted_tool_results(snap, cid, now_ms) {
+            let eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+            canceled_results.push(marrow.cyto_core.EntryDraft {
+                id: eid, conversation_id: cid, parent_id: parent, is_head: true, kind: "tool_result", payload_json: payload.clone()
+            })
+            parent = .Some(eid)
+        }
+    }
     let .Some(conv) = snap.conversations.lookup(cid) else { fail .InvalidState { msg: "missing conversation" } }
     let sub: Option<marrow.cyto_core.SubmissionRecord> = match conv.active_submission { .Some(sid) => snap.submissions.lookup(sid), .None => .None }
     conv.active_submission = .None
@@ -241,6 +322,10 @@ pub fn DurableHarness.finish_generation(
     let assistant: Option<(marrow.cyto_core.EntryDraft, marrow.cyto_core.DocumentRecord)> = match outcome {
         .Completed { result_json } => .Some((assistant_draft(snap, cid, result_json)?, chat_document(snap, cid, "pi.assistant", result_json)?))
         _ => .None
+    }
+    let boundary = match assistant {
+        .Some(pair) => plan_queued_compactions(snap, cid, .Some(pair.0.id))?
+        .None => empty_compaction_writes()
     }
     let live: Vec<marrow.cyto_core.DocumentRecord> = []
     snap.documents.for_each { _, doc =>
@@ -259,7 +344,9 @@ pub fn DurableHarness.finish_generation(
     }
     let plan = plan_task_commit(move snap) { move rtx =>
         let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        for doc in ended_holds { wtx.retire_document(doc.id) }
         for ended in aborted_tasks { wtx.put_task(ended.clone()) }
+        for input in withdrawn { wtx.put_submission(input.clone()) }
         for park in closed_parks { wtx.put_document(park.clone(), false, park.value_json.clone()) }
         wtx.put_task(task.clone())
         wtx.put_conversation(conv.clone())
@@ -272,6 +359,8 @@ pub fn DurableHarness.finish_generation(
             wtx.append_entry(pair.0.clone())
             wtx.put_document(pair.1.clone(), false, pair.1.value_json.clone())
         }
+        for draft in canceled_results { wtx.append_entry(draft.clone()) }
+        apply_compaction_writes(boundary, mut wtx)
         for d in live { wtx.retire_document(d.id) }
         wtx.enqueue_outbox(event.clone())
         marrow.cyto_core.WriteTx.finish(move wtx)
@@ -279,6 +368,8 @@ pub fn DurableHarness.finish_generation(
     let line = GroupCommitLine.new()
     let gate = GateKey.Conversation { conversation_id: cid }
     let kinds: Vec<str> = if assistant.is_some() { ["assistant_message"] } else { [] }
+    for _ in canceled_results { kinds.push("tool_result") }
+    if boundary.summary.is_some() { kinds.push("compaction_summary") }
     if line.admit(.DurableCommit, plan, [gate.clone()], [gate], kinds, 0u64, .None) is .Err(e) {
         fail .InvalidState { msg: "generation admission: $e" }
     }
@@ -287,6 +378,15 @@ pub fn DurableHarness.finish_generation(
     let events: Vec<SessionEvent> = [.ConversationUpdated { conversation_id: cid, seq }]
     for child in aborted_order {
         forget_task_wake(mut h.wakes, child)
+    }
+    for draft in canceled_results {
+        events.push(.EntryAppended { conversation_id: cid, entry_id: draft.id, kind: draft.kind.clone(), seq })
+    }
+    for doc in ended_holds {
+        let retired = doc.clone()
+        retired.retired_at = .Some(seq)
+        h.session.evict_document_cache(doc.id)
+        events.push(document_change(retired, seq))
     }
     for park in closed_parks {
         h.session.evict_document_cache(park.id)
@@ -304,6 +404,7 @@ pub fn DurableHarness.finish_generation(
         events.push(document_change(retired, seq))
     }
     publish_events(mut h.session, events)
+    publish_compaction_writes(boundary, mut h.session, seq)
     seq.raw
 }
 

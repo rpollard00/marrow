@@ -522,8 +522,14 @@ pub fn DurableHarness.configure_agent_doc(
     .Ok(next)
 }
 
-priv fn provider_id_for(nonce: str, conv_id: marrow.cyto_core.ConversationId) -> str {
-    "01940000-0000-7000-8000-${nonce}${conv_id.raw}"
+priv fn provider_id_for(nonce: str, conv_id: marrow.cyto_core.ConversationId, now_ms: i64) -> str fails { RuntimeError } {
+    let .Ok(raw) = try std.enc.hex_decode_vec(nonce) else {
+        fail .InvalidState { msg: "invalid provider session nonce" }
+    }
+    let ms = std.num.max<i64>(now_ms, 0i64).to_u64() & 0xffffffffffffu64
+    if raw.len() != 8u64 { fail .InvalidState { msg: "invalid provider session nonce length" } }
+    let bits = std.bytes.load_u64_le(raw.view_of(), 0u64) ^ conv_id.raw
+    std.Uuid.v7_from(ms, bits >> 52u64, bits & std.uuid.LOW_BITS).text()
 }
 
 priv fn make_doc_record(
@@ -580,7 +586,7 @@ pub fn DurableHarness.ensure_root_harness(
         current: agent_state.clone()
         history: [AgentHistoryEntry { seq: seq.raw, state: agent_state.clone() }]
     })
-    let provider_json = "{\"session_id\":${std.json.encode(provider_id_for(harness.provider_nonce.clone(), root_id))}}"
+    let provider_json = "{\"session_id\":${std.json.encode(provider_id_for(harness.provider_nonce, root_id, now_ms)?)}}"
     let docs: Vec<marrow.cyto_core.DocumentRecord> = [
         make_doc_record(marrow.cyto_core.DocumentId.new(session_alloc_id("document")?), HARNESS_LIVE_DOC_KIND, scope, seq, "{}"),
         make_doc_record(marrow.cyto_core.DocumentId.new(session_alloc_id("document")?), HARNESS_PROVIDER_DOC_KIND, scope, seq, provider_json.clone()),
@@ -658,7 +664,7 @@ pub fn DurableHarness.create_conversation_harness(
         current: agent_state.clone()
         history: [AgentHistoryEntry { seq: seq.raw, state: agent_state.clone() }]
     })
-    let provider_json = "{\"session_id\":${std.json.encode(provider_id_for(harness.provider_nonce.clone(), cid))}}"
+    let provider_json = "{\"session_id\":${std.json.encode(provider_id_for(harness.provider_nonce, cid, now_ms)?)}}"
     let docs: Vec<marrow.cyto_core.DocumentRecord> = [
         make_doc_record(marrow.cyto_core.DocumentId.new(session_alloc_id("document")?), HARNESS_LIVE_DOC_KIND, scope, seq, "{}"),
         make_doc_record(marrow.cyto_core.DocumentId.new(session_alloc_id("document")?), HARNESS_PROVIDER_DOC_KIND, scope, seq, provider_json.clone()),
@@ -752,7 +758,7 @@ pub fn DurableHarness.fork_conversation_harness(
         current: loaded_as_of.clone()
         history: if loaded_as_of.is_empty() { [] } else { [ToolLoadsHistoryEntry { seq: seq.raw, order: loaded_as_of }] }
     })
-    let provider_json = "{\"session_id\":${std.json.encode(provider_id_for(harness.provider_nonce.clone(), cid))}}"
+    let provider_json = "{\"session_id\":${std.json.encode(provider_id_for(harness.provider_nonce, cid, now_ms)?)}}"
     let docs: Vec<marrow.cyto_core.DocumentRecord> = [
         make_doc_record(marrow.cyto_core.DocumentId.new(session_alloc_id("document")?), HARNESS_LIVE_DOC_KIND, scope, seq, "{}"),
         make_doc_record(marrow.cyto_core.DocumentId.new(session_alloc_id("document")?), HARNESS_PROVIDER_DOC_KIND, scope, seq, provider_json.clone()),
@@ -1259,7 +1265,9 @@ priv fn update_task_record(
         wtx.put_task(task.clone())
         marrow.cyto_core.WriteTx.finish(move wtx)
     }
-    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
+        harness.wakes.apply_delta(res.delta)
+    }
 }
 
 @derive(Eq, Show)
@@ -2925,6 +2933,17 @@ pub enum GenerationRecoveryOutcome {
     ModelErrorFailed { detail: str }
 }
 
+priv fn retry_cap(harness: DurableHarness, override_ms: Option<u64>) -> Option<u64> {
+    if override_ms.is_some() { return override_ms }
+    if harness.settings is .Some(settings) { return .Some(settings.retry_max_agent_delay_ms) }
+    .None
+}
+
+priv fn restored_retry_deadline(state: GenerationStateDoc, base_ms: u64, cap: Option<u64>) -> i64 {
+    let index = if state.retry_used == 0u32 { 0u32 } else { state.retry_used - 1u32 }
+    state.retry_from_ms + generation_retry_delay(base_ms, index, cap).to_i64()
+}
+
 /// Crash-recovery pass for a conversation's generation: converts a committed partial
 /// once into an aborted assistant entry, keeps retry backoff/poll sleep state, and fails
 /// `no_model` when the pinned model is no longer registered.
@@ -2939,6 +2958,14 @@ pub fn DurableHarness.generation_recover_with_policy(
     needs { marrow.cyto_store.DurableStore }
     fails { RuntimeError }
 {
+    recover_generation(mut harness, conv_id, registered_models, restart_limit, now_ms, .None, cancel_deferred)?
+}
+
+priv fn recover_generation(
+    mut harness: DurableHarness, conv_id: marrow.cyto_core.ConversationId,
+    registered_models: Vec<str>, restart_limit: Option<u32>, now_ms: i64,
+    max_agent_delay_ms: Option<u64>, cancel_deferred: () -> ()
+) -> GenerationRecoveryOutcome needs { marrow.cyto_store.DurableStore } fails { RuntimeError } {
     let .Some(state) = harness.get_generation_state(conv_id)? else {
         return .NoPartialRetried
     }
@@ -2978,7 +3005,17 @@ pub fn DurableHarness.generation_recover_with_policy(
     next.partial_text = ""
     // Legacy earlier version sleeping inside a running retry phase: restore sleep.
     if state.legacy_running_retry || (state.phase == "retry" && state.retry_at_ms > now_ms) {
-        let at = if state.retry_at_ms > 0i64 { state.retry_at_ms } else { now_ms + 60_000i64 }
+        let at = if state.retry_at_ms > 0i64 {
+            state.retry_at_ms
+        } else {
+            let cap = retry_cap(harness, max_agent_delay_ms)
+            if harness.settings is .Some(settings) {
+                restored_retry_deadline(state, settings.retry_base_delay_ms, cap)
+            } else {
+                // Old records without a backoff policy slept for the maximum delay.
+                now_ms + resolve_retry_cap(cap).to_i64()
+            }
+        }
         next.phase = "retry"
         next.retry_at_ms = at
         harness.save_generation_state(next, now_ms)?
@@ -3091,12 +3128,13 @@ pub fn DurableHarness.generation_recover(
     mut harness: DurableHarness,
     conv_id: marrow.cyto_core.ConversationId,
     registered_models: Vec<str>,
-    now_ms: i64
+    now_ms: i64,
+    max_agent_delay_ms: Option<u64> = .None
 ) -> GenerationRecoveryOutcome
     needs { marrow.cyto_store.DurableStore }
     fails { RuntimeError }
 {
-    harness.generation_recover_with_policy(conv_id, registered_models, .None, now_ms) { => () }?
+    recover_generation(mut harness, conv_id, registered_models, .None, now_ms, max_agent_delay_ms) { => () }?
 }
 
 priv fn snapshot_task_exists(
@@ -3233,7 +3271,8 @@ pub fn DurableHarness.generation_fail_retryable(
     retry_enabled: bool,
     max_retries: u32,
     base_delay_ms: i64,
-    now_ms: i64
+    now_ms: i64,
+    max_agent_delay_ms: Option<u64> = .None
 ) -> GenerationRetryOutcome
     needs { marrow.cyto_store.DurableStore }
     fails { RuntimeError }
@@ -3244,8 +3283,13 @@ pub fn DurableHarness.generation_fail_retryable(
     let next = state.clone()
     next.retry_enabled = retry_enabled
     next.retry_max = max_retries
-    if retry_enabled && next.retry_used < max_retries {
-        let at = now_ms + base_delay_ms
+    let decision = classify_generation_attempt(
+        .Some(state.model_id), true, retry_enabled, next.retry_used + 1u32, max_retries,
+        std.num.max<i64>(base_delay_ms, 0i64).to_u64(), "error", error_text, true, "",
+        state.thinking_level, retry_cap(harness, max_agent_delay_ms)
+    )
+    if decision is .Retry { delay_ms, .. } {
+        let at = now_ms + delay_ms.to_i64()
         next.retry_used += 1u32
         next.attempt += 1u32
         next.phase = "retry"
@@ -3311,7 +3355,8 @@ pub fn DurableHarness.generation_migrate_running_retry(
     mut harness: DurableHarness,
     conv_id: marrow.cyto_core.ConversationId,
     base_delay_ms: i64,
-    now_ms: i64
+    now_ms: i64,
+    max_agent_delay_ms: Option<u64> = .None
 ) -> Option<GenerationStateDoc>
     needs { marrow.cyto_store.DurableStore }
     fails { RuntimeError }
@@ -3320,7 +3365,10 @@ pub fn DurableHarness.generation_migrate_running_retry(
     if state.phase != "retry" { return .None }
     let next = state.clone()
     next.legacy_running_retry = true
-    if next.retry_at_ms == 0i64 { next.retry_at_ms = next.retry_from_ms + base_delay_ms }
+    if next.retry_at_ms == 0i64 {
+        next.retry_at_ms = restored_retry_deadline(next, std.num.max<i64>(base_delay_ms, 0i64).to_u64(),
+            retry_cap(harness, max_agent_delay_ms))
+    }
     harness.save_generation_state(next.clone(), now_ms)?
     .Some(next)
 }
@@ -3379,6 +3427,12 @@ pub fn DurableHarness.get_tool_progress_state(
     fails { RuntimeError }
 {
     let snap = session_snapshot()?
+    tool_progress_in(snap, conv_id, call_id)
+}
+
+priv fn tool_progress_in(
+    snap: marrow.cyto_core.SnapshotView, conv_id: marrow.cyto_core.ConversationId, call_id: str
+) -> Option<ToolProgressState> {
     let found: Option<ToolProgressState> = .None
     snap.documents.for_each { _, doc =>
         if doc.retired_at is .None && doc.kind == TOOL_PROGRESS_DOC_KIND && doc.key == call_id {
@@ -4433,29 +4487,14 @@ pub struct ToolSearchResult {
     pub text: str
 }
 
-/// Checks whether `name` is an ASCII lowercase letter/digit token boundary in `haystack`.
-priv fn ascii_lower_str(s: str) -> str {
-    let b = std.bytes.of_str(s)
-    let out = std.bytes.Bytes.with_capacity(b.len())
-    for i in 0..b.len() {
-        let c = b[i]
-        if c >= 65u8 && c <= 90u8 {
-            out.push_byte(c + 32u8)
-        } else {
-            out.push_byte(c)
-        }
-    }
-    (try std.text.from_utf8_slice(out.view_of())).ok() ?? s.clone()
-}
-
 priv fn split_search_terms(query: str) -> Vec<str> {
-    let low = ascii_lower_str(query)
+    let low = std.text.ascii_lower_str(query)
     let raw = std.bytes.of_str(low)
     let terms: Vec<str> = []
     let cur = std.bytes.Bytes.new()
     for i in 0..raw.len() {
         let c = raw[i]
-        let is_word = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+        let is_word = std.text.is_ascii_alnum(c) || c == 95u8
         if is_word {
             cur.push_byte(c)
         } else if cur.len() > 0u64 {
@@ -4549,15 +4588,15 @@ priv fn collect_schema_searchable_text(
 
 priv fn score_tool_for_search(tool: ToolSearchDef, terms: Vec<str>) -> u64 {
     if terms.is_empty() { return 0u64 }
-    let name_low = ascii_lower_str(tool.name)
-    let desc_low = ascii_lower_str(tool.description)
+    let name_low = std.text.ascii_lower_str(tool.name)
+    let desc_low = std.text.ascii_lower_str(tool.description)
     let defs_opt = json_find_object_member(tool.parameters_json, "$$defs")
     let visited: Vec<str> = []
     let props_text = match json_find_object_member(tool.parameters_json, "properties") {
         .Some(p) => collect_schema_searchable_text(p, defs_opt, mut visited)
         .None => collect_schema_searchable_text(tool.parameters_json, defs_opt, mut visited)
     }
-    let props_low = ascii_lower_str(props_text)
+    let props_low = std.text.ascii_lower_str(props_text)
     let score: u64 = 0u64
     for i in 0..terms.len() {
         let t = terms[i].clone()

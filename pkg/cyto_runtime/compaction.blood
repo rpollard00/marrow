@@ -573,23 +573,61 @@ pub fn DurableHarness.get_compaction_settings(
     }
 }
 
-priv fn find_compaction_queue_doc(
+priv fn cmp_queue_doc_asc(
+    a: (marrow.cyto_core.DocumentRecord, CompactionQueueDoc),
+    b: (marrow.cyto_core.DocumentRecord, CompactionQueueDoc)
+) -> Ordering {
+    if a.0.created_at.raw < b.0.created_at.raw { return .Less }
+    if a.0.created_at.raw > b.0.created_at.raw { return .Greater }
+    if a.0.id.raw < b.0.id.raw { return .Less }
+    if a.0.id.raw > b.0.id.raw { return .Greater }
+    .Equal
+}
+
+/// Collects every live queue document for `conv_id` in creation order.
+/// Each enqueue commits its own document at a distinct address, so a
+/// concurrent boundary cannot retire a summary queued after its snapshot.
+priv fn list_compaction_queue_docs(
     snap: marrow.cyto_core.SnapshotView,
     conv_id: marrow.cyto_core.ConversationId
-) -> Option<(marrow.cyto_core.DocumentRecord, CompactionQueueDoc)> {
-    let found: Option<(marrow.cyto_core.DocumentRecord, CompactionQueueDoc)> = .None
+) -> Vec<(marrow.cyto_core.DocumentRecord, CompactionQueueDoc)> {
+    let found: Vec<(marrow.cyto_core.DocumentRecord, CompactionQueueDoc)> = []
     snap.documents.for_each { _, doc =>
         if doc.retired_at is .None && doc.kind == COMPACTION_QUEUE_DOC_KIND {
             if doc.scope is .Conversation { conversation_id: cid } {
                 if cid == conv_id {
                     if (try std.json.decode<CompactionQueueDoc>(doc.value_json)) is .Ok(q) {
-                        found = .Some((doc.clone(), q))
+                        found.push((doc.clone(), q))
                     }
                 }
             }
         }
     }
+    found.sort_by { a, b => cmp_queue_doc_asc(a, b) }
     found
+}
+
+priv fn list_queued_compaction_items(
+    snap: marrow.cyto_core.SnapshotView,
+    conv_id: marrow.cyto_core.ConversationId
+) -> (Vec<marrow.cyto_core.DocumentRecord>, Vec<QueuedCompactionEntry>) {
+    let docs = list_compaction_queue_docs(snap, conv_id)
+    let doc_records: Vec<marrow.cyto_core.DocumentRecord> = []
+    let items: Vec<QueuedCompactionEntry> = []
+    for i in 0..docs.len() {
+        doc_records.push(docs[i].0.clone())
+        for j in 0..docs[i].1.items.len() {
+            items.push(docs[i].1.items[j].clone())
+        }
+    }
+    (doc_records, items)
+}
+
+priv fn has_queued_compactions(
+    snap: marrow.cyto_core.SnapshotView,
+    conv_id: marrow.cyto_core.ConversationId
+) -> bool {
+    !list_compaction_queue_docs(snap, conv_id).is_empty()
 }
 
 priv fn find_compaction_checkpoint_doc(
@@ -698,21 +736,18 @@ pub fn DurableHarness.queue_compaction_summary(
         created_at_ms: now_ms
     }
     let snap = session_snapshot()?
-    let empty_items: Vec<QueuedCompactionEntry> = []
-    let (doc_id, ver, created_at, items) = match find_compaction_queue_doc(snap, conv_id) {
-        .Some((prev_doc, prev_q)) => (prev_doc.id, prev_doc.version + 1u32, prev_doc.created_at, prev_q.items)
-        .None => (marrow.cyto_core.DocumentId.new(session_alloc_id("document")?), 1u32, snap.seq.next(), empty_items)
-    }
-    items.push(entry.clone())
+    let items: Vec<QueuedCompactionEntry> = [entry.clone()]
     let doc_json = std.json.encode(CompactionQueueDoc { items })
     let doc_rec = marrow.cyto_core.DocumentRecord {
-        id: doc_id
+        id: marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
         kind: COMPACTION_QUEUE_DOC_KIND
         family: false
-        key: ""
+        // Unique address per enqueue: concurrent boundary retirement only
+        // targets the documents it planned from, never this new summary.
+        key: "queue-${entry.id}"
         scope: .Conversation { conversation_id: conv_id }
-        version: ver
-        created_at
+        version: 1u32
+        created_at: snap.seq.next()
         retired_at: .None
         value_json: doc_json.clone()
     }
@@ -735,10 +770,8 @@ pub fn DurableHarness.list_queued_compactions(
 {
     let _ = harness.session.closed
     let snap = session_snapshot()?
-    match find_compaction_queue_doc(snap, conv_id) {
-        .Some((_, q)) => q.items
-        .None => []
-    }
+    let (_, items) = list_queued_compaction_items(snap, conv_id)
+    items
 }
 
 /// Resolves and commits all queued compaction summaries for `conv_id` in ONE atomic boundary commit:
@@ -755,20 +788,80 @@ pub fn DurableHarness.drain_queued_compactions(
     fails { RuntimeError }
 {
     ensure_session_open(harness.session)?
-    let snap = session_snapshot()?
-    let .Some(conv) = snap.conversations.lookup(conv_id) else {
-        fail .InvalidState { msg: "conversation ${conv_id.raw} not found" }
-    }
-    let .Some((q_doc, q_data)) = find_compaction_queue_doc(snap, conv_id) else {
-        return CompactionBoundaryResult {
-            placed_summary_entry_id: .None
-            cut_entry_id: .None
-            superseded_count: 0u64
-            stale_reset_count: 0u64
-            replaced_equal_cut: false
+    loop {
+        let snap = session_snapshot()?
+        if !snap.conversations.contains(conv_id) {
+            fail .InvalidState { msg: "conversation ${conv_id.raw} not found" }
         }
+        let writes = plan_queued_compactions(snap, conv_id, latest_head_entry_id(snap, conv_id))?
+        if writes.retire.is_empty() { return writes.result }
+        let plan = plan_task_commit(move snap) { move rtx =>
+            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            apply_compaction_writes(writes, mut wtx)
+            marrow.cyto_core.WriteTx.finish(move wtx)
+        }
+        match try harness.session.coord.commit_one(plan, now_ms) {
+            .Err(.InvalidState { msg }) if msg == STALE_TRANSITION => continue
+            .Err(err) => fail err
+            .Ok(.Some(res)) => publish_compaction_writes(writes, mut harness.session, res.new_seq)
+            .Ok(.None) => ()
+        }
+        return writes.result
     }
+}
 
+priv struct CompactionWrites {
+    result: CompactionBoundaryResult
+    summary: Option<(marrow.cyto_core.EntryDraft, marrow.cyto_core.DocumentRecord)>
+    retire: Vec<marrow.cyto_core.DocumentRecord>
+}
+
+priv fn empty_compaction_writes() -> CompactionWrites {
+    CompactionWrites {
+        result: CompactionBoundaryResult {
+            placed_summary_entry_id: .None, cut_entry_id: .None,
+            superseded_count: 0u64, stale_reset_count: 0u64, replaced_equal_cut: false
+        }
+        summary: .None
+        retire: []
+    }
+}
+
+priv fn apply_compaction_writes(writes: CompactionWrites, mut wtx: marrow.cyto_core.WriteTx) -> () {
+    if writes.summary is .Some((entry, doc)) {
+        wtx.append_entry(entry.clone())
+        wtx.put_document(doc.clone(), false, doc.value_json.clone())
+    }
+    for doc in writes.retire { wtx.retire_document(doc.id) }
+}
+
+priv fn publish_compaction_writes(writes: CompactionWrites, mut session: DurableSession, seq: marrow.cyto_core.CommitSeq) -> () {
+    if writes.summary is .Some((entry, doc)) {
+        session.evict_document_cache(doc.id)
+        publish_events(mut session, [
+            .EntryAppended { conversation_id: entry.conversation_id, entry_id: entry.id, kind: entry.kind.clone(), seq },
+            document_change(doc, seq)
+        ])
+    }
+    for doc in writes.retire {
+        let retired = doc.clone()
+        retired.retired_at = .Some(seq)
+        session.evict_document_cache(doc.id)
+        publish_events(mut session, [document_change(retired, seq)])
+    }
+}
+
+/// Plan against the caller's snapshot so queue consumption, the checkpoint
+/// and the entry that reached the boundary cannot land in different commits.
+priv fn plan_queued_compactions(
+    snap: marrow.cyto_core.SnapshotView, conv_id: marrow.cyto_core.ConversationId,
+    parent: Option<marrow.cyto_core.RecordId>
+) -> CompactionWrites needs { marrow.cyto_store.DurableStore } fails { RuntimeError } {
+    let writes = empty_compaction_writes()
+    let (queue_docs, queue_items) = list_queued_compaction_items(snap, conv_id)
+    if queue_docs.is_empty() { return writes }
+    let .Some(conv) = snap.conversations.lookup(conv_id) else { fail .InvalidState { msg: "missing conversation" } }
+    for i in 0..queue_docs.len() { writes.retire.push(queue_docs[i].clone()) }
     let entries = list_conv_entries_sorted(snap, conv_id)
     let latest_reset_seq: u64 = 0u64
     for i in 0..entries.len() {
@@ -787,8 +880,8 @@ pub fn DurableHarness.drain_queued_compactions(
     let superseded_count: u64 = 0u64
     let winner_opt: Option<QueuedCompactionEntry> = .None
 
-    for i in 0..q_data.items.len() {
-        let item = q_data.items[i].clone()
+    for i in 0..queue_items.len() {
+        let item = queue_items[i].clone()
         if latest_reset_seq > item.expected_reset_seq.raw {
             stale_reset_count += 1u64
             continue
@@ -807,109 +900,62 @@ pub fn DurableHarness.drain_queued_compactions(
         }
     }
 
-    let replaced_equal_cut = false
-    let fail_doc_opt = find_compaction_failure_doc(snap, conv_id)
-
-    match winner_opt {
-        .Some(win) => {
-            if existing_cut > win.cut_entry_id.raw {
-                // Existing committed compaction already cuts further than every queued item!
-                let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
-                    let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
-                    wtx.retire_document(q_doc.id)
-                    marrow.cyto_core.WriteTx.finish(move wtx)
-                }
-                let _ = harness.session.coord.commit_one(plan, now_ms)?
-                return CompactionBoundaryResult {
-                    placed_summary_entry_id: .None
-                    cut_entry_id: .Some(marrow.cyto_core.RecordId.new(existing_cut))
-                    superseded_count: superseded_count + 1u64
-                    stale_reset_count
-                    replaced_equal_cut: false
-                }
-            }
-            if existing_cut > 0u64 && existing_cut == win.cut_entry_id.raw {
-                replaced_equal_cut = true
-            }
-
-            let compacted_cnt: u64 = 0u64
-            for i in 0..entries.len() {
-                if entries[i].id.raw < win.cut_entry_id.raw {
-                    compacted_cnt += 1u64
-                }
-            }
-            let summary_eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
-            let head_opt = latest_head_entry_id(snap, conv_id)
-            let next_seq = snap.seq.next()
-            let cp = CompactionCheckpoint {
-                conversation_id: conv_id
-                cut_entry_id: win.cut_entry_id
-                summary_entry_id: summary_eid
-                summary_text: win.summary_text.clone()
-                kept_recent_tokens: win.kept_recent_tokens
-                compacted_entry_count: compacted_cnt
-                run_epoch: conv.run_epoch
-                created_seq: next_seq
-            }
-            let cp_json = std.json.encode(cp)
-            let (cp_doc_id, cp_ver, cp_created) = match existing_cp_opt {
-                .Some((prev_doc, _)) => (prev_doc.id, prev_doc.version + 1u32, prev_doc.created_at)
-                .None => (marrow.cyto_core.DocumentId.new(session_alloc_id("document")?), 1u32, next_seq)
-            }
-            let cp_doc = marrow.cyto_core.DocumentRecord {
-                id: cp_doc_id
-                kind: COMPACTION_DOC_KIND
-                family: false
-                key: ""
-                scope: .Conversation { conversation_id: conv_id }
-                version: cp_ver
-                created_at: cp_created
-                retired_at: .None
-                value_json: cp_json.clone()
-            }
-            let summary_draft = marrow.cyto_core.EntryDraft {
-                id: summary_eid
-                conversation_id: conv_id
-                parent_id: head_opt
-                is_head: true
-                kind: "compaction_summary"
-                payload_json: "{\"cut_entry_id\":${win.cut_entry_id.raw},\"summary\":${std.json.encode(win.summary_text)}}"
-            }
-            let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
-                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
-                wtx.append_entry(summary_draft.clone())
-                wtx.put_document(cp_doc.clone(), false, cp_json.clone())
-                wtx.retire_document(q_doc.id)
-                if fail_doc_opt is .Some((fd, _)) {
-                    wtx.retire_document(fd.id)
-                }
-                marrow.cyto_core.WriteTx.finish(move wtx)
-            }
-            let _ = harness.session.coord.commit_one(plan, now_ms)?
-            CompactionBoundaryResult {
-                placed_summary_entry_id: .Some(summary_eid)
-                cut_entry_id: .Some(win.cut_entry_id)
-                superseded_count
-                stale_reset_count
-                replaced_equal_cut
-            }
-        }
-        .None => {
-            let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
-                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
-                wtx.retire_document(q_doc.id)
-                marrow.cyto_core.WriteTx.finish(move wtx)
-            }
-            let _ = harness.session.coord.commit_one(plan, now_ms)?
-            CompactionBoundaryResult {
-                placed_summary_entry_id: .None
-                cut_entry_id: .None
-                superseded_count
-                stale_reset_count
-                replaced_equal_cut: false
-            }
+    writes.result.stale_reset_count = stale_reset_count
+    writes.result.superseded_count = superseded_count
+    let .Some(win) = winner_opt else { return writes }
+    if existing_cut > win.cut_entry_id.raw {
+        writes.result.cut_entry_id = .Some(marrow.cyto_core.RecordId.new(existing_cut))
+        writes.result.superseded_count += 1u64
+        return writes
+    }
+    writes.result.replaced_equal_cut = existing_cut > 0u64 && existing_cut == win.cut_entry_id.raw
+    let compacted_cnt: u64 = 0u64
+    for i in 0..entries.len() {
+        if entries[i].id.raw < win.cut_entry_id.raw {
+            compacted_cnt += 1u64
         }
     }
+    let summary_eid = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+    let next_seq = snap.seq.next()
+    let cp = CompactionCheckpoint {
+        conversation_id: conv_id
+        cut_entry_id: win.cut_entry_id
+        summary_entry_id: summary_eid
+        summary_text: win.summary_text.clone()
+        kept_recent_tokens: win.kept_recent_tokens
+        compacted_entry_count: compacted_cnt
+        run_epoch: conv.run_epoch
+        created_seq: next_seq
+    }
+    let cp_json = std.json.encode(cp)
+    let (cp_doc_id, cp_ver, cp_created) = match existing_cp_opt {
+        .Some((prev_doc, _)) => (prev_doc.id, prev_doc.version + 1u32, prev_doc.created_at)
+        .None => (marrow.cyto_core.DocumentId.new(session_alloc_id("document")?), 1u32, next_seq)
+    }
+    let cp_doc = marrow.cyto_core.DocumentRecord {
+        id: cp_doc_id
+        kind: COMPACTION_DOC_KIND
+        family: false
+        key: ""
+        scope: .Conversation { conversation_id: conv_id }
+        version: cp_ver
+        created_at: cp_created
+        retired_at: .None
+        value_json: cp_json.clone()
+    }
+    let summary_draft = marrow.cyto_core.EntryDraft {
+        id: summary_eid
+        conversation_id: conv_id
+        parent_id: parent
+        is_head: true
+        kind: "compaction_summary"
+        payload_json: "{\"cut_entry_id\":${win.cut_entry_id.raw},\"summary\":${std.json.encode(win.summary_text)}}"
+    }
+    writes.summary = .Some((summary_draft, cp_doc))
+    writes.result.placed_summary_entry_id = .Some(summary_eid)
+    writes.result.cut_entry_id = .Some(win.cut_entry_id)
+    if find_compaction_failure_doc(snap, conv_id) is .Some((fd, _)) { writes.retire.push(fd) }
+    writes
 }
 
 /// Manual compaction: places immediately when the conversation is idle (preserving raw history),

@@ -563,6 +563,10 @@ priv const STALE_TRANSITION: str = "task or live document changed before commit"
 // Each worker reuses one slot in each lane. Legacy bare fence values have no
 // deadline and cannot participate in this queue.
 priv const TICKET_TTL_NS: u64 = 2_000_000_000u64
+// A single-use document may already have passed validation when a worker
+// stalls inside commit_batch. Only release or a new lease fence can let a
+// competing writer pass that claim. Waiting writers still time out normally.
+priv const CONSUMER_TICKET_PREFIX: str = "durable.writer:consume:"
 
 @derive(std.Json)
 priv struct WriterTicket {
@@ -583,19 +587,36 @@ priv fn earlier_ticket(
     snap.memos.for_each { key, raw =>
         if key != skip && key.starts_with(prefix) && raw != "null" {
             if (try std.json.decode<WriterTicket>(raw)) is .Ok(peer) {
-                if peer.fence == fence && peer.seq <= seq && ticket_is_live(peer, now) { waiting = true }
+                if peer.fence == fence && peer.seq <= seq
+                    && (key.starts_with(CONSUMER_TICKET_PREFIX) || ticket_is_live(peer, now)) {
+                    waiting = true
+                }
             }
         }
     }
     waiting
 }
 
+priv fn writer_poll_schedule() -> schedule.Schedule {
+    let policy = schedule.exponential(100_000u64)
+    (try policy.capped(6_400_000u64)).ok() ?? policy
+}
+
+priv fn writer_poll_delay(mut driver: schedule.Driver, jitter: u64) -> u64 {
+    // This queue uses a fixed ticket offset in [0, delay), not percentage jitter.
+    match driver.step(0u64, 0u64, .None) {
+        .Continue { delay_ns, .. } => delay_ns + jitter % delay_ns
+        .Done => 0u64
+    }
+}
+
 priv fn enter_writer_queue(
-    req: marrow.cyto_store.BatchCommitRequest, lane: str, before: marrow.cyto_core.SnapshotView
+    req: marrow.cyto_store.BatchCommitRequest, lane: str, before: marrow.cyto_core.SnapshotView,
+    consuming: bool = false
 ) -> (str, WriterTicket) needs { marrow.cyto_store.DurableStore } fails { marrow.cyto_store.StoreError } {
     let id = std.perf.thread_id()
     let prefix = "durable.$lane:"
-    let key = "$prefix$id"
+    let key = if consuming { "$CONSUMER_TICKET_PREFIX$id" } else { "$prefix$id" }
     let fence = req.fence_token.raw
     // Delivery callbacks can synchronously join a competing drain. It must
     // yield immediately to an existing consumer, including a recursive one.
@@ -616,13 +637,12 @@ priv fn enter_writer_queue(
     let pause = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move pause)
     let jitter = ticket.started_ns ^ ticket.seq
-    let delay = 100_000u64
+    let poll = writer_poll_schedule().start()
     loop {
         let snap = marrow.cyto_store.DurableStore.snapshot()?
         if !ticket_is_live(ticket, std.perf.now_ns()) { fail .Busy }
         if !earlier_ticket(snap, prefix, key, fence, ticket.seq) { return (key, ticket) }
-        let _ = pause.wait_timeout(delay + jitter % delay)
-        if delay < 6_400_000u64 { delay *= 2u64 }
+        let _ = pause.wait_timeout(writer_poll_delay(mut poll, jitter))
     }
 }
 
@@ -688,6 +708,7 @@ priv fn commit_checked(req: marrow.cyto_store.BatchCommitRequest) -> marrow.cyto
     // from one lease. Serialize their validation through the WAL. Standalone
     // managed task transactions retain their single-commit receipt contract.
     let transition = false
+    let claims = Map.new<marrow.cyto_core.DocumentId, u32>()
     for plan in req.plans {
         for op in plan.ops {
             if op is .PutTask { task } {
@@ -706,11 +727,24 @@ priv fn commit_checked(req: marrow.cyto_store.BatchCommitRequest) -> marrow.cyto
             if op is .PutDocument { doc, .. } && doc.kind == "pi.live" {
                 if plan.commit_class is .Durable || before.documents.contains(doc.id) { transition = true }
             }
-            if op is .RetireDocument { id } && before.documents.lookup(id) is .Some(doc) && doc.kind == "pi.live" { transition = true }
+            if op is .RetireDocument { id } && before.documents.lookup(id) is .Some(doc) {
+                // Compaction queue items and held outcomes are single-use, even
+                // when the batch has no streaming task to order its writers.
+                if doc.kind == "pi.live" { transition = true }
+                if doc.kind == COMPACTION_QUEUE_DOC_KIND || doc.kind == TASK_HOLD_DOC_KIND {
+                    if doc.retired_at.is_some() || claims.contains(id) {
+                        fail .InvalidRequest { msg: STALE_TRANSITION }
+                    }
+                    claims.insert(id, doc.version)
+                    transition = true
+                }
+            }
         }
     }
 
-    let admission: Option<(str, WriterTicket)> = if transition { .Some(enter_writer_queue(req, "writer", before)?) } else { .None }
+    let admission: Option<(str, WriterTicket)> = if transition {
+        .Some(enter_writer_queue(req, "writer", before, !claims.is_empty())?)
+    } else { .None }
     errdefer { if admission is .Some((key, _)) { release_writer_ticket(req, key) } }
     // SQLite reads snapshot tables separately. Read again after admission
     // so task rows cannot predate an earlier writer's atomic release.
@@ -726,6 +760,15 @@ priv fn commit_checked(req: marrow.cyto_store.BatchCommitRequest) -> marrow.cyto
                     fail .InvalidRequest { msg: STALE_TRANSITION }
                 }
                 continue
+            }
+            // Each immutable item has its own id. Check liveness under the
+            // writer ticket and retire it in the same batch as the result and
+            // ticket release. Unrelated enqueues need no retry.
+            if op is .RetireDocument { id } && claims.lookup(id) is .Some(version) {
+                let .Some(doc) = current.documents.lookup(id) else { fail .InvalidRequest { msg: STALE_TRANSITION } }
+                if doc.retired_at.is_some() || doc.version != version {
+                    fail .InvalidRequest { msg: STALE_TRANSITION }
+                }
             }
             batch.plans[i].ops.push(op.clone())
             if op is .PutTask { task } {

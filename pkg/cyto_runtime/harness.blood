@@ -262,6 +262,7 @@ pub enum CompactionCommitOutcome {
 // ---------------------------------------------------------------------------
 
 pub struct DurableHarness {
+    pub settings: Option<ResolvedHarnessSettings> = .None
     pub session: DurableSession
     pub wakes: WakeDaemon
     pub telemetry: TelemetryTracker
@@ -275,7 +276,8 @@ pub fn DurableHarness.open(
     owner_id: str,
     now_ms: i64,
     lease_ttl_ms: i64,
-    sip_key: std.crypto.SipKey
+    sip_key: std.crypto.SipKey,
+    overrides: Option<HarnessSettingsOverride> = .None
 ) -> DurableHarness
     needs { marrow.cyto_store.DurableStore, std.sys.Random }
     fails { RuntimeError }
@@ -283,7 +285,11 @@ pub fn DurableHarness.open(
     let session = DurableSession.open(owner_id, now_ms, lease_ttl_ms)?
     let snap = session_snapshot()?
     let wakes = WakeDaemon.from_snapshot(snap, sip_key)
-    DurableHarness { session, wakes, telemetry: TelemetryTracker.disabled(), context_cache: HarnessContextCache.new(CONTEXT_RETENTION_DEFAULT_MS), host_dispatch: HarnessHostDispatchState.new(), provider_resources: ProviderResourceState.new(), provider_nonce: fresh_provider_nonce() }
+    let settings: Option<ResolvedHarnessSettings> = match overrides {
+        .Some(ov) => .Some(resolve_harness_settings(ov))
+        .None => .None
+    }
+    DurableHarness { session, wakes, settings, telemetry: TelemetryTracker.disabled(), context_cache: HarnessContextCache.new(CONTEXT_RETENTION_DEFAULT_MS), host_dispatch: HarnessHostDispatchState.new(), provider_resources: ProviderResourceState.new(), provider_nonce: fresh_provider_nonce()? }
 }
 
 /// Opens a read-only harness over `DurableStore` without acquiring a lease, recovering, or writing.
@@ -296,7 +302,7 @@ pub fn DurableHarness.open_read_only(
     let session = DurableSession.open_read_only()?
     let snap = session_snapshot()?
     let wakes = WakeDaemon.from_snapshot(snap, sip_key)
-    DurableHarness { session, wakes, telemetry: TelemetryTracker.disabled(), context_cache: HarnessContextCache.new(CONTEXT_RETENTION_DEFAULT_MS), host_dispatch: HarnessHostDispatchState.new(), provider_resources: ProviderResourceState.new(), provider_nonce: fresh_provider_nonce() }
+    DurableHarness { session, wakes, telemetry: TelemetryTracker.disabled(), context_cache: HarnessContextCache.new(CONTEXT_RETENTION_DEFAULT_MS), host_dispatch: HarnessHostDispatchState.new(), provider_resources: ProviderResourceState.new(), provider_nonce: fresh_provider_nonce()? }
 }
 
 /// Guards scheduling/resumption against read-only harnesses.
@@ -319,7 +325,7 @@ pub fn DurableHarness.from_session(
 {
     let snap = session_snapshot()?
     let wakes = WakeDaemon.from_snapshot(snap, sip_key)
-    DurableHarness { session, wakes, telemetry: TelemetryTracker.disabled(), context_cache: HarnessContextCache.new(CONTEXT_RETENTION_DEFAULT_MS), host_dispatch: HarnessHostDispatchState.new(), provider_resources: ProviderResourceState.new(), provider_nonce: fresh_provider_nonce() }
+    DurableHarness { session, wakes, telemetry: TelemetryTracker.disabled(), context_cache: HarnessContextCache.new(CONTEXT_RETENTION_DEFAULT_MS), host_dispatch: HarnessHostDispatchState.new(), provider_resources: ProviderResourceState.new(), provider_nonce: fresh_provider_nonce()? }
 }
 
 priv fn emit_harness_listener_error(
@@ -1897,6 +1903,13 @@ pub fn DurableHarness.begin_tool_call(
 {
     ensure_session_writable(harness.session)?
     let snap = session_snapshot()?
+    if parent_task_id is .Some(pid) {
+        let .Some(owner) = snap.tasks.lookup(pid) else { fail .InvalidState { msg: "missing tool owner" } }
+        if owner.conversation_id != conv_id || owner.abort_requested || owner.state.is_terminal()
+            || owner.state == .Cancelling || is_task_completing(snap, pid) {
+            fail .InvalidState { msg: "tool owner cannot accept new work" }
+        }
+    }
     let existing = false
     snap.tasks.for_each { _, child =>
         if child.parent_task_id == parent_task_id && child.conversation_id == conv_id && !child.state.is_terminal() {
@@ -2533,7 +2546,7 @@ pub fn DurableHarness.finish_tool_call(
         _ => fail .InvalidState { msg: "task ${task_id.raw} is not a ToolCall" }
     }
 
-    if task.state.is_terminal() || task.state.is_sleeping() || task.abort_requested {
+    if task.state.is_terminal() || task.state.is_sleeping() || task.abort_requested || is_task_completing(snap, task_id) {
         fail .InvalidState { msg: "tool task ${task_id.raw} cannot commit a result in its current state" }
     }
     let decision = after_tool_hook(raw_output_json.clone(), is_error)
@@ -2568,7 +2581,7 @@ pub fn DurableHarness.finish_tool_call(
         conversation_id: task.conversation_id
         parent_task_id: task.parent_task_id
         kind: .ToolCall { call_id: call_id.clone(), tool_name: tool_name.clone(), replay, cancel_grace_ms, phase: .AfterTool }
-        state: .Terminal { outcome: final_outcome }
+        state: .Terminal { outcome: final_outcome.clone() }
         abort_requested: task.abort_requested
         background: task.background
         attempt: task.attempt
@@ -2586,10 +2599,29 @@ pub fn DurableHarness.finish_tool_call(
     }
 
     let (_, children, retired, live) = nested_settlement(snap, task_id, now_ms)
+    // Nested invocations close with their caller. Independent owned work
+    // keeps the tool in the graph after its result entry has been published.
+    let owned = live_owned_work(snap, task_id)
+    let hold: Option<marrow.cyto_core.DocumentRecord> = .None
+    for id in owned {
+        if children.any({ child => child.id == id }) { continue }
+        hold = .Some(task_hold_record(snap, task_id, final_outcome, now_ms)?)
+        final_task.state = .Running
+        break
+    }
     let parks: Vec<marrow.cyto_core.DocumentRecord> = []
     if close_tool_park(snap, task_id, "completed") is .Some(doc) { parks.push(doc) }
     for child in children {
         if close_tool_park(snap, child.id, "parent_settled") is .Some(doc) { parks.push(doc) }
+    }
+    let boundary = empty_compaction_writes()
+    if hold.is_none() && task.parent_task_id is .Some(pid) && snap.tasks.lookup(pid) is .Some(parent)
+        && parent.kind is .Generation { .. } && !parent.abort_requested
+        && has_queued_compactions(snap, task.conversation_id) {
+        let pending = outstanding_tool_calls(snap, task.conversation_id)
+        if pending.len() == 1u64 && pending[0].0 == call_id {
+            boundary = plan_queued_compactions(snap, task.conversation_id, .Some(eid))?
+        }
     }
     let plan = plan_task_commit(move snap) { move rtx =>
         let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
@@ -2597,8 +2629,10 @@ pub fn DurableHarness.finish_tool_call(
         for id in retired { wtx.retire_document(id) }
         for park in parks { wtx.put_document(park.clone(), false, park.value_json.clone()) }
         if live is .Some((doc, raw)) { wtx.put_document(doc.clone(), false, raw.clone()) }
+        if hold is .Some(doc) { wtx.put_document(doc.clone(), false, doc.value_json.clone()) }
         wtx.put_task(final_task.clone())
         wtx.append_entry(draft.clone())
+        apply_compaction_writes(boundary, mut wtx)
         marrow.cyto_core.WriteTx.finish(move wtx)
     }
     if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
@@ -2606,7 +2640,12 @@ pub fn DurableHarness.finish_tool_call(
         publish_events(mut harness.session, [.EntryAppended {
             conversation_id: task.conversation_id, entry_id: eid, kind: "tool_result", seq: res.new_seq
         }])
+        publish_compaction_writes(boundary, mut harness.session, res.new_seq)
     }
+    // Recheck against a post-commit snapshot: a child may have settled after
+    // this snapshot but before the hold committed. In that case no other
+    // settler observed our hold, so finalize ready owners here.
+    let _ = finalize_ready_holds(mut harness, now_ms)?
     if harness.telemetry.enabled {
         if harness.telemetry.task_active_span_idx.lookup(task_id.raw) is .Some(si) {
             let outcome_label = if blocked || is_error { "faulted" } else { "done" }

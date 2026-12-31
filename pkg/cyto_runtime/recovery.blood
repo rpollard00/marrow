@@ -62,12 +62,16 @@ pub fn plan_crash_recovery_with_policy(
     }
 
     let tasks_snapshot: Vec<marrow.cyto_core.TaskRecord> = []
+    let failed_holds: Vec<marrow.cyto_core.TaskId> = []
     snap.tasks.for_each { _, t =>
         // A completing owner has already committed its outcome. Its children,
         // not an interrupted invocation, determine when it becomes terminal.
-        if !t.state.is_terminal() && (!is_task_completing(snap, t.id) || t.abort_requested) {
-            tasks_snapshot.push(t.clone())
+        if t.state.is_terminal() { return }
+        if !t.abort_requested && get_task_hold(snap, t.id) is .Some((_, hold)) {
+            if is_outcome_failure(hold.outcome) { failed_holds.push(t.id) }
+            return
         }
+        tasks_snapshot.push(t.clone())
     }
 
     // Cancellation survives a crash. Include owned foreground work so a
@@ -79,20 +83,31 @@ pub fn plan_crash_recovery_with_policy(
     let skipped_background: Vec<marrow.cyto_core.TaskId> = []
     for task in tasks_snapshot {
         if task.abort_requested || task.state is .Cancelling {
-            collect_bottom_up_abort(graph, task.id, true, mut visited_tasks, mut visited_convs, mut abort_order, mut skipped_background)
+            collect_bottom_up_abort(graph, task.id, mut visited_tasks, mut visited_convs, mut abort_order, mut skipped_background)
         }
     }
+    // A failure may have landed immediately before the cascade. Leave that
+    // owner for normal hold finalization, preserving its recorded failure.
+    for id in failed_holds {
+        if visited_tasks.contains(id) { continue }
+        collect_bottom_up_abort(graph, id, mut visited_tasks, mut visited_convs, mut abort_order, mut skipped_background)
+    }
+    let withdrawn = withdrawn_owned_inputs(snap, visited_convs, "canceled before restart")
     let aborted = Set.new<marrow.cyto_core.TaskId>()
     let ended_tasks: Vec<marrow.cyto_core.TaskRecord> = []
+    let holds_to_retire: Vec<marrow.cyto_core.DocumentId> = []
     let parks_to_close: Vec<marrow.cyto_core.DocumentRecord> = []
     for id in abort_order {
         let .Some(task) = snap.tasks.lookup(id) else { continue }
+        if failed_holds.contains(id) { continue }
+        if get_task_hold(snap, id) is .Some((doc, _)) { holds_to_retire.push(doc.id) }
         let _ = aborted.insert(id)
         let (ended, closed_park) = task_abortion(snap, task, true, "canceled before restart", now_ms)
         ended_tasks.push(ended)
         if closed_park is .Some(doc) { parks_to_close.push(doc.clone()) }
     }
 
+    let canceled_results: Vec<marrow.cyto_core.EntryDraft> = []
     let exhausted = Set.new<marrow.cyto_core.TaskId>()
     let unanswered: Vec<(marrow.cyto_core.ConversationRecord, Option<marrow.cyto_core.SubmissionRecord>, str)> = []
     let parked = Set.new<marrow.cyto_core.TaskId>()
@@ -106,7 +121,18 @@ pub fn plan_crash_recovery_with_policy(
     for task in tasks_snapshot {
         if !(task.kind is .Generation { .. }) { continue }
         let canceled = aborted.contains(task.id)
-        if !canceled {
+        if canceled {
+            let cid = task.conversation_id
+            let parent = latest_head_entry_id(snap, cid)
+            for payload in aborted_tool_results(snap, cid, now_ms) {
+                let id = marrow.cyto_core.RecordId.new(next_id)
+                next_id += 1u64
+                canceled_results.push(marrow.cyto_core.EntryDraft {
+                    id, conversation_id: cid, parent_id: parent, is_head: true, kind: "tool_result", payload_json: payload.clone()
+                })
+                parent = .Some(id)
+            }
+        } else {
             if task.state != .Running || task.attempt < task.max_attempts { continue }
             let _ = exhausted.insert(task.id)
         }
@@ -153,8 +179,11 @@ pub fn plan_crash_recovery_with_policy(
         for parked_doc in parks_to_close {
             wtx.put_document(parked_doc.clone(), false, parked_doc.value_json.clone())
         }
+        for id in holds_to_retire { wtx.retire_document(id) }
         for ended in ended_tasks { wtx.put_task(ended.clone()) }
+        for sub in withdrawn { wtx.put_submission(sub.clone()) }
 
+        for draft in canceled_results { wtx.append_entry(draft.clone()) }
         for pair in unanswered {
             let conv = pair.0.clone()
             conv.active_submission = .None
@@ -454,10 +483,16 @@ pub fn recover_on_startup_live(
         // The pure planner predicts IDs from the snapshot. Reserve actual IDs
         // before a writer claim can allocate its first memo in this store.
         let reserved = plan.clone()
+        let entries = Map.new<marrow.cyto_core.RecordId, marrow.cyto_core.RecordId>()
         for i in 0..plan.ops.len() {
             match plan.ops[i].clone() {
                 .AppendEntry { entry } => {
-                    entry.id = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+                    let assigned = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+                    if entry.parent_id is .Some(parent) && entries.lookup(parent) is .Some(actual) {
+                        entry.parent_id = .Some(actual)
+                    }
+                    entries.insert(entry.id, assigned)
+                    entry.id = assigned
                     reserved.ops[i] = .AppendEntry { entry }
                 }
                 .EnqueueOutbox { event } => {
