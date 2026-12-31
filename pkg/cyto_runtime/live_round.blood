@@ -328,16 +328,34 @@ priv fn next_live_input(
     })
 }
 
+@derive(std.Json)
+priv struct GenerationLiveRetry {
+    from: i64
+    at: i64
+    error: str
+}
+
 // Both the worker and the synchronous provider reserve their retry by
 // putting the next attempt to sleep. Validate against the pre-write task.
-priv fn can_retry_generation(
-    snap: marrow.cyto_core.SnapshotView, task: marrow.cyto_core.TaskRecord
-) -> bool {
-    if !(task.kind is .Generation { .. }) || task.state != .Running || !accepts_owned_work(snap, task)
-        || task.attempt >= task.max_attempts || has_live_owned_work(snap, task.id) { return false }
-    let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: task.conversation_id }
-    let .Some(doc) = find_active_doc_in_snap(snap, "pi.live", scope, "") else { return false }
-    json_get_at_path(doc.value_json, ["run","taskId"]) == .Some("${task.id.raw}")
+priv fn generation_retry_document(
+    snap: marrow.cyto_core.SnapshotView, task: marrow.cyto_core.TaskRecord,
+    from: i64, deadline: i64, error: Option<str>
+) -> Result<marrow.cyto_core.DocumentRecord, str> {
+    if task.state != .Running || !accepts_owned_work(snap, task)
+        || task.attempt >= task.max_attempts || has_live_owned_work(snap, task.id) {
+        return .Err("generation cannot retry")
+    }
+    let .Some(doc) = find_active_conversation_doc(snap, "pi.live", task.conversation_id) else { return .Err("missing live run") }
+    if json_get_at_path(doc.value_json, ["run","taskId"]) != .Some("${task.id.raw}") {
+        return .Err("generation cannot retry")
+    }
+    let detail = if error is .Some(message) && !message.is_empty() { message.clone() } else { "Generation failed" }
+    let retry = std.json.encode(GenerationLiveRetry { from, at: deadline, error: detail })
+    // A partial belongs to the failed attempt. It must not be republished
+    // alongside the timer, or reappear after an early restart.
+    let generation = "{\"attempt\":${task.attempt},\"retry\":$retry}"
+    doc.value_json = json_set_at_path(doc.value_json, ["generation"], 0, generation)?
+    .Ok(doc)
 }
 
 priv fn retry_live_request(
@@ -346,29 +364,18 @@ priv fn retry_live_request(
     let tx = SessionTableTx.open(h.session)?
     let .Some(task) = tx.snap.tasks.lookup(id) else { fail .InvalidState { msg: "unknown generation" } }
     if task.attempt == std.u32.MAX { fail .InvalidState { msg: "generation retry exhausted" } }
-    let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: task.conversation_id }
-    let .Some(doc) = find_active_doc_in_snap(tx.snap, "pi.live", scope, "") else { fail .InvalidState { msg: "missing live run" } }
     let wait = std.num.min<u64>(delay, 120_000).to_i64()
     if now > std.i64.MAX - wait { fail .InvalidState { msg: "retry deadline overflow" } }
     let deadline = now + wait
-    let retry = "{\"error\":${std.json.encode(error)},\"at\":$deadline}"
-    let .Ok(raw) = json_set_at_path(doc.value_json, ["generation","retry"], 0, retry)
-        else { fail .InvalidState { msg: "invalid live generation" } }
-    let (delta, content) = live_revision(doc.value_json, raw)
-    doc.value_json = raw
-    tx.staged_docs.push((doc.clone(), delta, content))
     task.attempt += 1
     task.updated_at_ms = now
     task.state = .WaitingTimer { wake_at_ms: deadline }
-    if tx.set_task(task) is .Err(msg) { fail .InvalidState { msg } }
+    if tx.set_task(task, .Some(error.clone())) is .Err(msg) { fail .InvalidState { msg } }
     if tx.commit_with_harness(mut h, .None, now) is .Err(e) { fail e }
     // The synchronous provider adapter advances its logical clock. A process
     // interrupted before the next request still has the durable timer.
     let reserved = h.step_harness_lifecycle(.Reserve { task_id: id, restart_limit: task.max_attempts }, deadline)?
     if !(reserved is .Reserved { result: .Running }) { fail .InvalidState { msg: "retry was cancelled" } }
-    let .Ok(attempt) = json_set_at_path(doc.value_json, ["generation"], 0, "{\"attempt\":${task.attempt}}")
-        else { fail .InvalidState { msg: "invalid live generation" } }
-    let _ = h.session.patch_document(doc.id, attempt, attempt, deadline)?
     deadline
 }
 
@@ -409,9 +416,7 @@ priv fn handoff_tool_round(
     (id, turn_index)
 }
 
-// The tools array replaces the streaming generation at handoff. It is a
-// committed checkpoint, including any diagnostics from a parked invocation.
-priv fn live_round_owner(
+priv fn live_generation_owner(
     snap: marrow.cyto_core.SnapshotView, doc: marrow.cyto_core.DocumentRecord
 ) -> Option<marrow.cyto_core.TaskRecord> {
     if doc.kind != "pi.live" || doc.retired_at.is_some() { return .None }
@@ -422,6 +427,16 @@ priv fn live_round_owner(
     let .Some(task) = snap.tasks.lookup(id) else { return .None }
     if task.conversation_id != conversation_id || !(task.kind is .Generation { .. })
         || task.state.is_terminal() || task.abort_requested || task.state == .Cancelling { return .None }
+    .Some(task)
+}
+
+// The tools array replaces the streaming generation at handoff. It is a
+// committed checkpoint, including any diagnostics from a parked invocation.
+priv fn live_round_owner(
+    snap: marrow.cyto_core.SnapshotView, doc: marrow.cyto_core.DocumentRecord
+) -> Option<marrow.cyto_core.TaskRecord> {
+    let .Some(task) = live_generation_owner(snap, doc) else { return .None }
+    let root = std.json.Cursor.new(doc.value_json)
     let tools = root.field("tools") ?? return .None
     if (try root.field("generation")).is_ok() || (try tools.index(0)).is_err() { return .None }
     .Some(task)

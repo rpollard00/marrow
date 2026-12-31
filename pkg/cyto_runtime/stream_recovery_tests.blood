@@ -153,6 +153,9 @@ test "WAL retry admission rejects skipped attempts and abort marks before arming
             assert tx.set_task(retry).is_ok()
             assert tx.commit_with_harness(mut h, .None, 1002).is_ok()
             assert h.wakes.next_wake_ms() == .Some(1010)
+            let .Some(live) = find_active_conversation_doc(session_snapshot()?, "pi.live", cid) else { assert false; return }
+            let error = json_get_at_path(live.value_json, ["generation","retry","error"]) ?? "null"
+            assert !(doc_op_unquote(error) ?? "").is_empty()
             assert h.step_harness_lifecycle(.Reserve { task_id: gen.id, restart_limit: 3 }, 1010)? is .Reserved { result: .Running }
             let _ = h.mark_task_abort_requested(gen.id, 1011)?
             let after = SessionTableTx.open(h.session)?
@@ -230,6 +233,80 @@ test "WAL model policy settles a provider failure at the caller's lower attempt 
             assert session_snapshot()?.tasks.lookup(gen.id) is .Some(t) && t.attempt == 2 && t.max_attempts == 2
                 && t.state is .Terminal { outcome: .Failed { error: "503 Service Unavailable" } }
             assert h.wakes.next_wake_ms().is_none()
+        }
+    }
+}
+
+test "WAL reopen keeps the prepared run and input before its first partial" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("resend")?
+        defer { let _ = try tmp.close() }
+        let db = std.path.join(tmp.path(), "chat.db")
+        let key = retained_key()
+        let cid = marrow.cyto_core.ConversationId.new(1)
+        let id = marrow.cyto_core.TaskId.new(0)
+        let run = ""
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "", 1000) } {
+            let h = DurableHarness.open("before", 1000, 100, key)?
+            id = h.start_generation(cid, "{}", "model", [], "hi", "{\"text\":\"hi\"}", .None, 1001)?.id
+            let .Some(live) = find_active_conversation_doc(session_snapshot()?, "pi.live", cid) else { assert false; return }
+            run = json_field_get(live.value_json, "run") ?? ""
+            let _ = h.plan_and_commit_system_entry(cid, [("preamble", "p")], [], 1002)?
+            h.close_harness("restart")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "", 2000) } {
+            let h = DurableHarness.open("after", 2000, 1000, key)?
+            let report = h.recover_stale_running_tasks(2000, key)?
+            assert report.generations_requeued == 1 && report.live_docs_discarded == 0
+            let .Some(live) = find_active_conversation_doc(session_snapshot()?, "pi.live", cid) else { assert false; return }
+            assert json_field_get(live.value_json, "run") == .Some(run.clone())
+            let task = h.start_generation(cid, "{}", "changed", [], "", "{}", .Some(id), 2001)?
+            assert task.kind is .Generation { model_id: "model", phase: .Streaming, .. }
+            let .Some(claimed) = find_active_conversation_doc(session_snapshot()?, "pi.live", cid) else { assert false; return }
+            assert json_field_get(claimed.value_json, "run") == .Some(run)
+            assert json_get_at_path(claimed.value_json, ["generation","attempt"]) == .Some("${task.attempt}")
+            let _ = h.finish_generation(id, 1, .Completed { result_json: "{\"text\":\"answer\"}" }, 2002)?
+            let rows = h.session.list_entries(cid)?
+            assert rows.len() == 3 && rows[0].kind == "user_message" && rows[1].kind == "pi.system"
+            assert rows[2].kind == "assistant_message" && session_snapshot()?.submissions.len() == 1
+            assert continue_decision_for_entries(cid, rows) is .NothingToAnswer { reason: "nothing_to_answer" }
+        }
+    }
+}
+
+test "WAL reopen retains the live run until the worker retry deadline" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("backoff")?
+        defer { let _ = try tmp.close() }
+        let db = std.path.join(tmp.path(), "chat.db")
+        let key = retained_key()
+        let cid = marrow.cyto_core.ConversationId.new(1)
+        let id = marrow.cyto_core.TaskId.new(0)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "", 1000) } {
+            let h = DurableHarness.open("before", 1000, 100, key)?
+            let task = h.start_generation(cid, "{}", "model", [], "hi", "{\"text\":\"hi\"}", .None, 1001)?
+            id = task.id
+            let tx = SessionTableTx.open(h.session)?
+            task.attempt += 1
+            task.updated_at_ms = 1002
+            task.state = .WaitingTimer { wake_at_ms: 61002 }
+            assert tx.set_task(task, .Some("503 Service Unavailable")).is_ok()
+            assert tx.commit_with_harness(mut h, .None, 1002).is_ok()
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "", 2000) } {
+            let h = DurableHarness.open("after", 2000, 90000, key)?
+            let _ = h.recover_stale_running_tasks(2000, key)?
+            assert h.wakes.next_wake_ms() == .Some(61002)
+            assert (try h.start_generation(cid, "{}", "model", [], "", "{}", .Some(id), 61001)).is_err()
+            let .Some(live) = find_active_conversation_doc(session_snapshot()?, "pi.live", cid) else { assert false; return }
+            assert json_get_at_path(live.value_json, ["generation","retry","from"]) == .Some("1002")
+            assert json_get_at_path(live.value_json, ["generation","retry","at"]) == .Some("61002")
+            assert json_get_at_path(live.value_json, ["generation","retry","error"]) == .Some("\"503 Service Unavailable\"")
+            let task = h.start_generation(cid, "{}", "model", [], "", "{}", .Some(id), 61002)?
+            assert task.attempt == 2 && task.state == .Running
+            let .Some(next) = find_active_conversation_doc(session_snapshot()?, "pi.live", cid) else { assert false; return }
+            assert json_get_at_path(next.value_json, ["generation","retry"]).is_none()
+            assert h.session.list_entries(cid)?.len() == 1
         }
     }
 }
