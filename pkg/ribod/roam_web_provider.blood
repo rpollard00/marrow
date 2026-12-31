@@ -1,7 +1,6 @@
 namespace marrow.ribod
 
-// Credentials are scoped to the connection that answered the prompt. Only the
-// attempt and prompt identifiers are projected into reactive Wire state.
+// The host keeps one attempt per authenticated person. Wire state never includes the credential.
 priv struct WebSignIn {
     attempt: str
     prompt: str
@@ -9,10 +8,14 @@ priv struct WebSignIn {
     device: Option<marrow.mito_ai.DeviceCodeGrant> = .None
     next_poll: i64 = 0
     expires: i64 = 0
+    retire_at: i64
     ended: bool = false
     oauth: Option<WebOAuth> = .None
     credential: Option<marrow.mito_ai.AuthCredential> = .None
 }
+
+priv const WEB_SIGN_IN_DEADLINE_MS: i64 = 600_000
+priv const WEB_SIGN_IN_RETENTION_MS: i64 = 900_000
 
 priv struct WebOAuth {
     state: str
@@ -63,7 +66,7 @@ priv fn web_oauth_info(cfg: AgentRuntimeConfig, provider: str) -> Option<marrow.
     .Some(info)
 }
 
-priv fn web_credentials(sess: ChordSession, cfg: AgentRuntimeConfig) -> Vec<str> {
+priv fn web_credentials(attempt: Option<WebSignIn>, cfg: AgentRuntimeConfig) -> Vec<str> {
     let flows = "["
     for provider in web_provider_types() {
         if flows != "[" { flows.push(",") }
@@ -76,7 +79,7 @@ priv fn web_credentials(sess: ChordSession, cfg: AgentRuntimeConfig) -> Vec<str>
         flows.push("{\"flow\":\"pi.providers.$provider\",\"methods\":[$methods]}")
     }
     flows.push("]")
-    let .Some(a) = sess.provider_attempt else { return ["null", flows] }
+    let .Some(a) = attempt else { return ["null", flows] }
     let flow = std.json.encode("pi.providers.${a.provider}")
     let method = if a.oauth.is_some() || a.device.is_some() { "oauth" } else { "api_key" }
     let common = "\"attempt\":${std.json.encode(a.attempt)},\"flow\":$flow,\"method\":\"$method\",\"thing\":null,\"target\":\"\",\"chose\":null"
@@ -97,8 +100,18 @@ priv fn web_credentials(sess: ChordSession, cfg: AgentRuntimeConfig) -> Vec<str>
     ["{\"status\":\"working\",$common,\"notices\":[],\"prompt\":$prompt}", flows]
 }
 
-priv fn web_provider_call(mut sess: ChordSession, binding: ChordHoldBinding, call: u64, method: u64, body: str,
-    mut cfg: AgentRuntimeConfig, data: str) -> marrow.ribo_chord.WireFrame needs {
+priv fn web_provider_rpc(sess: ChordSession, mut attempts: Map<str, WebSignIn>, binding: ChordHoldBinding,
+    call: u64, method: u64, body: str, mut cfg: AgentRuntimeConfig, data: str,
+    persist: (str, marrow.mito_ai.AuthCredential, bool) -> bool) -> marrow.ribo_chord.WireFrame
+    needs { std.sys.Fs, marrow.sys.PiSysFfi, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup } {
+    let active = attempts.remove(sess.principal)
+    let reply = web_provider_call(mut active, binding, call, method, body, mut cfg, data, persist)
+    if active is .Some(attempt) { attempts.insert(sess.principal.clone(), move attempt) }
+    reply
+}
+
+priv fn web_provider_call(mut active: Option<WebSignIn>, binding: ChordHoldBinding, call: u64, method: u64, body: str,
+    mut cfg: AgentRuntimeConfig, data: str, persist: (str, marrow.mito_ai.AuthCredential, bool) -> bool) -> marrow.ribo_chord.WireFrame needs {
         std.sys.Fs, marrow.sys.PiSysFfi, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup
     } {
     let auth = binding.contract_type == "pi.auth.credential-sign-in"
@@ -110,7 +123,7 @@ priv fn web_provider_call(mut sess: ChordSession, binding: ChordHoldBinding, cal
         return web_refresh_models(mut cfg, data, target, call)
     }
     if !auth && !(make && method == 1u64) && (make || web_provider_kind(binding.contract_type) && method != 3u64) {
-        return web_edit_provider(mut cfg, data, binding.contract_type, target, call, method, body)
+        return web_edit_provider(mut cfg, data, binding.contract_type, target, call, method, body, persist)
     }
     if auth && method == 2u64 {
         let choice = json_opt_str_field(body, "method") ?? ""
@@ -122,15 +135,17 @@ priv fn web_provider_call(mut sess: ChordSession, binding: ChordHoldBinding, cal
         }
         let .Ok(attempt) = try mint_uuid_v4() else { return web_failure(call, "Cannot start sign-in") }
         let .Ok(prompt) = try mint_uuid_v4() else { return web_failure(call, "Cannot start sign-in") }
+        let now = std.time.wall_ns() / 1000000
+        let retire_at = now + WEB_SIGN_IN_DEADLINE_MS
         let oauth: Option<WebOAuth> = .None
         if choice == "oauth" {
             let info = web_oauth_info(cfg, provider) ?? return web_failure(call, "OAuth unavailable")
             if provider == "github-copilot" {
                 let .Ok(grant) = try marrow.mito_ai.request_device_code(info.device_code_url, info.client_id, info.scopes)
                     else { return web_failure(call, "Cannot request a device code") }
-                let now = std.time.wall_ns() / 1000000
-                sess.provider_attempt = .Some(WebSignIn { provider, attempt: attempt.clone(), prompt,
-                    next_poll: now + grant.interval_secs.to_i64() * 1000, expires: now + grant.expires_in_secs.to_i64() * 1000, device: .Some(grant) })
+                let expires = now + grant.expires_in_secs.to_i64() * 1000
+                active = .Some(WebSignIn { provider, attempt: attempt.clone(), prompt, retire_at: expires + WEB_SIGN_IN_RETENTION_MS,
+                    next_poll: now + grant.interval_secs.to_i64() * 1000, expires, device: .Some(grant) })
                 return web_result(call, std.json.encode(attempt))
             }
             let .Ok(pkce) = try marrow.mito_ai.generate_pkce() else { return web_failure(call, "Cannot start OAuth") }
@@ -139,13 +154,17 @@ priv fn web_provider_call(mut sess: ChordSession, binding: ChordHoldBinding, cal
             let url = marrow.mito_ai.build_oauth_authorize_url(info, pkce, state, redirect)
             oauth = .Some(WebOAuth { state, redirect, pkce, url })
         }
-        sess.provider_attempt = .Some(WebSignIn { provider, attempt: attempt.clone(), prompt, oauth })
+        active = .Some(WebSignIn { provider, attempt: attempt.clone(), prompt, oauth, retire_at })
         return web_result(call, std.json.encode(attempt))
     }
-    let .Some(a) = sess.provider_attempt else { return web_failure(call, "Sign-in expired") }
+    let .Some(a) = active else { return web_failure(call, "Sign-in expired") }
+    if a.retire_at <= std.time.wall_ns() / 1000000 {
+        active = .None
+        return web_failure(call, "Sign-in expired")
+    }
     let provider = a.provider.clone()
     if auth && method == 0u64 {
-        if a.device.is_some() || a.credential.is_some() || json_opt_str_field(body, "prompt") != .Some(a.prompt.clone()) { return web_failure(call, "Unexpected prompt") }
+        if a.ended || a.device.is_some() || a.credential.is_some() || json_opt_str_field(body, "prompt") != .Some(a.prompt.clone()) { return web_failure(call, "Unexpected prompt") }
         let key = json_opt_str_field(body, "value") ?? ""
         if key.trim().is_empty() || key.len() > 16384u64 || key.contains("\r") || key.contains("\n") {
             return web_failure(call, "Invalid key")
@@ -165,15 +184,16 @@ priv fn web_provider_call(mut sess: ChordSession, binding: ChordHoldBinding, cal
                 provider: provider.clone(), kind: "api_key", key: key.trim().clone(),
             }
         }
-        sess.provider_attempt = .Some(WebSignIn {
+        active = .Some(WebSignIn {
             provider, attempt: a.attempt.clone(), prompt: a.prompt.clone(), oauth: a.oauth.clone(), credential: .Some(cred),
+            retire_at: std.time.wall_ns() / 1000000 + WEB_SIGN_IN_RETENTION_MS,
         })
         return web_result(call, "null")
     }
     let input = if make { roam_raw(body, "input") ?? "{}" } else { body.clone() }
     if json_opt_str_field(input, "attempt") != .Some(a.attempt.clone()) { return web_failure(call, "Unexpected attempt") }
     if auth && method == 1u64 {
-        sess.provider_attempt = .None
+        active = .None
         return web_result(call, "null")
     }
     let cred = a.credential.clone() ?? return web_failure(call, "Sign-in incomplete")
@@ -202,19 +222,20 @@ priv fn web_provider_call(mut sess: ChordSession, binding: ChordHoldBinding, cal
                 model, json_opt_str_field(body, "name") ?? provider.clone(), "1") ?? return web_failure(call, "Check the address and API")
         }
     }
-    if !web_save_account(mut cfg, data, cred, false) { return web_failure(call, "Cannot save provider") }
-    sess.provider_attempt = .None
+    if !web_save_account(mut cfg, data, cred, false, persist) { return web_failure(call, "Cannot save provider") }
+    active = .None
     if make { return web_result(call, "{\"thing\":${std.json.encode(cred.provider)}}") }
     web_result(call, "null")
 }
 
-priv fn web_edit_provider(mut cfg: AgentRuntimeConfig, data: str, contract: str, target: str, call: u64, method: u64, body: str)
+priv fn web_edit_provider(mut cfg: AgentRuntimeConfig, data: str, contract: str, target: str, call: u64, method: u64, body: str,
+    persist: (str, marrow.mito_ai.AuthCredential, bool) -> bool)
     -> marrow.ribo_chord.WireFrame needs { std.sys.Random, std.sys.Fs, marrow.sys.PiSysFfi }
 {
     let a = web_account(cfg, target) ?? return web_failure(call, "Unknown provider")
     let workspace = contract == "pi.things.workspace"
     if workspace && method == 3u64 {
-        if !web_save_account(mut cfg, data, a, true) { return web_failure(call, "Cannot remove provider") }
+        if !web_save_account(mut cfg, data, a, true, persist) { return web_failure(call, "Cannot remove provider") }
         return web_result(call, "null")
     }
     let selected = web_config(cfg, a)
@@ -246,14 +267,15 @@ priv fn web_edit_provider(mut cfg: AgentRuntimeConfig, data: str, contract: str,
     } else { return web_failure(call, "Invalid provider change") }
     let .Ok(rev) = try mint_uuid_v4() else { return web_failure(call, "Cannot update revision") }
     let next = web_connection(a, base, api, model, name, rev) ?? return web_failure(call, "Check the address and API")
-    if !web_save_account(mut cfg, data, next, false) { return web_failure(call, "Cannot save provider") }
+    if !web_save_account(mut cfg, data, next, false, persist) { return web_failure(call, "Cannot save provider") }
     web_result(call, if workspace { "null" } else { web_config_view(next, web_config(cfg, next)) })
 }
 
-priv fn web_poll_attempt(mut sess: ChordSession, cfg: AgentRuntimeConfig, now: i64) -> bool
+priv fn web_poll_attempt(mut active: Option<WebSignIn>, cfg: AgentRuntimeConfig, now: i64) -> bool
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
 {
-    let a = sess.provider_attempt.clone() ?? return false
+    let a = active.clone() ?? return false
+    if a.retire_at <= now { active = .None; return true }
     if a.ended || a.credential.is_some() || a.next_poll > now { return false }
     let grant = a.device.clone() ?? return false
     let info = web_oauth_info(cfg, a.provider) ?? return false
@@ -275,25 +297,24 @@ priv fn web_poll_attempt(mut sess: ChordSession, cfg: AgentRuntimeConfig, now: i
         a.device = .Some(grant)
     }
     let changed = a.ended || a.credential.is_some()
-    sess.provider_attempt = .Some(a)
+    if changed { a.retire_at = now + WEB_SIGN_IN_RETENTION_MS }
+    active = .Some(a)
     changed
 }
 
 priv fn web_poll_devices(mut d: RoamDaemon, now: i64) -> () needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup } {
-    for i in 0..d.http_clients.len() {
-        if d.http_clients[i].mode != .WebSocket { continue }
-        let .Some(sess) = std.mem.replace(mut d.http_clients[i].session, .None) else { continue }
-        if web_poll_attempt(mut sess, d.agent_config, now) { d.web_dirty = true }
-        d.http_clients[i].session = .Some(move sess)
-    }
-    for i in 0..d.chord_clients.len() {
-        if web_poll_attempt(mut d.chord_clients[i].session, d.agent_config, now) { d.web_dirty = true }
+    let people = d.host.provider_attempts.keys_view().to_vec()
+    for person in people {
+        let active = d.host.provider_attempts.remove(person)
+        if web_poll_attempt(mut active, d.agent_config, now) { d.web_dirty = true }
+        if active is .Some(attempt) { d.host.provider_attempts.insert(person.clone(), move attempt) }
     }
 }
 
 // Expiry includes the provider's refresh margin. Never expose the expired key
 // after a failed exchange, or keep retrying on every daemon tick.
-priv fn web_refresh_account(mut cfg: AgentRuntimeConfig, data: str, now: i64) -> bool
+priv fn web_refresh_account(mut cfg: AgentRuntimeConfig, data: str, now: i64,
+    persist: (str, marrow.mito_ai.AuthCredential, bool) -> bool) -> bool
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
 {
     for i in 0..cfg.accounts.len() {
@@ -305,7 +326,7 @@ priv fn web_refresh_account(mut cfg: AgentRuntimeConfig, data: str, now: i64) ->
                 .Some("http://127.0.0.1:${cfg.oauth_loopback_port}/models")
             } else { .None }
             if (try marrow.mito_ai.refresh_oauth_credential(old, .Some(url), models_url)) is .Ok(fresh)
-                && fresh.expires_at_ms > now && web_save_account(mut cfg, data, fresh, false) { return true }
+                && fresh.expires_at_ms > now && web_save_account(mut cfg, data, fresh, false, persist) { return true }
         }
         cfg.accounts[i].key = ""
         cfg.accounts[i].expires_at_ms = 0
