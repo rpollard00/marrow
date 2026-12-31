@@ -543,6 +543,198 @@ test "WakeDaemon 1,000 sleeping conversations hold 0 worker state and wake in O(
     }
 }
 
+/// Pure deterministic batch flush against `MemoryStoreState` + `FaultState` for VM chaos sweeps.
+priv fn CommitCoordinator.flush_batch_vm(
+    mut coord: CommitCoordinator,
+    mut store: marrow.cyto_store.MemoryStoreState,
+    mut fault: marrow.cyto_store.FaultState,
+    now_ms: i64
+) -> Option<marrow.cyto_store.BatchCommitResult> fails { RuntimeError } {
+    if coord.read_only {
+        fail .ReadOnly
+    }
+    if coord.fenced {
+        fail .Fenced { expected: coord.fence_token }
+    }
+    let prepared = prepare_next_batch(mut coord, now_ms, false, true)
+    let batch = prepared.plans
+    if batch.is_empty() {
+        return .None
+    }
+    let plan_count = batch.len()
+    let attempt: u32 = 0u32
+    loop {
+        let req = marrow.cyto_store.BatchCommitRequest {
+            fence_token: coord.fence_token
+            owner_id: coord.owner_id.clone()
+            now_ms
+            lease_ttl_ms: coord.lease_ttl_ms
+            plans: batch.clone()
+        }
+        let outcome = try fault.commit_batch(mut store, req)
+        match outcome {
+            .Ok(res) => {
+                coord.last_seq = res.new_seq
+                coord.total_batches_committed += 1u64
+                coord.total_plans_committed += plan_count
+                coord.causal_flushes += prepared.causal_count
+                coord.confirm_deferred_plans(prepared.deferred_convs)
+                return .Some(res.clone())
+            }
+            .Err(.Busy) => {
+                if attempt >= coord.max_busy_retries {
+                    restore_plans_front(mut coord, prepared.taken_durable)
+                    fail .BusyExhausted { retries: attempt }
+                }
+                attempt += 1u32
+                coord.busy_retries_performed += 1u64
+            }
+            .Err(.Fenced { expected }) => {
+                coord.fenced = true
+                fail .Fenced { expected }
+            }
+            .Err(other) => {
+                restore_plans_front(mut coord, prepared.taken_durable)
+                fail .Store { err: other.clone() }
+            }
+        }
+    }
+}
+
+/// Deterministic process simulator for testing all 3 cancel escalation paths
+/// (cooperative exit, SIGTERM exit, SIGTERM-ignoring -> SIGKILL + detach).
+@derive(Copy, Eq, Show)
+priv struct SimCancelTarget {
+    pub pid: u32
+    pub alive: bool
+    pub exit_after_cancel_ms: Option<u64>
+    pub ignores_sigterm: bool
+    pub exit_after_sigterm_ms: Option<u64>
+}
+
+/// Deterministic VM-safe bounded cancel escalation over `MemoryStoreState` + `SimCancelTarget`.
+priv fn escalate_cancel_sim(
+    mut coord: CommitCoordinator,
+    mut store: marrow.cyto_store.MemoryStoreState,
+    mut fault: marrow.cyto_store.FaultState,
+    task_id: marrow.cyto_core.TaskId,
+    mut target: SimCancelTarget,
+    policy: CancelPolicy,
+    now_ms: i64
+) -> CancelReport fails { RuntimeError } {
+    let snap0 = store.snapshot()
+    if plan_mark_cancelling(move snap0, task_id, now_ms) is .Some(p0) {
+        coord.enqueue(p0)?
+        let _ = coord.flush_batch_vm(mut store, mut fault, now_ms)?
+    }
+
+    let elapsed_ms: u64 = 0u64
+    let forced = false
+    let sent_sigterm = false
+    let sent_sigkill = false
+    let detached = false
+    let reason = "cancelled cooperatively"
+
+    // Phase 1: cooperative grace
+    if target.alive {
+        match target.exit_after_cancel_ms {
+            .Some(d) => {
+                if d <= policy.cancel_grace_ms {
+                    elapsed_ms += d
+                    target.alive = false
+                } else {
+                    elapsed_ms += policy.cancel_grace_ms
+                }
+            }
+            .None => {
+                elapsed_ms += policy.cancel_grace_ms
+            }
+        }
+    }
+
+    // Phase 2: SIGTERM + kill_grace_ms
+    if target.alive {
+        sent_sigterm = true
+        forced = true
+        reason = "terminated via SIGTERM"
+        if !target.ignores_sigterm {
+            match target.exit_after_sigterm_ms {
+                .Some(d) => {
+                    if d <= policy.kill_grace_ms {
+                        elapsed_ms += d
+                        target.alive = false
+                    } else {
+                        elapsed_ms += policy.kill_grace_ms
+                    }
+                }
+                .None => {
+                    elapsed_ms += policy.kill_grace_ms
+                }
+            }
+        } else {
+            elapsed_ms += policy.kill_grace_ms
+        }
+    }
+
+    // Phase 3: SIGKILL + detach
+    if target.alive {
+        sent_sigkill = true
+        forced = true
+        detached = true
+        reason = "killed via SIGKILL and detached"
+        target.alive = false
+    }
+
+    let final_ms = now_ms + elapsed_ms.to_i64()
+    let snap1 = store.snapshot()
+    if plan_commit_aborted(move snap1, task_id, forced, reason, final_ms) is .Some(p1) {
+        coord.enqueue(p1)?
+        let _ = coord.flush_batch_vm(mut store, mut fault, final_ms)?
+    }
+
+    CancelReport {
+        task_id
+        forced
+        sent_sigterm
+        sent_sigkill
+        detached
+        elapsed_ms
+    }
+}
+
+/// VM-safe outbox drain directly against `MemoryStoreState` for chaos sweeps.
+priv fn drain_outbox_vm(
+    mut coord: CommitCoordinator,
+    mut store: marrow.cyto_store.MemoryStoreState,
+    now_ms: i64,
+    limit: u64,
+    deliver: (marrow.cyto_core.OutboxEvent) -> bool
+) -> u64 fails { RuntimeError } {
+    if coord.fenced {
+        fail .Fenced { expected: coord.fence_token }
+    }
+    let pending = store.pending_outbox(limit)
+    if pending.is_empty() { return 0u64 }
+    let ack_ids: Vec<marrow.cyto_core.OutboxId> = []
+    for i in 0..pending.len() {
+        let ev = pending[i].clone()
+        if deliver(ev.clone()) {
+            ack_ids.push(ev.id)
+        }
+    }
+    if !ack_ids.is_empty() {
+        match try store.ack_outbox(ack_ids, coord.fence_token, coord.owner_id, now_ms, coord.lease_ttl_ms) {
+            .Ok(()) => ()
+            .Err(.Fenced { expected }) => {
+                coord.fenced = true
+                fail .Fenced { expected }
+            }
+            .Err(other) => fail .Store { err: other }
+        }
+    }
+    ack_ids.len()
+}
+
 test "vm_chaos_crash_cut_sweep" (seed: u64) {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
         let store = marrow.cyto_store.MemoryStoreState.new(seed)
