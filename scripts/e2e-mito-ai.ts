@@ -102,7 +102,7 @@ interface ScenarioResult {
 }
 
 function parseArgs(argv: string[]): { bin: string; verbose: boolean } {
-  let bin = "";
+  let bin = process.env.MITO_BIN ?? "";
   let verbose = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -5354,6 +5354,308 @@ async function main() {
         return "per-key input, output and cache charges verified";
       }, routed("openrouter"));
     }
+
+    const chatArgs = (prompt: string, extra: string[] = []) =>
+      modelArgs("s5-oai", "mock-model", ["--mode", "json", ...extra, prompt]);
+    const responseArgs = modelArgs("s5-responses", "resp-model", ["--mode", "json", "Retry"]);
+    for (const [label, status, headers, args] of [
+      ["gateway timeout", 524, {}, chatArgs("Retry")],
+      ["origin SSL failure", 525, {}, responseArgs],
+      ["unknown origin failure", 520, {}, chatArgs("Retry")],
+      ["request timeout", 408, {}, responseArgs],
+      ["forced bad request", 400, { "x-should-retry": "true" }, chatArgs("Retry")],
+      ["forced locked response", 423, { "x-should-retry": "true" }, responseArgs],
+    ] as const) {
+      await runScenario(`156. SDK retries ${label}`, async (env) => {
+        mock.setTurns([{ httpStatus: status, httpHeaders: headers, retryAfterMs: "0" }, { text: "Recovered" }]);
+        const res = await runMito(bin, args, env);
+        assert(res.code === 0 && messageText(lastAssistant(parseJsonLines(res.stdout))) === "Recovered", res.stderr || res.stdout);
+        assert(mock.requests.length === 2 && mock.requests[0].rawBody === mock.requests[1].rawBody, "retry changed the payload");
+        return `HTTP ${status} replayed once`;
+      }, { settingsRaw: retrySettings(1, 200) });
+    }
+
+    for (const [label, status, body, retry] of [
+      ["quota", 429, "insufficient_quota", false],
+      ["monthly plan", 429, "Monthly usage limit reached", false],
+      ["balance", 429, "available balance too low", false],
+      ["billing", 429, "Billing verification required", false],
+      ["upstream", 400, "upstream_connect error", true],
+      ["service", 400, "service-unavailable", true],
+      ["connection", 400, "Connection refused", true],
+      ["load", 400, "Overloaded", true],
+      ["rate", 400, "rate_limit_exceeded", true],
+      ["permanent error", 501, "Unsupported operation", false],
+    ] as const) {
+      await runScenario(`157. Codex classifies ${label} from the HTTP body`, async (env) => {
+        mock.setTurns([{ httpStatus: status, retryAfterMs: "1", httpBody: JSON.stringify({ error: { message: body } }) },
+          { text: "Second attempt" }]);
+        const res = await runMito(bin, codexArgs("Check failure"), env);
+        const output = res.stdout + res.stderr;
+        assert(mock.requests.length === (retry ? 2 : 1), output);
+        if (retry) assert(res.code === 0 && messageText(lastAssistant(parseJsonLines(res.stdout))) === "Second attempt", output);
+        else assert(res.code !== 0 && output.includes(body), output);
+        return `${mock.requests.length} attempt(s) for HTTP ${status}`;
+      }, { settingsRaw: retrySettings(1, 100) });
+    }
+
+    for (const [label, body, expected, args] of [
+      ["empty body", "", "400 status code (no body)", chatArgs("Empty")],
+      ["blank body", "   \n\t", "400 status code (no body)", responseArgs],
+      ["long ASCII", "x".repeat(4000) + "TAIL", "xxx... [truncated 4 chars]", chatArgs("Long")],
+      ["long Unicode", "界".repeat(4000) + "😀TAIL", "界界... [truncated 5 chars]", responseArgs],
+    ] as const) {
+      await runScenario(`158. Provider error with ${label}`, async (env) => {
+        mock.setTurns([{ httpStatus: 400, httpBody: body, contentType: "text/plain" }]);
+        const res = await runMito(bin, args, env);
+        const output = res.stdout + res.stderr;
+        assert(res.code !== 0 && mock.requests.length === 1 && output.includes(expected) && !output.includes("TAIL"), output.slice(-500));
+        return "bounded error diagnostic";
+      });
+    }
+
+    for (const [label, fields, read, write] of [
+      ["Kimi cache", { cached_tokens: 7 }, 7, 0],
+      ["DeepSeek hit", { prompt_cache_hit_tokens: 12 }, 12, 0],
+      ["DeepSeek over Kimi", { cached_tokens: 5, prompt_cache_hit_tokens: 9 }, 9, 0],
+      ["nested zero", { prompt_cache_hit_tokens: 5, prompt_tokens_details: { cached_tokens: 0 } }, 0, 0],
+      ["separate writes", { cached_tokens: 10, prompt_tokens_details: { cache_write_tokens: 4 } }, 10, 4],
+      ["overreported hits", { prompt_cache_hit_tokens: 35 }, 35, 0],
+    ] as const) {
+      await runScenario(`159. Completions usage trailer with ${label}`, async (env) => {
+        mock.setTurns([{ rawSse: [
+          sseFrame({ choices: [{ delta: { content: "Counted" }, finish_reason: "stop" }] }),
+          sseFrame({ choices: [], usage: { prompt_tokens: 30, completion_tokens: 8, total_tokens: 999, ...fields } }),
+        ] }]);
+        const res = await runMito(bin, chatArgs("Count"), env);
+        const usage = messageUsage(lastAssistant(parseJsonLines(res.stdout)));
+        const input = Math.max(0, 30 - read - write);
+        assert(res.code === 0 && usage.input === input && usage.cacheRead === read && usage.cacheWrite === write &&
+          usage.output === 8 && usage.totalTokens === input + read + write + 8, JSON.stringify(usage));
+        return JSON.stringify({ input, read, write });
+      });
+    }
+
+    for (const [label, initial, next, last] of [
+      ["late index", { id: "call_real" }, { index: 5, id: "call_real" }, { index: 5 }],
+      ["mutated ID", { index: 1, id: "call_real" }, { index: 1, id: "call_other" }, { index: 1 }],
+      ["resumed by new ID", { index: 1, id: "call_real" }, { index: 1, id: "other" }, { id: "other" }],
+      ["late ID", { index: 4 }, { index: 4, id: "call_real" }, { id: "call_real" }],
+    ] as const) {
+      await runScenario(`160. Streamed tool call with ${label}`, async (env) => {
+        const part = (identity: object, fragment: string, name?: string) => sseFrame({
+          choices: [{ delta: { tool_calls: [{ ...identity, function: { name, arguments: fragment } }] } }],
+        });
+        mock.setTurns([{ rawSse: [part(initial, '{"pa', "read"), part(next, 'th":"a.'), part(last, 'txt"}'),
+          sseFrame({ choices: [{ delta: {}, finish_reason: "tool_calls" }] })] }, { text: "Complete" }]);
+        const res = await runMito(bin, chatArgs("Read", ["--tools", "read"]), env);
+        const events = parseJsonLines(res.stdout);
+        const { ends } = toolExecutions(events);
+        assert(res.code === 0 && mock.requests.length === 2 && toolCallEndEvents(events).length === 1 &&
+          ends.size === 1 && ends.get("call_real")?.text.includes("ALPHA_FILE_CONTENT"), res.stderr || res.stdout.slice(-900));
+        const msgs = mock.requests[1].body.messages as Array<Record<string, unknown>>;
+        assert(msgs.some(m => m.role === "tool" && m.tool_call_id === "call_real"), JSON.stringify(msgs));
+        return "one read executed and replayed with the original ID";
+      });
+    }
+
+    const localCatalog = (model: object, provider: object = {}) => ({
+      modelsRaw: JSON.stringify({ providers: { local: {
+        baseUrl: mock.origin + "/v1", api: "openai-completions", apiKey: "model-default",
+        models: [{ id: "test", reasoning: true, maxTokens: 8192, ...model }], ...provider,
+      } } }),
+    });
+    const localArgs = (extra: string[] = []) => modelArgs("local", "test", ["--print", ...extra, "Prompt"]);
+    for (const [label, model, expected] of [
+      ["classifier", { api: "openai-decisions" }, "classifier API"],
+      ["decision", { api: "pi-decision" }, "classifier API"],
+      ["image", { api: "pi-image" }, "image API"],
+      ["image chat", { api: "openrouter-chat-images" }, "image API"],
+      ["unknown type", { type: "embeddings" }, "type must be"],
+      ["invalid modality", { input: ["text", "audio"] }, "invalid input modalities"],
+      ["empty modalities", { input: [] }, "invalid input modalities"],
+    ] as const) {
+      await runScenario(`161. Model registry rejects ${label} as a chat model`, async (env) => {
+        const res = await runMito(bin, [...BASE_FLAGS, "--list-models"], env);
+        assert(res.code === 0 && res.stderr.includes(expected) && !res.stdout.includes("local\ttest\t"), res.stderr);
+        return "reported the configuration error and omitted the chat entry";
+      }, localCatalog(model));
+    }
+
+    for (const [label, compat, level, field, tokens] of [
+      ["boolean alias", { supportsThinkingTokenBudget: true }, "low", "thinking_token_budget", 2048],
+      ["custom field", { thinkingTokenBudgetField: "thinking_budget" }, "minimal", "thinking_budget", 1024],
+      ["explicit over alias", { supportsThinkingTokenBudget: true, thinkingTokenBudgetField: "thinking_budget_tokens" },
+        "high", "thinking_budget_tokens", 7168],
+      ["off", { supportsThinkingTokenBudget: true }, "off", "thinking_token_budget", undefined],
+    ] as const) {
+      await runScenario(`162. Model thinking budget uses ${label}`, async (env) => {
+        mock.setTurns([{ text: "Budget" }]);
+        const res = await runMito(bin, localArgs(["--thinking", level]), env);
+        const body = mock.requests[0]?.body;
+        assert(res.code === 0 && body && body[field] === tokens && body.priority === -3, res.stderr || JSON.stringify(body));
+        if (field !== "thinking_token_budget") assert(!("thinking_token_budget" in body), "duplicate thinking budget");
+        return `${level} sent ${String(tokens)} with inherited priority`;
+      }, localCatalog({}, { compat: { vllmPriority: 2 }, modelOverrides: { test: { compat: { vllmPriority: -3, ...compat } } } }));
+    }
+
+    for (const flag of ["requiresNonNullAssistantContent", "requiresAssistantAfterToolResult", "requiresThinkingAsText"]) {
+      await runScenario(`163. Tool replay honors ${flag}`, async (env) => {
+        const asText = flag === "requiresThinkingAsText";
+        mock.setTurns([{ reasoning: asText ? "Review input" : undefined,
+          toolCalls: [{ id: "read1", name: "read", arguments: { path: "a.txt" } }] }, { text: "Replay" }]);
+        const res = await runMito(bin, localArgs(["--tools", "read"]), env);
+        assert(res.code === 0 && mock.requests.length === 2 && res.stdout.includes("Replay"), res.stderr);
+        const messages = mock.requests[1].body.messages as Array<Record<string, unknown>>;
+        const content = messages.find(m => m.role === "assistant" && m.tool_calls)?.content;
+        assert(asText ? JSON.stringify(content) === '[{"type":"text","text":"Review input"}]' : content === "", JSON.stringify(messages));
+        return "verified assistant content on the second request";
+      }, localCatalog({ compat: { [flag]: true } }));
+    }
+
+    for (const [model, ids] of [["gemini-2.5-flash", true], ["gemini-3.5-flash", false]] as const) {
+      await runScenario(`164. ${model} overrides ID replay for an image result`, async (env) => {
+        writeFileSync(join(env.cwd, "photo.png"), Buffer.from(TINY_PNG_BASE64, "base64"));
+        mock.setTurns([{ toolCalls: [{ id: "picture", name: "read", arguments: { path: "photo.png" } }] }, { text: "Received" }]);
+        const res = await runMito(bin, modelArgs("s5-google", model, ["--tools", "read", "--print", "Photo"]), env);
+        assert(res.code === 0 && mock.requests.length === 2 && res.stdout.includes("Received"), res.stderr);
+        const contents = mock.requests[1].body.contents as Array<{ parts: Array<Record<string, any>> }>;
+        const parts = contents.flatMap(c => c.parts);
+        const call = parts.find(p => p.functionCall)?.functionCall;
+        const result = parts.find(p => p.functionResponse)?.functionResponse;
+        assert(call && result && call.id === (ids ? "picture" : undefined) && result.id === call.id &&
+          JSON.stringify(contents).includes("inlineData"), JSON.stringify(contents));
+        return "matched call and result ID policy while preserving image data";
+      }, { modelsRaw: JSON.stringify({ providers: { "s5-google": {
+        ...defaultModelsConfig(mock.origin).providers["s5-google"], compat: { requiresToolCallId: ids },
+      } } }) });
+    }
+
+    for (const [label, key, expected] of [
+      ["scoped variable", "$S5_AI_ENV_KEY", "scoped"],
+      ["embedded variable", "token-${S5_AI_ENV_KEY}-v2", "token-scoped-v2"],
+      ["escaped dollar", "$$S5_AI_ENV_KEY", "$S5_AI_ENV_KEY"],
+      ["shell command", "!printf auth-command", "auth-command"],
+    ]) {
+      await runScenario(`165. auth.json resolves ${label} ahead of models.json`, async (env) => {
+        writeFileSync(join(env.agentDir, "auth.json"), JSON.stringify({
+          LOCAL: { type: "api_key", key, env: { S5_AI_ENV_KEY: "scoped", S5_HEADER_ENV: "credential-header" } },
+        }));
+        mock.setTurns([{ text: "Authenticated" }]);
+        const res = await runMito(bin, localArgs(), env);
+        const headers = mock.requests[0]?.headers;
+        assert(res.code === 0 && headers?.authorization === `Bearer ${expected}` && headers["x-scope"] === "credential-header",
+          res.stderr || JSON.stringify(headers));
+        return "selected the stored credential and its header scope";
+      }, localCatalog({}, { headers: { "X-Scope": "$S5_HEADER_ENV" } }));
+    }
+
+    await runScenario("166. Repeated header commands share one result within a request", async (env) => {
+      mock.setTurns([{ text: "Cached" }]);
+      const res = await runMito(bin, localArgs(), env);
+      const headers = mock.requests[0]?.headers;
+      assert(res.code === 0 && headers?.["x-first"] === "secret" && headers["x-second"] === "secret", res.stderr);
+      assert(readFileSync(join(env.cwd, "calls"), "utf8") === "x", "duplicate command execution");
+      return "one process populated both headers";
+    }, localCatalog({}, { headers: { "X-First": "!printf x >>calls; printf secret", "X-Second": "!printf x >>calls; printf secret" } }));
+
+    await runScenario("167. An unregistered virtual model never reaches the chat endpoint", async (env) => {
+      const res = await runMito(bin, localArgs(), env);
+      const output = res.stdout + res.stderr;
+      assert(res.code !== 0 && mock.requests.length === 0 && output.includes("Virtual model local/test"), output);
+      return "unrouted selection failed locally";
+    }, localCatalog({ api: "pi-virtual" }));
+
+    for (const [api, expected] of [
+      ["mistral-conversations", 'Mistral API error (403): {"error":{"message":"blocked","code":"denied"}}'],
+      ["pi-messages", "403 Error: blocked (denied)"],
+    ]) {
+      await runScenario(`168. ${api} formats HTTP errors before returning to the CLI`, async (env) => {
+        mock.setTurns([{ httpStatus: 403, httpBody: JSON.stringify({ error: { message: "blocked", code: "denied" } }) }]);
+        const res = await runMito(bin, localArgs(), env);
+        const output = res.stdout + res.stderr;
+        assert(res.code !== 0 && mock.requests.length === 1 && output.includes(expected), output);
+        return "provider status and diagnostic retained";
+      }, localCatalog({ api }));
+    }
+
+    await runScenario("169. A late stop cannot clear an earlier provider SSE error", async (env) => {
+      mock.setTurns([{ rawSse: [sseFrame({ error: { code: "refused", message: "blocked request" } }),
+        sseFrame({ choices: [{ delta: { content: "late output" }, finish_reason: "stop" }] })] }]);
+      const res = await runMito(bin, chatArgs("Blocked"), env);
+      const msg = lastAssistant(parseJsonLines(res.stdout));
+      assert(res.code !== 0 && messageStopReason(msg) === "error" && msg.errorMessage === "refused: blocked request" &&
+        !res.stdout.includes("late output"), JSON.stringify(msg));
+      return "error remained terminal";
+    });
+
+    await runScenario("170. Cached provider merges chat rows and filters non-chat APIs", async (env) => {
+      writeFileSync(join(env.agentDir, "models-store.json"), JSON.stringify({ openai: {
+        lastModified: Date.now(), models: [
+          { id: "cache-sample-chat", api: "openai-completions", input: ["text", "image"], contextWindow: 98765 },
+          { id: "cache-sample-image", api: "pi-image" },
+          { id: "cache-sample-decision", api: "openai-decisions" },
+          { id: "cache-sample-audio", input: ["audio"] },
+        ],
+      } }));
+      const res = await runMito(bin, [...BASE_FLAGS, "--list-models", "cache-sample"], env);
+      assert(res.code === 0 && res.stdout.includes("openai\tcache-sample-chat\t98765") &&
+        res.stdout.match(/cache-sample-/g)?.length === 1, res.stderr || res.stdout);
+      return "only the cached chat entry was selectable";
+    });
+
+    for (const [provider, model] of [["s5-oai", "mock-model"], ["s5-responses", "resp-model"], ["s5-google", "gemini-2.5-flash"]]) {
+      await runScenario(`171. ${provider} repairs a missing result on session resume`, async (env) => {
+        const session = join(env.root, "interrupted.jsonl");
+        const args = modelArgs(provider, model, ["--session", session, "--tools", "read", "--print"]).filter(a => a !== "--no-session");
+        mock.setTurns([{ toolCalls: [{ id: "interrupted", name: "read", arguments: { path: "a.txt" } }] },
+          { text: "Original" }, { text: "Resumed" }]);
+        const first = await runMito(bin, [...args, "Read"], env);
+        assert(first.code === 0 && mock.requests.length === 2, first.stderr);
+        const entries = parseJsonLines(readFileSync(session, "utf8"));
+        const resultIndex = entries.findIndex(e => (e.message as Record<string, unknown>)?.role === "toolResult");
+        assert(resultIndex > 0, "missing tool result in saved session");
+        writeFileSync(session, entries.slice(0, resultIndex).map(e => JSON.stringify(e)).join("\n") + "\n");
+        const resumed = await runMito(bin, [...args, "Continue"], env);
+        const wire = mock.requests[2]?.rawBody ?? "";
+        assert(resumed.code === 0 && resumed.stdout.includes("Resumed") && wire.match(/No result provided/g)?.length === 1 &&
+          !wire.includes("ALPHA_FILE_CONTENT"), resumed.stderr || wire.slice(-900));
+        return "one synthetic result preceded the new prompt";
+      });
+    }
+
+    for (const [provider, model, finish] of [
+      ["s5-oai", "mock-model", "end"], ["s5-mistral", "mistral-plain", "stop"],
+    ]) {
+      await runScenario(`172. ${provider} completes on the SSE sentinel without waiting for EOF`, async (env) => {
+        mock.setTurns([{ rawSse: [
+          sseFrame({ choices: [{ delta: { content: "Finished" }, finish_reason: finish }] }),
+          "data: [DONE]\n\n",
+        ], holdStreamMs: 5000 }]);
+        const res = await runMito(bin, modelArgs(provider, model, ["--print", "Finish"]), env, 3000);
+        assert(res.code === 0 && res.stdout.includes("Finished") && mock.requests.length === 1, res.stderr || res.stdout);
+        return "returned while the HTTP connection was open";
+      });
+    }
+
+    await runScenario("173. Codex reads a structured overload code before retrying", async (env) => {
+      mock.setTurns([{ httpStatus: 400, httpBody: '{"error":{"code":"server_error","message":"Please retry"}}',
+        retryAfterMs: "0" }, { text: "Retried" }]);
+      const res = await runMito(bin, codexArgs("Retry code"), env);
+      assert(res.code === 0 && mock.requests.length === 2 &&
+        messageText(lastAssistant(parseJsonLines(res.stdout))) === "Retried", res.stderr || res.stdout);
+      return "the nested error code selected a retry";
+    }, { settingsRaw: retrySettings(1, 200) });
+
+    await runScenario("174. Mistral rejects malformed arguments split across frames", async (env) => {
+      mock.setTurns([{ toolCalls: [{ id: "badinput", name: "read", chunks: ['{"path":', '"secret.txt"'] }] },
+        { text: "Handled" }]);
+      const res = await runMito(bin, modelArgs("s5-mistral", "mistral-plain", ["--tools", "read", "--print", "Read"]), env);
+      const replay = mock.requests[1]?.rawBody ?? "";
+      assert(res.code === 0 && replay.includes("Invalid tool arguments JSON") && replay.includes("Received arguments:") && !replay.includes("DO_NOT_READ_PARTIAL_TOOL_ARG"),
+        res.stderr || replay.slice(-700));
+      return "replay contained the validation failure and no file contents";
+    });
   } finally {
     mock.stop();
   }
