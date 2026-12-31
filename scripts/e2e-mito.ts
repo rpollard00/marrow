@@ -397,6 +397,7 @@ function createIsolatedEnv(baseUrl: string): IsolatedEnv {
     PI_CODING_AGENT_DIR: agentDir,
     TERM: "xterm-256color",
     NO_COLOR: "1",
+    PI_SKIP_VERSION_CHECK: "1",
     PI_BUN_BIN: process.env.PI_BUN_BIN ?? process.execPath,
   };
   return {
@@ -417,11 +418,12 @@ async function runMito(
   args: string[],
   env: IsolatedEnv,
   timeoutMs = 20_000,
+  input?: string,
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   const proc = Bun.spawn([bin, ...args], {
     cwd: env.cwd,
     env: env.env,
-    stdin: "ignore",
+    stdin: input === undefined ? "ignore" : new Blob([input]),
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -450,7 +452,7 @@ async function runTui(
   bin: string,
   args: string[],
   env: IsolatedEnv,
-  steps: Array<[string, string]>,
+  steps: Array<[string, string, string?]>,
 ): Promise<{ pid: number; code: number; output: string }> {
   const driver = String.raw`
 import errno, fcntl, json, os, pty, select, struct, subprocess, sys, termios, time
@@ -477,8 +479,11 @@ try:
             break
         output += data
         while steps and steps[0][0].encode() in output:
-            _, keys = steps.pop(0)
+            _, keys, *after = steps.pop(0)
             os.write(master, keys.encode())
+            if after:
+                time.sleep(0.15)
+                os.write(master, after[0].encode())
     if steps:
         raise RuntimeError(f"PTY exited with pending steps: {steps}, output: {bytes(output[-3000:])!r}")
     print(json.dumps({"pid": child.pid, "code": child.wait(timeout=1), "output": output.decode(errors="replace")}))
@@ -752,6 +757,299 @@ async function main() {
   };
 
   try {
+    const authCheck = ["auth", "check", "--provider", "openai", "--json"];
+    for (const fixture of [
+      { label: "stored key is ready", stored: { type: "api_key", key: "stored-key" }, code: 0, status: "ready" },
+      { label: "environment key is ready", envKey: "env-key", code: 0, status: "ready" },
+      { label: "stored key precedes environment", stored: { type: "api_key", key: "stored-key" }, envKey: "env-key", code: 0, status: "ready", credential: "stored-key" },
+      { label: "stored environment reference resolves", stored: { type: "api_key", key: "$FIXTURE_KEY" }, code: 0, status: "ready", credential: "referenced-key" },
+      { label: "unresolved stored reference is unavailable", stored: { type: "api_key", key: "$MISSING_AUTH_CHECK_KEY" }, code: 1, status: "not_ready", reason: "credentials_not_configured" },
+      { label: "malformed storage is invalid", malformed: true, code: 2, status: "invalid", reason: "invalid_state" },
+      { label: "missing credentials do not create storage", missingDir: true, code: 1, status: "not_ready", reason: "credentials_not_configured" },
+      { label: "unknown provider is reported", provider: "not-installed", code: 1, status: "not_ready", reason: "provider_not_found" },
+      { label: "qualified model resolves provider", model: "openai/gpt-5.5", envKey: "env-key", code: 0, status: "ready" },
+      { label: "provider takes precedence over model", model: "bogus/not-found", provider: "openai", envKey: "env-key", code: 0, status: "ready" },
+    ]) {
+      await runScenario(`Auth check: ${fixture.label}`, async (env) => {
+        const auth = join(env.agentDir, "auth.json");
+        if (fixture.stored) writeFileSync(auth, JSON.stringify({ openai: fixture.stored }));
+        if (fixture.malformed) writeFileSync(auth, "{invalid-json");
+        if (fixture.envKey) env.env.OPENAI_API_KEY = fixture.envKey;
+        env.env.FIXTURE_KEY = "referenced-key";
+        if (fixture.missingDir) env.env.PI_CODING_AGENT_DIR = join(env.root, "missing-agent");
+        const target = fixture.model
+          ? ["--model", fixture.model, ...(fixture.provider ? ["--provider", fixture.provider] : [])]
+          : ["--provider", fixture.provider ?? "openai"];
+        const args = ["auth", "check", ...target, "--json", ...(fixture.credential ? ["--credentials"] : [])];
+        const result = await runMito(bin, args, env);
+        assert(result.code === fixture.code, JSON.stringify(result));
+        const state = JSON.parse(result.stdout);
+        assert(state.status === fixture.status && state.provider === (fixture.provider ?? "openai"), result.stdout);
+        if (fixture.reason) assert(state.reason === fixture.reason, result.stdout);
+        assert(state.credentials === fixture.credential, result.stdout);
+        if (fixture.missingDir) assert(!existsSync(env.env.PI_CODING_AGENT_DIR), "auth check created its agent directory");
+        return state.status;
+      });
+    }
+
+    for (const action of ["check-no-refresh", "print-no-refresh", "refresh"] as const) {
+      await runScenario(`Auth OAuth: ${action}`, async (env) => {
+        const auth = join(env.agentDir, "auth.json");
+        writeFileSync(auth, JSON.stringify({ "openai-codex": { type: "oauth", access: "old-token", refresh: "refresh-fixture", expires: Date.now() - 1000 } }));
+        const bodies: URLSearchParams[] = [];
+        const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+          bodies.push(new URLSearchParams(await req.text()));
+          return Response.json({ access_token: "new-token", refresh_token: "rotated", expires_in: 3600 });
+        } });
+        env.env.PI_OAUTH_TOKEN_URL = server.url.href;
+        try {
+          const flags = action === "print-no-refresh" ? ["print-bearer-token"] : ["check", "--json", "--credentials"];
+          const result = await runMito(bin, ["auth", ...flags, "--provider", "openai-codex",
+            ...(action === "refresh" ? [] : ["--no-refresh"])], env);
+          if (action === "refresh") {
+            assert(result.code === 0 && JSON.parse(result.stdout).credentials === "new-token", JSON.stringify(result));
+            assert(bodies.length === 1 && bodies[0].get("refresh_token") === "refresh-fixture", "missing refresh exchange");
+            assert(readFileSync(auth, "utf8").includes("rotated"), "refreshed token was not persisted");
+          } else {
+            assert(bodies.length === 0 && readFileSync(auth, "utf8").includes("old-token"), "refresh happened despite --no-refresh");
+            if (action === "print-no-refresh") assert(result.code === 0 && result.stdout.trim() === "old-token", JSON.stringify(result));
+            else assert(result.code === 0 && JSON.parse(result.stdout).status === "ready"
+              && JSON.parse(result.stdout).credentials === "old-token", JSON.stringify(result));
+          }
+          return "verified refresh requests and stored credentials";
+        } finally { server.stop(true); }
+      });
+    }
+
+    await runScenario("Auth check: human-readable status", async (env) => {
+      env.env.OPENAI_API_KEY = "test-secret";
+      const result = await runMito(bin, authCheck.slice(0, -1), env);
+      assert(result.code === 0 && result.stdout.trim() === "ready", JSON.stringify(result));
+      return result.stdout.trim();
+    });
+
+    for (const [label, args, diagnostic] of [
+      ["missing provider", [], "Usage:"],
+      ["extra provider", ["openai", "openrouter"], "Usage:"],
+      ["unknown option", ["openai", "--unknown"], "Usage:"],
+      ["conflicting methods", ["openai", "--api-key", "--no-browser"], "--no-browser only applies"],
+      ["unknown provider", ["not-installed"], "Unknown provider"],
+      ["non-interactive terminal", ["openai"], "requires an interactive terminal"],
+    ] as const) {
+      await runScenario(`Auth login: ${label}`, async (env) => {
+        const result = await runMito(bin, ["auth", "login", ...args], env);
+        assert(result.code === 1 && result.stderr.includes(diagnostic), JSON.stringify(result));
+        assert(!existsSync(join(env.agentDir, "auth.json")), "invalid login saved credentials");
+        return diagnostic;
+      });
+    }
+
+    await runScenario("Auth login: saves a prompted API key", async (env) => {
+      const login = await runTui(bin, ["auth", "login", "openai", "--api-key"], env, [["API key:", "prompted-test-key\r"]]);
+      const read = await runMito(bin, [...authCheck, "--credentials"], env);
+      assert(login.code === 0 && !login.output.includes("prompted-test-key")
+        && read.code === 0 && JSON.parse(read.stdout).credentials === "prompted-test-key", JSON.stringify(login));
+      return "prompted key was readable by auth check";
+    });
+
+    for (const rejects of [false, true]) {
+      await runScenario(`Auth login: browser callback ${rejects ? "exchange fails" : "commits provider credentials"}`, async env => {
+        const authorize: URL[] = [];
+        const exchanges: URLSearchParams[] = [];
+        const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+          const url = new URL(req.url);
+          if (url.pathname === "/authorize") {
+            authorize.push(url);
+            const callback = new URL(url.searchParams.get("redirect_uri")!);
+            callback.searchParams.set("code", "browser-code");
+            callback.searchParams.set("state", url.searchParams.get("state")!);
+            return Response.redirect(callback);
+          }
+          exchanges.push(new URLSearchParams(await req.text()));
+          if (rejects) return Response.json({ error: "invalid_grant" }, { status: 400 });
+          return Response.json({ access_token: "browser-access", refresh_token: "browser-refresh", expires_in: 3600 });
+        } });
+        env.env.PI_OAUTH_AUTHORIZE_URL = new URL("/authorize", server.url).href;
+        env.env.PI_OAUTH_TOKEN_URL = new URL("/token", server.url).href;
+        env.env.PI_OAUTH_TIMEOUT_MS = "4000";
+        writeFileSync(join(env.cwd, "xdg-open"), '#!/bin/sh\ncurl --silent --location --max-time 3 "$1" >/dev/null\n', { mode: 0o755 });
+        env.env.PATH = `${env.cwd}:${env.env.PATH}`;
+        try {
+          const result = await runTui(bin, ["auth", "login", "google-ai-ultra"], env, []);
+          assert(result.code === (rejects ? 1 : 0), result.output);
+          assert(authorize.length === 1 && authorize[0].searchParams.get("code_challenge_method") === "S256", JSON.stringify(authorize));
+          assert(exchanges.length === 1 && exchanges[0].get("code") === "browser-code" && exchanges[0].has("code_verifier"), "callback did not reach the exchange");
+          const auth = join(env.agentDir, "auth.json");
+          if (rejects) assert(!existsSync(auth), "rejected token exchange saved auth");
+          else assert(JSON.parse(readFileSync(auth, "utf8"))["google-ai-ultra"].access === "browser-access", "missing browser credential");
+          return "checked the real callback, exchange and credential write";
+        } finally { server.stop(true); }
+      });
+    }
+
+    for (const mode of ["terminal", "TUI confirmation", "TUI cancellation"] as const) {
+      await runScenario(`Device code login: ${mode}`, async (env) => {
+        const posts: URLSearchParams[] = [];
+        const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+          const form = new URLSearchParams(await req.text());
+          if (new URL(req.url).pathname === "/device") {
+            return Response.json({ device_code: "private-device-code", user_code: "FIXT-TEST",
+              verification_uri: new URL("/activate", req.url).href, interval: 1, expires_in: 10 });
+          }
+          posts.push(form);
+          await Bun.sleep(700);
+          if (mode === "TUI cancellation") return Response.json({ error: "authorization_pending" }, { status: 400 });
+          return Response.json({ access_token: "device-token", refresh_token: "device-refresh", expires_in: 3600 });
+        } });
+        env.env.PI_OAUTH_DEVICE_CODE_URL = new URL("/device", server.url).href;
+        env.env.PI_OAUTH_DEVICE_TOKEN_URL = new URL("/token", server.url).href;
+        env.env.PI_OAUTH_TIMEOUT_MS = "4000";
+        const browserLog = join(env.root, "browser");
+        writeFileSync(join(env.cwd, "xdg-open"), '#!/bin/sh\nprintf "%s\\n" "$1" >> "$BROWSER_LOG"\n', { mode: 0o755 });
+        env.env.PATH = `${env.cwd}:${env.env.PATH}`;
+        env.env.BROWSER_LOG = browserLog;
+        try {
+          const tui = mode !== "terminal";
+          const cancelled = mode === "TUI cancellation";
+          const steps: Array<[string, string, string?]> = tui
+            ? [["\x1b[?2004h", "/login\r"], ["Select provider to configure:", "kimi\r"],
+              ["Enter code: FIXT-TEST", cancelled ? "\x1b" : "\r\r"],
+              [cancelled ? "OAuth login cancelled" : "Signed in to Kimi", "\x04"]]
+            : [];
+          const login = await runTui(bin, tui ? modelArgs(mock.baseUrl, ["--offline", "--no-session"]) :
+            ["auth", "login", "kimi-coding", "--no-browser"], env, steps);
+          assert(login.code === 0 && login.output.includes("FIXT-TEST") && !login.output.includes("private-device-code"), login.output);
+          const auth = join(env.agentDir, "auth.json");
+          if (cancelled) {
+            assert(!existsSync(auth) && !existsSync(browserLog), "cancelled login saved a credential or opened the browser");
+          } else {
+            assert(posts.length > 0 && posts[0].get("device_code") === "private-device-code", "device code was not polled");
+            assert(JSON.parse(readFileSync(auth, "utf8"))["kimi-coding"].access === "device-token", "missing device credential");
+            if (tui) assert(readFileSync(browserLog, "utf8").trim() === new URL("/activate", server.url).href, "confirmation did not open the browser exactly once");
+            else assert(!existsSync(browserLog), "--no-browser opened the browser");
+          }
+          return "verified the real device grant, terminal interaction and auth storage";
+        } finally { server.stop(true); }
+      });
+    }
+
+    for (const [label, args, code, out, err, input] of [
+      ["missing command", [], 1, "Usage:", "", undefined],
+      ["help", ["--help"], 0, "Usage:", "", undefined],
+      ["spawn failure", ["nonexistent-mito-fixture"], 1, "", "ENOENT", undefined],
+      ["silent failure", ["/bin/sh", "-c", "exit 7"], 7, "", "", undefined],
+      ["stdout", ["/bin/sh", "-c", "printf stdout"], 0, "stdout", "", undefined],
+      ["stderr", ["/bin/sh", "-c", "printf stderr >&2"], 0, "", "stderr", undefined],
+      ["stdin", ["/bin/cat"], 0, "raw input\n", "", "raw input\n"],
+      ["signal exit", ["/bin/sh", "-c", "kill -TERM $$"], 143, "", "", undefined],
+      ["literal command arguments", ["/bin/sh", "-c", 'printf "%s" "$1"', "_", "two words;$x"], 0, "two words;$x", "", undefined],
+      ["UTF-8 through stdin", ["/bin/cat"], 0, "β 🤖\n", "", "β 🤖\n"],
+    ] as const) {
+      await runScenario(`Exec: ${label}`, async (env) => {
+        const result = await runMito(bin, ["exec", ...args], env, 3000, input);
+        assert(result.code === code && (out ? result.stdout.startsWith(out) : result.stdout === "")
+          && (err ? result.stderr.includes(err) : result.stderr === ""), JSON.stringify(result));
+        return `exit ${code}`;
+      });
+    }
+
+    for (const fixture of [
+      { label: "new release", version: "1.13.0", expected: "Update available", calls: 1 },
+      { label: "equal precedence", version: "1.12.0+build.1", expected: "up to date", calls: 1 },
+      { label: "older prerelease", version: "1.12.0-beta.20", expected: "up to date", calls: 1 },
+      { label: "release notes and package name", version: "9.0.0", expected: "@fixture/pi: 9.0.0", notes: true, calls: 1 },
+      { label: "explicit retry", version: "1.13.0", expected: "Update available", errors: 2, calls: 3 },
+      { label: "rejects invalid release metadata", version: "unavailable", expected: "Invalid release version", calls: 3, code: 1 },
+      { label: "server failure", version: "1.13.0", expected: "HTTP 503", errors: 3, calls: 3, code: 1 },
+      { label: "offline environment", version: "1.13.0", expected: "Offline:", offline: true, calls: 0 },
+      { label: "offline flag", version: "1.13.0", expected: "Offline:", flags: ["--offline"], calls: 0 },
+      { label: "automatic skip", version: "1.13.0", expected: "", tui: true, calls: 0 },
+      { label: "automatic single attempt", version: "1.13.0", expected: "", tui: true, automatic: true, errors: 1, calls: 1 },
+    ]) {
+      await runScenario(`Version check: ${fixture.label}`, async (env) => {
+        const requests: Headers[] = [];
+        const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
+          requests.push(req.headers);
+          if (requests.length <= (fixture.errors ?? 0)) return new Response(null, { status: 503 });
+          return Response.json({ version: fixture.version, ...(fixture.notes ? { packageName: "@fixture/pi", note: "  Release notes  " } : {}) });
+        } });
+        env.env.PI_VERSION_CHECK_URL = server.url.href;
+        if (fixture.offline) env.env.PI_OFFLINE = "1";
+        if (fixture.automatic) delete env.env.PI_SKIP_VERSION_CHECK;
+        try {
+          if (fixture.tui) {
+            const tui = await runTui(bin, modelArgs(mock.baseUrl, ["--no-session"]), env, [["\x1b[?2004h", "\x04"]]);
+            assert(tui.code === 0 && !tui.output.includes("Update available"), tui.output);
+          } else {
+            const res = await runMito(bin, [...(fixture.flags ?? []), "version-check"], env);
+            assert(res.code === (fixture.code ?? 0) && (res.stdout + res.stderr).includes(fixture.expected), JSON.stringify(res));
+            if (fixture.notes) assert(res.stdout.includes("\nRelease notes\n"), res.stdout);
+          }
+          assert(requests.length === fixture.calls, `expected ${fixture.calls} requests, got ${requests.length}`);
+          assert(requests.every(h => h.get("accept") === "application/json" && h.get("user-agent")?.startsWith("pi/1.12.0 ")), "wrong version-check request headers");
+          return `${requests.length} requests`;
+        } finally { server.stop(true); }
+      });
+    }
+
+    for (const [label, rules, visible] of [
+      ["glob exclusion", ["-prompts/*.md", "+prompts/other.md"], false],
+      ["file added after directory exclusion", ["-prompts", "+prompts/review.md", "+prompts/other.md"], true],
+      ["directory excluded after file added", ["+prompts/review.md", "-prompts", "+prompts/other.md"], false],
+    ] as const) {
+      await runScenario(`Prompt templates: ${label}`, async (env) => {
+        const dir = join(env.agentDir, "prompts");
+        mkdirSync(dir);
+        writeFileSync(join(dir, "review.md"), "REVIEW_EXPANDED");
+        writeFileSync(join(dir, "other.md"), "OTHER_EXPANDED");
+        writeFileSync(join(env.agentDir, "settings.json"), JSON.stringify({ prompts: rules }));
+        for (const [prompt, expected] of [["/review", visible ? "REVIEW_EXPANDED" : "/review"], ["/other", "OTHER_EXPANDED"]]) {
+          mock.setTurns([{ text: "done" }]);
+          const res = await runMito(bin, modelArgs(mock.baseUrl, ["--no-session", "-p", prompt]), env);
+          assert(res.code === 0, res.stderr);
+          const messages = JSON.stringify(mock.requests.at(-1)?.messages);
+          assert(messages.includes(expected), messages);
+        }
+        return "ordered selectors controlled template expansion";
+      });
+    }
+
+    for (const failed of [{ finishReason: "length", text: "Partial provider response" }, { status: 413 }]) {
+      await runScenario(`Single-shot output preserves provider ${failed.finishReason ?? failed.status}`, async env => {
+        writeFileSync(join(env.agentDir, "settings.json"), JSON.stringify({
+          retry: { enabled: false, maxRetries: 0, provider: { maxRetries: 0 } },
+        }));
+        mock.setTurns([failed, { text: "Unexpected recovery request" }]);
+        const result = await runMito(bin, modelArgs(mock.baseUrl, ["--mode", "json", "--no-session", "one turn"]), env);
+        assert(mock.requests.length === 1 && !result.stdout.includes("Unexpected recovery request"), JSON.stringify(result));
+        assert(result.stdout.includes(failed.text ?? "413") || result.stderr.includes("413"), JSON.stringify(result));
+        return "the caller received the first provider outcome";
+      });
+    }
+
+    await runScenario("Install accepts git+ssh sources in offline mode", async env => {
+      const result = await runMito(bin, ["install", "git+ssh://git@127.0.0.1/fixture/pkg.git", "--offline"], env);
+      assert(!result.stderr.includes("Invalid or unsafe git package source"), JSON.stringify(result));
+      assert((result.stdout + result.stderr).toLowerCase().includes("offline"), JSON.stringify(result));
+      return "the git+ssh source reached the offline installer";
+    });
+
+    await runScenario("Native subagent runs a configured child through the CLI tool dispatcher", async env => {
+      const path = join(env.agentDir, "agents");
+      mkdirSync(path);
+      writeFileSync(join(path, "fixture.md"), "---\nname: fixture\ndescription: Fixture agent\nmodel: local/mock-model\n---\nYou are the fixture agent.\n");
+      mock.setTurns([
+        { toolCalls: [{ id: "child", name: "subagent", args: { agent: "fixture", task: "Verify child dispatch" } }] },
+        { text: "Child completed" },
+        { text: "Parent completed" },
+      ]);
+      const result = await runMito(bin, modelArgs(mock.baseUrl, ["--mode", "json", "--no-session", "--tools", "subagent", "parent prompt"]), env);
+      const end = collectToolExecutionEnds(parseJsonLines(result.stdout)).get("child");
+      assert(result.code === 0 && end && !end.isError && end.text.includes("Child completed"), JSON.stringify({ result, end }));
+      assert(mock.requests.length === 3 && JSON.stringify(mock.requests[1].messages).includes("Verify child dispatch"), "child did not reach the mock provider");
+      return "the parent received the real child output";
+    });
+
     // 1. CLI flags: --version, --help, invalid flags
     await runScenario("1. CLI --version / --help / invalid flags", async (env) => {
       const v = await runMito(bin, ["--version"], env);
@@ -1760,15 +2058,15 @@ async function main() {
           mkdirSync(join(env.cwd, ".pi"), { recursive: true });
           writeFileSync(join(env.cwd, ".pi", "settings.json"), JSON.stringify({ extensions: ["+builtin:mcp"] }));
         }
-        const steps: Array<[string, string]> = action === "approved-in-tui"
-          ? [["\x1b[?2004h", "/trust\r"], ["Current session: untrusted", "\r"], ["Trusted project:", "/mcp\r"], ["MCP servers: none configured", "\x04"]]
+        const steps: Array<[string, string, string?]> = action === "approved-in-tui"
+          ? [["\x1b[?2004h", "/trust\r"], ["Current session: untrusted", "\r"], ["Trusted project:", "/mcp\r"], ["No MCP servers configured.", "\x1b", "\x04"]]
           : [["\x1b[?2004h", "/mcp\r"],
-            [action === "disabled" ? "Unknown command: /mcp" : "MCP servers: none configured", "\x04"]];
+            [action === "disabled" ? "Unknown command: /mcp" : "No MCP servers configured.", action === "disabled" ? "\x04" : "\x1b", ...(action === "disabled" ? [] : ["\x04"]) ]];
         const result = await runTui(bin, modelArgs(mock.baseUrl, [
           action === "approved-in-tui" ? "--no-approve" : "--approve", "--offline", "--no-session",
         ]).filter(arg => arg !== "--no-mcp" && arg !== "--no-extensions"), env, steps);
         assert(result.code === 0, result.output);
-        assert(result.output.includes("MCP servers: none configured") === (action !== "disabled"), result.output);
+        assert(result.output.includes("No MCP servers configured.") === (action !== "disabled"), result.output);
         return "slash command dispatch matched the current trust and extension settings";
       });
     }

@@ -1297,7 +1297,8 @@ pub fn run_session_prompt(
     prompt: str,
     timestamp: str,
     host_box: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>,
-    mut events: Vec<marrow.mito_core.SessionEvent>
+    mut events: Vec<marrow.mito_core.SessionEvent>,
+    recover: bool = true
 ) -> Result<Option<marrow.mito_ai.AssistantMessage>, str>
     needs {
         std.sys.Fs, std.sys.Clock, marrow.mito_ai.LlmTransport, marrow.mito_ai.AbortSignal,
@@ -1313,7 +1314,7 @@ pub fn run_session_prompt(
         present
     }
     // Preserve the turn snapshot contract for extensions using the older engine entry point.
-    if trimmed == "/compact" || trimmed.starts_with("/compact ") || has_turn_preparer {
+    if !recover || trimmed == "/compact" || trimmed.starts_with("/compact ") || has_turn_preparer {
         return match try eng.prompt_live_with_hooks(prompt, timestamp, mut events) {
             .Ok(message) => .Ok(message.clone())
             .Err(err) => .Err(format_engine_error(err))
@@ -1594,6 +1595,39 @@ priv fn start_extension_host_lazy_with_diagnostics(
     .Ok(move hosts)
 }
 
+/// Prompt settings selectors apply in order, so a later rule can override a directory rule.
+priv fn prompt_entry_enabled(entry: marrow.mito_extensions.PackageResourceEntry, rules: Vec<str>) -> bool {
+    if entry.source == "package" { return entry.enabled }
+    let enabled = entry.enabled
+    let rel = std.path.relative(entry.base_dir, entry.path)
+    let leaf = (try std.path.file_name_in(std.path.host_flavor(), entry.path)).ok() ?? entry.path
+    for raw in rules {
+        let rule = raw.trim()
+        if !rule.starts_with("+") && !rule.starts_with("-") && !rule.starts_with("!") { continue }
+        let pattern = std.path.normalize(rule[1u64..rule.len()].trim())
+        if pattern.is_empty() || pattern == "." { continue }
+        if rel == pattern || entry.path == pattern
+            || rel.starts_with("$pattern/") || entry.path.starts_with("$pattern/")
+            || walk.glob_at(pattern, 0u64, rel, 0u64, .Sensitive)
+            || walk.glob_at(pattern, 0u64, leaf, 0u64, .Sensitive)
+            || walk.glob_at(pattern, 0u64, entry.path, 0u64, .Sensitive)
+        {
+            enabled = rule.starts_with("+")
+        }
+    }
+    enabled
+}
+
+test "Prompt selectors apply directory exclusions and ordered file overrides" {
+    let entry = marrow.mito_extensions.PackageResourceEntry {
+        path: "/agent/prompts/review.md", base_dir: "/agent", scope: "user", source: "auto", enabled: true,
+    }
+    assert !prompt_entry_enabled(entry, ["-prompts"])
+    assert prompt_entry_enabled(entry, ["-prompts", "+prompts/review.md"])
+    assert !prompt_entry_enabled(entry, ["+prompts/review.md", "-prompts"])
+    assert !prompt_entry_enabled(entry, ["-prompts/../prompts/*.md"])
+}
+
 /// Loads the same settings-resolved resource catalog at startup and after a trust change or reload.
 pub fn load_cli_resources(
     args: CliArgs,
@@ -1616,8 +1650,17 @@ pub fn load_cli_resources(
     }
     let prompt_paths = args.prompt_templates.clone()
     if !args.no_prompt_templates {
+        let user_settings = (try marrow.mito_ai.load_settings_file("$agent_dir/settings.json")).ok()
+            ?? marrow.mito_ai.PiSettings.defaults()
+        let project_settings = if project_trusted {
+            (try marrow.mito_ai.load_settings_file("$cwd/.pi/settings.json")).ok()
+                ?? marrow.mito_ai.PiSettings.defaults()
+        } else {
+            marrow.mito_ai.PiSettings.defaults()
+        }
         for entry in resolved.prompts {
-            if entry.enabled { prompt_paths.push(entry.path.clone()) }
+            let rules = if entry.scope == "project" { project_settings.prompts } else { user_settings.prompts }
+            if prompt_entry_enabled(entry, rules) { prompt_paths.push(entry.path.clone()) }
         }
     }
     load_extra_cli_resources(mut res, skill_paths, prompt_paths, args.themes, cwd, mut warnings)
@@ -2090,6 +2133,9 @@ pub fn resolve_credential_for_print(
         }
     }
     if kind == .BearerToken {
+        if !allow_refresh && reg.find_auth_credential(target) is .Some(cred) && cred.kind == "oauth" {
+            return .Ok(cred.key.clone())
+        }
         return match reg.resolve_oauth_bearer_token(target, allow_refresh, min_expiry_ms, token_url_override) {
             .Ok(.Some(tok)) if !tok.is_empty() => .Ok(tok)
             .Ok(_) => .Err("No OAuth bearer token configured for provider '$target'")
@@ -2126,10 +2172,12 @@ pub fn check_provider_auth_with_runtime(
 pub fn run_auth_subcommand(sub_args: Vec<str>, agent_dir: str) -> u8
     needs {
         std.sys.Stdio,
+        std.sys.Tty,
         std.sys.Fs,
         std.sys.Env,
         std.sys.Process,
         std.sys.Clock,
+        std.sys.Random,
         std.sys.Net,
         std.sys.Dns,
         std.sys.Poll,
@@ -2141,7 +2189,7 @@ pub fn run_auth_subcommand(sub_args: Vec<str>, agent_dir: str) -> u8
         Usage: pi auth <subcommand> [options]
 
         Subcommands:
-          login [--provider <name>] [--api-key <key>]                 Store a provider credential in auth.json
+          login <provider> [--api-key] [--no-browser]                Set up provider credentials
           logout [--provider <name>]                                  Remove stored credential
           list                                                        List stored provider credentials
           check [--provider <name>] [--model <m>] [--json] [--credentials] [--no-refresh]
@@ -2157,6 +2205,33 @@ pub fn run_auth_subcommand(sub_args: Vec<str>, agent_dir: str) -> u8
         let reg_login = marrow.mito_ai.ModelRegistry.load(agent_dir, .None)
         let providers = build_auth_login_catalog(reg_login)
         let interactive = is_fd_tty(0i32) && is_fd_tty(1i32)
+        if interactive && parse_auth_login_args(login_args) is .Ok(req) && !req.api_key {
+            let matched = find_matching_providers(providers, req.provider_ref)
+            if !matched.is_empty() && cli_oauth_provider(matched[0u64].id) is .Some(info) {
+                let result = provide {
+                    ProcessAuthLoginTerminal(interactive), marrow.sys.OpenSslTls, http.DnsLookup
+                } {
+                    login_oauth_in_terminal(info, req.browser)
+                }
+                let cred = match result {
+                    .Ok(c) => c
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("Sign-in failed for ${info.name}: $err")
+                        return 1u8
+                    }
+                }
+                if (try marrow.mito_ai.upsert_auth_credential("$agent_dir/auth.json", cred)).is_err() {
+                    std.sys.Stdio.eprintln("Failed to save OAuth credentials for ${info.name}")
+                    return 1u8
+                }
+                write_stdout_line("Logged in to ${info.name}")
+                if sync_local_model_state(agent_dir) is .Err(err) {
+                    std.sys.Stdio.eprintln("Signed in, but local model state could not be synchronized: $err")
+                    return 1u8
+                }
+                return 0u8
+            }
+        }
         let res = provide { ProcessAuthLoginTerminal(interactive) } {
             run_auth_login_core(login_args, providers, agent_dir)
         }
@@ -2181,6 +2256,7 @@ pub fn run_auth_subcommand(sub_args: Vec<str>, agent_dir: str) -> u8
     }
 
     let auth_path = "$agent_dir/auth.json"
+    let token_url = std.sys.Env.var("PI_OAUTH_TOKEN_URL")
     let reg = marrow.mito_ai.ModelRegistry.load(agent_dir, .None)
 
     if parsed.kind == .ApiKey || parsed.kind == .BearerToken {
@@ -2193,7 +2269,7 @@ pub fn run_auth_subcommand(sub_args: Vec<str>, agent_dir: str) -> u8
                 mut reg,
                 !parsed.no_refresh,
                 min_exp,
-                .None
+                token_url
             )
         }
         return match res {
@@ -2226,20 +2302,25 @@ pub fn run_auth_subcommand(sub_args: Vec<str>, agent_dir: str) -> u8
             marrow.sys.OpenSslTls,
             http.DnsLookup
         } {
-            check_provider_auth_with_runtime(parsed.provider, parsed.model, mut reg, !parsed.no_refresh, .None)
+            check_provider_auth_with_runtime(parsed.provider, parsed.model, mut reg, !parsed.no_refresh, token_url)
         }
 
+        if parsed.no_refresh {
+            for i in 0..results.len() {
+                if results[i].status == .Expired && results[i].credential.is_some() {
+                    results[i].status = .Ready
+                    results[i].reason = .None
+                    results[i].detail = .None
+                }
+            }
+        }
         if has_target && !results.is_empty() {
             let r = results[0]
             if parsed.json {
                 write_stdout_line(r.to_json(parsed.credentials))
             } else {
                 let st_s = marrow.mito_ai.ProviderCheckStatus.as_str(r.status)
-                let suffix = match r.reason {
-                    .Some(rsn) if !rsn.is_empty() => " ($rsn)"
-                    _ => ""
-                }
-                write_stdout_line("${r.provider}: $st_s$suffix")
+                write_stdout_line(if parsed.credentials { r.credential ?? st_s } else { st_s })
             }
             return r.exit_code()
         }
@@ -2446,6 +2527,7 @@ pub fn parse_and_run_mcp_command(
     provider_tokens: Vec<(str, str)>
 ) -> McpCmdOutput
     needs {
+        std.sys.Stdio,
         std.sys.Env,
         std.sys.Fs,
         std.sys.Process,
@@ -2454,6 +2536,7 @@ pub fn parse_and_run_mcp_command(
         std.sys.Net,
         std.sys.Dns,
         std.sys.Poll,
+        std.tasks.Tasks,
         marrow.sys.PiSysFfi,
         marrow.sys.OpenSslTlsFfi
     }
@@ -3054,6 +3137,7 @@ priv fn run_mcp_subcommand(sub_args: Vec<str>, agent_dir: str, cwd: str) -> u8
         std.sys.Net,
         std.sys.Dns,
         std.sys.Poll,
+        std.tasks.Tasks,
         marrow.sys.PiSysFfi,
         marrow.sys.OpenSslTlsFfi
     }
@@ -3862,8 +3946,8 @@ pub fn exec_command_with_abort(
             .Err(_) => exit_code = 1
         }
     }
-    let stdout_s = (try out_buf.to_str()).ok() ?? ""
-    let stderr_s = (try err_buf.to_str()).ok() ?? ""
+    let stdout_s = out_buf.into_str_lossy()
+    let stderr_s = err_buf.into_str_lossy()
     ExecCommandResult { stdout: stdout_s, stderr: stderr_s, code: exit_code, killed, truncated }
 }
 
@@ -3942,6 +4026,7 @@ pub fn parse_git_url(source: str) -> Option<ParsedGitUrl> {
     let is_proto = url.starts_with("https://")
         || url.starts_with("http://")
         || url.starts_with("ssh://")
+        || url.starts_with("git+ssh://")
         || url.starts_with("git://")
         || url.starts_with("file://")
     if !has_git_prefix && !is_proto {
@@ -4628,6 +4713,7 @@ pub fn run_subcommand(subcmd: str, sub_args: Vec<str>, agent_dir: str, cwd: str)
         std.sys.Net,
         std.sys.Dns,
         std.sys.Poll,
+        std.tasks.Tasks,
         marrow.sys.PiSysFfi,
         marrow.sys.OpenSslTlsFfi
     }
@@ -4667,4 +4753,30 @@ pub fn run_subcommand(subcmd: str, sub_args: Vec<str>, agent_dir: str, cwd: str)
     }
     std.sys.Stdio.eprintln("Unknown command: $subcmd")
     1u8
+}
+
+priv fn run_exec_subcommand(args: Vec<str>, cwd: str) -> u8
+    needs { std.sys.Process, std.sys.Stdio }
+{
+    if args.is_empty() || args[0u64] == "--help" {
+        write_stdout_line("Usage: pi exec <command> [args...]")
+        return if args.is_empty() { 1u8 } else { 0u8 }
+    }
+    let program = args[0u64]
+    let command = std.sys.command(program)
+    command.cwd = cwd.clone()
+    command.args = args.slice(1u64, args.len())
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Inherit
+    options.stdout = .Inherit
+    options.stderr = .Inherit
+    let .Ok(child) = try std.sys.spawn_io(command, options) else {
+        std.sys.Stdio.eprintln("spawn $program ENOENT")
+        return 1u8
+    }
+    match try child.close_exit() {
+        .Ok(.Code { code }) => code
+        .Ok(.Signal { number }) => (128u32 + number.to_u32()).to_u8()
+        _ => 1u8
+    }
 }

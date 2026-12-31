@@ -3014,6 +3014,181 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
       });
     }
 
+    for (const fixture of [
+      { name: "browser callback and persisted tokens" },
+      { name: "default dynamic registration metadata", registration: true },
+      { name: "pasted redirect reaches the same token exchange", paste: true },
+      { name: "configured dynamic client name", clientName: "Fixture client" },
+      { name: "explicit scope", scope: "issues:read" },
+      { name: "configured callback path gets an ephemeral port", callbackUrl: "http://127.0.0.1/oauth/done" },
+      { name: "configured callback URL retains its fixed port", fixedPort: true },
+      { name: "preconfigured client ID skips registration", clientId: "static-client" },
+      { name: "credentials are used on the next turn", nextTurn: true },
+      { name: "expired access token refreshes before the turn", nextTurn: true, expire: true },
+      { name: "session teardown uses the initialized bearer", nextTurn: true, teardown: true },
+      { name: "logout removes all saved credentials", logout: true },
+      { name: "deadline covers waiting for approval", stall: "approval" },
+      { name: "deadline covers stalled discovery", stall: "discovery" },
+      { name: "deadline covers stalled token exchange", stall: "token" },
+    ]) {
+      await runScenario(`MCP OAuth login: ${fixture.name}`, async env => {
+        const registrations: Record<string, unknown>[] = [];
+        const grants: URLSearchParams[] = [];
+        const opened: URL[] = [];
+        const authenticated: string[] = [];
+        const closed: string[] = [];
+        let discoveryStarted = false;
+        let pasteRedirect: URL | undefined;
+        let active = "access-one";
+        const hold = async () => {
+          await Bun.sleep(2000);
+          return new Response(null, { status: 503 });
+        };
+        const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+          const url = new URL(req.url);
+          const base = url.origin;
+          const resource = `${base}/mcp`;
+          switch (url.pathname) {
+            case "/.well-known/oauth-protected-resource/mcp":
+              return Response.json({ resource, authorization_servers: [base], scopes_supported: ["issues:default"] });
+            case "/.well-known/oauth-authorization-server":
+              discoveryStarted = true;
+              if (fixture.stall === "discovery") return hold();
+              return Response.json({ issuer: base, authorization_endpoint: `${base}/authorize`,
+                token_endpoint: `${base}/token`, registration_endpoint: `${base}/register`,
+                response_types_supported: ["code"], code_challenge_methods_supported: ["S256"] });
+            case "/register": {
+              const metadata = await req.json();
+              registrations.push(metadata);
+              return Response.json({ ...metadata, client_id: "dynamic-client" }, { status: 201 });
+            }
+            case "/authorize": {
+              opened.push(url);
+              if (fixture.stall === "approval") return new Response("waiting for approval");
+              const redirect = new URL(url.searchParams.get("redirect_uri")!);
+              redirect.searchParams.set("code", "fixture-code");
+              redirect.searchParams.set("state", url.searchParams.get("state")!);
+              if (fixture.paste) {
+                pasteRedirect = redirect;
+                return new Response("copy this redirect");
+              }
+              return Response.redirect(redirect);
+            }
+            case "/token": {
+              const params = new URLSearchParams(await req.text());
+              grants.push(params);
+              if (fixture.stall === "token") return hold();
+              if (params.get("grant_type") === "refresh_token") active = "access-two";
+              return Response.json({ access_token: active, refresh_token: "refresh-fixture", token_type: "Bearer", expires_in: 3600 });
+            }
+            case "/mcp": {
+              const auth = req.headers.get("authorization");
+              if (auth !== `Bearer ${active}`) {
+                return new Response(null, { status: 401, headers: {
+                  "WWW-Authenticate": `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource/mcp"`,
+                } });
+              }
+              authenticated.push(auth);
+              if (req.method === "DELETE") {
+                closed.push(auth);
+                return new Response(null, { status: 204 });
+              }
+              const msg = await req.json();
+              if (!("id" in msg)) return new Response(null, { status: 202 });
+              const result = msg.method === "initialize"
+                ? { protocolVersion: msg.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "issues", version: "1" } }
+                : msg.method === "tools/list"
+                  ? { tools: [{ name: "whoami", description: "Current identity", inputSchema: { type: "object", properties: {} } }] }
+                  : { content: [{ type: "text", text: active }] };
+              return Response.json({ jsonrpc: "2.0", id: msg.id, result },
+                { headers: { "MCP-Session-Id": "oauth-session" } });
+            }
+            default:
+              return new Response(null, { status: 404 });
+          }
+        } });
+        const browser = join(env.cwd, "xdg-open");
+        writeFileSync(browser, '#!/bin/sh\ncurl --silent --location --max-time 3 "$1" >/dev/null\n', { mode: 0o755 });
+        env.env.PATH = `${env.cwd}:${env.env.PATH}`;
+        const resource = new URL("/mcp", server.url).href;
+        let port: number | undefined;
+        if (fixture.fixedPort) {
+          const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null) });
+          port = probe.port;
+          probe.stop(true);
+        }
+        const callback = port ? `http://localhost:${port}/oauth/done` : fixture.callbackUrl;
+        writeMcpConfig(env, { mcpServers: { issues: { url: resource, exposure: "direct", oauth: {
+          clientName: fixture.clientName, scope: fixture.scope, clientId: fixture.clientId, callbackUrl: callback,
+        } } } });
+        try {
+          const args = ["mcp", "login", "issues", "--timeout", fixture.stall ? "0.5" : "5"];
+          const login = await (async () => {
+            if (!fixture.paste) return runMito(bin, args, env);
+            const proc = Bun.spawn([bin, ...args], { cwd: env.cwd, env: env.env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+            const stdout = new Response(proc.stdout).text();
+            const stderr = new Response(proc.stderr).text();
+            const started = performance.now();
+            try {
+              while (pasteRedirect === undefined && proc.exitCode === null && performance.now() - started < 4000) {
+                await Bun.sleep(20);
+              }
+              assert(pasteRedirect, "browser did not return a redirect to paste");
+              proc.stdin.write(pasteRedirect.href + "\n");
+              proc.stdin.end();
+              return { code: await proc.exited, stdout: await stdout, stderr: await stderr, ms: performance.now() - started };
+            } finally {
+              if (proc.exitCode === null) proc.kill("SIGKILL");
+              await proc.exited;
+            }
+          })();
+          if (fixture.stall) {
+            assert(login.code === 1 && login.ms < 1500 && login.stderr.includes("not completed within 0.5s"), JSON.stringify(login));
+            assert(discoveryStarted && (fixture.stall === "discovery" ? opened.length === 0 : opened.length === 1), JSON.stringify(opened));
+            if (fixture.stall === "token") assert(grants.length === 1, "token exchange did not start");
+            assert(!existsSync(join(env.agentDir, "mcp-auth.json")), "incomplete login wrote committed tokens");
+            return "deadline ended the live sign-in";
+          }
+          assert(login.code === 0 && login.stdout.includes('Signed in to MCP server "issues"'), JSON.stringify(login));
+          const store = join(env.agentDir, "mcp-auth.json");
+          const stateFile = join(env.agentDir, "mcp-oauth", "issues.json");
+          assert(readFileSync(store, "utf8").includes("access-one"), "shared OAuth store omitted the completed authorization");
+          assert(opened.length === 1 && grants.length === 1 && grants[0].get("code") === "fixture-code", "missing callback exchange");
+          const redirect = opened[0].searchParams.get("redirect_uri");
+          assert(redirect && grants[0].get("redirect_uri") === redirect, JSON.stringify(grants[0]));
+          if (fixture.registration || fixture.clientName) {
+            assert(registrations.length === 1 && registrations[0].application_type === "native"
+              && registrations[0].client_name === (fixture.clientName ?? "pi"), JSON.stringify(registrations));
+          }
+          if (fixture.clientId) {
+            assert(registrations.length === 0 && opened[0].searchParams.get("client_id") === fixture.clientId, "static client was not used");
+          }
+          if (fixture.scope) assert(opened[0].searchParams.get("scope") === fixture.scope, opened[0].href);
+          if (fixture.callbackUrl) assert(/^http:\/\/127\.0\.0\.1:\d+\/oauth\/done$/.test(redirect), redirect);
+          if (port) assert(redirect === callback, redirect);
+          if (fixture.nextTurn) {
+            if (fixture.expire) {
+              const state = JSON.parse(readFileSync(stateFile, "utf8"));
+              state.tokensExpireAt = Date.now() - 1000;
+              writeFileSync(stateFile, JSON.stringify(state));
+            }
+            mock.setTurns([{ toolCalls: [{ id: "identity", name: "mcp__issues__whoami", args: {} }] }, { text: "done" }]);
+            const turn = await runJson(env, []);
+            assert(turn.code === 0 && turn.ends.get("identity")?.text === active, JSON.stringify(turn.ends.get("identity")));
+            assert(authenticated.length > 0 && grants.length === (fixture.expire ? 2 : 1), JSON.stringify(authenticated));
+            if (fixture.teardown) assert(closed.length === 1 && closed[0] === "Bearer access-one", JSON.stringify(closed));
+          }
+          if (fixture.logout) {
+            const logout = await runMito(bin, ["mcp", "logout", "issues"], env);
+            assert(logout.code === 0 && !existsSync(stateFile) && !readFileSync(store, "utf8").includes("access-one"), JSON.stringify(logout));
+            const list = await runMito(bin, ["mcp", "list", "--json"], env);
+            assert(!list.stdout.includes("whoami"), list.stdout);
+          }
+          return "verified the live authorization exchange and its persisted state";
+        } finally { server.stop(true); }
+      });
+    }
+
     await runScenario("Stateful HTTP resumes an unanswered SSE response", async (env) => {
       httpMcp.state.resumedEventId = null;
       writeMcpConfig(env, { mcpServers: { wire: { url: `${httpMcp.url}/mcp-resume`, exposure: "direct" } } });
