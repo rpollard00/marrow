@@ -7,9 +7,10 @@
  *
  * Usage:
  *   bun scripts/e2e-mito-tui.ts --bin /path/to/mito [--verbose] [--filter substr]
+ *   MITO_BIN=/path/to/mito bun scripts/e2e-mito-tui.ts
  *
  * Safety:
- *   - Requires explicit `--bin <path>` (no env fallback or hardcoded binary path).
+ *   - Requires a compiled binary from `--bin <path>` or `MITO_BIN`.
  *   - Uses fresh isolated temp `HOME`, `PI_CODING_AGENT_DIR`, and workspace `cwd`.
  *   - Never touches the developer's home agent config directory.
  */
@@ -62,7 +63,7 @@ function sleep(ms: number): Promise<void> {
 }
 
 function parseArgs(argv: string[]): { bin: string; verbose: boolean; filter: string } {
-  let bin = "";
+  let bin = process.env.MITO_BIN ?? "";
   let verbose = false;
   let filter = "";
   for (let i = 0; i < argv.length; i++) {
@@ -90,7 +91,7 @@ function parseArgs(argv: string[]): { bin: string; verbose: boolean; filter: str
     }
   }
   if (!bin) {
-    console.error("Explicit --bin <path> is required (MITO_BIN fallback is disabled).");
+    console.error("Set MITO_BIN or pass --bin <path>.");
     console.error("Usage: bun scripts/e2e-mito-tui.ts --bin /path/to/mito [--verbose] [--filter substr]");
     process.exit(2);
   }
@@ -1065,7 +1066,7 @@ class PtySession {
     }
     await Promise.race([this.exitPromise, sleep(1500)]);
     try {
-      this.proc.kill();
+      this.proc.kill("SIGTERM");
     } catch {
       // ignore
     } finally {
@@ -4730,6 +4731,585 @@ async function main() {
       assert(s.vt.lines().filter((line) => /VIEW_\d\d/.test(line)).join("\n") === visible.join("\n"),
         "horizontal wheel changed the transcript viewport");
     }, 80, 24);
+
+
+    // Pi editor history, wrapping, and paste behavior through terminal input.
+    const submitHistory = async (s: PtySession, prompts: readonly string[]) => {
+      for (const [index, prompt] of prompts.entries()) {
+        mock.pushTurn({ text: "History saved" });
+        await s.write(prompt);
+        await exactPrompt(s, prompt, index + 1);
+        await s.waitForIdlePrompt();
+      }
+    };
+
+    await live("batch13.editor.history-exits-after-clear [#24826]", async (s) => {
+      await submitHistory(s, ["earliest", "latest"]);
+      await s.write(KEY.UP + KEY.UP);
+      await draft(s, "earliest");
+      await s.write(KEY.CTRL_C);
+      await draft(s, "");
+      await s.write(KEY.UP);
+      await draft(s, "latest");
+    });
+
+    await live("batch13.editor.consecutive-prompt-history-deduplication [#24828]", async (s) => {
+      await submitHistory(s, ["older", "same", "same", "same"]);
+      await s.write(KEY.UP);
+      await draft(s, "same");
+      await s.write(KEY.UP);
+      await draft(s, "older");
+    });
+
+    const composerRows = (s: PtySession) => {
+      const rows = s.vt.lines();
+      const start = rows.findLastIndex((line) => line.startsWith(" > "));
+      assert(start >= 0, "composer row missing");
+      const end = rows.findIndex((line, index) => index > start && line.includes("──"));
+      assert(end > start, "composer bottom border missing");
+      return rows.slice(start, end).map((line) => line.slice(3).trimEnd());
+    };
+
+    for (const [name, cols, input, expected] of [
+      ["batch13.editor.wraps-before-whole-words [#24868]", 40,
+        "Hello world this is a test of word wrapping functionality",
+        ["Hello world this is a test of word", "wrapping functionality"]],
+      ["batch13.editor.breaks-an-overlong-url [#24870]", 40,
+        "Check https://example.com/abcdefghijklmnopqrstuvwxyz1234567890 here",
+        ["Check", "https://example.com/abcdefghijklmnop", "qrstuvwxyz1234567890 here"]],
+      ["batch13.editor.exact-width-word [#24873]", 40, "1234567890".repeat(3) + "123456",
+        ["1234567890".repeat(3) + "123456"]],
+    ] as const) {
+      await live(name, async (s) => {
+        const frames = s.vt.syncFrames;
+        await s.write(input);
+        await s.waitForPredicate(() => s.vt.syncFrames > frames, "composer painted after input");
+        await s.waitForStable(80);
+        const rows = composerRows(s);
+        assert(rows.join("\n") === expected.join("\n"), "unexpected composer rows: " + JSON.stringify(rows));
+        await exactPrompt(s, input);
+      }, cols, 28);
+    }
+
+    await live("batch13.editor.forward-kills-append-in-order [#24899]", async (s) => {
+      await s.write("prefix" + KEY.SHIFT_ENTER + "suffix" + KEY.HOME + KEY.LEFT);
+      await s.write(KEY.CTRL_K + KEY.CTRL_K);
+      await draft(s, "prefix", 9);
+      await s.write(KEY.CTRL_Y);
+      await s.waitForText("suffix");
+      await exactPrompt(s, "prefix\nsuffix");
+    });
+
+    await live("batch13.editor.single-line-paste-does-not-complete [#24922]", async (s) => {
+      await s.write(paste("Inspect @REA"));
+      await draft(s, "Inspect @REA", 15);
+      await s.waitForStable(200);
+      assert(completionPaths(s).length === 0, "pasted attachment prefix opened the menu");
+      await s.write("D");
+      await s.waitForPredicate(() => completionPaths(s).includes("README.md"), "typed attachment prefix opens the menu");
+      await s.write(KEY.TAB);
+      await draft(s, "Inspect @README.md", 22);
+    });
+
+    await live("batch13.editor.paste-marker-threshold [#25002]", async (s) => {
+      const short = Array.from({ length: 4 }, (_, i) => "Probe line " + i).join("\n");
+      await s.write(paste(short));
+      await s.waitForText("Probe line 3");
+      assert(!s.vt.screenText().includes("[paste #"), "four lines were collapsed");
+      await s.write(KEY.CTRL_C);
+      await draft(s, "");
+      const long = short + "\nProbe line 4\nProbe line 5\nProbe line 6\nProbe line 7\nProbe line 8\nProbe line 9\nProbe line 10";
+      await s.write(paste(long));
+      await draft(s, "[paste #1 +11 lines]");
+      await exactPrompt(s, long);
+    });
+
+    await live("batch13.editor.alt-word-motion-crosses-whole-paste-marker [#25007]", async (s) => {
+      await s.write("prefix " + paste(twentyLines) + " suffix");
+      await draft(s, "prefix " + pasteMarker + " suffix");
+      await s.write(KEY.ALT_B);
+      await draft(s, "prefix " + pasteMarker + " suffix", 3 + "prefix  ".length + pasteMarker.length);
+      await s.write(KEY.ALT_B);
+      await draft(s, "prefix " + pasteMarker + " suffix", 3 + "prefix ".length);
+      await s.write(KEY.ALT_F);
+      await draft(s, "prefix " + pasteMarker + " suffix", 3 + "prefix ".length + pasteMarker.length);
+    });
+
+    // Attachment and force-mode completion use the real workspace index.
+    const awaitPaths = (s: PtySession, expected: readonly string[]) =>
+      s.waitForPredicate(() => expected.every((path) => completionPaths(s).includes(path)),
+        "attachment choices " + expected.join(", "));
+
+    for (const [name, files, queries] of [
+      ["batch13.complete.cjk-trigger-boundaries [#24750]", ["README.txt"],
+        [["查看，@readme.txt", "README.txt"], ["查看。@readme.txt", "README.txt"]]],
+      ["batch13.complete.attachment-after-opening-wrapper [#24751]", ["README.txt"],
+        [["see (@readme.txt", "README.txt"], ["see `@readme.txt", "README.txt"]]],
+      ["batch13.complete.non-ascii-path-with-embedded-at-sign [#24752]", ["文档/资料@附件.md"],
+        [["查看：@文档/资料@", "文档/资料@附件.md"]]],
+      ["batch13.complete.literal-pattern-metacharacters [#24756]", ["pages/[id].tsx", "pages/index.tsx", "pages/(group).ts"],
+        [["@pages/[", "pages/[id].tsx"], ["@pages/(", "pages/(group).ts"], ["@[id", "pages/[id].tsx"]]],
+      ["batch13.complete.leading-hyphen-query [#24757]", ["src/-config.ts", "-top.ts", "flag--no-ignore.ts"],
+        [["@src/-config", "src/-config.ts"], ["@-top", "-top.ts"], ["@--no-ignore", "flag--no-ignore.ts"]]],
+      ["batch13.complete.nested-path-by-basename [#24760]", ["packages/ui/index.ts"],
+        [["@index", "packages/ui/index.ts"]]],
+    ] as const) {
+      await live(name, async (s) => {
+        for (const [input, path] of queries) {
+          await s.write(input);
+          await awaitPaths(s, [path]);
+          assert(completionPaths(s).join("\n") === path, "unexpected attachment choices: " + completionPaths(s).join(", "));
+          const expected = input.slice(0, input.indexOf("@") + 1) + path;
+          await s.write(KEY.TAB);
+          await draft(s, expected, 4 + strDisplayWidth(expected));
+          await s.write(KEY.CTRL_C);
+          await draft(s, "");
+        }
+        assert(mock.requests.length === 0, "completion submitted a prompt");
+      }, 100, 28, (env) => addPaths(env, files));
+    }
+
+    await live("batch13.complete.empty-at-lists-files-and-directories [#24747]", async (s) => {
+      await s.write("@");
+      await awaitPaths(s, ["src/", "README.md"]);
+      const paths = completionPaths(s).sort();
+      assert(paths.join(", ") === "README.md, src/", "unexpected empty-query choices: " + paths.join(", "));
+    }, 100, 28, (env) => {
+      for (const path of ["notes", "alpha.txt", "alpha_two.txt", "beta.txt", "src/main.blood", "src/math.blood"]) {
+        rmSync(join(env.cwd, path), { recursive: true });
+      }
+    });
+
+    await live("batch13.complete.email-addresses-are-literal [#24754]", async (s) => {
+      for (const prefix of ["user", "查看", "か\u3099", "Ａ"]) {
+        const input = prefix + "@example.com";
+        await s.write(input);
+        await draft(s, input);
+        await s.waitForStable(180);
+        assert(completionPaths(s).length === 0, "email prefix opened the attachment menu: " + input);
+        await s.write(KEY.CTRL_C);
+        await draft(s, "");
+      }
+      await s.write("@example.com");
+      await awaitPaths(s, ["example.com"]);
+    }, 100, 28, (env) => addPaths(env, ["example.com"]));
+
+    await live("batch13.complete.ranks-directories-before-files [#24759]", async (s) => {
+      await s.write("@src");
+      await awaitPaths(s, ["src/", "src.txt"]);
+      assert(completionPaths(s)[0] === "src/", "directory did not rank first");
+      await s.write(KEY.TAB);
+      await draft(s, "@src/", 8);
+    }, 100, 28, (env) => addPaths(env, ["src.txt"]));
+
+    await live("batch13.complete.quotes-and-enters-a-cjk-directory [#24766]", async (s) => {
+      for (const [prefix, directory] of [
+        ["space", "space folder"], ["wide", "wide　folder"], ["comma", "comma，folder"], ["stop", "stop。folder"],
+      ]) {
+        await s.write("@" + prefix);
+        await awaitPaths(s, [directory + "/"]);
+        await s.write(KEY.TAB);
+        await draft(s, '@"' + directory + '/"', 6 + strDisplayWidth(directory));
+        await awaitPaths(s, [directory + "/test.txt"]);
+        await s.write(KEY.TAB);
+        await draft(s, '@"' + directory + '/test.txt"');
+        await s.write(KEY.CTRL_C);
+        await draft(s, "");
+      }
+    }, 112, 28, (env) => addPaths(env, [
+      "space folder/test.txt", "wide　folder/test.txt", "comma，folder/test.txt", "stop。folder/test.txt",
+    ]));
+
+    await live("batch13.complete.continues-inside-quoted-path [#24772]", async (s) => {
+      await s.write('Open @"my folder/ma');
+      await awaitPaths(s, ["my folder/main.ts"]);
+      await s.write(KEY.TAB);
+      await draft(s, 'Open @"my folder/main.ts"', 29);
+      await exactPrompt(s, 'Open @"my folder/main.ts" ');
+    }, 100, 28, (env) => addPaths(env, ["my folder/main.ts"]));
+
+    for (const [name, files, cases] of [
+      ["batch13.complete.cjk-force-prefix [#24777]", ["文档/说明.md"],
+        [["查看 文档/说", "查看 文档/说明.md"], ["查看，文档/说", "查看，文档/说明.md"]]],
+      ["batch13.complete.force-path-after-wrappers [#24780]", ["src/main.ts"],
+        [["see (./src/main.t", "see (./src/main.ts"], ["see [src/main.t", "see [src/main.ts"],
+          ["see {src/main.t", "see {src/main.ts"], ["see <src/main.t", "see <src/main.ts"],
+          ["see `src/main.t", "see `src/main.ts"]]],
+      ["batch13.complete.quoted-force-path-after-wrapper [#24781]", ["my dir/main.ts"],
+        [['see ("my dir/ma', 'see ("my dir/main.ts"']]],
+      ["batch13.complete.balanced-wrappers-are-path-characters [#24782]", ["[slug]/page.tsx", "(group)/layout.tsx"],
+        [["see [slug]/pa", "see [slug]/page.tsx"], ["see (group)/la", "see (group)/layout.tsx"],
+          ["see ./[slug]/pa", "see ./[slug]/page.tsx"]]],
+    ] as const) {
+      await live(name, async (s) => {
+        for (const [input, expected] of cases) {
+          await s.write(input + KEY.TAB);
+          await draft(s, expected, 3 + strDisplayWidth(expected));
+          await s.write(KEY.CTRL_C);
+          await draft(s, "");
+        }
+        assert(mock.requests.length === 0, "force completion submitted a prompt");
+      }, 100, 28, (env) => addPaths(env, files));
+    }
+
+    await live("batch13.complete.force-menu-refines-as-you-type [#24953]", async (s) => {
+      await s.write("open src/pa" + KEY.TAB);
+      await selected(s, "src/page-00.txt");
+      await s.write("ge-09");
+      await selected(s, "src/page-09.txt");
+      assert(!s.vt.screenText().includes("src/page-00.txt"), "stale force-completion row remained");
+      await s.write(KEY.TAB);
+      await draft(s, "open src/page-09.txt", 23);
+    }, 100, 28, makePages);
+
+    await live("batch13.command.unique-model-prefix-is-selected-while-typing [#24963]", async (s) => {
+      await s.write("/model local/mock-");
+      await s.waitForText("local/mock-model");
+      await s.waitForText("local/mock-fast");
+      await s.write("f");
+      await draft(s, "/model local/mock-f");
+      await selected(s, "local/mock-fast");
+      await s.write(KEY.ENTER);
+      await draft(s, "/model local/mock-fast");
+      assert(mock.requests.length === 0, "accepting a model argument submitted a prompt");
+      await s.write(KEY.ENTER);
+      await s.waitForText("Switched model to local/mock-fast");
+      await s.waitForIdlePrompt();
+      await exactPromptAfterTyping(s, "Use the model from the unique prefix");
+      assert(mock.requests[0].model === "mock-fast", "the selected prefix changed to a different model");
+    });
+
+
+
+    // Check complete painted rows, retaining the indentation inside the Markdown.
+    const assertMarkdownRows = async (s: PtySession, source: string, expected: readonly string[]) => {
+      const before = "Sample start";
+      const after = "Sample end";
+      await markdownTurn(s, before + "\n\n" + source + "\n\n" + after);
+      const rows = s.vt.lines();
+      const start = rowOf(s, before);
+      const end = rowOf(s, after);
+      const margin = rows[start].indexOf(before);
+      const actual = rows.slice(start + 1, end).map((line) => line.slice(margin).trimEnd());
+      assert(actual.join("\n") === ["", ...expected, ""].join("\n"),
+        "unexpected Markdown rows: " + JSON.stringify(actual));
+    };
+
+    for (const [name, examples] of [
+      ["batch13.latex.accents-and-binomial [#25168]", [
+        [String.raw`\binom{n}{k}+\vec{x}+\hat{y}+\overline{AB}`, "(n choose k)+x⃗+ŷ+overline(AB)"],
+      ]],
+      ["batch13.latex.extended-symbols-and-negation [#25169]", [
+        [String.raw`\epsilon+\varepsilon+\varsigma+\varkappa+\oplus+\otimes+\therefore+\because`, "ϵ+ε+ς+ϰ+⊕+⊗+∴+∵"],
+        [String.raw`A\not\subseteq B,\quad x\not\in X`, "A ⊈ B, x ∉ X"],
+      ]],
+      ["batch13.latex.invisible-delimiter [#25171]", [
+        [String.raw`\lvert{x}\rvert+\lVert{v}\rVert+\left.\frac{dy}{dx}\right|_{x=0}`, "|x|+‖v‖+dy/(dx)|ₓ₌₀"],
+        [String.raw`\left\lbrace x \middle| x>0 \right\rbrace`, "{ x | x > 0 }"],
+      ]],
+      ["batch13.latex.named-and-modular-operators [#25172]", [
+        [String.raw`\operatorname*{arg\,max}_{x\in X} f(x)`, "arg max[x∈X] f(x)"],
+        [String.raw`a\bmod n,\quad a\equiv b\pmod n`, "a mod n, a ≡ b (mod n)"],
+        [String.raw`\overset{!}{=}+\underset{n}{x}+\stackrel{def}{=}`, "=^!+xₙ+=ᵈᵉᶠ"],
+      ]],
+      ["batch13.latex.indexed-roots-and-accents [#25173]", [
+        [String.raw`\sqrt[2]{x}+\sqrt[3]{x}+\sqrt[4]{x}+\sqrt[n]{x}+\sqrt[k]{x+1}`, "√x+∛x+∜x+ⁿ√x+ᵏ√(x+1)"],
+        [String.raw`\acute{x}+\grave{y}+\widehat{xyz}+\overrightarrow{AB}`, "x́+ỳ+widehat(xyz)+overrightarrow(AB)"],
+        [String.raw`\textnormal{hello}+\mbox{world}+\boldsymbol{x}+{\rm roman}+{\bf bold}+{\it italic}+{\sf sans}+{\tt mono}+{\cal calligraphic}+{\sl slanted}`,
+          "hello+world+x+roman+bold+italic+sans+mono+calligraphic+slanted"],
+      ]],
+      ["batch13.latex.operator-spacing [#25177]", [
+        ["x=y", "x = y"], ["x =y", "x = y"], ["x_{i=0}", "xᵢ₌₀"],
+        [String.raw`x\neq0`, "x ≠ 0"], [String.raw`A\to B`, "A → B"],
+        [String.raw`\pi\cdot\frac{1}{\pi}`, "π · 1/π"], [String.raw`\sin\theta`, "sin θ"],
+        [String.raw`\sin^2 x`, "sin² x"], [String.raw`-\sin\theta`, "-sin θ"],
+        [String.raw`i\sin\theta`, "i sin θ"], [String.raw`\det(A)`, "det(A)"],
+      ]],
+    ] as const) {
+      await live(name, async (s) => {
+        const sources = examples.map(([input], i) => "Equation " + (i + 1) + ": \\(" + input + "\\)");
+        await markdownTurn(s, sources.join("\n\n"));
+        for (const [i, [, expected]] of examples.entries()) {
+          const label = "Equation " + (i + 1) + ": ";
+          const actual = s.vt.lines()[rowOf(s, label)].trim();
+          assert(actual === label + expected, "unexpected math row: " + actual);
+        }
+      }, 100, 40);
+    }
+
+    for (const [name, examples] of [
+      ["batch13.latex.multiline-display-environments [#25174]", [
+        [String.raw`\begin{equation}\begin{split}a&=b\\&=c\end{split}\end{equation}`, ["a = b", "= c"]],
+        [String.raw`\begin{alignedat}{2}a&=b&\quad c&=d\\e&=f&g&=h\end{alignedat}`, ["a = b c = d", "e = f g = h"]],
+      ]],
+      ["batch13.latex.case-alignment-and-matrix-columns [#25175]", [
+        [String.raw`f(x)=\begin{cases}a & x<0 \\ b & \text{if }x=0 \\ c & \text{otherwise}\end{cases}`,
+          ["       ⎧ a if x < 0", "f(x) = ⎨ b if x = 0", "       ⎩ c otherwise"]],
+        [String.raw`\begin{pmatrix}1&200\\3000&4\end{pmatrix}`, ["⎛ 1    │ 200 ⎞", "⎝ 3000 │ 4   ⎠"]],
+      ]],
+      ["batch13.latex.adjacent-matrices-with-fractions [#25176]", [
+        [String.raw`\mathbf w
+=
+R\left(\frac{\pi}{4}\right)
+\begin{pmatrix}1\\0\end{pmatrix}
+=
+\begin{pmatrix}\frac{\sqrt{2}}{2}\\\frac{\sqrt{2}}{2}\end{pmatrix}.`,
+          ["       π", "w = R( ─ ) ⎛ 1 ⎞ = ⎛ (√2)/2 ⎞", "       4   ⎝ 0 ⎠   ⎝ (√2)/2 ⎠."]],
+        [String.raw`\sum_{i=0}^n x_i=\begin{pmatrix}a&b\\c&d\end{pmatrix}.`,
+          [" n", " ∑  xᵢ = ⎛ a │ b ⎞", "i=0      ⎝ c │ d ⎠."]],
+      ]],
+      ["batch13.latex.control-space-across-line-ending [#25178]", [
+        ["\\boxed{\n(1,1,1),\\ (1,1,2),\\ (1,2,5),\\ (1,5,13),\\ (2,5,29),\\\n(1,13,34),\\ (1,34,89)\n}.",
+          ["[(1,1,1), (1,1,2), (1,2,5), (1,5,13), (2,5,29), (1,13,34), (1,34,89)]."]],
+      ]],
+      ["batch13.latex.display-operator-limits [#25179]", [
+        [String.raw`\sum_{i=0}^n x_i`, [" n", " ∑  xᵢ", "i=0"]],
+        [String.raw`\min_{x\in X} f(x)`, ["min f(x)", "x∈X"]],
+        [String.raw`\int\nolimits_0^1 f(x)\,dx`, ["∫₀¹ f(x) dx"]],
+        [String.raw`\int\limits_0^1 f(x)\,dx`, ["1", "∫ f(x) dx", "0"]],
+      ]],
+      ["batch13.latex.even-cases-center-on-middle-brace [#25180]", [
+        [String.raw`f(x) = \begin{cases} x^{2} & x \geq 0 \\ -x & x < 0 \end{cases}`,
+          ["       ⎧ x² if x ≥ 0", "f(x) = ⎨", "       ⎩ -x if x < 0"]],
+      ]],
+      ["batch13.latex.stacked-display-fractions [#25181]", [
+        [String.raw`x=\frac{-b\pm\sqrt{b^2-4ac}}{2a}`, ["    -b±√(b²-4ac)", "x = ────────────", "         2a"]],
+        [String.raw`\frac{x^2+1}{x-1}`, ["x²+1", "────", "x-1"]],
+        ["\\frac{1}\n{2}", ["1", "─", "2"]],
+      ]],
+      ["batch13.latex.nested-fractions-stay-linear [#25182]", [
+        [String.raw`\frac{\frac{x^2+1}{x-1}-\frac{2x}{x+1}}{\frac{x}{x^2-1}}`,
+          ["(x²+1)/(x-1)-2x/(x+1)", "─────────────────────", "      x/(x²-1)"]],
+        [String.raw`\frac{1+\frac{1}{1+\frac{1}{x}}}{1-\frac{1}{1-\frac{1}{x}}}`,
+          ["1+1/(1+1/x)", "───────────", "1-1/(1-1/x)"]],
+      ]],
+      ["batch13.latex.nested-scripts-and-linear-script-fractions [#25183]", [
+        [String.raw`\partial_tU_2(t,0)=Aj_*(1-t)^{-A-1}.\qquad x^{n^2}+x_{i_j}`,
+          ["                            2", "                    -A-1   n",
+            "∂ₜU₂(t,0) = Aj (1-t)    . x  +x", "              *                i", "                                j"]],
+        [String.raw`e^{\frac{1}{2}}+\tfrac{1}{2}`, ["e^(1/2)+1/2"]],
+      ]],
+    ] as const) {
+      await live(name, async (s) => {
+        const source = examples.map(([input]) => "$$\n" + input + "\n$$").join("\n\n");
+        const expected = examples.flatMap(([, rows], i) => i === 0 ? [...rows] : ["", ...rows]);
+        await assertMarkdownRows(s, source, expected);
+      }, 102, 38);
+    }
+
+    const mathTableSource = ["| A | B |", "|---|---|", "| 1 | 2 |"].join("\n");
+    const mathTableRows = ["┌───┬───┐", "│ A │ B │", "├───┼───┤", "│ 1 │ 2 │", "└───┴───┘"];
+    for (const [name, source, expected] of [
+      ["batch13.markdown.normalizes-ordered-markers [#25222]",
+        "1. alpha\n1. beta\n1. gamma", ["1. alpha", "2. beta", "3. gamma"]],
+      ["batch13.markdown.loose-list-keeps-blank-rows [#25225]",
+        "- alpha\n\n- beta\n\n- gamma", ["- alpha", "", "- beta", "", "- gamma"]],
+      ["batch13.markdown.display-bracket-delimiters [#25254]",
+        "\\[\nE \\approx \\frac{0.1\\ \\text{lux}}{100\\ \\text{lm/W}}\n\\]",
+        ["    0.1 lux", "E ≈ ────────", "    100 lm/W"]],
+      ["batch13.markdown.currency-shell-variables-and-code-are-literal [#25258]",
+        "Price $5, then $10. Read $HOME and `$x^2$`.", ["Price $5, then $10. Read $HOME and $x^2$."]],
+      ["batch13.markdown.unclosed-currency-dollars-preserve-list [#25259]",
+        "- **A:** costs +$50 (once).\n- **B:** next.", ["- A: costs +$50 (once).", "- B: next."]],
+      ["batch13.markdown.unsupported-and-incomplete-math-stays-literal [#25260]",
+        "Unknown $x + \\unknown{y}$ after\n\nStreaming $\\mathbb{C}^3",
+        ["Unknown $x + \\unknown{y}$ after", "", "Streaming $\\mathbb{C}^3"]],
+      ["batch13.markdown.escaped-math-and-code-fences-stay-literal [#25262]",
+        "Escaped \\$x-y\\$.\n\n```text\n$\\mathbb{C}^3$\n```",
+        ["Escaped $x-y$.", "", "```text", "  $\\mathbb{C}^3$", "```"]],
+      ["batch13.markdown.orphan-math-does-not-consume-table-or-next-formula [#25267]",
+        "$$\nx = 1\n\n" + mathTableSource + "\n\n$$\ny^2\n$$",
+        ["$$", "x = 1", "", ...mathTableRows, "", "y²"]],
+      ["batch13.markdown.pipe-free-aligner-after-orphan-math [#25268]",
+        "$$\n\n| A |\n:---:\n| 1 |", ["$$", "", "┌───┐", "│ A │", "├───┤", "│ 1 │", "└───┘"]],
+      ["batch13.markdown.pipe-free-header-after-orphan-math [#25271]",
+        "$$\nx^2\n\nValue\n| --- |\n1", ["$$", "x^2", "", "┌───────┐", "│ Value │", "├───────┤", "│ 1     │", "└───────┘"]],
+      ["batch13.markdown.table-after-closed-multiline-math [#25272]",
+        "$$\na\n+ b\n$$\n\n" + mathTableSource, ["a + b", "", ...mathTableRows]],
+      ["batch13.markdown.one-blank-row-after-heading [#25284]", "## Title\n\nParagraph", ["Title", "", "Paragraph"]],
+      ["batch13.markdown.one-blank-row-after-quote [#25286]", "> Quoted\n\nParagraph", ["│ Quoted", "", "Paragraph"]],
+      ["batch13.markdown.comment-only-blocks-collapse-blank-rows [#25323]",
+        "<!-- start -->\n\n## [1.0.0]\n\n<!-- a -->\n\n- item\n\n<!-- b -->\n\n## [0.9.0]\n\n<!-- end -->",
+        ["[1.0.0]", "", "- item", "", "[0.9.0]"]],
+    ] as const) {
+      await live(name, async (s) => {
+        await assertMarkdownRows(s, source, expected);
+      }, 92, 32);
+    }
+
+    await live("batch13.markdown.commonmark-flanking-in-ascii-words [#25304]", async (s) => {
+      await assertMarkdownRows(s, "a**b**c and a_b_c and (**bold**).", ["abc and a_b_c and (bold)."]);
+      const row = s.vt.grid[rowOf(s, "a_b_c")];
+      assert(row.filter((cell) => cell.bold).map((cell) => cell.ch).join("") === "bbold",
+        "intraword asterisks or underscores used the wrong emphasis rule");
+    }, 92, 32);
+
+    await live("batch13.markdown.math-inside-lists-and-tables [#25257]", async (s) => {
+      await markdownTurn(s, "- $F_1 = u^2$\n\n| Space | Value |\n| --- | --- |\n| Domain | $\\mathbb{C}^3$ |");
+      const rows = s.vt.lines();
+      assert(rows[rowOf(s, "F₁")].trim() === "- F₁ = u²", "inline formula lost its list bullet");
+      assert(rows[rowOf(s, "Domain")].trim() === "│ Domain │ ℂ³    │", "rendered formula did not fit its table cell");
+    });
+
+    await live("batch13.markdown.cjk-punctuation-in-link-targets [#25307]", async (s) => {
+      const url = "https://example.test/中文，路径·テスト・한글…—。";
+      await markdownTurn(s, "[文档](" + url + ")\n\n<" + url + ">\n\nUnlinked tail");
+      for (const label of ["文档", url]) {
+        const row = s.vt.grid[rowOf(s, label)];
+        const linked = row.filter((cell) => cell.link === url && cell.width > 0).map((cell) => cell.ch).join("");
+        assert(linked === label, "link target or visible label changed: " + linked);
+      }
+      assert(s.vt.grid[rowOf(s, "Unlinked tail")].every((cell) => !cell.link), "hyperlink leaked into following text");
+    }, 104, 28, hyperlinkEnv);
+
+    await live("batch13.markdown.linked-email-and-mailto-target [#25315]", async (s) => {
+      const target = "mailto:editor@example.test";
+      await markdownTurn(s, "[Email the editor](" + target + ")\n\nPlain text");
+      const y = rowOf(s, "Email the editor");
+      assert(s.vt.lines()[y].trim() === "Email the editor", "terminal printed a duplicate target");
+      const linked = s.vt.grid[y].filter((cell) => cell.link === target).map((cell) => cell.ch).join("");
+      assert(linked === "Email the editor", "mail link target was absent or extended beyond its label");
+    }, 88, 28, hyperlinkEnv);
+
+    await live("batch13.markdown.bare-url-gets-osc8-without-following-text [#25319]", async (s) => {
+      const url = "https://example.test/guide";
+      await markdownTurn(s, "See " + url + " for details.");
+      const y = rowOf(s, "for details");
+      assert(s.vt.lines()[y].trim() === "See " + url + " for details.", "bare URL duplicated its target");
+      const linked = s.vt.grid[y].filter((cell) => cell.link === url).map((cell) => cell.ch).join("");
+      assert(linked === url, "OSC 8 target did not cover exactly the bare URL");
+    }, 88, 28, hyperlinkEnv);
+
+
+
+    await live("batch13.overlay.cursor-visible-after-close [#25419]", async (s) => {
+      await openSelector(s, "/thinking", "Thinking Level");
+      await s.write(KEY.ESC);
+      await s.waitForNoText("── Thinking Level ─");
+      await draft(s, "", 3);
+      assert(s.vt.cursorVisible, "selector close left the terminal cursor hidden");
+      await s.write("editor remains focused");
+      await draft(s, "editor remains focused", 25);
+    });
+
+    await live("batch13.overlay.viewport-keys-stay-with-the-picker [#25769]", async (s) => {
+      await markdownTurn(s, wheelHistory);
+      await openSelector(s, "/model", "Model Selector");
+      await s.waitForText("→ ✓ mock-model [local]");
+      await s.write(KEY.PGDN);
+      await s.waitForText("→   mock-fast [local]");
+      await s.write(KEY.ESC);
+      await s.waitForText("VIEW_74");
+      assert(!s.vt.screenText().includes("VIEW_00"), "picker PageDown moved the transcript");
+    }, 88, 25);
+
+    await live("batch13.render.width-change-repaints-cells-and-cursor [#25801]", async (s) => {
+      const input = "東京 before wrapping " + "xyz".repeat(8);
+      await s.write(input);
+      await draft(s, input, 3 + strDisplayWidth(input));
+      await reflow(s, 34, 28, "東京 before wrapping");
+      assert(composerRows(s).join(" ") === input, "narrow repaint lost draft text or wrap boundaries");
+      await reflow(s, 82, 28, input);
+      await draft(s, input, 3 + strDisplayWidth(input));
+      await exactPrompt(s, input);
+    }, 82, 28);
+
+    await live("batch13.render.key-modifiers-route-viewport-and-composer [#25729]", async (s) => {
+      await markdownTurn(s, wheelHistory);
+      await s.write("first line" + KEY.SHIFT_ENTER + "second line" + KEY.HOME);
+      await s.waitForPredicate(() => s.vt.cx === 3 && s.vt.lineText(s.vt.cy).includes("second line"),
+        "Home moved to the start of the active composer row");
+      await s.write("\x1b[1;5H");
+      await s.waitForText("VIEW_00");
+      await s.write(KEY.END);
+      await s.waitForPredicate(() => s.vt.cx === 14 && s.vt.lineText(s.vt.cy).includes("second line"),
+        "End moved to the end of the active composer row");
+      assert(!s.vt.screenText().includes("VIEW_74"), "unmodified End jumped the transcript");
+      await s.write("\x1b[1;5F");
+      await s.waitForText("VIEW_74");
+      await exactPrompt(s, "first line\nsecond line", 2);
+    }, 84, 26);
+
+    await live("batch13.render.tmux-mouse-mode-is-button-motion [#25711]", async (s) => {
+      assert(s.vt.rawLog.includes("\x1b[?1002h") && s.vt.rawLog.includes("\x1b[?1006h"),
+        "mux mode omitted button motion or SGR mouse encoding");
+      assert(!s.vt.rawLog.includes("\x1b[?1003h"), "mux mode enabled all-motion tracking");
+      await quitAndVerify(s);
+      assert(s.vt.rawLog.includes("\x1b[?1002l"), "exit left button-motion tracking enabled");
+    }, 84, 24, (env) => { env.env.TERM = "tmux-256color"; });
+
+    await live("batch13.status.negotiation-reports-current-blocked-state [#25664]", async (s) => {
+      await openSelector(s, "/trust", "Project Trust");
+      assert(s.vt.rawLog.includes(oscStatus("?")) && !s.vt.rawLog.includes("state=blocked"),
+        "dialog emitted status before negotiation");
+      await s.write(oscStatus("?"));
+      const title = Buffer.from("Trust project folder?").toString("base64");
+      const blocked = oscStatus("state=blocked:app=pi:kind=permission:msg=" + title);
+      await s.waitForPredicate(() => s.vt.rawLog.includes(blocked), "negotiation emitted the current blocked state");
+      assert(!s.vt.rawLog.includes(oscStatus("state=idle:app=pi")), "stale idle state was emitted before blocked state");
+      await s.write("\x1b[?62;4;52c" + KEY.ESC);
+      await s.waitForPredicate(() => s.vt.rawLog.includes(oscStatus("state=idle:app=pi")), "idle state after dismissal");
+    });
+
+    await live("batch13.status.explicit-opt-in-skips-discovery [#25666]", async (s) => {
+      assert(!s.vt.rawLog.includes(oscStatus("?")), "explicit opt-in still probed the terminal");
+      assert(s.vt.rawLog.includes(oscStatus("state=idle:app=pi")), "explicit opt-in did not report idle on startup");
+      await openSelector(s, "/trust", "Project Trust");
+      await s.waitForPredicate(() => s.vt.rawLog.includes("\x1b]7501;state=blocked:app=pi:kind=permission:"),
+        "program status transitioned to blocked");
+      await s.write(KEY.ESC);
+      await quitAndVerify(s);
+      assert(s.vt.rawLog.includes(oscStatus("state=clear")), "program status was not cleared on exit");
+    }, 84, 24, (env) => { env.env.PI_PROGRAM_STATUS = "1"; });
+
+    await live("batch13.status.bel-terminated-query-reply-with-future-pair [#25443]", async (s) => {
+      await s.write("\x1b]7501;?future=1\x07" + "status reply stayed out of the composer");
+      await draft(s, "status reply stayed out of the composer", 42);
+      await s.waitForPredicate(() => s.vt.rawLog.includes(oscStatus("state=idle:app=pi")),
+        "status query echo ending in BEL enabled reporting");
+      await exactPrompt(s, "status reply stayed out of the composer");
+    });
+
+    await live("batch13.footer.git-head-resolves-from-nested-cwd [#19707]", async (s) => {
+      const footer = s.vt.lines().find((line) => line.includes("tui-test"));
+      assert(footer?.includes("scratch/deep"), "footer omitted repository branch or nested working directory");
+    }, 108, 28, (env) => {
+      env.cwd = join(env.cwd, "scratch", "deep");
+      mkdirSync(env.cwd, { recursive: true });
+    });
+
+    await runScenario("batch13.theme.explicit-selection-replaces-startup-theme [#21902]", async (env) => {
+      const settingsPath = join(env.agentDir, "settings.json");
+      writeFileSync(settingsPath, JSON.stringify({ theme: "system" }));
+      const s = await launchMito(bin, env, 96, 32, ["--use-theme", "light"]);
+      try {
+        await markdownTurn(s, "Theme appearance sample");
+        const prompt = "Render the formatting sample";
+        const promptBackground = () => {
+          const y = rowOf(s, prompt);
+          return s.vt.grid[y][s.vt.lines()[y].indexOf(prompt)].bg;
+        };
+        const startupBackground = promptBackground();
+        await openSelector(s, "/settings", "Settings");
+        await s.write("theme" + KEY.ENTER);
+        await s.waitForText("── Theme Selector ─");
+        await s.waitForText("→ ✓ light");
+        await s.write(KEY.UP);
+        await s.waitForText("→   dark");
+        await s.write(KEY.ENTER);
+        await s.waitForNoText("── Theme Selector ─");
+        await s.write(KEY.ESC);
+        await s.waitForIdlePrompt();
+        await s.waitForPredicate(() => promptBackground() !== startupBackground, "dark theme repainted the transcript");
+        const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+        assert(settings.theme === "dark", "explicit theme choice was not saved");
+        s.vt.assertCleanFrame();
+        return "the theme selection repainted the existing transcript and saved dark";
+      } finally {
+        await s.killAndClose();
+      }
+    });
+
 
   } finally {
     mock.stop();
