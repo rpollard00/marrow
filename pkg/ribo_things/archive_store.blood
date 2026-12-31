@@ -348,7 +348,7 @@ pub fn arch_set_touched(db: marrow.cyto_sqlite.Db, workspace_id: str, touched_at
         defer st.finalize()
         st.bind_i64(1, touched_at)?
         st.bind_text(2, workspace_id)?
-        let _ = st.step()?
+        arch_expect_done(st)?
     }
     match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
 }
@@ -748,7 +748,8 @@ pub fn arch_restore_workspace(
 priv fn arch_restore_workspace_in_write(
     db: marrow.cyto_sqlite.Db,
     parent_id: str,
-    workspace_id: str
+    workspace_id: str,
+    cascade_ids: Option<str> = .None
 ) -> RestoreStats
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThingsError }
@@ -759,11 +760,12 @@ priv fn arch_restore_workspace_in_write(
         let _ = st.step()?
         st.col_i64(0)
     } { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
-    arch_restore_at_in_write(db, parent_id, workspace_id, now_ms)?
+    arch_restore_at_in_write(db, parent_id, workspace_id, now_ms, cascade_ids)?
 }
 
 priv fn arch_restore_at_in_write(
-    db: marrow.cyto_sqlite.Db, parent_id: str, workspace_id: str, now_ms: i64
+    db: marrow.cyto_sqlite.Db, parent_id: str, workspace_id: str, now_ms: i64,
+    cascade_ids: Option<str> = .None
 ) -> RestoreStats
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThingsError }
@@ -775,7 +777,10 @@ priv fn arch_restore_at_in_write(
     if parent_arch != 0 {
         fail .Archived { entity: "workspace", id: parent_id.clone() }
     }
-    let (_, target_path, target_stamp, _) = arch_workspace_location(db, workspace_id)?
+    let (target_parent, target_path, target_stamp, _) = arch_workspace_location(db, workspace_id)?
+    if cascade_ids.is_some() && target_parent != parent_id {
+        fail .InvalidInput { msg: "Stale parent for $workspace_id" }
+    }
     if target_path == parent_path || !target_path.starts_with(parent_path) {
         fail .InvalidInput { msg: "$workspace_id is not below $parent_id" }
     }
@@ -802,19 +807,25 @@ priv fn arch_restore_at_in_write(
         cur = next_p
     }
 
-    // Include descendants in the target's own archive.
+    // Imported Chord timestamps can collide. Only standalone archive writes
+    // have a unique stamp that identifies the cascade.
     let upper = path_upper_bound(target_path)
     let desc_res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let selection = if cascade_ids.is_some() {
+            "workspace_id IN (SELECT value FROM json_each(?3))"
+        } else { "archived_at = ?3" }
         let st = db.prepare(
-            "SELECT workspace_id FROM roam_arch_workspaces
-             WHERE path_text >= ?1 AND path_text < ?2 AND archived_at = ?3 AND cut_by = '';"
+            "SELECT workspace_id, archived_at FROM roam_arch_workspaces
+             WHERE path_text >= ?1 AND path_text < ?2 AND archived_at != 0 AND cut_by = '' AND $selection;"
         )?
         defer st.finalize()
         st.bind_text(1, target_path)?
         st.bind_text(2, upper)?
-        st.bind_i64(3, target_stamp)?
+        if cascade_ids is .Some(ids) { st.bind_text(3, ids)? }
+        else { st.bind_i64(3, target_stamp)? }
         while st.step()? == .Row {
             push_unique_str(mut to_restore_ws, st.col_text(0)?)
+            push_unique_i64(mut involved_stamps, st.col_i64(1))
         }
     }
     if desc_res is .Err(e) { fail map_sql_err(e) }
@@ -1085,8 +1096,39 @@ priv fn arch_retire_managed_groups(db: marrow.cyto_sqlite.Db, workspaces: str) -
     while st.step()? == .Row { groups.push(st.col_text(0)?) }
     if groups.is_empty() { return }
     let ids = std.json.encode(groups)
+    if !session_group_managers_match(db, ids)? {
+        fail .Constraint { msg: "Session group belongs to another manager" }
+    }
     retire_group_references(db, ids)?
     arch_delete_ids(db, "DELETE FROM elev_groups WHERE group_id IN (SELECT value FROM json_each(?1));", ids)?
+}
+
+// Check every installed manager registry before retiring a group or its
+// workspace. Without a session catalog row, orphaned grants can be purged.
+priv fn session_group_managers_match(db: marrow.cyto_sqlite.Db, ids: str) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { marrow.cyto_sqlite.SqlError }
+{
+    let tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'
+        AND name IN ('rs_groups','gobj_groups','roam_groups');")?
+    defer tables.finalize()
+    let installed: Vec<str> = []
+    while tables.step()? == .Row { installed.push(tables.col_text(0)?) }
+    if !installed.contains("rs_groups") { return true }
+
+    let owners = "SELECT group_id, 'workspace/' || manager_workspace_id AS manager FROM elev_groups WHERE group_id IN targets"
+    if installed.contains("gobj_groups") {
+        owners = "$owners UNION ALL SELECT group_id, managed_by_key FROM gobj_groups WHERE group_id IN targets"
+    }
+    if installed.contains("roam_groups") {
+        owners = "$owners UNION ALL SELECT group_id, managed_by_kind || '/' || managed_by_id FROM roam_groups WHERE group_id IN targets"
+    }
+    let st = db.prepare("WITH targets AS (SELECT value FROM json_each(?1))
+        SELECT 1 FROM rs_groups s LEFT JOIN ($owners) o ON o.group_id=s.id
+        WHERE s.id IN targets AND o.manager IS NOT ('workspace/' || s.managed_by_workspace) LIMIT 1;")?
+    defer st.finalize()
+    st.bind_text(1, ids)?
+    st.step()? == .Done
 }
 
 // Both removal paths revoke access. Only a workspace sweep deletes the
@@ -1103,10 +1145,24 @@ priv fn retire_group_references(db: marrow.cyto_sqlite.Db, ids: str) -> ()
         arch_delete_ids(db, sql, ids)?
     }
     // ElevationStore can also open without the invite or archive schemas.
-    let tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('roam_groups','roam_arch_groups');")?
+    let tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('roam_groups','roam_arch_groups','gobj_groups','rs_roles','rs_group_members','rs_groups');")?
     defer tables.finalize()
     while tables.step()? == .Row {
-        if tables.col_text(0)? == "roam_groups" {
+        let table = tables.col_text(0)?
+        // Session authorization reads membership directly, even without a
+        // catalog row. Retire grants and memberships independently of it.
+        if table == "rs_roles" {
+            arch_delete_ids(db, "DELETE FROM rs_roles WHERE party_key IN (SELECT 'group:' || value FROM json_each(?1));", ids)?
+        } else if table == "rs_group_members" {
+            arch_delete_ids(db, "DELETE FROM rs_group_members WHERE group_id IN (SELECT value FROM json_each(?1));", ids)?
+        } else if table == "rs_groups" {
+            arch_delete_ids(db, "DELETE FROM rs_groups WHERE id IN (SELECT value FROM json_each(?1));", ids)?
+        } else if table == "gobj_groups" {
+            arch_delete_ids(db, "DELETE FROM gobj_roles WHERE party_key IN (SELECT 'group/' || value FROM json_each(?1));", ids)?
+            arch_delete_ids(db, "DELETE FROM gobj_invites WHERE group_id IN (SELECT value FROM json_each(?1));", ids)?
+            arch_delete_ids(db, "DELETE FROM gobj_members WHERE group_id IN (SELECT value FROM json_each(?1));", ids)?
+            arch_delete_ids(db, "DELETE FROM gobj_groups WHERE group_id IN (SELECT value FROM json_each(?1));", ids)?
+        } else if table == "roam_groups" {
             arch_delete_ids(db, "DELETE FROM roam_invite_roles WHERE party_key IN (SELECT 'group/' || value FROM json_each(?1));", ids)?
             arch_delete_ids(db, "DELETE FROM roam_invites WHERE group_id IN (SELECT value FROM json_each(?1));", ids)?
             arch_delete_ids(db, "DELETE FROM roam_group_members WHERE group_id IN (SELECT value FROM json_each(?1));", ids)?
@@ -1126,7 +1182,11 @@ priv fn arch_delete_ids(db: marrow.cyto_sqlite.Db, sql: str, ids: str) -> ()
     let st = db.prepare(sql)?
     defer st.finalize()
     st.bind_text(1, ids)?
-    let _ = st.step()?
+    arch_expect_done(st)?
+}
+
+priv fn arch_expect_done(st: marrow.cyto_sqlite.Stmt) -> () needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    if st.step()? != .Done { fail .Constraint { msg: "Unexpected archive write result" } }
 }
 
 priv fn arch_retire_rows(db: marrow.cyto_sqlite.Db, ids: str) -> ()
@@ -1180,14 +1240,19 @@ priv fn arch_move_workspace_in_write(db: marrow.cyto_sqlite.Db, workspace_id: st
     fails { ThingsError }
 {
     let (parent, old_path, archived_at, _) = arch_workspace_location(db, workspace_id)?
-    let (_, new_parent_path, destination_archived_at, destination_is_leaf) = arch_workspace_location(db, to_parent_id)?
+    let (new_parent_path, destination_archived_at, destination_is_leaf) = if to_parent_id.is_empty() {
+        ("", 0i64, false)
+    } else {
+        let (_, path, stamp, leaf) = arch_workspace_location(db, to_parent_id)?
+        (path, stamp, leaf)
+    }
     if archived_at != 0 {
         fail .Archived { entity: "workspace", id: workspace_id.clone() }
     }
     if destination_archived_at != 0 {
         fail .Archived { entity: "workspace", id: to_parent_id.clone() }
     }
-    if parent.is_empty() || destination_is_leaf || new_parent_path.starts_with(old_path) {
+    if workspace_id == DEFAULT_HOME_PLACE_ID || destination_is_leaf || new_parent_path.starts_with(old_path) {
         fail .InvalidInput { msg: "cannot move $workspace_id below $to_parent_id" }
     }
     if parent == to_parent_id { return }
@@ -1226,14 +1291,14 @@ priv fn arch_move_workspace_in_write(db: marrow.cyto_sqlite.Db, workspace_id: st
                 drop.bind_text(1, ids)?
                 drop.bind_text(2, old_path)?
                 drop.bind_text(3, upper)?
-                let _ = drop.step()?
+                arch_expect_done(drop)?
             }
         }
-        let mirror = db.prepare("UPDATE elev_workspaces SET parent_id=?2 WHERE workspace_id=?1;")?
+        let mirror = db.prepare("UPDATE elev_workspaces SET parent_id=nullif(?2,'') WHERE workspace_id=?1;")?
         defer mirror.finalize()
         mirror.bind_text(1, workspace_id)?
         mirror.bind_text(2, to_parent_id)?
-        let _ = mirror.step()?
+        arch_expect_done(mirror)?
         let st = db.prepare(
             "UPDATE roam_arch_workspaces
              SET parent_id = CASE WHEN workspace_id = ?1 THEN ?2 ELSE parent_id END,
@@ -1246,7 +1311,7 @@ priv fn arch_move_workspace_in_write(db: marrow.cyto_sqlite.Db, workspace_id: st
         st.bind_text(3, new_prefix)?
         st.bind_text(4, old_path)?
         st.bind_text(5, upper)?
-        let _ = st.step()?
+        arch_expect_done(st)?
     }
     if updated is .Err(e) { fail map_sql_err(e) }
 }
@@ -1630,18 +1695,21 @@ pub fn arch_query_archived_with_stats(
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThingsError }
 {
-    let (stats, _) = arch_read_window(db, root_ws, caller, now_ms, page_size, offset)?
+    let (stats, _) = ArchivedListTracker.snapshot(db, root_ws, caller, now_ms, page_size, offset)?
     stats
 }
 
-priv fn arch_read_window(
-    db: marrow.cyto_sqlite.Db, root_ws: str, caller: WorldCaller, now_ms: i64, page_size: u64, offset: u64
+/// Read a held window on a caller-owned connection. Wire holds share the
+/// daemon's connection. The role comes from admission, never Hold params.
+pub fn ArchivedListTracker.snapshot(
+    db: marrow.cyto_sqlite.Db, root_ws: str, caller: WorldCaller, now_ms: i64, page_size: u64, offset: u64,
+    admitted: RoamRole = .None
 ) -> (ArchivedQueryStats, Vec<str>)
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThingsError }
 {
     let snapshot = begin_list_snapshot(db)?
-    let result = try arch_query_archived_with_stats_in_snapshot(db, root_ws, caller, now_ms, page_size, offset)
+    let result = try arch_query_archived_with_stats_in_snapshot(db, root_ws, caller, now_ms, page_size, offset, admitted)
     finish_things_write(db, snapshot, move result)?
 }
 
@@ -1651,7 +1719,8 @@ priv fn arch_query_archived_with_stats_in_snapshot(
     caller: WorldCaller,
     now_ms: i64,
     page_size: u64,
-    offset: u64
+    offset: u64,
+    admitted: RoamRole
 ) -> (ArchivedQueryStats, Vec<str>)
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThingsError }
@@ -1660,8 +1729,9 @@ priv fn arch_query_archived_with_stats_in_snapshot(
         .Server => fail .Forbidden { reason: "archive list is for people or agents only" }
         _ => {}
     }
+    let owner = admitted == .Owner && caller is .Person { .. }
     let keys = caller_party_keys(db, caller)
-    if !is_inert_or_present_at(db, root_ws, keys.view_of(), now_ms) {
+    if !owner && !is_inert_or_present_at(db, root_ws, keys.view_of(), now_ms) {
         fail .Forbidden { reason: "caller has no access to $root_ws" }
     }
     let .Some(root_path) = arch_path_of(db, root_ws) else {
@@ -1719,7 +1789,7 @@ priv fn arch_query_archived_with_stats_in_snapshot(
     for (row, private_place) in candidates {
         let parent = row.parent_id
         if parents.get_view(parent).is_none() {
-            parents.insert(parent.clone(), is_inert_or_present_at(db, parent, keys.view_of(), now_ms))
+            parents.insert(parent.clone(), owner || is_inert_or_present_at(db, parent, keys.view_of(), now_ms))
         }
         if !(parents.lookup(parent) ?? false) { continue }
         ws_ids.push(row.workspace_id.clone())
@@ -1731,7 +1801,7 @@ priv fn arch_query_archived_with_stats_in_snapshot(
     let visible: Vec<ArchiveRow> = []
     for (row, private_place) in eligible {
         let restore_priv = private_place || closed.contains(row.workspace_id)
-        if arch_has_presence(db, row.workspace_id, keys.view_of(), now_ms, "", row.archived_at, restore_priv, .Some(held_roles)) {
+        if owner || arch_has_presence(db, row.workspace_id, keys.view_of(), now_ms, "", row.archived_at, restore_priv, .Some(held_roles)) {
             visible.push(row.clone())
         }
     }
@@ -1776,8 +1846,16 @@ pub fn arch_get_archived_place(
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThingsError }
 {
+    ArchivedListTracker.place(db, workspace_id, caller, now_ms, .None)?
+}
+
+pub fn ArchivedListTracker.place(db: marrow.cyto_sqlite.Db, workspace_id: str, caller: WorldCaller,
+    now_ms: i64, admitted: RoamRole) -> (str, str)
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
     let snapshot = begin_list_snapshot(db)?
-    let result = try arch_get_archived_place_in_snapshot(db, workspace_id, caller, now_ms)
+    let result = try arch_get_archived_place_in_snapshot(db, workspace_id, caller, now_ms, admitted)
     finish_things_write(db, snapshot, move result)?
 }
 
@@ -1785,7 +1863,8 @@ priv fn arch_get_archived_place_in_snapshot(
     db: marrow.cyto_sqlite.Db,
     workspace_id: str,
     caller: WorldCaller,
-    now_ms: i64
+    now_ms: i64,
+    admitted: RoamRole
 ) -> (str, str)
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThingsError }
@@ -1819,6 +1898,7 @@ priv fn arch_get_archived_place_in_snapshot(
     if p_arch != 0 {
         fail .Forbidden { reason: "archived place denied" }
     }
+    if admitted == .Owner && caller is .Person { .. } { return (pid, wname) }
     let keys = caller_party_keys(db, caller)
     if !is_inert_or_present_at(db, pid, keys.view_of(), now_ms) {
         fail .Forbidden { reason: "archived place denied" }
@@ -2258,7 +2338,7 @@ pub fn ArchivedListTracker.open(
     fails { ThingsError }
 {
     errdefer db.close()
-    let (stats, outside) = arch_read_window(db, root_ws, caller.clone_caller(), now_ms, page_size, 0u64)?
+    let (stats, outside) = ArchivedListTracker.snapshot(db, root_ws, caller.clone_caller(), now_ms, page_size, 0u64)?
     let res = stats.result
     ArchivedListTracker {
         db,
@@ -2305,7 +2385,7 @@ priv fn ArchivedListTracker.read_window(mut t: ArchivedListTracker, now_ms: i64,
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThingsError }
 {
-    let (stats, outside) = arch_read_window(t.db, t.root_ws, t.caller.clone_caller(), now_ms, limit, 0u64)?
+    let (stats, outside) = ArchivedListTracker.snapshot(t.db, t.root_ws, t.caller.clone_caller(), now_ms, limit, 0u64)?
     let res = stats.result
     t.now_ms = now_ms
     t.outside_agent_places = move outside
