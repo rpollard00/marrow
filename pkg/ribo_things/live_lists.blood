@@ -7,9 +7,6 @@ pub fn init_live_lists(db: marrow.cyto_sqlite.Db) -> ()
     fails { ThingsError }
 {
     init_archive_store(db)?
-    init_row_facts_table(db)?
-    init_my_marks(db)?
-    init_elevation_store(db)?
     init_request_inbox_schema(db)?
 }
 
@@ -59,6 +56,9 @@ pub fn share_list(db: marrow.cyto_sqlite.Db, workspace: str, target: str, now_ms
              FROM parties p LEFT JOIN direct d USING(party_key) LEFT JOIN grants g USING(party_key)
              WHERE EXISTS (SELECT 1 FROM roam_arch_workspaces WHERE workspace_id=?1 AND archived_at=0 AND cut_by='')
              AND (?1=?2 OR EXISTS (SELECT 1 FROM roam_arch_places WHERE workspace_id=?1 AND thing_id=?2 AND archived_at=0))
+             AND NOT EXISTS (SELECT 1 FROM roam_arch_workspaces a
+                WHERE p.party_key GLOB 'agent/*' AND a.workspace_id=substr(p.party_key,7)
+                AND (a.archived_at!=0 OR a.cut_by!=''))
              ORDER BY p.party_key;")?
         defer st.finalize()
         st.bind_text(1, workspace)?
@@ -100,15 +100,25 @@ pub fn my_marks(db: marrow.cyto_sqlite.Db, person: str, workspace: str) -> Vec<L
 {
     let res: Result<Vec<(str, str, str)>, marrow.cyto_sqlite.SqlError> = try {
         let st = db.prepare(
-            "WITH visible AS (
+            "WITH typed AS (
                 SELECT m.row_id, m.mark_name, m.value_enc FROM my_marks m
                 JOIN my_marks_access a USING(person_id,row_id)
                 WHERE m.person_id=?1 AND a.workspace_id=?2 AND a.let_in=1
+             ), marks AS (
+                SELECT * FROM typed UNION ALL
+                SELECT row_id, mark_name, CASE value WHEN 0 THEN 'b:0' ELSE 'b:1' END
+                FROM roam_arch_marks m WHERE person_id=?1 AND workspace_id=?2 AND archived_at=0
+                AND NOT EXISTS (SELECT 1 FROM typed t WHERE t.row_id=m.row_id AND t.mark_name=m.mark_name)
              )
-             SELECT * FROM visible UNION ALL
-             SELECT row_id, mark_name, CASE value WHEN 0 THEN 'b:0' ELSE 'b:1' END
-             FROM roam_arch_marks m WHERE person_id=?1 AND workspace_id=?2 AND archived_at=0
-             AND NOT EXISTS (SELECT 1 FROM visible v WHERE v.row_id=m.row_id AND v.mark_name=m.mark_name)
+             SELECT m.* FROM marks m
+             WHERE EXISTS (SELECT 1 FROM roam_arch_workspaces WHERE workspace_id=?2 AND archived_at=0 AND cut_by='')
+             AND NOT EXISTS (SELECT 1 FROM roam_arch_workspaces w WHERE w.workspace_id=m.row_id AND (w.archived_at!=0 OR w.cut_by!=''))
+             AND NOT EXISTS (
+                SELECT 1 FROM roam_arch_things t WHERE t.thing_id=m.row_id AND (t.archived_at!=0 OR NOT EXISTS (
+                    SELECT 1 FROM roam_arch_places p JOIN roam_arch_workspaces w USING(workspace_id)
+                    WHERE p.thing_id=t.thing_id AND p.archived_at=0 AND w.archived_at=0 AND w.cut_by=''
+                ))
+             )
              ORDER BY 1,2;")?
         defer st.finalize()
         st.bind_text(1, person)?
@@ -126,14 +136,82 @@ pub fn my_marks(db: marrow.cyto_sqlite.Db, person: str, workspace: str) -> Vec<L
     rows
 }
 
+/// Read the caller's grants once for the selected tree. Resolve every row
+/// before filtering, sorting and paging so hidden ancestors cannot leak into
+/// place keys and a direct None cannot mask an Admin on the walk.
+priv fn selection_access(
+    db: marrow.cyto_sqlite.Db, mut rt: SelectionListRuntime, root: str, person: str, role: RoamRole
+) -> () needs { marrow.cyto_sqlite.SqlSys } fails { ThingsError } {
+    let keys = caller_party_keys(db, .Person { person_id: person.clone() })
+    let parents: Map<str, str> = Map.new()
+    let private_ids: Set<str> = Set.new()
+    for row in rt.workspaces {
+        parents.insert(row.ws_id.clone(), row.parent_id.clone())
+        if row.is_private { let _ = private_ids.insert(row.ws_id.clone()) }
+    }
+    for row in rt.things { parents.insert(row.thing_id.clone(), row.workspace_id.clone()) }
+    let direct: Map<(str, str), AccessRung> = Map.new()
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "WITH ids AS (SELECT value FROM json_each(?1)), parties AS (SELECT value FROM json_each(?2))
+             SELECT at_id, party_key, role, workspace_id FROM roam_arch_roles
+             WHERE at_id IN ids AND party_key IN parties AND archived_at=0 AND (expires_at_ms=0 OR expires_at_ms>?3)
+             UNION ALL
+             SELECT at_workspace, party_key, 'admin', at_workspace FROM elev_elevations
+             WHERE at_workspace IN ids AND party_key IN parties AND archived_at=0 AND (until_ms=0 OR until_ms>?3);"
+        )?
+        defer st.finalize()
+        st.bind_text(1, std.json.encode(clone_str_vec(parents.keys_view())))?
+        st.bind_text(2, std.json.encode(keys))?
+        st.bind_i64(3, rt.now_ms)?
+        while st.step()? == .Row {
+            let at = st.col_text(0)?
+            let workspace = st.col_text(3)?
+            if at != workspace && parents.lookup(at) != .Some(workspace) { continue }
+            let rung = AccessRung.from_str(st.col_text(2)?)
+            if at == root && rung != .Admin { continue }
+            direct.insert((at, st.col_text(1)?), rung)
+        }
+    }
+    if res is .Err(e) { fail map_sql_err(e) }
+    let root_key = (root.clone(), keys[0].clone())
+    if !direct.contains(root_key) { direct.insert(root_key, role.access_rung()) }
+    for id in parents.keys_view() {
+        let walk: Vec<str> = []
+        let privates: Vec<str> = []
+        let rows: Vec<RoleAtRow> = []
+        let at = id.clone()
+        while !at.is_empty() {
+            if walk.contains(at) || walk.len() >= 1024 { fail .Storage { msg: "invalid selection ancestry" } }
+            walk.push(at.clone())
+            if private_ids.contains(at) { privates.push(at.clone()) }
+            for key in keys {
+                if direct.lookup((at.clone(), key.clone())) is .Some(rung) {
+                    rows.push(RoleAtRow { at: at.clone(), party_key: key.clone(), role_rank: rung.rank() + 1 })
+                }
+            }
+            at = parents.lookup(at) ?? fail .Storage { msg: "missing selection ancestor" }
+        }
+        let answer = role_at_pure(keys[0], keys[1..keys.len()], walk.view_of(), privates.view_of(), rows.view_of(), [])
+        rt.roles.push((id.clone(), keys[0].clone(), role_result_rung(answer)))
+    }
+}
+
 pub fn WorkspaceLists.open(db: marrow.cyto_sqlite.Db, workspace: str, person: str, role: RoamRole, now_ms: i64) -> WorkspaceLists
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThingsError }
 {
     if role == .None || person.is_empty() { fail .Forbidden { reason: "notGiven" } }
+    let snapshot = begin_list_snapshot(db)?
+    let result = try workspace_lists_in_snapshot(db, workspace, person, role, now_ms)
+    finish_things_write(db, snapshot, move result)?
+}
+
+priv fn workspace_lists_in_snapshot(db: marrow.cyto_sqlite.Db, workspace: str, person: str, role: RoamRole, now_ms: i64) -> WorkspaceLists
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThingsError }
+{
     let rt = SelectionListRuntime.new(now_ms)
-    let party = "person/$person"
-    rt.roles.push((workspace.clone(), party.clone(), role.access_rung()))
     let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
         let st = db.prepare(
             "WITH RECURSIVE tree(id) AS (
@@ -147,32 +225,27 @@ pub fn WorkspaceLists.open(db: marrow.cyto_sqlite.Db, workspace: str, person: st
                 FROM roam_arch_places p JOIN tree ON p.workspace_id=tree.id JOIN roam_arch_things t USING(thing_id)
                 WHERE p.archived_at=0 AND t.archived_at=0
              )
-             SELECT i.*,COALESCE(r.role,''),COALESCE(f.touched_at,i.touched) FROM items i
+             SELECT i.*,COALESCE(f.touched_at,i.touched) FROM items i
              LEFT JOIN roam_row_facts f ON f.row_id=i.id AND f.archived=0
-             LEFT JOIN roam_arch_roles r
-             ON r.at_id=i.id AND r.party_key=?2 AND r.archived_at=0 AND (r.expires_at_ms=0 OR r.expires_at_ms>?3)
              ORDER BY i.id;")?
         defer st.finalize()
         st.bind_text(1, workspace)?
-        st.bind_text(2, party)?
-        st.bind_i64(3, now_ms)?
         while st.step()? == .Row {
             let id = st.col_text(0)?
-            let rung = st.col_text(7)?
-            if id != workspace && !rung.is_empty() { rt.roles.push((id.clone(), party.clone(), AccessRung.from_str(rung))) }
             if st.col_i64(6) != 0 {
                 rt.workspaces.push(SlWorkspace {
                     ws_id: id.clone(), kind_name: st.col_text(1)?, name: st.col_text(2)?,
                     parent_id: if id == workspace { "" } else { st.col_text(3)? },
-                    is_private: st.col_i64(4) != 0, touched_at: st.col_i64(8),
+                    is_private: st.col_i64(4) != 0, touched_at: st.col_i64(7),
                 })
             } else {
-                rt.things.push(SlThing { thing_id: id.clone(), kind_name: st.col_text(1)?, name: st.col_text(2)?, workspace_id: st.col_text(3)?, touched_at: st.col_i64(8) })
+                rt.things.push(SlThing { thing_id: id.clone(), kind_name: st.col_text(1)?, name: st.col_text(2)?, workspace_id: st.col_text(3)?, touched_at: st.col_i64(7) })
             }
         }
     }
     if res is .Err(e) { fail map_sql_err(e) }
     if rt.workspaces.is_empty() { fail .NotFound { entity: "workspace", id: workspace.clone() } }
+    selection_access(db, mut rt, workspace, person, role)?
     let marks = my_marks(db, person, workspace)?
     for mark in marks {
         if mark.value is .BoolVal { v } { rt.marks.push((person.clone(), mark.row_id.clone(), mark.name.clone(), v)) }
