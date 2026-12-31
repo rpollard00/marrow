@@ -272,6 +272,7 @@ int32_t bp_dl_close(uint64_t h) {
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 #include <poll.h>
+#include <sys/socket.h>
 #include <time.h>
 
 #define BP_TLS_MAX_CONNS 128u
@@ -335,6 +336,12 @@ int32_t bp_tls_start(int32_t fd, const uint8_t *host, uint64_t host_len,
     if (fd < 0 || !host || host_len == 0 || host_len > 253 || memchr(host, 0, host_len)) {
         return BP_TLS_ERR_PROTOCOL;
     }
+    int socket_type;
+    socklen_t socket_type_len = sizeof(socket_type);
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &socket_type, &socket_type_len) != 0 ||
+        socket_type != SOCK_STREAM) {
+        return BP_TLS_ERR_IO;
+    }
 
     char chost[256];
     memcpy(chost, host, host_len);
@@ -391,10 +398,8 @@ int32_t bp_tls_start(int32_t fd, const uint8_t *host, uint64_t host_len,
     }
 
     int fl = fcntl(fd, F_GETFL, 0);
-    if (fl >= 0 && !(fl & O_NONBLOCK)) {
-        fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-    }
-    if (SSL_set_fd(ssl, fd) != 1) {
+    if (fl < 0 || SSL_set_fd(ssl, fd) != 1 ||
+        (!(fl & O_NONBLOCK) && fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0)) {
         SSL_free(ssl);
         SSL_CTX_free(ctx);
         return BP_TLS_ERR_IO;
