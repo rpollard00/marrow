@@ -1,0 +1,636 @@
+namespace marrow.mito_mcp
+
+priv fn parity_oauth_metadata(origin: str) -> AuthorizationServerMetadata {
+    AuthorizationServerMetadata {
+        issuer: origin.clone(),
+        authorization_endpoint: "$origin/authorize",
+        token_endpoint: "$origin/token",
+        registration_endpoint: .Some("$origin/register"),
+        response_types_supported: ["code"],
+        token_endpoint_auth_methods_supported: ["none"],
+    }
+}
+
+priv fn parity_seed_sign_in(
+    cfg: McpOAuthConfig,
+    metadata: AuthorizationServerMetadata,
+    client: Option<OAuthClientInformation> = .None,
+    tokens: Option<OAuthTokens> = .None
+) -> () needs { std.sys.Fs } fails { McpOAuthError } {
+    save_oauth_state_file(cfg.store_path, McpOAuthState {
+        server_url: cfg.server_url.clone(),
+        client_information: client.clone(),
+        tokens: tokens.clone(),
+        discovery: .Some(OAuthDiscoveryState {
+            authorization_server_url: metadata.issuer.clone(),
+            authorization_server_metadata: .Some(metadata.clone()),
+        }),
+    })?
+}
+
+priv fn parity_start_redirect(cfg: McpOAuthConfig) -> McpSignInRedirect
+    needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { McpOAuthError }
+{
+    let .Redirect { redirect } = start_mcp_sign_in(cfg)? else {
+        fail .Protocol { detail: "Expected a browser redirect" }
+    }
+    redirect
+}
+
+test "parity(mcp): [oauth.test.ts] #24283 persisted credentials are bound to the exact server URL" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("mcpurl")?
+        defer { let _ = (try std.r#test.TempDir.close(move td)).ok() }
+        let path = std.path.join(td.path(), "state.json")
+        let url = "https://mcp.example/mcp"
+        save_oauth_state_file(path, McpOAuthState {
+            server_url: url.clone(),
+            tokens: .Some(OAuthTokens { access_token: "secret" }),
+        })?
+        let saved = load_oauth_state_for_server(path, url)?
+        assert saved is .Some(st) && st.tokens is .Some(tokens) && tokens.access_token == "secret"
+        assert (load_oauth_state_for_server(path, "$url?other=1")?).is_none()
+        assert (load_oauth_state_for_server(path, "https://other.example/mcp")?).is_none()
+    }
+}
+
+test "parity(mcp): [oauth.test.ts] #24284 registration derives application type and honors an explicit override" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let origin = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let types: Vec<str> = []
+        for (uri, application_type) in [
+            ("http://127.0.0.1:1234/callback", Option<str>.None),
+            ("http://[::1]/callback", .None),
+            ("com.example.app:/callback", .None),
+            ("https://app.example/callback", .None),
+            ("http://localhost/callback", .Some("web")),
+        ] {
+            let registration = scope {
+                let server = fork {
+                    parity_handle_one(listener) { _r =>
+                        ("201 Created", "application/json", "", "{\"client_id\":\"client\"}")
+                    }?
+                }
+                let registered = try register_oauth_client(origin, .None, OAuthClientMetadata {
+                    redirect_uris: [uri.clone()], application_type: application_type.clone(),
+                })
+                let request = std.tasks.Task.join(move server)?
+                assert (registered?).client_id == "client"
+                request
+            }
+            assert registration.target == "/register"
+            let body = std.json.Cursor.new(std.bytes.of_str(registration.body))
+            types.push(j_fstr(body, "application_type") ?? "")
+        }
+        assert types == ["native", "native", "native", "web", "web"]
+    }
+}
+
+test "parity(mcp): [oauth.test.ts] #24285 discovery rejects metadata with a different issuer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let origin = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let result = scope {
+            let server = fork {
+                let req = parity_handle_one(listener) { _r =>
+                    ("200 OK", "application/json", "", "{\"issuer\":\"https://other.example\",\"authorization_endpoint\":\"$origin/authorize\",\"token_endpoint\":\"$origin/token\",\"response_types_supported\":[\"code\"]}")
+                }?
+                assert req.target == "/.well-known/oauth-authorization-server"
+            }
+            let found = try discover_authorization_server_metadata(origin)
+            std.tasks.Task.join(move server)?
+            found
+        }
+        assert result is .Err(.IssuerMismatch { actual: "https://other.example", .. })
+    }
+}
+
+test "parity(mcp): [oauth.test.ts] #24286 rejects non-HTTP authorization endpoints during discovery and redirect creation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let origin = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        for endpoint in ["file://example.test/share/x.exe", "search-ms:query=x", "ms-msdt:/id"] {
+            let result = scope {
+                let server = fork {
+                    let _ = parity_handle_one(listener) { _r =>
+                        ("200 OK", "application/json", "", "{\"issuer\":\"$origin\",\"authorization_endpoint\":\"$endpoint\",\"token_endpoint\":\"$origin/token\",\"response_types_supported\":[\"code\"]}")
+                    }?
+                }
+                let found = try discover_authorization_server_metadata(origin)
+                std.tasks.Task.join(move server)?
+                found
+            }
+            assert result is .Err(.InvalidEndpoint { detail }) && detail.contains("Invalid authorization endpoint")
+
+            let metadata = parity_oauth_metadata(origin)
+            metadata.authorization_endpoint = endpoint.clone()
+            let started = try start_oauth_authorization(
+                origin, .Some(metadata), OAuthClientInformation { client_id: "client" }, "http://127.0.0.1/callback"
+            )
+            assert started is .Err(.InvalidEndpoint { detail }) && detail.contains("Invalid authorization endpoint")
+        }
+    }
+}
+
+priv fn parity_callback_get(url: str) -> (u16, str, str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+    fails { http.ClientError }
+{
+    let stream = http.HttpStream.open(http.ClientRequest.get(url), marrow.sys.user_endpoint_stream_config(url))?
+    defer http.HttpStream.close(move stream)
+    (stream.status(), stream.header("content-type") ?? "", stream.read_all_text()?)
+}
+
+test "parity(mcp): [oauth.test.ts] #24290 the live callback serves the default plain-text response" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let cb = OAuthCallbackServer.listen()?
+        defer OAuthCallbackServer.close(move cb)
+        scope {
+            let request = fork { parity_callback_get("${cb.redirect_url}?code=abc&state=s1")? }
+            let callback = try cb.wait_for_callback("s1")
+            let (status, content_type, body) = std.tasks.Task.join(move request)?
+            assert status == 200u16
+            assert content_type == "text/plain; charset=utf-8"
+            assert body == "Authorization complete. You may close this window."
+            assert (callback?).response is .Some(response) && response.code == "abc"
+        }
+    }
+}
+
+test "parity(mcp): [oauth.test.ts] #24291 malformed callback request target receives HTTP 400" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cb = OAuthCallbackServer.listen()?
+        defer OAuthCallbackServer.close(move cb)
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: std.sys.Net.local_port(cb.listener)? }
+        scope {
+            let request = fork {
+                let peer = std.sys.Net.connect(addr, .None)?
+                defer std.sys.Net.close_quiet(move peer)
+                let _ = std.sys.Net.send(peer, std.bytes.of_str("GET http://[ HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").view_of())?
+                let reply = std.bytes.Bytes.new()
+                while (std.sys.Net.recv(peer, mut reply)?) > 0u64 {}
+                (try reply.to_str()).ok() ?? ""
+            }
+            let callback = try cb.wait_for_callback("s1")
+            let reply = std.tasks.Task.join(move request)?
+            assert reply.starts_with("HTTP/1.1 400 Bad Request\r\n")
+            assert (callback?).status == 400u16
+        }
+    }
+}
+
+test "parity(mcp): [oauth.test.ts] #24293 callback rejects a different path and accepts the expected path" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let cb = OAuthCallbackServer.listen("/callback", ["/callback/server-id"])?
+        defer OAuthCallbackServer.close(move cb)
+        let url = cb.redirect_url.clone()
+        scope {
+            let request = fork { parity_callback_get("$url?code=abc&state=s1")? }
+            let wrong = try cb.wait_for_callback("s1", .Some("/callback/server-id"))
+            let (status, _, _) = std.tasks.Task.join(move request)?
+            assert status == 400u16
+            assert (wrong?).error_detail == .Some("The authorization response arrived on another redirect URI")
+        }
+        scope {
+            let request = fork { parity_callback_get("$url/server-id?code=abc&state=s2")? }
+            let right = try cb.wait_for_callback("s2", .Some("/callback/server-id"))
+            let (status, _, _) = std.tasks.Task.join(move request)?
+            assert status == 200u16
+            assert (right?).response is .Some(response) && response.code == "abc"
+        }
+    }
+}
+
+priv fn parity_sign_in_config(origin: str, dir: str) -> McpOAuthConfig {
+    McpOAuthConfig {
+        server_url: "$origin/mcp",
+        redirect_url: "http://127.0.0.1:1234/callback",
+        store_path: std.path.join(dir, "state.json"),
+        client_name: "app",
+        scope: .Some("issues:read"),
+    }
+}
+
+priv fn parity_dcr_client(redirect: str) -> OAuthClientInformation {
+    OAuthClientInformation {
+        client_id: "client-1",
+        redirect_uris: [redirect.clone()],
+        token_endpoint_auth_method: .Some("none"),
+    }
+}
+
+test "parity(mcp): [sign-in.test.ts] #24316 a second call completes a persisted redirect" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let td = std.r#test.TempDir.with_prefix("mcppend")?
+        defer { let _ = (try std.r#test.TempDir.close(move td)).ok() }
+        let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let origin = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let cfg = parity_sign_in_config(origin, td.path())
+        parity_seed_sign_in(cfg, parity_oauth_metadata(origin))?
+        let (started, registration) = scope {
+            let server = fork {
+                parity_handle_one(listener) { _r =>
+                    ("201 Created", "application/json", "", "{\"client_id\":\"client-1\"}")
+                }?
+            }
+            let redirect = try parity_start_redirect(cfg)
+            let request = std.tasks.Task.join(move server)?
+            (redirect?, request)
+        }
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("authorizationUrl", started.authorization_url)
+            w.field_str("redirectUrl", started.redirect_url)
+            w.field_str("state", started.state)
+            w.field_str("scope", started.scope ?? "")
+        }
+        let redirect_path = std.path.join(td.path(), "redirect.json")
+        std.sys.write_text(redirect_path, w.finish())?
+        let persisted = std.json.Cursor.new(std.bytes.of_str(std.sys.Fs.read_text(redirect_path)?))
+        let restored = McpSignInRedirect {
+            authorization_url: j_fstr(persisted, "authorizationUrl") ?? "",
+            redirect_url: j_fstr(persisted, "redirectUrl") ?? "",
+            state: j_fstr(persisted, "state") ?? "",
+            scope: j_fstr(persisted, "scope"),
+        }
+        assert restored == started
+        assert restored.redirect_url == cfg.redirect_url
+        assert restored.scope == .Some("issues:read")
+        assert parity_query_param(restored.authorization_url, "state") == .Some(restored.state.clone())
+        scope {
+            let server = fork {
+                parity_handle_one(listener) { _r =>
+                    ("200 OK", "application/json", "", "{\"access_token\":\"access-1\",\"token_type\":\"Bearer\",\"scope\":\"issues:read\"}")
+                }?
+            }
+            let completed = try complete_mcp_sign_in(cfg, restored, McpAuthorizationResponse {
+                code: "code-1", state: started.state.clone(),
+            })
+            let exchange = std.tasks.Task.join(move server)?
+            assert registration.target == "/register"
+            assert registration.body.contains("\"client_name\":\"app\"")
+            assert registration.body.contains("\"redirect_uris\":[\"${cfg.redirect_url}\"]")
+            assert exchange.target == "/token"
+            assert parity_query_param(exchange.body, "redirect_uri") == .Some(cfg.redirect_url.clone())
+            assert parity_query_param(exchange.body, "client_id") == .Some("client-1")
+            let tokens = completed?
+            let saved = load_oauth_state_for_server(cfg.store_path, cfg.server_url)?
+            assert saved is .Some(st) && st.tokens == .Some(tokens.clone())
+            assert tokens.access_token == "access-1"
+            assert tokens.scope == .Some("issues:read")
+        }
+    }
+}
+
+priv fn parity_sign_in_refresh(on_other_port: bool) -> ()
+    needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup }
+    fails { std.sys.IoError, McpOAuthError }
+{
+    let td = std.r#test.TempDir.with_prefix("mcpref")?
+    defer { let _ = (try std.r#test.TempDir.close(move td)).ok() }
+    let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let origin = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let cfg = parity_sign_in_config(origin, td.path())
+    let client = parity_dcr_client(cfg.redirect_url)
+    parity_seed_sign_in(cfg, parity_oauth_metadata(origin), .Some(client.clone()), .Some(OAuthTokens {
+        access_token: "access-1", refresh_token: .Some("refresh-1"),
+    }))?
+    if on_other_port { cfg.redirect_url = "http://127.0.0.1:1235/other" }
+    scope {
+        let server = fork {
+            parity_handle_one(listener) { _r =>
+                ("200 OK", "application/json", "", "{\"access_token\":\"access-2\",\"token_type\":\"Bearer\",\"refresh_token\":\"refresh-2\"}")
+            }?
+        }
+        let started = try start_mcp_sign_in(cfg)
+        let request = std.tasks.Task.join(move server)?
+        assert started? == .Authorized
+        assert request.target == "/token"
+        assert parity_query_param(request.body, "grant_type") == .Some("refresh_token")
+        assert parity_query_param(request.body, "refresh_token") == .Some("refresh-1")
+        assert parity_query_param(request.body, "client_id") == .Some(client.client_id.clone())
+        let saved = load_oauth_state_for_server(cfg.store_path, cfg.server_url)?
+        assert saved is .Some(st) && st.client_information == .Some(client.clone())
+        assert saved is .Some(st) && st.tokens is .Some(tokens) && tokens.access_token == "access-2"
+    }
+}
+
+test "parity(mcp): [sign-in.test.ts] #24317 refreshes stored tokens instead of opening a browser" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        parity_sign_in_refresh(false)?
+    }
+}
+
+test "parity(mcp): [sign-in.test.ts] #24325 refreshes with a client registered for a different redirect URI" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        parity_sign_in_refresh(true)?
+    }
+}
+
+test "parity(mcp): [sign-in.test.ts] #24322 cannot complete with a different redirect URI" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let td = std.r#test.TempDir.with_prefix("mcpuri")?
+        defer { let _ = (try std.r#test.TempDir.close(move td)).ok() }
+        let origin = "http://127.0.0.1:1"
+        let cfg = parity_sign_in_config(origin, td.path())
+        parity_seed_sign_in(cfg, parity_oauth_metadata(origin), .Some(parity_dcr_client(cfg.redirect_url)))?
+        let started = parity_start_redirect(cfg)?
+        cfg.redirect_url = "http://127.0.0.1:1235/other"
+        let response = McpAuthorizationResponse { code: "abc", state: started.state.clone() }
+        assert (try complete_mcp_sign_in(cfg, started, response)) is .Err(.RedirectUriMismatch { .. })
+    }
+}
+
+test "parity(mcp): [sign-in.test.ts] #24323 gives each attempt a fresh state and rejects a superseded attempt" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let td = std.r#test.TempDir.with_prefix("mcpstate")?
+        defer { let _ = (try std.r#test.TempDir.close(move td)).ok() }
+        let origin = "http://127.0.0.1:1"
+        let cfg = parity_sign_in_config(origin, td.path())
+        parity_seed_sign_in(cfg, parity_oauth_metadata(origin), .Some(parity_dcr_client(cfg.redirect_url)))?
+        let first = parity_start_redirect(cfg)?
+        let second = parity_start_redirect(cfg)?
+        assert second.state != first.state
+        let response = McpAuthorizationResponse { code: "abc", state: first.state.clone() }
+        assert (try complete_mcp_sign_in(cfg, first, response)) is .Err(.SupersededSignIn { .. })
+        let saved = load_oauth_state_for_server(cfg.store_path, cfg.server_url)?
+        assert saved is .Some(st) && st.oauth_state == .Some(second.state.clone())
+    }
+}
+
+test "parity(mcp): [sign-in.test.ts] #24324 rejects a response with a different state" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let td = std.r#test.TempDir.with_prefix("mcpstate")?
+        defer { let _ = (try std.r#test.TempDir.close(move td)).ok() }
+        let origin = "http://127.0.0.1:1"
+        let cfg = parity_sign_in_config(origin, td.path())
+        parity_seed_sign_in(cfg, parity_oauth_metadata(origin), .Some(parity_dcr_client(cfg.redirect_url)))?
+        let started = parity_start_redirect(cfg)?
+        let response = McpAuthorizationResponse { code: "abc", state: "different" }
+        assert (try complete_mcp_sign_in(cfg, started, response)) is .Err(.StateMismatch { .. })
+    }
+}
+
+test "parity(mcp): [sign-in.test.ts] #24326 reuses the stored client for a browser step on its redirect URI" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let td = std.r#test.TempDir.with_prefix("mcpkeep")?
+        defer { let _ = (try std.r#test.TempDir.close(move td)).ok() }
+        let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let origin = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let cfg = parity_sign_in_config(origin, td.path())
+        let client = parity_dcr_client(cfg.redirect_url)
+        parity_seed_sign_in(cfg, parity_oauth_metadata(origin), .Some(client.clone()), .Some(OAuthTokens {
+            access_token: "access-1", refresh_token: .Some("revoked-refresh"),
+        }))?
+        let redirect = scope {
+            let server = fork {
+                parity_handle_one(listener) { _r =>
+                    ("400 Bad Request", "application/json", "", "{\"error\":\"invalid_grant\"}")
+                }?
+            }
+            let started = try parity_start_redirect(cfg)
+            let request = std.tasks.Task.join(move server)?
+            assert request.target == "/token"
+            assert parity_query_param(request.body, "refresh_token") == .Some("revoked-refresh")
+            started?
+        }
+        assert parity_query_param(redirect.authorization_url, "client_id") == .Some(client.client_id.clone())
+        let saved = load_oauth_state_for_server(cfg.store_path, cfg.server_url)?
+        assert saved is .Some(st) && st.client_information == .Some(client.clone())
+    }
+}
+
+test "parity(mcp): [sign-in.test.ts] #24327 changes DCR client and clears tokens for a different browser redirect" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let td = std.r#test.TempDir.with_prefix("mcpswap")?
+        defer { let _ = (try std.r#test.TempDir.close(move td)).ok() }
+        let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let origin = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let cfg = parity_sign_in_config(origin, td.path())
+        parity_seed_sign_in(cfg, parity_oauth_metadata(origin), .Some(parity_dcr_client(cfg.redirect_url)), .Some(OAuthTokens {
+            access_token: "access-1", refresh_token: .Some("revoked-refresh"),
+        }))?
+        cfg.redirect_url = "http://127.0.0.1:1235/other"
+        scope {
+            let server = fork {
+                let refresh = parity_handle_one(listener) { _r =>
+                    ("400 Bad Request", "application/json", "", "{\"error\":\"invalid_grant\"}")
+                }?
+                assert refresh.target == "/token"
+                assert parity_query_param(refresh.body, "client_id") == .Some("client-1")
+                parity_handle_one(listener) { _r =>
+                    ("201 Created", "application/json", "", "{\"client_id\":\"client-2\"}")
+                }?
+            }
+            let started = try parity_start_redirect(cfg)
+            let registration = std.tasks.Task.join(move server)?
+            assert registration.target == "/register"
+            assert registration.body.contains("\"redirect_uris\":[\"${cfg.redirect_url}\"]")
+            assert parity_query_param((started?).authorization_url, "client_id") == .Some("client-2")
+            let saved = load_oauth_state_for_server(cfg.store_path, cfg.server_url)?
+            assert saved is .Some(st) && st.tokens.is_none()
+            assert saved is .Some(st) && st.client_information is .Some(client) && client.client_id == "client-2"
+        }
+    }
+}
+
+test "parity(mcp): [sign-in.test.ts] #24341 returns immediately when the signal is already cancelled" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let td = std.r#test.TempDir.with_prefix("mcpcanc")?
+        defer { let _ = (try std.r#test.TempDir.close(move td)).ok() }
+        let cfg = parity_sign_in_config("http://127.0.0.1:1", td.path())
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        cancel.cancel()
+        assert (try start_mcp_sign_in_with_cancel(cfg, .None, cancel.token())) is .Err(.Cancelled { .. })
+        assert !(std.sys.Fs.exists(cfg.store_path)?)
+    }
+}
+
+test "parity(mcp): [oauth.test.ts] #24287 explicitly configured metadata supplies issuer and authorization endpoint" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let origin = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let resource = "$origin/mcp"
+        let found = scope {
+            let server = fork {
+                let prm = parity_handle_one(listener) { _r =>
+                    ("200 OK", "application/json", "", "{\"resource\":\"$resource\",\"authorization_servers\":[\"$origin\"]}")
+                }?
+                let doc = parity_handle_one(listener) { _r =>
+                    ("200 OK", "application/json", "", "{\"issuer\":\"https://idp.example\",\"authorization_endpoint\":\"$origin/idp/authorize\",\"token_endpoint\":\"$origin/idp/token\",\"response_types_supported\":[\"code\"]}")
+                }?
+                assert prm.target == "/.well-known/oauth-protected-resource/mcp"
+                assert doc.target == "/idp/metadata.json"
+            }
+            let loaded = try discover_oauth_server_info(resource, .None, .Some("$origin/idp/metadata.json"))
+            std.tasks.Task.join(move server)?
+            loaded?
+        }
+        assert found.authorization_server_url == "https://idp.example"
+        let (url, _) = start_oauth_authorization(
+            found.authorization_server_url, found.authorization_server_metadata,
+            OAuthClientInformation { client_id: "client" }, "http://127.0.0.1/callback",
+            .None, .None, select_resource_indicator(resource, found.resource_metadata)?
+        )?
+        assert url.starts_with("$origin/idp/authorize?")
+        assert parity_query_param(url, "resource") == .Some(resource.clone())
+        let insecure = scope {
+            let server = fork {
+                let prm = parity_handle_one(listener) { _r =>
+                    ("200 OK", "application/json", "", "{\"resource\":\"$resource\",\"authorization_servers\":[\"$origin\"]}")
+                }?
+                assert prm.target == "/.well-known/oauth-protected-resource/mcp"
+            }
+            let loaded = try discover_oauth_server_info(resource, .None, .Some("http://idp.example/metadata.json"))
+            std.tasks.Task.join(move server)?
+            loaded
+        }
+        assert insecure is .Err(.InsecureEndpoint { .. })
+    }
+}
+
+test "parity(mcp): [oauth.test.ts] #24288 checks the issuer before exchanging the authorization code" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let origin = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let req = parity_oauth_metadata(origin)
+        req.authorization_response_iss_parameter_supported = true
+        let opt = parity_oauth_metadata(origin)
+        let client = OAuthClientInformation { client_id: "client" }
+        let uri = "http://127.0.0.1/cb"
+        let codes = scope {
+            let server = fork {
+                let exchanges: Vec<str> = []
+                for _i in 0..3u64 {
+                    let post = parity_handle_one(listener) { _r =>
+                        ("200 OK", "application/json", "", "{\"access_token\":\"token\",\"token_type\":\"Bearer\"}")
+                    }?
+                    assert post.target == "/token"
+                    exchanges.push(parity_query_param(post.body, "code") ?? "")
+                }
+                exchanges
+            }
+            let exchanged = try {
+                assert (try exchange_oauth_authorization_code(origin, .Some(opt.clone()), client, "other", "v", uri, .None, .Some("https://other.example"))) is .Err(.IssuerMismatch { .. })
+                assert (try exchange_oauth_authorization_code(origin, .Some(req.clone()), client, "missing", "v", uri, .None, .None)) is .Err(.IssuerMismatch { .. })
+                assert (exchange_oauth_authorization_code(origin, .Some(req), client, "matching", "v", uri, .None, .Some(origin.clone()))?).access_token == "token"
+                assert (exchange_oauth_authorization_code(origin, .Some(opt), client, "omitted", "v", uri, .None, .None)?).access_token == "token"
+                assert (try exchange_oauth_authorization_code(origin, .None, client, "unverifiable", "v", uri, .None, .Some("https://other.example"))) is .Err(.IssuerMismatch { .. })
+                assert (exchange_oauth_authorization_code(origin, .None, client, "no-metadata", "v", uri, .None, .None)?).access_token == "token"
+            }
+            let requests = std.tasks.Task.join(move server)?
+            exchanged?
+            requests
+        }
+        assert codes == ["matching", "omitted", "no-metadata"]
+    }
+}
+
+priv fn parity_configure_documents(mut cfg: McpOAuthConfig) -> () {
+    cfg.server_url = "https://mcp.example/mcp"
+    cfg.client_metadata_documents = .Some(McpClientMetadataDocuments {
+        base_url: "https://app.example/oauth",
+        allowed_loopback_path: .Some("/callback"),
+    })
+}
+
+priv fn parity_document_sign_in(with_issuer: bool) -> ()
+    needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks, http.Tls, http.HostLookup }
+    fails { std.sys.IoError, McpOAuthError }
+{
+    let td = std.r#test.TempDir.with_prefix("mcpcimd")?
+    defer { let _ = (try std.r#test.TempDir.close(move td)).ok() }
+    let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let origin = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let cfg = parity_sign_in_config(origin, td.path())
+    parity_configure_documents(mut cfg)
+    let metadata = parity_oauth_metadata(origin)
+    metadata.client_id_metadata_document_supported = true
+    metadata.authorization_response_iss_parameter_supported = with_issuer
+    parity_seed_sign_in(cfg, metadata)?
+    let redirect = parity_start_redirect(cfg)?
+    let want_client = if with_issuer { "https://app.example/oauth/client.json" } else { "https://app.example/oauth/sbdHoh2_jPSJ/client.json" }
+    let want_redirect = if with_issuer { cfg.redirect_url.clone() } else { "${cfg.redirect_url}/sbdHoh2_jPSJ" }
+    assert parity_query_param(redirect.authorization_url, "client_id") == .Some(want_client.clone())
+    assert redirect.redirect_url == want_redirect
+    scope {
+        let server = fork {
+            parity_handle_one(listener) { _r =>
+                ("200 OK", "application/json", "", "{\"access_token\":\"access-1\",\"token_type\":\"Bearer\"}")
+            }?
+        }
+        let tokens = try complete_mcp_sign_in(cfg, redirect, McpAuthorizationResponse {
+            code: "code-1",
+            state: redirect.state.clone(),
+            iss: if with_issuer { .Some(origin.clone()) } else { .None },
+        })
+        let request = std.tasks.Task.join(move server)?
+        assert request.target == "/token"
+        assert parity_query_param(request.body, "client_id") == .Some(want_client.clone())
+        assert parity_query_param(request.body, "redirect_uri") == .Some(want_redirect.clone())
+        assert (tokens?).access_token == "access-1"
+        let saved = load_oauth_state_for_server(cfg.store_path, cfg.server_url)?
+        assert saved is .Some(st) && st.client_information.is_none()
+    }
+}
+
+test "parity(mcp): [sign-in.test.ts] #24330 exchanges with the offered metadata document and original redirect URI" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        parity_document_sign_in(true)?
+    }
+}
+
+test "parity(mcp): [sign-in.test.ts] #24331 uses a server-specific document and redirect without an issuer parameter" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        parity_document_sign_in(false)?
+    }
+}
+
+test "parity(mcp): [sign-in.test.ts] #24332 does not double a trailing slash when appending the server-specific path" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let td = std.r#test.TempDir.with_prefix("mcpcimd")?
+        defer { let _ = (try std.r#test.TempDir.close(move td)).ok() }
+        let origin = "http://127.0.0.1:1"
+        let cfg = parity_sign_in_config(origin, td.path())
+        parity_configure_documents(mut cfg)
+        cfg.redirect_url.push("/")
+        let metadata = parity_oauth_metadata(origin)
+        metadata.client_id_metadata_document_supported = true
+        parity_seed_sign_in(cfg, metadata)?
+        let redirect = parity_start_redirect(cfg)?
+        assert redirect.redirect_url == "http://127.0.0.1:1234/callback/sbdHoh2_jPSJ"
+    }
+}
+
+test "parity(mcp): [sign-in.test.ts] #24337 explicit CIMD rejects a redirect URI absent from the documents" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let td = std.r#test.TempDir.with_prefix("mcpcimd")?
+        defer { let _ = (try std.r#test.TempDir.close(move td)).ok() }
+        let origin = "http://127.0.0.1:1"
+        let cfg = parity_sign_in_config(origin, td.path())
+        parity_configure_documents(mut cfg)
+        cfg.client_registration = .Cimd
+        cfg.redirect_url = "https://app.example/other"
+        let metadata = parity_oauth_metadata(origin)
+        metadata.client_id_metadata_document_supported = true
+        metadata.authorization_response_iss_parameter_supported = true
+        parity_seed_sign_in(cfg, metadata)?
+        let started = try start_mcp_sign_in(cfg)
+        assert started is .Err(.Protocol { detail }) && detail.contains("needs Client ID Metadata Documents that list the redirect URI")
+        let saved = load_oauth_state_for_server(cfg.store_path, cfg.server_url)?
+        assert saved is .Some(st) && st.client_information.is_none() && st.oauth_state.is_none()
+    }
+}

@@ -14,6 +14,8 @@
  */
 
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -215,6 +217,8 @@ interface HttpMcpState {
   resumeRequestId: number;
   resumedEventId: string | null;
   oauthRefreshes: number;
+  oauthRefresh?: (form: URLSearchParams) => Response;
+  oauthInteractiveRequests: number;
   closedWithBearer: string | null;
   changedCatalog: boolean;
 }
@@ -242,6 +246,7 @@ function createHttpMcpServer() {
     resumeRequestId: 0,
     resumedEventId: null,
     oauthRefreshes: 0,
+    oauthInteractiveRequests: 0,
     closedWithBearer: null,
     changedCatalog: false,
   };
@@ -290,12 +295,17 @@ function createHttpMcpServer() {
         state.closedWithBearer = req.headers.get("authorization");
         return new Response(null, { status: 204 });
       }
+      if (url.pathname === "/register" || url.pathname === "/authorize") {
+        state.oauthInteractiveRequests++;
+        return new Response(null, { status: 404 });
+      }
       if (req.method === "POST" && url.pathname === "/oauth/token") {
         const form = new URLSearchParams(await req.text());
         if (form.get("grant_type") !== "refresh_token" || form.get("refresh_token") !== "refresh-fixture") {
           return Response.json({ error: "invalid_grant" }, { status: 400 });
         }
         state.oauthRefreshes++;
+        if (state.oauthRefresh) return state.oauthRefresh(form);
         return Response.json({ access_token: "e2e-token", token_type: "Bearer", refresh_token: "rotated-fixture", expires_in: 3600 });
       }
       if (req.method !== "POST") return new Response("method not allowed", { status: 405 });
@@ -3015,9 +3025,144 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
     }
 
     for (const fixture of [
+      { name: "#24196 refreshes a rejected token", mode: "retry" },
+      { name: "#24197 refreshes a token about to expire", mode: "expire" },
+      { name: "#24199 does not register a missing client during refresh", mode: "no-client" },
+      { name: "#24200 clears a rejected client and tokens, preserving pending sign-in", mode: "invalid-client" },
+      { name: "#24201 refreshes with the client concurrently saved during rejection", mode: "new-client" },
+      { name: "#24202 preserves tokens and pending sign-in after an OAuth server error", mode: "server-error" },
+      { name: "#24203 preserves tokens and pending sign-in after a network error", mode: "network-error" },
+    ]) {
+      await runScenario(`HTTP MCP OAuth provider: ${fixture.name}`, async env => {
+        const dir = join(env.agentDir, "mcp-oauth");
+        mkdirSync(dir, { recursive: true });
+        const path = join(dir, "auth.json");
+        const resource = `${httpMcp.url}/mcp-auth`;
+        let disconnected = 0;
+        const brokenEndpoint = fixture.mode === "network-error" ? createServer(socket => {
+          disconnected++;
+          socket.destroy();
+        }) : undefined;
+        try {
+          if (brokenEndpoint) {
+            brokenEndpoint.listen(0, "127.0.0.1");
+            await once(brokenEndpoint, "listening");
+          }
+          const brokenAddress = brokenEndpoint?.address();
+          const tokenEndpoint = brokenAddress && typeof brokenAddress !== "string"
+            ? `http://127.0.0.1:${brokenAddress.port}/token` : `${httpMcp.url}/oauth/token`;
+          const initial = {
+            serverUrl: resource,
+            tokens: { access_token: "rejected-token", token_type: "Bearer", refresh_token: "refresh-fixture" },
+            tokensExpireAt: Date.now() + (fixture.mode === "expire" ? 2000 : 3_600_000),
+            oauthState: "pending-state",
+            codeVerifier: "pending-verifier",
+            clientInformation: fixture.mode === "no-client" ? undefined
+              : { client_id: "fixture-client", token_endpoint_auth_method: "none" },
+            discovery: {
+              authorizationServerUrl: httpMcp.url,
+              authorizationServerMetadata: {
+                issuer: httpMcp.url, authorization_endpoint: `${httpMcp.url}/authorize`,
+                token_endpoint: tokenEndpoint, registration_endpoint: `${httpMcp.url}/register`,
+                response_types_supported: ["code"],
+              },
+            },
+          };
+          writeFileSync(path, JSON.stringify(initial), { mode: 0o600 });
+          const clients: Array<string | null> = [];
+          httpMcp.state.authHeaders.length = 0;
+          httpMcp.state.oauthInteractiveRequests = 0;
+          httpMcp.state.oauthRefresh = form => {
+            clients.push(form.get("client_id"));
+            if (fixture.mode === "invalid-client") return Response.json({ error: "invalid_client" }, { status: 401 });
+            if (fixture.mode === "server-error") return Response.json({ error: "server_error" }, { status: 500 });
+            if (fixture.mode === "new-client" && clients.length === 1) {
+              writeFileSync(path, JSON.stringify({
+                ...initial, clientInformation: { ...initial.clientInformation, client_id: "client-new" },
+              }));
+              return Response.json({ error: "invalid_client" }, { status: 401 });
+            }
+            return Response.json({ access_token: "e2e-token", token_type: "Bearer", refresh_token: "rotated-fixture" });
+          };
+          writeMcpConfig(env, { mcpServers: { auth: { url: resource, exposure: "direct", headers: { "x-api-key": "e2e-key" } } } });
+          const res = await runJson(env, []);
+          assert(res.code === 0 && res.reqs.length > 0, res.stderr);
+          const saved = JSON.parse(readFileSync(path, "utf8"));
+          const exposed = toolDefMap(res.reqs[0]).has("mcp__auth__auth_echo");
+          assert(saved.oauthState === initial.oauthState && saved.codeVerifier === initial.codeVerifier, "pending authorization was changed");
+          assert(httpMcp.state.oauthInteractiveRequests === 0, "a background refresh attempted interactive sign-in");
+          if (fixture.mode === "retry" || fixture.mode === "expire" || fixture.mode === "new-client") {
+            assert(exposed && saved.tokens.access_token === "e2e-token", JSON.stringify(saved));
+            assert(JSON.stringify(clients) === JSON.stringify(fixture.mode === "new-client"
+              ? ["fixture-client", "client-new"] : ["fixture-client"]), JSON.stringify(clients));
+            const first = httpMcp.state.authHeaders[0];
+            assert(first?.authorization === (fixture.mode === "expire" ? "Bearer e2e-token" : "Bearer rejected-token"),
+              JSON.stringify(httpMcp.state.authHeaders));
+            if (fixture.mode === "new-client") assert(saved.clientInformation.client_id === "client-new", JSON.stringify(saved));
+          } else {
+            assert(!exposed, "a tool was exposed before authorization");
+            if (fixture.mode === "invalid-client") {
+              assert(clients.length === 1 && !saved.clientInformation && !saved.tokens, JSON.stringify(saved));
+            } else {
+              assert(saved.tokens.access_token === "rejected-token", JSON.stringify(saved));
+              if (fixture.mode === "no-client") assert(clients.length === 0 && !saved.clientInformation, JSON.stringify(saved));
+              if (fixture.mode === "server-error") assert(clients.length === 1, JSON.stringify(clients));
+              if (fixture.mode === "network-error") assert(disconnected > 0, "refresh never reached the disconnected endpoint");
+            }
+          }
+          return "verified the live retry and resulting credential file";
+        } finally {
+          httpMcp.state.oauthRefresh = undefined;
+          brokenEndpoint?.close();
+        }
+      });
+    }
+
+    await runScenario("MCP naming: #24277 normalizes the namespace prefix", async env => {
+      const server = createStdioMcpServerScript(env.root);
+      const entry = { command: process.execPath, args: [server], allowedTools: ["echo"], exposure: "codemode" };
+      writeMcpConfig(env, { mcpServers: {
+        "my-server": entry,
+        docs: entry,
+      } });
+      mock.setTurns([{ toolCalls: [{ id: "namespace", name: "codemode", args: { code: `
+        const docs = await describeNamespace("docs");
+        const hyphenated = await describeNamespace("my-server");
+        const underscored = await describeNamespace("my_server");
+        return {
+          docs: docs.name,
+          same: hyphenated.name === underscored.name,
+          tools: hyphenated.tools
+        };
+      ` } }] }, { text: "done" }]);
+      const res = await runJson(env, []);
+      assert(res.code === 0 && res.reqs.length > 0, res.stderr);
+      const described = res.ends.get("namespace");
+      assert(described && !described.isError, JSON.stringify(described));
+      const result = JSON.parse(described.text.slice(described.text.indexOf("{")));
+      assert(result.docs === "docs" && result.same && result.tools.includes("mcp__my_server__echo"), described.text);
+      return "both namespace spellings resolve to the normalized tool prefix";
+    });
+
+    for (const fixture of [
       { name: "browser callback and persisted tokens" },
+      { name: "#24264 completes sign-in on the loopback callback", callbackUrl: "http://127.0.0.1/callback", registration: true },
+      { name: "#24198 a pending sign-in completes after the old refresh fails", paste: true, revokedGrant: true },
       { name: "default dynamic registration metadata", registration: true },
       { name: "pasted redirect reaches the same token exchange", paste: true },
+      { name: "#24265 rejects a browser callback on the shared path", callbackUrl: "http://127.0.0.1/oauth/callback/server-id", wrongCallback: true },
+      { name: "#24267 empty paste cancels the callback wait", paste: true, pasted: "empty", error: "was cancelled" },
+      { name: "#24268 pasted callback retains the issuer", paste: true, issuer: true },
+      { name: "#24269 rejects a pasted callback with another state", paste: true, pasted: "state", error: "belongs to a different sign-in" },
+      { name: "rejects a pasted callback with another path", paste: true, pasted: "path", error: "does not match this sign-in's redirect URI" },
+      { name: "rejects a pasted authorization error", paste: true, pasted: "error", error: "access_denied" },
+      { name: "rejects a pasted value that is not a full redirect URL", paste: true, pasted: "partial", error: "Expected the full redirect URL" },
+      { name: "#24292 closes while the browser has an idle connection", idleSocket: true },
+      { name: "#24320 a busy refresh lock falls back to the browser", lock: "busy" },
+      { name: "#24321 an unavailable refresh lock stops sign-in", lock: "unavailable" },
+      { name: "#24340 timeout while waiting for another process's refresh lock", lock: "cancel" },
+      { name: "explicit CIMD fails before registration when no document is available", requireCimd: true },
+      { name: "#24319 persists a refresh under the store lock", lockedRefresh: true },
       { name: "configured dynamic client name", clientName: "Fixture client" },
       { name: "explicit scope", scope: "issues:read" },
       { name: "configured callback path gets an ephemeral port", callbackUrl: "http://127.0.0.1/oauth/done" },
@@ -3039,6 +3184,12 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
         const closed: string[] = [];
         let discoveryStarted = false;
         let pasteRedirect: URL | undefined;
+        let callbackReply: { status: number; contentType: string | null; body: string } | undefined;
+        let idleConnection: ReturnType<typeof createConnection> | undefined;
+        let idleClosed: Promise<unknown> | undefined;
+        let refreshLockHeld = false;
+        const stateFile = join(env.agentDir, "mcp-oauth", "issues.json");
+        const lockPath = stateFile + ".refresh.lock";
         let active = "access-one";
         const hold = async () => {
           await Bun.sleep(2000);
@@ -3056,7 +3207,8 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
               if (fixture.stall === "discovery") return hold();
               return Response.json({ issuer: base, authorization_endpoint: `${base}/authorize`,
                 token_endpoint: `${base}/token`, registration_endpoint: `${base}/register`,
-                response_types_supported: ["code"], code_challenge_methods_supported: ["S256"] });
+                response_types_supported: ["code"], code_challenge_methods_supported: ["S256"],
+                authorization_response_iss_parameter_supported: fixture.issuer ?? false });
             case "/register": {
               const metadata = await req.json();
               registrations.push(metadata);
@@ -3068,9 +3220,21 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
               const redirect = new URL(url.searchParams.get("redirect_uri")!);
               redirect.searchParams.set("code", "fixture-code");
               redirect.searchParams.set("state", url.searchParams.get("state")!);
+              if (fixture.issuer) redirect.searchParams.set("iss", base);
               if (fixture.paste) {
                 pasteRedirect = redirect;
                 return new Response("copy this redirect");
+              }
+              if (fixture.wrongCallback) {
+                redirect.pathname = "/oauth/callback";
+                const reply = await fetch(redirect, { signal: AbortSignal.timeout(2500) });
+                callbackReply = { status: reply.status, contentType: reply.headers.get("content-type"), body: await reply.text() };
+                return new Response("callback submitted");
+              }
+              if (fixture.idleSocket) {
+                idleConnection = createConnection({ host: redirect.hostname, port: Number(redirect.port) });
+                idleClosed = once(idleConnection, "close");
+                await once(idleConnection, "connect");
               }
               return Response.redirect(redirect);
             }
@@ -3078,7 +3242,11 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
               const params = new URLSearchParams(await req.text());
               grants.push(params);
               if (fixture.stall === "token") return hold();
-              if (params.get("grant_type") === "refresh_token") active = "access-two";
+              if (params.get("grant_type") === "refresh_token") {
+                if (fixture.revokedGrant) return Response.json({ error: "invalid_grant" }, { status: 400 });
+                refreshLockHeld = existsSync(lockPath);
+                active = "access-two";
+              }
               return Response.json({ access_token: active, refresh_token: "refresh-fixture", token_type: "Bearer", expires_in: 3600 });
             }
             case "/mcp": {
@@ -3120,9 +3288,36 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
         const callback = port ? `http://localhost:${port}/oauth/done` : fixture.callbackUrl;
         writeMcpConfig(env, { mcpServers: { issues: { url: resource, exposure: "direct", oauth: {
           clientName: fixture.clientName, scope: fixture.scope, clientId: fixture.clientId, callbackUrl: callback,
+          clientRegistration: fixture.requireCimd ? "cimd" : undefined,
         } } } });
         try {
-          const args = ["mcp", "login", "issues", "--timeout", fixture.stall ? "0.5" : "5"];
+          if (fixture.lock) {
+            mkdirSync(join(env.agentDir, "mcp-oauth"), { recursive: true });
+            if (fixture.lock === "unavailable") {
+              // A path with no writable parent fails the lock operation before any discovery.
+              rmSync(join(env.agentDir, "mcp-oauth"), { recursive: true });
+              writeFileSync(join(env.agentDir, "mcp-oauth"), "not a directory");
+            } else {
+              writeFileSync(lockPath, "other process");
+              writeFileSync(stateFile, JSON.stringify({
+                serverUrl: resource,
+                clientInformation: { client_id: "stored-client", redirect_uris: ["http://127.0.0.1:1/callback"] },
+                tokens: { access_token: "saved-access", refresh_token: "saved-refresh", token_type: "Bearer" },
+                discovery: {
+                  authorizationServerUrl: server.url.origin,
+                  authorizationServerMetadata: {
+                    issuer: server.url.origin,
+                    authorization_endpoint: new URL("/authorize", server.url).href,
+                    token_endpoint: new URL("/token", server.url).href,
+                    registration_endpoint: new URL("/register", server.url).href,
+                    response_types_supported: ["code"],
+                  },
+                },
+              }), { mode: 0o600 });
+            }
+          }
+          const timeout = fixture.stall || fixture.lock === "cancel" ? "0.5" : fixture.lock === "busy" ? "10" : "5";
+          const args = ["mcp", "login", "issues", "--timeout", timeout];
           const login = await (async () => {
             if (!fixture.paste) return runMito(bin, args, env);
             const proc = Bun.spawn([bin, ...args], { cwd: env.cwd, env: env.env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
@@ -3134,7 +3329,31 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
                 await Bun.sleep(20);
               }
               assert(pasteRedirect, "browser did not return a redirect to paste");
-              proc.stdin.write(pasteRedirect.href + "\n");
+              if (fixture.revokedGrant) {
+                const pending = JSON.parse(readFileSync(stateFile, "utf8"));
+                assert(pending.oauthState && pending.codeVerifier, "pending authorization was not persisted");
+                writeFileSync(stateFile, JSON.stringify({
+                  ...pending,
+                  tokens: { access_token: "rejected-token", refresh_token: "revoked-fixture", token_type: "Bearer" },
+                }));
+                const failedRefresh = await runJson(env, []);
+                assert(failedRefresh.code === 0 && grants.length === 1 && grants[0].get("grant_type") === "refresh_token",
+                  JSON.stringify(grants));
+                const after = JSON.parse(readFileSync(stateFile, "utf8"));
+                assert(after.oauthState === pending.oauthState && after.codeVerifier === pending.codeVerifier,
+                  "failed refresh invalidated the pending sign-in");
+                assert(!after.tokens && registrations.length === 1, JSON.stringify(after));
+              }
+              if (fixture.pasted === "state") pasteRedirect.searchParams.set("state", "other-sign-in");
+              if (fixture.pasted === "path") pasteRedirect.pathname += "/other";
+              if (fixture.pasted === "error") {
+                pasteRedirect.searchParams.delete("code");
+                pasteRedirect.searchParams.set("error", "access_denied");
+              }
+              const pasted = fixture.pasted === "empty" ? "  "
+                : fixture.pasted === "partial" ? "code=fixture-code"
+                  : ` ${pasteRedirect.href} `;
+              proc.stdin.write(pasted + "\n");
               proc.stdin.end();
               return { code: await proc.exited, stdout: await stdout, stderr: await stderr, ms: performance.now() - started };
             } finally {
@@ -3142,6 +3361,24 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
               await proc.exited;
             }
           })();
+          if (fixture.error || fixture.wrongCallback || fixture.lock === "unavailable" || fixture.lock === "cancel" || fixture.requireCimd) {
+            assert(login.code === 1 && grants.length === 0, JSON.stringify(login));
+            if (fixture.error) assert(login.stderr.includes(fixture.error), login.stderr);
+            if (fixture.wrongCallback) {
+              assert(callbackReply?.status === 400 && callbackReply.contentType === "text/html; charset=utf-8"
+                && callbackReply.body.includes("Unexpected redirect URI"), JSON.stringify(callbackReply));
+              assert(login.stderr.includes("arrived on another redirect URI"), login.stderr);
+            }
+            if (fixture.lock === "unavailable") assert(login.stderr.includes("failed to acquire OAuth refresh lock"), login.stderr);
+            if (fixture.lock === "cancel") {
+              assert(login.ms < 1500 && login.stderr.includes("not completed within 0.5s"), JSON.stringify(login));
+              assert(readFileSync(lockPath, "utf8") === "other process", "cancellation removed the held lock");
+              assert(JSON.parse(readFileSync(stateFile, "utf8")).tokens.access_token === "saved-access", "cancellation changed the saved access token");
+            }
+            if (fixture.lock) assert(!discoveryStarted && opened.length === 0, JSON.stringify(opened));
+            if (fixture.requireCimd) assert(discoveryStarted && opened.length === 0 && registrations.length === 0, JSON.stringify(login));
+            return "sign-in ended before token exchange";
+          }
           if (fixture.stall) {
             assert(login.code === 1 && login.ms < 1500 && login.stderr.includes("not completed within 0.5s"), JSON.stringify(login));
             assert(discoveryStarted && (fixture.stall === "discovery" ? opened.length === 0 : opened.length === 1), JSON.stringify(opened));
@@ -3151,21 +3388,44 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
           }
           assert(login.code === 0 && login.stdout.includes('Signed in to MCP server "issues"'), JSON.stringify(login));
           const store = join(env.agentDir, "mcp-auth.json");
-          const stateFile = join(env.agentDir, "mcp-oauth", "issues.json");
           assert(readFileSync(store, "utf8").includes("access-one"), "shared OAuth store omitted the completed authorization");
-          assert(opened.length === 1 && grants.length === 1 && grants[0].get("code") === "fixture-code", "missing callback exchange");
+          const exchange = grants.at(-1);
+          assert(opened.length === 1 && grants.length === (fixture.revokedGrant ? 2 : 1)
+            && exchange?.get("code") === "fixture-code", "missing callback exchange");
           const redirect = opened[0].searchParams.get("redirect_uri");
-          assert(redirect && grants[0].get("redirect_uri") === redirect, JSON.stringify(grants[0]));
+          assert(redirect && exchange.get("redirect_uri") === redirect, JSON.stringify(exchange));
           if (fixture.registration || fixture.clientName) {
             assert(registrations.length === 1 && registrations[0].application_type === "native"
-              && registrations[0].client_name === (fixture.clientName ?? "pi"), JSON.stringify(registrations));
+              && registrations[0].client_name === (fixture.clientName ?? "pi")
+              && JSON.stringify(registrations[0].redirect_uris) === JSON.stringify([redirect]), JSON.stringify(registrations));
           }
           if (fixture.clientId) {
             assert(registrations.length === 0 && opened[0].searchParams.get("client_id") === fixture.clientId, "static client was not used");
           }
           if (fixture.scope) assert(opened[0].searchParams.get("scope") === fixture.scope, opened[0].href);
-          if (fixture.callbackUrl) assert(/^http:\/\/127\.0\.0\.1:\d+\/oauth\/done$/.test(redirect), redirect);
+          if (fixture.callbackUrl) {
+            const callbackTarget = new URL(redirect);
+            assert(callbackTarget.hostname === "127.0.0.1" && callbackTarget.port.length > 0
+              && callbackTarget.pathname === new URL(fixture.callbackUrl).pathname, redirect);
+          }
           if (port) assert(redirect === callback, redirect);
+          if (fixture.idleSocket) {
+            assert(idleClosed, "the browser did not open the unused connection");
+            assert(await Promise.race([idleClosed.then(() => true), Bun.sleep(2000).then(() => false)]),
+              "callback shutdown left the unused connection open");
+          }
+          if (fixture.lock === "busy") {
+            assert(login.ms >= 5000 && readFileSync(lockPath, "utf8") === "other process", JSON.stringify(login));
+            assert(grants.map(grant => grant.get("grant_type")).join(",") === "authorization_code", JSON.stringify(grants));
+          }
+          if (fixture.lockedRefresh) {
+            const refresh = await runMito(bin, args, env);
+            assert(refresh.code === 0 && opened.length === 1 && registrations.length === 1, JSON.stringify(refresh));
+            assert(grants.map(grant => grant.get("grant_type")).join(",") === "authorization_code,refresh_token", JSON.stringify(grants));
+            assert(grants.at(-1)?.get("client_id") === "dynamic-client", JSON.stringify(grants));
+            assert(refreshLockHeld && !existsSync(lockPath), "refresh did not acquire and release the store lock");
+            assert(JSON.parse(readFileSync(stateFile, "utf8")).tokens.access_token === "access-two", "refresh was not persisted");
+          }
           if (fixture.nextTurn) {
             if (fixture.expire) {
               const state = JSON.parse(readFileSync(stateFile, "utf8"));
@@ -3185,7 +3445,10 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
             assert(!list.stdout.includes("whoami"), list.stdout);
           }
           return "verified the live authorization exchange and its persisted state";
-        } finally { server.stop(true); }
+        } finally {
+          idleConnection?.destroy();
+          server.stop(true);
+        }
       });
     }
 
