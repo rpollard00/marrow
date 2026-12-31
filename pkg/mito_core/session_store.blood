@@ -1407,6 +1407,21 @@ priv fn open_file_impl(
         }
         fail .Malformed { line: 1u64, detail: "Session file is not a valid pi session: $path" }
     }
+    // Imported edits have the same role constraints as edits appended locally.
+    let block_targets = Set.new<str>()
+    for e in entries {
+        if e.payload is .Message { message: .Assistant { .. } } || e.payload is .Message { message: .ToolResult { .. } } {
+            block_targets.insert(e.id.clone())
+        }
+    }
+    for i in 0..entries.len() {
+        if entries[i].payload is .ContextEdit { target_id, replacement: .Some(.Text { text }) } && block_targets.contains(target_id) {
+            entries[i].payload = .ContextEdit {
+                target_id: target_id.clone(),
+                replacement: .Some(.Blocks { blocks: [.Text { text: text.clone() }] }),
+            }
+        }
+    }
     let migrated = hdr.version < SESSION_VERSION
     if migrated {
         migrate_session_entries(mut hdr, mut entries)
@@ -1717,9 +1732,20 @@ priv fn apply_first_kept_entry_indices(
 /// - Upgrades `header.version` to `SESSION_VERSION` (3).
 pub fn migrate_session_entries(mut header: SessionHeader, mut entries: Vec<SessionEntry>) -> () {
     let prev_id: Option<str> = .None
+    let reserved = Set.new<str>()
+    for entry in entries {
+        if !entry.id.is_empty() { reserved.insert(entry.id.clone()) }
+    }
     for i in 0..entries.len() {
         if entries[i].id.is_empty() {
-            let new_id = "mig${i + 1u64}"
+            // Stable on read-only opens and unique even for partially migrated transcripts.
+            let new_id = loop (nonce: u64 = 0u64) {
+                let seed = std.bytes.of_str("${header.id}:$i:$nonce")
+                let digest = std.crypto.sha256(seed.view_of())
+                let candidate = std.enc.hex_str(digest[0u64..4u64])
+                if reserved.insert(candidate.clone()) { break candidate }
+                continue(nonce + 1u64)
+            }
             entries[i].id = new_id.clone()
             entries[i].parent_id = prev_id.clone()
             if entries[i].payload is .Unknown { entry_type, raw_json } {
@@ -2728,6 +2754,10 @@ pub fn fork_session_to_file(
     let .Some(target_entry) = find_entry(store.entries, entry_id) else {
         fail .NotFound { id: entry_id.clone() }
     }
+    let dir = (try std.path.parent_in(std.path.host_flavor(), new_path)).ok() ?? "."
+    if (try validate_fork_target_session_id(dir, new_id, store.header.cwd)) is .Err(err) {
+        fail .Io { detail: format_session_runtime_error(err) }
+    }
     let extracted_text: Option<str> = .None
     let copy_leaf: Option<str> = .Some(entry_id.clone())
     if target_entry.payload is .Message { message: .User { msg } } {
@@ -3573,7 +3603,16 @@ priv fn entry_role_and_preview(e: SessionEntry) -> (str, str) {
                 }
             }
             .Assistant { msg } => ("assistant", msg.text_concat().trim().clone())
-            .ToolResult { msg } => ("toolResult", msg.tool_name.clone())
+            .ToolResult { msg } => {
+                let label = if format_mcp_tool_label(msg.tool_name, "{}") is .Some(mcp) {
+                    mcp
+                } else if tool_of_agent(msg.tool_name) is .Some(parsed) {
+                    "${parsed.kind_agent}/${parsed.verb}"
+                } else {
+                    msg.tool_name.clone()
+                }
+                ("toolResult", label)
+            }
         }
         .ModelChange { provider, model_id } => ("model_change", "$provider/$model_id")
         .ThinkingLevelChange { thinking_level } => ("thinking_level_change", marrow.mito_ai.ThinkingLevel.as_str(thinking_level))
@@ -3685,7 +3724,28 @@ pub fn build_session_tree(store: SessionStore) -> Vec<TreeNode> {
         }
         let (role, preview) = entry_role_and_preview(e)
         if e.payload is .Message { message: .ToolResult { msg } } {
-            if msg.tool_name == "read" {
+            if msg.tool_name == "bash" || msg.tool_name == "write" || msg.tool_name == "edit" {
+                let pair = tool_calls.lookup(msg.tool_call_id)
+                let args = match pair { .Some(tc) => tc.1, .None => "{}" }
+                let outcome = marrow.mito_tools.ToolOutcome { content: msg.content.clone(), is_error: msg.is_error }
+                let call = marrow.mito_tools.ToolCardCall.from_outcome(msg.tool_name, args, outcome)
+                let label = marrow.mito_tools.describe_tool_call(call)
+                preview = marrow.mito_tools.render_tools_message(label.verb)
+                if pair.is_none() && msg.tool_call_id.contains("/") {
+                    if tool_calls.lookup(nested_root_call_id(msg.tool_call_id)) is .Some(root) {
+                        preview = "${root.0} / ${msg.tool_name}"
+                    }
+                }
+                if msg.is_error {
+                    let output = outcome.text_concat()
+                    for part in marrow.mito_tools.output_parts(output) {
+                        if part is .Path { text, .. } {
+                            preview.push(" ($text)")
+                            break
+                        }
+                    }
+                }
+            } else if msg.tool_name == "read" {
                 if tool_calls.lookup(msg.tool_call_id) is .Some(tc_pair) {
                     let target = format_read_call_target(tc_pair.1)
                     if !target.is_empty() {
@@ -3996,8 +4056,7 @@ pub fn should_compact(
     reserve_tokens: u64
 ) -> bool {
     if !enabled { return false }
-    let threshold = if context_window > reserve_tokens { context_window - reserve_tokens } else { 0u64 }
-    context_tokens > threshold
+    reserve_tokens > context_window || context_tokens > context_window - reserve_tokens
 }
 
 @derive(Eq, Show, Copy)
@@ -4081,37 +4140,18 @@ pub fn find_cut_point(
         return CutPointResult { first_kept_entry_index: start_index }
     }
 
-    let cut_entry = entries[cut_index]
-    if is_turn_start_entry(cut_entry) {
-        return CutPointResult {
-            first_kept_entry_index: cut_index,
-            turn_start_index: .None,
-            is_split_turn: false,
-        }
-    }
+    let turn_start_index = split_turn_start(entries, start_index, cut_index)
+    CutPointResult { first_kept_entry_index: cut_index, turn_start_index, is_split_turn: turn_start_index.is_some() }
+}
 
-    // Cutting mid-turn (at an assistant message): find the turn start before `cut_index`.
-    let turn_start: Option<u64> = .None
+priv fn split_turn_start(entries: Vec<SessionEntry>, start_index: u64, cut_index: u64) -> Option<u64> {
+    if !(entries[cut_index].payload is .Message { message: .Assistant { .. } }) { return .None }
     let k = cut_index
     while k > start_index {
-        k = k - 1u64
-        if is_turn_start_entry(entries[k]) {
-            turn_start = .Some(k)
-            break
-        }
+        k -= 1u64
+        if is_turn_start_entry(entries[k]) { return .Some(k) }
     }
-    match turn_start {
-        .Some(ts) => CutPointResult {
-            first_kept_entry_index: cut_index,
-            turn_start_index: .Some(ts),
-            is_split_turn: true,
-        }
-        .None => CutPointResult {
-            first_kept_entry_index: cut_index,
-            turn_start_index: .None,
-            is_split_turn: false,
-        }
-    }
+    .None
 }
 
 @derive(Eq, Show)
@@ -5420,7 +5460,9 @@ priv fn extract_xml_attr(tag: str, attr: str) -> str {
     if (try tag.find(needle)) is .Ok(pos) {
         let start = pos + needle.len()
         if (try tag.find_from("\"", start)) is .Ok(endp) {
-            return tag[start..endp].clone()
+            let decoded = std.bytes.Bytes.new()
+            html.decode_entities_into(tag[start..endp], .Data, mut decoded)
+            return decoded.into_str_lossy()
         }
     }
     ""

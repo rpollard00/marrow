@@ -1349,6 +1349,7 @@ pub fn SessionEngine.new(config: EngineConfig, store: SessionStore) -> SessionEn
         config: config.clone(),
         store: store.clone(),
     };
+    eng.set_tools(config.tools)
     // SystemMessage sections with empty text are invisible to render/wire prompts; the live
     // CLI builder rides env-resolved cache settings there so pure engine constructors keep
     // their zero-needs public signature.
@@ -1775,7 +1776,7 @@ pub fn SessionEngine.build_system_message_with_tools(
     let tool_guides: Map<str, Vec<str>> = Map.new()
     let extra_guidelines: Vec<str> = []
     for entry in eng.registered_tools {
-        if !eng.is_tool_permitted(entry.def.name) {
+        if !tool_names.contains(entry.def.name) {
             continue
         }
         if entry.prompt_snippet is .Some(snip) && !snip.trim().is_empty() {
@@ -2593,6 +2594,24 @@ priv enum LlmSummaryOutcome {
     Failed { detail: str }
 }
 
+priv fn summarize_split_turn(cfg: EngineConfig, prep: CompactionPreparation, focus: Option<str>) -> LlmSummaryOutcome
+    needs { marrow.mito_ai.LlmTransport, marrow.mito_ai.AbortSignal }
+{
+    let opts = SummarizationOptions {
+        api_key: cfg.api_key.clone(),
+        thinking_level: cfg.thinking,
+        custom_instructions: focus.clone(),
+    }
+    let seq = 0u64
+    provide { NoopCompactionEventSink } {
+        match try compact_preparation(prep, cfg.model, opts, mut seq) {
+            .Ok(result) => .Summary { text: result.text.clone(), usage: result.usage }
+            .Err(.Ai { err: .Cancelled }) => .Cancelled
+            .Err(err) => .Failed { detail: format_engine_error(err) }
+        }
+    }
+}
+
 priv fn request_llm_summary_outcome(
     cfg: EngineConfig,
     instruction: str,
@@ -2843,7 +2862,19 @@ pub fn SessionEngine.compact_with_llm_live_abortable(
         .Some(ci) if !ci.trim().is_empty() => "$base_instruction\n\nAdditional focus: ${ci.trim()}"
         _ => base_instruction.clone()
     }
-    let (summary, usage) = match request_llm_summary_outcome(eng.config, instruction, extractive) {
+    let turn_start = split_turn_start(active, 0u64, split_idx)
+    let outcome = if turn_start is .Some(start) {
+        summarize_split_turn(eng.config, CompactionPreparation {
+            first_kept_entry_id: first_kept.clone(),
+            messages_to_summarize: active.slice(0u64, start),
+            turn_prefix_messages: active.slice(start, split_idx),
+            is_split_turn: true,
+            previous_summary: prev_summary.clone(),
+        }, custom_instructions)
+    } else {
+        request_llm_summary_outcome(eng.config, instruction, extractive)
+    }
+    let (summary, usage) = match outcome {
         .Summary { text, usage } => (text, usage)
         .Cancelled => {
             eng.last_compaction_aborted = true
@@ -4533,7 +4564,18 @@ priv fn attempt_recovery_compaction(
         emit_session_event_live(mut events, .CompactionEnd { summary: "Compaction aborted", kept_entries: 0u64 })
         return false
     }
-    let summary = match request_llm_summary_outcome(eng.config, "Summarize the earlier conversation concisely.", transcript) {
+    // An omitted response is a synthetic recovery anchor, not a retained turn.
+    let omitted_anchor = for entry in branch {
+        if entry.payload is .ContextEdit { target_id, replacement: .None } && target_id == prep.first_kept_entry_id {
+            break true
+        }
+    } else { false }
+    let outcome = if prep.is_split_turn && !omitted_anchor && !prep.turn_prefix_messages.is_empty() {
+        summarize_split_turn(eng.config, prep, .None)
+    } else {
+        request_llm_summary_outcome(eng.config, "Summarize the earlier conversation concisely.", transcript)
+    }
+    let summary = match outcome {
         .Summary { text, usage } => {
             add_usage(mut eng.total_usage, usage)
             text
@@ -6068,12 +6110,12 @@ pub fn SessionEngine.init_baseline(
     timestamp_ms: i64 = 0
 ) -> () {
     eng.config.system = marrow.mito_ai.SystemMessage.plain(system_prompt)
-    eng.config.tools = tools.clone()
-    eng.declared_tools = tools.clone()
-    if !system_prompt.is_empty() || !tools.is_empty() {
+    eng.set_tools(tools)
+    eng.declared_tools = eng.config.tools.clone()
+    if !system_prompt.is_empty() || !eng.config.tools.is_empty() {
         let baseline = PendingSystemUpdate {
             content: system_prompt.clone(),
-            tools_added: tools.clone(),
+            tools_added: eng.declared_tools.clone(),
             timestamp_ms,
         }
         eng.baseline_system = .Some(baseline.clone())
@@ -6222,9 +6264,7 @@ pub fn SessionEngine.set_thinking_level(mut eng: SessionEngine, level: marrow.mi
 }
 
 pub fn SessionEngine.set_tools(mut eng: SessionEngine, tools: Vec<marrow.mito_ai.ToolDef>) -> () {
-    let copied: Vec<marrow.mito_ai.ToolDef> = []
-    for td in tools { copied.push(td.clone()) }
-    eng.config.tools = copied
+    eng.config.tools = permitted_session_tools(eng, tools)
 }
 
 pub fn SessionEngine.replace_messages(mut eng: SessionEngine, messages: Vec<marrow.mito_ai.Message>) -> () {
@@ -6468,9 +6508,14 @@ priv fn validate_summary_response(msg: marrow.mito_ai.AssistantMessage, is_turn_
         }
     }
     if msg.stop_reason == .Length {
-        fail .NothingToCompact { detail: "Summarization generation hit the token cap" }
+        let phase = if is_turn_prefix { "Turn prefix summarization" } else { "Summarization" }
+        fail .NothingToCompact { detail: "$phase generation hit the token cap" }
     }
-    msg.text_concat()
+    let text = msg.text_concat()
+    if text.trim().is_empty() {
+        fail .NothingToCompact { detail: "Summarization failed: empty summary response" }
+    }
+    text
 }
 
 priv fn entries_to_messages(entries: Vec<SessionEntry>) -> Vec<marrow.mito_ai.Message> {
@@ -6575,10 +6620,8 @@ pub fn compact_preparation(
         let tp_msg = complete_summarization(model, "Summarize the turn prefix.", user_prompt, opts, routing_seq)?
         let tp_text = validate_summary_response(tp_msg, true)?
         add_usage(mut total_usage, tp_msg.usage)
-        let combined = match history_summary {
-            .Some(hs) if !hs.trim().is_empty() => "$hs\n\n$tp_text"
-            _ => tp_text
-        }
+        let history = history_summary ?? "No prior history."
+        let combined = "$history\n\n---\n\n**Turn Context (split turn):**\n\n$tp_text"
         return SummaryResult { text: combined, usage: total_usage }
     }
 
