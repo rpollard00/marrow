@@ -5537,6 +5537,140 @@ if (args[0] === "view") {
     }
 
 
+    // Pi's exec.test.ts contracts through the extension API and real subprocesses.
+    async function checkExtensionExec(ie: IsolatedEnv, body: string) {
+      const ext = join(ie.root, "exec-probe.js");
+      writeText(ext, `
+        import { deepStrictEqual, match, notStrictEqual, ok } from "node:assert/strict";
+        import { constants } from "node:buffer";
+        import { writeFileSync } from "node:fs";
+        export default pi => pi.registerCommand("exec-probe", {
+          async handler() {
+            const exec = (source, options) => pi.exec(process.execPath, ["-e", source], options);
+            const success = { stdout: "", stderr: "", code: 0, killed: false, truncated: false };
+            const idle = "setInterval(() => {}, 1000)";
+            ${body}
+            writeFileSync("exec-passed", "ok");
+          },
+        });
+      `);
+      await runExtensionCommands(ie, ext, "/exec-probe");
+      deepStrictEqual(readFileSync(join(ie.cwd, "exec-passed"), "utf8"), "ok");
+    }
+
+    const execCases = [
+      ["[#19529] pi.exec reports a spawn error in stderr", `
+        const { stderr, ...result } = await pi.exec("pi-command-that-does-not-exist-11085", []);
+        deepStrictEqual(result, { stdout: "", code: 1, killed: false, truncated: false });
+        match(stderr, /ENOENT/);
+      `],
+      ["[#19530] pi.exec leaves stderr empty for a silent failure", `
+        deepStrictEqual(await exec("process.exit(1)"), { ...success, code: 1 });
+      `],
+      ["[#19531] pi.exec accepts both maxBuffer boundaries", `
+        for (const maxBuffer of [0, constants.MAX_STRING_LENGTH]) {
+          deepStrictEqual(await exec("void 0", { maxBuffer }), success);
+        }
+      `],
+      ["[#19533] pi.exec terminates output at the combined stream cap", `
+        const result = await exec(
+          'process.stderr.write("e".repeat(600)); process.stdout.write("o".repeat(600)); setInterval(() => process.stdout.write("x".repeat(1000)), 10);',
+          { maxBuffer: 1000 },
+        );
+        deepStrictEqual([result.truncated, result.killed], [true, true]);
+        notStrictEqual(result.code, 0);
+        deepStrictEqual(Buffer.byteLength(result.stdout) + Buffer.byteLength(result.stderr), 1000);
+      `],
+      ["[#19534] pi.exec flushes incomplete UTF-8 at normal EOF", `
+        const result = await exec("process.stdout.write(Buffer.from([0xe2])); process.stderr.write(Buffer.from([0xf0]));");
+        deepStrictEqual(result, { ...success, stdout: "�", stderr: "�" });
+      `],
+      ["[#19535] pi.exec preserves output exactly at the byte cap", `
+        const result = await exec('process.stdout.write("a".repeat(1000))', { maxBuffer: 1000 });
+        deepStrictEqual(result, { ...success, stdout: "a".repeat(1000) });
+      `],
+      ["[#19536] pi.exec reports the SIGTERM exit status on timeout", `
+        const { code, killed, truncated } = await exec(idle, { timeout: 100 });
+        deepStrictEqual({ code, killed, truncated }, { code: 143, killed: true, truncated: false });
+      `],
+      ["[#19537] pi.exec reports the SIGTERM exit status on abort", `
+        const controller = new AbortController();
+        const abortTimer = setTimeout(() => controller.abort(), 100);
+        try {
+          const { code, killed, truncated } = await exec(idle, { signal: controller.signal });
+          deepStrictEqual({ code, killed, truncated }, { code: 143, killed: true, truncated: false });
+        } finally {
+          clearTimeout(abortTimer);
+        }
+      `],
+      ["pi.exec discards partial UTF-8 characters when either output stream is capped", `
+        for (const stream of ["stdout", "stderr"]) {
+          for (const [output, maxBuffer, expected] of [["€", 1, ""], ["a€🙂", 5, "a€"]]) {
+            const result = await exec("process." + stream + ".write(" + JSON.stringify(output) + ")", { maxBuffer });
+            deepStrictEqual([result[stream], result.truncated, result.killed], [expected, true, true]);
+            notStrictEqual(result.code, 0);
+            ok(Buffer.byteLength(result.stdout) + Buffer.byteLength(result.stderr) <= maxBuffer);
+          }
+        }
+      `],
+      ["pi.exec finishes after terminating a shell whose child is still writing", `
+        const { stdout, killed, truncated } = await pi.exec("sh", ["-c", "yes; echo done"], { maxBuffer: 1000 });
+        deepStrictEqual({ stdout, killed, truncated }, { stdout: "y\\n".repeat(500), killed: true, truncated: true });
+      `],
+      ["pi.exec escalates to SIGKILL when a subprocess ignores SIGTERM", `
+        const result = await exec('process.on("SIGTERM", () => {}); process.stdout.write("xx"); setInterval(() => {}, 1000);', { maxBuffer: 1 });
+        deepStrictEqual(result, { stdout: "x", stderr: "", code: 137, killed: true, truncated: true });
+      `],
+    ] as const;
+    for (const [title, body] of execCases) {
+      await isolated(title, ie => checkExtensionExec(ie, body));
+    }
+
+    await isolated("[#21654] cancelling tree navigation preserves the branch and allows the next prompt", async ie => {
+      const ext = join(ie.root, "cancel-tree.js");
+      writeText(ext, `
+        import { appendFileSync } from "node:fs";
+        export default pi => {
+          const log = value => appendFileSync("tree-hooks.jsonl", JSON.stringify(value) + "\\n");
+          pi.on("session_before_tree", (event, ctx) => {
+            log({ event: event.type, targetId: event.preparation.targetId });
+            setImmediate(() => ctx.ui.notify("Tree cancellation returned", "info"));
+            return { cancel: true };
+          });
+          pi.on("session_before_tree", () => log({ event: "second handler" }));
+          pi.on("session_tree", event => log({ event: event.type }));
+        };
+      `);
+      const trace = join(ie.cwd, "tree-hooks.jsonl");
+      server.reset("unexpected", (_req, index) => ({
+        text: ["FIRST_BRANCH_REPLY", "CURRENT_BRANCH_REPLY", "CANCELLATION_CONFIRMED"][index],
+      }));
+      await runTui(bin, ie, ["-e", ext], async tty => {
+        tty.write("SELECT_THIS_BRANCH\r");
+        await tty.waitFor("FIRST_BRANCH_REPLY");
+        tty.write("CURRENT_BRANCH_MESSAGE\r");
+        await tty.waitFor("CURRENT_BRANCH_REPLY");
+        tty.write("/tree\r");
+        await tty.waitFor("Session Tree");
+        tty.write("SELECT_THIS_BRANCH\r");
+        await tty.waitFor("Switch without summary");
+        tty.write("\r");
+        await tty.waitFor("Tree cancellation returned");
+        tty.write("\x01\x0bCHECK_CURRENT_BRANCH\r");
+        await tty.waitFor("CANCELLATION_CONFIRMED");
+      });
+      const events = readJsonLines(trace);
+      deepStrictEqual(events.map(event => event.event), ["session_before_tree"]);
+      assert(typeof events[0].targetId === "string" && events[0].targetId.length > 0, JSON.stringify(events));
+      deepStrictEqual(server.requests.map(req => allUserText(req)), [
+        "SELECT_THIS_BRANCH",
+        "SELECT_THIS_BRANCH\nCURRENT_BRANCH_MESSAGE",
+        "SELECT_THIS_BRANCH\nCURRENT_BRANCH_MESSAGE\nCHECK_CURRENT_BRANCH",
+      ]);
+      deepStrictEqual(server.requests[2].messages.filter(message => message.role === "assistant").map(msgContentText),
+        ["FIRST_BRANCH_REPLY", "CURRENT_BRANCH_REPLY"]);
+    });
+
   } finally {
     try {
       await gitDaemon?.stop();
