@@ -109,6 +109,7 @@ pub fn init_archive_store(db: marrow.cyto_sqlite.Db) -> ()
     "
     arch_exec_sql(db, ddl)?
     // Removal and restore retire marks, facts, invites and grants in this store.
+    init_pending_makes_store(db)?
     init_row_facts_table(db)?
     init_my_marks(db)?
     init_elevation_store(db)?
@@ -643,6 +644,7 @@ priv fn arch_archive_workspace_in_write(
         }
     }
     if sub_res is .Err(e) { fail map_sql_err(e) }
+    check_archive_with_inflight_makes(false, false, count_pending_made_in_subtree(db, sub_ids.view_of())?)?
 
     let thing_ids: Vec<str> = []
     let body_res: Result<(), marrow.cyto_sqlite.SqlError> = try {
@@ -1040,6 +1042,18 @@ priv fn arch_remove_workspace_in_write(db: marrow.cyto_sqlite.Db, workspace_id: 
     // Expiry can run between the cut and the sweep. Retire grants and
     // enqueue the named notices in the cut transaction, while names exist.
     retire_place_elevations(db, target_path, upper)?
+    let sub_ids: Vec<str> = []
+    let sel: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare("SELECT workspace_id FROM roam_arch_workspaces WHERE path_text >= ?1 AND path_text < ?2;")?
+        defer st.finalize()
+        st.bind_text(1, target_path)?
+        st.bind_text(2, upper)?
+        while st.step()? == .Row { sub_ids.push(st.col_text(0)?) }
+    }
+    if sel is .Err(e) { fail map_sql_err(e) }
+    let ids = std.json.encode(sub_ids)
+    if (try rehome_pending_makes(db, ids, .None)) is .Err(e) { fail map_sql_err(e) }
+    let _ = abort_pending_makes_batch(db, sub_ids.view_of())?
     if hold_sweep {
         let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
             let st = db.prepare("UPDATE roam_arch_workspaces SET cut_by = ?1 WHERE path_text >= ?2 AND path_text < ?3 AND cut_by = '';")?
@@ -1057,17 +1071,7 @@ priv fn arch_remove_workspace_in_write(db: marrow.cyto_sqlite.Db, workspace_id: 
         match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
         return
     }
-    let sub_ids: Vec<str> = []
-    let sel: Result<(), marrow.cyto_sqlite.SqlError> = try {
-        let st = db.prepare("SELECT workspace_id FROM roam_arch_workspaces WHERE path_text >= ?1 AND path_text < ?2;")?
-        defer st.finalize()
-        st.bind_text(1, target_path)?
-        st.bind_text(2, upper)?
-        while st.step()? == .Row { sub_ids.push(st.col_text(0)?) }
-    }
-    if sel is .Err(e) { fail map_sql_err(e) }
     let del: Result<(), marrow.cyto_sqlite.SqlError> = try {
-        let ids = std.json.encode(sub_ids)
         arch_retire_managed_groups(db, ids)?
         arch_delete_ids(db, "DELETE FROM roam_invites WHERE workspace_id IN (SELECT value FROM json_each(?1));", ids)?
         let things: Vec<str> = []
@@ -1282,6 +1286,8 @@ priv fn arch_retire_orphans(db: marrow.cyto_sqlite.Db, things: Vec<str>) -> ()
     while st.step()? == .Row { retired.push(st.col_text(0)?) }
     if retired.is_empty() { return }
     let ids = std.json.encode(retired)
+    arch_delete_ids(db, "DELETE FROM roam_pending_makes WHERE is_workspace=0 AND phase='made'
+        AND target_id IN (SELECT value FROM json_each(?1));", ids)?
     arch_delete_ids(db, "DELETE FROM roam_invites WHERE target_thing_id IN (SELECT value FROM json_each(?1));", ids)?
     arch_delete_ids(db, "DELETE FROM roam_arch_roles WHERE at_id IN (SELECT value FROM json_each(?1));", ids)?
     arch_delete_ids(db, "DELETE FROM roam_arch_switches WHERE item_key IN (SELECT 'thing:' || value FROM json_each(?1));", ids)?
@@ -1315,10 +1321,12 @@ priv fn arch_move_workspace_in_write(db: marrow.cyto_sqlite.Db, workspace_id: st
     if destination_archived_at != 0 {
         fail .Archived { entity: "workspace", id: to_parent_id.clone() }
     }
-    if workspace_id == DEFAULT_HOME_PLACE_ID || destination_is_leaf || new_parent_path.starts_with(old_path) {
+    if parent == to_parent_id && workspace_id != DEFAULT_HOME_PLACE_ID && !destination_is_leaf { return }
+    let moved = MoveOrigin { workspace_id: workspace_id.clone(), parent_id: parent }
+    let destination = MoveDestination { workspace_id: to_parent_id.clone(), leaf: destination_is_leaf, can_move: workspace_id != DEFAULT_HOME_PLACE_ID }
+    if !may_go(moved, destination) || new_parent_path.starts_with(old_path) {
         fail .InvalidInput { msg: "cannot move $workspace_id below $to_parent_id" }
     }
-    if parent == to_parent_id { return }
     let new_prefix = "$new_parent_path$workspace_id/"
     let upper = path_upper_bound(old_path)
     let updated: Result<(), marrow.cyto_sqlite.SqlError> = try {
@@ -1357,6 +1365,12 @@ priv fn arch_move_workspace_in_write(db: marrow.cyto_sqlite.Db, workspace_id: st
                 arch_expect_done(drop)?
             }
         }
+        let pending = db.prepare("UPDATE roam_pending_makes SET parent_id=?2
+            WHERE is_workspace=1 AND target_id=?1 AND phase='made';")?
+        defer pending.finalize()
+        pending.bind_text(1, workspace_id)?
+        pending.bind_text(2, to_parent_id)?
+        arch_expect_done(pending)?
         let mirror = db.prepare("UPDATE elev_workspaces SET parent_id=nullif(?2,'') WHERE workspace_id=?1;")?
         defer mirror.finalize()
         mirror.bind_text(1, workspace_id)?
@@ -1432,6 +1446,15 @@ priv fn arch_remove_thing_in_write(
         s1.bind_text(1, thing_id)?
         s1.bind_text(2, workspace_id)?
         let _ = s1.step()?
+        let removed: Vec<str> = [workspace_id.clone()]
+        rehome_pending_makes(db, std.json.encode(removed), .Some(thing_id.clone()))?
+        // No live placement survived. A held cut can still retain physical rows.
+        let pending = db.prepare("DELETE FROM roam_pending_makes
+            WHERE target_id=?1 AND workspace_id=?2 AND is_workspace=0 AND phase='made';")?
+        defer pending.finalize()
+        pending.bind_text(1, thing_id)?
+        pending.bind_text(2, workspace_id)?
+        arch_expect_done(pending)?
         arch_retire_orphans(db, [thing_id.clone()])?
     }
     match del { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
@@ -1498,6 +1521,8 @@ priv fn arch_move_thing_in_write(
         // A switch stays at the place that set it. The thing's own rows
         // follow its placement so the next archive sees the new home.
         for sql in [
+            "UPDATE roam_pending_makes SET workspace_id=?1
+             WHERE is_workspace=0 AND target_id=?2 AND workspace_id=?3 AND phase='made';",
             "UPDATE roam_arch_roles SET workspace_id = ?1 WHERE at_id = ?2 AND workspace_id = ?3;",
             "UPDATE roam_arch_marks SET workspace_id = ?1 WHERE row_id = ?2 AND workspace_id = ?3;",
             "UPDATE roam_arch_workspaces SET is_private = 1
