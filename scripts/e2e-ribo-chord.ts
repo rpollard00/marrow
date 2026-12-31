@@ -8,11 +8,12 @@ import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 
 const IPC = { hello: 1, wire: 2, ping: 5, pong: 6 } as const;
 const W = { hello: 0, hold: 1, release: 2, call: 3, bound: 5, state: 6,
-  failed: 7, result: 8, error: 9, ack: 13, ping: 15, pong: 16, event: 18, follow: 19 } as const;
+  failed: 7, result: 8, error: 9, gone: 10, retry: 11, ack: 13, ping: 15,
+  pong: 16, revoke: 17, event: 18, follow: 19, principal: 20 } as const;
 const WORKSPACE = ["pi.things.workspace", 1, "b5e0f084cdba4c33"] as const;
 const PREF = ["pi.preferences.mine", 1, "359adc4a9d6dc61d"] as const;
 const PLACES = ["places", 1, "0000000000000000"] as const;
@@ -33,7 +34,11 @@ function text(value: string): Buffer {
 }
 
 function part(value: unknown, deflated = false): Buffer {
-  const json = Buffer.from(JSON.stringify(value));
+  return rawPart(JSON.stringify(value), deflated);
+}
+
+function rawPart(value: string, deflated = false): Buffer {
+  const json = Buffer.from(value);
   const bytes = deflated ? deflateRawSync(json) : json;
   return Buffer.concat([v(bytes.length * 2 + Number(deflated)), bytes]);
 }
@@ -245,7 +250,10 @@ async function websocket(port: number, token: string) {
   socket.addEventListener("message", (event) => {
     inbox.push({ type: IPC.wire, body: Buffer.from(event.data as ArrayBuffer) });
   });
-  const ended = new Promise<void>((res) => socket.addEventListener("close", () => { inbox.close(); res(); }, { once: true }));
+  const ended = new Promise<number>((res) => socket.addEventListener("close", event => {
+    inbox.close();
+    res(event.code);
+  }, { once: true }));
   try {
     await within(new Promise<void>((res, rej) => {
       socket.addEventListener("open", () => res(), { once: true });
@@ -256,7 +264,31 @@ async function websocket(port: number, token: string) {
     socket.close();
     throw error;
   }
-  return new Peer(inbox, (body) => socket.send(body), () => socket.close(), ended);
+  return new Peer(inbox, (body) => socket.send(body), () => socket.close(1000), ended);
+}
+
+async function upgradeHeaders(port: number, protocols: string, origin = `http://127.0.0.1:${port}`) {
+  const socket = createConnection({ host: "127.0.0.1", port });
+  try {
+    return await within(new Promise<string[]>((res, rej) => {
+      let pending = "";
+      socket.on("error", rej);
+      socket.on("end", () => rej(new Error("upgrade ended before response headers")));
+      socket.on("connect", () => socket.write([
+        "GET /chord HTTP/1.1", `Host: 127.0.0.1:${port}`, `Origin: ${origin}`,
+        "Connection: Upgrade", "Upgrade: websocket", "Sec-WebSocket-Version: 13",
+        `Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}`,
+        `Sec-WebSocket-Protocol: ${protocols}`, "", "",
+      ].join("\r\n")));
+      socket.on("data", chunk => {
+        pending += chunk.toString();
+        const end = pending.indexOf("\r\n\r\n");
+        if (end !== -1) res(pending.slice(0, end).toLowerCase().split("\r\n"));
+      });
+    }), "WebSocket response headers");
+  } finally {
+    socket.destroy();
+  }
 }
 
 async function ownerToken(port: number, commandSocket: string): Promise<string> {
@@ -360,6 +392,20 @@ async function main() {
       peers.clear();
     }
   }
+  async function writeWal(test: string) {
+    const writer = Bun.spawn(["blood", "test", "pkg/ribo_chord", "-k", test], {
+      env: { ...process.env, MARROW_CHORD_E2E_DIR: dirs.data, BLOOD_NO_VERDICT_CACHE: "1" },
+      stdout: "inherit", stderr: "inherit",
+    });
+    try {
+      eq(await within(writer.exited, "second WAL writer", 180_000), 0);
+    } finally {
+      if (writer.exitCode === null) {
+        writer.kill();
+        await within(writer.exited, "stopping WAL writer");
+      }
+    }
+  }
 
   try {
     await start();
@@ -392,7 +438,29 @@ async function main() {
     await run("unsupported WebSocket Wire version closes the connection", async () => {
       const c = await web(false);
       c.send(hello(5));
-      await within(c.ended, "version rejection");
+      eq(await within(c.ended, "version rejection"), 1002);
+    });
+    await run("WebSocket prefers pi-roam without echoing the credential subprotocol", async () => {
+      const [status, ...headers] = await upgradeHeaders(port, `pi.token.${token}, other, pi-roam`);
+      ok(status.startsWith("http/1.1 101 "));
+      eq(headers.filter(header => header.startsWith("sec-websocket-protocol:")), ["sec-websocket-protocol: pi-roam"]);
+      ok(!headers.some(header => header.includes("pi.token.")));
+    });
+    await run("WebSocket accepts a token-only offer with no selected subprotocol", async () => {
+      const [status, ...headers] = await upgradeHeaders(port, `pi.token.${token}`);
+      ok(status.startsWith("http/1.1 101 "));
+      ok(!headers.some(header => header.startsWith("sec-websocket-protocol:")));
+    });
+    await run("WebSocket rejects an authenticated upgrade from an unrelated origin", async () => {
+      const [status, ...headers] = await upgradeHeaders(port, `pi-roam, pi.token.${token}`, "http://example.invalid");
+      ok(status.startsWith("http/1.1 403 "));
+      ok(!headers.some(header => header.startsWith("sec-websocket-protocol:")));
+      await (await web()).ping();
+    });
+    await run("WebSocket echoes a clean application close code", async () => {
+      const c = await web();
+      c.close();
+      eq(await within(c.ended, "WebSocket close handshake"), 1000);
     });
     await run("Unix IPC reassembles a split header and body", async () => {
       const c = await local();
@@ -432,7 +500,7 @@ async function main() {
     await run("truncated Wire payload closes only its WebSocket connection", async () => {
       const [bad, good] = await Promise.all([web(), web()]);
       bad.send(wire(W.call, v(1), v(1), v(0), v(1), v(4), Buffer.of(0x7b)));
-      await within(bad.ended, "malformed WebSocket frame rejection");
+      eq(await within(bad.ended, "malformed WebSocket frame rejection"), 1002);
       await good.ping();
     });
 
@@ -588,6 +656,96 @@ async function main() {
       await b.ping();
     });
     for (const [transport, open] of [["Unix", local], ["WebSocket", web]] as const) {
+      const principal = (json: string) => wire(W.principal, v(1), v(1), text(json));
+      const withHoldPrincipal = (json: string) =>
+        wire(W.hold, hold(1, PLACES).subarray(1, -1), v(1), text(json));
+      for (const [label, frame] of [
+        ["plain malformed call JSON", wire(W.call, v(1), v(1), v(0), v(1), rawPart('{"id":'))],
+        ["deflated malformed call JSON", wire(W.call, v(1), v(1), v(0), v(1), rawPart('{"id":', true))],
+        ["non-object Principal", principal("null")],
+        ["Principal without a kind", principal('{"person":"owner"}')],
+        ["non-string Principal kind", principal('{"kind":42}')],
+        ["invalid principal on Hold", withHoldPrincipal("[]")],
+        ["Retry with no hops remaining", wire(W.retry, v(1), v(0))],
+        ["Retry with too many hops", wire(W.retry, v(1), v(17))],
+      ] as const) {
+        await run(`${transport} closes on ${label}`, async () => {
+          const [bad, good] = await Promise.all([open(), open()]);
+          bad.send(hold(1, PLACES));
+          await bad.bound(1);
+          bad.send(frame);
+          const close = await within(bad.ended, "protocol rejection");
+          if (transport === "WebSocket") eq(close, 1002);
+          await good.ping();
+        });
+      }
+      await run(`${transport} accepts a principal record with extension fields`, async () => {
+        const c = await open();
+        c.send(withHoldPrincipal('{"kind":"person","person":"unrecognized","extension":true}'));
+        await c.bound(1);
+        c.send(principal('{"kind":"person","person":"unrecognized"}'));
+        c.send(call(1, 1, 0, { method: "places.get", id: "wire-persisted" }));
+        eq(((await c.result(1)).body as { id: string }).id, "wire-persisted");
+        await c.ping();
+      });
+      await run(`${transport} ignores peer Revoke control on a direct link`, async () => {
+        const c = await open();
+        c.send(hold(1, PLACES));
+        await c.bound(1);
+        c.send(wire(W.revoke, text('{"kind":"person","person":"owner"}')));
+        c.send(call(1, 1, 0, { method: "places.get", id: "wire-persisted" }));
+        eq(((await c.result(1)).body as { id: string }).id, "wire-persisted");
+      });
+      await run(`${transport} interprets an old-marked call against its current stable binding`, async () => {
+        const c = await open();
+        c.send(hold(1, PLACES));
+        await c.bound(1);
+        const args = { method: "places.get", id: "wire-persisted" };
+        c.send(wire(W.call | 32, call(1, 1, 0, args).subarray(1)));
+        c.send(call(2, 1, 0, args));
+        eq((await c.result(1)).body, (await c.result(2)).body);
+      });
+      await run(`${transport} accepts Failed retry milliseconds and Gone envelopes as Wire input`, async () => {
+        const c = await open();
+        const error = text('{"kind":"plugin","code":"offline","message":"Peer unavailable"}');
+        for (const retry of [0, 1, 501, Number.MAX_SAFE_INTEGER]) {
+          c.send(wire(W.failed, v(1), v(0), error, v(retry)));
+        }
+        c.send(wire(W.gone, v(1), error));
+        await c.ping();
+      });
+      await run(`${transport} handles a burst of completed calls and reuses a released hold ID`, async () => {
+        const c = await open();
+        c.send(hold(1, PLACES));
+        await c.bound(1);
+        const ids = Array.from({ length: 64 }, (_, index) => index + 1);
+        for (const id of ids) c.send(call(id, 1, 0, { method: "places.get", id: "wire-persisted" }));
+        c.send(wire(W.release, v(1)));
+        c.send(call(65, 1, 0));
+        c.send(hold(1, PLACES));
+        for (const id of ids) eq(((await c.result(id)).body as { id: string }).id, "wire-persisted");
+        eq(await c.error(65), { kind: "plugin", code: "invalid_request", message: "Unbound hold" });
+        await c.bound(1);
+        c.send(call(66, 1, 0, { method: "places.get", id: "wire-persisted" }));
+        eq(((await c.result(66)).body as { id: string }).id, "wire-persisted");
+      });
+      await run(`${transport} restores a multi-member Follow snapshot on a replacement link`, async () => {
+        const first = await open();
+        first.send(hold(1, WORKSPACE, { workspace: "home" }, [0, 1]));
+        const before = await first.bound(1);
+        eq([...before.members.keys()].sort(), [0, 1, 2, 3]);
+        eq(before.follows, 1);
+        first.close();
+        await within(first.ended, "old link close");
+        const second = await open();
+        second.send(hold(1, WORKSPACE, { workspace: "home" }, [0, 1]));
+        eq(await second.bound(1), before);
+        second.send(follow(1, 2, [1]));
+        const [change] = await second.states();
+        eq(change.retired, [0]);
+        eq([...change.members.keys()], [1]);
+        eq(change.fresh, [[1, 2]]);
+      });
       await run(`${transport} rejects a zero-byte Wire message`, async () => {
         const c = await open();
         c.send(Buffer.alloc(0));
@@ -793,6 +951,28 @@ async function main() {
       }
       await Promise.all(clients.map(c => c.ping()));
     });
+    await run("Unix and WebSocket observers see the same order across concurrent commits", async () => {
+      const [a, b, unixReader, wsReader] = await Promise.all([local(), web(), local(), web()]);
+      for (const c of [a, b, unixReader, wsReader]) c.send(hold(1, PLACES));
+      await Promise.all([a, b, unixReader, wsReader].map(c => c.bound(1)));
+      const ids = ["ordered-unix", "ordered-web"];
+      a.send(call(1, 1, 1, { id: ids[0], name: "Unix writer" }));
+      b.send(call(1, 1, 1, { id: ids[1], name: "Web writer" }));
+      async function sequence(reader: Peer) {
+        const seen = [];
+        for (let i = 0; i < ids.length; i++) {
+          const [entry] = await reader.states();
+          const [[op, row]] = entry.members.get(0) as [[string, { id: string }]];
+          eq(op, "r");
+          seen.push(row.id);
+        }
+        await reader.ping();
+        return seen;
+      }
+      const [unixOrder, webOrder] = await Promise.all([sequence(unixReader), sequence(wsReader)]);
+      eq(unixOrder, webOrder);
+      eq([...unixOrder].sort(), ids);
+    });
     await run("rapid reconnects discard partial IPC frames and abandoned holds", async () => {
       const survivor = await local();
       for (let i = 0; i < 4; i++) {
@@ -828,15 +1008,7 @@ async function main() {
         const rows = (await c.bound(1)).members.get(0) as Array<{ id: string }>;
         ok(!rows.some(row => row.id === "wal-patch"));
       }
-      const writer = Bun.spawn(["blood", "test", "pkg/ribo_chord", "-k", "ChordStore replays all seven"], {
-        env: { ...process.env, MARROW_CHORD_E2E_DIR: dirs.data, BLOOD_NO_VERDICT_CACHE: "1" },
-        stdout: "inherit", stderr: "inherit",
-      });
-      try {
-        eq(await within(writer.exited, "second WAL writer", 180_000), 0);
-      } finally {
-        if (writer.exitCode === null) writer.kill();
-      }
+      await writeWal("ChordStore replays all seven");
       for (const c of clients) {
         c.send(call(1, 1, 0, { method: "places.get", id: "wal-patch" }));
         const row = (await c.result(1)).body as { name: string; pinned: boolean };
@@ -849,6 +1021,21 @@ async function main() {
       const [a, b] = await Promise.all(clients.map(c => c.states()));
       eq(a, b);
       eq(a[0].members.get(0), [["r", (await clients[0].result(2)).body]]);
+    });
+    await run("Live readers see a second WAL writer's replacement bases after a rolled-back series", async () => {
+      const clients = await Promise.all([local(), web()]);
+      for (const c of clients) c.send(hold(1, PLACES));
+      await Promise.all(clients.map(c => c.bound(1)));
+      await writeWal("ChordStore prunes superseded bases");
+      await Promise.all(clients.map(async c => {
+        for (const [i, history] of ["none", "latest", "rewindable"].entries()) {
+          const id = `wal-base-${history}`;
+          c.send(call(i + 1, 1, 0, { method: "places.get", id }));
+          const row = (await c.result(i + 1)).body as { id: string; name: string };
+          eq(row.id, id);
+          eq(row.name, "Rebased");
+        }
+      }));
     });
     await run("restart closes existing links and new holds restore committed state", async () => {
       const c = await local(false);
@@ -864,7 +1051,9 @@ async function main() {
       const states = await Promise.all([a.bound(1), b.bound(1)]);
       for (const state of states) {
         const rows = state.members.get(0) as Array<{ id: string }>;
-        ok(rows.some((row) => row.id === "wire-persisted"));
+        for (const id of ["wire-persisted", "wal-patch", "wal-base-latest"]) {
+          ok(rows.some(row => row.id === id), `missing ${id} after reopening WAL`);
+        }
       }
     });
     await run("LocalPi authenticates, falls back on masked sockets and detects a new incarnation", async () => {
@@ -930,7 +1119,7 @@ async function main() {
         method: "POST", headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(4_000),
       });
       eq(response.status, 204);
-      await within(c.ended, "revoked link closing");
+      eq(await within(c.ended, "revoked link closing"), 4401);
       await rejects(websocket(port, token), /upgrade rejected/);
     });
   } finally {
