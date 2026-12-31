@@ -6799,6 +6799,334 @@ async function main() {
       }
       return "get_fork_messages listed only active-branch user prompts in order after nested fork";
     });
+
+    // Session compaction and persistence contracts from the upstream SessionManager and AgentSession suites.
+    type RpcRow = Record<string, unknown>;
+
+    async function sessionCommand(rpc: RpcClient, type: string, fields: RpcRow = {}) {
+      rpc.send({ id: type, type, ...fields });
+      const response = await rpc.waitForResponse(type);
+      assert(response.success === true, JSON.stringify(response));
+      return response.data as RpcRow;
+    }
+
+    async function settledPrompt(rpc: RpcClient, message: string) {
+      await sessionCommand(rpc, "prompt", { message });
+      await rpc.waitFor(e => e.type === "agent_settled", "prompt settlement");
+      // This command is serialized with the worker publishing the settled session.
+      await sessionCommand(rpc, "get_entries");
+    }
+
+    async function conversation(rpc: RpcClient) {
+      const data = await sessionCommand(rpc, "get_messages");
+      return (data.messages as RpcRow[]).filter(message => message.role !== "system");
+    }
+
+    async function withSessionRpc<T>(env: IsolatedEnv, path: string | undefined, fn: (rpc: RpcClient) => Promise<T>) {
+      const args = path ? sessionArgs(path) : cliArgs("s9-oai", "mock-model", [...noTools(), "--no-session"]);
+      const rpc = new RpcClient(bin, [...args, "--mode", "rpc"], env);
+      try {
+        return await fn(rpc);
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+    }
+
+    function compactions(entries: RpcRow[]) {
+      return entries.filter(entry => entry.type === "compaction");
+    }
+
+    async function compactTwoTurns(rpc: RpcClient) {
+      await settledPrompt(rpc, "Old question");
+      await settledPrompt(rpc, "Recent question");
+      return await sessionCommand(rpc, "compact", { keepTail: 2 });
+    }
+
+    await runScenario("[#18989] Manual compaction returns a nonempty summary and places it first in context", async env => {
+      mock.setTurns([{ text: "Old answer" }, { text: "Recent answer" }, { text: "Earlier discussion summarized" }]);
+      await withSessionRpc(env, join(env.sessionsDir, "manual.jsonl"), async rpc => {
+        const result = await compactTwoTurns(rpc);
+        assert(result.summary === "Earlier discussion summarized" && Number(result.tokensBefore) > 0, JSON.stringify(result));
+        const [first, ...retained] = await conversation(rpc);
+        // RPC represents the compaction summary as a synthetic user message.
+        assert(first?.role === "user" && contentText(first.content) === "[Compaction Summary]\nEarlier discussion summarized", JSON.stringify(first));
+        assert(Bun.deepEquals(retained.map(m => contentText(m.content)), ["Recent question", "Recent answer"]), JSON.stringify(retained));
+      });
+      return "manual compaction returned the provider summary and projected it ahead of the retained turn";
+    });
+
+    await runScenario("[#18990] The same live session can complete another turn after compaction", async env => {
+      mock.setTurns([{ text: "Old answer" }, { text: "Recent answer" }, { text: "Summary" }, { text: "Answer after compaction" }]);
+      await withSessionRpc(env, join(env.sessionsDir, "continue.jsonl"), async rpc => {
+        await compactTwoTurns(rpc);
+        await settledPrompt(rpc, "Question after compaction");
+        const messages = await conversation(rpc);
+        const last = messages.at(-1);
+        assert(last?.role === "assistant" && contentText(last.content) === "Answer after compaction", JSON.stringify(last));
+        assert(mock.requests.length === 4, "expected two initial turns, one summary and one continued turn");
+        assert(Bun.deepEquals(requestUserTexts(mock.requests[3]), ["[Compaction Summary]\nSummary", "Recent question", "Question after compaction"]), requestMessagesJson(mock.requests[3]));
+      });
+      return "the next provider request replayed the summary and retained turn and its answer reached the session";
+    });
+
+    await runScenario("[#18991] Manual compaction persists one valid entry and replays it after reopening", async env => {
+      const path = join(env.sessionsDir, "persist.jsonl");
+      mock.setTurns([{ text: "Old answer" }, { text: "Recent answer" }, { text: "Saved summary" }]);
+      const result = await withSessionRpc(env, path, compactTwoTurns);
+      const { entries } = readSession(path);
+      const saved = compactions(entries);
+      assert(saved.length === 1, JSON.stringify(saved));
+      const [entry] = saved;
+      assert(entry.summary === "Saved summary" && entry.summary === result.summary && Number(entry.tokensBefore) > 0, JSON.stringify(entry));
+      assert(typeof entry.firstKeptEntryId === "string" && entry.firstKeptEntryId === result.firstKeptEntryId, JSON.stringify(entry));
+      const boundary = entries.find(row => row.id === entry.firstKeptEntryId);
+      assert(boundary && entryMessageText(boundary) === "Recent question", JSON.stringify(boundary));
+      await withSessionRpc(env, path, async rpc => {
+        const messages = await conversation(rpc);
+        assert(Bun.deepEquals(messages.map(m => contentText(m.content)), ["[Compaction Summary]\nSaved summary", "Recent question", "Recent answer"]), JSON.stringify(messages));
+      });
+      return "one compaction record survived process exit with its summary, token count and retained entry";
+    });
+
+    await runScenario("[#18992] Manual compaction works in memory with no session file", async env => {
+      mock.setTurns([{ text: "Old answer" }, { text: "Recent answer" }, { text: "In-memory summary" }]);
+      await withSessionRpc(env, undefined, async rpc => {
+        const result = await compactTwoTurns(rpc);
+        const data = await sessionCommand(rpc, "get_entries");
+        const saved = compactions(data.entries as RpcRow[]);
+        assert(result.summary === "In-memory summary" && saved.length === 1 && saved[0].summary === result.summary, JSON.stringify(data));
+        assert(jsonlFiles(env).length === 0, "in-memory compaction wrote a session file");
+      });
+      assert(jsonlFiles(env).length === 0, "closing the process persisted the in-memory compaction");
+      return "the live session retained one compaction record entirely in memory";
+    });
+
+    for (const [name, malformed] of [
+      ["[#21020] RPC loads a valid session header and its message", false],
+      ["[#21021] RPC skips a malformed JSONL line while retaining valid records", true],
+    ] as const) {
+      await runScenario(name, async env => {
+        const path = seed(env, [user("Loaded message")]);
+        if (malformed) {
+          const [header, message] = readFileSync(path, "utf8").split("\n");
+          writeFileSync(path, `${header}\nnot valid json\n${message}\n`);
+        }
+        await withSessionRpc(env, path, async rpc => {
+          const state = await sessionCommand(rpc, "get_state");
+          assert(state.sessionId === "source" && state.sessionFile === path, JSON.stringify(state));
+          const data = await sessionCommand(rpc, "get_entries");
+          const entries = data.entries as RpcRow[];
+          assert(entries.length === 1 && entries[0].id === "e1" && entryMessageText(entries[0]) === "Loaded message", JSON.stringify(data));
+        });
+        return "the RPC process opened the stored session identity and exposed the valid message entry";
+      });
+    }
+
+    for (const [name, filename, raw] of [
+      ["[#21043] RPC rejects a message-only file without modifying it", "no-header.jsonl", JSON.stringify({ ...assistant("Orphan"), id: "abc", parentId: "orphaned", timestamp: "2025-01-01T00:00:00Z" }) + "\n"],
+      ["[#21044] RPC rejects a non-session JSONL log without modifying it", "events.log", '{"type":"event","data":"not a session"}\n'],
+    ] as const) {
+      await runScenario(name, async env => {
+        const path = fixture(env.sessionsDir, filename, raw);
+        const result = await runMito(bin, [...sessionArgs(path), "--mode", "rpc"], env);
+        assert(result.code !== 0 && result.stderr.includes("not a valid") && result.stderr.includes(path), result.stderr);
+        assert(readFileSync(path, "utf8") === raw && mock.requests.length === 0, "RPC startup changed the invalid file or called the provider");
+        return "opening the file failed with a path-specific diagnostic and preserved its bytes";
+      });
+    }
+
+    await runScenario("[#21048] The first user message is already durable while its assistant is still streaming", async env => {
+      const path = join(env.sessionsDir, "first-user.jsonl");
+      const gate = makeGate();
+      mock.setTurns([{ text: "Unfinished answer", hold: gate.hold }]);
+      await withSessionRpc(env, path, async rpc => {
+        try {
+          await sessionCommand(rpc, "prompt", { message: "First question" });
+          await rpc.waitFor(event => event.type === "message_update", "held assistant stream");
+          const { header, entries } = readSession(path);
+          assert(header.type === "session" && entries.some(e => e.type === "model_change" && e.modelId === "mock-model"), JSON.stringify(entries));
+          const storedMessages = entries.filter(e => e.type === "message" && entryRole(e) !== "system");
+          assert(storedMessages.length === 1 && entryRole(storedMessages[0]) === "user" && entryMessageText(storedMessages[0]) === "First question", JSON.stringify(entries));
+          await withSessionRpc(env, path, async reopened => {
+            const messages = await conversation(reopened);
+            assert(messages.length === 1 && messages[0].role === "user" && contentText(messages[0].content) === "First question", JSON.stringify(messages));
+          });
+        } finally {
+          gate.release();
+        }
+        await rpc.waitFor(e => e.type === "agent_settled", "held turn settlement");
+      });
+      return "a separate RPC process loaded the first user message before the original assistant finished";
+    });
+
+    await runScenario("[#21315] Aborting a streaming response persists an aborted assistant message", async env => {
+      const path = join(env.sessionsDir, "aborted.jsonl");
+      const gate = makeGate();
+      mock.setTurns([{ text: "Partial assistant response", hold: gate.hold }]);
+      await withSessionRpc(env, path, async rpc => {
+        try {
+          await sessionCommand(rpc, "prompt", { message: "Please answer" });
+          await rpc.waitFor(e => e.type === "message_update", "assistant delta before abort");
+          await sessionCommand(rpc, "abort");
+          await rpc.waitFor(e => e.type === "agent_settled", "aborted turn settlement");
+          const last = readSession(path).entries.at(-1);
+          assert(last?.type === "message" && entryRole(last) === "assistant" && (last.message as RpcRow).stopReason === "aborted", JSON.stringify(last));
+        } finally {
+          gate.release();
+        }
+      });
+      return "the last JSONL record contains the assistant response with stopReason aborted";
+    });
+
+    await runScenario("[#21396] A length stop at the desired output limit does not start compaction", async env => {
+      const path = seed(env, [user("Old question"), assistant("Old answer")]);
+      mock.setTurns([{ text: "Reached the limit", finishReason: "length", usage: { input: 100, output: 4096 } }]);
+      await withSessionRpc(env, path, async rpc => {
+        await settledPrompt(rpc, "Write a full answer");
+        assert(mock.requests.length === 1 && !rpc.transcript.some(e => e.type === "auto_compaction_start"), JSON.stringify(rpc.transcript));
+        const entries = readSession(path).entries;
+        assert(compactions(entries).length === 0 && (entries.at(-1)?.message as RpcRow).stopReason === "length", JSON.stringify(entries));
+      });
+      return "one provider request reached the output cap without launching overflow recovery";
+    });
+
+    for (const [name, retainedUsage] of [
+      ["[#21406] A terminal error without prior successful usage does not compact", false],
+      ["[#21407] A terminal error ignores successful usage retained from before compaction", true],
+    ] as const) {
+      await runScenario(name, async env => {
+        const prior = assistant("Pre-compaction answer");
+        const path = seed(env, retainedUsage ? [
+          user("Pre-compaction question"),
+          { ...prior, message: { ...prior.message, usage: { input: 119999, output: 1, totalTokens: 120000 } } },
+          { type: "compaction", summary: "Existing summary", firstKeptEntryId: "e1", tokensBefore: 120000 },
+        ] : []);
+        mock.setTurns([{ httpStatus: 401, httpBody: '{"error":{"message":"invalid_api_key"}}' }]);
+        await withSessionRpc(env, path, async rpc => {
+          await settledPrompt(rpc, retainedUsage ? "New question " + "x".repeat(80000) : "New question");
+          const entries = readSession(path).entries;
+          const last = entriesOfRole(entries, "assistant").at(-1)?.message as RpcRow | undefined;
+          assert(last?.stopReason === "error", JSON.stringify(last));
+          assert(mock.requests.length === 1 && !rpc.transcript.some(e => e.type === "auto_compaction_start"), "the failed turn started a compaction");
+          assert(Bun.deepEquals(compactions(entries).map(e => e.summary), retainedUsage ? ["Existing summary"] : []), "the error added a compaction record");
+        });
+        return "the provider error settled with no new compaction or provider request";
+      });
+    }
+
+    await runScenario("[#21408] Threshold compaction stays idle below reserve or when disabled", async env => {
+      for (const [enabled, total] of [[true, 1000], [false, 120000]] as const) {
+        writeFileSync(env.settingsJsonPath, JSON.stringify(defaultSettingsObj({ autoCompact: enabled })));
+        const path = seed(env, [user("Old question"), assistant("Old answer")]);
+        mock.reset();
+        mock.setTurns([{ text: "Completed answer", usage: { input: total - 1, output: 1, total } }]);
+        await withSessionRpc(env, path, async rpc => {
+          // This turn alone exceeds the retained-context budget, leaving old messages available to summarize.
+          await settledPrompt(rpc, "New question " + "x".repeat(80000));
+          const entries = readSession(path).entries;
+          const last = entriesOfRole(entries, "assistant").at(-1);
+          assert(last && entryMessageText(last) === "Completed answer", "missing completed answer");
+          assert(mock.requests.length === 1 && compactions(entries).length === 0 && !rpc.transcript.some(e => e.type === "auto_compaction_start"),
+            `unexpected compaction with enabled=${enabled} and usage=${total}`);
+        });
+      }
+      return "neither below-threshold usage nor disabled compaction started a summary";
+    });
+
+    await runScenario("[#21556] Forking at the current position copies the active conversation to a new file", async env => {
+      const path = join(env.sessionsDir, "before-fork.jsonl");
+      mock.setTurns([{ text: "First answer" }, { text: "Second answer" }]);
+      await withSessionRpc(env, path, async rpc => {
+        await settledPrompt(rpc, "First question");
+        await settledPrompt(rpc, "Second question");
+        const before = await conversation(rpc);
+        const { leafId } = await sessionCommand(rpc, "get_entries");
+        assert(typeof leafId === "string" && leafId.length > 0 && before.length === 4, "two completed turns are required");
+        const fork = await sessionCommand(rpc, "fork", { entryId: leafId });
+        assert(fork.cancelled === false && fork.text === undefined, JSON.stringify(fork));
+        const { sessionFile } = await sessionCommand(rpc, "get_state");
+        assert(typeof sessionFile === "string" && sessionFile !== path, JSON.stringify(sessionFile));
+        assert(readSession(sessionFile).header.parentSession === path, "fork file lost its parent link");
+        assert(Bun.deepEquals(await conversation(rpc), before), "fork changed the active conversation");
+      });
+      return "the fork switched to a new persisted session with identical conversation messages";
+    });
+
+    await runScenario("[#21558] Fork rejects an invalid entry ID", async env => {
+      const path = seed(env, [user("Current question"), assistant("Current answer")]);
+      await withSessionRpc(env, path, async rpc => {
+        const before = await conversation(rpc);
+        rpc.send({ id: "bad-fork", type: "fork", entryId: "missing-entry" });
+        const error = await rpc.waitForResponse("bad-fork");
+        assert(error.success === false && error.error === "Invalid entry ID for forking", JSON.stringify(error));
+        assert(Bun.deepEquals(await conversation(rpc), before) && jsonlFiles(env).length === 1, "failed fork mutated the session");
+      });
+      return "an invalid entry ID returned the fork-specific error and left the source active";
+    });
+
+    await runScenario("[#21560] Switching sessions restores the destination model and thinking level", async env => {
+      const destination = join(env.sessionsDir, "destination.jsonl");
+      mock.setTurns([{ text: "Destination answer" }, { text: "Continuation answer" }]);
+      await withSessionRpc(env, destination, async rpc => {
+        await sessionCommand(rpc, "set_model", { provider: "s9-oai", modelId: "alt-model" });
+        await sessionCommand(rpc, "set_thinking_level", { level: "off" });
+        await settledPrompt(rpc, "Destination question");
+      });
+      await withSessionRpc(env, join(env.sessionsDir, "origin.jsonl"), async rpc => {
+        await sessionCommand(rpc, "set_model", { provider: "s9-oai", modelId: "reasoning-model" });
+        await sessionCommand(rpc, "set_thinking_level", { level: "high" });
+        const switched = await sessionCommand(rpc, "switch_session", { sessionPath: destination });
+        assert(switched.cancelled === false, JSON.stringify(switched));
+        const state = await sessionCommand(rpc, "get_state");
+        assert((state.model as RpcRow).id === "alt-model" && state.thinkingLevel === "off", JSON.stringify(state));
+        await settledPrompt(rpc, "Continue here");
+        assert(mock.requests.length === 2 && mock.requests[1].body.model === "alt-model"
+          && Bun.deepEquals(requestUserTexts(mock.requests[1]), ["Destination question", "Continue here"]), "continuation did not use the destination model and history");
+      });
+      return "RPC restored the destination model and thinking level and used the destination history on the wire";
+    });
+
+    await runScenario("[#21771] A short turn with zero reported usage stays below the compaction threshold", async env => {
+      const models = defaultModelsConfig(mock.origin);
+      const model = models.providers["s9-oai"].models[0];
+      model.contextWindow = 100;
+      model.maxTokens = 20;
+      writeFileSync(env.modelsJsonPath, JSON.stringify(models));
+      writeFileSync(env.settingsJsonPath, JSON.stringify(defaultSettingsObj({
+        compaction: { enabled: true, reserveTokens: 10, keepRecentTokens: 1 },
+      })));
+      const path = seed(env, [user("Hi"), assistant("Hello")]);
+      mock.setTurns([{ text: "Response", usage: { input: 0, output: 0, total: 0 } }]);
+      await withSessionRpc(env, path, async rpc => {
+        await settledPrompt(rpc, "Short");
+        const entries = readSession(path).entries;
+        const last = entriesOfRole(entries, "assistant").at(-1)?.message as RpcRow | undefined;
+        assert(last?.stopReason === "stop" && (last.usage as RpcRow)?.totalTokens === 0, JSON.stringify(last));
+        assert(mock.requests.length === 1 && compactions(entries).length === 0 && !rpc.transcript.some(e => e.type === "auto_compaction_start"),
+          "zero usage on a short turn unexpectedly started compaction");
+      });
+      return "the zero-usage turn settled without summarization under the configured 90-token threshold";
+    });
+
+    await runScenario("[#21783] Fork advances a removed label boundary and preserves the compacted context", async env => {
+      const path = seed(env, [
+        user("Old question"), label("e1", "checkpoint"), user("Kept question"),
+        { type: "compaction", summary: "Saved summary", firstKeptEntryId: "e2", tokensBefore: 100 },
+        user("Question after summary"), user("Editable fork point"),
+      ]);
+      await withSessionRpc(env, path, async rpc => {
+        const fork = await sessionCommand(rpc, "fork", { entryId: "e6" });
+        assert(fork.cancelled === false && fork.text === "Editable fork point", JSON.stringify(fork));
+        const entries = (await sessionCommand(rpc, "get_entries")).entries as RpcRow[];
+        const saved = compactions(entries);
+        assert(saved.length === 1 && saved[0].id === "e4" && saved[0].firstKeptEntryId === "e3", JSON.stringify(entries));
+        const messages = await conversation(rpc);
+        assert(Bun.deepEquals(messages.map(m => [m.role, contentText(m.content)]), [
+          ["user", "[Compaction Summary]\nSaved summary"], ["user", "Kept question"], ["user", "Question after summary"],
+        ]), JSON.stringify(messages));
+      });
+      return "fork rewrote the cut to the kept entry and projected the summary followed by both retained messages";
+    });
   } finally {
     mock.stop();
   }
