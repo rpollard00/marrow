@@ -132,7 +132,7 @@ function sseLine(payload: unknown): Uint8Array {
 type MockResponder = (
   req: CapturedRequest,
   turnIndex: number,
-) => { text?: string; toolCall?: { id: string; name: string; args: Record<string, unknown> } } | undefined;
+) => { text?: string; toolCall?: { id: string; name: string; args: Record<string, unknown> }; hold?: Promise<void> } | undefined;
 
 function createMockOpenAIServer() {
   const requests: CapturedRequest[] = [];
@@ -168,6 +168,7 @@ function createMockOpenAIServer() {
 
       const model = typeof body.model === "string" ? body.model : "mock-model";
       const custom = responder?.(captured, turnIdx);
+      if (custom?.hold) await custom.hold;
       const text = custom?.text ?? replyText;
       const toolCall = custom?.toolCall;
       if (body.stream === false) {
@@ -364,7 +365,13 @@ interface GitDaemonHandle {
   createRepo: (repoName: string, files: Record<string, string>) => { bareDir: string; seedDir: string; initialSha: string };
   commitFiles: (seedDir: string, files: Record<string, string>, msg: string, tag?: string) => string;
   forceRewrite: (seedDir: string, files: Record<string, string>, msg: string) => string;
-  stop: () => void;
+  stop: () => Promise<void>;
+}
+
+function killProcessGroup(pid: number): void {
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {}
 }
 
 async function startLoopbackGitDaemon(root: string): Promise<GitDaemonHandle> {
@@ -383,9 +390,22 @@ async function startLoopbackGitDaemon(root: string): Promise<GitDaemonHandle> {
       `--base-path=${baseDir}`,
       baseDir,
     ],
-    { stdout: "pipe", stderr: "pipe" },
+    { detached: true, stdout: "pipe", stderr: "pipe" },
   );
-  await waitForPort(port);
+  async function stop() {
+    killProcessGroup(proc.pid);
+    try {
+      proc.kill("SIGKILL");
+    } catch {}
+    await Promise.race([proc.exited, Bun.sleep(2000)]);
+  }
+  let ready = false;
+  try {
+    await waitForPort(port);
+    ready = true;
+  } finally {
+    if (!ready) await stop();
+  }
 
   return {
     baseDir,
@@ -441,13 +461,7 @@ async function startLoopbackGitDaemon(root: string): Promise<GitDaemonHandle> {
       runGit(["push", "--force", "origin", "main"], seedDir);
       return runGit(["rev-parse", "HEAD"], seedDir);
     },
-    stop() {
-      try {
-        proc.kill();
-      } catch {
-        // ignore
-      }
-    },
+    stop,
   };
 }
 
@@ -535,19 +549,13 @@ async function runMito(
   const proc = Bun.spawn([bin, ...args], {
     cwd: ie.cwd,
     env: extraEnv ? { ...ie.env, ...extraEnv } : ie.env,
+    detached: true,
     stdout: "pipe",
     stderr: "pipe",
   });
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timedOut = new Promise<never>((_, rej) => {
-    timer = setTimeout(() => {
-      try {
-        proc.kill();
-      } catch {
-        // ignore
-      }
-      rej(new Error(`mito timed out after ${timeoutMs}ms: ${args.join(" ")}`));
-    }, timeoutMs);
+    timer = setTimeout(() => rej(new Error(`mito timed out after ${timeoutMs}ms: ${args.join(" ")}`)), timeoutMs);
   });
   try {
     const [stdout, stderr, exitCode] = await Promise.race([
@@ -557,6 +565,28 @@ async function runMito(
     return { exitCode, stdout, stderr };
   } finally {
     if (timer) clearTimeout(timer);
+    await stopMito(proc);
+  }
+}
+
+async function stopMito(proc: Pick<Bun.Subprocess, "exitCode" | "exited" | "kill" | "pid" | "signalCode">): Promise<number> {
+  let escalate: ReturnType<typeof setTimeout> | undefined;
+  try {
+    if (proc.exitCode === null && proc.signalCode === null) {
+      try {
+        proc.kill("SIGTERM");
+      } catch {}
+      escalate = setTimeout(() => {
+        killProcessGroup(proc.pid);
+        try {
+          proc.kill("SIGKILL");
+        } catch {}
+      }, 5000);
+    }
+    return await proc.exited;
+  } finally {
+    if (escalate) clearTimeout(escalate);
+    killProcessGroup(proc.pid);
   }
 }
 
@@ -633,6 +663,7 @@ class LiveRpcClient {
     this.proc = Bun.spawn([bin, "--mode", "rpc", ...args], {
       cwd: ie.cwd,
       env: extraEnv ? { ...ie.env, ...extraEnv } : ie.env,
+      detached: true,
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
@@ -744,16 +775,14 @@ class LiveRpcClient {
     } catch {
       // ignore
     }
-    const code = await Promise.race([this.proc.exited, Bun.sleep(2000).then(() => null)]);
-    if (code === null) {
-      try {
-        this.proc.kill();
-      } catch {
-        // ignore
-      }
-      await this.proc.exited;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const timeout = new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 5000); });
+      await Promise.race([this.proc.exited, timeout]);
+    } finally {
+      if (timer) clearTimeout(timer);
     }
-    return code ?? 0;
+    return stopMito(this.proc);
   }
 }
 
@@ -861,6 +890,7 @@ async function runTui(
     {
       cwd: ie.cwd,
       env,
+      detached: true,
       terminal: {
         cols: 110,
         rows: 30,
@@ -885,8 +915,7 @@ async function runTui(
     const status = await Promise.race([proc.exited, Bun.sleep(4000).then(() => null)]);
     assert(status === 0, `TUI exit status ${status}: ${JSON.stringify(output.slice(-1500))}`);
   } finally {
-    if (proc.exitCode === null) proc.kill();
-    await proc.exited;
+    await stopMito(proc);
     proc.terminal.close();
   }
 }
@@ -928,8 +957,8 @@ function singleCheckout(ie: IsolatedEnv) {
 async function main() {
   const { bin, verbose } = parseArgs(process.argv.slice(2));
   const server = createMockOpenAIServer();
-  const daemonRoot = mkdtempSync(join(tmpdir(), "s2-git-"));
-  const gitd = await startLoopbackGitDaemon(daemonRoot);
+  let daemonRoot: string | undefined;
+  let gitDaemon: GitDaemonHandle | undefined;
   const results: ScenarioResult[] = [];
 
   async function scenario(name: string, fn: () => Promise<string | void>) {
@@ -967,7 +996,28 @@ async function main() {
     return msgContentText(result);
   }
 
+  async function runExtensionCommands(ie: IsolatedEnv, ext: string, ...commands: string[]) {
+    server.reset("unexpected");
+    const rpc = new LiveRpcClient(bin, ie, ["--no-session", "-e", ext]);
+    try {
+      for (const [index, message] of commands.entries()) {
+        const id = `command-${index}`;
+        rpc.send({ id, type: "prompt", message });
+        const response = await rpc.waitForResponse(id, 30_000);
+        assert(response.success === true, JSON.stringify(response));
+        deepStrictEqual(response.data, { disposition: "handled" });
+      }
+      deepStrictEqual(server.requests, []);
+    } finally {
+      assert(await rpc.close() === 0, rpc.stderr);
+    }
+  }
+
   try {
+    daemonRoot = mkdtempSync(join(tmpdir(), "s2-git-"));
+    const gitd = await startLoopbackGitDaemon(daemonRoot);
+    gitDaemon = gitd;
+
     // Git URL parsing and SSH package lifecycle. All transport is local.
     const ssh = "ssh://git@forge.example:2222/org/pkg.git";
     const scp = "git@forge.example:org/pkg";
@@ -4795,10 +4845,162 @@ exec "$REAL_BUN" "$@"
       }
     });
 
+    for (const [title, source, transport, pinned] of [
+      ["[#20374] an unprefixed HTTPS URL installs a Git package", https, https, false],
+      ["[#20375] an unprefixed SSH URL preserves its transport", "ssh://git@forge.example/org/pkg", "ssh://git@forge.example/org/pkg", false],
+      ["[#20376] Git-prefixed SCP shorthand preserves its transport", `git:${scp}`, scp, false],
+      ["[#20377] Git-prefixed host and path resolve over HTTPS", "git:forge.example/org/pkg", https, false],
+      ["[#20378] a ref on Git-prefixed SCP shorthand selects the pinned revision", `git:${scp}@v1`, scp, true],
+    ] as const) {
+      await isolated(title, async (ie) => {
+        // Only the expected transport is rewritten, so an incorrect URL cannot reach the network.
+        offlineGit(ie, transport, fixture.bareDir);
+        const install = await runMito(bin, ["install", source], ie);
+        assert(install.exitCode === 0, install.stderr);
+        const checkout = singleCheckout(ie);
+        deepStrictEqual(runGit(["rev-parse", "HEAD"], checkout), pinned ? fixture.initialSha : second);
+        deepStrictEqual(readSettings(join(ie.agentDir, "settings.json")).packages, [source]);
+      });
+    }
+
+    for (const [title, source] of [
+      ["[#20379] unprefixed SCP shorthand loads a local package", scp],
+      ["[#20380] unprefixed host and path load a local package", "forge.example/org/pkg"],
+    ] as const) {
+      await isolated(title, async (ie) => {
+        const trace = offlineGit(ie, https, fixture.bareDir);
+        writeText(join(ie.cwd, source, "extensions", "index.js"),
+          makeExtToolCode("local_shorthand", "Tool from a local package"));
+        const install = await runMito(bin, ["install", source], ie);
+        assert(install.exitCode === 0, install.stderr);
+        const { req } = await runMitoPrompt(bin, ie, server, [], "Find the local package tool");
+        assertTools(req, ["local_shorthand"]);
+        assert(!trace().includes("clone "), trace());
+      });
+    }
+
+    for (const [title, prompt, behavior, repo, shouldExec] of [
+      ["[#19811] steering skips the Git diff", "what changes did I make?", "steer", "dirty", false],
+      ["[#19812] idle input about changes includes the Git diff", "review my changes", undefined, "dirty", true],
+      ["[#19813] queued follow-up input includes the Git diff", "show me the diff", "followUp", "dirty", true],
+      ["[#19814] unrelated input skips the Git diff", "explain this function", undefined, "dirty", false],
+      ["[#19815] an empty Git diff preserves the original input", "any changes?", undefined, "clean", true],
+      ["[#19816] a failing Git diff preserves the original input", "show modified files", undefined, "missing", true],
+    ] as const) {
+      await isolated(title, async (ie) => {
+        const ext = join(ie.root, "input-transform.js");
+        writeText(ext, inputTransformExtensionSrc());
+        if (repo !== "missing") {
+          runGit(["init", "-b", "main"], ie.cwd);
+          writeText(join(ie.cwd, "src/index.ts"), "export const a = 1;\n");
+          runGit(["add", "-A"], ie.cwd);
+          runGit(["commit", "-m", "initial"], ie.cwd);
+        }
+        if (repo === "dirty") writeText(join(ie.cwd, "src/index.ts"), "export const a = 2;\n");
+        const diff = repo === "dirty" ? runGit(["diff", "--stat"], ie.cwd) : "";
+        const trace = offlineGit(ie, https, fixture.bareDir);
+        const transformed = shouldExec && diff
+          ? `${prompt}\n\nCurrent uncommitted changes:\n\`\`\`\n${diff}\n\`\`\``
+          : prompt;
+
+        if (behavior) {
+          const gate = Promise.withResolvers<void>();
+          server.reset("done", (_req, index) => index === 0 ? { text: "initial answer", hold: gate.promise } : undefined);
+          const rpc = new LiveRpcClient(bin, ie, ["--no-session", "-e", ext]);
+          try {
+            rpc.send({ id: "start", type: "prompt", message: "Begin the review" });
+            const initial = await rpc.waitForResponse("start", 30_000);
+            assert(initial.success === true, JSON.stringify(initial));
+            await rpc.waitFor(ev => ev.type === "agent_start", "original run started", 30_000);
+            rpc.send({ id: "queued", type: "prompt", message: prompt, streamingBehavior: behavior });
+            const queued = await rpc.waitForResponse("queued", 30_000);
+            assert(queued.success === true, JSON.stringify(queued));
+            deepStrictEqual(queued.data, { disposition: "queued" });
+            gate.resolve();
+            const settled = await rpc.waitFor(ev => ev.type === "agent_settled", "queued input settled", 30_000);
+            assert(settled.aborted === false, JSON.stringify(settled));
+            deepStrictEqual(server.requests.map(allUserText), ["Begin the review", `Begin the review\n${transformed}`]);
+          } finally {
+            gate.resolve();
+            assert(await rpc.close() === 0, rpc.stderr);
+          }
+        } else {
+          const { req } = await runMitoPrompt(bin, ie, server, ["-e", ext], prompt);
+          deepStrictEqual(allUserText(req), transformed);
+        }
+        deepStrictEqual(trace(), shouldExec ? "diff --stat\n" : "");
+        const inputs = readFileSync(join(ie.cwd, "input.log"), "utf8").trimEnd().split("\n");
+        deepStrictEqual(inputs, behavior
+          ? ["Begin the review|rpc|none", `${prompt}|rpc|${behavior}`]
+          : [`${prompt}|interactive|none`]);
+      });
+    }
+
+    await isolated("[#21488] commands share live system prompt options", async (ie) => {
+      const ext = join(ie.root, "inspect-options.js");
+      writeText(ext, `
+        import { appendFileSync } from "node:fs";
+        export default pi => {
+          pi.setActiveTools(["read"]);
+          let first;
+          pi.registerCommand("inspect-options", {
+            description: "Inspect live system prompt options",
+            handler(_, ctx) {
+              const options = ctx.getSystemPromptOptions();
+              first ??= options;
+              appendFileSync("options.jsonl", JSON.stringify({
+                same: first === options, cwd: options.cwd, tools: options.selectedTools,
+              }) + "\\n");
+              options.selectedTools.push("mutated_tool");
+            },
+          });
+        };
+      `);
+      await runExtensionCommands(ie, ext, "/inspect-options", "/inspect-options");
+      const seen = readJsonLines(join(ie.cwd, "options.jsonl"));
+      deepStrictEqual(seen, [
+        { same: true, cwd: ie.cwd, tools: ["read"] },
+        { same: true, cwd: ie.cwd, tools: ["read", "mutated_tool"] },
+      ]);
+    });
+
+    await isolated("[#20592] toggling plan mode preserves and restores a custom active tool", async (ie) => {
+      const ext = join(ie.root, "plan.js");
+      writeText(ext, `import { appendFileSync } from "node:fs";\n` +
+        makeExtToolCode("echo_tool", "A tool that stays available while planning", `
+          const normal = ["read", "bash", "edit", "write", "echo_tool"];
+          const plan = ["read", "bash", "grep", "find", "ls", "questionnaire"];
+          let previous;
+          pi.on("session_start", () => pi.setActiveTools(normal));
+          pi.registerCommand("plan", {
+            description: "Toggle plan mode",
+            handler() {
+              if (previous) {
+                pi.setActiveTools(previous);
+                previous = undefined;
+              } else {
+                previous = pi.getActiveTools();
+                const retained = previous.filter(name => name !== "edit" && name !== "write");
+                pi.setActiveTools([...new Set([...retained, ...plan])]);
+              }
+              appendFileSync("active-tools.jsonl", JSON.stringify({ tools: pi.getActiveTools() }) + "\\n");
+            },
+          });
+        `));
+      await runExtensionCommands(ie, ext, "/plan", "/plan");
+      deepStrictEqual(readJsonLines(join(ie.cwd, "active-tools.jsonl")), [
+        { tools: ["read", "bash", "echo_tool", "grep", "find", "ls", "questionnaire"] },
+        { tools: ["read", "bash", "edit", "write", "echo_tool"] },
+      ]);
+    });
+
   } finally {
-    gitd.stop();
-    server.stop();
-    rmSync(daemonRoot, { recursive: true, force: true });
+    try {
+      await gitDaemon?.stop();
+    } finally {
+      server.stop();
+      if (daemonRoot !== undefined) rmSync(daemonRoot, { recursive: true, force: true });
+    }
   }
 
   const passed = results.filter((r) => r.passed).length;
