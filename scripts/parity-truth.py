@@ -232,9 +232,17 @@ def reachability(root):
     }
 
 
-# These wrappers forward their first argument to a suite registrar. The PTY
-# batch wrappers also prefix the title, which cannot add an upstream ID.
 REGISTRARS = {"run", "runScenario", "scenario", "test", "it"}
+SUITE_REGISTRARS = {
+    "e2e-marrow-cli": {"scenario", "runScenario"},  # run starts a process; test is a fixture callback.
+    "e2e-mito-cli": {"scenario"},
+    "e2e-mito-extensions": {"scenario"},
+    **dict.fromkeys(("e2e-mito-tui-pty", "e2e-ribod", "e2e-ribo-chord"), {"run"}),
+    **dict.fromkeys((
+        "e2e-mito", "e2e-mito-ai", "e2e-mito-mcp-codemode", "e2e-mito-sessions", "e2e-mito-tools", "e2e-mito-tui",
+    ), {"runScenario"}),
+}
+# These wrappers forward their first argument, with a prefix in the PTY batches.
 WRAPPERS = {
     "e2e-mito-cli": {"cliScenario": ""},
     "e2e-mito-extensions": {"isolated": ""},
@@ -242,18 +250,21 @@ WRAPPERS = {
     "e2e-mito-tui-pty": {
         "live": "", "direct": "", "liveEditor": "",
         "batch6": "batch6.", "batch7": "batch7.", "batch7Resume": "batch7.resume.",
+        "batch8": "batch8.", "batch9": "batch9.",
     },
 }
 INCLUDES = {"e2e-mito-tui-pty": ("e2e-mito-tui",)}
 UPSTREAM_ID = re.compile(r"(?<![\w#])#(\d+)\b", re.ASCII)
 TS_TOKEN = re.compile(
     r'//[^\n]*|/\*.*?\*/|"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\''
-    r"|[A-Za-z_$][\w$]*|\d[\w.]*|===|!==|==|!=|=>|\?\?|\.\.\.|[^\s]",
+    r"|[A-Za-z_$][\w$]*|\d[\w.]*|===|!==|==|!=|=>|\?\?|&&|\|\||\.\.\.|[^\s]",
     re.S | re.ASCII,
 )
 TS_REGEX = re.compile(r"/(?:\[[^\]\\\n]*(?:\\.[^\]\\\n]*)*\]|\\.|[^/[\\\n])+/[a-z]*")
+TS_IDENTIFIER = re.compile(r"[A-Za-z_$][\w$]*", re.ASCII)
 TEMPLATE_PART = re.compile(r"\\.|\$\{|\x60", re.S)
 UNRESOLVED = object()
+UNDEFINED = object()
 
 
 def template_parts(source, start):
@@ -285,10 +296,9 @@ def template_parts(source, start):
 def ts_tokens(source, start=0):
     # A regex literal can start in expression position. Its delimiters are
     # invisible to the structural scan, as are strings and fixture templates.
-    regex_after = {"(", "[", "{", "=", "=>", ",", ":", ";", "return", "?", "!"}
+    regex_after = {None, "(", "[", "{", "=", "=>", ",", ":", ";", "return", "?", "!", "&&", "||", "??"}
     previous = None
     matches = TS_TOKEN.finditer(source, start)
-    depth = 0
     while match := next(matches, None):
         token, end = match[0], match.end()
         if token[0] == "/" and token.startswith(("//", "/*")):
@@ -303,9 +313,6 @@ def ts_tokens(source, start=0):
                 token, end = regex[0], regex.end()
                 matches = TS_TOKEN.finditer(source, end)
         yield token, end
-        if token == "}" and not depth:
-            return
-        depth += (token == "{") - (token == "}")
         previous = token
 
 
@@ -342,11 +349,19 @@ def string_value(token):
 
 
 def title_value(value):
-    if value is UNRESOLVED:
-        return "<?>"
+    if value is UNDEFINED:
+        return "undefined"
+    if value is None:
+        return "null"
     if isinstance(value, bool):
         return str(value).lower()
-    return str(value)
+    if isinstance(value, (str, int)):
+        return str(value)
+    return "<?>"
+
+
+def unresolved(value):
+    return value is UNRESOLVED or isinstance(value, str) and "<?>" in value
 
 
 def ts_value(tokens, pairs, start, end, bindings):
@@ -359,37 +374,6 @@ def ts_value(tokens, pairs, start, end, bindings):
     if start >= end:
         return UNRESOLVED
     first = tokens[start]
-    if pairs.get(start) == end - 1:
-        if first == "(":
-            return ts_value(tokens, pairs, start + 1, end - 1, bindings)
-        spans = split_at(tokens, pairs, start + 1, end - 1, {","})
-        if first == "[":
-            return [ts_value(tokens, pairs, a, b, bindings) for a, b in spans]
-        return {
-            string_value(tokens[a]) if tokens[a].startswith(('"', "'")) else tokens[a]:
-            ts_value(tokens, pairs, a + 2, b, bindings)
-            for a, b in spans if a + 1 < b and tokens[a + 1] == ":"
-        }
-
-    for operator in ("?", "??", "===", "!==", "==", "!=", "+"):
-        spans = list(split_at(tokens, pairs, start, end, {operator}))
-        if len(spans) < 2:
-            continue
-        left = ts_value(tokens, pairs, *spans[0], bindings)
-        if operator == "?":
-            branches = list(split_at(tokens, pairs, spans[1][0], end, {":"}))
-            if len(branches) == 2 and left is not UNRESOLVED:
-                return ts_value(tokens, pairs, *branches[0 if left else 1], bindings)
-            return UNRESOLVED
-        if operator == "+":
-            return "".join(title_value(ts_value(tokens, pairs, a, b, bindings)) for a, b in spans)
-        right = ts_value(tokens, pairs, spans[1][0], end, bindings)
-        if operator == "??":
-            return right if left is None else left
-        if left is UNRESOLVED or right is UNRESOLVED:
-            return UNRESOLVED
-        return (left == right) == (operator in {"===", "=="})
-
     if end == start + 1:
         if first.startswith(('"', "'")):
             return string_value(first)
@@ -402,29 +386,119 @@ def ts_value(tokens, pairs, start, end, bindings):
             )
         if first.isdecimal():
             return int(first)
-        return bindings.get(first, {"true": True, "false": False, "null": None, "undefined": None}.get(first, UNRESOLVED))
+        literals = {"true": True, "false": False, "null": None, "undefined": UNDEFINED}
+        return bindings.get(first, literals.get(first, UNRESOLVED))
+
+    if pairs.get(start) == end - 1:
+        if first == "(":
+            return ts_value(tokens, pairs, start + 1, end - 1, bindings)
+        spans = split_at(tokens, pairs, start + 1, end - 1, {","})
+        if first == "[":
+            items = []
+            for a, b in spans:
+                if a < b and tokens[a] == "...":
+                    spread = ts_value(tokens, pairs, a + 1, b, bindings)
+                    if not isinstance(spread, list):
+                        return UNRESOLVED
+                    items.extend(spread)
+                else:
+                    items.append(ts_value(tokens, pairs, a, b, bindings))
+            return items
+        properties = {}
+        for a, b in spans:
+            key = tokens[a]
+            if a + 1 < b and tokens[a + 1] == ":":
+                if key.startswith(('"', "'")):
+                    key = string_value(key)
+                properties[key] = ts_value(tokens, pairs, a + 2, b, bindings)
+            elif a + 1 == b and TS_IDENTIFIER.fullmatch(key):
+                properties[key] = bindings.get(key, UNRESOLVED)
+            else:
+                return UNRESOLVED
+        return properties
+
+    for operator in ("?", "??", "===", "!==", "==", "!=", "+"):
+        spans = list(split_at(tokens, pairs, start, end, {operator}))
+        if len(spans) < 2:
+            continue
+        left = ts_value(tokens, pairs, *spans[0], bindings)
+        if operator == "?":
+            branches = list(split_at(tokens, pairs, spans[1][0], end, {":"}))
+            if len(branches) == 2 and not unresolved(left):
+                return ts_value(tokens, pairs, *branches[0 if left is not UNDEFINED and left else 1], bindings)
+            return UNRESOLVED
+        if operator == "+":
+            return "".join(title_value(ts_value(tokens, pairs, a, b, bindings)) for a, b in spans)
+        right = ts_value(tokens, pairs, spans[1][0], end, bindings)
+        if operator == "??":
+            return right if left is None or left is UNDEFINED else left
+        if unresolved(left) or unresolved(right):
+            return UNRESOLVED
+        return (left == right) == (operator in {"===", "=="})
 
     if first == "!" and end == start + 2:
         value = ts_value(tokens, pairs, start + 1, end, bindings)
-        return UNRESOLVED if value is UNRESOLVED else not value
-    if tokens[end - 4:end] == [".", "entries", "(", ")"]:
-        value = ts_value(tokens, pairs, start, end - 4, bindings)
-        if isinstance(value, list):
-            return list(enumerate(value))
+        return UNRESOLVED if unresolved(value) else value is UNDEFINED or not value
     if end - start >= 3 and tokens[end - 2] == ".":
         value = ts_value(tokens, pairs, start, end - 2, bindings)
         if isinstance(value, dict):
-            return value.get(tokens[end - 1])
+            return value.get(tokens[end - 1], UNDEFINED)
+    if tokens[end - 1] in {"]", ")"}:
+        opening = pairs.get(start, start) + 1
+        while opening < end:
+            if pairs.get(opening) == end - 1:
+                return ts_postfix(tokens, pairs, start, opening, end - 1, bindings)
+            opening = pairs.get(opening, opening) + 1
     return UNRESOLVED
 
 
-def bind_iteration(pattern, value):
-    if len(pattern) == 1:
-        return {pattern[0]: value}
-    if pattern[0] == "[" and isinstance(value, (tuple, list)):
-        return dict(zip((name for name in pattern[1:-1] if name != ","), value))
-    if pattern[0] == "{" and isinstance(value, dict):
-        return {name: value.get(name, UNRESOLVED) for name in pattern[1:-1] if name != ","}
+def ts_postfix(tokens, pairs, start, opening, close, bindings):
+    if tokens[opening] == "[":
+        value = ts_value(tokens, pairs, start, opening, bindings)
+        key = ts_value(tokens, pairs, opening + 1, close, bindings)
+        if isinstance(value, (list, tuple, str)) and not unresolved(value) and type(key) is int:
+            return value[key] if 0 <= key < len(value) else UNDEFINED
+        return UNRESOLVED
+
+    if opening < start + 3 or tokens[opening - 2] != ".":
+        return UNRESOLVED
+    method = tokens[opening - 1]
+    if method not in {"entries", "join", "map"}:
+        return UNRESOLVED
+    items = ts_value(tokens, pairs, start, opening - 2, bindings)
+    if not isinstance(items, list):
+        return UNRESOLVED
+    argument = opening + 1
+    if method == "entries" and argument == close:
+        return list(enumerate(items))
+    if method == "join":
+        separator = "," if argument == close else ts_value(tokens, pairs, argument, close, bindings)
+        if isinstance(separator, str) and not unresolved(separator) and all(isinstance(item, str) for item in items):
+            return separator.join(items)
+    if method == "map" and argument < close:
+        if tokens[argument] == "(" and pairs[argument] == argument + 2:
+            name, arrow = tokens[argument + 1], argument + 3
+        else:
+            name, arrow = tokens[argument], argument + 1
+        if arrow + 1 < close and tokens[arrow] == "=>" and TS_IDENTIFIER.fullmatch(name):
+            return [ts_value(tokens, pairs, arrow + 1, close, bindings | {name: item}) for item in items]
+    return UNRESOLVED
+
+
+def bind_iteration(tokens, pairs, start, end, value):
+    if start + 1 == end:
+        return {tokens[start]: value}
+    fields = split_at(tokens, pairs, start + 1, end - 1, {","})
+    if tokens[start] == "[" and isinstance(value, (tuple, list)):
+        return {tokens[a]: item for (a, b), item in zip(fields, value) if a + 1 == b}
+    if tokens[start] == "{" and isinstance(value, dict):
+        bindings = {}
+        for a, b in fields:
+            if a + 1 == b:
+                bindings[tokens[a]] = value.get(tokens[a], UNDEFINED)
+            elif a + 3 == b and tokens[a + 1] == ":":
+                bindings[tokens[a + 2]] = value.get(tokens[a], UNDEFINED)
+        return bindings
     return {}
 
 
@@ -433,16 +507,7 @@ def registrations(source, suite):
     tokens = [token for token, _ in lexed]
     pairs = delimiters(tokens)
     wrappers = WRAPPERS.get(suite, {})
-    names = REGISTRARS | wrappers.keys()
-    if suite in {"e2e-mito-cli", "e2e-mito-extensions"}:
-        names = {"scenario"} | wrappers.keys()
-    elif suite in {"e2e-mito-tui-pty", "e2e-ribod", "e2e-ribo-chord"}:
-        names = {"run"} | wrappers.keys()
-    elif suite in {
-        "e2e-mito", "e2e-mito-ai", "e2e-mito-mcp-codemode",
-        "e2e-mito-sessions", "e2e-mito-tools", "e2e-mito-tui",
-    }:
-        names = {"runScenario"} | wrappers.keys()
+    names = SUITE_REGISTRARS.get(suite, REGISTRARS) | wrappers.keys()
     candidates = [
         i for i, token in enumerate(tokens[:-1])
         if token in names and tokens[i + 1] == "("
@@ -467,9 +532,6 @@ def registrations(source, suite):
                         equal = pairs.get(equal, equal) + 1
                 if equal < end and tokens[equal] == "=":
                     first = equal + 1
-                    value_end = first + 1
-                    if tokens[first] in {"[", "{", "("}:
-                        value_end = pairs[first] + 1
                     if name in names:
                         # Registrar/forwarding arrow declarations are not registrations.
                         params = first + (tokens[first] == "async")
@@ -482,10 +544,22 @@ def registrations(source, suite):
                                 index = (pairs[body] if tokens[body] == "{" else pairs.get(body + 1, body)) + 1
                                 continue
                     if tokens[first] not in {"await", "async"}:
-                        # Preserve simple expression bindings used in scenario titles.
-                        while value_end + 1 < end and tokens[value_end] in {".", "?", ":", "??", "+", "===", "!==", "==", "!="}:
-                            value_end += 2
+                        # Consume postfix calls and indexes, including opaque ones,
+                        # so a runtime expression cannot look like a literal binding.
+                        value_end = pairs.get(first, first) + 1
+                        while value_end < end:
+                            if tokens[value_end] in {"(", "["}:
+                                value_end = pairs[value_end] + 1
+                            elif value_end + 1 < end and tokens[value_end] in {
+                                ".", "?", ":", "??", "+", "-", "*", "/", "%", "&&", "||",
+                                "===", "!==", "==", "!=", "as",
+                            }:
+                                value_end = pairs.get(value_end + 1, value_end + 1) + 1
+                            else:
+                                break
                         bindings[name] = ts_value(tokens, pairs, first, value_end, bindings)
+                    else:
+                        bindings[name] = UNRESOLVED
             if token == "function" and tokens[index + 1] in names and tokens[index + 2] == "(":
                 body = pairs[index + 2] + 1
                 while body < end and tokens[body] != "{":
@@ -504,9 +578,10 @@ def registrations(source, suite):
                         if len(spans) == 2:
                             rows = ts_value(tokens, pairs, *spans[1], bindings)
                             if isinstance(rows, list):
-                                pattern = tokens[spans[0][0] + 1:spans[0][1]]
+                                pattern_start, pattern_end = spans[0]
                                 for row in rows:
-                                    scan(body + 1, stop, bindings | bind_iteration(pattern, row))
+                                    iteration = bind_iteration(tokens, pairs, pattern_start + 1, pattern_end, row)
+                                    scan(body + 1, stop, bindings | iteration)
                             else:
                                 warn(index, "cannot expand scenario loop; supply a manifest")
                         else:
@@ -816,6 +891,8 @@ def print_report(data):
         print(f"{name:<30} {row['scenarios']:>9} {len(row['upstream_ids']):>13}")
         for warning in row["warnings"]:
             print(f"  {warning}")
+    complete = sum(row["inventory_complete"] for row in suites["scripts"].values())
+    print(f"Inventory complete  {complete}/{len(suites['scripts'])} suites")
     print(f"Cross-script duplicate IDs  {len(suites['duplicates'])}")
     for duplicate in suites["duplicates"]:
         print(f"  #{duplicate['id']}  {', '.join(duplicate['scripts'])}")

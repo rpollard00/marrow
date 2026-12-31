@@ -139,6 +139,53 @@ class ReachabilityTests(WorkspaceTest):
 
 
 class SuiteTests(WorkspaceTest):
+    def test_regex_after_logical_operator_and_inside_nested_template(self):
+        titles, warnings = TRACKER["registrations"](dedent(r'''
+            const ratio = total / elapsed;
+            const fixture = `${`nested ${/[}'"`/\]]/.source}`}`;
+            if (ratio && /surface[#@]\d+\.attach\(buffer[#@]/.test(stderr)) {
+                await run(`Wayland ${`window [#${({ id: 12 }).id}]`}`, cb);
+            }
+        '''), "e2e-ribo-desktop")
+        self.assertEqual(titles, ["Wayland window [#12]"])
+        self.assertEqual(warnings, [])
+
+    def test_literal_loop_titles_use_aliases_indexing_and_map_join(self):
+        titles, warnings = TRACKER["registrations"](dedent('''
+            const fixtures = [
+                { make: [], patterns: ["-filtered.js", "+visible.js"] },
+                { make: ["[#42]", "unused"], patterns: ["!ignored.js", "-hidden.js"] },
+            ] as const;
+            for (const { make: labels, patterns } of fixtures) {
+                const label = labels[0] ?? "[no ID]";
+                const signs = patterns.map((pattern) => pattern[0]).join("");
+                await run(`${label} ${signs}`, cb);
+            }
+        '''), "e2e-ribod")
+        self.assertEqual(titles, ["[no ID] -+", "[#42] !-"])
+        self.assertEqual(warnings, [])
+
+    def test_fixture_callback_and_pty_wrapper_declarations_are_not_registrations(self):
+        titles, warnings = TRACKER["registrations"](dedent('''
+            async function withServer(test: (url: URL) => void) {
+                await test(server.url);
+            }
+            await scenario("doctor", cb);
+        '''), "e2e-marrow-cli")
+        self.assertEqual(titles, ["doctor"])
+        self.assertEqual(warnings, [])
+
+        titles, warnings = TRACKER["registrations"](dedent('''
+            const batch8 = (name: string, cb: () => void) => run("batch8." + name, cb);
+            const batch9 = (name: string, cb: () => void) => run("batch9." + name, cb);
+            for (const [title] of [["edit [#41]"], ["history [#42]"]]) {
+                await batch8(title, cb);
+            }
+            await batch9("undo [#43]", cb);
+        '''), "e2e-mito-tui-pty")
+        self.assertEqual(titles, ["batch8.edit [#41]", "batch8.history [#42]", "batch9.undo [#43]"])
+        self.assertEqual(warnings, [])
+
     def test_expanded_titles_exclude_fixture_ids_and_report_cross_script_duplicates(self):
         self.write("scripts/e2e-mito-cli.ts", '''
             // await scenario("comment [#90000]", cb)
@@ -217,6 +264,12 @@ class SuiteTests(WorkspaceTest):
         for source, warning in (
             ("for (const title of loadFixtures()) { await scenario(title, cb); }", "cannot expand scenario loop"),
             ("await scenario(title, cb);", "partially resolved scenario title"),
+            ('await scenario(`${["known", loadTitle()].map(x => x[0]).join("")}`, cb);',
+             "partially resolved scenario title"),
+            ('const title = ["known"][runtimeIndex()]; await scenario(title, cb);',
+             "partially resolved scenario title"),
+            ('await scenario(`${loadTitle()}`[0], cb);', "partially resolved scenario title"),
+            ('await scenario([...loadTitles(), "known"][0], cb);', "partially resolved scenario title"),
             ("await scenario();", "missing scenario title"),
         ):
             with self.subTest(warning=warning):
@@ -224,6 +277,7 @@ class SuiteTests(WorkspaceTest):
                 code, stdout, stderr = self.cli("--check-dupes")
                 self.assertNotEqual(code, 0)
                 self.assertIn(warning, stdout)
+                self.assertIn("Inventory complete  0/1 suites", stdout)
                 self.assertIn("incomplete", stderr)
 
     def test_check_dupes_accepts_digest_pinned_manifest_for_unresolved_scan(self):
