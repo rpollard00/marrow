@@ -59,6 +59,7 @@ interface MockTurn {
   httpHeaders?: Record<string, string>;
   retryAfter?: string;
   retryAfterMs?: string;
+  omitRetryAfter?: boolean;
   /** Raw SSE frames (already formatted including `data:` / blank lines). */
   rawSse?: string[];
   /** OpenAI Responses encrypted reasoning replay payload on output_item.done. */
@@ -80,6 +81,7 @@ interface CapturedRequest {
   path: string;
   query: string;
   method: string;
+  receivedAt: number;
   headers: Record<string, string>;
   rawBody: string;
   body: Record<string, unknown>;
@@ -207,6 +209,7 @@ function createMockAiServer() {
         path: url.pathname,
         query: url.search,
         method: req.method,
+        receivedAt: performance.now(),
         headers,
         rawBody,
         body,
@@ -227,7 +230,7 @@ function createMockAiServer() {
         if (turn.retryAfter !== undefined) respHeaders["Retry-After"] = turn.retryAfter;
         if (turn.retryAfterMs !== undefined) respHeaders["Retry-After-Ms"] = turn.retryAfterMs;
         if (
-          turn.httpStatus === 429 &&
+          turn.httpStatus === 429 && !turn.omitRetryAfter &&
           respHeaders["Retry-After"] === undefined &&
           respHeaders["retry-after"] === undefined &&
           turn.retryAfterMs === undefined
@@ -573,7 +576,7 @@ function createMockAiServer() {
             parts.push({
               thought: true,
               text: reasonChunks[i],
-              ...(i === 0 ? { thoughtSignature: "sig_thought_s5" } : {}),
+              ...(i === 0 ? { thoughtSignature: "c2lnLXRo" } : {}),
             });
           }
           if (turn.slowChunks && turn.slowChunks > 0) {
@@ -600,7 +603,7 @@ function createMockAiServer() {
                 name: tc.name,
                 args: googleArgsValue(tc),
               },
-              ...(i === 0 ? { thoughtSignature: "sig_fc_s5" } : {}),
+              ...(i === 0 ? { thoughtSignature: "c2lnLWZj" } : {}),
             });
           }
           const u = turn.usage ?? {};
@@ -738,6 +741,15 @@ function defaultModelsConfig(origin: string) {
         api: "openai-responses",
         apiKey: "sk-responses-key",
         models: [
+          { id: "resp-developer", name: "Developer role", reasoning: true, compat: { supportsDeveloperRole: true } },
+          { id: "resp-system", name: "System role", reasoning: true, compat: { supportsDeveloperRole: false } },
+          {
+            id: "tier-model",
+            name: "Tier Model",
+            maxTokens: 4096,
+            cost: { input: 2, output: 4, cacheRead: 1, cacheWrite: 3 },
+            samplingParams: { service_tier: "priority" },
+          },
           {
             id: "resp-model",
             name: "S5 Responses Model",
@@ -756,6 +768,7 @@ function defaultModelsConfig(origin: string) {
           {
             id: "gemini-2.5-flash",
             name: "S5 Gemini 2.5 Flash",
+            input: ["text", "image"],
             reasoning: true,
             contextWindow: 1048576,
             maxTokens: 8192,
@@ -764,11 +777,35 @@ function defaultModelsConfig(origin: string) {
           {
             id: "gemini-3.5-flash",
             name: "S5 Gemini 3.5 Flash",
+            input: ["text", "image"],
             reasoning: true,
             contextWindow: 1048576,
             maxTokens: 8192,
             compat: { thinkingConfig: "level" },
           },
+        ],
+      },
+      "google-vertex": {
+        baseUrl: `${origin}/vertex/v1`,
+        apiKey: "vertex-loopback-key",
+        headers: { "X-Vertex-Route": "mock-vertex" },
+      },
+      "s5-bedrock": {
+        baseUrl: `${origin}/bedrock`,
+        api: "bedrock-converse-stream",
+        apiKey: "bedrock-loopback-key",
+        headers: { "X-Bedrock-Route": "mock-bedrock" },
+        models: [{ id: "us.mock-v1:0", name: "Bedrock proxy", maxTokens: 4096 }],
+      },
+      "s5-cache": {
+        baseUrl: `${origin}/cache/v1`,
+        api: "openai-responses",
+        apiKey: "sk-cache-key",
+        headers: { "X-Client-Request-ID": "configured-affinity" },
+        models: [
+          { id: "cache-disabled", name: "Disabled key", compat: { promptCacheKeyMode: "disabled" } },
+          { id: "cache-long", name: "Long cache", compat: { supportsLongCacheRetention: true } },
+          { id: "cache-short", name: "Short cache", compat: { supportsLongCacheRetention: false } },
         ],
       },
       "s5-envkey": {
@@ -912,6 +949,14 @@ function defaultModelsConfig(origin: string) {
         baseUrl: `${origin}/openai/v1?api-version=2025-01-01-preview`,
         apiKey: "az-loopback-key",
         headers: { "X-Azure-Custom": "az-hdr" },
+        models: [{
+          id: "azure-chat",
+          name: "Azure Chat deployment",
+          api: "openai-completions",
+          reasoning: true,
+          thinkingLevelMap: { high: "high" },
+          compat: { supportsDeveloperRole: true, thinkingFormat: "deepseek", promptCacheKeyMode: "enabled" },
+        }],
       },
       "s5-ollama": {
         name: "S5 Ollama Local Loopback",
@@ -1099,7 +1144,7 @@ function createIsolatedEnv(
   origin: string,
   opts: { modelsRaw?: string; settingsRaw?: string } = {},
 ): IsolatedEnv {
-  const root = mkdtempSync(join(tmpdir(), "mito-ai-e2e-"));
+  const root = mkdtempSync(join(tmpdir(), "mito-ai-"));
   const home = join(root, "home");
   const agentDir = join(home, [".pi", "agent"].join("/"));
   const cwd = join(root, "workspace");
@@ -1813,7 +1858,7 @@ async function main() {
       for (const provider of ["s5-responses", "s5-google", "s5-envkey", "s5-cmdkey", "s5-hdrenv"]) {
         assert(s5All.stdout.includes(provider), `missing provider ${provider} in list-models: ${s5All.stdout}`);
       }
-      assert(s5All.stdout.includes("s5-google\tgemini-3.5-flash\t1048576\t8192\tyes\tno"), `missing gemini row`);
+      assert(s5All.stdout.includes("s5-google\tgemini-3.5-flash\t1048576\t8192\tyes\tyes"), `missing gemini row`);
       return `listed s5-oai rows + ${providerCount(s5All.stdout)} total matched rows`;
     });
 
@@ -2591,7 +2636,7 @@ async function main() {
       assert(!ends.get("gcall_read_1")!.isError && ends.get("gcall_read_1")!.text.includes("ALPHA_FILE_CONTENT"), "read failed");
       const req2Raw = mock.requests[1].rawBody;
       assert(req2Raw.includes("functionResponse") && req2Raw.includes("ALPHA_FILE_CONTENT"), `functionResponse missing: ${req2Raw.slice(0, 900)}`);
-      assert(req2Raw.includes("sig_fc_s5"), `thoughtSignature not replayed: ${req2Raw.slice(0, 900)}`);
+      assert(req2Raw.includes("c2lnLWZj"), `thoughtSignature not replayed: ${req2Raw.slice(0, 900)}`);
       assert(messageText(lastAssistant(events)).includes("GOOGLE_TOOL_LOOP_DONE"), "final text missing");
       return "2 requests; functionResponse + thoughtSignature replayed";
     });
@@ -3846,7 +3891,7 @@ async function main() {
                   content: {
                     role: "model",
                     parts: [
-                      { thought: true, text: "g3 plan", thoughtSignature: "sig_thought_g3==" },
+                      { thought: true, text: "g3 plan", thoughtSignature: "ZzMtdGhvdWdodA==" },
                       {
                         functionCall: { id: "g3_read_a", name: "read", args: { path: "a.txt" } },
                         thoughtSignature: "sig_g3_a",
@@ -3877,7 +3922,7 @@ async function main() {
       const req2Raw = mock.requests[1].rawBody;
       assert(req2Raw.includes('"id":"g3_read_a"') && req2Raw.includes('"id":"g3_read_b"'), `Gemini3 functionCall IDs missing: ${req2Raw.slice(0, 1200)}`);
       assert((req2Raw.match(/\"id\":\"g3_read_/g) ?? []).length >= 4, `expected functionCall+functionResponse IDs: ${req2Raw.slice(0, 1400)}`);
-      assert(req2Raw.includes("sig_thought_g3==") && req2Raw.includes("sig_g3_a"), `thought signatures not replayed: ${req2Raw.slice(0, 1200)}`);
+      assert(req2Raw.includes("ZzMtdGhvdWdodA==") && req2Raw.includes("sig_g3_a"), `thought signatures not replayed: ${req2Raw.slice(0, 1200)}`);
       assert(!req2Raw.includes("skip_thought_signature_validator"), "must not inject skip sentinel");
       assert((req2Raw.match(/functionResponse/g) ?? []).length === 2, `expected 2 functionResponse parts: ${req2Raw.slice(0, 1200)}`);
       return "Gemini 3 replayed thought/text signatures, IDs, and parallel functionResponses";
@@ -4306,7 +4351,7 @@ async function main() {
           const p = await rpc.waitForResponse(promptId);
           assert(p.success === true, `seed prompt failed: ${JSON.stringify(p)}`);
           await rpc.waitFor((ev) => ev.type === "agent_end" && ev.aborted === false, `agent_end ${promptId}`, 15_000);
-          rpc.send({ id: compactId, type: "compact", keepTail: 0 });
+          rpc.send({ id: compactId, type: "compact", keepTail: 1 });
           const c = await rpc.waitForResponse(compactId);
           assert(c.success === true, `compact failed for ${provider}/${model}: ${JSON.stringify(c)}`);
           const code = await rpc.close();
@@ -4329,6 +4374,410 @@ async function main() {
       assert(maxTok.stream_options === undefined, "deepseek-style should omit stream_options");
       return "compaction summary body honored max_completion_tokens vs max_tokens (1024)";
     });
+
+    // Responses terminal events also carry usage and pricing metadata.
+    for (const { label, response, factor } of [
+      { label: "reported flex tier", response: { service_tier: "flex" }, factor: 0.5 },
+      { label: "reported default tier", response: { service_tier: "default" }, factor: 1 },
+      { label: "requested priority tier fallback", response: {}, factor: 2 },
+    ]) {
+      await runScenario(`104. Responses accounts for ${label}`, async (env) => {
+        mock.setTurns([{ rawSse: [
+          sseFrame({ type: "response.output_text.delta", delta: "Tier accounted" }),
+          sseFrame({ type: "response.completed", response: {
+            ...response,
+            usage: {
+              input_tokens: 165, output_tokens: 20, total_tokens: 185,
+              input_tokens_details: { cached_tokens: 50, cache_write_tokens: 15 },
+              output_tokens_details: { reasoning_tokens: 7 },
+            },
+          } }),
+        ] }]);
+        const res = await runMito(bin, modelArgs("s5-responses", "tier-model", ["--mode", "json", "Cost"]), env);
+        assert(res.code === 0, res.stderr);
+        assert(mock.requests[0].body.service_tier === "priority", "model samplingParams lost service_tier");
+        const msg = lastAssistant(parseJsonLines(res.stdout));
+        const usage = messageUsage(msg);
+        assert(messageText(msg) === "Tier accounted" && usage.input === 100 && usage.output === 20
+          && usage.cacheRead === 50 && usage.cacheWrite === 15 && usage.totalTokens === 185, JSON.stringify(usage));
+        const cost = usage.cost as Record<string, number>;
+        assert(Math.abs(cost.total - 0.000375 * factor) < 1e-10, `unexpected tier cost: ${JSON.stringify(cost)}`);
+        return `usage preserved with ${factor}x cost`;
+      });
+    }
+
+    for (const { label, output } of [
+      { label: "max_output_tokens", output: "length" },
+      { label: "content_filter", output: "error" },
+      { label: "unknown incomplete reason", output: "error" },
+    ]) {
+      await runScenario(`105. Responses terminal status for ${label}`, async (env) => {
+        mock.setTurns([{ rawSse: [
+          sseFrame({ type: "response.output_item.added", item: { type: "message", phase: "final_answer" } }),
+          sseFrame({ type: "response.output_text.delta", delta: "Partial answer" }),
+          sseFrame({ type: "response.incomplete", response: { status: "incomplete", incomplete_details: { reason: label } } }),
+        ] }]);
+        const res = await runMito(bin, modelArgs("s5-responses", "resp-model", ["--mode", "json", "Incomplete"]), env);
+        const msg = lastAssistant(parseJsonLines(res.stdout));
+        assert(res.code === 1 && messageStopReason(msg) === output, JSON.stringify(msg));
+        if (output === "error") assert(String(msg.errorMessage).includes(label), JSON.stringify(msg));
+        return `finish reason ${output} after the provisional final answer`;
+      });
+    }
+
+    await runScenario("106. Responses ignores malformed SSE but accepts a terminal frame at EOF", async (env) => {
+      mock.setTurns([{ rawSse: [
+        "data: {broken-json}\n\n",
+        sseFrame({ type: "response.output_text.delta", delta: "Responses recovered" }),
+        'data: {"type":"response.completed","response":{"id":"resp_eof","status":"completed"}}',
+      ] }]);
+      const res = await runMito(bin, modelArgs("s5-responses", "resp-model", ["--print", "Malformed SSE"]), env);
+      assert(res.code === 0 && res.stdout.includes("Responses recovered"), `${res.stdout}\n${res.stderr}`);
+      return "recovered past malformed JSON and flushed the terminal frame";
+    });
+
+    await runScenario("107. Responses empty SSE fails with a missing terminal event", async (env) => {
+      mock.setTurns([{ rawSse: ["data: [DONE]\n\n"] }]);
+      const res = await runMito(bin, modelArgs("s5-responses", "resp-model", ["--print", "Empty SSE"]), env);
+      assert(res.code !== 0 && `${res.stdout}\n${res.stderr}`.includes("before a terminal response event"), res.stderr);
+      assert(mock.requests.length === 1, "empty stream unexpectedly retried");
+      return "empty stream produced a terminal error";
+    });
+
+    await runScenario("108. Completions usage-only trailer preserves cached usage and terminal length", async (env) => {
+      mock.setTurns([{ rawSse: [
+        sseFrame({ choices: [{ delta: { content: "Partial completion" }, finish_reason: "length" }] }),
+        sseFrame({ choices: [], usage: {
+          prompt_tokens: 100, completion_tokens: 15, prompt_tokens_details: { cached_tokens: 40 },
+        } }),
+        "data: [DONE]\n\n",
+      ] }]);
+      const res = await runMito(bin, modelArgs("s5-oai", "mock-model", ["--mode", "json", "Usage trailer"]), env);
+      const msg = lastAssistant(parseJsonLines(res.stdout));
+      const usage = messageUsage(msg);
+      assert(res.code === 1 && messageStopReason(msg) === "length" && messageText(msg) === "Partial completion", JSON.stringify(msg));
+      assert(usage.input === 60 && usage.cacheRead === 40 && usage.output === 15 && usage.totalTokens === 115, JSON.stringify(usage));
+      return "trailer accounted for all 115 tokens";
+    });
+
+    for (const { model, sendKey } of [
+      { model: "cache-disabled", sendKey: false },
+      { model: "cache-short", sendKey: true },
+    ]) {
+      await runScenario(`109. Responses honors prompt cache key mode on ${model}`, async (env) => {
+        mock.setTurns([{ text: "Cache configuration applied" }]);
+        const res = await runMito(bin, modelArgs("s5-cache", model, ["--print", "Cache key"]), env);
+        assert(res.code === 0 && res.stdout.includes("Cache configuration applied"), res.stderr);
+        const req = mock.requests[0];
+        assert(req.path === "/cache/v1/responses", req.path);
+        assert((typeof req.body.prompt_cache_key === "string") === sendKey, req.rawBody);
+        assert(req.headers["x-client-request-id"] === "configured-affinity", JSON.stringify(req.headers));
+        assert(!("prompt_cache_retention" in req.body), "short cache sent long retention");
+        return "model cache-key mode and configured affinity reached the wire";
+      });
+    }
+
+    await runScenario("110. Azure Chat Completions keeps Azure wire compatibility when mapped to a deployment", async (env) => {
+      mock.setTurns([{ text: "Azure Chat done" }]);
+      const res = await runMito(bin, modelArgs("azure", "azure-chat", ["--thinking", "high", "--print", "Azure Chat"]), env, 20_000, {
+        AZURE_OPENAI_BASE_URL: `${mock.origin}/actual-azure/v1?api-version=2025-01-01-preview`,
+        AZURE_OPENAI_DEPLOYMENT_NAME_MAP: "azure-chat=mapped-chat",
+      });
+      assert(res.code === 0 && res.stdout.includes("Azure Chat done"), res.stderr);
+      const req = mock.requests[0];
+      assert(req.path === "/actual-azure/v1/chat/completions" && req.query === "?api-version=2025-01-01-preview", `${req.path}${req.query}`);
+      assert(req.body.model === "mapped-chat", req.rawBody);
+      assert(req.headers.authorization === "Bearer az-loopback-key", JSON.stringify(req.headers));
+      assert((req.body.messages as Array<{ role: string }>)[0].role === "system", req.rawBody);
+      assert(req.body.reasoning_effort === "high" && !("thinking" in req.body) && !("prompt_cache_key" in req.body), req.rawBody);
+      return "Azure base URL, bearer auth, system role, and deployment ID reached Chat Completions";
+    });
+
+    for (const provider of ["s5-responses", "azure"]) {
+      await runScenario(`111. ${provider} replays separate reasoning summaries and matching tool output`, async (env) => {
+        const model = provider === "azure" ? "gpt-6.1-terra" : "resp-model";
+        const reasoning = ["first", "second"].flatMap((part, index) => [
+          sseFrame({ type: "response.output_item.added", output_index: index, item: { type: "reasoning", id: `rs_${part}` } }),
+          sseFrame({ type: "response.reasoning_summary_text.delta", output_index: index, item_id: `rs_${part}`, delta: `summary-${part}` }),
+          sseFrame({ type: "response.output_item.done", output_index: index, item: {
+            type: "reasoning", id: `rs_${part}`, summary: [{ type: "summary_text", text: `summary-${part}` }],
+            ...(part === "first" ? { encrypted_content: "first-opaque" } : {}),
+          } }),
+        ]);
+        mock.setTurns([{ rawSse: [
+          ...reasoning,
+          sseFrame({ type: "response.output_item.added", output_index: 2, item: { type: "function_call", id: "fc_read", call_id: "call_replay", name: "read", arguments: "" } }),
+          sseFrame({ type: "response.output_item.done", output_index: 2, item: { type: "function_call", id: "fc_read", call_id: "call_replay", name: "read", arguments: '{"path":"a.txt"}' } }),
+          sseFrame({ type: "response.completed", response: { output: [
+            { type: "reasoning", id: "rs_second", encrypted_content: "second-opaque" },
+            { type: "reasoning", id: "rs_first", encrypted_content: "must-not-overwrite" },
+          ] } }),
+        ] }, { text: "Replay done" }]);
+        const res = await runMito(bin, modelArgs(provider, model, ["--mode", "json", "--tools", "read", "Replay"]), env, 20_000, {
+          AZURE_OPENAI_DEPLOYMENT_NAME_MAP: "gpt-6.1-terra=azure-replay",
+        });
+        assert(res.code === 0 && mock.requests.length === 2, `${res.stderr} requests=${mock.requests.length}`);
+        const req = mock.requests[1];
+        const input = req.body.input as Array<Record<string, unknown>>;
+        const items = input.filter((entry) => entry.type === "reasoning");
+        assert(items.length === 2 && items[0].encrypted_content === "first-opaque" && items[1].encrypted_content === "second-opaque", JSON.stringify(items));
+        for (const [index, part] of ["first", "second"].entries()) {
+          assert(JSON.stringify(items[index].summary) === JSON.stringify([{ type: "summary_text", text: `summary-${part}` }]), JSON.stringify(items));
+        }
+        const call = input.find((entry) => entry.type === "function_call");
+        const output = input.find((entry) => entry.type === "function_call_output");
+        assert(call?.call_id === "call_replay" && output?.call_id === call.call_id && String(output?.output).includes("ALPHA_FILE_CONTENT"), req.rawBody);
+        if (provider === "azure") assert(req.body.model === "azure-replay", req.rawBody);
+        return "terminal backfill matched item IDs and replay kept each summary with its own signature";
+      });
+    }
+
+    for (const { label, signature, thought, replay } of [
+      { label: "signed empty thinking", signature: "dGg=", thought: true, replay: true },
+      { label: "signed empty text", signature: "dHg=", thought: false, replay: true },
+      { label: "misaligned signature", signature: "abc", thought: true, replay: false },
+      { label: "embedded padding", signature: "ab=c", thought: false, replay: false },
+    ]) {
+      await runScenario(`112. Gemini 3 tool replay handles ${label}`, async (env) => {
+        mock.setTurns([{
+          googleParts: [
+            { text: "", ...(thought ? { thought: true } : {}), thoughtSignature: signature },
+            { functionCall: { id: "g3_sig", name: "read", args: { path: "a.txt" } },
+              ...(!replay ? { thoughtSignature: signature } : {}) },
+          ],
+        }, { text: "Signed replay done" }]);
+        const res = await runMito(bin, modelArgs("s5-google", "gemini-3.5-flash", ["--tools", "read", "--print", "Gemini replay"]), env);
+        assert(res.code === 0 && mock.requests.length === 2 && res.stdout.includes("Signed replay done"), res.stderr);
+        const contents = mock.requests[1].body.contents as Array<{ role: string; parts: Array<Record<string, unknown>> }>;
+        const parts = contents.find((content) => content.role === "model")?.parts ?? [];
+        assert(parts.length === (replay ? 2 : 1), JSON.stringify(parts));
+        assert(parts.some((part) => part.thoughtSignature === signature) === replay, JSON.stringify(parts));
+        if (replay) assert(parts[0].text === "" && Boolean(parts[0].thought) === thought, JSON.stringify(parts));
+        const response = contents.flatMap((content) => content.parts).find((part) => part.functionResponse)?.functionResponse as Record<string, unknown>;
+        assert(response?.id === "g3_sig", JSON.stringify(contents));
+        return "function result retained its ID and replay applied base64 validation";
+      });
+    }
+
+    for (const { provider, model, reason } of [
+      { provider: "s5-google", model: "gemini-2.5-flash", reason: "SAFETY" },
+      { provider: "s5-google", model: "gemini-3.5-flash", reason: "RECITATION" },
+      { provider: "google-vertex", model: "gemini-2.5-flash", reason: "SAFETY" },
+      { provider: "google-vertex", model: "gemini-2.5-flash", reason: "RECITATION" },
+    ]) {
+      await runScenario(`113. ${provider} surfaces ${reason}`, async (env) => {
+        mock.setTurns([{ finishReason: reason }]);
+        const res = await runMito(bin, modelArgs(provider, model, ["--mode", "json", "Terminal reason"]), env);
+        const msg = lastAssistant(parseJsonLines(res.stdout));
+        assert(res.code !== 0 && messageStopReason(msg) === "error" && String(msg.errorMessage).includes(reason), JSON.stringify(msg));
+        assert(mock.requests.length === 1, "terminal provider reason was retried");
+        if (provider === "google-vertex") {
+          const req = mock.requests[0];
+          assert(req.path === `/vertex/v1/models/${model}:streamGenerateContent` && req.query === "?alt=sse", req.path);
+          assert(req.headers["x-goog-api-key"] === "vertex-loopback-key" && req.headers["x-vertex-route"] === "mock-vertex", JSON.stringify(req.headers));
+        }
+        return `preserved ${reason} on the selected API`;
+      });
+    }
+
+    for (const model of ["gemini-2.5-flash", "gemini-3.5-flash"]) {
+      await runScenario(`114. ${model} routes multiple image tool results to the right parts`, async (env) => {
+        writeFileSync(join(env.cwd, "one.png"), Buffer.from(TINY_PNG_BASE64, "base64"));
+        writeFileSync(join(env.cwd, "two.png"), Buffer.from(TINY_PNG_BASE64, "base64"));
+        mock.setTurns([{
+          toolCalls: [
+            { id: "pic_a", name: "read", arguments: { path: "one.png" } },
+            { id: "pic_b", name: "read", arguments: { path: "two.png" } },
+          ],
+        }, { text: "Images received" }]);
+        const res = await runMito(bin, modelArgs("s5-google", model, ["--tools", "read", "--print", "Read images"]), env);
+        assert(res.code === 0 && res.stdout.includes("Images received") && mock.requests.length === 2, res.stderr);
+        const contents = mock.requests[1].body.contents as Array<{ parts: Array<Record<string, unknown>> }>;
+        const responses = contents.filter((content) => content.parts.some((part) => part.functionResponse));
+        if (model === "gemini-3.5-flash") {
+          assert(responses.length === 1 && responses[0].parts.length === 2, JSON.stringify(responses));
+          assert(responses[0].parts.every((part) => JSON.stringify(part.functionResponse).includes('"inlineData"')), JSON.stringify(responses));
+        } else {
+          assert(responses.length === 2 && responses.every((content) => !JSON.stringify(content).includes('"inlineData"')), JSON.stringify(responses));
+          assert(contents.filter((content) => content.parts.some((part) => part.inlineData)).length === 2, JSON.stringify(contents));
+        }
+        return "both image results reached the wire in the model's expected format";
+      });
+    }
+
+    await runScenario("115. Bedrock-compatible endpoint receives custom path and bearer headers", async (env) => {
+      mock.setTurns([{ rawSse: [
+        sseFrame({ contentBlockDelta: { contentBlockIndex: 0, delta: { text: "Bedrock replied" } } }),
+        sseFrame({ messageStop: { stopReason: "end_turn" } }),
+      ] }]);
+      const res = await runMito(bin, modelArgs("s5-bedrock", "us.mock-v1:0", ["--print", "Bedrock proxy"]), env);
+      assert(res.code === 0 && res.stdout.includes("Bedrock replied"), `${res.stdout}\n${res.stderr}`);
+      const req = mock.requests[0];
+      assert(req.path === "/bedrock/model/us.mock-v1:0/converse-stream", req.path);
+      assert(req.headers["x-bedrock-route"] === "mock-bedrock" && req.headers.authorization === "Bearer bedrock-loopback-key", JSON.stringify(req.headers));
+      return "custom Bedrock proxy streamed through the production codec";
+    });
+
+    await runScenario("116. Groq uses rate-limit reset for exhausted tokens only", async (env) => {
+      mock.setTurns([{
+        httpStatus: 429,
+        omitRetryAfter: true,
+        httpHeaders: {
+          "x-ratelimit-remaining-tokens": "0",
+          "x-ratelimit-reset-tokens": "700ms",
+          "x-ratelimit-remaining-requests": "5",
+          "x-ratelimit-reset-requests": "15s",
+        },
+      }, { text: "Reset recovered" }]);
+      const res = await runMito(bin, modelArgs("groq", "openai/gpt-oss-120b", ["--print", "Reset"]), env);
+      assert(res.code === 0 && res.stdout.includes("Reset recovered") && mock.requests.length === 2, res.stderr);
+      const delay = mock.requests[1].receivedAt - mock.requests[0].receivedAt;
+      assert(delay >= 680 && delay < 2000, `wrong reset interval ${delay}ms`);
+      return `retried after ${Math.round(delay)}ms`;
+    }, { settingsRaw: retrySettings(1, 2000) });
+
+    await runScenario("117. Cerebras retry budget counts attempts and uses bounded fallback jitter", async (env) => {
+      mock.setTurns([{ httpStatus: 502 }, { httpStatus: 502 }, { text: "Budget exceeded" }]);
+      const res = await runMito(bin, modelArgs("cerebras", "gpt-oss-120b", ["--print", "Budget"]), env);
+      assert(res.code !== 0 && mock.requests.length === 2, `exit=${res.code} requests=${mock.requests.length}`);
+      const delay = mock.requests[1].receivedAt - mock.requests[0].receivedAt;
+      assert(delay >= 350 && delay <= 700, `wrong backoff interval ${delay}ms`);
+      return `one retry after ${Math.round(delay)}ms, then provider error`;
+    }, { settingsRaw: retrySettings(1, 2000) });
+
+    await runScenario("118. OpenRouter aborts during server Retry-After and accepts a fresh prompt", async (env) => {
+      mock.setTurns([{ httpStatus: 429, retryAfter: "5" }, { text: "FRESH_AFTER_BACKOFF" }]);
+      const rpc = new RpcClient(bin, modelArgs("openrouter", "openai/gpt-4o", ["--mode", "rpc"]), env);
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "Try then wait" });
+        assert((await rpc.waitForResponse("p1")).success === true, "prompt rejected");
+        await waitUntil(() => mock.requests.length === 1, 2000, "initial request");
+        rpc.send({ id: "abort", type: "abort" });
+        assert((await rpc.waitForResponse("abort")).success === true, "abort rejected");
+        const end = await rpc.waitFor((event) => event.type === "agent_end", "aborted turn", 2000);
+        assert(end.aborted === true && mock.requests.length === 1, JSON.stringify(end));
+        rpc.send({ id: "p2", type: "prompt", message: "Fresh request" });
+        assert((await rpc.waitForResponse("p2")).success === true, "fresh prompt rejected");
+        const next = await rpc.waitFor((event) => event.type === "agent_end", "fresh turn", 2000);
+        assert(next.aborted === false && JSON.stringify(next).includes("FRESH_AFTER_BACKOFF"), JSON.stringify(next));
+        return "backoff cancelled before the retry and the next turn completed";
+      } finally {
+        await rpc.close();
+      }
+    }, { settingsRaw: retrySettings(2, 6000) });
+
+    await runScenario("119. xAI aborts a Responses stream and keeps the next turn usable", async (env) => {
+      return abortThenFollowUpRpcScenario(env, "xai", "grok-4.5", {
+        slowChunks: 50, slowDelayMs: 100, slowTextPrefix: "slow",
+      });
+    });
+
+    for (const { model, long } of [
+      { model: "cache-long", long: true },
+      { model: "cache-short", long: false },
+    ]) {
+      await runScenario(`120. Responses applies environment long retention to ${model} when supported`, async (env) => {
+        mock.setTurns([{ text: "Cache retention applied" }]);
+        const res = await runMito(bin, modelArgs("s5-cache", model, ["--print", "Long retention"]), env, 20_000, {
+          PI_CACHE_RETENTION: "long",
+        });
+        assert(res.code === 0 && res.stdout.includes("Cache retention applied"), res.stderr);
+        const body = mock.requests[0].body;
+        assert((body.prompt_cache_retention === "24h") === long, JSON.stringify(body));
+        assert(typeof body.prompt_cache_key === "string", "long retention discarded the cache key");
+        return long ? "24h retention with a cache key" : "cache key only for a short-retention model";
+      });
+    }
+
+    await runScenario("121. Completions empty SSE reports a missing finish reason", async (env) => {
+      mock.setTurns([{ rawSse: [] }]);
+      const res = await runMito(bin, modelArgs("s5-oai", "mock-model", ["--print", "Empty stream"]), env);
+      assert(res.code !== 0 && `${res.stdout}\n${res.stderr}`.includes("without finish_reason"), res.stderr);
+      return "empty Completions stream produced a terminal error";
+    });
+
+    await runScenario("122. A server HTTP-date Retry-After still obeys the maximum delay", async (env) => {
+      mock.setTurns([{ httpStatus: 429, retryAfter: new Date(Date.now() + 5_000).toUTCString() }]);
+      const res = await runMito(bin, modelArgs("s5-oai", "mock-model", ["--print", "Date timeout"]), env);
+      assert(res.code !== 0 && mock.requests.length === 1, `exit=${res.code} requests=${mock.requests.length}`);
+      const error = `${res.stdout}\n${res.stderr}`;
+      assert(/Server requested [345]s retry delay \(max: 1s\)/.test(error), error);
+      return "retry was refused before opening another request";
+    }, { settingsRaw: retrySettings(2, 1000) });
+
+    for (const { count, error } of [
+      { count: 1, error: "unfinished tool call" },
+      { count: 2, error: "parallel tool calls without output_index" },
+    ]) {
+      await runScenario(`123. Responses refuses to execute ${error}`, async (env) => {
+        const calls = Array.from({ length: count }, (_, index) => ({
+          type: "function_call", id: `fc_${index}`, call_id: `call_${index}`, name: "read",
+          arguments: JSON.stringify({ path: "secret.txt" }),
+        }));
+        mock.setTurns([{ rawSse: [
+          ...calls.map((item) => sseFrame({ type: "response.output_item.added", item })),
+          ...(count > 1 ? calls.map((item) => sseFrame({ type: "response.output_item.done", item })) : []),
+          sseFrame({ type: "response.completed" }),
+        ] }]);
+        const res = await runMito(bin, modelArgs("s5-responses", "resp-model", ["--mode", "json", "--tools", "read", "Read"]), env);
+        const events = parseJsonLines(res.stdout);
+        assert(res.code !== 0 && String(lastAssistant(events).errorMessage).includes(error), `${res.stdout}\n${res.stderr}`);
+        assert(toolExecutions(events).starts.size === 0 && mock.requests.length === 1, "unconfirmed tool call was executed");
+        return "provider stream failed before any tool execution";
+      });
+    }
+
+    await runScenario("124. Copilot to Completions handoff keeps long composite tool IDs distinct", async (env) => {
+      const calls = ["a", "b"].map((suffix) => ({
+        type: "function_call", id: `fc_${"A".repeat(80)}_${suffix}`, call_id: "call_shared",
+        name: "read", arguments: JSON.stringify({ path: `${suffix}.txt` }),
+      }));
+      mock.setTurns([{ rawSse: [
+        ...calls.map((item, output_index) => sseFrame({ type: "response.output_item.added", output_index, item })),
+        ...calls.map((item, output_index) => sseFrame({ type: "response.output_item.done", output_index, item })),
+        sseFrame({ type: "response.completed" }),
+      ] }, { text: "Both read" }, { text: "Handoff done" }]);
+      const rpc = new RpcClient(bin, modelArgs("github-copilot", "gpt-5.4", ["--mode", "rpc", "--tools", "read"]), env);
+      try {
+        rpc.send({ id: "first", type: "prompt", message: "Read both files" });
+        assert((await rpc.waitForResponse("first")).success === true, "initial prompt rejected");
+        const read = await rpc.waitFor((event) => event.type === "agent_end", "read completed");
+        assert(JSON.stringify(read).includes("Both read") && mock.requests.length === 2, JSON.stringify(read));
+        rpc.send({ id: "model", type: "set_model", provider: "s5-oai", modelId: "mock-model" });
+        assert((await rpc.waitForResponse("model")).success === true, "handoff model rejected");
+        rpc.send({ id: "second", type: "prompt", message: "Use results" });
+        assert((await rpc.waitForResponse("second")).success === true, "handoff prompt rejected");
+        const handoff = await rpc.waitFor((event) => event.type === "agent_end", "handoff completed");
+        assert(JSON.stringify(handoff).includes("Handoff done"), JSON.stringify(handoff));
+        const req = mock.requests[2];
+        const messages = req.body.messages as Array<{
+          role: string; tool_calls?: Array<{ id: string }>; tool_call_id?: string; content?: unknown;
+        }>;
+        const ids = messages.flatMap((message) => message.tool_calls ?? []).map((call) => call.id);
+        assert(ids.length === 2 && new Set(ids).size === 2 && ids.every((id) => /^[A-Za-z0-9_-]{1,40}$/.test(id)), req.rawBody);
+        const outputs = messages.filter((message) => message.role === "tool");
+        assert(outputs[0]?.tool_call_id === ids[0] && String(outputs[0].content).includes("ALPHA_FILE_CONTENT"), req.rawBody);
+        assert(outputs[1]?.tool_call_id === ids[1] && String(outputs[1].content).includes("BETA_FILE_CONTENT"), req.rawBody);
+        return "each bounded call ID matched its own tool output after the handoff";
+      } finally {
+        await rpc.close();
+      }
+    });
+
+    for (const role of ["developer", "system"]) {
+      await runScenario(`125. Responses honors the configured ${role} instruction role`, async (env) => {
+        mock.setTurns([{ text: "Instruction received" }]);
+        const res = await runMito(bin, modelArgs("s5-responses", `resp-${role}`, [
+          ...sysTextArg("Use the configured instruction role."), "--print", "Role check",
+        ]), env);
+        assert(res.code === 0 && res.stdout.includes("Instruction received"), res.stderr);
+        const req = mock.requests[0];
+        const first = (req.body.input as Array<Record<string, unknown>>)[0];
+        assert(first.role === role && String(first.content).includes("Use the configured instruction role."), JSON.stringify(first));
+        assert(!("instructions" in req.body), "request duplicated the system prompt");
+        return `explicit ${role} role reached the Responses input`;
+      });
+    }
   } finally {
     mock.stop();
   }
