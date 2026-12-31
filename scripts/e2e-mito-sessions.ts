@@ -9262,6 +9262,429 @@ async function main() {
       return "the incomplete byte was replaced consistently in the update and final output";
     });
 
+    async function withParityTui<T>(env: IsolatedEnv, flags: string[], fn: (
+      write: (input: string) => void, see: (text: string) => Promise<void>, output: () => string,
+    ) => Promise<T>) {
+      const decoder = new TextDecoder();
+      let output = "";
+      const child = Bun.spawn([bin, ...flags, "--mode", "tui", "--offline"], {
+        cwd: env.cwd, env: env.env,
+        terminal: { cols: 110, rows: 32, data(_, bytes) { output += decoder.decode(bytes, { stream: true }); } },
+      });
+      const write = (input: string) => child.terminal.write(input);
+      const see = async (text: string) => {
+        try {
+          await waitUntil(() => output.includes(text) || child.exitCode !== null, 10_000, text);
+        } catch (error) {
+          throw new Error(`${error}: ${JSON.stringify(output.slice(-2200))}`);
+        }
+        assert(output.includes(text), output.slice(-1500));
+      };
+      try {
+        const result = await fn(write, see, () => output);
+        write("\x04");
+        await waitUntil(() => child.exitCode !== null, 10_000, "TUI exit");
+        assert(child.exitCode === 0, output.slice(-1500));
+        return result;
+      } finally {
+        if (child.exitCode === null) child.kill("SIGKILL");
+        await child.exited;
+        child.terminal.close();
+      }
+    }
+
+    await runScenario("[#21168] Local extension paths load without becoming packages", async env => {
+      const command = (name: string) => `export default pi => pi.registerCommand("${name}", {
+        description: "Local extension", handler: async () => {},
+      });`;
+      const absolute = fixture(env.root, "absolute.mjs", command("absolute-extension"));
+      fixture(env.agentDir, "relative.mjs", command("relative-extension"));
+      writeFileSync(env.settingsJsonPath, JSON.stringify(defaultSettingsObj({ extensions: [absolute, "./relative.mjs"] })));
+      const listed = await commands(env, resourceArgs.filter(flag => flag !== "--no-extensions"));
+      assert(listed.some(command => command.name === "absolute-extension") &&
+        listed.some(command => command.name === "relative-extension"), JSON.stringify(listed));
+      const packages = await runMito(bin, ["list"], env);
+      assert(packages.code === 0 && packages.stdout.trim() === "No packages installed.", packages.stderr || packages.stdout);
+      return "both configured extensions were available and the package list was empty";
+    });
+
+    await runScenario("[#21169] A package object filters its extensions and can disable all its skills", async env => {
+      const simple = join(env.root, "simple-package");
+      const filtered = join(env.root, "filtered-package");
+      for (const [dir, names] of [[simple, ["ordinary"]], [filtered, ["oracle", "hidden"]]] as const) {
+        fixture(dir, "package.json", JSON.stringify({ name: dir.split("/").at(-1), version: "1.0.0",
+          pi: { extensions: names.map(name => `extensions/${name}.mjs`), skills: ["skills"] } }));
+        for (const name of names) {
+          fixture(dir, `extensions/${name}.mjs`, `export default pi => pi.registerCommand("${name}", {
+            description: "Package command", handler: async () => {},
+          });`);
+        }
+      }
+      const hiddenSkill = fixture(filtered, "skills/package-review/SKILL.md",
+        "---\nname: package-review\ndescription: Review marker.\n---\nPackage review instructions.");
+      const flags = resourceArgs.filter(flag => flag !== "--no-extensions");
+      writeFileSync(env.settingsJsonPath, JSON.stringify(defaultSettingsObj({ packages: [simple, filtered] })));
+      const unfiltered = await printOnce(env, "Check ordinary resources", flags);
+      assert(providerSystemMessages(unfiltered).some(row => String(row.content).includes(hiddenSkill)), "skill fixture was not discovered");
+      writeFileSync(env.settingsJsonPath, JSON.stringify(defaultSettingsObj({ packages: [simple, {
+        source: filtered, extensions: ["extensions/oracle.mjs"], skills: [],
+      }] })));
+      const listed = (await commands(env, flags)).map(command => command.name);
+      assert(listed.includes("ordinary") && listed.includes("oracle") && !listed.includes("hidden"), JSON.stringify(listed));
+      mock.reset();
+      const request = await printOnce(env, "Check filtered resources", flags);
+      assert(!providerSystemMessages(request).some(row => String(row.content).includes(hiddenSkill)), "empty skills filter allowed the skill");
+      return "the string package stayed active and the package object applied both resource filters";
+    });
+
+    await runScenario("[#21182] An invalid default trust policy opens the ordinary trust prompt", async env => {
+      writeProjectSettings(env, { defaultTools: ["grep"] });
+      await withParityTui(env, [...resourceArgs, "--no-session"], async (write, see) => {
+        await see("Trust");
+        await see("Do not trust");
+        write("\x1b[B\x1b[B\x1b[B\r");
+        await see("Project marked as untrusted");
+      });
+      return "a project with settings required a trust decision when the global policy was invalid";
+    }, { settingsObj: { defaultProjectTrust: "sometimes" } });
+
+    await runScenario("[#21205] Saving a theme preserves shellCommandPrefix", async env => {
+      await withParityTui(env, [...resourceArgs, "--no-session"], async (write, see) => {
+        await see("s9-oai/mock-model");
+        write("/theme light\r");
+        await waitUntil(() => {
+          try {
+            return JSON.parse(readFileSync(env.settingsJsonPath, "utf8")).theme === "light";
+          } catch {
+            return false;
+          }
+        }, 10_000, "theme saved");
+        const settings = JSON.parse(readFileSync(env.settingsJsonPath, "utf8"));
+        assert(settings.shellCommandPrefix === "shopt -s expand_aliases", JSON.stringify(settings));
+      });
+      return "the theme changed on disk while the configured shell prefix survived the settings write";
+    }, { settingsObj: { theme: "dark", shellCommandPrefix: "shopt -s expand_aliases" } });
+
+    for (const [title, legacy, notices] of [
+      ["[#21171] A settings save rewrites the legacy notice flag as per-notice values", false,
+        { cacheMisses: false, cacheWarming: false, compactionCosts: false, reasoningDrops: false }],
+      ["[#21173] An explicit notice value wins over the legacy all-notices flag", true,
+        { cacheMisses: true, cacheWarming: false, compactionCosts: true, reasoningDrops: true }],
+    ] as const) {
+      await runScenario(title, async env => {
+        await withParityTui(env, [...resourceArgs, "--no-session"], async (write, see) => {
+          await see("s9-oai/mock-model");
+          write("/theme light\r");
+          await waitUntil(() => {
+            try {
+              return JSON.parse(readFileSync(env.settingsJsonPath, "utf8")).theme === "light";
+            } catch {
+              return false;
+            }
+          }, 10_000, "theme saved");
+          const stored = JSON.parse(readFileSync(env.settingsJsonPath, "utf8"));
+          assert(stored.theme === "light" && !Object.hasOwn(stored, "showCacheMissNotices") && Bun.deepEquals(stored.notices, notices), JSON.stringify(stored));
+        });
+        return "a live settings write persisted the migrated notice options and dropped the legacy key";
+      }, { settingsObj: { theme: "dark", showCacheMissNotices: legacy, ...(legacy ? { notices: { cacheWarming: false } } : {}) } });
+    }
+
+    await runScenario("[#21513] A non-triggering custom message added during before_agent_start reaches the first request", async env => {
+      const source = `export default pi => pi.on("before_agent_start", () => {
+        pi.sendMessage({ customType: "note", content: "context from handler", display: true }, { triggerTurn: false });
+      });`;
+      mock.setTurns([{ text: "done" }]);
+      await withTestExtension(env, join(env.sessionsDir, "first-request.jsonl"), source, rpc => settledPrompt(rpc, "hello"));
+      assert(mock.requests.length === 1 && requestMessagesJson(mock.requests[0]).includes("context from handler"), JSON.stringify(mock.requests.map(requestUserTexts)));
+      return "the initial request included the hook's custom message and no second turn started";
+    });
+
+    await runScenario("[#19009] A custom tool without a snippet stays callable and out of the tool prompt", async env => {
+      const source = `export default pi => pi.registerTool({
+        name: "dynamic_tool", label: "Dynamic Tool", description: "Dynamic test tool",
+        parameters: { type: "object", properties: {} },
+        execute: async () => ({ content: [{ type: "text", text: "Dynamic result" }], details: {} }),
+      });`;
+      mock.setTurns([{ toolCalls: [{ id: "dynamic", name: "dynamic_tool" }] }, { text: "done" }]);
+      await withTestExtension(env, join(env.sessionsDir, "hidden-tool.jsonl"), source,
+        rpc => settledPrompt(rpc, "Try the custom tool"), ["--tools", "dynamic_tool"]);
+      assert(mock.requests.length === 2 && providerToolNames(mock.requests[0]).includes("dynamic_tool"), "custom tool was not active");
+      const system = providerSystemMessages(mock.requests[0]).map(row => row.content).join("\n");
+      assert(!system.includes("dynamic_tool") && !system.includes("Dynamic test tool") &&
+        requestMessagesJson(mock.requests[1]).includes("Dynamic result"), system.slice(0, 700));
+      return "the custom tool ran even though its name and description were absent from the system prompt";
+    });
+
+    await runScenario("[#21854] A forced system prompt reaches the provider as exact unsectioned text", async env => {
+      const prompt = "Return one exact sentence.";
+      const source = `export default pi => pi.on("before_agent_start", () => ({ systemPrompt: ${JSON.stringify(prompt)} }));`;
+      const extension = fixture(env.root, "forced-prompt.mjs", source);
+      const request = await printOnce(env, "Check the forced instructions", [...resourceArgs.filter(flag => flag !== "--no-extensions"), "-e", extension]);
+      assert(Bun.deepEquals(providerSystemMessages(request).map(row => row.content), [prompt]), JSON.stringify(providerSystemMessages(request)));
+      return "the provider received the forced prompt verbatim without default sections";
+    });
+
+    await runScenario("[#21620] Reload applies changes to top-level prompt settings", async env => {
+      fixture(env.agentDir, "prompts/initial.md", "---\ndescription: Initially configured\n---\nInitial body.");
+      fixture(env.agentDir, "later.md", "---\ndescription: Reloaded prompt\n---\nReloaded body.");
+      const path = join(env.sessionsDir, "prompt-reload.jsonl");
+      assert((await commands(env)).some(command => command.name === "initial"), "the original template was not discovered");
+      mock.setTurns([{ text: ["ReloadedReply"] }]);
+      await withParityTui(env, [...resourceArgs, "--session", path], async (write, see) => {
+        await see("s9-oai/mock-model");
+        writeFileSync(env.settingsJsonPath, JSON.stringify(defaultSettingsObj({ prompts: ["-prompts/initial.md", "./later.md"] })));
+        write("/reload\r");
+        await see("Reloaded extensions");
+        write("/initial\r");
+        await see("Unknown command: /initial");
+        write("/later\r");
+        await waitUntil(() => existsSync(path) && readFileSync(path, "utf8").includes("ReloadedReply"), 10_000, "reloaded reply persisted");
+      });
+      assert(Bun.deepEquals(mock.requests.map(request => requestUserTexts(request).at(-1)),
+        ["Reloaded body."]), JSON.stringify(mock.requests.map(requestUserTexts)));
+      return "reload stopped expanding the excluded template and picked up the newly configured template";
+    });
+
+    await runScenario("[#22176] An explicit resume model is recorded with the next prompt", async env => {
+      const path = restoredTranscript(env, [
+        { type: "model_change", provider: "router", modelId: "auto" },
+        user("First question"), restoredAssistant("Previous answer"),
+      ]);
+      const original = readFileSync(path, "utf8");
+      mock.setTurns([{ text: "Done" }]);
+      await withRpcArgs(env, ["--session", path, "--model", "reasoning-model"], async rpc => {
+        await sessionCommand(rpc, "get_state");
+        assert(readFileSync(path, "utf8") === original, "opening changed the saved selection");
+      });
+      const extension = fixture(env.root, "router.mjs", `export default pi => pi.registerVirtualModel({
+        provider: "router", id: "auto", name: "Auto",
+        route() { throw new Error("unexpected routing after explicit override"); },
+      });`);
+      const result = await runMito(bin, [...cliArgs("s9-oai", "reasoning-model", ["--session", path, "--print", "Again"])
+        .filter(flag => flag !== "--no-extensions"), "-e", extension], env);
+      assert(result.code === 0, result.stderr);
+      const changes = readSession(path).entries.filter(row => row.type === "model_change");
+      assert(Bun.deepEquals(changes.map(row => [row.provider, row.modelId]), [
+        ["router", "auto"], ["s9-oai", "reasoning-model"],
+      ]) && mock.requests.length === 1 && mock.requests[0].body.model === "reasoning-model", JSON.stringify(changes));
+      return "opening left the original virtual selection intact and the next prompt persisted the explicit override";
+    });
+
+    await runScenario("[#19205] Saving a credential preserves an external edit made after startup", async env => {
+      const auth = fixture(env.agentDir, "auth.json", JSON.stringify({ "s9-alt": { type: "api_key", key: "old-key" } }));
+      const externallyAdded = { type: "api_key", key: "external-fixture-key" };
+      await withParityTui(env, [...resourceArgs, "--no-session"], async (write, see) => {
+        await see("s9-oai/mock-model");
+        write("/login\r");
+        await see("Provider Login");
+        write("s9-alt\r");
+        await see("Login: s9-alt");
+        writeFileSync(auth, JSON.stringify({ "s9-alt": { type: "api_key", key: "old-key" }, external: externallyAdded }));
+        write("new-fixture-key\r");
+        await waitUntil(() => {
+          try {
+            return JSON.parse(readFileSync(auth, "utf8"))["s9-alt"]?.key === "new-fixture-key";
+          } catch {
+            return false;
+          }
+        }, 10_000, "credential saved");
+      });
+      assert(Bun.deepEquals(JSON.parse(readFileSync(auth, "utf8")), {
+        "s9-alt": { type: "api_key", key: "new-fixture-key" }, external: externallyAdded,
+      }), "the credential save did not preserve the external edit");
+      return "the changed credential and the independently written credential were both present on disk";
+    });
+
+    await runScenario("[#20284] An invalid model property appears once as a startup warning", async env => {
+      const result = await runMito(bin, [...COMMON_FLAGS, "--mode", "rpc", "--no-session"], env, 25_000, "");
+      const warnings = result.stderr.split("\n").filter(line => line.startsWith("Warning: models.json error:"));
+      assert(result.code === 0 && warnings.length === 1 && warnings[0].includes("providers.local.models.0.contextWindow"), result.stderr);
+      return "the live RPC startup reported one diagnostic for the invalid configuration property";
+    }, { modelsRaw: JSON.stringify({ providers: { local: {
+      api: "openai-completions", baseUrl: "http://127.0.0.1:1/v1", models: [{ id: "local-model", contextWindow: "bad" }],
+    } } }) });
+
+    for (const [title, reason] of [
+      ["[#21501] An extension user message sent while idle starts a provider turn", "startup"],
+      ["[#21690] A replacement session displays the user turn started by its session_start hook", "new"],
+    ] as const) {
+      await runScenario(title, async env => {
+        const extension = fixture(env.root, "start-user.mjs", `export default pi => pi.on("session_start", event => {
+          if (event.reason === ${JSON.stringify(reason)}) pi.sendUserMessage("user from start");
+        });`);
+        const path = compactableHistory(env);
+        mock.setTurns([{ text: ["assistant from start"] }]);
+        await withParityTui(env, [...sessionArgs(path).filter(flag => flag !== "--no-extensions"),
+          "--session-dir", env.sessionsDir, "-e", extension], async (write, see) => {
+          await see("s9-oai/mock-model");
+          if (reason === "new") {
+            assert(mock.requests.length === 0, "the startup hook sent the replacement message early");
+            write("/new\r");
+            await see("Started new session");
+          }
+          await see("user from start");
+          await see("assistant from start");
+          await waitUntil(() => walkFiles(env.sessionsDir, ".jsonl").some(file =>
+            readFileSync(file, "utf8").includes("assistant from start")), 10_000, "startup assistant reply persisted");
+        });
+        const paths = walkFiles(env.sessionsDir, ".jsonl");
+        const session = reason === "startup" ? path : paths.find(file => file !== path);
+        assert(session && mock.requests.length === 1 && requestUserTexts(mock.requests[0]).at(-1) === "user from start" &&
+          entryMessageText(entriesOfRole(readSession(session).entries, "assistant").at(-1)!) === "assistant from start", "the extension turn was not saved in the intended session");
+        return "the extension's idle prompt and provider reply were both displayed and persisted";
+      });
+    }
+
+    await runScenario("[#21689] A replacement session displays and persists a custom message from session_start", async env => {
+      const extension = fixture(env.root, "start-custom.mjs", `export default pi => pi.on("session_start", event => {
+        if (event.reason === "new") pi.sendMessage({ customType: "session-start", content: "custom from start", display: true });
+      });`);
+      const path = compactableHistory(env);
+      mock.setTurns([{ text: ["CustomStartReply"] }]);
+      await withParityTui(env, [...sessionArgs(path).filter(flag => flag !== "--no-extensions"),
+        "--session-dir", env.sessionsDir, "-e", extension], async (write, see) => {
+        await see("s9-oai/mock-model");
+        write("/new\r");
+        await see("Started new session");
+        await see("custom from start");
+        assert(mock.requests.length === 0, "the custom message started a provider turn");
+        write("Save this transcript\r");
+        await waitUntil(() => walkFiles(env.sessionsDir, ".jsonl").some(file =>
+          readFileSync(file, "utf8").includes("CustomStartReply")), 10_000, "custom startup turn persisted");
+      });
+      const next = walkFiles(env.sessionsDir, ".jsonl").find(file => file !== path);
+      assert(next && readSession(next).entries.some(row => row.type === "custom_message" &&
+        row.customType === "session-start" && row.content === "custom from start"), "the replacement did not store its startup message");
+      return "the replacement was already displaying its own state when the extension message arrived";
+    });
+
+    await runScenario("[#21688] A replacement session renders its state before startup notification", async env => {
+      const extension = fixture(env.root, "start-notice.mjs", `export default pi => pi.on("session_start", (event, ctx) => {
+        if (event.reason === "new") ctx.ui.notify("Hello Error", "error");
+      });`);
+      const path = compactableHistory(env);
+      await withParityTui(env, [...sessionArgs(path).filter(flag => flag !== "--no-extensions"), "-e", extension],
+        async (write, see, terminalOutput) => {
+          await see("Recent answer");
+          write("/new\r");
+          await see("Hello Error");
+          const output = terminalOutput();
+          const replaced = output.indexOf("Started new session");
+          assert(replaced >= 0 && replaced < output.indexOf("Hello Error"), output.slice(-1000));
+        });
+      return "the terminal rendered the replacement session before the extension notified";
+    });
+
+    await runScenario("[#21691] Reload redraws before the extension can notify from session_start", async env => {
+      const extension = fixture(env.root, "reload-notice.mjs", `export default pi => pi.on("session_start", (event, ctx) => {
+        ctx.ui.notify("Notification-" + event.reason, "error");
+      });`);
+      await withParityTui(env, [...resourceArgs.filter(flag => flag !== "--no-extensions"), "--no-session", "-e", extension],
+        async (write, see, terminalOutput) => {
+          await see("Notification-startup");
+          write("/reload\r");
+          await see("Notification-reload");
+          const output = terminalOutput();
+          const refreshed = output.indexOf("Reloaded extensions");
+          assert(refreshed > output.indexOf("Notification-startup") && refreshed < output.indexOf("Notification-reload"), output.slice(-1200));
+        });
+      return "the live TUI reported startup and rendered its reload state before the reload notification";
+    });
+
+    await runScenario("[#21692] Reload reveals newly enabled thinking text before session_start notifies", async env => {
+      const answer = restoredAssistant("Visible answer");
+      const path = restoredTranscript(env, [user("Question"), { ...answer, message: { ...answer.message, content: [
+        { type: "thinking", thinking: "ReasoningMarker", thinkingSignature: "" }, ...answer.message.content,
+      ] } }]);
+      const extension = fixture(env.root, "reload-thinking.mjs", `export default pi => pi.on("session_start", (event, ctx) => {
+        if (event.reason === "reload") ctx.ui.notify("ThinkingReloaded", "info");
+      });`);
+      await withParityTui(env, [...sessionArgs(path).filter(flag => flag !== "--no-extensions"), "-e", extension],
+        async (write, see, terminalOutput) => {
+          await see("Visible answer");
+          assert(!terminalOutput().includes("ReasoningMarker"), "startup showed thinking while hidden");
+          writeFileSync(env.settingsJsonPath, JSON.stringify(defaultSettingsObj({ hideThinkingBlock: false })));
+          write("/reload\r");
+          await see("ThinkingReloaded");
+          const output = terminalOutput();
+          const reasoning = output.indexOf("ReasoningMarker");
+          assert(reasoning >= 0 && reasoning < output.indexOf("ThinkingReloaded"), output.slice(-1500));
+        });
+      return "the rebuilt transcript reflected the updated thinking setting before the reload hook notified";
+    }, { settingsObj: { hideThinkingBlock: true } });
+
+    await runScenario("[#21716] Branch summarization works with ambient provider authorization", async env => {
+      const config = defaultModelsConfig(mock.origin);
+      config.providers["s9-oai"].models[0].cost = { input: 0, output: 250_000, cacheRead: 0, cacheWrite: 0 };
+      const { apiKey, ...provider } = config.providers["s9-oai"];
+      writeFileSync(env.modelsJsonPath, JSON.stringify({ providers: {
+        "s9-oai": { ...provider, headers: { Authorization: "Bearer ambient-fixture-token" } },
+      } }));
+      const path = restoredTranscript(env, [
+        user("RootQuestion"), restoredAssistant("First reply"),
+        user("Abandoned branch work"), restoredAssistant("Abandoned reply"),
+      ]);
+      mock.setTurns([{ text: "Branch summary from ambient auth", usage: { input: 1, output: 1 } }, { text: "Continued branch" }]);
+      await navigateTreeWithSummary(bin, env, path, "RootQuestion", "e1", "Continue the summarized branch",
+        "Continued branch", () => {
+          const summary = readSession(path).entries.find(entry => entry.type === "branch_summary");
+          const usage = summary?.usage as RpcRow | undefined;
+          assert(String(summary?.summary).includes("Branch summary from ambient auth") &&
+            (usage?.cost as RpcRow | undefined)?.total === 0.25, JSON.stringify(summary));
+          assert(mock.requests.length === 1 && mock.requests[0].headers.authorization === "Bearer ambient-fixture-token" &&
+            requestMessagesJson(mock.requests[0]).includes("Abandoned branch work"), JSON.stringify(mock.requests.map(requestUserTexts)));
+        }, true);
+      return "the branch summarizer used header-based authorization with no API-key configuration";
+    });
+
+    await runScenario("[#20182] An authenticated gateway wins a slash-containing model ID with or without a thinking suffix", async env => {
+      const id = "model-family/fixture-model";
+      const gatewayModel = { id, name: "Gateway fixture model", reasoning: true, input: ["text"], contextWindow: 8000, maxTokens: 1024 };
+      const unavailable = { api: "openai-completions", baseUrl: "https://unconfigured.invalid/v1" };
+      writeFileSync(env.modelsJsonPath, JSON.stringify({ providers: {
+        "model-family": { ...unavailable, models: [{ ...gatewayModel, id: "fixture-model" }] },
+        "first-gateway": { ...unavailable, models: [gatewayModel] },
+        "selected-gateway": { api: "openai-completions", baseUrl: mock.origin + "/v1", apiKey: "gateway-fixture-key", models: [gatewayModel] },
+      } }));
+      mock.setTurns([{ text: "One" }, { text: "Two" }]);
+      for (const suffix of ["", ":high"]) {
+        const rpc = new RpcClient(bin, [...COMMON_FLAGS, "--no-session", "--mode", "rpc", "--model", id + suffix], env);
+        try {
+          const state = await sessionCommand(rpc, "get_state");
+          const model = state.model as RpcRow;
+          assert(model.id === id && model.provider === "selected-gateway" && (!suffix || state.thinkingLevel === "high"),
+            JSON.stringify(state));
+          await settledPrompt(rpc, "Check gateway selection");
+        } finally {
+          assert(await rpc.close() === 0, rpc.stderr);
+        }
+      }
+      assert(mock.requests.length === 2 && mock.requests.every(request => request.body.model === id &&
+        request.headers.authorization === "Bearer gateway-fixture-key"), JSON.stringify(mock.requests.map(request => request.body.model)));
+      return "both launches resolved the same authenticated gateway and applied the explicit thinking suffix";
+    });
+
+    await runScenario("[#20202] Startup ignores a saved default whose provider has no configured authentication", async env => {
+      const config = defaultModelsConfig(mock.origin);
+      const { apiKey, ...unauthenticated } = config.providers["s9-alt"];
+      writeFileSync(env.modelsJsonPath, JSON.stringify({ providers: {
+        ...config.providers, "s9-alt": { ...unauthenticated, baseUrl: "https://unconfigured.invalid/v1" },
+      } }));
+      const rpc = new RpcClient(bin, [...COMMON_FLAGS, "--mode", "rpc", "--no-session"], env);
+      mock.setTurns([{ text: "Authenticated reply" }]);
+      try {
+        const state = await sessionCommand(rpc, "get_state");
+        const model = state.model as RpcRow;
+        assert(model.id === "alt-model" && model.provider === "s9-oai", JSON.stringify(state));
+        await settledPrompt(rpc, "Use the available provider");
+      } finally {
+        assert(await rpc.close() === 0, rpc.stderr);
+      }
+      assert(mock.requests.length === 1 && mock.requests[0].headers.authorization === "Bearer sk-s9-key" &&
+        mock.requests[0].body.model === "alt-model", "the authenticated model did not receive the prompt");
+      return "the saved unauthenticated model was bypassed at startup in favor of the available provider";
+    }, { settingsObj: { defaultProvider: "s9-alt", defaultModel: "alt-model" } });
+
   } finally {
     mock.stop();
   }
