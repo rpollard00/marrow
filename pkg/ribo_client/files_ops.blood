@@ -1280,6 +1280,8 @@ pub struct FolderListingSnapshot {
     pub more_after: bool
 }
 
+priv const FOLDER_LISTING_MAX_ROWS: u64 = 10_000u64
+
 pub struct FolderListingState {
     pub folder: str
     pub only_folders: bool
@@ -1288,6 +1290,7 @@ pub struct FolderListingState {
     pub visible: u64 = FILES_PAGE
     pub status: FolderReadStatus = .Read { count: 0u64 }
     pub read_count: u64 = 0u64
+    priv truncated: bool = false
 }
 
 pub fn FolderListingState.new(folder: str, only_folders: bool, show_hidden: bool) -> FolderListingState {
@@ -1357,23 +1360,14 @@ priv fn open_reachable_file(path: str, reach: FilesReach) -> std.os.Fd
 pub fn list_folder_entries(
     folder: str, reach: FilesReach, only_folders: bool, show_hidden: bool
 ) -> Result<Vec<FileEntryInfo>, FilesError> needs { std.sys.Fs, PosixNet } {
-    let rf = reachable_entry(folder, reach)?
-    let items: Vec<FileEntryInfo> = []
-    if reach == .Use {
-        let st = match try std.sys.Fs.stat(rf) {
-            .Ok(info) => info
-            .Err(err) => return .Err(io_err_to_files(err))
-        }
-        if st.kind != .Dir { return .Err(files_err("invalid", "notFolder", "not a folder")) }
-        collect_folder_entries(rf, rf, only_folders, show_hidden, mut items)?
-    } else {
-        let dir = match try open_pinned_dir(rf) {
-            .Ok(d) => d
-            .Err(e) => return .Err(io_err_to_files(e))
-        }
-        defer std.sys.close_quiet(move dir)
-        collect_folder_entries(pinned_dir_path(dir), rf, only_folders, show_hidden, mut items)?
-    }
+    let (rows, _) = list_folder_entries_bounded(folder, reach, only_folders, show_hidden, std.u64.MAX)?
+    .Ok(move rows)
+}
+
+priv fn list_folder_entries_bounded(
+    folder: str, reach: FilesReach, only_folders: bool, show_hidden: bool, max_rows: u64
+) -> Result<(Vec<FileEntryInfo>, bool), FilesError> needs { std.sys.Fs, PosixNet } {
+    let (items, truncated) = collect_reachable_folder_entries(folder, reach, only_folders, show_hidden, max_rows)?
     items.sort_by { a, b =>
         let ad = a.kind == .Directory
         let bd = b.kind == .Directory
@@ -1387,38 +1381,143 @@ pub fn list_folder_entries(
             .Equal
         }
     }
-    .Ok(move items)
+    .Ok((move items, truncated))
 }
 
-priv fn collect_folder_entries(
-    listing_path: str, display_path: str, only_folders: bool, show_hidden: bool, mut rows: Vec<FileEntryInfo>
-) -> Result<(), FilesError> needs { std.sys.Fs } {
-    let raw = match try std.sys.Fs.list(listing_path) {
+priv fn collect_reachable_folder_entries(
+    folder: str, reach: FilesReach, only_folders: bool, show_hidden: bool, max_rows: u64
+) -> Result<(Vec<FileEntryInfo>, bool), FilesError> needs { std.sys.Fs, PosixNet } {
+    let rf = match reachable_entry(folder, reach) {
+        .Ok(path) => path
+        .Err(e) => return collect_virtual_folder_entries(folder, reach, only_folders, show_hidden, max_rows, move e)
+    }
+    let dir = match try {
+        if reach == .Use { open_native_directory("$rf/.", .ReadNonBlock)? } else { open_pinned_dir(rf)? }
+    } {
+        .Ok(d) => d
+        .Err(e) => {
+            let error = if reach == .Use && e.kind == .NotDir {
+                files_err("invalid", "notFolder", "not a folder")
+            } else if reach == .Use {
+                io_err_to_files(std.sys.IoError { kind: e.kind, path: rf.clone() })
+            } else {
+                io_err_to_files(e)
+            }
+            return collect_virtual_folder_entries(folder, reach, only_folders, show_hidden, max_rows, move error)
+        }
+    }
+    defer std.sys.close_quiet(move dir)
+    match try collect_folder_entries(dir, rf, only_folders, show_hidden, max_rows) {
+        .Ok(entries) => .Ok(entries)
+        .Err(e) => .Err(io_err_to_files(e))
+    }
+}
+
+priv fn collect_virtual_folder_entries(
+    folder: str, reach: FilesReach, only_folders: bool, show_hidden: bool, max_rows: u64, move native_error: FilesError
+) -> Result<(Vec<FileEntryInfo>, bool), FilesError> needs { std.sys.Fs } {
+    if reach == .None || !full_local_path(folder) { return .Err(move native_error) }
+    // Check the filesystem root before falling back to unpinned path operations.
+    let root_error = match try open_native_directory("/", .ReadNonBlockNoFollow) {
+        .Ok(root) => {
+            std.sys.close_quiet(move root)
+            return .Err(move native_error)
+        }
+        .Err(e) => e
+    }
+    if root_error.kind != (.Other { code: std.os.ENOTSUP }) { return .Err(move native_error) }
+    let path = match try std.sys.Fs.resolve(folder) {
+        .Ok(resolved) => resolved
+        .Err(e) => return .Err(io_err_to_files(e))
+    }
+    if reach is .Read { folders } && !in_folders(folders, path) {
+        return .Err(files_err("forbidden", "outsideFolders", "outside place folders"))
+    }
+    let entries = match try std.sys.Fs.list(path) {
         .Ok(entries) => entries
         .Err(e) => return .Err(io_err_to_files(e))
     }
-    for e in raw {
-        if !show_hidden && is_hidden_name(e.name) { continue }
-        let k = fs_kind_of(e.kind)
-        if only_folders && k != .Directory { continue }
-        let info = (try std.sys.Fs.lstat(joined(listing_path, e.name))).ok()
-        let size = info.map { move st => st.len } ?? 0u64
-        let modified_ms = info.map { move st => st.modified.ns / 1000000i64 } ?? 0i64
-        rows.push(FileEntryInfo { name: e.name.clone(), path: joined(display_path, e.name), kind: k, size, modified_ms })
+    let rows: Vec<FileEntryInfo> = []
+    for entry in entries {
+        if !show_hidden && is_hidden_name(entry.name) { continue }
+        let kind = fs_kind_of(entry.kind)
+        if only_folders && kind != .Directory { continue }
+        if rows.len() == max_rows { return .Ok((move rows, true)) }
+        let info = (try std.sys.Fs.lstat(joined(path, entry.name))).ok()
+        rows.push(folder_entry(path, entry.name.clone(), move kind, info))
     }
-    .Ok(())
+    .Ok((move rows, false))
+}
+
+priv fn folder_entry(
+    display_path: str, move name: str, move kind: FsEntryKind, info: Option<std.sys.Stat>
+) -> FileEntryInfo {
+    let size = info.map { move st => st.len } ?? 0u64
+    let modified_ms = info.map { move st => st.modified.ns / 1000000i64 } ?? 0i64
+    let path = joined(display_path, name)
+    FileEntryInfo { name: move name, path: move path, kind: move kind, size, modified_ms }
+}
+
+priv fn collect_folder_entries(
+    dir: std.os.Fd, display_path: str, only_folders: bool, show_hidden: bool, max_rows: u64
+) -> (Vec<FileEntryInfo>, bool) needs { std.sys.Fs, PosixNet } fails { std.sys.IoError } {
+    let handle_out = [0u64]
+    let opened = PosixNet.bp_folder_open(dir.borrow().raw_fd(), mut handle_out)
+    if opened != 0i32 { fail std.sys.io_of(opened, display_path) }
+    let handle = handle_out[0u64]
+    defer PosixNet.bp_folder_close(handle)
+    let listing_path = pinned_dir_path(dir)
+    let name_buf = std.bytes.Bytes.zeroed(4096u64)
+    let kind_out = [0u8]
+    let rows: Vec<FileEntryInfo> = []
+    loop {
+        let len = PosixNet.bp_folder_next(handle, mut name_buf.slice_mut(0u64, name_buf.len()), mut kind_out)
+        if len == 0i32 { break }
+        if len < 0i32 { fail std.sys.io_of(-len, display_path) }
+        // d_type can be unknown (0). Fall back to lstat for those entries.
+        let dtype = kind_out[0u64]
+        if only_folders && dtype != 4u8 && dtype != 0u8 { continue }
+        let name_bytes = name_buf.view_of()[0u64..len.to_u64()]
+        let .Ok(name) = try std.text.from_utf8_slice(name_bytes) else { continue }
+        if !show_hidden && is_hidden_name(name) { continue }
+        let at_limit = rows.len() == max_rows
+        // Beyond the row limit, metadata is only needed to identify directories of unknown type.
+        let info: Option<std.sys.Stat> = if at_limit && (!only_folders || dtype != 0u8) {
+            .None
+        } else {
+            (try std.sys.Fs.lstat(joined(listing_path, name))).ok()
+        }
+        let kind = match dtype {
+            4u8 => FsEntryKind.Directory
+            8u8 => FsEntryKind.File
+            10u8 => FsEntryKind.Symlink
+            0u8 => if info is .Some(st) { fs_kind_of(st.kind) } else { FsEntryKind.Other }
+            _ => FsEntryKind.Other
+        }
+        if only_folders && kind != .Directory { continue }
+        if at_limit { return (move rows, true) }
+        rows.push(folder_entry(display_path, move name, move kind, info))
+    }
+    (move rows, false)
 }
 
 pub fn FolderListingState.refresh(mut ls: FolderListingState, reach: FilesReach) needs { std.sys.Fs, PosixNet } {
+    refresh_folder_bounded(mut ls, reach, FOLDER_LISTING_MAX_ROWS)
+}
+
+priv fn refresh_folder_bounded(mut ls: FolderListingState, reach: FilesReach, max_rows: u64)
+    needs { std.sys.Fs, PosixNet } {
     ls.read_count += 1u64
-    match list_folder_entries(ls.folder, reach, ls.only_folders, ls.show_hidden) {
-        .Ok(rows) => {
+    match list_folder_entries_bounded(ls.folder, reach, ls.only_folders, ls.show_hidden, max_rows) {
+        .Ok((rows, truncated)) => {
             ls.status = .Read { count: rows.len() }
             ls.all_rows = move rows
+            ls.truncated = truncated
         }
         .Err(e) => {
             ls.status = .Failed { key: e.key, details: e.message }
             ls.all_rows = []
+            ls.truncated = false
         }
     }
 }
@@ -1432,7 +1531,7 @@ pub fn FolderListingState.snapshot(ls: FolderListingState) -> FolderListingSnaps
     FolderListingSnapshot {
         status: ls.status.clone(),
         rows: ls.all_rows.slice(0u64, take),
-        more_after: ls.all_rows.len() > ls.visible,
+        more_after: take < ls.all_rows.len() || ls.truncated,
     }
 }
 

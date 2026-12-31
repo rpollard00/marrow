@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -15,6 +16,47 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+
+int32_t bp_folder_open(int32_t fd, uint64_t *handle_out) {
+    int copy = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (copy < 0) {
+        return errno;
+    }
+    DIR *dir = fdopendir(copy);
+    if (dir == NULL) {
+        int error = errno;
+        close(copy);
+        return error;
+    }
+    *handle_out = (uint64_t)(uintptr_t)dir;
+    return 0;
+}
+
+// Returns the name length, zero at EOF, or a negative errno.
+int32_t bp_folder_next(uint64_t handle, uint8_t *name, size_t name_cap, uint8_t *type_out) {
+    DIR *dir = (DIR *)(uintptr_t)handle;
+    for (;;) {
+        errno = 0;
+        const struct dirent *entry = readdir(dir);
+        if (entry == NULL) {
+            return -errno;
+        }
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+        size_t len = strlen(entry->d_name);
+        if (len > name_cap) {
+            return -ENAMETOOLONG;
+        }
+        memcpy(name, entry->d_name, len);
+        *type_out = entry->d_type;
+        return (int32_t)len;
+    }
+}
+
+void bp_folder_close(uint64_t handle) {
+    closedir((DIR *)(uintptr_t)handle);
+}
 
 enum {
     BP_OK = 0,
