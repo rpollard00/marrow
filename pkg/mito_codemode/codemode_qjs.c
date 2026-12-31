@@ -48,11 +48,11 @@ typedef struct BpBuf {
 typedef struct BpPendingReq {
     int32_t kind;
     uint64_t call_id;
-    char *ns;
+    const char *ns;
     size_t ns_len;
-    char *fn_name;
+    const char *fn_name;
     size_t fn_len;
-    char *args_json;
+    const char *args_json;
     size_t args_len;
 } BpPendingReq;
 
@@ -212,21 +212,15 @@ static void bp_buf_set_cstr(BpBuf *b, const char *s) {
     bp_buf_set(b, s, strlen(s));
 }
 
-static char *bp_dup_str(const char *s, size_t len) {
-    char *p = (char *)malloc(len + 1u);
-    if (!p) return NULL;
-    if (len > 0 && s) memcpy(p, s, len);
-    p[len] = '\0';
-    return p;
-}
-
-static void bp_req_free(BpPendingReq *r) {
-    free(r->ns);
-    free(r->fn_name);
-    free(r->args_json);
+static void bp_req_free(JSRuntime *rt, BpPendingReq *r) {
+    JS_FreeCStringRT(rt, r->ns);
+    JS_FreeCStringRT(rt, r->fn_name);
+    JS_FreeCStringRT(rt, r->args_json);
     memset(r, 0, sizeof(*r));
 }
 
+/* On success the queue owns the QuickJS string references. Keeping those references
+ * instead of copying their bytes into malloc buffers charges payloads to the VM heap. */
 static bool bp_req_push(BpQjsSession *s, int32_t kind, uint64_t call_id,
                         const char *ns, size_t ns_len,
                         const char *fn, size_t fn_len,
@@ -248,16 +242,12 @@ static bool bp_req_push(BpQjsSession *s, int32_t kind, uint64_t call_id,
     BpPendingReq *slot = &s->reqs[s->req_tail];
     slot->kind = kind;
     slot->call_id = call_id;
-    slot->ns = bp_dup_str(ns, ns_len);
+    slot->ns = ns;
     slot->ns_len = ns_len;
-    slot->fn_name = bp_dup_str(fn, fn_len);
+    slot->fn_name = fn;
     slot->fn_len = fn_len;
-    slot->args_json = bp_dup_str(args, args_len);
+    slot->args_json = args;
     slot->args_len = args_len;
-    if (!slot->ns || !slot->fn_name || !slot->args_json) {
-        bp_req_free(slot);
-        return false;
-    }
     s->req_tail = (s->req_tail + 1u) % s->req_cap;
     s->req_count++;
     return true;
@@ -439,8 +429,7 @@ static JSValue js_bridge_request(JSContext *ctx, JSValueConst this_val, int argc
         JS_FreeCString(ctx, ns);
         return JS_EXCEPTION;
     }
-    const char *args = "";
-    bool free_args = false;
+    const char *args = NULL;
     if (!JS_IsUndefined(argv[4]) && !JS_IsNull(argv[4])) {
         args = JS_ToCStringLen(ctx, &args_len, argv[4]);
         if (!args) {
@@ -448,16 +437,16 @@ static JSValue js_bridge_request(JSContext *ctx, JSValueConst this_val, int argc
             JS_FreeCString(ctx, fn);
             return JS_EXCEPTION;
         }
-        free_args = true;
     }
 
     uint64_t call_id = (uint64_t)call_id_i64;
     if (call_id > s->issued_count) s->issued_count = call_id;
-    bool ok = bp_req_push(s, kind, call_id, ns, ns_len, fn, fn_len, args, args_len);
-    JS_FreeCString(ctx, ns);
-    JS_FreeCString(ctx, fn);
-    if (free_args) JS_FreeCString(ctx, args);
-    if (!ok) return JS_ThrowRangeError(ctx, "too many pending host calls");
+    if (!bp_req_push(s, kind, call_id, ns, ns_len, fn, fn_len, args, args_len)) {
+        JS_FreeCString(ctx, ns);
+        JS_FreeCString(ctx, fn);
+        JS_FreeCString(ctx, args);
+        return JS_ThrowRangeError(ctx, "too many pending host calls");
+    }
     return JS_UNDEFINED;
 }
 
@@ -1349,6 +1338,12 @@ static int32_t bp_drain_jobs(BpQjsSession *s) {
 
 static void bp_session_free_internal(BpQjsSession *s) {
     if (!s) return;
+    if (s->reqs) {
+        for (size_t i = 0; i < s->req_count; i++) {
+            bp_req_free(s->rt, &s->reqs[(s->req_head + i) % s->req_cap]);
+        }
+        free(s->reqs);
+    }
     if (s->ctx) {
         if (!JS_IsUndefined(s->prelude_configure_sandbox)) JS_FreeValue(s->ctx, s->prelude_configure_sandbox);
         if (!JS_IsUndefined(s->prelude_configure)) JS_FreeValue(s->ctx, s->prelude_configure);
@@ -1361,12 +1356,6 @@ static void bp_session_free_internal(BpQjsSession *s) {
     if (s->rt) {
         JS_FreeRuntime(s->rt);
         s->rt = NULL;
-    }
-    if (s->reqs) {
-        for (size_t i = 0; i < s->req_count; i++) {
-            bp_req_free(&s->reqs[(s->req_head + i) % s->req_cap]);
-        }
-        free(s->reqs);
     }
     bp_buf_free(&s->console_buf);
     bp_buf_free(&s->output_items_buf);
@@ -1542,13 +1531,15 @@ int32_t bp_qjs_start(uint64_t h, const uint8_t *code, uint64_t code_len) {
     const char *suffix = "\n})";
     size_t pre_len = strlen(prefix);
     size_t suf_len = strlen(suffix);
-    size_t total = pre_len + (size_t)code_len + suf_len;
-    char *wrapped = (char *)malloc(total + 1u);
+    const size_t overhead = pre_len + suf_len + 1u;
+    char *wrapped = code_len <= SIZE_MAX - overhead
+        ? js_malloc_rt(s->rt, (size_t)code_len + overhead) : NULL;
     if (!wrapped) {
         s->oom = true;
         bp_buf_set_cstr(&s->error_buf, "InternalError: out of memory");
         return BP_QJS_STATUS_OOM;
     }
+    size_t total = (size_t)code_len + overhead - 1u;
     memcpy(wrapped, prefix, pre_len);
     if (code && code_len > 0) memcpy(wrapped + pre_len, code, (size_t)code_len);
     memcpy(wrapped + pre_len + (size_t)code_len, suffix, suf_len);
@@ -1558,7 +1549,7 @@ int32_t bp_qjs_start(uint64_t h, const uint8_t *code, uint64_t code_len) {
     bp_step_begin(s);
 
     JSValue fn = JS_Eval(s->ctx, wrapped, total, "codemode.js", JS_EVAL_TYPE_GLOBAL);
-    free(wrapped);
+    js_free_rt(s->rt, wrapped);
     if (JS_IsException(fn)) {
         int32_t st = bp_classify_exception(s);
         bp_step_end(s);
@@ -1609,7 +1600,7 @@ int32_t bp_qjs_pop_pending(uint64_t h, uint8_t *ns_out, uint64_t ns_cap,
     if (r->args_len > 0 && args_out) memcpy(args_out, r->args_json, r->args_len);
 
     s->waiting[s->waiting_count++] = r->call_id;
-    bp_req_free(r);
+    bp_req_free(s->rt, r);
     s->req_head = (s->req_head + 1u) % s->req_cap;
     s->req_count--;
     return 1;
