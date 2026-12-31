@@ -618,6 +618,20 @@ pub fn SessionStore.place_request_delivery(
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThreadError }
 {
+    s_begin(s)?
+    errdefer s.db.rollback()
+    let result = place_request_in_transaction(s, session_id, delivery)?
+    s_commit(mut s)?
+    result
+}
+
+// Keep the idempotency check, transcript entry, receipt and wake under the
+// same writer lock. Raise and answer also commit the request in this unit.
+priv fn place_request_in_transaction(
+    s: SessionStore, session_id: str, delivery: RequestDeliveryKind
+) -> RequestDeliveryReceipt
+    needs { marrow.cyto_sqlite.SqlSys } fails { ThreadError }
+{
     let conv_key = delivery_conv_key(delivery.clone())
     let req_key = submission_request_key(delivery.clone())
 
@@ -697,7 +711,6 @@ pub fn SessionStore.place_request_delivery(
         }
     }
 
-    s_begin(s)?
     let st_ins = s_prep(s, "INSERT INTO rs_entries(session_id, conversation_key, kind, data_json, model_json, role, text_content, stop_reason, has_author, author_json, timestamp_ms) VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, '', 0, '', 0);")?
     defer marrow.cyto_sqlite.Stmt.finalize(move st_ins)
     s_bt(st_ins, 1, session_id)?
@@ -716,7 +729,11 @@ pub fn SessionStore.place_request_delivery(
     s_bt(st_sub, 3, req_key)?
     s_bi(st_sub, 4, eid)?
     let _ = s_step(st_sub)?
-    s_commit(mut s)?
+    // A status notice is input for this conversation. Passive replies and
+    // retries of an acknowledged delivery must never start another run.
+    if delivery is .Notice { .. } {
+        s.set_conv_running(session_id, conv_key, true)?
+    }
     .Delivered { entry_id: eid, ancestors }
 }
 
@@ -770,6 +787,8 @@ pub fn SessionStore.raise_session_request(
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThreadError }
 {
+    s_begin(s)?
+    errdefer s.db.rollback()
     if s.is_workspace_removed(session_id)? {
         fail .AccessDenied { detail: "session $session_id has been removed" }
     }
@@ -826,7 +845,7 @@ pub fn SessionStore.raise_session_request(
     s_bt(st_j, 4, tool_call)?
     let _ = s_step(st_j)?
 
-    let receipt = s.place_request_delivery(session_id, .Raised {
+    let receipt = place_request_in_transaction(s, session_id, .Raised {
         request_id: req_id.clone(),
         conv_key: conv_key.clone(),
         tool_call: tool_call.clone(),
@@ -851,6 +870,7 @@ pub fn SessionStore.raise_session_request(
         let _ = s_step(st_up)?
     }
 
+    s_commit(mut s)?
     RaisedRequest {
         request_id: req_id,
         joined,
@@ -927,6 +947,8 @@ pub fn SessionStore.answer_session_request(
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThreadError }
 {
+    s_begin(s)?
+    errdefer s.db.rollback()
     let st = s_prep(s, "SELECT session_id, req_type, target_workspace, status FROM rs_requests WHERE request_id = ?1;")?
     defer marrow.cyto_sqlite.Stmt.finalize(move st)
     s_bt(st, 1, request_id)?
@@ -966,13 +988,14 @@ pub fn SessionStore.answer_session_request(
 
     let receipts: Vec<RequestDeliveryReceipt> = []
     for i in 0..join_convs.len() {
-        let r = s.place_request_delivery(sid, .Notice {
+        let r = place_request_in_transaction(s, sid, .Notice {
             request_id: request_id.clone(),
             conv_key: join_convs[i].clone(),
             status: status.clone(),
         })?
         receipts.push(r)
     }
+    s_commit(mut s)?
     receipts
 }
 
@@ -1476,7 +1499,6 @@ priv struct ActiveReaderEntry {
 
 priv struct RouterState {
     pub next_handle: u64 = 1u64
-    pub next_incarnation: u64 = 1u64
     pub workers: Vec<ActiveWorkerEntry> = []
     pub readers: Vec<ActiveReaderEntry> = []
 }
@@ -1510,6 +1532,10 @@ pub fn SessionWorkerRouter.route_open(
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThreadError }
 {
+    // Serialize admission with archive and removal. A restored session
+    // needs a fresh worker even if a reader missed the entire archive.
+    s_begin(store)?
+    errdefer store.db.rollback()
     let access = match caller {
         .Worker { session: rs } => {
             if rs != session_id {
@@ -1522,17 +1548,26 @@ pub fn SessionWorkerRouter.route_open(
     if access.is_none() {
         fail .AccessDenied { detail: "forbidden: caller has no access to session $session_id" }
     }
-    router.state.with_mutex { mut st =>
-        let inc = ""
-        for i in 0..st.workers.len() {
-            if st.workers[i].session_id == session_id {
-                inc = st.workers[i].incarnation.clone()
-                break
-            }
-        }
-        if inc.is_empty() {
-            inc = "w_${st.next_incarnation}"
-            st.next_incarnation += 1u64
+    let .Some(agent) = store.get_agent_by_session(session_id)? else {
+        fail .AccessDenied { detail: "session $session_id has ended" }
+    }
+    let current = router.worker_incarnation(session_id)
+    let inc = if current == .Some(agent.incarnation.clone()) && !agent.incarnation.is_empty() {
+        agent.incarnation
+    } else {
+        let seq = s_prep(store, "INSERT INTO rs_meta(key, val_int) VALUES ('worker_seq', 1)
+            ON CONFLICT(key) DO UPDATE SET val_int = val_int + 1 RETURNING val_int;")?
+        defer seq.finalize()
+        let .Row = s_step(seq)? else { fail .InvalidInput { detail: "cannot allocate worker" } }
+        let next = "worker_${seq.col_i64(0)}"
+        store.set_current_incarnation(session_id, next)?
+        next
+    }
+    if current.is_some() && current != .Some(inc.clone()) {
+        let _ = cut_off_worker(router, session_id, current, "replaced")
+    }
+    let reader = router.state.with_mutex { mut st =>
+        if current != .Some(inc.clone()) {
             st.workers.push(ActiveWorkerEntry {
                 session_id: session_id.clone(),
                 incarnation: inc.clone(),
@@ -1548,9 +1583,12 @@ pub fn SessionWorkerRouter.route_open(
         SessionReaderHandle {
             handle_id: hid,
             session_id: session_id.clone(),
-            worker_incarnation: inc,
+            worker_incarnation: inc.clone(),
         }
     }
+    errdefer { let _ = cut_off_worker(router, session_id, .Some(inc.clone()), "worker admission failed") }
+    s_exec(store, "COMMIT;")?
+    reader
 }
 
 pub fn SessionWorkerRouter.archive_and_cut_off(
@@ -1561,18 +1599,21 @@ pub fn SessionWorkerRouter.archive_and_cut_off(
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThreadError }
 {
+    let archived = commit_worker_archive(router, store, session_id)?
+    cut_off_worker(router, session_id, archived, "archived")
+}
+
+priv fn commit_worker_archive(router: SessionWorkerRouter, store: SessionStore, session_id: str) -> Option<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    // Admission also takes the SQLite write lock before changing the routed worker.
+    s_begin(store)?
+    errdefer store.db.rollback()
+    let incarnation = router.worker_incarnation(session_id)
     store.set_workspace_archived(session_id, true)?
-    let _ = router.obs_hub.drop_session(session_id)
-    router.state.with_mutex { mut st =>
-        let cut: u64 = 0u64
-        for i in 0..st.readers.len() {
-            if st.readers[i].session_id == session_id && st.readers[i].state is .Live {
-                st.readers[i].state = .Failed { reason: "archived" }
-                cut += 1u64
-            }
-        }
-        cut
-    }
+    s_exec(store, "COMMIT;")?
+    incarnation
 }
 
 /// Marks the session workspace removed in SQLite, stops and removes its worker entry,
@@ -1586,8 +1627,14 @@ pub fn SessionWorkerRouter.remove_and_close_worker(
     fails { ThreadError }
 {
     store.remove_workspace(session_id)?
-    let _ = router.obs_hub.drop_session(session_id)
+    cut_off_worker(router, session_id, router.worker_incarnation(session_id), "removed")
+}
+
+priv fn cut_off_worker(router: SessionWorkerRouter, session_id: str, incarnation: Option<str>, reason: str) -> u64 {
     router.state.with_mutex { mut st =>
+        if routed_incarnation(st.workers, session_id) != incarnation { return 0u64 }
+        // The current worker owns all live readers for this session.
+        let _ = router.obs_hub.drop_session(session_id)
         let kept_workers: Vec<ActiveWorkerEntry> = []
         for i in 0..st.workers.len() {
             if st.workers[i].session_id != session_id {
@@ -1598,7 +1645,7 @@ pub fn SessionWorkerRouter.remove_and_close_worker(
         let cut: u64 = 0u64
         for i in 0..st.readers.len() {
             if st.readers[i].session_id == session_id && st.readers[i].state is .Live {
-                st.readers[i].state = .Failed { reason: "removed" }
+                st.readers[i].state = .Failed { reason: reason.clone() }
                 cut += 1u64
             }
         }
@@ -1615,13 +1662,15 @@ pub fn SessionWorkerRouter.has_worker(router: SessionWorkerRouter, session_id: s
     }
 }
 
-pub fn SessionWorkerRouter.worker_incarnation(router: SessionWorkerRouter, session_id: str) -> Option<str> {
-    router.state.with_mutex { st =>
-        for i in 0..st.workers.len() {
-            if st.workers[i].session_id == session_id { return .Some(st.workers[i].incarnation.clone()) }
-        }
-        .None
+priv fn routed_incarnation(workers: [ActiveWorkerEntry], session_id: str) -> Option<str> {
+    for worker in workers {
+        if worker.session_id == session_id { return .Some(worker.incarnation.clone()) }
     }
+    .None
+}
+
+pub fn SessionWorkerRouter.worker_incarnation(router: SessionWorkerRouter, session_id: str) -> Option<str> {
+    router.state.with_mutex { st => routed_incarnation(st.workers, session_id) }
 }
 
 pub fn SessionWorkerRouter.reader_state(router: SessionWorkerRouter, handle_id: u64) -> Option<ReaderHandleState> {
@@ -1835,8 +1884,8 @@ priv struct ObsHubState {
 }
 
 /// Refcounted single observation hub per `(session_id, conv_key)` across concurrent readers.
-/// Admits readers via `SessionStore.session_access`, reads the initial entry count once from
-/// SQLite when the first reader arrives, and shares that observation until the last reader drops.
+/// Admits readers via `SessionStore.session_access`, refreshes the entry count on acquisition,
+/// and shares the observation until the last reader drops.
 pub struct ConversationObservationHub {
     priv state: std.sync.Shared<std.sync.Mutex<ObsHubState>>
 }
@@ -1880,6 +1929,9 @@ pub fn ConversationObservationHub.acquire_from_db(
         let shared_count = match found_idx {
             .Some(idx) => {
                 st.active[idx].readers += 1u64
+                // A replacement writer keeps appending to the same transcript.
+                // A concurrent reader may have acquired an older WAL snapshot.
+                st.active[idx].entry_count = std.num.max(st.active[idx].entry_count, count)
                 st.active[idx].entry_count
             }
             .None => {
@@ -2230,6 +2282,7 @@ priv fn find_kind_def(defs: [HoldingKindDef], kind: str) -> Option<HoldingKindDe
 /// Worker-side holding coordinator over `SessionStore.agent_things_for` and `get_agent_by_session`.
 pub struct SessionHolding {
     priv session_id: str
+    priv incarnation: str = ""
     priv here_ref_id: u64 = 0u64
     priv agent_thing_id: str = ""
     priv agent_ref_id: u64 = 0u64
@@ -2238,6 +2291,7 @@ pub struct SessionHolding {
     priv slots: Vec<HoldingSlotEntry> = []
     priv hold_counts: Vec<ContractHoldCount> = []
     priv published_once: bool = false
+    priv ended: bool = false
     pub published: Vec<HoldingSnapshot> = []
     pub last_snapshot: Option<HoldingSnapshot> = .None
 }
@@ -2306,8 +2360,18 @@ priv fn acquire_binding(
     .Some(rec)
 }
 
+// Retain the last published snapshot for subscribers. Drop the live handles
+// so a late settlement cannot install a part from a disconnected source.
+priv fn release_session_bindings(mut h: SessionHolding) -> () {
+    h.here_ref_id = 0
+    h.agent_ref_id = 0
+    h.bindings.clear()
+    h.slots.clear()
+    h.published_once = false
+}
+
 /// Synchronizes holding bindings from `SessionStore.agent_things_for` for the session's own worker.
-/// When `auto_settle` is `false`, references stay pending until `settle_all()` so the first
+/// When `auto_settle` is `false`, references stay pending until `settle_thing()` so the first
 /// snapshot is published whole only after every initial reference settled.
 pub fn SessionHolding.sync_from_store(
     mut h: SessionHolding,
@@ -2319,11 +2383,28 @@ pub fn SessionHolding.sync_from_store(
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThreadError }
 {
-    let .Some(ag) = store.get_agent_by_session(h.session_id)? else {
+    if h.ended { return .None }
+    errdefer release_session_bindings(mut h)
+    if store.is_workspace_archived_effective(h.session_id)? {
+        h.ended = true
+        release_session_bindings(mut h)
         return .None
     }
+    // The workspace can be restored between two reads. Only its replacement
+    // worker may finish binding devices after that transition.
+    let .Some(agent) = store.get_agent_by_session(h.session_id)? else {
+        release_session_bindings(mut h)
+        return .None
+    }
+    if !h.incarnation.is_empty() && h.incarnation != agent.incarnation {
+        h.ended = true
+        release_session_bindings(mut h)
+        return .None
+    }
+    h.incarnation = agent.incarnation
     let worker = SessionPrincipal.Worker { session: h.session_id.clone() }
-    if store.session_access(worker, h.session_id, worker)?.is_none() {
+    let .Some(access) = store.session_access(worker, h.session_id, worker)? else {
+        release_session_bindings(mut h)
         return .None
     }
     if h.here_ref_id == 0u64 {
@@ -2331,7 +2412,7 @@ pub fn SessionHolding.sync_from_store(
         h.next_ref_id += 1u64
     }
     if h.agent_ref_id == 0u64 {
-        h.agent_thing_id = ag.agent_thing_id.clone()
+        h.agent_thing_id = access.agent_thing_id
         h.agent_ref_id = h.next_ref_id
         h.next_ref_id += 1u64
     }
@@ -2405,7 +2486,7 @@ pub fn SessionHolding.sync_from_store(
 /// Settles one pending reference by `thing_id`; publishes the first whole snapshot only once
 /// every binding in the initial set has settled.
 pub fn SessionHolding.settle_thing(mut h: SessionHolding, thing_id: str) -> Option<HoldingSnapshot> {
-    if h.published_once {
+    if h.ended || h.here_ref_id == 0 || h.published_once {
         return .None
     }
     let all_settled = true

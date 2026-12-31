@@ -275,6 +275,19 @@ pub fn init_session_schema(db: marrow.cyto_sqlite.Db) -> ()
             PRIMARY KEY (thing_id, field)
         ) STRICT;
 
+        -- An end invalidates reports in the same commit as the workspace
+        -- change, even if restore happens before the worker observes it.
+        CREATE TRIGGER IF NOT EXISTS rs_end_workers AFTER UPDATE OF archived, removed ON rs_workspaces
+        WHEN (NEW.archived = 1 AND OLD.archived = 0) OR (NEW.removed = 1 AND OLD.removed = 0)
+        BEGIN
+            UPDATE rs_agents SET incarnation = '', report_seq = 0
+            WHERE incarnation <> '' AND session_id IN (
+                WITH RECURSIVE branch(id) AS (
+                    SELECT NEW.id UNION SELECT w.id FROM rs_workspaces w JOIN branch b ON w.parent_id = b.id
+                ) SELECT id FROM branch
+            );
+        END;
+
         CREATE TABLE IF NOT EXISTS rs_requests (
             request_id TEXT PRIMARY KEY,
             session_id TEXT NOT NULL,
@@ -549,6 +562,19 @@ pub fn SessionStore.bootstrap_pi(mut s: SessionStore, pi_id: str, defaults_id: s
     defer marrow.cyto_sqlite.Stmt.finalize(move st3)
     s_bt(st3, 1, defaults_id)?
     let _ = s_step(st3)?
+    let _ = s.heal_facts_pass()?
+    // Naming follows the committed transcript. Retry interrupted renames
+    // on startup without making one bad name block unrelated sessions.
+    let pending: Vec<str> = []
+    {
+        let q = s_prep(s, "SELECT session_id FROM rs_agents WHERE stand_in <> '' AND EXISTS (
+            SELECT 1 FROM rs_entries WHERE session_id = rs_agents.session_id
+            AND conversation_key = rs_agents.main_key AND (kind = ?1 OR has_author = 1));")?
+        defer q.finalize()
+        s_bt(q, 1, INPUT_ENTRY_KIND)?
+        while s_step(q)? is .Row { pending.push(col_text_req(q, 0)?) }
+    }
+    for i in 0..pending.len() { let _ = try s.name_from_first_input(pending[i]) }
 }
 
 pub fn SessionStore.make_place(s: SessionStore, id: str, parent_id: str, name: str) -> ()
@@ -1176,8 +1202,11 @@ pub fn SessionStore.make_defaults_thing(
         fail .AccessDenied { detail: "making SessionDefaults needs Edit/Admin role here" }
     }
     let id = s_next_id(mut s, "defs")?
+    s_begin(s)?
+    errdefer s.db.rollback()
     insert_thing_row_new(s.db, id, SESSION_DEFAULTS_KIND, workspace_id, name)?
     s.set_defaults(id, defaults)?
+    s_commit(mut s)?
     id
 }
 
@@ -1221,6 +1250,7 @@ pub fn SessionStore.set_defaults_fields(
     fails { ThreadError }
 {
     s_begin(s)?
+    errdefer s.db.rollback()
     let cur = s.get_defaults(thing_id)? ?? first_session_defaults()
     let next = SessionDefaults {
         model: if patch.has_model { patch.model.clone() } else { cur.model },
@@ -1333,23 +1363,15 @@ pub fn SessionStore.nearest_defaults(s: SessionStore, parent_id: str) -> Session
     fails { ThreadError }
 {
     let cur_opt: Option<str> = .Some(parent_id.clone())
-    let quiet_encountered = false
     while cur_opt is .Some(cid) {
         let .Some(ws) = s.get_workspace(cid)? else { break }
         if defaults_thing_in(s, cid)? is .Some(def_id) {
-            let sw = get_thing_switch(s, parent_id, def_id)?
-            if sw is .Some(false) {
+            if get_thing_switch(s, parent_id, def_id)? is .Some(false) {
                 return first_session_defaults()
             }
-            if sw is .Some(true) {
+            if s.is_thing_visible_at(parent_id, def_id)? {
                 return s.get_defaults(def_id)? ?? first_session_defaults()
             }
-            if !quiet_encountered {
-                return s.get_defaults(def_id)? ?? first_session_defaults()
-            }
-        }
-        if !ws.shows_things {
-            quiet_encountered = true
         }
         cur_opt = ws.parent_id
     }
@@ -1769,7 +1791,7 @@ pub fn SessionStore.set_current_incarnation(s: SessionStore, session_id: str, in
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThreadError }
 {
-    let st = s_prep(s, "UPDATE rs_agents SET incarnation = ?1 WHERE session_id = ?2;")?
+    let st = s_prep(s, "UPDATE rs_agents SET incarnation = ?1, report_seq = 0 WHERE session_id = ?2 AND incarnation <> ?1;")?
     defer marrow.cyto_sqlite.Stmt.finalize(move st)
     s_bt(st, 1, incarnation)?
     s_bt(st, 2, session_id)?
@@ -1802,6 +1824,19 @@ pub fn SessionStore.ensure_conversation(
     let _ = s_step(st2)?
 }
 
+priv fn require_spawn_owner(s: SessionStore, agent: str, caller: SessionPrincipal) -> ()
+    needs { marrow.cyto_sqlite.SqlSys } fails { ThreadError }
+{
+    if caller is .Server { return }
+    if caller is .Worker { session } {
+        if s.session_access(caller, session, caller)? is .Some(access)
+            && access.agent_thing_id == agent && has_grant(access.ticks.view_of(), "spawn") {
+            return
+        }
+    }
+    fail .AccessDenied { detail: "Spawn methods are for the session's own worker only" }
+}
+
 pub fn SessionStore.add_agent_subagent(
     s: SessionStore,
     agent_thing_id: str,
@@ -1812,15 +1847,24 @@ pub fn SessionStore.add_agent_subagent(
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThreadError }
 {
-    if !(principal is .Worker { .. }) && !(principal is .Server) {
-        fail .AccessDenied { detail: "Spawn methods are the session's agents only" }
+    require_spawn_owner(s, agent_thing_id, principal)?
+    if name == MAIN_CONVERSATION_NAME {
+        fail .InvalidInput { detail: "agentNameTaken: $name" }
     }
-    let st = s_prep(s, "INSERT INTO rs_agent_conversations(agent_thing_id, conversation_key, name, registered, archived) VALUES (?1, ?2, ?3, 1, 0) ON CONFLICT(agent_thing_id, conversation_key) DO UPDATE SET name = excluded.name, registered = 1, row_version = row_version + 1;")?
+    let st = s_prep(s, "INSERT INTO rs_agent_conversations(agent_thing_id, conversation_key, name, registered, own_model_json)
+        SELECT ?1, ?2, ?3, 1, model_json FROM rs_agents WHERE agent_thing_id = ?1 AND main_key <> ?2
+        AND NOT EXISTS (SELECT 1 FROM rs_agent_conversations WHERE agent_thing_id = ?1
+            AND registered = 1 AND archived = 0 AND name = ?3 AND conversation_key <> ?2)
+        ON CONFLICT(agent_thing_id, conversation_key) DO UPDATE SET name = excluded.name,
+            registered = 1, row_version = row_version + 1;")?
     defer marrow.cyto_sqlite.Stmt.finalize(move st)
     s_bt(st, 1, agent_thing_id)?
     s_bt(st, 2, conv_key)?
     s_bt(st, 3, name)?
     let _ = s_step(st)?
+    if s.db.changes() == 0 {
+        fail .InvalidInput { detail: "subagent name $name or conversation $conv_key unavailable" }
+    }
 }
 
 /// Cached subagent name index keyed by the live SQLite registry version of `rs_agent_conversations`
@@ -1893,18 +1937,14 @@ pub fn SessionStore.set_subagent_tools(
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThreadError }
 {
-    if !(principal is .Worker { .. }) && !(principal is .Server) {
-        fail .AccessDenied { detail: "setTools requires Spawn (agents only)" }
-    }
-    let tj: Option<str> = match tools {
-        .Some(list) => .Some(std.json.encode(list))
-        .None => .None
-    }
+    require_spawn_owner(s, agent_thing_id, principal)?
+    // SQL NULL means absent. JSON null explicitly restores access to all tools.
+    let tj = std.json.encode(tools)
     let st = s_prep(s, "INSERT INTO rs_agent_conversations(agent_thing_id, conversation_key, name, registered, tools_json) VALUES (?1, ?2, ?2, 0, ?3) ON CONFLICT(agent_thing_id, conversation_key) DO UPDATE SET tools_json = excluded.tools_json, row_version = row_version + 1;")?
     defer marrow.cyto_sqlite.Stmt.finalize(move st)
     s_bt(st, 1, agent_thing_id)?
     s_bt(st, 2, conv_key)?
-    s_bopt(st, 3, tj)?
+    s_bt(st, 3, tj)?
     let _ = s_step(st)?
 }
 
@@ -1918,7 +1958,7 @@ pub fn SessionStore.get_subagent_tools(s: SessionStore, agent_thing_id: str, con
     s_bt(st, 2, conv_key)?
     let .Row = s_step(st)? else { return .None }
     let .Some(txt) = col_opt_text(st, 0)? else { return .None }
-    (try std.json.decode<Vec<str>>(txt)).ok()
+    (try std.json.decode<Option<Vec<str>>>(txt)).ok() ?? .None
 }
 
 pub fn SessionStore.archive_agent_conversation(
@@ -1935,12 +1975,20 @@ pub fn SessionStore.archive_agent_conversation(
         let msg = default_session_messages().lookup("mainNotArchived") ?? "main conversation cannot be archived"
         fail .InvalidInput { detail: "mainNotArchived: $msg" }
     }
-    let st = s_prep(s, "UPDATE rs_agent_conversations SET archived = ?1, row_version = row_version + 1 WHERE agent_thing_id = ?2 AND conversation_key = ?3;")?
+    let st = s_prep(s, "UPDATE rs_agent_conversations AS target SET archived = ?1, row_version = row_version + 1
+        WHERE agent_thing_id = ?2 AND conversation_key = ?3
+        AND conversation_key <> (SELECT main_key FROM rs_agents WHERE agent_thing_id = ?2)
+        AND (?1 = 1 OR registered = 0 OR NOT EXISTS (
+            SELECT 1 FROM rs_agent_conversations other WHERE other.agent_thing_id = ?2
+            AND other.conversation_key <> ?3 AND other.registered = 1 AND other.archived = 0 AND other.name = target.name));")?
     defer marrow.cyto_sqlite.Stmt.finalize(move st)
     s_bi(st, 1, if archived { 1 } else { 0 })?
     s_bt(st, 2, agent_thing_id)?
     s_bt(st, 3, conv_key)?
     let _ = s_step(st)?
+    if s.db.changes() == 0 {
+        fail .InvalidInput { detail: "conversation $conv_key unavailable or its subagent name is taken" }
+    }
 }
 
 pub fn SessionStore.set_agent_model(
@@ -1953,6 +2001,8 @@ pub fn SessionStore.set_agent_model(
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThreadError }
 {
+    s_begin(s)?
+    errdefer s.db.rollback()
     let .Some(ag) = s.get_agent_by_session(session_id)? else {
         fail .NotFound { entity: "agent", id: session_id.clone() }
     }
@@ -1977,7 +2027,6 @@ pub fn SessionStore.set_agent_model(
     }
     // One choice is one value: the session default and the main conversation's own
     // write commit together, so concurrent edits never interleave a mixed choice.
-    s_begin(s)?
     if is_main {
         let st = s_prep(s, "UPDATE rs_agents SET model_json = ?1, desired_version = desired_version + 1 WHERE agent_thing_id = ?2;")?
         defer marrow.cyto_sqlite.Stmt.finalize(move st)
@@ -2008,6 +2057,8 @@ pub fn SessionStore.move_agent_location(
     needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs }
     fails { ThreadError }
 {
+    s_begin(s)?
+    errdefer s.db.rollback()
     let .Some(ag) = s.get_agent_by_session(session_id)? else {
         fail .NotFound { entity: "agent", id: session_id.clone() }
     }
@@ -2042,7 +2093,7 @@ pub fn SessionStore.move_agent_location(
                 }
             }
             let canon = resolve_canonical_path(mut s, loc.folder)
-            if check_dir_exists && !((try std.sys.Fs.exists(canon)).ok() ?? false) {
+            if check_dir_exists && !((try std.sys.Fs.stat(canon)) is .Ok(info) && info.kind == .Dir) {
                 fail .InvalidInput { detail: "can't be placed: no such file or directory: $canon" }
             }
             .Some(SessionLocation { machine: loc.machine.clone(), folder: canon })
@@ -2075,6 +2126,7 @@ pub fn SessionStore.move_agent_location(
         let src_key = "move:${ag.agent_thing_id}:$mseq"
         record_recent_folder_event(s, src_key, person_id, pl.machine, pl.folder)?
     }
+    s_commit(mut s)?
     placed
 }
 
@@ -2082,11 +2134,16 @@ pub fn SessionStore.set_agent_main(s: SessionStore, session_id: str, new_main: s
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThreadError }
 {
-    let st = s_prep(s, "UPDATE rs_agents SET main_key = ?1, desired_version = desired_version + 1 WHERE session_id = ?2;")?
+    let st = s_prep(s, "UPDATE rs_agents SET main_key = ?1, facts_dirty = 1, desired_version = desired_version + 1
+        WHERE session_id = ?2 AND NOT EXISTS (SELECT 1 FROM rs_agent_conversations c
+            WHERE c.agent_thing_id = rs_agents.agent_thing_id AND c.conversation_key = ?1 AND c.registered = 1);")?
     defer marrow.cyto_sqlite.Stmt.finalize(move st)
     s_bt(st, 1, new_main)?
     s_bt(st, 2, session_id)?
     let _ = s_step(st)?
+    if s.db.changes() == 0 {
+        fail .InvalidInput { detail: "conversation $new_main cannot be main" }
+    }
     // Publish updated facts right away so `summary.main` reflects the move before returning.
     let _ = s.publish_facts_for_session(session_id)?
 }
@@ -2173,34 +2230,31 @@ pub fn SessionStore.own_agent_report(
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThreadError }
 {
+    // Check the fence while holding the same writer lock as the update.
+    s_begin(s)?
+    errdefer s.db.rollback()
     let .Some(ag) = s.get_agent_by_session(session_id)? else {
+        s.db.rollback()
         return .Gone
     }
     if ag.incarnation.is_empty() || ag.incarnation != caller_incarnation {
+        s.db.rollback()
         return .Stale
     }
     if report.seq <= ag.report_seq {
+        s.db.rollback()
         return .Behind { seq: ag.report_seq }
     }
 
-    s_begin(s)?
+    if report.kind == "changes" && (ag.report_seq == 0 || report.seq - ag.report_seq != 1) {
+        s.db.rollback()
+        return .SendWhole
+    }
     let next_busy = if report.has_busy { report.busy } else { ag.busy }
     let next_wake = if report.has_wake_at { report.wake_at } else { ag.wake_at }
     let next_active = if report.has_active { report.active } else { ag.active }
-    let next_run_str = if report.has_run {
-        match report.run {
-            .Idle => "idle"
-            .Busy { .. } => "busy"
-            .Failed { .. } => "failed"
-            .Stopped { .. } => "stopped"
-        }
-    } else if next_busy > 0u64 {
-        "busy"
-    } else {
-        "idle"
-    }
-
-    let st_u = s_prep(s, "UPDATE rs_agents SET report_seq = ?1, busy = ?2, wake_at = ?3, active = ?4, run_json = ?5 WHERE agent_thing_id = ?6;")?
+    let st_u = s_prep(s, "UPDATE rs_agents SET report_seq = ?1, busy = ?2, wake_at = ?3, active = ?4,
+        run_json = coalesce(?5, run_json), facts_dirty = 1 WHERE agent_thing_id = ?6;")?
     defer marrow.cyto_sqlite.Stmt.finalize(move st_u)
     s_bi(st_u, 1, report.seq)?
     s_bi(st_u, 2, next_busy.to_i64())?
@@ -2209,12 +2263,16 @@ pub fn SessionStore.own_agent_report(
         .None => s_bn(st_u, 3)?
     }
     s_bi(st_u, 4, if next_active { 1 } else { 0 })?
-    s_bt(st_u, 5, std.json.encode(report.run))?
+    if report.has_run {
+        s_bt(st_u, 5, std.json.encode(report.run))?
+    } else {
+        s_bn(st_u, 5)?
+    }
     s_bt(st_u, 6, ag.agent_thing_id)?
     let _ = s_step(st_u)?
 
     if report.has_answered_at {
-        let st_a = s_prep(s, "UPDATE rs_agents SET answered_at = ?1 WHERE agent_thing_id = ?2;")?
+        let st_a = s_prep(s, "UPDATE rs_agents SET answered_at = max(answered_at, ?1) WHERE agent_thing_id = ?2;")?
         defer marrow.cyto_sqlite.Stmt.finalize(move st_a)
         s_bi(st_a, 1, report.answered_at)?
         s_bt(st_a, 2, ag.agent_thing_id)?
@@ -2222,7 +2280,7 @@ pub fn SessionStore.own_agent_report(
     }
 
     if report.has_last_message_at {
-        let st_lm = s_prep(s, "UPDATE rs_agents SET last_message_at = ?1 WHERE agent_thing_id = ?2;")?
+        let st_lm = s_prep(s, "UPDATE rs_agents SET last_message_at = max(last_message_at, ?1) WHERE agent_thing_id = ?2;")?
         defer marrow.cyto_sqlite.Stmt.finalize(move st_lm)
         s_bi(st_lm, 1, report.last_message_at)?
         s_bt(st_lm, 2, ag.agent_thing_id)?
@@ -2246,62 +2304,33 @@ pub fn SessionStore.own_agent_report(
         }
     }
 
-    // Registered subagents survive `ended` metadata reset; unregistered branches are deleted.
-    // Either way, choices (`own_model_json`, `own_location_json`, `tools_json`) on ended conversations are removed.
-    for i in 0..report.ended.len() {
-        let ek = report.ended[i]
-        let st_del = s_prep(s, "DELETE FROM rs_agent_conversations WHERE agent_thing_id = ?1 AND conversation_key = ?2 AND registered = 0;")?
-        defer marrow.cyto_sqlite.Stmt.finalize(move st_del)
-        s_bt(st_del, 1, ag.agent_thing_id)?
-        s_bt(st_del, 2, ek)?
-        let _ = s_step(st_del)?
-        let st_clr = s_prep(s, "UPDATE rs_agent_conversations SET own_model_json = NULL, own_location_json = NULL, tools_json = NULL, reported_model_json = NULL WHERE agent_thing_id = ?1 AND conversation_key = ?2;")?
-        defer marrow.cyto_sqlite.Stmt.finalize(move st_clr)
-        s_bt(st_clr, 1, ag.agent_thing_id)?
-        s_bt(st_clr, 2, ek)?
-        let _ = s_step(st_clr)?
+    // A snapshot replaces observed branches. Main and registered agents
+    // belong to the settings registry, so their choices survive either form.
+    let whole = report.kind == "whole"
+    if whole || !report.ended.is_empty() {
+        let keys = if whole {
+            let seen: Vec<str> = []
+            for item in report.conversations { seen.push(item.conversation.clone()) }
+            seen
+        } else {
+            report.ended.clone()
+        }
+        let stale = s_prep(s, "DELETE FROM rs_agent_conversations WHERE agent_thing_id = ?1
+            AND registered = 0 AND conversation_key <> ?2
+            AND (conversation_key IN (SELECT value FROM json_each(?3))) <> ?4;")?
+        defer stale.finalize()
+        s_bt(stale, 1, ag.agent_thing_id)?
+        s_bt(stale, 2, ag.main_key)?
+        s_bt(stale, 3, std.json.encode(keys))?
+        s_bi(stale, 4, if whole { 1 } else { 0 })?
+        let _ = s_step(stale)?
     }
     s_commit(mut s)?
 
-    // Publish facts if changed or dirty (prior publication failed).
-    let attention = if next_run_str == "failed" {
-        "failed"
-    } else if next_busy > 0u64 {
-        "working"
-    } else if next_active {
-        "pending"
-    } else {
-        "none"
-    }
-    let facts = SessionFacts {
-        attention: attention.clone(),
-        run: next_run_str,
-        busy: next_busy,
-        answered_at: if report.has_answered_at { report.answered_at } else { 0 },
-        main: ag.main_key.clone(),
-    }
-    let fj = std.json.encode(facts)
-
-    let dirty_st = s_prep(s, "SELECT facts_dirty FROM rs_agents WHERE agent_thing_id = ?1;")?
-    defer marrow.cyto_sqlite.Stmt.finalize(move dirty_st)
-    s_bt(dirty_st, 1, ag.agent_thing_id)?
-    let is_dirty = s_step(dirty_st)? is .Row && dirty_st.col_i64(0) != 0
-
-    if fj != ag.facts_json || is_dirty {
-        if s.simulate_facts_fail {
-            let st_d = s_prep(s, "UPDATE rs_agents SET facts_dirty = 1 WHERE agent_thing_id = ?1;")?
-            defer marrow.cyto_sqlite.Stmt.finalize(move st_d)
-            s_bt(st_d, 1, ag.agent_thing_id)?
-            let _ = s_step(st_d)?
-        } else {
-            let st_f = s_prep(s, "UPDATE rs_agents SET facts_json = ?1, facts_attention = ?2, facts_dirty = 0, facts_writes = facts_writes + 1 WHERE agent_thing_id = ?3;")?
-            defer marrow.cyto_sqlite.Stmt.finalize(move st_f)
-            s_bt(st_f, 1, fj)?
-            s_bt(st_f, 2, attention)?
-            s_bt(st_f, 3, ag.agent_thing_id)?
-            let _ = s_step(st_f)?
-            s.facts_commit_count += 1u64
-        }
+    // The report is durable even if publication fails. Startup or the next
+    // report retries from the committed row, including fields omitted by deltas.
+    if !s.simulate_facts_fail && (try s.publish_facts_for_session(session_id)) is .Ok(true) {
+        s.facts_commit_count += 1u64
     }
     .Applied
 }
@@ -2312,16 +2341,27 @@ pub fn SessionStore.own_agent_name(s: SessionStore, session_id: str, new_name: s
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThreadError }
 {
-    let .Some(ag) = s.get_agent_by_session(session_id)? else { return }
-    if ag.stand_in.is_empty() { return }
-    if !new_name.is_empty() {
-        if s.get_workspace(session_id)? is .Some(ws) && ws.name == ag.stand_in {
-            s.rename_workspace(session_id, new_name)?
-        }
+    s_begin(s)?
+    errdefer s.db.rollback()
+    apply_session_name(s, session_id, name_from(new_name))?
+    s_exec(s, "COMMIT;")?
+}
+
+priv fn apply_session_name(s: SessionStore, session_id: str, title: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    if !title.is_empty() {
+        let rename = s_prep(s, "UPDATE rs_workspaces SET name = ?1 WHERE id = ?2
+            AND name = (SELECT stand_in FROM rs_agents WHERE session_id = ?2 AND stand_in <> '');")?
+        defer rename.finalize()
+        s_bt(rename, 1, title)?
+        s_bt(rename, 2, session_id)?
+        let _ = s_step(rename)?
     }
-    let st = s_prep(s, "UPDATE rs_agents SET stand_in = '' WHERE agent_thing_id = ?1;")?
-    defer marrow.cyto_sqlite.Stmt.finalize(move st)
-    s_bt(st, 1, ag.agent_thing_id)?
+    let st = s_prep(s, "UPDATE rs_agents SET stand_in = '' WHERE session_id = ?1 AND stand_in <> '';")?
+    defer st.finalize()
+    s_bt(st, 1, session_id)?
     let _ = s_step(st)?
 }
 
@@ -2588,7 +2628,10 @@ pub fn SessionStore.conv_submit(
         fail .AccessDenied { detail: "person required" }
     }
     let scoped_req = "sessions:$person:$request_id"
+    s_begin(s)?
+    errdefer s.db.rollback()
     if has_submission_req(s, session_id, conv_key, scoped_req)? {
+        s.db.rollback()
         return ConvSubmitResult {
             deduplicated: true,
             is_chat: to == .People,
@@ -2602,7 +2645,6 @@ pub fn SessionStore.conv_submit(
     }
 
     if to == .People {
-        s_begin(s)?
         let chat_data = ChatEntryData {
             author: .Person { person: person.clone(), name: name.clone() },
             said: text.clone(),
@@ -2667,7 +2709,6 @@ pub fn SessionStore.conv_submit(
     let sender_block = format_sender_block(.Person { person: person.clone(), name: name.clone() })
     let busy = conv_is_running(s, session_id, conv_key)?
 
-    s_begin(s)?
     let data = InputEntryData {
         author: .Person { person: person.clone(), name: name.clone() },
         chat_messages: digest_count,
@@ -2725,6 +2766,7 @@ pub fn SessionStore.conv_submit(
         mark_chat_heard(s, session_id, conv_key, d.up_to)?
     }
     s_commit(mut s)?
+    if !res.queued { let _ = try s.name_from_first_input(session_id) }
     res
 }
 
@@ -3176,6 +3218,8 @@ pub fn SessionStore.control_send(
     fails { ThreadError }
 {
     admit_session_control(caller)?
+    s_begin(s)?
+    errdefer s.db.rollback()
     let key = resolve_control_key(s, session_id, conversation)?
     if !conv_exists(s, session_id, key)? {
         fail .InvalidInput { detail: "sessions: no conversation $key here" }
@@ -3196,6 +3240,7 @@ pub fn SessionStore.control_send(
 
     let scoped_req = "inputs:${input_author_key(author)}:$request_id"
     if has_submission_req(s, session_id, key, scoped_req)? {
+        s.db.rollback()
         return 0
     }
 
@@ -3224,12 +3269,16 @@ pub fn SessionStore.control_send(
         s_bt(st_ib, 8, kind)?
         s_bt(st_ib, 9, data_json)?
         let _ = s_step(st_ib)?
+        let iid = s.db.last_insert_rowid()
         let _ = record_submission(s, session_id, key, scoped_req, "queued", .None)?
-        return s.db.last_insert_rowid()
+        s_commit(mut s)?
+        return iid
     }
 
     let eid = append_conv_entry(s, session_id, key, kind, data_json, "user", text, "", .Some(author.clone()), now_ms)?
     let _ = record_submission(s, session_id, key, scoped_req, "placed", .Some(eid))?
+    s_commit(mut s)?
+    let _ = try s.name_from_first_input(session_id)
     eid
 }
 
@@ -3711,55 +3760,79 @@ pub fn SessionStore.session_tool_configure(
 //   - Remove agent row + query plan inspection (`store.test.ts`, `plans.test.ts`)
 // ============================================================================
 
-/// Reads and publishes `rs_agents` facts if stale/dirty (skipping archived sessions).
-/// Returns `true` if facts were updated.
+priv struct PendingFacts {
+    agent_id: str
+    seq: i64
+    incarnation: str
+    previous: str
+    facts: ComputedRowFacts
+}
+
+// Finish the read before attempting to write. A WAL reader cannot upgrade a
+// snapshot after another connection commits a newer report.
+priv fn read_pending_facts(s: SessionStore, session_id: str) -> Option<PendingFacts>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    if s.is_workspace_archived_effective(session_id)? { return .None }
+    let st = s_prep(s, "SELECT agent_thing_id, run_json, busy, answered_at, main_key,
+        last_message_at, created_at, facts_json, report_seq, active, incarnation FROM rs_agents WHERE session_id = ?1;")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move st)
+    s_bt(st, 1, session_id)?
+    let .Row = s_step(st)? else { return .None }
+    let run_json = col_text_req(st, 1)?
+    let facts = facts_of(SessionFactsInput {
+        created_at: st.col_i64(6),
+        last_message_at: st.col_i64(5),
+        run: (try std.json.decode<RunState>(run_json)).ok() ?? .Idle,
+        busy: st.col_i64(2).to_u64(),
+        answered_at: st.col_i64(3),
+        main: col_text_req(st, 4)?,
+    })
+    if facts.attention == "none" && st.col_i64(9) != 0 { facts.attention = "pending" }
+    .Some(PendingFacts {
+        agent_id: col_text_req(st, 0)?,
+        seq: st.col_i64(8),
+        incarnation: col_text_req(st, 10)?,
+        previous: col_text_req(st, 7)?,
+        facts,
+    })
+}
+
+priv fn write_pending_facts(s: SessionStore, pending: PendingFacts) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let encoded = std.json.encode(pending.facts)
+    let changed = encoded != pending.previous
+    let update = if changed {
+        "SET facts_dirty = 0, facts_json = ?6, facts_attention = ?7, facts_writes = facts_writes + 1"
+    } else {
+        "SET facts_dirty = 0"
+    }
+    let st = s_prep(s, "UPDATE rs_agents $update WHERE agent_thing_id = ?1 AND report_seq = ?2
+        AND main_key = ?3 AND facts_json = ?4 AND incarnation = ?5 AND facts_dirty = 1;")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move st)
+    s_bt(st, 1, pending.agent_id)?
+    s_bi(st, 2, pending.seq)?
+    s_bt(st, 3, pending.facts.summary.main)?
+    s_bt(st, 4, pending.previous)?
+    s_bt(st, 5, pending.incarnation)?
+    if changed {
+        s_bt(st, 6, encoded)?
+        s_bt(st, 7, pending.facts.attention)?
+    }
+    let _ = s_step(st)?
+    changed && s.db.changes() == 1
+}
+
+/// Publish only the snapshot that is still current when the write lands.
 pub fn SessionStore.publish_facts_for_session(s: SessionStore, session_id: str) -> bool
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThreadError }
 {
-    let .Some(ws) = s.get_workspace(session_id)? else { return false }
-    if ws.archived || ws.removed { return false }
-    let st = s_prep(s, "SELECT agent_thing_id, run_json, busy, answered_at, main_key, last_message_at, created_at, facts_json, facts_dirty FROM rs_agents WHERE session_id = ?1;")?
-    defer marrow.cyto_sqlite.Stmt.finalize(move st)
-    let .Row = s_step_bind_text(st, 1, session_id)? else { return false }
-    let ag_id = col_text_req(st, 0)?
-    let run_json = col_text_req(st, 1)?
-    let busy = st.col_i64(2).to_u64()
-    let answered_at = st.col_i64(3)
-    let main_key = col_text_req(st, 4)?
-    let last_msg = st.col_i64(5)
-    let created_at = st.col_i64(6)
-    let prev_fj = col_text_req(st, 7)?
-    let is_dirty = st.col_i64(8) != 0
-
-    let run_state: RunState = (try std.json.decode<RunState>(run_json)).ok() ?? .Idle
-    let computed = facts_of(SessionFactsInput {
-        created_at,
-        last_message_at: last_msg,
-        run: run_state,
-        busy,
-        answered_at,
-        main: main_key.clone(),
-    })
-    let fj = std.json.encode(computed)
-    if !is_dirty && fj == prev_fj { return false }
-
-    let st_u = s_prep(s, "UPDATE rs_agents SET facts_json = ?1, facts_attention = ?2, facts_dirty = 0, facts_writes = facts_writes + 1 WHERE agent_thing_id = ?3 AND facts_json = ?4;")?
-    defer marrow.cyto_sqlite.Stmt.finalize(move st_u)
-    s_bt(st_u, 1, fj)?
-    s_bt(st_u, 2, computed.attention)?
-    s_bt(st_u, 3, ag_id)?
-    s_bt(st_u, 4, prev_fj)?
-    let _ = s_step(st_u)?
-    true
-}
-
-priv fn s_step_bind_text(st: marrow.cyto_sqlite.Stmt, idx: i32, val: str) -> marrow.cyto_sqlite.StepResult
-    needs { marrow.cyto_sqlite.SqlSys }
-    fails { ThreadError }
-{
-    s_bt(st, idx, val)?
-    s_step(st)?
+    let .Some(pending) = read_pending_facts(s, session_id)? else { return false }
+    write_pending_facts(s, pending)?
 }
 
 /// Returns the stored published facts for `session_id` (if any non-empty facts were published).
@@ -3869,20 +3942,24 @@ pub fn SessionStore.set_read_mark(
     let .Person { person_id, .. } = principal else {
         fail .AccessDenied { detail: "marks: person principal required" }
     }
-    let present = match s.get_workspace(session_id)? {
-        .Some(ws) if !ws.removed => s.is_present_in(session_id, principal)?
-        _ => false
-    }
-    if !present {
+    if s.get_agent_by_session(session_id)?.is_none() || s.is_workspace_archived_effective(session_id)?
+        || !s.is_present_in(session_id, principal)? {
         fail .AccessDenied { detail: "notFound: no session $session_id" }
     }
-    if s.get_mark_json(person_id, session_id, session_id, READ_AT_MARK)? is .Some(raw) {
-        let prev = (try std.num.parse_i64(raw)).ok() ?? 0
-        if value_ms < prev {
-            fail .InvalidInput { detail: "markBelow: read mark cannot move backwards" }
-        }
+    // Compare at the write, so a slower screen cannot overwrite a newer mark.
+    let st = s_prep(s, "INSERT INTO rs_marks(person_id, workspace_id, row_id, mark, value_json)
+        VALUES (?1, ?2, ?2, ?3, ?4) ON CONFLICT(person_id, workspace_id, row_id, mark)
+        DO UPDATE SET value_json = excluded.value_json
+        WHERE CAST(rs_marks.value_json AS INTEGER) <= CAST(excluded.value_json AS INTEGER);")?
+    defer st.finalize()
+    s_bt(st, 1, person_id)?
+    s_bt(st, 2, session_id)?
+    s_bt(st, 3, READ_AT_MARK)?
+    s_bt(st, 4, "$value_ms")?
+    let _ = s_step(st)?
+    if s.db.changes() == 0 {
+        fail .InvalidInput { detail: "markBelow: read mark cannot move backwards" }
     }
-    s.set_mark_json(person_id, session_id, session_id, READ_AT_MARK, "$value_ms")?
 }
 
 pub fn SessionStore.set_mark_json(
@@ -4112,9 +4189,26 @@ pub fn SessionStore.complete_run_archive(s: SessionStore, session_id: str, answe
     false
 }
 
-/// Scans `rs_entries` oldest-first in pages of `page_size` for the main conversation's first
-/// `INPUT_ENTRY_KIND`, derives a name via `name_from`, and applies it via `own_agent_name`.
+/// Name from the oldest regular or drawn input on the current main conversation.
 pub fn SessionStore.name_from_first_input(s: SessionStore, session_id: str, page_size: i64 = 20) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    {
+        let st = s_prep(s, "SELECT 1 FROM rs_agents WHERE session_id = ?1 AND stand_in <> '';")?
+        defer st.finalize()
+        s_bt(st, 1, session_id)?
+        if s_step(st)? is .Done { return false }
+    }
+    // Read the current main and consume its stand-in under one writer lock.
+    s_begin(s)?
+    errdefer s.db.rollback()
+    let named = name_main_input(s, session_id, page_size)?
+    s_exec(s, "COMMIT;")?
+    named
+}
+
+priv fn name_main_input(s: SessionStore, session_id: str, page_size: i64) -> bool
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThreadError }
 {
@@ -4123,7 +4217,7 @@ pub fn SessionStore.name_from_first_input(s: SessionStore, session_id: str, page
     let after_id: i64 = 0
     let psize = if page_size > 0 { page_size } else { 20 }
     loop {
-        let st = s_prep(s, "SELECT id, kind, text_content FROM rs_entries WHERE session_id = ?1 AND conversation_key = ?2 AND id > ?3 ORDER BY id ASC LIMIT ?4;")?
+        let st = s_prep(s, "SELECT id, kind, text_content, has_author FROM rs_entries WHERE session_id = ?1 AND conversation_key = ?2 AND id > ?3 ORDER BY id ASC LIMIT ?4;")?
         defer marrow.cyto_sqlite.Stmt.finalize(move st)
         s_bt(st, 1, session_id)?
         s_bt(st, 2, ag.main_key)?
@@ -4137,7 +4231,7 @@ pub fn SessionStore.name_from_first_input(s: SessionStore, session_id: str, page
                     count += 1
                     after_id = st.col_i64(0)
                     let kind = col_text_req(st, 1)?
-                    if kind == INPUT_ENTRY_KIND && found_text.is_none() {
+                    if (kind == INPUT_ENTRY_KIND || st.col_i64(3) != 0) && found_text.is_none() {
                         found_text = .Some(col_text_req(st, 2)?)
                     }
                 }
@@ -4146,7 +4240,7 @@ pub fn SessionStore.name_from_first_input(s: SessionStore, session_id: str, page
         }
         if found_text is .Some(txt) {
             let derived = name_from(txt)
-            s.own_agent_name(session_id, derived)?
+            apply_session_name(s, session_id, derived)?
             return !derived.is_empty()
         }
         if count < psize { break }
@@ -4180,10 +4274,8 @@ pub fn SessionStore.conversation_choice(
     let .Some(ag) = s.get_agent_by_session(session_id)? else {
         fail .AccessDenied { detail: "sessions: no agent thing for session $session_id" }
     }
-    let role = s.effective_thing_role(session_id, ag.agent_thing_id, principal)?
-    match role {
-        .Some(r) if r.rank() >= 0 => ()
-        _ => fail .AccessDenied { detail: "sessions: you have no access to this session's agent thing" }
+    if s.session_access(principal, session_id, principal)?.is_none() {
+        fail .AccessDenied { detail: "sessions: you have no access to this session's agent thing" }
     }
     let is_main = conv_key == ag.main_key
     let st = s_prep(s, "SELECT name, registered, archived, own_model_json, reported_model_json FROM rs_agent_conversations WHERE agent_thing_id = ?1 AND conversation_key = ?2;")?
@@ -4223,25 +4315,23 @@ pub fn SessionStore.session_folders_on(s: SessionStore, workspace_id: str, machi
 {
     let .Some(ag) = s.get_agent_by_session(workspace_id)? else { return [] }
     let folders: Vec<str> = []
-    if ag.location is .Some(ml) {
-        if ml.machine == machine_id {
-            push_unique_str(mut folders, ml.folder)
+    let main = ag.location
+    let st = s_prep(s, "SELECT conversation_key, own_location_json FROM rs_agent_conversations
+        WHERE agent_thing_id = ?1 AND (conversation_key = ?2 OR (registered = 1 AND archived = 0))
+        AND own_location_json IS NOT NULL;")?
+    defer st.finalize()
+    s_bt(st, 1, ag.agent_thing_id)?
+    s_bt(st, 2, ag.main_key)?
+    while s_step(st)? == .Row {
+        let .Some(loc) = decode_loc_opt(col_opt_text(st, 1)?) else { continue }
+        if col_text_req(st, 0)? == ag.main_key {
+            main = .Some(loc)
+        } else if loc.machine == machine_id {
+            push_unique_str(mut folders, loc.folder)
         }
     }
-    let st = s_prep(s, "SELECT own_location_json FROM rs_agent_conversations WHERE agent_thing_id = ?1 AND archived = 0 AND own_location_json IS NOT NULL;")?
-    defer marrow.cyto_sqlite.Stmt.finalize(move st)
-    s_bt(st, 1, ag.agent_thing_id)?
-    loop {
-        match s_step(st)? {
-            .Row => {
-                if decode_loc_opt(col_opt_text(st, 0)?) is .Some(loc) {
-                    if loc.machine == machine_id {
-                        push_unique_str(mut folders, loc.folder)
-                    }
-                }
-            }
-            .Done => break
-        }
+    if main is .Some(loc) && loc.machine == machine_id {
+        push_unique_str(mut folders, loc.folder)
     }
     folders.sort()
     folders
@@ -4753,7 +4843,69 @@ pub struct PolicyConvertResult {
     pub location: Option<SessionLocationChoice>
 }
 
-/// Converts a file-policy defaults model/location (`defaults-policy.ts`):
+priv fn valid_policy_provider_kind(kind: str) -> bool {
+    let segments = kind.split(".")
+    if segments.len() < 3u64 { return false }
+    if segments[0] != "pi" && segments[0] != "acme" && segments[0] != "roam" && segments[0] != "test" {
+        return false
+    }
+    for segment in segments.view_of() {
+        if segment.is_empty() || !std.text.is_ascii_lower(segment.byte(0u64)) { return false }
+        for i in 1u64..segment.len() {
+            let b = segment.byte(i)
+            if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) && b != 45u8 { return false }
+        }
+    }
+    true
+}
+
+/// Match the UUIDv5 name and namespace bytes used by Roam keyed makes,
+/// including the existing pairing of hex digits in legacy Pi IDs.
+priv fn keyed_policy_provider_id(pi_id: str, kind: str, key: str) -> str {
+    let namespace_hex = pi_id.replace("-", "")
+    let namespace_len = namespace_hex.len() / 2u64
+    let input = std.bytes.Bytes.with_capacity(namespace_len + kind.len() + 1u64 + key.len())
+    for i in 0..namespace_len {
+        let hi = std.enc.hex_nibble(namespace_hex.byte(i * 2u64)) ?? 0u8
+        let lo = std.enc.hex_nibble(namespace_hex.byte(i * 2u64 + 1u64)) ?? 0u8
+        input.push_byte((hi << 4u8) | lo)
+    }
+    input.push_str(kind)
+    input.push_str("\n")
+    input.push_str(key)
+    let digest = std.crypto.sha1(input.view_of())
+    digest[6] = (digest[6] & 0x0fu8) | 0x50u8
+    digest[8] = (digest[8] & 0x3fu8) | 0x80u8
+    std.Uuid { hi: std.bytes.load_u64_be(digest, 0u64), lo: std.bytes.load_u64_be(digest, 8u64) }.text()
+}
+
+/// Policy references can name a keyed provider before it is made. Keep
+/// ordinary provider identifiers as written and derive keys in the owning Pi.
+priv fn policy_provider(s: SessionStore, defaults_id: str, provider_ref: str) -> Option<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let .Ok(colon) = try provider_ref.find(":") else {
+        for c in provider_ref.chars() {
+            if std.text.is_whitespace(c) { return .None }
+        }
+        return .Some(provider_ref.clone())
+    }
+    let kind = provider_ref[0..colon]
+    let key = provider_ref[(colon + 1u64)..provider_ref.len()]
+    if !valid_policy_provider_kind(kind) || key.is_empty() || key.len() > 200u64 { return .None }
+    let .Some(thing) = s.get_thing(defaults_id)? else { return .None }
+    let id = thing.workspace_id
+    loop {
+        let .Some(ws) = s.get_workspace(id)? else { return .None }
+        let .Some(parent) = ws.parent_id else {
+            return .Some(keyed_policy_provider_id(ws.id, kind, key))
+        }
+        id = parent
+    }
+}
+
+/// Converts a file-policy defaults location (`defaults-policy.ts`):
 /// resolves `"pi.environments.this-device"` to the seeded machine id and canonicalizes folders.
 pub fn SessionStore.defaults_convert_policy_location(
     mut s: SessionStore,
@@ -4785,7 +4937,7 @@ pub fn SessionStore.defaults_convert_policy_location(
     }
     let placed = if check_dir_exists {
         let canon = resolve_canonical_path(mut s, folder)
-        if !((try std.sys.Fs.exists(canon)).ok() ?? false) {
+        if !((try std.sys.Fs.stat(canon)) is .Ok(info) && info.kind == .Dir) {
             return PolicyConvertResult { ok: false, left_out_reason: "defaultsFolderNotPlaced", model: .None, location: .None }
         }
         canon
@@ -4882,15 +5034,23 @@ pub fn SessionStore.apply_defaults_policy(
         if get_policy_record_raw(s, thing_id, "model")? == .Some(raw.clone()) {
             skipped_fields.push("model")
         } else {
-            let bad: Option<str> = match input.model {
-                .Some(m) => check_defaults_model_bounds(m.provider, m.model, m.thinking)
-                .None => .None
+            let model = input.model.clone()
+            let bad: Option<str> = .None
+            if input.model is .Some(m) {
+                bad = check_defaults_model_bounds(m.provider, m.model, m.thinking)
+                if bad.is_none() {
+                    if policy_provider(s, thing_id, m.provider)? is .Some(provider) {
+                        model = .Some(SessionModelChoice { provider, ..m.clone() })
+                    } else {
+                        bad = .Some("policyNotAThing")
+                    }
+                }
             }
             match bad {
                 .Some(reason) => left_out.push(("model", reason))
                 .None => {
                     patch.has_model = true
-                    patch.model = input.model.clone()
+                    patch.model = model
                     pushed_fields.push("model")
                     to_record.push(("model", raw))
                 }
@@ -4901,10 +5061,14 @@ pub fn SessionStore.apply_defaults_policy(
     if input.has_location {
         let raw = if input.location_is_none {
             "null"
-        } else if input.location_is_scratch {
-            "{\"kind\":\"scratch\",\"machine\":${std.json.encode(input.location_machine_ref)}}"
         } else {
-            "{\"kind\":\"folder\",\"machine\":${std.json.encode(input.location_machine_ref)},\"folder\":${std.json.encode(input.location_folder)}}"
+            let w = std.json.Writer.new()
+            w.object { mut w =>
+                w.field_str("kind", if input.location_is_scratch { "scratch" } else { "folder" })
+                w.field_str("machine", input.location_machine_ref)
+                if !input.location_is_scratch { w.field_str("folder", input.location_folder) }
+            }
+            w.finish()
         }
         if get_policy_record_raw(s, thing_id, "location")? == .Some(raw.clone()) {
             skipped_fields.push("location")
@@ -4937,6 +5101,7 @@ pub fn SessionStore.apply_defaults_policy(
     }
 
     s_begin(s)?
+    errdefer s.db.rollback()
     let cur = s.get_defaults(thing_id)? ?? first_session_defaults()
     let next = SessionDefaults {
         model: if patch.has_model { patch.model.clone() } else { cur.model },
