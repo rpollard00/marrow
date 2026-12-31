@@ -307,18 +307,16 @@ test "compact_with_llm and summarize_branch_with_llm use LLM summary and fall ba
         assert bsum1 == "LLM branch summary: explored alternative cache design."
         assert eng.total_usage.total_tokens == 72u64
 
-        // 3. Transport now exhausted -> compact_with_llm falls back cleanly to cumulative extractive summary
+        // 3. Transport now exhausted -> compact_with_llm rejects cleanly with zero new compaction entries (#7048)
         // Keep a real trailing message so the metadata-only BranchSummary cannot be a cut boundary.
         let .Ok(_) = try eng.store.append("2026-12-29T00:00:05Z", .Message {
             message: .User { msg: marrow.mito_ai.UserMessage { content: [.Text { text: "follow-up question" }] } },
         }) else { assert false; return }
+        let entries_before_fail = eng.store.entries.len()
         let evs2: Vec<SessionEvent> = []
-        let .Ok(sum2) = try eng.compact_with_llm("2026-12-29T00:00:06Z", 1u64, mut evs2) else {
-            assert false
-            return
-        }
-        assert sum2.contains("LLM compact summary: user discussed auth refactor.")
-        assert sum2.contains("User: latest question")
+        let fail_res = try eng.compact_with_llm("2026-12-29T00:00:06Z", 1u64, mut evs2)
+        assert fail_res is .Err(.NothingToCompact { detail }) && detail.contains("Summarization failed:")
+        assert eng.store.entries.len() == entries_before_fail
 
         // 4. Transport exhausted -> summarize_branch_with_llm falls back cleanly to extractive summary
         let .Ok(bsum2) = try eng.summarize_branch_with_llm(u1, "2026-12-29T00:00:07Z") else {
@@ -1869,6 +1867,216 @@ test "abort takes precedence over a racing transport error in prompt_with_option
             assert msg.error_message == .Some("Operation aborted")
         } else {
             assert false
+        }
+    }
+}
+
+test "compact and compact_with_llm_live_abortable reject keep_tail == 0 without empty firstKeptEntryId" {
+    let m = dummy_model()
+    let comp_reply = marrow.mito_ai.AssistantMessage {
+        content: [.Text { text: "never persisted" }],
+        api: m.api,
+        provider: m.provider.clone(),
+        model: m.id.clone(),
+        stop_reason: .Stop,
+    }
+    let scripted = std.sync.Shared.new_mutex(marrow.mito_ai.ScriptedResponses {
+        turns: [[.Done { reason: .Stop, message: comp_reply }]],
+    })
+    defer std.sync.Shared.release_mutex(move scripted)
+
+    provide {
+        std.sys.Host,
+        marrow.mito_ai.ScriptedTransport(scripted),
+        marrow.mito_ai.NoopAbortSignal,
+        NoopObserver,
+        NoopEngineHooks,
+        MockTools,
+    } {
+        let store = SessionStore.in_memory("p2-kt0", "/tmp", "2026-12-31T00:00:00Z")
+        let eng = SessionEngine.new(EngineConfig { model: m }, store)
+        for i in 0..4 {
+            let _ = (try eng.store.append("t$i", .Message {
+                message: .User { msg: marrow.mito_ai.UserMessage { content: [.Text { text: "msg $i" }] } },
+            })).ok()
+        }
+        let before = eng.store.entries.len()
+        let evs1: Vec<SessionEvent> = []
+        assert (try eng.compact("t9", 0u64, mut evs1)) is .Err(.NothingToCompact { .. })
+        let evs2: Vec<SessionEvent> = []
+        assert (try eng.compact_with_llm_live_abortable("t9", 0u64, mut evs2)) is .Err(.NothingToCompact { .. })
+        assert eng.store.entries.len() == before
+        assert scripted.with_mutex { s => s.captured_requests.len() } == 0u64
+    }
+}
+
+test "compact_with_llm_live_abortable never commits extractive fallback when abort races transport error" {
+    let m = dummy_model()
+    let abort_flag = std.sync.Shared.new_atomic<bool>(false)
+    let flag_sig = abort_flag.share()
+    let flag_tr = abort_flag.share()
+    defer {
+        std.sync.Shared.release_atomic(move flag_sig)
+        std.sync.Shared.release_atomic(move flag_tr)
+        std.sync.Shared.release_atomic(move abort_flag)
+    }
+
+    provide {
+        std.sys.Host,
+        marrow.mito_ai.AtomicAbortSignal(flag_sig),
+        RacingAbortErrorTransport(flag_tr),
+        NoopObserver,
+        NoopEngineHooks,
+        MockTools,
+    } {
+        let store = SessionStore.in_memory("p2-crace", "/tmp", "2026-12-31T00:00:00Z")
+        let eng = SessionEngine.new(EngineConfig { model: m }, store)
+        for i in 0..5 {
+            let _ = (try eng.store.append("t$i", .Message {
+                message: .User { msg: marrow.mito_ai.UserMessage { content: [.Text { text: "turn $i" }] } },
+            })).ok()
+        }
+        let before = eng.store.entries.len()
+        let evs: Vec<SessionEvent> = []
+        let res = try eng.compact_with_llm_live_abortable("t9", 2u64, mut evs)
+        assert res is .Err(.Ai { err: .Cancelled })
+        assert eng.last_compaction_aborted
+        assert eng.store.entries.len() == before
+        for e in eng.store.entries {
+            assert !(e.payload is .Compaction { .. })
+        }
+    }
+}
+
+test "prompt_live emits terminal CompactionEnd failure and does not retry when overflow compaction fails" {
+    let m = dummy_model()
+    let overflow_msg = marrow.mito_ai.AssistantMessage {
+        api: m.api,
+        provider: m.provider.clone(),
+        model: m.id.clone(),
+        stop_reason: .Error,
+        error_message: .Some("maximum context length exceeded: reduce messages"),
+    }
+    let scripted = std.sync.Shared.new_mutex(marrow.mito_ai.ScriptedResponses {
+        turns: [[.Done { reason: .Error, message: overflow_msg }]],
+    })
+    defer std.sync.Shared.release_mutex(move scripted)
+
+    provide {
+        std.sys.Host,
+        marrow.mito_ai.ScriptedTransport(scripted),
+        marrow.mito_ai.NoopAbortSignal,
+        NoopQueueSource,
+        NoopEngineHooks,
+        NoopObserver,
+        MockTools,
+    } {
+        let store = SessionStore.in_memory("p2-ovfl", "/tmp", "2026-12-31T00:00:00Z")
+        let eng = SessionEngine.new(EngineConfig { model: m, auto_compaction: true }, store)
+        let evs: Vec<SessionEvent> = []
+        let .Ok(last) = try eng.prompt_live_with_hooks("tiny overflow", "2026-12-31T00:00:01Z", mut evs) else {
+            assert false
+            return
+        }
+        assert last is .Some(am) && am.stop_reason == .Error
+        assert scripted.with_mutex { s => s.captured_requests.len() } == 1u64
+        let saw_fail_end = false
+        for ev in evs {
+            if ev is .CompactionEnd { summary, .. } && summary.starts_with("Compaction failed:") {
+                saw_fail_end = true
+            }
+        }
+        assert saw_fail_end
+    }
+}
+
+test "SessionStore.open_file repairs missing trailing newline with O_APPEND and preserves prior records" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("p2-nl-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let spath = "${tmp.path()}/nonl.jsonl"
+        let hdr = encode_header_line(SessionHeader { id: "p2-nonl", timestamp: "2026-12-31T00:00:00Z", cwd: "/tmp" })
+        let e1 = encode_entry_line(SessionEntry {
+            id: "e1", parent_id: .None, timestamp: "t1",
+            payload: .Message { message: .User { msg: marrow.mito_ai.UserMessage { content: [.Text { text: "no trailing nl" }] } } },
+        })
+        assert (try std.sys.write_text(spath, "$hdr\n$e1")).is_ok()
+        let .Ok(store) = try SessionStore.open_file(spath) else { assert false; return }
+        let repaired = (try std.sys.Fs.read_text(spath)).ok() ?? ""
+        assert repaired == "$hdr\n$e1\n"
+        let _ = try store.append("t2", .Message {
+            message: .Assistant { msg: marrow.mito_ai.AssistantMessage { content: [.Text { text: "appended ok" }], stop_reason: .Stop } },
+        })
+        let .Ok(reopened) = try SessionStore.open_file(spath) else { assert false; return }
+        assert reopened.entries.len() == 2u64
+        assert reopened.entries[1].parent_id == .Some("e1")
+    }
+}
+
+test "compact_with_llm_live_abortable rejects Length, empty, and Error summaries without persisting (#7048)" {
+    let m = dummy_model()
+    let trunc_msg = marrow.mito_ai.AssistantMessage {
+        content: [.Text { text: "partial summar" }],
+        api: m.api,
+        provider: m.provider.clone(),
+        model: m.id.clone(),
+        stop_reason: .Length,
+    }
+    let empty_msg = marrow.mito_ai.AssistantMessage {
+        content: [.Text { text: "   " }],
+        api: m.api,
+        provider: m.provider.clone(),
+        model: m.id.clone(),
+        stop_reason: .Stop,
+    }
+    let err_msg = marrow.mito_ai.AssistantMessage {
+        api: m.api,
+        provider: m.provider.clone(),
+        model: m.id.clone(),
+        stop_reason: .Error,
+        error_message: .Some("HTTP 500 summarizer down"),
+    }
+    let scripted = std.sync.Shared.new_mutex(marrow.mito_ai.ScriptedResponses {
+        turns: [
+            [.Done { reason: .Length, message: trunc_msg }],
+            [.Done { reason: .Stop, message: empty_msg }],
+            [.Done { reason: .Error, message: err_msg }],
+        ],
+    })
+    defer std.sync.Shared.release_mutex(move scripted)
+
+    provide {
+        std.sys.Host,
+        marrow.mito_ai.ScriptedTransport(scripted),
+        marrow.mito_ai.NoopAbortSignal,
+        NoopObserver,
+        NoopEngineHooks,
+        MockTools,
+    } {
+        let store = SessionStore.in_memory("p2-7048", "/tmp", "2026-12-31T00:00:00Z")
+        let eng = SessionEngine.new(EngineConfig { model: m }, store)
+        for i in 0..4 {
+            let _ = (try eng.store.append("t$i", .Message {
+                message: .User { msg: marrow.mito_ai.UserMessage { content: [.Text { text: "msg $i" }] } },
+            })).ok()
+        }
+        let before = eng.store.entries.len()
+
+        let evs1: Vec<SessionEvent> = []
+        let r1 = try eng.compact_with_llm_live_abortable("t10", 2u64, mut evs1)
+        assert r1 is .Err(.NothingToCompact { detail }) && detail.contains("generation hit the token cap")
+
+        let evs2: Vec<SessionEvent> = []
+        let r2 = try eng.compact_with_llm_live_abortable("t11", 2u64, mut evs2)
+        assert r2 is .Err(.NothingToCompact { detail }) && detail.contains("empty summary")
+
+        let evs3: Vec<SessionEvent> = []
+        let r3 = try eng.compact_with_llm_live_abortable("t12", 2u64, mut evs3)
+        assert r3 is .Err(.NothingToCompact { detail }) && detail.contains("HTTP 500 summarizer down")
+
+        assert eng.store.entries.len() == before
+        for e in eng.store.entries {
+            assert !(e.payload is .Compaction { .. })
         }
     }
 }

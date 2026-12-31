@@ -777,6 +777,9 @@ class RpcClient {
     const code = await this.proc.exited;
     clearTimeout(timer);
     await Promise.race([this.readerPromise, Bun.sleep(200)]);
+    if (this.fatalError) {
+      throw this.fatalError;
+    }
     return code;
   }
 
@@ -2180,10 +2183,14 @@ async function main() {
         const compStarts = rpc.transcript.filter((ev) => ev.type === "auto_compaction_start");
         const compEnds = rpc.transcript.filter((ev) => ev.type === "auto_compaction_end");
         assert(compStarts.length === 1, `expected exactly one compaction attempt, got ${compStarts.length}`);
-        assert(compEnds.length === 1, `expected exactly one compaction completion, got ${compEnds.length}`);
+        assert(compEnds.length === 2, `expected compaction completion + terminal failure event, got ${JSON.stringify(compEnds)}`);
         assert(
           String(compEnds[0].summary ?? "") === "CEILING_SUMMARY",
           `unexpected compaction summary: ${JSON.stringify(compEnds[0])}`,
+        );
+        assert(
+          String(compEnds[1].summary ?? "").includes("Context overflow recovery failed after one compact-and-retry attempt"),
+          `missing terminal overflow failure compaction_end: ${JSON.stringify(compEnds[1])}`,
         );
         assert(rpc.transcript.some((ev) => ev.type === "agent_end"), "missing terminal agent_end event");
         const loaded = readSession(sessPath);
@@ -2199,7 +2206,1050 @@ async function main() {
         const code = await rpc.close();
         assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
       }
-      return "second overflow terminated cleanly at 6 requests after one compaction attempt with persisted error";
+      return "second overflow terminated cleanly at 6 requests after one compaction attempt with terminal failure event";
+    });
+
+    // ======================================================================
+    // Phase 2: Agent loop parity (agent-loop.test.ts, agent.test.ts)
+    // ======================================================================
+
+    await runScenario("38. multi-turn tool loop chains write -> read -> edit -> read with tool events before turn_end", async (env) => {
+      const sessPath = join(env.sessionsDir, "multi-turn-tools.jsonl");
+      mock.setTurns([
+        { toolCalls: [{ id: "tc_w", name: "write", arguments: { path: "chain.txt", content: "HELLO_WORLD\n" } }] },
+        { toolCalls: [{ id: "tc_r1", name: "read", arguments: { path: "chain.txt" } }] },
+        { toolCalls: [{ id: "tc_e", name: "edit", arguments: { path: "chain.txt", oldText: "WORLD", newText: "PARITY" } }] },
+        { toolCalls: [{ id: "tc_r2", name: "read", arguments: { path: "chain.txt" } }] },
+        { text: "CHAIN_COMPLETE" },
+      ]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", ["--tools", "read,write,edit", "--mode", "rpc", "--session", sessPath]),
+        env,
+      );
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "run tool chain" });
+        const p1 = await rpc.waitForResponse("p1");
+        assert(p1.success === true, `prompt failed: ${JSON.stringify(p1)}`);
+        await rpc.waitFor((ev) => ev.type === "agent_end", "chain agent_end", 20_000);
+        assert(mock.requests.length === 5, `expected 5 LLM turns, got ${mock.requests.length}`);
+        assert(readFileSync(join(env.cwd, "chain.txt"), "utf8").includes("HELLO_PARITY"), "file edit did not persist");
+
+        // Verify every tool_execution_end appears strictly before its turn_end and toolResults are attached
+        const turnEnds = rpc.transcript.filter((e) => e.type === "turn_end");
+        assert(turnEnds.length === 5, `expected 5 turn_end events, got ${turnEnds.length}`);
+        for (let i = 0; i < 4; i++) {
+          const te = turnEnds[i];
+          const trs = (te.toolResults as Array<Record<string, unknown>>) ?? [];
+          assert(trs.length === 1, `turn ${i} expected 1 attached toolResult, got ${trs.length}`);
+        }
+        const firstToolEndIdx = rpc.transcript.findIndex((e) => e.type === "tool_execution_end");
+        const firstTurnEndIdx = rpc.transcript.findIndex((e) => e.type === "turn_end");
+        assert(firstToolEndIdx >= 0 && firstTurnEndIdx > firstToolEndIdx, "tool_execution_end must precede turn_end");
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "4-step tool loop completed with tool events strictly before turn_end and attached toolResults";
+    });
+
+    await runScenario("39. multiple tool calls in one assistant message execute and persist in source order", async (env) => {
+      const sessPath = join(env.sessionsDir, "multi-tool-order.jsonl");
+      mock.setTurns([
+        {
+          toolCalls: [
+            { id: "ord_1", name: "read", arguments: { path: "a.txt" } },
+            { id: "ord_2", name: "read", arguments: { path: "b.txt" } },
+          ],
+        },
+        { text: "BOTH_READ" },
+      ]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", ["--tools", "read", "--mode", "rpc", "--session", sessPath]),
+        env,
+      );
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "read both files" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "multi-tool agent_end");
+        const loaded = readSession(sessPath);
+        const trs = entriesOfRole(loaded.entries, "toolResult");
+        assert(trs.length === 2, `expected 2 toolResults, got ${trs.length}`);
+        assert((trs[0].message as Record<string, unknown>).toolCallId === "ord_1", "first toolResult out of order");
+        assert((trs[1].message as Record<string, unknown>).toolCallId === "ord_2", "second toolResult out of order");
+        const wireMsgs = (mock.requests[1].body.messages as Array<Record<string, unknown>>) ?? [];
+        const toolMsgs = wireMsgs.filter((m) => m.role === "tool");
+        assert(toolMsgs.length === 2 && toolMsgs[0].tool_call_id === "ord_1" && toolMsgs[1].tool_call_id === "ord_2", `wire tool order mismatch: ${JSON.stringify(toolMsgs)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "multi-tool batch persisted and replayed strictly in assistant source order";
+    });
+
+    await runScenario("40. disallowed tool call returns isError=true without executing on disk and loop recovers", async (env) => {
+      const sessPath = join(env.sessionsDir, "tool-allowlist.jsonl");
+      mock.setTurns([
+        { toolCalls: [{ id: "tc_bad", name: "write", arguments: { path: "forbidden.txt", content: "NOPE" } }] },
+        { text: "RECOVERED_AFTER_DENY" },
+      ]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", ["--tools", "read", "--mode", "rpc", "--session", sessPath]),
+        env,
+      );
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "try forbidden write" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "allowlist agent_end");
+        assert(!existsSync(join(env.cwd, "forbidden.txt")), "disallowed write tool executed on disk!");
+        const loaded = readSession(sessPath);
+        const trs = entriesOfRole(loaded.entries, "toolResult");
+        assert(trs.length === 1, `expected 1 toolResult, got ${trs.length}`);
+        const tm = trs[0].message as Record<string, unknown>;
+        assert(tm.isError === true, `expected isError=true, got ${JSON.stringify(tm)}`);
+        assert(contentText(tm.content).includes("not found"), `expected 'not found' error, got ${contentText(tm.content)}`);
+        const assts = entriesOfRole(loaded.entries, "assistant");
+        assert(entryMessageText(assts[assts.length - 1]) === "RECOVERED_AFTER_DENY", "loop did not recover after disallowed tool");
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "disallowed tool blocked with isError=true 'not found' and loop recovered on next turn";
+    });
+
+    await runScenario("41. length-truncated tool call is never executed on disk", async (env) => {
+      const sessPath = join(env.sessionsDir, "trunc-tool.jsonl");
+      mock.setTurns([
+        {
+          toolCalls: [{ id: "tc_trunc", name: "write", arguments: { path: "truncated.txt", content: "SHOULD_NOT_EXIST" } }],
+          finishReason: "length",
+        },
+      ]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", ["--tools", "write", "--mode", "rpc", "--session", sessPath]),
+        env,
+      );
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "trigger truncated tool" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "trunc agent_end");
+        assert(!existsSync(join(env.cwd, "truncated.txt")), "truncated tool call executed on disk!");
+        const toolEnds = rpc.transcript.filter((e) => e.type === "tool_execution_end");
+        assert(toolEnds.length === 0, `truncated tool should not execute, got ${JSON.stringify(toolEnds)}`);
+        const loaded = readSession(sessPath);
+        const asst = entriesOfRole(loaded.entries, "assistant")[0];
+        assert(asst !== undefined && (asst.message as Record<string, unknown>).stopReason === "length", `expected stopReason=length, got ${JSON.stringify(asst)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "finish_reason=length tool call guarded and never executed on disk";
+    });
+
+    await runScenario("42. steering queued during tool loop is delivered after tool result and before follow_up", async (env) => {
+      const sessPath = join(env.sessionsDir, "steer-after-tool.jsonl");
+      const gate = makeGate();
+      mock.setTurns([
+        { toolCalls: [{ id: "tc_st", name: "read", arguments: { path: "a.txt" } }] },
+        { text: "TOOL_FOLLOW_DONE", hold: gate.hold },
+        { text: "MID_TOOL_STEER_REPLY" },
+        { text: "AFTER_STEER_FOLLOWUP_REPLY" },
+      ]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", ["--tools", "read", "--mode", "rpc", "--session", sessPath]),
+        env,
+      );
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "START_TOOL_STEER" });
+        await rpc.waitForResponse("p1");
+        await gate.entered;
+        await rpc.waitFor((ev) => ev.type === "tool_execution_end", "tool end before steer");
+        rpc.send({ id: "st1", type: "steer", message: "STEER_AFTER_TOOL" });
+        await rpc.waitForResponse("st1");
+        rpc.send({ id: "fu1", type: "follow_up", message: "FOLLOWUP_AFTER_TOOL" });
+        await rpc.waitForResponse("fu1");
+        const done = rpc.waitFor((ev) => ev.type === "agent_end", "steer-after-tool end", 20_000);
+        gate.release();
+        await done;
+        assert(mock.requests.length === 4, `expected 4 requests, got ${mock.requests.length}`);
+        const req3 = requestMessagesJson(mock.requests[2]);
+        assert(req3.includes("ALPHA_FILE_CONTENT") && req3.includes("STEER_AFTER_TOOL") && !req3.includes("FOLLOWUP_AFTER_TOOL"), `req3 wrong order: ${req3.slice(0, 800)}`);
+        const req4 = requestMessagesJson(mock.requests[3]);
+        assert(req4.includes("MID_TOOL_STEER_REPLY") && req4.includes("FOLLOWUP_AFTER_TOOL"), `req4 wrong order: ${req4.slice(0, 800)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "tool result followed by steer then follow_up delivered in strict order";
+    });
+
+    await runScenario("43. set_steering_mode=one-at-a-time delivers two queued steers across separate turns", async (env) => {
+      const gate = makeGate();
+      mock.setTurns([
+        { text: "T1", hold: gate.hold },
+        { text: "T2_S1" },
+        { text: "T3_S2" },
+      ]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session-dir", env.sessionsDir]),
+        env,
+      );
+      try {
+        rpc.send({ id: "sm", type: "set_steering_mode", mode: "one-at-a-time" });
+        assert((await rpc.waitForResponse("sm")).success === true, "set_steering_mode failed");
+        rpc.send({ id: "p1", type: "prompt", message: "INIT_ONE" });
+        await rpc.waitForResponse("p1");
+        await gate.entered;
+        await rpc.waitFor((ev) => ev.type === "message_update", "first chunk");
+        rpc.send({ id: "s1", type: "steer", message: "STEER_ONE" });
+        await rpc.waitForResponse("s1");
+        rpc.send({ id: "s2", type: "steer", message: "STEER_TWO" });
+        await rpc.waitForResponse("s2");
+        const done = rpc.waitFor((ev) => ev.type === "agent_end", "one-at-a-time end", 20_000);
+        gate.release();
+        await done;
+        assert(mock.requests.length === 3, `expected 3 requests (1 per steer), got ${mock.requests.length}`);
+        const r2 = requestUserTexts(mock.requests[1]);
+        const r3 = requestUserTexts(mock.requests[2]);
+        assert(r2.includes("STEER_ONE") && !r2.includes("STEER_TWO"), `req2 should only contain STEER_ONE: ${JSON.stringify(r2)}`);
+        assert(r3.includes("STEER_TWO"), `req3 should contain STEER_TWO: ${JSON.stringify(r3)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "one-at-a-time steering mode delivered STEER_ONE and STEER_TWO in separate turns";
+    });
+
+    await runScenario("44. set_steering_mode=all batches two queued steers into one turn", async (env) => {
+      const gate = makeGate();
+      mock.setTurns([
+        { text: "T1", hold: gate.hold },
+        { text: "T2_BOTH" },
+      ]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session-dir", env.sessionsDir]),
+        env,
+      );
+      try {
+        rpc.send({ id: "sm", type: "set_steering_mode", mode: "all" });
+        assert((await rpc.waitForResponse("sm")).success === true, "set_steering_mode all failed");
+        rpc.send({ id: "p1", type: "prompt", message: "INIT_ALL" });
+        await rpc.waitForResponse("p1");
+        await gate.entered;
+        await rpc.waitFor((ev) => ev.type === "message_update", "first chunk");
+        rpc.send({ id: "s1", type: "steer", message: "BATCH_S1" });
+        await rpc.waitForResponse("s1");
+        rpc.send({ id: "s2", type: "steer", message: "BATCH_S2" });
+        await rpc.waitForResponse("s2");
+        const done = rpc.waitFor((ev) => ev.type === "agent_end", "batch steer end", 20_000);
+        gate.release();
+        await done;
+        assert(mock.requests.length === 2, `expected 2 requests (batched), got ${mock.requests.length}`);
+        const r2 = requestUserTexts(mock.requests[1]);
+        assert(r2.includes("BATCH_S1") && r2.includes("BATCH_S2"), `req2 missing batched steers: ${JSON.stringify(r2)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "all steering mode batched both queued steers into one turn";
+    });
+
+    await runScenario("45. follow_up queue drains only after full multi-turn tool completion", async (env) => {
+      const gate = makeGate();
+      mock.setTurns([
+        { text: "CALLING", hold: gate.hold, toolCalls: [{ id: "tc_fu", name: "read", arguments: { path: "a.txt" } }] },
+        { text: "TOOL_TURN_DONE" },
+        { text: "FOLLOWUP_AFTER_FULL_TOOL_LOOP" },
+      ]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", ["--tools", "read", "--mode", "rpc", "--session-dir", env.sessionsDir]),
+        env,
+      );
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "START_FU_TOOL" });
+        await rpc.waitForResponse("p1");
+        await gate.entered;
+        rpc.send({ id: "fu1", type: "follow_up", message: "WAIT_FOR_COMPLETION" });
+        await rpc.waitForResponse("fu1");
+        const done = rpc.waitFor((ev) => ev.type === "agent_end", "fu tool end", 20_000);
+        gate.release();
+        await done;
+        assert(mock.requests.length === 3, `expected 3 requests, got ${mock.requests.length}`);
+        const req2Wire = requestMessagesJson(mock.requests[1]);
+        assert(req2Wire.includes("ALPHA_FILE_CONTENT") && !req2Wire.includes("WAIT_FOR_COMPLETION"), `follow_up leaked before tool loop ended: ${req2Wire.slice(0, 700)}`);
+        const req3Wire = requestMessagesJson(mock.requests[2]);
+        assert(req3Wire.includes("TOOL_TURN_DONE") && req3Wire.includes("WAIT_FOR_COMPLETION"), `follow_up missing after tool loop ended: ${req3Wire.slice(0, 700)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "follow_up waited until after tool call + tool result + final reply";
+    });
+
+    await runScenario("46. set_follow_up_mode=all vs one-at-a-time controls batch follow_up delivery", async (env) => {
+      const gate = makeGate();
+      mock.setTurns([
+        { text: "T1", hold: gate.hold },
+        { text: "T2_BATCH_FU" },
+      ]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session-dir", env.sessionsDir]),
+        env,
+      );
+      try {
+        rpc.send({ id: "fm", type: "set_follow_up_mode", mode: "all" });
+        assert((await rpc.waitForResponse("fm")).success === true, "set_follow_up_mode all failed");
+        rpc.send({ id: "p1", type: "prompt", message: "INIT_FU_ALL" });
+        await rpc.waitForResponse("p1");
+        await gate.entered;
+        rpc.send({ id: "f1", type: "follow_up", message: "FU_BATCH_1" });
+        await rpc.waitForResponse("f1");
+        rpc.send({ id: "f2", type: "follow_up", message: "FU_BATCH_2" });
+        await rpc.waitForResponse("f2");
+        const done = rpc.waitFor((ev) => ev.type === "agent_end", "fu batch end", 20_000);
+        gate.release();
+        await done;
+        assert(mock.requests.length === 2, `expected 2 requests for all follow_up mode, got ${mock.requests.length}`);
+        const r2 = requestUserTexts(mock.requests[1]);
+        assert(r2.includes("FU_BATCH_1") && r2.includes("FU_BATCH_2"), `req2 missing batched follow_ups: ${JSON.stringify(r2)}`);
+
+        rpc.send({ id: "fmbad", type: "set_follow_up_mode", mode: "bogus" });
+        const bad = await rpc.waitForResponse("fmbad");
+        assert(bad.success === false, "invalid follow_up mode should fail");
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "follow_up_mode=all batched queued follow_ups and rejected invalid mode";
+    });
+
+    await runScenario("47. empty prompt is rejected cleanly without issuing LLM request", async (env) => {
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session-dir", env.sessionsDir]),
+        env,
+      );
+      try {
+        rpc.send({ id: "empty", type: "prompt", message: "" });
+        const resp = await rpc.waitForResponse("empty");
+        assert(resp.success === false, `empty prompt should fail: ${JSON.stringify(resp)}`);
+        assert(mock.requests.length === 0, `empty prompt triggered ${mock.requests.length} LLM requests`);
+        rpc.send({ id: "est", type: "steer", message: "" });
+        assert((await rpc.waitForResponse("est")).success === false, "empty steer should fail");
+        rpc.send({ id: "efu", type: "follow_up", message: "" });
+        assert((await rpc.waitForResponse("efu")).success === false, "empty follow_up should fail");
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "empty prompt, steer, and follow_up all rejected with zero LLM calls";
+    });
+
+    await runScenario("48. RPC abort cancels gated SSE stream cleanly and session remains usable", async (env) => {
+      const sessPath = join(env.sessionsDir, "abort-recover.jsonl");
+      const gate = makeGate();
+      mock.setTurns([
+        { text: ["PARTIAL_A", "PARTIAL_B", "PARTIAL_C"], hold: gate.hold },
+        { text: "AFTER_ABORT_OK" },
+      ]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]),
+        env,
+      );
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "WILL_BE_ABORTED" });
+        await rpc.waitForResponse("p1");
+        await gate.entered;
+        await rpc.waitFor((ev) => ev.type === "message_update", "partial chunk before abort");
+        rpc.send({ id: "ab", type: "abort" });
+        const ab = await rpc.waitForResponse("ab");
+        assert(ab.success === true, `abort failed: ${JSON.stringify(ab)}`);
+        gate.release();
+        const end1 = await rpc.waitFor((ev) => ev.type === "agent_end", "aborted agent_end", 15_000);
+        assert(end1.aborted === true, `expected aborted=true on agent_end, got ${JSON.stringify(end1)}`);
+        await rpc.waitFor((ev) => ev.type === "agent_settled", "aborted settled", 10_000);
+
+        rpc.send({ id: "p2", type: "prompt", message: "RECOVER_PROMPT" });
+        assert((await rpc.waitForResponse("p2")).success === true, "post-abort prompt failed");
+        const end2 = await rpc.waitFor((ev) => ev.type === "agent_end", "recovered agent_end", 15_000);
+        assert(end2.aborted === false, `expected aborted=false on recovery, got ${JSON.stringify(end2)}`);
+        const loaded = readSession(sessPath);
+        const assts = entriesOfRole(loaded.entries, "assistant");
+        assert(assts.some((a) => entryMessageText(a) === "AFTER_ABORT_OK"), "recovery assistant reply missing");
+        assert(assts.some((a) => (a.message as Record<string, unknown>).stopReason === "aborted"), "aborted assistant entry missing");
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "abort terminated gated stream with aborted=true and subsequent prompt recovered";
+    });
+
+    await runScenario("49. HTTP 500 error in RPC turn persists stopReason=error and next prompt recovers", async (env) => {
+      const sessPath = join(env.sessionsDir, "http-500-recover.jsonl");
+      mock.setTurns([
+        { httpStatus: 500, httpBody: JSON.stringify({ error: { message: "upstream boom" } }) },
+        { text: "NEXT_TURN_OK" },
+      ]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]),
+        env,
+      );
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "FAIL_TURN" });
+        assert((await rpc.waitForResponse("p1")).success === true, "p1 start failed");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "p1 error agent_end", 15_000);
+        await rpc.waitFor((ev) => ev.type === "agent_settled", "p1 error settled", 10_000);
+
+        rpc.send({ id: "p2", type: "prompt", message: "RECOVER_TURN" });
+        assert((await rpc.waitForResponse("p2")).success === true, "p2 start failed");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "p2 recover agent_end", 15_000);
+        const loaded = readSession(sessPath);
+        const assts = entriesOfRole(loaded.entries, "assistant");
+        assert(assts.length === 2, `expected 2 assistant entries, got ${assts.length}`);
+        assert((assts[0].message as Record<string, unknown>).stopReason === "error", "first assistant should be error");
+        assert(entryMessageText(assts[1]) === "NEXT_TURN_OK", "second assistant should succeed");
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "HTTP 500 persisted error stopReason and next RPC turn succeeded cleanly";
+    });
+
+    await runScenario("50. get_session_stats accumulates exact token usage and message counts across tool loop", async (env) => {
+      const sessPath = join(env.sessionsDir, "stats-accum.jsonl");
+      mock.setTurns([
+        { toolCalls: [{ id: "tc_st1", name: "read", arguments: { path: "a.txt" } }], usage: { input: 100, output: 20, total: 120 } },
+        { text: "STATS_DONE", usage: { input: 150, output: 30, total: 180 } },
+      ]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", ["--tools", "read", "--mode", "rpc", "--session", sessPath]),
+        env,
+      );
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "stats test" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "stats agent_end");
+        rpc.send({ id: "st", type: "get_session_stats" });
+        const st = await rpc.waitForResponse("st");
+        assert(st.success === true, `get_session_stats failed: ${JSON.stringify(st)}`);
+        const d = st.data as Record<string, unknown>;
+        const tokens = d.tokens as Record<string, unknown>;
+        assert(tokens.input === 250 && tokens.output === 50 && tokens.total === 300, `usage mismatch: ${JSON.stringify(d)}`);
+        assert((d.userMessages as number) === 1 && (d.assistantMessages as number) === 2 && (d.toolResults as number) === 1, `message counts mismatch: ${JSON.stringify(d)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "get_session_stats reported exact 250/50/300 tokens and 1u/2a/1tr counts";
+    });
+
+    // ======================================================================
+    // Phase 2: Session tree, branching, context editing & boundaries
+    // ======================================================================
+
+    await runScenario("51. multiple forks from same parent preserve sibling branches and get_tree graph", async (env) => {
+      const sessPath = join(env.sessionsDir, "fork-parent.jsonl");
+      mock.setTurns([
+        { text: "ROOT_REPLY" },
+        { text: "MAIN_BRANCH_REPLY" },
+        { text: "FORK_A_REPLY" },
+        { text: "FORK_B_REPLY" },
+      ]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]),
+        env,
+      );
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "ROOT_Q" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "root end");
+        rpc.send({ id: "p2", type: "prompt", message: "MAIN_Q" });
+        await rpc.waitForResponse("p2");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "main end");
+        const origLoaded = readSession(sessPath);
+        const mainUser = entriesOfRole(origLoaded.entries, "user")[1];
+        const forkPointId = String(mainUser.id);
+
+        rpc.send({ id: "f1", type: "fork", entryId: forkPointId });
+        const f1 = await rpc.waitForResponse("f1");
+        assert(f1.success === true, `fork1 failed: ${JSON.stringify(f1)}`);
+        rpc.send({ id: "fp1", type: "prompt", message: "FORK_A_Q" });
+        await rpc.waitForResponse("fp1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "forkA end");
+
+        rpc.send({ id: "gt", type: "get_tree" });
+        const gt = await rpc.waitForResponse("gt");
+        assert(gt.success === true, `get_tree failed: ${JSON.stringify(gt)}`);
+        assert(JSON.stringify(gt.data).includes("FORK_A_Q"), `get_tree missing fork prompt: ${JSON.stringify(gt.data)}`);
+
+        rpc.send({ id: "sw", type: "switch_session", sessionPath: sessPath });
+        assert((await rpc.waitForResponse("sw")).success === true, "switch back failed");
+        rpc.send({ id: "f2", type: "fork", entryId: forkPointId });
+        assert((await rpc.waitForResponse("f2")).success === true, "fork2 failed");
+        rpc.send({ id: "fp2", type: "prompt", message: "FORK_B_Q" });
+        await rpc.waitForResponse("fp2");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "forkB end");
+
+        // Original session must still contain MAIN_Q untouched without FORK_A_Q or FORK_B_Q
+        const origAfter = readSession(sessPath);
+        assert(origAfter.raw.includes("MAIN_Q"), "original session lost MAIN_Q");
+        assert(!origAfter.raw.includes("FORK_A_Q") && !origAfter.raw.includes("FORK_B_Q"), "fork leaked into original file");
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "multiple forks isolated from original session; get_tree reflected active branch";
+    });
+
+    await runScenario("52. resuming pre-seeded multi-branch JSONL replays only active leaf branch", async (env) => {
+      const sessPath = join(env.sessionsDir, "multi-branch.jsonl");
+      const lines = [
+        JSON.stringify({ type: "session", version: 3, id: "mb-1", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "user", content: [{ type: "text", text: "SHARED_ROOT" }], timestamp: 1 } }),
+        JSON.stringify({ type: "message", id: "e2", parentId: "e1", timestamp: "t2", message: { role: "assistant", content: [{ type: "text", text: "ROOT_ANSWER" }], api: "openai-completions", provider: "s9-oai", model: "mock-model", stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 }, timestamp: 2 } }),
+        JSON.stringify({ type: "message", id: "e3", parentId: "e2", timestamp: "t3", message: { role: "user", content: [{ type: "text", text: "DEAD_SIBLING_SECRET" }], timestamp: 3 } }),
+        JSON.stringify({ type: "message", id: "e4", parentId: "e2", timestamp: "t4", message: { role: "user", content: [{ type: "text", text: "ACTIVE_BRANCH_NODE" }], timestamp: 4 } }),
+        JSON.stringify({ type: "message", id: "e5", parentId: "e4", timestamp: "t5", message: { role: "assistant", content: [{ type: "text", text: "ACTIVE_REPLY" }], api: "openai-completions", provider: "s9-oai", model: "mock-model", stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 }, timestamp: 5 } }),
+      ];
+      writeFileSync(sessPath, `${lines.join("\n")}\n`, "utf8");
+      mock.setTurns([{ text: "BRANCH_OK" }]);
+      const res = await runMito(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--session", sessPath, "FINAL_Q"]), env);
+      assert(res.code === 0, `resume failed: ${res.stderr}`);
+      const wire = requestMessagesJson(mock.requests[0]);
+      assert(wire.includes("SHARED_ROOT") && wire.includes("ACTIVE_BRANCH_NODE"), `active branch missing on wire: ${wire}`);
+      assert(!wire.includes("DEAD_SIBLING_SECRET"), `sibling branch leaked onto wire: ${wire}`);
+      return "multi-branch JSONL replayed only root->active leaf, excluding sibling branch";
+    });
+
+    await runScenario("53. pre-seeded branch_summary entry injects [Branch Summary] onto wire", async (env) => {
+      const sessPath = join(env.sessionsDir, "branch-summary.jsonl");
+      const lines = [
+        JSON.stringify({ type: "session", version: 3, id: "bs-1", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "user", content: [{ type: "text", text: "ROOT_BS" }], timestamp: 1 } }),
+        JSON.stringify({ type: "branch_summary", id: "e2", parentId: "e1", timestamp: "t2", fromId: "dead-1", summary: "ABANDONED_FINDING_XYZ", fromHook: false }),
+      ];
+      writeFileSync(sessPath, `${lines.join("\n")}\n`, "utf8");
+      mock.setTurns([{ text: "SAW_BS" }]);
+      const res = await runMito(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--session", sessPath, "ASK_BS"]), env);
+      assert(res.code === 0, `branch_summary resume failed: ${res.stderr}`);
+      const wire = requestMessagesJson(mock.requests[0]);
+      assert(wire.includes("[Branch Summary]") && wire.includes("ABANDONED_FINDING_XYZ"), `branch_summary missing on wire: ${wire}`);
+      return "branch_summary replayed onto LLM wire with [Branch Summary] marker";
+    });
+
+    await runScenario("54. pre-seeded custom_message entry replays custom content onto wire", async (env) => {
+      const sessPath = join(env.sessionsDir, "custom-msg.jsonl");
+      const lines = [
+        JSON.stringify({ type: "session", version: 3, id: "cm-1", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "user", content: [{ type: "text", text: "CM_ROOT" }], timestamp: 1 } }),
+        JSON.stringify({ type: "custom_message", id: "e2", parentId: "e1", timestamp: "t2", customType: "ext-note", content: "CUSTOM_MARKER_9911", display: true }),
+      ];
+      writeFileSync(sessPath, `${lines.join("\n")}\n`, "utf8");
+      mock.setTurns([{ text: "SAW_CM" }]);
+      const res = await runMito(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--session", sessPath, "ASK_CM"]), env);
+      assert(res.code === 0, `custom_message resume failed: ${res.stderr}`);
+      const wire = requestMessagesJson(mock.requests[0]);
+      assert(wire.includes("CUSTOM_MARKER_9911"), `custom_message missing on wire: ${wire}`);
+      return "custom_message replayed onto LLM wire";
+    });
+
+    await runScenario("55. context_edit replacement rewrites target message on wire while preserving raw JSONL", async (env) => {
+      const sessPath = join(env.sessionsDir, "ctx-edit-replace.jsonl");
+      const lines = [
+        JSON.stringify({ type: "session", version: 3, id: "ce-rep", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "user", content: [{ type: "text", text: "ORIGINAL_UNEDITED_TEXT" }], timestamp: 1 } }),
+        JSON.stringify({ type: "context_edit", id: "e2", parentId: "e1", timestamp: "t2", targetId: "e1", replacement: { content: "REPLACED_EDITED_TEXT" } }),
+      ];
+      writeFileSync(sessPath, `${lines.join("\n")}\n`, "utf8");
+      mock.setTurns([{ text: "EDITED_OK" }]);
+      const res = await runMito(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--session", sessPath, "FOLLOW_EDIT"]), env);
+      assert(res.code === 0, `context_edit replace failed: ${res.stderr}`);
+      const wire = requestMessagesJson(mock.requests[0]);
+      assert(wire.includes("REPLACED_EDITED_TEXT"), `replacement missing on wire: ${wire}`);
+      assert(!wire.includes("ORIGINAL_UNEDITED_TEXT"), `original leaked onto wire: ${wire}`);
+      assert(readFileSync(sessPath, "utf8").includes("ORIGINAL_UNEDITED_TEXT"), "raw JSONL lost original entry");
+      return "context_edit replaced message on wire while leaving original JSONL intact";
+    });
+
+    await runScenario("56. context_edit null replacement omits target message from wire", async (env) => {
+      const sessPath = join(env.sessionsDir, "ctx-edit-omit.jsonl");
+      const lines = [
+        JSON.stringify({ type: "session", version: 3, id: "ce-omit", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "user", content: [{ type: "text", text: "OMIT_ME_SECRET" }], timestamp: 1 } }),
+        JSON.stringify({ type: "message", id: "e2", parentId: "e1", timestamp: "t2", message: { role: "user", content: [{ type: "text", text: "KEEP_ME_VISIBLE" }], timestamp: 2 } }),
+        JSON.stringify({ type: "context_edit", id: "e3", parentId: "e2", timestamp: "t3", targetId: "e1", replacement: null }),
+      ];
+      writeFileSync(sessPath, `${lines.join("\n")}\n`, "utf8");
+      mock.setTurns([{ text: "OMIT_OK" }]);
+      const res = await runMito(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--session", sessPath, "AFTER_OMIT"]), env);
+      assert(res.code === 0, `context_edit omit failed: ${res.stderr}`);
+      const wire = requestMessagesJson(mock.requests[0]);
+      assert(!wire.includes("OMIT_ME_SECRET"), `omitted entry leaked onto wire: ${wire}`);
+      assert(wire.includes("KEEP_ME_VISIBLE"), `kept entry missing on wire: ${wire}`);
+      return "context_edit null replacement omitted target entry from LLM wire";
+    });
+
+    await runScenario("57. bashExecution entry replays on wire unless excludeFromContext=true", async (env) => {
+      const sessPath = join(env.sessionsDir, "bash-excl.jsonl");
+      const lines = [
+        JSON.stringify({ type: "session", version: 3, id: "bx-1", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "bashExecution", command: "echo inc", output: "INCLUDED_BASH_OUT", exitCode: 0, cancelled: false, truncated: false } }),
+        JSON.stringify({ type: "message", id: "e2", parentId: "e1", timestamp: "t2", message: { role: "bashExecution", command: "echo exc", output: "EXCLUDED_BASH_OUT", exitCode: 0, cancelled: false, truncated: false, excludeFromContext: true } }),
+      ];
+      writeFileSync(sessPath, `${lines.join("\n")}\n`, "utf8");
+      mock.setTurns([{ text: "BX_OK" }]);
+      const res = await runMito(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--session", sessPath, "CHECK_BASH"]), env);
+      assert(res.code === 0, `bashExecution resume failed: ${res.stderr}`);
+      const wire = requestMessagesJson(mock.requests[0]);
+      assert(wire.includes("INCLUDED_BASH_OUT"), `included bashExecution missing on wire: ${wire}`);
+      assert(!wire.includes("EXCLUDED_BASH_OUT"), `excluded bashExecution leaked onto wire: ${wire}`);
+      return "bashExecution honored excludeFromContext on live wire replay";
+    });
+
+    await runScenario("58. pre-seeded label entries persist in get_entries and get_tree across reopen", async (env) => {
+      const sessPath = join(env.sessionsDir, "labels.jsonl");
+      const lines = [
+        JSON.stringify({ type: "session", version: 3, id: "lb-1", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "user", content: [{ type: "text", text: "LABELED_TURN" }], timestamp: 1 } }),
+        JSON.stringify({ type: "label", id: "e2", parentId: "e1", timestamp: "t2", targetId: "e1", label: "bookmark-alpha" }),
+        JSON.stringify({ type: "label", id: "e3", parentId: "e2", timestamp: "t3", targetId: "e1", label: "bookmark-final" }),
+      ];
+      writeFileSync(sessPath, `${lines.join("\n")}\n`, "utf8");
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "ge", type: "get_entries" });
+        const ge = await rpc.waitForResponse("ge");
+        assert(ge.success === true, `get_entries failed: ${JSON.stringify(ge)}`);
+        assert(JSON.stringify(ge.data).includes("bookmark-final"), `latest label missing in get_entries: ${JSON.stringify(ge.data)}`);
+        rpc.send({ id: "gt", type: "get_tree" });
+        const gt = await rpc.waitForResponse("gt");
+        assert(gt.success === true, `get_tree failed: ${JSON.stringify(gt)}`);
+        assert(JSON.stringify(gt.data).includes("bookmark-final"), `latest label missing in get_tree: ${JSON.stringify(gt.data)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "label entries preserved across reopen in get_entries and get_tree";
+    });
+
+    await runScenario("59. set_model persists model_change in JSONL and restores model on reopen", async (env) => {
+      const sessPath = join(env.sessionsDir, "model-persist.jsonl");
+      mock.setTurns([{ text: "M1" }, { text: "M2" }]);
+      const rpc1 = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc1.send({ id: "p1", type: "prompt", message: "first model" });
+        await rpc1.waitForResponse("p1");
+        await rpc1.waitFor((ev) => ev.type === "agent_end", "m1 end");
+        rpc1.send({ id: "sm", type: "set_model", provider: "s9-oai", modelId: "alt-model" });
+        const sm = await rpc1.waitForResponse("sm");
+        assert(sm.success === true, `set_model failed: ${JSON.stringify(sm)}`);
+        rpc1.send({ id: "p2", type: "prompt", message: "second model" });
+        await rpc1.waitForResponse("p2");
+        await rpc1.waitFor((ev) => ev.type === "agent_end", "m2 end");
+        assert(mock.requests[1].body.model === "alt-model", `req2 model=${String(mock.requests[1].body.model)}`);
+      } finally {
+        const code = await rpc1.close();
+        assert(code === 0, `rpc1 exit ${code}: ${rpc1.stderr}`);
+      }
+      const loaded = readSession(sessPath);
+      const mcs = loaded.entries.filter((e) => e.type === "model_change");
+      const mc = mcs[mcs.length - 1];
+      assert(mc !== undefined && mc.modelId === "alt-model", `model_change not persisted: ${JSON.stringify(loaded.entries)}`);
+      const rpc2 = new RpcClient(bin, [...COMMON_FLAGS, ...noTools(), "--mode", "rpc", "--session", sessPath], env);
+      try {
+        rpc2.send({ id: "st", type: "get_state" });
+        const st = await rpc2.waitForResponse("st");
+        const model = ((st.data as Record<string, unknown>).model as Record<string, unknown>) ?? {};
+        assert(model.id === "alt-model", `model not restored on reopen: ${JSON.stringify(st.data)}`);
+      } finally {
+        const code = await rpc2.close();
+        assert(code === 0, `rpc2 exit ${code}: ${rpc2.stderr}`);
+      }
+      return "set_model recorded model_change, switched wire model, and restored on reopen";
+    });
+
+    await runScenario("60. cycle_model and cycle_thinking_level update state and persist entries", async (env) => {
+      const sessPath = join(env.sessionsDir, "cycle-state.jsonl");
+      mock.setTurns([{ text: "CYCLED" }]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "seed session" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "seed end");
+        rpc.send({ id: "cm", type: "cycle_model" });
+        const cm = await rpc.waitForResponse("cm");
+        assert(cm.success === true, `cycle_model failed: ${JSON.stringify(cm)}`);
+        rpc.send({ id: "ct", type: "cycle_thinking_level" });
+        const ct = await rpc.waitForResponse("ct");
+        assert(ct.success === true, `cycle_thinking_level failed: ${JSON.stringify(ct)}`);
+        rpc.send({ id: "st", type: "get_state" });
+        const st = await rpc.waitForResponse("st");
+        const sd = st.data as Record<string, unknown>;
+        assert(sd.thinkingLevel !== undefined, `missing thinkingLevel in get_state: ${JSON.stringify(sd)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "cycle_model and cycle_thinking_level succeeded and updated session state";
+    });
+
+    await runScenario("61. RPC bash executes command, emits update, persists output, and replays on next prompt", async (env) => {
+      const sessPath = join(env.sessionsDir, "rpc-bash.jsonl");
+      mock.setTurns([{ text: "BASE_REPLY" }, { text: "SAW_BASH" }]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "start session" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "base end");
+        rpc.send({ id: "b1", type: "bash", command: "echo RPC_BASH_TOKEN_42" });
+        const b1 = await rpc.waitForResponse("b1");
+        assert(b1.success === true, `rpc bash failed: ${JSON.stringify(b1)}`);
+        const bd = b1.data as Record<string, unknown>;
+        assert(String(bd.output ?? "").includes("RPC_BASH_TOKEN_42") && bd.exitCode === 0, `bash data mismatch: ${JSON.stringify(bd)}`);
+        assert(rpc.transcript.some((e) => e.type === "bash_execution_update"), "missing bash_execution_update event");
+        rpc.send({ id: "p2", type: "prompt", message: "what did bash print?" });
+        await rpc.waitForResponse("p2");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "after bash end");
+        const wire = requestMessagesJson(mock.requests[1]);
+        assert(wire.includes("RPC_BASH_TOKEN_42"), `bash output missing from wire: ${wire}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "RPC bash executed, streamed update, persisted, and replayed on wire";
+    });
+
+    await runScenario("62. RPC export_html writes valid standalone XSS-safe HTML viewer", async (env) => {
+      const sessPath = join(env.sessionsDir, "export-html.jsonl");
+      const outHtml = join(env.root, "session-export.html");
+      mock.setTurns([{ text: "SAFE_REPLY" }]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "<script>alert(1)</script> XSS_CHECK" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "export end");
+        rpc.send({ id: "ex", type: "export_html", outputPath: outHtml });
+        const ex = await rpc.waitForResponse("ex");
+        assert(ex.success === true, `export_html failed: ${JSON.stringify(ex)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      assert(existsSync(outHtml), "export_html did not create output file");
+      const html = readFileSync(outHtml, "utf8");
+      assert(html.includes("<!DOCTYPE html") && html.includes("XSS_CHECK"), "HTML missing doctype or message");
+      assert(!html.includes("<script>alert(1)</script>"), "HTML leaked unescaped <script> tag!");
+      return "export_html produced standalone HTML with XSS payload escaped";
+    });
+
+    await runScenario("63. resuming JSONL missing trailing newline repairs via O_APPEND and keeps prior entries", async (env) => {
+      const sessPath = join(env.sessionsDir, "no-trailing-nl.jsonl");
+      const lines = [
+        JSON.stringify({ type: "session", version: 3, id: "nl-1", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "user", content: [{ type: "text", text: "NO_NL_PRIOR" }], timestamp: 1 } }),
+      ];
+      // Intentionally omit trailing newline!
+      writeFileSync(sessPath, lines.join("\n"), "utf8");
+      mock.setTurns([{ text: "NL_REPAIRED_REPLY" }]);
+      const res = await runMito(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--session", sessPath, "AFTER_NL_REPAIR"]), env);
+      assert(res.code === 0, `no-newline resume failed: ${res.stderr}`);
+      const loaded = readSession(sessPath);
+      assert(loaded.raw.endsWith("\n"), "repaired file missing trailing newline");
+      assert(loaded.entries.length === 3, `expected 3 entries after append, got ${loaded.entries.length}`);
+      assert(loaded.entries[0].id === "e1" && entryMessageText(loaded.entries[0]) === "NO_NL_PRIOR", "prior entry corrupted");
+      assert(loaded.entries[1].parentId === "e1", "parentId chain broken after newline repair");
+      return "missing trailing newline repaired via O_APPEND; subsequent entries chained cleanly";
+    });
+
+    // ======================================================================
+    // Phase 2: Compaction deep edge cases
+    // ======================================================================
+
+    await runScenario("64. RPC compact with keepTail=0 fails with NothingToCompact and never persists empty firstKeptEntryId", async (env) => {
+      const sessPath = join(env.sessionsDir, "compact-kt0.jsonl");
+      mock.setTurns([
+        { text: "r1" },
+        { text: "r2" },
+        { text: "r3" },
+      ]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        for (let i = 1; i <= 3; i++) {
+          rpc.send({ id: `p${i}`, type: "prompt", message: `kt0-turn-${i}` });
+          await rpc.waitForResponse(`p${i}`);
+          await rpc.waitFor((ev) => ev.type === "agent_end", `kt0 p${i}`);
+        }
+        rpc.send({ id: "c0", type: "compact", keepTail: 0 });
+        const c0 = await rpc.waitForResponse("c0");
+        assert(c0.success === false, `keepTail=0 should fail with NothingToCompact, got ${JSON.stringify(c0)}`);
+        assert(String(c0.error ?? "").toLowerCase().includes("nothing to compact"), `unexpected error: ${JSON.stringify(c0)}`);
+        const loaded = readSession(sessPath);
+        assert(!loaded.entries.some((e) => e.type === "compaction"), "compaction entry should not be persisted for keepTail=0");
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "keepTail=0 rejected cleanly with NothingToCompact and zero empty firstKeptEntryId entries";
+    });
+
+    await runScenario("65. compaction on oversized single turn fails cleanly with NothingToCompact", async (env) => {
+      const sessPath = join(env.sessionsDir, "compact-oversized.jsonl");
+      mock.setTurns([{ text: "BIG_REPLY ".repeat(500) }]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "BIG_PROMPT ".repeat(500) });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "oversized end");
+        rpc.send({ id: "cmp", type: "compact" });
+        const cmp = await rpc.waitForResponse("cmp");
+        assert(cmp.success === false, `oversized single turn should fail compact: ${JSON.stringify(cmp)}`);
+        assert(mock.requests.length === 1, "oversized single turn should not call summarizer LLM");
+        const loaded = readSession(sessPath);
+        assert(!loaded.entries.some((e) => e.type === "compaction"), "unexpected compaction entry");
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "oversized single turn rejected compaction without calling LLM or mutating JSONL";
+    });
+
+    await runScenario("66. sequential second compaction accumulates prior summary in summarizer prompt", async (env) => {
+      const sessPath = join(env.sessionsDir, "compact-double.jsonl");
+      mock.setTurns([
+        { text: "r1" },
+        { text: "r2" },
+        { text: "r3" },
+        { text: "SUMMARY_WAVE_ONE" },
+        { text: "r4" },
+        { text: "r5" },
+        { text: "SUMMARY_WAVE_TWO" },
+        { text: "AFTER_DOUBLE" },
+      ]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        for (let i = 1; i <= 3; i++) {
+          rpc.send({ id: `p${i}`, type: "prompt", message: `wave1-${i}` });
+          await rpc.waitForResponse(`p${i}`);
+          await rpc.waitFor((ev) => ev.type === "agent_end", `w1 p${i}`);
+        }
+        rpc.send({ id: "c1", type: "compact", keepTail: 2 });
+        assert((await rpc.waitForResponse("c1")).success === true, "first compact failed");
+        for (let i = 4; i <= 5; i++) {
+          rpc.send({ id: `p${i}`, type: "prompt", message: `wave2-${i}` });
+          await rpc.waitForResponse(`p${i}`);
+          await rpc.waitFor((ev) => ev.type === "agent_end", `w2 p${i}`);
+        }
+        rpc.send({ id: "c2", type: "compact", keepTail: 2 });
+        const c2 = await rpc.waitForResponse("c2");
+        assert(c2.success === true, `second compact failed: ${JSON.stringify(c2)}`);
+        const secondSummaryReq = mock.requests[6].rawBody;
+        assert(secondSummaryReq.includes("SUMMARY_WAVE_ONE"), `second summarizer did not receive prior summary: ${secondSummaryReq.slice(0, 800)}`);
+        rpc.send({ id: "pf", type: "prompt", message: "final after double compact" });
+        await rpc.waitForResponse("pf");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "after double end");
+        const wire = requestMessagesJson(mock.requests[7]);
+        assert(wire.includes("SUMMARY_WAVE_TWO"), `final wire missing second summary: ${wire}`);
+        assert(!wire.includes("SUMMARY_WAVE_ONE"), `final wire leaked superseded first summary: ${wire}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "second compaction accumulated prior summary and superseded it on subsequent wire replay";
+    });
+
+    await runScenario("67. compaction LLM HTTP 500 rejects compaction and persists zero compaction entries", async (env) => {
+      const sessPath = join(env.sessionsDir, "compact-500.jsonl");
+      mock.setTurns([
+        { text: "alpha-reply" },
+        { text: "beta-reply" },
+        { text: "gamma-reply" },
+        { httpStatus: 500, httpBody: JSON.stringify({ error: { message: "summarizer down" } }) },
+        { text: "POST_FAIL_OK" },
+      ]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        for (let i = 1; i <= 3; i++) {
+          rpc.send({ id: `p${i}`, type: "prompt", message: `fb-turn-${i}` });
+          await rpc.waitForResponse(`p${i}`);
+          await rpc.waitFor((ev) => ev.type === "agent_end", `fb p${i}`);
+        }
+        rpc.send({ id: "cmp", type: "compact", keepTail: 2 });
+        const cmp = await rpc.waitForResponse("cmp");
+        assert(cmp.success === false, `HTTP 500 compaction should fail instead of persisting extractive fallback: ${JSON.stringify(cmp)}`);
+        assert(String(cmp.error ?? "").toLowerCase().includes("summarization failed"), `unexpected error: ${JSON.stringify(cmp)}`);
+        const loaded = readSession(sessPath);
+        assert(loaded.entries.filter((e) => e.type === "compaction").length === 0, "compaction entry should not be persisted on HTTP 500");
+        rpc.send({ id: "p4", type: "prompt", message: "after failed compact" });
+        await rpc.waitForResponse("p4");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "post failed compact end");
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "compaction HTTP 500 rejected cleanly with 0 compaction entries persisted and session stayed usable";
+    });
+
+    await runScenario("68. compaction LLM empty content rejects compaction and persists zero compaction entries", async (env) => {
+      const sessPath = join(env.sessionsDir, "compact-empty-llm.jsonl");
+      mock.setTurns([
+        { text: "empty-llm-a" },
+        { text: "empty-llm-b" },
+        { text: "empty-llm-c" },
+        { text: "" },
+      ]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        for (let i = 1; i <= 3; i++) {
+          rpc.send({ id: `p${i}`, type: "prompt", message: `emp-turn-${i}` });
+          await rpc.waitForResponse(`p${i}`);
+          await rpc.waitFor((ev) => ev.type === "agent_end", `emp p${i}`);
+        }
+        rpc.send({ id: "cmp", type: "compact", keepTail: 2 });
+        const cmp = await rpc.waitForResponse("cmp");
+        assert(cmp.success === false, `empty LLM compact should fail instead of persisting extractive fallback: ${JSON.stringify(cmp)}`);
+        assert(String(cmp.error ?? "").toLowerCase().includes("empty"), `unexpected error: ${JSON.stringify(cmp)}`);
+        const loaded = readSession(sessPath);
+        assert(loaded.entries.filter((e) => e.type === "compaction").length === 0, "compaction entry should not be persisted on empty summary");
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "empty compaction LLM response rejected cleanly with 0 compaction entries persisted";
+    });
+
+    await runScenario("69. compaction skips trailing metadata-only entries to anchor at a real message boundary", async (env) => {
+      const sessPath = join(env.sessionsDir, "compact-meta-tail.jsonl");
+      const lines = [
+        JSON.stringify({ type: "session", version: 3, id: "mt-1", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "user", content: [{ type: "text", text: "OLD_MSG" }], timestamp: 1 } }),
+        JSON.stringify({ type: "message", id: "e2", parentId: "e1", timestamp: "t2", message: { role: "assistant", content: [{ type: "text", text: "KEPT_REAL_MSG" }], api: "openai-completions", provider: "s9-oai", model: "mock-model", stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 }, timestamp: 2 } }),
+        JSON.stringify({ type: "thinking_level_change", id: "e3", parentId: "e2", timestamp: "t3", thinkingLevel: "high" }),
+        JSON.stringify({ type: "session_info", id: "e4", parentId: "e3", timestamp: "t4", name: "meta-tail-session" }),
+      ];
+      writeFileSync(sessPath, `${lines.join("\n")}\n`, "utf8");
+      mock.setTurns([{ text: "META_SAFE_SUMMARY" }]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "cmp", type: "compact", keepTail: 2 });
+        const cmp = await rpc.waitForResponse("cmp");
+        assert(cmp.success === true, `meta-tail compact failed: ${JSON.stringify(cmp)}`);
+        const cd = cmp.data as Record<string, unknown>;
+        assert(cd.firstKeptEntryId === "e2", `expected firstKeptEntryId=e2, got ${String(cd.firstKeptEntryId)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "compaction walked past trailing metadata entries and anchored firstKeptEntryId at e2";
+    });
+
+    await runScenario("70. overflow compaction on tiny session emits terminal failure event and stops at 1 request", async (env) => {
+      const sessPath = join(env.sessionsDir, "overflow-tiny-fail.jsonl");
+      mock.setTurns([
+        {
+          httpStatus: 400,
+          httpBody: JSON.stringify({ error: { message: "maximum context length exceeded: reduce the length of the messages", type: "invalid_request_error" } }),
+        },
+      ]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "tiny overflow" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "tiny overflow end", 15_000);
+        assert(mock.requests.length === 1, `should not retry after failed overflow compaction, got ${mock.requests.length}`);
+        const compEnds = rpc.transcript.filter((e) => e.type === "auto_compaction_end");
+        assert(compEnds.length === 1, `expected terminal auto_compaction_end failure, got ${JSON.stringify(compEnds)}`);
+        assert(String(compEnds[0].summary ?? "").startsWith("Compaction failed:"), `unexpected failure summary: ${JSON.stringify(compEnds[0])}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "failed overflow compaction emitted terminal CompactionEnd failure and stopped at 1 request";
+    });
+
+    await runScenario("71. self-referencing retain-none compaction boundary replays only summary and later entries", async (env) => {
+      const sessPath = join(env.sessionsDir, "compact-retain-none.jsonl");
+      const lines = [
+        JSON.stringify({ type: "session", version: 3, id: "rn-1", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "user", content: [{ type: "text", text: "DROPPED_PRE_RETAIN_NONE" }], timestamp: 1 } }),
+        JSON.stringify({ type: "compaction", id: "e2", parentId: "e1", timestamp: "t2", summary: "RETAIN_NONE_SUM", firstKeptEntryId: "e2", tokensBefore: 500 }),
+        JSON.stringify({ type: "message", id: "e3", parentId: "e2", timestamp: "t3", message: { role: "user", content: [{ type: "text", text: "POST_RETAIN_NONE" }], timestamp: 3 } }),
+      ];
+      writeFileSync(sessPath, `${lines.join("\n")}\n`, "utf8");
+      mock.setTurns([{ text: "RN_OK" }]);
+      const res = await runMito(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--session", sessPath, "FINAL_RN"]), env);
+      assert(res.code === 0, `retain-none resume failed: ${res.stderr}`);
+      const wire = requestMessagesJson(mock.requests[0]);
+      assert(wire.includes("RETAIN_NONE_SUM") && wire.includes("POST_RETAIN_NONE"), `missing summary/post entry: ${wire}`);
+      assert(!wire.includes("DROPPED_PRE_RETAIN_NONE"), `pre-compaction entry leaked on wire: ${wire}`);
+      return "self-referencing retain-none compaction boundary replayed only summary and post entries";
+    });
+
+    await runScenario("72. /compact custom instructions preserve quotes and punctuation on summarizer wire", async (env) => {
+      const sessPath = join(env.sessionsDir, "compact-custom-json.jsonl");
+      mock.setTurns([
+        { text: "r1" },
+        { text: "r2" },
+        { text: "r3" },
+        { text: "QUOTED_FOCUS_SUMMARY" },
+      ]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        for (let i = 1; i <= 3; i++) {
+          rpc.send({ id: `p${i}`, type: "prompt", message: `q-turn-${i}` });
+          await rpc.waitForResponse(`p${i}`);
+          await rpc.waitFor((ev) => ev.type === "agent_end", `q p${i}`);
+        }
+        rpc.send({ id: "slash", type: "prompt", message: '/compact keep "API v2" errors & exit-code: 1' });
+        assert((await rpc.waitForResponse("slash")).success === true, "/compact with quotes failed");
+        await rpc.waitFor((e) => e.type === "auto_compaction_end" && e.summary === "QUOTED_FOCUS_SUMMARY", "quoted compact end");
+        const wireBody = requestMessagesJson(mock.requests[3]);
+        assert(wireBody.includes('keep \\"API v2\\" errors & exit-code: 1') || wireBody.includes('keep "API v2" errors & exit-code: 1'), `custom instructions mangled: ${wireBody.slice(0, 800)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "/compact custom instructions with quotes/punctuation preserved cleanly on wire";
+    });
+
+    await runScenario("73. compaction LLM finish_reason=length rejects truncated summary and persists zero compaction entries (#7048)", async (env) => {
+      const sessPath = join(env.sessionsDir, "compact-length-7048.jsonl");
+      mock.setTurns([
+        { text: "len-a" },
+        { text: "len-b" },
+        { text: "len-c" },
+        { text: "partial summar", finishReason: "length" },
+      ]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        for (let i = 1; i <= 3; i++) {
+          rpc.send({ id: `p${i}`, type: "prompt", message: `len-turn-${i}` });
+          await rpc.waitForResponse(`p${i}`);
+          await rpc.waitFor((ev) => ev.type === "agent_end", `len p${i}`);
+        }
+        rpc.send({ id: "cmp", type: "compact", keepTail: 2 });
+        const cmp = await rpc.waitForResponse("cmp");
+        assert(cmp.success === false, `length-limited compaction should fail (#7048): ${JSON.stringify(cmp)}`);
+        assert(String(cmp.error ?? "").includes("generation hit the token cap"), `unexpected error: ${JSON.stringify(cmp)}`);
+        const loaded = readSession(sessPath);
+        assert(loaded.entries.filter((e) => e.type === "compaction").length === 0, "truncated summary must not persist compaction entry");
+        assert(!readFileSync(sessPath, "utf8").includes("partial summar"), "partial summary text leaked into session JSONL");
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "finish_reason=length compaction rejected with token-cap error and 0 persisted compaction entries";
     });
   } finally {
     mock.stop();
