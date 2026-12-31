@@ -269,6 +269,7 @@ function encodeHold(
   fingerprint: string,
   params: unknown,
   follows?: { members: number[]; n: number },
+  addressKind = "local",
 ): Uint8Array {
   const w = new BinWriter();
   w.u8(KIND_HOLD);
@@ -277,7 +278,7 @@ function encodeHold(
   w.varint(version);
   w.fingerprint(fingerprint);
   w.part(JSON.stringify(params));
-  w.str("local");
+  w.str(addressKind);
   w.str("{}");
   let hflags = 0;
   if (follows) hflags |= HOLD_FLAG_FOLLOWS;
@@ -678,10 +679,11 @@ class ChordWsClient {
     fingerprint: string,
     params: unknown,
     follows?: { members: number[]; n: number },
+    addressKind?: string,
   ): Promise<{ holdId: number; frame: DecodedFrame }> {
     const holdId = this.nextHoldId++;
     if (contractType in CONTRACTS) this.webHolds.add(holdId);
-    this.sendRaw(encodeHold(holdId, contractType, version, fingerprint, params, follows));
+    this.sendRaw(encodeHold(holdId, contractType, version, fingerprint, params, follows, addressKind));
     const frame = await this.waitFor(
       (f) =>
         (f.kind === "bound" && f.holds.some((h) => h.hold === holdId)) ||
@@ -1913,6 +1915,102 @@ async function main() {
       assert(data.rows.length === 1 && data.moreAfter, "one-row window");
       assert((await rowsOf("pi.things.selection-list", project)).length >= 2, "full projection");
     });
+    await run("Selection more keeps separate ordered windows per hold", async () => {
+      const contract = "pi.things.selection-list";
+      const params = { ...project, pageSize: 1 };
+      const first = await client!.hold(contract, params);
+      const second = await client!.hold(contract, params);
+      const before = JSON.parse(first.members.get(0)!);
+      await client!.call(first.holdId, 0);
+      const next = await client!.waitForMember<any>(first.holdId, 0, value => value.rows.length === 2);
+      assert(next.rows[0].row === before.rows[0].row && next.rows[0].row !== next.rows[1].row, "page skipped or duplicated a row");
+      assert(client!.getMember<any>(second.holdId, 0).rows.length === 1, "more advanced a different hold");
+      client!.release(first.holdId);
+      client!.release(second.holdId);
+      const reset = await client!.hold(contract, params);
+      assert(JSON.parse(reset.members.get(0)!).rows.length === 1, "released cursor reused");
+      client!.release(reset.holdId);
+    });
+    await run("Selection retains its one-row cursor when a newer session arrives", async () => {
+      const scope = await client!.hold("pi.things.workspace", project);
+      const page = await client!.hold("pi.things.selection-list", { ...project, pageSize: 1 });
+      try {
+        const before = JSON.parse(page.members.get(0)!);
+        assert(before.rows.length === 1 && before.moreAfter, "expected an initial one-row page");
+        const original = before.rows[0].row;
+        while (Date.now() <= before.rows[0].touchedAt) await Bun.sleep(1);
+        const newer = JSON.parse((await client!.call(scope.holdId, 2, {
+          kind: "pi.sessions.session", name: "Selection insertion", input: { location: null },
+        }))!).workspace;
+        const refreshed = await client!.waitForMember<any>(page.holdId, 0, value =>
+          value.rows.map((r: any) => r.row).join() === [newer, original].join());
+        assert(refreshed.moreAfter, "refresh crossed the old cursor");
+        await client!.call(page.holdId, 0);
+        const next = await client!.waitForMember<any>(page.holdId, 0, value => value.rows.length === 3);
+        assert(next.rows[0].row === newer && next.rows[1].row === original && next.rows[2].row !== original, "more skipped or repeated the cursor");
+      } finally {
+        client!.release(page.holdId);
+        client!.release(scope.holdId);
+      }
+    });
+    await run("Named selection holds respect their destination host", async () => {
+      const contract = "pi.things.selection-list";
+      const { v, fp } = CONTRACTS[contract];
+      const remote = await client!.holdRaw(contract, v, fp, project, undefined, "foreign-server");
+      assert(remote.frame.kind === "failed" && remote.frame.error.includes("no_route"), JSON.stringify(remote.frame));
+      await client!.callExpectError(remote.holdId, 0, {});
+      const local = await client!.holdRaw(contract, v, fp, project, undefined, "server");
+      assert(local.frame.kind === "bound", JSON.stringify(local.frame));
+      client!.release(local.holdId);
+    });
+    await run("List provider rejects the wrong contract fingerprint", async () => {
+      const bad = await client!.holdRaw("pi.things.selection-list", 1, "475b7b8e63a5e517", project);
+      assert(bad.frame.kind === "failed", "provider accepted another list's fingerprint");
+    });
+    await run("Workspace roles and paths respect the requested subtree", async () => {
+      const rows = await rowsOf("pi.things.role-places", { under: projectId });
+      const child = rows.find((r: any) => r.workspace === sessionA);
+      assert(child?.role === "admin" && child.path.at(-2)?.workspace === projectId, JSON.stringify(rows));
+      assert(!rows.some((r: any) => r.workspace === "home"), "parent escaped the subtree filter");
+      assert(!(await rowsOf("pi.things.role-places", { under: "missing" })).length, "unknown workspace exposed rows");
+      const wrongBranch = await client!.hold("pi.things.locate", { workspace: sessionA, under: sessionB });
+      assert(JSON.parse(wrongBranch.members.get(0)!).kind === "denied", "locate escaped a sibling subtree");
+      client!.release(wrongBranch.holdId);
+    });
+    await run("Agent parts publish only enabled coding tools", async () => {
+      const coding = await client!.hold("pi.tools.coding", { thing: "pi.tools.coding" });
+      try {
+        for (const on of [false, true]) {
+          await client!.call(coding.holdId, 0, { tool: "bash", on });
+          const { tools } = await pluginCall("harness.tool_sets.callable", { workspace: "pi" });
+          assert(tools.includes("pi__tools__coding__bash") === on && tools.includes("pi__tools__coding__read"), JSON.stringify(tools));
+          assert(new Set(tools).size === tools.length, "duplicate tool slot");
+        }
+      } finally {
+        await client!.call(coding.holdId, 0, { tool: "bash", on: true });
+        client!.release(coding.holdId);
+      }
+    });
+    await run("Prompt policy reload pushes a locked field to a peer and releases it on removal", async () => {
+      const path = join(dataDir, "pi.json");
+      const peer = await ChordWsClient.connect(daemon!.port, ownerToken);
+      try {
+        await peer.hello();
+        const h = await peer.hold("pi.prompt.skills", { thing: "pi.prompt.skills" });
+        writeFileSync(path, JSON.stringify({ kinds: { "pi.prompt.skills": { lock: true, value: { project: false } } } }));
+        const locks = await pluginCall("prompt.locks.reload");
+        assert(locks.some((l: any) => l.kind === "pi.prompt.skills"), JSON.stringify(locks));
+        await peer.waitForMember<boolean>(h.holdId, 2, value => !value);
+        await peer.callExpectError(h.holdId, 0, { project: true });
+        writeFileSync(path, "{}");
+        await pluginCall("prompt.locks.reload");
+        await peer.call(h.holdId, 0, { project: true });
+        await peer.waitForMember<boolean>(h.holdId, 2, value => value);
+      } finally {
+        peer.close();
+        rmSync(path, { force: true });
+      }
+    });
     await run("29d. Person mark writes update a held selection", async () => {
       const h = await client!.hold("pi.things.selection-list", project);
       const marks = await client!.hold("pi.things.my-marks", project);
@@ -1921,6 +2019,7 @@ async function main() {
       assert((await rowsOf("pi.things.my-marks", project)).some((r: any) => r.row === sessionA && r.value), "stored mark");
       await client!.callExpectError(marks.holdId, 0, { mark: "pi.sessions.starred", row: "home", value: true });
     });
+    const sharesBeforeGrant = await client!.hold("pi.things.share-list", project);
     await run("29e. Request inbox tracks an open elevation and its approval", async () => {
       const inbox = await client!.hold("pi.things.request-inbox");
       const ask = await pluginCall("harness.ask_elevation", { ...project, sessionId: sessionA, why: "Review" });
@@ -1930,6 +2029,13 @@ async function main() {
       await pluginCall("harness.approve_elevation", { request: ask.request });
       assert(JSON.parse((await client!.call(inbox.holdId, 1))!) === 0, "resolved request");
       pendingRequest = (await pluginCall("harness.ask_elevation", { ...project, sessionId: sessionB, why: "Edit" })).request;
+    });
+    await run("A followed share query grows when an elevation is approved", async () => {
+      const before = JSON.parse(sharesBeforeGrant.members.get(0)!);
+      const updated = await client!.waitForMember<any>(sharesBeforeGrant.holdId, 0,
+        v => v.rows.some((r: any) => r.party === "agent/" + sessionA && r.elevated));
+      assert(!updated.moreAfter && updated.rows.length > before.rows.length, JSON.stringify(updated));
+      client!.release(sharesBeforeGrant.holdId);
     });
     await run("29f. Share shows elevated party and excludes sibling session", async () => {
       const rows = await rowsOf("pi.things.share-list", project);
@@ -1977,6 +2083,35 @@ async function main() {
       assert((await pluginCall("control.to_apply")).toApply === 0, "clean after apply");
     });
 
+    await run("Control escapes config paths and redacts kind values in JSONC", async () => {
+      const path = join(dataDir, "pi.json");
+      try {
+        writeFileSync(path, `{ // local settings
+          "kinds": { "test/a~b": { "value": "private-setting", "lock": true, } }
+        }`);
+        const report = await pluginCall("control.config", { check: true });
+        const leaves = report.files.find((file: any) => file.name === "pi.json").layers[0].leaves;
+        assert(leaves.some((row: any) => row.at === "/kinds/test~1a~0b/value" && row.present), "missing redacted pointer");
+        assert(leaves.some((row: any) => row.at === "/kinds/test~1a~0b/lock" && row.value), "missing lock");
+        assert(!JSON.stringify(report).includes("private-setting"), "config leaked kind value");
+      } finally {
+        rmSync(path, { force: true });
+      }
+    });
+    await run("Control separates external package restart marks from server failures", async () => {
+      const path = join(source, "package.json");
+      writeFileSync(path, JSON.stringify({ chord: { external: ["test-lib"] } }));
+      const control = await client!.hold("pi.control.plugins");
+      try {
+        const marks = JSON.parse(control.members.get(2)!);
+        assert(marks.dirty.includes("test.folder") && marks.restart.includes("test.folder"), JSON.stringify(marks));
+        assert(JSON.parse(control.members.get(8)!).kind === "restart", "missing restart notice");
+        assert(!JSON.parse(control.members.get(0)!).rows.length, "healthy plugin reported as failed");
+      } finally {
+        rmSync(path, { force: true });
+        client!.release(control.holdId);
+      }
+    });
     await run("Control switches update the installed plugin's documentation state", async () => {
       writeFileSync(join(source, "README.md"), "# Folder help");
       await pluginCall("docs.register_plugin", { name: "test.folder", dir: source });
@@ -3106,6 +3241,11 @@ async function main() {
       await client!.call(docHold, 0, { edits: [{ old: "green", new: "blue" }, { old: "blue red", new: "pear 🍐" }] });
       assert(JSON.parse((await client!.call(docHold, 1, {}))!).markdown === "red pear 🍐", "ordered edit mismatch");
     });
+    await run("Document snapshot maps the current revision to UTF-16 identifiers", async () => {
+      const { snapshot, client: writer, taken } = JSON.parse((await client!.call(docHold, 2, {}))!);
+      assert(writer === 1 && taken === 0 && snapshot.lineage === doc + "-3", JSON.stringify(snapshot));
+      assert(snapshot.ids.bunchIds.join() === "0.0" && snapshot.ids.signedCounts.join() === String("red pear 🍐".length), "wrong text identifiers");
+    });
     await run("Documents: reject a rename from the wrong workspace", async () => {
       await client!.callExpectError(await workspace("home"), 5, { thing: doc, name: "Wrong" });
       assert(client!.getMember(docHold, 0) === "Plan", "cross-workspace rename");
@@ -3950,6 +4090,16 @@ async function main() {
         const me = await gc.hold("pi.things.me");
         const meJson = JSON.parse(me.members.get(0)!) as { owner: boolean; person: string };
         assert(meJson.owner === false && meJson.person === "guest-e2e", `expected non-owner me: ${JSON.stringify(meJson)}`);
+        for (const contract of ["places", "things"]) {
+          const { holdId, frame } = await gc.holdRaw(contract, 1, "0000000000000000", {});
+          assert(frame.kind === "bound", JSON.stringify(frame));
+          assert(JSON.parse(frame.holds[0].members.get(0)!).length === 0, `guest received ${contract} rows`);
+          if (contract === "things") {
+            const rows = JSON.parse((await gc.call(holdId, 0, { method: "things.list" }))!);
+            assert(rows.length === 0, "guest received things.list rows");
+          }
+          gc.release(holdId);
+        }
         for (const [ct, params] of [
           ["pi.prompt.instructions", { thing: "missing" }],
           ["pi.backup.backup", { thing: "pi.backup.backup" }],
@@ -4003,6 +4153,36 @@ async function main() {
         }
       }
       assert(counts[0] === counts[1] + 1, "wrong plugin counts " + counts);
+    });
+
+    await run("Device policy selects required folders and refuses owner switch-off", async () => {
+      const counts: number[] = [];
+      for (const required of [[], ["test.folder"]]) {
+        const dir = join(tempRoot, required.length ? "required" : "optional");
+        const plugin = join(dir, "plugins", "board");
+        mkdirSync(plugin, { recursive: true });
+        writeFileSync(join(plugin, "server.ts"), "export const board = true;");
+        writeFileSync(join(plugin, "plugin.json"), JSON.stringify({
+          name: "test.folder", title: "Board", description: "Fixture", version: "1", default: "off",
+        }));
+        const policy = join(dir, "policy.json");
+        writeFileSync(policy, JSON.stringify({ plugins: { required } }), { mode: 0o600 });
+        const pd = await startDaemonWithReadyFd(bin, ["--dir", dir, "--port", "0", "--policy", policy], baseEnv);
+        try {
+          counts.push(JSON.parse((await rawHttpGet(pd.port, "/health")).body).plugins);
+          if (required.length) {
+            const socket = join(dir, "server.sock");
+            const result = JSON.parse(await unixExchange(socket, {
+              kind: "command", name: "plugin-switch", args: { plugins: required, on: false },
+            }));
+            assert(!result.ok && result.error.includes("required by device policy"), JSON.stringify(result));
+          }
+        } finally {
+          runCli(bin, ["stop", "--dir", dir], baseEnv);
+          await waitForExit(pd.proc);
+        }
+      }
+      assert(counts[1] === counts[0] + 1, "required plugin was left off " + counts);
     });
 
     await run("73. Audit: policy.plugins.deny blocks individual prompt instructions without blocking AGENTS.md or skills", async () => {
@@ -5737,6 +5917,15 @@ async function main() {
         assert(upd.id === created.id && upd.title === "MovedDone", JSON.stringify(upd));
       });
 
+      await run("World views filter native records by workspace and kind", async () => {
+        const params = { workspace: projectId, kind: "marrow.things.note", from: "here" };
+        const rows = await rowsOf("pi.things.things-list", params);
+        const note = rows.find((row: any) => row.name === "MovedDone");
+        assert(note?.thing && rows.every((row: any) => row.kind === params.kind), JSON.stringify(rows));
+        const elsewhere = await rowsOf("pi.things.things-list", { ...params, workspace: "home" });
+        assert(!elsewhere.some((row: any) => row.thing === note.thing), "note escaped its workspace");
+      });
+
       await run("154. Durable Resume: schedule timers stay intact across SIGKILL restart", async () => {
         const th = schedThingsHold;
         const added = JSON.parse(
@@ -6019,6 +6208,22 @@ async function main() {
           await bobWs.hello();
           aHold = (await aliceWs.holdRaw("things", 1, "0000000000000000", {})).holdId;
           bHold = (await bobWs.holdRaw("things", 1, "0000000000000000", {})).holdId;
+
+          const aThing = "sec-alpha-list-row";
+          const bThing = "sec-beta-list-row";
+          await aliceWs.call(aHold, 0, { method: "things.create", id: aThing, placeId: placeA, title: "Alpha note" });
+          await bobWs.call(bHold, 0, { method: "things.create", id: bThing, placeId: placeB, title: "Beta note" });
+          for (const [contract, visible, hidden] of [["places", placeA, placeB], ["things", aThing, bThing]]) {
+            const { holdId, frame } = await aliceWs.holdRaw(contract, 1, "0000000000000000", {});
+            assert(frame.kind === "bound", JSON.stringify(frame));
+            const rows = JSON.parse(frame.holds[0].members.get(0)!) as { id: string }[];
+            assert(rows.some(row => row.id === visible) && rows.every(row => row.id !== hidden), JSON.stringify(rows));
+            aliceWs.release(holdId);
+          }
+          const allThings = JSON.parse((await aliceWs.call(aHold, 0, { method: "things.list" }))!) as { id: string }[];
+          assert(allThings.some(row => row.id === aThing) && allThings.every(row => row.id !== bThing), JSON.stringify(allThings));
+          const restricted = JSON.parse((await aliceWs.call(aHold, 0, { method: "things.list", placeId: placeB }))!);
+          assert(restricted.length === 0, JSON.stringify(restricted));
 
           // Bob creates resources in placeB
           await bobWs.call(bHold, 0, { method: "docs.agent.create", docId: "doc-beta-1", placeId: placeB, workspaceId: placeB, name: "BetaDoc", markdown: "# Beta Secret" });

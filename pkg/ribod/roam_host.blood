@@ -1,5 +1,7 @@
 namespace marrow.ribod
 
+priv const HOST_ROUTED_LISTS: [str; 2] = ["pi.things.selection-list", "pi.things.share-list"]
+
 priv struct HostedProjection {
     priv fingerprint: str
     priv members: Vec<str>
@@ -7,6 +9,7 @@ priv struct HostedProjection {
 }
 
 priv linear struct DaemonHost {
+    priv lists: marrow.ribo_chord.ChordHost
     priv runtime: marrow.ribo_chord.HostRuntime
     priv projections: Map<str, HostedProjection>
     priv discovered: Vec<str>
@@ -63,9 +66,20 @@ priv fn open_daemon_host(data: str, policy: marrow.ribo_auth.AdminPluginsPolicy)
     }
     let services = marrow.ribo_client.RoamServices.new(data, "$data/server")
     services.vcs = local_vcs()
-    let host = DaemonHost { runtime: move runtime, projections: Map.new(), discovered: [], failures: PluginFailuresTracker.new(), services }
+    let lists = marrow.ribo_chord.ChordHost.new(.Some("server"), .Some("server"), 0u64)
+    let host = DaemonHost { lists, runtime: move runtime, projections: Map.new(), discovered: [], failures: PluginFailuresTracker.new(), services }
     errdefer close_host(move host)
     let init: Result<(), marrow.ribo_chord.ChordError> = try {
+        let serves: Vec<marrow.ribo_chord.HostServiceSpec> = []
+        for name in HOST_ROUTED_LISTS {
+            serves.push(marrow.ribo_chord.HostServiceSpec {
+                type_name: name.clone(), contract_version: 1u64, locality: .Remote, empty_params: false,
+                depends_on: [], open_error: .None, hangs_open: false,
+            })
+        }
+        let _ = host.lists.load([marrow.ribo_chord.HostPluginSpec {
+            name: "pi.things", version: 1u64, serves, registry_items: [], setup_error: .None,
+        }], 0u64)?
         register_projection(mut host, "pi.sessions.session-spend", 1u64, ["spend"], ["read"])?
         register_projection(mut host, "pi.environments.this-device", 1u64, ["name", "status"], ["use", "work"])?
         register_projection(mut host, "pi.sessions.defaults", 2u64, ["defaults", "disabled", "name"], ["edit"])?
@@ -73,22 +87,114 @@ priv fn open_daemon_host(data: str, policy: marrow.ribo_auth.AdminPluginsPolicy)
         register_projection(mut host, "pi.control.plugins", 1u64, [
             "failing", "lastApply", "marks", "pageErrors", "plugins", "policy", "problems", "sources", "status", "supervised", "toApply", "updates",
         ], [])?
-        discover_host(mut host, policy)?
+        discover_host(mut host, policy, "$data/server/store.sqlite")?
     }
     if init is .Err(e) { fail .Chord { err: e } }
     move host
 }
 
-priv fn discover_host(mut host: DaemonHost, policy: marrow.ribo_auth.AdminPluginsPolicy)
-    needs { std.sys.Fs, marrow.sys.PiSysFfi } fails { marrow.ribo_chord.ChordError } {
+priv fn discover_host(mut host: DaemonHost, policy: marrow.ribo_auth.AdminPluginsPolicy, db_path: str)
+    needs { std.sys.Fs, marrow.sys.PiSysFfi, marrow.cyto_sqlite.SqlSys } fails { marrow.ribo_chord.ChordError } {
     let found = host.runtime.discover(.None)?
-    host.discovered.clear()
+    let rows: Vec<SelectionHookRow> = []
+    let failed: Vec<FailedPluginEntry> = []
+    let manifestless: Vec<str> = []
+    let .Ok(store) = read_selection_store(db_path) else { fail .InvalidOp { msg: "Cannot read plugin selection" } }
+    let inputs = SelectionInputs { switches: store.switches }
+    let .Ok(admin) = compile_admin_policy("device policy", 1u64, AdminPluginsPolicySection {
+        required: policy.required.clone(), has_required: !policy.required.is_empty(),
+    }) else { fail .InvalidOp { msg: "Invalid required plugins" } }
     for plugin in found.plugins {
-        if !web_plugin_denied(policy.deny.view_of(), plugin.name) && !is_reserved_source_name(plugin.name) {
-            host.discovered.push(plugin.name.clone())
+        if is_reserved_source_name(plugin.name) || web_plugin_denied(policy.deny.view_of(), plugin.name) { continue }
+        let path = std.path.join(plugin.dir, "plugin.json")
+        if !(std.sys.Fs.exists(path) ?? false) {
+            manifestless.push(plugin.name.clone())
+            continue
+        }
+        let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(path, 1048576u64) else {
+            failed.push(FailedPluginEntry { plugin: plugin.name.clone(), lines: ["Cannot read plugin.json"] })
+            continue
+        }
+        let text = std.text.from_utf8_slice(bytes.view_of()) ?? ""
+        match read_manifest(text, "yours", ROAMD_VERSION) {
+            .Refused { error, .. } => failed.push(FailedPluginEntry { plugin: plugin.name.clone(), lines: [error] })
+            .Read { manifest, .. } => {
+                if web_plugin_denied(policy.deny.view_of(), manifest.name) { inputs.denied.insert(manifest.name.clone(), "device policy") }
+                rows.push(SelectionHookRow {
+                    plugin: plugin.name.clone(), root: plugin.root.clone(), dir: plugin.dir.clone(),
+                    manifest: .Some(manifest), root_required: plugin.required,
+                })
+            }
         }
     }
-    let failed: Vec<FailedPluginEntry> = []
+    let hook = SelectionHook.new(inputs)
+    let .Ok(selection) = hook.select_rows(rows.view_of(), .None, .Some(admin.required)) else {
+        fail .InvalidOp { msg: "Cannot select discovered plugins" }
+    }
+    let choices: Vec<marrow.ribo_chord.PluginChoiceEntry> = []
+    let required_found: Vec<str> = []
+    let kinds = ["server", "web", "worker"]
+    let problems = marrow.ribo_chord.clone_discovery_problems(found.problems.view_of())
+    for plugin in found.plugins {
+        for failure in failed {
+            if !plugin.required || failure.plugin != plugin.name { continue }
+            problems.push(marrow.ribo_chord.DiscoveryProblem { path: plugin.dir.clone(), root: plugin.root.clone(),
+                entry: .Some(plugin.name.clone()), claim: .None, required: true, error: "Required plugin ${plugin.name}: ${std.text.join(failure.lines, "; ")}" })
+        }
+        let choice: marrow.ribo_chord.PluginChoice = match selection.choices.lookup(plugin.name) {
+            .Some(.Load { required }) => .Load { required },
+            .Some(.Exclude { reason }) => .Exclude { reason },
+            .None if manifestless.contains(plugin.name) => .Load { required: plugin.required },
+            .None => .Exclude { reason: "Plugin refused by policy or manifest validation" },
+        }
+        if choice is .Load { required } {
+            let has_facet = for kind in kinds {
+                if marrow.ribo_chord.plugin_facet_path(plugin.facets, kind).is_some() { break true }
+            } else { false }
+            if required && !has_facet {
+                problems.push(marrow.ribo_chord.DiscoveryProblem {
+                    path: plugin.dir.clone(), root: plugin.root.clone(), entry: .Some(plugin.name.clone()), claim: .None,
+                    required: true, error: "Required plugin ${plugin.name} has no host facet",
+                })
+            }
+            for row in rows {
+                if row.plugin != plugin.name { continue }
+                if row.manifest is .Some(manifest) && required { required_found.push(manifest.name.clone()) }
+                break
+            }
+        }
+        choices.push(marrow.ribo_chord.PluginChoiceEntry { name: plugin.name.clone(), choice })
+    }
+    for name in policy.required {
+        if required_found.contains(name) { continue }
+        problems.push(marrow.ribo_chord.DiscoveryProblem {
+            path: "", root: "", entry: .Some(name.clone()), claim: .None,
+            required: true, error: "Required plugin $name is missing or refused",
+        })
+    }
+    let selected = marrow.ribo_chord.DiscoveryResult {
+        plugins: marrow.ribo_chord.clone_discovered_plugins(found.plugins.view_of()),
+        shadowed: marrow.ribo_chord.clone_shadowed(found.shadowed.view_of()),
+        problems,
+    }
+    let _ = host.runtime.plugins.install_discovery(selected, choices.view_of(), true, false)
+    let active: Vec<str> = []
+    for kind in kinds {
+        let _ = host.runtime.plugins.make_first_set(kind, [])?
+        let report = host.runtime.plugins.load_host(kind, kind, [], [])
+        if report.rejected {
+            let reasons = std.text.join(report.required_problems, "; ")
+            let names = std.text.join(report.required_failed, ", ")
+            fail .InvalidOp { msg: "Cannot load required plugins ($kind): $reasons $names" }
+        }
+        for name in report.loaded {
+            if !active.contains(name) { active.push(name.clone()) }
+        }
+        for (name, reason) in report.failed {
+            failed.push(FailedPluginEntry { plugin: name.clone(), lines: [reason.clone()] })
+        }
+    }
+    host.discovered = move active
     for problem in found.problems {
         failed.push(FailedPluginEntry { plugin: problem.entry.clone() ?? "plugins", lines: [problem.error.clone()] })
     }
@@ -146,6 +252,24 @@ priv fn projection_delta(mut host: DaemonHost, mut binding: ChordHoldBinding, pe
 }
 
 priv fn close_host(move host: DaemonHost) needs { marrow.cyto_sqlite.SqlSys } {
+    host.lists.close()
     let DaemonHost { runtime, services: _, projections: _, discovered: _ } = move host
     runtime.close()
+}
+
+priv fn release_web_holds(mut daemon_host: DaemonHost, mut admission: marrow.ribo_things.RoamAdmission,
+    mut sess: ChordSession, origin_opt: Option<u64>, hold: Option<u64>, now_ms: u64) {
+    let kept: Vec<ChordHoldBinding> = []
+    let bindings = std.mem.replace(mut sess.holds, [])
+    let released_web_ref = false
+    for binding in move bindings {
+        if (hold.is_none() || hold == .Some(binding.hold_id)) && binding.web_origin == origin_opt {
+            admission.evaluator.arena.remove(binding.sub_id)
+            if binding.web_ref is .Some(pair) {
+                released_web_ref = daemon_host.runtime.objects.release_ref(pair.0, pair.1, now_ms) || released_web_ref
+            }
+        } else { kept.push(move binding) }
+    }
+    sess.holds = move kept
+    if released_web_ref { let _ = daemon_host.runtime.objects.gc_collect_ended() }
 }

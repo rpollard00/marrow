@@ -508,81 +508,119 @@ priv fn prompt_get_lock_json(db: marrow.cyto_sqlite.Db, kind: str) -> Option<str
     res
 }
 
-/// Reads `pi.json` from `config_dir` and applies/refreshes locks for all prompt switch kinds.
-/// Bumps lock generation on each reload while preserving existing locked switch values.
+priv fn prompt_policy_fields(kind: str, raw: str) -> Vec<marrow.ribo_things.PolicyFieldValue> {
+    let fields: Vec<marrow.ribo_things.PolicyFieldValue> = []
+    let .Ok(.Object { keys, .. }) = try std.json.Value.parse(prompt_default_switches_json(kind)) else { return [] }
+    for i in 0..keys.len() {
+        let name = keys[i]
+        if ht_json_bool(raw, name) is .Some(value) {
+            fields.push(marrow.ribo_things.PolicyFieldValue { field: name.clone(), value: .Bool { value } })
+        }
+    }
+    fields
+}
+
+priv fn prompt_admin_entries(admin: marrow.ribo_auth.AdminPolicy) -> Vec<marrow.ribo_things.PolicyKindEntry> {
+    let entries: Vec<marrow.ribo_things.PolicyKindEntry> = []
+    for kind in [PROMPT_KIND_AGENTS_FILES, PROMPT_KIND_SKILLS, PROMPT_KIND_TEMPLATES] {
+        let policy = admin.kinds.get_view_str(kind) ?? continue
+        entries.push(marrow.ribo_things.PolicyKindEntry {
+            kind_name: kind.clone(), layer: .Admin, lock: policy.lock ?? false,
+            fields: prompt_policy_fields(kind, policy.value_json ?? "{}"),
+        })
+    }
+    entries
+}
+
+// The policy journal, singleton values and lock reports commit together.
+// Only a successful reload can publish changes to connected peers.
 pub fn prompt_reload_locks_from_dir(
-    db: marrow.cyto_sqlite.Db,
-    config_dir: str,
-    now_ms: i64,
-) -> Vec<PromptLockStatus>
-    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs }
-    fails { PromptError }
-{
+    db: marrow.cyto_sqlite.Db, config_dir: str, now_ms: i64,
+    admin: Vec<marrow.ribo_things.PolicyKindEntry> = [],
+) -> Vec<PromptLockStatus> needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs } fails { PromptError } {
     prompt_init_db(db)?
+    let path = std.path.join(config_dir, "pi.json")
+    let raw = if !config_dir.is_empty() && (std.sys.Fs.exists(path) ?? false) {
+        let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(path, 1048576u64) else { fail .Io { message: "Cannot read $path" } }
+        let .Ok(text) = try std.text.from_utf8_slice(bytes.view_of()) else { fail .Invalid { message: "Invalid $path" } }
+        strip_trailing_json_commas(strip_jsonc_comments(text))
+    } else { "{}" }
+    let .Ok(.Object { .. }) = try std.json.Value.parse(raw) else { fail .Invalid { message: "Invalid $path" } }
+    let kinds = roam_raw(raw, "kinds") ?? "{}"
+    let names = [PROMPT_KIND_AGENTS_FILES, PROMPT_KIND_SKILLS, PROMPT_KIND_TEMPLATES]
     let out: Vec<PromptLockStatus> = []
-    if config_dir.is_empty() { return out }
-    let cfg_path = std.path.join(config_dir, "pi.json")
-    let raw_bytes = match (try std.sys.Fs.read(cfg_path)).ok() {
-        .Some(b) => b
-        .None => return out
+    pm_exec(db, "SAVEPOINT prompt_policy")?
+    errdefer { let _ = try db.exec("ROLLBACK TO prompt_policy; RELEASE prompt_policy") }
+    let result: Result<(), marrow.ribo_things.ThingsError> = try {
+        let engine = marrow.ribo_things.PolicyPushEngine.new(db)?
+        let entries: Vec<marrow.ribo_things.PolicyKindEntry> = []
+        for i in 0..names.len() {
+            let kind = names[i]
+            let seed = web_prompt_id(kind)
+            let schema: Vec<marrow.ribo_things.PolicyFieldSchema> = []
+            for field in prompt_policy_fields(kind, prompt_default_switches_json(kind)) {
+                schema.push(marrow.ribo_things.PolicyFieldSchema { name: field.field.clone(), field_type: .Bool })
+            }
+            engine.register_kind(marrow.ribo_things.PolicyKindRegistration {
+                kind_name: kind.clone(), plugin_id: "pi.prompt", registration_id: i + 1u64, seed_name: seed.clone(), fields: schema,
+            }, now_ms)
+            engine.bind_seed(kind, seed, now_ms)
+            if roam_raw(kinds, kind) is .Some(entry) {
+                entries.push(marrow.ribo_things.PolicyKindEntry {
+                    kind_name: kind.clone(), layer: .Pi, lock: ht_json_bool(entry, "lock") ?? false,
+                    fields: prompt_policy_fields(kind, roam_raw(entry, "value") ?? "{}"),
+                })
+            }
+        }
+        engine.begin_restore()
+        engine.install_layer(db, .Admin, admin.clone(), now_ms)?
+        engine.install_layer(db, .Pi, move entries, now_ms)?
+        engine.end_restore(db)?
+        for plan in engine.plan_step(db, now_ms, .None, .None)? {
+            let token = engine.begin_push(plan, now_ms)
+            let patch = std.json.Writer.new()
+            let written: Vec<(str, marrow.ribo_things.PolicyApplyOutcome)> = []
+            patch.object { mut w =>
+                for field in plan.fields_to_push {
+                    if field.value is .Bool { value } {
+                        w.field_bool(field.field, value)
+                        written.push((field.field.clone(), .Written))
+                    }
+                }
+            }
+            let current = web_switches(db, plan.kind_name)
+            let merged = prompt_merge_switches_json(plan.kind_name, current, patch.finish())
+            if !written.is_empty() && !web_sql(db, "UPDATE roam_prompt_switches SET sw_json=?2,rev=rev+1,updated_ms=?3 WHERE thing=?1",
+                [plan.seed.clone(), merged, "$now_ms"]) { fail marrow.ribo_things.ThingsError.Storage { msg: "Cannot apply prompt switches" } }
+            engine.finish_push(db, token, written.view_of())?
+            if plan.requires_read {
+                let epoch = engine.begin_lock_read(plan.kind_name)
+                let values = prompt_policy_fields(plan.kind_name, web_switches(db, plan.kind_name))
+                if !engine.settle_lock_from_read(db, plan.kind_name, plan.registration_id, epoch, values.view_of(), now_ms)? {
+                    fail marrow.ribo_things.ThingsError.Storage { msg: "Cannot verify prompt lock" }
+                }
+            }
+        }
+        let snapshot = engine.snapshot()
+        for kind in names {
+            let .Some(lock) = snapshot.lock_for(kind) else {
+                if !web_sql(db, "DELETE FROM roam_prompt_locks WHERE kind=?1", [kind.clone()]) { fail marrow.ribo_things.ThingsError.Storage { msg: "Cannot unlock prompt settings" } }
+                continue
+            }
+            let value = std.json.Writer.new()
+            value.object { mut w =>
+                for field in lock.fields { if field.value is .Bool { value: v } { w.field_bool(field.field, v) } }
+            }
+            let json = value.finish()
+            if !web_sql(db, "INSERT INTO roam_prompt_locks(kind,locked_json,generation,updated_ms) VALUES(?1,?2,1,?3)
+                ON CONFLICT(kind) DO UPDATE SET locked_json=excluded.locked_json,generation=generation+1,updated_ms=excluded.updated_ms",
+                [kind.clone(), json.clone(), "$now_ms"]) { fail marrow.ribo_things.ThingsError.Storage { msg: "Cannot store prompt lock" } }
+            let gen = web_lookup(db, "SELECT CAST(generation AS TEXT) FROM roam_prompt_locks WHERE kind=?1", kind) ?? ""
+            out.push(PromptLockStatus { kind: kind.clone(), locked_json: json, generation: std.num.parse_i64(gen) ?? 0 })
+        }
     }
-    let raw = (try std.text.from_utf8_slice(raw_bytes.view_of())).ok() ?? return out
-    let doc = (try std.json.decode<std.json.Value>(raw.trim())).ok() ?? return out
-    let .Some(kinds_val) = pm_json_obj_lookup(doc, "kinds") else { return out }
-    let target_kinds: Vec<str> = [PROMPT_KIND_AGENTS_FILES, PROMPT_KIND_SKILLS, PROMPT_KIND_TEMPLATES]
-    for ki in 0..target_kinds.len() {
-        let kind = target_kinds[ki].clone()
-        let .Some(entry) = pm_json_obj_lookup(kinds_val, kind) else { continue }
-        let is_locked = pm_json_bool_field(entry.clone(), "lock") ?? false
-        if !is_locked { continue }
-        let val_json = match pm_json_obj_lookup(entry, "value") {
-            .Some(v) => std.json.encode(v)
-            .None => "{}"
-        }
-        let gen_st = match try db.prepare("SELECT generation FROM roam_prompt_locks WHERE kind = ?1;") {
-            .Ok(s) => s
-            .Err(e) => fail pm_sql_err(e)
-        }
-        let _ = try gen_st.bind_text(1, kind)
-        let prev_gen: i64 = 0i64
-        if match try gen_st.step() { .Ok(.Row) => true, _ => false } {
-            prev_gen = gen_st.col_i64(0)
-        }
-        gen_st.finalize()
-        let next_gen = prev_gen + 1i64
-        let up = match try db.prepare(
-            "INSERT INTO roam_prompt_locks(kind, locked_json, generation, updated_ms) VALUES(?1, ?2, ?3, ?4) ON CONFLICT(kind) DO UPDATE SET locked_json = excluded.locked_json, generation = excluded.generation, updated_ms = excluded.updated_ms;"
-        ) {
-            .Ok(s) => s
-            .Err(e) => fail pm_sql_err(e)
-        }
-        let _ = try up.bind_text(1, kind)
-        let _ = try up.bind_text(2, val_json)
-        let _ = try up.bind_i64(3, next_gen)
-        let _ = try up.bind_i64(4, now_ms)
-        let _ = try up.step()
-        up.finalize()
-        // Force singleton row to reflect locked values immediately.
-        let singleton = if kind == PROMPT_KIND_AGENTS_FILES {
-            PROMPT_PI_AGENTS_FILES_ID
-        } else if kind == PROMPT_KIND_SKILLS {
-            PROMPT_PI_SKILLS_ID
-        } else {
-            PROMPT_PI_TEMPLATES_ID
-        }
-        let cur_sw = prompt_read_switches_json(db, singleton)?
-        let merged = prompt_merge_switches_json(kind, cur_sw, val_json)
-        let sw_up = match try db.prepare("UPDATE roam_prompt_switches SET sw_json = ?1, rev = rev + 1, updated_ms = ?2 WHERE thing = ?3;") {
-            .Ok(s) => s
-            .Err(e) => fail pm_sql_err(e)
-        }
-        let _ = try sw_up.bind_text(1, merged)
-        let _ = try sw_up.bind_i64(2, now_ms)
-        let _ = try sw_up.bind_text(3, singleton)
-        let _ = try sw_up.step()
-        sw_up.finalize()
-        out.push(PromptLockStatus { kind, locked_json: val_json, generation: next_gen })
-    }
+    if result is .Err(e) { fail .Db { message: "Prompt policy reload failed: $e" } }
+    pm_exec(db, "RELEASE prompt_policy")?
     out
 }
 
@@ -1278,6 +1316,7 @@ pub fn prompt_dispatch_json(
     config_dir: str,
     args_json: str,
     now_ms: i64,
+    admin: Vec<marrow.ribo_things.PolicyKindEntry> = [],
 ) -> str
     needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs, RoamNetFfi }
     fails { PromptError }
@@ -1367,7 +1406,7 @@ pub fn prompt_dispatch_json(
         return prompt_apply_policy_values(db, id, sw_patch, now_ms)?
     }
     if method == "prompt.locks.reload" {
-        let statuses = prompt_reload_locks_from_dir(db, config_dir, now_ms)?
+        let statuses = prompt_reload_locks_from_dir(db, config_dir, now_ms, admin)?
         let out = "["
         for i in 0..statuses.len() {
             if i > 0u64 { out = "$out," }
