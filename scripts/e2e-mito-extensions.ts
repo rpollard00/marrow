@@ -692,6 +692,40 @@ async function runTui(
   }
 }
 
+// Preserve the exact transport argv while making all network protocols impossible.
+// Git's insteadOf maps just the expected URL to a real isolated bare repository.
+function offlineGit(ie: IsolatedEnv, url: string, bare: string) {
+  const log = join(ie.root, "git.log");
+  const path = join(ie.root, "bin");
+  writeExecutable(join(path, "git"), `#!/bin/sh
+printf '%s\\n' "$*" >> "$GIT_LOG"
+if [ "$1" = clone ] && [ "$FAIL_CLONE" = 1 ]; then
+  for last do :; done
+  mkdir -p "$last/.git"
+  echo 'fixture clone interrupted' >&2
+  exit 42
+fi
+exec "$REAL_GIT" -c "url.file://$LOCAL_REPO.insteadOf=$REMOTE_URL" "$@"
+`);
+  Object.assign(ie.env, {
+    PATH: path + ":" + ie.env.PATH,
+    REAL_GIT: Bun.which("git")!,
+    GIT_LOG: log,
+    LOCAL_REPO: bare,
+    REMOTE_URL: url,
+    GIT_ALLOW_PROTOCOL: "file",
+    GIT_CONFIG_NOSYSTEM: "1",
+  });
+  return () => existsSync(log) ? readFileSync(log, "utf8") : "";
+}
+
+function singleCheckout(ie: IsolatedEnv) {
+  const root = join(ie.agentDir, "packages/git");
+  const entries = readdirSync(root);
+  assert(entries.length === 1, "Expected one checkout, found " + entries.join(", "));
+  return join(root, entries[0]);
+}
+
 async function main() {
   const { bin, verbose } = parseArgs(process.argv.slice(2));
   const server = createMockOpenAIServer();
@@ -735,6 +769,294 @@ async function main() {
   }
 
   try {
+    // Git URL parsing and SSH package lifecycle. All transport is local.
+    const ssh = "ssh://git@forge.example:2222/org/pkg.git";
+    const scp = "git@forge.example:org/pkg";
+    const https = "https://forge.example/org/pkg";
+    const fixture = gitd.createRepo("ssh-pkg", { "version": "one" });
+    runGit(["tag", "v1"], fixture.seedDir);
+    runGit(["push", "origin", "v1", "HEAD:refs/heads/release/one"], fixture.seedDir);
+    const second = gitd.commitFiles(fixture.seedDir, { "version": "two" }, "second", "v2");
+    for (const [source, transport, pin] of [
+      [https, https, ""],
+      [https + "@v1", https, "v1"],
+      ["ssh://git@forge.example/org/pkg", "ssh://git@forge.example/org/pkg", ""],
+      [ssh, ssh, ""],
+      ["git:" + ssh + "@v1", ssh, "v1"],
+      ["git:" + scp, scp, ""],
+      ["git:" + scp + "@v1", scp, "v1"],
+      ["git:forge.example/org/pkg", https, ""],
+      ["git:forge.example/org/pkg@release/one", https, "release/one"],
+      ["git:git@forge.example:123/pkg.git@v1", "git@forge.example:123/pkg.git", "v1"],
+    ]) {
+      await isolated("git URL: clone and list " + source, async ie => {
+        const log = offlineGit(ie, transport, fixture.bareDir);
+        const install = await runMito(bin, ["install", source], ie);
+        assert(install.exitCode === 0, install.stderr + log());
+        const checkout = singleCheckout(ie);
+        assert(log().includes(`clone ${pin ? "" : "--depth 1 "}-- ${transport} ${checkout}\n`), log());
+        if (pin) assert(log().includes("fetch origin " + pin + "\n"), log());
+        assert(runGit(["rev-parse", "HEAD"], checkout) === (pin ? fixture.initialSha : second), log());
+        const ls = await runMito(bin, ["list"], ie);
+        assert(ls.exitCode === 0 && ls.stdout.includes(source + " (" + checkout + ")"), ls.stdout);
+      });
+    }
+
+    for (const source of [scp, "forge.example/org/pkg", "org/pkg"]) {
+      await isolated("git URL: bare shorthand stays local " + source, async ie => {
+        const log = offlineGit(ie, ssh, fixture.bareDir);
+        const path = join(ie.cwd, source);
+        mkdirSync(path, { recursive: true });
+        const result = await runMito(bin, ["install", source], ie);
+        const ls = await runMito(bin, ["list"], ie);
+        assert(result.exitCode === 0 && ls.stdout.includes("(" + path + ")"), result.stderr + ls.stdout);
+        assert(!log().includes("clone "), log());
+      });
+    }
+
+    for (const source of [
+      "git:git@forge.example:../../victim/pkg", "https://forge.example/..%2F..%2Fvictim/pkg",
+      "https://forge.example/org/pkg%", "git:git@forge.example:/absolute/pkg",
+      "git:git@forge.example:user\\repo/name", "ssh://forge.example/org/%00pkg",
+      "ssh://git@forge.example/org//pkg", "ssh://git@forge.example/org/pkg@",
+      "ssh://git@-host/org/pkg", "git:git@-host:org/pkg", "git:-host/org/pkg",
+      "ssh://git@%2Dhost/org/pkg", "ssh://git@forge.example:bad/org/pkg",
+      "ssh://git@forge.example:65536/org/pkg", ssh + "@--upload-pack=bad", "git:git@forge.example:incomplete",
+    ]) {
+      await isolated("git URL: reject before clone " + source, async ie => {
+        const log = offlineGit(ie, ssh, fixture.bareDir);
+        const result = await runMito(bin, ["install", source], ie);
+        assert(result.exitCode !== 0 && /unsafe git|Git install path|Invalid git/i.test(result.stderr), result.stderr);
+        assert(!log().includes("clone ") && !readSettings(join(ie.agentDir, "settings.json")).packages, log());
+      });
+    }
+
+    await isolated("SSH: reinstall through SCP changes pin in place and preserves filters", async ie => {
+      const log = offlineGit(ie, ssh, fixture.bareDir);
+      const original = ssh + "@v1";
+      const next = "git:" + scp + "@v2";
+      const install = await runMito(bin, ["install", original], ie);
+      assert(install.exitCode === 0, install.stderr);
+      const path = singleCheckout(ie);
+      setSettings(ie, { packages: [{ source: original, skills: ["!private/**"] }] });
+      const change = await runMito(bin, ["install", next], ie);
+      assert(change.exitCode === 0 && singleCheckout(ie) === path && runGit(["rev-parse", "HEAD"], path) === second, change.stderr + log());
+      assert(log().match(/^clone /gm)?.length === 1, log());
+      const packages = readSettings(join(ie.agentDir, "settings.json")).packages;
+      assert(JSON.stringify(packages) === JSON.stringify([{ source: next, skills: ["!private/**"] }]), JSON.stringify(packages));
+    });
+
+    await isolated("SSH: HTTPS removal deletes the port-qualified checkout", async ie => {
+      offlineGit(ie, ssh, fixture.bareDir);
+      const install = await runMito(bin, ["install", ssh], ie);
+      assert(install.exitCode === 0, install.stderr);
+      const path = singleCheckout(ie);
+      const remove = await runMito(bin, ["remove", https], ie);
+      const ls = await runMito(bin, ["list"], ie);
+      assert(remove.exitCode === 0 && !existsSync(path) && ls.stdout.includes("No packages installed"), remove.stderr + ls.stdout);
+    });
+
+    await isolated("SSH: changing to a missing tag leaves prior pin and checkout intact", async ie => {
+      offlineGit(ie, ssh, fixture.bareDir);
+      const install = await runMito(bin, ["install", ssh + "@v1"], ie);
+      assert(install.exitCode === 0, install.stderr);
+      const bad = await runMito(bin, ["install", ssh + "@missing"], ie);
+      const ls = await runMito(bin, ["list"], ie);
+      assert(bad.exitCode !== 0 && bad.stderr.includes("fetch origin missing") && ls.stdout.includes(ssh + "@v1"), bad.stderr + ls.stdout);
+      assert(runGit(["rev-parse", "HEAD"], singleCheckout(ie)) === fixture.initialSha, ls.stdout);
+    });
+
+    await isolated("SSH: failed clone removes partial metadata and allows a clean retry", async ie => {
+      offlineGit(ie, ssh, fixture.bareDir);
+      const bad = await runMito(bin, ["install", ssh], ie, { FAIL_CLONE: "1" });
+      assert(bad.exitCode !== 0 && bad.stderr.includes("fixture clone interrupted"), bad.stderr);
+      assert(readdirSync(join(ie.agentDir, "packages/git")).length === 0, "partial checkout");
+      assert(!readSettings(join(ie.agentDir, "settings.json")).packages, "failed source persisted");
+      const retry = await runMito(bin, ["install", ssh], ie);
+      assert(retry.exitCode === 0 && runGit(["rev-parse", "HEAD"], singleCheckout(ie)) === second, retry.stderr);
+    });
+
+    await isolated("SSH: targeted update by transport alias follows the default branch", async ie => {
+      const repo = gitd.createRepo("ssh-advance", { version: "before" });
+      offlineGit(ie, scp, repo.bareDir);
+      const install = await runMito(bin, ["install", "git:" + scp], ie);
+      assert(install.exitCode === 0, install.stderr);
+      const head = gitd.commitFiles(repo.seedDir, { version: "after" }, "advance");
+      const update = await runMito(bin, ["update", ssh], ie);
+      assert(update.exitCode === 0 && update.stdout.includes("Updated 1 package") &&
+        runGit(["rev-parse", "HEAD"], singleCheckout(ie)) === head, update.stderr + update.stdout);
+    });
+
+    await isolated("SSH: git+ssh settings pin reconciles via HTTPS query and removes via SCP", async ie => {
+      const log = offlineGit(ie, ssh, fixture.bareDir);
+      const install = await runMito(bin, ["install", ssh], ie);
+      assert(install.exitCode === 0, install.stderr);
+      const source = "git+" + ssh + "@v1";
+      setSettings(ie, { packages: [source] });
+      const path = singleCheckout(ie);
+      const ls = await runMito(bin, ["list"], ie);
+      assert(ls.stdout.includes(source + " (" + path + ")"), ls.stdout);
+      const update = await runMito(bin, ["update", https], ie);
+      assert(update.exitCode === 0 && runGit(["rev-parse", "HEAD"], path) === fixture.initialSha, update.stderr + log());
+      const remove = await runMito(bin, ["remove", "git:" + scp], ie);
+      assert(remove.exitCode === 0 && !existsSync(path), remove.stderr);
+    });
+
+    await isolated("pkg: stale npm pin cannot load an extension from a different release", async ie => {
+      const pkg = join(ie.agentDir, "npm/node_modules/stale");
+      writeText(join(pkg, "extensions/index.js"), makeExtToolCode("check_pin", "Versioned tool"));
+      setSettings(ie, { packages: ["npm:stale@2.0.0"] });
+      for (const version of ["1.0.0", "2.0.0"]) {
+        writeText(join(pkg, "package.json"), JSON.stringify({ version }));
+        const { req } = await runMitoPrompt(bin, ie, server, [], "check pin");
+        assert(toolNames(req).includes("check_pin") === (version === "2.0.0"), JSON.stringify(toolNames(req)));
+      }
+    });
+
+    await isolated("pkg: one npm batch skips pins and current versions and limits targeted updates", async ie => {
+      const pm = join(ie.root, "npm");
+      const log = join(ie.root, "calls");
+      const root = join(ie.agentDir, "npm");
+      for (const name of ["a", "b", "current"]) {
+        writeText(join(root, "node_modules", name, "package.json"), '{"version":"1.0.0"}');
+      }
+      writeExecutable(pm, `#!/bin/sh
+if [ "$1" = view ]; then
+  if [ "$2" = current ]; then echo '"1.0.0"'; else echo '"2.0.0"'; fi
+elif [ "$1" = install ]; then
+  echo "$*" >> "${log}"
+  shift
+  for spec do
+    case "$spec" in --*) break ;; esac
+    echo '{"version":"2.0.0"}' > "${root}/node_modules/\${spec%@*}/package.json"
+  done
+else exit 1; fi
+`);
+      setSettings(ie, { packages: ["npm:a", "npm:b", "npm:current", "npm:fixed@1.0.0"], npmCommand: [pm] });
+      const update = await runMito(bin, ["update", "--extensions"], ie);
+      assert(update.exitCode === 0 && update.stdout.includes("Updated 2 package(s)"), update.stderr + update.stdout);
+      const lines = readFileSync(log, "utf8").trim().split("\n");
+      assert(lines.length === 1 && lines[0].startsWith("install a@latest b@latest --prefix "), lines.join("\n"));
+      for (const name of ["a", "b"]) writeText(join(root, "node_modules", name, "package.json"), '{"version":"1.0.0"}');
+      const target = await runMito(bin, ["update", "npm:b"], ie);
+      assert(target.exitCode === 0 && target.stdout.includes("Updated 1 package(s)"), target.stderr + target.stdout);
+      assert(readSettings(join(root, "node_modules/a/package.json")).version === "1.0.0", "updated unselected source");
+    });
+
+    for (const manager of ["npm", "pnpm"]) {
+      await isolated("pkg: migrate legacy global installs using " + manager + " without registry access", async ie => {
+        const pm = join(ie.root, manager);
+        const log = join(ie.root, "calls");
+        const legacy = join(ie.root, "global/node_modules");
+        const managed = join(ie.agentDir, "npm/node_modules");
+        for (const name of ["old", "other"]) writeText(join(legacy, name, "package.json"), '{"version":"1.0.0"}');
+        writeExecutable(pm, `#!/bin/sh
+echo "$*" >> "${log}"
+case "$1" in
+  root) echo "${legacy}" ;;
+  list) echo '[{"dependencies":{"old":{"path":"${legacy}/old"},"other":{"path":"${legacy}/other"}}}]' ;;
+  install)
+    name=\${2%@*}
+    mkdir -p "${managed}/$name"
+    cp "${legacy}/$name/package.json" "${managed}/$name/package.json" ;;
+  *) exit 1 ;;
+esac
+`);
+        setSettings(ie, { packages: ["npm:old", "npm:other"], npmCommand: [pm] });
+        const update = await runMito(bin, ["update", "--extensions"], ie);
+        const calls = readFileSync(log, "utf8");
+        assert(update.exitCode === 0 && !calls.includes("view") && !calls.includes("undefined"), update.stderr + calls);
+        assert((calls.match(/^root -g$/gm)?.length ?? 0) === (manager === "npm" ? 1 : 0), calls);
+        if (manager === "pnpm") assert(calls.includes("list -g --depth 0 --json"), calls);
+        for (const name of ["old", "other"]) assert(existsSync(join(managed, name, "package.json")), calls);
+      });
+    }
+
+    // Changelog notices must pass through live extension transforms and only be
+    // consumed in the TUI. Capture the input at that public API as well as output.
+    for (const [label, last, expected] of [
+      ["fresh install", undefined, ""],
+      ["invalid previous version", "latest", ""],
+      ["incomplete previous version", "0.9", ""],
+      ["numeric release order", "0.9.0", "Ten"],
+      ["prerelease comparison", "0.9.0-beta.2", "Ten"],
+      ["ignore previous build suffix", "v0.9.0+build.3", "Ten"],
+      ["already seen prerelease", "0.10.0-20261020.7", ""],
+      ["multiple new sections", "0.8.0", "Ten,Nine"],
+    ] as const) {
+      await isolated("extension changelog: " + label, async ie => {
+        const pkg = join(ie.root, "notes");
+        const key = JSON.stringify({ source: pkg, scope: "user" });
+        const file = join(ie.root, "transform.log");
+        const settings = join(ie.agentDir, "settings.json");
+        const version = "0.10.0";
+        const custom = label === "multiple new sections";
+        const path = custom ? "docs/changes.md" : "CHANGELOG.md";
+        writeText(join(pkg, "package.json"), JSON.stringify({
+          name: "pkg-notes", version, pi: custom ? { changelogPath: path } : {},
+        }));
+        writeText(join(pkg, path), "## Unreleased\nFuture\n## [0.10.0] - today\nTen\n## invalid\nSkip\n## 0.9.0\nNine\n## [0.8.0]\nOld");
+        writeText(join(pkg, "extensions/a.js"), `
+          import {appendFileSync} from "node:fs";
+          export default pi => pi.registerMarkdownTransformer(md => {
+            appendFileSync(${JSON.stringify(file)}, JSON.stringify(md) + "\\n");
+            return md.replace("Ten", "RenderedTen");
+          }, {messageTypes: ["changelog"]});
+        `);
+        writeText(join(pkg, "extensions/b.js"), "export default pi => {}");
+        setSettings(ie, { packages: [pkg], extensionChangelogVersions: last ? { [key]: last } : {} });
+        await runTui(bin, ie, [], async tty => {
+          if (expected) await tty.waitFor("RenderedTen");
+        });
+        const entries = existsSync(file) ? readFileSync(file, "utf8").trim().split("\n").map(s => JSON.parse(s)) : [];
+        const want = expected ? ["## pkg-notes [0.10.0] - today\n\nTen" +
+          (expected.includes("Nine") ? "\n\n## pkg-notes 0.9.0\n\nNine" : "")] : [];
+        assert(JSON.stringify(entries) === JSON.stringify(want), JSON.stringify(entries));
+        const versions = readSettings(settings).extensionChangelogVersions as Record<string, string>;
+        const saved = last === "0.10.0-20261020.7" ? last : version;
+        assert(versions[key] === saved && Object.keys(versions).length === 1, JSON.stringify(versions));
+        if (custom) {
+          await runTui(bin, ie, [], async () => {});
+          assert(readFileSync(file, "utf8").trim().split("\n").length === 1, "notes shown twice");
+        }
+      });
+    }
+
+    for (const kind of ["directory", "escaping path", "escaping symlink", "disabled extension"]) {
+      await isolated("extension changelog: skip " + kind, async ie => {
+        const pkg = join(ie.root, "quiet");
+        const path = kind === "escaping path" ? "../outside.md" : "CHANGELOG.md";
+        writeText(join(pkg, "package.json"), JSON.stringify({ name: "quiet", version: "1.0.0", pi: { changelogPath: path } }));
+        writeText(join(pkg, "extensions/tool.js"), "export default pi => {}");
+        writeText(join(ie.root, "outside.md"), "## [1.0.0]\nPrivate");
+        if (kind === "directory") mkdirSync(join(pkg, path));
+        else if (kind === "escaping symlink") symlinkSync(join(ie.root, "outside.md"), join(pkg, path));
+        else writeText(join(pkg, "CHANGELOG.md"), "## [1.0.0]\nFallback");
+        setSettings(ie, { packages: [kind === "disabled extension" ? { source: pkg, extensions: [] } : pkg] });
+        await runTui(bin, ie, [], async () => {});
+        assert(!readSettings(join(ie.agentDir, "settings.json")).extensionChangelogVersions, "consumed unavailable notes");
+      });
+    }
+
+    for (const [name, content, expected] of [
+      ["relative link", "## [0.79.0]\n[Guide](docs/guide.md#intro)", ["blob/v0.79.0/packages/coding-agent/docs/guide.md#intro"]],
+      ["legacy repository", "## 1.2.3\n[Agent](https://github.com/badlogic/pi-mono/blob/main/README.md)", ["earendil-works/pi/blob/v1.2.3/README.md"]],
+      ["duplicate versions", "## [1.2.0]\nFirstRecord\n## [1.2.0]\nSecondRecord", ["FirstRecord", "SecondRecord"]],
+      ["malformed headings", "## [Unreleased]\nFuture\n## [1.2]\nInvalid", ["Interactive TUI with searchable overlays"]],
+      ["empty file", "", ["Interactive TUI with searchable overlays"]],
+      ["unreadable directory", null, ["Interactive TUI with searchable overlays"]],
+    ] as const) {
+      await isolated("TUI /changelog: " + name, async ie => {
+        const file = join(ie.cwd, "CHANGELOG.md");
+        if (content === null) mkdirSync(file);
+        else writeText(file, content);
+        await runTui(bin, ie, [], async tty => {
+          tty.write("/changelog\r");
+          for (const text of expected) await tty.waitFor(text);
+        });
+      });
+    }
+
     // =========================================================================
     // 1. PROMPT TEMPLATES (prompt-templates.test.ts)
     // =========================================================================
