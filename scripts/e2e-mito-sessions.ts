@@ -7,7 +7,7 @@
  *   bun scripts/e2e-mito-sessions.ts --bin /path/to/mito [--verbose] [--filter <substr>]
  *
  * Safety:
- *   - Requires an explicit --bin path (exits 2 if omitted/missing).
+ *   - Requires an explicit --bin or MITO_BIN path (exits 2 if omitted/missing).
  *   - Uses isolated temp HOME, PI_CODING_AGENT_DIR, workspace, and session dirs.
  *   - Drives --print, --mode json, --mode rpc, --session, --continue, --no-session,
  *     against a single loopback OpenAI-compatible SSE server on 127.0.0.1:0.
@@ -63,7 +63,7 @@ interface ScenarioResult {
 }
 
 function parseArgs(argv: string[]): { bin: string; verbose: boolean; filter: string } {
-  let bin = "";
+  let bin = process.env.MITO_BIN ?? "";
   let verbose = false;
   let filter = "";
   for (let i = 0; i < argv.length; i++) {
@@ -95,7 +95,7 @@ function parseArgs(argv: string[]): { bin: string; verbose: boolean; filter: str
     }
   }
   if (!bin) {
-    console.error("Error: --bin <path-to-compiled-mito> is required.\nUsage: bun scripts/e2e-mito-sessions.ts --bin <path-to-mito> [--verbose] [--filter <substr>]");
+    console.error("Error: --bin <path-to-compiled-mito> or MITO_BIN is required.\nUsage: bun scripts/e2e-mito-sessions.ts --bin <path-to-mito> [--verbose] [--filter <substr>]");
     process.exit(2);
   }
   if (!existsSync(bin)) {
@@ -5295,6 +5295,431 @@ async function main() {
         assert((await rpc.close()) === 0, rpc.stderr);
       }
       return "session_info name, label, and branch_summary preserved on resume";
+    });
+
+    // Settings paths are relative to the declaring scope. Exercise both the command
+    // catalog and the actual provider request, with isolated project trust per run.
+    for (const [name, rules, visible] of [
+      ["185. exact prompt exclusion preserves siblings", ["-prompts/review.md"], false],
+      ["186. directory exclusion with single file re-enabled", ["-prompts", "+prompts/review.md"], true],
+      ["187. later exclusion takes precedence", ["+prompts/review.md", "-prompts"], false],
+      ["188. normalized relative exclusion resolves dot segments", ["-prompts/../prompts/review.md"], false],
+    ] as const) {
+      await runScenario(name, async (env) => {
+        fixture(env.agentDir, "prompts/review.md", "REVIEW_TEXT");
+        fixture(env.agentDir, "prompts/other.md", "OTHER_TEXT");
+        const names = (await commands(env)).map(c => c.name);
+        assert(names.includes("review") === visible, JSON.stringify(names));
+        assert(names.includes("other") === !rules.some(r => r === "-prompts"), JSON.stringify(names));
+        return "catalog reflects ordered settings";
+      }, { settingsObj: { prompts: rules } });
+    }
+
+    for (const [name, path, spec] of [
+      ["189. configured prompt file outside prompts", "extra/task.md", "extra/task.md"],
+      ["190. configured prompt directory with spaces", "more prompts/task.md", "more prompts"],
+      ["191. configured file URL with escaped space", "shared docs/task.md", "url"],
+      ["192. absolute prompt file path", "external/task.md", "absolute"],
+    ]) {
+      await runScenario(name, async (env) => {
+        const file = fixture(env.agentDir, path, "SELECTED $1");
+        const source = spec === "url" ? Bun.pathToFileURL(file).href : spec === "absolute" ? file : spec;
+        writeFileSync(env.settingsJsonPath, JSON.stringify(defaultSettingsObj({ prompts: [source] })));
+        const req = await printOnce(env, "/task argument");
+        assert(requestUserTexts(req).at(-1) === "SELECTED argument", requestMessagesJson(req));
+        return "configured template expanded on wire";
+      });
+    }
+
+    await runScenario("193. filtered project prompt yields to user prompt", async (env) => {
+      fixture(env.agentDir, "prompts/review.md", "USER_BODY");
+      fixture(env.cwd, ".pi/prompts/review.md", "PROJECT_BODY");
+      fixture(env.cwd, ".pi/settings.json", JSON.stringify({ prompts: ["-prompts/review.md"] }));
+      const req = await printOnce(env, "/review", [...resourceArgs, "--approve"]);
+      assert(requestUserTexts(req).at(-1) === "USER_BODY", requestMessagesJson(req));
+      return "excluded project winner no longer shadows user template";
+    });
+
+    await runScenario("194. trusted project settings resolve extra prompt relative to project config", async (env) => {
+      fixture(env.cwd, ".pi/team/task.md", "TEAM_BODY");
+      fixture(env.cwd, "team/task.md", "WRONG_BASE");
+      fixture(env.cwd, ".pi/settings.json", JSON.stringify({ prompts: ["team"] }));
+      const req = await printOnce(env, "/task", [...resourceArgs, "--approve"]);
+      assert(requestUserTexts(req).at(-1) === "TEAM_BODY", requestMessagesJson(req));
+      return "project config directory used";
+    });
+
+    await runScenario("195. untrusted project settings cannot inject an external template", async (env) => {
+      const file = fixture(env.cwd, "external/task.md", "INJECTED");
+      fixture(env.cwd, ".pi/settings.json", JSON.stringify({ prompts: [file] }));
+      const names = (await commands(env, [...resourceArgs, "--no-approve"])).map(c => c.name);
+      assert(!names.includes("task"), JSON.stringify(names));
+      return "untrusted additions ignored";
+    });
+
+    await runScenario("196. disabling templates suppresses settings additions but keeps CLI template", async (env) => {
+      fixture(env.agentDir, "team/blocked.md", "BLOCKED");
+      const path = fixture(env.cwd, "manual.md", "EXPLICIT");
+      const names = (await commands(env, [...resourceArgs, "--no-prompt-templates", "--prompt-template", path])).map(c => c.name);
+      assert(names.includes("manual") && !names.includes("blocked"), JSON.stringify(names));
+      return "CLI template survived default suppression";
+    }, { settingsObj: { prompts: ["team"] } });
+
+    await runScenario("197. excluded skill is absent from the model skill listing", async (env) => {
+      for (const name of ["keep", "skip"]) {
+        fixture(env.agentDir, "skills/" + name + "/SKILL.md", "---\ndescription: DESC_" + name + "\n---\nbody");
+      }
+      const text = requestMessagesJson(await printOnce(env, "list", [...resourceArgs, "--tools", "read"]));
+      assert(text.includes("DESC_keep") && !text.includes("DESC_skip"), text);
+      return "skill exclusion applied to XML";
+    }, { settingsObj: { skills: ["-skills/skip"] } });
+
+    await runScenario("198. configured skill root expands a manual invocation", async (env) => {
+      const file = fixture(env.agentDir, "workflows/check/SKILL.md", "---\ndescription: Check\n---\nTASK_BODY");
+      const text = requestUserTexts(await printOnce(env, "/skill:check docs")).at(-1) ?? "";
+      assert(text.includes(file) && text.includes("TASK_BODY") && text.endsWith("docs"), text);
+      return "configured skill body and arguments reached user turn";
+    }, { settingsObj: { skills: ["workflows"] } });
+
+    const shell = (overrides: Record<string, unknown>) => ({ type: "message", message: {
+      role: "bashExecution", command: "run", output: "out", exitCode: 0, cancelled: false, truncated: false, ...overrides,
+    } });
+    const ran = "Ran `run`\n";
+    const fenced = ran + "```\nout\n```";
+    for (const [name, fields, expected] of [
+      ["199. empty bash output has no empty fence", { output: "" }, ran + "(no output)"],
+      ["200. nonzero bash exit appears after the fence", { exitCode: 17 }, fenced + "\n\nCommand exited with code 17"],
+      ["201. cancellation takes priority over exit code", { cancelled: true, exitCode: 130 }, fenced + "\n\n(command cancelled)"],
+      ["202. truncated bash reports saved output path", { truncated: true, fullOutputPath: "/tmp/run log" }, fenced + "\n\n[Output truncated. Full output: /tmp/run log]"],
+      ["203. truncated bash reports spill failure", { truncated: true, fullOutputError: "disk full" }, fenced + "\n\n[Output truncated. Could not save the full output: disk full]"],
+      ["204. truncation without spill metadata", { truncated: true, exitCode: null }, fenced + "\n\n[Output truncated]"],
+      ["205. bash replay preserves trailing newline and Unicode", { output: "λ\n" }, ran + "```\nλ\n\n```"],
+    ] as const) {
+      await runScenario(name, async (env) => {
+        const path = seed(env, [shell(fields)]);
+        mock.setTurns([{ text: "SEEN" }]);
+        const result = await runMito(bin, [...sessionArgs(path), "--mode", "json", "next"], env);
+        assert(result.code === 0 && parseJsonLines(result.stdout).some(e => e.type === "agent_end"), result.stderr || result.stdout);
+        const users = requestUserTexts(mock.requests[0]);
+        assert(users[0] === expected && users.at(-1) === "next", JSON.stringify(users));
+        return "exact bash text reached provider on resume";
+      });
+    }
+
+    await runScenario("206. bash-only RPC session survives shutdown before first prompt", async (env) => {
+      const path = join(env.sessionsDir, "shell.jsonl");
+      const response = await rpcRequest(env, sessionArgs(path), { type: "bash", command: "printf %s SHELL_ONLY" });
+      assert(response.success && existsSync(path), JSON.stringify(response));
+      mock.setTurns([{ text: "OK" }]);
+      const result = await runMito(bin, [...sessionArgs(path), "--print", "resume"], env);
+      assert(result.code === 0 && requestUserTexts(mock.requests[0])[0].endsWith("SHELL_ONLY"), result.stderr);
+      return "shell result persisted independently of user messages";
+    });
+
+    await runScenario("207. fork preserves excluded bash metadata without replaying it", async (env) => {
+      const path = seed(env, [shell({ truncated: true, fullOutputPath: "/tmp/private", excludeFromContext: true }), user("later")]);
+      const copy = await branchCopy(env, path, "e1");
+      const message = copy.entries[0].message as Record<string, unknown>;
+      assert(message.fullOutputPath === "/tmp/private" && message.excludeFromContext === true, copy.raw);
+      mock.setTurns([{ text: "OK" }]);
+      const result = await runMito(bin, [...sessionArgs(path), "--print", "resume"], env);
+      assert(result.code === 0 && !requestMessagesJson(mock.requests[0]).includes("/tmp/private"), result.stderr);
+      return "private spill path retained only on disk";
+    });
+
+    for (const [name, call, complete] of [
+      ["208. clone retains successful nested arguments and timing", { status: "ok", durationMs: 0, arguments: { path: "a.ts" } }, true],
+      ["209. clone retains nested error and elapsed time", { status: "error", error: "failed", durationMs: 28, arguments: {} }, true],
+      ["210. unfinished nested call prevents a complete snapshot", { status: "unfinished", arguments: {} }, false],
+      ["211. omitted nested arguments preserve byte count and incomplete state", { status: "ok", argumentsBytes: 12000 }, false],
+    ] as const) {
+      await runScenario(name, async (env) => {
+        const child = { id: "outer/1", name: "read", ...call };
+        const path = seed(env, [user("execute"), { type: "message", message: {
+          role: "toolResult", toolName: "code", toolCallId: "outer", isError: false, content: [],
+          nestedCalls: { calls: [child], complete: true },
+        } }]);
+        const copy = await branchCopy(env, path);
+        const message = copy.entries[1].message as { nestedCalls: unknown };
+        assert(Bun.deepEquals(message.nestedCalls, { calls: [child], complete }), copy.raw);
+        return "snapshot checked in rewritten JSONL";
+      });
+    }
+
+    for (const [name, fields, expected] of [
+      ["212. compaction includes failed command status", { exitCode: 9 }, "Command exited with code 9"],
+      ["213. compaction preserves cancellation", { cancelled: true }, "(command cancelled)"],
+      ["214. compaction retains spill location", { truncated: true, fullOutputPath: "/tmp/log" }, "Full output: /tmp/log"],
+    ] as const) {
+      await runScenario(name, async (env) => {
+        const path = seed(env, [shell(fields), shell({ output: "SECRET_SHELL", excludeFromContext: true }), user("retain"), assistant("recent")]);
+        mock.setTurns([{ text: "SHELL_SUMMARY" }]);
+        const response = await rpcRequest(env, sessionArgs(path), { type: "compact", keepTail: 2, customInstructions: "preserve status" });
+        assert(response.success, JSON.stringify(response));
+        const input = requestUserTexts(mock.requests[0]).join("\n");
+        assert(input.includes(expected) && !input.includes("SECRET_SHELL") && !input.includes("recent"), input);
+        assert(requestMessagesJson(mock.requests[0]).includes("preserve status"), "lost custom instructions");
+        const persisted = readSession(path).entries.at(-1)!;
+        assert(persisted.summary === "SHELL_SUMMARY" && persisted.firstKeptEntryId === "e3", JSON.stringify(persisted));
+        return "checked summary request and kept entry";
+      });
+    }
+
+    await runScenario("215. excluded shell-only prefix cannot trigger a summary", async (env) => {
+      const path = seed(env, [shell({ excludeFromContext: true }), user("keep"), assistant("keep too")]);
+      const before = readFileSync(path, "utf8");
+      const result = await rpcRequest(env, sessionArgs(path), { type: "compact", keepTail: 2 });
+      assert(!result.success && mock.requests.length === 0 && readFileSync(path, "utf8") === before, JSON.stringify(result));
+      return "no provider call or persisted compaction";
+    });
+
+    await runScenario("216. compacted shell transcript reopens at the retained pair", async (env) => {
+      const path = seed(env, [shell({ output: "OLD_OUTPUT" }), user("TAIL_Q"), assistant("TAIL_A")]);
+      mock.setTurns([{ text: "SUMMARY_ONLY" }, { text: "AFTER" }]);
+      const result = await rpcRequest(env, sessionArgs(path), { type: "compact", keepTail: 2 });
+      assert(result.success, JSON.stringify(result));
+      const res = await runMito(bin, [...sessionArgs(path), "--print", "next"], env);
+      assert(res.code === 0, res.stderr);
+      const wire = requestMessagesJson(mock.requests[1]);
+      assert(wire.includes("SUMMARY_ONLY") && wire.includes("TAIL_Q") && wire.includes("TAIL_A") && !wire.includes("OLD_OUTPUT"), wire);
+      return "summary replaced exactly the shell prefix";
+    });
+
+    const routerState = (token: string) => ({
+      type: "custom", customType: "pi.virtual-model-state", data: { provider: "router", modelId: "auto", state: { token } },
+    });
+    await runScenario("217. virtual model state stays branch-local on fork", async (env) => {
+      const path = seed(env, [user("q"), routerState("route-one"), assistant("a"), routerState("route-two")]);
+      const child = await branchCopy(env, path, "e3");
+      assert(Bun.deepEquals(child.entries[1].data, routerState("route-one").data) && !child.raw.includes("route-two"), child.raw);
+      return "fork kept only router state through target";
+    });
+
+    await runScenario("218. private router state is absent from provider messages on resume", async (env) => {
+      const path = seed(env, [user("VISIBLE"), routerState("PRIVATE_ROUTE"), assistant("reply")]);
+      mock.setTurns([{ text: "OK" }]);
+      const res = await runMito(bin, [...sessionArgs(path), "--print", "continue"], env);
+      assert(res.code === 0, res.stderr);
+      const wire = requestMessagesJson(mock.requests[0]);
+      assert(wire.includes("VISIBLE") && !wire.includes("PRIVATE_ROUTE"), wire);
+      return "routing metadata stayed out of model context";
+    });
+
+    await runScenario("219. compaction isolates virtual router state from the summarizer", async (env) => {
+      const path = seed(env, [user("EARLY"), routerState("PRIVATE_ROUTE"), assistant("answer"), user("recent"), assistant("tail")]);
+      mock.setTurns([{ text: "COMPACTED" }]);
+      const res = await rpcRequest(env, sessionArgs(path), { type: "compact", keepTail: 2 });
+      assert(res.success, JSON.stringify(res));
+      const wire = requestMessagesJson(mock.requests[0]);
+      assert(wire.includes("EARLY") && !wire.includes("PRIVATE_ROUTE"), wire);
+      assert(readSession(path).raw.includes("PRIVATE_ROUTE"), "router state was erased");
+      return "router history retained outside summary input";
+    });
+
+    for (const [name, status, reason] of [
+      ["220. disabled retries settle rate limit and accept a new prompt", 429, "rate limit exceeded"],
+      ["221. disabled retries settle overloaded response and accept a new prompt", 503, "overloaded_error"],
+      ["222. nonretryable invalid input ends once before next prompt", 400, "invalid parameter"],
+    ] as const) {
+      await runScenario(name, async (env) => {
+        const path = join(env.sessionsDir, "recover.jsonl");
+        mock.setTurns([{ httpStatus: status, httpBody: JSON.stringify({ error: { message: reason } }) }, { text: "RECOVERED" }]);
+        const rpc = new RpcClient(bin, [...sessionArgs(path), "--mode", "rpc"], env);
+        try {
+          for (const id of ["first", "second"]) {
+            rpc.send({ id, type: "prompt", message: id });
+            assert((await rpc.waitForResponse(id)).success, id);
+            await rpc.waitFor(e => e.type === "agent_settled", id);
+            assert(mock.requests.length === (id === "first" ? 1 : 2), "unexpected automatic retry");
+          }
+          const stops = entriesOfRole(readSession(path).entries, "assistant").map(e => (e.message as { stopReason: string }).stopReason);
+          assert(Bun.deepEquals(stops, ["error", "stop"]), JSON.stringify(stops));
+          const terminal = rpc.transcript.filter(e => ["agent_end", "agent_settled", "auto_retry_start"].includes(String(e.type)));
+          assert(terminal.map(e => e.type).join(",") === "agent_end,agent_settled,agent_end,agent_settled", JSON.stringify(terminal));
+        } finally {
+          assert((await rpc.close()) === 0, rpc.stderr);
+        }
+        return "one terminal pair per prompt with clean re-entry";
+      });
+    }
+
+    for (const [name, kind, mode] of [
+      ["223. steering batch persists both messages once", "steer", "set_steering_mode"],
+      ["224. follow-up batch persists both messages once", "follow_up", "set_follow_up_mode"],
+    ]) {
+      await runScenario(name, async (env) => {
+        const gate = makeGate();
+        const path = join(env.sessionsDir, "batch.jsonl");
+        mock.setTurns([{ text: "initial", hold: gate.hold }, { text: "batch" }]);
+        const rpc = new RpcClient(bin, [...sessionArgs(path), "--mode", "rpc"], env);
+        try {
+          rpc.send({ id: "mode", type: mode, mode: "all" });
+          assert((await rpc.waitForResponse("mode")).success, mode);
+          rpc.send({ id: "start", type: "prompt", message: "root" });
+          await waitUntil(() => mock.requests.length === 1, 5000, "initial request");
+          for (const id of ["one", "two"]) {
+            rpc.send({ id, type: kind, message: id });
+            assert((await rpc.waitForResponse(id)).success, id);
+          }
+          gate.release();
+          await rpc.waitFor(e => e.type === "agent_settled", kind);
+          const users = entriesOfRole(readSession(path).entries, "user").map(entryMessageText);
+          assert(Bun.deepEquals(users, ["root", "one", "two"]), JSON.stringify(users));
+          assert(mock.requests.length === 2 && Bun.deepEquals(requestUserTexts(mock.requests[1]), users), "unexpected batch request");
+        } finally {
+          gate.release();
+          assert((await rpc.close()) === 0, rpc.stderr);
+        }
+        return "one batch, ordered messages on disk and wire";
+      });
+    }
+
+    for (const [name, file] of [
+      ["225. system file change takes effect on session resume", "SYSTEM.md"],
+      ["226. appended instructions change on session resume", "APPEND_SYSTEM.md"],
+      ["227. project context change takes effect on session resume", "AGENTS.md"],
+    ]) {
+      await runScenario(name, async (env) => {
+        const path = join(env.sessionsDir, "changing.jsonl");
+        mock.setTurns([{ text: "first" }, { text: "second" }]);
+        for (const token of ["OLD_INSTRUCTIONS", "NEW_INSTRUCTIONS"]) {
+          fixture(env.agentDir, file, token);
+          const res = await runMito(bin, [...resourceArgs, "--session", path, "--print", "go"], env);
+          assert(res.code === 0, res.stderr);
+        }
+        const before = requestMessagesJson(mock.requests[0]);
+        const after = requestMessagesJson(mock.requests[1]);
+        assert(before.includes("OLD_INSTRUCTIONS") && after.split("NEW_INSTRUCTIONS").length === 2 && !after.includes("OLD_INSTRUCTIONS"), after);
+        return "only current instructions on second wire request";
+      });
+    }
+
+    for (const [name, total, enabled, compact] of [
+      ["228. usage exactly at the reserve threshold does not compact", 111616, true, false],
+      ["229. usage above reserve compacts once without retrying the completed turn", 111617, true, true],
+      ["230. disabled compaction ignores usage above reserve", 111617, false, false],
+    ] as const) {
+      await runScenario(name, async (env) => {
+        // The last user input alone fills the default keepRecentTokens budget.
+        const path = seed(env, [user("EARLY_CONTEXT"), assistant("EARLY_REPLY")]);
+        const tail = "KEEP_RECENT_" + "x".repeat(80000);
+        mock.setTurns([{ text: "FINAL_ANSWER", usage: { input: total - 1, output: 1, total } }, { text: "AUTO_SUMMARY" }]);
+        const rpc = new RpcClient(bin, [...sessionArgs(path), "--mode", "rpc"], env);
+        try {
+          rpc.send({ id: "turn", type: "prompt", message: tail });
+          assert((await rpc.waitForResponse("turn")).success, "turn did not start");
+          await rpc.waitFor(e => e.type === "agent_settled", "threshold settlement");
+          const events = rpc.transcript.filter(e => String(e.type).startsWith("auto_compaction_")).map(e => e.type);
+          assert(Bun.deepEquals(events, compact ? ["auto_compaction_start", "auto_compaction_end"] : []), JSON.stringify(events));
+          assert(mock.requests.length === (compact ? 2 : 1), "unexpected request count");
+          const rows = readSession(path).entries;
+          const summaries = rows.filter(e => e.type === "compaction");
+          assert(summaries.length === Number(compact), "unexpected persisted summary count");
+          assert(entriesOfRole(rows, "assistant").filter(e => entryMessageText(e) === "FINAL_ANSWER").length === 1, "lost or duplicated final answer");
+          if (compact) {
+            const summary = summaries[0];
+            const kept = rows.find(e => e.id === summary.firstKeptEntryId);
+            assert(summary.summary === "AUTO_SUMMARY" && summary.tokensBefore === total && kept && entryMessageText(kept) === tail, JSON.stringify(summary));
+            const wire = requestMessagesJson(mock.requests[1]);
+            assert(wire.includes("EARLY_CONTEXT") && !wire.includes("KEEP_RECENT_"), "incorrect summary boundary");
+          }
+        } finally {
+          assert((await rpc.close()) === 0, rpc.stderr);
+        }
+        return "verified threshold, event count, and durable history";
+      }, { settingsObj: { autoCompact: enabled } });
+    }
+
+    await runScenario("231. registered virtual selection yields to explicit physical override on first prompt", async (env) => {
+      const ext = fixture(env.cwd, "router.ts", [
+        "export default function(pi) {",
+        "  pi.registerVirtualModel({ provider: 'router', id: 'auto', name: 'Auto',",
+        "    route() { throw new Error('unexpected route for explicit physical model'); } });",
+        "}",
+      ].join("\n"));
+      const path = seed(env, [{ type: "model_change", provider: "router", modelId: "auto" }, user("earlier"), assistant("prior")]);
+      const args = [...sessionArgs(path), "-e", ext];
+      const state = await rpcRequest(env, args, { type: "get_state" });
+      assert(state.success && readSession(path).entries.length === 3, "opening changed the branch");
+      mock.setTurns([{ text: "one" }, { text: "two" }]);
+      for (const text of ["first", "second"]) {
+        const res = await runMito(bin, [...args, "--print", text], env);
+        assert(res.code === 0, res.stderr);
+      }
+      const changes = readSession(path).entries.filter(e => e.type === "model_change");
+      assert(changes.length === 2 && changes[1].provider === "s9-oai" && changes[1].modelId === "mock-model", JSON.stringify(changes));
+      assert(mock.requests.length === 2 && mock.requests.every(r => r.body.model === "mock-model"), "wrong routed model");
+      return "registered router overridden once on the active branch";
+    });
+
+    await runScenario("232. resumed thinking override is recorded once when the next turn starts", async (env) => {
+      const path = seed(env, [{ type: "thinking_level_change", thinkingLevel: "low" }, user("earlier"), assistant("prior")]);
+      const args = cliArgs("s9-oai", "reasoning-model", ["--session", path, "--thinking", "high"]);
+      mock.setTurns([{ text: "one" }, { text: "two" }]);
+      for (const text of ["first", "second"]) {
+        const result = await runMito(bin, [...args, "--print", text], env);
+        assert(result.code === 0, result.stderr);
+      }
+      const levels = readSession(path).entries.filter(e => e.type === "thinking_level_change").map(e => e.thinkingLevel);
+      assert(Bun.deepEquals(levels, ["low", "high"]), JSON.stringify(levels));
+      return "no duplicate thinking change";
+    });
+
+    await runScenario("233. resume rebuilds executable tool declarations and instructions together", async (env) => {
+      const path = join(env.sessionsDir, "tools.jsonl");
+      mock.setTurns([{ text: "one" }, { text: "two" }]);
+      for (const tool of ["read", "bash"]) {
+        const result = await runMito(bin, [...resourceArgs, "--session", path, "--tools", tool, "--print", "go"], env);
+        assert(result.code === 0, result.stderr);
+      }
+      const req = mock.requests[1];
+      const sys = requestMessagesJson(req);
+      assert(sys.includes("- bash:") && !sys.includes("- read:") && sys.split("<cwd>").length === 2, sys);
+      const tools = req.body.tools as { function: { name: string } }[];
+      assert(tools.length === 1 && tools[0].function.name === "bash", JSON.stringify(tools));
+      return "updated tool prompt matched the actual provider declaration";
+    });
+
+    await runScenario("234. explicit skill file re-enables one member of an excluded directory", async (env) => {
+      for (const name of ["one", "two"]) {
+        fixture(env.agentDir, "skills/" + name + "/SKILL.md", "---\ndescription: Workflow_" + name + "\n---\nbody");
+      }
+      const wire = await printOnce(env, "check", [...resourceArgs, "--tools", "read"]);
+      const text = requestMessagesJson(wire);
+      assert(text.includes("Workflow_one") && !text.includes("Workflow_two"), text);
+      return "last matching override wins for the skill file";
+    }, { settingsObj: { skills: ["-skills", "+skills/one/SKILL.md"] } });
+
+    await runScenario("235. failed threshold summary ends once without replacing the completed answer", async (env) => {
+      const path = seed(env, [user("old"), assistant("answer")]);
+      mock.setTurns([{ text: "FINAL", usage: { input: 112000, output: 1 } }, { text: "", finishReason: "length" }]);
+      const rpc = new RpcClient(bin, [...sessionArgs(path), "--mode", "rpc"], env);
+      try {
+        rpc.send({ id: "turn", type: "prompt", message: "x".repeat(80000) });
+        assert((await rpc.waitForResponse("turn")).success, "prompt rejected");
+        await rpc.waitFor(e => e.type === "agent_settled", "failed summary");
+        const ended = rpc.transcript.filter(e => e.type === "auto_compaction_end");
+        assert(ended.length === 1 && /fail|cap/i.test(String(ended[0].summary)), JSON.stringify(ended));
+        const rows = readSession(path).entries;
+        assert(mock.requests.length === 2 && !rows.some(e => e.type === "compaction") && entryMessageText(rows.at(-1)!) === "FINAL", "failed summary changed history");
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      return "failure settled without retry or invalid compaction";
+    });
+
+    await runScenario("236. tool batch isolates disallowed and malformed calls from a valid sibling", async (env) => {
+      mock.setTurns([{ toolCalls: [
+        { id: "denied", name: "write", arguments: { path: "unsafe.txt", content: "blocked" } },
+        { id: "bad", name: "read", arguments: "{bad" },
+        { id: "good", name: "read", arguments: { path: "a.txt" } },
+      ] }, { text: "DONE" }]);
+      const res = await runMito(bin, cliArgs("s9-oai", "mock-model", ["--mode", "json", "--tools", "read", "run batch"]), env);
+      assert(res.code === 0 && !existsSync(join(env.cwd, "unsafe.txt")), res.stderr);
+      const toolEnds = parseJsonLines(res.stdout).filter(e => e.type === "tool_execution_end");
+      assert(Bun.deepEquals(toolEnds.map(e => [e.toolCallId, e.isError]), [["denied", true], ["bad", true], ["good", false]]), JSON.stringify(toolEnds));
+      assert(mock.requests.length === 2 && requestMessagesJson(mock.requests[1]).includes("ALPHA_FILE_CONTENT"), "missing valid result");
+      return "only the permitted, valid tool ran";
     });
   } finally {
     mock.stop();
