@@ -19,7 +19,9 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -200,6 +202,7 @@ interface VtCell {
   bold: boolean;
   underline?: boolean;
   strike?: boolean;
+  reverse?: boolean;
   link?: string;
   bg: string;
 }
@@ -229,6 +232,7 @@ class VirtualTerminal {
   private curBold = false;
   private curUnderline = false;
   private curStrike = false;
+  private curReverse = false;
   private curLink = "";
   private oscBuf = "";
   private curBg = "";
@@ -329,7 +333,7 @@ class VirtualTerminal {
       }
       this.grid[this.cy][this.cx] = {
         ch, width: w, bold: this.curBold, bg: this.curBg,
-        underline: this.curUnderline, strike: this.curStrike, link: this.curLink,
+        underline: this.curUnderline, strike: this.curStrike, reverse: this.curReverse, link: this.curLink,
       };
       this.lastGlyph = { x: this.cx, y: this.cy };
       if (w === 2 && this.cx + 1 < this.cols) {
@@ -572,6 +576,7 @@ class VirtualTerminal {
       this.curBold = false;
       this.curUnderline = false;
       this.curStrike = false;
+      this.curReverse = false;
       this.curBg = "";
       return;
     }
@@ -581,11 +586,14 @@ class VirtualTerminal {
         this.curBold = false;
         this.curUnderline = false;
         this.curStrike = false;
+        this.curReverse = false;
         this.curBg = "";
       } else if (p === 1) {
         this.curBold = true;
       } else if (p === 4 || p === 24) {
         this.curUnderline = p === 4;
+      } else if (p === 7 || p === 27) {
+        this.curReverse = p === 7;
       } else if (p === 9 || p === 29) {
         this.curStrike = p === 9;
       } else if (p === 22) {
@@ -1337,7 +1345,7 @@ function createIsolatedEnv(baseUrl: string): IsolatedEnv {
   );
   writeFileSync(
     join(agentDir, "settings.json"),
-    JSON.stringify({ quietStartup: false, theme: "dark" }, null, 2),
+    JSON.stringify({ quietStartup: false, theme: "dark", fullscreenWheelScrollLines: 3 }, null, 2),
     "utf8",
   );
   chmodSync(agentDir, 0o700);
@@ -1378,7 +1386,7 @@ async function launchMito(
     rows,
   );
   try {
-    await sess.waitForText("local/mock-model", 8000);
+    await sess.waitForText(cols < 30 ? "local/mock-mod" : "local/mock-model", 8000);
     await sess.waitForStable(80, 1000);
     return sess;
   } catch (err) {
@@ -3294,6 +3302,407 @@ async function main() {
       await draft(s, "");
       assert(mock.requests.length === 1, "canceling nested prompts sent a request");
     });
+    const click = (s: PtySession, x: number, y: number) =>
+      s.write(sgrMouse(0, x, y) + sgrMouse(0, x, y, true));
+
+    const assertSyncFrames = (s: PtySession, offset: number) => {
+      const frames = [...s.vt.rawLog.slice(offset).matchAll(/\x1b\[\?2026([hl])/g)];
+      assert(frames.length >= 2 && frames.length % 2 === 0, "missing synchronized output boundary");
+      assert(frames.every((frame, i) => frame[1] === (i % 2 === 0 ? "h" : "l")),
+        "nested synchronized frame or unmatched frame close");
+    };
+
+    await live("parity3.mouse.prompt_single_line", async (s) => {
+      await s.write("hello");
+      await draft(s, "hello", 8);
+      await click(s, 5, rowOf(s, "> hello"));
+      await draft(s, "hello", 5);
+      await s.write("X");
+      await exactPrompt(s, "heXllo");
+    });
+
+    await live("parity3.mouse.prompt_wide_cells", async (s) => {
+      await s.write("a東京👩‍💻z");
+      await draft(s, "a東京👩‍💻z", 11);
+      await click(s, 9, rowOf(s, "> a東京"));
+      await draft(s, "a東京👩‍💻z", 8);
+      await s.write("X");
+      await click(s, 11, rowOf(s, "> a東京"));
+      await draft(s, "a東京X👩‍💻z", 11);
+      await s.write("Y");
+      await exactPrompt(s, "a東京X👩‍💻Yz");
+    });
+
+    await live("parity3.mouse.prompt_wrapped_wide_line", async (s) => {
+      const prefix = "a".repeat(24);
+      const second = "界".repeat(4) + "👩‍💻Z";
+      await s.write(prefix + second + KEY.SHIFT_ENTER + "tail");
+      const y = await s.waitForText(second).then(() => rowOf(s, second));
+      assert(y === rowOf(s, prefix) + 1, "wide continuation was split or misplaced");
+      await click(s, 13, y);
+      await s.waitForPredicate(() => s.vt.cx === 13 && s.vt.cy === y, "cursor after wrapped emoji");
+      await s.write("!");
+      await exactPrompt(s, prefix + "界".repeat(4) + "👩‍💻!Z\ntail");
+    }, 28, 24);
+
+    await live("parity3.mouse.prompt_window_and_drag_copy", async (s) => {
+      const text = ["zero", "first", "second", "third", "fourth", "a界👩‍💻z", "tail"].join("\n");
+      await s.write(KEY.PASTE_START + text + KEY.PASTE_END);
+      await s.waitForText("↑ 2 more");
+      const y = rowOf(s, "a界👩‍💻z");
+      const start = s.vt.rawLog.length;
+      await s.write(sgrMouse(0, 4, y) + sgrMouse(32, 7, y) + sgrMouse(3, 7, y, true));
+      const copy = "\x1b]52;c;" + Buffer.from("界👩‍💻").toString("base64") + "\x07";
+      await s.waitForPredicate(() => s.vt.rawLog.slice(start).includes(copy), "grapheme-snapped OSC 52 selection");
+      const highlighted = () => s.vt.grid[y].filter((cell) => cell.reverse && cell.width > 0).map((cell) => cell.ch).join("");
+      assert(highlighted() === "界👩‍💻", "reverse video did not mark exactly the copied graphemes");
+      await s.write("!");
+      await s.waitForText("tail!");
+      await exactPrompt(s, text + "!");
+    }, 62, 15);
+
+    await live("parity3.mouse.selection_without_automatic_copy", async (s) => {
+      await s.write("hello world");
+      await draft(s, "hello world");
+      const y = rowOf(s, "> hello world");
+      const rawOffset = s.vt.rawLog.length;
+      await s.write(sgrMouse(0, 3, y) + sgrMouse(32, 7, y) + sgrMouse(0, 7, y, true));
+      await s.waitForPredicate(() => s.vt.grid[y].slice(3, 8).every((cell) => cell.reverse),
+        "selection remains visible when automatic copy is disabled");
+      assert(!s.vt.rawLog.slice(rawOffset).includes("\x1b]52;"), "automatic clipboard copy was enabled");
+      await s.write(KEY.CTRL_C);
+      const copy = "\x1b]52;c;" + Buffer.from("hello").toString("base64") + "\x07";
+      await s.waitForPredicate(() => s.vt.rawLog.slice(rawOffset).includes(copy), "manual copy of the selected text");
+      await exactPrompt(s, "hello world");
+    }, 80, 26, (env) => {
+      writeFileSync(join(env.agentDir, "settings.json"), JSON.stringify({
+        theme: "dark", fullscreenCopyOnSelect: false,
+      }));
+    });
+
+    await live("parity3.mouse.thinking", async (s) => {
+      await openSelector(s, "/thinking", "Thinking Level");
+      const y = s.vt.lines().findIndex((line) => /^ +low +$/.test(line));
+      assert(y >= 0, "low thinking choice is missing");
+      await s.write(sgrMouse(0, 7, y));
+      await s.waitForPredicate(() => /^  → +low +$/.test(s.vt.lines()[y]), "pressed thinking choice");
+      await s.write(sgrMouse(0, 7, y, true));
+      await s.waitForNoText("── Thinking Level ─");
+      await exactPromptAfterTyping(s, "Use the selected thinking level");
+      assert(mock.requests[0].body.reasoning_effort === "low", "clicked thinking level did not reach the model");
+    });
+
+    await live("parity3.mouse.scoped_models", async (s) => {
+      await openSelector(s, "/scoped-models", "Scoped Models (Ctrl+P)");
+      await s.write("mock-fast");
+      const getRow = () => s.vt.lines().find((line) => line.startsWith("  →") && line.includes("mock-fast"));
+      await s.waitForPredicate(() => !!getRow(), "scoped model search result");
+      const before = getRow()!;
+      await clickRow(s, before.trim());
+      await s.waitForPredicate(() => !!getRow() && getRow() !== before, "clicked model checkbox changed");
+      await s.write(KEY.ESC);
+      await s.waitForNoText("── Scoped Models");
+    });
+
+    await live("parity3.mouse.resume_session", async (s) => {
+      mock.pushTurn({ text: "Saved reply for resume" });
+      await exactPromptAfterTyping(s, "Saved question for resume");
+      await s.waitForText("↑55");
+      await s.waitForIdlePrompt();
+      await s.waitForStable();
+      await s.write("/name Clickable Session");
+      await draft(s, "/name Clickable Session");
+      await s.write(KEY.ENTER);
+      await s.waitForText("Session name set to: Clickable Session");
+      await s.write("/new" + KEY.ENTER);
+      await s.waitForNoText("Saved reply for resume");
+      await openSelector(s, "/resume", "Resume Session (Current Folder)");
+      await clickRow(s, "Clickable Session");
+      await s.waitForNoText("── Resume Session");
+      await s.waitForText("Saved reply for resume");
+    });
+
+    await live("parity3.mouse.fork_session", async (s) => {
+      mock.pushTurn({ text: "First fork answer" });
+      await exactPromptAfterTyping(s, "First fork question");
+      await s.waitForText("↑55");
+      await s.waitForIdlePrompt();
+      await s.waitForStable();
+      mock.pushTurn({ text: "Second fork answer" });
+      await s.write("Second fork question");
+      await draft(s, "Second fork question");
+      await s.write(KEY.ENTER);
+      await s.waitForText("Second fork answer");
+      await s.waitForIdlePrompt();
+      await openSelector(s, "/fork", "Fork Session");
+      const y = s.vt.lines().findIndex((line) => /^ {4}First fork question +$/.test(line));
+      const target = y >= 0 ? y : s.vt.lines().findIndex((line) => /^  → First fork question +$/.test(line));
+      assert(target >= 0, "first fork row is missing");
+      await click(s, 9, target);
+      await s.waitForText("Forked into new session");
+      await s.waitForNoText("Second fork answer");
+    });
+
+    await live("parity3.mouse.login", async (s) => {
+      await openSelector(s, "/login", "Provider Login");
+      await s.write("local");
+      await clickRow(s, "local [API key]");
+      await s.waitForText("── Login: local ─");
+      await s.write("test-credential");
+      await s.waitForText("••••");
+      assert(!s.vt.rawLog.includes("test-credential"), "login showed the typed key");
+    });
+
+    await live("parity3.mouse.logout", async (s, env) => {
+      await openSelector(s, "/logout", "Provider Logout");
+      await clickRow(s, "local [local]");
+      await s.waitForText("Logged out of local");
+      assert(!Object.hasOwn(JSON.parse(readFileSync(join(env.agentDir, "auth.json"), "utf8")), "local"),
+        "clicked logout left the stored credential");
+    }, 80, 26, (env) => {
+      writeFileSync(join(env.agentDir, "auth.json"), JSON.stringify({
+        fixture: { type: "api_key", key: "other-test-key" },
+        local: { type: "api_key", key: "test-key" },
+      }), { mode: 0o600 });
+    });
+
+    await live("parity3.autocomplete.indented_model_argument", async (s) => {
+      await s.write("  /model mock-f");
+      await selected(s, "local/mock-fast");
+      await s.write(KEY.TAB);
+      const completed = "  /model local/mock-fast";
+      await draft(s, completed, 3 + completed.length);
+      assert(mock.requests.length === 0, "Tab executed the command");
+      await s.write(KEY.ENTER);
+      await s.waitForText("Switched model to local/mock-fast");
+      await exactPromptAfterTyping(s, "Use the completed model argument");
+      assert(mock.requests[0].model === "mock-fast", "completed model argument was ignored");
+    });
+
+    for (const [kind, input, expected, file] of [
+      ["leading_hyphens", "Attach @--in", "Attach @--input.txt", "--input.txt"],
+      ["regex_metacharacters", "Attach @report[2]+", "Attach @report[2]+.txt", "report[2]+.txt"],
+      ["cjk_filename", "Attach @東京@", "Attach @東京@案.md", "東京@案.md"],
+      ["symlink_file", "Attach @alias", "Attach @alias.txt", "alias.txt"],
+      ["symlink_directory", "read linkdir/ins", "read linkdir/inside.txt", "linkdir/inside.txt"],
+    ] as const) {
+      await live("parity3.autocomplete." + kind, async (s) => {
+        await s.write(input + KEY.TAB);
+        const suffix = input.startsWith("Attach ") ? " " : "";
+        await draft(s, expected, 3 + strDisplayWidth(expected + suffix));
+        await exactPrompt(s, expected + suffix);
+      }, 78, 24, (env) => {
+        if (kind === "symlink_file") {
+          symlinkSync("README.md", join(env.cwd, file));
+        } else if (kind === "symlink_directory") {
+          const outside = join(env.root, "external");
+          mkdirSync(outside);
+          writeFileSync(join(outside, "inside.txt"), "Linked directory fixture\n");
+          symlinkSync(outside, join(env.cwd, "linkdir"), "dir");
+        } else {
+          writeFileSync(join(env.cwd, file), "Path completion fixture\n");
+        }
+      });
+    }
+
+    const makeSymlinkDirectory = (env: IsolatedEnv) => {
+      const outside = join(env.root, "external");
+      mkdirSync(outside);
+      writeFileSync(join(outside, "shared-note.txt"), "Linked directory fixture\n");
+      mkdirSync(join(env.cwd, "ordinary"));
+      writeFileSync(join(env.cwd, "ordinary", "shared-note.txt"), "Ordinary directory fixture\n");
+      symlinkSync(outside, join(env.cwd, "linkdir"), "dir");
+    };
+
+    await live("parity3.autocomplete.fuzzy_follows_symlink_directory", async (s) => {
+      await s.write("Attach @shared");
+      await s.waitForText("ordinary/shared-note.txt");
+      await s.waitForText("linkdir/shared-note.txt");
+      await s.write(KEY.ESC + KEY.CTRL_U + "@linkdir/shared" + KEY.TAB);
+      await draft(s, "@linkdir/shared-note.txt");
+      await exactPrompt(s, "@linkdir/shared-note.txt ");
+    }, 82, 26, makeSymlinkDirectory);
+
+    await live("parity3.autocomplete.symlink_directory_by_name", async (s) => {
+      await s.write("Attach @linkdir");
+      await s.waitForText("linkdir/");
+      await s.write(KEY.TAB);
+      await draft(s, "Attach @linkdir/", 3 + "Attach @linkdir/".length);
+      await s.write("shared" + KEY.TAB);
+      await draft(s, "Attach @linkdir/shared-note.txt");
+      await exactPrompt(s, "Attach @linkdir/shared-note.txt ");
+    }, 82, 26, makeSymlinkDirectory);
+
+    const wheelHistory = Array.from({ length: 75 }, (_, i) => "VIEW_" + String(i).padStart(2, "0")).join("\n");
+
+    await live("parity3.viewport.wheel_setting_changes_distance", async (s) => {
+      await openSelector(s, "/settings", "Settings");
+      await s.write("wheel");
+      await clickRow(s, "Fullscreen wheel scrolling  3");
+      await s.waitForText("Fullscreen wheel scrolling  5");
+      await s.write(KEY.ESC);
+      await s.waitForNoText("── Settings ─");
+      mock.pushTurn({ text: wheelHistory });
+      await exactPromptAfterTyping(s, "Check fixed wheel distance");
+      await s.waitForText("VIEW_74");
+      await s.write(sgrMouse(64, 8, 8).repeat(2));
+      await s.waitForText("↑ 10 lines");
+      await s.write(sgrMouse(65, 8, 8));
+      await s.waitForText("↑ 5 lines");
+      await s.write(sgrMouse(72, 8, 8));
+      await s.waitForText("↑ 30 lines");
+    });
+
+    await live("parity3.viewport.auto_wheel_burst_and_direction", async (s) => {
+      await openSelector(s, "/settings", "Settings");
+      await s.write("wheel");
+      await s.waitForText("Fullscreen wheel scrolling  3");
+      await s.write(KEY.ENTER.repeat(3));
+      await s.waitForText("Fullscreen wheel scrolling  auto");
+      await s.write(KEY.ESC);
+      await s.waitForNoText("── Settings ─");
+      mock.pushTurn({ text: wheelHistory });
+      await exactPromptAfterTyping(s, "Check automatic wheel distance");
+      await s.waitForText("VIEW_74");
+      await s.write(sgrMouse(64, 8, 8).repeat(4));
+      await s.waitForText("↑ 4 lines");
+      await s.write(sgrMouse(65, 8, 8));
+      await s.waitForText("↑ 3 lines");
+      await sleep(230);
+      await s.write(sgrMouse(65, 8, 8));
+      await s.waitForText("↑ 2 lines");
+    });
+
+    await live("parity3.viewport.auto_wheel_accelerates", async (s) => {
+      mock.pushTurn({ text: wheelHistory });
+      await exactPromptAfterTyping(s, "Check a fast wheel gesture");
+      await s.waitForText("VIEW_74");
+      await s.write(sgrMouse(64, 8, 8));
+      await sleep(35);
+      await s.write(sgrMouse(64, 8, 8));
+      await s.waitForPredicate(() => /↑ [3-7] lines/.test(s.vt.screenText()), "second notch accelerated");
+    }, 82, 26, (env) => {
+      writeFileSync(join(env.agentDir, "settings.json"), JSON.stringify({ theme: "dark" }));
+    });
+
+    await live("parity3.viewport.page_jump_and_resume_stream", async (s) => {
+      const rawOffset = s.vt.rawLog.length;
+      mock.pushTurn({ chunks: [wheelHistory, "\nSTREAM_CHUNK_TWO", "\nSTREAM_CHUNK_THREE"], chunkDelayMs: 900 });
+      await exactPromptAfterTyping(s, "Stream a scrollable answer");
+      await s.waitForText("VIEW_74");
+      await s.write(KEY.PGUP);
+      await s.waitForText("↑ 13 lines");
+      const anchor = s.vt.screenText().match(/VIEW_\d+/)?.[0];
+      assert(anchor && anchor !== "VIEW_74", "PageUp did not leave the tail");
+      await s.waitForText("↑ 14 lines");
+      await s.waitForText(anchor);
+      await s.waitForNoText("STREAM_CHUNK_TWO");
+      await s.write("\x1b[1;5F");
+      await s.waitForText("STREAM_CHUNK_TWO");
+      await s.waitForText("STREAM_CHUNK_THREE");
+      await s.waitForText("↑55");
+      await s.waitForStable();
+      assertSyncFrames(s, rawOffset);
+    }, 66, 22);
+
+    for (const [kind, cols] of [["read", 30], ["edit", 34]] as const) {
+      await live("parity3.viewport.narrow_tool_" + kind, async (s, env) => {
+        const old = "BEFORE_" + "界👩‍💻abcdefghij".repeat(4) + "_OLD";
+        const replacement = "AFTER_" + "界👩‍💻abcdefghij".repeat(4) + "_NEW";
+        writeFileSync(join(env.cwd, "wide.txt"), old + "\n");
+        const args = kind === "read" ? { path: "wide.txt" } : {
+          path: "wide.txt", edits: [{ oldText: old, newText: replacement }],
+        };
+        mock.pushTurn({ toolCalls: [{ id: "wide_tool", name: kind, args }] });
+        mock.pushTurn({ text: "WIDE_TOOL_DONE" });
+        await exactPromptAfterTyping(s, "Render long tool output");
+        await s.waitForText("WIDE_TOOL_DONE");
+        await s.waitForIdlePrompt();
+        await s.waitForStable();
+        await s.write("\x0f");
+        await s.waitForText(kind === "read" ? "BEFORE_" : "AFTER_");
+        const hasPart = (part: string) => s.vt.lines().some((row) => row.includes(part));
+        assert(hasPart(kind === "read" ? "_OLD" : "_NEW"), "last wrapped tool characters are missing");
+        if (kind === "edit") {
+          assert(readFileSync(join(env.cwd, "wide.txt"), "utf8") === replacement + "\n", "edit fixture did not execute");
+          assert(hasPart("BEFORE_") && hasPart("_OLD"), "removed diff row was lost when wrapping");
+        }
+      }, cols, 38);
+    }
+
+    await live("parity3.render.ansi_osc8_wide_wrap", async (s) => {
+      const label = "Link" + "界👩‍💻abcdefghij".repeat(6);
+      const url = "https://example.test/width";
+      const rawOffset = s.vt.rawLog.length;
+      await markdownTurn(s, "[**" + label + "**](" + url + ")\n\nNormal tail");
+      const linked = s.vt.grid.flatMap((row) => row.filter((cell) => cell.link === url && cell.width > 0));
+      assert(linked.map((cell) => cell.ch).join("") === label, "wide linked label was clipped or split");
+      assert(linked.every((cell) => cell.bold), "ANSI styling was lost on a wrapped hyperlink");
+      const tail = s.vt.grid[rowOf(s, "Normal tail")];
+      assert(tail.every((cell) => !cell.link && !cell.bold), "link or styling leaked to unstyled text");
+      await s.waitForStable();
+      assertSyncFrames(s, rawOffset);
+    }, 33, 24, hyperlinkEnv);
+
+    await live("parity3.render.overlay_truncates_mixed_width", async (s) => {
+      const prefix = "Named ";
+      const prompt = prefix + "東京👩‍💻".repeat(9);
+      await exactPromptAfterTyping(s, prompt);
+      await s.waitForText("↑55");
+      await s.waitForIdlePrompt();
+      await s.waitForStable();
+      await openSelector(s, "/resume", "Resume Session (Current Folder)");
+      await s.waitForText(prefix);
+      await reflow(s, 23, 10, "Resume Session");
+      const y = s.vt.lines().findIndex((line) => line.startsWith("  →") && line.includes(prefix));
+      assert(y >= 0, "mixed-width row disappeared after overlay clamping");
+      assert(s.vt.lines()[y].trimEnd() === "  → Named 東京👩‍💻東京",
+        "overlay skipped or split a wide grapheme instead of keeping the contiguous prefix");
+      await s.write(KEY.ESC);
+      await s.waitForNoText("── Resume Session");
+    });
+
+    await live("parity3.render.thinking_overlay_height_clamp", async (s) => {
+      await openSelector(s, "/thinking", "Thinking Level");
+      await reflow(s, 23, 8, "Thinking Level");
+      assert(s.vt.lines().some((line) => /^  → +.*\S/.test(line)),
+        "selected thinking row disappeared at minimum overlay height");
+      await s.write(KEY.DOWN.repeat(4));
+      await s.waitForPredicate(() => s.vt.lines().some((line) => /^  → +high +$/.test(line)),
+        "scrolled selection stays visible");
+      await clickRow(s, "→   high");
+      await exactPromptAfterTyping(s, "Check high thinking");
+      assert(mock.requests[0].body.reasoning_effort === "high", "resized click selected a hidden row");
+    });
+
+    for (const [kind, initial, keys, expected] of [
+      ["ctrl_u_multiline", "line1\nline2\nline3", KEY.CTRL_U.repeat(5), "line1\nline2\nline3"],
+      ["ctrl_w_coalesces", "one two three", KEY.CTRL_W.repeat(3), "one two three"],
+      ["alt_backspace", "one two three", "\x1b\x7f".repeat(3), "one two three"],
+      ["ctrl_k_newline", "ab\ncd", KEY.UP + KEY.CTRL_E + KEY.CTRL_K.repeat(2), "ab\ncd"],
+    ] as const) {
+      await live("parity3.editor.kill_ring_" + kind, async (s) => {
+        await s.write(KEY.PASTE_START + initial + KEY.PASTE_END);
+        await s.waitForText(initial.split("\n").at(-1)!);
+        await s.write(keys);
+        if (kind === "ctrl_k_newline") await draft(s, "ab");
+        else await draft(s, "");
+        await s.write(KEY.CTRL_Y);
+        await s.waitForText(expected.split("\n").at(-1)!);
+        await exactPrompt(s, expected);
+      });
+    }
+
+    await live("parity3.editor.alt_word_navigation_cjk", async (s) => {
+      await s.write("hi 東京！！ ok");
+      await draft(s, "hi 東京！！ ok", 17);
+      await s.write(KEY.ALT_B.repeat(3));
+      await draft(s, "hi 東京！！ ok", 6);
+      await s.write(KEY.ALT_F.repeat(2) + "X");
+      await draft(s, "hi 東京！！X ok");
+      await exactPrompt(s, "hi 東京！！X ok");
+    });
+
   } finally {
     mock.stop();
   }
