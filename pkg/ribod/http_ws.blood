@@ -839,13 +839,35 @@ pub fn snapshot_environments_json(thread_orch: marrow.mito_threads.ThreadOrchest
     }
 }
 
-priv fn readable_things_json(things: [marrow.ribo_things.Thing], sess: ChordSession,
-    admission: marrow.ribo_things.RoamAdmission, conversations_only: bool = false) -> str {
+priv fn conversation_access(store: marrow.ribo_chord.ChordStore, place: str) -> Option<std.json.Value>
+    needs { marrow.cyto_sqlite.SqlSys } {
+    let .Ok(.Some(p)) = try marrow.ribo_things.get_place(store, place) else { return .None }
+    let now = "CAST(unixepoch('subsec') * 1000 AS INTEGER)"
+    let raw = web_lookup(store.db, "SELECT json_object('private',json('${p.is_private}'),
+        'count',(SELECT count(*) FROM roam_arch_roles WHERE at_id=?1 AND source_key='share'
+            AND archived_at=0 AND (expires_at_ms=0 OR expires_at_ms>$now)),
+        'elevated',(SELECT count(*) FROM elev_elevations WHERE party_key='worker/'||?1
+            AND archived_at=0 AND (until_ms=0 OR until_ms>$now)))", place)
+        ?? "{\"private\":${p.is_private},\"count\":0,\"elevated\":0}"
+    (try std.json.decode<std.json.Value>(raw)).ok()
+}
+
+priv fn readable_things_json(store: marrow.ribo_chord.ChordStore, things: [marrow.ribo_things.Thing], sess: ChordSession,
+    admission: marrow.ribo_things.RoamAdmission, conversations_only: bool = false) -> str needs { marrow.cyto_sqlite.SqlSys } {
     let vals: Vec<std.json.Value> = []
+    let access = Map.new<str, std.json.Value>()
     for thing in things {
         if conversations_only && thing.kind != .Conversation { continue }
         if admission.authorize_action(sess.principal, sess.channel, .ReadThing, .Some(thing.meta.place_id.clone())).is_ok() {
-            vals.push(thing.to_json())
+            let row = thing.to_json()
+            if thing.kind == .Conversation {
+                let place = thing.meta.place_id
+                if !access.contains(place) && conversation_access(store, place) is .Some(info) { access.insert(place.clone(), info) }
+                if access.lookup(place) is .Some(value) {
+                    row = marrow.ribo_chord.apply_op(row, .Set { path: [.Key { name: "access" }], value }) ?? row
+                }
+            }
+            vals.push(move row)
         }
     }
     let arr: std.json.Value = .List { items: move vals.items }
@@ -877,7 +899,7 @@ priv fn snapshot_json_for_contract(
     }
     if canon == "things" || canon == "chat" {
         let things = (try marrow.ribo_things.list_things(store, false)).ok() ?? []
-        return readable_things_json(things.view_of(), sess, admission, canon == "chat")
+        return readable_things_json(store, things.view_of(), sess, admission, canon == "chat")
     }
     if canon == "threads" {
         return snapshot_threads_json(thread_orch)
@@ -1234,7 +1256,19 @@ priv fn fence_relay_call(mut host: DaemonHost, i: u64, call_id: u64) {
     }
 }
 
-priv fn retire_relay_hold(mut host: DaemonHost, i: u64, hold: u64, mut frames: Vec<marrow.ribo_chord.RelayForward>) {
+priv fn reject_waiting_calls(mut host: DaemonHost, i: u64, hold: u64, error: str,
+    mut frames: Vec<marrow.ribo_chord.RelayForward>) {
+    if !host.peers[i].waiting.any(|queued| queued.frame is .Call { hold: id, .. } && id == hold) { return }
+    flush_local(mut host, i, mut frames)
+    for queued in move std.mem.replace(mut host.peers[i].waiting, []) {
+        if queued.frame is .Call { hold: id, call_id, .. } && id == hold {
+            frames.push(marrow.ribo_chord.RelayForward { target_link: host.peers[i].flow.link_id,
+                env: marrow.ribo_chord.WireEnvelope.plain(.Error { call_id, error_json: error.clone() }) })
+        } else { host.peers[i].waiting.push(move queued) }
+    }
+}
+
+priv fn retire_relay_hold(mut host: DaemonHost, i: u64, hold: u64, error: str, mut frames: Vec<marrow.ribo_chord.RelayForward>) {
     let _ = host.peers[i].holds.remove(hold)
     for id in host.peers[i].abort_acks.keys_view().to_vec() {
         if host.peers[i].abort_acks.lookup(id) is .Some((_, prev)) && prev == hold {
@@ -1246,15 +1280,7 @@ priv fn retire_relay_hold(mut host: DaemonHost, i: u64, hold: u64, mut frames: V
     let _ = host.peers[i].requests.remove(hold)
     let _ = host.peers[i].late.remove(hold)
     let _ = host.peers[i].failures.remove(hold)
-    if host.peers[i].waiting.any(|queued| queued.frame is .Call { hold: id, .. } && id == hold) {
-        flush_local(mut host, i, mut frames)
-    }
-    for queued in move std.mem.replace(mut host.peers[i].waiting, []) {
-        if queued.frame is .Call { hold: id, call_id, .. } && id == hold {
-            frames.push(marrow.ribo_chord.RelayForward { target_link: host.peers[i].flow.link_id,
-                env: marrow.ribo_chord.WireEnvelope.plain(web_failure(call_id, "Released")) })
-        } else { host.peers[i].waiting.push(move queued) }
-    }
+    reject_waiting_calls(mut host, i, hold, error, mut frames)
     let origin = host.peers[i].flow.origin
     for call_id in host.peers[i].calls.keys_view().to_vec() {
         let (owner, held) = host.peers[i].calls.lookup(call_id) ?? continue
@@ -1369,7 +1395,7 @@ priv fn dispatch_relay(mut host: DaemonHost, i: u64, sender: u64, worker: u64, e
                             }
                         }
                         .Follow { hold, .. } => host.peers[i].follow_bytes.insert(hold, bytes)
-                        .Release { hold } => retire_relay_hold(mut host, i, hold, mut frames)
+                        .Release { hold } => retire_relay_hold(mut host, i, hold, roam_error("unavailable", "Released"), mut frames)
                         .Call { hold, call_id, .. } => {
                             host.peers[i].calls.insert(call_id, (frame.target_link, hold))
                             if peer_index(host, frame.target_link) is .Some(w) && host.peers[w].role is .Worker { session }
@@ -1384,7 +1410,9 @@ priv fn dispatch_relay(mut host: DaemonHost, i: u64, sender: u64, worker: u64, e
                     match frame.env.frame {
                         // The router authenticated the worker and consumed the route
                         // when forwarding Gone. A synthetic Release can no longer find it.
-                        .Gone { hold, .. } => retire_relay_hold(mut host, i, hold, mut frames)
+                        .Gone { hold, error_json } => retire_relay_hold(mut host, i, hold, error_json, mut frames)
+                        .Loading { hold } => reject_waiting_calls(mut host, i, hold,
+                            roam_error("unavailable", "Hold is rebinding"), mut frames)
                         .Bound { holds } => {
                             host.peers[i].state_tickets += 1
                             for entry in holds { let _ = host.peers[i].failures.remove(entry.hold) }
@@ -1470,6 +1498,18 @@ priv fn emit_local(mut host: DaemonHost, i: u64, move state: marrow.ribo_chord.F
     }
 }
 
+priv fn flush_pending_states(mut host: DaemonHost, i: u64, mut frames: Vec<marrow.ribo_chord.RelayForward>) {
+    let link = host.peers[i].flow.link_id
+    for pending in move std.mem.replace(mut host.peers[i].pending_states, []) {
+        if !relay_ack_room(mut host, i, 1) { return }
+        host.peers[i].state_tickets += 1
+        for emission in move host.peers[i].flow.send_initial_bound(0) {
+            if emission is .SendState { .. } { emit_local(mut host, i, move emission, mut frames) }
+        }
+        frames.push(marrow.ribo_chord.RelayForward { target_link: link, env: move pending })
+    }
+}
+
 priv fn flush_local(mut host: DaemonHost, i: u64, mut frames: Vec<marrow.ribo_chord.RelayForward>) {
     if !host.peers[i].flow.has_waiting() || !relay_ack_room(mut host, i, 1) { return }
     if host.peers[i].flow.flush_before_reply() is .Some(state) {
@@ -1484,8 +1524,13 @@ priv fn local_delivery(mut host: DaemonHost, link: u64, env: marrow.ribo_chord.W
     mut frames: Vec<marrow.ribo_chord.RelayForward>) {
     if host.failed_links.contains(link) { return }
     if peer_index(host, link) is .Some(i) {
-        if (env.frame is .State { .. } && host.peers[i].flow.in_flight >= marrow.ribo_chord.FLOW_WINDOW)
-            || (!host.peers[i].pending_states.is_empty() && (env.frame is .Result { .. } || env.frame is .Error { .. })) {
+        // Initial Bound and replies must follow every preceding local
+        // commit even when the two ordinary State credits are outstanding.
+        if !host.peers[i].pending_states.is_empty() && (env.frame is .Bound { .. }
+            || env.frame is .Result { .. } || env.frame is .Error { .. }) {
+            flush_pending_states(mut host, i, mut frames)
+        }
+        if env.frame is .State { .. } && host.peers[i].flow.in_flight >= marrow.ribo_chord.FLOW_WINDOW {
             if host.peers[i].pending_states.len() >= RELAY_ACK_LIMIT { let _ = host.failed_links.insert(link) }
             else { host.peers[i].pending_states.push(env.clone()) }
             return
@@ -1587,15 +1632,28 @@ priv fn route_request(mut host: DaemonHost, db: marrow.cyto_sqlite.Db, i: u64, s
             if host.peers[j].flow.origin == origin { break j }
         } else { return true }
         match env.frame {
-            .Failed { hold, error_json, .. } => {
-                // Failed is not handled by RelayRouter yet. Apply the same
-                // worker/hold fence as Loading and Gone.
-                if host.peers[dst].holds.lookup(hold) == .Some(link) {
-                    host.peers[dst].failures.insert(hold, error_json.clone())
-                    flush_local(mut host, dst, mut out.deliveries)
+            .Failed { hold, cause_kind, error_json, .. } => {
+                if host.peers[dst].holds.lookup(hold) != .Some(link) { return true }
+                let routed = dispatch_relay(mut host, dst, link, 0, env)
+                host.peers[dst].failures.insert(hold, error_json.clone())
+                flush_local(mut host, dst, mut out.deliveries)
+                let error = if cause_kind == .Denied {
+                    let msg = match try marrow.ribo_chord.decode_wire_error(error_json) {
+                        .Ok(.Chord { message, .. }) | .Ok(.Plugin { message, .. }) => message
+                        .Err(_) => "access revoked"
+                    }
+                    marrow.ribo_chord.encode_wire_error(marrow.ribo_chord.wire_error_from_chord(
+                        "forbidden", .Some("revoked"), "hold $hold: $msg"))
+                } else { error_json.clone() }
+                reject_waiting_calls(mut host, dst, hold, error, mut out.deliveries)
+                if routed.is_empty() {
+                    // Older router versions do not forward Failed. The exact
+                    // owner check above is also required for those workers.
                     let reply = env.clone()
                     reply.origin = .None
                     out.deliveries.push(marrow.ribo_chord.RelayForward { target_link: host.peers[dst].flow.link_id, env: move reply })
+                } else {
+                    for frame in move routed { out.deliveries.push(move frame) }
                 }
             }
             .Bound { .. } | .State { .. } | .Loading { .. } | .Event { .. } | .Gone { .. } | .Result { .. } | .Error { .. } =>
@@ -1692,7 +1750,7 @@ priv fn route_request(mut host: DaemonHost, db: marrow.cyto_sqlite.Db, i: u64, s
             if !host.peers[i].holds.contains(hold) { return false }
             let late = host.peers[i].late.contains(hold)
             for frame in move dispatch_relay(mut host, i, link, 0, env) {
-                if late && frame.env.origin.is_some() { continue }
+                if late && frame.is_hold_control(hold) { continue }
                 out.deliveries.push(move frame)
             }
         }
@@ -1743,7 +1801,7 @@ pub fn handle_chord_wire_envelope(
     mut admission: marrow.ribo_things.RoamAdmission,
     now_ms: i64
 ) -> ChordDispatchOutput
-    needs { marrow.ribo_client.PosixNet,
+    needs { marrow.ribo_client.PosixNet, marrow.ribo_client.SshEnvPosix,
         marrow.cyto_sqlite.SqlSys,
         marrow.sys.PiSysFfi,
         marrow.mito_ai.LlmTransport,
@@ -1774,7 +1832,9 @@ pub fn handle_chord_wire_envelope(
     }
     match env.frame {
         .Error { error_json, .. } | .Failed { error_json, .. } | .Gone { error_json, .. } => {
-            if (try marrow.ribo_chord.decode_wire_error(error_json)).is_err() {
+            // The binary codec already checked the envelope shape. Only a
+            // routed reply needs semantic decoding by the receiving host.
+            if env.origin.is_some() && (try marrow.ribo_chord.decode_wire_error(error_json)).is_err() {
                 let _ = daemon_host.failed_links.insert(sess.link_id)
                 return out
             }
@@ -1850,6 +1910,19 @@ pub fn handle_chord_wire_envelope(
                         error_json: roam_error("unsupported_contract", "Unsupported $contract_type version $version"),
                     }))
                     return out
+                }
+                if contract_type == "pi.things.workspace" {
+                    if follows is .Some(set) && set.members.any(|member| member >= 3u64) {
+                        let _ = daemon_host.failed_links.insert(sess.link_id)
+                        return out
+                    }
+                    if json_opt_str_field(web_params ?? "{}", "workspace").is_none() {
+                        out.replies.push(wrap_envelope(origin_opt, .Failed {
+                            hold, cause_kind: .Broken, retry_in_ms: .None,
+                            error_json: roam_error("invalid_request", "Invalid workspace parameters"),
+                        }))
+                        return out
+                    }
                 }
                 if contract_type == "pi.files.folder" && !web_folder_slot_available(sess) {
                     out.replies.push(wrap_envelope(origin_opt, .Failed {
@@ -1947,6 +2020,9 @@ pub fn handle_chord_wire_envelope(
                     }))
                     return out
                 }
+                if contract_type == "pi.things.default-app" && admission.effective_role(sess.principal, .None) == .Owner {
+                    initial.granted = [0u64, 1u64]
+                }
                 host = move sub
                 projection = move live
                 negotiated = .Some(initial)
@@ -1987,6 +2063,10 @@ pub fn handle_chord_wire_envelope(
                 if sess.holds[hi].hold_id != hold || sess.holds[hi].web_origin != origin_opt { continue }
                 let params = sess.holds[hi].web_params ?? return out
                 let name = sess.holds[hi].contract_type.clone()
+                if name == "pi.things.workspace" && members.any(|member| member >= 3u64) {
+                    let _ = daemon_host.failed_links.insert(sess.link_id)
+                    return out
+                }
                 let list = std.mem.replace(mut sess.holds[hi].list, .None)
                 let values = if name == "pi.things.kinds" { Option.Some(daemon_host.kind_values.clone()) }
                     else { roam_values(name, params, sess, store, admission, data_dir, agent_cfg, home_dir, mut list, daemon_host.failures.server_failed.view_of(), .None, daemon_host.provider_attempts.lookup(sess.principal), daemon_host.off_plugins.view_of()) }
@@ -2023,7 +2103,10 @@ pub fn handle_chord_wire_envelope(
                 return out
             }
             let .Some(binding) = find_hold(sess.holds.view_of(), hold, origin_opt) else {
-                // An in-flight call can cross Release. Ignore unknown holds before decoding.
+                // Never inflate arguments for a call that crossed Release.
+                if origin_opt.is_none() && !old && sess.relay_role is .Client {
+                    out.replies.push(wrap_envelope(.None, web_failure(call_id, "Unbound hold")))
+                }
                 return out
             }
             let contract = binding.contract_type
@@ -2052,6 +2135,8 @@ pub fn handle_chord_wire_envelope(
                 } else if (contract == "pi.things.workspace" || contract == "pi.things.selection-list")
                     && workspace_role(store, sess, admission, web_id(binding.web_params ?? "{}")) != .Owner {
                     web_failure(call_id, "Workspace is no longer available")
+                } else if contract == "pi.things.workspace" && (method == 1u64 || method == 2u64) && roam_raw(body_str, "by").is_some() {
+                    web_failure(call_id, "The maker is determined by the authenticated caller")
                 } else if contract == "pi.control.plugins" && (method == 0u64 || method == 9u64) {
                     web_control_apply(mut daemon_host, store.db, admission.policy.plugins, db_path, call_id, method, body_str, mut out)
                 } else if contract == "pi.things.selection-list" {
@@ -2092,6 +2177,12 @@ pub fn handle_chord_wire_envelope(
                     }
                 }
                 if out.start_chat.is_some() { return out }
+                if out.web_changed && contract == "pi.things.workspace" && method == 0u64 {
+                    // Retire a restored ArchivedPlace in the same commit as the archive mutation.
+                    for change in move web_refresh(mut daemon_host, mut sess, store, admission, data_dir, agent_cfg, home_dir, true) {
+                        out.replies.push(move change)
+                    }
+                }
                 out.replies.push(wrap_envelope(origin_opt, move reply))
                 return out
             }
@@ -2448,6 +2539,14 @@ pub fn handle_chord_wire_envelope(
                                     out.cancel_thread_ids.push(tid)
                                 }
                             }
+                        } else if is_upload_method(pmethod) {
+                            if json_opt_str_field(res_json, "path") is .Some(path) && (try std.path.parent(path)) is .Ok(folder) {
+                                let _ = daemon_host.uploaded_folders.insert(folder)
+                                for change in move web_refresh(mut daemon_host, mut sess, store, admission, data_dir, agent_cfg, home_dir, false) {
+                                    out.replies.push(move change)
+                                }
+                                out.web_changed = true
+                            }
                         } else if pmethod == "environment.link" || pmethod == "environment.unlink" {
                             let esnap = snapshot_environments_json(thread_orch)
                             out.broadcasts.push(ContractBroadcast { contract_type: "environments", ops_json: esnap })
@@ -2626,7 +2725,7 @@ pub fn handle_chord_wire_envelope(
                 }
                 match list_res {
                     .Ok(things) => {
-                        let snapshot = readable_things_json(things.view_of(), sess, admission)
+                        let snapshot = readable_things_json(store, things.view_of(), sess, admission)
                         out.replies.push(wrap_envelope(
                             origin_opt,
                             .Result {

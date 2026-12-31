@@ -250,17 +250,42 @@ priv fn run_startup_recovery(
     }
 }
 
-priv fn poll_due_wakes_sqlite(
-    db_path: str,
-    mut wake_daemon: marrow.cyto_runtime.WakeDaemon,
-    mut coord: marrow.cyto_runtime.CommitCoordinator,
-    now_ms: i64
-) -> ()
-    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+priv fn recover_daemon_makes(db: marrow.cyto_sqlite.Db) -> bool needs { marrow.cyto_sqlite.SqlSys } {
+    if (try marrow.ribo_things.init_pending_makes_store(db)).is_err() || (try db.begin_immediate()).is_err() { return false }
+    let committed = false
+    defer { if !committed { db.rollback() } }
+    let .Ok(jobs) = try marrow.ribo_things.list_pending_makes(db) else { return false }
+    let targets: Vec<str> = []
+    let workspaces: Vec<str> = []
+    for job in jobs {
+        let .Ok(live) = try marrow.mito_threads.workspace_is_live(db, job.workspace_id) else { return false }
+        if live { workspaces.push(job.workspace_id.clone()) }
+        if job.is_workspace {
+            let .Ok(exists) = try marrow.mito_threads.workspace_is_live(db, job.target_id) else { return false }
+            if exists { targets.push(job.target_id.clone()) }
+        } else {
+            let .Ok(row) = try marrow.mito_threads.read_thing_row(db, job.target_id) else { return false }
+            if row is .Some(thing) && !thing.removed { targets.push(job.target_id.clone()) }
+        }
+    }
+    if !jobs.is_empty() && (try marrow.ribo_things.recover_pending_makes(db, targets.view_of(), workspaces.view_of())).is_err() { return false }
+    committed = (try db.commit()).is_ok()
+    committed
+}
+
+priv fn dispatch_due_wakes(db_path: str, mut h: marrow.cyto_runtime.DurableHarness, now_ms: i64)
+    -> (bool, Option<i64>) needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
     fails { marrow.cyto_store.StoreError }
 {
     provide { marrow.cyto_store.SqliteStoreLayer(db_path, "", now_ms) } {
-        let _ = (try wake_daemon.poll_due_timers(mut coord, now_ms, 32u64)).ok()
+        let deadline: Option<i64> = .None
+        let pass = try h.dispatch_host_timers(now_ms, .None, .Delegated, { _, at =>
+            deadline = at
+            .Ok(())
+        })
+        // The recovery pump reserves only startup generations. Live workers
+        // own their own retries, even when they share this store.
+        (pass is .Ok(work) && !work.ready.is_empty(), deadline)
     }
 }
 
@@ -300,7 +325,10 @@ pub fn RoamDaemon.start(options: DaemonOptions) -> RoamDaemon
     }
 
     // 1. Fail-closed `/etc/pi` policy check BEFORE touching sockets or `port.json`.
+    let policy_file = options.policy_path ?? "/etc/pi/pi.json"
+    let before = sc_snap_file(policy_file)
     let policy = load_startup_policy(options.policy_path)?
+    if before != sc_snap_file(policy_file) { fail .InvalidArg { msg: "Policy changed during startup. Try again." } }
 
     if options.radius_config is .Some(rcfg) {
         match try marrow.ribo_radius.validate_radius_config(rcfg) {
@@ -395,7 +423,10 @@ pub fn RoamDaemon.start(options: DaemonOptions) -> RoamDaemon
         }
     }
 
-    match try marrow.ribo_auth.init_sign_in_links_table(chord_store.db) {
+    match try {
+        marrow.ribo_auth.init_identities_table(chord_store.db)?
+        marrow.ribo_auth.init_sign_in_links_table(chord_store.db)?
+    } {
         .Ok(()) => {}
         .Err(e) => {
             marrow.ribo_chord.ChordStore.close(move chord_store)
@@ -417,7 +448,10 @@ pub fn RoamDaemon.start(options: DaemonOptions) -> RoamDaemon
         marrow.ribo_chord.ChordStore.close(move chord_store)
         fail .Threads { err: e }
     }
-    if (try marrow.ribo_auth.init_secrets_schema(chord_store.db)).is_err()
+    if !recover_daemon_makes(chord_store.db)
+        || (try marrow.ribo_auth.init_default_app_table(chord_store.db)).is_err()
+        || (try marrow.ribo_auth.offer_default_app(chord_store.db, "pi.home.app")).is_err()
+        || (try marrow.ribo_auth.init_secrets_schema(chord_store.db)).is_err()
         || (try marrow.ribo_auth.secrets_recover_writes(chord_store.db)).is_err()
         || !web_init_lists(chord_store, RoamNetFfi.wall_ms()) || !web_builtin_init(chord_store.db, options.data_dir, prompt_admin_entries(policy)) || tool_sets_init_db(chord_store.db).is_err()
         || (try subagents_init_db(chord_store.db)).is_err() || (try web_chat_init(chord_store.db)).is_err() || (try terminals_store_init(chord_store.db)).is_err() {
@@ -787,6 +821,12 @@ priv fn decode_link_frame(host: DaemonHost, sess: ChordSession, bytes: [u8]) -> 
             .Hold { address_kind, .. } if address_kind == "session" || address_kind == "parent" => return move raw
             .Call { hold, .. } | .Follow { hold, .. } => {
                 if peer_index(host, sess.link_id) is .Some(i) && host.peers[i].holds.contains(hold) { return move raw }
+                // A provider ignores unmatched calls from its parent. Plain
+                // client frames still require normal endpoint validation.
+                if kind == marrow.ribo_chord.KIND_CALL && sess.relay_role is .Parent
+                    && find_hold(sess.holds.view_of(), hold, raw.origin).is_none() {
+                    return move raw
+                }
             }
             _ => ()
         }
@@ -812,7 +852,7 @@ priv fn handle_ws_buffer(
     mut fx: PendingClientEffects,
     now_ms: i64
 ) -> bool
-    needs { marrow.ribo_client.PosixNet,
+    needs { marrow.ribo_client.PosixNet, marrow.ribo_client.SshEnvPosix,
         RoamNetFfi,
         marrow.ribo_ipc.ChordSockFfi,
         marrow.ribo_widgets.WidgetFfi,
@@ -973,7 +1013,7 @@ priv fn handle_http_client_event(
     mut fx: PendingClientEffects,
     now_ms: i64
 ) -> bool
-    needs { marrow.ribo_client.PosixNet,
+    needs { marrow.ribo_client.PosixNet, marrow.ribo_client.SshEnvPosix,
         RoamNetFfi,
         marrow.ribo_ipc.ChordSockFfi,
         marrow.ribo_widgets.WidgetFfi,
@@ -1143,7 +1183,7 @@ priv fn handle_chord_ipc_slot_readable(
     mut fx: PendingClientEffects,
     now_ms: i64
 ) -> bool
-    needs { marrow.ribo_client.PosixNet,
+    needs { marrow.ribo_client.PosixNet, marrow.ribo_client.SshEnvPosix,
         RoamNetFfi,
         marrow.ribo_ipc.ChordSockFfi,
         marrow.ribo_widgets.WidgetFfi,
@@ -1557,16 +1597,8 @@ priv fn apply_client_effects(mut d: RoamDaemon, fx: PendingClientEffects, now_ms
                 }
             }
             if !(marked is .Ok(true)) { ok = false; continue }
-            if !job.aborted_notified && !job.req.web_session {
-                let lid = job.link_id
-                let cid = job.call_id
-                let orig = job.origin
-                d.active_chats[ji].aborted_notified = true
-                if lid > 0u64 {
-                    send_envelope_to_link(mut d, lid, wrap_envelope(orig,
-                        .Error { call_id: cid, error_json: make_error_json("aborted", "turn aborted") }))
-                }
-            }
+            // The abort RPC acknowledges durable intent. Only the worker's
+            // terminal event completes the original call after executor cleanup.
         }
         // A restart can leave a retry on the wake heap with no active
         // worker. Include it in conversation aborts before acknowledging.
@@ -1894,7 +1926,7 @@ priv fn drain_active_chats(mut d: RoamDaemon, now_ms: i64) -> ()
                             if job.req.web_session { d.web_dirty = true }
                         }
                         .Delta { event, live_json: frame } => {
-                            if !job.aborted_notified {
+                            if !(job.abort_flag.with { a => a.load(.Acquire) }) {
                                 if job.req.subagent.is_some() {
                                     continue()
                                 }
@@ -1936,80 +1968,78 @@ priv fn drain_active_chats(mut d: RoamDaemon, now_ms: i64) -> ()
                                 finish_subagent(mut d, sa_meta, "completed", result.assistant_text, now_ms)
                                 break
                             }
-                            if !job.aborted_notified {
-                                let (actual_tid, thing_delta_json) = match try upsert_conversation_thing(
-                                    mut d.chord_store,
-                                    job.req.place_id,
-                                    job.req.principal,
-                                    job.req.prompt,
-                                    result.conversation_id,
-                                    result.thing_id,
-                                    result.assistant_text,
-                                    now_ms
-                                ) {
-                                    .Ok(pair) => pair
-                                    .Err(_) => (result.thing_id.clone(), "[]")
+                            let (actual_tid, thing_delta_json) = match try upsert_conversation_thing(
+                                mut d.chord_store,
+                                job.req.place_id,
+                                job.req.principal,
+                                job.req.prompt,
+                                result.conversation_id,
+                                result.thing_id,
+                                result.assistant_text,
+                                now_ms
+                            ) {
+                                .Ok(pair) => pair
+                                .Err(_) => (result.thing_id.clone(), "[]")
+                            }
+                            let final_res = ChatSendResult {
+                                conversation_id: result.conversation_id,
+                                thing_id: actual_tid,
+                                task_id: result.task_id,
+                                assistant_text: result.assistant_text.clone(),
+                                tool_calls_run: result.tool_calls_run,
+                                turns: result.turns,
+                                commit_seq: result.commit_seq,
+                                thing_delta_wire_json: thing_delta_json.clone(),
+                                live_deltas: result.live_deltas.clone(),
+                            }
+                            if job.req.web_session {
+                                web_finish(mut d, job.req.place_id, .None)
+                                broadcast_contract_update(mut d, "things", thing_delta_json, .None, .Some(job.req.place_id.clone()))
+                            } else if job.server_sock_fd >= 0 {
+                                let ans_line = format_server_sock_chat_answer(final_res)
+                                let _ = write_socket_all(job.server_sock_fd, std.bytes.of_str(ans_line).view_of(), 2000)
+                                RoamNetFfi.close(job.server_sock_fd)
+                                job.server_sock_fd = -1
+                                broadcast_contract_update(mut d, "things", thing_delta_json.clone(), .None, .Some(job.req.place_id.clone()))
+                                broadcast_contract_update(mut d, "chat", thing_delta_json, .None, .Some(job.req.place_id.clone()))
+                            } else if job.link_id > 0u64 {
+                                let thing_st = marrow.ribo_chord.StateEntry {
+                                    hold: job.hold_id,
+                                    members: [
+                                        marrow.ribo_chord.MemberOps {
+                                            member: 0u64,
+                                            ops: marrow.ribo_chord.Part.from_str(thing_delta_json.clone(), true),
+                                        },
+                                    ],
+                                    failed: [],
+                                    retired: [],
+                                    fresh: [],
                                 }
-                                let final_res = ChatSendResult {
-                                    conversation_id: result.conversation_id,
-                                    thing_id: actual_tid,
-                                    task_id: result.task_id,
-                                    assistant_text: result.assistant_text.clone(),
-                                    tool_calls_run: result.tool_calls_run,
-                                    turns: result.turns,
-                                    commit_seq: result.commit_seq,
-                                    thing_delta_wire_json: thing_delta_json.clone(),
-                                    live_deltas: result.live_deltas.clone(),
-                                }
-                                if job.req.web_session {
-                                    web_finish(mut d, job.req.place_id, .None)
-                                    broadcast_contract_update(mut d, "things", thing_delta_json, .None, .Some(job.req.place_id.clone()))
-                                } else if job.server_sock_fd >= 0 {
-                                    let ans_line = format_server_sock_chat_answer(final_res)
-                                    let _ = write_socket_all(job.server_sock_fd, std.bytes.of_str(ans_line).view_of(), 2000)
-                                    RoamNetFfi.close(job.server_sock_fd)
-                                    job.server_sock_fd = -1
-                                    broadcast_contract_update(mut d, "things", thing_delta_json.clone(), .None, .Some(job.req.place_id.clone()))
-                                    broadcast_contract_update(mut d, "chat", thing_delta_json, .None, .Some(job.req.place_id.clone()))
-                                } else if job.link_id > 0u64 {
-                                    let thing_st = marrow.ribo_chord.StateEntry {
-                                        hold: job.hold_id,
-                                        members: [
-                                            marrow.ribo_chord.MemberOps {
-                                                member: 0u64,
-                                                ops: marrow.ribo_chord.Part.from_str(thing_delta_json.clone(), true),
-                                            },
-                                        ],
-                                        failed: [],
-                                        retired: [],
-                                        fresh: [],
-                                    }
-                                    send_envelope_to_link(
-                                        mut d,
-                                        job.link_id,
-                                        wrap_envelope(job.origin, .State { holds: [thing_st] })
+                                send_envelope_to_link(
+                                    mut d,
+                                    job.link_id,
+                                    wrap_envelope(job.origin, .State { holds: [thing_st] })
+                                )
+                                broadcast_contract_update(mut d, "things", thing_delta_json.clone(), .Some(job.link_id), .Some(job.req.place_id.clone()))
+                                broadcast_contract_update(mut d, "chat", thing_delta_json, .Some(job.link_id), .Some(job.req.place_id.clone()))
+                                let res_json = encode_chat_send_result_json(final_res)
+                                send_envelope_to_link(
+                                    mut d,
+                                    job.link_id,
+                                    wrap_envelope(
+                                        job.origin,
+                                        .Result {
+                                            call_id: job.call_id,
+                                            payload: .Some(marrow.ribo_chord.Payload {
+                                                body: marrow.ribo_chord.Part.from_str(res_json, true),
+                                                segments: [],
+                                            }),
+                                        }
                                     )
-                                    broadcast_contract_update(mut d, "things", thing_delta_json.clone(), .Some(job.link_id), .Some(job.req.place_id.clone()))
-                                    broadcast_contract_update(mut d, "chat", thing_delta_json, .Some(job.link_id), .Some(job.req.place_id.clone()))
-                                    let res_json = encode_chat_send_result_json(final_res)
-                                    send_envelope_to_link(
-                                        mut d,
-                                        job.link_id,
-                                        wrap_envelope(
-                                            job.origin,
-                                            .Result {
-                                                call_id: job.call_id,
-                                                payload: .Some(marrow.ribo_chord.Payload {
-                                                    body: marrow.ribo_chord.Part.from_str(res_json, true),
-                                                    segments: [],
-                                                }),
-                                            }
-                                        )
-                                    )
-                                } else {
-                                    broadcast_contract_update(mut d, "things", thing_delta_json.clone(), .None, .Some(job.req.place_id.clone()))
-                                    broadcast_contract_update(mut d, "chat", thing_delta_json, .None, .Some(job.req.place_id.clone()))
-                                }
+                                )
+                            } else {
+                                broadcast_contract_update(mut d, "things", thing_delta_json.clone(), .None, .Some(job.req.place_id.clone()))
+                                broadcast_contract_update(mut d, "chat", thing_delta_json, .None, .Some(job.req.place_id.clone()))
                             }
                             break
                         }
@@ -2020,20 +2050,17 @@ priv fn drain_active_chats(mut d: RoamDaemon, now_ms: i64) -> ()
                                 break
                             }
                             if job.req.web_session { web_finish(mut d, job.req.place_id, .None); break }
-                            if !job.aborted_notified {
-                                job.aborted_notified = true
-                                if job.server_sock_fd >= 0 {
-                                    let err_line = format_server_sock_chat_error(reason)
-                                    let _ = write_socket_all(job.server_sock_fd, std.bytes.of_str(err_line).view_of(), 2000)
-                                    RoamNetFfi.close(job.server_sock_fd)
-                                    job.server_sock_fd = -1
-                                } else if job.link_id > 0u64 {
-                                    send_envelope_to_link(
-                                        mut d,
-                                        job.link_id,
-                                        wrap_envelope(job.origin, .Error { call_id: job.call_id, error_json: make_error_json("aborted", reason) })
-                                    )
-                                }
+                            if job.server_sock_fd >= 0 {
+                                let err_line = format_server_sock_chat_error(reason)
+                                let _ = write_socket_all(job.server_sock_fd, std.bytes.of_str(err_line).view_of(), 2000)
+                                RoamNetFfi.close(job.server_sock_fd)
+                                job.server_sock_fd = -1
+                            } else if job.link_id > 0u64 {
+                                send_envelope_to_link(
+                                    mut d,
+                                    job.link_id,
+                                    wrap_envelope(job.origin, .Error { call_id: job.call_id, error_json: make_error_json("aborted", reason) })
+                                )
                             }
                             break
                         }
@@ -2044,19 +2071,17 @@ priv fn drain_active_chats(mut d: RoamDaemon, now_ms: i64) -> ()
                                 break
                             }
                             if job.req.web_session { web_finish(mut d, job.req.place_id, .Some(error.clone())); break }
-                            if !job.aborted_notified {
-                                if job.server_sock_fd >= 0 {
-                                    let err_line = format_server_sock_chat_error(error)
-                                    let _ = write_socket_all(job.server_sock_fd, std.bytes.of_str(err_line).view_of(), 2000)
-                                    RoamNetFfi.close(job.server_sock_fd)
-                                    job.server_sock_fd = -1
-                                } else if job.link_id > 0u64 {
-                                    send_envelope_to_link(
-                                        mut d,
-                                        job.link_id,
-                                        wrap_envelope(job.origin, .Error { call_id: job.call_id, error_json: make_error_json("provider_error", error) })
-                                    )
-                                }
+                            if job.server_sock_fd >= 0 {
+                                let err_line = format_server_sock_chat_error(error)
+                                let _ = write_socket_all(job.server_sock_fd, std.bytes.of_str(err_line).view_of(), 2000)
+                                RoamNetFfi.close(job.server_sock_fd)
+                                job.server_sock_fd = -1
+                            } else if job.link_id > 0u64 {
+                                send_envelope_to_link(
+                                    mut d,
+                                    job.link_id,
+                                    wrap_envelope(job.origin, .Error { call_id: job.call_id, error_json: make_error_json("provider_error", error) })
+                                )
                             }
                             break
                         }
@@ -2387,11 +2412,15 @@ priv fn pump_pending_durable_generations(mut d: RoamDaemon, now_ms: i64) -> ()
                     }
                 }
                 let last_prompt = ""
+                let thinking: Option<str> = .None
+                let base_url: Option<str> = .None
                 let best_entry_id: u64 = 0u64
                 snap.entries.for_each { _, ent =>
                     if ent.conversation_id == t.conversation_id && ent.kind == "user_message" && ent.id.raw >= best_entry_id {
                         if extract_meta_str_field(ent.payload_json, "text") is .Some(txt) {
                             principal = extract_meta_str_field(ent.payload_json, "principal") ?? principal.clone()
+                            thinking = extract_meta_str_field(ent.payload_json, "thinkingLevel")
+                            base_url = extract_meta_str_field(ent.payload_json, "baseUrl")
                             last_prompt = txt
                             best_entry_id = ent.id.raw
                         }
@@ -2415,6 +2444,8 @@ priv fn pump_pending_durable_generations(mut d: RoamDaemon, now_ms: i64) -> ()
                         thing_id: safe_tid,
                         place_id: place_id.clone(),
                         prompt: last_prompt,
+                        thinking_level: thinking,
+                        base_url,
                         model: model_opt,
                         principal: if principal.is_empty() { "owner" } else { principal },
                         subagent: sa.clone(),
@@ -2475,7 +2506,7 @@ priv fn pump_pending_durable_generations(mut d: RoamDaemon, now_ms: i64) -> ()
 }
 
 priv fn drain_radius_inbound(mut d: RoamDaemon, mut fx: PendingClientEffects, now_ms: i64) -> ()
-    needs { marrow.ribo_client.PosixNet,
+    needs { marrow.ribo_client.PosixNet, marrow.ribo_client.SshEnvPosix,
         RoamNetFfi,
         marrow.ribo_ipc.ChordSockFfi,
         marrow.ribo_widgets.WidgetFfi,
@@ -2618,7 +2649,7 @@ priv fn current_radius_live_status(d: RoamDaemon) -> RadiusLiveStatus {
 /// background worker wake pipe, and all active client connections.
 /// Returns `true` if the daemon should keep running.
 pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
-    needs { marrow.ribo_client.PosixNet, pty.PtySys, std.os.Libc,
+    needs { marrow.ribo_client.PosixNet, marrow.ribo_client.SshEnvPosix, pty.PtySys, std.os.Libc,
         RoamNetFfi,
         marrow.ribo_ipc.ChordSockFfi,
         marrow.ribo_widgets.WidgetFfi,
@@ -2645,8 +2676,11 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
     }
 
     let now_tick = RoamNetFfi.wall_ms()
-    if d.harness.wakes.next_wake_ms() is .Some(next_ms) && next_ms <= now_tick {
-        let _ = (try poll_due_wakes_sqlite(d.db_path, mut d.harness.wakes, mut d.harness.session.coord, now_tick)).ok()
+    let next_wake = d.harness.wakes.next_wake_ms()
+    if next_wake is .Some(next_ms) && next_ms <= now_tick {
+        let (ready, deadline) = dispatch_due_wakes(d.db_path, mut d.harness, now_tick) ?? (false, .None)
+        if ready { d.last_recovery_poll_ms = 0 }
+        next_wake = if deadline.is_some() { deadline } else { d.harness.wakes.next_wake_ms() }
     }
 
     // Drain any already-queued background chat/thread/radius events, launch pending thread
@@ -2709,7 +2743,9 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
     let rc = RoamNetFfi.poll_fds(
         fds.view_of(),
         mut revents.items.slice_mut(0u64, total_fds),
-        timeout_ms
+        if next_wake is .Some(at) && at > now_tick && (timeout_ms < 0 || at - now_tick < timeout_ms.to_i64()) && at - now_tick <= 2147483647 {
+            (at - now_tick).to_i32()
+        } else { timeout_ms }
     )
     let poll_ns = RoamNetFfi.monotonic_ns()
     if rc < 0 || (rc == 0 && !d.chord_clients.any(|s| s.session.hello_received && poll_ns >= s.heartbeat_ns)) {
@@ -2994,7 +3030,7 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
 /// Runs the daemon event loop with concurrent background chat, thread mailbox, and Radius
 /// tunnel worker tasks until `stop` is received on `server.sock` or `SIGTERM`/`SIGINT` arrives.
 pub fn RoamDaemon.run(mut d: RoamDaemon) -> ()
-    needs { marrow.ribo_client.PosixNet, pty.PtySys, std.os.Libc,
+    needs { marrow.ribo_client.PosixNet, marrow.ribo_client.SshEnvPosix, pty.PtySys, std.os.Libc,
         std.tasks.Tasks,
         RoamNetFfi,
         marrow.ribo_ipc.ChordSockFfi,
@@ -3058,7 +3094,7 @@ pub fn RoamDaemon.run(mut d: RoamDaemon) -> ()
             continue()
         }
         for ci in 0..d.active_chats.len() {
-            d.active_chats[ci].request_abort()
+            d.active_chats[ci].interrupt_for_shutdown()
         }
         for ti in 0..d.active_threads.len() {
             d.active_threads[ti].request_abort()
@@ -3170,7 +3206,7 @@ pub fn RoamDaemon.close(move d: RoamDaemon) -> ()
         ThreadWorkerArgs.discard(move item)
     }
     active_chats.drain_with { move job =>
-        job.request_abort()
+        job.interrupt_for_shutdown()
         ActiveChatJob.finish(move job)
     }
     active_threads.drain_with { move job =>
