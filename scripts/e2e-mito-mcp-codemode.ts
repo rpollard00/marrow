@@ -1172,26 +1172,21 @@ async function runMito(
     stdout: "pipe",
     stderr: "pipe",
   });
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    try {
-      proc.kill("SIGKILL");
-    } catch {
-      // ignore
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const done = Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`mito timed out after ${timeoutMs}ms: ${args.join(" ")}`)), timeoutMs);
+    });
+    const [stdout, stderr, code] = await Promise.race([done, deadline]);
+    return { code, stdout, stderr, ms: Math.round(performance.now() - t0) };
+  } finally {
+    clearTimeout(timer);
+    if (proc.exitCode === null && proc.signalCode === null) {
+      try { proc.kill("SIGKILL"); } catch {}
+      await Promise.race([proc.exited.catch(() => {}), Bun.sleep(2000)]);
     }
-  }, timeoutMs);
-  const [stdout, stderr, code] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  clearTimeout(timer);
-  const ms = Math.round(performance.now() - t0);
-  if (timedOut) {
-    throw new Error(`mito timed out after ${timeoutMs}ms: ${args.join(" ")}\nstdout=${stdout}\nstderr=${stderr}`);
   }
-  return { code, stdout, stderr, ms };
 }
 
 function parseJsonLines(text: string): Array<Record<string, unknown>> {
@@ -4747,6 +4742,181 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
         return "both stalled HTTP operations were cancelled without opening a fallback authorization";
       } finally {
         releaseResponse.resolve();
+        server.stop(true);
+      }
+    });
+    await runScenario("[#24218] pinned HTTP uses only stateless discovery", async env => {
+      const protocol = "2026-07-28";
+      const traffic: { path: string; method: string; version: string | null }[] = [];
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+        if (req.method !== "POST") return new Response(null, { status: 405 });
+        const path = new URL(req.url).pathname;
+        const message = await req.json();
+        traffic.push({ path, method: message.method, version: req.headers.get("mcp-protocol-version") });
+        const response = { jsonrpc: "2.0", id: message.id };
+        if (path === "/legacy" || message.method !== "server/discover") {
+          return Response.json({ ...response, error: { code: -32601, message: "Method not found: " + message.method } });
+        }
+        return Response.json({ ...response, result: { supportedVersions: [protocol], capabilities: { prompts: {} } } });
+      } });
+      try {
+        writeMcpConfig(env, { mcpServers: {
+          stateless: { url: new URL("/stateless", server.url).href, protocol },
+          legacy: { url: new URL("/legacy", server.url).href, protocol },
+        } });
+        const result = await runMito(bin, ["mcp", "list"], env);
+        assert(result.code === 1 && result.stdout.includes("stateless: connected, 0 tools")
+          && result.stdout.includes("legacy: failed")
+          && result.stdout.includes("Method not found: server/discover"), result.stdout + result.stderr);
+        traffic.sort((a, b) => a.path.localeCompare(b.path));
+        assert(JSON.stringify(traffic) === JSON.stringify(["/legacy", "/stateless"].map(path => ({
+          path, method: "server/discover", version: protocol,
+        }))), JSON.stringify(traffic));
+        return "both servers received only server/discover at the pinned revision";
+      } finally {
+        server.stop(true);
+      }
+    });
+
+    await runScenario("[#24305] stdio reports an incomplete message when its server exits", async env => {
+      const script = join(env.cwd, "partial.cjs");
+      const pidFile = join(env.cwd, "partial.pid");
+      const childExitTimeoutMs = 15_000;
+      writeFileSync(script, `
+        require("node:fs").writeFileSync(process.argv[2], String(process.pid));
+        const rl = require("node:readline").createInterface({ input: process.stdin });
+        rl.once("line", line => {
+          if (JSON.parse(line).method !== "initialize") process.exit(2);
+          process.stdout.write('{"jsonrpc":"2.0"', () => process.exit(1));
+        });
+      `);
+      writeMcpConfig(env, { mcpServers: { partial: { command: process.execPath, args: [script, pidFile] } } });
+      let reaped = false;
+      try {
+        const result = await runMito(bin, ["mcp", "list"], env);
+        assert(result.code === 1 && result.stdout.includes("partial: failed")
+          && result.stdout.includes("MCP stdio server closed with an incomplete JSON-RPC message"),
+        result.stdout + result.stderr);
+        reaped = waitDead(Number(readFileSync(pidFile, "utf8")), childExitTimeoutMs);
+        assert(reaped, "stdio child was still alive after mito exited");
+        return "initialization reported the truncated message and reaped the child";
+      } finally {
+        if (!reaped && existsSync(pidFile)) {
+          try {
+            const pid = Number(readFileSync(pidFile, "utf8"));
+            if (Number.isSafeInteger(pid) && pid > 0) {
+              process.kill(pid, "SIGKILL");
+              waitDead(pid, childExitTimeoutMs);
+            }
+          } catch {}
+        }
+      }
+    });
+
+    await runScenario("[#24270] model-facing resource links name the read tool when available", async env => {
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+        const readable = new URL(req.url).pathname === "/docs";
+        const message = await req.json();
+        if (!("id" in message)) return new Response(null, { status: 202 });
+        const reply = (result: unknown) => Response.json({ jsonrpc: "2.0", id: message.id, result });
+        switch (message.method) {
+          case "initialize":
+            return reply({ protocolVersion: "2025-06-18", capabilities: { tools: {}, ...(readable ? { resources: {} } : {}) } });
+          case "tools/list":
+            return reply({ tools: [{ name: "link", inputSchema: { type: "object" } }] });
+          case "tools/call":
+            return reply({ content: [readable ? {
+              type: "resource_link", uri: "docs://guide", name: "guide", title: "The Guide",
+              mimeType: "text/markdown", size: 2048, description: "How to use it",
+            } : { type: "resource_link", uri: "file:///a", name: "a" }] });
+          default:
+            return new Response(null, { status: 405 });
+        }
+      } });
+      try {
+        writeMcpConfig(env, { mcpServers: {
+          docs: { url: new URL("/docs", server.url).href, exposure: "direct" },
+          plain: { url: new URL("/plain", server.url).href, exposure: "direct" },
+        } });
+        mock.setTurns([{ toolCalls: [
+          { id: "rich", name: "mcp__docs__link", args: {} },
+          { id: "plain", name: "mcp__plain__link", args: {} },
+        ] }, { text: "done" }]);
+        const turn = await runJson(env, []);
+        assert(turn.code === 0 && turn.reqs.length === 2, turn.stdout + turn.stderr);
+        assert(toolDefMap(turn.reqs[0]).has("read_mcp_resource"), "the model did not receive the resource read tool");
+        const messages = turn.reqs[1].messages;
+        const rich = toolResultText(findToolResultMessage(messages, "rich"));
+        const plain = toolResultText(findToolResultMessage(messages, "plain"));
+        assert(rich === '[Resource docs://guide "The Guide" (text/markdown, 2.0KB): How to use it. Read it with read_mcp_resource (server "docs")]', rich);
+        assert(plain === '[Resource file:///a "a"]', plain);
+        return "the model received the upstream link format for both servers";
+      } finally {
+        server.stop(true);
+      }
+    });
+
+    await runScenario("[#24335] OAuth registers dynamically without documents or with an explicit client name", async env => {
+      const registrations: Record<string, unknown>[] = [];
+      const grants: URLSearchParams[] = [];
+      const authorizations: URL[] = [];
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+        const url = new URL(req.url);
+        switch (url.pathname) {
+          case "/.well-known/oauth-protected-resource/mcp":
+            return Response.json({ resource: `${url.origin}/mcp`, authorization_servers: [url.origin] });
+          case "/.well-known/oauth-authorization-server":
+            return Response.json({
+              issuer: url.origin, authorization_endpoint: `${url.origin}/authorize`,
+              token_endpoint: `${url.origin}/token`, registration_endpoint: `${url.origin}/register`,
+              response_types_supported: ["code"], code_challenge_methods_supported: ["S256"],
+              client_id_metadata_document_supported: true, authorization_response_iss_parameter_supported: true,
+            });
+          case "/register": {
+            const registration = await req.json();
+            registrations.push(registration);
+            return Response.json({ ...registration, client_id: `dynamic-${registrations.length}` }, { status: 201 });
+          }
+          case "/authorize": {
+            authorizations.push(url);
+            const redirect = new URL(url.searchParams.get("redirect_uri")!);
+            redirect.searchParams.set("code", "fixture-code");
+            redirect.searchParams.set("state", url.searchParams.get("state")!);
+            redirect.searchParams.set("iss", url.origin);
+            return Response.redirect(redirect);
+          }
+          case "/token":
+            grants.push(new URLSearchParams(await req.text()));
+            return Response.json({ access_token: "fixture-token", token_type: "Bearer" });
+          default:
+            return new Response(null, { status: 404 });
+        }
+      } });
+      try {
+        const browser = join(env.cwd, "xdg-open");
+        writeFileSync(browser, '#!/bin/sh\nexec curl --silent --location --max-time 10 "$1" >/dev/null\n', { mode: 0o755 });
+        env.env.PATH = `${env.cwd}:${env.env.PATH}`;
+        const resource = new URL("/mcp", server.url).href;
+        writeMcpConfig(env, { mcpServers: {
+          standard: { url: resource, oauth: {} },
+          custom: { url: resource, oauth: { clientName: "Other" } },
+        } });
+        for (const name of ["standard", "custom"]) {
+          const result = await runMito(bin, ["mcp", "login", name, "--timeout", "15"], env);
+          assert(result.code === 0, result.stdout + result.stderr);
+        }
+        assert(JSON.stringify(registrations.map(reg => reg.client_name)) === '["pi","Other"]', JSON.stringify(registrations));
+        assert(grants.length === 2 && authorizations.length === 2, JSON.stringify({ grants: grants.length, authorizations }));
+        for (const [i, grant] of grants.entries()) {
+          const url = authorizations[i];
+          const client = `dynamic-${i + 1}`;
+          const redirect = url.searchParams.get("redirect_uri");
+          assert(grant.get("grant_type") === "authorization_code" && grant.get("client_id") === client
+            && url.searchParams.get("client_id") === client && grant.get("redirect_uri") === redirect
+            && JSON.stringify(registrations[i].redirect_uris) === JSON.stringify([redirect]), JSON.stringify(registrations[i]));
+        }
+        return "both logins used their dynamically registered client and callback";
+      } finally {
         server.stop(true);
       }
     });
