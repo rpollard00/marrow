@@ -2,10 +2,7 @@
 /// and live `worktree_handoff` over `std.sys.Process` + `std.sys.Fs`.
 namespace marrow.mito_threads
 
-pub fn run_git(cwd: str, args: Vec<str>) -> str
-    needs { std.sys.Process }
-    fails { ThreadError }
-{
+priv fn git_command(cwd: str, args: Vec<str>) -> std.sys.Command {
     let cmd = std.sys.command("git")
     if !cwd.is_empty() {
         std.sys.arg(mut cmd, "-C")
@@ -14,13 +11,35 @@ pub fn run_git(cwd: str, args: Vec<str>) -> str
     for i in 0..args.len() {
         std.sys.arg(mut cmd, args[i])
     }
-    let out = std.sys.Process.run(cmd) catch {
+    cmd
+}
+
+pub fn run_git(cwd: str, args: Vec<str>) -> str
+    needs { std.sys.Process }
+    fails { ThreadError }
+{
+    let out = std.sys.Process.run(git_command(cwd, args)) catch {
         std.sys.Nonzero { output } => {
             let msg = output.stderr.trim()
             let detail = if msg.is_empty() { output.stdout.trim().clone() } else { msg.clone() }
             fail .Git { detail }
         }
         std.sys.IoError { .. } => fail .Git { detail: "failed to execute git" }
+    }
+    out.stdout
+}
+
+priv fn run_git_bytes(cwd: str, args: Vec<str>) -> Vec<u8>
+    needs { std.sys.Process } fails { ThreadError }
+{
+    let .Ok(out) = try std.sys.run_bytes(git_command(cwd, args), 0u64) else {
+        fail .Git { detail: "failed to execute git" }
+    }
+    if out.truncated {
+        fail .Git { detail: "git output exceeded the capture limit" }
+    }
+    if !(out.status is .Code { code: 0 }) {
+        fail .Git { detail: std.text.from_utf8_lossy(out.stderr.view_of()).trim().clone() }
     }
     out.stdout
 }
@@ -44,7 +63,7 @@ pub fn validate_safe_rel_path(rel: str) -> () fails { ThreadError } {
     let segs = rel.split("/")
     for i in 0..segs.len() {
         let seg = segs[i]
-        if seg.is_empty() || seg == "." || seg == ".." || seg == ".git" {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.eq_ignore_ascii_case(".git") {
             fail .PathTraversal { path: rel.clone() }
         }
         if seg.contains(":") {
@@ -90,41 +109,64 @@ pub fn create_worktree(
     dest_dir.clone()
 }
 
-priv fn strip_trailing_slashes(s: str) -> str {
-    let end = s.len()
-    while end > 1u64 && s.byte(end - 1u64) == 47u8 {
-        end -= 1u64
-    }
-    s[0u64..end].clone()
-}
-
 /// Rejects empty/relative paths, traversal segments (`..`), repository roots,
 /// ancestors of the repository, and `.git` metadata paths before destructive worktree removal.
 pub fn is_safe_worktree_removal_target(repo_root: str, worktree_dir: str) -> bool {
-    let rr = strip_trailing_slashes(repo_root.trim())
-    let wd = strip_trailing_slashes(worktree_dir.trim())
-    if rr.is_empty() || wd.is_empty() {
+    let raw = worktree_dir.trim()
+    if repo_root.trim().is_empty() || !raw.starts_with("/") {
         return false
     }
-    if wd == rr || wd == "/" || wd == "." || wd == ".." {
-        return false
-    }
-    if !wd.starts_with("/") {
-        return false
-    }
-    let segs = wd.split("/")
-    for i in 0u64..segs.len() {
-        if segs[i] == ".." || segs[i] == "." {
+    for component in raw.split("/") {
+        if component == ".." || component == "." {
             return false
         }
     }
-    if rr == wd || rr.starts_with("${wd}/") {
+    let rr = std.path.normalize(repo_root.trim())
+    let wd = std.path.normalize(raw)
+    if wd == "/" || rr == wd || rr.starts_with("${wd}/") {
         return false
     }
     if wd == "${rr}/.git" || wd.starts_with("${rr}/.git/") {
         return false
     }
     true
+}
+
+priv fn open_patch_dir(path: str, how: std.sys.OpenHow) -> std.os.Fd
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let dir = std.sys.Fs.open(path, how)?
+    errdefer std.sys.close_quiet(move dir)
+    if std.sys.Fs.native_fd(dir).is_none() {
+        fail std.sys.io_of(std.os.ENOTSUP, path)
+    }
+    if std.sys.Fs.stat_fd(dir)?.kind != .Dir {
+        fail std.sys.io_of(std.os.ENOTDIR, path)
+    }
+    dir
+}
+
+priv fn patch_dir_path(dir: std.os.Fd) -> str {
+    "/proc/self/fd/${dir.borrow().raw_fd()}"
+}
+
+/// Walk validated relative paths through pinned directories and refuse symlink components.
+priv fn open_patch_parent(repo: str, rel: str, create: bool) -> (std.os.Fd, str)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let components = rel.split("/")
+    let leaf = components.len() - 1u64
+    let dir = open_patch_dir(repo, .ReadNonBlock)?
+    for i in 0u64..leaf {
+        let child = std.path.join(patch_dir_path(dir), components[i])
+        let opened = try {
+            if create { std.sys.Fs.make_dir_all(child)? }
+            open_patch_dir(child, .ReadNonBlockNoFollow)?
+        }
+        std.sys.close_quiet(move dir)
+        dir = opened?
+    }
+    (move dir, components[leaf].clone())
 }
 
 /// Returns the branch currently checked out at `worktree_dir`, or None when detached,
@@ -211,26 +253,27 @@ pub fn capture_git_patch(repo_dir: str) -> GitPatch
     let branch = (try run_git(repo_dir, ["rev-parse", "--abbrev-ref", "HEAD"])).ok() ?? ""
     let base_head = (try run_git(repo_dir, ["rev-parse", "HEAD"])).ok() ?? ""
 
-    let diff_text = if !base_head.trim().is_empty() {
-        run_git(repo_dir, ["diff", "--binary", "HEAD"])?
+    let diff = if !base_head.trim().is_empty() {
+        run_git_bytes(repo_dir, ["diff", "--binary", "HEAD"])?
     } else {
-        run_git(repo_dir, ["diff", "--binary"])?
+        run_git_bytes(repo_dir, ["diff", "--binary"])?
     }
-    let diff_binary_b64 = if diff_text.is_empty() {
-        ""
-    } else {
-        base64_encode(std.bytes.of_str(diff_text).view_of())
-    }
+    let diff_binary_b64 = base64_encode(diff.view_of())
 
-    let untracked_out = run_git(repo_dir, ["ls-files", "--others", "--exclude-standard"])?
+    let paths = run_git_bytes(repo_dir, ["ls-files", "-z", "--others", "--exclude-standard"])?
+    let .Ok(untracked_out) = try std.text.from_utf8(paths) else {
+        fail .InvalidInput { detail: "untracked file path is not valid UTF-8" }
+    }
     let untracked_files: Vec<UntrackedFile> = []
-    let lines = untracked_out.lines()
-    for i in 0..lines.len() {
-        let rel = lines[i].trim()
+    for rel in untracked_out.split("\0") {
         if rel.is_empty() { continue }
         validate_safe_rel_path(rel)?
-        let full_path = std.path.join(repo_dir, rel)
-        let data = match try std.sys.Fs.read(full_path) {
+        let data = match try {
+            let (dir, name) = open_patch_parent(repo_dir, rel, false)?
+            defer std.sys.close_quiet(move dir)
+            let path = std.path.join(patch_dir_path(dir), name)
+            std.sys.Fs.read_regular_bounded_nofollow(path, std.u64.MAX)?
+        } {
             .Ok(b) => b
             .Err(_) => fail .Io { detail: "failed to read untracked file: $rel" }
         }
@@ -248,71 +291,246 @@ pub fn capture_git_patch(repo_dir: str) -> GitPatch
     }
 }
 
-priv fn validate_diff_headers(diff_bytes: [u8]) -> () fails { ThreadError } {
-    let text = (try std.text.from_utf8_slice(diff_bytes)).ok() ?? ""
-    let lines = text.lines()
-    for i in 0..lines.len() {
-        let line = lines[i]
-        if line.starts_with("+++ b/") {
-            let rel = line[6u64..line.len()].trim()
-            if rel != "/dev/null" {
-                validate_safe_rel_path(rel)?
+priv fn patch_root_path(repo: str) -> str {
+    let end = repo.len()
+    while end > 1u64 {
+        if repo.byte(end - 1u64) == '/' {
+            end -= 1u64
+        } else if repo.byte(end - 2u64) == '/' && repo.byte(end - 1u64) == '.' {
+            if end == 2u64 { end = 1u64 } else { end -= 2u64 }
+        } else {
+            break
+        }
+    }
+    repo[0u64..end].clone()
+}
+
+/// Git supplies decoded NUL-terminated paths. The reverse listing supplies rename sources.
+priv fn diff_paths(repo: str, patch_file: str, reverse: bool) -> Vec<str>
+    needs { std.sys.Process } fails { ThreadError }
+{
+    let args: Vec<str> = ["apply", "--numstat", "-z"]
+    if reverse { args.push("--reverse") }
+    args.push("--")
+    args.push(patch_file.clone())
+    let bytes = run_git_bytes(repo, args)?
+    let .Ok(stats) = try std.text.from_utf8(bytes) else {
+        fail .InvalidInput { detail: "patch file path is not valid UTF-8" }
+    }
+    let paths: Vec<str> = []
+    for row in stats.split("\0") {
+        if row.is_empty() { continue }
+        let columns = try {
+            let first = row.find("\t")?
+            row.find_from("\t", first + 1u64)?
+        }
+        let .Ok(tab) = columns else {
+            fail .InvalidInput { detail: "invalid git apply path listing" }
+        }
+        let rel = row[tab + 1u64..row.len()].clone()
+        validate_safe_rel_path(rel)?
+        paths.push(move rel)
+    }
+    paths
+}
+
+priv fn patch_entry_stat(path: str) -> Option<std.sys.Stat>
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => .Some(st)
+        .Err(e) if e.kind == .NotFound => .None
+        .Err(e) => fail e
+    }
+}
+
+/// Include missing ancestors so rolling back a new file also removes its new directories.
+priv fn patch_entry_path(repo: str, rel: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let prefix = ""
+    for component in rel.split("/") {
+        prefix = std.path.join(prefix, component)
+        let .Some(st) = patch_entry_stat("$repo/$prefix")? else { break }
+        if st.kind != .Dir { break }
+    }
+    prefix
+}
+
+priv struct PatchEntry {
+    priv rel: str
+    priv before: Option<std.sys.Stat>
+    priv after: bool = false
+}
+
+priv fn patch_entry_paths(repo: str, paths: Vec<str>) -> Vec<PatchEntry>
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let candidates: Set<str> = Set.new()
+    for rel in paths {
+        let _ = candidates.insert(patch_entry_path(repo, rel)?)
+    }
+    let entries: Vec<PatchEntry> = []
+    for rel in candidates.items_view() {
+        let parent = rel.clone()
+        let covered = false
+        while (try std.path.parent(parent)) is .Ok(ancestor) && !ancestor.is_empty() && ancestor != "." {
+            if candidates.contains(ancestor) {
+                covered = true
+                break
             }
-        } else if line.starts_with("--- a/") {
-            let rel = line[6u64..line.len()].trim()
-            if rel != "/dev/null" {
-                validate_safe_rel_path(rel)?
-            }
+            parent = ancestor
+        }
+        if !covered {
+            entries.push(PatchEntry { rel: rel.clone(), before: patch_entry_stat("$repo/$rel")? })
+        }
+    }
+    entries
+}
+
+/// Exchange two existing entries atomically, or move the sole entry. Reversing the
+/// operation restores the original inode and metadata, including for directories.
+priv fn move_patch_entry(repo: str, stage: str, entry: PatchEntry, undo: bool) -> ()
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let (parent, name) = open_patch_parent(repo, entry.rel, false)?
+    defer std.sys.close_quiet(move parent)
+    let live = std.path.join(patch_dir_path(parent), name)
+    let staged = std.path.join(stage, entry.rel)
+    if !undo && patch_entry_stat(live)? != entry.before {
+        fail std.sys.io_of(std.os.EBUSY, entry.rel)
+    }
+    let before = entry.before.is_some()
+    if before && entry.after {
+        std.sys.Fs.exchange(live, staged)?
+    } else if before != entry.after {
+        if before != undo {
+            std.sys.Fs.rename(live, staged)?
+        } else {
+            std.sys.Fs.rename(staged, live)?
         }
     }
 }
 
-/// Applies a `GitPatch` to `repo_dir`: validates all paths against `..` traversal BEFORE writing,
-/// runs `git apply --binary` for tracked changes, and restores every untracked file.
+priv fn stage_patch(repo: str, scratch: str, patch: GitPatch) -> Vec<PatchEntry>
+    needs { std.sys.Process, std.sys.Fs }
+    fails { ThreadError, std.sys.IoError }
+{
+    let stage = "$scratch/stage"
+    std.sys.Fs.create_dir(stage)?
+    let patch_file = "$scratch/incoming.patch"
+    let diff = base64_decode(patch.diff_binary_b64)?
+    let paths: Vec<str> = []
+    if !diff.is_empty() {
+        std.sys.Fs.write_atomic(patch_file, diff.view_of())?
+        // Anchor Git in the staging directory, even when it lives inside the destination repo.
+        let _ = run_git(stage, ["init", "--quiet", "--template="])?
+        for rel in diff_paths(stage, patch_file, false)? { paths.push(rel.clone()) }
+        for rel in diff_paths(stage, patch_file, true)? { paths.push(rel.clone()) }
+        let _ = run_git(repo, ["apply", "--check", "--binary", "--", patch_file.clone()])?
+    }
+    for file in patch.untracked_files {
+        validate_safe_rel_path(file.rel_path)?
+        paths.push(file.rel_path.clone())
+    }
+    let entries = patch_entry_paths(repo, paths)?
+    for entry in entries {
+        let rel = entry.rel
+        let staged = "$stage/$rel"
+        std.sys.Fs.make_dir_all(std.path.parent(staged) ?? stage)?
+        if entry.before.is_some() {
+            let copy = std.sys.argv_command(["cp", "-a", "--reflink=auto", "--", "$repo/$rel", staged])
+            let _ = std.sys.Process.run(copy) catch {
+                std.sys.Nonzero { output } => fail .Io { detail: "failed to stage $rel: ${output.stderr.trim()}" }
+                _ => ?
+            }
+        }
+    }
+    if !diff.is_empty() {
+        let _ = run_git(stage, ["apply", "--binary", "--", patch_file])?
+    }
+    for file in patch.untracked_files {
+        let (dir, name) = open_patch_parent(stage, file.rel_path, true)?
+        defer std.sys.close_quiet(move dir)
+        let dest = std.path.join(patch_dir_path(dir), name)
+        if patch_entry_stat(dest)? is .Some(st) && st.kind != .File {
+            fail .PathTraversal { path: file.rel_path.clone() }
+        }
+        let bytes = base64_decode(file.content_b64)?
+        std.sys.Fs.write_atomic(dest, bytes.view_of())?
+    }
+    for entry in mut entries {
+        let rel = entry.rel
+        entry.after = std.sys.Fs.exists("$stage/$rel")?
+        // Git may prune empty parent directories when removing a file. Recreate
+        // the staged parent so it can hold that file during publication.
+        std.sys.Fs.make_dir_all(std.path.parent("$stage/$rel") ?? stage)?
+    }
+    entries
+}
+
+priv fn apply_patch_then(
+    repo_dir: str,
+    patch: GitPatch,
+    finish: || -> Result<(), ThreadError> from { finish }
+) -> ()
+    needs { std.sys.Process, std.sys.Fs, marrow.sys.PiSysFfi }
+    fails { ThreadError }
+{
+    let .Ok(root) = try open_patch_dir(patch_root_path(repo_dir), .ReadNonBlockNoFollow) else {
+        fail .Io { detail: "worktree root must be a readable directory: $repo_dir" }
+    }
+    defer std.sys.close_quiet(move root)
+    let pid = std.os.current_pid()
+    let fd = root.borrow().raw_fd()
+    let repo = "/proc/$pid/fd/$fd"
+    let scratch_name = generate_id(".handoff")?
+    let scratch = "$repo/$scratch_name"
+    let .Ok(()) = try std.sys.Fs.create_dir_mode(scratch, 0o700u32) else {
+        fail .Io { detail: "failed to create workspace patch staging directory" }
+    }
+    let keep_backups = false
+    defer {
+        if !keep_backups {
+            let _ = (try std.sys.Fs.remove_tree(scratch)).ok()
+        }
+    }
+    let entries = stage_patch(repo, scratch, patch) catch {
+        std.sys.IoError { path, .. } => fail .Io { detail: "failed to preflight workspace patch at $path" }
+        _ => ?
+    }
+    let stage = "$scratch/stage"
+    let published: u64 = 0
+    let result = try {
+        for entry in entries {
+            let rel = entry.rel
+            move_patch_entry(repo, stage, entry, false) catch {
+                std.sys.IoError { .. } => fail .Io { detail: "failed to publish workspace path $rel" }
+            }
+            published += 1u64
+        }
+        finish()?
+    }
+    if result is .Err(e) {
+        while published > 0u64 {
+            published -= 1u64
+            if (try move_patch_entry(repo, stage, entries[published], true)).is_err() {
+                keep_backups = true
+            }
+        }
+        if keep_backups {
+            fail .Io { detail: "workspace rollback failed; originals are in $repo_dir/$scratch_name/stage" }
+        }
+        fail e
+    }
+}
+
+/// Applies tracked and untracked changes only after the complete patch passes preflight.
 pub fn apply_git_patch(repo_dir: str, patch: GitPatch) -> ()
     needs { std.sys.Process, std.sys.Fs, marrow.sys.PiSysFfi }
     fails { ThreadError }
 {
-    // Fail-closed validation & base64 decode of all untracked files before mutating disk.
-    let decoded_untracked: Vec<(str, Vec<u8>)> = []
-    for i in 0..patch.untracked_files.len() {
-        let uf = patch.untracked_files[i]
-        validate_safe_rel_path(uf.rel_path)?
-        let decoded = base64_decode(uf.content_b64)?
-        decoded_untracked.push((uf.rel_path.clone(), decoded))
-    }
-
-    if !patch.diff_binary_b64.is_empty() {
-        let diff_bytes = base64_decode(patch.diff_binary_b64)?
-        if !diff_bytes.is_empty() {
-            validate_diff_headers(diff_bytes.view_of())?
-            let tmp_id = generate_id("patch")?
-            let patch_path = std.path.join(repo_dir, ".pi_handoff_${tmp_id}.patch")
-            match try std.sys.Fs.write(patch_path, diff_bytes) {
-                .Ok(()) => ()
-                .Err(_) => fail .Io { detail: "failed to write temp patch file" }
-            }
-            defer {
-                let _ = (try std.sys.Fs.remove(patch_path)).ok()
-            }
-            let _ = run_git(repo_dir, ["apply", "--binary", patch_path.clone()])?
-        }
-    }
-
-    for i in 0..decoded_untracked.len() {
-        let (rel_path, decoded) = decoded_untracked[i].clone()
-        let dest = std.path.join(repo_dir, rel_path)
-        if (try std.path.parent(dest)).ok() is .Some(parent_dir) && !parent_dir.is_empty() {
-            match try std.sys.Fs.make_dir_all(parent_dir) {
-                .Ok(()) => ()
-                .Err(_) => fail .Io { detail: "failed to create dir $parent_dir" }
-            }
-        }
-        match try std.sys.Fs.write(dest, decoded) {
-            .Ok(()) => ()
-            .Err(_) => fail .Io { detail: "failed to restore untracked file $rel_path" }
-        }
-    }
+    apply_patch_then(repo_dir, patch) { .Ok(()) }?
 }
 
 /// Moves an existing thread into a fresh git worktree & branch, carrying over uncommitted

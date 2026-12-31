@@ -144,6 +144,15 @@ priv fn record_signal(mut orch: ThreadOrchestrator, signal_key: str, payload_jso
     orch.emitted_signals.push((signal_key.clone(), payload_json.clone()))
 }
 
+priv fn task_signal_json(event: str, task_id: TaskId) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("event", event)
+        w.field_str("task_id", task_id.raw)
+    }
+    w.finish()
+}
+
 /// Delivers a `"thread:<id>"` signal through the orchestrator's `WakeDaemon` + `DurableStore`
 /// coordinator, waking any sleeping durable tasks waiting on this thread's mailbox/children.
 pub fn ThreadOrchestrator.deliver_thread_signal_to_daemon(
@@ -528,7 +537,7 @@ pub fn ThreadOrchestrator.delegate_task(
         }
     }
 
-    record_signal(mut orch, thread_signal_key(child_tid), "{\"event\":\"task_delegated\",\"task_id\":\"${task_id.raw}\"}")
+    record_signal(mut orch, thread_signal_key(child_tid), task_signal_json("task_delegated", task_id))
     task_rec
 }
 
@@ -549,7 +558,7 @@ pub fn ThreadOrchestrator.complete_child_task(
         record_signal(
             mut orch,
             thread_signal_key(updated.parent_thread_id.clone()),
-            "{\"event\":\"child_completed\",\"task_id\":\"${updated.task_id.raw}\"}"
+            task_signal_json("child_completed", updated.task_id)
         )
     }
     updated
@@ -693,7 +702,13 @@ pub fn ThreadOrchestrator.send_message(
 
     let sig_key = thread_signal_key(req.target_thread_id.clone())
     if committed.was_new {
-        record_signal(mut orch, sig_key.clone(), "{\"event\":\"mailbox_message\",\"mode\":\"${committed.effective_mode.as_str()}\",\"mailbox_id\":${committed.mailbox.id}}")
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("event", "mailbox_message")
+            w.field_str("mode", committed.effective_mode.as_str())
+            w.field_i64("mailbox_id", committed.mailbox.id)
+        }
+        record_signal(mut orch, sig_key.clone(), w.finish())
     }
 
     SendMessageResult {
@@ -1190,9 +1205,8 @@ pub fn ThreadOrchestrator.handoff_export(
     signed
 }
 
-/// Imports a `HandoffBundle`: verifies OpenSSL SHA-256 integrity via constant-time `pi_sys.ct_eq`,
-/// applies the git patch + untracked files (rejecting `..` path traversal) into `dest_workspace_dir`,
-/// creates the new thread with full transcript, and enqueues `continuation_prompt` as the next turn.
+/// Verifies the bundle digest, applies the workspace patch, and commits the thread,
+/// transcript and continuation together before emitting a wake signal.
 pub fn ThreadOrchestrator.handoff_import(
     mut orch: ThreadOrchestrator,
     bundle: HandoffBundle,
@@ -1207,25 +1221,12 @@ pub fn ThreadOrchestrator.handoff_import(
     }
     fails { ThreadError }
 {
-    // 1. Constant-time OpenSSL SHA-256 integrity check BEFORE touching disk or DB.
     verify_handoff_digest(bundle.clone())?
 
     if dest_workspace_dir.trim().is_empty() {
         fail .InvalidInput { detail: "dest_workspace_dir must be non-empty" }
     }
 
-    // 2. Apply binary git diff + untracked files (validates every path against traversal).
-    if !bundle.git_diff_binary_b64.is_empty() || !bundle.untracked_files.is_empty() {
-        let patch = GitPatch {
-            base_head: bundle.base_head.clone(),
-            branch: bundle.branch.clone(),
-            diff_binary_b64: bundle.git_diff_binary_b64.clone(),
-            untracked_files: bundle.untracked_files.clone(),
-        }
-        apply_git_patch(dest_workspace_dir, patch)?
-    }
-
-    // 3. Create imported thread record.
     let new_tid = ThreadId.new(generate_id("thr")?)
     let now = now_unix_ms()
     let iso: WorkspaceIsolation = if !bundle.branch.is_empty() {
@@ -1253,30 +1254,24 @@ pub fn ThreadOrchestrator.handoff_import(
         created_at_ms: now,
         updated_at_ms: now,
     }
+    match try orch.store.db.begin_immediate() {
+        .Ok(()) => ()
+        .Err(e) => fail map_sql_err(e)
+    }
+    errdefer orch.store.db.rollback()
     orch.store.insert_thread(rec.clone())?
 
-    // 4. Import every transcript JSONL line.
-    if !bundle.transcript_jsonl.trim().is_empty() {
-        let lines = bundle.transcript_jsonl.lines()
-        for i in 0..lines.len() {
-            let line = lines[i].trim()
-            if line.is_empty() { continue }
-            if (try std.json.decode<ThreadMessage>(line)).ok() is .Some(m) {
-                let _ = orch.store.append_message(
-                    new_tid,
-                    m.role,
-                    m.kind,
-                    m.content,
-                    m.sender_thread_id,
-                    .None,
-                    m.created_at_ms
-                )?
-            }
+    for raw_line in bundle.transcript_jsonl.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        let .Ok(m) = try std.json.decode<ThreadMessage>(line) else {
+            fail .InvalidInput { detail: "invalid message in handoff transcript" }
         }
+        let _ = append_message_in_tx(orch.store, new_tid, m.role, m.kind, m.content, m.sender_thread_id, .None, m.created_at_ms)?
     }
 
-    // 5. Enqueue `continuation_prompt` as the next turn + emit wake signal.
-    let _ = orch.store.append_message(
+    let _ = append_message_in_tx(
+        orch.store,
         new_tid.clone(),
         "activity",
         "activity",
@@ -1286,7 +1281,8 @@ pub fn ThreadOrchestrator.handoff_import(
         now
     )?
     if !bundle.continuation_prompt.trim().is_empty() {
-        let _ = orch.store.append_message(
+        let _ = append_message_in_tx(
+            orch.store,
             new_tid.clone(),
             "user",
             "message",
@@ -1304,7 +1300,32 @@ pub fn ThreadOrchestrator.handoff_import(
             now
         )?
     }
-    record_signal(mut orch, thread_signal_key(new_tid), "{\"event\":\"handoff_imported\",\"handoff_id\":\"${bundle.handoff_id}\"}")
+    if !bundle.git_diff_binary_b64.is_empty() || !bundle.untracked_files.is_empty() {
+        let patch = GitPatch {
+            base_head: bundle.base_head.clone(),
+            branch: bundle.branch.clone(),
+            diff_binary_b64: bundle.git_diff_binary_b64.clone(),
+            untracked_files: bundle.untracked_files.clone(),
+        }
+        apply_patch_then(dest_workspace_dir, patch) {
+            match try orch.store.db.commit() {
+                .Ok(()) => .Ok(())
+                .Err(e) => .Err(map_sql_err(e))
+            }
+        }?
+    } else {
+        match try orch.store.db.commit() {
+            .Ok(()) => ()
+            .Err(e) => fail map_sql_err(e)
+        }
+    }
+
+    let signal = std.json.Writer.new()
+    signal.object { mut signal =>
+        signal.field_str("event", "handoff_imported")
+        signal.field_str("handoff_id", bundle.handoff_id)
+    }
+    record_signal(mut orch, thread_signal_key(new_tid), signal.finish())
     rec
 }
 
@@ -1312,8 +1333,7 @@ priv fn extract_json_str_opt(json_text: str, key: str) -> Option<str> {
     let bytes = std.bytes.of_str(json_text)
     let cur = std.json.Cursor.new(bytes)
     let fv = (try cur.field(key)).ok() ?? return .None
-    let ds = marrow.ribo_core.decode_json_str(fv) ?? return .None
-    .Some(ds.text)
+    (try fv.as_str()).ok()
 }
 
 /// Reads a thread page with viewer sanitization applied via `sanitize_thread_messages`,
