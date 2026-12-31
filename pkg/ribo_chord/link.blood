@@ -92,7 +92,10 @@ pub fn encode_wire_error(err: WireErrorEnvelope) -> str {
 }
 
 priv fn json_obj_get(keys: buf<str>, values: buf<std.json.Value>, name: str) -> Option<std.json.Value> {
-    for i in 0..keys.len() {
+    // Value.parse decodes key escapes and retains duplicates in source order.
+    let i = keys.len()
+    while i > 0u64 {
+        i -= 1u64
         if keys[i] == name {
             return .Some(clone_json(values[i]))
         }
@@ -1387,7 +1390,7 @@ pub fn RelayRouter.route_upstream(
 
 priv struct ProviderMemberSlot {
     member_id: u64
-    value: Option<std.json.Value>
+    tracker: Option<DeltaTracker>
     failed_error_json: Option<str>
     encoder: Option<DeltaEncoder>
     pending_ops: Option<Vec<DeltaOp>>
@@ -1440,7 +1443,7 @@ priv fn ProviderHold.ensure_slot(mut h: ProviderHold, member_id: u64) -> u64 {
     let idx = h.slots.len()
     h.slots.push(ProviderMemberSlot {
         member_id,
-        value: .None,
+        tracker: .None,
         failed_error_json: .None,
         encoder: .None,
         pending_ops: .None,
@@ -1451,14 +1454,14 @@ priv fn ProviderHold.ensure_slot(mut h: ProviderHold, member_id: u64) -> u64 {
 
 pub fn ProviderHold.set_initial_member(mut h: ProviderHold, member_id: u64, value: std.json.Value) -> () {
     let idx = h.ensure_slot(member_id)
-    h.slots[idx].value = .Some(clone_json(value))
+    h.slots[idx].tracker = .Some(DeltaTracker.new(member_id, value))
     h.slots[idx].failed_error_json = .None
     h.slots[idx].newly_failed = false
 }
 
 pub fn ProviderHold.set_initial_failed(mut h: ProviderHold, member_id: u64, err: WireErrorEnvelope) -> () {
     let idx = h.ensure_slot(member_id)
-    h.slots[idx].value = .None
+    h.slots[idx].tracker = .None
     h.slots[idx].failed_error_json = .Some(encode_wire_error(err))
     h.slots[idx].newly_failed = false
 }
@@ -1480,10 +1483,10 @@ pub fn ProviderHold.emit_bound(mut h: ProviderHold, allow_compress: bool) -> Bou
     for i in 0..h.slots.len() {
         if h.slots[i].failed_error_json is .Some(ej) {
             failed.push(MemberError { member: h.slots[i].member_id, error_json: ej.clone() })
-        } else if h.slots[i].value is .Some(val) {
+        } else if h.slots[i].tracker is .Some(snapshot) {
             members.push(MemberValue {
                 member: h.slots[i].member_id,
-                value: Part.from_str(val.encode(), allow_compress),
+                value: Part.from_str(snapshot.value.encode(), allow_compress),
             })
         }
     }
@@ -1520,7 +1523,7 @@ pub fn ProviderHold.update_member(
     let was_failed = h.slots[idx].failed_error_json.is_some()
     h.slots[idx].failed_error_json = .None
     h.slots[idx].newly_failed = false
-    h.slots[idx].value = .Some(clone_json(new_val))
+    h.slots[idx].tracker = .Some(DeltaTracker.new(member_id, new_val))
     if was_failed {
         h.slots[idx].encoder = .None
         h.slots[idx].pending_ops = .Some([.Replace { value: clone_json(new_val) }])
@@ -1532,6 +1535,10 @@ pub fn ProviderHold.update_member(
 /// Flushes pending member deltas and member failures into one `StateEntry`, lazily initializing
 /// per-member `DeltaEncoder`s only for members that actually emit ops.
 pub fn ProviderHold.flush_state(mut h: ProviderHold, allow_compress: bool) -> Option<StateEntry> {
+    h.take_state(allow_compress, false)
+}
+
+priv fn ProviderHold.take_state(mut h: ProviderHold, allow_compress: bool, compact: bool) -> Option<StateEntry> {
     let member_ops: Vec<MemberOps> = []
     let failed: Vec<MemberError> = []
     for i in 0..h.slots.len() {
@@ -1549,6 +1556,15 @@ pub fn ProviderHold.flush_state(mut h: ProviderHold, allow_compress: bool) -> Op
                         .None => DeltaEncoder.new_with_key(h.sip_key)
                     }
                     let wire_json = enc.encode_json(ops.view_of())
+                    // Only snapshot-driven updates may substitute a shorter root replacement.
+                    // Reset the dictionary too, exactly as the receiver does on "r".
+                    if compact && !ops[0].is_replace() && h.slots[i].tracker is .Some(snapshot) {
+                        let full = "[[\"r\",${snapshot.value.encode()}]]"
+                        if full.len() < wire_json.len() {
+                            enc.reset()
+                            wire_json = full
+                        }
+                    }
                     h.slots[i].encoder = .Some(move enc)
                     member_ops.push(MemberOps {
                         member: h.slots[i].member_id,
@@ -1581,4 +1597,113 @@ pub fn ProviderHold.validate_call(h: ProviderHold, method_idx: u64) -> Result<()
         fail .Protocol { msg: "hold ${h.hold_id}: no method $method_idx" }
     }
     .Ok(())
+}
+
+/// Visibility is resolved by the host, independently of the wire's tick/method grants.
+/// Optional members require both admission and an explicit follow.
+pub struct HostAdmission {
+    pub allowed: Vec<u64>
+    pub optional: Vec<u64>
+}
+
+pub fn HostAdmission.new(
+    viewer: AdmittedObjectSession, grants: GrantSetTable, required_ticks: [Option<str>], optional: [u64]
+) -> HostAdmission {
+    let allowed: Vec<u64> = []
+    for i in 0..required_ticks.len() {
+        if viewer.can_see_member(grants, required_ticks[i]) { allowed.push(i) }
+    }
+    let watched: Vec<u64> = []
+    for member in optional { watched.push(member) }
+    HostAdmission { allowed, optional: watched }
+}
+
+priv fn HostAdmission.snapshots(
+    policy: HostAdmission, values: [str], follows: Option<HoldFollows>
+) -> Vec<(u64, std.json.Value)> fails { ChordError } {
+    if follows is .Some(f) {
+        for member in f.members {
+            if !policy.optional.contains(member) {
+                fail .Protocol { msg: "no followed member $member" }
+            }
+        }
+    }
+    // Validate the entire visible batch before touching any tracker or dictionary.
+    let parsed: Vec<(u64, std.json.Value)> = []
+    for i in 0..values.len() {
+        if !policy.allowed.contains(i) { continue }
+        if policy.optional.contains(i) {
+            let .Some(f) = follows else { continue }
+            if !f.members.contains(i) { continue }
+        }
+        let .Ok(value) = try std.json.Value.parse(values[i]) else {
+            fail .InvalidJson { msg: "invalid snapshot for member $i" }
+        }
+        parsed.push((i, move value))
+    }
+    parsed
+}
+
+/// Own one per (link, origin, hold) and discard on Release. No shared encoder state.
+pub struct HostFollow {
+    priv provider: ProviderHold
+    priv follows: Option<HoldFollows>
+}
+
+pub fn HostFollow.bind(
+    flow: OriginFlow, hold: u64, granted: Vec<u64>, values: [str],
+    admission: HostAdmission, follows: Option<HoldFollows>
+) -> (HostFollow, BoundEntry) fails { ChordError } {
+    let provider = ProviderHold.new_with_key(hold, granted.clone(), 0u64, flow.sip_key)
+    for (member, value) in admission.snapshots(values, follows)? {
+        provider.set_initial_member(member, value)
+    }
+    let bound = provider.emit_bound(false)
+    if follows is .Some(f) { bound.follows = .Some(f.n) }
+    (HostFollow { provider: move provider, follows: follows.clone() }, move bound)
+}
+
+/// Pass Some for a Follow frame and None for a source or admission refresh.
+/// Only newly visible members need fresh roots. A retired slot loses its dictionary.
+pub fn HostFollow.refresh(
+    mut sub: HostFollow, values: [str], admission: HostAdmission, next: Option<HoldFollows>
+) -> Option<StateEntry> fails { ChordError } {
+    if next is .Some(f) && sub.follows is .Some(old) && f.n <= old.n { return .None }
+    let follows = if next.is_some() { next.clone() } else { sub.follows.clone() }
+    let parsed = admission.snapshots(values, follows)?
+    let retired: Vec<u64> = []
+    let fresh: Vec<FreshEntry> = []
+    let slots = std.mem.replace(mut sub.provider.slots, [])
+    for slot in move slots {
+        if !parsed.any(|pair| pair.0 == slot.member_id) {
+            retired.push(slot.member_id)
+        } else {
+            sub.provider.slots.push(move slot)
+        }
+    }
+    for (member, value) in parsed {
+        let i = sub.provider.ensure_slot(member)
+        let .Some(tracker) = std.mem.replace(mut sub.provider.slots[i].tracker, .None) else {
+            sub.provider.update_member(member, value, [.Replace { value: clone_json(value) }])
+            if follows is .Some(f) && admission.optional.contains(member) {
+                fresh.push(FreshEntry { member, n: f.n })
+            }
+            continue
+        }
+        if tracker.value != value {
+            let change = tracker.prepare_replace(value)
+            change.ops = diff_revisions(tracker.value, value)
+            tracker.adopt(mut change)?
+            sub.provider.slots[i].pending_ops = .Some(move change.ops)
+        }
+        sub.provider.slots[i].tracker = .Some(move tracker)
+    }
+    sub.follows = move follows
+    let state = sub.provider.take_state(false, true) ?? StateEntry {
+        hold: sub.provider.hold_id, members: [], failed: [], retired: [], fresh: [],
+    }
+    if state.members.is_empty() && retired.is_empty() && fresh.is_empty() { return .None }
+    state.retired = move retired
+    state.fresh = move fresh
+    .Some(move state)
 }
