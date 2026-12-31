@@ -16,6 +16,8 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { symlinkSync } from "node:fs";
+import { runInNewContext } from "node:vm";
 
 interface ToolCallTurn {
   id: string;
@@ -7126,6 +7128,432 @@ async function main() {
         ]), JSON.stringify(messages));
       });
       return "fork rewrote the cut to the kept entry and projected the summary followed by both retained messages";
+    });
+
+    // Batch 2: verify the persisted file, reconstructed context, and provider requests.
+    async function withRpcArgs<T>(env: IsolatedEnv, args: string[], fn: (rpc: RpcClient) => Promise<T>) {
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", ...args]), env);
+      try {
+        return await fn(rpc);
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+    }
+
+    function transcriptTexts(messages: RpcRow[]) {
+      return messages.map(message => [message.role, contentText(message.content)]);
+    }
+
+    async function forkOptions(rpc: RpcClient) {
+      return (await sessionCommand(rpc, "get_fork_messages")).messages as RpcRow[];
+    }
+
+    await runScenario("[#18987] Forking the first in-memory prompt keeps the new session off disk", async env => {
+      mock.setTurns([{ text: "First answer" }]);
+      await withSessionRpc(env, undefined, async rpc => {
+        const before = await sessionCommand(rpc, "get_state");
+        assert(before.sessionFile === null, JSON.stringify(before));
+        await settledPrompt(rpc, "Say hi");
+        const prompts = await forkOptions(rpc);
+        assert(prompts.length === 1 && prompts[0].text === "Say hi", JSON.stringify(prompts));
+        assert((await conversation(rpc)).length === 2, "the original conversation should contain a completed turn");
+        const fork = await sessionCommand(rpc, "fork", { entryId: prompts[0].entryId });
+        assert(fork.cancelled === false && fork.text === "Say hi", JSON.stringify(fork));
+        assert((await conversation(rpc)).length === 0, "the selected prompt remained in the fork");
+        const after = await sessionCommand(rpc, "get_state");
+        assert(after.sessionFile === null && jsonlFiles(env).length === 0, JSON.stringify(after));
+      });
+      return "the selected prompt became editable and the empty fork did not write a file";
+    });
+
+    await runScenario("[#18988] Forking the middle prompt preserves only the earlier turn", async env => {
+      const path = join(env.sessionsDir, "middle.jsonl");
+      mock.setTurns([{ text: "One" }, { text: "Two" }, { text: "Three" }]);
+      await withSessionRpc(env, path, async rpc => {
+        for (const text of ["Say one", "Say two", "Say three"]) await settledPrompt(rpc, text);
+        const prompts = await forkOptions(rpc);
+        assert(Bun.deepEquals(prompts.map(prompt => prompt.text), ["Say one", "Say two", "Say three"]), JSON.stringify(prompts));
+        const original = readFileSync(path, "utf8");
+        const fork = await sessionCommand(rpc, "fork", { entryId: prompts[1].entryId });
+        assert(fork.cancelled === false && fork.text === "Say two", JSON.stringify(fork));
+        assert(Bun.deepEquals(transcriptTexts(await conversation(rpc)), [["user", "Say one"], ["assistant", "One"]]), "the fork did not preserve exactly the first turn");
+        const { sessionFile } = await sessionCommand(rpc, "get_state");
+        assert(typeof sessionFile === "string" && readSession(sessionFile).header.parentSession === path, JSON.stringify(sessionFile));
+        assert(readFileSync(path, "utf8") === original, "fork rewrote the original conversation");
+      });
+      return "the second prompt became editable and only the first exchange survived in the new file";
+    });
+
+    await runScenario("[#21024] An unterminated non-session file is left byte-for-byte intact", async env => {
+      const raw = '{"type":"message","id":"1"}';
+      const path = fixture(env.sessionsDir, "not-session.jsonl", raw);
+      const result = await runMito(bin, [...sessionArgs(path), "--mode", "rpc"], env);
+      assert(result.code !== 0 && result.stderr.includes("not a valid") && result.stderr.includes(path), result.stderr);
+      assert(readFileSync(path, "utf8") === raw, "invalid file was repaired as though it were a session");
+      return "RPC refused the file without adding a newline or replacing its bytes";
+    });
+
+    for (const [title, corrupt] of [
+      ["[#21033] Continuing the most recent session skips an unrelated JSONL file", '{"type":"not-session"}\n'],
+      ["[#21034] Continuing the most recent session skips an oversized corrupt file", "x".repeat(1024 * 1024 + 1)],
+    ] as const) {
+      await runScenario(title, async env => {
+        const valid = seed(env, []);
+        const invalid = fixture(env.sessionsDir, "invalid.jsonl", corrupt);
+        await withRpcArgs(env, ["--session-dir", env.sessionsDir, "--continue"], async rpc => {
+          const state = await sessionCommand(rpc, "get_state");
+          assert(state.sessionId === "source" && state.sessionFile === valid, JSON.stringify(state));
+        });
+        assert(readFileSync(invalid, "utf8") === corrupt, "discovery touched the invalid candidate");
+        return "RPC selected the valid session and left the corrupt candidate untouched";
+      });
+    }
+
+    await runScenario("[#21039] Reopening a session keeps its explicitly configured storage directory", async env => {
+      const custom = join(env.root, "custom");
+      const origin = join(env.root, "original-project");
+      mkdirSync(origin);
+      const path = fixture(custom, "original.jsonl", JSON.stringify({
+        type: "session", version: 3, id: "original", timestamp: "2025-01-01T00:00:00Z", cwd: origin,
+      }) + "\n");
+      mock.setTurns([{ text: "New answer" }]);
+      await withRpcArgs(env, ["--session-dir", custom, "--session", path], async rpc => {
+        assert((await sessionCommand(rpc, "get_state")).sessionFile === path, "custom source path changed on open");
+        await sessionCommand(rpc, "new_session");
+        const { sessionFile } = await sessionCommand(rpc, "get_state");
+        assert(typeof sessionFile === "string" && sessionFile !== path && dirname(sessionFile) === custom, JSON.stringify(sessionFile));
+        await settledPrompt(rpc, "New question");
+        assert(readSession(sessionFile).entries.some(entry => entryMessageText(entry) === "New answer"), "new session was not written to the custom directory");
+      });
+      return "opening a session from a different working directory retained explicit storage for its replacement";
+    });
+
+    await runScenario("[#21041] Reopening a session does not create its replacement directory until the first prompt", async env => {
+      const sessions = join(env.agentDir, "sessions");
+      const source = fixture(join(sessions, "--original--"), "original.jsonl", [
+        { type: "session", version: 3, id: "original", timestamp: "2025-01-01T00:00:00Z", cwd: join(env.root, "removed") },
+        { ...user("Earlier question"), id: "e1", parentId: null, timestamp: "2025-01-01T00:00:01Z" },
+      ].map(row => JSON.stringify(row)).join("\n") + "\n");
+      const folders = readdirSync(sessions).sort();
+      mock.setTurns([{ text: "New answer" }]);
+      await withRpcArgs(env, ["--session", source], async rpc => {
+        assert((await sessionCommand(rpc, "get_state")).sessionFile === source, "did not reopen the source");
+        assert(Bun.deepEquals(readdirSync(sessions).sort(), folders), "opening the source created a directory");
+        await sessionCommand(rpc, "new_session");
+        const { sessionFile } = await sessionCommand(rpc, "get_state");
+        assert(typeof sessionFile === "string" && !existsSync(dirname(sessionFile)), JSON.stringify(sessionFile));
+        await settledPrompt(rpc, "Write the first turn");
+        assert(existsSync(sessionFile) && dirname(dirname(sessionFile)) === sessions, JSON.stringify(sessionFile));
+      });
+      return "opening and replacing a default session left storage untouched until the first new turn";
+    });
+
+    await runScenario("[#21213] A trusted project session directory overrides the global directory", async env => {
+      const global = join(env.root, "global");
+      writeFileSync(env.settingsJsonPath, JSON.stringify(defaultSettingsObj({ sessionDir: global })));
+      writeProjectSettings(env, { sessionDir: "./sessions" });
+      mock.setTurns([{ text: "Saved answer" }]);
+      await withRpcArgs(env, ["--approve"], async rpc => {
+        await settledPrompt(rpc, "Save this");
+        const { sessionFile } = await sessionCommand(rpc, "get_state");
+        assert(typeof sessionFile === "string" && dirname(resolve(env.cwd, sessionFile)) === join(env.cwd, "sessions"), JSON.stringify(sessionFile));
+        assert(readSession(resolve(env.cwd, sessionFile)).entries.some(e => entryMessageText(e) === "Saved answer"), "missing saved answer");
+      });
+      assert(!existsSync(global), "the overridden global directory was created");
+      return "RPC saved the first turn under the relative project directory";
+    });
+
+    for (const [title, kind] of [
+      ["[#21757] Discovery through a symlinked session directory retains the alias path", "directory"],
+      ["[#21758] A broken session directory link leaves valid sessions discoverable", "broken"],
+      ["[#21759] A session discovery directory entry that links to a file is ignored", "file"],
+    ] as const) {
+      await runScenario(title, async env => {
+        const linked = kind === "directory";
+        const owner = linked ? join(env.root, "linked") : join(env.sessionsDir, "--regular--");
+        fixture(owner, "found.jsonl", JSON.stringify({
+          type: "session", version: 3, id: "found", timestamp: "2025-01-01T00:00:00Z", cwd: env.cwd,
+        }) + "\n");
+        const alias = join(env.sessionsDir, "--alias--");
+        if (linked) symlinkSync(owner, alias, "dir");
+        if (kind === "broken") {
+          const removed = join(env.root, "removed");
+          mkdirSync(removed);
+          symlinkSync(removed, alias, "dir");
+          rmSync(removed, { recursive: true });
+        }
+        if (kind === "file") {
+          const target = fixture(env.root, "not-a-directory", JSON.stringify({
+            type: "session", version: 3, id: "file-target", timestamp: "2026-01-01T00:00:00Z", cwd: env.cwd,
+          }) + "\n");
+          symlinkSync(target, alias, "file");
+        }
+        await withRpcArgs(env, ["--session-dir", env.sessionsDir, "--continue"], async rpc => {
+          const state = await sessionCommand(rpc, "get_state");
+          assert(state.sessionId === "found" && state.sessionFile === join(linked ? alias : owner, "found.jsonl"), JSON.stringify(state));
+        });
+        return "RPC continued the valid session at its discovered path";
+      });
+    }
+
+    await runScenario("[#21569] RPC reconstructs empty content for null user and assistant messages and a missing tool result", async env => {
+      const reply = assistant("placeholder");
+      const path = seed(env, [
+        { type: "message", message: { role: "user", content: null, timestamp: 1 } },
+        { ...reply, message: { ...reply.message, content: null } },
+        { type: "message", message: { role: "toolResult", toolCallId: "call_1", toolName: "read", isError: false, timestamp: 3 } },
+      ]);
+      await withSessionRpc(env, path, async rpc => {
+        const messages = await conversation(rpc);
+        assert(Bun.deepEquals(messages.map(m => [m.role, m.content]), [
+          ["user", []], ["assistant", []], ["toolResult", []],
+        ]), JSON.stringify(messages));
+      });
+      return "all three loaded roles were retained with empty content blocks";
+    });
+
+    async function exportedTreeViewer(env: IsolatedEnv, path: string) {
+      const outputPath = join(env.root, "out.html");
+      await withSessionRpc(env, path, async rpc => {
+        assert((await sessionCommand(rpc, "export_html", { outputPath })).path === outputPath, "RPC returned the wrong export path");
+      });
+      const html = readFileSync(outputPath, "utf8");
+      const data = html.match(/<script id="session-data" type="application\/json">([\s\S]*?)<\/script>/)?.[1];
+      const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1];
+      assert(data && script, "missing exported session data or viewer script");
+      const browser = { document: {
+        getElementById: (id: string) => id === "session-data" ? { textContent: data } : null,
+        querySelectorAll: () => [],
+      }, window: {} };
+      runInNewContext(script, browser, { timeout: 10_000 });
+      type TreeNode = { entry: { id: string }; children: TreeNode[] };
+      const { __PI_TREE_API__: viewer } = browser.window as { __PI_TREE_API__: {
+        buildTree: () => TreeNode[];
+        buildActivePathIds: (id: string) => Set<string>;
+        flattenTree: (roots: TreeNode[], active: Set<string>) => Array<{ node: TreeNode; active: boolean }>;
+        findNewestLeaf: (id: string) => string;
+        getPath: (id: string) => Array<{ id: string }>;
+      } };
+      assert(viewer, "exported viewer did not load");
+      return viewer;
+    }
+
+    await runScenario("[#19551] The exported viewer traverses a 20,000-entry single-child session tree", async env => {
+      const depth = 20_000;
+      const path = seed(env, Array.from({ length: depth }, () => user("x")));
+      const viewer = await exportedTreeViewer(env, path);
+      const roots = viewer.buildTree();
+      assert(roots.length === 1 && roots[0].entry.id === "e1", "wrong tree root");
+      const leaf = `e${depth}`;
+      const pathIds = viewer.getPath(leaf);
+      const flat = viewer.flattenTree(roots, viewer.buildActivePathIds(leaf));
+      assert(flat.length === depth && flat.at(-1)?.node.entry.id === leaf && flat.every(row => row.active), "incomplete flattened active path");
+      assert(pathIds.length === depth && pathIds[0].id === "e1" && pathIds.at(-1)?.id === leaf, "wrong leaf ancestry");
+      assert(viewer.findNewestLeaf("e1") === leaf, "did not find the deepest leaf");
+      return "the generated viewer built, flattened, and walked the full tree";
+    });
+
+    await runScenario("[#18998] A settled RPC prompt leaves the session idle and ready for another prompt", async env => {
+      mock.setTurns([{ text: "First answer" }, { text: "Second answer" }]);
+      await withSessionRpc(env, undefined, async rpc => {
+        await settledPrompt(rpc, "First message");
+        assert((await sessionCommand(rpc, "get_state")).isStreaming === false, "the first run did not return to idle");
+        await settledPrompt(rpc, "Second message");
+        assert(Bun.deepEquals(transcriptTexts(await conversation(rpc)), [
+          ["user", "First message"], ["assistant", "First answer"],
+          ["user", "Second message"], ["assistant", "Second answer"],
+        ]), "the second prompt did not complete in the same session");
+      });
+      return "both prompts ran to completion with an idle state between them";
+    });
+
+    for (const [title, queue] of [
+      ["[#21505] Concurrent prompts with follow-up behavior share one active run", true],
+      ["[#21507] Concurrent prompts without a queue policy keep the first run and reject the second", false],
+    ] as const) {
+      await runScenario(title, async env => {
+        const gate = makeGate();
+        mock.setTurns([{ text: "First answer", hold: gate.hold }, { text: "Second answer" }]);
+        await withSessionRpc(env, undefined, async rpc => {
+          try {
+            const policy = queue ? { streamingBehavior: "followUp" } : {};
+            rpc.send({ id: "first", type: "prompt", message: "First question", ...policy });
+            rpc.send({ id: "second", type: "prompt", message: "Second question", ...policy });
+            const [first, second] = await Promise.all([rpc.waitForResponse("first"), rpc.waitForResponse("second")]);
+            assert(first.success === true && (first.data as RpcRow).disposition === "started", JSON.stringify(first));
+            if (queue) {
+              assert(second.success === true && (second.data as RpcRow).disposition === "queued", JSON.stringify(second));
+            } else {
+              assert(second.success === false && second.error === "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.", JSON.stringify(second));
+            }
+            await rpc.waitFor(e => e.type === "message_update", "first prompt streaming");
+            assert(mock.requests.length === 1, "the second prompt started a competing provider request");
+          } finally {
+            gate.release();
+          }
+          await rpc.waitFor(e => e.type === "agent_settled", "concurrent prompts settled");
+          const messages = await conversation(rpc);
+          const expected = [["user", "First question"], ["assistant", "First answer"]];
+          if (queue) expected.push(["user", "Second question"], ["assistant", "Second answer"]);
+          assert(Bun.deepEquals(transcriptTexts(messages), expected), JSON.stringify(messages));
+          const state = await sessionCommand(rpc, "get_state");
+          assert(state.isStreaming === false && state.pendingMessageCount === 0, JSON.stringify(state));
+          assert(rpc.transcript.filter(e => e.type === "agent_start").length === 1, JSON.stringify(rpc.transcript));
+          assert(mock.requests.length === (queue ? 2 : 1), "unexpected provider request count");
+        });
+        return "both RPC requests arrived before provider settlement and produced a single agent run";
+      });
+    }
+
+    for (const [title, steer, mode] of [
+      ["[#21519] One-at-a-time steering places each queued message in its own turn", true, "one-at-a-time"],
+      ["[#21520] One-at-a-time follow-up drains in order after the tool turn completes", false, "one-at-a-time"],
+      ["[#21521] All-mode steering places both queued messages in the first post-tool request", true, "all"],
+      ["[#21522] All-mode follow-up batches both messages after the original response", false, "all"],
+    ] as const) {
+      await runScenario(title, async env => {
+        const releasePath = join(env.cwd, "release-tool");
+        mock.setTurns([
+          { toolCalls: [{ id: "wait", name: "bash", arguments: {
+            command: 'while [ ! -f release-tool ]; do sleep 0.05; done; printf "tool released"',
+          } }] },
+          ...(!steer ? [{ text: "Original run complete" }] : []),
+          { text: mode === "all" ? "Batched response" : "First queued response" },
+          ...(mode === "one-at-a-time" ? [{ text: "Second queued response" }] : []),
+        ]);
+        const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [
+          "--tools", "bash", "--mode", "rpc", "--session", join(env.sessionsDir, "queue.jsonl"),
+        ]), env);
+        const queue = steer ? "steer" : "follow_up";
+        try {
+          await sessionCommand(rpc, steer ? "set_steering_mode" : "set_follow_up_mode", { mode });
+          await sessionCommand(rpc, "prompt", { message: "Start" });
+          await rpc.waitFor(e => e.type === "tool_execution_start" && e.toolCallId === "wait", "blocked tool execution");
+          for (const message of ["First queued input", "Second queued input"]) {
+            await sessionCommand(rpc, queue, { message });
+          }
+          writeFileSync(releasePath, "");
+          await rpc.waitFor(e => e.type === "agent_settled", "queue drain");
+          const messages = await conversation(rpc);
+          const assistantTexts = messages.filter(m => m.role === "assistant").map(m => contentText(m.content));
+          assert(Bun.deepEquals(assistantTexts, [
+            "",
+            ...(!steer ? ["Original run complete"] : []),
+            ...(mode === "all" ? ["Batched response"] : ["First queued response", "Second queued response"]),
+          ]), JSON.stringify(messages));
+          const userTexts = messages.filter(m => m.role === "user").map(m => contentText(m.content));
+          assert(Bun.deepEquals(userTexts, ["Start", "First queued input", "Second queued input"]), JSON.stringify(userTexts));
+          const firstQueued = steer ? 1 : 2;
+          assert(mock.requests.length === firstQueued + (mode === "all" ? 1 : 2), "unexpected turn count");
+          assert(requestMessagesJson(mock.requests[1]).includes("tool released"), "the real tool result was not in context");
+          if (!steer) assert(Bun.deepEquals(requestUserTexts(mock.requests[1]), ["Start"]), "follow-up interrupted the original tool loop");
+          assert(Bun.deepEquals(requestUserTexts(mock.requests[firstQueued]), [
+            "Start", "First queued input", ...(mode === "all" ? ["Second queued input"] : []),
+          ]), "the first queued request had the wrong batch");
+          assert(Bun.deepEquals(requestUserTexts(mock.requests.at(-1)!), userTexts), "the final provider request lost a queued input");
+        } finally {
+          writeFileSync(releasePath, "");
+          assert((await rpc.close()) === 0, rpc.stderr);
+        }
+        return "the provider requests and stored user and assistant messages agree on queue order and batching";
+      });
+    }
+
+    await runScenario("[#21536] A retryable provider error is terminal when retry is disabled", async env => {
+      mock.setTurns([{ httpStatus: 503, httpBody: '{"error":{"message":"service overloaded"}}' }]);
+      await withSessionRpc(env, undefined, async rpc => {
+        await settledPrompt(rpc, "Please answer");
+        const messages = await conversation(rpc);
+        assert(messages.at(-1)?.stopReason === "error", JSON.stringify(messages));
+        assert(mock.requests.length === 1 && !rpc.transcript.some(e => e.type === "auto_retry_start"), JSON.stringify(rpc.transcript));
+      });
+      return "one retryable HTTP failure settled as a terminal assistant error";
+    }, { settingsObj: { retry: { enabled: false } } });
+
+    await runScenario("[#21544] A terminal provider error emits one agent_end before settlement", async env => {
+      mock.setTurns([{ httpStatus: 401, httpBody: '{"error":{"message":"invalid API key"}}' }]);
+      await withSessionRpc(env, undefined, async rpc => {
+        await settledPrompt(rpc, "Please answer");
+        const events = rpc.transcript.filter(e => e.type !== "response");
+        assert(events.filter(e => e.type === "agent_end").length === 1 && events.at(-1)?.type === "agent_settled", JSON.stringify(events));
+        const messages = await conversation(rpc);
+        assert(messages.at(-1)?.role === "assistant" && messages.at(-1)?.stopReason === "error", JSON.stringify(messages));
+      });
+      return "the failed run published a single end event and then settled";
+    });
+
+    await runScenario("[#21545] An aborted RPC run ends once and persists the aborted assistant", async env => {
+      const path = join(env.sessionsDir, "cancelled.jsonl");
+      const gate = makeGate();
+      mock.setTurns([{ text: "Partial answer", hold: gate.hold }]);
+      await withSessionRpc(env, path, async rpc => {
+        try {
+          await sessionCommand(rpc, "prompt", { message: "Please answer" });
+          await rpc.waitFor(e => e.type === "message_update", "first assistant delta");
+          await sessionCommand(rpc, "abort");
+          await rpc.waitFor(e => e.type === "agent_settled", "abort settlement");
+          const events = rpc.transcript.filter(e => e.type !== "response");
+          assert(events.filter(e => e.type === "agent_end").length === 1 && events.at(-1)?.type === "agent_settled", JSON.stringify(events));
+        } finally {
+          gate.release();
+        }
+      });
+      await withSessionRpc(env, path, async rpc => {
+        const last = (await conversation(rpc)).at(-1);
+        assert(last?.role === "assistant" && last.stopReason === "aborted", JSON.stringify(last));
+      });
+      return "the aborted turn settled and a fresh RPC process recovered the aborted assistant message";
+    });
+
+    await runScenario("[#21404] Pre-prompt compaction ignores high usage from a retained pre-compaction answer", async env => {
+      // The retained answer is large enough to leave a cut point, and small
+      // enough that estimated tokens alone do not trigger compaction.
+      const old = assistant("Earlier answer " + "x".repeat(84_000));
+      const path = seed(env, [
+        user("Earlier question"),
+        { ...old, message: { ...old.message, usage: { input: 610_000, output: 1, totalTokens: 610_001 } } },
+        { type: "compaction", summary: "Existing summary", firstKeptEntryId: "e1", tokensBefore: 610_001 },
+        user("Recovery payload"),
+      ]);
+      mock.setTurns([{ text: "Resumed answer", usage: { input: 12, output: 5 } }]);
+      await withSessionRpc(env, path, async rpc => {
+        await settledPrompt(rpc, "New question");
+        const entries = readSession(path).entries;
+        assert(Bun.deepEquals(compactions(entries).map(e => e.summary), ["Existing summary"]), JSON.stringify(entries));
+        assert(mock.requests.length === 1 && !rpc.transcript.some(e => e.type === "auto_compaction_start"), JSON.stringify(rpc.transcript));
+        const request = requestMessagesJson(mock.requests[0]);
+        assert(request.includes("Existing summary") && request.includes("Earlier answer") && request.includes("New question"), request);
+      });
+      return "the prior answer stayed in context without its stale usage starting another compaction";
+    });
+
+    await runScenario("[#21770] A large zero-usage answer triggers compaction by estimated context size", async env => {
+      const models = defaultModelsConfig(mock.origin);
+      const model = models.providers["s9-oai"].models[0];
+      model.contextWindow = 40_000;
+      model.maxTokens = 100;
+      writeFileSync(env.modelsJsonPath, JSON.stringify(models));
+      const path = seed(env, [user("Prior request"), assistant("Prior answer")]);
+      mock.setTurns([
+        { text: "Long answer ".repeat(8000), usage: { input: 0, output: 0, total: 0 } },
+        { text: "Estimated-size summary" },
+      ]);
+      await withSessionRpc(env, path, async rpc => {
+        await settledPrompt(rpc, "Current question");
+        const entries = readSession(path).entries;
+        const lastAnswer = entriesOfRole(entries, "assistant").at(-1)?.message as RpcRow | undefined;
+        assert(lastAnswer?.stopReason === "stop" && (lastAnswer.usage as RpcRow).totalTokens === 0, "provider usage was not zero");
+        const events = rpc.transcript.filter(e => e.type === "auto_compaction_start" || e.type === "auto_compaction_end");
+        assert(Bun.deepEquals(events.map(e => e.type), ["auto_compaction_start", "auto_compaction_end"]), JSON.stringify(events));
+        const summaries = compactions(entries);
+        assert(mock.requests.length === 2 && summaries.length === 1 && summaries[0].summary === "Estimated-size summary",
+          "estimation did not persist a summary");
+        const estimated = summaries[0].tokensBefore;
+        assert(typeof estimated === "number" && estimated > 24_000 && estimated < model.contextWindow,
+          `unexpected estimated context size: ${estimated}`);
+        assert(requestMessagesJson(mock.requests[0]).includes("Current question") && requestMessagesJson(mock.requests[1]).includes("Prior answer"), "unexpected request order");
+      });
+      return "the zero-token assistant response crossed the threshold using the stored message estimate";
     });
   } finally {
     mock.stop();
