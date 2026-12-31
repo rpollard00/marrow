@@ -6075,6 +6075,10 @@ async function main() {
     });
 
     await runScenario("180c. RPC abort mid-stream llama.cpp then immediate clean follow-up", async (env) => {
+      // Supply the loopback fixture credential required by RPC prompt preflight.
+      writeFileSync(join(env.agentDir, "auth.json"), JSON.stringify({
+        "llama.cpp": { type: "api_key", key: "llama-rpc-loopback" },
+      }));
       return abortThenFollowUpRpcScenario(env, "llama.cpp", "local-llama", {
         slowChunks: 50,
         slowDelayMs: 120,
@@ -7836,6 +7840,244 @@ async function main() {
         encoder.encode('\ndata: [{"delta":{"content":"same event"},"finish_reason":"stop"}]}\r\n\r\n'),
       ], ["same event"], "split CRLF", 25));
       return "the split CRLF joined both data lines into one completion delta";
+    });
+
+    // Google thinking controls from google-thinking-level-map.test.ts.
+    const googleAdapters = ["s5-google", "google-vertex"] as const;
+    const geminiLevels = { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: null, max: null };
+    const runGoogleThinking = async (
+      env: IsolatedEnv,
+      provider: typeof googleAdapters[number],
+      model: string,
+      thinking: string | undefined,
+      expected: Record<string, unknown>,
+      overrides: object,
+    ) => {
+      const vertex = provider === "google-vertex";
+      const baseUrl = vertex ? `${mock.origin}/vertex/v1` : `${mock.origin}/v1beta`;
+      const api = vertex ? "google-vertex" : "google-generative-ai";
+      writeFileSync(env.modelsJsonPath, JSON.stringify({ providers: {
+        [provider]: { baseUrl, api, apiKey: "google-thinking-loopback", models: [{
+          id: model, api, reasoning: true, contextWindow: 128_000, maxTokens: 4096, ...overrides,
+        }] },
+      } }));
+      mock.reset();
+      mock.setTurns([{ text: "Thinking reply" }]);
+      const flags = thinking === undefined ? [] : ["--thinking", thinking];
+      const args = modelArgs(provider, model, [...flags, "--tools", "none", "--print", "Check thinking"]);
+      const res = await runMito(bin, args, env);
+      assert(res.code === 0 && res.stdout.includes("Thinking reply") && mock.requests.length === 1, res.stderr || res.stdout);
+      const req = mock.requests[0];
+      assert(req.path === `${new URL(baseUrl).pathname}/models/${model}:streamGenerateContent`, req.path);
+      const generation = req.body.generationConfig as { thinkingConfig?: Record<string, unknown> };
+      assert(Bun.deepEquals(generation?.thinkingConfig, expected), JSON.stringify({ provider, expected, actual: generation }));
+    };
+
+    for (const [title, model, level, expected, overrides] of [
+      ["[#12641] Google preserves Gemini 3.1 Pro medium effort",
+        "gemini-3.1-pro-preview", "medium", { thinkingLevel: "MEDIUM", includeThoughts: true }, { thinkingLevelMap: geminiLevels }],
+      ["[#12642] Google disables Gemini 2.5 thinking when omitted",
+        "gemini-2.5-flash", undefined, { thinkingBudget: 0 }, {}],
+      ["[#12643] Google emits a thinking level for Gemini 4",
+        "gemini-4-argon", "medium", { thinkingLevel: "MEDIUM", includeThoughts: true }, {}],
+      ["[#12644] Google emits XHIGH for Gemini 4 when the model supports it",
+        "gemini-4-hydrogen", "xhigh", { thinkingLevel: "XHIGH", includeThoughts: true },
+        { thinkingLevelMap: { ...geminiLevels, xhigh: "xhigh" } }],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        for (const provider of googleAdapters) await runGoogleThinking(env, provider, model, level, expected, overrides);
+        return `Generative AI and Vertex sent ${JSON.stringify(expected)}`;
+      });
+    }
+
+    await runScenario("[#12645] Google Generative AI maps xhigh and max to high", async (env) => {
+      for (const level of ["xhigh", "max"]) {
+        await runGoogleThinking(env, "s5-google", "gemini-3.7-flash", level,
+          { thinkingLevel: "HIGH", includeThoughts: true }, { thinkingLevelMap: { xhigh: "high", max: "high" } });
+      }
+      return "both logical levels sent HIGH";
+    });
+
+    await runScenario("[#12646] Google honors level compatibility for an unversioned model", async (env) => {
+      const compat = { thinkingConfig: "level" };
+      await runGoogleThinking(env, "s5-google", "gemini-helium", "minimal",
+        { thinkingLevel: "MINIMAL", includeThoughts: true }, { compat, thinkingLevelMap: { minimal: "minimal", xhigh: "xhigh" } });
+      await runGoogleThinking(env, "google-vertex", "gemini-helium", "xhigh",
+        { thinkingLevel: "XHIGH", includeThoughts: true }, { compat, thinkingLevelMap: { xhigh: "xhigh" } });
+      return "Generative AI sent MINIMAL and Vertex sent XHIGH for Gemini Helium";
+    });
+
+    for (const [title, provider, model, level, mapping, expected] of [
+      ["[#12648] Google Generative AI honors an uppercase provider mapping", "s5-google",
+        "gemini-3.7-flash", "high", { high: "LOW" }, { thinkingLevel: "LOW", includeThoughts: true }],
+      ["[#12651] Google Vertex maps extended levels", "google-vertex",
+        "gemini-3.7-flash", "xhigh", { xhigh: "high" }, { thinkingLevel: "HIGH", includeThoughts: true }],
+      ["[#12652] Google Vertex uses the high budget for Gemini 2.5 Pro xhigh", "google-vertex",
+        "gemini-2.5-pro", "xhigh", { xhigh: "xhigh" }, { thinkingBudget: 32768, includeThoughts: true }],
+      ["[#12653] Google Vertex uses the Gemini Flash-Lite minimal budget", "google-vertex",
+        "gemini-2.5-flash-lite", "minimal", {}, { thinkingBudget: 512, includeThoughts: true }],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        await runGoogleThinking(env, provider, model, level, expected, { thinkingLevelMap: mapping });
+        return `the request sent ${JSON.stringify(expected)}`;
+      });
+    }
+
+    // Mistral wire names differ from the SDK payload names upstream.
+    const mistralLevels = { off: "none", minimal: null, low: null, medium: null, high: "high", xhigh: null, max: null };
+    const glm52Levels = { ...mistralLevels, max: "max" };
+    const glm53Levels = { ...glm52Levels, off: null, low: "low" };
+    const mistralModels = {
+      "mistral-small-2603": { reasoning: true, thinkingLevelMap: mistralLevels },
+      "mistral-medium-latest": { reasoning: true, thinkingLevelMap: mistralLevels },
+      "zai-glm-5-2": { reasoning: true, thinkingLevelMap: glm52Levels },
+      "zai-glm-5-3": { reasoning: true, thinkingLevelMap: glm53Levels },
+      "mistral-medium-2505": { reasoning: false },
+    };
+    const mistralThinkingOptions = { modelsRaw: JSON.stringify({ providers: { "s5-mistral": {
+      baseUrl: `${mock.origin}/v1`, api: "mistral-conversations", apiKey: "mistral-thinking-loopback",
+      models: Object.entries(mistralModels).map(([id, config]) => ({ id, maxTokens: 16384, ...config })),
+    } } }) };
+    const effortModels = ["mistral-small-2603", "mistral-medium-latest", "zai-glm-5-2"];
+
+    for (const [title, models, levels, effort] of [
+      ["[#12805] Mistral clamps unsupported low to high effort", effortModels, ["low"], "high"],
+      ["[#12806] Mistral mapped models send explicit none effort when off", effortModels, ["off"], "none"],
+      ["[#12807] Mistral GLM 5.2 sends max effort", ["zai-glm-5-2"], ["max"], "max"],
+      ["[#12808] Mistral GLM 5.3 sends each supported effort", ["zai-glm-5-3"], ["low", "high", "max"], "requested"],
+      ["[#12809] Mistral GLM 5.3 maps medium to high", ["zai-glm-5-3"], ["medium"], "high"],
+      ["[#12810] Mistral omits reasoning controls for a non-reasoning model", ["mistral-medium-2505"],
+        ["medium"], undefined],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        for (const model of models) {
+          for (const level of levels) {
+            mock.setTurns([{ text: "Mistral controls reply" }]);
+            const requestCount = mock.requests.length;
+            const args = modelArgs("s5-mistral", model, ["--thinking", level, "--tools", "none", "--print", "Check effort"]);
+            const res = await runMito(bin, args, env);
+            assert(res.code === 0 && res.stdout.includes("Mistral controls reply") &&
+              mock.requests.length === requestCount + 1, res.stderr || res.stdout);
+            const req = mock.requests[requestCount];
+            assert(req.protocol === "completions" && req.body.model === model &&
+              req.body.prompt_mode === undefined && req.body.reasoning_effort === (effort === "requested" ? level : effort),
+              JSON.stringify({ model, level, requestModel: req.body.model, protocol: req.protocol,
+                promptMode: req.body.prompt_mode, effort: req.body.reasoning_effort }));
+          }
+        }
+        return `verified both reasoning fields across ${mock.requests.length} requests`;
+      }, mistralThinkingOptions);
+    }
+
+    for (const [title, priority] of [
+      ["[#13125] Completions sends compat.vllmPriority as a top-level field", 10],
+      ["[#13126] Completions omits priority for an unconfigured model", undefined],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        mock.setTurns([{ text: "Priority reply" }]);
+        const res = await runMito(bin, localArgs(), env);
+        assert(res.code === 0 && res.stdout.includes("Priority reply") && mock.requests.length === 1, res.stderr || res.stdout);
+        const req = mock.requests[0];
+        assert(req.protocol === "completions" && req.body.priority === priority, req.rawBody);
+        return priority === undefined ? "priority was absent on the wire" : "priority was the number 10 on the wire";
+      }, localCatalog({ reasoning: false, compat: priority === undefined ? {} : { vllmPriority: priority } }));
+    }
+
+    await runScenario("[#12141] Azure sends the deployment name while the assistant keeps the catalog model", async (env) => {
+      mock.setTurns([{ text: "Azure deployment reply" }]);
+      const args = modelArgs("azure", azureDeepSeek, ["--mode", "json", "Check deployment identity"]);
+      const res = await runMito(bin, args, env, 20_000, {
+        AZURE_OPENAI_DEPLOYMENT_NAME_MAP: `${azureDeepSeek}=my-deepseek`,
+      });
+      const msg = lastAssistant(parseJsonLines(res.stdout));
+      assert(res.code === 0 && mock.requests.length === 1 && msg.model === azureDeepSeek &&
+        messageText(msg) === "Azure deployment reply", res.stderr || JSON.stringify(msg));
+      const req = mock.requests[0];
+      assert(req.path === "/openai/v1/chat/completions" && req.body.model === "my-deepseek", req.rawBody);
+      return "the deployment reached Azure and the assistant message retained its catalog ID";
+    }, azureDeepSeekOptions);
+
+    const completionsUsage = {
+      prompt_tokens: 100,
+      completion_tokens: 5,
+      prompt_tokens_details: { cached_tokens: 50, cache_write_tokens: 30 },
+      completion_tokens_details: { reasoning_tokens: 0 },
+    };
+    for (const [title, terminalFields, expected] of [
+      ["[#13111] Completions counts reasoning tokens only once",
+        { usage: {
+          prompt_tokens: 10, completion_tokens: 33, prompt_tokens_details: { cached_tokens: 0 },
+          completion_tokens_details: { reasoning_tokens: 21 },
+        } }, [10, 33, 0, 0, 43]],
+      ["[#13112] Completions reports separate cache reads and writes from chunk usage",
+        { usage: completionsUsage }, [20, 5, 50, 30, 105]],
+      ["[#13113] Completions falls back to cache accounting from choice usage",
+        { choices: [{ delta: {}, finish_reason: "stop", usage: completionsUsage }] }, [20, 5, 50, 30, 105]],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        mock.setTurns([{ rawSse: [
+          sseFrame({ id: "chatcmpl-usage", choices: [{ delta: { content: "OK" }, finish_reason: null }] }),
+          sseFrame({ id: "chatcmpl-usage", choices: [{ delta: {}, finish_reason: "stop" }], ...terminalFields }),
+          "data: [DONE]\n\n",
+        ] }]);
+        const res = await runMito(bin, chatArgs("Reply with OK", ["--tools", "none"]), env);
+        const msg = lastAssistant(parseJsonLines(res.stdout));
+        const usage = messageUsage(msg);
+        assert(res.code === 0 && mock.requests.length === 1 && msg.stopReason === "stop" && messageText(msg) === "OK",
+          res.stderr || JSON.stringify(msg));
+        assert(Bun.deepEquals([usage.input, usage.output, usage.cacheRead, usage.cacheWrite, usage.totalTokens], [...expected]),
+          JSON.stringify(usage));
+        return `input=${usage.input}, output=${usage.output}, cache read=${usage.cacheRead}, cache write=${usage.cacheWrite}, total=${usage.totalTokens}`;
+      });
+    }
+
+    await runScenario("[#12152] Baseten resolves its configured environment key", async (env) => {
+      mock.setTurns([{ text: "Baseten authenticated reply" }]);
+      const res = await runMito(bin, modelArgs("baseten", "zai-org/GLM-5.2", ["--print", "Check the Baseten key"]),
+        env, 20_000, { BASETEN_API_KEY: "baseten-env-loopback" });
+      assert(res.code === 0 && res.stdout.includes("Baseten authenticated reply") &&
+        mock.requests.length === 1, res.stderr || res.stdout);
+      assert(mock.requests[0].headers.authorization === "Bearer baseten-env-loopback",
+        "the request did not use the Baseten environment key");
+      return "the environment key authenticated the request without an explicit key";
+    }, { modelsRaw: JSON.stringify({ providers: { baseten: { baseUrl: `${mock.origin}/v1` } } }) });
+
+    await runScenario("[#12658] Google retains the thinking signature across unsigned deltas", async (env) => {
+      const signature = "c2lnLTE=";
+      mock.setTurns([{ googleParts: [
+        { thought: true, text: "First", thoughtSignature: signature },
+        { thought: true, text: " second" },
+        { thought: true, text: " third", thoughtSignature: "" },
+        { text: "Signed reasoning reply" },
+      ] }]);
+      const args = modelArgs("s5-google", "gemini-2.5-flash", ["--thinking", "low", "--mode", "json", "Check signature"]);
+      const res = await runMito(bin, args, env);
+      const events = parseJsonLines(res.stdout);
+      const msg = lastAssistant(events);
+      const thinking = (msg.content as Array<Record<string, unknown>>).filter(block => block.type === "thinking");
+      assert(res.code === 0 && mock.requests.length === 1 && mock.requests[0].contentChunksSent === 4 &&
+        thinkingDeltas(events) === "First second third" && messageText(msg) === "Signed reasoning reply" &&
+        thinking.length === 1 && thinking[0].thinking === "First second third" && thinking[0].thinkingSignature === signature,
+        JSON.stringify(msg));
+      return "the original signature survived both the missing and empty signature deltas";
+    });
+
+    await runScenario("[#13182] Responses rejects EOF after partial reasoning without a terminal event", async (env) => {
+      const reasoning = "partial reasoning before the stream ends";
+      mock.setTurns([{ rawSse: [
+        sseFrame({ type: "response.created", sequence_number: 0, response: { id: "resp_early_eof" } }),
+        sseFrame({ type: "response.output_item.added", sequence_number: 1, output_index: 0,
+          item: { type: "reasoning", id: "rs_early_eof", summary: [] } }),
+        sseFrame({ type: "response.reasoning_text.delta", sequence_number: 2, output_index: 0,
+          content_index: 0, item_id: "rs_early_eof", delta: reasoning }),
+      ] }]);
+      const res = await runMito(bin, modelArgs("s5-responses", "resp-model", ["--mode", "json", "Check truncated reasoning"]), env);
+      const events = parseJsonLines(res.stdout);
+      const msg = lastAssistant(events);
+      assert(res.code !== 0 && mock.requests.length === 1 && msg.stopReason === "error" &&
+        msg.errorMessage === "OpenAI Responses stream ended before a terminal response event" &&
+        thinkingDeltas(events) === reasoning, JSON.stringify(msg));
+      return "the reasoning delta streamed before EOF ended the turn with the missing-terminal error";
     });
 
   } finally {
