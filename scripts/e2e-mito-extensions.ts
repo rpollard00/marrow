@@ -912,6 +912,9 @@ async function runTui(
       async waitForIdleAfter(reply) {
         await waitFor(reply);
         await waitFor("mito… (/ for", () => output.slice(output.lastIndexOf(reply) + reply.length));
+        // The idle prompt can paint before mito finishes the streaming loop's 20 ms stdin poll.
+        // Let the loop drain before sending a command that requires an idle session.
+        await Bun.sleep(75);
       },
     });
     // Use the TUI exit binding so teardown also works while the last turn is settling.
@@ -6830,6 +6833,1116 @@ printf '"1.3.0"\\n'
       assert(!system.includes("hidden-skill"), system);
       const commands = await batchNineCommands(ie);
       deepStrictEqual(commands.filter(command => command.name === "skill:hidden-skill").map(command => command.path), [hidden]);
+    });
+
+    // Batch 11 exercises the extension host through CLI, RPC, and provider requests.
+    for (const [title, source, tool, expected] of [
+      ["[#19599] a discovered extension supplies an executable tool", "extensions", "discovered_probe", ["discovered_probe"]],
+      ["[#19601] a configured extension path supplies a tool outside discovery", "configured", "configured_probe", ["configured_probe"]],
+      ["[#19597] discovery and a configured symlink load the same factory once", "symlink", "canonical_probe", ["canonical_probe"]],
+      ["[#19610] explicit extension loading can run without discovery", "explicit", "explicit_probe", ["explicit_probe"]],
+      ["[#19611] disabling discovery with no explicit paths loads no factories", "disabled", "disabled_probe", []],
+    ] as const) {
+      await isolated(title, async ie => {
+        const extensions = join(ie.agentDir, "extensions");
+        const file = join(source === "configured" || source === "explicit" ? ie.root : extensions, "probe.js");
+        const trace = join(ie.cwd, "loads");
+        writeText(file, makeExtToolCode(tool, "Live discovery probe", `
+          require("node:fs").appendFileSync(${JSON.stringify(trace)}, "load");
+        `));
+        const args: string[] = [];
+        if (source === "symlink") {
+          const alias = join(ie.agentDir, "alias.js");
+          symlinkSync(file, alias);
+          setSettings(ie, { extensions: [alias, "extensions"] });
+        } else if (source === "configured") {
+          setSettings(ie, { extensions: [file] });
+        } else if (source === "explicit" || source === "disabled") {
+          args.push("--no-extensions");
+          if (source === "explicit") {
+            writeText(join(extensions, "decoy.js"), makeExtToolCode("unwanted_probe", "Discovery decoy"));
+            args.push("-e", file);
+          }
+        }
+        server.reset("discovery done", (_req, index) =>
+          expected.length && index === 0 ? { toolCall: { id: "discovery", name: tool, args: { msg: "loaded" } } } : undefined);
+        const result = await runMito(bin, ["-p", "--no-session", "--plugin", "none", ...args, "Check discovery"], ie);
+        deepStrictEqual(result.exitCode, 0, result.stderr);
+        deepStrictEqual(toolNames(server.requests[0]).filter(name => name.endsWith("_probe")), [...expected]);
+        deepStrictEqual(server.requests.length, expected.length ? 2 : 1);
+        deepStrictEqual(existsSync(trace) ? readFileSync(trace, "utf8") : "", expected.length ? "load" : "");
+        if (expected.length) {
+          const reply = server.requests[1].messages.find(message => message.tool_call_id === "discovery");
+          deepStrictEqual(msgContentText(reply), "ok:loaded");
+        }
+      });
+    }
+
+    for (const [title, discovery] of [
+      ["[#19606] extension discovery loads distinct tools from both factories", true],
+      ["[#19631] the runner collects tools from multiple explicitly loaded extensions", false],
+    ] as const) {
+      await isolated(title, async ie => {
+        const dir = discovery ? join(ie.agentDir, "extensions") : ie.root;
+        const files = ["one", "two"].map(name => join(dir, name + ".ts"));
+        for (const [index, file] of files.entries()) {
+          writeText(file, makeExtToolCode(`collect_${index}`, `Collection tool ${index}`));
+        }
+        const args = discovery ? [] : files.flatMap(file => ["-e", file]);
+        const { req } = await runMitoPrompt(bin, ie, server, args, "List collected tools");
+        deepStrictEqual(toolNames(req).filter(name => name.startsWith("collect_")).sort(), ["collect_0", "collect_1"]);
+        const schemas = req.tools.map(tool => tool.function as Record<string, unknown>);
+        deepStrictEqual(schemas.filter(schema => String(schema.name).startsWith("collect_"))
+          .map(schema => schema.description).sort(), ["Collection tool 0", "Collection tool 1"]);
+      });
+    }
+
+    await isolated("[#19632] a tool without an object schema fails extension loading", async ie => {
+      const file = join(ie.cwd, "missing-schema.js");
+      writeText(file, `
+        export default pi => pi.registerTool({
+          name: "schema_missing", label: "Missing", description: "Missing a schema",
+          execute: () => ({ content: [{ type: "text", text: "unexpected" }] })
+        });
+      `);
+      server.reset("unexpected");
+      const res = await runMito(bin, ["-p", "--no-session", "-e", file, "Check schema validation"], ie);
+      deepStrictEqual(res.exitCode, 1, res.stderr);
+      assert(res.stderr.includes(file) && res.stderr.includes("schema_missing") &&
+        res.stderr.includes("object parameter schema"), res.stderr);
+      deepStrictEqual(server.requests, []);
+    });
+
+    await isolated("[#19607] a discovered factory registers a live lifecycle hook", async ie => {
+      writeText(join(ie.agentDir, "extensions", "hook.ts"), `
+        export default pi => pi.on("before_agent_start", event => ({
+          systemPrompt: event.systemPrompt + "\\nDISCOVERED_HOOK_REACHED"
+        }));
+      `);
+      const { req } = await runMitoPrompt(bin, ie, server, [], "Trigger discovered hook");
+      assert(allSystemText(req).endsWith("DISCOVERED_HOOK_REACHED"), allSystemText(req));
+    });
+
+    for (const [title, names, invocations] of [
+      ["[#19598] a discovered extension exposes a registered command", ["one"], ["one"]],
+      ["[#19634] both extensions expose their distinct command names", ["one", "two"], ["one", "two"]],
+      ["[#19635] a command dispatch resolves its invocation name and receives the arguments", ["dispatch-probe"], ["dispatch-probe"]],
+    ] as const) {
+      await isolated(title, async ie => {
+        for (const [index, name] of names.entries()) {
+          writeText(join(ie.agentDir, "extensions", `${index}.ts`), `
+            import { appendFileSync } from "node:fs";
+            export default pi => {
+              appendFileSync("factory-trace", "${index}");
+              pi.registerCommand(${JSON.stringify(name)}, {
+                description: "Factory ${index}",
+                handler(args) { appendFileSync("command-trace", JSON.stringify([${index}, args]) + "\\n"); }
+              });
+            };
+          `);
+        }
+        server.reset("unexpected command request");
+        const rpc = new LiveRpcClient(bin, ie, ["--no-session"]);
+        try {
+          rpc.send({ id: "catalog", type: "get_commands" });
+          const catalog = await rpc.waitForResponse("catalog");
+          assert(catalog.success, JSON.stringify(catalog));
+          const commands = (catalog.data as { commands: Array<Record<string, unknown>> }).commands;
+          deepStrictEqual(commands.filter(command => command.source === "extension" && invocations.some(name => name === command.name)).map(command =>
+            [command.name, command.description]), invocations.map((name, index) => [name, `Factory ${index}`]));
+          for (const [index, name] of invocations.entries()) {
+            const id = `invoke-${index}`;
+            rpc.send({ id, type: "prompt", message: `/${name} argument ${index}` });
+            const response = await rpc.waitForResponse(id);
+            assert(response.success, JSON.stringify(response));
+            deepStrictEqual(response.data, { disposition: "handled" });
+          }
+          deepStrictEqual(readFileSync(join(ie.cwd, "factory-trace"), "utf8"), names.map((_, index) => index).join(""));
+          const trace = readFileSync(join(ie.cwd, "command-trace"), "utf8").trimEnd().split("\n").map(line => JSON.parse(line));
+          deepStrictEqual(trace, names.map((_, index) => [index, `argument ${index}`]));
+          deepStrictEqual(server.requests, []);
+        } finally {
+          deepStrictEqual(await rpc.close(), 0, rpc.stderr);
+        }
+      });
+    }
+
+    for (const [title, definitions, args, expected, error] of [
+      ["[#19649] a registered flag is recognized on the command line", ["true"], ["--probe-flag"], true, ""],
+      ["[#19650] the first extension retains its flag default on collision", ["true", "false"], [], true, ""],
+      ["[#19651] flag registration rejects a string default for a boolean", ['"false"'], [], null, "expected boolean, got string"],
+      ["[#19652] CLI flag assignment replaces the registered default", ["false"], ["--probe-flag"], true, ""],
+    ] as const) {
+      await isolated(title, async ie => {
+        for (const [index, value] of definitions.entries()) {
+          writeText(join(ie.agentDir, "extensions", `flag-${index}.js`), `
+            export default pi => pi.registerFlag("probe-flag", {
+              description: "Flag ${index}", type: "boolean", default: ${value}
+            });
+          `);
+        }
+        const observer = join(ie.cwd, "flag-observer.js");
+        writeText(observer, `
+          import { writeFileSync } from "node:fs";
+          export default pi => pi.on("session_start", () =>
+            writeFileSync("flag-value", JSON.stringify(pi.getFlag("probe-flag") ?? null)));
+        `);
+        const { res } = await runMitoPrompt(bin, ie, server, [...args, "-e", observer], "Inspect the flag");
+        deepStrictEqual(JSON.parse(readFileSync(join(ie.cwd, "flag-value"), "utf8")), expected);
+        if (error) assert(res.stderr.includes(error), res.stderr);
+      });
+    }
+
+    await isolated("[#19665] identical handler subscriptions are removed independently", async ie => {
+      const file = join(ie.cwd, "duplicates.js");
+      writeText(file, `
+        import { appendFileSync } from "node:fs";
+        export default pi => {
+          let count = 0;
+          const handler = () => appendFileSync("end-trace", "B");
+          const removeFirst = pi.on("agent_end", handler);
+          const removeSecond = pi.on("agent_end", handler);
+          pi.on("agent_end", () => {
+            if (++count === 1) { removeFirst(); removeFirst(); }
+            if (count === 2) removeSecond();
+            appendFileSync("end-trace", "|");
+          });
+        };
+      `);
+      server.reset("done", (_req, index) => ({ text: `DUPLICATE_HANDLER_REPLY_${index}` }));
+      await runTui(bin, ie, ["-e", file], async tty => {
+        for (let index = 0; index < 3; index++) {
+          tty.write(`Subscription check ${index}\r`);
+          await tty.waitForIdleAfter(`DUPLICATE_HANDLER_REPLY_${index}`);
+        }
+      });
+      deepStrictEqual(readFileSync(join(ie.cwd, "end-trace"), "utf8"), "BB|B||");
+    });
+
+    await isolated("[#19653] each before_agent_start handler reads the current proposed system prompt", async ie => {
+      const ext = join(ie.cwd, "chained-system.js");
+      writeText(ext, `
+        import { appendFileSync } from "node:fs";
+        export default pi => {
+          for (const text of ["FIRST", "SECOND", "THIRD"]) {
+            pi.on("before_agent_start", (event, ctx) => {
+              appendFileSync("system-trace", JSON.stringify([text, ctx.getSystemPrompt() === event.systemPrompt]) + "\\n");
+              return { systemPrompt: event.systemPrompt + " " + text };
+            });
+          }
+        };
+      `);
+      const { req } = await runMitoPrompt(bin, ie, server, ["-e", ext], "Check the chained prompt");
+      assert(allSystemText(req).endsWith(" FIRST SECOND THIRD"), allSystemText(req));
+      deepStrictEqual(readFileSync(join(ie.cwd, "system-trace"), "utf8").trimEnd().split("\n").map(line => JSON.parse(line)),
+        [["FIRST", true], ["SECOND", true], ["THIRD", true]]);
+    });
+
+    await isolated("[#19658] tool-result handlers append content across extension boundaries", async ie => {
+      writeText(join(ie.cwd, "one.js"), makeExtToolCode("chained_result", "Chained result", `
+        pi.on("tool_result", event => ({
+          content: [...event.content, { type: "text", text: "first" }]
+        }));
+      `));
+      writeText(join(ie.cwd, "two.js"), `
+        export default pi => pi.on("tool_result", event => ({
+          content: [...event.content, { type: "text", text: "second" }]
+        }));
+      `);
+      server.reset("complete", (_req, index) => index === 0
+        ? { toolCall: { id: "chain", name: "chained_result", args: { msg: "base" } } } : undefined);
+      const run = await runMito(bin, ["-p", "--no-session", "-e", "one.js", "-e", "two.js", "Call the tool"], ie);
+      deepStrictEqual(run.exitCode, 0, run.stderr);
+      deepStrictEqual(server.requests.length, 2);
+      const result = msgContentText(server.requests[1].messages.find(message => message.tool_call_id === "chain"));
+      deepStrictEqual(result.split(/\n+/), ["ok:base", "first", "second"]);
+    });
+
+    await isolated("[#21489] before_agent_start adds a custom message and replaces the system prompt", async ie => {
+      const file = join(ie.cwd, "inject.js");
+      writeText(file, `
+        export default pi => pi.on("before_agent_start", () => ({
+          systemPrompt: "REPLACEMENT_SYSTEM_PROMPT",
+          message: { customType: "notice", content: "INJECTED_CONTEXT", display: true }
+        }));
+      `);
+      const { req } = await runMitoPrompt(bin, ie, server, ["-e", file], "Original prompt");
+      deepStrictEqual(allSystemText(req), "REPLACEMENT_SYSTEM_PROMPT");
+      deepStrictEqual(allUserText(req).split("\n").filter(Boolean).sort(), ["INJECTED_CONTEXT", "Original prompt"]);
+    });
+
+    await isolated("[#19643] a throwing shell hook fails closed and emits a diagnostic", async ie => {
+      const ext = join(ie.cwd, "bash-guard.js");
+      writeText(ext, 'export default pi => pi.on("user_bash", () => { throw new Error("Routing failed"); });');
+      const rpc = new LiveRpcClient(bin, ie, ["--no-session", "-e", ext]);
+      try {
+        rpc.send({ id: "denied-bash", type: "bash", command: "touch shell-ran" });
+        const response = await rpc.waitForResponse("denied-bash");
+        const event = await rpc.waitFor(event => event.type === "extension_error", "shell hook error");
+        deepStrictEqual(response.success, false);
+        deepStrictEqual(event.event, "user_bash");
+        assert(String(response.error).includes("Routing failed") && String(event.error).includes("Routing failed"),
+          JSON.stringify([response, event]));
+        assert(!existsSync(join(ie.cwd, "shell-ran")), "The original shell command ran");
+      } finally {
+        deepStrictEqual(await rpc.close(), 0, rpc.stderr);
+      }
+    });
+
+    for (const [title, commands, expected] of [
+      ["[#19661] startup unregister removes all queued registrations for a provider", false, [false, false]],
+      ["[#19662] runtime provider registration and removal are immediately visible to a command", true, [true, false]],
+    ] as const) {
+      await isolated(title, async ie => {
+        const ext = join(ie.cwd, "provider-lifecycle.js");
+        writeText(ext, `
+          import { writeFileSync } from "node:fs";
+          export default pi => {
+            const provider = id => ({ baseUrl: ${JSON.stringify(server.baseUrl)}, api: "openai-completions",
+              apiKey: "LOCAL_PROBE", models: [{ id, name: id, contextWindow: 32000, maxTokens: 1024 }] });
+            if (!${commands}) {
+              pi.registerProvider("probe", provider("initial"));
+              pi.registerProvider("probe", provider("replacement"));
+              pi.unregisterProvider("probe");
+            }
+            pi.registerCommand("check-provider", { description: "Check provider lifecycle", handler(_, ctx) {
+              const has = id => !!ctx.modelRegistry.find("probe", id);
+              if (${commands}) {
+                pi.registerProvider("probe", provider("initial"));
+                const registered = has("initial");
+                pi.unregisterProvider("probe");
+                writeFileSync("observed", JSON.stringify([registered, has("initial")]));
+              } else {
+                writeFileSync("observed", JSON.stringify([has("initial"), has("replacement")]));
+              }
+            } });
+          };
+        `);
+        await runExtensionCommands(ie, ext, "/check-provider");
+        deepStrictEqual(JSON.parse(readFileSync(join(ie.cwd, "observed"), "utf8")), [...expected]);
+      });
+    }
+
+    for (const [title, settings, args, included, excluded] of [
+      ["[#21626] an explicit allowlist filters both built-in and extension tools",
+        {}, ["--tools", "read,custom_probe"], ["read", "custom_probe"], ["write", "bash", "excluded_probe"]],
+      ["[#21645] disabling built-in defaults keeps extension tools active",
+        {}, ["--no-builtin-tools"], ["custom_probe", "excluded_probe"], ["read", "bash", "write", "edit"]],
+      ["[#21669] exclusions remove both a built-in and a registered extension tool",
+        {}, ["--exclude-tools", "bash,excluded_probe"], ["read", "custom_probe"], ["bash", "excluded_probe"]],
+    ] as const) {
+      await isolated(title, async ie => {
+        setSettings(ie, { ...settings });
+        writeText(join(ie.agentDir, "extensions", "custom.js"), makeExtToolCode("custom_probe", "Available custom tool"));
+        writeText(join(ie.agentDir, "extensions", "excluded.js"), makeExtToolCode("excluded_probe", "Filterable custom tool"));
+        const { req } = await runMitoPrompt(bin, ie, server, ["--plugin", "none", ...args], "Inspect the selected tools");
+        assertTools(req, [...included], [...excluded]);
+      });
+    }
+
+    await isolated("[#21511] the system prompt stays stable across a tool round within one run", async ie => {
+      const ext = join(ie.cwd, "stable.js");
+      writeText(ext, makeExtToolCode("stability_probe", "Test prompt stability", `
+        let starts = 0;
+        pi.on("before_agent_start", event => ({ systemPrompt: event.systemPrompt + " RUN_" + ++starts }));
+      `));
+      deepStrictEqual(await runToolRound(ie, ext, "stability_probe", { msg: "input" }), "ok:input");
+      const [initial, afterTool] = server.requests.map(allSystemText);
+      assert(initial.endsWith(" RUN_1"), initial);
+      deepStrictEqual(afterTool, initial);
+    });
+
+    for (const [title, cwd, workerReply] of [
+      ["[#21290] a delegated child finishes its own tool round before returning", undefined, "worker completed"],
+      ["[#21293] a nonexistent subagent working directory reports a spawn failure", "missing-dir", undefined],
+    ] as const) {
+      await isolated(title, async ie => {
+        writeText(join(ie.agentDir, "agents", "worker.md"), "---\nname: worker\ndescription: Worker\ntools: read\n---\nDELEGATED_WORKER");
+        const childDir = cwd ? join(ie.cwd, cwd) : ie.cwd;
+        if (workerReply) writeText(join(childDir, "witness.txt"), "FROM_CHILD_CWD");
+        const delegation = { id: "delegate", name: "subagent", args: { agent: "worker", task: "Check the child", cwd } };
+        const read = { id: "child-read", name: "read", args: { path: "witness.txt" } };
+        server.reset("parent completed", (req, index) => {
+          if (index === 0) return { toolCall: delegation };
+          if (!allSystemText(req).includes("DELEGATED_WORKER")) return undefined;
+          return req.messages.some(message => message.tool_call_id === read.id) ? { text: workerReply } : { toolCall: read };
+        });
+        const run = await runMito(bin, ["--mode", "json", "--no-session", "--plugin", "none",
+          "--tools", "subagent", "Delegate to the worker"], ie, undefined, 25_000);
+        deepStrictEqual(run.exitCode, 0, run.stderr);
+        const events = run.stdout.trim().split("\n").map(line => JSON.parse(line));
+        const finished = events.find(event => event.type === "tool_execution_end" && event.toolCallId === delegation.id);
+        deepStrictEqual(finished?.isError, !workerReply, JSON.stringify(finished));
+        const last = server.requests.at(-1);
+        const output = msgContentText(last?.messages.find(message => message.tool_call_id === delegation.id));
+        if (workerReply) {
+          deepStrictEqual(server.requests.length, 4);
+          assert(allSystemText(server.requests[1]).includes("DELEGATED_WORKER"), allSystemText(server.requests[1]));
+          const result = server.requests[2].messages.find(message => message.tool_call_id === read.id);
+          assert(msgContentText(result).includes("FROM_CHILD_CWD"), JSON.stringify(result));
+          assert(output.includes(workerReply), output);
+        } else {
+          deepStrictEqual(server.requests.length, 2);
+          assert(/spawn|no such file|directory/i.test(output), output);
+        }
+      });
+    }
+
+    for (const [title, args, body, expanded] of [
+      ["[#20679] mixed wildcard occurrences expand in one command", "a b", "$@ then $ARGUMENTS then $@", "a b then a b then a b"],
+      ["[#20686] a single argument fills the long wildcard", "only", "value=$ARGUMENTS", "value=only"],
+      ["[#20687] a single argument fills the short wildcard", "only", "value=$@", "value=only"],
+      ["[#20699] one-digit positional placeholders expand in order", "a b c", "$1 $2 $3", "a b c"],
+      ["[#20702] numbered arguments and both wildcards expand together", "first second third", "$1: $@ ($ARGUMENTS)", "first: first second third (first second third)"],
+      ["[#20703] extra arguments leave a plain prompt template intact", "a b", "Just plain text", "Just plain text"],
+      ["[#20704] a template can consist solely of argument placeholders", "a b c", "$1 $2 $@", "a b a b c"],
+      ["[#20715] an unbounded array slice starts at the requested argument", "a b c d", '${@:2}', "b c d"],
+      ["[#20722] an array slice composes with a numbered argument", "cmd arg1 arg2", '$1: ${@:2}', "cmd: arg1 arg2"],
+      ["[#20724] an array slice over zero arguments expands empty", "", 'Left:${@:2}:right', "Left::right"],
+      ["[#20725] array slices respect the end of a single argument list", "only", 'From1=${@:1};From2=${@:2}', "From1=only;From2="],
+      ["[#20726] a slice can expand in the middle of a prompt", "tool file1 file2", 'Process ${@:2} with $1', "Process file1 file2 with tool"],
+      ["[#20733] a slice length can exceed the number of available arguments", "arg1 arg2 arg3 arg4 arg5 arg6 arg7 arg8 arg9 arg10",
+        '${@:5:100}', "arg5 arg6 arg7 arg8 arg9 arg10"],
+      ["[#20735] double-quoted words occupy a single argument position", 'a "two words" b', "$1|$2|$3", "a|two words|b"],
+      ["[#20736] single-quoted words occupy a single argument position", "a 'two words' b", "$1|$2|$3", "a|two words|b"],
+      ["[#20740] tabs delimit separate command arguments", "a\tb\tc", "$1|$2|$3", "a|b|c"],
+      ["[#20745] unquoted newlines delimit separate command arguments", "first\nsecond", "$1|$2", "first|second"],
+      ["[#20755] a quoted component command expands into its full prompt", 'Button "onClick handler" "disabled support"',
+        "Create component $1 with features: $ARGUMENTS", "Create component Button with features: Button onClick handler disabled support"],
+    ] as const) {
+      await isolated(title, async ie => {
+        writeText(join(ie.agentDir, "prompts", "batch-eleven.md"), body);
+        const { req } = await runMitoPrompt(bin, ie, server, [], args ? `/batch-eleven ${args}` : "/batch-eleven");
+        deepStrictEqual(allUserText(req), expanded);
+        deepStrictEqual(server.requests.length, 1);
+      });
+    }
+
+    await isolated("[#20763] malformed prompt frontmatter reports a diagnostic and keeps a valid sibling", async ie => {
+      const prompts = join(ie.agentDir, "prompts");
+      writeText(join(prompts, "bad.md"), "---\ndescription: [unterminated\n---\nINVALID_BODY");
+      writeText(join(prompts, "good.md"), "---\ndescription: Valid prompt\n---\nVALID_BODY");
+      const commands = await batchNineCommands(ie);
+      deepStrictEqual(commands.filter(command => command.source === "prompt").map(command => command.name), ["good"]);
+      const { req, res } = await runMitoPrompt(bin, ie, server, [], "/good");
+      deepStrictEqual(allUserText(req), "VALID_BODY");
+      assert(res.stderr.includes("bad.md") && /frontmatter|yaml/i.test(res.stderr), res.stderr);
+    });
+
+    await isolated("[#20816] a project-root manifest does not become the owner of an extension", async ie => {
+      writeText(join(ie.cwd, "package.json"), JSON.stringify({
+        name: "project-fixture", dependencies: { "@earendil-works/pi-coding-agent": "1.0.0" },
+      }));
+      writeText(join(ie.cwd, ".pi", "extensions", "owned-by-project.ts"), makeExtToolCode("project_probe", "Project probe"));
+      const { req, res } = await runMitoPrompt(bin, ie, server, [], "Check the project extension");
+      assertTools(req, ["project_probe"]);
+      deepStrictEqual(res.stderr, "");
+    });
+
+    await isolated("[#20853] duplicate extension tools produce a conflict diagnostic and a single schema", async ie => {
+      const dir = join(ie.agentDir, "extensions");
+      writeText(join(dir, "one", "index.ts"), makeExtToolCode("collision_probe", "First"));
+      writeText(join(dir, "two", "index.ts"), makeExtToolCode("collision_probe", "Second"));
+      const { req, res } = await runMitoPrompt(bin, ie, server, [], "Check tool conflicts");
+      deepStrictEqual(toolNames(req).filter(name => name === "collision_probe"), ["collision_probe"]);
+      assert(res.stderr.includes("collision_probe") && /conflict/i.test(res.stderr), res.stderr);
+    });
+
+    await isolated("[#20854] explicit extensions take precedence in colliding commands and tools", async ie => {
+      const global = join(ie.agentDir, "extensions", "global.js");
+      const explicit = join(ie.cwd, "explicit.js");
+      for (const [file, name] of [[global, "global"], [explicit, "explicit"]]) {
+        writeText(file, makeExtToolCode("preference_probe", name, `
+          pi.registerCommand("deploy", {
+            description: "${name}", handler(_, ctx) { ctx.ui.notify("${name}"); }
+          });
+        `));
+      }
+      const { req } = await runMitoPrompt(bin, ie, server, ["-e", explicit], "Check explicit precedence");
+      const schemas = req.tools.map(tool => tool.function as Record<string, unknown>).filter(tool => tool.name === "preference_probe");
+      deepStrictEqual(schemas.map(tool => tool.description), ["explicit"]);
+      for (const [index, expected] of ["explicit", "global"].entries()) {
+        const result = await runMito(bin, ["-p", "--no-session", "-e", explicit, `/deploy:${index + 1}`], ie);
+        deepStrictEqual(result.exitCode, 0, result.stderr);
+        deepStrictEqual(result.stdout.trim(), expected);
+      }
+      deepStrictEqual(server.requests.length, 1);
+    });
+
+    for (const [title, trust, result] of [
+      ["[#20333] list --approve shows project packages even under a deny default", "never", true],
+      ["[#20334] list respects the configured project trust default", "always", true],
+      ["[#20341] local package changes in an untrusted project fail before writing", "never", false],
+    ] as const) {
+      await isolated(title, async ie => {
+        const settings = join(ie.cwd, ".pi", "settings.json");
+        writeText(settings, JSON.stringify({ packages: ["npm:@project/fixture"] }));
+        setSettings(ie, { defaultProjectTrust: trust });
+        if (result) {
+          const run = await runMito(bin, trust === "never" ? ["list", "--approve"] : ["list"], ie);
+          deepStrictEqual(run.exitCode, 0, run.stderr);
+          assert(run.stdout.includes("Project packages:") && run.stdout.includes("npm:@project/fixture"), run.stdout);
+        } else {
+          writeText(join(ie.cwd, "local-package", "extensions", "index.js"), makeExtToolCode("blocked_probe", "Blocked package"));
+          const before = readFileSync(settings, "utf8");
+          const run = await runMito(bin, ["install", "-l", "./local-package"], ie);
+          assert(run.exitCode !== 0 && /trust/i.test(run.stderr), JSON.stringify(run));
+          deepStrictEqual(readFileSync(settings, "utf8"), before);
+        }
+      });
+    }
+
+    for (const [title, skillPaths, disable, expected] of [
+      ["[#21246] a valid skill reaches the provider with the declared name and description", undefined, false, true],
+      ["[#21261] disable-model-invocation leaves a skill available only as a command", undefined, true, false],
+      ["[#21262] omitting disable-model-invocation leaves a skill model-visible", undefined, false, true],
+      ["[#21270] explicit skill paths are included in the provider's skill catalog", "explicit", false, true],
+      ["[#21272] configured skill paths expand a leading tilde", "home", false, true],
+    ] as const) {
+      await isolated(title, async ie => {
+        const dir = skillPaths === "explicit" ? join(ie.root, "explicit-skills")
+          : skillPaths === "home" ? join(ie.home, "local-skills") : join(ie.agentDir, "skills");
+        const file = join(dir, "skill-probe", "SKILL.md");
+        const disabled = disable ? "disable-model-invocation: true\n" : "";
+        writeText(file, `---\nname: skill-probe\ndescription: Live skill fixture.\n${disabled}---\nSKILL_BODY`);
+        if (skillPaths) setSettings(ie, { skills: [skillPaths === "home" ? "~/local-skills" : dir] });
+        const { req } = await runMitoPrompt(bin, ie, server, [], "Check the skill");
+        const system = allSystemText(req);
+        deepStrictEqual(system.includes("<name>skill-probe</name>"), expected, system);
+        if (expected) {
+          assert(system.includes("<description>Live skill fixture.</description>") &&
+            system.includes(`<location>${file}</location>`), system);
+        }
+        const commands = await batchNineCommands(ie);
+        deepStrictEqual(commands.filter(command => command.name === "skill:skill-probe").map(command => command.path), [file]);
+      });
+    }
+
+    await isolated("[#19475] defaultTools sets the initial built-in selection and prompt", async ie => {
+      setSettings(ie, { defaultTools: ["grep", "find"] });
+      const { req } = await runMitoPrompt(bin, ie, server, ["--plugin", "none"], "Check the configured tools");
+      deepStrictEqual(toolNames(req), ["grep", "find"]);
+      const system = allSystemText(req);
+      assert(system.includes("- grep:") && system.includes("- find:") && !system.includes("- read:"), system);
+    });
+
+    for (const [title, scopes, names] of [
+      ["[#19636] duplicate extension commands dispatch by stable numeric suffix", ["user", "user"], ["shared:1", "shared:2"]],
+      ["[#20830] a project extension and a global extension stay callable despite a command collision",
+        ["project", "user"], ["shared:1", "shared:2", "project-only", "user-only"]],
+    ] as const) {
+      await isolated(title, async ie => {
+        for (const [index, scope] of scopes.entries()) {
+          const dir = scope === "user" ? ie.agentDir : join(ie.cwd, ".pi");
+          writeText(join(dir, "extensions", `${index}.js`), `
+            export default pi => {
+              const command = label => ({
+                description: label, handler(args, ctx) { ctx.ui.notify(label + ":" + args); }
+              });
+              pi.registerCommand("shared", command("factory-${index}"));
+              pi.registerCommand("${scope}-only", command("${scope}-only"));
+            };
+          `);
+        }
+        server.reset("unexpected command request");
+        for (const [index, name] of names.entries()) {
+          const out = await runMito(bin, ["-p", "--no-session", "--approve", `/${name} input`], ie);
+          deepStrictEqual(out.exitCode, 0, out.stderr);
+          deepStrictEqual(out.stdout.trim(), `${index < 2 ? "factory-" + index : name}:input`);
+          assert(!out.stderr.includes('Command "/shared" conflicts'), out.stderr);
+        }
+        deepStrictEqual(server.requests, []);
+      });
+    }
+
+    for (const [title, seen, transform, versions, displayedOn] of [
+      ["[#19840] first TUI launch records the package version without displaying its changes",
+        undefined, true, ["1.2.0"], -1],
+      ["[#19841] the TUI displays only new package entries with the package heading",
+        "1.0.0", true, ["1.2.0"], 0],
+      ["[#19842] a prerelease package update displays its notes once",
+        "1.0.0", true, ["1.2.0-preview.1", "1.2.0-preview.1"], 0],
+      ["[#19843] an unreadable changelog version is replaced before later updates are shown",
+        "latest", true, ["1.0.0", "1.2.0"], 1],
+      ["[#19847] default message transformers do not run on package update notices",
+        "1.0.0", false, ["1.2.0"], 0],
+    ] as const) {
+      await isolated(title, async ie => {
+        const pkg = join(ie.root, "widget-notes");
+        const key = JSON.stringify({ source: pkg, scope: "user" });
+        const trace = join(ie.cwd, "rendered-notes");
+        const settings = join(ie.agentDir, "settings.json");
+        const note = "## widget-notes [1.2.0]\n\nCURRENT_CHANGE\n\n## widget-notes [1.1.0]\n\nPREVIOUS_CHANGE";
+        writeText(join(pkg, "CHANGELOG.md"), "## [1.2.0]\nCURRENT_CHANGE\n## [1.1.0]\nPREVIOUS_CHANGE\n## [1.0.0]\nOLD_CHANGE");
+        writeText(join(pkg, "extensions", "notice.js"), `
+          import { appendFileSync } from "node:fs";
+          export default pi => pi.registerMarkdownTransformer(markdown => {
+            appendFileSync(${JSON.stringify(trace)}, JSON.stringify(markdown) + "\\n");
+            return markdown + "\\nRendered package changes";
+          }${transform ? ', { messageTypes: ["changelog"] }' : ""});
+        `);
+        setSettings(ie, { packages: [pkg], extensionChangelogVersions: seen ? { [key]: seen } : {} });
+        for (const [index, version] of versions.entries()) {
+          writeText(join(pkg, "package.json"), JSON.stringify({ name: "widget-notes", version }));
+          await runTui(bin, ie, [], async tty => {
+            if (index === displayedOn) await tty.waitFor(transform ? "Rendered package changes" : "CURRENT_CHANGE");
+          });
+          const recorded = readSettings(settings).extensionChangelogVersions as Record<string, string>;
+          deepStrictEqual(recorded, { [key]: version });
+        }
+        const transformed = existsSync(trace) ? readFileSync(trace, "utf8").trimEnd().split("\n").map(line => JSON.parse(line)) : [];
+        deepStrictEqual(transformed, transform && displayedOn >= 0 ? [note] : []);
+      });
+    }
+
+    await isolated("[#19645] registered Markdown transformers run in extension load order", async ie => {
+      const pkg = join(ie.root, "ordered-notes");
+      const key = JSON.stringify({ source: pkg, scope: "user" });
+      writeText(join(pkg, "package.json"), JSON.stringify({ name: "ordered-notes", version: "2.0.0" }));
+      writeText(join(pkg, "CHANGELOG.md"), "## [2.0.0]\nRAW_MARKDOWN");
+      for (const [file, input, output] of [["a.js", "RAW_MARKDOWN", "FIRST_TRANSFORM"], ["b.js", "FIRST_TRANSFORM", "SECOND_TRANSFORM"]]) {
+        writeText(join(pkg, "extensions", file), `
+          export default pi => pi.registerMarkdownTransformer(markdown => markdown.replace(
+            ${JSON.stringify(input)}, ${JSON.stringify(output)}), { messageTypes: ["changelog"] });
+        `);
+      }
+      setSettings(ie, { packages: [pkg], extensionChangelogVersions: { [key]: "1.0.0" } });
+      await runTui(bin, ie, [], tty => tty.waitFor("SECOND_TRANSFORM"));
+    });
+
+    // Batch 12 covers extension dispatch and the resources that reach it.
+    for (const [title, source, transport, host, pin] of [
+      ["[#20448] a GitHub HTTPS package clones under the normalized host and repository", "https://github.com/org/widget", "https://github.com/org/widget", "github.com", ""],
+      ["[#20449] a prefixed HTTPS URL keeps its Git transport", "git:https://github.com/org/widget", "https://github.com/org/widget", "github.com", ""],
+      ["[#20450] a pinned HTTPS URL checks out its requested version", "https://github.com/org/widget@v1", "https://github.com/org/widget", "github.com", "v1"],
+      ["[#20451] a prefixed host and path expand into an HTTPS transport", "git:github.com/org/widget", "https://github.com/org/widget", "github.com", ""],
+      ["[#20453] a Git suffix stays on the remote and is removed from checkout identity", "https://github.com/org/widget.git", "https://github.com/org/widget.git", "github.com", ""],
+      ["[#20454] a GitLab package uses the GitLab transport and checkout host", "https://gitlab.com/org/widget", "https://gitlab.com/org/widget", "gitlab.com", ""],
+      ["[#20455] a Bitbucket package uses the Bitbucket transport and checkout host", "https://bitbucket.org/org/widget", "https://bitbucket.org/org/widget", "bitbucket.org", ""],
+      ["[#20456] a Codeberg package uses the Codeberg transport and checkout host", "https://codeberg.org/org/widget", "https://codeberg.org/org/widget", "codeberg.org", ""],
+      ["[#20459] an HTTPS package can load a ref containing a slash", "https://github.com/org/widget@release/one", "https://github.com/org/widget", "github.com", "release/one"],
+    ] as const) {
+      await isolated(title, async ie => {
+        const trace = offlineGit(ie, transport, fixture.bareDir);
+        const result = await runMito(bin, ["install", source], ie);
+        deepStrictEqual(result.exitCode, 0, result.stderr + trace());
+        const checkout = singleCheckout(ie);
+        assert(checkout.includes(host) && checkout.includes("widget"), checkout);
+        deepStrictEqual(runGit(["remote", "get-url", "origin"], checkout), transport);
+        deepStrictEqual(runGit(["rev-parse", "HEAD"], checkout), pin ? fixture.initialSha : second);
+        deepStrictEqual(readSettings(join(ie.agentDir, "settings.json")).packages, [source]);
+        if (pin) assert(trace().includes(`fetch origin ${pin}\n`), trace());
+      });
+    }
+
+    await isolated("[#20452] an unprefixed host and path install as a local package", async ie => {
+      const source = "github.com/org/widget";
+      const local = join(ie.cwd, source);
+      writeText(join(local, "extensions/index.js"), makeExtToolCode("local_widget", "Local widget"));
+      ie.env.GIT_ALLOW_PROTOCOL = "file";
+      const result = await runMito(bin, ["install", source], ie);
+      deepStrictEqual(result.exitCode, 0, result.stderr);
+      const listed = await runMito(bin, ["list"], ie);
+      assert(listed.stdout.includes(local), listed.stdout);
+      const { req } = await runMitoPrompt(bin, ie, server, [], "Load the installed local package");
+      deepStrictEqual(toolNames(req).filter(name => name === "local_widget"), ["local_widget"]);
+      deepStrictEqual(readSettings(join(ie.agentDir, "settings.json")).packages, [`../workspace/${source}`]);
+    });
+
+    for (const [title, original, aliases] of [
+      ["[#20457] Git package identity ignores a prefix, a tag, and the Git suffix",
+        "https://github.com/org/widget", ["git:github.com/org/widget", "https://github.com/org/widget@v1", "https://github.com/org/widget.git"]],
+      ["[#20488] SSH shorthand can remove the same installed package as HTTPS",
+        "https://github.com/org/widget", ["git:git@github.com:org/widget"]],
+      ["[#20489] SSH and HTTPS identity ignore differing refs",
+        "https://github.com/org/widget@v1", ["git:git@github.com:org/widget@v2"]],
+      ["[#20490] the two SSH URL formats address the same installed repository",
+        "ssh://git@github.com/org/widget", ["git:git@github.com:org/widget"]],
+      ["[#20491] all supported URL spellings can remove a single Git installation",
+        "https://github.com/org/widget", ["https://github.com/org/widget.git", "ssh://git@github.com/org/widget",
+          "git:https://github.com/org/widget", "git:github.com/org/widget", "git:git@github.com:org/widget",
+          "git:git@github.com:org/widget.git"]],
+    ] as const) {
+      await isolated(title, async ie => {
+        const trace = offlineGit(ie, original.replace(/@v1$/, ""), fixture.bareDir);
+        for (const alias of aliases) {
+          const install = await runMito(bin, ["install", original], ie);
+          deepStrictEqual(install.exitCode, 0, install.stderr + trace());
+          const checkout = singleCheckout(ie);
+          const removed = await runMito(bin, ["remove", alias], ie);
+          deepStrictEqual(removed.exitCode, 0, removed.stderr);
+          assert(!existsSync(checkout), `Removing ${alias} left ${checkout}`);
+          deepStrictEqual(readSettings(join(ie.agentDir, "settings.json")).packages, []);
+        }
+      });
+    }
+
+    await isolated("[#20458] equivalent HTTPS package settings load one extension factory", async ie => {
+      const source = "https://github.com/org/widget";
+      const repo = gitd.createRepo("batch12-dedup", {
+        "extensions/index.js": makeExtToolCode("dedup_probe", "Deduplicated tool",
+          'require("node:fs").appendFileSync("dedup-factories", "loaded");'),
+      });
+      const trace = offlineGit(ie, source, repo.bareDir);
+      const installed = await runMito(bin, ["install", source], ie);
+      deepStrictEqual(installed.exitCode, 0, installed.stderr + trace());
+      setSettings(ie, { packages: [source, "git:github.com/org/widget", source + ".git"] });
+      const { req } = await runMitoPrompt(bin, ie, server, [], "Load packages with equivalent sources");
+      deepStrictEqual(toolNames(req).filter(name => name === "dedup_probe"), ["dedup_probe"]);
+      deepStrictEqual(readFileSync(join(ie.cwd, "dedup-factories"), "utf8"), "loaded");
+      deepStrictEqual(trace().match(/^clone /gm)?.length, 1);
+    });
+
+    await isolated("[#20492] a distinct SSH repository cannot remove an installed HTTPS package", async ie => {
+      const source = "https://github.com/org/widget";
+      offlineGit(ie, source, fixture.bareDir);
+      const install = await runMito(bin, ["install", source], ie);
+      deepStrictEqual(install.exitCode, 0, install.stderr);
+      const checkout = singleCheckout(ie);
+      const removed = await runMito(bin, ["remove", "git:git@github.com:org/other-widget"], ie);
+      assert(removed.exitCode !== 0 && removed.stderr.includes("No matching package found"), removed.stderr);
+      deepStrictEqual(runGit(["rev-parse", "HEAD"], checkout), second);
+      deepStrictEqual(readSettings(join(ie.agentDir, "settings.json")).packages, [source]);
+    });
+
+    for (const [title, initialRef, nextRef, filters] of [
+      ["[#20445] installing an existing Git pin again leaves one settings entry", "v1", "v1", undefined],
+      ["[#20446] installing a new ref replaces the saved pin for that Git source", "v1", "v2", undefined],
+      ["[#20447] installing a new Git ref preserves existing resource filters", "v1", "v2",
+        { extensions: ["extensions/main.ts"], skills: [], prompts: ["prompts/review.md"], themes: ["themes/dark.json"] }],
+      ["[#20422] a pinned reinstall reconciles a checkout whose branch has advanced", "", "v1", undefined],
+      ["[#20423] an unpinned reinstall reconciles an existing checkout with the remote head", "v1", "", undefined],
+    ] as const) {
+      await isolated(title, async ie => {
+        const url = gitd.urlFor("ssh-pkg");
+        const initial = initialRef ? `${url}@${initialRef}` : url;
+        const changed = nextRef ? `${url}@${nextRef}` : url;
+        const result = await runMito(bin, ["install", initial], ie);
+        deepStrictEqual(result.exitCode, 0, result.stderr);
+        const checkout = singleCheckout(ie);
+        deepStrictEqual(runGit(["rev-parse", "HEAD"], checkout), initialRef ? fixture.initialSha : second);
+        if (filters) setSettings(ie, { packages: [{ source: initial, ...filters }] });
+        const update = await runMito(bin, ["install", changed], ie);
+        deepStrictEqual(update.exitCode, 0, update.stderr);
+        deepStrictEqual(singleCheckout(ie), checkout);
+        deepStrictEqual(runGit(["rev-parse", "HEAD"], checkout), nextRef === "v1" ? fixture.initialSha : second);
+        deepStrictEqual(readSettings(join(ie.agentDir, "settings.json")).packages,
+          [filters ? { source: changed, ...filters } : changed]);
+      });
+    }
+
+    for (const [title, files, entry, expected] of [
+      ["[#20493] a package subdirectory loads its index and ignores standalone helper modules",
+        ["worker/index.ts", "worker/helper.ts"], undefined, ["entry_0"]],
+      ["[#20494] a package subdirectory uses manifest-selected entry points",
+        ["worker/main.ts", "worker/helper.ts"], "worker", ["entry_0"]],
+      ["[#20495] package discovery combines top-level files and subdirectory indexes",
+        ["single.ts", "worker/index.ts", "worker/helper.ts", "worker/internal.ts"], undefined, ["entry_0", "entry_1"]],
+      ["[#20496] package discovery skips a directory without an index or manifest",
+        ["single.ts", "ignored/loose.ts"], undefined, ["entry_0"]],
+    ] as const) {
+      await isolated(title, async ie => {
+        const pkg = join(ie.root, "entries");
+        for (const [index, path] of files.entries()) {
+          writeText(join(pkg, "extensions", path), makeExtToolCode(`entry_${index}`, path));
+        }
+        if (entry) writeText(join(pkg, "extensions", entry, "package.json"), JSON.stringify({
+          pi: { extensions: ["./main.ts"] },
+        }));
+        setSettings(ie, { packages: [pkg] });
+        const { req } = await runMitoPrompt(bin, ie, server, [], "Check package entry points");
+        deepStrictEqual(toolNames(req).filter(name => name.startsWith("entry_")).sort(), [...expected]);
+      });
+    }
+
+    for (const [title, paths, config, expected] of [
+      ["[#20383] an extension listed relative to global settings registers its tool",
+        ["agent-cfg/optional/alpha.ts"], "global", ["alpha_probe"]],
+      ["[#20387] an extension listed in project settings resolves from the project configuration directory",
+        ["workspace/.pi/configured/alpha.ts"], "project", ["alpha_probe"]],
+      ["[#20403] extension settings trim outer whitespace and preserve a Unicode space inside a path",
+        ["agent-cfg/folder\u00a0name/alpha.ts"], "unicode", ["alpha_probe"]],
+      ["[#20465] an exact setting path loads an extension without a pattern",
+        ["agent-cfg/configured/alpha.ts", "agent-cfg/configured/beta.ts"], "exact", ["alpha_probe"]],
+      ["[#20478] a package-local inclusion revives one tool after a wildcard exclusion",
+        ["pkg/extensions/alpha.ts", "pkg/extensions/beta.ts"], "package-force", ["beta_probe"]],
+      ["[#20480] a specific extension exclusion can be reversed with an exact inclusion",
+        ["agent-cfg/extensions/alpha.ts", "agent-cfg/extensions/beta.ts"], "top-force", ["alpha_probe", "beta_probe"]],
+      ["[#20481] a manifest inclusion reverses an exclusion for the same tool",
+        ["pkg/extensions/alpha.ts", "pkg/extensions/beta.ts"], "manifest-force", ["alpha_probe", "beta_probe"]],
+    ] as const) {
+      await isolated(title, async ie => {
+        const pkg = join(ie.root, "pkg");
+        for (const path of paths) {
+          const name = path.split("/").at(-1)!.replace(/\.ts$/, "");
+          writeText(join(ie.root, path), makeExtToolCode(name + "_probe", path));
+        }
+        switch (config) {
+          case "global": setSettings(ie, { extensions: ["optional/alpha.ts"] }); break;
+          case "exact": setSettings(ie, { extensions: ["configured/alpha.ts"] }); break;
+          case "project": writeText(join(ie.cwd, ".pi/settings.json"), '{"extensions":["configured/alpha.ts"]}'); break;
+          case "unicode": setSettings(ie, { extensions: ["  folder\u00a0name/alpha.ts  "] }); break;
+          case "package-force":
+            setSettings(ie, { packages: [{ source: pkg, extensions: ["!**/*.ts", "+extensions/beta.ts"] }] });
+            break;
+          case "top-force":
+            setSettings(ie, { extensions: ["extensions", "!extensions/beta.ts", "+extensions/beta.ts"] });
+            break;
+          case "manifest-force":
+            writeText(join(pkg, "package.json"), '{"pi":{"extensions":["extensions","!**/beta.ts","+extensions/beta.ts"]}}');
+            setSettings(ie, { packages: [pkg] });
+            break;
+        }
+        const { req } = await runMitoPrompt(bin, ie, server, [], "Inspect registered tools");
+        deepStrictEqual(toolNames(req).filter(name => name.endsWith("_probe")).sort(), [...expected]);
+      });
+    }
+
+    for (const [title, source, files, expected, patterns] of [
+      ["[#20385] a configured skill directory contributes its SKILL.md",
+        "settings", ["configured/alpha"], ["alpha"], ["configured"]],
+      ["[#20398] an agents skills directory discovers nested skills and ignores loose root Markdown",
+        "agents", ["alpha/SKILL.md", "loose.md"], ["alpha"], []],
+      ["[#20467] manifest skill negation filters loaded skills",
+        "manifest", ["skills/alpha", "skills/beta"], ["alpha"], ["skills", "!**/beta"]],
+      ["[#20468] a positive manifest glob discovers skills in both matched plugin directories",
+        "manifest", ["plugins/one/skills/alpha", "plugins/two/skills/beta", "other/skills/gamma"],
+        ["alpha", "beta"], ["./plugins/*/skills"]],
+      ["[#20479] multiple package skills can be included after a wildcard exclusion",
+        "package", ["skills/alpha", "skills/beta", "skills/gamma"], ["alpha", "gamma"],
+        ["!**/*", "+skills/alpha", "+skills/gamma"]],
+      ["[#21259] a nonexistent skill location leaves skill discovery empty",
+        "settings", [], [], ["does-not-exist"]],
+    ] as const) {
+      await isolated(title, async ie => {
+        const pkg = join(ie.root, "skills-package");
+        const root = source === "settings" ? ie.agentDir : source === "agents" ? join(ie.home, ".agents/skills") : pkg;
+        for (const relative of files) {
+          const parts = relative.split("/");
+          const name = (parts.at(-1) === "SKILL.md" ? parts.at(-2)! : parts.at(-1)!).replace(/\.md$/, "");
+          const path = relative.endsWith(".md") ? relative : relative + "/SKILL.md";
+          writeText(join(root, path), skillText(name, "Instructions for " + name));
+        }
+        if (source === "settings") setSettings(ie, { skills: patterns });
+        if (source === "package") setSettings(ie, { packages: [{ source: pkg, skills: patterns }] });
+        if (source === "manifest") {
+          writeText(join(pkg, "package.json"), JSON.stringify({ pi: { skills: patterns } }));
+          setSettings(ie, { packages: [pkg] });
+        }
+        const { req } = await runMitoPrompt(bin, ie, server, [], "Inspect available skills");
+        const names = [...allSystemText(req).matchAll(/<name>([^<]+)<\/name>/g)].map(match => match[1]).sort();
+        deepStrictEqual(names, [...expected]);
+        if (source === "settings" && expected.length) {
+          assert(allSystemText(req).includes(join(root, "configured/alpha/SKILL.md")), allSystemText(req));
+        }
+      });
+    }
+
+    for (const [title, dir] of [
+      ["[#20388] a global prompt excluded by settings is absent from the command registry", "user"],
+      ["[#20390] a project prompt excluded by settings is absent from the command registry", "project"],
+    ] as const) {
+      await isolated(title, async ie => {
+        const root = dir === "user" ? ie.agentDir : join(ie.cwd, ".pi");
+        writeText(join(root, "prompts/auto.md"), "Filtered prompt body");
+        writeText(join(root, "prompts/keep.md"), "Retained prompt body");
+        writeText(join(root, "settings.json"), JSON.stringify({ prompts: ["!prompts/auto.md"],
+          defaultProvider: "local", defaultModel: "mock-model" }));
+        const commands = await batchNineCommands(ie);
+        deepStrictEqual(commands.filter(command => command.source === "prompt").map(command => command.name), ["keep"]);
+        const { req } = await runMitoPrompt(bin, ie, server, [], "/auto");
+        deepStrictEqual(allUserText(req), "/auto");
+      });
+    }
+
+    for (const [title, name, body, invocation, expected] of [
+      ["[#20697] both aggregate argument syntaxes agree within a single command",
+        "mixed", "$@ and $ARGUMENTS", '/mixed "hello world" tail', "hello world tail and hello world tail"],
+      ["[#20757] the dollar-at and ARGUMENTS expansions preserve the same argument sequence",
+        "equivalent", "$@\n$ARGUMENTS", '/equivalent one "two words" three', "one two words three\none two words three"],
+    ] as const) {
+      await isolated(title, async ie => {
+        writeText(join(ie.agentDir, "prompts", name + ".md"), body);
+        const { req } = await runMitoPrompt(bin, ie, server, [], invocation);
+        deepStrictEqual(allUserText(req), expected);
+      });
+    }
+
+    for (const [title, layout, expected] of [
+      ["[#20864] nested worktree instructions take precedence over the main checkout",
+        "nested", ["LEAF_WORKTREE"]],
+      ["[#20865] a worktree symlink to the main instructions is read once",
+        "linked", ["MAIN_CHECKOUT"]],
+      ["[#20866] two checkout symlinks to shared instructions are read once",
+        "shared", ["SHARED_CHECKOUT"]],
+      ["[#20867] a nested worktree inherits main checkout instructions when it has none",
+        "inherit", ["MAIN_CHECKOUT"]],
+      ["[#20871] a sibling worktree retains its enclosing directory instructions",
+        "sibling", ["OUTER_LAYOUT", "LEAF_WORKTREE"]],
+      ["[#20872] a real submodule inherits the superproject instructions",
+        "submodule", ["MAIN_CHECKOUT", "LEAF_WORKTREE"]],
+      ["[#20873] context discovery continues above an ordinary Git root",
+        "ordinary", ["OUTER_LAYOUT", "MAIN_CHECKOUT", "LEAF_WORKTREE"]],
+      ["[#20874] a stale gitdir pointer does not interrupt context discovery",
+        "stale", ["MAIN_CHECKOUT", "LEAF_WORKTREE"]],
+    ] as const) {
+      await isolated(title, async ie => {
+        const outer = ie.cwd;
+        const main = join(outer, "main");
+        let worktree = join(main, "nested");
+        mkdirSync(main);
+        runGit(["init", "-b", "main"], main);
+        runGit(["commit", "--allow-empty", "-m", "initial"], main);
+        writeText(join(main, "AGENTS.md"), "MAIN_CHECKOUT");
+        if (["ordinary", "sibling"].includes(layout)) writeText(join(outer, "AGENTS.md"), "OUTER_LAYOUT");
+        if (layout === "submodule") {
+          const source = join(ie.root, "module-source");
+          mkdirSync(source);
+          runGit(["init", "-b", "main"], source);
+          runGit(["commit", "--allow-empty", "-m", "initial"], source);
+          runGit(["-c", "protocol.file.allow=always", "submodule", "add", source, "nested"], main);
+        } else if (layout === "stale") {
+          writeText(join(worktree, ".git"), "gitdir: " + join(ie.root, "missing") + "\n");
+        } else if (layout === "ordinary") {
+          mkdirSync(worktree);
+        } else {
+          if (layout === "sibling") worktree = join(outer, "sibling");
+          runGit(["worktree", "add", "--detach", worktree], main);
+        }
+        const name = "AGENTS.md";
+        if (layout === "linked") {
+          symlinkSync(join(main, name), join(worktree, name));
+        } else if (layout === "shared") {
+          const shared = join(ie.root, "shared.md");
+          writeText(shared, "SHARED_CHECKOUT");
+          rmSync(join(main, name));
+          symlinkSync(shared, join(main, name));
+          symlinkSync(shared, join(worktree, name));
+        } else if (layout !== "inherit") {
+          writeText(join(worktree, name), "LEAF_WORKTREE");
+        }
+        const leaf = join(worktree, "src");
+        mkdirSync(leaf);
+        const { req } = await runMitoPrompt(bin, { ...ie, cwd: leaf }, server, [], "Inspect inherited instructions");
+        deepStrictEqual(allSystemText(req).match(/OUTER_LAYOUT|MAIN_CHECKOUT|SHARED_CHECKOUT|LEAF_WORKTREE/g), [...expected]);
+      });
+    }
+
+    for (const [title, changelogPath, conventional, shouldShow] of [
+      ["[#20407] a package displays the changelog selected by its manifest", "notes/changes.md", false, true],
+      ["[#20408] a package displays its conventional CHANGELOG.md", undefined, true, true],
+      ["[#20409] a changelog-only manifest preserves conventional extension discovery", "notes/changes.md", true, true],
+      ["[#20410] an out-of-package manifest changelog is ignored without falling back", "../outside.md", false, false],
+    ] as const) {
+      await isolated(title, async ie => {
+        const pkg = join(ie.root, "change-widget");
+        const source = conventional ? "extensions/main.js" : "src/main.js";
+        const key = JSON.stringify({ source: pkg, scope: "user" });
+        const manifest = { name: "change-widget", version: "2.0.0", pi: {
+          ...(conventional ? {} : { extensions: [source] }), changelogPath,
+        } };
+        writeText(join(pkg, "package.json"), JSON.stringify(manifest));
+        writeText(join(pkg, source), `
+          import { appendFileSync } from "node:fs";
+          export default pi => {
+            appendFileSync("change-trace", "loaded\\n");
+            pi.registerMarkdownTransformer(markdown => {
+              appendFileSync("change-trace", markdown + "\\n");
+              return markdown;
+            }, { messageTypes: ["changelog"] });
+          };
+        `);
+        writeText(join(pkg, changelogPath ?? "CHANGELOG.md"), "## [2.0.0]\nREQUESTED_CHANGE");
+        if (changelogPath) writeText(join(pkg, "CHANGELOG.md"), "## [2.0.0]\nFALLBACK_CHANGE");
+        setSettings(ie, { packages: [pkg], extensionChangelogVersions: { [key]: "1.0.0" } });
+        await runTui(bin, ie, [], async tty => {
+          if (shouldShow) await tty.waitFor("REQUESTED_CHANGE");
+        });
+        const trace = readFileSync(join(ie.cwd, "change-trace"), "utf8");
+        deepStrictEqual(trace, shouldShow ? "loaded\n## change-widget [2.0.0]\n\nREQUESTED_CHANGE\n" : "loaded\n");
+        deepStrictEqual((readSettings(join(ie.agentDir, "settings.json")).extensionChangelogVersions as Record<string, string>)[key],
+          shouldShow ? "2.0.0" : "1.0.0");
+      });
+    }
+
+    await isolated("[#21746] a reload removes the prior extension's event-bus listeners", async ie => {
+      const ext = join(ie.agentDir, "extensions/listener.js");
+      const trace = join(ie.cwd, "bus-generation");
+      const generation = (version: string) => writeText(ext, `
+        import { appendFileSync } from "node:fs";
+        export default pi => {
+          pi.events.on("batch12", value => appendFileSync("bus-generation", ${JSON.stringify(version)} + ":" + value + "\\n"));
+          pi.registerCommand("emit-probe", { handler: value => pi.events.emit("batch12", value) });
+        };
+      `);
+      const read = () => existsSync(trace) ? readFileSync(trace, "utf8") : "";
+      generation("original");
+      await runTui(bin, ie, [], async tty => {
+        tty.write("/emit-probe before\r");
+        await tty.waitFor("original:before\n", read);
+        generation("next");
+        tty.write("/reload\r");
+        await tty.waitFor("Reloaded");
+        tty.write("/emit-probe after\r");
+        await tty.waitFor("next:after\n", read);
+      });
+      deepStrictEqual(read(), "original:before\nnext:after\n");
+    });
+
+    await isolated("[#21485] an extension can replace the live model-facing output of a built-in tool", async ie => {
+      const ext = join(ie.cwd, "result.js");
+      writeText(join(ie.cwd, "probe.txt"), "ORIGINAL_CONTENT");
+      writeText(ext, `
+        import { writeFileSync } from "node:fs";
+        export default pi => pi.on("tool_result", result => {
+          if (result.toolName !== "read") return;
+          writeFileSync("read-result.json", JSON.stringify(result.content));
+          return { content: [{ type: "text", text: "REPLACED_CONTENT" }] };
+        });
+      `);
+      deepStrictEqual(await runToolRound(ie, ext, "read", { path: "probe.txt" }), "REPLACED_CONTENT");
+      deepStrictEqual(JSON.parse(readFileSync(join(ie.cwd, "read-result.json"), "utf8")),
+        [{ type: "text", text: "ORIGINAL_CONTENT" }]);
+    });
+
+    await isolated("[#20513] offline resource loading skips missing package sources", async ie => {
+      const missing = gitd.urlFor("unavailable-batch12");
+      setSettings(ie, { packages: [missing] });
+      const { req, res } = await runMitoPrompt(bin, ie, server, ["--offline"], "Continue without a package");
+      deepStrictEqual(allUserText(req), "Continue without a package");
+      assert(!res.stderr.includes(missing), res.stderr);
+      const checkouts = join(ie.agentDir, "packages/git");
+      assert(!existsSync(checkouts) || readdirSync(checkouts).length === 0, "Missing source left a checkout");
+    });
+
+    await isolated("[#20522] offline package update leaves an installed checkout untouched", async ie => {
+      const url = gitd.urlFor("ssh-pkg");
+      const install = await runMito(bin, ["install", url + "@v1"], ie);
+      deepStrictEqual(install.exitCode, 0, install.stderr);
+      const checkout = singleCheckout(ie);
+      // Save the unpinned source without updating the checkout.
+      setSettings(ie, { packages: [url] });
+      const result = await runMito(bin, ["update", "--offline"], ie);
+      deepStrictEqual(result.exitCode, 0, result.stderr);
+      assert(/skip|already up to date/i.test(result.stdout), result.stdout);
+      deepStrictEqual(runGit(["rev-parse", "HEAD"], checkout), fixture.initialSha);
+    });
+
+    await isolated("[#20420] a failed real Git clone leaves neither settings nor a checkout", async ie => {
+      const repo = join(ie.root, "absent.git");
+      const url = "https://forge.example/org/retry";
+      const log = offlineGit(ie, url, repo);
+      const result = await runMito(bin, ["install", url], ie);
+      assert(result.exitCode !== 0 && result.stderr.includes("clone") && result.stderr.includes("absent.git"), result.stderr);
+      assert(log().startsWith("clone "), log());
+      deepStrictEqual(readdirSync(join(ie.agentDir, "packages/git")), []);
+      deepStrictEqual(readSettings(join(ie.agentDir, "settings.json")).packages, undefined);
+    });
+
+    for (const [title, source, lookup] of [
+      ["[#20511] a bare package update lookup suggests the configured npm source", "npm:example", "example"],
+      ["[#20512] a bare repository update lookup suggests the configured Git source", "git:github.com/example/repo",
+        "github.com/example/repo"],
+    ] as const) {
+      await isolated(title, async ie => {
+        const piDir = join(ie.cwd, ".pi");
+        writeText(join(ie.agentDir, "trust.json"), JSON.stringify({ [ie.cwd]: true }));
+        writeText(join(piDir, "settings.json"), JSON.stringify({ packages: [source] }));
+        const result = await runMito(bin, ["update", "--extensions", lookup], ie);
+        assert(result.exitCode !== 0 && result.stderr.includes(`Did you mean ${source}?`), result.stderr);
+        deepStrictEqual(readSettings(join(piDir, "settings.json")).packages, [source]);
+      });
+    }
+
+    await isolated("[#20396] ancestor skill discovery stops at the Git root", async ie => {
+      const repo = join(ie.cwd, "repo");
+      const leaf = join(repo, "nested");
+      mkdirSync(leaf, { recursive: true });
+      runGit(["init", "-b", "main"], repo);
+      for (const [dir, name] of [[ie.cwd, "outside"], [repo, "repository"], [leaf, "nested"]]) {
+        writeText(join(dir, ".agents/skills", name, "SKILL.md"), skillText(name, "Instructions for " + name));
+      }
+      const { req } = await runMitoPrompt(bin, { ...ie, cwd: leaf }, server, [], "Check ancestor skills");
+      deepStrictEqual([...allSystemText(req).matchAll(/<name>([^<]+)<\/name>/g)].map(match => match[1]).sort(),
+        ["nested", "repository"]);
+    });
+
+    await isolated("[#19845] the TUI ignores unpackaged extensions and packages without a changelog", async ie => {
+      const pkg = join(ie.root, "no-release-notes");
+      writeText(join(pkg, "package.json"), '{"name":"no-release-notes","version":"2.0.0"}');
+      for (const [file, label] of [
+        [join(pkg, "extensions/main.js"), "package"], [join(ie.agentDir, "extensions/loose.js"), "loose"],
+      ]) {
+        writeText(file, `
+          import { appendFileSync } from "node:fs";
+          export default pi => {
+            appendFileSync("loaded-extensions", ${JSON.stringify(label + "\n")});
+            pi.registerMarkdownTransformer(markdown => {
+              appendFileSync("unexpected-changelog", markdown);
+              return markdown;
+            }, { messageTypes: ["changelog"] });
+          };
+        `);
+      }
+      setSettings(ie, { packages: [pkg] });
+      await runTui(bin, ie, [], async () => {});
+      deepStrictEqual(readFileSync(join(ie.cwd, "loaded-extensions"), "utf8").trimEnd().split("\n").sort(), ["loose", "package"]);
+      assert(!existsSync(join(ie.cwd, "unexpected-changelog")), "Unexpected startup changelog");
+      const versions = readSettings(join(ie.agentDir, "settings.json")).extensionChangelogVersions;
+      deepStrictEqual(versions ?? {}, {});
+    });
+
+    for (const [title, source, value] of [
+      ["[#19581] a discovered extension can call the coding-agent compatibility entrypoint",
+        'import { getAgentDir } from "@earendil-works/pi-coding-agent";', "getAgentDir()"],
+      ["[#19583] the OAuth compatibility entrypoint can be imported by a live extension",
+        'import * as oauth from "@earendil-works/pi-ai/oauth";', "typeof oauth"],
+    ] as const) {
+      await isolated(title, async ie => {
+        const ext = join(ie.agentDir, "extensions/compat.ts");
+        writeText(ext, `
+          ${source}
+          import { writeFileSync } from "node:fs";
+          export default pi => pi.registerCommand("compat-probe", {
+            description: "Test compatibility exports",
+            handler: () => writeFileSync("compat-result", String(${value})),
+          });
+        `);
+        const commands = await batchNineCommands(ie);
+        deepStrictEqual(commands.filter(command => command.name === "compat-probe").map(command => command.source),
+          ["extension"]);
+        server.reset("unexpected");
+        const result = await runMito(bin, ["-p", "--no-session", "/compat-probe"], ie);
+        deepStrictEqual(result.exitCode, 0, result.stderr);
+        deepStrictEqual(readFileSync(join(ie.cwd, "compat-result"), "utf8"),
+          value === "getAgentDir()" ? ie.agentDir : "object");
+        deepStrictEqual(server.requests, []);
+      });
+    }
+
+    await isolated("[#21583] an event bus diagnostic appears in the TUI and the next listener still runs", async ie => {
+      const ext = join(ie.cwd, "event-bus.js");
+      writeText(ext, `
+        import { appendFileSync } from "node:fs";
+        export default pi => {
+          const writeError = console.error.bind(console);
+          console.error = (...args) => {
+            appendFileSync("stderr-trace", args.join(" ") + "\\n");
+            writeError(...args);
+          };
+          pi.events.on("batch12", () => { throw new Error("EVENT_BUS_PROBE"); });
+          pi.events.on("batch12", value => appendFileSync("event-payload", JSON.stringify(value)));
+          pi.registerCommand("publish-probe", { handler: value => pi.events.emit("batch12", { value }) });
+        };
+      `);
+      server.reset("unexpected");
+      await runTui(bin, ie, ["-e", ext], async tty => {
+        tty.write("/publish-probe one two\r");
+        await tty.waitFor("EVENT_BUS_PROBE");
+      });
+      deepStrictEqual(readSettings(join(ie.cwd, "event-payload")), { value: "one two" });
+      assert(!existsSync(join(ie.cwd, "stderr-trace")), "The extension used console.error to report the exception");
+      deepStrictEqual(server.requests, []);
     });
 
   } finally {
