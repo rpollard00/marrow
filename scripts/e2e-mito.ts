@@ -36,6 +36,7 @@ interface MockTurn {
 interface CapturedRequest {
   path: string;
   method: string;
+  headers: Record<string, string>;
   body: Record<string, unknown>;
   messages: Array<Record<string, unknown>>;
   sseChunksSent: number;
@@ -129,9 +130,14 @@ function createMockOpenAIServer() {
       const messages = Array.isArray(body.messages)
         ? (body.messages as Array<Record<string, unknown>>)
         : [];
+      const headers: Record<string, string> = {};
+      req.headers.forEach((v, k) => {
+        headers[k.toLowerCase()] = v;
+      });
       const captured: CapturedRequest = {
         path: url.pathname,
         method: req.method,
+        headers,
         body,
         messages,
         sseChunksSent: 0,
@@ -1157,7 +1163,7 @@ async function main() {
       assert(rMiss.isError, `expected missing file error, got: ${JSON.stringify(rMiss)}`);
 
       const rBin = ends.get("r_bin")!;
-      assert(rBin.isError && rBin.text.toLowerCase().includes("binary"), `expected binary file error, got: ${JSON.stringify(rBin)}`);
+      assert(!rBin.isError && rBin.text === "AB\u0000CD", `expected read to preserve the NUL byte, got: ${JSON.stringify(rBin)}`);
 
       const rUtf8 = ends.get("r_utf8")!;
       assert(!rUtf8.isError && rUtf8.text.includes("café naïve — 日本語 🚀"), `utf8 corrupted: ${rUtf8.text}`);
@@ -1206,6 +1212,216 @@ async function main() {
       );
 
       return "16/16 read/grep/find/edit edge cases verified";
+    });
+
+    // 9. RPC compact customInstructions + persisted projected tokensBefore
+    await runScenario("9. RPC compact customInstructions + exact tokensBefore", async (env) => {
+      const sessPath = join(env.sessionsDir, "compact-rpc.jsonl");
+      const rpc = new RpcClient(
+        bin,
+        modelArgs(mock.baseUrl, ["--mode", "rpc", "--session", sessPath]),
+        env,
+      );
+      try {
+        for (let i = 1; i <= 4; i++) {
+          mock.setTurns([{ text: `REPLY-${i} ${"detail ".repeat(40)}` }]);
+          rpc.send({ id: `cp${i}`, type: "prompt", message: `Turn ${i}: ${"context ".repeat(30)}` });
+          const pr = await rpc.waitForResponse(`cp${i}`);
+          assert(pr.success === true, `prompt ${i} failed: ${JSON.stringify(pr)}`);
+          await rpc.waitFor((ev) => ev.type === "agent_end" && ev.aborted === false, `agent_end cp${i}`);
+          rpc.drainBuffered();
+        }
+        const reqsBeforeCompact = mock.requests.length;
+        mock.setTurns([{ text: "COMPACTED SUMMARY WITH FOCUS_MARKER_77" }]);
+        rpc.send({
+          id: "cmp1",
+          type: "compact",
+          keepTail: 2,
+          customInstructions: "FOCUS_MARKER_77 preserve port numbers",
+        });
+        const cmpResp = await rpc.waitForResponse("cmp1");
+        assert(cmpResp.success === true, `compact failed: ${JSON.stringify(cmpResp)}`);
+        const data = (cmpResp.data ?? {}) as Record<string, unknown>;
+        assert(typeof data.summary === "string" && data.summary.length > 0, `empty summary: ${JSON.stringify(cmpResp)}`);
+        assert(typeof data.tokensBefore === "number" && data.tokensBefore > 0, `bad tokensBefore: ${JSON.stringify(cmpResp)}`);
+
+        // Verify customInstructions reached the summarization LLM request
+        const cmpReqs = mock.requests.slice(reqsBeforeCompact);
+        assert(cmpReqs.length >= 1, "compact did not send LLM summarization request");
+        const cmpBodyStr = JSON.stringify(cmpReqs[0].messages);
+        assert(
+          cmpBodyStr.includes("FOCUS_MARKER_77 preserve port numbers"),
+          `customInstructions missing from compact request: ${cmpBodyStr.slice(0, 400)}`,
+        );
+
+        // Verify RPC tokensBefore matches the persisted compaction entry EXACTLY
+        const lines = readFileSync(sessPath, "utf8").trim().split("\n").filter(Boolean);
+        let persistedTokensBefore: number | undefined;
+        let persistedFirstKept: string | undefined;
+        for (let i = lines.length - 1; i >= 0; i--) {
+          const entry = JSON.parse(lines[i]) as Record<string, unknown>;
+          if (entry.type === "compaction") {
+            persistedTokensBefore = entry.tokensBefore as number;
+            persistedFirstKept = entry.firstKeptEntryId as string;
+            break;
+          }
+        }
+        assert(persistedTokensBefore !== undefined, "no compaction entry persisted in session JSONL");
+        assert(
+          data.tokensBefore === persistedTokensBefore,
+          `RPC tokensBefore=${String(data.tokensBefore)} != persisted=${String(persistedTokensBefore)}`,
+        );
+        assert(
+          data.firstKeptEntryId === persistedFirstKept,
+          `RPC firstKeptEntryId=${String(data.firstKeptEntryId)} != persisted=${String(persistedFirstKept)}`,
+        );
+
+        const exitCode = await rpc.close();
+        assert(exitCode === 0, `rpc exited ${exitCode}: ${rpc.stderr}`);
+        return `customInstructions sent to LLM; tokensBefore=${String(data.tokensBefore)} matches persisted entry`;
+      } finally {
+        await rpc.close().catch(() => {});
+      }
+    });
+
+    // 10. Scoped model (--models) expands dynamic !cmd and ${ENV} headers on wire
+    await runScenario("10. Scoped model dynamic !cmd and $ENV header expansion", async (env) => {
+      const modelsCfg = {
+        providers: {
+          scopedprov: {
+            baseUrl: `${mock.baseUrl}/v1`,
+            api: "openai-completions",
+            apiKey: "dummy-scoped-key",
+            headers: {
+              "X-Env-Hdr": "${E2E_HDR_TOK}",
+              "X-Cmd-Hdr": "!printf cmd-expanded-ok",
+            },
+            models: [
+              { id: "sm-one", name: "Scoped One", reasoning: false, contextWindow: 128000, maxTokens: 4096 },
+            ],
+          },
+        },
+      };
+      writeFileSync(join(env.agentDir, "models.json"), JSON.stringify(modelsCfg, null, 2), "utf8");
+      mock.setTurns([{ text: "SCOPED_HDR_OK" }]);
+      const res = await runMito(
+        bin,
+        ["--print", "--no-session", "--models", "scopedprov/sm-one", "ping"],
+        {
+          ...env,
+          env: { ...env.env, E2E_HDR_TOK: "env-expanded-99" },
+        },
+      );
+      assert(res.code === 0, `scoped model exit ${res.code}: ${res.stderr}`);
+      assert(mock.requests.length === 1, `expected 1 request, got ${mock.requests.length}`);
+      const hdrs = mock.requests[0].headers;
+      assert(
+        hdrs["x-env-hdr"] === "env-expanded-99",
+        `X-Env-Hdr not expanded on wire: ${JSON.stringify(hdrs)}`,
+      );
+      assert(
+        hdrs["x-cmd-hdr"] === "cmd-expanded-ok",
+        `X-Cmd-Hdr not expanded on wire: ${JSON.stringify(hdrs)}`,
+      );
+      return "X-Env-Hdr and X-Cmd-Hdr expanded on wire for --models scoped selection";
+    });
+
+    // 11. file:// and git:file:// package install
+    await runScenario("11. mito install git:file:// and file:// local git repos", async (env) => {
+      const repoDir = join(env.root, "local-git-pkg");
+      mkdirSync(repoDir, { recursive: true });
+      writeFileSync(
+        join(repoDir, "package.json"),
+        JSON.stringify({ name: "local-git-pkg", version: "1.0.0" }, null, 2),
+        "utf8",
+      );
+      const runGit = async (args: string[], cwd: string) => {
+        const proc = Bun.spawn(["git", ...args], {
+          cwd,
+          stdout: "pipe",
+          stderr: "pipe",
+          env: {
+            ...process.env,
+            GIT_AUTHOR_NAME: "Test",
+            GIT_AUTHOR_EMAIL: "test@example.com",
+            GIT_COMMITTER_NAME: "Test",
+            GIT_COMMITTER_EMAIL: "test@example.com",
+          },
+        });
+        const code = await proc.exited;
+        if (code !== 0) {
+          throw new Error(`git ${args.join(" ")} failed (${code}): ${await new Response(proc.stderr).text()}`);
+        }
+      };
+      await runGit(["init", "-b", "main"], repoDir);
+      await runGit(["add", "."], repoDir);
+      await runGit(["commit", "-m", "init"], repoDir);
+
+      const fileUrl = `file://${repoDir}`;
+      const res1 = await runMito(bin, ["install", `git:${fileUrl}/`], env);
+      assert(res1.code === 0, `install git:file:// failed (${res1.code}): ${res1.stderr}\n${res1.stdout}`);
+      assert(res1.stdout.includes("Installed"), `unexpected install output: ${res1.stdout}`);
+
+      const repoDir2 = join(env.root, "local-git-pkg2");
+      mkdirSync(repoDir2, { recursive: true });
+      writeFileSync(
+        join(repoDir2, "package.json"),
+        JSON.stringify({ name: "local-git-pkg2", version: "1.0.0" }, null, 2),
+        "utf8",
+      );
+      await runGit(["init", "-b", "main"], repoDir2);
+      await runGit(["add", "."], repoDir2);
+      await runGit(["commit", "-m", "init"], repoDir2);
+      const fileUrl2 = `file://${repoDir2}`;
+      const res2 = await runMito(bin, ["install", `${fileUrl2}/`], env);
+      assert(res2.code === 0, `install file:// failed (${res2.code}): ${res2.stderr}\n${res2.stdout}`);
+      // Add a branch after the initial shallow clone, then reinstall at that branch.
+      await runGit(["switch", "-c", "topic"], repoDir);
+      writeFileSync(join(repoDir, "topic.txt"), "first topic commit");
+      await runGit(["add", "topic.txt"], repoDir);
+      await runGit(["commit", "-m", "add topic marker"], repoDir);
+      await runGit(["switch", "main"], repoDir);
+      const pinnedSource = `git:${fileUrl}/@topic`;
+      const pinned = await runMito(bin, ["install", pinnedSource], env);
+      assert(pinned.code === 0, `non-default branch reinstall failed (${pinned.code}): ${pinned.stderr}`);
+
+      await runGit(["switch", "topic"], repoDir);
+      writeFileSync(join(repoDir, "topic.txt"), "second topic commit");
+      await runGit(["add", "topic.txt"], repoDir);
+      await runGit(["commit", "-m", "update topic marker"], repoDir);
+      await runGit(["switch", "main"], repoDir);
+      const pinnedAgain = await runMito(bin, ["install", pinnedSource], env);
+      assert(pinnedAgain.code === 0, `pinned branch refresh failed (${pinnedAgain.code}): ${pinnedAgain.stderr}`);
+      const settingsText = readFileSync(join(env.agentDir, "settings.json"), "utf8");
+      assert(settingsText.includes(`git:${fileUrl}@topic`), `settings.json missing git:file:// entry: ${settingsText}`);
+      assert(settingsText.includes(`git:${fileUrl2}`), `settings.json missing canonicalized git:file:// entry for bare file://: ${settingsText}`);
+      assert(!settingsText.includes("../"), `settings.json mangled file:// into relative path: ${settingsText}`);
+
+      const bad = await runMito(bin, ["install", "file:///tmp/../../etc"], env);
+      assert(bad.code !== 0, `unsafe file:// traversal should fail: ${bad.stdout}`);
+
+      // Restart discovery: `mito list` must resolve BOTH installed file:// repos to existing directories.
+      const listed = await runMito(bin, ["list"], env);
+      assert(listed.code === 0, `mito list failed (${listed.code}): ${listed.stderr}\n${listed.stdout}`);
+      for (const fu of [fileUrl, fileUrl2]) {
+        const expectedSource = `git:${fu}`;
+        const line = listed.stdout.split(/\r?\n/).find((l) => l.includes(expectedSource));
+        assert(line !== undefined, `mito list missing ${expectedSource}: ${listed.stdout}`);
+        const match = line.match(/\(([^)]+)\)\s*$/);
+        assert(match !== null, `mito list did not resolve installed path for ${expectedSource}: ${line}`);
+        const installedPath = match[1];
+        assert(
+          existsSync(installedPath) && existsSync(join(installedPath, "package.json")),
+          `resolved installed path missing package.json for ${expectedSource}: ${installedPath}`,
+        );
+        if (fu === fileUrl) {
+          assert(
+            readFileSync(join(installedPath, "topic.txt"), "utf8") === "second topic commit",
+            "reinstall did not check out the latest commit on the pinned branch",
+          );
+        }
+      }
+      return "trailing-slash Git URLs install and rediscover; the shallow clone refreshes its pinned branch";
     });
   } finally {
     mock.stop();

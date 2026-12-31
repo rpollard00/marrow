@@ -624,7 +624,9 @@ rl.on("line", (line) => {
             description: "Non-declarable property name",
             inputSchema: { type: "object", properties: { "$bad": { type: "string" } } }
           },
-          { name: "big_output", description: "Returns >2000 lines / >50KB", inputSchema: { type: "object", properties: {} } }
+          { name: "big_output", description: "Returns >2000 lines / >50KB", inputSchema: { type: "object", properties: {} } },
+          { name: "empty_error", description: "Returns isError:true with empty content:[]", inputSchema: { type: "object", properties: {} } },
+          { name: "huge_structured", description: "Returns >30KB structuredContent with empty content:[]", inputSchema: { type: "object", properties: {} } }
         ]
       }
     });
@@ -662,6 +664,8 @@ rl.on("line", (line) => {
       for (let i = 1; i <= 2500; i++) lines.push("line " + i + ": xxxxxxxxxxxxxxxxxxxxxxxx");
       result = { content: [{ type: "text", text: lines.join("\\n") }] };
     }
+    else if (name === "empty_error") result = { content: [], isError: true };
+    else if (name === "huge_structured") result = { content: [], structuredContent: { blob: "S".repeat(30000) } };
     else result = { content: [{ type: "text", text: "unknown tool " + String(name) }], isError: true };
     send({ jsonrpc: "2.0", id: msg.id, result });
     return;
@@ -2400,9 +2404,10 @@ return {
       assert(
         out.structured &&
           Array.isArray(out.structured.content) &&
+          out.structured.content.length === 0 &&
           out.structured.structuredContent?.ok === true &&
           out.structured.structuredContent?.n === 7,
-        `HTTP MCP structuredContent mismatch: ${cmEnd.text}`,
+        `HTTP MCP structuredContent mismatch (expected raw content: []): ${cmEnd.text}`,
       );
       assert(
         out.failed &&
@@ -2560,6 +2565,7 @@ text(JSON.stringify({
   hits: st.structuredContent.hits,
   count: st.structuredContent.count,
   hasContent: Array.isArray(st.content),
+  contentLen: st.content.length,
   failed: fl.isError,
   failure: fl.content[0].text,
   shotType: sh.content[0].type,
@@ -2583,12 +2589,75 @@ text(JSON.stringify({
         Array.isArray(out.hits) && out.hits[0] === "alpha" && out.hits[1] === "beta" && out.count === 2,
         `structuredContent mismatch: ${cmEnd.text}`,
       );
-      assert(out.hasContent === true && out.stErrUndef === true, `content/isError mismatch: ${cmEnd.text}`);
+      assert(
+        out.hasContent === true && out.contentLen === 0 && out.stErrUndef === true,
+        `content/isError mismatch (expected raw content.length === 0): ${cmEnd.text}`,
+      );
       assert(out.failed === true && out.failure === "boom from tool", `fail_tool did not resolve with isError: ${cmEnd.text}`);
       assert(out.shotType === "image" && out.shotMime === "image/png", `image content block mismatch: ${cmEnd.text}`);
       const imgBlock = cmEnd.content.find((b) => b.type === "image");
       assert(imgBlock !== undefined && imgBlock.mimeType === "image/png", `image() did not emit image block: ${JSON.stringify(cmEnd.content)}`);
       return "stdio CallToolResult verified: content, structuredContent, isError resolve, image()";
+    });
+
+    // 49. Raw isError:true + content:[] preserved in codemode; huge structuredContent capped on direct MCP
+    await runScenario("49. codemode raw empty isError + direct huge structuredContent cap", async (env) => {
+      const server = createStdioMcpServerScript(env.root);
+      writeMcpConfig(env, {
+        mcpServers: {
+          demo: {
+            command: process.execPath,
+            args: [server],
+            exposure: "codemode",
+            allowedTools: ["empty_error", "huge_structured"],
+          },
+          direct: {
+            command: process.execPath,
+            args: [server],
+            exposure: "direct",
+            allowedTools: ["huge_structured"],
+          },
+        },
+      });
+      mock.setTurns([
+        {
+          toolCalls: [
+            {
+              id: "tc_empty_err_cm",
+              name: "codemode",
+              args: {
+                code: `const r = await tools.mcp__demo__empty_error({});
+return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.length };`,
+              },
+            },
+            {
+              id: "tc_huge_struct_direct",
+              name: "mcp__direct__huge_structured",
+              args: {},
+            },
+          ],
+        },
+        { text: "EMPTY_ERR_AND_CAP_DONE" },
+      ]);
+      const res = await runJson(env, ["--codemode"]);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const cmEnd = res.ends.get("tc_empty_err_cm");
+      assert(cmEnd !== undefined && !cmEnd.isError, `empty_error codemode failed: ${JSON.stringify(cmEnd)}`);
+      const bodyStart = cmEnd.text.indexOf("{");
+      assert(bodyStart >= 0, `expected JSON object in output: ${cmEnd.text}`);
+      const parsed = JSON.parse(cmEnd.text.slice(bodyStart));
+      assert(
+        parsed.isError === true && parsed.isArr === true && parsed.len === 0,
+        `expected raw { isError: true, content: [] } in codemode, got: ${cmEnd.text}`,
+      );
+
+      const directEnd = res.ends.get("tc_huge_struct_direct");
+      assert(directEnd !== undefined && !directEnd.isError, `huge_structured direct failed: ${JSON.stringify(directEnd)}`);
+      assert(
+        directEnd.text.length < 30_000 && directEnd.text.includes("truncated"),
+        `huge_structured direct output was not truncated (len=${directEnd.text.length})`,
+      );
+      return `codemode preserved empty isError content=[]; direct structuredContent capped to len=${directEnd.text.length}`;
     });
   } finally {
     httpMcp.stop();
