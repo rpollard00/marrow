@@ -6323,6 +6323,226 @@ printf '"1.3.0"\\n'
       });
     }
 
+    // Batch 9 checks resource origins through RPC and prompt expansion at the provider.
+    async function batchNineCommands(ie: IsolatedEnv) {
+      const rpc = new LiveRpcClient(bin, ie, ["--no-session", "--approve"]);
+      try {
+        rpc.send({ id: "batch-nine-catalog", type: "get_commands" });
+        const response = await rpc.waitForResponse("batch-nine-catalog");
+        assert(response.success === true, JSON.stringify(response));
+        const data = response.data as { commands?: Array<{ name: string; source: string; path?: string }> };
+        assert(Array.isArray(data.commands), JSON.stringify(response));
+        return data.commands;
+      } finally {
+        await rpc.close();
+      }
+    }
+
+    for (const [title, files, manifest, expected] of [
+      ["[#19586] discovery loads a subdirectory with only a JavaScript index",
+        ["js-only/index.js", "js-only/helper.js"], undefined, ["js-only/index.js"]],
+      ["[#19592] discovery falls back to index.ts when package.json has no pi field",
+        ["plain/index.ts", "plain/helper.ts"], { name: "plain", version: "1.0.0" }, ["plain/index.ts"]],
+    ] as const) {
+      await isolated(title, async ie => {
+        const extensions = join(ie.cwd, ".pi", "extensions");
+        for (const [index, file] of files.entries()) {
+          writeText(join(extensions, file), commandExtension("discovered-" + index, file, false));
+        }
+        if (manifest) writeText(join(extensions, files[0].split("/")[0], "package.json"), JSON.stringify(manifest));
+        const commands = await batchNineCommands(ie);
+        deepStrictEqual(commands.filter(command => command.name.startsWith("discovered-"))
+          .map(command => [command.source, command.path]).sort(),
+        expected.map(file => ["extension", join(extensions, file)]).sort());
+      });
+    }
+
+    await isolated("[#20828] symlinked extension directories register once under the project path", async ie => {
+      const shared = join(ie.root, "shared-extensions");
+      const project = join(ie.cwd, ".pi", "extensions");
+      writeText(join(shared, "shared.ts"), `
+        import { appendFileSync } from "node:fs";
+        export default function(pi) {
+          appendFileSync("shared-init.log", "initialized\\n");
+          pi.registerCommand("shared", { description: "shared command", handler() {} });
+        }
+      `);
+      mkdirSync(join(ie.cwd, ".pi"));
+      symlinkSync(shared, join(ie.agentDir, "extensions"), "dir");
+      symlinkSync(shared, project, "dir");
+      const commands = await batchNineCommands(ie);
+      deepStrictEqual(commands.filter(command => /^shared(?::\d+)?$/.test(command.name)),
+        [{ name: "shared", description: "shared command", source: "extension", path: join(project, "shared.ts") }]);
+      deepStrictEqual(readFileSync(join(ie.cwd, "shared-init.log"), "utf8"), "initialized\n");
+    });
+
+    await isolated("[#20391] a directory in extensions settings honors its manifest entry list", async ie => {
+      const pkg = join(ie.root, "configured-extensions");
+      writeText(join(pkg, "package.json"), JSON.stringify({
+        pi: { extensions: ["./extensions/clip.ts", "./extensions/cost.ts"] },
+      }));
+      for (const name of ["clip", "cost", "helper"]) {
+        writeText(join(pkg, "extensions", name + ".ts"), makeExtToolCode("manifest_" + name, name));
+      }
+      setSettings(ie, { extensions: [pkg] });
+      const { req } = await runMitoPrompt(bin, ie, server, [], "Check configured manifest");
+      assertTools(req, ["manifest_clip", "manifest_cost"], ["manifest_helper"]);
+    });
+
+    await isolated("[#20471] a package extension filter excludes only the matching file", async ie => {
+      const pkg = join(ie.root, "filtered-package");
+      for (const name of ["foo", "bar", "baz"]) {
+        writeText(join(pkg, "extensions", name + ".ts"), makeExtToolCode("filtered_" + name, name));
+      }
+      setSettings(ie, { packages: [pkg] });
+      const before = await runMitoPrompt(bin, ie, server, [], "Check unfiltered package");
+      assertTools(before.req, ["filtered_foo", "filtered_bar", "filtered_baz"]);
+      setSettings(ie, { packages: [{ source: pkg, extensions: ["!**/baz.ts"], skills: [], prompts: [], themes: [] }] });
+      const after = await runMitoPrompt(bin, ie, server, [], "Check filtered package");
+      assertTools(after.req, ["filtered_foo", "filtered_bar"], ["filtered_baz"]);
+    });
+
+    await isolated("[#20487] distinct global and project packages both contribute extensions", async ie => {
+      const global = join(ie.root, "global-package");
+      const project = join(ie.root, "project-package");
+      writeText(join(global, "extensions", "global.ts"), makeExtToolCode("global_package_tool", "Global package"));
+      writeText(join(project, "extensions", "project.ts"), makeExtToolCode("project_package_tool", "Project package"));
+      setSettings(ie, { packages: [global] });
+      writeText(join(ie.cwd, ".pi", "settings.json"), JSON.stringify({ packages: [project] }));
+      const { req } = await runMitoPrompt(bin, ie, server, [], "Check both package scopes");
+      assertTools(req, ["global_package_tool", "project_package_tool"]);
+    });
+
+    await isolated("[#20825] a user prompt is discovered with its source path and expands by name", async ie => {
+      const path = join(ie.agentDir, "prompts", "my-prompt.md");
+      writeText(path, "---\ndescription: A test prompt\n---\nPrompt content");
+      const commands = await batchNineCommands(ie);
+      deepStrictEqual(commands.filter(command => command.source === "prompt"),
+        [{ name: "my-prompt", description: "A test prompt", source: "prompt", path }]);
+      const { req } = await runMitoPrompt(bin, ie, server, [], "/my-prompt");
+      deepStrictEqual(allUserText(req), "Prompt content");
+    });
+
+    await isolated("[#20832] discovered AGENTS.md enters the system prompt with its path", async ie => {
+      const path = join(ie.cwd, "AGENTS.md");
+      const content = "# Project Guidelines\n\nBe helpful.";
+      writeText(path, content);
+      const { req } = await runMitoPrompt(bin, ie, server, [], "Check project guidelines");
+      const system = allSystemText(req);
+      assert(system.includes(`<project_instructions path="${path}">\n${content}\n</project_instructions>`), system);
+    });
+
+    for (const [title, gitDirName, expected] of [
+      ["[#20870] nested worktrees inherit context above the main repo", ".git", ["outer", "worktree"]],
+      ["[#20869] bare worktrees retain context from the enclosing directory", ".bare", ["outer", "main", "worktree"]],
+    ] as const) {
+      await isolated(title, async ie => {
+        const main = join(ie.cwd, "main");
+        const worktree = join(main, "worktrees", "feature");
+        const commonGitDir = join(main, gitDirName);
+        const worktreeGitDir = join(commonGitDir, "worktrees", "feature");
+        writeText(join(commonGitDir, "HEAD"), "ref: refs/heads/main\n");
+        writeText(join(worktreeGitDir, "HEAD"), "ref: refs/heads/feature\n");
+        writeText(join(worktreeGitDir, "commondir"), "../..\n");
+        writeText(join(worktree, ".git"), `gitdir: ${worktreeGitDir}\n`);
+
+        const context = new Map<string, string>();
+        for (const [name, dir] of [["outer", ie.cwd], ["main", main], ["worktree", worktree]]) {
+          const path = join(dir, "AGENTS.md");
+          const instructions = `Instructions for ${name}.`;
+          writeText(path, instructions);
+          context.set(name, `<project_instructions path="${path}">\n${instructions}\n</project_instructions>`);
+        }
+        const cwd = join(worktree, "src");
+        mkdirSync(cwd);
+        const { req } = await runMitoPrompt(bin, { ...ie, cwd }, server, [], "Check inherited context");
+        const blocks = allSystemText(req).match(/<project_instructions path="[^"]+">[\s\S]*?<\/project_instructions>/g) ?? [];
+        deepStrictEqual(blocks.filter(block => block.startsWith(`<project_instructions path="${ie.cwd}/`)),
+          expected.map(name => context.get(name)));
+      });
+    }
+
+    for (const [title, name, warning] of [
+      ["[#21248] invalid skill name characters produce a warning and preserve discovery", "Invalid_Name", "invalid characters"],
+      ["[#21249] a skill name longer than 64 characters produces a warning and preserves discovery",
+        "a".repeat(65), "exceeds 64 characters"],
+      ["[#21257] consecutive hyphens in a skill name produce a warning and preserve discovery",
+        "two--hyphens", "consecutive hyphens"],
+    ]) {
+      await isolated(title, async ie => {
+        const path = join(ie.agentDir, "skills", name, "SKILL.md");
+        writeText(path, skillText(name, "Discoverable skill."));
+        const { req, res } = await runMitoPrompt(bin, ie, server, [], "Check skill name diagnostics");
+        deepStrictEqual(allSystemText(req).match(/<name>[^<]*<\/name>/g), [`<name>${name}</name>`]);
+        assert(res.stderr.split("\n").some(line => line.includes(path) && line.includes(warning)), res.stderr);
+      });
+    }
+
+    for (const [title, frontmatter, warning] of [
+      ["[#21250] frontmatter without a description warns and skips the skill",
+        "name: broken-skill", "description is required"],
+      ["[#21255] invalid skill YAML warns with a line number and skips the skill",
+        "name: broken-skill\ndescription: [unclosed bracket", "at line"],
+    ]) {
+      await isolated(title, async ie => {
+        const path = join(ie.agentDir, "skills", "broken-skill", "SKILL.md");
+        writeText(path, `---\n${frontmatter}\n---\nSkill body.\n`);
+        const { req, res } = await runMitoPrompt(bin, ie, server, [], "Check invalid skill diagnostics");
+        assert(!allSystemText(req).includes("<available_skills>"), allSystemText(req));
+        assert(res.stderr.split("\n").some(line => line.includes(path) && line.includes(warning)), res.stderr);
+      });
+    }
+
+    await isolated("[#21260] a skill with no frontmatter name uses its parent directory name", async ie => {
+      const path = join(ie.agentDir, "skills", "parent-name", "SKILL.md");
+      writeText(path, "---\ndescription: A skill without a name field.\n---\nSkill body.\n");
+      const commands = await batchNineCommands(ie);
+      deepStrictEqual(commands.filter(command => command.source === "skill"),
+        [{ name: "skill:parent-name", description: "A skill without a name field.", source: "skill", path }]);
+    });
+
+    await isolated("[#21265] skill activation instructions precede the skill XML", async ie => {
+      writeText(join(ie.agentDir, "skills", "test-skill", "SKILL.md"), skillText("test-skill", "A test skill."));
+      const { req } = await runMitoPrompt(bin, ie, server, [], "Check skill instructions");
+      const system = allSystemText(req);
+      const xmlStart = system.indexOf("<available_skills>");
+      assert(xmlStart >= 0, system);
+      const intro = system.slice(0, xmlStart);
+      assert(intro.includes("The following skills provide specialized instructions"), intro);
+      assert(intro.includes("Use the read tool to load a skill's file"), intro);
+    });
+
+    for (const [title, body, inputs, separator = " "] of [
+      ["[#20730] sliced arguments preserve Unicode", '${@:1}', [["日本語 🎉 café", "日本語 🎉 café"]]],
+      ["[#20741] quoted empty arguments preserve their position and whitespace", "[$1][$2][$3] all=[$@]",
+        [['"" " "', "[][ ][] all=[  ]"], ["a '' c", "[a][][c] all=[a  c]"], ['a ""', "[a][][] all=[a ]"]]],
+      ["[#20746] mixed whitespace separates unquoted arguments", "[$1][$2][$3][$4]",
+        [["a\n\n\tb  c", "[a][b][c][]"]]],
+      ["[#20747] only an escaped enclosing quote loses its backslash", "[$1][$2][$3]",
+        [['"quoted \\"text\\""', '[quoted "text"][][]'], ["'it\\'s here' next", "[it's here][next][]"],
+          [String.raw`"C:\dir\file" '\\server\share'`, String.raw`[C:\dir\file][\\server\share][]`],
+          [String.raw`"it's" 'a\"b'`, String.raw`[it's][a\"b][]`],
+          [String.raw`say \"hi`, String.raw`[say][\"hi][]`]]],
+      ["[#20748] apostrophes inside words leave argument boundaries intact", "[$1][$2][$3][$4][$5][$6]",
+        [["why doesn't the user's cache work", "[why][doesn't][the][user's][cache][work]"],
+          ["why doesn't this work", "[why][doesn't][this][work][][]"]]],
+      ["[#20749] an unclosed quote remains literal", "[$1][$2][$3]",
+        [["'tis the season", "['tis][the][season]"], ['say "hello world', '[say]["hello][world]'], ["a '", "[a]['][]"],
+          [String.raw`"abc\"`, String.raw`["abc\"][][]`], [`"it's" 'x`, "[it's]['x][]"]]],
+      ["[#20753] a prompt command splits its unquoted arguments across newlines", '- arg1: $1\n- rest: ${@:2}',
+        [["label-2\n\nHere is some description #2.", "- arg1: label-2\n- rest: Here is some description #2."]]],
+      ["[#20754] a newline can separate the prompt command from its first argument", "arg1: $1",
+        [["label-2", "arg1: label-2"]], "\n"],
+    ] as const) {
+      await isolated(title, async ie => {
+        writeText(join(ie.agentDir, "prompts", "batch-nine.md"), body);
+        for (const [args, expected] of inputs) {
+          const { req } = await runMitoPrompt(bin, ie, server, [], ["/batch-nine", args].join(separator));
+          deepStrictEqual(allUserText(req), expected);
+        }
+      });
+    }
+
   } finally {
     try {
       await gitDaemon?.stop();
