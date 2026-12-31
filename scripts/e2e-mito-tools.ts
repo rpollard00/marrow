@@ -8088,6 +8088,283 @@ ssize_t write(int fd, const void *data, size_t size) {
       return "all nine line-ending pairs produced the same normalized disk and patch contents";
     });
 
+    // Batch 11: Pi 1.12.0 coding-agent/test/tools.test.ts.
+    await runScenario("[#21967] read.reports_a_missing_file_in_an_existing_directory", async (env) => {
+      const path = join(env.cwd, "nested", "missing.txt");
+      seedPaths(env.cwd, { "nested/sibling.txt": "sibling" });
+      const { event, text } = await invoke(env, "read", { path });
+      assert(event.isError === true && /ENOENT|not found/i.test(text), text);
+      return "the missing absolute path returned a file-not-found error";
+    });
+
+    await runScenario("[#21969] read.stops_at_the_last_complete_line_below_the_byte_cap", async (env) => {
+      const path = join(env.cwd, "wide.txt");
+      const rows = Array.from({ length: 500 }, (_, i) => "Line " + (i + 1) + ": " + "é".repeat(100));
+      writeFileSync(path, rows.join("\n"));
+      const { event, text } = await invoke(env, "read", { path });
+      assert(event.isError === false, text.slice(-160));
+      deepStrictEqual(text, rows.slice(0, 243).join("\n") +
+        "\n\n[Showing lines 1-243 of 500 (50.0KB limit). Use offset=244 to continue.]");
+      return "the UTF-8 byte cap retained 243 complete lines and gave the next offset";
+    });
+
+    const numberedReadRows = Array.from({ length: 100 }, (_, i) => "Line " + (i + 1));
+
+    await runScenario("[#21970] read.returns_the_rest_of_the_file_from_an_offset", async (env) => {
+      const path = join(env.cwd, "offset.txt");
+      writeFileSync(path, numberedReadRows.join("\n"));
+      const { event, text, details } = await invoke(env, "read", { path, offset: 51 });
+      assert(event.isError === false, text);
+      deepStrictEqual(text, numberedReadRows.slice(50).join("\n"));
+      deepStrictEqual(details, undefined);
+      return "offset 51 returned lines 51 through 100 without a continuation notice";
+    });
+
+    await runScenario("[#21971] read.reports_the_lines_remaining_after_a_limit_alone", async (env) => {
+      const path = join(env.cwd, "limit.txt");
+      writeFileSync(path, numberedReadRows.join("\n"));
+      const { event, text } = await invoke(env, "read", { path, limit: 10 });
+      assert(event.isError === false, text);
+      deepStrictEqual(text, numberedReadRows.slice(0, 10).join("\n") +
+        "\n\n[90 more lines in file. Use offset=11 to continue.]");
+      return "limit 10 returned the first ten lines and reported 90 more";
+    });
+
+    await runScenario("[#21972] read.reports_the_lines_remaining_after_offset_and_limit", async (env) => {
+      const path = join(env.cwd, "offset-limit.txt");
+      writeFileSync(path, numberedReadRows.join("\n"));
+      const { event, text } = await invoke(env, "read", { path, offset: 41, limit: 20 });
+      assert(event.isError === false, text);
+      deepStrictEqual(text, numberedReadRows.slice(40, 60).join("\n") +
+        "\n\n[40 more lines in file. Use offset=61 to continue.]");
+      return "the 20-line window began at line 41 and gave offset 61";
+    });
+
+    await runScenario("[#21973] read.reports_the_requested_offset_and_total_past_eof", async (env) => {
+      const path = join(env.cwd, "short.txt");
+      writeFileSync(path, "Line 1\nLine 2\nLine 3");
+      const { event, text } = await invoke(env, "read", { path, offset: 100 });
+      assert(event.isError === true && /Offset 100 is beyond end of file \(3 lines total\)/.test(text), text);
+      return "the past-EOF error named both the requested offset and the actual line count";
+    });
+
+    await runScenario("[#21975] read.uses_png_magic_for_both_image_result_paths", async (env) => {
+      const path = join(env.cwd, "attachment.txt");
+      writeFileSync(path, Buffer.from(TINY_1X1_PNG_B64, "base64"));
+      const { event, text, messages } = await invoke(env, "read", { path });
+      const note = "Read image file " + path + " [image/png]";
+      const image = { type: "image", mimeType: "image/png", data: TINY_1X1_PNG_B64 };
+      assert(event.isError === false, text);
+      deepStrictEqual((event.result as { content: unknown[] }).content, [{ type: "text", text: note }, image]);
+      deepStrictEqual(findImagePayloads(messages, "image/png"), [image.data]);
+
+      const id = "programmatic-image";
+      const result = await runToolCalls(bin, env, mock, [{
+        id, name: "codemode", args: { code: "text(JSON.stringify(await tools.read(" + JSON.stringify({ path }) + ")));" },
+      }], { mode: "json" }, ["--codemode"]);
+      const { event: programmatic } = getToolEndDetails(result.jsonEvents, id);
+      const output = result.toolTextById.get(id)!;
+      assert(programmatic.isError === false, output);
+      const blocks = (programmatic.result as { content: Array<{ type: string; text: string }> }).content;
+      deepStrictEqual(blocks.length, 2);
+      deepStrictEqual(blocks[1].type, "text");
+      deepStrictEqual(JSON.parse(blocks[1].text), { ...image, note });
+      return "the result block and codemode value agreed on MIME, bytes and the image note";
+    });
+
+    await runScenario("[#22049] read.reports_permission_denial_on_the_exact_spelling", async (env) => {
+      const path = "notes 10.00 AM.md";
+      const sibling = "notes 10.00\u202FAM.md";
+      seedPaths(env.cwd, { [path]: "exact", [sibling]: "accessible sibling" });
+      chmodSync(join(env.cwd, path), 0o200);
+      const { event, text } = await invoke(env, "read", { path });
+      assert(event.isError === true && /EACCES/.test(text), text);
+      assert(!text.includes("accessible sibling"), text);
+      return "the unreadable exact spelling surfaced EACCES despite the readable alternative";
+    });
+
+    await runScenario("[#21982] edit.rejects_a_missing_replacement_without_changing_the_file", async (env) => {
+      const path = join(env.cwd, "greeting.txt");
+      const original = "Hello, world!";
+      writeFileSync(path, original);
+      const { event, text } = await invoke(env, "edit", {
+        path, edits: [{ oldText: "nonexistent", newText: "testing" }],
+      });
+      assert(event.isError === true && /Could not find the exact text/.test(text), text);
+      deepStrictEqual(readFileSync(path, "utf8"), original);
+      return "the exact-text error left the original greeting intact";
+    });
+
+    await runScenario("[#21984] edit.counts_all_three_matches_on_one_line", async (env) => {
+      const path = join(env.cwd, "duplicates.txt");
+      const original = "foo, foo; foo\n";
+      writeFileSync(path, original);
+      const { event, text } = await invoke(env, "edit", {
+        path, edits: [{ oldText: "foo", newText: "bar" }],
+      });
+      assert(event.isError === true && /Found 3 occurrences/.test(text), text);
+      deepStrictEqual(readFileSync(path, "utf8"), original);
+      return "the ambiguity error counted all three matches and left the file intact";
+    });
+
+    await runScenario("[#21986] edit.collapses_large_unchanged_gaps_in_the_display_diff", async (env) => {
+      const path = join(env.cwd, "separate-hunks.txt");
+      const rows = Array.from({ length: 620 }, (_, i) => "row " + (i + 1));
+      const original = rows.join("\n") + "\n";
+      writeFileSync(path, original);
+      const edits = [
+        { oldText: "row 80\n", newText: "first change\ninserted line\n" },
+        { oldText: "row 302\nrow 303\n", newText: "middle change\n" },
+        { oldText: "row 609\n", newText: "last change\n" },
+      ];
+      const { event, text, details } = await invoke(env, "edit", { path, edits });
+      assert(event.isError === false, text);
+      const diff = details?.diff;
+      assert(typeof diff === "string", "missing display diff");
+      for (const line of ["first change", "inserted line", "middle change", "last change"]) {
+        assert(diff.includes(line), diff);
+      }
+      assert(diff.includes("...") && !diff.includes("row 250") && diff.split("\n").length < 50, diff);
+      const expected = original.replace("row 80\n", edits[0].newText)
+        .replace("row 302\nrow 303\n", edits[1].newText).replace("row 609\n", edits[2].newText);
+      deepStrictEqual(readFileSync(path, "utf8"), expected);
+      return "the compact diff showed all three replacements and elided the unchanged rows";
+    });
+
+    await runScenario("[#21987] edit.matches_against_the_original_before_introducing_duplicates", async (env) => {
+      const path = join(env.cwd, "original-matches.txt");
+      writeFileSync(path, "foo\nbar\nbaz\n");
+      const { event, text } = await invoke(env, "edit", { path, edits: [
+        { oldText: "foo\n", newText: "foo bar\n" },
+        { oldText: "bar\n", newText: "BAR\n" },
+      ] });
+      assert(event.isError === false, text);
+      deepStrictEqual(readFileSync(path, "utf8"), "foo bar\nBAR\nbaz\n");
+      return "the second edit selected the original match after the first introduced another";
+    });
+
+    await runScenario("[#21991] edit.reports_eacces_for_an_absolute_read_only_target", async (env) => {
+      const path = join(env.cwd, "read-only.txt");
+      writeFileSync(path, "hello\n");
+      chmodSync(path, 0o444);
+      const { event, text } = await invoke(env, "edit", {
+        path, edits: [{ oldText: "hello", newText: "world" }],
+      });
+      assert(event.isError === true && text.includes("Could not edit file: " + path + ". Error code: EACCES."), text);
+      deepStrictEqual(readFileSync(path, "utf8"), "hello\n");
+      return "the EACCES error named the absolute target and the file stayed intact";
+    });
+
+    await runScenario("[#22087] edit.keeps_crlf_when_replacing_a_line_with_lf_input", async (env) => {
+      const path = join(env.cwd, "crlf.txt");
+      writeFileSync(path, "first\r\nsecond\r\nthird\r\n");
+      const { event, text } = await invoke(env, "edit", {
+        path, edits: [{ oldText: "second\n", newText: "REPLACED\n" }],
+      });
+      assert(event.isError === false, text);
+      deepStrictEqual(readFileSync(path), Buffer.from("first\r\nREPLACED\r\nthird\r\n"));
+      return "both the edited and untouched lines kept their CRLF terminators";
+    });
+
+    await runScenario("[#22090] edit.keeps_utf8_bom_at_the_start_of_a_crlf_file", async (env) => {
+      const path = join(env.cwd, "bom.txt");
+      writeFileSync(path, "\uFEFFfirst\r\nsecond\r\nthird\r\n");
+      const { event, text } = await invoke(env, "edit", {
+        path, edits: [{ oldText: "second\n", newText: "REPLACED\n" }],
+      });
+      assert(event.isError === false, text);
+      deepStrictEqual(readFileSync(path), Buffer.from("\uFEFFfirst\r\nREPLACED\r\nthird\r\n"));
+      return "the single replacement preserved both the UTF-8 BOM and CRLF";
+    });
+
+    await runScenario("[#21995] bash.returns_short_stdout_without_truncation_details", async (env) => {
+      const { event, text, details } = await invoke(env, "bash", { command: "echo 'test output'" });
+      assert(event.isError === false, text);
+      deepStrictEqual(text, "test output\n");
+      deepStrictEqual(details, undefined);
+      return "a successful echo returned its complete stdout without extra details";
+    });
+
+    await runScenario("[#21999] bash.honors_a_fifty_millisecond_timeout", async (env) => {
+      const { event, text } = await invoke(env, "bash", { command: "exec sleep 5", timeout: 0.05 });
+      assert(event.isError === true && /timed out after 0\.05 seconds/i.test(text), text);
+      return "the running command returned an error for the requested fractional timeout";
+    });
+
+    await runScenario("[#22009] bash.runs_with_settings_that_omit_the_command_prefix", async (env) => {
+      writeFileSync(join(env.agentDir, "settings.json"), "{}");
+      const { event, text } = await invoke(env, "bash", { command: "echo no-prefix" });
+      assert(event.isError === false, text);
+      deepStrictEqual(text.trim(), "no-prefix");
+      return "the command executed normally with no configured prefix";
+    });
+
+    // --cwd supplies the tool context independently of the process launch directory.
+    const invokeInWorkspace = async (env: IsolatedEnv, cwd: string, name: string, args: ToolCallSpec["args"]) => {
+      const id = "workspace-tool";
+      const result = await runToolCalls(bin, env, mock, [{ id, name, args }], { mode: "json" }, ["--cwd", cwd]);
+      const { event } = getToolEndDetails(result.jsonEvents, id);
+      const text = result.toolTextById.get(id)!;
+      assert(event.isError === false, text);
+      return text;
+    };
+
+    await runScenario("[#22066] read.prefers_the_context_directory_to_the_launch_directory", async (env) => {
+      const cwd = join(env.cwd, "project");
+      seedPaths(env.cwd, { "cwd.txt": "launch directory", "project/cwd.txt": "context directory" });
+      deepStrictEqual(await invokeInWorkspace(env, cwd, "read", { path: "cwd.txt" }), "context directory");
+      return "the relative read used the configured project despite the launch directory's same-named file";
+    });
+
+    await runScenario("[#22067] write.resolves_a_relative_destination_in_the_context_directory", async (env) => {
+      const cwd = join(env.cwd, "project");
+      const path = "created.txt";
+      seedPaths(env.cwd, { [path]: "launch directory", "project/keep.txt": "existing" });
+      const content = "written via the tool context";
+      await invokeInWorkspace(env, cwd, "write", { path, content });
+      deepStrictEqual(readFileSync(join(cwd, path), "utf8"), content);
+      deepStrictEqual(readFileSync(join(env.cwd, path), "utf8"), "launch directory");
+      return "write created the file in the configured project and left the launch copy untouched";
+    });
+
+    await runScenario("[#22068] edit.resolves_a_relative_target_in_the_context_directory", async (env) => {
+      const cwd = join(env.cwd, "project");
+      const path = "target.txt";
+      seedPaths(env.cwd, { [path]: "old text", "project/target.txt": "old text" });
+      await invokeInWorkspace(env, cwd, "edit", { path, edits: [{ oldText: "old text", newText: "new text" }] });
+      deepStrictEqual(readFileSync(join(cwd, path), "utf8"), "new text");
+      deepStrictEqual(readFileSync(join(env.cwd, path), "utf8"), "old text");
+      return "only the copy under the configured project was edited";
+    });
+
+    await runScenario("[#22069] grep.searches_the_context_directory_when_path_is_omitted", async (env) => {
+      const cwd = join(env.cwd, "project");
+      seedPaths(env.cwd, { "launch.txt": "needle in launch directory", "project/context.txt": "needle in context" });
+      deepStrictEqual(await invokeInWorkspace(env, cwd, "grep", { pattern: "needle" }), "context.txt:1: needle in context");
+      return "the match path was relative to the configured project and the launch file was outside the search";
+    });
+
+    await runScenario("[#22070] find.searches_the_context_directory_when_path_is_omitted", async (env) => {
+      const cwd = join(env.cwd, "project");
+      seedPaths(env.cwd, { "target.txt": "", "project/target.txt": "" });
+      deepStrictEqual(await invokeInWorkspace(env, cwd, "find", { pattern: "target.txt" }), "target.txt");
+      return "find listed one match relative to the configured project";
+    });
+
+    await runScenario("[#22071] ls.lists_the_context_directory_when_path_is_omitted", async (env) => {
+      const cwd = join(env.cwd, "project");
+      seedPaths(env.cwd, { "launch.txt": "", "project/context.txt": "" });
+      deepStrictEqual(await invokeInWorkspace(env, cwd, "ls", {}), "context.txt");
+      return "the default listing contained only the configured project's entry";
+    });
+
+    await runScenario("[#22072] bash.runs_in_the_context_directory", async (env) => {
+      const cwd = join(env.cwd, "project");
+      mkdirSync(cwd);
+      deepStrictEqual(await invokeInWorkspace(env, cwd, "bash", { command: "pwd" }), realpathSync(cwd) + "\n");
+      return "pwd returned the configured project as the shell's working directory";
+    });
+
   } finally {
     mock.stop();
     for (const sp of spillFilesToClean) {
