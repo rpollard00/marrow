@@ -5861,6 +5861,219 @@ printf '"1.3.0"\\n'
       deepStrictEqual(readTrace(), original + edited);
     });
 
+    for (const [title, entries, manifest] of [
+      ["[#19580] extension discovery loads both direct TypeScript files",
+        ["bar.ts", "foo.ts"], undefined],
+      ["[#19589] extension manifest resolves both leading tilde forms within the package",
+        ["pkg/~entry.ts", "pkg/~/entry.ts"], ["~entry.ts", "~/entry.ts"]],
+      ["[#19595] extension discovery mixes direct, index, and manifest entries",
+        ["direct.ts", "indexed/index.ts", "pkg/entry.ts"], ["./entry.ts"]],
+    ] as const) {
+      await isolated(title, async ie => {
+        const dir = join(ie.agentDir, "extensions");
+        const expected = entries.map((file, index) => {
+          const name = `discovery_probe_${index}`;
+          writeText(join(dir, file), makeExtToolCode(name, file));
+          return name;
+        });
+        if (manifest) writeText(join(dir, "pkg", "package.json"), JSON.stringify({ pi: { extensions: manifest } }));
+        const { req, res } = await runMitoPrompt(bin, ie, server, [], "Check extension discovery");
+        deepStrictEqual(toolNames(req).filter(name => name.startsWith("discovery_probe_")).sort(), expected);
+        deepStrictEqual(res.stderr.trim(), "");
+      });
+    }
+
+    await isolated("[#19602] explicit extension resolves a dependency from its own node_modules", async ie => {
+      const dir = join(ie.cwd, "with-deps");
+      writeText(join(dir, "node_modules", "ms", "package.json"), JSON.stringify({
+        name: "ms", type: "module", exports: "./index.js",
+      }));
+      writeText(join(dir, "node_modules", "ms", "index.js"), 'export default value => value === "2s" ? 2000 : undefined;');
+      writeText(join(dir, "index.ts"), `
+        import ms from "ms";
+        export default pi => pi.registerTool({
+          name: "parse_duration", label: "Parse duration", description: "Parse " + ms("2s") + " milliseconds",
+          parameters: { type: "object" }, execute: async () => ({ content: [] }),
+        });
+      `);
+      const { req, res } = await runMitoPrompt(bin, ie, server, ["-e", dir], "Check dependency resolution");
+      assertTools(req, ["parse_duration"]);
+      assert(JSON.stringify(req.tools).includes("Parse 2000 milliseconds"), JSON.stringify(req.tools));
+      deepStrictEqual(res.stderr.trim(), "");
+    });
+
+    await isolated("[#19641] TUI extension context reports TUI mode and UI", async ie => {
+      const trace = join(ie.root, "extension-context.json");
+      writeText(join(ie.agentDir, "extensions", "context.ts"), `
+        import { writeFileSync } from "node:fs";
+        export default pi => pi.on("session_start", (_event, ctx) => {
+          writeFileSync(${JSON.stringify(trace)}, JSON.stringify({ mode: ctx.mode, hasUI: ctx.hasUI }));
+        });
+      `);
+      await runTui(bin, ie, [], async tty => {
+        await tty.waitFor('"mode":"tui"', () => existsSync(trace) ? readFileSync(trace, "utf8") : "");
+      });
+      deepStrictEqual(readSettings(trace), { mode: "tui", hasUI: true });
+    });
+
+    await isolated("[#19639] user extension context observes unapproved project trust", async ie => {
+      writeText(join(ie.cwd, ".pi", "SYSTEM.md"), "Project requests a custom preamble.");
+      writeText(join(ie.agentDir, "extensions", "trust.ts"), `
+        export default pi => pi.on("before_agent_start", (event, ctx) => ({
+          systemPrompt: event.systemPrompt + "\\nPROJECT_TRUSTED=" + ctx.isProjectTrusted(),
+        }));
+      `);
+      server.reset("Trust checked");
+      const result = await runMito(bin, ["-p", "--no-session", "--no-approve", "Check project trust"], ie);
+      assert(result.exitCode === 0 && server.requests.length === 1, result.stdout + result.stderr);
+      const system = allSystemText(server.requests[0]);
+      assert(system.split("\n").includes("PROJECT_TRUSTED=false"), system);
+    });
+
+    await isolated("[#20405] local package manifest resolves both extension and skill paths", async ie => {
+      const pkg = join(ie.cwd, "manifest-package");
+      const skill = join(pkg, "skills", "my-skill", "SKILL.md");
+      writeText(join(pkg, "package.json"), JSON.stringify({
+        name: "manifest-package", pi: { extensions: ["./src/index.ts"], skills: ["./skills"] },
+      }));
+      writeText(join(pkg, "src", "index.ts"), makeExtToolCode("manifest_tool", "Tool from a manifest path"));
+      writeText(skill, skillText("my-skill", "Skill from a manifest directory"));
+      setSettings(ie, { packages: [pkg] });
+      const { req } = await runMitoPrompt(bin, ie, server, [], "Check manifest resources");
+      assertTools(req, ["manifest_tool"]);
+      const system = allSystemText(req);
+      assert(system.includes("<name>my-skill</name>") && system.includes(`<location>${skill}</location>`), system);
+    });
+
+    await isolated("[#20412] package skill discovery stops at the first SKILL.md", async ie => {
+      const pkg = join(ie.cwd, "skill-root-pkg");
+      const root = join(pkg, "skills", "root-skill");
+      writeText(join(root, "SKILL.md"), skillText("root-skill", "Root skill"));
+      writeText(join(root, "nested-skill", "SKILL.md"), skillText("nested-skill", "Nested skill"));
+      setSettings(ie, { packages: [pkg] });
+      const { req } = await runMitoPrompt(bin, ie, server, [], "Check package skill discovery");
+      const system = allSystemText(req);
+      assert(system.includes(`<location>${join(root, "SKILL.md")}</location>`), system);
+      assert(!system.includes("<name>nested-skill</name>"), system);
+    });
+
+    await isolated("[#20463] user prompt pattern excludes only the matching template", async ie => {
+      writeText(join(ie.agentDir, "prompts", "review.md"), "Review code");
+      writeText(join(ie.agentDir, "prompts", "explain.md"), "Explain code");
+      const control = await runMitoPrompt(bin, ie, server, [], "/explain");
+      deepStrictEqual(allUserText(control.req), "Explain code");
+      setSettings(ie, { prompts: ["prompts", "!explain.md"] });
+      for (const [input, expected] of [["/review", "Review code"], ["/explain", "/explain"]]) {
+        const { req } = await runMitoPrompt(bin, ie, server, [], input);
+        deepStrictEqual(allUserText(req), expected);
+      }
+    });
+
+    await isolated("[#20833] context overrides win per directory and preserve ancestor order", async ie => {
+      const service = join(ie.cwd, "service");
+      const files = [
+        [join(ie.agentDir, "AGENTS.override.md"), "GLOBAL_OVERRIDE"],
+        [join(ie.cwd, "AGENTS.md"), "PROJECT_INSTRUCTIONS"],
+        [join(service, "AGENTS.override.md"), "SERVICE_OVERRIDE"],
+      ];
+      for (const [path, content] of files) writeText(path, content);
+      writeText(join(ie.agentDir, "AGENTS.md"), "SHADOWED_GLOBAL");
+      writeText(join(service, "AGENTS.md"), "SHADOWED_SERVICE");
+      const { req } = await runMitoPrompt(bin, { ...ie, cwd: service }, server, [], "Check layered context");
+      const system = allSystemText(req);
+      const positions = files.map(([path, content]) =>
+        system.indexOf(`<project_instructions path="${path}">\n${content}\n</project_instructions>`));
+      assert(positions[0] >= 0 && positions[0] < positions[1] && positions[1] < positions[2], system);
+      assert(!system.includes("SHADOWED_"), system);
+    });
+
+    await isolated("[#20836] project SYSTEM.md supplies the system preamble", async ie => {
+      const projectPrompt = "You are a helpful project assistant.";
+      writeText(join(ie.agentDir, "SYSTEM.md"), "Global system fallback.");
+      writeText(join(ie.cwd, ".pi", "SYSTEM.md"), projectPrompt);
+      const { req } = await runMitoPrompt(bin, ie, server, [], "Check the project system prompt");
+      const system = allSystemText(req);
+      deepStrictEqual(system.split("\n")[0], projectPrompt);
+      assert(!system.includes("Global system fallback."), system);
+    });
+
+    for (const [title, symlink] of [
+      ["[#20862] ancestor context symlink loads the global file once", true],
+      ["[#20863] distinct context files with identical content both load", false],
+    ] as const) {
+      await isolated(title, async ie => {
+        const global = join(ie.agentDir, "AGENTS.md");
+        const project = join(ie.cwd, "AGENTS.md");
+        const content = "SAME_CONTEXT_INSTRUCTIONS";
+        writeText(global, content);
+        if (symlink) symlinkSync(global, project);
+        else writeText(project, content);
+        const { req } = await runMitoPrompt(bin, ie, server, [], "Check context identity");
+        const system = allSystemText(req);
+        const paths = Array.from(system.matchAll(/<project_instructions path="([^"]+)">/g), match => match[1]);
+        deepStrictEqual(paths.filter(path => path === global || path === project), symlink ? [global] : [global, project]);
+        deepStrictEqual(system.split(content).length - 1, symlink ? 1 : 2);
+      });
+    }
+
+    for (const [title, dir, name, yaml, description] of [
+      ["[#21247] skill name may differ from its parent directory",
+        "name-mismatch", "different-name", "description: A valid description.", "A valid description."],
+      ["[#21251] unknown skill frontmatter fields do not affect discovery",
+        "unknown-field", "unknown-field", "description: A valid description.\nextra-field: unused", "A valid description."],
+      ["[#21256] literal skill description preserves newlines from YAML",
+        "multiline-description", "multiline-description",
+        "description: |-\n  This is a multiline description.\n  The second line stays separate.",
+        "This is a multiline description.\nThe second line stays separate."],
+    ] as const) {
+      await isolated(title, async ie => {
+        const path = join(ie.agentDir, "skills", dir, "SKILL.md");
+        writeText(path, `---\nname: ${name}\n${yaml}\n---\nSkill body.\n`);
+        const { req, res } = await runMitoPrompt(bin, ie, server, [], "Check skill metadata");
+        const system = allSystemText(req);
+        deepStrictEqual(system.match(/<name>[^<]*<\/name>/g), [`<name>${name}</name>`]);
+        assert(system.includes(`<description>${description}</description>`), system);
+        assert(system.includes(`<location>${path}</location>`), system);
+        deepStrictEqual(res.stderr.trim(), "");
+      });
+    }
+
+    const longArgumentList = Array.from({ length: 100 }, (_, index) => `arg${index}`).join(" ");
+    for (const [title, expansions] of [
+      ["[#20698] prompt expands all one hundred arguments in order", [
+        ["$ARGUMENTS", longArgumentList, longArgumentList],
+      ]],
+      ["[#20706] prompt wildcard defaults apply only when arguments are absent", [
+        ['${@:-default}\n${ARGUMENTS:-default}', "", "default\ndefault"],
+        ['${@:-default}\n${ARGUMENTS:-default}', "This would be the arguments",
+          "This would be the arguments\nThis would be the arguments"],
+      ]],
+      ["[#20721] prompt slices do not recursively expand placeholders in the arguments", [
+        ['${@:1}', '${@:2} test', '${@:2} test'],
+        ['${@:2}', 'a ${@:3} c', '${@:3} c'],
+      ]],
+      ["[#20727] prompt expands multiple slices independently", [
+        ['${@:1:1} and ${@:2}', "a b c", "a and b c"],
+        ['${@:1:2} vs ${@:3:2}', "a b c d e", "a b vs c d"],
+      ]],
+      ["[#20729] prompt slices preserve special characters in argument values", [
+        ['${@:2}', "cmd $100 @user #tag", "$100 @user #tag"],
+      ]],
+      ["[#20731] prompt combines positional, slice, and wildcard expansion", [
+        ['Run $1 on ${@:2:2}, then process $@', "eslint file1.ts file2.ts file3.ts",
+          "Run eslint on file1.ts file2.ts, then process eslint file1.ts file2.ts file3.ts"],
+      ]],
+    ] as const) {
+      await isolated(title, async ie => {
+        const template = join(ie.agentDir, "prompts", "expand.md");
+        for (const [body, args, expected] of expansions) {
+          writeText(template, body);
+          const { req } = await runMitoPrompt(bin, ie, server, [], args ? `/expand ${args}` : "/expand");
+          deepStrictEqual(allUserText(req), expected);
+        }
+      });
+    }
+
   } finally {
     try {
       await gitDaemon?.stop();
