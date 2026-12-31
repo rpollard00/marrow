@@ -6335,6 +6335,67 @@ async function main() {
       });
     }
 
+    await runScenario("[#12905] xAI resolves stored OAuth access as the API bearer token", async (env) => {
+      const path = join(env.agentDir, "auth.json");
+      const xai = { type: "oauth", access: "access-token", refresh: "refresh-token", expires: 0 };
+      const tokenEnv = { PI_OAUTH_TOKEN_URL: `${mock.origin}/oauth/token` };
+      writeFileSync(path, JSON.stringify({ xai }));
+      const result = await runMito(bin, ["auth", "print-bearer-token", "--provider", "xai", "--no-refresh"], env, 20_000, tokenEnv);
+      assert(result.code === 0 && result.stdout.trim() === "access-token", result.stderr || result.stdout);
+      assert(mock.requests.length === 0, "bearer resolution sent an HTTP request");
+      writeFileSync(path, JSON.stringify({ xai: { ...xai, expires: Date.now() + 3_600_000 } }));
+      mock.setTurns([{ text: "Authenticated xAI reply" }]);
+      const chat = await runMito(bin, modelArgs("xai", "grok-4.5", ["--print", "Ping"]), env, 20_000, tokenEnv);
+      assert(chat.code === 0 && chat.stdout.includes("Authenticated xAI reply"), chat.stderr || chat.stdout);
+      const requests = mock.requests.slice();
+      assert(requests.length === 1 && requests[0].headers.authorization === "Bearer access-token",
+        "xAI request did not authenticate with the stored access token");
+      return "bearer output and the authenticated xAI request both used the OAuth access token";
+    }, routed("xai"));
+
+    await runScenario("[#12920] OAuth callback closes an unused browser connection and allows reuse of the port", async (env) => {
+      const logins: Array<Awaited<ReturnType<typeof authLoginCallback>>> = [];
+      const signal = AbortSignal.timeout(30_000);
+      let spare: ReturnType<typeof createConnection> | undefined;
+      const completeLogin = async (login: Awaited<ReturnType<typeof authLoginCallback>>, code: string) => {
+        const response = await fetch(oauthCallbackUrl(login.redirectUrl, code, login.state), {
+          headers: { Connection: "close" },
+          signal,
+        });
+        const page = await response.text();
+        assert(response.status === 200 && page.includes("Signed in to Radius Gateway.") && page.endsWith("</html>"),
+          `callback returned ${response.status}: ${page}`);
+        const exit = await waitPtyExit(login.pty, 20_000);
+        assert(exit === 0 && login.pty.raw().includes("Logged in to Radius Gateway"), login.pty.raw());
+      };
+      try {
+        const first = await authLoginCallback(env, "radius", ["--no-browser"]);
+        logins.push(first);
+        const port = Number(first.redirectUrl.port);
+        assert(first.redirectUrl.hostname === "127.0.0.1" && port > 0, String(first.redirectUrl));
+        spare = createConnection({ host: first.redirectUrl.hostname, port });
+        await once(spare, "connect", { signal });
+        spare.resume();
+        await Promise.all([once(spare, "close", { signal }), completeLogin(first, "first-browser-code")]);
+
+        const second = await authLoginCallback(env, "radius", ["--no-browser"]);
+        logins.push(second);
+        assert(second.redirectUrl.origin === first.redirectUrl.origin, String(second.redirectUrl));
+        await completeLogin(second, "second-browser-code");
+        const exchanges = mock.requests.filter((req) => req.path === "/oauth/token");
+        assert(exchanges.length === 2 && exchanges[0].body.code === "first-browser-code" &&
+          exchanges[1].body.code === "second-browser-code", JSON.stringify(exchanges.map((req) => req.body)));
+        return "both sign-in pages completed and the unused connection closed before the second login reused the port";
+      } finally {
+        spare?.destroy();
+        for (const { pty } of logins) {
+          if (pty.proc.exitCode === null) pty.kill();
+          pty.close();
+          await pty.proc.exited;
+        }
+      }
+    });
+
   } finally {
     mock.stop();
   }
