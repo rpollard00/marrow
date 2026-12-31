@@ -303,10 +303,6 @@ int32_t bp_sql_bind_text(uint64_t stmt_h, int32_t idx, const uint8_t *txt, size_
         rc = save_error(slot->db_handle, NULL, SQLITE_MISUSE);
     } else if (len > (size_t)sqlite3_limit(db, SQLITE_LIMIT_LENGTH, -1)) {
         rc = save_error(slot->db_handle, NULL, SQLITE_TOOBIG);
-    } else if (len && memchr(txt, 0, len)) {
-        /* SQLite leaves expressions involving TEXT with embedded NUL undefined. */
-        save_message(slot->db_handle, "bound text contains a NUL byte");
-        rc = SQLITE_MISUSE;
     } else {
         return finish_stmt(slot, sqlite3_bind_text64(slot->stmt, idx,
             txt ? (const char *)txt : "", len, SQLITE_TRANSIENT, SQLITE_UTF8));
