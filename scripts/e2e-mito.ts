@@ -13,9 +13,19 @@
  *     OpenAI-compatible `/v1/chat/completions` SSE streaming protocol.
  */
 
+import { deepStrictEqual } from "node:assert/strict";
+import { createServer } from "node:http";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+
+interface ExecFixtureResult {
+  stdout: string;
+  stderr: string;
+  code: number;
+  killed: boolean;
+  truncated: boolean;
+}
 
 interface ToolCallSpec {
   id: string;
@@ -448,6 +458,42 @@ async function runMito(
   return { code, stdout, stderr };
 }
 
+async function runLiveCommand(
+  bin: string,
+  args: string[],
+  env: IsolatedEnv,
+  input?: string,
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  const child = Bun.spawn([bin, ...args], {
+    cwd: env.cwd,
+    env: env.env,
+    stdin: input === undefined ? "ignore" : new Blob([input]),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      Promise.all([
+        child.exited,
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+      ]).then(([code, stdout, stderr]) => ({ code, stdout, stderr })),
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(new Error(`mito timed out: ${args.join(" ")}`)), 10_000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timeout);
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGTERM");
+      await Promise.race([child.exited, Bun.sleep(500)]);
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    }
+    await child.exited;
+  }
+}
+
 async function runTui(
   bin: string,
   args: string[],
@@ -495,8 +541,15 @@ try:
     print(json.dumps({"pid": child.pid, "code": child.wait(timeout=1), "output": output.decode(errors="replace")}))
 finally:
     if child.poll() is None:
+        child.terminate()
+        try:
+            child.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            pass
+    if child.poll() is None:
         child.kill()
         child.wait()
+    child.wait()
     os.close(master)
 `;
   const proc = Bun.spawn(["python3", "-c", driver, JSON.stringify(steps), signalFile ?? "", bin, ...args], {
@@ -2411,6 +2464,299 @@ printf 'BASH_FINISHED\\n'
       assert(!result.output.includes("Theme set to automatic-fixture"), "automatic theme was discovered");
       return "the TUI selected the explicit theme while skipping auto-discovery";
     });
+    // Pi 1.12.0 auth-check.test.ts, auth-logout.test.ts, config-value-migration.test.ts,
+    // and credential-print.test.ts.
+    await runScenario("[#19165] Auth check recognizes built-in providers without catalog storage", async (env) => {
+      rmSync(env.agentDir, { recursive: true });
+      const result = await runLiveCommand(bin, ["auth", "check", "--provider", "openai", "--json"], env);
+      const state = JSON.parse(result.stdout);
+      assert(result.code === 1 && state.provider === "openai" && state.reason === "credentials_not_configured", JSON.stringify(result));
+      assert(!existsSync(env.agentDir), "auth check initialized catalog storage");
+      return "built-in provider was resolved and no storage was created";
+    });
+
+    for (const { title, committed } of [
+      { title: "[#19193] Auth logout reports a failed credential removal", committed: false },
+      { title: "[#19194] Auth logout reports synchronization failure after credential removal commits", committed: true },
+    ]) {
+      await runScenario(title, async (env) => {
+        const auth = join(env.agentDir, "auth.json");
+        const credential = { radius: { type: "oauth", access: "fixture", refresh: "fixture-refresh", expires: Date.now() + 3600_000 } };
+        writeFileSync(auth, JSON.stringify(credential), { mode: 0o600 });
+        const fault = committed ? join(env.agentDir, "models-store.json") : auth + ".tmp";
+        if (committed) writeFileSync(fault, "{broken");
+        else mkdirSync(fault);
+
+        const result = await runLiveCommand(bin, ["auth", "logout", "radius"], env);
+        const expected = committed
+          ? /^Credentials removed for Radius, but local model state could not be synchronized: .*Malformed models-store\.json\n$/
+          : /^Logout failed: .*auth\.json temp file\n$/;
+        assert(result.code === 1 && result.stdout === "" && expected.test(result.stderr), JSON.stringify(result));
+        deepStrictEqual(JSON.parse(readFileSync(auth, "utf8")), committed ? {} : credential);
+        rmSync(fault, { recursive: true });
+        const retry = await runLiveCommand(bin, ["auth", "logout", "radius"], env);
+        assert(retry.code === 0 && retry.stderr === "", JSON.stringify(retry));
+        assert(retry.stdout.startsWith(committed ? "No stored credentials for Radius." : "Logged out of Radius."), retry.stdout);
+        deepStrictEqual(JSON.parse(readFileSync(auth, "utf8")), {});
+        return committed ? "the retry found the credential already removed" : "the retry removed the credential after storage recovered";
+      });
+    }
+
+    await runScenario("[#19433] Startup migrations preserve literal and env-backed stored credentials", async (env) => {
+      const auth = join(env.agentDir, "auth.json");
+      const stored = {
+        local: { type: "api_key", key: "LOCAL_API_KEY" },
+        openai: { type: "api_key", key: "$OPENAI_API_KEY" },
+        opencode: { type: "api_key", key: "public" },
+        github: { type: "oauth", access: "ACCESS_TOKEN", refresh: "REFRESH_TOKEN", expires: 1 },
+      };
+      env.env.LOCAL_API_KEY = "env-value";
+      writeFileSync(auth, JSON.stringify(stored));
+      mock.setTurns([{ text: "migration fixture reply" }]);
+      const result = await runLiveCommand(bin, modelArgs(mock.baseUrl, ["--offline", "--no-session", "-p", "migration fixture"]), env);
+      assert(result.code === 0 && result.stdout === "migration fixture reply\n" && result.stderr === "", JSON.stringify(result));
+      deepStrictEqual(JSON.parse(readFileSync(auth, "utf8")), stored);
+      return "startup produced no migration notice and preserved all four credentials";
+    });
+
+    await runScenario("[#19465] Auth prints the bearer token used in the provider Authorization header", async (env) => {
+      writeFileSync(join(env.agentDir, "auth.json"), JSON.stringify({
+        "kimi-coding": { type: "oauth", access: "header-test-token", refresh: "test-refresh-token", expires: Date.now() + 3600_000 },
+      }));
+      const result = await runLiveCommand(bin, ["auth", "print-bearer-token", "--provider", "kimi-coding"], env);
+      deepStrictEqual(result, { code: 0, stdout: "header-test-token\n", stderr: "" });
+      mock.setTurns([{ text: "done" }]);
+      const turn = await runLiveCommand(bin, [
+        "--provider", "kimi-coding", "--model", "kimi-for-coding", "--base-url", mock.baseUrl,
+        "--offline", "--no-session", "-p", "check provider authorization",
+      ], env);
+      assert(turn.code === 0 && mock.requests.length === 1, JSON.stringify(turn));
+      assert(mock.requests[0].headers.authorization === `Bearer ${result.stdout.trim()}`, "wire authorization differed from the printed token");
+      return "stdout contained the bare token used in the provider request";
+    });
+
+    await runScenario("[#19468] Auth credential commands validate usage and credential type", async (env) => {
+      env.env.OPENAI_API_KEY = "valid-test-key";
+      writeFileSync(join(env.agentDir, "auth.json"), JSON.stringify({
+        "openai-codex": { type: "oauth", access: "test-token-not-to-be-printed", refresh: "test-refresh-token", expires: Date.now() + 3600_000 },
+      }));
+      const invoke = (...args: string[]) => runLiveCommand(bin, ["auth", ...args], env);
+      deepStrictEqual(await invoke("print-api-key", "--provider", "openai"), { code: 0, stdout: "valid-test-key\n", stderr: "" });
+      for (const args of [[], ["--min-expiry", "30m"]]) {
+        const result = await invoke("print-bearer-token", ...args, "--provider", "openai-codex");
+        deepStrictEqual(result, { code: 0, stdout: "test-token-not-to-be-printed\n", stderr: "" });
+      }
+      for (const args of [["--help"], ["print-api-key", "--help"], ["print-bearer-token", "-h"], ["check", "--help"]]) {
+        const result = await invoke(...args);
+        assert(result.code === 0 && result.stdout.includes("Usage:") && result.stderr === "", JSON.stringify(result));
+      }
+      for (const [args, diagnostic] of [
+        [["print-api-key", "--min-expiry", "30m"], "only supported by print-bearer-token"],
+        [["unknown"], "Unknown"],
+        [["print-api-key"], "requires --provider <provider> or --model <model>"],
+        [["print-api-key", "--provider", "openai-codex"], "configured with OAuth"],
+      ] as const) {
+        const result = await invoke(...args);
+        assert(result.code === 1 && result.stdout === "" && result.stderr.includes(diagnostic), JSON.stringify(result));
+      }
+      return "valid options and help succeeded, while invalid invocations emitted no credential";
+    });
+
+    // Pi 1.12.0 exec.test.ts. Capture the full result from the public extension API.
+    for (const fixture of [
+      {
+        title: "pi.exec reports a spawn error on stderr",
+        source: 'pi.exec("pi-command-that-does-not-exist-11085", [])',
+        verify: (result: ExecFixtureResult) => {
+          assert(/ENOENT/.test(result.stderr), JSON.stringify(result));
+          deepStrictEqual(result, { stdout: "", stderr: result.stderr, code: 1, killed: false, truncated: false });
+        },
+      },
+      {
+        title: "pi.exec keeps stderr empty for a silent failure",
+        source: 'pi.exec("/bin/sh", ["-c", "exit 1"])',
+        verify: (result: ExecFixtureResult) => deepStrictEqual(result, {
+          stdout: "", stderr: "", code: 1, killed: false, truncated: false,
+        }),
+      },
+      {
+        title: "pi.exec caps combined output and terminates the command",
+        source: 'pi.exec(process.execPath, ["-e", ' + JSON.stringify(
+          'process.stderr.write("e".repeat(600)); process.stdout.write("o".repeat(600)); setInterval(() => process.stdout.write("x".repeat(1000)), 10);',
+        ) + '], { maxBuffer: 1000 })',
+        verify: (result: ExecFixtureResult) => {
+          assert(result.truncated && result.killed && result.code !== 0, JSON.stringify(result));
+          assert(Buffer.byteLength(result.stdout) + Buffer.byteLength(result.stderr) === 1000, JSON.stringify(result));
+        },
+      },
+      {
+        title: "pi.exec flushes incomplete UTF-8 on normal EOF",
+        source: 'pi.exec(process.execPath, ["-e", ' + JSON.stringify(
+          "process.stdout.write(Buffer.from([0xe2])); process.stderr.write(Buffer.from([0xf0]));",
+        ) + '])',
+        verify: (result: ExecFixtureResult) => deepStrictEqual(result, {
+          stdout: "�", stderr: "�", code: 0, killed: false, truncated: false,
+        }),
+      },
+      {
+        title: "pi.exec preserves output exactly at the byte cap",
+        source: 'pi.exec(process.execPath, ["-e", \'process.stdout.write("a".repeat(1000))\'], { maxBuffer: 1000 })',
+        verify: (result: ExecFixtureResult) => deepStrictEqual(result, {
+          stdout: "a".repeat(1000), stderr: "", code: 0, killed: false, truncated: false,
+        }),
+      },
+      {
+        title: "pi.exec reports SIGTERM status for a timeout",
+        source: 'pi.exec(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { timeout: 100 })',
+        verify: (result: ExecFixtureResult) => {
+          assert(result.code === 143 && result.killed && !result.truncated, JSON.stringify(result));
+        },
+      },
+      {
+        title: "pi.exec reports SIGTERM status for an abort",
+        setup: "const controller = new AbortController(); setTimeout(() => controller.abort(), 100);",
+        source: 'pi.exec(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { signal: controller.signal })',
+        verify: (result: ExecFixtureResult) => {
+          assert(result.code === 143 && result.killed && !result.truncated, JSON.stringify(result));
+        },
+      },
+    ]) {
+      await runScenario(fixture.title, async (env) => {
+        const ext = join(env.cwd, "exec.mjs");
+        const capture = join(env.cwd, "exec-result.json");
+        writeFileSync(ext, `
+          import { writeFileSync } from "node:fs";
+          export default pi => pi.on("session_start", async () => {
+            ${fixture.setup ?? ""}
+            const result = await ${fixture.source};
+            writeFileSync(${JSON.stringify(capture)}, JSON.stringify(result));
+          });
+        `);
+        const result = await runLiveCommand(bin, modelArgs(mock.baseUrl, ["--offline", "--no-session", "-e", ext, "-p", "check exec"]), env);
+        assert(result.code === 0 && existsSync(capture), JSON.stringify(result));
+        fixture.verify(JSON.parse(readFileSync(capture, "utf8")));
+        return "verified the public exec result from the native CLI extension host";
+      });
+    }
+
+    // Pi 1.12.0 version-check.test.ts. Exercise the actual HTTP client over loopback.
+    for (const fixture of [
+      { title: "[#22151] Version checks announce only newer releases", mode: "newer" },
+      { title: "[#22153] Explicit version check retries transient transport failures", mode: "retry" },
+      { title: "[#22154] Automatic version check attempts a failed request once", mode: "automatic-error" },
+      { title: "[#22156] Version check reports the active package name", mode: "package" },
+      { title: "[#22157] Version check returns trimmed release notes", mode: "notes" },
+      { title: "[#22158] PI_SKIP_VERSION_CHECK suppresses automatic requests", mode: "automatic-skip" },
+      { title: "[#22159] PI_SKIP_VERSION_CHECK leaves explicit requests enabled", mode: "explicit" },
+    ] as const) {
+      await runScenario(fixture.title, async (env) => {
+        const current = "1.12.0";
+        const newer = "1.12.1";
+        let release: { version: string; packageName?: string; note?: string } = {
+          version: fixture.mode === "newer" ? current : newer,
+        };
+        if (fixture.mode === "package") release.packageName = "@fixture/pi";
+        if (fixture.mode === "notes") release.note = " **Read this** ";
+        let requests = 0;
+        const server = createServer((req, res) => {
+          requests++;
+          if (fixture.mode === "automatic-error" || (fixture.mode === "retry" && requests < 3)) {
+            req.socket.destroy();
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/json", Connection: "close" });
+          res.end(JSON.stringify(release));
+        });
+        try {
+          await new Promise<void>((resolve, reject) => {
+            server.once("error", reject);
+            server.listen(0, "127.0.0.1", resolve);
+          });
+          const address = server.address();
+          assert(address && typeof address === "object", "missing version-check fixture address");
+          env.env.PI_VERSION_CHECK_URL = `http://127.0.0.1:${address.port}/api/latest-version`;
+          if (fixture.mode === "automatic-error" || fixture.mode === "automatic-skip") {
+            if (fixture.mode === "automatic-error") delete env.env.PI_SKIP_VERSION_CHECK;
+            const result = await runTui(bin, modelArgs(mock.baseUrl, ["--no-session"]), env, [["\x1b[?2004h", "\x04"]]);
+            assert(result.code === 0 && !result.output.includes("Update available"), result.output);
+            assert(requests === (fixture.mode === "automatic-error" ? 1 : 0), `observed ${requests} requests`);
+          } else {
+            if (fixture.mode !== "explicit") delete env.env.PI_SKIP_VERSION_CHECK;
+            if (fixture.mode === "newer") {
+              deepStrictEqual(await runLiveCommand(bin, ["version-check"], env), {
+                code: 0, stdout: `Pi ${current} is up to date.\n`, stderr: "",
+              });
+              release = { version: newer };
+            }
+            deepStrictEqual(await runLiveCommand(bin, ["version-check"], env), {
+              code: 0,
+              stdout: `Update available for ${release.packageName ?? "Pi"}: ${newer} (current ${current})\n` +
+                (fixture.mode === "notes" ? "**Read this**\n" : ""),
+              stderr: "",
+            });
+            assert(requests === (fixture.mode === "retry" ? 3 : fixture.mode === "newer" ? 2 : 1), `observed ${requests} requests`);
+          }
+          return `observed ${requests} version requests and the expected CLI result`;
+        } finally {
+          server.closeAllConnections();
+          await new Promise<void>(resolve => server.close(() => resolve()));
+        }
+      });
+    }
+
+    // Pi 1.12.0 package-command-paths.test.ts.
+    await runScenario("[#20364] A failing configured self-update command makes update fail", async (env) => {
+      const updater = join(env.cwd, "pi-wrapper");
+      const invocation = join(env.cwd, "update-invocation");
+      writeFileSync(updater, '#!/bin/sh\nprintf "%s\\n" "$@" > "' + invocation + '"\nexit 23\n', { mode: 0o700 });
+      env.env.PATH = `${env.cwd}:${env.env.PATH}`;
+      env.env.PI_SELF_UPDATE_COMMAND = "pi-wrapper upgrade";
+      const result = await runLiveCommand(bin, ["update", "--self"], env);
+      assert(result.code === 1 && result.stderr.includes("pi-wrapper upgrade exited with code 23"), JSON.stringify(result));
+      assert(!result.stdout.includes("Ran pi-wrapper"), JSON.stringify(result));
+      assert(readFileSync(invocation, "utf8") === "upgrade\n", "configured command did not receive its argument");
+      return "the configured command ran and its failure reached the CLI";
+    });
+
+    // Pi 1.12.0 model-scope-session-replacement.test.ts.
+    await runScenario("[#20264] RPC warns about an unmatched model pattern only at startup", async (env) => {
+      writeFileSync(join(env.agentDir, "settings.json"), JSON.stringify({
+        defaultProvider: "local",
+        defaultModel: "mock-model",
+        enabledModels: ["local/mock-model", "github-copilot/missing-model"],
+      }));
+      const input = JSON.stringify({ id: "replace", type: "new_session" }) + "\n";
+      const result = await runLiveCommand(bin, ["--mode", "rpc", "--no-session", "--offline"], env, input);
+      const response = parseJsonLines(result.stdout).find(event => event.id === "replace");
+      assert(result.code === 0 && response?.command === "new_session" && response.success === true, JSON.stringify(result));
+      assert((result.stderr.match(/No models match pattern "github-copilot\/missing-model"/g) ?? []).length === 1, result.stderr);
+      return "the new_session succeeded and stderr contained one startup warning";
+    });
+
+    // Pi 1.12.0 suite/regressions/5661-uppercase-header-values.test.ts.
+    await runScenario("[#21684] Startup keeps uppercase provider keys and Authorization values literal", async (env) => {
+      const models = join(env.agentDir, "models.json");
+      const config = {
+        providers: {
+          "my-provider": {
+            baseUrl: mock.baseUrl, api: "openai-completions", apiKey: "CUSTOM_API_KEY",
+            headers: { Authorization: "BEARER" }, models: [{ id: "my-model" }],
+          },
+        },
+      };
+      env.env.CUSTOM_API_KEY = "env-CUSTOM_API_KEY";
+      env.env.BEARER = "env-BEARER";
+      writeFileSync(models, JSON.stringify(config));
+      const result = await runLiveCommand(bin, ["--offline", "--no-session", "--provider", "my-provider", "--model", "my-model", "-p", "check provider"], env);
+      assert(result.code === 0 && mock.requests.length === 1, JSON.stringify(result));
+      deepStrictEqual(JSON.parse(readFileSync(models, "utf8")), config);
+      assert(mock.requests[0].headers.authorization === "BEARER", JSON.stringify(mock.requests[0].headers));
+      deepStrictEqual(await runLiveCommand(bin, ["auth", "print-api-key", "--provider", "my-provider"], env), {
+        code: 0, stdout: "CUSTOM_API_KEY\n", stderr: "",
+      });
+      return "startup, provider authorization, and credential resolution all preserved literal values";
+    });
+
   } finally {
     mock.stop();
     for (const sp of spillFilesToClean) {
