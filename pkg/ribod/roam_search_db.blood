@@ -302,8 +302,53 @@ pub fn search_db_bookmark(db: marrow.cyto_sqlite.Db, session: str, conversation:
     .Some(SearchBookmark { generation: def_gen, through: 0u64 })
 }
 
+// Live session metadata takes precedence over earlier index bindings. A thing
+// of another kind cannot establish ownership of a search session.
+priv fn search_place_expr(session: str) -> str {
+    "COALESCE(
+        (SELECT CASE WHEN w.removed = 0 THEN w.id ELSE '' END
+         FROM rs_agents a JOIN rs_workspaces w ON w.id = a.session_id WHERE a.session_id = $session),
+        (SELECT CASE WHEN t.removed = 0 THEN t.workspace_id ELSE '' END
+         FROM rs_agents a JOIN rs_things t ON t.id = a.agent_thing_id WHERE a.agent_thing_id = $session),
+        (SELECT place_id FROM roam_resource_places
+         WHERE kind IN ('search_session', 'subagent_session') AND resource_id = $session
+         ORDER BY kind LIMIT 1)
+    )"
+}
+
+/// Checks the session inside the index transaction. Only a previously unused ID may acquire a binding.
+priv fn search_db_check_index_place(db: marrow.cyto_sqlite.Db, session: str, place: str) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SearchDbError }
+{
+    let expr = search_place_expr("?1")
+    let stmt = match try db.prepare(
+        "SELECT COALESCE($expr = ?2, -1),
+            EXISTS(SELECT 1 FROM cursors WHERE session = ?1)
+            OR EXISTS(SELECT 1 FROM messages WHERE session = ?1)
+            OR EXISTS(SELECT 1 FROM deleted_sessions WHERE session = ?1)
+            OR EXISTS(SELECT 1 FROM search_retry_state WHERE session = ?1);"
+    ) {
+        .Ok(s) => s
+        .Err(e) => fail sdb_sql_err(e)
+    }
+    defer stmt.finalize()
+    if (try stmt.bind_text(1, session)) is .Err(e) { fail sdb_sql_err(e) }
+    if (try stmt.bind_text(2, place)) is .Err(e) { fail sdb_sql_err(e) }
+    match try stmt.step() {
+        .Ok(.Row) => {
+            let matches = stmt.col_i64(0)
+            if matches == 1i64 { return false }
+            if matches == -1i64 && stmt.col_i64(1) == 0i64 { return true }
+            fail .Forbidden { message: "search.index_retry: session does not belong to the authorized place" }
+        }
+        .Ok(.Done) => fail .Db { message: "search: missing session scope result" }
+        .Err(e) => fail sdb_sql_err(e)
+    }
+}
+
 /// Indexes a batch atomically in SQLite + FTS5. Fences stale generations and deleted sessions.
-pub fn search_db_index(db: marrow.cyto_sqlite.Db, batch: SearchDbBatch) -> Option<SearchBookmark>
+pub fn search_db_index(db: marrow.cyto_sqlite.Db, batch: SearchDbBatch, place: Option<str> = .None) -> Option<SearchBookmark>
     needs { marrow.cyto_sqlite.SqlSys }
     fails { SearchDbError }
 {
@@ -319,6 +364,17 @@ pub fn search_db_index(db: marrow.cyto_sqlite.Db, batch: SearchDbBatch) -> Optio
     match try db.exec("BEGIN IMMEDIATE;") {
         .Ok(_) => ()
         .Err(e) => fail sdb_sql_err(e)
+    }
+    let new_session = if place is .Some(p) {
+        match try search_db_check_index_place(db, batch.session, p) {
+            .Ok(is_new) => is_new
+            .Err(e) => {
+                let _ = try db.exec("ROLLBACK;")
+                fail e.clone()
+            }
+        }
+    } else {
+        false
     }
     let current = match try search_db_bookmark(db, batch.session, batch.conversation) {
         .Ok(.Some(bm)) => bm
@@ -376,6 +432,16 @@ pub fn search_db_index(db: marrow.cyto_sqlite.Db, batch: SearchDbBatch) -> Optio
         .Err(e) => {
             let _ = try db.exec("ROLLBACK;")
             fail sdb_sql_err(e)
+        }
+    }
+    if place is .Some(p) && new_session && !batch.messages.is_empty() {
+        let place_e = sdb_esc(p)
+        match try db.exec("INSERT INTO roam_resource_places(kind, resource_id, place_id) VALUES('search_session', '$ses', '$place_e');") {
+            .Ok(_) => ()
+            .Err(e) => {
+                let _ = try db.exec("ROLLBACK;")
+                fail sdb_sql_err(e)
+            }
         }
     }
     match try db.exec("COMMIT;") {
@@ -476,12 +542,15 @@ pub fn search_db_delete_session(db: marrow.cyto_sqlite.Db, session: str) -> ()
     }
 }
 
-/// Raw FTS5 search ranked by `message_at DESC, entry DESC` (matches upstream `SearchIndex.matches`).
-pub fn search_db_matches(
+/// Raw FTS5 search ranked by `message_at DESC, entry DESC` with optional session/role SQL filters.
+pub fn search_db_matches_filtered(
     db: marrow.cyto_sqlite.Db,
     query: str,
     offset: u64,
-    limit: u64
+    limit: u64,
+    filter_session: Option<str>,
+    filter_role: Option<str>,
+    place: Option<str> = .None,
 ) -> Vec<SearchHit>
     needs { marrow.cyto_sqlite.SqlSys }
     fails { SearchDbError }
@@ -492,13 +561,50 @@ pub fn search_db_matches(
     if limit == 0u64 {
         return []
     }
-    let expr_e = sdb_esc(match_expr)
-    let sql = "SELECT m.session, m.conversation, m.entry, m.role, m.message_at, m.text FROM messages_fts f JOIN messages m ON m.session = f.session AND m.conversation = f.conversation AND m.entry = f.entry WHERE messages_fts MATCH '$expr_e' ORDER BY m.message_at DESC, m.entry DESC LIMIT ${limit.to_i64()} OFFSET ${offset.to_i64()};"
+    let next_idx: i32 = 2
+    let sess_idx: i32 = 0
+    let role_idx: i32 = 0
+    let where_extra = ""
+    let sess_val = ""
+    let role_val = ""
+    if filter_session is .Some(fs) && !fs.is_empty() {
+        sess_idx = next_idx
+        next_idx += 1
+        sess_val = fs.clone()
+        where_extra = "$where_extra AND m.session = ?$sess_idx"
+    }
+    if filter_role is .Some(fr) && !fr.is_empty() {
+        role_idx = next_idx
+        next_idx += 1
+        role_val = fr.clone()
+        where_extra = "$where_extra AND m.role = ?$role_idx"
+    }
+    let place_idx = next_idx
+    if place.is_some() {
+        next_idx += 1
+        let expr = search_place_expr("m.session")
+        where_extra = "$where_extra AND $expr = ?$place_idx"
+    }
+    let lim_idx = next_idx
+    let off_idx = next_idx + 1
+    let sql = "SELECT m.session, m.conversation, m.entry, m.role, m.message_at, m.text FROM messages_fts f JOIN messages m ON m.session = f.session AND m.conversation = f.conversation AND m.entry = f.entry WHERE messages_fts MATCH ?1$where_extra ORDER BY m.message_at DESC, m.entry DESC LIMIT ?$lim_idx OFFSET ?$off_idx;"
     let stmt = match try db.prepare(sql) {
         .Ok(s) => s
         .Err(e) => fail sdb_sql_err(e)
     }
     defer stmt.finalize()
+    if (try stmt.bind_text(1, match_expr)) is .Err(e) { fail sdb_sql_err(e) }
+    if sess_idx > 0 {
+        if (try stmt.bind_text(sess_idx, sess_val)) is .Err(e) { fail sdb_sql_err(e) }
+    }
+    if role_idx > 0 {
+        if (try stmt.bind_text(role_idx, role_val)) is .Err(e) { fail sdb_sql_err(e) }
+    }
+    if place is .Some(p) {
+        if (try stmt.bind_text(place_idx, p)) is .Err(e) { fail sdb_sql_err(e) }
+    }
+    if (try stmt.bind_i64(lim_idx, limit.to_i64())) is .Err(e) { fail sdb_sql_err(e) }
+    if (try stmt.bind_i64(off_idx, offset.to_i64())) is .Err(e) { fail sdb_sql_err(e) }
     let out: Vec<SearchHit> = []
     loop {
         match try stmt.step() {
@@ -528,6 +634,19 @@ pub fn search_db_matches(
     out
 }
 
+/// Raw FTS5 search ranked by `message_at DESC, entry DESC` (matches upstream `SearchIndex.matches`).
+pub fn search_db_matches(
+    db: marrow.cyto_sqlite.Db,
+    query: str,
+    offset: u64,
+    limit: u64
+) -> Vec<SearchHit>
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SearchDbError }
+{
+    search_db_matches_filtered(db, query, offset, limit, .None, .None)?
+}
+
 /// Searches within one conversation strictly before `before_entry` (used by `context` history tools).
 pub fn search_db_history_search(
     db: marrow.cyto_sqlite.Db,
@@ -545,17 +664,18 @@ pub fn search_db_history_search(
     }
     let bm = search_db_bookmark(db, session, conversation)?
     let indexed_through = match bm { .Some(b) => b.through, .None => 0u64 }
-    let ses = sdb_esc(session)
-    let conv_i = conversation.to_i64()
-    let bef_i = before_entry.to_i64()
-    let expr_e = sdb_esc(match_expr)
     let fetch = limit + 1u64
-    let sql = "SELECT m.session, m.conversation, m.entry, m.role, m.message_at, m.text FROM messages_fts f JOIN messages m ON m.session = f.session AND m.conversation = f.conversation AND m.entry = f.entry WHERE messages_fts MATCH '$expr_e' AND m.session = '$ses' AND m.conversation = $conv_i AND m.entry < $bef_i ORDER BY m.message_at DESC, m.entry DESC LIMIT ${fetch.to_i64()};"
+    let sql = "SELECT m.session, m.conversation, m.entry, m.role, m.message_at, m.text FROM messages_fts f JOIN messages m ON m.session = f.session AND m.conversation = f.conversation AND m.entry = f.entry WHERE messages_fts MATCH ?1 AND m.session = ?2 AND m.conversation = ?3 AND m.entry < ?4 ORDER BY m.message_at DESC, m.entry DESC LIMIT ?5;"
     let stmt = match try db.prepare(sql) {
         .Ok(s) => s
         .Err(e) => fail sdb_sql_err(e)
     }
     defer stmt.finalize()
+    if (try stmt.bind_text(1, match_expr)) is .Err(e) { fail sdb_sql_err(e) }
+    if (try stmt.bind_text(2, session)) is .Err(e) { fail sdb_sql_err(e) }
+    if (try stmt.bind_i64(3, conversation.to_i64())) is .Err(e) { fail sdb_sql_err(e) }
+    if (try stmt.bind_i64(4, before_entry.to_i64())) is .Err(e) { fail sdb_sql_err(e) }
+    if (try stmt.bind_i64(5, fetch.to_i64())) is .Err(e) { fail sdb_sql_err(e) }
     let out: Vec<SearchHit> = []
     loop {
         match try stmt.step() {
@@ -673,6 +793,22 @@ pub fn search_dispatch_json(
     needs { marrow.cyto_sqlite.SqlSys }
     fails { SearchDbError }
 {
+    search_dispatch_json_scoped(db, method, principal, .None, args_json)?
+}
+
+/// Restricts live search reads and index writes to the authorized place.
+/// History queries and worker requests also use the caller's session binding.
+pub fn search_dispatch_json_scoped(
+    db: marrow.cyto_sqlite.Db,
+    method: str,
+    principal: SearchPrincipalKind,
+    bound_session: Option<str>,
+    args_json: str,
+    place: Option<str> = .None
+) -> str
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SearchDbError }
+{
     let _ = search_db_ensure_schema(db)?
     if method == "search.bookmark" {
         let session = sdb_json_opt_str(args_json, "session") ?? fail .InvalidArg { message: "search.bookmark requires session" }
@@ -694,9 +830,72 @@ pub fn search_dispatch_json(
         let query = sdb_json_opt_str(args_json, "query") ?? ""
         let offset = sdb_json_opt_u64(args_json, "offset") ?? 0u64
         let limit = sdb_json_opt_u64(args_json, "limit") ?? 10u64
-        let hits = search_db_matches(db, query, offset, limit)?
+        let requested_session = sdb_json_opt_str(args_json, "session")
+        let filter_session: Option<str> = if principal == .Worker {
+            let own = bound_session ?? fail .Forbidden { message: "search.matches: worker session binding required" }
+            if requested_session is .Some(s) && s != own { return "{\"hits\":[]}" }
+            .Some(own.clone())
+        } else {
+            requested_session
+        }
+        let filter_role = sdb_json_opt_str(args_json, "role")
+        let hits = search_db_matches_filtered(db, query, offset, limit, filter_session, filter_role, place)?
         let w = std.json.Writer.new()
         w.object { mut w =>
+            w.field_array("hits") { mut w =>
+                for i in 0..hits.len() {
+                    let h = hits[i]
+                    w.object { mut w =>
+                        w.field_str("session", h.session)
+                        w.field_u64("conversation", h.conversation)
+                        w.field_u64("entry", h.entry)
+                        w.field_str("role", h.role)
+                        w.field_i64("messageAt", h.message_at)
+                        w.field_str("snippet", h.snippet)
+                    }
+                }
+            }
+        }
+        return w.finish()
+    }
+    if method == "search.history_search" {
+        let req_session = sdb_json_opt_str(args_json, "session")
+        let session = match principal {
+            .Worker => {
+                let .Some(bs) = bound_session else {
+                    fail .Forbidden { message: "search.history_search: worker session binding required" }
+                }
+                if req_session is .Some(rs) && rs != bs {
+                    fail .Forbidden { message: "search.history_search: cross-session access denied" }
+                }
+                bs.clone()
+            }
+            .Person => {
+                let .Some(bs) = bound_session else {
+                    fail .Forbidden { message: "search.history_search: a session's worker or owner only" }
+                }
+                if req_session is .Some(rs) && rs != bs {
+                    fail .Forbidden { message: "search.history_search: cross-session access denied" }
+                }
+                bs.clone()
+            }
+            .Server => match req_session {
+                .Some(rs) => rs.clone()
+                .None => match bound_session {
+                    .Some(bs) => bs.clone()
+                    .None => fail .InvalidArg { message: "search.history_search requires session" }
+                }
+            }
+        }
+        let conv = sdb_json_opt_u64(args_json, "conversation") ?? 1u64
+        let query = sdb_json_opt_str(args_json, "query") ?? ""
+        let before_entry = sdb_json_opt_u64(args_json, "beforeEntry") ?? 9_999_999u64
+        let limit = sdb_json_opt_u64(args_json, "limit") ?? 10u64
+        let (hits, more, indexed_through) = search_db_history_search(db, session, conv, query, before_entry, limit)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("more", more)
+            w.field_u64("indexedThrough", indexed_through)
             w.field_array("hits") { mut w =>
                 for i in 0..hits.len() {
                     let h = hits[i]
@@ -717,7 +916,7 @@ pub fn search_dispatch_json(
         search_require_not_worker(principal)?
         let query = sdb_json_opt_str(args_json, "query") ?? ""
         let limit = sdb_json_opt_u64(args_json, "limit") ?? 10u64
-        let hits = search_db_matches(db, query, 0u64, limit)?
+        let hits = search_db_matches_filtered(db, query, 0u64, limit, .None, .None, place)?
         let w = std.json.Writer.new()
         w.object { mut w =>
             w.field_array("hits") { mut w =>
@@ -774,6 +973,10 @@ pub fn search_dispatch_json(
     }
     if method == "search.index_retry" {
         let session = sdb_json_opt_str(args_json, "session") ?? fail .InvalidArg { message: "session required" }
+        if session.is_empty() { fail .InvalidArg { message: "session required" } }
+        if principal == .Worker && bound_session != .Some(session.clone()) {
+            fail .Forbidden { message: "search.index_retry: cross-session access denied" }
+        }
         let conv = sdb_json_opt_u64(args_json, "conversation") ?? 1u64
         let gen = sdb_json_opt_u64(args_json, "generation") ?? search_db_default_generation(db)?
         let after = sdb_json_opt_u64(args_json, "after") ?? 0u64
@@ -793,6 +996,7 @@ pub fn search_dispatch_json(
             SearchDbBatch { session, conversation: conv, generation: gen, after, through, messages: msgs },
             now_ms,
             wake,
+            place,
         )?
         let w = std.json.Writer.new()
         w.object { mut w =>
@@ -877,11 +1081,18 @@ pub fn search_db_index_with_retry(
     batch: SearchDbBatch,
     now_ms: i64,
     from_commit_wake: bool,
+    place: Option<str> = .None,
 ) -> Option<SearchBookmark>
     needs { marrow.cyto_sqlite.SqlSys }
     fails { SearchDbError }
 {
     search_retry_init(db)?
+    // Check before reading retry state, then recheck inside the index transaction.
+    let new_session = if place is .Some(p) {
+        search_db_check_index_place(db, batch.session, p)?
+    } else {
+        false
+    }
     let st = search_db_retry_state(db, batch.session, batch.conversation)?
     if st.pending && !from_commit_wake {
         if st.retry_spent || now_ms < st.retry_at_ms {
@@ -889,7 +1100,7 @@ pub fn search_db_index_with_retry(
         }
     }
     let attempt_num = st.attempts + 1u64
-    let res = try search_db_index(db, batch.clone())
+    let res = try search_db_index(db, batch.clone(), place)
     match res {
         .Ok(bm_opt) => {
             let clr = match try db.prepare(
@@ -904,7 +1115,10 @@ pub fn search_db_index_with_retry(
             clr.finalize()
             bm_opt
         }
+        .Err(.Forbidden { message }) => fail .Forbidden { message }
         .Err(err) => {
+            // A failed first write leaves the ID available for the next indexing request.
+            if new_session { fail err }
             let spent_i: i64 = if st.pending && !from_commit_wake { 1i64 } else { 0i64 }
             let next_retry: i64 = if spent_i == 0i64 { now_ms + SEARCH_RETRY_DELAY_MS } else { 0i64 }
             let up = match try db.prepare(

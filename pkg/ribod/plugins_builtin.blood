@@ -218,6 +218,7 @@ pub fn is_builtin_plugin_method(method: str) -> bool {
         || method == "context.search"
         || method == "search.bookmark"
         || method == "search.matches"
+        || method == "search.history_search"
         || method == "search.session_search"
         || method == "search.delete_session"
         || method == "search.feed_bookmark"
@@ -381,6 +382,7 @@ priv fn required_action_for_plugin(method: str) -> marrow.ribo_things.RoamAction
         || method == "mentions.card_withdraw"
         || method == "mentions.card_revoke"
         || method == "schedule.cancel"
+        || method == "search.history_search"
     {
         return .ManagePlugins
     }
@@ -491,6 +493,13 @@ pub fn authorize_builtin_plugin(
         let pat = admission.policy.plugins.deny[i]
         if wildcard_match_plugin(pat, plugin_id) || wildcard_match_plugin(pat, method) {
             fail .Forbidden { reason: "plugin '$method' denied by /etc/pi policy" }
+        }
+    }
+    if method == "search.history_search" && principal.starts_with("worker:") {
+        // Signed-in session workers may search strictly their own session history (bound below).
+        match admission.authorize_action(principal, channel, .ReadThing, .Some(place_id.clone())) {
+            .Ok(_) => return
+            .Err(reason) => fail .Forbidden { reason }
         }
     }
     let req_action = required_action_for_plugin(method)
@@ -642,14 +651,24 @@ priv fn plugin_files_read(place_root: str, args_json: str) -> str
     let rel = json_opt_str_field(args_json, "path")
         ?? fail .InvalidArg { msg: "files.read requires 'path'" }
     let abs = resolve_place_scoped_path(place_root, rel)?
-    let raw = match try std.sys.Fs.read(abs) {
+    let st = match try std.sys.Fs.stat(abs) {
+        .Ok(s) => s
+        .Err(e) => fail .Io { msg: "files.read failed: $e" }
+    }
+    if st.kind == .Dir {
+        fail .InvalidArg { msg: "files.read target is a directory" }
+    }
+    if st.len > MAX_PLUGIN_READ_BYTES {
+        fail .InvalidArg { msg: "files.read exceeds 1 MiB limit" }
+    }
+    let raw = match try std.sys.Fs.read_regular_bounded_nofollow(abs, MAX_PLUGIN_READ_BYTES) {
         .Ok(b) => b
         .Err(e) => fail .Io { msg: "files.read failed: $e" }
     }
     if raw.len() > MAX_PLUGIN_READ_BYTES {
         fail .InvalidArg { msg: "files.read exceeds 1 MiB limit" }
     }
-    let text = match try std.text.from_utf8(raw) {
+    let text = match try std.text.from_utf8_slice(raw.view_of()) {
         .Ok(s) => s
         .Err(_) => fail .InvalidArg { msg: "files.read target is not valid UTF-8" }
     }
@@ -671,7 +690,15 @@ priv fn plugin_files_write(place_root: str, args_json: str) -> str
         ?? fail .InvalidArg { msg: "files.write requires 'path'" }
     let content = json_opt_str_field(args_json, "content")
         ?? fail .InvalidArg { msg: "files.write requires 'content'" }
+    if rel.is_empty() || rel.contains("\u{0}") {
+        fail .InvalidArg { msg: "files.write path is invalid" }
+    }
     let abs = resolve_place_scoped_path(place_root, rel)?
+    if (try std.sys.Fs.stat(abs)) is .Ok(st) {
+        if st.kind == .Dir {
+            fail .InvalidArg { msg: "files.write target is a directory" }
+        }
+    }
     if (try std.path.parent(abs)) is .Ok(par) {
         if !par.is_empty() && par != place_root {
             let _ = (try std.sys.Fs.make_dir_all(par)).ok()
@@ -1309,6 +1336,41 @@ pub fn resolve_plugin_target_place(
         return fallback
     }
 
+    if method == "files.upload_land" {
+        if json_opt_str_field(args_json, "place") is .Some(p) && !p.is_empty() {
+            return enforce_matching_place(p, requested_place_id, "upload place")?
+        }
+        return fallback
+    }
+
+    if method == "search.history_search"
+        || method == "search.index_retry"
+        || method == "search.bookmark"
+        || method == "search.delete_session"
+    {
+        if json_opt_str_field(args_json, "session") is .Some(sess) {
+            let stored: Option<str> = if method == "search.index_retry" {
+                let expr = search_place_expr("?1")
+                web_lookup(db, "SELECT $expr WHERE $expr IS NOT NULL", sess)
+            } else {
+                match lookup_resource_place(db, "search_session", sess) {
+                    .Some(pid) => .Some(pid)
+                    .None => lookup_resource_place(db, "subagent_session", sess)
+                }
+            }
+            if stored is .Some(stored_pid) {
+                if stored_pid.is_empty() {
+                    fail .Forbidden { reason: "search session '$sess' has no active workspace" }
+                }
+                return enforce_matching_place(stored_pid, requested_place_id, "search session '$sess'")?
+            }
+            if place_exists_in_store(db, sess) {
+                return enforce_matching_place(sess, requested_place_id, "search session '$sess'")?
+            }
+        }
+        return fallback
+    }
+
     fallback
 }
 
@@ -1785,12 +1847,39 @@ pub fn dispatch_builtin_plugin_with_widgets(
         }
     }
     if method.starts_with("search.") {
-        let sp = match channel {
-            .LocalUnix => SearchPrincipalKind.Server
-            .LocalLoopback => SearchPrincipalKind.Person
-            .RadiusEdge { .. } => SearchPrincipalKind.Person
+        let sp = if principal.starts_with("worker:") {
+            SearchPrincipalKind.Worker
+        } else {
+            match channel {
+                .LocalUnix => SearchPrincipalKind.Server
+                .LocalLoopback => SearchPrincipalKind.Person
+                .RadiusEdge { .. } => SearchPrincipalKind.Person
+            }
         }
-        match try search_dispatch_json(chord_store.db, method, sp, args_json) {
+        let bound_session: Option<str> = if principal.starts_with("worker:") {
+            let ws = principal["worker:".len()..principal.len()].clone()
+            if ws.is_empty() {
+                fail .Forbidden { reason: "search: worker principal missing session" }
+            }
+            .Some(ws)
+        } else if method == "search.history_search" && sp == .Person {
+            let req_sess = json_opt_str_field(args_json, "session")
+            match req_sess {
+                .Some(rs) => {
+                    let allowed = rs == place_id
+                        || lookup_resource_place(chord_store.db, "search_session", rs) == .Some(place_id.clone())
+                        || lookup_resource_place(chord_store.db, "subagent_session", rs) == .Some(place_id.clone())
+                    if !allowed {
+                        fail .Forbidden { reason: "search.history_search: session '$rs' does not belong to place '$place_id'" }
+                    }
+                    .Some(rs)
+                }
+                .None => .Some(place_id.clone())
+            }
+        } else {
+            .None
+        }
+        match try search_dispatch_json_scoped(chord_store.db, method, sp, bound_session, args_json, .Some(place_id)) {
             .Ok(out) => return out
             .Err(.Missing { message }) => fail .Protocol { msg: message }
             .Err(.Forbidden { message }) => fail .Forbidden { reason: message }
@@ -1964,7 +2053,15 @@ pub fn dispatch_builtin_plugin_with_widgets(
         || method == "files.place_expire"
     {
         let pk = if principal.starts_with("worker:") { "worker" } else if principal == "server" { "server" } else { "person" }
-        match try files_plugin_dispatch_json(chord_store.db, method, pk, principal, args_json, now_ms) {
+        let upload_root: Option<str> = if method == "files.upload_land" {
+            match try marrow.ribo_things.get_place(chord_store, place_id) {
+                .Ok(.Some(p)) => .Some(p.directory)
+                _ => .None
+            }
+        } else {
+            .None
+        }
+        match try files_plugin_dispatch_json(chord_store.db, method, pk, principal, args_json, now_ms, upload_root) {
             .Ok(out) => return out
             .Err(.Invalid { message }) => fail .InvalidArg { msg: message }
             .Err(.Forbidden { message, .. }) => fail .Forbidden { reason: message }

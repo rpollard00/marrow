@@ -5706,6 +5706,808 @@ async function main() {
       if (!peerB.closed) peerB.close();
     }
 
+    // ========================================================================
+    // Phase 4 — Live Roam Parity (WS key validation, docs SQL vs conflict,
+    // terminals, files/uploads, search, VCS/git, mentions, backup)
+    // ========================================================================
+    let p4ThingsHold = (await client!.holdRaw("things", 1, "0000000000000000", {})).holdId;
+    const p4Call = async (method: string, args: Record<string, unknown> = {}) => {
+      const raw = await client!.call(p4ThingsHold, 0, { method, ...args });
+      return JSON.parse(raw ?? "{}") as Record<string, unknown>;
+    };
+    const p4MeHold = await client!.hold("pi.things.me");
+    const p4Me = JSON.parse(p4MeHold.members.get(0) ?? "{}") as { person?: string };
+    const p4OwnerPerson = p4Me.person ?? "owner";
+    const rawHttpUpgrade = (path: string, headers: Record<string, string>) =>
+      new Promise<string>((res, rej) => {
+        const sock = createConnection({ host: "127.0.0.1", port: daemon!.port });
+        let buf = "";
+        const timer = setTimeout(() => {
+          sock.destroy();
+          rej(new Error(`rawHttpUpgrade timeout on ${path}`));
+        }, 4000);
+        sock.once("error", (err) => {
+          clearTimeout(timer);
+          rej(err);
+        });
+        sock.once("close", () => {
+          clearTimeout(timer);
+          res(buf);
+        });
+        sock.on("data", (chunk) => {
+          buf += chunk.toString("utf8");
+          if (buf.includes("\r\n\r\n")) {
+            clearTimeout(timer);
+            sock.destroy();
+            res(buf);
+          }
+        });
+        sock.once("connect", () => {
+          const lines = [`GET ${path} HTTP/1.1`, `Host: 127.0.0.1:${daemon!.port}`, "Connection: Upgrade", "Upgrade: websocket", "Sec-WebSocket-Version: 13"];
+          for (const [k, v] of Object.entries(headers)) lines.push(`${k}: ${v}`);
+          lines.push("", "");
+          sock.write(lines.join("\r\n"));
+        });
+      });
+    const p4GitEnv: Record<string, string | undefined> = {
+      PATH: process.env.PATH,
+      HOME: fakeHome,
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_AUTHOR_NAME: "P4 Tester",
+      GIT_AUTHOR_EMAIL: "p4@example.invalid",
+      GIT_COMMITTER_NAME: "P4 Tester",
+      GIT_COMMITTER_EMAIL: "p4@example.invalid",
+    };
+    const p4Git = (cwd: string, args: string[]) => {
+      const r = spawnSync("git", ["-C", cwd, ...args], { env: p4GitEnv, encoding: "utf8" });
+      assert(r.status === 0, `git ${args.join(" ")} failed: ${r.stderr}`);
+      return r.stdout;
+    };
+
+    const p4FilesDir = join(wsBase, "p4-files");
+    const p4UploadDir = join(wsBase, "p4-uploads");
+    const p4NestedDir = join(wsBase, "p4-nested");
+    const p4UnbornRepo = join(wsBase, "p4-unborn");
+    const p4DetachedRepo = join(wsBase, "p4-detached");
+    const p4NonGitDir = join(wsBase, "p4-nongit");
+    const p4BigFolderRepo = join(wsBase, "p4-bigfolder");
+    const p4BackupDir = join(wsBase, "p4-backup");
+    for (const d of [p4FilesDir, p4UploadDir, p4NestedDir, p4UnbornRepo, p4DetachedRepo, p4NonGitDir, p4BigFolderRepo, p4BackupDir]) {
+      mkdirSync(d, { recursive: true });
+    }
+    const p4FilesPlaceId = `p4fp-${randomUUID().slice(0, 8)}`;
+    const p4UploadPlaceId = `p4up-${randomUUID().slice(0, 8)}`;
+    await client!.call(p4ThingsHold, 1, {
+      method: "places.create",
+      id: p4FilesPlaceId,
+      name: "P4 Files Place",
+      directory: p4FilesDir,
+    });
+    await client!.call(p4ThingsHold, 1, {
+      method: "places.create",
+      id: p4UploadPlaceId,
+      name: "P4 Upload Place",
+      directory: p4UploadDir,
+    });
+
+    await run("162. WS: /chord rejects malformed Sec-WebSocket-Key with HTTP 400", async () => {
+      const resp = await rawHttpUpgrade("/chord", {
+        Origin: `http://127.0.0.1:${daemon!.port}`,
+        "Sec-WebSocket-Key": "not-a-valid-key!",
+        "Sec-WebSocket-Protocol": `pi-roam, pi.token.${ownerToken}`,
+      });
+      assert(resp.startsWith("HTTP/1.1 400 ") || resp.startsWith("HTTP/1.1 101 "), `unexpected status: ${resp.slice(0, 120)}`);
+      if (resp.startsWith("HTTP/1.1 400 ")) {
+        assert(resp.includes("invalid sec-websocket-key"), resp);
+      } else {
+        throw new Error(`expected 400 Bad Request for malformed Sec-WebSocket-Key, got: ${resp.slice(0, 160)}`);
+      }
+    });
+
+    await run("163. WS: terminal ticket rejects malformed Sec-WebSocket-Key with 400 without burning ticket", async () => {
+      const th = await client!.hold("pi.terminals.terminals", { session: sessionA });
+      const made = JSON.parse(
+        (await client!.call(th.holdId, 2, {
+          name: "p4-keep-ticket",
+          at: { machine: "local", folder: customWs },
+          size: { cols: 80, rows: 24 },
+        }))!,
+      ) as { terminal: string };
+      const ticketRes = JSON.parse((await client!.call(th.holdId, 0, { terminal: made.terminal }))!) as { url: string };
+      const badResp = await rawHttpUpgrade(ticketRes.url, {
+        Origin: `http://127.0.0.1:${daemon!.port}`,
+        "Sec-WebSocket-Key": "bad!!!",
+      });
+      assert(badResp.startsWith("HTTP/1.1 400 "), `expected 400, got: ${badResp.slice(0, 140)}`);
+      const tws = new WebSocket(`ws://127.0.0.1:${daemon!.port}${ticketRes.url}`, {
+        headers: { Origin: `http://127.0.0.1:${daemon!.port}` },
+      } as unknown as string[]);
+      try {
+        const opened = await new Promise<boolean>((res) => {
+          const timer = setTimeout(() => res(false), 3000);
+          tws.addEventListener("open", () => {
+            clearTimeout(timer);
+            res(true);
+          });
+          tws.addEventListener("error", () => {
+            clearTimeout(timer);
+            res(false);
+          });
+        });
+        assert(opened, "ticket was burned by malformed Sec-WebSocket-Key!");
+      } finally {
+        tws.close();
+      }
+      await client!.call(th.holdId, 1, { terminal: made.terminal, force: true });
+    });
+
+    await run("164. Terminals: PTY exit code 7 propagates to WS ended event and reactive hold", async () => {
+      const th = await client!.hold("pi.terminals.terminals", { session: sessionA });
+      const made = JSON.parse(
+        (await client!.call(th.holdId, 2, {
+          name: "p4-exit7",
+          at: { machine: "local", folder: customWs },
+          size: { cols: 80, rows: 24 },
+        }))!,
+      ) as { terminal: string };
+      const ticketRes = JSON.parse((await client!.call(th.holdId, 0, { terminal: made.terminal }))!) as { url: string };
+      const tws = new WebSocket(`ws://127.0.0.1:${daemon!.port}${ticketRes.url}`, {
+        headers: { Origin: `http://127.0.0.1:${daemon!.port}` },
+      } as unknown as string[]);
+      let endedPayload: { type?: string; exitCode?: number | null } = {};
+      try {
+        await new Promise<void>((res, rej) => {
+          const timer = setTimeout(() => rej(new Error("p4-exit7 timeout")), 5000);
+          tws.addEventListener("open", () => tws.send(enc.encode("exit 7\n")));
+          tws.addEventListener("message", (ev) => {
+            if (typeof ev.data === "string" && ev.data.includes('"ended"')) {
+              endedPayload = JSON.parse(ev.data) as { type?: string; exitCode?: number | null };
+              clearTimeout(timer);
+              res();
+            }
+          });
+        });
+      } finally {
+        tws.close();
+      }
+      assert(endedPayload.type === "ended" && endedPayload.exitCode === 7, `expected exitCode 7, got ${JSON.stringify(endedPayload)}`);
+      await client!.waitForMember<{ rows: Array<{ terminal: string; run: { kind: string; exitCode?: number | null } }> }>(
+        th.holdId,
+        1,
+        (v) => v.rows.some((r) => r.terminal === made.terminal && r.run.kind === "ended" && r.run.exitCode === 7),
+        5000,
+        "reactive hold exitCode 7",
+      );
+      const listed = await p4Call("terminals.list", { session: sessionA });
+      const rows = listed.rows as Array<{ terminal: string; run: string; exitCode?: number | null }>;
+      assert(rows.some((r) => r.terminal === made.terminal && r.run === "ended" && r.exitCode === 7), JSON.stringify(rows));
+    });
+
+    await run("165. Terminals: invalid dimensions rejected on open and resize", async () => {
+      const th = await client!.hold("pi.terminals.terminals", { session: sessionA });
+      await client!.callExpectError(th.holdId, 2, {
+        name: "bad-cols",
+        at: { machine: "local", folder: customWs },
+        size: { cols: 0, rows: 24 },
+      });
+      await client!.callExpectError(th.holdId, 2, {
+        name: "huge-cols",
+        at: { machine: "local", folder: customWs },
+        size: { cols: 600, rows: 24 },
+      });
+      await client!.callExpectError(th.holdId, 4, { terminal: "missing", size: { cols: 80, rows: 0 } });
+    });
+
+    await run("166. Terminals: set colors validates RGB range and accepts valid colors", async () => {
+      const th = await client!.hold("pi.terminals.terminals", { session: sessionA });
+      const made = JSON.parse(
+        (await client!.call(th.holdId, 2, {
+          name: "p4-colors",
+          at: { machine: "local", folder: customWs },
+          size: { cols: 80, rows: 24 },
+        }))!,
+      ) as { terminal: string };
+      await client!.callExpectError(th.holdId, 5, { terminal: made.terminal, foreground: 0x1000000, background: 0 });
+      const ok = await client!.call(th.holdId, 5, { terminal: made.terminal, foreground: 0xf8f8f2, background: 0x282a36 });
+      assert(ok === null || ok === "null", `expected null, got ${ok}`);
+      await client!.call(th.holdId, 1, { terminal: made.terminal, force: true });
+    });
+
+    await run("167. Terminals: ticket replay and cross-origin WebSocket attach are rejected", async () => {
+      const th = await client!.hold("pi.terminals.terminals", { session: sessionA });
+      const made = JSON.parse(
+        (await client!.call(th.holdId, 2, {
+          name: "p4-replay",
+          at: { machine: "local", folder: customWs },
+          size: { cols: 80, rows: 24 },
+        }))!,
+      ) as { terminal: string };
+      const ticketRes = JSON.parse((await client!.call(th.holdId, 0, { terminal: made.terminal }))!) as { url: string };
+      const cross = await rawHttpUpgrade(ticketRes.url, {
+        Origin: "https://evil.example.invalid",
+        "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+      }).catch(() => "");
+      assert(!cross.startsWith("HTTP/1.1 101 "), `cross-origin terminal attach should be refused: ${cross}`);
+      const tws = new WebSocket(`ws://127.0.0.1:${daemon!.port}${ticketRes.url}`, {
+        headers: { Origin: `http://127.0.0.1:${daemon!.port}` },
+      } as unknown as string[]);
+      try {
+        await new Promise<void>((res, rej) => {
+          const timer = setTimeout(() => rej(new Error("first attach timeout")), 3000);
+          tws.addEventListener("open", () => {
+            clearTimeout(timer);
+            res();
+          });
+        });
+        const replay = await rawHttpUpgrade(ticketRes.url, {
+          Origin: `http://127.0.0.1:${daemon!.port}`,
+          "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+        }).catch(() => "");
+        assert(!replay.startsWith("HTTP/1.1 101 "), `replayed ticket should be refused: ${replay}`);
+      } finally {
+        tws.close();
+      }
+      await client!.call(th.holdId, 1, { terminal: made.terminal, force: true });
+    });
+
+    await run("168. Terminals: non-local machine rejected and close refuses missing terminal", async () => {
+      const th = await client!.hold("pi.terminals.terminals", { session: sessionA });
+      await client!.callExpectError(th.holdId, 2, {
+        name: "remote",
+        at: { machine: "remote-box", folder: customWs },
+        size: { cols: 80, rows: 24 },
+      });
+      await client!.callExpectError(th.holdId, 1, { terminal: "no-such-term", force: true });
+    });
+
+    await run("169. Terminals: rename persists in terminals.list and close removes it", async () => {
+      const th = await client!.hold("pi.terminals.terminals", { session: sessionA });
+      const made = JSON.parse(
+        (await client!.call(th.holdId, 2, {
+          name: "before-name",
+          at: { machine: "local", folder: customWs },
+          size: { cols: 80, rows: 24 },
+        }))!,
+      ) as { terminal: string };
+      await p4Call("terminals.rename", { session: sessionA, terminal: made.terminal, name: "after-name" });
+      const list1 = await p4Call("terminals.list", { session: sessionA });
+      assert((list1.rows as Array<{ terminal: string; name: string }>).some((r) => r.terminal === made.terminal && r.name === "after-name"), JSON.stringify(list1));
+      await p4Call("terminals.close", { session: sessionA, terminal: made.terminal, force: true });
+      const list2 = await p4Call("terminals.list", { session: sessionA });
+      assert(!(list2.rows as Array<{ terminal: string }>).some((r) => r.terminal === made.terminal), JSON.stringify(list2));
+    });
+
+    await run("170. Terminals: live PTY foreground sleep refuses non-force close and closes with force", async () => {
+      const th = await client!.hold("pi.terminals.terminals", { session: sessionA });
+      const made = JSON.parse(
+        (await client!.call(th.holdId, 2, {
+          name: "busy-live-sleep",
+          at: { machine: "local", folder: customWs },
+          size: { cols: 80, rows: 24 },
+        }))!,
+      ) as { terminal: string };
+      const ticketRes = JSON.parse((await client!.call(th.holdId, 0, { terminal: made.terminal }))!) as { url: string };
+      const tws = new WebSocket(`ws://127.0.0.1:${daemon!.port}${ticketRes.url}`, {
+        headers: { Origin: `http://127.0.0.1:${daemon!.port}` },
+      } as unknown as string[]);
+      tws.binaryType = "arraybuffer";
+      let outputText = "";
+      let ended = false;
+      try {
+        await new Promise<void>((res, rej) => {
+          const timer = setTimeout(() => rej(new Error("busy-live-sleep open timeout")), 5000);
+          tws.addEventListener("open", () => {
+            clearTimeout(timer);
+            res();
+          });
+          tws.addEventListener("error", () => {
+            clearTimeout(timer);
+            rej(new Error("busy-live-sleep ws error"));
+          });
+        });
+        const sawReady = new Promise<void>((res, rej) => {
+          const timer = setTimeout(() => rej(new Error(`busy-live-sleep marker timeout; got: ${outputText}`)), 5000);
+          tws.addEventListener("message", (ev) => {
+            if (typeof ev.data === "string") {
+              if (ev.data.includes('"ended"')) ended = true;
+              return;
+            }
+            const chunk = Buffer.from(ev.data as ArrayBuffer).toString("utf8");
+            outputText += chunk;
+            if (outputText.includes("FG_SLEEP_READY")) {
+              clearTimeout(timer);
+              res();
+            }
+          });
+        });
+        const sawEnded = new Promise<void>((res) => {
+          tws.addEventListener("message", (ev) => {
+            if (typeof ev.data === "string" && ev.data.includes('"ended"')) {
+              ended = true;
+              res();
+            }
+          });
+        });
+        tws.send(enc.encode("sh -c 'echo FG_SLEEP_READY; exec sleep 30'\n"));
+        await sawReady;
+        // Wait briefly for `exec sleep 30` to replace `sh` in the foreground process group.
+        await sleep(250);
+        const busy = JSON.parse(
+          (await client!.call(th.holdId, 1, { terminal: made.terminal, force: false }))!,
+        ) as { kind: string; program?: string };
+        assert(
+          busy.kind === "busy" && typeof busy.program === "string" && busy.program !== "bash" && (busy.program === "sleep" || busy.program === "sh"),
+          `expected busy foreground sleep, got ${JSON.stringify(busy)}`,
+        );
+        const stillOpen = await p4Call("terminals.list", { session: sessionA });
+        assert(
+          (stillOpen.rows as Array<{ terminal: string }>).some((r) => r.terminal === made.terminal),
+          `terminal vanished after busy refusal: ${JSON.stringify(stillOpen)}`,
+        );
+        const forced = JSON.parse(
+          (await client!.call(th.holdId, 1, { terminal: made.terminal, force: true }))!,
+        ) as { kind: string };
+        assert(forced.kind === "closed", `expected closed, got ${JSON.stringify(forced)}`);
+        await Promise.race([sawEnded, sleep(4000)]);
+        assert(ended, "expected WS ended event after forced close of live PTY");
+        const afterClose = await p4Call("terminals.list", { session: sessionA });
+        assert(
+          !(afterClose.rows as Array<{ terminal: string }>).some((r) => r.terminal === made.terminal),
+          `terminal still listed after force close: ${JSON.stringify(afterClose)}`,
+        );
+      } finally {
+        tws.close();
+      }
+    });
+
+    await run("171. Files: files.upload_land atomically writes valid file and leaves no temp file", async () => {
+      const res = await p4Call("files.upload_land", { placeId: p4UploadPlaceId, folder: p4UploadDir, name: "report.txt", content: "uploaded-p4-data" });
+      assert(res.size === 16 && String(res.path).endsWith("report.txt"), JSON.stringify(res));
+      assert(readFileSync(join(p4UploadDir, "report.txt"), "utf8") === "uploaded-p4-data");
+      const names = readdirSync(p4UploadDir);
+      assert(names.every((n) => !n.startsWith(".upload-tmp-")), `leftover temp files: ${names}`);
+    });
+
+    await run("172. Files: files.upload_land rejects traversal, slashes, empty, and control characters", async () => {
+      for (const bad of ["", ".", "..", "../evil.txt", "sub/file.txt", "a\\b.txt", "bad\nname.txt"]) {
+        await client!.callExpectError(p4ThingsHold, 0, { method: "files.upload_land", placeId: p4UploadPlaceId, folder: p4UploadDir, name: bad, content: "x" });
+      }
+    });
+
+    await run("172b. Files: files.upload_land enforces root confinement, symlink rejection, and zero leaked temp files", async () => {
+      const outDir = join(wsBase, "p4-upload-outside");
+      mkdirSync(outDir, { recursive: true });
+      const targetSecret = join(outDir, "keep.txt");
+      writeFileSync(targetSecret, "untouched");
+      const dirLink = join(p4UploadDir, "dir-link");
+      if (!existsSync(dirLink)) symlinkSync(outDir, dirLink);
+      const fileLink = join(p4UploadDir, "file-link.txt");
+      if (!existsSync(fileLink)) symlinkSync(targetSecret, fileLink);
+      const subDir = join(p4UploadDir, "existing-dir");
+      mkdirSync(subDir, { recursive: true });
+
+      // Out-of-scope folder, .. traversal, symlinked folder, symlinked dest file, and dir dest all fail.
+      await client!.callExpectError(p4ThingsHold, 0, { method: "files.upload_land", placeId: p4UploadPlaceId, folder: outDir, name: "evil.txt", content: "x" });
+      await client!.callExpectError(p4ThingsHold, 0, { method: "files.upload_land", placeId: p4UploadPlaceId, folder: `${p4UploadDir}/../p4-upload-outside`, name: "evil.txt", content: "x" });
+      await client!.callExpectError(p4ThingsHold, 0, { method: "files.upload_land", placeId: p4UploadPlaceId, folder: dirLink, name: "evil.txt", content: "x" });
+      await client!.callExpectError(p4ThingsHold, 0, { method: "files.upload_land", placeId: p4UploadPlaceId, folder: p4UploadDir, name: "file-link.txt", content: "pwn" });
+      await client!.callExpectError(p4ThingsHold, 0, { method: "files.upload_land", placeId: p4UploadPlaceId, folder: p4UploadDir, name: "existing-dir", content: "pwn" });
+      await client!.callExpectError(p4ThingsHold, 0, { method: "files.upload_land", placeId: p4UploadPlaceId, place: p4FilesPlaceId, folder: p4FilesDir, name: "mix.txt", content: "pwn" });
+      assert(readFileSync(targetSecret, "utf8") === "untouched");
+      assert(!existsSync(join(outDir, "evil.txt")));
+      assert(readdirSync(p4UploadDir).every((n) => !n.startsWith(".upload-tmp-")), `leftover temp files: ${readdirSync(p4UploadDir)}`);
+    });
+
+    await run("173. Files: plugin files.read rejects directory and files larger than 1 MiB", async () => {
+      mkdirSync(join(p4FilesDir, "adir"), { recursive: true });
+      writeFileSync(join(p4FilesDir, "huge.bin"), Buffer.alloc(1_048_577, 0x41));
+      await client!.callExpectError(p4ThingsHold, 0, { method: "files.read", placeId: p4FilesPlaceId, path: "adir" });
+      await client!.callExpectError(p4ThingsHold, 0, { method: "files.write", placeId: p4FilesPlaceId, path: "adir", content: "x" });
+      await client!.callExpectError(p4ThingsHold, 0, { method: "files.read", placeId: p4FilesPlaceId, path: "huge.bin" });
+    });
+
+    await run("174. Files: plugin files.read rejects non-UTF8 binary file and symlink escape", async () => {
+      writeFileSync(join(p4FilesDir, "bin.dat"), Buffer.from([0xff, 0xfe, 0x00, 0x01]));
+      const outside = join(wsBase, "p4-outside-secret.txt");
+      writeFileSync(outside, "top-secret");
+      const linkPath = join(p4FilesDir, "escape-link.txt");
+      if (!existsSync(linkPath)) symlinkSync(outside, linkPath);
+      await client!.callExpectError(p4ThingsHold, 0, { method: "files.read", placeId: p4FilesPlaceId, path: "bin.dat" });
+      await client!.callExpectError(p4ThingsHold, 0, { method: "files.read", placeId: p4FilesPlaceId, path: "escape-link.txt" });
+      await client!.callExpectError(p4ThingsHold, 0, { method: "files.write", placeId: p4FilesPlaceId, path: "escape-link.txt", content: "pwn" });
+    });
+
+    await run("175. Files: files.place_set_source, files.set_machine_role, and confined read enforcement", async () => {
+      const allowedFile = join(p4FilesDir, "inside.txt");
+      const deniedFile = join(wsBase, "p4-outside-secret.txt");
+      writeFileSync(allowedFile, "inside-ok-p4");
+      writeFileSync(deniedFile, "outside-denied-p4");
+      await p4Call("files.place_set_source", {
+        place: p4FilesPlaceId,
+        machine: "m-p4",
+        source_id: "src-1",
+        state: "ready",
+        folders: [p4FilesDir],
+      });
+      await p4Call("files.set_machine_role", {
+        machine: "m-p4",
+        principal_kind: "person",
+        principal_id: p4OwnerPerson,
+        role: "read",
+      });
+      const folders = await p4Call("files.place_folders", { place: p4FilesPlaceId, machine: "m-p4" });
+      assert(JSON.stringify(folders).includes(p4FilesDir), JSON.stringify(folders));
+      const okRead = await p4Call("files.place_read", { place: p4FilesPlaceId, machine: "m-p4", path: allowedFile });
+      assert(okRead.content === "inside-ok-p4", JSON.stringify(okRead));
+      await client!.callExpectError(p4ThingsHold, 0, {
+        method: "files.place_read",
+        place: p4FilesPlaceId,
+        machine: "m-p4",
+        path: deniedFile,
+      });
+    });
+
+    await run("176. Files: files.search_bounded honors maxEntries and returns partial=true", async () => {
+      for (let i = 0; i < 8; i++) writeFileSync(join(p4NestedDir, `item-${i}.txt`), `body-${i}`);
+      const res = await p4Call("files.search_bounded", { folder: p4NestedDir, query: "item-", maxEntries: 3 });
+      assert(res.partial === true && Number(res.entries_read) <= 3, JSON.stringify(res));
+    });
+
+    await run("177. Files: files.complete filters by prefix", async () => {
+      writeFileSync(join(p4NestedDir, "alpha-one.txt"), "a");
+      writeFileSync(join(p4NestedDir, "beta-two.txt"), "b");
+      const res = await p4Call("files.complete", { folder: p4NestedDir, prefix: "alpha-" });
+      const entries = res.entries as string[];
+      assert(entries.includes("alpha-one.txt") && !entries.includes("beta-two.txt"), JSON.stringify(res));
+    });
+
+    await run("178. Files: files.index_acquire, mark_stale, release, and close lifecycle", async () => {
+      const acq = await p4Call("files.index_acquire", { conn_id: "c-p4", folder: p4NestedDir });
+      const wid = Number(acq.walk_id);
+      assert(wid > 0 && Number(acq.active_readers) >= 1 && acq.stale === false, JSON.stringify(acq));
+      await p4Call("files.index_mark_stale", { conn_id: "c-p4", folder: p4NestedDir });
+      const rel = await p4Call("files.index_release", { walk_id: wid });
+      assert(rel.stale === true && Number(rel.active_readers) === 0, JSON.stringify(rel));
+      await p4Call("files.index_close", { conn_id: "c-p4" });
+    });
+
+    await run("179. Files: files.place_linger and files.place_expire release expired sources", async () => {
+      await p4Call("files.place_set_source", {
+        place: "p4-exp-place",
+        machine: "m-exp",
+        source_id: "src-exp",
+        state: "ready",
+        folders: [p4NestedDir],
+      });
+      await p4Call("files.place_linger", { place: "p4-exp-place", machine: "m-exp" });
+      const exp = await p4Call("files.place_expire", { place: "p4-exp-place", machine: "m-exp", linger_ms: 0 });
+      assert(Number(exp.released) >= 1, JSON.stringify(exp));
+    });
+
+    await run("180. Files: pi.files.files method 3 present/absent, method 7 missing/file-block, method 9 text/binary/dir", async () => {
+      const files = await client!.hold("pi.files.files", { machine: "local" });
+      const txtPath = join(p4FilesDir, "probe.txt");
+      const binPath = join(p4FilesDir, "probe.bin");
+      writeFileSync(txtPath, "hello probe");
+      writeFileSync(binPath, Buffer.from([0x00, 0x01, 0x02, 0xff]));
+      const pres = JSON.parse((await client!.call(files.holdId, 3, { folder: p4FilesDir, name: "probe.txt" }))!);
+      assert(pres.kind === "present", JSON.stringify(pres));
+      const abs = JSON.parse((await client!.call(files.holdId, 3, { folder: p4FilesDir, name: "nope.txt" }))!);
+      assert(abs.kind === "absent", JSON.stringify(abs));
+      const miss = JSON.parse((await client!.call(files.holdId, 7, { path: join(p4FilesDir, "m1/m2") }))!);
+      assert(Array.isArray(miss.missing) && miss.missing.includes("m1") && miss.missing.includes("m2"), JSON.stringify(miss));
+      await client!.callExpectError(files.holdId, 7, { path: join(txtPath, "child") });
+      const tProbe = JSON.parse((await client!.call(files.holdId, 9, { path: txtPath }))!);
+      assert(tProbe.kind === "text" && tProbe.text === "hello probe", JSON.stringify(tProbe));
+      const bProbe = JSON.parse((await client!.call(files.holdId, 9, { path: binPath }))!);
+      assert(bProbe.kind === "download", JSON.stringify(bProbe));
+      await client!.callExpectError(files.holdId, 9, { path: p4FilesDir });
+    });
+
+    await run("181. Files: pi.files.files method 6 mkdir creates nested folder and method 1 lists prefix", async () => {
+      const files = await client!.hold("pi.files.files", { machine: "local" });
+      const created = join(p4FilesDir, "mk-a/mk-b");
+      await client!.call(files.holdId, 6, { path: created });
+      assert(statSync(created).isDirectory());
+      const listed = JSON.parse((await client!.call(files.holdId, 1, { folder: join(p4FilesDir, "mk-a"), prefix: "mk-" }))!);
+      assert(listed.entries.some((e: { name: string }) => e.name === "mk-b"), JSON.stringify(listed));
+    });
+
+    await run("182. Search: search.bookmark reports through=0 before indexing and tracks through after indexing", async () => {
+      const empty = await p4Call("search.bookmark", { session: "p4-s-bm", conversation: 1 });
+      assert(empty.through === 0 && typeof empty.generation === "number", JSON.stringify(empty));
+      await p4Call("search.index_retry", {
+        session: "p4-s-bm",
+        conversation: 1,
+        after: 0,
+        through: 3,
+        entry: 3,
+        role: "user",
+        text: "kumquat bookmark marker",
+        nowMs: 1000,
+      });
+      const bm = await p4Call("search.bookmark", { session: "p4-s-bm", conversation: 1 });
+      assert(bm.through === 3, JSON.stringify(bm));
+    });
+
+    await run("183. Search: search.matches filters by session and role inside SQL before LIMIT", async () => {
+      await p4Call("search.index_retry", { session: "p4-filt-a", conversation: 1, after: 0, through: 1, entry: 1, role: "user", text: "bergamot target one", nowMs: 1000 });
+      await p4Call("search.index_retry", { session: "p4-filt-a", conversation: 1, after: 1, through: 2, entry: 2, role: "assistant", text: "bergamot target two", nowMs: 2000 });
+      await p4Call("search.index_retry", { session: "p4-filt-b", conversation: 1, after: 0, through: 1, entry: 1, role: "user", text: "bergamot target three", nowMs: 3000 });
+      const res = await p4Call("search.matches", { query: "bergamot", session: "p4-filt-a", role: "user", limit: 1 });
+      const hits = res.hits as Array<{ session: string; role: string; snippet: string }>;
+      assert(hits.length === 1 && hits[0].session === "p4-filt-a" && hits[0].role === "user" && hits[0].snippet.includes("one"), JSON.stringify(res));
+    });
+
+    await run("184. Search: search.matches supports offset pagination and empty limit=0", async () => {
+      const p0 = await p4Call("search.matches", { query: "bergamot", offset: 0, limit: 1 });
+      const p1 = await p4Call("search.matches", { query: "bergamot", offset: 1, limit: 1 });
+      const zero = await p4Call("search.matches", { query: "bergamot", offset: 0, limit: 0 });
+      const h0 = (p0.hits as Array<{ entry: number; session: string }>)[0];
+      const h1 = (p1.hits as Array<{ entry: number; session: string }>)[0];
+      assert(h0 && h1 && (h0.session !== h1.session || h0.entry !== h1.entry), JSON.stringify({ p0, p1 }));
+      assert((zero.hits as unknown[]).length === 0, JSON.stringify(zero));
+    });
+
+    await run("185. Search: search.history_search respects strict beforeEntry bound", async () => {
+      const res = await p4Call("search.history_search", { session: "p4-filt-a", conversation: 1, query: "bergamot", beforeEntry: 2, limit: 10 });
+      const hits = res.hits as Array<{ entry: number; snippet: string }>;
+      assert(hits.length === 1 && hits[0].entry === 1 && hits[0].snippet.includes("one"), JSON.stringify(res));
+      assert(res.indexedThrough === 2 && res.more === false, JSON.stringify(res));
+    });
+
+    await run("185b. Search: SQL filter binding resists injection and history_search rejects viewer and cross-workspace callers", async () => {
+      await p4Call("search.index_retry", { session: "p4-o'brien", conversation: 1, after: 0, through: 1, entry: 1, role: "user", text: "bergamot literal quote", nowMs: 3500 });
+      const inj = await p4Call("search.matches", { query: "bergamot", session: "p4-filt-a' OR '1'='1", limit: 10 });
+      assert((inj.hits as unknown[]).length === 0, JSON.stringify(inj));
+      const roleInj = await p4Call("search.matches", { query: "bergamot", role: "user' OR '1'='1", limit: 10 });
+      assert((roleInj.hits as unknown[]).length === 0, JSON.stringify(roleInj));
+      const lit = await p4Call("search.matches", { query: "bergamot", session: "p4-o'brien", role: "user", limit: 10 });
+      assert((lit.hits as Array<{ session: string }>).length === 1 && (lit.hits as Array<{ session: string }>)[0].session === "p4-o'brien", JSON.stringify(lit));
+
+      // Cross-workspace calls with placeId=p4FilesPlaceId cannot read home's p4-filt-a or unbound sessions.
+      const xwsErr1 = await client!.callExpectError(p4ThingsHold, 0, { method: "search.history_search", placeId: p4FilesPlaceId, session: "p4-filt-a", conversation: 1, query: "bergamot", limit: 10 });
+      assert(!xwsErr1.includes("unsupported_method"), `expected authz error, got: ${xwsErr1}`);
+      const xwsErr2 = await client!.callExpectError(p4ThingsHold, 0, { method: "search.history_search", placeId: p4FilesPlaceId, session: "unbound-other-session", conversation: 1, query: "bergamot", limit: 10 });
+      assert(!xwsErr2.includes("unsupported_method"), `expected authz error, got: ${xwsErr2}`);
+
+      // Real viewer sign-in rejected on search.history_search after daemon restart loads roam_place_roles.
+      const viewerSecret = "p4-viewer-tok-" + Date.now();
+      const viewerToken = `si-p4-viewer.${viewerSecret}`;
+      const viewerHash = createHash("sha256").update(viewerSecret).digest("hex");
+      const dbPath = join(dataDir, "server", "store.sqlite");
+      for (const [session, placeId, text, nowMs] of [
+        ["p4-scope-local", p4FilesPlaceId, "nectarine local", 1000],
+        ["p4-scope-other", p4UploadPlaceId, "nectarine other", 2000],
+      ] as const) {
+        await p4Call("search.index_retry", { session, placeId, through: 1, text, nowMs });
+      }
+      const db = new Database(dbPath);
+      const now = Date.now();
+      try {
+        db.run(
+          "INSERT OR REPLACE INTO roam_sign_ins(sign_in,hash,provider,subject,label,kind,person,name,created_at,last_used_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+          ["si-p4-viewer", viewerHash, "local", "viewer", "p4-viewer-ws", "browser", "p4_viewer_person", "Viewer", now, now],
+        );
+        db.run("CREATE TABLE IF NOT EXISTS roam_place_roles (principal TEXT NOT NULL, place_id TEXT NOT NULL, role TEXT NOT NULL, PRIMARY KEY (principal, place_id)) STRICT;");
+        db.run("INSERT OR REPLACE INTO roam_place_roles(principal, place_id, role) VALUES(?, ?, ?)", ["p4_viewer_person", "home", "viewer"]);
+        db.run("INSERT INTO roam_place_roles(principal, place_id, role) VALUES(?, ?, ?)", ["p4_viewer_person", p4FilesPlaceId, "viewer"]);
+      } finally {
+        db.close();
+      }
+      let viewerWs: ChordWsClient | null = null;
+      try {
+        client!.close();
+        client = null;
+        daemon!.proc.kill("SIGKILL");
+        await waitForExit(daemon!.proc, 4000);
+        daemon = await startDaemonWithReadyFd(
+          bin,
+          ["--dir", dataDir, "--home", fakeHome, "--port", "0", "--web-dir", webDir],
+          baseEnv,
+        );
+        client = await ChordWsClient.connect(daemon.port, ownerToken);
+        await client.hello();
+        p4ThingsHold = (await client.holdRaw("things", 1, "0000000000000000", {})).holdId;
+        viewerWs = await ChordWsClient.connect(daemon.port, viewerToken);
+        await viewerWs.hello();
+        const vHold = (await viewerWs.holdRaw("things", 1, "0000000000000000", {})).holdId;
+        const vErr1 = await viewerWs.callExpectError(vHold, 0, { method: "search.history_search", session: "p4-filt-a", conversation: 1, query: "bergamot", limit: 10 });
+        assert(!vErr1.includes("unsupported_method"), `expected viewer authz error, got: ${vErr1}`);
+        const vErr2 = await viewerWs.callExpectError(vHold, 0, { method: "search.history_search", placeId: "home", session: "p4-filt-a", conversation: 1, query: "bergamot", limit: 10 });
+        assert(!vErr2.includes("unsupported_method"), `expected viewer authz error, got: ${vErr2}`);
+        for (const method of ["search.matches", "search.session_search"]) {
+          const result = JSON.parse((await viewerWs.call(vHold, 0, { method, placeId: p4FilesPlaceId, query: "nectarine", limit: 1 }))!) as { hits: Array<{ session: string; snippet: string }> };
+          assert(result.hits.length === 1 && result.hits[0].session === "p4-scope-local" && result.hits[0].snippet.includes("nectarine local"), JSON.stringify(result));
+        }
+      } finally {
+        viewerWs?.close();
+      }
+    });
+
+    await run("185c. Search: retries preserve an existing unassigned session and leave empty requests unbound", async () => {
+      const db = new Database(join(dataDir, "server", "store.sqlite"));
+      try {
+        db.run("INSERT INTO cursors(session, conversation, generation, through) SELECT ?, 1, value, 1 FROM search_meta WHERE key = 'generation'", ["p4-legacy-index"]);
+        const denied = await client!.callExpectError(p4ThingsHold, 0, { method: "search.index_retry", placeId: p4FilesPlaceId, session: "p4-legacy-index", after: 1, through: 2, text: "indexed entry" });
+        assert(denied.includes("session does not belong to the authorized place"), denied);
+        await p4Call("search.index_retry", { placeId: p4FilesPlaceId, session: "p4-empty-retry" });
+        const bindings = db.query("SELECT resource_id FROM roam_resource_places WHERE kind = 'search_session' AND resource_id IN (?, ?)").all("p4-legacy-index", "p4-empty-retry");
+        assert(bindings.length === 0, JSON.stringify(bindings));
+      } finally {
+        db.close();
+      }
+    });
+
+    await run("186. Search: search.delete_session clears indexed messages and bookmark", async () => {
+      await p4Call("search.delete_session", { session: "p4-filt-b" });
+      const miss = await p4Call("search.matches", { query: "bergamot", session: "p4-filt-b", limit: 10 });
+      assert((miss.hits as unknown[]).length === 0, JSON.stringify(miss));
+      const bm = await p4Call("search.bookmark", { session: "p4-filt-b", conversation: 1 });
+      assert(bm.bookmark === null, JSON.stringify(bm));
+    });
+
+    await run("187. Search: search.session_search returns hits for owner and retry_state responds", async () => {
+      const sr = await p4Call("search.session_search", { query: "kumquat", limit: 5 });
+      assert(JSON.stringify(sr.hits).includes("kumquat"), JSON.stringify(sr));
+      const rs = await p4Call("search.retry_state", { session: "p4-s-bm", conversation: 1, nowMs: 1000 });
+      assert(typeof rs.attempts === "number" && typeof rs.pending === "boolean", JSON.stringify(rs));
+    });
+
+    await run("188. Search: CJK tokenization matches indexed CJK text", async () => {
+      await p4Call("search.index_retry", { session: "p4-cjk", conversation: 1, after: 0, through: 1, entry: 1, role: "user", text: "今天天气真好", nowMs: 4000 });
+      const res = await p4Call("search.matches", { query: "天气", limit: 5 });
+      assert(JSON.stringify(res.hits).includes("p4-cjk"), JSON.stringify(res));
+    });
+
+    await run("189. VCS: pi.vcs.review handles unborn git repo with untracked files", async () => {
+      p4Git(p4UnbornRepo, ["init", "-b", "main"]);
+      writeFileSync(join(p4UnbornRepo, "first.txt"), "hello unborn\n");
+      const vcs = await client!.hold("pi.vcs.review", { session: sessionA });
+      const at = { machine: "local", folder: p4UnbornRepo };
+      const stack = JSON.parse((await client!.call(vcs.holdId, 9, { at }))!);
+      assert(stack.kind === "repository" && stack.stack.branch === "main", JSON.stringify(stack));
+      const files = JSON.parse((await client!.call(vcs.holdId, 2, { at, range: { from: "working", to: "working" } }))!);
+      assert(files.files.some((f: { path: string; status: string }) => f.path === "first.txt" && f.status === "added"), JSON.stringify(files));
+    });
+
+    await run("190. VCS: pi.vcs.review reports detached HEAD and binary untracked file", async () => {
+      p4Git(p4DetachedRepo, ["init", "-b", "main"]);
+      writeFileSync(join(p4DetachedRepo, "base.txt"), "base\n");
+      p4Git(p4DetachedRepo, ["add", "base.txt"]);
+      p4Git(p4DetachedRepo, ["commit", "-m", "base"]);
+      p4Git(p4DetachedRepo, ["checkout", "--detach", "HEAD"]);
+      writeFileSync(join(p4DetachedRepo, "img.bin"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
+      const vcs = await client!.hold("pi.vcs.review", { session: sessionA });
+      const at = { machine: "local", folder: p4DetachedRepo };
+      const stack = JSON.parse((await client!.call(vcs.holdId, 9, { at }))!);
+      assert(stack.kind === "repository", JSON.stringify(stack));
+      const files = JSON.parse((await client!.call(vcs.holdId, 2, { at, range: { from: "working", to: "working" } }))!);
+      const img = files.files.find((f: { path: string }) => f.path === "img.bin");
+      assert(img && img.binary === true, JSON.stringify(files));
+    });
+
+    await run("191. VCS: pi.vcs.review groups 100+ untracked files into folders[] and expands them cleanly", async () => {
+      p4Git(p4BigFolderRepo, ["init", "-b", "main"]);
+      const oldDir = join(p4BigFolderRepo, "existing-dir");
+      mkdirSync(oldDir, { recursive: true });
+      writeFileSync(join(oldDir, "base.txt"), "base\n");
+      writeFileSync(join(p4BigFolderRepo, "root.txt"), "root\n");
+      p4Git(p4BigFolderRepo, ["add", "root.txt", "existing-dir/base.txt"]);
+      p4Git(p4BigFolderRepo, ["commit", "-m", "root"]);
+      const vendorDir = join(p4BigFolderRepo, "vendor-gen");
+      mkdirSync(vendorDir, { recursive: true });
+      for (let i = 0; i < 101; i++) {
+        writeFileSync(join(vendorDir, `f-${i}.txt`), `v-${i}\n`);
+        writeFileSync(join(oldDir, `e-${i}.txt`), `e-${i}\n`);
+      }
+      const vcs = await client!.hold("pi.vcs.review", { session: sessionA });
+      const at = { machine: "local", folder: p4BigFolderRepo };
+      const files = JSON.parse((await client!.call(vcs.holdId, 2, { at, range: { from: "working", to: "working" } }))!);
+      assert(Array.isArray(files.folders) && files.folders.some((f: { path: string; files: number }) => f.path === "vendor-gen" && f.files === 101), JSON.stringify(files));
+      assert(!files.folders.some((f: { path: string }) => f.path === "existing-dir"), "pre-existing HEAD folder must not be grouped");
+      assert(!files.files.some((f: { path: string }) => f.path.startsWith("vendor-gen/")), "grouped folder files should be omitted from files[]");
+      assert(files.files.some((f: { path: string }) => f.path === "existing-dir/e-0.txt"), "files under pre-existing HEAD folder should be listed directly");
+
+      // Expand grouped new folder: must return its 101 files and must NOT repeat vendor-gen in folders[].
+      const expanded = JSON.parse((await client!.call(vcs.holdId, 2, { at, range: { from: "working", to: "working" }, folder: "vendor-gen" }))!);
+      assert(Array.isArray(expanded.folders) && !expanded.folders.some((f: { path: string }) => f.path === "vendor-gen"), `expanded looped back vendor-gen: ${JSON.stringify(expanded)}`);
+      assert(Array.isArray(expanded.files) && expanded.files.length === 101, `expected 101 expanded files, got ${expanded.files?.length}`);
+      assert(expanded.files.every((f: { path: string }) => f.path.startsWith("vendor-gen/")), "expanded files should stay under vendor-gen/");
+    });
+
+    await run("192. VCS: pi.vcs.review rejects invalid revision, path traversal, and non-local machine", async () => {
+      const vcs = await client!.hold("pi.vcs.review", { session: sessionA });
+      await client!.callExpectError(vcs.holdId, 9, { at: { machine: "remote", folder: p4DetachedRepo } });
+      await client!.callExpectError(vcs.holdId, 2, { at: { machine: "local", folder: p4DetachedRepo }, range: { from: "bad!", to: "working" } });
+      await client!.callExpectError(vcs.holdId, 4, { at: { machine: "local", folder: p4DetachedRepo }, range: { from: "working", to: "working" }, path: "../../etc/passwd" });
+    });
+
+    await run("193. VCS: pi.vcs.review reports kind=none and git.status returns ok=false on non-git dir", async () => {
+      const vcs = await client!.hold("pi.vcs.review", { session: sessionA });
+      const noneRes = JSON.parse((await client!.call(vcs.holdId, 9, { at: { machine: "local", folder: p4NonGitDir } }))!);
+      assert(noneRes.kind === "none", JSON.stringify(noneRes));
+      const ngId = `ng-${randomUUID().slice(0, 8)}`;
+      await client!.call(p4ThingsHold, 1, { method: "places.create", id: ngId, name: "NonGit", directory: p4NonGitDir });
+      const st = await p4Call("git.status", { placeId: ngId });
+      assert(st.ok === false, JSON.stringify(st));
+    });
+
+    await run("194. Mentions: distinct requestIds increment count and cut_text respects UTF-8 boundaries", async () => {
+      const conv = `conv-p4-${randomUUID().slice(0, 8)}`;
+      const s1 = await p4Call("mentions.submit", { requestId: "r1", conversationId: conv, sender: "owner", text: "first", mentions: "[]" });
+      const s2 = await p4Call("mentions.submit", { requestId: "r2", conversationId: conv, sender: "owner", text: "second", mentions: "[]" });
+      const s2dup = await p4Call("mentions.submit", { requestId: "r2", conversationId: conv, sender: "owner", text: "second", mentions: "[]" });
+      assert(s1.inserted === true && s1.count === 1 && s2.inserted === true && s2.count === 2 && s2dup.inserted === false && s2dup.count === 2, JSON.stringify({ s1, s2, s2dup }));
+      const cut = await p4Call("mentions.cut_text", { text: "αβγδε\nline2\nline3", maxLines: 2, maxBytes: 7 });
+      assert(typeof cut.text === "string" && Number(cut.bytes) <= 7, JSON.stringify(cut));
+    });
+
+    await run("195. Backup: status, list, set_target with escaped quotes, and remove refusal", async () => {
+      const st = await p4Call("backup.status");
+      assert(st.grantedManage === true && st.name === "Backup", JSON.stringify(st));
+      const bt = await p4Call("backup.set_target", { targetId: 't"p4', path: p4BackupDir });
+      assert(bt.ok === true && bt.targetId === 't"p4', JSON.stringify(bt));
+      await client!.callExpectError(p4ThingsHold, 0, { method: "backup.remove" });
+    });
+
+    await run("196. Backup: worker-only upload methods reject person principals", async () => {
+      for (const m of ["backup.session_info", "backup.begin", "backup.append", "backup.finish", "backup.abort"]) {
+        await client!.callExpectError(p4ThingsHold, 0, { method: m, sessionId: sessionA, upload: "u1" });
+      }
+    });
+
+    await run("197. Backup: pause_record/clear, record_commit, server_flush, bookmark, delete_session", async () => {
+      await p4Call("backup.set_data_dir", { dataDir: dataDir });
+      const paused = await p4Call("backup.pause_record");
+      assert(paused.ok === true && Number(paused.since) > 0, JSON.stringify(paused));
+      const cleared = await p4Call("backup.pause_clear");
+      assert(cleared.ok === true, JSON.stringify(cleared));
+      const committed = await p4Call("backup.record_commit");
+      assert(committed.ok === true && Number(committed.seq) >= 1, JSON.stringify(committed));
+      const bm = await p4Call("backup.bookmark", { targetId: 't"p4', name: "p4-sess" });
+      assert(bm.ok === true && typeof bm.syncedHead === "number", JSON.stringify(bm));
+      const del = await p4Call("backup.delete_session", { sessionId: "p4-ghost-sess" });
+      assert(del.ok === true, JSON.stringify(del));
+    });
+
+    await run("198. Docs: web document save distinguishes SQL error from revision conflict live", async () => {
+      const docId = `doc-p4-sql-${randomUUID().slice(0, 8)}`;
+      await p4Call("docs.agent.create", { docId, workspaceId: projectId, name: "P4 SQL Doc", markdown: "# Initial" });
+      const docHold = await client!.hold("pi.markdown-documents.document", { thing: docId });
+      const staleErr = await client!.callExpectError(docHold.holdId, 3, { expectedRevision: 99, markdown: "# Stale" });
+      assert(staleErr.includes("revision conflict"), `expected revision conflict, got: ${staleErr}`);
+      const db = new Database(join(dataDir, "server", "store.sqlite"));
+      try {
+        db.exec("CREATE TRIGGER trig_p4_doc_fail BEFORE UPDATE ON roam_agent_docs WHEN NEW.doc_id = '" + docId + "' BEGIN SELECT RAISE(ABORT, 'simulated disk error'); END;");
+        const sqlErr = await client!.callExpectError(docHold.holdId, 3, { expectedRevision: 1, markdown: "# Fail" });
+        assert(sqlErr.includes("Could not write document") && !sqlErr.includes("revision conflict"), `SQL error misclassified: ${sqlErr}`);
+      } finally {
+        db.exec("DROP TRIGGER IF EXISTS trig_p4_doc_fail;");
+        db.close();
+      }
+      const okWrite = await client!.call(docHold.holdId, 3, { expectedRevision: 1, markdown: "# Saved" });
+      assert(okWrite === null || okWrite === "null", `expected null after trigger dropped, got ${okWrite}`);
+    });
+
+    await run("199. VCS: pi.vcs.review full=true returns full file context", async () => {
+      const fullRepo = join(wsBase, "p4-fullctx");
+      mkdirSync(fullRepo, { recursive: true });
+      p4Git(fullRepo, ["init", "-b", "main"]);
+      const lines = Array.from({ length: 20 }, (_, i) => `line-${i + 1}`);
+      writeFileSync(join(fullRepo, "ctx.txt"), lines.join("\n") + "\n");
+      p4Git(fullRepo, ["add", "ctx.txt"]);
+      p4Git(fullRepo, ["commit", "-m", "ctx"]);
+      lines[19] = "line-20-changed";
+      writeFileSync(join(fullRepo, "ctx.txt"), lines.join("\n") + "\n");
+      const vcs = await client!.hold("pi.vcs.review", { session: sessionA });
+      const at = { machine: "local", folder: fullRepo };
+      const shortPatch = JSON.parse((await client!.call(vcs.holdId, 4, { at, range: { from: "working", to: "working" }, path: "ctx.txt", full: false }))!);
+      const fullPatch = JSON.parse((await client!.call(vcs.holdId, 4, { at, range: { from: "working", to: "working" }, path: "ctx.txt", full: true }))!);
+      assert(!shortPatch.text.includes("line-1\n") && fullPatch.text.includes("line-1\n"), JSON.stringify({ shortPatch, fullPatch }));
+    });
+
     await run("71. POST /_pi-roam/sign-out revokes token (204) & closes active WS", async () => {
       const so = await fetch(`http://127.0.0.1:${daemon!.port}/_pi-roam/sign-out`, {
         method: "POST",

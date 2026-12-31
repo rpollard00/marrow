@@ -313,7 +313,7 @@ pub fn files_read_for_principal(
             fail FilesPluginError.Forbidden { status: 403u16, message: "outsideFolders" }
         }
     }
-    let bytes = match (try std.sys.Fs.read(canon)).ok() {
+    let bytes = match (try std.sys.Fs.read_regular_bounded_nofollow(canon, 4_194_304u64)).ok() {
         .Some(b) => b
         .None => fail FilesPluginError.NotFound { status: 404u16, message: "cannot read file" }
     }
@@ -584,37 +584,93 @@ pub fn files_flush_dir_checked(dir_path: str) -> Option<str>
     .None
 }
 
-/// Writes `content` to a temp file in `folder`, atomically renames it to `name`,
-/// and flushes the directory. Records a warning (without failing the landed write)
-/// if flushing the directory is unavailable or fails (`#2406`).
+priv fn fp_has_bad_path_chars(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) < 32u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn fp_has_dotdot_segment(path: str) -> bool {
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        if parts[i] == ".." {
+            return true
+        }
+    }
+    false
+}
+
+/// Writes `content` to a unique temp file inside `folder` via `openat(O_CREAT|O_EXCL|O_NOFOLLOW)`
+/// on an `O_DIRECTORY|O_NOFOLLOW` descriptor, atomically renames it to `name`, always unlinks
+/// the temp file on any write/fsync/close/rename error, and flushes the directory.
+/// Records a warning (without failing the landed write) if flushing the directory fails (`#2406`).
 pub fn files_upload_land_atomic(
     folder: str,
     name: str,
     content: str,
 ) -> FilesUploadLandResult
-    needs { std.sys.Fs, RoamNetFfi }
+    needs { RoamNetFfi }
     fails { FilesPluginError }
 {
-    if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\\") {
+    if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\\") || fp_has_bad_path_chars(name) {
         fail FilesPluginError.Invalid { message: "invalid upload filename" }
     }
-    let tmp_name = ".upload-tmp-$name"
-    let tmp_path = std.path.join(folder, tmp_name)
+    if folder.is_empty() || !folder.starts_with("/") || fp_has_bad_path_chars(folder) || fp_has_dotdot_segment(folder) {
+        fail FilesPluginError.Invalid { message: "invalid upload folder" }
+    }
+    let tmp_name = ".upload-tmp-${RoamNetFfi.getpid()}-${RoamNetFfi.monotonic_ns()}"
     let dest_path = std.path.join(folder, name)
-    match try std.sys.Fs.write(tmp_path, std.bytes.of_str(content)) {
-        .Ok(_) => ()
-        .Err(e) => fail FilesPluginError.Io { message: "write temp failed: $e" }
+    let flush_errno: Vec<i32> = [0]
+    let rc = RoamNetFfi.write_file_exclusive_at(
+        std.bytes.of_str(folder).view_of(),
+        std.bytes.of_str(tmp_name).view_of(),
+        std.bytes.of_str(name).view_of(),
+        std.bytes.of_str(content).view_of(),
+        0o644u32,
+        mut flush_errno.items.slice_mut(0u64, 1u64),
+    )
+    if rc < 0 {
+        let code = net_errno(rc)
+        fail FilesPluginError.Io { message: "upload write failed (errno $code)" }
     }
-    if posix_rename(tmp_path, dest_path) != 0 {
-        let _ = (try std.sys.Fs.remove(tmp_path)).ok()
-        fail FilesPluginError.Io { message: "rename failed" }
+    let warn: Option<str> = if flush_errno[0] < 0 {
+        .Some("dir $folder was not flushed (errno ${net_errno(flush_errno[0])})")
+    } else {
+        .None
     }
-    let warn = files_flush_dir_checked(folder)
     FilesUploadLandResult {
         landed_path: dest_path,
         size: content.len(),
         flush_warning: warn,
     }
+}
+
+/// Checks the path against the authorized place root. The native writer opens
+/// each directory component without following symlinks.
+pub fn files_upload_land_confined(
+    place_root: str,
+    folder: str,
+    name: str,
+    content: str,
+) -> FilesUploadLandResult
+    needs { RoamNetFfi }
+    fails { FilesPluginError }
+{
+    if folder.is_empty() || !folder.starts_with("/") || fp_has_bad_path_chars(folder) || fp_has_dotdot_segment(folder) {
+        fail FilesPluginError.Invalid { message: "invalid upload folder" }
+    }
+    if !place_root.starts_with("/") || fp_has_bad_path_chars(place_root) || fp_has_dotdot_segment(place_root) {
+        fail FilesPluginError.Forbidden { status: 403u16, message: "no authorized upload root" }
+    }
+    let root = std.path.normalize(place_root)
+    let normalized = std.path.normalize(folder)
+    if root != "/" && normalized != root && !normalized.starts_with("$root/") {
+        fail FilesPluginError.Forbidden { status: 403u16, message: "outsideFolders" }
+    }
+    files_upload_land_atomic(normalized, name, content)?
 }
 
 /// Completes a directory listing within a deadline; returns `partial: true` if deadline exceeded (`#2125`).
@@ -847,6 +903,7 @@ pub fn files_plugin_dispatch_json(
     principal_id: str,
     args_json: str,
     now_ms: i64,
+    place_root: Option<str>,
 ) -> str
     needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs, RoamNetFfi }
     fails { FilesPluginError }
@@ -901,9 +958,26 @@ pub fn files_plugin_dispatch_json(
     if method == "files.search_bounded" {
         let folder = fp_json_str(args_json, "folder") ?? ""
         let query = fp_json_str(args_json, "query") ?? ""
+        let max_entries = FILES_SEARCH_MAX_ENTRIES
+        let deadline_ms: u64 = 0u64
+        if (try std.json.decode<std.json.Value>(args_json.trim())).ok() is .Some(.Object { keys, values }) {
+            for i in 0..keys.len() {
+                if keys[i] == "maxEntries" {
+                    if values[i] is .Number { value: n } {
+                        let pv_opt: Option<u64> = try std.num.parse_u64(n.text)
+                        if pv_opt is .Some(pv) && pv > 0u64 && pv < max_entries { max_entries = pv }
+                    }
+                } else if keys[i] == "deadlineMs" {
+                    if values[i] is .Number { value: n } {
+                        let pv_opt: Option<u64> = try std.num.parse_u64(n.text)
+                        if pv_opt is .Some(pv) { deadline_ms = pv }
+                    }
+                }
+            }
+        }
         let cf = std.sync.Shared.new_atomic<bool>(false)
         defer std.sync.Shared.release_atomic(move cf)
-        let res = files_bounded_search_cancellable(folder, query, FILES_SEARCH_MAX_ENTRIES, 0u64, cf)?
+        let res = files_bounded_search_cancellable(folder, query, max_entries, deadline_ms, cf)?
         let out = "{\"partial\":${res.partial},\"entries_read\":${res.entries_read},\"files\":["
         for i in 0..res.files.len() {
             if i > 0u64 { out = "$out," }
@@ -967,7 +1041,8 @@ pub fn files_plugin_dispatch_json(
         let folder = fp_json_str(args_json, "folder") ?? ""
         let name = fp_json_str(args_json, "name") ?? ""
         let content = fp_json_str(args_json, "content") ?? ""
-        let res = files_upload_land_atomic(folder, name, content)?
+        let root = place_root ?? fail FilesPluginError.Forbidden { status: 403u16, message: "no authorized upload root" }
+        let res = files_upload_land_confined(root, folder, name, content)?
         return "{\"path\":\"${fp_json_escape(res.landed_path)}\",\"size\":${res.size}}"
     }
     if method == "files.mention_expand" {

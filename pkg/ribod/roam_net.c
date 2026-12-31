@@ -89,7 +89,7 @@ static uint64_t monotonic_ms_now(void) {
 }
 
 static int32_t copy_c_path(const uint8_t *src, uint64_t len, char *dst, size_t cap) {
-    if (!src || len == 0u || len + 1u > (uint64_t)cap) return -EINVAL;
+    if (!src || !dst || len == 0u || len >= cap) return -EINVAL;
     if (memchr(src, '\0', (size_t)len) != nullptr) return -EINVAL;
     memcpy(dst, src, (size_t)len);
     dst[len] = '\0';
@@ -731,6 +731,131 @@ int32_t bp_roam_net_write_file_atomic(
     (void)close(dir_fd);
     if (s_rc != 0) return -s_err;
 
+    return 0;
+}
+
+/* Walk the absolute path from a pinned root, rejecting symlinks at every step. */
+static int open_upload_directory(char *path) {
+    if (path[0] != '/') return -EINVAL;
+    const int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    int fd = open("/", flags);
+    if (fd < 0) return -errno;
+
+    char *next = nullptr;
+    for (char *component = strtok_r(path, "/", &next); component;
+         component = strtok_r(nullptr, "/", &next)) {
+        if (strcmp(component, ".") == 0) continue;
+        if (strcmp(component, "..") == 0) {
+            (void)close(fd);
+            return -EINVAL;
+        }
+        int child = openat(fd, component, flags);
+        int err = errno;
+        (void)close(fd);
+        if (child < 0) return -err;
+        fd = child;
+    }
+    return fd;
+}
+
+int32_t bp_roam_net_write_file_exclusive_at(
+    const uint8_t *dir_ptr,
+    uint64_t dir_len,
+    const uint8_t *tmp_ptr,
+    uint64_t tmp_len,
+    const uint8_t *name_ptr,
+    uint64_t name_len,
+    const uint8_t *data,
+    uint64_t data_len,
+    uint32_t mode,
+    int32_t *out_flush_errno
+) {
+    if (out_flush_errno) *out_flush_errno = 0;
+    if (!data && data_len > 0u) return -EINVAL;
+    char dir_path[4096];
+    char tmp_name[256];
+    char final_name[256];
+    int32_t rc = copy_c_path(dir_ptr, dir_len, dir_path, sizeof(dir_path));
+    if (rc < 0) return rc;
+    rc = copy_c_path(tmp_ptr, tmp_len, tmp_name, sizeof(tmp_name));
+    if (rc < 0) return rc;
+    rc = copy_c_path(name_ptr, name_len, final_name, sizeof(final_name));
+    if (rc < 0) return rc;
+    if (strchr(tmp_name, '/') != nullptr || strchr(tmp_name, '\\') != nullptr
+        || strcmp(tmp_name, ".") == 0 || strcmp(tmp_name, "..") == 0) {
+        return -EINVAL;
+    }
+    if (strchr(final_name, '/') != nullptr || strchr(final_name, '\\') != nullptr
+        || strcmp(final_name, ".") == 0 || strcmp(final_name, "..") == 0) {
+        return -EINVAL;
+    }
+
+    int dir_fd = open_upload_directory(dir_path);
+    if (dir_fd < 0) return dir_fd;
+
+    struct stat dst;
+    if (fstatat(dir_fd, final_name, &dst, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (S_ISLNK(dst.st_mode)) {
+            (void)close(dir_fd);
+            return -ELOOP;
+        }
+        if (S_ISDIR(dst.st_mode)) {
+            (void)close(dir_fd);
+            return -EISDIR;
+        }
+    } else if (errno != ENOENT) {
+        int err = errno;
+        (void)close(dir_fd);
+        return -err;
+    }
+
+    int fd = openat(dir_fd, tmp_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, (mode_t)(mode & 0777u));
+    if (fd < 0) {
+        int err = errno;
+        (void)close(dir_fd);
+        return -err;
+    }
+
+    uint64_t written = 0u;
+    while (written < data_len) {
+        ssize_t w = write(fd, data + written, (size_t)(data_len - written));
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            int err = errno;
+            (void)close(fd);
+            (void)unlinkat(dir_fd, tmp_name, 0);
+            (void)close(dir_fd);
+            return -err;
+        }
+        written += (uint64_t)w;
+    }
+
+    if (fsync(fd) != 0) {
+        int err = errno;
+        (void)close(fd);
+        (void)unlinkat(dir_fd, tmp_name, 0);
+        (void)close(dir_fd);
+        return -err;
+    }
+
+    if (close(fd) != 0) {
+        int err = errno;
+        (void)unlinkat(dir_fd, tmp_name, 0);
+        (void)close(dir_fd);
+        return -err;
+    }
+
+    if (renameat(dir_fd, tmp_name, dir_fd, final_name) != 0) {
+        int err = errno;
+        (void)unlinkat(dir_fd, tmp_name, 0);
+        (void)close(dir_fd);
+        return -err;
+    }
+
+    if (fsync(dir_fd) != 0 && out_flush_errno) {
+        *out_flush_errno = -errno;
+    }
+    (void)close(dir_fd);
     return 0;
 }
 
