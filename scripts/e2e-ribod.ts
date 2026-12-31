@@ -1144,7 +1144,7 @@ function spawnWithReadyPipe(
   // stderr, and exec keeps the child PID equal to the reported daemon PID.
   const child: ChildProcess = spawn(
     "/bin/bash", ["-c", 'exec 3>&1 1>&2; exec "$@"', "ribod-ready", program, ...args],
-    { env: options.env, stdio: options.stdio.slice(0, 3) },
+    { cwd: tmpdir(), env: options.env, stdio: options.stdio.slice(0, 3) },
   );
   child.stdio[3] = child.stdout;
   return child;

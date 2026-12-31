@@ -2254,7 +2254,7 @@ async function batchFour() {
     const bytes = await packRelease(fixture, { direct: true });
     await withTarball(bytes, async (url, requests) => {
       const result = ok(await cli(updateArgs(url)));
-      assert(result.startsWith(`Updated Marrow to ${newRelease} (${join(versions, newRelease)}).\n`), result);
+      assert.equal(result, `Updated Marrow to ${newRelease} (${join(versions, newRelease)}).`);
       assert.deepEqual(requests, [`GET ${manifestPath}`, `GET ${archivePath}`]);
     });
     assertPublished(fixture, newRelease);
