@@ -18,12 +18,16 @@ import { dlopen, FFIType } from "bun:ffi";
 import {
   appendFileSync,
   chmodSync,
+  closeSync,
+  constants,
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   readlinkSync,
+  readdirSync,
   rmSync,
   symlinkSync,
   truncateSync,
@@ -1069,7 +1073,11 @@ async function runRpcAbortToolScenario(
   env: IsolatedEnv,
   mock: ReturnType<typeof createMockOpenAIServer>,
   toolCall: ToolCallSpec,
-  afterStartDelayMs: number,
+  afterStart: number | {
+    beforeAbort: (pid: number) => Promise<void>;
+    afterAbort: () => void;
+    afterEnd?: (pid: number) => void;
+  },
 ): Promise<{ toolEnd: Record<string, unknown>; text: string; abortMs: number }> {
   mock.reset();
   mock.setTurns([{ toolCalls: [toolCall] }, { text: "AFTER_ABORT" }]);
@@ -1108,15 +1116,31 @@ async function runRpcAbortToolScenario(
       await new Promise((res) => setTimeout(res, 2));
     }
     assert(sawStart, `tool_execution_start for ${toolCall.name} never arrived (${lines.length} lines)`);
-    if (afterStartDelayMs > 0) {
-      await new Promise((res) => setTimeout(res, afterStartDelayMs));
+    if (typeof afterStart === "number") {
+      if (afterStart > 0) {
+        await new Promise((res) => setTimeout(res, afterStart));
+      }
+    } else {
+      await afterStart.beforeAbort(proc.pid);
     }
     const tAbort = performance.now();
     proc.stdin.write(JSON.stringify({ id: "ab1", type: "abort" }) + "\n");
+    if (typeof afterStart !== "number") {
+      await waitForFixture(() => lines.some((line) =>
+        line.includes('"id":"ab1"') && line.includes('"success":true')
+      ), "abort acknowledgement");
+      assert(!lines.some((line) => line.includes('"type":"tool_execution_end"')),
+        "tool settled before its pending filesystem operation");
+      afterStart.afterAbort();
+    }
     const endDeadline = performance.now() + 8000;
     while (performance.now() < endDeadline) {
       if (lines.some((l) => l.includes('"type":"agent_end"'))) break;
       await new Promise((res) => setTimeout(res, 15));
+    }
+    if (typeof afterStart !== "number" && afterStart.afterEnd) {
+      assert(lines.some((line) => line.includes('"type":"agent_end"')), "aborted turn did not settle");
+      afterStart.afterEnd(proc.pid);
     }
     const abortMs = Math.round(performance.now() - tAbort);
     proc.stdin.end();
@@ -1141,6 +1165,118 @@ async function runRpcAbortToolScenario(
     }
     if (!readDone) {
       await Promise.race([proc.exited, new Promise((res) => setTimeout(res, 500))]);
+    }
+  }
+}
+
+async function waitForFixture(ready: () => boolean, name: string): Promise<void> {
+  const deadline = performance.now() + 4000;
+  while (performance.now() < deadline) {
+    if (ready()) return;
+    await Bun.sleep(5);
+  }
+  throw new Error(`timed out waiting for ${name}`);
+}
+
+// Pause one real filesystem operation so another process can act at a known
+// point in the tool call. The fixture still delegates each operation to libc.
+function pauseFileOperation(env: IsolatedEnv, operation: "rename" | "pread", target: string) {
+  const source = join(env.cwd, "pause-io.c");
+  const library = join(env.cwd, "pause-io.so");
+  const started = join(env.cwd, "io-started");
+  const release = join(env.cwd, "release-io");
+  const laterRead = join(env.cwd, "later-read");
+  writeFileSync(source, String.raw`
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int is_target(const char *path) {
+    const char *target = getenv("MITO_TEST_IO_TARGET");
+    const char *base = strrchr(path, '/');
+    return target != NULL && strcmp(base == NULL ? path : base + 1, target) == 0;
+}
+
+static int wait_for_release(void) {
+    int fd = open(getenv("MITO_TEST_IO_STARTED"), O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0)
+        return errno == EEXIST ? 0 : -1;
+    close(fd);
+
+    for (int i = 0; i < 2500; i++) {
+        if (access(getenv("MITO_TEST_IO_RELEASE"), F_OK) == 0)
+            return 0;
+        usleep(2000);
+    }
+    errno = ETIMEDOUT;
+    return -1;
+}
+
+static int pause_rename(const char *to) {
+    const char *kind = getenv("MITO_TEST_IO_KIND");
+    return kind != NULL && strcmp(kind, "rename") == 0 && is_target(to) ? wait_for_release() : 0;
+}
+
+int rename(const char *from, const char *to) {
+    int (*real_rename)(const char *, const char *) = dlsym(RTLD_NEXT, "rename");
+    return pause_rename(to) == 0 ? real_rename(from, to) : -1;
+}
+
+int renameat(int from_fd, const char *from, int to_fd, const char *to) {
+    int (*real_renameat)(int, const char *, int, const char *) = dlsym(RTLD_NEXT, "renameat");
+    return pause_rename(to) == 0 ? real_renameat(from_fd, from, to_fd, to) : -1;
+}
+
+ssize_t pread(int fd, void *buf, size_t size, off_t offset) {
+    ssize_t (*real_pread)(int, void *, size_t, off_t) = dlsym(RTLD_NEXT, "pread");
+    const char *kind = getenv("MITO_TEST_IO_KIND");
+    if (offset >= 65536 && kind != NULL && strcmp(kind, "pread") == 0) {
+        char link[64], file[4096];
+        snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+        ssize_t length = readlink(link, file, sizeof(file) - 1);
+        if (length >= 0) {
+            file[length] = '\0';
+            if (is_target(file)) {
+                if (offset == 65536 && wait_for_release() != 0)
+                    return -1;
+                if (offset > 65536) {
+                    int marker = open(getenv("MITO_TEST_IO_LATER_READ"), O_WRONLY | O_CREAT, 0600);
+                    if (marker >= 0)
+                        close(marker);
+                }
+            }
+        }
+    }
+    return real_pread(fd, buf, size, offset);
+}
+`);
+  const build = Bun.spawnSync(["clang", "-shared", "-fPIC", source, "-o", library, "-ldl"]);
+  assert(build.exitCode === 0, build.stderr.toString());
+  env.env.LD_PRELOAD = library;
+  env.env.MITO_TEST_IO_KIND = operation;
+  env.env.MITO_TEST_IO_TARGET = target;
+  env.env.MITO_TEST_IO_STARTED = started;
+  env.env.MITO_TEST_IO_RELEASE = release;
+  env.env.MITO_TEST_IO_LATER_READ = laterRead;
+  return {
+    beforeAbort: () => waitForFixture(() => existsSync(started), operation),
+    afterAbort: () => writeFileSync(release, ""),
+    assertNoLaterRead: () => assert(!existsSync(laterRead), "read consumed another chunk after cancellation"),
+  };
+}
+
+function assertFileClosed(pid: number, path: string): void {
+  const descriptors = `/proc/${pid}/fd`;
+  for (const fd of readdirSync(descriptors)) {
+    try {
+      assert(readlinkSync(join(descriptors, fd)) !== path, "aborted read leaked its file descriptor");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     }
   }
 }
@@ -4020,6 +4156,25 @@ async function main() {
       return "a continuation opens the file again and sees the new line";
     });
 
+    await runScenario("read.ignores_append_after_stream_open", async (env) => {
+      const path = "append-during-read.txt";
+      const file = join(env.cwd, path);
+      writeFileSync(file, "head\n" + "x".repeat(200_000));
+      const gate = pauseFileOperation(env, "pread", path);
+      const running = invoke(env, "read", { path, limit: 1 });
+      await Promise.all([running, (async () => {
+        try {
+          await gate.beforeAbort();
+          appendFileSync(file, "\nadded");
+        } finally {
+          gate.afterAbort();
+        }
+      })()]);
+      const { event, text } = await running;
+      assert(event.isError === false && text === "head\n\n[1 more lines in file. Use offset=2 to continue.]", text);
+      return "stream read stopped at the size observed when the file was opened";
+    });
+
     await runScenario("read.stream_whole_and_slice", async (env) => {
       const path = "rows.txt";
       const rows = Array.from({ length: 3000 }, (_, i) => i + " " + "w".repeat(i % 40));
@@ -4118,7 +4273,10 @@ async function main() {
       const { text, event, details } = await invoke(env, "bash", { command });
       assert(event.isError === true && text.startsWith("before") && text.includes("Command exited with code 143"), text);
       assert(!details?.truncation && !details?.fullOutputPath, "short output marked truncated");
-      return "external SIGTERM reported as 128 + 15";
+      const killed = await invoke(env, "bash", { command: "kill -KILL $$" });
+      assert(killed.event.isError === true && killed.text === "(no output)\n\nCommand exited with code 137", killed.text);
+      assert(!killed.details?.truncation && !killed.details?.fullOutputPath, "SIGKILL output marked truncated");
+      return "externally delivered SIGTERM and SIGKILL reported as 128 plus the signal number";
     });
 
     for (const name of ["read", "edit", "grep", "find", "ls"]) {
@@ -4329,6 +4487,65 @@ async function main() {
       return "cancelled streaming read in " + abortMs + "ms";
     });
 
+    await runScenario("read.abort_during_pending_chunk_rpc", async (env) => {
+      const path = "large.txt";
+      const file = join(env.cwd, path);
+      writeFileSync(file, "");
+      truncateSync(file, 200 * 1024 * 1024);
+      const gate = pauseFileOperation(env, "pread", path);
+      const { toolEnd, text, abortMs } = await runRpcAbortToolScenario(bin, env, mock,
+        { id: "cancel_read", name: "read", args: { path } }, {
+          ...gate,
+          afterEnd: (pid) => assertFileClosed(pid, file),
+        });
+      gate.assertNoLaterRead();
+      assert(toolEnd.isError === true && text.includes("Operation aborted") && abortMs < 5000, text);
+      return "cancelled streaming read in " + abortMs + "ms";
+    });
+
+    await runScenario("read.abort_while_opening_file", async (env) => {
+      const path = "read-pipe";
+      const fifo = join(env.cwd, path);
+      const created = Bun.spawnSync(["mkfifo", fifo]);
+      assert(created.exitCode === 0, created.stderr.toString());
+      const { toolEnd, text } = await runRpcAbortToolScenario(
+        bin, env, mock, { id: "cancel_open", name: "read", args: { path } }, {
+          beforeAbort: (pid) => waitForFixture(() => {
+            const tasks = `/proc/${pid}/task`;
+            return readdirSync(tasks).some((tid) => {
+              try {
+                return readFileSync(join(tasks, tid, "wchan"), "utf8").trim() === "wait_for_partner";
+              } catch (err) {
+                if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+                return false;
+              }
+            });
+          }, "read blocked in FIFO open"),
+          afterAbort: () => closeSync(openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK)),
+          afterEnd: (pid) => assertFileClosed(pid, fifo),
+        },
+      );
+      assert(toolEnd.isError === true && text === "Operation aborted", text);
+      return "abort during open closed the descriptor and let the RPC turn settle";
+    });
+
+    for (const name of ["write", "edit"]) {
+      await runScenario(`${name}.abort_during_atomic_write`, async (env) => {
+        const path = "mito-abort-target.txt";
+        const file = join(env.cwd, path);
+        writeFileSync(file, "before\n");
+        const args = name === "write"
+          ? { path, content: "after\n" }
+          : { path, edits: [{ oldText: "before", newText: "after" }] };
+        const { toolEnd, text } = await runRpcAbortToolScenario(
+          bin, env, mock, { id: "cancel_mutation", name, args }, pauseFileOperation(env, "rename", path),
+        );
+        assert(toolEnd.isError === true && text === "Operation aborted", text);
+        assert(readFileSync(file, "utf8") === "after\n", "in-flight write did not settle");
+        return "atomic write settled before the abort result";
+      });
+    }
+
     // The image signature only identifies a candidate. Verify what actually
     // reaches the next model request, including the decoded payload size.
     for (const [label, input, mime] of [
@@ -4404,6 +4621,15 @@ async function main() {
     await runScenario("bash.flush_incomplete_utf8_at_eof", async (env) => {
       const { text } = await invoke(env, "bash", { command: "printf 'end\\360\\237\\230'" });
       assert(text === "end\uFFFD", JSON.stringify(text));
+      return text;
+    });
+
+    await runScenario("bash.flush_incomplete_utf8_on_both_streams_at_eof", async (env) => {
+      const { text, event, details } = await invoke(env, "bash", {
+        command: "printf 'end\\342'; printf '\\360\\237\\230' >&2",
+      });
+      assert(event.isError === false && text === "end\uFFFD\uFFFD", JSON.stringify(text));
+      assert(!details?.truncation && !details?.fullOutputPath, JSON.stringify(details));
       return text;
     });
 
@@ -4960,6 +5186,46 @@ async function main() {
       return "51199 decoded bytes under 50KB cap left untruncated";
     });
 
+    await runScenario("bash.short_output_with_newline_has_no_truncation", async (env) => {
+      const { event, text, details } = await invoke(env, "bash", { command: "echo done" });
+      assert(event.isError === false && text === "done\n", JSON.stringify(text));
+      assert(!details?.truncation && !details?.fullOutputPath, JSON.stringify(details));
+      return "short stdout, including its newline, passed through without a spill";
+    });
+
+    await runScenario("rpc_bash.short_result_has_no_truncation", async (env) => {
+      const proc = Bun.spawn(
+        [bin, "--provider", "local", "--model", "mock-model", "--no-session", "--mode", "rpc"],
+        { cwd: env.cwd, env: env.env, stdin: "pipe", stdout: "pipe", stderr: "inherit" },
+      );
+      const timer = setTimeout(() => proc.kill("SIGKILL"), 8000);
+      try {
+        proc.stdin.write(JSON.stringify({ id: "short-bash", type: "bash", command: "echo done" }) + "\n");
+        let pending = "";
+        let sawResult = false;
+        for await (const chunk of proc.stdout.pipeThrough(new TextDecoderStream())) {
+          const lines = (pending + chunk).split("\n");
+          pending = lines.pop() ?? "";
+          for (const line of lines) {
+            const response = JSON.parse(line);
+            if (response.type !== "response" || response.id !== "short-bash") continue;
+            assert(response.success === true, line);
+            const { output, exitCode, cancelled, truncated, fullOutputPath } = response.data;
+            assert(output === "done\n" && exitCode === 0 && cancelled === false, line);
+            assert(truncated === false && fullOutputPath === undefined, line);
+            sawResult = true;
+            proc.stdin.end();
+          }
+        }
+        assert(sawResult && await proc.exited === 0, "short RPC bash result was missing or RPC failed to shut down");
+        return "short user-shell output passed through without a spill";
+      } finally {
+        clearTimeout(timer);
+        proc.kill("SIGKILL");
+        await proc.exited;
+      }
+    });
+
     await runScenario("find.absolute_pattern_under_root_stripped", async (env) => {
       mkdirSync(join(env.cwd, "src", "sub"), { recursive: true });
       writeFileSync(join(env.cwd, "src", "a.txt"), "", "utf8");
@@ -5173,6 +5439,12 @@ async function main() {
       assert(event.isError === false && firstLine === "etc/", text);
       assert(!firstLine.includes("//"), `double slash leaked: ${firstLine}`);
       return "root directory result has one trailing slash";
+    });
+
+    await runScenario("find.6104_root_glob_file_and_directory", async (env) => {
+      const { event, text } = await invoke(env, "find", { pattern: "{etc,etc/passwd}", path: "/", limit: 2 });
+      assert(event.isError === false && text.split("\n").sort().join("\n") === "etc/\netc/passwd", text);
+      return "one glob relative to / returned a directory and its file";
     });
 
     await runScenario("find.6104_posix_backslash_filename_preserved", async (env) => {
