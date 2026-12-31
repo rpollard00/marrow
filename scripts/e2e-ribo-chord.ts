@@ -1793,6 +1793,703 @@ async function main() {
       await runBloodTest("R31 consumer rejects matched zero-segment flags-3 Result",
         "matched zero-segment segmented Result rejection");
     });
+    // The runner owns a same-UID chord.sock connection. The worker carries
+    // origins over a separate authenticated WebSocket, as Unix IPC is direct.
+    async function command(name: string) {
+      const socket = createConnection(join(dirs.data, "server.sock"));
+      try {
+        await within(once(socket, "connect"), "command connect");
+        socket.write(JSON.stringify({ kind: "command", name }) + "\n");
+        let answer = "";
+        while (!answer.includes("\n")) {
+          const [chunk] = await within(once(socket, "data"), name);
+          answer += chunk.toString();
+        }
+        return JSON.parse(answer.split("\n")[0]);
+      } finally {
+        socket.destroy();
+      }
+    }
+    const ticketContract: Contract = ["chord.relay.ticket", 1, PLACES[2]];
+    const relayDb = new Database(join(dirs.data, "server/store.sqlite"));
+    relayDb.run("PRAGMA busy_timeout=4000");
+    function seedSession(session: string, admitted = true) {
+      relayDb.run("INSERT INTO rs_workspaces(id,kind,name,parent_id) VALUES(?,'pi.sessions.session',?,'home')", [session, session]);
+      relayDb.run("INSERT INTO rs_agents(agent_thing_id,session_id) VALUES(?,?)", [`agent-${session}`, session]);
+      setAccess(session, admitted);
+    }
+    function setAccess(session: string, admitted: boolean) {
+      relayDb.run("INSERT OR REPLACE INTO rs_roles(scope_id,party_key,role) VALUES(?,'person:owner',?)",
+        [`agent-${session}`, admitted ? "viewer" : "none"]);
+    }
+    async function issueTicket(session?: string) {
+      const runner = await local();
+      runner.send(hold(1, ticketContract, session ? { kind: "worker", session } : { kind: "parent" }));
+      const ticket = (await runner.bound(1)).members.get(0);
+      ok(typeof ticket === "string" && ticket.length >= 32);
+      return ticket;
+    }
+    async function attach(ticket: string) {
+      const socket = new WebSocket(`ws://127.0.0.1:${port}/chord`, {
+        protocols: ["pi-roam", `pi.token.${token}`],
+        headers: { Origin: `http://127.0.0.1:${port}`, "X-Pi-Relay-Ticket": ticket },
+      } as unknown as string[]);
+      socket.binaryType = "arraybuffer";
+      const inbox = new Inbox();
+      socket.onmessage = event => inbox.push({ type: IPC.wire, body: Buffer.from(event.data as ArrayBuffer) });
+      const ended = new Promise<void>(done => { socket.onclose = () => { inbox.close(); done(); }; });
+      const peer = new Peer(inbox, body => socket.send(body), () => socket.close(), ended);
+      peers.add(peer);
+      await within(new Promise<void>((done, fail) => {
+        socket.onopen = () => done();
+        socket.onerror = () => fail(new Error("peer rejected"));
+      }), "worker registration");
+      const incarnation = randomUUID();
+      peer.send(wire(W.hello, v(6), Buffer.from(incarnation.replaceAll("-", ""), "hex"), v(20)));
+      const reply = await peer.frame(W.hello);
+      eq(reply.uint(), 6);
+      reply.raw(16);
+      ok(reply.uint() > 0);
+      reply.done();
+      return Object.assign(peer, { incarnation });
+    }
+    const worker = async (session: string) => attach(await issueTicket(session));
+    const routed = (id: number, session: string, version = 1) => wire(W.hold, v(id), text("probe"), v(version),
+      Buffer.from(PLACES[2], "hex"), part({ session }), text("session"), text(JSON.stringify({ session })), v(0));
+    const upstream = (origin: number, frame: Buffer) => wire(frame[0] | 128, v(origin), frame.subarray(1));
+    const snapshot = (id: number, value: unknown) => wire(W.bound, v(1), v(id), v(0), v(1), v(0), part(value), v(0));
+    async function receivedHold(peer: Peer, session: string, id = 1, kind = "person", version = 1) {
+      const r = await peer.frame(W.hold | 128);
+      const origin = r.uint();
+      ok(origin > 0);
+      eq(r.uint(), id);
+      eq(r.text(), "probe");
+      eq(r.uint(), version);
+      eq(r.raw(8), Buffer.alloc(8));
+      eq(r.jsonPart(), { session });
+      eq(r.text(), "session");
+      eq(JSON.parse(r.text()), { session });
+      eq(r.uint() & 31, 11);
+      eq(JSON.parse(r.text()), kind === "server" ? { kind } : { kind, person: "owner" });
+      r.raw(16);
+      eq(r.uint(), 64 * 1024 * 1024);
+      r.done();
+      return origin;
+    }
+    async function credit(peer: Peer, origin: number) {
+      const frame = await peer.frame(W.ack | 128);
+      eq(frame.uint(), origin);
+      frame.done();
+    }
+    async function bindPeer(page: Peer, target: Peer, session: string, id = 1) {
+      page.send(routed(id, session));
+      const origin = await receivedHold(target, session, id);
+      target.send(upstream(origin, snapshot(id, "live")));
+      eq((await page.bound(id)).members.get(0), "live");
+      await credit(target, origin);
+      return origin;
+    }
+    async function failedHold(peer: Peer, id: number, cause: number, code: string) {
+      const r = await peer.frame(W.failed);
+      eq([r.uint(), r.uint(), JSON.parse(r.text()).code, r.uint()], [id, cause, code, 0]);
+      r.done();
+    }
+    try {
+      await run("Relay roles require a live single-use same-UID ticket", async () => {
+        const c = await web();
+        c.send(hold(1, ticketContract, { kind: "parent" }));
+        await failedHold(c, 1, 3, "forbidden");
+        const ticket = await issueTicket("single");
+        const peer = await attach(ticket);
+        await rejects(attach(ticket), /peer rejected/);
+        await peer.ping();
+      });
+      await run("#11687 a parked runner receives its start ticket only for an admitted session hold", async () => {
+        const session = "ondemand";
+        seedSession(session, false);
+        const [runner, page] = await Promise.all([local(), web()]);
+        runner.send(hold(1, ticketContract, { kind: "worker", session, whenNeeded: true }));
+        await runner.ping();
+        page.send(routed(1, session));
+        await failedHold(page, 1, 3, "forbidden");
+        await runner.ping();
+        setAccess(session, true);
+        page.send(routed(1, session));
+        const ticket = (await runner.bound(1)).members.get(0);
+        ok(typeof ticket === "string");
+        const target = await attach(ticket);
+        const origin = await receivedHold(target, session);
+        target.send(upstream(origin, snapshot(1, "started")));
+        eq((await page.bound(1)).members.get(0), "started");
+        await credit(target, origin);
+      });
+      await run("#11693 an idle timeout survives reload and waits for the last worker hold", async () => {
+        const session = "idle";
+        seedSession(session);
+        const [runner, page] = await Promise.all([local(), web()]);
+        const idleMs = 2_000;
+        runner.send(hold(1, ticketContract, { kind: "worker", session, idleMs, whenNeeded: true }));
+        await runner.ping();
+        page.send(routed(1, session));
+        const ticket = (await runner.bound(1)).members.get(0);
+        ok(typeof ticket === "string");
+        const target = await attach(ticket);
+        const origin = await receivedHold(target, session);
+        target.send(upstream(origin, snapshot(1, "live")));
+        eq((await page.bound(1)).members.get(0), "live");
+        await credit(target, origin);
+        eq((await command("apply")).value, "applied");
+        await Bun.sleep(idleMs + 100);
+        await target.ping();
+        page.send(wire(W.release, v(1)));
+        eq((await target.inbox.read()).body, upstream(origin, wire(W.release, v(1))));
+        await within(target.ended, "worker idle close");
+        await runner.ping();
+        eq((relayDb.query("SELECT incarnation FROM rs_agents WHERE session_id=?").get(session) as { incarnation: string }).incarnation, "");
+      });
+      await run("Session admission precedes worker resolution", async () => {
+        seedSession("missing", false);
+        const c = await web();
+        c.send(routed(1, "missing"));
+        await failedHold(c, 1, 3, "forbidden");
+        setAccess("missing", true);
+        c.send(routed(1, "missing"));
+        await failedHold(c, 1, 2, "no_route");
+        await bindPeer(c, await worker("missing"), "missing");
+      });
+      await run("#11688 live SessionAccess revokes held routes and admits the same caller again", async () => {
+        seedSession("revoked");
+        const [page, target] = await Promise.all([web(), worker("revoked")]);
+        const origin = await bindPeer(page, target, "revoked");
+        page.send(call(1, 1, 0));
+        eq((await target.inbox.read()).body, upstream(origin, call(1, 1, 0)));
+        setAccess("revoked", false);
+        ok(JSON.stringify(await page.error(1)).includes("revoked"));
+        await failedHold(page, 1, 3, "forbidden");
+        eq((await target.inbox.read()).body, upstream(origin, wire(W.release, v(1))));
+        target.send(upstream(origin, wire(W.result, v(1), v(1), part("late"))));
+        await target.ping();
+        page.send(routed(1, "revoked"));
+        await failedHold(page, 1, 3, "forbidden");
+        setAccess("revoked", true);
+        eq(await bindPeer(page, target, "revoked"), origin);
+      });
+      await run("#11694 concurrent links for one caller share a single session admission read", async () => {
+        seedSession("counted");
+        const [a, b, target, stats] = await Promise.all([web(), web(), worker("counted"), local()]);
+        async function reads() {
+          stats.send(hold(1, ["chord.relay.status", 1, PLACES[2]]));
+          const value = (await stats.bound(1)).members.get(0) as { accessReads: number };
+          stats.send(wire(W.release, v(1)));
+          return value.accessReads;
+        }
+        const before = await reads();
+        const first = await bindPeer(a, target, "counted");
+        eq(await reads(), before + 1);
+        const second = await bindPeer(b, target, "counted");
+        ok(first !== second);
+        eq(await reads(), before + 1);
+      });
+      await run("#11689 a worker cannot reach another session's worker", async () => {
+        seedSession("observer");
+        seedSession("sibling");
+        const [a, b] = await Promise.all([worker("observer"), worker("sibling")]);
+        a.send(routed(1, "sibling"));
+        await failedHold(a, 1, 3, "forbidden");
+        await b.ping();
+      });
+      await run("#11690 authenticated server holds bypass person admission and preserve old calls", async () => {
+        seedSession("serverOnly", false);
+        const [server, target] = await Promise.all([attach(await issueTicket()), worker("serverOnly")]);
+        server.send(routed(1, "serverOnly"));
+        const origin = await receivedHold(target, "serverOnly", 1, "server");
+        target.send(upstream(origin, snapshot(1, 42)));
+        eq((await server.bound(1)).members.get(0), 42);
+        await credit(target, origin);
+        const old = wire(W.call | 32, v(7), v(1), v(2), v(1), part({ op: "finish" }, true));
+        server.send(old);
+        eq((await target.inbox.read()).body, upstream(origin, old));
+        target.send(upstream(origin, wire(W.result, v(7), v(1), part("done"))));
+        eq((await server.result(7)).body, "done");
+      });
+      await run("#11691 greeted worker incarnation fences reports until its link closes", async () => {
+        seedSession("fenced");
+        const current = () => (relayDb.query("SELECT incarnation FROM rs_agents WHERE session_id='fenced'").get() as { incarnation: string }).incarnation;
+        eq(current(), "");
+        const peer = await worker("fenced");
+        eq(current(), peer.incarnation);
+        peer.close();
+        await within(peer.ended, "worker close");
+        await (await local()).ping();
+        eq(current(), "");
+      });
+      await run("Relay strips browser old, preserves segmented bytes and fences sibling results", async () => {
+        seedSession("routeA");
+        seedSession("routeB");
+        const [a, b, page] = await Promise.all([worker("routeA"), worker("routeB"), web()]);
+        const origin = await bindPeer(page, a, "routeA");
+        eq(await bindPeer(page, b, "routeB", 2), origin);
+        const request = wire(W.call, v(77), v(1), v(2), v(3), part({ data: { $bytes: 0 } }, true), v(1), v(3), Buffer.of(0, 255, 4));
+        page.send(wire(W.call | 32, request.subarray(1)));
+        eq((await a.inbox.read()).body, upstream(origin, request));
+        b.send(upstream(origin, wire(W.result, v(77), v(1), part("wrong"))));
+        await b.ping();
+        a.send(upstream(origin, wire(W.result, v(77), v(1), part("right"))));
+        eq((await page.result(77)).body, "right");
+        page.close();
+        for (const peer of [a, b]) eq((await peer.inbox.read()).body, upstream(origin, wire(14)));
+      });
+      await run("Opaque routed calls and Abort reach only the bound worker", async () => {
+        seedSession("opaque");
+        const [page, target] = await Promise.all([web(), worker("opaque")]);
+        const origin = await bindPeer(page, target, "opaque");
+        // Invalid DEFLATE belongs to the endpoint decoder, never the relay.
+        const request = wire(W.call, v(17), v(1), v(0), v(1), v(3), Buffer.of(255));
+        const cancel = wire(W.abort, v(17));
+        page.send(request);
+        eq((await target.inbox.read()).body, upstream(origin, request));
+        page.send(cancel);
+        eq((await target.inbox.read()).body, upstream(origin, cancel));
+        target.send(upstream(origin, wire(W.error, v(17), text(JSON.stringify({ kind: "plugin", code: "aborted", message: "Canceled" })))));
+        eq((await page.error(17)).code, "aborted");
+      });
+      await run("ACK releases queued local state while a worker is still binding", async () => {
+        seedSession("ackflush");
+        const [page, writer, target] = await Promise.all([web(), local(), worker("ackflush")]);
+        writer.send(hold(1, PLACES));
+        await writer.bound(1);
+        for (const id of [1, 2]) {
+          page.send(hold(id, id === 1 ? PLACES : ["threads", 1, PLACES[2]]));
+          const r = await page.frame(W.bound);
+          eq(r.list(() => decodeBound(r).id), [id]);
+          r.done();
+        }
+        page.send(routed(3, "ackflush"));
+        await receivedHold(target, "ackflush", 3);
+        writer.send(call(1, 1, 1, { id: "ack-flush", name: "ACK" }));
+        await writer.states();
+        const { body } = await writer.result(1);
+        await page.ping();
+        page.send(wire(W.ack));
+        const [state] = await page.states();
+        eq(state.members.get(0), [["r", body]]);
+        await target.ping();
+      });
+      await run("Queued local commit precedes first worker answer and returns credit in actual send order", async () => {
+        seedSession("flush");
+        const [page, writer, target] = await Promise.all([web(), local(), worker("flush")]);
+        writer.send(hold(1, PLACES));
+        await writer.bound(1);
+        for (const id of [1, 2]) {
+          page.send(hold(id, id === 1 ? PLACES : ["threads", 1, PLACES[2]]));
+          const r = await page.frame(W.bound);
+          eq(r.list(() => decodeBound(r).id), [id]);
+          r.done();
+        }
+        page.send(routed(3, "flush"));
+        const origin = await receivedHold(target, "flush", 3);
+        writer.send(call(1, 1, 1, { id: "relay-flush", name: "Relay" }));
+        await writer.states();
+        const { body } = await writer.result(1);
+        await page.ping();
+        target.send(upstream(origin, snapshot(3, 42)));
+        const state = await page.frame(W.state);
+        eq(state.list(() => decodeState(state).members.get(0)), [[["r", body]]]);
+        state.done();
+        const answer = await page.frame(W.bound);
+        eq(answer.list(() => decodeBound(answer).members.get(0)), [42]);
+        answer.done();
+        for (let n = 0; n < 3; n++) page.send(wire(W.ack));
+        await page.ping();
+        await target.ping();
+        page.send(wire(W.ack));
+        await credit(target, origin);
+      });
+      await run("#18566 Control apply moves held reload state twice and retains the server's running call count", async () => {
+        seedSession("count");
+        const [page, target, observer] = await Promise.all([web(), worker("count"), local()]);
+        const origin = await bindPeer(page, target, "count");
+        const stats: Contract = ["chord.relay.status", 1, PLACES[2]];
+        type Status = { revision: number; applying: boolean; runningEntries: number };
+        page.send(call(21, 1, 0));
+        eq((await target.inbox.read()).body, upstream(origin, call(21, 1, 0)));
+        observer.send(hold(1, stats));
+        const before = (await observer.bound(1)).members.get(0) as Status;
+        eq(before.runningEntries, 2);
+        eq(before.applying, false);
+        const admin = await web();
+        admin.send(hold(9, ["things", 1, PLACES[2]]));
+        await admin.bound(9);
+        const source = join(dirs.home, "relay-plugin");
+        mkdirSync(source);
+        writeFileSync(join(source, "plugin.json"), JSON.stringify({ name: "relay.board", version: "1",
+          title: "Board", description: "Relay fixture" }));
+        admin.send(call(1, 9, 0, { method: "control.preview", source }));
+        const { ticket } = (await admin.result(1)).body as { ticket: string };
+        admin.send(call(2, 9, 0, { method: "control.install_ticket", ticket }));
+        await admin.result(2);
+        writeFileSync(join(source, "server.ts"), "export default 42;");
+        admin.send(call(3, 9, 0, { method: "control.apply" }));
+        eq(((await admin.result(3)).body as { applied: number }).applied, 1);
+        for (const applying of [true, false]) {
+          const [state] = await observer.states();
+          eq(state.id, 1);
+          const [[op, status]] = state.members.get(0) as [string, Status][];
+          eq([op, status.revision, status.applying, status.runningEntries],
+            ["r", before.revision + (applying ? 1 : 2), applying, 2]);
+        }
+        target.send(upstream(origin, wire(W.result, v(21), v(0))));
+        await page.result(21);
+        observer.send(wire(W.release, v(1)));
+        observer.send(hold(1, stats));
+        eq(((await observer.bound(1)).members.get(0) as Status).runningEntries, 0);
+      });
+      await run("#11183 a held kind registry follows plugin removal and return across apply", async () => {
+        const [page, admin] = await Promise.all([web(), web()]);
+        admin.send(hold(1, ["things", 1, PLACES[2]]));
+        await admin.bound(1);
+        const kinds: Contract = ["pi.things.kinds", 1, "96337c633e99d28e"];
+        page.send(hold(1, kinds));
+        const initial = (await page.bound(1)).members.get(1) as Record<string, { plugin: string; implements: string }>;
+        eq(initial["pi.providers.openai"].implements, "pi.providers.model-provider");
+        eq(initial["pi.ssh.host"].implements, "");
+        // #9920 A call that spans all four applies stays counted and settles
+        // against the original owner when the last kind returns.
+        seedSession("kindReload");
+        const [target, stats] = await Promise.all([worker("kindReload"), local()]);
+        const origin = await bindPeer(page, target, "kindReload", 2);
+        page.send(call(81, 2, 0));
+        eq((await target.inbox.read()).body, upstream(origin, call(81, 2, 0)));
+        async function running() {
+          stats.send(hold(1, ["chord.relay.status", 1, PLACES[2]]));
+          const status = (await stats.bound(1)).members.get(0) as { runningEntries: number };
+          stats.send(wire(W.release, v(1)));
+          await stats.ping();
+          return status.runningEntries;
+        }
+        eq(await running(), 2);
+        let id = 1;
+        for (const key of ["pi.providers.openai", "pi.ssh.host"]) {
+          const plugin = initial[key].plugin;
+          relayDb.run("INSERT OR IGNORE INTO roam_ctrl_plugins(name,origin,version) VALUES(?,'builtin','1')", [plugin]);
+          for (const on of [false, true]) {
+            admin.send(call(id, 1, 0, { method: "control.switch", plugins: [plugin], on }));
+            await admin.result(id++);
+            await page.ping();
+            eq((await command("apply")).value, "applied");
+            const [change] = await page.states();
+            eq(change.id, 1);
+            const ops = change.members.get(1);
+            ok(Array.isArray(ops) && ops.length > 0);
+            if (on) {
+              const path = ops.find(([op, , parts]) => op === "#" && parts[0] === key);
+              ok(path);
+              eq(ops.find(([op, index]) => op === "s" && index === path[1])?.[2], initial[key]);
+            } else {
+              ok(ops.some(([op, path]) => op === "d" && path[0] === key));
+            }
+            const other = await web();
+            other.send(hold(1, kinds));
+            const current = (await other.bound(1)).members.get(1) as typeof initial;
+            eq(current[key], on ? initial[key] : undefined);
+            other.close();
+            eq(await running(), 2);
+          }
+        }
+        target.send(upstream(origin, wire(W.result, v(81), v(0))));
+        await page.result(81);
+        eq(await running(), 0);
+      });
+      // An authenticated server is both an upstream for a page and a
+      // downstream for its worker. Only the server link is replaced here.
+      await run("#17107 a server rebind over the same worker emits loading once", async () => {
+        const session = "summary";
+        seedSession(session, false);
+        const [page, target, first] = await Promise.all([web(), worker(session), attach(await issueTicket())]);
+        page.send(hold(1, ["summary", 1, PLACES[2]], { session }, undefined, "parent"));
+        async function serve(server: Peer, code: string) {
+          const held = await server.frame(W.hold | 128);
+          const origin = held.uint();
+          eq([held.uint(), held.text(), held.uint()], [1, "summary", 1]);
+          held.raw(8);
+          const params = held.jsonPart() as { session: string };
+          eq(params.session, session);
+          eq(held.text(), "parent");
+          server.send(routed(2, params.session));
+          const sub = await receivedHold(target, session, 2, "server");
+          target.send(upstream(sub, snapshot(2, 42)));
+          const count = (await server.bound(2)).members.get(0);
+          await credit(target, sub);
+          server.send(upstream(origin, snapshot(1, code + "(" + count + ")")));
+          eq((await page.bound(1)).members.get(0), code + "(42)");
+          await credit(server, origin);
+          return { origin, sub };
+        }
+        const old = await serve(first, "s1");
+        const next = await attach(await issueTicket());
+        const loading = await page.frame(12);
+        eq(loading.uint(), 1);
+        loading.done();
+        eq((await first.inbox.read()).body, upstream(old.origin, wire(W.release, v(1))));
+        eq((await target.inbox.read()).body, upstream(old.sub, wire(14)));
+        await first.ping();
+        first.close();
+        const current = await serve(next, "s2");
+        eq(current.origin, old.origin);
+        ok(current.sub !== old.sub);
+        await page.ping();
+      });
+      await run("Trusted old work completes during drain before a queued browser call and snapshot", async () => {
+        const session = "oldWork";
+        seedSession(session);
+        const [page, server, first] = await Promise.all([web(), attach(await issueTicket()), worker(session)]);
+        const origin = await bindPeer(page, first, session);
+        server.send(routed(1, session));
+        const sub = await receivedHold(first, session, 1, "server");
+        first.send(upstream(sub, snapshot(1, "v1")));
+        await server.bound(1);
+        await credit(first, sub);
+        page.send(call(1, 1, 0));
+        eq((await first.inbox.read()).body, upstream(origin, call(1, 1, 0)));
+        const next = await worker(session);
+        page.send(call(2, 1, 1, 1));
+        const old = wire(W.call | 32, call(4, 1, 2, 10).subarray(1));
+        server.send(old);
+        eq((await first.inbox.read()).body, upstream(sub, old));
+        first.send(upstream(origin, wire(W.state, v(1), v(1), v(1), v(0), part([["r", "v1:12"]]), v(0))));
+        eq((await page.states())[0].members.get(0), [["r", "v1:12"]]);
+        await credit(first, origin);
+        first.send(upstream(origin, wire(W.result, v(1), v(1), part(12))));
+        eq((await page.result(1)).body, 12);
+        await page.ping();
+        await next.ping();
+        first.send(upstream(sub, wire(W.result, v(4), v(0))));
+        await server.result(4);
+        for (const p of [page, server]) eq((await p.frame(12)).uint(), 1);
+        for (let i = 0; i < 2; i++) {
+          const held = await next.frame(W.hold | 128);
+          const dst = held.uint();
+          ok(dst === origin || dst === sub);
+          if (dst === origin) {
+            eq((await next.inbox.read()).body, upstream(origin, call(2, 1, 1, 1)));
+            next.send(upstream(origin, snapshot(1, "v2:13")));
+            next.send(upstream(origin, wire(W.result, v(2), v(1), part(13))));
+          }
+        }
+        eq((await page.bound(1)).members.get(0), "v2:13");
+        eq((await page.result(2)).body, 13);
+      });
+      // A versioned endpoint fixture owns the contract conversion. The relay
+      // has to preserve the old page's ABI and origin through replacement.
+      for (const placement of ["worker", "parent"]) {
+        for (const native of [false, true]) {
+          await run(`#17099 ${native ? "#17108" : "#17106"} Wire fixture ${placement} drain preserves v1 calls through a v2 endpoint with ${native ? "SQLite" : "pure state"}`, async () => {
+            const session = placement + (native ? "Native" : "Pure");
+            seedSession(session);
+            const connect = async () => attach(await issueTicket(placement === "worker" ? session : undefined));
+            const [page, first] = await Promise.all([web(), connect()]);
+            page.send(placement === "worker" ? routed(1, session)
+              : hold(1, ["probe", 1, PLACES[2]], { session }, undefined, "parent"));
+            async function acceptV1(peer: Peer) {
+              const r = await peer.frame(W.hold | 128);
+              const id = r.uint();
+              eq([r.uint(), r.text(), r.uint(), r.raw(8), r.jsonPart(), r.text()],
+                [1, "probe", 1, Buffer.alloc(8), { session }, placement === "parent" ? "parent" : "session"]);
+              return id;
+            }
+            const origin = await acceptV1(first);
+            const file = join(dirs.home, session + ".sqlite");
+            let store = native ? new Database(file) : undefined;
+            store?.run("CREATE TABLE entries(n INTEGER)");
+            const entries: number[] = [];
+            function add({ n }: { n: number }) {
+              if (store) {
+                store.run("INSERT INTO entries VALUES(?)", [n]);
+                return (store.query("SELECT SUM(n) AS total FROM entries").get() as {total: number}).total;
+              }
+              entries.push(n);
+              return entries.reduce((sum, value) => sum + value, 0);
+            }
+            try {
+              first.send(upstream(origin, snapshot(1, "v1:" + add({ n: 2 }))));
+              eq((await page.bound(1)).members.get(0), "v1:2");
+              await credit(first, origin);
+              page.send(call(1, 1, 0));
+              eq((await first.inbox.read()).body, upstream(origin, call(1, 1, 0)));
+              const second = await connect();
+              page.send(call(2, 1, 1, 1));
+              await page.ping();
+              await second.ping();
+              if (native) {
+                first.send(upstream(origin, wire(W.state, v(1), v(1), v(1), v(0), part([["r", "v1:" + add({ n: 10 })]]), v(0))));
+                eq((await page.states())[0].members.get(0), [["r", "v1:12"]]);
+                await credit(first, origin);
+              }
+              first.send(upstream(origin, wire(W.result, v(1), v(1), part("v1:running"))));
+              eq((await page.result(1)).body, "v1:running");
+              eq((await page.frame(12)).uint(), 1);
+              eq((await first.inbox.read()).body, upstream(origin, wire(W.release, v(1))));
+              store?.close();
+              store = native ? new Database(file, { readwrite: true }) : undefined;
+              eq(await acceptV1(second), origin);
+              const r = await second.frame(W.call | 128);
+              eq([r.uint(), r.uint(), r.uint(), r.uint(), r.uint()], [origin, 2, 1, 1, 1]);
+              const arg = r.jsonPart();
+              ok(typeof arg === "number");
+              r.done();
+              const reply = { text: "v2:" + add({ n: arg }), code: "v2" };
+              second.send(upstream(origin, snapshot(1, reply.text)));
+              second.send(upstream(origin, wire(W.result, v(2), v(1), part(reply.text))));
+              const expected = native ? "v2:13" : "v2:3";
+              eq((await page.bound(1)).members.get(0), expected);
+              eq((await page.result(2)).body, expected);
+              await credit(second, origin);
+            } finally {
+              store?.close();
+            }
+          });
+        }
+      }
+      // The worker fixture owns the running job and the finish callback.
+      // Its only retirement signal is the Release sent by the live daemon.
+      for (const native of [false, true]) {
+        await run(`#17105 Wire fixture Worker job crosses the relay restart boundary (${native ? "SQLite" : "memory"})`, async () => {
+          const session = native ? "jobsNative" : "jobsPure";
+          seedSession(session);
+          const [page, first] = await Promise.all([web(), worker(session)]);
+          const origin = await bindPeer(page, first, session);
+          const file = join(dirs.home, session + ".sqlite");
+          let db = native ? new Database(file) : undefined;
+          const abort = new AbortController();
+          try {
+            db?.run("CREATE TABLE outcomes (outcome TEXT)");
+            page.send(call(1, 1, 0, "start"));
+            eq((await first.inbox.read()).body, upstream(origin, call(1, 1, 0, "start")));
+            const job = new Promise<string>(resolve => {
+              abort.signal.addEventListener("abort", () => resolve("aborted:" + abort.signal.reason), { once: true });
+            });
+            first.send(upstream(origin, wire(W.result, v(1), v(0))));
+            await page.result(1);
+            const successor = await worker(session);
+            eq((await first.inbox.read()).body, upstream(origin, wire(W.release, v(1))));
+            abort.abort("reload");
+            const outcome = await job;
+            db?.run("INSERT INTO outcomes VALUES(?)", [outcome]);
+            db?.close();
+            eq((await page.frame(12)).uint(), 1);
+            eq(await receivedHold(successor, session), origin);
+            db = native ? new Database(file, { readonly: true }) : undefined;
+            const record = db ? (db.query("SELECT outcome FROM outcomes").get() as { outcome: string }).outcome : outcome;
+            const finish = (result: string) => "v2-finish(" + result + ")";
+            first.send(upstream(origin, snapshot(1, ["old finish"])));
+            await first.ping();
+            successor.send(upstream(origin, snapshot(1, [finish(record)])));
+            eq((await page.bound(1)).members.get(0), ["v2-finish(aborted:reload)"]);
+            await credit(successor, origin);
+          } finally {
+            abort.abort();
+            db?.close();
+          }
+        });
+      }
+      // Both worker incarnations are external Wire peers. The daemon owns
+      // the gate, pending call attribution, rebind and consumer ordering.
+      await run("#17110 a late page waits through drain and binds only to the successor", async () => {
+        seedSession("drain");
+        const [first, page] = await Promise.all([worker("drain"), web()]);
+        const origin = await bindPeer(page, first, "drain");
+        const slow = call(10, 1, 0, "running");
+        page.send(slow);
+        eq((await first.inbox.read()).body, upstream(origin, slow));
+        const second = await worker("drain");
+        const late = await web();
+        late.send(routed(1, "drain"));
+        late.send(call(8, 1, 2));
+        // An untrusted old flag cannot bypass the committed restart.
+        page.send(wire(W.call | 32, call(11, 1, 1).subarray(1)));
+        await Promise.all([late.ping(), page.ping()]);
+        await Promise.all([first.ping(), second.ping()]);
+        first.send(upstream(origin, wire(W.result, v(10), v(1), part("running"))));
+        eq((await page.result(10)).body, "running");
+        const loading = await page.frame(12);
+        eq(loading.uint(), 1);
+        loading.done();
+        eq((await first.inbox.read()).body, upstream(origin, wire(W.release, v(1))));
+        for (let i = 0; i < 2; i++) {
+          const dest = await receivedHold(second, "drain");
+          const recipient = dest === origin ? page : late;
+          const id = dest === origin ? 11 : 8;
+          eq((await second.inbox.read()).body, upstream(dest, call(id, 1, dest === origin ? 1 : 2)));
+          second.send(upstream(dest, snapshot(1, "v2:12")));
+          second.send(upstream(dest, wire(W.result, v(id), v(1), part("v2"))));
+          eq((await recipient.bound(1)).members.get(0), "v2:12");
+          eq((await recipient.result(id)).body, "v2");
+        }
+        first.close();
+        await within(first.ended, "old link retired");
+        eq((relayDb.query("SELECT incarnation FROM rs_agents WHERE session_id='drain'").get() as {incarnation: string}).incarnation,
+          second.incarnation);
+      });
+      for (const code of ["unavailable", "contract_mismatch"]) {
+        await run(`${code === "unavailable" ? "#17101" : "#17100"} Wire fixture Worker rebind preserves a held reference through ${code} and restores a fresh snapshot`, async () => {
+          const session = code;
+          seedSession(session);
+          const [page, first] = await Promise.all([web(), worker(session)]);
+          const origin = await bindPeer(page, first, session);
+          const replacement = await worker(session);
+          const loading = await page.frame(12);
+          eq(loading.uint(), 1);
+          loading.done();
+          eq(await receivedHold(replacement, session), origin);
+          const failure = text(JSON.stringify({ kind: "plugin", code, message: "waiting for compatible code" }));
+          replacement.send(upstream(origin, wire(W.failed, v(1), v(2), failure, v(0))));
+          await failedHold(page, 1, 2, code);
+          page.send(call(55, 1, 0));
+          eq((await page.error(55)).code, code);
+          await replacement.ping();
+          if (code === "contract_mismatch") {
+            page.send(wire(W.release, v(1)));
+            eq((await replacement.inbox.read()).body, upstream(origin, wire(W.release, v(1))));
+            page.send(routed(1, session, 2));
+            eq(await receivedHold(replacement, session, 1, "person", 2), origin);
+          }
+          replacement.send(upstream(origin, snapshot(1, "fresh")));
+          eq((await page.bound(1)).members.get(0), "fresh");
+          await credit(replacement, origin);
+        });
+      }
+      await run("A released old hold cannot consume a sibling's credit for a filtered Bound", async () => {
+        seedSession("credit");
+        const [page, target] = await Promise.all([web(), worker("credit")]);
+        const origin = await bindPeer(page, target, "credit");
+        page.send(wire(W.release, v(1)));
+        eq((await target.inbox.read()).body, upstream(origin, wire(W.release, v(1))));
+        target.send(upstream(origin, snapshot(1, "stale")));
+        const empty = await page.frame(W.bound);
+        eq(empty.uint(), 0);
+        empty.done();
+        page.send(wire(W.ack));
+        await credit(target, origin);
+      });
+      await run("A disconnected worker settles its pending call and leaves sibling routes live", async () => {
+        seedSession("leaving");
+        seedSession("staying");
+        const [a, b, page] = await Promise.all([worker("leaving"), worker("staying"), web()]);
+        const origin = await bindPeer(page, a, "leaving");
+        await bindPeer(page, b, "staying", 2);
+        page.send(call(8, 1, 2));
+        eq((await a.inbox.read()).body, upstream(origin, call(8, 1, 2)));
+        a.close();
+        ok(JSON.stringify(await page.error(8)).includes("disconnected"));
+        await failedHold(page, 1, 2, "unavailable");
+        page.send(follow(2, 7, [0]));
+        eq((await b.inbox.read()).body, upstream(origin, follow(2, 7, [0])));
+        page.send(wire(W.release, v(2)));
+        eq((await b.inbox.read()).body, upstream(origin, wire(W.release, v(2))));
+      });
+    } finally {
+      relayDb.close();
+    }
     await run("invalid browser credentials cannot open a mutation channel", async () => {
       await rejects(websocket(port, "invalid"), /upgrade rejected/);
       await (await web()).ping();
@@ -1807,6 +2504,22 @@ async function main() {
       eq(response.status, 204);
       eq(await within(c.ended, "revoked link closing"), 4401);
       await rejects(websocket(port, token), /upgrade rejected/);
+    });
+    await run("#11692 server commands still apply and stop after live reload", async () => {
+      const observer = await local();
+      observer.send(hold(1, ["chord.relay.status", 1, PLACES[2]]));
+      await observer.bound(1);
+      for (let n = 0; n < 2; n++) {
+        eq((await command("apply")).value, "applied");
+        for (const applying of [true, false]) {
+          const [state] = await observer.states();
+          const [[, status]] = state.members.get(0) as [string, { applying: boolean }][];
+          eq(status.applying, applying);
+        }
+      }
+      const ended = once(daemon!, "exit");
+      eq((await command("stop")).value, "stopping");
+      eq((await within(ended, "graceful stop"))[0], 0);
     });
   } finally {
     for (const peer of peers) peer.close();

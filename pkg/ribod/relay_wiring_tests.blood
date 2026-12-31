@@ -1,0 +1,343 @@
+namespace marrow.ribod
+
+test "Daemon shares state credit with relayed answers and fences calls across link closure" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi, marrow.cyto_sqlite.SqlSys } {
+        let temp = std.r#test.TempDir.with_prefix("relay-")?
+        defer { let _ = try temp.close() }
+        let dir = temp.path()
+        let host = open_daemon_host(dir, marrow.ribo_auth.AdminPluginsPolicy.default())?
+        defer close_host(move host)
+        let cfg = marrow.ribo_things.RoamServerConfig.default_for_dir("roamd", dir, dir)
+        let adm = marrow.ribo_things.RoamAdmission.new(move cfg, marrow.ribo_auth.AdminPolicy.empty()?)?
+        let worker = ChordSession.new(10, "owner")?
+        worker.relay_role = .Worker { session: "s1" }
+        worker.peer_incarnation = .Some("c7089f05-8d6a-4340-a9aa-a17f39d266a0")
+        assert register_peer(mut host, mut worker)
+        for link in 1u64..3u64 {
+            let page = ChordSession.new(link, "owner")?
+            if link == 2 { page.relay_role = .Parent }
+            assert register_peer(mut host, mut page)
+            let index = peer_index(host, link) ?? fail NotFound {}
+            let origin = host.peers[index].flow.origin
+            let request = marrow.ribo_chord.WireEnvelope.plain(.Hold {
+                hold: 3, contract_type: "sample", version: 1, fingerprint: "0000000000000000",
+                address_kind: "session", address_params_json: r#"{"session":"s1"}"#,
+                params: marrow.ribo_chord.Part.from_str("{}", false), principal_json: .None,
+                incarnation: .None, chain: [], follows: .None, limit: .None, rebind: false,
+            })
+            let frames = dispatch_relay(mut host, index, link, 10, request)
+            assert frames.len() == 1 && frames[0].target_link == 10 && frames[0].env.origin == .Some(origin)
+            let call = marrow.ribo_chord.WireEnvelope.plain(.Call { hold: 3, method: 0, call_id: 7, old: true, payload: .None })
+            let sent = dispatch_relay(mut host, index, link, 0, call)
+            assert sent.len() == 1
+            let .Call { old, .. } = sent[0].env.frame else { assert false; return }
+            assert old == (link == 2)
+            let flow = peer_index(host, link) ?? fail NotFound {}
+            let local: Vec<marrow.ribo_chord.RelayForward> = []
+            for _i in 0u64..2u64 {
+                local_delivery(mut host, link, marrow.ribo_chord.WireEnvelope.plain(.Bound { holds: [] }), mut local)
+            }
+            assert host.peers[flow].flow.submit_delta(1, 0, [.Replace { value: .Bool { value: true } }]).is_none()
+            let answer = marrow.ribo_chord.WireEnvelope.with_origin(origin, .Bound { holds: [
+                marrow.ribo_chord.BoundEntry { hold: 3, granted: [], members: [], failed: [], follows: .None }
+            ] })
+            let replies = dispatch_relay(mut host, index, 10, 0, answer)
+            assert replies.len() == 2 && replies[0].target_link == link && replies[1].target_link == link
+            assert replies[0].env.frame is .State { .. } && replies[1].env.frame is .Bound { .. }
+            let ack = marrow.ribo_chord.WireEnvelope.plain(.Ack { events: .None })
+            for _i in 0..3 { assert dispatch_relay(mut host, index, link, 0, ack).is_empty() }
+            let credit = dispatch_relay(mut host, index, link, 0, ack)
+            assert credit.len() == 1 && credit[0].target_link == 10 && credit[0].env.origin == .Some(origin)
+            release_session(mut host, mut adm, page)
+            let closed = host.deferred.pop()?
+            assert closed.target_link == 10 && closed.env.origin == .Some(origin) && closed.env.frame is .Closed
+            assert peer_index(host, link).is_none()
+        }
+        release_session(mut host, mut adm, worker)
+        assert host.peers.is_empty()
+    }
+}
+
+test "Daemon denies relay credentials to an authenticated browser on a live link" {
+    provide { marrow.ribo_client.PosixNet, marrow.ribo_client.SshEnvPosix, pty.PtySys, std.os.Libc,
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        RoamNetFfi,
+        marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.sys.OpenSslTls,
+        http.DnsLookup,
+        marrow.mito_ai.HttpTransport,
+        marrow.mito_tools.LocalToolExecutor(),
+        marrow.mito_codemode.QjsFfi,
+        marrow.ribo_ipc.ChordSockFfi,
+        marrow.ribo_widgets.WidgetFfi,
+        StubWidgetRunner(true)
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("relay-ws")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        let data_dir = std.path.join(root, "pi")
+        let my_uid = RoamNetFfi.geteuid()
+
+        RoamNetFfi.reset_stop_flag()
+        let server_sock = std.path.join(data_dir, "server.sock")
+        let ready_ch: std.sync.Channel<u16> = std.sync.Channel.new(1u64)
+        defer std.sync.Channel.release(move ready_ch)
+
+        scope {
+            let srv = fork {
+                match try RoamDaemon.start(DaemonOptions {
+                    data_dir: data_dir.clone(),
+                    home_dir: root.clone(),
+                    port: 0u16,
+                    expected_uid: .Some(my_uid),
+                }) {
+                    .Ok(d) => {
+                        let _ = ready_ch.send(d.port)
+                        d.run()
+                        RoamDaemon.close(move d)
+                    }
+                    .Err(_) => { let _ = ready_ch.send(0u16) }
+                }
+            }
+            defer {
+                let _ = (try server_sock_exchange(server_sock, "{\"kind\":\"command\",\"name\":\"stop\"}", my_uid, 1000)).ok()
+                let _ = std.tasks.Task.join(move srv)
+            }
+
+            let port = (try ready_ch.recv()).ok() ?? 0u16
+            assert port > 0u16
+
+            let (fd, rx) = ws_connect_and_auth(port, server_sock, my_uid)?
+            defer RoamNetFfi.close(fd)
+            let requests: Vec<marrow.ribo_chord.WireFrame> = [
+                .Hello { protocol: 6, incarnation: "11111111-2222-4333-8444-555555555555", calls: .Some(4) },
+                .Hold {
+                    hold: 1, contract_type: "chord.relay.ticket", version: 1, fingerprint: "0000000000000000",
+                    params: marrow.ribo_chord.Part.from_str(r#"{"kind":"parent"}"#, false),
+                    address_kind: "local", address_params_json: "{}", principal_json: .None,
+                    incarnation: .None, chain: [], limit: .None, follows: .None, rebind: false,
+                },
+                make_hold_frame(2, "places"),
+            ]
+            for request in move requests {
+                let body = marrow.ribo_chord.encode_wire_envelope(marrow.ribo_chord.WireEnvelope.plain(move request))?
+                let bytes = encode_ws_client_frame(WS_OP_BINARY, body.view_of(), [1u8, 2u8, 3u8, 4u8])
+                assert write_socket_all(fd, bytes.view_of(), 3000).is_ok()
+            }
+            let hello = read_one_ws_server_frame(fd, mut rx, 3000)?
+            assert marrow.ribo_chord.decode_wire_envelope(hello.payload.view_of())?.frame is .Hello { .. }
+            let refused = read_one_ws_server_frame(fd, mut rx, 3000)?
+            assert marrow.ribo_chord.decode_wire_envelope(refused.payload.view_of())?.frame is .Failed { hold: 1, cause_kind: .Denied, .. }
+            let local = read_one_ws_server_frame(fd, mut rx, 3000)?
+            let .Bound { holds } = marrow.ribo_chord.decode_wire_envelope(local.payload.view_of())?.frame else { assert false; return }
+            assert holds.len() == 1 && holds[0].hold == 2
+        }
+    }
+}
+
+priv fn relay_test_hold(
+    hold: u64, params: marrow.ribo_chord.Part = marrow.ribo_chord.Part.from_str("{}", false),
+    follows: Option<marrow.ribo_chord.HoldFollows> = .None
+) -> marrow.ribo_chord.WireEnvelope {
+    marrow.ribo_chord.WireEnvelope.plain(.Hold {
+        hold, contract_type: "sample", version: 1, fingerprint: "0000000000000000",
+        address_kind: "session", address_params_json: r#"{"session":"s1"}"#,
+        params: params.clone(), principal_json: .None, incarnation: .None, chain: [], follows: follows.clone(),
+        limit: .Some(999_999_999), rebind: false,
+    })
+}
+
+test "Relay stamps the admitting limit and drops a forwarded reply after release and revocation" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi, marrow.cyto_sqlite.SqlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("relay-")?
+        defer { let _ = try tmp.close() }
+        let host = open_daemon_host(tmp.path(), marrow.ribo_auth.AdminPluginsPolicy.default())?
+        defer close_host(move host)
+        let db = marrow.cyto_sqlite.Db.open(std.path.join(tmp.path(), "server/store.sqlite"), marrow.cyto_sqlite.OPEN_READ_WRITE)?
+        defer marrow.cyto_sqlite.Db.close(move db)
+        db.exec("INSERT INTO rs_workspaces(id,kind,name,parent_id) VALUES('s1','pi.sessions.session','s1',NULL);")?
+        db.exec("INSERT INTO rs_agents(agent_thing_id,session_id) VALUES('agent-s1','s1');")?
+        db.exec("INSERT INTO rs_roles(scope_id,party_key,role) VALUES('agent-s1','person:owner','viewer');")?
+        assert session_admitted(mut host, "owner", "s1")
+        let worker = ChordSession.new(10, "owner")?
+        worker.relay_role = .Worker { session: "s1" }
+        worker.peer_incarnation = .Some("c7089f05-8d6a-4340-a9aa-a17f39d266a0")
+        assert register_peer(mut host, mut worker)
+        let page = ChordSession.new(1, "owner")?
+        assert register_peer(mut host, mut page)
+        let i = peer_index(host, 1) ?? fail NotFound {}
+        let origin = host.peers[i].flow.origin
+        let hold = dispatch_relay(mut host, i, 1, 10, relay_test_hold(1))
+        assert hold.len() == 1
+        let .Hold { limit, .. } = hold[0].env.frame else { assert false; return }
+        assert limit == .Some(marrow.ribo_chord.DEFAULT_MAX_DECODED_BYTES)
+        let call = marrow.ribo_chord.WireEnvelope.plain(.Call { hold: 1, method: 0, call_id: 7, old: false, payload: .None })
+        assert dispatch_relay(mut host, i, 1, 0, call).len() == 1
+        let release = marrow.ribo_chord.WireEnvelope.plain(.Release { hold: 1 })
+        assert dispatch_relay(mut host, i, 1, 0, release).len() == 1
+        assert host.peers[i].calls.is_empty() && host.running.size() == 0
+        assert dispatch_relay(mut host, i, 1, 10, relay_test_hold(2)).len() == 1
+        let active = marrow.ribo_chord.WireEnvelope.plain(.Call { hold: 2, method: 0, call_id: 8, old: false, payload: .None })
+        assert dispatch_relay(mut host, i, 1, 0, active).len() == 1
+        for _i in 0u64..2u64 {
+            queue_local_delivery(mut host, 1, marrow.ribo_chord.WireEnvelope.plain(.Bound { holds: [] }))
+        }
+        assert take_replies(mut host, 1).len() == 2
+        assert host.peers[i].flow.submit_delta(1, 0, [.Replace { value: .Bool { value: true } }]).is_none()
+        db.exec("UPDATE rs_roles SET role='none' WHERE scope_id='agent-s1' AND party_key='person:owner';")?
+        refresh_relay_access(mut host, db)
+        assert host.peers[i].holds.is_empty() && host.peers[i].calls.is_empty()
+        let fx = new_client_effects()
+        let out = ChordDispatchOutput { replies: [marrow.ribo_chord.WireEnvelope.plain(.Pong)] }
+        record_dispatch_effects(mut host, mut fx, 1, true, mut out)
+        let replies = take_replies(mut host, 1)
+        assert replies.len() == 4
+        assert replies[0].frame is .State { .. }
+        assert replies[1].frame is .Error { call_id: 8, .. }
+        assert replies[2].frame is .Failed { hold: 2, .. }
+        assert replies[3].frame is .Pong
+        let late = marrow.ribo_chord.WireEnvelope.with_origin(origin, .Result { call_id: 7, payload: .None })
+        assert dispatch_relay(mut host, i, 10, 0, late).is_empty()
+        assert host.router.route_upstream(10, late.clone()).is_none()
+    }
+}
+
+test "Relay caps retained hold count and bytes and refuses sends at the ACK cap" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi, marrow.cyto_sqlite.SqlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("relay-")?
+        defer { let _ = try tmp.close() }
+        let host = open_daemon_host(tmp.path(), marrow.ribo_auth.AdminPluginsPolicy.default())?
+        defer close_host(move host)
+        let page = ChordSession.new(1, "owner")?
+        assert register_peer(mut host, mut page)
+        for id in 0..RELAY_HOLD_COUNT {
+            assert dispatch_relay(mut host, 0, 1, 10, relay_test_hold(id)).len() == 1
+        }
+        let excess = dispatch_relay(mut host, 0, 1, 10, relay_test_hold(RELAY_HOLD_COUNT))
+        assert excess.len() == 1 && excess[0].target_link == 1 && excess[0].env.frame is .Failed { .. }
+        for id in 1..RELAY_HOLD_COUNT {
+            let _ = dispatch_relay(mut host, 0, 1, 0, marrow.ribo_chord.WireEnvelope.plain(.Release { hold: id }))
+        }
+        let half = marrow.ribo_chord.Part { raw: Vec.filled(RELAY_HOLD_BYTES / 2u64, 32u8), deflated: false }
+        let accepted = dispatch_relay(mut host, 0, 1, 10, relay_test_hold(1, half))
+        assert accepted.len() == 1 && accepted[0].target_link == 10
+        let too_large = dispatch_relay(mut host, 0, 1, 10, relay_test_hold(2, half))
+        assert too_large.len() == 1 && too_large[0].target_link == 1 && too_large[0].env.frame is .Failed { .. }
+        let frames: Vec<marrow.ribo_chord.RelayForward> = []
+        let bound = marrow.ribo_chord.WireEnvelope.plain(.Bound { holds: [] })
+        for _i in 0..RELAY_ACK_LIMIT { local_delivery(mut host, 1, bound, mut frames) }
+        assert frames.len() == RELAY_ACK_LIMIT
+        local_delivery(mut host, 1, bound, mut frames)
+        assert frames.len() == RELAY_ACK_LIMIT && host.failed_links.contains(1)
+    }
+}
+
+test "Relay charges only the current Follow membership against retained Hold bytes" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi, marrow.cyto_sqlite.SqlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("relay-")?
+        defer { let _ = try tmp.close() }
+        let host = open_daemon_host(tmp.path(), marrow.ribo_auth.AdminPluginsPolicy.default())?
+        defer close_host(move host)
+        let page = ChordSession.new(1, "owner")?
+        assert register_peer(mut host, mut page)
+
+        let mib: u64 = 1024u64 * 1024u64
+        let request_bytes = relay_request_bytes(relay_test_hold(1))
+        let initial_members: Vec<u64> = Vec.with_capacity(8u64 * mib / 64u64)
+        for member in 0..(8u64 * mib / 64u64) { initial_members.push(member) }
+        let request = relay_test_hold(1, marrow.ribo_chord.Part.from_str("{}", false),
+            .Some(marrow.ribo_chord.HoldFollows { members: move initial_members, n: 1 }))
+        let accepted = dispatch_relay(mut host, 0, 1, 10, request)
+        assert accepted.len() == 1 && accepted[0].target_link == 10
+        assert relay_retained_bytes(host.peers[0], 2) == request_bytes + 8u64 * mib
+
+        let next_members: Vec<u64> = Vec.with_capacity(10u64 * mib / 64u64)
+        for member in 0..(10u64 * mib / 64u64) { next_members.push(member) }
+        let follow = marrow.ribo_chord.WireEnvelope.plain(.Follow { hold: 1, members: move next_members, n: 2 })
+        let replaced = dispatch_relay(mut host, 0, 1, 0, follow)
+        assert replaced.len() == 1 && replaced[0].target_link == 10 && replaced[0].env.frame is .Follow { n: 2, .. }
+        assert !host.failed_links.contains(1)
+        assert relay_retained_bytes(host.peers[0], 2) == request_bytes + 10u64 * mib
+    }
+}
+
+test "Parent handover closes the predecessor origin while its transport remains open" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi, marrow.cyto_sqlite.SqlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("relay-")?
+        defer { let _ = try tmp.close() }
+        let host = open_daemon_host(tmp.path(), marrow.ribo_auth.AdminPluginsPolicy.default())?
+        defer close_host(move host)
+        let first = ChordSession.new(1, "owner")?
+        first.relay_role = .Parent
+        assert register_peer(mut host, mut first)
+        let origin = first.flow.origin
+        assert dispatch_relay(mut host, 0, 1, 10, relay_test_hold(1)).len() == 1
+        let second = ChordSession.new(2, "owner")?
+        second.relay_role = .Parent
+        assert register_peer(mut host, mut second)
+        advance_drains(mut host, 0)
+        assert route_link(host, .Parent) == .Some(2)
+        assert peer_index(host, 1).is_none()
+        let closes = host.deferred.pop()?
+        assert closes.target_link == 10 && closes.env.origin == .Some(origin) && closes.env.frame is .Closed
+        assert host.router.close_downstream(1).is_empty()
+    }
+}
+
+test "Failed recorded send closes the transport and discards its flow" {
+    provide { marrow.ribo_client.PosixNet, marrow.ribo_client.SshEnvPosix, pty.PtySys, std.os.Libc,
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        RoamNetFfi,
+        marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.sys.OpenSslTls,
+        http.DnsLookup,
+        marrow.mito_ai.HttpTransport,
+        marrow.mito_tools.LocalToolExecutor(),
+        marrow.mito_codemode.QjsFfi,
+        marrow.ribo_ipc.ChordSockFfi,
+        marrow.ribo_widgets.WidgetFfi,
+        StubWidgetRunner(true)
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("relay-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        let d = RoamDaemon.start(DaemonOptions {
+            data_dir: std.path.join(root, "pi"),
+            home_dir: root,
+            port: 0u16,
+            expected_uid: .Some(RoamNetFfi.geteuid()),
+        })?
+        defer RoamDaemon.close(move d)
+        let page = ChordSession.new(1, "owner")?
+        assert register_peer(mut d.host, mut page)
+        let origin = page.flow.origin
+        assert dispatch_relay(mut d.host, 0, 1, 10, relay_test_hold(1)).len() == 1
+        queue_local_delivery(mut d.host, 1, marrow.ribo_chord.WireEnvelope.plain(.Bound { holds: [] }))
+        assert d.host.peers[0].state_tickets == 1
+        d.http_clients.push(HttpClientSlot {
+            fd: -1, mode: .WebSocket, recv_buf: [], ws_frag_op: 0, ws_frag_buf: [], session: .Some(move page),
+        })
+        flush_recorded(mut d)
+        assert d.host.failed_links.contains(1)
+        reap_failed_links(mut d)
+        assert d.http_clients.is_empty() && d.host.peers.is_empty()
+        let closed = d.host.deferred.pop()?
+        assert closed.target_link == 10 && closed.env.origin == .Some(origin) && closed.env.frame is .Closed
+        let radius = ChordSession.new(2, "owner")?
+        assert register_peer(mut d.host, mut radius)
+        d.radius_streams.push(RadiusStreamSlot { stream_id: 1, session: move radius })
+        std.sync.Channel.close(d.radius_out_ch)
+        queue_local_delivery(mut d.host, 2, marrow.ribo_chord.WireEnvelope.plain(.Bound { holds: [] }))
+        flush_recorded(mut d)
+        assert d.host.failed_links.contains(2)
+        reap_failed_links(mut d)
+        assert d.radius_streams.is_empty() && d.host.peers.is_empty()
+
+    }
+}

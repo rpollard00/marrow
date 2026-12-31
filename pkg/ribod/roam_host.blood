@@ -1,5 +1,10 @@
 namespace marrow.ribod
 
+priv const RELAY_HOLD_COUNT: u64 = 64
+priv const RELAY_HOLD_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const RELAY_ACK_LIMIT: u64 = 512
+priv const RELAY_CANCELED_CALL_LIMIT: u64 = 256
+
 priv const HOST_ROUTED_LISTS: [str; 2] = ["pi.things.selection-list", "pi.things.share-list"]
 
 priv struct HostedProjection {
@@ -8,7 +13,73 @@ priv struct HostedProjection {
     priv ticks: Vec<str>
 }
 
+// A route belongs to a greeted transport, never to the principal or address
+// advertised by a Hold. Only the same-uid runner can issue a peer ticket.
+@derive(Eq)
+priv enum RelayRole {
+    Client
+    Parent
+    Worker { session: str }
+}
+
+priv struct RelayDrain {
+    previous: u64
+    successor: u64
+    activation: Option<(str, str)>
+    deadline: i64
+}
+
+priv struct PendingStart {
+    session: str
+    hold: u64
+    request: marrow.ribo_chord.WireEnvelope
+    bytes: u64
+    deadline: i64
+}
+
+priv struct RelayPeer {
+    // A local runner can park a ticket request until first authorized use.
+    starter: Option<(str, u64, u64)> = .None
+    starting: Vec<PendingStart> = []
+    idle_ms: u64 = 0
+    idle_since: i64 = 0
+    retired: bool = false
+    agent: Option<str> = .None
+    counted: Map<u64, marrow.ribo_things.InFlightCall> = Map.new()
+    status_holds: Set<u64> = Set.new()
+    // Keep the authorized request, never a decoded copy of its opaque params.
+    requests: Map<u64, marrow.ribo_chord.WireEnvelope> = Map.new()
+    request_bytes: Map<u64, u64> = Map.new()
+    follow_bytes: Map<u64, u64> = Map.new()
+    canceled: Set<u64> = Set.new()
+    state_tickets: u64 = 0
+    event_tickets: u64 = 0
+    failures: Map<u64, str> = Map.new()
+    late: Set<u64> = Set.new()
+    waiting: Vec<marrow.ribo_chord.WireEnvelope> = []
+    role: RelayRole
+    person: str
+    flow: marrow.ribo_chord.OriginFlow
+    queued_ops: u64 = 0
+    rebinds: Map<u64, marrow.ribo_chord.BoundEntry> = Map.new()
+    ticket: Option<(str, RelayRole, i64, u64)> = .None
+    holds: Map<u64, u64> = Map.new()
+    calls: Map<u64, (u64, u64)> = Map.new()
+}
+
 priv linear struct DaemonHost {
+    priv kind_values: Vec<str> = []
+    priv kinds_dirty: bool = false
+    priv access_revision: Option<(i64, i64)> = .None
+    priv running: marrow.ribo_things.RunningCalls = marrow.ribo_things.RunningCalls.new()
+    priv access_reads: u64 = 0
+    priv drains: Vec<RelayDrain> = []
+    priv router: marrow.ribo_chord.RelayRouter = marrow.ribo_chord.RelayRouter.new()
+    priv peers: Vec<RelayPeer> = []
+    priv deferred: Vec<marrow.ribo_chord.RelayForward> = []
+    priv failed_links: Set<u64> = Set.new()
+    priv sessions: marrow.mito_threads.SessionStore
+    priv relay_key: std.crypto.SipKey
     priv held: HeldStore = HeldStore.new(1, 0, 0)
     priv refs: Map<u64, u64> = Map.new()
     priv lists: marrow.ribo_chord.ChordHost
@@ -62,14 +133,20 @@ priv fn open_daemon_host(data: str, policy: marrow.ribo_auth.AdminPluginsPolicy)
     }
     // The daemon owns persistence through ChordStore. R25's transient host
     // tables have a different schema and must not shadow the durable tables.
+    let relay_key = marrow.ribo_auth.random_sip_key() ?? fail .Io { msg: "Cannot initialize link flow" }
+    std.sys.Fs.make_dir_all("$data/server") ?? fail .Io { msg: "Cannot create server directory" }
+    let sessions = marrow.mito_threads.SessionStore.open("$data/server/store.sqlite") ?? fail .Io { msg: "Cannot open session admission" }
     let runtime = match try marrow.ribo_chord.HostRuntime.open(":memory:", false, roots.view_of(), ["server", "web", "worker"], 0u64) {
         .Ok(rt) => rt
-        .Err(e) => fail .Io { msg: "Cannot open Chord host: $e" }
+        .Err(e) => {
+            marrow.mito_threads.SessionStore.close(move sessions)
+            fail .Io { msg: "Cannot open Chord host: $e" }
+        }
     }
     let services = marrow.ribo_client.RoamServices.new(data, "$data/server")
     services.vcs = local_vcs()
     let lists = marrow.ribo_chord.ChordHost.new(.Some("server"), .Some("server"), 0u64)
-    let host = DaemonHost { lists, runtime: move runtime, projections: Map.new(), discovered: [], failures: PluginFailuresTracker.new(), services }
+    let host = DaemonHost { sessions: move sessions, relay_key, lists, runtime: move runtime, projections: Map.new(), discovered: [], failures: PluginFailuresTracker.new(), services }
     errdefer close_host(move host)
     let init: Result<(), marrow.ribo_chord.ChordError> = try {
         let serves: Vec<marrow.ribo_chord.HostServiceSpec> = []
@@ -93,6 +170,27 @@ priv fn open_daemon_host(data: str, policy: marrow.ribo_auth.AdminPluginsPolicy)
     }
     if init is .Err(e) { fail .Chord { err: e } }
     move host
+}
+
+// Build once per discovery. A page reads the in-memory registry and keeps
+// its normal HostFollow dictionaries across plugin selection changes.
+priv fn selected_kinds(switches: Map<str, bool>, policy: marrow.ribo_auth.AdminPluginsPolicy) -> Vec<str> {
+    let catalog = roam_kinds()
+    for index in [1u64, 3u64] {
+        let .Ok(.Object { keys, values }) = try std.json.Value.parse(catalog[index]) else { continue }
+        let selected = std.json.Writer.new()
+        selected.object { mut selected =>
+            for i in 0..keys.len() {
+                let item = values[i].encode()
+                let owner = json_opt_str_field(item, "plugin") ?? continue
+                if web_plugin_denied(policy.deny.view_of(), owner) { continue }
+                if !policy.required.contains(owner) && switches.lookup(owner) == .Some(false) { continue }
+                write_raw_json_field(mut selected, keys[i], item)
+            }
+        }
+        catalog[index] = selected.finish()
+    }
+    move catalog
 }
 
 priv fn discover_host(mut host: DaemonHost, policy: marrow.ribo_auth.AdminPluginsPolicy, db_path: str)
@@ -196,6 +294,11 @@ priv fn discover_host(mut host: DaemonHost, policy: marrow.ribo_auth.AdminPlugin
             failed.push(FailedPluginEntry { plugin: name.clone(), lines: [reason.clone()] })
         }
     }
+    let catalog = selected_kinds(inputs.switches, policy)
+    if catalog != host.kind_values {
+        host.kinds_dirty = !host.kind_values.is_empty()
+        host.kind_values = move catalog
+    }
     host.discovered = move active
     for problem in found.problems {
         failed.push(FailedPluginEntry { plugin: problem.entry.clone() ?? "plugins", lines: [problem.error.clone()] })
@@ -242,7 +345,8 @@ priv fn release_host_ref(mut host: DaemonHost, key: str, token: HeldTakeToken, n
     host.runtime.objects.release_ref(key, id, now)
 }
 
-priv fn release_session(mut host: DaemonHost, mut admission: marrow.ribo_things.RoamAdmission, sess: ChordSession) {
+priv fn release_session(mut host: DaemonHost, mut admission: marrow.ribo_things.RoamAdmission, sess: ChordSession) needs { marrow.cyto_sqlite.SqlSys } {
+    close_peer(mut host, sess.link_id)
     let released_web_ref = false
     for binding in sess.holds {
         admission.evaluator.arena.remove(binding.sub_id)
@@ -251,6 +355,7 @@ priv fn release_session(mut host: DaemonHost, mut admission: marrow.ribo_things.
         }
     }
     if released_web_ref { let _ = host.runtime.objects.gc_collect_ended() }
+    for frame in move host.runtime.objects.drain_outbound() { host.deferred.push(move frame) }
 }
 
 priv fn bind_projection(mut host: DaemonHost, scope: marrow.ribo_chord.HostScope, sess: ChordSession,
@@ -282,8 +387,12 @@ priv fn projection_delta(mut host: DaemonHost, mut binding: ChordHoldBinding, pe
 }
 
 priv fn close_host(move host: DaemonHost) needs { marrow.cyto_sqlite.SqlSys } {
+    for peer in host.peers {
+        if !peer.retired && peer.role is .Worker { session } { let _ = try host.sessions.set_current_incarnation(session, "") }
+    }
     host.lists.close()
-    let DaemonHost { runtime, services: _, projections: _, discovered: _ } = move host
+    let DaemonHost { runtime, sessions, services: _, projections: _, discovered: _ } = move host
+    marrow.mito_threads.SessionStore.close(move sessions)
     runtime.close()
 }
 
@@ -302,4 +411,350 @@ priv fn release_web_holds(mut daemon_host: DaemonHost, mut admission: marrow.rib
     }
     sess.holds = move kept
     if released_web_ref { let _ = daemon_host.runtime.objects.gc_collect_ended() }
+}
+
+priv fn peer_index(host: DaemonHost, link: u64) -> Option<u64> {
+    for i in 0..host.peers.len() {
+        if host.peers[i].flow.link_id == link { return .Some(i) }
+    }
+    .None
+}
+
+priv fn route_link(host: DaemonHost, role: RelayRole) -> Option<u64> {
+    for peer in host.peers {
+        if peer.retired || peer.role != role { continue }
+        for drain in host.drains {
+            if drain.successor == peer.flow.link_id { return .Some(drain.previous) }
+        }
+        return .Some(peer.flow.link_id)
+    }
+    .None
+}
+
+priv fn redeem_peer_ticket(mut host: DaemonHost, token: str, now: i64) -> Option<(RelayRole, u64)> {
+    for peer in mut host.peers {
+        let .Some((secret, role, expires, idle)) = peer.ticket.clone() else { continue }
+        if secret != token { continue }
+        peer.ticket = .None
+        if now >= expires { return .None }
+        return .Some((role, idle))
+    }
+    .None
+}
+
+priv fn register_peer(mut host: DaemonHost, mut sess: ChordSession, now: i64 = 0) -> bool needs { marrow.cyto_sqlite.SqlSys } {
+    if peer_index(host, sess.link_id).is_some() { return false }
+    let agent: Option<str> = .None
+    let trusted = !(sess.relay_role is .Client)
+    let activation: Option<(str, str)> = .None
+    if sess.relay_role is .Worker { session } {
+        let incarnation = sess.peer_incarnation ?? return false
+        if (try host.sessions.get_agent_by_session(session)) is .Ok(.Some(row)) { agent = .Some(row.agent_thing_id) }
+        activation = .Some((session.clone(), incarnation.clone()))
+    }
+    if trusted && route_link(host, sess.relay_role) is .Some(previous) {
+        if draining_worker(host, previous) { return false }
+        host.drains.push(RelayDrain {
+            previous, successor: sess.link_id, activation: move activation, deadline: now + RUNNER_RECOVERY_MS.to_i64(),
+        })
+    } else if activation is .Some((session, incarnation))
+        && (try host.sessions.set_current_incarnation(session, incarnation)).is_err() { return false }
+    let origin = host.router.register_downstream(sess.link_id, trusted)
+    // HostFollow only borrows the session's key when binding. The peer flow
+    // owns every send ticket, including replies received on a different link.
+    sess.flow.origin = origin
+    let flow = marrow.ribo_chord.OriginFlow.new_with_key(sess.link_id, origin, sess.flow.call_window, host.relay_key)
+    host.peers.push(RelayPeer { agent, idle_ms: sess.relay_idle_ms, role: sess.relay_role.clone(), person: sess.principal.clone(), flow: move flow })
+    true
+}
+
+priv fn close_peer(mut host: DaemonHost, link: u64) needs { marrow.cyto_sqlite.SqlSys } {
+    for drain in move std.mem.replace(mut host.drains, []) {
+        if drain.successor == link {
+            resume_worker(mut host, drain, drain.previous)
+            if peer_index(host, link) is .Some(index) { host.peers[index].retired = true }
+        } else if drain.previous == link {
+            finish_workers(mut host, drain, true)
+        } else { host.drains.push(move drain) }
+    }
+    let idx = peer_index(host, link) ?? return
+    let role = host.peers[idx].role.clone()
+    if !host.peers[idx].retired && role is .Worker { session } {
+        let _ = try host.sessions.set_current_incarnation(session, "")
+    }
+    detach_relay_origin(mut host, link)
+    if role is .Client { return }
+    // Retire only the failed worker's calls and holds. Keep the downstream
+    // origin and outstanding ACK tickets for all its surviving links.
+    for i in 0..host.peers.len() {
+        let origin = host.peers[i].flow.origin
+        let downstream = host.peers[i].flow.link_id
+        let calls = host.peers[i].calls.keys_view().to_vec()
+        for call_id in calls {
+            if host.peers[i].calls.lookup(call_id) is .Some((owner, _)) && owner == link {
+                let error = marrow.ribo_chord.WireEnvelope.with_origin(origin, web_failure(call_id, "Worker disconnected"))
+                for frame in move dispatch_relay(mut host, i, link, 0, error) { host.deferred.push(move frame) }
+            }
+        }
+        let holds = host.peers[i].holds.keys_view().to_vec()
+        for hold in holds {
+            if host.peers[i].holds.lookup(hold) != .Some(link) { continue }
+            let release = marrow.ribo_chord.WireEnvelope.plain(.Release { hold })
+            for frame in move dispatch_relay(mut host, i, downstream, 0, release) {
+                if frame.target_link != link { host.deferred.push(move frame) }
+            }
+            host.deferred.push(relay_failure(downstream, hold, .Waiting, "unavailable", "Worker disconnected"))
+        }
+    }
+}
+
+priv fn detach_relay_origin(mut host: DaemonHost, link: u64) {
+    let i = peer_index(host, link) ?? return
+    let peer = host.peers.swap_remove(i) ?? return
+    for id in peer.counted.keys_view().to_vec() {
+        if peer.counted.remove(id) is .Some(token) { host.running.end_call(mut token) }
+    }
+    for frame in move host.router.close_downstream(link) { host.deferred.push(move frame) }
+}
+
+priv fn relay_failure(link: u64, hold: u64, cause: marrow.ribo_chord.FailCauseKind, code: str, message: str)
+    -> marrow.ribo_chord.RelayForward {
+    marrow.ribo_chord.RelayForward { target_link: link, env: marrow.ribo_chord.WireEnvelope.plain(.Failed {
+        hold, cause_kind: cause, error_json: roam_error(code, message), retry_in_ms: .None,
+    }) }
+}
+
+priv fn session_admitted(mut host: DaemonHost, person: str, session: str) -> bool needs { marrow.cyto_sqlite.SqlSys } {
+    host.access_reads += 1
+    let caller = marrow.mito_threads.SessionPrincipal.Person { person_id: person.clone(), name: person.clone() }
+    (try host.sessions.session_access(.Server, session, caller)) is .Ok(.Some(_))
+}
+
+// An existing, admitted route shares the caller's SessionAccess answer.
+// The serving connection's data_version covers writes from other connections,
+// total_changes covers commits made on that connection itself.
+priv fn access_revision(db: marrow.cyto_sqlite.Db) -> Option<(i64, i64)> needs { marrow.cyto_sqlite.SqlSys } {
+    let st = db.prepare("SELECT data_version,total_changes() FROM pragma_data_version") ?? return .None
+    defer st.finalize()
+    if (try st.step()) is .Ok(.Row) { return .Some((st.col_i64(0), st.col_i64(1))) }
+    .None
+}
+
+priv fn refresh_relay_access(mut host: DaemonHost, db: marrow.cyto_sqlite.Db) needs { marrow.cyto_sqlite.SqlSys } {
+    if !host.peers.any(|p| p.role is .Client && !p.holds.is_empty()) {
+        host.access_revision = .None
+        return
+    }
+    let revision = access_revision(db)
+    if revision.is_some() && host.access_revision == revision { return }
+    host.access_revision = revision
+    let checked: Map<(str, u64), bool> = Map.new()
+    for i in 0..host.peers.len() {
+        if !(host.peers[i].role is .Client) { continue }
+        let link = host.peers[i].flow.link_id
+        let person = host.peers[i].person.clone()
+        let holds = host.peers[i].holds.keys_view().to_vec()
+        for hold in holds {
+            let worker = host.peers[i].holds.lookup(hold) ?? continue
+            let w = peer_index(host, worker) ?? continue
+            let .Worker { session } = host.peers[w].role.clone() else { continue }
+            let key = (person.clone(), worker)
+            let allowed = checked.lookup(key) ?? {
+                let answer = session_admitted(mut host, person, session)
+                checked.insert(key, answer)
+                answer
+            }
+            if allowed { continue }
+            let origin = host.peers[i].flow.origin
+            for call_id in host.peers[i].calls.keys_view().to_vec() {
+                if host.peers[i].calls.lookup(call_id) != .Some((worker, hold)) { continue }
+                let error = marrow.ribo_chord.WireEnvelope.with_origin(origin, web_failure(call_id, "Session access revoked"))
+                for frame in move dispatch_relay(mut host, i, worker, 0, error) { host.deferred.push(move frame) }
+                fence_relay_call(mut host, i, call_id)
+            }
+            let release = marrow.ribo_chord.WireEnvelope.plain(.Release { hold })
+            let frames: Vec<marrow.ribo_chord.RelayForward> = []
+            flush_local(mut host, i, mut frames)
+            for frame in move dispatch_relay(mut host, i, link, 0, release) { frames.push(move frame) }
+            for frame in move frames { host.deferred.push(move frame) }
+            host.deferred.push(relay_failure(link, hold, .Denied, "forbidden", "Session access revoked"))
+        }
+    }
+}
+
+priv fn shared_session_access(mut host: DaemonHost, db: marrow.cyto_sqlite.Db, person: str, session: str)
+    -> bool needs { marrow.cyto_sqlite.SqlSys } {
+    if host.access_revision.is_none() { host.access_revision = access_revision(db) }
+    if route_link(host, .Worker { session: session.clone() }) is .Some(worker) {
+        for peer in host.peers {
+            if peer.person != person || !(peer.role is .Client) { continue }
+            for hold in peer.holds.keys_view() {
+                if peer.holds.lookup(hold) == .Some(worker) { return true }
+            }
+        }
+    }
+    session_admitted(mut host, person, session)
+}
+
+priv fn draining_worker(host: DaemonHost, link: u64) -> bool {
+    host.drains.any(|drain| drain.previous == link)
+}
+
+priv fn has_running_calls(host: DaemonHost, worker: u64) -> bool {
+    for peer in host.peers {
+        for id in peer.calls.keys_view() {
+            if peer.calls.lookup(id) is .Some((link, _)) && link == worker { return true }
+        }
+    }
+    false
+}
+
+// The runner receives a credential only after admission. Treat the entire
+// launch interval as untrusted and check access again at worker Hello.
+priv fn advance_starts(mut host: DaemonHost, now: i64) needs { marrow.cyto_sqlite.SqlSys } {
+    for i in 0..host.peers.len() {
+        if host.peers[i].starting.is_empty() { continue }
+        let link = host.peers[i].flow.link_id
+        for start in move std.mem.replace(mut host.peers[i].starting, []) {
+            let .Some(worker) = route_link(host, .Worker { session: start.session.clone() }) else {
+                if start.deadline > now { host.peers[i].starting.push(move start) }
+                else { host.deferred.push(relay_failure(link, start.hold, .Waiting, "no_route", "Worker did not start")) }
+                continue
+            }
+            let person = host.peers[i].person.clone()
+            if host.peers[i].role is .Client && !session_admitted(mut host, person, start.session) {
+                host.deferred.push(relay_failure(link, start.hold, .Denied, "forbidden", "Session access revoked"))
+                continue
+            }
+            for frame in move dispatch_relay(mut host, i, link, worker, start.request) { host.deferred.push(move frame) }
+        }
+    }
+}
+
+priv fn idle_worker_links(mut host: DaemonHost, now: i64) -> Vec<u64> {
+    let expired: Vec<u64> = []
+    for i in 0..host.peers.len() {
+        let idle = host.peers[i].idle_ms
+        if idle == 0 || !(host.peers[i].role is .Worker { .. }) { continue }
+        let worker = host.peers[i].flow.link_id
+        let busy = has_running_calls(host, worker)
+        for drain in host.drains {
+            if drain.previous == worker || drain.successor == worker { busy = true }
+        }
+        for peer in host.peers {
+            for key in peer.holds.keys_view() {
+                if peer.holds.lookup(key) == .Some(worker) { busy = true; break }
+            }
+        }
+        if busy { host.peers[i].idle_since = 0 }
+        else if host.peers[i].idle_since == 0 { host.peers[i].idle_since = now }
+        else if now - host.peers[i].idle_since >= idle.to_i64() { expired.push(worker) }
+    }
+    move expired
+}
+
+priv fn advance_drains(mut host: DaemonHost, now: i64) needs { marrow.cyto_sqlite.SqlSys } {
+    if host.drains.is_empty() { return }
+    let pending = std.mem.replace(mut host.drains, [])
+    for drain in pending {
+        let busy = has_running_calls(host, drain.previous)
+        if busy && now < drain.deadline { host.drains.push(drain.clone()) }
+        else { finish_workers(mut host, drain, busy) }
+    }
+}
+
+priv fn finish_workers(mut host: DaemonHost, drain: RelayDrain, interrupted: bool) needs { marrow.cyto_sqlite.SqlSys } {
+    if peer_index(host, drain.previous).is_none() { return }
+    if drain.activation is .Some((session, incarnation))
+        && (try host.sessions.set_current_incarnation(session, incarnation)).is_err() {
+        detach_relay_origin(mut host, drain.successor)
+        resume_worker(mut host, drain, drain.previous)
+        return
+    }
+    if interrupted {
+        for i in 0..host.peers.len() {
+            let origin = host.peers[i].flow.origin
+            for call_id in host.peers[i].calls.keys_view().to_vec() {
+                if host.peers[i].calls.lookup(call_id) is .Some((worker, _)) && worker == drain.previous {
+                    let error = marrow.ribo_chord.WireEnvelope.with_origin(origin, web_failure(call_id, "Worker drain ended"))
+                    for frame in move dispatch_relay(mut host, i, worker, 0, error) { host.deferred.push(move frame) }
+                }
+            }
+        }
+    }
+    resume_worker(mut host, drain, drain.successor)
+    detach_relay_origin(mut host, drain.previous)
+}
+
+// A successor gets the latest Follow set through RelayRouter.rebind. Pages
+// arriving during drain never observe the old worker's binding or a failure.
+priv fn resume_worker(mut host: DaemonHost, drain: RelayDrain, target: u64) {
+    for i in 0..host.peers.len() {
+        let link = host.peers[i].flow.link_id
+        if link == drain.previous && target != drain.previous { continue }
+        let origin = host.peers[i].flow.origin
+        for hold in host.peers[i].holds.keys_view().to_vec() {
+            if host.peers[i].holds.lookup(hold) != .Some(drain.previous) { continue }
+            let late = host.peers[i].late.remove(hold)
+            if !late && target == drain.previous { continue }
+            let request = host.peers[i].requests.lookup(hold) ?? continue
+            if !late {
+                host.deferred.push(marrow.ribo_chord.RelayForward {
+                    target_link: drain.previous, env: marrow.ribo_chord.WireEnvelope.with_origin(origin, .Release { hold }),
+                })
+                host.deferred.push(marrow.ribo_chord.RelayForward {
+                    target_link: link, env: marrow.ribo_chord.WireEnvelope.plain(.Loading { hold }),
+                })
+            }
+            for frame in move dispatch_relay(mut host, i, link, target, request) { host.deferred.push(move frame) }
+        }
+        for queued in move std.mem.replace(mut host.peers[i].waiting, []) {
+            let .Call { hold, call_id, .. } = queued.frame else { continue }
+            let .Some(worker) = host.peers[i].holds.lookup(hold) else {
+                host.deferred.push(marrow.ribo_chord.RelayForward {
+                    target_link: link, env: marrow.ribo_chord.WireEnvelope.plain(web_failure(call_id, "Released")),
+                })
+                continue
+            }
+            if worker != target { host.peers[i].waiting.push(move queued); continue }
+            for frame in move dispatch_relay(mut host, i, link, 0, queued) { host.deferred.push(move frame) }
+        }
+    }
+}
+
+priv fn runner_status(host: DaemonHost) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_u64("accessReads", host.access_reads)
+        w.field_u64("runningEntries", host.running.size())
+        w.field_u64("revision", host.held.reload.revision)
+        w.field_bool("applying", host.held.reload.applying)
+    }
+    w.finish()
+}
+
+priv fn publish_reload(mut host: DaemonHost, applying: bool, mut out: ChordDispatchOutput) {
+    host.held.on_reload_move(applying)
+    let status = runner_status(host)
+    for i in 0..host.peers.len() {
+        let holds: Vec<marrow.ribo_chord.StateEntry> = []
+        for hold in host.peers[i].status_holds.items_view() {
+            let entry = marrow.ribo_chord.MemberOps {
+                member: 0, ops: marrow.ribo_chord.Part.from_str("[[\"r\",$status]]", false),
+            }
+            holds.push(marrow.ribo_chord.StateEntry { hold, members: [move entry], failed: [], fresh: [], retired: [] })
+        }
+        if holds.is_empty() { continue }
+        let link = host.peers[i].flow.link_id
+        local_delivery(mut host, link, marrow.ribo_chord.WireEnvelope.plain(.State { holds: move holds }), mut out.deliveries)
+    }
+}
+
+priv fn reload_host(mut host: DaemonHost, policy: marrow.ribo_auth.AdminPluginsPolicy, db_path: str, mut out: ChordDispatchOutput)
+    needs { std.sys.Fs, marrow.sys.PiSysFfi, marrow.cyto_sqlite.SqlSys } {
+    publish_reload(mut host, true, mut out)
+    if (try discover_host(mut host, policy, db_path)).is_err() {
+        host.failures.server_started([FailedPluginEntry { plugin: "plugins", lines: ["Discovery failed"] }])
+    }
+    publish_reload(mut host, false, mut out)
 }
