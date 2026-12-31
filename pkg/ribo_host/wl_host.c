@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/timerfd.h>
 #include <unistd.h>
 #include <wayland-client.h>
@@ -421,18 +422,42 @@ static const struct wl_pointer_listener k_ptr_listener = {
     .axis_relative_direction = on_ptr_axis_rel_dir,
 };
 
+#define BP_MAX_KEYMAP_BYTES (16u * 1024u * 1024u)
+
+int32_t blood_host_wayland_read_keymap(int32_t fd, uint8_t *dst, uint64_t size) {
+    if (!dst || size == 0 || size > BP_MAX_KEYMAP_BYTES) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)size) return 0;
+    size_t total = 0;
+    while (total < size) {
+        ssize_t n = pread(fd, dst + total, (size_t)size - total, (off_t)total);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return 0;
+        total += (size_t)n;
+    }
+    return memchr(dst, '\0', total) == dst + total - 1;
+}
+
 static void on_kbd_keymap(void *data, struct wl_keyboard *kb, uint32_t format, int32_t fd, uint32_t size) {
     (void)kb;
     BpWlDisplay *d = (BpWlDisplay *)data;
-    if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) { close(fd); return; }
-    char *map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (!d->xkb_ctx || format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 || size == 0 || size > BP_MAX_KEYMAP_BYTES) {
+        close(fd);
+        return;
+    }
+    uint8_t *bytes = malloc(size);
+    int32_t ok = blood_host_wayland_read_keymap(fd, bytes, size);
     close(fd);
-    if (map == MAP_FAILED) return;
+    struct xkb_keymap *keymap = ok ? xkb_keymap_new_from_buffer(
+        d->xkb_ctx, (const char *)bytes, size - 1u, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS) : NULL;
+    free(bytes);
+    if (!keymap) return;
+    struct xkb_state *state = xkb_state_new(keymap);
+    if (!state) { xkb_keymap_unref(keymap); return; }
     if (d->xkb_state) xkb_state_unref(d->xkb_state);
     if (d->xkb_keymap) xkb_keymap_unref(d->xkb_keymap);
-    d->xkb_keymap = xkb_keymap_new_from_string(d->xkb_ctx, map, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
-    munmap(map, size);
-    d->xkb_state = d->xkb_keymap ? xkb_state_new(d->xkb_keymap) : NULL;
+    d->xkb_keymap = keymap;
+    d->xkb_state = state;
 }
 
 static void on_kbd_enter(void *data, struct wl_keyboard *kb, uint32_t serial, struct wl_surface *surf, struct wl_array *keys) {

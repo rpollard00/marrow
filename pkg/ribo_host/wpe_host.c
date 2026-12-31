@@ -21,6 +21,7 @@
 #define BP_MAX_WEB_EVENTS       128u
 #define BP_MAX_SESSIONS         32u
 #define BP_MAX_ACTIVE_DOWNLOADS 32u
+#define BP_ORIGIN_CAP           512u
 
 typedef struct {
     uint64_t wv_handle;
@@ -62,7 +63,7 @@ struct BpWebView {
     WebKitInputMethodContext *im_ctx;
     GCancellable *cancellable;
     char host_nonce[33];
-    char expected_origin[512];
+    char expected_origin[BP_ORIGIN_CAP];
     char last_error[512];
     uint64_t doc_gen;
     uint32_t width_pt;
@@ -512,29 +513,31 @@ void bp_wpe_shutdown(void) {
 }
 
 static WebKitNetworkSession *bp_get_or_create_session(const char *storage_dir) {
-    char data_dir[1024];
-    char cache_dir[1024];
-    char canon[1024];
-    if (storage_dir && storage_dir[0]) {
-        char *r = realpath(storage_dir, canon);
-        if (!r) snprintf(canon, sizeof(canon), "%s", storage_dir);
-    } else {
-        snprintf(canon, sizeof(canon), "/tmp/bloodpie-default-session");
-    }
+    if (!storage_dir[0]) return webkit_network_session_new_ephemeral();
+    if (g_mkdir_with_parents(storage_dir, 0700) != 0) return NULL;
+    char *canon = realpath(storage_dir, NULL);
+    if (!canon) return NULL;
+
     for (uint32_t i = 0; i < g_session_count; i++) {
-        if (strcmp(g_sessions[i].canonical_path, canon) == 0 && g_sessions[i].session) {
+        if (strcmp(g_sessions[i].canonical_path, canon) == 0) {
+            free(canon);
             return g_object_ref(g_sessions[i].session);
         }
     }
-    snprintf(data_dir, sizeof(data_dir), "%s/data", canon);
-    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", canon);
-    g_mkdir_with_parents(data_dir, 0700);
-    g_mkdir_with_parents(cache_dir, 0700);
-    WebKitNetworkSession *sess = webkit_network_session_new(data_dir, cache_dir);
+    char *data_dir = g_build_filename(canon, "data", NULL);
+    char *cache_dir = g_build_filename(canon, "cache", NULL);
+    WebKitNetworkSession *sess = NULL;
+    if (g_mkdir_with_parents(data_dir, 0700) == 0 && g_mkdir_with_parents(cache_dir, 0700) == 0) {
+        sess = webkit_network_session_new(data_dir, cache_dir);
+    }
+    g_free(data_dir);
+    g_free(cache_dir);
     if (sess && g_session_count < BP_MAX_SESSIONS) {
-        g_sessions[g_session_count].canonical_path = strdup(canon);
+        g_sessions[g_session_count].canonical_path = canon;
         g_sessions[g_session_count].session = g_object_ref(sess);
         g_session_count++;
+    } else {
+        free(canon);
     }
     return sess;
 }
@@ -653,59 +656,50 @@ static void on_web_process_terminated(WebKitWebView *web_view,
     bp_wv_push_ev(wv, BP_WEB_EV_CRASHED, (int32_t)reason, "terminated");
 }
 
-static bool bp_parse_origin(const char *uri, char *out, size_t out_cap) {
-    if (!uri || !out || out_cap == 0) return false;
-    GUri *u = g_uri_parse(uri, G_URI_FLAGS_NONE, NULL);
-    if (!u) return false;
-    const char *scheme = g_uri_get_scheme(u);
-    const char *host = g_uri_get_host(u);
-    gint port = g_uri_get_port(u);
-    if (!scheme || !host || !host[0]) {
-        g_uri_unref(u);
-        return false;
+static bool bp_uri_text_valid(const char *text) {
+    if (!text || !g_utf8_validate(text, -1, NULL)) return false;
+    for (const char *p = text; *p; p = g_utf8_next_char(p)) {
+        gunichar c = g_utf8_get_char(p);
+        if (g_unichar_iscntrl(c) || g_unichar_isspace(c)) return false;
     }
-    char *lscheme = g_ascii_strdown(scheme, -1);
-    char *lhost = g_ascii_strdown(host, -1);
-    bool is_http = strcmp(lscheme, "http") == 0;
-    bool is_https = strcmp(lscheme, "https") == 0;
-    bool ok = false;
-    if (is_http || is_https) {
-        bool omit_port = (port < 0) || (is_http && port == 80) || (is_https && port == 443);
-        bool is_ipv6 = strchr(lhost, ':') != NULL;
-        int n;
-        if (omit_port) {
-            n = snprintf(out, out_cap, is_ipv6 ? "%s://[%s]" : "%s://%s", lscheme, lhost);
-        } else {
-            n = snprintf(out, out_cap, is_ipv6 ? "%s://[%s]:%d" : "%s://%s:%d", lscheme, lhost, (int)port);
-        }
-        ok = (n > 0 && (size_t)n < out_cap);
-    }
-    g_free(lscheme);
-    g_free(lhost);
-    g_uri_unref(u);
-    return ok;
+    return true;
 }
 
-static void bp_append_json_str(GString *gs, const char *s) {
-    g_string_append_c(gs, '"');
-    for (const unsigned char *p = (const unsigned char *)s; p && *p; p++) {
-        switch (*p) {
-        case '"':  g_string_append(gs, "\\\""); break;
-        case '\\': g_string_append(gs, "\\\\"); break;
-        case '\b': g_string_append(gs, "\\b"); break;
-        case '\f': g_string_append(gs, "\\f"); break;
-        case '\n': g_string_append(gs, "\\n"); break;
-        case '\r': g_string_append(gs, "\\r"); break;
-        case '\t': g_string_append(gs, "\\t"); break;
-        case '<':  g_string_append(gs, "\\u003c"); break;
-        case '>':  g_string_append(gs, "\\u003e"); break;
-        default:
-            if (*p < 0x20u) g_string_append_printf(gs, "\\u%04x", (unsigned)*p);
-            else g_string_append_c(gs, (char)*p);
-            break;
-        }
+static bool bp_parse_origin(const char *uri, bool strict, char *out, size_t out_cap) {
+    if (!bp_uri_text_valid(uri)) return false;
+    g_autoptr(GUri) parsed = g_uri_parse(uri, G_URI_FLAGS_HAS_PASSWORD, NULL);
+    if (!parsed || g_uri_get_userinfo(parsed) || g_uri_get_user(parsed) ||
+        g_uri_get_password(parsed)) return false;
+
+    const char *scheme = g_uri_get_scheme(parsed);
+    bool is_http = strcmp(scheme, "http") == 0;
+    bool is_https = strcmp(scheme, "https") == 0;
+    if (!is_http && !is_https) return false;
+
+    const char *host = g_uri_get_host(parsed);
+    if (!host || !host[0] || !bp_uri_text_valid(host) ||
+        strpbrk(host, "#%/<>?@[\\]^|")) return false;
+
+    // Check the original spelling because GUri accepts an empty port and normalizes dot segments.
+    const char *scheme_sep = uri + strlen(scheme);
+    if (!g_str_has_prefix(scheme_sep, "://")) return false;
+    const char *authority = scheme_sep + 3;
+    const char *suffix = authority + strcspn(authority, "/?#");
+    if (suffix == authority || suffix[-1] == ':') return false;
+    if (strict && *suffix && strcmp(suffix, "/") != 0) return false;
+
+    bool is_ipv6 = authority[0] == '[';
+    if (!is_ipv6 && strchr(host, ':')) return false;
+    int port = g_uri_get_port(parsed);
+    bool omit_port = port == -1 || (is_http && port == 80) || (is_https && port == 443);
+    g_autofree char *lower_host = g_ascii_strdown(host, -1);
+    int n;
+    if (omit_port) {
+        n = snprintf(out, out_cap, is_ipv6 ? "%s://[%s]" : "%s://%s", scheme, lower_host);
+    } else {
+        n = snprintf(out, out_cap, is_ipv6 ? "%s://[%s]:%d" : "%s://%s:%d", scheme, lower_host, port);
     }
-    g_string_append_c(gs, '"');
+    return n > 0 && (size_t)n < out_cap;
 }
 
 static bool bp_uri_is_radius_forward(const char *uri) {
@@ -773,15 +767,13 @@ static gboolean on_decide_policy(WebKitWebView *web_view,
         }
         if (g_ascii_strncasecmp(uri, "http://", 7) == 0 ||
             g_ascii_strncasecmp(uri, "https://", 8) == 0) {
-            char uri_origin[512];
-            if (!bp_parse_origin(uri, uri_origin, sizeof(uri_origin))) {
+            char uri_origin[BP_ORIGIN_CAP];
+            if (!bp_parse_origin(uri, false, uri_origin, sizeof(uri_origin))) {
                 webkit_policy_decision_ignore(decision);
                 return TRUE;
             }
             if (wv->expected_origin[0]) {
-                char exp_origin[512];
-                if (!bp_parse_origin(wv->expected_origin, exp_origin, sizeof(exp_origin)) ||
-                    strcmp(uri_origin, exp_origin) != 0) {
+                if (strcmp(uri_origin, wv->expected_origin) != 0) {
                     if (user_click || (is_redirect && bp_uri_is_radius_forward(uri))) {
                         bp_wv_push_ev(wv, BP_WEB_EV_EXTERNAL_URI, 0, uri);
                     }
@@ -1138,14 +1130,33 @@ BpWebView *bp_wpe_get_ptr(uint64_t h) {
     return g_webviews[idx].wv;
 }
 
+static bool bp_prepare_origin(const uint8_t *origin, uint64_t len, char out[BP_ORIGIN_CAP]) {
+    if (len == 0) {
+        out[0] = '\0';
+        return true;
+    }
+    if (!origin || len >= BP_ORIGIN_CAP || memchr(origin, '\0', len)) return false;
+    char input[BP_ORIGIN_CAP];
+    memcpy(input, origin, len);
+    input[len] = '\0';
+    return bp_parse_origin(input, true, out, BP_ORIGIN_CAP);
+}
+
 uint64_t blood_host_webview_open(const uint8_t *storage_dir, uint64_t storage_len,
                                  uint32_t w_pt, uint32_t h_pt, double scale,
                                  const uint8_t *expected_origin, uint64_t origin_len,
                                  uint32_t force_shm) {
+    char stor_c[512] = {0};
+    char pin[BP_ORIGIN_CAP];
+    if (!bp_prepare_origin(expected_origin, origin_len, pin) || storage_len >= sizeof(stor_c) ||
+        (storage_len && (!storage_dir || memchr(storage_dir, '\0', storage_len)))) return 0;
+    if (storage_len) memcpy(stor_c, storage_dir, storage_len);
     if (!bp_wpe_ensure_init(NULL, force_shm != 0)) return 0;
 
     BpWebView *wv = calloc(1, sizeof(*wv));
     if (!wv) return 0;
+    wv->session = bp_get_or_create_session(stor_c);
+    if (!wv->session) { free(wv); return 0; }
     wv->pending_fence_fd = -1;
     wv->width_pt = w_pt ? w_pt : 640;
     wv->height_pt = h_pt ? h_pt : 480;
@@ -1154,17 +1165,8 @@ uint64_t blood_host_webview_open(const uint8_t *storage_dir, uint64_t storage_le
     wv->cancellable = g_cancellable_new();
     bp_gen_nonce_hex(wv->host_nonce);
 
-    if (expected_origin && origin_len > 0 && origin_len < sizeof(wv->expected_origin)) {
-        memcpy(wv->expected_origin, expected_origin, origin_len);
-        wv->expected_origin[origin_len] = '\0';
-    }
+    g_strlcpy(wv->expected_origin, pin, sizeof(wv->expected_origin));
 
-    char stor_c[512] = {0};
-    if (storage_dir && storage_len > 0 && storage_len < sizeof(stor_c)) {
-        memcpy(stor_c, storage_dir, storage_len);
-        stor_c[storage_len] = '\0';
-    }
-    wv->session = bp_get_or_create_session(stor_c);
     g_signal_connect(wv->session, "download-started", G_CALLBACK(on_download_started), wv);
 
     wv->ucm = webkit_user_content_manager_new();
@@ -1367,12 +1369,16 @@ void blood_host_webview_set_visible(uint64_t h, uint32_t visible) {
     wpe_view_set_visible(wv->wpe_view, wv->visible ? TRUE : FALSE);
 }
 
-void blood_host_webview_set_expected_origin(uint64_t h, const uint8_t *origin, uint64_t len) {
+int32_t blood_host_webview_try_set_expected_origin(uint64_t h, const uint8_t *origin, uint64_t len) {
     BpWebView *wv = bp_wpe_get_ptr(h);
-    if (!wv) return;
-    if (!origin || len == 0 || len >= sizeof(wv->expected_origin)) { wv->expected_origin[0] = '\0'; return; }
-    memcpy(wv->expected_origin, origin, len);
-    wv->expected_origin[len] = '\0';
+    char pin[BP_ORIGIN_CAP];
+    if (!wv || !bp_prepare_origin(origin, len, pin)) return 0;
+    g_strlcpy(wv->expected_origin, pin, sizeof(wv->expected_origin));
+    return 1;
+}
+
+void blood_host_webview_set_expected_origin(uint64_t h, const uint8_t *origin, uint64_t len) {
+    (void)blood_host_webview_try_set_expected_origin(h, origin, len);
 }
 
 void blood_host_webview_set_dark_mode(uint64_t wv_h, uint32_t dark) {
@@ -1424,62 +1430,6 @@ void blood_host_webview_call_async_js(uint64_t h, uint64_t req_id,
     free(src);
 }
 
-static void bp_json_skip_ws(const char *s, uint64_t len, uint64_t *pos) {
-    while (*pos < len) {
-        char c = s[*pos];
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') (*pos)++;
-        else break;
-    }
-}
-
-static int bp_hex_digit(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
-static char *bp_json_parse_str(const char *s, uint64_t len, uint64_t *pos) {
-    if (*pos >= len || s[*pos] != '"') return NULL;
-    (*pos)++;
-    GString *out = g_string_new(NULL);
-    while (*pos < len) {
-        char c = s[(*pos)++];
-        if (c == '"') return g_string_free(out, FALSE);
-        if (c == '\\') {
-            if (*pos >= len) { g_string_free(out, TRUE); return NULL; }
-            char e = s[(*pos)++];
-            switch (e) {
-            case '"': g_string_append_c(out, '"'); break;
-            case '\\': g_string_append_c(out, '\\'); break;
-            case '/': g_string_append_c(out, '/'); break;
-            case 'b': g_string_append_c(out, '\b'); break;
-            case 'f': g_string_append_c(out, '\f'); break;
-            case 'n': g_string_append_c(out, '\n'); break;
-            case 'r': g_string_append_c(out, '\r'); break;
-            case 't': g_string_append_c(out, '\t'); break;
-            case 'u': {
-                if (*pos + 4 > len) { g_string_free(out, TRUE); return NULL; }
-                uint32_t cp = 0;
-                for (int i = 0; i < 4; i++) {
-                    int d = bp_hex_digit(s[*pos + i]);
-                    if (d < 0) { g_string_free(out, TRUE); return NULL; }
-                    cp = (cp << 4) | (uint32_t)d;
-                }
-                *pos += 4;
-                g_string_append_unichar(out, (gunichar)cp);
-                break;
-            }
-            default: g_string_free(out, TRUE); return NULL;
-            }
-        } else {
-            g_string_append_c(out, c);
-        }
-    }
-    g_string_free(out, TRUE);
-    return NULL;
-}
-
 static bool bp_is_js_ident(const char *s) {
     if (!s || !s[0]) return false;
     unsigned char c0 = (unsigned char)s[0];
@@ -1493,106 +1443,80 @@ static bool bp_is_js_ident(const char *s) {
     return true;
 }
 
+static bool bp_add_js_arg(GVariantBuilder *args, GString *body, const char *key, JSCValue *value) {
+    if (!bp_is_js_ident(key)) return false;
+    if (jsc_value_is_boolean(value)) {
+        g_variant_builder_add(args, "{sv}", key, g_variant_new_boolean(jsc_value_to_boolean(value)));
+    } else if (jsc_value_is_number(value)) {
+        g_variant_builder_add(args, "{sv}", key, g_variant_new_double(jsc_value_to_double(value)));
+    } else if (jsc_value_is_string(value) || jsc_value_is_null(value)) {
+        if (jsc_value_is_string(value)) {
+            g_autoptr(GBytes) bytes = jsc_value_to_string_as_bytes(value);
+            gsize len = g_bytes_get_size(bytes);
+            const char *text = g_bytes_get_data(bytes, NULL);
+            if (len == 0 || g_utf8_validate(text, len, NULL)) {
+                g_variant_builder_add(args, "{sv}", key,
+                    g_variant_new_take_string(len ? g_strndup(text, len) : g_strdup("")));
+                return true;
+            }
+        }
+        // WebKit cannot pass null or a string containing NUL as a GVariant argument.
+        // Use JavaScriptCore's own JSON serialization for the literal.
+        g_autofree char *literal = jsc_value_to_json(value, 0);
+        if (!literal) return false;
+        g_string_append_printf(body, "let %s = %s;\n", key, literal);
+    } else {
+        return false;
+    }
+    return true;
+}
+
 void blood_host_webview_call_async_js_json(uint64_t h, uint64_t req_id,
                                            const uint8_t *body, uint64_t body_len,
                                            const uint8_t *args_json, uint64_t args_len) {
     BpWebView *wv = bp_wpe_get_ptr(h);
-    if (!wv || !body || body_len == 0) return;
+    if (!wv || !body || body_len == 0 || body_len > G_MAXSSIZE ||
+        !g_utf8_validate((const char *)body, (gssize)body_len, NULL)) return;
 
-    GVariant *args = NULL;
-    GString *null_prefix = NULL;
-    if (args_json && args_len > 0) {
-        const char *s = (const char *)args_json;
-        uint64_t pos = 0;
-        bp_json_skip_ws(s, args_len, &pos);
-        if (pos < args_len && s[pos] == '{') {
-            pos++;
-            GVariantBuilder b;
-            g_variant_builder_init(&b, G_VARIANT_TYPE("a{sv}"));
-            bool ok = true;
-            bp_json_skip_ws(s, args_len, &pos);
-            if (pos < args_len && s[pos] == '}') {
-                pos++;
-            } else {
-                while (pos < args_len && ok) {
-                    bp_json_skip_ws(s, args_len, &pos);
-                    char *k = bp_json_parse_str(s, args_len, &pos);
-                    if (!k) { ok = false; break; }
-                    bp_json_skip_ws(s, args_len, &pos);
-                    if (pos >= args_len || s[pos] != ':') { g_free(k); ok = false; break; }
-                    pos++;
-                    bp_json_skip_ws(s, args_len, &pos);
-                    if (pos >= args_len) { g_free(k); ok = false; break; }
-                    if (s[pos] == '"') {
-                        char *v = bp_json_parse_str(s, args_len, &pos);
-                        if (!v) { g_free(k); ok = false; break; }
-                        g_variant_builder_add(&b, "{sv}", k, g_variant_new_string(v));
-                        g_free(v);
-                    } else if (args_len - pos >= 4 && strncmp(s + pos, "null", 4) == 0) {
-                        pos += 4;
-                        // libWPEWebKit-2.0 rejects GVariant maybe (g_variant_new_maybe) in call_async_javascript_function;
-                        // bind JSON null arguments as leading JS parameter-equivalent let-bindings instead.
-                        if (!bp_is_js_ident(k)) { g_free(k); ok = false; break; }
-                        if (!null_prefix) null_prefix = g_string_new(NULL);
-                        g_string_append_printf(null_prefix, "let %s = null;\n", k);
-                    } else if (args_len - pos >= 4 && strncmp(s + pos, "true", 4) == 0) {
-                        pos += 4;
-                        g_variant_builder_add(&b, "{sv}", k, g_variant_new_boolean(TRUE));
-                    } else if (args_len - pos >= 5 && strncmp(s + pos, "false", 5) == 0) {
-                        pos += 5;
-                        g_variant_builder_add(&b, "{sv}", k, g_variant_new_boolean(FALSE));
-                    } else if (s[pos] == '-' || (s[pos] >= '0' && s[pos] <= '9')) {
-                        char numbuf[64];
-                        uint64_t n = 0;
-                        bool is_float = false;
-                        while (pos < args_len && n < sizeof(numbuf) - 1) {
-                            char c = s[pos];
-                            if (c == '.' || c == 'e' || c == 'E') is_float = true;
-                            if (c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E' || (c >= '0' && c <= '9')) {
-                                numbuf[n++] = c;
-                                pos++;
-                            } else break;
-                        }
-                        numbuf[n] = '\0';
-                        if (is_float) {
-                            g_variant_builder_add(&b, "{sv}", k, g_variant_new_double(strtod(numbuf, NULL)));
-                        } else {
-                            g_variant_builder_add(&b, "{sv}", k, g_variant_new_int64((gint64)strtoll(numbuf, NULL, 10)));
-                        }
-                    } else {
-                        g_free(k);
+    GVariantBuilder args;
+    g_variant_builder_init(&args, G_VARIANT_TYPE("a{sv}"));
+    GString *full_body = g_string_sized_new((gsize)body_len);
+    bool ok = true;
+    if (args_len > 0) {
+        ok = false;
+        if (args_json && args_len <= G_MAXSSIZE &&
+            g_utf8_validate((const char *)args_json, (gssize)args_len, NULL)) {
+            g_autoptr(JSCContext) context = jsc_context_new();
+            g_autofree char *json = g_strndup((const char *)args_json, args_len);
+            g_autoptr(JSCValue) object = jsc_value_new_from_json(context, json);
+            if (object && jsc_value_is_object(object) && !jsc_value_is_array(object)) {
+                g_auto(GStrv) keys = jsc_value_object_enumerate_properties(object);
+                ok = true;
+                for (size_t i = 0; keys && keys[i]; i++) {
+                    g_autoptr(JSCValue) value = jsc_value_object_get_property(object, keys[i]);
+                    if (!value || !bp_add_js_arg(&args, full_body, keys[i], value)) {
                         ok = false;
                         break;
                     }
-                    g_free(k);
-                    bp_json_skip_ws(s, args_len, &pos);
-                    if (pos < args_len && s[pos] == ',') { pos++; continue; }
-                    if (pos < args_len && s[pos] == '}') { pos++; break; }
-                    ok = false;
                 }
-            }
-            if (ok) {
-                args = g_variant_builder_end(&b);
-            } else {
-                g_variant_builder_clear(&b);
-                if (null_prefix) { g_string_free(null_prefix, TRUE); null_prefix = NULL; }
             }
         }
     }
-
-    GString *full_body = g_string_sized_new((null_prefix ? null_prefix->len : 0u) + (gsize)body_len);
-    if (null_prefix) {
-        g_string_append_len(full_body, null_prefix->str, (gssize)null_prefix->len);
-        g_string_free(null_prefix, TRUE);
+    if (!ok || body_len > G_MAXSSIZE - full_body->len) {
+        g_variant_builder_clear(&args);
+        g_string_free(full_body, TRUE);
+        bp_wv_push_ev(wv, BP_WEB_EV_ASYNC_JS_DONE, -(int32_t)(req_id & 0x7FFFFFFF), "invalid JavaScript arguments");
+        return;
     }
-    g_string_append_len(full_body, (const char *)body, (gssize)body_len);
 
-    BpAsyncJsCtx *ctx = calloc(1, sizeof(*ctx));
+    g_string_append_len(full_body, (const char *)body, (gssize)body_len);
+    BpAsyncJsCtx *ctx = g_new0(BpAsyncJsCtx, 1);
     ctx->wv_handle = wv->handle;
     ctx->doc_gen = wv->doc_gen;
     ctx->req_id = req_id;
     webkit_web_view_call_async_javascript_function(
-        wv->web_view, full_body->str, (gssize)full_body->len, args, NULL, NULL, wv->cancellable, on_call_async_js_done, ctx);
+        wv->web_view, full_body->str, (gssize)full_body->len, g_variant_builder_end(&args),
+        NULL, NULL, wv->cancellable, on_call_async_js_done, ctx);
     g_string_free(full_body, TRUE);
 }
 
@@ -1697,22 +1621,20 @@ int32_t blood_host_webview_cancel_download(uint64_t h, uint64_t dl_id) {
 
 void blood_host_webview_dispatch_event(uint64_t h, const uint8_t *detail_json, uint64_t len) {
     BpWebView *wv = bp_wpe_get_ptr(h);
-    if (!wv || !detail_json || len == 0) return;
-    GString *script = g_string_sized_new((gsize)len + 160u);
-    if (wv->expected_origin[0]) {
-        char norm_origin[512];
-        const char *want = bp_parse_origin(wv->expected_origin, norm_origin, sizeof(norm_origin))
-            ? norm_origin : wv->expected_origin;
-        g_string_append(script, "if (location.origin === ");
-        bp_append_json_str(script, want);
-        g_string_append(script, ") ");
-    }
-    g_string_append(script, "window.dispatchEvent(new CustomEvent(\"pi-host\", { detail: ");
-    g_string_append_len(script, (const char *)detail_json, (gssize)len);
-    g_string_append(script, " }));");
-    webkit_web_view_evaluate_javascript(wv->web_view, script->str, (gssize)script->len,
-                                        NULL, NULL, wv->cancellable, on_eval_js_done, NULL);
-    g_string_free(script, TRUE);
+    if (!wv || !detail_json || len == 0 || len > G_MAXSSIZE ||
+        !g_utf8_validate((const char *)detail_json, (gssize)len, NULL)) return;
+    const char *body =
+        "if (origin && location.origin !== origin) return;"
+        "let detail;"
+        "try { detail = JSON.parse(detailJson); } catch { return; }"
+        "window.dispatchEvent(new CustomEvent('pi-host', { detail }));";
+    GVariantBuilder args;
+    g_variant_builder_init(&args, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&args, "{sv}", "origin", g_variant_new_string(wv->expected_origin));
+    g_variant_builder_add(&args, "{sv}", "detailJson",
+                          g_variant_new_take_string(g_strndup((const char *)detail_json, len)));
+    webkit_web_view_call_async_javascript_function(
+        wv->web_view, body, -1, g_variant_builder_end(&args), NULL, NULL, wv->cancellable, on_call_async_js_done, NULL);
 }
 
 uint64_t blood_host_webview_poll_message(uint64_t h, uint8_t *dst, uint64_t dst_cap) {
@@ -1867,7 +1789,8 @@ void blood_host_webview_send_focus(uint64_t h, uint32_t focused) {
 
 void blood_host_webview_commit_text(uint64_t h, const uint8_t *utf8, uint64_t len) {
     BpWebView *wv = bp_wpe_get_ptr(h);
-    if (!wv || !wv->im_ctx || !utf8 || len == 0) return;
+    if (!wv || !wv->im_ctx || !utf8 || len == 0 || len > G_MAXSSIZE ||
+        !g_utf8_validate((const char *)utf8, (gssize)len, NULL)) return;
     char *s = strndup((const char *)utf8, (size_t)len);
     if (!s) return;
     g_signal_emit_by_name(wv->im_ctx, "committed", s);
@@ -1884,10 +1807,11 @@ void blood_host_webview_exec_command(uint64_t h, const uint8_t *cmd, uint64_t le
 }
 
 static char *bp_decode_file_uri(const char *line) {
-    if (!line || g_ascii_strncasecmp(line, "file://", 7) != 0) return NULL;
-    const char *raw = line + 7;
-    if (g_ascii_strncasecmp(raw, "localhost/", 10) == 0) raw += 9;
-    return g_uri_unescape_string(raw, NULL);
+    char *host = NULL;
+    char *path = g_filename_from_uri(line, &host, NULL);
+    if (host && g_ascii_strcasecmp(host, "localhost") != 0) g_clear_pointer(&path, g_free);
+    g_free(host);
+    return path;
 }
 
 static const char *bp_guess_mime_from_name(const char *name) {
@@ -1908,7 +1832,8 @@ static const char *bp_guess_mime_from_name(const char *name) {
 void blood_host_webview_drop_files(uint64_t h, double x, double y,
                                    const uint8_t *payload, uint64_t len, uint32_t is_uris) {
     BpWebView *wv = bp_wpe_get_ptr(h);
-    if (!wv || !wv->web_view || !payload || len == 0) return;
+    if (!wv || !wv->web_view || !payload || len == 0 || len > G_MAXSSIZE ||
+        !g_utf8_validate((const char *)payload, (gssize)len, NULL)) return;
     char *copy = strndup((const char *)payload, (size_t)len);
     if (!copy) return;
 
@@ -1926,13 +1851,14 @@ void blood_host_webview_drop_files(uint64_t h, double x, double y,
         g_variant_builder_add(&b, "{sv}", "text", g_variant_new_string(copy));
         webkit_web_view_call_async_javascript_function(
             wv->web_view, js->str, (gssize)js->len, g_variant_builder_end(&b),
-            NULL, NULL, wv->cancellable, on_eval_js_done, NULL);
+            NULL, NULL, wv->cancellable, on_call_async_js_done, NULL);
         g_string_free(js, TRUE);
         free(copy);
         return;
     }
 
-    GString *arr_json = g_string_new("[");
+    g_autoptr(JSCContext) context = jsc_context_new();
+    g_autoptr(JSCValue) items = jsc_value_new_array(context, G_TYPE_NONE);
     size_t total_bytes = 0;
     uint32_t file_count = 0;
     char *saveptr = NULL;
@@ -1940,12 +1866,13 @@ void blood_host_webview_drop_files(uint64_t h, double x, double y,
         if (line[0] == '\0' || line[0] == '#') continue;
         char *path = bp_decode_file_uri(line);
         if (!path) continue;
-        struct stat st;
-        if (stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0 &&
-            (uint64_t)st.st_size <= (16uLL * 1024uLL * 1024uLL) &&
-            total_bytes + (size_t)st.st_size <= (24uLL * 1024uLL * 1024uLL)) {
-            int fd = open(path, O_RDONLY | O_CLOEXEC);
-            if (fd >= 0) {
+        int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY | O_NOFOLLOW);
+        // Skip unreadable paths, including ELOOP from a final-component symlink.
+        if (fd >= 0) {
+            struct stat st;
+            if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 0 &&
+                (uint64_t)st.st_size <= (16uLL * 1024uLL * 1024uLL) &&
+                total_bytes + (size_t)st.st_size <= (24uLL * 1024uLL * 1024uLL)) {
                 size_t fsz = (size_t)st.st_size;
                 uint8_t *fbuf = malloc(fsz ? fsz : 1u);
                 size_t got = 0;
@@ -1956,36 +1883,33 @@ void blood_host_webview_drop_files(uint64_t h, double x, double y,
                     else if (r < 0 && errno == EINTR) continue;
                     else { ok = false; break; }
                 }
-                close(fd);
                 if (ok && got == fsz) {
                     total_bytes += fsz;
-                    char *b64 = g_base64_encode(fbuf, fsz);
+                    g_autofree char *b64 = g_base64_encode(fbuf, fsz);
                     const char *base = strrchr(path, '/');
                     base = base ? base + 1 : path;
-                    const char *mime = bp_guess_mime_from_name(base);
-                    if (file_count > 0) g_string_append_c(arr_json, ',');
-                    g_string_append(arr_json, "{\"name\":");
-                    bp_append_json_str(arr_json, base);
-                    g_string_append(arr_json, ",\"mime\":");
-                    bp_append_json_str(arr_json, mime);
-                    g_string_append(arr_json, ",\"b64\":");
-                    bp_append_json_str(arr_json, b64 ? b64 : "");
-                    g_string_append_c(arr_json, '}');
-                    g_free(b64);
+                    g_autofree char *utf8_name = g_utf8_make_valid(base, -1);
+                    g_autoptr(JSCValue) item = jsc_value_new_object(context, NULL, NULL);
+                    g_autoptr(JSCValue) name = jsc_value_new_string(context, utf8_name);
+                    g_autoptr(JSCValue) mime = jsc_value_new_string(context, bp_guess_mime_from_name(base));
+                    g_autoptr(JSCValue) data = jsc_value_new_string(context, b64);
+                    jsc_value_object_set_property(item, "name", name);
+                    jsc_value_object_set_property(item, "mime", mime);
+                    jsc_value_object_set_property(item, "b64", data);
+                    jsc_value_object_set_property_at_index(items, file_count, item);
                     file_count++;
                 }
                 free(fbuf);
             }
+            close(fd);
         }
         g_free(path);
     }
-    g_string_append_c(arr_json, ']');
     free(copy);
 
-    if (file_count == 0) {
-        g_string_free(arr_json, TRUE);
-        return;
-    }
+    if (file_count == 0) return;
+    char *files_json = jsc_value_to_json(items, 0);
+    if (!files_json) return;
 
     const char *body =
         "const items = JSON.parse(filesJson);"
@@ -2006,9 +1930,8 @@ void blood_host_webview_drop_files(uint64_t h, double x, double y,
     g_variant_builder_init(&b, G_VARIANT_TYPE("a{sv}"));
     g_variant_builder_add(&b, "{sv}", "x", g_variant_new_double(x));
     g_variant_builder_add(&b, "{sv}", "y", g_variant_new_double(y));
-    g_variant_builder_add(&b, "{sv}", "filesJson", g_variant_new_string(arr_json->str));
+    g_variant_builder_add(&b, "{sv}", "filesJson", g_variant_new_take_string(files_json));
     webkit_web_view_call_async_javascript_function(
         wv->web_view, body, (gssize)strlen(body), g_variant_builder_end(&b),
-        NULL, NULL, wv->cancellable, on_eval_js_done, NULL);
-    g_string_free(arr_json, TRUE);
+        NULL, NULL, wv->cancellable, on_call_async_js_done, NULL);
 }

@@ -1546,7 +1546,9 @@ static int32_t bp_resolve_tex_slot(uint32_t id) {
 }
 
 uint32_t bp_vk_target_upload_image(BpVkTarget *tgt, uint32_t slot, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h) {
-    if (!tgt || !rgba || w == 0 || h == 0 || len < (uint64_t)w * h * 4u) return 0;
+    if (!tgt || !rgba || w == 0 || w > UINT32_MAX / 4u || h == 0) return 0;
+    uint32_t stride = w * 4u;
+    if (h > len / stride) return 0;
     int32_t ix = bp_resolve_tex_slot(slot);
     if (ix < 0 || ix >= (int32_t)BP_MAX_IMAGES) return 0;
     BpVkDevice *dev = tgt->dev;
@@ -1586,7 +1588,7 @@ uint32_t bp_vk_target_upload_image(BpVkTarget *tgt, uint32_t slot, const uint8_t
         bp_destroy_tex_res(dev, t);
         return 0;
     }
-    bp_upload_image_data(tgt, t->image, w, h, w * 4u, 4u, rgba,
+    bp_upload_image_data(tgt, t->image, w, h, stride, 4u, rgba,
                          VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     if (!t->dset) t->dset = bp_alloc_image_dset(tgt);
     bp_update_image_dset(tgt, t->dset, t->view);
