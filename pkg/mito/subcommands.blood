@@ -296,18 +296,23 @@ pub fn resolve_proxy_stream_options(
     }))
 }
 
-/// A callback may replace a tool definition after the engine has selected its permitted tools.
-priv fn refresh_request_tool_schemas(
-    mut req: marrow.mito_ai.StreamRequest,
+priv fn ext_host_tools(
     ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>
-) -> () {
-    let tools = ext_host.with_mutex { mut hosts =>
+) -> Vec<marrow.mito_extensions.ExtToolInfo> {
+    ext_host.with_mutex { mut hosts =>
         let .Ok(host) = try Vec.pop_linear(mut hosts) else { return [] }
         let definitions = host.tools()
         Vec.push_linear(mut hosts, move host)
         definitions
     }
-    for tool in tools {
+}
+
+/// A callback may replace a tool definition after the engine has selected its permitted tools.
+priv fn refresh_request_tool_schemas(
+    mut req: marrow.mito_ai.StreamRequest,
+    ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>
+) -> () {
+    for tool in ext_host_tools(ext_host) {
         for i in 0..req.tools.len() {
             if req.tools[i].name == tool.name {
                 req.tools[i].description = tool.description.clone()
@@ -480,6 +485,72 @@ priv fn stream_prepared_turn(
                 marrow.mito_ai.LlmTransport.stream(patched, live_sink)?
             }
         }
+    }
+}
+
+priv fn stop_ext_host(
+    ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>,
+    reason: str,
+    options: marrow.mito_extensions.ExtCallOptions
+) -> () needs { std.sys.Process, std.sys.Clock, marrow.sys.PiSysFfi } {
+    let w = std.json.Writer.new()
+    w.object { mut w => w.field_str("reason", reason) }
+    let _ = ext_host_emit_event(ext_host, "session_shutdown", w.finish(), options)
+    ext_host.with_mutex { mut hosts =>
+        while (try Vec.pop_linear(mut hosts)) is .Ok(host) {
+            marrow.mito_extensions.ExtensionHost.shutdown(move host)
+        }
+    }
+}
+
+priv fn register_tool_catalog(
+    mut eng: marrow.mito_core.SessionEngine,
+    definitions: Vec<marrow.mito_ai.ToolDef>
+) -> () {
+    let active = eng.config.tools.clone()
+    let builtins = marrow.mito_tools.all_builtin_tools()
+    for def in definitions {
+        let builtin = builtins.any { tool => tool.name == def.name }
+        eng.register_tool(marrow.mito_core.RegisteredToolEntry {
+            def: def.clone(),
+            source_info: marrow.mito_core.ToolSourceInfo {
+                path: "", source: if builtin { .Builtin } else { .Inline },
+            },
+        })
+    }
+    eng.config.tools = active
+}
+
+priv fn initialize_engine_tools(
+    mut eng: marrow.mito_core.SessionEngine,
+    ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>,
+    definitions: Vec<marrow.mito_ai.ToolDef>
+) -> () needs { std.sys.Clock } {
+    register_tool_catalog(mut eng, definitions)
+    seed_ext_active_tools(ext_host, eng.config.tools)
+}
+
+priv fn ext_active_tool_names(
+    ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>
+) -> Option<Vec<str>> needs { std.sys.Clock } {
+    ext_host.with_mutex { mut hosts =>
+        let .Ok(host) = try Vec.pop_linear(mut hosts) else { return .None }
+        let names = (try host.get_active_tools()).ok()
+        Vec.push_linear(mut hosts, move host)
+        names
+    }
+}
+
+priv fn seed_ext_active_tools(
+    ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>,
+    tools: Vec<marrow.mito_ai.ToolDef>
+) -> () needs { std.sys.Clock } {
+    ext_host.with_mutex { mut hosts =>
+        let .Ok(h) = try Vec.pop_linear(mut hosts) else { return }
+        let host = move h
+        let names = tools.map { tool => tool.name.clone() }
+        let _ = (try host.set_active_tools(names)).ok()
+        Vec.push_linear(mut hosts, move host)
     }
 }
 
@@ -730,15 +801,9 @@ pub fn ext_host_reload(
 ) -> Result<(), Vec<str>>
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, marrow.sys.PiSysFfi }
 {
-    ext_host.with_mutex { mut hosts =>
-        while !hosts.is_empty() {
-            if (try Vec.pop_linear(mut hosts)) is .Ok(old_h) {
-                marrow.mito_extensions.ExtensionHost.shutdown(move old_h)
-            } else {
-                break
-            }
-        }
-    }
+    stop_ext_host(ext_host, "reload", marrow.mito_extensions.ExtCallOptions {
+        cwd: cwd.clone(), has_ui, mode: mode.clone(),
+    })
     let fresh_paths = discover_loaded_extension_paths(agent_dir, cwd, explicit_paths, no_extensions, include_project)
     for fp in fresh_paths {
         out_paths.push(fp.clone())
@@ -1448,8 +1513,11 @@ pub fn run_session_prompt(
     let trimmed = prompt.trim()
     let has_turn_preparer = ext_host_handles(host_box, "prepare_next_turn")
     let has_message_end = ext_host_handles(host_box, "message_end")
-    // The settlement loop applies message replacements before emitting the final message.
-    if (!has_message_end && (!recover || has_turn_preparer)) || trimmed == "/compact" || trimmed.starts_with("/compact ") {
+    let has_extensions = host_box.with_mutex { hosts => !hosts.is_empty() }
+    // The live loop handles prepare_next_turn snapshots and explicit compaction.
+    if (!has_message_end && (has_turn_preparer || (!recover && !has_extensions)))
+        || trimmed == "/compact" || trimmed.starts_with("/compact ")
+    {
         return match try eng.prompt_live_with_hooks(prompt, timestamp, mut events) {
             .Ok(message) => .Ok(message.clone())
             .Err(err) => .Err(format_engine_error(err))
@@ -1474,6 +1542,10 @@ pub layer ExtensionEngineHooks(
 ): marrow.mito_core.EngineHooks
     needs { std.sys.Clock, SessionRetryObserver }
 {
+    fn on_refresh_active_tools() -> Option<Vec<str>> {
+        ext_active_tool_names(ext_host)
+    }
+
     fn before_agent_start(prompt: str, system_prompt: str) -> marrow.mito_core.BeforeAgentStartOutcome {
         let w = std.json.Writer.new()
         w.object { mut w =>

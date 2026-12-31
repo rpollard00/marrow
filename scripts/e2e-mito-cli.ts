@@ -3,6 +3,7 @@
 
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -109,6 +110,13 @@ class Rpc {
     }
   }
 
+  async waitForExit() {
+    await waitUntil(() => this.#closed, "RPC process exit");
+    const [code, stderr] = await Promise.all([this.#child.exited, this.#stderr, this.#output]);
+    if (this.#readError) throw this.#readError;
+    assert.equal(code, 0, stderr);
+  }
+
   async close() {
     if (this.#child.exitCode === null) this.#child.kill("SIGKILL");
     await Promise.all([this.#child.exited, this.#stderr, this.#output]);
@@ -116,9 +124,13 @@ class Rpc {
 }
 
 type Fixture = {
+  root: string;
+  agentDir: string;
+  env: Record<string, string>;
   rpc: Rpc;
   session: string;
   requests: string[];
+  requestHeaders: Headers[];
   reply: (body: string) => string | Response;
   hold: Promise<void> | undefined;
   promptTokens: number;
@@ -150,8 +162,10 @@ async function scenario(name: string, test: (fixture: Fixture) => Promise<void>)
       NO_COLOR: "1",
     };
     const fixture: Omit<Fixture, "rpc"> = {
+      root, agentDir, env,
       session,
       requests: [],
+      requestHeaders: [],
       reply: () => "loopback reply",
       hold: undefined,
       promptTokens: 25,
@@ -173,6 +187,7 @@ async function scenario(name: string, test: (fixture: Fixture) => Promise<void>)
         }
         const body = await request.text();
         fixture.requests.push(body);
+        fixture.requestHeaders.push(request.headers);
         await fixture.hold;
         const reply = fixture.reply(body);
         if (reply instanceof Response) return reply;
@@ -201,6 +216,12 @@ async function scenario(name: string, test: (fixture: Fixture) => Promise<void>)
         },
       },
     }));
+    if ("cliTest" in test && typeof test.cliTest === "function") {
+      await test.cliTest(fixture);
+      passed++;
+      console.log(`[PASS] ${name}`);
+      return;
+    }
     rpc = new Rpc(bin, root, env, session);
     const liveFixture = Object.assign(fixture, { rpc });
     await test(liveFixture);
@@ -494,6 +515,583 @@ await scenario("[#20916] retains pre-compaction entries in append order", async 
   const after = await rpc.command<Entries>("get_entries");
   assert.deepEqual(ids(after.entries.slice(0, before.entries.length)), ids(before.entries));
   assert(after.entries.some((entry) => entry.type === "compaction"));
+});
+
+type CliFixture = Omit<Fixture, "rpc">;
+
+function cliScenario(name: string, test: (fixture: CliFixture) => Promise<void>) {
+  return scenario(name, Object.assign(test, { cliTest: test }));
+}
+
+const modelArgs = ["--provider", "cli-test", "--model", "fixture"];
+const printArgs = ["--print", ...modelArgs, "--tools", "none", "--no-session"];
+
+function spawnCli(fixture: CliFixture, args: string[], env: Record<string, string> = {}) {
+  return Bun.spawn([bin, ...args], {
+    cwd: fixture.root,
+    env: { ...fixture.env, PI_OFFLINE: "1", ...env },
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+    timeout: 30_000,
+    killSignal: "SIGKILL",
+  });
+}
+
+async function runCli(fixture: CliFixture, args: string[], input = "", env: Record<string, string> = {}) {
+  const child = spawnCli(fixture, args, env);
+  const stdout = new Response(child.stdout).text();
+  const stderr = new Response(child.stderr).text();
+  try {
+    if (input) child.stdin.write(input);
+    child.stdin.end();
+    const [code, out, err] = await Promise.all([child.exited, stdout, stderr]);
+    return { code, stdout: out, stderr: err };
+  } finally {
+    if (child.exitCode === null) child.kill("SIGKILL");
+    await Promise.all([child.exited, stdout, stderr]);
+  }
+}
+
+function extend(fixture: CliFixture, source: string) {
+  const dir = join(fixture.agentDir, "extensions");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "live-test.ts"), source);
+}
+
+async function withExtensionRpc(fixture: CliFixture, test: (rpc: Rpc) => Promise<void>) {
+  const rpc = new Rpc(bin, fixture.root, { ...fixture.env, PI_OFFLINE: "1" }, join(fixture.root, "extension-session.jsonl"));
+  try {
+    await test(rpc);
+  } finally {
+    await rpc.close();
+  }
+}
+
+async function waitUntil(check: () => boolean, label: string) {
+  const deadline = performance.now() + 25_000;
+  while (!check()) {
+    assert(performance.now() < deadline, `Timed out waiting for ${label}`);
+    await Bun.sleep(20);
+  }
+}
+
+async function withTui(fixture: CliFixture, test: (tui: {
+  write: (data: string) => void;
+  signal: (signal: "SIGTERM" | "SIGHUP") => void;
+  waitFor: (token: string) => Promise<void>;
+  exited: Promise<number>;
+  output: () => string;
+}) => Promise<void>, env: Record<string, string> = {}) {
+  let output = "";
+  const decoder = new TextDecoder();
+  const child = Bun.spawn([bin, ...modelArgs, "--mode", "tui", "--tui-mode", "fullscreen", "--offline", "--session", join(fixture.root, "tui.jsonl")], {
+    cwd: fixture.root,
+    env: { ...fixture.env, TERM: "xterm-256color", ...env },
+    timeout: 30_000,
+    killSignal: "SIGKILL",
+    terminal: {
+      cols: 120,
+      rows: 30,
+      data(_, bytes) { output += decoder.decode(bytes, { stream: true }); },
+    },
+  });
+  try {
+    await test({
+      write: (data) => { child.terminal!.write(data); },
+      signal: (signal) => { child.kill(signal); },
+      async waitFor(token) {
+        await waitUntil(() => output.includes(token) || child.exitCode !== null, token);
+        assert(output.includes(token), JSON.stringify(output.slice(-3000)));
+      },
+      exited: child.exited,
+      output: () => output,
+    });
+  } finally {
+    if (child.exitCode === null) child.kill("SIGKILL");
+    await child.exited;
+    child.terminal?.close();
+  }
+}
+
+function completion(delta: Frame, stop: string) {
+  const stream = [
+    { choices: [{ index: 0, delta, finish_reason: null }] },
+    { choices: [{ index: 0, delta: {}, finish_reason: stop }] },
+  ].map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("");
+  return new Response(stream + "data: [DONE]\n\n", { headers: { "Content-Type": "text/event-stream" } });
+}
+
+await cliScenario("[#21490] reload emits shutdown with reason reload before the new start", async (fixture) => {
+  const marker = join(fixture.root, "lifecycle");
+  extend(fixture, `
+    import { appendFileSync } from "node:fs";
+    export default function(pi) {
+      pi.on("session_start", (ev) => appendFileSync(${JSON.stringify(marker)}, "start:" + ev.reason + "\\n"));
+      pi.on("session_shutdown", (ev) => appendFileSync(${JSON.stringify(marker)}, "shutdown:" + ev.reason + "\\n"));
+    }
+  `);
+  await withTui(fixture, async (tui) => {
+    await tui.waitFor("cli-test/fixture");
+    tui.write("/reload\r");
+    await waitUntil(() => existsSync(marker) && readFileSync(marker, "utf8").includes("start:reload\n"), "reload lifecycle");
+    assert.equal(readFileSync(marker, "utf8"), "start:startup\nshutdown:reload\nstart:reload\n");
+    tui.write("/quit\r");
+    assert.equal(await tui.exited, 0);
+  });
+});
+
+await cliScenario("[#21658] signal shutdown runs extension cleanup in raw mode and preserves the resume report", async (fixture) => {
+  const marker = join(fixture.root, "shutdown");
+  const release = join(fixture.root, "release-shutdown");
+  const env = { OSC7577_TOKEN: "test-resume-token" };
+  const resumeReport = /\x1b\]7577;[^\x1b]*:argv=/;
+  const clearReport = /\x1b\]7577;[^\x1b]*:clear=1:/;
+  extend(fixture, `
+    import { existsSync, renameSync, writeFileSync } from "node:fs";
+    import { execFileSync } from "node:child_process";
+    export default function(pi) {
+      pi.on("session_shutdown", async (ev) => {
+        const flags = execFileSync("stty", ["-F", "/proc/" + process.ppid + "/fd/0", "-a"], { encoding: "utf8" });
+        const marker = ${JSON.stringify(marker)};
+        writeFileSync(marker + ".tmp", JSON.stringify({ reason: ev.reason, flags }));
+        renameSync(marker + ".tmp", marker);
+        while (!existsSync(${JSON.stringify(release)})) await Bun.sleep(20);
+      });
+    }
+  `);
+  for (const signal of ["SIGTERM", "SIGHUP"] as const) {
+    rmSync(marker, { force: true });
+    rmSync(release, { force: true });
+    await withTui(fixture, async (tui) => {
+      await tui.waitFor("cli-test/fixture");
+      assert.match(tui.output(), resumeReport);
+      tui.signal(signal);
+      try {
+        await waitUntil(() => existsSync(marker), "extension shutdown hook");
+        const { reason, flags } = JSON.parse(readFileSync(marker, "utf8"));
+        assert.equal(reason, "quit");
+        assert.match(flags, /(?:^|\s)-icanon(?:\s|;|$)/);
+        assert(!tui.output().includes("\x1b[?1049l"), "alternate screen was restored during extension cleanup");
+      } finally {
+        writeFileSync(release, "");
+      }
+      assert.equal(await tui.exited, 0);
+      await waitUntil(() => tui.output().includes("\x1b[?1049l"), "alternate-screen restore");
+      assert.doesNotMatch(tui.output(), clearReport, signal);
+    }, env);
+  }
+  await withTui(fixture, async (tui) => {
+    await tui.waitFor("cli-test/fixture");
+    assert.match(tui.output(), resumeReport);
+    tui.write("/quit\r");
+    assert.equal(await tui.exited, 0);
+    await waitUntil(() => clearReport.test(tui.output()), "interactive resume clear");
+  }, env);
+});
+
+await cliScenario("[#21709] a tool changes the advertised and executable tools in the same run", async (fixture) => {
+  const afterParameters = { type: "object", properties: { message: { type: "string" } }, required: ["message"] };
+  const settingsPath = join(fixture.agentDir, "settings.json");
+  const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+  writeFileSync(settingsPath, JSON.stringify({ ...settings, defaultTools: ["switch_tools"], excludeTools: ["write"] }));
+  extend(fixture, `
+    export default function(pi) {
+      const parameters = { type: "object", properties: {} };
+      const result = { content: [{ type: "text", text: "switched" }], details: {} };
+      pi.registerTool({
+        name: "switch_tools", label: "Switch tools", description: "Switch the active tool set", parameters,
+        execute: async () => {
+          pi.setActiveTools(["after_switch", "ls", "write", "unregistered"]);
+          return result;
+        },
+      });
+      pi.registerTool({
+        name: "after_switch", label: "After switch", description: "Available after switching",
+        parameters: ${JSON.stringify(afterParameters)},
+        execute: async (_id, { message }) => ({
+          content: [{ type: "text", text: "after_switch received " + message }],
+          details: {},
+        }),
+      });
+    }
+  `);
+  fixture.reply = () => {
+    switch (fixture.requests.length) {
+      case 1:
+        return completion({ tool_calls: [{ index: 0, id: "switch-call", type: "function", function: { name: "switch_tools", arguments: "{}" } }] }, "tool_calls");
+      case 2:
+        return completion({ tool_calls: [{ index: 0, id: "after-call", type: "function", function: { name: "after_switch", arguments: JSON.stringify({ message: "hello" }) } }] }, "tool_calls");
+      default:
+        return "done";
+    }
+  };
+  const result = await runCli(fixture, ["--print", ...modelArgs, "--no-session", "Start"]);
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout.trim(), "done");
+  const tools = fixture.requests.map((body) => JSON.parse(body).tools.map((tool: { function: Frame }) => tool.function));
+  assert.deepEqual(tools.map((defs) => defs.map((tool: Frame) => tool.name)), [["switch_tools"], ["after_switch", "ls"], ["after_switch", "ls"]]);
+  assert.deepEqual(tools[1][0], { name: "after_switch", description: "Available after switching", parameters: afterParameters });
+  assert.match(tools[1][1].description, /List directory contents/);
+  assert.equal(tools[1][1].parameters.properties.path.type, "string");
+  const afterResult = JSON.parse(fixture.requests[2]).messages.find(
+    (message: Frame) => message.role === "tool" && message.tool_call_id === "after-call",
+  );
+  assert.equal(afterResult?.content, "after_switch received hello");
+});
+
+await cliScenario("prepare_next_turn refreshes the live tool set without a message_end handler", async (fixture) => {
+  const settingsPath = join(fixture.agentDir, "settings.json");
+  const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+  writeFileSync(settingsPath, JSON.stringify({ ...settings, defaultTools: ["before_switch"] }));
+  extend(fixture, `
+    export default function(pi) {
+      const parameters = { type: "object", properties: {} };
+      for (const name of ["before_switch", "after_switch"]) {
+        pi.registerTool({
+          name, label: name, description: name, parameters,
+          execute: async () => ({ content: [{ type: "text", text: name + " executed" }], details: {} }),
+        });
+      }
+      pi.on("prepare_next_turn", (ev) => {
+        if (ev.turnIndex === 1) {
+          pi.setActiveTools(["after_switch"]);
+          return { systemPrompt: "Continue with the refreshed tool set." };
+        }
+      });
+    }
+  `);
+  fixture.reply = () => {
+    const name = ["before_switch", "after_switch"][fixture.requests.length - 1];
+    if (!name) return "done";
+    return completion({ tool_calls: [{ index: 0, id: name, type: "function", function: { name, arguments: "{}" } }] }, "tool_calls");
+  };
+  const result = await runCli(fixture, ["--print", ...modelArgs, "--no-session", "Start"]);
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout.trim(), "done");
+  const requests = fixture.requests.map((body) => JSON.parse(body));
+  assert.deepEqual(requests.map((req) => req.tools.map((tool: { function: Frame }) => tool.function.name)),
+    [["before_switch"], ["after_switch"], ["after_switch"]]);
+  assert.equal(requests[1].messages.find((message: Frame) => message.role === "system")?.content,
+    "Continue with the refreshed tool set.");
+  const afterResult = requests[2].messages.find(
+    (message: Frame) => message.role === "tool" && message.tool_call_id === "after_switch",
+  );
+  assert.equal(afterResult?.content, "after_switch executed");
+});
+
+function writeAuth(fixture: CliFixture, credentials: Frame) {
+  writeFileSync(join(fixture.agentDir, "auth.json"), JSON.stringify(credentials));
+}
+
+await cliScenario("[#19157] auth check resolves provider/model shorthand and explicit provider", async (fixture) => {
+  writeAuth(fixture, { openai: { type: "api_key", key: "test-key" } });
+  for (const args of [["--model", "openai/gpt-5.5"], ["--provider", "openai", "--model", "gpt-5.5"]]) {
+    const result = await runCli(fixture, ["auth", "check", "--json", ...args]);
+    assert.equal(result.code, 0, result.stderr);
+    const { provider, status, authType } = JSON.parse(result.stdout);
+    assert.deepEqual({ provider, status, authType }, { provider: "openai", status: "ready", authType: "api_key" });
+  }
+});
+
+const oauthCredential = { type: "oauth", access: "test-access", refresh: "test-refresh", expires: 9_999_999_999_999 };
+
+async function withRefreshServer(test: (env: Record<string, string>, requests: URLSearchParams[]) => Promise<void>) {
+  const requests: URLSearchParams[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      if (request.method !== "POST" || new URL(request.url).pathname !== "/token") {
+        return new Response(null, { status: 404 });
+      }
+      requests.push(new URLSearchParams(await request.text()));
+      return Response.json({ access_token: "refreshed-access", refresh_token: "rotated-refresh", expires_in: 3600 });
+    },
+  });
+  try {
+    await test({ PI_OAUTH_TOKEN_URL: new URL("/token", server.url).href }, requests);
+  } finally {
+    await server.stop(true);
+  }
+}
+
+await cliScenario("[#19158] auth check with --no-refresh reads an expired stored access token", async (fixture) => {
+  writeAuth(fixture, { openai: { type: "api_key", key: "test-key" }, "openai-codex": { ...oauthCredential, expires: 1 } });
+  const path = join(fixture.agentDir, "auth.json");
+  const before = readFileSync(path, "utf8");
+  await withRefreshServer(async (env, requests) => {
+    const prefix = ["auth", "check", "--json", "--credentials", "--no-refresh", "--provider"];
+    const apiKey = await runCli(fixture, [...prefix, "openai"], "", env);
+    assert.equal(apiKey.code, 0, apiKey.stderr);
+    assert.equal(JSON.parse(apiKey.stdout).credentials, "test-key");
+    const token = await runCli(fixture, [...prefix, "openai-codex"], "", env);
+    assert.equal(token.code, 0, token.stderr);
+    assert.equal(JSON.parse(token.stdout).credentials, oauthCredential.access);
+    assert.deepEqual(requests, []);
+    assert.equal(readFileSync(path, "utf8"), before);
+  });
+});
+
+await cliScenario("[#19159] auth check refreshes expired OAuth by default", async (fixture) => {
+  writeAuth(fixture, { "openai-codex": { ...oauthCredential, expires: 1 } });
+  await withRefreshServer(async (env, requests) => {
+    const result = await runCli(fixture, ["auth", "check", "--json", "--provider", "openai-codex"], "", env);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).status, "ready");
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].get("grant_type"), "refresh_token");
+    assert.equal(requests[0].get("refresh_token"), oauthCredential.refresh);
+  });
+});
+
+await cliScenario("[#19160] auth check reports an unknown provider as not ready", async (fixture) => {
+  const result = await runCli(fixture, ["auth", "check", "--json", "--provider", "not-installed"]);
+  const { provider, status, reason } = JSON.parse(result.stdout);
+  assert.deepEqual({ provider, status, reason }, { provider: "not-installed", status: "not_ready", reason: "provider_not_found" });
+});
+
+await cliScenario("[#19163] auth check leaves a missing auth file and agent directory absent", async (fixture) => {
+  const missing = join(fixture.root, "missing-agent");
+  const result = await runCli(fixture, ["auth", "check", "--json", "--provider", "openai"], "", {
+    PI_CODING_AGENT_DIR: missing,
+  });
+  const { status, reason } = JSON.parse(result.stdout);
+  assert.deepEqual({ status, reason }, { status: "not_ready", reason: "credentials_not_configured" });
+  assert.equal(existsSync(join(missing, "auth.json")), false);
+  assert.equal(existsSync(missing), false);
+});
+
+await cliScenario("[#19164] auth check accepts text and explicit JSON credential output", async (fixture) => {
+  writeAuth(fixture, { openai: { type: "api_key", key: "live-key" } });
+  const plain = await runCli(fixture, ["auth", "check", "--provider", "openai"]);
+  assert.equal(plain.code, 0, plain.stderr);
+  assert.equal(plain.stdout.trim(), "ready");
+  assert.doesNotMatch(plain.stdout, /live-key/);
+  const json = await runCli(fixture, ["auth", "check", "--json", "--credentials", "--no-refresh", "--provider", "openai"]);
+  assert.equal(json.code, 0, json.stderr);
+  assert.equal(JSON.parse(json.stdout).credentials, "live-key");
+});
+
+await cliScenario("[#19188] auth logout requires exactly one provider", async (fixture) => {
+  for (const args of [[], ["--api-key"], ["radius", "extra"]]) {
+    const result = await runCli(fixture, ["auth", "logout", ...args]);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /Usage: .*auth logout <provider>/);
+  }
+});
+
+await cliScenario("[#19189] auth logout deletes a stored account login", async (fixture) => {
+  writeAuth(fixture, { radius: oauthCredential });
+  const result = await runCli(fixture, ["auth", "logout", "radius"]);
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stdout, /Logged out of Radius\./);
+  assert.deepEqual(JSON.parse(readFileSync(join(fixture.agentDir, "auth.json"), "utf8")), {});
+});
+
+await cliScenario("[#19192] auth logout removes an unloaded extension provider by id", async (fixture) => {
+  writeAuth(fixture, { "extension-provider": oauthCredential });
+  const result = await runCli(fixture, ["auth", "logout", "extension-provider"]);
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stdout, /Logged out of extension-provider\./);
+  assert.deepEqual(JSON.parse(readFileSync(join(fixture.agentDir, "auth.json"), "utf8")), {});
+});
+
+await cliScenario("[#19195] auth logout rejects an unknown provider and lists stored providers", async (fixture) => {
+  writeAuth(fixture, { radius: oauthCredential });
+  const result = await runCli(fixture, ["auth", "logout", "nope"]);
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /Unknown provider "nope"\./);
+  assert.match(result.stderr, /Stored credentials: radius/i);
+});
+
+await cliScenario("[#19462] auth print-api-key prints only the resolved stored key", async (fixture) => {
+  writeAuth(fixture, { openai: { type: "api_key", key: "test-api-key" } });
+  const result = await runCli(fixture, ["auth", "print-api-key", "--provider", "openai"]);
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout.trim(), "test-api-key");
+});
+
+await cliScenario("[#19463] unqualified credential model lookup considers configured catalog matches", async (fixture) => {
+  const path = join(fixture.agentDir, "models.json");
+  const models = JSON.parse(readFileSync(path, "utf8"));
+  models.providers.other = { ...models.providers["cli-test"], apiKey: "other-key", models: [{ id: "other-model" }] };
+  writeFileSync(path, JSON.stringify(models));
+  const result = await runCli(fixture, ["auth", "print-api-key", "--model", "fixture"]);
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout.trim(), "loopback-key");
+});
+
+await cliScenario("[#19464] credential model shorthand finds a key supplied by the environment", async (fixture) => {
+  const result = await runCli(fixture, ["auth", "print-api-key", "--model", "openai/gpt-5.5"], "", {
+    OPENAI_API_KEY: "env-test-key",
+  });
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.stdout.trim(), "env-test-key");
+});
+
+await cliScenario("[#19467] an unknown auth option exits with the command usage", async (fixture) => {
+  const result = await runCli(fixture, ["auth", "check", "--provider", "openai-codex", "--credentails"]);
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /Unknown option --credentails for "auth check"/);
+  assert.match(result.stderr, /auth check --provider <provider> \[--json\] \[--credentials\] \[--no-refresh\]/);
+});
+
+await cliScenario("[#19434] uppercase model keys and headers stay literal even when the env names exist", async (fixture) => {
+  const path = join(fixture.agentDir, "models.json");
+  const models = JSON.parse(readFileSync(path, "utf8"));
+  const provider = models.providers["cli-test"];
+  provider.apiKey = "CUSTOM_API_KEY";
+  provider.headers = { "x-api-key": "HEADER_API_KEY", "x-literal": "literal" };
+  provider.models[0].headers = { "x-model-key": "MODEL_API_KEY" };
+  provider.modelOverrides = { alternate: { headers: { "x-override-key": "OVERRIDE_API_KEY" } } };
+  writeFileSync(path, JSON.stringify(models));
+  const env = Object.fromEntries(["CUSTOM_API_KEY", "HEADER_API_KEY", "MODEL_API_KEY", "OVERRIDE_API_KEY"]
+    .map((name) => [name, `env-${name}`]));
+  const result = await runCli(fixture, [...printArgs, "Start"], "", env);
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), models);
+  assert.equal(fixture.requestHeaders[0].get("authorization"), "Bearer CUSTOM_API_KEY");
+  assert.equal(fixture.requestHeaders[0].get("x-api-key"), "HEADER_API_KEY");
+  assert.equal(fixture.requestHeaders[0].get("x-model-key"), "MODEL_API_KEY");
+  assert.equal(fixture.requestHeaders[0].get("x-literal"), "literal");
+});
+
+function userText(body: string): string[] {
+  return JSON.parse(body).messages.filter((message: { role: string }) => message.role === "user")
+    .map((message: { content: string | { text: string }[] }) => typeof message.content === "string"
+      ? message.content : message.content.map((part) => part.text).join(""));
+}
+
+await cliScenario("[#19808] piped stdin and the first CLI message form one provider prompt", async (fixture) => {
+  const result = await runCli(fixture, [...printArgs, "Summarize the text"], "README contents\n");
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(fixture.requests.map(userText), [["README contents\nSummarize the text"]]);
+});
+
+await cliScenario("[#19809] piped stdin becomes the initial prompt without a CLI message", async (fixture) => {
+  const result = await runCli(fixture, printArgs, "README contents");
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(fixture.requests.map(userText), [["README contents"]]);
+});
+
+for (const [id, mode, args, input] of [
+  ["[#20287]", "RPC", ["--mode", "rpc", "--no-session"], '{"id":"1","type":"get_state"}\n'],
+  ["[#20288]", "--list-models", ["--list-models"], ""],
+] as const) {
+  await cliScenario(`${id} reports an invalid models.json once on stderr in ${mode}`, async (fixture) => {
+    writeFileSync(join(fixture.agentDir, "models.json"), JSON.stringify({
+      providers: {
+        local: {
+          baseUrl: "http://127.0.0.1:9/v1", api: "openai-completions", apiKey: "test",
+          models: [{ id: "local-model", contextWindow: "32000" }],
+        },
+      },
+    }));
+    const result = await runCli(fixture, [...args], input);
+    assert.equal(result.stderr.match(/Warning: models\.json error:/g)?.length, 1, result.stderr);
+    assert.equal(result.stderr.match(/contextWindow/g)?.length, 1, result.stderr);
+    assert.doesNotMatch(result.stdout, /models\.json error/);
+  });
+}
+
+function shutdownMarker(fixture: CliFixture) {
+  const path = join(fixture.root, "shutdown");
+  extend(fixture, `
+    import { appendFileSync } from "node:fs";
+    export default function(pi) {
+      pi.on("session_shutdown", (ev) => appendFileSync(${JSON.stringify(path)}, ev.reason + "\\n"));
+    }
+  `);
+  return path;
+}
+
+for (const [id, mode] of [["[#20644]", "text"], ["[#20645]", "json"]] as const) {
+  await cliScenario(`${id} ${mode} output mode emits one quit shutdown event`, async (fixture) => {
+    const marker = shutdownMarker(fixture);
+    const args = mode === "text" ? ["--print"] : ["--mode", "json"];
+    const result = await runCli(fixture, [...args, ...modelArgs, "--tools", "none", "--no-session", "Say done"]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stdout, /loopback reply/);
+    assert.equal(readFileSync(marker, "utf8"), "quit\n");
+  });
+}
+
+await cliScenario("[#20647] print mode warns and exits nonzero on a length-truncated response", async (fixture) => {
+  fixture.reply = () => completion({ content: "partial text" }, "length");
+  const result = await runCli(fixture, [...printArgs, "Start"]);
+  assert.equal(result.code, 1, result.stderr);
+  assert.match(result.stderr, /truncated/i);
+});
+
+await cliScenario("[#20888] RPC reports both extension commands and intercepted inputs as handled", async (fixture) => {
+  extend(fixture, `
+    export default function(pi) {
+      pi.registerCommand("handled", { handler: async () => {} });
+      pi.on("input", (ev) => ev.text === "intercept me" ? { action: "handled" } : undefined);
+    }
+  `);
+  await withExtensionRpc(fixture, async (rpc) => {
+    for (const message of ["/handled", "intercept me"]) {
+      const frame = await rpc.response("prompt", { message });
+      assert.equal(frame.success, true, JSON.stringify(frame));
+      assert.deepEqual(frame.data, { disposition: "handled" });
+      assert.equal(rpc.transcript.filter((entry) => entry.type === "response" && entry.id === frame.id).length, 1);
+    }
+    await rpc.finish();
+    assert.equal(rpc.transcript.filter((frame) => frame.type === "agent_start").length, 0);
+    assert.deepEqual(fixture.requests, []);
+  });
+});
+
+await cliScenario("[#20892] an idle extension can request RPC shutdown without further input", async (fixture) => {
+  const trigger = join(fixture.root, "request-shutdown");
+  const marker = join(fixture.root, "shutdown");
+  extend(fixture, `
+    import { existsSync, appendFileSync } from "node:fs";
+    export default function(pi) {
+      pi.on("session_start", (_ev, ctx) => {
+        const watcher = setInterval(() => {
+          if (!existsSync(${JSON.stringify(trigger)})) return;
+          clearInterval(watcher);
+          ctx.shutdown();
+        }, 20);
+      });
+      pi.on("session_shutdown", (ev) => appendFileSync(${JSON.stringify(marker)}, ev.reason + "\\n"));
+    }
+  `);
+  await withExtensionRpc(fixture, async (rpc) => {
+    await rpc.command("get_state");
+    writeFileSync(trigger, "");
+    await rpc.waitForExit();
+    assert.equal(readFileSync(marker, "utf8"), "quit\n");
+  });
+});
+
+await cliScenario("[#20893] an extension command sends its RPC response before shutdown", async (fixture) => {
+  const marker = join(fixture.root, "shutdown");
+  const release = join(fixture.root, "release-shutdown");
+  extend(fixture, `
+    import { existsSync, writeFileSync } from "node:fs";
+    export default function(pi) {
+      pi.registerCommand("quit-now", { handler: async (_args, ctx) => ctx.shutdown() });
+      pi.on("session_shutdown", async (ev) => {
+        while (!existsSync(${JSON.stringify(release)})) await Bun.sleep(20);
+        writeFileSync(${JSON.stringify(marker)}, ev.reason);
+      });
+    }
+  `);
+  await withExtensionRpc(fixture, async (rpc) => {
+    try {
+      const data = await rpc.command("prompt", { message: "/quit-now" });
+      assert.deepEqual(data, { disposition: "handled" });
+      assert.equal(existsSync(marker), false);
+    } finally {
+      writeFileSync(release, "");
+    }
+    await rpc.waitForExit();
+    assert.equal(readFileSync(marker, "utf8"), "quit");
+  });
 });
 
 console.log(`mito CLI/RPC: ${passed} passed, ${failed} failed`);
