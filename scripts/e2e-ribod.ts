@@ -8466,6 +8466,7 @@ async function main() {
         const work = join(root, "work");
         const piConfig = join(home, ".config/pi");
         mkdirSync(piConfig, { recursive: true });
+        chmodSync(dirname(piConfig), 0o755);
         chmodSync(piConfig, 0o755);
         mkdirSync(work);
         const parent = await peer.hold("pi.things.workspace", { workspace: "home" });
@@ -8669,6 +8670,191 @@ async function main() {
         assert(initial.kind === "found" && initial.skills.some(skill => skill.name === "review"), JSON.stringify(initial));
         rmSync(dirname(path), { recursive: true });
         await peer.waitForMember<FoundSkills>(hold.holdId, 0, value => value.kind === "found" && value.skills.length === 0);
+      }),
+    );
+
+    interface ListedSkill {
+      name: string;
+      description: string;
+      path: string;
+      source: "project" | "user";
+      disableModelInvocation: boolean;
+    }
+
+    async function listedSkills(fixture: PromptProject, folder = fixture.work) {
+      const { peer, params } = fixture;
+      const hold = await peer.hold("pi.prompt.skills-list", { ...params, folder });
+      const found = peer.getMember<Omit<FoundSkills, "skills"> & { skills: ListedSkill[] }>(hold.holdId, 0);
+      assert(found.kind === "found", JSON.stringify(found));
+      return found;
+    }
+
+    function putSkillFixture(path: string, text: string) {
+      const first = mkdirSync(dirname(path), { recursive: true });
+      if (first !== undefined) {
+        for (let dir = dirname(path); ; dir = dirname(dir)) {
+          chmodSync(dir, 0o755);
+          if (dir === first) break;
+        }
+      }
+      writeFileSync(path, text);
+      return path;
+    }
+
+    function putListedSkill(folder: string, file: string, description?: string, name?: string) {
+      const fields: string[] = [];
+      if (name !== undefined) fields.push(`name: ${name}`);
+      if (description !== undefined) fields.push(`description: ${description}`);
+      return putSkillFixture(join(folder, file), `---\n${fields.join("\n")}\n---\nDo it.\n`);
+    }
+
+    const skillNames = ({ skills }: FoundSkills) => skills.map(({ name }) => name);
+    const skillPaths = ({ skills }: { skills: ListedSkill[] }) =>
+      skills.map(({ name, source, path }) => [name, source, path]);
+
+    function withSkillRepo(check: (fixture: PromptProject) => Promise<void>) {
+      return withPromptProject(async fixture => {
+        mkdirSync(join(fixture.work, ".git"));
+        await check(fixture);
+      });
+    }
+
+    await run("[#3990] Skill discovery lists the five roots in Pi's order", () =>
+      withPromptProject(async fixture => {
+        const { root, home } = fixture;
+        const repo = join(root, "repo");
+        const app = join(repo, "app");
+        mkdirSync(join(repo, ".git"), { recursive: true });
+        const a = putListedSkill(home, ".agents/skills/a/SKILL.md", "user agents");
+        const b = putListedSkill(home, ".config/pi/skills/b/SKILL.md", "user pi");
+        const c = putListedSkill(repo, ".agents/skills/c/SKILL.md", "repo agents");
+        const d = putListedSkill(app, ".agents/skills/d/SKILL.md", "working agents");
+        const e = putListedSkill(app, ".pi/skills/e/SKILL.md", "working pi");
+        deepEqual(skillPaths(await listedSkills(fixture, app)),
+          [["e", "project", e], ["d", "project", d], ["c", "project", c], ["b", "user", b], ["a", "user", a]]);
+      }),
+    );
+
+    await run("[#3991] The ancestor skills search stops at the Git root", () =>
+      withPromptProject(async fixture => {
+        const repo = join(fixture.root, "repo");
+        const app = join(repo, "app");
+        mkdirSync(join(repo, ".git"), { recursive: true });
+        mkdirSync(app);
+        putListedSkill(fixture.root, ".agents/skills/above/SKILL.md", "above the repository");
+        putListedSkill(repo, ".agents/skills/in/SKILL.md", "in it");
+        deepEqual(skillNames(await listedSkills(fixture, app)), ["in"]);
+      }),
+    );
+
+    await run("[#3992] Without a Git root the home skills count once as user skills", () =>
+      withPromptProject(async fixture => {
+        const { root, home } = fixture;
+        const folder = join(home, "work");
+        mkdirSync(folder);
+        const mine = putListedSkill(home, ".agents/skills/mine/SKILL.md", "mine");
+        const above = putListedSkill(root, ".agents/skills/above/SKILL.md", "above the home");
+        deepEqual(skillPaths(await listedSkills(fixture, folder)), [["above", "project", above], ["mine", "user", mine]]);
+      }),
+    );
+
+    await run("[#3993] Parent .pi skills folders are outside the search", () =>
+      withPromptProject(async fixture => {
+        const repo = join(fixture.root, "repo");
+        const app = join(repo, "app");
+        mkdirSync(join(repo, ".git"), { recursive: true });
+        mkdirSync(app);
+        putListedSkill(repo, ".pi/skills/up/SKILL.md", "up");
+        deepEqual(skillPaths(await listedSkills(fixture, app)), []);
+      }),
+    );
+
+    await run("[#3994] A directory with SKILL.md ends that branch of skill discovery", () =>
+      withSkillRepo(async fixture => {
+        putListedSkill(fixture.work, ".pi/skills/outer/SKILL.md", "outer");
+        putListedSkill(fixture.work, ".pi/skills/outer/inner/SKILL.md", "inner");
+        putListedSkill(fixture.work, ".pi/skills/group/deep/SKILL.md", "deep");
+        deepEqual(skillNames(await listedSkills(fixture)), ["deep", "outer"]);
+      }),
+    );
+
+    await run("[#3995] Skill discovery skips hidden folders and node_modules", () =>
+      withSkillRepo(async fixture => {
+        putListedSkill(fixture.work, ".pi/skills/.hidden/SKILL.md", "hidden");
+        putListedSkill(fixture.work, ".pi/skills/node_modules/dep/SKILL.md", "a dependency");
+        deepEqual(skillPaths(await listedSkills(fixture)), []);
+      }),
+    );
+
+    await run("[#3996] Loose Markdown skills are read at the .pi top and below the .agents top", () =>
+      withSkillRepo(async fixture => {
+        putListedSkill(fixture.work, ".pi/skills/top.md", "pi top", "pi-top");
+        putListedSkill(fixture.work, ".pi/skills/group/below.md", "pi below", "pi-below");
+        putListedSkill(fixture.work, ".agents/skills/top.md", "agents top", "agents-top");
+        putListedSkill(fixture.work, ".agents/skills/group/below.md", "agents below", "agents-below");
+        deepEqual(skillNames(await listedSkills(fixture)), ["pi-top", "agents-below"]);
+      }),
+    );
+
+    await run("[#3997] A skill without a frontmatter name uses its folder name", () =>
+      withSkillRepo(async fixture => {
+        const review = putListedSkill(fixture.work, ".pi/skills/review/SKILL.md", "Reviews code.");
+        deepEqual(skillPaths(await listedSkills(fixture)), [["review", "project", review]]);
+      }),
+    );
+
+    await run("[#3998] Only a declared skill without a description appears in the skip list", () =>
+      withSkillRepo(async fixture => {
+        const bare = putListedSkill(fixture.work, ".pi/skills/bare/SKILL.md", undefined, "bare");
+        putSkillFixture(join(fixture.work, ".pi/skills/notes.md"), "# Notes\n");
+        const found = await listedSkills(fixture);
+        deepEqual(found.skills, []);
+        deepEqual(found.skipped.map(({ path }) => path), [bare]);
+      }),
+    );
+
+    await run("[#3999] A skill name shared by project and user appears twice, project first", () =>
+      withSkillRepo(async fixture => {
+        const project = putListedSkill(fixture.work, ".pi/skills/commit/SKILL.md", "the project's");
+        const user = putListedSkill(fixture.home, ".config/pi/skills/commit/SKILL.md", "the user's");
+        const found = await listedSkills(fixture);
+        deepEqual(found.skills.map(({ description, path }) => [description, path]),
+          [["the project's", project], ["the user's", user]]);
+        deepEqual(found.skipped, []);
+      }),
+    );
+
+    await run("[#4000] The skill list exposes the model-invocation flag", () =>
+      withSkillRepo(async fixture => {
+        putSkillFixture(join(fixture.work, ".pi/skills/deploy/SKILL.md"),
+          "---\ndescription: Deploys.\ndisable-model-invocation: true\n---\n");
+        const [deploy] = (await listedSkills(fixture)).skills;
+        assert(deploy?.disableModelInvocation === true, JSON.stringify(deploy));
+      }),
+    );
+
+    await run("[#4001] A location with no skills folders returns an empty successful look", () =>
+      withSkillRepo(async fixture => {
+        deepEqual(skillPaths(await listedSkills(fixture)), []);
+      }),
+    );
+
+    await run("[#4015] The live skills object lists complete project and user entries", () =>
+      withPromptProject(async fixture => {
+        const project = putSkillFixture(join(fixture.work, ".pi/skills/review/SKILL.md"), reviewSkill);
+        const user = putListedSkill(fixture.home, ".config/pi/skills/commit/SKILL.md", "Writes commits.");
+        deepEqual((await listedSkills(fixture)).skills, [
+          { name: "review", description: "The review skill.", path: project, source: "project", disableModelInvocation: false },
+          { name: "commit", description: "Writes commits.", path: user, source: "user", disableModelInvocation: false },
+        ]);
+      }),
+    );
+
+    await run("[#4019] An empty folder parameter looks for skills from the machine home", () =>
+      withPromptProject(async fixture => {
+        putSkillFixture(join(fixture.work, ".pi/skills/review/SKILL.md"), reviewSkill);
+        putListedSkill(fixture.home, ".agents/skills/commit/SKILL.md", "The commit skill.");
+        deepEqual(skillNames(await listedSkills(fixture, "")), ["commit"]);
       }),
     );
 
