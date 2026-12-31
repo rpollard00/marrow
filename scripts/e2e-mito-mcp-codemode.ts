@@ -712,8 +712,10 @@ let rootUri = null;
 let toolsChanged = false;
 const stdioCase = process.env.E2E_MCP_CASE;
 const stringIds = process.env.E2E_MCP_STRING_IDS === "1";
-const legacyVersion = process.env.E2E_MCP_LEGACY_VERSION === "1";
+const legacyVersion = process.env.E2E_MCP_PROTOCOL ?? (process.env.E2E_MCP_LEGACY_VERSION === "1" ? "2025-03-26" : "2025-06-18");
 const unsupportedRequest = process.env.E2E_MCP_UNKNOWN_REQUEST === "1";
+const stateless = stdioCase?.startsWith("stateless-");
+let rejectedInitialize = false;
 const TINY_PNG = ${JSON.stringify(TINY_PNG_BASE64)};
 function logEntry(entry) {
   if (!logFile) return;
@@ -745,6 +747,39 @@ rl.on("line", (line) => {
     return;
   }
   if (!("id" in msg)) return;
+  if (process.env.E2E_MCP_TRACE === "1") logEntry({ kind: "request", pid: process.pid, method: msg.method, params: msg.params });
+  if (stateless) {
+    if (msg.method === "initialize") {
+      rejectedInitialize = true;
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32022, message: "Unsupported protocol version" } });
+      if (stdioCase === "stateless-exit") process.stdout.write("", () => process.exit(0));
+      return;
+    }
+    if (msg.method === "server/discover") {
+      if (rejectedInitialize && stdioCase === "stateless-timeout") return;
+      if ((rejectedInitialize && stdioCase === "stateless-refuse") || stdioCase === "stateless-fail") {
+        send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601,
+          message: rejectedInitialize ? "This connection serves the handshake protocol era" : "Restart also failed" } });
+        return;
+      }
+      send({ jsonrpc: "2.0", id: msg.id, result: {
+        supportedVersions: ["2026-07-28"], resultType: "complete", capabilities: { tools: {} }
+      } });
+      return;
+    }
+    if (msg.method === "tools/list") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { resultType: "complete", tools: [
+        { name: "echo", inputSchema: { type: "object", properties: { data: { type: "object", "x-mcp-header": "Data" } } } }
+      ] } });
+      return;
+    }
+    if (msg.method === "tools/call") {
+      send({ jsonrpc: "2.0", id: msg.id, result: {
+        resultType: "complete", content: [{ type: "text", text: "stateless echo" }]
+      } });
+      return;
+    }
+  }
   if (msg.method === "initialize") {
     if (tricky) {
       send({ jsonrpc: "2.0", method: "notifications/message", params: { level: "info", data: "booting" } });
@@ -753,8 +788,8 @@ rl.on("line", (line) => {
       jsonrpc: "2.0",
       id: msg.id,
       result: {
-        protocolVersion: legacyVersion ? "2025-03-26" : "2025-06-18",
-        capabilities: { tools: { listChanged: true }, resources: {}, prompts: {} },
+        protocolVersion: legacyVersion,
+        capabilities: stdioCase === "prompts-only" ? { prompts: {} } : { tools: { listChanged: true }, resources: {}, prompts: {} },
         serverInfo: { name: "stdio-test", version: "1.0.0" },
         instructions: "Stdio MCP test server"
       }
@@ -762,6 +797,25 @@ rl.on("line", (line) => {
     return;
   }
   if (msg.method === "tools/list") {
+    if (stdioCase === "prompts-only") {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "tools are unavailable" } });
+      return;
+    }
+    if (stdioCase === "schemas") {
+      const tools = [
+        ["empty", {}],
+        ["object", { type: "object" }],
+        ["keywords", { type: "object", properties: { "a.b-c_1": { type: "string" } }, required: ["a.b-c_1"], additionalProperties: false }],
+        ["definitions", { properties: { a: {} }, $defs: { x: {} } }],
+        ["data", { properties: { op: { enum: ["$gt"], default: { $gt: 1 } } } }],
+        ["bad_root", { properties: { $vectorSearch: {} } }],
+        ["bad_nested", { properties: { filter: { properties: { "StartTime<": {} } } } }],
+        ["bad_def", { properties: {}, $defs: { x: { properties: { "a b": {} } } } }],
+        ["bad_length", { properties: { ["x".repeat(65)]: {} } }],
+      ].map(([name, inputSchema]) => ({ name, inputSchema }));
+      send({ jsonrpc: "2.0", id: msg.id, result: { tools } });
+      return;
+    }
     if (stdioCase === "list-change") {
       send({ jsonrpc: "2.0", id: msg.id, result: {
         tools: [{ name: toolsChanged ? "replacement" : "original", inputSchema: { type: "object", properties: {} } }]
@@ -831,6 +885,15 @@ rl.on("line", (line) => {
     }
     const name = msg.params && msg.params.name;
     const args = (msg.params && msg.params.arguments) || {};
+    if (stdioCase === "missing-newline") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id,
+        result: { content: [{ type: "text", text: "unterminated result" }] } }), () => process.exit(0));
+      return;
+    }
+    if (stdioCase === "oversized") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id,
+        result: { content: [{ type: "text", text: "X".repeat(16 * 1024 * 1024) }] } }) + "\\n");
+    }
     logEntry({ kind: "call", name, args });
     if (tricky) {
       send({ jsonrpc: "2.0", id: "srv-ping2", method: "ping", params: {} });
@@ -839,7 +902,13 @@ rl.on("line", (line) => {
     if (name === "echo") result = { content: [{ type: "text", text: "ECHO:" + String(args.text ?? "") }] };
     else if (name === "fail_tool") result = { content: [{ type: "text", text: "boom from tool" }], isError: true };
     else if (name === "shot") result = { content: [{ type: "image", data: TINY_PNG, mimeType: "image/png" }] };
-    else if (name === "structured_only") result = { content: [], structuredContent: { hits: ["alpha", "beta"], count: 2 } };
+    else if (name === "structured_only") {
+      if (stdioCase === "structured-values") result = { content: [], structuredContent: args.value };
+      else if (stdioCase === "structured-missing") result = args.invalid
+        ? { content: "not a list" }
+        : { structuredContent: { ok: true } };
+      else result = { content: [], structuredContent: { hits: ["alpha", "beta"], count: 2 } };
+    }
     else if (name === "schema_less") result = { content: [{ type: "text", text: "SCHEMA_LESS_OK" }] };
     else if (name === "args_echo") result = { content: [{ type: "text", text: JSON.stringify(args) }] };
     else if (name === "env_echo") {
@@ -862,7 +931,10 @@ rl.on("line", (line) => {
     else if (name === "big_output") {
       const lines = [];
       for (let i = 1; i <= 2500; i++) lines.push("line " + i + ": xxxxxxxxxxxxxxxxxxxxxxxx");
-      result = { content: [{ type: "text", text: lines.join("\\n") }] };
+      const text = stdioCase === "utf8-output" ? "a" + "é".repeat(20_000) + "end"
+        : stdioCase === "limit-output" ? "x".repeat(20 * 1024) : lines.join("\\n");
+      result = { content: [{ type: "text", text }] };
+      if (stdioCase === "limit-output") result.content.push({ type: "image", data: TINY_PNG, mimeType: "image/png" });
     }
     else if (name === "empty_error") result = { content: [], isError: true };
     else if (name === "huge_structured") result = { content: [], structuredContent: { blob: "S".repeat(30000) } };
@@ -1825,6 +1897,27 @@ async function main() {
       return `mcp list --json reported ${list.length} servers`;
     });
 
+    await runScenario("MCP CLI #20001 lists tools, states, and configuration errors", async env => {
+      const server = createStdioMcpServerScript(env.root);
+      const good = { command: process.execPath, args: [server], allowedTools: ["echo"] };
+      writeMcpConfig(env, { mcpServers: {
+        fixture: good,
+        broken: { command: "pi-test-missing-mcp-server" },
+        parked: { ...good, enabled: false },
+        bad: { args: ["no command"] },
+      } });
+      const mixed = await runMito(bin, ["mcp", "list"], env);
+      assert(mixed.code === 1 && mixed.stdout.includes("fixture: connected, 1 tool (codemode, global)\n  tools: echo"), mixed.stdout);
+      assert(mixed.stdout.includes("broken: failed (codemode, global)\n  pi-test-missing-mcp-server")
+        && mixed.stdout.includes("failed to spawn MCP server pi-test-missing-mcp-server"), mixed.stdout);
+      assert(mixed.stdout.includes("parked: disabled (codemode, global)")
+        && mixed.stdout.includes("config error:") && mixed.stdout.includes('server "bad"'), mixed.stdout);
+      writeMcpConfig(env, { mcpServers: { fixture: good } });
+      const onlyGood = await runMito(bin, ["mcp", "list"], env);
+      assert(onlyGood.code === 0, onlyGood.stdout + onlyGood.stderr);
+      return "mixed configuration exits 1 and a working server exits 0";
+    });
+
     // 24. autoEnableCodemode from MCP codemode exposure
     await runScenario("24. codemode auto-enabled by MCP codemode exposure", async (env) => {
       const server = createStdioMcpServerScript(env.root);
@@ -2331,6 +2424,33 @@ return { caught };`,
       assert(defs.has("mcp__demo__echo"), "valid declarable echo tool missing");
       assert(!defs.has("mcp__demo__bad_schema"), "non-declarable bad_schema leaked into direct LLM tool defs");
       return "bad_schema ($bad property) excluded; echo declared";
+    });
+
+    await runScenario("MCP input schemas #24256 #24257 #24258 #24259", async env => {
+      const server = createStdioMcpServerScript(env.root);
+      writeMcpConfig(env, { mcpServers: { schema: {
+        command: process.execPath, args: [server], exposure: "direct", env: { E2E_MCP_CASE: "schemas" },
+      } } });
+      const res = await runJson(env, []);
+      assert(res.code === 0, res.stderr);
+      const defs = toolDefMap(res.reqs[0]);
+      const params = (name: string) => defs.get(`mcp__schema__${name}`)?.parameters;
+      for (const name of ["empty", "object"]) {
+        const schema = params(name) as Record<string, unknown> | undefined;
+        assert(schema?.type === "object" && JSON.stringify(schema.properties) === '{}', JSON.stringify(schema));
+      }
+      const keywords = params("keywords") as Record<string, unknown> | undefined;
+      assert(keywords?.type === "object" && keywords.additionalProperties === false
+        && JSON.stringify(keywords.properties) === '{"a.b-c_1":{"type":"string"}}'
+        && JSON.stringify(keywords.required) === '["a.b-c_1"]', JSON.stringify(keywords));
+      const definitions = params("definitions") as Record<string, unknown> | undefined;
+      assert(definitions?.type === "object" && JSON.stringify(definitions.properties) === '{"a":{}}'
+        && JSON.stringify(definitions.$defs) === '{"x":{}}', JSON.stringify(definitions));
+      assert(params("data"), "enum values and defaults affected provider eligibility");
+      for (const name of ["bad_root", "bad_nested", "bad_def", "bad_length"]) {
+        assert(!defs.has(`mcp__schema__${name}`), `${name} was declared to the model`);
+      }
+      return "provider schemas preserve keywords and filter invalid property names";
     });
 
     // 42. Oversized MCP tool output truncated by limit_mcp_content
@@ -3145,11 +3265,11 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
     });
 
     for (const fixture of [
-      { name: "browser callback and persisted tokens" },
+      { name: "#24333 browser callback and persisted tokens with dynamic registration", registration: true, issuer: true },
       { name: "#24264 completes sign-in on the loopback callback", callbackUrl: "http://127.0.0.1/callback", registration: true },
       { name: "#24198 a pending sign-in completes after the old refresh fails", paste: true, revokedGrant: true },
-      { name: "default dynamic registration metadata", registration: true },
-      { name: "pasted redirect reaches the same token exchange", paste: true },
+      { name: "#21415 default dynamic registration metadata", registration: true },
+      { name: "#24266 pasted redirect reaches the same token exchange", paste: true },
       { name: "#24265 rejects a browser callback on the shared path", callbackUrl: "http://127.0.0.1/oauth/callback/server-id", wrongCallback: true },
       { name: "#24267 empty paste cancels the callback wait", paste: true, pasted: "empty", error: "was cancelled" },
       { name: "#24268 pasted callback retains the issuer", paste: true, issuer: true },
@@ -3161,20 +3281,22 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
       { name: "#24320 a busy refresh lock falls back to the browser", lock: "busy" },
       { name: "#24321 an unavailable refresh lock stops sign-in", lock: "unavailable" },
       { name: "#24340 timeout while waiting for another process's refresh lock", lock: "cancel" },
-      { name: "explicit CIMD fails before registration when no document is available", requireCimd: true },
+      { name: "#24336 explicit CIMD fails before registration when documents are unsupported", requireCimd: true },
       { name: "#24319 persists a refresh under the store lock", lockedRefresh: true },
-      { name: "configured dynamic client name", clientName: "Fixture client" },
+      { name: "#21415 configured dynamic client name", clientName: "Fixture client" },
       { name: "explicit scope", scope: "issues:read" },
       { name: "configured callback path gets an ephemeral port", callbackUrl: "http://127.0.0.1/oauth/done" },
-      { name: "configured callback URL retains its fixed port", fixedPort: true },
+      { name: "#21414 configured callback URL retains its fixed port", fixedPort: true, scope: "issues:read", nextTurn: true },
       { name: "preconfigured client ID skips registration", clientId: "static-client" },
-      { name: "credentials are used on the next turn", nextTurn: true },
+      { name: "#21418 credentials are used on the next turn", nextTurn: true },
       { name: "expired access token refreshes before the turn", nextTurn: true, expire: true },
       { name: "session teardown uses the initialized bearer", nextTurn: true, teardown: true },
       { name: "logout removes all saved credentials", logout: true },
-      { name: "deadline covers waiting for approval", stall: "approval" },
-      { name: "deadline covers stalled discovery", stall: "discovery" },
-      { name: "deadline covers stalled token exchange", stall: "token" },
+      { name: "#20064 keeps credentials separate for two servers sharing a URL", separateAccounts: true },
+      { name: "#21417 deadline covers waiting for approval", stall: "approval" },
+      { name: "#21417 deadline covers stalled discovery", stall: "discovery" },
+      { name: "#24338 deadline covers stalled client registration", stall: "register" },
+      { name: "#24339 deadline covers stalled token exchange", stall: "token" },
     ]) {
       await runScenario(`MCP OAuth login: ${fixture.name}`, async env => {
         const registrations: Record<string, unknown>[] = [];
@@ -3212,6 +3334,7 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
             case "/register": {
               const metadata = await req.json();
               registrations.push(metadata);
+              if (fixture.stall === "register") return hold();
               return Response.json({ ...metadata, client_id: "dynamic-client" }, { status: 201 });
             }
             case "/authorize": {
@@ -3376,12 +3499,17 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
               assert(JSON.parse(readFileSync(stateFile, "utf8")).tokens.access_token === "saved-access", "cancellation changed the saved access token");
             }
             if (fixture.lock) assert(!discoveryStarted && opened.length === 0, JSON.stringify(opened));
-            if (fixture.requireCimd) assert(discoveryStarted && opened.length === 0 && registrations.length === 0, JSON.stringify(login));
+            if (fixture.requireCimd) {
+              assert(discoveryStarted && opened.length === 0 && registrations.length === 0
+                && login.stderr.includes("does not support Client ID Metadata Documents"), JSON.stringify(login));
+            }
             return "sign-in ended before token exchange";
           }
           if (fixture.stall) {
             assert(login.code === 1 && login.ms < 1500 && login.stderr.includes("not completed within 0.5s"), JSON.stringify(login));
-            assert(discoveryStarted && (fixture.stall === "discovery" ? opened.length === 0 : opened.length === 1), JSON.stringify(opened));
+            const beforeBrowser = fixture.stall === "discovery" || fixture.stall === "register";
+            assert(discoveryStarted && opened.length === (beforeBrowser ? 0 : 1), JSON.stringify(opened));
+            if (fixture.stall === "register") assert(registrations.length === 1 && grants.length === 0, JSON.stringify(registrations));
             if (fixture.stall === "token") assert(grants.length === 1, "token exchange did not start");
             assert(!existsSync(join(env.agentDir, "mcp-auth.json")), "incomplete login wrote committed tokens");
             return "deadline ended the live sign-in";
@@ -3398,6 +3526,7 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
             assert(registrations.length === 1 && registrations[0].application_type === "native"
               && registrations[0].client_name === (fixture.clientName ?? "pi")
               && JSON.stringify(registrations[0].redirect_uris) === JSON.stringify([redirect]), JSON.stringify(registrations));
+            assert(opened[0].searchParams.get("client_id") === "dynamic-client", opened[0].href);
           }
           if (fixture.clientId) {
             assert(registrations.length === 0 && opened[0].searchParams.get("client_id") === fixture.clientId, "static client was not used");
@@ -3444,6 +3573,22 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
             const list = await runMito(bin, ["mcp", "list", "--json"], env);
             assert(!list.stdout.includes("whoami"), list.stdout);
           }
+          if (fixture.separateAccounts) {
+            active = "access-personal";
+            writeMcpConfig(env, { mcpServers: { issues: { url: resource }, personal: { url: resource, exposure: "direct" } } });
+            const second = await runMito(bin, ["mcp", "login", "personal", "--timeout", "5"], env);
+            assert(second.code === 0, second.stdout + second.stderr);
+            const saved = JSON.parse(readFileSync(store, "utf8"));
+            assert(saved[`mcp__issues|${resource}`]?.tokens?.access_token === "access-one"
+              && saved[`mcp__personal|${resource}`]?.tokens?.access_token === "access-personal", JSON.stringify(saved));
+            const logout = await runMito(bin, ["mcp", "logout", "issues"], env);
+            const remaining = JSON.parse(readFileSync(store, "utf8"));
+            assert(logout.code === 0 && remaining[`mcp__issues|${resource}`] === undefined
+              && remaining[`mcp__personal|${resource}`]?.tokens?.access_token === "access-personal", JSON.stringify(remaining));
+            mock.setTurns([{ toolCalls: [{ id: "identity", name: "mcp__personal__whoami", args: {} }] }, { text: "done" }]);
+            const turn = await runJson(env, []);
+            assert(turn.ends.get("identity")?.text === "access-personal", JSON.stringify(turn.ends.get("identity")));
+          }
           return "verified the live authorization exchange and its persisted state";
         } finally {
           idleConnection?.destroy();
@@ -3451,6 +3596,21 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
         }
       });
     }
+
+    await runScenario("MCP OAuth #20066 logout removes a legacy URL-keyed entry", async env => {
+      const url = "https://mcp.example.invalid/mcp";
+      const store = join(env.agentDir, "mcp-auth.json");
+      writeMcpConfig(env, { mcpServers: { work: { url } } });
+      writeFileSync(store, JSON.stringify({
+        [url]: { serverUrl: url, tokens: { access_token: "legacy-fixture", token_type: "Bearer" } },
+      }), { mode: 0o600 });
+      const result = await runMito(bin, ["mcp", "logout", "work"], env);
+      assert(result.code === 0 && result.stdout.includes('Signed out of MCP server "work"'), result.stdout + result.stderr);
+      assert(Object.keys(JSON.parse(readFileSync(store, "utf8"))).length === 0, "legacy credential remained in the store");
+      const repeated = await runMito(bin, ["mcp", "logout", "work"], env);
+      assert(repeated.code === 0 && Object.keys(JSON.parse(readFileSync(store, "utf8"))).length === 0, repeated.stderr);
+      return "legacy entry removed and repeated logout left the store empty";
+    });
 
     await runScenario("Stateful HTTP resumes an unanswered SSE response", async (env) => {
       httpMcp.state.resumedEventId = null;
@@ -3527,6 +3687,234 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
         return result.text;
       });
     }
+
+    for (const fixture of [
+      { id: 20027, kind: "prompts-only", methods: ["initialize"], spawns: 1, noTools: true },
+      { id: 20042, kind: "resources", methods: ["initialize", "tools/list"], spawns: 1 },
+      { id: 20028, kind: "stateless-stay", methods: ["initialize", "server/discover", "tools/list", "tools/call"], spawns: 1, call: true },
+      { id: 20029, kind: "stateless-exit", methods: ["initialize", "server/discover", "tools/list"], spawns: 2 },
+      { id: 20030, kind: "stateless-refuse", methods: ["initialize", "server/discover", "server/discover", "tools/list"], spawns: 2 },
+      { id: 20031, kind: "stateless-fail", methods: ["initialize", "server/discover", "server/discover"], spawns: 2, error: "This connection serves the handshake protocol era" },
+      { id: 20031, kind: "stateless-timeout", methods: ["initialize", "server/discover"], spawns: 1, error: "timed out" },
+      { id: 24232, kind: "stateless-stay", methods: ["initialize", "server/discover", "tools/list", "tools/call"], spawns: 1, call: true },
+      { id: 24211, kind: "old-revision", revision: "2024-11-05", methods: ["initialize", "tools/list"], spawns: 1 },
+      { id: 24211, kind: "unknown-revision", revision: "1999-01-01", methods: ["initialize"], spawns: 1, error: "unsupported protocol version" },
+    ]) {
+      await runScenario(`Stdio discovery #${fixture.id}: ${fixture.kind}`, async env => {
+        const server = createStdioMcpServerScript(env.root);
+        const log = join(env.root, "requests.jsonl");
+        writeMcpConfig(env, { mcpServers: { trace: {
+          command: process.execPath, args: [server, "", log], exposure: "direct", timeoutMs: fixture.kind === "stateless-timeout" ? 600 : 3000,
+          env: { E2E_MCP_CASE: fixture.kind, E2E_MCP_TRACE: "1", E2E_MCP_PROTOCOL: fixture.revision },
+        } } });
+        if (fixture.call) {
+          mock.setTurns([{ toolCalls: [{ id: "echo", name: "mcp__trace__echo", args: { data: {} } }] }, { text: "done" }]);
+          const res = await runJson(env, []);
+          assert(res.code === 0 && res.ends.get("echo")?.text === "stateless echo", res.stderr + res.stdout);
+        } else {
+          const list = await runMito(bin, fixture.error ? ["mcp", "list"] : ["mcp", "list", "--json"], env);
+          if (fixture.error) {
+            assert(list.code === 1 && (list.stdout + list.stderr).includes(fixture.error), list.stdout + list.stderr);
+          } else {
+            assert(list.code === 0, list.stdout + list.stderr);
+            const payload = JSON.parse(list.stdout);
+            const trace = (Array.isArray(payload) ? payload : payload.servers).find((s: Record<string, unknown>) => s.name === "trace");
+            assert((trace?.state ?? trace?.status) === "connected", list.stdout);
+            assert(Array.isArray(trace.tools) && (trace.tools.length === 0) === Boolean(fixture.noTools), list.stdout);
+          }
+        }
+        const requests = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line));
+        assert(requests.map(r => r.method).join(",") === fixture.methods.join(","), JSON.stringify(requests));
+        assert(new Set(requests.map(r => r.pid)).size === fixture.spawns, JSON.stringify(requests));
+        if (fixture.call) {
+          for (const req of requests.slice(1)) {
+            const meta = req.params?._meta;
+            assert(meta?.["io.modelcontextprotocol/protocolVersion"] === "2026-07-28"
+              && meta["io.modelcontextprotocol/logLevel"] === "info", JSON.stringify(req));
+          }
+        }
+        return requests.map(r => r.method).join(", ");
+      });
+    }
+
+    for (const fixture of [
+      { id: 24262, kind: "oversized", expected: "ECHO:following frame" },
+      { id: 24263, kind: "missing-newline", expected: "incomplete JSON-RPC message", error: true },
+      { id: 24212, kind: "structured-missing", expected: "" },
+      { id: 24213, kind: "structured-values", expected: "" },
+      { id: 24273, kind: "structured-model-text", expected: JSON.stringify([{ id: 1 }], null, 2) },
+      { id: 24295, kind: "limit-output", expected: "x".repeat(20 * 1024) },
+      { id: 24298, kind: "utf8-output", expected: "" },
+    ]) {
+      await runScenario(`Stdio tool results #${fixture.id}: ${fixture.kind}`, async env => {
+        const server = createStdioMcpServerScript(env.root);
+        writeMcpConfig(env, { mcpServers: { wire: {
+          command: process.execPath, args: [server], exposure: "direct",
+          env: { E2E_MCP_CASE: fixture.kind === "structured-model-text" ? "structured-values" : fixture.kind },
+        } } });
+        const values = [[{ id: 1 }, { id: 2 }], null, "text", 3, false];
+        const calls: ToolCallSpec[] = fixture.kind === "structured-values"
+          ? values.map((value, i) => ({ id: `value-${i}`, name: "mcp__wire__structured_only", args: { value } }))
+          : fixture.kind === "structured-missing"
+          ? [
+            { id: "result", name: "mcp__wire__structured_only", args: {} },
+            { id: "invalid", name: "mcp__wire__structured_only", args: { invalid: true } },
+          ]
+          : fixture.kind === "structured-model-text"
+          ? [{ id: "result", name: "mcp__wire__structured_only", args: { value: [{ id: 1 }] } }]
+          : [{ id: "result", name: fixture.kind.endsWith("-output") ? "mcp__wire__big_output" : "mcp__wire__echo",
+            args: { text: "following frame" } }];
+        mock.setTurns([{ toolCalls: calls }, { text: "done" }]);
+        const res = await runJson(env, []);
+        assert(res.code === 0, res.stderr);
+        if (fixture.kind === "structured-values") {
+          values.forEach((value, i) => {
+            const result = res.ends.get(`value-${i}`);
+            assert(result && !result.isError && JSON.stringify(JSON.parse(result.text)) === JSON.stringify(value), JSON.stringify(result));
+          });
+          return "array, null, string, number and boolean preserved";
+        }
+        const result = res.ends.get("result");
+        assert(result && result.isError === Boolean(fixture.error), JSON.stringify(result));
+        if (fixture.kind === "structured-missing") {
+          assert(JSON.parse(result.text).ok === true, result.text);
+          const invalid = res.ends.get("invalid");
+          assert(invalid?.isError && invalid.text.includes("Invalid MCP tools/call result"), JSON.stringify(invalid));
+        } else if (fixture.kind === "structured-model-text" || fixture.kind === "limit-output") {
+          assert(result.text === fixture.expected, `unexpected formatted text (${result.text.length} characters)`);
+          if (fixture.kind === "limit-output") {
+            assert(result.content.some(block => block.type === "image" && block.data === TINY_PNG_BASE64), "missing image");
+          }
+        } else if (fixture.kind === "utf8-output") {
+          const payload = result.text.slice(result.text.indexOf("\n\n") + 2);
+          const [head, omitted, tail] = payload.split(/…(\d+) chars truncated…/);
+          assert(tail?.endsWith("end") && !payload.includes("\uFFFD"), "the truncation split a character");
+          assert(Buffer.byteLength(head) <= 10240 && Buffer.byteLength(tail) <= 10240, "a retained half exceeds its byte budget");
+          assert([...head].length + Number(omitted) + [...tail].length === 20004, "wrong omitted character count");
+        } else {
+          assert(result.text.includes(fixture.expected), result.text);
+        }
+        return "verified the tool result received by the compiled client";
+      });
+    }
+
+    await runScenario("HTTP MCP discovery #3505: prompts-only capability", async env => {
+      const methods: string[] = [];
+      const server = Bun.serve({
+        hostname: "127.0.0.1", port: 0,
+        async fetch(req) {
+          const msg = await req.json();
+          methods.push(msg.method);
+          if (msg.method === "notifications/initialized") return new Response(null, { status: 202 });
+          if (msg.method !== "initialize") return new Response("unexpected method", { status: 400 });
+          return Response.json({ jsonrpc: "2.0", id: msg.id, result: {
+            protocolVersion: "2025-06-18", capabilities: { prompts: {} },
+          } });
+        },
+      });
+      try {
+        writeMcpConfig(env, { mcpServers: { prompts: { url: server.url.href } } });
+        const list = await runMito(bin, ["mcp", "list", "--json"], env);
+        assert(list.code === 0, list.stdout + list.stderr);
+        const [entry] = JSON.parse(list.stdout).servers;
+        assert(entry.name === "prompts" && entry.state === "connected" && entry.tools.length === 0, list.stdout);
+        assert(methods.join(",") === "initialize,notifications/initialized", JSON.stringify(methods));
+        return "connected without requesting a tool catalog";
+      } finally {
+        server.stop(true);
+      }
+    });
+
+    for (const fixture of [
+      { name: "HTTP MCP #20034 retries transient initialization once", status: 503, minDelay: 0 },
+      { name: "HTTP MCP initialize honors Retry-After on 429", status: 429, headers: { "Retry-After": "1" }, minDelay: 1000 },
+    ]) {
+      await runScenario(fixture.name, async env => {
+        const attempts = { retry: 0, bad: 0 };
+        let firstAttemptAt = 0;
+        let retryDelay = 0;
+        const server = Bun.serve({
+          hostname: "127.0.0.1", port: 0,
+          async fetch(req) {
+            const msg = await req.json();
+            if (!("id" in msg)) return new Response(null, { status: 202 });
+            if (new URL(req.url).pathname === "/bad") {
+              attempts.bad++;
+              return new Response("bad configuration", { status: 400 });
+            }
+            if (msg.method === "initialize") {
+              if (++attempts.retry === 1) {
+                firstAttemptAt = performance.now();
+                return new Response("busy", { status: fixture.status, headers: fixture.headers });
+              }
+              retryDelay = performance.now() - firstAttemptAt;
+            }
+            const result = msg.method === "initialize"
+              ? { protocolVersion: "2025-06-18", capabilities: { tools: {} } }
+              : { tools: [{ name: "echo", inputSchema: { type: "object" } }] };
+            return Response.json({ jsonrpc: "2.0", id: msg.id, result });
+          },
+        });
+        try {
+          writeMcpConfig(env, { mcpServers: {
+            retry: { url: new URL("/retry", server.url).href },
+            bad: { url: new URL("/bad", server.url).href },
+          } });
+          const list = await runMito(bin, ["mcp", "list"], env);
+          assert(list.code === 1 && list.stdout.includes("retry: connected, 1 tool")
+            && list.stdout.includes("bad: failed") && list.stdout.includes("400")
+            && list.stdout.includes("bad configuration"), list.stdout + list.stderr);
+          assert(attempts.retry === 2 && attempts.bad === 1, JSON.stringify(attempts));
+          assert(retryDelay >= fixture.minDelay, `initialize retried after ${retryDelay}ms`);
+          return `${fixture.status} retried once after ${Math.round(retryDelay)}ms and 400 reported on its first attempt`;
+        } finally {
+          server.stop(true);
+        }
+      });
+    }
+
+    await runScenario("HTTP MCP #20037 retries a resource read once and surfaces a failed tool call", async env => {
+      const attempts = { read: 0, call: 0 };
+      let firstReadAt = 0;
+      let readRetryDelay = 0;
+      const server = Bun.serve({
+        hostname: "127.0.0.1", port: 0,
+        async fetch(req) {
+          const msg = await req.json();
+          if (!("id" in msg)) return new Response(null, { status: 202 });
+          const reply = (result: unknown) => Response.json({ jsonrpc: "2.0", id: msg.id, result });
+          if (msg.method === "initialize") return reply({ protocolVersion: "2025-06-18", capabilities: { tools: {}, resources: {} } });
+          if (msg.method === "tools/list") return reply({ tools: [{ name: "echo", inputSchema: { type: "object", properties: {} } }] });
+          if (msg.method === "resources/read") {
+            if (++attempts.read === 1) {
+              firstReadAt = performance.now();
+              return new Response("transient failure", { status: 502, headers: { "Retry-After": "1" } });
+            }
+            readRetryDelay = performance.now() - firstReadAt;
+            return reply({ contents: [{ uri: "docs://a", text: "recovered resource" }] });
+          }
+          if (msg.method === "tools/call") attempts.call++;
+          return new Response("transient failure", { status: 502 });
+        },
+      });
+      try {
+        writeMcpConfig(env, { mcpServers: { docs: { url: server.url.href, exposure: "direct" } } });
+        mock.setTurns([{ toolCalls: [
+          { id: "read", name: "read_mcp_resource", args: { server: "docs", uri: "docs://a" } },
+          { id: "call", name: "mcp__docs__echo", args: {} },
+        ] }, { text: "done" }]);
+        const res = await runJson(env, []);
+        const read = res.ends.get("read");
+        const call = res.ends.get("call");
+        assert(res.code === 0 && read && !read.isError && read.text.includes("recovered resource"), JSON.stringify(read));
+        assert(call?.isError && call.text.includes("502"), JSON.stringify(call));
+        assert(attempts.read === 2 && attempts.call === 1, JSON.stringify(attempts));
+        assert(readRetryDelay >= 1000, `resources/read retried after ${readRetryDelay}ms`);
+        return `resource read retried after ${Math.round(readRetryDelay)}ms and tool call attempted once`;
+      } finally {
+        server.stop(true);
+      }
+    });
 
     for (const fixture of [
       { tool: "list_mcp_resources", args: { server: "docs" }, expected: "docs://intro" },
