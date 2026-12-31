@@ -1638,10 +1638,12 @@ pub fn RpcSession.handle_line(
             return [encode_rpc_err(req_id_raw, cmd, "set_auto_retry requires boolean 'enabled'")]
         }
         sess.auto_retry = en
+        sess.engine.config.retry_enabled = en
         return [encode_rpc_ok_empty(req_id_raw, cmd)]
     }
 
     if cmd == "abort_retry" {
+        if sess.engine.is_retrying { sess.engine.abort_retry() }
         return [encode_rpc_ok_empty(req_id_raw, cmd)]
     }
 
@@ -2780,6 +2782,54 @@ priv fn try_exec_rpc_extension_command(
     ext_host_exec_command(ext_host, slash_cmd, slash_arg, opts)
 }
 
+@derive(Copy)
+priv struct RpcRetryState {
+    pub deadline_ns: u64 = 0u64
+    pub aborted: bool = false
+}
+
+priv layer RpcRetryObserver(
+    output: std.sync.Shared<std.sync.Mutex<()>>,
+    state: std.sync.Shared<std.sync.Mutex<RpcRetryState>>,
+    policy: marrow.mito_ai.RetryPolicy
+): SessionRetryObserver
+    needs { std.sys.Clock, std.sys.Stdio }
+{
+    fn start(attempt: u32, error_message: str) -> () {
+        let delay = marrow.mito_ai.retry_delay_ms(policy, attempt.to_u64())
+        let start_ns = std.sys.Clock.now()
+        state.with_mutex { mut retry =>
+            retry.aborted = false
+            retry.deadline_ns = std.u64.saturating_add(start_ns, std.u64.saturating_mul(delay, 1_000_000u64))
+        }
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("type", "auto_retry_start")
+            w.field_u64("attempt", attempt.to_u64())
+            w.field_u64("maxAttempts", policy.max_retries)
+            w.field_u64("delayMs", delay)
+            w.field_str("errorMessage", error_message)
+        }
+        let _ = write_jsonl_lines_locked(output, [w.finish()])
+    }
+
+    fn cancelled() -> bool {
+        state.with_mutex { retry => retry.aborted }
+    }
+
+    fn end(success: bool, attempt: u32, final_error: Option<str>) -> () {
+        state.with_mutex { mut retry => retry = RpcRetryState {} }
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("type", "auto_retry_end")
+            w.field_bool("success", success)
+            w.field_u64("attempt", attempt.to_u64())
+            if final_error is .Some(err) { w.field_str("finalError", err) }
+        }
+        let _ = write_jsonl_lines_locked(output, [w.finish()])
+    }
+}
+
 priv fn handle_rpc_async_line(
     raw_line: str,
     sess_box: std.sync.Shared<std.sync.Mutex<RpcSession>>,
@@ -2787,6 +2837,7 @@ priv fn handle_rpc_async_line(
     streaming_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     engine_streaming_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     abort_requested: std.sync.Shared<std.sync.Atomic<bool>>,
+    retry_state: std.sync.Shared<std.sync.Mutex<RpcRetryState>>,
     cancel_box: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>,
     live_steer: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
     live_followup: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
@@ -2830,6 +2881,13 @@ priv fn handle_rpc_async_line(
         .None
     }
     let cmd = c_fstr(cur, "type") ?? ""
+
+    if cmd == "abort_retry" {
+        retry_state.with_mutex { mut state =>
+            if std.sys.Clock.now() < state.deadline_ns { state.aborted = true }
+        }
+        return write_jsonl_lines_locked(stdout_lock, [encode_rpc_ok_empty(req_id_raw, cmd)])
+    }
 
     if cmd == "abort" {
         abort_requested.with { a => a.store(true, .SeqCst) }
@@ -3076,6 +3134,9 @@ pub fn run_rpc_stdio_async(
     let abort_requested = std.sync.Shared.new_atomic(false)
     defer std.sync.Shared.release_atomic(move abort_requested)
 
+    let retry_state = std.sync.Shared.new_mutex(RpcRetryState {})
+    defer std.sync.Shared.release_mutex(move retry_state)
+
     let cancel_box = std.sync.Shared.new_mutex(Option<std.tasks.CancelSource>.None)
     defer {
         std.sync.Shared.release_mutex_with(move cancel_box) { move opt =>
@@ -3251,6 +3312,8 @@ pub fn run_rpc_stdio_async(
             let w_streaming = streaming_flag.share()
             let w_eng_streaming = engine_streaming_flag.share()
             let w_abort = abort_requested.share()
+            let w_retry = retry_state.share()
+            defer std.sync.Shared.release_mutex(move w_retry)
             let w_cancel = cancel_box.share()
             let w_steer = live_steer.share()
             let w_followup = live_followup.share()
@@ -3330,16 +3393,23 @@ pub fn run_rpc_stdio_async(
                         let sg_flag = w_eng_streaming.share()
                         let first_context = std.sync.Shared.new_atomic(false)
                         defer std.sync.Shared.release_atomic(move first_context)
+                        let retry_policy = marrow.mito_ai.RetryPolicy {
+                            enabled: eng.config.retry_enabled,
+                            max_retries: eng.config.max_retries.to_u64(),
+                            base_delay_ms: eng.config.retry_base_delay_ms,
+                            max_agent_delay_ms: eng.config.retry_max_delay_ms,
+                        }
                         provide {
                             marrow.mito_ai.CancelAbortSignal(cs_sig),
-                            ImageAttachingCancellableHttpTransport(cs_http, job.images, w_proxy),
+                            RpcRetryObserver(w_out, w_retry, retry_policy),
+                            ImageAttachingCancellableHttpTransport(cs_http, job.images, w_proxy, w_ext),
                             marrow.mito_core.SharedQueueSource(w_steer, w_followup),
                             ExtensionEngineHooks(w_ext, w_cwd, "rpc", sg_flag, first_context)
                         } {
                             provide { marrow.mito_tools.AbortableLocalToolExecutor() } {
                                 provide { GuardedLocalToolRunnerAdapter(w_cwd, 120_000u64, w_allowed) } {
                                     let evs: Vec<marrow.mito_core.SessionEvent> = []
-                                    let res = try eng.prompt_live_with_hooks(job.message, job.timestamp, mut evs)
+                                    let res = run_session_prompt(mut eng, job.message, job.timestamp, w_ext, mut evs)
                                     for ev in evs {
                                         if ev is .AgentEnd { aborted, .. } {
                                             was_aborted = aborted
@@ -3349,7 +3419,7 @@ pub fn run_rpc_stdio_async(
                                         let err_w = std.json.Writer.new()
                                         err_w.object { mut w =>
                                             w.field_str("type", "error")
-                                            w.field_str("error", format_engine_error(err))
+                                            w.field_str("error", err)
                                         }
                                         let _ = write_jsonl_lines_locked(w_out, [err_w.finish()])
                                     }
@@ -3375,6 +3445,7 @@ pub fn run_rpc_stdio_async(
 
                     w_sess.with_mutex { mut s =>
                         s.engine = eng
+                        s.engine.config.retry_enabled = s.auto_retry
                         s.is_streaming = false
                     }
                     w_cancel.with_mutex { mut opt =>
@@ -3438,6 +3509,7 @@ pub fn run_rpc_stdio_async(
                         streaming_flag,
                         engine_streaming_flag,
                         abort_requested,
+                        retry_state,
                         cancel_box,
                         live_steer,
                         live_followup,
@@ -3469,6 +3541,7 @@ pub fn run_rpc_stdio_async(
                 streaming_flag,
                 engine_streaming_flag,
                 abort_requested,
+                retry_state,
                 cancel_box,
                 live_steer,
                 live_followup,

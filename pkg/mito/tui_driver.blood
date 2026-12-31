@@ -315,6 +315,63 @@ priv fn build_extra_slash_commands(
     out
 }
 
+/// Reconciles the native MCP catalog and the TUI's tool allowlist after settings or trust changes.
+priv fn update_tui_mcp(
+    mut eng: marrow.mito_core.SessionEngine,
+    mut options: TuiLaunchOptions,
+    target: ResolvedTarget,
+    cwd: str,
+    agent_dir: str,
+    project_trusted: bool,
+    hub: std.sync.Shared<std.sync.Mutex<McpHub>>,
+    tui: std.sync.Shared<std.sync.Mutex<marrow.mito_tui.TuiSession>>
+) -> (bool, Vec<str>)
+    needs {
+        std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns,
+        std.sys.Poll, marrow.sys.PiSysFfi, marrow.sys.OpenSslTlsFfi
+    }
+{
+    let enabled = native_mcp_enabled(options.cli_args, agent_dir, cwd, project_trusted)
+    let configs = if enabled {
+        let (cfgs, _) = discover_mcp_configs_trusted_with_meta(agent_dir, cwd, options.cli_args.mcp_configs, project_trusted)
+        cfgs
+    } else { [] }
+    options.mcp_specs = mcp_configs_to_driver_specs(configs)
+    let started = provide { marrow.sys.OpenSslTls, http.DnsLookup } {
+        hub.with_mutex { mut h => h.sync_configs(configs, cwd, agent_dir) }
+    }
+    let (direct, servers) = hub.with_mutex { h =>
+        let names: Vec<str> = []
+        for i in 0..h.stdio_clients.len() { names.push(h.stdio_clients[i].name.clone()) }
+        for hc in h.http_clients { names.push(hc.server_name.clone()) }
+        (h.direct_tool_defs(), names)
+    }
+    let plugins = if enabled {
+        let defs = assemble_plugin_tool_defs(PluginConfig { mcp: true, threads: false, codemode: false })
+        for td in mcp_resource_tool_defs() { defs.push(td.clone()) }
+        defs
+    } else { [] }
+    let selected = resolve_all_active_tools(options.cli_args, target.settings, plugins, direct, [], [])
+    let tools: Vec<marrow.mito_ai.ToolDef> = []
+    for td in eng.config.tools {
+        if !is_mcp_plugin_tool(td.name) && !td.name.starts_with("mcp__") { tools.push(td.clone()) }
+    }
+    for td in selected {
+        if is_mcp_plugin_tool(td.name) || td.name.starts_with("mcp__") { tools.push(td.clone()) }
+    }
+    eng.set_tools(tools)
+    tui.with_mutex { mut sess =>
+        sess.state.loaded_mcp_servers = servers
+        if !started.is_empty() {
+            let joined = marrow.mito_ai.join_strs(started, ", ")
+            sess.state.push_notice("Started MCP server(s): $joined", false)
+        }
+    }
+    let names: Vec<str> = []
+    for td in tools { names.push(td.name.clone()) }
+    (enabled, names)
+}
+
 priv fn build_model_choices(
     models: Vec<marrow.mito_ai.Model>,
     cur_prov: str,
@@ -1947,15 +2004,15 @@ priv fn run_tui_turn_abortable(
                 LiveTuiObserver(w_tui),
                 marrow.mito_core.ForwardAiToSessionObserver,
                 marrow.mito_ai.CancelAbortSignal(cs_sig),
-                ImageAttachingCancellableHttpTransport(cs_http, w_images, w_proxy),
+                ImageAttachingCancellableHttpTransport(cs_http, w_images, w_proxy, w_ext),
                 marrow.mito_core.SharedQueueSource(w_steer, w_followup),
                 TuiExtensionEngineHooks(w_ext, w_tui, w_cwd, true, w_eng_stream, first_context)
             } {
                 provide { marrow.mito_tools.AbortableLocalToolExecutor() } {
                     provide { GuardedLocalToolRunnerAdapter(w_cwd, 120_000u64, w_allowed) } {
                         let evs: Vec<marrow.mito_core.SessionEvent> = []
-                        if (try local_eng.prompt_live_with_hooks(w_prompt, w_ts, mut evs)) is .Err(err) {
-                            err_out = .Some(format_engine_error(err))
+                        if run_session_prompt(mut local_eng, w_prompt, w_ts, w_ext, mut evs) is .Err(err) {
+                            err_out = .Some(err.clone())
                         }
                     }
                 }
@@ -2394,6 +2451,7 @@ pub fn run_tui_interactive_full(
         DurableSink
     }
 {
+    let allowed_tools = allowed_tools.clone()
     let no_session = options.no_session
     let project_trusted = options.project_trusted
     let mcp_enabled = options.mcp_enabled
@@ -3052,7 +3110,10 @@ pub fn run_tui_interactive_full(
                                 eng.config.auto_compaction = b
                                 tui_box.with_mutex { mut sess => sess.state.auto_compact = b }
                             } else if key == "autoRetry" {
-                                target.settings.auto_retry = value == "true"
+                                let enabled = value == "true"
+                                target.settings.auto_retry = enabled
+                                target.settings.retry_settings.enabled = enabled
+                                eng.config.retry_enabled = enabled
                             } else if key == "doubleEscapeAction" {
                                 target.settings.double_escape_action = value.clone()
                             } else if key == "treeFilterMode" {
@@ -3362,54 +3423,22 @@ pub fn run_tui_interactive_full(
                                 }
                             }
                             let _ = trusted
-                            // N22: Immediately discover & start newly authorized project MCP servers & resources!
-                            if project_trusted && !was_trusted {
-                                resources = marrow.mito_core.load_resources_with_options(
-                                    cwd,
-                                    agent_dir,
-                                    !options.no_context_files,
-                                    !options.no_skills,
-                                    !options.no_prompt_templates,
-                                    true
+                            if project_trusted != was_trusted {
+                                if (try marrow.mito_ai.load_merged_settings(agent_dir, cwd, project_trusted)) is .Ok(settings) {
+                                    target.settings = settings
+                                }
+                                sync_tui_retry_settings(mut eng.config, target.settings.retry_settings)
+                                let trust_warnings: Vec<str> = []
+                                resources = load_cli_resources(options.cli_args, cwd, agent_dir, project_trusted, mut trust_warnings)
+                                let (enabled, names) = update_tui_mcp(
+                                    mut eng, mut options, target, cwd, agent_dir, project_trusted, mcp_hub, tui_box
                                 )
-                                if native_mcp_enabled(options.cli_args, agent_dir, cwd, true) {
-                                    let (new_cfgs, _) = discover_mcp_configs_trusted_with_meta(
-                                        agent_dir,
-                                        cwd,
-                                        options.cli_args.mcp_configs,
-                                        true
-                                    )
-                                    options.mcp_specs = mcp_configs_to_driver_specs(new_cfgs)
-                                    let started_srvs: Vec<str> = provide { marrow.sys.OpenSslTls, http.DnsLookup } {
-                                        mcp_hub.with_mutex { mut h => h.sync_configs(new_cfgs) }
-                                    }
-                                    let direct_defs = mcp_hub.with_mutex { h => h.direct_tool_defs() }
-                                    let excl_pats = collect_exclude_tool_patterns(options.cli_args, target.settings)
-                                    for td in direct_defs {
-                                        let is_excl = for pat in excl_pats {
-                                            if marrow.mito_tools.glob_match(pat, td.name, true) { break true }
-                                        } else { false }
-                                        if is_excl { continue }
-                                        let already_in = for ex in eng.config.tools {
-                                            if ex.name == td.name { break true }
-                                        } else { false }
-                                        if !already_in {
-                                            eng.config.tools.push(td.clone())
-                                        }
-                                    }
-                                    let srv_names: Vec<str> = mcp_hub.with_mutex { h =>
-                                        let ns: Vec<str> = []
-                                        for i in 0..h.stdio_clients.len() { ns.push(h.stdio_clients[i].name.clone()) }
-                                        for hc in h.http_clients { ns.push(hc.server_name.clone()) }
-                                        ns
-                                    }
-                                    tui_box.with_mutex { mut sess =>
-                                        sess.state.loaded_mcp_servers = srv_names
-                                        if !started_srvs.is_empty() {
-                                            let joined = marrow.mito_ai.join_strs(started_srvs, ", ")
-                                            sess.state.push_notice("Started project MCP server(s): $joined", false)
-                                        }
-                                    }
+                                mcp_enabled = enabled
+                                allowed_tools = .Some(names)
+                                let extras = build_extra_slash_commands(resources, active_ext_commands, mcp_enabled, threads_enabled)
+                                tui_box.with_mutex { mut sess =>
+                                    sess.state.editor.set_extra_commands(extras)
+                                    for warning in trust_warnings { sess.state.push_notice(warning, true) }
                                 }
                             }
                         }
@@ -3942,39 +3971,16 @@ pub fn run_tui_interactive_full(
                             if (try marrow.mito_ai.load_merged_settings(agent_dir, cwd, project_trusted)) is .Ok(ns) {
                                 target.settings = ns
                             }
+                            sync_tui_retry_settings(mut eng.config, target.settings.retry_settings)
                             target.registry = marrow.mito_ai.ModelRegistry.load(agent_dir, .None)
                             // N16: Preserve startup disable flags (`--no-context-files`, `--no-skills`, `--no-prompt-templates`)!
-                            resources = marrow.mito_core.load_resources_with_options(
-                                cwd,
-                                agent_dir,
-                                !options.no_context_files,
-                                !options.no_skills,
-                                !options.no_prompt_templates,
-                                project_trusted
-                            )
+                            let reload_warns: Vec<str> = []
+                            resources = load_cli_resources(options.cli_args, cwd, agent_dir, project_trusted, mut reload_warns)
                             let reload_pkg_res = marrow.mito_extensions.discover_package_resources(agent_dir, cwd, project_trusted)
-                            let reload_extra_skills = options.extra_skills.clone()
-                            if !options.no_skills {
-                                for cs in collect_configured_skill_paths(target.settings, true) { reload_extra_skills.push(cs.clone()) }
-                                for ps in reload_pkg_res.skills { reload_extra_skills.push(ps.clone()) }
-                            }
-                            let reload_extra_prompts = options.extra_prompts.clone()
-                            if !options.no_prompt_templates {
-                                for pp in reload_pkg_res.prompts { reload_extra_prompts.push(pp.clone()) }
-                            }
                             let reload_extra_themes = options.extra_themes.clone()
                             if !options.no_themes {
                                 for pt_path in reload_pkg_res.themes { reload_extra_themes.push(pt_path.clone()) }
                             }
-                            let reload_warns: Vec<str> = []
-                            load_extra_cli_resources(
-                                mut resources,
-                                reload_extra_skills,
-                                reload_extra_prompts,
-                                reload_extra_themes,
-                                cwd,
-                                mut reload_warns
-                            )
                             let reload_theme_reg = if options.no_themes {
                                 marrow.mito_tui.load_custom_themes("", "", reload_extra_themes)
                             } else {
@@ -4024,6 +4030,11 @@ pub fn run_tui_interactive_full(
                                 .Err(errs) => .Some(marrow.mito_ai.join_strs(errs, "; "))
                             }
 
+                            let (enabled, names) = update_tui_mcp(
+                                mut eng, mut options, target, cwd, agent_dir, project_trusted, mcp_hub, tui_box
+                            )
+                            mcp_enabled = enabled
+                            allowed_tools = .Some(names)
                             let extras = build_extra_slash_commands(resources, active_ext_commands, mcp_enabled, threads_enabled)
                             let next_ctx_files: Vec<str> = []
                             for cf in resources.context_files { next_ctx_files.push(cf.0.clone()) }
@@ -4211,10 +4222,10 @@ pub fn run_tui_interactive_full(
                             needs_paint = true
                             continue
                         }
-                        if cmd_name == "/mcp" {
+                        if cmd_name == "/mcp" && mcp_enabled {
                             let lines: Vec<str> = []
                             let srv_json = mcp_hub.with_mutex { h => h.list_servers_json() }
-                            let cfgs = discover_all_mcp_configs(agent_dir, cwd, [], project_trusted)
+                            let (cfgs, _) = discover_mcp_configs_trusted_with_meta(agent_dir, cwd, options.cli_args.mcp_configs, project_trusted)
                             if cfgs.is_empty() && srv_json == "[]" {
                                 lines.push("MCP servers: none configured")
                             } else {
@@ -4461,6 +4472,13 @@ pub fn run_tui_interactive_full(
 // ============================================================================
 // Startup diagnostics, shell existence/cache, and session sharing (r13 parity)
 // ============================================================================
+
+priv fn sync_tui_retry_settings(mut config: marrow.mito_core.EngineConfig, retry: marrow.mito_ai.RetrySettings) -> () {
+    config.retry_enabled = retry.enabled
+    config.max_retries = std.num.min<u64>(retry.max_retries, 4_294_967_295u64).to_u32()
+    config.retry_base_delay_ms = retry.base_delay_ms
+    config.retry_max_delay_ms = .Some(retry.max_agent_delay_ms)
+}
 
 /// Renders startup diagnostics (e.g. invalid settings warnings) inside the transcript (#7829).
 pub fn push_startup_diagnostics_to_tui(

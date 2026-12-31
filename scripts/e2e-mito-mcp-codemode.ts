@@ -212,6 +212,24 @@ interface HttpMcpState {
   sseCalls: number;
   statelessSeen: Array<{ method: string; mcpMethod: string | null; mcpName: string | null }>;
   dynCalls: number;
+  resumeRequestId: number;
+  resumedEventId: string | null;
+  oauthRefreshes: number;
+  closedWithBearer: string | null;
+  changedCatalog: boolean;
+}
+
+function testMcpEnvelope(kind: string, id: number, result: unknown) {
+  const valid = { jsonrpc: "2.0", id, result };
+  switch (kind) {
+    case "hybrid": return { ...valid, method: "ping" };
+    case "result-and-error": return { ...valid, error: { code: -32603, message: "ambiguous" } };
+    case "wrong-id": return { ...valid, id: id + 50 };
+    case "version": return { ...valid, jsonrpc: "1.0" };
+    case "missing-result": return { jsonrpc: "2.0", id };
+    case "string-id": return { ...valid, id: String(id) };
+    default: throw new Error(`Unrecognized fixture: ${kind}`);
+  }
 }
 
 function createHttpMcpServer() {
@@ -221,6 +239,11 @@ function createHttpMcpServer() {
     sseCalls: 0,
     statelessSeen: [],
     dynCalls: 0,
+    resumeRequestId: 0,
+    resumedEventId: null,
+    oauthRefreshes: 0,
+    closedWithBearer: null,
+    changedCatalog: false,
   };
 
   const jsonReply = (msg: any, result: unknown, extraHeaders: Record<string, string> = {}) =>
@@ -256,6 +279,25 @@ function createHttpMcpServer() {
     port: 0,
     async fetch(req) {
       const url = new URL(req.url);
+      if (req.method === "GET" && url.pathname === "/mcp-resume") {
+        state.resumedEventId = req.headers.get("last-event-id");
+        if (state.resumedEventId !== "checkpoint" || req.headers.get("mcp-session-id") !== "resume-session") {
+          return new Response("wrong resumption headers", { status: 400 });
+        }
+        return sseReply({ id: state.resumeRequestId }, { content: [{ type: "text", text: "RESUMED" }] });
+      }
+      if (req.method === "DELETE" && url.pathname === "/mcp-auth") {
+        state.closedWithBearer = req.headers.get("authorization");
+        return new Response(null, { status: 204 });
+      }
+      if (req.method === "POST" && url.pathname === "/oauth/token") {
+        const form = new URLSearchParams(await req.text());
+        if (form.get("grant_type") !== "refresh_token" || form.get("refresh_token") !== "refresh-fixture") {
+          return Response.json({ error: "invalid_grant" }, { status: 400 });
+        }
+        state.oauthRefreshes++;
+        return Response.json({ access_token: "e2e-token", token_type: "Bearer", refresh_token: "rotated-fixture", expires_in: 3600 });
+      }
       if (req.method !== "POST") return new Response("method not allowed", { status: 405 });
       let msg: any;
       try {
@@ -269,6 +311,86 @@ function createHttpMcpServer() {
 
       const replyJson = (result: unknown, headers: Record<string, string> = {}) =>
         jsonReply(msg, result, headers);
+
+      if (url.pathname === "/mcp-list-change") {
+        if (msg.method === "initialize") return replyJson({ protocolVersion: "2025-06-18", capabilities: { tools: { listChanged: true } } });
+        if (msg.method === "tools/list") {
+          return replyJson({ tools: [{
+            name: state.changedCatalog ? "replacement" : "original", inputSchema: { type: "object", properties: {} },
+          }] });
+        }
+        state.changedCatalog = true;
+        return new Response([
+          JSON.stringify({ jsonrpc: "2.0", method: "notifications/tools/list_changed", params: {} }),
+          JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "changed" }] } }),
+        ].map(data => `data: ${data}\n\n`).join(""), { headers: { "Content-Type": "text/event-stream" } });
+      }
+      if (url.pathname === "/mcp-timeout") {
+        const stage = url.searchParams.get("stage");
+        if (stage === msg.method) await Bun.sleep(1_500);
+        if (msg.method === "initialize") return replyJson({ protocolVersion: "2025-06-18", capabilities: { tools: {} } });
+        if (msg.method === "tools/list") {
+          return replyJson({ tools: [{ name: "deadline", inputSchema: { type: "object", properties: {} } }] });
+        }
+        return replyJson({ content: [{ type: "text", text: "too late" }] });
+      }
+      if (url.pathname === "/mcp-resume") {
+        if (msg.method === "initialize") {
+          return replyJson({ protocolVersion: "2025-06-18", capabilities: { tools: {} } }, {
+            "Mcp-Session-Id": "resume-session",
+          });
+        }
+        if (msg.method === "tools/list") {
+          return replyJson({ tools: [{ name: "resume", inputSchema: { type: "object", properties: {} } }] });
+        }
+        state.resumeRequestId = msg.id;
+        return new Response("id: checkpoint\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{}}\n\n", {
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+
+      if (url.pathname === "/mcp-body-limit") {
+        if (msg.method === "initialize") return replyJson({ protocolVersion: "2025-06-18", capabilities: { tools: {} } });
+        if (msg.method === "tools/list") {
+          return replyJson({ tools: [{ name: "probe", inputSchema: { type: "object", properties: {} } }] });
+        }
+        const kind = url.searchParams.get("kind");
+        if (kind === "error-excerpt") {
+          return new Response(new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode("fixture error excerpt: " + "e".repeat(16_384)));
+            },
+          }), { status: 500 });
+        }
+        const text = "x".repeat(16_777_216);
+        if (kind === "unfinished-sse") {
+          return new Response(new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode("data: " + text));
+            },
+          }), { headers: { "Content-Type": "text/event-stream" } });
+        }
+        return replyJson({ content: [{ type: "text", text }] });
+      }
+
+      if (url.pathname === "/mcp-envelope") {
+        if (msg.method === "initialize") {
+          return replyJson({ protocolVersion: "2025-06-18", capabilities: { tools: {} } });
+        }
+        if (msg.method === "tools/list") {
+          return replyJson({
+            tools: [{ name: "probe", inputSchema: { type: "object", properties: {} } }],
+          });
+        }
+        const kind = url.searchParams.get("kind")!;
+        const envelope = testMcpEnvelope(kind, msg.id, { content: [{ type: "text", text: "fixture reply" }] });
+        if (url.searchParams.has("sse")) {
+          return new Response(`event: message\ndata: ${JSON.stringify(envelope)}\n\n`, {
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        }
+        return Response.json(envelope);
+      }
 
       if (url.pathname === "/mcp" || url.pathname === "/mcp-sse") {
         const isSsePath = url.pathname === "/mcp-sse";
@@ -495,20 +617,45 @@ function createHttpMcpServer() {
             _meta: { "io.modelcontextprotocol/serverInfo": { name: "http-stateless", version: "1.0.0" } },
           });
         }
+        const fixture = url.searchParams.get("case");
+        const annotated = fixture === "header" || fixture === "refresh-header";
         if (msg.method === "tools/list") {
+          const refreshed = state.dynCalls > 0;
+          const header = fixture === "refresh-header" && !refreshed ? "old-key" : "fixture-key";
           return replyJson({
             resultType: "complete",
-            tools: [
-              {
-                name: "sl_echo",
-                description: "Stateless echo",
-                inputSchema: { type: "object", properties: { v: { type: "string" } } },
+            tools: [{
+              name: "sl_echo",
+              description: "Stateless echo",
+              inputSchema: {
+                type: "object",
+                properties: { v: { type: "string", ...(annotated ? { "x-mcp-header": header } : {}) } },
               },
-            ],
+            }],
           });
         }
         if (msg.method === "tools/call") {
           const v = String(msg.params?.arguments?.v ?? "");
+          if (fixture === "refresh-header" && req.headers.get("mcp-param-old-key")) {
+            state.dynCalls++;
+            return Response.json({ jsonrpc: "2.0", id: msg.id, error: { code: -32020, message: "stale header" } }, { status: 400 });
+          }
+          if (annotated) {
+            return replyJson({ resultType: "complete", content: [{ type: "text", text: `HEADER:${req.headers.get("mcp-param-fixture-key")}` }] });
+          }
+          if (fixture === "roots" || fixture === "sampling" || fixture === "never-completes") {
+            if (!msg.params?.requestState || fixture === "never-completes") {
+              return replyJson({
+                resultType: "input_required",
+                requestState: "fixture-state",
+                inputRequests: { fixture: { method: fixture === "sampling" ? "sampling/createMessage" : "roots/list" } },
+              });
+            }
+            return replyJson({
+              resultType: "complete",
+              content: [{ type: "text", text: `ROOTS:${JSON.stringify(msg.params.inputResponses?.fixture?.roots)}` }],
+            });
+          }
           const proto = msg.params?._meta?.["io.modelcontextprotocol/protocolVersion"] ?? "";
           return replyJson({
             resultType: "complete",
@@ -550,6 +697,10 @@ if (pidFile) {
 }
 let sawPingReply = false;
 let sawUnsupportedReply = false;
+let sawMixedReply = false;
+let rootUri = null;
+let toolsChanged = false;
+const stdioCase = process.env.E2E_MCP_CASE;
 const stringIds = process.env.E2E_MCP_STRING_IDS === "1";
 const legacyVersion = process.env.E2E_MCP_LEGACY_VERSION === "1";
 const unsupportedRequest = process.env.E2E_MCP_UNKNOWN_REQUEST === "1";
@@ -567,6 +718,14 @@ rl.on("line", (line) => {
   if (!line.trim()) return;
   let msg;
   try { msg = JSON.parse(line); } catch { return; }
+  if (msg.id === "srv-mixed") {
+    sawMixedReply = true;
+    return;
+  }
+  if (msg.id === "srv-roots") {
+    rootUri = msg.result?.roots?.[0]?.uri ?? null;
+    return;
+  }
   if (msg.id === "srv-ping") {
     sawPingReply = "result" in msg && !("error" in msg) && typeof msg.result === "object" && msg.result !== null;
     return;
@@ -593,6 +752,17 @@ rl.on("line", (line) => {
     return;
   }
   if (msg.method === "tools/list") {
+    if (stdioCase === "list-change") {
+      send({ jsonrpc: "2.0", id: msg.id, result: {
+        tools: [{ name: toolsChanged ? "replacement" : "original", inputSchema: { type: "object", properties: {} } }]
+      } });
+      return;
+    }
+    if (stdioCase === "roots") send({ jsonrpc: "2.0", id: "srv-roots", method: "roots/list" });
+    if (stdioCase === "hybrid") send({ jsonrpc: "2.0", id: "srv-mixed", method: "ping", result: {} });
+    if (stdioCase === "wrong-id") send({ jsonrpc: "2.0", id: msg.id + 50, result: { tools: [] } });
+    if (stdioCase === "invalid-json") process.stdout.write("not a JSON frame\\n");
+    if (stdioCase === "missing-result") send({ jsonrpc: "2.0", id: msg.id });
     if (unsupportedRequest) send({jsonrpc: "2.0", id: "srv-unknown", method: "sampling/createMessage"});
     if (tricky) {
       send({ jsonrpc: "2.0", id: "srv-ping", method: "ping", params: {} });
@@ -643,6 +813,12 @@ rl.on("line", (line) => {
     return;
   }
   if (msg.method === "tools/call") {
+    if (stdioCase === "list-change") {
+      toolsChanged = true;
+      send({ jsonrpc: "2.0", method: "notifications/tools/list_changed", params: {} });
+      send({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "changed" }] } });
+      return;
+    }
     const name = msg.params && msg.params.name;
     const args = (msg.params && msg.params.arguments) || {};
     logEntry({ kind: "call", name, args });
@@ -664,6 +840,8 @@ rl.on("line", (line) => {
             " PATH_OK=" + String(Boolean(process.env.PATH)) +
             " PING=" + String(sawPingReply) +
             " UNKNOWN=" + String(sawUnsupportedReply) +
+            " MIXED_REPLY=" + String(sawMixedReply) +
+            " ROOT_URI=" + String(rootUri) +
             " RESUME_TOKEN_PRESENT=" + String("OSC7577_TOKEN" in process.env)
         }]
       };
@@ -705,6 +883,14 @@ rl.on("line", (line) => {
   }
   if (msg.method === "resources/read") {
     const uri = (msg.params && msg.params.uri) || "";
+    if (uri === "docs://unknown") {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32002, message: "fixture resource missing" } });
+      return;
+    }
+    if (uri === "docs://image") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { contents: [{ uri, mimeType: "image/png", blob: TINY_PNG }] } });
+      return;
+    }
     send({
       jsonrpc: "2.0",
       id: msg.id,
@@ -2714,6 +2900,216 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
         const end = res.ends.get("tc_rpc_fixture");
         assert(end && !end.isError && end.text.includes(fixture.expected), JSON.stringify(end));
         return end.text;
+      });
+    }
+    for (const fixture of [
+      { kind: "error-excerpt", expected: /fixture error excerpt/ },
+      { kind: "unfinished-sse", expected: /MCP SSE event exceeds|MCP response stream failed: invalid SSE framing/ },
+      { kind: "large-json", expected: /MCP JSON response exceeds/ },
+    ]) {
+      await runScenario(`HTTP body limit: ${fixture.kind}`, async (env) => {
+        const url = `${httpMcp.url}/mcp-body-limit?kind=${fixture.kind}`;
+        writeMcpConfig(env, { mcpServers: { wire: { url, exposure: "direct" } } });
+        mock.setTurns([{ toolCalls: [{ id: "body", name: "mcp__wire__probe", args: {} }] }, { text: "done" }]);
+        const res = await runJson(env, [], 8_000);
+        assert(res.code === 0, res.stderr);
+        const result = res.ends.get("body");
+        assert(result?.isError && fixture.expected.test(result.text) && result.text.length < 600, JSON.stringify(result));
+        return "client bounded the response and returned an error excerpt";
+      });
+    }
+
+    for (const transport of ["stdio", "HTTP"]) {
+      await runScenario(`${transport} tools/list_changed replaces the live catalog`, async (env) => {
+        httpMcp.state.changedCatalog = false;
+        const server = transport === "stdio"
+          ? { command: process.execPath, args: [createStdioMcpServerScript(env.root)], env: { E2E_MCP_CASE: "list-change" } }
+          : { url: `${httpMcp.url}/mcp-list-change` };
+        writeMcpConfig(env, { mcpServers: { wire: { ...server, exposure: "direct" } } });
+        mock.setTurns([
+          { toolCalls: [{ id: "initial", name: "mcp__wire__original", args: {} }] },
+          { toolCalls: [
+            { id: "catalog", name: "mcp_list_tools", args: { server_name: "wire" } },
+            { id: "withdrawn", name: "mcp__wire__original", args: {} },
+          ] },
+          { text: "done" },
+        ]);
+        const res = await runJson(env, []);
+        assert(res.code === 0, res.stderr);
+        assert(res.ends.get("initial")?.text === "changed", JSON.stringify(res.ends.get("initial")));
+        const catalog = res.ends.get("catalog");
+        assert(catalog && !catalog.isError && catalog.text.includes("replacement") && !catalog.text.includes("original"), JSON.stringify(catalog));
+        assert(res.ends.get("withdrawn")?.isError, "withdrawn tool was dispatched");
+        return "catalog refreshed and the withdrawn tool was rejected";
+      });
+    }
+
+    for (const stage of ["initialize", "tools/call"]) {
+      await runScenario(`HTTP request timeout during ${stage}`, async (env) => {
+        const url = `${httpMcp.url}/mcp-timeout?stage=${stage}`;
+        writeMcpConfig(env, { mcpServers: { wire: {
+          url, exposure: "direct", ...(stage === "initialize" ? { connectTimeoutMs: 100 } : { timeoutMs: 100 }),
+        } } });
+        if (stage === "tools/call") {
+          mock.setTurns([{ toolCalls: [{ id: "timeout", name: "mcp__wire__deadline", args: {} }] }, { text: "done" }]);
+        }
+        const started = performance.now();
+        const res = await runJson(env, []);
+        assert(res.code === 0 && performance.now() - started < 1_250, `bound not honored: ${res.stderr}`);
+        if (stage === "initialize") {
+          assert(!toolDefMap(res.reqs[0]).has("mcp__wire__deadline"), "slow initialization exposed a tool");
+        } else {
+          const result = res.ends.get("timeout");
+          assert(result?.isError && result.text.includes("timed out"), JSON.stringify(result));
+        }
+        return "configured deadline bounded the wire operation";
+      });
+    }
+
+    for (const mode of ["stored", "wrong-url", "refresh"]) {
+      await runScenario(`HTTP MCP OAuth credentials: ${mode}`, async (env) => {
+        const url = `${httpMcp.url}/mcp-auth`;
+        const cached = join(env.agentDir, "mcp-oauth");
+        mkdirSync(cached, { recursive: true });
+        const state = join(cached, "auth.json");
+        writeFileSync(state, JSON.stringify({
+          serverUrl: mode === "wrong-url" ? url + "?other=1" : url,
+          tokens: {
+            access_token: mode === "refresh" ? "expired-fixture" : "e2e-token",
+            token_type: "Bearer",
+            ...(mode === "refresh" ? { refresh_token: "refresh-fixture" } : {}),
+          },
+          clientInformation: { client_id: "fixture-client", token_endpoint_auth_method: "none" },
+          discovery: {
+            authorizationServerUrl: httpMcp.url,
+            authorizationServerMetadata: {
+              issuer: httpMcp.url,
+              authorization_endpoint: `${httpMcp.url}/oauth/authorize`,
+              token_endpoint: `${httpMcp.url}/oauth/token`,
+              response_types_supported: ["code"],
+            },
+          },
+        }), { mode: 0o600 });
+        httpMcp.state.oauthRefreshes = 0;
+        httpMcp.state.closedWithBearer = null;
+        httpMcp.state.authHeaders.length = 0;
+        writeMcpConfig(env, { mcpServers: { auth: { url, exposure: "direct", headers: { "x-api-key": "e2e-key" } } } });
+        if (mode !== "wrong-url") {
+          mock.setTurns([{ toolCalls: [{ id: "oauth", name: "mcp__auth__auth_echo", args: { v: "fixture" } }] }, { text: "done" }]);
+        }
+        const res = await runJson(env, []);
+        assert(res.code === 0, res.stderr);
+        if (mode === "wrong-url") {
+          assert(!toolDefMap(res.reqs[0]).has("mcp__auth__auth_echo"), "credentials were reused for a different URL");
+          assert(httpMcp.state.authHeaders.length > 0 && httpMcp.state.authHeaders.every(entry => entry.authorization === null), "token sent to the wrong URL");
+        } else {
+          assert(res.ends.get("oauth")?.text === "AUTH:fixture", JSON.stringify(res.ends.get("oauth")));
+          assert(httpMcp.state.closedWithBearer === "Bearer e2e-token", "DELETE did not use the last MCP token");
+          if (mode === "refresh") {
+            assert(httpMcp.state.oauthRefreshes === 1, "expected one refresh");
+            assert(JSON.parse(readFileSync(state, "utf8")).tokens.refresh_token === "rotated-fixture", "refresh token rotation was not persisted");
+          }
+        }
+        return "stored OAuth state was applied according to its server URL and expiry";
+      });
+    }
+
+    await runScenario("Stateful HTTP resumes an unanswered SSE response", async (env) => {
+      httpMcp.state.resumedEventId = null;
+      writeMcpConfig(env, { mcpServers: { wire: { url: `${httpMcp.url}/mcp-resume`, exposure: "direct" } } });
+      mock.setTurns([{ toolCalls: [{ id: "resumed", name: "mcp__wire__resume", args: {} }] }, { text: "done" }]);
+      const res = await runJson(env, []);
+      assert(res.code === 0, res.stderr);
+      const result = res.ends.get("resumed");
+      assert(result && !result.isError && result.text === "RESUMED", JSON.stringify(result));
+      assert(httpMcp.state.resumedEventId === "checkpoint", "client did not resume from Last-Event-ID");
+      return "response recovered on GET using the session and event ID";
+    });
+
+    for (const sse of [false, true]) {
+      for (const kind of ["hybrid", "result-and-error", "wrong-id", "version", "missing-result", "string-id"]) {
+        await runScenario(`HTTP ${sse ? "SSE" : "JSON"} response envelope: ${kind}`, async (env) => {
+          const url = `${httpMcp.url}/mcp-envelope?kind=${kind}${sse ? "&sse" : ""}`;
+          writeMcpConfig(env, { mcpServers: { wire: { url, exposure: "direct" } } });
+          mock.setTurns([{ toolCalls: [{ id: "envelope", name: "mcp__wire__probe", args: {} }] }, { text: "done" }]);
+          const res = await runJson(env, []);
+          assert(res.code === 0, res.stderr);
+          assert(toolDefMap(res.reqs[0]).has("mcp__wire__probe"), "fixture tools were never advertised");
+          const result = res.ends.get("envelope");
+          assert(result && result.isError === (kind !== "string-id"), JSON.stringify(result));
+          if (kind === "string-id") {
+            assert(result.text === "fixture reply", result.text);
+          } else {
+            const expected = sse ? "stream ended without a response" : "Invalid HTTP MCP JSON-RPC response";
+            assert(result.text.includes(expected), result.text);
+          }
+          return result.text;
+        });
+      }
+    }
+
+    for (const fixture of [
+      { kind: "header", expected: "HEADER:value", error: false },
+      { kind: "refresh-header", expected: "HEADER:value", error: false },
+      { kind: "roots", expected: "ROOTS:[{\"uri\":\"file://", error: false },
+      { kind: "sampling", expected: "input this client does not provide", error: true },
+      { kind: "never-completes", expected: "still asks for input after 16 rounds", error: true },
+    ]) {
+      await runScenario(`Stateless HTTP tool call: ${fixture.kind}`, async (env) => {
+        httpMcp.state.dynCalls = 0;
+        const url = `${httpMcp.url}/mcp-stateless?case=${fixture.kind}`;
+        writeMcpConfig(env, { mcpServers: { wire: { url, exposure: "direct" } } });
+        mock.setTurns([{ toolCalls: [{ id: "stateless", name: "mcp__wire__sl_echo", args: { v: "value" } }] }, { text: "done" }]);
+        const res = await runJson(env, []);
+        assert(res.code === 0, res.stderr);
+        const result = res.ends.get("stateless");
+        assert(result && result.isError === fixture.error && result.text.includes(fixture.expected), JSON.stringify(result));
+        if (fixture.kind === "refresh-header") assert(httpMcp.state.dynCalls === 1, "the stale header was rejected more or less than once");
+        return result.text;
+      });
+    }
+
+    for (const fixture of [
+      { kind: "roots", expected: "ROOT_URI=file://" },
+      { kind: "hybrid", expected: "MIXED_REPLY=false" },
+      { kind: "wrong-id", expected: "PATH_OK=true" },
+      { kind: "invalid-json", expected: "PATH_OK=true" },
+      { kind: "missing-result", expected: "PATH_OK=true" },
+    ]) {
+      await runScenario(`Stdio incoming JSON-RPC: ${fixture.kind}`, async (env) => {
+        const server = createStdioMcpServerScript(env.root);
+        writeMcpConfig(env, { mcpServers: { wire: {
+          command: process.execPath, args: [server], exposure: "direct", env: { E2E_MCP_CASE: fixture.kind },
+        } } });
+        mock.setTurns([{ toolCalls: [{ id: "stdio", name: "mcp__wire__env_echo", args: {} }] }, { text: "done" }]);
+        const res = await runJson(env, []);
+        assert(res.code === 0, res.stderr);
+        const result = res.ends.get("stdio");
+        assert(result && !result.isError && result.text.includes(fixture.expected), JSON.stringify(result));
+        return result.text;
+      });
+    }
+
+    for (const fixture of [
+      { tool: "list_mcp_resources", args: { server: "docs" }, expected: "docs://intro" },
+      { tool: "list_mcp_resource_templates", args: { server: "docs" }, expected: "docs://pages/{slug}" },
+      { tool: "read_mcp_resource", args: { server: "docs", uri: "docs://intro" }, expected: "# docs://intro" },
+      { tool: "read_mcp_resource", args: { server: "docs", uri: "docs://unknown" }, expected: "fixture resource missing", error: true },
+      { tool: "read_mcp_resource", args: { server: "docs", uri: "docs://image" }, expected: "", image: true },
+    ]) {
+      await runScenario(`Stdio resource API: ${fixture.args.uri ?? fixture.tool}`, async (env) => {
+        const server = createStdioMcpServerScript(env.root);
+        writeMcpConfig(env, { mcpServers: { docs: { command: process.execPath, args: [server], exposure: "direct" } } });
+        mock.setTurns([{ toolCalls: [{ id: "resource", name: fixture.tool, args: fixture.args }] }, { text: "done" }]);
+        const res = await runJson(env, []);
+        assert(res.code === 0, res.stderr);
+        const result = res.ends.get("resource");
+        assert(result && result.isError === Boolean(fixture.error), JSON.stringify(result));
+        assert(result.text.includes(fixture.expected) && !result.text.includes("ui://"), result.text);
+        if (fixture.image) {
+          assert(result.content.some(block => block.type === "image" && block.data === TINY_PNG_BASE64), JSON.stringify(result));
+        }
+        return fixture.image ? "image resource preserved" : result.text;
       });
     }
   } finally {

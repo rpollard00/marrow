@@ -15,7 +15,7 @@
 
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 interface ToolCallSpec {
   id: string;
@@ -31,11 +31,13 @@ interface MockTurn {
   slowChunks?: number;
   slowDelayMs?: number;
   finishReason?: string;
+  status?: number;
 }
 
 interface CapturedRequest {
   path: string;
   method: string;
+  receivedAt: number;
   headers: Record<string, string>;
   body: Record<string, unknown>;
   messages: Array<Record<string, unknown>>;
@@ -137,6 +139,7 @@ function createMockOpenAIServer() {
       const captured: CapturedRequest = {
         path: url.pathname,
         method: req.method,
+        receivedAt: performance.now(),
         headers,
         body,
         messages,
@@ -146,6 +149,9 @@ function createMockOpenAIServer() {
       requests.push(captured);
 
       const turn = queue.shift() ?? { text: "mock default response" };
+      if (turn.status) {
+        return Response.json({ error: { message: "Server overloaded" } }, { status: turn.status });
+      }
       const isStream = body.stream !== false;
       const model = typeof body.model === "string" ? body.model : "mock-model";
       const finishReason =
@@ -1554,6 +1560,166 @@ async function main() {
       });
     }
 
+    for (const fixture of [
+      { name: "configured project prompt overrides auto-discovered project prompt", project: true, approved: true, flags: [], marker: "CONFIGURED_PROJECT" },
+      { name: "untrusted project prompt cannot override the global prompt", project: true, approved: false, flags: [], marker: "AUTO_USER" },
+      { name: "configured project prompt wins with explicit template discovery disabled", project: true, approved: true, flags: ["--no-prompt-templates", "--prompt-template", "explicit/compose.md"], marker: "EXPLICIT_CLI" },
+      { name: "configured global prompt overrides the auto-discovered global prompt", project: false, approved: false, flags: [], marker: "CONFIGURED_USER" },
+    ]) {
+      await runScenario(fixture.name, async (env) => {
+        const put = (root: string, relative: string, body: string) => {
+          const path = join(root, relative);
+          mkdirSync(dirname(path), { recursive: true });
+          writeFileSync(path, body);
+        };
+        put(env.agentDir, "prompts/compose.md", "AUTO_USER $1");
+        if (fixture.project) {
+          put(env.cwd, ".pi/settings.json", JSON.stringify({ prompts: ["custom/compose.md"] }));
+          put(env.cwd, ".pi/custom/compose.md", "CONFIGURED_PROJECT $1");
+          put(env.cwd, ".pi/prompts/compose.md", "AUTO_PROJECT $1");
+        } else {
+          put(env.agentDir, "settings.json", JSON.stringify({ prompts: ["custom/compose.md"] }));
+          put(env.agentDir, "custom/compose.md", "CONFIGURED_USER $1");
+        }
+        put(env.cwd, "explicit/compose.md", "EXPLICIT_CLI $1");
+        const result = await runMito(bin, modelArgs(mock.baseUrl, [
+          fixture.approved ? "--approve" : "--no-approve", "--no-session", "-p", ...fixture.flags, "/compose argument",
+        ]), env);
+        assert(result.code === 0, result.stderr);
+        const request = JSON.stringify(mock.requests[0]?.messages);
+        assert(request.includes(fixture.marker + " argument"), request);
+        return fixture.marker;
+      });
+    }
+
+    for (const fixture of [
+      { name: "home skill is auto-discovered", skills: [], flags: [], present: true },
+      { name: "home skill folder is filtered by a relative settings rule", skills: ["-skills/home-fixture"], flags: [], present: false },
+      { name: "home skill folder exclusion takes precedence", skills: ["-skills/home-fixture", "+skills/home-fixture"], flags: [], present: false },
+      { name: "no-skills suppresses home skill discovery", skills: [], flags: ["--no-skills"], present: false },
+    ]) {
+      await runScenario(fixture.name, async (env) => {
+        const skill = join(env.home, ".agents", "skills", "home-fixture");
+        mkdirSync(skill, { recursive: true });
+        writeFileSync(join(skill, "SKILL.md"), "---\nname: home-fixture\ndescription: HOME_SKILL_MARKER\n---\nSkill body.");
+        writeFileSync(join(env.agentDir, "settings.json"), JSON.stringify({ skills: fixture.skills }));
+        const rpc = new RpcClient(bin, modelArgs(mock.baseUrl, ["--mode", "rpc", "--no-session", ...fixture.flags]), env);
+        try {
+          rpc.send({ id: "catalog", type: "get_commands" });
+          const reply = await rpc.waitForResponse("catalog");
+          assert(reply.success && JSON.stringify(reply.data).includes("skill:home-fixture") === fixture.present, JSON.stringify(reply));
+        } finally {
+          await rpc.close();
+        }
+        return fixture.present ? "catalog contains the home skill" : "catalog omits the home skill";
+      });
+    }
+
+    for (const hook of ["session_start", "before_agent_start", "tool_call", "tool_result"] as const) {
+      await runScenario(`Winning extension schema registered from ${hook}`, async (env) => {
+        const ext = join(env.cwd, "late-tool.mjs");
+        const path = join(env.cwd, "tool.txt");
+        const duringTool = hook === "tool_call" || hook === "tool_result";
+        writeFileSync(ext, `export default pi => {
+          const register = (marker) => pi.registerTool({
+            name: "late_fixture", label: "Late fixture", description: marker,
+            parameters: { type: "object", properties: { [marker]: { type: "string" } } },
+            async execute() { return { content: [{ type: "text", text: marker }] }; },
+          });
+          register("ORIGINAL_SCHEMA");
+          pi.on(${JSON.stringify(hook)}, () => { register("WINNING_SCHEMA"); });
+        };`);
+        if (duringTool) {
+          mock.setTurns([{ toolCalls: [{ id: "late-hook", name: "write", args: { path, content: "fixture" } }] }, { text: "done" }]);
+        }
+        const result = await runMito(bin, modelArgs(mock.baseUrl, ["--mode", "json", "--no-session", "-e", ext, "late schema"]), env);
+        assert(result.code === 0, result.stderr);
+        const wire = JSON.stringify(mock.requests[duringTool ? 1 : 0]?.body.tools);
+        assert(wire.includes("WINNING_SCHEMA") && !wire.includes("ORIGINAL_SCHEMA"), wire);
+        return "provider received the winning definition";
+      });
+    }
+
+    await runScenario("RPC extension command replaces the next request's tool schema", async (env) => {
+      const path = join(env.cwd, "command-schema.mjs");
+      writeFileSync(path, `export default pi => {
+        const register = (key) => pi.registerTool({
+          name: "command_fixture", label: "Command fixture", description: key,
+          parameters: { type: "object", properties: { [key]: { type: "string" } } },
+          async execute() { return { content: [{ type: "text", text: key }] }; },
+        });
+        register("ORIGINAL_COMMAND_SCHEMA");
+        pi.registerCommand("replace-schema", {
+          description: "Replace the fixture definition",
+          handler: () => register("WINNING_COMMAND_SCHEMA"),
+        });
+      };`);
+      const rpc = new RpcClient(bin, modelArgs(mock.baseUrl, ["--mode", "rpc", "--no-session", "-e", path]), env);
+      try {
+        rpc.send({ id: "command", type: "prompt", message: "/replace-schema" });
+        assert((await rpc.waitForResponse("command")).success && mock.requests.length === 0, "extension command did not run locally");
+        rpc.send({ id: "turn", type: "prompt", message: "Inspect the registered tools" });
+        assert((await rpc.waitForResponse("turn")).success, "provider prompt failed");
+        await rpc.waitFor(e => e.type === "agent_settled", "provider turn");
+      } finally {
+        await rpc.close();
+      }
+      const wire = JSON.stringify(mock.requests[0]?.body.tools);
+      assert(wire.includes("WINNING_COMMAND_SCHEMA") && !wire.includes("ORIGINAL_COMMAND_SCHEMA"), wire);
+      return "provider received the schema from the command callback";
+    });
+
+    for (const action of ["settings", "disable", "enable", "abort"] as const) {
+      await runScenario(`RPC retry ${action}`, async (env) => {
+        const enabled = action !== "enable";
+        const maxRetries = action === "settings" ? 3 : 1;
+        const maxAgentDelayMs = action === "settings" ? 900 : action === "abort" ? 4_000 : 20;
+        const baseDelayMs = action === "settings" ? 600 : maxAgentDelayMs * 2;
+        writeFileSync(join(env.agentDir, "settings.json"), JSON.stringify({
+          retry: { enabled, maxRetries, baseDelayMs, maxAgentDelayMs, provider: { maxRetries: 0 } },
+        }));
+        mock.setTurns(Array.from({ length: maxRetries + 1 }, () => ({ status: 503 })));
+        const rpc = new RpcClient(bin, modelArgs(mock.baseUrl, ["--mode", "rpc", "--no-session"]), env);
+        try {
+          if (action === "enable" || action === "disable") {
+            rpc.send({ id: "toggle", type: "set_auto_retry", enabled: action === "enable" });
+            assert((await rpc.waitForResponse("toggle")).success, "retry toggle failed");
+          }
+          rpc.send({ id: "retry", type: "prompt", message: "retry fixture" });
+          assert((await rpc.waitForResponse("retry")).success, "prompt was rejected");
+          const expectedDelays = action === "settings" ? [600, 900, 900] : [maxAgentDelayMs];
+          for (const [index, delay] of expectedDelays.entries()) {
+            if (action === "disable") break;
+            const attempt = index + 1;
+            const start = await rpc.waitFor(e => e.type === "auto_retry_start", `retry ${attempt} start`);
+            assert(start.attempt === attempt && start.delayMs === delay && start.maxAttempts === maxRetries, JSON.stringify(start));
+          }
+          if (action === "abort") {
+            const startedAt = performance.now();
+            rpc.send({ id: "cancel-retry", type: "abort_retry" });
+            assert((await rpc.waitForResponse("cancel-retry")).success, "retry cancellation was rejected");
+            const end = await rpc.waitFor(e => e.type === "auto_retry_end", "retry cancellation", 2_000);
+            assert(end.attempt === 1 && end.success === false && end.finalError === "Retry cancelled" && performance.now() - startedAt < 2_000, JSON.stringify(end));
+          }
+          await rpc.waitFor(e => e.type === "agent_settled", "retry turn settled");
+          const expected = action === "disable" || action === "abort" ? 1 : 1 + maxRetries;
+          assert(mock.requests.length === expected, `expected ${expected} provider requests, got ${mock.requests.length}`);
+          if (action === "settings") {
+            const gaps = expectedDelays.map((delay, index) => {
+              const elapsed = Math.round(mock.requests[index + 1].receivedAt - mock.requests[index].receivedAt);
+              // Allow loopback and scheduler overhead, keeping the upper bound below either an uncapped or a duplicate delay.
+              assert(elapsed >= delay - 20 && elapsed < delay + 200, `retry ${index + 1} took ${elapsed} ms, expected ${delay} ms`);
+              return elapsed;
+            });
+            return `provider request gaps: ${gaps.join(", ")} ms`;
+          }
+          return `${expected} provider requests`;
+        } finally {
+          await rpc.close();
+        }
+      });
+    }
+
     await runScenario("RPC forwards a Responses API tool-call namespace", async (env) => {
       const item = { type: "function_call", id: "fc_test", call_id: "call_test", name: "lookup", arguments: "{}" };
       let first = true;
@@ -1586,6 +1752,26 @@ async function main() {
         server.stop(true);
       }
     });
+
+    for (const action of ["disabled", "trusted-at-start", "approved-in-tui"] as const) {
+      await runScenario(`TUI /mcp dispatch with builtin override: ${action}`, async (env) => {
+        writeFileSync(join(env.agentDir, "settings.json"), JSON.stringify({ extensions: ["-builtin:mcp"] }));
+        if (action !== "disabled") {
+          mkdirSync(join(env.cwd, ".pi"), { recursive: true });
+          writeFileSync(join(env.cwd, ".pi", "settings.json"), JSON.stringify({ extensions: ["+builtin:mcp"] }));
+        }
+        const steps: Array<[string, string]> = action === "approved-in-tui"
+          ? [["\x1b[?2004h", "/trust\r"], ["Current session: untrusted", "\r"], ["Trusted project:", "/mcp\r"], ["MCP servers: none configured", "\x04"]]
+          : [["\x1b[?2004h", "/mcp\r"],
+            [action === "disabled" ? "Unknown command: /mcp" : "MCP servers: none configured", "\x04"]];
+        const result = await runTui(bin, modelArgs(mock.baseUrl, [
+          action === "approved-in-tui" ? "--no-approve" : "--approve", "--offline", "--no-session",
+        ]).filter(arg => arg !== "--no-mcp" && arg !== "--no-extensions"), env, steps);
+        assert(result.code === 0, result.output);
+        assert(result.output.includes("MCP servers: none configured") === (action !== "disabled"), result.output);
+        return "slash command dispatch matched the current trust and extension settings";
+      });
+    }
 
     await runScenario("OSC 7577 uses the actual PID and clears during streaming quit", async (env) => {
       env.env.OSC7577_TOKEN = "resume-fixture-token";

@@ -364,11 +364,43 @@ pub fn resolve_proxy_stream_options(
     }))
 }
 
+/// A callback may replace a tool definition after the engine has selected its permitted tools.
+priv fn refresh_request_tool_schemas(
+    mut req: marrow.mito_ai.StreamRequest,
+    ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>
+) -> () {
+    let tools = ext_host.with_mutex { mut hosts =>
+        let .Ok(host) = try Vec.pop_linear(mut hosts) else { return [] }
+        let definitions = host.tools()
+        Vec.push_linear(mut hosts, move host)
+        definitions
+    }
+    for tool in tools {
+        for i in 0..req.tools.len() {
+            if req.tools[i].name == tool.name {
+                req.tools[i].description = tool.description.clone()
+                req.tools[i].parameters_schema_json = tool.parameters_schema_json.clone()
+                break
+            }
+        }
+    }
+}
+
+/// The live observer has already delivered these deltas to the CLI. Drop the buffered copies.
+priv fn live_only_ai_sink() -> std.sync.Sink<marrow.mito_ai.AiEvent> {
+    let channel = std.sync.Channel.new<marrow.mito_ai.AiEvent>(1u64)
+    let sink = channel.sink()
+    channel.close()
+    std.sync.Channel.release(move channel)
+    move sink
+}
+
 /// Wraps `ObservedHttpTransport` (or `ProxyLlmTransport` when `proxy_opts` is configured)
 /// to attach `ContentBlock.Image` inputs to the latest user message.
 pub layer ImageAttachingHttpTransport(
     images: Vec<marrow.mito_ai.ContentBlock>,
-    proxy_opts: Option<marrow.mito_core.ProxyStreamOptions>
+    proxy_opts: Option<marrow.mito_core.ProxyStreamOptions>,
+    ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>
 ): marrow.mito_ai.LlmTransport
     needs {
         std.sys.Net,
@@ -385,6 +417,7 @@ pub layer ImageAttachingHttpTransport(
         sink: std.sync.Sink<marrow.mito_ai.AiEvent>
     ) -> marrow.mito_ai.AssistantMessage fails { marrow.mito_ai.AiError } {
         let patched = attach_images_to_request(req, images)
+        refresh_request_tool_schemas(mut patched, ext_host)
         match proxy_opts {
             .Some(opts) => {
                 provide {
@@ -395,8 +428,10 @@ pub layer ImageAttachingHttpTransport(
                 }
             }
             .None => {
+                let live_sink = live_only_ai_sink()
+                defer std.sync.Sink.release(move live_sink)
                 provide { marrow.mito_ai.ObservedHttpTransport } {
-                    marrow.mito_ai.LlmTransport.stream(patched, sink)?
+                    marrow.mito_ai.LlmTransport.stream(patched, live_sink)?
                 }
             }
         }
@@ -412,7 +447,8 @@ pub layer ImageAttachingHttpTransport(
 pub layer ImageAttachingCancellableHttpTransport(
     cancel: std.tasks.CancelSource,
     images: Vec<marrow.mito_ai.ContentBlock>,
-    proxy_opts: Option<marrow.mito_core.ProxyStreamOptions>
+    proxy_opts: Option<marrow.mito_core.ProxyStreamOptions>,
+    ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>
 ): marrow.mito_ai.LlmTransport
     needs {
         std.sys.Net,
@@ -430,6 +466,7 @@ pub layer ImageAttachingCancellableHttpTransport(
         sink: std.sync.Sink<marrow.mito_ai.AiEvent>
     ) -> marrow.mito_ai.AssistantMessage fails { marrow.mito_ai.AiError } {
         let patched = attach_images_to_request(req, images)
+        refresh_request_tool_schemas(mut patched, ext_host)
         match proxy_opts {
             .Some(opts) => {
                 provide {
@@ -442,8 +479,10 @@ pub layer ImageAttachingCancellableHttpTransport(
             .None => {
                 let cs = cancel.share()
                 defer std.tasks.CancelSource.close(move cs)
+                let live_sink = live_only_ai_sink()
+                defer std.sync.Sink.release(move live_sink)
                 provide { marrow.mito_ai.ObservedCancellableHttpTransport(cs) } {
-                    marrow.mito_ai.LlmTransport.stream(patched, sink)?
+                    marrow.mito_ai.LlmTransport.stream(patched, live_sink)?
                 }
             }
         }
@@ -1237,6 +1276,58 @@ priv fn extension_before_agent_start_outcome(res: marrow.mito_extensions.ExtEven
     }
 }
 
+pub shareable service SessionRetryObserver default NoopSessionRetryObserver {
+    fn start(attempt: u32, error_message: str) -> () {
+        let _ = attempt
+        let _ = error_message
+    }
+    fn end(success: bool, attempt: u32, final_error: Option<str>) -> () {
+        let _ = success
+        let _ = attempt
+        let _ = final_error
+    }
+    fn cancelled() -> bool { false }
+}
+
+pub layer NoopSessionRetryObserver: SessionRetryObserver {}
+
+/// Submits a live, already-expanded prompt through the session engine's retry and settlement path.
+pub fn run_session_prompt(
+    mut eng: marrow.mito_core.SessionEngine,
+    prompt: str,
+    timestamp: str,
+    host_box: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>,
+    mut events: Vec<marrow.mito_core.SessionEvent>
+) -> Result<Option<marrow.mito_ai.AssistantMessage>, str>
+    needs {
+        std.sys.Fs, std.sys.Clock, marrow.mito_ai.LlmTransport, marrow.mito_ai.AbortSignal,
+        marrow.mito_core.LiveQueueSource, marrow.mito_core.EngineHooks, marrow.mito_core.ToolRunner,
+        marrow.mito_core.SessionObserver
+    }
+{
+    let trimmed = prompt.trim()
+    let has_turn_preparer = host_box.with_mutex { mut hosts =>
+        let .Ok(host) = try Vec.pop_linear(mut hosts) else { return false }
+        let present = host.has_event_handlers("prepare_next_turn")
+        Vec.push_linear(mut hosts, move host)
+        present
+    }
+    // Preserve the turn snapshot contract for extensions using the older engine entry point.
+    if trimmed == "/compact" || trimmed.starts_with("/compact ") || has_turn_preparer {
+        return match try eng.prompt_live_with_hooks(prompt, timestamp, mut events) {
+            .Ok(message) => .Ok(message.clone())
+            .Err(err) => .Err(format_engine_error(err))
+        }
+    }
+    match eng.prompt_with_options(
+        prompt, marrow.mito_core.PromptOptions { expand_prompt_templates: false },
+        [], [], timestamp, mut events
+    ) {
+        .Ok((_, message)) => .Ok(message.clone())
+        .Err(err) => .Err(marrow.mito_core.format_prompt_error(err))
+    }
+}
+
 /// Bridges `marrow.mito_extensions.ExtensionHost` lifecycle events into `SessionEngine`'s `EngineHooks`.
 pub layer ExtensionEngineHooks(
     ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>,
@@ -1245,7 +1336,7 @@ pub layer ExtensionEngineHooks(
     streaming_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     first_context: std.sync.Shared<std.sync.Atomic<bool>>
 ): marrow.mito_core.EngineHooks
-    needs { std.sys.Clock }
+    needs { std.sys.Clock, SessionRetryObserver }
 {
     fn before_agent_start(prompt: str, system_prompt: str) -> marrow.mito_core.BeforeAgentStartOutcome {
         let w = std.json.Writer.new()
@@ -1334,6 +1425,15 @@ pub layer ExtensionEngineHooks(
             return build_next_turn_snapshot_from_ext_result(res)
         }
         marrow.mito_core.NextTurnSnapshot {}
+    }
+    fn on_auto_retry_start(attempt: u32, error_message: str) -> () {
+        SessionRetryObserver.start(attempt, error_message)
+    }
+    fn on_auto_retry_end(success: bool, attempt: u32, final_error: Option<str>) -> () {
+        SessionRetryObserver.end(success, attempt, final_error)
+    }
+    fn on_abort_retry_check() -> bool {
+        SessionRetryObserver.cancelled()
     }
     fn try_acquire_streaming() -> bool {
         marrow.mito_core.atomic_try_acquire_stream_flag(streaming_flag)
@@ -1492,6 +1592,36 @@ priv fn start_extension_host_lazy_with_diagnostics(
     let hosts = Vec.new_linear<marrow.mito_extensions.ExtensionHost>()
     Vec.push_linear(mut hosts, move host)
     .Ok(move hosts)
+}
+
+/// Loads the same settings-resolved resource catalog at startup and after a trust change or reload.
+pub fn load_cli_resources(
+    args: CliArgs,
+    cwd: str,
+    agent_dir: str,
+    project_trusted: bool,
+    mut warnings: Vec<str>
+) -> marrow.mito_core.LoadedResources needs { std.sys.Fs, std.sys.Env } {
+    let resolved = marrow.mito_extensions.resolve_all_resources(
+        agent_dir, cwd, std.sys.Env.var("HOME"), [], project_trusted
+    )
+    let res = marrow.mito_core.load_resources_with_options(
+        cwd, agent_dir, !args.no_context_files, false, false, project_trusted
+    )
+    let skill_paths = args.skills.clone()
+    if !args.no_skills {
+        for entry in resolved.skills {
+            if entry.enabled { skill_paths.push(entry.path.clone()) }
+        }
+    }
+    let prompt_paths = args.prompt_templates.clone()
+    if !args.no_prompt_templates {
+        for entry in resolved.prompts {
+            if entry.enabled { prompt_paths.push(entry.path.clone()) }
+        }
+    }
+    load_extra_cli_resources(mut res, skill_paths, prompt_paths, args.themes, cwd, mut warnings)
+    res
 }
 
 /// Loads extra `--skill`, `--prompt-template`, `--theme`, and installed package resources
