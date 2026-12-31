@@ -867,6 +867,14 @@ function createMockOpenAIServer() {
     port: 0,
     async fetch(req) {
       const url = new URL(req.url);
+      if (url.pathname === "/api/models/providers/openai" && req.method === "GET") {
+        if (req.headers.has("authorization")) return new Response("unexpected credentials", { status: 403 });
+        return Response.json({ models: [
+          { id: "orchard-test", name: "Orchard", reasoning: false, contextWindow: 16384,
+            cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 } },
+          { id: "orchard-image", type: "image" },
+        ] });
+      }
       if (url.pathname === "/v1/models" && req.method === "GET") {
         return Response.json({
           object: "list",
@@ -1349,6 +1357,7 @@ async function main() {
     XDG_CACHE_HOME: join(fakeHome, ".cache"),
     PI_CODING_AGENT_DIR: agentCfgDir,
     PI_MODEL: "gpt-4o-mini",
+    PI_ROAM_MODEL_CATALOG: new URL(llm.baseUrl).origin,
     PI_BASE_URL: llm.baseUrl,
     PI_API_KEY: "sk-e2e-loopback-key",
     RIBOD_OAUTH_LOOPBACK_PORT: String(oauth.port),
@@ -1555,6 +1564,14 @@ async function main() {
       assert((await rawHttpGet(daemon!.port, "/chord")).status === 426, "chord 426");
     });
 
+    await run("Owner link terminal rendering respects the requested width", async () => {
+      for (const columns of [12, 100]) {
+        const answer = JSON.parse(await unixExchange(join(dataDir, "server.sock"), { kind: "owner-link", args: { columns } }));
+        assert(answer.lines[0].includes(answer.value), "owner URL missing");
+        assert(columns === 12 ? answer.lines.length === 1 : answer.lines.length > 10, "QR width");
+      }
+    });
+
     await run("17. Owner sign-in link mint, GET nonce HTML, POST single-use redeem, replay 403", async () => {
       const minted = JSON.parse(await unixExchange(join(dataDir, "server.sock"), { kind: "owner-link" }));
       assert(minted.kind === "answer" && typeof minted.token === "string" && minted.token.length > 10, JSON.stringify(minted));
@@ -1629,6 +1646,35 @@ async function main() {
       return `protocol="${client.selectedProtocol}"`;
     });
 
+    await run("Auth rejects a cookie even alongside a path-unbound URL credential", async () => {
+      const r = await rawHttpGet(daemon!.port, "/_pi-roam/prefs/ui?token=" + encodeURIComponent(ownerToken), {
+        Cookie: "pi.sign-in=" + ownerToken,
+      });
+      assert(r.status === 401 && !r.body.includes(ownerToken), "prefs accepted non-bearer credentials");
+    });
+
+    await run("Auth keeps the published session identity across the legacy signed-in alias", async () => {
+      const headers = { Authorization: "Bearer " + ownerToken };
+      const a = await rawHttpGet(daemon!.port, "/_pi-roam/signed-in", headers);
+      const b = await rawHttpGet(daemon!.port, "/_p4/signed-in", headers);
+      assert(a.status === 200 && b.status === 200 && a.body === b.body && !a.body.includes(ownerToken), "alias mismatch");
+    });
+
+    for (const [label, headers] of [
+      ["mismatched port", { Origin: "http://127.0.0.1:1" }],
+      ["localhost prefix", { Origin: "http://localhost.example" }],
+      ["cross-site metadata", { "Sec-Fetch-Site": "cross-site" }],
+      ["embedded context", { "Sec-Fetch-Site": "none", "Sec-Fetch-Dest": "iframe" }],
+    ] as const) {
+      await run("WebSocket rejects " + label + " with a valid session", async () => {
+        const r = await rawHttpGet(daemon!.port, "/chord", {
+          Upgrade: "websocket", Connection: "Upgrade", Authorization: "Bearer " + ownerToken,
+          "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==", "Sec-WebSocket-Version": "13", ...headers,
+        });
+        assert(r.status === 403 && !r.body.includes(ownerToken), "expected forbidden, got " + r.status);
+      });
+    }
+
     await run("20. Wire v6 Hello negotiation and Ping/Pong", async () => {
       const h = await client!.hello();
       assert(h.incarnation.length === 36, `bad incarnation ${h.incarnation}`);
@@ -1652,6 +1698,66 @@ async function main() {
       assert(JSON.parse(dev.members.get(1)!) === "ready", "device ready");
       const mach = await client!.hold("pi.environments.machines");
       assert(JSON.parse(mach.members.get(0)!).rows[0].machine === "local", "local machine");
+    });
+
+    const anotherBrowser = async () => {
+      const minted = JSON.parse(await unixExchange(join(dataDir, "server.sock"), { kind: "owner-link" }));
+      const response = await rawHttpGet(daemon!.port, "/_pi-roam/signed-in?token=" + encodeURIComponent(minted.token));
+      const { token, signIn } = JSON.parse(response.body);
+      const ws = await ChordWsClient.connect(daemon!.port, token);
+      await ws.hello();
+      return { token, signIn, ws };
+    };
+    const checkBrowser = async (token: string) =>
+      (await rawHttpGet(daemon!.port, "/_pi-roam/signed-in", { Authorization: "Bearer " + token })).status;
+    await run("MySignIns protects the local identity and rejects malformed revocations", async () => {
+      const mine = await client!.hold("pi.sign-in.mine");
+      assert(await client!.call(mine.holdId, 2, { signIn: "si-local" }) === "false", "local revoked");
+      assert(await client!.call(mine.holdId, 2, { signIn: "unknown" }) === "false", "unowned revoked");
+      assert((await client!.callExpectError(mine.holdId, 2, {})).includes("Missing signIn"), "missing id accepted");
+      assert(await client!.call(mine.holdId, 1) === null, "more failed");
+      client!.release(mine.holdId);
+    });
+    await run("MySignIns revoke closes only the targeted browser and refreshes the list", async () => {
+      const { token, signIn, ws } = await anotherBrowser();
+      try {
+        const mine = await client!.hold("pi.sign-in.mine");
+        const contains = (list: { rows: { signIn: string }[] }) => list.rows.some(r => r.signIn === signIn);
+        assert(contains(JSON.parse(mine.members.get(0)!)), "browser missing");
+        assert(await client!.call(mine.holdId, 2, { signIn }) === "true", "revoke failed");
+        await client!.waitForMember<{ rows: { signIn: string }[] }>(mine.holdId, 0, list => !contains(list));
+        await Promise.race([ws.closePromise, sleep(3000)]);
+        assert(ws.closed && await checkBrowser(token) === 401, "revoked browser survived");
+        assert(await client!.call(mine.holdId, 2, { signIn }) === "false", "replayed revoke");
+        client!.release(mine.holdId);
+      } finally { ws.close(); }
+    });
+    await run("MySignIns slot 0 rejects linkDevice and HTTP signs out the current browser", async () => {
+      const { token, ws } = await anotherBrowser();
+      try {
+        const mine = await ws.hold("pi.sign-in.mine");
+        const error = await ws.callExpectError(mine.holdId, 0, { origin: "https://example.org" });
+        assert(error.includes("unsupported_method") && await checkBrowser(token) === 200, "unexpected sign-out");
+        const signedOut = await fetch("http://127.0.0.1:" + daemon!.port + "/_pi-roam/sign-out", {
+          method: "POST", headers: { Authorization: "Bearer " + token },
+        });
+        assert(signedOut.status === 204 && await checkBrowser(token) === 401
+          && await checkBrowser(ownerToken) === 200, "wrong browser signed out");
+      } finally { ws.close(); }
+    });
+
+    await run("Host binds the device read, use and work grants on a fresh instance", async () => {
+      const h = await client!.hold("pi.environments.this-device", { thing: "local" });
+      assert(h.granted.join() === "0,1,2" && h.members.size === 2, "device grants " + h.granted);
+      client!.release(h.holdId);
+    });
+    await run("Host rejects a mismatched projection fingerprint before issuing grants", async () => {
+      const bad = await client!.holdRaw("pi.environments.this-device", 1, "0000000000000000", {});
+      assert(bad.frame.kind === "failed" && bad.frame.error.includes("unsupported_contract"), "bad device ABI accepted");
+    });
+    await run("Host filters disabled plugins without granting a mutation tick", async () => {
+      const h = await client!.hold("pi.things.off-plugins");
+      assert(!h.granted.length && Array.isArray(JSON.parse(h.members.get(0)!)), "unexpected off-plugins grants");
     });
 
     await run("22. Home workspace, things-list, role-places, session-models, credential-sign-in, onboarding, search", async () => {
@@ -1834,6 +1940,20 @@ async function main() {
       assert((await rowsOf("pi.things.session-elevations", { session: sessionA }))[0].at === projectId, "project grant");
       assert(!(await rowsOf("pi.things.session-elevations", { session: sessionB })).length, "no sibling grant");
     });
+    await run("Host binds spend to a session and restores a released hold", async () => {
+      for (const session of [sessionA, sessionB, sessionA]) {
+        const h = await client!.hold("pi.sessions.session-spend", { session });
+        assert(h.granted.join() === "0,1" && h.members.get(0) === "null", "bad spend projection");
+        client!.release(h.holdId);
+      }
+    });
+
+    await run("Host denies a missing session before binding spend", async () => {
+      const c = CONTRACTS["pi.sessions.session-spend"];
+      const h = await client!.holdRaw("pi.sessions.session-spend", c.v, c.fp, { session: "missing-session" });
+      assert(h.frame.kind === "failed", "bound spend for a missing session");
+    });
+
     const source = join(fakeHome, "control-fixture");
     await run("29h. Control catalog validates and previews a folder manifest", async () => {
       mkdirSync(source);
@@ -1855,6 +1975,21 @@ async function main() {
       assert((await pluginCall("control.apply")).applied === 1, "applied plugin");
       await client!.waitForMember<number>(control.holdId, 10, pending => pending === 0);
       assert((await pluginCall("control.to_apply")).toApply === 0, "clean after apply");
+    });
+
+    await run("Control switches update the installed plugin's documentation state", async () => {
+      writeFileSync(join(source, "README.md"), "# Folder help");
+      await pluginCall("docs.register_plugin", { name: "test.folder", dir: source });
+      for (const on of [false, true]) {
+        await pluginCall("control.switch", { plugins: ["test.folder"], on });
+        const { plugins } = await pluginCall("docs.list", { prefix: "test.folder" });
+        assert(plugins[0]?.state === (on ? "loaded" : "off"), JSON.stringify(plugins));
+      }
+    });
+    await run("Control tracks worker facet changes even if server.ts is unchanged", async () => {
+      writeFileSync(join(source, "worker.ts"), "export default 42;");
+      assert((await pluginCall("control.to_apply")).toApply === 1, "worker change missing");
+      assert((await pluginCall("control.apply")).applied === 1, "worker apply missing");
     });
 
     // A final text delta can arrive before the worker releases the turn.
@@ -2415,6 +2550,14 @@ async function main() {
       assert(after.tasks.every(t => t.status === "terminal"), "unfinished task after tool crash");
     });
 
+    await run("Restart after interrupted tool settlement never schedules the effect again", async () => {
+      const before = llm.requests.length;
+      await killAndResume();
+      await client!.ping();
+      assert(llm.requests.length === before && readFileSync(join(customWs, "intent-count"), "utf8") === "once\n", "replayed settled tool");
+      assert(durable(sessionA).tasks.every(t => t.status === "terminal"), "restored terminal task as pending");
+    });
+
     await run("39g. A retryable provider response sleeps durably and retries the same generation", async () => {
       const before = llm.requests.length;
       llm.enqueue({ httpStatus: 503 }, { text: "Recovered from 503." });
@@ -2506,6 +2649,15 @@ async function main() {
       assert(sent.includes("SUMMARY-DURING-TOOL") && sent.includes("tool-finished") && !sent.includes("Retry the provider"), "provider did not consume the placed cut");
     });
 
+    await run("The next generation rehydrates one summary and its retained tool result", async () => {
+      const before = llm.requests.length;
+      llm.enqueue({ text: "Retained context verified." });
+      await client!.call(convHoldA, 2, { parts: ["Check retained context"], to: "agent" });
+      await client!.waitForMember<ChatView>(convHoldA, 1, v => v.docs["pi.assistant"]?.text === "Retained context verified." && !v.docs["pi.live"]);
+      const sent = JSON.stringify(llm.requests[before].messages);
+      assert(sent.split("SUMMARY-DURING-TOOL").length === 2 && sent.includes("tool-finished") && !sent.includes("Retry the provider"), "incorrect compacted history");
+    });
+
     await run("39i. Acknowledged abort survives SIGKILL before tool settlement", async () => {
       const before = llm.requests.length;
       const marker = join(customWs, "abort-started");
@@ -2588,6 +2740,34 @@ async function main() {
       assert(prov.members.get(1)!.includes("signedIn"), "expected signedIn");
     });
 
+    await run("Provider summary omits stored credentials and connection metadata", async () => {
+      const h = await client!.hold("pi.providers.model-provider", { thing: compatProviderId });
+      const visible = [...h.members.values()].join();
+      assert(!visible.includes("compat-secret-123") && !visible.includes(llm.baseUrl) && visible.includes("Loopback Lab"), "unsafe account projection");
+      await client!.callExpectError(h.holdId, 1, {});
+    });
+    await run("Provider model rows exclude API credentials and carry a thinking offer", async () => {
+      const h = await client!.hold("pi.providers.model-provider-models", { provider: compatProviderId });
+      const rows = JSON.parse(h.members.get(1)!).rows;
+      assert(rows.length === 1 && rows[0].model === "local" && rows[0].thinkingLevels.includes("off"), "missing offer");
+      assert(!JSON.stringify(rows).includes("compat-secret-123"), "model leaked credential");
+    });
+    await run("Session creation refuses an unoffered thinking level before allocating a workspace", async () => {
+      await client!.callExpectError(homeHold, 2, { kind: "pi.sessions.session", name: "Invalid thinking",
+        input: { model: { provider: compatProviderId, model: "local", thinking: "impossible" } } });
+    });
+    await run("Session creation refuses a model from another provider", async () => {
+      await client!.callExpectError(homeHold, 2, { kind: "pi.sessions.session", name: "Wrong account",
+        input: { model: { provider: compatProviderId, model: "gpt-4o-mini", thinking: "off" } } });
+    });
+    await run("Explicit catalog refresh publishes chat offers without forwarding provider auth", async () => {
+      const h = await client!.hold("pi.providers.model-provider", { thing: "openai" });
+      await client!.call(h.holdId, 1, {});
+      const page = await client!.waitForMember<{ rows: { model: string }[] }>(h.holdId, 1, p => p.rows.some(m => m.model === "orchard-test"));
+      assert(!page.rows.some(m => m.model === "orchard-image"), "non-chat model offered");
+      assert(existsSync(join(dataDir, "server/cache/models/openai.json")), "catalog not cached");
+    });
+
     await run("43. Edit compatible provider name & changing baseUrl invalidates old key", async () => {
       const prov = await client!.hold("pi.providers.compatible", { thing: compatProviderId });
       await client!.call(homeHold, 5, { thing: compatProviderId, name: "Loopback Renamed" });
@@ -2660,8 +2840,20 @@ async function main() {
     });
 
     await run("48. pi.files.folder and pi.files.file reactive holds", async () => {
-      const folder = await client!.hold("pi.files.folder", { machine: "local", path: customWs, hidden: false, folders: false });
-      assert(JSON.parse(folder.members.get(1)!).kind === "read", "folder read status");
+      const entriesDir = mkdtempSync(join(customWs, "folder-kinds-"));
+      try {
+        symlinkSync(join(customWs, "hello.txt"), join(entriesDir, "alias"));
+        const fifo = spawnSync("mkfifo", [join(entriesDir, "pipe")]);
+        assert(fifo.status === 0, "cannot create FIFO: " + fifo.stderr);
+        const folder = await client!.hold("pi.files.folder", { machine: "local", path: entriesDir, hidden: false, folders: false });
+        assert(JSON.parse(folder.members.get(1)!).kind === "read", "folder read status");
+        const rows = JSON.parse(folder.members.get(0)!).rows as { name: string; kind: string }[];
+        assert(rows.find(row => row.name === "alias")?.kind === "symlink", JSON.stringify(rows));
+        assert(rows.find(row => row.name === "pipe")?.kind === "other", JSON.stringify(rows));
+        client!.release(folder.holdId);
+      } finally {
+        rmSync(entriesDir, { recursive: true, force: true });
+      }
       const file = await client!.hold("pi.files.file", { machine: "local", path: join(customWs, "hello.txt") });
       assert(JSON.parse(file.members.get(0)!).kind === "found", "file found status");
     });
@@ -3039,6 +3231,11 @@ async function main() {
       await waitForExit(daemon!.proc, 4000);
       daemon = null;
 
+      const pending = new Database(join(dataDir, "server", "store.sqlite"));
+      try {
+        pending.run("INSERT INTO pi_secrets_records VALUES ('pi.secrets','pending-test','fixture',0),('pi.secrets','kept-test','fixture',1)");
+      } finally { pending.close(); }
+
       daemon = await startDaemonWithReadyFd(
         bin,
         ["--dir", dataDir, "--home", fakeHome, "--port", "0", "--web-dir", webDir],
@@ -3055,6 +3252,15 @@ async function main() {
       );
       const chAfter = await client.hold("pi.sessions.agent-conversation", { session: sessionA, conversation: "1" });
       assert(chAfter.members.get(1)!.includes("loopback orchard SSE"), "transcript lost after SIGKILL recovery");
+    });
+
+    await run("Secrets recovery clears unfinished reservations and keeps committed records", async () => {
+      const db = new Database(join(dataDir, "server", "store.sqlite"));
+      try {
+        const rows = db.query("SELECT token FROM pi_secrets_records WHERE owner='pi.secrets' AND thing='fixture'").all();
+        assert(JSON.stringify(rows) === '[{"token":"kept-test"}]', JSON.stringify(rows));
+        db.run("DELETE FROM pi_secrets_records WHERE owner='pi.secrets' AND thing='fixture'");
+      } finally { db.close(); }
     });
 
     const location = { workspace: projectId, machine: "local", folder: customWs };
@@ -3765,6 +3971,40 @@ async function main() {
       }
     });
 
+    await run("Host discovery counts a server facet and excludes admin-disabled own folders", async () => {
+      const counts: number[] = [];
+      for (const ownFolder of [true, false]) {
+        const dir = join(tempRoot, ownFolder ? "own" : "locked");
+        const plugin = join(dir, "plugins", "board");
+        mkdirSync(plugin, { recursive: true });
+        writeFileSync(join(plugin, "server.ts"), "export const board = true;");
+        const policy = join(dir, "policy.json");
+        writeFileSync(policy, JSON.stringify({ plugins: { ownFolder } }), { mode: 0o600 });
+        const pd = await startDaemonWithReadyFd(bin, ["--dir", dir, "--port", "0", "--policy", policy], baseEnv);
+        try {
+          counts.push(JSON.parse((await rawHttpGet(pd.port, "/health")).body).plugins);
+          if (!ownFolder) {
+            const socket = join(dir, "server.sock");
+            const denied = JSON.parse(await unixExchange(socket, { kind: "command", name: "plugin-install", args: { source } }));
+            assert(!denied.ok && denied.error.includes("disabled by policy"), "folder install accepted");
+            const minted = JSON.parse(await unixExchange(socket, { kind: "owner-link" }));
+            const answer = await rawHttpGet(pd.port, "/_pi-roam/signed-in?token=" + encodeURIComponent(minted.token));
+            const pc = await ChordWsClient.connect(pd.port, JSON.parse(answer.body).token);
+            try {
+              await pc.hello();
+              const h = await pc.holdRaw("things", 1, "0000000000000000", {});
+              const error = await pc.callExpectError(h.holdId, 0, { method: "control.preview", source });
+              assert(error.includes("disabled by policy"), error);
+            } finally { pc.close(); }
+          }
+        } finally {
+          runCli(bin, ["stop", "--dir", dir], baseEnv);
+          await waitForExit(pd.proc);
+        }
+      }
+      assert(counts[0] === counts[1] + 1, "wrong plugin counts " + counts);
+    });
+
     await run("73. Audit: policy.plugins.deny blocks individual prompt instructions without blocking AGENTS.md or skills", async () => {
       const polDir = join(tempRoot, "pol-data");
       const polFile = join(tempRoot, "pol.json");
@@ -4273,6 +4513,36 @@ async function main() {
       assert(r.content === "orchard-note-42" && r.bytes === 15, JSON.stringify(r));
       const ls = await callPlugin("files.list", { placeId: gitPlaceId, path: "notes" });
       assert(JSON.stringify(ls.entries).includes("hello.txt"), JSON.stringify(ls));
+    });
+
+    await run("Place listing reports symlinks without reading target metadata", async () => {
+      const target = join(fakeHome, "outside-listing");
+      writeFileSync(target, "x".repeat(5000));
+      symlinkSync(target, join(gitPlaceDir, "notes", "alias"));
+      const result = await callPlugin("files.list", { placeId: gitPlaceId, path: "notes" });
+      const link = result.entries.find((e: { name: string }) => e.name === "alias");
+      assert(link.kind === "symlink" && link.size === Buffer.byteLength(target), JSON.stringify(link));
+    });
+    await run("Place listing rejects an escaping directory symlink", async () => {
+      symlinkSync(fakeHome, join(gitPlaceDir, "away"));
+      try {
+        await client!.callExpectError(thingsHold, 0, { method: "files.list", placeId: gitPlaceId, path: "away" });
+      } finally {
+        rmSync(join(gitPlaceDir, "away"));
+      }
+    });
+    await run("Folder-only projection filters hidden entries and counts directories", async () => {
+      for (const name of ["a", "b", ".hidden"]) mkdirSync(join(gitPlaceDir, "notes", name));
+      const h = await client!.hold("pi.files.folder", { machine: "local", path: join(gitPlaceDir, "notes"), folders: true, hidden: false });
+      const names = JSON.parse(h.members.get(0)!).rows.map((r: {name: string}) => r.name);
+      assert(names.join() === "a,b" && JSON.parse(h.members.get(1)!).count === 2, "wrong folder page " + names);
+    });
+    await run("VCS resolves a nested folder with spaces to its repository root", async () => {
+      const h = await client!.hold("pi.vcs.review", { session: sessionA });
+      const folder = join(gitPlaceDir, " nested folder ");
+      mkdirSync(folder);
+      const result = JSON.parse((await client!.call(h.holdId, 9, { at: { machine: "local", folder } }))!);
+      assert(result.stack.root === gitPlaceDir && result.stack.branch === "main", JSON.stringify(result));
     });
 
     await run("96. Files: plugin files.read and files.write reject path traversal", async () => {

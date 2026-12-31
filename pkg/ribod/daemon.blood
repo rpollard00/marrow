@@ -72,6 +72,7 @@ pub linear struct RoamDaemon {
     pub harness: marrow.cyto_runtime.DurableHarness
     pub last_recovery: marrow.cyto_runtime.RecoveryReport
     pub admission: marrow.ribo_things.RoamAdmission
+    priv host: DaemonHost
     pub plugins: Vec<marrow.ribo_plugins.PluginMeta>
     pub mcp_servers: Vec<marrow.mito_drivers.McpServerSpec>
     pub radius_config: Option<marrow.ribo_radius.RadiusConfig>
@@ -171,6 +172,8 @@ priv fn make_dir_0700(path: str) -> ()
         .Ok(()) => {}
         .Err(e) => fail .Io { msg: "mkdir $path failed: $e" }
     }
+    let .Ok(meta) = try std.sys.Fs.lstat(path) else { fail .Io { msg: "Cannot inspect $path" } }
+    if meta.kind != .Dir { fail .Io { msg: "Expected a private directory at $path" } }
     let rc = RoamNetFfi.chmod(std.bytes.of_str(path).view_of(), 0o700u32)
     if rc < 0 {
         fail .Io { msg: "chmod 0700 $path failed (errno ${net_errno(rc)})" }
@@ -220,8 +223,9 @@ priv fn run_startup_recovery(
         if acquire_ms != now_ms {
             let _ = marrow.cyto_store.DurableStore.heartbeat_lease(harness.session.coord.fence_token, owner_id, now_ms, 30_000)?
         }
-        let report = match try harness.recover_stale_running_tasks(now_ms, sip_key) {
-            .Ok(r) => r
+        let report = match try harness.recover_or_advance_tool_batch(.Recover { key: sip_key }, now_ms) {
+            .Ok(.Recovered { report }) => report
+            .Ok(_) => return .Err(.Io { msg: "Expected startup recovery report" })
             .Err(e) => return .Err(.Runtime { err: e })
         }
         let post_snap = marrow.cyto_store.DurableStore.snapshot()?
@@ -332,6 +336,7 @@ pub fn RoamDaemon.start(options: DaemonOptions) -> RoamDaemon
         .Err(e) => fail .InvalidArg { msg: "take_staged failed: $e" }
     }
     make_dir_0700(server_dir)?
+    prepare_sources_dirs(server_dir)?
     let server_sock_fd = unix_listen_0600(server_sock_path)?
     errdefer {
         RoamNetFfi.close(server_sock_fd)
@@ -346,6 +351,9 @@ pub fn RoamDaemon.start(options: DaemonOptions) -> RoamDaemon
         .Ok(k) => k
         .Err(e) => fail .Auth { err: e }
     }
+
+    let host = open_daemon_host(data_dir, policy.plugins)?
+    errdefer close_host(move host)
 
     // 3. Open unified `server/store.sqlite` co-tenanting `chord_*`, `roam_things_fts`,
     //    `roam_sign_ins`, `roam_sign_in_links`, and all 13 `durable_*` STRICT tables.
@@ -392,7 +400,9 @@ pub fn RoamDaemon.start(options: DaemonOptions) -> RoamDaemon
         marrow.ribo_chord.ChordStore.close(move chord_store)
         fail .Threads { err: e }
     }
-    if !web_init_lists(chord_store, RoamNetFfi.wall_ms()) || !web_builtin_init(chord_store.db, options.data_dir) || tool_sets_init_db(chord_store.db).is_err()
+    if (try marrow.ribo_auth.init_secrets_schema(chord_store.db)).is_err()
+        || (try marrow.ribo_auth.secrets_recover_writes(chord_store.db)).is_err()
+        || !web_init_lists(chord_store, RoamNetFfi.wall_ms()) || !web_builtin_init(chord_store.db, options.data_dir) || tool_sets_init_db(chord_store.db).is_err()
         || (try web_chat_init(chord_store.db)).is_err() || (try terminals_store_init(chord_store.db)).is_err() {
         marrow.ribo_chord.ChordStore.close(move chord_store)
         fail .Io { msg: "Could not initialize plugin stores" }
@@ -566,6 +576,7 @@ pub fn RoamDaemon.start(options: DaemonOptions) -> RoamDaemon
         harness,
         last_recovery,
         admission,
+        host: move host,
         plugins: builtin_plugin_metas(),
         mcp_servers: options.mcp_servers.clone(),
         radius_config: options.radius_config.clone(),
@@ -679,6 +690,7 @@ priv fn record_dispatch_effects(
 ) -> () {
     if dispatch.terminal is .Some(t) { fx.terminals.push(t.clone()) }
     if dispatch.web_changed { fx.web_changed = true }
+    if dispatch.close_sign_in is .Some(id) { fx.close_sign_ins.push(id.clone()) }
     for bi in 0..dispatch.broadcasts.len() {
         fx.broadcasts.push((.Some(link_id), dispatch.broadcasts[bi].clone()))
     }
@@ -713,11 +725,12 @@ priv fn handle_ws_buffer(
     mut mcp_servers: Vec<marrow.mito_drivers.McpServerSpec>,
     mut agent_cfg: AgentRuntimeConfig,
     mut widget_reg: WidgetRegistry,
+    mut host: DaemonHost,
     mut admission: marrow.ribo_things.RoamAdmission,
     mut fx: PendingClientEffects,
     now_ms: i64
 ) -> bool
-    needs {
+    needs { marrow.ribo_client.PosixNet,
         RoamNetFfi,
         marrow.ribo_ipc.ChordSockFfi,
         marrow.ribo_widgets.WidgetFfi,
@@ -740,6 +753,8 @@ priv fn handle_ws_buffer(
 {
     loop () {
         if client.recv_buf.is_empty() { return true }
+        // Stop dispatching pipelined frames as soon as a sign-in is revoked.
+        if client.session is .Some(session) && session.sign_in is .Some(sid) && fx.close_sign_ins.contains(sid) { return true }
         let dec = decode_ws_frame(
             client.recv_buf.view_of(),
             true,
@@ -826,6 +841,7 @@ priv fn handle_ws_buffer(
                                 mut mcp_servers,
                                 mut agent_cfg,
                                 mut widget_reg,
+                                mut host,
                                 mut admission,
                                 now_ms
                             )
@@ -872,11 +888,12 @@ priv fn handle_http_client_event(
     mut mcp_servers: Vec<marrow.mito_drivers.McpServerSpec>,
     mut agent_cfg: AgentRuntimeConfig,
     mut widget_reg: WidgetRegistry,
+    mut host: DaemonHost,
     mut admission: marrow.ribo_things.RoamAdmission,
     mut fx: PendingClientEffects,
     now_ms: i64
 ) -> bool
-    needs {
+    needs { marrow.ribo_client.PosixNet,
         RoamNetFfi,
         marrow.ribo_ipc.ChordSockFfi,
         marrow.ribo_widgets.WidgetFfi,
@@ -920,6 +937,7 @@ priv fn handle_http_client_event(
             mut mcp_servers,
             mut agent_cfg,
             mut widget_reg,
+            mut host,
             mut admission,
             mut fx,
             now_ms
@@ -970,6 +988,7 @@ priv fn handle_http_client_event(
                 .ReplyAndCloseSignIn { response_bytes, sign_in } => {
                     if !sign_in.is_empty() {
                         fx.close_sign_ins.push(sign_in)
+                        fx.web_changed = true
                     }
                     let _ = write_socket_all(client.fd, response_bytes.view_of(), 2000)
                     false
@@ -985,8 +1004,7 @@ priv fn handle_http_client_event(
                         .Err(_) => return false
                     }
                     sess.web_dir = d_web_dir.clone()
-                    sess.person_name = .Some(auth.principal.name.clone())
-                    sess.sign_in_provider = auth.principal.provider.clone()
+                    sess.authenticated = .Some(auth.principal.clone())
                     sess.sign_in = .Some(auth.principal.sign_in.clone())
                     client.recv_buf = trim_front_bytes(client.recv_buf, consumed)
                     client.mode = .WebSocket
@@ -1004,6 +1022,7 @@ priv fn handle_http_client_event(
                         mut mcp_servers,
                         mut agent_cfg,
                         mut widget_reg,
+                        mut host,
                         mut admission,
                         mut fx,
                         now_ms
@@ -1027,11 +1046,12 @@ priv fn handle_chord_ipc_slot_readable(
     mut mcp_servers: Vec<marrow.mito_drivers.McpServerSpec>,
     mut agent_cfg: AgentRuntimeConfig,
     mut widget_reg: WidgetRegistry,
+    mut host: DaemonHost,
     mut admission: marrow.ribo_things.RoamAdmission,
     mut fx: PendingClientEffects,
     now_ms: i64
 ) -> bool
-    needs {
+    needs { marrow.ribo_client.PosixNet,
         RoamNetFfi,
         marrow.ribo_ipc.ChordSockFfi,
         marrow.ribo_widgets.WidgetFfi,
@@ -1092,6 +1112,7 @@ priv fn handle_chord_ipc_slot_readable(
                     mut mcp_servers,
                     mut agent_cfg,
                     mut widget_reg,
+                    mut host,
                     mut admission,
                     now_ms
                 )
@@ -1552,6 +1573,7 @@ priv fn close_revoked_ws_links(mut d: RoamDaemon, signed_out: [str]) -> ()
             }
         }
         if should_close {
+            if slot.session is .Some(sess) { release_session(mut d.host, mut d.admission, sess) }
             let _ = write_socket_all(slot.fd, close_frame.view_of(), 500)
             RoamNetFfi.close(slot.fd)
         } else {
@@ -2220,7 +2242,7 @@ priv fn pump_pending_durable_generations(mut d: RoamDaemon, now_ms: i64) -> ()
 }
 
 priv fn drain_radius_inbound(mut d: RoamDaemon, mut fx: PendingClientEffects, now_ms: i64) -> ()
-    needs {
+    needs { marrow.ribo_client.PosixNet,
         RoamNetFfi,
         marrow.ribo_ipc.ChordSockFfi,
         marrow.ribo_widgets.WidgetFfi,
@@ -2255,9 +2277,7 @@ priv fn drain_radius_inbound(mut d: RoamDaemon, mut fx: PendingClientEffects, no
                 let old_streams = std.mem.replace(mut d.radius_streams, [])
                 old_streams.drain_with { move slot =>
                     if slot.stream_id == stream_id {
-                        for hi in 0..slot.session.holds.len() {
-                            d.admission.evaluator.arena.remove(slot.session.holds[hi].sub_id)
-                        }
+                        release_session(mut d.host, mut d.admission, slot.session)
                     } else {
                         d.radius_streams.push(move slot)
                     }
@@ -2302,6 +2322,7 @@ priv fn drain_radius_inbound(mut d: RoamDaemon, mut fx: PendingClientEffects, no
                                 mut d.mcp_servers,
                                 mut d.agent_config,
                                 mut d.widget_registry,
+                                mut d.host,
                                 mut d.admission,
                                 now_ms
                             )
@@ -2321,9 +2342,7 @@ priv fn drain_radius_inbound(mut d: RoamDaemon, mut fx: PendingClientEffects, no
                 let old_streams = std.mem.replace(mut d.radius_streams, [])
                 old_streams.drain_with { move slot =>
                     if slot.stream_id == stream_id {
-                        for hi in 0..slot.session.holds.len() {
-                            d.admission.evaluator.arena.remove(slot.session.holds[hi].sub_id)
-                        }
+                        release_session(mut d.host, mut d.admission, slot.session)
                     } else {
                         d.radius_streams.push(move slot)
                     }
@@ -2331,9 +2350,7 @@ priv fn drain_radius_inbound(mut d: RoamDaemon, mut fx: PendingClientEffects, no
             }
             .Disconnected => {
                 for i in 0..d.radius_streams.len() {
-                    for hi in 0..d.radius_streams[i].session.holds.len() {
-                        d.admission.evaluator.arena.remove(d.radius_streams[i].session.holds[hi].sub_id)
-                    }
+                    release_session(mut d.host, mut d.admission, d.radius_streams[i].session)
                 }
                 d.radius_streams.clear()
             }
@@ -2368,7 +2385,7 @@ priv fn current_radius_live_status(d: RoamDaemon) -> RadiusLiveStatus {
 /// background worker wake pipe, and all active client connections.
 /// Returns `true` if the daemon should keep running.
 pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
-    needs { pty.PtySys, std.os.Libc,
+    needs { marrow.ribo_client.PosixNet, pty.PtySys, std.os.Libc,
         RoamNetFfi,
         marrow.ribo_ipc.ChordSockFfi,
         marrow.ribo_widgets.WidgetFfi,
@@ -2581,7 +2598,7 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
     // 4. Service existing HTTP/WS clients
     if http_count > 0u64 {
         let old_clients = std.mem.replace(mut d.http_clients, [])
-        let plugins_len = d.plugins.len()
+        let plugins_len = d.plugins.len() + d.host.discovered.len()
         let h_idx: u64 = 0u64
         old_clients.drain_with { move slot =>
             let ev = if h_idx < http_count { revents[4u64 + h_idx] } else { 0u32 }
@@ -2608,6 +2625,7 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
                     mut d.mcp_servers,
                     mut d.agent_config,
                     mut d.widget_registry,
+                    mut d.host,
                     mut d.admission,
                     mut fx,
                     now_ms
@@ -2616,13 +2634,13 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
                     d.http_clients.push(move slot)
                 } else {
                     if slot.session is .Some(sess) {
-                        for h in sess.holds { d.admission.evaluator.arena.remove(h.sub_id) }
+                        release_session(mut d.host, mut d.admission, sess)
                     }
                     RoamNetFfi.close(slot.fd)
                 }
             } else {
                 if slot.session is .Some(sess) {
-                    for h in sess.holds { d.admission.evaluator.arena.remove(h.sub_id) }
+                    release_session(mut d.host, mut d.admission, sess)
                 }
                 RoamNetFfi.close(slot.fd)
             }
@@ -2652,6 +2670,7 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
                     mut d.mcp_servers,
                     mut d.agent_config,
                     mut d.widget_registry,
+                    mut d.host,
                     mut d.admission,
                     mut fx,
                     now_ms
@@ -2659,12 +2678,12 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
                 if alive {
                     d.chord_clients.push_linear(move slot)
                 } else {
-                    for h in slot.session.holds { d.admission.evaluator.arena.remove(h.sub_id) }
+                    release_session(mut d.host, mut d.admission, slot.session)
                     let ChordIpcSlot { conn, session: _ } = move slot
                     marrow.ribo_ipc.ChordUnixConn.close(move conn)
                 }
             } else {
-                for h in slot.session.holds { d.admission.evaluator.arena.remove(h.sub_id) }
+                release_session(mut d.host, mut d.admission, slot.session)
                 let ChordIpcSlot { conn, session: _ } = move slot
                 marrow.ribo_ipc.ChordUnixConn.close(move conn)
             }
@@ -2685,7 +2704,7 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
 /// Runs the daemon event loop with concurrent background chat, thread mailbox, and Radius
 /// tunnel worker tasks until `stop` is received on `server.sock` or `SIGTERM`/`SIGINT` arrives.
 pub fn RoamDaemon.run(mut d: RoamDaemon) -> ()
-    needs { pty.PtySys, std.os.Libc,
+    needs { marrow.ribo_client.PosixNet, pty.PtySys, std.os.Libc,
         std.tasks.Tasks,
         RoamNetFfi,
         marrow.ribo_ipc.ChordSockFfi,
@@ -2767,7 +2786,7 @@ pub fn RoamDaemon.run(mut d: RoamDaemon) -> ()
 /// Gracefully shuts down `RoamDaemon`, stopping background workers, removing `port.json`,
 /// unlinking sockets, and closing all connections and SQLite stores cleanly.
 pub fn RoamDaemon.close(move d: RoamDaemon) -> ()
-    needs { pty.PtySys, std.os.Libc,
+    needs { pty.PtySys, std.os.Libc, std.sys.Fs, marrow.ribo_client.SshEnvPosix,
         RoamNetFfi,
         marrow.ribo_ipc.ChordSockFfi,
         marrow.cyto_sqlite.SqlSys
@@ -2792,6 +2811,7 @@ pub fn RoamDaemon.close(move d: RoamDaemon) -> ()
         harness: _,
         last_recovery: _,
         admission: _,
+        host,
         plugins: _,
         mcp_servers: _,
         radius_config: _,
@@ -2867,6 +2887,8 @@ pub fn RoamDaemon.close(move d: RoamDaemon) -> ()
     let _ = RoamNetFfi.unlink(std.bytes.of_str(server_sock_path).view_of())
     marrow.ribo_ipc.ChordUnixListener.close(move chord_listener)
 
+    host.services.close()
+    close_host(move host)
     marrow.mito_threads.ThreadOrchestrator.close(move thread_orch)
     marrow.cyto_store.SqliteDurableStore.close(move durable_store)
     marrow.ribo_chord.ChordStore.close(move chord_store)

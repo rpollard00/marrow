@@ -1,0 +1,151 @@
+namespace marrow.ribod
+
+priv struct HostedProjection {
+    priv fingerprint: str
+    priv members: Vec<str>
+    priv ticks: Vec<str>
+}
+
+priv linear struct DaemonHost {
+    priv runtime: marrow.ribo_chord.HostRuntime
+    priv projections: Map<str, HostedProjection>
+    priv discovered: Vec<str>
+    priv failures: PluginFailuresTracker
+    priv services: marrow.ribo_client.RoamServices
+}
+
+// The public web fingerprint is checked by roam_version before admission.
+// Register the state projection separately from the web client's method ABI.
+priv fn register_projection(mut host: DaemonHost, contract: str, version: u64, names: Vec<str>, grants: Vec<str>)
+    -> () fails { marrow.ribo_chord.ChordError } {
+    let members: Vec<marrow.ribo_chord.ContractMember> = []
+    for name in names {
+        members.push(marrow.ribo_chord.ContractMember {
+            name: name.clone(), kind: .State { followed: false },
+            schema: marrow.ribo_chord.schema_unknown(), result_schema: .None,
+        })
+    }
+    let ticks: Vec<marrow.ribo_chord.ContractTick> = []
+    if contract == "pi.environments.this-device" {
+        ticks.push(marrow.ribo_chord.ContractTick { name: "read", gives: [] })
+        ticks.push(marrow.ribo_chord.ContractTick { name: "use", gives: ["read"] })
+        ticks.push(marrow.ribo_chord.ContractTick { name: "work", gives: [] })
+    } else if contract == "pi.sessions.defaults" {
+        members.push(marrow.ribo_chord.ContractMember {
+            name: "setFields", kind: .Method, schema: marrow.ribo_chord.schema_unknown(),
+            result_schema: .Some(marrow.ribo_chord.schema_unknown()),
+        })
+        ticks.push(marrow.ribo_chord.ContractTick { name: "read", gives: ["defaults", "disabled"] })
+        ticks.push(marrow.ribo_chord.ContractTick { name: "edit", gives: ["read", "setFields"] })
+    } else if !grants.is_empty() {
+        ticks.push(marrow.ribo_chord.ContractTick { name: "read", gives: names.clone() })
+    }
+    let fingerprint = host.runtime.register(marrow.ribo_chord.RichDecl {
+        name: contract.clone(), kind: .Remote, version, host_address_present: true,
+        params: [], members, ticks, tick_labels: [], admission: .None, host_kinds: [],
+        ticks_key_present: !grants.is_empty(), followed_marks: [],
+    })?
+    host.projections.insert(contract.clone(), HostedProjection { fingerprint, members: names.clone(), ticks: grants.clone() })
+}
+
+priv fn open_daemon_host(data: str, policy: marrow.ribo_auth.AdminPluginsPolicy) -> DaemonHost
+    needs { std.sys.Fs, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } fails { DaemonError } {
+    let roots: Vec<marrow.ribo_chord.PluginRoot> = []
+    let dir = "$data/plugins"
+    if policy.own_folder && (try std.sys.Fs.lstat(dir)) is .Ok(st) && st.kind == .Dir {
+        roots.push(marrow.ribo_chord.PluginRoot.path_only(dir))
+    }
+    // The daemon owns persistence through ChordStore. R25's transient host
+    // tables have a different schema and must not shadow the durable tables.
+    let runtime = match try marrow.ribo_chord.HostRuntime.open(":memory:", false, roots.view_of(), ["server", "web", "worker"], 0u64) {
+        .Ok(rt) => rt
+        .Err(e) => fail .Io { msg: "Cannot open Chord host: $e" }
+    }
+    let services = marrow.ribo_client.RoamServices.new(data, "$data/server")
+    services.vcs = local_vcs()
+    let host = DaemonHost { runtime: move runtime, projections: Map.new(), discovered: [], failures: PluginFailuresTracker.new(), services }
+    errdefer close_host(move host)
+    let init: Result<(), marrow.ribo_chord.ChordError> = try {
+        register_projection(mut host, "pi.sessions.session-spend", 1u64, ["spend"], ["read"])?
+        register_projection(mut host, "pi.environments.this-device", 1u64, ["name", "status"], ["use", "work"])?
+        register_projection(mut host, "pi.sessions.defaults", 2u64, ["defaults", "disabled", "name"], ["edit"])?
+        register_projection(mut host, "pi.things.off-plugins", 1u64, ["off"], [])?
+        register_projection(mut host, "pi.control.plugins", 1u64, [
+            "failing", "lastApply", "marks", "pageErrors", "plugins", "policy", "problems", "sources", "status", "supervised", "toApply", "updates",
+        ], [])?
+        discover_host(mut host, policy)?
+    }
+    if init is .Err(e) { fail .Chord { err: e } }
+    move host
+}
+
+priv fn discover_host(mut host: DaemonHost, policy: marrow.ribo_auth.AdminPluginsPolicy)
+    needs { std.sys.Fs, marrow.sys.PiSysFfi } fails { marrow.ribo_chord.ChordError } {
+    let found = host.runtime.discover(.None)?
+    host.discovered.clear()
+    for plugin in found.plugins {
+        if !web_plugin_denied(policy.deny.view_of(), plugin.name) && !is_reserved_source_name(plugin.name) {
+            host.discovered.push(plugin.name.clone())
+        }
+    }
+    let failed: Vec<FailedPluginEntry> = []
+    for problem in found.problems {
+        failed.push(FailedPluginEntry { plugin: problem.entry.clone() ?? "plugins", lines: [problem.error.clone()] })
+    }
+    let _ = host.failures.apply_server_report(failed)
+}
+
+priv fn publish_projection(mut host: DaemonHost, key: str, projection: HostedProjection, values: [str])
+    -> bool {
+    if projection.members.len() != values.len() { return false }
+    let .Ok(tx) = host.runtime.objects.begin_tx(key) else { return false }
+    for i in 0..values.len() {
+        let .Ok(value) = try std.json.Value.parse(values[i]) else { return false }
+        if host.runtime.objects.tx_set(mut tx, projection.members[i], move value).is_err() { return false }
+    }
+    host.runtime.objects.commit_tx(mut tx).is_ok()
+}
+
+priv fn release_session(mut host: DaemonHost, mut admission: marrow.ribo_things.RoamAdmission, sess: ChordSession) {
+    let released_web_ref = false
+    for binding in sess.holds {
+        admission.evaluator.arena.remove(binding.sub_id)
+        if binding.web_ref is .Some(pair) {
+            released_web_ref = host.runtime.objects.release_ref(pair.0, pair.1, 0u64) || released_web_ref
+        }
+    }
+    if released_web_ref { let _ = host.runtime.objects.gc_collect_ended() }
+}
+
+priv fn bind_projection(mut host: DaemonHost, scope: marrow.ribo_chord.HostScope, sess: ChordSession,
+    hold: u64, version: u64, values: [str], follows: Option<marrow.ribo_chord.HoldFollows>)
+    -> (Option<marrow.ribo_chord.HostFollow>, Option<marrow.ribo_chord.HostRuntimeHold>, marrow.ribo_chord.BoundEntry)
+    fails { marrow.ribo_chord.ChordError } {
+    let .Some(spec) = host.projections.lookup(scope.type_name) else {
+        let (tracker, entry) = web_bind(sess, hold, scope.type_name, values, follows)?
+        return (.Some(move tracker), .None, move entry)
+    }
+    if !publish_projection(mut host, scope.key(), spec, values) {
+        fail .InvalidOp { msg: "Invalid snapshot" }
+    }
+    let (tracker, entry) = host.runtime.bind(scope, sess.flow, hold, version, spec.fingerprint, spec.ticks.view_of(), follows)?
+    (.None, .Some(move tracker), move entry)
+}
+
+priv fn projection_delta(mut host: DaemonHost, mut binding: ChordHoldBinding, person: str,
+    snapshot: Option<Vec<str>>, next: Option<marrow.ribo_chord.HoldFollows>) -> Option<marrow.ribo_chord.StateEntry> {
+    if binding.projection.is_none() { return web_delta(mut binding, person, snapshot, next) }
+    let values = snapshot ?? return .None
+    let (key, _) = binding.web_ref ?? return .None
+    let spec = host.projections.lookup(binding.contract_type) ?? return .None
+    if !publish_projection(mut host, key, spec, values.view_of()) { return .None }
+    let .Some(tracker) = std.mem.replace(mut binding.projection, .None) else { return .None }
+    let result = try host.runtime.refresh(mut tracker, next)
+    binding.projection = .Some(move tracker)
+    result.ok() ?? .None
+}
+
+priv fn close_host(move host: DaemonHost) needs { marrow.cyto_sqlite.SqlSys } {
+    let DaemonHost { runtime, services: _, projections: _, discovered: _ } = move host
+    runtime.close()
+}
