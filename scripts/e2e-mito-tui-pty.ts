@@ -321,9 +321,19 @@ async function withPty(f: Fixture, fn: (p: RawPty) => Promise<void>, ready = "lo
       },
     });
   } finally {
-    if (proc.exitCode === null) proc.kill(9);
-    term.close();
-    await waitForPtyExit(proc);
+    try {
+      if (proc.exitCode === null) {
+        proc.kill("SIGTERM");
+        try {
+          await waitForPtyExit(proc);
+        } catch {
+          if (proc.exitCode === null) proc.kill("SIGKILL");
+        }
+      }
+      await proc.exited;
+    } finally {
+      term.close();
+    }
   }
 }
 
@@ -3239,6 +3249,476 @@ await batch6("startup.invalid-settings-warning-remains-in-transcript [#21763]", 
   s.send(csi + "1;5H");
   const pane = await s.see(warning);
   assert(pane.indexOf(warning) < pane.indexOf("Proceed with fallback settings"), pane);
+});
+
+const batch7 = (name: string, opts: Options, test: (s: Screen, f: Fixture) => Promise<void>) =>
+  run("batch7." + name, opts, f => withBatch6Pane(f, s => test(s, f)));
+
+await batch7("queue.restores-collapsed-draft-after-follow-up [#19869]", {
+  turns: [
+    { chunks: ["Initial turn complete"], usage: { prompt_tokens: 10, completion_tokens: 1 } },
+    { chunks: ["Next turn streaming"], gates: [{ after: 0, file: "release" }] },
+    { chunks: ["Restored draft received"], usage: { prompt_tokens: 20, completion_tokens: 2 } },
+  ],
+}, async (s, f) => {
+  const draft = Array.from({ length: 12 }, (_, i) => "draft " + (i + 1)).join("\n");
+  const secondDraft = draft.replaceAll("draft", "extra");
+  const restored = "queued follow-up\n\n" + draft + "\n" + secondDraft;
+  const expectUsage = async (input: number, output: number) => {
+    const footer = "↑" + input + " ↓" + output + " ";
+    await until(() => s.read().trimEnd().split("\n").at(-1) ?? "", footer);
+  };
+  s.send("start initial turn\r");
+  await batch6Reply(s, "Initial turn complete");
+  await expectUsage(10, 1);
+  s.send("start next turn\r");
+  try {
+    await s.see("Next turn streaming");
+    s.send("queued follow-up" + csi + "13;3u");
+    await s.see("Queued (1): queued follow-up");
+    s.send(csi + "27u");
+    await s.see("Operation aborted");
+  } finally {
+    writeFileSync(join(f.root, "release"), "");
+  }
+  await s.see("> Message mito…");
+  await expectUsage(10, 1);
+  s.send(paste(draft) + csi + "13;2u" + paste(secondDraft));
+  const collapsed = await s.see("[paste #2");
+  assert(collapsed.includes("[paste #1") && !collapsed.includes("draft 12") && !collapsed.includes("extra 12"), collapsed);
+  s.send(csi + "1;3A");
+  await s.see("> queued follow-up");
+  await s.gone("Queued (1):");
+  s.send("\r");
+  await batch6Reply(s, "Restored draft received");
+  await expectUsage(30, 3);
+  const rows = await jsonlRows(() => sessionPaths(f)[0], rows =>
+    rows.some(row => row.message?.content[0]?.text === "Restored draft received"));
+  assert.deepEqual(rows.filter(row => row.message?.role === "user").map(row => row.message.content[0].text),
+    ["start initial turn", "start next turn", restored]);
+  assert.equal(f.calls(), 3);
+});
+
+for (const [name, paths] of [
+  ["quoted-operands [#19858]", ["nested/session.jsonl", "path with spaces/session.jsonl"]],
+  ["literal-apostrophe [#19859]", ["john's/session.jsonl"]],
+] as const) {
+  await batch7("import." + name, { sessions: true }, async (s, f) => {
+    s.resize(132, 36);
+    for (const path of paths) {
+      const source = join(f.root, path);
+      mkdirSync(dirname(source), { recursive: true });
+      const original = readFileSync(join(f.sessions, "iris.jsonl"), "utf8");
+      writeFileSync(source, original);
+      const operand = path.includes("'") ? path : '"' + path + '"';
+      await openMenu(s, "/import " + operand, "Import Session");
+      await s.see("Replace current session with " + source + "?");
+      s.send("\r");
+      await s.see("Imported session copy");
+      assert.equal(readFileSync(source, "utf8"), original);
+    }
+    assert.equal(f.calls(), 0);
+  });
+}
+
+const batch7Stamp = "2026-01-02T12:00:00.000Z";
+function batch7Session(f: Fixture, entries: Record<string, unknown>[]) {
+  writeFileSync(join(f.sessions, "iris.jsonl"), [
+    { type: "session", version: 3, id: "iris", timestamp: batch7Stamp, cwd: f.root },
+    ...entries.map(entry => ({ timestamp: batch7Stamp, ...entry })),
+  ].map(row => JSON.stringify(row)).join("\n") + "\n");
+}
+
+function batch7Message(id: string, parentId: string | null, role: string, content: unknown[]) {
+  return { type: "message", id, parentId, message: { role, content, timestamp: Date.parse(batch7Stamp) } };
+}
+
+const textBlock = (text: string) => ({ type: "text", text });
+await run("batch7.read.string-ranges-in-card-tree-and-export [#20779]", {
+  args: ["--session", "{root}/records/iris.jsonl"],
+}, async f => {
+  const ranges = [
+    [25, 13, ":25-37"],
+    [null, "13", ":1-13"],
+    ["25", null, ":25"],
+    [undefined, undefined, ""],
+    ["abc", 13, ""],
+    [25, "", ""],
+    [25, "Infinity", ""],
+    ["25", "13", ":25-37"],
+  ] as const;
+  let parent = "00000000";
+  const entries: Record<string, unknown>[] = [batch7Message(parent, null, "user", [textBlock("read notes")])];
+  for (const [index, [offset, limit]] of ranges.entries()) {
+    const id = (index * 2 + 1).toString(16).padStart(8, "0");
+    const resultId = (index * 2 + 2).toString(16).padStart(8, "0");
+    entries.push(batch7Message(id, parent, "assistant", [
+      { type: "toolCall", id, name: "read", arguments: { path: "notes-" + index + ".txt", offset, limit } },
+    ]));
+    const result = batch7Message(resultId, id, "toolResult", []);
+    entries.push({ ...result, message: { ...result.message, toolName: "read", toolCallId: id, isError: false } });
+    parent = resultId;
+  }
+  batch7Session(f, entries);
+  await withBatch6Pane(f, async s => {
+    await s.see("read notes-7.txt:25-37");
+    await openMenu(s, "/tree", "Session Tree");
+    await s.see("[read: notes-7.txt:25-37]");
+    s.send(esc);
+    await s.gone("Session Tree");
+    s.send("/export out.html\r");
+    await s.see("Exported session to " + join(f.root, "out.html"));
+    const html = readFileSync(join(f.root, "out.html"), "utf8");
+    for (const [index, [, , range]] of ranges.entries()) {
+      const file = "notes-" + index + ".txt";
+      assert(html.includes('<span class="tree-role-tool">[read: ' + file + range + ']</span>'), file);
+      const suffix = range ? '<span class="line-numbers">' + range + '</span>' : "";
+      assert(html.includes('<summary>Tool Call: read ' + file + suffix + '</summary>'), file);
+    }
+  });
+});
+
+async function waitBatch7File(path: string) {
+  await until(() => existsSync(path) ? "ready" : "", "ready");
+}
+
+await batch7("tool.bash-shows-running-before-first-output", {
+  files: { "gated.sh": "touch entered; while [ ! -f release ]; do sleep 0.02; done; echo BASH-RESULT" },
+  turns: [{ name: "bash", args: { command: "sh gated.sh" } },
+    "Shell result received"],
+}, async (s, f) => {
+  s.send("run gated tool\r");
+  try {
+    await waitBatch7File(join(f.root, "entered"));
+    const pane = await s.see("Running...");
+    assert(pane.includes("$ sh gated.sh") && !pane.includes("BASH-RESULT"), pane);
+    assert.equal(f.calls(), 1);
+  } finally {
+    writeFileSync(join(f.root, "release"), "");
+  }
+  await batch6Reply(s, "Shell result received");
+  const rows = await jsonlRows(() => sessionPaths(f)[0], rows =>
+    rows.some(row => row.message?.content[0]?.text === "Shell result received"));
+  assert(rows.some(row => row.message?.role === "toolResult" &&
+    row.message.content.some((block: any) => block.text?.includes("BASH-RESULT"))));
+});
+
+await batch7("theme.missing-configured-theme-exports-with-fallback [#21683]", {
+  theme: "missing-theme", turns: ["Fallback theme transcript"],
+}, async (s, f) => {
+  s.send("make export\r");
+  await batch6Reply(s, "Fallback theme transcript");
+  s.send("/export out.html\r");
+  await s.see("Exported session to " + join(f.root, "out.html"));
+  const html = readFileSync(join(f.root, "out.html"), "utf8");
+  assert(html.includes("Fallback theme transcript"));
+  assert(html.includes('<html lang="en" data-theme="dark">'));
+  assert.equal(JSON.parse(readFileSync(join(f.root, "agent", "settings.json"), "utf8")).theme, "missing-theme");
+});
+
+await batch7("resume.rename-shortcut-matches-picker-configuration [#21120]", {
+  sessions: true, sessionNames: { orchid: "Orchid session" },
+}, async (s, f) => {
+  await openMenu(s, "/resume", "Resume Session");
+  await s.see("ctrl+r rename");
+  await s.see("Orchid session");
+  s.send(csi + "114;5u");
+  await s.see("Rename Session");
+  await s.see("Orchid session");
+  s.send(esc);
+  await s.gone("Rename Session");
+  s.send(esc);
+  await s.gone("Resume Session");
+  assert.equal(f.calls(), 0);
+});
+
+await batch7("startup.diagnostic-includes-file-path [#21146]", {
+  files: { "agent/settings.json": "{" },
+}, async (s, f) => {
+  s.resize(132, 36);
+  const diagnostic = "Invalid settings file " + join(f.root, "agent", "settings.json") + ":";
+  const pane = await s.see(diagnostic);
+  assert.equal(pane.split("\n").filter(line => line.includes(diagnostic)).length, 1);
+  assert.match(pane, /Warning: Invalid settings file/);
+});
+
+const batch7ResumeToken = "test-token-0123456789abcdef";
+type Batch7ResumeTest = (read: () => string, pid: number, quit: () => Promise<void>, startedAt: number) => Promise<void>;
+async function withBatch7Resume(f: Fixture, test: Batch7ResumeTest) {
+  let raw = "";
+  const decoder = new TextDecoder();
+  const startedAt = Math.floor(Date.now() / 1000);
+  const proc = Bun.spawn(f.cmd, {
+    cwd: f.root, env: f.env,
+    terminal: { cols: 100, rows: 32, data(_, data) { raw += decoder.decode(data, { stream: true }); } },
+  });
+  const term = proc.terminal!;
+  try {
+    await until(() => raw, "Message mito…");
+    await test(() => raw, proc.pid, async () => {
+      term.write("/quit\r");
+      assert.equal(await waitForPtyExit(proc), 0);
+      await until(() => raw, csi + "?1049l");
+    }, startedAt);
+  } finally {
+    if (proc.exitCode === null) proc.kill("SIGTERM");
+    try {
+      await waitForPtyExit(proc);
+    } catch {
+      proc.kill("SIGKILL");
+    } finally {
+      await proc.exited;
+      term.close();
+    }
+  }
+}
+
+const batch7Resume = (name: string, test: (f: Fixture) => Promise<void>) =>
+  run("batch7.resume." + name, {
+    sessions: true, env: { OSC7577_TOKEN: batch7ResumeToken },
+  }, test);
+
+const batch7ResumeCommand = (f: Fixture) => ({
+  ...f, cmd: [...f.cmd, "--session", join(f.sessions, "iris.jsonl")],
+});
+
+function batch7ResumeReports(raw: string) {
+  const reports = Array.from(raw.matchAll(/\x1b\]7577;([^\x1b]*):mac=([0-9a-f]{64})\x1b\\/g), ([, body, mac]) => {
+    assert.equal(mac, new Bun.CryptoHasher("sha256").update(body + ":" + batch7ResumeToken).digest("hex"));
+    return new Map(body.split(":").map(part => {
+      const sep = part.indexOf("=");
+      return [part.slice(0, sep), part.slice(sep + 1)];
+    }));
+  });
+  assert.equal(reports.length, raw.split(esc + "]7577;").length - 1);
+  return reports;
+}
+
+await batch7Resume("authenticates-session-command-pid-and-time [#20650]", async f => {
+  await withBatch7Resume(batch7ResumeCommand(f), async (raw, pid, quit, startedAt) => {
+    const reports = batch7ResumeReports(raw());
+    assert.equal(reports.length, 1);
+    const [report] = reports;
+    assert.equal(report.get("pid"), String(pid));
+    const time = Number(report.get("time"));
+    assert(Number.isInteger(time) && time >= startedAt && time <= Math.floor(Date.now() / 1000), String(time));
+    const decode = (value: string) => Buffer.from(value, "base64").toString("utf8");
+    assert.equal(decode(report.get("cwd")!), f.root);
+    assert.deepEqual(report.get("argv")!.split(",").map(decode), ["pi", "--session", join(f.sessions, "iris.jsonl"), "--no-approve"]);
+    await quit();
+  });
+});
+
+await batch7Resume("clears-on-quit-once [#20656]", async f => {
+  await withBatch7Resume({ ...f, cmd: [...f.cmd, "--no-session"] }, async (raw, _pid, quit) => {
+    await quit();
+    assert(!raw().includes(esc + "]7577;"), raw());
+  });
+  await withBatch7Resume(batch7ResumeCommand(f), async (raw, pid, quit) => {
+    const before = batch7ResumeReports(raw());
+    assert.equal(before.length, 1);
+    assert(before[0].has("argv"));
+    const quittingAt = Math.floor(Date.now() / 1000);
+    await quit();
+    const after = batch7ResumeReports(raw());
+    assert.equal(after.length, 2);
+    assert.deepEqual(after[0], before[0]);
+    assert.deepEqual([...after[1].keys()].sort(), ["clear", "pid", "time"]);
+    assert.equal(after[1].get("clear"), "1");
+    assert.equal(after[1].get("pid"), String(pid));
+    const time = Number(after[1].get("time"));
+    assert(Number.isInteger(time) && time >= quittingAt && time <= Math.floor(Date.now() / 1000), String(time));
+  });
+});
+
+const batch7Settings = (f: Fixture) => join(f.root, "agent", "settings.json");
+const getBatch7Settings = (f: Fixture) => JSON.parse(readFileSync(batch7Settings(f), "utf8"));
+
+await batch7("settings.keeps-externally-removed-packages [#21149]", {
+  settings: { packages: ["npm:pi-mcp-adapter"] },
+}, async (s, f) => {
+  writeFileSync(batch7Settings(f), JSON.stringify({ ...getBatch7Settings(f), packages: [] }));
+  await openMenu(s, "/theme", "Theme Selector");
+  await s.see("→ ✓ dark");
+  s.send(down + "\r");
+  await s.gone("Theme Selector");
+  const saved = getBatch7Settings(f);
+  assert.equal(saved.theme, "light");
+  assert.deepEqual(saved.packages, []);
+});
+
+await batch7("settings.keeps-externally-replaced-extensions [#21150]", {
+  reasoning: true, settings: { extensions: ["/old/extension.ts"], defaultThinkingLevel: "medium" },
+}, async (s, f) => {
+  writeFileSync(batch7Settings(f), JSON.stringify({ ...getBatch7Settings(f), extensions: ["/new/extension.ts"] }));
+  await openMenu(s, "/thinking", "Thinking Level");
+  await s.see("→ ✓ medium");
+  s.send(down + "\x13");
+  await until(() => String(getBatch7Settings(f).defaultThinkingLevel), "high");
+  assert.deepEqual(getBatch7Settings(f).extensions, ["/new/extension.ts"]);
+  if (s.read().includes("Thinking Level")) s.send(esc);
+});
+
+await run("batch7.settings.compaction-toggle-preserves-saved-per-model-overrides", {
+  settings: { compaction: { modelOverrides: { "local/probe": { enabled: false, reserveTokens: 400000 } } } },
+}, async f => {
+  await withBatch6Pane(f, async s => {
+    await openMenu(s, "/settings", "Settings");
+    s.send("auto-compact");
+    await until(() => selectedSetting(s), "→ Auto-compact true");
+    s.send("\r");
+    await until(() => selectedSetting(s), "→ Auto-compact false");
+    s.send(esc);
+    await s.gone("── Settings ");
+  });
+  const { compaction } = getBatch7Settings(f);
+  assert.equal(compaction.enabled, false);
+  assert.deepEqual(compaction.modelOverrides["local/probe"], { enabled: false, reserveTokens: 400000 });
+  await withBatch6Pane(f, async s => {
+    await openMenu(s, "/settings", "Settings");
+    s.send("auto-compact");
+    await until(() => selectedSetting(s), "→ Auto-compact false");
+    s.send(esc);
+    await s.gone("── Settings ");
+  });
+});
+
+function enableBatch7MaxThinking(f: Fixture) {
+  const path = join(f.root, "agent", "models.json");
+  const models = JSON.parse(readFileSync(path, "utf8"));
+  models.providers.local.models[0].thinkingLevelMap = { xhigh: "xhigh", max: "max" };
+  writeFileSync(path, JSON.stringify(models));
+}
+
+await run("batch7.thinking.accepts-max-in-cli-and-settings [#19999]", { reasoning: true }, async f => {
+  enableBatch7MaxThinking(f);
+  writeFileSync(batch7Settings(f), JSON.stringify({ theme: "dark", defaultThinkingLevel: "high" }));
+  for (const cli of [true, false]) {
+    const cmd = cli ? [...f.cmd, "--thinking", "max"] : f.cmd;
+    await withBatch6Pane({ ...f, cmd }, async s => {
+      await s.see("local/probe · max");
+      await openMenu(s, "/thinking", "Thinking Level");
+      await s.see("→ ✓ max");
+      if (cli) {
+        s.send("\x13");
+        await until(() => String(getBatch7Settings(f).defaultThinkingLevel), "max");
+      }
+      if (s.read().includes("Thinking Level")) s.send(esc);
+      await s.gone("Thinking Level");
+    });
+  }
+});
+
+await run("batch7.theme.max-border-uses-legacy-xhigh-token [#20000]", {
+  theme: "legacy", reasoning: true, env: { COLORTERM: "truecolor" },
+  files: { "agent/themes/legacy.json": JSON.stringify({ name: "legacy", colors: { thinkingXhigh: "#654321" } }) },
+}, async f => {
+  enableBatch7MaxThinking(f);
+  for (const level of ["xhigh", "max"]) {
+    await withPty({ ...f, cmd: [...f.cmd, "--thinking", level] }, async p => {
+      await p.see("38;2;101;67;33m────");
+      await p.see("local/probe · " + level);
+      await p.quit();
+    });
+  }
+});
+
+await batch7("tool.thinking-toggle-preserves-partial-bash-output [#21779]", {
+  files: { "gated.sh": "echo FIRST-BASH-LINE; while [ ! -f release ]; do sleep 0.02; done; echo LAST-BASH-LINE" },
+  turns: [{ name: "bash", args: { command: "sh gated.sh" } }, "Bash turn finished"],
+}, async (s, f) => {
+  s.send("run shell tool\r");
+  try {
+    const partial = await s.see("FIRST-BASH-LINE");
+    assert(!partial.includes("LAST-BASH-LINE"), partial);
+    s.send("\x14");
+    const pane = await s.see("Thinking blocks: hidden");
+    assert(pane.includes("FIRST-BASH-LINE") && !pane.includes("LAST-BASH-LINE"), pane);
+    assert.equal(getBatch7Settings(f).hideThinkingBlock, true);
+  } finally {
+    writeFileSync(join(f.root, "release"), "");
+  }
+  await batch6Reply(s, "Bash turn finished");
+  await s.see("LAST-BASH-LINE");
+});
+
+const batch7ReplayRequests: string[] = [];
+await run("batch7.resume.replays-legacy-string-message-content [#21571]", {
+  args: ["--session", "{root}/records/iris.jsonl"], turns: ["Replay complete"],
+  onRequest: body => { batch7ReplayRequests.push(body); },
+}, async f => {
+  const content = '  hello\nfrom the old "session" — café  ';
+  const followUp = "replay another turn";
+  batch7Session(f, [{ ...batch7Message("abc12345", null, "user", []),
+    message: { role: "user", content, timestamp: Date.parse(batch7Stamp) } }]);
+  await withBatch6Pane(f, async s => {
+    await s.see("hello");
+    await s.see('from the old "session"');
+    s.send(followUp + "\r");
+    await batch6Reply(s, "Replay complete");
+    assert.equal(batch7ReplayRequests.length, 1);
+    const { messages } = JSON.parse(batch7ReplayRequests[0]);
+    assert.deepEqual(messages.filter((message: { role: string }) => message.role === "user"), [
+      { role: "user", content },
+      { role: "user", content: followUp },
+    ]);
+    const rows = await jsonlRows(join(f.sessions, "iris.jsonl"), rows =>
+      rows.some(row => row.message?.content[0]?.text === "Replay complete"));
+    assert.equal(rows.find(row => row.id === "abc12345")?.message.content, content);
+  });
+});
+
+await batch7("queue.allows-follow-up-while-streaming [#18996]", {
+  turns: [{ chunks: ["Initial reply streaming"], gates: [{ after: 0, file: "release" }] }, "Second reply"],
+}, async (s, f) => {
+  s.send("First message\r");
+  try {
+    await s.see("Initial reply streaming");
+    s.send("Queued message" + csi + "13;3u");
+    await s.see("Queued (1): Queued message");
+    assert.equal(f.calls(), 1);
+  } finally {
+    writeFileSync(join(f.root, "release"), "");
+  }
+  await batch6Reply(s, "Second reply");
+  const rows = await jsonlRows(() => sessionPaths(f)[0], rows =>
+    rows.some(row => row.message?.content[0]?.text === "Second reply"));
+  assert.deepEqual(conversationRows(rows).map(row => row.message.content[0].text),
+    ["First message", "Initial reply streaming", "Queued message", "Second reply"]);
+  assert.equal(f.calls(), 2);
+});
+
+await batch7("clipboard.falls-back-from-wayland-to-x11 [#19314]", {
+  env: { ...clipboardEnv, WAYLAND_DISPLAY: "probe", DISPLAY: ":1" },
+  clipboard: {
+    "wl-paste": 'printf "%s\\n" "$*" >> "$HOME/wayland.calls"; exit 127',
+    xclip: 'test "$*" = "-selection clipboard -out" || exit 1; touch "$HOME/x11.text"; printf "X11 text"',
+    xsel: 'touch "$HOME/unexpected-xsel"; exit 1',
+  },
+  turns: ["X11 paste received"],
+}, async (s, f) => {
+  s.send("\x16");
+  await s.see("> X11 text");
+  assert(readFileSync(join(f.root, "wayland.calls"), "utf8").split("\n").includes("--no-newline --type text"));
+  assert(existsSync(join(f.root, "x11.text")));
+  assert(!existsSync(join(f.root, "unexpected-xsel")));
+  s.send("\r");
+  await batch6Reply(s, "X11 paste received");
+  await expectBatch6Exchange(f, "X11 text", "X11 paste received");
+});
+
+await batch7("edit.failed-edit-has-no-diff", {
+  files: { "edit.txt": "line 0\nline 1\n" },
+  turns: [{ name: "edit", args: { path: "edit.txt", edits: [{ oldText: "does not exist", newText: "replacement" }] } },
+    "Edit failure acknowledged"],
+}, async (s, f) => {
+  s.send("\x0f");
+  s.send("try editing\r");
+  await batch6Reply(s, "Edit failure acknowledged");
+  const pane = await s.see("Could not find");
+  assert(!pane.includes("+1 ") && !pane.includes("-1 "), pane);
+  assert.equal(readFileSync(join(f.root, "edit.txt"), "utf8"), "line 0\nline 1\n");
+  assert.equal(f.calls(), 2);
 });
 
 assert(passed + failed > 0, "filter matched no tests");
