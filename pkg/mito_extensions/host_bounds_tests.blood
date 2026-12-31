@@ -1,0 +1,292 @@
+namespace marrow.mito_extensions
+
+test "Extension frames validate UTF-8 after assembly and retain the next frame after rejection" {
+    let frames = ExtFrames {}
+    frames.pending.push_str(r#"{"jsonrpc":"2.0","id":1,"result":{"text":""#)
+    frames.pending.push_byte(0xc3u8)
+    assert (try take_ext_reply(mut frames, .Some(1u64))) == .Ok(.None)
+    frames.pending.push_byte(0xa9u8)
+    frames.pending.push_str("\"}}\r\n")
+    let .Ok(.Some(reply)) = try take_ext_reply(mut frames, .Some(1u64)) else { assert false; return }
+    assert reply.contains("é")
+
+    frames.pending.push_byte(0xffu8)
+    frames.pending.push_str("\n{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n")
+    assert (try take_ext_reply(mut frames, .Some(2u64))) is .Err(.Protocol { .. })
+    assert (try take_ext_reply(mut frames, .Some(2u64))) is .Ok(.Some(_))
+}
+
+test "Extension frames discard an oversized line through its delimiter and recover" {
+    let frames = ExtFrames {}
+    let oversized = Vec.filled<u8>(MAX_EXT_FRAME_BYTES + 1u64, 'x')
+    frames.pending.push_bytes(oversized.view_of())
+    assert (try take_ext_reply(mut frames, .Some(1u64))) is .Err(.Protocol { .. })
+    assert frames.pending.is_empty()
+    frames.pending.push_str(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#)
+    assert (try take_ext_reply(mut frames, .Some(1u64))) == .Ok(.None)
+    frames.pending.push_str("\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n")
+    assert (try take_ext_reply(mut frames, .Some(1u64))) is .Ok(.Some(_))
+    frames.pending.push_bytes(oversized.view_of())
+    frames.pending.push_str("\n{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n")
+    assert (try take_ext_reply(mut frames, .Some(2u64))) is .Err(.Protocol { .. })
+    assert (try take_ext_reply(mut frames, .Some(2u64))) is .Ok(.Some(_))
+}
+
+test "Extension replies validate the complete JSON document and match the pending request" {
+    let frames = ExtFrames {}
+    for invalid in [
+        r#"{"jsonrpc":"2.0","method":"shutdown_requested"} {}"#,
+        r#"{"jsonrpc":"2.0","method":"shutdown_requested","params":[]}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":{}} trailing"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"bad":[1,]}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"result":{}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":[]}"#,
+        r#"{"jsonrpc":"2.0","id":2,"error":{"code":"bad","message":"x"}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":{},"error":null}"#,
+    ] {
+        frames.pending.push_str("$invalid\n")
+        assert (try take_ext_reply(mut frames, .Some(2u64))) is .Err(.Protocol { .. })
+        assert !frames.saw_shutdown
+    }
+    frames.pending.push_str(r#"{"jsonrpc":"2.0","method":"shutdown_requested","params":{}}"#)
+    frames.pending.push_byte('\n')
+    frames.pending.push_str(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#)
+    frames.pending.push_byte('\n')
+    frames.pending.push_str(r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"hook failed"}}"#)
+    frames.pending.push_byte('\n')
+    assert (try take_ext_reply(mut frames, .Some(2u64))) == .Err(.RpcError { code: -32603, message: "hook failed" })
+    assert frames.saw_shutdown
+}
+
+test "Bun sidecar rejects invalid request frames and serves the next request" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("extwire") else { assert false; return }
+        defer { let _ = (try tmp.close()).ok() }
+        let root = tmp.path()
+        let script = "$root/host.ts"
+        assert (try std.sys.Fs.write(script, std.bytes.of_str(PI_EXT_HOST_TS))).is_ok()
+        let .Ok(bun) = try find_bun_binary() else { assert false; return }
+        let cmd = std.sys.command(bun)
+        std.sys.arg(mut cmd, "run")
+        std.sys.arg(mut cmd, script)
+        let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) else { assert false; return }
+        defer { child.abort() }
+        let input = std.bytes.Bytes.new()
+        input.push_str("null\n{} {}\n")
+        input.push_byte(0xffu8)
+        input.push_byte('\n')
+        let oversized = Vec.filled<u8>(MAX_EXT_FRAME_BYTES + 1u64, ' ')
+        input.push_bytes(oversized.view_of())
+        input.push_byte('\n')
+        assert (try child.write_all(input.view_of())).is_ok()
+        let frames = ExtFrames {}
+        for code in [-32600i64, -32700i64, -32700i64, -32700i64] {
+            let line = ""
+            loop {
+                if (try take_ext_line(mut frames)).ok() is .Some(.Some(frame)) {
+                    line = frame
+                    break
+                }
+                if (try read_ext_stdout(mut child, mut frames.pending, DEFAULT_EXT_TIMEOUT_NS)) != .Ok(true) {
+                    assert false
+                    return
+                }
+            }
+            let bytes: [u8] = line
+            let .Some(cur) = ext_json_object(bytes) else { assert false; return }
+            assert (try check_ext_rpc_error(cur)) is .Err(.RpcError { code: value, .. }) && value == code
+        }
+        assert (try exchange_ext_rpc(mut child, mut frames, 1u64, "set_active_tools", "{\n\"tools\":[\"é\"]\n}", DEFAULT_EXT_TIMEOUT_NS)) is .Ok(reply)
+            && reply.contains("é")
+    }
+}
+
+test "Hung extension hook closes its RPC transport and shutdown reaps the worker" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("exthook") else { assert false; return }
+        defer { let _ = (try tmp.close()).ok() }
+        let dir = tmp.path()
+        let ext = "$dir/hung.ts"
+        let source = "export default pi => pi.on('input', () => new Promise(() => {}));"
+        assert (try std.sys.Fs.write(ext, std.bytes.of_str(source))).is_ok()
+        let .Ok(host) = try ExtensionHost.start(dir) else { assert false; return }
+        let pid = host.child.pid()
+        let start_ticks: Option<u64> = try marrow.sys.proc_start_ticks(pid)
+        let loaded = try host.load([ext], dir, "$dir/config")
+        host.timeout_ns = 100_000_000u64
+        let hook = try host.emit_event("input", r#"{"text":"hello"}"#)
+        let later = try host.get_active_tools()
+        let report = host.shutdown_with_options(ExtShutdownOptions { from_signal: true })
+        assert loaded is .Ok(value) && value.errors.is_empty()
+        assert hook == .Err(.Timeout)
+        assert later is .Err(.Offline { .. })
+        assert report.timed_out
+        let .Some(original_ticks) = start_ticks else { assert false; return }
+        let current_ticks = try marrow.sys.proc_start_ticks(pid)
+        // The original start time is visible in procfs even for an unreaped zombie.
+        assert current_ticks is .Err(.Errno { code: 2 }) ||
+            (current_ticks is .Ok(ticks) && ticks != original_ticks)
+    }
+}
+
+test "Manifest discovery refuses oversized invalid and linked metadata while retaining valid siblings" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("extmeta") else { assert false; return }
+        defer { let _ = (try tmp.close()).ok() }
+        let dir = tmp.path()
+        let root = "$dir/pkg"
+        let pkg = "$root/package.json"
+        let sibling = "$root/index.ts"
+        let manifest = r#"{"pi":{"extensions":["other.ts"]}}"#
+        assert (try std.sys.Fs.make_dir_all(root)).is_ok()
+        assert (try std.sys.Fs.write(sibling, std.bytes.of_str("export default () => {}"))).is_ok()
+        assert (try std.sys.Fs.write("$root/other.ts", std.bytes.of_str("export default () => {}"))).is_ok()
+        let .Ok(host) = try ExtensionHost.start(root) else { assert false; return }
+        defer { host.shutdown() }
+        for content in [
+            std.bytes.of_str("$manifest {}"),
+            Vec.filled<u8>(MAX_EXT_METADATA_BYTES + 1u64, ' '),
+            [0xffu8],
+        ] {
+            assert (try std.sys.Fs.write(pkg, content)).is_ok()
+            let paths = discover_extension_paths("", root, [root.clone()], ExtensionDiscoveryOptions { no_extensions: true })
+            assert paths == [pkg.clone(), sibling.clone()]
+            assert (try host.load(paths, root, "$dir/config")) is .Ok(loaded)
+                && loaded.extensions.len() == 1u64 && loaded.errors.len() == 1u64
+        }
+        assert (try std.sys.Fs.remove(pkg)).is_ok()
+        assert (try std.sys.Fs.write("$dir/other.json", std.bytes.of_str(manifest))).is_ok()
+        assert test_symlink("$dir/other.json", pkg)
+        assert read_manifest_resource_list(root, "extensions").is_empty()
+        assert (try host.load([pkg.clone()], root, "$dir/config")) is .Ok(loaded)
+            && loaded.errors.len() == 1u64
+    }
+}
+
+test "Manifest entries stay within the package after canonical path resolution" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("extpath") else { assert false; return }
+        defer { let _ = (try tmp.close()).ok() }
+        let dir = tmp.path()
+        let root = "$dir/pkg"
+        assert (try std.sys.Fs.make_dir_all(root)).is_ok()
+        for file in ["$dir/other.ts", "$root/valid.ts"] {
+            assert (try std.sys.Fs.write(file, std.bytes.of_str("export default () => {}"))).is_ok()
+        }
+        assert test_symlink("$dir/other.ts", "$root/alias.ts")
+        let json = "{\"pi\":{\"extensions\":[\"../other.ts\",\"$dir/other.ts\",\"alias.ts\",\"valid.ts\"]}}"
+        assert (try std.sys.Fs.write("$root/package.json", std.bytes.of_str(json))).is_ok()
+        assert read_manifest_resource_list(root, "extensions") == ["$root/valid.ts"]
+        assert discover_extension_paths("", root, [root.clone()], ExtensionDiscoveryOptions { no_extensions: true }) == ["$root/valid.ts"]
+    }
+}
+
+test "Extension package URLs and npm path names reject ambiguous transports and traversal" {
+    for source in [
+        "https://forge.example/org/repo?token=value",
+        "https://forge.example/org/repo#fragment",
+        "ssh://user%zz@forge.example:2222/org/repo",
+        "git:forge.example/org/repo@ab\u{0000}cd",
+    ] {
+        assert parse_package_source(source).kind == "invalid"
+    }
+    for url in [
+        "file://user@localhost/tmp/a",
+        "file://localhost:80/tmp/a",
+        "file:///tmp\\a",
+        "file:///tmp/a b",
+    ] {
+        assert file_url_path(url, .Posix).is_none()
+    }
+    for spec in ["npm:/tmp/ext", "npm:@scope/..", "npm:scope/name", "npm:.."] {
+        assert resolve_temp_package_install_path(spec, "/agent").is_err()
+    }
+    assert resolve_temp_package_install_path("npm:@scope/name@next", "/agent").is_ok()
+}
+
+test "Extension script materialization refuses a linked cache directory and replaces a linked script" {
+    provide { std.sys.Host } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("extcache") else { assert false; return }
+        defer { let _ = (try tmp.close()).ok() }
+        let dir = tmp.path()
+        let cache = "$dir/marrow"
+        let script = "$cache/$PI_EXT_HOST_FILENAME"
+        let target = "$dir/elsewhere"
+        assert (try std.sys.Fs.make_dir_all(target)).is_ok()
+        assert test_symlink(target, cache)
+        let env: Map<str, str> = Map.new()
+        env.insert("XDG_CACHE_HOME", dir.clone())
+        provide { LeEnv(env.clone()) } {
+            assert (try materialize_host_script()) is .Err(.Io { .. })
+        }
+        assert (try std.sys.Fs.remove(cache)).is_ok()
+        assert (try std.sys.Fs.make_dir_all(cache)).is_ok()
+        let original = "$target/script"
+        assert (try std.sys.Fs.write(original, std.bytes.of_str("unchanged"))).is_ok()
+        assert test_symlink(original, script)
+        provide { LeEnv(env) } {
+            assert (try materialize_host_script()) == .Ok(script.clone())
+        }
+        let original_text: Option<str> = try std.sys.Fs.read_text(original)
+        let script_text: Option<str> = try std.sys.Fs.read_text(script)
+        assert original_text == .Some("unchanged")
+        assert script_text == .Some(PI_EXT_HOST_TS.clone())
+    }
+}
+
+test "Bun extensions preserve import-like data and reap an already cancelled exec" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("extpeer") else { assert false; return }
+        defer { let _ = (try tmp.close()).ok() }
+        let dir = tmp.path()
+        let ext = "$dir/example.ts"
+        let source = r#"
+export default (pi) => {
+  pi.registerCommand("cancelled", {
+    handler: async (_args, ctx) => {
+      const cancel = new AbortController();
+      cancel.abort();
+      const result = await pi.exec("sleep", ["60"], { signal: cancel.signal });
+      ctx.ui.notify(`import * from "@mariozechner/pi-ai" ${result.killed}`, "info");
+    }
+  });
+};
+"#
+        assert (try std.sys.Fs.write(ext, std.bytes.of_str(source))).is_ok()
+        let .Ok(host) = try ExtensionHost.start(dir) else { assert false; return }
+        defer { host.shutdown() }
+        assert (try host.load([ext], dir, "$dir/config")) is .Ok(loaded) && loaded.errors.is_empty()
+        let .Ok(reply) = try host.exec_command("cancelled", "", ExtCallOptions { has_ui: true }) else { assert false; return }
+        assert reply.error.is_none() && reply.notifications.len() == 1u64
+        assert reply.notifications[0].message == r#"import * from "@mariozechner/pi-ai" true"#
+    }
+}
+
+test "Missing Bun peer imports resolve without modifying import-like string data" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi } {
+        let .Ok(tmp) = try std.r#test.TempDir.with_prefix("extshim") else { assert false; return }
+        defer { let _ = (try tmp.close()).ok() }
+        let dir = tmp.path()
+        let ext = "$dir/peer.ts"
+        let source = r#"
+import { __mitoPeerShim } from "@mariozechner/pi-ai";
+import { __mitoPeerShim as modelsShim } from "@mariozechner/pi-ai/models";
+export default (pi) => pi.registerCommand("peer", {
+  handler: (_args, ctx) => {
+    ctx.ui.notify(__mitoPeerShim, "info");
+    ctx.ui.notify(modelsShim, "info");
+    ctx.ui.notify('from "@mariozechner/pi-ai"', "info");
+  }
+});
+"#
+        assert (try std.sys.Fs.write(ext, std.bytes.of_str(source))).is_ok()
+        let .Ok(host) = try ExtensionHost.start(dir) else { assert false; return }
+        defer { host.shutdown() }
+        assert (try host.load([ext], dir, "$dir/config")) is .Ok(loaded) && loaded.errors.is_empty()
+        let .Ok(reply) = try host.exec_command("peer", "", ExtCallOptions { has_ui: true }) else { assert false; return }
+        assert reply.error.is_none() && reply.notifications.len() == 3u64
+        assert reply.notifications[0].message == "@mariozechner/pi-ai"
+        assert reply.notifications[1].message == "@earendil-works/pi-ai/models"
+        assert reply.notifications[2].message == r#"from "@mariozechner/pi-ai""#
+    }
+}

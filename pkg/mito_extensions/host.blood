@@ -249,8 +249,7 @@ priv fn ext_j_kind(c: std.json.Cursor) -> std.json.Kind {
 }
 
 priv fn ext_j_str(c: std.json.Cursor) -> Option<str> {
-    let ds = marrow.ribo_core.decode_json_str(c) ?? return .None
-    .Some(ds.text)
+    (try c.as_str()).ok()
 }
 
 priv fn ext_j_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> from { c } {
@@ -392,7 +391,6 @@ priv fn push_unique_path(mut out: Vec<str>, candidate: str) -> () needs { std.sy
 priv fn invalid_extension_manifest(dir: str) -> Option<str> needs { std.sys.Fs } {
     let flavor = std.path.host_flavor()
     let pkg_json = std.path.join_in(flavor, dir, "package.json")
-    if !((try std.sys.Fs.exists(pkg_json)).ok() ?? false) { return .None }
     if invalid_package_manifest(pkg_json) { return .Some(pkg_json) }
     .None
 }
@@ -406,7 +404,7 @@ priv fn resolve_extension_dir_entries(dir: str) -> Vec<str> needs { std.sys.Fs }
         // manifest (which also supports globs) is resolved by the package manager.
         if read_manifest_raw_entries(dir, "extensions") is .Some(paths) {
             for raw in paths {
-                let .Some(file) = resolve_package_relative(raw, dir) else { continue }
+                let .Some(file) = resolve_manifest_target(raw, dir) else { continue }
                 if effective_file_kind(file) == .Some(.File) { push_unique_path(mut entries, file) }
             }
             if !entries.is_empty() { return entries }
@@ -414,9 +412,9 @@ priv fn resolve_extension_dir_entries(dir: str) -> Vec<str> needs { std.sys.Fs }
     }
     let idx_ts = std.path.join_in(flavor, dir, "index.ts")
     let idx_js = std.path.join_in(flavor, dir, "index.js")
-    if (try std.sys.Fs.exists(idx_ts)).ok() ?? false {
+    if effective_file_kind(idx_ts) == .Some(.File) {
         push_unique_path(mut entries, idx_ts)
-    } else if (try std.sys.Fs.exists(idx_js)).ok() ?? false {
+    } else if effective_file_kind(idx_js) == .Some(.File) {
         push_unique_path(mut entries, idx_js)
     }
     entries
@@ -535,78 +533,159 @@ priv fn encode_ext_rpc_request(id: u64, method: str, params_json: str) -> str {
         w.field_str("method", method)
         write_raw_json_field(mut w, "params", params_json)
     }
-    w.finish()
+    let request = w.finish()
+    if !request.contains("\n") { return request }
+    let .Ok(doc) = try std.json.Doc.parse(request) else { return "" }
+    doc.encode()
 }
 
-priv fn is_shutdown_notification(line: str) -> bool {
-    if !line.contains("\"shutdown_requested\"") { return false }
-    let bytes = std.bytes.of_str(line)
-    let cur = std.json.Cursor.new(bytes)
-    if ext_j_kind(cur) != .Object { return false }
-    if ext_j_field(cur, "id").is_some() { return false }
-    ext_j_fstr(cur, "method") == .Some("shutdown_requested")
+priv const MAX_EXT_FRAME_BYTES: u64 = 16_777_216u64
+
+priv struct ExtFrames {
+    priv pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv scanned: u64 = 0u64
+    priv discarding: bool = false
+    priv saw_shutdown: bool = false
 }
 
-priv fn read_ext_ndjson_line_inner(
-    mut child: std.sys.IoChild,
-    mut rx_buf: str,
-    timeout_ns: u64,
-    mut saw_shutdown: bool
-) -> str needs { std.sys.Clock } fails { ExtError } {
-    let deadline = std.sys.Clock.now() + timeout_ns
-    loop {
-        if (try rx_buf.find("\n")).ok() is .Some(nl) {
-            let line = rx_buf[0u64..nl].trim().clone()
-            rx_buf = rx_buf[(nl + 1u64)..rx_buf.len()].clone()
-            if line.is_empty() { continue }
-            if is_shutdown_notification(line) {
-                saw_shutdown = true
-                continue
+priv fn take_ext_line(mut f: ExtFrames) -> Option<str> fails { ExtError } {
+    let data = f.pending.view_of()
+    let size = data.len()
+    let newline = std.bytes.find_byte(data, f.scanned, size, '\n')
+    if newline == size {
+        if f.discarding || size > MAX_EXT_FRAME_BYTES {
+            f.pending.clear()
+            f.scanned = 0u64
+            if !f.discarding {
+                f.discarding = true
+                fail .Protocol { detail: "Bun extension host frame exceeds $MAX_EXT_FRAME_BYTES bytes" }
             }
-            return line
+        } else {
+            f.scanned = size
         }
-        let now = std.sys.Clock.now()
-        if now >= deadline { fail .Timeout }
-        let rem = deadline - now
-        let chunk = std.bytes.Bytes.with_capacity(4096u64)
-        let .Ok(n) = try child.read_stdout_within(mut chunk, rem) else {
-            fail .Transport { detail: "Bun extension host stdout read failed" }
+        return .None
+    }
+
+    f.scanned = 0u64
+    let consumed = newline + 1u64
+    if f.discarding {
+        f.pending.consume(consumed)
+        f.discarding = false
+        return .Some("")
+    }
+    if newline > MAX_EXT_FRAME_BYTES {
+        f.pending.consume(consumed)
+        fail .Protocol { detail: "Bun extension host frame exceeds $MAX_EXT_FRAME_BYTES bytes" }
+    }
+    let decoded = try std.text.from_utf8_slice(data[0u64..newline])
+    f.pending.consume(consumed)
+    let .Ok(line) = decoded else {
+        fail .Protocol { detail: "Bun extension host frame contains invalid UTF-8" }
+    }
+    .Some(line)
+}
+
+priv fn ext_json_object(bytes: [u8]) -> Option<std.json.Cursor> from { bytes } {
+    let doc = std.json.Cursor.new(bytes)
+    let end = doc
+    if ext_j_kind(doc) != .Object || (try end.skip_value()).is_err() || !end.at_end() { return .None }
+    .Some(doc)
+}
+
+priv fn take_ext_reply(mut f: ExtFrames, expected_id: Option<u64>) -> Option<str> fails { ExtError } {
+    while take_ext_line(mut f)? is .Some(line) {
+        let bytes: [u8] = line
+        if std.json.skip_ws(bytes, 0u64) == bytes.len() { continue }
+        let .Some(cur) = ext_json_object(bytes) else {
+            fail .Protocol { detail: "Bun extension host emitted an invalid JSON object" }
         }
-        if n == 0u64 {
-            let err_chunk = std.bytes.Bytes.with_capacity(4096u64)
-            let stderr_snip = match try child.read_stderr_within(mut err_chunk, 100_000_000u64) {
-                .Ok(en) if en > 0u64 => {
-                    let s = ((try std.text.from_utf8_slice(err_chunk.view_of()[0..en])).ok() ?? "").trim()
-                    if s.is_empty() { "" } else { " (stderr: $s)" }
-                }
-                _ => ""
+        if ext_j_fstr(cur, "jsonrpc") != .Some("2.0") {
+            fail .Protocol { detail: "Bun extension host emitted an invalid JSON-RPC version" }
+        }
+        let id_field = (try cur.get_field("id")).ok() ?? .None
+        let result = (try cur.get_field("result")).ok() ?? .None
+        let error = (try cur.get_field("error")).ok() ?? .None
+        let method = (try cur.get_field("method")).ok() ?? .None
+        if id_field.is_none() && ext_j_fstr(cur, "method") == .Some("shutdown_requested")
+            && result.is_none() && error.is_none() {
+            if ((try cur.get_field("params")).ok() ?? .None) is .Some(params) && ext_j_kind(params) != .Object {
+                fail .Protocol { detail: "Bun extension host emitted a malformed shutdown notification" }
             }
-            fail .Transport { detail: "Bun extension host closed stdout unexpectedly$stderr_snip" }
+            f.saw_shutdown = true
+            continue
         }
-        let piece = (try std.text.from_utf8_slice(chunk.view_of()[0..n])).ok() ?? ""
-        rx_buf = "$rx_buf$piece"
+        let .Some(expected) = expected_id else { continue }
+        let id: Option<u64> = (try cur.opt_u64("id")).ok() ?? .None
+        if id is .Some(received) && received < expected { continue }
+        if id != .Some(expected) || method.is_some()
+            || result.is_some() == error.is_some() {
+            fail .Protocol { detail: "Bun extension host emitted an invalid or mismatched JSON-RPC reply" }
+        }
+        if result is .Some(value) && ext_j_kind(value) != .Object {
+            fail .Protocol { detail: "Bun extension host result is not an object" }
+        }
+        check_ext_rpc_error(cur)?
+        return .Some(line)
+    }
+    .None
+}
+
+priv fn read_ext_stdout(
+    mut child: std.sys.IoChild, mut into: std.bytes.Bytes, timeout_ns: u64
+) -> bool fails { ExtError } {
+    match try child.read_stdout_within(mut into, timeout_ns) {
+        .Ok(n) if n > 0u64 => true
+        .Ok(_) => fail .Transport { detail: "Bun extension host closed stdout unexpectedly" }
+        .Err(e) if e.kind == .TimedOut || e.kind == .WouldBlock => false
+        .Err(e) if e.kind == .Other { code: std.os.EINTR } => fail .Timeout
+        .Err(_) => fail .Transport { detail: "Bun extension host stdout read failed" }
     }
 }
 
-priv fn read_ext_ndjson_line(
-    mut child: std.sys.IoChild,
-    mut rx_buf: str,
-    timeout_ns: u64
+priv fn ext_rpc_remaining(started: u64, timeout_ns: u64) -> u64 needs { std.sys.Clock } fails { ExtError } {
+    let now = std.sys.Clock.now()
+    let elapsed = if now >= started { now - started } else { 0u64 }
+    if elapsed >= timeout_ns { fail .Timeout }
+    timeout_ns - elapsed
+}
+
+priv fn exchange_ext_rpc(
+    mut child: std.sys.IoChild, mut frames: ExtFrames,
+    id: u64, method: str, params_json: str, timeout_ns: u64
 ) -> str needs { std.sys.Clock } fails { ExtError } {
-    let ignored = false
-    read_ext_ndjson_line_inner(mut child, mut rx_buf, timeout_ns, mut ignored)?
+    let started = std.sys.Clock.now()
+    let req = encode_ext_rpc_request(id, method, params_json)
+    if req.is_empty() { fail .Protocol { detail: "invalid extension host request" } }
+    if req.len() > MAX_EXT_FRAME_BYTES { fail .Protocol { detail: "Bun extension host request exceeds the frame limit" } }
+    let bytes = std.bytes.of_str("$req\n")
+    let sent = 0u64
+    while sent < bytes.len() {
+        let remaining = ext_rpc_remaining(started, timeout_ns)?
+        match try child.write_some(bytes.view_of()[sent..bytes.len()]) {
+            .Ok(n) => sent += n
+            .Err(e) if e.kind == .WouldBlock => {
+                let _ = read_ext_stdout(mut child, mut frames.pending, std.num.min(remaining, 1_000_000u64))?
+                if frames.pending.len() > MAX_EXT_FRAME_BYTES {
+                    fail .Transport { detail: "Bun extension host exceeded the receive buffer while writing $method" }
+                }
+            }
+            .Err(_) => fail .Transport { detail: "failed to write $method to Bun extension host" }
+        }
+    }
+    loop {
+        let remaining = ext_rpc_remaining(started, timeout_ns)?
+        if take_ext_reply(mut frames, .Some(id))? is .Some(line) { return line }
+        if !read_ext_stdout(mut child, mut frames.pending, remaining)? { fail .Timeout }
+    }
 }
 
 priv fn check_ext_rpc_error(cur: std.json.Cursor) -> () fails { ExtError } {
-    if ext_j_field(cur, "error") is .Some(ev) && ext_j_kind(ev) == .Object {
-        let code: i64 = if ext_j_field(ev, "code") is .Some(cv) && ext_j_kind(cv) == .Number {
-            (try cv.as_i64()).ok() ?? -32603
-        } else {
-            -32603
-        }
-        let msg = ext_j_fstr(ev, "message") ?? "Extension host JSON-RPC error"
-        fail .RpcError { code, message: msg }
+    let .Some(error) = (try cur.get_field("error")).ok() ?? .None else { return }
+    let code: Option<i64> = (try error.opt_i64("code")).ok() ?? .None
+    if code is .Some(value) && ext_j_fstr(error, "message") is .Some(message) {
+        fail .RpcError { code: value, message }
     }
+    fail .Protocol { detail: "Bun extension host emitted a malformed JSON-RPC error" }
 }
 
 priv fn parse_notifications(arr_cur: std.json.Cursor) -> Vec<ExtNotification> {
@@ -1178,13 +1257,12 @@ priv fn parse_emit_event_result(json_line: str) -> ExtEventResult fails { ExtErr
 /// Persistent Bun extension-host sidecar managed via newline-delimited JSON-RPC over stdio.
 pub linear struct ExtensionHost {
     priv child: std.sys.IoChild
-    priv pgid: u32
     priv next_id: u64
-    priv rx_buf: str
+    priv frames: ExtFrames
+    priv offline: bool
     priv timeout_ns: u64
     priv loaded: ExtensionLoadResult
     priv startup_notes: Vec<ExtensionChangelogUpdate>
-    priv shutdown_requested: bool
 }
 
 /// Spawns the Bun extension sidecar (`bun run <cache>/mito-ext-host.ts`) in its own process group.
@@ -1202,19 +1280,20 @@ pub fn ExtensionHost.start(
     }
     let opts = std.sys.SpawnOptions.piped()
     opts.own_group = true
+    // The stdlib buffers the other captured pipe while reading stdout.
+    // Keep extension console output out of both the protocol and that buffer.
+    opts.stderr = .Null
     let .Ok(child) = try std.sys.spawn_io(cmd, opts) else {
         fail .SpawnFailed { detail: "failed to spawn Bun extension host ($bun_path run $script_path)" }
     }
-    let pgid = child.pid()
     ExtensionHost {
         child,
-        pgid,
         next_id: 1u64,
-        rx_buf: "",
+        frames: ExtFrames {},
+        offline: false,
         timeout_ns,
         loaded: ExtensionLoadResult {},
         startup_notes: [],
-        shutdown_requested: false,
     }
 }
 
@@ -1224,62 +1303,35 @@ priv fn ExtensionHost.call_rpc(
     params_json: str,
     timeout_ns: u64
 ) -> str needs { std.sys.Clock } fails { ExtError } {
+    if h.offline { fail .Offline { detail: "Bun extension host transport is closed" } }
     let id = h.next_id
     h.next_id = id + 1u64
-    let req = encode_ext_rpc_request(id, method, params_json)
-    let .Ok(_) = try h.child.write_all(std.bytes.of_str("$req\n").view_of()) else {
-        fail .Transport { detail: "failed to write $method to Bun extension host" }
+    match try exchange_ext_rpc(mut h.child, mut h.frames, id, method, params_json, timeout_ns) {
+        .Ok(line) => line
+        .Err(e) => {
+            // A timed-out hook may still be running in the serial Bun dispatch loop.
+            // Stop issuing requests on that pipe and let the owner reap it on shutdown.
+            if e is .Timeout || e is .Transport { h.offline = true }
+            fail e
+        }
     }
-    let saw_shutdown = h.shutdown_requested
-    let line = read_ext_ndjson_line_inner(mut h.child, mut h.rx_buf, timeout_ns, mut saw_shutdown)?
-    h.shutdown_requested = saw_shutdown
-    line
 }
 
 /// Returns whether an extension has requested shutdown via `ctx.shutdown()`.
 pub fn ExtensionHost.is_shutdown_requested(h: ExtensionHost) -> bool {
-    h.shutdown_requested
+    h.frames.saw_shutdown
 }
 
-/// Non-blockingly drains unsolicited `shutdown_requested` notifications from the Bun sidecar
-/// pipe without issuing an RPC round-trip (preserving any partial or non-notification lines).
+/// Polls for unsolicited shutdown notifications, with a fixed amount of I/O per call.
 pub fn ExtensionHost.poll_shutdown_requested(mut h: ExtensionHost) -> bool needs { std.sys.Clock } {
-    if h.shutdown_requested {
-        return true
+    let started = std.sys.Clock.now()
+    for _ in 0u64..8u64 {
+        if (try take_ext_reply(mut h.frames, .None)).is_err() { continue }
+        if h.frames.saw_shutdown || h.offline { break }
+        let .Ok(remaining) = try ext_rpc_remaining(started, 1_000_000u64) else { break }
+        if !((try read_ext_stdout(mut h.child, mut h.frames.pending, remaining)).ok() ?? false) { break }
     }
-    let chunk = std.bytes.Bytes.with_capacity(4096u64)
-    loop {
-        chunk.clear()
-        match try h.child.read_stdout_within(mut chunk, 1_000_000u64) {
-            .Ok(0u64) => break
-            .Ok(n) => {
-                let piece = (try std.text.from_utf8_slice(chunk.view_of()[0..n])).ok() ?? ""
-                h.rx_buf = "${h.rx_buf}$piece"
-            }
-            .Err(_) => break
-        }
-    }
-    let kept = std.bytes.Bytes.new()
-    let rem = h.rx_buf.clone()
-    loop {
-        if (try rem.find("\n")).ok() is .Some(nl) {
-            let line = rem[0u64..nl].trim().clone()
-            rem = rem[(nl + 1u64)..rem.len()].clone()
-            if line.is_empty() { continue }
-            if is_shutdown_notification(line) {
-                h.shutdown_requested = true
-                continue
-            }
-            kept.push_str("$line\n")
-            continue
-        }
-        break
-    }
-    if !rem.is_empty() {
-        kept.push_str(rem)
-    }
-    h.rx_buf = (try std.text.from_utf8_slice(kept.view_of())).ok() ?? ""
-    h.shutdown_requested
+    h.frames.saw_shutdown
 }
 
 priv fn ExtensionHost.load_inner(
@@ -1587,7 +1639,7 @@ pub fn ExtensionHost.exec_command(
     let line = h.call_rpc("exec_command", w.finish(), h.timeout_ns)?
     let res = parse_exec_command_result(line)?
     if res.shutdown_requested {
-        h.shutdown_requested = true
+        h.frames.saw_shutdown = true
     }
     if !res.tools.is_empty() {
         h.loaded.tools = res.tools.clone()
@@ -1652,7 +1704,7 @@ pub fn ExtensionHost.emit_event(
         h.startup_notes.clear()
     }
     if res.shutdown_requested {
-        h.shutdown_requested = true
+        h.frames.saw_shutdown = true
     }
     if !res.tools.is_empty() {
         h.loaded.tools = res.tools.clone()
@@ -2312,59 +2364,36 @@ pub fn ExtensionHost.shutdown_with_options(
 ) -> ExtShutdownReport
     needs { std.sys.Process, std.sys.Clock, marrow.sys.PiSysFfi }
 {
-    let ExtensionHost { child, pgid, next_id, rx_buf, .. } = move h
+    let ExtensionHost { child, next_id, frames, offline, .. } = move h
     let report = ExtShutdownReport {}
     if options.already_shutting_down {
         report.skipped_reentrant = true
-        child.close_stdin()
-        let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGTERM)).ok()
-        let _ = (try child.wait_within(250_000_000u64)).ok()
-        let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGKILL)).ok()
-        let _ = (try child.wait()).ok()
+        child.abort()
         return report
     }
-    let deadline_ns = if options.cleanup_timeout_ns > 0u64 {
-        options.cleanup_timeout_ns
+    let wait_ns = if options.cleanup_timeout_ns > 0u64 {
+        std.num.min(options.cleanup_timeout_ns, 1_500_000_000u64)
     } else {
         1_500_000_000u64
     }
-    let wait_ns = if deadline_ns < 1_500_000_000u64 { deadline_ns } else { 1_500_000_000u64 }
 
-    if options.from_signal {
-        let req = encode_ext_rpc_request(next_id, "shutdown", "{}")
-        if (try child.write_all(std.bytes.of_str("$req\n").view_of())).is_ok() {
-            if (try read_ext_ndjson_line(mut child, mut rx_buf, wait_ns)).is_err() {
-                report.timed_out = true
-            }
-        }
-        report.order.push("dispose")
+    if !options.from_signal {
         report.order.push("drainInput")
         report.order.push("stop")
-    } else {
-        report.order.push("drainInput")
-        report.order.push("stop")
-        let req = encode_ext_rpc_request(next_id, "shutdown", "{}")
-        if (try child.write_all(std.bytes.of_str("$req\n").view_of())).is_ok() {
-            if (try read_ext_ndjson_line(mut child, mut rx_buf, wait_ns)).is_err() {
-                report.timed_out = true
-            }
-        }
-        report.order.push("dispose")
         report.resume_hint = format_shutdown_resume_hint(options)
     }
-
-    child.close_stdin()
-    if ((try child.wait_within(500_000_000u64)).ok() ?? .None) is .Some(_) {
-        let _ = (try child.wait()).ok()
-        return report
+    report.timed_out = offline
+    if !offline {
+        report.timed_out = (try exchange_ext_rpc(mut child, mut frames, next_id, "shutdown", "{}", wait_ns)).is_err()
     }
-    let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGTERM)).ok()
-    if ((try child.wait_within(500_000_000u64)).ok() ?? .None) is .Some(_) {
-        let _ = (try child.wait()).ok()
-        return report
+    report.order.push("dispose")
+    if options.from_signal {
+        report.order.push("drainInput")
+        report.order.push("stop")
     }
-    let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGKILL)).ok()
-    let _ = (try child.wait()).ok()
+    // The shutdown reply comes after extension disposal. Abort closes all pipes
+    // and terminates remaining group members before reaping the leader.
+    child.abort()
     report
 }
 
