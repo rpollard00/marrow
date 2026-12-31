@@ -135,24 +135,38 @@ priv fn close_transport(move transport: TunnelTransport) -> () needs { std.sys.N
     }
 }
 
-priv fn transport_write_all(transport: TunnelTransport, data: [u8]) -> ()
+priv fn transport_write_all(transport: TunnelTransport, data: [u8], deadline: Option<u64> = .None) -> ()
     needs { std.sys.Net, http.Tls }
     fails { RadiusError }
 {
     if data.is_empty() { return }
     match transport {
         .Plain { fd } => {
-            let _ = (try std.sys.Net.send(fd, data)).ok() ?? fail .Network {
-                detail: "tunnel TCP send failed"
+            let sent = if deadline is .Some(until) {
+                try radius_send_before(fd, data, until)
+            } else {
+                try std.sys.Net.send(fd, data)
+            }
+            match sent {
+                .Ok(_) => ()
+                .Err(error) if error.kind == .TimedOut && deadline.is_some() => fail .Network {
+                    detail: RADIUS_UPGRADE_TIMEOUT_DETAIL
+                }
+                .Err(_) => fail .Network { detail: "tunnel TCP send failed" }
             }
         }
         .Tls { stream } => {
             let off: u64 = 0u64
             while off < data.len() {
+                let timeout = if deadline is .Some(until) {
+                    let now = std.perf.now_ns()
+                    if now >= until { fail .Network { detail: RADIUS_UPGRADE_TIMEOUT_DETAIL } }
+                    until - now
+                } else { TLS_IO_TIMEOUT_NS }
                 let wrote = (try http.Tls.write_some_within(
                     stream,
                     data[off..data.len()],
-                    .Some(TLS_IO_TIMEOUT_NS)
+                    .Some(timeout)
                 )).ok() ?? fail .Network { detail: "tunnel TLS write failed" }
                 match wrote {
                     .Some(n) => {
@@ -161,7 +175,9 @@ priv fn transport_write_all(transport: TunnelTransport, data: [u8]) -> ()
                         }
                         off += n
                     }
-                    .None => fail .Network { detail: "tunnel TLS write timed out" }
+                    .None => fail .Network {
+                        detail: if deadline.is_some() { RADIUS_UPGRADE_TIMEOUT_DETAIL } else { "tunnel TLS write timed out" }
+                    }
                 }
             }
         }
@@ -218,19 +234,20 @@ priv fn validate_tunnel_config(config: RadiusConfig) -> std.url.Url fails { Radi
     url
 }
 
-priv fn flush_tunnel_ws(transport: TunnelTransport, mut ws: http.WsClient) -> ()
+priv fn flush_tunnel_ws(transport: TunnelTransport, mut ws: http.WsClient, deadline: Option<u64> = .None) -> ()
     needs { std.sys.Net, http.Tls }
     fails { RadiusError }
 {
     let n = ws.tx_view().len()
-    transport_write_all(transport, ws.tx_view())?
+    transport_write_all(transport, ws.tx_view(), deadline)?
     ws.consume_tx(n)
 }
 
 priv fn perform_ws_upgrade(
     transport: TunnelTransport,
     config: RadiusConfig,
-    host_header: str
+    host_header: str,
+    deadline: u64
 ) -> (http.WsClient, std.bytes.Bytes)
     needs { std.sys.Net, http.Tls, marrow.sys.PiSysFfi }
     fails { RadiusError }
@@ -255,7 +272,10 @@ priv fn perform_ws_upgrade(
         .Err(e) => fail .Protocol { detail: "$e" }
     }
 
-    flush_tunnel_ws(transport, mut ws)?
+    if transport is .Plain { fd } && (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+        fail .Network { detail: "tunnel TCP upgrade setup failed" }
+    }
+    flush_tunnel_ws(transport, mut ws, .Some(deadline))?
 
     let rx = std.bytes.Bytes.with_capacity(2048u64)
     let scan: u64 = 0u64
@@ -270,7 +290,27 @@ priv fn perform_ws_upgrade(
         if rx.len() >= MAX_UPGRADE_HEAD_BYTES {
             fail .Protocol { detail: "WebSocket upgrade response head exceeds limit" }
         }
-        let n = transport_read_some(transport, mut rx, MAX_UPGRADE_HEAD_BYTES - rx.len())?
+        let remaining = MAX_UPGRADE_HEAD_BYTES - rx.len()
+        let n = match transport {
+            .Plain { fd } => {
+                let received = (try radius_recv_before(fd, mut rx, remaining, deadline)).ok() ?? fail .Network {
+                    detail: "tunnel TCP recv failed"
+                }
+                received ?? fail .Network { detail: RADIUS_UPGRADE_TIMEOUT_DETAIL }
+            }
+            .Tls { stream } => {
+                let now = std.perf.now_ns()
+                if now >= deadline {
+                    fail .Network { detail: RADIUS_UPGRADE_TIMEOUT_DETAIL }
+                }
+                let received = (try http.Tls.read_within(stream, remaining, .Some(deadline - now))).ok() ?? fail .Network {
+                    detail: "tunnel TLS read failed"
+                }
+                let chunk = received ?? fail .Network { detail: RADIUS_UPGRADE_TIMEOUT_DETAIL }
+                rx.push_bytes(chunk.view_of())
+                chunk.len()
+            }
+        }
         if n == 0u64 {
             fail .Network { detail: "EOF before WebSocket 101 response head" }
         }
@@ -290,6 +330,9 @@ priv fn perform_ws_upgrade(
     }
 
     consume_prefix(mut rx, head_end)
+    if transport is .Plain { fd } && (try std.sys.Net.set_nonblocking(fd, false)).is_err() {
+        fail .Network { detail: "tunnel TCP upgrade cleanup failed" }
+    }
     (ws, rx)
 }
 
@@ -371,7 +414,8 @@ pub fn RadiusTunnelClient.connect(config: RadiusConfig) -> RadiusTunnelClient
         TunnelTransport.Plain { fd }
     }
 
-    match try perform_ws_upgrade(transport, config, host_header) {
+    let deadline = std.perf.now_ns() + RADIUS_UPGRADE_TIMEOUT_NS
+    match try perform_ws_upgrade(transport, config, host_header, deadline) {
         .Ok((ws, rx)) => RadiusTunnelClient {
             config: config.clone(),
             transport,

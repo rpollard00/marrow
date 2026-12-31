@@ -1,0 +1,312 @@
+namespace marrow.ribo_radius
+
+priv fn serve_client_frames(listener: std.os.Fd, stop: std.sync.WaitFlag) -> ()
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let deadline = std.perf.now_ns() + 2_000_000_000u64
+    let peer = poll_tunnel_fixture(stop, deadline) { try std.sys.Net.accept_nonblocking(listener) }?
+    defer std.sys.Net.close_quiet(move peer)
+    let request = std.bytes.Bytes.new()
+    let scanned = 0u64
+    let end = loop {
+        if (try http.scan_head(request.view_of(), mut scanned)) is .Ok(end) { break end }
+        if request.len() >= 16_384u64 {
+            fail std.sys.IoError { kind: .Other { code: 0 }, path: "client channel request too large" }
+        }
+        let got = poll_tunnel_fixture(stop, deadline) { try std.sys.Net.recv_upto(peer, mut request, 2048u64) }?
+        if got == 0u64 {
+            fail std.sys.IoError { kind: .Other { code: 0 }, path: "incomplete client channel request" }
+        }
+    }
+    let head = http.parse_head(request.view_of(), end) ?? fail std.sys.IoError { kind: .Other { code: 0 }, path: "client channel request" }
+    let key = http.header(request.view_of(), head, "sec-websocket-key") ?? fail std.sys.IoError { kind: .Other { code: 0 }, path: "client channel key" }
+    let key_text = http.text(request.view_of(), key.off.to_u64(), key.off.to_u64() + key.len.to_u64()) ?? fail std.sys.IoError {
+        kind: .Other { code: 0 }, path: "client channel key"
+    }
+    let accept = http.websocket_accept_key(key_text)
+    let response = std.bytes.Bytes.new()
+    response.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\nSec-WebSocket-Protocol: $CLIENT_SUBPROTOCOL\r\n\r\n")
+    response.push_bytes(http.ws_encode_frame(true, http.WS_OPCODE_BINARY, [0x01u8], .None).view_of())
+    response.push_bytes(http.ws_encode_frame(true, http.WS_OPCODE_BINARY, [0x02u8], .None).view_of())
+    response.push_bytes(http.ws_encode_frame(true, http.WS_OPCODE_TEXT, [0xffu8], .None).view_of())
+    std.sys.Net.send(peer, response.view_of())?
+    // Keep the socket open so the other end can send the pi-env head and the protocol-error Close.
+    let drain = std.bytes.Bytes.new()
+    while (poll_tunnel_fixture(stop, deadline) { try std.sys.Net.recv_upto(peer, mut drain, 2048u64) }?) > 0u64 {
+        drain.clear()
+    }
+}
+
+test "Radius client channel delivers completed binary frames before a subsequent protocol error" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.sys.PiSysFfi, http.DnsLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let stop = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move stop)
+        let (first, second, ending) = scope {
+            let peer = fork { serve_client_frames(listener, stop)? }
+            let logs: Vec<str> = []
+            let access = t_access("http://127.0.0.1:$port")
+            let channel = match try open_client_channel(.Some(access), t_catalog_id("1"), "deadbeef", false, mut logs) {
+                .Ok(ch) => ch
+                .Err(error) => {
+                    stop.notify_all()
+                    std.tasks.Task.cancel(move peer)
+                    fail error
+                }
+            }
+            let first = try channel.recv_binary()
+            let second = try channel.recv_binary()
+            let ending = try channel.recv_binary()
+            RadiusClientChannel.close(move channel)
+            std.tasks.Task.join(move peer)?
+            (first, second, ending)
+        }
+        assert first == .Ok([0x01u8])
+        assert second == .Ok([0x02u8])
+        assert ending is .Err(problem) && problem.details == "malformed WS frame"
+    }
+}
+
+test "Radius relay rejects a truncated ticket line and keeps other machine tickets distinct" {
+    provide { marrow.sys.PiSysFfi } {
+        let relay = RadiusRelay.new("relay.sock")
+        let first = relay.issue("worker", "one")?
+        let second = relay.issue("worker", "two")?
+        assert first != second
+        assert relay.authorize_line("${first.ticket} abcd") == .Err("error staleTarget\n")
+        assert relay.authorize_line("${first.ticket} abcd\n") == .Ok("worker")
+        assert relay.authorize_line("${second.ticket} abcd\n") == .Ok("worker")
+        relay.revoke("worker")
+        assert relay.closed_count == 2u64
+    }
+}
+
+test "Radius machine target is invalid once its server disappears from the listing" {
+    let svc = RadiusMachinesService.new("https://radius.example")
+    svc.signed_in = true
+    let id = "00000000-0000-4000-8000-000000000001"
+    let machine = "thing-$id"
+    svc.sync_listing(.Ok("{\"servers\":[{\"serverId\":\"$id\",\"name\":\"Box\",\"status\":\"online\"}]}"))
+    let target = svc.target_for(.ServerHolder, machine)?
+    svc.open_channel("open", target)?
+    svc.sync_listing(.Err(radius_problem("unreachable", "temporary error")))
+    assert svc.open_channel_count() == 1u64
+    svc.sync_listing(.Ok("{\"servers\":[]}"))
+    assert svc.open_channel_count() == 0u64
+    assert (try svc.open_channel("gone", target)) is .Err(problem) && problem.key == "staleTarget"
+}
+
+test "Radius device forwards are listed in port order after edits and removal" {
+    provide { marrow.sys.PiSysFfi } {
+        let carrier = DeviceForwardCarrier.new(.None)
+        let _ = carrier.set_state(true, true)
+        let opener = ForwardOpener.Person { person: "owner" }
+        let high = carrier.open(9000u16, .None, .None, opener)?
+        let low = carrier.open(3000u16, .None, .None, opener)?
+        let changed = carrier.set_public(high.forward, true)?
+        assert changed.is_public
+        let snapshot = carrier.read()
+        assert snapshot.forwards.len() == 2u64
+        assert snapshot.forwards[0].forward == low.forward
+        assert snapshot.forwards[1].forward == high.forward
+        carrier.close(low.forward)
+        assert carrier.read().forwards == [changed]
+    }
+}
+
+test "Radius kept removal stays pending while the account's effects are closed" {
+    let engine = KeptSyncEngine.new("tools", MCP_SERVER_KIND, MCP_KEY, MCP_NAME, "workspace")
+    engine.sign_in("https://radius.example", "bearer")
+    let .Made { thing } = engine.doc.place else { fail radius_problem("test", "kept thing was not made") }
+    let id = thing.clone()
+    engine.removal_held = true
+    engine.set_on(true, false)?
+    assert engine.doc.place == .Going { thing: id.clone() }
+    engine.apply_policy(.HeldClosed, .None, false)
+    engine.finish_held_removal()?
+    assert engine.has_thing(id)
+    engine.apply_policy(.Open, .None, false)
+    assert !engine.has_thing(id)
+    assert engine.doc.place == .None
+}
+
+test "Radius host tunnel times out a stalled upgrade before the peer closes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.sys.PiSysFfi, marrow.sys.OpenSslTls } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let stop = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move stop)
+        let result = scope {
+            let peer = fork {
+                let deadline = std.perf.now_ns() + 2_000_000_000u64
+                let socket = poll_tunnel_fixture(stop, deadline) { try std.sys.Net.accept_nonblocking(listener) }?
+                defer std.sys.Net.close_quiet(move socket)
+                std.sys.Net.send(socket, b"HTTP/1.1 101 Switching Protocols\r\n")?
+                let _ = stop.wait_timeout(700_000_000u64)
+                ()
+            }
+            let socket = match try std.sys.Net.connect(
+                std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 1, nsec: 0 })
+            ) {
+                .Ok(fd) => fd
+                .Err(error) => {
+                    stop.notify_all()
+                    std.tasks.Task.cancel(move peer)
+                    fail error
+                }
+            }
+            let cfg = RadiusConfig {
+                gateway_url: "http://127.0.0.1:$port",
+                server_id: t_catalog_id("1"),
+                host_secret: "local",
+                enabled: true,
+            }
+            let transport = TunnelTransport.Plain { fd: socket }
+            let upgraded = try perform_ws_upgrade(transport, cfg, "127.0.0.1:$port", std.perf.now_ns() + 100_000_000u64)
+            stop.notify_all()
+            close_transport(move transport)
+            std.tasks.Task.join(move peer)?
+            upgraded
+        }
+        assert result is .Err(.Network { detail }) && detail == "WebSocket upgrade timed out"
+    }
+}
+
+test "Radius relay accepts a complete ticket line followed by non-UTF-8 protocol bytes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.sys.PiSysFfi } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+        defer std.sys.Net.close_quiet(move client)
+        let relay = RadiusRelay.new("relay.sock")
+        let target = relay.issue("worker", "one")?
+        let payload = std.bytes.Bytes.new()
+        payload.push_str("${target.ticket} abcd\n")
+        payload.push_byte(0xffu8)
+        std.sys.Net.send(client, payload.view_of())?
+        std.sys.Net.shutdown_write(client)?
+        // Connect and half-close first, so neither accept nor read waits on another task.
+        assert relay_serve_one_line(listener, mut relay, .None)? == "ok\n"
+        assert !relay.is_holder_active("worker")
+    }
+}
+
+test "Radius relay times out with no incoming client" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let relay = RadiusRelay.new("relay.sock")
+        let start = std.sys.Clock.now()
+        let result = try relay_serve_one_line(listener, mut relay, .None)
+        let elapsed = std.sys.Clock.now() - start
+        assert result is .Err(error) && error.kind == .TimedOut
+        assert elapsed >= RADIUS_UPGRADE_TIMEOUT_NS
+        assert elapsed < RADIUS_UPGRADE_TIMEOUT_NS + 2_000_000_000u64
+    }
+}
+
+// Larger than the loopback send window while a peer is withholding reads.
+priv const BACKPRESSURE_SECRET_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+
+priv fn upgrade_backpressure_secret() -> str fails { std.Malformed } {
+    std.text.from_utf8(Vec.filled(BACKPRESSURE_SECRET_BYTES, 0x61u8))?
+}
+
+test "Radius host tunnel times out writing an upgrade to a peer that never reads" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.sys.PiSysFfi, marrow.sys.OpenSslTls } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let cfg = RadiusConfig {
+            gateway_url: "http://127.0.0.1:$port",
+            server_id: t_catalog_id("1"),
+            host_secret: upgrade_backpressure_secret()?,
+            enabled: true,
+        }
+        let socket = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+        let transport = TunnelTransport.Plain { fd: socket }
+        defer close_transport(move transport)
+        let stop = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move stop)
+        let (result, elapsed) = scope {
+            let peer = fork {
+                let deadline = std.sys.Clock.now() + 2_000_000_000u64
+                let accepted = poll_tunnel_fixture(stop, deadline) { try std.sys.Net.accept_nonblocking(listener) }?
+                defer std.sys.Net.close_quiet(move accepted)
+                let remaining = deadline.saturating_sub(std.sys.Clock.now())
+                let _ = stop.wait_timeout(std.num.min(remaining, 1_500_000_000u64))
+                ()
+            }
+            let start = std.sys.Clock.now()
+            let result = try perform_ws_upgrade(transport, cfg, "127.0.0.1:$port", start + 300_000_000u64)
+            let elapsed = std.sys.Clock.now() - start
+            stop.notify_all()
+            std.tasks.Task.join(move peer)?
+            (result, elapsed)
+        }
+        assert result is .Err(.Network { detail }) && detail == "WebSocket upgrade timed out"
+        assert elapsed >= 300_000_000u64 && elapsed < 1_200_000_000u64
+    }
+}
+
+test "Radius client channel shares one upgrade deadline across a backpressured write and stalled read" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.sys.PiSysFfi, http.DnsLookup } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let access = t_access("http://127.0.0.1:$port")
+        access.bearer = upgrade_backpressure_secret()?
+        let stop = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move stop)
+        let (result, elapsed) = scope {
+            let peer = fork {
+                let deadline = std.sys.Clock.now() + 15_000_000_000u64
+                let socket = poll_tunnel_fixture(stop, deadline) { try std.sys.Net.accept_nonblocking(listener) }?
+                defer std.sys.Net.close_quiet(move socket)
+                let remaining = deadline.saturating_sub(std.sys.Clock.now())
+                let cancelled = stop.wait_timeout(std.num.min(remaining, 3_000_000_000u64))
+                let received = 0u64
+                let buf = std.bytes.Bytes.with_capacity(65_536u64)
+                while !cancelled && received < BACKPRESSURE_SECRET_BYTES {
+                    let read = try poll_tunnel_fixture(stop, deadline) { try std.sys.Net.recv_upto(socket, mut buf, 65_536u64) }
+                    let count = read.ok() ?? break
+                    if count == 0u64 { break }
+                    received += count
+                    buf.clear()
+                }
+                let now = std.sys.Clock.now()
+                if now < deadline {
+                    let _ = stop.wait_timeout(deadline - now)
+                }
+                received
+            }
+            let logs: Vec<str> = []
+            let start = std.sys.Clock.now()
+            let result: Result<(), RadiusProblem> = match try open_client_channel(.Some(access), t_catalog_id("1"), "deadbeef", false, mut logs) {
+                .Ok(channel) => {
+                    RadiusClientChannel.close(move channel)
+                    .Ok(())
+                }
+                .Err(problem) => .Err(problem)
+            }
+            let elapsed = std.sys.Clock.now() - start
+            stop.notify_all()
+            let received = std.tasks.Task.join(move peer)?
+            assert received >= BACKPRESSURE_SECRET_BYTES
+            (result, elapsed)
+        }
+        assert result is .Err(problem) && problem.details == "WebSocket upgrade timed out"
+        assert elapsed >= RADIUS_UPGRADE_TIMEOUT_NS
+        assert elapsed < RADIUS_UPGRADE_TIMEOUT_NS + 2_000_000_000u64
+    }
+}

@@ -3,6 +3,7 @@
 /// credential secret-slot store (`RadiusCredentialStore`), and gateway model refresh scheduler (`GatewayModels`).
 namespace marrow.ribo_radius
 
+priv const MAX_RELAY_LINE_BYTES: u64 = 200u64
 priv const MAX_CLIENT_HEAD_BYTES: u64 = 16_384u64
 priv const MAX_CLIENT_REFUSAL_BODY_BYTES: u64 = 16_384u64
 priv const MAX_CLIENT_REFUSAL_LOG_BYTES: u64 = 500u64
@@ -50,7 +51,8 @@ priv fn read_refusal_log(
     fd: std.os.Fd,
     mut rx: std.bytes.Bytes,
     status: u16,
-    bearer: str
+    bearer: str,
+    deadline: u64
 ) -> str
     needs { std.sys.Net }
 {
@@ -63,8 +65,8 @@ priv fn read_refusal_log(
             }
             let want_total = head.body_start + len
             while rx.len() < want_total {
-                let n = (try std.sys.Net.recv_upto(fd, mut rx, want_total - rx.len())).ok() ?? 0u64
-                if n == 0u64 { break }
+                let got = (try radius_recv_before(fd, mut rx, want_total - rx.len(), deadline)).ok() ?? .None
+                if got == .None || got == .Some(0u64) { break }
             }
         }
         http.BodyFraming.Chunked => {
@@ -85,20 +87,19 @@ priv fn read_refusal_log(
                 if rx.len() >= max_wire {
                     return "radius: Radius refused a channel ($status)"
                 }
-                match try std.sys.Net.recv_upto(fd, mut rx, max_wire - rx.len()) {
-                    .Ok(0u64) => return "radius: Radius refused a channel ($status)"
-                    .Ok(_) => ()
-                    .Err(_) => return "radius: Radius refused a channel ($status)"
+                let got = (try radius_recv_before(fd, mut rx, max_wire - rx.len(), deadline)).ok() ?? .None
+                if got == .None || got == .Some(0u64) {
+                    return "radius: Radius refused a channel ($status)"
                 }
             }
         }
         http.BodyFraming.UntilClose => {
             let max_total = head.body_start + MAX_CLIENT_REFUSAL_BODY_BYTES + 1u64
             while rx.len() < max_total {
-                match try std.sys.Net.recv_upto(fd, mut rx, max_total - rx.len()) {
-                    .Ok(0u64) => break
-                    .Ok(_) => ()
-                    .Err(_) => return "radius: Radius refused a channel ($status)"
+                match try radius_recv_before(fd, mut rx, max_total - rx.len(), deadline) {
+                    .Ok(.Some(0u64)) => break
+                    .Ok(.Some(_)) => ()
+                    _ => return "radius: Radius refused a channel ($status)"
                 }
             }
         }
@@ -155,6 +156,7 @@ pub fn open_client_channel(
         "unreachable",
         "the connection failed"
     )
+    let deadline = std.perf.now_ns() + RADIUS_UPGRADE_TIMEOUT_NS
     let nonce = match try random_ws_nonce() {
         .Ok(n) => n
         .Err(_) => {
@@ -183,10 +185,19 @@ pub fn open_client_channel(
             fail radius_problem("connectFailed", "invalid WebSocket upgrade request")
         }
     }
-    if !cr_flush_ws(fd, mut ws) {
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
         std.sys.Net.close_quiet(move fd)
         fail radius_problem("unreachable", "send failed")
     }
+    let sent = ws.tx_view().len()
+    if (try radius_send_before(fd, ws.tx_view(), deadline)) is .Err(error) {
+        std.sys.Net.close_quiet(move fd)
+        if error.kind == .TimedOut {
+            fail radius_problem("connectFailed", RADIUS_UPGRADE_TIMEOUT_DETAIL)
+        }
+        fail radius_problem("unreachable", "send failed")
+    }
+    ws.consume_tx(sent)
 
     let rx = std.bytes.Bytes.with_capacity(2048u64)
     let scan: u64 = 0u64
@@ -202,7 +213,11 @@ pub fn open_client_channel(
             std.sys.Net.close_quiet(move fd)
             fail radius_problem("connectFailed", "upgrade response head too large")
         }
-        let n = (try std.sys.Net.recv_upto(fd, mut rx, MAX_CLIENT_HEAD_BYTES - rx.len())).ok() ?? 0u64
+        let received = (try radius_recv_before(fd, mut rx, MAX_CLIENT_HEAD_BYTES - rx.len(), deadline)).ok() ?? .Some(0u64)
+        let n = received ?? {
+            std.sys.Net.close_quiet(move fd)
+            fail radius_problem("connectFailed", RADIUS_UPGRADE_TIMEOUT_DETAIL)
+        }
         if n == 0u64 {
             std.sys.Net.close_quiet(move fd)
             fail radius_problem("connectFailed", "the channel closed before it opened")
@@ -217,7 +232,7 @@ pub fn open_client_channel(
             }
         }
         .Err(http.WsError.BadUpgrade { status, why: _ }) if status != 101u16 && status != 0u16 => {
-            log_lines.push(read_refusal_log(fd, mut rx, status, acc.bearer))
+            log_lines.push(read_refusal_log(fd, mut rx, status, acc.bearer, deadline))
             std.sys.Net.close_quiet(move fd)
             fail cr_channel_refusal(status)
         }
@@ -227,6 +242,10 @@ pub fn open_client_channel(
         }
     }
 
+    if (try std.sys.Net.set_nonblocking(fd, false)).is_err() {
+        std.sys.Net.close_quiet(move fd)
+        fail radius_problem("unreachable", "the channel failed to open")
+    }
     consume_prefix(mut rx, head_end)
     let w = std.json.Writer.new()
     w.object { mut w =>
@@ -270,9 +289,13 @@ pub fn RadiusClientChannel.recv_binary(mut ch: RadiusClientChannel) -> Vec<u8>
                     "connectFailed",
                     "Something other than pi-env answered on the machine's channel through Radius"
                 )
-                .Closed(_) => fail radius_problem("connectFailed", "channel closed by peer")
+                .Closed(.Abnormal) => fail radius_problem("connectFailed", "malformed WS frame")
+                .Closed(.Clean(_)) => fail radius_problem("connectFailed", "channel closed by peer")
                 _ => continue
             }
+        }
+        if ch.ws.phase() == .Closed {
+            fail radius_problem("connectFailed", "channel closed")
         }
         if ch.rx.is_empty() {
             let got = (try std.sys.Net.recv_upto(ch.fd, mut ch.rx, 8192u64)).ok() ?? 0u64
@@ -290,7 +313,7 @@ pub fn RadiusClientChannel.recv_binary(mut ch: RadiusClientChannel) -> Vec<u8>
             fail radius_problem("connectFailed", "send failed")
         }
         if decoded.is_err() {
-            fail radius_problem("connectFailed", "malformed WS frame")
+            ch.pending.push(.Closed(.Abnormal))
         }
         // Pop the oldest decoded event first without shifting the queue.
         let count = ch.pending.len()
@@ -361,7 +384,7 @@ pub fn RadiusRelay.issue(mut relay: RadiusRelay, holder_key: str, machine_id: st
     fails { RadiusProblem }
 {
     for e in relay.tickets {
-        if e.holder_key == holder_key {
+        if e.holder_key == holder_key && e.machine_id == machine_id {
             return RadiusTarget { endpoint: relay.endpoint.clone(), ticket: e.ticket.clone() }
         }
     }
@@ -377,11 +400,12 @@ pub fn RadiusRelay.issue(mut relay: RadiusRelay, holder_key: str, machine_id: st
 
 /// Validates `<ticket> <token>\n`. Returns holder key on success, else `"error staleTarget\n"`.
 pub fn RadiusRelay.authorize_line(mut relay: RadiusRelay, line: str) -> Result<str, str> {
-    let clean = line.trim()
-    let parts = clean.split(" ")
-    if parts.len() != 2u64 { return .Err("error staleTarget\n") }
-    let ticket = parts[0]
-    let token = parts[1]
+    let end = (try line.find("\n")).ok() ?? return .Err("error staleTarget\n")
+    if end >= MAX_RELAY_LINE_BYTES { return .Err("error staleTarget\n") }
+    let space = (try line.find(" ")).ok() ?? return .Err("error staleTarget\n")
+    if space >= end { return .Err("error staleTarget\n") }
+    let ticket = line[0..space]
+    let token = line[(space + 1u64)..end]
     if !is_hex_token_1_64(token) { return .Err("error staleTarget\n") }
     for e in relay.tickets {
         if e.ticket == ticket {
@@ -422,6 +446,28 @@ pub fn RadiusRelay.is_holder_active(relay: RadiusRelay, holder_key: str) -> bool
     false
 }
 
+priv fn relay_accept_before(listener: std.os.Fd, deadline: u64) -> std.os.Fd
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    // The relay serves one connection at a time from the caller's listener.
+    provide { std.sys.Poll.Live } {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        while radius_poll_ready(mut poller, mut events, deadline)? {
+            try {
+                return std.sys.Net.accept_nonblocking(listener)?
+            } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => continue
+                error => fail error
+            }
+        }
+        fail std.sys.io(.TimedOut, "Radius relay accept")
+    }
+}
+
 /// Serves one line-framed relay handshake over a loopback TCP fd using `RadiusRelay`.
 pub fn relay_serve_one_line(
     listener: std.os.Fd,
@@ -431,25 +477,34 @@ pub fn relay_serve_one_line(
     needs { std.sys.Net }
     fails { std.sys.IoError }
 {
-    let client = std.sys.Net.accept(listener)?
+    let deadline = std.perf.now_ns() + RADIUS_UPGRADE_TIMEOUT_NS
+    let client = relay_accept_before(listener, deadline)?
     defer std.sys.Net.close_quiet(move client)
-    let buf = std.bytes.Bytes.with_capacity(256u64)
-    while buf.len() < 200u64 {
-        let got = std.sys.Net.recv_upto(client, mut buf, 200u64 - buf.len())?
-        if got == 0u64 { break }
-        if (try std.text.from_utf8_slice(buf.view_of())) is .Ok(t) {
-            if (try t.find("\n")).is_ok() { break }
+    let buf = std.bytes.Bytes.with_capacity(MAX_RELAY_LINE_BYTES)
+    let line = loop {
+        if std.bytes.find_byte_opt(buf.view_of(), '\n') is .Some(end) {
+            break (try std.text.from_utf8_slice(buf.view_of()[0..(end + 1u64)])).ok() ?? ""
+        }
+        if buf.len() == MAX_RELAY_LINE_BYTES { break "" }
+        let got = radius_recv_before(client, mut buf, MAX_RELAY_LINE_BYTES - buf.len(), deadline)? ?? fail std.sys.IoError {
+            kind: .TimedOut, path: "Radius relay handshake"
+        }
+        if got == 0u64 { break "" }
+    }
+    let admitted = relay.authorize_line(line)
+    defer {
+        if admitted.is_ok() {
+            let _ = relay.active_holders.try_pop()
         }
     }
-    let line = (try buf.to_str()).ok() ?? ""
-    let resp = match relay.authorize_line(line) {
-        .Err(err_line) => err_line
+    let resp = match admitted {
+        .Err(err_line) => err_line.clone()
         .Ok(_) => match refusal {
             .Some(prob) => relay_format_refusal(prob)
             .None => "ok\n"
         }
     }
-    std.sys.Net.send(client, std.bytes.of_str(resp).view_of())?
+    radius_send_before(client, std.bytes.of_str(resp).view_of(), deadline)?
     resp
 }
 
