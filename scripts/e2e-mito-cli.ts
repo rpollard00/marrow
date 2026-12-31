@@ -2739,5 +2739,355 @@ await cliScenario("[#21361] codemode emits only explicitly selected images, with
   assert.deepEqual(images, Array(2).fill({ type: "image", data: tinyPng, mimeType: "image/png" }));
 });
 
+// Batch 8: CLI operands, JSON deltas, RPC replacement, and compaction accounting.
+
+async function withTimedRpc(fixture: CliFixture, test: (rpc: Rpc) => Promise<void>) {
+  const env = { ...fixture.env, PI_OFFLINE: "1", TMPDIR: fixture.root };
+  const rpc = new Rpc(bin, fixture.root, env, fixture.session);
+  let stopping: Promise<void> | undefined;
+  const timer = setTimeout(() => {
+    stopping = rpc.terminate();
+    // Cleanup awaits this promise even when the deadline interrupts the test.
+    void stopping.catch(() => {});
+  }, 60_000);
+  try {
+    await test(rpc);
+    assert.equal(stopping, undefined, "Timed out waiting for the RPC scenario");
+  } finally {
+    clearTimeout(timer);
+    await (stopping ?? rpc.terminate());
+  }
+}
+
+await cliScenario("[#19082] -n persists the display name of the selected session", async (fixture) => {
+  const run = await runParityCli(fixture, ["--print", ...modelArgs, "--session", fixture.session, "-n", "my-session", "hello"]);
+  assert.equal(run.code, 0, run.stderr);
+  const names = entriesOnDisk(fixture.session).filter((entry) => entry.type === "session_info");
+  assert.deepEqual(names.map((entry) => (entry as Entry & { name: string }).name), ["my-session"]);
+});
+
+await cliScenario("[#19087] --no-session keeps the prompt and response in memory", async (fixture) => {
+  const run = await runParityCli(fixture, [...printArgs, "keep this in memory"]);
+  assert.equal(run.code, 0, run.stderr);
+  assert.equal(run.stdout.trim(), "loopback reply");
+  assert.equal(fixture.requests.length, 1);
+  assert.equal(existsSync(join(fixture.agentDir, "sessions")), false);
+});
+
+function flagCommand(fixture: CliFixture, type: "string" | "boolean") {
+  const marker = join(fixture.root, "flag-value.json");
+  extend(fixture, `
+    import { writeFileSync } from "node:fs";
+    export default pi => {
+      pi.registerFlag("example", { type: ${JSON.stringify(type)} });
+      pi.registerCommand("inspect-flag", {
+        description: "Read the extension flag",
+        handler: async args => {
+          writeFileSync(${JSON.stringify(marker)}, JSON.stringify({ value: pi.getFlag("example"), args }));
+        },
+      });
+    };
+  `);
+  return marker;
+}
+
+await cliScenario("[#19134] a string extension flag consumes the following operand", async (fixture) => {
+  const marker = flagCommand(fixture, "string");
+  const run = await runParityCli(fixture, [...printArgs, "--example", "message", "/inspect-flag"]);
+  assert.equal(run.code, 0, run.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(marker, "utf8")), { value: "message", args: "" });
+  assert.deepEqual(fixture.requests, []);
+});
+
+await cliScenario("[#19135] a valueless extension flag reaches its command as true", async (fixture) => {
+  const marker = flagCommand(fixture, "boolean");
+  const run = await runParityCli(fixture, [...printArgs, "/inspect-flag", "--example"]);
+  assert.equal(run.code, 0, run.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(marker, "utf8")), { value: true, args: "" });
+  assert.deepEqual(fixture.requests, []);
+});
+
+await cliScenario("[#19136] a string extension flag accepts equals syntax", async (fixture) => {
+  const marker = flagCommand(fixture, "string");
+  const run = await runParityCli(fixture, [...printArgs, "--example=value", "/inspect-flag"]);
+  assert.equal(run.code, 0, run.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(marker, "utf8")), { value: "value", args: "" });
+  assert.deepEqual(fixture.requests, []);
+});
+
+await cliScenario("[#21686] an unknown RPC command preserves the request ID in its error", async (fixture) => {
+  const run = await runParityCliWithInputBounded(fixture, ["--mode", "rpc", ...modelArgs, "--no-session"],
+    '{"id":"test","type":"foobar"}\n');
+  assert.equal(run.code, 0, run.stderr);
+  assert.deepEqual(run.stdout.trim().split("\n").map((line) => JSON.parse(line)).filter((frame) => frame.type === "response"),
+    [{ id: "test", type: "response", command: "foobar", success: false, error: "Unknown command: foobar" }]);
+});
+
+await cliScenario("[#20879] RPC clone creates a new session with the same transcript", async (fixture) => {
+  await withTimedRpc(fixture, async (rpc) => {
+    await rpc.prompt("clone this transcript");
+    const before = await rpc.command<{ sessionId: string; sessionFile: string }>("get_state");
+    const original = readFileSync(before.sessionFile, "utf8");
+    const clone = await rpc.command<{ cancelled: boolean; sessionId: string; sessionFile: string }>("clone");
+    assert.equal(clone.cancelled, false);
+    assert.notEqual(clone.sessionId, before.sessionId);
+    assert.notEqual(clone.sessionFile, before.sessionFile);
+    assert.deepEqual(entriesOnDisk(clone.sessionFile).slice(1), entriesOnDisk(before.sessionFile).slice(1));
+    assert.equal(readFileSync(before.sessionFile, "utf8"), original);
+  });
+});
+
+type Batch8Stats = {
+  tokens: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
+  cost: number;
+  contextUsage: { tokens: number | null; contextWindow: number; percent: number | null };
+};
+
+await cliScenario("[#19023] RPC session stats report context usage alongside accumulated tokens", async (fixture) => {
+  fixture.promptTokens = 197;
+  await withTimedRpc(fixture, async (rpc) => {
+    await rpc.prompt("hello");
+    const { tokens, contextUsage } = await rpc.command<Batch8Stats>("get_session_stats");
+    assert.deepEqual(tokens, { input: 197, output: 3, cacheRead: 0, cacheWrite: 0, total: 200 });
+    assert.deepEqual(contextUsage, { tokens: 200, contextWindow: 128_000, percent: (200 / 128_000) * 100 });
+  });
+});
+
+async function compactWithUsage(fixture: CliFixture, rpc: Rpc) {
+  fixture.promptTokens = 180;
+  await rpc.prompt("first");
+  fixture.promptTokens = 195;
+  await rpc.prompt("second");
+  fixture.promptTokens = 10;
+  const result = await rpc.command<{ usage: Frame }>("compact", { keepTail: 2 });
+  return result.usage;
+}
+
+await cliScenario("[#19024] RPC stats report unknown current context immediately after compaction", async (fixture) => {
+  await withTimedRpc(fixture, async (rpc) => {
+    await compactWithUsage(fixture, rpc);
+    const { tokens, contextUsage } = await rpc.command<Batch8Stats>("get_session_stats");
+    assert.equal(tokens.input, 180 + 195 + 10);
+    assert.deepEqual(contextUsage, { tokens: null, contextWindow: 128_000, percent: null });
+  });
+});
+
+await cliScenario("[#19025] RPC stats use post-compaction context usage while retaining historical totals", async (fixture) => {
+  await withTimedRpc(fixture, async (rpc) => {
+    await compactWithUsage(fixture, rpc);
+    fixture.promptTokens = 22;
+    await rpc.prompt("third");
+    const { tokens, contextUsage } = await rpc.command<Batch8Stats>("get_session_stats");
+    assert.equal(tokens.input, 180 + 195 + 10 + 22);
+    assert.deepEqual(contextUsage, { tokens: 25, contextWindow: 128_000, percent: (25 / 128_000) * 100 });
+  });
+});
+
+await cliScenario("[#19027] RPC session totals include the recorded manual-compaction usage", async (fixture) => {
+  await withTimedRpc(fixture, async (rpc) => {
+    const usage = await compactWithUsage(fixture, rpc);
+    const expectedUsage = {
+      input: 10, output: 3, cacheRead: 0, cacheWrite: 0, totalTokens: 13,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    };
+    assert.deepEqual(usage, expectedUsage);
+    const compacted = entriesOnDisk(fixture.session).filter((entry) => entry.type === "compaction");
+    assert.deepEqual(compacted.map((entry) => (entry as Entry & { usage: Frame }).usage), [expectedUsage]);
+    const stats = await rpc.command<Batch8Stats>("get_session_stats");
+    assert.deepEqual(stats.tokens, { input: 385, output: 9, cacheRead: 0, cacheWrite: 0, total: 394 });
+    assert.equal(stats.cost, 0);
+  });
+});
+
+async function jsonTextRun(fixture: CliFixture, chunks: string[]) {
+  fixture.reply = () => {
+    const usage = { prompt_tokens: 25, completion_tokens: 3, total_tokens: 28 };
+    const events = chunks.map((content) => ({ choices: [{ index: 0, delta: { content }, finish_reason: null }] }));
+    const end = {
+      choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+      usage,
+    };
+    return new Response([...events, end].map((event) => `data: ${JSON.stringify(event)}\n\n`).join("") + "data: [DONE]\n\n",
+      { headers: { "Content-Type": "text/event-stream" } });
+  };
+  const run = await runParityCli(fixture, ["--mode", "json", ...modelArgs, "--tools", "none", "--no-session", "respond"]);
+  assert.equal(run.code, 0, run.stderr);
+  const frames: Frame[] = run.stdout.trim().split("\n").map((line) => JSON.parse(line));
+  const updates = frames.filter((event) => event.type === "message_update");
+  assert(updates.length > 0);
+  for (const update of updates) {
+    assert(!("message" in update));
+    assert(!("partial" in (update.assistantMessageEvent as Frame)));
+  }
+  assert.equal(updates.map((update) => (update.assistantMessageEvent as Frame).delta ?? "").join(""), chunks.join(""));
+  return updates;
+}
+
+await cliScenario("[#21751] JSON delta-only updates grow linearly with streamed reply size", async (fixture) => {
+  const measure = async (count: number) => {
+    const updates = await jsonTextRun(fixture, Array(count).fill("x".repeat(100)));
+    return updates.reduce((bytes, event) => bytes + Buffer.byteLength(JSON.stringify(event)), 0);
+  };
+  const small = await measure(20);
+  const large = await measure(40);
+  assert(large > small && large / small < 2.2, JSON.stringify({ small, large }));
+});
+
+await cliScenario("[#21586] resumed thinking clamps to the model without replacing the recorded higher level", async (fixture) => {
+  addFixtureModels(fixture, { thinkingLevelMap: { xhigh: "xhigh" } });
+  await withTimedRpc(fixture, async (rpc) => {
+    await rpc.command("set_thinking_level", { level: "xhigh" });
+    await rpc.prompt("before switching model capabilities");
+  });
+  addFixtureModels(fixture, { thinkingLevelMap: {} });
+  await withTimedRpc(fixture, async (rpc) => {
+    assert.equal((await rpc.command<{ thinkingLevel: string }>("get_state")).thinkingLevel, "high");
+    await rpc.prompt("after switching model capabilities");
+    const { entries } = await rpc.command<{ entries: Array<Entry & { thinkingLevel?: string }> }>("get_entries");
+    assert.equal(entries.filter((entry) => entry.type === "thinking_level_change").at(-1)?.thinkingLevel, "xhigh");
+  });
+});
+
+await cliScenario("[#19066] --system-prompt supplies the provider system prompt", async (fixture) => {
+  const run = await runParityCli(fixture, [...printArgs, "--system-prompt", "You are a helpful assistant", "hello"]);
+  assert.equal(run.code, 0, run.stderr);
+  assert.equal(wireSystemPrompt(fixture), `You are a helpful assistant\n\n<cwd>\n${fixture.root}\n</cwd>`);
+});
+
+await cliScenario("[#19067] --append-system-prompt retains the normal prompt and appends the given text", async (fixture) => {
+  writeFileSync(join(fixture.agentDir, "SYSTEM.md"), "Fixture base instructions");
+  const run = await runParityCli(fixture, [...printArgs, "--append-system-prompt", "Additional context", "hello"]);
+  assert.equal(run.code, 0, run.stderr);
+  const system = wireSystemPrompt(fixture);
+  assert.equal(system, `Fixture base instructions\n\n<addendum>\nAdditional context\n</addendum>\n\n<cwd>\n${fixture.root}\n</cwd>`);
+});
+
+await cliScenario("[#19128] the -xt shorthand excludes both named tools from the provider request", async (fixture) => {
+  const run = await runParityCli(fixture, ["--print", ...modelArgs, "--no-session",
+    "--tools", "read,bash,write", "-xt", "read,bash", "hello"]);
+  assert.equal(run.code, 0, run.stderr);
+  assert.deepEqual(wireTools(modelRequest(fixture)).map(({ name }) => name), ["write"]);
+});
+
+await cliScenario("[#21480] scoped model cycling enters the first or last scoped model from outside the scope", async (fixture) => {
+  addFixtureModels(fixture, {}, { id: "second" }, { id: "third" });
+  for (const [models, commands, expected] of [
+    ["second", [{ type: "cycle_model" }, { type: "cycle_model" }], ["second", null]],
+    ["second,third", [
+      { type: "cycle_model" }, { type: "set_model", provider: "cli-test", modelId: "fixture" },
+      { type: "cycle_model", direction: "backward" },
+    ], ["second", "third"]],
+  ] as const) {
+    const input = commands.map((command, index) => JSON.stringify({ ...command, id: String(index) })).join("\n") + "\n";
+    const run = await runParityCliWithInputBounded(fixture, ["--mode", "rpc", ...modelArgs, "--no-session", "--models", models], input);
+    assert.equal(run.code, 0, run.stderr);
+    const results = run.stdout.trim().split("\n").map((line) => JSON.parse(line))
+      .filter((frame) => frame.type === "response");
+    assert.equal(results.length, commands.length);
+    assert(results.every((frame) => frame.success), JSON.stringify(results));
+    assert.deepEqual(results.filter((frame) => frame.command === "cycle_model").map((frame) => frame.data?.model.id ?? null), expected);
+  }
+});
+
+await cliScenario("[#19069] --session resumes the explicit transcript through print mode", async (fixture) => {
+  const args = ["--print", ...modelArgs, "--tools", "none", "--session", fixture.session];
+  fixture.reply = () => "early answer";
+  const first = await runParityCli(fixture, [...args, "early prompt"]);
+  assert.equal(first.code, 0, first.stderr);
+  fixture.reply = () => "later answer";
+  const next = await runParityCli(fixture, [...args, "later prompt"]);
+  assert.equal(next.code, 0, next.stderr);
+  assert.equal(fixture.requests.length, 2);
+  const resumed = modelRequest(fixture).messages.filter(({ role }) => role === "user" || role === "assistant");
+  assert.deepEqual(resumed.map(({ content }) => content), ["early prompt", "early answer", "later prompt"]);
+  assert.deepEqual(entriesOnDisk(fixture.session).filter((entry) => entry.type === "message"
+    && (entry.message?.role === "user" || entry.message?.role === "assistant")).map((entry) => entry.message?.role),
+    ["user", "assistant", "user", "assistant"]);
+});
+
+await cliScenario("[#21742] rejecting a prompt during manual compaction leaves the conversation and run events untouched", async (fixture) => {
+  await withTimedRpc(fixture, async (rpc) => {
+    await rpc.prompt("old user message");
+    await rpc.prompt("keep this");
+    const gate = Promise.withResolvers<void>();
+    fixture.hold = gate.promise;
+    fixture.reply = () => "manual compacted";
+    const from = rpc.transcript.length;
+    const compact = rpc.command<{ summary: string }>("compact", { keepTail: 1 });
+    try {
+      await waitUntil(() => fixture.requests.length === 3, "manual summary request");
+      const response = await rpc.response("prompt", { message: "PROBE-7150" });
+      assert.equal(response.success, false);
+      assert.equal(response.data, undefined);
+      assert.match(String(response.error), /compaction is in progress/);
+    } finally {
+      gate.resolve();
+      assert.equal((await compact).summary, "manual compacted");
+    }
+    const entries = await rpc.command("get_entries");
+    assert(!JSON.stringify(entries).includes("PROBE-7150"));
+    assert(!readFileSync(fixture.session, "utf8").includes("PROBE-7150"));
+    assert(!rpc.transcript.slice(from).some(({ type }) => type === "agent_start" || type === "agent_settled"));
+    assert.equal(fixture.requests.length, 3);
+  });
+});
+
+await cliScenario("[#19026] RPC session totals include branch-summary token usage and cost", async (fixture) => {
+  const usage = {
+    input: 10, output: 20, cacheRead: 30, cacheWrite: 40, totalTokens: 100,
+    cost: { input: 0.1, output: 0.2, cacheRead: 0.3, cacheWrite: 0.4, total: 1 },
+  };
+  const timestamp = new Date().toISOString();
+  writeFileSync(fixture.session, [
+    { type: "session", version: 3, id: "branch-totals", timestamp, cwd: fixture.root },
+    { type: "branch_summary", id: "summary", parentId: null, timestamp,
+      fromId: "old-branch", summary: "summary", fromHook: false, usage },
+  ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+  await withTimedRpc(fixture, async (rpc) => {
+    const stats = await rpc.command<Batch8Stats>("get_session_stats");
+    assert.deepEqual(stats.tokens, { input: 10, output: 20, cacheRead: 30, cacheWrite: 40, total: 100 });
+    assert.equal(stats.cost, 1);
+  });
+});
+
+await cliScenario("[#19028] resumed cache-warming usage counts once without adding messages", async (fixture) => {
+  const timestamp = new Date().toISOString();
+  const usage = {
+    input: 10, output: 0, cacheRead: 100, cacheWrite: 20, totalTokens: 130,
+    cost: { input: 0.1, output: 0, cacheRead: 0.1, cacheWrite: 0.2, total: 0.4 },
+  };
+  writeFileSync(fixture.session, [
+    { type: "session", version: 3, id: "cache-totals", timestamp, cwd: fixture.root },
+    { type: "usage", id: "cache", parentId: null, timestamp, kind: "cache_warm",
+      provider: "cli-test", model: "fixture", note: "extension override", usage },
+  ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+  await withTimedRpc(fixture, async (rpc) => {
+    const stats = () => rpc.command<Batch8Stats & { totalMessages: number; usageBreakdown: Frame[] }>("get_session_stats");
+    const first = await stats();
+    assert.deepEqual(first.tokens, { input: 10, output: 0, cacheRead: 100, cacheWrite: 20, total: 130 });
+    assert.equal(first.cost, 0.4);
+    assert.equal(first.totalMessages, 0);
+    assert.deepEqual(first.usageBreakdown, [{ key: "cli-test/fixture", cost: 0.4, tokens: 130 }]);
+    const { messages } = await rpc.command<{ messages: Frame[] }>("get_messages");
+    assert.deepEqual(messages, []);
+    const { entries } = await rpc.command<{ entries: Frame[] }>("get_entries");
+    assert.deepEqual(entries.filter(({ type }) => type === "usage").map(({ kind, note }) => [kind, note]),
+      [["cache_warm", "extension override"]]);
+    assert.deepEqual(await stats(), first);
+  });
+});
+
+await cliScenario("[#19075] --models ignores blank entries when resolving the model scope", async (fixture) => {
+  addFixtureModels(fixture, {}, { id: "second" });
+  const input = '{"id":"forward","type":"cycle_model"}\n{"id":"wrap","type":"cycle_model"}\n';
+  const run = await runParityCliWithInputBounded(fixture, ["--mode", "rpc", ...modelArgs,
+    "--no-session", "--models", "fixture, ,second,"], input);
+  assert.equal(run.code, 0, run.stderr);
+  const results = run.stdout.trim().split("\n").map((line) => JSON.parse(line)).filter((frame) => frame.type === "response");
+  assert.equal(results.length, 2);
+  assert(results.every((frame) => frame.success), JSON.stringify(results));
+  assert.deepEqual(results.map((frame) => frame.data.model.id), ["second", "fixture"]);
+});
+
 console.log(`mito CLI/RPC: ${passed} passed, ${failed} failed`);
 if (failed || !passed) process.exitCode = 1;
