@@ -51,6 +51,7 @@ type Options = {
   reasoning?: boolean;
   sessionNames?: Record<string, string>;
   args?: string[];
+  onRequest?: (body: string) => void;
   probeCost?: { input: number; output: number; cacheRead: number; cacheWrite: number };
 };
 const esc = "\x1b";
@@ -72,7 +73,9 @@ function fixture(root: string, opts: Options) {
   mkdirSync(sessions);
   const env = {
     PATH: root + ":" + process.env.PATH, HOME: root, PI_CODING_AGENT_DIR: agent,
-    XDG_RUNTIME_DIR: root, TERM: "xterm-256color", LANG: "C.UTF-8", PI_OFFLINE: "1", ...opts.env,
+    XDG_RUNTIME_DIR: root, TERM: "xterm-256color", LANG: "C.UTF-8", PI_OFFLINE: "1",
+    // Only fixtures that exercise OSC 7501 opt into program status.
+    PI_PROGRAM_STATUS: "0", ...opts.env,
   };
   const cmd = [bin, "--provider", "local", "--model", "probe", "--no-approve", "--session-dir", sessions];
   cmd.push(...(opts.args ?? []).map(arg => arg.replace("{root}", root)));
@@ -148,7 +151,8 @@ function fixture(root: string, opts: Options) {
   let sseGateError: Error | undefined;
   const server = Bun.serve({
     hostname: "127.0.0.1", port: 0,
-    fetch() {
+    async fetch(request) {
+      if (opts.onRequest) opts.onRequest(await request.text());
       const turn = opts.turns?.[calls++] ?? "Turn complete";
       if (typeof turn === "object" && "chunks" in turn) {
         const enc = new TextEncoder();
@@ -273,10 +277,26 @@ const live = (name: string, fn: (s: ReturnType<typeof screen>, f: Fixture) => Pr
     } finally { s.stop(); }
   });
 
-const direct = (name: string, opts: Options, fn: (p: {
+async function waitForPtyExit(proc: { pid: number; exited: Promise<number> }) {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      proc.exited,
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(new Error("PTY process " + proc.pid + " did not exit")), 5000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+type RawPty = {
   raw: () => string, send: (text: string) => void, see: (text: string) => Promise<string>,
   resize: (cols: number, rows: number) => void, quit: () => Promise<void>,
-}) => Promise<void>) => run(name, opts, async f => {
+};
+
+async function withPty(f: Fixture, fn: (p: RawPty) => Promise<void>, ready = "local/probe") {
   let raw = "";
   const decoder = new TextDecoder();
   const proc = Bun.spawn(f.cmd, {
@@ -286,7 +306,7 @@ const direct = (name: string, opts: Options, fn: (p: {
   const term = proc.terminal!;
   const see = (text: string) => until(() => raw, text);
   try {
-    await see("local/probe");
+    await see(ready);
     await fn({
       raw: () => raw,
       send: text => term.write(text),
@@ -295,15 +315,18 @@ const direct = (name: string, opts: Options, fn: (p: {
       quit: async () => {
         term.write("/quit\r");
         await see(csi + "?1049l");
-        assert.equal(await proc.exited, 0);
+        assert.equal(await waitForPtyExit(proc), 0);
       },
     });
   } finally {
     if (proc.exitCode === null) proc.kill(9);
-    await proc.exited;
     term.close();
+    await waitForPtyExit(proc);
   }
-});
+}
+
+const direct = (name: string, opts: Options, fn: (p: RawPty) => Promise<void>) =>
+  run(name, opts, f => withPty(f, fn));
 
 for (const [name, env, mode] of [
   ["direct", {}, "1003"], ["tmux", { TMUX: "test" }, "1002"], ["zellij", { ZELLIJ: "1" }, "1002"],
@@ -2378,6 +2401,297 @@ await run("batch4.theme.uses-terminal-color-capability [#21907]", { theme: "dark
       term.close();
       await proc.exited;
     }
+  }
+});
+
+const sessionLogs = new Bun.Glob("*.jsonl");
+function savedMessages(f: Fixture) {
+  return Array.from(sessionLogs.scanSync({ cwd: f.sessions, absolute: true }), path => readFileSync(path, "utf8")).join("\n");
+}
+
+async function waitForReply(s: Screen, f: Fixture, reply: string, visible = reply) {
+  await s.see(visible);
+  await until(() => savedMessages(f), JSON.stringify(reply));
+  return s.see("> Message mito…");
+}
+
+// Each scripted tool or clipboard helper reports observations through the live application.
+const clipboardPngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aYfcAAAAASUVORK5CYII=";
+const clipboardPng = "printf %s " + clipboardPngBase64 + " | base64 -d";
+const clipboardEnv = { WAYLAND_DISPLAY: "", DISPLAY: ":77", WSL_DISTRO_NAME: "", TERMUX_VERSION: "" };
+for (const [name, env, helper, body, expectedCalls, attached] of [
+  ["command-image-stops-fallback [#19299]", { WAYLAND_DISPLAY: "probe" }, "wl-paste",
+    'case "$1" in --list-types) echo image/png;; --type) ' + clipboardPng + ';; esac',
+    ["--list-types", "--type image/png --no-newline"], true],
+  ["failed-targets-do-not-request-an-image [#19300]", {}, "xclip",
+    'case "$*" in *TARGETS*) exit 1;; esac',
+    ["-selection clipboard -t TARGETS -o"], false],
+  ["does-not-request-unadvertised-types [#19301]", {}, "xclip",
+    'case "$*" in *TARGETS*) echo image/png;; *image/png*) exit 1;; *image/jpeg*) ' + clipboardPng + ';; esac',
+    ["-selection clipboard -t TARGETS -o", "-selection clipboard -t image/png -o"], false],
+  ["wayland-falls-back-to-x11 [#19302]", { WAYLAND_DISPLAY: "probe" }, "xclip",
+    'case "$*" in *TARGETS*) echo image/png;; *image/png*) ' + clipboardPng + ';; esac',
+    ["-selection clipboard -t TARGETS -o", "-selection clipboard -t image/png -o"], true],
+  ["termux-does-not-probe-image-clipboard [#19305]", { TERMUX_VERSION: "0.119" }, "xclip",
+    'case "$*" in *TARGETS*) echo image/png;; *image/png*) ' + clipboardPng + ';; esac',
+    [], false],
+] as const) {
+  let requestBody = "";
+  await liveEditor("batch5.clipboard." + name, {
+    env: { ...clipboardEnv, ...env }, turns: ["Turn complete"],
+    onRequest: body => { requestBody = body; },
+    clipboard: {
+      "wl-paste": 'printf "%s\\n" "$*" >> wayland.calls; exit 1',
+      xclip: 'printf "%s\\n" "$*" >> x11.calls; exit 1',
+      [helper]: 'printf "%s\\n" "$*" >> clipboard.calls\n' + body,
+    },
+  }, async (s, f) => {
+    s.send("\x16");
+    await s.see(attached ? "Attached clipboard image" : "No image found in clipboard");
+    s.send("Clipboard probe\r");
+    await waitForReply(s, f, "Turn complete");
+    const callLog = join(f.root, "clipboard.calls");
+    const calls = existsSync(callLog) ? readFileSync(callLog, "utf8").trimEnd().split("\n") : [];
+    assert.deepEqual(calls.filter(args => args !== "-selection clipboard -out" && args !== "--no-newline --type text"), expectedCalls);
+    assert.equal(requestBody.includes(clipboardPngBase64), attached, s.read());
+    if (helper === "wl-paste") assert(!existsSync(join(f.root, "x11.calls")));
+    if (env.WAYLAND_DISPLAY && helper === "xclip") {
+      assert.equal(readFileSync(join(f.root, "wayland.calls"), "utf8"), "--list-types\n");
+    }
+    assert.equal(f.calls(), 1);
+  });
+}
+
+for (const [name, body, expected] of [
+  ["strips-ris [#19044]", "left\\033cright", "leftright"],
+  ["strips-single-byte-esc [#19045]", "a\\033gb\\033hc\\033id\\033je\\033kf\\033lg\\033mh\\033ri\\033sj\\033tk", "abcdefghijk"],
+  ["strips-sgr-and-osc8 [#19046]", "a\\033[31mred\\033[0m\\033]8;;https://example.test\\007link\\033]8;;\\007z", "aredlinkz"],
+  ["strips-private-parameter-csi [#19047]", "a\\033[<35;59;1Mb\\033[>0;276;0cc\\033[>cd\\033[=5he\\302\\233<35;59;1Mf", "abcdef"],
+  ["preserves-digits-after-keypad-switch [#19048]", "\\033[?1h\\033=123 tests | \\033[?1l\\033>42 files | \\033<10 items", "123 tests | 42 files | 10 items"],
+] as const) {
+  await liveEditor("batch5.ansi." + name, {
+    files: { "emit.sh": "printf 'RESULT[" + body + "]\\n'\n" },
+    turns: [{ name: "bash", args: { command: "sh emit.sh" } }, "ANSI command settled."],
+  }, async (s, f) => {
+    s.send("Check the command output\r");
+    const pane = await waitForReply(s, f, "ANSI command settled.");
+    assert(pane.split("\n").some(row => row.trim() === "RESULT[" + expected + "]"), pane);
+    assert.equal(f.calls(), 2);
+  });
+}
+
+await liveEditor("batch5.tool-expands-on-click [#21944]", {
+  turns: [readTool, "Read finished."],
+}, async (s, f) => {
+  s.send("Inspect the fixture\r");
+  const collapsed = await waitForReply(s, f, "Read finished.");
+  assert(collapsed.includes("read sample.txt") && !collapsed.includes("END-OF-FILE"), collapsed);
+  s.send(mouse(s.row("read sample.txt"), 4));
+  const expanded = await s.see("END-OF-FILE");
+  assert(expanded.includes("TOP-SECRET-ROW"), expanded);
+});
+
+await liveEditor("batch5.resume.active-across-symlink-aliases [#21118]", {
+  sessions: true, resumeAlias: true,
+}, async (s, f) => {
+  await openMenu(s, "/resume", "Resume Session");
+  s.send("iris");
+  await s.see("→ iris");
+  s.send("\x04");
+  const pane = await s.see("Cannot delete the currently active session");
+  assert(!pane.includes("Delete session"), pane);
+  assert(existsSync(join(f.sessions, "iris.jsonl")));
+  s.send(esc);
+  await s.gone("Resume Session");
+});
+
+let wslRequest = "";
+await liveEditor("batch5.clipboard.wsl-powershell-path-and-fallback [#19303]", {
+  env: { ...clipboardEnv, WSL_DISTRO_NAME: "Ubuntu" },
+  clipboard: {
+    xclip: "exit 1",
+    wslpath: "test \"$1\" = -w || exit 1\nprintf '%s' \"$2\" > wsl-clipboard-path\nprintf \"C:\\\\Users\\\\O'Hare\\\\clip.png\\n\"",
+    "powershell.exe": [
+      'test "$1" = -NoProfile && test "$2" = -Command || exit 1',
+      'test -z "${PI_WSL_CLIPBOARD_IMAGE_PATH+x}" || exit 1',
+      'printf "%s" "$3" > powershell-script',
+      clipboardPng + ' > "$(cat wsl-clipboard-path)"',
+      "echo ok",
+    ].join("\n"),
+  },
+  turns: ["Clipboard request finished."],
+  onRequest: body => { wslRequest = body; },
+}, async (s, f) => {
+  s.send("\x16");
+  await s.see("Attached clipboard image");
+  s.send("Inspect the clipboard\r");
+  await waitForReply(s, f, "Clipboard request finished.");
+  assert(wslRequest.includes(clipboardPngBase64), s.read());
+  const script = readFileSync(join(f.root, "powershell-script"), "utf8");
+  assert(script.includes("$path = 'C:\\Users\\O''Hare\\clip.png'"), script);
+});
+
+for (const [name, widths] of [
+  ["collapsed-preview-fits-smaller-width [#19237]", [80]],
+  ["reflows-preview-across-widths [#19238]", [80, 60]],
+] as const) {
+  const line = "START-" + "abcdefghij".repeat(13) + "-END";
+  await liveEditor("batch5.bash." + name, {
+    files: { "width.sh": "printf '%s\\n' '" + line + "'\n" },
+  }, async (s, f) => {
+    s.send("!sh width.sh\r");
+    const initial = await s.see("-END");
+    await s.gone("Running...");
+    const outputRows = (pane: string) => {
+      const rows = pane.split("\n").map(row => row.trim().replace(/^· /, ""));
+      return rows.slice(rows.findIndex(row => row.startsWith("START-")), rows.findIndex(row => row.endsWith("-END")) + 1);
+    };
+    assert.equal(outputRows(initial).join(""), line, initial);
+    let prior = outputRows(initial);
+    for (const width of widths) {
+      s.resize(width, 36);
+      await until(() => {
+        const frame = s.read();
+        const rows = outputRows(frame);
+        return rows.join("") === line && rows[0].length < prior[0].length ? "reflowed" : frame;
+      }, "reflowed");
+      prior = outputRows(s.read());
+      assert(prior.every(row => row.length <= width), prior.join("\n"));
+    }
+    assert.equal(f.calls(), 0);
+  });
+}
+
+const terminalThemeOptions = {
+  theme: "day-paint/night-paint",
+  files: {
+    "agent/themes/day-paint.json": JSON.stringify({ name: "day-paint", colors: { accent: "#123456" } }),
+    "agent/themes/night-paint.json": JSON.stringify({ name: "night-paint", colors: { accent: "#654321" } }),
+  },
+};
+const dayAccent = "38;2;18;52;86m";
+const nightAccent = "38;2;101;67;33m";
+
+async function checkTerminalAccent(p: RawPty, expected: string, reply = "", afterAccent?: () => Promise<void>) {
+  const offset = p.raw().length;
+  p.send(reply + "Theme sample");
+  await until(() => p.raw().slice(offset).split(csi + "?2026l").slice(0, -1).join(""), "Theme sample");
+  const beforeResize = p.raw().length;
+  p.resize(99, 31);
+  const redraw = await until(() => p.raw().slice(beforeResize), csi + "?2026l");
+  assert(redraw.includes(expected) && redraw.includes("Theme sample"), JSON.stringify(redraw));
+  p.send("\x03");
+  await until(() => p.raw().slice(offset), "Message mito…");
+  await afterAccent?.();
+  await p.quit();
+}
+
+await run("batch5.theme.colorfgbg-classifies-last-field [#21904]", terminalThemeOptions, async f => {
+  for (const [colorfgbg, accent] of [
+    ["15;0", nightAccent], ["0;7;15", dayAccent], ["12;8", nightAccent],
+    ["15;default", nightAccent], ["", nightAccent],
+  ]) {
+    await withPty({ ...f, env: { ...f.env, COLORTERM: "truecolor", COLORFGBG: colorfgbg } },
+      p => checkTerminalAccent(p, accent));
+  }
+});
+
+await run("batch5.theme.detection-priority [#21905]", terminalThemeOptions, async f => {
+  for (const [colorfgbg, reply, accent] of [
+    ["0;15", csi + "?997;2n" + esc + "]11;rgb:0808/0808/0808\x07", nightAccent],
+    ["0;15", csi + "?997;1n", nightAccent],
+    ["0;15", "", dayAccent], ["", "", nightAccent],
+  ]) {
+    await withPty({ ...f, env: { ...f.env, COLORTERM: "truecolor", COLORFGBG: colorfgbg } },
+      p => checkTerminalAccent(p, accent, reply));
+  }
+});
+
+await run("batch5.theme.readable-foreground-controls-mid-gray [#21906]", terminalThemeOptions, async f => {
+  for (const [reply, accent] of [
+    [esc + "]11;rgb:7676/7676/7676\x07", dayAccent],
+    [esc + "]10;rgb:ffff/ffff/ffff\x07" + esc + "]11;rgb:7676/7676/7676\x07", nightAccent],
+    [esc + "]10;rgb:ffff/ffff/ffff\x07" + esc + "]11;rgb:8080/8080/8080\x07", dayAccent],
+  ]) {
+    await withPty({ ...f, env: { ...f.env, COLORTERM: "truecolor", COLORFGBG: "" } },
+      p => checkTerminalAccent(p, accent, reply));
+  }
+});
+
+const permissionReport = (message: string) => programStatus("blocked:app=pi") +
+  ":kind=permission:msg=" + Buffer.from(message).toString("base64") + esc + "\\";
+
+await run("batch5.startup.trust-reports-blocked-permission [#21278]", {
+  env: { PI_PROGRAM_STATUS: "1" },
+  files: { ".pi/extensions/example.ts": "export default function () {}\n" },
+}, async f => {
+  await withPty({ ...f, cmd: f.cmd.filter(arg => arg !== "--no-approve") }, async p => {
+    const offset = p.raw().length;
+    p.send("\r");
+    await until(() => p.raw().slice(offset), programStatus("idle:app=pi") + esc + "\\");
+    await p.see("Message mito…");
+    await p.quit();
+  }, permissionReport("Trust project folder?"));
+});
+
+await run("batch5.startup.first-run-reports-blocked-permission [#21280]", {
+  env: { PI_PROGRAM_STATUS: "1", PI_EXPERIMENTAL: "1", PI_CODING_AGENT_DIR: "" },
+}, async f => {
+  mkdirSync(join(f.root, ".pi", "agent"), { recursive: true });
+  writeFileSync(join(f.root, ".pi", "agent", "models.json"), readFileSync(join(f.root, "agent", "models.json")));
+  const blocked = permissionReport("Opt-in to anonymous usage data sharing?");
+  await withPty(f, async p => {
+    const offset = p.raw().length;
+    p.send(esc);
+    await until(() => p.raw().slice(offset), programStatus("idle:app=pi") + esc + "\\");
+    await p.see("Message mito…");
+    await p.quit();
+  }, blocked);
+});
+
+await direct("batch5.theme.loads-oklch-accent [#21915]", {
+  theme: "paint-probe", env: { COLORTERM: "truecolor" },
+  files: { "agent/themes/paint-probe.json": JSON.stringify({ name: "paint-probe", colors: { accent: "oklch(62% 0.1 200)" }, vars: {} }) },
+}, p => checkTerminalAccent(p, "38;2;28;152;158m"));
+
+await direct("batch5.theme.loads-okhsl-accent-through-variable [#21916]", {
+  theme: "paint-probe", env: { COLORTERM: "truecolor" },
+  files: { "agent/themes/paint-probe.json": JSON.stringify({
+    name: "paint-probe", colors: { accent: "brand", error: "okhsl(20 90% 60%)" },
+    vars: { brand: "okhsl(250 60% 55%)" },
+  }) },
+}, async p => {
+  await checkTerminalAccent(p, "38;2;78;136;194m", "", async () => {
+    const offset = p.raw().length;
+    const notice = "✕ Unknown command: /color-probe";
+    p.send("/color-probe\r");
+    const error = await until(() => p.raw().slice(offset), notice);
+    assert(error.includes(";38;2;242;78;92m" + notice), JSON.stringify(error));
+  });
+});
+
+await liveEditor("batch5.tool.unregistered-mcp-tool-header [#21573]", {
+  turns: [{ name: "mcp__my_docs__search", args: { query: "pi" } }, "Tool request finished."],
+}, async (s, f) => {
+  s.send("Inspect the fixture\r");
+  const pane = await waitForReply(s, f, "Tool request finished.");
+  assert.equal(pane.split('my_docs/search query="pi"').length - 1, 1, pane);
+});
+
+await liveEditor("batch5.bash.remapped-interrupt-hint [#19240]", {
+  keys: { "app.interrupt": ["ctrl+g"] },
+  turns: [{ name: "bash", args: { command: "sh hold.sh" } }, "Shell settled."],
+  files: { "hold.sh": 'while [ -d "$PWD" ] && [ ! -e release ]; do sleep 0.05; done\n' },
+}, async (s, f) => {
+  try {
+    s.send("Run the shell probe\r");
+    const running = await s.see("Running... (ctrl+g to cancel)");
+    assert(!running.includes("escape to cancel"), running);
+    s.send("\x07");
+    await s.gone("Running... (ctrl+g to cancel)");
+    await s.see("> Message mito…");
+  } finally {
+    writeFileSync(join(f.root, "release"), "");
   }
 });
 
