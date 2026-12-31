@@ -24,6 +24,8 @@ pub fn is_valid_chord_error_code(code: str) -> bool {
         || code == "forbidden"
         || code == "not_ready"
         || code == "released"
+        || code == "gone"
+        || code == "too_large"
         || code == "contract_mismatch"
         || code == "timeout"
         || code == "aborted"
@@ -1032,6 +1034,16 @@ priv struct DownstreamOrigin {
     flow: OriginFlow
     trusted: bool
     pending: Vec<RelayDelivery>
+    waiting_calls: Vec<WaitingRelayCall> = []
+    waiting_bytes: u64 = 0
+}
+
+priv struct WaitingRelayCall {
+    worker: u64
+    hold: u64
+    id: u64
+    bytes: u64
+    request: WireEnvelope
 }
 
 priv struct RelayedHoldRoute {
@@ -1081,6 +1093,7 @@ priv struct RelayedCallRoute {
     downstream_link: u64
     origin: u64
     call_id: u64
+    hold: u64
     upstream_link: u64
 }
 
@@ -1096,6 +1109,7 @@ pub struct RelayRouter {
     priv upstreams: Set<(u64, u64)>
     priv holds: Vec<RelayedHoldRoute>
     priv calls: Vec<RelayedCallRoute>
+    priv call_limits: Map<u64, u64> = Map.new()
 }
 
 pub fn RelayRouter.new() -> RelayRouter {
@@ -1150,6 +1164,12 @@ pub fn RelayRouter.close_downstream(mut r: RelayRouter, link_id: u64) -> Vec<Rel
         } else {
             let _ = r.upstreams.insert((upstream, owner))
         }
+    }
+    if r.call_limits.contains(link_id) {
+        for i in 0..r.downstreams.len() {
+            for reply in move r.fail_worker_calls(i, link_id) { out.push(move reply) }
+        }
+        let _ = r.call_limits.remove(link_id)
     }
     out
 }
@@ -1234,6 +1254,9 @@ fn RelayRouter.replace_worker(mut r: RelayRouter, flow: OriginFlow, previous: u6
     let out: Vec<RelayDelivery> = []
     if previous == next || previous == flow.link_id || next == flow.link_id { return [] }
     if !r.upstreams.remove((previous, flow.origin)) { return [] }
+    if r.call_limits.contains(previous) && find_downstream_by_origin(r, flow.origin) is .Some(idx) {
+        for reply in move r.fail_worker_calls(idx, previous) { out.push(.Forward { frame: move reply }) }
+    }
     for pos in 0..r.holds.len() {
         let route = r.holds[pos]
         if route.origin != flow.origin || route.downstream_link != flow.link_id || route.upstream_link != previous { continue }
@@ -1322,6 +1345,7 @@ priv fn RelayRouter.route_downstream_frame(
                 downstream_link,
                 origin,
                 call_id,
+                hold,
                 upstream_link: up,
             })
             .Some(RelayForward {
@@ -1443,6 +1467,88 @@ priv fn relay_ack(mut flow: OriginFlow, events: Option<u64>) -> Vec<RelayDeliver
     move out
 }
 
+fn RelayRouter.note_peer_calls(mut r: RelayRouter, link: u64, calls: Option<u64>) {
+    if calls is .Some(limit) { r.call_limits.insert(link, limit) }
+    else { let _ = r.call_limits.remove(link) }
+}
+
+priv fn relay_has_call_slot(r: RelayRouter, origin: u64, worker: u64) -> bool {
+    let limit = r.call_limits.lookup(worker) ?? return true
+    let in_flight: u64 = 0
+    for call in r.calls {
+        if call.origin == origin && call.upstream_link == worker { in_flight += 1 }
+    }
+    in_flight < limit
+}
+
+priv fn relay_call_bytes(payload: Option<Payload>, trace: Option<Vec<TraceEntry>>) -> u64 {
+    let bytes: u64 = 64
+    if payload is .Some(p) {
+        bytes += p.body.raw.len()
+        for segment in p.segments { bytes += 8 + segment.len() }
+    }
+    if trace is .Some(entries) {
+        for entry in entries { bytes += 16 + entry.key.len() + entry.value.len() }
+    }
+    bytes
+}
+
+priv fn relay_call_failure(link: u64, id: u64, code: str, message: str) -> RelayForward {
+    RelayForward {
+        target_link: link,
+        env: WireEnvelope.plain(.Error { call_id: id, error_json: encode_wire_error(wire_error_from_chord(code, .None, message)) }),
+    }
+}
+
+priv fn RelayRouter.fail_worker_calls(mut r: RelayRouter, idx: u64, worker: u64) -> Vec<RelayForward> {
+    let origin = r.downstreams[idx].flow.origin
+    let link = r.downstreams[idx].flow.link_id
+    let replies: Vec<RelayForward> = []
+    for call in move std.mem.replace(mut r.calls, []) {
+        if call.origin == origin && call.upstream_link == worker {
+            replies.push(relay_call_failure(link, call.call_id, "unavailable", "Worker disconnected"))
+        } else { r.calls.push(call) }
+    }
+    for call in move std.mem.replace(mut r.downstreams[idx].waiting_calls, []) {
+        if call.worker == worker {
+            r.downstreams[idx].waiting_bytes -= call.bytes
+            replies.push(relay_call_failure(link, call.id, "unavailable", "Worker disconnected"))
+        } else { r.downstreams[idx].waiting_calls.push(move call) }
+    }
+    move replies
+}
+
+priv fn RelayRouter.resume_calls(mut r: RelayRouter, idx: u64, worker: u64, mut out: Vec<RelayDelivery>) {
+    let origin = r.downstreams[idx].flow.origin
+    let link = r.downstreams[idx].flow.link_id
+    let trusted = r.downstreams[idx].trusted
+    while !r.downstreams[idx].waiting_calls.is_empty() && relay_has_call_slot(r, origin, worker) {
+        let next = for i in 0..r.downstreams[idx].waiting_calls.len() {
+            if r.downstreams[idx].waiting_calls[i].worker == worker { break i }
+        } else { return }
+        let call = r.downstreams[idx].waiting_calls.remove(next) ?? return
+        r.downstreams[idx].waiting_bytes -= call.bytes
+        if hold_upstream(r, origin, call.hold) != .Some(worker) {
+            out.push(.Forward { frame: relay_call_failure(link, call.id, "unavailable", "Hold moved before the call was forwarded") })
+            continue
+        }
+        if r.route_downstream_frame(link, origin, trusted, worker, move call.request) is .Some(frame) {
+            out.push(.Forward { frame: move frame })
+        }
+    }
+}
+
+priv fn RelayRouter.cancel_waiting_hold(mut r: RelayRouter, idx: u64, worker: u64, hold: u64,
+    code: str, message: str, mut out: Vec<RelayDelivery>) {
+    let link = r.downstreams[idx].flow.link_id
+    for call in move std.mem.replace(mut r.downstreams[idx].waiting_calls, []) {
+        if call.worker == worker && call.hold == hold {
+            r.downstreams[idx].waiting_bytes -= call.bytes
+            out.push(.Forward { frame: relay_call_failure(link, call.id, code, message) })
+        } else { r.downstreams[idx].waiting_calls.push(move call) }
+    }
+}
+
 /// Dispatch consumer traffic and return wire forwards and local flow work in send order.
 fn RelayRouter.dispatch_downstream(
     mut r: RelayRouter, mut flow: OriginFlow, link: u64, hold_worker: u64, move env: WireEnvelope
@@ -1450,7 +1556,56 @@ fn RelayRouter.dispatch_downstream(
     let idx = find_downstream_by_origin(r, flow.origin) ?? return []
     if flow.link_id != link || r.downstreams[idx].flow.link_id != link { return [] }
     if env.frame is .Ack { events } { return relay_ack(mut flow, events)? }
+    if env.frame is .Call { hold, call_id, payload, .. } {
+        let worker = hold_upstream(r, flow.origin, hold) ?? return []
+        if r.call_limits.contains(worker) {
+            if r.calls.any(|call| call.origin == flow.origin && call.call_id == call_id)
+                || r.downstreams[idx].waiting_calls.any(|call| call.id == call_id) {
+                fail .Protocol { msg: "duplicate pending call $call_id" }
+            }
+            if !relay_has_call_slot(r, flow.origin, worker) {
+                let bytes = relay_call_bytes(payload, env.trace)
+                if r.downstreams[idx].waiting_calls.len() >= DEFAULT_CALL_WINDOW
+                    || bytes > DEFAULT_MAX_PART_BYTES - r.downstreams[idx].waiting_bytes {
+                    return [.Forward { frame: relay_call_failure(link, call_id, "unavailable", "Relay call queue exhausted") }]
+                }
+                r.downstreams[idx].waiting_calls.push(WaitingRelayCall { worker, hold, id: call_id, bytes, request: move env })
+                r.downstreams[idx].waiting_bytes += bytes
+                return []
+            }
+        }
+    }
+    let out: Vec<RelayDelivery> = []
+    if env.frame is .Abort { call_id } {
+        for i in 0..r.downstreams[idx].waiting_calls.len() {
+            if r.downstreams[idx].waiting_calls[i].id != call_id { continue }
+            let call = r.downstreams[idx].waiting_calls.remove(i) ?? return []
+            r.downstreams[idx].waiting_bytes -= call.bytes
+            return []
+        }
+        for i in 0..r.calls.len() {
+            let call = r.calls[i]
+            if call.origin != flow.origin || call.call_id != call_id { continue }
+            let _ = r.calls.swap_remove(i) ?? return []
+            out.push(.Forward { frame: RelayForward {
+                target_link: call.upstream_link, env: WireEnvelope.with_origin(flow.origin, .Abort { call_id }),
+            } })
+            r.resume_calls(idx, call.upstream_link, mut out)
+            break
+        }
+        return move out
+    }
     let frame = r.route_downstream_frame(link, flow.origin, r.downstreams[idx].trusted, hold_worker, move env) ?? return []
+    let worker = frame.target_link
+    if frame.env.frame is .Release { hold } && r.call_limits.contains(worker) {
+        out.push(.Forward { frame: move frame })
+        r.cancel_waiting_hold(idx, worker, hold, "released", "Hold released before the call was forwarded", mut out)
+        for call in move std.mem.replace(mut r.calls, []) {
+            if call.origin != flow.origin || call.upstream_link != worker || call.hold != hold { r.calls.push(call) }
+        }
+        r.resume_calls(idx, worker, mut out)
+        return move out
+    }
     [.Forward { frame: move frame }]
 }
 
@@ -1480,7 +1635,16 @@ fn RelayRouter.dispatch_upstream(
     if prepare_relayed_reply(mut flow, worker, frame.env.frame, first_answer) is .Some(state) {
         out.push(.Flush { state: move state })
     }
+    let terminal_call = frame.env.frame is .Result { .. } || frame.env.frame is .Error { .. }
+    let ended_hold: Option<u64> = match frame.env.frame {
+        .Gone { hold, .. } | .Loading { hold } => .Some(hold)
+        _ => .None
+    }
     out.push(.Forward { frame: move frame })
+    if ended_hold is .Some(hold) {
+        router.cancel_waiting_hold(idx, worker, hold, "unavailable", "Hold became unavailable before the call was forwarded", mut out)
+    }
+    if terminal_call { router.resume_calls(idx, worker, mut out) }
     move out
 }
 
@@ -1564,11 +1728,16 @@ priv fn RelayRouter.route_upstream_frame(
             })
         }
         .Gone { hold, error_json } => {
-            if hold_upstream(r, origin, hold) != .Some(upstream_link) { return .None }
-            .Some(RelayForward {
-                target_link: ds_link,
-                env: WireEnvelope { origin: .None, trace: env.trace, frame: .Gone { hold, error_json } },
-            })
+            for i in 0..r.holds.len() {
+                let route = r.holds[i]
+                if route.origin != origin || route.hold_id != hold || route.upstream_link != upstream_link { continue }
+                let _ = r.holds.swap_remove(i) ?? return .None
+                return .Some(RelayForward {
+                    target_link: ds_link,
+                    env: WireEnvelope { origin: .None, trace: env.trace, frame: .Gone { hold, error_json } },
+                })
+            }
+            .None
         }
         .Result { call_id, payload } => {
             let matched = false
