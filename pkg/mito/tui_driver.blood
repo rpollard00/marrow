@@ -285,7 +285,7 @@ priv fn build_extra_slash_commands(
     if mcp_enabled {
         out.push(marrow.mito_tui.SlashCommand {
             name: "/mcp",
-            description: "List configured and connected MCP servers",
+            description: "Manage MCP servers (/mcp enable|disable NAME)",
         })
     }
     if threads_enabled {
@@ -315,6 +315,35 @@ priv fn build_extra_slash_commands(
     out
 }
 
+priv fn show_tui_mcp_manager(mut st: marrow.mito_tui.TuiState, configs: Vec<McpServerConfig>) {
+    let lines: Vec<str> = ["MCP servers:"]
+    for cfg in configs {
+        let status = if cfg.enabled { "enabled" } else { "disabled" }
+        lines.push("  - ${cfg.name} ($status)")
+    }
+    st.push_notice(marrow.mito_ai.join_strs(lines, "\n"), false)
+}
+
+priv fn tui_mcp_configs(
+    agent_dir: str,
+    cwd: str,
+    extra_paths: Vec<str>,
+    project_trusted: bool,
+    overrides: Vec<(McpServerConfig, bool)>
+) -> Vec<McpServerConfig> needs { std.sys.Fs, std.sys.Random } {
+    let configs = discover_all_mcp_configs(agent_dir, cwd, extra_paths, project_trusted)
+    for cfg in mut configs {
+        // A session choice applies only to the exact trusted configuration it selected.
+        for override in overrides {
+            if cfg == override.0 {
+                cfg.enabled = override.1
+                break
+            }
+        }
+    }
+    configs
+}
+
 /// Reconciles the native MCP catalog and the TUI's tool allowlist after settings or trust changes.
 priv fn update_tui_mcp(
     mut eng: marrow.mito_core.SessionEngine,
@@ -324,7 +353,8 @@ priv fn update_tui_mcp(
     agent_dir: str,
     project_trusted: bool,
     hub: std.sync.Shared<std.sync.Mutex<McpHub>>,
-    tui: std.sync.Shared<std.sync.Mutex<marrow.mito_tui.TuiSession>>
+    tui: std.sync.Shared<std.sync.Mutex<marrow.mito_tui.TuiSession>>,
+    overrides: Vec<(McpServerConfig, bool)>
 ) -> (bool, Vec<str>)
     needs {
         std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns,
@@ -333,8 +363,8 @@ priv fn update_tui_mcp(
 {
     let enabled = native_mcp_enabled(options.cli_args, agent_dir, cwd, project_trusted)
     let configs = if enabled {
-        let (cfgs, _) = discover_mcp_configs_trusted_with_meta(agent_dir, cwd, options.cli_args.mcp_configs, project_trusted)
-        cfgs
+        let all = tui_mcp_configs(agent_dir, cwd, options.cli_args.mcp_configs, project_trusted, overrides)
+        all.filter { cfg => cfg.enabled }
     } else { [] }
     options.mcp_specs = mcp_configs_to_driver_specs(configs)
     let started = provide { marrow.sys.OpenSslTls, http.DnsLookup } {
@@ -1414,6 +1444,151 @@ pub fn prepare_tree_navigation_summary(
     }
 }
 
+priv layer TuiManualCompactionObserver: marrow.mito_core.SessionObserver needs { DurableSink } {
+    fn on_event(ev: marrow.mito_core.SessionEvent) -> () {
+        DurableSink.on_durable_event(ev)
+    }
+}
+
+priv fn run_tui_manual_compaction(
+    mut eng: marrow.mito_core.SessionEngine,
+    tui: std.sync.Shared<std.sync.Mutex<marrow.mito_tui.TuiSession>>,
+    timestamp: str,
+    custom_instructions: Option<str>,
+    notices: marrow.mito_ai.PiNotices
+) -> () needs { std.sys.Fs, marrow.mito_ai.LlmTransport, marrow.mito_core.EngineHooks, DurableSink } {
+    let usage_before = eng.total_usage
+    let events: Vec<marrow.mito_core.SessionEvent> = []
+    let result = provide { TuiManualCompactionObserver } {
+        try eng.compact_with_llm_live(timestamp, 4u64, mut events, custom_instructions)
+    }
+    match result {
+        .Ok(summary) => {
+            // The completion event carries a count. The stored compaction records the
+            // exact retained window and token estimate, and this call bills only the usage delta.
+            let latest = eng.store.entries[eng.store.entries.len() - 1u64]
+            let .Compaction { tokens_before, .. } = latest.payload else { return }
+            let projection = eng.store.build_session_projection()
+            // The projection starts with a synthetic summary, which the TUI renders separately.
+            let kept_messages = projection.messages.slice(1u64, projection.messages.len())
+            let usage = marrow.mito_ai.Usage {
+                total_tokens: eng.total_usage.total_tokens - usage_before.total_tokens,
+                cost: marrow.mito_ai.Cost { total: eng.total_usage.cost.total - usage_before.cost.total },
+            }
+            tui.with_mutex { mut sess =>
+                apply_compaction_end_to_tui(mut sess.state, summary, tokens_before, kept_messages, .Some(usage), notices.compaction_costs)
+                sess.state.usage = eng.total_usage
+            }
+        }
+        .Err(err) => tui.with_mutex { mut sess => sess.state.push_notice(format_engine_error(err), true) }
+    }
+}
+
+priv fn transcript_content_preview(content: Vec<marrow.mito_ai.ContentBlock>) -> str {
+    let parts: Vec<str> = []
+    for block in content {
+        match block {
+            .Text { text, .. } => parts.push(text.clone())
+            .Image { mime_type, .. } => parts.push("[Image: $mime_type]")
+            _ => ()
+        }
+    }
+    marrow.mito_ai.join_strs(parts, "\n")
+}
+
+priv fn append_transcript_message(mut st: marrow.mito_tui.TuiState, message: marrow.mito_ai.Message) {
+    match message {
+        .User { msg } => {
+            st.push_user_message(transcript_content_preview(msg.content))
+        }
+        .Assistant { msg } => {
+            let md = marrow.mito_tui.MarkdownStream.new()
+            let think = ""
+            let cards: Vec<marrow.mito_tui.ToolCard> = []
+            for b in msg.content {
+                match b {
+                    .Text { text, .. } => md.push_delta(text)
+                    .Image { mime_type, .. } => md.push_delta("\n[Image: $mime_type]\n")
+                    .Thinking { thinking, .. } => think.push(thinking)
+                    .ToolCall { id, name, arguments_json, .. } => {
+                        let fp = tui_extract_json_str(arguments_json, "path")
+                            ?? tui_extract_json_str(arguments_json, "file_path")
+                            ?? ""
+                        let old_t = tui_extract_json_str(arguments_json, "oldText")
+                            ?? tui_extract_json_str(arguments_json, "old_string")
+                            ?? ""
+                        let new_t = tui_extract_json_str(arguments_json, "newText")
+                            ?? tui_extract_json_str(arguments_json, "new_string")
+                            ?? ""
+                        cards.push(marrow.mito_tui.ToolCard {
+                            id: id.clone(),
+                            name: name.clone(),
+                            args_preview: if !arguments_json.is_empty() { arguments_json.clone() } else { fp.clone() },
+                            status: .Running,
+                            old_text: old_t,
+                            new_text: new_t,
+                            file_path: fp,
+                        })
+                    }
+                }
+            }
+            md.finish()
+            st.transcript.push(.Assistant {
+                markdown: md,
+                thinking: think,
+                tools: cards,
+                streaming: false,
+                stop_reason: .Some(msg.stop_reason),
+            })
+        }
+        .ToolResult { msg } => {
+            let out_txt = transcript_content_preview(msg.content)
+            let res_status: marrow.mito_tui.ToolCardStatus = if msg.is_error { .Error } else { .Done }
+            let idx = st.transcript.len()
+            let attached = false
+            while idx > 0u64 && !attached {
+                idx -= 1u64
+                let cur_item = st.transcript[idx].clone()
+                if cur_item is .Assistant { markdown, thinking, thinking_collapsed, tools, streaming, stop_reason } {
+                    let next_tools = tools.clone()
+                    for ti in 0..next_tools.len() {
+                        if next_tools[ti].id == msg.tool_call_id {
+                            next_tools[ti].output_preview = out_txt.clone()
+                            next_tools[ti].status = res_status
+                            attached = true
+                            break
+                        }
+                    }
+                    if attached {
+                        st.transcript[idx] = .Assistant {
+                            markdown: markdown.clone(),
+                            thinking: thinking.clone(),
+                            thinking_collapsed,
+                            tools: next_tools,
+                            streaming,
+                            stop_reason,
+                        }
+                    }
+                }
+            }
+            if !attached {
+                let md = marrow.mito_tui.MarkdownStream.new()
+                md.finish()
+                st.transcript.push(.Assistant {
+                    markdown: md,
+                    tools: [marrow.mito_tui.ToolCard {
+                        id: msg.tool_call_id.clone(),
+                        name: msg.tool_name.clone(),
+                        args_preview: "",
+                        output_preview: out_txt,
+                        status: res_status,
+                    }],
+                })
+            }
+        }
+    }
+}
+
 pub fn rebuild_transcript_from_store(
     mut st: marrow.mito_tui.TuiState,
     store: marrow.mito_core.SessionStore
@@ -1424,103 +1599,22 @@ pub fn rebuild_transcript_from_store(
     let branch = store.branch_entries(.None)
     for e in branch {
         if e.payload is .Message { message } {
-            match message {
-                .User { msg } => {
-                    let parts: Vec<str> = []
-                    for b in msg.content {
-                        if b is .Text { text, .. } { parts.push(text.clone()) }
-                    }
-                    st.push_user_message(marrow.mito_ai.join_strs(parts, "\n"))
-                }
-                .Assistant { msg } => {
-                    let md = marrow.mito_tui.MarkdownStream.new()
-                    let think = ""
-                    let cards: Vec<marrow.mito_tui.ToolCard> = []
-                    for b in msg.content {
-                        match b {
-                            .Text { text, .. } => md.push_delta(text)
-                            .Thinking { thinking, .. } => think.push(thinking)
-                            .ToolCall { id, name, arguments_json, .. } => {
-                                let fp = tui_extract_json_str(arguments_json, "path")
-                                    ?? tui_extract_json_str(arguments_json, "file_path")
-                                    ?? ""
-                                let old_t = tui_extract_json_str(arguments_json, "oldText")
-                                    ?? tui_extract_json_str(arguments_json, "old_string")
-                                    ?? ""
-                                let new_t = tui_extract_json_str(arguments_json, "newText")
-                                    ?? tui_extract_json_str(arguments_json, "new_string")
-                                    ?? ""
-                                cards.push(marrow.mito_tui.ToolCard {
-                                    id: id.clone(),
-                                    name: name.clone(),
-                                    args_preview: if !arguments_json.is_empty() { arguments_json.clone() } else { fp.clone() },
-                                    status: .Running,
-                                    old_text: old_t,
-                                    new_text: new_t,
-                                    file_path: fp,
-                                })
-                            }
-                            _ => ()
-                        }
-                    }
-                    md.finish()
-                    agg_usage.input += msg.usage.input
-                    agg_usage.output += msg.usage.output
-                    agg_usage.cache_read += msg.usage.cache_read
-                    agg_usage.cache_write += msg.usage.cache_write
-                    agg_usage.cost.input += msg.usage.cost.input
-                    agg_usage.cost.output += msg.usage.cost.output
-                    agg_usage.cost.cache_read += msg.usage.cost.cache_read
-                    agg_usage.cost.cache_write += msg.usage.cost.cache_write
-                    agg_usage.cost.total += msg.usage.cost.total
-                    let turn_prompt = msg.usage.input + msg.usage.cache_read + msg.usage.cache_write + msg.usage.output
-                    if turn_prompt > 0u64 {
-                        latest_ctx_tokens = turn_prompt
-                    } else if msg.usage.total_tokens > 0u64 {
-                        latest_ctx_tokens = msg.usage.total_tokens
-                    }
-                    st.transcript.push(.Assistant {
-                        markdown: md,
-                        thinking: think,
-                        tools: cards,
-                        streaming: false,
-                        stop_reason: .Some(msg.stop_reason),
-                    })
-                }
-                .ToolResult { msg } => {
-                    let out_parts: Vec<str> = []
-                    for b in msg.content {
-                        if b is .Text { text, .. } { out_parts.push(text.clone()) }
-                    }
-                    let out_txt = marrow.mito_ai.join_strs(out_parts, "\n")
-                    let res_status: marrow.mito_tui.ToolCardStatus = if msg.is_error { .Error } else { .Done }
-                    let idx = st.transcript.len()
-                    let attached = false
-                    while idx > 0u64 && !attached {
-                        idx -= 1u64
-                        let cur_item = st.transcript[idx].clone()
-                        if cur_item is .Assistant { markdown, thinking, thinking_collapsed, tools, streaming, stop_reason } {
-                            let next_tools = tools.clone()
-                            for ti in 0..next_tools.len() {
-                                if next_tools[ti].id == msg.tool_call_id {
-                                    next_tools[ti].output_preview = out_txt.clone()
-                                    next_tools[ti].status = res_status
-                                    attached = true
-                                    break
-                                }
-                            }
-                            if attached {
-                                st.transcript[idx] = .Assistant {
-                                    markdown: markdown.clone(),
-                                    thinking: thinking.clone(),
-                                    thinking_collapsed,
-                                    tools: next_tools,
-                                    streaming,
-                                    stop_reason,
-                                }
-                            }
-                        }
-                    }
+            append_transcript_message(mut st, message)
+            if message is .Assistant { msg } {
+                agg_usage.input += msg.usage.input
+                agg_usage.output += msg.usage.output
+                agg_usage.cache_read += msg.usage.cache_read
+                agg_usage.cache_write += msg.usage.cache_write
+                agg_usage.cost.input += msg.usage.cost.input
+                agg_usage.cost.output += msg.usage.cost.output
+                agg_usage.cost.cache_read += msg.usage.cost.cache_read
+                agg_usage.cost.cache_write += msg.usage.cost.cache_write
+                agg_usage.cost.total += msg.usage.cost.total
+                let turn_prompt = msg.usage.input + msg.usage.cache_read + msg.usage.cache_write + msg.usage.output
+                if turn_prompt > 0u64 {
+                    latest_ctx_tokens = turn_prompt
+                } else if msg.usage.total_tokens > 0u64 {
+                    latest_ctx_tokens = msg.usage.total_tokens
                 }
             }
         }
@@ -2467,6 +2561,7 @@ pub fn run_tui_interactive_full(
     let no_session = options.no_session
     let project_trusted = options.project_trusted
     let mcp_enabled = options.mcp_enabled
+    let mcp_overrides: Vec<(McpServerConfig, bool)> = []
     let threads_enabled = options.threads_enabled
     let open_resume_on_start = options.open_resume_on_start
     let init_model_name = if target.has_model { eng.config.model.id.clone() } else { "" }
@@ -3449,7 +3544,7 @@ pub fn run_tui_interactive_full(
                                 let trust_warnings: Vec<str> = []
                                 resources = load_cli_resources(options.cli_args, cwd, agent_dir, project_trusted, mut trust_warnings)
                                 let (enabled, names) = update_tui_mcp(
-                                    mut eng, mut options, target, cwd, agent_dir, project_trusted, mcp_hub, tui_box
+                                    mut eng, mut options, target, cwd, agent_dir, project_trusted, mcp_hub, tui_box, mcp_overrides
                                 )
                                 mcp_enabled = enabled
                                 allowed_tools = .Some(names)
@@ -4049,7 +4144,7 @@ pub fn run_tui_interactive_full(
                             }
 
                             let (enabled, names) = update_tui_mcp(
-                                mut eng, mut options, target, cwd, agent_dir, project_trusted, mcp_hub, tui_box
+                                mut eng, mut options, target, cwd, agent_dir, project_trusted, mcp_hub, tui_box, mcp_overrides
                             )
                             mcp_enabled = enabled
                             allowed_tools = .Some(names)
@@ -4220,41 +4315,42 @@ pub fn run_tui_interactive_full(
                             provide {
                                 marrow.sys.OpenSslTls,
                                 http.DnsLookup,
-                                LiveTuiObserver(tui_box),
-                                marrow.mito_core.ForwardAiToSessionObserver,
-                                marrow.mito_ai.ObservedHttpTransport,
+                                marrow.mito_ai.HttpTransport,
                                 TuiExtensionEngineHooks(ext_host, tui_box, cwd, true, cmp_stream_flag, first_context)
                             } {
-                                let evs: Vec<marrow.mito_core.SessionEvent> = []
-                                match try eng.compact_with_llm_live(now_timestamp(), 4u64, mut evs, custom_inst) {
-                                    .Ok(_) => {
-                                        tui_box.with_mutex { mut sess => sess.state.usage = eng.total_usage }
-                                    }
-                                    .Err(err) => {
-                                        tui_box.with_mutex { mut sess =>
-                                            sess.state.push_notice(format_engine_error(err), true)
-                                        }
-                                    }
-                                }
+                                run_tui_manual_compaction(mut eng, tui_box, now_timestamp(), custom_inst, target.settings.notices)
                             }
                             needs_paint = true
                             continue
                         }
                         if cmd_name == "/mcp" && mcp_enabled {
-                            let lines: Vec<str> = []
-                            let srv_json = mcp_hub.with_mutex { h => h.list_servers_json() }
-                            let (cfgs, _) = discover_mcp_configs_trusted_with_meta(agent_dir, cwd, options.cli_args.mcp_configs, project_trusted)
-                            if cfgs.is_empty() && srv_json == "[]" {
-                                lines.push("MCP servers: none configured")
+                            if cmd_arg.is_empty() {
+                                let cfgs = tui_mcp_configs(agent_dir, cwd, options.cli_args.mcp_configs, project_trusted, mcp_overrides)
+                                tui_box.with_mutex { mut sess => show_tui_mcp_manager(mut sess.state, cfgs) }
                             } else {
-                                lines.push("MCP servers:")
-                                for c in cfgs {
-                                    let st_s = if c.enabled { "enabled" } else { "disabled" }
-                                    lines.push("  - ${c.name} ($st_s)")
+                                let parts = cmd_arg.split(" ")
+                                if parts.len() != 2u64 || (parts[0u64] != "enable" && parts[0u64] != "disable") {
+                                    tui_box.with_mutex { mut sess => sess.state.push_notice("Usage: /mcp enable|disable NAME", true) }
+                                } else {
+                                    let name = parts[1u64]
+                                    let cfgs = discover_all_mcp_configs(agent_dir, cwd, options.cli_args.mcp_configs, project_trusted)
+                                    let config: Option<McpServerConfig> = for cfg in cfgs {
+                                        if cfg.name == name { break .Some(cfg.clone()) }
+                                    } else { .None }
+                                    if config is .Some(cfg) {
+                                        let enabled = parts[0u64] == "enable"
+                                        mcp_overrides = mcp_overrides.filter { entry => entry.0.name != name }
+                                        mcp_overrides.push((cfg.clone(), enabled))
+                                        let (_, names) = update_tui_mcp(
+                                            mut eng, mut options, target, cwd, agent_dir, project_trusted, mcp_hub, tui_box, mcp_overrides
+                                        )
+                                        allowed_tools = .Some(names)
+                                        let status = if enabled { "Enabled" } else { "Disabled" }
+                                        tui_box.with_mutex { mut sess => sess.state.push_notice("$status $name for this run.", false) }
+                                    } else {
+                                        tui_box.with_mutex { mut sess => sess.state.push_notice("Unknown MCP server: $name", true) }
+                                    }
                                 }
-                            }
-                            tui_box.with_mutex { mut sess =>
-                                sess.state.push_notice(marrow.mito_ai.join_strs(lines, "\n"), false)
                             }
                             needs_paint = true
                             continue
