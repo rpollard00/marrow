@@ -4,6 +4,7 @@ import { deepStrictEqual as eq, ok, rejects } from "node:assert/strict";
 import { Database } from "bun:sqlite";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { chmodSync } from "node:fs";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
@@ -363,10 +364,16 @@ async function main() {
     ok(port > 0);
   }
   async function stop() {
-    if (!daemon?.pid || daemon.exitCode !== null || daemon.signalCode !== null) return;
-    const ended = once(daemon, "exit");
-    daemon.kill("SIGKILL");
-    await within(ended, "daemon exit");
+    const child = daemon;
+    if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
+    const exited = once(child, "exit");
+    child.kill("SIGTERM");
+    try {
+      await within(exited, "graceful daemon exit", 2_000);
+    } catch {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    }
+    await exited;
   }
   async function local(greet = true) {
     const peer = await unix(path);
@@ -1895,6 +1902,366 @@ async function main() {
       r.done();
     }
     try {
+      // Raw Wire v6 peers exercise remote/relay.test.ts without decoding parts at the relay.
+      const stateEntry = (id: number, value: unknown, generation?: number, member = 0) =>
+        wire(id, v(1), v(member), part([["r", value]]),
+          generation === undefined ? v(0) : wire(2, v(1), v(member), v(generation)));
+      const eventsFrame = (...entries: [number, number][]) =>
+        wire(W.event, v(entries.length), ...entries.map(([id, y]) => wire(id, v(0), v(1), part({ y }))));
+      const eventAck = (count: number) => wire(W.ack | 32, v(count));
+      const expectWire = async (peer: Peer, body: Buffer) => eq(await peer.inbox.read(), { type: IPC.wire, body });
+      async function expectEvents(page: Peer, entries: [number, number][]) {
+        const r = await page.frame(W.event);
+        eq(r.list(() => [r.uint(), r.uint(), r.uint(), r.jsonPart()]),
+          entries.map(([id, y]) => [id, 0, 1, { y }]));
+        r.done();
+      }
+      async function placeWriter(page: Peer) {
+        const writer = await local();
+        writer.send(hold(1, PLACES));
+        await writer.bound(1);
+        const update = async (id: string) => {
+          writer.send(call(1, 1, 1, { id, name: id }));
+          await writer.states();
+          return (await writer.result(1)).body;
+        };
+        page.send(hold(1, PLACES));
+        const r = await page.frame(W.bound);
+        eq(r.list(() => decodeBound(r).id), [1]);
+        r.done();
+        return update;
+      }
+      async function expectPlace(page: Peer, value: unknown) {
+        const r = await page.frame(W.state);
+        eq(r.list(() => {
+          const entry = decodeState(r);
+          return [entry.id, entry.members.get(0)];
+        }), [[1, [["r", value]]]]);
+        r.done();
+      }
+      // Hold flags are encoded after the address. Decode the canonical request that ribod sent.
+      async function readRoutedHold(peer: Peer, id: number) {
+        const r = await peer.frame(W.hold | 128);
+        const origin = r.uint();
+        eq([r.uint(), r.text(), r.uint()], [id, "probe", 1]);
+        r.raw(8);
+        r.jsonPart();
+        eq(r.text(), "session");
+        r.text();
+        const flags = r.uint();
+        eq(flags & ~48, 11);
+        r.text();
+        r.raw(16);
+        eq(r.uint(), 64 * 1024 * 1024);
+        const follows = flags & 16 ? { members: r.list(() => r.uint()), n: r.uint() } : undefined;
+        r.done();
+        return { origin, rebind: Boolean(flags & 32), follows };
+      }
+      const routedWithFlags = (id: number, session: string, flags: number, ...fields: Buffer[]) =>
+        Buffer.concat([routed(id, session).subarray(0, -1), v(flags), ...fields]);
+
+      await run("[#17622] an unrelated link cannot answer a routed origin", async () => {
+        seedSession("origin-fence");
+        const [page, other, target] = await Promise.all([web(), web(), worker("origin-fence")]);
+        page.send(routed(1, "origin-fence"));
+        const origin = await receivedHold(target, "origin-fence");
+        other.send(upstream(origin, snapshot(1, "wrong")));
+        await other.ping();
+        await page.ping();
+        target.send(upstream(origin, snapshot(1, "right")));
+        eq((await page.bound(1)).members.get(0), "right");
+        await credit(target, origin);
+      });
+      await run("[#17624] a worker's Bound and three States pass before any downstream credit", async () => {
+        seedSession("credit-burst");
+        const [page, target] = await Promise.all([web(), worker("credit-burst")]);
+        page.send(routed(1, "credit-burst"));
+        const origin = await receivedHold(target, "credit-burst");
+        target.send(upstream(origin, snapshot(1, 0)));
+        for (const n of [1, 2, 3]) target.send(upstream(origin, wire(W.state, v(1), stateEntry(1, n))));
+        await expectWire(page, snapshot(1, 0));
+        for (const n of [1, 2, 3]) await expectWire(page, wire(W.state, v(1), stateEntry(1, n)));
+        await target.ping();
+        for (let n = 0; n < 4; n++) {
+          page.send(wire(W.ack));
+          await credit(target, origin);
+        }
+        await target.ping();
+      });
+      await run("[#17625] downstream ACKs return only to the two workers in send order", async () => {
+        seedSession("credit-first");
+        seedSession("credit-second");
+        const [page, first, second] = await Promise.all([web(), worker("credit-first"), worker("credit-second")]);
+        page.send(routed(1, "credit-first"));
+        const origin = await receivedHold(first, "credit-first");
+        page.send(routed(2, "credit-second"));
+        eq(await receivedHold(second, "credit-second", 2), origin);
+        first.send(upstream(origin, snapshot(1, 1)));
+        await expectWire(page, snapshot(1, 1));
+        second.send(upstream(origin, snapshot(2, 2)));
+        await expectWire(page, snapshot(2, 2));
+        await Promise.all([first.ping(), second.ping()]);
+        page.send(wire(W.ack));
+        await credit(first, origin);
+        await second.ping();
+        page.send(wire(W.ack));
+        await credit(second, origin);
+        await first.ping();
+      });
+      await run("[#17629] a routed rebind leaves local state queued until a first Bound", async () => {
+        seedSession("first-bound");
+        const [page, target] = await Promise.all([web(), worker("first-bound")]);
+        const update = await placeWriter(page);
+        await expectPlace(page, await update("rebind-window-one"));
+        page.send(routedWithFlags(2, "first-bound", 32));
+        const { origin, rebind } = await readRoutedHold(target, 2);
+        ok(rebind);
+        const queued = await update("rebind-window-two");
+        await page.ping();
+
+        target.send(upstream(origin, snapshot(2, 10)));
+        await expectWire(page, snapshot(2, 10));
+        await page.ping();
+        page.send(routed(3, "first-bound"));
+        eq(await receivedHold(target, "first-bound", 3), origin);
+        target.send(upstream(origin, snapshot(3, 11)));
+        await expectPlace(page, queued);
+        await expectWire(page, snapshot(3, 11));
+      });
+      await run("[#17632] a stale Bound cannot spend a replacement worker's first answer", async () => {
+        seedSession("stale-first");
+        seedSession("fresh-first");
+        const [page, first, second] = await Promise.all([web(), worker("stale-first"), worker("fresh-first")]);
+        const update = await placeWriter(page);
+        page.send(routed(2, "stale-first"));
+        const origin = await receivedHold(first, "stale-first", 2);
+        first.send(upstream(origin, snapshot(2, "sibling")));
+        await expectWire(page, snapshot(2, "sibling"));
+        await expectPlace(page, await update("stale-window-one"));
+        const queued = await update("stale-window-two");
+        await page.ping();
+        page.send(routed(3, "stale-first"));
+        eq(await receivedHold(first, "stale-first", 3), origin);
+        page.send(wire(W.release, v(3)));
+        await expectWire(first, upstream(origin, wire(W.release, v(3))));
+        page.send(routed(3, "fresh-first"));
+        eq(await receivedHold(second, "fresh-first", 3), origin);
+        first.send(upstream(origin, snapshot(3, "stale")));
+        await expectWire(page, wire(W.bound, v(0)));
+        second.send(upstream(origin, snapshot(3, queued)));
+        await expectPlace(page, queued);
+        await expectWire(page, snapshot(3, queued));
+      });
+      await run("[#17633] a worker Result follows the queued local commit and preserves credit order", async () => {
+        seedSession("result-after-state");
+        const [page, target] = await Promise.all([web(), worker("result-after-state")]);
+        const update = await placeWriter(page);
+        page.send(routed(2, "result-after-state"));
+        const origin = await receivedHold(target, "result-after-state", 2);
+        target.send(upstream(origin, snapshot(2, 0)));
+        await expectWire(page, snapshot(2, 0));
+        await expectPlace(page, await update("result-window-one"));
+        const queued = await update("result-window-two");
+        await page.ping();
+        const request = call(10, 2, 0, { text: "x" });
+        page.send(request);
+        await expectWire(target, upstream(origin, request));
+        target.send(upstream(origin, wire(W.result, v(10), v(1), part(1))));
+        await expectPlace(page, queued);
+        eq((await page.result(10)).body, 1);
+        page.send(wire(W.ack));
+        await page.ping();
+        await target.ping();
+        page.send(wire(W.ack));
+        await credit(target, origin);
+        for (let n = 0; n < 2; n++) page.send(wire(W.ack));
+        await page.ping();
+        for (const n of [3, 4]) await expectPlace(page, await update(`result-window-${n}`));
+        const last = await update("result-window-five");
+        await page.ping();
+        page.send(wire(W.ack));
+        await expectPlace(page, last);
+        await target.ping();
+      });
+      await run("[#17648] closing a downstream sends one Closed to each worker with no release or abort", async () => {
+        seedSession("closed-bound");
+        seedSession("closed-waiting");
+        const [page, first, second] = await Promise.all([web(), worker("closed-bound"), worker("closed-waiting")]);
+        const origin = await bindPeer(page, first, "closed-bound");
+        page.send(routed(2, "closed-waiting"));
+        eq(await receivedHold(second, "closed-waiting", 2), origin);
+        page.send(call(1, 1, 0));
+        await expectWire(first, upstream(origin, call(1, 1, 0)));
+        page.close();
+        for (const target of [first, second]) {
+          await expectWire(target, upstream(origin, wire(14)));
+          await target.ping();
+        }
+      });
+      await run("[#17654] the relay stamps its own decoded limit onto a client's Hold", async () => {
+        seedSession("limit-stamp");
+        const [page, target] = await Promise.all([web(), worker("limit-stamp")]);
+        page.send(routedWithFlags(1, "limit-stamp", 8, v(1_000_000_000)));
+        const origin = await receivedHold(target, "limit-stamp");
+        target.send(upstream(origin, snapshot(1, 1)));
+        eq((await page.bound(1)).members.get(0), 1);
+        await credit(target, origin);
+      });
+      await run("[#17656] a deflated worker State reaches the downstream byte for byte", async () => {
+        seedSession("deflated-state");
+        const [page, target] = await Promise.all([web(), worker("deflated-state")]);
+        const origin = await bindPeer(page, target, "deflated-state");
+        const notes = [{ text: "lorem ipsum ".repeat(3000) }];
+        const request = call(1, 1, 0, notes[0]);
+        page.send(request);
+        await expectWire(target, upstream(origin, request));
+        const body = wire(W.state, v(1), v(1), v(1), v(0), part([["r", notes]], true), v(0));
+        target.send(upstream(origin, body));
+        target.send(upstream(origin, wire(W.result, v(1), v(1), part(1))));
+        const forwarded = await page.inbox.read();
+        eq(forwarded, { type: IPC.wire, body });
+        const r = new Reader(forwarded.body.subarray(1));
+        eq(r.list(() => decodeState(r).members.get(0)), [[["r", notes]]]);
+        eq(r.compressedParts, 1);
+        r.done();
+        eq((await page.result(1)).body, 1);
+        page.send(wire(W.ack));
+        await credit(target, origin);
+      });
+      await run("[#17660] ordered worker events travel immediately and are credited only by the downstream", async () => {
+        seedSession("event-forward");
+        const [page, target] = await Promise.all([web(), worker("event-forward")]);
+        const origin = await bindPeer(page, target, "event-forward");
+        target.send(upstream(origin, eventsFrame([1, 1], [1, 2])));
+        await expectEvents(page, [[1, 1], [1, 2]]);
+        await target.ping();
+        page.send(eventAck(1));
+        await expectWire(target, upstream(origin, eventAck(1)));
+        await target.ping();
+      });
+      await run("[#17662] mixed and fully filtered events retain their worker tickets across Release", async () => {
+        seedSession("event-filter");
+        const [page, target] = await Promise.all([web(), worker("event-filter")]);
+        const origin = await bindPeer(page, target, "event-filter");
+        eq(await bindPeer(page, target, "event-filter", 2), origin);
+        page.send(wire(W.release, v(2)));
+        await expectWire(target, upstream(origin, wire(W.release, v(2))));
+        target.send(upstream(origin, eventsFrame([1, 1], [2, 2])));
+        target.send(upstream(origin, eventsFrame([2, 3])));
+        await expectEvents(page, [[1, 1]]);
+        await expectEvents(page, []);
+        await target.ping();
+        page.send(eventAck(2));
+        await expectWire(target, upstream(origin, eventAck(2)));
+        await target.ping();
+      });
+      await run("[#17663] an empty forwarded Event cannot credit an earlier unconsumed Event", async () => {
+        seedSession("event-credit-order");
+        const [page, target] = await Promise.all([web(), worker("event-credit-order")]);
+        const origin = await bindPeer(page, target, "event-credit-order");
+        eq(await bindPeer(page, target, "event-credit-order", 2), origin);
+        page.send(wire(W.release, v(2)));
+        await expectWire(target, upstream(origin, wire(W.release, v(2))));
+        target.send(upstream(origin, eventsFrame([1, 1])));
+        target.send(upstream(origin, eventsFrame([2, 2])));
+        await expectEvents(page, [[1, 1]]);
+        await expectEvents(page, []);
+        await target.ping();
+        for (let n = 0; n < 2; n++) {
+          page.send(eventAck(1));
+          await expectWire(target, upstream(origin, eventAck(1)));
+          await target.ping();
+        }
+      });
+      await run("[#17664] an event ACK from the old worker never credits its replacement", async () => {
+        const session = "event-replace";
+        seedSession(session);
+        const [page, first] = await Promise.all([web(), worker(session)]);
+        const origin = await bindPeer(page, first, session);
+        first.send(upstream(origin, eventsFrame([1, 1])));
+        await expectEvents(page, [[1, 1]]);
+        const second = await worker(session);
+        first.close();
+        await within(first.ended, "old event worker closing");
+        await expectWire(page, wire(12, v(1)));
+        eq(await receivedHold(second, session), origin);
+        second.send(upstream(origin, snapshot(1, 2)));
+        eq((await page.bound(1)).members.get(0), 2);
+        await credit(second, origin);
+        second.send(upstream(origin, eventsFrame([1, 2])));
+        await expectEvents(page, [[1, 2]]);
+        page.send(eventAck(1));
+        await page.ping();
+        await second.ping();
+        page.send(eventAck(1));
+        await expectWire(second, upstream(origin, eventAck(1)));
+        await second.ping();
+      });
+      await run("[#17666] downstream close drops event tickets and discards events of the old origin", async () => {
+        seedSession("event-close");
+        const [page, target] = await Promise.all([web(), worker("event-close")]);
+        const origin = await bindPeer(page, target, "event-close");
+        target.send(upstream(origin, eventsFrame([1, 1])));
+        await expectEvents(page, [[1, 1]]);
+        page.close();
+        await expectWire(target, upstream(origin, wire(14)));
+        target.send(upstream(origin, eventsFrame([1, 2])));
+        await target.ping();
+        const next = await web();
+        ok(await bindPeer(next, target, "event-close") !== origin);
+        await next.ping();
+      });
+      await run("[#17669] re-holding on the next worker preserves the latest downstream Follow", async () => {
+        const session = "follow-replace";
+        seedSession(session);
+        const [page, first] = await Promise.all([web(), worker(session)]);
+        page.send(routedWithFlags(1, session, 16, v(1), v(0), v(1)));
+        const { origin, rebind, follows } = await readRoutedHold(first, 1);
+        eq({ rebind, follows }, { rebind: false, follows: { members: [0], n: 1 } });
+        first.send(upstream(origin, snapshot(1, 0)));
+        await page.bound(1);
+        await credit(first, origin);
+        const next = follow(1, 2, [1, 2]);
+        page.send(next);
+        await expectWire(first, upstream(origin, next));
+        const second = await worker(session);
+        first.close();
+        await within(first.ended, "old follow worker closing");
+        await expectWire(page, wire(12, v(1)));
+        eq(await readRoutedHold(second, 1), { origin, rebind: true, follows: { members: [1, 2], n: 2 } });
+        second.send(upstream(origin, snapshot(1, 2)));
+        eq((await page.bound(1)).members.get(0), 2);
+        await credit(second, origin);
+      });
+      await run("[#17670] a fresh start from the new worker uses the latest set and rejects the abandoned start", async () => {
+        const session = "follow-fence";
+        seedSession(session);
+        const [page, first] = await Promise.all([web(), worker(session)]);
+        const origin = await bindPeer(page, first, session);
+        for (const [n, members] of [[1, [0]], [2, []], [3, [0]], [4, [0, 1]]] as const) {
+          const message = follow(1, n, [...members]);
+          page.send(message);
+          await expectWire(first, upstream(origin, message));
+        }
+        first.send(upstream(origin, wire(W.state, v(1), stateEntry(1, 10, 1))));
+        const [abandoned] = await page.states();
+        eq([abandoned.members.size, abandoned.fresh], [0, []]);
+        await credit(first, origin);
+        const second = await worker(session);
+        first.close();
+        await within(first.ended, "old watch worker closing");
+        await expectWire(page, wire(12, v(1)));
+        eq(await readRoutedHold(second, 1), { origin, rebind: true, follows: { members: [0, 1], n: 4 } });
+        second.send(upstream(origin, wire(W.bound, v(1), v(1), v(0), v(0), v(1), v(4))));
+        eq((await page.bound(1)).follows, 4);
+        await credit(second, origin);
+        for (const [member, value] of [[0, 30], [1, 40]]) {
+          second.send(upstream(origin, wire(W.state, v(1), stateEntry(1, value, 4, member))));
+          const [started] = await page.states();
+          eq([started.fresh, started.members.get(member)], [[[member, 4]], [["r", value]]]);
+          await credit(second, origin);
+        }
+      });
       await run("Relay roles require a live single-use same-UID ticket", async () => {
         const c = await web();
         c.send(hold(1, ticketContract, { kind: "parent" }));
@@ -2122,6 +2489,7 @@ async function main() {
         await admin.bound(9);
         const source = join(dirs.home, "relay-plugin");
         mkdirSync(source);
+        chmodSync(source, 0o755);
         writeFileSync(join(source, "plugin.json"), JSON.stringify({ name: "relay.board", version: "1",
           title: "Board", description: "Relay fixture" }));
         admin.send(call(1, 9, 0, { method: "control.preview", source }));
@@ -2522,9 +2890,15 @@ async function main() {
       eq((await within(ended, "graceful stop"))[0], 0);
     });
   } finally {
-    for (const peer of peers) peer.close();
-    await stop();
-    rmSync(root, { recursive: true, force: true });
+    try {
+      try {
+        for (const peer of peers) peer.close();
+      } finally {
+        await stop();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
     console.log(`${passed} passed, ${failed} failed, 0 skipped`);
     if (failed) process.exitCode = 1;
   }
