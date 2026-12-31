@@ -69,6 +69,8 @@ pub struct SessionEntry {
     /// Usage attached to tool-result and compaction entries in imported session logs.
     pub recorded_usage: Option<marrow.mito_ai.Usage> = .None
     pub compaction_details_json: str = ""
+    /// Noncanonical JSONL retained for lossless copies of unchanged v3 rows.
+    pub source_line: str = ""
 }
 
 @derive(Eq, Show)
@@ -169,15 +171,10 @@ pub fn encode_header_line(h: SessionHeader) -> str {
     w.finish()
 }
 
-priv fn unknown_raw_has_id(raw_json: str) -> bool {
-    let trimmed = raw_json.trim()
-    let bytes = std.bytes.of_str(trimmed)
+priv fn unknown_ids_match(raw_json: str, id: str, parent_id: Option<str>) -> bool {
+    let bytes = std.bytes.of_str(raw_json)
     let cur = std.json.Cursor.new(bytes)
-    if j_kind(cur) != .Object { return false }
-    if j_fstr(cur, "id") is .Some(id) {
-        return !id.is_empty()
-    }
-    false
+    j_fstr(cur, "id") == .Some(id.clone()) && j_fstr(cur, "parentId") == parent_id
 }
 
 priv fn rewrite_unknown_entry_ids(raw_json: str, id: str, parent_id: Option<str>) -> str {
@@ -231,8 +228,16 @@ priv fn rewrite_unknown_entry_ids(raw_json: str, id: str, parent_id: Option<str>
 }
 
 pub fn encode_entry_line(e: SessionEntry) -> str {
+    // Forking may rewire parents or compaction boundaries. Never replay stale
+    // JSON after a change to the parsed entry.
+    if !e.source_line.is_empty() && !e.source_line.contains("\n") {
+        if (try parse_entry_line(e.source_line, 1u64)) is .Ok(original) {
+            original.source_line = e.source_line.clone()
+            if original == e { return e.source_line.clone() }
+        }
+    }
     if e.payload is .Unknown { raw_json, .. } {
-        if !e.id.is_empty() && !unknown_raw_has_id(raw_json) {
+        if !e.id.is_empty() && !unknown_ids_match(raw_json, e.id, e.parent_id) {
             return rewrite_unknown_entry_ids(raw_json, e.id, e.parent_id)
         }
         return raw_json.clone()
@@ -1350,6 +1355,9 @@ priv fn open_file_impl(
         } else if header_opt is .Some(hdr_cur) {
             match try parse_entry_line_with_version(trimmed, line_no, hdr_cur.version) {
                 .Ok(e) => {
+                    if persist_migration && hdr_cur.version == SESSION_VERSION && line != encode_entry_line(e) {
+                        e.source_line = line.clone()
+                    }
                     if hdr_cur.version < 2u32 {
                         first_kept_indices.push(parse_first_kept_entry_index(trimmed))
                     }
@@ -1364,6 +1372,36 @@ priv fn open_file_impl(
         }
     }
     let .Some(hdr) = header_opt else {
+        if persist_migration && repair_tail && line_no == 0u64 && read_snapshot is .Some(snapshot) &&
+            snapshot.kind == .File && snapshot.len == 0u64 {
+            let (writer_path, lock_fd) = lock_session_writer(path)?
+            defer { let _ = (try std.sys.Fs.close(move lock_fd)).ok() }
+            if (try std.sys.Fs.stat(writer_path)).ok() != read_snapshot {
+                fail .Io { detail: "session file changed while opening $path" }
+            }
+            let .Ok(cwd) = try std.sys.Fs.resolve(".") else {
+                fail .Io { detail: "failed to resolve session working directory" }
+            }
+            // The opener has only Fs. Timestamp the lock (never the source)
+            // and use filesystem nonces for the UUIDv7 random fields.
+            if (try std.sys.Fs.set_times_fd(lock_fd, .Omit, .Now)).is_err() {
+                fail .Io { detail: "failed to timestamp session lock $path" }
+            }
+            let .Ok(lock_stat) = try std.sys.Fs.stat_fd(lock_fd) else {
+                fail .Io { detail: "failed to stat session lock $path" }
+            }
+            let (_, high) = std.sys.Fs.temp_seed(writer_path)
+            let (_, low) = std.sys.Fs.temp_seed("$writer_path.lock")
+            let entropy = std.bytes.Bytes.new()
+            entropy.push_u64_be(high)
+            entropy.push_u64_be(low)
+            let now = lock_stat.modified
+            let id = generate_uuid_v7_from_parts(now.ns / 1_000_000, entropy.view_of())
+            let store = SessionStore.with_file(path, id, cwd, session_millis(std.time.format_rfc3339(now)))
+            write_store_atomic(writer_path, store.header, store.entries)?
+            store.flushed = true
+            return store
+        }
         if !saw_nonempty {
             fail .Malformed { line: 1u64, detail: "empty session file" }
         }
@@ -2162,6 +2200,19 @@ pub fn SessionStore.build_session_projection(
     build_branch_projection(path)
 }
 
+priv fn projected_entry_tokens(entry: ProjectedEntry, shell_tokens: Map<str, u64>) -> u64 {
+    // Display wrappers, status and spill notices are not part of Pi's
+    // command.length + output.length estimate.
+    if entry.role == "bashExecution" && shell_tokens.lookup(entry.source_entry_id) is .Some(tokens) {
+        return tokens
+    }
+    if entry.message is .Some(m) { return estimate_message_tokens(m) }
+    if !entry.custom_blocks.is_empty() { return estimate_content_blocks_tokens(entry.custom_blocks) }
+    if entry.custom_content is .Some(cc) { return estimate_chars_tokens(utf16_length(cc)) }
+    if entry.summary is .Some(summary) { return estimate_chars_tokens(utf16_length(summary)) }
+    0u64
+}
+
 /// Estimates context tokens for a projected session branch:
 /// - Never trusts assistant usage captured before the latest `ContextEdit` or `Compaction`.
 /// - Includes effective `SystemMessage` content tokens when falling back to heuristic estimation.
@@ -2169,7 +2220,12 @@ pub fn estimate_projected_context_tokens(
     projection: SessionProjection,
     branch: Vec<SessionEntry>
 ) -> ContextTokenEstimate {
-    let _ = branch
+    let shell_tokens = Map.new<str, u64>()
+    for entry in branch {
+        if entry.payload is .BashExecution { .. } {
+            shell_tokens.insert(entry.id.clone(), estimate_entry_tokens(entry))
+        }
+    }
     if projection.last_usage_after_edit_and_compaction is .Some(u) {
         if projection.last_usage_entry_id is .Some(uid) {
             let usage_tokens = calculate_context_tokens(u)
@@ -2182,15 +2238,7 @@ pub fn estimate_projected_context_tokens(
                     }
                     continue
                 }
-                if pe.message is .Some(m) {
-                    trailing = trailing + estimate_message_tokens(m)
-                } else if !pe.custom_blocks.is_empty() {
-                    trailing = trailing + estimate_content_blocks_tokens(pe.custom_blocks)
-                } else if pe.custom_content is .Some(cc) {
-                    trailing = trailing + estimate_chars_tokens(utf16_length(cc))
-                } else if pe.summary is .Some(s) {
-                    trailing = trailing + estimate_chars_tokens(utf16_length(s))
-                }
+                trailing += projected_entry_tokens(pe, shell_tokens)
             }
             return ContextTokenEstimate {
                 tokens: usage_tokens + trailing,
@@ -2205,15 +2253,7 @@ pub fn estimate_projected_context_tokens(
         total = total + estimate_chars_tokens(utf16_length(sc))
     }
     for pe in projection.entries {
-        if pe.message is .Some(m) {
-            total = total + estimate_message_tokens(m)
-        } else if !pe.custom_blocks.is_empty() {
-            total = total + estimate_content_blocks_tokens(pe.custom_blocks)
-        } else if pe.custom_content is .Some(cc) {
-            total = total + estimate_chars_tokens(utf16_length(cc))
-        } else if pe.summary is .Some(s) {
-            total = total + estimate_chars_tokens(utf16_length(s))
-        }
+        total += projected_entry_tokens(pe, shell_tokens)
     }
     ContextTokenEstimate {
         tokens: total,
@@ -2256,10 +2296,19 @@ pub fn default_sessions_dir(agent_dir: str, cwd: str) -> str {
     "$agent_dir/sessions/$encoded"
 }
 
+priv fn session_millis(timestamp: str) -> str {
+    // Blood's wall clock renders nanoseconds. Pi filenames use Date.toISOString().
+    if timestamp.len() > 24u64 && timestamp.byte(19) == '.' && timestamp.ends_with("Z") &&
+        (try std.time.parse_rfc3339(timestamp)).is_ok() {
+        return "${timestamp[0..23]}Z"
+    }
+    timestamp.clone()
+}
+
 /// Returns a new JSONL session file path under `sessions_dir`:
 /// `<sessions_dir>/<timestamp-with-colons-and-dots-dashed>_<id>.jsonl`.
 pub fn new_persisted_session_path(sessions_dir: str, timestamp: str, id: str) -> str {
-    let safe_ts = timestamp.replace(":", "-").replace(".", "-")
+    let safe_ts = session_millis(timestamp).replace(":", "-").replace(".", "-")
     "$sessions_dir/${safe_ts}_${id}.jsonl"
 }
 
@@ -2628,6 +2677,18 @@ pub fn find_session(sessions_dir: str, id_or_path: str) -> Option<str> needs { s
     .None
 }
 
+// Forks can share a millisecond timestamp and a custom ID. Claim the file on open.
+priv fn create_session_file(path: str, bytes: [u8]) -> ()
+    needs { std.sys.Fs }
+    fails { StoreError }
+{
+    let (writer_path, lock_fd) = lock_session_writer(path)?
+    defer { let _ = (try std.sys.Fs.close(move lock_fd)).ok() }
+    let dirty_on_disk = false
+    let failed_write: Option<(Option<u64>, std.sys.Stat)> = .None
+    append_line_atomic(writer_path, bytes, mut dirty_on_disk, mut failed_write, true)?
+}
+
 priv fn write_session_text(path: str, text: str) -> ()
     needs { std.sys.Fs }
     fails { StoreError }
@@ -2702,7 +2763,8 @@ pub fn fork_session_to_file(
         next_seq: store.next_seq,
     }
     if forked.flushed {
-        write_full_store_to_file(forked, new_path)?
+        let buf = encode_store_lines(forked.header, forked.entries, "")
+        create_session_file(new_path, buf.view_of())?
     }
     (forked, extracted_text)
 }
@@ -2740,7 +2802,8 @@ pub fn clone_session_to_file(
         flushed: true,
         next_seq: store.next_seq,
     }
-    write_full_store_to_file(cloned, new_path)?
+    let buf = encode_store_lines(cloned.header, cloned.entries, "")
+    create_session_file(new_path, buf.view_of())?
     cloned
 }
 
@@ -4598,7 +4661,7 @@ pub fn fork_session_from_file(
             let _ = parse_header_line(trimmed, 1u64)?
             saw_header = true
         } else {
-            entry_lines.push(trimmed)
+            entry_lines.push(raw_line.clone())
         }
     }
     if !saw_header {
@@ -4619,8 +4682,7 @@ pub fn fork_session_from_file(
         buf.push_str(el)
         buf.push_byte(10u8)
     }
-    let out_text = (try std.text.from_utf8_slice(buf.view_of())).ok() ?? ""
-    write_session_text(new_path, out_text)?
+    create_session_file(new_path, buf.view_of())?
     SessionStore.open_file(new_path)?
 }
 
