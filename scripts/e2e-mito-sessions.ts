@@ -40,6 +40,7 @@ interface HoldGate {
 }
 
 interface MockTurn {
+  reasoning?: string;
   text?: string | string[];
   toolCalls?: ToolCallTurn[];
   finishReason?: string;
@@ -214,6 +215,7 @@ function createMockAiServer() {
             );
 
           if (!sendDelta({ role: "assistant" })) return;
+          if (turn.reasoning && !sendDelta({ reasoning_content: turn.reasoning })) return;
           const chunks = chunkList(turn.text, 2);
           if (turn.hold) {
             if (chunks.length === 0) chunks.push("held-chunk");
@@ -499,16 +501,21 @@ async function runMito(
       // ignore
     }
   }, timeoutMs);
-  const [stdout, stderr, code] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  clearTimeout(timer);
-  if (timedOut) {
-    throw new Error(`mito timed out after ${timeoutMs}ms: ${args.join(" ")}\nstdout=${stdout}\nstderr=${stderr}`);
+  try {
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    if (timedOut) {
+      throw new Error(`mito timed out after ${timeoutMs}ms: ${args.join(" ")}\nstdout=${stdout}\nstderr=${stderr}`);
+    }
+    return { code, stdout, stderr };
+  } finally {
+    clearTimeout(timer);
+    if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
+    await proc.exited;
   }
-  return { code, stdout, stderr };
 }
 
 const COMMON_FLAGS = [
@@ -8951,6 +8958,308 @@ async function main() {
       assert(mock.requests.length === 1 && compactions(entries).length === 0 &&
         (entriesOfRole(entries, "assistant").at(-1)?.message as RpcRow)?.stopReason === "aborted", "the aborted turn did not settle cleanly");
       return "the prior successful usage stayed above threshold without starting a summary after the abort";
+    });
+
+    function providerSystemMessages(request: CapturedRequest) {
+      return (request.body.messages as RpcRow[]).filter(message => message.role === "system");
+    }
+
+    function providerToolNames(request: CapturedRequest) {
+      const tools = request.body.tools as { function: { name: string } }[] | undefined;
+      return (tools ?? []).map(tool => tool.function.name).sort();
+    }
+
+    function compactableHistory(env: IsolatedEnv) {
+      return restoredTranscript(env, [
+        user("Earlier question"), restoredAssistant("Earlier answer"),
+        user("Recent question"), restoredAssistant("Recent answer"),
+      ]);
+    }
+
+    await runScenario("[#20941] The explicit in-memory session keeps its identity and its conversation off disk", async env => {
+      mock.setTurns([{ text: "First reply" }, { text: "Second reply" }]);
+      await withRpcArgs(env, ["--no-session", "--session-id", "in-memory-override"], async rpc => {
+        const first = await sessionCommand(rpc, "get_state");
+        assert(first.sessionId === "in-memory-override" && first.sessionFile === null, JSON.stringify(first));
+        await settledPrompt(rpc, "First prompt");
+        await settledPrompt(rpc, "Second prompt");
+        const second = await sessionCommand(rpc, "get_state");
+        assert(second.sessionId === first.sessionId && second.sessionFile === null, JSON.stringify(second));
+      });
+      assert(walkFiles(env.root, ".jsonl").length === 0 &&
+        Bun.deepEquals(requestUserTexts(mock.requests[1]), ["First prompt", "Second prompt"]),
+        "the explicit in-memory session lost history or wrote to disk");
+      return "both turns used the explicit in-memory identity and no transcript was created";
+    });
+
+    for (const [title, skillSource, tool, advertised] of [
+      ["[#20944] Default resource loading advertises a discovered skill", "discovery", "read", true],
+      ["[#20945] Disabling skill loading suppresses discovered skills", "disabled", "read", false],
+      ["[#20946] An explicitly supplied skill is available when discovery is disabled", "explicit", "read", true],
+      ["[#21862] Skills are omitted from the provider prompt without read or bash", "discovery", "write", false],
+    ] as const) {
+      await runScenario(title, async env => {
+        const path = fixture(env.agentDir, "skills/session-review/SKILL.md",
+          "---\nname: session-review\ndescription: Review a stored conversation.\n---\n\nReview instructions.");
+        const flags = [...resourceArgs, "--tools", tool];
+        if (skillSource !== "discovery") flags.push("--no-skills");
+        if (skillSource === "explicit") flags.push("--skill", path);
+        const request = await printOnce(env, "Review this conversation", flags);
+        const head = providerSystemMessages(request)[0];
+        assert(typeof head?.content === "string" && head.content.includes("<available_skills>") === advertised &&
+          head.content.includes("<name>session-review</name>") === advertised &&
+          head.content.includes("Review a stored conversation.") === advertised, JSON.stringify(head));
+        return advertised ? "the skill name and description reached the provider" : "the provider received no skill catalog";
+      });
+    }
+
+    await runScenario("[#21855] Appended instructions and project context occupy their own prompt sections", async env => {
+      const path = fixture(env.cwd, "AGENTS.md", "Project instructions.");
+      const request = await printOnce(env, "Check the instructions", [
+        ...resourceArgs, "--approve", "--system-prompt", "You are Exact.",
+        "--append-system-prompt", "Additional instructions.", "--no-tools",
+      ]);
+      const { content } = providerSystemMessages(request)[0];
+      assert(typeof content === "string" && content.includes("<addendum>\nAdditional instructions.\n</addendum>") &&
+        content.includes('<project_context>\nProject-specific instructions and guidelines:\n\n<project_instructions path="' +
+          path + '">\nProject instructions.\n</project_instructions>') &&
+        content.includes("<cwd>\n" + env.cwd + "\n</cwd>"), String(content));
+      return "the provider received separate addendum, project instructions and working directory sections";
+    });
+
+    await runScenario("[#21856] The system prompt names all four default tools", async env => {
+      const request = await printOnce(env, "Check your tools");
+      const { content } = providerSystemMessages(request)[0];
+      assert(typeof content === "string" && ["read", "bash", "edit", "write"].every(name => content.includes("- " + name + ":")),
+        String(content));
+      assert(["bash", "edit", "read", "write"].every(name => providerToolNames(request).includes(name)), JSON.stringify(request.body.tools));
+      return "read, bash, edit and write were declared in the prompt and on the provider request";
+    });
+
+    await runScenario("[#21846] A forced extension prompt is used for its turn and is never recorded", async env => {
+      const path = join(env.sessionsDir, "forced-system-prompt.jsonl");
+      const source = `export default pi => pi.on("before_agent_start", event =>
+        event.prompt === "Force this turn" ? { systemPrompt: "Exact prompt." } : undefined);`;
+      mock.setTurns([{ text: "First" }, { text: "Forced" }, { text: "Last" }]);
+      await withTestExtension(env, path, source, async rpc => {
+        for (const prompt of ["Normal turn", "Force this turn", "Normal again"]) await settledPrompt(rpc, prompt);
+      });
+      assert(mock.requests.length === 3, "expected three requests");
+      const [initial, forced, next] = mock.requests.map(providerSystemMessages);
+      assert(initial.length === 1 && forced.length === 1 && forced[0].content === "Exact prompt." &&
+        Bun.deepEquals(initial, next), JSON.stringify({ initial, forced, next }));
+      assert(!readSession(path).raw.includes("Exact prompt."), "the temporary prompt entered the stored transcript");
+      return "only the designated turn used the exact temporary prompt and the default returned on the next turn";
+    });
+
+    for (const [title, withAgentSkill, project] of [
+      ["[#21621] An agent skill takes precedence over a package skill", true, false],
+      ["[#21622] A project skill takes precedence over a package skill", false, true],
+      ["[#21623] A project skill takes precedence over both agent and package skills", true, true],
+    ] as const) {
+      await runScenario(title, async env => {
+        const pkg = join(env.root, "fake-package");
+        fixture(pkg, "package.json", JSON.stringify({ name: "fake-package", version: "1.0.0", pi: { skills: ["skills/same-name"] } }));
+        const skill = (source: string) => "---\nname: same-name\ndescription: " + source + " instructions.\n---\n" + source + " body";
+        const packaged = fixture(pkg, "skills/same-name/SKILL.md", skill("Package"));
+        writeFileSync(env.settingsJsonPath, JSON.stringify(defaultSettingsObj({ packages: [pkg] })));
+        const flags = [...resourceArgs, "--approve", "--tools", "read"];
+        const packageOnly = await printOnce(env, "/skill:same-name", flags);
+        assert(String(providerSystemMessages(packageOnly)[0].content).includes(packaged) &&
+          requestUserTexts(packageOnly).at(-1)?.includes("Package body"), "the package skill was never loaded");
+        mock.reset();
+        const userPath = withAgentSkill ? fixture(env.agentDir, "skills/same-name/SKILL.md", skill("Agent")) : undefined;
+        const projectPath = project ? fixture(env.cwd, ".pi/skills/same-name/SKILL.md", skill("Project")) : undefined;
+        const request = await printOnce(env, "/skill:same-name", flags);
+        const { content } = providerSystemMessages(request)[0];
+        const expected = project ? "Project" : "Agent";
+        const prompt = requestUserTexts(request).at(-1);
+        assert(typeof content === "string" && content.includes(projectPath ?? userPath!) &&
+          content.includes(expected + " instructions.") && !content.includes(packaged) &&
+          (!project || !userPath || !content.includes(userPath)), String(content));
+        assert(prompt?.includes(expected + " body") && !prompt.includes("Package body"), String(prompt));
+        return "the winning skill supplied both the catalog description and the expanded slash command";
+      });
+    }
+
+    await runScenario("[#22135] Saved ancestor trust applies until a child directory overrides it", async env => {
+      fixture(env.cwd, ".pi/prompts/trust-probe.md", "---\ndescription: Project trust probe.\n---\nProject probe.");
+      const hasProjectPrompt = async () => (await commands(env)).some(command => command.name === "trust-probe");
+      assert(!await hasProjectPrompt(), "project resources were loaded before trust was granted");
+      const trust = fixture(env.agentDir, "trust.json", JSON.stringify({ [env.root]: true }));
+      assert(await hasProjectPrompt(), "the project did not inherit the ancestor grant");
+      writeFileSync(trust, JSON.stringify({ [env.root]: true, [env.cwd]: false }));
+      assert(!await hasProjectPrompt(), "the explicit project denial did not override the ancestor");
+      writeFileSync(trust, JSON.stringify({ [env.root]: true }));
+      assert(await hasProjectPrompt(), "removing the child decision did not restore inheritance");
+      return "the project prompt followed the nearest persisted trust decision across four launches";
+    });
+
+    await runScenario("[#22136] A project settings file triggers trust gating", async env => {
+      const flags = [...resourceArgs, "--exclude-tools", "t3_*,delegate_task,task_status,task_cancel"];
+      writeProjectSettings(env, { defaultTools: ["grep"] });
+      const untrusted = await printOnce(env, "Untrusted tools", flags);
+      mock.reset();
+      const trusted = await printOnce(env, "Trusted tools", [...flags, "--approve"]);
+      assert(providerToolNames(untrusted).includes("read") && !providerToolNames(untrusted).includes("grep") &&
+        Bun.deepEquals(providerToolNames(trusted), ["grep"]), JSON.stringify([providerToolNames(untrusted), providerToolNames(trusted)]));
+      return "the project tool settings became active only after a trust grant";
+    });
+
+    for (const [title, suffix] of [
+      ["[#20185] A thinking suffix on a slash-containing custom model ID stays off the provider wire", ":high"],
+      ["[#20186] A slash-containing custom model ID works without a thinking suffix", ""],
+    ] as const) {
+      await runScenario(title, async env => {
+        const config = defaultModelsConfig(mock.origin);
+        const model = config.providers["s9-oai"].models[1];
+        model.id = "fixture-org/reasoning-model";
+        writeFileSync(env.modelsJsonPath, JSON.stringify(config));
+        mock.setTurns([{ text: "Model selected" }]);
+        const args = [...COMMON_FLAGS, "--model", "s9-oai/" + model.id + suffix, "--no-session", "--mode", "rpc"];
+        const rpc = new RpcClient(bin, args, env);
+        try {
+          const state = await sessionCommand(rpc, "get_state");
+          assert((state.model as RpcRow)?.id === model.id && (state.model as RpcRow)?.provider === "s9-oai", JSON.stringify(state));
+          if (suffix) assert(state.thinkingLevel === "high", JSON.stringify(state));
+          await settledPrompt(rpc, "Select the custom model");
+        } finally {
+          assert((await rpc.close()) === 0, rpc.stderr);
+        }
+        assert(mock.requests.length === 1 && mock.requests[0].body.model === model.id, JSON.stringify(mock.requests));
+        return "the configured provider received the exact custom model ID";
+      });
+    }
+
+    await runScenario("[#21475] Cycling models and thinking levels leaves configured defaults intact", async env => {
+      const path = join(env.sessionsDir, "cycling.jsonl");
+      const flags = [...COMMON_FLAGS, "--session", path, "--mode", "rpc"];
+      const rpc = new RpcClient(bin, flags, env);
+      try {
+        await sessionCommand(rpc, "cycle_model");
+        await sessionCommand(rpc, "set_thinking_level", { level: "off" });
+        await sessionCommand(rpc, "cycle_thinking_level");
+        const state = await sessionCommand(rpc, "get_state");
+        assert((state.model as RpcRow).id === "alt-model" && state.thinkingLevel === "minimal", JSON.stringify(state));
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+      const settings = JSON.parse(readFileSync(env.settingsJsonPath, "utf8"));
+      assert(settings.defaultModel === "reasoning-model" && settings.defaultThinkingLevel === "low", JSON.stringify(settings));
+      return "the new selection and thinking level applied only to the current session";
+    }, { settingsObj: { defaultProvider: "s9-oai", defaultModel: "reasoning-model", defaultThinkingLevel: "low",
+      enabledModels: ["s9-oai/reasoning-model", "s9-oai/alt-model"] } });
+
+    await runScenario("[#21543] Streaming emits thinking, text and tool-call deltas", async env => {
+      const path = join(env.sessionsDir, "stream-deltas.jsonl");
+      mock.setTurns([{ reasoning: "Plan first", text: "Answer", toolCalls: [
+        { id: "echo-call", name: "echo", arguments: { text: "hello" } },
+      ] }, { text: "Done" }]);
+      await withTestExtension(env, path, `export default pi => { ${echoTool} };`, async rpc => {
+        await settledPrompt(rpc, "Check the stream");
+        const deltas = rpc.transcript.filter(event => event.type === "message_update")
+          .map(event => event.assistantMessageEvent as RpcRow);
+        for (const type of ["thinking_delta", "text_delta", "toolcall_delta"]) {
+          assert(deltas.some(delta => delta?.type === type), JSON.stringify(deltas));
+        }
+      }, ["--model", "reasoning-model", "--tools", "echo"]);
+      return "real provider frames produced all three upstream public delta types";
+    });
+
+    await runScenario("[#21644] The session retries a provider error identifying a lost connection", async env => {
+      const path = join(env.sessionsDir, "lost-connection.jsonl");
+      mock.setTurns([{ httpStatus: 400, httpBody: '{"error":{"message":"Network connection lost."}}' }, { text: "Reconnected" }]);
+      await withSessionRpc(env, path, async rpc => {
+        await settledPrompt(rpc, "Recover the connection");
+        const start = rpc.transcript.filter(event => event.type === "auto_retry_start");
+        const end = rpc.transcript.filter(event => event.type === "auto_retry_end");
+        assert(start.length === 1 && String(start[0].errorMessage).includes("Network connection lost.") &&
+          end.length === 1 && end[0].success === true, JSON.stringify({ start, end }));
+      });
+      assert(mock.requests.length === 2 && entryMessageText(readSession(path).entries.at(-1)!) === "Reconnected",
+        "the lost connection was not retried once");
+      return "a provider error carrying the connection-lost reason was followed by one successful retry";
+    }, { settingsObj: liveRetries });
+
+    await runScenario("[#21697] Explicit provider retry guidance is sufficient to retry the turn", async env => {
+      const cases = [
+        "An error occurred while processing your request. You can retry your request, or contact us through our help center at help.openai.com if the error persists. Please include the request ID req_******** in your message.",
+        '{"message":"The system encountered an unexpected error during processing. Try your request again."}',
+      ];
+      for (const guidance of cases) {
+        mock.reset();
+        mock.setTurns([{ httpStatus: 400, httpBody: guidance.startsWith("{") ? guidance : JSON.stringify({ error: { message: guidance } }) }, { text: "Recovered" }]);
+        await withSessionRpc(env, undefined, async rpc => {
+          await settledPrompt(rpc, "Follow the retry guidance");
+          const starts = rpc.transcript.filter(event => event.type === "auto_retry_start");
+          const ends = rpc.transcript.filter(event => event.type === "auto_retry_end");
+          assert(starts.length === 1 && String(starts[0].errorMessage).includes(guidance) &&
+            ends.length === 1 && ends[0].success === true && mock.requests.length === 2, JSON.stringify({ starts, ends }));
+          assert(contentText((await conversation(rpc)).at(-1)?.content) === "Recovered", "the retry did not produce an answer");
+        });
+      }
+      return "both provider-specific messages triggered a retry despite the HTTP 400 status";
+    }, { settingsObj: liveRetries });
+
+    await runScenario("[#21389] A standalone compaction request bypasses the conversation context hook", async env => {
+      const path = compactableHistory(env);
+      const source = `export default pi => pi.on("context", event => ({
+        messages: [...event.messages, { role: "user", content: "Conversation hook marker", timestamp: 1 }],
+      }));`;
+      mock.setTurns([{ text: "Conversational answer" }, { text: "Standalone summary" }]);
+      await withTestExtension(env, path, source, async rpc => {
+        await settledPrompt(rpc, "Check the context hook");
+        const result = await sessionCommand(rpc, "compact", { keepTail: 2 });
+        assert(result.summary === "Standalone summary", JSON.stringify(result));
+      });
+      assert(mock.requests.length === 2 && requestMessagesJson(mock.requests[0]).includes("Conversation hook marker") &&
+        !requestMessagesJson(mock.requests[1]).includes("Conversation hook marker") &&
+        requestMessagesJson(mock.requests[1]).includes("Earlier question"), JSON.stringify(mock.requests.map(requestUserTexts)));
+      assert(!Bun.deepEquals(providerSystemMessages(mock.requests[0]), providerSystemMessages(mock.requests[1])),
+        "the summary request used the ordinary conversation prompt");
+      return "the chat hook changed the chat request and the separate summary used its own prompt and history";
+    });
+
+    await runScenario("[#21388] Manual compaction authenticates with the provider's bearer header", async env => {
+      const config = defaultModelsConfig(mock.origin);
+      const { apiKey, ...provider } = config.providers["s9-oai"];
+      writeFileSync(env.modelsJsonPath, JSON.stringify({ providers: {
+        "s9-oai": { ...provider, headers: { Authorization: "Bearer ambient-token" } },
+      } }));
+      const path = compactableHistory(env);
+      mock.setTurns([{ text: "Bearer-authenticated summary" }]);
+      const result = await withSessionRpc(env, path, rpc => sessionCommand(rpc, "compact", { keepTail: 2 }));
+      assert(result.summary === "Bearer-authenticated summary" && mock.requests.length === 1 &&
+        mock.requests[0].headers.authorization === "Bearer ambient-token", JSON.stringify(result));
+      return "the summarizer sent the provider's bearer credential without an API-key field";
+    });
+
+    await runScenario("[#21403] A successful response over context capacity compacts without retrying", async env => {
+      const path = compactableHistory(env);
+      mock.setTurns([{ text: "Completed answer", usage: { input: 128_100, output: 5 } }, { text: "Overflow summary" }]);
+      await withSessionRpc(env, path, async rpc => {
+        await settledPrompt(rpc, "Send a completed response " + "x".repeat(80_000));
+        const events = rpc.transcript.filter(event => event.type === "compaction_end");
+        assert(events.length === 1 && events[0].reason === "overflow" && events[0].willRetry === false &&
+          events[0].aborted === false, JSON.stringify(events));
+      });
+      const { entries } = readSession(path);
+      assert(mock.requests.length === 2 && compactions(entries).length === 1 && compactions(entries)[0].summary === "Overflow summary" &&
+        entriesOfRole(entries, "assistant").filter(entry => entryMessageText(entry) === "Completed answer").length === 1,
+        "the completed response or its summary was lost");
+      return "the completed answer was saved once and the only additional provider call summarized its history";
+    }, { settingsObj: { compaction: { enabled: true, reserveTokens: 0, keepRecentTokens: 1 } } });
+
+    await runScenario("[#21321] Bash emits a replacement character for incomplete UTF-8 at EOF", async env => {
+      await withSessionRpc(env, undefined, async rpc => {
+        rpc.send({ id: "partial-utf8", type: "bash", command: "printf 'ok\\303'" });
+        const response = await rpc.waitForResponse("partial-utf8");
+        const text = rpc.transcript.filter(event => event.type === "bash_execution_update" && event.id === "partial-utf8")
+          .map(event => event.delta).join("");
+        assert(response.success === true && (response.data as RpcRow).output === "ok\uFFFD" && text === "ok\uFFFD",
+          JSON.stringify({ response, text }));
+      });
+      return "the incomplete byte was replaced consistently in the update and final output";
     });
 
   } finally {
