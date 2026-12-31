@@ -703,9 +703,7 @@ await cliScenario("[#21658] signal shutdown runs extension cleanup in raw mode a
 
 await cliScenario("[#21709] a tool changes the advertised and executable tools in the same run", async (fixture) => {
   const afterParameters = { type: "object", properties: { message: { type: "string" } }, required: ["message"] };
-  const settingsPath = join(fixture.agentDir, "settings.json");
-  const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
-  writeFileSync(settingsPath, JSON.stringify({ ...settings, defaultTools: ["switch_tools"], excludeTools: ["write"] }));
+  updateSettings(fixture, { excludeTools: ["write"] });
   extend(fixture, `
     export default function(pi) {
       const parameters = { type: "object", properties: {} };
@@ -725,6 +723,7 @@ await cliScenario("[#21709] a tool changes the advertised and executable tools i
           details: {},
         }),
       });
+      pi.on("session_start", () => pi.setActiveTools(["switch_tools"]));
     }
   `);
   fixture.reply = () => {
@@ -752,9 +751,6 @@ await cliScenario("[#21709] a tool changes the advertised and executable tools i
 });
 
 await cliScenario("prepare_next_turn refreshes the live tool set without a message_end handler", async (fixture) => {
-  const settingsPath = join(fixture.agentDir, "settings.json");
-  const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
-  writeFileSync(settingsPath, JSON.stringify({ ...settings, defaultTools: ["before_switch"] }));
   extend(fixture, `
     export default function(pi) {
       const parameters = { type: "object", properties: {} };
@@ -764,6 +760,7 @@ await cliScenario("prepare_next_turn refreshes the live tool set without a messa
           execute: async () => ({ content: [{ type: "text", text: name + " executed" }], details: {} }),
         });
       }
+      pi.on("session_start", () => pi.setActiveTools(["before_switch"]));
       pi.on("prepare_next_turn", (ev) => {
         if (ev.turnIndex === 1) {
           pi.setActiveTools(["after_switch"]);
@@ -3446,8 +3443,8 @@ await cliScenario("[#19127] Batch 9 --exclude-tools removes both requested names
   assert.deepEqual(await batch9Print(fixture, ["--exclude-tools", "read,bash"]), ["write"]);
 });
 
-await cliScenario("[#19129] Batch 9 --no-tools overrides an explicit tool list", async (fixture) => {
-  assert.deepEqual(await batch9Print(fixture, ["--no-tools", "--tools", "read,bash"]), []);
+await cliScenario("[#19129] Batch 9 an explicit tool list overrides --no-tools", async (fixture) => {
+  assert.deepEqual(await batch9Print(fixture, ["--no-tools", "--tools", "read,bash"]), ["bash", "read"]);
 });
 
 await cliScenario("[#19130] Batch 9 --no-builtin-tools overrides built-ins in the explicit tool list", async (fixture) => {
@@ -5659,10 +5656,10 @@ await cliScenario("Batch 12 default and exact custom system prompts preserve the
   assert(wireSystemPrompt(fixture).startsWith("You are Exact.\n\n"));
 });
 
-function batch12ExtensionTool(fixture: CliFixture, tool: string, activate = true) {
+function batch12ExtensionTool(fixture: CliFixture, tool: string, defaultActive = true) {
   return batch11File(fixture.agentDir, `extensions/${tool}.ts`, `export default pi => pi.registerTool({
     name: "${tool}", label: "${tool}", description: "Fixture tool ${tool}",
-    active: ${activate},
+    defaultActive: ${defaultActive},
     parameters: { type: "object", properties: {} },
     execute: async () => ({ content: [{ type: "text", text: "${tool} ran" }] }),
   });`);

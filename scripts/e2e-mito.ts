@@ -2764,10 +2764,17 @@ printf 'BASH_FINISHED\\n'
     });
 
     // Pi 1.12.0 args.test.ts and package-command-paths.test.ts.
+    const invalidModeStderr = (mode: string) =>
+      `pi: Invalid mode "${mode}". Valid values: text, json, rpc\nRun 'pi --help' for usage.\n`;
+    await runScenario("[#19080] A second --mode still validates its operand", async (env) => {
+      const result = await runLiveCommand(bin, ["--mode", "json", "--mode", "yaml"], env);
+      deepStrictEqual(result, { code: 2, stdout: "", stderr: invalidModeStderr("yaml") });
+      return result.stderr.trim();
+    });
+
     for (const fixture of [
       { title: "[#19078] --mode requires an operand", args: ["--mode"], code: 2, error: "missing value for option '--mode'" },
       { title: "--mode does not consume the next flag", args: ["--mode", "--version"], code: 2, error: "missing value for option '--mode'" },
-      { title: "[#19080] A second --mode still validates its operand", args: ["--mode", "json", "--mode", "yaml"], code: 2, error: "invalid value 'yaml' for '--mode'" },
       { title: "[#18978] --agent-dir requires a directory", args: ["--agent-dir"], code: 2, error: "missing value for option '--agent-dir'" },
       { title: "[#20351] Install rejects an unknown option", args: ["install", "--unknown"], code: 1,
         error: 'Unknown option --unknown for "install".\nUse "pi --help" or "pi install <source> [-l] [--approve|--no-approve]".\n' },
@@ -3064,10 +3071,18 @@ printf 'BASH_FINISHED\\n'
     });
 
     await runScenario("[#18977] Agent-dir after the option terminator remains prompt text", async (env) => {
-      const request = await printTurn(env, ["--no-session", "--provider", "local", "--model", "mock-model", "--", "--agent-dir", "missing-agent"]);
-      deepStrictEqual(messageText(request, "user").join(" "), "--agent-dir missing-agent");
-      assert(request.headers.authorization === "Bearer test-key", JSON.stringify(request.headers));
-      return "the option-like text reached the original configured provider";
+      const prompt = "missing-agent";
+      mock.setTurns([{ text: "first reply" }, { text: "second reply" }]);
+      const result = await runPrint(env, ["--no-session", "--provider", "local", "--model", "mock-model", "--", "--agent-dir", prompt]);
+      deepStrictEqual(result, { code: 0, stdout: "second reply\n", stderr: "" });
+      deepStrictEqual(mock.requests.map(request => messageText(request, "user")), [
+        ["--agent-dir"],
+        ["--agent-dir", prompt],
+      ]);
+      deepStrictEqual(messageText(mock.requests[1], "assistant"), ["first reply"]);
+      deepStrictEqual(mock.requests.map(request => request.headers.authorization), ["Bearer test-key", "Bearer test-key"]);
+      assert(!existsSync(join(env.cwd, prompt)), "the literal prompt was used as an agent directory");
+      return "two separate prompts used the originally configured agent directory";
     });
 
     // args.test.ts
@@ -3335,8 +3350,7 @@ printf 'BASH_FINISHED\\n'
     await runScenario("[#19077] Invalid and empty --mode values are rejected even before --version", async (env) => {
       for (const mode of ["yaml", ""]) {
         const result = await runLiveCommand(bin, ["--mode", mode, "--version"], env);
-        assert(result.code === 2 && result.stdout === "" &&
-          result.stderr.includes(`invalid value '${mode}' for '--mode' (expected text|json|rpc|tui)`), JSON.stringify(result));
+        deepStrictEqual(result, { code: 2, stdout: "", stderr: invalidModeStderr(mode) });
       }
       deepStrictEqual(mock.requests, []);
       return "both values produced a mode diagnostic before dispatch";
@@ -4007,17 +4021,21 @@ printf 'BASH_FINISHED\\n'
       writeResource(root, "settings.json", JSON.stringify(values));
 
     // args.test.ts
+    const assertInvalidSessionName = async (env: IsolatedEnv, name: string) => {
+      const result = await runLiveCommand(bin, ["--offline", "--no-mcp", "--no-extensions", "--mode", "rpc", ...ephemeralArgs, "--name", name], env);
+      deepStrictEqual(result, { code: 1, stdout: "", stderr: "Error: --name requires a non-empty value\n" });
+    };
+
     await runScenario("[#19083] An explicit empty session name reaches session validation", async (env) => {
-      const state = await rpcState(env, [...ephemeralArgs, "--name", ""]);
-      assert(state.sessionName == null, JSON.stringify(state));
-      return "the empty name was accepted as an argument and did not name the session";
+      await assertInvalidSessionName(env, "");
+      return "startup rejected the empty name with the session name diagnostic";
     });
 
-    await runScenario("[#19084] Session names trim outer whitespace and discard whitespace-only values", async (env) => {
+    await runScenario("[#19084] Session names trim outer whitespace and reject whitespace-only values", async (env) => {
       const named = await rpcState(env, [...ephemeralArgs, "--name", "  named session  "]);
-      const blank = await rpcState(env, [...ephemeralArgs, "--name", "   "]);
-      assert(named.sessionName === "named session" && blank.sessionName == null, JSON.stringify({ named, blank }));
-      return "RPC exposed the cleaned name and no name for a blank argument";
+      deepStrictEqual(named.sessionName, "named session");
+      await assertInvalidSessionName(env, "   ");
+      return "RPC exposed the trimmed name and startup rejected a whitespace-only name";
     });
 
     // default-tools-setting.test.ts
