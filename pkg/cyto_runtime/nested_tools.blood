@@ -869,16 +869,24 @@ pub fn DurableHarness.execute_nested_tool_call(
     let call_id = "$parent_call_id/$key"
 
     // Check existing nested call doc for idempotent reuse, live reattach (`#22844`), or conflict rejection.
-    if find_nested_call_doc(snap0, parent_task_id, key) is .Some((_, existing)) {
+    let existing_pair = find_nested_call_doc(snap0, parent_task_id, key)
+    let retry: Option<marrow.cyto_core.TaskRecord> = .None
+    if existing_pair is .Some((_, existing)) {
         if existing.tool_name != tool_name || existing.canonical_args_json != canon_args {
             return .Err("Nested call $call_id was already made with another tool or other arguments")
         }
         if existing.result is .Some(res) {
-            return .Ok(res)
+            return .Ok(res.clone())
         }
         // Reattach to an unfinished live child task by key instead of spawning a duplicate (`#22844`).
         if snap0.tasks.lookup(existing.child_task_id) is .Some(existing_ct) {
-            if !existing_ct.state.is_terminal() {
+            if existing_ct.state.is_terminal() || existing_ct.abort_requested {
+                return .Err("Nested call $call_id ended without a reusable result")
+            }
+            if existing_ct.state == .Pending && existing_ct.kind is .ToolCall { replay: .Safe, phase: .PendingIntent, .. }
+                && find_tool_park_doc(snap0, existing_ct.id).is_none() {
+                retry = .Some(existing_ct.clone())
+            } else {
                 return .Ok(NestedToolResult {
                     task_id: existing.child_task_id
                     call_id: existing.call_id.clone()
@@ -895,11 +903,14 @@ pub fn DurableHarness.execute_nested_tool_call(
                     subject_json: existing.intent_subject_json.clone()
                 })
             }
-        }
+        } else { return .Err("Missing nested task for $call_id") }
     }
 
     // Create child task + NestedCallDoc + pending live slot (with args as made).
-    let child_tid = marrow.cyto_core.TaskId.new(session_alloc_id("task")?)
+    let child_tid = match retry {
+        .Some(t) => t.id
+        .None => marrow.cyto_core.TaskId.new(session_alloc_id("task")?)
+    }
     let child_task = marrow.cyto_core.TaskRecord {
         id: child_tid
         conversation_id: conv_id
@@ -909,14 +920,14 @@ pub fn DurableHarness.execute_nested_tool_call(
             tool_name: tool_name.clone()
             replay: .Safe
             cancel_grace_ms: 1000u64
-            phase: .PendingIntent
+            phase: .IntentCommitted
         }
         state: .Running
         abort_requested: false
         background: false
-        attempt: 1u32
+        attempt: match retry { .Some(t) => t.attempt, .None => 1u32 }
         max_attempts: 3u32
-        created_at_ms: now_ms
+        created_at_ms: match retry { .Some(t) => t.created_at_ms, .None => now_ms }
         updated_at_ms: now_ms
     }
     let pending_slot = NestedToolLiveSlot {
@@ -926,7 +937,7 @@ pub fn DurableHarness.execute_nested_tool_call(
         name: tool_name.clone()
         task_id: child_tid
         arguments_json: args_json.clone()
-        status: "pending"
+        status: "running"
         output: .None
         details_json: .None
         summary: .None
@@ -946,7 +957,11 @@ pub fn DurableHarness.execute_nested_tool_call(
         result: .None
         intent_subject_json: .None
     }
-    let nc_doc_id = marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+    if existing_pair is .Some((_, nc)) { pending_nc = nc.clone() }
+    let nc_doc_id = match existing_pair {
+        .Some((doc, _)) => doc.id
+        .None => marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+    }
     let nc_json = std.json.encode(pending_nc)
     let nc_doc = marrow.cyto_core.DocumentRecord {
         id: nc_doc_id
@@ -977,10 +992,10 @@ pub fn DurableHarness.execute_nested_tool_call(
         retired_at: .None
         value_json: live_json.clone()
     }
-    let admit_plan = marrow.cyto_core.plan_commit(move snap0) { move rtx =>
+    let admit_plan = plan_task_commit(move snap0) { move rtx =>
         let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
         wtx.put_task(child_task.clone())
-        wtx.put_document(nc_doc.clone(), false, nc_json.clone())
+        if retry.is_none() { wtx.put_document(nc_doc.clone(), false, nc_json.clone()) }
         wtx.put_document(live_doc.clone(), false, live_json.clone())
         marrow.cyto_core.WriteTx.finish(move wtx)
     }
@@ -1085,7 +1100,7 @@ pub fn DurableHarness.execute_nested_tool_call(
         diagnostics: diagnostics.clone()
         duration_ms
         usage: usage.clone()
-        subject_json: .None
+        subject_json: pending_nc.intent_subject_json.clone()
     }
     let summary = format_nested_done_summary(is_error, duration_ms, diagnostics, structured_output, usage.clone())
     let done_slot = NestedToolLiveSlot {
@@ -1113,7 +1128,7 @@ pub fn DurableHarness.execute_nested_tool_call(
         progress: options.progress
         child_task_id: child_tid
         result: .Some(res.clone())
-        intent_subject_json: .None
+        intent_subject_json: pending_nc.intent_subject_json.clone()
     }
     let final_outcome = if faulted {
         marrow.cyto_core.TaskOutcome.Failed { error: fault_msg }
@@ -1136,14 +1151,23 @@ pub fn DurableHarness.execute_nested_tool_call(
         state: .Terminal { outcome: final_outcome }
         abort_requested: false
         background: false
-        attempt: 1u32
+        attempt: child_task.attempt
         max_attempts: 3u32
-        created_at_ms: now_ms
+        created_at_ms: child_task.created_at_ms
         updated_at_ms: ended_at_ms
     }
 
     // Commit terminal child task + updated NestedCallDoc + done live slot + usage ledger atomically!
     let snap1 = session_snapshot()?
+    if snap1.tasks.lookup(child_tid) != .Some(child_task.clone()) {
+        fail .InvalidState { msg: STALE_TRANSITION }
+    }
+    let .Some((stored_doc, stored)) = find_nested_call_doc(snap1, parent_task_id, key) else {
+        fail .InvalidState { msg: "Nested caller settled during execution" }
+    }
+    if stored_doc.id != nc_doc_id || stored.child_task_id != child_tid || stored.result.is_some() {
+        fail .InvalidState { msg: STALE_TRANSITION }
+    }
     let nc_json2 = std.json.encode(done_nc)
     let nc_doc2 = marrow.cyto_core.DocumentRecord {
         id: nc_doc_id
@@ -1151,8 +1175,8 @@ pub fn DurableHarness.execute_nested_tool_call(
         family: true
         key: key.clone()
         scope: .Task { task_id: parent_task_id }
-        version: 2u32
-        created_at: nc_doc.created_at
+        version: stored_doc.version + 1u32
+        created_at: stored_doc.created_at
         retired_at: .None
         value_json: nc_json2.clone()
     }
@@ -1199,7 +1223,7 @@ pub fn DurableHarness.execute_nested_tool_call(
         ))
     }
 
-    let finish_plan = marrow.cyto_core.plan_commit(move snap1) { move rtx =>
+    let finish_plan = plan_task_commit(move snap1) { move rtx =>
         let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
         wtx.put_task(done_task.clone())
         wtx.put_document(nc_doc2.clone(), false, nc_json2.clone())
@@ -1209,7 +1233,9 @@ pub fn DurableHarness.execute_nested_tool_call(
         }
         marrow.cyto_core.WriteTx.finish(move wtx)
     }
-    let _ = harness.session.coord.commit_one(finish_plan, ended_at_ms)?
+    if harness.session.coord.commit_one(finish_plan, ended_at_ms)? is .Some(committed) {
+        harness.wakes.apply_delta(committed.delta)
+    }
     .Ok(res)
 }
 
@@ -1401,7 +1427,7 @@ pub fn DurableHarness.start_running_nested_call(
         retired_at: .None
         value_json: live_json.clone()
     }
-    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+    let plan = plan_task_commit(move snap) { move rtx =>
         let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
         wtx.put_task(child_task.clone())
         wtx.put_document(nc_doc.clone(), false, nc_json.clone())
@@ -1427,8 +1453,23 @@ pub fn DurableHarness.settle_parent_nested_calls(
 {
     ensure_session_open(harness.session)?
     let snap = session_snapshot()?
+    let (results, children, retired, live) = nested_settlement(snap, parent_task_id, now_ms)
+    let plan = plan_task_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        for child in children { wtx.put_task(child.clone()) }
+        for id in retired { wtx.retire_document(id) }
+        if live is .Some((doc, raw)) { wtx.put_document(doc.clone(), false, raw.clone()) }
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) { harness.wakes.apply_delta(res.delta) }
+    results
+}
+
+priv fn nested_settlement(
+    snap: marrow.cyto_core.SnapshotView, parent_task_id: marrow.cyto_core.TaskId, now_ms: i64
+) -> (Vec<NestedToolResult>, Vec<marrow.cyto_core.TaskRecord>, Vec<marrow.cyto_core.DocumentId>, Option<(marrow.cyto_core.DocumentRecord, str)>) {
     let .Some(parent) = snap.tasks.lookup(parent_task_id) else {
-        return []
+        return ([], [], [], .None)
     }
     let conv_id = parent.conversation_id
     let aborted_results: Vec<NestedToolResult> = []
@@ -1497,7 +1538,7 @@ pub fn DurableHarness.settle_parent_nested_calls(
     }
 
     let updated_live_opt: Option<(marrow.cyto_core.DocumentRecord, str)> = .None
-    if live_slots_opt is .Some((ld_doc, ld)) {
+    if !retire_doc_ids.is_empty() && live_slots_opt is .Some((ld_doc, ld)) {
         let kept = remove_live_slots_for_parent(ld.slots, parent_task_id)
         let ljson = std.json.encode(NestedLiveDoc { slots: kept })
         updated_live_opt = .Some((
@@ -1516,19 +1557,7 @@ pub fn DurableHarness.settle_parent_nested_calls(
         ))
     }
 
-    let ct_p = child_tasks_to_abort.clone()
-    let rd_p = retire_doc_ids.clone()
-    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
-        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
-        for i in 0..ct_p.len() { wtx.put_task(ct_p[i].clone()) }
-        for i in 0..rd_p.len() { wtx.retire_document(rd_p[i]) }
-        if updated_live_opt is .Some((ldoc, ljson)) {
-            wtx.put_document(ldoc.clone(), false, ljson.clone())
-        }
-        marrow.cyto_core.WriteTx.finish(move wtx)
-    }
-    let _ = harness.session.coord.commit_one(plan, now_ms)?
-    aborted_results
+    (aborted_results, child_tasks_to_abort, retire_doc_ids, updated_live_opt)
 }
 
 /// Removes a single nested call's live slot by `call_id` (proves sibling slots stay intact).
@@ -2068,7 +2097,7 @@ pub fn DurableHarness.abandon_nested_call_with_after_hook(
         }
         .None => return .Err("Child task ${nc.child_task_id.raw} missing")
     }
-    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+    let plan = plan_task_commit(move snap) { move rtx =>
         let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
         wtx.put_task(child_task.clone())
         wtx.put_document(upd_nc_doc.clone(), false, upd_nc_json.clone())
@@ -2763,7 +2792,7 @@ pub fn DurableHarness.complete_running_nested_call(
         created_at_ms: ct.created_at_ms
         updated_at_ms: now_ms
     }
-    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+    let plan = plan_task_commit(move snap) { move rtx =>
         let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
         wtx.put_task(done_task.clone())
         wtx.put_document(upd_nc_doc.clone(), false, upd_nc_json.clone())
@@ -2819,7 +2848,7 @@ pub fn DurableHarness.abort_all_running_nested_first(
         }
     }
     let tm_p = to_mark.clone()
-    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+    let plan = plan_task_commit(move snap) { move rtx =>
         let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
         for i in 0..tm_p.len() { wtx.put_task(tm_p[i].clone()) }
         marrow.cyto_core.WriteTx.finish(move wtx)
@@ -2895,7 +2924,7 @@ pub fn DurableHarness.persist_legacy_v1_tool_task(
         retired_at: .None
         value_json: ljson.clone()
     }
-    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+    let plan = plan_task_commit(move snap) { move rtx =>
         let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
         wtx.put_task(task.clone())
         wtx.put_document(doc.clone(), false, ljson.clone())
@@ -2999,7 +3028,7 @@ pub fn DurableHarness.migrate_and_run_legacy_tool_task(
         kind: "tool_result"
         payload_json: std.json.encode(tool_res)
     }
-    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+    let plan = plan_task_commit(move snap) { move rtx =>
         let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
         wtx.put_task(done_task.clone())
         wtx.put_document(upd_doc.clone(), false, upd_json.clone())
@@ -3200,11 +3229,19 @@ pub fn DurableHarness.abandon_replay_unsafe_on_restart(
             ))
         }
     }
+    let closed_parks: Vec<marrow.cyto_core.DocumentRecord> = []
+    let covered = Set.new<marrow.cyto_core.TaskId>()
+    for child in tasks_to_put {
+        if covered.contains(child.id) { continue }
+        let _ = covered.insert(child.id)
+        if close_tool_park(snap, child.id, "restart") is .Some(park) { closed_parks.push(park) }
+    }
     let tp_p = tasks_to_put.clone()
     let dp_p = docs_to_put.clone()
     let dr_p = docs_to_retire.clone()
-    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+    let plan = plan_task_commit(move snap) { move rtx =>
         let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        for park in closed_parks { wtx.put_document(park.clone(), false, park.value_json.clone()) }
         for i in 0..tp_p.len() { wtx.put_task(tp_p[i].clone()) }
         for i in 0..dp_p.len() {
             let (d, j) = dp_p[i].clone()
@@ -3387,7 +3424,7 @@ pub fn DurableHarness.create_keyed_child_task(
         retired_at: .None
         value_json: kjson.clone()
     }
-    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+    let plan = plan_task_commit(move snap) { move rtx =>
         let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
         wtx.put_task(child.clone())
         wtx.put_document(doc.clone(), false, kjson.clone())
@@ -3482,7 +3519,7 @@ pub fn DurableHarness.reconcile_parked_children_on_restart(
     }
     let tp_p = tasks_to_put.clone()
     let dr_p = docs_to_retire.clone()
-    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+    let plan = plan_task_commit(move snap) { move rtx =>
         let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
         for i in 0..tp_p.len() { wtx.put_task(tp_p[i].clone()) }
         for i in 0..dr_p.len() { wtx.retire_document(dr_p[i]) }
@@ -3581,7 +3618,7 @@ pub fn DurableHarness.execute_wrapped_parkable_tool(
                 created_at_ms: now_ms
                 updated_at_ms: now_ms
             }
-            let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+            let plan = plan_task_commit(move snap) { move rtx =>
                 let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
                 wtx.put_task(task.clone())
                 marrow.cyto_core.WriteTx.finish(move wtx)
@@ -3614,7 +3651,7 @@ pub fn DurableHarness.execute_wrapped_parkable_tool(
                 created_at_ms: now_ms
                 updated_at_ms: now_ms
             }
-            let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+            let plan = plan_task_commit(move snap) { move rtx =>
                 let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
                 wtx.put_task(task.clone())
                 marrow.cyto_core.WriteTx.finish(move wtx)
@@ -3736,14 +3773,16 @@ pub fn DurableHarness.complete_parked_nested_call(
         retired_at: .None
         value_json: live_json.clone()
     }
-    let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+    let plan = plan_task_commit(move snap) { move rtx =>
         let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
         wtx.put_task(done_task.clone())
         wtx.put_document(nc_doc2.clone(), false, nc_json.clone())
         wtx.put_document(live_doc.clone(), false, live_json.clone())
         marrow.cyto_core.WriteTx.finish(move wtx)
     }
-    let _ = harness.session.coord.commit_one(plan, now_ms)?
+    if harness.session.coord.commit_one(plan, now_ms)? is .Some(committed) {
+        harness.wakes.apply_delta(committed.delta)
+    }
     .Ok(res)
 }
 

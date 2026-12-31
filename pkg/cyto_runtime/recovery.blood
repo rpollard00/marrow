@@ -115,6 +115,15 @@ pub fn plan_crash_recovery_with_policy(
         }
     }
 
+    for task in tasks_snapshot {
+        if aborted.contains(task.id) { continue }
+        if task.parent_task_id is .Some(parent) && exhausted.contains(parent) {
+            if close_tool_park(snap, task.id, "generation retry budget exhausted") is .Some(doc) {
+                parks_to_close.push(doc)
+            }
+        }
+    }
+
     // Verify & terminate true ExternalTurn orphan processes BEFORE planning writes.
     for i in 0..tasks_snapshot.len() {
         let t = tasks_snapshot[i].clone()
@@ -440,7 +449,23 @@ pub fn recover_on_startup_live(
         }
     )
     if plan_opt is .Some(plan) {
-        let _ = coord.commit_one(plan, now_ms)?
+        // The pure planner predicts IDs from the snapshot. Reserve actual IDs
+        // before a writer claim can allocate its first memo in this store.
+        let reserved = plan.clone()
+        for i in 0..plan.ops.len() {
+            match plan.ops[i].clone() {
+                .AppendEntry { entry } => {
+                    entry.id = marrow.cyto_core.RecordId.new(session_alloc_id("entry")?)
+                    reserved.ops[i] = .AppendEntry { entry }
+                }
+                .EnqueueOutbox { event } => {
+                    event.id = marrow.cyto_core.OutboxId.new(session_alloc_id("outbox")?)
+                    reserved.ops[i] = .EnqueueOutbox { event }
+                }
+                _ => ()
+            }
+        }
+        let _ = coord.commit_one(reserved, now_ms)?
     }
     report
 }
@@ -465,13 +490,62 @@ pub fn drain_outbox(
     if pending.is_empty() { return 0u64 }
 
     renew_writer_lease(mut coord, now_ms)?
-    let ack_ids: Vec<marrow.cyto_core.OutboxId> = []
-    for i in 0..pending.len() {
-        let ev = pending[i].clone()
-        if deliver(ev.clone()) {
-            ack_ids.push(ev.id)
-        }
+    let req = marrow.cyto_store.BatchCommitRequest {
+        fence_token: coord.fence_token, owner_id: coord.owner_id.clone(), now_ms,
+        lease_ttl_ms: coord.lease_ttl_ms, plans: []
     }
+    let (slot, ticket) = match try enter_writer_queue(req, "outbox-consumer", session_snapshot()?) {
+        .Ok(pair) => pair
+        .Err(.Busy) => return 0u64
+        .Err(e) => fail map_store_err(e)
+    }
+    defer release_writer_ticket(req, slot)
+    // Another consumer may have finished between the fast empty check and
+    // admission. Re-read both pending rows and durable consumer receipts.
+    let rows = match try marrow.cyto_store.DurableStore.pending_outbox(limit) {
+        .Ok(list) => list
+        .Err(e) => fail map_store_err(e)
+    }
+    let snap = session_snapshot()?
+    let ack_ids: Vec<marrow.cyto_core.OutboxId> = []
+    for ev in rows {
+        let key = "durable.outbox-receipt:${ev.id.raw}"
+        if !snap.memos.contains_str(key) {
+            renew_writer_lease(mut coord, now_ms)?
+            if !ticket_is_live(ticket, std.perf.now_ns()) { break }
+            // The sink must key external effects by ev.id for the crash window
+            // between accepting the event and persisting this receipt.
+            if !deliver(ev.clone()) { continue }
+            let receipt = writer_memo_request(req, key, "true")
+            match try marrow.cyto_store.DurableStore.commit_batch(receipt) {
+                .Ok(res) => coord.last_seq = res.new_seq
+                .Err(e) => fail map_store_err(e)
+            }
+        }
+        ack_ids.push(ev.id)
+    }
+    ack_outbox_receipts(mut coord, ack_ids, now_ms)?
+}
+
+// Startup may finish acknowledgements but must never consume an event for
+// which the host has not reported success.
+priv fn reconcile_outbox_receipts(mut coord: CommitCoordinator, snap: marrow.cyto_core.SnapshotView, now_ms: i64) -> ()
+    needs { marrow.cyto_store.DurableStore } fails { RuntimeError }
+{
+    let pending = match try marrow.cyto_store.DurableStore.pending_outbox(std.i64.MAX.to_u64()) {
+        .Ok(rows) => rows
+        .Err(e) => fail map_store_err(e)
+    }
+    let ids: Vec<marrow.cyto_core.OutboxId> = []
+    for event in pending {
+        if snap.memos.contains_str("durable.outbox-receipt:${event.id.raw}") { ids.push(event.id) }
+    }
+    let _ = ack_outbox_receipts(mut coord, ids, now_ms)?
+}
+
+priv fn ack_outbox_receipts(
+    mut coord: CommitCoordinator, ack_ids: Vec<marrow.cyto_core.OutboxId>, now_ms: i64
+) -> u64 needs { marrow.cyto_store.DurableStore } fails { RuntimeError } {
     if !ack_ids.is_empty() {
         match try marrow.cyto_store.DurableStore.ack_outbox(
             ack_ids,

@@ -349,7 +349,7 @@ pub fn CommitCoordinator.flush_batch(
             lease_ttl_ms: coord.lease_ttl_ms
             plans: batch.clone()
         }
-        let outcome = try marrow.cyto_store.DurableStore.commit_batch(req)
+        let outcome = try commit_checked(req)
         match outcome {
             .Ok(res) => {
                 coord.last_seq = res.new_seq
@@ -369,6 +369,7 @@ pub fn CommitCoordinator.flush_batch(
                 coord.fenced = true
                 fail .Fenced { expected }
             }
+            .Err(.InvalidRequest { msg }) if msg == STALE_TRANSITION => fail .InvalidState { msg }
             .Err(other) => {
                 restore_plans_front(mut coord, batch)
                 fail .Store { err: other.clone() }
@@ -419,7 +420,7 @@ pub fn CommitCoordinator.flush_all(
                 lease_ttl_ms: coord.lease_ttl_ms
                 plans: batch.clone()
             }
-            let outcome = try marrow.cyto_store.DurableStore.commit_batch(req)
+            let outcome = try commit_checked(req)
             match outcome {
                 .Ok(res) => {
                     coord.last_seq = res.new_seq
@@ -440,6 +441,7 @@ pub fn CommitCoordinator.flush_all(
                     coord.fenced = true
                     fail .Fenced { expected }
                 }
+                .Err(.InvalidRequest { msg }) if msg == STALE_TRANSITION => fail .InvalidState { msg }
                 .Err(other) => {
                     restore_plans_front(mut coord, batch)
                     fail .Store { err: other.clone() }
@@ -478,7 +480,7 @@ pub fn CommitCoordinator.flush_batches_with_receipts(
             lease_ttl_ms: coord.lease_ttl_ms
             plans: batch.clone()
         }
-        match try marrow.cyto_store.DurableStore.commit_batch(req) {
+        match try commit_checked(req) {
             .Ok(res) => {
                 coord.last_seq = res.new_seq
                 coord.total_batches_committed += 1u64
@@ -490,6 +492,7 @@ pub fn CommitCoordinator.flush_batches_with_receipts(
                 coord.fenced = true
                 return .Err(.Fenced { expected })
             }
+            .Err(.InvalidRequest { msg }) if msg == STALE_TRANSITION => return .Err(.InvalidState { msg })
             .Err(other) => {
                 return .Err(.Store { err: other.clone() })
             }
@@ -551,4 +554,221 @@ pub fn CommitCoordinator.flush_batch_vm(
             }
         }
     }
+}
+
+priv const STALE_TRANSITION: str = "task or live document changed before commit"
+
+// DurableStore does not expose SqliteDurableStore.read_write_batch. Order
+// independent handles by the unique WAL sequence of their admission write.
+// Each worker reuses one slot in each lane. Legacy bare fence values have no
+// deadline and cannot participate in this queue.
+priv const TICKET_TTL_NS: u64 = 2_000_000_000u64
+
+@derive(std.Json)
+priv struct WriterTicket {
+    fence: u64
+    seq: u64
+    started_ns: u64
+}
+
+priv fn ticket_is_live(ticket: WriterTicket, now: u64) -> bool {
+    now >= ticket.started_ns && now - ticket.started_ns < TICKET_TTL_NS
+}
+
+priv fn earlier_ticket(
+    snap: marrow.cyto_core.SnapshotView, prefix: str, skip: str, fence: u64, seq: u64
+) -> bool {
+    let now = std.perf.now_ns()
+    let waiting = false
+    snap.memos.for_each { key, raw =>
+        if key != skip && key.starts_with(prefix) && raw != "null" {
+            if (try std.json.decode<WriterTicket>(raw)) is .Ok(peer) {
+                if peer.fence == fence && peer.seq <= seq && ticket_is_live(peer, now) { waiting = true }
+            }
+        }
+    }
+    waiting
+}
+
+priv fn enter_writer_queue(
+    req: marrow.cyto_store.BatchCommitRequest, lane: str, before: marrow.cyto_core.SnapshotView
+) -> (str, WriterTicket) needs { marrow.cyto_store.DurableStore } fails { marrow.cyto_store.StoreError } {
+    let id = std.perf.thread_id()
+    let prefix = "durable.$lane:"
+    let key = "$prefix$id"
+    let fence = req.fence_token.raw
+    // Delivery callbacks can synchronously join a competing drain. It must
+    // yield immediately to an existing consumer, including a recursive one.
+    if lane == "outbox-consumer" && earlier_ticket(before, prefix, "", fence, std.u64.MAX) { fail .Busy }
+
+    // The prediction is a lower bound, so an unresolved slot can only delay
+    // another waiter. Correct it before competing if a peer committed first.
+    let ticket = WriterTicket { fence, seq: before.seq.next().raw, started_ns: std.perf.now_ns() }
+    errdefer release_writer_ticket(req, key)
+    let assigned = marrow.cyto_store.DurableStore.commit_batch(writer_memo_request(req, key, std.json.encode(ticket)))?
+    if assigned.new_seq.raw != ticket.seq {
+        ticket.seq = assigned.new_seq.raw
+        let _ = marrow.cyto_store.DurableStore.commit_batch(writer_memo_request(req, key, std.json.encode(ticket)))?
+    }
+
+    // Keep our place while waiting. Only a real store failure or expiry
+    // consumes a coordinator retry. Stagger polls across the pool.
+    let pause = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move pause)
+    let jitter = ticket.started_ns ^ ticket.seq
+    let delay = 100_000u64
+    loop {
+        let snap = marrow.cyto_store.DurableStore.snapshot()?
+        if !ticket_is_live(ticket, std.perf.now_ns()) { fail .Busy }
+        if !earlier_ticket(snap, prefix, key, fence, ticket.seq) { return (key, ticket) }
+        let _ = pause.wait_timeout(delay + jitter % delay)
+        if delay < 6_400_000u64 { delay *= 2u64 }
+    }
+}
+
+priv fn writer_memo_request(
+    req: marrow.cyto_store.BatchCommitRequest, key: str, value: str
+) -> marrow.cyto_store.BatchCommitRequest {
+    marrow.cyto_store.BatchCommitRequest {
+        fence_token: req.fence_token, owner_id: req.owner_id.clone(), now_ms: req.now_ms,
+        lease_ttl_ms: req.lease_ttl_ms,
+        plans: [marrow.cyto_core.CommitPlan {
+            base_seq: marrow.cyto_core.CommitSeq.zero(), commit_class: .Durable,
+            touched_convs: [], touched_docs: [], ops: [.PutMemo { full_key: key.clone(), value_json: value.clone() }]
+        }]
+    }
+}
+
+priv fn release_writer_ticket(req: marrow.cyto_store.BatchCommitRequest, key: str) -> ()
+    needs { marrow.cyto_store.DurableStore }
+{
+    let release = writer_memo_request(req, key, "null")
+    for _i in 0..DEFAULT_MAX_BUSY_RETRIES.to_u64() {
+        match try marrow.cyto_store.DurableStore.commit_batch(release) {
+            .Err(.Busy) => continue
+            _ => return
+        }
+    }
+}
+
+// Carry the exact revision read by the planner through the coordinator queue.
+// A base sequence alone cannot distinguish a stale task from an unrelated
+// commit that advanced the WAL while a writer held its claim. These memo
+// preconditions are consumed here before sending the batch to the store.
+priv fn plan_task_commit(
+    move snap: marrow.cyto_core.SnapshotView,
+    planner: (move marrow.cyto_core.ReadTx) -> marrow.cyto_core.CommitPlan
+) -> marrow.cyto_core.CommitPlan {
+    let revisions = snap.memos.clone()
+    let plan = marrow.cyto_core.plan_commit(move snap, planner)
+    let count = plan.ops.len()
+    for i in 0..count {
+        if plan.ops[i] is .PutTask { task } {
+            let key = "durable.task-revision:${task.id.raw}"
+            let prior = revisions.get_cloned_str(key).unwrap_or("0")
+            plan.ops.push(.PutMemo { full_key: key, value_json: prior })
+        }
+    }
+    plan
+}
+
+priv fn commit_checked(req: marrow.cyto_store.BatchCommitRequest) -> marrow.cyto_store.BatchCommitResult
+    needs { marrow.cyto_store.DurableStore } fails { marrow.cyto_store.StoreError }
+{
+    let guarded = false
+    for plan in req.plans {
+        for op in plan.ops {
+            if op is .PutTask { .. } || op is .RetireDocument { .. } { guarded = true }
+            if op is .PutDocument { doc, .. } && doc.kind == "pi.live" { guarded = true }
+        }
+    }
+    if !guarded { return marrow.cyto_store.DurableStore.commit_batch(req)? }
+    let before = marrow.cyto_store.DurableStore.snapshot()?
+    // Streaming and tool workers may reconstruct independent coordinators
+    // from one lease. Serialize their validation through the WAL. Standalone
+    // managed task transactions retain their single-commit receipt contract.
+    let transition = false
+    for plan in req.plans {
+        for op in plan.ops {
+            if op is .PutTask { task } {
+                if task.kind is .ToolCall { .. } || task.kind is .Generation { phase: .Streaming, .. } { transition = true }
+                if before.tasks.lookup(task.id) is .Some(prev) {
+                    if prev.kind is .Generation { phase: .Streaming, .. } || prev.state == .Running || task.state == .Running {
+                        transition = true
+                    }
+                }
+            }
+            if op is .PutDocument { doc, .. } && doc.kind == "pi.live" {
+                if plan.commit_class is .Durable || before.documents.contains(doc.id) { transition = true }
+            }
+            if op is .RetireDocument { id } && before.documents.lookup(id) is .Some(doc) && doc.kind == "pi.live" { transition = true }
+        }
+    }
+
+    let admission: Option<(str, WriterTicket)> = if transition { .Some(enter_writer_queue(req, "writer", before)?) } else { .None }
+    errdefer { if admission is .Some((key, _)) { release_writer_ticket(req, key) } }
+    // SQLite reads snapshot tables separately. Read again after admission
+    // so task rows cannot predate an earlier writer's atomic release.
+    let current = if transition { marrow.cyto_store.DurableStore.snapshot()? } else { before }
+    let batch = req.clone()
+    let seen = Map.new<u64, marrow.cyto_core.TaskRecord>()
+    for i in 0..req.plans.len() {
+        let plan = req.plans[i].clone()
+        batch.plans[i].ops = []
+        for op in plan.ops {
+            if op is .PutMemo { full_key, value_json } && full_key.starts_with("durable.task-revision:") {
+                if current.memos.get_cloned_str(full_key).unwrap_or("0") != value_json {
+                    fail .InvalidRequest { msg: STALE_TRANSITION }
+                }
+                continue
+            }
+            batch.plans[i].ops.push(op.clone())
+            if op is .PutTask { task } {
+                let rev_key = "durable.task-revision:${task.id.raw}"
+                if seen.lookup(task.id.raw) is .Some(earlier) {
+                    if earlier != task { fail .InvalidRequest { msg: STALE_TRANSITION } }
+                    continue
+                }
+                seen.insert(task.id.raw, task.clone())
+                if current.memos.get_cloned_str(rev_key) is .Some(raw) {
+                    let .Ok(rev) = try std.json.decode<u64>(raw) else { fail .Corruption { msg: "invalid task revision" } }
+                    if rev > plan.base_seq.raw { fail .InvalidRequest { msg: STALE_TRANSITION } }
+                }
+                if !current.tasks.contains(task.id) && task.kind is .ToolCall { .. } && task.parent_task_id is .Some(pid) {
+                    if current.tasks.lookup(pid) is .Some(parent) && (parent.state.is_terminal() || parent.abort_requested) {
+                        fail .InvalidRequest { msg: STALE_TRANSITION }
+                    }
+                }
+                if task.state == .Running && !current.tasks.contains(task.id) && task.kind is .ToolCall { call_id, phase: .PendingIntent, .. } {
+                    let duplicate = false
+                    current.tasks.for_each { _, child =>
+                        if child.parent_task_id == task.parent_task_id && child.conversation_id == task.conversation_id && !child.state.is_terminal() {
+                            if child.kind is .ToolCall { call_id: active, .. } && active == call_id { duplicate = true }
+                        }
+                    }
+                    if duplicate { fail .InvalidRequest { msg: STALE_TRANSITION } }
+                }
+                batch.plans[i].ops.push(.PutMemo { full_key: rev_key, value_json: "${current.seq.next().raw}" })
+            }
+            if op is .PutDocument { doc, .. } && doc.kind == NESTED_CALL_DOC_KIND && doc.scope is .Task { task_id } {
+                if find_nested_call_doc(current, task_id, doc.key) is .Some((old, _)) && old.id != doc.id {
+                    fail .InvalidRequest { msg: STALE_TRANSITION }
+                }
+            }
+            if op is .PutDocument { doc, .. } && doc.kind == "pi.live" {
+                if current.documents.lookup(doc.id) is .Some(stored) && stored.retired_at.is_some() {
+                    fail .InvalidRequest { msg: STALE_TRANSITION }
+                }
+                if find_active_doc_in_snap(current, doc.kind, doc.scope, doc.key) is .Some(active) && active.id != doc.id {
+                    fail .InvalidRequest { msg: STALE_TRANSITION }
+                }
+            }
+        }
+    }
+    if !seen.is_empty() { stage_tool_continuations(current, seen, mut batch.plans[0], req.now_ms) }
+    if admission is .Some((key, ticket)) {
+        if !ticket_is_live(ticket, std.perf.now_ns()) { fail .Busy }
+        batch.plans[0].ops.push(.PutMemo { full_key: key.clone(), value_json: "null" })
+    }
+    marrow.cyto_store.DurableStore.commit_batch(batch)?
 }
