@@ -6007,6 +6007,365 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
         if (existsSync(pidFile)) await reapFixturePid(Number(readFileSync(pidFile, "utf8")));
       }
     });
+    // Batch 7: run each script as a model-issued tool call in the live session.
+    const runBatchScripts = async (env: IsolatedEnv, sources: string[]) => {
+      mock.setTurns([
+        ...sources.map((code, index) => ({
+          toolCalls: [{ id: `script-${index}`, name: "codemode", args: { code } }],
+        })),
+        { text: "done" },
+      ]);
+      const turn = await runJson(env, ["--codemode"], 10_000);
+      assert(turn.code === 0 && turn.reqs.length === sources.length + 1, turn.stdout + turn.stderr);
+      return sources.map((_, index) => {
+        const end = turn.ends.get(`script-${index}`);
+        assert(end, `missing script-${index}: ${turn.stdout}`);
+        return end;
+      });
+    };
+    const scriptBody = (end: ToolEnd) => {
+      assert(/^Script (completed|failed)\nWall time [\d.]+ seconds\nOutput:\n$/.test(String(end.content[0]?.text)),
+        end.text);
+      assert(end.content.slice(1).every(block => block.type === "text"), JSON.stringify(end.content));
+      return end.content.slice(1).map(block => block.text).join("\n");
+    };
+
+    for (const fixture of [
+      {
+        name: "[#18906] Code Mode executes top-level await",
+        sources: ["const x = await Promise.resolve(41); return x + 1"],
+        expected: ["42"],
+      },
+      {
+        name: "[#18962] Code Mode executes plain source with and without a leading comment",
+        sources: ["text('hi')", "// just a comment\nreturn 1"],
+        expected: ["hi", "1"],
+      },
+      {
+        name: "[#18964] Code Mode leaves lookalike directives and quoted options alone",
+        sources: ["// @optionsx {}\ntext(1)", 'text("// @options: {}")'],
+        expected: ["1", "// @options: {}"],
+      },
+      {
+        name: "[#18934] Code Mode rejects invalid store inputs and both size overruns inside the script",
+        sources: [`
+          const attempt = fn => { try { fn(); return "ok"; } catch (error) { return error.name; } };
+          return [
+            attempt(() => store(1, "x")),
+            attempt(() => load({})),
+            attempt(() => store("fn", () => 1)),
+            attempt(() => store("big", "x".repeat(300 * 1024))),
+            attempt(() => { for (let i = 0; i < 8; i++) store("k" + i, "x".repeat(200 * 1024)); }),
+          ];
+        `],
+        expected: ['["TypeError","TypeError","TypeError","RangeError","RangeError"]'],
+      },
+    ]) {
+      await runScenario(fixture.name, async env => {
+        const ends = await runBatchScripts(env, fixture.sources);
+        assert(ends.every(end => !end.isError), JSON.stringify(ends));
+        assert(isDeepStrictEqual(ends.map(scriptBody), fixture.expected), JSON.stringify(ends));
+        return `exact output from ${ends.length} script call(s)`;
+      });
+    }
+
+    for (const fixture of [
+      {
+        name: "[#18916] Code Mode formats an object thrown in place of an Error",
+        code: "throw { code: 7 }",
+        messages: ['{"code":7}'],
+      },
+      {
+        name: "[#18917] Code Mode rejects a non-serializable return value",
+        code: "return 10n",
+        messages: ["TypeError", "BigInt"],
+      },
+      {
+        name: "[#18935] Code Mode explains how to handle an oversized store write",
+        code: 'store("img", "x".repeat(300 * 1024));',
+        messages: ['store("img") value has 307202 characters of JSON', "Show images with image()"],
+      },
+      {
+        name: "[#18944] Code Mode interrupts an infinite microtask loop",
+        code: '// @options: {"timeout_ms": 200}\nwhile (true) await null',
+        messages: ["timed out"],
+      },
+      {
+        name: "[#18956] Code Mode coerces a numeric error message to text",
+        code: "const error = new Error('x'); error.message = 42; throw error;",
+        messages: ["Error: 42"],
+      },
+    ]) {
+      await runScenario(fixture.name, async env => {
+        const [end] = await runBatchScripts(env, [fixture.code]);
+        assert(end.isError && scriptBody(end).startsWith("Script error:\n")
+          && fixture.messages.every(message => end.text.includes(message)), end.text);
+        return fixture.messages.join(", ");
+      });
+    }
+
+    await runScenario("[#18908] Code Mode shows non-finite numbers in console, text and thrown values", async env => {
+      const [printed, thrown] = await runBatchScripts(env, [
+        'console.log("avg", 0 / 0, 1 / 0, -1 / 0, { a: 1 }); text(0 / 0);',
+        "throw NaN",
+      ]);
+      assert(!printed.isError && scriptBody(printed) === 'NaN\n<console_output>\navg NaN Infinity -Infinity {"a":1}\n</console_output>',
+        printed.text);
+      assert(thrown.isError && /^Script error:\n(?:Error: )?NaN(?:\n|$)/.test(scriptBody(thrown)), thrown.text);
+      return "NaN and both infinities survived formatting";
+    });
+
+    await runScenario("[#18912] Code Mode retains text emitted before a script failure", async env => {
+      const [end] = await runBatchScripts(env, ['text("partial");\nthrow new Error("boom")']);
+      assert(end.isError && scriptBody(end).startsWith("partial\nScript error:\nError: boom"), end.text);
+      return "the failed result includes its partial output";
+    });
+
+    await runScenario("[#18965] Code Mode rejects options directives on every later line", async env => {
+      const sources = [
+        '// count things\n// @options: {"timeout_ms": 1000}\nwhile (true) {}',
+        '\n  // @options: {"timeout_ms": 1000}\nwhile (true) {}',
+        'text(1)\r\n// @options: {"timeout_ms": 1}',
+        '// @options: {"timeout_ms": 1}\ntext(1)\n// @options: {"timeout_ms": 2}',
+      ];
+      const ends = await runBatchScripts(env, sources);
+      for (const [index, line] of [2, 2, 2, 3].entries()) {
+        assert(ends[index].isError && ends[index].text.includes(
+          `The // @options: line must be the first line of the input; found one on line ${line}`), ends[index].text);
+      }
+      return "all four inputs failed before execution with the directive's original line number";
+    });
+
+    const batchStatelessConfig = { protocol: "2026-07-28" };
+    const batchDiscover = { supportedVersions: ["2026-07-28"], capabilities: { tools: {} } };
+    const headerProperty = (type: string | string[], name: string) => ({ type, "x-mcp-header": name });
+    const scalarHeaderProperties = {
+      region: headerProperty("string", "Region"),
+      priority: headerProperty("integer", "Priority"),
+      verbose: headerProperty("boolean", "Verbose"),
+      options: { type: "object", properties: { mode: headerProperty("string", "Mode") } },
+    };
+    for (const fixture of [
+      {
+        name: "[#24251] Stateless MCP maps annotated properties at multiple nesting levels",
+        properties: {
+          region: headerProperty("string", "Region"),
+          options: { type: "object", properties: { verbose: headerProperty(["boolean", "null"], "Verbose") } },
+          count: headerProperty("integer", "Count"),
+          query: { type: "string" },
+        },
+        args: [{ region: "north", options: { verbose: true }, count: 4, query: "unbound" }],
+        expected: [{ region: "north", verbose: "true", count: "4" }],
+      },
+      {
+        name: "[#24252] Stateless MCP ignores header annotations inside default values",
+        properties: { config: { type: "object", default: { "x-mcp-header": "nope" } } },
+        args: [{ config: { "x-mcp-header": "nope" } }],
+        expected: [{}],
+      },
+      {
+        name: "[#24254] Stateless MCP encodes unsafe strings and mirrors integers and booleans",
+        properties: scalarHeaderProperties,
+        args: [{ region: " us-west1", priority: 42, verbose: false, options: { mode: "fast" } }],
+        expected: [{ region: "=?base64?IHVzLXdlc3Qx?=", priority: "42", verbose: "false", mode: "fast" }],
+      },
+    ]) {
+      await runScenario(fixture.name, env => withBatchHttp(env, exchange => {
+        const reply = (result: unknown) => Response.json(batchEnvelope(exchange.id, result));
+        if (exchange.method === "server/discover") return reply(batchDiscover);
+        if (exchange.method === "tools/list") return reply({ tools: [
+          { ...batchTool, inputSchema: { type: "object", properties: fixture.properties } },
+        ] });
+        if (exchange.method === "tools/call") return reply(textResult("accepted"));
+      }, async traffic => {
+        mock.setTurns([
+          ...fixture.args.map((args, index) => ({
+            toolCalls: [{ id: `header-${index}`, name: "mcp__wire__probe", args }],
+          })),
+          { text: "done" },
+        ]);
+        const turn = await runJson(env, []);
+        assert(turn.code === 0 && fixture.args.every((_, index) => {
+          const end = turn.ends.get(`header-${index}`);
+          return end && !end.isError && end.text === "accepted";
+        }), turn.stdout + turn.stderr);
+        const calls = traffic.filter(entry => entry.method === "tools/call");
+        assert(isDeepStrictEqual(calls.map(entry => entry.params?.arguments), fixture.args), JSON.stringify(calls));
+        const headers = calls.map(entry => Object.fromEntries(Array.from(entry.headers)
+          .filter(([key]) => key.startsWith("mcp-param-")).map(([key, value]) => [key.slice(10), value])));
+        assert(isDeepStrictEqual(headers, fixture.expected), JSON.stringify(headers));
+        return "wire arguments and the exact mirrored headers matched";
+      }, batchStatelessConfig));
+    }
+
+    await runScenario("[#24255] Stateless MCP omits absent, null and invalid primitive header values", env =>
+      withBatchHttp(env, exchange => {
+        const reply = (result: unknown) => Response.json(batchEnvelope(exchange.id, result));
+        if (exchange.method === "server/discover") return reply(batchDiscover);
+        if (exchange.method === "tools/list") return reply({ tools: [{
+          ...batchTool,
+          inputSchema: { type: "object", properties: scalarHeaderProperties },
+        }] });
+        if (exchange.method === "tools/call") return reply(textResult("accepted"));
+      }, async traffic => {
+        const args = { region: null, priority: 1.5, options: "flat" };
+        const result = await runRawWireCall(env, `
+          return {results: [
+            await tools.mcp__wire__probe(${JSON.stringify(args)}),
+            await tools.mcp__wire__probe(),
+          ]};
+        `);
+        assert(isDeepStrictEqual(result.results, [textResult("accepted"), textResult("accepted")]), JSON.stringify(result));
+        const calls = traffic.filter(entry => entry.method === "tools/call");
+        assert(calls.length === 2 && isDeepStrictEqual(calls[0].params?.arguments, args)
+          && Object.keys(calls[1].params?.arguments ?? {}).length === 0, JSON.stringify(calls));
+        assert(calls.every(entry => !Array.from(entry.headers.keys()).some(key => key.startsWith("mcp-param-"))),
+          JSON.stringify(calls.map(entry => Array.from(entry.headers))));
+        return "both calls succeeded and neither carried a parameter header";
+      }, { ...batchStatelessConfig, exposure: "codemode" }));
+
+    await runScenario("[#24253] Stateless MCP excludes tools annotated at the schema root or in definitions", env =>
+      withBatchHttp(env, exchange => {
+        const reply = (result: unknown) => Response.json(batchEnvelope(exchange.id, result));
+        if (exchange.method === "server/discover") return reply(batchDiscover);
+        if (exchange.method === "tools/list") return reply({ tools: [
+          batchTool,
+          { name: "at_root", inputSchema: { type: "object", "x-mcp-header": "Root" } },
+          { name: "in_defs", inputSchema: { type: "object", $defs: { id: headerProperty("string", "Id") } } },
+        ] });
+      }, async () => {
+        const turn = await runJson(env, []);
+        assert(turn.code === 0 && turn.reqs.length === 1, turn.stdout + turn.stderr);
+        const names = [...toolDefMap(turn.reqs[0]).keys()].filter(name => name.startsWith("mcp__wire__"));
+        assert(isDeepStrictEqual(names, ["mcp__wire__probe"]), JSON.stringify(names));
+        return "only the valid control tool reached the model";
+      }, batchStatelessConfig));
+
+    await runScenario("[#24249] MCP renders empty structured results as JSON and prefers explicit text", env =>
+      withBatchHttp(env, exchange => {
+        if (exchange.method !== "tools/call") return;
+        const structuredContent = exchange.params?.arguments?.value;
+        const content = exchange.params?.arguments?.explicit ? textResult("n=1").content : [];
+        return Response.json(batchEnvelope(exchange.id, { content, structuredContent }));
+      }, async () => {
+        const fixtures = [
+          { args: { value: [1, 2] }, text: "[\n  1,\n  2\n]" },
+          { args: { value: null }, text: "null" },
+          { args: { value: { n: 1 } }, text: '{\n  "n": 1\n}' },
+          { args: { value: { n: 1 }, explicit: true }, text: "n=1" },
+        ];
+        mock.setTurns([
+          ...fixtures.map(({ args }, index) => ({
+            toolCalls: [{ id: `structured-${index}`, name: "mcp__wire__probe", args }],
+          })),
+          { text: "done" },
+        ]);
+        const turn = await runJson(env, []);
+        assert(turn.code === 0 && turn.reqs.length === fixtures.length + 1, turn.stdout + turn.stderr);
+        for (const [index, { text }] of fixtures.entries()) {
+          const id = `structured-${index}`;
+          const end = turn.ends.get(id);
+          assert(end && !end.isError && isDeepStrictEqual(end.content, textResult(text).content), JSON.stringify(end));
+          const message = findToolResultMessage(turn.reqs[index + 1].messages, id);
+          assert(toolResultText(message) === text, JSON.stringify(message));
+        }
+        return "array, null, object and explicit text reached the model exactly";
+      }));
+
+    const replyBatchError = (exchange: HttpExchange, code: number, message: string, data?: unknown) =>
+      Response.json({ jsonrpc: "2.0", id: exchange.id, error: { code, message, data } });
+
+    await runScenario("[#24219] MCP reports the original initialize error when discovery fails or hangs", async env => {
+      for (const silent of [false, true]) {
+        await withBatchHttp(env, exchange => {
+          if (exchange.method === "initialize") return replyBatchError(exchange, -32600, "bad initialize");
+          if (exchange.method === "server/discover") {
+            return silent ? batchStream([], batchSseHeaders, true)
+              : replyBatchError(exchange, -32601, "discovery unavailable");
+          }
+        }, async traffic => {
+          const result = await runMito(bin, ["mcp", "list"], env, 4000);
+          assert(result.code === 1 && result.stdout.includes("bad initialize") && result.ms < 3000,
+            result.stdout + result.stderr);
+          assert(isDeepStrictEqual(traffic.map(entry => entry.method), ["initialize", "server/discover"]),
+            JSON.stringify(traffic));
+          return "";
+        }, { timeoutMs: 300 });
+      }
+      return "immediate and silent discovery failures preserved the first rejection";
+    });
+
+    await runScenario("[#24221] MCP reports the discovery error after a confirmed stateless rejection", env =>
+      withBatchHttp(env, exchange => {
+        if (exchange.method === "initialize") return replyBatchError(exchange, -32022, "Unsupported protocol version",
+          { supported: ["2026-07-28"] });
+        if (exchange.method === "server/discover") return replyBatchError(exchange, -32021,
+          "Missing required client capability: elicitation");
+      }, async traffic => {
+        const result = await runMito(bin, ["mcp", "list"], env);
+        assert(result.code === 1 && result.stdout.includes("Missing required client capability: elicitation"),
+          result.stdout + result.stderr);
+        assert(isDeepStrictEqual(traffic.map(entry => entry.method), ["initialize", "server/discover"]),
+          JSON.stringify(traffic));
+        return "the final error explained the required capability";
+      }));
+
+    await runScenario("[#24224] MCP does not probe stateless discovery after an unanswered initialize", env =>
+      withBatchHttp(env, exchange => {
+        if (exchange.method === "initialize") return batchStream([], batchSseHeaders, true);
+      }, async traffic => {
+        const result = await runMito(bin, ["mcp", "list"], env, 4000);
+        assert(result.code === 1 && /timed out/i.test(result.stdout)
+          && result.ms >= 150 && result.ms < 3000, result.stdout + result.stderr);
+        assert(isDeepStrictEqual(traffic.map(entry => entry.method), ["initialize"]), JSON.stringify(traffic));
+        return "initialize reached its deadline without a second request";
+      }, { timeoutMs: 200 }));
+
+    await runScenario("[#18863] Code Mode reads wall time and fresh random values across runs", async env => {
+      const before = Date.now();
+      const source = "return {now: Date.now(), random: Math.random()}";
+      const [first, second] = await runBatchScripts(env, [source, source]);
+      const after = Date.now();
+      for (const result of [first, second]) assert(!result.isError, result.text);
+      const samples = [first, second].map(result => JSON.parse(scriptBody(result)));
+      assert(samples.every(({ now, random }) => Number.isInteger(now) && now >= before && now <= after
+        && random >= 0 && random < 1) && samples[0].random !== samples[1].random, JSON.stringify(samples));
+      return "both samples were inside the wall-clock interval and their random values differed";
+    });
+
+    await runScenario("[#18897] Code Mode ranks a tool name above mentions in other descriptions", env => {
+      const tools = [
+        { ...batchTool, name: "status", description: "Deploy status: last deploy, deploy log, deploy errors." },
+        { ...batchTool, name: "deploy_release", description: "Start a release of the current branch to an environment." },
+      ];
+      return withWireTools(env, tools, async () => {
+        const result = await runRawWireCall(env, `
+          const hits = await searchTools("deploy", {limit: 1});
+          return { names: hits.map(hit => hit.name) };
+        `);
+        assert(isDeepStrictEqual(result.names, ["mcp__wire__deploy_release"]), JSON.stringify(result));
+        return "the sole hit was deploy_release";
+      }, undefined, "codemode");
+    });
+
+    await runScenario("[#18894] Code Mode search returns no hits for unknown and stop-word queries", env =>
+      withWireTools(env, [
+        { ...batchTool, name: "list_issues", description: "List issues in a repository. State open or closed." },
+        { ...batchTool, name: "create_pull_request", description: "Open a pull request." },
+        { ...batchTool, name: "search_issues", description: "Search issues by text." },
+        { ...batchTool, name: "search", description: "Search the documentation." },
+      ], async () => {
+        const result = await runRawWireCall(env, `
+          const queries = ["kubernetes", "the", "未知"];
+          const hits = [];
+          for (const query of queries) hits.push(await searchTools(query, {namespace: "wire", limit: 8}));
+          const control = await searchTools("closed", {namespace: "wire", limit: 8});
+          return {hits, control: control.map(hit => hit.name)};
+        `);
+        assert(isDeepStrictEqual(result, { hits: [[], [], []], control: ["mcp__wire__list_issues"] }), JSON.stringify(result));
+        return "the positive control matched and all three unmatched queries returned empty arrays";
+      }, undefined, "codemode"));
+
   } finally {
     httpMcp.stop();
     mock.stop();
