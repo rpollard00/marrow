@@ -1175,3 +1175,391 @@ pub fn CanvasStore.reload_from_file(mut s: CanvasStore, path: str) -> Result<(),
     s.boards = next_boards
     .Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// SQLite WAL Canvas Store Facade (`pi.canvas.store:pi.canvas.items`)
+// Shared by `ribod` kind-store dispatch; borrows the caller's `Db`/transaction.
+// ---------------------------------------------------------------------------
+
+pub const CANVAS_ITEMS_TABLE: str = "pi.canvas.store:pi.canvas.items"
+pub const CANVAS_ITEMS_BY_Z_INDEX: str = "pi.canvas.store:pi.canvas.items:by_z"
+
+@derive(Eq, Show)
+pub struct CanvasItemRow {
+    pub board: str
+    pub id: str
+    pub z: i64
+    pub x: i64
+    pub y: i64
+    pub w: i64
+    pub h: i64
+    pub rotation: i64
+    pub style_json: str
+    pub body_json: str
+    pub author: str
+}
+
+pub fn canvas_store_init(db: marrow.cyto_sqlite.Db) -> Result<(), str>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let ddl = "
+        CREATE TABLE IF NOT EXISTS \"$CANVAS_ITEMS_TABLE\" (
+            board TEXT NOT NULL,
+            id TEXT NOT NULL,
+            z INTEGER NOT NULL,
+            x INTEGER NOT NULL,
+            y INTEGER NOT NULL,
+            w INTEGER NOT NULL,
+            h INTEGER NOT NULL,
+            rotation INTEGER NOT NULL,
+            style_json TEXT NOT NULL,
+            body_json TEXT NOT NULL,
+            author TEXT NOT NULL,
+            PRIMARY KEY (board, id)
+        );
+        CREATE INDEX IF NOT EXISTS \"$CANVAS_ITEMS_BY_Z_INDEX\"
+            ON \"$CANVAS_ITEMS_TABLE\" (board, z, id);
+    "
+    match try db.exec(ddl) {
+        .Ok(()) => .Ok(())
+        .Err(e) => .Err("canvas_store_init: $e")
+    }
+}
+
+pub fn canvas_of_board_sql() -> str {
+    "SELECT board, id, z, x, y, w, h, rotation, style_json, body_json, author FROM \"$CANVAS_ITEMS_TABLE\" WHERE board = ?1 ORDER BY z ASC, id ASC LIMIT ?2;"
+}
+
+pub fn canvas_of_board_after_sql() -> str {
+    "SELECT board, id, z, x, y, w, h, rotation, style_json, body_json, author FROM \"$CANVAS_ITEMS_TABLE\" WHERE board = ?1 AND (z, id) > (?2, ?3) ORDER BY z ASC, id ASC LIMIT ?4;"
+}
+
+pub fn canvas_above_sql() -> str {
+    "SELECT board, id, z, x, y, w, h, rotation, style_json, body_json, author FROM \"$CANVAS_ITEMS_TABLE\" WHERE board = ?1 AND z > ?2 ORDER BY z ASC, id ASC LIMIT ?3;"
+}
+
+pub fn canvas_above_after_sql() -> str {
+    "SELECT board, id, z, x, y, w, h, rotation, style_json, body_json, author FROM \"$CANVAS_ITEMS_TABLE\" WHERE board = ?1 AND (z, id) > (?2, ?3) ORDER BY z ASC, id ASC LIMIT ?4;"
+}
+
+fn canvas_json_text_valid(text: str) -> bool {
+    match JVal.parse_json(text) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+pub fn canvas_validate_board(board: str) -> Result<(), str> {
+    if board.is_empty() {
+        return .Err("canvas: board must not be empty")
+    }
+    .Ok(())
+}
+
+pub fn canvas_validate_item_row(row: CanvasItemRow) -> Result<(), str> {
+    canvas_validate_board(row.board)?
+    canvas_validate_item_fields(row.id, row.w, row.h, row.style_json, row.body_json)
+}
+
+priv fn canvas_validate_item_fields(
+    id: str,
+    w: i64,
+    h: i64,
+    style_json: str,
+    _body_json: str,
+) -> Result<(), str> {
+    if id.is_empty() {
+        return .Err("canvas: item id must not be empty")
+    }
+    if w < 0i64 || h < 0i64 {
+        return .Err("canvas: item width and height must not be negative")
+    }
+    if !canvas_json_text_valid(style_json) {
+        return .Err("canvas: item styleJson is not valid JSON")
+    }
+    // Keep ribod's `canvas.items.add` contract: `bodyJson` falls back to the
+    // raw `text` string, which is stored verbatim even when it is not JSON.
+    .Ok(())
+}
+
+priv fn canvas_read_rows_db(st: marrow.cyto_sqlite.Stmt) -> Result<Vec<CanvasItemRow>, str>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let out: Vec<CanvasItemRow> = []
+    loop () {
+        match try st.step() {
+            .Ok(.Row) => {
+                out.push(CanvasItemRow {
+                    board: (try st.col_text(0)).ok() ?? "",
+                    id: (try st.col_text(1)).ok() ?? "",
+                    z: st.col_i64(2),
+                    x: st.col_i64(3),
+                    y: st.col_i64(4),
+                    w: st.col_i64(5),
+                    h: st.col_i64(6),
+                    rotation: st.col_i64(7),
+                    style_json: (try st.col_text(8)).ok() ?? "",
+                    body_json: (try st.col_text(9)).ok() ?? "",
+                    author: (try st.col_text(10)).ok() ?? "",
+                })
+                continue()
+            }
+            .Ok(.Done) => break
+            .Err(e) => return .Err("canvas_read_rows_db step: $e")
+        }
+    }
+    .Ok(out)
+}
+
+priv fn canvas_add_rollback(db: marrow.cyto_sqlite.Db) -> () needs { marrow.cyto_sqlite.SqlSys } {
+    match try db.exec("ROLLBACK TO sp_canvas_add; RELEASE sp_canvas_add;") {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+}
+
+pub fn canvas_add_items(
+    db: marrow.cyto_sqlite.Db,
+    board: str,
+    items: [CanvasItemRow],
+    author: str,
+) -> Result<Vec<CanvasItemRow>, str> needs { marrow.cyto_sqlite.SqlSys } {
+    canvas_validate_board(board)?
+    if items.len() > CANVAS_ITEMS_PER_CALL {
+        return .Err("canvas: at most $CANVAS_ITEMS_PER_CALL items may be added per call")
+    }
+    // Validate every row before touching SQLite so a bad trailing row cannot
+    // leave an earlier row committed.
+    for i in 0..items.len() {
+        let it = items[i]
+        canvas_validate_item_row(CanvasItemRow {
+            board: board.clone()
+            id: it.id.clone()
+            z: it.z
+            x: it.x
+            y: it.y
+            w: it.w
+            h: it.h
+            rotation: it.rotation
+            style_json: it.style_json.clone()
+            body_json: it.body_json.clone()
+            author: it.author.clone()
+        })?
+    }
+    canvas_store_init(db)?
+    match try db.exec("SAVEPOINT sp_canvas_add;") {
+        .Ok(()) => {}
+        .Err(e) => return .Err("canvas_add savepoint: $e")
+    }
+    errdefer { let _ = try db.exec("ROLLBACK TO sp_canvas_add; RELEASE sp_canvas_add;") }
+    let inserted: Result<Vec<CanvasItemRow>, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare(
+            "INSERT INTO \"$CANVAS_ITEMS_TABLE\" (board, id, z, x, y, w, h, rotation, style_json, body_json, author) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT(board, id) DO UPDATE SET z = excluded.z, x = excluded.x, y = excluded.y, w = excluded.w, h = excluded.h, rotation = excluded.rotation, style_json = excluded.style_json, body_json = excluded.body_json, author = excluded.author;"
+        )?
+        defer st.finalize()
+        let written: Vec<CanvasItemRow> = []
+        for i in 0..items.len() {
+            let it = items[i]
+            st.reset()?
+            st.bind_text(1, board)?
+            st.bind_text(2, it.id)?
+            st.bind_i64(3, it.z)?
+            st.bind_i64(4, it.x)?
+            st.bind_i64(5, it.y)?
+            st.bind_i64(6, it.w)?
+            st.bind_i64(7, it.h)?
+            st.bind_i64(8, it.rotation)?
+            st.bind_text(9, it.style_json)?
+            st.bind_text(10, it.body_json)?
+            st.bind_text(11, author)?
+            match st.step()? {
+                .Done => {
+                    written.push(CanvasItemRow {
+                        board: board.clone(),
+                        id: it.id.clone(),
+                        z: it.z,
+                        x: it.x,
+                        y: it.y,
+                        w: it.w,
+                        h: it.h,
+                        rotation: it.rotation,
+                        style_json: it.style_json.clone(),
+                        body_json: it.body_json.clone(),
+                        author: author.clone(),
+                    })
+                }
+                .Row => {}
+            }
+        }
+        written
+    }
+    let written = match inserted {
+        .Ok(w) => w
+        .Err(e) => {
+            canvas_add_rollback(db)
+            return .Err("canvas_add step: $e")
+        }
+    }
+    match try db.exec("RELEASE sp_canvas_add;") {
+        .Ok(()) => .Ok(written)
+        .Err(e) => {
+            canvas_add_rollback(db)
+            return .Err("canvas_add release: $e")
+        }
+    }
+}
+
+pub fn canvas_move_item(
+    db: marrow.cyto_sqlite.Db,
+    board: str,
+    id: str,
+    x: i64,
+    y: i64,
+) -> Result<Option<CanvasItemRow>, str> needs { marrow.cyto_sqlite.SqlSys } {
+    canvas_validate_board(board)?
+    if id.is_empty() {
+        return .Err("canvas: item id must not be empty")
+    }
+    canvas_store_init(db)?
+    let moved: Result<Option<CanvasItemRow>, marrow.cyto_sqlite.SqlError> = try {
+        let upd = db.prepare(
+            "UPDATE \"$CANVAS_ITEMS_TABLE\" SET x = ?3, y = ?4 WHERE board = ?1 AND id = ?2 RETURNING board, id, z, x, y, w, h, rotation, style_json, body_json, author;"
+        )?
+        defer upd.finalize()
+        upd.bind_text(1, board)?
+        upd.bind_text(2, id)?
+        upd.bind_i64(3, x)?
+        upd.bind_i64(4, y)?
+        let out: Option<CanvasItemRow> = .None
+        loop () {
+            match upd.step()? {
+                .Row => {
+                    if out.is_none() {
+                        out = .Some(CanvasItemRow {
+                            board: upd.col_text(0)?,
+                            id: upd.col_text(1)?,
+                            z: upd.col_i64(2),
+                            x: upd.col_i64(3),
+                            y: upd.col_i64(4),
+                            w: upd.col_i64(5),
+                            h: upd.col_i64(6),
+                            rotation: upd.col_i64(7),
+                            style_json: upd.col_text(8)?,
+                            body_json: upd.col_text(9)?,
+                            author: upd.col_text(10)?,
+                        })
+                    }
+                    continue()
+                }
+                .Done => break
+            }
+        }
+        out
+    }
+    match moved {
+        .Ok(v) => .Ok(v)
+        .Err(e) => .Err("canvas_move step: $e")
+    }
+}
+
+pub fn canvas_remove_item(
+    db: marrow.cyto_sqlite.Db,
+    board: str,
+    id: str,
+) -> Result<bool, str> needs { marrow.cyto_sqlite.SqlSys } {
+    canvas_validate_board(board)?
+    if id.is_empty() {
+        return .Err("canvas: item id must not be empty")
+    }
+    canvas_store_init(db)?
+    let upd = match try db.prepare(
+        "DELETE FROM \"$CANVAS_ITEMS_TABLE\" WHERE board = ?1 AND id = ?2;"
+    ) {
+        .Ok(s) => s
+        .Err(e) => return .Err("canvas_remove_item prepare: $e")
+    }
+    let _ = try upd.bind_text(1, board)
+    let _ = try upd.bind_text(2, id)
+    let rc = try upd.step()
+    upd.finalize()
+    if rc is .Err(e) {
+        return .Err("canvas_remove_item step: $e")
+    }
+    .Ok(db.changes() > 0i64)
+}
+
+pub fn canvas_items_of_board(
+    db: marrow.cyto_sqlite.Db,
+    board: str,
+    after: Option<(i64, str)>,
+    limit: i64,
+) -> Result<Vec<CanvasItemRow>, str> needs { marrow.cyto_sqlite.SqlSys } {
+    canvas_validate_board(board)?
+    if limit <= 0i64 {
+        return .Ok([])
+    }
+    canvas_store_init(db)?
+    match after {
+        .None => {
+            let st = match try db.prepare(canvas_of_board_sql()) {
+                .Ok(s) => s
+                .Err(e) => return .Err("canvas_items_of_board prepare: $e")
+            }
+            defer st.finalize()
+            let _ = try st.bind_text(1, board)
+            let _ = try st.bind_i64(2, limit)
+            canvas_read_rows_db(st)
+        }
+        .Some((az, aid)) => {
+            let st = match try db.prepare(canvas_of_board_after_sql()) {
+                .Ok(s) => s
+                .Err(e) => return .Err("canvas_items_of_board_after prepare: $e")
+            }
+            defer st.finalize()
+            let _ = try st.bind_text(1, board)
+            let _ = try st.bind_i64(2, az)
+            let _ = try st.bind_text(3, aid)
+            let _ = try st.bind_i64(4, limit)
+            canvas_read_rows_db(st)
+        }
+    }
+}
+
+pub fn canvas_items_above(
+    db: marrow.cyto_sqlite.Db,
+    board: str,
+    after_z: i64,
+    bookmark: Option<(i64, str)>,
+    limit: i64,
+) -> Result<Vec<CanvasItemRow>, str> needs { marrow.cyto_sqlite.SqlSys } {
+    canvas_validate_board(board)?
+    if limit <= 0i64 {
+        return .Ok([])
+    }
+    canvas_store_init(db)?
+    match bookmark {
+        .None => {
+            let st = match try db.prepare(canvas_above_sql()) {
+                .Ok(s) => s
+                .Err(e) => return .Err("canvas_items_above prepare: $e")
+            }
+            defer st.finalize()
+            let _ = try st.bind_text(1, board)
+            let _ = try st.bind_i64(2, after_z)
+            let _ = try st.bind_i64(3, limit)
+            canvas_read_rows_db(st)
+        }
+        .Some((bz, bid)) => {
+            let st = match try db.prepare(canvas_above_after_sql()) {
+                .Ok(s) => s
+                .Err(e) => return .Err("canvas_items_above_after prepare: $e")
+            }
+            defer st.finalize()
+            let _ = try st.bind_text(1, board)
+            let _ = try st.bind_i64(2, bz)
+            let _ = try st.bind_text(3, bid)
+            let _ = try st.bind_i64(4, limit)
+            canvas_read_rows_db(st)
+        }
+    }
+}
