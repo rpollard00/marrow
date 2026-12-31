@@ -4,8 +4,6 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <openssl/evp.h>
-#include <openssl/rand.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -29,7 +27,7 @@
 
 /* ============================================================================
  * Minimal C23 networking, poll() multiplexing, SO_PEERCRED, atomic file write,
- * signal handling, and OpenSSL EVP_sha1 + base64 RFC 6455 accept key shim.
+ * and signal handling.
  * ============================================================================ */
 
 static volatile sig_atomic_t g_roam_stop_requested = 0;
@@ -737,45 +735,6 @@ int32_t bp_roam_net_write_file_atomic(
 }
 
 /* ============================================================================
- * 5. RFC 6455 Sec-WebSocket-Accept via OpenSSL EVP_sha1 + EVP_EncodeBlock
- * ============================================================================ */
-
-int32_t bp_roam_net_ws_accept_key(
-    const uint8_t *client_key,
-    uint64_t key_len,
-    uint8_t *out_buf,
-    uint64_t out_cap,
-    uint64_t *out_len
-) {
-    if (out_len) *out_len = 0u;
-    if (!client_key || key_len == 0u || key_len > 256u || !out_buf || out_cap < 32u || !out_len) {
-        return -EINVAL;
-    }
-
-    static const char WS_GUID[] = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-    const size_t guid_len = sizeof(WS_GUID) - 1u;
-
-    uint8_t concat[320];
-    memcpy(concat, client_key, (size_t)key_len);
-    memcpy(concat + key_len, WS_GUID, guid_len);
-
-    unsigned char digest[20];
-    unsigned int dlen = 0u;
-    if (EVP_Digest(concat, (size_t)key_len + guid_len, digest, &dlen, EVP_sha1(), nullptr) != 1 || dlen != 20u) {
-        return -EIO;
-    }
-
-    unsigned char b64[32];
-    int blen = EVP_EncodeBlock(b64, digest, 20);
-    if (blen <= 0 || (uint64_t)blen > out_cap) {
-        return -EIO;
-    }
-    memcpy(out_buf, b64, (size_t)blen);
-    *out_len = (uint64_t)blen;
-    return 0;
-}
-
-/* ============================================================================
  * 6. Nonblocking Wake Pipe, FD Dup (CLOEXEC), and Detached Daemon Fork
  * ============================================================================ */
 
@@ -897,29 +856,6 @@ int32_t bp_roam_net_readlink(
     if (n < 0) return -errno;
     if ((uint64_t)n >= out_cap) return -ENAMETOOLONG;
     *out_len = (uint64_t)n;
-    return 0;
-}
-
-int32_t bp_roam_net_sha256_hex(
-    const uint8_t *data,
-    uint64_t data_len,
-    uint8_t *out_buf,
-    uint64_t out_cap,
-    uint64_t *out_len
-) {
-    if (out_len) *out_len = 0u;
-    if (!out_buf || out_cap < 64u || !out_len) return -EINVAL;
-    uint8_t digest[EVP_MAX_MD_SIZE];
-    unsigned int dlen = 0u;
-    if (EVP_Digest(data ? data : (const uint8_t *)"", (size_t)data_len, digest, &dlen, EVP_sha256(), nullptr) != 1 || dlen != 32u) {
-        return -EIO;
-    }
-    static const char hex[] = "0123456789abcdef";
-    for (unsigned int i = 0u; i < 32u; i++) {
-        out_buf[i * 2u] = (uint8_t)hex[(digest[i] >> 4u) & 0x0fu];
-        out_buf[i * 2u + 1u] = (uint8_t)hex[digest[i] & 0x0fu];
-    }
-    *out_len = 64u;
     return 0;
 }
 
@@ -1693,107 +1629,6 @@ int32_t bp_roam_net_inotify_read(
     return (int32_t)n;
 }
 
-/*
- * Opens path with O_RDONLY | O_NOFOLLOW | O_NONBLOCK, checks fstat S_ISREG,
- * and computes SHA-256 hex in chunks <= chunk_max (clamped to 65536 bytes).
- * Returns:
- *   0 = regular file hashed
- *   1 = non-regular file (FIFO/dir/symlink/device) — not read
- *  <0 = -errno
- */
-int32_t bp_roam_net_sha256_file_chunked(
-    const uint8_t *path_ptr,
-    uint64_t path_len,
-    uint64_t chunk_max,
-    uint8_t *out_hex,
-    uint64_t out_hex_cap,
-    uint64_t *out_hex_len,
-    uint64_t *out_size,
-    int64_t *out_mtime_ms,
-    uint64_t *out_max_chunk
-) {
-    if (out_hex_len) *out_hex_len = 0u;
-    if (out_size) *out_size = 0u;
-    if (out_mtime_ms) *out_mtime_ms = 0;
-    if (out_max_chunk) *out_max_chunk = 0u;
-    if (!out_hex || out_hex_cap < 64u) return -EINVAL;
-
-    char cpath[4096];
-    if (copy_c_path(path_ptr, path_len, cpath, sizeof(cpath)) != 0) return -EINVAL;
-
-    int fd = open(cpath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) return -errno;
-
-    struct stat st;
-    if (fstat(fd, &st) != 0) {
-        int e = errno;
-        close(fd);
-        return -e;
-    }
-    if (!S_ISREG(st.st_mode)) {
-        close(fd);
-        return 1;
-    }
-
-    uint64_t csz = (chunk_max == 0u || chunk_max > 65536u) ? 65536u : chunk_max;
-    uint8_t *chunk = (uint8_t *)malloc((size_t)csz);
-    if (!chunk) {
-        close(fd);
-        return -ENOMEM;
-    }
-
-    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
-    if (!ctx || EVP_DigestInit_ex(ctx, EVP_sha256(), NULL) != 1) {
-        if (ctx) EVP_MD_CTX_free(ctx);
-        free(chunk);
-        close(fd);
-        return -EIO;
-    }
-
-    uint64_t max_seen = 0u;
-    for (;;) {
-        ssize_t n = read(fd, chunk, (size_t)csz);
-        if (n > 0) {
-            uint64_t un = (uint64_t)n;
-            if (un > max_seen) max_seen = un;
-            if (EVP_DigestUpdate(ctx, chunk, (size_t)un) != 1) {
-                EVP_MD_CTX_free(ctx);
-                free(chunk);
-                close(fd);
-                return -EIO;
-            }
-        } else if (n == 0) {
-            break;
-        } else {
-            if (errno == EINTR) continue;
-            int e = errno;
-            EVP_MD_CTX_free(ctx);
-            free(chunk);
-            close(fd);
-            return -e;
-        }
-    }
-
-    unsigned char digest[EVP_MAX_MD_SIZE];
-    unsigned int dlen = 0;
-    int ok = EVP_DigestFinal_ex(ctx, digest, &dlen);
-    EVP_MD_CTX_free(ctx);
-    free(chunk);
-    close(fd);
-    if (ok != 1 || dlen != 32u) return -EIO;
-
-    static const char HEX[] = "0123456789abcdef";
-    for (unsigned int i = 0; i < 32u; i++) {
-        out_hex[i * 2u] = (uint8_t)HEX[(digest[i] >> 4) & 0xf];
-        out_hex[i * 2u + 1u] = (uint8_t)HEX[digest[i] & 0xf];
-    }
-    if (out_hex_len) *out_hex_len = 64u;
-    if (out_size) *out_size = (uint64_t)st.st_size;
-    if (out_mtime_ms) *out_mtime_ms = (int64_t)st.st_mtim.tv_sec * 1000LL + (int64_t)(st.st_mtim.tv_nsec / 1000000L);
-    if (out_max_chunk) *out_max_chunk = max_seen;
-    return 0;
-}
-
 int32_t bp_roam_net_mkdtemp(
     const uint8_t *prefix_ptr, uint64_t prefix_len,
     uint8_t *out_path, uint64_t out_cap, uint64_t *out_len
@@ -1809,91 +1644,6 @@ int32_t bp_roam_net_mkdtemp(
     if (rlen > (size_t)out_cap) return -ENAMETOOLONG;
     memcpy(out_path, res, rlen);
     if (out_len) *out_len = (uint64_t)rlen;
-    return 0;
-}
-
-int32_t bp_roam_net_pty_spawn(
-    const uint8_t *file_ptr, uint64_t file_len,
-    const uint8_t *args_ptr, uint64_t args_len, uint64_t args_count,
-    const uint8_t *cwd_ptr, uint64_t cwd_len,
-    uint16_t cols, uint16_t rows,
-    int32_t *out_master_fd,
-    int32_t *out_pid
-) {
-    if (out_master_fd) *out_master_fd = -1;
-    if (out_pid) *out_pid = -1;
-
-    char cfile[4096];
-    char ccwd[4096];
-    if (copy_c_path(file_ptr, file_len, cfile, sizeof(cfile)) != 0) return -EINVAL;
-    bool has_cwd = (cwd_ptr != NULL && cwd_len > 0u);
-    if (has_cwd && copy_c_path(cwd_ptr, cwd_len, ccwd, sizeof(ccwd)) != 0) return -EINVAL;
-
-    char **argv = decode_lp_strings(args_ptr, args_len, args_count, cfile);
-    if (!argv) return -EINVAL;
-
-    int master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
-    if (master < 0) {
-        int e = errno;
-        free_str_array(argv);
-        return -e;
-    }
-    if (grantpt(master) != 0 || unlockpt(master) != 0) {
-        int e = errno;
-        close(master);
-        free_str_array(argv);
-        return -e;
-    }
-    char slave_name[256];
-    if (ptsname_r(master, slave_name, sizeof(slave_name)) != 0) {
-        int e = errno;
-        close(master);
-        free_str_array(argv);
-        return -e;
-    }
-
-    struct winsize ws;
-    memset(&ws, 0, sizeof(ws));
-    ws.ws_col = cols;
-    ws.ws_row = rows;
-    (void)ioctl(master, TIOCSWINSZ, &ws);
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        int e = errno;
-        close(master);
-        free_str_array(argv);
-        return -e;
-    }
-    if (pid == 0) {
-        close(master);
-        setsid();
-        int slave = open(slave_name, O_RDWR);
-        if (slave < 0) _exit(127);
-        (void)ioctl(slave, TIOCSCTTY, 0);
-        dup2(slave, STDIN_FILENO);
-        dup2(slave, STDOUT_FILENO);
-        dup2(slave, STDERR_FILENO);
-        if (slave > 2) close(slave);
-        if (has_cwd && chdir(ccwd) != 0) _exit(127);
-        execv(cfile, argv);
-        _exit(127);
-    }
-
-    free_str_array(argv);
-    int fl = fcntl(master, F_GETFL, 0);
-    if (fl >= 0) fcntl(master, F_SETFL, fl | O_NONBLOCK);
-    if (out_master_fd) *out_master_fd = master;
-    if (out_pid) *out_pid = (int32_t)pid;
-    return 0;
-}
-
-int32_t bp_roam_net_pty_resize(int32_t master_fd, uint16_t cols, uint16_t rows) {
-    struct winsize ws;
-    memset(&ws, 0, sizeof(ws));
-    ws.ws_col = cols;
-    ws.ws_row = rows;
-    if (ioctl(master_fd, TIOCSWINSZ, &ws) != 0) return -errno;
     return 0;
 }
 
@@ -1919,13 +1669,5 @@ int32_t bp_roam_net_pty_foreground_name(
     if (len > (size_t)out_cap) len = (size_t)out_cap;
     if (out_name && len > 0) memcpy(out_name, buf, len);
     if (out_len) *out_len = (uint64_t)len;
-    return 0;
-}
-
-int32_t bp_roam_net_random_bytes(uint8_t *out, uint64_t len) {
-    if (!out && len > 0u) return -EINVAL;
-    if (len == 0u) return 0;
-    if (len > 1048576u) return -EINVAL;
-    if (RAND_bytes(out, (int)len) != 1) return -EIO;
     return 0;
 }

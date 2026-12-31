@@ -423,7 +423,18 @@ priv fn extract_assistant_tool_calls(json_text: str) -> Vec<(str, str, str)> {
 
 priv fn build_history_messages(entries: [marrow.cyto_core.EntryRecord]) -> Vec<marrow.mito_ai.Message> {
     let msgs: Vec<marrow.mito_ai.Message> = []
+    // A placed summary stands in for entries before the cut, even when
+    // the marker was appended after the retained assistant tool requests.
+    let cut = 0u64
+    for row in entries {
+        if row.kind == "compaction_summary" && extract_json_str_field_simple(row.payload_json, "summary") is .Some(summary) {
+            msgs.clear()
+            cut = json_opt_u64_field(row.payload_json, "cut_entry_id") ?? 0u64
+            msgs.push(.User { msg: marrow.mito_ai.UserMessage { content: [.Text { text: summary }] } })
+        }
+    }
     for i in 0..entries.len() {
+        if entries[i].id.raw < cut { continue }
         let e = entries[i]
         if e.kind == "user_message" {
             if extract_json_str_field_simple(e.payload_json, "text") is .Some(txt) {
@@ -933,13 +944,15 @@ pub fn run_durable_chat_turn(
     let cwd = resolve_chat_cwd(chord_store, safe_req.place_id)
     let no_abort = std.sync.Shared.new_atomic<bool>(false)
     defer std.sync.Shared.release_atomic(move no_abort)
+    let obs_state = std.sync.Shared.new_mutex<LiveDeltaObsState>(LiveDeltaObsState { seq: 1u64, acc: "" })
+    defer std.sync.Shared.release_mutex(move obs_state)
     let core = run_durable_chat_core(
         safe_req.clone(),
         agent_cfg,
         cwd,
         mut coord,
         now_ms,
-        no_abort,
+        no_abort, obs_state,
         { _ => () }
     )?
     let (actual_thing_id, thing_delta_json) = upsert_conversation_thing(
@@ -1069,13 +1082,14 @@ pub fn upsert_conversation_thing(
 
 /// Core durable chat turn execution (shared between sync callers and nonblocking background worker).
 /// Retires the durable `Generation` task on ALL success, abort, and error paths.
-pub fn run_durable_chat_core(
+priv fn run_durable_chat_core(
     req: ChatSendRequest,
     agent_cfg: AgentRuntimeConfig,
     cwd: str,
     mut coord: marrow.cyto_runtime.CommitCoordinator,
     now_ms: i64,
     abort_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    obs_state: std.sync.Shared<std.sync.Mutex<LiveDeltaObsState>>,
     on_change: (marrow.cyto_runtime.SessionEvent) -> ()
 ) -> ChatSendResult
     needs {
@@ -1129,34 +1143,44 @@ pub fn run_durable_chat_core(
         .Err(e) => fail .Runtime { err: e.clone() }
     }
     defer { let _ = h.session.detach_watch(watch) }
-    let source = match req.fork_before {
-        .Some(src) => marrow.cyto_core.ConversationId.new(src.0)
-        .None => conv_id
+    let prefix: Vec<marrow.cyto_core.EntryRecord> = []
+    if req.fork_before is .Some(src) {
+        let source = marrow.cyto_core.ConversationId.new(src.0)
+        let rows = match try h.session.list_entries(source) {
+            .Ok(rows) => rows
+            .Err(e) => fail .Runtime { err: e.clone() }
+        }
+        for row in rows {
+            if row.id.raw >= src.1 { break }
+            prefix.push(row.clone())
+        }
     }
-    let rows = match try h.session.list_entries(source) {
-        .Ok(rows) => rows
-        .Err(e) => fail .Runtime { err: e.clone() }
-    }
-    let entries: Vec<marrow.cyto_core.EntryRecord> = []
-    for row in rows {
-        if req.fork_before is .Some(src) && row.id.raw >= src.1 { break }
-        entries.push(row.clone())
-    }
-    let history = build_history_messages(entries.view_of())
-    let prefix: Vec<marrow.cyto_core.EntryRecord> = if req.fork_before.is_some() { entries } else { [] }
     let resume: Option<marrow.cyto_core.TaskId> = match req.resume_task_id {
         .Some(id) => .Some(marrow.cyto_core.TaskId.new(id))
         .None => .None
     }
     let meta = "{\"placeId\":${std.json.encode(req.place_id)},\"thingId\":${std.json.encode(thing_id)}}"
     let user = encode_user_entry_json(req.prompt, req.principal, req.place_id, now_ms)
-    let task = match try h.start_generation(conv_id, meta, cfg.model_id, prefix, req.prompt, user, resume, now_ms) {
+    // Serialize admission and publication of the exact generation id with
+    // cancellation. A queued job cancelled before admission never starts.
+    let admitted: Result<marrow.cyto_core.TaskRecord, DaemonError> = std.sync.Shared.with_mutex(obs_state) { mut st =>
+        if (abort_flag.with { a => a.load(.Acquire) }) { return .Err(.Ai { err: .Cancelled }) }
+        match try h.start_generation(conv_id, meta, cfg.model_id, prefix, req.prompt, user, resume, now_ms) {
+            .Ok(task) => {
+                st.task = .Some(task.id)
+                st.attempt = task.attempt
+                .Ok(task)
+            }
+            .Err(e) => .Err(.Runtime { err: e.clone() })
+        }
+    }
+    let task = match admitted {
         .Ok(t) => t
-        .Err(e) => fail .Runtime { err: e.clone() }
+        .Err(e) => fail e.clone()
     }
     for change in h.session.poll_watch_events(watch) { on_change(change.clone()) }
     let result = try execute_generation(req, cfg, cwd, mut h, task.id, conv_id, thing_id,
-        mut history, now_ms, abort_flag, watch, on_change)
+        now_ms, abort_flag, watch, obs_state, on_change)
     let (outcome, turns): (marrow.cyto_core.TaskOutcome, u32) = match result {
         .Ok(pair) => (marrow.cyto_core.TaskOutcome.Completed { result_json: pair.1.clone() }, pair.0.turns)
         .Err(e) => {
@@ -1166,7 +1190,12 @@ pub fn run_durable_chat_core(
             (failure, 0u32)
         }
     }
-    let seq = match try h.finish_generation(task.id, turns, outcome, now_ms) {
+    // Settlement and abort may compete for the same task row. Keep a
+    // stale completion from overwriting an acknowledged abort mark.
+    let settled = std.sync.Shared.with_mutex(obs_state) { mut _st =>
+        try h.finish_generation(task.id, turns, outcome, std.sys.Clock.wall().ns / 1_000_000)
+    }
+    let seq = match settled {
         .Ok(n) => n
         .Err(e) => fail .Runtime { err: e.clone() }
     }
@@ -1181,12 +1210,53 @@ pub fn run_durable_chat_core(
     }
 }
 
+// Use the existing generation and its recovery budget. The wake and
+// incremented attempt must survive a crash in the backoff interval together.
+priv fn retry_generation(
+    mut h: marrow.cyto_runtime.DurableHarness, id: marrow.cyto_core.TaskId,
+    obs: std.sync.Shared<std.sync.Mutex<LiveDeltaObsState>>,
+    abort: std.sync.Shared<std.sync.Atomic<bool>>
+) -> bool needs { marrow.cyto_store.DurableStore, std.sys.Clock } fails { marrow.cyto_runtime.RuntimeError } {
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    let scheduled: Result<(i64, u32), marrow.cyto_runtime.RuntimeError> = std.sync.Shared.with_mutex(obs) { mut st =>
+        let tx = match try marrow.cyto_runtime.SessionTableTx.open(h.session) {
+            .Ok(opened) => opened
+            .Err(e) => return .Err(e)
+        }
+        let .Some(task) = tx.snap.tasks.lookup(id) else { return .Ok((0, 0u32)) }
+        if task.abort_requested || task.state != .Running || task.attempt >= task.max_attempts { return .Ok((0, 0u32)) }
+        let deadline = now + capped_backoff_ms(task.attempt.to_u64(), 500u64, 8000u64).to_i64()
+        task.attempt += 1u32
+        task.updated_at_ms = now
+        task.state = .WaitingTimer { wake_at_ms: deadline }
+        if tx.set_task(task.clone()) is .Err(msg) { return .Err(.InvalidState { msg }) }
+        if tx.commit_with_harness(mut h, .None, now) is .Err(e) { return .Err(e) }
+        st.attempt = task.attempt
+        .Ok((deadline, task.max_attempts))
+    }
+    let (deadline, limit) = scheduled?
+    if deadline == 0 { return false }
+    loop {
+        let remaining = deadline - std.sys.Clock.wall().ns / 1_000_000
+        if remaining <= 0 || (abort.with { a => a.load(.Acquire) }) { break }
+        std.sys.Clock.sleep(std.time.millis(std.num.min<i64>(remaining, 20)))
+    }
+    // Reserve through the harness so it consumes the durable timer and
+    // honours any abort mark before the caller checks cancellation again.
+    let wake = std.sys.Clock.wall().ns / 1_000_000
+    let reserved = std.sync.Shared.with_mutex(obs) { mut _st =>
+        try h.task_reserve_run(id, limit, wake)
+    }
+    reserved? is .Running
+}
+
 priv fn execute_generation(
     req: ChatSendRequest, agent_cfg: AgentRuntimeConfig, cwd: str,
     mut h: marrow.cyto_runtime.DurableHarness, gen_task_id: marrow.cyto_core.TaskId,
-    conv_id: marrow.cyto_core.ConversationId, thing_id: str, mut history: Vec<marrow.mito_ai.Message>,
+    conv_id: marrow.cyto_core.ConversationId, thing_id: str,
     now_ms: i64,
     abort_flag: std.sync.Shared<std.sync.Atomic<bool>>, watch: marrow.cyto_runtime.WatchId,
+    obs_state: std.sync.Shared<std.sync.Mutex<LiveDeltaObsState>>,
     on_change: (marrow.cyto_runtime.SessionEvent) -> ()
 ) -> (ChatSendResult, str)
     needs {
@@ -1240,7 +1310,15 @@ priv fn execute_generation(
         let empty_tcs: Vec<(str, str, str)> = []
         final_json = encode_assistant_entry_json(final_text, empty_tcs.view_of(), agent_cfg.model_id, "stop", now_ms)
     } else {
-        if req.resume_task_id.is_none() || history.is_empty() {
+        // Admission may itself place a queued summary. Read the committed
+        // transcript here so that summary and the user appear exactly once.
+        let admitted = match try h.session.list_entries(conv_id) {
+            .Ok(rows) => rows
+            .Err(e) => fail .Runtime { err: e.clone() }
+        }
+        let history = build_history_messages(admitted.view_of())
+        let last_entry = if admitted.is_empty() { 0u64 } else { admitted[admitted.len() - 1u64].id.raw }
+        if history.is_empty() {
             history.push(.User {
                 msg: marrow.mito_ai.UserMessage { content: [.Text { text: req.prompt.clone() }] },
             })
@@ -1350,6 +1428,21 @@ priv fn execute_generation(
                     },
                 })
             }
+            if !pending_calls.is_empty() {
+                let latest = match try h.session.list_entries(conv_id) {
+                    .Ok(rows) => rows
+                    .Err(e) => fail .Runtime { err: e.clone() }
+                }
+                // Preserve the rich in-memory tool results unless compaction
+                // changed the durable provider context during this batch.
+                for row in latest {
+                    if row.id.raw > last_entry && row.kind == "compaction_summary" {
+                        history = build_history_messages(latest.view_of())
+                        break
+                    }
+                }
+                if !latest.is_empty() { last_entry = latest[latest.len() - 1u64].id.raw }
+            }
             pending_calls = []
             if turns_done >= agent_cfg.max_turns { break }
             let is_aborted_now = abort_flag.with { a => a.load(.Acquire) }
@@ -1372,10 +1465,34 @@ priv fn execute_generation(
             // Unbounded channel prevents EVER dropping SSE deltas (300/300+ guaranteed!)
             let ai_ch = std.sync.Channel.unbounded<marrow.mito_ai.AiEvent>()
             let ai_sink = ai_ch.sink()
+            // Transfer the harness session, including its watch list, for
+            // the duration of this synchronous transport call.
+            std.sync.Shared.with_mutex(obs_state) { mut st =>
+                st.watch = watch
+                let empty = marrow.cyto_runtime.DurableSession.with_coordinator(h.session.coord.clone())
+                st.session = .Some(std.mem.replace(mut h.session, move empty))
+            }
             let stream_res = try marrow.mito_ai.LlmTransport.stream(stream_req, ai_sink)
+            std.sync.Shared.with_mutex(obs_state) { mut st =>
+                if std.mem.replace(mut st.session, .None) is .Some(session) { h.session = move session }
+            }
             std.sync.Sink.release(move ai_sink)
             let drained = std.sync.Channel.into_vec(move ai_ch)
 
+            if stream_res is .Err(err) {
+                let retryable = match err {
+                    .Network { .. } => true
+                    .HttpStatus { status, .. } => marrow.mito_ai.is_retryable_http_status(status)
+                    _ => false
+                }
+                if retryable && !(abort_flag.with { a => a.load(.Acquire) }) {
+                    match try retry_generation(mut h, gen_task_id, obs_state, abort_flag) {
+                        .Ok(true) => continue()
+                        .Ok(false) => ()
+                        .Err(e) => fail .Runtime { err: e.clone() }
+                    }
+                }
+            }
             let turn_acc = ""
             for i in 0..drained.len() {
                 if drained[i] is .TextDelta { delta, .. } {
@@ -1482,9 +1599,12 @@ priv struct LiveDeltaObsState {
     thinking_acc: str = ""
     live: str = "{}"
     last_checkpoint_ms: i64 = 0
-    engine: marrow.cyto_runtime.SessionDocEngine
-    watch: Option<u64> = .None
-    session: marrow.cyto_runtime.DurableSession
+    task: Option<marrow.cyto_core.TaskId> = .None
+    attempt: u32 = 1u32
+    live_id: Option<marrow.cyto_core.DocumentId> = .None
+    session: Option<marrow.cyto_runtime.DurableSession> = .None
+    watch: marrow.cyto_runtime.WatchId = marrow.cyto_runtime.WatchId.new(0u64)
+    changes: Vec<marrow.cyto_runtime.SessionEvent> = []
 }
 
 // Use the run and attempt from the committed watch, never the Wire call id.
@@ -1503,14 +1623,18 @@ priv fn stream_frame(
         parts.push("{\"type\":\"text\",\"text\":$text}")
     }
     let run = roam_raw(st.live, "run") ?? "{}"
-    let attempt = json_opt_u64_field(roam_raw(st.live, "generation") ?? "{}", "attempt") ?? 1u64
+    let attempt = st.attempt
     let frame = "{\"run\":$run,\"generation\":{\"attempt\":$attempt,\"message\":{\"role\":\"assistant\",\"timestamp\":$now,\"content\":[$parts]}}}"
     if now - st.last_checkpoint_ms >= marrow.cyto_runtime.DEFAULT_DEFER_WITHIN_MS {
-        let cid = marrow.cyto_core.ConversationId.new(event.conversation_id)
-        if (try st.engine.checkpoint_generation(mut st.session, mut st.watch, cid, frame, now)) is .Ok(adopted) {
+        let .Some(id) = st.live_id else { return frame }
+        let .Some(session) = std.mem.replace(mut st.session, .None) else { return frame }
+        // Patch by the document id observed at admission. A retired stream
+        // cannot update a later incarnation at the same conversation address.
+        if (try session.patch_document(id, frame, frame, now)) is .Ok(_) {
             st.last_checkpoint_ms = now
-            return adopted
+            st.changes = session.poll_watch_events(st.watch)
         }
+        st.session = .Some(move session)
     }
     frame
 }
@@ -1535,44 +1659,31 @@ priv layer LiveDeltaObserver(
             }
             return
         }
-        if ev is .TextDelta { delta, .. } {
-            let lev = std.sync.Shared.with_mutex(obs_state) { mut st =>
-                st.acc.push(delta)
-                let s = st.seq
-                st.seq += 1u64
-                LiveDeltaEvent {
-                    conversation_id: conv_id_raw,
-                    thing_id: thing_id.clone(),
-                    seq: s,
-                    delta_text: delta.clone(),
-                    accumulated_text: st.acc.clone(),
-                    done: false,
-                    accumulated_thinking: st.thinking_acc.clone(),
-                }
-            }
-            let live_json = std.sync.Shared.with_mutex(obs_state) { mut st => stream_frame(mut st, lev, RoamNetFfi.wall_ms()) }
-            let _ = event_sink.send(.Delta { event: lev, live_json })
-            RoamNetFfi.wake_signal(wake_write_fd)
-        } else if ev is .ThinkingDelta { delta, .. } {
-            let lev = std.sync.Shared.with_mutex(obs_state) { mut st =>
-                st.thinking_acc.push(delta)
-                let s = st.seq
-                st.seq += 1u64
-                LiveDeltaEvent {
-                    conversation_id: conv_id_raw,
-                    thing_id: thing_id.clone(),
-                    seq: s,
-                    delta_text: "",
-                    accumulated_text: st.acc.clone(),
-                    done: false,
-                    delta_thinking: delta.clone(),
-                    accumulated_thinking: st.thinking_acc.clone(),
-                }
-            }
-            let live_json = std.sync.Shared.with_mutex(obs_state) { mut st => stream_frame(mut st, lev, RoamNetFfi.wall_ms()) }
-            let _ = event_sink.send(.Delta { event: lev, live_json })
-            RoamNetFfi.wake_signal(wake_write_fd)
+        let (text, thinking) = match ev {
+            .TextDelta { delta, .. } => (delta.clone(), "")
+            .ThinkingDelta { delta, .. } => ("", delta.clone())
+            _ => return
         }
+        std.sync.Shared.with_mutex(obs_state) { mut st =>
+            st.acc.push(text)
+            st.thinking_acc.push(thinking)
+            let event = LiveDeltaEvent {
+                conversation_id: conv_id_raw,
+                thing_id: thing_id.clone(),
+                seq: st.seq,
+                delta_text: text.clone(),
+                accumulated_text: st.acc.clone(),
+                done: false,
+                delta_thinking: thinking.clone(),
+                accumulated_thinking: st.thinking_acc.clone(),
+            }
+            st.seq += 1u64
+            let live_json = stream_frame(mut st, event, RoamNetFfi.wall_ms())
+            for change in st.changes { let _ = event_sink.send(.Document { change: change.clone() }) }
+            st.changes.clear()
+            let _ = event_sink.send(.Delta { event, live_json })
+        }
+        RoamNetFfi.wake_signal(wake_write_fd)
     }
 }
 
@@ -1586,13 +1697,15 @@ pub linear struct ChatWorkerArgs {
     pub initial_seq: marrow.cyto_core.CommitSeq
     pub now_ms: i64
     pub wake_write_fd: i32
+    priv obs_state: std.sync.Shared<std.sync.Mutex<LiveDeltaObsState>>
     pub abort_flag: std.sync.Shared<std.sync.Atomic<bool>>
     pub cancel_source: std.tasks.CancelSource
     pub event_sink: std.sync.Sink<ChatWorkerEvent>
 }
 
 pub fn ChatWorkerArgs.discard(move args: ChatWorkerArgs) -> () {
-    let ChatWorkerArgs { abort_flag, cancel_source, event_sink, .. } = move args
+    let ChatWorkerArgs { obs_state, abort_flag, cancel_source, event_sink, .. } = move args
+    std.sync.Shared.release_mutex(move obs_state)
     std.sync.Shared.release_atomic(move abort_flag)
     std.tasks.CancelSource.close(move cancel_source)
     std.sync.Sink.release(move event_sink)
@@ -1606,6 +1719,7 @@ pub linear struct ActiveChatJob {
     pub is_ws: bool
     pub server_sock_fd: i32
     pub req: ChatSendRequest
+    priv obs_state: std.sync.Shared<std.sync.Mutex<LiveDeltaObsState>>
     pub abort_flag: std.sync.Shared<std.sync.Atomic<bool>>
     pub cancel_source: std.tasks.CancelSource
     pub event_ch: std.sync.Channel<ChatWorkerEvent>
@@ -1639,6 +1753,7 @@ priv fn execute_chat_worker_args(move args: ChatWorkerArgs) -> ()
         initial_seq,
         now_ms,
         wake_write_fd,
+        obs_state,
         abort_flag,
         cancel_source,
         event_sink,
@@ -1650,10 +1765,6 @@ priv fn execute_chat_worker_args(move args: ChatWorkerArgs) -> ()
         30_000,
         initial_seq
     )
-    let obs_state = std.sync.Shared.new_mutex<LiveDeltaObsState>(LiveDeltaObsState {
-        seq: 1u64, acc: "", engine: marrow.cyto_runtime.SessionDocEngine.new(),
-        session: marrow.cyto_runtime.DurableSession.with_coordinator(coord.clone())
-    })
     let res: Result<ChatSendResult, DaemonError> = match try {
         provide { marrow.cyto_store.SqliteStoreLayer(db_path, "", now_ms) } {
             let eff_req = req.clone()
@@ -1691,11 +1802,11 @@ priv fn execute_chat_worker_args(move args: ChatWorkerArgs) -> ()
                     cwd,
                     mut coord,
                     now_ms,
-                    abort_flag,
+                    abort_flag, obs_state,
                     { change =>
-                        if change is .DocumentChanged { kind, value_json, .. } {
+                        if change is .DocumentChanged { doc_id, kind, value_json, .. } {
                             if kind == "pi.live" {
-                                std.sync.Shared.with_mutex(obs_state) { mut st => st.live = value_json.clone() }
+                                std.sync.Shared.with_mutex(obs_state) { mut st => st.live = value_json.clone(); st.live_id = .Some(doc_id) }
                             }
                             let _ = event_sink.send(.Document { change: change.clone() })
                             RoamNetFfi.wake_signal(wake_write_fd)
@@ -1707,9 +1818,6 @@ priv fn execute_chat_worker_args(move args: ChatWorkerArgs) -> ()
     } {
         .Ok(inner) => inner
         .Err(se) => .Err(.Durable { err: se })
-    }
-    std.sync.Shared.with_mutex(obs_state) { mut st =>
-        if st.watch is .Some(id) { let _ = st.engine.stop_watch(id) }
     }
     let was_aborted = abort_flag.with { a => a.load(.Acquire) }
     match res {
@@ -1786,7 +1894,11 @@ pub fn enqueue_chat_job(
     let abort_flag = std.sync.Shared.new_atomic<bool>(false)
     let cancel_source = std.tasks.CancelSource.new()
 
+    let obs_state = std.sync.Shared.new_mutex<LiveDeltaObsState>(LiveDeltaObsState {
+        seq: 1u64, acc: ""
+    })
     let args = ChatWorkerArgs {
+        obs_state: std.sync.Shared.share(obs_state),
         req: req.clone(),
         agent_cfg: agent_cfg.clone(),
         cwd: cwd.clone(),
@@ -1810,6 +1922,7 @@ pub fn enqueue_chat_job(
             is_ws,
             server_sock_fd,
             req: req.clone(),
+            obs_state,
             abort_flag,
             cancel_source,
             event_ch,
@@ -1817,6 +1930,7 @@ pub fn enqueue_chat_job(
         }
         .Err(.Full { item }) => {
             ChatWorkerArgs.discard(move item)
+            std.sync.Shared.release_mutex(move obs_state)
             std.sync.Shared.release_atomic(move abort_flag)
             std.tasks.CancelSource.close(move cancel_source)
             std.sync.Channel.release(move event_ch)
@@ -1824,11 +1938,38 @@ pub fn enqueue_chat_job(
         }
         .Err(.Closed { item }) => {
             ChatWorkerArgs.discard(move item)
+            std.sync.Shared.release_mutex(move obs_state)
             std.sync.Shared.release_atomic(move abort_flag)
             std.tasks.CancelSource.close(move cancel_source)
             std.sync.Channel.release(move event_ch)
             fail .Io { msg: "chat worker queue closed" }
         }
+    }
+}
+
+// A recovered generation can be asleep or queued without a worker to
+// retire it. Claim the marked task for settlement only, never for transport.
+fn abort_unclaimed_generation(
+    mut h: marrow.cyto_runtime.DurableHarness, id: marrow.cyto_core.TaskId, now: i64
+) -> bool needs { marrow.cyto_store.DurableStore } {
+    let .Ok(.Ok(_)) = try h.mark_task_abort_requested(id, now) else { return false }
+    let .Ok(reserved) = try h.task_reserve_run(id, 1u32, now) else { return false }
+    if reserved is .AlreadyTerminal { return true }
+    if !(reserved is .Running) { return false }
+    (try h.finish_generation(id, 0u32, .Aborted { forced: true, reason: "aborted" }, now)).is_ok()
+}
+
+fn ActiveChatJob.persist_abort(job: ActiveChatJob, mut h: marrow.cyto_runtime.DurableHarness, now: i64) -> bool
+    needs { marrow.cyto_store.DurableStore }
+{
+    std.sync.Shared.with_mutex(job.obs_state) { mut st =>
+        if st.task is .Some(id) {
+            if !((try h.mark_task_abort_requested(id, now)) is .Ok(.Ok(_))) { return false }
+        } else if job.req.resume_task_id is .Some(raw) {
+            if !abort_unclaimed_generation(mut h, marrow.cyto_core.TaskId.new(raw), now) { return false }
+        }
+        job.request_abort()
+        true
     }
 }
 
@@ -1840,6 +1981,7 @@ pub fn ActiveChatJob.request_abort(job: ActiveChatJob) -> () {
 pub fn ActiveChatJob.finish(move job: ActiveChatJob) -> () needs { RoamNetFfi } {
     let ActiveChatJob {
         server_sock_fd,
+        obs_state,
         abort_flag,
         cancel_source,
         event_ch,
@@ -1848,7 +1990,59 @@ pub fn ActiveChatJob.finish(move job: ActiveChatJob) -> () needs { RoamNetFfi } 
     if server_sock_fd >= 0 {
         RoamNetFfi.close(server_sock_fd)
     }
+    std.sync.Shared.release_mutex(move obs_state)
     std.sync.Shared.release_atomic(move abort_flag)
     std.tasks.CancelSource.close(move cancel_source)
     std.sync.Channel.release(move event_ch)
+}
+
+test "live checkpoints advance the attached conversation watch and preserve the document incarnation" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("rdwatch")?
+        defer { let _ = try tmp.close() }
+        let path = std.path.join(tmp.path(), "store.sqlite")
+        let now = std.sys.Clock.wall().ns / 1_000_000
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "", now) } {
+            let h = marrow.cyto_runtime.DurableHarness.open("watch", now, 30000, marrow.ribo_auth.random_sip_key()?)?
+            let cid = marrow.cyto_core.ConversationId.new(42)
+            let watch = h.session.attach_watch(.Conversation { conversation_id: cid })?
+            let task = h.start_generation(cid, "{}", "local", [], "prompt", "{\"text\":\"prompt\"}", .None, now)?
+            let st = LiveDeltaObsState { seq: 1, acc: "", watch }
+            for ev in h.session.poll_watch_events(watch) {
+                if ev is .DocumentChanged { doc_id, kind, value_json, .. } && kind == "pi.live" {
+                    st.live_id = .Some(doc_id)
+                    st.live = value_json.clone()
+                }
+            }
+            st.session = .Some(move h.session)
+            let delta = LiveDeltaEvent {
+                conversation_id: cid.raw, thing_id: "conv-42", seq: 1, delta_text: "chunk", accumulated_text: "chunk", done: false
+            }
+            let frame = stream_frame(mut st, delta, now + 1)
+            assert st.changes.len() == 1
+            assert st.changes[0] is .DocumentChanged { doc_id, kind, value_json, .. }
+                && st.live_id == .Some(doc_id) && kind == "pi.live" && value_json == frame
+            assert json_opt_u64_field(roam_raw(frame, "run") ?? "{}", "taskId") == .Some(task.id.raw)
+        }
+    }
+}
+
+test "placed compaction summary replaces only the old provider prefix" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("rdcut")?
+        defer { let _ = try tmp.close() }
+        let path = std.path.join(tmp.path(), "store.sqlite")
+        let now = std.sys.Clock.wall().ns / 1_000_000
+        provide { marrow.cyto_store.SqliteStoreLayer(path, "", now) } {
+            let h = marrow.cyto_runtime.DurableHarness.open("cut", now, 30000, marrow.ribo_auth.random_sip_key()?)?
+            let cid = marrow.cyto_core.ConversationId.new(42)
+            let _ = h.start_generation(cid, "{}", "local", [], "old", "{\"text\":\"old\"}", .None, now)?
+            let cut = h.session.append_entry(cid, .None, true, "user_message", "{\"text\":\"recent\"}", now)?
+            let _ = h.commit_compaction_checkpoint(cid, cut.id, "placed", 10, cut.commit_seq, now)?
+            let messages = build_history_messages(h.session.list_entries(cid)?.view_of())
+            assert messages.len() == 2
+            assert messages[0] is .User { msg } && msg.content[0] is .Text { text } && text == "placed"
+            assert messages[1] is .User { msg } && msg.content[0] is .Text { text } && text == "recent"
+        }
+    }
 }

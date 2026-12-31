@@ -779,6 +779,7 @@ interface MockToolCall {
 }
 
 interface MockTurn {
+  httpStatus?: number;
   text?: string;
   textChunks?: string[];
   holdAfterChunk?: number;
@@ -846,6 +847,7 @@ function createMockOpenAIServer() {
       };
       requests.push(cap);
       const turn: MockTurn = queue.shift() ?? { text: "default-ok" };
+      if (turn.httpStatus) return Response.json({ error: "temporary failure" }, { status: turn.httpStatus });
       const usage = turn.usage ?? { prompt_tokens: 12, completion_tokens: 7, total_tokens: 19 };
       const id = `chatcmpl-${requests.length}`;
       const model = typeof body.model === "string" ? body.model : "mock-model";
@@ -2254,6 +2256,128 @@ async function main() {
       assert(results.length === 1 && JSON.stringify(results).includes("not replayed"), "provider missing interrupted result");
       assert(readFileSync(marker, "utf8") === "once\n", "replayed unsafe command");
       assert(after.tasks.every(t => t.status === "terminal"), "unfinished task after tool crash");
+    });
+
+    await run("39g. A retryable provider response sleeps durably and retries the same generation", async () => {
+      const before = llm.requests.length;
+      llm.enqueue({ httpStatus: 503 }, { text: "Recovered from 503." });
+      await client!.call(convHoldA, 2, { parts: ["Retry the provider"], to: "agent" });
+      const deadline = Date.now() + 5000;
+      let pending = durable(sessionA);
+      while (pending.tasks.at(-1)?.status !== "waiting_timer" && Date.now() < deadline) {
+        await sleep(10);
+        pending = durable(sessionA);
+      }
+      const task = pending.tasks.at(-1)!;
+      assert(task.status === "waiting_timer" && JSON.parse(task.record).attempt === 2, "missing durable retry timer");
+      await client!.waitForMember<ChatView>(convHoldA, 1, v => v.docs["pi.assistant"]?.text === "Recovered from 503." && !v.docs["pi.live"], 8000, "503 retry");
+      const after = durable(sessionA);
+      assert(after.tasks.at(-1)?.id === task.id && after.tasks.at(-1)?.status === "terminal", "retry replaced the generation");
+      assert(after.submissions.length === pending.submissions.length && llm.requests.length === before + 2, "duplicate submission or retry");
+    });
+
+    await run("39g2. SIGKILL during provider backoff preserves the retry and its attempt number", async () => {
+      const before = llm.requests.length;
+      llm.enqueue({ httpStatus: 503 }, { text: "Resumed after backoff." });
+      await client!.call(convHoldA, 2, { parts: ["Interrupt a retry"], to: "agent" });
+      const deadline = Date.now() + 5000;
+      let task = durable(sessionA).tasks.at(-1)!;
+      while (task.status !== "waiting_timer" && Date.now() < deadline) {
+        await sleep(10);
+        task = durable(sessionA).tasks.at(-1)!;
+      }
+      assert(task.status === "waiting_timer", "no retry to interrupt");
+      await killAndResume();
+      await client!.waitForMember<ChatView>(convHoldA, 1, v => v.docs["pi.assistant"]?.text === "Resumed after backoff." && !v.docs["pi.live"], 10000, "retry after SIGKILL");
+      const recovered = durable(sessionA).tasks.at(-1)!;
+      assert(recovered.id === task.id && JSON.parse(recovered.record).attempt === 2, "recovery charged an extra attempt");
+      assert(llm.requests.length === before + 2, "duplicate request after SIGKILL");
+    });
+
+    await run("39g3. Abort after restart settles a sleeping retry before the worker claims it", async () => {
+      const before = llm.requests.length;
+      llm.enqueue({ httpStatus: 503 }, { httpStatus: 503 });
+      await client!.call(convHoldA, 2, { parts: ["Cancel this retry"], to: "agent" });
+      const deadline = Date.now() + 5000;
+      let task = durable(sessionA).tasks.at(-1)!;
+      while ((task.status !== "waiting_timer" || JSON.parse(task.record).attempt !== 3) && Date.now() < deadline) {
+        await sleep(10);
+        task = durable(sessionA).tasks.at(-1)!;
+      }
+      assert(task.status === "waiting_timer" && JSON.parse(task.record).attempt === 3, "missing second retry timer");
+      await killAndResume();
+      await client!.call(convHoldA, 0, {});
+      const ended = durable(sessionA).tasks.find(t => t.id === task.id)!;
+      assert(ended.abort_requested === 1 && ended.status === "terminal" && ended.record.includes("Aborted"), "sleeping generation still eligible");
+      assert(llm.requests.length === before + 2, "aborted timer dispatched a request");
+    });
+
+    await run("39h. A summary placed during tool execution reaches the very next provider request", async () => {
+      const before = llm.requests.length;
+      const marker = join(customWs, "compacting");
+      const release = join(customWs, "compacted");
+      llm.enqueue(
+        { toolCalls: [{ id: "call_cut", name: "bash", args: { command: "touch compacting; for i in {1..200}; do test -f compacted && break; sleep 0.05; done; echo tool-finished" } }] },
+        { text: "Summary received." },
+      );
+      await client!.call(convHoldA, 2, { parts: ["Keep the tool pair"], to: "agent" });
+      const deadline = Date.now() + 8000;
+      while (!existsSync(marker) && Date.now() < deadline) await sleep(10);
+      assert(existsSync(marker), "tool did not start");
+      // No public Wire method places a compaction. Supply the compactor's
+      // entry in this disposable WAL while the real tool is still blocked.
+      const db = new Database(join(dataDir, "server", "store.sqlite"));
+      try {
+        db.transaction(() => {
+          const { cid } = db.query<{ cid: number }, [string]>("SELECT cid FROM web_conversations WHERE session=?").get(sessionA)!;
+          const row = db.query<{ id: number; record: string; commit_seq: number }, [number]>("SELECT * FROM entries WHERE conversation_id=? ORDER BY id DESC LIMIT 1").get(cid)!;
+          const { id } = db.query<{ id: number }, []>("UPDATE durable_metadata SET next_id=next_id+1 RETURNING next_id-1 AS id").get()!;
+          const record = JSON.parse(row.record);
+          record.parent_id = record.id;
+          record.id = { raw: id };
+          record.kind = "compaction_summary";
+          record.payload_json = JSON.stringify({ cut_entry_id: row.id, summary: "SUMMARY-DURING-TOOL" });
+          db.run("INSERT INTO record_ids(id,record_type) VALUES (?, 'entry')", [id]);
+          db.run("INSERT INTO entries(id,conversation_id,head,commit_seq,record) VALUES (?,?,1,?,?)", [id, cid, row.commit_seq, JSON.stringify(record)]);
+        }).immediate();
+      } finally {
+        db.close();
+        writeFileSync(release, "ok");
+      }
+      await client!.waitForMember<ChatView>(convHoldA, 1, v => v.docs["pi.assistant"]?.text === "Summary received." && !v.docs["pi.live"], 12000, "after compaction");
+      const sent = JSON.stringify(llm.requests[before + 1].messages);
+      assert(sent.includes("SUMMARY-DURING-TOOL") && sent.includes("tool-finished") && !sent.includes("Retry the provider"), "provider did not consume the placed cut");
+    });
+
+    await run("39i. Acknowledged abort survives SIGKILL before tool settlement", async () => {
+      const before = llm.requests.length;
+      const marker = join(customWs, "abort-started");
+      llm.enqueue({ toolCalls: [{ id: "call_abort", name: "bash", args: { command: "touch abort-started; sleep 4" } }] });
+      await client!.call(convHoldA, 2, { parts: ["Abort while the tool runs"], to: "agent" });
+      const deadline = Date.now() + 8000;
+      while (!existsSync(marker) && Date.now() < deadline) await sleep(10);
+      assert(existsSync(marker), "tool did not start");
+      await client!.call(convHoldA, 0, {});
+      const marked = durable(sessionA).tasks.filter(t => t.kind === "generation").at(-1)!;
+      assert(marked.abort_requested === 1 && marked.status === "running", "abort acknowledged before durable intent");
+      await killAndResume();
+      const recovered = durable(sessionA).tasks.find(t => t.id === marked.id)!;
+      assert(recovered.status === "terminal" && recovered.record.includes("Aborted"), "aborted generation was requeued");
+      assert(llm.requests.length === before + 1, "provider called after abort");
+    });
+
+    await run("39j. Chord rejects WebSocket text with close code 1003", async () => {
+      const port = daemon!.port;
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/chord`, {
+        protocols: ["pi-roam", `pi.token.${ownerToken}`],
+        headers: { Origin: `http://127.0.0.1:${port}` },
+      } as unknown as string[]);
+      const code = await new Promise<number>((resolve, reject) => {
+        const timer = setTimeout(() => { ws.close(); reject(new Error("expected text rejection")); }, 3000);
+        ws.onopen = () => ws.send("text");
+        ws.onclose = event => { clearTimeout(timer); resolve(event.code); };
+      });
+      assert(code === 1003, "unexpected text close code " + code);
     });
 
     // ========================================================================

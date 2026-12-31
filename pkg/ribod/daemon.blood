@@ -102,33 +102,16 @@ pub linear struct RoamDaemon {
     priv sip_key: std.crypto.SipKey
 }
 
-priv fn hex_nibble(v: u8) -> u8 {
-    if v < 10u8 { 48u8 + v } else { 87u8 + v }
-}
-
-/// Generates a random RFC 4122 UUID v4 string using OpenSSL CSPRNG (`marrow.sys.random_bytes`).
-pub fn mint_uuid_v4() -> str
-    needs { marrow.sys.PiSysFfi }
-    fails { DaemonError }
-{
-    let raw = match try marrow.sys.random_bytes(16u64) {
+/// Generates a random RFC 4122 UUID v4 string.
+pub fn mint_uuid_v4() -> str needs { std.sys.Random } fails { DaemonError } {
+    let raw = match try std.sys.Random.bytes(16u64) {
         .Ok(b) => b
-        .Err(e) => fail .Io { msg: "OpenSSL CSPRNG failed: $e" }
+        .Err(e) => fail .Io { msg: "CSPRNG failed: $e" }
     }
     raw[6] = (raw[6] & 0x0fu8) | 0x40u8
     raw[8] = (raw[8] & 0x3fu8) | 0x80u8
-    let out = std.bytes.Bytes.with_capacity(36u64)
-    for i in 0..16u64 {
-        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 {
-            out.push_byte(45u8)
-        }
-        out.push_byte(hex_nibble((raw[i] >> 4u8) & 0x0fu8))
-        out.push_byte(hex_nibble(raw[i] & 0x0fu8))
-    }
-    match try out.to_str() {
-        .Ok(s) => s
-        .Err(_) => fail .Io { msg: "uuid utf-8 encoding failed" }
-    }
+    let h = std.enc.hex_str(raw.view_of())
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
 }
 
 /// Loads admin policy fail-closed:
@@ -246,7 +229,7 @@ priv fn run_startup_recovery(
         // pass through Pending while their worker claims them.
         let pending = Set.new<u64>()
         post_snap.tasks.for_each { _, task =>
-            if task.state == .Pending && task.kind is .Generation { .. } {
+            if (task.state == .Pending || task.state is .WaitingTimer { .. }) && task.kind is .Generation { .. } {
                 let _ = pending.insert(task.id.raw)
             }
         }
@@ -658,14 +641,20 @@ priv struct PendingWidgetForward {
     dup_fd: i32
 }
 
+priv struct PendingAbort {
+    link: u64
+    call: Option<u64> = .None
+    conversation: Option<u64> = .None
+    replies: Vec<marrow.ribo_chord.WireEnvelope> = []
+}
+
 priv struct PendingClientEffects {
     terminals: Vec<WebTerminalCall> = []
     input: Vec<(str, Vec<u8>)> = []
     web_changed: bool = false
     broadcasts: Vec<(Option<u64>, ContractBroadcast)>
     chats: Vec<(u64, bool, PendingChatLaunch)>
-    abort_calls: Vec<(u64, u64)>
-    abort_convs: Vec<u64>
+    aborts: Vec<PendingAbort>
     cancel_threads: Vec<str>
     widget_forwards: Vec<PendingWidgetForward>
     close_sign_ins: Vec<str>
@@ -675,8 +664,7 @@ priv fn PendingClientEffects.new() -> PendingClientEffects {
     PendingClientEffects {
         broadcasts: [],
         chats: [],
-        abort_calls: [],
-        abort_convs: [],
+        aborts: [],
         cancel_threads: [],
         widget_forwards: [],
         close_sign_ins: [],
@@ -687,7 +675,7 @@ priv fn record_dispatch_effects(
     mut fx: PendingClientEffects,
     link_id: u64,
     is_ws: bool,
-    dispatch: ChordDispatchOutput
+    mut dispatch: ChordDispatchOutput
 ) -> () {
     if dispatch.terminal is .Some(t) { fx.terminals.push(t.clone()) }
     if dispatch.web_changed { fx.web_changed = true }
@@ -700,13 +688,13 @@ priv fn record_dispatch_effects(
     if dispatch.spawn_subagent is .Some(sa_launch) {
         fx.chats.push((0u64, false, sa_launch.clone()))
     }
-    if dispatch.abort_call_id is .Some(cid) {
-        fx.abort_calls.push((link_id, cid))
+    if dispatch.abort_call_id.is_some() || dispatch.abort_conversation_id.is_some() {
+        fx.aborts.push(PendingAbort {
+            link: link_id, call: dispatch.abort_call_id, conversation: dispatch.abort_conversation_id,
+            replies: std.mem.replace(mut dispatch.replies, [])
+        })
     }
-    if dispatch.abort_conversation_id is .Some(conv_id) {
-        fx.abort_convs.push(conv_id)
-    }
-    for id in dispatch.cancel_subagent_ids { fx.abort_convs.push(id) }
+    for id in dispatch.cancel_subagent_ids { fx.aborts.push(PendingAbort { link: link_id, conversation: .Some(id) }) }
     for ti in 0..dispatch.cancel_thread_ids.len() {
         fx.cancel_threads.push(dispatch.cancel_thread_ids[ti].clone())
     }
@@ -783,7 +771,13 @@ priv fn handle_ws_buffer(
                     continue()
                 }
 
-                // Handle binary/text/continuation frames
+                let continuing = frame.opcode == WS_OP_CONT
+                if continuing != (client.ws_frag_op != 0u8) ||
+                    client.ws_frag_buf.len() + frame.payload.len() > marrow.ribo_chord.DEFAULT_MAX_PART_BYTES {
+                    let close = encode_ws_server_frame(WS_OP_CLOSE, [3u8, 234u8])
+                    let _ = write_socket_all(client.fd, close.view_of(), 1000)
+                    return false
+                }
                 let complete_op: u8 = if frame.opcode == WS_OP_CONT {
                     append_bytes(mut client.ws_frag_buf, frame.payload.view_of())
                     if !frame.fin { continue() }
@@ -801,6 +795,12 @@ priv fn handle_ws_buffer(
                 }
 
                 let msg_bytes = std.mem.replace(mut client.ws_frag_buf, [])
+                if complete_op == WS_OP_TEXT {
+                    // Chord and terminal input accept only binary messages.
+                    let close = encode_ws_server_frame(WS_OP_CLOSE, [3u8, 235u8])
+                    let _ = write_socket_all(client.fd, close.view_of(), 1000)
+                    return false
+                }
                 if !client.terminal.is_empty() {
                     if complete_op == WS_OP_BINARY {
                         fx.input.push((client.terminal.clone(), move msg_bytes))
@@ -830,6 +830,7 @@ priv fn handle_ws_buffer(
                                 now_ms
                             )
                             client.session = .Some(move sess)
+                            record_dispatch_effects(mut fx, lid, true, mut dispatch)
                             for ri in 0..dispatch.replies.len() {
                                 if (try marrow.ribo_chord.encode_wire_envelope(dispatch.replies[ri])) is .Ok(raw) {
                                     let ws_out = encode_ws_server_frame(WS_OP_BINARY, raw.view_of())
@@ -838,7 +839,6 @@ priv fn handle_ws_buffer(
                                     }
                                 }
                             }
-                            record_dispatch_effects(mut fx, lid, true, dispatch)
                         }
                     } else {
                         let close_payload: Vec<u8> = [0x03u8, 0xeau8]
@@ -1095,6 +1095,7 @@ priv fn handle_chord_ipc_slot_readable(
                     mut admission,
                     now_ms
                 )
+                record_dispatch_effects(mut fx, lid, false, mut dispatch)
                 for i in 0..dispatch.replies.len() {
                     let rframe = dispatch.replies[i].frame.clone()
                     if (try slot.conn.send(.ChordFrame { frame: move rframe })).is_err() { return false }
@@ -1112,7 +1113,6 @@ priv fn handle_chord_ipc_slot_readable(
                         }
                     }
                 }
-                record_dispatch_effects(mut fx, lid, false, dispatch)
             }
             .WidgetAttach { widget_id, width, height, memfd_fd } => {
                 let wid = widget_id.clone()
@@ -1329,7 +1329,7 @@ priv fn forward_widget_attach_to_observers(
 }
 
 priv fn apply_client_effects(mut d: RoamDaemon, fx: PendingClientEffects, now_ms: i64) -> ()
-    needs {
+    needs { std.sys.Random, pty.PtySys, std.os.Libc,
         RoamNetFfi, std.sys.Fs, marrow.sys.PiSysFfi,
         marrow.ribo_ipc.ChordSockFfi,
         marrow.cyto_sqlite.SqlSys
@@ -1413,42 +1413,70 @@ priv fn apply_client_effects(mut d: RoamDaemon, fx: PendingClientEffects, now_ms
         }
     }
 
-    // Immediate nonblocking Abort on active chat jobs
-    for ai in 0..fx.abort_calls.len() {
-        let (lid, target_call_id) = fx.abort_calls[ai]
+    // Hold back acknowledgement on every transport until the generation
+    // mark is committed. A failed commit must never look like cancellation.
+    for abort in fx.aborts {
+        let ok = true
         for ji in 0..d.active_chats.len() {
-            if d.active_chats[ji].link_id == lid && d.active_chats[ji].call_id == target_call_id {
-                d.active_chats[ji].request_abort()
-                if !d.active_chats[ji].aborted_notified && !d.active_chats[ji].req.web_session {
-                    d.active_chats[ji].aborted_notified = true
-                    let orig = d.active_chats[ji].origin
-                    send_envelope_to_link(
-                        mut d,
-                        lid,
-                        wrap_envelope(orig, .Error { call_id: target_call_id, error_json: make_error_json("aborted", "turn aborted") })
-                    )
+            let job = d.active_chats[ji]
+            let matches = match abort.conversation {
+                .Some(cid) => job.req.conversation_id == .Some(cid)
+                .None => job.link_id == abort.link && abort.call == .Some(job.call_id)
+            }
+            if !matches { continue }
+            let marked = try {
+                provide { marrow.cyto_store.SqliteStoreLayer(d.db_path, "", now_ms) } {
+                    job.persist_abort(mut d.harness, now_ms)
+                }
+            }
+            if !(marked is .Ok(true)) { ok = false; continue }
+            if !job.aborted_notified && !job.req.web_session {
+                let lid = job.link_id
+                let cid = job.call_id
+                let orig = job.origin
+                d.active_chats[ji].aborted_notified = true
+                if lid > 0u64 {
+                    send_envelope_to_link(mut d, lid, wrap_envelope(orig,
+                        .Error { call_id: cid, error_json: make_error_json("aborted", "turn aborted") }))
                 }
             }
         }
-    }
-    for aci in 0..fx.abort_convs.len() {
-        let target_conv = fx.abort_convs[aci]
-        for ji in 0..d.active_chats.len() {
-            if d.active_chats[ji].req.conversation_id == .Some(target_conv) {
-                d.active_chats[ji].request_abort()
-                if !d.active_chats[ji].aborted_notified && !d.active_chats[ji].req.web_session {
-                    d.active_chats[ji].aborted_notified = true
-                    let lid = d.active_chats[ji].link_id
-                    if lid > 0u64 {
-                        let cid = d.active_chats[ji].call_id
-                        let orig = d.active_chats[ji].origin
-                        send_envelope_to_link(
-                            mut d,
-                            lid,
-                            wrap_envelope(orig, .Error { call_id: cid, error_json: make_error_json("aborted", "turn aborted") })
-                        )
+        // A restart can leave a retry on the wake heap with no active
+        // worker. Include it in conversation aborts before acknowledging.
+        if abort.conversation is .Some(cid) && !d.pending_recovery_tasks.is_empty() {
+            let pending = try {
+                provide { marrow.cyto_store.SqliteStoreLayer(d.db_path, "", now_ms) } {
+                    let snap = marrow.cyto_store.DurableStore.snapshot()?
+                    let ids: Vec<marrow.cyto_core.TaskId> = []
+                    snap.tasks.for_each { id, task =>
+                        if task.conversation_id.raw == cid && d.pending_recovery_tasks.contains(id.raw) {
+                            ids.push(id)
+                        }
+                    }
+                    for id in ids {
+                        if abort_unclaimed_generation(mut d.harness, id, now_ms) {
+                            let _ = d.pending_recovery_tasks.remove(id.raw)
+                        } else { ok = false }
+                    }
+                    !ids.is_empty()
+                }
+            }
+            match pending {
+                .Err(_) => ok = false
+                .Ok(true) if ok => {
+                    if web_lookup(d.chord_store.db, "SELECT session FROM web_conversations WHERE cid=?1", "$cid") is .Some(sid) {
+                        web_finish(mut d, sid, .None)
                     }
                 }
+                _ => ()
+            }
+        }
+        for reply in abort.replies {
+            if !ok && reply.frame is .Result { call_id, .. } {
+                send_envelope_to_link(mut d, abort.link, wrap_envelope(reply.origin,
+                    .Error { call_id, error_json: make_error_json("abort_failed", "Could not persist cancellation") }))
+            } else {
+                send_envelope_to_link(mut d, abort.link, reply.clone())
             }
         }
     }
@@ -2088,7 +2116,7 @@ priv fn pump_pending_durable_generations(mut d: RoamDaemon, now_ms: i64) -> ()
     let .Ok(snap) = snap_res else { return }
 
     snap.tasks.for_each { _, t =>
-        if t.state == .Pending && d.pending_recovery_tasks.contains(t.id.raw) {
+        if t.state == .Pending && !t.abort_requested && d.pending_recovery_tasks.contains(t.id.raw) {
             if t.kind is .Generation { model_id, .. } {
                 let place_id = marrow.ribo_things.DEFAULT_HOME_PLACE_ID
                 let child: Option<str> = .None
@@ -2277,13 +2305,13 @@ priv fn drain_radius_inbound(mut d: RoamDaemon, mut fx: PendingClientEffects, no
                                 mut d.admission,
                                 now_ms
                             )
+                            record_dispatch_effects(mut fx, lid, false, mut dispatch)
                             for ri in 0..dispatch.replies.len() {
                                 if (try marrow.ribo_chord.encode_wire_envelope(dispatch.replies[ri])) is .Ok(raw) {
                                     let b64 = marrow.mito_threads.base64_encode(raw.view_of())
                                     out_frames.push(.Data { stream_id, payload_base64: b64 })
                                 }
                             }
-                            record_dispatch_effects(mut fx, lid, false, dispatch)
                             break
                         }
                     }
@@ -2340,7 +2368,7 @@ priv fn current_radius_live_status(d: RoamDaemon) -> RadiusLiveStatus {
 /// background worker wake pipe, and all active client connections.
 /// Returns `true` if the daemon should keep running.
 pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
-    needs {
+    needs { pty.PtySys, std.os.Libc,
         RoamNetFfi,
         marrow.ribo_ipc.ChordSockFfi,
         marrow.ribo_widgets.WidgetFfi,
@@ -2656,7 +2684,7 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
 /// Runs the daemon event loop with concurrent background chat, thread mailbox, and Radius
 /// tunnel worker tasks until `stop` is received on `server.sock` or `SIGTERM`/`SIGINT` arrives.
 pub fn RoamDaemon.run(mut d: RoamDaemon) -> ()
-    needs {
+    needs { pty.PtySys, std.os.Libc,
         std.tasks.Tasks,
         RoamNetFfi,
         marrow.ribo_ipc.ChordSockFfi,
@@ -2738,7 +2766,7 @@ pub fn RoamDaemon.run(mut d: RoamDaemon) -> ()
 /// Gracefully shuts down `RoamDaemon`, stopping background workers, removing `port.json`,
 /// unlinking sockets, and closing all connections and SQLite stores cleanly.
 pub fn RoamDaemon.close(move d: RoamDaemon) -> ()
-    needs {
+    needs { pty.PtySys, std.os.Libc,
         RoamNetFfi,
         marrow.ribo_ipc.ChordSockFfi,
         marrow.cyto_sqlite.SqlSys
@@ -2793,8 +2821,8 @@ pub fn RoamDaemon.close(move d: RoamDaemon) -> ()
         sip_key: _,
     } = move d
 
-    for t in ptys {
-        t.pty.close()
+    ptys.drain_with { move t =>
+        LivePty.close(move t.pty)
         let _ = try terminals_store_set_ended(chord_store.db, t.session, t.id, .None, RoamNetFfi.wall_ms())
     }
     // Remove `port.json` first so observers immediately see shutdown.
