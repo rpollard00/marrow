@@ -1562,6 +1562,10 @@ class RpcClient {
     return this.waitFor((ev) => ev.type === "response" && ev.id === id, `response id=${id}`, timeoutMs);
   }
 
+  hasBufferedEvent(type: string): boolean {
+    return this.lines.some(event => event.type === type);
+  }
+
   async close(): Promise<number> {
     try {
       this.proc.stdin.end();
@@ -7118,6 +7122,275 @@ async function main() {
         Bun.deepEquals(physical, ["mock-model", "mock-model"]), JSON.stringify(rows));
       return "one virtual selection persisted alongside two physical assistant responses";
     });
+
+    const studioImage = { type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" };
+    const openRouterImage = {
+      id: "img-1",
+      choices: [{ finish_reason: "stop", message: {
+        content: "Here is your image.",
+        images: [{ image_url: `data:image/png;base64,${TINY_PNG_BASE64}` }],
+      } }],
+    };
+    const generateStudioImage = async (
+      env: IsolatedEnv,
+      api: "pi-image" | "openrouter-chat-images" | "openrouter-images",
+      body: unknown,
+      {
+        status = 200,
+        input = [{ type: "text", text: "A compass rose" }] as Record<string, unknown>[],
+        output = ["image"],
+        options = {},
+        reference = false,
+        queueProviderResponse = true,
+      } = {},
+    ) => {
+      const result = await runModelTool(env, {
+        baseUrl: mock.origin + "/studio/v1", apiKey: "studio-key",
+        models: [{ type: "image", id: "image-model", api, input: reference ? ["text", "image"] : ["text"], output }],
+      }, `
+        const model = await models.getModelOfType("image", "studio", "image-model");
+        return await models.generateImages(model, { input: ${JSON.stringify(input)} }, ${JSON.stringify(options)});
+      `, queueProviderResponse ? [{ httpStatus: status, httpBody: JSON.stringify(body) }] : []);
+      const requests = mock.requests.filter(req => req.path.startsWith("/studio/"));
+      const endpoint = { "pi-image": "image", "openrouter-chat-images": "chat/completions", "openrouter-images": "images" }[api];
+      const path = `/studio/v1/${endpoint}`;
+      assert(requests.every(req => req.path === path && req.method === "POST" &&
+        req.headers.authorization === "Bearer studio-key" && req.body.model === "image-model"), JSON.stringify(requests));
+      return { result, requests };
+    };
+
+    await runScenario("[#13204] An image-only OpenRouter model requests only image output", async (env) => {
+      const { result, requests } = await generateStudioImage(env, "openrouter-chat-images", openRouterImage);
+      assert(requests.length === 1 && Bun.deepEquals(requests[0].body.modalities, ["image"]) &&
+        requests[0].body.image_config === undefined, JSON.stringify(requests));
+      assert(result.output.some((block: unknown) => Bun.deepEquals(block, studioImage)), JSON.stringify(result));
+      return "the image was decoded and the request used only the image modality without image_config";
+    });
+
+    await runScenario("[#13205] OpenRouter maps image options and requests text when the catalog declares it", async (env) => {
+      const { result, requests } = await generateStudioImage(env, "openrouter-chat-images", openRouterImage, {
+        output: ["text", "image"], options: { aspectRatio: "16:9", size: "2K" },
+      });
+      assert(requests.length === 1 && Bun.deepEquals(requests[0].body.image_config, {
+        aspect_ratio: "16:9", image_size: "2K",
+      }) && Bun.deepEquals(requests[0].body.modalities, ["image", "text"]) &&
+        requests[0].body.stream === false, JSON.stringify(requests));
+      assert(result.stopReason === "stop" && Bun.deepEquals(result.output, [
+        { type: "text", text: "Here is your image." }, studioImage,
+      ]), JSON.stringify(result));
+      return "the request carried image_config and both output modalities, and the result retained both blocks";
+    });
+
+    await runScenario("[#13207] OpenRouter reports missing choices, top-level errors, and native finish reasons", async (env) => {
+      for (const [body, message] of [
+        [{ id: "gen-empty", error: { message: null, code: null }, choices: [] }, "Provider returned no choices"],
+        [{ id: "gen-choice-err", error: { code: 503, message: "Top-level error" }, choices: [
+          { finish_reason: "error", error: { message: "   ", code: "" }, message: { content: null } },
+        ] }, "Top-level error"],
+        [{ id: "gen-native-reason", choices: [
+          { finish_reason: "error", native_finish_reason: "IMAGE_SAFETY", message: { content: null } },
+        ] }, "Provider finish_reason: error (native_finish_reason: IMAGE_SAFETY)"],
+      ] as const) {
+        mock.reset();
+        const { result, requests } = await generateStudioImage(env, "openrouter-chat-images", body);
+        assert(requests.length === 1 && result.stopReason === "error" && result.errorMessage === message, JSON.stringify(result));
+      }
+      return "all three failure responses produced their expected diagnostics";
+    });
+
+    await runScenario("[#13210] OpenRouter chat image generation makes one attempt by default", async (env) => {
+      const { result, requests } = await generateStudioImage(env, "openrouter-chat-images", {
+        error: { message: "Upstream error" },
+      }, { status: 500 });
+      assert(requests.length === 1 && result.stopReason === "error", JSON.stringify({ result, requests }));
+      return "the HTTP 500 ended generation after one attempt";
+    });
+
+    await runScenario("OpenRouter image HTTP errors discard images and usage from the body", async (env) => {
+      const { result, requests } = await generateStudioImage(env, "openrouter-chat-images", {
+        ...openRouterImage, usage: { prompt_tokens: 15, completion_tokens: 34, cost: 0.042, is_byok: false },
+      }, { status: 500 });
+      assert(requests.length === 1 && result.stopReason === "error" && result.errorMessage.includes("500") &&
+        Bun.deepEquals(result.output, []) && result.usage === undefined, JSON.stringify(result));
+      return "the CLI reported the HTTP failure without presenting generated output or usage";
+    });
+
+    await runScenario("[#13271] Pi Image returns an error result for an HTTP error envelope", async (env) => {
+      const { result, requests } = await generateStudioImage(env, "pi-image", {
+        error: { message: "Insufficient credits", code: "insufficient_credits" },
+      }, { status: 402 });
+      assert(requests.length === 1 && result.stopReason === "error" && Bun.deepEquals(result.output, []) &&
+        result.errorMessage.includes("Insufficient credits"), JSON.stringify(result));
+      return "the HTTP 402 surfaced the backend diagnostic and empty output";
+    });
+
+    await runScenario("[#13273] Pi Image rejects malformed image blocks", async (env) => {
+      const { result, requests } = await generateStudioImage(env, "pi-image", {
+        output: [{ ...studioImage, data: "" }],
+      });
+      assert(requests.length === 1 && result.stopReason === "error" && Bun.deepEquals(result.output, []) &&
+        result.errorMessage.includes("invalid image block"), JSON.stringify(result));
+      return "an empty data field invalidated the output block";
+    });
+
+    await runScenario("[#13274] Pi Image forwards reference images only for models that support them", async (env) => {
+      const input = [studioImage, { type: "text", text: "Make it blue" }];
+      const body = { output: [studioImage] };
+      const allowed = await generateStudioImage(env, "pi-image", body, { input, reference: true });
+      assert(allowed.result.stopReason === "stop" && allowed.requests.length === 1 &&
+        Bun.deepEquals(allowed.requests[0].body.context, { input }), JSON.stringify(allowed));
+      const rejected = await generateStudioImage(env, "pi-image", body, { input, queueProviderResponse: false });
+      assert(rejected.result.stopReason === "error" && rejected.result.errorMessage.includes("does not support image input") &&
+        rejected.requests.length === 1, JSON.stringify(rejected));
+      return "the image reached the capable model and the text-only model made no image request";
+    });
+
+    await runScenario("Pi Image falls back to summed counts for a negative reported token total", async (env) => {
+      const { result, requests } = await generateStudioImage(env, "pi-image", {
+        output: [studioImage], usage: { input: 1000, output: 2000, cacheRead: 30, cacheWrite: 40, totalTokens: -1 },
+      });
+      assert(requests.length === 1 && result.stopReason === "stop" && result.usage?.totalTokens === 3070,
+        JSON.stringify(result));
+      return "the invalid total was replaced by the sum of input, output, cache reads, and cache writes";
+    });
+
+    await runScenario("[#13218] OpenRouter Images handles HTTP failure, empty data, and missing media types", async (env) => {
+      const http = await generateStudioImage(env, "openrouter-images", { error: { message: "Resolution not supported" } }, {
+        status: 500,
+      });
+      assert(http.requests.length === 1 && http.result.stopReason === "error" &&
+        http.result.errorMessage.includes("500") && http.result.errorMessage.includes("Resolution not supported"),
+        JSON.stringify(http));
+      mock.reset();
+      const empty = await generateStudioImage(env, "openrouter-images", { data: [] });
+      assert(empty.requests.length === 1 && empty.result.stopReason === "error" &&
+        empty.result.errorMessage === "Provider returned no images", JSON.stringify(empty));
+      mock.reset();
+      const missing = await generateStudioImage(env, "openrouter-images", {
+        created: 1, data: [{ b64_json: TINY_PNG_BASE64, media_type: "image/png" }, { b64_json: TINY_PNG_BASE64 }],
+      });
+      assert(missing.requests.length === 1 && missing.result.stopReason === "error" &&
+        Bun.deepEquals(missing.result.output, []) &&
+        missing.result.errorMessage === "Provider returned an image without a media type", JSON.stringify(missing));
+      return "HTTP failure made one attempt, while empty and partially malformed success bodies returned errors";
+    });
+
+    const probeLlama = async (
+      env: IsolatedEnv,
+      context: unknown,
+      next: (prompt: string, depth: number) => Record<string, number>,
+      tokenize = (content: string) => (content.match(/Yes|No|[\s\S]/gu) ?? []).map(token => token.codePointAt(0)),
+    ) => {
+      const requests: { path: string; body: Record<string, unknown>; authorization: string | null }[] = [];
+      const server = Bun.serve({
+        hostname: "127.0.0.1", port: 0,
+        async fetch(req) {
+          const path = new URL(req.url).pathname;
+          const body = await req.json() as Record<string, unknown>;
+          requests.push({ path, body, authorization: req.headers.get("authorization") });
+          if (path === "/tokenize") {
+            return Response.json({ tokens: tokenize(String(body.content)) });
+          }
+          if (path === "/apply-template") {
+            const messages = body.messages as { content: string }[];
+            return Response.json({ prompt: messages.map(message => message.content).join("\n") + "\n<assistant>" });
+          }
+          if (path === "/completion") {
+            const scores = next(String(body.prompt), Number(body.n_probs));
+            return Response.json({ completion_probabilities: [{ top_logprobs: Object.entries(scores).map(([token, logprob]) => ({
+              id: token.codePointAt(0), token, logprob,
+            })) }] });
+          }
+          return new Response("unexpected classifier request", { status: 404 });
+        },
+      });
+      try {
+        const result = await classify(env, context, `http://127.0.0.1:${server.port}`);
+        return { result, requests };
+      } finally {
+        await server.stop(true);
+      }
+    };
+
+    await runScenario("[#12769] llama.cpp retries deeper readouts and fails when a label never ranks", async (env) => {
+      const context = { state: {}, questions: { pick: { type: "choice", instructions: "Pick one", criteria: { a: "", b: "" } } } };
+      const depths = (requests: Awaited<ReturnType<typeof probeLlama>>["requests"]) =>
+        requests.filter(req => req.path === "/completion").map(req => req.body.n_probs);
+      const recovered = await probeLlama(env, context, (_prompt, depth): Record<string, number> =>
+        depth < 4096 ? { A: -0.1 } : { A: -0.1, B: -9 });
+      assert(recovered.result.stopReason === "stop" && Bun.deepEquals(depths(recovered.requests), [256, 4096]),
+        JSON.stringify(recovered));
+      mock.reset();
+      const failed = await probeLlama(env, context, () => ({ A: -0.1 }));
+      assert(failed.result.stopReason === "error" && Bun.deepEquals(failed.result.answers, {}) &&
+        failed.result.errorMessage.includes("did not rank labels B for pick within the top 32768 tokens") &&
+        Bun.deepEquals(depths(failed.requests), [256, 4096, 32768]), JSON.stringify(failed));
+      return "the second readout recovered a missing label, while exhaustion returned no answers";
+    });
+
+    await runScenario("[#12771] llama.cpp falls back from reply-position tokens and rejects split labels", async (env) => {
+      const characterTokens = (content: string) => Array.from(content, character => character.codePointAt(0));
+      const merged = await probeLlama(env, {
+        state: {}, questions: { pick: { type: "choice", instructions: "Pick", criteria: { a: "", b: "" } } },
+      }, () => ({ A: -0.1, B: -2.5 }),
+      content => content.startsWith("\n") && content.length > 1 ? [1000] : characterTokens(content));
+      const tokenized = merged.requests.filter(req => req.path === "/tokenize").map(req => req.body.content);
+      assert(merged.result.stopReason === "stop" && ["\nA", "\nB", "A", "B"].every(label => tokenized.includes(label)),
+        JSON.stringify(merged));
+      mock.reset();
+      const split = await probeLlama(env, {
+        state: {}, questions: { ok: { type: "bool", instructions: "OK?", criteria: { true: "", false: "" } } },
+      }, () => ({ Yes: -0.1, No: -2.5 }), characterTokens);
+      assert(split.result.stopReason === "error" && split.result.errorMessage.includes('Label "Yes" is not a single token for llama-judge'),
+        JSON.stringify(split));
+      return "merged reply-position tokens fell back to plain labels, while a split Yes label stopped classification";
+    });
+
+    await runScenario("[#21820] A routing failure reports the virtual model and preserves the last physical limits", async (env) => {
+      const path = seedVirtual(env);
+      const extension = writeRouter(env, `
+        if (request.previous) throw new Error("router unavailable");
+        return { model: { ...physical("reasoning-model"), contextWindow: 50_000 }, thinkingLevel: "high" };
+      `);
+      mock.setTurns([{ text: "answer", usage: { input: 10, output: 2 } }]);
+      await withRouterRpc(env, path, extension, async rpc => {
+        await routedPrompt(rpc, "one", "Hello");
+        await routedPrompt(rpc, "two", "Again");
+        rpc.send({ id: "stats", type: "get_session_stats" });
+        const stats = await rpc.waitForResponse("stats");
+        const data = stats.data as { contextUsage?: { contextWindow?: number } };
+        assert(stats.success && data.contextUsage?.contextWindow === 50_000, JSON.stringify(stats));
+      });
+      const transcript = parseJsonLines(readFileSync(path, "utf8")).filter(row => row.type === "message");
+      const last = transcript.at(-1)?.message as Record<string, unknown> | undefined;
+      assert(last?.role === "assistant" && last.provider === "router" && last.model === "auto" &&
+        last.stopReason === "error" && String(last.errorMessage).includes("router unavailable") &&
+        mock.requests.length === 1, JSON.stringify({ last, requests: mock.requests }));
+      return "the virtual error was persisted and context usage retained the physical model's 50,000-token window";
+    });
+
+    await runScenario("[#21821] Auto-compaction uses the context window of the routed model", async (env) => {
+      const path = seedVirtual(env);
+      const extension = writeRouter(env,
+        'return { model: { ...physical("reasoning-model"), contextWindow: 50_000 }, thinkingLevel: "high" };');
+      const message = "x".repeat(80_000);
+      mock.setTurns([
+        { text: "short answer", usage: { input: 20, output: 3 } },
+        { text: "long answer", usage: { input: 20_025, output: 20 } },
+      ]);
+      await withRouterRpc(env, path, extension, async rpc => {
+        rpc.send({ id: "state-check", type: "get_state" });
+        const state = await rpc.waitForResponse("state-check");
+        const data = state.data as { autoCompactionEnabled: boolean; model: { contextWindow: number } };
+        assert(state.success && data.autoCompactionEnabled && data.model.contextWindow === 1000, JSON.stringify(state));
+        await routedPrompt(rpc, "one", "Hello");
+        await routedPrompt(rpc, "two", message);
+        assert(!rpc.hasBufferedEvent("compaction_start"), "the long prompt triggered compaction");
+      });
+      assert(mock.requests.length === 2 && mock.requests.every(req => req.body.model === "reasoning-model") &&
+        mock.requests[1].rawBody.includes(message), `expected two physical requests, got ${mock.requests.length}`);
+      return "the roughly 20,000-token turn fit the routed 50,000-token context without compaction";
+    }, { settingsRaw: JSON.stringify({ compaction: { enabled: true }, cacheWarming: "off" }) });
 
   } finally {
     mock.stop();
