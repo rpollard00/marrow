@@ -1030,6 +1030,16 @@ pub struct RelayForward {
     pub env: WireEnvelope
 }
 
+/// Only these controls are withheld while a hold is parked. Closed and
+/// credit belong to the origin, even in the same batch as a Release.
+pub fn RelayForward.is_hold_control(frame: RelayForward, hold: u64) -> bool {
+    if frame.env.origin.is_none() { return false }
+    match frame.env.frame {
+        .Follow { hold: id, .. } | .Retry { hold: id, .. } | .Release { hold: id } => id == hold
+        _ => false
+    }
+}
+
 priv struct DownstreamOrigin {
     flow: OriginFlow
     trusted: bool
@@ -1155,6 +1165,15 @@ pub fn RelayRouter.close_downstream(mut r: RelayRouter, link_id: u64) -> Vec<Rel
         }
     }
     r.calls = move kept_calls
+    let out = r.close_upstreams(origin)
+    for i in 0..r.downstreams.len() {
+        for reply in move r.fail_worker_calls(i, link_id) { out.push(move reply) }
+    }
+    let _ = r.call_limits.remove(link_id)
+    out
+}
+
+priv fn RelayRouter.close_upstreams(mut r: RelayRouter, origin: u64) -> Vec<RelayForward> {
     let out: Vec<RelayForward> = []
     let upstreams = std.mem.replace(mut r.upstreams, Set.new())
     for (upstream, owner) in upstreams.items_view() {
@@ -1167,11 +1186,21 @@ pub fn RelayRouter.close_downstream(mut r: RelayRouter, link_id: u64) -> Vec<Rel
             let _ = r.upstreams.insert((upstream, owner))
         }
     }
-    for i in 0..r.downstreams.len() {
-        for reply in move r.fail_worker_calls(i, link_id) { out.push(move reply) }
-    }
-    let _ = r.call_limits.remove(link_id)
-    out
+    move out
+}
+
+// Release removes the route, but the worker still owns every outstanding
+// ticket. Forward its last credit before closing the origin (remote/provider).
+priv fn RelayRouter.settle_origin(mut r: RelayRouter, idx: u64, idle: bool, mut out: Vec<RelayDelivery>) {
+    if !idle || r.upstreams.is_empty() { return }
+    let origin = r.downstreams[idx].flow.origin
+    if r.holds.any(|route| route.origin == origin) || r.calls.any(|call| call.origin == origin) { return }
+    let closed = r.close_upstreams(origin)
+    if closed.is_empty() { return }
+    for frame in move closed { out.push(.Forward { frame: move frame }) }
+    // Keep the link, but never reuse a closed origin for a later Hold.
+    r.downstreams[idx].flow.origin = r.next_origin
+    r.next_origin += 1
 }
 
 priv fn find_downstream_by_link(r: RelayRouter, link_id: u64) -> Option<u64> {
@@ -1210,11 +1239,13 @@ pub fn RelayRouter.route_downstream(
     move env: WireEnvelope
 ) -> Option<RelayForward> {
     let idx = find_downstream_by_link(r, downstream_link) ?? return .None
+    let settle = env.frame is .Ack { .. } || env.frame is .Release { .. }
     let actions = if env.frame is .Ack { events } {
-        relay_ack(mut r.downstreams[idx].flow, events) ?? return .None
+        relay_ack(mut r.downstreams[idx].flow, events, r.upstreams) ?? return .None
     } else {
         r.dispatch_request(idx, target_upstream_for_hold, move env) ?? return .None
     }
+    if settle { r.settle_origin(idx, r.downstreams[idx].flow.is_idle(), mut actions) }
     r.queue_before_last(idx, move actions)
 }
 
@@ -1269,7 +1300,7 @@ priv fn RelayRouter.route_downstream_frame(
     target_upstream_for_hold: u64, move env: WireEnvelope
 ) -> Option<RelayForward> {
     let saved: Option<WireFrame> = if env.frame is .Hold { .. } { .Some(env.frame.clone()) } else { .None }
-    match env.frame {
+    match move env.frame {
         .Hold {
             hold,
             contract_type,
@@ -1345,48 +1376,23 @@ priv fn RelayRouter.route_downstream_frame(
                 },
             })
         }
-        .Follow { hold, members, n } => {
-            for route in mut r.holds {
-                if route.origin != origin || route.hold_id != hold { continue }
-                if !route.follow(HoldFollows { members: members.clone(), n }) { return .None }
-                return .Some(RelayForward {
-                    target_link: route.upstream_link,
-                    env: WireEnvelope { origin: .Some(origin), trace: env.trace, frame: .Follow { hold, members, n } },
-                })
+        control => {
+            let forward = RelayForward {
+                target_link: target_upstream_for_hold,
+                env: WireEnvelope { origin: .Some(origin), trace: env.trace, frame: move control },
+            }
+            for i in 0..r.holds.len() {
+                if r.holds[i].origin != origin || !forward.is_hold_control(r.holds[i].hold_id) { continue }
+                forward.target_link = r.holds[i].upstream_link
+                if forward.env.frame is .Follow { members, n, .. } {
+                    if !r.holds[i].follow(HoldFollows { members: members.clone(), n }) { return .None }
+                } else if forward.env.frame is .Release { .. } {
+                    let _ = r.holds.swap_remove(i) ?? return .None
+                }
+                return .Some(move forward)
             }
             .None
         }
-        .Retry { hold, hops } => {
-            let .Some(up) = hold_upstream(r, origin, hold) else { return .None }
-            .Some(RelayForward {
-                target_link: up,
-                env: WireEnvelope {
-                    origin: .Some(origin),
-                    trace: env.trace,
-                    frame: .Retry { hold, hops },
-                },
-            })
-        }
-        .Release { hold } => {
-            let up_opt: Option<u64> = .None
-            for i in 0..r.holds.len() {
-                if r.holds[i].origin == origin && r.holds[i].hold_id == hold {
-                    up_opt = .Some(r.holds[i].upstream_link)
-                    let _ = (try r.holds.swap_remove(i)).ok()
-                    break
-                }
-            }
-            let .Some(up) = up_opt else { return .None }
-            .Some(RelayForward {
-                target_link: up,
-                env: WireEnvelope {
-                    origin: .Some(origin),
-                    trace: env.trace,
-                    frame: .Release { hold },
-                },
-            })
-        }
-        _ => .None
     }
 }
 
@@ -1431,11 +1437,14 @@ pub fn RelayRouter.drain_deliveries(mut r: RelayRouter, downstream_link: u64) ->
     std.mem.replace(mut r.downstreams[idx].pending, [])
 }
 
-priv fn relay_ack(mut flow: OriginFlow, events: Option<u64>) -> Vec<RelayDelivery> fails { ChordError } {
+priv fn relay_ack(mut flow: OriginFlow, events: Option<u64>, upstreams: Set<(u64, u64)>) -> Vec<RelayDelivery> fails { ChordError } {
     let out: Vec<RelayDelivery> = []
     if events is .Some(count) {
         let returned = flow.ack_event_tickets(count)?
+        // Draining consumes even a dropped worker's tickets. Its successor
+        // earns credit only for its own frames in the same FIFO.
         for worker in returned.keys_view() {
+            if !upstreams.contains((worker, flow.origin)) { continue }
             let events = returned.lookup(worker)
             out.push(.Forward { frame: RelayForward {
                 target_link: worker, env: WireEnvelope.with_origin(flow.origin, .Ack { events }),
@@ -1445,6 +1454,7 @@ priv fn relay_ack(mut flow: OriginFlow, events: Option<u64>) -> Vec<RelayDeliver
     }
     for emission in move flow.on_ack()? {
         if emission is .ForwardAck { from_origin } {
+            if !upstreams.contains((from_origin, flow.origin)) { continue }
             out.push(.Forward { frame: RelayForward {
                 target_link: from_origin, env: WireEnvelope.with_origin(flow.origin, .Ack { events: .None }),
             } })
@@ -1555,8 +1565,14 @@ fn RelayRouter.dispatch_downstream(
 ) -> Vec<RelayDelivery> fails { ChordError } {
     let idx = find_downstream_by_origin(r, flow.origin) ?? return []
     if flow.link_id != link || r.downstreams[idx].flow.link_id != link { return [] }
-    if env.frame is .Ack { events } { return relay_ack(mut flow, events)? }
-    r.dispatch_request(idx, hold_worker, move env)?
+    let settle = env.frame is .Ack { .. } || env.frame is .Release { .. }
+    let actions = if env.frame is .Ack { events } { relay_ack(mut flow, events, r.upstreams)? }
+        else { r.dispatch_request(idx, hold_worker, move env)? }
+    if settle {
+        r.settle_origin(idx, flow.is_idle(), mut actions)
+        flow.origin = r.downstreams[idx].flow.origin
+    }
+    move actions
 }
 
 priv fn RelayRouter.dispatch_request(
@@ -2335,7 +2351,7 @@ pub fn HostRuntime.bind(
             if member.name != name { continue }
             state.push((name.clone(), clone_json(member.schema)))
             if member.kind is .State { followed: true } { admission.optional.push(i) }
-            if !meta.grantable.contains(name) || closure.contains(name) { admission.allowed.push(i) }
+            if member_is_granted(meta.grantable.view_of(), closure.view_of(), name) { admission.allowed.push(i) }
             break
         }
     }
