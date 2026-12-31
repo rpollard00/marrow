@@ -255,6 +255,7 @@ function screen(f: Fixture) {
     send: (keys: string) => tmux("send-keys", "-H", ...Array.from(Buffer.from(keys), b => b.toString(16))),
     see: (text: string) => until(read, text), gone: (text: string) => until(read, text, true),
     cursorColumn: () => Number(tmux("display-message", "-p", "#{cursor_x}").trim()),
+    cursorPosition: () => tmux("display-message", "-p", "#{cursor_y},#{cursor_x}").trim(),
     retainExitedPane: () => tmux("set-option", "remain-on-exit", "on"),
     panePid: () => Number(tmux("display-message", "-p", "#{pane_pid}").trim()),
     exitStatus: () => tmux("display-message", "-p", "#{?pane_dead,exited:#{pane_dead_status},running}").trim(),
@@ -3998,6 +3999,185 @@ await run("batch8.theme.initial-override-is-not-persisted [#21894]", { theme: "d
     s.send(esc);
     await s.gone("Theme Selector");
   });
+});
+
+const batch9 = (name: string, opts: Options, test: (s: Screen, f: Fixture) => Promise<void>) =>
+  run("batch9." + name, opts, f => withBatch6Pane(f, s => test(s, f)));
+
+type ComposerStep = [keys: string, text: string, cursor?: [row: number, cell: number]];
+
+async function expectComposer(s: Screen, text: string, cursor?: [number, number]) {
+  await until(() => {
+    const pane = s.read();
+    const rows = pane.split("\n");
+    const first = rows.findLastIndex(row => row.startsWith(" >"));
+    if (first < 0 || !/^─+$/.test(rows[first - 1] ?? "")) return pane;
+    const bottom = rows.findIndex((row, i) => i > first && /^─+$/.test(row));
+    if (bottom < 0) return pane;
+    const rendered = rows.slice(first, bottom).map(row => row.slice(3)).join("\n");
+    // tmux trims end-of-line blanks. A cursor assertion witnesses trailing spaces
+    // where the upstream step leaves the cursor at the end of the draft.
+    const matches = text === "" ? rendered.startsWith("Message mito…") :
+      rendered === text.split("\n").map(row => row.trimEnd()).join("\n");
+    const position = cursor && s.cursorPosition();
+    if (matches && (!cursor || position === (first + cursor[0]) + "," + (3 + cursor[1]))) {
+      return "composer matched";
+    }
+    return "composer " + JSON.stringify(rendered) + " at " + position + "\n" + pane;
+  }, "composer matched");
+}
+
+const wordLeft = csi + "1;5D", wordRight = csi + "1;5C";
+const stickyDraft = "1234567890\n\n1234567890";
+const emptyMiddleDraft = "1111111111_111\n\n2222222222x222222222222";
+const shortFirstLineDraft = "12345\n\n1234567890";
+const shortMiddleRowsDraft = "1234567890\nab\ncd\nef\n1234567890";
+const composerCases: [string, ComposerStep[]][] = [
+  ["word-movement-stops-at-fullwidth-punctuation [#24856]", [
+    ["你好，世界", "你好，世界", [0, 10]],
+    ...[6, 4, 0].map((cell): ComposerStep => [wordLeft, "你好，世界", [0, cell]]),
+    ...[4, 6, 10].map((cell): ComposerStep => [wordRight, "你好，世界", [0, cell]]),
+  ]],
+  ["word-movement-crosses-ascii-and-cjk-boundaries [#24857]", [
+    ["hello你好，world世界", "hello你好，world世界", [0, 20]],
+    ...[16, 11, 9, 5, 0].map((cell): ComposerStep => [wordLeft, "hello你好，world世界", [0, cell]]),
+    ...[5, 9, 11, 16, 20].map((cell): ComposerStep => [wordRight, "hello你好，world世界", [0, cell]]),
+  ]],
+  ["yank-with-empty-ring-keeps-draft [#24893]", [
+    ["test", "test"], [yank + "!", "test!"],
+  ]],
+  ["yank-pop-without-a-yank-keeps-draft [#24895]", [
+    ["test" + killWord, ""], ["otherx", "otherx"], [yankPop + "!", "otherx!"],
+  ]],
+  ["yank-pop-with-one-entry-keeps-yanked-text [#24896]", [
+    ["only" + killWord, ""], [yank, "only"], [yankPop + "!", "only!"],
+  ]],
+  ["kill-to-start-coalesces-lines-and-line-breaks [#24898]", [
+    [paste("line1\nline2\nline3"), "line1\nline2\nline3"],
+    [killStart, "line1\nline2\n"], [killStart, "line1\nline2"],
+    [killStart, "line1\n"], [killStart, "line1"], [killStart, ""],
+    [yank, "line1\nline2\nline3"],
+  ]],
+  ["typing-starts-a-new-kill-ring-entry [#24900]", [
+    ["foo bar baz" + killWord, "foo bar ", [0, 8]],
+    ["x", "foo bar x"], [killWord, "foo bar ", [0, 8]],
+    [yank, "foo bar x"], [yankPop, "foo bar baz"],
+  ]],
+  ["backward-word-kills-coalesce-across-lines [#24903]", [
+    [paste("1\n2\n3"), "1\n2\n3"], [killWord, "1\n2\n"],
+    [killWord, "1\n2"], [killWord, "1\n"], [killWord, "1"], [killWord, ""],
+    [yank, "1\n2\n3"],
+  ]],
+  ["kill-to-end-coalesces-a-newline-with-the-next-line [#24904]", [
+    [paste("ab\ncd") + up + lineEnd, "ab\ncd", [0, 2]],
+    [killEnd, "abcd"], [killEnd, "ab"], [yank, "ab\ncd"],
+  ]],
+  ["yank-inserts-at-the-cursor [#24905]", [
+    ["word" + killWord, ""], ["hello world" + lineStart + right.repeat(6), "hello world", [0, 6]],
+    [yank, "hello wordworld"],
+  ]],
+  ["yank-pop-replaces-only-the-yanked-span [#24906]", [
+    ["FIRST" + killWord, ""], ["SECOND" + killWord, ""],
+    ["hello world" + lineStart + right.repeat(6), "hello world", [0, 6]],
+    [yank, "hello SECONDworld"], [yankPop, "hello FIRSTworld"],
+  ]],
+  ["forward-word-kill-removes-the-newline-at-line-end [#24909]", [
+    [paste("line1\nline2") + up + lineEnd, "line1\nline2", [0, 5]],
+    [killNext, "line1line2"], [yank, "line1\nline2"],
+  ]],
+  ["undo-groups-consecutive-word-characters [#24911]", [
+    ["hello world", "hello world"], [undo, "hello"], [undo, ""],
+  ]],
+  ["shifted-backspace-and-delete-remove-characters [#24914]", [
+    ["abcdef", "abcdef"], [csi + "27;2;127~", "abcde"], [csi + "127;2u", "abcd"],
+    [csi + "H" + csi + "3;2~", "bcd"],
+  ]],
+  ["cursor-movement-starts-a-new-undo-unit [#24932]", [
+    ["hello world", "hello world"], [left.repeat(5) + "lol", "hello lolworld"],
+    [undo, "hello world", [0, 6]], ["|", "hello |world"],
+  ]],
+  ["down-restores-column-after-an-empty-line [#24984]", [
+    [paste(emptyMiddleDraft) + up.repeat(2) + lineStart + right.repeat(10), emptyMiddleDraft, [0, 10]],
+    [down, emptyMiddleDraft, [1, 0]], [down, emptyMiddleDraft, [2, 10]],
+  ]],
+  ["right-arrow-resets-the-preferred-column [#24986]", [
+    [paste(stickyDraft) + up.repeat(2) + lineStart + right.repeat(5), stickyDraft, [0, 5]],
+    [down.repeat(2), stickyDraft, [2, 5]], [right, stickyDraft, [2, 6]],
+    [up.repeat(2), stickyDraft, [0, 6]],
+  ]],
+  ["typing-resets-the-preferred-column [#24987]", [
+    [paste(stickyDraft) + lineStart + right.repeat(8) + up.repeat(2), stickyDraft, [0, 8]],
+    ["X", "12345678X90\n\n1234567890", [0, 9]],
+    [down.repeat(2), "12345678X90\n\n1234567890", [2, 9]],
+  ]],
+  ["line-start-resets-the-preferred-column-on-an-empty-line [#24989]", [
+    [paste(stickyDraft) + lineStart + right.repeat(8) + up, stickyDraft, [1, 0]],
+    [lineStart + up, stickyDraft, [0, 0]],
+  ]],
+  ["line-end-resets-the-preferred-column [#24990]", [
+    [paste(shortFirstLineDraft) + lineStart + right.repeat(3) + up.repeat(2), shortFirstLineDraft, [0, 3]],
+    [lineEnd, shortFirstLineDraft, [0, 5]], [down.repeat(2), shortFirstLineDraft, [2, 5]],
+  ]],
+  ["vertical-movement-keeps-the-column-through-several-short-lines [#24994]", [
+    [paste(shortMiddleRowsDraft) + lineStart + right.repeat(7), shortMiddleRowsDraft, [4, 7]],
+    ...[3, 2, 1, 0].map((row): ComposerStep => [up, shortMiddleRowsDraft, [row, row === 0 ? 7 : 2]]),
+    ...[1, 2, 3, 4].map((row): ComposerStep => [down, shortMiddleRowsDraft, [row, row === 4 ? 7 : 2]]),
+  ]],
+];
+
+for (const [name, steps] of composerCases) {
+  await batch9("editor." + name, { turns: ["Edit received"] }, async (s, f) => {
+    for (const [keys, expected, cursor] of steps) {
+      s.send(keys);
+      await expectComposer(s, expected, cursor);
+    }
+    assert.equal(f.calls(), 0);
+    const expected = steps.at(-1)![1];
+    if (expected) {
+      await batch8Submit(s, "", "Edit received");
+      await expectBatch6Exchange(f, expected, "Edit received");
+    }
+  });
+}
+
+await batch9("editor.empty-undo-leaves-an-empty-draft [#24910]", { turns: ["Edit received"] }, async (s, f) => {
+  s.send(undo + "witness");
+  await expectComposer(s, "witness", [0, 7]);
+  assert.equal(f.calls(), 0);
+  await batch8Submit(s, "", "Edit received");
+  await expectBatch6Exchange(f, "witness", "Edit received");
+});
+
+await batch9("history.undo-restores-the-draft-from-before-multiple-up-presses [#24931]", {
+  turns: ["First reply", "Second reply", "Third reply", "Restored reply"],
+}, async (s, f) => {
+  for (const [prompt, reply] of [["first", "First reply"], ["second", "Second reply"], ["third", "Third reply"]]) {
+    await batch8Submit(s, prompt, reply);
+  }
+  s.send("current");
+  await batch8Prompt(s, "current");
+  s.send(killWord);
+  await batch8Prompt(s, "");
+  for (const prompt of ["third", "second", "first"]) {
+    s.send(up);
+    await batch8Prompt(s, prompt);
+  }
+  s.send(undo);
+  await batch8Prompt(s, "");
+  s.send(undo);
+  await batch8Prompt(s, "current");
+  await batch8Submit(s, "", "Restored reply");
+  await batch8ExpectPrompts(f, "Restored reply", ["first", "second", "third", "current"]);
+});
+
+await batch9("autocomplete.backspacing-the-only-slash-dismisses-commands [#24960]", {}, async (s, f) => {
+  s.send("/");
+  await batch8Prompt(s, "/");
+  await s.see("╭─ commands");
+  s.send("\x7f");
+  await batch8Prompt(s, "");
+  await s.gone("╭─ commands");
+  assert.equal(f.calls(), 0);
 });
 
 assert(passed + failed > 0, "filter matched no tests");
