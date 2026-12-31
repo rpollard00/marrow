@@ -20,6 +20,13 @@ Run `./scripts/ci.sh` before every push (installed as `.git/hooks/pre-push` via 
   - `codex` / `gpt-6.3-astra` (`options: { reasoningEffort: "high" }`)
   - `codex` / `gpt-6.2-sol` (`options: { reasoningEffort: "high" }`)
 
+## Blood First-Party Packages & External Utilities
+
+Prefer existing Blood first-party packages and upstream Pi utility flows over hand-rolling code:
+1. **Blood first-party packages first** (`blood pkg search ""` — even packages marked `early` are fair game): use `regex` + `walk` (search/gitignore), `image` (PNG/JPEG/GIF/WebP decode/resize/encode), `diff` (`jsdiff_runs`/unified/3-way merge), `ui.terminal` / `vt` / `pty`, `ansi`, `fuzzy`, `syntax`, `md`, `html`, `math.tex`, `mermaid`, `schedule` (cron + retry backoff/jitter), `git` (read-only status/diff/log), `watch`, `yaml`, `toml`, `xml`, `semver`, `zip`/`tar`, `jsonrpc`, `http` (incl. SSE/WS), `crypto`. Keep `pkg/cyto_sqlite` (C `libsqlite3`) until `bsqlite` supports `WITH RECURSIVE`, `json_group_object`/`json_group_array`, and `EXPLAIN QUERY PLAN`.
+2. **External CLI utilities (`rg`, `fd`) via upstream Pi's `tools-manager` (`ensureTool`) flow:** check `<agentDir>/bin` then `PATH`, respect `PI_OFFLINE`, auto-download GitHub release archives on Linux `x86_64`/`aarch64` when absent, and surface actionable warnings on failure.
+3. **Hand-roll only** Marrow/Pi-specific logic that neither covers.
+
 ## Repo-local skills (read on demand)
 
 - [.agents/skills/marrow-architecture/SKILL.md](.agents/skills/marrow-architecture/SKILL.md) — 29-package boundaries, capability rules, Option B Vulkan/WPE seams, and upstream parity contracts.
