@@ -6315,7 +6315,9 @@ async function main() {
                 if (!model || model.id !== exact?.id || "headers" in model) throw Error("invalid catalog");
                 return await models.classify(model, {
                   state: { text: "live classifier input" },
-                  questions: { accepted: { type: "bool", instructions: "Does the sample pass?" } }
+                  questions: { accepted: {
+                    type: "bool", instructions: "Does the sample pass?", criteria: { true: "Accept", false: "Reject" },
+                  } }
                 });
               `,
             } }] },
@@ -7391,6 +7393,271 @@ async function main() {
         mock.requests[1].rawBody.includes(message), `expected two physical requests, got ${mock.requests.length}`);
       return "the roughly 20,000-token turn fit the routed 50,000-token context without compaction";
     }, { settingsRaw: JSON.stringify({ compaction: { enabled: true }, cacheWarming: "off" }) });
+
+    const assertTierCosts = async (
+      env: IsolatedEnv,
+      tiers: Record<string, number>[],
+      cases: { cacheWrite: number; cost: number[] }[],
+    ) => {
+      const provider = defaultModelsConfig(mock.origin).providers["s5-oai"];
+      writeFileSync(env.modelsJsonPath, JSON.stringify({ providers: { "s5-oai": {
+        ...provider,
+        models: [{ id: "cost-tier-probe", name: "Cost tier probe",
+          cost: { input: 5, output: 30, cacheRead: 0.5, cacheWrite: 6.25, tiers } }],
+      } } }));
+      for (const { cacheWrite, cost } of cases) {
+        mock.reset();
+        mock.setTurns([{ text: "Priced response", usage: { input: 200_000, output: 100_000, cacheRead: 72_000, cacheWrite } }]);
+        const res = await runMito(bin, modelArgs("s5-oai", "cost-tier-probe", ["--mode", "json", "Price this turn"]), env);
+        assert(res.code === 0 && mock.requests.length === 1, res.stderr || res.stdout);
+        const usage = messageUsage(lastAssistant(parseJsonLines(res.stdout)));
+        const rates = usage.cost as Record<string, number>;
+        assert(usage.input === 200_000 && usage.output === 100_000 && usage.cacheRead === 72_000 &&
+          usage.cacheWrite === cacheWrite, JSON.stringify(usage));
+        for (const [index, key] of ["input", "output", "cacheRead", "cacheWrite"].entries()) {
+          assert(Math.abs(rates[key] - cost[index]) < 1e-10, JSON.stringify(usage));
+        }
+      }
+    };
+    const requestTier = { inputTokensAbove: 272_000, input: 10, output: 45, cacheRead: 1, cacheWrite: 12.5 };
+
+    await runScenario("[#12846] Request pricing changes only above the prompt token threshold", async (env) => {
+      await assertTierCosts(env, [requestTier], [
+        { cacheWrite: 0, cost: [1, 3, 0.036, 0] },
+        { cacheWrite: 1, cost: [2, 4.5, 0.072, 0.0000125] },
+      ]);
+      return "one cache-write token crossed the threshold and changed all four rates";
+    });
+
+    await runScenario("The first pricing tier wins when two tiers share the highest matching threshold", async (env) => {
+      await assertTierCosts(env, [requestTier, { ...requestTier, output: 90 }], [
+        { cacheWrite: 1, cost: [2, 4.5, 0.072, 0.0000125] },
+      ]);
+      return "the live assistant usage applied the first tier's output rate";
+    });
+
+    const classifierContext = {
+      state: { message: "Help! My payouts have been failing for 3 days." },
+      questions: {
+        team: { type: "choice", instructions: "Which team should handle this?", criteria: {
+          billing: "Payments and refunds", technical: "Bugs and outages", sales: "",
+        } },
+        urgent: { type: "bool", instructions: "Does this convey urgency?", criteria: {
+          true: "The user needs help soon", false: "No time pressure",
+        } },
+        severity: { type: "score", instructions: "How severe is this?", criteria: ["low", "medium", "high"] },
+      },
+    };
+
+    await runScenario("[#12766] All three llama.cpp question types share the prompt before the final question", async (env) => {
+      const { result, requests } = await probeLlama(env, classifierContext, (prompt): Record<string, number> => {
+        if (prompt.includes("Answer Yes or No.")) return { Y: -0.05, N: -3 };
+        if (prompt.includes("Answer with one level number.")) return { "2": -0.2, "1": -1.8, "0": -4 };
+        return { B: -0.3, A: -1.5, C: -3 };
+      });
+      const prompts = requests.filter(req => req.path === "/apply-template").map(req => {
+        const messages = req.body.messages as { content: string }[];
+        return messages.at(-1)!.content;
+      });
+      const [team, urgent, severity] = prompts;
+      const prefix = (prompt: string) => prompt.slice(0, prompt.lastIndexOf("Question:"));
+      assert(result.stopReason === "stop" && prompts.length === 3 && prefix(team).length > 0 &&
+        prefix(urgent) === prefix(team) && prefix(severity) === prefix(team) &&
+        urgent.endsWith("No means: No time pressure\n\nAnswer Yes or No.") &&
+        severity.endsWith("2. high\n\nAnswer with one level number."), JSON.stringify({ result, prompts }));
+      return "choice, yes/no, and score prompts shared an identical prefix and kept their own answer instructions";
+    });
+
+    type GoogleToolContent = {
+      role: string;
+      parts: {
+        text?: string;
+        inlineData?: { mimeType: string; data: string };
+        functionResponse?: { response: unknown; parts?: { inlineData?: { mimeType: string; data: string } }[] };
+      }[];
+    };
+    const readToolHistory = async (env: IsolatedEnv, model: string, whitespace = false) => {
+      const provider = "s5-google";
+      const api = "google-generative-ai";
+      writeFileSync(env.modelsJsonPath, JSON.stringify({ providers: { [provider]: {
+        ...defaultModelsConfig(mock.origin).providers[provider],
+        models: [{ id: model, name: model, input: ["text", "image"] }],
+      } } }));
+      const session = join(env.sessionsDir, "tool-history.jsonl");
+      const timestamp = new Date().toISOString();
+      const toolCall = (id: string, path: string) => ({ type: "toolCall", id, name: "read", arguments: { path } });
+      const toolResult = (toolCallId: string, content: unknown[]) =>
+        ({ role: "toolResult", toolCallId, toolName: "read", content, isError: false, timestamp: Date.now() });
+      const textBlock = (text: string) => ({ type: "text", text });
+      const history = [
+        { role: "user", content: [textBlock("read the files")], timestamp: Date.now() },
+        { role: "assistant", api, provider, model, stopReason: "toolUse", timestamp: Date.now(),
+          content: [toolCall("call_a", "a.txt"), toolCall("call_img", "image.png"), toolCall("call_b", "b.txt")] },
+        toolResult("call_a", [textBlock(whitespace ? "\r\n" : "alpha text")]),
+        toolResult("call_img", whitespace ? [textBlock(" \n"), studioImage] : [studioImage]),
+        toolResult("call_b", [textBlock("beta text")]),
+      ];
+      writeFileSync(session, [
+        { type: "session", version: 3, id: "tool-history", timestamp, cwd: env.cwd },
+        ...history.map((message, index) => ({ type: "message", id: "m" + index,
+          parentId: index ? "m" + (index - 1) : null, timestamp, message })),
+      ].map(row => JSON.stringify(row)).join("\n") + "\n");
+      const prompt = "Summarize the completed reads";
+      mock.setTurns([{ text: "Read history received" }]);
+      const res = await runMito(bin, modelArgs(provider, model, ["--session", session, "--print", prompt])
+        .filter(flag => flag !== "--no-session"), env);
+      assert(res.code === 0 && res.stdout.includes("Read history received") && mock.requests.length === 1 &&
+        mock.requests[0].path === `/v1beta/models/${model}:streamGenerateContent`, res.stderr || res.stdout);
+      const contents = mock.requests[0].body.contents as GoogleToolContent[];
+      assert(Bun.deepEquals(contents.at(-1), { role: "user", parts: [{ text: prompt }] }), JSON.stringify(contents));
+      return contents.slice(0, -1);
+    };
+    const inlineImage = { mimeType: "image/png", data: TINY_PNG_BASE64 };
+
+    await runScenario("[#12616] Gemini 2.5 interleaves a synthetic image turn between function responses", async (env) => {
+      const contents = await readToolHistory(env, "gemini-2.5-flash");
+      assert(contents.length === 5 && contents[2].parts.length === 2 &&
+        contents[2].parts.every(part => part.functionResponse) && contents[3].parts[0]?.text === "Tool result image:" &&
+        Bun.deepEquals(contents[3].parts[1]?.inlineData, inlineImage) && contents[4].parts[0]?.functionResponse,
+        JSON.stringify(contents));
+      return "the image was emitted in its own user turn before the final text tool result";
+    });
+
+    await runScenario("[#12617] Gemini 3 nests the image inside the matching function response", async (env) => {
+      const contents = await readToolHistory(env, "gemini-3-pro-preview");
+      const responses = contents[2]?.parts;
+      assert(contents.length === 3 && responses?.length === 3 && responses[1].functionResponse?.parts?.length === 1 &&
+        Bun.deepEquals(responses[1].functionResponse.parts[0]?.inlineData, inlineImage), JSON.stringify(contents));
+      return "three tool results occupied one turn, with the image attached to the middle result";
+    });
+
+    await runScenario("[#12618] A prefixed Gemini 4 ID retains nested function response images", async (env) => {
+      const contents = await readToolHistory(env, "randomprefix-gemini-4-argon");
+      assert(contents.length === 3 &&
+        Bun.deepEquals(contents[2].parts[1]?.functionResponse?.parts?.[0]?.inlineData, inlineImage),
+        JSON.stringify(contents));
+      return "the model ID prefix did not change image routing";
+    });
+
+    await runScenario("[#12619] Gemini ignores whitespace-only text in function results", async (env) => {
+      const contents = await readToolHistory(env, "gemini-3-pro-preview", true);
+      const responses = contents[2]?.parts.map(part => part.functionResponse?.response);
+      assert(Bun.deepEquals(responses, [{ output: "" }, { output: "(see attached image)" }, { output: "beta text" }]),
+        JSON.stringify(contents));
+      return "the empty result, image placeholder, and nonempty text were all distinct";
+    });
+
+    await runScenario("[#13124] Completions batches consecutive tool-result images in one user message", async (env) => {
+      for (const name of ["one.png", "two.png"]) {
+        writeFileSync(join(env.cwd, name), Buffer.from(TINY_PNG_BASE64, "base64"));
+      }
+      mock.setTurns([{ toolCalls: [
+        { id: "tool-1", name: "read", arguments: { path: "one.png" } },
+        { id: "tool-2", name: "read", arguments: { path: "two.png" } },
+      ] }, { text: "Both images received" }]);
+      const res = await runMito(bin, modelArgs("s5-oai", "mock-model", ["--tools", "read", "--print", "Read the images"]), env);
+      assert(res.code === 0 && res.stdout.includes("Both images received") && mock.requests.length === 2, res.stderr || res.stdout);
+      const messages = (mock.requests[1].body.messages as { role: string; content: unknown }[])
+        .filter(message => message.role !== "system" && message.role !== "developer");
+      const images = messages.at(-1)?.content;
+      assert(Bun.deepEquals(messages.map(message => message.role), ["user", "assistant", "tool", "tool", "user"]) &&
+        Array.isArray(images) && images.filter(part => part.type === "image_url").length === 2, JSON.stringify(messages));
+      return "two consecutive tool responses were followed by one user message containing both images";
+    });
+
+    await runScenario("[#19185] Cancelling API-key login reports cancellation without saving credentials", async (env) => {
+      await withLoginPty(env, ["openai", "--api-key"], async pty => {
+        await waitPtyText(pty, "API key:");
+        pty.terminal.write("\x03");
+        assert(await waitPtyExit(pty) === 1 && pty.raw().includes("Login cancelled."), pty.raw());
+      });
+      assert(!existsSync(join(env.agentDir, "auth.json")) && !existsSync(join(env.agentDir, "models-store.json")) &&
+        mock.requests.length === 0, "cancelled login changed local or remote state");
+      return "terminal interrupt cancelled login without persisting credentials";
+    });
+
+    await runScenario("[#13123] Completions omits an empty text part next to a user image", async (env) => {
+      mock.setTurns([{ text: "Image received" }]);
+      const rpc = new RpcClient(bin, modelArgs("s5-oai", "mock-model", ["--mode", "rpc"]), env);
+      try {
+        rpc.send({ id: "image-only", type: "prompt", message: "", images: [studioImage] });
+        const res = await rpc.waitForResponse("image-only");
+        assert(res.success, JSON.stringify(res));
+        await rpc.waitFor(event => event.type === "agent_settled", "image turn settled");
+      } finally {
+        await rpc.close();
+      }
+      const messages = (mock.requests[0]?.body.messages as { role: string; content: unknown }[])
+        .filter(message => message.role !== "system" && message.role !== "developer");
+      assert(mock.requests.length === 1 && Bun.deepEquals(messages, [{ role: "user", content: [{
+        type: "image_url", image_url: { url: `data:image/png;base64,${TINY_PNG_BASE64}` },
+      }] }]), JSON.stringify(messages));
+      return "the image was the only content part of the user message";
+    });
+
+    await runScenario("[#21816] A retry reports the current turn's failed model and the previous turn's successful model", async (env) => {
+      const path = seedVirtual(env);
+      const extension = writeRouter(env, `
+        const sticky = request.failed ?? request.previous;
+        if (request.reason !== "user" && sticky) {
+          return { model: sticky.model, thinkingLevel: sticky.thinkingLevel ?? "high" };
+        }
+        return request.thinkingLevel === "high"
+          ? { model: physical("reasoning-model"), thinkingLevel: "high" }
+          : { model: physical("mock-model"), thinkingLevel: "off" };
+      `);
+      mock.setTurns([
+        { text: "easy answer" },
+        { httpStatus: 503, httpBody: '{"error":{"message":"overloaded_error"}}' },
+        { text: "hard answer" },
+      ]);
+      await withRouterRpc(env, path, extension, async rpc => {
+        await routedPrompt(rpc, "easy", "easy");
+        rpc.send({ id: "high", type: "set_thinking_level", level: "high" });
+        const switched = await rpc.waitForResponse("high");
+        assert(switched.success, JSON.stringify(switched));
+        await routedPrompt(rpc, "hard", "hard");
+      }, ["--thinking", "low"]);
+      const routes = routeLog(env);
+      const sent = mock.requests.map(({ body }) => [body.model, body.reasoning_effort]);
+      const answers = parseJsonLines(readFileSync(path, "utf8")).flatMap(row => {
+        const message = row.message as Record<string, unknown> | undefined;
+        return message?.role === "assistant" && message.stopReason === "stop" ? [message.model] : [];
+      });
+      assert(Bun.deepEquals(routes.map(row => row.reason), ["user", "user", "retry"]) &&
+        routes[2].failed === "reasoning-model" && routes[2].previous === "mock-model" &&
+        Bun.deepEquals(sent, [["mock-model", undefined], ["reasoning-model", "high"], ["reasoning-model", "high"]]) &&
+        Bun.deepEquals(answers, ["mock-model", "reasoning-model"]), JSON.stringify({ routes, sent, answers }));
+      return "the retry kept the high-thinking model while reporting the previous non-reasoning response separately";
+    }, { settingsRaw: JSON.stringify({
+      cacheWarming: "off", compaction: { enabled: false },
+      retry: { enabled: true, maxRetries: 3, baseDelayMs: 1, provider: { maxRetries: 0 } },
+    }) });
+
+    for (const [title, error, recover] of [
+      ["[#13392] A generic connection limit is terminal", "connection limit reached", false],
+      ["[#13395] Upstream request buffer exhaustion retries",
+        "Error: exceeded request buffer limit while retrying upstream", true],
+      ["[#13399] Azure peak-load capacity diagnostics retry",
+        "The system is currently experiencing high demand and cannot process your request. Your request exceeds the maximum usage size allowed during peak load. For improved capacity reliability, consider switching to Provisioned Throughput.", true],
+    ] as const) {
+      await runScenario(title, async (env) => {
+        // A non-transient HTTP status leaves the retry decision to the message classifier.
+        mock.setTurns([{ httpStatus: 400, httpBody: JSON.stringify({ error: { message: error } }) }, { text: "Recovered" }]);
+        const res = await runMito(bin, chatArgs("Check the provider retry decision"), env);
+        const message = lastAssistant(parseJsonLines(res.stdout));
+        if (recover) {
+          assert(res.code === 0 && message.stopReason === "stop" && messageText(message) === "Recovered" &&
+            mock.requests.length === 2, JSON.stringify({ message, requests: mock.requests.length }));
+          return "the agent retried the diagnostic and returned the second response";
+        }
+        assert(res.code !== 0 && message.stopReason === "error" && String(message.errorMessage).includes(error) &&
+          mock.requests.length === 1, JSON.stringify({ message, requests: mock.requests.length }));
+        return "the error ended the turn after one request";
+      }, { settingsRaw: JSON.stringify({
+        cacheWarming: "off", retry: { enabled: true, maxRetries: 1, baseDelayMs: 1, provider: { maxRetries: 0 } },
+      }) });
+    }
 
   } finally {
     mock.stop();
