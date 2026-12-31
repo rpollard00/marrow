@@ -2425,6 +2425,34 @@ priv fn drain_live_follow_up(mut eng: SessionEngine) -> Vec<str> needs { LiveQue
     }
 }
 
+// Both prompt paths share one declaration. Startup may already have staged
+// the prompt before the executable tools were resolved.
+priv fn record_system_declaration(
+    mut eng: SessionEngine, rendered: str, timestamp: str, ts_ms: i64
+) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let previous = eng.store.last_system_message()
+    let changed = previous is .Some(text) && text != rendered
+    let initial = !eng.system_emitted && !store_has_any_message(eng.store)
+    let emit = !rendered.is_empty() && (changed || initial)
+    // A resumed transcript without system state has no tool baseline to diff.
+    if !initial && previous.is_none() { return false }
+    if initial && !changed && !eng.store.flushed && !eng.store.entries.is_empty() {
+        let i = eng.store.entries.len() - 1u64
+        if eng.store.entries[i].payload is .SystemMessage { content, timestamp_ms, message_json }
+            && message_json.is_empty() && content == rendered {
+            if system_payload_for_tools(eng.store, content, eng.config.tools, timestamp_ms, false) is .Some(payload) {
+                eng.store.entries[i].payload = payload
+            }
+            return emit
+        }
+    }
+    let content = if emit && (changed || previous.is_none()) { rendered.clone() } else { "" }
+    if system_payload_for_tools(eng.store, content, eng.config.tools, ts_ms, changed && emit) is .Some(payload) {
+        let _ = eng.store.append(timestamp, payload)?
+    }
+    emit
+}
+
 priv fn store_has_any_message(store: SessionStore) -> bool {
     for e in store.entries {
         if e.payload is .Message { .. } {
@@ -2835,7 +2863,27 @@ pub fn SessionEngine.compact_with_llm_live_abortable(
     if keep_tail == 0u64 || active.len() <= keep_tail {
         fail .NothingToCompact { detail: "Nothing to compact (session too small)" }
     }
-    let split_idx = adjust_compaction_split_for_tool_pairs(active, active.len() - keep_tail)
+    let requested = active.len() - keep_tail
+    let split_idx = adjust_compaction_split_for_tool_pairs(active, requested)
+    let turn_start = split_turn_start(active, 0u64, split_idx)
+    if turn_start is .Some(start) {
+        // An entry-count tail can land in a tool pair, on bookkeeping, or
+        // inside the live turn. Keep a complete question/answer when there
+        // is older history to summarize. A tool pair stays at its call.
+        let has_history = count_messages_in_prefix(active, start) > 0u64
+        let pending_input = has_user_turn_after_last_assistant(active)
+        let edited_tail = active[active.len() - 1u64].payload is .ContextEdit { .. }
+        if has_history && split_idx == requested && (eng.system_emitted || pending_input || edited_tail)
+            && start + 1u64 == split_idx {
+            split_idx = start
+            turn_start = .None
+        } else if pending_input || (has_history && split_idx != requested)
+            || (!has_history && start > 0u64 && prev_summary.is_none()) {
+            // Moving a cut to protect a tool pair does not create another
+            // summary request. Session metadata alone is not history.
+            turn_start = .None
+        }
+    }
     if split_idx == 0u64 || split_idx >= active.len() || count_messages_in_prefix(active, split_idx) == 0u64 {
         fail .NothingToCompact { detail: "Nothing to compact (session too small)" }
     }
@@ -2862,11 +2910,10 @@ pub fn SessionEngine.compact_with_llm_live_abortable(
         .Some(ci) if !ci.trim().is_empty() => "$base_instruction\n\nAdditional focus: ${ci.trim()}"
         _ => base_instruction.clone()
     }
-    let turn_start = split_turn_start(active, 0u64, split_idx)
     let outcome = if turn_start is .Some(start) {
         summarize_split_turn(eng.config, CompactionPreparation {
             first_kept_entry_id: first_kept.clone(),
-            messages_to_summarize: active.slice(0u64, start),
+            messages_to_summarize: active.slice(0u64, start).filter { e => contributes_to_summary(e.payload) },
             turn_prefix_messages: active.slice(start, split_idx),
             is_split_turn: true,
             previous_summary: prev_summary.clone(),
@@ -3248,17 +3295,10 @@ pub fn SessionEngine.prompt_live_with_hooks(
     let setup = deferred_setup(eng)
     let recorded_sys_msg = eng.config.system.clone()
     let rendered_recorded_sys = marrow.mito_ai.SystemMessage.render(recorded_sys_msg)
-    let previous = eng.store.last_system_message()
-    let changed = previous is .Some(text) && text != rendered_recorded_sys
-    let record_instructions = !rendered_recorded_sys.is_empty() &&
-        (changed || (!eng.system_emitted && !store_has_any_message(eng.store)))
-    let new_content = if record_instructions && (changed || previous.is_none()) { rendered_recorded_sys.clone() } else { "" }
-    if system_payload_for_tools(eng.store, new_content, eng.config.tools, ts_ms, changed && record_instructions) is .Some(payload) {
-        let .Ok(_) = try eng.store.append(timestamp, payload) else {
-            eng.end_streaming()
-            EngineHooks.on_streaming_changed(false)
-            fail .Store { err: .Io { detail: "failed to append system message" } }
-        }
+    let .Ok(record_instructions) = try record_system_declaration(mut eng, rendered_recorded_sys, timestamp, ts_ms) else {
+        eng.end_streaming()
+        EngineHooks.on_streaming_changed(false)
+        fail .Store { err: .Io { detail: "failed to append system message" } }
     }
     if record_instructions {
         emit_session_event_live(mut events, .SystemMessageStart {
@@ -4524,6 +4564,18 @@ priv fn attempt_recovery_compaction(
     let branch = eng.store.branch_entries(.None)
     let eff_keep_recent = eng.effective_compaction_keep_recent_tokens()
     let prep_opt = prepare_compaction(branch.clone(), eff_keep_recent)
+    // If a single answer already exceeds the recent budget, keep its
+    // question with it instead of summarizing the question separately.
+    if reason == "threshold" && prep_opt is .Some(prep) && prep.is_split_turn
+        && !prep.messages_to_summarize.is_empty() && prep.turn_prefix_messages.len() == 1u64 {
+        if branch[branch.len() - 1u64].id == prep.first_kept_entry_id {
+            let whole = prep.clone()
+            whole.first_kept_entry_id = prep.turn_prefix_messages[0].id.clone()
+            whole.turn_prefix_messages = []
+            whole.is_split_turn = false
+            prep_opt = .Some(whole)
+        }
+    }
     if prep_opt is .None && keep_tail is .None {
         return false
     }
@@ -5129,17 +5181,10 @@ priv fn SessionEngine.run_actionable_run(
     let start_sys_rendered = marrow.mito_ai.SystemMessage.render(cur_effective_system)
     let run_sys_override_active = start_sys_rendered != rendered_recorded_sys
     let last_base_sys_text = rendered_recorded_sys.clone()
-    let previous = eng.store.last_system_message()
-    let changed = previous is .Some(text) && text != rendered_recorded_sys
-    let record_instructions = !rendered_recorded_sys.is_empty() &&
-        (changed || (!eng.system_emitted && !store_has_any_message(eng.store)))
-    let new_content = if record_instructions && (changed || previous.is_none()) { rendered_recorded_sys.clone() } else { "" }
-    if system_payload_for_tools(eng.store, new_content, eng.config.tools, ts_ms, changed && record_instructions) is .Some(payload) {
-        let .Ok(_) = try eng.store.append(timestamp, payload) else {
-            eng.end_streaming()
-            EngineHooks.on_streaming_changed(false)
-            fail .Store { err: .Io { detail: "failed to append system message" } }
-        }
+    let .Ok(record_instructions) = try record_system_declaration(mut eng, rendered_recorded_sys, timestamp, ts_ms) else {
+        eng.end_streaming()
+        EngineHooks.on_streaming_changed(false)
+        fail .Store { err: .Io { detail: "failed to append system message" } }
     }
     if record_instructions {
         let sys_ev_msg = marrow.mito_ai.Message.User {

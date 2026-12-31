@@ -305,3 +305,164 @@ test "live prompt replaces the system snapshot once on resume" {
         assert after.build_session_projection().system_content == after.last_system_message()
     }
 }
+
+test "session boundaries merge the initial tools into the pending system declaration" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sysdecl")?
+        defer { let _ = try td.close() }
+        let path = "${td.path()}/session.jsonl"
+        let store = SessionStore.with_file(path, "s", "/", "t")
+        let head = store.append("t", .SystemMessage { content: "Instructions", timestamp_ms: 10 })?
+        let eng = SessionEngine.new(EngineConfig {
+            model: r12_model(), system: marrow.mito_ai.SystemMessage.plain("Instructions"),
+            tools: [marrow.mito_ai.ToolDef { name: "echo", description: "Echo", parameters_schema_json: "{}" }],
+        }, store)
+        let tr = std.sync.Shared.new_mutex(R11TransportState { responses: [r12_asst("answer")] })
+        defer std.sync.Shared.release_mutex(move tr)
+        let events: Vec<SessionEvent> = []
+        provide { R11ScriptedTransport(tr), R5RunToolCallRunner, NoopObserver } {
+            let _ = eng.prompt_live("question", "t", mut events)?
+        }
+        let saved = SessionStore.open_file(path)?
+        assert saved.entries.len() == 3u64
+        assert saved.entries[0].id == head && encode_entry_line(saved.entries[0]).contains("toolsAdded")
+        assert saved.entries[1].parent_id == .Some(head) && saved.entries[1].payload is .Message { message: .User { .. } }
+    }
+}
+
+test "session boundaries resume a transcript without inserting a tool declaration into its parent chain" {
+    provide { std.sys.Host } {
+        let store = SessionStore.in_memory("s", "/", "t")
+        let _ = store.append("t", .Message { message: r7_user_msg("old") })?
+        let parent = store.append("t", .ThinkingLevelChange { thinking_level: .High })?
+        let eng = SessionEngine.new(EngineConfig {
+            model: r12_model(), system: marrow.mito_ai.SystemMessage.plain("Instructions"),
+            tools: [marrow.mito_ai.ToolDef { name: "read", description: "Read", parameters_schema_json: "{}" }],
+        }, store)
+        let tr = std.sync.Shared.new_mutex(R11TransportState { responses: [r12_asst("answer")] })
+        defer std.sync.Shared.release_mutex(move tr)
+        let events: Vec<SessionEvent> = []
+        provide { R11ScriptedTransport(tr), R5RunToolCallRunner, NoopObserver } {
+            let _ = eng.prompt_live("new", "t", mut events)?
+        }
+        assert eng.store.entries.len() == 4u64
+        assert eng.store.entries[2].parent_id == .Some(parent)
+    }
+}
+
+test "session boundaries compact live turns without a metadata-only summary or a second provider request" {
+    provide { std.sys.Host } {
+        for prompts in [1u64, 2u64] {
+            let store = SessionStore.in_memory("s", "/", "t")
+            let _ = store.append("t", .ModelChange { provider: "openai", model_id: "gpt-5.4" })?
+            let eng = SessionEngine.new(EngineConfig {
+                model: r7_model(), system: marrow.mito_ai.SystemMessage.plain("Instructions"),
+            }, store)
+            let state = std.sync.Shared.new_mutex(marrow.mito_ai.ScriptedResponses { turns: [] })
+            defer std.sync.Shared.release_mutex(move state)
+            let events: Vec<SessionEvent> = []
+            provide { marrow.mito_ai.ScriptedTransport(state), R5RunToolCallRunner, NoopObserver } {
+                for i in 0..prompts {
+                    state.with_mutex { mut st => st.turns.push([.Done { reason: .Stop, message: r7_asst_text("answer") }]) }
+                    let _ = eng.prompt_live("question $i", "t", mut events)?
+                }
+                state.with_mutex { mut st => st.turns.push([.Done { reason: .Stop, message: r7_asst_text("summary") }]) }
+                assert eng.compact_with_llm("t", 1u64, mut events)? == "summary"
+            }
+            let requests = state.with_mutex { st => st.captured_requests.clone() }
+            assert requests.len() == prompts + 1u64
+            assert requests[prompts].max_tokens == .Some(1024u64)
+            assert serialize_conversation(requests[prompts].messages).contains("question 0")
+        }
+    }
+}
+
+test "session boundaries treat only an explicit none as disabling idle cache warming" {
+    assert get_prompt_cache_ttl_ms(.Some(300u64), .Some(3600u64), .None, .Some("none")) == .Some(300000u64)
+    assert get_prompt_cache_ttl_ms(.Some(300u64), .Some(3600u64), .Some("none"), .Some("long")).is_none()
+}
+
+test "session boundaries keep an oversized trailing tool pair together in a single handoff" {
+    provide { std.sys.Host } {
+        let s = SessionStore.in_memory("s", "/", "t")
+        let _ = s.append("t", .Message { message: r7_user_msg("old") })?
+        let _ = s.append("t", .Message { message: .Assistant { msg: r7_asst_text("answer") } })?
+        let _ = s.append("t", .Message { message: r7_user_msg("read a") })?
+        let tool = s.append("t", .Message { message: .Assistant { msg: r12_asst_tools([("call", "read", "{}")]) } })?
+        let _ = s.append("t", .Message { message: .ToolResult { msg: marrow.mito_ai.ToolResultMessage {
+            tool_call_id: "call", tool_name: "read", content: [.Text { text: "kept result" }],
+        } } })?
+        let eng = SessionEngine.new(EngineConfig { model: r7_model() }, s)
+        let captured = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move captured)
+        let events: Vec<SessionEvent> = []
+        provide { CapturingSummaryTransport(captured) } {
+            let _ = eng.compact_with_llm("t", 1u64, mut events)?
+        }
+        let seen = captured.with_mutex { st => st.clone() }
+        assert seen.len() == 1u64
+        assert seen[0].contains("old") && seen[0].contains("read a") && !seen[0].contains("kept result")
+        assert eng.store.entries[5].payload is .Compaction { first_kept_entry_id, .. } && first_kept_entry_id == tool
+    }
+}
+
+test "session boundaries summarize only once when retrying an overflow with a pending prompt" {
+    provide { std.sys.Host, NoopEngineHooks, NoopObserver, marrow.mito_ai.NoopAbortSignal } {
+        let s = SessionStore.in_memory("s", "/", "t")
+        for i in 0..3u64 {
+            let _ = s.append("t", .Message { message: r7_user_msg("old $i") })?
+            let _ = s.append("t", .Message { message: .Assistant { msg: r7_asst_text("answer $i") } })?
+        }
+        let _ = s.append("t", .Message { message: r7_user_msg("pending") })?
+        let eng = SessionEngine.new(EngineConfig { model: r7_model() }, s)
+        let captured = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move captured)
+        let events: Vec<SessionEvent> = []
+        provide { CapturingSummaryTransport(captured) } {
+            assert attempt_recovery_compaction(mut eng, "overflow", "t", mut events, true, .Some(4u64))
+        }
+        let seen = captured.with_mutex { st => st.clone() }
+        assert seen.len() == 1u64 && seen[0].contains("old 0") && !seen[0].contains("pending")
+    }
+}
+
+test "session boundaries avoid splitting an oversized answer from its question on threshold compaction" {
+    provide { std.sys.Host, NoopEngineHooks, NoopObserver, marrow.mito_ai.NoopAbortSignal } {
+        let s = SessionStore.in_memory("s", "/", "t")
+        let _ = s.append("t", .Message { message: r7_user_msg("old") })?
+        let _ = s.append("t", .Message { message: .Assistant { msg: r7_asst_text("answer") } })?
+        let question = s.append("t", .Message { message: r7_user_msg("question") })?
+        let _ = s.append("t", .Message { message: .Assistant { msg: r7_asst_text("oversized answer", 0u64, 0u64, 0u64) } })?
+        let eng = SessionEngine.new(EngineConfig { model: r7_model(), keep_recent_tokens: 1u64 }, s)
+        let captured = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move captured)
+        let events: Vec<SessionEvent> = []
+        provide { CapturingSummaryTransport(captured) } {
+            assert attempt_recovery_compaction(mut eng, "threshold", "t", mut events)
+        }
+        let seen = captured.with_mutex { st => st.clone() }
+        assert seen.len() == 1u64 && seen[0].contains("old") && !seen[0].contains("question")
+        assert eng.store.entries[4].payload is .Compaction { first_kept_entry_id, .. } && first_kept_entry_id == question
+    }
+}
+
+test "session boundaries correct stale nested completion on clone without losing extension fields" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("nested")?
+        defer { let _ = try td.close() }
+        let path = "${td.path()}/original.jsonl"
+        let child = "${td.path()}/clone.jsonl"
+        let raw = """
+            {"type":"session","version":3,"id":"s","cwd":"/","timestamp":"t"}
+            {"type":"message","id":"a","message":{"role":"toolResult","toolName":"code","toolCallId":"p","content":[],"details":{"extra":42},"nestedCalls":{"complete": true,"calls":[{"name":"read","id":"p/1","status":"unfinished","arguments":{}}]}}}
+            {"type":"message","id":"b","parentId":"a","message":{"role":"toolResult","toolName":"code","toolCallId":"q","content":[],"nestedCalls":{"calls":[{"name":"read","id":"q/1","status":"ok","argumentsBytes":12000}],"complete":true}}}
+        """
+        raw.push("\n")
+        std.sys.write_text(path, raw)?
+        let _ = clone_session_to_file(SessionStore.open_file(path)?, child, "copy", "now")?
+        let copy = std.sys.Fs.read_text(child)?
+        assert copy.contains("\"complete\": false") && copy.contains("\"complete\":false")
+        assert copy.contains("\"extra\":42") && copy.contains("\"argumentsBytes\":12000")
+        assert std.sys.Fs.read_text(path)? == raw
+    }
+}
