@@ -6267,6 +6267,74 @@ async function main() {
       }
       return "xAI OAuth access token resolved via toAuth without refresh";
     });
+    for (const behavior of ["timeout", "retry"] as const) {
+      const id = behavior === "timeout" ? 13857 : 13858;
+      await runScenario(`#${id} live codemode classifier ${behavior}`, async (env) => {
+        const requests: Array<{ body: Record<string, unknown>; authorization: string | null }> = [];
+        let releaseResponse: (() => void) | undefined;
+        const responseGate = new Promise<void>(resolve => { releaseResponse = resolve; });
+        const classifier = Bun.serve({
+          hostname: "127.0.0.1",
+          port: 0,
+          async fetch(req) {
+            assert(new URL(req.url).pathname === "/v1/systemone", req.url);
+            requests.push({ body: await req.json(), authorization: req.headers.get("authorization") });
+            if (behavior === "timeout") await responseGate;
+            if (behavior === "retry" && requests.length === 1) {
+              return new Response("retry", { status: 500, headers: { "retry-after-ms": "0" } });
+            }
+            return Response.json({ answers: { accepted: { type: "bool", probability: 0.75 } } });
+          },
+        });
+        try {
+          const config = defaultModelsConfig(mock.origin);
+          writeFileSync(env.modelsJsonPath, JSON.stringify({
+            providers: {
+              ...config.providers,
+              judge: {
+                baseUrl: `http://127.0.0.1:${classifier.port}/v1`,
+                apiKey: "local-judge-key",
+                models: [{ type: "classifier", id: "judge-v1", api: "typesafe-system-one" }],
+              },
+            },
+          }));
+          mock.setTurns([
+            { toolCalls: [{ id: "judge_call", name: "codemode", arguments: {
+              timeoutMs: 1500,
+              code: `
+                const [model] = await models.getAvailableOfType("classifier", "judge");
+                const exact = await models.getModelOfType("classifier", "judge", "judge-v1");
+                if (!model || model.id !== exact?.id || "headers" in model) throw Error("invalid catalog");
+                return await models.classify(model, {
+                  state: { text: "live classifier input" },
+                  questions: { accepted: { type: "bool", instructions: "Does the sample pass?" } }
+                });
+              `,
+            } }] },
+            { text: "judge complete" },
+          ]);
+          const run = await runMito(bin, modelArgs("s5-oai", "mock-model", [
+            "--mode", "json", "--no-session", "--tools", "codemode", "classify this",
+          ]), env);
+          const result = toolExecutions(parseJsonLines(run.stdout)).ends.get("judge_call");
+          assert(run.code === 0 && result && !result.isError, run.stderr || run.stdout);
+          assert(requests.length === (behavior === "retry" ? 2 : 1), JSON.stringify(requests));
+          assert(requests.every(req => req.authorization === "Bearer local-judge-key" &&
+            JSON.stringify(req.body).includes("live classifier input")), "classifier did not receive the configured input and authentication");
+          if (behavior === "timeout") {
+            assert(result.text.includes("Request timed out") && !result.text.includes('"stopReason":"aborted"'), result.text);
+          } else {
+            assert(result.text.includes("0.75") && !result.text.includes("Classifier error"), result.text);
+            assert(JSON.stringify(requests[0].body) === JSON.stringify(requests[1].body), "retry body changed");
+          }
+          return result.text;
+        } finally {
+          releaseResponse?.();
+          classifier.stop(true);
+        }
+      });
+    }
+
   } finally {
     mock.stop();
   }

@@ -4435,6 +4435,168 @@ exec "$REAL_BUN" "$@"
       deepStrictEqual(readFileSync(starts, "utf8"), "start\n");
     });
 
+    await isolated("#21567 message_end replacement normalizes null content in the persisted session", async (ie) => {
+      const ext = join(ie.root, "replace-message.ts");
+      const session = join(ie.root, "message-replacement.jsonl");
+      writeText(ext, `
+        export default pi => pi.on("message_end", event => {
+          if (event.message.role === "assistant") {
+            return { message: { ...event.message, content: null } };
+          }
+        });
+      `);
+      server.reset("TEXT_BEFORE_REPLACEMENT");
+      const run = await runMito(bin, ["--mode", "json", "--session", session, "-e", ext, "hello"], ie);
+      assert(run.exitCode === 0, run.stdout + run.stderr);
+      assert(server.requests.length === 1, "expected one provider request");
+      const assistants = readJsonLines(session)
+        .filter(entry => entry.type === "message")
+        .map(entry => entry.message as Record<string, unknown>)
+        .filter(message => message.role === "assistant");
+      assert(assistants.length === 1, JSON.stringify(assistants));
+      deepStrictEqual(assistants[0].content, []);
+    });
+
+    await isolated("TUI message_end replacement changes the stored turn", async (ie) => {
+      const ext = join(ie.root, "replace-tui-message.ts");
+      writeText(ext, `
+        let replaced = false;
+        export default pi => pi.on("message_end", (event, ctx) => {
+          if (event.message.role !== "assistant" || replaced) return;
+          replaced = true;
+          ctx.ui.notify("TUI replacement recorded", "info");
+          return { message: { ...event.message, content: [{ type: "text", text: "REPLACED_TUI_TURN" }] } };
+        });
+      `);
+      server.reset("TUI_FOLLOWUP_DONE", (_req, index) => index === 0 ? { text: "ORIGINAL_TUI_TURN" } : undefined);
+      await runTui(bin, ie, ["-e", ext], async tty => {
+        tty.write("First turn\r");
+        await tty.waitFor("TUI replacement recorded");
+        tty.write("Second turn\r");
+        await tty.waitFor("TUI_FOLLOWUP_DONE");
+      });
+      assert(server.requests.length === 2, "expected two provider requests");
+      const previous = server.requests[1].messages.find(message => message.role === "assistant");
+      assert(msgContentText(previous) === "REPLACED_TUI_TURN", JSON.stringify(previous));
+    });
+
+    await isolated("MCP prompts and resource updates on a live stdio connection", async (ie) => {
+      const script = join(ie.root, "mcp-stdio.ts");
+      const trace = join(ie.root, "mcp-trace");
+      writeText(script, `
+        import { appendFileSync } from "node:fs";
+        import { createInterface } from "node:readline";
+        const trace = process.argv[2];
+        let subscribed = false;
+        for await (const line of createInterface({ input: process.stdin })) {
+          const { id, method, params } = JSON.parse(line);
+          if (id === undefined) continue;
+          appendFileSync(trace, method + "\\n");
+          let result;
+          switch (method) {
+            case "initialize":
+              result = { protocolVersion: "2025-06-18", capabilities: { prompts: {}, resources: { subscribe: true } } };
+              break;
+            case "prompts/list":
+              result = { prompts: [{ name: "welcome" }] };
+              break;
+            case "prompts/get":
+              if (params.name !== "welcome") throw Error(params.name);
+              result = { messages: [{ role: "user", content: { type: "text", text: "Welcome " + params.arguments.who } }] };
+              break;
+            case "resources/subscribe":
+              if (params.uri !== "docs://welcome") throw Error(params.uri);
+              subscribed = true;
+              result = {};
+              break;
+            case "resources/unsubscribe":
+              if (!subscribed || params.uri !== "docs://welcome") throw Error("missing subscription");
+              subscribed = false;
+              result = {};
+              break;
+            default:
+              throw Error(method);
+          }
+          console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+          if (method === "resources/subscribe") {
+            console.log(JSON.stringify({ jsonrpc: "2.0", method: "notifications/resources/updated", params }));
+          }
+        }
+      `);
+      writeText(join(ie.agentDir, "mcp.json"), JSON.stringify({
+        mcpServers: { docs: { command: process.execPath, args: [script, trace], exposure: "direct" } },
+      }));
+      const calls = [
+        { name: "mcp_list_prompts", args: { server: "docs" } },
+        { name: "mcp_get_prompt", args: { server: "docs", name: "welcome", arguments: { who: "Mito" } } },
+        { name: "mcp_subscribe_resource", args: { server: "docs", uri: "docs://welcome" } },
+        { name: "mcp_poll_resource_updates", args: { server: "docs" } },
+        { name: "mcp_unsubscribe_resource", args: { server: "docs", uri: "docs://welcome" } },
+      ];
+      server.reset("done", (_req, index) => calls[index]
+        ? { toolCall: { ...calls[index], id: `mcp_${index}` } }
+        : { text: "done" });
+      const run = await runMito(bin, ["-p", "--no-session", "--approve", "use MCP prompts and updates"], ie);
+      assert(run.exitCode === 0 && server.requests.length === calls.length + 1, run.stdout + run.stderr);
+      assertTools(server.requests[0], calls.map(call => call.name));
+      const final = server.requests.at(-1)!;
+      const results = calls.map((_, index) =>
+        msgContentText(final.messages.find(msg => msg.role === "tool" && msg.tool_call_id === `mcp_${index}`)));
+      assert(results[0].includes('"name":"welcome"'), results[0]);
+      assert(results[1].includes("Welcome Mito"), results[1]);
+      deepStrictEqual(JSON.parse(results[2]), {});
+      deepStrictEqual(JSON.parse(results[3]), { updated: ["docs://welcome"] });
+      deepStrictEqual(JSON.parse(results[4]), {});
+      deepStrictEqual(readFileSync(trace, "utf8").trim().split("\n"), [
+        "initialize", "prompts/list", "prompts/get", "resources/subscribe", "resources/unsubscribe",
+      ]);
+    });
+
+    await isolated("MCP pinned HTTP discovery and codemode resource tools", async (ie) => {
+      const wire: Array<{ method: string; protocol: string | null; params: Record<string, unknown> }> = [];
+      const mcp = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(req) {
+          const { id, method, params } = await req.json();
+          wire.push({ method, protocol: req.headers.get("mcp-protocol-version"), params });
+          const results: Record<string, unknown> = {
+            "server/discover": { supportedVersions: ["2026-07-28"], capabilities: { resources: {} } },
+            "resources/list": { resultType: "complete", resources: [{ uri: "docs://intro", name: "intro" }] },
+            "resources/templates/list": { resultType: "complete", resourceTemplates: [{ uriTemplate: "docs://{id}", name: "page" }] },
+            "resources/read": { resultType: "complete", contents: [{ uri: params.uri, text: "Hello from pinned MCP" }] },
+          };
+          return Response.json(results[method] === undefined
+            ? { jsonrpc: "2.0", id, error: { code: -32601, message: method } }
+            : { jsonrpc: "2.0", id, result: results[method] });
+        },
+      });
+      try {
+        writeText(join(ie.agentDir, "mcp.json"), JSON.stringify({
+          mcpServers: { docs: { url: `http://127.0.0.1:${mcp.port}/mcp`, protocol: "2026-07-28", exposure: "codemode" } },
+        }));
+        const code = `
+          const { resources } = await tools.list_mcp_resources({ server: "docs" });
+          const { resourceTemplates } = await tools.list_mcp_resource_templates({ server: "docs" });
+          const { contents } = await tools.read_mcp_resource({ server: "docs", uri: resources[0].uri });
+          return [resources[0].uri, resourceTemplates[0].uriTemplate, contents[0].text];
+        `;
+        server.reset("done", (_req, index) => index === 0
+          ? { toolCall: { id: "resource_round", name: "codemode", args: { code } } }
+          : { text: "done" });
+        const run = await runMito(bin, ["-p", "--no-session", "--approve", "--tools", "codemode", "read MCP resources"], ie);
+        assert(run.exitCode === 0 && server.requests.length === 2, run.stdout + run.stderr);
+        deepStrictEqual(toolNames(server.requests[0]), ["codemode"]);
+        const result = msgContentText(server.requests[1].messages.find(msg => msg.tool_call_id === "resource_round"));
+        assert(result.includes("docs://intro") && result.includes("docs://{id}") && result.includes("Hello from pinned MCP"), result);
+        deepStrictEqual(wire.map(req => req.method), ["server/discover", "resources/list", "resources/templates/list", "resources/read"]);
+        assert(wire.every(req => req.protocol === "2026-07-28"), JSON.stringify(wire));
+        assert(wire[3].params.uri === "docs://intro", JSON.stringify(wire[3]));
+      } finally {
+        mcp.stop(true);
+      }
+    });
+
   } finally {
     gitd.stop();
     server.stop();

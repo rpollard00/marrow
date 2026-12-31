@@ -145,6 +145,7 @@ pub struct CodemodeRunner {
     pub engine: marrow.mito_codemode.CodemodeEngine
     pub enabled: bool
     pub worker_specifier: Option<str> = .None
+    pub models: CodemodeModelsState = CodemodeModelsState {}
 }
 
 pub fn CodemodeRunner.new(
@@ -1216,6 +1217,118 @@ pub fn CodemodeModelsState.from_runtime(
     }
 }
 
+/// Loads the typed catalog with the same provider credentials used by the CLI.
+pub fn load_codemode_models(registry: marrow.mito_ai.ModelRegistry, session_id: str) -> CodemodeModelsState
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+{
+    let runtime = marrow.mito_ai.builtin_runtime_models()
+    let config: Option<str> = try std.sys.Fs.read_text(std.path.join(registry.agent_dir, "models.json"))
+    if config is .Some(raw) {
+        runtime.load_models_json(raw)
+    }
+    let ids: Vec<str> = []
+    for model in runtime.classifier_models {
+        if !ids.contains(model.provider) { ids.push(model.provider.clone()) }
+    }
+    for model in runtime.image_models {
+        if !ids.contains(model.provider) { ids.push(model.provider.clone()) }
+    }
+    let providers: Vec<CodemodeProviderEntry> = []
+    for id in ids {
+        providers.push(CodemodeProviderEntry {
+            id: id.clone(),
+            api_key: registry.resolve_api_key(id),
+            classifier_models: runtime.get_classifier_models(.Some(id.clone())),
+            image_models: runtime.get_image_models(.Some(id.clone())),
+        })
+    }
+    marrow.mito_ai.ModelsRuntime.release(move runtime)
+    CodemodeModelsState { providers, session_id: session_id.clone() }
+}
+
+priv fn codemode_classifier_http_error(err: http.ClientError) -> marrow.mito_ai.ClassifierPostOutcome {
+    match err {
+        .Request { kind: .Timeout { .. }, .. } => .Timeout
+        .Request { kind: .Cancelled, .. } => .Cancelled
+        _ => .Network { detail: err.describe() },
+    }
+}
+
+priv fn post_codemode_classifier(url: str, headers: Vec<(str, str)>, body: str, timeout_ms: u64)
+    -> marrow.mito_ai.ClassifierPostOutcome
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+{
+    let request = http.ClientRequest.post(url).with_text_body(body).with_timeout(http.ClientTimeout {
+        total_ms: timeout_ms,
+    })
+    for (name, value) in marrow.mito_ai.merge_headers([("Content-Type", "application/json")], headers) {
+        request = (try request.with_header(name, value)).ok()
+            ?? return .Network { detail: "Invalid classifier request header: $name" }
+    }
+    let config = marrow.sys.user_endpoint_stream_config(url)
+    let stream = match try http.HttpStream.open(request, config) {
+        .Ok(stream) => move stream
+        .Err(err) => return codemode_classifier_http_error(err)
+    }
+    defer http.HttpStream.close(move stream)
+    let status = stream.status()
+    let response_headers: Vec<(str, str)> = []
+    for name in ["retry-after", "retry-after-ms"] {
+        if stream.header(name) is .Some(value) { response_headers.push((name.clone(), value)) }
+    }
+    match try stream.read_all_text() {
+        .Ok(text) => .Response { status, body: text, headers: response_headers }
+        .Err(err) => codemode_classifier_http_error(err)
+    }
+}
+
+pub layer LiveCodemodeModelHooks(tool_timeout_ms: u64): CodemodeSessionHooks
+    needs { marrow.sys.OpenSslTlsFfi, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns }
+{
+    fn on_classify(
+        model: marrow.mito_ai.ClassifierModel,
+        ctx: marrow.mito_ai.ClassifierContext,
+        opts: marrow.mito_ai.ClassifierCallOptions
+    ) -> marrow.mito_ai.ClassifierResult {
+        if model.api == "typesafe-system-one" {
+            let timeout_ms = std.num.min(tool_timeout_ms, 30_000u64)
+            let call = opts.clone()
+            call.timeout_ms = .Some(timeout_ms)
+            return provide { marrow.sys.OpenSslTls, http.DnsLookup } {
+                marrow.mito_ai.classify_system_one_with(model, ctx, opts.api_key ?? "", call, { url, headers, body, _attempt =>
+                    post_codemode_classifier(url, headers, body, timeout_ms)
+                })
+            }
+        }
+        let runtime = marrow.mito_ai.ModelsRuntime.new_empty()
+        defer marrow.mito_ai.ModelsRuntime.release(move runtime)
+        if opts.api_key is .Some(key) {
+            runtime.provider_api_keys.push((model.provider.clone(), key.clone()))
+        }
+        let effective = model.clone()
+        for (key, value) in opts.headers {
+            if value is .Some(header) {
+                effective.headers = marrow.mito_ai.merge_headers(effective.headers, [(key.clone(), header.clone())])
+            }
+        }
+        provide { marrow.sys.OpenSslTls, http.DnsLookup } {
+            runtime.classify_http(effective, ctx)
+        }
+    }
+
+    fn on_generate_images(
+        model: marrow.mito_ai.ImageModel,
+        ctx: marrow.mito_ai.ImagesContext,
+        opts: marrow.mito_ai.ImagesOptions
+    ) -> marrow.mito_ai.AssistantImages {
+        let runtime = marrow.mito_ai.ModelsRuntime.new_empty()
+        defer marrow.mito_ai.ModelsRuntime.release(move runtime)
+        provide { marrow.sys.OpenSslTls, http.DnsLookup } {
+            runtime.generate_images_http(model, ctx, opts)
+        }
+    }
+}
+
 priv fn strip_headers_classifier_json(m: marrow.mito_ai.ClassifierModel) -> str {
     let w = std.json.Writer.new()
     w.object { mut w =>
@@ -1754,6 +1867,7 @@ priv fn dispatch_models_global_call(
                 hdrs.push(("authorization", .Some("Bearer ${ak}")))
             }
             let call_opts = marrow.mito_ai.ClassifierCallOptions {
+                api_key: api_key.clone(),
                 headers: hdrs,
             }
             CodemodeSessionHooks.on_classify(model.clone(), ctx.clone(), call_opts)
@@ -2163,7 +2277,9 @@ priv fn execute_session_codemode_core(
             if route_mcp_on_host {
                 if req is .HostCall { call_id, ns, fn_name, args_json } {
                     let resolved_name = if ns.is_empty() { fn_name.clone() } else { "${ns}__${fn_name}" }
-                    if resolved_name.starts_with("mcp__") {
+                    if resolved_name.starts_with("mcp__") || is_mcp_resource_tool(resolved_name)
+                        || is_mcp_prompt_or_subscription_tool(resolved_name)
+                    {
                         host_items.push((cid_str.clone(), call_id, resolved_name, args_json.clone()))
                         routed_to_host = true
                     }
