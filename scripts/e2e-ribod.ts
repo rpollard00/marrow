@@ -1449,6 +1449,43 @@ async function main() {
       return `commitSeq=${st.commitSeq}`;
     });
 
+    await run("Plugin check reads gzip archives without PATH tools and refuses escaping members", async () => {
+      const path = join(tempRoot, "plugin.tgz");
+      const check = async (entry: string) => {
+        const archive = new Bun.Archive({ [entry]: "{}" }, { compress: "gzip" });
+        writeFileSync(path, await archive.bytes());
+        const result = runCli(bin, ["helper", "plugin-check", path, "--json"], { ...baseEnv, PATH: join(tempRoot, "no-tools") });
+        assert(result.status === 1, result.stderr);
+        return JSON.parse(result.stdout)[0];
+      };
+      const manifest = await check("package/plugin.json");
+      assert(manifest.path === "plugin.json" && manifest.text.includes("missing name"), JSON.stringify(manifest));
+      const unsafe = await check("package/../../outside");
+      assert(unsafe.path === path && unsafe.text.includes("ParentEscape"), JSON.stringify(unsafe));
+    });
+
+    await run("Guarded CLI stop refuses a replacement daemon and accepts its current PID", async () => {
+      const dir = join(tempRoot, "guarded");
+      const start = () => startDaemonWithReadyFd(bin, ["--dir", dir, "--home", fakeHome, "--port", "0"], baseEnv);
+      const stop = (pid: number) => runCli(bin, ["stop", "--dir", dir, "--expected-pid", String(pid)], baseEnv);
+      const first = await start();
+      try {
+        assert(stop(first.pid).status === 0 && await waitForExit(first.proc, 5000) === 0, "guarded stop failed");
+      } finally {
+        if (first.exitCode() === null) first.proc.kill();
+      }
+      const replacement = await start();
+      try {
+        const stale = stop(first.pid);
+        assert(stale.status !== 0 && stale.stderr.includes("identity"), stale.stderr);
+        const status = JSON.parse(await unixExchange(join(dir, "server.sock"), { kind: "status" }));
+        assert(status.pid === replacement.pid, "replacement was stopped");
+        assert(stop(replacement.pid).status === 0 && await waitForExit(replacement.proc, 5000) === 0, "replacement stop failed");
+      } finally {
+        if (replacement.exitCode() === null) replacement.proc.kill();
+      }
+    });
+
     await run("06. CLI list --json --dir lists running daemon", () => {
       const r = runCli(bin, ["list", "--json", "--dir", dataDir], baseEnv);
       assert(r.status === 0, `exit ${r.status}: ${r.stderr}`);
@@ -1878,6 +1915,49 @@ async function main() {
     const rowsOf = async (contract: ContractName, params: unknown) =>
       JSON.parse((await client!.hold(contract, params)).members.get(0)!).rows;
     let pendingRequest = "";
+    await run("Coding rail links and sharing recipients follow admitted sessions", async () => {
+      const rail = await pluginCall("layout.rail", { placeId: projectId, sharing: sessionA, query: "beta" });
+      const alpha = rail.rows.find((row: any) => row.workspace === sessionA);
+      assert(alpha?.url === `/w/${projectId}/${sessionA}` && alpha.style.includes("line-clamp"), JSON.stringify(rail));
+      assert(rail.recipients.join() === `agent/${sessionB}`, JSON.stringify(rail));
+      const all = await pluginCall("layout.rail", { placeId: projectId, sharing: sessionB, whole: true });
+      assert(all.recipients.join() === `agent/${sessionA}` && !all.rows[0].style.includes("line-clamp"), JSON.stringify(all));
+    });
+
+    await run("Nested workspace sheets share a history entry and remain local to their hold", async () => {
+      const sheet = (action: string, sheet?: string) => pluginCall("layout.sheet", { action, sheet, phone: true, placeId: projectId });
+      const first = await sheet("open", "share");
+      const nested = await sheet("open", "people");
+      assert(first.frame === "drawer" && first.index === 1 && nested.index === 1 && nested.sheets.length === 2, JSON.stringify(nested));
+      const other = await client!.holdRaw("things", 1, "0000000000000000", {});
+      const separate = JSON.parse((await client!.call(other.holdId, 0, { method: "layout.sheet", placeId: projectId }))!);
+      client!.release(other.holdId);
+      assert(separate.frame === "modal" && separate.sheets.length === 0, JSON.stringify(separate));
+      assert((await sheet("close")).sheets.join() === first.sheets.join(), "lost parent sheet");
+      assert((await sheet("close")).index === 0, "sheet history did not unwind");
+    });
+
+    await run("Shortcut resolution applies the Pi layer over declared defaults", async () => {
+      const path = join(dataDir, "keybindings.json");
+      const previous = existsSync(path) ? readFileSync(path) : undefined;
+      try {
+        writeFileSync(path, JSON.stringify({ "test.open": { remove: ["mod+o"], add: ["shift+mod+t"] } }));
+        const keys = await pluginCall("layout.keys", { command: "test.open", defaults: ["mod+o"] });
+        assert(keys.join() === "pi:mod+shift+t", JSON.stringify(keys));
+      } finally {
+        if (previous) writeFileSync(path, previous);
+        else rmSync(path, { force: true });
+      }
+    });
+
+    await run("Pane splits and closes preserve the remaining workspace tab", async () => {
+      const tree = JSON.stringify({ kind: "group", paneGroup: "main", active: "a", pending: null, tabs: ["a", "b"] });
+      const split = await pluginCall("layout.apply", { tree, kind: "split", paneGroup: "main", pane: "b", edge: "right" });
+      assert(split.kind === "split" && split.children.length === 2, JSON.stringify(split));
+      const closed = await pluginCall("layout.apply", { tree: JSON.stringify(split), kind: "close", pane: "b" });
+      assert(closed.kind === "group" && closed.tabs.join() === "a", JSON.stringify(closed));
+    });
+
     await run("29a. Peer receives a field delta on an independently bound workspace", async () => {
       const peer = await ChordWsClient.connect(daemon!.port, ownerToken);
       try {
@@ -2072,6 +2152,28 @@ async function main() {
       assert(preview.plugin === "test.folder" && preview.version === "1", JSON.stringify(preview));
       await pluginCall("control.install_ticket", { ticket: preview.ticket });
     });
+    await run("Concurrent ticket claims on independent WS connections install once and reject replay", async () => {
+      const peer = await ChordWsClient.connect(daemon!.port, ownerToken);
+      try {
+        await peer.hello();
+        const other = await peer.holdRaw("things", 1, "0000000000000000", {});
+        const { ticket } = await pluginCall("control.preview", { source });
+        const request = { method: "control.install_ticket", ticket };
+        const results = await Promise.allSettled([
+          client!.call(liveThings, 0, request),
+          peer.call(other.holdId, 0, request),
+        ]);
+        assert(results.filter(r => r.status === "fulfilled" && JSON.parse(r.value!).kind === "installed").length === 1, JSON.stringify(results));
+        assert(results.some(r => r.status === "rejected" && String(r.reason).includes("unknown ticket")), JSON.stringify(results));
+        const next = await pluginCall("control.preview", { source });
+        assert(next.ticket !== ticket, "preview revived spent ticket");
+        assert((await peer.callExpectError(other.holdId, 0, request)).includes("unknown ticket"), "old ticket replayed");
+        await pluginCall("control.install_ticket", { ticket: next.ticket });
+      } finally {
+        peer.close();
+      }
+    });
+
     await run("29i. Control status counts edited plugins and clears after apply", async () => {
       assert((await pluginCall("control.to_apply")).toApply === 0, "clean plugin");
       writeFileSync(join(source, "server.ts"), "export default 123;");
@@ -2096,6 +2198,30 @@ async function main() {
         assert(!JSON.stringify(report).includes("private-setting"), "config leaked kind value");
       } finally {
         rmSync(path, { force: true });
+      }
+    });
+    await run("Control keeps unmet package installs dirty until the installed lock agrees", async () => {
+      const manifest = join(source, "package.json");
+      const lock = join(source, "package-lock.json");
+      const modules = join(source, "node_modules");
+      const dependencies = { helper: "1.0.0" };
+      const packages = { "": { dependencies }, "node_modules/helper": { version: "1.0.0" } };
+      writeFileSync(manifest, JSON.stringify({ dependencies }));
+      writeFileSync(lock, JSON.stringify({ lockfileVersion: 3, packages }));
+      const control = await client!.hold("pi.control.plugins");
+      try {
+        const marks = JSON.parse(control.members.get(2)!);
+        assert(marks.install.includes("test.folder"), JSON.stringify(marks));
+        const denied = await client!.callExpectError(liveThings, 0, { method: "control.apply" });
+        assert(denied.includes("Install dependencies"), denied);
+        mkdirSync(modules);
+        writeFileSync(join(modules, ".package-lock.json"), JSON.stringify({ packages }));
+        assert((await pluginCall("control.apply")).applied === 1, "matching lock still refused");
+      } finally {
+        client!.release(control.holdId);
+        rmSync(modules, { recursive: true, force: true });
+        rmSync(lock, { force: true });
+        rmSync(manifest, { force: true });
       }
     });
     await run("Control separates external package restart marks from server failures", async () => {
@@ -2455,6 +2581,13 @@ async function main() {
         "post-abort reply",
       );
       return `run.kind=${termKind} aborted=${abortedReq.aborted} chunksSent=${chunksAtCancel}`;
+    });
+
+    await run("Transcript pagination resolves an entry anchor from committed messages", async () => {
+      const view = client!.getMember<{entries: {id: number}[]}>(convHoldA, 1);
+      const id = view.entries[0].id;
+      const page = JSON.parse((await client!.call(convHoldA, 1, { anchor: `entry:${id}`, limit: 1 }))!);
+      assert(page.items.length === 1 && page.items[0].id === id, JSON.stringify(page));
     });
 
     await run("37. Fork conversation from earlier user prompt (marrow.labs.turns)", async () => {

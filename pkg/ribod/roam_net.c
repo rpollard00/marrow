@@ -347,7 +347,7 @@ int32_t bp_roam_net_unix_connect(
     int32_t rc = fill_sockaddr_un(path, path_len, &addr);
     if (rc < 0) return rc;
 
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0) return -errno;
 
     socklen_t addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(addr.sun_path) + 1u);
@@ -371,11 +371,6 @@ int32_t bp_roam_net_unix_connect(
     if ((uint32_t)cred.uid != expected_uid) {
         close(fd);
         return -EACCES;
-    }
-
-    int flags = fcntl(fd, F_GETFL, 0);
-    if (flags >= 0) {
-        (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
     }
 
     *out_fd = fd;
