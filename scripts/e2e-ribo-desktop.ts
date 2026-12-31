@@ -2567,7 +2567,10 @@ addEventListener("keydown", e => {
       await withLivePage(ctx, async ({ ready, expect, events, display, desktop, key }) => {
         const hello = await expect("host Hello for the current page", e => e.message.kind === "host:hello");
         const route = await expect("initial route for the current page", e => e.message.kind === "route");
-        equal(ready.message.sequence, hello.message.sequence);
+        const lastValues = events.findLast(e => e.document === ready.document && e.order < ready.order &&
+          (e.message.kind === "host:hello" || e.message.kind === "host:values"));
+        ok(lastValues);
+        equal(ready.message.sequence, lastValues.message.sequence);
         equal(route.document, ready.document);
         ok(hello.order < ready.order && route.order < ready.order);
         equal(route.message.entry, "replace");
