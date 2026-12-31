@@ -2,10 +2,6 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <openssl/crypto.h>
-#include <openssl/evp.h>
-#include <openssl/hmac.h>
-#include <openssl/rand.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -38,202 +34,7 @@ static int32_t write_all_fd(int fd, const uint8_t *buf, uint64_t len) {
     return 0;
 }
 
-/* ============================================================================
- * 1. OpenSSL libcrypto AEAD (AES-256-GCM), HKDF-SHA256, CSPRNG, cleanse
- * ============================================================================ */
-
-int32_t bp_ra_aes256_gcm_encrypt(
-    const uint8_t *key, uint64_t key_len,
-    const uint8_t *nonce, uint64_t nonce_len,
-    const uint8_t *aad, uint64_t aad_len,
-    const uint8_t *pt, uint64_t pt_len,
-    uint8_t *out_ct, uint64_t out_ct_cap,
-    uint8_t *out_tag, uint64_t out_tag_cap
-) {
-    if (!key || key_len != 32u || !nonce || nonce_len != 12u || !out_tag || out_tag_cap < 16u) {
-        return -EINVAL;
-    }
-    if (pt_len > 0 && (!pt || !out_ct || out_ct_cap < pt_len)) {
-        return -EINVAL;
-    }
-    if (aad_len > 0 && !aad) {
-        return -EINVAL;
-    }
-    if (pt_len > (uint64_t)INT32_MAX || aad_len > (uint64_t)INT32_MAX) {
-        return -EOVERFLOW;
-    }
-
-    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
-    if (!ctx) return -ENOMEM;
-
-    int rc = -EIO;
-    int len = 0;
-    int final_len = 0;
-    uint8_t empty = 0;
-
-    if (EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL) != 1) goto done;
-    if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, NULL) != 1) goto done;
-    if (EVP_EncryptInit_ex(ctx, NULL, NULL, key, nonce) != 1) goto done;
-
-    if (aad_len > 0) {
-        if (EVP_EncryptUpdate(ctx, NULL, &len, aad, (int)aad_len) != 1) goto done;
-    }
-    if (pt_len > 0) {
-        if (EVP_EncryptUpdate(ctx, out_ct, &len, pt, (int)pt_len) != 1) goto done;
-    } else {
-        if (EVP_EncryptUpdate(ctx, &empty, &len, &empty, 0) != 1) goto done;
-    }
-    uint8_t tail[16];
-    if (EVP_EncryptFinal_ex(ctx, tail, &final_len) != 1) goto done;
-    if ((uint64_t)len + (uint64_t)final_len != pt_len) goto done;
-    if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, out_tag) != 1) goto done;
-    OPENSSL_cleanse(tail, sizeof(tail));
-    rc = 0;
-
-done:
-    if (rc != 0 && out_ct && out_ct_cap > 0) {
-        OPENSSL_cleanse(out_ct, (size_t)(pt_len <= out_ct_cap ? pt_len : out_ct_cap));
-    }
-    EVP_CIPHER_CTX_free(ctx);
-    return rc;
-}
-
-int32_t bp_ra_aes256_gcm_decrypt(
-    const uint8_t *key, uint64_t key_len,
-    const uint8_t *nonce, uint64_t nonce_len,
-    const uint8_t *aad, uint64_t aad_len,
-    const uint8_t *ct, uint64_t ct_len,
-    const uint8_t *tag, uint64_t tag_len,
-    uint8_t *out_pt, uint64_t out_pt_cap
-) {
-    if (!key || key_len != 32u || !nonce || nonce_len != 12u || !tag || tag_len != 16u) {
-        return -EINVAL;
-    }
-    if (ct_len > 0 && (!ct || !out_pt || out_pt_cap < ct_len)) {
-        return -EINVAL;
-    }
-    if (aad_len > 0 && !aad) {
-        return -EINVAL;
-    }
-    if (ct_len > (uint64_t)INT32_MAX || aad_len > (uint64_t)INT32_MAX) {
-        return -EOVERFLOW;
-    }
-
-    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
-    if (!ctx) return -ENOMEM;
-
-    int rc = -EACCES;
-    int len = 0;
-    int final_len = 0;
-    uint8_t empty = 0;
-    uint8_t tag_copy[16];
-    memcpy(tag_copy, tag, 16);
-
-    if (EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL) != 1) goto done;
-    if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, NULL) != 1) goto done;
-    if (EVP_DecryptInit_ex(ctx, NULL, NULL, key, nonce) != 1) goto done;
-
-    if (aad_len > 0) {
-        if (EVP_DecryptUpdate(ctx, NULL, &len, aad, (int)aad_len) != 1) goto done;
-    }
-    if (ct_len > 0) {
-        if (EVP_DecryptUpdate(ctx, out_pt, &len, ct, (int)ct_len) != 1) goto done;
-    } else {
-        if (EVP_DecryptUpdate(ctx, &empty, &len, &empty, 0) != 1) goto done;
-    }
-    if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16, tag_copy) != 1) goto done;
-    uint8_t tail[16];
-    if (EVP_DecryptFinal_ex(ctx, tail, &final_len) != 1) {
-        OPENSSL_cleanse(tail, sizeof(tail));
-        goto done;
-    }
-    OPENSSL_cleanse(tail, sizeof(tail));
-    if ((uint64_t)len + (uint64_t)final_len != ct_len) goto done;
-    rc = 0;
-
-done:
-    OPENSSL_cleanse(tag_copy, sizeof(tag_copy));
-    if (rc != 0 && out_pt && out_pt_cap > 0) {
-        OPENSSL_cleanse(out_pt, (size_t)(ct_len <= out_pt_cap ? ct_len : out_pt_cap));
-    }
-    EVP_CIPHER_CTX_free(ctx);
-    return rc;
-}
-
-int32_t bp_ra_hkdf_sha256(
-    const uint8_t *salt, uint64_t salt_len,
-    const uint8_t *ikm, uint64_t ikm_len,
-    const uint8_t *info, uint64_t info_len,
-    uint8_t *out_okm, uint64_t out_len
-) {
-    if (!out_okm || out_len == 0 || out_len > 255u * 32u) return -EINVAL;
-    if (ikm_len > 0 && !ikm) return -EINVAL;
-    if (salt_len > 0 && !salt) return -EINVAL;
-    if (salt_len > (uint64_t)INT32_MAX) return -EINVAL;
-    if (info_len > 0 && !info) return -EINVAL;
-
-    uint8_t zero_salt[32];
-    memset(zero_salt, 0, sizeof(zero_salt));
-    const uint8_t *use_salt = (salt_len > 0) ? salt : zero_salt;
-    size_t use_salt_len = (salt_len > 0) ? (size_t)salt_len : sizeof(zero_salt);
-
-    uint8_t prk[32];
-    unsigned int prk_len = 0;
-    if (!HMAC(EVP_sha256(), use_salt, (int)use_salt_len, ikm ? ikm : zero_salt, (size_t)ikm_len, prk, &prk_len) || prk_len != 32u) {
-        OPENSSL_cleanse(prk, sizeof(prk));
-        return -EIO;
-    }
-
-    uint8_t t[32];
-    size_t t_len = 0;
-    uint64_t pos = 0;
-    uint8_t counter = 1;
-    int32_t rc = 0;
-
-    while (pos < out_len) {
-        size_t msg_len = t_len + (size_t)info_len + 1u;
-        uint8_t *msg = malloc(msg_len);
-        if (!msg) {
-            rc = -ENOMEM;
-            break;
-        }
-        if (t_len > 0) memcpy(msg, t, t_len);
-        if (info_len > 0) memcpy(msg + t_len, info, (size_t)info_len);
-        msg[t_len + (size_t)info_len] = counter;
-
-        unsigned int out_h = 0;
-        bool ok = HMAC(EVP_sha256(), prk, (int)prk_len, msg, msg_len, t, &out_h) != NULL && out_h == 32u;
-        OPENSSL_cleanse(msg, msg_len);
-        free(msg);
-        if (!ok) {
-            rc = -EIO;
-            break;
-        }
-        t_len = 32u;
-        size_t take = (out_len - pos < 32u) ? (size_t)(out_len - pos) : 32u;
-        memcpy(out_okm + pos, t, take);
-        pos += take;
-        counter++;
-    }
-
-    OPENSSL_cleanse(t, sizeof(t));
-    OPENSSL_cleanse(prk, sizeof(prk));
-    if (rc != 0) OPENSSL_cleanse(out_okm, (size_t)out_len);
-    return rc;
-}
-
-int32_t bp_ra_cleanse(uint8_t *buf, uint64_t len) {
-    if (buf && len > 0) {
-        OPENSSL_cleanse(buf, (size_t)len);
-    }
-    return 0;
-}
-
-/* ============================================================================
- * 2. POSIX filesystem custody helpers (O_NOFOLLOW, O_NONBLOCK, fstat, fsync)
- *    Never modifies process umask.
- * ============================================================================ */
-
+/* POSIX file custody. Never change the process umask. */
 uint32_t bp_ra_geteuid(void) {
     return (uint32_t)geteuid();
 }
@@ -421,7 +222,7 @@ int32_t bp_ra_read_key_file_posix(
         if (n < 0) {
             if (errno == EINTR) continue;
             int e = errno;
-            OPENSSL_cleanse(out_buf, (size_t)out_cap);
+            explicit_bzero(out_buf, (size_t)out_cap);
             close(file_fd);
             close(dir_fd);
             return -e;
@@ -589,7 +390,7 @@ int32_t bp_ra_copy_file_mode(
         if (n == 0) break;
         rc = write_all_fd(dfd, buf, (uint64_t)n);
     }
-    OPENSSL_cleanse(buf, sizeof(buf));
+    explicit_bzero(buf, sizeof(buf));
     if (rc == 0 && fsync(dfd) != 0) rc = -errno;
     close(sfd);
     if (close(dfd) != 0 && rc == 0) rc = -errno;
