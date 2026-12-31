@@ -1,0 +1,233 @@
+namespace marrow.ribo_chord
+
+pub enum KeyOperation {
+    Read
+    Initialize { source: u64, initial: fn(mut HostObjectTable, str, u64) -> Result<std.json.Value, str> }
+    Retire
+    Upgrade { version: u64, migrate: fn(std.json.Value) -> Result<std.json.Value, str> }
+}
+
+/// A cold lookup is valid for exactly one source attempt, reading attempt
+/// and reference. A rebind supersedes the ticket even on the same object.
+pub struct KeyRequest {
+    pub operation: KeyOperation = .Read
+    pub owner: str
+    pub name: str
+    pub reader: str
+    pub member: str
+    pub ref_id: u64
+    ticket: u64
+    provider: u64
+    consumer: u64
+    pending: bool = true
+    dirty: bool = false
+    retired: bool = false
+}
+
+fn HostObjectTable.reserve_key(
+    mut t: HostObjectTable, owner: str, name: str, reader: str, ref_id: u64, member: str
+) -> KeyRequest fails { R25Err } {
+    if t.closed { fail .Released { msg: "ended" } }
+    let provider = t.live_instance(owner) ?? fail .Released { msg: "provider not live" }
+    let idx = t.find_idx(reader) ?? fail .Released { msg: "ended" }
+    let ri = t.nodes[idx].find_ref_idx(ref_id) ?? fail .Released { msg: "ended" }
+    if !t.nodes[idx].refs[ri].active || t.nodes[idx].phase == .Ended { fail .Released { msg: "ended" } }
+    if t.nodes[idx].find_member_idx(member).is_none() { fail r25_invalid("unknown reader member") }
+    if t.nodes[idx].phase == .Parked { t.nodes[idx].phase = .Loading }
+    let request = KeyRequest {
+        owner: owner.clone(), name: name.clone(), reader: reader.clone(), ref_id, member: member.clone(),
+        ticket: t.next_pin, provider, consumer: t.nodes[idx].instance_id,
+    }
+    t.next_pin += 1u64
+    for i in 0..t.pins.len() {
+        if t.pins[i].reader == reader && t.pins[i].ref_id == ref_id && t.pins[i].member == member {
+            t.pins[i] = request.clone()
+            return move request
+        }
+    }
+    t.pins.push(request.clone())
+    move request
+}
+
+fn HostObjectTable.drop_pins(mut t: HostObjectTable, key: str, release: Option<u64>) {
+    if t.pins.is_empty() { return }
+    let pins = t.pins.clone()
+    t.pins.clear()
+    for pin in move pins {
+        if release is .Some(id) {
+            if pin.reader == key && pin.ref_id == id { continue }
+        } else if pin.owner == key || pin.reader == key {
+            if pin.owner == key && pin.reader != key && pin.pending && !t.closed {
+                let _ = t.park_on_dependency(pin.reader, key, "key source unavailable")
+            }
+            continue
+        }
+        t.pins.push(move pin)
+    }
+}
+
+priv fn HostObjectTable.discard_pin(mut t: HostObjectTable, ticket: u64) {
+    for i in 0..t.pins.len() {
+        if t.pins[i].ticket != ticket { continue }
+        let _ = (try t.pins.swap_remove(i)).ok()
+        return
+    }
+}
+
+fn HostRuntime.load_key(mut host: HostRuntime, request: KeyRequest)
+    needs { marrow.cyto_sqlite.SqlSys } fails { R25Err }
+{
+    if host.objects.closed { fail .Released { msg: "ended" } }
+    let result = try host.read_draft(request.owner, request.name)
+    host.complete_key(request, result)?
+}
+
+fn HostRuntime.complete_key(
+    mut host: HostRuntime, request: KeyRequest, read: Result<Option<(R25DocRecord, R25Loaded)>, R25Err>
+) needs { marrow.cyto_sqlite.SqlSys } fails { R25Err } {
+    if host.objects.closed { fail .Released { msg: "ended" } }
+    let pos = for i in 0..host.objects.pins.len() {
+        if host.objects.pins[i].ticket == request.ticket && host.objects.pins[i].pending { break i }
+    } else { fail .Released { msg: "ended" } }
+    errdefer host.objects.discard_pin(request.ticket)
+    let idx = host.objects.find_idx(request.reader) ?? fail .Released { msg: "ended" }
+    if host.objects.nodes[idx].instance_id != request.consumer || host.objects.live_instance(request.owner) != .Some(request.provider) {
+        fail .Released { msg: "ended" }
+    }
+    // A read on another connection may have taken its snapshot before a
+    // write completed. Only that key needs a new snapshot.
+    if host.objects.pins[pos].dirty {
+        host.objects.pins[pos].dirty = false
+        return host.load_key(request)?
+    }
+    let changed = false
+    let retired = false
+    let value: std.json.Value = match read {
+        .Ok(.Some((record, loaded))) => match request.operation {
+            .Read | .Initialize { .. } => loaded.value.clone()
+            .Retire => {
+                let _ = r25_commit_writes(mut host.store, [r25_retire_document(record.id, record.revision)])?
+                changed = true
+                retired = true
+                std.json.Value.Null
+            }
+            .Upgrade { version, migrate } if version > loaded.version => {
+                let upgraded = match migrate(loaded.value) {
+                    .Ok(v) => v.clone()
+                    .Err(reason) => {
+                        let _ = host.objects.fail_broken(request.owner, reason.clone())
+                        fail .Unavailable { msg: reason.clone() }
+                    }
+                }
+                let content = r25_base_content(version, "", upgraded)
+                let _ = r25_commit_writes(mut host.store, [r25_change_document(record.id, record.revision, content)])?
+                changed = true
+                move upgraded
+            }
+            .Upgrade { version, .. } if version < loaded.version => fail .Released { msg: "newer document version" }
+            .Upgrade { .. } => loaded.value.clone()
+        }
+        .Ok(.None) => {
+            if request.operation is .Initialize { source, initial } {
+                let owner = host.objects.find_idx(request.owner) ?? fail .Released { msg: "ended" }
+                let ri = host.objects.nodes[owner].find_ref_idx(source) ?? fail .Released { msg: "ended" }
+                if !host.objects.nodes[owner].refs[ri].active { fail .Released { msg: "ended" } }
+                // Save the display identity before calling code that can release the source.
+                let node = host.objects.nodes[owner]
+                let params = node.scope_params ?? node.params_key.clone()
+                let target = "${node.type_name}($params)"
+                let result = initial(mut host.objects, request.owner, source).clone()
+                if !host.objects.pins.any(|p| p.ticket == request.ticket && p.pending) {
+                    fail .Released { msg: "ended" }
+                }
+                match result {
+                    .Ok(v) => v.clone()
+                    .Err(reason) => {
+                        if host.objects.nodes[idx].phase == .Live {
+                            let _ = host.objects.publish_key(request, .Failed { error: reason.clone() })
+                        } else if host.objects.park_on_dependency(request.reader, request.owner, reason) {
+                            if host.objects.nodes[idx].failure is .Some(failure) {
+                                let updated = failure.clone()
+                                updated.message = "waiting for $target: $reason"
+                                host.objects.nodes[idx].failure = .Some(move updated)
+                            }
+                        }
+                        fail .Unavailable { msg: reason.clone() }
+                    }
+                }
+            } else {
+                retired = host.objects.pins[pos].retired
+                std.json.Value.Null
+            }
+        }
+        .Err(error) => {
+            let msg = r25_err_msg(error)
+            if host.objects.nodes[idx].phase == .Live {
+                let _ = host.objects.publish_key(request, .Failed { error: msg.clone() })
+            } else {
+                let _ = host.objects.park_on_dependency(request.reader, request.owner, msg)
+            }
+            fail error.clone()
+        }
+    }
+    // The initializer can release other references and reorder the pins.
+    for pin in mut host.objects.pins {
+        if pin.ticket == request.ticket { pin.pending = false; break }
+    }
+    let event = ReplicaEvent.Value { value: value.clone(), ops: [.Replace { value: move value }], retired }
+    let published = host.objects.publish_key(request, event.clone())
+    if changed { host.objects.adopt_key(request.owner, request.name, event, .Some(request.ticket)) }
+    if !published { fail .Released { msg: "ended" } }
+    if host.objects.nodes[idx].phase == .Loading {
+        let _ = host.objects.activate_live(request.reader, 0u64, 0u64)
+    }
+}
+
+priv fn HostObjectTable.publish_key(mut t: HostObjectTable, request: KeyRequest, move event: ReplicaEvent) -> bool {
+    let .Ok(tx) = t.begin_tx(request.reader) else { return false }
+    if tx.instance_id != request.consumer { return false }
+    tx.incoming.push((request.member.clone(), move event))
+    t.commit_tx(mut tx).is_ok()
+}
+
+fn HostObjectTable.adopt_document(mut t: HostObjectTable, owner: str, name: str, value: std.json.Value) {
+    t.adopt_key(owner, name, .Value { value: value.clone(), ops: [.Replace { value: value.clone() }], retired: false }, .None)
+}
+
+priv fn HostObjectTable.adopt_key(
+    mut t: HostObjectTable, owner: str, name: str, event: ReplicaEvent, except: Option<u64>
+) {
+    let subscribers: Vec<KeyRequest> = []
+    for pin in mut t.pins {
+        if pin.owner != owner || pin.name != name || except == .Some(pin.ticket) { continue }
+        if pin.pending {
+            pin.dirty = true
+            pin.retired = event is .Value { retired: true, .. }
+        } else {
+            subscribers.push(pin.clone())
+        }
+    }
+    for pin in subscribers {
+        if !t.pins.any(|active| active.ticket == pin.ticket) { continue }
+        let _ = t.publish_key(pin, event.clone())
+    }
+}
+
+// A watched document outlives its old attempt, so an already admitted
+// commit can update its last value before the successor becomes live.
+fn HostObjectTable.restart_pins(mut t: HostObjectTable, key: str, successor: u64) {
+    if t.pins.is_empty() { return }
+    let pins = t.pins.clone()
+    t.pins.clear()
+    for pin in move pins {
+        if pin.pending && (pin.owner == key || pin.reader == key) { continue }
+        if pin.reader == key {
+            let idx = t.find_idx(key) ?? continue
+            let ri = t.nodes[idx].find_ref_idx(pin.ref_id) ?? continue
+            if !t.nodes[idx].refs[ri].active { continue }
+            pin.consumer = successor
+        }
+        if pin.owner == key { pin.provider = successor }
+        t.pins.push(move pin)
+    }
+}

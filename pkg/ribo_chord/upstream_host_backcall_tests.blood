@@ -1,0 +1,142 @@
+namespace marrow.ribo_chord
+
+priv fn backcall_facet(kind: str, name: str, code: str, version: u64) -> StagingPlugin {
+    let plugin = StagingPlugin.new(name, code)
+    plugin.kind = kind.clone()
+    plugin.add_serve(name, version, kind, "params_empty")
+    move plugin
+}
+
+priv fn backcall_host(kind: str, name: str) -> HostObjectTable fails { ChordError } {
+    let table = HostObjectTable.new(100u64)
+    let stage = HostStagingRuntime.new(true)
+    let report = stage.reload([backcall_facet(kind, name, "v1", 1u64)], [])
+    assert report.failed.is_empty()
+    table.apply_facets(stage, report.plugins)
+    let _ = table.get_object(name, "", true, "worker", 1u64, 0u64, 0u64)?
+    assert table.activate_live("$name:", 0u64, 0u64)
+    move table
+}
+
+priv fn replacement(plugin: StagingPlugin) -> (HostStagingRuntime, StagingPluginDiff) {
+    let stage = HostStagingRuntime.new(true)
+    let name = plugin.name.clone()
+    stage.load([backcall_facet(plugin.kind, name, "v1", 1u64)])
+    let report = stage.reload([plugin.clone()], [])
+    assert report.failed.is_empty()
+    (move stage, report.plugins.clone())
+}
+
+priv fn reload_side(mut table: HostObjectTable, plugin: StagingPlugin) {
+    let (stage, diff) = replacement(plugin)
+    table.apply_facets(stage, diff)
+}
+
+priv fn fork_reload(
+    mut provider: HostObjectTable, mut dependent: HostObjectTable, next: StagingPlugin, ping: StagingPlugin
+) needs { std.tasks.Tasks } {
+    let result = scope {
+        let pending = fork { replacement(ping) }
+        reload_side(mut provider, next)
+        std.tasks.Task.join(move pending)
+    }
+    let .Ok((stage, diff)) = result else { assert false; return }
+    dependent.apply_facets(stage, diff)
+}
+
+priv fn route_method(mut t: HostObjectTable, key: str, frame: WireFrame) -> MethodTurn fails { ChordError } {
+    let bytes = encode_wire_envelope(WireEnvelope.plain(frame.clone()))?
+    let decoded = decode_wire_envelope(bytes.view_of())?
+    let .Call { hold, old, .. } = decoded.frame else { fail .Protocol { msg: "expected call" } }
+    t.enter_method(key, hold, old) ?? fail .Protocol { msg: "method blocked" }
+}
+
+priv fn backcall(side: str, version: u64, order: str) -> str needs { std.tasks.Tasks } fails { ChordError } {
+    let other = if side == "server" { "worker" } else { "server" }
+    let provider = backcall_host(side, "provider")?
+    let dependent = backcall_host(other, "dependent")?
+    dependent.observe_service(side, "provider", 1u64)
+    let work = provider.enter_method("provider:", 1u64, false) ?? fail .Protocol { msg: "work" }
+    let next = backcall_facet(side, "provider", "v2", version)
+    let ping = backcall_facet(other, "dependent", "v2", 1u64)
+    ping.add_need_at("provider", version, side)
+    if order == "dependent first" {
+        reload_side(mut dependent, ping)
+        assert dependent.nodes[0].waiting_for_prev_close && provider.nodes[0].phase == .Live
+        reload_side(mut provider, next)
+    } else { fork_reload(mut provider, mut dependent, next, ping) }
+    assert provider.enter_method("provider:", 1u64, false).is_none()
+    let (late, _, _) = provider.get_object("provider", "", true, "late", version, 0u64, 0u64)?
+    assert provider.enter_method("provider:", late, true).is_none()
+    let request = provider.forward_method(work, 0u64, 1u64, 0u64, .None)
+    let middle = route_method(mut dependent, "dependent:", request)?
+    let reply = dependent.forward_method(middle, 0u64, 1u64, 1u64, .None)
+    let back = route_method(mut provider, "provider:", reply)?
+    assert back.instance == work.instance && provider.nodes[0].old_instance_calls == 2u64
+    assert provider.nodes[0].retry_pass_count == 0u64 && dependent.nodes[0].retry_pass_count == 0u64
+    let answer = "${work.code} work -> ${middle.code} ping -> ${back.code} x"
+    provider.leave_method(back)
+    dependent.leave_method(middle)
+    assert provider.nodes[0].old_instance_calls == 1u64
+    provider.leave_method(work)
+    assert provider.nodes[0].phase == .Live && provider.nodes[0].code == "v2"
+    dependent.observe_service(side, "provider", version)
+    assert dependent.nodes[0].phase == .Live && dependent.nodes[0].code == "v2"
+    assert provider.nodes[0].old_instance_calls == 0u64 && dependent.nodes[0].old_instance_calls == 0u64
+    answer
+}
+
+test "wire back-call [#17420] worker uses the server's draining provider" {
+    provide { std.tasks.PoolTasks } {
+        assert backcall("server", 1u64, "parallel")? == "v1 work -> v2 ping -> v1 x"
+    }
+}
+
+test "wire back-call [#17421] server uses the worker's draining provider" {
+    provide { std.tasks.PoolTasks } {
+        assert backcall("worker", 1u64, "parallel")? == "v1 work -> v2 ping -> v1 x"
+    }
+}
+
+test "wire back-call [#17422] a raised provider version keeps the dependent's old attempt open" {
+    provide { std.tasks.PoolTasks } {
+        for side in ["server", "worker"] {
+            assert backcall(side, 2u64, "parallel")? == "v1 work -> v1 ping -> v1 x"
+        }
+    }
+}
+
+test "wire back-call [#17423] dependent-first rollout waits out the provider version refusal" {
+    provide { std.tasks.PoolTasks } {
+        for side in ["server", "worker"] {
+            assert backcall(side, 2u64, "dependent first")? == "v1 work -> v1 ping -> v1 x"
+        }
+    }
+}
+
+test "rollout publishes only the service version that a loaded worker can enter" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let h = HostRuntime.open(":memory:", false, [], ["server", "worker"], 100u64)?
+        defer h.close()
+        h.facets.push(backcall_facet("server", "dependent", "first", 1u64))
+        h.facets.push(backcall_facet("worker", "provider", "one", 1u64))
+        let _ = h.discover(.None)?
+        assert !h.plugins.load_host("worker1", "worker", [], []).rejected
+        let _ = h.plugins.peers[0].objects.get_object("provider", "", true, "server", 1u64, 0u64, 0u64)?
+        assert h.plugins.peers[0].objects.activate_live("provider:", 0u64, 0u64)
+        let _ = h.objects.get_object("dependent", "", true, "guest", 1u64, 0u64, 0u64)?
+        assert h.objects.activate_live("dependent:", 0u64, 0u64)
+        let .Some(turn) = h.plugins.peers[0].objects.enter_method("provider:", 1u64, false) else { assert false; return }
+        assert turn.code == "one"
+        h.facets[0] = backcall_facet("server", "dependent", "second", 1u64)
+        h.facets[0].add_need_at("provider", 2u64, "worker")
+        h.facets[1] = backcall_facet("worker", "provider", "two", 2u64)
+        let _ = h.discover(.None)?
+        assert h.objects.nodes[0].code == "first" && h.objects.nodes[0].waiting_for_prev_close
+        assert h.objects.services.lookup(("worker", "provider")) == .Some(1u64)
+        h.plugins.peers[0].objects.leave_method(turn)
+        h.sync_services()
+        assert h.objects.nodes[0].code == "second" && h.objects.nodes[0].phase == .Live
+        assert h.objects.services.lookup(("worker", "provider")) == .Some(2u64)
+    }
+}

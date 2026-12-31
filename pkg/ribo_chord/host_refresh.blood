@@ -21,7 +21,7 @@ pub fn HostScope.key(scope: HostScope) -> str {
 pub fn HostScope.open(
     scope: HostScope, mut table: HostObjectTable, version: u64, now_ms: u64
 ) -> (u64, u64, bool) fails { ChordError } {
-    table.get_object(scope.type_name, scope.args(), false, scope.caller, version, 0u64, now_ms)?
+    scope.open_for(mut table, version, now_ms, .None)?
 }
 
 pub fn HostScope.query(
@@ -36,4 +36,200 @@ pub fn HostScope.open_window(
     let host = OrderedListHost.new(scope.key())
     let id = host.open_window(scope.key(), member, page_size, false, order, .None, .None, .None, .None)
     (move host, id)
+}
+
+pub struct HostRoute {
+    pub link: u64
+    pub address: str
+    pub params: str
+    pub fingerprint: str
+}
+
+fn HostScope.open_for(
+    scope: HostScope, mut t: HostObjectTable, version: u64, now_ms: u64, context: Option<u64>
+) -> (u64, u64, bool) fails { ChordError } {
+    if context is .Some(id) {
+        if id >= t.contexts.calls.len() { fail .InvalidOp { msg: "unknown call context" } }
+        let call = t.contexts.calls[ctx_target_call(t.contexts, id)]
+        if call.settled || call.is_aborted { fail .InvalidOp { msg: "released" } }
+    }
+    let .Some(route) = t.routes.lookup(scope.type_name) else {
+        let opened = t.get_object(scope.type_name, scope.args(), false, scope.caller, version, 0u64, now_ms)?
+        if t.find_idx(scope.key()) is .Some(idx) {
+            if opened.2 { t.nodes[idx].scope_params = .Some(scope.params_key.clone()) }
+            if t.nodes[idx].phase == .Live { t.publish_references(idx) }
+        }
+        if opened.2 && t.contexts.recording && t.find_idx(scope.key()) is .Some(idx) {
+            let trigger: Option<u64> = match context { .Some(id) => t.contexts.calls[id].trace_span, .None => .None }
+            t.trace_attempt(idx, trigger)
+            if t.nodes[idx].activation is .Some(span) { t.contexts.spans[span].object = "${scope.type_name}(${scope.params_key})" }
+        }
+        return opened
+    }
+    let principal = t.contexts.host_principal_kind.clone()
+    let incarnation = t.contexts.host_incarnation.clone()
+    if context is .Some(id) {
+        let call = t.contexts.calls[ctx_target_call(t.contexts, id)]
+        principal = call.principal_kind.clone()
+        incarnation = call.incarnation.clone()
+    } else if t.opening is .Some(key) && t.find_idx(key) is .Some(idx) {
+        if !t.local_types.contains(t.nodes[idx].type_name) {
+            for binding in t.nodes[idx].refs {
+                if binding.active { principal = binding.caller_key.clone(); break }
+            }
+        }
+    }
+    let actor = t.principals.lookup(principal) ?? r25_jobj([("kind", r25_str(principal))]).encode()
+    let identity: Vec<str> = [principal.clone(), incarnation.clone(), scope.params_key.clone()]
+    let args = if principal == scope.caller && incarnation == t.contexts.host_incarnation {
+        scope.args()
+    } else { std.json.encode(identity) }
+    let (hold, instance, created) = t.get_object(scope.type_name, args, false, principal, version, 0u64, now_ms)?
+    let frame = WireFrame.Hold {
+        hold, contract_type: scope.type_name.clone(), version, fingerprint: route.fingerprint.clone(),
+        params: Part.from_str(scope.params_key, false), address_kind: route.address.clone(),
+        address_params_json: route.params.clone(), principal_json: .Some(move actor), incarnation: .Some(move incarnation),
+        chain: [], limit: .None, follows: .None, rebind: false,
+    }
+    t.route_holds.insert(hold, (route.link, scope.key(), obj_identity_key(scope.type_name, args)))
+    t.outbound.push(RelayForward { target_link: route.link, env: WireEnvelope.plain(move frame) })
+    (hold, instance, created)
+}
+
+fn HostObjectTable.release_route(mut table: HostObjectTable, hold: u64) {
+    let .Some((link, _, _)) = table.route_holds.remove(hold) else { return }
+    let _ = table.route_replicas.remove(hold)
+    table.outbound.push(RelayForward { target_link: link, env: WireEnvelope.plain(.Release { hold }) })
+}
+
+/// Drain routed holds, releases and acknowledgments in the order they were queued.
+pub fn HostObjectTable.drain_outbound(mut t: HostObjectTable) -> Vec<RelayForward> {
+    std.mem.replace(mut t.outbound, [])
+}
+
+/// Dispatch a decoded envelope on a host link. A link can both relay traffic
+/// for a downstream origin and carry this host's own holds.
+/// Use the caller-owned flow for this downstream and send the returned actions in order.
+pub fn HostRuntime.dispatch_link(
+    mut h: HostRuntime, mut router: RelayRouter, mut flow: OriginFlow,
+    link: u64, hold_worker: u64, move env: WireEnvelope, max_part_bytes: u64
+) -> Vec<RelayDelivery> fails { ChordError } {
+    let actions: Vec<RelayDelivery> = match env.frame {
+        .Hold { .. } | .Call { .. } | .Follow { .. } | .Retry { .. } | .Release { .. } | .Ack { .. } =>
+            router.dispatch_downstream(mut flow, link, hold_worker, move env)?
+        _ if env.origin.is_some() => router.dispatch_upstream(mut flow, link, move env)
+        _ => {
+            h.receive_routed(link, env, max_part_bytes)?
+            []
+        }
+    }
+    for frame in move h.objects.drain_outbound() { actions.push(.Forward { frame: move frame }) }
+    move actions
+}
+
+priv fn HostRuntime.receive_routed(
+    mut h: HostRuntime, link: u64, env: WireEnvelope, max_part_bytes: u64
+) fails { ChordError } {
+    if h.objects.closed { return }
+    let configured = h.objects.routes.keys_view().any(|name| h.objects.routes.lookup(name) is .Some(route) && route.link == link)
+    let held = h.objects.route_holds.keys_view().any(|id| h.objects.route_holds.lookup(id) is .Some((owner, _, _)) && owner == link)
+    if !configured && !held { return }
+    match env.frame {
+        .Bound { holds } => {
+            for bound in holds { h.receive_route_bound(link, bound, max_part_bytes)? }
+        }
+        .State { holds } => {
+            for state in holds { h.receive_route_state(link, state, max_part_bytes)? }
+        }
+        _ => return
+    }
+    h.objects.outbound.push(RelayForward { target_link: link, env: WireEnvelope.plain(.Ack { events: .None }) })
+}
+
+priv fn HostRuntime.route_members(h: HostRuntime, link: u64, hold: u64) -> Option<Vec<str>> {
+    let (expected, _, key) = h.objects.route_holds.lookup(hold) ?? return .None
+    if link != expected { return .None }
+    let idx = h.objects.find_idx(key) ?? return .None
+    let contract = h.contracts.lookup(h.objects.nodes[idx].type_name) ?? return .None
+    .Some(member_order_view(contract).state)
+}
+
+priv fn HostRuntime.receive_route_bound(
+    mut h: HostRuntime, link: u64, bound: BoundEntry, limit: u64
+) fails { ChordError } {
+    let names = h.route_members(link, bound.hold) ?? return
+    let replicas: Map<u64, Replica> = Map.new()
+    let incoming: Vec<(str, ReplicaEvent)> = []
+    for member in bound.members {
+        let name = names.get_cloned(member.member) ?? continue
+        let text = member.value.into_str(limit)?
+        let .Ok(value) = try std.json.Value.parse(text) else { fail .Protocol { msg: "invalid routed snapshot" } }
+        replicas.insert(member.member, Replica.from_value(value))
+        incoming.push((move name, .Value { value: move value, ops: [], retired: false }))
+    }
+    for failure in bound.failed {
+        let name = names.get_cloned(failure.member) ?? continue
+        let replica = replicas.lookup(failure.member) ?? Replica.empty()
+        if replica.fail(failure.error_json) is .Some(event) { incoming.push((move name, move event)) }
+        replicas.insert(failure.member, move replica)
+    }
+    if h.objects.accept_route_members(link, bound.hold, move incoming) && h.objects.route_holds.contains(bound.hold) {
+        h.objects.route_replicas.insert(bound.hold, move replicas)
+    }
+}
+
+priv fn HostRuntime.receive_route_state(
+    mut h: HostRuntime, link: u64, state: StateEntry, limit: u64
+) fails { ChordError } {
+    let names = h.route_members(link, state.hold) ?? return
+    let replicas = h.objects.route_replicas.lookup(state.hold) ?? return
+    let incoming: Vec<(str, ReplicaEvent)> = []
+    for member in state.members {
+        let name = names.get_cloned(member.member) ?? continue
+        let replica = replicas.lookup(member.member) ?? Replica.empty()
+        let event = replica.decode_and_adopt(member.ops.into_str(limit)?, state.retired.contains(member.member))?
+        replicas.insert(member.member, move replica)
+        incoming.push((move name, move event))
+    }
+    for member in state.retired {
+        if state.members.any(|update| update.member == member) { continue }
+        let name = names.get_cloned(member) ?? continue
+        let replica = replicas.lookup(member) ?? continue
+        if replica.retire_alone() is .Some(event) { incoming.push((move name, move event)) }
+        replicas.insert(member, move replica)
+    }
+    for failure in state.failed {
+        let name = names.get_cloned(failure.member) ?? continue
+        let replica = replicas.lookup(failure.member) ?? Replica.empty()
+        if replica.fail(failure.error_json) is .Some(event) { incoming.push((move name, move event)) }
+        replicas.insert(failure.member, move replica)
+    }
+    if h.objects.accept_route_members(link, state.hold, move incoming) && h.objects.route_holds.contains(state.hold) {
+        h.objects.route_replicas.insert(state.hold, move replicas)
+    }
+}
+
+/// A relay can reuse hold numbers across links. Apply one accepted object's
+/// updates together, and expose the snapshot only after all its members arrive.
+fn HostObjectTable.accept_route_members(
+    mut t: HostObjectTable, link: u64, hold: u64, move incoming: Vec<(str, ReplicaEvent)>
+) -> bool {
+    let (expected, _, key) = t.route_holds.lookup(hold) ?? return false
+    if link != expected || t.computing || t.closed { return false }
+    let idx = t.find_idx(key) ?? return false
+    let ri = t.nodes[idx].find_ref_idx(hold) ?? return false
+    if !t.nodes[idx].refs[ri].active { return false }
+    let .Ok(tx) = t.begin_tx(key) else { return false }
+    for (name, event) in move incoming {
+        if t.nodes[idx].refs[ri].denied.contains(name) { continue }
+        if t.nodes[idx].find_member_idx(name).is_none() {
+            if !t.declare_member(key, name, .Null) { return false }
+            let mi = t.nodes[idx].members.len() - 1u64
+            t.nodes[idx].members[mi].has_value = false
+        }
+        tx.incoming.push((move name, move event))
+    }
+    if !tx.incoming.is_empty() && t.commit_tx(mut tx).is_err() { return false }
+    if t.nodes[idx].phase == .Loading { let _ = t.activate_live(key, 0u64, 0u64) }
+    true
 }
