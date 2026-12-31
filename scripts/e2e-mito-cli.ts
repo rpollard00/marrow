@@ -1827,5 +1827,346 @@ await cliScenario("[#21572] JSON print mode streams session_start entries for st
   assert.deepEqual(markers.map(({ entry }) => [entry.type, entry.data]), [["custom", "startup"], ["custom", "new"]]);
 });
 
+function codemodeDetails(result: ToolEnd): { calls: { name: string }[]; fullOutputPath?: string } {
+  return (result.result as ToolEnd["result"] & {
+    details: { calls: { name: string }[]; fullOutputPath?: string };
+  }).details;
+}
+
+function assertSavedPng(label: string, root: string) {
+  const path = /^\[Image saved to (\S+\.png) \(image\/png, \d+B\)\]$/.exec(label)?.[1];
+  assert(path && path.startsWith(root + "/"), label);
+  assert.equal(readFileSync(path).toString("base64"), tinyPng);
+}
+
+await cliScenario("[#21363] codemode failures preserve partial output, console logs and completed calls", async (fixture) => {
+  extend(fixture, `
+    export default function(pi) {
+      pi.registerTool({
+        name: "echo", label: "Echo", description: "Echo text",
+        parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+        execute: async (_id, args) => ({ content: [{ type: "text", text: args.text }] }),
+      });
+    }
+  `);
+  const result = await runScript(fixture, 'text("partial");\nconsole.log("log");\nawait tools.echo({ text: "x" });\nthrow new Error("boom");', "codemode,echo");
+  const output = scriptOutput(result, true);
+  assert.match(output, /^partial\n<console_output>\nlog\n<\/console_output>\nScript error:\nError: boom\n/);
+  assert.match(output, /codemode\.js:4/);
+  assert(output.includes("Tool calls made before the failure (they are not undone): echo (ok)"));
+  assert.deepEqual(codemodeDetails(result).calls.map(({ name }) => name), ["echo"]);
+});
+
+await cliScenario("[#21366] codemode truncates text, spills full output and preserves the image", async (fixture) => {
+  const result = await runScript(fixture,
+    `// @options: {"max_output_tokens": 30}\nfor (let i = 0; i < 100; i++) text("row " + i);\nimage("data:image/png;base64,${tinyPng}");`);
+  const path = codemodeDetails(result).fullOutputPath;
+  assert(path && path.startsWith(fixture.root + "/"));
+  const output = scriptOutput(result);
+  assert.match(output, /^Warning: truncated output/);
+  assert(output.includes("row 0\n"));
+  assert(output.includes("tokens truncated"));
+  assert(output.includes("row 99\n"));
+  assert(!output.includes("row 50\n"));
+  assert(output.includes(`[Full output: ${path} (read with offset/limit)]`));
+  assertSavedPng(output.split("\n").at(-2)!, fixture.root);
+  assert.deepEqual(result.result.content.at(-1), { type: "image", data: tinyPng, mimeType: "image/png" });
+  assert.equal(readFileSync(path, "utf8"),
+    Array.from({ length: 100 }, (_, i) => `==> text ${i + 1}/100 <==\nrow ${i}`).join("\n"));
+  const small = await runScript(fixture, "return { ok: true };");
+  assert.equal(codemodeDetails(small).fullOutputPath, undefined);
+});
+
+await cliScenario("[#21367] codemode formats 100,000 output items within the upstream time bound", async (fixture) => {
+  const start = performance.now();
+  const result = await runScript(fixture, 'for (let i = 0; i < 100000; i++) text("");');
+  const elapsed = performance.now() - start;
+  assert(scriptOutput(result).includes("==> text 100000/100000 <=="));
+  assert(elapsed < 5000, `output formatting took ${elapsed} ms including CLI startup`);
+});
+
+await cliScenario("[#21425] codemode-only MCP tools are callable by scripts and hidden from model declarations", async (fixture) => {
+  await withDocs(fixture, { exposure: "codemode" }, async ({ calls }) => {
+    mockTurns(fixture, scriptCall(`
+      const [a, b] = await Promise.allSettled([
+        tools.mcp__docs__search({ query: "mcp" }),
+        tools.mcp__docs__search({ query: "pi" }),
+      ]);
+      const failure = await tools.mcp__docs__fail({});
+      const shot = await tools.mcp__docs__shot({});
+      image(shot.content[0]);
+      text(JSON.stringify({
+        hits: [...a.value.structuredContent.hits, ...b.value.structuredContent.hits],
+        failed: failure.isError,
+        failure: failure.content[0].text,
+        found: ALL_TOOLS.filter((tool) => tool.name.includes("search")).map((tool) => tool.name),
+        callable: ALL_TOOLS.map((tool) => tool.name),
+      }));
+    `), "done");
+    const { tools: results } = await runToolJson(fixture, ["--no-builtin-tools", "--no-session"], "search the docs");
+    assert.equal(results.length, 1);
+    const [result] = results;
+    const tools = wireTools(modelRequest(fixture, 0));
+    assert.deepEqual(tools.map(({ name }) => name), ["codemode"]);
+    assert.doesNotMatch(tools[0].description, /mcp__docs|Shared MCP Types:/);
+    assert.equal(result.isError, false);
+    assert.equal(result.result.content.length, 4);
+    const [header, saved, imageBlock, textBlock] = result.result.content;
+    assert.match(header.text!, /^Script completed\nWall time \d+\.\d seconds\nOutput:\n$/);
+    assertSavedPng(saved.text!, fixture.root);
+    assert.deepEqual(imageBlock, { type: "image", data: tinyPng, mimeType: "image/png" });
+    const { callable, ...details } = JSON.parse(textBlock.text!);
+    assert.deepEqual(callable.slice().sort(), [searchTool, failTool, shotTool].sort());
+    assert.deepEqual(details, {
+      hits: ["mcp guide", "mcp faq", "pi guide", "pi faq"],
+      failed: true, failure: "server exploded", found: [searchTool],
+    });
+    assert.deepEqual(calls, ['search:{"query":"mcp"}', 'search:{"query":"pi"}', "fail:{}", "shot:{}"]);
+  });
+});
+
+function addFixtureModels(fixture: CliFixture, ...models: Frame[]) {
+  const path = join(fixture.agentDir, "models.json");
+  const catalog = JSON.parse(readFileSync(path, "utf8"));
+  const initial = catalog.providers["cli-test"].models[0];
+  Object.assign(initial, models[0]);
+  for (const model of models.slice(1)) catalog.providers["cli-test"].models.push({ ...initial, ...model });
+  writeFileSync(path, JSON.stringify(catalog));
+}
+
+await cliScenario("[#21476] model switching applies the per-model override and restores the global default", async (fixture) => {
+  addFixtureModels(fixture, {}, { id: "second" });
+  updateSettings(fixture, { defaultThinkingLevel: "medium", modelThinkingLevels: { "cli-test/second": "low" } });
+  await withParityRpc(fixture, async (rpc) => {
+    await rpc.command("set_thinking_level", { level: "high" });
+    assert.equal((await rpc.command<{ thinkingLevel: string }>("get_state")).thinkingLevel, "high");
+    await rpc.command("set_model", { provider: "cli-test", modelId: "second" });
+    assert.equal((await rpc.command<{ thinkingLevel: string }>("get_state")).thinkingLevel, "low");
+    await rpc.command("set_model", { provider: "cli-test", modelId: "fixture" });
+    assert.equal((await rpc.command<{ thinkingLevel: string }>("get_state")).thinkingLevel, "medium");
+  });
+});
+
+await cliScenario("[#21477] model switching retains session thinking without a configured default", async (fixture) => {
+  addFixtureModels(fixture, {}, { id: "second" });
+  await withParityRpc(fixture, async (rpc) => {
+    await rpc.command("set_thinking_level", { level: "high" });
+    await rpc.command("set_model", { provider: "cli-test", modelId: "second" });
+    assert.equal((await rpc.command<{ thinkingLevel: string }>("get_state")).thinkingLevel, "high");
+  });
+});
+
+await cliScenario("[#21478] a per-model thinking override takes priority over the global default", async (fixture) => {
+  addFixtureModels(fixture, { reasoning: false }, { id: "second", reasoning: true });
+  updateSettings(fixture, { defaultThinkingLevel: "high", modelThinkingLevels: { "cli-test/second": "minimal" } });
+  await withParityRpc(fixture, async (rpc) => {
+    await rpc.command("set_model", { provider: "cli-test", modelId: "second" });
+    assert.equal((await rpc.command<{ thinkingLevel: string }>("get_state")).thinkingLevel, "minimal");
+  });
+});
+
+await cliScenario("models without reasoning clamp thinking to off and cannot cycle", async (fixture) => {
+  addFixtureModels(fixture, { reasoning: false });
+  await withParityRpc(fixture, async (rpc) => {
+    await rpc.command("set_thinking_level", { level: "high" });
+    assert.equal((await rpc.command<{ thinkingLevel: string }>("get_state")).thinkingLevel, "off");
+    assert.equal(await rpc.command("cycle_thinking_level"), null);
+  });
+});
+
+await cliScenario("thinking cycles through xhigh and max before wrapping to off", async (fixture) => {
+  addFixtureModels(fixture, { thinkingLevelMap: { xhigh: "xhigh", max: "max" } });
+  await withParityRpc(fixture, async (rpc) => {
+    assert.deepEqual((await rpc.command<{ levels: string[] }>("get_available_thinking_levels")).levels,
+      ["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+    await rpc.command("set_thinking_level", { level: "high" });
+    for (const level of ["xhigh", "max", "off"]) {
+      assert.equal((await rpc.command<{ level: string }>("cycle_thinking_level")).level, level);
+    }
+  });
+});
+
+async function withModelEndpoint(
+  fixture: CliFixture,
+  model: Frame,
+  respond: (request: Request) => Response,
+  test: (requests: string[]) => Promise<void>,
+) {
+  const requests: string[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch(request) {
+      requests.push(new URL(request.url).pathname);
+      return respond(request);
+    },
+  });
+  try {
+    const path = join(fixture.agentDir, "models.json");
+    const catalog = JSON.parse(readFileSync(path, "utf8"));
+    catalog.providers.scorer = {
+      baseUrl: server.url.origin + "/v1", apiKey: "scorer-fixture-key",
+      models: [{ id: "test", name: "Scorer fixture", input: ["text"], ...model }],
+    };
+    writeFileSync(path, JSON.stringify(catalog));
+    await test(requests);
+  } finally {
+    await server.stop(true);
+  }
+}
+
+await cliScenario("[#12773] classifier option errors retain the decoded choice and score counts without HTTP requests", async (fixture) => {
+  await withModelEndpoint(fixture, { type: "classifier", api: "llama-cpp-classify" },
+    () => new Response(null, { status: 500 }), async (requests) => {
+      const result = await runScript(fixture, `
+        const model = await models.getModelOfType("classifier", "scorer", "test");
+        const criteria = Object.fromEntries(Array.from({length: 63}, (_, i) => ["option" + i, ""]));
+        const tooMany = await models.classify(model, {
+          state: {}, questions: { pick: { type: "choice", instructions: "Pick", criteria } },
+        });
+        const tooFew = await models.classify(model, {
+          state: {}, questions: { rate: { type: "score", instructions: "Rate", criteria: ["only"] } },
+        });
+        return [tooMany, tooFew];
+      `);
+      const [many, few] = JSON.parse(scriptOutput(result));
+      assert.equal(many.stopReason, "error");
+      assert.equal(few.stopReason, "error");
+      assert.match(many.errorMessage, /A choice question needs 2 to 62 options, got 63/);
+      assert.match(few.errorMessage, /A score question needs 2 to 10 levels, got 1/);
+      assert.deepEqual(requests, []);
+    });
+});
+
+const imageCostPrompt = `
+  const model = await models.getModelOfType("image", "scorer", "test");
+  const result = await models.generateImages(model, { input: [{ type: "text", text: "A compass rose" }] });
+  return { stopReason: result.stopReason, usage: result.usage };
+`;
+
+function generatedUsage(result: ToolEnd) {
+  const text = scriptOutput(result);
+  return JSON.parse(text.split("\nNote: models.generateImages()")[0]);
+}
+
+await cliScenario("[#13208] OpenRouter image generation keeps reported cost and optional usage fields", async (fixture) => {
+  await withModelEndpoint(fixture,
+    { type: "image", api: "openrouter-chat-images", output: ["image", "text"],
+      cost: { input: 0.3, output: 2.5, cacheRead: 0.03, cacheWrite: 0.083333 } },
+    () => Response.json({
+      id: "gen-ok-1",
+      usage: { prompt_tokens: 15, completion_tokens: 1290, cost: 0.042, is_byok: false, cost_details: null },
+      choices: [{ finish_reason: "stop", message: { content: null, images: [{ image_url: "data:image/png;base64,ZmFrZS1wbmc=" }] } }],
+    }), async (requests) => {
+      const { stopReason, usage } = generatedUsage(await runScript(fixture, imageCostPrompt));
+      assert.equal(stopReason, "stop");
+      assert.equal(usage.cost.total, 0.042);
+      assert.equal(usage.cost.totalFromProvider, true);
+      assert.equal(usage.reasoning, 0);
+      assert.equal(usage.imageOutput, undefined);
+      assert.deepEqual(requests, ["/v1/chat/completions"]);
+    });
+});
+
+await cliScenario("[#13270] Pi Image preserves provider-reported cost when token counts are absent", async (fixture) => {
+  await withModelEndpoint(fixture, { type: "image", api: "pi-image" }, () => Response.json({
+    output: [{ type: "image", data: "AAAA", mimeType: "image/png" }],
+    usage: { cost: { input: 0, output: 0.04, cacheRead: 0, cacheWrite: 0, total: 0.04, totalFromProvider: true } },
+  }), async (requests) => {
+    const { stopReason, usage } = generatedUsage(await runScript(fixture, imageCostPrompt));
+    assert.equal(stopReason, "stop");
+    assert.equal(usage.cost.total, 0.04);
+    assert.equal(usage.cost.totalFromProvider, true);
+    assert.deepEqual(requests, ["/v1/image"]);
+  });
+});
+
+for (const [id, command] of [["[#21528]", "steer"], ["[#21529]", "follow_up"]]) {
+  await cliScenario(`${id} ${command} rejects an extension command instead of queueing it`, async (fixture) => {
+    extend(fixture, `
+      export default function(pi) {
+        pi.registerCommand("testcmd", { description: "Test command", handler: async () => {} });
+      }
+    `);
+    await withParityRpc(fixture, async (rpc) => {
+      const response = await rpc.response(command, { message: "/testcmd queued" });
+      assert.equal(response.success, false);
+      assert.equal(response.error,
+        'Extension command "/testcmd" cannot be queued. Use prompt() or execute the command when not streaming.');
+      assert.equal((await rpc.command<{ pendingMessageCount: number }>("get_state")).pendingMessageCount, 0);
+    });
+  });
+}
+
+await cliScenario("[#22171] resumes a virtual selection registered during extension load", async (fixture) => {
+  const seed = await runParityCli(fixture, ["--print", ...modelArgs, "--session", fixture.session, "hi"]);
+  assert.equal(seed.code, 0, seed.stderr);
+  const header = readFileSync(fixture.session, "utf8").split("\n", 1)[0];
+  const entries = entriesOnDisk(fixture.session).slice(1);
+  const selected = entries.find((entry) => entry.type === "model_change") as Entry & { provider: string; modelId: string };
+  assert(selected);
+  selected.provider = "late";
+  selected.modelId = "auto";
+  assert(entries.some((entry) => entry.message?.role === "assistant"));
+  const transcript = [header, ...entries.map((entry) => JSON.stringify(entry))].join("\n") + "\n";
+  writeFileSync(fixture.session, transcript);
+  const catalog = JSON.parse(readFileSync(join(fixture.agentDir, "models.json"), "utf8")).providers["cli-test"];
+  const physical = { ...catalog.models[0], provider: "cli-test", baseUrl: catalog.baseUrl, api: catalog.api };
+  extend(fixture, `
+    export default function(pi) {
+      pi.registerVirtualModel({ provider: "late", id: "auto", name: "Late",
+        route: () => ({ model: ${JSON.stringify(physical)}, thinkingLevel: "off" }),
+      });
+    }
+  `);
+  const run = await runParityCliWithInput(fixture, ["--mode", "rpc", "--session", fixture.session],
+    '{"id":"state","type":"get_state"}\n');
+  assert.equal(run.code, 0, run.stderr);
+  const response = run.stdout.trim().split("\n").map((line) => JSON.parse(line)).find((line) => line.id === "state");
+  assert.equal(response?.success, true);
+  assert.equal(response.data.model.provider, "late");
+  assert.equal(response.data.model.id, "auto");
+  assert.doesNotMatch(run.stderr, /no longer available|no model available|fall(?:ing)? back/i);
+  assert.equal(readFileSync(fixture.session, "utf8"), transcript);
+  mockTurns(fixture, "routed reply");
+  const resumed = await runParityCli(fixture, ["--print", "--session", fixture.session, "again"]);
+  assert.equal(resumed.code, 0, resumed.stderr);
+  assert.equal(resumed.stdout.trim(), "routed reply");
+  assert.equal(JSON.parse(fixture.requests.at(-1)!).model, "fixture");
+});
+
+async function runParityCliWithInput(fixture: CliFixture, args: string[], input: string) {
+  const child = spawnCli(fixture, args);
+  const output = Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+  try {
+    child.stdin.write(input);
+    child.stdin.end();
+    const [code, stdout, stderr] = await output;
+    return { code, stdout, stderr };
+  } finally {
+    await stopParityChild(child);
+    await output;
+  }
+}
+
+await cliScenario("[#21624] skill collision diagnostics identify the losing package skill", async (fixture) => {
+  const pkg = join(fixture.root, "fake-package-web-fetch");
+  const winner = join(fixture.agentDir, "skills/web-fetch/SKILL.md");
+  const loser = join(pkg, "skills/web-fetch/SKILL.md");
+  for (const [path, description] of [[winner, "User web-fetch override"], [loser, "Package web-fetch skill"]]) {
+    mkdirSync(join(path, ".."), { recursive: true });
+    writeFileSync(path, `---\nname: web-fetch\ndescription: ${description}\n---\nSkill fixture\n`);
+  }
+  writeFileSync(join(pkg, "package.json"), JSON.stringify({
+    name: "fake-pkg-web-fetch", version: "1.0.0", pi: { skills: ["skills/web-fetch"] },
+  }));
+  updateSettings(fixture, { packages: [pkg] });
+  const run = await runParityCli(fixture, ["--print", ...modelArgs, "--tools", "read", "--no-session", "go"]);
+  assert.equal(run.code, 0, run.stderr);
+  const diagnostics = run.stderr.split("\n").filter((line) => line.includes('Skill "web-fetch" collision:'));
+  assert.deepEqual(diagnostics, [`Skill "web-fetch" collision: ${loser} (skipped, using ${winner})`]);
+  assert.match(wireSystemPrompt(fixture, 0), /User web-fetch override/);
+  assert.doesNotMatch(wireSystemPrompt(fixture, 0), /Package web-fetch skill/);
+});
+
 console.log(`mito CLI/RPC: ${passed} passed, ${failed} failed`);
 if (failed || !passed) process.exitCode = 1;
