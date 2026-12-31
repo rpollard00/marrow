@@ -12,12 +12,17 @@ Run `./scripts/ci.sh` before every push (installed as `.git/hooks/pre-push` via 
 ## Continuous Subagents & Single Integrator Workflow
 
 - **Always delegate via T3 (`mcp_t3-code_delegate_task`)** — NEVER via Antigravity `invoke_subagent` (especially for `gemini-helium`, so workers get full T3 worktree/runtime access without sandbox cancellations).
-- **Continuous rolling pool (no wave barriers):** Keep **~16–20 concurrent T3 subagents** active at all times on strictly disjoint package/file ownership (`isolation: "worktree"` for builders, `isolation: "shared"` for read-only auditors/architects). Never drift back down to 8–10 lanes while disjoint work remains. When any builder finishes, immediately dispatch a cross-model auditor and backfill the freed slot rather than waiting on sibling tasks.
+- **Continuous rolling pool (no wave barriers):** Keep **~16–20 concurrent T3 subagents** active at all times on strictly disjoint package/file ownership (`isolation: "worktree"` for builders, `isolation: "shared"` for read-only auditors/architects). Never drift back down to 8–10 lanes while disjoint work remains.
+- **Batched wave auditing & strict No-Nitpick Blocker Rule:**
+  - Keep **single-pass targeted cross-model audits** (`gpt-6.2-sol`) for heavyweight `gpt-6.3-astra` commits touching SQLite/WAL, ACLs, security, C-FFI, or crash-safety.
+  - For pure E2E script batches (`scripts/e2e-*.ts`) and small verified micro-fixes, **skip per-commit audits** and run **1–2 batched cross-model audits against `main` per wave** covering the combined wave diff instead (relying on compiled-binary E2E runs, `check-guardrails.py --strict`, and `scripts/parity-truth.py --check-dupes` per commit).
+  - **HOLD ONLY for concrete, reproducible defects in the commit's own diff (`HEAD^..HEAD`):** security/path escapes, data loss/SQLite corruption, C/FFI leaks or UAF, unbounded production waits/hangs, broken API/wire contracts, real upstream behavioral mismatches, or duplicate/falsified `#ID` claims.
+  - **NEVER HOLD** on pre-existing lines outside the diff, additive struct fields with defaults that pass `blood check`, unconditional `await child.exited` after `SIGKILL` (required to reap zombies), base-branch diff noise, test-helper style nits, or disclaimers that tests were not run; place non-blocking observations under `Notes:` with a **MERGE** verdict.
 - **Single integrator:** Only the coordinator merges/cherry-picks audited commits onto `main`, runs `./scripts/ci.sh`, pushes to `origin/main`, and updates parity tracking. Workers commit locally on their worktree branch and never push.
 - **Standing Codex-first high-parallelism routing (standard tier ONLY):** Maximize OpenAI `codex` throughput with `options: { reasoningEffort: "high", serviceTier: "default" }` (NEVER `"priority"`):
   - `codex` / `gpt-6.3-astra` — complex multi-seam, crash-safety, architecture, and heavyweight `GAP-OPEN` batches (cross-audited by `gpt-6.2-sol`).
-  - `codex` / `gpt-6.2-sol` — parallel builders, fixers, and live E2E batches (cross-audited by `gpt-6.1-terra`).
-  - `codex` / `gpt-6.1-terra` — strict read-only cross-model audits of `gpt-6.2-sol` commits.
+  - `codex` / `gpt-6.2-sol` — parallel builders, fixers, and live E2E batches (wave-audited against `main` by `gpt-6.1-terra`).
+  - `codex` / `gpt-6.1-terra` — batched wave-level read-only cross-model audits against `main` under the No-Nitpick Blocker Rule.
   - Keep `antigravity` / `gemini-helium` (`options: { thought_level: "high" }`) and `opencode` / `opencode-go/deepseek-v4.1-flash` (`options: { variant: "high" }`) as fallback capacity if Codex is ever throttled.
 
 ## Blood First-Party Packages & External Utilities
