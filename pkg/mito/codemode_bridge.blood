@@ -21,46 +21,12 @@ pub struct CodemodeScriptOptions {
 /// Parses an optional `// @options: { ... }` header strictly on line 1.
 /// Rejects unknown option keys and any `// @options:` directive appearing on line 2+.
 pub fn parse_codemode_options_header(code: str) -> Result<CodemodeScriptOptions, str> {
-    let lines = code.split("\n")
-    if lines.is_empty() {
-        return .Ok(CodemodeScriptOptions {})
+    match try marrow.mito_codemode.parse_codemode_source(code) {
+        .Ok(parsed) => .Ok(CodemodeScriptOptions {
+            timeout_ms: parsed.options.timeout_ms, max_output_tokens: parsed.options.max_output_tokens,
+        })
+        .Err(err) => .Err(err.message)
     }
-    for i in 1..lines.len() {
-        if lines[i].trim().starts_with("// @options:") {
-            return .Err("The // @options: line must be the first line of the input; found one on line ${i + 1u64}")
-        }
-    }
-    let first = lines[0u64].trim()
-    if !first.starts_with("// @options:") {
-        return .Ok(CodemodeScriptOptions {})
-    }
-    let raw = first[12u64..first.len()].trim()
-    let bytes = std.bytes.of_str(raw)
-    let cur = std.json.Cursor.new(bytes.view_of())
-    if c_kind(cur) != .Object {
-        return .Err("@options must be a JSON object")
-    }
-    let out = CodemodeScriptOptions {}
-    let it = cur
-    while ((try it.next_field()).ok() ?? .None) is .Some(pair) {
-        let key = pair.key_str() ?? ""
-        if key == "timeout_ms" {
-            let num_opt: Option<u64> = if c_kind(pair.value) == .Number { (try pair.value.as_u64()).ok() } else { .None }
-            match num_opt {
-                .Some(ms) if ms > 0u64 => out.timeout_ms = .Some(ms)
-                _ => return .Err("@options timeout_ms must be a positive integer")
-            }
-        } else if key == "max_output_tokens" {
-            let num_opt: Option<u64> = if c_kind(pair.value) == .Number { (try pair.value.as_u64()).ok() } else { .None }
-            match num_opt {
-                .Some(tok) if tok > 0u64 => out.max_output_tokens = .Some(tok)
-                _ => return .Err("@options max_output_tokens must be a positive integer")
-            }
-        } else {
-            return .Err("@options only supports `max_output_tokens` and `timeout_ms`; got `${key}`")
-        }
-    }
-    .Ok(out)
 }
 
 /// Returns the session-owned `codemode` tool definition declaring `models` globals and docs path.
@@ -146,6 +112,14 @@ pub struct CodemodeRunner {
     pub enabled: bool
     pub worker_specifier: Option<str> = .None
     pub models: CodemodeModelsState = CodemodeModelsState {}
+    priv turn_cwd: Option<str> = .None
+    priv input_limits: Option<str> = .None
+    priv trusted_prefix: Option<(str, str)> = .None
+    priv auto_resize: bool = true
+    priv store_base: Option<str> = .None
+    priv store_path: Option<str> = .None
+    priv store_session: str = ""
+    priv store_changes: Vec<marrow.mito_core.SessionEntry> = []
     priv output_mode: OutputMode = .Rpc
     priv startup_direct_tools: Option<Vec<str>> = .None
     priv codemode_only_tools: Vec<str> = []
@@ -396,6 +370,14 @@ priv layer FullCodemodeHostHandler(
 /// Extension dispatch service queried by `LocalToolRunnerAdapter` before built-in tools,
 /// enabling MCP (`mcp__<server>__<tool>`) and `codemode` / `code_mode` tools cleanly.
 pub shareable service ExtendedToolDispatch {
+    fn begin_turn(_store: str, _cwd: str, _limits: Option<str>, _path: Option<str>, _session: str) -> () {}
+    fn expose_mcp_tool(_name: str) -> bool { false }
+    fn live_mcp_hub() -> Option<std.sync.Shared<std.sync.Mutex<McpHub>>> { .None }
+    fn pending_store_writes() -> Vec<str> { [] }
+    fn acknowledge_store_writes() -> () {}
+    fn local_options() -> (marrow.mito_tools.ProcessImageOptions, Option<(str, str)>) {
+        (marrow.mito_tools.ProcessImageOptions {}, .None)
+    }
     fn try_execute(name: str, args_json: str) -> Option<marrow.mito_core.ToolDispatchResult>
 }
 
@@ -2809,4 +2791,78 @@ priv fn codemode_tool_details_json(result: CodemodeSessionResult) -> str {
         if result.full_output_path is .Some(path) { w.field_str("fullOutputPath", path) }
     }
     w.finish()
+}
+
+// During a tool call the engine owns the mutable transcript and its entry sequence.
+// Journal the batch first, then let the engine append it on its own branch at settlement.
+@derive(std.Json)
+priv struct CodemodeJournal {
+    pub session: str
+    pub writes: Vec<str>
+}
+
+priv fn codemode_pending_writes(r: CodemodeRunner) -> Vec<str> {
+    let writes: Vec<str> = []
+    for e in r.store_changes {
+        if e.payload is .Custom { data_json, .. } { writes.push(data_json.clone()) }
+    }
+    writes
+}
+
+priv fn stage_codemode_writes(mut r: CodemodeRunner, raw: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let data = raw.clone()
+    if r.store_path is .Some(path) {
+        let journal = "$path.codemode"
+        let .Ok(lock) = try std.sys.Fs.open("$journal.lock", .ReadWriteCreate) else { return false }
+        defer { let _ = try std.sys.Fs.close(move lock) }
+        if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)).is_err() { return false }
+        let batch = CodemodeJournal { session: r.store_session.clone(), writes: codemode_pending_writes(r) }
+        if batch.writes.is_empty() {
+            if (try std.sys.Fs.exists(journal)).ok() != .Some(false) { return false }
+        } else if (try std.sys.Fs.read_text(journal)).ok() != .Some(std.json.encode(batch)) { return false }
+        // A crash between appending an entry and retiring the journal must not duplicate it.
+        data = marrow.mito_ai.deep_merge_json_objects_raw(raw, "{\"writeId\":\"${generate_session_uuid()}\"}")
+        batch.writes.push(data.clone())
+        if (try std.sys.Fs.write_durable(journal, std.bytes.of_str(std.json.encode(batch)), .Stable)).is_err() { return false }
+    }
+    r.store_changes.push(marrow.mito_core.SessionEntry {
+        id: "", parent_id: .None, timestamp: "",
+        payload: .Custom { custom_type: CODEMODE_STORE_ENTRY_TYPE, data_json: data },
+    })
+    true
+}
+
+priv fn flush_codemode_writes(mut store: marrow.mito_core.SessionStore, timestamp: str) -> bool
+    needs { std.sys.Fs, ExtendedToolDispatch }
+{
+    let pending = ExtendedToolDispatch.pending_store_writes()
+    if store.file_path is .Some(path) {
+        let journal = "$path.codemode"
+        let .Ok(exists) = try std.sys.Fs.exists(journal) else { return false }
+        if !exists { return pending.is_empty() }
+        if !store.flushed { return false }
+        let .Ok(lock) = try std.sys.Fs.open("$journal.lock", .ReadWriteCreate) else { return false }
+        defer { let _ = try std.sys.Fs.close(move lock) }
+        if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)).is_err() { return false }
+        let raw = (try std.sys.Fs.read_text(journal)).ok() ?? return false
+        let .Ok(batch) = try std.json.decode<CodemodeJournal>(raw) else { return false }
+        if batch.session != store.header.id || (!pending.is_empty() && batch.writes != pending) { return false }
+        for data in batch.writes {
+            let recorded = store.entries.any { entry =>
+                entry.payload is .Custom { custom_type, data_json } && custom_type == CODEMODE_STORE_ENTRY_TYPE && data_json == data
+            }
+            if !recorded && !append_codemode_store_writes(mut store, timestamp, true, data) { return false }
+        }
+        let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return false }
+        defer { let _ = try std.sys.Fs.close(move fd) }
+        if (try std.sys.Fs.sync(fd, .Stable)).is_err() || (try std.sys.Fs.remove(journal)).is_err() { return false }
+    } else {
+        for data in pending {
+            if !append_codemode_store_writes(mut store, timestamp, true, data) { return false }
+        }
+    }
+    ExtendedToolDispatch.acknowledge_store_writes()
+    true
 }
