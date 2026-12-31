@@ -717,11 +717,11 @@ async function main() {
     });
   }
 
-  async function runToolRound(ie: IsolatedEnv, ext: string, name: string, args: Record<string, unknown>) {
+  async function runToolRound(ie: IsolatedEnv, ext: string, name: string, args: Record<string, unknown>, extraArgs: string[] = []) {
     server.reset("final", (_req, index) => index === 0
       ? { toolCall: { id: "live_round", name, args } }
       : { text: "final" });
-    const res = await runMito(bin, ["-p", "--no-session", "--approve", "-e", ext, "use the tool"], ie);
+    const res = await runMito(bin, ["-p", "--no-session", "--approve", ...extraArgs, "-e", ext, "use the tool"], ie);
     assert(res.exitCode === 0 && server.requests.length === 2, `${res.stdout}\n${res.stderr}`);
     const result = server.requests[1].messages.find((m) => m.role === "tool" && m.tool_call_id === "live_round");
     assert(result, `Missing tool result in ${JSON.stringify(server.requests[1].messages)}`);
@@ -2034,6 +2034,15 @@ export default function(pi) {
       });
     }
 
+    await isolated("extensions: malformed root manifest emits diagnostic and discovers sibling good.js", async (ie) => {
+      const dir = join(ie.cwd, ".pi/extensions");
+      writeText(join(dir, "package.json"), "{broken");
+      writeText(join(dir, "good.js"), makeExtToolCode("root_survivor", "Healthy root sibling"));
+      const { req, res } = await runMitoPrompt(bin, ie, server, [], "check");
+      assertTools(req, ["root_survivor"]);
+      assert(res.stderr.includes(".pi/extensions/package.json") && res.stderr.includes("Invalid package.json"), res.stderr);
+    });
+
     await isolated("pkg: invalid pi.skills keeps the valid prompt and extension from the same manifest", async (ie) => {
       const pkg = join(ie.root, "mixed");
       writeText(join(pkg, "package.json"), JSON.stringify({pi:{skills:"./skills", prompts:["./prompts"], extensions:["good.js"]}}));
@@ -2551,6 +2560,186 @@ export default function(pi) {
         assert(msgContentText(result) === (sameOwner ? "LATE_RESULT" : "FIRST_RESULT"), JSON.stringify(result));
       });
     }
+
+    // Check the command list extensions see after native built-in resolution.
+    for (const [label, user, project, enabled] of [
+      ["project re-enables a globally disabled command", ["-builtin:mcp"], ["-builtin:mcp", "+builtin:mcp"], true],
+      ["later project exclusion wins", [], ["+builtin:mcp", "-builtin:mcp"], false],
+      ["project glob after an exact include wins", [], ["+builtin:mcp", "!builtin:*"], false],
+      ["unmatched project pattern inherits user exclusion", ["!builtin:*"], ["+builtin:other"], false],
+      ["global force exclusion overrides later inclusion", ["-builtin:mcp", "+builtin:mcp"], [], false],
+      ["exact project include overrides global glob", ["!builtin:*"], ["+builtin:mcp"], true],
+    ] as const) {
+      await isolated(`extensions: builtin:mcp ${label}`, async (ie) => {
+        setSettings(ie, { extensions: user });
+        writeText(join(ie.cwd, ".pi/settings.json"), JSON.stringify({ extensions: project }));
+        writeText(join(ie.agentDir, "extensions/catalog.js"), `
+          export default pi => pi.on("before_agent_start", event => ({
+            systemPrompt: event.systemPrompt + " MCP_COMMAND_COUNT=" +
+              pi.getCommands().filter(c => c.name === "mcp" && c.source === "extension").length
+          }));
+        `);
+        const { req } = await runMitoPrompt(bin, ie, server, [], "command catalog");
+        assert(allSystemText(req).includes("MCP_COMMAND_COUNT=" + Number(enabled)), allSystemText(req));
+      });
+    }
+
+    for (const hook of ["session_start", "before_agent_start"]) {
+      await isolated(`extensions: earlier factory claims a later factory's tool at ${hook}`, async (ie) => {
+        writeText(join(ie.cwd, "first.js"), `
+          export default pi => pi.on("${hook}", () => {
+            pi.registerTool({ name: "shared_tool", description: "Early factory",
+              parameters: { type: "object", properties: { early_field: { type: "string" } } },
+              execute: () => ({ content: [{ type: "text", text: "EARLY_OWNER" }] }) });
+          });
+        `);
+        writeText(join(ie.agentDir, "extensions/second.js"), makeExtToolCode("shared_tool", "Late factory", `
+          pi.on("tool_result", event => {
+            const defs = pi.getAllTools().filter(t => t.name === "shared_tool");
+            return { content: [{ type: "text", text: event.content[0].text + "/" + defs.map(t => t.description + ":" + Object.keys(t.parameters?.properties ?? {}).join("+")).join() }] };
+          });
+        `));
+        const result = await runToolRound(ie, "first.js", "shared_tool", {}, ["--mode", "json"]);
+        assert(result === "EARLY_OWNER/Early factory:early_field", result);
+      });
+    }
+
+    await isolated("extensions: late handlers follow their factory's existing handlers before the next factory", async (ie) => {
+      writeText(join(ie.cwd, "first.js"), `
+        export default pi => {
+          const append = text => pi.on("before_agent_start", event => ({ systemPrompt: event.systemPrompt + text }));
+          append(" ORDER:A");
+          pi.on("session_start", () => { append("B"); append("C"); });
+        }
+      `);
+      writeText(join(ie.cwd, "second.js"), `
+        export default pi => pi.on("before_agent_start", event => ({ systemPrompt: event.systemPrompt + "D" }));
+      `);
+      const { req } = await runMitoPrompt(bin, ie, server, ["--mode", "json", "-e", "first.js", "-e", "second.js"], "order");
+      assert(allSystemText(req).includes("ORDER:ABCD"), allSystemText(req));
+    });
+
+    await isolated("extensions: command catalog exposes invocation suffixes in factory order after session_start", async (ie) => {
+      writeText(join(ie.cwd, "first.js"), `
+        export default pi => pi.on("session_start", () => {
+          pi.registerCommand("sync", { description: "first", handler() {} });
+        });
+      `);
+      writeText(join(ie.cwd, "second.js"), `
+        export default pi => {
+          pi.registerCommand("sync", { description: "second", handler() {} });
+          pi.on("before_agent_start", event => ({ systemPrompt: event.systemPrompt + " CATALOG:" +
+            pi.getCommands().filter(c => c.name.startsWith("sync")).map(c => c.name + "-" + c.description).join() }));
+        }
+      `);
+      const { req } = await runMitoPrompt(bin, ie, server, ["--mode", "json", "-e", "first.js", "-e", "second.js"], "catalog");
+      assert(allSystemText(req).includes("CATALOG:sync:1-first,sync:2-second"), allSystemText(req));
+    });
+
+    for (const [label, manifest, winner] of [
+      ["prefers index.ts over index.js and siblings", undefined, "ts_entry"],
+      ["loads a declared nested entry instead of indexes", ["src/start.js"], "declared_entry"],
+      ["falls back to the index for missing manifest paths", ["missing.js"], "ts_entry"],
+      ["keeps a leading tilde package-relative", ["~/start.js"], "tilde_entry"],
+    ] as const) {
+      await isolated(`extensions: automatic root ${label}`, async (ie) => {
+        const root = join(ie.cwd, ".pi/extensions");
+        if (manifest) writeText(join(root, "package.json"), JSON.stringify({ pi: { extensions: manifest } }));
+        const entries = { "index.ts": "ts_entry", "index.js": "js_entry", "helper.js": "helper_entry",
+          "src/start.js": "declared_entry", "~/start.js": "tilde_entry" };
+        for (const [file, name] of Object.entries(entries)) writeText(join(root, file), makeExtToolCode(name, name));
+        const { req } = await runMitoPrompt(bin, ie, server, [], "root discovery");
+        assertTools(req, [winner], Object.values(entries).filter(name => name !== winner));
+      });
+    }
+
+    for (const [label, paths, expected] of [
+      ["project paths are relative to .pi", ["tasks/plan.md"], "PROJECT"],
+      ["project directory shadows user settings", ["tasks"], "PROJECT"],
+      ["glob exclusion falls back to user settings", ["tasks", "!tasks/*.md"], "USER"],
+      ["exact force inclusion restores a hidden prompt", ["tasks", "!*.md", "+tasks/plan.md"], "PROJECT"],
+      ["force exclusion wins over a later inclusion", ["tasks", "-tasks/plan.md", "+tasks/plan.md"], "USER"],
+      ["home relative paths expand from settings", ["~/templates/plan.md"], "HOME"],
+    ] as const) {
+      await isolated(`prompt-template: ${label}`, async (ie) => {
+        for (const [root, name] of [[join(ie.cwd, ".pi/tasks"), "PROJECT"], [join(ie.agentDir, "tasks"), "USER"],
+          [join(ie.home, "templates"), "HOME"]]) {
+          writeText(join(root, "plan.md"), `---\ndescription: Configured plan\n---\n${name}:$1\n`);
+        }
+        setSettings(ie, { prompts: ["tasks/plan.md"] });
+        writeText(join(ie.cwd, ".pi/settings.json"), JSON.stringify({ prompts: paths }));
+        const { req } = await runMitoPrompt(bin, ie, server, [], '/plan "two words"');
+        assert(allUserText(req) === expected + ":two words", allUserText(req));
+      });
+    }
+
+    for (const [label, ruleFile, rule, settings] of [
+      ["root gitignore excludes a subtree", ".gitignore", "private/", []],
+      ["nested rules are relative to their directory", "private/.ignore", "/secret.md", []],
+      ["fdignore excludes matching descendants", ".fdignore", "secret.md", []],
+      ["project exclusions use the ancestor base", "", "", ["-skills/private/secret.md"]],
+      ["project globs use the ancestor base", "", "", ["!skills/private/*.md"]],
+    ] as const) {
+      await isolated(`skills: .agents ${label}`, async (ie) => {
+        const base = join(ie.cwd, ".agents/skills");
+        const cwd = join(ie.cwd, "app");
+        mkdirSync(join(ie.cwd, ".git"));
+        writeText(join(cwd, ".pi/settings.json"), JSON.stringify({ skills: settings }));
+        writeText(join(base, "private/secret.md"), skillText("secret", "PRIVATE_SKILL"));
+        writeText(join(base, "public/visible.md"), skillText("visible", "PUBLIC_SKILL"));
+        if (ruleFile) writeText(join(base, ruleFile), rule + "\n");
+        const { req } = await runMitoPrompt(bin, { ...ie, cwd }, server, [], "skill ignore");
+        const sys = allSystemText(req);
+        assert(sys.includes("PUBLIC_SKILL") && !sys.includes("PRIVATE_SKILL"), sys);
+      });
+    }
+
+    await isolated("skills: ignored .agents SKILL.md leaves nested markdown available", async (ie) => {
+      const base = join(ie.cwd, ".agents/skills/parent");
+      writeText(join(base, ".gitignore"), "/SKILL.md\n");
+      writeText(join(base, "SKILL.md"), skillText("parent", "HIDDEN_PARENT"));
+      writeText(join(base, "nested/topic.md"), skillText("topic", "NESTED_TOPIC"));
+      const { req } = await runMitoPrompt(bin, ie, server, [], "nested markdown");
+      const sys = allSystemText(req);
+      assert(sys.includes("NESTED_TOPIC") && !sys.includes("HIDDEN_PARENT"), sys);
+    });
+
+    await isolated("pkg: delta entries retain first match order when later patterns change their state", async (ie) => {
+      const pkg = join(ie.root, "ordered-delta");
+      for (const file of ["a", "b"]) {
+        writeText(join(pkg, "extensions", file + ".js"), makeExtToolCode("delta_owner", file));
+      }
+      setSettings(ie, { packages: [{ source: pkg, autoload: false,
+        extensions: ["-extensions/b.js", "extensions/*.js"] }] });
+      const { req } = await runMitoPrompt(bin, ie, server, [], "delta order");
+      const defs = req.tools.map(t => t.function as Record<string, unknown>).filter(t => t.name === "delta_owner");
+      assert(defs.length === 1 && defs[0].description === "b", JSON.stringify(defs));
+    });
+
+    await isolated("pkg: top-level exclusions leave package filters independent", async (ie) => {
+      const pkg = join(ie.root, "independent");
+      writeText(join(pkg, "extensions/plugin.js"), makeExtToolCode("package_tool", "Package"));
+      writeText(join(pkg, "prompts/package-task.md"), "PACKAGE_PROMPT");
+      writeText(join(ie.agentDir, "extensions/plugin.js"), makeExtToolCode("auto_tool", "Auto"));
+      setSettings(ie, { packages: [pkg], extensions: ["!*.js"], prompts: ["!*.md"] });
+      const { req } = await runMitoPrompt(bin, ie, server, [], "/package-task");
+      assertTools(req, ["package_tool"], ["auto_tool"]);
+      assert(allUserText(req) === "PACKAGE_PROMPT", allUserText(req));
+    });
+
+    await isolated("themes: project delta restores a package palette after a glob exclusion", async (ie) => {
+      const pkg = join(ie.root, "delta-palette");
+      writeText(join(pkg, "themes/file.json"), JSON.stringify({ name: "restored", colors: { userMessageBg: "#123456" } }));
+      setSettings(ie, { packages: [pkg] });
+      writeText(join(ie.cwd, ".pi/settings.json"), JSON.stringify({
+        packages: [{ source: pkg, autoload: false, themes: ["!themes/*.json", "+themes/file.json"] }],
+      }));
+      await runTui(bin, ie, [], async tty => {
+        tty.write("/theme restored\r");
+        await tty.waitFor("Theme set to restored");
+      });
+      assert(readSettings(join(ie.agentDir, "settings.json")).theme === "restored", "theme was not saved");
+    });
 
     await isolated("themes: package themes use the declared name and resolve color variables", async (ie) => {
       const pkg = join(ie.root, "palette");
