@@ -3560,6 +3560,1499 @@ printf 'BASH_FINISHED\\n'
       return "the same system entry was labeled as an update after the compaction snapshot";
     });
 
+    // Batch 6: Pi 1.12.0 prompt templates, resources, print lifecycle, and exports.
+    const writeResource = (root: string, relativePath: string, contents: string) => {
+      const path = join(root, relativePath);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, contents);
+      return path;
+    };
+
+    const expandTemplate = async (env: IsolatedEnv, body: string, args = "") => {
+      writeResource(env.agentDir, "prompts/fixture.md", body);
+      const request = await printTurn(env, [...ephemeralArgs, args ? `/fixture ${args}` : "/fixture"]);
+      return messageText(request, "user");
+    };
+
+    // prompt-templates.test.ts. Inspect the exact model-facing prompt.
+    await runScenario("[#20670] Both all-argument placeholders expand the same argument list", async (env) => {
+      deepStrictEqual(await expandTemplate(env, "Test: $@", "foo bar baz"), ["Test: foo bar baz"]);
+      deepStrictEqual(await expandTemplate(env, "Test: $ARGUMENTS", "foo bar baz"), ["Test: foo bar baz"]);
+      return "each placeholder produced the same exact prompt";
+    });
+
+    await runScenario("[#20679] A template can mix both all-argument placeholders", async (env) => {
+      deepStrictEqual(await expandTemplate(env, "$@ and $ARGUMENTS", "a b"), ["a b and a b"]);
+      return "both placeholders expanded in one model request";
+    });
+
+    await runScenario("[#20685] Expansion keeps spaces inside multiple quoted arguments", async (env) => {
+      deepStrictEqual(await expandTemplate(env, "$ARGUMENTS", '"first arg" "second arg"'), ["first arg second arg"]);
+      return "the model received both arguments without their quote delimiters";
+    });
+
+    await runScenario("[#20686] The long all-arguments form expands a single value", async (env) => {
+      deepStrictEqual(await expandTemplate(env, "Test: $ARGUMENTS", "only"), ["Test: only"]);
+      return "one word replaced the long placeholder";
+    });
+
+    await runScenario("[#20687] The short all-arguments form expands a single value", async (env) => {
+      deepStrictEqual(await expandTemplate(env, "Test: $@", "only"), ["Test: only"]);
+      return "one word replaced the short placeholder";
+    });
+
+    await runScenario("[#20699] Numbered placeholders use one-based positions", async (env) => {
+      deepStrictEqual(await expandTemplate(env, "$1 $2 $3", "a b c"), ["a b c"]);
+      return "three distinct positions reached the model in order";
+    });
+
+    await runScenario("[#20702] Numbered and wildcard placeholders expand together", async (env) => {
+      deepStrictEqual(await expandTemplate(env, "$1: $@ ($ARGUMENTS)", "first second third"), [
+        "first: first second third (first second third)",
+      ]);
+      return "the positional value and both complete lists expanded";
+    });
+
+    await runScenario("[#20703] Arguments do not change a template with no placeholders", async (env) => {
+      deepStrictEqual(await expandTemplate(env, "Just plain text", "a b"), ["Just plain text"]);
+      return "the prompt consisted of the template body alone";
+    });
+
+    await runScenario("[#20704] A template may consist entirely of placeholders", async (env) => {
+      deepStrictEqual(await expandTemplate(env, "$1 $2 $@", "a b c"), ["a b a b c"]);
+      return "the substituted arguments formed the entire prompt";
+    });
+
+    await runScenario("[#20715] Slices without a length consume every argument from the start index", async (env) => {
+      deepStrictEqual(await expandTemplate(env, "${@:2}", "a b c d"), ["b c d"]);
+      deepStrictEqual(await expandTemplate(env, "${@:1}", "a b c"), ["a b c"]);
+      deepStrictEqual(await expandTemplate(env, "${@:3}", "a b c d"), ["c d"]);
+      return "starting at the first, second, or third argument retained the full suffix";
+    });
+
+    await runScenario("[#20722] Array slices can follow numbered arguments", async (env) => {
+      deepStrictEqual(await expandTemplate(env, "$1: ${@:2}", "cmd arg1 arg2"), ["cmd: arg1 arg2"]);
+      deepStrictEqual(await expandTemplate(env, "$1 $2 ${@:3}", "a b c d"), ["a b c d"]);
+      return "explicit leading arguments combined with the remaining suffix";
+    });
+
+    await runScenario("[#20724] A slice expands to empty when the command has no arguments", async (env) => {
+      deepStrictEqual(await expandTemplate(env, "before[${@:1}][${@:2}]after"), ["before[][]after"]);
+      return "both slice positions expanded to empty strings";
+    });
+
+    await runScenario("[#20725] A one-argument list has an empty slice at position two", async (env) => {
+      deepStrictEqual(await expandTemplate(env, "[${@:1}][${@:2}]", "only"), ["[only][]"]);
+      return "only the slice starting at position one contained the argument";
+    });
+
+    await runScenario("[#20726] A slice expands inside surrounding template text", async (env) => {
+      deepStrictEqual(await expandTemplate(env, "Process ${@:2} with $1", "tool file1 file2"), [
+        "Process file1 file2 with tool",
+      ]);
+      return "the argument suffix landed between the literal words";
+    });
+
+    await runScenario("[#20733] An oversized slice length stops at the last argument", async (env) => {
+      deepStrictEqual(await expandTemplate(env, "[${@:2:9999}]", "a b c"), ["[b c]"]);
+      return "the large length produced the available suffix";
+    });
+
+    await runScenario("[#20734] Ordinary spaces split positional template arguments", async (env) => {
+      deepStrictEqual(await expandTemplate(env, "[$1][$2][$3][$4]", "a b c"), ["[a][b][c][]"]);
+      return "three separate fields were populated";
+    });
+
+    await runScenario("[#20735] A double-quoted argument occupies one template slot", async (env) => {
+      deepStrictEqual(await expandTemplate(env, "[$1][$2][$3]", '"first arg" second'), ["[first arg][second][]"]);
+      return "the embedded space stayed in the first argument";
+    });
+
+    await runScenario("[#20736] A single-quoted argument occupies one template slot", async (env) => {
+      deepStrictEqual(await expandTemplate(env, "[$1][$2][$3]", "'first arg' second"), ["[first arg][second][]"]);
+      return "the single-quoted text stayed in the first argument";
+    });
+
+    await runScenario("[#20738] A template invoked without argument text has empty positional slots", async (env) => {
+      deepStrictEqual(await expandTemplate(env, "[$1][$2][$ARGUMENTS]"), ["[][][]"]);
+      return "neither positional nor wildcard expansion found an argument";
+    });
+
+    await runScenario("[#20739] Consecutive spaces do not create extra template slots", async (env) => {
+      deepStrictEqual(await expandTemplate(env, "[$1][$2][$3][$4]", "a  b   c"), ["[a][b][c][]"]);
+      return "repeated interior spaces acted as single separators";
+    });
+
+    await runScenario("[#20740] Tabs split unquoted template arguments", async (env) => {
+      deepStrictEqual(await expandTemplate(env, "[$1][$2][$3]", "a\tb\tc"), ["[a][b][c]"]);
+      return "each tab-delimited field landed in its own position";
+    });
+
+    await runScenario("[#20743] Template arguments preserve CJK text, emoji, and accents", async (env) => {
+      deepStrictEqual(await expandTemplate(env, "[$1][$2][$3]", "日本語 🎉 café"), ["[日本語][🎉][café]"]);
+      return "all three Unicode arguments reached the provider intact";
+    });
+
+    await runScenario("[#20745] Blank lines separate unquoted template arguments", async (env) => {
+      deepStrictEqual(await expandTemplate(env, "[$1][$2][$3][$4]", "label-2\n\nHere is some description"), [
+        "[label-2][Here][is][some]",
+      ]);
+      return "the two newlines separated arguments without adding empty slots";
+    });
+
+    await runScenario("[#20750] Trailing spaces do not add empty template arguments", async (env) => {
+      deepStrictEqual(await expandTemplate(env, "[$@]", "a b c   "), ["[a b c]"]);
+      return "the all-arguments value ended at the last word";
+    });
+
+    await runScenario("[#20751] Leading spaces do not add empty template arguments", async (env) => {
+      deepStrictEqual(await expandTemplate(env, "[$@]", "   a b c"), ["[a b c]"]);
+      return "the all-arguments value started at the first word";
+    });
+
+    await runScenario("[#20755] Quoted arguments and positional substitution compose in a real print prompt", async (env) => {
+      deepStrictEqual(await expandTemplate(env, "Create component $1 with features: $ARGUMENTS",
+        'Button "onClick handler" "disabled support"'), [
+        "Create component Button with features: Button onClick handler disabled support",
+      ]);
+      return "the request contained the complete expanded component instruction";
+    });
+
+    const batchCommands = async (env: IsolatedEnv, args: string[] = []) => {
+      const result = await runLiveCommand(bin, [
+        "--offline", "--no-mcp", "--no-extensions", "--mode", "rpc", ...ephemeralArgs, ...args,
+      ], env, '{"id":"resources","type":"get_commands"}\n');
+      assert(result.code === 0, JSON.stringify(result));
+      const response = parseJsonLines(result.stdout).find(event => event.id === "resources");
+      assert(response?.success === true, JSON.stringify(result));
+      const data = response.data as { commands: Array<{ name: string; source: string; description: string; path: string }> };
+      return { commands: data.commands, stderr: result.stderr };
+    };
+
+    // frontmatter.test.ts and prompt-templates.test.ts
+    await runScenario("[#19746] Prompt metadata strips YAML quotes and keeps the template body", async (env) => {
+      const path = writeResource(env.agentDir, "prompts/fixture.md",
+        '---\ndescription: "A prompt: with punctuation"\n---\nWrite a line.');
+      const { commands, stderr } = await batchCommands(env);
+      assert(stderr === "", stderr);
+      deepStrictEqual(commands.find(command => command.name === "fixture"), {
+        name: "fixture", source: "prompt", path, description: "A prompt: with punctuation",
+      });
+      const request = await printTurn(env, [...ephemeralArgs, "/fixture"]);
+      deepStrictEqual(messageText(request, "user"), ["Write a line."]);
+      return "RPC exposed the parsed description and print used the body";
+    });
+
+    await runScenario("[#19747] Windows line endings are normalized in prompt frontmatter and body", async (env) => {
+      const source = "---\r\ndescription: Windows file\r\n---\r\nFirst line.\r\nSecond line.\r\n";
+      writeResource(env.agentDir, "prompts/fixture.md", source);
+      const { commands } = await batchCommands(env);
+      assert(commands.find(command => command.name === "fixture")?.description === "Windows file", JSON.stringify(commands));
+      const request = await printTurn(env, [...ephemeralArgs, "/fixture"]);
+      deepStrictEqual(messageText(request, "user"), ["First line.\nSecond line."]);
+      return "the catalog and client request used normalized text";
+    });
+
+    await runScenario("[#19748] Invalid frontmatter reports a source location", async (env) => {
+      const path = writeResource(env.agentDir, "prompts/test-invalid.md",
+        "---\ndescription: Broken: unquoted colon\n---\nDiscard this.");
+      const { commands, stderr } = await batchCommands(env);
+      assert(!commands.some(command => command.name === "test-invalid"), JSON.stringify(commands));
+      assert(stderr.includes(path) && /line 1, column 14/.test(stderr), stderr);
+      return "the RPC startup diagnostic named the malformed file and YAML position";
+    });
+
+    await runScenario("[#19749] Literal YAML block values retain line breaks in a prompt description", async (env) => {
+      writeResource(env.agentDir, "prompts/fixture.md", "---\ndescription: |\n  first line\n  second line\n---\nPrompt body");
+      const { commands, stderr } = await batchCommands(env);
+      assert(stderr === "", stderr);
+      assert(commands.find(command => command.name === "fixture")?.description === "first line\nsecond line\n", JSON.stringify(commands));
+      const request = await printTurn(env, [...ephemeralArgs, "/fixture"]);
+      deepStrictEqual(messageText(request, "user"), ["Prompt body"]);
+      return "the literal scalar and the body retained their separate text";
+    });
+
+    await runScenario("[#19750] Incomplete frontmatter is kept in the model-facing template", async (env) => {
+      const incomplete = "---\ndescription: Unterminated\nKeep this body.";
+      deepStrictEqual(await expandTemplate(env, incomplete), [incomplete]);
+      return "without a closing fence the entire template reached the model";
+    });
+
+    await runScenario("[#19751] Empty and comment-only frontmatter yield the body without any fields", async (env) => {
+      deepStrictEqual(await expandTemplate(env, "---\n---\nThe first prompt."), ["The first prompt."]);
+      deepStrictEqual(await expandTemplate(env, "---\n# Only a comment\n---\nThe next prompt."), ["The next prompt."]);
+      const { commands, stderr } = await batchCommands(env);
+      assert(stderr === "", stderr);
+      assert(commands.find(command => command.name === "fixture")?.description === "The next prompt.", JSON.stringify(commands));
+      return "both envelopes were removed and the description fell back to the body";
+    });
+
+    await runScenario("[#19752] A completed frontmatter envelope is stripped and its body trimmed", async (env) => {
+      deepStrictEqual(await expandTemplate(env, "---\ndescription: fixture\n---\n\n  Read this.  \n\n"), ["Read this."]);
+      return "the provider received the trimmed body with its metadata removed";
+    });
+
+    await runScenario("[#19753] A template without frontmatter preserves its outer whitespace", async (env) => {
+      const body = "\n  A spaced prompt.  \n";
+      deepStrictEqual(await expandTemplate(env, body), [body]);
+      return "the exact unfenced template reached the provider";
+    });
+
+    await runScenario("[#20763] A malformed Unicode-named prompt leaves its valid sibling usable", async (env) => {
+      const invalid = writeResource(env.agentDir, "prompts/壊れた.md", "---\ndescription: Broken: value\n---\nInvalid body.");
+      const valid = writeResource(env.agentDir, "prompts/確認.md", "Valid Unicode prompt.");
+      const { commands, stderr } = await batchCommands(env);
+      deepStrictEqual(commands.filter(command => command.source === "prompt").map(command => command.path), [valid]);
+      assert(stderr.includes(invalid) && /line 1, column 14/.test(stderr), stderr);
+      const result = await runPrint(env, [...ephemeralArgs, "/確認"]);
+      assert(result.code === 0 && result.stdout === "mock default response\n" && result.stderr.includes(invalid), JSON.stringify(result));
+      assert(mock.requests.length === 1, JSON.stringify(mock.requests));
+      deepStrictEqual(messageText(mock.requests[0], "user"), ["Valid Unicode prompt."]);
+      return "both startup paths identified the invalid file and print expanded its valid sibling";
+    });
+
+    const batchSystem = async (env: IsolatedEnv, args: string[] = []) =>
+      messageText(await printTurn(env, [...ephemeralArgs, ...args, "Check resources."]), "system").join("\n");
+
+    const skillFile = (root: string, name: string, description: string, metadata = "") =>
+      writeResource(root, `skills/${name}/SKILL.md`,
+        `---\nname: ${name}\ndescription: ${description}\n${metadata}---\nInstructions for ${name}.\n`);
+
+    // resource-loader.test.ts and skills.test.ts
+    await runScenario("[#20823] A standalone Markdown skill is discovered under the active agent directory", async (env) => {
+      const path = writeResource(env.agentDir, "skills/standalone.md",
+        "---\nname: standalone\ndescription: Standalone instructions\n---\nA direct skill.");
+      const system = await batchSystem(env);
+      assert(system.includes("<name>standalone</name>") && system.includes(`<location>${path}</location>`), system);
+      return "the prompt listed the standalone file as a skill";
+    });
+
+    await runScenario("[#20827] Trusted project prompts and skills win collisions with user resources", async (env) => {
+      writeResource(env.agentDir, "prompts/duplicate.md", "Global collision prompt.");
+      writeResource(join(env.cwd, ".pi"), "prompts/duplicate.md", "Project collision prompt.");
+      skillFile(env.agentDir, "duplicate", "Global skill marker");
+      const projectSkill = skillFile(join(env.cwd, ".pi"), "duplicate", "Project skill marker");
+      const { commands } = await batchCommands(env, ["--approve"]);
+      for (const [source, description] of [["prompt", "Project collision prompt."], ["skill", "Project skill marker"]]) {
+        deepStrictEqual(commands.filter(command => command.source === source).map(command => command.description), [description]);
+      }
+      assert(commands.some(command => command.path === projectSkill), JSON.stringify(commands));
+      return "the live resource catalog listed each trusted project winner once";
+    });
+
+    await runScenario("[#20834] Directory context candidates are ignored in favor of an ancestor file", async (env) => {
+      mkdirSync(join(env.cwd, "AGENTS.md"));
+      mkdirSync(join(env.cwd, "AGENTS.override.md"));
+      const path = writeResource(env.root, "AGENTS.md", "Ancestor instructions for directory candidates.");
+      const system = await batchSystem(env, ["--approve"]);
+      assert(system.includes(path) && system.includes("Ancestor instructions for directory candidates."), system);
+      assert(!system.includes(join(env.cwd, "AGENTS.md")) && !system.includes(join(env.cwd, "AGENTS.override.md")), system);
+      return "only the regular ancestor context file appeared in the prompt";
+    });
+
+    await runScenario("[#20835] No-context mode omits both global and project context files", async (env) => {
+      writeResource(env.agentDir, "AGENTS.md", "Global context marker");
+      writeResource(env.cwd, "AGENTS.override.md", "Project override marker");
+      const normal = await batchSystem(env, ["--approve"]);
+      const restricted = await batchSystem(env, ["--approve", "--no-context-files"]);
+      for (const marker of ["Global context marker", "Project override marker"]) {
+        assert(normal.includes(marker) && !restricted.includes(marker), restricted);
+      }
+      return "context discovery was disabled in both scopes";
+    });
+
+    await runScenario("[#20837] An untrusted workspace does not supply project prompts or skills", async (env) => {
+      skillFile(env.agentDir, "user-skill", "Global skill marker");
+      skillFile(join(env.cwd, ".pi"), "project-skill", "Project skill marker");
+      writeResource(join(env.cwd, ".pi"), "prompts/project-prompt.md", "Untrusted project prompt.");
+      const restricted = (await batchCommands(env)).commands;
+      assert(restricted.some(command => command.name === "skill:user-skill"), JSON.stringify(restricted));
+      assert(!restricted.some(command => command.name === "skill:project-skill" || command.name === "project-prompt"), JSON.stringify(restricted));
+      const approved = (await batchCommands(env, ["--approve"])).commands;
+      assert(approved.some(command => command.name === "skill:project-skill") &&
+        approved.some(command => command.name === "project-prompt"), JSON.stringify(approved));
+      return "the resource catalog added the project entries only with approval";
+    });
+
+    await runScenario("[#20839] Trusted project SYSTEM.md supplies the model's system instructions", async (env) => {
+      writeResource(env.agentDir, "SYSTEM.md", "Global system marker.");
+      writeResource(join(env.cwd, ".pi"), "SYSTEM.md", "Project system marker.");
+      const system = await batchSystem(env, ["--approve"]);
+      assert(system.startsWith("Project system marker.") && !system.includes("Global system marker."), system);
+      return "the project source supplied the system prefix";
+    });
+
+    await runScenario("[#20840] Global SYSTEM.md supplies the system instructions without a project override", async (env) => {
+      writeResource(env.agentDir, "SYSTEM.md", "Global custom system marker.");
+      const system = await batchSystem(env);
+      assert(system.startsWith("Global custom system marker."), system);
+      return "the provider received the configured global system prefix";
+    });
+
+    await runScenario("[#20843] A discovered APPEND_SYSTEM.md adds instructions after the global system prompt", async (env) => {
+      writeResource(env.agentDir, "SYSTEM.md", "Primary system marker.");
+      writeResource(join(env.cwd, ".pi"), "APPEND_SYSTEM.md", "Append system marker.");
+      const system = await batchSystem(env, ["--approve"]);
+      assert(system.startsWith("Primary system marker.") &&
+        system.includes("<addendum>\nAppend system marker.\n</addendum>"), system);
+      return "the addendum wrapped the discovered append instructions";
+    });
+
+    await runScenario("[#20849] No-skills mode removes discovered skills and keeps explicit paths", async (env) => {
+      skillFile(env.agentDir, "automatic", "Automatic skill marker");
+      const explicit = skillFile(env.root, "manual", "Explicit skill marker");
+      const normal = await batchSystem(env);
+      const restricted = await batchSystem(env, ["--no-skills", "--skill", explicit]);
+      assert(normal.includes("<name>automatic</name>") && !normal.includes("<name>manual</name>"), normal);
+      assert(!restricted.includes("<name>automatic</name>") && restricted.includes("<name>manual</name>"), restricted);
+      return "only the explicitly requested skill survived disabled discovery";
+    });
+
+    await runScenario("[#20861] A symlinked agent directory contributes shared context only once", async (env) => {
+      writeResource(env.root, "AGENTS.md", "One shared context marker.");
+      const link = join(env.home, "linked-agent");
+      const { symlinkSync } = await import("node:fs");
+      symlinkSync(env.root, link, "dir");
+      writeModels(env.root, { local: localProvider });
+      const system = await batchSystem(env, ["--approve", "--agent-dir", link]);
+      deepStrictEqual(system.split("One shared context marker.").length, 2);
+      assert(system.includes(join(link, "AGENTS.md")), system);
+      return "the shared instructions appeared once at the global source path";
+    });
+
+    await runScenario("[#21246] A valid directory skill is cataloged and can be invoked", async (env) => {
+      const path = skillFile(env.agentDir, "valid-skill", "A valid skill description");
+      const { commands, stderr } = await batchCommands(env);
+      assert(stderr === "", stderr);
+      deepStrictEqual(commands.find(command => command.name === "skill:valid-skill"), {
+        name: "skill:valid-skill", source: "skill", path, description: "A valid skill description",
+      });
+      const [prompt] = messageText(await printTurn(env, [...ephemeralArgs, "/skill:valid-skill"]), "user");
+      assert(prompt.includes(`<skill name="valid-skill" location="${path}">`) && prompt.includes("Instructions for valid-skill."), prompt);
+      return "the catalog and model request identified the same discovered skill";
+    });
+
+    await runScenario("[#21258] Skill discovery keeps described files and excludes Unicode-blank descriptions", async (env) => {
+      for (const name of ["build", "deploy", "release", "review", "test-case", "triage"]) {
+        skillFile(env.agentDir, name, `Description for ${name}`);
+      }
+      const blank = skillFile(env.agentDir, "blank", "'　'");
+      const invalid = writeResource(env.agentDir, "skills/no-description/SKILL.md", "---\nname: no-description\n---\nBody.");
+      const { commands, stderr } = await batchCommands(env);
+      deepStrictEqual(commands.filter(command => command.source === "skill").map(command => command.name).sort(),
+        ["skill:build", "skill:deploy", "skill:release", "skill:review", "skill:test-case", "skill:triage"]);
+      for (const path of [blank, invalid]) {
+        assert(stderr.split("\n").some(line => line.includes(path) && line.includes("description is required")), stderr);
+      }
+      return "all six valid skills appeared and the two missing descriptions were diagnosed";
+    });
+
+    await runScenario("[#21261] Model-hidden skills can still be invoked explicitly", async (env) => {
+      const path = skillFile(env.agentDir, "private-skill", "A model-hidden skill", "disable-model-invocation: true\n");
+      const request = await printTurn(env, [...ephemeralArgs, "/skill:private-skill"]);
+      const system = messageText(request, "system").join("\n");
+      const [prompt] = messageText(request, "user");
+      assert(!system.includes("<name>private-skill</name>"), system);
+      assert(prompt.includes(`<skill name="private-skill" location="${path}">`) && prompt.includes("Instructions for private-skill."), prompt);
+      return "the hidden skill was absent from discovery instructions and available by command";
+    });
+
+    await runScenario("[#21262] Skills are model-visible by default", async (env) => {
+      skillFile(env.agentDir, "visible-by-default", "Default invocation policy");
+      const system = await batchSystem(env);
+      assert(system.includes("<name>visible-by-default</name>") && system.includes("Default invocation policy"), system);
+      return "omitting the invocation flag left the skill visible";
+    });
+
+    await runScenario("[#21263] With no skills the system prompt has no available-skills block", async (env) => {
+      const empty = await batchSystem(env);
+      skillFile(env.agentDir, "control", "Control skill marker");
+      const populated = await batchSystem(env);
+      assert(!empty.includes("<available_skills>") && populated.includes("<available_skills>"), populated);
+      return "only the populated environment emitted the skills block";
+    });
+
+    await runScenario("[#21264] Visible skill metadata is serialized as XML", async (env) => {
+      const path = skillFile(env.agentDir, "xml-skill", "'Forms & <fields>'");
+      const system = await batchSystem(env);
+      assert(system.match(/<skill>\s*<name>xml-skill<\/name>\s*<description>Forms &amp; &lt;fields&gt;<\/description>/)
+        && system.includes(`<location>${path}</location>`), system);
+      return "skill metadata used XML elements and escaped ordinary punctuation";
+    });
+
+    await runScenario("[#21270] An explicit skill file outside the discovery roots reaches the provider", async (env) => {
+      const path = skillFile(env.root, "external", "External skill marker");
+      const normal = await batchSystem(env);
+      const explicit = await batchSystem(env, ["--skill", path]);
+      assert(!normal.includes("<name>external</name>") && explicit.includes(`<location>${path}</location>`), explicit);
+      return "the additional file became visible only when selected";
+    });
+
+    await runScenario("[#21271] A missing explicit skill path produces a diagnostic", async (env) => {
+      const path = join(env.root, "missing-skill");
+      const { commands, stderr } = await batchCommands(env, ["--skill", path]);
+      assert(!commands.some(command => command.source === "skill"), JSON.stringify(commands));
+      assert(stderr.includes(path) && /not found|does not exist/i.test(stderr), stderr);
+      return "the RPC catalog stayed available and identified the missing path";
+    });
+
+    await runScenario("[#21272] Explicit skill paths can start with a home shortcut", async (env) => {
+      const path = skillFile(env.home, "home-only", "Home skill marker");
+      const system = await batchSystem(env, ["--skill", "~/skills/home-only/SKILL.md"]);
+      assert(system.includes("<name>home-only</name>") && system.includes(`<location>${path}</location>`), system);
+      return "the location in the system prompt used the isolated home directory";
+    });
+
+    const batchSettings = (env: IsolatedEnv, values: Record<string, unknown>, root = env.agentDir) =>
+      writeResource(root, "settings.json", JSON.stringify(values));
+
+    // args.test.ts
+    await runScenario("[#19083] An explicit empty session name reaches session validation", async (env) => {
+      const state = await rpcState(env, [...ephemeralArgs, "--name", ""]);
+      assert(state.sessionName == null, JSON.stringify(state));
+      return "the empty name was accepted as an argument and did not name the session";
+    });
+
+    await runScenario("[#19084] Session names trim outer whitespace and discard whitespace-only values", async (env) => {
+      const named = await rpcState(env, [...ephemeralArgs, "--name", "  named session  "]);
+      const blank = await rpcState(env, [...ephemeralArgs, "--name", "   "]);
+      assert(named.sessionName === "named session" && blank.sessionName == null, JSON.stringify({ named, blank }));
+      return "RPC exposed the cleaned name and no name for a blank argument";
+    });
+
+    // default-tools-setting.test.ts
+    await runScenario("[#19475] defaultTools narrows the initial model-facing built-in selection", async (env) => {
+      batchSettings(env, { defaultTools: ["grep", "find"] });
+      const request = await printTurn(env, [...ephemeralArgs, "Check the available tools."]);
+      deepStrictEqual(toolNames(request), ["grep", "find"]);
+      const system = messageText(request, "system").join("\n");
+      assert(system.includes("- grep:") && !system.includes("- read:"), system);
+      return "the declaration list and system instructions reflected the configured selection";
+    });
+
+    const runToolExtension = async (env: IsolatedEnv, registrations: Array<Record<string, unknown>>, args: string[] = []) => {
+      const ext = writeResource(env.cwd, "tools.mjs", `
+        export default pi => {
+          for (const tool of ${JSON.stringify(registrations)}) {
+            pi.registerTool({
+              label: tool.name, description: "A fixture tool",
+              parameters: { type: "object", properties: {} },
+              execute: async () => ({ content: [{ type: "text", text: "fixture result" }] }),
+              ...tool,
+            });
+          }
+        };
+      `);
+      const result = await runLiveCommand(bin, [
+        "--offline", "--no-mcp", "--no-extensions", "-e", ext, "--print", ...ephemeralArgs, ...args,
+        "Check extension tools.",
+      ], env);
+      deepStrictEqual(result, { code: 0, stdout: "mock default response\n", stderr: "" });
+      assert(mock.requests.length === 1, JSON.stringify(mock.requests));
+      return mock.requests[0];
+    };
+
+    await runScenario("[#19477] Config modifiers can activate an inactive extension tool", async (env) => {
+      batchSettings(env, { defaultTools: ["+inactive_tool", "-write"] });
+      const request = await runToolExtension(env, [{ name: "inactive_tool", defaultActive: false }]);
+      deepStrictEqual(toolNames(request).sort(), ["bash", "edit", "inactive_tool", "read"]);
+      return "defaultTools enabled the registered tool and removed write";
+    });
+
+    // system-prompt.test.ts
+    await runScenario("[#21858] Nonblank tool snippets appear in the prompt and blank snippets are omitted", async (env) => {
+      const request = await runToolExtension(env, [
+        { name: "dynamic_tool", promptSnippet: "Run dynamic test behavior" },
+        { name: "blank_snippet", promptSnippet: " \t　" },
+      ], ["--tools", "read,dynamic_tool,blank_snippet"]);
+      deepStrictEqual(toolNames(request).sort(), ["blank_snippet", "dynamic_tool", "read"]);
+      const system = messageText(request, "system").join("\n");
+      assert(system.includes("- dynamic_tool: Run dynamic test behavior") && !system.includes("blank_snippet"), system);
+      return "both tools were callable and only the meaningful snippet was rendered";
+    });
+
+    // settings-manager.test.ts and settings-manager-compaction.test.ts
+    await runScenario("[#21174] In-process reload reads the current global settings file", async (env) => {
+      const before = writeResource(env.cwd, "before.md", "BEFORE_RELOAD_PROMPT");
+      const after = writeResource(env.cwd, "after.md", "AFTER_RELOAD_PROMPT");
+      const settings = batchSettings(env, { prompts: [before] });
+      const ext = writeResource(env.cwd, "edit-settings.mjs", `
+        import { writeFileSync } from "node:fs";
+        export default pi => pi.registerCommand("edit-settings", {
+          handler: async (_args, ctx) => {
+            writeFileSync(${JSON.stringify(settings)}, JSON.stringify({ prompts: [${JSON.stringify(after)}] }));
+            ctx.ui.notify("BATCH_SETTINGS_EDITED", "info");
+          },
+        });
+      `);
+      mock.setTurns([{ text: "BATCHOK1", textChunkSize: 32 }, { text: "BATCHOK2", textChunkSize: 32 }]);
+      const result = await runTui(bin, [
+        "--offline", "--no-mcp", "--no-extensions", "--approve", "-e", ext, ...ephemeralArgs,
+      ], env, [
+        ["\x1b[?2004h", "/before\r"], ["BATCHOK1", "", "/edit-settings\r"],
+        ["BATCH_SETTINGS_EDITED", "/reload\r"], ["Reloaded extensions, settings", "/after\r"],
+        ["BATCHOK2", "", "\x04"],
+      ]);
+      assert(result.code === 0 && mock.requests.length === 2, result.output);
+      deepStrictEqual(messageText(mock.requests[0], "user"), ["BEFORE_RELOAD_PROMPT"]);
+      deepStrictEqual(messageText(mock.requests[1], "user"), ["BEFORE_RELOAD_PROMPT", "AFTER_RELOAD_PROMPT"]);
+      return "the same process expanded the old and new settings-backed prompts on either side of reload";
+    });
+
+    await runScenario("[#21178] Untrusted project settings cannot override global startup settings", async (env) => {
+      batchSettings(env, { defaultThinkingLevel: "low" });
+      batchSettings(env, { defaultThinkingLevel: "high" }, join(env.cwd, ".pi"));
+      const restricted = await rpcState(env, ephemeralArgs);
+      const trusted = await rpcState(env, [...ephemeralArgs, "--approve"]);
+      deepStrictEqual([restricted.thinkingLevel, trusted.thinkingLevel], ["low", "high"]);
+      return "only the approved run loaded the project value";
+    });
+
+    await runScenario("[#21153] Compaction is enabled when the settings file has no compaction entry", async (env) => {
+      batchSettings(env, { defaultThinkingLevel: "off" });
+      const state = await rpcState(env, ephemeralArgs);
+      assert(state.autoCompactionEnabled === true, JSON.stringify(state));
+      return "RPC exposed the enabled default";
+    });
+
+    await runScenario("[#21158] A saved compaction toggle preserves the per-model override", async (env) => {
+      const settings = batchSettings(env, {
+        compaction: { modelOverrides: { "local/mock-model": { enabled: false, reserveTokens: 9000 } } },
+      });
+      const state = await rpcState(env, ephemeralArgs);
+      assert(state.autoCompactionEnabled === true, JSON.stringify(state));
+      const result = await runTui(bin, ["--offline", "--no-mcp", "--no-extensions", ...ephemeralArgs], env, [
+        ["\x1b[?2004h", "/settings\r"], ["Search settings", "auto-compact\r"],
+        ["Updated autoCompact = false", "\x1b", "\x04"],
+      ]);
+      assert(result.code === 0, result.output);
+      const next = await rpcState(env, ephemeralArgs);
+      assert(next.autoCompactionEnabled === false, JSON.stringify(next));
+      deepStrictEqual(JSON.parse(readFileSync(settings, "utf8")).compaction, {
+        enabled: false, modelOverrides: { "local/mock-model": { enabled: false, reserveTokens: 9000 } },
+      });
+      return "the persisted toggle and model override both survived a fresh launch";
+    });
+
+    await runScenario("[#21211] An unset sessionDir uses the workspace-specific default", async (env) => {
+      batchSettings(env, { theme: "dark" });
+      const state = await rpcState(env, localArgs);
+      const path = state.sessionFile;
+      assert(typeof path === "string" && path.startsWith(join(env.agentDir, "sessions") + "/") &&
+        dirname(path) !== join(env.agentDir, "sessions"), JSON.stringify(state));
+      return "the session path stayed inside the active agent's per-workspace directory";
+    });
+
+    // export-html-ansi-links.test.ts, export-html-whitespace.test.ts, and export-html-system-messages.test.ts
+    const exportToolText = async (env: IsolatedEnv, text: string, toolName = "bash") =>
+      transcriptHtml(await exportFixture(env, [{
+        type: "message", message: {
+          role: "toolResult", toolName, toolCallId: "export-fixture", isError: false,
+          content: [{ type: "text", text }],
+        },
+      }]));
+
+    await runScenario("[#19544] HTML export converts OSC 8 terminal links to styled anchors", async (env) => {
+      const linked = "see \x1b]8;;https://example.com/a?b=1&c=2\x1b\\\x1b[4mdocs\x1b[24m\x1b]8;;\x1b\\.";
+      const mail = "\x1b]8;;mailto:me@example.com\x07mail\x1b]8;;\x07";
+      const transcript = await exportToolText(env, `${linked}\n${mail}`);
+      assert(transcript.includes('see <a href="https://example.com/a?b=1&amp;c=2"><span style="text-decoration:underline">docs</span></a>.')
+        && transcript.includes('<a href="mailto:me@example.com">mail</a>'), transcript);
+      return "ST and BEL terminators both produced complete HTML anchors";
+    });
+
+    await runScenario("[#19545] An unterminated terminal hyperlink closes at the end of the styled line", async (env) => {
+      const transcript = await exportToolText(env, "\x1b[31mred \x1b]8;;https://example.com\x1b\\link\nnext");
+      const expected = '<div class="ansi-line"><span style="color:#800000">red </span><a href="https://example.com">' +
+        '<span style="color:#800000">link</span></a></div><div class="ansi-line">next</div>';
+      assert(transcript.includes(expected), transcript);
+      return "the styled link closed before the following output line";
+    });
+
+    await runScenario("[#19557] HTML renders a recorded system prompt with the text sent to the model", async (env) => {
+      const custom = "Use the export fixture.\nPreserve the second instruction.";
+      const request = await printTurn(env, [
+        ...localArgs, "--session-dir", env.sessionsDir, "--system-prompt", custom, "Record this prompt.",
+      ]);
+      const system = messageText(request, "system").join("\n");
+      assert(system.startsWith(custom), system);
+      const [path] = [...new Bun.Glob("**/*.jsonl").scanSync({ cwd: env.sessionsDir, absolute: true })];
+      assert(path, "print did not create a session file");
+      const output = join(env.cwd, "system.html");
+      deepStrictEqual(await runLiveCommand(bin, ["--export", path, output], env),
+        { code: 0, stdout: `Exported to ${output}\n`, stderr: "" });
+      const transcript = transcriptHtml(readFileSync(output, "utf8"));
+      const details = transcript.match(/<summary>System Prompt<\/summary><pre><code>([\s\S]*?)<\/code><\/pre>/)?.[1];
+      assert(details, transcript);
+      const entities: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'" };
+      deepStrictEqual(details.replace(/&(amp|lt|gt|quot|#39);/g, (_, entity: string) => entities[entity]), system);
+      return "the exported system block and provider request contained identical instructions";
+    });
+
+    await runScenario("[#19563] Custom tool output sheds terminal spacing lines around its content", async (env) => {
+      const transcript = await exportToolText(env, "\n\x1b[31mone\x1b[0m\ntwo\n\x1b[0m\x1b]8;;\x07", "custom");
+      const expected = '<div class="ansi-line"><span style="color:#800000">one</span></div><div class="ansi-line">two</div>';
+      const rendered = transcript.match(/<div class="output-full">([\s\S]*?)<\/div><\/details>/)?.[1];
+      deepStrictEqual(rendered, expected);
+      return "only the two visible output lines remained";
+    });
+
+    // config-schemas.test.ts
+    await runScenario("[#19430] Custom themes accept a schema annotation and reject malformed names", async (env) => {
+      const good = { $schema: "https://example.com/theme.schema.json", name: "schema-theme", colors: { accent: "#112233" } };
+      writeResource(env.agentDir, "themes/schema-theme.json", JSON.stringify(good));
+      writeResource(env.agentDir, "themes/broken-theme.json", JSON.stringify({ ...good, name: "bad/name" }));
+      const tui = await runTui(bin, ["--offline", "--no-mcp", "--no-extensions", ...ephemeralArgs], env, [
+        ["\x1b[?2004h", "/theme bad/name\r"], ["Theme set to dark", "/theme schema-theme\r"],
+        ["Theme set to schema-theme", "\x04"],
+      ]);
+      assert(tui.code === 0 && !tui.output.includes("Theme set to bad/name"), tui.output);
+      const saved = JSON.parse(readFileSync(join(env.agentDir, "settings.json"), "utf8"));
+      assert(saved.theme === "schema-theme", JSON.stringify(saved));
+      return "the theme picker rejected the malformed name and accepted the schema-annotated theme";
+    });
+
+    // print-mode.test.ts
+    await runScenario("[#20648] One SIGTERM waits for print disposal and a second forces exit", async (env) => {
+      const ext = writeResource(env.cwd, "dispose.mjs", `
+        import { appendFileSync, existsSync } from "node:fs";
+        export default pi => pi.on("session_shutdown", async event => {
+          appendFileSync("started", JSON.stringify(event) + "\\n");
+          const deadline = Date.now() + 6000;
+          while (!existsSync("release") && Date.now() < deadline) await Bun.sleep(10);
+          appendFileSync("finished", "finished");
+        });
+      `);
+      for (const repeat of [false, true]) {
+        const entered = join(env.cwd, "started");
+        const finished = join(env.cwd, "finished");
+        const release = join(env.cwd, "release");
+        for (const path of [entered, finished, release]) rmSync(path, { force: true });
+        const child = Bun.spawn([
+          bin, "--offline", "--no-mcp", "--no-extensions", "-e", ext, "--print", ...ephemeralArgs, "Dispose.",
+        ], { cwd: env.cwd, env: env.env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+        const stdout = new Response(child.stdout).text();
+        const stderr = new Response(child.stderr).text();
+        try {
+          const deadline = performance.now() + 5000;
+          while (!existsSync(entered) && child.exitCode === null && child.signalCode === null && performance.now() < deadline) {
+            await Bun.sleep(10);
+          }
+          assert(existsSync(entered), "the real shutdown hook never started");
+          child.kill("SIGTERM");
+          const early = await Promise.race([child.exited, Bun.sleep(150).then(() => null)]);
+          assert(early === null && !existsSync(finished), `first signal interrupted shutdown: ${early}`);
+          if (repeat) child.kill("SIGTERM");
+          else writeFileSync(release, "");
+          const code = await Promise.race([child.exited, Bun.sleep(2500).then(() => null)]);
+          assert(code === 143 && child.signalCode === null, `expected a handled exit with status 143, got ${code} (${child.signalCode})`);
+          deepStrictEqual(parseJsonLines(readFileSync(entered, "utf8")), [{ type: "session_shutdown", reason: "quit" }]);
+          assert(existsSync(finished) === !repeat, `unexpected hook completion after ${repeat ? "two signals" : "one signal"}`);
+          deepStrictEqual(await Promise.all([stdout, stderr]), ["mock default response\n", ""]);
+        } finally {
+          if (child.exitCode === null && child.signalCode === null) {
+            child.kill("SIGTERM");
+            await Promise.race([child.exited, Bun.sleep(500)]);
+            if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+          }
+          await child.exited;
+        }
+      }
+      return "the hook completed after one signal and was interrupted by a second";
+    });
+
+    // Batch 7: Pi 1.12.0 startup, context loading, package resources, and exports.
+    const { appendFileSync, chmodSync, readdirSync, symlinkSync } = await import("node:fs");
+
+    await runScenario("[#19113] The offline flag suppresses version checks without disabling print requests", async (env) => {
+      delete env.env.PI_SKIP_VERSION_CHECK;
+      let checks = 0;
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() {
+        checks++;
+        return Response.json({ version: "999.0.0" });
+      } });
+      try {
+        env.env.PI_VERSION_CHECK_URL = server.url.href;
+        const blocked = await runLiveCommand(bin, ["--offline", "version-check"], env);
+        assert(blocked.code === 0 && /offline/i.test(blocked.stdout + blocked.stderr), JSON.stringify(blocked));
+        await printTurn(env, [...ephemeralArgs, "Print offline."]);
+        deepStrictEqual(checks, 0);
+      } finally {
+        server.stop(true);
+      }
+      return "offline mode bypassed the update endpoint and still contacted the local provider";
+    });
+
+    await runScenario("[#19480] CLI tool modifiers operate on the configured default selection", async (env) => {
+      batchSettings(env, { defaultTools: ["read", "bash"] });
+      const request = await printTurn(env, [...ephemeralArgs, "--tools", "+grep,-bash", "Inspect."]);
+      const tools = request.body.tools as Array<{ function: { name: string } }>;
+      deepStrictEqual(tools.map(tool => tool.function.name).sort(), ["grep", "read"]);
+      return "the request contained the retained and added tools";
+    });
+
+    await runScenario("[#21852] Default and custom prompts use their expected opening text", async (env) => {
+      const normal = await batchSystem(env);
+      assert(normal.startsWith("You are a coding assistant running inside Mito, the terminal coding agent harness of the Marrow stack (mito, cyto, ribo, ribod)."), normal);
+      const custom = await batchSystem(env, ["--system-prompt", "Custom batch preamble."]);
+      assert(custom.startsWith("Custom batch preamble.") && !custom.includes("You are a coding assistant running inside Mito, the terminal coding agent harness of the Marrow stack (mito, cyto, ribo, ribod)."), custom);
+      return "a custom preamble replaced the default on the provider wire";
+    });
+
+    await runScenario("[#20852] Explicit system instructions override a discovered system file", async (env) => {
+      writeResource(env.agentDir, "SYSTEM.md", "Discovered instructions to replace.");
+      const original = await batchSystem(env);
+      assert(original.includes("Discovered instructions to replace."), original);
+      const overridden = await batchSystem(env, ["--system-prompt", "Explicit replacement instructions."]);
+      assert(overridden.startsWith("Explicit replacement instructions.") && !overridden.includes("Discovered instructions to replace."), overridden);
+      return "the same discovered file was used by default and replaced by the explicit value";
+    });
+
+    // Prompt templates and project context.
+    await runScenario("[#20697] The short and long template placeholders both expand quoted input", async (env) => {
+      const args = '"one two" three';
+      const shortFirst = await expandTemplate(env, "$@ and $ARGUMENTS", args);
+      const longFirst = await expandTemplate(env, "$ARGUMENTS and $@", args);
+      deepStrictEqual(shortFirst, ["one two three and one two three"]);
+      deepStrictEqual(longFirst, shortFirst);
+      return "both spellings expanded the same quoted argument list";
+    });
+
+    await runScenario("[#20757] Both template spellings expand the same ten arguments", async (env) => {
+      const args = "one two three four five six seven eight nine ten";
+      deepStrictEqual(await expandTemplate(env, "Test: $@", args), [`Test: ${args}`]);
+      deepStrictEqual(await expandTemplate(env, "Test: $ARGUMENTS", args), [`Test: ${args}`]);
+      return "each spelling retained all ten arguments";
+    });
+
+    await runScenario("[#20388] User prompt discovery applies an exclusion from settings", async (env) => {
+      const visible = writeResource(env.agentDir, "prompts/visible.md", "Visible template.");
+      writeResource(env.agentDir, "prompts/hidden.md", "Hidden template.");
+      batchSettings(env, { prompts: ["!prompts/hidden.md"] });
+      const { commands } = await batchCommands(env);
+      deepStrictEqual(commands.filter(command => command.source === "prompt").map(command => command.path), [visible]);
+      return "the excluded template was absent from the catalog";
+    });
+
+    await runScenario("[#20389] Symlinked user and project resources produce one command", async (env) => {
+      const source = writeResource(env.agentDir, "prompts/shared.md", "One shared template.");
+      const project = join(env.cwd, ".pi", "prompts");
+      mkdirSync(project, { recursive: true });
+      symlinkSync(source, join(project, "shared.md"));
+      const { commands } = await batchCommands(env, ["--approve"]);
+      deepStrictEqual(commands.filter(command => command.source === "prompt").map(command => [command.name, command.description]),
+        [["shared", "One shared template."]]);
+      return "the symlinked resource was deduplicated";
+    });
+
+    const contextAt = (env: IsolatedEnv, cwd: string) => batchSystem({ ...env, cwd }, ["--approve"]);
+    const linkedContext = (env: IsolatedEnv, sibling = false) => {
+      const main = join(env.cwd, "outer", "main");
+      const worktree = sibling ? join(dirname(main), "sibling") : join(main, "worktrees", "feature");
+      const gitDir = join(main, ".git", "worktrees", "feature");
+      writeResource(main, ".git/HEAD", "ref: refs/heads/main\n");
+      writeResource(gitDir, "HEAD", "ref: refs/heads/feature\n");
+      writeResource(gitDir, "commondir", "../..\n");
+      writeResource(worktree, ".git", `gitdir: ${gitDir}\n`);
+      return { main, worktree };
+    };
+    const contextFiles = (system: string) =>
+      [...system.matchAll(/<project_instructions path="([^"]+)">/g)].map(match => match[1]);
+    const writeContext = (root: string, marker: string) => writeResource(root, "AGENTS.md", marker);
+
+    await runScenario("[#20864] A nested worktree's context takes precedence over the main checkout", async (env) => {
+      const { main, worktree } = linkedContext(env);
+      writeContext(main, "Main checkout instructions.");
+      const chosen = writeContext(worktree, "Nested worktree instructions.");
+      const system = await contextAt(env, worktree);
+      deepStrictEqual(contextFiles(system), [chosen]);
+      assert(system.includes("Nested worktree instructions.") && !system.includes("Main checkout instructions."), system);
+      return "only the worktree instructions reached the provider";
+    });
+
+    await runScenario("[#20865] A worktree context symlink uses the worktree source path once", async (env) => {
+      const { main, worktree } = linkedContext(env);
+      const source = writeContext(main, "Shared worktree instructions.");
+      const linked = join(worktree, "AGENTS.md");
+      symlinkSync(source, linked);
+      const system = await contextAt(env, worktree);
+      deepStrictEqual(contextFiles(system), [linked]);
+      assert(system.split("Shared worktree instructions.").length === 2, system);
+      return "the shared file was labeled with the worktree path";
+    });
+
+    await runScenario("[#20866] Two context symlinks to a shared file use the worktree path", async (env) => {
+      const { main, worktree } = linkedContext(env);
+      const source = writeResource(env.cwd, "shared.md", "Shared context through two links.");
+      const linked = join(worktree, "AGENTS.md");
+      symlinkSync(source, join(main, "AGENTS.md"));
+      symlinkSync(source, linked);
+      const system = await contextAt(env, worktree);
+      deepStrictEqual(contextFiles(system), [linked]);
+      assert(system.split("Shared context through two links.").length === 2, system);
+      return "only the worktree link contributed context";
+    });
+
+    await runScenario("[#20867] A nested worktree without context inherits the main checkout file", async (env) => {
+      const { main, worktree } = linkedContext(env);
+      const inherited = writeContext(main, "Inherited main checkout instructions.");
+      const system = await contextAt(env, worktree);
+      deepStrictEqual(contextFiles(system), [inherited]);
+      assert(system.includes("Inherited main checkout instructions."), system);
+      return "the owning checkout still contributed its context";
+    });
+
+    await runScenario("[#20868] Worktree deduplication preserves a differently named ancestor context file", async (env) => {
+      const { main, worktree } = linkedContext(env);
+      const ancestor = writeResource(main, "AGENTS.override.md", "Main checkout override.");
+      const local = writeContext(worktree, "Worktree conventional context.");
+      const system = await contextAt(env, worktree);
+      deepStrictEqual(contextFiles(system), [ancestor, local]);
+      return "the ancestor and worktree supplied distinct context files";
+    });
+
+    await runScenario("[#20871] A sibling worktree still loads the common ancestor context", async (env) => {
+      const { main, worktree } = linkedContext(env, true);
+      const outer = writeContext(dirname(main), "Shared ancestor instructions.");
+      writeContext(main, "Unrelated main checkout instructions.");
+      const local = writeContext(worktree, "Sibling checkout instructions.");
+      const system = await contextAt(env, worktree);
+      deepStrictEqual(contextFiles(system), [outer, local]);
+      assert(!system.includes("Unrelated main checkout instructions."), system);
+      return "the ancestor and sibling context paths were present in order";
+    });
+
+    await runScenario("[#20872] A submodule keeps the superproject's context", async (env) => {
+      const superproject = join(env.cwd, "superproject");
+      const module = join(superproject, "vendor", "module");
+      const gitDir = join(superproject, ".git", "modules", "module");
+      writeResource(gitDir, "HEAD", "ref: refs/heads/main\n");
+      writeResource(module, ".git", `gitdir: ${gitDir}\n`);
+      const outer = writeContext(superproject, "Superproject instructions.");
+      const inner = writeContext(module, "Submodule instructions.");
+      deepStrictEqual(contextFiles(await contextAt(env, module)), [outer, inner]);
+      return "the submodule and superproject both contributed context";
+    });
+
+    await runScenario("[#20873] Context loading continues through an ordinary Git root", async (env) => {
+      const repo = join(env.cwd, "repo");
+      const leaf = join(repo, "src");
+      writeResource(repo, ".git/HEAD", "ref: refs/heads/main\n");
+      const outer = writeContext(env.cwd, "Outside repository instructions.");
+      const root = writeContext(repo, "Repository instructions.");
+      const inner = writeContext(leaf, "Source directory instructions.");
+      deepStrictEqual(contextFiles(await contextAt(env, leaf)), [outer, root, inner]);
+      return "all three ancestors contributed context in order";
+    });
+
+    await runScenario("[#20874] A missing gitdir target does not interrupt context loading", async (env) => {
+      const repo = join(env.cwd, "repo");
+      const leaf = join(repo, "src");
+      writeResource(repo, ".git", `gitdir: ${join(env.root, "missing")}\n`);
+      const root = writeContext(repo, "Repository context despite a missing gitdir.");
+      const inner = writeContext(leaf, "Source context despite a missing gitdir.");
+      deepStrictEqual(contextFiles(await contextAt(env, leaf)), [root, inner]);
+      return "the invalid Git pointer left ancestor traversal intact";
+    });
+
+    // Skill discovery and package resource filters.
+    await runScenario("[#21259] A missing configured skill directory contributes no commands", async (env) => {
+      batchSettings(env, { skills: ["extra/skills"] });
+      const missing = await batchCommands(env);
+      deepStrictEqual(missing.commands.filter(command => command.source === "skill"), []);
+      const created = skillFile(join(env.agentDir, "extra"), "present", "Present skill");
+      const present = await batchCommands(env);
+      deepStrictEqual(present.commands.filter(command => command.source === "skill").map(command => command.path), [created]);
+      return "the configured directory contributed commands after it existed";
+    });
+
+    await runScenario("[#20385] Configured skill directories contribute model-visible skills", async (env) => {
+      const path = skillFile(join(env.agentDir, "extra"), "configured", "Configured skill description");
+      batchSettings(env, { skills: ["extra/skills"] });
+      const system = await batchSystem(env);
+      assert(system.includes("<name>configured</name>") && system.includes(`<location>${path}</location>`), system);
+      return "the configured path appeared in the model's skill catalog";
+    });
+
+    await runScenario("[#20401] Skill discovery honors a configured directory's gitignore", async (env) => {
+      const path = skillFile(env.agentDir, "kept", "Kept skill");
+      writeResource(env.agentDir, "skills/.gitignore", "venv\n");
+      skillFile(join(env.agentDir, "skills", "venv"), "ignored", "Ignored skill");
+      batchSettings(env, { skills: ["skills"] });
+      const { commands } = await batchCommands(env);
+      deepStrictEqual(commands.filter(command => command.source === "skill").map(command => command.path), [path]);
+      return "the ignored subtree supplied no skill commands";
+    });
+
+    await runScenario("[#20460] Skill filters expand home shortcuts in glob and exact exclusions", async (env) => {
+      const kept = skillFile(join(env.home, "extra"), "kept", "Kept skill");
+      skillFile(join(env.home, "extra"), "glob-excluded", "Glob excluded");
+      skillFile(join(env.home, "extra"), "exact-excluded", "Exactly excluded");
+      batchSettings(env, { skills: ["~/extra/skills", "!~/extra/skills/glob-*", "-~/extra/skills/exact-excluded"] });
+      const { commands } = await batchCommands(env);
+      deepStrictEqual(commands.filter(command => command.source === "skill").map(command => command.path), [kept]);
+      return "the home-relative filters left only the intended skill";
+    });
+
+    const packageSkills = async (env: IsolatedEnv, names: string[], filters: string[] = [], manifest?: string[]) => {
+      const source = join(env.cwd, "skill-package");
+      const paths = Object.fromEntries(names.map(name => [name, skillFile(source, name, `Skill ${name}`)]));
+      if (manifest) writeResource(source, "package.json", JSON.stringify({ name: "skill-package", pi: { skills: manifest } }));
+      batchSettings(env, { packages: [filters.length ? { source, skills: filters } : source] });
+      const { commands, stderr } = await batchCommands(env);
+      assert(stderr === "", stderr);
+      return { paths, found: commands.filter(command => command.source === "skill").map(command => command.path) };
+    };
+
+    await runScenario("[#20467] A package skill manifest can exclude a skill with a glob", async (env) => {
+      const { paths, found } = await packageSkills(env, ["kept", "excluded"], [], ["skills", "!**/excluded"]);
+      deepStrictEqual(found, [paths.kept]);
+      return "only the manifest-enabled skill became a command";
+    });
+
+    await runScenario("[#20468] Positive manifest globs expand before skill discovery", async (env) => {
+      const source = join(env.cwd, "glob-package");
+      const first = skillFile(join(source, "plugins", "first"), "first-skill", "First plugin skill");
+      const second = skillFile(join(source, "plugins", "second"), "second-skill", "Second plugin skill");
+      skillFile(join(source, "elsewhere"), "not-matched", "Unmatched skill");
+      writeResource(source, "package.json", JSON.stringify({ name: "glob-package", pi: { skills: ["plugins/*/skills"] } }));
+      batchSettings(env, { packages: [source] });
+      const { commands } = await batchCommands(env);
+      deepStrictEqual(commands.filter(command => command.source === "skill").map(command => command.path).sort(), [first, second]);
+      return "both matched plugin directories supplied skills";
+    });
+
+    await runScenario("[#20479] One package filter can force-include two skills", async (env) => {
+      const { paths, found } = await packageSkills(env, ["alpha", "beta", "gamma"],
+        ["!**/*", "+skills/alpha", "+skills/gamma"]);
+      deepStrictEqual(found.sort(), [paths.alpha, paths.gamma]);
+      return "both selected skills survived the blanket exclusion";
+    });
+
+    await runScenario("[#20382] An ordinary launch without packages lists no package-sourced commands", async (env) => {
+      const source = join(env.cwd, "available-package");
+      const path = skillFile(source, "packaged", "Available package skill");
+      const empty = await batchCommands(env);
+      deepStrictEqual(empty.commands.filter(command => command.path?.startsWith(source)), []);
+      batchSettings(env, { packages: [source] });
+      const populated = await batchCommands(env);
+      deepStrictEqual(populated.commands.filter(command => command.path?.startsWith(source)).map(command => command.path), [path]);
+      return "the package became visible only after configuration";
+    });
+
+    const extensionMarker = (root: string, path: string, marker: string) => writeResource(root, path, `
+      import { appendFileSync } from "node:fs";
+      export default pi => pi.on("session_start", () => appendFileSync("loaded.txt", ${JSON.stringify(marker + "\n")}));
+    `);
+    const loadedExtensions = async (env: IsolatedEnv, args: string[] = []) => {
+      const result = await runLiveCommand(bin, ["--offline", "--no-mcp", "--print", ...ephemeralArgs, ...args, "Load resources."], env);
+      deepStrictEqual(result, { code: 0, stdout: "mock default response\n", stderr: "" });
+      const file = join(env.cwd, "loaded.txt");
+      return existsSync(file) ? readFileSync(file, "utf8").trimEnd().split("\n").sort() : [];
+    };
+    const packageManifest = (source: string, pi: Record<string, unknown>) =>
+      writeResource(source, "package.json", JSON.stringify({ name: "batch-package", pi }));
+
+    await runScenario("[#20383] Explicit local extension files in settings are loaded", async (env) => {
+      extensionMarker(env.agentDir, "extra/configured.ts", "configured");
+      batchSettings(env, { extensions: ["extra/configured.ts"] });
+      deepStrictEqual(await loadedExtensions(env), ["configured"]);
+      return "the configured extension received session_start";
+    });
+
+    await runScenario("[#20387] Project resource paths resolve from the project settings directory", async (env) => {
+      const project = join(env.cwd, ".pi");
+      extensionMarker(project, "extra/project.ts", "project");
+      extensionMarker(env.cwd, "extra/project.ts", "wrong-base");
+      batchSettings(env, { extensions: ["extra/project.ts"] }, project);
+      deepStrictEqual(await loadedExtensions(env, ["--approve"]), ["project"]);
+      return "only the extension relative to the project settings file ran";
+    });
+
+    await runScenario("[#20409] A manifest with only changelog metadata keeps convention discovery", async (env) => {
+      const source = join(env.cwd, "convention-package");
+      extensionMarker(source, "extensions/index.ts", "convention");
+      writeResource(source, "CHANGELOG.md", "## 1.0.0\n\nInitial release.");
+      packageManifest(source, { changelogPath: "CHANGELOG.md" });
+      batchSettings(env, { packages: [source] });
+      deepStrictEqual(await loadedExtensions(env), ["convention"]);
+      return "the changelog-only manifest still loaded the conventional extension";
+    });
+
+    await runScenario("[#20413] Local package installation emits no package-manager progress messages", async (env) => {
+      const source = join(env.cwd, "local-package");
+      extensionMarker(source, "extensions/index.ts", "installed");
+      const result = await runLiveCommand(bin, ["install", source, "--offline"], env);
+      deepStrictEqual(result, { code: 0, stdout: `Installed ${source}\n`, stderr: "" });
+      const settings = JSON.parse(readFileSync(join(env.agentDir, "settings.json"), "utf8"));
+      deepStrictEqual(settings.packages.map((path: string) => resolve(env.agentDir, path)), [source]);
+      return "the command persisted the source and printed only the installation result";
+    });
+
+    await runScenario("[#20465] A literal extension path needs no filter syntax", async (env) => {
+      extensionMarker(env.agentDir, "manual/chosen.ts", "chosen");
+      extensionMarker(env.agentDir, "manual/other.ts", "other");
+      batchSettings(env, { extensions: ["manual/chosen.ts"] });
+      deepStrictEqual(await loadedExtensions(env), ["chosen"]);
+      return "the literal file loaded without its sibling";
+    });
+
+    await runScenario("[#20469] Manifest discovery sorts globs and honors exact hidden and linked entries", async (env) => {
+      const source = join(env.cwd, "glob-package");
+      extensionMarker(source, "extension-files/z.ts", "z");
+      extensionMarker(source, "extension-files/a.ts", "a");
+      extensionMarker(source, "extension-files/.ignored.ts", "ignored");
+      extensionMarker(source, "extension-files/nested/.hidden.ts", "hidden");
+      extensionMarker(source, "extension-groups/group/index.ts", "group");
+      const local = skillFile(join(source, "plugins", "local"), "local-skill", "Local plugin skill");
+      const linkedPlugin = join(source, "linked-plugin");
+      skillFile(linkedPlugin, "linked-skill", "Linked plugin skill");
+      symlinkSync(linkedPlugin, join(source, "plugins", "linked"), "dir");
+      packageManifest(source, {
+        extensions: ["./extension-files/*.ts", "./extension-files/**/.ignored.ts",
+          "./extension-files/nested/.hidden.ts", "./extension-groups/*/"],
+        skills: ["./plugins/*/skills", "./plugins/linked/skills"],
+      });
+      batchSettings(env, { packages: [source] });
+      await loadedExtensions(env);
+      deepStrictEqual(readFileSync(join(env.cwd, "loaded.txt"), "utf8").trimEnd().split("\n"), ["a", "z", "hidden", "group"]);
+      const system = messageText(mock.requests[0], "system").join("\n");
+      const locations = [...system.matchAll(/<location>([^<]+)<\/location>/g)].map(match => match[1]).sort();
+      deepStrictEqual(locations, [join(source, "plugins/linked/skills/linked-skill/SKILL.md"), local].sort());
+      return "the exact extension order and both skill sources reached startup";
+    });
+
+    await runScenario("[#20470] Settings filters add exclusions on top of package manifest exclusions", async (env) => {
+      const source = join(env.cwd, "filtered-package");
+      for (const name of ["kept", "user-excluded", "manifest-excluded"]) extensionMarker(source, `extensions/${name}.ts`, name);
+      packageManifest(source, { extensions: ["extensions", "!**/manifest-excluded.ts"] });
+      batchSettings(env, { packages: [{ source, extensions: ["!**/user-excluded.ts"] }] });
+      deepStrictEqual(await loadedExtensions(env), ["kept"]);
+      return "the extension loader applied both exclusions";
+    });
+
+    await runScenario("[#20475] A project package with autoload disabled can subtract from a global package", async (env) => {
+      const source = join(env.agentDir, "npm", "node_modules", "batch-delta");
+      writeResource(source, "package.json", JSON.stringify({ name: "batch-delta", version: "1.0.0" }));
+      extensionMarker(source, "extensions/kept.ts", "kept");
+      extensionMarker(source, "extensions/removed.ts", "removed");
+      batchSettings(env, { packages: ["npm:batch-delta"] });
+      batchSettings(env, { packages: [{ source: "npm:batch-delta", autoload: false, extensions: ["-extensions/removed.ts"] }] },
+        join(env.cwd, ".pi"));
+      deepStrictEqual(await loadedExtensions(env), ["kept", "removed"]);
+      rmSync(join(env.cwd, "loaded.txt"));
+      deepStrictEqual(await loadedExtensions(env, ["--approve"]), ["kept"]);
+      return "approving the project applied its exclusion to the installed global package";
+    });
+
+    await runScenario("[#20476] A project package with autoload disabled loads only its positive allowlist", async (env) => {
+      const source = join(env.cwd, "project-package");
+      extensionMarker(source, "extensions/kept.ts", "kept");
+      extensionMarker(source, "extensions/unlisted.ts", "unlisted");
+      skillFile(source, "unlisted", "Unlisted package skill");
+      batchSettings(env, { packages: [{ source, autoload: false, extensions: ["+extensions/kept.ts"] }] }, join(env.cwd, ".pi"));
+      deepStrictEqual(await loadedExtensions(env, ["--approve"]), ["kept"]);
+      assert(!messageText(mock.requests[0], "system").join("\n").includes("<name>unlisted</name>"), JSON.stringify(mock.requests[0].messages));
+      return "only the explicitly enabled extension loaded";
+    });
+
+    await runScenario("[#20478] Package settings can restore one extension after a blanket exclusion", async (env) => {
+      const source = join(env.cwd, "filtered-package");
+      for (const name of ["alpha", "beta", "gamma"]) extensionMarker(source, `extensions/${name}.ts`, name);
+      batchSettings(env, { packages: [{ source, extensions: ["!**/*.ts", "+extensions/beta.ts"] }] });
+      deepStrictEqual(await loadedExtensions(env), ["beta"]);
+      return "the force-include restored exactly one extension";
+    });
+
+    await runScenario("[#20480] A top-level force-include overrides a specific extension exclusion", async (env) => {
+      extensionMarker(env.agentDir, "extra/first.ts", "first");
+      extensionMarker(env.agentDir, "extra/second.ts", "second");
+      batchSettings(env, { extensions: ["extra", "!extra/second.ts", "+extra/second.ts"] });
+      deepStrictEqual(await loadedExtensions(env), ["first", "second"]);
+      return "the restored file and its ordinary sibling both loaded";
+    });
+
+    await runScenario("[#20481] Package manifests can force-include an excluded extension", async (env) => {
+      const source = join(env.cwd, "filtered-package");
+      for (const name of ["alpha", "beta", "gamma"]) extensionMarker(source, `extensions/${name}.ts`, name);
+      packageManifest(source, { extensions: ["extensions", "!**/beta.ts", "+extensions/beta.ts"] });
+      batchSettings(env, { packages: [source] });
+      deepStrictEqual(await loadedExtensions(env), ["alpha", "beta", "gamma"]);
+      return "the manifest restored the excluded extension";
+    });
+
+    await runScenario("[#20486] The same local package in both settings scopes loads the project selection once", async (env) => {
+      const source = join(env.cwd, "shared-package");
+      extensionMarker(source, "extensions/shared.ts", "shared");
+      extensionMarker(source, "extensions/user-only.ts", "user-only");
+      batchSettings(env, { packages: [source] });
+      batchSettings(env, { packages: [{ source, extensions: ["!**/user-only.ts"] }] }, join(env.cwd, ".pi"));
+      deepStrictEqual(await loadedExtensions(env, ["--approve"]), ["shared"]);
+      return "the project filter won and the shared hook fired once";
+    });
+
+    await runScenario("[#20493] Package extension subdirectories load index modules but skip their helpers", async (env) => {
+      const source = join(env.cwd, "module-package");
+      const helper = extensionMarker(source, "extensions/nested/helper.ts", "standalone-helper");
+      appendFileSync(helper, "\nexport const helper = 'imported';\n");
+      writeResource(source, "extensions/nested/index.ts", `
+        import { appendFileSync } from "node:fs";
+        import { helper } from "./helper.ts";
+        export default pi => pi.on("session_start", () => appendFileSync("loaded.txt", helper + "\\n"));
+      `);
+      extensionMarker(source, "extensions/root.ts", "root");
+      batchSettings(env, { packages: [source] });
+      deepStrictEqual(await loadedExtensions(env), ["imported", "root"]);
+      return "the helper was imported by the entry point without being loaded as an extension";
+    });
+
+    await runScenario("[#20494] An extension subdirectory can declare a non-index entry point", async (env) => {
+      const source = join(env.cwd, "module-package");
+      const folder = join(source, "extensions", "nested");
+      extensionMarker(folder, "main.ts", "main");
+      extensionMarker(folder, "helper.ts", "helper");
+      packageManifest(folder, { extensions: ["./main.ts"] });
+      batchSettings(env, { packages: [source] });
+      deepStrictEqual(await loadedExtensions(env), ["main"]);
+      return "the inner manifest selected the main module only";
+    });
+
+    await runScenario("[#20495] Package discovery loads both loose modules and directory entry points", async (env) => {
+      const source = join(env.cwd, "module-package");
+      extensionMarker(source, "extensions/simple.ts", "simple");
+      extensionMarker(source, "extensions/complex/index.ts", "complex");
+      extensionMarker(source, "extensions/complex/a.ts", "a");
+      extensionMarker(source, "extensions/complex/b.ts", "b");
+      batchSettings(env, { packages: [source] });
+      deepStrictEqual(await loadedExtensions(env), ["complex", "simple"]);
+      return "the package loaded precisely the two entry points";
+    });
+
+    await runScenario("[#20496] Package extension folders with no declared entry point are ignored", async (env) => {
+      const source = join(env.cwd, "module-package");
+      extensionMarker(source, "extensions/no-entry/helper.ts", "helper");
+      extensionMarker(source, "extensions/no-entry/other.ts", "other");
+      extensionMarker(source, "extensions/valid.ts", "valid");
+      batchSettings(env, { packages: [source] });
+      deepStrictEqual(await loadedExtensions(env), ["valid"]);
+      return "the loose extension loaded and the entryless folder supplied nothing";
+    });
+
+    await runScenario("[#20513] Offline startup does not install a missing package source", async (env) => {
+      batchSettings(env, { packages: ["npm:batch7-offline-fixture", "git:example.invalid/team/batch7-offline"] });
+      env.env.PI_OFFLINE = "1";
+      const result = await runLiveCommand(bin, ["--no-mcp", "--print", ...ephemeralArgs, "Work offline."], env);
+      deepStrictEqual(result, { code: 0, stdout: "mock default response\n", stderr: "" });
+      for (const directory of ["npm", "git"]) {
+        assert(!existsSync(join(env.agentDir, directory)), `offline startup created ${directory}`);
+      }
+      return "the model request completed without installing either configured source";
+    });
+
+    const selectBatchTheme = async (env: IsolatedEnv, excluded: string, included: string) => {
+      const result = await runTui(bin, ["--offline", "--no-mcp", "--no-extensions", ...ephemeralArgs], env, [
+        ["\x1b[?2004h", `/theme ${excluded}\r`], ["Theme set to dark", `/theme ${included}\r`],
+        [`Theme set to ${included}`, "\x04"],
+      ]);
+      assert(result.code === 0 && !result.output.includes(`Theme set to ${excluded}`), result.output);
+      deepStrictEqual(JSON.parse(readFileSync(join(env.agentDir, "settings.json"), "utf8")).theme, included);
+    };
+    const themeFile = (root: string, name: string) =>
+      writeResource(root, `themes/${name}.json`, JSON.stringify({ name, colors: { accent: "#123456" } }));
+
+    await runScenario("[#20472] Package filters remove an excluded custom theme", async (env) => {
+      const source = join(env.cwd, "theme-package");
+      themeFile(source, "batch-kept");
+      themeFile(source, "batch-excluded");
+      batchSettings(env, { packages: [{ source, themes: ["!batch-excluded.json"] }] });
+      await selectBatchTheme(env, "batch-excluded", "batch-kept");
+      return "the package filter left the intended theme selectable";
+    });
+
+    await runScenario("[#20411] A directory package discovers extensions and themes without a manifest", async (env) => {
+      const source = join(env.cwd, "convention-package");
+      extensionMarker(source, "extensions/main.ts", "auto-extension");
+      themeFile(source, "auto-theme");
+      batchSettings(env, { packages: [source] });
+      deepStrictEqual(await loadedExtensions(env), ["auto-extension"]);
+      const result = await runTui(bin, ["--offline", "--no-mcp", "--no-extensions", ...ephemeralArgs], env, [
+        ["\x1b[?2004h", "/theme auto-theme\r"], ["Theme set to auto-theme", "\x04"],
+      ]);
+      assert(result.code === 0, result.output);
+      deepStrictEqual(JSON.parse(readFileSync(join(env.agentDir, "settings.json"), "utf8")).theme, "auto-theme");
+      return "both convention-based resources were usable";
+    });
+
+    // Package commands against local sources and installed fixtures.
+    await runScenario("[#21184] A local package install creates the absent project settings directory", async (env) => {
+      const source = join(env.cwd, "local-package");
+      extensionMarker(source, "extensions/index.ts", "local");
+      assert(!existsSync(join(env.cwd, ".pi")), "project settings directory already exists");
+      const result = await runLiveCommand(bin, ["install", "--local", source], env);
+      assert(result.code === 0 && result.stderr === "", JSON.stringify(result));
+      const settings = JSON.parse(readFileSync(join(env.cwd, ".pi", "settings.json"), "utf8"));
+      deepStrictEqual(settings.packages, ["../local-package"]);
+      return "the project directory and local package entry were created";
+    });
+
+    await runScenario("[#20511] Package update suggests the npm prefix for a configured source", async (env) => {
+      batchSettings(env, { packages: ["npm:batch-update-example"] });
+      const result = await runLiveCommand(bin, ["update", "batch-update-example"], env);
+      assert(result.code !== 0 && /did you mean.*npm:batch-update-example/i.test(result.stderr), JSON.stringify(result));
+      return "the update diagnostic spelled out the configured npm source";
+    });
+
+    await runScenario("[#20512] Package update suggests the git prefix for a configured source", async (env) => {
+      batchSettings(env, { packages: ["git:example.invalid/team/batch-update"] });
+      const result = await runLiveCommand(bin, ["update", "example.invalid/team/batch-update"], env);
+      assert(result.code !== 0 && /did you mean.*git:example\.invalid\/team\/batch-update/i.test(result.stderr), JSON.stringify(result));
+      return "the update diagnostic spelled out the configured Git source";
+    });
+
+    const gitFixture = async (env: IsolatedEnv) => {
+      const cwd = join(env.cwd, "git-package");
+      const gitEnv = { ...env, cwd };
+      const git = async (...args: string[]) => {
+        const result = await runLiveCommand("git", ["-c", "user.name=E2E", "-c", "user.email=e2e@example.invalid", ...args], gitEnv);
+        assert(result.code === 0, JSON.stringify(result));
+      };
+      packageManifest(cwd, { extensions: ["extensions"] });
+      extensionMarker(cwd, "extensions/main.ts", "version-one");
+      await git("init", "-b", "main");
+      await git("add", ".");
+      await git("commit", "-m", "First package revision");
+      await git("tag", "v1");
+      extensionMarker(cwd, "extensions/main.ts", "version-two");
+      await git("add", ".");
+      await git("commit", "-m", "Second package revision");
+      await git("tag", "v2");
+      return `git:file://${cwd}`;
+    };
+
+    const installBatchPackage = async (env: IsolatedEnv, source: string) => {
+      const result = await runLiveCommand(bin, ["install", source], env);
+      assert(result.code === 0 && result.stdout.includes(`Installed ${source}`), JSON.stringify(result));
+      return JSON.parse(readFileSync(join(env.agentDir, "settings.json"), "utf8")).packages;
+    };
+
+    await runScenario("[#20445] Reinstalling the same Git source and ref keeps one settings entry", async (env) => {
+      const source = (await gitFixture(env)) + "@v1";
+      deepStrictEqual(await installBatchPackage(env, source), [source]);
+      const path = join(env.agentDir, "settings.json");
+      const before = readFileSync(path, "utf8");
+      deepStrictEqual(await installBatchPackage(env, source), [source]);
+      deepStrictEqual(readFileSync(path, "utf8"), before);
+      return "the second successful install left the registration unchanged";
+    });
+
+    await runScenario("[#20446] Installing a different Git ref replaces the prior package source", async (env) => {
+      const source = await gitFixture(env);
+      deepStrictEqual(await installBatchPackage(env, source + "@v1"), [source + "@v1"]);
+      deepStrictEqual(await installBatchPackage(env, source + "@v2"), [source + "@v2"]);
+      return "the new ref replaced the old registration";
+    });
+
+    await runScenario("[#20447] Replacing a Git ref preserves the package's resource filters", async (env) => {
+      const source = await gitFixture(env);
+      const filters = { extensions: ["extensions/main.ts"], skills: [], prompts: ["prompts/review.md"], themes: ["themes/dark.json"] };
+      batchSettings(env, { packages: [{ source: source + "@v1", ...filters }] });
+      deepStrictEqual(await installBatchPackage(env, source + "@v2"), [{ source: source + "@v2", ...filters }]);
+      return "all four filter arrays survived the ref change";
+    });
+
+    await runScenario("[#20422] Installing a pinned Git ref switches an already installed checkout", async (env) => {
+      const source = await gitFixture(env);
+      await installBatchPackage(env, source);
+      deepStrictEqual(await loadedExtensions(env), ["version-two"]);
+      rmSync(join(env.cwd, "loaded.txt"));
+      await installBatchPackage(env, source + "@v1");
+      deepStrictEqual(await loadedExtensions(env), ["version-one"]);
+      return "normal startup loaded the extension from the newly pinned revision";
+    });
+
+    await runScenario("[#20420] A failed local Git clone leaves no package registration or checkout", async (env) => {
+      const source = `git:file://${join(env.root, "missing-repo")}`;
+      const result = await runLiveCommand(bin, ["install", source], env);
+      assert(result.code !== 0 && /clone/i.test(result.stderr), JSON.stringify(result));
+      assert(!existsSync(join(env.agentDir, "settings.json")), "failed clone registered a package");
+      const gitRoot = join(env.agentDir, "git");
+      assert(!existsSync(gitRoot) || !readdirSync(gitRoot, { recursive: true }).some(path => path.endsWith("missing-repo")),
+        "failed clone left a package checkout");
+      return "the real Git error left no installed package state";
+    });
+
+    await runScenario("[#20522] An offline package update avoids contacting configured remote sources", async (env) => {
+      const source = "npm:batch7-offline-update";
+      const path = batchSettings(env, { packages: [source] });
+      const before = readFileSync(path, "utf8");
+      const result = await runLiveCommand(bin, ["update", "--extensions", "--offline"], env);
+      deepStrictEqual(result, { code: 0, stdout: "Skipped package updates (offline mode)\n", stderr: "" });
+      deepStrictEqual(readFileSync(path, "utf8"), before);
+      assert(!existsSync(join(env.agentDir, "npm")), "offline update created an npm installation root");
+      return "the CLI reported its offline decision and left the configured source untouched";
+    });
+
+    // Settings changes through the existing CLI and TUI entry points.
+    const bashSettingOutput = async (env: IsolatedEnv) => {
+      mock.setTurns([{ toolCalls: [{ id: "shell-setting", name: "bash", args: { command: "printf '%s' \"$BATCH_SHELL\"" } }] },
+        { text: "Bash settings observed." }]);
+      const result = await runPrint(env, [...ephemeralArgs, "Run the shell fixture."]);
+      deepStrictEqual(result, { code: 0, stdout: "Bash settings observed.\n", stderr: "" });
+      deepStrictEqual(mock.requests.length, 2);
+      return extractToolResultText(mock.requests[1].messages, "shell-setting").trim();
+    };
+    const shellFixture = (root: string, relativePath: string) => {
+      const path = writeResource(root, relativePath, '#!/bin/sh\nexport BATCH_SHELL=custom-shell\nexec /bin/sh "$@"\n');
+      chmodSync(path, 0o755);
+      return path;
+    };
+
+    await runScenario("[#21203] Configured shell prefixes execute before the requested command", async (env) => {
+      batchSettings(env, { shellCommandPrefix: "export BATCH_SHELL=from-prefix" });
+      deepStrictEqual(await bashSettingOutput(env), "from-prefix");
+      return "the real shell inherited the prefix's exported variable";
+    });
+
+    await runScenario("[#21216] An absolute shellPath selects that shell executable", async (env) => {
+      const shell = shellFixture(env.cwd, "custom-shell");
+      batchSettings(env, { shellPath: shell });
+      deepStrictEqual(await bashSettingOutput(env), "custom-shell");
+      return "the absolute executable ran the requested bash tool command";
+    });
+
+    await runScenario("[#21217] A home-relative shellPath selects the shell under HOME", async (env) => {
+      shellFixture(env.home, "bin/custom-shell");
+      batchSettings(env, { shellPath: "~/bin/custom-shell" });
+      deepStrictEqual(await bashSettingOutput(env), "custom-shell");
+      return "the tilde-expanded executable ran the tool command";
+    });
+
+    await runScenario("[#21165] A live settings change takes precedence over an external edit of the same key", async (env) => {
+      const settings = batchSettings(env, { theme: "dark" });
+      themeFile(env.agentDir, "external-theme");
+      const edit = writeResource(env.cwd, "external-theme-edit.mjs", `
+        import { writeFileSync } from "node:fs";
+        export default pi => pi.registerCommand("external-theme-edit", {
+          handler: async (_args, ctx) => {
+            writeFileSync(${JSON.stringify(settings)}, JSON.stringify({
+              theme: "external-theme", defaultThinkingLevel: "low",
+            }));
+            ctx.ui.notify("External theme edit saved", "info");
+          },
+        });
+      `);
+      const result = await runTui(bin, ["--offline", "--no-mcp", "--no-extensions", "-e", edit, ...ephemeralArgs], env, [
+        ["\x1b[?2004h", "/external-theme-edit\r"], ["External theme edit saved", "/theme light\r"],
+        ["Theme set to light", "\x04"],
+      ]);
+      assert(result.code === 0, result.output);
+      const persisted = JSON.parse(readFileSync(settings, "utf8"));
+      deepStrictEqual([persisted.theme, persisted.defaultThinkingLevel], ["light", "low"]);
+      return "the theme update won while the unrelated external setting survived";
+    });
+
+    await runScenario("[#21179] Trusting a workspace loads project settings in the running session", async (env) => {
+      const global = writeResource(env.agentDir, "global-mode/fixture.md", "Global template selected.");
+      const project = writeResource(env.cwd, ".pi/project-mode/fixture.md", "Project template selected.");
+      batchSettings(env, { prompts: [global] });
+      batchSettings(env, { prompts: [project] }, join(env.cwd, ".pi"));
+      mock.setTurns([{ text: "GLOBAL-TURN", textChunkSize: 32 }, { text: "PROJECT-TURN", textChunkSize: 32 }]);
+      const result = await runTui(bin, ["--offline", "--no-mcp", "--no-extensions", "--no-approve", ...ephemeralArgs], env, [
+        ["\x1b[?2004h", "/fixture\r"], ["GLOBAL-TURN", "", "/trust\r"],
+        ["Current session: untrusted", "\r"], ["Trusted project:", "/fixture\r"],
+        ["PROJECT-TURN", "", "\x04"],
+      ]);
+      assert(result.code === 0 && mock.requests.length === 2, result.output);
+      deepStrictEqual(mock.requests.map(request => messageText(request, "user")), [
+        ["Global template selected."], ["Global template selected.", "Project template selected."],
+      ]);
+      return "the same template command began using the project setting after trust changed";
+    });
+
+    // HTML generated from real session exports.
+    await runScenario("[#19546] HTML export discards unrecognized terminal links and keeps their visible text", async (env) => {
+      const transcript = await exportToolText(env, "\x1b]8;;fixture:example\x07kept text\x1b]8;;\x07\x1b[2J");
+      assert(transcript.includes("kept text") && !transcript.includes("fixture:example") && !transcript.includes("\x1b"), transcript);
+      return "only the visible label survived export";
+    });
+
+    const exportImage = async (env: IsolatedEnv, mimeType: string, data: string) =>
+      transcriptHtml(await exportFixture(env, [{ type: "message", message: {
+        role: "user", content: [{ type: "image", mimeType, data }],
+      } }]));
+
+    await runScenario("[#19568] HTML export escapes the MIME portion of embedded image attributes", async (env) => {
+      const transcript = await exportImage(env, 'image/x-fixture"&', "AQID");
+      assert(transcript.includes('src="data:image/x-fixture&quot;&amp;;base64,AQID"'), transcript);
+      return "the image MIME value stayed within a single source attribute";
+    });
+
+    await runScenario("[#19569] HTML export escapes the data portion of embedded image attributes", async (env) => {
+      const transcript = await exportImage(env, "image/png", 'AQID"&');
+      assert(transcript.includes('src="data:image/png;base64,AQID&quot;&amp;"'), transcript);
+      return "the image data stayed within a single source attribute";
+    });
+
+    await runScenario("[#19570] HTML export escapes transcript and sidebar entry identifiers", async (env) => {
+      const html = await exportFixture(env, [{ id: 'fixture"&', type: "message", message: {
+        role: "user", content: "Entry identifier fixture.",
+      } }]);
+      assert(html.includes('data-entry-id="fixture&quot;&amp;"'), html.slice(0, 8000));
+      assert(transcriptHtml(html).includes('id="entry-fixture&quot;&amp;"'), transcriptHtml(html));
+      return "both entry attributes used the same escaped identifier";
+    });
+
+    await runScenario("[#19571] Exported tree labels escape markup in session metadata", async (env) => {
+      const html = await exportFixture(env, [
+        { type: "message", message: { role: "toolResult", toolName: "tool<&>", toolCallId: "fixture", content: [] } },
+        { type: "model_change", provider: "local", modelId: "model<&>" },
+      ]);
+      const tree = html.match(/<div id="tree-container">([\s\S]*?)<\/div>/)?.[1];
+      assert(tree && tree.includes("tool&lt;&amp;&gt;") && tree.includes("model&lt;&amp;&gt;"), tree ?? "missing sidebar");
+      assert(!tree.includes("tool<&>") && !tree.includes("model<&>"), tree);
+      return "both metadata values appeared as visible text";
+    });
+
+    await runScenario("[#19572] Model labels in exported HTML headers render as text", async (env) => {
+      const html = await exportFixture(env, [
+        { type: "model_change", provider: "local", modelId: "fixture<&>" },
+        { type: "message", message: { role: "assistant", provider: "local", model: "fixture<&>", content: [] } },
+      ]);
+      const header = html.match(/<div class="meta-grid">([\s\S]*?)<\/div>/)?.[1];
+      assert(header?.includes("local/fixture&lt;&amp;&gt;") && !header.includes("local/fixture<&>"), header ?? "missing header");
+      return "the header escaped the model's markup characters";
+    });
+
+    const exportedMarkdown = async (env: IsolatedEnv, content: string) =>
+      transcriptHtml(await exportFixture(env, [{ type: "message", message: { role: "assistant", content: [{ type: "text", text: content }] } }]));
+
+    await runScenario("[#19564] Exported Markdown retains allowed link schemes and omits unknown schemes", async (env) => {
+      const html = await exportedMarkdown(env,
+        "[site](https://example.com/docs) [email](mailto:docs@example.com) [custom](fixture:blocked)");
+      assert(html.includes('href="https://example.com/docs"') && html.includes('href="mailto:docs@example.com"')
+        && html.includes("custom") && !html.includes('href="fixture:'), html);
+      return "both allowed schemes retained links while the unknown scheme stayed plain text";
+    });
+
+    await runScenario("[#19565] Exported Markdown omits images with unknown URL schemes", async (env) => {
+      const html = await exportedMarkdown(env, "![kept](https://example.com/image.png) ![excluded](fixture:blocked)");
+      assert(html.includes('src="https://example.com/image.png"') && html.includes("excluded") && !html.includes('src="fixture:'), html);
+      return "the HTTPS image was retained and the unknown scheme had no image source";
+    });
+
+    await runScenario("[#19566] Exported Markdown strips control bytes from URLs", async (env) => {
+      const html = await exportedMarkdown(env, "[kept](https://exam\u0007ple.com/docs) [excluded](fix\u0007ture:blocked)");
+      assert(html.includes('href="https://example.com/docs"') && html.includes("excluded")
+        && !html.includes('href="fixture:') && !html.includes("\u0007"), html);
+      return "control bytes were removed before emitting or rejecting the URLs";
+    });
+
+    await runScenario("[#19567] Exported Markdown escapes ampersands in link attributes", async (env) => {
+      const html = await exportedMarkdown(env, "[params](https://example.com/docs?a=one&b=two)");
+      assert(html.includes('href="https://example.com/docs?a=one&amp;b=two"') && html.includes(">params</a>"), html);
+      return "the link retained both query parameters in an escaped attribute";
+    });
+
   } finally {
     mock.stop();
     for (const sp of spillFilesToClean) {
