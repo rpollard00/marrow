@@ -22,6 +22,9 @@
 #define BP_MAX_SESSIONS         32u
 #define BP_MAX_ACTIVE_DOWNLOADS 32u
 #define BP_ORIGIN_CAP           512u
+// Host bridge v1 bounds from ribo_core/bridge_wire.blood.
+#define BP_BRIDGE_TITLE_MAX_CODE_POINTS 256
+#define BP_BRIDGE_ROUTE_MAX_CODE_POINTS 2048
 
 typedef struct {
     uint64_t wv_handle;
@@ -1173,8 +1176,7 @@ uint64_t blood_host_webview_open(const uint8_t *storage_dir, uint64_t storage_le
     g_signal_connect(wv->ucm, "script-message-received::__bloodpie_bridge", G_CALLBACK(on_bridge_message), wv);
     webkit_user_content_manager_register_script_message_handler(wv->ucm, "__bloodpie_bridge", NULL);
 
-    char script_src[1280];
-    snprintf(script_src, sizeof(script_src),
+    g_autofree char *script_src = g_strdup_printf(
              "(() => {"
              "  if (window !== window.top) return;"
              "  const _wk = window.webkit;"
@@ -1186,6 +1188,14 @@ uint64_t blood_host_webview_open(const uint8_t *storage_dir, uint64_t storage_le
              "  const piHost = Object.freeze({"
              "    postMessage(msg) {"
              "      if (window !== window.top) return;"
+             "      if (msg?.kind === 'route' && msg.version === 1 && typeof msg.title === 'string') {"
+             "        let end = 0, count = 0;"
+             "        for (const point of msg.title) {"
+             "          if (count++ === " G_STRINGIFY(BP_BRIDGE_TITLE_MAX_CODE_POINTS) ") break;"
+             "          end += point.length;"
+             "        }"
+             "        if (end < msg.title.length) msg = { ...msg, title: msg.title.slice(0, end) };"
+             "      }"
              "      _bpSend({ __bp_nonce: _bpNonce, __bp_origin: location.origin, __bp_payload: msg });"
              "    }"
              "  });"
@@ -1627,7 +1637,32 @@ void blood_host_webview_dispatch_event(uint64_t h, const uint8_t *detail_json, u
         "if (origin && location.origin !== origin) return;"
         "let detail;"
         "try { detail = JSON.parse(detailJson); } catch { return; }"
-        "window.dispatchEvent(new CustomEvent('pi-host', { detail }));";
+        "if (detail?.kind === 'navigate' && detail.version === 1) {"
+        "  let url;"
+        "  try { url = new URL(detail.key, location.href); } catch { return; }"
+        "  const key = url.pathname + url.search;"
+        // The serialized HTTP(S) path and query are ASCII, so length counts their code points.
+        "  if (url.origin !== location.origin || key.length > " G_STRINGIFY(BP_BRIDGE_ROUTE_MAX_CODE_POINTS) ") {"
+        "    console.warn(\"host-bridge: the host named no route of the page's\");"
+        "    return;"
+        "  }"
+        "  detail.key = key;"
+        "  if (key === location.pathname + location.search) detail.entry = 'replace';"
+        "}"
+        "window.dispatchEvent(new CustomEvent('pi-host', { detail }));"
+        // The embedded fallback page applies a fixed width. Upgrade that value where it opted in
+        // by applying the host's titlebar width. A page already using the inset keeps its own CSS.
+        "if ((detail?.kind === 'hello' || detail?.kind === 'values') && detail.version === 1) {"
+        "  const values = detail.values;"
+        "  const right = values?.titlebarAreaInsetRight;"
+        "  const area = values?.titlebarArea;"
+        "  if (!Number.isFinite(right) || !Number.isFinite(area?.x) || !Number.isFinite(area?.width)) return;"
+        "  const style = document.documentElement?.style;"
+        "  const property = '--titlebar-area-width';"
+        "  if (style?.getPropertyValue(property) === area.width + 'px') {"
+        "    style.setProperty(property, 'calc(100vw - ' + area.x + 'px - ' + right + 'px)');"
+        "  }"
+        "}";
     GVariantBuilder args;
     g_variant_builder_init(&args, G_VARIANT_TYPE("a{sv}"));
     g_variant_builder_add(&args, "{sv}", "origin", g_variant_new_string(wv->expected_origin));
