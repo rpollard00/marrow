@@ -14,6 +14,7 @@
  */
 
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -3599,6 +3600,8 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
             assert(login.code === 1 && grants.length === 0, JSON.stringify(login));
             if (fixture.error) assert(login.stderr.includes(fixture.error), login.stderr);
             if (fixture.wrongCallback) {
+              const deadline = performance.now() + 15_000;
+              while (!callbackReply && performance.now() < deadline) await Bun.sleep(20);
               assert(callbackReply?.status === 400 && callbackReply.contentType === "text/html; charset=utf-8"
                 && callbackReply.body.includes("Unexpected redirect URI"), JSON.stringify(callbackReply));
               assert(login.stderr.includes("arrived on another redirect URI"), login.stderr);
@@ -5326,6 +5329,265 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
         } finally {
           if (ownsLock) rmSync(lockFile, { force: true });
           await server.stop(true);
+        }
+      });
+    }
+    for (const fixture of [
+      { name: "unrelated browser request leaves the OAuth sign-in pending", mode: "unrelated" },
+      { name: "stale loopback state leaves the current OAuth sign-in pending", mode: "stale" },
+      { name: "loopback request without state leaves the OAuth sign-in pending", mode: "no-state" },
+      { name: "OAuth denial with the current state displays the reason and ends sign-in", mode: "denied" },
+      { name: "OAuth callback with matching state but no code ends sign-in", mode: "no-code" },
+      { name: "[#24317] a second sign-in refreshes stored tokens without opening the browser", mode: "refresh" },
+      { name: "[#24323] a second OAuth sign-in supersedes the first pending authorization", mode: "superseded" },
+      { name: "[#24283] changing the MCP server URL invalidates the stored OAuth grant", mode: "resource" },
+      { name: "[#24285] metadata discovery rejects an issuer other than the advertised authorization server", mode: "issuer" },
+      { name: "OAuth login rejects every upstream non-HTTP authorization endpoint before launching it", mode: "endpoint" },
+      { name: "a granted OAuth scope survives a code exchange and refresh that omit scope", mode: "scope" },
+      { name: "advertised OAuth scopes request offline consent and become the saved grant", mode: "advertised-scope" },
+    ]) {
+      await runScenario(fixture.name, async env => {
+        const grants: URLSearchParams[] = [];
+        const registrations: Record<string, unknown>[] = [];
+        const authorizations: URL[] = [];
+        const codes = new Map<string, URL>();
+        const pending = new Set<ReturnType<typeof Bun.spawn>>();
+        const stateFile = join(env.agentDir, "mcp-oauth", "batch.json");
+        const saved = () => JSON.parse(readFileSync(stateFile, "utf8"));
+        const capture = join(env.cwd, "opened-url");
+        const loginArgs = [bin, "mcp", "login", "batch", "--timeout", "20"];
+        let authorizationEndpoint: string | undefined;
+        const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+          const url = new URL(req.url);
+          switch (url.pathname) {
+            case "/.well-known/oauth-protected-resource/mcp":
+            case "/.well-known/oauth-protected-resource/mcp/replacement":
+              return Response.json({
+                resource: url.href.replace("/.well-known/oauth-protected-resource", ""),
+                authorization_servers: [url.origin],
+                scopes_supported: fixture.mode === "advertised-scope" ? ["issues:read", "offline_access"] : undefined,
+              });
+            case "/.well-known/oauth-authorization-server":
+              return Response.json({
+                issuer: fixture.mode === "issuer" ? "https://idp.example" : url.origin,
+                authorization_endpoint: authorizationEndpoint ?? `${url.origin}/authorize`,
+                token_endpoint: `${url.origin}/token`,
+                registration_endpoint: `${url.origin}/register`,
+                response_types_supported: ["code"], code_challenge_methods_supported: ["S256"],
+                token_endpoint_auth_methods_supported: ["none"],
+              });
+            case "/register": {
+              const registration = await req.json();
+              registrations.push(registration);
+              return Response.json({ ...registration, client_id: `client-${registrations.length}` }, { status: 201 });
+            }
+            case "/authorize": {
+              authorizations.push(url);
+              const code = `code-${authorizations.length}`;
+              codes.set(code, url);
+              const redirect = new URL(url.searchParams.get("redirect_uri")!);
+              redirect.searchParams.set("state", url.searchParams.get("state")!);
+              redirect.searchParams.set("code", code);
+              return Response.redirect(redirect);
+            }
+            case "/token": {
+              const params = new URLSearchParams(await req.text());
+              grants.push(params);
+              if (params.get("grant_type") === "authorization_code") {
+                const code = params.get("code")!;
+                const authorization = codes.get(code);
+                const challenge = createHash("sha256").update(params.get("code_verifier") ?? "").digest("base64url");
+                if (!authorization || authorization.searchParams.get("code_challenge") !== challenge
+                    || authorization.searchParams.get("client_id") !== params.get("client_id")
+                    || authorization.searchParams.get("redirect_uri") !== params.get("redirect_uri")) {
+                  return Response.json({ error: "invalid_grant" }, { status: 400 });
+                }
+                codes.delete(code);
+              } else if (params.get("grant_type") !== "refresh_token" || params.get("refresh_token") !== "refresh-1"
+                  || params.get("client_id") !== "client-1") {
+                return Response.json({ error: "invalid_grant" }, { status: 400 });
+              }
+              return Response.json({
+                access_token: `access-${grants.length}`, refresh_token: `refresh-${grants.length}`, token_type: "Bearer",
+              });
+            }
+            default:
+              return new Response(null, { status: 404 });
+          }
+        } });
+        const start = (label: string) => {
+          const path = `${capture}-${label}`;
+          const proc = Bun.spawn(loginArgs, {
+            cwd: env.cwd, env: { ...env.env, MCP_BROWSER_CAPTURE: path }, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+          });
+          pending.add(proc);
+          const stdout = new Response(proc.stdout).text();
+          const stderr = new Response(proc.stderr).text();
+          const finished = async () => ({ code: await proc.exited, stdout: await stdout, stderr: await stderr });
+          const redirect = async () => {
+            const deadline = performance.now() + 15_000;
+            while (!existsSync(path) && proc.exitCode === null && performance.now() < deadline) await Bun.sleep(20);
+            assert(existsSync(path), proc.exitCode === null ? "browser did not open" : JSON.stringify(await finished()));
+            const authorization = new URL(readFileSync(path, "utf8").trim());
+            const response = await fetch(authorization, { redirect: "manual", signal: AbortSignal.timeout(5000) });
+            const location = response.headers.get("location");
+            assert(response.status === 302 && location, `authorization returned ${response.status}`);
+            return new URL(location);
+          };
+          return { path, finished, redirect };
+        };
+        const callback = (url: URL) => fetch(url, { signal: AbortSignal.timeout(5000) });
+        try {
+          writeFileSync(join(env.cwd, "xdg-open"),
+            '#!/bin/sh\nprintf "%s\\n" "$1" > "$MCP_BROWSER_CAPTURE.tmp"\nmv "$MCP_BROWSER_CAPTURE.tmp" "$MCP_BROWSER_CAPTURE"\n',
+            { mode: 0o755 });
+          env.env.PATH = `${env.cwd}:${env.env.PATH}`;
+          writeMcpConfig(env, { mcpServers: { batch: {
+            url: new URL("/mcp", server.url).href,
+            oauth: { callbackUrl: "http://127.0.0.1/callback", scope: fixture.mode === "scope" ? "issues:read" : undefined },
+          } } });
+
+          if (fixture.mode === "issuer" || fixture.mode === "endpoint") {
+            const invalidEndpoints = fixture.mode === "issuer" ? [undefined] : ["file://idp.example/share/x.exe", "search-ms:query=x", "ms-msdt:/id"];
+            for (const [i, endpoint] of invalidEndpoints.entries()) {
+              authorizationEndpoint = endpoint;
+              const attempt = start(`rejected-${i}`);
+              const result = await attempt.finished();
+              const error = fixture.mode === "issuer" ? /issuer.*mismatch/i : /invalid authorization endpoint/i;
+              assert(result.code === 1 && error.test(result.stderr) && !existsSync(attempt.path), JSON.stringify(result));
+            }
+            assert(grants.length === 0 && registrations.length === 0 && !existsSync(stateFile), "discovery failure changed OAuth state");
+            return "the login stopped during discovery";
+          }
+
+          const first = start("first");
+          const redirect = await first.redirect();
+          assert(redirect.searchParams.get("state") === saved().oauthState && saved().codeVerifier, JSON.stringify(saved()));
+
+          if (fixture.mode === "superseded") {
+            const second = start("second");
+            const next = await second.redirect();
+            assert(next.searchParams.get("state") !== redirect.searchParams.get("state"), "sign-ins reused state");
+            const response = await callback(redirect);
+            assert(response.status === 200, `first callback returned ${response.status}`);
+            await response.text();
+            const rejected = await first.finished();
+            assert(rejected.code === 1 && rejected.stderr.includes("Another sign-in to this MCP server started since")
+              && grants.length === 0 && saved().oauthState === next.searchParams.get("state"), JSON.stringify(rejected));
+            const current = await callback(next);
+            assert(current.status === 200, `second callback returned ${current.status}`);
+            await current.text();
+            assert((await second.finished()).code === 0 && grants[0]?.get("code") === "code-2", JSON.stringify(grants));
+            return "only the newer authorization reached token exchange";
+          }
+
+          const unrelated = new URL(redirect);
+          if (fixture.mode === "unrelated" || fixture.mode === "stale" || fixture.mode === "no-state") {
+            if (fixture.mode === "unrelated") unrelated.pathname = "/favicon.ico";
+            if (fixture.mode === "stale") unrelated.searchParams.set("state", "other-sign-in");
+            if (fixture.mode === "no-state") unrelated.searchParams.delete("state");
+            const response = await callback(unrelated);
+            const text = await response.text();
+            const status = fixture.mode === "unrelated" ? 404 : 400;
+            assert(response.status === status
+              && text.includes(status === 404 ? "Not found" : "Invalid or expired OAuth state"), text);
+          } else if (fixture.mode === "denied" || fixture.mode === "no-code") {
+            unrelated.searchParams.delete("code");
+            if (fixture.mode === "denied") {
+              unrelated.searchParams.set("error", "access_denied");
+              unrelated.searchParams.set("error_description", "Denied <by user>");
+            }
+            const response = await callback(unrelated);
+            const body = await response.text();
+            if (fixture.mode === "denied") {
+              assert(response.status === 200 && response.headers.get("content-type") === "text/html; charset=utf-8"
+                && body.includes("Authorization failed. You may close this window.")
+                && body.includes("Denied &lt;by user&gt;"), body);
+            } else {
+              assert(response.status === 400 && body.includes("Missing authorization code"), body);
+            }
+            const result = await first.finished();
+            assert(result.code === 1 && result.stderr.includes(fixture.mode === "denied"
+              ? "Denied <by user>" : "OAuth callback did not include an authorization code")
+              && grants.length === 0 && !saved().tokens, JSON.stringify(result));
+            return "the browser and CLI both reported the authorization failure";
+          }
+
+          assert(grants.length === 0 && !saved().tokens, "authorization was exchanged before its callback");
+          const response = await callback(redirect);
+          assert(response.status === 200 && (await response.text()).includes("Authorization complete."), "valid callback failed");
+          const signedIn = await first.finished();
+          assert(signedIn.code === 0 && saved().tokens.access_token === "access-1"
+            && grants[0]?.get("grant_type") === "authorization_code", JSON.stringify(signedIn));
+          if (fixture.mode === "advertised-scope") {
+            const query = authorizations[0]?.searchParams;
+            assert(query?.get("scope") === "issues:read offline_access" && query.get("prompt") === "consent"
+              && saved().tokens.scope === query.get("scope"), JSON.stringify(saved()));
+            return "the advertised scope reached the browser and was saved with the token";
+          }
+          if (fixture.mode === "resource") {
+            const replacementUrl = new URL("/mcp/replacement", server.url).href;
+            writeMcpConfig(env, { mcpServers: { batch: { url: replacementUrl, oauth: {} } } });
+            const replacement = start("replacement");
+            const next = await replacement.redirect();
+            assert(grants.map(grant => grant.get("grant_type")).join(",") === "authorization_code"
+              && saved().serverUrl === replacementUrl && saved().tokens === undefined
+              && authorizations[1]?.searchParams.get("resource") === replacementUrl, JSON.stringify(saved()));
+            const page = await callback(next);
+            assert(page.status === 200, "the replacement server's callback failed");
+            await page.text();
+            const result = await replacement.finished();
+            assert(result.code === 0 && saved().tokens.access_token === "access-2"
+              && grants[1]?.get("grant_type") === "authorization_code", JSON.stringify(result));
+            return "the replacement server obtained a new grant without refreshing the previous one";
+          }
+          if (fixture.mode === "refresh" || fixture.mode === "scope") {
+            if (fixture.mode === "scope") {
+              assert(saved().tokens.scope === "issues:read"
+                && authorizations[0]?.searchParams.get("scope") === "issues:read", JSON.stringify(saved()));
+            }
+            const second = start("refresh");
+            const refreshed = await second.finished();
+            assert(refreshed.code === 0 && !existsSync(second.path) && authorizations.length === 1
+              && grants[1]?.get("grant_type") === "refresh_token" && saved().tokens.access_token === "access-2",
+              JSON.stringify(refreshed));
+            if (fixture.mode === "scope") assert(saved().tokens.scope === "issues:read", JSON.stringify(saved()));
+            return "the second invocation refreshed the stored grant without opening a browser";
+          }
+          return "the valid callback completed the sign-in after the unrelated request";
+        } finally {
+          await Promise.all([...pending].map(stopFixtureProcess));
+          await server.stop(true);
+        }
+      });
+    }
+
+    for (const fixture of [
+      { name: "stdio EOF ignores trailing whitespace during initialization", tail: " \t\r", expected: "stdio MCP process closed stdout" },
+      { name: "stdio EOF reports a complete JSON response missing its frame delimiter", tail: JSON.stringify({
+        jsonrpc: "2.0", id: 1, result: wireInitialize("2025-06-18"),
+      }), expected: "MCP stdio server closed with an incomplete JSON-RPC message" },
+    ]) {
+      await runScenario(fixture.name, async env => {
+        const script = join(env.cwd, "unterminated.cjs");
+        const pidFile = join(env.cwd, "stdio.pid");
+        writeFileSync(script, `
+          require("node:fs").writeFileSync(process.argv[2], String(process.pid));
+          const lines = require("node:readline").createInterface({ input: process.stdin });
+          lines.once("line", line => {
+            if (JSON.parse(line).method !== "initialize") process.exit(2);
+            process.stdout.write(${JSON.stringify(fixture.tail)}, () => process.exit(0));
+          });
+        `);
+        writeMcpConfig(env, { mcpServers: { wire: { command: process.execPath, args: [script, pidFile] } } });
+        try {
+          const result = await runMito(bin, ["mcp", "list"], env);
+          assert(result.code === 1 && result.stdout.includes("wire: failed")
+            && result.stdout.includes(fixture.expected), result.stdout + result.stderr);
+          assert(waitDead(Number(readFileSync(pidFile, "utf8")), 15_000), "stdio fixture was not reaped");
+          return "the compiled client reported the expected stdout closure";
+        } finally {
+          if (existsSync(pidFile)) await reapFixturePid(Number(readFileSync(pidFile, "utf8")));
         }
       });
     }
