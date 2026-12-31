@@ -14,8 +14,9 @@
 #define BP_QJS_DEFAULT_MEM_BYTES (64u * 1024u * 1024u)
 #define BP_QJS_DEFAULT_STACK     (512u * 1024u)
 #define BP_QJS_DEFAULT_TIMEOUT   5000u
-#define BP_QJS_MAX_CONSOLE_BYTES (4u * 1024u * 1024u)
-#define BP_QJS_MAX_CONSOLE_ITEMS 100000u
+#define BP_QJS_MAX_OUTPUT_CHARS (16u * 1024u * 1024u)
+#define BP_QJS_MAX_OUTPUT_ITEMS 100000u
+#define BP_QJS_MAX_CONSOLE_BYTES (BP_QJS_MAX_OUTPUT_CHARS + 4096u)
 #define BP_QJS_MAX_PENDING_REQS  1024u
 
 #define BP_QJS_STATUS_OK               0
@@ -88,6 +89,8 @@ typedef struct BpQjsSession {
 
     BpBuf console_buf;
     size_t console_items;
+    size_t output_chars;
+    size_t output_items;
     BpBuf output_items_buf;
     BpBuf store_writes_buf;
     BpBuf result_buf;
@@ -371,22 +374,35 @@ static JSValue bp_emit_text_item(JSContext *ctx, JSValueConst val, bool is_conso
     size_t len = 0;
     const char *txt = JS_ToCStringLen(ctx, &len, val);
     if (!txt) return JS_EXCEPTION;
-    if (s->console_items >= BP_QJS_MAX_CONSOLE_ITEMS) {
+    size_t next_chars = s->output_chars + len;
+    size_t next_items = s->output_items + 1u;
+    if (next_chars > BP_QJS_MAX_OUTPUT_CHARS || next_items > BP_QJS_MAX_OUTPUT_ITEMS) {
         JS_FreeCString(ctx, txt);
         s->output_overflow = true;
         s->done = true;
         s->done_ok = false;
-        bp_buf_set_cstr(&s->error_buf, "RangeError: script output exceeded 100000 items");
-        return JS_ThrowRangeError(ctx, "script output exceeded 100000 items");
+        const char *limit_msg =
+            "RangeError: script output exceeded the limit of 16777216 characters or 100000 text(), image(), and console calls. "
+            "Print a summary instead, or write large data to a file with a tool.";
+        bp_buf_set_cstr(&s->error_buf, limit_msg);
+        return JS_ThrowRangeError(ctx,
+            "script output exceeded the limit of 16777216 characters or 100000 text(), image(), and console calls. "
+            "Print a summary instead, or write large data to a file with a tool.");
     }
+    s->output_chars = next_chars;
+    s->output_items = next_items;
     size_t sep = (s->console_buf.len > 0) ? 1u : 0u;
     if (s->console_buf.len + sep + len > BP_QJS_MAX_CONSOLE_BYTES) {
         JS_FreeCString(ctx, txt);
         s->output_overflow = true;
         s->done = true;
         s->done_ok = false;
-        bp_buf_set_cstr(&s->error_buf, "RangeError: script output exceeded 4194304 bytes");
-        return JS_ThrowRangeError(ctx, "script output exceeded 4194304 bytes");
+        bp_buf_set_cstr(&s->error_buf,
+            "RangeError: script output exceeded the limit of 16777216 characters or 100000 text(), image(), and console calls. "
+            "Print a summary instead, or write large data to a file with a tool.");
+        return JS_ThrowRangeError(ctx,
+            "script output exceeded the limit of 16777216 characters or 100000 text(), image(), and console calls. "
+            "Print a summary instead, or write large data to a file with a tool.");
     }
     if (sep > 0) bp_buf_append(&s->console_buf, "\n", 1u);
     bp_buf_append(&s->console_buf, txt, len);
@@ -428,6 +444,23 @@ static JSValue js_bridge_image(JSContext *ctx, JSValueConst this_val, int argc, 
         JS_FreeCString(ctx, data);
         return JS_EXCEPTION;
     }
+    size_t next_chars = s->output_chars + dlen;
+    size_t next_items = s->output_items + 1u;
+    if (next_chars > BP_QJS_MAX_OUTPUT_CHARS || next_items > BP_QJS_MAX_OUTPUT_ITEMS) {
+        JS_FreeCString(ctx, mime);
+        JS_FreeCString(ctx, data);
+        s->output_overflow = true;
+        s->done = true;
+        s->done_ok = false;
+        bp_buf_set_cstr(&s->error_buf,
+            "RangeError: script output exceeded the limit of 16777216 characters or 100000 text(), image(), and console calls. "
+            "Print a summary instead, or write large data to a file with a tool.");
+        return JS_ThrowRangeError(ctx,
+            "script output exceeded the limit of 16777216 characters or 100000 text(), image(), and console calls. "
+            "Print a summary instead, or write large data to a file with a tool.");
+    }
+    s->output_chars = next_chars;
+    s->output_items = next_items;
     if (s->output_items_buf.len > 0) bp_buf_append(&s->output_items_buf, ",", 1u);
     bp_buf_append(&s->output_items_buf, "{\"type\":\"image\",\"mimeType\":", 27u);
     bp_buf_append_json_str(&s->output_items_buf, mime, mlen);
@@ -615,7 +648,7 @@ static const char *PRELUDE_JS =
 "  function formatValue(v) {\n"
 "    if (typeof v === 'string') return v;\n"
 "    if (v instanceof ErrorCtor) return errorText(v);\n"
-"    if (typeof v === 'number' || typeof v === 'boolean' || v === null || v === undefined) return String(v);\n"
+"    if (typeof v === 'number') return String(v);\n"
 "    try {\n"
 "      const j = stringify(v);\n"
 "      return j === undefined ? String(v) : j;\n"
@@ -624,15 +657,19 @@ static const char *PRELUDE_JS =
 "    }\n"
 "  }\n"
 "\n"
+"  function outputText(v) {\n"
+"    if (v === undefined || v === null || (typeof v !== 'object' && typeof v !== 'function')) return String(v);\n"
+"    const j = stringify(v);\n"
+"    return j === undefined ? String(v) : j;\n"
+"  }\n"
 "  function text(v) {\n"
-"    if (finished) return;\n"
 "    let s;\n"
-"    if (typeof v === 'string') s = v;\n"
-"    else if (typeof v === 'number' || typeof v === 'boolean' || v === null || v === undefined) s = String(v);\n"
-"    else {\n"
-"      const j = stringify(v);\n"
-"      s = j === undefined ? String(v) : j;\n"
+"    try {\n"
+"      s = outputText(v);\n"
+"    } catch (e) {\n"
+"      throw new TypeErrorCtor(e instanceof ErrorCtor ? e.message : String(e));\n"
 "    }\n"
+"    if (finished) return;\n"
 "    bridge.text(s);\n"
 "  }\n"
 "\n"
@@ -657,7 +694,6 @@ static const char *PRELUDE_JS =
 "  }\n"
 "\n"
 "  function image(input) {\n"
-"    if (finished) return;\n"
 "    const url = imageUrl(input);\n"
 "    if (url === '') throw new TypeErrorCtor(IMAGE_HELPER_EXPECTS);\n"
 "    const colon = url.indexOf(':');\n"
@@ -679,18 +715,19 @@ static const char *PRELUDE_JS =
 "    if (!sig) {\n"
 "      throw new TypeErrorCtor('invalid image output. The image data is not a PNG, JPEG, GIF, or WebP image');\n"
 "    }\n"
+"    if (finished) return;\n"
 "    bridge.image(data, sig[0]);\n"
 "  }\n"
 "\n"
 "  function load(key) {\n"
-"    if (typeof key !== 'string') throw new TypeErrorCtor('load(key) expects a string');\n"
+"    if (typeof key !== 'string') throw new TypeErrorCtor('load() key must be a string');\n"
 "    if (!storeState.has(key)) return undefined;\n"
 "    const raw = storeState.get(key);\n"
 "    return raw === undefined ? undefined : parse(raw);\n"
 "  }\n"
 "\n"
 "  function store(key, value) {\n"
-"    if (typeof key !== 'string') throw new TypeErrorCtor('store(key, value) expects a string');\n"
+"    if (typeof key !== 'string') throw new TypeErrorCtor('store() key must be a string');\n"
 "    const previous = storeState.has(key) ? key.length + storeState.get(key).length : 0;\n"
 "    if (value === undefined) {\n"
 "      storeState.delete(key);\n"
@@ -738,8 +775,9 @@ static const char *PRELUDE_JS =
 "  const consoleObj = {};\n"
 "  for (const level of ['log', 'info', 'warn', 'error', 'debug']) {\n"
 "    consoleObj[level] = function (...args) {\n"
+"      const line = args.map(formatValue).join(' ');\n"
 "      if (finished) return;\n"
-"      bridge.console(args.map(formatValue).join(' '));\n"
+"      bridge.console(line);\n"
 "    };\n"
 "  }\n"
 "  Object.freeze(consoleObj);\n"
@@ -754,7 +792,7 @@ static const char *PRELUDE_JS =
 "  function enqueueRequest(kind, ns, fnName, argsJson, parseJsonResult) {\n"
 "    return new Promise((resolve, reject) => {\n"
 "      const id = nextCallId++;\n"
-"      pending.set(id, { resolve, reject, parseJsonResult });\n"
+"      pending.set(id, { resolve, reject, parseJsonResult, kind });\n"
 "      bridge.request(kind, id, ns, fnName, argsJson);\n"
 "    });\n"
 "  }\n"
@@ -765,8 +803,12 @@ static const char *PRELUDE_JS =
 "    }\n"
 "    let serialized;\n"
 "    if (argsJson === undefined) serialized = '{}';\n"
-"    else if (typeof argsJson === 'string') serialized = argsJson;\n"
-"    else {\n"
+"    else if (typeof argsJson === 'string') {\n"
+"      let isJson = false;\n"
+"      try { parse(argsJson); isJson = true; } catch {}\n"
+"      if (isJson) serialized = argsJson;\n"
+"      else { try { serialized = stringify(argsJson); } catch (e) { return Promise.reject(e); } }\n"
+"    } else {\n"
 "      try { serialized = stringify(argsJson); } catch (e) { return Promise.reject(e); }\n"
 "    }\n"
 "    return enqueueRequest(1, namespace, fn, serialized, true);\n"
@@ -793,23 +835,39 @@ static const char *PRELUDE_JS =
 "\n"
 "  function describeNamespace(ns) {\n"
 "    if (typeof ns !== 'string') {\n"
-"      return Promise.reject(new TypeErrorCtor('describeNamespace(ns) expects a string'));\n"
+"      return Promise.reject(new TypeErrorCtor('describeNamespace() expects a namespace name'));\n"
 "    }\n"
 "    return enqueueRequest(3, ns, 'describeNamespace', '', true);\n"
 "  }\n"
 "\n"
 "  function searchTools(query, opts) {\n"
-"    const payload = { query: typeof query === 'string' ? query : String(query === undefined || query === null ? '' : query) };\n"
-"    if (opts && typeof opts === 'object') {\n"
-"      if (typeof opts.namespace === 'string') payload.namespace = opts.namespace;\n"
-"      if (typeof opts.limit === 'number') payload.limit = opts.limit;\n"
+"    if (typeof query !== 'string') {\n"
+"      return Promise.reject(new TypeErrorCtor('searchTools() expects a query string'));\n"
+"    }\n"
+"    const payload = { query: query };\n"
+"    if (opts !== undefined && opts !== null) {\n"
+"      if (typeof opts !== 'object') {\n"
+"        return Promise.reject(new TypeErrorCtor('searchTools() options must be an object'));\n"
+"      }\n"
+"      if (opts.limit !== undefined) {\n"
+"        if (typeof opts.limit !== 'number' || !Number.isInteger(opts.limit) || opts.limit <= 0) {\n"
+"          return Promise.reject(new TypeErrorCtor('searchTools() limit must be a positive integer'));\n"
+"        }\n"
+"        payload.limit = opts.limit;\n"
+"      }\n"
+"      if (opts.namespace !== undefined && opts.namespace !== null) {\n"
+"        if (typeof opts.namespace !== 'string') {\n"
+"          return Promise.reject(new TypeErrorCtor('searchTools() namespace must be a string'));\n"
+"        }\n"
+"        payload.namespace = opts.namespace;\n"
+"      }\n"
 "    }\n"
 "    return enqueueRequest(4, '', 'searchTools', stringify(payload), true);\n"
 "  }\n"
 "\n"
 "  function describeTool(name) {\n"
 "    if (typeof name !== 'string') {\n"
-"      return Promise.reject(new TypeErrorCtor('describeTool(name) expects a string'));\n"
+"      return Promise.reject(new TypeErrorCtor('describeTool() expects a tool name'));\n"
 "    }\n"
 "    return enqueueRequest(5, name, 'describeTool', name, false);\n"
 "  }\n"
@@ -901,7 +959,7 @@ static const char *PRELUDE_JS =
 "      const desc = Object.getOwnPropertyDescriptor({\n"
 "        get accessor() { return value; },\n"
 "        set accessor(next) {\n"
-"          if (this === object) throw new TypeErrorCtor('Cannot assign to read only property ' + String(key));\n"
+"          if (this === object) throw new TypeErrorCtor('Cannot assign to read only property ' + String(key) + ' of a built-in');\n"
 "          if ((typeof this !== 'object' || this === null) && typeof this !== 'function') return;\n"
 "          Object.defineProperty(this, key, { value: next, writable: true, enumerable: true, configurable: true });\n"
 "        }\n"
@@ -919,12 +977,17 @@ static const char *PRELUDE_JS =
 "    }\n"
 "    add(Object.getPrototypeOf(function* () {}));\n"
 "    add(Object.getPrototypeOf(async function () {}));\n"
+"    add(Object.getPrototypeOf(async function* () {}));\n"
 "    add(Object.getPrototypeOf(Int8Array));\n"
 "    add(Object.getPrototypeOf([][Symbol.iterator]()));\n"
 "    add(Object.getPrototypeOf(new Map()[Symbol.iterator]()));\n"
 "    add(Object.getPrototypeOf(new Set()[Symbol.iterator]()));\n"
 "    add(Object.getPrototypeOf(''[Symbol.iterator]()));\n"
 "    add(Object.getPrototypeOf(/a/[Symbol.matchAll]('')));\n"
+"    if (typeof Iterator === 'function') {\n"
+"      if (typeof Iterator.prototype.map === 'function') add(Object.getPrototypeOf([].values().map((x) => x)));\n"
+"      if (typeof Iterator.from === 'function') add(Object.getPrototypeOf(Iterator.from({ next() {} })));\n"
+"    }\n"
 "    while (queue.length > 0) {\n"
 "      const obj = queue.pop();\n"
 "      add(Object.getPrototypeOf(obj));\n"
@@ -964,7 +1027,7 @@ static const char *PRELUDE_JS =
 "        msg = formatValue(err);\n"
 "      }\n"
 "    } catch {\n"
-"      msg = 'Script threw an undescribable error';\n"
+"      msg = 'The script threw a value that cannot be described';\n"
 "    }\n"
 "    bridge.done(false, msg, isOom, stack, '', false);\n"
 "  }\n"
@@ -1060,8 +1123,33 @@ static const char *PRELUDE_JS =
 "            return;\n"
 "          }\n"
 "          const id = nextCallId++;\n"
-"          pending.set(id, { resolve, reject, parseJsonResult: true });\n"
+"          pending.set(id, { resolve, reject, parseJsonResult: true, kind: kindNum });\n"
 "          bridge.request(kindNum, id, '', name, json);\n"
+"        });\n"
+"      };\n"
+"      const apiCaller = function (...args) {\n"
+"        return new Promise((resolve, reject) => {\n"
+"          let payload;\n"
+"          try {\n"
+"            if (args.length === 1 && typeof args[0] === 'string') payload = args[0];\n"
+"            else if (args.length === 1) {\n"
+"              const v = args[0];\n"
+"              payload = (v !== null && typeof v === 'object') ? stringify(v) : String(v);\n"
+"            } else {\n"
+"              const norm = args.map((a) => {\n"
+"                if (typeof a === 'string') return a;\n"
+"                if (a !== null && typeof a === 'object') return parse(stringify(a));\n"
+"                return String(a);\n"
+"              });\n"
+"              payload = stringify(norm);\n"
+"            }\n"
+"          } catch (e) {\n"
+"            reject(e);\n"
+"            return;\n"
+"          }\n"
+"          const id = nextCallId++;\n"
+"          pending.set(id, { resolve, reject, parseJsonResult: true, kind: 6 });\n"
+"          bridge.request(6, id, '', 'api', stringify([payload]));\n"
 "        });\n"
 "      };\n"
 "      function guard(target, label, names, hint, fallback, apply) {\n"
@@ -1165,7 +1253,7 @@ static const char *PRELUDE_JS =
 "      activeToolsProxy = guard(strictTools, 'tools', toolNames, toolsHint(''), namespaceOf);\n"
 "      const globalNamespaces = new Map();\n"
 "      for (const g of parsedGlobals) {\n"
-"        const fn = caller(6, g.name, g.spread === true);\n"
+"        const fn = (g.name === 'api' && g.spread === true) ? apiCaller : caller(6, g.name, g.spread === true);\n"
 "        const dot = g.name.indexOf('.');\n"
 "        if (dot === -1) {\n"
 "          if (g.name === 'api') { activeApi = fn; continue; }\n"
@@ -1197,7 +1285,7 @@ static const char *PRELUDE_JS =
 "      if (!entry) return;\n"
 "      pending.delete(callId);\n"
 "      if (!ok) {\n"
-"        const err = new ErrorCtor(payload || 'Host call failed');\n"
+"        const err = new ErrorCtor(payload);\n"
 "        if (typeof errStruct === 'string' && errStruct !== '') {\n"
 "          if (mode === 3) {\n"
 "            const props = parse(errStruct);\n"
@@ -1220,15 +1308,25 @@ static const char *PRELUDE_JS =
 "        entry.resolve(payload);\n"
 "        return;\n"
 "      }\n"
-"      if (payload === '' || payload === undefined) {\n"
-"        entry.resolve(null);\n"
+"      if (payload === undefined) {\n"
+"        entry.resolve(undefined);\n"
 "        return;\n"
 "      }\n"
+"      let value;\n"
 "      try {\n"
-"        entry.resolve(parse(payload));\n"
-"      } catch {\n"
-"        entry.resolve(payload);\n"
+"        value = parse(payload);\n"
+"      } catch (error) {\n"
+"        entry.reject(error);\n"
+"        return;\n"
 "      }\n"
+"      if (entry.kind === 3) {\n"
+"        if (value === null) { entry.resolve(undefined); return; }\n"
+"        if (value && typeof value === 'object' && !Array.isArray(value)) {\n"
+"          if (value.description === '') delete value.description;\n"
+"          if (value.instructions === '') delete value.instructions;\n"
+"        }\n"
+"      }\n"
+"      entry.resolve(value);\n"
 "    }\n"
 "  };\n"
 "})\n";
@@ -1360,7 +1458,7 @@ static int32_t bp_drain_jobs(BpQjsSession *s) {
     if (s->req_count > 0 || s->inflight_promises > 0) {
         return BP_QJS_STATUS_HOST_CALL_NEEDED;
     }
-    bp_buf_set_cstr(&s->error_buf, "Error: script stalled on an unsettled promise with no pending host calls");
+    bp_buf_set_cstr(&s->error_buf, "Error: script stalled: The script is waiting on a promise that can never settle: no tool call is pending, and timers do not exist here.");
     return BP_QJS_STATUS_EXCEPTION;
 }
 
@@ -1557,7 +1655,7 @@ int32_t bp_qjs_start(uint64_t h, const uint8_t *code, uint64_t code_len) {
     BpQjsSession *s = lookup_session(h);
     if (!s) return BP_QJS_STATUS_ERR_HANDLE;
 
-    const char *prefix = "(async () => {\"use strict\";";
+    const char *prefix = "(async () => {";
     const char *suffix = "\n})";
     size_t pre_len = strlen(prefix);
     size_t suf_len = strlen(suffix);
@@ -1678,7 +1776,7 @@ int32_t bp_qjs_get_fingerprint(uint64_t h, uint8_t *out, uint64_t cap, uint64_t 
     char buf[256];
     uint32_t hash = bp_fnv1a_utf8(PRELUDE_JS);
     int n = snprintf(buf, sizeof(buf),
-                     "quickjs-ng %s, prelude %08x, deterministic 1, stack %zu, heap %zu, budget none",
+                     "quickjs-wasi native, quickjs %s, prelude %08x, deterministic 1, stack %zu, heap %zu, budget none",
                      JS_GetVersion(), hash, s->max_stack_bytes, s->max_mem_bytes);
     if (n < 0) n = 0;
     uint64_t len = (uint64_t)n;
