@@ -738,6 +738,18 @@ pub fn ext_host_reload(
     }
 }
 
+priv fn ext_host_handles(
+    ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>,
+    event: str,
+) -> bool {
+    ext_host.with_mutex { mut hosts =>
+        let .Ok(host) = try Vec.pop_linear(mut hosts) else { return false }
+        let handles = host.has_event_handlers(event)
+        Vec.push_linear(mut hosts, move host)
+        handles
+    }
+}
+
 /// Cleanly emits a lifecycle event on `ext_host` if handlers are registered for `event`.
 pub fn ext_host_emit_event(
     ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>,
@@ -747,14 +759,27 @@ pub fn ext_host_emit_event(
 ) -> Option<marrow.mito_extensions.ExtEventResult>
     needs { std.sys.Clock }
 {
+    (try_ext_host_emit_event(ext_host, event, payload_json, options)).ok() ?? .None
+}
+
+priv fn try_ext_host_emit_event(
+    ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>,
+    event: str,
+    payload_json: str,
+    options: marrow.mito_extensions.ExtCallOptions
+) -> Result<Option<marrow.mito_extensions.ExtEventResult>, marrow.mito_extensions.ExtError>
+    needs { std.sys.Clock }
+{
     ext_host.with_mutex { mut hosts =>
-        if hosts.is_empty() { return .None }
-        let .Ok(h) = try Vec.pop_linear(mut hosts) else { return .None }
+        let .Ok(h) = try Vec.pop_linear(mut hosts) else { return .Ok(.None) }
         let host = move h
-        let out: Option<marrow.mito_extensions.ExtEventResult> = if host.has_event_handlers(event) {
-            (try host.emit_event(event, payload_json, options)).ok()
+        let out = if host.has_event_handlers(event) {
+            match try host.emit_event(event, payload_json, options) {
+                .Ok(res) => .Ok(.Some(res))
+                .Err(err) => .Err(err)
+            }
         } else {
-            .None
+            .Ok(.None)
         }
         Vec.push_linear(mut hosts, move host)
         out
@@ -1152,6 +1177,64 @@ pub fn build_next_turn_snapshot_from_ext_result(
     snap
 }
 
+/// Runs the extension input chain before skill and prompt-template expansion.
+/// Handler exceptions are reported alongside the chain's final decision.
+priv fn apply_extension_input(
+    ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>,
+    opts: marrow.mito_extensions.ExtCallOptions,
+    text: str,
+    images: Vec<marrow.mito_ai.ContentBlock>,
+    source: str,
+    mut hook_errors: Vec<marrow.mito_extensions.ExtLoadError>,
+    behavior: Option<str> = .None,
+) -> Result<Option<(str, Vec<marrow.mito_ai.ContentBlock>)>, str> needs { std.sys.Clock } {
+    if (ext_host.with_mutex { hosts => hosts.is_empty() }) { return .Ok(.Some((text.clone(), images.clone()))) }
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("text", text)
+        w.field_str("source", source)
+        if behavior is .Some(b) { w.field_str("streamingBehavior", b) }
+        if !images.is_empty() {
+            write_content_blocks(mut w, images, "images")
+        }
+    }
+    let res = match try_ext_host_emit_event(ext_host, "input", w.finish(), opts) {
+        .Ok(.Some(res)) => res
+        .Ok(.None) => return .Ok(.Some((text.clone(), images.clone())))
+        .Err(err) => return .Err("input hook failed: ${std.text.show(err)}")
+    }
+    hook_errors = res.errors.clone()
+    if res.action == "handled" { return .Ok(.None) }
+    if res.action != "transform" { return .Ok(.Some((text.clone(), images.clone()))) }
+    let bytes = std.bytes.of_str(res.payload_json)
+    let payload = std.json.Cursor.new(bytes.view_of())
+    let next_text = c_fstr(payload, "text") ?? text.clone()
+    let next_images = if c_field(payload, "images") is .Some(field) && c_kind(field) == .Array {
+        parse_rpc_images(payload)
+    } else {
+        images.clone()
+    }
+    .Ok(.Some((next_text, next_images)))
+}
+
+priv fn extension_message_end_replacement(
+    ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>,
+    message: marrow.mito_ai.Message,
+    opts: marrow.mito_extensions.ExtCallOptions,
+) -> Option<marrow.mito_ai.Message> needs { std.sys.Clock } {
+    if (ext_host.with_mutex { hosts => hosts.is_empty() }) { return .None }
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("type", "message_end")
+        let msg = std.json.Writer.new()
+        write_message_obj(mut msg, message)
+        write_raw_json_or(mut w, "message", msg.finish(), "{}")
+    }
+    let .Some(res) = ext_host_emit_event(ext_host, "message_end", w.finish(), opts) else { return .None }
+    let raw = res.replaced_message_json ?? return .None
+    decode_extension_message(raw)
+}
+
 priv fn decode_extension_message(raw: str) -> Option<marrow.mito_ai.Message> {
     let line = "{\"type\":\"message\",\"message\":$raw}"
     if (try marrow.mito_core.parse_entry_line(line, 1u64)) is .Ok(entry) {
@@ -1324,14 +1407,10 @@ pub fn run_session_prompt(
     }
 {
     let trimmed = prompt.trim()
-    let has_turn_preparer = host_box.with_mutex { mut hosts =>
-        let .Ok(host) = try Vec.pop_linear(mut hosts) else { return false }
-        let present = host.has_event_handlers("prepare_next_turn")
-        Vec.push_linear(mut hosts, move host)
-        present
-    }
-    // Preserve the turn snapshot contract for extensions using the older engine entry point.
-    if !recover || trimmed == "/compact" || trimmed.starts_with("/compact ") || has_turn_preparer {
+    let has_turn_preparer = ext_host_handles(host_box, "prepare_next_turn")
+    let has_message_end = ext_host_handles(host_box, "message_end")
+    // The settlement loop applies message replacements before emitting the final message.
+    if (!has_message_end && (!recover || has_turn_preparer)) || trimmed == "/compact" || trimmed.starts_with("/compact ") {
         return match try eng.prompt_live_with_hooks(prompt, timestamp, mut events) {
             .Ok(message) => .Ok(message.clone())
             .Err(err) => .Err(format_engine_error(err))
@@ -1371,6 +1450,11 @@ pub layer ExtensionEngineHooks(
             return extension_before_agent_start_outcome(res)
         }
         marrow.mito_core.BeforeAgentStartOutcome {}
+    }
+
+    fn on_message_end_replace(message: marrow.mito_ai.Message) -> Option<marrow.mito_ai.Message> {
+        let opts = marrow.mito_extensions.ExtCallOptions { cwd: cwd.clone(), mode: mode.clone() }
+        extension_message_end_replacement(ext_host, message, opts)
     }
 
     fn before_tool_call(
@@ -3981,9 +4065,20 @@ pub fn exec_command_with_abort(
             .Err(_) => exit_code = 1
         }
     }
-    let stdout_s = out_buf.into_str_lossy()
-    let stderr_s = err_buf.into_str_lossy()
+    let stdout_s = decode_exec_stream(out_buf.view_of(), truncated)
+    let stderr_s = decode_exec_stream(err_buf.view_of(), truncated)
+    // Lossy decoding can expand malformed bytes even when the captured bytes fit.
+    if stdout_s.len() + stderr_s.len() > options.max_buffer {
+        stdout_s = marrow.mito_tools.slice_utf8_head_bytes(stdout_s, options.max_buffer)
+        stderr_s = marrow.mito_tools.slice_utf8_head_bytes(stderr_s, options.max_buffer - stdout_s.len())
+        truncated = true
+    }
     ExecCommandResult { stdout: stdout_s, stderr: stderr_s, code: exit_code, killed, truncated }
+}
+
+priv fn decode_exec_stream(raw: [u8], truncated: bool) -> str {
+    let end = if truncated { std.bytes.utf8_safe_prefix_len(raw, raw.len()) } else { raw.len() }
+    std.text.from_utf8_lossy(raw[0u64..end])
 }
 
 pub fn exec_command_with_options(

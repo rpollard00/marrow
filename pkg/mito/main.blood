@@ -274,13 +274,14 @@ pub struct LiveTextState {
 /// Streams text deltas directly to stdout with 0 ms buffering lag and forwards
 /// every event to `DurableSink`.
 pub layer LiveTextObserver(
-    state: std.sync.Shared<std.sync.Mutex<LiveTextState>>
+    state: std.sync.Shared<std.sync.Mutex<LiveTextState>>,
+    stream_text: bool,
 ): marrow.mito_core.SessionObserver
     needs { std.sys.Stdio, DurableSink }
 {
     fn on_event(ev: marrow.mito_core.SessionEvent) -> () {
         DurableSink.on_durable_event(ev)
-        if ev is .MessageUpdate { event, .. } {
+        if stream_text && ev is .MessageUpdate { event, .. } {
             if event is .TextDelta { delta, .. } && !delta.is_empty() {
                 write_stdout_str(delta)
                 state.with_mutex { mut s =>
@@ -305,6 +306,49 @@ pub layer LiveJsonObserver: marrow.mito_core.SessionObserver
     }
 }
 
+priv fn tool_result_text(result: marrow.mito_core.ToolDispatchResult) -> str {
+    let parts: Vec<str> = []
+    for b in result.content {
+        if b is .Text { text, .. } { parts.push(text.clone()) }
+    }
+    marrow.mito_ai.join_strs(parts, "")
+}
+
+priv fn apply_tool_update_to_tui(
+    mut st: marrow.mito_tui.TuiState,
+    ev: marrow.mito_core.ToolExecutionUpdateEvent,
+) -> bool {
+    if ev.tool_name != "bash" || st.transcript.is_empty() { return false }
+    let idx = st.transcript.len() - 1u64
+    let .Assistant { markdown, thinking, thinking_collapsed, tools, streaming, stop_reason } = st.transcript[idx] else {
+        return false
+    }
+    let cards = tools.clone()
+    for i in 0..cards.len() {
+        if cards[i].id != ev.tool_call_id || cards[i].status != .Running { continue }
+        let (complete, _) = marrow.mito_tui.split_incomplete_ansi_suffix(tool_result_text(ev.partial_result))
+        let preview = marrow.mito_tools.sanitize_bash_text(complete)
+        if cards[i].output_preview == preview { return false }
+        cards[i].output_preview = preview
+        st.transcript[idx] = .Assistant {
+            markdown: markdown.clone(), thinking: thinking.clone(), thinking_collapsed, tools: cards,
+            streaming, stop_reason,
+        }
+        return true
+    }
+    false
+}
+
+priv layer LiveTuiToolUpdates(
+    tui_box: std.sync.Shared<std.sync.Mutex<marrow.mito_tui.TuiSession>>,
+): marrow.mito_core.ToolUpdateObserver needs { std.sys.Stdio } {
+    fn on_tool_update(ev: marrow.mito_core.ToolExecutionUpdateEvent) -> () {
+        if (tui_box.with_mutex { mut sess => apply_tool_update_to_tui(mut sess.state, ev) }) {
+            paint_tui_box(tui_box)
+        }
+    }
+}
+
 priv fn apply_single_session_event_to_tui(
     mut st: marrow.mito_tui.TuiState,
     ev: marrow.mito_core.SessionEvent
@@ -318,17 +362,8 @@ priv fn apply_single_session_event_to_tui(
             st.apply_tool_execution_start(tool_call_id, tool_name, args_json)
             true
         }
-        .ToolExecutionEnd { tool_call_id, tool_name, result } => {
-            let parts: Vec<str> = []
-            for b in result.content {
-                if b is .Text { text, .. } { parts.push(text.clone()) }
-            }
-            let out_txt = marrow.mito_ai.join_strs(parts, "")
-            if tool_name == "edit" {
-                st.complete_tool_card(tool_call_id, out_txt, result.is_error)
-            } else {
-                st.complete_tool_card(tool_call_id, out_txt, result.is_error)
-            }
+        .ToolExecutionEnd { tool_call_id, result, .. } => {
+            st.complete_tool_card(tool_call_id, tool_result_text(result), result.is_error)
             true
         }
         .TurnEnd { message, .. } => {
@@ -1040,6 +1075,9 @@ priv fn run_mode_dispatch(
         std.sys.Signals,
         std.tasks.Tasks,
         marrow.sys.PiSysFfi,
+        RpcBashFfi,
+        std.sys.ProcSys,
+        RpcBashGroupOpen,
         marrow.sys.OpenSslTlsFfi,
         marrow.cyto_sqlite.SqlSys,
         marrow.mito_tools.ToolExecutor,
@@ -1155,8 +1193,25 @@ priv fn run_mode_dispatch(
                 return ext_code
             }
 
-            // N16: Expand `/<template> args` and `/skill:<name> args` in print & JSON modes!
-            let prompt_text = expand_prompt_template_or_skill(raw_prompt, ctx.resources)
+            let input_opts = marrow.mito_extensions.ExtCallOptions {
+                cwd: ctx.cwd.clone(), mode: OutputMode.as_str(ctx.effective_mode),
+            }
+            let hook_errors: Vec<marrow.mito_extensions.ExtLoadError> = []
+            let input = apply_extension_input(
+                ext_host, input_opts, raw_prompt, ctx.prompt_images, "interactive", mut hook_errors,
+            )
+            for err in hook_errors {
+                std.sys.Stdio.eprintln("Extension error (${err.path}): ${err.error}")
+            }
+            let (input_text, prompt_images) = match input {
+                .Ok(.Some(input)) => input
+                .Ok(.None) => return finalize_print_mode_exit_with_signals(.None, ext_host, ctx.cwd)
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("pi: $err")
+                    return std.num.max(1u8, finalize_print_mode_exit_with_signals(.None, ext_host, ctx.cwd))
+                }
+            }
+            let prompt_text = expand_prompt_template_or_skill(input_text, ctx.resources)
 
             if ctx.args.driver != .Native {
                 return run_external_driver(ctx.args, ctx.target, mut eng, prompt_text, ctx.cwd, ctx.ts, ctx.mcp_specs)
@@ -1180,7 +1235,7 @@ priv fn run_mode_dispatch(
                     LiveJsonObserver,
                     marrow.mito_core.ForwardAiToSessionObserver,
                     marrow.mito_ai.NoopAbortSignal,
-                    ImageAttachingHttpTransport(ctx.prompt_images, ctx.proxy_opts.clone(), ext_host),
+                    ImageAttachingHttpTransport(prompt_images, ctx.proxy_opts.clone(), ext_host),
                     marrow.mito_core.NoopQueueSource,
                     NoopSessionRetryObserver,
                     ExtensionEngineHooks(ext_host, ctx.cwd, OutputMode.as_str(ctx.effective_mode), sg_flag, first_context)
@@ -1217,10 +1272,10 @@ priv fn run_mode_dispatch(
                 provide {
                     marrow.sys.OpenSslTls,
                     http.DnsLookup,
-                    LiveTextObserver(text_state),
+                    LiveTextObserver(text_state, !ext_host_handles(ext_host, "message_end")),
                     marrow.mito_core.ForwardAiToSessionObserver,
                     marrow.mito_ai.NoopAbortSignal,
-                    ImageAttachingHttpTransport(ctx.prompt_images, ctx.proxy_opts.clone(), ext_host),
+                    ImageAttachingHttpTransport(prompt_images, ctx.proxy_opts.clone(), ext_host),
                     marrow.mito_core.NoopQueueSource,
                     NoopSessionRetryObserver,
                     ExtensionEngineHooks(ext_host, ctx.cwd, OutputMode.as_str(ctx.effective_mode), sg_flag, first_context)
@@ -1283,6 +1338,9 @@ priv fn run_with_durable_store(
         std.sys.Signals,
         std.tasks.Tasks,
         marrow.sys.PiSysFfi,
+        RpcBashFfi,
+        std.sys.ProcSys,
+        RpcBashGroupOpen,
         marrow.sys.OpenSslTlsFfi,
         marrow.cyto_sqlite.SqlSys,
         marrow.mito_tools.ToolExecutor,
@@ -1574,6 +1632,9 @@ pub fn run_cli(args: CliArgs, resume_token: str = "") -> u8
         std.sys.Signals,
         std.tasks.Tasks,
         marrow.sys.PiSysFfi,
+        RpcBashFfi,
+        std.sys.ProcSys,
+        RpcBashGroupOpen,
         marrow.sys.OpenSslTlsFfi,
         marrow.mito_codemode.QjsFfi,
         marrow.cyto_sqlite.SqlSys
@@ -2197,6 +2258,9 @@ pub fn main() -> u8 {
         ResumeEnv,
         std.tasks.PoolTasks,
         marrow.sys.PiSysFfi,
+        RpcBashFfi,
+        std.sys.ProcSys,
+        LinuxRpcBashGroupOpen,
         marrow.sys.OpenSslTlsFfi,
         marrow.mito_codemode.QjsFfi,
         marrow.cyto_sqlite.SqlSys

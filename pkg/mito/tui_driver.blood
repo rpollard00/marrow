@@ -1160,6 +1160,52 @@ priv fn emit_tui_ext_event(
     false
 }
 
+priv fn apply_tui_extension_messages(
+    mut store: marrow.mito_core.SessionStore,
+    tui_box: std.sync.Shared<std.sync.Mutex<marrow.mito_tui.TuiSession>>,
+    res: marrow.mito_extensions.ExtEventResult,
+    mut pending_prompts: Vec<str>,
+) -> () needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    let ts = now_timestamp()
+    let _ = append_and_encode_custom_entries(mut store, res.custom_entries, ts)
+    for payload in extension_injected_messages(res) {
+        match payload {
+            .Message { message: .User { msg } } => pending_prompts.push(transcript_content_preview(msg.content))
+            .CustomMessage { content, display, .. } => {
+                if (try store.append(ts, payload)).is_ok() && display {
+                    tui_box.with_mutex { mut sess => sess.state.push_notice(content, false) }
+                }
+            }
+            _ => ()
+        }
+    }
+    let _ = apply_ext_ui_updates_box(
+        tui_box, res.notifications.view_of(), res.status_updates.view_of(),
+        res.widget_updates.view_of(), res.title_updates.view_of(),
+    )
+}
+
+priv fn start_tui_extension_session(
+    mut store: marrow.mito_core.SessionStore,
+    tui_box: std.sync.Shared<std.sync.Mutex<marrow.mito_tui.TuiSession>>,
+    ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>,
+    reason: str,
+    previous_path: Option<str>,
+    mut pending_prompts: Vec<str>,
+) -> () needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    paint_tui_box(tui_box)
+    let opts = marrow.mito_extensions.ExtCallOptions { cwd: store.header.cwd.clone(), has_ui: true, mode: "tui" }
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("reason", reason)
+        if previous_path is .Some(path) { w.field_str("previousSessionFile", path) }
+    }
+    if ext_host_emit_event(ext_host, "session_start", w.finish(), opts) is .Some(res) {
+        apply_tui_extension_messages(mut store, tui_box, res, mut pending_prompts)
+        paint_tui_box(tui_box)
+    }
+}
+
 priv fn emit_tui_model_select(
     ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>,
     tui_box: std.sync.Shared<std.sync.Mutex<marrow.mito_tui.TuiSession>>,
@@ -1188,10 +1234,26 @@ priv layer TuiExtensionEngineHooks(
     cwd: str,
     has_ui: bool,
     streaming_flag: std.sync.Shared<std.sync.Atomic<bool>>,
-    first_context: std.sync.Shared<std.sync.Atomic<bool>>
+    first_context: std.sync.Shared<std.sync.Atomic<bool>>,
+    active_bash: std.sync.Shared<std.sync.Mutex<Option<str>>>
 ): marrow.mito_core.EngineHooks
     needs { std.sys.Clock }
 {
+    fn begin_tool_update(tool_call_id: str, tool_name: str, args_json: str) -> marrow.mito_core.ToolUpdateToken {
+        if tool_name == "bash" {
+            active_bash.with_mutex { mut id => id = .Some(tool_call_id.clone()) }
+        }
+        marrow.mito_core.ToolUpdateToken {
+            tool_call_id: tool_call_id.clone(), tool_name: tool_name.clone(), args_json: args_json.clone(), seq: 0u64,
+        }
+    }
+
+    fn settle_tool_update(token: marrow.mito_core.ToolUpdateToken) -> () {
+        if token.tool_name == "bash" {
+            active_bash.with_mutex { mut id => id = .None }
+        }
+    }
+
     fn before_agent_start(prompt: str, system_prompt: str) -> marrow.mito_core.BeforeAgentStartOutcome {
         let w = std.json.Writer.new()
         w.object { mut w =>
@@ -1617,6 +1679,8 @@ pub fn rebuild_transcript_from_store(
                     latest_ctx_tokens = msg.usage.total_tokens
                 }
             }
+        } else if e.payload is .CustomMessage { content, display: true, .. } {
+            st.push_notice(content, false)
         }
     }
     agg_usage.total_tokens = latest_ctx_tokens
@@ -2019,6 +2083,190 @@ pub fn finalize_device_login_result(
     }
 }
 
+priv fn run_tui_bash_with_progress(
+    tool_call_id: str, args_json: str, cwd: str, timeout_ms: u64,
+) -> marrow.mito_tools.ToolOutcome
+    needs {
+        std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, marrow.sys.PiSysFfi,
+        marrow.mito_ai.AbortSignal, marrow.mito_core.ToolUpdateObserver,
+    }
+{
+    let gate = std.sync.Shared.new_mutex(marrow.mito_tools.BashOutputGate.new())
+    defer std.sync.Shared.release_mutex(move gate)
+    let preview = std.bytes.Bytes.new()
+    let preview_limit = 50_000u64
+    scope {
+        let job = fork {
+            let ops = marrow.mito_tools.BashOperations {
+                // The local executor uses the shared output gate directly.
+                live_local: true,
+                exec_fn: { _cmd, _cwd, move unused =>
+                    std.sync.Shared.release_mutex(move unused)
+                    .Err("Expected the local Bash executor")
+                },
+            }
+            marrow.mito_tools.exec_bash_with_ops(
+                args_json, cwd, ops, gate.share(), timeout_ms, marrow.mito_tools.BashExecOptions {}, { _pid => () },
+            )
+        }
+        while !job.is_finished() {
+            let chunk = gate.with_mutex { mut g => std.mem.take(mut g.buffer) }
+            let count = std.num.min(chunk.len(), preview_limit - preview.len())
+            if count > 0u64 {
+                preview.push_bytes(chunk.view_of()[0u64..count])
+                let raw = preview.view_of()
+                let end = std.bytes.utf8_safe_prefix_len(raw, raw.len())
+                let text = std.text.from_utf8_lossy(raw[0u64..end])
+                marrow.mito_core.ToolUpdateObserver.on_tool_update(marrow.mito_core.ToolExecutionUpdateEvent {
+                    tool_call_id: tool_call_id.clone(), tool_name: "bash", args_json: args_json.clone(),
+                    partial_result: marrow.mito_core.ToolDispatchResult { content: [.Text { text }] },
+                })
+            }
+            let _ = (try std.tasks.sleep(std.time.millis(10))).ok()
+        }
+        std.tasks.Task.join_ok(move job)
+    }
+}
+
+priv layer TuiToolExecutor(
+    active_bash: std.sync.Shared<std.sync.Mutex<Option<str>>>,
+): marrow.mito_tools.ToolExecutor
+    needs {
+        std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, marrow.sys.PiSysFfi,
+        marrow.mito_ai.AbortSignal, marrow.mito_core.ToolUpdateObserver,
+    }
+{
+    let locks: std.sync.Shared<std.sync.Mutex<marrow.mito_tools.PathLockTable>> = marrow.mito_tools.new_shared_path_lock_table()
+    defer marrow.mito_tools.release_path_lock_table(move locks)
+
+    fn execute(name: str, args_json: str, cwd: str, timeout_ms: u64) -> marrow.mito_tools.ToolOutcome {
+        if name == "bash" {
+            if (active_bash.with_mutex { id => id.clone() }) is .Some(tool_call_id) {
+                return run_tui_bash_with_progress(tool_call_id, args_json, cwd, timeout_ms)
+            }
+        }
+        marrow.mito_tools.dispatch_local_tool_abortable(name, args_json, cwd, timeout_ms, locks)
+    }
+}
+
+priv fn navigate_tui_tree(
+    mut eng: marrow.mito_core.SessionEngine,
+    mut gate: TreeNavigationGate,
+    target_id: str,
+    summarize: bool,
+    tui_box: std.sync.Shared<std.sync.Mutex<marrow.mito_tui.TuiSession>>,
+    ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>,
+    cwd: str,
+    mut running: bool,
+    mut deferred_submits: Vec<str>,
+) -> () needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.tasks.Tasks,
+    std.sys.Net, std.sys.Dns, std.sys.Process, marrow.sys.PiSysFfi, marrow.sys.OpenSslTlsFfi,
+} {
+    if gate.begin_navigation() is .Err(message) {
+        tui_box.with_mutex { mut sess => sess.state.push_notice(message, true) }
+        return
+    }
+    defer gate.end_navigation(false)
+    let prep = prepare_tree_navigation_summary(eng.store, target_id, summarize)
+    if prep.no_op {
+        tui_box.with_mutex { mut sess => sess.state.push_notice("Already at this point", false) }
+        return
+    }
+    let previous_leaf = eng.store.leaf_id.clone()
+    let selected = eng.clone()
+    selected.store.leaf_id = prep.summary_parent_id.clone()
+    let opts = marrow.mito_extensions.ExtCallOptions { cwd: cwd.clone(), has_ui: true, mode: "tui" }
+    let preflight = std.json.Writer.new()
+    preflight.object { mut w =>
+        w.field_object("preparation") { mut w =>
+            w.field_str("targetId", target_id)
+            w.field_bool("userWantsSummary", summarize)
+            if previous_leaf is .Some(id) { w.field_str("oldLeafId", id) }
+            if prep.common_ancestor_id is .Some(id) { w.field_str("commonAncestorId", id) }
+            w.field_array("entriesToSummarize") { mut w =>
+                for id in prep.entries_to_summarize {
+                    if tree_entry_by_id(eng.store, id) is .Some(entry) {
+                        let _ = (try w.raw(marrow.mito_core.encode_entry_line(entry))).ok()
+                    }
+                }
+            }
+        }
+    }
+    let before_payload = preflight.finish()
+    let poller = open_stdin_poller()
+    let next: Option<marrow.mito_core.SessionEngine> = scope {
+        let worker = fork {
+            let host = ext_host.share()
+            defer close_shared_ext_host(move host)
+            let selected_eng = selected.clone()
+            let before = ext_host_emit_event(host, "session_before_tree", before_payload, opts)
+            let outcome: Option<marrow.mito_core.SessionEngine> = if before is .Some(res) && (res.blocked || res.action == "cancel") {
+                .None
+            } else {
+                if !prep.entries_to_summarize.is_empty() {
+                    let from_id = prep.entries_to_summarize[prep.entries_to_summarize.len() - 1u64]
+                    provide { marrow.sys.OpenSslTls, http.DnsLookup, marrow.mito_ai.HttpTransport } {
+                        let _ = (try selected_eng.summarize_branch_with_llm(from_id, now_timestamp())).ok()
+                    }
+                }
+                .Some(selected_eng)
+            }
+            outcome
+        }
+        let events: Vec<std.sys.PollEvent> = []
+        let input = std.bytes.Bytes.with_capacity(4096u64)
+        while !worker.is_finished() {
+            let .Some(p) = poller else { break }
+            let ready = (try std.sys.Poll.wait(mut p, mut events, .Some(20_000_000u64))).ok() ?? 0u64
+            if ready == 0u64 { continue }
+            input.clear()
+            let got = (try std.sys.Stdio.read_in(mut input)).ok() ?? 0u64
+            if got == 0u64 {
+                running = false
+                break
+            }
+            let actions = tui_box.with_mutex { mut sess => sess.feed_bytes(input.view_of()) }
+            for action in actions {
+                match action {
+                    .Submit { .. } | .QueueFollowUp { .. } => {
+                        if !gate.prompt_allowed() {
+                            tui_box.with_mutex { mut sess => sess.state.push_notice(TREE_PROMPT_DURING_SUMMARY_MESSAGE, true) }
+                        }
+                    }
+                    .Quit => running = false
+                    _ => ()
+                }
+            }
+            paint_tui_box(tui_box)
+            if !running { break }
+        }
+        std.tasks.Task.join_ok(move worker)
+    }
+    if poller is .Some(p) {
+        let open_poller = p
+        let _ = (try std.sys.Poll.close(mut open_poller)).ok()
+    }
+    let .Some(selected_eng) = next else { return }
+    eng = selected_eng
+    tui_box.with_mutex { mut sess =>
+        rebuild_transcript_from_store(mut sess.state, eng.store)
+        if prep.editor_text is .Some(text) { sess.state.editor.set_text(text) }
+        let suffix = if !prep.entries_to_summarize.is_empty() { " (with branch summary)" } else { "" }
+        sess.state.push_notice("Switched branch leaf to $target_id$suffix", false)
+    }
+    gate.enter_session_tree_phase()
+    paint_tui_box(tui_box)
+    let after = std.json.Writer.new()
+    after.object { mut w =>
+        if previous_leaf is .Some(id) { w.field_str("oldLeafId", id) }
+        if eng.store.leaf_id is .Some(id) { w.field_str("newLeafId", id) }
+    }
+    if ext_host_emit_event(ext_host, "session_tree", after.finish(), opts) is .Some(res) && gate.prompt_allowed() {
+        apply_tui_extension_messages(mut eng.store, tui_box, res, mut deferred_submits)
+    }
+}
+
 priv fn run_tui_turn_abortable(
     mut eng: marrow.mito_core.SessionEngine,
     prompt_text: str,
@@ -2057,10 +2305,7 @@ priv fn run_tui_turn_abortable(
     let warm_generation = idle_cache_generation(warm.control())
     let receipt = std.sync.Shared.new_mutex(Option<marrow.mito_ai.StreamRequest>.None)
     defer std.sync.Shared.release_mutex(move receipt)
-    let _ = emit_tui_ext_event(ext_host, tui_box, cwd, "turn_start", "{}")
-
     tui_box.with_mutex { mut sess =>
-        sess.state.push_user_message(prompt_text)
         sess.state.status = .Streaming
         sess.state.status_message = ""
     }
@@ -2083,7 +2328,7 @@ priv fn run_tui_turn_abortable(
     let ts = now_timestamp()
     let aborted_by_user = false
 
-    let (returned_eng, turn_err): (marrow.mito_core.SessionEngine, Option<str>) = scope {
+    let (returned_eng, turn_err, started): (marrow.mito_core.SessionEngine, Option<str>, bool) = scope {
         let worker = fork {
             let w_cancel = cancel.share()
             let w_tui = tui_box.share()
@@ -2106,34 +2351,58 @@ priv fn run_tui_turn_abortable(
             defer close_shared_ext_host(move w_ext)
             let first_context = std.sync.Shared.new_atomic(false)
             defer std.sync.Shared.release_atomic(move first_context)
+            let no_active_bash: Option<str> = .None
+            let active_bash = std.sync.Shared.new_mutex(no_active_bash)
+            defer std.sync.Shared.release_mutex(move active_bash)
             let local_eng = eng_in.clone()
             local_eng.clear_abort()
+            let input_opts = marrow.mito_extensions.ExtCallOptions { cwd: w_cwd.clone(), mode: "tui", has_ui: true }
+            let hook_errors: Vec<marrow.mito_extensions.ExtLoadError> = []
+            let input = apply_extension_input(w_ext, input_opts, w_prompt, w_images, "interactive", mut hook_errors)
+            if !hook_errors.is_empty() {
+                w_tui.with_mutex { mut sess =>
+                    for err in hook_errors {
+                        sess.state.push_notice("Extension \"${err.path}\" error: ${err.error}", true)
+                    }
+                }
+                paint_tui_box(w_tui)
+            }
             let err_out: Option<str> = .None
-            let cs_http = w_cancel.share()
-            let cs_sig = w_cancel.share()
-            provide {
-                marrow.sys.OpenSslTls,
-                http.DnsLookup,
-                LiveTuiObserver(w_tui),
-                marrow.mito_core.ForwardAiToSessionObserver,
-                marrow.mito_ai.CancelAbortSignal(cs_sig),
-                CacheCapturingTurnTransport(cs_http, w_images, w_proxy, w_ext, w_receipt),
-                marrow.mito_core.SharedQueueSource(w_steer, w_followup),
-                TuiExtensionEngineHooks(w_ext, w_tui, w_cwd, true, w_eng_stream, first_context)
-            } {
-                provide { marrow.mito_tools.AbortableLocalToolExecutor() } {
-                    provide { GuardedLocalToolRunnerAdapter(w_cwd, 120_000u64, w_allowed) } {
-                        let evs: Vec<marrow.mito_core.SessionEvent> = []
-                        if run_session_prompt(mut local_eng, w_prompt, w_ts, w_ext, mut evs) is .Err(err) {
-                            err_out = .Some(err.clone())
+            let started = if !w_cancel.is_cancelled() && input is .Ok(.Some((input_text, input_images))) {
+                let _ = emit_tui_ext_event(w_ext, w_tui, w_cwd, "turn_start", "{}")
+                w_tui.with_mutex { mut sess => sess.state.push_user_message(input_text) }
+                paint_tui_box(w_tui)
+                let cs_http = w_cancel.share()
+                let cs_sig = w_cancel.share()
+                provide {
+                    marrow.sys.OpenSslTls,
+                    http.DnsLookup,
+                    LiveTuiObserver(w_tui),
+                    LiveTuiToolUpdates(w_tui),
+                    marrow.mito_core.ForwardAiToSessionObserver,
+                    marrow.mito_ai.CancelAbortSignal(cs_sig),
+                    CacheCapturingTurnTransport(cs_http, input_images, w_proxy, w_ext, w_receipt),
+                    marrow.mito_core.SharedQueueSource(w_steer, w_followup),
+                    TuiExtensionEngineHooks(w_ext, w_tui, w_cwd, true, w_eng_stream, first_context, active_bash)
+                } {
+                    provide { TuiToolExecutor(active_bash) } {
+                        provide { GuardedLocalToolRunnerAdapter(w_cwd, 120_000u64, w_allowed) } {
+                            let evs: Vec<marrow.mito_core.SessionEvent> = []
+                            if run_session_prompt(mut local_eng, input_text, w_ts, w_ext, mut evs) is .Err(err) {
+                                err_out = .Some(err.clone())
+                            }
                         }
                     }
                 }
+                std.tasks.CancelSource.close(move cs_http)
+                std.tasks.CancelSource.close(move cs_sig)
+                true
+            } else {
+                if input is .Err(err) { err_out = .Some(err.clone()) }
+                false
             }
-            std.tasks.CancelSource.close(move cs_http)
-            std.tasks.CancelSource.close(move cs_sig)
             std.tasks.CancelSource.close(move w_cancel)
-            (local_eng, err_out)
+            (local_eng, err_out, started)
         }
 
         // Non-blocking stdin + resize poll loop while background worker streams SSE
@@ -2212,6 +2481,15 @@ priv fn run_tui_turn_abortable(
                             cancel.cancel()
                         }
                         .QueueFollowUp { text } | .Submit { text } => {
+                            if text.trim() == "/tree" {
+                                tui_box.with_mutex { mut sess =>
+                                    sess.state.push_notice(
+                                        "Wait for the current response to finish before navigating the session tree.", true,
+                                    )
+                                }
+                                repainted = true
+                                continue
+                            }
                             if route_streaming_submit(text, !deferred_submits.is_empty(), mut deferred_this_turn) is .Some(followup) {
                                 live_followup.with_mutex { mut q => q.push(followup) }
                             }
@@ -2294,8 +2572,10 @@ priv fn run_tui_turn_abortable(
             sess.state.push_notice(em, true)
         }
     }
-    let _ = emit_tui_ext_event(ext_host, tui_box, cwd, "turn_end", "{}")
-    let _ = emit_tui_ext_event(ext_host, tui_box, cwd, "agent_end", "{}")
+    if started {
+        let _ = emit_tui_ext_event(ext_host, tui_box, cwd, "turn_end", "{}")
+        let _ = emit_tui_ext_event(ext_host, tui_box, cwd, "agent_end", "{}")
+    }
     paint_tui_box(tui_box)
 
     if !aborted_by_user && running {
@@ -2743,19 +3023,7 @@ pub fn run_tui_interactive_full(
     let pending_bug_report: Option<str> = .None
     let tree_gate = TreeNavigationGate.new()
 
-    // Emit initial `session_start` & `model_select` extension lifecycle events so startup hooks
-    // (e.g. weather status bar, subagent-guard notice) populate the TUI immediately.
-    let start_opts = marrow.mito_extensions.ExtCallOptions { cwd: cwd.clone(), has_ui: true, mode: "tui" }
-    if ext_host_emit_event(ext_host, "session_start", "{\"reason\":\"startup\"}", start_opts) is .Some(res) {
-        let _ = append_extension_startup(mut eng.store, res, now_timestamp())
-        let _ = apply_ext_ui_updates_box(
-            tui_box,
-            res.notifications.view_of(),
-            res.status_updates.view_of(),
-            res.widget_updates.view_of(),
-            res.title_updates.view_of()
-        )
-    }
+    start_tui_extension_session(mut eng.store, tui_box, ext_host, "startup", .None, mut startup_input.pending_user_inputs)
     if target.has_model && !eng.config.model.id.is_empty() {
         let _ = emit_tui_model_select(ext_host, tui_box, cwd, eng.config.model.provider, eng.config.model.id, "startup")
     }
@@ -3332,6 +3600,7 @@ pub fn run_tui_interactive_full(
                             match try marrow.mito_core.SessionStore.open_file(path) {
                                 .Ok(opened) => {
                                     warm.cancel()
+                                    let previous_path = eng.store.file_path.clone()
                                     eng.store = opened
                                     if eng.store.last_model_change() is .Some((mp, mid)) {
                                         if (try target.registry.find_strict_model(mp, mid)) is .Ok(m) {
@@ -3354,6 +3623,9 @@ pub fn run_tui_interactive_full(
                                         rebuild_transcript_from_store(mut sess.state, eng.store)
                                         sess.state.push_notice("Resumed session ${eng.store.header.id}", false)
                                     }
+                                    start_tui_extension_session(
+                                        mut eng.store, tui_box, ext_host, "resume", previous_path, mut deferred_submits,
+                                    )
                                 }
                                 .Err(err) => {
                                     tui_box.with_mutex { mut sess =>
@@ -3381,44 +3653,10 @@ pub fn run_tui_interactive_full(
                         }
                         .SelectTreeLeaf { entry_id, summarize, .. } => {
                             warm.cancel()
-                            let prep = prepare_tree_navigation_summary(eng.store, entry_id.clone(), summarize)
-                            let store_copy = eng.store.clone()
-                            match guarded_navigate_tree(mut tree_gate, store_copy, entry_id.clone(), summarize) {
-                                .Err(busy_msg) => {
-                                    tui_box.with_mutex { mut sess =>
-                                        sess.state.push_notice(busy_msg, false)
-                                    }
-                                }
-                                .Ok(gres) => {
-                                    if gres.no_op {
-                                        tui_box.with_mutex { mut sess =>
-                                            sess.state.push_notice("Already at this point", false)
-                                        }
-                                    } else if gres.switched_leaf {
-                                        eng.store = gres.store
-                                        if summarize && !prep.entries_to_summarize.is_empty() {
-                                            let sum_from = prep.entries_to_summarize[prep.entries_to_summarize.len() - 1u64].clone()
-                                            provide {
-                                                marrow.sys.OpenSslTls,
-                                                http.DnsLookup,
-                                                LiveTuiObserver(tui_box),
-                                                marrow.mito_core.ForwardAiToSessionObserver,
-                                                marrow.mito_ai.ObservedHttpTransport
-                                            } {
-                                                let _ = (try eng.summarize_branch_with_llm(sum_from, now_timestamp())).ok()
-                                            }
-                                        }
-                                        let suffix = if summarize && !prep.entries_to_summarize.is_empty() { " (with branch summary)" } else { "" }
-                                        tui_box.with_mutex { mut sess =>
-                                            rebuild_transcript_from_store(mut sess.state, eng.store.clone())
-                                            if prep.editor_text is .Some(ed_txt) {
-                                                sess.state.editor.set_text(ed_txt)
-                                            }
-                                            sess.state.push_notice("Switched branch leaf to $entry_id$suffix", false)
-                                        }
-                                    }
-                                }
-                            }
+                            navigate_tui_tree(
+                                mut eng, mut tree_gate, entry_id, summarize, tui_box, ext_host, cwd,
+                                mut running, mut deferred_submits,
+                            )
                         }
                         .ForkAtEntry { entry_id } => {
                             warm.cancel()
@@ -3432,6 +3670,7 @@ pub fn run_tui_interactive_full(
                                 let new_path = marrow.mito_core.new_persisted_session_path(sessions_dir, ts, next_id)
                                 match try marrow.mito_core.fork_session_to_file(eng.store, entry_id, new_path, next_id, ts) {
                                     .Ok((forked, extracted)) => {
+                                        let previous_path = eng.store.file_path.clone()
                                         eng.store = forked
                                         tui_box.with_mutex { mut sess =>
                                             rebuild_transcript_from_store(mut sess.state, eng.store)
@@ -3440,6 +3679,9 @@ pub fn run_tui_interactive_full(
                                             }
                                             sess.state.push_notice("Forked into new session $next_id", false)
                                         }
+                                        start_tui_extension_session(
+                                            mut eng.store, tui_box, ext_host, "fork", previous_path, mut deferred_submits,
+                                        )
                                     }
                                     .Err(err) => {
                                         tui_box.with_mutex { mut sess =>
@@ -4111,6 +4353,11 @@ pub fn run_tui_interactive_full(
                             continue
                         }
                         if cmd_name == "/reload" {
+                            tui_box.with_mutex { mut sess =>
+                                sess.state.begin_reload()
+                                sess.state.status_message = "Reloading extensions and settings..."
+                            }
+                            paint_tui_box(tui_box)
                             if (try marrow.mito_ai.load_merged_settings(agent_dir, cwd, project_trusted)) is .Ok(ns) {
                                 target.settings = ns
                             }
@@ -4191,6 +4438,7 @@ pub fn run_tui_interactive_full(
                                 sess.state.set_keybindings(reload_km)
                                 sess.state.theme = target.settings.theme.clone()
                                 sess.state.show_thinking = !target.settings.hide_thinking_block
+                                rebuild_transcript_from_store(mut sess.state, eng.store)
                                 sess.state.loaded_context_files = next_ctx_files
                                 sess.state.loaded_skills = next_skills
                                 sess.state.loaded_prompts = next_prompts
@@ -4209,11 +4457,14 @@ pub fn run_tui_interactive_full(
                                 }
                             }
                             if ext_reload_err.is_none() {
-                                let _ = emit_tui_ext_event(ext_host, tui_box, cwd, "session_start", "{}")
+                                start_tui_extension_session(
+                                    mut eng.store, tui_box, ext_host, "reload", .None, mut deferred_submits,
+                                )
                                 if target.has_model && !eng.config.model.id.is_empty() {
                                     let _ = emit_tui_model_select(ext_host, tui_box, cwd, eng.config.model.provider, eng.config.model.id, "reload")
                                 }
                             }
+                            tui_box.with_mutex { mut sess => sess.state.finish_reload() }
                             needs_paint = true
                             continue
                         }
@@ -4235,6 +4486,7 @@ pub fn run_tui_interactive_full(
                             let _ = (try fresh.append(ts, .ThinkingLevelChange {
                                 thinking_level: eng.config.thinking,
                             })).ok()
+                            let previous_path = eng.store.file_path.clone()
                             eng.store = fresh
                             eng.total_usage = marrow.mito_ai.Usage {}
                             let _ = eng.clear_queues()
@@ -4246,6 +4498,9 @@ pub fn run_tui_interactive_full(
                                 sess.state.status_message = ""
                                 sess.state.push_notice("Started new session: $next_id", false)
                             }
+                            start_tui_extension_session(
+                                mut eng.store, tui_box, ext_host, "new", previous_path, mut deferred_submits,
+                            )
                             needs_paint = true
                             continue
                         }
@@ -4342,11 +4597,14 @@ pub fn run_tui_interactive_full(
                             defer std.sync.Shared.release_atomic(move cmp_stream_flag)
                             let first_context = std.sync.Shared.new_atomic(false)
                             defer std.sync.Shared.release_atomic(move first_context)
+                            let no_active_bash: Option<str> = .None
+                            let active_bash = std.sync.Shared.new_mutex(no_active_bash)
+                            defer std.sync.Shared.release_mutex(move active_bash)
                             provide {
                                 marrow.sys.OpenSslTls,
                                 http.DnsLookup,
                                 marrow.mito_ai.HttpTransport,
-                                TuiExtensionEngineHooks(ext_host, tui_box, cwd, true, cmp_stream_flag, first_context)
+                                TuiExtensionEngineHooks(ext_host, tui_box, cwd, true, cmp_stream_flag, first_context, active_bash)
                             } {
                                 run_tui_manual_compaction(mut eng, tui_box, now_timestamp(), custom_inst, target.settings.notices)
                             }
@@ -4526,14 +4784,6 @@ pub fn run_tui_interactive_full(
                         eng.config.thinking,
                         now_timestamp()
                     )
-                    if tree_gate.is_streaming {
-                        tui_box.with_mutex { mut sess =>
-                            sess.state.push_notice("Wait for the current response to finish before navigating the session tree.", true)
-                        }
-                        needs_paint = true
-                        continue
-                    }
-
                     // N04: Route through external driver (`--driver codex|agy`) whenever set — NEVER fall back to native HTTP!
                     if options.driver != .Native {
                         pending_images = []

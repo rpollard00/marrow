@@ -453,13 +453,15 @@ async function runTui(
   args: string[],
   env: IsolatedEnv,
   steps: Array<[string, string, string?]>,
+  signalFile?: string,
 ): Promise<{ pid: number; code: number; output: string }> {
   const driver = String.raw`
 import errno, fcntl, json, os, pty, select, struct, subprocess, sys, termios, time
 steps = json.loads(sys.argv[1])
+signal_file = sys.argv[2]
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 100, 0, 0))
-child = subprocess.Popen(sys.argv[2:], stdin=slave, stdout=slave, stderr=slave)
+child = subprocess.Popen(sys.argv[3:], stdin=slave, stdout=slave, stderr=slave)
 os.close(slave)
 output = bytearray()
 deadline = time.monotonic() + 15
@@ -480,7 +482,11 @@ try:
         output += data
         while steps and steps[0][0].encode() in output:
             _, keys, *after = steps.pop(0)
-            os.write(master, keys.encode())
+            if signal_file and not keys:
+                with open(signal_file, "w"):
+                    pass
+            else:
+                os.write(master, keys.encode())
             if after:
                 time.sleep(0.15)
                 os.write(master, after[0].encode())
@@ -493,7 +499,7 @@ finally:
         child.wait()
     os.close(master)
 `;
-  const proc = Bun.spawn(["python3", "-c", driver, JSON.stringify(steps), bin, ...args], {
+  const proc = Bun.spawn(["python3", "-c", driver, JSON.stringify(steps), signalFile ?? "", bin, ...args], {
     cwd: env.cwd,
     env: env.env,
     stdout: "pipe",
@@ -1368,6 +1374,72 @@ async function main() {
       }
     });
 
+    await runScenario("RPC shutdown kills Bash descendants (#21239)", async (env) => {
+      const rpc = new RpcClient(bin, modelArgs(mock.baseUrl, ["--mode", "rpc", "--no-session"]), env);
+      const descendants: number[] = [];
+      // An orphan killed by Mito can remain a zombie until the container reaps it.
+      const isRunning = (pid: number) => {
+        const path = `/proc/${pid}/stat`;
+        try {
+          const stat = readFileSync(path, "utf8");
+          const state = stat[stat.lastIndexOf(")") + 2];
+          return state !== "Z" && state !== "X";
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+          throw err;
+        }
+      };
+      try {
+        rpc.send({
+          id: "detached",
+          type: "bash",
+          command: "sleep 60 </dev/null >/dev/null 2>&1 & echo $!",
+        });
+        const completed = await rpc.waitForResponse("detached");
+        const data = completed.data as { output: string; exitCode: number };
+        assert(completed.success && data.exitCode === 0, JSON.stringify(completed));
+        const pid = Number(data.output.trim());
+        assert(Number.isSafeInteger(pid) && pid > 1, `invalid descendant PID: ${data.output}`);
+        descendants.push(pid);
+        assert(isRunning(pid), `descendant ${pid} should survive completion of the command`);
+
+        rpc.send({
+          id: "active",
+          type: "bash",
+          command: "exec >/dev/null 2>&1; sleep 60 & echo $! > active.pid; wait",
+        });
+        const pidFile = join(env.cwd, "active.pid");
+        const readyDeadline = performance.now() + 5_000;
+        let activePid = 0;
+        while (performance.now() < readyDeadline) {
+          if (existsSync(pidFile)) {
+            activePid = Number(readFileSync(pidFile, "utf8").trim());
+            if (Number.isSafeInteger(activePid) && activePid > 1) break;
+          }
+          await Bun.sleep(10);
+        }
+        assert(Number.isSafeInteger(activePid) && activePid > 1, "active Bash descendant did not start");
+        descendants.push(activePid);
+        assert(isRunning(activePid), `active descendant ${activePid} was not running before shutdown`);
+
+        const exitCode = await rpc.close();
+        assert(exitCode === 0, `rpc exited ${exitCode}: ${rpc.stderr}`);
+        const deadline = performance.now() + 2_000;
+        while (descendants.some(isRunning) && performance.now() < deadline) {
+          await Bun.sleep(10);
+        }
+        assert(!descendants.some(isRunning), `RPC shutdown left a descendant running: ${descendants}`);
+        return "RPC stdin EOF terminated descendants from both completed and active Bash commands";
+      } finally {
+        for (const pid of descendants) {
+          try { process.kill(pid, "SIGKILL"); } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== "ESRCH") throw err;
+          }
+        }
+        await rpc.close();
+      }
+    });
+
     // 6. Real session persistence & resume (--session and --continue)
     await runScenario("6. Session persistence & resume (--session + --continue)", async (env) => {
       const sessPath = join(env.sessionsDir, "explicit-session.jsonl");
@@ -1877,6 +1949,65 @@ async function main() {
       });
     }
 
+    for (const mode of ["text", "json", "rpc"] as const) {
+      await runScenario(`Input extension handles or reports errors and transforms a ${mode} prompt`, async (env) => {
+        const ext = join(env.cwd, "input.mjs");
+        writeFileSync(ext, `export default pi => {
+          pi.on("input", ev => {
+            if (ev.text === "HANDLE_IT") return { action: "handled" };
+            throw new Error("input hook threw");
+          });
+          pi.on("input", ev => ({ action: "transform", text: "INPUT_REPLACED:" + ev.source + ":" + ev.text }));
+        };`);
+        const args = modelArgs(mock.baseUrl, ["--mode", mode, "--no-session", "-e", ext]);
+        if (mode === "rpc") {
+          const rpc = new RpcClient(bin, args, env);
+          try {
+            rpc.send({ id: "handled", type: "prompt", message: "HANDLE_IT" });
+            const handled = await rpc.waitForResponse("handled");
+            assert(handled.success && (handled.data as Record<string, unknown>)?.disposition === "handled", JSON.stringify(handled));
+            assert(mock.requests.length === 0, "handled prompt reached the model");
+            rpc.send({ id: "rewrite", type: "prompt", message: "ORIGINAL_INPUT" });
+            assert((await rpc.waitForResponse("rewrite")).success, rpc.stderr);
+            const error = await rpc.waitFor(ev => ev.type === "extension_error", "input hook error");
+            assert(error.event === "input" && error.extensionPath === ext && error.error === "input hook threw", JSON.stringify(error));
+            await rpc.waitFor(ev => ev.type === "agent_settled", "rewritten prompt completion");
+          } finally {
+            await rpc.close();
+          }
+        } else {
+          const handled = await runMito(bin, [...args, "-p", "HANDLE_IT"], env);
+          assert(handled.code === 0 && mock.requests.length === 0, handled.stderr);
+          const transformed = await runMito(bin, [...args, "-p", "ORIGINAL_INPUT"], env);
+          assert(transformed.code === 0 && transformed.stderr.includes(`Extension error (${ext}): input hook threw`), transformed.stderr);
+        }
+        const [request, ...extraRequests] = mock.requests;
+        const messages = JSON.stringify(request?.messages ?? []);
+        const source = mode === "rpc" ? "rpc" : "interactive";
+        assert(extraRequests.length === 0 && messages.includes(`"INPUT_REPLACED:${source}:ORIGINAL_INPUT"`), messages);
+        return "the hook error was reported and the later handler transformed the prompt sent to the model";
+      });
+    }
+
+    await runScenario("Assistant message_end replacement is emitted and persisted", async (env) => {
+      const ext = join(env.cwd, "message-end.mjs");
+      const session = join(env.cwd, "message-end.jsonl");
+      writeFileSync(ext, `export default pi => pi.on("message_end", ({ message }) =>
+        message.role === "assistant" ? {
+          message: { ...message, content: [{ type: "text", text: "FINAL_REPLACEMENT" }] }
+        } : undefined);`);
+      mock.setTurns([{ text: "ORIGINAL_ASSISTANT" }]);
+      const args = modelArgs(mock.baseUrl, ["--mode", "json", "--session", session, "-e", ext, "reply"]);
+      const result = await runMito(bin, args, env);
+      assert(result.code === 0, result.stderr);
+      const events = parseJsonLines(result.stdout);
+      const end = events.find(ev => ev.type === "message_end" && (ev.message as Record<string, unknown>)?.role === "assistant");
+      assert(JSON.stringify(end)?.includes("FINAL_REPLACEMENT"), JSON.stringify(end));
+      const stored = readFileSync(session, "utf8");
+      assert(stored.includes("FINAL_REPLACEMENT") && !stored.includes("ORIGINAL_ASSISTANT"), stored);
+      return "the replacement reached the message_end event and session JSONL";
+    });
+
     await runScenario("Session-start user and custom messages enter the first request", async (env) => {
       const ext = join(env.cwd, "startup.mjs");
       writeFileSync(ext, `export default pi => pi.on("session_start", () => {
@@ -2136,6 +2267,123 @@ async function main() {
         return "slash command dispatch matched the current trust and extension settings";
       });
     }
+
+    await runScenario("TUI session_start renders after new and reload", async (env) => {
+      const ext = join(env.cwd, "rebind.mjs");
+      writeFileSync(ext, `export default pi => pi.on("session_start", (ev, ctx) => {
+        if (ev.reason === "startup") return;
+        ctx.ui.notify("NOTICE_" + ev.reason, "error");
+        pi.sendMessage({ customType: "rebind", content: "CUSTOM_" + ev.reason, display: true });
+        if (ev.reason === "new") pi.sendUserMessage("USER_FROM_SESSION_START");
+      });`);
+      mock.setTurns([{ text: "RBND" }]);
+      const result = await runTui(bin, modelArgs(mock.baseUrl, ["--approve", "--offline", "--no-session", "-e", ext])
+        .filter(arg => arg !== "--no-extensions"), env, [
+          ["\x1b[?2004h", "/new\r"],
+          ["RBND", "/reload\r"],
+          ["NOTICE_reload", "\x04"],
+        ]);
+      assert(result.code === 0, result.output);
+      assert(result.output.indexOf("Started new session") < result.output.indexOf("NOTICE_new"), result.output);
+      assert(result.output.includes("CUSTOM_new") && result.output.includes("CUSTOM_reload"), result.output);
+      const messages = JSON.stringify(mock.requests[0]?.messages ?? []);
+      assert(messages.includes("USER_FROM_SESSION_START") && messages.includes("CUSTOM_new"), messages);
+      return "the new transcript received notifications, custom messages, and a user turn";
+    });
+
+    await runScenario("TUI reports input hook errors and sends the same prompt", async (env) => {
+      const ext = join(env.cwd, "input-error.mjs");
+      writeFileSync(ext, `export default pi => pi.on("input", ({ text }) => {
+        if (text === "ORIGINAL_INPUT") throw new Error("INPUT_HOOK_ERROR");
+      });`);
+      mock.setTurns([{ text: "RCVR" }]);
+      const args = modelArgs(mock.baseUrl, ["--approve", "--offline", "--no-session", "-e", ext])
+        .filter(arg => arg !== "--no-extensions");
+      const result = await runTui(bin, args, env, [
+        ["\x1b[?2004h", "ORIGINAL_INPUT\r"],
+        ["RCVR", "\x04"],
+      ]);
+      assert(result.code === 0 && result.output.includes("INPUT_HOOK_ERROR"), result.output);
+      const messages = JSON.stringify(mock.requests[0]?.messages ?? []);
+      assert(mock.requests.length === 1 && messages.includes("ORIGINAL_INPUT"), messages);
+      return "the TUI reported the hook error and sent the original prompt";
+    });
+
+    await runScenario("TUI rejects tree navigation during an awaited input hook", async (env) => {
+      const ext = join(env.cwd, "prompt-preflight.mjs");
+      const ready = join(env.cwd, "continue-preflight");
+      writeFileSync(ext, `export default pi => pi.on("input", async ev => {
+        while (!(await Bun.file(${JSON.stringify(ready)}).exists())) await Bun.sleep(20);
+        return { action: "transform", text: "PROMPT_PREFLIGHT:" + ev.text };
+      });`);
+      mock.setTurns([{ text: "PRFL" }]);
+      const result = await runTui(bin, modelArgs(mock.baseUrl, ["--approve", "--offline", "--no-session", "-e", ext])
+        .filter(arg => arg !== "--no-extensions"), env, [
+          ["\x1b[?2004h", "initial preflight\r"],
+          ["streaming", "/tree\r"],
+          ["Wait for the current response to finish before navigating the session tree.", ""],
+          ["PRFL", "\x04"],
+        ], ready);
+      assert(result.code === 0, result.output);
+      const messages = JSON.stringify(mock.requests[0]?.messages ?? []);
+      assert(messages.includes("PROMPT_PREFLIGHT:initial preflight") && !messages.includes("/tree"), messages);
+      return "the navigation was rejected and the transformed prompt reached the model";
+    });
+
+    await runScenario("TUI rejects prompts during tree navigation and sends them after context is installed", async (env) => {
+      const ext = join(env.cwd, "tree.mjs");
+      const session = join(env.cwd, "tree.jsonl");
+      const ready = join(env.cwd, "continue-tree");
+      writeFileSync(ext, `export default pi => {
+        pi.on("session_before_tree", async () => {
+          while (!(await Bun.file(${JSON.stringify(ready)}).exists())) await Bun.sleep(20);
+        });
+        pi.on("session_tree", () => pi.sendUserMessage("TREE_CONTINUATION"));
+      };`);
+      for (const [prompt, reply] of [["first tree branch", "FIRST_TREE_REPLY"], ["abandoned branch", "ABANDONED_REPLY"]]) {
+        mock.setTurns([{ text: reply }]);
+        const seed = await runMito(bin, modelArgs(mock.baseUrl, ["--session", session, "-p", prompt]), env);
+        assert(seed.code === 0, seed.stderr);
+      }
+      mock.setTurns([{ text: "TRDN" }, { text: "TRDN" }]);
+      const result = await runTui(bin, modelArgs(mock.baseUrl, ["--approve", "--offline", "--session", session, "-e", ext])
+        .filter(arg => arg !== "--no-extensions"), env, [
+          ["ABANDONED_REPLY", "/tree\r"],
+          ["Session Tree", "FIRST_TREE_REPLY\r"],
+          ["Summarize Branch?", "\x1b[B\r", "REJECT_DURING_TREE\r"],
+          ["branch summarization to finish before sending a prompt", ""],
+          ["TRDN", "\x04"],
+        ], ready);
+      assert(result.code === 0, result.output);
+      const continuation = mock.requests.find(req => JSON.stringify(req.messages).includes("TREE_CONTINUATION"));
+      assert(continuation, "session_tree handler did not continue the selected branch");
+      const userMessages = continuation.messages.filter(msg => msg.role === "user");
+      assert(!JSON.stringify(userMessages).includes("abandoned branch"), JSON.stringify(userMessages));
+      assert(!readFileSync(session, "utf8").includes("REJECT_DURING_TREE"), "blocked prompt was persisted");
+      return "the awaited tree hook blocked input and the continuation used the selected context";
+    });
+
+    await runScenario("TUI paints Bash output before the tool exits", async (env) => {
+      const script = join(env.cwd, "progress.sh");
+      const ready = join(env.cwd, "continue-bash");
+      writeFileSync(script, `printf 'BASH_RUNNING\\n'
+while ! test -f '${ready}'; do sleep .05; done
+printf 'BASH_FINISHED\\n'
+`);
+      mock.setTurns([
+        { toolCalls: [{ id: "bash-live", name: "bash", args: {
+          command: `sh '${script}'`,
+        } }] },
+        { text: "BSOK" },
+      ]);
+      const result = await runTui(bin, modelArgs(mock.baseUrl, ["--approve", "--offline", "--no-session", "run bash"]),
+        env, [["BASH_RUNNING", ""], ["BSOK", "\x04"]], ready);
+      assert(result.code === 0, result.output);
+      const partial = result.output.indexOf("BASH_RUNNING");
+      const final = result.output.indexOf("BASH_FINISHED");
+      assert(partial >= 0 && final > partial, result.output);
+      return "a real PTY displayed the running tool output before the final result";
+    });
 
     await runScenario("OSC 7577 uses the actual PID and clears during streaming quit", async (env) => {
       env.env.OSC7577_TOKEN = "resume-fixture-token";
