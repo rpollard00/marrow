@@ -5656,6 +5656,294 @@ async function main() {
         res.stderr || replay.slice(-700));
       return "replay contained the validation failure and no file contents";
     });
+
+    // ======================================================================
+    // 175-181: Remaining packages/ai parity closure (OAuth, classifier/image
+    // registry & store filtering, OpenRouter vision/cost, cache/abort/llama)
+    // ======================================================================
+
+    await runScenario("175a. auth print-bearer-token --no-refresh rejects expired OAuth credential", async (env) => {
+      const auth = join(env.agentDir, "auth.json");
+      writeFileSync(auth, JSON.stringify({
+        radius: { type: "oauth", access: "expired-tok", refresh: "ref-tok", expires: 1, gateway: mock.origin },
+      }));
+      const res = await runMito(bin, ["auth", "print-bearer-token", "--provider", "radius", "--no-refresh"], env);
+      const out = res.stdout + res.stderr;
+      assert(res.code !== 0 && mock.requests.length === 0 && out.toLowerCase().includes("expired"), out);
+      return "rejected expired OAuth token without contacting token endpoint";
+    }, routed("radius"));
+
+    await runScenario("175b. auth print-bearer-token --min-expiry 2h triggers refresh when expiring in 1h", async (env) => {
+      const auth = join(env.agentDir, "auth.json");
+      writeFileSync(auth, JSON.stringify({
+        radius: { type: "oauth", access: "soon-tok", refresh: "ref-2h", expires: Date.now() + 3600_000, gateway: mock.origin },
+      }));
+      mock.setTurns([{ httpStatus: 200, httpBody: JSON.stringify({ access_token: "fresh-2h", refresh_token: "rot-2h", expires_in: 7200 }) }]);
+      const res = await runMito(bin, ["auth", "print-bearer-token", "--provider", "radius", "--min-expiry", "2h"], env);
+      const stored = JSON.parse(readFileSync(auth, "utf8")).radius;
+      assert(res.code === 0 && res.stdout.trim() === "fresh-2h" && mock.requests.length === 1 && stored.refresh === "rot-2h",
+        res.stderr || res.stdout);
+      return "refreshed early due to --min-expiry window and rotated auth.json";
+    }, routed("radius"));
+
+    await runScenario("175c. auth print-bearer-token --min-expiry 10m keeps cached token expiring in 1h", async (env) => {
+      const auth = join(env.agentDir, "auth.json");
+      writeFileSync(auth, JSON.stringify({
+        radius: { type: "oauth", access: "cached-1h", refresh: "ref-1h", expires: Date.now() + 3600_000, gateway: mock.origin },
+      }));
+      const res = await runMito(bin, ["auth", "print-bearer-token", "--provider", "radius", "--min-expiry", "10m"], env);
+      assert(res.code === 0 && res.stdout.trim() === "cached-1h" && mock.requests.length === 0, res.stderr || res.stdout);
+      return "returned valid cached OAuth token without refreshing";
+    }, routed("radius"));
+
+    await runScenario("175d. auth print-bearer-token openrouter returns permanent OAuth token without refreshing", async (env) => {
+      writeFileSync(join(env.agentDir, "auth.json"), JSON.stringify({
+        openrouter: { type: "oauth", access: "or-perm-key", refresh: "", expires: 0 },
+      }));
+      const res = await runMito(bin, ["auth", "print-bearer-token", "--provider", "openrouter", "--min-expiry", "24h"], env);
+      assert(res.code === 0 && res.stdout.trim() === "or-perm-key" && mock.requests.length === 0, res.stderr || res.stdout);
+      return "permanent OpenRouter OAuth credential returned directly";
+    }, routed("openrouter"));
+
+    await runScenario("175e. auth print-bearer-token preserves old credential when refresh returns HTTP 401", async (env) => {
+      const auth = join(env.agentDir, "auth.json");
+      writeFileSync(auth, JSON.stringify({
+        radius: { type: "oauth", access: "old-access", refresh: "bad-ref", expires: 1, gateway: mock.origin },
+      }));
+      mock.setTurns([{ httpStatus: 401, httpBody: JSON.stringify({ error: "invalid_grant", error_description: "Refresh revoked" }) }]);
+      const res = await runMito(bin, ["auth", "print-bearer-token", "--provider", "radius"], env);
+      const stored = JSON.parse(readFileSync(auth, "utf8")).radius;
+      const out = res.stdout + res.stderr;
+      assert(res.code !== 0 && mock.requests.length === 1 && stored.access === "old-access" && stored.refresh === "bad-ref" &&
+        out.includes("401"), out);
+      return "failed refresh left stored OAuth credential intact";
+    }, routed("radius"));
+
+    await runScenario("176a. auth print-api-key rejects OAuth-configured provider", async (env) => {
+      writeFileSync(join(env.agentDir, "auth.json"), JSON.stringify({
+        openrouter: { type: "oauth", access: "or-oauth-tok", refresh: "", expires: 0 },
+      }));
+      const res = await runMito(bin, ["auth", "print-api-key", "--provider", "openrouter"], env);
+      const out = res.stdout + res.stderr;
+      assert(res.code !== 0 && out.includes("print-bearer-token") && !res.stdout.includes("or-oauth-tok"), out);
+      return "directed user to print-bearer-token without leaking OAuth access";
+    }, routed("openrouter"));
+
+    await runScenario("176b. auth print-bearer-token rejects unconfigured provider cleanly", async (env) => {
+      const res = await runMito(bin, ["auth", "print-bearer-token", "--provider", "no-such-prov-e2e"], env);
+      assert(res.code !== 0 && (res.stdout + res.stderr).toLowerCase().includes("unknown provider"), res.stdout + res.stderr);
+      return "missing provider reported cleanly";
+    });
+
+    await runScenario("176c. auth list reports stored OAuth and API-key credentials", async (env) => {
+      writeFileSync(join(env.agentDir, "auth.json"), JSON.stringify({
+        openrouter: { type: "oauth", access: "or-secret-never-shown", refresh: "", expires: 0 },
+        "s5-oai": { type: "api_key", key: "sk-secret-never-shown" },
+      }));
+      const res = await runMito(bin, ["auth", "list"], env);
+      assert(res.code === 0 && res.stdout.includes("openrouter") && res.stdout.includes("s5-oai") &&
+        !res.stdout.includes("or-secret-never-shown") && !res.stdout.includes("sk-secret-never-shown"), res.stderr || res.stdout);
+      return "listed configured providers without leaking secret values";
+    });
+
+    await runScenario("176d. auth check --provider radius --no-refresh --json reports valid OAuth", async (env) => {
+      writeFileSync(join(env.agentDir, "auth.json"), JSON.stringify({
+        radius: { type: "oauth", access: "valid-rad", refresh: "ref-rad", expires: Date.now() + 3600_000, gateway: mock.origin },
+      }));
+      const res = await runMito(bin, ["auth", "check", "--provider", "radius", "--no-refresh", "--json"], env);
+      assert(res.code === 0 && res.stdout.includes("radius") && res.stdout.toLowerCase().includes("oauth") &&
+        !res.stdout.includes("valid-rad") && mock.requests.length === 0, res.stderr || res.stdout);
+      return "reported ready OAuth status without leaking token";
+    }, routed("radius"));
+
+    await runScenario("176e. auth check --provider radius --no-refresh --json reports expired OAuth", async (env) => {
+      writeFileSync(join(env.agentDir, "auth.json"), JSON.stringify({
+        radius: { type: "oauth", access: "exp-rad", refresh: "ref-rad", expires: 1, gateway: mock.origin },
+      }));
+      const res = await runMito(bin, ["auth", "check", "--provider", "radius", "--no-refresh", "--json"], env);
+      assert(res.code !== 0 && res.stdout.includes("radius") && res.stdout.toLowerCase().includes("expired") &&
+        mock.requests.length === 0, res.stderr || res.stdout);
+      return "reported expired OAuth status with non-zero exit";
+    }, routed("radius"));
+
+    for (const [label, api, expected] of [
+      ["llama-cpp-classify", "llama-cpp-classify", "classifier API"],
+      ["typesafe-system-one", "typesafe-system-one", "classifier API"],
+      ["cloudflare-workers-ai-system-one", "cloudflare-workers-ai-system-one", "classifier API"],
+      ["openrouter-images", "openrouter-images", "image API"],
+    ] as const) {
+      await runScenario(`177. Model registry rejects ${label} as a chat model`, async (env) => {
+        const res = await runMito(bin, [...BASE_FLAGS, "--list-models"], env);
+        assert(res.code === 0 && res.stderr.includes(expected) && !res.stdout.includes("local	test	"), res.stderr);
+        return `omitted ${label} from chat models with ${expected} diagnostic`;
+      }, localCatalog({ api }));
+    }
+
+    for (const [label, badRows] of [
+      ["llama-cpp-classify + openrouter-chat-images", [
+        { id: "f16-llama-cls", api: "llama-cpp-classify" },
+        { id: "f16-or-chat-img", api: "openrouter-chat-images" },
+      ]],
+      ["typesafe-system-one + openrouter-images", [
+        { id: "f16-ts-cls", api: "typesafe-system-one" },
+        { id: "f16-or-img", api: "openrouter-images" },
+      ]],
+    ] as const) {
+      await runScenario(`178. models-store.json filters ${label}`, async (env) => {
+        writeFileSync(join(env.agentDir, "models-store.json"), JSON.stringify({
+          openai: {
+            lastModified: Date.now(),
+            models: [
+              { id: "f16-chat-ok", api: "openai-completions", input: ["text", "image"], contextWindow: 65536 },
+              ...badRows,
+            ],
+          },
+        }));
+        const res = await runMito(bin, [...BASE_FLAGS, "--list-models", "f16-"], env);
+        assert(res.code === 0 && res.stdout.includes("openai	f16-chat-ok	65536") &&
+          res.stdout.match(/f16-/g)?.length === 1, res.stderr || res.stdout);
+        return "retained only the cached chat model";
+      });
+    }
+
+    await runScenario("179a. OpenRouter @photo.png attachment serializes image_url data URL on wire", async (env) => {
+      writeFileSync(join(env.cwd, "photo.png"), Buffer.from(TINY_PNG_BASE64, "base64"));
+      mock.setTurns([{ text: "SEEN_OR_IMAGE" }]);
+      const res = await runMito(bin, modelArgs("openrouter", "openai/gpt-4o", ["--api-key", "sk-or-vis", "--print", "Describe", "@photo.png"]), env);
+      assert(res.code === 0 && res.stdout.includes("SEEN_OR_IMAGE") && mock.requests.length === 1, res.stderr || res.stdout);
+      const wire = mock.requests[0].rawBody;
+      assert(wire.includes("image_url") && wire.includes(`data:image/png;base64,${TINY_PNG_BASE64}`), wire.slice(0, 600));
+      return "OpenRouter chat wire carried data:image/png;base64 image_url part";
+    }, routed("openrouter"));
+
+    await runScenario("179b. OpenRouter reported usage.cost=0 (non-BYOK) preserves exact zero provider cost", async (env) => {
+      mock.setTurns([{ rawSse: [
+        sseFrame({ choices: [{ delta: { content: "Zero" }, finish_reason: "stop" }] }),
+        sseFrame({ choices: [], usage: {
+          prompt_tokens: 12, completion_tokens: 556, cost: 0, is_byok: false,
+          cost_details: { upstream_inference_cost: 0.00568, upstream_inference_prompt_cost: 0.00012, upstream_inference_completions_cost: 0.00556 },
+        } }),
+        "data: [DONE]\n\n",
+      ] }]);
+      const res = await runMito(bin, modelArgs("openrouter", "openai/gpt-4o", ["--api-key", "sk-or", "--mode", "json", "Zero"]), env);
+      const usage = messageUsage(lastAssistant(parseJsonLines(res.stdout)));
+      const cost = usage.cost as Record<string, unknown>;
+      assert(res.code === 0 && cost.total === 0 && Number(cost.input) + Number(cost.output) > 0.005, JSON.stringify(usage));
+      return "non-BYOK zero cost overrode non-zero catalog cost";
+    }, routed("openrouter"));
+
+    await runScenario("179c. OpenRouter is_byok=true with upstream_inference_cost sums both charges", async (env) => {
+      mock.setTurns([{ rawSse: [
+        sseFrame({ choices: [{ delta: { content: "Byok" }, finish_reason: "stop" }] }),
+        sseFrame({ choices: [], usage: {
+          prompt_tokens: 100, completion_tokens: 50, cost: 0.001, is_byok: true,
+          cost_details: { upstream_inference_cost: 0.004, upstream_inference_prompt_cost: 0.001, upstream_inference_completions_cost: 0.003 },
+        } }),
+        "data: [DONE]\n\n",
+      ] }]);
+      const res = await runMito(bin, modelArgs("openrouter", "openai/gpt-4o", ["--api-key", "sk-or", "--mode", "json", "Byok"]), env);
+      const usage = messageUsage(lastAssistant(parseJsonLines(res.stdout)));
+      const cost = usage.cost as Record<string, unknown>;
+      assert(res.code === 0 && Math.abs(Number(cost.total) - 0.005) < 1e-9, JSON.stringify(usage));
+      return "BYOK charged + upstream_inference_cost summed accurately";
+    }, routed("openrouter"));
+
+    await runScenario("179d. OpenRouter is_byok=true with null upstream_inference_cost sums prompt+completions", async (env) => {
+      mock.setTurns([{ rawSse: [
+        sseFrame({ choices: [{ delta: { content: "ByokSplit" }, finish_reason: "stop" }] }),
+        sseFrame({ choices: [], usage: {
+          prompt_tokens: 100, completion_tokens: 50, cost: 0.001, is_byok: true,
+          cost_details: { upstream_inference_cost: null, upstream_inference_prompt_cost: 0.002, upstream_inference_completions_cost: 0.003 },
+        } }),
+        "data: [DONE]\n\n",
+      ] }]);
+      const res = await runMito(bin, modelArgs("openrouter", "openai/gpt-4o", ["--api-key", "sk-or", "--mode", "json", "Split"]), env);
+      const usage = messageUsage(lastAssistant(parseJsonLines(res.stdout)));
+      const cost = usage.cost as Record<string, unknown>;
+      assert(res.code === 0 && Math.abs(Number(cost.total) - 0.006) < 1e-9, JSON.stringify(usage));
+      return "BYOK charged + prompt + completions details summed accurately";
+    }, routed("openrouter"));
+
+    await runScenario("180a. Completions usage clamps input to 0 when cache read+write exceed prompt_tokens", async (env) => {
+      mock.setTurns([{ rawSse: [
+        sseFrame({ choices: [{ delta: { content: "Clamp" }, finish_reason: "stop" }] }),
+        sseFrame({ choices: [], usage: {
+          prompt_tokens: 10, completion_tokens: 5,
+          prompt_tokens_details: { cached_tokens: 8, cache_write_tokens: 6 },
+        } }),
+        "data: [DONE]\n\n",
+      ] }]);
+      const res = await runMito(bin, chatArgs("Clamp"), env);
+      const usage = messageUsage(lastAssistant(parseJsonLines(res.stdout)));
+      assert(res.code === 0 && usage.cacheRead === 8 && usage.cacheWrite === 6 && usage.input === 0 &&
+        usage.output === 5 && usage.totalTokens === 19, JSON.stringify(usage));
+      return "no unsigned underflow on overreported cache_read + cache_write";
+    });
+
+    await runScenario("180b. Completions streaming error finish_reason exits non-zero", async (env) => {
+      mock.setTurns([{ rawSse: [
+        sseFrame({ choices: [{ delta: { content: "Partial" } }] }),
+        sseFrame({ choices: [{ delta: {}, finish_reason: "error" }] }),
+        "data: [DONE]\n\n",
+      ] }]);
+      const res = await runMito(bin, chatArgs("FailFinish"), env);
+      const msg = lastAssistant(parseJsonLines(res.stdout));
+      assert(res.code !== 0 && messageStopReason(msg) === "error", JSON.stringify(msg));
+      return "error finish_reason remained terminal";
+    });
+
+    await runScenario("180c. RPC abort mid-stream llama.cpp then immediate clean follow-up", async (env) => {
+      return abortThenFollowUpRpcScenario(env, "llama.cpp", "local-llama", {
+        slowChunks: 50,
+        slowDelayMs: 120,
+        slowTextPrefix: "llama-slow",
+      });
+    });
+
+    await runScenario("180d. llama.cpp 503 error envelope surfaces diagnostic text", async (env) => {
+      mock.setTurns([{ httpStatus: 503, httpBody: JSON.stringify({ error: { message: "server busy loading model" } }) }]);
+      const res = await runMito(bin, modelArgs("llama.cpp", "local-llama", ["--mode", "json", "Busy"]), env);
+      const msg = lastAssistant(parseJsonLines(res.stdout));
+      assert(res.code !== 0 && String(msg.errorMessage).includes("server busy loading model"), JSON.stringify(msg));
+      return "503 diagnostic propagated to assistant error message";
+    }, { settingsRaw: retrySettings(0, 100) });
+
+    await runScenario("180e. llama.cpp unauthenticated local request preserves reasoning output", async (env) => {
+      mock.setTurns([{ reasoning: ["Local", " thought"], text: ["Local", " answer"] }]);
+      const res = await runMito(bin, modelArgs("llama.cpp", "local-llama", ["--mode", "json", "Think"]), env);
+      const msg = lastAssistant(parseJsonLines(res.stdout));
+      const thinking = ((msg.content as Array<Record<string, unknown>>) ?? [])
+        .filter((b) => b.type === "thinking").map((b) => String(b.thinking ?? "")).join("");
+      assert(res.code === 0 && !mock.requests[0].headers.authorization &&
+        messageText(msg) === "Local answer" && thinking === "Local thought", JSON.stringify(msg));
+      return "local unauthenticated llama.cpp preserved thinking and text";
+    });
+
+    await runScenario("181a. xAI stored OAuth access reaches chat without leaking refresh token", async (env) => {
+      writeFileSync(join(env.agentDir, "auth.json"), JSON.stringify({
+        xai: { type: "oauth", access: "xai-access-tok", refresh: "xai-refresh-secret", expires: Date.now() + 3600_000 },
+      }));
+      mock.setTurns([{ text: "XAI_OAUTH_OK" }]);
+      const res = await runMito(bin, modelArgs("xai", "grok-4.5", ["--print", "Ping"]), env);
+      const req = mock.requests[0];
+      assert(res.code === 0 && res.stdout.includes("XAI_OAUTH_OK") && req &&
+        req.headers.authorization === "Bearer xai-access-tok" && !req.rawBody.includes("xai-refresh-secret"),
+        res.stderr || res.stdout);
+      return "xAI bearer token came from stored OAuth credential";
+    }, routed("xai"));
+
+    await runScenario("181b. openai-codex stored OAuth access reaches chat without leaking refresh token", async (env) => {
+      writeFileSync(join(env.agentDir, "auth.json"), JSON.stringify({
+        "openai-codex": { type: "oauth", access: "codex-access-tok", refresh: "codex-refresh-secret", expires: Date.now() + 3600_000 },
+      }));
+      mock.setTurns([{ text: "CODEX_OAUTH_OK" }]);
+      const res = await runMito(bin, modelArgs("openai-codex", "gpt-5.5", ["--print", "Ping"]), env);
+      const req = mock.requests[0];
+      assert(res.code === 0 && res.stdout.includes("CODEX_OAUTH_OK") && req &&
+        req.headers.authorization === "Bearer codex-access-tok" && !req.rawBody.includes("codex-refresh-secret"),
+        res.stderr || res.stdout);
+      return "openai-codex bearer token came from stored OAuth credential";
+    }, { modelsRaw: JSON.stringify({ providers: { "openai-codex": { baseUrl: mock.origin + "/backend-api/codex" } } }) });
   } finally {
     mock.stop();
   }

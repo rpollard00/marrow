@@ -169,6 +169,10 @@ priv fn query_get(params: Vec<(str, str)>, name: str) -> Option<str> {
     .None
 }
 
+priv fn oauth_state_eq(got: str, expected: str) -> bool {
+    std.crypto.ct_eq(std.bytes.of_str(got), std.bytes.of_str(expected))
+}
+
 /// Parses a manually pasted redirect URL, `code#state`, query string, or raw authorization code.
 /// Validates `expected_state` (when provided) and surfaces OAuth `error`/`error_description`.
 pub fn parse_oauth_redirect_input(
@@ -196,7 +200,11 @@ pub fn parse_oauth_redirect_input(
         }
         let state_opt = query_get(params, "state")
         if expected_state is .Some(exp) && !exp.is_empty() {
-            if state_opt != .Some(exp.clone()) {
+            let matched = match state_opt {
+                .Some(st) => oauth_state_eq(st, exp)
+                .None => false
+            }
+            if !matched {
                 return .Err("State mismatch")
             }
         }
@@ -216,7 +224,7 @@ pub fn parse_oauth_redirect_input(
     if (try trimmed.find("#")) is .Ok(hi) {
         let code = trimmed[0u64..hi].clone()
         let st = trimmed[hi + 1u64..trimmed.len()].clone()
-        if expected_state is .Some(exp) && !exp.is_empty() && st != exp {
+        if expected_state is .Some(exp) && !exp.is_empty() && !oauth_state_eq(st, exp) {
             return .Err("State mismatch")
         }
         if code.is_empty() { return .Err("Missing authorization code") }
@@ -455,19 +463,43 @@ priv fn send_http_html_response(fd: std.os.Fd, status: u16, reason: str, html: s
     let _ = (try std.sys.Net.send(fd, resp.view_of())).ok()
 }
 
-priv fn read_http_request_line(fd: std.os.Fd, timer: std.time.Timer, timeout_ms: u64) -> Option<str> needs { std.sys.Net, std.sys.Clock, AbortSignal } {
+priv enum OAuthHttpHeadRead {
+    Ready { buf: std.bytes.Bytes, head: http.RequestHead }
+    BadRequest
+    Empty
+}
+
+priv enum OAuthCallbackRequest {
+    Get { query: str }
+    Continue
+}
+
+priv fn read_oauth_http_head(
+    fd: std.os.Fd,
+    timer: std.time.Timer,
+    timeout_ms: u64
+) -> OAuthHttpHeadRead
+    needs { std.sys.Net, std.sys.Clock, AbortSignal }
+{
     let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let last_scan: u64 = 0u64
+    let head_end_opt: Option<u64> = .None
     let attempts: u64 = 0u64
     while attempts < 200u64 {
-        if AbortSignal.is_aborted() || timer.elapsed_ms() >= timeout_ms { return .None }
+        if AbortSignal.is_aborted() || timer.elapsed_ms() >= timeout_ms {
+            return .Empty
+        }
         let chunk = std.bytes.Bytes.with_capacity(2048u64)
         match try std.sys.Net.recv(fd, mut chunk) {
             .Ok(n) => {
                 if n == 0u64 { break }
                 buf.push_bytes(chunk.view_of())
-                let txt = (try std.text.from_utf8_slice(buf.view_of())).ok() ?? ""
-                if txt.contains("\r\n") || txt.contains("\n") || buf.len() >= 8192u64 {
+                if (try http.scan_head(buf.view_of(), mut last_scan)) is .Ok(end_off) {
+                    head_end_opt = .Some(end_off)
                     break
+                }
+                if buf.len() >= http.MAX_HEAD {
+                    return .BadRequest
                 }
             }
             .Err(_) => {
@@ -476,13 +508,38 @@ priv fn read_http_request_line(fd: std.os.Fd, timer: std.time.Timer, timeout_ms:
         }
         attempts = attempts + 1u64
     }
-    let full = (try std.text.from_utf8_slice(buf.view_of())).ok() ?? ""
-    if full.is_empty() { return .None }
-    match try full.find("\r\n") {
-        .Ok(idx) => .Some(full[0u64..idx].clone())
-        .Err(_) => match try full.find("\n") {
-            .Ok(idx) => .Some(full[0u64..idx].clone())
-            .Err(_) => .None
+    if buf.len() == 0u64 { return .Empty }
+    let .Some(head_end) = head_end_opt else { return .BadRequest }
+    let rx = buf.view_of()
+    if head_end > rx.len { return .BadRequest }
+    match try http.parse_head(rx, head_end, http.ConnLimits {}) {
+        .Ok(head) => .Ready { buf, head }
+        .Err(_) => .BadRequest
+    }
+}
+
+priv fn read_oauth_get_callback_query(
+    client_fd: std.os.Fd,
+    expected_path: str,
+    timer: std.time.Timer,
+    timeout_ms: u64
+) -> OAuthCallbackRequest
+    needs { std.sys.Net, std.sys.Clock, AbortSignal }
+{
+    match read_oauth_http_head(client_fd, timer, timeout_ms) {
+        .Empty => .Continue
+        .BadRequest => {
+            send_http_html_response(client_fd, 400u16, "Bad Request", oauth_error_html("Malformed callback request."))
+            .Continue
+        }
+        .Ready { buf, head } => {
+            let rx = buf.view_of()
+            let req_path = http.path(rx, head)
+            if head.method != .Get || req_path != expected_path {
+                send_http_html_response(client_fd, 404u16, "Not Found", oauth_error_html("Callback route not found."))
+                return .Continue
+            }
+            .Get { query: http.query_text(rx, head) }
         }
     }
 }
@@ -536,6 +593,82 @@ pub fn OAuthCallbackListener.redirect_uri(s: OAuthCallbackListener) -> str {
     "http://${s.redirect_host}:${s.port}${s.path}"
 }
 
+priv enum OAuthCallbackConnOutcome {
+    Done { payload: OAuthCallbackPayload }
+    Continue
+}
+
+priv fn handle_oauth_callback_conn(
+    s: OAuthCallbackListener,
+    move client_fd: std.os.Fd,
+    expected_state: Option<str>,
+    timer: std.time.Timer,
+    timeout_ms: u64
+) -> OAuthCallbackConnOutcome
+    needs { std.sys.Net, std.sys.Clock, AbortSignal }
+    fails { OAuthCallbackError }
+{
+    let req_query = match read_oauth_get_callback_query(client_fd, s.path, timer, timeout_ms) {
+        .Get { query } => query
+        .Continue => {
+            std.sys.Net.close_quiet(move client_fd)
+            return .Continue
+        }
+    }
+    let params = parse_query_params(req_query)
+    let state_opt = query_get(params, "state")
+    if expected_state is .Some(exp) && !exp.is_empty() {
+        let matched = match state_opt {
+            .Some(st) => oauth_state_eq(st, exp)
+            .None => false
+        }
+        if !matched {
+            send_http_html_response(client_fd, 400u16, "Bad Request", oauth_error_html("State mismatch."))
+            std.sys.Net.close_quiet(move client_fd)
+            return .Continue
+        }
+    }
+    if query_get(params, "error") is .Some(err_code) && !err_code.is_empty() {
+        let desc = match query_get(params, "error_description") {
+            .Some(d) if !d.is_empty() => d
+            _ => err_code.clone()
+        }
+        send_http_html_response(
+            client_fd,
+            400u16,
+            "Bad Request",
+            oauth_error_html("${s.provider_name} authorization failed.", .Some(desc.clone()))
+        )
+        std.sys.Net.close_quiet(move client_fd)
+        fail .ProviderError { error: err_code, description: .Some(desc) }
+    }
+    let code_opt = query_get(params, "code")
+    let .Some(code) = code_opt else {
+        send_http_html_response(client_fd, 400u16, "Bad Request", oauth_error_html("Missing authorization code."))
+        std.sys.Net.close_quiet(move client_fd)
+        return .Continue
+    }
+    if code.is_empty() {
+        send_http_html_response(client_fd, 400u16, "Bad Request", oauth_error_html("Missing authorization code."))
+        std.sys.Net.close_quiet(move client_fd)
+        return .Continue
+    }
+    send_http_html_response(
+        client_fd,
+        200u16,
+        "OK",
+        oauth_success_html("Signed in to ${s.provider_name}. You may now close this page.")
+    )
+    std.sys.Net.close_quiet(move client_fd)
+    .Done {
+        payload: OAuthCallbackPayload {
+            code,
+            state: state_opt,
+            client_id: query_get(params, "client_id"),
+        },
+    }
+}
+
 /// Waits for a valid `GET <path>?code=...` callback on the loopback server, serving an HTML
 /// success or error page to the browser. Honors `timeout_ms` and cooperative `AbortSignal`.
 pub fn OAuthCallbackListener.wait_for_callback(
@@ -554,68 +687,9 @@ pub fn OAuthCallbackListener.wait_for_callback(
         match try std.sys.Net.accept(s.fd) {
             .Ok(client_fd) => {
                 let _ = (try std.sys.Net.set_nonblocking(client_fd, true)).ok()
-                let req_line_opt = read_http_request_line(client_fd, timer, timeout_ms)
-                let .Some(req_line) = req_line_opt else {
-                    std.sys.Net.close_quiet(move client_fd)
-                    continue
-                }
-                let parts = req_line.split(" ")
-                if parts.len() < 2u64 {
-                    send_http_html_response(client_fd, 400u16, "Bad Request", oauth_error_html("Malformed callback request."))
-                    std.sys.Net.close_quiet(move client_fd)
-                    continue
-                }
-                let method = parts[0]
-                let target = parts[1]
-                let (req_path, req_query): (str, str) = match try target.find("?") {
-                    .Ok(qi) => (target[0u64..qi].clone(), target[qi + 1u64..target.len()].clone())
-                    .Err(_) => (target.clone(), "")
-                }
-                if method != "GET" || req_path != s.path {
-                    send_http_html_response(client_fd, 404u16, "Not Found", oauth_error_html("Callback route not found."))
-                    std.sys.Net.close_quiet(move client_fd)
-                    continue
-                }
-                let params = parse_query_params(req_query)
-                let state_opt = query_get(params, "state")
-                if expected_state is .Some(exp) && !exp.is_empty() && state_opt != .Some(exp.clone()) {
-                    send_http_html_response(client_fd, 400u16, "Bad Request", oauth_error_html("State mismatch."))
-                    std.sys.Net.close_quiet(move client_fd)
-                    continue
-                }
-                if query_get(params, "error") is .Some(err_code) && !err_code.is_empty() {
-                    let desc = query_get(params, "error_description")
-                    send_http_html_response(
-                        client_fd,
-                        400u16,
-                        "Bad Request",
-                        oauth_error_html("${s.provider_name} authorization failed.", desc)
-                    )
-                    std.sys.Net.close_quiet(move client_fd)
-                    fail .ProviderError { error: err_code, description: desc }
-                }
-                let code_opt = query_get(params, "code")
-                let .Some(code) = code_opt else {
-                    send_http_html_response(client_fd, 400u16, "Bad Request", oauth_error_html("Missing authorization code."))
-                    std.sys.Net.close_quiet(move client_fd)
-                    continue
-                }
-                if code.is_empty() {
-                    send_http_html_response(client_fd, 400u16, "Bad Request", oauth_error_html("Missing authorization code."))
-                    std.sys.Net.close_quiet(move client_fd)
-                    continue
-                }
-                send_http_html_response(
-                    client_fd,
-                    200u16,
-                    "OK",
-                    oauth_success_html("Signed in to ${s.provider_name}. You may now close this page.")
-                )
-                std.sys.Net.close_quiet(move client_fd)
-                return OAuthCallbackPayload {
-                    code,
-                    state: state_opt,
-                    client_id: query_get(params, "client_id"),
+                match handle_oauth_callback_conn(s, move client_fd, expected_state, timer, timeout_ms)? {
+                    .Done { payload } => return payload
+                    .Continue => continue
                 }
             }
             .Err(_) => {
@@ -1916,7 +1990,7 @@ pub fn google_ai_ultra_parse_pasted_url(pasted: str, expected_state: str) -> std
     }
     let params = parse_query_params(query)
     let state = query_get(params, "state") ?? ""
-    if state != expected_state {
+    if !oauth_state_eq(state, expected_state) {
         return .Err("State mismatch")
     }
     let code = query_get(params, "code") ?? ""
@@ -2079,7 +2153,7 @@ pub fn openai_chatgpt_parse_callback(
         .Err(_) => ""
     }
     let params = parse_query_params(query)
-    if (query_get(params, "state") ?? "") != expected_state {
+    if !oauth_state_eq(query_get(params, "state") ?? "", expected_state) {
         return .Err("State mismatch")
     }
     let client_id = query_get(params, "client_id") ?? ""
@@ -2184,11 +2258,15 @@ pub fn openrouter_resolve_oauth_key(store: InMemoryAuthStore) -> Option<str> {
 
 /// Returns true only for subscription-backed OAuth flows (`oauth-auth.test.ts` #12900).
 pub fn oauth_provider_is_subscription(provider_id: str) -> bool {
-    provider_id == "openai-chatgpt"
-        || provider_id == "openai-codex"
-        || provider_id == "github-copilot"
-        || provider_id == "kimi-coding"
-        || provider_id == "xai"
+    let mapped = if std.text.ascii_lower_str(provider_id.trim()) == "openai-chatgpt" {
+        "openai"
+    } else {
+        provider_id
+    }
+    match find_oauth_provider(mapped) {
+        .Some(info) => info.is_subscription
+        .None => false
+    }
 }
 
 /// Outcome of racing a real loopback `OAuthCallbackListener` against a manual prompt channel.
@@ -2255,60 +2333,16 @@ pub fn wait_for_callback_or_manual_input(
         match try std.sys.Net.accept(s.fd) {
             .Ok(client_fd) => {
                 let _ = (try std.sys.Net.set_nonblocking(client_fd, true)).ok()
-                let req_line_opt = read_http_request_line(client_fd, timer, timeout_ms)
-                let .Some(req_line) = req_line_opt else {
-                    std.sys.Net.close_quiet(move client_fd)
-                    continue
-                }
-                let parts = req_line.split(" ")
-                if parts.len() < 2u64 {
-                    send_http_html_response(client_fd, 400u16, "Bad Request", oauth_error_html("Malformed callback request."))
-                    std.sys.Net.close_quiet(move client_fd)
-                    continue
-                }
-                let method = parts[0]
-                let target = parts[1]
-                let (req_path, req_query): (str, str) = match try target.find("?") {
-                    .Ok(qi) => (target[0u64..qi].clone(), target[qi + 1u64..target.len()].clone())
-                    .Err(_) => (target.clone(), "")
-                }
-                if method != "GET" || req_path != s.path {
-                    send_http_html_response(client_fd, 404u16, "Not Found", oauth_error_html("Callback route not found."))
-                    std.sys.Net.close_quiet(move client_fd)
-                    continue
-                }
-                let params = parse_query_params(req_query)
-                let state_opt = query_get(params, "state")
-                if expected_state is .Some(exp) && !exp.is_empty() && state_opt != .Some(exp.clone()) {
-                    send_http_html_response(client_fd, 400u16, "Bad Request", oauth_error_html("State mismatch."))
-                    std.sys.Net.close_quiet(move client_fd)
-                    continue
-                }
-                let code_opt = query_get(params, "code")
-                let .Some(code) = code_opt else {
-                    send_http_html_response(client_fd, 400u16, "Bad Request", oauth_error_html("Missing authorization code."))
-                    std.sys.Net.close_quiet(move client_fd)
-                    continue
-                }
-                if code.is_empty() {
-                    send_http_html_response(client_fd, 400u16, "Bad Request", oauth_error_html("Missing authorization code."))
-                    std.sys.Net.close_quiet(move client_fd)
-                    continue
-                }
-                send_http_html_response(
-                    client_fd,
-                    200u16,
-                    "OK",
-                    oauth_success_html("Signed in to ${s.provider_name}. You may now close this page.")
-                )
-                std.sys.Net.close_quiet(move client_fd)
-                let _ = manual_cancel_tx.try_send(true)
-                return .Callback {
-                    payload: OAuthCallbackPayload {
-                        code,
-                        state: state_opt,
-                        client_id: query_get(params, "client_id"),
-                    },
+                match try handle_oauth_callback_conn(s, move client_fd, expected_state, timer, timeout_ms) {
+                    .Ok(.Done { payload }) => {
+                        let _ = manual_cancel_tx.try_send(true)
+                        return .Callback { payload }
+                    }
+                    .Ok(.Continue) => continue
+                    .Err(err) => {
+                        let _ = manual_cancel_tx.try_send(true)
+                        fail err
+                    }
                 }
             }
             .Err(_) => {
@@ -2378,21 +2412,12 @@ pub fn openrouter_login_pkce_loopback(
         match try std.sys.Net.accept(listener.fd) {
             .Ok(client_fd) => {
                 let _ = (try std.sys.Net.set_nonblocking(client_fd, true)).ok()
-                let req_line_opt = read_http_request_line(client_fd, timer, timeout_ms)
-                let .Some(req_line) = req_line_opt else {
-                    std.sys.Net.close_quiet(move client_fd)
-                    continue
-                }
-                let parts = req_line.split(" ")
-                if parts.len() < 2u64 {
-                    send_http_html_response(client_fd, 400u16, "Bad Request", oauth_error_html("Malformed callback request."))
-                    std.sys.Net.close_quiet(move client_fd)
-                    continue
-                }
-                let target = parts[1]
-                let (_, req_query): (str, str) = match try target.find("?") {
-                    .Ok(qi) => (target[0u64..qi].clone(), target[qi + 1u64..target.len()].clone())
-                    .Err(_) => (target.clone(), "")
+                let req_query = match read_oauth_get_callback_query(client_fd, listener.path, timer, timeout_ms) {
+                    .Get { query } => query
+                    .Continue => {
+                        std.sys.Net.close_quiet(move client_fd)
+                        continue
+                    }
                 }
                 let params = parse_query_params(req_query)
                 let .Some(code) = query_get(params, "code") else {
