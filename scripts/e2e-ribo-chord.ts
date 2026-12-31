@@ -1,9 +1,9 @@
 #!/usr/bin/env bun
-// Run against a compiled daemon with RIBOD_BIN=/path/to/ribod bun run scripts/e2e-ribo-chord.ts.
+// Run from the workspace with Blood on PATH against a compiled daemon with RIBOD_BIN=/path/to/ribod bun run scripts/e2e-ribo-chord.ts.
 import { deepStrictEqual as eq, ok, rejects } from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -12,7 +12,7 @@ import { randomUUID } from "node:crypto";
 
 const IPC = { hello: 1, wire: 2, ping: 5, pong: 6 } as const;
 const W = { hello: 0, hold: 1, release: 2, call: 3, bound: 5, state: 6,
-  failed: 7, result: 8, error: 9, ack: 13, ping: 15, pong: 16, follow: 19 } as const;
+  failed: 7, result: 8, error: 9, ack: 13, ping: 15, pong: 16, event: 18, follow: 19 } as const;
 const WORKSPACE = ["pi.things.workspace", 1, "b5e0f084cdba4c33"] as const;
 const PREF = ["pi.preferences.mine", 1, "359adc4a9d6dc61d"] as const;
 const PLACES = ["places", 1, "0000000000000000"] as const;
@@ -47,9 +47,10 @@ function hello(version = 6): Buffer {
   return wire(W.hello, v(version), uuid, v(20));
 }
 
-function hold(id: number, [name, version, fp]: Contract, params: unknown = {}, follows?: number[]): Buffer {
-  return wire(W.hold, v(id), text(name), v(version), Buffer.from(fp, "hex"), part(params),
-    text("local"), text("{}"), follows ? wire(16, v(follows.length), ...follows.map(v), v(1)) : Buffer.of(0));
+function hold(id: number, [name, version, fp]: Contract, params: unknown = {}, follows?: number[],
+  kind = "local", deflated = false): Buffer {
+  return wire(W.hold, v(id), text(name), v(version), Buffer.from(fp, "hex"), part(params, deflated),
+    text(kind), text("{}"), follows ? wire(16, v(follows.length), ...follows.map(v), v(1)) : Buffer.of(0));
 }
 
 function follow(id: number, n: number, members: number[]): Buffer {
@@ -113,12 +114,13 @@ function decodeBound(r: Reader) {
 
 function decodeState(r: Reader) {
   const id = r.uint();
+  const start = r.compressedParts;
   const members = new Map(r.list(() => [r.uint(), r.jsonPart()] as const));
   const flags = r.uint();
   const failures = r.list(() => [r.uint(), JSON.parse(r.text())], Math.floor(flags / 4));
   const retired = flags & 1 ? r.list(() => r.uint()) : [];
   const fresh = flags & 2 ? r.list(() => [r.uint(), r.uint()]) : [];
-  return { id, members, failures, retired, fresh };
+  return { id, members, failures, retired, fresh, compressed: r.compressedParts - start };
 }
 
 type Packet = { type: number; body: Buffer };
@@ -508,14 +510,30 @@ async function main() {
       eq((state.members.get(2) as unknown[][])[0][0], "r");
       (await c.frame(W.pong)).done();
     });
-    await run("older Follow generations cannot overwrite a newer watch", async () => {
+    await run("older Follow generations cannot overwrite a newer watch on mutation", async () => {
       const c = await web();
-      c.send(hold(1, WORKSPACE, { workspace: "home" }, [0]));
+      c.send(hold(1, WORKSPACE, { workspace: "home" }, []));
       await c.bound(1);
-      c.send(follow(1, 3, [2]));
-      await c.states();
-      c.send(follow(1, 2, [0]));
+      c.send(call(1, 1, 2, { kind: "pi.things.folder", name: "Before" }));
+      const { workspace } = (await c.result(1)).body as { workspace: string };
+      ok(workspace);
+      c.send(wire(W.release, v(1)));
+      c.send(hold(2, WORKSPACE, { workspace }, [0]));
+      await c.bound(2);
+      c.send(follow(2, 3, [2]));
+      eq((await c.states())[0].fresh, [[2, 3]]);
+      c.send(follow(2, 2, [0]));
       await c.ping();
+      c.send(call(2, 2, 6, { name: "After" }));
+      await c.result(2);
+      const [changed] = await c.states();
+      eq(changed.id, 2);
+      eq([...changed.members.keys()], [2]);
+      const [[op, workspaceState]] = changed.members.get(2) as [[string, { name: string }]];
+      eq(op, "r");
+      eq(workspaceState.name, "After");
+      c.send(follow(2, 4, [0]));
+      eq((await c.states())[0].retired, [2]);
     });
     await run("preference deltas precede the mutation result and update both holds", async () => {
       const c = await local();
@@ -537,6 +555,7 @@ async function main() {
       const [state] = await c.states();
       const reply = await c.result(1);
       eq(reply.compressed, 1);
+      eq(state.compressed, 1);
       eq((reply.body as { name: string }).name, name);
       eq(state.members.get(0), [["r", reply.body]]);
     });
@@ -568,6 +587,269 @@ async function main() {
       await a.result(1);
       await b.ping();
     });
+    for (const [transport, open] of [["Unix", local], ["WebSocket", web]] as const) {
+      await run(`${transport} rejects a zero-byte Wire message`, async () => {
+        const c = await open();
+        c.send(Buffer.alloc(0));
+        await within(c.ended, "empty message rejection");
+      });
+      await run(`${transport} opens deflated Hold parameters`, async () => {
+        const c = await open();
+        c.send(hold(1, WORKSPACE, { workspace: "home" }, [2], "local", true));
+        eq(((await c.bound(1)).members.get(2) as { workspace: string }).workspace, "home");
+      });
+      await run(`${transport} accepts opaque compressed Event, Bound, State and segmented Result slots`, async () => {
+        const c = await open();
+        const blob = "印".repeat(6000);
+        c.send(wire(W.event, v(1), v(1), v(2), v(3), part(blob, true)));
+        c.send(wire(W.bound, v(1), v(1), v(0), v(1), v(2), part(blob, true), v(0)));
+        c.send(wire(W.state, v(1), v(1), v(1), v(2), part([["r", blob]], true), v(0)));
+        c.send(wire(W.result, v(5), v(3), part(blob, true), v(1), v(2), Buffer.of(7, 8)));
+        await c.ping();
+      });
+      await run(`${transport} compresses a large snapshot and list result identically`, async () => {
+        const c = await open();
+        c.send(hold(1, PLACES));
+        const b = await c.bound(1);
+        eq(b.compressed, 1);
+        c.send(call(1, 1, 0));
+        const reply = await c.result(1);
+        eq(reply.compressed, 1);
+        eq(reply.body, b.members.get(0));
+      });
+      await run(`${transport} returns a JSON Error for deflated invalid arguments`, async () => {
+        const c = await open();
+        c.send(hold(1, PLACES));
+        await c.bound(1);
+        c.send(call(1, 1, 1, { name: "", padding: "x".repeat(20_000) }, true));
+        ok(JSON.stringify(await c.error(1)).includes("invalid_arg"));
+        await c.ping();
+      });
+      await run(`${transport} fences pipelined calls and answers every Ping`, async () => {
+        const c = await open();
+        c.send(hold(1, PLACES));
+        await c.bound(1);
+        for (const id of [127, 128, 16383, 16384, Number.MAX_SAFE_INTEGER]) {
+          c.send(call(id, 1, 0, { method: "places.get", id: "wire-persisted" }));
+          c.send(wire(W.ping));
+        }
+        for (const id of [127, 128, 16383, 16384, Number.MAX_SAFE_INTEGER]) {
+          eq(((await c.result(id)).body as { id: string }).id, "wire-persisted");
+          (await c.frame(W.pong)).done();
+        }
+      });
+      await run(`${transport} accepts a 256-code-point type and address kind`, async () => {
+        const c = await open();
+        c.send(hold(1, ["🍊".repeat(256), 1, PLACES[2]], {}, undefined, "界".repeat(256)));
+        await c.bound(1);
+        await c.ping();
+      });
+    }
+    const traceCall = (trace: unknown) => wire(W.call | 64, text(JSON.stringify(trace)), v(7), v(1), v(0), v(0));
+    for (const [name, bad] of [
+      ["257-code-point address kind", hold(1, PLACES, {}, undefined, "🍊".repeat(257))],
+      ["257-code-point type", hold(1, ["界".repeat(257), 1, PLACES[2]])],
+      ["origin on link-local Ping", wire(W.ping | 128, v(1))],
+      ["zero origin on Ack", wire(W.ack | 128, v(0))],
+      ["Closed without an origin", wire(14)],
+      ["unknown Hold flags", Buffer.concat([hold(1, PLACES).subarray(0, -1), Buffer.of(64)])],
+      ["zero contract version", hold(1, [PLACES[0], 0, PLACES[2]])],
+      ["zero event Ack count", wire(W.ack | 32, v(0))],
+      ["zero origin", wire(W.hold | 128, v(0), hold(1, PLACES).subarray(1))],
+      ["invalid old-work flag", wire(W.ping | 32)],
+      ["trace on Abort", wire(4 | 64, text("{}"), v(1))],
+      ["nine trace keys", traceCall(Object.fromEntries(Array.from({ length: 9 }, (_, i) => [i, "v"])))],
+      ["trace key over 256 bytes", traceCall({ ["k".repeat(257)]: "v" })],
+      ["trace array", traceCall(["k"])],
+      ["trace key containing a space", traceCall({ "a b": "v" })],
+      ["trace control character", traceCall({ k: "a\x1b[2J" })],
+      ["non-ASCII trace value", traceCall({ k: "é" })],
+      ["oversized trace field", traceCall({ k: "x".repeat(257) })],
+      ["non-string trace field", traceCall({ k: 1 })],
+      ["unsafe integer", wire(W.release, v(2 ** 53))],
+      ["nine-byte varint", wire(W.release, Buffer.alloc(8, 128), v(0))],
+      ["malformed JSON error", wire(W.error, v(1), text("{"))],
+      ["unknown failure cause", wire(W.failed, v(1), v(4), text("{}"), v(0))],
+      ["segment length beyond frame", wire(W.call, v(1), v(1), v(0), v(3), part({}), v(1), v(2), v(7))],
+      ["invalid payload flags", wire(W.call, v(1), v(1), v(0), v(2))],
+      ["corrupt raw deflate", wire(W.call, v(1), v(1), v(0), v(1), v(3), Buffer.of(255))],
+      ["invalid UTF-8 call", wire(W.call, v(1), v(1), v(0), v(1), v(2), Buffer.of(255))],
+      ["truncated Event", wire(W.event, v(1), v(0), v(0), v(1), v(11), v(0))],
+    ] as const) {
+      await run(`reject ${name} on Unix and WebSocket`, async () => {
+        const links = await Promise.all([local(), web()]);
+        for (const c of links) c.send(bad);
+        await within(Promise.all(links.map(c => c.ended)), name);
+        await (await local()).ping();
+      });
+    }
+    await run("Unix refuses a second Hello on the same link", async () => {
+      const c = await local();
+      c.send(hello());
+      await within(c.ended, "second Hello rejection");
+    });
+    await run("bounded trace and binary segments beside deflated call arguments", async () => {
+      const c = await web();
+      c.send(hold(1, PLACES));
+      await c.bound(1);
+      const trace = Object.fromEntries(Array.from({ length: 8 }, (_, i) => [String(i).repeat(256), "v".repeat(256)]));
+      c.send(wire(W.call | 64, text(JSON.stringify(trace)), v(7), v(1), v(0), v(3),
+        part({ method: "places.get", id: "wire-persisted", blob: { $bytes: 0 } }, true),
+        v(2), v(4), v(2), Buffer.of(0, 1, 2, 255, 7, 8)));
+      eq(((await c.result(7)).body as { id: string }).id, "wire-persisted");
+    });
+    await run("a compressed call expanding beyond 64 MiB never executes with default arguments", async () => {
+      const c = await local();
+      c.send(hold(1, PLACES));
+      await c.bound(1);
+      const data = deflateRawSync(Buffer.alloc(64 * 1024 * 1024 + 1, 32));
+      c.send(wire(W.call, v(1), v(1), v(0), v(1), v(data.length * 2 + 1), data));
+      await within(c.ended, "decoded limit", 15_000);
+      await rejects(c.inbox.read(), /connection closed/);
+      await (await web()).ping();
+    });
+    await run("Unix receives a fragmented 512 KiB call followed immediately by Ping", async () => {
+      const c = await local();
+      c.send(hold(1, PLACES));
+      await c.bound(1);
+      const bytes = ipc(IPC.wire, call(1, 1, 0, { padding: "x".repeat(524288), method: "places.get", id: "wire-persisted" }));
+      for (let i = 0; i < bytes.length; i += 65537) {
+        c.write(bytes.subarray(i, i + 65537));
+        await Bun.sleep(2);
+      }
+      c.send(wire(W.ping));
+      eq(((await c.result(1)).body as { id: string }).id, "wire-persisted");
+      (await c.frame(W.pong)).done();
+    });
+    await run("a missing parent refuses the live-key guard without broadcasting or occupying the child key", async () => {
+      const [a, b] = await Promise.all([local(), web()]);
+      for (const c of [a, b]) c.send(hold(1, PLACES));
+      await Promise.all([a.bound(1), b.bound(1)]);
+      const child = { id: "guard-child", name: "Child", directory: dirs.home };
+      a.send(call(1, 1, 1, { ...child, parentId: "no-such-parent" }));
+      ok(JSON.stringify(await a.error(1)).includes("places_error"));
+      await b.ping();
+      a.send(call(2, 1, 1, { ...child, parentId: "home" }));
+      const [[own], [remote]] = await Promise.all([a.states(), b.states()]);
+      eq(own.members, remote.members);
+      eq(own.members.get(0), [["r", (await a.result(2)).body]]);
+    });
+    await run("competing Unix and WebSocket creates converge on one winner and one key conflict", async () => {
+      const [a, b, observer] = await Promise.all([local(), web(), local()]);
+      const clients = [a, b, observer];
+      for (const c of clients) c.send(hold(1, PLACES));
+      await Promise.all(clients.map(c => c.bound(1)));
+      const id = "race-key";
+      const proposals = ["First", "Second"];
+      for (const [i, c] of [a, b].entries()) c.send(call(7, 1, 1, { id, name: proposals[i], directory: dirs.home }));
+      const [change] = await observer.states();
+      const [[op, winner]] = change.members.get(0) as [[string, { id: string; name: string }]];
+      eq(op, "r");
+      eq(winner.id, id);
+      const index = proposals.indexOf(winner.name);
+      ok(index >= 0);
+      const won = clients[index], lost = clients[1 - index];
+      eq((await won.states())[0].members, change.members);
+      eq((await won.result(7)).body, winner);
+      // The broadcast can arrive before or after the competing call's error.
+      const replies = [await lost.inbox.read(), await lost.inbox.read()];
+      eq(replies.map(p => p.body[0]).sort(), [W.state, W.error]);
+      for (const packet of replies) {
+        const r = new Reader(packet.body);
+        if (r.uint() === W.state) {
+          eq(r.uint(), 1);
+          eq(decodeState(r).members, change.members);
+          lost.send(wire(W.ack));
+        } else {
+          eq(r.uint(), 7);
+          ok(JSON.stringify(JSON.parse(r.text())).includes("AlreadyExists"));
+        }
+        r.done();
+      }
+      for (const c of clients) {
+        c.send(call(8, 1, 0));
+        const rows = (await c.result(8)).body as Array<{ id: string }>;
+        eq(rows.filter(row => row.id === id), [winner]);
+        await c.ping();
+      }
+    });
+    await run("concurrent releases leave only sibling holds subscribed to the next commit", async () => {
+      const clients = await Promise.all([local(), web(), local(), web()]);
+      await Promise.all(clients.map(async c => {
+        c.send(hold(1, PLACES));
+        c.send(hold(2, PLACES));
+        await c.bound(1);
+        await c.bound(2);
+        c.send(wire(W.release, v(1)));
+        await c.ping();
+      }));
+      const origin = clients[0];
+      origin.send(call(1, 2, 1, { id: "sibling-key", name: "Sibling" }));
+      const changes = await Promise.all(clients.map(c => c.states()));
+      const { body } = await origin.result(1);
+      for (const entries of changes) {
+        eq(entries.map(e => e.id), [2]);
+        eq(entries[0].members.get(0), [["r", body]]);
+      }
+      await Promise.all(clients.map(c => c.ping()));
+    });
+    await run("rapid reconnects discard partial IPC frames and abandoned holds", async () => {
+      const survivor = await local();
+      for (let i = 0; i < 4; i++) {
+        await Promise.all(Array.from({ length: 8 }, async (_, j) => {
+          const c = await local();
+          c.send(hold(1, WORKSPACE, { workspace: "home" }));
+          if (j % 2) await c.bound(1);
+          c.write(ipc(IPC.wire, call(1, 1, 6, { name: "interrupted" })).subarray(0, 15));
+          c.close();
+          await within(c.ended, "abandoned connection");
+        }));
+        await survivor.ping();
+      }
+      const fresh = await local();
+      fresh.send(hold(1, PLACES));
+      await fresh.bound(1);
+      await fresh.ping();
+    });
+    await run("both Unix endpoints answer crossed Wire Pings after an idle interval", async () => {
+      const c = await local();
+      await Bun.sleep(15_100);
+      // Wake the receive pump with our own Ping while its liveness probe is due.
+      c.send(wire(W.ping));
+      (await c.frame(W.ping)).done();
+      c.send(wire(W.pong));
+      (await c.frame(W.pong)).done();
+      await c.ping();
+    });
+    await run("Unix and WebSocket clients replay a second WAL writer's seven-op commit and stale guard refusal", async () => {
+      const clients = await Promise.all([local(), web()]);
+      for (const c of clients) {
+        c.send(hold(1, PLACES));
+        const rows = (await c.bound(1)).members.get(0) as Array<{ id: string }>;
+        ok(!rows.some(row => row.id === "wal-patch"));
+      }
+      const writer = Bun.spawn(["blood", "test", "pkg/ribo_chord", "-k", "ChordStore replays all seven"], {
+        env: { ...process.env, MARROW_CHORD_E2E_DIR: dirs.data, BLOOD_NO_VERDICT_CACHE: "1" },
+        stdout: "inherit", stderr: "inherit",
+      });
+      try {
+        eq(await within(writer.exited, "second WAL writer", 180_000), 0);
+      } finally {
+        if (writer.exitCode === null) writer.kill();
+      }
+      for (const c of clients) {
+        c.send(call(1, 1, 0, { method: "places.get", id: "wal-patch" }));
+        const row = (await c.result(1)).body as { name: string; pinned: boolean };
+        eq(row.name, "WAL replay");
+        eq(row.pinned, true);
+      }
+      // The daemon handle predates that writer. Its next commit must refresh
+      // both counters before allocating a new document and outbox entry.
+      clients[0].send(call(2, 1, 1, { id: "after-wal", name: "Next allocation" }));
+      const [a, b] = await Promise.all(clients.map(c => c.states()));
+      eq(a, b);
+      eq(a[0].members.get(0), [["r", (await clients[0].result(2)).body]]);
+    });
     await run("restart closes existing links and new holds restore committed state", async () => {
       const c = await local(false);
       const before = await c.greet();
@@ -583,6 +865,57 @@ async function main() {
       for (const state of states) {
         const rows = state.members.get(0) as Array<{ id: string }>;
         ok(rows.some((row) => row.id === "wire-persisted"));
+      }
+    });
+    await run("LocalPi authenticates, falls back on masked sockets and detects a new incarnation", async () => {
+      const probe = spawn("blood", ["test", "pkg/ribo_client", "-k", "LocalPi rejects masked", "--timeout", "60"], {
+        env: { ...process.env, MARROW_CHORD_E2E_DIR: dirs.data, BLOOD_NO_VERDICT_CACHE: "1" },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let log = "";
+      for (const stream of [probe.stdout, probe.stderr]) stream.on("data", chunk => { log += chunk; });
+      const finished = once(probe, "exit");
+      const marker = (name: string) => join(dirs.data, name);
+      async function waitFor(name: string, timeout = 15_000) {
+        const deadline = Date.now() + timeout;
+        while (!existsSync(marker(name))) {
+          ok(probe.exitCode === null && probe.signalCode === null && Date.now() < deadline, `waiting for ${name}\n${log}`);
+          await Bun.sleep(20);
+        }
+      }
+      const parked = marker("original.sock");
+      try {
+        await waitFor("connected-0", 180_000);
+        const before = await (await local(false)).greet();
+        eq(readFileSync(marker("connected-0"), "utf8").replaceAll("-", ""), before);
+        const control = await unix(marker("probe.sock"));
+        peers.add(control);
+        async function advance(seq: number) {
+          const body = Buffer.of(0x81, seq);
+          control.write(ipc(IPC.ping, body));
+          eq(await control.inbox.read(), { type: IPC.pong, body });
+        }
+        renameSync(path, parked);
+        try {
+          writeFileSync(path, "");
+          await advance(1);
+          rmSync(path);
+          symlinkSync(parked, path);
+          await advance(2);
+        } finally {
+          rmSync(path, { force: true });
+          renameSync(parked, path);
+        }
+        await stop();
+        await start();
+        await advance(3);
+        const [status] = await within(finished, "native client reconnect", 15_000);
+        eq(status, 0, log);
+        const after = await (await web(false)).greet();
+        ok(before !== after);
+        eq(readFileSync(marker("connected-1"), "utf8").replaceAll("-", ""), after);
+      } finally {
+        if (probe.exitCode === null && probe.signalCode === null) probe.kill();
       }
     });
     await run("invalid browser credentials cannot open a mutation channel", async () => {

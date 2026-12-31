@@ -323,17 +323,30 @@ int32_t bp_chord_sock_connect_expect_uid(const uint8_t *path,
     int32_t rc = fill_sockaddr_un(path, path_len, &addr);
     if (rc < 0) return rc;
 
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -errno;
-
-    for (;;) {
-        if (connect(fd, (const struct sockaddr *)&addr, sizeof(addr)) == 0) {
-            break;
+    /* During a daemon restart the socket can be unlinked or the backlog
+       temporarily full. Retry only before sending anything, for at most 75ms. */
+    int fd;
+    struct stat before, after;
+    for (int delay = 5;; delay *= 2) {
+        int err;
+        if (lstat(addr.sun_path, &before) != 0) {
+            err = errno;
+        } else {
+            if (!S_ISSOCK(before.st_mode)) return -ENOTSOCK;
+            fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+            if (fd < 0) return -errno;
+            if (connect(fd, (const struct sockaddr *)&addr, sizeof(addr)) == 0) {
+                if (lstat(addr.sun_path, &after) == 0 &&
+                    before.st_dev == after.st_dev && before.st_ino == after.st_ino) break;
+                err = ECONNREFUSED;
+            } else {
+                err = errno;
+            }
+            close(fd);
         }
-        if (errno == EINTR) continue;
-        int err = errno;
-        close(fd);
-        return -err;
+        if (delay > 40 || (err != EINTR && err != EAGAIN &&
+                           err != ECONNREFUSED && err != ENOENT)) return -err;
+        (void)poll(NULL, 0, delay);
     }
 
     struct ucred cred;
@@ -454,6 +467,7 @@ int32_t bp_chord_sock_send_frame(int32_t fd,
             return -err;
         }
         if (n == 0) {
+            if (sent != 0u) (void)shutdown(fd, SHUT_RDWR);
             return -EPIPE;
         }
         sent += (size_t)n;

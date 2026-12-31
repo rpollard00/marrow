@@ -293,17 +293,27 @@ pub fn ChordStore.commit_series(mut store: ChordStore, commits: [SeriesCommit]) 
             non_empty += 1
         }
     }
-    if store.last_seq > MAX_SAFE_INTEGER.to_i64() - non_empty {
-        fail .Storage { msg: "commitSeries seq overflow" }
-    }
-
     match try store.db.begin_immediate() {
         .Ok(_) => {}
         .Err(e) => fail map_sql_err(e)
     }
 
-    let cur_seq = store.last_seq
-    let cur_next_id = store.next_id
+    // Another WAL writer may have advanced both counters since this handle
+    // opened. Read them under the same writer lock as the guards and writes.
+    let (cur_seq, cur_next_id) = match try store.read_persisted_meta() {
+        .Ok(meta) => meta
+        .Err(e) => {
+            store.db.rollback()
+            fail e
+        }
+    }
+    // The allocator also reserves IDs for refused steps. Never reuse those
+    // when this handle is ahead of the last committed database value.
+    if cur_next_id < store.next_id { cur_next_id = store.next_id }
+    if cur_seq > MAX_SAFE_INTEGER.to_i64() - non_empty {
+        store.db.rollback()
+        fail .Storage { msg: "commitSeries seq overflow" }
+    }
     let any_written = false
     let stored: Vec<StoredCommit> = []
     let refused_info: Option<(u64, str)> = .None
@@ -439,6 +449,9 @@ priv fn execute_write(
             }
         }
         .CreateDocument { owner, namespace_name, kind, key, history, created_at, version, fingerprint, host, initial_json } => {
+            if next_id >= MAX_SAFE_INTEGER.to_i64() {
+                fail .Storage { msg: "commitSeries document id overflow" }
+            }
             let doc_id = next_id
             next_id += 1
             let r = try {
@@ -585,55 +598,35 @@ pub fn ChordStore.load_document_state(store: ChordStore, document_id: i64) -> st
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ChordError }
 {
-    let base_res: Result<Option<(i64, str)>, marrow.cyto_sqlite.SqlError> = try {
+    // Select the base and its deltas in one SQLite snapshot. A writer may
+    // otherwise install a newer base between two reads, mixing generations.
+    let rows = try {
         let st = store.db.prepare(
-            "SELECT seq, content FROM chord_revisions
-             WHERE document_id = ?1 AND kind = 'base'
-             ORDER BY seq DESC LIMIT 1;"
+            "SELECT content FROM chord_revisions
+             WHERE document_id = ?1 AND seq >= (
+                 SELECT max(seq) FROM chord_revisions WHERE document_id = ?1 AND kind = 'base'
+             ) ORDER BY seq;"
         )?
         defer st.finalize()
         st.bind_i64(1, document_id)?
-        if st.step()? == .Row {
-            .Some((st.col_i64(0), st.col_text(1)?))
-        } else {
-            .None
-        }
+        let list: Vec<str> = []
+        while st.step()? == .Row { list.push(st.col_text(0)?) }
+        list
     }
-    let .Some((base_seq, base_json)) = (match base_res {
-        .Ok(opt) => opt
+    let revisions = match rows {
+        .Ok(r) => r
         .Err(e) => fail map_sql_err(e)
-    }) else {
+    }
+    if revisions.is_empty() {
         fail .NotFound { msg: "no base revision for document $document_id" }
     }
-
-    let cur = match try std.json.Value.parse(base_json) {
+    let cur = match try std.json.Value.parse(revisions[0]) {
         .Ok(v) => v
         .Err(e) => fail .InvalidJson { msg: "corrupt base revision json: $e" }
     }
-
-    let deltas_res = try {
-        let st = store.db.prepare(
-            "SELECT content FROM chord_revisions
-             WHERE document_id = ?1 AND seq > ?2 AND kind = 'delta'
-             ORDER BY seq ASC;"
-        )?
-        defer st.finalize()
-        st.bind_i64(1, document_id)?
-        st.bind_i64(2, base_seq)?
-        let list: Vec<str> = []
-        while st.step()? == .Row {
-            list.push(st.col_text(0)?)
-        }
-        list
-    }
-    let deltas = match deltas_res {
-        .Ok(d) => d
-        .Err(e) => fail map_sql_err(e)
-    }
-
     let dec = DeltaDecoder.new()
-    for i in 0..deltas.len() {
-        let ops = dec.decode_json(deltas[i])?
+    for i in 1u64..revisions.len() {
+        let ops = dec.decode_json(revisions[i])?
         cur = apply_batch(cur, ops.view_of())?
     }
     cur
