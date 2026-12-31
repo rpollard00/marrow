@@ -7871,6 +7871,223 @@ ssize_t write(int fd, const void *data, size_t size) {
       return "all 500 UTF-16 units fit even with multibyte characters";
     });
 
+    await runScenario("[#21974] read.reports_exact_line_truncation_details", async (env) => {
+      const path = "numbered.txt";
+      const lines = Array.from({ length: 2401 }, (_, i) => "row " + (i + 1));
+      seedPaths(env.cwd, { [path]: lines.join("\n") });
+      const { event, text, details } = await invoke(env, "read", { path });
+      assert(event.isError === false, text.slice(-140));
+      deepStrictEqual(details?.truncation, {
+        ...streamTruncateHead(lines.join("\n")),
+        lastLinePartial: false,
+        maxLines: STREAM_MAX_LINES,
+        maxBytes: STREAM_MAX_BYTES,
+      });
+      deepStrictEqual(text, lines.slice(0, 2000).join("\n") +
+        "\n\n[Showing lines 1-2000 of 2401. Use offset=2001 to continue.]");
+      return "the returned rows and structured line counts agree";
+    });
+
+    await runScenario("[#21980] write.creates_missing_parents_under_an_existing_directory", async (env) => {
+      seedPaths(env.cwd, { "existing/keep.txt": "keep\n" });
+      const path = join(env.cwd, "existing", ".new directory", "nested", "file.txt");
+      const content = "new content café\n";
+      const { event, text } = await invoke(env, "write", { path, content });
+      assert(event.isError === false && text.includes("Successfully wrote"), text);
+      deepStrictEqual(readFileSync(path), Buffer.from(content));
+      deepStrictEqual(readFileSync(join(env.cwd, "existing", "keep.txt"), "utf8"), "keep\n");
+      return "write created both absent parents and preserved the existing sibling";
+    });
+
+    await runScenario("[#21988] edit.rejects_an_empty_replacement_list_without_touching_file_bytes", async (env) => {
+      const path = "empty-list.txt";
+      const original = "\uFEFFhello\r\nworld\r\n";
+      seedPaths(env.cwd, { [path]: original });
+      const { event, text } = await invoke(env, "edit", { path, edits: [] });
+      assert(event.isError === true && /edits must contain at least one replacement/i.test(text), text);
+      deepStrictEqual(readFileSync(join(env.cwd, path)), Buffer.from(original));
+      return "the empty list returned an error and preserved the BOM and line endings";
+    });
+
+    await runScenario("[#21989] edit.rejects_overlapping_regions_in_reverse_request_order", async (env) => {
+      const path = "overlap.txt";
+      const original = "one\ntwo\nthree\nfour\n";
+      seedPaths(env.cwd, { [path]: original });
+      const { event, text } = await invoke(env, "edit", { path, edits: [
+        { oldText: "four", newText: "FOUR" },
+        { oldText: "two\nthree\n", newText: "TWO\nTHREE\n" },
+        { oldText: "one\ntwo\n", newText: "ONE\nTWO\n" },
+      ] });
+      assert(event.isError === true && /overlap/i.test(text), text);
+      deepStrictEqual(readFileSync(join(env.cwd, path), "utf8"), original);
+      return "overlap detection rejected the whole edit, including the independent replacement";
+    });
+
+    await runScenario("[#22011] bash.excludes_the_final_newline_from_truncated_line_totals", async (env) => {
+      const { event, text, details } = await invoke(env, "bash", { command: "seq -f 'row-%04g' 4000" });
+      assert(event.isError === false, text.slice(-160));
+      deepStrictEqual(text.split("\n\n")[0].split("\n"), Array.from({ length: 2000 }, (_, i) => "row-" + (2001 + i)));
+      const truncation = details?.truncation as Record<string, unknown> | undefined;
+      deepStrictEqual(truncation?.totalLines, 4000);
+      deepStrictEqual(truncation?.outputLines, 2000);
+      assert(text.includes("[Showing lines 2001-4000 of 4000. Full output: "), text.slice(-160));
+      return "exactly 2,000 of 4,000 output rows were retained";
+    });
+
+    await runScenario("[#22012] bash.keeps_the_tail_of_a_long_final_line_after_a_short_line", async (env) => {
+      const path = "long-last.txt";
+      const body = "a short first row\n" + "y".repeat(219_000) + "END\n";
+      seedPaths(env.cwd, { [path]: body });
+      const { event, text, details } = await invoke(env, "bash", { command: "cat " + path });
+      assert(event.isError === false, text.slice(-160));
+      const truncation = details?.truncation as Record<string, unknown> | undefined;
+      deepStrictEqual(truncation?.lastLinePartial, true);
+      deepStrictEqual(truncation?.totalLines, 2);
+      const spill = details?.fullOutputPath;
+      assert(typeof spill === "string" && existsSync(spill), text.slice(-160));
+      deepStrictEqual(readFileSync(spill), Buffer.from(body));
+      assert(/^y+END\n/.test(text) && text.includes("[Showing last 50.0KB of line 2. Full output: "), text.slice(-160));
+      return "the visible result kept the end of line 2 and the spill retained both complete rows";
+    });
+
+    await runScenario("[#22013] bash.decodes_a_utf8_character_written_in_three_chunks", async (env) => {
+      const { event, text } = await invoke(env, "bash", {
+        command: String.raw`printf 'before \342'; sleep .1; printf '\202'; sleep .1; printf '\254 after\n'`,
+      });
+      assert(event.isError === false, text);
+      deepStrictEqual(text, "before € after\n");
+      return "the three writes produced one intact euro character";
+    });
+
+    await runScenario("[#22018] grep.reports_the_basename_for_an_absolute_single_file_search", async (env) => {
+      seedPaths(env.cwd, { "nested/one space.txt": "first\nmatch line\nlast", "nested/sibling.txt": "match" });
+      const { event, text } = await invoke(env, "grep", { path: join(env.cwd, "nested", "one space.txt"), pattern: "match" });
+      assert(event.isError === false, text);
+      deepStrictEqual(text, "one space.txt:2: match line");
+      return "the match used the requested file's basename and line number";
+    });
+
+    await runScenario("[#22020] grep.keeps_lone_cr_context_aligned_with_read", async (env) => {
+      const path = "progress.txt";
+      const original = "first\r\nbefore\rprogress\rstill here\nneedle\nafter\nlast";
+      seedPaths(env.cwd, { [path]: original });
+      const { event, text } = await invoke(env, "grep", { path, pattern: "needle", context: 1 });
+      assert(event.isError === false, text);
+      deepStrictEqual(text, "progress.txt-2- before\rprogress\rstill here\nprogress.txt:3: needle\nprogress.txt-4- after");
+      await expectRead(env, path, original);
+      return "lone CRs stayed in one context row while CRLF advanced the line number once";
+    });
+
+    await runScenario("[#22023] grep.reports_an_extra_match_after_exactly_50_kib_of_utf8", async (env) => {
+      const path = "x";
+      const rows = [...Array(103).fill("é".repeat(245)), "éééx"];
+      const listing = rows.map((row, i) => "x:" + (i + 1) + ": " + row).join("\n");
+      deepStrictEqual(Buffer.byteLength(listing), STREAM_MAX_BYTES);
+      const args = { path, pattern: "é", literal: true, limit: 1000 };
+      seedPaths(env.cwd, { [path]: rows.join("\n") });
+      const exact = await invoke(env, "grep", args);
+      assert(exact.event.isError === false && exact.text === listing, exact.text.slice(-140));
+      deepStrictEqual(exact.details, undefined);
+      seedPaths(env.cwd, { [path]: [...rows, "extra é"].join("\n") });
+      const over = await invoke(env, "grep", args);
+      assert(over.event.isError === false && over.text === listing + "\n\n[50.0KB limit reached]", over.text.slice(-140));
+      const truncation = over.details?.truncation as Record<string, unknown> | undefined;
+      deepStrictEqual(truncation?.outputBytes, STREAM_MAX_BYTES);
+      deepStrictEqual(truncation?.totalLines, 105);
+      return "one more UTF-8 match made the exact byte cap report truncation";
+    });
+
+    await runScenario("[#22024] grep.accepts_huge_context_without_duplicating_rows", async (env) => {
+      const path = "huge-context.txt";
+      seedPaths(env.cwd, { [path]: "before\nneedle first\nbetween\nneedle second\nafter" });
+      const { event, text, details } = await invoke(env, "grep", { path, pattern: "needle", context: 1e30 });
+      assert(event.isError === false, text);
+      deepStrictEqual(text, ["huge-context.txt-1- before", "huge-context.txt:2: needle first",
+        "huge-context.txt-3- between", "huge-context.txt:4: needle second", "huge-context.txt-5- after"].join("\n"));
+      deepStrictEqual(details, undefined);
+      return "all five rows appeared once with the two matches marked";
+    });
+
+    await runScenario("[#22031] find.includes_unignored_hidden_files_with_a_recursive_glob", async (env) => {
+      seedPaths(env.cwd, { ".secret/deep/hidden.txt": "", ".root.txt": "", "visible.txt": "",
+        ".secret/deep/other.log": "" });
+      await expectFind(env, env.cwd, "**/*.txt", [".root.txt", ".secret/deep/hidden.txt", "visible.txt"]);
+      return "both a root dotfile and a file under a hidden directory matched";
+    });
+
+    await runScenario("[#22032] find.respects_gitignore_and_its_negated_exception", async (env) => {
+      seedPaths(env.cwd, { ".gitignore": "*.txt\n!keep.txt\n", "ignored.txt": "",
+        "sub/ignore-me.txt": "", "sub/keep.txt": "", "root.log": "" });
+      await expectFind(env, env.cwd, "**/*.txt", ["sub/keep.txt"]);
+      return "root and nested ignored files were omitted while the exception matched";
+    });
+
+    await runScenario("[#22033] find.surfaces_the_error_for_a_nested_malformed_glob", async (env) => {
+      seedPaths(env.cwd, { "src/[.txt": "" });
+      const { event, text } = await invoke(env, "find", { path: env.cwd, pattern: "src/[.txt" });
+      assert(event.isError === true && /error parsing glob/i.test(text), text);
+      return "the malformed character class surfaced as a tool error";
+    });
+
+    await runScenario("[#22034] find.matches_a_filename_that_looks_like_a_flag", async (env) => {
+      seedPaths(env.cwd, { "help-notes.txt": "" });
+      await expectFind(env, env.cwd, "--help", []);
+      seedPaths(env.cwd, { "nested/--help": "" });
+      await expectFind(env, env.cwd, "--help", ["nested/--help"]);
+      return "the pattern matched only the file with that literal basename";
+    });
+
+    await runScenario("[#22040] ls.lists_dotfiles_and_marks_hidden_directories", async (env) => {
+      seedPaths(env.cwd, { ".hidden-dir/child.txt": "", ".hidden-file": "", "visible.txt": "" });
+      const { event, text, details } = await invoke(env, "ls", { path: env.cwd });
+      assert(event.isError === false, text);
+      deepStrictEqual(text.split("\n").sort(), [".hidden-dir/", ".hidden-file", "visible.txt"]);
+      deepStrictEqual(details, undefined);
+      return "the hidden directory had a trailing slash and the hidden file did not";
+    });
+
+    await runScenario("[#22080] edit.replaces_the_exact_text_without_normalizing_adjacent_bytes", async (env) => {
+      const path = "exact-preferred.txt";
+      const original = "const y = ‘other’;  \nconst x = 'exact'; // ‘keep’  \n";
+      const expected = "const y = ‘other’;  \nconst x = 'changed'; // ‘keep’  \n";
+      seedPaths(env.cwd, { [path]: original });
+      const { event, text, details } = await invoke(env, "edit", {
+        path, edits: [{ oldText: "const x = 'exact';", newText: "const x = 'changed';" }],
+      });
+      assert(event.isError === false, text);
+      deepStrictEqual(readFileSync(join(env.cwd, path), "utf8"), expected);
+      assertAppliedPatch(env, path, details?.patch, original, expected);
+      return "the exact replacement preserved nearby smart quotes and trailing spaces";
+    });
+
+    await runScenario("[#22091] edit.preserves_bom_and_crlf_across_multiple_edits", async (env) => {
+      await assertWrittenEdit(env, "bom-crlf.txt", "\uFEFFfirst\r\nsecond\r\nthird\r\nfourth\r\n",
+        [{ oldText: "fourth\n", newText: "FOURTH\n" }, { oldText: "second\n", newText: "SECOND\n" }],
+        "\uFEFFfirst\r\nSECOND\r\nthird\r\nFOURTH\r\n");
+      return "two reverse-ordered replacements preserved the BOM and every CRLF terminator";
+    });
+
+    await runScenario("[#22101] edit.patches_and_disk_content_agree_across_mixed_line_endings", async (env) => {
+      const normalize = (text: string) => text.replace(/\r\n?/g, "\n");
+      let index = 0;
+      for (const first of ["\n", "\r\n", "\r"]) {
+        for (const last of ["\n", "\r\n", "\r"]) {
+          const path = "mixed-" + index++ + ".txt";
+          const original = "left" + first + "middle" + last + "right";
+          const newText = index % 2 === 0 ? "a\rb\nc" : "\n";
+          seedPaths(env.cwd, { [path]: original });
+          const { event, text, details } = await invoke(env, "edit", {
+            path, edits: [{ oldText: "middle", newText }],
+          });
+          assert(event.isError === false, text);
+          const expected = "left\n" + normalize(newText) + "\nright";
+          deepStrictEqual(normalize(readFileSync(join(env.cwd, path), "utf8")), expected);
+          assertAppliedPatch(env, path, details?.patch, normalize(original), expected);
+        }
+      }
+      return "all nine line-ending pairs produced the same normalized disk and patch contents";
+    });
+
   } finally {
     mock.stop();
     for (const sp of spillFilesToClean) {
