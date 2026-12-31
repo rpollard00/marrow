@@ -162,3 +162,109 @@ test "WAL recovery rejects a live delta crossing a version without a base" {
         assert updated.version == 2
     }
 }
+
+test "Infrastructure regression: WAL single commit rolls back when the persisted sequence is negative" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("walsneg")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "store.db")
+        let store = SqliteDurableStore.open_migrated(path, "", 1000)?
+        defer SqliteDurableStore.close(move store)
+        let db = marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_WRITE)?
+        defer marrow.cyto_sqlite.Db.close(move db)
+        let fence = store.acquire_lease("writer", 1000, 30_000)?
+        db.exec("UPDATE durable_metadata SET next_seq = -1;")?
+        let request = wal_commit_request(fence, 0, [.PutConversation { conv: r3_conv(10) }])
+        assert (try store.commit_batch(request)) is .Err(.Corruption { .. })
+        assert r3_sql_i64(db, "SELECT heartbeat_at_ms FROM durable_leases;") == .Some(1000)
+        assert r3_sql_i64(db, "SELECT COUNT(*) FROM conversations;") == .Some(0)
+    }
+}
+
+test "Infrastructure regression: WAL multi-commit rolls back when the persisted allocator is below its initial ID" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("walid")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "store.db")
+        let store = SqliteDurableStore.open_migrated(path, "", 1000)?
+        defer SqliteDurableStore.close(move store)
+        let db = marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_WRITE)?
+        defer marrow.cyto_sqlite.Db.close(move db)
+        let fence = store.acquire_lease("writer", 1000, 30_000)?
+        db.exec("UPDATE durable_metadata SET next_id = 1;")?
+        assert (try store.commit_batches([[.Conversation { conv: r3_conv(10) }]], fence, "writer", 1001, 30_000)) is .Err(.Corruption { .. })
+        assert r3_sql_i64(db, "SELECT heartbeat_at_ms FROM durable_leases;") == .Some(1000)
+        assert r3_sql_i64(db, "SELECT COUNT(*) FROM conversations;") == .Some(0)
+    }
+}
+
+test "Infrastructure regression: WAL publishes only the final wake state for a task written repeatedly" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("walwake")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "store.db")
+        let store = SqliteDurableStore.open_migrated(path, "", 1000)?
+        defer SqliteDurableStore.close(move store)
+        let fence = store.acquire_lease("writer", 1000, 30_000)?
+        let pending = make_sample_task(10, 1, .None, .Pending)
+        let sleeping = make_sample_task(10, 1, .None, .WaitingTimer { wake_at_ms: 1200 })
+        let ops: Vec<marrow.cyto_core.WriteOp> = [.PutTask { task: sleeping.clone() }, .PutTask { task: pending.clone() }]
+        let result = store.commit_batch(wal_commit_request(fence, 0, ops))?
+        assert store.due_wakes(2000, 10)?.is_empty()
+        assert result.delta.wakes_removed == [pending.id]
+        assert result.delta.wakes_added.is_empty()
+
+        let mem = MemoryStore.new(42)
+        defer MemoryStore.close(move mem)
+        let mem_fence = mem.acquire_lease("writer", 1000, 30_000)?
+        let memory_result = mem.commit_batch(wal_commit_request(mem_fence, 0, ops))?
+        assert mem.due_wakes(2000, 10).is_empty()
+        assert memory_result.delta.wakes_removed == [pending.id]
+        assert memory_result.delta.wakes_added.is_empty()
+    }
+}
+
+test "Infrastructure regression: repeated retirement preserves a document's original retirement sequence" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("walret")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "store.db")
+        let store = SqliteDurableStore.open_migrated(path, "", 1000)?
+        defer SqliteDurableStore.close(move store)
+        let fence = store.acquire_lease("writer", 1000, 30_000)?
+        let id = marrow.cyto_core.DocumentId.new(10)
+        let doc = wired_doc(id.raw, "memo", .Session, "", 1, "{}")
+        let _ = store.commit_batch(wal_commit_request(fence, 0, [
+            .PutDocument { doc, is_delta: false, content_json: "{}" }
+        ]))?
+        let retired = store.commit_batch(wal_commit_request(fence, 1, [.RetireDocument { id }]))?
+        let retry = store.commit_batch(wal_commit_request(fence, 2, [.RetireDocument { id }]))?
+        let reader = SqliteDurableStore.open_migrated(path, "", 1002)?
+        defer SqliteDurableStore.close(move reader)
+        let .Some(record) = reader.snapshot()?.documents.lookup(id) else { assert false; return }
+        assert record.retired_at == .Some(retired.new_seq)
+        assert retry.delta.documents_changed.is_empty()
+    }
+}
+
+test "Infrastructure regression: repeated outbox acknowledgement preserves first delivery time" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("walack")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "store.db")
+        let store = SqliteDurableStore.open_migrated(path, "", 1000)?
+        defer SqliteDurableStore.close(move store)
+        let fence = store.acquire_lease("writer", 1000, 30_000)?
+        let id = marrow.cyto_core.OutboxId.new(10)
+        let event = marrow.cyto_core.OutboxEvent {
+            id, kind: .RunEnded, conversation_id: marrow.cyto_core.ConversationId.new(1),
+            payload_json: "{}", created_at_ms: 1001, delivered_at_ms: .None
+        }
+        let _ = store.commit_batch(wal_commit_request(fence, 0, [.EnqueueOutbox { event }]))?
+        store.ack_outbox([id], fence, "writer", 1002, 30_000)?
+        store.ack_outbox([id], fence, "writer", 1003, 30_000)?
+        let db = marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_ONLY)?
+        defer marrow.cyto_sqlite.Db.close(move db)
+        assert r3_sql_i64(db, "SELECT delivered_at_ms FROM durable_outbox WHERE id = 10;") == .Some(1002)
+    }
+}
