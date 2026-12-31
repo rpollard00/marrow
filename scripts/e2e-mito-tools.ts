@@ -16,6 +16,7 @@
 
 import { dlopen, FFIType } from "bun:ffi";
 import {
+  appendFileSync,
   chmodSync,
   existsSync,
   lstatSync,
@@ -36,7 +37,7 @@ import { join, resolve } from "node:path";
 interface ToolCallSpec {
   id: string;
   name: string;
-  args: Record<string, unknown>;
+  args: Record<string, unknown> | string | null;
 }
 
 interface MockTurn {
@@ -1335,7 +1336,8 @@ async function main() {
 
     await runScenario("read.empty_and_at_prefix", async (env) => {
       writeFileSync(join(env.cwd, "empty.txt"), "", "utf8");
-      writeFileSync(join(env.cwd, "sample.txt"), "hello-at", "utf8");
+      writeFileSync(join(env.cwd, "@sample.txt"), "hello-at", "utf8");
+      writeFileSync(join(env.cwd, "sample.txt"), "wrong sibling", "utf8");
       const r = await runToolCalls(bin, env, mock, [
         { id: "r_empty", name: "read", args: { path: "empty.txt" } },
         { id: "r_empty_eof", name: "read", args: { path: "empty.txt", offset: 2 } },
@@ -3841,7 +3843,7 @@ async function main() {
       writeFileSync(join(env.cwd, "long.txt"), `${longLine}\n`, "utf8");
       const r = await runToolCalls(bin, env, mock, [{ id: "g_ml", name: "grep", args: { pattern: "^a", path: "long.txt" } }], { mode: "json" });
       const out = r.toolTextById.get("g_ml") ?? "";
-      assert(out.includes("é😀... [truncated]"), `500-char unicode truncation mismatch: ${JSON.stringify(out)}`);
+      assert(out.includes("é... [truncated]") && !out.includes("😀"), `500-char unicode truncation mismatch: ${JSON.stringify(out)}`);
       assert(!out.includes("\uFFFD"), "unicode truncation produced replacement char");
       assert(out.includes("Some lines truncated to 500 chars"), `missing truncation notice: ${out.slice(-120)}`);
       const { details } = getToolEndDetails(r.jsonEvents, "g_ml");
@@ -3946,7 +3948,194 @@ async function main() {
       return { event, details, text: r.toolTextById.get("p4")!, messages: r.allMessages };
     };
 
+    await runScenario("grep.emoji_exactly_at_limit", async (env) => {
+      const prefix = "a".repeat(498) + "😀";
+      writeFileSync(join(env.cwd, "emoji.txt"), prefix + "\n" + prefix + "tail\n");
+      const { text, details } = await invoke(env, "grep", { path: "emoji.txt", pattern: "^a" });
+      assert(text.startsWith("emoji.txt:1: " + prefix + "\nemoji.txt:2: " + prefix + "... [truncated]\n"), text);
+      assert(details?.linesTruncated === true, "missing truncation details");
+      return "exact fit intact with only the overlong line marked";
+    });
+
+    await runScenario("read.quad_space_nfd_before_plain", async (env) => {
+      for (const quad of ["\u2000", "\u2001"]) {
+        const path = "Å café" + quad + "notes";
+        writeFileSync(join(env.cwd, path.normalize("NFD")), "canonical");
+        writeFileSync(join(env.cwd, "Å café notes"), "plain");
+        const { text } = await invoke(env, "read", { path });
+        assert(text === "canonical", "wrong spelling for " + JSON.stringify(path));
+      }
+      return "both canonical quad-space variants win over plain-space fallback";
+    });
+
+    await runScenario("edit.file_url_fallback_preserves_suffix", async (env) => {
+      const file = join(env.cwd, "café 10\u202fAM.txt");
+      writeFileSync(file, "before");
+      const path = pathToFileURL(file.replace("\u202f", " ")).href + "?view=a b#page 2";
+      const expected = pathToFileURL(file).href + "?view=a%20b#page%202";
+      const { text, details } = await invoke(env, "edit", { path, edits: [{ oldText: "before", newText: "after" }] });
+      assert(text.includes(expected) && String(details?.patch).includes(expected), text);
+      assert(readFileSync(file, "utf8") === "after", "did not edit decoded path");
+      return expected;
+    });
+
+    await runScenario("edit.public_schema_and_legacy_execution", async (env) => {
+      const path = "legacy.txt";
+      writeFileSync(join(env.cwd, path), "before\n");
+      const { text, event } = await invoke(env, "edit", { path, oldText: "before", newText: "after" });
+      const tools = mock.requests[0].body.tools as Array<{
+        function: { name: string; parameters: { properties: Record<string, unknown> } };
+      }>;
+      const props = tools.find(t => t.function?.name === "edit")?.function.parameters.properties;
+      assert(props && "edits" in props && "path" in props && !("oldText" in props) && !("newText" in props), JSON.stringify(props));
+      assert(!event.isError && text === "Successfully replaced 1 block(s) in legacy.txt.", text);
+      assert(readFileSync(join(env.cwd, path), "utf8") === "after\n", "legacy replacement was lost");
+      return "wire schema exposes edits while legacy arguments still execute";
+    });
+
+    await runScenario("edit.non_object_arguments", async (env) => {
+      const target = join(env.cwd, "unchanged.txt");
+      writeFileSync(target, "before");
+      const r = await runToolCalls(bin, env, mock, [
+        { id: "str_arg", name: "edit", args: "garbage" },
+        { id: "null_arg", name: "edit", args: null },
+      ], { mode: "json" });
+      for (const id of ["str_arg", "null_arg"]) {
+        assert(getToolEndDetails(r.jsonEvents, id).event.isError === true, id + " must fail validation");
+      }
+      assert(readFileSync(target, "utf8") === "before", "invalid edit changed the file");
+      return "non-object arguments rejected before mutation";
+    });
+
+    await runScenario("read.continuation_after_append", async (env) => {
+      // The Blood snapshot test controls appends within a single read.
+      const path = join(env.cwd, "growing.txt");
+      writeFileSync(path, "head\nsecond");
+      const { text: first } = await invoke(env, "read", { path, limit: 1 });
+      assert(first === "head\n\n[1 more lines in file. Use offset=2 to continue.]", first);
+
+      appendFileSync(path, "\nadded");
+      const { text: continued } = await invoke(env, "read", { path, offset: 2 });
+      assert(continued === "second\nadded", continued);
+      return "a continuation opens the file again and sees the new line";
+    });
+
+    await runScenario("read.stream_whole_and_slice", async (env) => {
+      const path = "rows.txt";
+      const rows = Array.from({ length: 3000 }, (_, i) => i + " " + "w".repeat(i % 40));
+      writeFileSync(join(env.cwd, path), rows.join("\n"));
+      const result = await runToolCalls(bin, env, mock, [
+        { id: "whole", name: "read", args: { path } },
+        { id: "window", name: "read", args: { path, offset: 1500, limit: 10 } },
+      ]);
+      const whole = rows.slice(0, 2000).join("\n") + "\n\n[Showing lines 1-2000 of 3000. Use offset=2001 to continue.]";
+      const slice = rows.slice(1499, 1509).join("\n") + "\n\n[1491 more lines in file. Use offset=1510 to continue.]";
+      assert(result.toolTextById.get("whole") === whole, "stream differs from first 2000 lines");
+      assert(result.toolTextById.get("window") === slice, "stream differs from 10-line window");
+      return "both ranges and continuation offsets match the full file";
+    });
+
+    await runScenario("read.image_gif87a_magic_preserves_input", async (env) => {
+      const input = createMinimalGif89a(2, 2);
+      input[4] = 0x37;
+      const path = join(env.cwd, "gif.data");
+      writeFileSync(path, input);
+      const { text, messages } = await invoke(env, "read", { path });
+      const payloads = findImagePayloads(messages, "image/gif");
+      assert(text.includes("[image/gif]") && payloads.length === 1, text);
+      assert(Buffer.from(payloads[0], "base64").equals(input) && readFileSync(path).equals(input), "GIF bytes changed");
+      return "GIF87a signature recognized without an extension";
+    });
+
+    await runScenario("read.image_bmp_converted_before_resizing", async (env) => {
+      const width = 2400;
+      const bmp = Buffer.alloc(54 + width * 3);
+      bmp.set(createTinyBmp1x1Red24bpp());
+      bmp.writeUInt32LE(bmp.length, 2);
+      bmp.writeUInt32LE(width, 18);
+      bmp.writeUInt32LE(width * 3, 34);
+      const path = join(env.cwd, "wide.data");
+      writeFileSync(path, bmp);
+      const { text, messages } = await invoke(env, "read", { path });
+      assert(text.includes("converted from image/bmp") && text.includes("displayed at 2000x1"), text);
+      const payloads = ["image/png", "image/jpeg"].flatMap(type => findImagePayloads(messages, type));
+      assert(payloads.length === 1 && readFileSync(path).equals(bmp), "input changed or missing image");
+      const dims = parseImageDimsFromBytes(Buffer.from(payloads[0], "base64"));
+      assert(dims?.width === 2000 && dims.height === 1, JSON.stringify(dims));
+      return "BMP converted and resized without modifying its source";
+    });
+
+    await runScenario("read.oriented_jpeg_to_png", async (env) => {
+      const source = createJpegWithExifOrientation(2400, 12, 6, false);
+      const path = join(env.cwd, "rotated.jpg");
+      writeFileSync(path, source);
+      const { text, messages, event } = await invoke(env, "read", { path });
+      const pngs = findImagePayloads(messages, "image/png");
+      assert(pngs.length === 1 && text.includes("original 12x2400, displayed at 10x2000"), text);
+      const png = Buffer.from(pngs[0], "base64");
+      assertPngMagic(png, "oriented JPEG");
+      const dims = parseImageDimsFromBytes(png);
+      assert(dims?.width === 10 && dims.height === 2000, JSON.stringify(dims));
+      const blocks = (event.result as { content: Array<{ type: string }> }).content;
+      assert(blocks.map(b => b.type).join(",") === "text,image", "attachment order changed");
+      assert(readFileSync(path).equals(source), "original JPEG changed");
+      return "EXIF rotation precedes PNG encoding and source bytes remain intact";
+    });
+
+    await runScenario("read.disabled_resize_retains_undecodable_png", async (env) => {
+      writeFileSync(join(env.agentDir, "settings.json"), JSON.stringify({ images: { autoResize: false } }));
+      const bytes = createHeaderOnlyPng(10, 10).slice(0, 16);
+      writeFileSync(join(env.cwd, "partial.png"), bytes);
+      const { messages, text } = await invoke(env, "read", { path: "partial.png" });
+      const pngs = findImagePayloads(messages, "image/png");
+      assert(pngs.length === 1 && Buffer.from(pngs[0], "base64").equals(bytes), text);
+      return "autoResize=false kept the original incomplete image bytes";
+    });
+
+    await runScenario("grep.context_without_read_hook", async (env) => {
+      writeFileSync(join(env.cwd, "file.txt"), "before\nneedle\nafter\n");
+      const { text, event } = await invoke(env, "grep", { pattern: "needle", context: 1 });
+      assert(!event.isError && text === "file.txt-1- before\nfile.txt:2: needle\nfile.txt-3- after", text);
+      return text;
+    });
+
+    await runScenario("bash.abort_after_discarded_chunk", async (env) => {
+      const first = "error: missing build dependency".padEnd(65535, "x") + "\n";
+      const last = "remaining build output".padEnd(45055, "y") + "\n";
+      writeFileSync(join(env.cwd, "build.log"), first + last);
+      const { toolEnd, text } = await runRpcAbortToolScenario(bin, env, mock,
+        { id: "abort_chunk", name: "bash", args: { command: "cat build.log; sleep 30" } }, 300);
+      const spill = extractSpillPath(text);
+      const result = toolEnd.result as { details?: { truncation?: { totalBytes: number } } };
+      assert(toolEnd.isError && text.includes("Command aborted") && text.startsWith(last), text.slice(-180));
+      assert(result.details?.truncation?.totalBytes === first.length + last.length, JSON.stringify(result.details));
+      assert(readFileSync(spill, "utf8") === first + last, "aborted log was not flushed");
+      return "discarded prefix reported with the entire spill available on cancellation";
+    });
+
+    await runScenario("bash.external_signal_preserves_output", async (env) => {
+      const command = "printf before; (sleep 0.05; kill -TERM $$) & wait";
+      const { text, event, details } = await invoke(env, "bash", { command });
+      assert(event.isError === true && text.startsWith("before") && text.includes("Command exited with code 143"), text);
+      assert(!details?.truncation && !details?.fullOutputPath, "short output marked truncated");
+      return "external SIGTERM reported as 128 + 15";
+    });
+
     for (const name of ["read", "edit", "grep", "find", "ls"]) {
+      await runScenario(name + ".literal_at_missing", async (env) => {
+        const isDir = name === "find" || name === "ls";
+        const sibling = join(env.cwd, "types");
+        if (isDir) mkdirSync(sibling);
+        const file = isDir ? join(sibling, "test.txt") : sibling;
+        writeFileSync(file, "private sibling");
+        const args = name === "edit" ? { edits: [{ oldText: "private", newText: "changed" }] }
+          : name === "grep" ? { pattern: "private" } : name === "find" ? { pattern: "*" } : {};
+        const { event, text } = await invoke(env, name, { path: "@types", ...args });
+        assert(event.isError === true && text.includes("@types") && !text.includes("private sibling"), text);
+        assert(readFileSync(file, "utf8") === "private sibling", "unprefixed sibling changed");
+        return text;
+      });
+
       await runScenario(name + ".dangling_link_blocks_fallback", async (env) => {
         const directory = name === "find" || name === "ls";
         const sibling = join(env.cwd, "a b");
