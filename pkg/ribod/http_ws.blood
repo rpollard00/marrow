@@ -18,16 +18,6 @@ pub const WS_OP_CLOSE: u8 = 0x8u8
 pub const WS_OP_PING: u8 = 0x9u8
 pub const WS_OP_PONG: u8 = 0xAu8
 
-priv fn ascii_lower_str(s: str) -> str {
-    std.text.ascii_lower_str(s)
-}
-
-priv fn find_subslice(hay: [u8], needle: [u8]) -> Option<u64> {
-    if needle.is_empty() { return .None }
-    let pos = std.bytes.find(hay, 0u64, hay.len(), needle)
-    if pos == hay.len() { .None } else { .Some(pos) }
-}
-
 // ============================================================================
 // 1. HTTP/1.1 Request Parser & Zero-Cookie Response Builder
 // ============================================================================
@@ -47,89 +37,84 @@ pub enum HttpParseResult {
     Ready { req: HttpRequest, consumed: u64 }
 }
 
+/// Collects repeated values in wire order for the Roam dispatcher.
+priv fn roam_header(buf: [u8], head: http.RequestHead, name: str) -> Option<str> {
+    let .Ok(span) = try http.header(buf, head, name) else { return .None }
+    let end = head.headers.off.to_u64() + head.headers.len.to_u64()
+    let value = ""
+    loop {
+        let start = span.off.to_u64()
+        let stop = start + span.len.to_u64()
+        value.push((http.text(buf, start, stop) ?? "").trim())
+        let next = std.bytes.find_byte(buf, stop, end, '\r') + 2u64
+        if next >= end { break }
+        let rest = std.bytes.Span { off: next.to_u32(), len: (end - next).to_u32() }
+        let .Ok(found) = try http.header_in(buf, rest, name) else { break }
+        value.push(", ")
+        span = found
+    }
+    .Some(value)
+}
+
 pub fn parse_http_request(buf: [u8], sip_key: std.crypto.SipKey) -> HttpParseResult {
-    let delim = std.bytes.of_str("\r\n\r\n")
-    let .Some(hdr_end) = find_subslice(buf, delim.view_of()) else {
-        if buf.len() > MAX_HTTP_HEADER_BYTES {
+    let last_scan: u64 = 0u64
+    let cap = std.num.min(buf.len(), MAX_HTTP_HEADER_BYTES)
+    let .Ok(head_end) = try http.scan_head(buf[0..cap], mut last_scan) else {
+        if cap == MAX_HTTP_HEADER_BYTES {
             return .Malformed { reason: "HTTP headers exceed limit" }
         }
         return .Incomplete
     }
-    let header_text = match try std.text.from_utf8_slice(buf[0..hdr_end]) {
-        .Ok(s) => s
-        .Err(_) => return .Malformed { reason: "invalid UTF-8 in HTTP headers" }
+    if (try std.bytes.validate_utf8(buf[0..head_end])).is_err() {
+        return .Malformed { reason: "invalid UTF-8 in HTTP headers" }
     }
-    let lines = header_text.split("\r\n")
-    if lines.is_empty() {
-        return .Malformed { reason: "empty HTTP request" }
+    let limits = http.ConnLimits {
+        max_head: MAX_HTTP_HEADER_BYTES,
+        max_headers: MAX_HTTP_HEADER_BYTES / 4u64,
+        max_body: MAX_HTTP_BODY_BYTES,
     }
-    let req_parts = lines[0].split(" ")
-    if req_parts.len() < 3u64 {
-        return .Malformed { reason: "malformed HTTP request line" }
+    let .Ok(head) = try http.parse_head(buf, head_end, limits) else {
+        return .Malformed { reason: "malformed HTTP request head" }
     }
-    let method = req_parts[0].trim()
-    let target = req_parts[1].trim()
-    if method.is_empty() || !target.starts_with("/") {
-        return .Malformed { reason: "invalid HTTP method or target" }
+    let target = http.target(buf, head)
+    if !target.starts_with("/") {
+        return .Malformed { reason: "invalid HTTP target" }
     }
-
-    let (path, query) = match try target.find("?") {
-        .Ok(qpos) => (target[0..qpos].clone(), target[(qpos + 1u64)..target.len()].clone())
-        .Err(_) => (target.clone(), "")
+    if head.chunked {
+        return .Malformed { reason: "unsupported Transfer-Encoding" }
+    }
+    if head.content_length > limits.max_body {
+        return .Malformed { reason: "HTTP body exceeds 1 MiB limit" }
+    }
+    if roam_header(buf, head, "content-length") is .Some(length) && length.contains(",") {
+        return .Malformed { reason: "invalid Content-Length" }
+    }
+    let consumed = head_end + head.content_length
+    if buf.len() < consumed { return .Incomplete }
+    let .Ok(body) = try http.text(buf, head_end, consumed) else {
+        return .Malformed { reason: "invalid UTF-8 in HTTP body" }
     }
 
     let headers: std.SecureMap<str, str> = std.SecureMap.with_key(sip_key)
-    for i in 1..lines.len() {
-        let line = lines[i]
-        if line.is_empty() { continue }
-        let .Ok(colon) = try line.find(":") else {
-            return .Malformed { reason: "malformed HTTP header line" }
-        }
-        let k = ascii_lower_str(line[0..colon].trim())
-        let v = line[(colon + 1u64)..line.len()].trim()
-        if k.is_empty() {
-            return .Malformed { reason: "empty HTTP header name" }
-        }
-        match headers.get_cloned_str(k) {
-            .Some(prev) => headers.insert(k, "$prev, $v")
-            .None => headers.insert(k, v)
+    let names: [str] = [
+        "authorization", "cookie", "host", "origin", "sec-fetch-dest", "sec-fetch-site",
+        "sec-websocket-key", "sec-websocket-protocol", "upgrade", "user-agent",
+    ]
+    for name in names {
+        if roam_header(buf, head, name) is .Some(value) {
+            headers.insert(name.clone(), move value)
         }
     }
-
-    let content_len: u64 = match headers.get_cloned_str("content-length") {
-        .Some(cl_s) => {
-            let parsed_cl: Option<u64> = try std.num.parse_u64(cl_s.trim())
-            match parsed_cl {
-                .Some(n) => {
-                    if n > MAX_HTTP_BODY_BYTES {
-                        return .Malformed { reason: "HTTP body exceeds 1 MiB limit" }
-                    }
-                    n
-                }
-                .None => return .Malformed { reason: "invalid Content-Length" }
-            }
-        }
-        .None => 0u64
-    }
-
-    let body_start = hdr_end + 4u64
-    let total_needed = body_start + content_len
-    if buf.len() < total_needed {
-        return .Incomplete
-    }
-
-    let body = if content_len > 0u64 {
-        match try std.text.from_utf8_slice(buf[body_start..total_needed]) {
-            .Ok(s) => s
-            .Err(_) => return .Malformed { reason: "invalid UTF-8 in HTTP body" }
-        }
-    } else {
-        ""
-    }
-
     .Ready {
-        req: HttpRequest { method, target, path, query, headers, body },
-        consumed: total_needed,
+        req: HttpRequest {
+            method: http.method_name(head.method),
+            target,
+            path: http.path(buf, head),
+            query: http.query_text(buf, head),
+            headers,
+            body,
+        },
+        consumed,
     }
 }
 
@@ -149,25 +134,28 @@ pub fn build_http_response(status: u16, reason: str, content_type: str, body: st
 
 /// Builds an HTTP/1.1 `101 Switching Protocols` response for RFC 6455 `/chord`.
 /// Security invariant: NEVER echoes `pi.token.*` in `Sec-WebSocket-Protocol` and NEVER sets cookies.
-pub fn build_ws_upgrade_response(accept_key: str, selected_subprotocol: Option<str>) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(256u64)
-    out.push_str("HTTP/1.1 101 Switching Protocols\r\n")
-    out.push_str("Upgrade: websocket\r\n")
-    out.push_str("Connection: Upgrade\r\n")
-    out.push_str("Sec-WebSocket-Accept: $accept_key\r\n")
-    if selected_subprotocol is .Some(proto) {
-        if !proto.is_empty() && !proto.starts_with(marrow.ribo_auth.TOKEN_PROTOCOL_PREFIX) {
-            out.push_str("Sec-WebSocket-Protocol: $proto\r\n")
-        }
+pub fn build_ws_upgrade_response(client_key: str, selected_subprotocol: Option<str>) -> Option<Vec<u8>> {
+    let extra = match selected_subprotocol {
+        .Some(proto) if !proto.is_empty()
+            && !proto.starts_with(marrow.ribo_auth.TOKEN_PROTOCOL_PREFIX)
+            && http.token_end(proto, 0u64, proto.len()) == proto.len() =>
+            "Sec-WebSocket-Protocol: $proto\r\n"
+        _ => ""
     }
-    out.push_str("\r\n")
-    std.bytes.Bytes.into_vec(move out)
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    if !http.write_websocket_upgrade(mut out, client_key, extra, b"") { return .None }
+    .Some(std.bytes.Bytes.into_vec(move out))
 }
 
 priv fn parse_query_param(query: str, target_key: str) -> Option<str> {
+    let prefix = "$target_key="
     for pair in query.split("&") {
-        let .Ok(eq) = try pair.find("=") else { continue }
-        if pair[0..eq] == target_key { return fp_percent_decode(pair[(eq + 1u64)..pair.len()]) }
+        if pair.starts_with(prefix) {
+            // Signed-in links use percent escapes and treat bare plus signs literally.
+            let at: u64 = 0u64
+            let param: Option<std.url.Param> = try std.url.next_param(pair.replace("+", "%2B"), mut at)
+            return param.map { move field => field.value }
+        }
     }
     .None
 }
@@ -580,7 +568,7 @@ pub fn dispatch_http_request(
     }
 
     if req.method == "GET" && req.path == "/chord" {
-        let upgrade_hdr = ascii_lower_str(req.headers.get_cloned_str("upgrade") ?? "")
+        let upgrade_hdr = std.text.ascii_lower_str(req.headers.get_cloned_str("upgrade") ?? "")
         let ws_key = (req.headers.get_cloned_str("sec-websocket-key") ?? "").trim()
         if upgrade_hdr != "websocket" || ws_key.is_empty() {
             return .ReplyAndClose {
@@ -611,13 +599,11 @@ pub fn dispatch_http_request(
             now_ms
         ) {
             .Ok(auth) => {
-                let accept = http.websocket_accept_key(ws_key)
-                if accept.is_empty() {
+                let .Some(resp) = build_ws_upgrade_response(ws_key, auth.selected_subprotocol) else {
                     return .ReplyAndClose {
                         response_bytes: build_http_response(400u16, "Bad Request", "application/json; charset=utf-8", "{\"error\":\"invalid sec-websocket-key\"}"),
                     }
                 }
-                let resp = build_ws_upgrade_response(accept, auth.selected_subprotocol)
                 return .UpgradeWebSocket { response_bytes: move resp, auth }
             }
             .Err(err) => {
@@ -1014,7 +1000,7 @@ priv fn extract_call_method_name(body_s: str) -> Option<str> {
 priv fn parse_thing_kind_opt(s_opt: Option<str>) -> marrow.ribo_things.ThingKind {
     match s_opt {
         .Some(raw) => {
-            let low = ascii_lower_str(raw.trim())
+            let low = std.text.ascii_lower_str(raw.trim())
             if low == "conversation" || low == "chat" { return .Conversation }
             if low == "artifact" { return .Artifact }
             if low == "widget" { return .Widget }
@@ -2369,4 +2355,10 @@ test "Labs prefs HTTP requires a bearer, validates mode and follows the live Pi 
             }
         }
     }
+}
+
+test "ribod query lookup keeps literal plus and the first exact field" {
+    assert parse_query_param("token&%74oken=other&token=a+%2Bb&token=last", "token") == .Some("a++b")
+    assert parse_query_param("other=%FF&token=a%20b", "token") == .Some("a b")
+    assert parse_query_param("token=%GG&token=last", "token").is_none()
 }
