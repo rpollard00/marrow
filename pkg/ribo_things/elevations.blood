@@ -174,6 +174,14 @@ pub fn init_elevation_store(db: marrow.cyto_sqlite.Db) -> ()
             renewal_workspace TEXT NOT NULL DEFAULT '',
             renewal_lasted_ms INTEGER NOT NULL DEFAULT -1
         );
+        CREATE INDEX IF NOT EXISTS elev_request_invocation ON elev_requests(session_id,workspace_id,invocation);
+        CREATE TABLE IF NOT EXISTS elev_joined_invocations (
+            session_id TEXT NOT NULL,
+            workspace_id TEXT NOT NULL,
+            invocation TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            PRIMARY KEY(session_id, workspace_id, invocation)
+        );
         CREATE TABLE IF NOT EXISTS elev_addressees (
             request_id TEXT NOT NULL,
             person_id TEXT NOT NULL,
@@ -782,10 +790,6 @@ pub fn ElevationStore.elevate(
     track_elevation(mut s, at_workspace, party_key, until_ms, fresh)?
 }
 
-priv fn rollback_elevation(db: marrow.cyto_sqlite.Db) -> () needs { marrow.cyto_sqlite.SqlSys } {
-    let _ = try db.exec("ROLLBACK TO elevation_write; RELEASE elevation_write;")
-}
-
 priv fn track_elevation(mut s: ElevationStore, at_workspace: str, party_key: str, until_ms: i64, is_new_elev: bool) -> ()
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThingsError }
@@ -991,7 +995,7 @@ priv fn remove_elevation(
             .None => false
         }
         if !is_own_drop {
-            if agent_session_of_party(party_key) is .Some(sid) {
+            if agent_session_of_party(party_key) is .Some(sid) && !is_ws_archived_chain(db, sid)? {
                 let reason = match caller_key {
                     .Some(ck) => "taken back by $ck."
                     .None => "its time ran out."
@@ -1366,7 +1370,9 @@ priv fn list_elev_owners(db: marrow.cyto_sqlite.Db) -> Vec<str>
     fails { ThingsError }
 {
     let res: Result<Vec<str>, marrow.cyto_sqlite.SqlError> = try {
-        let st = db.prepare("SELECT person_id FROM elev_owners ORDER BY person_id ASC;")?
+        let st = db.prepare("SELECT o.person_id FROM elev_owners o
+            WHERE NOT EXISTS (SELECT 1 FROM elev_persons p WHERE p.person_id=o.person_id AND p.removed!=0)
+            ORDER BY o.person_id ASC;")?
         defer st.finalize()
         let v: Vec<str> = []
         while st.step()? == .Row { v.push(st.col_text(0)?) }
@@ -1423,7 +1429,7 @@ priv fn record_elevation_end(
         st.bind_text(3, at_workspace)?
         st.bind_text(4, pname)?
         st.bind_text(5, reason)?
-        let _ = st.step()?
+        expect_one_change(db, st)?
     }
     match res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
     eid
@@ -1487,12 +1493,12 @@ pub fn raise_elevation_request(
     if ttl_ms <= 0 || now_ms < 0 || ttl_ms > 9223372036854775807i64 - now_ms {
         fail .InvalidInput { msg: "invalid request lifetime" }
     }
-    arch_exec_sql(db, "SAVEPOINT elevation_write;")?
-    errdefer rollback_elevation(db)
-    expire_stale_requests(db, now_ms)?
-    let receipt = insert_elevation_request(db, caller_key, session_id, workspace_id, why, invocation, now_ms, ttl_ms)?
-    arch_exec_sql(db, "RELEASE elevation_write;")?
-    receipt
+    let write = begin_things_write(db)?
+    let result: Result<ElevationRaiseResult, ThingsError> = try {
+        expire_stale_requests(db, now_ms)?
+        insert_elevation_request(db, caller_key, session_id, workspace_id, why, invocation, now_ms, ttl_ms)?
+    }
+    finish_things_write(db, write, move result)?
 }
 
 priv fn insert_elevation_request(
@@ -1504,7 +1510,7 @@ priv fn insert_elevation_request(
         fail .Forbidden { reason: "only the worker raises an elevation ask" }
     }
     // Reason length 1..500.
-    let wlen = why.len()
+    let wlen = std.text.char_count(why)
     if wlen == 0u64 || wlen > 500u64 {
         fail .InvalidInput { msg: "reason must be 1 to 500 characters" }
     }
@@ -1515,19 +1521,20 @@ priv fn insert_elevation_request(
     if sess_removed || is_ws_archived_chain(db, session_id)? {
         fail .Forbidden { reason: "removed session '$session_id'" }
     }
-    // Workspace must be session itself or a live ancestor above it.
-    if !is_in_subtree(db, session_id, workspace_id)? {
-        fail .InvalidInput { msg: "elevation ask workspace must be session or live ancestor above it" }
-    }
-
     // Retry of the exact same invocation returns its receipt (even if approved since!).
     let inv_res: Result<Option<(str, str, i64)>, marrow.cyto_sqlite.SqlError> = try {
         let st = db.prepare(
-            "SELECT request_id, status, expires_at_ms FROM elev_requests WHERE session_id = ?1 AND invocation = ?2;"
+            "SELECT request_id, status, expires_at_ms FROM elev_requests
+             WHERE session_id=?1 AND invocation=?2 AND workspace_id=?3
+             UNION ALL
+             SELECT r.request_id, r.status, r.expires_at_ms FROM elev_joined_invocations j
+             JOIN elev_requests r USING(request_id, session_id, workspace_id)
+             WHERE j.session_id=?1 AND j.invocation=?2 AND j.workspace_id=?3;"
         )?
         defer st.finalize()
         st.bind_text(1, session_id)?
         st.bind_text(2, invocation)?
+        st.bind_text(3, workspace_id)?
         if st.step()? == .Row {
             .Some((st.col_text(0)?, st.col_text(1)?, st.col_i64(2)))
         } else {
@@ -1537,6 +1544,11 @@ priv fn insert_elevation_request(
     let inv_opt = match inv_res { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
     if inv_opt is .Some((rid, st_s, exp)) {
         return ElevationRaiseResult { request_id: rid, status: st_s, expires_at_ms: exp }
+    }
+
+    // Workspace must be session itself or a live ancestor above it.
+    if !is_in_subtree(db, session_id, workspace_id)? {
+        fail .InvalidInput { msg: "elevation ask workspace must be session or live ancestor above it" }
     }
 
     // Join existing pending ask for same (session, workspace).
@@ -1551,6 +1563,19 @@ priv fn insert_elevation_request(
     }
     let pend_opt = match pend_res { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }
     if pend_opt is .Some((rid, exp)) {
+        // The original invocation stays on the request for existing readers.
+        // Each subsequent join has its own durable retry receipt.
+        let joined: Result<(), marrow.cyto_sqlite.SqlError> = try {
+            let st = db.prepare("INSERT INTO elev_joined_invocations(session_id,workspace_id,invocation,request_id)
+                VALUES(?1,?2,?3,?4)")?
+            defer st.finalize()
+            st.bind_text(1, session_id)?
+            st.bind_text(2, workspace_id)?
+            st.bind_text(3, invocation)?
+            st.bind_text(4, rid)?
+            expect_one_change(db, st)?
+        }
+        if joined is .Err(e) { fail map_sql_err(e) }
         return ElevationRaiseResult { request_id: rid, status: "open", expires_at_ms: exp }
     }
 
@@ -1608,14 +1633,14 @@ priv fn insert_elevation_request(
         st.bind_i64(6, exp)?
         st.bind_text(7, ren_ws)?
         st.bind_i64(8, ren_lasted)?
-        let _ = st.step()?
+        expect_one_change(db, st)?
 
         for i in 0..addressees.len() {
-            let st2 = db.prepare("INSERT OR IGNORE INTO elev_addressees (request_id, person_id, responded_at_ms) VALUES (?1, ?2, 0);")?
+            let st2 = db.prepare("INSERT INTO elev_addressees (request_id, person_id, responded_at_ms) VALUES (?1, ?2, 0);")?
             defer st2.finalize()
             st2.bind_text(1, rid)?
             st2.bind_text(2, addressees[i])?
-            let _ = st2.step()?
+            expect_one_change(db, st2)?
         }
     }
     match ins_res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
@@ -1772,7 +1797,7 @@ priv fn answer_elevation_in_write(
     let lasted: i64 = if until_ms == 0 { 0 } else { until_ms - now_ms }
     let w_res: Result<(), marrow.cyto_sqlite.SqlError> = try {
         let st = db.prepare(
-            "UPDATE elev_requests SET status = 'resolved', resolved_at_ms = ?2, granted_workspace = ?3, granted_until_ms = ?4, responded_by = ?5 WHERE request_id = ?1;"
+            "UPDATE elev_requests SET status = 'resolved', resolved_at_ms = ?2, granted_workspace = ?3, granted_until_ms = ?4, responded_by = ?5 WHERE request_id = ?1 AND status='open';"
         )?
         defer st.finalize()
         st.bind_text(1, request_id)?
@@ -1780,28 +1805,28 @@ priv fn answer_elevation_in_write(
         st.bind_text(3, chosen_workspace)?
         st.bind_i64(4, until_ms)?
         st.bind_text(5, "person/$responder_person_id")?
-        let _ = st.step()?
+        expect_one_change(db, st)?
 
         let st2 = db.prepare("UPDATE elev_addressees SET responded_at_ms = ?3 WHERE request_id = ?1 AND person_id = ?2;")?
         defer st2.finalize()
         st2.bind_text(1, request_id)?
         st2.bind_text(2, responder_person_id)?
         st2.bind_i64(3, now_ms)?
-        let _ = st2.step()?
+        expect_one_change(db, st2)?
 
         let st3 = db.prepare("INSERT OR REPLACE INTO elev_approvals (session_id, workspace_id, lasted_ms) VALUES (?1, ?2, ?3);")?
         defer st3.finalize()
         st3.bind_text(1, session_id)?
         st3.bind_text(2, chosen_workspace)?
         st3.bind_i64(3, lasted)?
-        let _ = st3.step()?
+        expect_one_change(db, st3)?
 
         let st4 = db.prepare("UPDATE elev_elevations SET request_id = ?3 WHERE at_workspace = ?1 AND party_key = ?2;")?
         defer st4.finalize()
         st4.bind_text(1, chosen_workspace)?
         st4.bind_text(2, agent_party)?
         st4.bind_text(3, request_id)?
-        let _ = st4.step()?
+        expect_one_change(db, st4)?
     }
     match w_res { .Ok(_) => {}, .Err(e) => fail map_sql_err(e) }
     .Some((agent_party, fresh))
@@ -1874,7 +1899,8 @@ pub fn read_elevation_request(db: marrow.cyto_sqlite.Db, viewer_person_id: str, 
     let .Some((sid, ws, status, gws, guntil, rby, rws, rlasted)) = (match res { .Ok(v) => v, .Err(e) => fail map_sql_err(e) }) else {
         fail .NotFound { entity: "request", id: request_id.clone() }
     }
-    let can_ans = status == "open" && person_has_share_or_owner(db, ws, viewer_person_id, now_ms)?
+    let can_ans = status == "open" && !is_ws_archived_chain(db, sid)? && is_in_subtree(db, sid, ws)?
+        && person_has_share_or_owner(db, ws, viewer_person_id, now_ms)?
     let show_grant = status == "resolved" && !gws.is_empty() && person_has_share_or_owner(db, gws, viewer_person_id, now_ms)?
     let show_ren_ws = rlasted >= 0 && !rws.is_empty() && person_has_share_or_owner(db, rws, viewer_person_id, now_ms)?
     ElevationRequestView {
