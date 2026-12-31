@@ -89,6 +89,13 @@ struct BpWebView {
     BpActiveDownload active_dls[BP_MAX_ACTIVE_DOWNLOADS];
     uint64_t next_dl_id;
 
+    // One serialized dispatch owns this slot until polled or retired, even if the event queue overflows.
+    bool dispatch_busy;
+    uint64_t dispatch_gen;
+    uint64_t dispatch_ticket;
+    uint64_t dispatch_doc_gen;
+    int32_t dispatch_status;
+
     BpBridgeMsg msgs[BP_MAX_MSG_QUEUE];
     uint32_t msg_head, msg_tail, msg_count;
     BpWebEv events[BP_MAX_WEB_EVENTS];
@@ -1629,22 +1636,64 @@ int32_t blood_host_webview_cancel_download(uint64_t h, uint64_t dl_id) {
     return 0;
 }
 
-void blood_host_webview_dispatch_event(uint64_t h, const uint8_t *detail_json, uint64_t len) {
+typedef struct {
+    uint64_t wv_handle;
+    uint64_t dispatch_gen;
+} BpDispatchCtx;
+
+void blood_host_webview_retire_dispatch(uint64_t h) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (!wv) return;
+    wv->dispatch_gen++;
+    wv->dispatch_busy = false;
+    wv->dispatch_status = 0;
+}
+
+static void on_dispatch_done(GObject *source, GAsyncResult *res, gpointer user_data) {
+    BpDispatchCtx *ctx = user_data;
+    GError *err = NULL;
+    // GVariant arguments require call_async_javascript_function and its matching finish.
+    JSCValue *val = webkit_web_view_call_async_javascript_function_finish(WEBKIT_WEB_VIEW(source), res, &err);
+    BpWebView *wv = bp_wpe_get_ptr(ctx->wv_handle);
+    if (wv && wv->dispatch_busy && wv->dispatch_gen == ctx->dispatch_gen &&
+        wv->dispatch_doc_gen == wv->doc_gen) {
+        bool ok = !err && val && jsc_value_to_boolean(val);
+        wv->dispatch_status = ok ? 1 : -1;
+        bp_loop_wake();
+    }
+    g_clear_object(&val);
+    g_clear_error(&err);
+    free(ctx);
+}
+
+static int32_t bp_dispatch(uint64_t h, const uint8_t *detail_json, uint64_t len,
+                           bool ticketed, uint64_t ticket) {
     BpWebView *wv = bp_wpe_get_ptr(h);
     if (!wv || !detail_json || len == 0 || len > G_MAXSSIZE ||
-        !g_utf8_validate((const char *)detail_json, (gssize)len, NULL)) return;
+        !g_utf8_validate((const char *)detail_json, (gssize)len, NULL)) return 0;
+    BpDispatchCtx *ctx = NULL;
+    if (ticketed) {
+        if (wv->dispatch_busy && wv->dispatch_doc_gen == wv->doc_gen) return 0;
+        ctx = malloc(sizeof(*ctx));
+        if (!ctx) return 0;
+        *ctx = (BpDispatchCtx){ h, ++wv->dispatch_gen };
+        wv->dispatch_status = 0;
+        wv->dispatch_busy = true;
+        wv->dispatch_ticket = ticket;
+        wv->dispatch_doc_gen = wv->doc_gen;
+    }
     const char *body =
-        "if (origin && location.origin !== origin) return;"
+        "if (origin && location.origin !== origin) return false;"
         "let detail;"
-        "try { detail = JSON.parse(detailJson); } catch { return; }"
+        "try { detail = JSON.parse(detailJson); } catch { return false; }"
         "if (detail?.kind === 'navigate' && detail.version === 1) {"
         "  let url;"
-        "  try { url = new URL(detail.key, location.href); } catch { return; }"
+        "  try { url = new URL(detail.key, location.href); } catch { return false; }"
         "  const key = url.pathname + url.search;"
         // The serialized HTTP(S) path and query are ASCII, so length counts their code points.
         "  if (url.origin !== location.origin || key.length > " G_STRINGIFY(BP_BRIDGE_ROUTE_MAX_CODE_POINTS) ") {"
         "    console.warn(\"host-bridge: the host named no route of the page's\");"
-        "    return;"
+        "    return false;"
         "  }"
         "  detail.key = key;"
         "  if (key === location.pathname + location.search) detail.entry = 'replace';"
@@ -1656,20 +1705,48 @@ void blood_host_webview_dispatch_event(uint64_t h, const uint8_t *detail_json, u
         "  const values = detail.values;"
         "  const right = values?.titlebarAreaInsetRight;"
         "  const area = values?.titlebarArea;"
-        "  if (!Number.isFinite(right) || !Number.isFinite(area?.x) || !Number.isFinite(area?.width)) return;"
+        "  if (!Number.isFinite(right) || !Number.isFinite(area?.x) || !Number.isFinite(area?.width)) return true;"
         "  const style = document.documentElement?.style;"
         "  const property = '--titlebar-area-width';"
         "  if (style?.getPropertyValue(property) === area.width + 'px') {"
         "    style.setProperty(property, 'calc(100vw - ' + area.x + 'px - ' + right + 'px)');"
         "  }"
-        "}";
+        "}"
+        "return true;";
     GVariantBuilder args;
     g_variant_builder_init(&args, G_VARIANT_TYPE("a{sv}"));
     g_variant_builder_add(&args, "{sv}", "origin", g_variant_new_string(wv->expected_origin));
     g_variant_builder_add(&args, "{sv}", "detailJson",
                           g_variant_new_take_string(g_strndup((const char *)detail_json, len)));
+    GVariant *arguments = g_variant_ref_sink(g_variant_builder_end(&args));
     webkit_web_view_call_async_javascript_function(
-        wv->web_view, body, -1, g_variant_builder_end(&args), NULL, NULL, wv->cancellable, on_call_async_js_done, NULL);
+        wv->web_view, body, -1, arguments, NULL, NULL, wv->cancellable,
+        ticketed ? on_dispatch_done : on_call_async_js_done, ctx);
+    g_variant_unref(arguments);
+    return 1;
+}
+
+void blood_host_webview_dispatch_event(uint64_t h, const uint8_t *detail_json, uint64_t len) {
+    bp_dispatch(h, detail_json, len, false, 0);
+}
+
+int32_t blood_host_webview_dispatch_ticketed(uint64_t h, uint64_t ticket, const uint8_t *detail_json, uint64_t len) {
+    return bp_dispatch(h, detail_json, len, true, ticket);
+}
+
+int32_t blood_host_webview_poll_dispatch(uint64_t h, uint64_t *out_ticket) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (!wv || !out_ticket || !wv->dispatch_busy) return 0;
+    int32_t status = wv->doc_gen == wv->dispatch_doc_gen ? wv->dispatch_status : -1;
+    if (!status) return 0;
+    *out_ticket = wv->dispatch_ticket;
+    blood_host_webview_retire_dispatch(h);
+    return status;
+}
+
+int32_t blood_host_webview_has_address(uint64_t h) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    return wv && webkit_web_view_get_uri(wv->web_view) != NULL;
 }
 
 uint64_t blood_host_webview_poll_message(uint64_t h, uint8_t *dst, uint64_t dst_cap) {
