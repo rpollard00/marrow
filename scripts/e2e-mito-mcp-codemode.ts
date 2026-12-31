@@ -5591,6 +5591,422 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
         }
       });
     }
+
+    type HttpExchange = {
+      method: string;
+      id?: number;
+      params?: { cursor?: string; name?: string; arguments?: Record<string, unknown>; uri?: string };
+      headers: Headers;
+    };
+    const textResult = (text: string) => ({ content: [{ type: "text", text }] });
+    const batchTool = { name: "probe", inputSchema: { type: "object" } };
+    const batchEnvelope = (id: number | undefined, result: unknown) => ({ jsonrpc: "2.0", id, result });
+    const batchSseHeaders = { "content-type": "text/event-stream" };
+    const batchStream = (
+      chunks: (Uint8Array | string)[],
+      headers: Record<string, string>,
+      keepOpen = false,
+    ) => {
+      let next = 0;
+      return new Response(new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (next === chunks.length) {
+            if (!keepOpen) controller.close();
+            return;
+          }
+          const chunk = chunks[next++];
+          controller.enqueue(typeof chunk === "string" ? new TextEncoder().encode(chunk) : chunk);
+          if (next < chunks.length) await Bun.sleep(10);
+        },
+      }), { headers });
+    };
+    const withBatchHttp = async (
+      env: IsolatedEnv,
+      respond: (exchange: HttpExchange) => Response | undefined,
+      exercise: (traffic: HttpExchange[], url: URL) => Promise<string>,
+      config: Record<string, unknown> = {},
+    ) => {
+      const traffic: HttpExchange[] = [];
+      const server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(req) {
+          const exchange: HttpExchange = {
+            ...(req.method === "POST" ? await req.json() : { method: req.method }),
+            headers: req.headers,
+          };
+          traffic.push(exchange);
+          const response = respond(exchange);
+          if (response) return response;
+          const reply = (result: unknown) => Response.json(batchEnvelope(exchange.id, result));
+          switch (exchange.method) {
+            case "initialize": return reply(wireInitialize("2025-06-18"));
+            case "tools/list": return reply({ tools: [batchTool] });
+            case "notifications/initialized": return new Response(null, { status: 202 });
+            case "DELETE": return new Response(null, { status: 204 });
+            default: return new Response(null, { status: 405 });
+          }
+        },
+      });
+      try {
+        const url = new URL("/mcp", server.url);
+        writeMcpConfig(env, { mcpServers: { wire: { url: url.href, exposure: "direct", ...config } } });
+        return await exercise(traffic, url);
+      } finally {
+        await server.stop(true);
+      }
+    };
+    const runBatchProbe = async (env: IsolatedEnv) => {
+      mock.setTurns([{ toolCalls: [{ id: "probe", name: "mcp__wire__probe", args: {} }] }, { text: "done" }]);
+      const turn = await runJson(env, [], 8000);
+      const result = turn.ends.get("probe");
+      assert(turn.code === 0 && result, turn.stdout + turn.stderr);
+      return result;
+    };
+
+    const streamText = "café €";
+    for (const fixture of [
+      {
+        name: "[#24345] SSE joins data lines across chunks with comments and event IDs",
+        send: (head: string, rest: string) => batchStream(
+          [`: keepalive\r\nid: 7\r\ndata: ${head}\r\n`, `data: ${rest}\r\n\r\n`], batchSseHeaders),
+      },
+      {
+        name: "[#24346] SSE accepts mixed CR, LF and split CRLF line endings",
+        send: (head: string, rest: string) => batchStream(
+          [`id: 1\r: comment\ndata: ${head}\r`, `\ndata: ${rest}\n\r\n`], batchSseHeaders),
+      },
+      {
+        name: "[#24348] SSE dispatches a CR-terminated response while the stream remains open",
+        send: (head: string, rest: string) => batchStream([`data: ${head}${rest}\r\r`], batchSseHeaders, true),
+      },
+      {
+        name: "[#24362] HTTP reassembles UTF-8 split inside the BOM and payload",
+        send: (head: string, rest: string) => {
+          const encoder = new TextEncoder();
+          const bytes = encoder.encode(`\uFEFF${head}${rest}`);
+          const split = bytes.indexOf(0xc3) + 1;
+          return batchStream([bytes.slice(0, 1), bytes.slice(1, 2), bytes.slice(2, split), bytes.slice(split)],
+            { "content-type": "application/json" });
+        },
+      },
+    ]) {
+      await runScenario(fixture.name, env => withBatchHttp(env, exchange => {
+        if (exchange.method !== "tools/call") return;
+        const serialized = JSON.stringify(batchEnvelope(exchange.id, textResult(streamText)));
+        const split = serialized.indexOf(',"result"') + 1;
+        return fixture.send(serialized.slice(0, split), serialized.slice(split));
+      }, async () => {
+        const result = await runBatchProbe(env);
+        assert(!result.isError && result.text === streamText, JSON.stringify(result));
+        return "the tool received the complete response";
+      }));
+    }
+
+    for (const fixture of [
+      { name: "[#24360] HTTP rejects 202 Accepted for a request needing a response",
+        send: () => new Response(null, { status: 202 }), expected: /202.*without a response/ },
+      { name: "[#24358] HTTP reports when a response stream ends without an answer",
+        send: () => new Response(": no response\n\n", { headers: batchSseHeaders }),
+        expected: /MCP response stream failed: stream ended without a response/ },
+      { name: "[#24364] HTTP includes the body in a request error",
+        send: () => new Response("Invalid Accept header", { status: 400 }), expected: /400: Invalid Accept header/ },
+    ]) {
+      await runScenario(fixture.name, env => withBatchHttp(env, exchange =>
+        exchange.method === "tools/call" ? fixture.send() : undefined, async () => {
+        const result = await runBatchProbe(env);
+        assert(result.isError && fixture.expected.test(result.text), JSON.stringify(result));
+        return result.text;
+      }));
+    }
+
+    await runScenario("[#24361] HTTP enforces the JSON message limit during tools/list", env =>
+      withBatchHttp(env, exchange => {
+        if (exchange.method !== "tools/list") return;
+        const description = exchange.params?.cursor === "overflow" ? "x".repeat(16 * 1024 * 1024) : "First page";
+        return Response.json(batchEnvelope(exchange.id, {
+          tools: [{ ...batchTool, description }], ...(description === "First page" ? { nextCursor: "overflow" } : {}),
+        }));
+      }, async traffic => {
+        const result = await runMito(bin, ["mcp", "list"], env);
+        assert(result.code === 1 && /MCP JSON response exceeds/.test(result.stdout), result.stdout + result.stderr);
+        assert(isDeepStrictEqual(traffic.filter(entry => entry.method === "tools/list")
+          .map(entry => entry.params?.cursor), [undefined, "overflow"]), "the first page was not accepted");
+        return "the first page passed and the oversized JSON page was refused";
+      }));
+
+    await runScenario("[#24363] HTTP closes a resumed SSE request after a bounded error excerpt", async env => {
+      let cancelled = false;
+      return withBatchHttp(env, exchange => {
+        if (exchange.method === "tools/call") {
+          return new Response("id: checkpoint\ndata:\n\n", { headers: batchSseHeaders });
+        }
+        if (exchange.method === "GET" && exchange.headers.get("last-event-id") === "checkpoint") {
+          const bytes = new TextEncoder().encode("resumed response denied " + "x".repeat(1024));
+          return new Response(new ReadableStream<Uint8Array>({
+            async pull(controller) {
+              controller.enqueue(bytes);
+              await Bun.sleep(15);
+            },
+            cancel() { cancelled = true; },
+          }), { status: 500 });
+        }
+      }, async traffic => {
+        const result = await runBatchProbe(env);
+        assert(result.isError && result.text.includes("HTTP MCP status 500: resumed response denied")
+          && result.text.length < 600, JSON.stringify(result));
+        assert(traffic.filter(entry => entry.method === "GET"
+          && entry.headers.get("last-event-id") === "checkpoint").length === 1, "expected a single resume request");
+        for (let i = 0; i < 40 && !cancelled; i++) await Bun.sleep(25);
+        assert(cancelled, "server did not observe the resumed request close");
+        return "the server observed the disconnect before ending its error body";
+      });
+    });
+
+    await runScenario("[#24352] HTTP negotiates session and revision headers for JSON and SSE", env =>
+      withBatchHttp(env, exchange => {
+        if (exchange.method === "initialize") {
+          return Response.json(batchEnvelope(exchange.id, {
+            ...wireInitialize("2025-06-18"), capabilities: { tools: {}, resources: { subscribe: true } },
+          }),
+            { headers: { "mcp-session-id": "session-1" } });
+        }
+        if (exchange.method === "tools/call") {
+          return new Response(`data: ${JSON.stringify(batchEnvelope(exchange.id, textResult("hello")))}\n\n`,
+            { headers: batchSseHeaders });
+        }
+        if (exchange.method === "GET") {
+          const notification = { jsonrpc: "2.0", method: "notifications/resources/updated", params: { uri: "docs://update" } };
+          return new Response(`data: ${JSON.stringify(notification)}\n\n`, { headers: batchSseHeaders });
+        }
+      }, async traffic => {
+        mock.setTurns([
+          { toolCalls: [{ id: "probe", name: "mcp__wire__probe", args: {} }] },
+          { toolCalls: [{ id: "poll", name: "mcp_poll_resource_updates", args: { server: "wire" } }] },
+          { text: "done" },
+        ]);
+        const turn = await runJson(env, []);
+        const result = turn.ends.get("probe");
+        const update = turn.ends.get("poll");
+        assert(turn.code === 0 && result && !result.isError && result.text === "hello"
+          && update && !update.isError && update.text.includes("docs://update"), JSON.stringify({ result, update }));
+        assert(traffic[0]?.method === "initialize" && !traffic[0].headers.has("mcp-session-id"), "invalid initial request");
+        for (const method of ["notifications/initialized", "tools/list", "tools/call", "GET", "DELETE"]) {
+          const exchange = traffic.find(entry => entry.method === method);
+          assert(exchange?.headers.get("mcp-session-id") === "session-1"
+            && exchange.headers.get("mcp-protocol-version") === "2025-06-18", `missing negotiated headers for ${method}`);
+        }
+        assert(!traffic.find(entry => entry.method === "GET")?.headers.has("last-event-id"), "fresh GET tried to resume");
+        return "initialization, tool traffic and teardown used the expected headers";
+      }));
+
+    await runScenario("[#24367] HTTP session teardown reuses the latest OAuth bearer", async env => {
+      const grants: string[] = [];
+      return withBatchHttp(env, exchange => {
+        if (exchange.method === "initialize") {
+          return Response.json(batchEnvelope(exchange.id, wireInitialize("2025-06-18")),
+            { headers: { "mcp-session-id": "auth-session" } });
+        }
+        if (exchange.method === "tools/call" && exchange.headers.get("authorization") === "Bearer before-refresh") {
+          return new Response("expired", { status: 401, headers: { "www-authenticate": 'Bearer error="invalid_token"' } });
+        }
+        if (exchange.method === "tools/call") return Response.json(batchEnvelope(exchange.id, textResult("renewed")));
+      }, async (traffic, url) => {
+        // Use a separate mock endpoint for OAuth so every token request is counted.
+        const tokenServer = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+          grants.push(new URLSearchParams(await req.text()).get("grant_type") ?? "");
+          return Response.json({ access_token: "after-refresh", refresh_token: "rotated", token_type: "Bearer" });
+        } });
+        try {
+          const dir = join(env.agentDir, "mcp-oauth");
+          mkdirSync(dir, { recursive: true });
+          writeFileSync(join(dir, "wire.json"), JSON.stringify({
+            serverUrl: url.href,
+            clientInformation: { client_id: "fixture", token_endpoint_auth_method: "none" },
+            discovery: {
+              authorizationServerUrl: tokenServer.url.origin,
+              authorizationServerMetadata: {
+                issuer: tokenServer.url.origin,
+                authorization_endpoint: new URL("/authorize", tokenServer.url).href,
+                token_endpoint: tokenServer.url.href,
+                response_types_supported: ["code"],
+              },
+            },
+            tokens: { access_token: "before-refresh", refresh_token: "original", token_type: "Bearer" },
+          }));
+          const result = await runBatchProbe(env);
+          assert(!result.isError && result.text === "renewed", JSON.stringify(result));
+          const bearers = (method: string) => traffic.filter(entry => entry.method === method)
+            .map(entry => entry.headers.get("authorization"));
+          assert(isDeepStrictEqual(bearers("tools/call"), ["Bearer before-refresh", "Bearer after-refresh"])
+            && isDeepStrictEqual(bearers("DELETE"), ["Bearer after-refresh"])
+            && traffic.find(entry => entry.method === "DELETE")?.headers.get("mcp-session-id") === "auth-session"
+            && isDeepStrictEqual(grants, ["refresh_token"]), JSON.stringify({ grants, deletes: bearers("DELETE") }));
+          return "one refresh and the last bearer on DELETE";
+        } finally {
+          await tokenServer.stop(true);
+        }
+      }, { oauth: {} });
+    });
+
+    const statelessRevision = "2026-07-28";
+    for (const fixture of [
+      { name: "[#24370] HTTP falls back after rejected initialize and sends stateless requests", mode: "rejected" },
+      { name: "[#24371] HTTP drops the session when initialize selects the stateless revision", mode: "session" },
+      { name: "[#24225] stateless discovery rejects unsupported versions", mode: "unsupported" },
+    ]) {
+      await runScenario(fixture.name, env => withBatchHttp(env, exchange => {
+        const reply = (result: unknown) => Response.json(batchEnvelope(exchange.id, result),
+          { headers: { "mcp-session-id": "must-not-be-reused" } });
+        if (exchange.method === "initialize") {
+          if (fixture.mode === "session") return reply(wireInitialize(statelessRevision));
+          return Response.json({ jsonrpc: "2.0", id: exchange.id,
+            error: { code: -32022, message: "Unsupported protocol version", data: { supported: [statelessRevision] } } },
+          { status: 400 });
+        }
+        if (exchange.method === "server/discover") {
+          return reply({ supportedVersions: [fixture.mode === "unsupported" ? "2027-01-01" : statelessRevision],
+            capabilities: { tools: {}, resources: {} } });
+        }
+        if (exchange.method === "tools/list") return reply({ tools: [{
+          ...batchTool, inputSchema: { type: "object", properties: { region: { type: "string", "x-mcp-header": "Region" } } },
+        }] });
+        if (exchange.method === "tools/call") return reply(textResult("stateless reply"));
+        if (exchange.method === "resources/read") return Response.json({
+          jsonrpc: "2.0", id: exchange.id, error: { code: -32602, message: "Unknown resource" },
+        }, { status: 404 });
+      }, async traffic => {
+        if (fixture.mode === "rejected") {
+          mock.setTurns([
+            { toolCalls: [{ id: "probe", name: "mcp__wire__probe", args: { region: "Zürich" } }] },
+            { toolCalls: [{ id: "missing", name: "read_mcp_resource", args: { server: "wire", uri: "file:///missing" } }] },
+            { text: "done" },
+          ]);
+          const turn = await runJson(env, []);
+          const result = turn.ends.get("probe");
+          const missing = turn.ends.get("missing");
+          assert(turn.code === 0 && result && !result.isError && result.text === "stateless reply"
+            && missing?.isError && missing.text.includes("Unknown resource"), JSON.stringify({ result, missing }));
+          const call = traffic.find(entry => entry.method === "tools/call");
+          const read = traffic.find(entry => entry.method === "resources/read");
+          assert(call?.headers.get("mcp-name") === "probe"
+            && call.headers.get("mcp-param-region") === "=?base64?WsO8cmljaA==?="
+            && read?.headers.get("mcp-name") === "file:///missing", "missing stateless call or resource headers");
+        } else {
+          const result = await runMito(bin, ["mcp", "list"], env);
+          const expected = fixture.mode === "session" ? /wire: connected, 1 tool/
+            : /MCP server supports none of this client's protocol versions: 2027-01-01/;
+          assert(result.code === (fixture.mode === "session" ? 0 : 1) && expected.test(result.stdout),
+            result.stdout + result.stderr);
+        }
+        const methods = fixture.mode === "unsupported" ? ["server/discover"]
+          : ["initialize", "server/discover", "tools/list", ...(fixture.mode === "rejected" ? ["tools/call", "resources/read"] : [])];
+        assert(isDeepStrictEqual(traffic.map(entry => entry.method), methods), JSON.stringify(traffic));
+        assert(!traffic.find(entry => entry.method === "initialize")?.headers.has("mcp-method"),
+          "handshake sent a stateless method header");
+        for (const entry of traffic.filter(entry => entry.method !== "initialize")) {
+          assert(entry.headers.get("mcp-protocol-version") === statelessRevision
+            && entry.headers.get("mcp-method") === entry.method && !entry.headers.has("mcp-session-id"),
+          `incorrect stateless headers for ${entry.method}`);
+        }
+        return methods.join(" → ");
+      }, fixture.mode === "unsupported" ? { protocol: statelessRevision } : {}));
+    }
+
+    await runScenario("HTTP tool discovery paginates and exposes the second page's input schema", env =>
+      withBatchHttp(env, exchange => {
+        if (exchange.method !== "tools/list") return;
+        const result = exchange.params?.cursor === "page-2"
+          ? { tools: [{ name: "read", inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+              outputSchema: { type: "object" }, annotations: { readOnlyHint: true } }], nextCursor: "" }
+          : { tools: [{ name: "search", description: "Search", inputSchema: { type: "object" } }], nextCursor: "page-2" };
+        return Response.json(batchEnvelope(exchange.id, result));
+      }, async traffic => {
+        const turn = await runJson(env, []);
+        assert(turn.code === 0 && turn.reqs.length === 1, turn.stdout + turn.stderr);
+        const defs = toolDefMap(turn.reqs[0]);
+        const search = defs.get("mcp__wire__search");
+        const read = defs.get("mcp__wire__read");
+        assert(search?.description === "Search" && read && JSON.stringify(read.parameters).includes('"required":["id"]'),
+          JSON.stringify({ search, read }));
+        assert(isDeepStrictEqual(traffic.filter(entry => entry.method === "tools/list")
+          .map(entry => entry.params?.cursor), [undefined, "page-2"]), "pagination did not stop at the empty cursor");
+        return "both pages reached the model with the advertised tool definitions";
+      }));
+
+    await runScenario("[#24207] codemode retains structured content and surfaces JSON-RPC errors", env =>
+      withBatchHttp(env, exchange => {
+        if (exchange.method !== "tools/call") return;
+        if (exchange.params?.arguments?.fail) {
+          return Response.json({ jsonrpc: "2.0", id: exchange.id,
+            error: { code: 1234, message: "tool failed", data: { retryable: false } } });
+        }
+        return Response.json(batchEnvelope(exchange.id, {
+          ...textResult("ok"), structuredContent: { count: exchange.params?.arguments?.count },
+        }));
+      }, async () => {
+        mock.setTurns([{ toolCalls: [{ id: "script", name: "codemode", args: { code: `
+          const value = await tools.mcp__wire__probe({count: 3});
+          let message = "";
+          try { await tools.mcp__wire__probe({fail: true}); } catch (error) { message = String(error); }
+          return {value, message};
+        ` } }] }, { text: "done" }]);
+        const turn = await runJson(env, []);
+        const end = turn.ends.get("script");
+        assert(turn.code === 0 && end && !end.isError && end.text.includes("{"), JSON.stringify(end));
+        const result = JSON.parse(end.text.slice(end.text.indexOf("{")));
+        assert(isDeepStrictEqual(result.value, { ...textResult("ok"), structuredContent: { count: 3 } })
+          && result.message.includes("tool failed"), JSON.stringify(result));
+        return "the script got the structured result and caught the protocol error";
+      }, { exposure: "codemode" }));
+
+    await runScenario("[#24304] stdio sends one JSON-RPC message per line", async env => {
+      const script = join(env.cwd, "line-writer.cjs");
+      const trace = join(env.cwd, "stdin.jsonl");
+      const pidFile = join(env.cwd, "stdio.pid");
+      writeFileSync(script, `
+        const fs = require("node:fs");
+        fs.writeFileSync(process.argv[3], String(process.pid));
+        process.stdin.setEncoding("utf8");
+        let pending = "";
+        process.stdin.on("data", chunk => {
+          pending += chunk;
+          let newline;
+          while ((newline = pending.indexOf("\\n")) !== -1) {
+            const line = pending.slice(0, newline);
+            pending = pending.slice(newline + 1);
+            fs.appendFileSync(process.argv[2], line + "\\n");
+            const request = JSON.parse(line);
+            const send = result => process.stdout.write(JSON.stringify({jsonrpc: "2.0", id: request.id, result}) + "\\n");
+            if (request.method === "initialize") send(${JSON.stringify(wireInitialize("2025-06-18"))});
+            if (request.method === "tools/list") send(${JSON.stringify({ tools: [batchTool] })});
+            if (request.method === "tools/call") send({ content: [{ type: "text", text: request.params.arguments.value }] });
+          }
+        });
+        process.stdin.on("end", () => {
+          if (pending) fs.appendFileSync(process.argv[2], pending);
+        });
+      `);
+      writeMcpConfig(env, { mcpServers: {
+        wire: { command: process.execPath, args: [script, trace, pidFile], exposure: "direct" },
+      } });
+      try {
+        const value = "line one\nline two";
+        mock.setTurns([{ toolCalls: [{ id: "probe", name: "mcp__wire__probe", args: { value } }] }, { text: "done" }]);
+        const turn = await runJson(env, []);
+        const result = turn.ends.get("probe");
+        assert(turn.code === 0 && result && !result.isError && result.text === value, JSON.stringify(result));
+        const lines = readFileSync(trace, "utf8").split("\n");
+        assert(lines.pop() === "", "the final request had no newline delimiter");
+        const messages = lines.map(line => JSON.parse(line));
+        assert(isDeepStrictEqual(messages.map(message => message.method),
+          ["initialize", "notifications/initialized", "tools/list", "tools/call"])
+          && messages[3]?.params.arguments.value === value, JSON.stringify(messages));
+        return "initialize, notification, list and call each occupied one line";
+      } finally {
+        if (existsSync(pidFile)) await reapFixturePid(Number(readFileSync(pidFile, "utf8")));
+      }
+    });
   } finally {
     httpMcp.stop();
     mock.stop();
