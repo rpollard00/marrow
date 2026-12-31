@@ -90,11 +90,12 @@ pub struct KeyParser {
     priv kitty_active: bool = false
     // Keep one ESC in `pending` so the live TUI's escape timeout also handles a pair.
     priv pending_escape_prefix: bool = false
+    priv discarded_escape: u8 = 0u8
     pub pending: Vec<u8> = []
     pub in_paste: bool = false
     pub paste_buf: std.bytes.Bytes = std.bytes.Bytes.new()
     pub kitty_duplicate: Option<u32> = .None
-    pub max_paste_bytes: u64 = 1_048_576u64
+    pub max_paste_bytes: u64 = MAX_INPUT_PASTE_BYTES
 }
 
 pub fn KeyParser.new() -> KeyParser {
@@ -102,20 +103,20 @@ pub fn KeyParser.new() -> KeyParser {
 }
 
 priv fn parse_u32_slice(bytes: [u8], start: u64, end: u64) -> u32 {
-    let val = 0u64
-    for i in start..end {
-        let b = bytes[i]
-        if b >= 0x30u8 && b <= 0x39u8 {
-            val = val * 10u64 + (b - 0x30u8).to_u64()
-            if val > 0x10ffffu64 {
-                return 0x10ffffu32
-            }
-        }
-    }
-    val.to_u32()
+    if start == end { return 0u32 }
+    let text = bytes_slice_str(bytes, start, end)
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    let .Some(value) = parsed else { return std.u32.MAX }
+    if value > std.u32.MAX.to_u64() { return std.u32.MAX }
+    value.to_u32()
+}
+
+priv fn valid_key_scalar(cp: u32) -> bool {
+    cp <= 0x10ffffu32 && !(cp >= 0xd800u32 && cp <= 0xdfffu32)
 }
 
 priv fn decode_kitty_keycode(cp: u32, shifted_cp: u32, base_cp: u32, mods: Modifiers) -> Option<(KeyCode, Modifiers)> {
+    if !valid_key_scalar(cp) || !valid_key_scalar(shifted_cp) || !valid_key_scalar(base_cp) { return .None }
     if cp == 13u32 || cp == 57414u32 { return .Some((.Enter, mods)) }
     if cp == 9u32 {
         if mods.shift { return .Some((.BackTab, mods)) }
@@ -377,6 +378,7 @@ priv fn parse_csi(params: [u8], final_byte: u8) -> Option<KeyEvent> {
     }
 
     let (p1, p2, p3, kind, has_semi) = split_csi_3nums_with_kind(params)
+    if p1 == std.u32.MAX || p3 == std.u32.MAX { return .None }
     let mods = if p2 > 1u32 {
         let raw_bits = p2 - 1u32
         let clean_bits = raw_bits & 0xffff_ff3fu32
@@ -438,34 +440,75 @@ priv fn parse_csi(params: [u8], final_byte: u8) -> Option<KeyEvent> {
     .None
 }
 
-priv fn utf8_seq_len(first: u8) -> u64 {
-    if first < 0x80u8 { return 1u64 }
-    if (first & 0xe0u8) == 0xc0u8 { return 2u64 }
-    if (first & 0xf0u8) == 0xe0u8 { return 3u64 }
-    if (first & 0xf8u8) == 0xf0u8 { return 4u64 }
-    1u64
+/// A malformed prefix consumes bytes up to the first invalid byte. A valid
+/// partial scalar remains pending so a later chunk can finish it.
+priv fn input_utf8_step(bytes: [u8], pos: u64) -> (u64, Option<u32>) {
+    let byte = bytes[pos]
+    if byte < 0x80u8 { return (1u64, .Some(byte.to_u32())) }
+    let dec = std.bytes.decode_utf8_at(bytes, pos) catch {
+        std.Malformed { at } => {
+            let tail = bytes[pos..bytes.len()]
+            if at == bytes.len() && std.bytes.utf8_safe_prefix_len(tail, tail.len()) == 0u64 {
+                return (0u64, .None)
+            }
+            return (std.num.max(1u64, at - pos), .None)
+        }
+    }
+    (dec.len, .Some(dec.c))
 }
 
-priv fn decode_utf8_cp(bytes: [u8], pos: u64, seq_len: u64) -> u32 {
-    if seq_len == 1u64 {
-        return bytes[pos].to_u32()
+priv const MAX_INPUT_CSI_BYTES: u64 = 256u64
+priv const MAX_INPUT_CONTROL_BYTES: u64 = 4096u64
+priv const MAX_INPUT_PASTE_BYTES: u64 = 1_048_576u64
+
+priv fn input_control_intro(byte: u8) -> bool {
+    byte == 0x5du8 || byte == 0x50u8 || byte == 0x5fu8 || byte == 0x5eu8 || byte == 0x58u8
+}
+
+/// The offset of a CSI final, cancel, or byte that aborts the frame.
+priv fn input_csi_stop(bytes: [u8], start: u64) -> u64 {
+    let i = start
+    while i < bytes.len() {
+        let byte = bytes[i]
+        if byte < 0x20u8 || byte >= 0x40u8 || byte == 0x24u8 { break }
+        i += 1u64
     }
-    if seq_len == 2u64 {
-        let b0 = (bytes[pos] & 0x1fu8).to_u32()
-        let b1 = (bytes[pos + 1u64] & 0x3fu8).to_u32()
-        return (b0 << 6u32) | b1
+    i
+}
+
+/// The next offset after a control string, with a flag identifying complete replies.
+priv fn input_string_end(bytes: [u8], start: u64, intro: u8, abort_on_escape: bool) -> Option<(u64, bool)> {
+    let i = start
+    while i < bytes.len() {
+        let byte = bytes[i]
+        if intro == 0x5du8 && byte == 0x07u8 { return .Some((i + 1u64, true)) }
+        if byte == 0x18u8 || byte == 0x1au8 { return .Some((i + 1u64, false)) }
+        if byte == 0x1bu8 {
+            if i + 1u64 == bytes.len() { return .None }
+            if bytes[i + 1u64] == 0x5cu8 { return .Some((i + 2u64, true)) }
+            if abort_on_escape || i - start >= MAX_INPUT_CONTROL_BYTES { return .Some((i, false)) }
+        }
+        i += 1u64
     }
-    if seq_len == 3u64 {
-        let b0 = (bytes[pos] & 0x0fu8).to_u32()
-        let b1 = (bytes[pos + 1u64] & 0x3fu8).to_u32()
-        let b2 = (bytes[pos + 2u64] & 0x3fu8).to_u32()
-        return (b0 << 12u32) | (b1 << 6u32) | b2
+    .None
+}
+
+priv fn input_string_tail(bytes: [u8]) -> u64 {
+    let end = bytes.len()
+    if end > 0u64 && bytes[end - 1u64] == 0x1bu8 { end - 1u64 } else { end }
+}
+
+priv fn discard_input_escape(bytes: [u8], intro: u8) -> (u64, bool) {
+    if intro == 0u8 { return (0u64, true) }
+    if intro == 0x5bu8 {
+        let stop = input_csi_stop(bytes, 0u64)
+        if stop == bytes.len() { return (stop, false) }
+        let byte = bytes[stop]
+        if byte == 0x1bu8 { return (stop, true) }
+        return (stop + 1u64, true)
     }
-    let b0 = (bytes[pos] & 0x07u8).to_u32()
-    let b1 = (bytes[pos + 1u64] & 0x3fu8).to_u32()
-    let b2 = (bytes[pos + 2u64] & 0x3fu8).to_u32()
-    let b3 = (bytes[pos + 3u64] & 0x3fu8).to_u32()
-    (b0 << 18u32) | (b1 << 12u32) | (b2 << 6u32) | b3
+    if input_string_end(bytes, 0u64, intro, true) is .Some((end, _)) { return (end, true) }
+    (input_string_tail(bytes), false)
 }
 
 priv fn decode_single_byte(b: u8, alt: bool) -> KeyEvent {
@@ -529,80 +572,139 @@ priv fn normalize_paste_text(raw: std.bytes.Bytes) -> str {
 }
 
 priv fn find_paste_end(buf: [u8], start: u64) -> Option<u64> {
-    // End marker is ESC [ 2 0 1 ~ (6 bytes: 0x1b 0x5b 0x32 0x30 0x31 0x7e)
-    let n = buf.len()
-    if n < start + 6u64 { return .None }
-    let limit = n - 5u64
-    for i in start..limit {
-        if buf[i] == 0x1bu8
-            && buf[i + 1u64] == 0x5bu8
-            && buf[i + 2u64] == 0x32u8
-            && buf[i + 3u64] == 0x30u8
-            && buf[i + 4u64] == 0x31u8
-            && buf[i + 5u64] == 0x7eu8
-        {
-            return .Some(i)
-        }
+    let marker: [u8] = "\x1b[201~"
+    if buf.len() - start < marker.len() { return .None }
+    let limit = buf.len() - marker.len() + 1u64
+    let pos = ansi.find_control(buf, start, limit)
+    while pos < limit {
+        if buf[pos..(pos + marker.len())] == marker { return .Some(pos) }
+        pos = ansi.find_control(buf, pos + 1u64, limit)
     }
     .None
 }
 
-priv fn keep_tail(buf: Vec<u8>, pos: u64) -> Vec<u8> {
-    let rem: Vec<u8> = []
-    for i in pos..buf.len() {
-        rem.push(buf[i])
+priv fn paste_tail(buf: [u8], start: u64) -> u64 {
+    let marker: [u8] = "\x1b[201~"
+    let end = buf.len()
+    let first = end - std.num.min(end - start, marker.len() - 1u64)
+    let pos = ansi.find_control(buf, first, end)
+    while pos < end {
+        if buf[pos..end] == marker[0u64..(end - pos)] { return pos }
+        pos = ansi.find_control(buf, pos + 1u64, end)
     }
+    end
+}
+
+priv fn keep_tail(buf: [u8], pos: u64) -> Vec<u8> {
+    if pos == buf.len() { return [] }
+    let rem = Vec.with_capacity<u8>(buf.len() - pos)
+    for i in pos..buf.len() { rem.push(buf[i]) }
     rem
+}
+
+/// Complete an existing partial frame with a bounded prefix of the new chunk.
+/// The caller scans the remaining input directly when it has no partial frame.
+priv fn refill_input(mut pending: Vec<u8>, data: [u8], in_paste: bool, mut discarded: u8) -> u64 {
+    let n = pending.len()
+    let count = 1u64
+    if in_paste {
+        // Only a proper prefix of the six-byte paste end marker is pending.
+        count = std.num.min(6u64 - n, data.len())
+    } else if discarded == 0u8 && n >= 2u64 && pending[0u64] == 0x1bu8 {
+        let intro = pending[1u64]
+        if intro == 0x5bu8 && n >= 3u64 && pending[2u64] != 0x4du8 && pending[2u64] != 0x5bu8 {
+            if n >= MAX_INPUT_CSI_BYTES {
+                pending.clear()
+                discarded = intro
+                return 0u64
+            }
+            let limit = std.num.min(data.len(), MAX_INPUT_CSI_BYTES - n)
+            let stop = input_csi_stop(data[0u64..limit], 0u64)
+            count = if stop < limit { stop + 1u64 } else { limit }
+        } else if input_control_intro(intro) {
+            if n >= MAX_INPUT_CONTROL_BYTES {
+                let trailing_escape = pending[n - 1u64] == 0x1bu8
+                pending.clear()
+                if trailing_escape { pending.push(0x1bu8) }
+                discarded = intro
+                return 0u64
+            }
+            if pending[n - 1u64] != 0x1bu8 {
+                let limit = std.num.min(data.len(), MAX_INPUT_CONTROL_BYTES - n)
+                let window = data[0u64..limit]
+                count = limit
+                if input_string_end(window, 0u64, intro, true) is .Some((end, complete)) {
+                    // A bare ESC needs one byte of lookahead to distinguish it from ST.
+                    count = end
+                    if !complete && end < limit && window[end] == 0x1bu8 {
+                        count = end + std.num.min(2u64, limit - end)
+                    }
+                }
+            }
+        }
+    }
+    for i in 0u64..count { pending.push(data[i]) }
+    count
 }
 
 /// Feeds raw terminal input bytes into the parser and returns all complete decoded `KeyEvent`s.
 pub fn KeyParser.feed(mut kp: KeyParser, data: [u8]) -> Vec<KeyEvent> {
-    if kp.pending_escape_prefix {
-        kp.pending.push(0x1bu8)
-        kp.pending_escape_prefix = false
-    }
-    for i in 0..data.len() {
-        kp.pending.push(data[i])
-    }
     let events: Vec<KeyEvent> = []
-    let pos = 0u64
-    let n = kp.pending.len()
+    let offset = 0u64
+    while offset < data.len() && !kp.pending.is_empty() {
+        if kp.pending_escape_prefix {
+            kp.pending.push(0x1bu8)
+            kp.pending_escape_prefix = false
+        }
+        let count = refill_input(mut kp.pending, data[offset..data.len()], kp.in_paste, mut kp.discarded_escape)
+        offset += count
+        let pending = std.mem.take(mut kp.pending)
+        let pos = key_feed_bytes(mut kp, pending.view_of(), mut events)
+        kp.pending = if pos == 0u64 { pending } else { keep_tail(pending.view_of(), pos) }
+    }
+    if offset < data.len() {
+        let bytes = data[offset..data.len()]
+        let pos = key_feed_bytes(mut kp, bytes, mut events)
+        kp.pending = keep_tail(bytes, pos)
+    }
+    events
+}
+
+priv fn key_feed_bytes(mut kp: KeyParser, bytes: [u8], mut events: Vec<KeyEvent>) -> u64 {
+    let (pos, recovered) = discard_input_escape(bytes, kp.discarded_escape)
+    if !recovered { return pos }
+    kp.discarded_escape = 0u8
+    let n = bytes.len()
 
     while pos < n {
         if kp.in_paste {
-            let end_opt = find_paste_end(kp.pending.view_of(), pos)
-            if end_opt is .Some(end_pos) {
-                for i in pos..end_pos {
-                    if kp.paste_buf.len() < kp.max_paste_bytes {
-                        kp.paste_buf.push_byte(kp.pending[i])
-                    }
-                }
-                let text = normalize_paste_text(kp.paste_buf)
-                kp.paste_buf.clear()
-                kp.in_paste = false
-                events.push(.Paste { text: text })
-                pos = end_pos + 6u64
-                continue
+            let end_opt = find_paste_end(bytes, pos)
+            let end = end_opt ?? paste_tail(bytes, pos)
+            let room = kp.max_paste_bytes - std.num.min(kp.paste_buf.len(), kp.max_paste_bytes)
+            let take = std.num.min(end - pos, room)
+            if take > 0u64 { kp.paste_buf.push_bytes(bytes[pos..(pos + take)]) }
+            pos = end
+            if end_opt.is_none() { break }
+            if kp.paste_buf.len() == kp.max_paste_bytes {
+                let cut = std.bytes.utf8_safe_prefix_len(kp.paste_buf.view_of(), kp.paste_buf.len())
+                kp.paste_buf.truncate(cut)
             }
-            // Flush everything except up to last 5 bytes (might be partial `\x1b[201~`)
-            let safe_end = if n > pos + 5u64 { n - 5u64 } else { pos }
-            for i in pos..safe_end {
-                if kp.paste_buf.len() < kp.max_paste_bytes {
-                    kp.paste_buf.push_byte(kp.pending[i])
-                }
-            }
-            pos = safe_end
-            break
+            let text = normalize_paste_text(kp.paste_buf)
+            kp.paste_buf.clear()
+            kp.in_paste = false
+            events.push(.Paste { text: text })
+            pos += 6u64
+            continue
         }
 
-        let b = kp.pending[pos]
+        let b = bytes[pos]
         if b == 0x1bu8 {
             if pos + 1u64 >= n {
                 // Lone ESC at end of chunk: wait for next chunk or `flush_escape()`
                 break
             }
             kp.kitty_duplicate = .None
-            let b1 = kp.pending[pos + 1u64]
+            let b1 = bytes[pos + 1u64]
             if b1 == 0x1bu8 && pos + 2u64 >= n {
                 // The next byte determines whether the second ESC starts a new sequence.
                 kp.pending_escape_prefix = true
@@ -612,11 +714,11 @@ pub fn KeyParser.feed(mut kp: KeyParser, data: [u8]) -> Vec<KeyEvent> {
             if b1 == 0x5bu8 {
                 // CSI sequence
                 // Special case: Legacy X10 mouse ESC [ M cb cx cy (6 bytes)
-                if pos + 2u64 < n && kp.pending[pos + 2u64] == 0x4du8 {
+                if pos + 2u64 < n && bytes[pos + 2u64] == 0x4du8 {
                     if pos + 6u64 > n { break }
-                    let cb = kp.pending[pos + 3u64]
-                    let cx = kp.pending[pos + 4u64]
-                    let cy = kp.pending[pos + 5u64]
+                    let cb = bytes[pos + 3u64]
+                    let cx = bytes[pos + 4u64]
+                    let cy = bytes[pos + 5u64]
                     if cb >= 32u8 {
                         let code = (cb - 32u8).to_u32()
                         let col = if cx >= 32u8 { (cx - 32u8).to_u16() } else { 1u16 }
@@ -636,12 +738,12 @@ pub fn KeyParser.feed(mut kp: KeyParser, data: [u8]) -> Vec<KeyEvent> {
                 }
 
                 // Double-bracket sequences (Linux console / legacy): ESC [ [ 5 ~ / 6 ~ / A-E
-                if pos + 2u64 < n && kp.pending[pos + 2u64] == 0x5bu8 {
+                if pos + 2u64 < n && bytes[pos + 2u64] == 0x5bu8 {
                     if pos + 3u64 >= n { break }
-                    let b3 = kp.pending[pos + 3u64]
+                    let b3 = bytes[pos + 3u64]
                     if b3 == 0x35u8 || b3 == 0x36u8 {
                         if pos + 4u64 >= n { break }
-                        if kp.pending[pos + 4u64] == 0x7eu8 {
+                        if bytes[pos + 4u64] == 0x7eu8 {
                             if b3 == 0x35u8 {
                                 events.push(.Key { code: .PageUp, mods: Modifiers.none() })
                             } else {
@@ -657,32 +759,24 @@ pub fn KeyParser.feed(mut kp: KeyParser, data: [u8]) -> Vec<KeyEvent> {
                     }
                 }
 
-                // Scan for CSI final byte in 0x40..0x7E or rxvt terminator '$' (0x24) / '^' (0x5e)
-                let j = pos + 2u64
-                let found_final = false
-                while j < n {
-                    let c = kp.pending[j]
-                    if (c >= 0x40u8 && c <= 0x7eu8) || c == 0x24u8 {
-                        found_final = true
-                        break
-                    }
-                    j += 1u64
-                }
-                if !found_final {
-                    // Guard against runaway invalid CSI
-                    if n - pos > 64u64 {
-                        pos += 1u64
-                        continue
+                let j = input_csi_stop(bytes, pos + 2u64)
+                if j == n {
+                    if n - pos > MAX_INPUT_CSI_BYTES {
+                        kp.discarded_escape = b1
+                        pos = n
                     }
                     break
                 }
-                let params: Vec<u8> = []
-                for k in (pos + 2u64)..j {
-                    params.push(kp.pending[k])
+                let c = bytes[j]
+                if c == 0x1bu8 { pos = j; continue }
+                if j + 1u64 - pos > MAX_INPUT_CSI_BYTES || c < 0x24u8 || c > 0x7eu8 {
+                    pos = j + 1u64
+                    continue
                 }
-                let final_byte = kp.pending[j]
+                let params = bytes[(pos + 2u64)..j]
+                let final_byte = bytes[j]
                 if final_byte == 0x75u8 && !params.is_empty() && params[0u64] == 0x3fu8 {
-                    let frame = bytes_slice_str(kp.pending.view_of(), pos, j + 1u64)
+                    let frame = bytes_slice_str(bytes, pos, j + 1u64)
                     if parse_keyboard_protocol_negotiation_sequence(frame) is .Some(.KittyFlags { flags }) {
                         kp.kitty_active = flags != 0u64
                     }
@@ -702,12 +796,12 @@ pub fn KeyParser.feed(mut kp: KeyParser, data: [u8]) -> Vec<KeyEvent> {
                     continue
                 }
                 if final_byte == 0x6eu8 {
-                    let frame = (try std.text.from_utf8_slice(kp.pending[pos..(j + 1u64)])).ok() ?? ""
+                    let frame = (try std.text.from_utf8_slice(bytes[pos..(j + 1u64)])).ok() ?? ""
                     if parse_terminal_color_scheme_report(frame) is .Some(scheme) {
                         kp.terminal_scheme = .Some(TuiTheme.parse(scheme))
                     }
                 }
-                if parse_csi(params.view_of(), final_byte) is .Some(ev) {
+                if parse_csi(params, final_byte) is .Some(ev) {
                     if final_byte == 0x75u8 && ev is .Key { code: .Char { ch }, mods, kind } {
                         if kind != .Release && !mods.ctrl && !mods.alt && !mods.super_key && ch >= 32u32 {
                             kp.kitty_duplicate = .Some(ch)
@@ -717,51 +811,16 @@ pub fn KeyParser.feed(mut kp: KeyParser, data: [u8]) -> Vec<KeyEvent> {
                 }
                 pos = j + 1u64
                 continue
-            } else if b1 == 0x5du8 || b1 == 0x50u8 || b1 == 0x5fu8 {
-                // Control string: OSC (ESC ]), DCS (ESC P), or APC (ESC _)
-                // Wait for BEL (OSC only), ST (ESC \), CAN (0x18), SUB (0x1a), or aborting new ESC sequence.
-                let allow_bel = b1 == 0x5du8
-                let j = pos + 2u64
-                let done_pos = 0u64
-                let done = false
-                while j < n {
-                    let c = kp.pending[j]
-                    if allow_bel && c == 0x07u8 {
-                        done_pos = j + 1u64
-                        done = true
-                        break
-                    }
-                    if c == 0x18u8 || c == 0x1au8 {
-                        // CAN / SUB cancels control string without swallowing following input
-                        done_pos = j + 1u64
-                        done = true
-                        break
-                    }
-                    if c == 0x1bu8 {
-                        if j + 1u64 >= n {
-                            // Trailing ESC might be ST (ESC \); wait for next byte
-                            break
-                        }
-                        if kp.pending[j + 1u64] == 0x5cu8 {
-                            done_pos = j + 2u64
-                            done = true
-                            break
-                        }
-                        // New ESC sequence aborts unterminated control string; restart at j
-                        done_pos = j
-                        done = true
-                        break
-                    }
-                    j += 1u64
-                }
-                if !done {
-                    if n - pos > 4096u64 {
-                        pos = n
+            } else if input_control_intro(b1) {
+                let .Some((done_pos, complete)) = input_string_end(bytes, pos + 2u64, b1, true) else {
+                    if n - pos > MAX_INPUT_CONTROL_BYTES {
+                        kp.discarded_escape = b1
+                        pos = input_string_tail(bytes)
                     }
                     break
                 }
-                if allow_bel && done_pos - pos >= 6u64 {
-                    let frame = (try std.text.from_utf8_slice(kp.pending[pos..done_pos])).ok() ?? ""
+                if complete && b1 == 0x5du8 && done_pos - pos >= 6u64 && done_pos - pos <= MAX_INPUT_CONTROL_BYTES {
+                    let frame = (try std.text.from_utf8_slice(bytes[pos..done_pos])).ok() ?? ""
                     if is_program_status_reply_full(frame) { kp.program_status_replied = true }
                     if parse_osc_color_response(frame) is .Some(reply) && reply.rgb.is_some() {
                         kp.colors.accept_color(reply)
@@ -773,7 +832,7 @@ pub fn KeyParser.feed(mut kp: KeyParser, data: [u8]) -> Vec<KeyEvent> {
             } else if b1 == 0x4fu8 {
                 // SS3 sequence: ESC O <final> (including rxvt Ctrl+arrows ESC O a/b/c/d)
                 if pos + 2u64 >= n { break }
-                let ch = kp.pending[pos + 2u64]
+                let ch = bytes[pos + 2u64]
                 let mods = Modifiers.none()
                 if ch == 0x41u8 { events.push(.Key { code: .Up, mods: mods }) }
                 else if ch == 0x42u8 { events.push(.Key { code: .Down, mods: mods }) }
@@ -791,35 +850,38 @@ pub fn KeyParser.feed(mut kp: KeyParser, data: [u8]) -> Vec<KeyEvent> {
                 else if ch == 0x64u8 { events.push(.Key { code: .Left, mods: Modifiers { ctrl: true } }) }
                 pos += 3u64
                 continue
-            } else if b1 == 0x1bu8 && is_escape_introducer(kp.pending[pos + 2u64]) {
+            } else if b1 == 0x1bu8 && is_escape_introducer(bytes[pos + 2u64]) {
                 // Keep a standalone Escape before another terminal sequence.
                 events.push(.Key { code: .Escape, mods: Modifiers.none() })
                 pos += 1u64
                 continue
             } else {
                 // Alt + char (ASCII or UTF-8)
-                let seq = utf8_seq_len(b1)
-                if pos + 1u64 + seq > n { break }
-                if seq == 1u64 {
-                    if decode_alt_prefix(b1, kp.kitty_active) is .Some(ev) { events.push(ev) }
-                } else if !kp.kitty_active {
-                    let cp = decode_utf8_cp(kp.pending.view_of(), pos + 1u64, seq)
-                    events.push(.Key { code: .Char { ch: cp }, mods: Modifiers { alt: true } })
+                let (step, scalar) = input_utf8_step(bytes, pos + 1u64)
+                if step == 0u64 { break }
+                if scalar is .Some(cp) {
+                    if step == 1u64 {
+                        if decode_alt_prefix(b1, kp.kitty_active) is .Some(ev) { events.push(ev) }
+                    } else if !kp.kitty_active {
+                        events.push(.Key { code: .Char { ch: cp }, mods: Modifiers { alt: true } })
+                    }
                 }
-                pos += 1u64 + seq
+                pos += 1u64 + step
                 continue
             }
         }
 
         // Plain byte or UTF-8 scalar
-        let seq = utf8_seq_len(b)
-        if pos + seq > n {
-            break
+        let (step, scalar) = input_utf8_step(bytes, pos)
+        if step == 0u64 { break }
+        let .Some(cp) = scalar else {
+            kp.kitty_duplicate = .None
+            pos += step
+            continue
         }
-        let raw: KeyEvent = if seq == 1u64 {
+        let raw: KeyEvent = if step == 1u64 {
             decode_single_byte(b, false)
         } else {
-            let cp = decode_utf8_cp(kp.pending.view_of(), pos, seq)
             KeyEvent.Key { code: .Char { ch: cp }, mods: Modifiers.none() }
         }
         let is_duplicate = if raw is .Key { code: .Char { ch }, .. } {
@@ -829,17 +891,16 @@ pub fn KeyParser.feed(mut kp: KeyParser, data: [u8]) -> Vec<KeyEvent> {
         }
         kp.kitty_duplicate = .None
         if !is_duplicate { events.push(raw) }
-        pos += seq
+        pos += step
     }
 
-    kp.pending = keep_tail(kp.pending, pos)
-    events
+    pos
 }
 
 /// Resolves a pending Escape or legacy Ctrl+Alt+[ after the escape timeout.
 pub fn KeyParser.flush_escape(mut kp: KeyParser) -> Vec<KeyEvent> {
     let events: Vec<KeyEvent> = []
-    if !kp.in_paste && kp.pending.len() == 1u64 && kp.pending[0u64] == 0x1bu8 {
+    if !kp.in_paste && kp.discarded_escape == 0u8 && kp.pending.len() == 1u64 && kp.pending[0u64] == 0x1bu8 {
         kp.pending.clear()
         kp.kitty_duplicate = .None
         if kp.pending_escape_prefix {
@@ -893,6 +954,7 @@ pub struct StdinBuffer {
     pub in_paste: bool = false
     pub paste_buf: Vec<u8> = []
     pub pending_kitty_printable: Option<u32> = .None
+    priv discarded_escape: u8 = 0u8
 }
 
 pub fn StdinBuffer.new() -> StdinBuffer {
@@ -901,6 +963,7 @@ pub fn StdinBuffer.new() -> StdinBuffer {
 
 pub fn StdinBuffer.clear(mut sb: StdinBuffer) {
     sb.pending = []
+    sb.discarded_escape = 0u8
     sb.in_paste = false
     sb.paste_buf = []
     sb.pending_kitty_printable = .None
@@ -922,15 +985,13 @@ pub fn StdinBuffer.pending_str(sb: StdinBuffer) -> str {
 priv fn bytes_slice_str(buf: [u8], start: u64, end: u64) -> str {
     if start >= end || start >= buf.len() { return "" }
     let e = if end <= buf.len() { end } else { buf.len() }
-    let out = std.bytes.Bytes.with_capacity(e - start)
-    for i in start..e { out.push_byte(buf[i]) }
-    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+    (try std.text.from_utf8_slice(buf[start..e])).ok() ?? ""
 }
 
 priv fn sb_is_control_string_bytes(buf: [u8], pos: u64) -> bool {
     if pos + 1u64 >= buf.len() || buf[pos] != 0x1bu8 { return false }
     let b1 = buf[pos + 1u64]
-    b1 == 0x5du8 || b1 == 0x50u8 || b1 == 0x5fu8
+    input_control_intro(b1)
 }
 
 priv fn sb_is_terminal_reply_header(buf: [u8], pos: u64) -> bool {
@@ -1003,8 +1064,8 @@ priv fn sb_parse_unmodified_kitty_printable(seq: str) -> Option<u32> {
         }
     }
     if first_sep <= 2u64 { return .None }
-    let cp = parse_u32_slice(std.bytes.of_str(seq).view_of(), 2u64, first_sep)
-    if cp >= 32u32 { .Some(cp) } else { .None }
+    let cp = parse_u32_slice(seq, 2u64, first_sep)
+    if cp >= 32u32 && valid_key_scalar(cp) { .Some(cp) } else { .None }
 }
 
 priv fn sb_emit_data(mut sb: StdinBuffer, seq: str, mut out: Vec<StdinChunk>) {
@@ -1044,64 +1105,65 @@ priv fn sb_is_sgr_mouse_complete(buf: [u8], csi_start: u64, end_idx: u64) -> boo
     semis == 2u64 && digits_in_part > 0u64
 }
 
-priv fn sb_find_paste_start(buf: [u8], start: u64) -> Option<u64> {
-    let n = buf.len()
-    if n < start + 6u64 { return .None }
-    let limit = n - 5u64
-    for i in start..limit {
-        if buf[i] == 0x1bu8
-            && buf[i + 1u64] == 0x5bu8
-            && buf[i + 2u64] == 0x32u8
-            && buf[i + 3u64] == 0x30u8
-            && buf[i + 4u64] == 0x30u8
-            && buf[i + 5u64] == 0x7eu8
-        {
-            return .Some(i)
-        }
-    }
-    .None
+priv fn sb_is_paste_start(buf: [u8], start: u64) -> bool {
+    let marker: [u8] = "\x1b[200~"
+    buf.len() - start >= marker.len() && buf[start..(start + marker.len())] == marker
 }
 
 /// Processes a raw chunk of terminal bytes and emits all complete `StdinChunk`s.
 pub fn StdinBuffer.process(mut sb: StdinBuffer, data: [u8]) -> Vec<StdinChunk> {
     let out: Vec<StdinChunk> = []
     if data.is_empty() {
-        if sb.pending.is_empty() && !sb.in_paste {
+        if sb.pending.is_empty() && !sb.in_paste && sb.discarded_escape == 0u8 {
             out.push(.Data { seq: "" })
         }
         return out
     }
-    for i in 0..data.len() {
-        sb.pending.push(data[i])
+    let offset = 0u64
+    while offset < data.len() && !sb.pending.is_empty() {
+        let count = refill_input(mut sb.pending, data[offset..data.len()], sb.in_paste, mut sb.discarded_escape)
+        offset += count
+        if count == 0u64 { sb.pending_kitty_printable = .None }
+        let pending = std.mem.take(mut sb.pending)
+        let pos = sb_process_bytes(mut sb, pending.view_of(), mut out)
+        sb.pending = if pos == 0u64 { pending } else { keep_tail(pending.view_of(), pos) }
     }
-    let pos = 0u64
-    let n = sb.pending.len()
+    if offset < data.len() {
+        let bytes = data[offset..data.len()]
+        let pos = sb_process_bytes(mut sb, bytes, mut out)
+        sb.pending = keep_tail(bytes, pos)
+    }
+    out
+}
+
+priv fn sb_process_bytes(mut sb: StdinBuffer, bytes: [u8], mut out: Vec<StdinChunk>) -> u64 {
+    let (pos, recovered) = discard_input_escape(bytes, sb.discarded_escape)
+    if !recovered { return pos }
+    sb.discarded_escape = 0u8
+    let n = bytes.len()
 
     while pos < n {
         if sb.in_paste {
-            let end_opt = find_paste_end(sb.pending.view_of(), pos)
-            if end_opt is .Some(end_pos) {
-                for i in pos..end_pos {
-                    sb.paste_buf.push(sb.pending[i])
-                }
-                let text = (try std.text.from_utf8_slice(sb.paste_buf.view_of())).ok() ?? ""
-                sb.paste_buf = []
-                sb.in_paste = false
-                sb.pending_kitty_printable = .None
-                out.push(.Paste { text: text })
-                pos = end_pos + 6u64
-                continue
-            }
-            let safe_end = if n > pos + 5u64 { n - 5u64 } else { pos }
-            for i in pos..safe_end {
-                sb.paste_buf.push(sb.pending[i])
-            }
-            pos = safe_end
-            break
+            let end_opt = find_paste_end(bytes, pos)
+            let end = end_opt ?? paste_tail(bytes, pos)
+            let room = MAX_INPUT_PASTE_BYTES - std.num.min(sb.paste_buf.len(), MAX_INPUT_PASTE_BYTES)
+            let take = std.num.min(end - pos, room)
+            for i in pos..(pos + take) { sb.paste_buf.push(bytes[i]) }
+            pos = end
+            if end_opt.is_none() { break }
+            let body = sb.paste_buf.view_of()
+            let cut = std.bytes.utf8_safe_prefix_len(body, body.len())
+            let text = bytes_slice_str(body, 0u64, cut)
+            sb.paste_buf = []
+            sb.in_paste = false
+            sb.pending_kitty_printable = .None
+            out.push(.Paste { text: text })
+            pos += 6u64
+            continue
         }
 
         // Check for bracketed paste start right at pos
-        if pos + 6u64 <= n && sb_find_paste_start(sb.pending.view_of(), pos) == .Some(pos) {
+        if sb_is_paste_start(bytes, pos) {
             sb.in_paste = true
             sb.paste_buf = []
             sb.pending_kitty_printable = .None
@@ -1109,118 +1171,86 @@ pub fn StdinBuffer.process(mut sb: StdinBuffer, data: [u8]) -> Vec<StdinChunk> {
             continue
         }
 
-        let b = sb.pending[pos]
+        let b = bytes[pos]
         if b == 0x1bu8 {
             if pos + 1u64 >= n {
                 break
             }
-            let b1 = sb.pending[pos + 1u64]
+            let b1 = bytes[pos + 1u64]
             if b1 == 0x5bu8 {
                 // X10 mouse: ESC [ M cb cx cy (6 bytes)
-                if pos + 2u64 < n && sb.pending[pos + 2u64] == 0x4du8 {
+                if pos + 2u64 < n && bytes[pos + 2u64] == 0x4du8 {
                     if pos + 6u64 > n { break }
-                    let seq = bytes_slice_str(sb.pending.view_of(), pos, pos + 6u64)
+                    let seq = bytes_slice_str(bytes, pos, pos + 6u64)
                     sb_emit_data(mut sb, seq, mut out)
                     pos += 6u64
                     continue
                 }
                 // Double-bracket: ESC [ [ 5 ~
-                if pos + 2u64 < n && sb.pending[pos + 2u64] == 0x5bu8 {
+                if pos + 2u64 < n && bytes[pos + 2u64] == 0x5bu8 {
                     if pos + 3u64 >= n { break }
-                    let b3 = sb.pending[pos + 3u64]
+                    let b3 = bytes[pos + 3u64]
                     if b3 == 0x35u8 || b3 == 0x36u8 {
                         if pos + 4u64 >= n { break }
-                        let seq = bytes_slice_str(sb.pending.view_of(), pos, pos + 5u64)
+                        let seq = bytes_slice_str(bytes, pos, pos + 5u64)
                         sb_emit_data(mut sb, seq, mut out)
                         pos += 5u64
                         continue
                     }
-                    let seq = bytes_slice_str(sb.pending.view_of(), pos, pos + 4u64)
+                    let seq = bytes_slice_str(bytes, pos, pos + 4u64)
                     sb_emit_data(mut sb, seq, mut out)
                     pos += 4u64
                     continue
                 }
-                // CSI sequence: scan for final byte in 0x40..0x7E or '$' (0x24)
-                let j = pos + 2u64
-                let found_final = false
-                while j < n {
-                    let c = sb.pending[j]
-                    if (c >= 0x40u8 && c <= 0x7eu8) || c == 0x24u8 {
-                        found_final = true
-                        break
+                let j = input_csi_stop(bytes, pos + 2u64)
+                if j == n {
+                    if n - pos > MAX_INPUT_CSI_BYTES {
+                        sb.discarded_escape = b1
+                        pos = n
                     }
-                    j += 1u64
+                    break
                 }
-                if !found_final { break }
-                // For SGR mouse starting with '<', require complete `<d;d;d[Mm]`
-                if pos + 2u64 < n && sb.pending[pos + 2u64] == 0x3cu8 {
-                    if !sb_is_sgr_mouse_complete(sb.pending.view_of(), pos + 2u64, j) {
-                        break
-                    }
+                let c = bytes[j]
+                if c == 0x1bu8 { pos = j; continue }
+                if j + 1u64 - pos > MAX_INPUT_CSI_BYTES || c < 0x24u8 || c > 0x7eu8
+                    || (bytes[pos + 2u64] == 0x3cu8 && !sb_is_sgr_mouse_complete(bytes, pos + 2u64, j))
+                {
+                    sb.pending_kitty_printable = .None
+                    pos = j + 1u64
+                    continue
                 }
-                let seq = bytes_slice_str(sb.pending.view_of(), pos, j + 1u64)
+                let seq = bytes_slice_str(bytes, pos, j + 1u64)
                 sb_emit_data(mut sb, seq, mut out)
                 pos = j + 1u64
                 continue
             } else if b1 == 0x4fu8 {
                 if pos + 2u64 >= n { break }
-                let seq = bytes_slice_str(sb.pending.view_of(), pos, pos + 3u64)
+                let seq = bytes_slice_str(bytes, pos, pos + 3u64)
                 sb_emit_data(mut sb, seq, mut out)
                 pos += 3u64
                 continue
-            } else if b1 == 0x5du8 || b1 == 0x50u8 || b1 == 0x5fu8 {
-                let allow_bel = b1 == 0x5du8
-                let is_reply = sb_is_terminal_reply_header(sb.pending.view_of(), pos)
-                let j = pos + 2u64
-                let done = false
-                let canceled = false
-                let aborted_at = 0u64
-                let seq_end = 0u64
-                while j < n {
-                    let c = sb.pending[j]
-                    if allow_bel && c == 0x07u8 {
-                        seq_end = j + 1u64
-                        done = true
-                        break
+            } else if input_control_intro(b1) {
+                let is_reply = sb_is_terminal_reply_header(bytes, pos)
+                let .Some((seq_end, complete)) = input_string_end(bytes, pos + 2u64, b1, is_reply) else {
+                    if n - pos > MAX_INPUT_CONTROL_BYTES {
+                        sb.discarded_escape = b1
+                        sb.pending_kitty_printable = .None
+                        pos = input_string_tail(bytes)
                     }
-                    if is_reply && (c == 0x18u8 || c == 0x1au8) {
-                        seq_end = j + 1u64
-                        canceled = true
-                        done = true
-                        break
-                    }
-                    if c == 0x1bu8 {
-                        if j + 1u64 >= n { break }
-                        if sb.pending[j + 1u64] == 0x5cu8 {
-                            seq_end = j + 2u64
-                            done = true
-                            break
-                        }
-                        if is_reply {
-                            aborted_at = j
-                            done = true
-                            break
-                        }
-                    }
-                    j += 1u64
+                    break
                 }
-                if !done { break }
-                if canceled {
-                    pos = seq_end
-                    continue
+                if complete && seq_end - pos <= MAX_INPUT_CONTROL_BYTES {
+                    let seq = bytes_slice_str(bytes, pos, seq_end)
+                    sb_emit_data(mut sb, seq, mut out)
+                } else {
+                    sb.pending_kitty_printable = .None
                 }
-                if aborted_at > 0u64 {
-                    pos = aborted_at
-                    continue
-                }
-                let seq = bytes_slice_str(sb.pending.view_of(), pos, seq_end)
-                sb_emit_data(mut sb, seq, mut out)
                 pos = seq_end
                 continue
             } else if b1 == 0x1bu8 {
                 // WezTerm split: use the next byte to tell whether the second ESC starts a sequence.
                 if pos + 2u64 >= n { break }
-                if is_escape_introducer(sb.pending[pos + 2u64]) {
+                if is_escape_introducer(bytes[pos + 2u64]) {
                     sb_emit_data(mut sb, "\x1b", mut out)
                     pos += 1u64
                     continue
@@ -1230,32 +1260,42 @@ pub fn StdinBuffer.process(mut sb: StdinBuffer, data: [u8]) -> Vec<StdinChunk> {
                 continue
             } else {
                 // Meta/Alt + single char (UTF-8 aware)
-                let seq_len = utf8_seq_len(b1)
-                if pos + 1u64 + seq_len > n { break }
-                let seq = bytes_slice_str(sb.pending.view_of(), pos, pos + 1u64 + seq_len)
-                sb_emit_data(mut sb, seq, mut out)
-                pos += 1u64 + seq_len
+                let (step, scalar) = input_utf8_step(bytes, pos + 1u64)
+                if step == 0u64 { break }
+                if scalar.is_some() {
+                    let seq = bytes_slice_str(bytes, pos, pos + 1u64 + step)
+                    sb_emit_data(mut sb, seq, mut out)
+                } else {
+                    sb.pending_kitty_printable = .None
+                }
+                pos += 1u64 + step
                 continue
             }
         }
 
         // Plain ASCII or multi-byte UTF-8 scalar
-        let seq_len = utf8_seq_len(b)
-        if pos + seq_len > n { break }
-        let seq = bytes_slice_str(sb.pending.view_of(), pos, pos + seq_len)
-        sb_emit_data(mut sb, seq, mut out)
-        pos += seq_len
+        let (step, scalar) = input_utf8_step(bytes, pos)
+        if step == 0u64 { break }
+        if scalar.is_some() {
+            let seq = bytes_slice_str(bytes, pos, pos + step)
+            sb_emit_data(mut sb, seq, mut out)
+        } else {
+            sb.pending_kitty_printable = .None
+        }
+        pos += step
     }
 
-    sb.pending = keep_tail(sb.pending, pos)
-    out
+    pos
 }
 
 /// Immediately flushes any incomplete buffered sequence (returns empty if nothing buffered).
 pub fn StdinBuffer.flush(mut sb: StdinBuffer) -> Vec<str> {
-    if sb.pending.is_empty() {
+    if sb.discarded_escape != 0u8 {
+        sb.pending = []
+        sb.discarded_escape = 0u8
         return []
     }
+    if sb.pending.is_empty() { return [] }
     let s = bytes_slice_str(sb.pending.view_of(), 0u64, sb.pending.len())
     sb.pending = []
     sb.pending_kitty_printable = .None
@@ -1268,7 +1308,7 @@ pub fn StdinBuffer.flush(mut sb: StdinBuffer) -> Vec<str> {
 /// - Splits ambiguous control-string introducer + trailing text (e.g. legacy `Alt+]` + `"abc"`)
 ///   into `Alt+]` followed by reparsed tail chunks.
 pub fn StdinBuffer.flush_timeout(mut sb: StdinBuffer) -> Vec<StdinChunk> {
-    if sb.pending.is_empty() || sb.in_paste {
+    if sb.pending.is_empty() || sb.in_paste || sb.discarded_escape != 0u8 {
         return []
     }
     if sb.is_waiting_for_terminal_reply() {
@@ -1277,7 +1317,7 @@ pub fn StdinBuffer.flush_timeout(mut sb: StdinBuffer) -> Vec<StdinChunk> {
     let out: Vec<StdinChunk> = []
     if sb.pending.len() > 2u64 && sb_is_control_string_bytes(sb.pending.view_of(), 0u64) {
         let alt_seq = bytes_slice_str(sb.pending.view_of(), 0u64, 2u64)
-        let tail = keep_tail(sb.pending, 2u64)
+        let tail = keep_tail(sb.pending.view_of(), 2u64)
         sb.pending = []
         sb.pending_kitty_printable = .None
         sb_emit_data(mut sb, alt_seq, mut out)
@@ -1336,33 +1376,16 @@ pub struct KeySpec {
     pub mods: Modifiers
 }
 
-priv fn kb_lower_str(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b >= 0x41u8 && b <= 0x5au8 {
-            out.push_byte(b + 32u8)
-        } else {
-            out.push_byte(b)
-        }
-    }
-    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
-}
-
 priv fn kb_sub_bytes(s: str, start: u64, end: u64) -> str {
-    if start >= end || start >= s.len() { return "" }
-    let e = if end <= s.len() { end } else { s.len() }
-    let out = std.bytes.Bytes.with_capacity(e - start)
-    for i in start..e {
-        out.push_byte(s.byte(i))
-    }
-    (try std.text.from_utf8_slice(out.view_of())).ok() ?? ""
+    let e = std.num.min(end, s.len())
+    if start >= e || !s.is_char_boundary(start) || !s.is_char_boundary(e) { return "" }
+    s[start..e].clone()
 }
 
 /// Parses an upstream `pi` key specification string such as `"ctrl+y"`, `"shift+tab"`,
 /// `"alt+enter"`, `"escape"`, `"ctrl+shift+p"`, `"shift+ctrl+p"`, `"pageup"`, `"f1"`, etc.
 pub fn parse_key_spec(spec: str) -> Option<KeySpec> {
-    let norm = kb_lower_str(spec.trim())
+    let norm = std.text.ascii_lower_str(spec.trim())
     if norm.is_empty() { return .None }
 
     let mods = Modifiers.none()
