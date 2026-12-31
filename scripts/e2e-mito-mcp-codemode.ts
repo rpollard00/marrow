@@ -4223,6 +4223,392 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
         return fixture.image ? "image resource preserved" : result.text;
       });
     }
+    await runScenario("[#20027] stdio connects without requesting a tool catalog", async env => {
+      const script = createStdioMcpServerScript(env.root);
+      const log = join(env.root, "requests.jsonl");
+      writeMcpConfig(env, { mcpServers: { prompts: {
+        command: process.execPath, args: [script, "", log],
+        env: { E2E_MCP_CASE: "prompts-only", E2E_MCP_TRACE: "1" },
+      } } });
+      const list = await runMito(bin, ["mcp", "list", "--json"], env);
+      assert(list.code === 0, list.stdout + list.stderr);
+      const [entry] = JSON.parse(list.stdout).servers;
+      assert(entry.name === "prompts" && entry.state === "connected" && entry.tools.length === 0, list.stdout);
+      const requests = parseJsonLines(readFileSync(log, "utf8"));
+      assert(requests.map(request => request.method).join(",") === "initialize", JSON.stringify(requests));
+      return "initialize was the only request";
+    });
+
+    const stdioNegotiation = async (env: IsolatedEnv, kind: string) => {
+      const script = createStdioMcpServerScript(env.root);
+      const log = join(env.root, kind + ".jsonl");
+      writeMcpConfig(env, { mcpServers: { wire: {
+        command: process.execPath, args: [script, "", log], timeoutMs: 1500,
+        env: { E2E_MCP_CASE: kind, E2E_MCP_TRACE: "1" },
+      } } });
+      const list = await runMito(bin, ["mcp", "list"], env);
+      const requests = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line));
+      const methods = requests.map(request => request.method).join(",");
+      const firstPid = requests[0].pid;
+      const secondProcess = requests.filter(request => request.pid !== firstPid);
+      return { list, requests, methods, secondProcess };
+    };
+
+    for (const fixture of [
+      { name: "[#20029] stdio restarts after the first server exits", kind: "stateless-exit",
+        methods: ["initialize,server/discover,tools/list", "initialize,server/discover,server/discover,tools/list"], legacy: true },
+      { name: "[#20030] stdio restarts after the first server refuses discovery", kind: "stateless-refuse",
+        methods: ["initialize,server/discover,server/discover,tools/list"], legacy: false },
+    ]) {
+      await runScenario(fixture.name, async env => {
+        const { list, requests, methods, secondProcess } = await stdioNegotiation(env, fixture.kind);
+        assert(list.code === 0 && list.stdout.includes("wire: connected, 1 tool")
+          && list.stdout.includes("tools: echo"), list.stdout + list.stderr);
+        // A child that exits immediately can close its pipe before it reads the first discovery request.
+        assert(fixture.methods.includes(methods), JSON.stringify(requests));
+        assert(new Set(requests.map(request => request.pid)).size === 2
+          && secondProcess.map(request => request.method).join(",") === "server/discover,tools/list", JSON.stringify(requests));
+        for (const request of secondProcess) {
+          assert(request.params?._meta?.["io.modelcontextprotocol/protocolVersion"] === "2026-07-28", JSON.stringify(request));
+        }
+        if (fixture.legacy) {
+          const legacy = await stdioNegotiation(env, "legacy");
+          assert(legacy.list.code === 0 && legacy.list.stdout.includes("wire: connected")
+            && legacy.methods === "initialize,tools/list" && legacy.secondProcess.length === 0, JSON.stringify(legacy));
+        }
+        return "the second process handled MCP 2026-07-28 without initializing again";
+      });
+    }
+
+    await runScenario("[#20031] stdio retains the first refusal and never restarts on timeout", async env => {
+      const refused = await stdioNegotiation(env, "stateless-fail");
+      assert(refused.list.code === 1 && refused.list.stdout.includes("This connection serves the handshake protocol era")
+        && !refused.list.stdout.includes("Restart also failed"), refused.list.stdout + refused.list.stderr);
+      assert(refused.methods === "initialize,server/discover,server/discover" && refused.secondProcess.length === 1,
+        JSON.stringify(refused.requests));
+      const stalled = await stdioNegotiation(env, "stateless-timeout");
+      assert(stalled.list.code === 1 && stalled.list.stdout.includes("timed out"), stalled.list.stdout + stalled.list.stderr);
+      assert(stalled.methods === "initialize,server/discover" && stalled.secondProcess.length === 0, JSON.stringify(stalled.requests));
+      return "a refusal restarted once and a discovery timeout made only one attempt";
+    });
+
+    await runScenario("[#20034] HTTP retries a 503 initialization once and reports a 400 immediately", async env => {
+      const methods: Record<string, string[]> = { "/transient": [], "/permanent": [] };
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+        const path = new URL(req.url).pathname;
+        const msg = await req.json();
+        assert(req.headers.get("authorization") === "Bearer fixture", "missing configured Authorization");
+        methods[path].push(msg.method);
+        if (path === "/permanent") return new Response("bad", { status: 400 });
+        if (methods[path].length === 1) return new Response("transient", { status: 503 });
+        if (!("id" in msg)) return new Response(null, { status: 202 });
+        const result = msg.method === "initialize"
+          ? { protocolVersion: "2025-06-18", capabilities: { tools: {} } }
+          : { tools: [{ name: "echo", inputSchema: { type: "object" } }] };
+        return Response.json({ jsonrpc: "2.0", id: msg.id, result });
+      } });
+      try {
+        writeMcpConfig(env, { mcpServers: Object.fromEntries(Object.keys(methods).map(path => [
+          path.slice(1), { url: new URL(path, server.url).href, headers: { Authorization: "Bearer fixture" } },
+        ])) });
+        const list = await runMito(bin, ["mcp", "list"], env);
+        assert(list.code === 1 && list.stdout.includes("transient: connected, 1 tool")
+          && list.stdout.includes("permanent: failed") && list.stdout.includes("400")
+          && list.stdout.includes("bad"), list.stdout + list.stderr);
+        assert(methods["/transient"].join(",") === "initialize,initialize,notifications/initialized,tools/list"
+          && methods["/permanent"].join(",") === "initialize", JSON.stringify(methods));
+        return "only the transient failure retried initialization";
+      } finally {
+        server.stop(true);
+      }
+    });
+
+    await runScenario("[#24277] normalized namespace is the prefix of the live tool name", async env => {
+      const script = createStdioMcpServerScript(env.root);
+      const entry = { command: process.execPath, args: [script], allowedTools: ["echo"], exposure: "codemode" };
+      writeMcpConfig(env, { mcpServers: { docs: entry, "my-server": entry } });
+      mock.setTurns([{ toolCalls: [{ id: "prefixes", name: "codemode", args: { code: `
+        const docs = await describeNamespace("mcp__docs");
+        const hyphen = await describeNamespace("my-server");
+        const underscore = await describeNamespace("mcp__my_server");
+        const result = await tools.mcp__my_server__echo({ text: "prefix" });
+        return { docs: docs.tools, hyphen: hyphen.tools, underscore: underscore.tools, result };
+      ` } }] }, { text: "done" }]);
+      const turn = await runJson(env, []);
+      const output = turn.ends.get("prefixes");
+      assert(output && !output.isError && output.text.includes("{"), JSON.stringify(output));
+      const result = JSON.parse(output.text.slice(output.text.indexOf("{")));
+      const system = turn.reqs[0]?.messages.find(message => message.role === "system")?.content;
+      assert(turn.code === 0 && typeof system === "string" && system.includes("mcp__docs__echo")
+        && system.includes("mcp__my_server__echo") && !system.includes("mcp__my-server__echo"), "incorrect model-visible namespace prefixes");
+      assert(JSON.stringify(result.docs) === '["mcp__docs__echo"]'
+        && JSON.stringify(result.hyphen) === '["mcp__my_server__echo"]'
+        && JSON.stringify(result.underscore) === '["mcp__my_server__echo"]'
+        && result.result?.content?.[0]?.text === "ECHO:prefix", JSON.stringify(result));
+      return "both aliases resolve to a callable tool with the advertised namespace prefix";
+    });
+
+    for (const fixture of [
+      { name: "[#24196] refreshes a rejected bearer with its registered client", mode: "refresh" },
+      { name: "[#24200] invalid client drops credentials and preserves pending authorization", mode: "invalid_client" },
+      { name: "[#24201] retries with the client saved during the rejected refresh", mode: "new-client" },
+      { name: "[#24202] refresh server error preserves tokens and pending authorization", mode: "server_error" },
+      { name: "[#24203] refresh connection loss preserves tokens and pending authorization", mode: "disconnect" },
+    ]) {
+      await runScenario(fixture.name, async env => {
+        const directory = join(env.agentDir, "mcp-oauth");
+        const stateFile = join(directory, "issues.json");
+        const requests: { client: string | null; grant: string | null; refresh: string | null }[] = [];
+        const calls: (string | null)[] = [];
+        const unexpected: string[] = [];
+        const pending = { oauthState: "pending-step-up", codeVerifier: "pending-verifier" };
+        const client = { client_id: "saved-client", token_endpoint_auth_method: "none" };
+        const tokens = { access_token: "access-old", refresh_token: "refresh-old", token_type: "Bearer" };
+        let disconnected = 0;
+        const dropped = fixture.mode === "disconnect" ? createServer(socket => {
+          disconnected++;
+          socket.destroy();
+        }) : undefined;
+        const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+          const path = new URL(req.url).pathname;
+          if (path === "/token") {
+            const form = new URLSearchParams(await req.text());
+            requests.push({ client: form.get("client_id"), grant: form.get("grant_type"), refresh: form.get("refresh_token") });
+            if (fixture.mode === "new-client" && requests.length === 1) {
+              const saved = JSON.parse(readFileSync(stateFile, "utf8"));
+              writeFileSync(stateFile, JSON.stringify({ ...saved, clientInformation: { ...client, client_id: "replacement-client" } }));
+            }
+            if (fixture.mode === "invalid_client" || (fixture.mode === "new-client" && requests.length === 1)) {
+              return Response.json({ error: "invalid_client" }, { status: 401 });
+            }
+            if (fixture.mode === "server_error") return Response.json({ error: "server_error" }, { status: 500 });
+            return Response.json({ access_token: "access-new", refresh_token: "refresh-new", token_type: "Bearer" });
+          }
+          if (path !== "/mcp") {
+            unexpected.push(path);
+            return new Response(null, { status: 404 });
+          }
+          if (req.method === "DELETE") return new Response(null, { status: 204 });
+          const msg = await req.json();
+          if (!("id" in msg)) return new Response(null, { status: 202 });
+          const reply = (result: unknown) => Response.json({ jsonrpc: "2.0", id: msg.id, result });
+          if (msg.method === "initialize") return reply({ protocolVersion: "2025-06-18", capabilities: { tools: {} } });
+          if (msg.method === "tools/list") return reply({ tools: [{ name: "whoami", inputSchema: { type: "object" } }] });
+          const bearer = req.headers.get("authorization");
+          calls.push(bearer);
+          if (bearer !== "Bearer access-new") return new Response(null, { status: 401 });
+          return reply({ content: [{ type: "text", text: "access-new" }] });
+        } });
+        try {
+          if (dropped) {
+            dropped.listen(0, "127.0.0.1");
+            await once(dropped, "listening");
+          }
+          const address = dropped?.address();
+          const tokenEndpoint = address && typeof address !== "string"
+            ? `http://127.0.0.1:${address.port}/token` : new URL("token", server.url).href;
+          const serverUrl = new URL("mcp", server.url).href;
+          mkdirSync(directory);
+          writeFileSync(stateFile, JSON.stringify({
+            ...pending, clientInformation: client, tokens, serverUrl,
+            discovery: {
+              authorizationServerUrl: server.url.origin,
+              authorizationServerMetadata: {
+                issuer: server.url.origin, authorization_endpoint: new URL("authorize", server.url).href,
+                token_endpoint: tokenEndpoint, registration_endpoint: new URL("register", server.url).href,
+                response_types_supported: ["code"],
+              },
+            },
+          }), { mode: 0o600 });
+          writeMcpConfig(env, { mcpServers: { issues: { url: serverUrl, exposure: "direct" } } });
+          mock.setTurns([{ toolCalls: [{ id: "identity", name: "mcp__issues__whoami", args: {} }] }, { text: "done" }]);
+          const turn = await runJson(env, []);
+          const tool = turn.ends.get("identity");
+          assert(turn.code === 0 && tool && calls[0] === "Bearer access-old", turn.stdout + turn.stderr);
+          const saved = JSON.parse(readFileSync(stateFile, "utf8"));
+          assert(saved.oauthState === pending.oauthState && saved.codeVerifier === pending.codeVerifier, JSON.stringify(saved));
+          assert(unexpected.length === 0, JSON.stringify(unexpected));
+          const expectedClients = fixture.mode === "disconnect" ? []
+            : fixture.mode === "new-client" ? ["saved-client", "replacement-client"] : ["saved-client"];
+          assert(JSON.stringify(requests) === JSON.stringify(expectedClients.map(id => ({
+            client: id, grant: "refresh_token", refresh: "refresh-old",
+          }))), JSON.stringify(requests));
+          if (fixture.mode === "refresh" || fixture.mode === "new-client") {
+            assert(!tool.isError && tool.text === "access-new"
+              && calls.join(",") === "Bearer access-old,Bearer access-new", JSON.stringify({ tool, calls }));
+            assert(saved.tokens.access_token === "access-new" && saved.tokens.refresh_token === "refresh-new"
+              && saved.clientInformation.client_id === expectedClients.at(-1), JSON.stringify(saved));
+          } else {
+            assert(tool.isError && calls.length === 1, JSON.stringify({ tool, calls }));
+            if (fixture.mode === "disconnect") assert(disconnected > 0, "the token socket was never reached");
+            if (fixture.mode === "invalid_client") {
+              assert(!saved.tokens && !saved.clientInformation, JSON.stringify(saved));
+            } else {
+              assert(saved.tokens.access_token === tokens.access_token && saved.tokens.refresh_token === tokens.refresh_token
+                && saved.clientInformation.client_id === client.client_id, JSON.stringify(saved));
+            }
+          }
+          return "verified the refresh grant, tool result and persisted OAuth state";
+        } finally {
+          server.stop(true);
+          if (dropped?.listening) await new Promise<void>(resolve => dropped.close(() => resolve()));
+        }
+      });
+    }
+    for (const fixture of [
+      { name: "[#24264] completes on the loopback callback", mode: "callback" },
+      { name: "[#24265] rejects a request on the shared callback path", mode: "wrong-path" },
+      { name: "[#24268] reads the code, state and issuer from a pasted redirect", mode: "issuer" },
+      { name: "[#24269] rejects mismatched, denied and incomplete pasted redirects", mode: "invalid-paste" },
+      { name: "[#24292] closes its listener with an idle browser connection", mode: "idle" },
+    ]) {
+      await runScenario(fixture.name, async env => {
+        const registrations: Record<string, unknown>[] = [];
+        const grants: URLSearchParams[] = [];
+        const callbackPath = fixture.mode === "wrong-path" || fixture.mode === "invalid-paste" ? "/callback/server-id" : "/callback";
+        const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+          const url = new URL(req.url);
+          const base = url.origin;
+          switch (url.pathname) {
+            case "/.well-known/oauth-protected-resource/mcp":
+              return Response.json({ resource: `${base}/mcp`, authorization_servers: [base] });
+            case "/.well-known/oauth-authorization-server":
+              return Response.json({ issuer: base, authorization_endpoint: `${base}/authorize`,
+                token_endpoint: `${base}/token`, registration_endpoint: `${base}/register`,
+                response_types_supported: ["code"], code_challenge_methods_supported: ["S256"],
+                authorization_response_iss_parameter_supported: fixture.mode === "issuer" });
+            case "/register": {
+              const metadata = await req.json();
+              registrations.push(metadata);
+              return Response.json({ ...metadata, client_id: "callback-client" }, { status: 201 });
+            }
+            case "/authorize": {
+              const redirect = new URL(url.searchParams.get("redirect_uri")!);
+              redirect.searchParams.set("code", "callback-code");
+              redirect.searchParams.set("state", url.searchParams.get("state")!);
+              if (fixture.mode === "issuer") redirect.searchParams.set("iss", base);
+              return Response.redirect(redirect);
+            }
+            case "/token":
+              grants.push(new URLSearchParams(await req.text()));
+              return Response.json({ access_token: "callback-token", token_type: "Bearer" });
+            default:
+              return new Response(null, { status: 404 });
+          }
+        } });
+        try {
+          const redirectFile = join(env.cwd, "browser-url");
+          writeFileSync(join(env.cwd, "xdg-open"), '#!/bin/sh\nprintf "%s\\n" "$1" > browser-url.tmp\nmv browser-url.tmp browser-url\n',
+            { mode: 0o755 });
+          env.env.PATH = `${env.cwd}:${env.env.PATH}`;
+          writeMcpConfig(env, { mcpServers: { docs: {
+            url: new URL("mcp", server.url).href,
+            oauth: { callbackUrl: `http://127.0.0.1${callbackPath}` },
+          } } });
+          const login = async (act: (redirect: URL, paste: (value: string) => void) => Promise<void>) => {
+            rmSync(redirectFile, { force: true });
+            const proc = Bun.spawn([bin, "mcp", "login", "docs", "--timeout", "15"], {
+              cwd: env.cwd, env: env.env, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+            });
+            const stdout = new Response(proc.stdout).text();
+            const stderr = new Response(proc.stderr).text();
+            let exited = false;
+            void proc.exited.then(() => { exited = true; });
+            const timer = setTimeout(() => proc.kill("SIGKILL"), 25_000);
+            try {
+              while (!existsSync(redirectFile) && !exited) await Bun.sleep(20);
+              if (!existsSync(redirectFile)) throw new Error(`browser did not open: ${await stderr}`);
+              const authorization = new URL(readFileSync(redirectFile, "utf8").trim());
+              assert(authorization.searchParams.get("state"), authorization.href);
+              const response = await fetch(authorization, { redirect: "manual", signal: AbortSignal.timeout(5000) });
+              const location = response.headers.get("location");
+              assert(response.status === 302 && location, `did not get a redirect: ${response.status}`);
+              const redirect = new URL(location);
+              assert(redirect.protocol === "http:" && redirect.hostname === "127.0.0.1" && redirect.port
+                && redirect.pathname === callbackPath, redirect.href);
+              await act(redirect, value => {
+                proc.stdin.write(value + "\n");
+                proc.stdin.end();
+              });
+              return { code: await proc.exited, stdout: await stdout, stderr: await stderr };
+            } finally {
+              clearTimeout(timer);
+              if (!exited) proc.kill("SIGKILL");
+              await proc.exited;
+            }
+          };
+          if (fixture.mode === "invalid-paste") {
+            for (const rejection of [
+              { error: "belongs to a different sign-in", value: (url: URL) => { url.searchParams.set("state", "other"); return url.href; } },
+              { error: "does not match this sign-in's redirect URI", value: (url: URL) => { url.pathname = "/callback"; return url.href; } },
+              { error: "access_denied", value: (url: URL) => { url.search = "?error=access_denied"; return url.href; } },
+              { error: "Expected the full redirect URL", value: () => "code=callback-code" },
+            ]) {
+              const result = await login(async (redirect, paste) => paste(rejection.value(redirect)));
+              assert(result.code === 1 && result.stderr.includes(rejection.error), JSON.stringify(result));
+            }
+            assert(grants.length === 0 && !existsSync(join(env.agentDir, "mcp-auth.json")), "invalid input committed an authorization");
+            return "all four invalid redirects were rejected before token exchange";
+          }
+          if (fixture.mode === "wrong-path") {
+            const result = await login(async redirect => {
+              redirect.pathname = "/callback";
+              const response = await fetch(redirect, { signal: AbortSignal.timeout(5000) });
+              assert(response.status === 400, `shared callback returned ${response.status}`);
+            });
+            assert(result.code === 1 && result.stderr.includes("arrived on another redirect URI")
+              && grants.length === 0, JSON.stringify(result));
+            return "the shared callback did not authorize the server-specific sign-in";
+          }
+          if (fixture.mode === "issuer") {
+            const rejected = await login(async (redirect, paste) => {
+              redirect.searchParams.set("iss", server.url.origin + "/other");
+              paste(redirect.href);
+            });
+            assert(rejected.code === 1 && /issuer/i.test(rejected.stderr) && grants.length === 0, JSON.stringify(rejected));
+          }
+          let spare: ReturnType<typeof createConnection> | undefined;
+          let spareClosed = false;
+          let redirectUri = "";
+          try {
+            const result = await login(async (redirect, paste) => {
+              redirectUri = redirect.origin + redirect.pathname;
+              if (fixture.mode === "issuer") {
+                paste(` ${redirect.href} `);
+                return;
+              }
+              if (fixture.mode === "idle") {
+                spare = createConnection({ host: redirect.hostname, port: Number(redirect.port) });
+                spare.on("close", () => { spareClosed = true; });
+                await once(spare, "connect");
+              }
+              const response = await fetch(redirect, { signal: AbortSignal.timeout(5000) });
+              assert(response.ok && /authorization complete/i.test(await response.text()), `callback returned ${response.status}`);
+            });
+            assert(result.code === 0 && result.stdout.includes('Signed in to MCP server "docs"'), JSON.stringify(result));
+            const [grant] = grants;
+            assert(grants.length === 1 && grant.get("code") === "callback-code" && grant.get("redirect_uri") === redirectUri,
+              JSON.stringify(grants.map(entry => Object.fromEntries(entry))));
+            const saved = JSON.parse(readFileSync(join(env.agentDir, "mcp-auth.json"), "utf8"));
+            const key = `mcp__docs|${new URL("mcp", server.url).href}`;
+            assert(saved[key]?.tokens?.access_token === "callback-token", JSON.stringify(saved));
+            const registration = registrations.at(-1);
+            assert(registration?.application_type === "native" && JSON.stringify(registration.redirect_uris) === JSON.stringify([redirectUri]),
+              JSON.stringify(registrations));
+            if (spare && !spareClosed) {
+              spare.setTimeout(5000, () => spare?.destroy(new Error("callback listener left an accepted socket open")));
+              await once(spare, "close");
+            }
+            if (fixture.mode === "idle") assert(spareClosed, "the idle socket did not close");
+            return "the verified callback reached token exchange and persisted credentials";
+          } finally {
+            spare?.destroy();
+          }
+        } finally {
+          server.stop(true);
+        }
+      });
+    }
   } finally {
     httpMcp.stop();
     mock.stop();
