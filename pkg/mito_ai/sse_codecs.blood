@@ -751,6 +751,7 @@ priv fn sc_completions_payload(req: StreamRequest) -> (str, Option<str>) {
     let sys_text = SystemMessage.render(req.system)
     let sys_role = if effective_supports_developer_role(req.model) { "developer" } else { "system" }
     let use_openai_defaults = id_extract_hostname(req.model.base_url) == .Some("api.openai.com")
+        || (req.model.provider == "openai" && req.max_tokens.is_none())
     let max_tok_field = effective_max_tokens_field(req.model, use_openai_defaults)
     let req_tool_name = req.model.compat.requires_tool_result_name ?? false
     let req_reasoning_replay = req.model.compat.requires_reasoning_content_on_assistant_messages ?? false
@@ -3550,19 +3551,6 @@ pub fn OpenAiResponsesAcc.feed(
 }
 
 pub fn OpenAiResponsesAcc.finish(mut acc: OpenAiResponsesAcc, mut events: Vec<AiEvent>) -> AssistantMessage {
-    // A completed response cannot authorize a call without its own output_item.done.
-    // Keep partial arguments for diagnostics, but never dispatch them as successful tools.
-    if acc.require_terminal_event && acc.is_terminal && acc.msg.stop_reason != .Error && acc.msg.stop_reason != .Aborted {
-        for pair in acc.item_map {
-            if acc.finished_tool_cis.contains(pair.1) && !(acc.item_map.len() > 1u64 && acc.missing_output_index_tool_call) { continue }
-            if acc.msg.content[pair.1] is .ToolCall { id, name, .. } {
-                let full_id = if !pair.0.is_empty() && id != pair.0 && !id.contains("|") { "$id|${pair.0}" } else { id.clone() }
-                acc.msg.stop_reason = .Error
-                acc.msg.error_message = .Some("OpenAI Responses stream completed with an unfinished tool call: $name ($full_id)")
-                break
-            }
-        }
-    }
     // Finalize any function_call whose `output_item.done` never arrived so malformed/truncated
     // streamed arguments still become `{}` with an explicit `arguments_error` (#12750).
     for p in acc.item_map {
@@ -3605,22 +3593,18 @@ pub fn OpenAiResponsesAcc.finish(mut acc: OpenAiResponsesAcc, mut events: Vec<Ai
             acc.msg.stop_reason = .Error
             acc.msg.error_message = .Some("OpenAI Responses stream ended before a terminal response event")
         } else if acc.msg.stop_reason != .Error && acc.msg.stop_reason != .Aborted {
-            if acc.item_map.len() > 1u64 && acc.missing_output_index_tool_call {
-                acc.msg.stop_reason = .Error
-                acc.msg.error_message = .Some("OpenAI Responses stream started parallel tool calls without output_index")
-            }
+            let parallel = acc.item_map.len() > 1u64 && acc.missing_output_index_tool_call
             for p in acc.item_map {
-                let done = false
-                for fci in acc.finished_tool_cis {
-                    if fci == p.1 { done = true; break }
-                }
-                if !done && acc.msg.stop_reason != .Error {
-                    if acc.msg.content[p.1] is .ToolCall { id, name, arguments_error, .. }
-                        && (acc.strict_terminal_checks || arguments_error.is_none()) {
-                        acc.msg.stop_reason = .Error
-                        acc.msg.error_message = .Some("OpenAI Responses stream completed with an unfinished tool call: $name ($id)")
-                        break
-                    }
+                if !parallel && acc.finished_tool_cis.contains(p.1) { continue }
+                if acc.msg.content[p.1] is .ToolCall { id, name, arguments_error, .. } {
+                    // Invalid JSON is already a non-executable validation failure. Let the
+                    // agent report it to the provider, but never run an unconfirmed call.
+                    if !parallel && !acc.strict_terminal_checks && arguments_error.is_some() { continue }
+                    let full_id = if !p.0.is_empty() && id != p.0 && !id.contains("|") { "$id|${p.0}" } else { id.clone() }
+                    let detail = if parallel { " (parallel tool calls without output_index)" } else { "" }
+                    acc.msg.stop_reason = .Error
+                    acc.msg.error_message = .Some("OpenAI Responses stream completed with an unfinished tool call: $name ($full_id)$detail")
+                    break
                 }
             }
         }
@@ -4319,6 +4303,9 @@ pub fn build_bedrock_converse_body(req: StreamRequest) -> str {
                     w.field_str("text", sys_text)
                 }
             }
+        }
+        if bedrock_build_reasoning_fields_json(req.model, .Some(req.thinking)) is .Some(fields) {
+            write_raw_field(mut w, "additionalModelRequestFields", fields)
         }
         if req.max_tokens is .Some(_) || req.temperature is .Some(_) {
             w.field_object("inferenceConfig") { mut w =>
@@ -5062,16 +5049,18 @@ pub fn build_request_headers(req: StreamRequest) -> Vec<(str, str)> {
             }
         }
     }
-    if !req.headers.is_empty() {
+    if !auth.is_empty() && req.model.auth_header {
+        // SessionEngine includes configured headers in the request. Only a new
+        // per-request value may override the generated bearer credential.
+        out = merge_headers(out, auth)
+        out = merge_headers(out, req.headers.filter { h => !req.model.headers.contains(h) })
+    } else if !req.headers.is_empty() {
         out = merge_headers(out, req.headers)
     }
     if req.model.api == .MistralConversations && cache_retention != "none" {
         if req.session_id is .Some(sid) && !sid.is_empty() && !sse_has_header_named(out, "x-affinity") {
             out = merge_headers(out, [("x-affinity", sid.clone())])
         }
-    }
-    if !auth.is_empty() && req.model.auth_header {
-        out = merge_headers(out, auth)
     }
     // Cloudflare AI Gateway: add `cf-aig-authorization`, preserve BYOK inline Authorization (#12994..#12997).
     if req.model.provider == "cloudflare-ai-gateway" {
@@ -5356,7 +5345,9 @@ priv fn run_http_stream(
                 acc.feed_events(ev.data, req.model, mut batch)
                 emit_events(sink, move batch, acc.msg.usage)
             }
-            let final_msg = acc.finish()
+            let endings: Vec<AiEvent> = []
+            let final_msg = finish_mistral_events(mut acc, mut endings)
+            emit_events(sink, move endings, final_msg.usage)
             if final_msg.stop_reason == .Error {
                 emit_one(sink, .Error { reason: .Error, message: final_msg.clone() })
             } else {
@@ -5695,7 +5686,9 @@ priv fn run_http_stream_cancellable(
                 acc.feed_events(ev.data, req.model, mut batch)
                 emit_events(sink, move batch, acc.msg.usage)
             }
-            let final_msg = acc.finish()
+            let endings: Vec<AiEvent> = []
+            let final_msg = finish_mistral_events(mut acc, mut endings)
+            emit_events(sink, move endings, final_msg.usage)
             if final_msg.stop_reason == .Error {
                 emit_one(sink, .Error { reason: .Error, message: final_msg.clone() })
             } else {

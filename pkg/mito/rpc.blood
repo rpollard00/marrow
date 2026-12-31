@@ -653,6 +653,7 @@ pub struct RpcSession {
     pub scoped_models: Vec<marrow.mito_ai.ScopedModelEntry> = []
     pub resources: marrow.mito_core.LoadedResources = marrow.mito_core.LoadedResources {}
     pub extension_commands: Vec<ExtensionCommand> = []
+    priv shell_command_prefix: Option<str> = .None
     pub input_rules: Vec<RpcInputTransformRule> = []
     pub agent_start_count: u64 = 0u64
     pub session_start_events: Vec<str> = []
@@ -981,6 +982,7 @@ pub fn RpcSession.with_runtime(
         scoped_models: target.scoped_models.clone(),
         resources: resources.clone(),
         extension_commands: extension_commands.clone(),
+        shell_command_prefix: target.settings.shell_command_prefix.clone(),
         cwd: cwd.clone(),
         sessions_dir: sessions_dir.clone(),
         session_name: sname,
@@ -1298,6 +1300,38 @@ priv fn encode_last_assistant_text_response(sess: RpcSession, req_id_raw: Option
     w.finish()
 }
 
+priv fn replace_entry_field(obj: std.json.Cursor, key: str, value: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        let iter = obj
+        while ((try iter.next_field()).ok() ?? .None) is .Some(field) {
+            let name = field.key_str() ?? ""
+            if name != key { write_raw_json_or(mut w, name, c_raw(field.value) ?? "null", "null") }
+        }
+        write_raw_json_or(mut w, key, value, "null")
+    }
+    w.finish()
+}
+
+// Resumed entries may retain their original source line even when the in-memory
+// content has been normalized. Keep unrelated JSON fields intact on the wire.
+priv fn rpc_entry_line(lines: Map<str, str>, entry: marrow.mito_core.SessionEntry) -> str {
+    let raw = original_entry_line(lines, entry)
+    let root = std.json.Cursor.new(std.bytes.of_str(raw))
+    let kind = c_fstr(root, "type") ?? ""
+    if kind == "message" && c_field(root, "message") is .Some(message) {
+        let role = c_fstr(message, "role") ?? ""
+        if role != "user" && role != "assistant" && role != "toolResult" { return raw }
+        if c_field(message, "content") is .Some(content) && c_kind(content) != .Null { return raw }
+        return replace_entry_field(root, "message", replace_entry_field(message, "content", "[]"))
+    }
+    if kind == "custom_message" {
+        if c_field(root, "content") is .Some(content) && c_kind(content) != .Null { return raw }
+        return replace_entry_field(root, "content", "[]")
+    }
+    raw
+}
+
 priv fn encode_entries_response(sess: RpcSession, req_id_raw: Option<str>, since_opt: Option<str>) -> str needs { std.sys.Fs } {
     let lines = match sess.engine.store.file_path {
         .Some(path) => original_session_lines(path, sess.engine.store.header.id) ?? Map.new<str, str>()
@@ -1326,7 +1360,7 @@ priv fn encode_entries_response(sess: RpcSession, req_id_raw: Option<str>, since
             }
             w.field_array("entries") { mut w =>
                 for e in entries {
-                    let line = original_entry_line(lines, e)
+                    let line = rpc_entry_line(lines, e)
                     let _ = (try w.raw(line.trim())).ok()
                 }
             }
@@ -1796,6 +1830,13 @@ pub fn RpcSession.handle_line(
     if cmd == "set_auto_compaction" {
         let .Some(en) = c_fbool(cur, "enabled") else {
             return [encode_rpc_err(req_id_raw, cmd, "set_auto_compaction requires boolean 'enabled'")]
+        }
+        if !sess.agent_dir.is_empty() && !update_global_setting(sess.agent_dir, { settings =>
+            let next = settings.clone()
+            next.auto_compact = en
+            next
+        }) {
+            return [encode_rpc_err(req_id_raw, cmd, "Could not save auto-compaction setting")]
         }
         sess.engine.config.auto_compaction = en
         return [encode_rpc_ok_empty(req_id_raw, cmd)]
@@ -2897,7 +2938,6 @@ priv fn exec_rpc_bash_abortable(
 ) -> (str, i32, bool, bool, Option<str>)
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.ProcSys, marrow.sys.PiSysFfi, RpcBashFfi, RpcBashGroupOpen }
 {
-    bash_aborted.with { a => a.store(false, .SeqCst) }
     if (bash_stopping.with { a => a.load(.SeqCst) }) {
         return ("", -1i32, true, false, .None)
     }
@@ -3557,6 +3597,40 @@ priv fn handle_rpc_async_line(
         return true
     }
 
+    let before_event = match cmd {
+        "new_session" | "switch_session" => "session_before_switch"
+        "fork" | "clone" => "session_before_fork"
+        _ => ""
+    }
+    if !before_event.is_empty() && ext_host_handles(ext_host, before_event) {
+        let event = std.json.Writer.new()
+        event.object { mut w =>
+            w.field_str("type", before_event)
+            if cmd == "clone" {
+                w.field_str("entryId", sess_box.with_mutex { s => s.engine.store.leaf_id.clone() ?? "" })
+                w.field_str("position", "at")
+            } else if cmd == "fork" {
+                w.field_str("entryId", c_fstr(cur, "entryId") ?? (c_fstr(cur, "targetId") ?? ""))
+                w.field_str("position", "before")
+            } else {
+                w.field_str("reason", if cmd == "new_session" { "new" } else { "resume" })
+                if c_fstr(cur, "sessionPath") is .Some(path) { w.field_str("targetSessionFile", path) }
+            }
+        }
+        let opts = marrow.mito_extensions.ExtCallOptions { cwd: sess_box.with_mutex { s => s.cwd.clone() }, mode: "rpc" }
+        if ext_host_emit_event(ext_host, before_event, event.finish(), opts) is .Some(result) && result.action == "cancel" {
+            let response = std.json.Writer.new()
+            response.object { mut w =>
+                write_rpc_id(mut w, req_id_raw)
+                w.field_str("type", "response")
+                w.field_str("command", cmd)
+                w.field_bool("success", true)
+                w.field_object("data") { mut w => w.field_bool("cancelled", true) }
+            }
+            return write_jsonl_lines_locked(stdout_lock, [response.finish()])
+        }
+    }
+
     let (out_lines, stderr_warnings, model_event) = sess_box.with_mutex { mut s =>
         let previous_file = s.engine.store.file_path.clone()
         let session_cwd = s.cwd.clone()
@@ -3591,8 +3665,9 @@ priv fn handle_rpc_async_line(
                     w.field_str("reason", reason)
                     if previous_file is .Some(path) { w.field_str("previousSessionFile", path) }
                 }
-                let opts = marrow.mito_extensions.ExtCallOptions { cwd: s.cwd.clone(), mode: "rpc" }
+                let opts = marrow.mito_extensions.ExtCallOptions { cwd: s.cwd.clone(), has_ui: true, mode: "rpc" }
                 if ext_host_emit_event(ext_host, "session_start", event.finish(), opts) is .Some(result) {
+                    s.extension_commands = cli_extension_commands(result.commands)
                     let appended = append_extension_startup(mut s.engine.store, result, ts)
                     s.session_name = s.engine.store.session_name()
                     for line in lines { appended.push(line.clone()) }
@@ -3669,6 +3744,7 @@ priv fn run_rpc_bash_worker(
     loop {
         let .Ok(bjob) = try bash_ch.recv() else { break }
         if (bw_stopping.with { a => a.load(.SeqCst) }) { break }
+        bw_aborted.with { a => a.store(false, .SeqCst) }
         let bw_cwd = bw_sess.with_mutex { s => if s.cwd.is_empty() { cwd.clone() } else { s.cwd.clone() } }
         // Emit `user_bash` extension hook and fail closed on thrown/invalid results (#9068).
         let ub_pw = std.json.Writer.new()
@@ -3678,12 +3754,29 @@ priv fn run_rpc_bash_worker(
             w.field_bool("excludeFromContext", false)
             w.field_str("cwd", bw_cwd)
         }
+        let command = bw_sess.with_mutex { s =>
+            match s.shell_command_prefix {
+                .Some(prefix) if !prefix.is_empty() => "$prefix\n${bjob.command}"
+                _ => bjob.command.clone()
+            }
+        }
         let ub_opts = marrow.mito_extensions.ExtCallOptions {
+            bash_command: .Some(command.clone()),
             cwd: bw_cwd.clone(),
             has_ui: false,
             mode: "rpc",
         }
-        if ext_host_emit_event(bw_ext, "user_bash", ub_pw.finish(), ub_opts) is .Some(ub_res) {
+        let routed: Option<marrow.mito_core.BashRunResult> = .None
+        let hook = match try_ext_host_emit_event(bw_ext, "user_bash", ub_pw.finish(), ub_opts, {
+            => rpc_bash_cancelled(bw_aborted, bw_stopping)
+        }) {
+            .Ok(result) => result
+            .Err(err) => {
+                let _ = write_jsonl_lines_locked(bw_out, [encode_rpc_err(bjob.req_id_raw, "bash", "user_bash failed: $err")])
+                continue
+            }
+        }
+        if hook is .Some(ub_res) {
             if ub_res.blocked || !ub_res.errors.is_empty() {
                 let err_msg = if !ub_res.reason.is_empty() {
                     ub_res.reason.clone()
@@ -3704,48 +3797,52 @@ priv fn run_rpc_bash_worker(
                 ])
                 continue
             }
-            if ub_res.action == "handled" {
-                let pbytes = std.bytes.of_str(ub_res.payload_json)
-                let pcur = std.json.Cursor.new(pbytes.view_of())
-                if c_field(pcur, "result") is .Some(rc) {
-                    if c_raw(rc) is .Some(raw_res) {
-                        let rw = std.json.Writer.new()
-                        rw.object { mut w =>
-                            write_rpc_id(mut w, bjob.req_id_raw)
-                            w.field_str("type", "response")
-                            w.field_str("command", "bash")
-                            w.field_bool("success", true)
-                            write_raw_json_or(mut w, "data", raw_res, "{}")
-                        }
-                        let _ = write_jsonl_lines_locked(bw_out, [rw.finish()])
-                        continue
+            if ub_res.bash_result is .Some(bash) {
+                let path = match try marrow.sys.random_bytes(16u64) {
+                    .Ok(bytes) => "/tmp/pi-bash-${marrow.mito_tools.bytes_to_hex(bytes.view_of())}.log"
+                    .Err(_) => ""
+                }
+                let (result, _) = provide { marrow.mito_core.DefaultOutputFileOps } {
+                    marrow.mito_core.finalize_bash_output_with_spill(
+                        bash.output, bash.exit_code, bash.cancelled, path,
+                        marrow.mito_tools.DEFAULT_MAX_LINES, std.num.min(marrow.mito_tools.DEFAULT_MAX_BYTES, bash.tail_bytes),
+                    )
+                }
+                routed = .Some(result)
+            } else if ub_res.action == "handled" {
+                let pcur = std.json.Cursor.new(std.bytes.of_str(ub_res.payload_json))
+                if c_field(pcur, "result") is .Some(rc) && c_raw(rc) is .Some(raw_res) {
+                    let rw = std.json.Writer.new()
+                    rw.object { mut w =>
+                        write_rpc_id(mut w, bjob.req_id_raw)
+                        w.field_str("type", "response")
+                        w.field_str("command", "bash")
+                        w.field_bool("success", true)
+                        write_raw_json_or(mut w, "data", raw_res, "{}")
                     }
+                    let _ = write_jsonl_lines_locked(bw_out, [rw.finish()])
+                    continue
                 }
             }
         }
-        let (output, exit_code, cancelled, truncated, full_output_path) = exec_rpc_bash_abortable(
-            bjob.command,
-            bw_cwd,
-            mut groups,
-            bw_aborted,
-            bw_stopping,
-        )
-        bw_sess.with_mutex { mut s =>
-            s.engine.record_bash_result(bjob.command, marrow.mito_core.BashRunResult {
-                output: output.clone(),
-                exit_code: .Some(exit_code.to_i64()),
-                cancelled,
-                truncated,
-                full_output_path: full_output_path.clone(),
-            }, bjob.timestamp)
+        let result = match routed {
+            .Some(res) => res
+            .None => {
+                let (output, code, cancelled, truncated, full_output_path) =
+                    exec_rpc_bash_abortable(command, bw_cwd, mut groups, bw_aborted, bw_stopping)
+                marrow.mito_core.BashRunResult {
+                    output, exit_code: .Some(code.to_i64()), cancelled, truncated, full_output_path,
+                }
+            }
         }
+        bw_sess.with_mutex { mut s => s.engine.record_bash_result(bjob.command, result, bjob.timestamp) }
         let out_lines: Vec<str> = []
-        if !cancelled && !output.is_empty() {
+        if !result.cancelled && !result.output.is_empty() {
             let uw = std.json.Writer.new()
             uw.object { mut w =>
                 w.field_str("type", "bash_execution_update")
                 write_rpc_id(mut w, bjob.req_id_raw)
-                w.field_str("delta", output)
+                w.field_str("delta", result.output)
             }
             out_lines.push(uw.finish())
         }
@@ -3756,13 +3853,14 @@ priv fn run_rpc_bash_worker(
             w.field_str("command", "bash")
             w.field_bool("success", true)
             w.field_object("data") { mut w =>
-                w.field_str("output", if cancelled { "" } else { output })
-                w.field_i64("exitCode", exit_code.to_i64())
-                w.field_bool("cancelled", cancelled)
-                w.field_bool("truncated", truncated)
-                if full_output_path is .Some(fp) {
+                w.field_str("output", result.output)
+                w.field_i64("exitCode", result.exit_code ?? -1i64)
+                w.field_bool("cancelled", result.cancelled)
+                w.field_bool("truncated", result.truncated)
+                if result.full_output_path is .Some(fp) {
                     w.field_str("fullOutputPath", fp)
                 }
+                if result.full_output_error is .Some(err) { w.field_str("fullOutputError", err) }
             }
         }
         out_lines.push(w.finish())
@@ -3855,11 +3953,12 @@ pub fn run_rpc_stdio_async(
     }
     let start_opts = marrow.mito_extensions.ExtCallOptions {
         cwd: cwd.clone(),
-        has_ui: false,
+        has_ui: true,
         mode: "rpc",
     }
     if ext_host_emit_event(ext_host, "session_start", "{\"type\":\"session_start\",\"reason\":\"startup\"}", start_opts) is .Some(start_res) {
         let ext_start_lines = sess_box.with_mutex { mut s =>
+            s.extension_commands = cli_extension_commands(start_res.commands)
             let lines = append_extension_startup(mut s.engine.store, start_res, startup_ts)
             s.session_name = s.engine.store.session_name()
             lines
@@ -4085,7 +4184,7 @@ priv fn run_rpc_prompt_worker(
                 provide {
                     marrow.mito_ai.CancelAbortSignal(cs_sig),
                     RpcRetryObserver(w_out, w_retry, retry_policy),
-                    CacheCapturingTurnTransport(cs_http, job.images, w_proxy, w_ext, receipt),
+                    CacheCapturingTurnTransport(cs_http, job.images, w_proxy, w_ext, receipt, w_args.no_session, w_args.base_url),
                     marrow.mito_core.SharedQueueSource(w_steer, w_followup),
                     ExtensionEngineHooks(w_ext, w_cwd, "rpc", sg_flag, first_context)
                 } {
