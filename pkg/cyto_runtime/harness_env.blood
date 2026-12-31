@@ -1,0 +1,288 @@
+/// Durable execution-environment lifecycle and grouped deferred-commit bridge
+/// for `DurableHarness` (`marrow.cyto_runtime`).
+///
+/// The canonical `NodeExecutionEnv` lives on `CommitCoordinator`, so every
+/// harness opener (`DurableHarness.open`, `from_session`, `open_read_only`) and
+/// the `mito` durable bridge automatically share one execution environment
+/// lifecycle. Turn admission binds the conversation `cwd` onto that env;
+/// aborted turns latch an `EnvContext` and harness close kills active shell
+/// process groups. Due deferred `pi.live` commits are drained through a real
+/// `GroupCommitLine` and published to session watches.
+namespace marrow.cyto_runtime
+
+priv fn conversation_meta_cwd(meta_json: str) -> Option<str> {
+    let parsed = match (try std.json.Value.parse(meta_json)).ok() {
+        .Some(v) => v
+        .None => return .None
+    }
+    let .Object { keys, values } = parsed else { return .None }
+    for i in 0..keys.len() {
+        if keys[i] == "cwd" {
+            if values[i] is .Str { value } {
+                if !value.is_empty() { return .Some(value.clone()) }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Binds the conversation's durable `cwd` metadata onto the coordinator's
+/// execution environment before a turn starts. Missing/empty `cwd` resets the
+/// environment to the clean default directory so a conversation never inherits
+/// the previous conversation's working directory. Invalid paths return a typed
+/// error without mutating the environment.
+fn DurableHarness.sync_execution_env(
+    mut harness: DurableHarness,
+    meta_json: str,
+    ctx: EnvContext
+) -> Result<(), RuntimeError> needs { std.sys.Fs } {
+    match conversation_meta_cwd(meta_json) {
+        .Some(cwd) => {
+            if ctx.is_aborted() {
+                harness.session.coord.env_ctx = EnvContext.aborted(ctx.reason.clone())
+                return .Ok(())
+            }
+            harness.session.coord.bind_execution_cwd(cwd, ctx)
+        }
+        .None => {
+            // Missing/empty cwd always resets to the clean default; never inherit
+            // the previous conversation's working directory.
+            harness.session.coord.reset_execution_cwd()
+            if ctx.is_aborted() {
+                harness.session.coord.env_ctx = EnvContext.aborted(ctx.reason.clone())
+            }
+            .Ok(())
+        }
+    }
+}
+
+/// Turn-admission cwd sync used by `start_generation`: effect-free so callers
+/// without `.Fs` capability (for example the Rio daemon) keep compiling. Absent
+/// cwd still resets to the clean default; path validation with typed errors lives
+/// on `sync_execution_env` / `bind_execution_cwd`.
+pub fn DurableHarness.sync_execution_env_turn(
+    mut harness: DurableHarness,
+    meta_json: str,
+    ctx: EnvContext
+) -> Result<(), RuntimeError> {
+    if ctx.is_aborted() {
+        harness.session.coord.env_ctx = EnvContext.aborted(ctx.reason.clone())
+        return .Ok(())
+    }
+    match conversation_meta_cwd(meta_json) {
+        .Some(cwd) => {
+            let next = rebind_env_cwd(harness.session.coord, std.path.normalize(cwd))
+            harness.session.coord.env = move next
+            harness.session.coord.env_ctx = EnvContext.background()
+            .Ok(())
+        }
+        .None => {
+            harness.session.coord.reset_execution_cwd()
+            if ctx.is_aborted() {
+                harness.session.coord.env_ctx = EnvContext.aborted(ctx.reason.clone())
+            }
+            .Ok(())
+        }
+    }
+}
+
+/// Terminates any live shell process groups owned by the harness execution
+/// environment and resets its abort context. Called from close and abort paths.
+pub fn DurableHarness.cleanup_execution_env(
+    mut harness: DurableHarness,
+    reason: str
+) -> () needs { marrow.sys.PiSysFfi } {
+    let ctx = EnvContext.aborted(reason)
+    let env = harness.session.coord.env.clone()
+    env.cleanup(ctx)
+    harness.session.coord.env = move env
+    harness.session.coord.env_ctx = EnvContext.background()
+}
+
+priv fn plan_gate_keys(plan: marrow.cyto_core.CommitPlan) -> Vec<GateKey> {
+    let keys: Vec<GateKey> = []
+    for cid in plan.touched_convs {
+        keys.push(.Conversation { conversation_id: cid })
+    }
+    for did in plan.touched_docs {
+        keys.push(.DocumentId { doc_id: did })
+    }
+    for op in plan.ops {
+        match op {
+            .AppendEntry { entry } => keys.push(.Entry { entry_id: entry.id })
+            .PutDocument { doc, .. } => keys.push(.DocumentAddr {
+                kind: doc.kind.clone()
+                scope: doc.scope
+                key: doc.key.clone()
+            })
+            _ => ()
+        }
+    }
+    keys
+}
+
+priv fn plan_entry_kinds(plan: marrow.cyto_core.CommitPlan) -> Vec<str> {
+    let kinds: Vec<str> = []
+    for op in plan.ops {
+        if op is .AppendEntry { entry } {
+            kinds.push(entry.kind.clone())
+        }
+    }
+    kinds
+}
+
+priv fn plan_within_ms(plan: marrow.cyto_core.CommitPlan) -> u64 {
+    match plan.commit_class {
+        .Deferred { within_ms } => within_ms
+        .Durable => 0u64
+    }
+}
+
+priv fn group_outcome_error(outcome: GroupJobOutcome) -> Option<RuntimeError> {
+    match outcome {
+        .SessionFailed { cause } => .Some(.InvalidState { msg: "group commit session failed: $cause" }),
+        .StorageError { message } => .Some(.InvalidState { msg: "group commit storage error: $message" }),
+        .Refused { message } => .Some(.InvalidState { msg: "group commit refused: $message" }),
+        .Backpressured => .Some(.InvalidState { msg: "group commit line backpressured" }),
+        .CallbackError { message } => .Some(.InvalidState { msg: "group commit callback error: $message" }),
+        _ => .None
+    }
+}
+
+priv fn flush_grouped_deferred_slice(
+    mut sess: DurableSession,
+    due: Vec<(marrow.cyto_core.ConversationId, marrow.cyto_core.CommitPlan)>,
+    now_ms: i64
+) -> Result<u64, RuntimeError>
+    needs { marrow.cyto_store.DurableStore }
+{
+    if due.is_empty() { return .Ok(0u64) }
+    let take = if due.len() > MAX_OUTSTANDING_JOBS { MAX_OUTSTANDING_JOBS } else { due.len() }
+    let line = GroupCommitLine.new()
+    let conv_ids: Vec<marrow.cyto_core.ConversationId> = []
+    let plans: Vec<marrow.cyto_core.CommitPlan> = []
+    for i in 0..take {
+        let (cid, plan) = due[i].clone()
+        let keys = plan_gate_keys(plan)
+        let kinds = plan_entry_kinds(plan)
+        let within = plan_within_ms(plan)
+        match line.admit(.DeferredCommit, plan.clone(), keys.clone(), keys, kinds, within, .None) {
+            .Ok(_jid) => {
+                conv_ids.push(cid)
+                plans.push(plan)
+            }
+            .Err(outcome) => {
+                if group_outcome_error(outcome) is .Some(err) {
+                    return .Err(err)
+                }
+            }
+        }
+    }
+    if conv_ids.is_empty() { return .Ok(0u64) }
+    let outcomes = sess.drain_group_commit_batch(mut line, now_ms)
+    for i in 0..outcomes.len() {
+        if group_outcome_error(outcomes[i].1.clone()) is .Some(err) {
+            return .Err(err)
+        }
+    }
+    let stored = match sess.flush_held_deferred_through_writer(mut line, now_ms) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    sess.coord.confirm_deferred_plans(conv_ids)
+    if stored > 0u64 {
+        let seq = sess.coord.last_seq
+        let events: Vec<SessionEvent> = []
+        for i in 0..plans.len() {
+            let plan = plans[i].clone()
+            for op in plan.ops {
+                if op is .PutDocument { doc, .. } {
+                    sess.evict_document_cache(doc.id)
+                    events.push(document_change(doc, seq))
+                }
+            }
+        }
+        sess.coord.queue_watch_events(events)
+    }
+    .Ok(stored)
+}
+
+/// Chunked grouped deferred commit core. Peek due plans, admit at most
+/// `MAX_OUTSTANDING_JOBS` (256) per fresh `GroupCommitLine`, drain through the
+/// group-commit line, store held deferred plans atomically, and only then remove
+/// the committed conversations from the coordinator. On any admission/commit
+/// error the uncommitted plans stay buffered for retry.
+priv fn flush_grouped_deferred_core(
+    mut sess: DurableSession,
+    now_ms: i64,
+    include_all: bool
+) -> Result<u64, RuntimeError>
+    needs { marrow.cyto_store.DurableStore }
+{
+    let total: u64 = 0u64
+    loop {
+        let due = sess.coord.due_deferred_plans(now_ms, include_all)
+        if due.is_empty() { break }
+        let stored = match flush_grouped_deferred_slice(mut sess, due, now_ms) {
+            .Ok(n) => n
+            .Err(e) => return .Err(e)
+        }
+        if stored == 0u64 { break }
+        total += stored
+    }
+    .Ok(total)
+}
+
+/// Flushes ONLY the specified conversation's buffered deferred `pi.live` update
+/// (even if not yet due) so finishing one conversation never flushes or fails
+/// on another conversation's buffered updates.
+priv fn flush_grouped_deferred_conversation(
+    mut harness: DurableHarness,
+    cid: marrow.cyto_core.ConversationId,
+    now_ms: i64
+) -> Result<u64, RuntimeError>
+    needs { marrow.cyto_store.DurableStore }
+{
+    let res = match deferred_plan_for(harness.session.coord, cid) {
+        .Some(plan) => flush_grouped_deferred_slice(mut harness.session, [(cid, plan)], now_ms)
+        .None => .Ok(0u64)
+    }
+    publish_pending_coordinator_events(mut harness.session)
+    res
+}
+
+/// Flushes due deferred `pi.live` document updates through a real
+/// `GroupCommitLine`: admits each plan as a `.DeferredCommit`, drains the line,
+/// stores held deferred plans atomically, then publishes `DocumentChanged`
+/// watch events for every stored document. Plans remain buffered on error.
+pub fn DurableHarness.flush_grouped_deferred(
+    mut harness: DurableHarness,
+    now_ms: i64
+) -> Result<u64, RuntimeError>
+    needs { marrow.cyto_store.DurableStore }
+{
+    let res = flush_grouped_deferred_core(mut harness.session, now_ms, false)
+    publish_pending_coordinator_events(mut harness.session)
+    res
+}
+
+/// Coordinator-owned grouped deferred flush used by `StreamSink` (whose public
+/// signatures take `CommitCoordinator`). Committed `DocumentChanged` events are
+/// queued for post-commit watch publication and drained on the next session poll.
+pub fn CommitCoordinator.flush_grouped_deferred(
+    mut coord: CommitCoordinator,
+    now_ms: i64,
+    include_all: bool
+) -> Result<u64, RuntimeError>
+    needs { marrow.cyto_store.DurableStore }
+{
+    let temp = DurableSession.with_coordinator(coord.clone())
+    let res = flush_grouped_deferred_core(mut temp, now_ms, include_all)
+    coord.last_seq = temp.coord.last_seq
+    coord.total_batches_committed = temp.coord.total_batches_committed
+    coord.total_plans_committed = temp.coord.total_plans_committed
+    coord.deferred_live = temp.coord.deferred_live.clone()
+    coord.pending_watch_events = temp.coord.pending_watch_events.clone()
+    res
+}

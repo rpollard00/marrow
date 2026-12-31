@@ -1,0 +1,862 @@
+/// Wired runtime engine regressions for `marrow.cyto_runtime`:
+/// - coordinator-owned `NodeExecutionEnv` lifecycle bound from conversation `cwd`
+///   metadata, abort context latching, and close cleanup across SQLite reopen
+/// - grouped deferred `pi.live` commits through `GroupCommitLine` with watch
+///   notification folding and durable recall after reopen
+/// - `JsonlStorage` operating on the coordinator's real `NodeExecutionEnv`
+namespace marrow.cyto_runtime
+
+priv fn wired_pi_live_doc(
+    mut h: DurableHarness,
+    cid: marrow.cyto_core.ConversationId,
+    now_ms: i64
+) -> marrow.cyto_core.DocumentId
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: cid }
+    let .Some(doc) = h.session.get_document("pi.live", scope, "", now_ms)? else {
+        fail .InvalidState { msg: "missing pi.live document" }
+    }
+    doc.id
+}
+
+test "wired execution env binds conversation cwd, rejects aborted writes and survives SQLite reopen" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("wenv")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let db = std.path.join(tmp.path(), "state.db")
+        let work = std.path.join(tmp.path(), "work")
+        let _ = try std.sys.Fs.make_dir_all(work)
+        let key = marrow.cyto_store.sip_key_from_seed(101u64)
+        let cid = marrow.cyto_core.ConversationId.new(1u64)
+        let meta = "{\"cwd\":${std.json.encode(work)}}"
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "", 1000) } {
+            let h = DurableHarness.open("env1", 1000, 100, key)?
+            assert h.session.coord.env.cwd == "."
+            let gen = h.start_generation(cid, meta, "model", [], "hello", "{}", .None, 1001)?
+            assert h.session.coord.env.cwd == work
+            let ctx = EnvContext.background()
+            assert h.session.coord.env.write_file("note.txt", "wired", ctx).is_ok()
+            assert h.session.coord.env.append_file("note.txt", "-ok", ctx).is_ok()
+            let text = match h.session.coord.env.read_text_file("note.txt", ctx) {
+                .Ok(t) => t
+                .Err(_) => ""
+            }
+            assert text == "wired-ok"
+            assert h.session.coord.env.exists("note.txt", ctx) == .Ok(true)
+            let .Ok(info) = h.session.coord.env.file_info("note.txt", ctx) else { assert false; return }
+            assert info.kind == .File && info.size == 8u64
+            let lines = match h.session.coord.env.read_text_lines("note.txt", ReadLinesOptions { max_lines: .Some(1u64) }, ctx) {
+                .Ok(v) => v
+                .Err(_) => []
+            }
+            assert lines.len() == 1u64 && lines[0] == "wired-ok"
+            let canonical = match h.session.coord.env.canonical_path("note.txt", ctx) {
+                .Ok(p) => p
+                .Err(_) => ""
+            }
+            let abs = match h.session.coord.env.absolute_path("note.txt", ctx) {
+                .Ok(p) => p
+                .Err(_) => ""
+            }
+            assert canonical == abs && abs.ends_with("/work/note.txt")
+            let joined = match h.session.coord.env.join_path([work.clone(), "note.txt"], ctx) {
+                .Ok(p) => p
+                .Err(_) => ""
+            }
+            assert joined == std.path.join(work, "note.txt")
+            let aborted = EnvContext.aborted("turn aborted")
+            let write_aborted = match h.session.coord.env.write_file("blocked.txt", "no", aborted) {
+                .Err(err) => err.code == .Aborted
+                .Ok(()) => false
+            }
+            assert write_aborted
+            let exec_aborted = match h.session.coord.env.exec("echo nope", ShellExecOptions.default(), aborted, { _ => .Ok(()) }) {
+                .Err(err) => err.code == .Aborted
+                .Ok(_) => false
+            }
+            assert exec_aborted
+            let _ = h.finish_generation(gen.id, 1u32, .Completed { result_json: "{}" }, 1002)?
+            h.cleanup_execution_env("done")
+            h.close_harness("done")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "", 2000) } {
+            let h = DurableHarness.open("env2", 2000, 100, key)?
+            assert h.session.coord.env.cwd == "."
+            let ctx = EnvContext.background()
+            let stored = h.session.coord.env.read_text_file(std.path.join(work, "note.txt"), ctx)
+            assert stored == .Ok("wired-ok")
+            let gen = h.start_generation(cid, "{}", "model", [], "again", "{}", .None, 2001)?
+            assert h.session.coord.env.cwd == work
+            let local = match h.session.coord.env.read_text_file("note.txt", ctx) {
+                .Ok(t) => t
+                .Err(_) => ""
+            }
+            assert local == "wired-ok"
+            let _ = h.finish_generation(gen.id, 1u32, .Aborted { forced: false, reason: "cancel" }, 2002)?
+            assert h.session.coord.env_ctx.aborted && h.session.coord.env_ctx.reason == "cancel"
+            h.cleanup_execution_env("done")
+            assert !h.session.coord.env_ctx.aborted
+            h.close_harness("done")
+        }
+    }
+}
+
+test "wired grouped deferred commits flush through GroupCommitLine, fold watches and survive reopen" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("wgrp")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let db = std.path.join(tmp.path(), "state.db")
+        let key = marrow.cyto_store.sip_key_from_seed(102u64)
+        let cid = marrow.cyto_core.ConversationId.new(7u64)
+        let live_doc_id = marrow.cyto_core.DocumentId.new(0u64)
+        let next_doc_id = marrow.cyto_core.DocumentId.new(0u64)
+        let seq_after = 0u64
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "", 1000) } {
+            let h = DurableHarness.open("grp1", 1000, 100, key)?
+            let watch = h.session.attach_watch(.Conversation { conversation_id: cid })?
+            let gen = h.start_generation(cid, "{}", "model", [], "hello", "{}", .None, 1001)?
+            let doc = wired_pi_live_doc(mut h, cid, 1001)?
+            live_doc_id = doc
+            let initial = h.session.poll_watch_events(watch)
+            assert initial.len() >= 2u64
+            let staged = h.session.coord.stage_deferred_live(cid, doc, "{\"text\":\"chunk-1\"}", 1002, 0u64)?
+            assert staged
+            assert h.session.coord.deferred_count() == 1u64 && h.session.coord.has_deferred_live(cid)
+            assert h.flush_grouped_deferred(1002)? == 1u64
+            assert h.session.coord.deferred_count() == 0u64
+            let events = h.session.poll_watch_folded(watch)
+            assert events.len() == 1u64
+            assert events[0] is .DocumentChanged { doc_id: did, kind, key, value_json, seq, .. }
+                && did == doc && kind == "pi.live" && key == ""
+                && value_json == "{\"text\":\"chunk-1\"}" && seq.raw > 0u64
+            let .Some(live) = h.session.get_document("pi.live", .Conversation { conversation_id: cid }, "", 1003)? else {
+                assert false; return
+            }
+            assert live.value_json == "{\"text\":\"chunk-1\"}"
+            assert h.session.detach_watch(watch)
+            let side_cid = h.session.create_conversation(.None, .None, "{}", 1005)?.id
+            let side_doc = h.session.put_document(
+                "pi.live", false, "", .Conversation { conversation_id: side_cid }, "{\"text\":\"side\"}", 1005
+            )?
+            let side_due = h.session.coord.stage_deferred_live(
+                side_cid, side_doc.id, "{\"text\":\"side2\"}", 1006, 0u64
+            )?
+            assert side_due
+            let _ = h.finish_generation(gen.id, 1u32, .Completed { result_json: "{}" }, 1006)?
+            let .Some(side_after) = h.session.get_document_by_id(side_doc.id, 1007)? else { assert false; return }
+            assert side_after.value_json == "{\"text\":\"side\"}"
+            assert h.session.coord.has_deferred_live(side_cid)
+            assert h.flush_grouped_deferred(1007)? == 1u64
+            let .Some(side_flushed) = h.session.get_document_by_id(side_doc.id, 1007)? else { assert false; return }
+            assert side_flushed.value_json == "{\"text\":\"side2\"}"
+            seq_after = h.session.coord.last_seq.raw
+            h.close_harness("done")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "", 2000) } {
+            let h = DurableHarness.open("grp2", 2000, 100, key)?
+            let .Some(live) = h.session.get_document_by_id(live_doc_id, 2000)? else { assert false; return }
+            assert live.value_json == "{\"text\":\"chunk-1\"}"
+            let retired_scope = h.session.get_document("pi.live", .Conversation { conversation_id: cid }, "", 2000)?
+            assert retired_scope is .None
+            let cid2 = h.session.create_conversation(.None, .None, "{}", 2000)?.id
+            let created = h.session.put_document(
+                "pi.live", false, "", .Conversation { conversation_id: cid2 }, "{\"text\":\"init\"}", 2000
+            )?
+            next_doc_id = created.id
+            let watch = h.session.attach_watch(.DocumentId { doc_id: created.id })?
+            let not_due = h.session.coord.stage_deferred_live(cid2, created.id, "{\"text\":\"later\"}", 2001, 5000u64)?
+            assert !not_due
+            assert h.flush_grouped_deferred(2001)? == 0u64
+            assert h.session.coord.deferred_count() == 1u64
+            assert h.flush_grouped_deferred(7002)? == 1u64
+            let folded = h.session.poll_watch_folded(watch)
+            assert folded.len() == 1u64
+            assert folded[0] is .DocumentChanged { value_json, seq, .. }
+                && value_json == "{\"text\":\"later\"}" && seq.raw > seq_after
+            let .Some(after) = h.session.get_document_by_id(created.id, 7001)? else { assert false; return }
+            assert after.value_json == "{\"text\":\"later\"}"
+            assert h.session.detach_watch(watch)
+            h.close_harness("done")
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "", 3000) } {
+            let h = DurableHarness.open_read_only(key)?
+            let .Some(live) = h.session.get_document_by_id(live_doc_id, 3000)? else { assert false; return }
+            assert live.value_json == "{\"text\":\"chunk-1\"}"
+            let .Some(second) = h.session.get_document_by_id(next_doc_id, 3000)? else { assert false; return }
+            assert second.value_json == "{\"text\":\"later\"}"
+            assert h.flush_grouped_deferred(3000)? == 0u64
+        }
+    }
+}
+
+test "wired jsonl storage commits and reopens on the coordinator execution env" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("wjsonl")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let db = std.path.join(tmp.path(), "state.db")
+        let store_dir = std.path.join(tmp.path(), "jsonl")
+        let key = marrow.cyto_store.sip_key_from_seed(103u64)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "", 1000) } {
+            let h = DurableHarness.open("jsonl", 1000, 100, key)?
+            let env = h.session.coord.env.clone()
+            let st = match JsonlStorage.open(store_dir, env, JsonlStorageOptions { fsync: true, read_only: false }) {
+                .Ok(s) => s
+                .Err(_) => { assert false; return }
+            }
+            let res = st.commit([
+                .Conversation { value: JsonlConversationRecord { id: 5u64 } },
+                .DocumentCreate {
+                    record: JsonlDocRecord {
+                        id: 9u64
+                        kind: "pi.live"
+                        scope_kind: "conversation"
+                        scope_id: 5u64
+                        history: "latest"
+                        created_at: 0u64
+                        retired_at: .None
+                    }
+                    content: JsonlDocContent.base(1u32, "{\"n\":1}")
+                },
+            ])
+            assert res is .Ok(_)
+            JsonlStorage.close(mut st)
+            h.close_harness("done")
+        }
+        let .Ok(reopened) = JsonlStorage.open_node(store_dir) else { assert false; return }
+        let .Ok(.Some(doc)) = reopened.document(9u64, .Current) else { assert false; return }
+        assert doc.value_json == "{\"n\":1}"
+        JsonlStorage.close(mut reopened)
+    }
+}
+
+test "wired grouped deferred commits chunk beyond 256 plans and retain failed commits for retry" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi } {
+        let mem = marrow.cyto_store.MemoryStore.new(104u64)
+        defer marrow.cyto_store.MemoryStore.close(move mem)
+        let ctrl = marrow.cyto_store.FaultController.new(.None)
+        defer marrow.cyto_store.FaultController.close(move ctrl)
+        provide { marrow.cyto_store.MemoryStoreLayer(mem.handle()), marrow.cyto_store.FaultInjectLayer(ctrl.handle()) } {
+            let h = DurableHarness.open("grp-big", 1000, 100_000, marrow.cyto_store.sip_key_from_seed(104u64))?
+            for i in 0..260u64 {
+                let cid = marrow.cyto_core.ConversationId.new(1000u64 + i)
+                let did = marrow.cyto_core.DocumentId.new(2000u64 + i)
+                let due = h.session.coord.stage_deferred_live(
+                    cid, did, "{\"text\":\"x${i}\"}", 1000i64 + i.to_i64(), 0u64
+                )?
+                assert due
+            }
+            assert h.session.coord.deferred_count() == 260u64
+            assert h.flush_grouped_deferred(2000)? == 260u64
+            assert h.session.coord.deferred_count() == 0u64
+            let snap = session_snapshot()?
+            assert snap.documents.len() == 260u64
+
+            let cid_fail = marrow.cyto_core.ConversationId.new(5000u64)
+            let did_fail = marrow.cyto_core.DocumentId.new(5001u64)
+            assert h.session.coord.stage_deferred_live(cid_fail, did_fail, "{\"text\":\"retry\"}", 3000, 0u64)?
+            let target = marrow.cyto_store.FaultController.commits_seen(ctrl)
+            marrow.cyto_store.FaultController.set_rule(ctrl, .CrashBeforeCommit { target_commit: target })
+            let failed = match h.flush_grouped_deferred(3001) {
+                .Err(_) => true
+                .Ok(_) => false
+            }
+            assert failed
+            assert h.session.coord.deferred_count() == 1u64 && h.session.coord.has_deferred_live(cid_fail)
+            let before = session_snapshot()?
+            assert before.documents.lookup(did_fail) is .None
+            marrow.cyto_store.FaultController.set_rule(ctrl, .None)
+            assert h.flush_grouped_deferred(3002)? == 1u64
+            assert h.session.coord.deferred_count() == 0u64
+            let after = session_snapshot()?
+            assert after.documents.lookup(did_fail) is .Some(doc) && doc.value_json == "{\"text\":\"retry\"}"
+            h.close_harness("done")
+        }
+    }
+}
+
+test "wired execution cwd resets between conversations and rejects invalid paths" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("wcwd")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let db = std.path.join(tmp.path(), "state.db")
+        let work_a = std.path.join(tmp.path(), "work-a")
+        let _ = try std.sys.Fs.make_dir_all(work_a)
+        let not_dir = std.path.join(tmp.path(), "not-a-dir")
+        let _ = try std.sys.write_text(not_dir, "x")
+        let missing = std.path.join(tmp.path(), "does-not-exist")
+        let key = marrow.cyto_store.sip_key_from_seed(106u64)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "", 1000) } {
+            let h = DurableHarness.open("cwd", 1000, 100_000, key)?
+            let cid_a = marrow.cyto_core.ConversationId.new(1u64)
+            let meta_a = "{\"cwd\":${std.json.encode(work_a)}}"
+            let resolved_a = (try std.sys.Fs.resolve(work_a)).ok() ?? work_a
+            let _ = h.start_generation(cid_a, meta_a, "model", [], "hi", "{}", .None, 1001)?
+            assert h.session.coord.env.cwd == resolved_a
+            let cid_b = marrow.cyto_core.ConversationId.new(2u64)
+            let _ = h.start_generation(cid_b, "{}", "model", [], "hi", "{}", .None, 1002)?
+            assert h.session.coord.env.cwd == "."
+            assert h.session.coord.env.cwd != resolved_a
+            let bad_meta = "{\"cwd\":${std.json.encode(not_dir)}}"
+            let bad_sync = match h.sync_execution_env(bad_meta, EnvContext.background()) {
+                .Err(RuntimeError.InvalidState { .. }) => true
+                _ => false
+            }
+            assert bad_sync
+            let missing_meta = "{\"cwd\":${std.json.encode(missing)}}"
+            let missing_sync = match h.sync_execution_env(missing_meta, EnvContext.background()) {
+                .Err(RuntimeError.InvalidState { .. }) => true
+                _ => false
+            }
+            assert missing_sync
+            assert h.session.coord.env.cwd == "."
+            let direct_dir = match h.session.coord.bind_execution_cwd(not_dir, EnvContext.background()) {
+                .Err(RuntimeError.InvalidState { .. }) => true
+                _ => false
+            }
+            assert direct_dir
+            let direct_missing = match h.session.coord.bind_execution_cwd(missing, EnvContext.background()) {
+                .Err(RuntimeError.InvalidState { .. }) => true
+                _ => false
+            }
+            assert direct_missing
+            h.close_harness("done")
+        }
+    }
+}
+
+test "wired close_harness and settlement-converted abort clean shell process groups" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("wclean")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let db1 = std.path.join(tmp.path(), "close.db")
+        let key1 = marrow.cyto_store.sip_key_from_seed(107u64)
+        provide { marrow.cyto_store.SqliteStoreLayer(db1, "", 1000) } {
+            let h = DurableHarness.open("close-env", 1000, 100_000, key1)?
+            let cmd = std.sys.command("/bin/sh")
+            std.sys.arg(mut cmd, "-c")
+            std.sys.arg(mut cmd, "sleep 60")
+            let opts = std.sys.SpawnOptions.piped()
+            opts.own_group = true
+            let .Ok(child) = try std.sys.spawn_io(cmd, opts) else { assert false; return }
+            let pid = child.pid()
+            h.session.coord.env.active_pgids.push(pid)
+            h.close_harness("close")
+            assert h.session.coord.env.active_pgids.is_empty()
+            let _ = (try child.wait()).ok()
+            assert !marrow.sys.pid_is_alive(pid)
+        }
+        let db2 = std.path.join(tmp.path(), "abort.db")
+        let key2 = marrow.cyto_store.sip_key_from_seed(108u64)
+        provide { marrow.cyto_store.SqliteStoreLayer(db2, "", 2000) } {
+            let h = DurableHarness.open("abort-env", 2000, 100_000, key2)?
+            let cid = marrow.cyto_core.ConversationId.new(1u64)
+            let gen = h.start_generation(cid, "{}", "model", [], "hi", "{}", .None, 2001)?
+            let cmd = std.sys.command("/bin/sh")
+            std.sys.arg(mut cmd, "-c")
+            std.sys.arg(mut cmd, "sleep 60")
+            let opts = std.sys.SpawnOptions.piped()
+            opts.own_group = true
+            let .Ok(child) = try std.sys.spawn_io(cmd, opts) else { assert false; return }
+            let pid = child.pid()
+            let marked = match try h.mark_task_abort_requested(gen.id, 2002) {
+                .Ok(r) => r
+                .Err(e) => { std.sys.IoChild.abort(move child); fail e }
+            }
+            assert marked == .Ok(true)
+            let _ = match try h.finish_generation(gen.id, 1u32, .Completed { result_json: "{}" }, 2003) {
+                .Ok(seq) => seq
+                .Err(e) => { std.sys.IoChild.abort(move child); fail e }
+            }
+            assert h.session.coord.env_ctx.aborted
+            assert h.session.coord.env_ctx.reason == "generation canceled"
+            let exec_aborted = match h.session.coord.env.exec("echo nope", ShellExecOptions.default(), h.session.coord.env_ctx, { _ => .Ok(()) }) {
+                .Err(err) => err.code == .Aborted
+                .Ok(_) => false
+            }
+            assert exec_aborted
+            std.sys.IoChild.abort(move child)
+            assert !marrow.sys.pid_is_alive(pid)
+            h.close_harness("done")
+        }
+    }
+}
+
+test "wired watch folding preserves event order and retirement transitions" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi } {
+        let mem = marrow.cyto_store.MemoryStore.new(109u64)
+        defer marrow.cyto_store.MemoryStore.close(move mem)
+        provide { marrow.cyto_store.MemoryStoreLayer(mem.handle()) } {
+            let sess = DurableSession.open("fold", 1000, 10_000)?
+            let cid = marrow.cyto_core.ConversationId.new(1u64)
+            let wid = sess.attach_watch(.Conversation { conversation_id: cid })?
+            let doc_a = marrow.cyto_core.DocumentId.new(10u64)
+            let doc_b = marrow.cyto_core.DocumentId.new(11u64)
+            let scope = marrow.cyto_core.DocumentScope.Conversation { conversation_id: cid }
+            publish_events(mut sess, [
+                .DocumentChanged {
+                    doc_id: doc_a, kind: "pi.live", scope, key: "", version: 1u32,
+                    retired: false, value_json: "a1", seq: marrow.cyto_core.CommitSeq.new(1u64)
+                },
+                .DocumentChanged {
+                    doc_id: doc_b, kind: "pi.live", scope, key: "", version: 1u32,
+                    retired: false, value_json: "b2", seq: marrow.cyto_core.CommitSeq.new(2u64)
+                },
+                .DocumentChanged {
+                    doc_id: doc_a, kind: "pi.live", scope, key: "", version: 2u32,
+                    retired: false, value_json: "a3", seq: marrow.cyto_core.CommitSeq.new(3u64)
+                },
+            ])
+            let folded = sess.poll_watch_folded(wid)
+            assert folded.len() == 2u64
+            assert folded[0] is .DocumentChanged { doc_id: d0, value_json: v0, .. } && d0 == doc_b && v0 == "b2"
+            assert folded[1] is .DocumentChanged { doc_id: d1, value_json: v1, version: ver1, .. } && d1 == doc_a && v1 == "a3" && ver1 == 2u32
+
+            let doc_c = marrow.cyto_core.DocumentId.new(12u64)
+            publish_events(mut sess, [
+                .DocumentChanged {
+                    doc_id: doc_c, kind: "pi.live", scope, key: "", version: 1u32,
+                    retired: false, value_json: "c1", seq: marrow.cyto_core.CommitSeq.new(4u64)
+                },
+                .DocumentChanged {
+                    doc_id: doc_c, kind: "pi.live", scope, key: "", version: 2u32,
+                    retired: true, value_json: "c1", seq: marrow.cyto_core.CommitSeq.new(5u64)
+                },
+                .DocumentChanged {
+                    doc_id: doc_c, kind: "pi.live", scope, key: "", version: 3u32,
+                    retired: false, value_json: "c2", seq: marrow.cyto_core.CommitSeq.new(6u64)
+                },
+            ])
+            let folded2 = sess.poll_watch_folded(wid)
+            assert folded2.len() == 2u64
+            assert folded2[0] is .DocumentChanged { doc_id: c0, retired: r0, .. } && c0 == doc_c && r0
+            assert folded2[1] is .DocumentChanged { doc_id: c1, retired: r1, .. } && c1 == doc_c && !r1
+            sess.close("done")
+        }
+    }
+}
+
+test "wired StreamSink flushes grouped deferred commits and publishes watch events" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("wstream")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let db = std.path.join(tmp.path(), "state.db")
+        let key = marrow.cyto_store.sip_key_from_seed(110u64)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "", 1000) } {
+            let h = DurableHarness.open("stream-env", 1000, 100_000, key)?
+            let cid = marrow.cyto_core.ConversationId.new(1u64)
+            let gen = h.start_generation(cid, "{}", "model", [], "hi", "{}", .None, 1001)?
+            let doc = wired_pi_live_doc(mut h, cid, 1001)?
+            let watch = h.session.attach_watch(.DocumentId { doc_id: doc })?
+            let sink = StreamSink.new(cid, doc)
+            let .Ok(r0) = try sink.push_chunk("Hey", 1002, mut h.session.coord) else { assert false; return }
+            assert r0.ui_frame == .Some("Hey") && !r0.flushed_commit
+            let .Ok(r1) = try sink.tick(2100, mut h.session.coord) else { assert false; return }
+            assert r1.flushed_commit
+            let evs = h.session.poll_watch_folded(watch)
+            assert evs.len() == 1u64
+            assert evs[0] is .DocumentChanged { value_json, retired, .. }
+                && value_json == "{\"text\":\"Hey\"}" && !retired
+            let _ = h.finish_generation(gen.id, 1u32, .Completed { result_json: "{}" }, 2101)?
+            h.close_harness("done")
+        }
+    }
+}
+
+test "wired jsonl storage rejects malformed base and delta payloads" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("wbadj")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let store_dir = std.path.join(tmp.path(), "jsonl")
+        let .Ok(st) = JsonlStorage.open_node(store_dir) else { assert false; return }
+        let bad_record = JsonlDocRecord {
+            id: 9u64, kind: "pi.live", scope_kind: "conversation", scope_id: 5u64,
+            history: "latest", created_at: 0u64, retired_at: .None
+        }
+        let bad_base = st.commit([.DocumentCreate { record: bad_record.clone(), content: JsonlDocContent.base(1u32, "{bad}") }])
+        assert bad_base is .Err(.Prepare { .. })
+        let _ = st.commit([.Conversation { value: JsonlConversationRecord { id: 5u64 } }])
+        let .Ok(_) = st.commit([.DocumentCreate { record: bad_record.clone(), content: JsonlDocContent.base(1u32, "{\"n\":1}") }]) else { assert false; return }
+        let bad_delta = st.commit([.DocumentChange {
+            id: 9u64
+            content: JsonlDocContent.delta(1u32, [JsonlDeltaOp { key: "n", value_json: "{bad}" }])
+        }])
+        assert bad_delta is .Err(.Prepare { .. })
+        let .Ok(.Some(doc)) = st.document(9u64, .Current) else { assert false; return }
+        assert doc.value_json == "{\"n\":1}"
+        JsonlStorage.close(mut st)
+        let sidecar = std.path.join(store_dir, "doc-9.jsonl")
+        let bad_rec = "{\"format\":1,\"kind\":\"record\",\"seq\":2,\"ordinal\":0,\"payload_type\":\"document\",\"target_id\":9,\"task\":null,\"doc_content\":{\"kind\":\"base\",\"version\":1,\"value_json\":\"{bad}\",\"ops\":null}}\n"
+        let _ = (try std.sys.write_text(sidecar, bad_rec)).ok()
+        let rejected = match JsonlStorage.open_node(store_dir) {
+            .Err(err) => err.message().contains("Invalid document content")
+            .Ok(_) => false
+        }
+        assert rejected
+    }
+}
+
+test "step_harness_lifecycle Finish flushes deferred pi.live before retiring" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("wfin")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let db = std.path.join(tmp.path(), "state.db")
+        let key = marrow.cyto_store.sip_key_from_seed(111u64)
+        let cid = marrow.cyto_core.ConversationId.new(1u64)
+        let side_cid = marrow.cyto_core.ConversationId.new(0u64)
+        let live_id = marrow.cyto_core.DocumentId.new(0u64)
+        let side_doc_id = marrow.cyto_core.DocumentId.new(0u64)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "", 1000) } {
+            let h = DurableHarness.open("fin1", 1000, 100_000, key)?
+            let gen = h.start_generation(cid, "{}", "model", [], "hi", "{}", .None, 1001)?
+            live_id = wired_pi_live_doc(mut h, cid, 1001)?
+            let side_conv = h.session.create_conversation(.None, .None, "{}", 1002)?
+            side_cid = side_conv.id
+            let side_doc = h.session.put_document(
+                "pi.live", false, "", .Conversation { conversation_id: side_cid }, "{\"text\":\"before\"}", 1002
+            )?
+            side_doc_id = side_doc.id
+            assert !(h.session.coord.stage_deferred_live(cid, live_id, "{\"text\":\"final\"}", 1003, 60_000u64)?)
+            assert !(h.session.coord.stage_deferred_live(side_cid, side_doc_id, "{\"text\":\"side-final\"}", 1003, 60_000u64)?)
+            assert h.session.coord.deferred_count() == 2u64
+            let .Finished { seq } = h.step_harness_lifecycle(
+                .Finish { task_id: gen.id, turns: 1u32, outcome: .Completed { result_json: "{}" } }, 1004
+            )? else { assert false; return }
+            assert seq > 0u64
+            assert h.session.coord.deferred_count() == 1u64
+            assert h.session.coord.has_deferred_live(side_cid)
+            let .Some(retired_live) = h.session.get_document_by_id(live_id, 1005)? else { assert false; return }
+            assert retired_live.value_json == "{\"text\":\"final\"}" && retired_live.retired_at.is_some()
+            let .Some(side_after) = h.session.get_document_by_id(side_doc_id, 1005)? else { assert false; return }
+            assert side_after.value_json == "{\"text\":\"before\"}" && side_after.retired_at.is_none()
+            h.close_harness("done")
+        }
+    }
+}
+
+test "step_harness_lifecycle Finish on conversation A ignores stale deferred pi.live on conversation B" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("wiso")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let db = std.path.join(tmp.path(), "state.db")
+        let key = marrow.cyto_store.sip_key_from_seed(114u64)
+        let cid_a = marrow.cyto_core.ConversationId.new(1u64)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "", 1000) } {
+            let h = DurableHarness.open("iso1", 1000, 100_000, key)?
+            let gen_a = h.start_generation(cid_a, "{}", "model", [], "hi", "{}", .None, 1001)?
+            let live_a = wired_pi_live_doc(mut h, cid_a, 1001)?
+            let cid_b = h.session.create_conversation(.None, .None, "{}", 1002)?.id
+            let doc_b = h.session.put_document(
+                "pi.live", false, "", .Conversation { conversation_id: cid_b }, "{\"text\":\"b0\"}", 1002
+            )?
+            let _ = h.session.retire_document(doc_b.id, 1003)?
+            assert !(h.session.coord.stage_deferred_live(cid_a, live_a, "{\"text\":\"a-final\"}", 1004, 60_000u64)?)
+            assert !(h.session.coord.stage_deferred_live(cid_b, doc_b.id, "{\"text\":\"b-stale\"}", 1004, 60_000u64)?)
+            assert h.session.coord.deferred_count() == 2u64
+            // Unknown task id must fail validation before flushing conversation A's update.
+            let bad = try h.step_harness_lifecycle(
+                .Finish { task_id: marrow.cyto_core.TaskId.new(999_999u64), turns: 1u32, outcome: .Completed { result_json: "{}" } }, 1004
+            )
+            assert bad is .Err(.InvalidState { .. })
+            assert h.session.coord.deferred_count() == 2u64
+            assert h.session.coord.has_deferred_live(cid_a)
+            // Global flush fails on conversation B's retired pi.live document.
+            let global_fail = match h.session.coord.flush_grouped_deferred(1004, true) {
+                .Err(.Store { err: .InvalidRequest { msg } }) => msg == STALE_TRANSITION
+                _ => false
+            }
+            assert global_fail
+            assert h.session.coord.deferred_count() == 2u64
+            // Finishing conversation A flushes ONLY A and succeeds despite B's stale update.
+            let .Finished { seq } = h.step_harness_lifecycle(
+                .Finish { task_id: gen_a.id, turns: 1u32, outcome: .Completed { result_json: "{}" } }, 1005
+            )? else { assert false; return }
+            assert seq > 0u64
+            assert h.session.coord.deferred_count() == 1u64
+            assert !h.session.coord.has_deferred_live(cid_a)
+            assert h.session.coord.has_deferred_live(cid_b)
+            let .Some(retired_a) = h.session.get_document_by_id(live_a, 1006)? else { assert false; return }
+            assert retired_a.value_json == "{\"text\":\"a-final\"}" && retired_a.retired_at.is_some()
+            h.close_harness("done")
+        }
+    }
+}
+
+test "causal deferred pi.live survives stale transition and commits on retry" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi } {
+        let mem = marrow.cyto_store.MemoryStore.new(112u64)
+        defer marrow.cyto_store.MemoryStore.close(move mem)
+        provide { marrow.cyto_store.MemoryStoreLayer(mem.handle()) } {
+            let sess = DurableSession.open("stale", 1000, 100_000)?
+            let cid = sess.create_conversation(.None, .None, "{}", 1001)?.id
+            let doc = sess.put_document(
+                "pi.live", false, "", .Conversation { conversation_id: cid }, "{\"text\":\"v0\"}", 1002
+            )?
+            let tid = marrow.cyto_core.TaskId.new(session_alloc_id("task")?)
+            let task = marrow.cyto_core.TaskRecord {
+                id: tid
+                conversation_id: cid
+                parent_task_id: .None
+                kind: .Generation { model_id: "m", turn_index: 0u32, phase: .Streaming }
+                state: .Running
+                abort_requested: false
+                background: false
+                attempt: 1u32
+                max_attempts: 3u32
+                created_at_ms: 1002
+                updated_at_ms: 1002
+            }
+            let init_plan = marrow.cyto_core.CommitPlan {
+                base_seq: sess.coord.last_seq, commit_class: .Durable, touched_docs: [], touched_convs: [cid],
+                ops: [.PutTask { task: task.clone() }]
+            }
+            let _ = sess.coord.commit_one(init_plan, 1002)?
+            let stale_plan = marrow.cyto_core.CommitPlan {
+                base_seq: sess.coord.last_seq, commit_class: .Durable, touched_docs: [], touched_convs: [cid],
+                ops: [.PutTask { task: task.clone() }]
+            }
+            // Advance task revision so stale_plan.base_seq is behind durable.task-revision.
+            let adv_task = task.clone()
+            adv_task.updated_at_ms = 1003
+            let adv_tx = SessionTableTx.open(sess)?
+            assert adv_tx.set_task(adv_task).is_ok()
+            assert adv_tx.commit(mut sess, 1003).is_ok()
+            assert !(sess.coord.stage_deferred_live(cid, doc.id, "{\"text\":\"kept\"}", 1004, 60_000u64)?)
+            sess.coord.enqueue(stale_plan)?
+            let outcome = try sess.coord.flush_batch(1005)
+            assert outcome is .Err(.InvalidState { msg }) && msg == STALE_TRANSITION
+            assert sess.coord.deferred_count() == 1u64
+            assert sess.coord.has_deferred_live(cid)
+            assert sess.coord.pending_count() == 0u64
+            // Retry now commits the preserved deferred pi.live update cleanly.
+            let _ = sess.coord.flush_all(1006)?
+            assert sess.coord.deferred_count() == 0u64
+            let .Some(after) = session_snapshot()?.documents.lookup(doc.id) else { assert false; return }
+            assert after.value_json == "{\"text\":\"kept\"}"
+            sess.close("done")
+        }
+    }
+}
+
+test "StreamSink commit A@1 followed by session event B@2 preserves exact A@1, B@2 watch order" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("wordr")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let db = std.path.join(tmp.path(), "state.db")
+        let key = marrow.cyto_store.sip_key_from_seed(113u64)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "", 1000) } {
+            let h = DurableHarness.open("ord", 1000, 100_000, key)?
+            let cid = h.session.create_conversation(.None, .None, "{}", 1001)?.id
+            let doc_a = h.session.put_document(
+                "pi.live", false, "", .Conversation { conversation_id: cid }, "{\"text\":\"init\"}", 1001
+            )?.id
+            let watch = h.session.attach_watch(.Conversation { conversation_id: cid })?
+            let sink = StreamSink.new(cid, doc_a)
+            let .Ok(r0) = try sink.push_chunk("A1", 1002, mut h.session.coord) else { assert false; return }
+            assert !r0.flushed_commit
+            let .Ok(r1) = try sink.tick(2100, mut h.session.coord) else { assert false; return }
+            assert r1.flushed_commit
+            // Do NOT poll before publishing B@2 on the session.
+            let doc_b = h.session.put_document(
+                "pi.other", false, "b", .Conversation { conversation_id: cid }, "{\"text\":\"B2\"}", 2101
+            )?.id
+            let raw = h.session.poll_watch_events(watch)
+            assert raw.len() == 2u64
+            let .DocumentChanged { doc_id: d0, value_json: v0, seq: s0, .. } = raw[0] else { assert false; return }
+            let .DocumentChanged { doc_id: d1, value_json: v1, seq: s1, .. } = raw[1] else { assert false; return }
+            assert d0 == doc_a && v0 == "{\"text\":\"A1\"}"
+            assert d1 == doc_b && v1 == "{\"text\":\"B2\"}" && s1.raw > s0.raw
+            let .Some(read_a) = h.session.get_document_by_id(doc_a, 2102)? else { assert false; return }
+            assert read_a.value_json == "{\"text\":\"A1\"}"
+            h.close_harness("done")
+        }
+    }
+}
+
+test "jsonl storage rejects delta create with malformed value_json at write and replay boundaries" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("wcrtd")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let store_dir = std.path.join(tmp.path(), "jsonl")
+        let .Ok(st) = JsonlStorage.open_node(store_dir) else { assert false; return }
+        let rec = JsonlDocRecord {
+            id: 12u64, kind: "pi.live", scope_kind: "conversation", scope_id: 5u64,
+            history: "latest", created_at: 0u64, retired_at: .None
+        }
+        let bad_create = st.commit([
+            .Conversation { value: JsonlConversationRecord { id: 5u64 } },
+            .DocumentCreate {
+                record: rec.clone()
+                content: JsonlDocContent { kind: "delta", version: 1u32, value_json: .Some("{bad}"), ops: .Some([]) }
+            },
+        ])
+        assert bad_create is .Err(.Prepare { .. })
+        let .Ok(_) = st.commit([
+            .Conversation { value: JsonlConversationRecord { id: 5u64 } },
+            .DocumentCreate { record: rec, content: JsonlDocContent.base(1u32, "{\"ok\":true}") },
+        ]) else { assert false; return }
+        JsonlStorage.close(mut st)
+        let sidecar = std.path.join(store_dir, "doc-12.jsonl")
+        let bad_rec = "{\"format\":1,\"kind\":\"record\",\"seq\":1,\"ordinal\":1,\"payload_type\":\"document\",\"target_id\":12,\"task\":null,\"doc_content\":{\"kind\":\"delta\",\"version\":1,\"value_json\":\"{bad}\",\"ops\":[]}}\n"
+        let _ = (try std.sys.write_text(sidecar, bad_rec)).ok()
+        let rejected = match JsonlStorage.open_node(store_dir) {
+            .Err(err) => err.message().contains("create requires base content")
+            .Ok(_) => false
+        }
+        assert rejected
+    }
+}
+
+priv fn seed_ready_hold_task(
+    mut h: DurableHarness,
+    cid: marrow.cyto_core.ConversationId,
+    parent_id: Option<marrow.cyto_core.TaskId>,
+    now_ms: i64
+) -> marrow.cyto_core.TaskId
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    let tid = marrow.cyto_core.TaskId.new(session_alloc_id("task")?)
+    let child_id = marrow.cyto_core.TaskId.new(session_alloc_id("task")?)
+    let parent_task = marrow.cyto_core.TaskRecord {
+        id: tid
+        conversation_id: cid
+        parent_task_id: parent_id
+        kind: .ToolCall { call_id: "hold-${tid.raw}", tool_name: "read", replay: .Safe, cancel_grace_ms: 1000u64, phase: .PendingIntent }
+        state: .Running
+        abort_requested: false
+        background: false
+        attempt: 1u32
+        max_attempts: 1u32
+        created_at_ms: now_ms
+        updated_at_ms: now_ms
+    }
+    let child_task = marrow.cyto_core.TaskRecord {
+        id: child_id
+        conversation_id: cid
+        parent_task_id: .Some(tid)
+        kind: .ToolCall { call_id: "child-${child_id.raw}", tool_name: "read", replay: .Safe, cancel_grace_ms: 1000u64, phase: .PendingIntent }
+        state: .Running
+        abort_requested: false
+        background: false
+        attempt: 1u32
+        max_attempts: 1u32
+        created_at_ms: now_ms
+        updated_at_ms: now_ms
+    }
+    let snap = session_snapshot()?
+    let init_plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_task(parent_task.clone())
+        wtx.put_task(child_task.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = h.session.coord.commit_one(init_plan, now_ms)?
+    let hold = h.try_complete_task(tid, .Completed { result_json: "{\"ok\":true}" }, now_ms)?
+    assert hold is .HeldCompleting { .. }
+    // Terminate the child directly so `tid` remains an unfinalized ready hold.
+    let done_child = child_task
+    done_child.state = .Terminal { outcome: .Completed { result_json: "{}" } }
+    done_child.updated_at_ms = now_ms
+    let snap_done = session_snapshot()?
+    let done_plan = plan_task_commit(move snap_done) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_task(done_child.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let _ = h.session.coord.commit_one(done_plan, now_ms)?
+    tid
+}
+
+test "Finish and finalize_ready_holds on conversation A succeed with stale due deferred pi.live on conversation B" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("whold")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let db = std.path.join(tmp.path(), "state.db")
+        let key = marrow.cyto_store.sip_key_from_seed(115u64)
+        let cid_a = marrow.cyto_core.ConversationId.new(1u64)
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "", 1000) } {
+            let h = DurableHarness.open("hold-iso", 1000, 100_000, key)?
+            let gen_a = h.start_generation(cid_a, "{}", "model", [], "hi", "{}", .None, 1001)?
+            let live_a = wired_pi_live_doc(mut h, cid_a, 1001)?
+            let cid_b = h.session.create_conversation(.None, .None, "{}", 1002)?.id
+            let doc_b = h.session.put_document(
+                "pi.live", false, "", .Conversation { conversation_id: cid_b }, "{\"text\":\"b0\"}", 1002
+            )?
+            let _ = h.session.retire_document(doc_b.id, 1003)?
+            // Stage an immediately DUE stale pi.live update for conversation B.
+            assert h.session.coord.stage_deferred_live(cid_b, doc_b.id, "{\"text\":\"b-stale\"}", 1004, 0u64)?
+            // 1. Direct finalize_ready_holds on A ignores B's due stale pi.live update.
+            let hold_a1 = seed_ready_hold_task(mut h, cid_a, .Some(gen_a.id), 1004)?
+            let finalized = finalize_ready_holds(mut h, 1005)?
+            assert finalized.len() == 1u64 && finalized[0] == hold_a1
+            let .Some(t1) = session_snapshot()?.tasks.lookup(hold_a1) else { assert false; return }
+            assert t1.state.is_terminal()
+            assert h.session.coord.has_deferred_live(cid_b)
+            // 2. Finish on A with another ready hold AND valid deferred update on A
+            //    succeeds without touching B's due stale update or looping.
+            let hold_a2 = seed_ready_hold_task(mut h, cid_a, .Some(gen_a.id), 1005)?
+            assert !(h.session.coord.stage_deferred_live(cid_a, live_a, "{\"text\":\"a-final\"}", 1005, 60_000u64)?)
+            let .Finished { seq } = h.step_harness_lifecycle(
+                .Finish { task_id: gen_a.id, turns: 1u32, outcome: .Completed { result_json: "{}" } }, 1006
+            )? else { assert false; return }
+            assert seq > 0u64
+            let .Some(t2) = session_snapshot()?.tasks.lookup(hold_a2) else { assert false; return }
+            assert t2.state.is_terminal()
+            let .Some(retired_a) = h.session.get_document_by_id(live_a, 1007)? else { assert false; return }
+            assert retired_a.value_json == "{\"text\":\"a-final\"}" && retired_a.retired_at.is_some()
+            assert h.session.coord.has_deferred_live(cid_b)
+            // 3. Same-conversation defense-in-depth: a permanently stale deferred pi.live
+            //    update on C does not trap finalize_ready_holds in a STALE_TRANSITION loop.
+            let cid_c = h.session.create_conversation(.None, .None, "{}", 1007)?.id
+            let doc_c = h.session.put_document(
+                "pi.live", false, "", .Conversation { conversation_id: cid_c }, "{\"text\":\"c0\"}", 1007
+            )?
+            let _ = h.session.retire_document(doc_c.id, 1008)?
+            let hold_c = seed_ready_hold_task(mut h, cid_c, .None, 1008)?
+            assert h.session.coord.stage_deferred_live(cid_c, doc_c.id, "{\"text\":\"c-stale\"}", 1008, 0u64)?
+            let finalized_c = finalize_ready_holds(mut h, 1009)?
+            assert finalized_c.len() == 1u64 && finalized_c[0] == hold_c
+            let .Some(tc) = session_snapshot()?.tasks.lookup(hold_c) else { assert false; return }
+            assert tc.state.is_terminal()
+            assert !h.session.coord.has_deferred_live(cid_c)
+            assert h.session.coord.has_deferred_live(cid_b)
+            h.close_harness("done")
+        }
+    }
+}
+
+test "STALE_TRANSITION retry preserves unpersisted deferred pi.live create while another pi.live doc is active" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("wlive")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let db = std.path.join(tmp.path(), "state.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "", 1000) } {
+            let sess = DurableSession.open("live-create", 1000, 100_000)?
+            let cid = sess.create_conversation(.None, .None, "{}", 1001)?.id
+            let doc_a = sess.put_document(
+                "pi.live", false, "", .Conversation { conversation_id: cid }, "{\"text\":\"A\"}", 1001
+            )?
+            let doc_b_id = marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+            assert session_snapshot()?.documents.lookup(doc_b_id).is_none()
+            // Stage a due deferred pi.live create for unpersisted doc B while doc A is still active.
+            assert sess.coord.stage_deferred_live(cid, doc_b_id, "{\"text\":\"B\"}", 1002, 0u64)?
+            // Flush hits STALE_TRANSITION because A is active, but must NOT prune unpersisted B.
+            let outcome = try sess.coord.flush_batch(1003)
+            assert outcome is .Err(.InvalidState { msg }) && msg == STALE_TRANSITION
+            assert sess.coord.deferred_count() == 1u64
+            assert sess.coord.has_deferred_live(cid)
+            assert session_snapshot()?.documents.lookup(doc_b_id).is_none()
+            // Once A retires, retrying commits B cleanly.
+            let _ = sess.retire_document(doc_a.id, 1004)?
+            let _ = sess.coord.flush_all(1005)?
+            assert sess.coord.deferred_count() == 0u64
+            let .Some(after_b) = session_snapshot()?.documents.lookup(doc_b_id) else { assert false; return }
+            assert after_b.value_json == "{\"text\":\"B\"}" && after_b.retired_at.is_none()
+            let .Some(after_a) = session_snapshot()?.documents.lookup(doc_a.id) else { assert false; return }
+            assert after_a.retired_at.is_some()
+            sess.close("done")
+        }
+    }
+}

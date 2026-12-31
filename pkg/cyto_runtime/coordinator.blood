@@ -76,8 +76,14 @@ pub struct CommitCoordinator {
     pub total_plans_committed: u64
     pub causal_flushes: u64
     pub busy_retries_performed: u64
+    /// Canonical durable execution environment shared by every harness session
+    /// over this coordinator. Constructors seed a host shell; harness turns bind
+    /// the conversation cwd and abort context onto it.
+    pub env: NodeExecutionEnv
+    pub env_ctx: EnvContext
     priv pending_plans: Vec<marrow.cyto_core.CommitPlan>
     priv deferred_live: Map<marrow.cyto_core.ConversationId, DeferredLiveUpdate>
+    priv pending_watch_events: Vec<SessionEvent>
 }
 
 pub fn CommitCoordinator.with_lease(
@@ -100,8 +106,11 @@ pub fn CommitCoordinator.with_lease(
         total_plans_committed: 0u64
         causal_flushes: 0u64
         busy_retries_performed: 0u64
+        env: NodeExecutionEnv.with_shell(".", "/bin/sh")
+        env_ctx: EnvContext.background()
         pending_plans: []
         deferred_live: Map.new()
+        pending_watch_events: []
     }
 }
 
@@ -162,8 +171,11 @@ pub fn CommitCoordinator.open_read_only() -> CommitCoordinator
         total_plans_committed: 0u64
         causal_flushes: 0u64
         busy_retries_performed: 0u64
+        env: NodeExecutionEnv.with_shell(".", "/bin/sh")
+        env_ctx: EnvContext.background()
         pending_plans: []
         deferred_live: Map.new()
+        pending_watch_events: []
     }
 }
 
@@ -257,6 +269,75 @@ pub fn CommitCoordinator.build_next_batch(
     now_ms: i64,
     include_all_deferred: bool
 ) -> Vec<marrow.cyto_core.CommitPlan> {
+    let prepared = prepare_next_batch(mut coord, now_ms, include_all_deferred, true)
+    prepared.plans
+}
+
+priv struct PreparedBatch {
+    plans: Vec<marrow.cyto_core.CommitPlan>
+    taken_durable: Vec<marrow.cyto_core.CommitPlan>
+    deferred_convs: Vec<marrow.cyto_core.ConversationId>
+    causal_count: u64
+}
+
+priv fn build_batch_from_taken(
+    coord: CommitCoordinator,
+    taken: Vec<marrow.cyto_core.CommitPlan>,
+    now_ms: i64,
+    include_all_deferred: bool,
+    sweep_unrelated_deferred: bool
+) -> PreparedBatch {
+    let batch: Vec<marrow.cyto_core.CommitPlan> = []
+    let deferred_convs: Vec<marrow.cyto_core.ConversationId> = []
+    let included = Set.new<marrow.cyto_core.ConversationId>()
+    let causal_count: u64 = 0u64
+
+    // 1. Strict causal barrier: emit deferred pi.live BEFORE any durable plan
+    // touching the same conv, without removing from deferred_live until storage
+    // acknowledges the commit.
+    for i in 0..taken.len() {
+        let plan = taken[i].clone()
+        for c_idx in 0..plan.touched_convs.len() {
+            let cid = plan.touched_convs[c_idx]
+            if !included.contains(cid) {
+                if coord.deferred_live.lookup(cid) is .Some(upd) {
+                    batch.push(make_live_plan(upd, coord.last_seq))
+                    deferred_convs.push(cid)
+                    let _ = included.insert(cid)
+                    causal_count += 1u64
+                }
+            }
+        }
+        batch.push(move plan)
+    }
+
+    // 2. Sweep any remaining deferred pi.live entries that are due (or all on close/flush_all).
+    if sweep_unrelated_deferred {
+        let due = coord.due_deferred_plans(now_ms, include_all_deferred)
+        for i in 0..due.len() {
+            let (cid, plan) = due[i].clone()
+            if !included.contains(cid) {
+                batch.push(move plan)
+                deferred_convs.push(cid)
+                let _ = included.insert(cid)
+            }
+        }
+    }
+
+    PreparedBatch {
+        plans: batch
+        taken_durable: taken.clone()
+        deferred_convs
+        causal_count
+    }
+}
+
+priv fn prepare_next_batch(
+    mut coord: CommitCoordinator,
+    now_ms: i64,
+    include_all_deferred: bool,
+    sweep_unrelated_deferred: bool
+) -> PreparedBatch {
     let take_n = if coord.pending_plans.len() > coord.max_batch_size {
         coord.max_batch_size
     } else {
@@ -275,37 +356,119 @@ pub fn CommitCoordinator.build_next_batch(
         coord.pending_plans = rest
     }
 
-    let batch: Vec<marrow.cyto_core.CommitPlan> = []
+    build_batch_from_taken(coord, taken, now_ms, include_all_deferred, sweep_unrelated_deferred)
+}
 
-    // 1. Strict causal barrier: flush deferred pi.live BEFORE any durable plan touching the same conv.
-    for i in 0..taken.len() {
-        let plan = taken[i].clone()
-        for c_idx in 0..plan.touched_convs.len() {
-            let cid = plan.touched_convs[c_idx]
-            if coord.deferred_live.remove(cid) is .Some(upd) {
-                batch.push(make_live_plan(move upd, coord.last_seq))
-                coord.causal_flushes += 1u64
-            }
-        }
-        batch.push(move plan)
-    }
-
-    // 2. Sweep any remaining deferred pi.live entries that are due (or all on close/flush_all).
-    let due_convs: Vec<marrow.cyto_core.ConversationId> = []
+/// Returns the due deferred `pi.live` plans WITHOUT removing them from the
+/// coordinator. Callers must confirm committed conversations via
+/// `confirm_deferred_plans` only after storage acknowledgement so failed or
+/// backpressured flushes never lose buffered updates.
+pub fn CommitCoordinator.due_deferred_plans(
+    coord: CommitCoordinator,
+    now_ms: i64,
+    include_all: bool
+) -> Vec<(marrow.cyto_core.ConversationId, marrow.cyto_core.CommitPlan)> {
+    let out: Vec<(marrow.cyto_core.ConversationId, marrow.cyto_core.CommitPlan)> = []
     coord.deferred_live.for_each { cid, upd =>
         let age_ms = now_ms - upd.first_staged_ms
         let expired = age_ms >= 0 && age_ms.to_u64() >= upd.within_ms
-        if include_all_deferred || expired || upd.byte_len >= coord.max_live_bytes {
-            due_convs.push(cid)
+        if include_all || expired || upd.byte_len >= coord.max_live_bytes {
+            out.push((cid, make_live_plan(upd.clone(), coord.last_seq)))
         }
     }
-    for i in 0..due_convs.len() {
-        if coord.deferred_live.remove(due_convs[i]) is .Some(upd) {
-            batch.push(make_live_plan(move upd, coord.last_seq))
-        }
-    }
+    out
+}
 
-    batch
+/// Returns the buffered deferred `pi.live` plan for a single conversation
+/// WITHOUT removing it from the coordinator.
+priv fn deferred_plan_for(
+    coord: CommitCoordinator,
+    cid: marrow.cyto_core.ConversationId
+) -> Option<marrow.cyto_core.CommitPlan> {
+    coord.deferred_live.lookup(cid).map { move upd => make_live_plan(upd, coord.last_seq) }
+}
+
+/// Removes only the deferred updates whose plans were durably committed.
+pub fn CommitCoordinator.confirm_deferred_plans(
+    mut coord: CommitCoordinator,
+    convs: Vec<marrow.cyto_core.ConversationId>
+) -> () {
+    for i in 0..convs.len() {
+        let _ = coord.deferred_live.remove(convs[i])
+    }
+}
+
+/// Queues post-commit watch events produced by coordinator-owned grouped
+/// flushes; sessions drain these into active watches on poll.
+pub fn CommitCoordinator.queue_watch_events(
+    mut coord: CommitCoordinator,
+    events: Vec<SessionEvent>
+) -> () {
+    for i in 0..events.len() {
+        coord.pending_watch_events.push(events[i].clone())
+    }
+}
+
+pub fn CommitCoordinator.take_pending_watch_events(mut coord: CommitCoordinator) -> Vec<SessionEvent> {
+    let out = coord.pending_watch_events.clone()
+    coord.pending_watch_events = []
+    out
+}
+
+priv fn rebind_env_cwd(coord: CommitCoordinator, cwd: str) -> NodeExecutionEnv {
+    let prev = coord.env.clone()
+    let next = NodeExecutionEnv.with_shell(cwd, prev.shell_path.clone())
+    next.shell_env = prev.shell_env.clone()
+    next.spill_dir = prev.spill_dir.clone()
+    next.temp_root = prev.temp_root.clone()
+    next.active_pgids = prev.active_pgids.clone()
+    move next
+}
+
+/// Rebinds the coordinator execution environment to a conversation working directory.
+/// Validates via `std.sys.Fs.resolve` + `stat_follow_os` that the path resolves to a
+/// directory; preserves shell/spill configuration and refuses aborted contexts.
+pub fn CommitCoordinator.bind_execution_cwd(
+    mut coord: CommitCoordinator,
+    cwd: str,
+    ctx: EnvContext
+) -> Result<(), RuntimeError>
+    needs { std.sys.Fs }
+{
+    if ctx.is_aborted() { return .Ok(()) }
+    if cwd.is_empty() {
+        return .Err(.InvalidState { msg: "execution cwd is empty" })
+    }
+    let resolved = match try std.sys.Fs.resolve(cwd) {
+        .Ok(p) => p
+        .Err(e) => return .Err(.InvalidState { msg: "invalid execution cwd '${cwd}': ${e.kind}" })
+    }
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved)) {
+        .Ok(st) => {
+            if st.kind != .Dir {
+                return .Err(.InvalidState { msg: "execution cwd is not a directory: ${resolved}" })
+            }
+        }
+        .Err(e) => return .Err(.InvalidState { msg: "cannot stat execution cwd '${cwd}': ${e.kind}" })
+    }
+    let next = rebind_env_cwd(coord, resolved)
+    coord.env = move next
+    coord.env_ctx = EnvContext.background()
+    .Ok(())
+}
+
+/// Resets the execution environment to the clean default working directory,
+/// preserving shell/spill configuration so a conversation without `cwd` never
+/// inherits a previous conversation's directory.
+pub fn CommitCoordinator.reset_execution_cwd(mut coord: CommitCoordinator) -> () {
+    let next = rebind_env_cwd(coord, ".")
+    coord.env = move next
+    coord.env_ctx = EnvContext.background()
+}
+
+/// Marks the coordinator execution context as aborted with `reason`.
+pub fn CommitCoordinator.abort_execution_context(mut coord: CommitCoordinator, reason: str) -> () {
+    coord.env_ctx.abort(reason)
 }
 
 /// Restores an uncommitted batch back to the front of `pending_plans` if a retryable error aborts flush.
@@ -320,11 +483,105 @@ priv fn restore_plans_front(mut coord: CommitCoordinator, plans: Vec<marrow.cyto
     coord.pending_plans = combined
 }
 
-/// Flushes one group-commit batch (up to 64 queued plans + causal/due deferred `pi.live` updates)
-/// against the `DurableStore` service, retrying transient `Busy` cleanly and enforcing fencing.
-pub fn CommitCoordinator.flush_batch(
+priv fn is_deferred_live_stale(
+    snap: marrow.cyto_core.SnapshotView,
+    upd: DeferredLiveUpdate
+) -> bool {
+    snap.documents.lookup(upd.doc_id) is .Some(stored) && stored.retired_at.is_some()
+}
+
+/// Drops any buffered deferred `pi.live` updates among `convs` whose exact
+/// `doc_id` is already persisted and retired so a permanently retired update
+/// can never poison commits or trap a retry loop. Unpersisted creates are kept
+/// even when another `pi.live` document is currently active.
+priv fn prune_stale_deferred_live(
     mut coord: CommitCoordinator,
-    now_ms: i64
+    convs: Vec<marrow.cyto_core.ConversationId>
+) -> bool
+    needs { marrow.cyto_store.DurableStore }
+{
+    if convs.is_empty() { return false }
+    let .Ok(snap) = try marrow.cyto_store.DurableStore.snapshot() else { return false }
+    let removed = false
+    for i in 0..convs.len() {
+        let cid = convs[i]
+        if coord.deferred_live.lookup(cid) is .Some(upd) && is_deferred_live_stale(snap, upd) {
+            let _ = coord.deferred_live.remove(cid)
+            removed = true
+        }
+    }
+    removed
+}
+
+priv fn execute_prepared_batch(
+    mut coord: CommitCoordinator,
+    mut prepared: PreparedBatch,
+    now_ms: i64,
+    include_all_deferred: bool,
+    sweep_unrelated_deferred: bool
+) -> Option<marrow.cyto_store.BatchCommitResult>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    if prepared.plans.is_empty() {
+        return .None
+    }
+    let attempt: u32 = 0u32
+    loop {
+        let req = marrow.cyto_store.BatchCommitRequest {
+            fence_token: coord.fence_token
+            owner_id: coord.owner_id.clone()
+            now_ms
+            lease_ttl_ms: coord.lease_ttl_ms
+            plans: prepared.plans.clone()
+        }
+        let outcome = try commit_checked(req)
+        match outcome {
+            .Ok(res) => {
+                coord.last_seq = res.new_seq
+                coord.total_batches_committed += 1u64
+                coord.total_plans_committed += prepared.plans.len()
+                coord.causal_flushes += prepared.causal_count
+                coord.confirm_deferred_plans(prepared.deferred_convs)
+                return .Some(res.clone())
+            }
+            .Err(.Busy) => {
+                if attempt >= coord.max_busy_retries {
+                    restore_plans_front(mut coord, prepared.taken_durable)
+                    fail .BusyExhausted { retries: attempt }
+                }
+                attempt += 1u32
+                coord.busy_retries_performed += 1u64
+            }
+            .Err(.Fenced { expected }) => {
+                coord.fenced = true
+                fail .Fenced { expected }
+            }
+            .Err(.InvalidRequest { msg }) if msg == STALE_TRANSITION => {
+                if prune_stale_deferred_live(mut coord, prepared.deferred_convs.clone()) {
+                    prepared = build_batch_from_taken(
+                        coord, prepared.taken_durable.clone(), now_ms, include_all_deferred, sweep_unrelated_deferred
+                    )
+                    if prepared.plans.is_empty() {
+                        return .None
+                    }
+                    attempt = 0u32
+                    continue
+                }
+                fail .InvalidState { msg }
+            }
+            .Err(other) => {
+                restore_plans_front(mut coord, prepared.taken_durable)
+                fail .Store { err: other.clone() }
+            }
+        }
+    }
+}
+
+priv fn flush_batch_inner(
+    mut coord: CommitCoordinator,
+    now_ms: i64,
+    sweep_unrelated_deferred: bool
 ) -> Option<marrow.cyto_store.BatchCommitResult>
     needs { marrow.cyto_store.DurableStore }
     fails { RuntimeError }
@@ -335,50 +592,24 @@ pub fn CommitCoordinator.flush_batch(
     if coord.fenced {
         fail .Fenced { expected: coord.fence_token }
     }
-    let batch = coord.build_next_batch(now_ms, false)
-    if batch.is_empty() {
-        return .None
-    }
-    let plan_count = batch.len()
-    let attempt: u32 = 0u32
-    loop {
-        let req = marrow.cyto_store.BatchCommitRequest {
-            fence_token: coord.fence_token
-            owner_id: coord.owner_id.clone()
-            now_ms
-            lease_ttl_ms: coord.lease_ttl_ms
-            plans: batch.clone()
-        }
-        let outcome = try commit_checked(req)
-        match outcome {
-            .Ok(res) => {
-                coord.last_seq = res.new_seq
-                coord.total_batches_committed += 1u64
-                coord.total_plans_committed += plan_count
-                return .Some(res.clone())
-            }
-            .Err(.Busy) => {
-                if attempt >= coord.max_busy_retries {
-                    restore_plans_front(mut coord, batch)
-                    fail .BusyExhausted { retries: attempt }
-                }
-                attempt += 1u32
-                coord.busy_retries_performed += 1u64
-            }
-            .Err(.Fenced { expected }) => {
-                coord.fenced = true
-                fail .Fenced { expected }
-            }
-            .Err(.InvalidRequest { msg }) if msg == STALE_TRANSITION => fail .InvalidState { msg }
-            .Err(other) => {
-                restore_plans_front(mut coord, batch)
-                fail .Store { err: other.clone() }
-            }
-        }
-    }
+    let prepared = prepare_next_batch(mut coord, now_ms, false, sweep_unrelated_deferred)
+    execute_prepared_batch(mut coord, mut prepared, now_ms, false, sweep_unrelated_deferred)?
 }
 
-/// Commits a single `CommitPlan` immediately (honoring strict causal `pi.live` barrier).
+/// Flushes one group-commit batch (up to 64 queued plans + causal/due deferred `pi.live` updates)
+/// against the `DurableStore` service, retrying transient `Busy` cleanly and enforcing fencing.
+pub fn CommitCoordinator.flush_batch(
+    mut coord: CommitCoordinator,
+    now_ms: i64
+) -> Option<marrow.cyto_store.BatchCommitResult>
+    needs { marrow.cyto_store.DurableStore }
+    fails { RuntimeError }
+{
+    flush_batch_inner(mut coord, now_ms, true)?
+}
+
+/// Commits a single `CommitPlan` immediately (honoring strict causal `pi.live` barrier)
+/// without sweeping unrelated conversations' deferred `pi.live` updates.
 pub fn CommitCoordinator.commit_one(
     mut coord: CommitCoordinator,
     plan: marrow.cyto_core.CommitPlan,
@@ -388,7 +619,7 @@ pub fn CommitCoordinator.commit_one(
     fails { RuntimeError }
 {
     coord.enqueue(plan)?
-    coord.flush_batch(now_ms)?
+    flush_batch_inner(mut coord, now_ms, false)?
 }
 
 /// Flushes ALL queued durable plans AND all remaining deferred `pi.live` updates in <=64-plan batches.
@@ -408,45 +639,10 @@ pub fn CommitCoordinator.flush_all(
     let results: Vec<marrow.cyto_store.BatchCommitResult> = []
     while !coord.pending_plans.is_empty() || !coord.deferred_live.is_empty() {
         let include_all = coord.pending_plans.len() <= coord.max_batch_size
-        let batch = coord.build_next_batch(now_ms, include_all)
-        if batch.is_empty() { break }
-        let plan_count = batch.len()
-        let attempt: u32 = 0u32
-        loop {
-            let req = marrow.cyto_store.BatchCommitRequest {
-                fence_token: coord.fence_token
-                owner_id: coord.owner_id.clone()
-                now_ms
-                lease_ttl_ms: coord.lease_ttl_ms
-                plans: batch.clone()
-            }
-            let outcome = try commit_checked(req)
-            match outcome {
-                .Ok(res) => {
-                    coord.last_seq = res.new_seq
-                    coord.total_batches_committed += 1u64
-                    coord.total_plans_committed += plan_count
-                    results.push(res.clone())
-                    break
-                }
-                .Err(.Busy) => {
-                    if attempt >= coord.max_busy_retries {
-                        restore_plans_front(mut coord, batch)
-                        fail .BusyExhausted { retries: attempt }
-                    }
-                    attempt += 1u32
-                    coord.busy_retries_performed += 1u64
-                }
-                .Err(.Fenced { expected }) => {
-                    coord.fenced = true
-                    fail .Fenced { expected }
-                }
-                .Err(.InvalidRequest { msg }) if msg == STALE_TRANSITION => fail .InvalidState { msg }
-                .Err(other) => {
-                    restore_plans_front(mut coord, batch)
-                    fail .Store { err: other.clone() }
-                }
-            }
+        let prepared = prepare_next_batch(mut coord, now_ms, include_all, true)
+        if prepared.plans.is_empty() { break }
+        if execute_prepared_batch(mut coord, mut prepared, now_ms, include_all, true)? is .Some(res) {
+            results.push(res)
         }
     }
     results
@@ -514,7 +710,8 @@ pub fn CommitCoordinator.flush_batch_vm(
     if coord.fenced {
         fail .Fenced { expected: coord.fence_token }
     }
-    let batch = coord.build_next_batch(now_ms, false)
+    let prepared = prepare_next_batch(mut coord, now_ms, false, true)
+    let batch = prepared.plans
     if batch.is_empty() {
         return .None
     }
@@ -534,11 +731,13 @@ pub fn CommitCoordinator.flush_batch_vm(
                 coord.last_seq = res.new_seq
                 coord.total_batches_committed += 1u64
                 coord.total_plans_committed += plan_count
+                coord.causal_flushes += prepared.causal_count
+                coord.confirm_deferred_plans(prepared.deferred_convs)
                 return .Some(res.clone())
             }
             .Err(.Busy) => {
                 if attempt >= coord.max_busy_retries {
-                    restore_plans_front(mut coord, batch)
+                    restore_plans_front(mut coord, prepared.taken_durable)
                     fail .BusyExhausted { retries: attempt }
                 }
                 attempt += 1u32
@@ -549,7 +748,7 @@ pub fn CommitCoordinator.flush_batch_vm(
                 fail .Fenced { expected }
             }
             .Err(other) => {
-                restore_plans_front(mut coord, batch)
+                restore_plans_front(mut coord, prepared.taken_durable)
                 fail .Store { err: other.clone() }
             }
         }
