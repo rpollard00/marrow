@@ -1,6 +1,7 @@
 namespace marrow.ribod
 
-priv fn web_file_entry(path: str) -> Option<str> needs { std.sys.Fs } {
+priv fn web_file_entry(raw_path: str) -> Option<str> needs { std.sys.Fs, marrow.ribo_client.PosixNet } {
+    let path = marrow.ribo_client.resolve_realpath_strict(raw_path) ?? return .None
     let st = (try std.sys.Fs.stat(path)).ok() ?? return .None
     let parts = path.split("/")
     let name = parts[parts.len() - 1u64]
@@ -32,13 +33,75 @@ priv fn web_file_values(contract: str, params: str, store: marrow.ribo_chord.Cho
         let entry = web_file_entry(path) ?? return .Some(["{\"kind\":\"failed\",\"details\":\"File unavailable\"}"])
         return .Some(["{\"kind\":\"found\",\"entry\":$entry}"])
     }
-    let .Ok(files) = folder_entries(path, .Use, ht_json_bool(params, "folders") ?? false, ht_json_bool(params, "hidden") ?? false) else {
-        return .Some([EMPTY_ROAM_LIST, "{\"kind\":\"failed\",\"details\":\"Folder unavailable\"}"])
+    .None
+}
+
+priv const WEB_FOLDER_MAX_ROWS: u64 = 10_000u64
+priv const WEB_FOLDER_MAX_HOLDS: u64 = 64u64
+priv const WEB_FOLDER_TTL_NS: u64 = 300_000_000_000u64
+priv const WEB_FOLDER_EXPIRED: str = "Folder listing expired. Refresh to read it again"
+
+priv fn web_folder_limit_rows(mut state: marrow.ribo_client.FolderListingState) {
+    if state.all_rows.len() > WEB_FOLDER_MAX_ROWS {
+        state.all_rows = state.all_rows.slice(0u64, WEB_FOLDER_MAX_ROWS)
+        state.status = .Read { count: WEB_FOLDER_MAX_ROWS }
+    }
+}
+
+priv fn web_folder_refresh(mut state: marrow.ribo_client.FolderListingState)
+    needs { marrow.ribo_client.PosixNet, std.sys.Fs } {
+    // Restore the partial final page's budget so Refresh can show newly added rows.
+    let page = marrow.ribo_client.FILES_PAGE
+    let visible = std.num.max(state.visible, page)
+    let remainder = visible % page
+    state.visible = if remainder == 0u64 { visible } else { std.u64.saturating_add(visible, page - remainder) }
+    state.refresh(.Use)
+    web_folder_limit_rows(mut state)
+}
+
+priv fn web_folder_open(params: str, now: u64) -> Option<WebList>
+    needs { marrow.ribo_client.PosixNet, std.sys.Fs } {
+    if json_opt_str_field(params, "machine") != .Some("local") { return .None }
+    let path = json_opt_str_field(params, "path") ?? return .None
+    if !path.starts_with("/") { return .None }
+    let state = marrow.ribo_client.FolderListingState.new(path, ht_json_bool(params, "folders") ?? false, ht_json_bool(params, "hidden") ?? false)
+    web_folder_refresh(mut state)
+    .Some(.Folder(move state, std.u64.saturating_add(now, WEB_FOLDER_TTL_NS)))
+}
+
+priv fn web_folder_slot_available(sess: ChordSession) -> bool {
+    let count = 0u64
+    for hold in sess.holds {
+        if hold.contract_type == "pi.files.folder" { count += 1u64 }
+        if count >= WEB_FOLDER_MAX_HOLDS { return false }
+    }
+    true
+}
+
+priv fn expire_web_folder_snapshots(mut sess: ChordSession, now: u64) -> bool {
+    let expired = false
+    for hold in mut sess.holds {
+        if hold.list is .Some(.Folder(_, deadline)) && deadline <= now {
+            hold.list = .None
+            expired = true
+        }
+    }
+    expired
+}
+
+priv fn web_folder_values(list: Option<WebList>) -> Vec<str> {
+    let .Some(.Folder(state, _)) = list else {
+        return [EMPTY_ROAM_LIST, "{\"kind\":\"failed\",\"details\":${std.json.encode(WEB_FOLDER_EXPIRED)},\"message\":{\"key\":\"expired\",\"params\":[]}}"]
+    }
+    let page = state.snapshot()
+    let status = match page.status {
+        .Read { count } => "{\"kind\":\"read\",\"count\":$count}",
+        .Failed { key, details } => "{\"kind\":\"failed\",\"details\":${std.json.encode(details)},\"message\":{\"key\":${std.json.encode(key)},\"params\":[]}}",
     }
     let w = std.json.Writer.new()
     w.object { mut w =>
         w.field_array("rows") { mut a =>
-            for file in files {
+            for file in page.rows {
                 a.object { mut item =>
                     item.field_str("name", file.name)
                     item.field_str("path", file.path)
@@ -55,14 +118,40 @@ priv fn web_file_values(contract: str, params: str, store: marrow.ribo_chord.Cho
                 }
             }
         }
-        w.field_bool("moreAfter", false)
+        w.field_bool("moreAfter", page.more_after)
     }
-    .Some([w.finish(), "{\"kind\":\"read\",\"count\":${files.len()}}"])
+    [w.finish(), status]
+}
+
+priv fn web_folder_call(mut list: Option<WebList>, params: str, call: u64, method: u64, now: u64) -> marrow.ribo_chord.WireFrame
+    needs { marrow.ribo_client.PosixNet, std.sys.Fs }
+{
+    if method > 1u64 { return web_failure(call, "Unsupported folder method") }
+    if method == 0u64 {
+        // Let the session sweep publish the expired state to watchers.
+        let .Some(.Folder(_, deadline)) = list else { return web_failure(call, WEB_FOLDER_EXPIRED) }
+        if deadline <= now { return web_failure(call, WEB_FOLDER_EXPIRED) }
+    }
+    let prior = std.mem.replace(mut list, .None)
+    if prior is .Some(.Folder(state, deadline)) && deadline > now {
+        let expires = deadline
+        if method == 0u64 {
+            state.visible = std.num.min(state.all_rows.len(), std.u64.saturating_add(state.visible, marrow.ribo_client.FILES_PAGE))
+        } else {
+            web_folder_refresh(mut state)
+            expires = std.u64.saturating_add(now, WEB_FOLDER_TTL_NS)
+        }
+        list = .Some(.Folder(move state, expires))
+        return web_result(call, "null")
+    }
+    list = web_folder_open(params, now)
+    if list.is_none() { return web_failure(call, "Folder listing unavailable") }
+    web_result(call, "null")
 }
 
 priv fn web_file_call(contract: str, params: str, call: u64, method: u64, body: str) -> marrow.ribo_chord.WireFrame needs { marrow.ribo_client.PosixNet, std.sys.Fs } {
     if json_opt_str_field(params, "machine") != .Some("local") { return web_failure(call, "Machine unavailable") }
-    if contract == "pi.files.file" && method == 0u64 || contract == "pi.files.folder" && method <= 1u64 {
+    if contract == "pi.files.file" && method == 0u64 {
         return web_result(call, "null")
     }
     if contract != "pi.files.files" { return web_failure(call, "Unsupported file method") }
@@ -92,8 +181,7 @@ priv fn web_file_call(contract: str, params: str, call: u64, method: u64, body: 
         let entry = web_file_entry(std.path.join(path, name)) ?? return web_result(call, "{\"kind\":\"absent\"}")
         return web_result(call, "{\"kind\":\"present\",\"entry\":$entry}")
     }
-    if method == 4u64 || method == 6u64 {
-        if method == 6u64 && (try std.sys.Fs.make_dir_all(path)).is_err() { return web_failure(call, "Cannot create folder") }
+    if method == 4u64 {
         let .Ok(dir) = try web_folder(path) else { return web_failure(call, "Folder unavailable") }
         return web_result(call, std.json.encode(dir))
     }
@@ -101,19 +189,20 @@ priv fn web_file_call(contract: str, params: str, call: u64, method: u64, body: 
         let entry = web_file_entry(path) ?? return web_failure(call, "File unavailable")
         return web_result(call, entry)
     }
-    if method == 7u64 {
-        let current = ""
-        let missing: Vec<str> = []
-        for part in std.path.normalize(path).split("/") {
-            if part.is_empty() { continue }
-            current.push("/$part")
-            if (try std.sys.Fs.stat(current)) is .Ok(st) {
-                if st.kind != .Dir { return web_failure(call, "A file blocks this folder") }
-            } else { missing.push(part.clone()) }
+    if method == 6u64 {
+        return match marrow.ribo_client.make_folder_at(path, .Use) {
+            .Ok(dir) => web_result(call, std.json.encode(dir))
+            .Err(e) => web_failure(call, e.message)
         }
-        return web_result(call, "{\"missing\":${std.json.encode(missing)}}")
+    }
+    if method == 7u64 {
+        return match marrow.ribo_client.nearest_folder_missing(path, .Use) {
+            .Ok(missing) => web_result(call, "{\"missing\":${std.json.encode(missing)}}")
+            .Err(e) => web_failure(call, e.message)
+        }
     }
     if method == 9u64 {
+        let path = marrow.ribo_client.resolve_realpath_strict(path) ?? return web_failure(call, "File unavailable")
         let .Ok(st) = try std.sys.Fs.stat(path) else { return web_failure(call, "File unavailable") }
         if st.kind == .Dir { return web_failure(call, "Cannot read folder as file") }
         if st.len <= 4194304u64 {
