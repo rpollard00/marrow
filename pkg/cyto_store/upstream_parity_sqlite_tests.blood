@@ -1,0 +1,123 @@
+namespace marrow.cyto_store
+
+test "parity(durable): [sqlite-migrations.test.ts] [#23829] creates the current schema and can be applied repeatedly" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("csmig")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "store.db")
+        let store = SqliteDurableStore.open_migrated(path, "", 1000)?
+        defer SqliteDurableStore.close(move store)
+
+        let again = store.migrate_schema(2000)?
+        assert again.initial_version == CURRENT_SCHEMA_VERSION
+        assert again.final_version == CURRENT_SCHEMA_VERSION
+        assert again.migrations_applied == 0u32
+
+        let db = marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_ONLY)?
+        defer marrow.cyto_sqlite.Db.close(move db)
+        assert r3_sql_i64(db, "SELECT MAX(version) FROM durable_schema;") == .Some(CURRENT_SCHEMA_VERSION.to_i64())
+        assert r3_sql_i64(db, "SELECT COUNT(*) FROM durable_schema;") == .Some(CURRENT_SCHEMA_VERSION.to_i64())
+        assert r3_sql_i64(db, "SELECT next_id FROM durable_metadata WHERE singleton = 1;") == .Some(2)
+        // Marrow stores the last committed sequence. Pi stores the next one to issue.
+        assert r3_sql_i64(db, "SELECT next_seq FROM durable_metadata WHERE singleton = 1;") == .Some(0)
+        assert r3_sql_i64(db, "SELECT COUNT(*) FROM pragma_table_list WHERE schema = 'main' AND strict = 1;") == .Some(14)
+    }
+}
+
+test "parity(durable): [sqlite-storage.test.ts] [#23837] rejects an invalid prefix before creating the database" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("cspre")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let nested = std.path.join(tmp.path(), "nested")
+
+        assert (try SqliteSchema.with_prefix("bad-prefix")).is_err()
+        assert (try SqliteSchema.with_prefix("1starts_digit")).is_err()
+        assert (try SqliteSchema.with_prefix("drop;table")).is_err()
+
+        let path = std.path.join(nested, "store.db")
+        match try SqliteDurableStore.open_migrated(path, "bad-prefix", 1000) {
+            .Ok(store) => { SqliteDurableStore.close(move store); assert false }
+            .Err(e) => assert e is .InvalidPrefix { prefix: "bad-prefix" }
+        }
+        assert !std.sys.Fs.exists(nested)?
+
+        // An existing parent also permits detecting a database created before validation.
+        let local_path = std.path.join(tmp.path(), "store.db")
+        match try SqliteDurableStore.open_migrated(local_path, "bad-prefix", 1000) {
+            .Ok(store) => { SqliteDurableStore.close(move store); assert false }
+            .Err(e) => assert e is .InvalidPrefix { prefix: "bad-prefix" }
+        }
+        assert !std.sys.Fs.exists(local_path)?
+    }
+}
+
+test "parity(durable): [sqlite-storage.test.ts] [#23841] rolls SQL rows and sequence allocation back as one transaction" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("csroll")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "store.db")
+        let store = SqliteDurableStore.open_migrated(path, "", 1000)?
+        defer SqliteDurableStore.close(move store)
+        let db = marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_WRITE)?
+        defer marrow.cyto_sqlite.Db.close(move db)
+        let fence = store.acquire_lease("writer", 1000, 30_000)?
+        store.attach_batch_host()?
+        let root = store.commit_batches([[.Conversation { conv: r3_conv(1) }]], fence, "writer", 1001, 30_000)?
+        assert root is .Stored { stored: 1, seqs } && seqs == [marrow.cyto_core.CommitSeq.new(1)]
+        let entry_id = store.mint_id("entry")?
+        let task_id = store.mint_id("task")?
+
+        // Blood JSON cannot contain a circular value. Fail a real SQLite
+        // statement after both rows and the new sequence have been written.
+        db.exec("CREATE TRIGGER reject_batch AFTER UPDATE OF next_seq ON durable_metadata
+            WHEN NEW.next_seq = 2 AND EXISTS (SELECT 1 FROM entries WHERE id = $entry_id)
+                AND EXISTS (SELECT 1 FROM tasks WHERE id = $task_id)
+            BEGIN SELECT RAISE(ABORT, 'reject staged batch'); END;")?
+        let failed = try store.commit_batches(
+            [[r3_entry(entry_id, 1, "note", .None, "{}"), .Task { task: lsp_task(task_id, .Pending) }]],
+            fence, "writer", 1002, 30_000
+        )
+        assert failed is .Err(.InvalidRequest { msg }) && msg.contains("reject staged batch")
+        assert store.get_entry(marrow.cyto_core.RecordId.new(entry_id))?.is_none()
+        assert store.snapshot()?.tasks.lookup(marrow.cyto_core.TaskId.new(task_id)).is_none()
+        assert r3_sql_i64(db, "SELECT COUNT(*) FROM entries;") == .Some(0)
+        assert r3_sql_i64(db, "SELECT COUNT(*) FROM tasks;") == .Some(0)
+        assert r3_sql_i64(db, "SELECT COUNT(*) FROM record_ids WHERE id IN ($entry_id, $task_id);") == .Some(0)
+        assert r3_sql_i64(db, "SELECT next_seq FROM durable_metadata WHERE singleton = 1;") == .Some(1)
+
+        let committed_id = store.mint_id("entry")?
+        let committed = store.commit_batches([[r3_entry(committed_id, 1, "note", .None, "{}")]],
+            fence, "writer", 1003, 30_000)?
+        assert committed is .Stored { stored: 1, seqs } && seqs == [marrow.cyto_core.CommitSeq.new(2)]
+        assert r3_sql_i64(db, "SELECT COUNT(*) FROM entries;") == .Some(1)
+        assert r3_sql_i64(db, "SELECT next_seq FROM durable_metadata WHERE singleton = 1;") == .Some(2)
+    }
+}
+
+test "JSONL export keeps rows and sequence in one WAL snapshot across independent handles" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("csexp")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = std.path.join(tmp.path(), "store.db")
+        let reader = SqliteDurableStore.open_migrated(path, "", 1000)?
+        defer SqliteDurableStore.close(move reader)
+        let writer = SqliteDurableStore.open_migrated(path, "", 1000)?
+        defer SqliteDurableStore.close(move writer)
+        let fence = writer.acquire_lease("writer", 1000, 30_000)?
+        let _ = writer.commit_batches([[.Conversation { conv: r3_conv(1) }]], fence, "writer", 1001, 30_000)?
+
+        let written = false
+        let before = capture_export(reader) {
+            let result = try writer.commit_batches([[r3_entry(2, 1, "concurrent", .None, "{}")]],
+                fence, "writer", 1002, 30_000)
+            written = result is .Ok(.Stored { stored: 1, .. })
+        }?
+        assert written
+        assert before.last_seq == 1
+        assert !before.jsonl.contains("concurrent")
+
+        let after = reader.begin_export_session()?
+        assert after.last_seq == 2
+        assert reader.finish_export_session(move after).contains("concurrent")
+    }
+}
