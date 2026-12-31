@@ -257,12 +257,48 @@ priv fn check_guard(db: marrow.cyto_sqlite.Db, guard: SeriesGuard) -> Option<str
     }
 }
 
+struct CommitBatchProgress {
+    next_id: i64 = FIRST_ID
+    step_next_ids: Vec<i64> = []
+    step_refused: bool = false
+    seq_overflow: bool = false
+}
+
+priv fn rollback_batch(db: marrow.cyto_sqlite.Db) needs { marrow.cyto_sqlite.SqlSys } fails { ChordError } {
+    // A trigger can roll back SQLite's transaction before returning the error.
+    if db.in_transaction() {
+        match try db.try_rollback() {
+            .Ok(_) => {}
+            .Err(e) => fail map_sql_err(e)
+        }
+    }
+}
+
+priv fn step_write(st: marrow.cyto_sqlite.Stmt) needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    if st.step()? != .Done {
+        fail .Sqlite { code: marrow.cyto_sqlite.SQLITE_ROW, msg: "Chord write unexpectedly returned a row" }
+    }
+}
+
 /// Executes a `commitSeries` atomically in a single `BEGIN IMMEDIATE ... COMMIT` transaction.
 /// - Empty-write commits consume no `seq`.
 /// - Logical guard failure stops the series, commits all earlier commits, and returns `.Refused`.
 /// - SQL/optimistic concurrency error rolls back the entire series without advancing lockstep counters.
 /// - In-memory `store.last_seq` and `store.next_id` update strictly post-`COMMIT`.
 pub fn ChordStore.commit_series(mut store: ChordStore, commits: [SeriesCommit]) -> CommitSeriesOutcome
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ChordError }
+{
+    let progress = CommitBatchProgress {}
+    store.write_commit_batch(commits, [], mut progress)?
+}
+
+// The daemon's series and the store queue share the same writer lock,
+// metadata checks and write ordering. Only the queue supplies ID reservations
+// and decides whether a rolled-back write should run again on its own.
+fn ChordStore.write_commit_batch(
+    mut store: ChordStore, commits: [SeriesCommit], raises: [Option<i64>], mut progress: CommitBatchProgress
+) -> CommitSeriesOutcome
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ChordError }
 {
@@ -290,10 +326,14 @@ pub fn ChordStore.commit_series(mut store: ChordStore, commits: [SeriesCommit]) 
     // when this handle is ahead of the last committed database value.
     if cur_next_id < store.next_id { cur_next_id = store.next_id }
     if cur_seq > MAX_SAFE_INTEGER.to_i64() - non_empty {
-        store.db.rollback()
+        match try store.db.try_rollback() {
+            .Ok(_) => {}
+            .Err(e) => fail map_sql_err(e)
+        }
+        progress.seq_overflow = true
         fail .Storage { msg: "commitSeries seq overflow" }
     }
-    let any_written = false
+    let update_meta = false
     let stored: Vec<StoredCommit> = []
     let refused_info: Option<(u64, str)> = .None
 
@@ -301,7 +341,9 @@ pub fn ChordStore.commit_series(mut store: ChordStore, commits: [SeriesCommit]) 
         let g = match try check_guard(store.db, commits[ci].guard) {
             .Ok(opt) => opt
             .Err(e) => {
-                store.db.rollback()
+                rollback_batch(store.db)?
+                progress.next_id = cur_next_id
+                progress.step_refused = commits[ci].guard is .CheckSqlError { .. }
                 fail e
             }
         }
@@ -310,14 +352,20 @@ pub fn ChordStore.commit_series(mut store: ChordStore, commits: [SeriesCommit]) 
             break
         }
 
+        if ci < raises.len() && raises[ci] is .Some(id) && id >= cur_next_id {
+            cur_next_id = std.num.min(id, MAX_SAFE_INTEGER.to_i64() - 1i64) + 1i64
+            update_meta = true
+        }
+        progress.next_id = cur_next_id
         let ws = commits[ci].writes.view_of()
         if ws.is_empty() {
+            if !raises.is_empty() { progress.step_next_ids.push(cur_next_id) }
             stored.push(StoredCommit { commit_index: ci, seq: cur_seq, created_ids: [] })
             continue
         }
 
         cur_seq += 1
-        any_written = true
+        update_meta = true
         let created_ids: Vec<i64> = []
         let outbox_tags: Vec<str> = []
 
@@ -332,7 +380,10 @@ pub fn ChordStore.commit_series(mut store: ChordStore, commits: [SeriesCommit]) 
                 }
                 if order != phase { continue }
                 if (try execute_write(store.db, cur_seq, mut cur_next_id, ws[wi], mut created_ids, mut outbox_tags)) is .Err(e) {
-                    store.db.rollback()
+                    rollback_batch(store.db)?
+                    progress.next_id = cur_next_id
+                    progress.step_refused = e is .ConcurrencyConflict { .. } || e is .NotFound { .. }
+                        || e is .Storage { msg: "commitSeries document id overflow" }
                     fail e
                 }
             }
@@ -353,32 +404,33 @@ pub fn ChordStore.commit_series(mut store: ChordStore, commits: [SeriesCommit]) 
                 st.bind_i64(2, OUTBOX_FORMAT)?
                 st.bind_i64(3, cur_next_id)?
                 st.bind_text(4, writes_json)?
-                let _ = st.step()?
+                step_write(st)?
             }
             match ob_res {
                 .Ok(_) => {}
                 .Err(e) => {
-                    store.db.rollback()
+                    rollback_batch(store.db)?
                     fail map_sql_err(e)
                 }
             }
         }
 
+        if !raises.is_empty() { progress.step_next_ids.push(cur_next_id) }
         stored.push(StoredCommit { commit_index: ci, seq: cur_seq, created_ids: move created_ids })
     }
 
-    if any_written {
+    if update_meta {
         let meta_res = try {
             let st = store.db.prepare("UPDATE chord_meta SET last_seq = ?1, next_id = ?2 WHERE singleton = 1;")?
             defer st.finalize()
             st.bind_i64(1, cur_seq)?
             st.bind_i64(2, cur_next_id)?
-            let _ = st.step()?
+            step_write(st)?
         }
         match meta_res {
             .Ok(_) => {}
             .Err(e) => {
-                store.db.rollback()
+                rollback_batch(store.db)?
                 fail map_sql_err(e)
             }
         }
@@ -426,7 +478,7 @@ priv fn execute_write(
                 defer st.finalize()
                 st.bind_text(1, name)?
                 st.bind_text(2, definition_json)?
-                let _ = st.step()?
+                step_write(st)?
             }
             match r {
                 .Ok(_) => outbox_tags.push("table:$name")
@@ -458,7 +510,7 @@ priv fn execute_write(
                     .Some(h) => ins.bind_text(10, h)?
                     .None => ins.bind_null(10)?
                 }
-                let _ = ins.step()?
+                step_write(ins)?
 
                 let rev = db.prepare(
                     "INSERT INTO chord_revisions (document_id, seq, kind, version, content)
@@ -469,7 +521,7 @@ priv fn execute_write(
                 rev.bind_i64(2, seq)?
                 rev.bind_i64(3, version)?
                 rev.bind_text(4, initial_json)?
-                let _ = rev.step()?
+                step_write(rev)?
             }
             match r {
                 .Ok(_) => {
@@ -492,7 +544,7 @@ priv fn execute_write(
                 upd.bind_i64(3, document_id)?
                 upd.bind_i64(4, expected_revision)?
                 upd.bind_i64(5, expected_version)?
-                let _ = upd.step()?
+                step_write(upd)?
             }
             match r {
                 .Ok(_) => {}
@@ -511,7 +563,7 @@ priv fn execute_write(
                 ins.bind_i64(2, seq)?
                 ins.bind_i64(3, new_version)?
                 ins.bind_text(4, content_json)?
-                let _ = ins.step()?
+                step_write(ins)?
 
                 // The replacement base and retention update must commit together.
                 let prune = db.prepare(
@@ -521,7 +573,7 @@ priv fn execute_write(
                 defer prune.finalize()
                 prune.bind_i64(1, document_id)?
                 prune.bind_i64(2, seq)?
-                let _ = prune.step()?
+                step_write(prune)?
             }
             match r2 {
                 .Ok(_) => outbox_tags.push("base:$document_id")
@@ -539,7 +591,7 @@ priv fn execute_write(
                 upd.bind_i64(1, document_id)?
                 upd.bind_i64(2, expected_revision)?
                 upd.bind_i64(3, expected_version)?
-                let _ = upd.step()?
+                step_write(upd)?
             }
             match r {
                 .Ok(_) => {}
@@ -558,7 +610,7 @@ priv fn execute_write(
                 ins.bind_i64(2, seq)?
                 ins.bind_i64(3, expected_version)?
                 ins.bind_text(4, delta_wire_json)?
-                let _ = ins.step()?
+                step_write(ins)?
             }
             match r2 {
                 .Ok(_) => outbox_tags.push("delta:$document_id")
@@ -573,7 +625,7 @@ priv fn execute_write(
                 defer upd.finalize()
                 upd.bind_i64(1, retired_at)?
                 upd.bind_i64(2, document_id)?
-                let _ = upd.step()?
+                step_write(upd)?
             }
             match r {
                 .Ok(_) => {}
@@ -591,11 +643,11 @@ priv fn execute_write(
                 )?
                 defer revisions.finalize()
                 revisions.bind_i64(1, document_id)?
-                let _ = revisions.step()?
+                step_write(revisions)?
                 let row = db.prepare("DELETE FROM chord_documents WHERE id = ?1 AND history = 'none';")?
                 defer row.finalize()
                 row.bind_i64(1, document_id)?
-                let _ = row.step()?
+                step_write(row)?
             }
             if cleanup is .Err(e) { fail map_sql_err(e) }
             outbox_tags.push("retire:$document_id")

@@ -407,13 +407,6 @@ priv fn se_count_writes(writes: [ChordWrite]) -> u64 {
     n
 }
 
-priv fn se_is_create(w: ChordWrite) -> bool {
-    match w {
-        .CreateDocument { owner: _, namespace_name: _, kind: _, key: _, history: _, created_at: _, version: _, fingerprint: _, host: _, initial_json: _ } => true
-        _ => false
-    }
-}
-
 priv fn se_clone_write(w: ChordWrite) -> ChordWrite {
     match w {
         .RegisterTable { name, definition_json } => .RegisterTable {
@@ -466,6 +459,16 @@ pub fn StoreEngine.commit_one(
 ) -> Result<i64, (str, str)>
     needs { marrow.cyto_sqlite.SqlSys }
 {
+    match eng.commit_step(writes, fence_admit, raises_id, adopt_throws, false) {
+        .Ok((seq, _)) => .Ok(seq)
+        .Err(error) => .Err(error)
+    }
+}
+
+priv fn StoreEngine.commit_step(
+    mut eng: StoreEngine, writes: [ChordWrite], fence_admit: bool, raises_id: Option<i64>,
+    adopt_throws: bool, metrics_throws: bool
+) -> Result<(i64, Vec<i64>), (str, str)> needs { marrow.cyto_sqlite.SqlSys } {
     se_note_queued(mut eng)
     match eng.lifecycle {
         .Open => {}
@@ -480,7 +483,7 @@ pub fn StoreEngine.commit_one(
             se_fail(mut eng, "adopt threw")
             return .Err(("unavailable", "storage_failed"))
         }
-        return .Ok(0)
+        return .Ok((0i64, []))
     }
     if eng.fault == .BeginImmediate {
         se_fail(mut eng, "BEGIN IMMEDIATE failed")
@@ -494,62 +497,22 @@ pub fn StoreEngine.commit_one(
         se_fail(mut eng, "ROLLBACK failed")
         return .Err(("unavailable", "storage_failed"))
     }
-    // Raise explicit ID (saturates at MAX_SAFE_INTEGER, preserved even if commit refuses!).
-    if raises_id is .Some(rid) {
-        eng.alloc.raise(rid)
-        eng.inner.next_id = eng.alloc.next_id
-    }
-    // Only raises_id with no writes: persist next_id without taking a seq.
-    if writes.is_empty() {
-        let r = try {
-            let st = eng.inner.db.prepare("UPDATE chord_meta SET next_id = ?1 WHERE singleton = 1;")?
-            defer st.finalize()
-            st.bind_i64(1, eng.alloc.next_id)?
-            let _ = st.step()?
-        }
-        if r is .Err(e) {
-            se_fail(mut eng, "$e")
-            return .Err(("unavailable", "storage_failed"))
-        }
-        eng.committed_next_id = eng.alloc.next_id
-        return .Ok(eng.inner.last_seq)
-    }
-    // Check ID exhaustion on any CreateDocument.
-    for i in 0..writes.len() {
-        if se_is_create(writes[i]) {
-            if eng.alloc.next_id >= MAX_SAFE_INTEGER.to_i64() {
-                return .Err(("refused", "ID space is exhausted"))
-            }
-        }
-    }
-    // Check seq overflow.
-    if eng.inner.last_seq >= MAX_SAFE_INTEGER.to_i64() {
-        se_fail(mut eng, "seq space exhausted")
-        return .Err(("unavailable", "storage_failed"))
-    }
-    // Ensure inner.next_id matches allocator before executing.
-    let pre_next_id = eng.alloc.next_id
-    eng.inner.next_id = pre_next_id
-    let stmt_delta = se_count_writes(writes)
+    eng.inner.next_id = eng.alloc.next_id
     let staged: Vec<ChordWrite> = Vec.with_capacity(writes.len())
     for i in 0..writes.len() { staged.push(writes[i].clone()) }
     let sc = SeriesCommit { guard: .None, writes: move staged }
+    let progress = CommitBatchProgress {}
     eng.transactions_count += 1u64
 
-    let res = try eng.inner.commit_series([sc])
+    let res = try eng.inner.write_commit_batch([sc], [raises_id], mut progress)
     match res {
         .Err(e) => {
-            // D3: any IDs allocated during a rolled-back step stay unused (never rolled back)!
-            let created_count: i64 = 0
-            for i in 0..writes.len() {
-                if se_is_create(writes[i]) {
-                    created_count += 1
-                }
+            if !progress.step_refused {
+                se_fail(mut eng, "$e")
+                return .Err(("unavailable", "storage_failed"))
             }
-            if created_count > 0 {
-                eng.alloc.raise(pre_next_id + created_count - 1)
-                eng.inner.next_id = eng.alloc.next_id
-            }
+            eng.alloc.next_id = std.num.max(eng.alloc.next_id, progress.next_id)
+            eng.inner.next_id = eng.alloc.next_id
             let msg = match e {
                 .ConcurrencyConflict { document_id } => {
                     let exp_rev: i64 = 0
@@ -562,6 +525,7 @@ pub fn StoreEngine.commit_one(
                     }
                     "not live at revision $exp_rev (document $document_id)"
                 }
+                .Storage { msg: "commitSeries document id overflow" } => "ID space is exhausted",
                 _ => "$e"
             }
             .Err(("refused", msg))
@@ -569,30 +533,31 @@ pub fn StoreEngine.commit_one(
         .Ok(.Refused { stored: _, last_seq: _, next_id: _, refused_index: _, reason }) => {
             .Err(("refused", reason))
         }
-        .Ok(.Committed { stored: _, last_seq, next_id }) => {
+        .Ok(.Committed { stored, last_seq, next_id }) => {
             eng.alloc.next_id = next_id
             eng.committed_next_id = next_id
-            if eng.fault == .Metrics {
+            if writes.is_empty() { return .Ok((last_seq, [])) }
+            eng.pending_announce = true
+            if metrics_throws || eng.fault == .Metrics {
                 se_fail(mut eng, "metrics threw")
                 return .Err(("unavailable", "storage_failed"))
             }
             eng.commits_count += 1u64
             let ob_stmt: u64 = if eng.inner.outbox_enabled { 1u64 } else { 0u64 }
-            eng.statements_count += stmt_delta + ob_stmt + 1u64
+            eng.statements_count += se_count_writes(writes) + ob_stmt + 1u64
             if adopt_throws || eng.fault == .Adopt {
                 se_fail(mut eng, "adopt threw")
                 return .Err(("unavailable", "storage_failed"))
             }
-            eng.pending_announce = true
             eng.events_log.push("adopt $last_seq")
-            .Ok(last_seq)
+            .Ok((last_seq, stored[0].created_ids.clone()))
         }
     }
 }
 
 /// Executes a group commit batch:
 /// - Writes all admitted items in ONE transaction (metadata written once -> `3*N + 1` statements with outbox!).
-/// - If any item refuses (write error or seq overflow), rolls back the whole group and re-runs each admitted item alone.
+/// - Retries admitted items alone after a rolled-back CAS conflict or when the group would exhaust the sequence range.
 pub fn StoreEngine.commit_group(mut eng: StoreEngine, items: [GroupCommitItem]) -> Vec<GroupItemOutcome>
     needs { marrow.cyto_sqlite.SqlSys }
 {
@@ -638,124 +603,122 @@ pub fn StoreEngine.commit_group(mut eng: StoreEngine, items: [GroupCommitItem]) 
     }
     if admitted_idx.is_empty() { return outcomes }
 
-    // Check if group would overflow MAX_SAFE_INTEGER -> run solo so commits that fit succeed.
-    let non_empty: i64 = 0
+    // Empty commits and queue barriers are separate turns. Direct callers
+    // may still supply an empty item, which takes no sequence number.
+    let scs: Vec<SeriesCommit> = Vec.with_capacity(admitted_idx.len())
+    let raises: Vec<Option<i64>> = Vec.with_capacity(admitted_idx.len())
+    let last_writing: Option<u64> = .None
     for ai in 0..admitted_idx.len() {
-        if !items[admitted_idx[ai]].writes.is_empty() { non_empty += 1 }
+        let it = items[admitted_idx[ai]]
+        if !it.writes.is_empty() || it.raises_id.is_some() { last_writing = .Some(ai) }
+        scs.push(SeriesCommit { guard: .None, writes: it.writes.clone() })
+        raises.push(it.raises_id)
     }
-    let would_overflow = eng.inner.last_seq > MAX_SAFE_INTEGER.to_i64() - non_empty
-
-    if !would_overflow {
-        let scs: Vec<SeriesCommit> = Vec.with_capacity(admitted_idx.len())
-        let total_write_stmts: u64 = 0u64
-        let pre_next_id = eng.alloc.next_id
-        let total_creates: i64 = 0
-        for ai in 0..admitted_idx.len() {
-            let it = items[admitted_idx[ai]]
-            total_write_stmts += se_count_writes(it.writes.view_of())
-            for wi in 0..it.writes.len() {
-                if se_is_create(it.writes[wi]) {
-                    total_creates += 1
+    eng.inner.next_id = eng.alloc.next_id
+    let progress = CommitBatchProgress {}
+    eng.transactions_count += 1u64
+    let gres = try eng.inner.write_commit_batch(scs.view_of(), raises.view_of(), mut progress)
+    match gres {
+        .Ok(.Committed { stored, last_seq, next_id }) => {
+            eng.alloc.next_id = next_id
+            eng.committed_next_id = next_id
+            if last_writing.is_some() { eng.pending_announce = true }
+            if eng.throw_after_commit_turn is .Some(_) {
+                let thrown = match eng.throw_after_commit_turn {
+                    .Some(m) => m.clone()
+                    .None => ""
                 }
-            }
-            scs.push(SeriesCommit { guard: .None, writes: it.writes.clone() })
-        }
-        eng.inner.next_id = eng.alloc.next_id
-        eng.transactions_count += 1u64
-        let gres = try eng.inner.commit_series(scs.view_of())
-        match gres {
-            .Ok(.Committed { stored, last_seq: _, next_id }) => {
-                eng.alloc.next_id = next_id
-                eng.committed_next_id = next_id
-                let any_metrics_err = false
+                eng.throw_after_commit_turn = .None
+                se_fail(mut eng, "post-commit turn threw: $thrown")
                 for ai in 0..admitted_idx.len() {
-                    if items[admitted_idx[ai]].metrics_throws { any_metrics_err = true }
+                    outcomes.push(.Rejected { name: items[admitted_idx[ai]].name.clone(), code: "thrown", message: thrown.clone() })
                 }
-                if any_metrics_err {
-                    se_fail(mut eng, "metrics threw")
-                    for ai in 0..admitted_idx.len() {
-                        outcomes.push(.Rejected { name: items[admitted_idx[ai]].name.clone(), code: "unavailable", message: "storage_failed" })
-                    }
-                    return outcomes
-                }
-                eng.commits_count += admitted_idx.len()
-                let ob_stmts: u64 = if eng.inner.outbox_enabled { admitted_idx.len() } else { 0u64 }
-                eng.statements_count += total_write_stmts + ob_stmts + 1u64
-                if eng.throw_after_commit_turn is .Some(_) {
-                    let thrown = match eng.throw_after_commit_turn {
-                        .Some(m) => m.clone()
-                        .None => ""
-                    }
-                    eng.throw_after_commit_turn = .None
-                    se_fail(mut eng, "post-commit turn threw: $thrown")
-                    for ai in 0..admitted_idx.len() {
-                        outcomes.push(.Rejected { name: items[admitted_idx[ai]].name.clone(), code: "thrown", message: thrown.clone() })
-                    }
-                    return outcomes
-                }
-                let stopped = false
-                let adopt_next_id = pre_next_id
-                for ai in 0..admitted_idx.len() {
-                    let it = items[admitted_idx[ai]]
-                    let st = stored[ai]
-                    if stopped {
-                        outcomes.push(.Rejected { name: it.name.clone(), code: "unavailable", message: "storage_failed" })
-                        continue
-                    }
-                    if it.adopt_throws {
-                        stopped = true
-                        se_fail(mut eng, "adopt threw")
-                        outcomes.push(.Rejected { name: it.name.clone(), code: "unavailable", message: "storage_failed" })
-                        continue
-                    }
-                    // Advance memory commit by commit as the group adopts.
-                    eng.inner.last_seq = st.seq
-                    adopt_next_id += st.created_ids.len().to_i64()
-                    eng.inner.next_id = adopt_next_id
-                    eng.adopt_progress.push((st.seq, adopt_next_id))
-                    eng.events_log.push("adopt ${it.name} ${st.seq}")
-                    let cids: Vec<i64> = Vec.with_capacity(st.created_ids.len())
-                    for ci in 0..st.created_ids.len() { cids.push(st.created_ids[ci]) }
-                    outcomes.push(.Stored { name: it.name.clone(), seq: st.seq, created_ids: move cids })
-                    // A commit issued during a group runs at the next turn (queued, not grouped).
-                    if eng.late_commit is .Some(_) {
-                        match eng.late_commit {
-                            .Some((lname, lwrites)) => {
-                                let qid = eng.next_queue_id
-                                eng.next_queue_id += 1u64
-                                eng.queued.push(QueuedItem {
-                                    id: qid, kind: "commit", name: lname.clone(), writes: lwrites.clone(),
-                                    fence_admit: true, raises_id: .None, adopt_throws: false, commits: [],
-                                    receipt_throws: false,
-                                })
-                                eng.issued_count += 1u64
-                            }
-                            .None => {}
-                        }
-                        eng.late_commit = .None
-                    }
-                }
-                eng.inner.next_id = next_id
-                if !stopped { eng.pending_announce = true }
                 return outcomes
             }
-            .Ok(.Refused { stored: _, last_seq: _, next_id: _, refused_index: _, reason: _ }) => {
-                // Fall through to solo runs.
-            }
-            .Err(_) => {
-                // Group rolled back: rolled-back IDs stay unused (D3)!
-                if total_creates > 0 {
-                    eng.alloc.raise(pre_next_id + total_creates - 1)
-                    eng.inner.next_id = eng.alloc.next_id
+            let stopped = false
+            for ai in 0..admitted_idx.len() {
+                let it = items[admitted_idx[ai]]
+                let st = stored[ai]
+                if stopped {
+                    outcomes.push(.Rejected { name: it.name.clone(), code: "unavailable", message: "storage_failed" })
+                    continue
                 }
+                if it.metrics_throws || eng.fault == .Metrics {
+                    stopped = true
+                    se_fail(mut eng, "metrics threw")
+                    outcomes.push(.Rejected { name: it.name.clone(), code: "unavailable", message: "storage_failed" })
+                    continue
+                }
+                if !it.writes.is_empty() {
+                    eng.commits_count += 1u64
+                    let outbox: u64 = if eng.inner.outbox_enabled { 1u64 } else { 0u64 }
+                    eng.statements_count += se_count_writes(it.writes.view_of()) + outbox
+                }
+                if last_writing == .Some(ai) { eng.statements_count += 1u64 }
+                if it.adopt_throws || eng.fault == .Adopt {
+                    stopped = true
+                    se_fail(mut eng, "adopt threw")
+                    outcomes.push(.Rejected { name: it.name.clone(), code: "unavailable", message: "storage_failed" })
+                    continue
+                }
+                // Advance memory commit by commit as the group adopts.
+                eng.inner.last_seq = st.seq
+                let adopt_next_id = progress.step_next_ids[ai]
+                eng.inner.next_id = adopt_next_id
+                eng.adopt_progress.push((st.seq, adopt_next_id))
+                eng.events_log.push("adopt ${it.name} ${st.seq}")
+                outcomes.push(.Stored { name: it.name.clone(), seq: st.seq, created_ids: st.created_ids.clone() })
+                // A commit issued during a group runs at the next turn (queued, not grouped).
+                if eng.late_commit is .Some(_) {
+                    match eng.late_commit {
+                        .Some((lname, lwrites)) => {
+                            let qid = eng.next_queue_id
+                            eng.next_queue_id += 1u64
+                            eng.queued.push(QueuedItem {
+                                id: qid, kind: "commit", name: lname.clone(), writes: lwrites.clone(),
+                                fence_admit: true, raises_id: .None, adopt_throws: false, commits: [],
+                                receipt_throws: false,
+                            })
+                            eng.issued_count += 1u64
+                        }
+                        .None => {}
+                    }
+                    eng.late_commit = .None
+                }
+            }
+            eng.inner.last_seq = last_seq
+            eng.inner.next_id = next_id
+            return outcomes
+        }
+        .Ok(.Refused { .. }) => {
+            // Group entries are unguarded after admission.
+            se_fail(mut eng, "unexpected group guard")
+        }
+        .Err(e) => {
+            if progress.step_refused {
+                eng.alloc.next_id = std.num.max(eng.alloc.next_id, progress.next_id)
+                eng.inner.next_id = eng.alloc.next_id
+                if !(e is .ConcurrencyConflict { .. }) {
+                    let message = match e {
+                        .Storage { msg: "commitSeries document id overflow" } => "ID space is exhausted"
+                        _ => "$e"
+                    }
+                    for ai in 0..admitted_idx.len() {
+                        outcomes.push(.Rejected { name: items[admitted_idx[ai]].name.clone(), code: "refused", message: message.clone() })
+                    }
+                    return outcomes
+                }
+            } else if !progress.seq_overflow {
+                se_fail(mut eng, "$e")
             }
         }
     }
 
-    // Solo fallback (after group rollback OR seq overflow).
-    if eng.group_close_fault_before_solo {
+    if eng.lifecycle == .Open && eng.group_close_fault_before_solo {
         eng.group_close_fault_before_solo = false
         se_fail(mut eng, "closing solo run backend failure")
+    }
+    if eng.lifecycle is .Failed { .. } {
         for ai in 0..admitted_idx.len() {
             outcomes.push(.Rejected { name: items[admitted_idx[ai]].name.clone(), code: "unavailable", message: "storage_failed" })
         }
@@ -763,17 +726,17 @@ pub fn StoreEngine.commit_group(mut eng: StoreEngine, items: [GroupCommitItem]) 
     }
     for ai in 0..admitted_idx.len() {
         let it = items[admitted_idx[ai]]
-        match eng.commit_one(it.writes.view_of(), true, it.raises_id, it.adopt_throws) {
-            .Ok(seq) => {
+        match eng.commit_step(it.writes.view_of(), true, it.raises_id, it.adopt_throws, it.metrics_throws) {
+            .Ok((seq, created_ids)) => {
                 eng.events_log.push("adopt ${it.name} $seq")
-                outcomes.push(.Stored { name: it.name.clone(), seq, created_ids: [] })
+                outcomes.push(.Stored { name: it.name.clone(), seq, created_ids: move created_ids })
             }
             .Err((code, msg)) => {
                 outcomes.push(.Rejected { name: it.name.clone(), code, message: msg })
             }
         }
     }
-    if eng.group_close_after_solo {
+    if eng.lifecycle == .Open && eng.group_close_after_solo {
         eng.group_close_after_solo = false
         eng.lifecycle = .Closed
     }
@@ -800,33 +763,24 @@ pub fn StoreEngine.commit_series_ext(
     }
     let write_stmts: u64 = 0u64
     let non_empty: u64 = 0u64
-    let pre_next_id = eng.alloc.next_id
-    let total_creates: i64 = 0
     for i in 0..commits.len() {
         if !commits[i].writes.is_empty() {
             non_empty += 1u64
             write_stmts += se_count_writes(commits[i].writes.view_of())
-            for wi in 0..commits[i].writes.len() {
-                if se_is_create(commits[i].writes[wi]) {
-                    total_creates += 1
-                }
-            }
         }
     }
     eng.inner.next_id = eng.alloc.next_id
     eng.transactions_count += 1u64
-    match try eng.inner.commit_series(commits) {
+    let progress = CommitBatchProgress {}
+    match try eng.inner.write_commit_batch(commits, [], mut progress) {
         .Err(e) => {
-            if total_creates > 0 {
-                eng.alloc.raise(pre_next_id + total_creates - 1)
+            if progress.step_refused {
+                eng.alloc.next_id = std.num.max(eng.alloc.next_id, progress.next_id)
                 eng.inner.next_id = eng.alloc.next_id
+                return .Err(("refused", "$e"))
             }
-            let emsg = "$e"
-            if emsg.contains("seq overflow") {
-                se_fail(mut eng, "seq space exhausted")
-                return .Err(("unavailable", "storage_failed"))
-            }
-            .Err(("refused", emsg))
+            se_fail(mut eng, "$e")
+            .Err(("unavailable", "storage_failed"))
         }
         .Ok(outcome) => {
             match outcome {
@@ -990,7 +944,7 @@ pub fn StoreEngine.enqueue_commit(
     if !eng.queue_hold {
         eng.release_queued()
     }
-    eng.next_queue_id - 1u64
+    id
 }
 
 pub fn StoreEngine.enqueue_series(
@@ -1034,59 +988,66 @@ pub fn StoreEngine.enqueue_turn(mut eng: StoreEngine) -> u64 needs { marrow.cyto
     if !eng.queue_hold {
         eng.release_queued()
     }
-    eng.next_queue_id - 1u64
+    id
 }
 
 pub fn StoreEngine.release_queued(mut eng: StoreEngine) -> ()
     needs { marrow.cyto_sqlite.SqlSys }
 {
-    let n = eng.queued.len()
-    for qi in 0..n {
-        let kind = eng.queued[qi].kind.clone()
-        let id = eng.queued[qi].id
-        if kind == "turn" {
-            eng.processed_count += 1u64
-            eng.events_log.push("turn")
-        } else if kind == "commit" {
-            let fence_admit = eng.queued[qi].fence_admit
-            let raises_id = eng.queued[qi].raises_id
-            let adopt_throws = eng.queued[qi].adopt_throws
-            let ws: Vec<ChordWrite> = Vec.with_capacity(eng.queued[qi].writes.len())
-            for j in 0..eng.queued[qi].writes.len() {
-                ws.push(se_clone_write(eng.queued[qi].writes[j]))
-            }
-            let nm = eng.queued[qi].name.clone()
-            eng.events_log.push("step $nm")
-            let res = eng.commit_one(ws.view_of(), fence_admit, raises_id, adopt_throws)
-            let ok: bool = res.is_ok()
-            let seq: i64 = match res { .Ok(s) => s, .Err(_) => -1i64 }
-            if ok { eng.events_log.push("adopted $nm $seq") }
-            eng.queued_outcomes.push((id, ok, seq))
-            eng.processed_count += 1u64
-        } else if kind == "series" {
-            let receipt_throws = eng.queued[qi].receipt_throws
-            let cs: Vec<SeriesCommit> = Vec.with_capacity(eng.queued[qi].commits.len())
-            for j in 0..eng.queued[qi].commits.len() {
-                let ws: Vec<ChordWrite> = Vec.with_capacity(eng.queued[qi].commits[j].writes.len())
-                for k in 0..eng.queued[qi].commits[j].writes.len() {
-                    ws.push(se_clone_write(eng.queued[qi].commits[j].writes[k]))
-                }
-                let g = match eng.queued[qi].commits[j].guard {
-                    .None => SeriesGuard.None,
-                    .DocRevision { document_id, expected_revision, expected_version } => SeriesGuard.DocRevision { document_id, expected_revision, expected_version },
-                    .RequireLiveKey { owner, namespace_name, kind, key } => SeriesGuard.RequireLiveKey { owner: owner.clone(), namespace_name: namespace_name.clone(), kind: kind.clone(), key: key.clone() },
-                    .CheckSqlError { sql } => SeriesGuard.CheckSqlError { sql: sql.clone() },
-                }
-                cs.push(SeriesCommit { guard: g, writes: move ws })
-            }
-            let res = eng.commit_series_ext(cs.view_of(), receipt_throws)
-            let ok: bool = res.is_ok()
-            let seq: i64 = match res { .Ok(.Committed { last_seq, .. }) => last_seq, _ => -1i64 }
-            eng.queued_outcomes.push((id, ok, seq))
-            eng.processed_count += 1u64
-        }
+    while !eng.queued.is_empty() {
+        // A commit enqueued during adoption goes behind everything already
+        // waiting. Keep it out of the current SQLite transaction.
+        let queued = std.mem.replace(mut eng.queued, [])
+        eng.run_queued(queued.view_of())
     }
-    eng.queued.clear()
+}
+
+priv fn QueuedItem.can_group(item: QueuedItem) -> bool {
+    item.kind == "commit" && item.fence_admit && !item.writes.is_empty()
+}
+
+priv fn StoreEngine.run_queued(mut eng: StoreEngine, queued: [QueuedItem])
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let qi = 0u64
+    while qi < queued.len() {
+        let first = qi
+        let item = queued[first]
+        qi += 1u64
+        if item.can_group() {
+            while qi < queued.len() && queued[qi].can_group() { qi += 1u64 }
+        }
+        if qi - first > 1u64 {
+            let group: Vec<GroupCommitItem> = Vec.with_capacity(qi - first)
+            for i in first..qi {
+                let step = queued[i]
+                group.push(GroupCommitItem {
+                    name: step.name.clone(), fence_admit: true, admit_error: .None,
+                    adopt_throws: step.adopt_throws, writes: step.writes.clone(),
+                    raises_id: step.raises_id, metrics_throws: false,
+                })
+            }
+            let outcomes = eng.commit_group(group.view_of())
+            for i in first..qi {
+                let seq = match outcomes[i - first] { .Stored { seq, .. } => seq, .Rejected { .. } => -1i64 }
+                eng.queued_outcomes.push((queued[i].id, seq >= 0i64, seq))
+            }
+        } else if item.kind == "turn" {
+            eng.events_log.push("turn")
+        } else if item.kind == "commit" {
+            let nm = item.name
+            eng.events_log.push("step $nm")
+            let res = eng.commit_one(item.writes.view_of(), item.fence_admit, item.raises_id, item.adopt_throws)
+            let seq = match res { .Ok(s) => s, .Err(_) => -1i64 }
+            if res.is_ok() { eng.events_log.push("adopted $nm $seq") }
+            eng.queued_outcomes.push((item.id, res.is_ok(), seq))
+        } else if item.kind == "series" {
+            let res = eng.commit_series_ext(item.commits.view_of(), item.receipt_throws)
+            let seq = match res { .Ok(.Committed { last_seq, .. }) => last_seq, _ => -1i64 }
+            eng.queued_outcomes.push((item.id, res.is_ok(), seq))
+        }
+        eng.processed_count += qi - first
+    }
 }
 
 pub fn StoreEngine.settled_open(mut eng: StoreEngine) -> u64 {

@@ -1,0 +1,312 @@
+namespace marrow.ribo_chord
+
+priv fn group_test_create(key: str) -> ChordWrite {
+    .CreateDocument {
+        owner: "app", namespace_name: "objects", kind: "entry", key: key.clone(),
+        history: "none", created_at: 0i64, version: 1i64, fingerprint: "fp",
+        host: .None, initial_json: "{}",
+    }
+}
+
+priv fn group_test_item(name: str, move writes: Vec<ChordWrite>) -> GroupCommitItem {
+    GroupCommitItem {
+        name: name.clone(), fence_admit: true, admit_error: .None, adopt_throws: false,
+        writes: move writes, raises_id: .None, metrics_throws: false,
+    }
+}
+
+test "group raises the allocator before later writes and skips discarded work" {
+    provide { marrow.cyto_sqlite.SqlSys } {
+        let eng = open_utf8_checked_store(":memory:", true)?
+        defer eng.close()
+        let _ = eng.on_committed(false)
+        let first = group_test_item("reserve", [.RegisterTable { name: "objects", definition_json: "{\"version\":2}" }])
+        first.raises_id = .Some(20i64)
+        let discarded = group_test_item("discard", [group_test_create("discard")])
+        discarded.fence_admit = false
+        eng.inner.db.exec("CREATE TRIGGER needs_catalog BEFORE INSERT ON chord_documents
+            WHEN NOT EXISTS (SELECT 1 FROM chord_tables WHERE name = 'objects')
+            BEGIN SELECT RAISE(ABORT, 'missing transaction catalog'); END;")?
+        let outcomes = eng.commit_group([move first, move discarded, group_test_item("create", [group_test_create("live")])])
+        assert outcomes == [
+            .Rejected { name: "discard", code: "released", message: "discarded" },
+            .Stored { name: "reserve", seq: 1i64, created_ids: [] },
+            .Stored { name: "create", seq: 2i64, created_ids: [21i64] },
+        ]
+        assert eng.transactions_count == 1u64
+        assert eng.inner.read_persisted_meta()? == (2i64, 22i64)
+        eng.flush_committed()
+        assert eng.listeners[0].seen_seqs == [2i64]
+    }
+}
+
+test "group fallback returns durable IDs and discards partial writes of a stale revision" {
+    provide { marrow.cyto_sqlite.SqlSys } {
+        let eng = open_utf8_checked_store(":memory:", true)?
+        defer eng.close()
+        assert eng.commit_one([group_test_create("initial")], true, .None, false) == .Ok(1i64)
+        let _ = eng.on_committed(false)
+        let stale: ChordWrite = .WriteBase {
+            document_id: 2i64, expected_revision: 1i64, expected_version: 9i64, new_version: 10i64,
+            fingerprint: "stale", content_json: "{\"refused\":true}",
+        }
+        let outcomes = eng.commit_group([
+            group_test_item("survives", [group_test_create("survives")]),
+            group_test_item("stale", [group_test_create("discard"), stale]),
+        ])
+        let .Stored { seq, created_ids, .. } = outcomes[0] else { assert false; return }
+        assert seq == 2i64 && created_ids.len() == 1u64
+        assert eng.find_doc_host("app", "objects", "entry", "survives")? == .Some((created_ids[0], .None))
+        assert outcomes[1] is .Rejected { code: "refused", .. }
+        assert eng.find_doc_host("app", "objects", "entry", "discard")?.is_none()
+        assert eng.inner.load_document_state(2i64)?.encode() == "{}"
+        assert eng.inner.outbox_count()? == 2i64
+        eng.flush_committed()
+        assert eng.listeners[0].seen_seqs == [2i64]
+    }
+}
+
+test "group begin failure stops the store and does not retry individual writes" {
+    provide { marrow.cyto_sqlite.SqlSys } {
+        let eng = open_utf8_checked_store(":memory:", true)?
+        defer eng.close()
+        eng.inner.db.begin_immediate()?
+        defer eng.inner.db.rollback()
+        let outcomes = eng.commit_group([
+            group_test_item("first", [group_test_create("a")]),
+            group_test_item("second", [group_test_create("b")]),
+        ])
+        assert outcomes[0] is .Rejected { code: "unavailable", message: "storage_failed", .. }
+        assert outcomes[1] is .Rejected { code: "unavailable", message: "storage_failed", .. }
+        assert eng.lifecycle is .Failed { .. }
+        assert eng.failure_reports.len() == 1u64 && eng.transactions_count == 1u64
+        assert eng.inner.db.in_transaction()
+        assert eng.inner.read_persisted_meta()? == (0i64, 2i64)
+    }
+}
+
+priv fn group_check_sqlite_rollback(trigger: str)
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ChordError, marrow.cyto_sqlite.SqlError }
+{
+    let grouped = open_utf8_checked_store(":memory:", true)?
+    defer grouped.close()
+    grouped.inner.db.exec(trigger)?
+    let first = group_test_create("a")
+    let second = group_test_create("b")
+    let outcomes = grouped.commit_group([
+        group_test_item("first", [first.clone()]),
+        group_test_item("second", [second.clone()]),
+    ])
+    assert outcomes == [
+        .Rejected { name: "first", code: "unavailable", message: "storage_failed" },
+        .Rejected { name: "second", code: "unavailable", message: "storage_failed" },
+    ]
+    assert grouped.lifecycle is .Failed { .. }
+    assert grouped.failure_reports.len() == 1u64 && grouped.transactions_count == 1u64
+    assert !grouped.inner.db.in_transaction()
+    assert grouped.inner.read_persisted_meta()? == (0i64, 2i64)
+    assert grouped.inner.outbox_count()? == 0i64
+    assert grouped.find_doc_host("app", "objects", "entry", "a")?.is_none()
+
+    let solo = open_utf8_checked_store(":memory:", true)?
+    defer solo.close()
+    solo.inner.db.exec(trigger)?
+    assert solo.commit_one([first, second], true, .None, false) == .Err(("unavailable", "storage_failed"))
+    assert solo.lifecycle is .Failed { .. }
+    assert solo.failure_reports.len() == 1u64 && solo.transactions_count == 1u64
+    assert !solo.inner.db.in_transaction()
+    assert solo.inner.read_persisted_meta()? == (0i64, 2i64)
+    assert solo.inner.outbox_count()? == 0i64
+    assert solo.find_doc_host("app", "objects", "entry", "a")?.is_none()
+}
+
+test "SQLite document write rollback stops grouped and solo commits" {
+    provide { marrow.cyto_sqlite.SqlSys } {
+        group_check_sqlite_rollback("CREATE TRIGGER fail_document BEFORE INSERT ON chord_documents
+            WHEN NEW.key = 'b' BEGIN SELECT RAISE(ROLLBACK, 'document write failed'); END;")?
+    }
+}
+
+test "SQLite outbox rollback stops grouped and solo commits" {
+    provide { marrow.cyto_sqlite.SqlSys } {
+        group_check_sqlite_rollback("CREATE TRIGGER fail_outbox BEFORE INSERT ON chord_outbox
+            BEGIN SELECT RAISE(ROLLBACK, 'outbox write failed'); END;")?
+    }
+}
+
+test "SQLite metadata rollback stops grouped and solo commits" {
+    provide { marrow.cyto_sqlite.SqlSys } {
+        group_check_sqlite_rollback("CREATE TRIGGER fail_meta BEFORE UPDATE ON chord_meta
+            BEGIN SELECT RAISE(ROLLBACK, 'metadata write failed'); END;")?
+    }
+}
+
+test "SQLite metadata write returning a row stops the store" {
+    provide { marrow.cyto_sqlite.SqlSys } {
+        let eng = open_utf8_checked_store(":memory:", true)?
+        defer eng.close()
+        eng.inner.db.exec("PRAGMA count_changes = ON;")?
+        assert eng.commit_one([], true, .Some(10i64), false) == .Err(("unavailable", "storage_failed"))
+        assert eng.lifecycle is .Failed { .. }
+        assert eng.inner.read_persisted_meta()? == (0i64, 2i64)
+    }
+}
+
+test "group adoption failure preserves the durable high water mark" {
+    provide { marrow.cyto_sqlite.SqlSys } {
+        let eng = open_utf8_checked_store(":memory:", true)?
+        defer eng.close()
+        let _ = eng.on_committed(false)
+        let second = group_test_item("second", [group_test_create("b")])
+        second.adopt_throws = true
+        let outcomes = eng.commit_group([group_test_item("first", [group_test_create("a")]), move second])
+        assert outcomes[0] is .Stored { seq: 1i64, .. }
+        assert outcomes[1] is .Rejected { code: "unavailable", .. }
+        assert eng.inner.read_persisted_meta()? == (2i64, 4i64)
+        assert eng.inner.last_seq == 2i64
+        eng.flush_committed()
+        assert eng.listeners[0].seen_seqs == [2i64]
+    }
+}
+
+priv fn group_wire_round_trip(from: std.os.Fd, to: std.os.Fd, frame: WireFrame) -> WireEnvelope
+    needs { std.sys.Net }
+    fails { ChordError, std.sys.IoError }
+{
+    let raw = encode_framed_envelope(WireEnvelope.plain(frame.clone()))?
+    std.sys.Net.send(from, raw.view_of())?
+    let deadline = std.perf.now_ns() + 1_000_000_000u64
+    let ready = std.sync.WaitFlag.new()
+    let decoder = WireStreamDecoder.new(4096u64)
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        let now = std.perf.now_ns()
+        if now >= deadline { fail std.sys.IoError { kind: .TimedOut, path: "group wire loopback" } }
+        match try std.sys.Net.recv_upto(to, mut chunk, 4096u64) {
+            .Ok(0u64) => fail .Protocol { msg: "unexpected end of group loopback stream" }
+            .Ok(_) => {
+                decoder.push_bytes(chunk.view_of())
+                let frames = decoder.drain_envelopes()?
+                if !frames.is_empty() {
+                    assert frames.len() == 1u64
+                    return frames[0].clone()
+                }
+                chunk.clear()
+            }
+            .Err(e) => {
+                if e.kind != .WouldBlock { fail e.clone() }
+                let _ = ready.wait_timeout(std.num.min(deadline - now, 1_000_000u64))
+            }
+        }
+    }
+}
+
+priv fn group_wire_state(hold: u64, ops: str) -> StateEntry {
+    StateEntry { hold, members: [MemberOps { member: 0u64, ops: Part.from_str(ops, false) }], failed: [], fresh: [], retired: [] }
+}
+
+priv fn group_wire_pair(values: [std.json.Value]) -> std.json.Value {
+    r25_jarr(values)
+}
+
+priv fn group_wire_observe_pair(mut table: HostObjectTable, values: [std.json.Value]) -> Result<std.json.Value, str> {
+    let later = HostScope { type_name: "gauge", params_key: "b", caller: "server" }
+    .Ok(group_wire_pair([values[0].clone(), table.read_member(later.key(), "level") ?? .Null]))
+}
+
+test "group Wire v6 rejects a malformed later delta before publishing any hold" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys } {
+        let .Ok((listener, port)) = r42_bind_loopback() else { assert false; return }
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+        let peer = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+        defer std.sys.Net.close_quiet(move peer)
+        let client = std.sys.Net.accept_nonblocking(listener)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(peer, true)?
+        std.sys.Net.set_nonblocking(client, true)?
+
+        let host = HostRuntime.open(":memory:", false, [], [], 0u64)?
+        defer host.close()
+        let fp = host.register(gauge_decl("gauge"))?
+        host.objects.contexts = CtxRuntime.new("server", "018f8b53-e3a0-7ab2-8a56-000000000001", false)
+        host.objects.routes.insert("gauge", HostRoute {
+            link: 10u64, address: "worker", params: "{}", fingerprint: fp.clone(),
+        })
+        let a = HostScope { type_name: "gauge", params_key: "a", caller: "server" }
+        let b = HostScope { type_name: "gauge", params_key: "b", caller: "server" }
+        let (a_hold, _, _) = a.open(mut host.objects, 1u64, 0u64)?
+        let (b_hold, _, _) = b.open(mut host.objects, 1u64, 0u64)?
+        let _ = host.objects.drain_outbound()
+        let router = RelayRouter.new()
+        let flow = OriginFlow.new_with_key(10u64, 0u64, .None, std.crypto.SipKey.from_bytes([0u8; 16]))
+        let initial: Vec<BoundEntry> = []
+        for hold in [a_hold, b_hold] {
+            let provider = ProviderHold.new_with_key(hold, [], 0u64, std.crypto.SipKey.from_bytes([0u8; 16]))
+            provider.set_initial_member(0u64, r25_int(0i64))
+            initial.push(provider.emit_bound(false))
+        }
+        let bound = group_wire_round_trip(peer, client, .Bound { holds: move initial })?
+        assert host.dispatch_link(mut router, mut flow, 10u64, 0u64, bound, 4096u64)?.len() == 1u64
+        assert host.objects.declare_derive(a.key(), "direct_pair", ["level"])
+        host.objects.computations.push(HostCompute {
+            key: a.key(), member: "direct_pair", evaluate: group_wire_observe_pair,
+        })
+        let .Some(direct) = host.objects.watch_members(a.key(), a_hold, ["direct_pair"]) else { assert false; return }
+        let (joined, _, _) = host.objects.get_object("joined", "", false, "server", 1u64, 0u64, 0u64)?
+        assert host.objects.declare_member("joined:", "a", .Null)
+        assert host.objects.declare_member("joined:", "b", .Null)
+        host.objects.bindings.push(MemberBinding { source: a.key(), ref_id: a_hold, member: "level", target: "joined:", name: "a" })
+        host.objects.bindings.push(MemberBinding { source: b.key(), ref_id: b_hold, member: "level", target: "joined:", name: "b" })
+        assert host.objects.derive("joined:", "pair", ["a", "b"], group_wire_pair)
+        assert host.objects.activate_live("joined:", 0u64, 0u64)
+        let .Some(watch) = host.objects.watch_members("joined:", joined, ["pair"]) else { assert false; return }
+        let .Some((before, _)) = host.objects.watch_stats("joined:", watch) else { assert false; return }
+        assert (host.objects.read_member(a.key(), "level") ?? .Null).encode() == "0"
+        assert (host.objects.read_member(b.key(), "level") ?? .Null).encode() == "0"
+        let malformed = group_wire_round_trip(peer, client, .State {
+            holds: [group_wire_state(a_hold, "[[\"r\",1]]"), group_wire_state(b_hold, "[[\"unknown\"]]")],
+        })?
+        assert (try host.dispatch_link(mut router, mut flow, 10u64, 0u64, malformed, 4096u64)).is_err()
+        assert (host.objects.read_member(a.key(), "level") ?? .Null).encode() == "0"
+        assert host.objects.read_member(b.key(), "level") == .Some(r25_int(0i64))
+        assert host.objects.drain_outbound().is_empty()
+        let valid = group_wire_round_trip(peer, client, .State {
+            holds: [group_wire_state(a_hold, "[[\"r\",1]]"), group_wire_state(b_hold, "[[\"r\",2]]")],
+        })?
+        let replies = host.dispatch_link(mut router, mut flow, 10u64, 0u64, valid, 4096u64)?
+        assert replies.len() == 1u64 && replies[0] is .Forward { frame } && frame.env.frame == .Ack { events: .None }
+        assert host.objects.read_member(a.key(), "level") == .Some(r25_int(1i64))
+        assert host.objects.read_member(b.key(), "level") == .Some(r25_int(2i64))
+        let .Some((after, _)) = host.objects.watch_stats("joined:", watch) else { assert false; return }
+        assert after == before + 1u64
+        assert host.objects.read_member("joined:", "a") == .Some(r25_int(1i64))
+        assert host.objects.read_member("joined:", "b") == .Some(r25_int(2i64))
+        let a_idx = host.objects.find_idx(a.key()) ?? { assert false; return }
+        let direct_watch = host.objects.nodes[a_idx].watches[0]
+        assert direct_watch.sub_id == direct && direct_watch.deliveries == 1u64
+        assert direct_watch.frame is .Some(.Value { value, .. }) && value.encode() == "[1,2]"
+    }
+}
+
+test "store queue groups adjacent commits and keeps a series behind them" {
+    provide { marrow.cyto_sqlite.SqlSys } {
+        let eng = open_utf8_checked_store(":memory:", true)?
+        defer eng.close()
+        eng.set_queue_hold(true)
+        let a = eng.enqueue_commit("shared name", [group_test_create("a")], true, .None, false)
+        let b = eng.enqueue_commit("shared name", [group_test_create("b")], true, .None, false)
+        let barrier = eng.enqueue_series([SeriesCommit { guard: .None, writes: [group_test_create("barrier")] }], false)
+        let c = eng.enqueue_commit("c", [group_test_create("c")], true, .None, false)
+        let settled = eng.settled_open()
+        eng.release_queued()
+        assert eng.queued_result(a) == (true, 1i64)
+        assert eng.queued_result(b) == (true, 2i64)
+        assert eng.queued_result(barrier) == (true, 3i64)
+        assert eng.queued_result(c) == (true, 4i64)
+        assert eng.settled_status(settled) == "resolved"
+        assert eng.transactions_count == 3u64
+    }
+}

@@ -152,9 +152,7 @@ priv fn HostRuntime.receive_routed(
         .Bound { holds } => {
             for bound in holds { h.receive_route_bound(link, bound, max_part_bytes)? }
         }
-        .State { holds } => {
-            for state in holds { h.receive_route_state(link, state, max_part_bytes)? }
-        }
+        .State { holds } => h.receive_route_state(link, holds.view_of(), max_part_bytes)?
         _ => return
     }
     h.objects.outbound.push(RelayForward { target_link: link, env: WireEnvelope.plain(.Ack { events: .None }) })
@@ -192,34 +190,85 @@ priv fn HostRuntime.receive_route_bound(
     }
 }
 
+priv struct RoutedStateUpdate {
+    hold: u64
+    replicas: Map<u64, Replica>
+    incoming: Vec<(str, ReplicaEvent)>
+}
+
 priv fn HostRuntime.receive_route_state(
-    mut h: HostRuntime, link: u64, state: StateEntry, limit: u64
+    mut h: HostRuntime, link: u64, holds: [StateEntry], limit: u64
 ) fails { ChordError } {
-    let names = h.route_members(link, state.hold) ?? return
-    let replicas = h.objects.route_replicas.lookup(state.hold) ?? return
-    let incoming: Vec<(str, ReplicaEvent)> = []
+    let updates: Vec<RoutedStateUpdate> = []
+    let by_hold: Map<u64, u64> = Map.new()
+    // A later delta can fail after an earlier one decoded successfully. Stage
+    // the replicas, including their dictionaries, for the whole frame.
+    for state in holds {
+        let names = h.route_members(link, state.hold) ?? continue
+        let pos = match by_hold.lookup(state.hold) {
+            .Some(i) => i
+            .None => {
+                let replicas = h.objects.route_replicas.lookup(state.hold) ?? continue
+                let i = updates.len()
+                by_hold.insert(state.hold, i)
+                updates.push(RoutedStateUpdate { hold: state.hold, replicas: move replicas, incoming: [] })
+                i
+            }
+        }
+        updates[pos].decode(state, names, limit)?
+    }
+
+    let publications: Vec<(ObjTx, AppliedObjTx)> = []
+    let activations: Vec<str> = []
+    for update in move updates {
+        let RoutedStateUpdate { hold, replicas, incoming } = move update
+        let .Some(tx) = h.objects.stage_route_members(link, hold, move incoming) else { continue }
+        let applied: Option<AppliedObjTx> = if tx.incoming.is_empty() { .None } else {
+            let .Ok(update) = h.objects.install_tx(mut tx) else { continue }
+            .Some(move update)
+        }
+        h.objects.route_replicas.insert(hold, move replicas)
+        if h.objects.find_idx(tx.obj_key) is .Some(idx) && h.objects.nodes[idx].phase == .Loading {
+            activations.push(tx.obj_key.clone())
+        }
+        if applied is .Some(update) { publications.push((move tx, move update)) }
+    }
+    for (tx, applied) in mut publications {
+        let key = tx.obj_key.clone()
+        h.objects.refresh_tx_computations(key, mut applied)
+    }
+    for (tx, applied) in publications {
+        h.objects.publish_tx_watches(tx, applied)
+    }
+    for key in activations { let _ = h.objects.activate_live(key, 0u64, 0u64) }
+    for (tx, applied) in move publications {
+        let AppliedObjTx { rev: _, touched, failed_before: _ } = move applied
+        h.objects.publish_tx_dependents(tx.obj_key, move touched, tx.incoming.any(|pair| pair.1 is .Ended))
+    }
+}
+
+priv fn RoutedStateUpdate.decode(mut update: RoutedStateUpdate, state: StateEntry, names: Vec<str>, limit: u64)
+    fails { ChordError }
+{
     for member in state.members {
         let name = names.get_cloned(member.member) ?? continue
-        let replica = replicas.lookup(member.member) ?? Replica.empty()
+        let replica = update.replicas.lookup(member.member) ?? Replica.empty()
         let event = replica.decode_and_adopt(member.ops.into_str(limit)?, state.retired.contains(member.member))?
-        replicas.insert(member.member, move replica)
-        incoming.push((move name, move event))
+        update.replicas.insert(member.member, move replica)
+        update.incoming.push((move name, move event))
     }
     for member in state.retired {
         if state.members.any(|update| update.member == member) { continue }
         let name = names.get_cloned(member) ?? continue
-        let replica = replicas.lookup(member) ?? continue
-        if replica.retire_alone() is .Some(event) { incoming.push((move name, move event)) }
-        replicas.insert(member, move replica)
+        let replica = update.replicas.lookup(member) ?? continue
+        if replica.retire_alone() is .Some(event) { update.incoming.push((move name, move event)) }
+        update.replicas.insert(member, move replica)
     }
     for failure in state.failed {
         let name = names.get_cloned(failure.member) ?? continue
-        let replica = replicas.lookup(failure.member) ?? Replica.empty()
-        if replica.fail(failure.error_json) is .Some(event) { incoming.push((move name, move event)) }
-        replicas.insert(failure.member, move replica)
-    }
-    if h.objects.accept_route_members(link, state.hold, move incoming) && h.objects.route_holds.contains(state.hold) {
-        h.objects.route_replicas.insert(state.hold, move replicas)
+        let replica = update.replicas.lookup(failure.member) ?? Replica.empty()
+        if replica.fail(failure.error_json) is .Some(event) { update.incoming.push((move name, move event)) }
+        update.replicas.insert(failure.member, move replica)
     }
 }
 
@@ -228,22 +277,31 @@ priv fn HostRuntime.receive_route_state(
 fn HostObjectTable.accept_route_members(
     mut t: HostObjectTable, link: u64, hold: u64, move incoming: Vec<(str, ReplicaEvent)>
 ) -> bool {
-    let (expected, _, key) = t.route_holds.lookup(hold) ?? return false
-    if link != expected || t.computing || t.closed { return false }
-    let idx = t.find_idx(key) ?? return false
-    let ri = t.nodes[idx].find_ref_idx(hold) ?? return false
-    if !t.nodes[idx].refs[ri].active { return false }
-    let .Ok(tx) = t.begin_tx(key) else { return false }
+    let .Some(tx) = t.stage_route_members(link, hold, move incoming) else { return false }
+    if !tx.incoming.is_empty() && t.commit_tx(mut tx).is_err() { return false }
+    if t.find_idx(tx.obj_key) is .Some(idx) && t.nodes[idx].phase == .Loading {
+        let _ = t.activate_live(tx.obj_key, 0u64, 0u64)
+    }
+    true
+}
+
+priv fn HostObjectTable.stage_route_members(
+    mut t: HostObjectTable, link: u64, hold: u64, move incoming: Vec<(str, ReplicaEvent)>
+) -> Option<ObjTx> {
+    let (expected, _, key) = t.route_holds.lookup(hold) ?? return .None
+    if link != expected || t.computing || t.closed { return .None }
+    let idx = t.find_idx(key) ?? return .None
+    let ri = t.nodes[idx].find_ref_idx(hold) ?? return .None
+    if !t.nodes[idx].refs[ri].active { return .None }
+    let .Ok(tx) = t.begin_tx(key) else { return .None }
     for (name, event) in move incoming {
         if t.nodes[idx].refs[ri].denied.contains(name) { continue }
         if t.nodes[idx].find_member_idx(name).is_none() {
-            if !t.declare_member(key, name, .Null) { return false }
+            if !t.declare_member(key, name, .Null) { return .None }
             let mi = t.nodes[idx].members.len() - 1u64
             t.nodes[idx].members[mi].has_value = false
         }
         tx.incoming.push((move name, move event))
     }
-    if !tx.incoming.is_empty() && t.commit_tx(mut tx).is_err() { return false }
-    if t.nodes[idx].phase == .Loading { let _ = t.activate_live(key, 0u64, 0u64) }
-    true
+    .Some(move tx)
 }
