@@ -2445,5 +2445,299 @@ await cliScenario("[#21510] RPC rejects a prompt when no key is configured for t
   });
 });
 
+await cliScenario("[#20900] fresh RPC state reports the selected model and an idle empty session", async (fixture) => {
+  await withParityRpc(fixture, async (rpc) => {
+    const state = await rpc.command<{ model: { provider: string; id: string }; isStreaming: boolean; messageCount: number }>("get_state");
+    assert.equal(state.model.provider, "cli-test");
+    assert.equal(state.model.id, "fixture");
+    assert.equal(state.isStreaming, false);
+    assert.equal(state.messageCount, 0);
+  });
+});
+
+await cliScenario("[#20902] manual RPC compaction persists one summary", async (fixture) => {
+  await withParityRpc(fixture, async (rpc) => {
+    await rpc.prompt("Say hello");
+    fixture.reply = () => "hello conversation summary";
+    const result = await rpc.command<{ summary: string; tokensBefore: number }>("compact", { keepTail: 1 });
+    assert.equal(result.summary, "hello conversation summary");
+    assert(result.tokensBefore > 0, JSON.stringify(result));
+    const saved = entriesOnDisk(fixture.session).filter((entry) => entry.type === "compaction");
+    assert.deepEqual(saved.map((entry) => (entry as Entry & { summary: string }).summary), [result.summary]);
+  });
+});
+
+await cliScenario("[#20906] RPC state reports the explicitly set thinking level", async (fixture) => {
+  await withParityRpc(fixture, async (rpc) => {
+    await rpc.command("set_thinking_level", { level: "high" });
+    assert.equal((await rpc.command<{ thinkingLevel: string }>("get_state")).thinkingLevel, "high");
+  });
+});
+
+await cliScenario("[#20911] RPC new_session clears the previous conversation", async (fixture) => {
+  await withParityRpc(fixture, async (rpc) => {
+    const state = () => rpc.command<{ messageCount: number; sessionId: string }>("get_state");
+    await rpc.prompt("Hello");
+    const before = await state();
+    assert(before.messageCount > 0);
+    await rpc.command("new_session");
+    const after = await state();
+    assert.equal(after.messageCount, 0);
+    assert.notEqual(after.sessionId, before.sessionId);
+  });
+});
+
+await cliScenario("[#20913] last assistant text starts absent and updates after a reply", async (fixture) => {
+  await withParityRpc(fixture, async (rpc) => {
+    const lastText = () => rpc.command<{ text?: string }>("get_last_assistant_text");
+    assert.equal((await lastText()).text, undefined);
+    fixture.reply = () => "test123";
+    await rpc.prompt("Reply with test123");
+    assert.equal((await lastText()).text, "test123");
+  });
+});
+
+await cliScenario("[#20915] RPC tree follows the entry chain and reports the same leaf", async (fixture) => {
+  type Node = { entry: Entry; children: Node[] };
+  await withParityRpc(fixture, async (rpc) => {
+    await rpc.prompt("Reply with ok");
+    const { entries, leafId } = await rpc.command<{ entries: Entry[]; leafId: string }>("get_entries");
+    const tree = await rpc.command<{ tree: Node[]; leafId: string }>("get_tree");
+    assert.equal(tree.leafId, leafId);
+    assert.equal(tree.tree.length, 1);
+    const chain: string[] = [];
+    let nodes = tree.tree;
+    while (nodes.length === 1) {
+      chain.push(nodes[0].entry.id);
+      nodes = nodes[0].children;
+    }
+    assert.equal(nodes.length, 0);
+    assert.deepEqual(chain, entries.map((entry) => entry.id));
+  });
+});
+
+await cliScenario("[#20917] setting the first session name updates RPC state and saves one session_info entry", async (fixture) => {
+  await withParityRpc(fixture, async (rpc) => {
+    const state = () => rpc.command<{ sessionName: string | null }>("get_state");
+    assert.equal((await state()).sessionName, null);
+    await rpc.prompt("Reply with ok");
+    await rpc.command("set_session_name", { name: "my-test-session" });
+    assert.equal((await state()).sessionName, "my-test-session");
+    const saved = entriesOnDisk(fixture.session).filter((entry) => entry.type === "session_info");
+    assert.deepEqual(saved.map((entry) => (entry as Entry & { name: string }).name), ["my-test-session"]);
+  });
+});
+
+await cliScenario("[#20891] RPC clear_queue returns both drained queues and prevents another turn", async (fixture) => {
+  await withParityRpc(fixture, async (rpc) => {
+    const gate = Promise.withResolvers<void>();
+    fixture.hold = gate.promise;
+    try {
+      assert.deepEqual(await rpc.command("prompt", { message: "Start" }), { disposition: "started" });
+      await waitUntil(() => fixture.requests.length === 1, "initial provider request");
+      for (const [streamingBehavior, message] of [["steer", "Change direction"], ["followUp", "Summarize when finished"]]) {
+        assert.deepEqual(await rpc.command("prompt", { message, streamingBehavior }), { disposition: "queued" });
+      }
+      assert.deepEqual(await rpc.command("clear_queue"), {
+        steering: ["Change direction"], followUp: ["Summarize when finished"],
+      });
+      assert.deepEqual(await rpc.command("clear_queue"), { steering: [], followUp: [] });
+    } finally {
+      gate.resolve();
+    }
+    await rpc.waitFor((frame) => frame.type === "agent_settled", "agent_settled");
+    await rpc.finish();
+    assert.equal(rpc.transcript.filter((frame) => frame.type === "agent_start").length, 1);
+    assert.equal(fixture.requests.length, 1);
+  });
+});
+
+await cliScenario("CLI rejects a non-session file and preserves its contents", async (fixture) => {
+  const path = join(fixture.root, "not-a-session.log");
+  const original = '{"type":"event","data":"not a session"}\n';
+  writeFileSync(path, original);
+  const run = await runParityCli(fixture, ["--session", path, "--print", ...modelArgs, "hi"]);
+  assert.equal(run.code, 1, run.stderr);
+  assert(run.stderr.includes(`Error: Session file is not a valid pi session: ${path}`), run.stderr);
+  assert.doesNotMatch(run.stderr, /SessionManager\.open|^\s+at /m);
+  assert.equal(readFileSync(path, "utf8"), original);
+});
+
+await cliScenario("plain help uses stdout when redirected", async (fixture) => {
+  const run = await runParityCli(fixture, ["--help"]);
+  assert.equal(run.code, 0, run.stderr);
+  assert.match(run.stdout, /Usage:/);
+  assert.equal(run.stderr, "");
+  assert.equal(fixture.requests.length, 0);
+});
+
+await cliScenario("CLI saves a trimmed name before the selected session fails model validation", async (fixture) => {
+  await withParityRpc(fixture, async (rpc) => { await rpc.prompt("Seed the session"); });
+  const run = await runParityCli(fixture, [
+    "--session", fixture.session, "--name", "  CLI Named Session  ", "--model", "missing-model", "--print", "hi",
+  ]);
+  assert.equal(run.code, 1, run.stderr);
+  const names = entriesOnDisk(fixture.session).filter((entry) => entry.type === "session_info")
+    .map((entry) => (entry as Entry & { name: string }).name);
+  assert.deepEqual(names, ["CLI Named Session"]);
+  assert.equal(fixture.requests.length, 1);
+});
+
+async function runParityCliWithInputBounded(fixture: CliFixture, args: string[], input: string) {
+  const child = spawnCli(fixture, args, { TMPDIR: fixture.root });
+  const streams = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    child.stdin.write(input);
+    child.stdin.end();
+    const [code, stdout, stderr] = await Promise.race([
+      Promise.all([
+        child.exited,
+        new Response(child.stdout.pipeThrough(new TransformStream(), { signal: streams.signal })).text(),
+        new Response(child.stderr.pipeThrough(new TransformStream(), { signal: streams.signal })).text(),
+      ]),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Timed out waiting for mito RPC output and exit")), 25_000);
+      }),
+    ]);
+    return { code, stdout, stderr };
+  } finally {
+    clearTimeout(timer);
+    try {
+      await stopParityChild(child);
+    } finally {
+      streams.abort();
+    }
+  }
+}
+
+await cliScenario("RPC session switch writes the model fallback warning only to stderr", async (fixture) => {
+  const saved = join(fixture.root, "old-session.jsonl");
+  await withParityRpc(fixture, async (rpc) => { await rpc.prompt("Seed the session"); });
+  const entries = entriesOnDisk(fixture.session).map((entry) => entry.type === "model_change"
+    ? { ...entry, provider: "gone", modelId: "missing-model" } : entry);
+  writeFileSync(saved, entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+  const input = JSON.stringify({ id: "switch", type: "switch_session", sessionPath: saved }) + "\n";
+  const run = await runParityCliWithInputBounded(fixture, ["--mode", "rpc", ...modelArgs, "--no-session"], input);
+  assert.equal(run.code, 0, run.stderr);
+  const frames = run.stdout.trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(frames.find((frame) => frame.id === "switch")?.success, true, run.stdout);
+  assert.match(run.stderr, /Warning: Could not restore model gone\/missing-model\. Using cli-test\/fixture/);
+  assert.doesNotMatch(run.stdout, /Could not restore model/);
+});
+
+await cliScenario("print mode reports provider failure and emits one quit shutdown", async (fixture) => {
+  const marker = shutdownMarker(fixture);
+  fixture.reply = () => Response.json({ error: { message: "provider failure" } }, { status: 400 });
+  const run = await runParityCli(fixture, [...printArgs, "hello"]);
+  assert.equal(run.code, 1, run.stderr);
+  assert.match(run.stderr, /provider failure/);
+  assert.equal(readFileSync(marker, "utf8"), "quit\n");
+});
+
+await cliScenario("[#21009] the custom CLI session ID is saved in the session header", async (fixture) => {
+  const directory = join(fixture.root, "named-sessions");
+  const id = "header-test-id";
+  const session = await batch6SeedSession(fixture, fixture.root, directory, id);
+  const [header] = entriesOnDisk(session);
+  assert.equal(header.type, "session");
+  assert.equal(header.id, id);
+});
+
+await cliScenario("[#21603] the last assistant text survives a subsequent provider error", async (fixture) => {
+  await withParityRpc(fixture, async (rpc) => {
+    fixture.reply = () => "Here is the answer.";
+    await rpc.prompt("first question");
+    const from = rpc.transcript.length;
+    fixture.reply = () => Response.json({ error: { message: "invalid request" } }, { status: 400 });
+    await rpc.prompt("second question");
+    const error = await rpc.waitFor((frame) => {
+      const message = frame.message as Frame | undefined;
+      return frame.type === "message_end" && message?.role === "assistant" && message.stopReason === "error";
+    }, "provider error", from);
+    assert.match(String((error.message as Frame).errorMessage), /invalid request/);
+    assert.equal((await rpc.command<{ text?: string }>("get_last_assistant_text")).text, "Here is the answer.");
+  });
+});
+
+await cliScenario("[#21604] a successful assistant reply without text clears the last assistant text", async (fixture) => {
+  await withParityRpc(fixture, async (rpc) => {
+    fixture.reply = () => "Here is the answer.";
+    await rpc.prompt("first question");
+    const lastText = () => rpc.command<{ text?: string }>("get_last_assistant_text");
+    assert.equal((await lastText()).text, "Here is the answer.");
+    const from = rpc.transcript.length;
+    fixture.reply = () => completion({}, "stop");
+    await rpc.prompt("second question");
+    const replies = rpc.transcript.slice(from).filter((frame) =>
+      frame.type === "message_end" && (frame.message as Frame)?.role === "assistant");
+    assert.deepEqual(replies.map((frame) => (frame.message as Frame).stopReason), ["stop"]);
+    assert.equal((await lastText()).text, undefined);
+  });
+});
+
+await cliScenario("CLI help does not create a session for a custom ID", async (fixture) => {
+  const run = await runParityCli(fixture, ["--session-id", "read-only-help", "--help"]);
+  assert.equal(run.code, 0, run.stderr);
+  assert.match(run.stdout, /Usage:/);
+  const sessions = join(fixture.agentDir, "sessions");
+  const paths = existsSync(sessions) ? readdirSync(sessions, { recursive: true }) : [];
+  assert(!paths.some((path) => path.endsWith(".jsonl")), JSON.stringify(paths));
+});
+
+await cliScenario("[#20992] a resumed request starts with the compaction summary before kept messages", async (fixture) => {
+  await withParityRpc(fixture, async (rpc) => {
+    fixture.reply = () => "response1";
+    await rpc.prompt("first");
+    fixture.reply = () => "response2";
+    await rpc.prompt("second");
+    fixture.reply = () => "Summary of the compacted conversation";
+    const compaction = await rpc.command<{ summary: string }>("compact", { keepTail: 2 });
+    assert.equal(compaction.summary, "Summary of the compacted conversation");
+  });
+  fixture.reply = () => "response3";
+  const run = await runParityCli(fixture, ["--print", ...modelArgs, "--tools", "none", "--session", fixture.session, "third"]);
+  assert.equal(run.code, 0, run.stderr);
+  assert.equal(run.stdout.trim(), "response3");
+  const { messages } = JSON.parse(fixture.requests.at(-1)!);
+  const history = messages.filter((message: { role: string }) => message.role !== "system");
+  assert.equal(history.length, 4, JSON.stringify(messages));
+  assert.match(JSON.stringify(history[0].content), /Summary of the compacted conversation/);
+  assert.deepEqual(history.slice(1), [
+    { role: "user", content: "second" },
+    { role: "assistant", content: "response2" },
+    { role: "user", content: "third" },
+  ]);
+});
+
+await cliScenario("[#21361] codemode emits only explicitly selected images, with a shared saved path", async (fixture) => {
+  extend(fixture, `
+    export default pi => {
+      pi.registerTool({
+        name: "screenshot", label: "Screenshot", description: "Capture an image",
+        parameters: ${JSON.stringify(emptyParameters)},
+        execute: async () => ({ content: [
+          { type: "text", text: "captured" },
+          { type: "image", data: ${JSON.stringify(tinyPng)}, mimeType: "image/png" },
+        ] }),
+      });
+    };
+  `);
+  const result = await runScript(fixture, `
+    text(await tools.screenshot({}));
+    image("data:image/png;base64,${tinyPng}");
+    image("data:image/png;base64,${tinyPng}");
+    text("after");
+  `, "codemode,screenshot");
+  const lines = scriptOutput(result).split("\n");
+  const path = lines[2];
+  assertSavedPng(path, fixture.root);
+  assert.deepEqual(lines, [
+    "==> text 1/2 <==", "captured", path, "<image>", path, "<image>", "==> text 2/2 <==", "after",
+  ]);
+  const images = result.result.content.filter((block) => block.type === "image");
+  assert.deepEqual(images, Array(2).fill({ type: "image", data: tinyPng, mimeType: "image/png" }));
+});
+
 console.log(`mito CLI/RPC: ${passed} passed, ${failed} failed`);
 if (failed || !passed) process.exitCode = 1;
