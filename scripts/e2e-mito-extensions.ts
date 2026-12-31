@@ -675,7 +675,8 @@ async function runTui(
   try {
     await waitFor("local/mock-model");
     await run({ write: (input) => { proc.terminal.write(input); }, waitFor });
-    proc.terminal.write("/quit\r");
+    // Use the TUI exit binding so teardown also works while the last turn is settling.
+    proc.terminal.write("\x04");
     const status = await Promise.race([proc.exited, Bun.sleep(4000).then(() => null)]);
     assert(status === 0, `TUI exit status ${status}: ${JSON.stringify(output.slice(-1500))}`);
   } finally {
@@ -2371,6 +2372,224 @@ export default function(pi) {
         const selected = readSettings(join(ie.agentDir, "settings.json")).theme;
         assert(name === "package-kept" ? selected === name : selected !== name, `${name}: selected ${selected}`);
       }
+    });
+    for (const ignoreFile of [".gitignore", ".ignore", ".fdignore"]) {
+      await isolated(`extensions: ${ignoreFile} filters auto-discovered files and directories`, async (ie) => {
+        const dir = join(ie.agentDir, "extensions");
+        writeText(join(dir, ignoreFile), "ignored.js\nignored-dir/\n");
+        writeText(join(dir, "kept.js"), makeExtToolCode("visible", "Visible file"));
+        writeText(join(dir, "ignored.js"), makeExtToolCode("ignored_file", "Ignored file"));
+        writeText(join(dir, "ignored-dir/index.ts"), makeExtToolCode("ignored_dir", "Ignored directory"));
+        const { req } = await runMitoPrompt(bin, ie, server, [], "check extension ignores");
+        assertTools(req, ["visible"], ["ignored_file", "ignored_dir"]);
+      });
+    }
+
+    for (const field of ["skills", "prompts", "themes"]) {
+      await isolated(`pkg: a ${field}-only manifest disables convention extensions for a bare source`, async (ie) => {
+        const pkg = join(ie.root, "manifest");
+        writeText(join(pkg, "package.json"), JSON.stringify({ pi: { [field]: [] } }));
+        writeText(join(pkg, "extensions/index.js"), makeExtToolCode("undeclared", "Convention tool"));
+        setSettings(ie, { packages: [pkg] });
+        const bare = await runMitoPrompt(bin, ie, server, [], "check bare package source");
+        assertTools(bare.req, [], ["undeclared"]);
+
+        setSettings(ie, { packages: [{ source: pkg }] });
+        const structured = await runMitoPrompt(bin, ie, server, [], "check structured package source");
+        assertTools(structured.req, ["undeclared"]);
+      });
+    }
+
+    for (const overrides of [
+      ["-extensions/filtered.js", "+extensions/filtered.js", "!**/filtered.js"],
+      ["!**/filtered.js", "-extensions/filtered.js", "+extensions/filtered.js"],
+      ["+extensions/filtered.js", "!**/filtered.js", "-extensions/filtered.js"],
+    ]) {
+      await isolated(`extensions: force exclusion is final for ${overrides.map((pattern) => pattern[0]).join("")}`, async (ie) => {
+        writeText(join(ie.agentDir, "extensions/filtered.js"), makeExtToolCode("filtered", "Filtered"));
+        writeText(join(ie.agentDir, "extensions/visible.js"), makeExtToolCode("visible", "Visible"));
+        setSettings(ie, { extensions: overrides });
+        const { req } = await runMitoPrompt(bin, ie, server, [], "check override precedence");
+        assertTools(req, ["visible"], ["filtered"]);
+      });
+    }
+
+    await isolated("pkg: manifest force-includes preserve the original tool registration order", async (ie) => {
+      const pkg = join(ie.root, "filter-order");
+      writeText(join(pkg, "package.json"), JSON.stringify({
+        pi: { extensions: ["tools/*.js", "!tools/a.js", "+tools/sub/../a.js"] },
+      }));
+      writeText(join(pkg, "tools/a.js"), makeExtToolCode("order", "First registration"));
+      writeText(join(pkg, "tools/z.js"), makeExtToolCode("order", "Last registration"));
+      setSettings(ie, { packages: [pkg] });
+      const { req, res } = await runMitoPrompt(bin, ie, server, [], "check manifest order");
+      const tools = JSON.stringify(req.tools);
+      assert(tools.includes("First registration") && !tools.includes("Last registration"), tools);
+      assert(res.stderr.includes("tools/z.js") && res.stderr.includes("tools/a.js"), res.stderr);
+    });
+
+    await isolated("pkg: project autoload delta filters the user install even with a project copy", async (ie) => {
+      const src = "npm:phase-four";
+      const user = join(ie.agentDir, "npm/node_modules/phase-four/extensions");
+      const project = join(ie.cwd, ".pi/npm/node_modules/phase-four/extensions");
+      writeText(join(user, "retain.js"), makeExtToolCode("user_retain", "User retained tool"));
+      writeText(join(user, "disable.js"), makeExtToolCode("user_disable", "User disabled tool"));
+      writeText(join(project, "retain.js"), makeExtToolCode("project_copy", "Project copy"));
+      setSettings(ie, { packages: [src] });
+      writeText(join(ie.cwd, ".pi/settings.json"), JSON.stringify({
+        packages: [{ source: src, autoload: false, extensions: ["-extensions/disable.js", "+extensions/retain.js"] }],
+      }));
+      const { req } = await runMitoPrompt(bin, ie, server, [], "check project delta base");
+      assertTools(req, ["user_retain"], ["user_disable", "project_copy"]);
+    });
+
+    await isolated("skills: an ignored root SKILL.md leaves visible nested skills discoverable", async (ie) => {
+      const pkg = join(ie.root, "skill-ignores");
+      writeText(join(pkg, "skills/.gitignore"), "/SKILL.md\n");
+      writeText(join(pkg, "skills/SKILL.md"), skillText("ignored-root", "Ignored root skill"));
+      writeText(join(pkg, "skills/nested/SKILL.md"), skillText("nested-visible", "Visible nested skill"));
+      setSettings(ie, { packages: [pkg] });
+      const { req } = await runMitoPrompt(bin, ie, server, [], "check nested skill");
+      const prompt = allSystemText(req);
+      assert(prompt.includes("<name>nested-visible</name>") && !prompt.includes("<name>ignored-root</name>"), prompt);
+    });
+
+    for (const [behavior, handlers, expected] of [
+      ["a handler removes itself without dropping its neighbor", `
+        const off = pi.on("before_agent_start", () => { visit("self"); off(); });
+        pi.on("before_agent_start", () => visit("neighbor"));
+      `, "self,neighbor"],
+      ["a removed pending handler still runs in the current dispatch", `
+        pi.on("before_agent_start", () => { visit("remove"); off(); });
+        const off = pi.on("before_agent_start", () => visit("pending"));
+      `, "remove,pending"],
+      ["a handler registered during dispatch is deferred", `
+        pi.on("before_agent_start", () => {
+          visit("add");
+          pi.on("before_agent_start", () => visit("new"));
+        });
+        pi.on("before_agent_start", () => visit("existing"));
+      `, "add,existing"],
+      ["duplicate subscriptions can be removed independently", `
+        const handler = () => visit("twice");
+        const remove = pi.on("before_agent_start", handler);
+        pi.on("before_agent_start", handler);
+        remove();
+        pi.on("before_agent_start", handler);
+      `, "twice,twice"],
+    ]) {
+      await isolated(`extensions: ${behavior}`, async (ie) => {
+        writeText(join(ie.cwd, "subscriptions.ts"), `
+          import { writeFileSync } from "node:fs";
+          export default function(pi) {
+            const visits = [];
+            const visit = (entry) => {
+              visits.push(entry);
+              writeFileSync("visits.log", visits.join(","));
+            };
+            ${handlers}
+          }
+        `);
+        await runMitoPrompt(bin, ie, server, ["-e", "subscriptions.ts"], "check event subscriptions");
+        const visits = readFileSync(join(ie.cwd, "visits.log"), "utf8");
+        assert(visits === expected, visits);
+      });
+    }
+
+    for (const [type, initial, second] of [
+      ["boolean", false, true],
+      ["string", "", "shadowed"],
+    ] as const) {
+      await isolated(`extensions: the first ${type} flag owns its default in the live host`, async (ie) => {
+        for (const [file, value] of [["first", initial], ["second", second]] as const) {
+          writeText(join(ie.cwd, `${file}.js`), `
+            import { writeFileSync } from "node:fs";
+            export default function(pi) {
+              pi.registerFlag("p4-flag", { type: "${type}", default: ${JSON.stringify(value)} });
+              pi.on("session_start", () => writeFileSync("${file}.out", JSON.stringify(pi.getFlag("p4-flag"))));
+            }
+          `);
+        }
+        server.reset("FLAG_REPLY");
+        const res = await runMito(bin, ["--mode", "json", "--no-session", "-e", "first.js", "-e", "second.js", "check flag"], ie);
+        assert(res.exitCode === 0 && server.requests.length === 1, res.stdout + res.stderr);
+        const want = JSON.stringify(initial);
+        for (const name of ["first", "second"]) {
+          const actual = readFileSync(join(ie.cwd, `${name}.out`), "utf8");
+          assert(actual === want, `${name}: ${actual}`);
+        }
+        assert(res.stderr.includes('Flag "--p4-flag" conflicts with'), res.stderr);
+      });
+    }
+
+    await isolated("extensions: a mistyped flag default rolls back the factory", async (ie) => {
+      writeText(join(ie.agentDir, "extensions/broken-flag.js"), makeExtToolCode("invalid_flag_tool", "Rolled back", `
+        pi.registerFlag("wrong-default", { type: "boolean", default: "false" });
+      `));
+      const { req, res } = await runMitoPrompt(bin, ie, server, [], "check invalid default");
+      assertTools(req, [], ["invalid_flag_tool"]);
+      assert(res.stderr.includes('Invalid default for flag "wrong-default": expected boolean, got string'), res.stderr);
+    });
+
+    for (const sameOwner of [true, false]) {
+      await isolated(`extensions: a late ${sameOwner ? "same-owner tool replacement wins" : "cross-owner collision preserves the first tool"}`, async (ie) => {
+        const tool = (text: string) => `pi.registerTool({ name: "late_tool", description: "Live tool",
+          parameters: { type: "object" }, execute: () => ({ content: [{ type: "text", text: "${text}" }] }) });`;
+        const update = `pi.on("before_agent_start", () => { ${tool("LATE_RESULT")} });`;
+        writeText(join(ie.cwd, "owner.js"), `export default function(pi) { ${tool("FIRST_RESULT")} ${sameOwner ? update : ""} }`);
+        const args = ["-e", "owner.js"];
+        if (!sameOwner) {
+          writeText(join(ie.cwd, "other.js"), `export default function(pi) { ${update} }`);
+          args.push("-e", "other.js");
+        }
+        server.reset("final", (_req, index) => index === 0
+          ? { toolCall: { id: "late_check", name: "late_tool", args: {} } }
+          : { text: "final" });
+        const res = await runMito(bin, ["-p", "--no-session", "--approve", ...args, "check late registration"], ie);
+        assert(res.exitCode === 0 && server.requests.length === 2, res.stderr);
+        const result = server.requests[1].messages.find((m) => m.role === "tool" && m.tool_call_id === "late_check");
+        assert(msgContentText(result) === (sameOwner ? "LATE_RESULT" : "FIRST_RESULT"), JSON.stringify(result));
+      });
+    }
+
+    await isolated("themes: package themes use the declared name and resolve color variables", async (ie) => {
+      const pkg = join(ie.root, "palette");
+      writeText(join(pkg, "themes/file-name.json"), JSON.stringify({
+        name: "named-palette", vars: { userTone: "#123456" }, colors: { userMessageBg: "userTone" },
+      }));
+      setSettings(ie, { packages: [pkg] });
+      server.reset("PALETTE_REPLY");
+      await runTui(bin, ie, [], async (tty) => {
+        tty.write("/theme named-palette\r");
+        await tty.waitFor("Theme set to named-palette");
+        tty.write("render custom palette\r");
+        await tty.waitFor("PALETTE_REPLY");
+        await tty.waitFor("48;2;18;52;86");
+      });
+    });
+
+    await isolated("themes: reload reads edited package theme variables", async (ie) => {
+      const pkg = join(ie.root, "reload-palette");
+      const path = join(pkg, "themes/palette.json");
+      const palette = (userTone: string) => JSON.stringify({
+        name: "reload-palette", vars: { userTone }, colors: { userMessageBg: "userTone" },
+      });
+      writeText(path, palette("#112233"));
+      setSettings(ie, { packages: [pkg], theme: "reload-palette" });
+      await runTui(bin, ie, [], async (tty) => {
+        server.reset("ORIGINAL_PALETTE_REPLY");
+        tty.write("original palette\r");
+        await tty.waitFor("ORIGINAL_PALETTE_REPLY");
+        await tty.waitFor("48;2;17;34;51");
+
+        writeText(path, palette("#445566"));
+        tty.write("/reload\r");
+        await tty.waitFor("Reloaded extensions");
+        server.reset("UPDATED_PALETTE_REPLY");
+        tty.write("updated palette\r");
+        await tty.waitFor("UPDATED_PALETTE_REPLY");
+        await tty.waitFor("48;2;68;85;102");
+      });
     });
   } finally {
     gitd.stop();
