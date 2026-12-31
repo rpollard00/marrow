@@ -549,12 +549,17 @@ if (pidFile) {
   try { fs.writeFileSync(pidFile, String(process.pid)); } catch {}
 }
 let sawPingReply = false;
+let sawUnsupportedReply = false;
+const stringIds = process.env.E2E_MCP_STRING_IDS === "1";
+const legacyVersion = process.env.E2E_MCP_LEGACY_VERSION === "1";
+const unsupportedRequest = process.env.E2E_MCP_UNKNOWN_REQUEST === "1";
 const TINY_PNG = ${JSON.stringify(TINY_PNG_BASE64)};
 function logEntry(entry) {
   if (!logFile) return;
   try { fs.appendFileSync(logFile, JSON.stringify(entry) + "\\n"); } catch {}
 }
 function send(obj) {
+  if (stringIds && typeof obj.id === "number") obj.id = String(obj.id);
   process.stdout.write(JSON.stringify(obj) + "\\n");
 }
 const rl = readline.createInterface({ input: process.stdin });
@@ -566,6 +571,10 @@ rl.on("line", (line) => {
     sawPingReply = "result" in msg && !("error" in msg) && typeof msg.result === "object" && msg.result !== null;
     return;
   }
+  if (msg.id === "srv-unknown") {
+    sawUnsupportedReply = msg.error?.code === -32601 && !("result" in msg);
+    return;
+  }
   if (!("id" in msg)) return;
   if (msg.method === "initialize") {
     if (tricky) {
@@ -575,7 +584,7 @@ rl.on("line", (line) => {
       jsonrpc: "2.0",
       id: msg.id,
       result: {
-        protocolVersion: "2025-06-18",
+        protocolVersion: legacyVersion ? "2025-03-26" : "2025-06-18",
         capabilities: { tools: { listChanged: true }, resources: {}, prompts: {} },
         serverInfo: { name: "stdio-test", version: "1.0.0" },
         instructions: "Stdio MCP test server"
@@ -584,6 +593,7 @@ rl.on("line", (line) => {
     return;
   }
   if (msg.method === "tools/list") {
+    if (unsupportedRequest) send({jsonrpc: "2.0", id: "srv-unknown", method: "sampling/createMessage"});
     if (tricky) {
       send({ jsonrpc: "2.0", id: "srv-ping", method: "ping", params: {} });
       send({ jsonrpc: "2.0", method: "notifications/tools/list_changed", params: {} });
@@ -652,7 +662,9 @@ rl.on("line", (line) => {
           type: "text",
           text: "ENV=" + String(process.env.E2E_MCP_SECRET ?? "") +
             " PATH_OK=" + String(Boolean(process.env.PATH)) +
-            " PING=" + String(sawPingReply)
+            " PING=" + String(sawPingReply) +
+            " UNKNOWN=" + String(sawUnsupportedReply) +
+            " RESUME_TOKEN_PRESENT=" + String("OSC7577_TOKEN" in process.env)
         }]
       };
     }
@@ -2659,6 +2671,51 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
       );
       return `codemode preserved empty isError content=[]; direct structuredContent capped to len=${directEnd.text.length}`;
     });
+    for (const setting of [
+      { name: "user disables the MCP builtin", user: "-builtin:mcp", project: undefined, approve: true, enabled: false },
+      { name: "trusted project re-enables the MCP builtin", user: "-builtin:mcp", project: "+builtin:mcp", approve: true, enabled: true },
+      { name: "untrusted project cannot re-enable the MCP builtin", user: "-builtin:mcp", project: "+builtin:mcp", approve: false, enabled: false },
+    ]) {
+      await runScenario(setting.name, async (env) => {
+        const server = createStdioMcpServerScript(env.root);
+        const pid = join(env.root, "override.pid");
+        writeMcpConfig(env, { mcpServers: { demo: { command: process.execPath, args: [server, pid], exposure: "direct" } } });
+        writeFileSync(join(env.agentDir, "settings.json"), JSON.stringify({ extensions: [setting.user] }));
+        if (setting.project) {
+          const projectDir = join(env.cwd, ".pi");
+          mkdirSync(projectDir, { recursive: true });
+          writeFileSync(join(projectDir, "settings.json"), JSON.stringify({ extensions: [setting.project] }));
+        }
+        const res = await runJson(env, [setting.approve ? "--approve" : "--no-approve"]);
+        assert(res.code === 0, res.stderr);
+        assert(existsSync(pid) === setting.enabled, "stdio server launch disagreed with the extension override");
+        assert(toolDefMap(res.reqs[0]).has("mcp__demo__echo") === setting.enabled, "provider tool list disagreed with override");
+        return setting.enabled ? "native MCP server was connected" : "native MCP server stayed disabled";
+      });
+    }
+
+    for (const fixture of [
+      { name: "MCP 2025-03-26 and string response IDs", env: { E2E_MCP_STRING_IDS: "1", E2E_MCP_LEGACY_VERSION: "1" }, expected: "ECHO:legacy", tool: "echo", args: { text: "legacy" } },
+      { name: "Unsupported server request receives a JSON-RPC error", env: { E2E_MCP_UNKNOWN_REQUEST: "1" }, expected: "UNKNOWN=true", tool: "env_echo", args: {} },
+      { name: "OSC 7577 token stays out of subprocess environments", env: {}, expected: "RESUME_TOKEN_PRESENT=false", tool: "env_echo", args: {} },
+    ]) {
+      await runScenario(fixture.name, async (env) => {
+        env.env.OSC7577_TOKEN = "resume-fixture-token";
+        const server = createStdioMcpServerScript(env.root);
+        writeMcpConfig(env, {
+          mcpServers: { demo: { command: process.execPath, args: [server], exposure: "direct", env: fixture.env } },
+        });
+        mock.setTurns([
+          { toolCalls: [{ id: "tc_rpc_fixture", name: `mcp__demo__${fixture.tool}`, args: fixture.args }] },
+          { text: "done" },
+        ]);
+        const res = await runJson(env, []);
+        assert(res.code === 0, res.stderr);
+        const end = res.ends.get("tc_rpc_fixture");
+        assert(end && !end.isError && end.text.includes(fixture.expected), JSON.stringify(end));
+        return end.text;
+      });
+    }
   } finally {
     httpMcp.stop();
     mock.stop();

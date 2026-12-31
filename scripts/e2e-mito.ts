@@ -391,6 +391,7 @@ function createIsolatedEnv(baseUrl: string): IsolatedEnv {
     PI_CODING_AGENT_DIR: agentDir,
     TERM: "xterm-256color",
     NO_COLOR: "1",
+    PI_BUN_BIN: process.env.PI_BUN_BIN ?? process.execPath,
   };
   return {
     root,
@@ -437,6 +438,61 @@ async function runMito(
     throw new Error(`mito timed out after ${timeoutMs}ms: ${args.join(" ")}\nstdout=${stdout}\nstderr=${stderr}`);
   }
   return { code, stdout, stderr };
+}
+
+async function runTui(
+  bin: string,
+  args: string[],
+  env: IsolatedEnv,
+  steps: Array<[string, string]>,
+): Promise<{ pid: number; code: number; output: string }> {
+  const driver = String.raw`
+import errno, fcntl, json, os, pty, select, struct, subprocess, sys, termios, time
+steps = json.loads(sys.argv[1])
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 100, 0, 0))
+child = subprocess.Popen(sys.argv[2:], stdin=slave, stdout=slave, stderr=slave)
+os.close(slave)
+output = bytearray()
+deadline = time.monotonic() + 15
+try:
+    while True:
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"PTY timed out, pending steps: {steps}, output: {bytes(output[-3000:])!r}")
+        if not select.select([master], [], [], 0.1)[0]:
+            continue
+        try:
+            data = os.read(master, 8192)
+        except OSError as e:
+            if e.errno != errno.EIO:
+                raise
+            break
+        if not data:
+            break
+        output += data
+        while steps and steps[0][0].encode() in output:
+            _, keys = steps.pop(0)
+            os.write(master, keys.encode())
+    if steps:
+        raise RuntimeError(f"PTY exited with pending steps: {steps}, output: {bytes(output[-3000:])!r}")
+    print(json.dumps({"pid": child.pid, "code": child.wait(timeout=1), "output": output.decode(errors="replace")}))
+finally:
+    if child.poll() is None:
+        child.kill()
+        child.wait()
+    os.close(master)
+`;
+  const proc = Bun.spawn(["python3", "-c", driver, JSON.stringify(steps), bin, ...args], {
+    cwd: env.cwd,
+    env: env.env,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited,
+  ]);
+  assert(code === 0, stderr);
+  return JSON.parse(stdout);
 }
 
 function parseJsonLines(text: string): Array<Record<string, unknown>> {
@@ -1422,6 +1478,140 @@ async function main() {
         }
       }
       return "trailing-slash Git URLs install and rediscover; the shallow clone refreshes its pinned branch";
+    });
+    for (const mode of ["text", "json", "rpc"] as const) {
+      await runScenario(`First-request context transformation in ${mode} mode`, async (env) => {
+        const ext = join(env.cwd, "context.mjs");
+        writeFileSync(ext, `export default pi => pi.on("context", ev => ({
+          messages: ev.messages.map(m => m.role === "user"
+            ? { ...m, content: [{ type: "text", text: "CONTEXT_REPLACED" }] }
+            : m)
+        }));`);
+        const args = modelArgs(mock.baseUrl, ["--mode", mode, "--no-session", "-e", ext]);
+        if (mode === "rpc") {
+          const rpc = new RpcClient(bin, args, env);
+          try {
+            rpc.send({ id: "context", type: "prompt", message: "ORIGINAL_PROMPT" });
+            assert((await rpc.waitForResponse("context")).success === true, "RPC prompt failed");
+            await rpc.waitFor(ev => ev.type === "agent_end", "context run completion");
+          } finally {
+            await rpc.close();
+          }
+        } else {
+          const res = await runMito(bin, [...args, "-p", "ORIGINAL_PROMPT"], env);
+          assert(res.code === 0, res.stderr);
+        }
+        const messages = JSON.stringify(mock.requests[0]?.messages ?? []);
+        assert(messages.includes("CONTEXT_REPLACED") && !messages.includes("ORIGINAL_PROMPT"), messages);
+        return "first provider request contained the transformed user message";
+      });
+    }
+
+    await runScenario("Session-start user and custom messages enter the first request", async (env) => {
+      const ext = join(env.cwd, "startup.mjs");
+      writeFileSync(ext, `export default pi => pi.on("session_start", () => {
+        pi.sendUserMessage([{type: "text", text: "STARTUP_USER_MARKER"}]);
+        pi.sendMessage({ customType: "startup-fixture", content: "STARTUP_CUSTOM_MARKER", display: false });
+      });`);
+      const res = await runMito(bin, modelArgs(mock.baseUrl, ["--mode", "json", "--no-session", "-e", ext, "prompt"]), env);
+      assert(res.code === 0, res.stderr);
+      const messages = JSON.stringify(mock.requests[0]?.messages ?? []);
+      assert(messages.includes("STARTUP_USER_MARKER") && messages.includes("STARTUP_CUSTOM_MARKER"), messages);
+      return "startup collected both user and custom messages";
+    });
+
+    await runScenario("Before-agent-start returned message enters the provider context", async (env) => {
+      const ext = join(env.cwd, "before.mjs");
+      writeFileSync(ext, `export default pi => pi.on("before_agent_start", () => ({
+        message: { customType: "before-fixture", content: [{type:"text", text:"BEFORE_AGENT_MARKER"}], display: false }
+      }));`);
+      const res = await runMito(bin, modelArgs(mock.baseUrl, ["--mode", "json", "--no-session", "-e", ext, "prompt"]), env);
+      assert(res.code === 0, res.stderr);
+      const messages = JSON.stringify(mock.requests[0]?.messages ?? []);
+      assert(messages.includes("BEFORE_AGENT_MARKER"), messages);
+      return "provider received the returned extension message";
+    });
+
+    for (const hook of ["tool_call", "tool_result"] as const) {
+      await runScenario(`Built-in tools honor ${hook} changes`, async (env) => {
+        const ext = join(env.cwd, "tools.mjs");
+        const path = join(env.cwd, "hook.txt");
+        writeFileSync(ext, hook === "tool_call"
+          ? `export default pi => pi.on("tool_call", ev => { if (ev.toolName === "write") ev.input.content = "CHANGED"; });`
+          : `export default pi => pi.on("tool_result", ev => ev.toolName === "write"
+            ? { content: [{type: "text", text: "PATCHED_RESULT"}], isError: true } : undefined);`);
+        mock.setTurns([{ toolCalls: [{ id: "hook-call", name: "write", args: {path, content: "ORIGINAL"} }] }, { text: "done" }]);
+        const res = await runMito(bin, modelArgs(mock.baseUrl, ["--mode", "json", "--no-session", "-e", ext, "tool hook"]), env);
+        assert(res.code === 0, res.stderr);
+        if (hook === "tool_call") {
+          assert(readFileSync(path, "utf8") === "CHANGED", "write used its original input");
+        } else {
+          const end = collectToolExecutionEnds(parseJsonLines(res.stdout)).get("hook-call");
+          assert(end?.isError && end.text === "PATCHED_RESULT", JSON.stringify(end));
+          assert(extractToolResultText(mock.requests[1]?.messages ?? [], "hook-call") === "PATCHED_RESULT", "provider missed the patched result");
+        }
+        return "the native write path applied the extension hook";
+      });
+    }
+
+    await runScenario("RPC forwards a Responses API tool-call namespace", async (env) => {
+      const item = { type: "function_call", id: "fc_test", call_id: "call_test", name: "lookup", arguments: "{}" };
+      let first = true;
+      const server = Bun.serve({
+        hostname: "127.0.0.1", port: 0,
+        fetch() {
+          const events: unknown[] = first ? [
+            { type: "response.output_item.added", output_index: 0, item },
+            { type: "response.output_item.done", output_index: 0, item: { ...item, namespace: "dynamic_tools" } },
+          ] : [];
+          first = false;
+          events.push({ type: "response.completed", response: { id: "resp_test", status: "completed" } });
+          return new Response(events.map(ev => `data: ${JSON.stringify(ev)}\n\n`).join(""), {
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        },
+      });
+      const base = `http://127.0.0.1:${server.port}/v1`;
+      const args = modelArgs(base, ["--mode", "rpc", "--no-session"]);
+      args[args.indexOf("--api") + 1] = "openai-responses";
+      const rpc = new RpcClient(bin, args, env);
+      try {
+        rpc.send({ id: "namespace", type: "prompt", message: "Call lookup" });
+        assert((await rpc.waitForResponse("namespace")).success === true, rpc.stderr);
+        await rpc.waitFor(ev => ev.type === "message_end" && JSON.stringify(ev).includes('"namespace":"dynamic_tools"'),
+          "assistant message with namespaced tool call", 5000);
+        return "RPC message_end retained the SSE namespace";
+      } finally {
+        await rpc.close();
+        server.stop(true);
+      }
+    });
+
+    await runScenario("OSC 7577 uses the actual PID and clears during streaming quit", async (env) => {
+      env.env.OSC7577_TOKEN = "resume-fixture-token";
+      mock.setTurns([{ slowChunks: 80, slowDelayMs: 120 }]);
+      const result = await runTui(bin, modelArgs(mock.baseUrl, ["--approve", "--offline", "stream until quit"]), env, [["chunk-0", "\x04"]]);
+      assert(result.code === 0, result.output);
+      const reports = [...result.output.matchAll(/\x1b\]7577;([^\x1b]+)\x1b\\/g)].map(match => match[1]);
+      assert(reports.length === 2, JSON.stringify(reports));
+      assert(reports.every(report => report.includes(`pid=${result.pid}:`)), JSON.stringify(reports));
+      assert(reports[1].includes("clear=1"), reports[1]);
+      assert(mock.requests[0]?.contentChunksSent < 80, "stream finished before quit");
+      return "both the advertisement and the streaming-quit clear carried the child PID";
+    });
+
+    await runScenario("Explicit CLI theme remains available under --no-themes", async (env) => {
+      const explicit = join(env.cwd, "explicit.json");
+      const auto = join(env.agentDir, "themes", "automatic.json");
+      mkdirSync(join(env.agentDir, "themes"), { recursive: true });
+      writeFileSync(explicit, JSON.stringify({ name: "explicit-fixture", colors: { accent: "#abcdef" } }));
+      writeFileSync(auto, JSON.stringify({ name: "automatic-fixture", colors: { accent: "#abcdef" } }));
+      const result = await runTui(bin, modelArgs(mock.baseUrl, ["--approve", "--offline", "--no-themes", "--theme", explicit]), env,
+        [["\x1b[?2004h", "/theme explicit-fixture\r"], ["Theme set to explicit-fixture", "/theme automatic-fixture\r"],
+          ["Theme set to dark", "\x04"]]);
+      assert(result.code === 0, result.output);
+      assert(!result.output.includes("Theme set to automatic-fixture"), "automatic theme was discovered");
+      return "the TUI selected the explicit theme while skipping auto-discovery";
     });
   } finally {
     mock.stop();

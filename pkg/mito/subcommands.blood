@@ -510,6 +510,7 @@ pub fn ext_host_exec_tool(
                 .Ok(r) => .Some(marrow.mito_core.ToolDispatchResult {
                     content: r.content,
                     is_error: r.is_error,
+                    details_json: r.details_json,
                 })
                 .Err(err) => .Some(marrow.mito_core.ToolDispatchResult {
                     content: [.Text { text: "Extension tool error: $err" }],
@@ -578,7 +579,7 @@ pub fn discover_loaded_extension_paths(
     no_extensions: bool,
     include_project: bool,
 ) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
-    marrow.mito_extensions.discover_extension_paths(
+    let raw = marrow.mito_extensions.discover_extension_paths(
         agent_dir,
         cwd,
         explicit_paths,
@@ -587,6 +588,13 @@ pub fn discover_loaded_extension_paths(
             include_project,
         }
     )
+    let files: Vec<str> = []
+    for p in raw {
+        if !p.starts_with("builtin:") {
+            files.push(p)
+        }
+    }
+    files
 }
 
 /// Expands configured `"skills"` paths from `settings.json` (plus `~/.agents/skills` when present).
@@ -1088,12 +1096,154 @@ pub fn build_next_turn_snapshot_from_ext_result(
     snap
 }
 
+priv fn decode_extension_message(raw: str) -> Option<marrow.mito_ai.Message> {
+    let line = "{\"type\":\"message\",\"message\":$raw}"
+    if (try marrow.mito_core.parse_entry_line(line, 1u64)) is .Ok(entry) {
+        if entry.payload is .Message { message } { return .Some(message) }
+    }
+    .None
+}
+
+priv fn transform_extension_context(
+    ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>,
+    messages: Vec<marrow.mito_ai.Message>,
+    opts: marrow.mito_extensions.ExtCallOptions
+) -> Vec<marrow.mito_ai.Message> needs { std.sys.Clock } {
+    if (ext_host.with_mutex { hosts => hosts.is_empty() }) { return messages.clone() }
+    let original: Map<str, marrow.mito_ai.Message> = Map.new()
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_array("messages") { mut w =>
+            for msg in messages {
+                let body = std.json.Writer.new()
+                write_message_obj(mut body, msg)
+                let raw = body.finish()
+                original.insert(raw.clone(), msg.clone())
+                let _ = (try w.raw(raw)).ok()
+            }
+        }
+    }
+    let .Some(res) = ext_host_emit_event(ext_host, "context", w.finish(), opts) else { return messages.clone() }
+    let bytes = std.bytes.of_str(res.payload_json)
+    let cur = std.json.Cursor.new(bytes)
+    let .Some(items) = c_field(cur, "messages") else { return messages.clone() }
+    if c_kind(items) != .Array { return messages.clone() }
+    let it = items
+    let transformed: Vec<marrow.mito_ai.Message> = []
+    while ((try it.next_elem()).ok() ?? .None) is .Some(item) {
+        let raw = c_raw(item) ?? return messages.clone()
+        let msg = original.lookup(raw) ?? decode_extension_message(raw) ?? return messages.clone()
+        transformed.push(msg)
+    }
+    transformed
+}
+
+priv fn extension_tool_call_outcome(
+    ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>,
+    tool_name: str,
+    res: marrow.mito_extensions.ExtEventResult
+) -> marrow.mito_core.ToolCallHookOutcome {
+    // The sidecar uses the original input to match a registered tool to its pending call.
+    let sidecar_tool = ext_host.with_mutex { mut hosts =>
+        let .Ok(h) = try Vec.pop_linear(mut hosts) else { return false }
+        let registered = h.has_tool(tool_name)
+        Vec.push_linear(mut hosts, move h)
+        registered
+    }
+    let bytes = std.bytes.of_str(res.payload_json)
+    let cur = std.json.Cursor.new(bytes)
+    let input: Option<str> = if !sidecar_tool && c_field(cur, "input") is .Some(v) && c_kind(v) == .Object {
+        c_raw(v)
+    } else {
+        .None
+    }
+    marrow.mito_core.ToolCallHookOutcome {
+        block: res.blocked,
+        reason: res.reason.clone(),
+        mutated_args_json: input,
+    }
+}
+
+priv fn extension_tool_result_outcome(res: marrow.mito_extensions.ExtEventResult) -> marrow.mito_core.ToolResultHookOutcome {
+    let bytes = std.bytes.of_str(res.payload_json)
+    let cur = std.json.Cursor.new(bytes)
+    let content: Option<Vec<marrow.mito_ai.ContentBlock>> = if c_field(cur, "content") is .Some(v) && c_kind(v) == .Array {
+        let raw = c_raw(v) ?? "[]"
+        if decode_extension_message("{\"role\":\"toolResult\",\"content\":$raw}") is .Some(.ToolResult { msg }) {
+            .Some(msg.content)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    marrow.mito_core.ToolResultHookOutcome {
+        content_override: content,
+        is_error_override: c_fbool(cur, "isError"),
+    }
+}
+
+/// Decodes the sidecar's sendMessage and sendUserMessage collectors.
+priv fn extension_injected_messages(res: marrow.mito_extensions.ExtEventResult) -> Vec<marrow.mito_core.EntryPayload> {
+    let messages: Vec<marrow.mito_core.EntryPayload> = []
+    for raw in res.messages_json {
+        let bytes = std.bytes.of_str(raw)
+        let cur = std.json.Cursor.new(bytes)
+        let .Some(msg) = c_field(cur, "message") else { continue }
+        let content = c_field(msg, "content") ?? continue
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("type", "custom_message")
+            w.field_str("customType", c_fstr(msg, "customType") ?? "extension")
+            w.field_bool("display", c_fbool(msg, "display") ?? true)
+            write_raw_json_or(mut w, "content", c_raw(content) ?? "", "\"\"")
+        }
+        if (try marrow.mito_core.parse_entry_line(w.finish(), 1u64)) is .Ok(entry) {
+            messages.push(entry.payload)
+        }
+    }
+    for raw in res.user_messages_json {
+        let bytes = std.bytes.of_str(raw)
+        let cur = std.json.Cursor.new(bytes)
+        let content = c_field(cur, "content") ?? continue
+        let text = c_raw(content) ?? continue
+        if decode_extension_message("{\"role\":\"user\",\"content\":$text}") is .Some(message) {
+            messages.push(.Message { message })
+        }
+    }
+    messages
+}
+
+priv fn extension_before_agent_start_outcome(res: marrow.mito_extensions.ExtEventResult) -> marrow.mito_core.BeforeAgentStartOutcome {
+    let injected: Vec<str> = []
+    for payload in extension_injected_messages(res) {
+        match payload {
+            .CustomMessage { content, .. } => injected.push(content.clone())
+            .Message { message: .User { msg } } => {
+                let parts: Vec<str> = []
+                for block in msg.content {
+                    if block is .Text { text, .. } { parts.push(text.clone()) }
+                }
+                injected.push(marrow.mito_ai.join_strs(parts, ""))
+            }
+            _ => ()
+        }
+    }
+    marrow.mito_core.BeforeAgentStartOutcome {
+        system_prompt_override: res.system_prompt.clone(),
+        injected_messages: injected,
+        blocked: res.blocked,
+        block_reason: res.reason.clone(),
+    }
+}
+
 /// Bridges `marrow.mito_extensions.ExtensionHost` lifecycle events into `SessionEngine`'s `EngineHooks`.
 pub layer ExtensionEngineHooks(
     ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>,
     cwd: str,
-    has_ui: bool,
-    streaming_flag: std.sync.Shared<std.sync.Atomic<bool>>
+    mode: str,
+    streaming_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    first_context: std.sync.Shared<std.sync.Atomic<bool>>
 ): marrow.mito_core.EngineHooks
     needs { std.sys.Clock }
 {
@@ -1106,16 +1256,10 @@ pub layer ExtensionEngineHooks(
         let payload = w.finish()
         let opts = marrow.mito_extensions.ExtCallOptions {
             cwd: cwd.clone(),
-            has_ui,
-            mode: if has_ui { "tui" } else { "rpc" },
+            mode: mode.clone(),
         }
         if ext_host_emit_event(ext_host, "before_agent_start", payload, opts) is .Some(res) {
-            return marrow.mito_core.BeforeAgentStartOutcome {
-                system_prompt_override: res.system_prompt,
-                injected_messages: [],
-                blocked: res.blocked,
-                block_reason: res.reason,
-            }
+            return extension_before_agent_start_outcome(res)
         }
         marrow.mito_core.BeforeAgentStartOutcome {}
     }
@@ -1134,14 +1278,10 @@ pub layer ExtensionEngineHooks(
         let payload = w.finish()
         let opts = marrow.mito_extensions.ExtCallOptions {
             cwd: cwd.clone(),
-            has_ui,
-            mode: if has_ui { "tui" } else { "rpc" },
+            mode: mode.clone(),
         }
         if ext_host_emit_event(ext_host, "tool_call", payload, opts) is .Some(res) {
-            return marrow.mito_core.ToolCallHookOutcome {
-                block: res.blocked,
-                reason: res.reason,
-            }
+            return extension_tool_call_outcome(ext_host, tool_name, res)
         }
         marrow.mito_core.ToolCallHookOutcome {}
     }
@@ -1158,17 +1298,29 @@ pub layer ExtensionEngineHooks(
             w.field_str("toolName", tool_name)
             write_raw_json_or(mut w, "input", args_json, "{}")
             write_content_blocks(mut w, result.content)
+            if result.details_json is .Some(details) {
+                write_raw_json_or(mut w, "details", details, "{}")
+            }
             w.field_bool("isError", result.is_error)
         }
         let payload = w.finish()
         let opts = marrow.mito_extensions.ExtCallOptions {
             cwd: cwd.clone(),
-            has_ui,
-            mode: if has_ui { "tui" } else { "rpc" },
+            mode: mode.clone(),
         }
-        let _ = ext_host_emit_event(ext_host, "tool_result", payload, opts)
+        if ext_host_emit_event(ext_host, "tool_result", payload, opts) is .Some(res) {
+            return extension_tool_result_outcome(res)
+        }
         marrow.mito_core.ToolResultHookOutcome {}
     }
+    fn transform_context(messages: Vec<marrow.mito_ai.Message>) -> Vec<marrow.mito_ai.Message> {
+        if marrow.mito_core.atomic_try_acquire_stream_flag(first_context) {
+            let opts = marrow.mito_extensions.ExtCallOptions { cwd: cwd.clone(), mode: mode.clone() }
+            return transform_extension_context(ext_host, messages, opts)
+        }
+        messages.clone()
+    }
+
     fn prepare_next_turn(
         turn_index: u32,
         context_messages: Vec<marrow.mito_ai.Message>
@@ -1176,8 +1328,7 @@ pub layer ExtensionEngineHooks(
         let payload = encode_prepare_next_turn_payload(turn_index, context_messages)
         let opts = marrow.mito_extensions.ExtCallOptions {
             cwd: cwd.clone(),
-            has_ui,
-            mode: if has_ui { "tui" } else { "rpc" },
+            mode: mode.clone(),
         }
         if ext_host_emit_event(ext_host, "prepare_next_turn", payload, opts) is .Some(res) {
             return build_next_turn_snapshot_from_ext_result(res)
@@ -1204,8 +1355,7 @@ pub layer ExtensionEngineHooks(
     ) -> Option<std.Result<marrow.mito_core.VirtualRouteDecision, str>> {
         let opts = marrow.mito_extensions.ExtCallOptions {
             cwd: cwd.clone(),
-            has_ui,
-            mode: if has_ui { "tui" } else { "rpc" },
+            mode: mode.clone(),
         }
         ext_host_route_virtual_model(ext_host, provider, model_id, req, state_json, opts)
     }
