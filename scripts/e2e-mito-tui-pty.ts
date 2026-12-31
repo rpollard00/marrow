@@ -4180,6 +4180,160 @@ await batch9("autocomplete.backspacing-the-only-slash-dismisses-commands [#24960
   assert.equal(f.calls(), 0);
 });
 
+const batch10 = (name: string, opts: Options, test: (s: Screen, f: Fixture) => Promise<void>) =>
+  run("batch10." + name, opts, f => withBatch6Pane(f, s => test(s, f)));
+
+const jumpForward = "\x1d", jumpBackward = esc + jumpForward;
+const jumpLine = "hello world", jumpLines = "abc\ndef\nghi";
+// Pi 1.12.0 packages/tui/test/editor.test.ts
+const batch10EditorCases: [string, ComposerStep[]][] = [
+  ["jump-finds-first-occurrence-on-the-line [#24969]", [
+    [jumpLine + lineStart, jumpLine, [0, 0]],
+    [jumpForward + "o", jumpLine, [0, 4]],
+  ]],
+  ["jump-skips-the-occurrence-at-the-cursor [#24970]", [
+    [jumpLine + lineStart + right.repeat(4), jumpLine, [0, 4]],
+    [jumpForward + "o", jumpLine, [0, 7]],
+  ]],
+  ["jump-crosses-lines-forward [#24971]", [
+    [paste(jumpLines) + up.repeat(2) + lineStart, jumpLines, [0, 0]],
+    [jumpForward + "g", jumpLines, [2, 0]],
+  ]],
+  ["backward-jump-finds-the-nearest-occurrence [#24972]", [
+    [jumpLine, jumpLine, [0, 11]],
+    [jumpBackward + "o", jumpLine, [0, 7]],
+  ]],
+  ["jump-crosses-lines-backward [#24973]", [
+    [paste(jumpLines), jumpLines, [2, 3]],
+    [jumpBackward + "a", jumpLines, [0, 0]],
+  ]],
+  // The inserted bar proves a no-match jump was processed and the cursor stayed put.
+  ["forward-jump-with-no-match-keeps-the-cursor [#24974]", [
+    [jumpLine + lineStart, jumpLine, [0, 0]],
+    [jumpForward + "z" + "|", "|hello world", [0, 1]],
+  ]],
+  ["backward-jump-with-no-match-keeps-the-cursor [#24975]", [
+    [jumpLine, jumpLine, [0, 11]],
+    [jumpBackward + "z" + "|", "hello world|", [0, 12]],
+  ]],
+  ["jump-matches-case [#24976]", [
+    ["Hello World" + lineStart, "Hello World", [0, 0]],
+    [jumpForward + "h" + "|", "|Hello World", [0, 1]],
+    ["\x7f" + jumpForward + "W", "Hello World", [0, 6]],
+  ]],
+  ["repeating-the-forward-jump-binding-cancels-it [#24977]", [
+    [jumpLine + lineStart, jumpLine, [0, 0]],
+    [jumpForward.repeat(2) + "o", "ohello world", [0, 1]],
+  ]],
+  ["escape-cancels-a-pending-jump [#24978]", [
+    [jumpLine + lineStart, jumpLine, [0, 0]],
+    [jumpForward + csi + "27u" + "o", "ohello world", [0, 1]],
+  ]],
+  ["repeating-the-backward-jump-binding-cancels-it [#24979]", [
+    [jumpLine, jumpLine, [0, 11]],
+    [jumpBackward.repeat(2) + "o", "hello worldo", [0, 12]],
+  ]],
+  ["jump-finds-punctuation [#24980]", [
+    ["foo(bar) = baz;" + lineStart, "foo(bar) = baz;", [0, 0]],
+    [jumpForward + "(", "foo(bar) = baz;", [0, 3]],
+    [jumpForward + "=", "foo(bar) = baz;", [0, 9]],
+  ]],
+  ["jump-on-an-empty-draft-consumes-the-target [#24981]", [
+    [jumpForward + "x" + "|", "|", [0, 1]],
+  ]],
+  ["jump-starts-a-new-undo-unit [#24982]", [
+    [jumpLine + lineStart + "x", "xhello world", [0, 1]],
+    [jumpForward + "o" + "Y", "xhellYo world", [0, 6]],
+    [undo, "xhello world", [0, 5]],
+  ]],
+  ["shifted-kitty-letter-inserts-text [#24844]", [
+    [csi + "69;2u", "E", [0, 1]],
+  ]],
+  ["shifted-xterm-letter-inserts-text [#24845]", [
+    [csi + "27;2;69~", "E", [0, 1]],
+  ]],
+  ["inserts-between-umlauts-after-left-arrow [#24849]", [
+    ["äöü", "äöü", [0, 3]],
+    [left.repeat(2) + "x", "äxöü", [0, 2]],
+  ]],
+  ["left-arrow-crosses-one-emoji-per-press [#24850]", [
+    ["😀👍🎉", "😀👍🎉", [0, 6]],
+    [left, "😀👍🎉", [0, 4]],
+    [left + "x", "😀x👍🎉", [0, 3]],
+  ]],
+  ["undo-removes-spaces-one-at-a-time [#24912]", [
+    ["hello  ", "hello  ", [0, 7]],
+    [undo, "hello ", [0, 6]], [undo, "hello", [0, 5]], [undo, ""],
+  ]],
+  ["undo-restores-text-and-cursor-after-single-line-paste [#24921]", [
+    [jumpLine + lineStart + right.repeat(5), jumpLine, [0, 5]],
+    [paste("beep boop"), "hellobeep boop world", [0, 14]],
+    [undo, jumpLine, [0, 5]], ["|", "hello| world", [0, 6]],
+  ]],
+  ["undo-restores-text-and-cursor-after-multiline-paste [#24924]", [
+    [jumpLine + lineStart + right.repeat(5), jumpLine, [0, 5]],
+    [paste("line1\nline2\nline3"), "helloline1\nline2\nline3 world", [2, 5]],
+    [undo, jumpLine, [0, 5]], ["|", "hello| world", [0, 6]],
+  ]],
+];
+
+for (const [name, steps] of batch10EditorCases) {
+  await batch10("editor." + name, { turns: ["Draft received"] }, async (s, f) => {
+    await expectComposer(s, "");
+    for (const [keys, text, cursor] of steps) {
+      s.send(keys);
+      await expectComposer(s, text, cursor);
+    }
+    assert.equal(f.calls(), 0);
+    const expected = steps.at(-1)![1];
+    if (expected) {
+      await batch8Submit(s, "", "Draft received");
+      await expectBatch6Exchange(f, expected, "Draft received");
+    }
+  });
+}
+
+// Pi 1.12.0 packages/tui/test/autocomplete.test.ts
+for (const [name, query, file] of [
+  ["extension-in-attachment-query [#24755]", "@file.txt", "file.txt"],
+  ["case-insensitive-attachment-query [#24758]", "@re", "README.md"],
+]) {
+  await run("batch10.autocomplete." + name, {
+    files: ["project/" + file], turns: ["Unexpected submission"],
+  }, async f => {
+    // Keep generated agent state outside the workspace being searched.
+    await withBatch6Pane({ ...f, root: join(f.root, "project") }, async s => {
+      s.send(query);
+      const pane = await s.see("→ @" + file);
+      const rows = pane.split("\n").flatMap(row => {
+        const match = row.match(/^ │ (?:→ |  )@(.+?) +│/);
+        return match ? [match[1]] : [];
+      });
+      assert.deepEqual(rows, [file]);
+      s.send("\t|");
+      await expectComposer(s, "@" + file + " |");
+      s.send(killStart);
+      await expectComposer(s, "");
+      assert.equal(f.calls(), 0);
+    });
+  });
+}
+
+for (const [name, query, file, files, cells] of [
+  ["unprefixed-cjk-tab-completion [#24783]", "文档/说", "文档/说明.md", ["文档/说明.md"], 13],
+  ["tab-keeps-the-relative-path-prefix [#24784]", "./up", "./update.sh", ["update.sh", "utils.ts"], 12],
+] as const) {
+  await batch10("autocomplete." + name, { files: [...files], turns: ["Unexpected submission"] }, async (s, f) => {
+    s.send(query);
+    await expectComposer(s, query);
+    s.send("\t|");
+    await expectComposer(s, file + "|", [0, cells]);
+    s.send(killStart);
+    await expectComposer(s, "");
+    assert.equal(f.calls(), 0);
+  });
+}
+
 assert(passed + failed > 0, "filter matched no tests");
 console.log("[e2e-mito-tui-pty] " + passed + " passed, " + failed + " failed, 0 skipped (" + (passed + failed) + " total)");
 if (failed) process.exitCode = 1;
