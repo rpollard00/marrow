@@ -13,6 +13,9 @@ Run `./scripts/ci.sh` before every push (installed as `.git/hooks/pre-push` via 
 
 - **Always delegate via T3 (`mcp_t3-code_delegate_task`)** — NEVER via Antigravity `invoke_subagent` (especially for `gemini-helium`, so workers get full T3 worktree/runtime access without sandbox cancellations).
 - **Continuous rolling pool (no wave barriers):** Keep **~16–20 concurrent T3 subagents** active at all times on strictly disjoint package/file ownership (`isolation: "worktree"` for builders, `isolation: "shared"` for read-only auditors/architects). Never drift back down to 8–10 lanes while disjoint work remains.
+- **High-scope mega-batches per lane (standing throughput rule):** Maximize work done per lane without reducing the 16–20 lane concurrency:
+  - Assign **full vertical subsystems or 20–40 cohesive parity/wiring gaps per production builder lane** (e.g., an entire cross-package daemon or CLI seam, or multi-package tightly coupled wiring) instead of 3–5 tiny isolated fixes.
+  - Assign **50–75 compiled-binary scenarios per live E2E lane** so the single release build cost is amortized across high scenario volume.
 - **Batched wave auditing & strict No-Nitpick Blocker Rule:**
   - Keep **single-pass targeted cross-model audits** (`gpt-6.2-sol`) for heavyweight `gpt-6.3-astra` commits touching SQLite/WAL, ACLs, security, C-FFI, or crash-safety.
   - For pure E2E script batches (`scripts/e2e-*.ts`) and small verified micro-fixes, **skip per-commit audits** and run **1–2 batched cross-model audits against `main` per wave** covering the combined wave diff instead (relying on compiled-binary E2E runs, `check-guardrails.py --strict`, and `scripts/parity-truth.py --check-dupes` per commit).
