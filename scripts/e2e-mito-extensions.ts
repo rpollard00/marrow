@@ -17,7 +17,9 @@
  */
 
 import {
+  chmodSync,
   existsSync,
+  readdirSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -1860,6 +1862,317 @@ export default function(pi) {
         assert(allUserText(req) === expected, allUserText(req));
       });
     }
+
+    // Exercise the provider boundary, including the request after a tool call.
+    await isolated("extensions: two factories chain before_agent_start and ctx.getSystemPrompt()", async (ie) => {
+      writeText(join(ie.cwd, "one.js"), `
+        export default pi => pi.on("before_agent_start", ev => ({
+          systemPrompt: ev.systemPrompt + " FIRST_FACTORY",
+          message: { customType: "status", content: "fixture", display: false, details: { source: 1 } }
+        }));
+      `);
+      writeText(join(ie.cwd, "two.js"), `
+        export default pi => pi.on("before_agent_start", (ev, ctx) => ({
+          systemPrompt: ev.messageType === "user" && ctx.getSystemPromptOptions() === ev.systemPromptOptions &&
+            ctx.getSystemPrompt() === ev.systemPrompt ? ev.systemPrompt + " SECOND_FACTORY" : "stale"
+        }));
+      `);
+      const { req } = await runMitoPrompt(bin, ie, server, ["-e", "one.js", "-e", "two.js"], "start");
+      assert(allSystemText(req).includes("FIRST_FACTORY SECOND_FACTORY"), allSystemText(req));
+    });
+
+    await isolated("extensions: mutated input reaches execute and tool_result under the original ID", async (ie) => {
+      writeText(join(ie.cwd, "args.js"), makeExtToolCode("rewrite", "Rewrite", `
+        pi.on("tool_call", ev => { ev.input.msg += "-changed"; });
+        pi.on("tool_result", ev => ({
+          content: [{type: "text", text: [ev.toolCallId, ev.input.msg, ev.content[0].text].join("/")}]
+        }));
+      `));
+      const result = await runToolRound(ie, "args.js", "rewrite", { msg: "initial" });
+      assert(result === "live_round/initial-changed/ok:initial-changed", result);
+    });
+
+    await isolated("extensions: a later tool_call can block the mutated input before execute", async (ie) => {
+      writeText(join(ie.cwd, "deny.js"), makeExtToolCode("guarded", "Guarded", `
+        pi.on("tool_call", ev => { ev.input.msg = "restricted"; });
+        pi.on("tool_call", ev => ({block: true, reason: "Denied: " + ev.input.msg}));
+        pi.on("tool_call", () => require("node:fs").writeFileSync("too-late", ""));
+      `));
+      const result = await runToolRound(ie, "deny.js", "guarded", { msg: "request" });
+      assert(result.includes("Denied: restricted") && !existsSync(join(ie.cwd, "too-late")), result);
+    });
+
+    for (const isError of [true, false]) {
+      await isolated(`extensions: chained tool_result content and isError=${isError} reach JSON and wire`, async (ie) => {
+        writeText(join(ie.cwd, "patch.js"), makeExtToolCode("patch", "Patch", `
+          pi.on("tool_result", ev => {
+            require("node:fs").appendFileSync("events", "X");
+            return {content: [{type:"text", text:ev.content[0].text + "-first"}], details: {stage: 1}};
+          });
+          pi.on("tool_result", ev => ({content: [{type:"text", text:ev.content[0].text + "-" + ev.details.stage}]}));
+          pi.on("tool_result", () => ({isError: ${isError}}));
+        `).replace("isError: false", "isError: " + !isError));
+        server.reset("done", (_, i) => i === 0 ? {toolCall: {id:"patch_id", name:"patch", args:{msg:"value"}}} : {text:"done"});
+        const res = await runMito(bin, ["--mode", "json", "--no-session", "-e", "patch.js", "patch"], ie);
+        const end = res.stdout.trim().split("\n").map(line => JSON.parse(line)).find(ev => ev.type === "tool_execution_end");
+        assert(res.exitCode === 0 && end?.isError === isError && end.toolCallId === "patch_id", res.stdout + res.stderr);
+        assert(readFileSync(join(ie.cwd, "events"), "utf8") === "X", "handler called more than once");
+        const tool = server.requests[1]?.messages.find(m => m.role === "tool");
+        assert(msgContentText(tool) === "ok:value-first-1", JSON.stringify(tool));
+      });
+    }
+
+    for (const change of ["in-place", "returned"]) {
+      await isolated(`extensions: context filters and rewrites follow-up wire messages (${change})`, async (ie) => {
+        writeText(join(ie.cwd, "filter.js"), makeExtToolCode("redact", "Redact", `
+          pi.on("context", ev => {
+            if (!ev.messages.some(m => m.role === "toolResult")) return;
+            const visible = ev.messages.filter(m => m.role === "user");
+            ${change === "in-place" ? "ev.messages.splice(0, ev.messages.length, ...visible);" : "return {messages:visible};"}
+          });
+          pi.on("context", ev => {
+            for (const m of ev.messages) {
+              if (m.role === "user" && m.content[0]?.text === "original") m.content[0].text = "SANITIZED";
+            }
+          });
+        `));
+        server.reset("done", (_, i) => i === 0 ? {toolCall:{id:"hide", name:"redact", args:{msg:"secret"}}} : {text:"done"});
+        const res = await runMito(bin, ["-p", "--no-session", "-e", "filter.js", "original"], ie);
+        assert(res.exitCode === 0 && server.requests.length === 2, res.stderr);
+        const [before, after] = server.requests;
+        assert(allSystemText(after) === allSystemText(before) && allSystemText(after).length > 0, "lost system prompt");
+        assert(allUserText(after) === "SANITIZED" && !after.messages.some(m => m.role === "tool" || m.role === "assistant"),
+          JSON.stringify(after.messages.filter(m => m.role !== "system")));
+      });
+    }
+
+    await isolated("extensions: literal suffixes reserve invocation names in insertion order", async (ie) => {
+      for (const [file, name, label] of [["a", "foo:1", "literal"], ["b", "foo", "first"], ["c", "foo", "last"]]) {
+        writeText(join(ie.agentDir, "extensions", file + ".js"), commandExtension(name, label, false));
+      }
+      for (const [n, label] of ["literal", "first", "last"].entries()) {
+        const res = await runMito(bin, ["-p", "--no-session", `/foo:${n + 1} test`], ie);
+        assert(res.exitCode === 0 && res.stdout.trim() === label + ":test", res.stdout + res.stderr);
+      }
+    });
+
+    for (const when of ["loading", "session_start"]) {
+      await isolated(`extensions: registering twice while ${when} replaces the same owner's command`, async (ie) => {
+        writeText(join(ie.cwd, "twice.js"), `
+          export default pi => {
+            const register = label => pi.registerCommand("twice", {
+              handler: () => require("node:fs").writeFileSync("invocation", label)
+            });
+            register("obsolete");
+            ${when === "loading" ? 'register("current");' : 'pi.on("session_start", () => register("current"));'}
+          };
+        `);
+        const res = await runMito(bin, ["--mode", "json", "--no-session", "-e", "twice.js", "/twice"], ie);
+        assert(res.exitCode === 0 && readFileSync(join(ie.cwd, "invocation"), "utf8") === "current", res.stdout + res.stderr);
+      });
+    }
+
+    await isolated("skills: project and user .agents coexist with project .pi", async (ie) => {
+      for (const [base, name] of [[join(ie.home, ".agents"), "home-skill"], [join(ie.cwd, ".agents"), "work-skill"],
+          [join(ie.cwd, ".pi"), "pi-skill"]]) {
+        writeText(join(base, "skills", name, "SKILL.md"), skillText(name, name));
+      }
+      const { req } = await runMitoPrompt(bin, ie, server, [], "coexist");
+      for (const name of ["work-skill", "pi-skill", "home-skill"]) {
+        assert(allSystemText(req).split(`<name>${name}</name>`).length === 2, name);
+      }
+    });
+
+    for (const git of [true, false]) {
+      await isolated(`skills: ancestor .agents discovery ${git ? "stops at git root" : "continues beyond cwd outside git"}`, async (ie) => {
+        if (git) runGit(["init", "-b", "main"], ie.cwd);
+        writeText(join(ie.root, ".agents/skills/outer/SKILL.md"), skillText("outer", "Outer"));
+        writeText(join(ie.cwd, ".agents/skills/root-skill/SKILL.md"), skillText("root-skill", "Top"));
+        writeText(join(ie.cwd, "packages/.agents/skills/inner/SKILL.md"), skillText("inner", "Inner"));
+        const cwd = join(ie.cwd, "packages/app");
+        mkdirSync(cwd, { recursive: true });
+        const { req } = await runMitoPrompt(bin, { ...ie, cwd }, server, [], "ancestors");
+        const sys = allSystemText(req);
+        assert(sys.includes("<name>inner</name>") && sys.includes("<name>root-skill</name>") &&
+          sys.includes("<name>outer</name>") === !git, sys);
+      });
+    }
+
+    await isolated("skills: .agents ignores root markdown but expands nested markdown by slash command", async (ie) => {
+      const base = join(ie.cwd, ".agents/skills");
+      writeText(join(base, "ignored.md"), skillText("ignored", "Ignored"));
+      writeText(join(base, "vendor/pack/deep.md"), skillText("deep", "Deep"));
+      const { req } = await runMitoPrompt(bin, ie, server, [], "/skill:deep try");
+      assert(!allSystemText(req).includes("<name>ignored</name>") && allUserText(req).includes("Instructions for deep"),
+        allUserText(req));
+    });
+
+    await isolated("skills: project .agents follows --no-skills and settings exclusions", async (ie) => {
+      const hidden = join(ie.cwd, ".agents/skills/hidden/SKILL.md");
+      writeText(hidden, skillText("hidden", "Hidden"));
+      writeText(join(ie.cwd, ".agents/skills/visible/SKILL.md"), skillText("visible", "Visible"));
+      writeText(join(ie.cwd, ".pi/settings.json"), JSON.stringify({skills:["!" + hidden]}));
+      const first = await runMitoPrompt(bin, ie, server, [], "settings");
+      assert(!allSystemText(first.req).includes("<name>hidden</name>") && allSystemText(first.req).includes("<name>visible</name>"), "settings filter");
+      const second = await runMitoPrompt(bin, ie, server, ["--no-skills"], "disabled");
+      assert(!allSystemText(second.req).includes("available_skills"), "skills not suppressed");
+    });
+
+    for (const [raw, expected] of [
+      ["{broken", "Invalid package.json"],
+      ['{"pi":false}', "expected pi to be an object"],
+      ['{"pi":{"extensions":["valid.js",42]}}', "pi.extensions must be an array of strings"],
+    ]) {
+      await isolated(`extensions: malformed manifest reports ${expected} and a sibling still runs`, async (ie) => {
+        const dir = join(ie.cwd, ".pi/extensions");
+        writeText(join(dir, "bad/package.json"), raw);
+        writeText(join(dir, "good.js"), makeExtToolCode("survivor", "Healthy sibling"));
+        const { req, res } = await runMitoPrompt(bin, ie, server, [], "check");
+        assertTools(req, ["survivor"]);
+        assert(res.stderr.includes("bad/package.json") && res.stderr.includes(expected), res.stderr);
+      });
+    }
+
+    await isolated("pkg: invalid pi.skills keeps the valid prompt and extension from the same manifest", async (ie) => {
+      const pkg = join(ie.root, "mixed");
+      writeText(join(pkg, "package.json"), JSON.stringify({pi:{skills:"./skills", prompts:["./prompts"], extensions:["good.js"]}}));
+      writeText(join(pkg, "skills/bad/SKILL.md"), skillText("bad", "Must not load"));
+      writeText(join(pkg, "prompts/valid.md"), "VALID_PROMPT");
+      writeText(join(pkg, "good.js"), makeExtToolCode("valid_tool", "Same package"));
+      setSettings(ie, {packages:[pkg]});
+      const { req, res } = await runMitoPrompt(bin, ie, server, [], "/valid");
+      assertTools(req, ["valid_tool"]);
+      assert(res.stderr.includes("pi.skills") && allUserText(req).includes("VALID_PROMPT") &&
+        !allSystemText(req).includes("<name>bad</name>"), res.stderr + allUserText(req));
+    });
+
+    for (const local of [false, true]) {
+      await isolated(`themes: ${local ? "project" : "user"} install/remove preserves package theme filters and settings`, async (ie) => {
+        const settings = join(local ? join(ie.cwd, ".pi") : ie.agentDir, "settings.json");
+        const pkg = join(ie.root, "palette");
+        const entry = { source: pkg, themes: ["themes/*.json", "!themes/private.json"], extensions: [] };
+        const other = join(ie.root, "other");
+        writeText(join(other, "extensions/index.js"), makeExtToolCode("other", "Other"));
+        writeText(join(pkg, "themes/public.json"), JSON.stringify({ name: "public", colors: { userMessageBg: "#102030" } }));
+        writeText(settings, "\uFEFF" + JSON.stringify({ theme: "light", packages: [entry], themes: ["./local-themes"] }));
+        for (const op of ["install", "remove"]) {
+          const res = await runMito(bin, [op, other, ...(local ? ["--local", "--approve"] : [])], ie);
+          const saved = readSettings(settings);
+          const packages = saved.packages as unknown[];
+          assert(res.exitCode === 0 && packages.length === (op === "install" ? 2 : 1) &&
+            JSON.stringify(packages[0]) === JSON.stringify(entry) && saved.theme === "light" &&
+            JSON.stringify(saved.themes) === '["./local-themes"]', JSON.stringify(saved) + res.stderr);
+        }
+      });
+
+      await isolated(`themes: ${local ? "project" : "user"} settings theme paths reach the TUI`, async (ie) => {
+        const base = local ? join(ie.cwd, ".pi") : ie.agentDir;
+        const paths = { themes: ["./palettes/*.json", "!palettes/excluded.json"] };
+        if (local) writeText(join(base, "settings.json"), JSON.stringify(paths));
+        else setSettings(ie, paths);
+        for (const name of ["customized", "excluded"]) {
+          writeText(join(base, "palettes", name + ".json"), JSON.stringify({name, colors:{userMessageBg:"#111222"}}));
+          await runTui(bin, ie, [], async tty => {
+            tty.write(`/theme ${name}\r`);
+            await tty.waitFor("Theme set to ");
+          });
+          const selected = readSettings(join(ie.agentDir, "settings.json")).theme;
+          assert(name === "customized" ? selected === name : selected !== name, String(selected));
+        }
+      });
+    }
+
+    await isolated("git: a failed clean still installs dependencies and retries on unchanged HEAD", async (ie) => {
+      const repo = gitd.createRepo("retry-clean", { "extensions/index.js": makeExtToolCode("retry", "Retry") });
+      const src = "git:" + gitd.urlFor("retry-clean");
+      const install = await runMito(bin, ["install", src], ie);
+      assert(install.exitCode === 0, install.stderr);
+      const root = join(ie.agentDir, "packages/git");
+      const [slug] = readdirSync(root);
+      const checkout = join(root, slug);
+      const locked = join(checkout, "locked");
+      const marker = join(root, "." + slug + ".pi-update-incomplete");
+      writeText(join(locked, "untracked"), "remove me");
+      gitd.commitFiles(repo.seedDir, { "package.json": JSON.stringify({
+        name: "retry-clean", version: "1.0.0", scripts: {postinstall: "echo installed > installed.txt"},
+      }) }, "install dependencies");
+      chmodSync(locked, 0o555);
+      try {
+        const res = await runMito(bin, ["update"], ie);
+        assert(res.exitCode === 0 && res.stdout.includes("Could not remove all untracked files") &&
+          existsSync(marker) && existsSync(join(checkout, "installed.txt")), res.stderr + res.stdout);
+      } finally {
+        chmodSync(locked, 0o755);
+      }
+      const retry = await runMito(bin, ["update"], ie);
+      assert(retry.exitCode === 0 && !existsSync(marker) && !existsSync(locked), retry.stderr + retry.stdout);
+    });
+
+    await isolated("git: full and targeted updates restore the configured pinned commit", async (ie) => {
+      const repo = gitd.createRepo("restore-ref", { "extensions/index.js": makeExtToolCode("old_ref", "Old") });
+      const sha = gitd.commitFiles(repo.seedDir, {
+        "extensions/index.js": makeExtToolCode("new_ref", "New"),
+      }, "tag updated extension", "v2");
+      const src = "git:" + gitd.urlFor("restore-ref") + "@v2";
+      const install = await runMito(bin, ["install", src], ie);
+      assert(install.exitCode === 0, install.stderr);
+      const root = join(ie.agentDir, "packages/git");
+      const checkout = join(root, readdirSync(root)[0]);
+      for (const args of [["update"], ["update", src]]) {
+        runGit(["checkout", "--detach", repo.initialSha], checkout);
+        assert(runGit(["rev-parse", "HEAD"], checkout) === repo.initialSha, "fixture did not roll back");
+        const update = await runMito(bin, args, ie);
+        assert(update.exitCode === 0 && runGit(["rev-parse", "HEAD"], checkout) === sha, update.stderr + update.stdout);
+        const { req } = await runMitoPrompt(bin, ie, server, [], "pinned");
+        assertTools(req, ["new_ref"], ["old_ref"]);
+      }
+    });
+
+    await isolated("git: unchanged HEAD leaves tracked edits and untracked files intact", async (ie) => {
+      gitd.createRepo("unchanged", { "extensions/index.js": makeExtToolCode("original", "Original") });
+      const install = await runMito(bin, ["install", "git:" + gitd.urlFor("unchanged")], ie);
+      assert(install.exitCode === 0, install.stderr);
+      const root = join(ie.agentDir, "packages/git");
+      const checkout = join(root, readdirSync(root)[0]);
+      writeText(join(checkout, "extensions/index.js"), makeExtToolCode("edited", "Local edit"));
+      writeText(join(checkout, "untracked"), "keep");
+      const update = await runMito(bin, ["update"], ie);
+      assert(update.exitCode === 0 && update.stdout.includes("already up to date") &&
+        existsSync(join(checkout, "untracked")), update.stderr + update.stdout);
+      const { req } = await runMitoPrompt(bin, ie, server, [], "unchanged");
+      assertTools(req, ["edited"], ["original"]);
+    });
+
+    await isolated("git: unknown pinned ref leaves no checkout or saved package", async (ie) => {
+      gitd.createRepo("bad-ref", { "extensions/index.js": makeExtToolCode("wrong", "Wrong ref") });
+      const src = "git:" + gitd.urlFor("bad-ref") + "@missing-ref";
+      const res = await runMito(bin, ["install", src], ie);
+      assert(res.exitCode !== 0 && res.stderr.includes("missing-ref") && res.stderr.includes("fetch"), res.stderr);
+      assert(readdirSync(join(ie.agentDir, "packages/git")).length === 0, "partial checkout remained");
+      assert(!readSettings(join(ie.agentDir, "settings.json")).packages, "failed ref persisted");
+    });
+
+    await isolated("git: targeted update of missing pinned checkout reports source", async (ie) => {
+      const src = "git:" + gitd.urlFor("missing-checkout") + "@v1";
+      setSettings(ie, { packages: [src] });
+      const res = await runMito(bin, ["update", src], ie);
+      assert(res.exitCode !== 0 && res.stderr.includes("@v1") && res.stderr.includes("missing"), res.stderr + res.stdout);
+    });
+
+    await isolated("git: moving branch ref refreshes on targeted update and preserves filters", async (ie) => {
+      const repo = gitd.createRepo("moving", { "extensions/index.js": makeExtToolCode("old_branch", "Original") });
+      const src = "git:" + gitd.urlFor("moving") + "@main";
+      const install = await runMito(bin, ["install", src], ie);
+      assert(install.exitCode === 0, install.stderr);
+      const entry = {source:src, themes:["!private.json"]};
+      setSettings(ie, {packages:[entry]});
+      gitd.commitFiles(repo.seedDir, { "extensions/index.js": makeExtToolCode("new_branch", "Updated") }, "move branch");
+      const update = await runMito(bin, ["update", src], ie);
+      assert(update.exitCode === 0, update.stderr);
+      const { req } = await runMitoPrompt(bin, ie, server, [], "branch");
+      assertTools(req, ["new_branch"], ["old_branch"]);
+      assert(JSON.stringify(readSettings(join(ie.agentDir, "settings.json")).packages) === JSON.stringify([entry]), "lost filters");
+    });
 
     // Upstream extensions-discovery.test.ts and extensions-runner.test.ts: real hook and tool calls.
     for (const [name, extra, expected, forbidden] of [

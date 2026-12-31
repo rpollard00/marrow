@@ -646,6 +646,8 @@ const state = {
   editorText: "",
   toolsExpanded: false,
   commandList: [] as RegisteredCommand[],
+  pendingCalls: new Map<string, { name: string; original: string; input: unknown }>(),
+  completedCalls: new Map<string, Record<string, unknown>>(),
   commands: new Map<string, RegisteredCommand>(),
   tools: new Map<string, RegisteredTool>(),
   providers: new Map<string, RegisteredProvider>(),
@@ -684,6 +686,8 @@ function clearRegistrations(): void {
     }
   }
   state.commandList.length = 0;
+  state.pendingCalls.clear();
+  state.completedCalls.clear();
   state.commands.clear();
   state.tools.clear();
   state.providers.clear();
@@ -726,6 +730,12 @@ function emitOnEventBus(channel: string, payload?: unknown): void {
   }
 }
 
+function registerOrReplace(commands: RegisteredCommand[], cmd: RegisteredCommand): void {
+  const index = commands.findIndex(c => c.name === cmd.name && c.extensionPath === cmd.extensionPath);
+  if (index === -1) commands.push(cmd);
+  else commands[index] = cmd;
+}
+
 function rebuildCommandInvocationMap(): void {
   const counts = new Map<string, number>();
   for (const cmd of state.commandList) {
@@ -735,12 +745,11 @@ function rebuildCommandInvocationMap(): void {
   state.commands.clear();
   for (const cmd of state.commandList) {
     const total = counts.get(cmd.name) ?? 1;
-    if (total > 1) {
-      const idx = (seen.get(cmd.name) ?? 0) + 1;
-      seen.set(cmd.name, idx);
-      cmd.invocationName = `${cmd.name}:${idx}`;
-    } else {
-      cmd.invocationName = cmd.name;
+    let suffix = (seen.get(cmd.name) ?? 0) + 1;
+    seen.set(cmd.name, suffix);
+    cmd.invocationName = total > 1 ? `${cmd.name}:${suffix}` : cmd.name;
+    while (state.commands.has(cmd.invocationName)) {
+      cmd.invocationName = `${cmd.name}:${++suffix}`;
     }
     state.commands.set(cmd.invocationName, cmd);
   }
@@ -1214,9 +1223,9 @@ function makeExtensionAPI(extensionPath: string): {
         extensionPath,
       };
       if (lifecycle === "loading") {
-        pendingCommands.push(cmd);
+        registerOrReplace(pendingCommands, cmd);
       } else {
-        state.commandList.push(cmd);
+        registerOrReplace(state.commandList, cmd);
         rebuildCommandInvocationMap();
       }
     },
@@ -1457,7 +1466,7 @@ function makeExtensionAPI(extensionPath: string): {
       const commitErrors: Array<{ path: string; error: string }> = [];
       if (lifecycle !== "loading") return commitErrors;
       for (const cmd of pendingCommands) {
-        state.commandList.push(cmd);
+        registerOrReplace(state.commandList, cmd);
       }
       if (pendingCommands.length > 0) {
         rebuildCommandInvocationMap();
@@ -1650,6 +1659,24 @@ async function handleLoad(params: Record<string, unknown>): Promise<Record<strin
     const absPath = path.isAbsolute(rawPath) ? path.normalize(rawPath) : path.resolve(cwd, rawPath);
     if (!existsSync(absPath)) {
       errors.push({ path: displayPath || rawPath, error: `Extension not found: ${rawPath}` });
+      return;
+    }
+    // Discovery also passes invalid manifests so their diagnostics follow the
+    // same load-error path as a broken extension, even without an entrypoint.
+    if (path.basename(absPath) === "package.json") {
+      try {
+        const manifest = await Bun.file(absPath).json();
+        if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) throw Error("expected an object");
+        const pi = manifest.pi;
+        if (!pi || typeof pi !== "object" || Array.isArray(pi)) throw Error("expected pi to be an object");
+        for (const field of ["extensions", "skills", "prompts", "themes"]) {
+          if (field in pi && (!Array.isArray(pi[field]) || pi[field].some((v: unknown) => typeof v !== "string"))) {
+            throw Error("pi." + field + " must be an array of strings");
+          }
+        }
+      } catch (err) {
+        errors.push({ path: absPath, error: "Invalid package.json: " + String(err) });
+      }
       return;
     }
     const origProcessExit = process.exit;
@@ -1850,7 +1877,31 @@ async function handleExecCommand(params: Record<string, unknown>): Promise<Recor
   }
 }
 
+// The native runner passes a synthetic execution ID. Match it to the original
+// call in preparation order, including when a batch calls one tool repeatedly.
 async function handleExecTool(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const original = JSON.stringify(params.params);
+  for (const [id, call] of state.pendingCalls) {
+    if (call.name !== params.name || call.original !== original ||
+        (params.toolCallId !== id && params.toolCallId !== `ext-${call.name}`)) continue;
+    state.pendingCalls.delete(id);
+    const result = await executeTool({ ...params, toolCallId: id, params: call.input });
+    if (!state.eventHandlers.has("tool_result")) return result;
+
+    // Apply patches before returning to the engine. Retain the hook response for
+    // the subsequent native notification so UI effects are delivered only once.
+    const event = await handleEmitEvent({ ...params, event: "tool_result", payload: {
+      toolName: call.name, toolCallId: id, input: call.input,
+      content: result.content, details: result.details, isError: result.isError,
+    } });
+    state.completedCalls.set(id, event);
+    const patch = event.payload as Record<string, unknown>;
+    return { ...result, content: patch.content, details: patch.details, isError: patch.isError };
+  }
+  return executeTool(params);
+}
+
+async function executeTool(params: Record<string, unknown>): Promise<Record<string, unknown>> {
   const name = typeof params.name === "string" ? params.name : "";
   const toolCallId = typeof params.toolCallId === "string" ? params.toolCallId : "ext-call-1";
   const toolParams =
@@ -1964,6 +2015,23 @@ async function handleEmitEvent(params: Record<string, unknown>): Promise<Record<
     state.sessionShutdownEmitted = true;
   }
 
+  if (eventName === "before_agent_start") {
+    rawPayload.messageType ??= "user";
+    rawPayload.systemPromptOptions = state.systemPromptOptions;
+  }
+  const id = rawPayload.toolCallId;
+  if (eventName === "before_agent_start" || eventName === "prepare_next_turn") {
+    state.pendingCalls.clear();
+    state.completedCalls.clear();
+  }
+  if (eventName === "tool_result" && typeof id === "string") {
+    const completed = state.completedCalls.get(id);
+    if (completed) {
+      state.completedCalls.delete(id);
+      return completed;
+    }
+  }
+  const original = eventName === "tool_call" ? JSON.stringify(rawPayload.input) : "";
   const handlers = (state.eventHandlers.get(eventName) ?? []).slice();
   const collector = newCollector();
   const prevCollector = state.activeCollector;
@@ -2013,6 +2081,9 @@ async function handleEmitEvent(params: Record<string, unknown>): Promise<Record<
       }
       if (res && typeof res === "object" && !Array.isArray(res)) {
         const rec = res as Record<string, unknown>;
+        if (eventName === "context" && Array.isArray(rec.messages)) {
+          rawPayload.messages = rec.messages;
+        }
         if (eventName === "tool_call" && rec.block === true) {
           blocked = true;
           reason = typeof rec.reason === "string" ? rec.reason : "Blocked by extension";
@@ -2124,6 +2195,35 @@ async function handleEmitEvent(params: Record<string, unknown>): Promise<Record<
         blocked = true;
         reason = msg;
         break;
+      }
+    }
+  }
+
+  if (eventName === "tool_call" && !blocked && typeof id === "string" &&
+      typeof rawPayload.toolName === "string" && state.tools.has(rawPayload.toolName)) {
+    state.completedCalls.delete(id);
+    state.pendingCalls.set(id, { name: rawPayload.toolName, original, input: rawPayload.input });
+  }
+
+  if (eventName === "prepare_next_turn" && state.eventHandlers.has("context")) {
+    const messages = rawPayload.contextMessages ?? rawPayload.messages;
+    if (Array.isArray(messages)) {
+      // Native snapshots flatten text, while Pi context handlers edit content blocks.
+      const visible = messages.map(m => typeof m.content === "string"
+        ? { ...m, content: [{ type: "text", text: m.content }] } : m);
+      const transformed = await handleEmitEvent({ ...params, event: "context",
+        payload: { messages: structuredClone(visible) } });
+      const next = (transformed.payload as Record<string, unknown>).messages;
+      // NextTurnSnapshot can replace a text transcript only. Never silently
+      // strip a retained tool result or media block during this conversion.
+      if (Array.isArray(next) && JSON.stringify(next) !== JSON.stringify(visible)) {
+        const text = next.map(m => {
+          if (!m || (m.role !== "user" && m.role !== "assistant")) return null;
+          if (typeof m.content === "string") return m;
+          if (!Array.isArray(m.content) || !m.content.every((b: any) => b.type === "text")) return null;
+          return { ...m, content: m.content.map((b: any) => b.text).join("") };
+        });
+        if (text.length && text.every(Boolean)) rawPayload.contextMessages = text;
       }
     }
   }
