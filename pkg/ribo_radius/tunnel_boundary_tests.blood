@@ -1,0 +1,135 @@
+namespace marrow.ribo_radius
+
+test "Roam boundary refuses an open that would fall back to the owner" {
+    for user in ["", "  ", " owner", "u\nid"] {
+        let text = encode_tunnel_frame(.OpenStream { stream_id: 1, principal_user_id: user.clone(), role: "viewer" })
+        assert (try decode_tunnel_frame(text)) is .Err(.Protocol { .. })
+    }
+}
+
+test "Roam boundary refuses an open that would reuse a stale role" {
+    for role in ["administrator", "", " owner "] {
+        let text = encode_tunnel_frame(.OpenStream { stream_id: 1, principal_user_id: "u", role: role.clone() })
+        assert (try decode_tunnel_frame(text)) is .Err(.Protocol { .. })
+    }
+}
+
+test "Roam boundary rejects ambiguous escaped duplicate tunnel fields" {
+    let text = "{\"type\":\"open\",\"streamId\":1,\"userId\":\"one\",\"user\\u0049d\":\"two\",\"role\":\"member\"}"
+    assert (try decode_tunnel_frame(text)) is .Err(.Protocol { .. })
+}
+
+test "Roam boundary rejects gateway credentials without echoing them" {
+    let cfg = RadiusConfig {
+        gateway_url: "https://test:private@gateway.example",
+        server_id: t_catalog_id("1"), host_secret: "host", enabled: true,
+    }
+    assert (try validate_radius_config(cfg)) is .Err(.InvalidConfig { detail }) && !detail.contains("private")
+    assert (try validate_tunnel_config(cfg)) is .Err(.InvalidConfig { detail }) && !detail.contains("private")
+}
+
+test "Roam boundary maps live host upgrade refusals without disclosing the response" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi, marrow.sys.OpenSslTls } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let cfg = RadiusConfig {
+            gateway_url: "http://127.0.0.1:$port", server_id: t_catalog_id("1"), host_secret: "host", enabled: true,
+        }
+        for (status, key) in [(401u16, "sessionEnded"), (403u16, "remoteNotEnabled"), (409u16, "remoteTaken"), (429u16, "remoteRateLimited")] {
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+            let transport = TunnelTransport.Plain { fd }
+            defer close_transport(move transport)
+            let peer = std.sys.Net.accept_nonblocking(listener)?
+            defer std.sys.Net.close_quiet(move peer)
+            let deadline = std.perf.now_ns() + 1_000_000_000u64
+            let wire = "HTTP/1.1 $status private\r\nContent-Length: 7\r\n\r\nprivate"
+            radius_send_before(peer, std.bytes.of_str(wire), deadline)?
+            let err = (try perform_ws_upgrade(transport, cfg, "127.0.0.1:$port", deadline)).err()
+            assert err is .Some(.Protocol { detail }) && detail == "radius: $key: Radius answered $status"
+        }
+    }
+}
+
+test "Roam boundary waits for a delayed read on a nonblocking host transport" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.sys.OpenSslTls } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+        let transport = TunnelTransport.Plain { fd }
+        defer close_transport(move transport)
+        if transport is .Plain { fd } { std.sys.Net.set_nonblocking(fd, true)? }
+        let peer = std.sys.Net.accept_nonblocking(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let stop = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move stop)
+        scope {
+            let writer = fork {
+                defer { let _ = try std.sys.Net.shutdown_write(peer) }
+                if !stop.wait_timeout(100_000_000u64) {
+                    radius_send_before(peer, b"ok", std.perf.now_ns() + 1_000_000_000u64)?
+                }
+            }
+            let rx = std.bytes.Bytes.new()
+            let result = try transport_read_some(transport, mut rx, 2)
+            stop.notify_all()
+            std.tasks.Task.join(move writer)?
+            assert result == .Ok(2) && rx.to_str()? == "ok"
+        }
+    }
+}
+
+test "Roam boundary finishes an established tunnel write after TCP backpressure" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.sys.OpenSslTls } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+        let transport = TunnelTransport.Plain { fd }
+        defer close_transport(move transport)
+        if transport is .Plain { fd } { std.sys.Net.set_nonblocking(fd, true)? }
+        let stop = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move stop)
+        let payload = Vec.filled(BACKPRESSURE_SECRET_BYTES, 0x61u8)
+        scope {
+            let reader = fork {
+                let deadline = std.perf.now_ns() + 3_000_000_000u64
+                let peer = poll_tunnel_fixture(stop, deadline) { try std.sys.Net.accept_nonblocking(listener) }?
+                defer std.sys.Net.close_quiet(move peer)
+                let _ = stop.wait_timeout(100_000_000u64)
+                let buf = std.bytes.Bytes.new()
+                let total = 0u64
+                while total < BACKPRESSURE_SECRET_BYTES && !stop.is_set() {
+                    let got = poll_tunnel_fixture(stop, deadline) { try std.sys.Net.recv_upto(peer, mut buf, 65_536) }?
+                    if got == 0 { break }
+                    total += got
+                    buf.clear()
+                }
+                total
+            }
+            let result = try transport_write_all(transport, payload.view_of())
+            if result.is_err() { stop.notify_all() }
+            let received = std.tasks.Task.join(move reader)?
+            assert result.is_ok() && received == payload.len()
+        }
+    }
+}
+
+test "Radius regression normalizes mixed-case tunnel roles before admission" {
+    for (wire, expected) in [("Viewer", "viewer"), ("mEMber", "member"), ("OWNER", "owner")] {
+        let text = encode_tunnel_frame(.OpenStream { stream_id: 1, principal_user_id: "u", role: wire.clone() })
+        assert (try decode_tunnel_frame(text)) is .Ok(.OpenStream { role, .. }) && role == expected
+    }
+}
+
+test "Radius regression counts path code points including the leading slash" {
+    let request = RadiusOpenArgs { server: t_catalog_id("1"), path: "/", organization: .None }
+    for _ in 0..4095 { request.path.push("📝") }
+    assert (try validate_open_args(.Some(request.clone()))) == .Ok(request.clone())
+    request.path.push("x")
+    assert (try validate_open_args(.Some(request))) is .Err(problem) && problem.key == "invalid"
+}
