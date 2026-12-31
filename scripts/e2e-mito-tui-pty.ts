@@ -3,7 +3,7 @@
 // Keep the original suite as an independent, mandatory gate. These additional
 // probes use tmux's terminal emulator for cell assertions and Bun's Linux PTY
 // for raw protocol assertions that a multiplexer would otherwise intercept.
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import assert from "node:assert/strict";
@@ -31,6 +31,9 @@ type Options = {
   mermaid?: string;
   turns?: Turn[];
   sessions?: boolean;
+  mcp?: "stdio" | "many";
+  models?: boolean;
+  keys?: Record<string, string[]>;
   widgets?: boolean;
   resumeAlias?: boolean;
   clipboard?: Record<string, string>;
@@ -63,6 +66,32 @@ function fixture(root: string, opts: Options) {
   writeFileSync(join(root, "sample.txt"), "TOP-SECRET-ROW\ntwo\nthree\nfour\nfive\nsix\nEND-OF-FILE\n");
   for (const [name, body] of Object.entries(opts.clipboard ?? {})) {
     writeFileSync(join(root, name), "#!/bin/sh\n" + body + "\n", { mode: 0o700 });
+  }
+  if (opts.keys) writeFileSync(join(agent, "keybindings.json"), JSON.stringify(opts.keys));
+  if (opts.mcp) {
+    const server = join(root, "counter.mjs");
+    writeFileSync(server, `
+      import { createInterface } from "node:readline";
+      for await (const line of createInterface({ input: process.stdin })) {
+        const { id, method } = JSON.parse(line);
+        if (id === undefined) continue;
+        let result = {};
+        if (method === "initialize") result = {
+          protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "counter", version: "1" },
+        };
+        if (method === "tools/list") result = { tools: [{
+          name: "tally", description: "Count", inputSchema: { type: "object", properties: {} },
+        }] };
+        if (method === "tools/call") result = { content: [{ type: "text", text: "COUNTED-42" }] };
+        console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+      }
+    `);
+    const mcpServers = opts.mcp === "stdio"
+      ? { counter: { command: process.execPath, args: [server], exposure: "direct" } }
+      : Object.fromEntries(Array.from({ length: 15 }, (_, i) => [
+        "srv" + String(i).padStart(2, "0"), { command: "false", enabled: false },
+      ]));
+    writeFileSync(join(agent, "mcp.json"), JSON.stringify({ mcpServers }));
   }
   if (opts.widgets) {
     const source = join(agent, "widgets.ts");
@@ -110,7 +139,10 @@ function fixture(root: string, opts: Options) {
   });
   writeFileSync(join(agent, "models.json"), JSON.stringify({ providers: { local: {
     api: "openai-completions", apiKey: "local", baseUrl: "http://127.0.0.1:" + server.port + "/v1",
-    models: [{ id: "probe", name: "Probe", input: ["text", "image"], contextWindow: 128000, maxTokens: 4096 }],
+    models: [{ id: "probe", name: "Probe", input: ["text", "image"], contextWindow: 128000, maxTokens: 4096 },
+      ...(opts.models ? ["amber", "azure", "plum"].map(id => ({
+        id, name: id === "azure" ? "Ocean Blue" : id, contextWindow: 1000000, maxTokens: 4096,
+      })) : [])],
   } } }));
   return { root, sessions, env, cmd, calls: () => calls, stop: () => server.stop(true) };
 }
@@ -474,6 +506,382 @@ await live("widgets.reflow", async s => {
   const rows = ["widget-one", "widget-two", "> kept", "widget-bottom"].map(text => s.row(text));
   assert(rows.every((row, i) => i === 0 || row > rows[i - 1]));
 }, { widgets: true, env: { PI_BUN_BIN: process.execPath } });
+
+type Screen = ReturnType<typeof screen>;
+const up = csi + "A", down = csi + "B", left = csi + "D", right = csi + "C";
+async function openMenu(s: Screen, command: string, title: string) {
+  s.send(command + "\r");
+  await s.see("── " + title + " ");
+}
+
+await live("manager.mcp.empty", async s => {
+  await openMenu(s, "/mcp", "MCP servers");
+  await s.see("No MCP servers configured.");
+  s.send("\r");
+  s.send(esc);
+  await s.gone("MCP servers");
+  s.send("after-close");
+  await s.see("> after-close");
+});
+
+await live("manager.mcp.connected", async s => {
+  await openMenu(s, "/mcp", "MCP servers");
+  await s.see("→ counter  connected");
+  s.send("\r");
+  await s.see("MCP server: counter");
+  await s.see("→ Session tools");
+}, { mcp: "stdio" });
+
+await live("manager.mcp.tool-history", async s => {
+  s.send("count\r");
+  await s.see("tallied");
+  await openMenu(s, "/mcp", "MCP servers");
+  s.send("\r\r");
+  await s.see("Session tools: counter");
+  assert(s.read().split("\n").some(row => row.trim().replaceAll("│", "").trim() === "tally"));
+}, { mcp: "stdio", turns: [{ name: "mcp__counter__tally", args: {} }, "tallied"] });
+
+await live("manager.mcp.empty-tools", async s => {
+  await openMenu(s, "/mcp", "MCP servers");
+  s.send("\r\r");
+  await s.see("No tools used in this session.");
+  s.send(esc);
+  await s.see("→ Session tools");
+}, { mcp: "stdio" });
+
+await live("manager.mcp.reconnect", async s => {
+  await openMenu(s, "/mcp", "MCP servers");
+  s.send("\r" + down + "\r");
+  await s.see("Restart mito to reconnect counter");
+  s.send(esc);
+  await s.see("→ Reconnect instructions");
+}, { mcp: "stdio" });
+
+await live("manager.mcp.disabled", async s => {
+  await openMenu(s, "/mcp", "MCP servers");
+  await s.see("→ srv00  disabled");
+  s.send("\r" + up + "\r");
+  await s.see("Enable srv00 in mcp.json");
+}, { mcp: "many" });
+
+await live("manager.mcp.paging", async s => {
+  await openMenu(s, "/mcp", "MCP servers");
+  assert(!s.read().includes("srv12"));
+  s.send(csi + "6~");
+  await s.see("→ srv12");
+  assert(!s.read().includes("srv00"));
+  s.send(csi + "5~");
+  await s.see("→ srv00");
+}, { mcp: "many" });
+
+await live("manager.mcp.wrap-resize", async s => {
+  await openMenu(s, "/mcp", "MCP servers");
+  s.send(up);
+  await s.see("→ srv14");
+  s.resize(46, 12);
+  await until(() => String(s.read().split("\n").length), "13");
+  await s.see("→ srv14");
+  s.send(down);
+  await s.see("→ srv00");
+}, { mcp: "many" });
+
+await live("manager.mcp.backstack", async s => {
+  await openMenu(s, "/mcp", "MCP servers");
+  s.send(down + down + "\r");
+  await s.see("MCP server: srv02");
+  s.send(esc);
+  await s.see("→ srv02");
+  s.send("\x03");
+  await s.gone("MCP servers");
+  assert(!s.read().includes("again to exit"));
+}, { mcp: "many" });
+
+await live("manager.mcp.remap", async s => {
+  await openMenu(s, "/mcp", "MCP servers");
+  await s.see("ctrl+y open");
+  s.send("\x0e\x19");
+  await s.see("MCP server: srv01");
+  s.send("\x07");
+  await s.see("→ srv01");
+}, { mcp: "many", keys: { "tui.select.down": ["ctrl+n"], "tui.select.confirm": ["ctrl+y"], "tui.select.cancel": ["ctrl+g"] } });
+
+for (const [label, path, arg] of [
+  ["quoted", "with spaces.jsonl", '"with spaces.jsonl"'],
+  ["apostrophe", "john's.jsonl", "john's.jsonl"],
+] as const) {
+  await live("manager.import." + label, async (s, f) => {
+    const original = readFileSync(join(f.sessions, "iris.jsonl"), "utf8");
+    const source = join(f.root, path);
+    writeFileSync(source, original);
+    await openMenu(s, "/import " + arg, "Import Session");
+    await s.see(path + "?");
+    s.send("\r");
+    await s.see("Imported session copy");
+    assert.equal(readFileSync(source, "utf8"), original);
+  }, { sessions: true });
+}
+
+await live("manager.import.missing", async s => {
+  s.send('/import "not here.jsonl"\r');
+  await s.see("File not found: not here.jsonl");
+  s.send("still-editing");
+  await s.see("> still-editing");
+});
+
+const importCmd = "/import records/iris.jsonl";
+await live("manager.import.cancel", async s => {
+  await openMenu(s, importCmd, "Import Session");
+  s.send("N");
+  await s.see("→ Cancel");
+  s.send("\r");
+  await s.gone("Import Session");
+  assert(!s.read().includes("Imported session copy"));
+}, { sessions: true });
+
+await live("manager.import.toggle", async s => {
+  await openMenu(s, importCmd, "Import Session");
+  s.send("\t");
+  await s.see("→ Cancel");
+  s.send("Y");
+  await s.see("→ Replace current session");
+  s.send(right + "\r");
+  await s.gone("Import Session");
+  assert(!s.read().includes("Imported session copy"));
+}, { sessions: true });
+
+await live("manager.import.interrupt", async s => {
+  await openMenu(s, importCmd, "Import Session");
+  s.send("\x03");
+  await s.gone("Import Session");
+  s.send("draft");
+  await s.see("> draft");
+  assert(!s.read().includes("again to exit"));
+}, { sessions: true });
+
+await live("manager.import.remap", async s => {
+  await openMenu(s, importCmd, "Import Session");
+  await s.see("ctrl+y confirm");
+  s.send("\r" + down);
+  await s.see("→ Cancel");
+  s.send(up + "\x19");
+  await s.see("Imported session copy");
+}, { sessions: true, keys: { "tui.select.confirm": ["ctrl+y"] } });
+
+await live("manager.trust.session", async s => {
+  await openMenu(s, "/trust", "Project Trust");
+  s.send(down + down + "\r");
+  await s.see("Trusted project for this session only");
+});
+
+await live("manager.trust.remap", async s => {
+  await openMenu(s, "/trust", "Project Trust");
+  s.send("\x10");
+  await s.see("→   Do not trust");
+  s.send("\x07");
+  await s.gone("Project Trust");
+  assert(!s.read().includes("Project marked as untrusted"));
+}, { keys: { "tui.select.up": ["ctrl+p"], "tui.select.cancel": ["ctrl+g"] } });
+
+await live("manager.delete.cancel", async (s, f) => {
+  await openMenu(s, "/resume", "Resume Session");
+  s.send("iris\x04");
+  await s.see("Delete session");
+  s.send("\x07");
+  await s.gone("Delete session");
+  await s.see("> iris");
+  assert(existsSync(join(f.sessions, "iris.jsonl")));
+}, { sessions: true, keys: { "tui.select.cancel": ["ctrl+g"] } });
+
+await live("manager.delete.confirm", async (s, f) => {
+  await openMenu(s, "/resume", "Resume Session");
+  s.send("iris\x04");
+  await s.see("ctrl+y confirm");
+  s.send("\x19");
+  await until(() => String(existsSync(join(f.sessions, "iris.jsonl"))), "false");
+  assert(existsSync(join(f.sessions, "orchid.jsonl")));
+}, { sessions: true, keys: { "tui.select.confirm": ["ctrl+y"] } });
+
+await live("manager.model.name", async s => {
+  await openMenu(s, "/model", "Model Selector");
+  s.send("Ocean");
+  await s.see("Model Name: Ocean Blue");
+  await s.see("→   azure [local] 1M");
+  s.send("\r");
+  await s.see("Switched model to local/azure");
+}, { models: true });
+
+await live("manager.model.continue", async s => {
+  await openMenu(s, "/model azx", "Model Selector");
+  await s.see("No matching models");
+  s.send("\x7fure");
+  await s.see("> azure");
+  await s.see("→   azure");
+}, { models: true });
+
+await live("manager.model.middle", async s => {
+  await openMenu(s, "/model", "Model Selector");
+  s.send("azre" + left + left + "u");
+  await s.see("> azure");
+  await s.see("→   azure");
+}, { models: true });
+
+await live("manager.model.delete-forward", async s => {
+  await openMenu(s, "/model", "Model Selector");
+  s.send("xplum\x01" + csi + "3~");
+  await s.see("> plum");
+  await s.see("→   plum");
+}, { models: true });
+
+await live("manager.model.kill", async s => {
+  await openMenu(s, "/model", "Model Selector");
+  s.send("junkamber\x01" + right.repeat(4) + "\x15");
+  await s.see("> amber");
+  await s.see("→   amber");
+}, { models: true });
+
+await live("manager.model.paste", async s => {
+  await openMenu(s, "/model", "Model Selector");
+  s.send("amr" + left + csi + "200~be" + csi + "201~");
+  await s.see("> amber");
+  s.send("\x1f");
+  await s.see("> amr");
+}, { models: true });
+
+await live("manager.model.mouse", async s => {
+  await openMenu(s, "/model", "Model Selector");
+  s.send("zure");
+  await s.see("> zure");
+  s.send(mouse(s.row("> zure"), 5) + "a");
+  await s.see("> azure");
+  await s.see("→   azure");
+}, { models: true });
+
+await live("manager.model.selection", async s => {
+  await openMenu(s, "/model", "Model Selector");
+  s.send("a" + down);
+  await s.see("(2/");
+  const selected = s.read().match(/→\s+(?:✓ )?(\S+) \[local\]/)?.[1];
+  assert(selected);
+  s.send(left + right + "\x05\r");
+  await s.see("Switched model to local/" + selected);
+}, { models: true });
+
+await live("manager.model.save", async (s, f) => {
+  await openMenu(s, "/model", "Model Selector");
+  await s.see("ctrl+y default");
+  s.send("plum\x19");
+  await s.see("saved as default");
+  const settings = JSON.parse(readFileSync(join(f.root, "agent", "settings.json"), "utf8"));
+  assert.equal(settings.defaultModel, "plum");
+}, { models: true, keys: { "app.models.save": ["ctrl+y"] } });
+
+await live("manager.model.remap", async s => {
+  await openMenu(s, "/model", "Model Selector");
+  s.send("amber\r");
+  s.send("\x15plum\x19");
+  await s.see("Switched model to local/plum");
+  assert(!s.read().includes("Switched model to local/amber"));
+}, { models: true, keys: { "tui.select.confirm": ["ctrl+y"] } });
+
+await live("manager.rename.paste", async (s, f) => {
+  await openMenu(s, "/resume", "Resume Session");
+  s.send("iris\x12");
+  await s.see("Rename: iris");
+  s.send("\x15" + csi + "200~東青" + csi + "201~" + left + "方");
+  await s.see("Rename: 東方青");
+  s.send("\r");
+  await s.gone("Rename Session");
+  await until(() => readFileSync(join(f.sessions, "iris.jsonl"), "utf8"), "東方青");
+}, { sessions: true });
+
+await live("manager.rename.eof", async (s, f) => {
+  await openMenu(s, "/resume", "Resume Session");
+  s.send("iris\x12");
+  await s.see("Rename: iris");
+  s.send("\x15\x04");
+  await s.see("── Resume Session (Current Folder)");
+  await s.see("> iris");
+  assert(!s.read().includes("Delete session"));
+  assert(existsSync(join(f.sessions, "iris.jsonl")));
+}, { sessions: true });
+
+await live("manager.rename.remap", async (s, f) => {
+  await openMenu(s, "/resume", "Resume Session");
+  s.send("iris\x12");
+  await s.see("ctrl+y to save");
+  s.send("-new\x19");
+  await until(() => readFileSync(join(f.sessions, "iris.jsonl"), "utf8"), "iris-new");
+}, { sessions: true, keys: { "tui.input.submit": ["ctrl+y"] } });
+
+for (const [test, filter, selected] of [
+  ["empty-labels", "\x0c", "assistant: second-reply"],
+  ["ancestor", "\x15", "user: second-question"],
+] as const) {
+  await live("manager.tree." + test, async s => {
+    s.send("first-question\r");
+    await s.see("first-reply");
+    s.send("second-question\r");
+    await s.see("second-reply");
+    await openMenu(s, "/tree", "Session Tree");
+    await s.see("→ assistant: second-reply");
+    s.send(filter);
+    if (test === "empty-labels") {
+      await s.see("No matching tree entries");
+      s.send("\x04");
+    }
+    await s.see("→ " + selected);
+  }, { turns: ["first-reply", "second-reply"] });
+}
+
+for (const [name, query, value] of [
+  ["model-provider", "/model azureloc", "/model local/azure"],
+  ["model-name", "/model ocean blue", "/model local/azure"],
+  ["login-badge", "/login subscription github", "/login github-copilot"],
+  ["login-custom", "/login api local", "/login local"],
+] as const) {
+  await live("manager.autocomplete." + name, async (s, f) => {
+    s.send(query);
+    await s.see("→ " + value.split(" ")[1]);
+    s.send("\t");
+    await s.see("> " + value);
+    assert.equal(f.calls(), 0);
+  }, { models: true });
+}
+
+await live("manager.settings.theme-marker", async s => {
+  await openMenu(s, "/settings", "Settings");
+  s.send("theme\r");
+  await s.see("→ ✓ dark (current)");
+  s.send(down);
+  await s.gone("→ ✓ dark");
+  await s.see("✓ dark (current)");
+  s.send(esc);
+  await s.gone("Theme Selector");
+  await openMenu(s, "/theme", "Theme Selector");
+  await s.see("→ ✓ dark (current)");
+});
+
+await live("manager.settings.remapped-paging", async s => {
+  await openMenu(s, "/settings", "Settings");
+  s.send("\x0e".repeat(5));
+  await s.see("→ Notices");
+  s.send("\x10".repeat(5));
+  await s.see("→ Theme");
+}, { keys: { "tui.select.pageDown": ["ctrl+n"], "tui.select.pageUp": ["ctrl+p"] } });
+
+await live("manager.footer.wide-name", async s => {
+  const name = "東京".repeat(16);
+  s.send("/name " + name + "\r");
+  await s.see("~ • " + name);
+  s.resize(42, 17);
+  await until(() => String(s.read().split("\n").length), "18");
+  const rows = (await s.see("~ • 東京")).trimEnd().split("\n");
+  assert(rows.at(-2)?.startsWith(" ~ • 東京"));
+  assert(!rows.at(-2)?.includes(name));
+  assert(rows.at(-1)?.includes("local/probe"));
+  s.resize(100, 36);
+  await s.see("~ • " + name);
+});
 
 assert(passed + failed > 0, "filter matched no tests");
 console.log("[e2e-mito-tui-pty] " + passed + " passed, " + failed + " failed, 0 skipped (" + (passed + failed) + " total)");
