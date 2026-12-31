@@ -775,3 +775,140 @@ test "doctor rejects an empty active executable even through a launcher alias" {
         }
     }
 }
+
+test "rollback prunes dangling managed optional launchers" {
+    provide { std.sys.Host, http.TlsNone, http.DnsLookup } {
+        let td = std.r#test.TempDir.with_prefix("clirbopt")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = "${td.path()}/home"
+        let bin = "${td.path()}/bin"
+        for version in ["1.0.0", "2.0.0"] {
+            let release_bin = "$home/versions/$version/bin"
+            std.sys.Fs.make_dir_all(release_bin)?
+            for name in ["mito", "ribo", "ribod", "marrow", "retained"] {
+                assert write_exec_script("$release_bin/$name", "#!/bin/sh\necho $version\n")
+            }
+        }
+        assert write_exec_script("$home/versions/2.0.0/bin/optional", "#!/bin/sh\necho optional\n")
+        std.sys.Fs.symlink("versions/2.0.0", "$home/current")?
+        std.sys.Fs.make_dir_all(bin)?
+        for name in ["mito", "ribo", "ribod", "marrow", "retained", "optional"] {
+            std.sys.Fs.symlink("$home/current/bin/$name", "$bin/$name")?
+        }
+        std.sys.Fs.symlink("$home/versions/2.0.0/bin/optional", "$bin/pinned")?
+        assert write_exec_script("$bin/local-tool", "#!/bin/sh\necho local\n")
+        let env: Map<str, str> = Map.new()
+        env.insert("MARROW_HOME", home.clone())
+        env.insert("MARROW_BIN_DIR", bin.clone())
+        provide { TestEnv(env) } {
+            let rolled = execute_marrow_command(.Rollback { target_version: .Some("1.0.0") }, "2.0.0")
+            assert rolled.exit_code == 0u8
+            assert marrow.update.current_installed_version(home) == .Some("1.0.0")
+            assert (try std.sys.Fs.lstat("$bin/optional")) is .Err(e) && e.kind == .NotFound
+            assert std.sys.Fs.resolve("$bin/retained")? == "$home/versions/1.0.0/bin/retained"
+            assert std.sys.Fs.resolve("$bin/pinned")? == "$home/versions/2.0.0/bin/optional"
+            assert std.sys.Fs.lstat("$bin/local-tool")?.kind == .File
+
+            let restored = execute_marrow_command(.Rollback {}, "1.0.0")
+            assert restored.exit_code == 0u8
+            assert std.sys.Fs.resolve("$bin/optional")? == "$home/versions/2.0.0/bin/optional"
+        }
+    }
+}
+
+priv fn accept_update_request(listener: std.os.Fd, path: str) -> std.os.Fd
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let conn = std.sys.Net.accept(listener)?
+    errdefer std.sys.Net.close_quiet(move conn)
+    let request = std.bytes.Bytes.with_capacity(4096u64)
+    let _ = std.sys.Net.recv(conn, mut request)?
+    assert ((try request.to_str()).ok() ?? "").starts_with("GET $path ")
+    move conn
+}
+
+priv fn serve_update_body(move conn: std.os.Fd, body: [u8]) -> ()
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    defer std.sys.Net.close_quiet(move conn)
+    let response = std.bytes.Bytes.new()
+    response.push_str("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n")
+    response.push_bytes(body)
+    let _ = std.sys.Net.send(conn, response.view_of())?
+}
+
+test "overlapping updates report the release displaced at publication" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let td = std.r#test.TempDir.with_prefix("cliupd")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = "${td.path()}/home"
+        let bin = "${td.path()}/bin"
+        let seed = "$home/versions/1.0.0"
+        std.sys.Fs.make_dir_all("$seed/bin")?
+        std.sys.Fs.make_dir_all(bin)?
+        for name in ["marrow", "mito", "ribo", "ribod"] {
+            assert write_exec_script("$seed/bin/$name", "#!/bin/sh\necho $name\n")
+        }
+        std.sys.Fs.symlink("versions/1.0.0", "$home/current")?
+        let tar_path = "${td.path()}/release.tar.gz"
+        let tar_cmd = std.sys.command("tar")
+        for arg in ["-czf", tar_path.clone(), "-C", seed, "bin"] {
+            std.sys.arg(mut tar_cmd, arg)
+        }
+        let _ = std.sys.Process.run(tar_cmd)?
+        let archive = std.sys.Fs.read(tar_path)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let asset = marrow.update.ReleaseAsset {
+            url: "$url/release.tar.gz", sha256: marrow.update.compute_sha256_hex(archive.view_of()), size: archive.len()
+        }
+        let manifest = marrow.update.ReleaseManifest {
+            version: "2.0.0", channel: .Stable, published_at: "", notes: "", tarball: .Some(asset), appimage: .None
+        }
+        let fast_manifest = std.bytes.of_str(marrow.update.encode_manifest_json(manifest))
+        let slow_manifest = std.bytes.of_str(marrow.update.encode_manifest_json(marrow.update.ReleaseManifest {
+            version: "3.0.0", ..manifest
+        }))
+        let env: Map<str, str> = Map.new()
+        env.insert("MARROW_HOME", home.clone())
+        env.insert("MARROW_BIN_DIR", bin.clone())
+        provide { TestEnv(env) } {
+            let (fast, slow) = scope {
+                let slow_update = fork {
+                    execute_marrow_command(.Update { manifest_url: .Some("$url/slow.json") }, "1.0.0")
+                }
+                errdefer std.tasks.Task.cancel(move slow_update)
+                let (fast, sent) = {
+                    // Receiving this request proves the slower command has already read its initial baseline.
+                    let slow_conn = accept_update_request(listener, "/slow.json")?
+                    errdefer std.sys.Net.close_quiet(move slow_conn)
+                    let fast = scope {
+                        let fast_update = fork {
+                            execute_marrow_command(.Update { manifest_url: .Some("$url/fast.json") }, "1.0.0")
+                        }
+                        errdefer std.tasks.Task.cancel(move fast_update)
+                        let fast_manifest_conn = accept_update_request(listener, "/fast.json")?
+                        serve_update_body(move fast_manifest_conn, fast_manifest.view_of())?
+                        let fast_archive_conn = accept_update_request(listener, "/release.tar.gz")?
+                        serve_update_body(move fast_archive_conn, archive.view_of())?
+                        std.tasks.Task.join_ok(move fast_update)
+                    }
+                    (fast, try serve_update_body(move slow_conn, slow_manifest.view_of()))
+                }
+                sent?
+                let slow_archive_conn = accept_update_request(listener, "/release.tar.gz")?
+                serve_update_body(move slow_archive_conn, archive.view_of())?
+                (fast, std.tasks.Task.join_ok(move slow_update))
+            }
+            assert fast.exit_code == 0u8 && fast.stdout.contains("revert to 1.0.0.")
+            assert slow.exit_code == 0u8
+            assert marrow.update.current_installed_version(home) == .Some("3.0.0")
+            let rolled = execute_marrow_command(.Rollback {}, "3.0.0")
+            assert rolled.exit_code == 0u8 && rolled.stdout.starts_with("Rolled back Marrow to 2.0.0 ")
+            assert slow.stdout.contains("revert to 2.0.0.")
+        }
+    }
+}
