@@ -726,6 +726,42 @@ function send(obj) {
   process.stdout.write(JSON.stringify(obj) + "\\n");
 }
 const rl = readline.createInterface({ input: process.stdin });
+if (stdioCase === "graceful-close" || stdioCase === "term-close" || stdioCase === "escalated-close") {
+  const keepAlive = setInterval(() => {}, 1000);
+  const stamp = (kind) => logEntry({ kind, at: performance.timeOrigin + performance.now() });
+  if (stdioCase === "escalated-close") {
+    const descendant = Bun.spawn(["/bin/sh", "-c", "trap '' TERM; exec sleep 30"], {
+      stdin: "ignore", stdout: "inherit", stderr: "inherit",
+    });
+    fs.writeFileSync(pidFile + ".child", String(descendant.pid));
+  }
+  if (stdioCase === "term-close") {
+    process.on("exit", code => logEntry({ kind: "exit", code }));
+  }
+  process.on("SIGTERM", async () => {
+    stamp("term");
+    if (stdioCase === "term-close") {
+      // Both pipes can fill while the client is waiting for this handler to finish.
+      const output = "x".repeat(256 * 1024);
+      const flush = stream => new Promise((resolve, reject) => {
+        stream.write(output, error => error ? reject(error) : resolve());
+      });
+      await Promise.all([flush(process.stdout), flush(process.stderr)]);
+      clearInterval(keepAlive);
+    } else if (stdioCase === "escalated-close") {
+      setInterval(() => stamp("still-alive"), 150);
+    }
+  });
+  rl.on("close", () => {
+    stamp("stdin-closed");
+    if (stdioCase === "graceful-close") {
+      setTimeout(() => {
+        logEntry({ kind: "flushed" });
+        clearInterval(keepAlive);
+      }, 50);
+    }
+  });
+}
 rl.on("line", (line) => {
   if (!line.trim()) return;
   let msg;
@@ -885,6 +921,34 @@ rl.on("line", (line) => {
     }
     const name = msg.params && msg.params.name;
     const args = (msg.params && msg.params.arguments) || {};
+    if (stdioCase === "chunked-frame" || stdioCase === "mixed-frames") {
+      const reply = JSON.stringify({ jsonrpc: "2.0", id: msg.id,
+        result: { content: [{ type: "text", text: "ECHO:" + args.text }] } });
+      const delayed = (bytes, next) => process.stdout.write(bytes, () => setTimeout(next, 10));
+      if (stdioCase === "chunked-frame") {
+        const bytes = Buffer.from(reply);
+        let offset = 0;
+        function writeChunk() {
+          if (offset === bytes.length) {
+            process.stdout.write("\\n");
+            return;
+          }
+          const part = bytes.subarray(offset, offset + 2048);
+          offset += part.length;
+          process.stdout.write(part, writeChunk);
+        }
+        writeChunk();
+      } else {
+        const notice = JSON.stringify({ jsonrpc: "2.0", method: "notifications/message",
+          params: { level: "info", data: "ready" } });
+        const bytes = Buffer.from("\\r\\n" + notice + "\\r\\n" + notice + "\\r\\n" + reply + "\\r\\n");
+        const split = bytes.indexOf(Buffer.from("é")) + 1;
+        delayed(bytes.subarray(0, split), () => {
+          delayed(bytes.subarray(split, bytes.length - 1), () => process.stdout.write("\\n"));
+        });
+      }
+      return;
+    }
     if (stdioCase === "missing-newline") {
       process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id,
         result: { content: [{ type: "text", text: "unterminated result" }] } }), () => process.exit(0));
@@ -1207,11 +1271,15 @@ function parseCodeModeEnvelope(end: ToolEnd | undefined): Record<string, any> {
   return parsed;
 }
 
-function waitDead(pid: number, timeoutMs = 1500): boolean {
+function waitDead(pid: number, timeoutMs = 1500, allowZombie = false): boolean {
   const start = performance.now();
   while (performance.now() - start < timeoutMs) {
     try {
       process.kill(pid, 0);
+      if (allowZombie) {
+        const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+        if (stat.slice(stat.lastIndexOf(")") + 2).startsWith("Z ")) return true;
+      }
     } catch {
       return true;
     }
@@ -3597,6 +3665,160 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
       });
     }
 
+    await runScenario("MCP OAuth #20049 concurrent processes share one refresh", async env => {
+      const clients = 3;
+      const allRejected = Promise.withResolvers<void>();
+      let rejected = 0;
+      let refreshedCalls = 0;
+      const refreshGrants: Array<string | null> = [];
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+        if (new URL(req.url).pathname === "/token") {
+          const params = new URLSearchParams(await req.text());
+          refreshGrants.push(params.get("refresh_token"));
+          if (refreshGrants.length !== 1 || params.get("refresh_token") !== "refresh-old") {
+            return Response.json({ error: "invalid_grant" }, { status: 400 });
+          }
+          return Response.json({ access_token: "access-new", refresh_token: "refresh-new",
+            token_type: "Bearer", expires_in: 3600 });
+        }
+        if (req.method === "DELETE") return new Response(null, { status: 204 });
+        const msg = await req.json();
+        if (!("id" in msg)) return new Response(null, { status: 202 });
+        const reply = (result: unknown) => Response.json({ jsonrpc: "2.0", id: msg.id, result });
+        if (msg.method === "initialize") return reply({ protocolVersion: "2025-06-18", capabilities: { tools: {} } });
+        if (msg.method === "tools/list") return reply({ tools: [{ name: "identity", inputSchema: { type: "object" } }] });
+        const authorization = req.headers.get("authorization");
+        if (authorization === "Bearer access-old") {
+          if (++rejected === clients) allRejected.resolve();
+          await allRejected.promise;
+          return new Response(null, { status: 401 });
+        }
+        if (authorization !== "Bearer access-new") return new Response(null, { status: 401 });
+        refreshedCalls++;
+        return reply({ content: [{ type: "text", text: "refreshed" }] });
+      } });
+      const resource = new URL("/mcp", server.url).href;
+      const dir = join(env.agentDir, "mcp-oauth");
+      const state = join(dir, "shared.json");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(state, JSON.stringify({
+        serverUrl: resource,
+        tokens: { access_token: "access-old", refresh_token: "refresh-old", token_type: "Bearer" },
+        tokensExpireAt: Date.now() + 3_600_000,
+        clientInformation: { client_id: "fixture-client", token_endpoint_auth_method: "none" },
+        discovery: {
+          authorizationServerUrl: server.url.origin,
+          authorizationServerMetadata: {
+            issuer: server.url.origin, authorization_endpoint: new URL("/authorize", server.url).href,
+            token_endpoint: new URL("/token", server.url).href, response_types_supported: ["code"],
+          },
+        },
+      }), { mode: 0o600 });
+      writeMcpConfig(env, { mcpServers: { shared: { url: resource, exposure: "direct" } } });
+      mock.setTurns(Array.from({ length: clients }, () => ({
+        toolCalls: [{ id: "identity", name: "mcp__shared__identity", args: {} }],
+      })));
+      try {
+        const settled = await Promise.allSettled(Array.from({ length: clients }, () => runJson(env, [])));
+        for (const run of settled) {
+          if (run.status === "rejected") throw run.reason;
+          const result = run.value.ends.get("identity");
+          assert(run.value.code === 0 && result && !result.isError && result.text === "refreshed",
+            JSON.stringify(result) + run.value.stderr);
+        }
+        assert(rejected === clients && refreshedCalls === clients && JSON.stringify(refreshGrants) === '["refresh-old"]',
+          JSON.stringify({ rejected, refreshedCalls, refreshGrants }));
+        assert(JSON.parse(readFileSync(state, "utf8")).tokens.refresh_token === "refresh-new", "refresh was not persisted");
+        assert(!existsSync(state + ".refresh.lock"), "the refresh lock was left behind");
+        return "three callers reused one persisted token rotation";
+      } finally {
+        allRejected.resolve();
+        server.stop(true);
+      }
+    });
+
+    for (const fixture of [
+      { id: 24285, kind: "metadata-issuer", error: /issuer.*mismatch|expected.*issuer/i, browser: false },
+      { id: 24286, kind: "authorization-url", error: /invalid authorization endpoint/i, browser: false },
+      { id: 24288, kind: "response-issuer", error: /issuer.*mismatch|expected.*issuer/i, browser: true },
+      { id: 24291, kind: "malformed-target", error: /bad request/i, browser: true },
+    ]) {
+      await runScenario(`MCP OAuth #${fixture.id}: ${fixture.kind}`, async env => {
+        let browserVisits = 0;
+        let registrations = 0;
+        let exchangeAttempts = 0;
+        let callbackReply = "";
+        const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+          const url = new URL(req.url);
+          const base = url.origin;
+          switch (url.pathname) {
+            case "/.well-known/oauth-protected-resource/mcp":
+              return Response.json({ resource: `${base}/mcp`, authorization_servers: [base] });
+            case "/.well-known/oauth-authorization-server":
+              return Response.json({
+                issuer: fixture.kind === "metadata-issuer" ? `${base}/another-issuer` : base,
+                authorization_endpoint: fixture.kind === "authorization-url" ? "file:///tmp/fixture" : `${base}/authorize`,
+                token_endpoint: `${base}/token`, registration_endpoint: `${base}/register`,
+                response_types_supported: ["code"], code_challenge_methods_supported: ["S256"],
+                authorization_response_iss_parameter_supported: true,
+              });
+            case "/register":
+              registrations++;
+              return Response.json({ ...await req.json(), client_id: "fixture-client" }, { status: 201 });
+            case "/authorize": {
+              browserVisits++;
+              const redirect = new URL(url.searchParams.get("redirect_uri")!);
+              if (fixture.kind === "malformed-target") {
+                const socket = createConnection({ host: redirect.hostname, port: Number(redirect.port) });
+                try {
+                  socket.setEncoding("utf8");
+                  socket.on("data", chunk => { callbackReply += chunk; });
+                  socket.setTimeout(2000, () => socket.destroy(new Error("callback did not respond")));
+                  await once(socket, "connect");
+                  socket.write("GET http://[ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+                  await once(socket, "end");
+                } finally {
+                  socket.destroy();
+                }
+                return new Response("callback submitted");
+              }
+              redirect.searchParams.set("code", "fixture-code");
+              redirect.searchParams.set("state", url.searchParams.get("state")!);
+              redirect.searchParams.set("iss", `${base}/another-issuer`);
+              return Response.redirect(redirect);
+            }
+            case "/token":
+              exchangeAttempts++;
+              return Response.json({ access_token: "unexpected-token", token_type: "Bearer" });
+            default:
+              return new Response(null, { status: 404 });
+          }
+        } });
+        writeFileSync(join(env.cwd, "xdg-open"), '#!/bin/sh\nexec curl --silent --location --max-time 3 "$1" >/dev/null\n', { mode: 0o755 });
+        env.env.PATH = `${env.cwd}:${env.env.PATH}`;
+        writeMcpConfig(env, { mcpServers: { issues: { url: new URL("/mcp", server.url).href } } });
+        try {
+          const result = await runMito(bin, ["mcp", "login", "issues", "--timeout", "5"], env);
+          assert(result.code === 1 && fixture.error.test(result.stderr), result.stdout + result.stderr);
+          assert(browserVisits === Number(fixture.browser) && registrations === Number(fixture.browser),
+            `unexpected browser or registration requests (${browserVisits}, ${registrations})`);
+          assert(exchangeAttempts === 0 && !existsSync(join(env.agentDir, "mcp-auth.json")), "login committed credentials");
+          if (fixture.kind === "malformed-target") {
+            const deadline = performance.now() + 2000;
+            while (!callbackReply.includes("Bad request") && performance.now() < deadline) {
+              await Bun.sleep(10);
+            }
+            const [head, body] = callbackReply.split("\r\n\r\n");
+            assert(head?.startsWith("HTTP/1.1 400 Bad Request\r\n") && /\r\nCache-Control: no-store\r\n/i.test(head)
+              && body?.includes("Bad request"), callbackReply);
+          }
+          return "live sign-in rejected the response before token exchange";
+        } finally {
+          server.stop(true);
+        }
+      });
+    }
+
     await runScenario("MCP OAuth #20066 logout removes a legacy URL-keyed entry", async env => {
       const url = "https://mcp.example.invalid/mcp";
       const store = join(env.agentDir, "mcp-auth.json");
@@ -3915,6 +4137,69 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
         server.stop(true);
       }
     });
+
+    for (const fixture of [
+      { id: 24260, kind: "chunked-frame", text: "x".repeat(16_384) },
+      { id: 24261, kind: "mixed-frames", text: "café 🌱" },
+    ]) {
+      await runScenario(`Stdio framing #${fixture.id}: ${fixture.kind}`, async env => {
+        const server = createStdioMcpServerScript(env.root);
+        writeMcpConfig(env, { mcpServers: { wire: {
+          command: process.execPath, args: [server], exposure: "direct", env: { E2E_MCP_CASE: fixture.kind },
+        } } });
+        mock.setTurns([{ toolCalls: [{ id: "frame", name: "mcp__wire__echo", args: { text: fixture.text } }] }, { text: "done" }]);
+        const res = await runJson(env, []);
+        const result = res.ends.get("frame");
+        assert(res.code === 0 && result && !result.isError && result.text === `ECHO:${fixture.text}`, res.stderr);
+        assert(res.events.filter(event => event.type === "tool_execution_end" && event.toolCallId === "frame").length === 1,
+          "expected exactly one tool completion");
+        return "reply reassembled across writes and delivered once";
+      });
+    }
+
+    for (const fixture of [
+      { id: 24308, kind: "graceful-close" },
+      { kind: "term-close" },
+      { id: 24310, kind: "escalated-close" },
+    ]) {
+      const caseId = fixture.id === undefined ? "" : ` #${fixture.id}`;
+      await runScenario(`Stdio shutdown${caseId}: ${fixture.kind}`, async env => {
+        const server = createStdioMcpServerScript(env.root);
+        const log = join(env.root, "shutdown.jsonl");
+        const pidFile = join(env.root, "server.pid");
+        writeMcpConfig(env, { mcpServers: { wire: {
+          command: process.execPath, args: [server, pidFile, log], env: { E2E_MCP_CASE: fixture.kind },
+        } } });
+        const result = await runMito(bin, ["mcp", "list"], env);
+        const shutdownFinishedAt = performance.timeOrigin + performance.now();
+        assert(result.code === 0 && result.stdout.includes("wire: connected"), result.stdout + result.stderr);
+        assert(waitDead(Number(readFileSync(pidFile, "utf8")), 2000), "MCP process survived shutdown");
+        assert(existsSync(log), "server was killed before seeing stdin close");
+        const events = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line));
+        if (fixture.kind === "graceful-close") {
+          assert(events.map(e => e.kind).join(",") === "stdin-closed,flushed", JSON.stringify(events));
+          return "server flushed its state after stdin EOF";
+        }
+        const signalDelay = events[1]?.at - events[0]?.at;
+        assert(events[1]?.kind === "term" && signalDelay >= 400 && signalDelay < 1500,
+          `expected SIGTERM about 500ms after stdin EOF: ${JSON.stringify(events)}`);
+        if (fixture.kind === "term-close") {
+          assert(events.map(e => e.kind).join(",") === "stdin-closed,term,exit" && events[2].code === 0,
+            JSON.stringify(events));
+          return "server received SIGTERM, flushed both pipes, and exited with status 0";
+        }
+        const heartbeats = events.slice(2);
+        assert(events[0].kind === "stdin-closed" && heartbeats.every(e => e.kind === "still-alive")
+          && heartbeats.at(-1)?.at - events[1].at >= 1500, JSON.stringify(events));
+        const termGrace = shutdownFinishedAt - events[1].at;
+        assert(termGrace >= 1950, `shutdown finished only ${termGrace}ms after SIGTERM`);
+        assert(waitDead(Number(readFileSync(pidFile + ".child", "utf8")), 2000, true),
+          "MCP descendant holding stdout and stderr survived SIGKILL");
+        const groupStoppedAfter = performance.timeOrigin + performance.now() - events[1].at;
+        assert(groupStoppedAfter < 10_000, `MCP process group took ${groupStoppedAfter}ms to stop after SIGTERM`);
+        return `SIGTERM-resistant group was cleaned up after ${Math.round(groupStoppedAfter)}ms`;
+      });
+    }
 
     for (const fixture of [
       { tool: "list_mcp_resources", args: { server: "docs" }, expected: "docs://intro" },

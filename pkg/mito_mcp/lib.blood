@@ -1647,19 +1647,10 @@ pub fn disarm_stdio_exit_guard(move guard_opt: Option<std.sys.IoChild>) -> ()
     }
 }
 
-priv fn find_byte(data: [u8], needle: u8) -> Option<u64> {
-    for i in 0..data.len() {
-        if data[i] == needle {
-            return .Some(i)
-        }
-    }
-    .None
-}
-
 priv fn pop_buffered_line(mut rx_buf: std.bytes.Bytes, search_start: u64) -> Option<str> {
     let view = rx_buf.view_of()
-    let .Some(relative_nl) = find_byte(view[search_start..view.len()], '\n') else { return .None }
-    let nl = search_start + relative_nl
+    let nl = std.bytes.find_byte(view, search_start, view.len(), '\n')
+    if nl == view.len() { return .None }
     let line_end = if nl > 0u64 && view[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
     let line_str = if line_end <= MAX_STDIO_MESSAGE_BYTES {
         (try std.text.from_utf8_slice(view[0u64..line_end])).ok() ?? ""
@@ -1699,7 +1690,8 @@ priv fn read_ndjson_line_until(
             }
         } else {
             let view = rx_buf.view_of()
-            if find_byte(view, '\n') is .Some(nl) {
+            let nl = std.bytes.find_byte(view, 0u64, view.len(), '\n')
+            if nl < view.len() {
                 let rem_start = nl + 1u64
                 let rem_len = view.len() - rem_start
                 let next_buf = std.bytes.Bytes.with_capacity(rem_len)
@@ -1941,9 +1933,9 @@ pub fn StdioMcpClient.connect_with_cwd(
     })
 }
 
-/// Returns whether the spawned stdio child process has exited (non-blocking within 1ms).
-pub fn StdioMcpClient.has_exited(mut c: StdioMcpClient) -> bool {
-    (try c.child.wait_within(1_000_000u64)).ok() is .Some(.Some(_))
+/// Checks for exit without reaping the process-group leader.
+pub fn StdioMcpClient.has_exited(mut c: StdioMcpClient) -> bool needs { marrow.sys.PiSysFfi } {
+    !marrow.sys.pid_is_alive(c.pgid)
 }
 
 /// Drains buffered stderr output from the child process within `timeout_ns` per chunk.
@@ -2770,24 +2762,11 @@ pub fn StdioMcpClient.close_subscription(mut c: StdioMcpClient, subscription_id:
     c.cancel_request(subscription_id, .None)?
 }
 
-/// Closes a stdio server cleanly within `timeout_ns`, escalating from stdin-close -> SIGTERM ->
-/// SIGKILL against the process group so unreachable helpers cannot hang shutdown.
+/// Uses `timeout_ns` for each grace period before escalating shutdown of the process group.
 pub fn StdioMcpClient.close_with_timeout(move c: StdioMcpClient, timeout_ns: u64) -> ()
     needs { std.sys.Process, marrow.sys.PiSysFfi }
 {
-    let StdioMcpClient { child, pgid, exit_guard, .. } = move c
-    disarm_stdio_exit_guard(move exit_guard)
-    child.close_stdin()
-    let exited = (try child.wait_within(timeout_ns)).ok() is .Some(.Some(_))
-    if !exited {
-        let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGTERM)).ok()
-        let exited_term = (try child.wait_within(timeout_ns)).ok() is .Some(.Some(_))
-        if !exited_term {
-            let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGKILL)).ok()
-            let _ = (try child.wait_within(250_000_000u64)).ok()
-        }
-    }
-    let _ = (try child.wait()).ok()
+    close_stdio(move c, timeout_ns, timeout_ns)
 }
 
 /// Polls stdout for unsolicited server notifications until `timeout_ns` elapses, answering
@@ -2815,12 +2794,55 @@ pub fn StdioMcpClient.poll_notifications(mut c: StdioMcpClient, timeout_ns: u64)
 }
 
 pub fn StdioMcpClient.close(move c: StdioMcpClient) -> () needs { std.sys.Process, marrow.sys.PiSysFfi } {
+    close_stdio(move c, 500_000_000u64, 2_000_000_000u64)
+}
+
+priv fn close_stdio(move c: StdioMcpClient, stdin_grace_ns: u64, term_grace_ns: u64) -> ()
+    needs { std.sys.Process, marrow.sys.PiSysFfi }
+{
     let StdioMcpClient { child, pgid, exit_guard, .. } = move c
     disarm_stdio_exit_guard(move exit_guard)
     child.close_stdin()
-    let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGTERM)).ok()
+    if !stdio_wait_without_reaping(mut child, stdin_grace_ns) {
+        let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGTERM)).ok()
+        let _ = stdio_wait_without_reaping(mut child, term_grace_ns)
+    }
+    // Descendants can still hold pipes after the leader exits. Sweep the group
+    // while the unreaped leader still reserves the numeric PGID.
     let _ = (try marrow.sys.kill_process_group(pgid, marrow.sys.SIGKILL)).ok()
+    // Reap without consuming the pipe handles, then discard remaining output.
+    let _ = (try child.wait_within(std.u64.MAX)).ok()
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    while ((try child.read_stdout_within(mut chunk, 0u64)).ok() ?? 0u64) > 0u64 {
+        chunk.clear()
+    }
+    while ((try child.read_stderr_within(mut chunk, 0u64)).ok() ?? 0u64) > 0u64 {
+        chunk.clear()
+    }
     let _ = (try child.wait()).ok()
+}
+
+priv fn stdio_wait_without_reaping(mut child: std.sys.IoChild, timeout_ns: u64) -> bool
+    needs { marrow.sys.PiSysFfi }
+{
+    let pid = child.pid()
+    let pause = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move pause)
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    let remaining = timeout_ns
+    while marrow.sys.pid_is_alive(pid) {
+        if remaining == 0u64 { return false }
+
+        // Discard pipe output during shutdown so a server can flush before exiting.
+        let _ = (try child.read_stdout_within(mut chunk, 0u64)).ok()
+        chunk.clear()
+        let _ = (try child.read_stderr_within(mut chunk, 0u64)).ok()
+        chunk.clear()
+        let step = std.num.min(5_000_000u64, remaining)
+        let _ = pause.wait_timeout(step)
+        remaining -= step
+    }
+    true
 }
 
 // ============================================================================
@@ -2914,16 +2936,7 @@ pub fn format_mcp_timeout_error(ms: u64) -> str {
 }
 
 priv fn ascii_lower(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b >= 'A' && b <= 'Z' {
-            out.push_byte(b + 32u8)
-        } else {
-            out.push_byte(b)
-        }
-    }
-    (try out.to_str()).ok() ?? s.clone()
+    std.text.ascii_lower_str(s)
 }
 
 priv fn is_json_object(payload: str) -> bool {
