@@ -121,7 +121,7 @@ pub fn TimerHeap.pop_due(mut h: TimerHeap, now_ms: i64, limit: u64) -> Vec<marro
 pub struct WakeDaemon {
     priv timers: TimerHeap
     priv signal_waits: std.SecureMap<str, Vec<marrow.cyto_core.TaskId>>
-    priv task_to_signal: Map<marrow.cyto_core.TaskId, str>
+    priv task_to_signals: Map<marrow.cyto_core.TaskId, Vec<str>>
     priv buffered_signals: std.SecureMap<str, Vec<str>>
     pub active_workers: u64
 }
@@ -130,13 +130,15 @@ pub fn WakeDaemon.new(sip_key: std.crypto.SipKey) -> WakeDaemon {
     WakeDaemon {
         timers: TimerHeap.new()
         signal_waits: std.SecureMap.with_key(sip_key)
-        task_to_signal: Map.new()
+        task_to_signals: Map.new()
         buffered_signals: std.SecureMap.with_key(sip_key)
         active_workers: 0u64
     }
 }
 
 /// Hydrates `WakeDaemon` from a store snapshot without allocating any worker state for sleeping conversations.
+/// Hydrates BOTH `task.state` AND persisted `pi.task_signal_sleep` documents so deadline+signal
+/// and multi-signal sleepers register every awaited signal key on recovery.
 pub fn WakeDaemon.from_snapshot(
     snap: marrow.cyto_core.SnapshotView,
     sip_key: std.crypto.SipKey
@@ -154,20 +156,54 @@ pub fn WakeDaemon.from_snapshot(
             .None => ()
         }
         match task.state.signal_key() {
-            .Some(sig) => daemon.register_signal_wait(sig, task.id)
+            .Some(sig) => register_signal_wait(mut daemon, sig, task.id)
             .None => ()
+        }
+    }
+    snap.documents.for_each { _, doc =>
+        if doc.retired_at is .Some(_) || doc.kind != TASK_SIGNAL_SLEEP_DOC_KIND { return }
+        if doc.scope is .Task { task_id } {
+            let .Some(task) = snap.tasks.lookup(task_id) else { return }
+            if !task.state.is_sleeping() || task.abort_requested { return }
+            let .Ok(sleep_doc) = try std.json.decode<SignalSleepDoc>(doc.value_json) else { return }
+            if sleep_doc.until_ms is .Some(wake_at_ms) && task.state.wake_at_ms().is_none() {
+                daemon.timers.push(marrow.cyto_core.WakeEntry {
+                    wake_at_ms
+                    task_id
+                    conversation_id: task.conversation_id
+                })
+            }
+            for i in 0..sleep_doc.keys.len() {
+                let sig = sleep_key_ref_str(sleep_doc.keys[i].clone())
+                if !sig.is_empty() {
+                    register_signal_wait(mut daemon, sig, task_id)
+                }
+            }
         }
     }
     daemon
 }
 
-priv fn WakeDaemon.register_signal_wait(
+priv fn register_signal_wait(
     mut daemon: WakeDaemon,
     signal_key: str,
     task_id: marrow.cyto_core.TaskId
 ) -> () {
-    daemon.remove_signal_wait(task_id)
-    daemon.task_to_signal.insert(task_id, signal_key.clone())
+    let task_keys = match daemon.task_to_signals.lookup(task_id) {
+        .Some(existing) => existing.clone()
+        .None => []
+    }
+    let has_key = false
+    for i in 0..task_keys.len() {
+        if task_keys[i] == signal_key {
+            has_key = true
+            break
+        }
+    }
+    if !has_key {
+        task_keys.push(signal_key.clone())
+        daemon.task_to_signals.insert(task_id, move task_keys)
+    }
     match daemon.signal_waits.get_cloned_str(signal_key) {
         .Some(list) => {
             let found = false
@@ -186,16 +222,19 @@ priv fn WakeDaemon.register_signal_wait(
 }
 
 priv fn WakeDaemon.remove_signal_wait(mut daemon: WakeDaemon, task_id: marrow.cyto_core.TaskId) -> () {
-    if daemon.task_to_signal.remove(task_id) is .Some(old_key) {
-        if daemon.signal_waits.get_cloned_str(old_key) is .Some(list) {
-            let next: Vec<marrow.cyto_core.TaskId> = []
-            for i in 0..list.len() {
-                if list[i] != task_id { next.push(list[i]) }
-            }
-            if next.is_empty() {
-                let _ = daemon.signal_waits.remove(old_key)
-            } else {
-                daemon.signal_waits.insert(move old_key, move next)
+    if daemon.task_to_signals.remove(task_id) is .Some(old_keys) {
+        for k in 0..old_keys.len() {
+            let old_key = old_keys[k].clone()
+            if daemon.signal_waits.get_cloned_str(old_key) is .Some(list) {
+                let next: Vec<marrow.cyto_core.TaskId> = []
+                for i in 0..list.len() {
+                    if list[i] != task_id { next.push(list[i]) }
+                }
+                if next.is_empty() {
+                    let _ = daemon.signal_waits.remove(old_key)
+                } else {
+                    daemon.signal_waits.insert(move old_key, move next)
+                }
             }
         }
     }
@@ -214,12 +253,23 @@ pub fn WakeDaemon.apply_delta(mut daemon: WakeDaemon, delta: marrow.cyto_core.Co
     for i in 0..delta.wakes_added.len() {
         daemon.timers.push(delta.wakes_added[i])
     }
-    for i in 0..delta.signal_waits_removed.len() {
-        daemon.remove_signal_wait(delta.signal_waits_removed[i])
+    // Each changed task replaces its entire set of keys. A final removal
+    // wins even if an older store also reported an intermediate addition.
+    for tid in delta.tasks_changed {
+        daemon.remove_signal_wait(tid)
     }
-    for i in 0..delta.signal_waits_added.len() {
-        let entry = delta.signal_waits_added[i].clone()
-        daemon.register_signal_wait(entry.signal_key, entry.task_id)
+    let removed = Set.new<marrow.cyto_core.TaskId>()
+    for tid in delta.signal_waits_removed {
+        let _ = removed.insert(tid)
+        daemon.remove_signal_wait(tid)
+    }
+    for entry in delta.signal_waits_added {
+        daemon.remove_signal_wait(entry.task_id)
+    }
+    for entry in delta.signal_waits_added {
+        if !removed.contains(entry.task_id) {
+            register_signal_wait(mut daemon, entry.signal_key, entry.task_id)
+        }
     }
 }
 
@@ -228,7 +278,7 @@ pub fn WakeDaemon.sleeping_timer_count(daemon: WakeDaemon) -> u64 {
 }
 
 pub fn WakeDaemon.sleeping_signal_count(daemon: WakeDaemon) -> u64 {
-    daemon.task_to_signal.len()
+    daemon.task_to_signals.len()
 }
 
 pub fn WakeDaemon.next_wake_ms(mut daemon: WakeDaemon) -> Option<i64> {
@@ -441,34 +491,88 @@ pub fn WakeDaemon.deliver_signal(
         }
         return []
     }
-    let woken: Vec<marrow.cyto_core.TaskId> = []
-    let plan = plan_task_commit(move snap) { move rtx =>
-        let tasks_to_wake: Vec<marrow.cyto_core.TaskRecord> = []
-        for i in 0..waiters.len() {
-            if rtx.get_task(waiters[i]) is .Some(t) {
-                if t.state is .WaitingSignal { .. } {
+    let sleep_updates: Vec<marrow.cyto_core.DocumentRecord> = []
+    let signal_docs: Vec<marrow.cyto_core.DocumentRecord> = []
+    let tasks_to_wake: Vec<marrow.cyto_core.TaskRecord> = []
+    for i in 0..waiters.len() {
+        let wid = waiters[i]
+        if snap.tasks.lookup(wid) is .Some(t) && t.state.is_sleeping() && !t.abort_requested {
+            if find_sleep_doc(snap, wid) is .Some((old_doc, prev)) && !prev.keys.is_empty() && prev.wake.is_none() {
+                let matched_ref: Option<SignalKeyRef> = .None
+                for k in 0..prev.keys.len() {
+                    if sleep_key_ref_str(prev.keys[k].clone()) == signal_key {
+                        matched_ref = .Some(prev.keys[k].clone())
+                        break
+                    }
+                }
+                if matched_ref is .Some(kr) {
+                    if prev.until_ms is .Some(deadline) && now_ms >= deadline {
+                        continue
+                    }
+                    // Duplicate/already-consumed deliveries (including pre-upgrade
+                    // legacy `signal:key` records) must never wake or overwrite.
+                    if find_signal_doc(snap, wid, kr.signal.clone(), kr.key.clone()) is .Some(_) {
+                        continue
+                    }
+                    let entry = SignalEntryDoc {
+                        signal_name: kr.signal.clone()
+                        key: kr.key.clone()
+                        version: 1u32
+                        value_json: payload_json.clone()
+                        status: "consumed"
+                        delivered_at_ms: now_ms
+                        expired_at_ms: .None
+                    }
+                    let ej = std.json.encode(entry)
+                    signal_docs.push(marrow.cyto_core.DocumentRecord {
+                        id: marrow.cyto_core.DocumentId.new(session_alloc_id("document")?)
+                        kind: TASK_SIGNALS_DOC_KIND
+                        family: true
+                        key: signal_doc_key(kr.signal.clone(), kr.key.clone())
+                        scope: .Task { task_id: wid }
+                        version: 1u32
+                        created_at: snap.seq.next()
+                        retired_at: .None
+                        value_json: ej
+                    })
+                    let rec = old_doc.clone()
+                    let next_sleep = prev.clone()
+                    next_sleep.wake = .Some(SignalWakeInfo {
+                        reason: "signal"
+                        signal: .Some(kr.signal.clone())
+                        key: .Some(kr.key.clone())
+                    })
+                    next_sleep.keys = []
+                    next_sleep.until_ms = .None
+                    rec.version += 1u32
+                    rec.created_at = snap.seq.next()
+                    rec.value_json = std.json.encode(next_sleep)
+                    sleep_updates.push(rec)
                     tasks_to_wake.push(t)
                 }
+            } else if t.state is .WaitingSignal { signal_key: waiting } && waiting == signal_key {
+                // A prior sleep can still hold its checkpoint and wake history.
+                tasks_to_wake.push(t)
             }
         }
+    }
+    let woken: Vec<marrow.cyto_core.TaskId> = []
+    let plan = plan_task_commit(move snap) { move rtx =>
         let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
         wtx.emit_signal(signal_key, payload_json)
+        for i in 0..signal_docs.len() {
+            let sdoc = signal_docs[i].clone()
+            wtx.put_document(sdoc.clone(), false, sdoc.value_json.clone())
+        }
+        for i in 0..sleep_updates.len() {
+            let sd = sleep_updates[i].clone()
+            wtx.put_document(sd.clone(), false, sd.value_json.clone())
+        }
         for i in 0..tasks_to_wake.len() {
-            let t = tasks_to_wake[i].clone()
-            let updated = marrow.cyto_core.TaskRecord {
-                id: t.id
-                conversation_id: t.conversation_id
-                parent_task_id: t.parent_task_id
-                kind: t.kind
-                state: .Pending
-                abort_requested: t.abort_requested
-                background: t.background
-                attempt: t.attempt
-                max_attempts: t.max_attempts
-                created_at_ms: t.created_at_ms
-                updated_at_ms: now_ms
-            }
-            woken.push(t.id)
+            let updated = tasks_to_wake[i].clone()
+            updated.state = .Pending
+            updated.updated_at_ms = now_ms
+            woken.push(updated.id)
             wtx.put_task(updated)
         }
         marrow.cyto_core.WriteTx.finish(move wtx)

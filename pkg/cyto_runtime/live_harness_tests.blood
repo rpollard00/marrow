@@ -597,3 +597,685 @@ test "harness-ownership: last direct child completion after the owner check rele
         }
     }
 }
+
+priv fn seed_pi_v1_runtime_db(path: str) -> marrow.cyto_sqlite.Db
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { marrow.cyto_sqlite.SqlError }
+{
+    let raw = marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_WRITE)?
+    let ddl = try raw.exec("
+        CREATE TABLE durable_schema (
+            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+            version INTEGER NOT NULL
+        ) STRICT;
+        INSERT INTO durable_schema (singleton, version) VALUES (1, 1);
+        CREATE TABLE durable_metadata (
+            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+            next_id TEXT NOT NULL,
+            next_seq INTEGER NOT NULL
+        ) STRICT;
+        INSERT INTO durable_metadata (singleton, next_id, next_seq) VALUES (1, '200', 5);
+        CREATE TABLE record_ids (
+            id INTEGER PRIMARY KEY,
+            record_type TEXT NOT NULL CHECK (record_type IN ('conversation', 'entry', 'task', 'submission', 'document'))
+        ) STRICT;
+        CREATE TABLE conversations (
+            id INTEGER PRIMARY KEY,
+            owner_conversation_id INTEGER,
+            owner_task_id INTEGER,
+            record TEXT NOT NULL CHECK (json_valid(record))
+        ) STRICT;
+        CREATE TABLE entries (
+            id INTEGER PRIMARY KEY,
+            conversation_id INTEGER NOT NULL,
+            head INTEGER,
+            commit_seq INTEGER NOT NULL,
+            record TEXT NOT NULL CHECK (json_valid(record))
+        ) STRICT;
+        CREATE TABLE tasks (
+            id INTEGER PRIMARY KEY,
+            conversation_id INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'waiting', 'completing', 'terminal')),
+            abort_requested INTEGER NOT NULL CHECK (abort_requested IN (0, 1)),
+            background INTEGER NOT NULL CHECK (background IN (0, 1)),
+            record TEXT NOT NULL CHECK (json_valid(record))
+        ) STRICT;
+        CREATE TABLE submissions (
+            id INTEGER PRIMARY KEY,
+            conversation_id INTEGER NOT NULL,
+            request_id TEXT,
+            status TEXT NOT NULL CHECK (status IN ('queued', 'placed', 'done', 'unanswered')),
+            record TEXT NOT NULL CHECK (json_valid(record))
+        ) STRICT;
+        CREATE TABLE documents (
+            id INTEGER PRIMARY KEY,
+            kind TEXT NOT NULL,
+            family INTEGER NOT NULL CHECK (family IN (0, 1)),
+            key_value TEXT NOT NULL,
+            scope_kind TEXT NOT NULL CHECK (scope_kind IN ('session', 'conversation', 'task')),
+            owner_id INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            retired_at INTEGER,
+            record TEXT NOT NULL CHECK (json_valid(record))
+        ) STRICT;
+        CREATE TABLE document_revisions (
+            document_id INTEGER NOT NULL,
+            seq INTEGER NOT NULL,
+            kind TEXT NOT NULL CHECK (kind IN ('base', 'delta')),
+            version INTEGER NOT NULL,
+            content TEXT NOT NULL CHECK (json_valid(content)),
+            PRIMARY KEY (document_id, seq)
+        ) STRICT;
+    ")
+    match ddl {
+        .Ok(()) => move raw
+        .Err(e) => {
+            marrow.cyto_sqlite.Db.close(move raw)
+            fail e
+        }
+    }
+}
+
+priv fn insert_raw_pi_v1_task(
+    db: marrow.cyto_sqlite.Db,
+    id: i64,
+    kind_json: str,
+    status: str,
+    record_json: str
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { marrow.cyto_sqlite.SqlError }
+{
+    let r = db.prepare("INSERT INTO record_ids (id, record_type) VALUES (?1, 'task');")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move r)
+    r.bind_i64(1, id)?
+    let _ = r.step()?
+    let s = db.prepare("INSERT INTO tasks (id, conversation_id, kind, status, abort_requested, background, record) VALUES (?1, 1, ?2, ?3, 0, 0, ?4);")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move s)
+    s.bind_i64(1, id)?
+    s.bind_text(2, kind_json)?
+    s.bind_text(3, status)?
+    s.bind_text(4, record_json)?
+    let _ = s.step()?
+}
+
+priv fn insert_raw_pi_v1_signal_doc(
+    db: marrow.cyto_sqlite.Db,
+    doc_id: i64,
+    task_id: i64,
+    doc_key: str,
+    signal_name: str,
+    key: str,
+    status: str,
+    value_json: str
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { marrow.cyto_sqlite.SqlError }
+{
+    let rid = db.prepare("INSERT INTO record_ids (id, record_type) VALUES (?1, 'document');")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move rid)
+    rid.bind_i64(1, doc_id)?
+    let _ = rid.step()?
+    let entry_json = std.json.encode(SignalEntryDoc {
+        signal_name: signal_name.clone()
+        key: key.clone()
+        version: 1u32
+        value_json: value_json.clone()
+        status: status.clone()
+        delivered_at_ms: 10
+        expired_at_ms: .None
+    })
+    let rec_json = std.json.encode(marrow.cyto_core.DocumentRecord {
+        id: marrow.cyto_core.DocumentId.new(doc_id.to_u64())
+        kind: TASK_SIGNALS_DOC_KIND
+        family: true
+        key: doc_key.clone()
+        scope: .Task { task_id: marrow.cyto_core.TaskId.new(task_id.to_u64()) }
+        version: 1u32
+        created_at: marrow.cyto_core.CommitSeq.new(2u64)
+        retired_at: .None
+        value_json: entry_json
+    })
+    let ins = db.prepare("INSERT INTO documents (id, kind, family, key_value, scope_kind, owner_id, created_at, retired_at, record) VALUES (?1, ?2, 1, ?3, 'task', ?4, 2, NULL, ?5);")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move ins)
+    ins.bind_i64(1, doc_id)?
+    ins.bind_text(2, TASK_SIGNALS_DOC_KIND)?
+    ins.bind_text(3, doc_key)?
+    ins.bind_i64(4, task_id)?
+    ins.bind_text(5, rec_json)?
+    let _ = ins.step()?
+}
+
+test "pi-v1 reopen recovery wakes migrated Any wait when 1 of 2 deps is terminal while keeping AllSettled parked and aborting FailFast sibling" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("rt_any_rec_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "any_rec.db")
+        let key = marrow.cyto_store.sip_key_from_seed(91u64)
+
+        {
+            let raw = seed_pi_v1_runtime_db(db)?
+            defer marrow.cyto_sqlite.Db.close(move raw)
+            // Any wait: parent 40 waits on [41 (terminal), 42 (running)] -> MUST wake on recovery.
+            insert_raw_pi_v1_task(raw, 40, "\"pi.codemode\"", "waiting", "{\"id\":40,\"conversationId\":1,\"kind\":\"pi.codemode\",\"version\":1,\"input\":null,\"background\":false,\"abortRequested\":false,\"state\":{\"status\":\"waiting\",\"checkpoint\":{\"phase\":\"any\"},\"on\":[41,42],\"policy\":\"any\"}}")?
+            insert_raw_pi_v1_task(raw, 41, "\"pi.tool\"", "terminal", "{\"id\":41,\"conversationId\":1,\"kind\":\"pi.tool\",\"version\":1,\"input\":null,\"background\":false,\"abortRequested\":false,\"state\":{\"status\":\"terminal\",\"outcome\":{\"status\":\"completed\",\"result\":\"first\"}}}")?
+            insert_raw_pi_v1_task(raw, 42, "\"pi.tool\"", "running", "{\"id\":42,\"conversationId\":1,\"kind\":\"pi.tool\",\"version\":1,\"input\":null,\"background\":false,\"abortRequested\":false,\"state\":{\"status\":\"running\",\"checkpoint\":{\"phase\":\"slow\"}}}")?
+            // AllSettled wait: parent 30 waits on [31 (terminal), 32 (running)] -> MUST stay parked.
+            insert_raw_pi_v1_task(raw, 30, "\"pi.generation\"", "waiting", "{\"id\":30,\"conversationId\":1,\"kind\":\"pi.generation\",\"version\":1,\"input\":null,\"background\":false,\"abortRequested\":false,\"state\":{\"status\":\"waiting\",\"checkpoint\":{\"phase\":\"all\"},\"on\":[31,32],\"policy\":\"allSettled\"}}")?
+            insert_raw_pi_v1_task(raw, 31, "\"pi.tool\"", "terminal", "{\"id\":31,\"conversationId\":1,\"kind\":\"pi.tool\",\"version\":1,\"input\":null,\"background\":false,\"abortRequested\":false,\"state\":{\"status\":\"terminal\",\"outcome\":{\"status\":\"completed\",\"result\":\"ok\"}}}")?
+            insert_raw_pi_v1_task(raw, 32, "\"pi.tool\"", "running", "{\"id\":32,\"conversationId\":1,\"kind\":\"pi.tool\",\"version\":1,\"input\":null,\"background\":false,\"abortRequested\":false,\"state\":{\"status\":\"running\",\"checkpoint\":{\"phase\":\"busy\"}}}")?
+            // FailFast wait: parent 50 waits on [51 (failed), 52 (running)] -> MUST abort 52 and wake 50.
+            insert_raw_pi_v1_task(raw, 50, "\"pi.tool\"", "waiting", "{\"id\":50,\"conversationId\":1,\"kind\":\"pi.tool\",\"version\":1,\"input\":null,\"background\":false,\"abortRequested\":false,\"state\":{\"status\":\"waiting\",\"checkpoint\":{\"phase\":\"ff\"},\"on\":[51,52],\"policy\":\"failFast\"}}")?
+            insert_raw_pi_v1_task(raw, 51, "\"pi.tool\"", "terminal", "{\"id\":51,\"conversationId\":1,\"kind\":\"pi.tool\",\"version\":1,\"input\":null,\"background\":false,\"abortRequested\":false,\"state\":{\"status\":\"terminal\",\"outcome\":{\"status\":\"failed\",\"error\":{\"message\":\"boom\"}}}}")?
+            insert_raw_pi_v1_task(raw, 52, "\"pi.tool\"", "running", "{\"id\":52,\"conversationId\":1,\"kind\":\"pi.tool\",\"version\":1,\"input\":null,\"background\":false,\"abortRequested\":false,\"state\":{\"status\":\"running\",\"checkpoint\":{\"phase\":\"sib\"}}}")?
+        }
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "", 5000) } {
+            let h = DurableHarness.open("rec-any", 5000, 10_000, key)?
+            let p_any = marrow.cyto_core.TaskId.new(40u64)
+            let p_all = marrow.cyto_core.TaskId.new(30u64)
+            let p_ff = marrow.cyto_core.TaskId.new(50u64)
+            let d_live_any = marrow.cyto_core.TaskId.new(42u64)
+            let d_live_ff = marrow.cyto_core.TaskId.new(52u64)
+
+            let rec = h.reconcile_structured_recovery(5010)?
+            let resumed_any = false
+            let resumed_all = false
+            let resumed_ff = false
+            for i in 0..rec.resumed_waiters.len() {
+                if rec.resumed_waiters[i] == p_any { resumed_any = true }
+                if rec.resumed_waiters[i] == p_all { resumed_all = true }
+                if rec.resumed_waiters[i] == p_ff { resumed_ff = true }
+            }
+            assert resumed_any
+            assert !resumed_all
+            assert resumed_ff
+
+            let snap = session_snapshot()?
+            assert snap.tasks.lookup(p_any) is .Some(t40) && t40.state == .Pending
+            assert snap.tasks.lookup(d_live_any) is .Some(t42) && t42.state == .Running && !t42.abort_requested
+            assert snap.tasks.lookup(p_all) is .Some(t30) && t30.state is .WaitingSignal { signal_key: "task_wait:30" }
+            assert snap.tasks.lookup(p_ff) is .Some(t50) && t50.state == .Pending
+            assert snap.tasks.lookup(d_live_ff) is .Some(t52) && t52.state.is_terminal()
+            h.session.close("done")
+        }
+    }
+}
+
+test "pi-v1 reopen single-key signal-only sleep delivers typed signal, matches key, and preserves checkpoint" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("rt_sig1_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "sig1.db")
+        let key = marrow.cyto_store.sip_key_from_seed(92u64)
+
+        {
+            let raw = seed_pi_v1_runtime_db(db)?
+            defer marrow.cyto_sqlite.Db.close(move raw)
+            insert_raw_pi_v1_task(raw, 71, "\"pi.tool\"", "waiting", "{\"id\":71,\"conversationId\":1,\"kind\":\"pi.tool\",\"version\":1,\"input\":null,\"background\":false,\"abortRequested\":false,\"state\":{\"status\":\"sleeping\",\"signals\":[{\"signal\":\"app.single\",\"key\":\"only\"}],\"checkpoint\":{\"step\":42}}}")?
+        }
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "", 5000) } {
+            let h = DurableHarness.open("sig1", 5000, 10_000, key)?
+            let tid = marrow.cyto_core.TaskId.new(71u64)
+            assert h.wakes.signal_waiters("app.single/only") == [tid]
+
+            let .Ok(def) = define_signal("app.single", 1u32, "object", false) else { assert false; return }
+            let status = h.deliver_task_signal(tid, def, "only", "{\"ok\":true}", true, 5010)?
+            assert status == .Delivered
+
+            let snap = session_snapshot()?
+            assert snap.tasks.lookup(tid) is .Some(t71) && t71.state == .Pending
+            let .Some((_, sdoc)) = find_sleep_doc(snap, tid) else { assert false; return }
+            assert sdoc.checkpoint_json.contains("42")
+            assert sdoc.wake is .Some(SignalWakeInfo { reason: "signal", signal: .Some("app.single"), key: .Some("only") })
+            assert sdoc.keys.is_empty()
+            let .Some((_, edoc)) = find_signal_doc(snap, tid, "app.single", "only") else { assert false; return }
+            assert edoc.status == "consumed"
+            assert edoc.value_json == "{\"ok\":true}"
+            assert h.wakes.signal_waiters("app.single/only").is_empty()
+            h.session.close("done")
+        }
+    }
+}
+
+test "pi-v1 reopen WakeDaemon hydrates sleep docs so disarm wakes deadline+signal and 2nd/3rd keys wake multi-signal sleepers" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("rt_wd_hyd_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "wd_hyd.db")
+        let key = marrow.cyto_store.sip_key_from_seed(93u64)
+
+        {
+            let raw = seed_pi_v1_runtime_db(db)?
+            defer marrow.cyto_sqlite.Db.close(move raw)
+            // Task 80: deadline (9500.5 -> 9501) + disarm signal.
+            insert_raw_pi_v1_task(raw, 80, "\"pi.codemode.deadline\"", "waiting", "{\"id\":80,\"conversationId\":1,\"kind\":\"pi.codemode.deadline\",\"version\":1,\"input\":{\"until\":9500.5},\"background\":false,\"abortRequested\":false,\"state\":{\"status\":\"sleeping\",\"until\":9500.5,\"signals\":[{\"signal\":\"pi.codemode.deadline-disarm\",\"key\":\"disarm\"}],\"checkpoint\":{\"phase\":\"dl\"}}}")?
+            // Task 81: multi-signal sleeper with distinct colon pairs ("a:b", "c"), ("a", "b:c"), ("third.sig", "k3").
+            insert_raw_pi_v1_task(raw, 81, "\"pi.tool\"", "waiting", "{\"id\":81,\"conversationId\":1,\"kind\":\"pi.tool\",\"version\":1,\"input\":null,\"background\":false,\"abortRequested\":false,\"state\":{\"status\":\"sleeping\",\"signals\":[{\"signal\":\"a:b\",\"key\":\"c\"},{\"signal\":\"a\",\"key\":\"b:c\"},{\"signal\":\"third.sig\",\"key\":\"k3\"}],\"checkpoint\":{\"phase\":\"m2\"}}}")?
+            // Task 82: multi-signal sleeper woken by its 3rd key.
+            insert_raw_pi_v1_task(raw, 82, "\"pi.tool\"", "waiting", "{\"id\":82,\"conversationId\":1,\"kind\":\"pi.tool\",\"version\":1,\"input\":null,\"background\":false,\"abortRequested\":false,\"state\":{\"status\":\"sleeping\",\"signals\":[{\"signal\":\"s1\",\"key\":\"k1\"},{\"signal\":\"s2\",\"key\":\"k2\"},{\"signal\":\"s3\",\"key\":\"k3\"}],\"checkpoint\":{\"phase\":\"m3\"}}}")?
+        }
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "", 5000) } {
+            let h = DurableHarness.open("wd-hyd", 5000, 10_000, key)?
+            let t80 = marrow.cyto_core.TaskId.new(80u64)
+            let t81 = marrow.cyto_core.TaskId.new(81u64)
+            let t82 = marrow.cyto_core.TaskId.new(82u64)
+
+            // Every signal key AND timer deadline is hydrated from SQLite snapshot sleep docs.
+            assert h.wakes.next_wake_ms() == .Some(9501)
+            assert h.wakes.signal_waiters("pi.codemode.deadline-disarm/disarm") == [t80]
+            assert h.wakes.signal_waiters("a:b/c") == [t81]
+            assert h.wakes.signal_waiters("a/b:c") == [t81]
+            assert h.wakes.signal_waiters("third.sig/k3") == [t81]
+            assert h.wakes.signal_waiters("s1/k1") == [t82]
+            assert h.wakes.signal_waiters("s2/k2") == [t82]
+            assert h.wakes.signal_waiters("s3/k3") == [t82]
+
+            // Disarm signal wakes deadline+signal task 80 and cancels its timer + registration.
+            let w_dl = h.wakes.deliver_signal(mut h.session.coord, "pi.codemode.deadline-disarm/disarm", "{\"disarmed\":true}", 5100)?
+            assert w_dl == [t80]
+            assert h.wakes.next_wake_ms() == .None
+            assert h.wakes.signal_waiters("pi.codemode.deadline-disarm/disarm").is_empty()
+
+            // 2nd signal key ("a/b:c") wakes multi-signal task 81 and clears all 3 registrations.
+            let w_m2 = h.wakes.deliver_signal(mut h.session.coord, "a/b:c", "{\"choice\":2}", 5101)?
+            assert w_m2 == [t81]
+            assert h.wakes.signal_waiters("a:b/c").is_empty()
+            assert h.wakes.signal_waiters("a/b:c").is_empty()
+            assert h.wakes.signal_waiters("third.sig/k3").is_empty()
+
+            // 3rd signal key ("s3/k3") wakes multi-signal task 82 and clears all 3 registrations.
+            let w_m3 = h.wakes.deliver_signal(mut h.session.coord, "s3/k3", "{\"choice\":3}", 5102)?
+            assert w_m3 == [t82]
+            assert h.wakes.signal_waiters("s1/k1").is_empty()
+            assert h.wakes.signal_waiters("s2/k2").is_empty()
+            assert h.wakes.signal_waiters("s3/k3").is_empty()
+
+            let snap = session_snapshot()?
+            assert snap.tasks.lookup(t80) is .Some(r80) && r80.state == .Pending
+            assert snap.tasks.lookup(t81) is .Some(r81) && r81.state == .Pending
+            assert snap.tasks.lookup(t82) is .Some(r82) && r82.state == .Pending
+            let .Some((_, sd80)) = find_sleep_doc(snap, t80) else { assert false; return }
+            assert sd80.checkpoint_json.contains("\"dl\"")
+            assert sd80.wake is .Some(SignalWakeInfo { reason: "signal", signal: .Some("pi.codemode.deadline-disarm"), key: .Some("disarm") })
+            let .Some((_, sd81)) = find_sleep_doc(snap, t81) else { assert false; return }
+            assert sd81.checkpoint_json.contains("\"m2\"")
+            assert sd81.wake is .Some(SignalWakeInfo { reason: "signal", signal: .Some("a"), key: .Some("b:c") })
+            let .Some((_, sd82)) = find_sleep_doc(snap, t82) else { assert false; return }
+            assert sd82.checkpoint_json.contains("\"m3\"")
+            assert sd82.wake is .Some(SignalWakeInfo { reason: "signal", signal: .Some("s3"), key: .Some("k3") })
+            h.session.close("done")
+        }
+    }
+}
+
+test "legacy signal:key records remain readable and block duplicate and already-consumed deliveries" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("rt_legacy_sig_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "legacy_sig.db")
+        let key = marrow.cyto_store.sip_key_from_seed(94u64)
+
+        {
+            let raw = seed_pi_v1_runtime_db(db)?
+            defer marrow.cyto_sqlite.Db.close(move raw)
+            insert_raw_pi_v1_task(raw, 75, "\"pi.tool\"", "pending", "{\"id\":75,\"conversationId\":1,\"kind\":\"pi.tool\",\"version\":1,\"input\":null,\"background\":false,\"abortRequested\":false,\"state\":{\"status\":\"pending\",\"checkpoint\":{}}}")?
+            insert_raw_pi_v1_signal_doc(raw, 150, 75, "app.legacy:k", "app.legacy", "k", "value", "{\"legacy\":true}")?
+        }
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "", 5000) } {
+            let h = DurableHarness.open("legacy-sig", 5000, 10_000, key)?
+            let tid = marrow.cyto_core.TaskId.new(75u64)
+            let .Ok(def) = define_signal("app.legacy", 1u32, "object", false) else { assert false; return }
+            let .Ok(kr) = def.key("k") else { assert false; return }
+
+            let .Ok(.Some((st, val))) = h.read_task_signal(tid, def.clone(), "k", { s => s.clone() })? else {
+                assert false
+                return
+            }
+            assert st == "value" && val == "{\"legacy\":true}"
+
+            // Pre-upgrade record must deduplicate new deliveries.
+            assert h.deliver_task_signal(tid, def.clone(), "k", "{\"legacy\":false}", true, 5010)? == .Duplicate
+
+            // Sleeping on a legacy `value` record wakes immediately and marks it consumed in place.
+            let .Ok(.WokenImmediately { wake, value_json }) = h.sleep_task_on_signals(
+                tid, [kr.clone()], .None, "{\"phase\":\"consumed\"}", .None, 5020
+            )? else { assert false; return }
+            assert wake == SignalWakeInfo { reason: "signal", signal: .Some("app.legacy"), key: .Some("k") }
+            assert value_json == "{\"legacy\":true}"
+
+            let .Some((_, entry)) = find_signal_doc(session_snapshot()?, tid, "app.legacy", "k") else {
+                assert false
+                return
+            }
+            assert entry.status == "consumed"
+            assert entry.value_json == "{\"legacy\":true}"
+
+            // Already-consumed legacy record cannot be slept on again.
+            let .Err(msg) = h.sleep_task_on_signals(tid, [kr], .None, "{\"phase\":\"again\"}", .None, 5030)? else {
+                assert false
+                return
+            }
+            assert msg.contains("already woke a wait")
+            h.session.close("done")
+        }
+    }
+}
+
+test "deadline+signal sleeper clears all wait registrations on timer expiry so later signals buffer cleanly" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("rt_timer_sig_clean_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "timer_sig_clean.db")
+        let key = marrow.cyto_store.sip_key_from_seed(95u64)
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "", 1000) } {
+            let h = DurableHarness.open("timer-sig-clean", 1000, 10_000, key)?
+            let .Ok(conv) = try h.session.create_conversation(.None, .None, "{}", 1000) else { assert false; return }
+            let tid = h.create_managed_task(conv.id, "app.timer", .None, false, "ext", 1000)?
+            let .Ok(def) = define_signal("app.timer", 1u32, "object", false) else { assert false; return }
+            let .Ok(kr) = def.key("k") else { assert false; return }
+            assert h.sleep_task_on_signals(tid, [kr.clone()], .Some(1500), "{\"phase\":\"sleep\"}", .None, 1001)? is .Ok(.Sleeping { .. })
+            assert h.wakes.signal_waiters("app.timer/k") == [tid]
+            let .Ok(sql_waiters_before) = try marrow.cyto_store.DurableStore.signal_waiters("app.timer/k") else { assert false; return }
+            assert sql_waiters_before.len() == 1u64
+
+            // Timer expiry wakes the task and clears ALL signal registrations + SQLite rows.
+            let woken = h.wakes.poll_due_timers(mut h.session.coord, 1500, 10u64)?
+            assert woken == [tid]
+            assert h.wakes.signal_waiters("app.timer/k").is_empty()
+            assert h.wakes.sleeping_signal_count() == 0u64
+            assert h.wakes.sleeping_timer_count() == 0u64
+            let .Ok(sql_waiters_after) = try marrow.cyto_store.DurableStore.signal_waiters("app.timer/k") else { assert false; return }
+            assert sql_waiters_after.is_empty()
+            let snap = session_snapshot()?
+            assert snap.tasks.lookup(tid) is .Some(t) && t.state == .Pending
+            let .Some((_, sleep_doc)) = find_sleep_doc(snap, tid) else { assert false; return }
+            assert sleep_doc.wake is .Some(SignalWakeInfo { reason: "expired", signal: .None, key: .None })
+            assert sleep_doc.keys.is_empty()
+
+            // Subsequent delivery must take the no-waiter buffering path and leave the task Pending.
+            let delivered = h.wakes.deliver_signal(mut h.session.coord, "app.timer/k", "{\"late\":true}", 1600)?
+            assert delivered.is_empty()
+            assert h.wakes.buffered_signal_count("app.timer/k") == 1u64
+            let snap2 = session_snapshot()?
+            assert snap2.tasks.lookup(tid) is .Some(t2) && t2.state == .Pending
+            h.session.close("done")
+        }
+    }
+}
+
+test "WakeDaemon.deliver_signal persists consumed signal value and blocks duplicate delivery" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("rt_wd_sig_doc_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "wd_sig_doc.db")
+        let key = marrow.cyto_store.sip_key_from_seed(96u64)
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "", 1000) } {
+            let h = DurableHarness.open("wd-sig-doc", 1000, 10_000, key)?
+            let .Ok(conv) = try h.session.create_conversation(.None, .None, "{}", 1000) else { assert false; return }
+            let tid = h.create_managed_task(conv.id, "app.wd", .None, false, "ext", 1000)?
+            let .Ok(def) = define_signal("app.wd", 1u32, "object", false) else { assert false; return }
+            let .Ok(kr) = def.key("k") else { assert false; return }
+            assert h.sleep_task_on_signals(tid, [kr], .None, "{\"phase\":\"wait\"}", .None, 1001)? is .Ok(.Sleeping { .. })
+            assert h.wakes.signal_waiters("app.wd/k") == [tid]
+
+            let woken = h.wakes.deliver_signal(mut h.session.coord, "app.wd/k", "{\"value\":7}", 1002)?
+            assert woken == [tid]
+            let snap = session_snapshot()?
+            assert snap.tasks.lookup(tid) is .Some(t) && t.state == .Pending
+            let .Some((_, edoc)) = find_signal_doc(snap, tid, "app.wd", "k") else { assert false; return }
+            assert edoc.status == "consumed"
+            assert edoc.value_json == "{\"value\":7}"
+            assert edoc.signal_name == "app.wd" && edoc.key == "k"
+            assert edoc.delivered_at_ms == 1002
+
+            // Resumed task can read the delivered value.
+            let .Ok(.Some((st, val))) = h.read_task_signal(tid, def.clone(), "k", { s => s.clone() })? else {
+                assert false
+                return
+            }
+            assert st == "value" && val == "{\"value\":7}"
+
+            // Duplicate typed delivery is rejected against the consumed record.
+            assert h.deliver_task_signal(tid, def, "k", "{\"value\":8}", true, 1003)? == .Duplicate
+            // Duplicate daemon delivery has no waiter: buffers and preserves the original value.
+            let w2 = h.wakes.deliver_signal(mut h.session.coord, "app.wd/k", "{\"value\":8}", 1004)?
+            assert w2.is_empty()
+            assert h.wakes.buffered_signal_count("app.wd/k") == 1u64
+            let snap2 = session_snapshot()?
+            let .Some((_, edoc2)) = find_signal_doc(snap2, tid, "app.wd", "k") else { assert false; return }
+            assert edoc2.status == "consumed" && edoc2.value_json == "{\"value\":7}"
+            h.session.close("done")
+        }
+    }
+}
+
+test "pi-v1 migration rejects invalid timer-only until so SQLite wakes and WakeDaemon agree" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("rt_bad_until_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "bad_until.db")
+        let key = marrow.cyto_store.sip_key_from_seed(97u64)
+
+        {
+            let raw = seed_pi_v1_runtime_db(db)?
+            defer marrow.cyto_sqlite.Db.close(move raw)
+            insert_raw_pi_v1_task(raw, 90, "\"pi.tool\"", "waiting", "{\"id\":90,\"conversationId\":1,\"kind\":\"pi.tool\",\"version\":1,\"input\":null,\"background\":false,\"abortRequested\":false,\"state\":{\"status\":\"sleeping\",\"until\":-0.5,\"checkpoint\":{\"phase\":\"neg\"}}}")?
+            insert_raw_pi_v1_task(raw, 91, "\"pi.tool\"", "waiting", "{\"id\":91,\"conversationId\":1,\"kind\":\"pi.tool\",\"version\":1,\"input\":null,\"background\":false,\"abortRequested\":false,\"state\":{\"status\":\"sleeping\",\"until\":1e309,\"checkpoint\":{\"phase\":\"inf\"}}}")?
+            insert_raw_pi_v1_task(raw, 92, "\"pi.tool\"", "waiting", "{\"id\":92,\"conversationId\":1,\"kind\":\"pi.tool\",\"version\":1,\"input\":null,\"background\":false,\"abortRequested\":false,\"state\":{\"status\":\"sleeping\",\"until\":7000,\"checkpoint\":{\"phase\":\"ok\"}}}")?
+        }
+
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "", 5000) } {
+            let h = DurableHarness.open("bad-until", 5000, 10_000, key)?
+            let .Ok(wakes) = try marrow.cyto_store.DurableStore.due_wakes(999_999, 10u64) else {
+                assert false
+                return
+            }
+            assert wakes.len() == 1u64
+            assert wakes[0u64].task_id == marrow.cyto_core.TaskId.new(92u64)
+            assert wakes[0u64].wake_at_ms == 7000
+            assert h.wakes.next_wake_ms() == .Some(7000)
+            assert h.wakes.sleeping_timer_count() == 1u64
+
+            let snap = session_snapshot()?
+            let .Some(t90) = snap.tasks.lookup(marrow.cyto_core.TaskId.new(90u64)) else { assert false; return }
+            assert t90.state is .Terminal { outcome: .Failed { error: e90 } } && e90.contains("invalid sleep until")
+            let .Some(t91) = snap.tasks.lookup(marrow.cyto_core.TaskId.new(91u64)) else { assert false; return }
+            assert t91.state is .Terminal { outcome: .Failed { error: e91 } } && e91.contains("invalid sleep until")
+            let .Some(t92) = snap.tasks.lookup(marrow.cyto_core.TaskId.new(92u64)) else { assert false; return }
+            assert t92.state is .WaitingTimer { wake_at_ms: 7000 }
+            h.session.close("done")
+        }
+    }
+}
+
+test "signal identity separates canonical and legacy documents sharing a:b/k" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("sigpair")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "pair.db")
+        {
+            let raw = seed_pi_v1_runtime_db(db)?
+            defer marrow.cyto_sqlite.Db.close(move raw)
+            for id in 75..77 {
+                insert_raw_pi_v1_task(raw, id.to_i64(), "\"pi.tool\"", "pending", "{\"id\":$id,\"conversationId\":1,\"kind\":\"pi.tool\",\"version\":1,\"input\":null,\"background\":false,\"abortRequested\":false,\"state\":{\"status\":\"pending\",\"checkpoint\":{}}}")?
+            }
+            insert_raw_pi_v1_signal_doc(raw, 150, 75, "a:b/k", "a:b", "k", "value", "1")?
+            insert_raw_pi_v1_signal_doc(raw, 151, 76, "a:b/k", "a", "b/k", "value", "2")?
+        }
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "", 5000) } {
+            let h = DurableHarness.open("pairs", 5000, 10_000, marrow.cyto_store.sip_key_from_seed(98u64))?
+            let first = marrow.cyto_core.TaskId.new(75u64)
+            let second = marrow.cyto_core.TaskId.new(76u64)
+            let snap = session_snapshot()?
+            assert find_signal_doc(snap, first, "a", "b/k").is_none()
+            assert find_signal_doc(snap, second, "a:b", "k").is_none()
+            let tx = SessionTableTx.open(h.session)?
+            assert tx.signal(first, "a:b", "k", "3", 5010)? == .Ok("duplicate")
+            assert tx.signal(first, "a", "b/k", "3", 5010)? == .Ok("delivered")
+            assert tx.commit_with_harness(mut h, .None, 5010).is_ok()
+            let other = SessionTableTx.open(h.session)?
+            assert other.signal(second, "a", "b/k", "4", 5020)? == .Ok("duplicate")
+            assert other.signal(second, "a:b", "k", "4", 5020)? == .Ok("delivered")
+            assert other.commit_with_harness(mut h, .None, 5020).is_ok()
+            let after = session_snapshot()?
+            assert find_signal_doc(after, first, "a:b", "k") is .Some((_, a)) && a.value_json == "1"
+            assert find_signal_doc(after, first, "a", "b/k") is .Some((_, b)) && b.value_json == "3"
+            assert find_signal_doc(after, second, "a", "b/k") is .Some((_, c)) && c.value_json == "2"
+            assert find_signal_doc(after, second, "a:b", "k") is .Some((_, d)) && d.value_json == "4"
+            h.session.close("done")
+        }
+    }
+}
+
+test "signal duplicate on a registered waiter leaves its task and sleep document unchanged" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("sigdup")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "dup.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "", 1000) } {
+            let h = DurableHarness.open("dup", 1000, 10_000, marrow.cyto_store.sip_key_from_seed(99u64))?
+            let conv = h.session.create_conversation(.None, .None, "{}", 1001)?
+            let tid = h.create_managed_task(conv.id, "wait", .None, false, "test", 1002)?
+            let kr = SignalKeyRef { signal: "answer", key: "k" }
+            assert h.sleep_task_on_signals(tid, [kr], .None, "{}", .None, 1003)? is .Ok(.Sleeping { .. })
+            let tx = SessionTableTx.open(h.session)?
+            assert tx.signal(tid, "answer", "k", "1", 1004)? == .Ok("delivered")
+            assert tx.commit_with_harness(mut h, .None, 1004).is_ok()
+            let before = session_snapshot()?
+            assert before.tasks.lookup(tid) is .Some(t) && t.state is .WaitingSignal { .. }
+            assert find_sleep_doc(before, tid).is_some()
+            assert h.wakes.signal_waiters("answer/k") == [tid]
+            assert h.wakes.deliver_signal(mut h.session.coord, "answer/k", "2", 1005)?.is_empty()
+            let after = session_snapshot()?
+            assert after.tasks.lookup(tid) == before.tasks.lookup(tid)
+            assert find_sleep_doc(after, tid) == find_sleep_doc(before, tid)
+            assert find_signal_doc(after, tid, "answer", "k") == find_signal_doc(before, tid, "answer", "k")
+            assert h.wakes.signal_waiters("answer/k") == [tid]
+            h.session.close("done")
+        }
+    }
+}
+
+test "signal delivery preserves a legacy four-field value on a registered waiter" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("sigold")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "legacy.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "", 1000) } {
+            let h = DurableHarness.open("legacy", 1000, 10_000, marrow.cyto_store.sip_key_from_seed(101u64))?
+            let conv = h.session.create_conversation(.None, .None, "{}", 1001)?
+            let .Ok(def) = define_signal("answer", 1u32, "object", false) else { assert false; return }
+            let legacy = "{\"signal\":\"answer\",\"key\":\"k\",\"value\":{\"items\":[7,null]},\"deliveredAtMs\":1004}"
+            for kind in [TASK_SIGNALS_DOC_KIND, "pi.signal"] {
+                let tid = h.create_managed_task(conv.id, "wait", .None, false, "test", 1002)?
+                let kr = SignalKeyRef { signal: "answer", key: "k" }
+                assert h.sleep_task_on_signals(tid, [kr.clone()], .None, "{}", .None, 1003)? is .Ok(.Sleeping { .. })
+                let tx = SessionTableTx.open(h.session)?
+                assert tx.acquire_doc(kind, .Task { task_id: tid }, "answer:k", legacy)?.is_ok()
+                assert tx.commit_with_harness(mut h, .None, 1004).is_ok()
+                let before = session_snapshot()?
+                assert h.wakes.deliver_signal(mut h.session.coord, "answer/k", "{}", 1005)?.is_empty()
+                assert h.deliver_task_signal(tid, def, "k", "{}", true, 1006)? == .Duplicate
+                let retry = SessionTableTx.open(h.session)?
+                assert retry.signal(tid, "answer", "k", "{}", 1006)? == .Ok("duplicate")
+                assert h.read_task_signal(tid, def, "k", { s => s.clone() })? == .Ok(.Some(("value", "{\"items\":[7,null]}")))
+                let after = session_snapshot()?
+                assert after.tasks.lookup(tid) == before.tasks.lookup(tid)
+                assert find_sleep_doc(after, tid) == find_sleep_doc(before, tid)
+                let .Some((doc, entry)) = find_signal_doc(after, tid, "answer", "k") else { assert false; return }
+                assert doc.value_json == legacy && entry.delivered_at_ms == 1004
+                assert entry.version == 1u32 && entry.status == "value"
+                assert h.sleep_task_on_signals(tid, [kr], .None, "{}", .None, 1007)? is .Ok(.WokenImmediately { .. })
+                let .Some((saved, consumed)) = find_signal_doc(session_snapshot()?, tid, "answer", "k") else { assert false; return }
+                assert saved.id == doc.id && saved.kind == kind
+                assert consumed.status == "consumed" && consumed.value_json == entry.value_json
+            }
+            h.session.close("done")
+        }
+    }
+}
+
+test "signal delivery wakes a later plain wait without changing a completed signal sleep" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("sigplain")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "plain.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "", 1000) } {
+            let h = DurableHarness.open("plain", 1000, 10_000, marrow.cyto_store.sip_key_from_seed(102u64))?
+            let conv = h.session.create_conversation(.None, .None, "{}", 1001)?
+            let tid = h.create_managed_task(conv.id, "wait", .None, false, "test", 1002)?
+            let kr = SignalKeyRef { signal: "answer", key: "first" }
+            assert h.sleep_task_on_signals(tid, [kr], .None, "{}", .None, 1003)? is .Ok(.Sleeping { .. })
+            assert h.wakes.deliver_signal(mut h.session.coord, "answer/first", "1", 1004)? == [tid]
+            let completed = find_sleep_doc(session_snapshot()?, tid)
+            assert completed is .Some((_, sleep)) && sleep.keys.is_empty() && sleep.wake.is_some()
+
+            let tx = SessionTableTx.open(h.session)?
+            let .Ok(.Some(task)) = tx.task(tid) else { assert false; return }
+            task.state = .WaitingSignal { signal_key: "second" }
+            assert tx.set_task(task).is_ok()
+            assert tx.commit_with_harness(mut h, .None, 1005).is_ok()
+            assert h.wakes.signal_waiters("second") == [tid]
+            assert h.wakes.deliver_signal(mut h.session.coord, "second", "2", 1006)? == [tid]
+            let after = session_snapshot()?
+            assert after.tasks.lookup(tid) is .Some(t) && t.state == .Pending
+            assert find_sleep_doc(after, tid) == completed
+            assert h.wakes.signal_waiters("second").is_empty()
+            assert marrow.cyto_store.DurableStore.signal_waiters("second")?.is_empty()
+            h.session.close("done")
+        }
+    }
+}
+
+test "signal wait added and cleared in one SQLite batch leaves subsequent delivery buffered" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("sigbatch")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db = std.path.join(tmp.path(), "batch.db")
+        provide { marrow.cyto_store.SqliteStoreLayer(db, "", 1000) } {
+            let h = DurableHarness.open("batch", 1000, 10_000, marrow.cyto_store.sip_key_from_seed(100u64))?
+            let conv = h.session.create_conversation(.None, .None, "{}", 1001)?
+            let tid = h.create_managed_task(conv.id, "wait", .None, false, "test", 1002)?
+            let snap = session_snapshot()?
+            let .Some(task) = snap.tasks.lookup(tid) else { assert false; return }
+            let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                let next = task.clone()
+                next.state = .WaitingSignal { signal_key: "answer/k" }
+                wtx.put_task(next)
+                next.state = .Pending
+                wtx.put_task(next)
+                marrow.cyto_core.WriteTx.finish(move wtx)
+            }
+            let res = marrow.cyto_store.DurableStore.commit_batch(marrow.cyto_store.BatchCommitRequest {
+                fence_token: h.session.coord.fence_token
+                owner_id: h.session.coord.owner_id.clone()
+                now_ms: 1003
+                lease_ttl_ms: h.session.coord.lease_ttl_ms
+                plans: [plan]
+            })?
+            assert session_snapshot()?.tasks.lookup(tid) is .Some(t) && t.state == .Pending
+            assert marrow.cyto_store.DurableStore.signal_waiters("answer/k")?.is_empty()
+            assert res.delta.signal_waits_added.is_empty()
+            assert res.delta.signal_waits_removed == [tid]
+            h.wakes.apply_delta(res.delta)
+            assert h.wakes.signal_waiters("answer/k").is_empty()
+            // Older producers may still publish both events for the same task.
+            res.delta.signal_waits_added.push(marrow.cyto_core.SignalWaitEntry {
+                task_id: tid, conversation_id: conv.id, signal_key: "answer/k"
+            })
+            h.wakes.apply_delta(res.delta)
+            assert h.wakes.signal_waiters("answer/k").is_empty()
+            assert h.wakes.deliver_signal(mut h.session.coord, "answer/k", "7", 1004)?.is_empty()
+            assert h.wakes.buffered_signal_count("answer/k") == 1u64
+            h.session.close("done")
+        }
+    }
+}

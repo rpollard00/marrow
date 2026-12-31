@@ -5,6 +5,78 @@
 namespace marrow.cyto_store
 
 priv const MEMO_DOC_KIND: str = "durable.memo"
+priv const SLEEP_DOC_KIND: str = "pi.task_signal_sleep"
+
+@derive(Eq, Show, std.Json)
+priv struct SqliteSignalKeyRef {
+    pub signal: str
+    pub key: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct SqliteSignalWakeInfo {
+    pub reason: str
+    pub signal: Option<str>
+    pub key: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+priv struct SqliteSignalSleepDoc {
+    pub task_id: u64
+    pub keys: Vec<SqliteSignalKeyRef>
+    pub until_ms: Option<i64>
+    pub checkpoint_json: str
+    pub wake: Option<SqliteSignalWakeInfo>
+    pub restarts: u32
+}
+
+// A batch may replace the same task several times. Only its last change
+// to the signal index belongs in the published delta, including all keys
+// of a multi-signal sleep. Ordinary single writes need no vector scan.
+priv fn begin_signal_wait_change(
+    mut delta: marrow.cyto_core.CommitDelta,
+    mut changed: Set<marrow.cyto_core.TaskId>,
+    tid: marrow.cyto_core.TaskId
+) -> () {
+    if changed.insert(tid) { return }
+    delta.signal_waits_added = delta.signal_waits_added.filter { entry => entry.task_id != tid }
+    delta.signal_waits_removed = delta.signal_waits_removed.filter { id => id != tid }
+}
+
+priv fn active_sleep_doc_signal_keys(
+    db: marrow.cyto_sqlite.Db,
+    s: SqliteSchema,
+    tid_i64: i64
+) -> Vec<str> needs { marrow.cyto_sqlite.SqlSys } fails { StoreError } {
+    let out: Vec<str> = []
+    let sel = prep_sql(
+        db,
+        "SELECT record FROM ${s.documents} WHERE kind = ?1 AND scope_kind = 'task' AND owner_id = ?2 AND key_value = 'sleep' AND retired_at IS NULL ORDER BY id DESC LIMIT 1;"
+    )?
+    defer marrow.cyto_sqlite.Stmt.finalize(move sel)
+    bind_text(sel, 1, SLEEP_DOC_KIND)?
+    bind_i64(sel, 2, tid_i64)?
+    if step_stmt(sel)? != .Row {
+        return out
+    }
+    let raw = col_text(sel, 0)?
+    let sleep_opt: Option<SqliteSignalSleepDoc> = match try std.json.decode<marrow.cyto_core.DocumentRecord>(raw) {
+        .Ok(rec) => match try std.json.decode<SqliteSignalSleepDoc>(rec.value_json) {
+            .Ok(sl) => .Some(sl)
+            .Err(_) => .None
+        }
+        .Err(_) => .None
+    }
+    let .Some(sleep) = sleep_opt else { return out }
+    for i in 0..sleep.keys.len() {
+        let kr = sleep.keys[i].clone()
+        let sk = if kr.key.is_empty() { kr.signal.clone() } else { "${kr.signal}/${kr.key}" }
+        if !sk.is_empty() {
+            out.push(sk)
+        }
+    }
+    out
+}
 
 priv fn map_sql_err(e: marrow.cyto_sqlite.SqlError) -> StoreError {
     match e {
@@ -1767,6 +1839,7 @@ priv fn sql_commit_batch(
         }
 
         let delta = marrow.cyto_core.CommitDelta.empty(new_seq, req.fence_token)
+        let signal_changes = Set.new<marrow.cyto_core.TaskId>()
 
         for p_idx in 0..req.plans.len() {
             let plan = req.plans[p_idx].clone()
@@ -1879,13 +1952,37 @@ priv fn sql_commit_batch(
                         }
 
                         {
+                            let wait_keys: Vec<str> = []
+                            match task.state.signal_key() {
+                                .Some(signal_key) => wait_keys.push(signal_key)
+                                .None => ()
+                            }
+                            if task.state.is_sleeping() {
+                                let sleep_keys = active_sleep_doc_signal_keys(db, s, tid.raw.to_i64())?
+                                for j in 0..sleep_keys.len() {
+                                    let sk = sleep_keys[j].clone()
+                                    let seen = false
+                                    for k in 0..wait_keys.len() {
+                                        if wait_keys[k] == sk { seen = true; break }
+                                    }
+                                    if !seen { wait_keys.push(sk) }
+                                }
+                            }
                             let s_del = prep_sql(db, "DELETE FROM ${s.durable_signal_waits} WHERE task_id = ?1;")?
                             defer marrow.cyto_sqlite.Stmt.finalize(move s_del)
                             bind_i64(s_del, 1, tid.raw.to_i64())?
                             let _ = step_stmt(s_del)?
                             let removed_sig = db.changes() > 0
-                            match task.state.signal_key() {
-                                .Some(signal_key) => {
+                            if removed_sig || !wait_keys.is_empty() {
+                                begin_signal_wait_change(mut delta, mut signal_changes, tid)
+                            }
+                            if wait_keys.is_empty() {
+                                if removed_sig {
+                                    delta.signal_waits_removed.push(tid)
+                                }
+                            } else {
+                                for j in 0..wait_keys.len() {
+                                    let signal_key = wait_keys[j].clone()
                                     let s_ins = prep_sql(
                                         db,
                                         "INSERT OR REPLACE INTO ${s.durable_signal_waits} (signal_key, task_id, conversation_id) VALUES (?1, ?2, ?3);"
@@ -1896,11 +1993,6 @@ priv fn sql_commit_batch(
                                     bind_i64(s_ins, 3, cid.raw.to_i64())?
                                     let _ = step_stmt(s_ins)?
                                     delta.signal_waits_added.push(marrow.cyto_core.SignalWaitEntry { signal_key, task_id: tid, conversation_id: cid })
-                                }
-                                .None => {
-                                    if removed_sig {
-                                        delta.signal_waits_removed.push(tid)
-                                    }
                                 }
                             }
                         }
