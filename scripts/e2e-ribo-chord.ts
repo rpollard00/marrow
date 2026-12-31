@@ -3265,6 +3265,243 @@ async function main() {
           await credit(target, origin);
         }
       });
+      // Drive the relay with raw downstream and worker peers. Ping/Pong
+      // fences prove a frame was processed before checking for extra traffic.
+      const routedResult = (id: number, value: unknown) => wire(W.result, v(id), v(1), part(value));
+
+      await run("[#17505] one route carries equal call IDs in both directions", async () => {
+        const session = "b5-bidirectional";
+        seedSession(session);
+        const [page, target] = await Promise.all([web(), worker(session)]);
+        const origin = await bindPeer(page, target, session);
+        target.send(hold(1, PLACES));
+        const own = await target.bound(1);
+        page.send(call(81, 1, 0, "downstream"));
+        await expectWire(target, upstream(origin, call(81, 1, 0, "downstream")));
+        target.send(call(81, 1, 0));
+        eq((await target.result(81)).body, own.members.get(0));
+        target.send(upstream(origin, routedResult(81, "worker")));
+        eq((await page.result(81)).body, "worker");
+      });
+      await run("[#17508] a relay stamps the downstream identity on a Hold", async () => {
+        const session = "b5-identity";
+        seedSession(session);
+        const [page, target] = await Promise.all([web(), worker(session)]);
+        page.send(routedWithFlags(1, session, 1, text('{"kind":"server"}')));
+        const origin = await receivedHold(target, session);
+        target.send(upstream(origin, snapshot(1, "owner route")));
+        eq((await page.bound(1)).members.get(0), "owner route");
+        await credit(target, origin);
+      });
+      await run("[#17514] two links of the same owner retain their own incarnations upstream", async () => {
+        const session = "b5-equal-principals";
+        seedSession(session);
+        const [first, second, target] = await Promise.all([web(false), web(false), worker(session)]);
+        const origins = [];
+        for (const [peer, suffix] of [[first, "ab"], [second, "ac"]] as const) {
+          const incarnation = Buffer.from("0192f5e27c3a7def8abc0123456789" + suffix, "hex");
+          peer.send(wire(W.hello, v(6), incarnation, v(20)));
+          const greeting = await peer.frame(W.hello);
+          eq(greeting.uint(), 6);
+          greeting.raw(16);
+          ok(greeting.uint() > 0);
+          greeting.done();
+          peer.send(routed(1, session));
+          const forwarded = await target.frame(W.hold | 128);
+          const origin = forwarded.uint();
+          ok(origin > 0);
+          origins.push(origin);
+          eq([forwarded.uint(), forwarded.text(), forwarded.uint(), forwarded.raw(8)], [1, "probe", 1, Buffer.alloc(8)]);
+          eq(forwarded.jsonPart(), { session });
+          eq([forwarded.text(), JSON.parse(forwarded.text()), forwarded.uint()], ["session", { session }, 11]);
+          eq(JSON.parse(forwarded.text()), { kind: "person", person: "owner" });
+          eq(forwarded.raw(16), incarnation);
+          eq(forwarded.uint(), 64 * 1024 * 1024);
+          forwarded.done();
+          target.send(upstream(origin, snapshot(1, suffix)));
+          eq((await peer.bound(1)).members.get(0), suffix);
+          await credit(target, origin);
+        }
+        ok(origins[0] !== origins[1]);
+      });
+      await run("[#17583] routed Holds and Calls are indexed by both origin and ID", async () => {
+        const session = "b5-origin-ids";
+        seedSession(session);
+        const [a, b, target] = await Promise.all([web(), web(), worker(session)]);
+        const aOrigin = await bindPeer(a, target, session, 130);
+        const bOrigin = await bindPeer(b, target, session, 130);
+        ok(aOrigin !== bOrigin);
+        for (const [page, origin, value] of [[a, aOrigin, "a"], [b, bOrigin, "b"]] as const) {
+          page.send(call(136, 130, 0, value));
+          await expectWire(target, upstream(origin, call(136, 130, 0, value)));
+        }
+        target.send(upstream(bOrigin, routedResult(136, "b")));
+        target.send(upstream(aOrigin, routedResult(136, "a")));
+        eq((await a.result(136)).body, "a");
+        eq((await b.result(136)).body, "b");
+      });
+      await run("[#17587] Closed tears down only the origin that owned the outstanding Call", async () => {
+        const session = "b5-close-origin";
+        seedSession(session);
+        const [a, b, target] = await Promise.all([web(), web(), worker(session)]);
+        const aOrigin = await bindPeer(a, target, session);
+        const bOrigin = await bindPeer(b, target, session);
+        for (const [page, origin] of [[a, aOrigin], [b, bOrigin]] as const) {
+          page.send(call(2, 1, 0));
+          await expectWire(target, upstream(origin, call(2, 1, 0)));
+        }
+        a.close();
+        await expectWire(target, upstream(aOrigin, wire(14)));
+        target.send(upstream(aOrigin, routedResult(2, "closed")));
+        target.send(upstream(bOrigin, routedResult(2, "live")));
+        eq((await b.result(2)).body, "live");
+        await b.ping();
+      });
+      await run("[#17647] Release cancels an unsent Hold and forwards once for a sent Hold", async () => {
+        const session = "b5-release-crossing";
+        seedSession(session);
+        const [runner, page] = await Promise.all([local(), web()]);
+        runner.send(hold(1, ticketContract, { kind: "worker", session, whenNeeded: true }));
+        await runner.ping();
+        page.send(routed(1, session));
+        const ticket = (await runner.bound(1)).members.get(0);
+        ok(typeof ticket === "string");
+        page.send(wire(W.release, v(1)));
+        await page.ping();
+        const target = await attach(ticket);
+        await target.ping();
+        const origin = await bindPeer(page, target, session, 2);
+        page.send(wire(W.release, v(2)));
+        await expectWire(target, upstream(origin, wire(W.release, v(2))));
+        target.send(upstream(origin, wire(W.state, v(1), stateEntry(2, "late"))));
+        await expectWire(page, wire(W.state, v(0)));
+        page.send(wire(W.ack));
+        await credit(target, origin);
+        await target.ping();
+      });
+      await run("[#17405] a plain JSON Call and Result preserve a literal $bytes field", async () => {
+        const session = "b5-json-bytes-key";
+        seedSession(session);
+        const [page, target] = await Promise.all([web(), worker(session)]);
+        const origin = await bindPeer(page, target, session);
+        const value = { nested: [{ $bytes: 0 }] };
+        page.send(call(3, 1, 0, value));
+        const request = await target.frame(W.call | 128);
+        eq([request.uint(), request.uint(), request.uint(), request.uint(), request.uint()], [origin, 3, 1, 0, 1]);
+        eq(request.jsonPart(), value);
+        request.done();
+        target.send(upstream(origin, routedResult(3, value)));
+        eq((await page.result(3)).body, value);
+        const owned = await local();
+        const params = { key: "pi.commands.keys" };
+        owned.send(hold(1, PREF, params));
+        await owned.bound(1);
+        const saved = { version: 1, value: { "acme.open": { add: [{ key: "mod+k", args: value }] } } };
+        owned.send(call(1, 1, 0, saved));
+        const [state] = await owned.states();
+        eq(state.members.get(0), [["r", saved]]);
+        await owned.result(1);
+        const fresh = await local();
+        fresh.send(hold(1, PREF, params));
+        eq((await fresh.bound(1)).members.get(0), saved);
+      });
+      await run("[#16330] routed Wire fields keep their compact varint and fixed-width layout", async () => {
+        const session = "b5-wire-layout";
+        seedSession(session);
+        const [page, target] = await Promise.all([web(false), worker(session)]);
+        const incarnation = Buffer.from("0192f5e27c3a7def8abc0123456789ab", "hex");
+        page.send(wire(W.hello, v(6), incarnation, v(20)));
+        const response = await page.frame(W.hello);
+        eq(response.uint(), 6);
+        eq(response.raw(16).length, 16);
+        ok(response.uint() > 0);
+        response.done();
+        const id = 16_385;
+        const fingerprint = Buffer.from("0123456789abcdef", "hex");
+        const request = wire(W.hold, v(id), text("probe"), v(129), fingerprint, part({ session }),
+          text("session"), text(JSON.stringify({ session })), v(0));
+        page.send(request);
+        const received = await target.frame(W.hold | 128);
+        ok(received.uint() > 0);
+        eq(received.raw(3), Buffer.of(0x81, 0x80, 0x01));
+        eq(received.text(), "probe");
+        eq(received.raw(2), Buffer.of(0x81, 0x01));
+        eq(received.raw(8), fingerprint);
+        eq(received.jsonPart(), { session });
+        eq(received.text(), "session");
+        eq(JSON.parse(received.text()), { session });
+        eq(received.uint(), 11);
+        eq(JSON.parse(received.text()), { kind: "person", person: "owner" });
+        eq(received.raw(16), incarnation);
+        eq(received.uint(), 64 * 1024 * 1024);
+        received.done();
+      });
+      await run("[#17504] a worker route carries the daemon's session Hold and the worker's local Hold", async () => {
+        const session = "b5-duplex-holds";
+        seedSession(session);
+        const [server, target] = await Promise.all([attach(await issueTicket()), worker(session)]);
+        server.send(routed(1, session));
+        const origin = await receivedHold(target, session, 1, "server");
+        target.send(hold(1, PLACES));
+        const localBinding = await target.bound(1);
+        ok(Array.isArray(localBinding.members.get(0)));
+        target.send(upstream(origin, snapshot(1, { places: localBinding.members.get(0) })));
+        eq((await server.bound(1)).members.get(0), { places: localBinding.members.get(0) });
+        await credit(target, origin);
+        await target.ping();
+      });
+      await run("[#17510] a server-originated session Hold uses the server principal and link incarnation", async () => {
+        const session = "b5-server-hold";
+        seedSession(session);
+        const [server, target] = await Promise.all([attach(await issueTicket()), worker(session)]);
+        server.send(routed(1, session));
+        const request = await target.frame(W.hold | 128);
+        const origin = request.uint();
+        ok(origin > 0);
+        eq([request.uint(), request.text(), request.uint(), request.raw(8)], [1, "probe", 1, Buffer.alloc(8)]);
+        eq(request.jsonPart(), { session });
+        eq([request.text(), JSON.parse(request.text()), request.uint()], ["session", { session }, 11]);
+        eq(JSON.parse(request.text()), { kind: "server" });
+        eq(request.raw(16).toString("hex"), server.incarnation.replaceAll("-", ""));
+        eq(request.uint(), 64 * 1024 * 1024);
+        request.done();
+        target.send(upstream(origin, snapshot(1, "server object")));
+        eq((await server.bound(1)).members.get(0), "server object");
+        await credit(target, origin);
+      });
+      await run("[#17516] trusted and untrusted downstream peers receive the worker's method grant", async () => {
+        const session = "b5-route-trust";
+        seedSession(session);
+        const [page, server, target] = await Promise.all([web(), attach(await issueTicket()), worker(session)]);
+        for (const [peer, kind] of [[page, "person"], [server, "server"]] as const) {
+          peer.send(routed(1, session));
+          const origin = await receivedHold(target, session, 1, kind);
+          target.send(upstream(origin, wire(W.bound, v(1), v(1), v(2), v(0), v(2), v(1), v(0), part("live"), v(0))));
+          const binding = await peer.bound(1);
+          eq([binding.grants, binding.members.get(0)], [[0, 2], "live"]);
+          await credit(target, origin);
+          peer.send(call(1, 1, 2));
+          await expectWire(target, upstream(origin, call(1, 1, 2)));
+          target.send(upstream(origin, routedResult(1, kind)));
+          eq((await peer.result(1)).body, kind);
+        }
+      });
+      await run("[#15183] two downstream Holds of one key get separate upstream lifetimes", async () => {
+        const session = "b5-shared-key";
+        seedSession(session);
+        const [a, b, target] = await Promise.all([web(), web(), worker(session)]);
+        const aOrigin = await bindPeer(a, target, session, 1);
+        const bOrigin = await bindPeer(b, target, session, 1);
+        ok(aOrigin !== bOrigin);
+        a.close();
+        await expectWire(target, upstream(aOrigin, wire(14)));
+        target.send(upstream(bOrigin, wire(W.state, v(1), stateEntry(1, "still bound"))));
+        const [remaining] = await b.states();
+        eq(remaining.members.get(0), [["r", "still bound"]]);
+        await credit(target, bOrigin);
+        b.close();
+        await expectWire(target, upstream(bOrigin, wire(14)));
+      });
     } finally {
       relayDb.close();
     }
@@ -3517,6 +3754,793 @@ async function main() {
         seen = seen.concat(ops.map(([, value]) => value));
       }
       eq(seen, [body]);
+    });
+    await run("[#16367] a JSON-text Hello cannot greet a binary Chord link", async () => {
+      const peer = await local(false);
+      peer.send(Buffer.from('["h",6,"0192f5e27c3a7def8abc0123456789ab",20]'));
+      await within(peer.ended, "text codec refusal");
+      await rejects(peer.inbox.read(), /connection closed/);
+      await (await local()).ping();
+    });
+    await run("[#16388] a plain zlib stream is refused where Wire requires raw DEFLATE", async () => {
+      const peer = await local();
+      peer.send(hold(1, PLACES));
+      await peer.bound(1);
+      const zlib = Buffer.from("789cabae0500017500f9", "hex");
+      peer.send(wire(W.call, v(1), v(1), v(0), v(1), v(zlib.length * 2 + 1), zlib));
+      await within(peer.ended, "non-raw DEFLATE refusal");
+      await rejects(peer.inbox.read(), /connection closed/);
+    });
+    await run("[#17445] Retry is silent for a live or an unknown local Hold", async () => {
+      const peer = await local();
+      peer.send(hold(1, PLACES));
+      const snapshot = (await peer.bound(1)).members.get(0);
+      for (const id of [1, 999]) peer.send(wire(W.retry, v(id), v(16)));
+      await peer.ping();
+      peer.send(call(2, 1, 0));
+      eq((await peer.result(2)).body, snapshot);
+    });
+    await run("[#17494] a workspace Bound echoes the generation and carries the requested child list", async () => {
+      const workspace = await createWorkspace("home", "Batch 5 follow generation");
+      const child = await createWorkspace(workspace, "Watched child");
+      const peer = await web();
+      const request = hold(1, WORKSPACE, { workspace }, [1]);
+      peer.send(Buffer.concat([request.subarray(0, -1), v(4)]));
+      const bound = await peer.bound(1);
+      eq(bound.follows, 4);
+      const list = bound.members.get(1) as { rows: { workspace: string }[] };
+      eq(list.rows.map(row => row.workspace), [child]);
+      ok(bound.members.has(2));
+      ok(!bound.members.has(0));
+      await peer.ping();
+    });
+    await run("[#17498] three workspace Holds carry their followed child lists without awaiting ACK", async () => {
+      const fixtures = [];
+      for (const id of [11, 12, 13]) {
+        const workspace = await createWorkspace("home", `Batch 5 followed workspace ${id}`);
+        const child = await createWorkspace(workspace, `Child ${id}`);
+        fixtures.push({ id, workspace, child });
+      }
+      const peer = await web();
+      for (const { id, workspace, child } of fixtures) {
+        peer.send(hold(id, WORKSPACE, { workspace }, [1]));
+        const response = await peer.frame(W.bound);
+        const entries = response.list(() => decodeBound(response));
+        response.done();
+        eq(entries.map(entry => [entry.id, entry.follows]), [[id, 1]]);
+        const list = entries[0].members.get(1) as { rows: { workspace: string }[] };
+        eq(list.rows.map(row => row.workspace), [child]);
+      }
+      await peer.ping();
+    });
+    await run("[#17581] a no-op Call does not emit State through a full window", async () => {
+      const peer = await local();
+      const writer = await local();
+      for (const link of [peer, writer]) link.send(hold(1, PLACES));
+      const bound = await peer.frame(W.bound);
+      eq(bound.list(() => decodeBound(bound).id), [1]);
+      bound.done();
+      await writer.bound(1);
+      writer.send(call(1, 1, 1, { id: "b5-full-window", name: "full window" }));
+      await writer.states();
+      const { body } = await writer.result(1);
+      const state = await peer.frame(W.state);
+      eq(state.list(() => decodeState(state).members.get(0)), [[["r", body]]]);
+      state.done();
+      peer.send(call(2, 1, 1, { id: "b5-full-window-invalid", name: "" }));
+      eq((await peer.error(2)).code, "invalid_arg");
+      await peer.ping();
+    });
+    await run("[#17582] a mutating Call emits exactly one State before its Result", async () => {
+      const peer = await local();
+      peer.send(hold(1, PLACES));
+      await peer.bound(1);
+      for (const id of [1, 2, 3]) {
+        const name = `Batch 5 commit ${id}`;
+        peer.send(call(id, 1, 1, { id: `b5-one-commit-${id}`, name }));
+        peer.send(wire(W.ping));
+        const states = await peer.states();
+        const { body } = await peer.result(id);
+        eq((body as { name: string }).name, name);
+        eq(states.map(state => [state.id, state.members.get(0)]), [[1, [["r", body]]]]);
+        (await peer.frame(W.pong)).done();
+      }
+    });
+    // Authenticate browser peers with owner links minted by this test daemon.
+    const signInsContract: Contract = ["pi.sign-in.mine", 1, "cdbbfa5fdff15ae8"];
+    const meContract: Contract = ["pi.things.me", 1, "404e897228152d39"];
+    async function newOwnerSignIn() {
+      return ownerToken(port, join(dirs.data, "server.sock"));
+    }
+    async function signedPeer(credential: string) {
+      const peer = await websocket(port, credential);
+      peers.add(peer);
+      await peer.greet();
+      return peer;
+    }
+    function authRequest(route: string, headers: Record<string, string> = {}, method = "GET") {
+      return fetch(`http://127.0.0.1:${port}/_pi-roam/${route}`, {
+        headers: { ...headers, Connection: "close" }, method, signal: AbortSignal.timeout(8_000),
+      });
+    }
+    const bearer = (credential: string) => ({ Authorization: `Bearer ${credential}` });
+    const signInId = (credential: string) => credential.split(".")[0];
+    async function signInRows(peer: Peer, id = 1) {
+      peer.send(hold(id, signInsContract));
+      const { rows } = (await peer.bound(id)).members.get(0) as { rows: { signIn: string; lastUsedAt: number }[] };
+      return rows;
+    }
+    await run("[#5987] a browser token authenticates HTTP and Chord while a cookie alone is refused", async () => {
+      const credential = await newOwnerSignIn();
+      const response = await authRequest("signed-in", bearer(credential));
+      eq(response.status, 200);
+      eq(response.headers.get("set-cookie"), null);
+      const identity = await response.json() as { person: string; signIn: string };
+      eq([identity.person, identity.signIn], ["owner", signInId(credential)]);
+      const peer = await signedPeer(credential);
+      peer.send(hold(1, meContract));
+      eq(((await peer.bound(1)).members.get(0) as { person: string }).person, identity.person);
+      for (const headers of [{}, { cookie: "p4-sign-in=" + credential }, bearer(signInId(credential) + ".wrong")]) {
+        eq((await authRequest("signed-in", headers)).status, 401);
+      }
+      await peer.ping();
+    });
+    await run("[#5995] concurrent use of a browser sign-in touches its timestamp once per minute", async () => {
+      const credential = await newOwnerSignIn();
+      const id = signInId(credential);
+      const audit = new Database(join(dirs.data, "server/store.sqlite"));
+      try {
+        audit.run("PRAGMA busy_timeout=4000");
+        eq(audit.run("UPDATE roam_sign_ins SET last_used_at = ? WHERE sign_in = ?", [Date.now() - 60_001, id]).changes, 1);
+        audit.exec("CREATE TABLE b5_sign_in_touches (sign_in TEXT NOT NULL)");
+        audit.exec("CREATE TRIGGER b5_sign_in_touch AFTER UPDATE OF last_used_at ON roam_sign_ins BEGIN INSERT INTO b5_sign_in_touches VALUES (NEW.sign_in); END");
+        try {
+          const before = Date.now();
+          const responses = await Promise.all(Array.from({ length: 32 }, () => authRequest("signed-in", bearer(credential))));
+          for (const response of responses) {
+            eq(response.status, 200);
+            eq((await response.json() as { signIn: string }).signIn, id);
+          }
+          const touched = () => (audit.query("SELECT count(*) AS n FROM b5_sign_in_touches WHERE sign_in = ?").get(id) as { n: number }).n;
+          eq(touched(), 1);
+          const row = (await signInRows(await signedPeer(credential))).find(row => row.signIn === id);
+          ok(row && row.lastUsedAt >= before && row.lastUsedAt <= Date.now());
+          eq(touched(), 1);
+        } finally {
+          audit.exec("DROP TRIGGER b5_sign_in_touch; DROP TABLE b5_sign_in_touches");
+        }
+      } finally {
+        audit.close();
+      }
+    });
+    await run("[#5996] authenticating an idle sign-in retires it and removes it from Chord", async () => {
+      const credential = await newOwnerSignIn();
+      const id = signInId(credential);
+      const watcher = await web();
+      ok((await signInRows(watcher)).some(row => row.signIn === id));
+      const db = new Database(join(dirs.data, "server/store.sqlite"));
+      try {
+        db.run("PRAGMA busy_timeout=4000");
+        eq(db.run("UPDATE roam_sign_ins SET last_used_at = ? WHERE sign_in = ?", [Date.now() - 401 * 86_400_000, id]).changes, 1);
+        eq((await authRequest("signed-in", bearer(credential))).status, 401);
+        eq(db.query("SELECT sign_in FROM roam_sign_ins WHERE sign_in = ?").get(id), null);
+        ok(!(await signInRows(await web())).some(row => row.signIn === id));
+        await rejects(websocket(port, credential), /upgrade rejected/);
+      } finally {
+        db.close();
+      }
+    });
+    await run("[#6002] MySignIns orders browsers by latest use and then by descending ID", async () => {
+      const credentials = [];
+      for (let n = 0; n < 6; n++) credentials.push(await newOwnerSignIn());
+      const peer = await web();
+      const ids = credentials.map(signInId);
+      const at = Date.now();
+      const db = new Database(join(dirs.data, "server/store.sqlite"));
+      try {
+        db.run("PRAGMA busy_timeout=4000");
+        db.transaction(() => {
+          for (const [n, id] of ids.entries()) {
+            eq(db.run("UPDATE roam_sign_ins SET last_used_at = ? WHERE sign_in = ?", [at + (n === 5 ? 1 : 0), id]).changes, 1);
+          }
+        })();
+        const rows = (await signInRows(peer)).filter(row => ids.includes(row.signIn));
+        eq(rows.map(row => [row.signIn, row.lastUsedAt]), [
+          [ids[5], at + 1],
+          ...ids.slice(0, 5).sort().reverse().map(id => [id, at]),
+        ]);
+      } finally {
+        db.close();
+      }
+    });
+    await run("[#6017] signing out a browser closes its Chord link and removes its own sign-in", async () => {
+      const credential = await newOwnerSignIn();
+      const peer = await signedPeer(credential);
+      const id = signInId(credential);
+      ok((await signInRows(peer)).some(row => row.signIn === id));
+      eq((await authRequest("sign-out", bearer(credential), "POST")).status, 204);
+      eq(await within(peer.ended, "signed-out browser link"), 4401);
+      eq((await authRequest("signed-in", bearer(credential))).status, 401);
+      ok(!(await signInRows(await web())).some(row => row.signIn === id));
+    });
+    await run("[#8536] signing out closes every Chord link for that browser and leaves the other browser usable", async () => {
+      const credential = await newOwnerSignIn();
+      const other = await newOwnerSignIn();
+      const [a, b, c] = await Promise.all([signedPeer(credential), signedPeer(credential), signedPeer(other)]);
+      for (const peer of [a, b, c]) {
+        peer.send(hold(1, meContract));
+        eq(((await peer.bound(1)).members.get(0) as { person: string }).person, "owner");
+      }
+      eq((await authRequest("sign-out", bearer(credential), "POST")).status, 204);
+      eq(await Promise.all([within(a.ended, "first sign-in link"), within(b.ended, "second sign-in link")]), [4401, 4401]);
+      const rows = await signInRows(c, 2);
+      ok(!rows.some(row => row.signIn === signInId(credential)));
+      ok(rows.some(row => row.signIn === signInId(other)));
+      await c.ping();
+      await rejects(websocket(port, credential), /upgrade rejected/);
+    });
+    // The Files contract uses the real daemon home and directory reader.
+    const filesContract: Contract = ["pi.files.files", 1, "d86170a193e7d450"];
+    const folderContract: Contract = ["pi.files.folder", 1, "73716436d09f4d4d"];
+    type FolderPage = { rows: { name: string; kind: string; path: string }[]; moreAfter: boolean };
+    type FolderStatus = { kind: string; count?: number; message?: { key: string } };
+    async function filesPeer() {
+      const peer = await local();
+      peer.send(hold(1, filesContract, { workspace: "home", machine: "local" }));
+      eq((await peer.bound(1)).members.get(0), { kind: "use" });
+      return peer;
+    }
+    async function folderView(peer: Peer, id: number, path: string, options = {}) {
+      peer.send(hold(id, folderContract, { workspace: "home", machine: "local", path, ...options }, [0, 1]));
+      const snapshot = (await peer.bound(id)).members;
+      return { page: snapshot.get(0) as FolderPage, status: snapshot.get(1) as FolderStatus };
+    }
+    async function callMethod(peer: Peer, id: number, method: number, args: object) {
+      peer.send(call(id, 1, method, args));
+      return (await peer.result(id)).body;
+    }
+    function fileFixture(name: string) {
+      return mkdtempSync(join(dirs.home, name));
+    }
+    await run("[#2341] the daemon data directory supports listing, reading, searching and completion through an alias", async () => {
+      const fixture = fileFixture("data-");
+      const note = join(dirs.data, "b5-files-note.txt");
+      try {
+        const peer = await filesPeer();
+        const alias = join(fixture, "data");
+        writeFileSync(note, "inside");
+        symlinkSync(dirs.data, alias);
+        for (const [id, path] of [[2, dirs.data], [3, alias]] as const) {
+          const { page } = await folderView(peer, id, path);
+          ok(page.rows.some(row => row.name === "b5-files-note.txt"));
+        }
+        const entry = await callMethod(peer, 1, 5, { path: alias }) as { path: string };
+        eq(entry.path, dirs.data);
+        eq(await callMethod(peer, 2, 9, { path: note }), { kind: "text", text: "inside", size: 6 });
+        const found = await callMethod(peer, 3, 11, { folder: dirs.data, query: "b5-files-note" }) as { files: { path: string }[] };
+        ok(found.files.some(row => row.path === "b5-files-note.txt"));
+        const complete = await callMethod(peer, 4, 1, { folder: dirs.data, prefix: "b5-files-n" }) as { entries: unknown[] };
+        eq(complete.entries, [{ name: "b5-files-note.txt", kind: "file" }]);
+      } finally {
+        rmSync(note, { force: true });
+        rmSync(fixture, { recursive: true, force: true });
+      }
+    });
+    await run("[#2342] the daemon data directory appears in a folder-only view of its parent", async () => {
+      const peer = await filesPeer();
+      const { page, status } = await folderView(peer, 2, root, { folders: true, hidden: true });
+      eq(status, { kind: "read", count: Object.keys(dirs).length });
+      ok(page.rows.some(row => row.path === dirs.data && row.kind === "directory"));
+      eq(page.moreAfter, false);
+    });
+    await run("[#2344] file search returns the best match relative to the selected folder", async () => {
+      const fixture = fileFixture("search-");
+      try {
+        mkdirSync(join(fixture, "src"));
+        writeFileSync(join(fixture, "src", "deploy.ts"), "");
+        writeFileSync(join(fixture, "notes.md"), "");
+        const reply = await callMethod(await filesPeer(), 1, 11, { folder: fixture, query: "deploy" }) as
+          { partial: boolean; files: { path: string; kind: string }[] };
+        eq(reply.files.map(row => [row.path, row.kind]), [["src/deploy.ts", "file"]]);
+        eq(reply.partial, false);
+      } finally {
+        rmSync(fixture, { recursive: true, force: true });
+      }
+    });
+    await run("[#2346] makeFolder resolves aliases, creates missing ancestors and preserves existing contents", async () => {
+      const fixture = fileFixture("make-");
+      try {
+        const src = join(fixture, "src");
+        mkdirSync(src);
+        writeFileSync(join(src, "app.ts"), "keep");
+        symlinkSync(src, join(fixture, "linked"));
+        const peer = await filesPeer();
+        eq(await callMethod(peer, 1, 6, { path: fixture + "/linked/a/b/" }), join(src, "a", "b"));
+        ok(statSync(join(src, "a", "b")).isDirectory());
+        eq(await callMethod(peer, 2, 6, { path: src }), src);
+        eq(readFileSync(join(src, "app.ts"), "utf8"), "keep");
+        eq((await folderView(peer, 2, src)).page.rows.map(row => row.name), ["a", "app.ts"]);
+      } finally {
+        rmSync(fixture, { recursive: true, force: true });
+      }
+    });
+    await run("[#2348] nearestFolder reports missing components after alias resolution and normalization", async () => {
+      const fixture = fileFixture("nearest-");
+      try {
+        const src = join(fixture, "src");
+        mkdirSync(src);
+        symlinkSync(src, join(fixture, "linked"));
+        const peer = await filesPeer();
+        for (const [id, path, missing] of [
+          [1, fixture + "/linked/a/b/", ["a", "b"]],
+          [2, src, []],
+          [3, fixture + "/new/..", []],
+        ] as const) {
+          eq(await callMethod(peer, id, 7, { path }), { missing });
+        }
+      } finally {
+        rmSync(fixture, { recursive: true, force: true });
+      }
+    });
+    await run("[#2352] folder entries are ordered by kind and name and the picker lists directories only", async () => {
+      const fixture = fileFixture("order-");
+      try {
+        for (const name of ["b", "Z"]) mkdirSync(join(fixture, name));
+        for (const name of ["a.txt", "C.txt"]) writeFileSync(join(fixture, name), "");
+        symlinkSync(join(fixture, "b"), join(fixture, "link"));
+        const peer = await filesPeer();
+        const { page, status } = await folderView(peer, 2, fixture);
+        eq(status, { kind: "read", count: 5 });
+        eq(page.rows.map(row => [row.name, row.kind]),
+          [["Z", "directory"], ["b", "directory"], ["C.txt", "file"], ["a.txt", "file"], ["link", "symlink"]]);
+        eq(page.moreAfter, false);
+        const picker = await folderView(peer, 3, fixture, { folders: true, hidden: false });
+        eq(picker.page.rows.map(row => row.name), ["Z", "b"]);
+      } finally {
+        rmSync(fixture, { recursive: true, force: true });
+      }
+    });
+    await run("[#2353] the default file list hides machine dotfiles and keeps project dotfiles", async () => {
+      const fixture = fileFixture("hidden-");
+      try {
+        for (const name of [".git", ".github", "src"]) mkdirSync(join(fixture, name));
+        for (const name of [".DS_Store", ".env.local", ".gitignore", ".zsh_history", "Thumbs.db", "a.txt"]) {
+          writeFileSync(join(fixture, name), "");
+        }
+        const peer = await filesPeer();
+        const shown = await folderView(peer, 2, fixture);
+        eq(shown.status, { kind: "read", count: 5 });
+        eq(shown.page.rows.map(row => row.name), [".github", "src", ".env.local", ".gitignore", "a.txt"]);
+        const all = await folderView(peer, 3, fixture, { hidden: true });
+        eq(all.page.rows.map(row => row.name),
+          [".git", ".github", "src", ".DS_Store", ".env.local", ".gitignore", ".zsh_history", "Thumbs.db", "a.txt"]);
+        const picker = await folderView(peer, 4, fixture, { folders: true, hidden: false });
+        eq(picker.page.rows.map(row => row.name), [".github", "src"]);
+      } finally {
+        rmSync(fixture, { recursive: true, force: true });
+      }
+    });
+    await run("[#2354] More uses the original directory snapshot and Refresh reads the new file", async () => {
+      const fixture = fileFixture("pages-");
+      try {
+        mkdirSync(join(fixture, "zz"));
+        const original = ["zz", ...Array.from({ length: 210 }, (_, i) => "f" + String(i).padStart(4, "0"))];
+        for (const name of original.slice(1)) writeFileSync(join(fixture, name), "");
+        const peer = await filesPeer();
+        const { page } = await folderView(peer, 2, fixture);
+        eq(page.rows.map(row => row.name), original.slice(0, 200));
+        eq(page.moreAfter, true);
+        writeFileSync(join(fixture, "f9999"), "");
+        for (const [id, method, expected] of [[1, 0, original], [2, 1, [...original, "f9999"]]] as const) {
+          peer.send(call(id, 2, method, {}));
+          await peer.result(id);
+          const [state] = await peer.states();
+          eq(state.id, 2);
+          const ops = state.members.get(0) as unknown[][];
+          const start = id === 1 ? 200 : original.length;
+          if (id === 2) eq(ops.shift(), ["#", 0, ["rows"]]);
+          const [splice, path, index, count, added] = ops.shift()!;
+          eq([splice, path, index, count], ["p", id === 1 ? ["rows"] : 0, start, 0]);
+          eq((added as FolderPage["rows"]).map(row => row.name), expected.slice(start));
+          eq(ops, id === 1 ? [["s", ["moreAfter"], false]] : []);
+        }
+      } finally {
+        rmSync(fixture, { recursive: true, force: true });
+      }
+    });
+    await run("[#2355] a failed folder read includes the reason and Refresh recovers the same Hold", async () => {
+      const fixture = fileFixture("refresh-");
+      try {
+        const file = join(fixture, "a.txt");
+        writeFileSync(file, "");
+        const peer = await filesPeer();
+        const onFile = await folderView(peer, 2, file);
+        eq(onFile.status.kind, "failed");
+        eq(onFile.status.message?.key, "notFolder");
+        eq(onFile.page.rows, []);
+        const later = join(fixture, "later");
+        const missing = await folderView(peer, 3, later);
+        eq(missing.status.kind, "failed");
+        mkdirSync(later);
+        writeFileSync(join(later, "b.txt"), "");
+        peer.send(call(1, 3, 1, {}));
+        await peer.result(1);
+        const [state] = await peer.states();
+        eq(state.id, 3);
+        eq(state.members.get(1), [["r", { kind: "read", count: 1 }]]);
+        const [[op, path, index, count, rows], ...extra] = state.members.get(0) as unknown[][];
+        eq(extra, []);
+        eq([op, path, index, count], ["p", ["rows"], 0, 0]);
+        eq((rows as FolderPage["rows"]).map(row => row.name), ["b.txt"]);
+      } finally {
+        rmSync(fixture, { recursive: true, force: true });
+      }
+    });
+    await run("[#2357] file read returns exact UTF-8 text at the one-mebibyte boundary", async () => {
+      const fixture = fileFixture("read-limit-");
+      try {
+        const path = join(fixture, "full.txt");
+        const value = "é".repeat(512 * 1024);
+        writeFileSync(path, value);
+        eq(await callMethod(await filesPeer(), 1, 9, { path }), { kind: "text", text: value, size: 1024 * 1024 });
+      } finally {
+        rmSync(fixture, { recursive: true, force: true });
+      }
+    });
+    await run("[#2359] file info and text read follow a symlink to the same entry", async () => {
+      const fixture = fileFixture("file-link-");
+      try {
+        const path = join(fixture, "a.txt");
+        const alias = join(fixture, "link");
+        writeFileSync(path, "hello");
+        symlinkSync(path, alias);
+        const peer = await filesPeer();
+        eq(await callMethod(peer, 1, 5, { path: alias }), await callMethod(peer, 2, 5, { path }));
+        eq(await callMethod(peer, 3, 9, { path: alias }), { kind: "text", text: "hello", size: 5 });
+      } finally {
+        rmSync(fixture, { recursive: true, force: true });
+      }
+    });
+    const archiveList: Contract = ["pi.things.archived-list", 1, "24f9a72bd0638b38"];
+    type ArchiveRow = { workspace: string; name: string; parent: string; archivedAt: number };
+    type ArchivePage = { rows: ArchiveRow[]; moreAfter: boolean };
+    async function workspacePeer(workspace: string) {
+      const peer = await local();
+      peer.send(hold(1, WORKSPACE, { workspace }, []));
+      await peer.bound(1);
+      return peer;
+    }
+    async function createWorkspace(parent: string, name: string, kind = "pi.things.folder") {
+      const peer = await workspacePeer(parent);
+      try {
+        const result = await callMethod(peer, 1, 2, { kind, name, input: {} }) as { workspace: string };
+        ok(result.workspace);
+        return result.workspace;
+      } finally {
+        peer.close();
+        await within(peer.ended, "workspace creator close");
+      }
+    }
+    async function changeWorkspace(parent: string, workspace: string, archived?: boolean) {
+      const peer = await workspacePeer(parent);
+      try {
+        const result = await callMethod(peer, 1, archived === undefined ? 4 : 0,
+          archived === undefined ? { workspace } : { workspace, archived });
+        eq(result, archived === undefined ? undefined : { archived });
+      } finally {
+        peer.close();
+        await within(peer.ended, "workspace editor close");
+      }
+    }
+    async function heldArchive(workspace: string) {
+      const peer = await local();
+      peer.send(hold(1, archiveList, { workspace }));
+      const { members } = await peer.bound(1);
+      return { peer, page: members.get(0) as ArchivePage };
+    }
+    async function applyListChange<T>(peer: Peer, previous: { rows: T[]; moreAfter: boolean }, member = 0) {
+      const [state, ...others] = await peer.states();
+      eq(others, []);
+      eq(state.id, 1);
+      const next = { rows: previous.rows.slice(), moreAfter: previous.moreAfter };
+      const ops = state.members.get(member) as (
+        ["r", typeof next] | ["p", string[], number, number, T[]] | ["s", string[], boolean]
+      )[];
+      ok(ops.length > 0);
+      for (const op of ops) {
+        switch (op[0]) {
+          case "r": next.rows = op[1].rows.slice(); next.moreAfter = op[1].moreAfter; break;
+          case "p": eq(op[1], ["rows"]); next.rows.splice(op[2], op[3], ...op[4]); break;
+          case "s": eq(op[1], ["moreAfter"]); next.moreAfter = op[2]; break;
+          default: throw new Error("unexpected list delta: " + JSON.stringify(op));
+        }
+      }
+      return next;
+    }
+
+    await run("[#9881] deleting an archived workspace removes it from an already held archive list", async () => {
+      const parent = await createWorkspace("home", "Batch 5 deletion");
+      const child = await createWorkspace(parent, "B");
+      await changeWorkspace(parent, child, true);
+      const { peer, page } = await heldArchive(parent);
+      eq(page.rows.map(row => [row.workspace, row.name]), [[child, "B"]]);
+      await changeWorkspace(parent, child);
+      eq((await applyListChange(peer, page)).rows, []);
+      await peer.ping();
+    });
+    await run("[#9889] archive paging returns the newest 50 rows and More returns the remaining five", async () => {
+      const team = await createWorkspace("home", "Batch 5 archive paging");
+      const mono = await createWorkspace(team, "Mono");
+      const expected = [];
+      for (let n = 0; n < 55; n++) {
+        const name = "S" + n;
+        const session = await createWorkspace(mono, name, "pi.sessions.session");
+        await changeWorkspace(mono, session, true);
+        expected.unshift(name);
+      }
+      const { peer, page } = await heldArchive(team);
+      eq(page.rows.map(row => row.name), expected.slice(0, 50));
+      eq(page.moreAfter, true);
+      await callMethod(peer, 1, 0, {});
+      const next = await applyListChange(peer, page);
+      eq(next.rows.map(row => row.name), expected);
+      eq(next.moreAfter, false);
+    });
+    await run("[#17490] a followed child list is rehydrated after reconnect and keeps updating", async () => {
+      const workspace = await createWorkspace("home", "Batch 5 follow reconnect");
+      type Child = { workspace: string; name: string };
+      async function watchChildren() {
+        const peer = await local();
+        peer.send(hold(1, WORKSPACE, { workspace }, [1]));
+        const bound = await peer.bound(1);
+        eq(bound.follows, 1);
+        return { peer, page: bound.members.get(1) as { rows: Child[]; moreAfter: boolean } };
+      }
+      const initial = await watchChildren();
+      eq(initial.page.rows, []);
+      initial.peer.close();
+      await within(initial.peer.ended, "first workspace link close");
+      const first = await createWorkspace(workspace, "First child");
+      const next = await watchChildren();
+      eq(next.page.rows.map(row => [row.workspace, row.name]), [[first, "First child"]]);
+      const second = await createWorkspace(workspace, "Second child");
+      const changed = await applyListChange(next.peer, next.page, 1);
+      eq(changed.rows.map(row => [row.workspace, row.name]), [[first, "First child"], [second, "Second child"]]);
+      await next.peer.ping();
+    });
+    await run("[#17400] a folder snapshot separates its members and each refresh carries both changes in one State", async () => {
+      const fixture = fileFixture("snapshot-delta-");
+      try {
+        const peer = await local();
+        peer.send(hold(1, folderContract, { workspace: "home", machine: "local", path: fixture }, [0, 1]));
+        const snapshot = await peer.bound(1);
+        eq(snapshot.failures, []);
+        eq([...snapshot.members], [[0, { rows: [], moreAfter: false }], [1, { kind: "read", count: 0 }]]);
+        writeFileSync(join(fixture, "a.txt"), "");
+        await callMethod(peer, 1, 1, {});
+        const states = await peer.states();
+        eq(states.map(state => [state.id, state.failures]), [[1, []]]);
+        const [{ members }] = states;
+        eq([...members.keys()].sort(), [0, 1]);
+        const [[op, path, at, removed, inserted], ...extra] = members.get(0) as unknown[][];
+        eq(extra, []);
+        eq([op, path, at, removed], ["p", ["rows"], 0, 0]);
+        eq((inserted as FolderPage["rows"]).map(row => [row.name, row.kind]), [["a.txt", "file"]]);
+        eq(members.get(1), [["s", ["count"], 1]]);
+        await peer.ping();
+      } finally {
+        rmSync(fixture, { recursive: true, force: true });
+      }
+    });
+    const keyContract: Contract = ["pi.commands.pi-keys", 1, "5f94bb28eab6e0ef"];
+    async function keyBindings(peer: Peer) {
+      peer.send(hold(1, keyContract));
+      return (await peer.bound(1)).members;
+    }
+    await run("[#1672] PiKeys preserves command IDs, key spelling and binding arguments", async () => {
+      const path = join(dirs.data, "keybindings.json");
+      const keys = {
+        "pi.terminals.new-terminal": { add: ["mod+t"], remove: ["mod+shift+t"] },
+        "pi.sessions.open": { add: [{ key: "mod+1", args: { session: "s1" } }] },
+        "acme.tools.run": { add: [{ key: "shift+mod+r" }] },
+        "no.such.command": { remove: ["mod+0"] },
+      };
+      try {
+        writeFileSync(path, JSON.stringify(keys));
+        eq((await keyBindings(await local())).get(1), keys);
+      } finally {
+        rmSync(path, { force: true });
+      }
+    });
+    await run("[#1676] an empty keybindings file publishes no command changes", async () => {
+      const path = join(dirs.data, "keybindings.json");
+      try {
+        writeFileSync(path, "{}");
+        eq((await keyBindings(await local())).get(1), {});
+      } finally {
+        rmSync(path, { force: true });
+      }
+    });
+    const tourContract: Contract = ["pi.onboarding.tracks", 1, "3c2447f3b97f2a80"];
+    async function tourPeer() {
+      const peer = await local();
+      peer.send(hold(1, tourContract, {}, []));
+      await peer.bound(1);
+      return peer;
+    }
+    async function tourCall(peer: Peer, id: number, method: number, args: object) {
+      peer.send(call(id, 1, method, args));
+      for (;;) {
+        const packet = await peer.inbox.read();
+        eq(packet.type, IPC.wire);
+        const reader = new Reader(packet.body);
+        const kind = reader.raw(1)[0];
+        if (kind === W.result) {
+          eq(reader.uint(), id);
+          const flags = reader.uint();
+          ok(flags === 0 || flags === 1);
+          const value = flags ? reader.jsonPart() : undefined;
+          reader.done();
+          return value;
+        }
+        eq(kind, W.state);
+        const states = reader.list(() => decodeState(reader));
+        eq(states.map(state => state.id), [1]);
+        reader.done();
+        peer.send(wire(W.ack));
+      }
+    }
+    async function tourRows() {
+      const peer = await local();
+      peer.send(hold(1, tourContract));
+      return (await peer.bound(1)).members.get(0);
+    }
+    async function withNewTour(scenario: () => Promise<void>) {
+      const db = new Database(join(dirs.data, "server/store.sqlite"));
+      try {
+        db.run("PRAGMA busy_timeout=4000");
+        eq(db.query("SELECT person FROM web_tour WHERE person='owner'").get(), null);
+        try {
+          await scenario();
+        } finally {
+          db.run("DELETE FROM web_tour WHERE person='owner'");
+        }
+      } finally {
+        db.close();
+      }
+    }
+    await run("[#3729] onboarding persists both the reached step and completion", () => withNewTour(async () => {
+      const peer = await tourPeer();
+      eq(await tourRows(), []);
+      await tourCall(peer, 1, 2, { track: "coding", step: "anywhere" });
+      await tourCall(peer, 2, 0, { track: "coding" });
+      eq(await tourRows(), [{ track: "coding", workspace: null, step: "anywhere", finished: true }]);
+    }));
+    await run("[#3730] opening a live onboarding track returns the same session in the root workspace", () => withNewTour(async () => {
+      const peer = await tourPeer();
+      const first = await tourCall(peer, 1, 1, { track: "coding" });
+      ok(typeof first === "string" && first.length > 0);
+      eq(await tourCall(peer, 2, 1, { track: "coding" }), first);
+      const child = await local();
+      child.send(hold(1, WORKSPACE, { workspace: first }, []));
+      const info = (await child.bound(1)).members.get(2) as { present: boolean; parent: string };
+      eq([info.present, info.parent], [true, "home"]);
+      eq(await tourRows(), [{ track: "coding", workspace: first, step: "things", finished: false }]);
+    }));
+    await run("[#3731] two concurrent onboarding opens allocate one session", () => withNewTour(async () => {
+      const [a, b] = await Promise.all([tourPeer(), tourPeer()]);
+      const opened = await Promise.all([a, b].map(peer => tourCall(peer, 1, 1, { track: "coding" })));
+      ok(typeof opened[0] === "string" && opened[0].length > 0);
+      eq(opened[0], opened[1]);
+      eq(await tourRows(), [{ track: "coding", workspace: opened[0], step: "things", finished: false }]);
+    }));
+    await run("[#3732] an archived or deleted onboarding session is replaced without losing progress", () => withNewTour(async () => {
+      const peer = await tourPeer();
+      await tourCall(peer, 1, 2, { track: "coding", step: "make" });
+      const first = await tourCall(peer, 2, 1, { track: "coding" });
+      ok(typeof first === "string");
+      await changeWorkspace("home", first, true);
+      const second = await tourCall(peer, 3, 1, { track: "coding" });
+      ok(typeof second === "string" && second !== first);
+      await changeWorkspace("home", second);
+      const third = await tourCall(peer, 4, 1, { track: "coding" });
+      ok(typeof third === "string" && third !== first && third !== second);
+      eq(await tourRows(), [{ track: "coding", workspace: third, step: "make", finished: false }]);
+    }));
+
+    type SearchHit = { session: string; conversation: number; entry: number; role: string; snippet: string };
+    async function searchPeer() {
+      const peer = await local();
+      peer.send(hold(1, ["things", 1, PLACES[2]]));
+      await peer.bound(1);
+      let id = 0;
+      const invoke = (method: string, args: object) => callMethod(peer, ++id, 0, { method, ...args });
+      const bookmark = (session: string, conversation = 1) =>
+        invoke("search.bookmark", { session, conversation }) as Promise<{ generation: number; through: number }>;
+      const index = (session: string, after: number, through: number, text: string, entry = through, conversation = 1) =>
+        invoke("search.index_retry", { session, conversation, after, through, entry, text, role: "user" }) as
+          Promise<{ generation: number; through: number }>;
+      const matches = async (session: string, query: string, limit = 10) =>
+        (await invoke("search.matches", { session, query, limit }) as { hits: SearchHit[] }).hits;
+      return { bookmark, index, matches };
+    }
+    await run("[#5165] gap and overlapping search scans leave one indexed hit and the correct bookmark", async () => {
+      const { bookmark, index, matches } = await searchPeer();
+      const session = "b5-search-overlap";
+      const value = "the zircon compass is here";
+      const start = await bookmark(session);
+      eq(start.through, 0);
+      eq(await index(session, 1, 3, value, 2), start);
+      eq(await matches(session, "zircon compass"), []);
+      eq((await index(session, 0, 3, value, 2)).through, 3);
+      eq((await index(session, 0, 3, value, 2)).through, 3);
+      eq((await index(session, 0, 4, value, 2)).through, 4);
+      eq((await bookmark(session)).through, 4);
+      eq((await matches(session, "zircon compass")).map(row => [row.session, row.entry, row.snippet]),
+        [[session, 2, value]]);
+    });
+    await run("[#5167] search matches punctuated terms as phrases and treats operators as query text", async () => {
+      const { index, matches } = await searchPeer();
+      const session = "b5-search-punctuation";
+      await index(session, 0, 2, "Open auth.ts before editing");
+      await index(session, 2, 3, "Use auth in the ts build");
+      eq((await matches(session, "auth.ts")).map(row => row.entry), [2]);
+      eq((await matches(session, "auth ts")).map(row => row.entry).sort(), [2, 3]);
+      eq(await matches(session, '"*'), []);
+      eq(await matches(session, "auth OR unseen"), []);
+    });
+    await run("[#5171] a NUL in the search query separates terms", async () => {
+      const { index, matches } = await searchPeer();
+      const session = "b5-search-nul";
+      const value = "remember the zircon compass";
+      await index(session, 0, 2, value);
+      const good = await matches(session, "zircon compass");
+      eq(good.map(row => row.snippet), [value]);
+      eq(await matches(session, "zircon\0compass"), good);
+      eq(await matches(session, "zircon\0unseen"), []);
+    });
+    await run("[#5172] search returns a complete short snippet even when the first match is late", async () => {
+      const { index, matches } = await searchPeer();
+      const session = "b5-search-snippet";
+      const value = "When preparing for the next expedition, remember to pack the zircon compass and spare batteries.";
+      await index(session, 0, 2, value);
+      eq((await matches(session, "zircon compass")).map(row => row.snippet), [value]);
+    });
+    const instructions: Contract = ["pi.prompt.instructions", 1, "d3565ceb181d6ab4"];
+    async function createThing(contract: Contract, name: string, input: object) {
+      const workspace = await workspacePeer("home");
+      try {
+        const made = await callMethod(workspace, 1, 1, { kind: contract[0], name, input }) as { thing: string };
+        ok(made.thing);
+        return made.thing;
+      } finally {
+        workspace.close();
+        await within(workspace.ended, "thing creator close");
+      }
+    }
+    async function thingPeer(contract: Contract, thing: string) {
+      const peer = await local();
+      peer.send(hold(1, contract, { thing }));
+      return { peer, bound: await peer.bound(1) };
+    }
+    await run("[#3957] the owner can read and edit an instructions thing without an explicit role row", async () => {
+      const thing = await createThing(instructions, "Batch 5 owner instructions", { text: "Before" });
+      const { peer, bound } = await thingPeer(instructions, thing);
+      eq(bound.grants, [0, 1, 2, 3]);
+      eq(bound.members.get(1), "Before");
+      await callMethod(peer, 1, 0, { text: "After" });
+      eq((await thingPeer(instructions, thing)).bound.members.get(1), "After");
+    });
+    await run("[#3962] an open instructions Hold remains live and editable after apply", async () => {
+      const thing = await createThing(instructions, "Batch 5 reload instructions", { text: "Before" });
+      const { peer, bound } = await thingPeer(instructions, thing);
+      eq(bound.members.get(1), "Before");
+      eq((await command("apply")).value, "applied");
+      await peer.ping();
+      await callMethod(peer, 1, 0, { text: "After" });
+      const [state] = await peer.states();
+      eq([state.id, state.members.get(1)], [1, [["r", "After"]]]);
+      await peer.ping();
     });
     await run("invalid browser credentials cannot open a mutation channel", async () => {
       await rejects(websocket(port, "invalid"), /upgrade rejected/);
