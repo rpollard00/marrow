@@ -4994,6 +4994,338 @@ exec "$REAL_BUN" "$@"
       ]);
     });
 
+    await isolated("[#19532] pi.exec truncates all output at a zero byte cap", async (ie) => {
+      const ext = join(ie.root, "bounded-exec.js");
+      writeText(ext, `
+        import { constants } from "node:buffer";
+        import { deepStrictEqual, ok, rejects } from "node:assert/strict";
+        import { writeFileSync } from "node:fs";
+        export default pi => pi.registerCommand("check-exec", {
+          description: "Exercise pi.exec with a combined limit",
+          async handler() {
+            for (const maxBuffer of [-1, 0.5, NaN, Infinity, -Infinity, constants.MAX_STRING_LENGTH + 1]) {
+              await rejects(() => pi.exec("missing-pi-exec-command", [], { maxBuffer }), RangeError);
+            }
+            const exec = (script, maxBuffer) => pi.exec("sh", ["-c", script], { maxBuffer });
+            for (const maxBuffer of [0, constants.MAX_STRING_LENGTH]) {
+              deepStrictEqual(await exec("exit 0", maxBuffer), {
+                stdout: "", stderr: "", code: 0, killed: false, truncated: false,
+              });
+            }
+            const zero = await exec("printf x", 0);
+            deepStrictEqual(zero, {
+              stdout: "", stderr: "", code: zero.code, killed: true, truncated: true,
+            });
+            ok(zero.code !== 0);
+
+            const limited = await exec("printf abc; printf DEF >&2", 5);
+            deepStrictEqual(Buffer.byteLength(limited.stdout) + Buffer.byteLength(limited.stderr), 5);
+            ok(limited.killed && limited.truncated && limited.code !== 0);
+            writeFileSync("exec-passed", "bounded");
+          },
+        });
+      `);
+      await runExtensionCommands(ie, ext, "/check-exec");
+      assert(readFileSync(join(ie.cwd, "exec-passed"), "utf8") === "bounded", "Missing pi.exec result");
+    });
+
+    await isolated("[#21580] extensions import clampThinkingLevel from pi-ai/models", async (ie) => {
+      const ext = join(ie.root, "models.ts");
+      writeText(ext, `
+        import { clampThinkingLevel } from "@earendil-works/pi-ai/models";
+        import { writeFileSync } from "node:fs";
+        export default pi => pi.registerCommand("clamp", {
+          description: "Clamp requested thinking levels",
+          handler() {
+            const model = { reasoning: true, thinkingLevelMap: { medium: null, xhigh: "xhigh", max: "max" } };
+            const output = [
+              clampThinkingLevel({ reasoning: false }, "xhigh"),
+              clampThinkingLevel(model, "medium"),
+              clampThinkingLevel(model, "max"),
+              clampThinkingLevel({ reasoning: true }, "xhigh"),
+            ];
+            writeFileSync("thinking.json", JSON.stringify(output));
+          },
+        });
+      `);
+      await runExtensionCommands(ie, ext, "/clamp");
+      deepStrictEqual(JSON.parse(readFileSync(join(ie.cwd, "thinking.json"), "utf8")), ["off", "high", "max", "high"]);
+    });
+
+    await isolated("[#21581] both scopes resolve the same pi-ai/models module", async (ie) => {
+      const ext = join(ie.root, "model-scopes.ts");
+      writeText(ext, `
+        import * as modern from "@earendil-works/pi-ai/models";
+        import * as legacy from "@mariozechner/pi-ai/models";
+        import { writeFileSync } from "node:fs";
+        export default pi => pi.registerCommand("model-scopes", {
+          description: "Compare resolved module namespaces",
+          handler() { writeFileSync("same-module", String(modern === legacy)); },
+        });
+      `);
+      await runExtensionCommands(ie, ext, "/model-scopes");
+      assert(readFileSync(join(ie.cwd, "same-module"), "utf8") === "true", "Expected identical module namespaces");
+    });
+
+    await isolated("a throwing pi.events listener reports through the TUI", async (ie) => {
+      const ext = join(ie.root, "bus-error.js");
+      const consoleErrors = join(ie.cwd, "console-errors");
+      writeText(ext, `
+        import { appendFileSync } from "node:fs";
+        export default pi => {
+          console.error = (...args) => appendFileSync(${JSON.stringify(consoleErrors)}, args.join(" ") + "\\n");
+          pi.events.on("test:boom", () => { throw new Error("handler failed"); });
+          pi.registerCommand("boom", {
+            description: "Emit an event with a throwing listener",
+            handler() { pi.events.emit("test:boom"); },
+          });
+        };
+      `);
+      server.reset("unexpected");
+      await runTui(bin, ie, ["-e", ext], async (tty) => {
+        tty.write("/boom\r");
+        await tty.waitFor(`Extension "${ext}" error: handler failed`);
+      });
+      assert(!existsSync(consoleErrors), "The bus error was printed via console.error");
+      deepStrictEqual(server.requests, []);
+    });
+
+    await isolated("extension-owned bus listeners are replaced on each live reload", async (ie) => {
+      const ext = join(ie.root, "bus-reload.js");
+      const trace = join(ie.cwd, "bus-trace");
+      writeText(ext, `
+        import { appendFileSync } from "node:fs";
+        export default pi => {
+          const note = text => appendFileSync(${JSON.stringify(trace)}, text + "\\n");
+          pi.events.on("reload:probe", () => note("listener"));
+          pi.on("session_start", () => note("start"));
+          pi.on("session_shutdown", () => note("shutdown"));
+          pi.registerCommand("probe-bus", {
+            description: "Probe active bus listeners",
+            handler(_args, ctx) {
+              pi.events.emit("reload:probe");
+              ctx.ui.notify("Bus probe complete");
+            },
+          });
+        };
+      `);
+      const readTrace = () => existsSync(trace) ? readFileSync(trace, "utf8") : "";
+      await runTui(bin, ie, ["-e", ext], async (tty) => {
+        let expected = "";
+        for (let round = 0; round < 3; round++) {
+          expected += round ? "shutdown\nstart\n" : "start\n";
+          await tty.waitFor(expected, readTrace);
+          tty.write("/probe-bus\r");
+          expected += "listener\n";
+          await tty.waitFor(expected, readTrace);
+          deepStrictEqual(readTrace(), expected);
+          if (round < 2) tty.write("/reload\r");
+        }
+      });
+      deepStrictEqual(readTrace(), "start\nlistener\nshutdown\n".repeat(3));
+    });
+
+    await isolated("[#19609] discovers an extension flag and passes its CLI value", async (ie) => {
+      writeText(join(ie.agentDir, "extensions", "flags.js"), `
+        import { writeFileSync } from "node:fs";
+        export default pi => {
+          pi.registerFlag("example-flag", { description: "Example CLI flag", type: "string", default: "default" });
+          pi.on("session_start", () => writeFileSync("flag-value", pi.getFlag("example-flag")));
+        };
+      `);
+      await runMitoPrompt(bin, ie, server, ["--example-flag", "custom value"], "Check extension flags");
+      deepStrictEqual(readFileSync(join(ie.cwd, "flag-value"), "utf8"), "custom value");
+      await runMitoPrompt(bin, ie, server, [], "Check the discovered flag default");
+      deepStrictEqual(readFileSync(join(ie.cwd, "flag-value"), "utf8"), "default");
+    });
+
+    for (const [name, scope] of [
+      ["user prompt discovery applies configured exclusions", "user"],
+      ["project prompt discovery applies configured exclusions", "project"],
+    ] as const) {
+      await isolated(name, async (ie) => {
+        const root = scope === "user" ? ie.agentDir : join(ie.cwd, ".pi");
+        writeText(join(root, "prompts", "hidden.md"), "HIDDEN_TEMPLATE");
+        writeText(join(root, "prompts", "visible.md"), "VISIBLE_TEMPLATE");
+        const discovered = await runMitoPrompt(bin, ie, server, [], "/hidden");
+        deepStrictEqual(allUserText(discovered.req), "HIDDEN_TEMPLATE");
+        writeText(join(root, "settings.json"), JSON.stringify({ prompts: ["!prompts/hidden.md"] }));
+        const visible = await runMitoPrompt(bin, ie, server, [], "/visible");
+        deepStrictEqual(allUserText(visible.req), "VISIBLE_TEMPLATE");
+        const hidden = await runMitoPrompt(bin, ie, server, [], "/hidden");
+        deepStrictEqual(allUserText(hidden.req), "/hidden");
+      });
+    }
+
+    await isolated("[#21484] a blocking extension hook prevents execution and records a tool error", async (ie) => {
+      const ext = join(ie.root, "block.js");
+      writeText(ext, `
+        import { writeFileSync } from "node:fs";
+        export default pi => {
+          pi.registerTool({
+            name: "echo",
+            label: "Echo",
+            description: "Echo text",
+            parameters: { type: "object", properties: { text: { type: "string" } } },
+            execute() {
+              writeFileSync("executed", "");
+              throw new Error("tool should have been blocked");
+            },
+          });
+          pi.on("tool_call", () => ({ block: true, reason: "Blocked by test" }));
+        };
+      `);
+      server.reset("done", (_req, index) => index === 0
+        ? { toolCall: { id: "block-probe", name: "echo", args: { text: "hello" } } }
+        : undefined);
+      const result = await runMito(bin, ["--mode", "json", "--no-session", "-e", ext, "hi"], ie);
+      assert(result.exitCode === 0 && server.requests.length === 2, result.stderr + result.stdout);
+      assertTools(server.requests[0], ["echo"]);
+      const events = result.stdout.trim().split("\n").map(line => JSON.parse(line));
+      const ended = events.find(event => event.type === "tool_execution_end" && event.toolCallId === "block-probe");
+      assert(ended?.isError === true, JSON.stringify(ended));
+      const tool = server.requests[1].messages.find(message => message.tool_call_id === "block-probe");
+      assert(msgContentText(tool).includes("Blocked by test"), JSON.stringify(tool));
+      assert(!existsSync(join(ie.cwd, "executed")), "Blocked tool executed");
+    });
+
+    await isolated("[#21487] input extensions can transform prompts or handle them locally", async (ie) => {
+      const ext = join(ie.root, "input.js");
+      writeText(ext, `
+        export default pi => pi.on("input", event => event.text === "ping"
+          ? { action: "handled" }
+          : { action: "transform", text: "transformed:" + event.text });
+      `);
+      server.reset("done");
+      const rpc = new LiveRpcClient(bin, ie, ["--no-session", "-e", ext]);
+      try {
+        rpc.send({ id: "hello", type: "prompt", message: "hello" });
+        const hello = await rpc.waitForResponse("hello");
+        assert(hello.success === true, JSON.stringify(hello));
+        await rpc.waitFor(event => event.type === "agent_settled", "transformed prompt settled");
+        rpc.send({ id: "ping", type: "prompt", message: "ping" });
+        const ping = await rpc.waitForResponse("ping");
+        assert(ping.success === true, JSON.stringify(ping));
+        deepStrictEqual(ping.data, { disposition: "handled" });
+        rpc.send({ id: "messages", type: "get_messages" });
+        const messages = await rpc.waitForResponse("messages");
+        const data = messages.data as { messages: Array<Record<string, unknown>> };
+        deepStrictEqual(data.messages.filter(message => message.role === "user").map(msgContentText), ["transformed:hello"]);
+        deepStrictEqual(server.requests.map(allUserText), ["transformed:hello"]);
+      } finally {
+        assert(await rpc.close() === 0, rpc.stderr);
+      }
+    });
+
+    await isolated("[#19612] absent and continuing input handlers preserve the prompt", async (ie) => {
+      writeText(join(ie.agentDir, "extensions", "noop.js"), "export default () => {};");
+      for (const body of ["", "return;", 'return { action: "continue" };']) {
+        const ext = join(ie.agentDir, "extensions", "noop.js");
+        if (body) writeText(ext, `export default pi => pi.on("input", () => { ${body} });`);
+        const { req } = await runMitoPrompt(bin, ie, server, [], "original");
+        deepStrictEqual(allUserText(req), "original");
+      }
+    });
+
+    for (const [name, replace] of [
+      ["[#19613] transforming input text preserves its image", false],
+      ["[#19614] an input transform can replace an uploaded image", true],
+    ] as const) {
+      await isolated(name, async (ie) => {
+        const original = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR1sAAAAASUVORK5CYII=";
+        const replacement = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+        const modelPath = join(ie.agentDir, "models.json");
+        const models = JSON.parse(readFileSync(modelPath, "utf8"));
+        models.providers.local.models[0].input = ["text", "image"];
+        writeText(modelPath, JSON.stringify(models));
+        const ext = join(ie.root, "images.js");
+        const images = [{ type: "image", data: replacement, mimeType: "image/gif" }];
+        writeText(ext, `
+          export default pi => pi.on("input", event => ({
+            action: "transform",
+            text: "Describe: " + event.text,
+            ${replace ? "images: " + JSON.stringify(images) : ""}
+          }));
+        `);
+        server.reset("done");
+        const rpc = new LiveRpcClient(bin, ie, ["--no-session", "-e", ext]);
+        try {
+          rpc.send({
+            id: "image",
+            type: "prompt",
+            message: "original",
+            images: [{ type: "image", mimeType: "image/png", data: original }],
+          });
+          const response = await rpc.waitForResponse("image");
+          assert(response.success === true, JSON.stringify(response));
+          await rpc.waitFor(event => event.type === "agent_settled", "image prompt settled");
+          assert(server.requests.length === 1, JSON.stringify(server.requests));
+          const message = server.requests[0].messages.find(message => message.role === "user");
+          deepStrictEqual(message?.content, [
+            { type: "text", text: "Describe: original" },
+            { type: "image_url", image_url: { url: replace
+              ? `data:image/gif;base64,${replacement}`
+              : `data:image/png;base64,${original}` } },
+          ]);
+        } finally {
+          assert(await rpc.close() === 0, rpc.stderr);
+        }
+      });
+    }
+
+    await isolated("[#19615] input transforms chain in extension order", async (ie) => {
+      for (const index of [1, 2]) {
+        writeText(join(ie.agentDir, "extensions", `transform-${index}.js`), `
+          export default pi => pi.on("input", event => ({
+            action: "transform", text: event.text + "[${index}]",
+          }));
+        `);
+      }
+      const { req } = await runMitoPrompt(bin, ie, server, [], "start");
+      deepStrictEqual(allUserText(req), "start[1][2]");
+    });
+
+    await isolated("[#19616] handled input stops the chain before later extensions", async (ie) => {
+      writeText(join(ie.agentDir, "extensions", "01-handle.js"), `
+        export default pi => pi.on("input", () => ({ action: "handled" }));
+      `);
+      writeText(join(ie.agentDir, "extensions", "02-observe.js"), `
+        import { writeFileSync } from "node:fs";
+        export default pi => {
+          writeFileSync("observer-loaded", "");
+          pi.on("input", () => writeFileSync("late-input", ""));
+        };
+      `);
+      server.reset("unexpected");
+      const result = await runMito(bin, ["-p", "--no-session", "local only"], ie);
+      assert(result.exitCode === 0, result.stderr + result.stdout);
+      assert(existsSync(join(ie.cwd, "observer-loaded")), "The later extension did not load");
+      assert(!existsSync(join(ie.cwd, "late-input")), "A later input handler ran");
+      deepStrictEqual(server.requests, []);
+    });
+
+    await isolated("[#19619] an input handler error is reported and the prompt continues", async (ie) => {
+      const ext = join(ie.root, "input-error.js");
+      writeText(ext, `
+        export default pi => pi.on("input", () => { throw new Error("input handler failed"); });
+      `);
+      server.reset("done");
+      const rpc = new LiveRpcClient(bin, ie, ["--no-session", "-e", ext]);
+      try {
+        rpc.send({ id: "input-error", type: "prompt", message: "original" });
+        const error = await rpc.waitFor(event => event.type === "extension_error", "structured input error");
+        deepStrictEqual(error, {
+          type: "extension_error", extensionPath: ext, event: "input", error: "input handler failed",
+        });
+        const response = await rpc.waitForResponse("input-error");
+        assert(response.success === true, JSON.stringify(response));
+        await rpc.waitFor(event => event.type === "agent_settled", "original prompt settled");
+        deepStrictEqual(server.requests.map(allUserText), ["original"]);
+      } finally {
+        assert(await rpc.close() === 0, rpc.stderr);
+      }
+    });
+
   } finally {
     try {
       await gitDaemon?.stop();
