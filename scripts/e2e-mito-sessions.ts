@@ -885,6 +885,21 @@ class RpcClient {
     return code;
   }
 
+  async closeWithEscalation(): Promise<number> {
+    const terminate = setTimeout(() => this.proc.kill("SIGTERM"), 5_000);
+    const kill = setTimeout(() => this.proc.kill("SIGKILL"), 7_000);
+    try {
+      this.proc.stdin.end();
+      return await this.proc.exited;
+    } finally {
+      await this.proc.exited;
+      clearTimeout(terminate);
+      clearTimeout(kill);
+      await this.readerPromise;
+      if (this.fatalError) throw this.fatalError;
+    }
+  }
+
   get stderr() {
     return this.stderrBuf;
   }
@@ -9684,6 +9699,337 @@ async function main() {
         mock.requests[0].body.model === "alt-model", "the authenticated model did not receive the prompt");
       return "the saved unauthenticated model was bypassed at startup in favor of the available provider";
     }, { settingsObj: { defaultProvider: "s9-alt", defaultModel: "alt-model" } });
+
+    // Session-store parity through the persisted transcript, RPC context, and provider requests.
+    async function withStoreRpc<T>(env: IsolatedEnv, args: string[], fn: (rpc: RpcClient) => Promise<T>) {
+      const rpc = new RpcClient(bin, [...COMMON_FLAGS, "--mode", "rpc", ...args], env);
+      try {
+        return await fn(rpc);
+      } finally {
+        assert(await rpc.closeWithEscalation() === 0, rpc.stderr);
+      }
+    }
+
+    await runScenario("[#21022] Reopening terminates an unterminated valid session record", async env => {
+      const path = restoredTranscript(env, [user("Saved question"), restoredAssistant("Saved answer")]);
+      const raw = readSession(path).raw;
+      writeFileSync(path, raw.slice(0, -1));
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        assert(Bun.deepEquals(transcriptTexts(await conversation(rpc)),
+          [["user", "Saved question"], ["assistant", "Saved answer"]]), "a valid final entry was lost");
+      });
+      assert(readFileSync(path, "utf8") === raw, "reopening must append exactly one newline");
+      return "the final entry replayed and the original bytes gained one newline";
+    });
+
+    for (const [title, storage] of [
+      ["[#21027] Continuing an empty session directory starts a deferred session", "empty"],
+      ["[#21028] Continuing a missing session directory starts a deferred session", "missing"],
+      ["[#21029] Continuing ignores a valid transcript with a non-JSONL extension", "non-jsonl"],
+      ["[#21031] Continuing opens the one valid session in the directory", "single"],
+    ] as const) {
+      await runScenario(title, async env => {
+        const dir = join(env.root, "continue-storage");
+        const savedHeader = { type: "session", version: 3, id: "saved", cwd: env.cwd, timestamp: "2025-01-01T00:00:00Z" };
+        const raw = JSON.stringify(savedHeader) + "\n";
+        let saved: string | undefined;
+        if (storage === "empty") mkdirSync(dir);
+        if (storage === "non-jsonl" || storage === "single") {
+          saved = fixture(dir, storage === "single" ? "saved.jsonl" : "saved.log", raw);
+        }
+        await withStoreRpc(env, ["--continue", "--session-dir", dir], async rpc => {
+          const state = await sessionCommand(rpc, "get_state");
+          if (storage === "single") {
+            assert(state.sessionId === savedHeader.id && state.sessionFile === saved, JSON.stringify(state));
+          } else {
+            assert(state.sessionId !== savedHeader.id && typeof state.sessionFile === "string" &&
+              dirname(state.sessionFile) === dir && !existsSync(state.sessionFile), JSON.stringify(state));
+          }
+          assert((await conversation(rpc)).length === 0, "unexpected restored messages");
+        });
+        assert(mock.requests.length === 0, "session discovery sent a provider request");
+        if (saved) assert(readFileSync(saved, "utf8") === raw, "session discovery rewrote the fixture");
+        return "continuing selected the expected session path without writing a new transcript";
+      });
+    }
+
+    await runScenario("[#21047] A session with model and thinking selections stays deferred until conversation", async env => {
+      mock.setTurns([{ text: "First answer" }]);
+      await withStoreRpc(env, ["--session-dir", env.sessionsDir], async rpc => {
+        const { sessionFile: path } = await sessionCommand(rpc, "get_state");
+        assert(typeof path === "string", String(path));
+        await sessionCommand(rpc, "set_model", { provider: "s9-oai", modelId: "reasoning-model" });
+        await sessionCommand(rpc, "set_thinking_level", { level: "high" });
+        assert(!existsSync(path), "model or thinking selection flushed the session");
+        await settledPrompt(rpc, "First question");
+        const { entries } = readSession(path);
+        assert(entries.some(row => row.type === "model_change" && row.modelId === "reasoning-model") &&
+          entries.some(row => row.type === "thinking_level_change" && row.thinkingLevel === "high") &&
+          Bun.deepEquals(entriesOfRole(entries, "user").map(entryMessageText), ["First question"]), JSON.stringify(entries));
+      });
+      return "the first prompt flushed the preceding model and thinking selections";
+    });
+
+    await runScenario("A failed assistant append preserves the last committed parent", async env => {
+      const { renameSync } = await import("node:fs");
+      const path = join(env.sessionsDir, "append-failure.jsonl");
+      const backup = path + ".backup";
+      const gate = makeGate();
+      mock.setTurns([{ text: "Unwritten answer", hold: gate.hold }, { text: "Retried answer" }]);
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        let lastUser: RpcRow;
+        try {
+          await sessionCommand(rpc, "prompt", { message: "Committed question" });
+          await rpc.waitFor(e => e.type === "message_update", "assistant stream entered");
+          const committed = readSession(path).entries;
+          lastUser = entriesOfRole(committed, "user").at(-1)!;
+          assert(entryMessageText(lastUser) === "Committed question", "user message had not been saved");
+          renameSync(path, backup);
+          mkdirSync(path);
+          gate.release();
+          await rpc.waitFor(e => e.type === "agent_settled", "failed append settled");
+          assert(rpc.transcript.some(e => e.type === "error" && String(e.error).includes("session store I/O error")),
+            JSON.stringify(rpc.transcript));
+          const current = await conversation(rpc);
+          assert(Bun.deepEquals(transcriptTexts(current), [["user", "Committed question"]]), JSON.stringify(current));
+          const { entries, leafId } = await sessionCommand(rpc, "get_entries");
+          assert(leafId === lastUser.id &&
+            Bun.deepEquals((entries as RpcRow[]).map(row => row.id), committed.map(row => row.id)),
+            "the failed assistant append changed the in-memory session entries");
+        } finally {
+          gate.release();
+          if (existsSync(backup)) {
+            rmSync(path, { recursive: true });
+            renameSync(backup, path);
+          }
+        }
+        await settledPrompt(rpc, "Retry question");
+        const rows = readSession(path).entries;
+        const nextUser = entriesOfRole(rows, "user").at(-1)!;
+        assert(nextUser.parentId === lastUser!.id && entriesOfRole(rows, "assistant").length === 1 &&
+          entryMessageText(rows.at(-1)!) === "Retried answer", JSON.stringify(rows));
+      });
+      return "the failed assistant record stayed out of memory and the retry attached to the committed question";
+    });
+
+    await runScenario("A failed first write leaves setup state available for retry", async env => {
+      const path = join(env.sessionsDir, "create-failure.jsonl");
+      const competing = JSON.stringify({ type: "session", version: 3, id: "competing", cwd: env.cwd, timestamp: "2025-01-01T00:00:00Z" }) + "\n";
+      mock.setTurns([{ text: "Retried answer" }]);
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        await sessionCommand(rpc, "set_model", { provider: "s9-oai", modelId: "reasoning-model" });
+        const setup = await sessionCommand(rpc, "get_entries");
+        assert(!existsSync(path), "the model change flushed the new file");
+        writeFileSync(path, competing);
+        await sessionCommand(rpc, "prompt", { message: "Unwritten question" });
+        await rpc.waitFor(e => e.type === "agent_settled", "failed first append settled");
+        assert(rpc.transcript.some(e => e.type === "error" && String(e.error).includes("session store I/O error")) &&
+          mock.requests.length === 0 && readFileSync(path, "utf8") === competing, "the first flush overwrote an existing file or ran the model");
+        assert((await conversation(rpc)).length === 0, "a failed user append entered context");
+        const afterFailure = await sessionCommand(rpc, "get_entries");
+        assert(Bun.deepEquals(afterFailure, setup), "the failed first write changed the setup entries");
+        rmSync(path);
+        await settledPrompt(rpc, "Retried question");
+        const { header, entries } = readSession(path);
+        assert(header.id !== "competing" &&
+          entries.some(row => row.type === "model_change" && row.modelId === "reasoning-model") &&
+          Bun.deepEquals(entriesOfRole(entries, "user").map(entryMessageText), ["Retried question"]), JSON.stringify(entries));
+      });
+      return "exclusive creation preserved the competing file and the successful retry flushed the original setup";
+    });
+
+    await runScenario("Opening a version-one transcript assigns IDs and reconstructs its parent chain", async env => {
+      const path = fixture(env.sessionsDir, "version-one.jsonl", [
+        { type: "session", version: 1, id: "legacy", cwd: env.cwd, timestamp: "2025-01-01T00:00:00Z" },
+        { ...user("Original question"), timestamp: "2025-01-01T00:00:01Z" },
+        { ...restoredAssistant("Original answer"), timestamp: "2025-01-01T00:00:02Z" },
+      ].map(row => JSON.stringify(row)).join("\n") + "\n");
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        assert(Bun.deepEquals(transcriptTexts(await conversation(rpc)),
+          [["user", "Original question"], ["assistant", "Original answer"]]), "migration lost conversation history");
+      });
+      const { header, entries: [first, second] } = readSession(path);
+      assert(header.version === 3 && typeof first.id === "string" && first.id.length > 0 &&
+        typeof second.id === "string" && second.id.length > 0 &&
+        first.id !== second.id && first.parentId === null && second.parentId === first.id, readSession(path).raw);
+      return "migration saved two distinct IDs and linked the response to its question";
+    });
+
+    await runScenario("[#21076] Reopening a migrated transcript preserves its bytes and entry IDs", async env => {
+      const path = restoredTranscript(env, [user("Saved question"), restoredAssistant("Saved answer")]);
+      const { header, entries } = readSession(path);
+      writeFileSync(path, JSON.stringify({ ...header, version: 2 }) + "\n" +
+        entries.map(row => JSON.stringify(row)).join("\n") + "\n");
+      await withStoreRpc(env, ["--session", path], rpc => sessionCommand(rpc, "get_state"));
+      const migrated = readSession(path);
+      const links = (rows: RpcRow[]) => rows.map(row => [row.id, row.parentId]);
+      assert(migrated.header.version === 3 && Bun.deepEquals(links(migrated.entries), links(entries)), migrated.raw);
+      await withStoreRpc(env, ["--session", path], rpc => sessionCommand(rpc, "get_state"));
+      assert(readFileSync(path, "utf8") === migrated.raw, "a second reopen rewrote migrated history");
+      return "the first reopen migrated the header and the second preserved the file byte for byte";
+    });
+
+    await runScenario("A session rename persists a single-line display name", async env => {
+      const path = restoredTranscript(env, [user("Question"), restoredAssistant("Answer")]);
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        await sessionCommand(rpc, "set_session_name", { name: "  Sprint\r\n\nReview\rNotes  " });
+        const { entries } = await sessionCommand(rpc, "get_entries");
+        const info = (entries as RpcRow[]).at(-1);
+        assert(info?.type === "session_info" && info.name === "Sprint Review Notes", JSON.stringify(info));
+      });
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        const state = await sessionCommand(rpc, "get_state");
+        assert(state.sessionName === "Sprint Review Notes", JSON.stringify(state));
+      });
+      assert(readSession(path).entries.at(-1)?.name === "Sprint Review Notes", "session_name diverged on disk");
+      return "the recorded name collapsed consecutive line breaks and round-tripped across reopen";
+    });
+
+    await runScenario("Reopen uses the latest compaction on the active path", async env => {
+      const path = restoredTranscript(env, [
+        user("Discarded start"), restoredAssistant("Discarded answer"),
+        { type: "compaction", summary: "Superseded summary", firstKeptEntryId: "e3", tokensBefore: 100 },
+        user("Retained question"), restoredAssistant("Retained answer"),
+        { type: "compaction", summary: "Current summary", firstKeptEntryId: "e4", tokensBefore: 200 },
+      ]);
+      mock.setTurns([{ text: "New answer" }]);
+      await withStoreRpc(env, ["--session", path], rpc => settledPrompt(rpc, "Continue"));
+      const wire = requestMessagesJson(mock.requests[0]);
+      assert(wire.includes("Current summary") && wire.includes("Retained question") && wire.includes("Retained answer") &&
+        !wire.includes("Superseded summary") && !wire.includes("Discarded start") && !wire.includes("Discarded answer"), wire);
+      return "only the newest summary and its kept conversation reached the model";
+    });
+
+    await runScenario("Reopen retains thinking settings from before compaction", async env => {
+      const path = restoredTranscript(env, [
+        { type: "model_change", provider: "s9-oai", modelId: "reasoning-model" },
+        user("Old question"), { type: "thinking_level_change", thinkingLevel: "high" }, restoredAssistant("Old answer"),
+        user("Kept question"), { type: "compaction", summary: "Old conversation summary", firstKeptEntryId: "e5", tokensBefore: 100 },
+      ]);
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        const state = await sessionCommand(rpc, "get_state");
+        assert(state.thinkingLevel === "high" && (state.model as RpcRow).id === "reasoning-model", JSON.stringify(state));
+        const texts = JSON.stringify(await conversation(rpc));
+        assert(texts.includes("Old conversation summary") && texts.includes("Kept question") &&
+          !texts.includes("Old question") && !texts.includes("Old answer"), texts);
+      });
+      return "the active context was compacted and the older model and thinking selections restored";
+    });
+
+    await runScenario("[#21002] Reopen ends the ancestry walk at a missing parent", async env => {
+      const path = restoredTranscript(env, [
+        user("Unrelated question"), { ...restoredAssistant("Orphaned answer"), parentId: "missing" },
+      ]);
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        assert(Bun.deepEquals(transcriptTexts(await conversation(rpc)), [["assistant", "Orphaned answer"]]),
+          "the missing parent pulled an unrelated root into context");
+      });
+      return "an orphaned assistant entry replayed without the unrelated question";
+    });
+
+    await runScenario("[#21060] Label entries stay outside the model context", async env => {
+      const path = restoredTranscript(env, [user("Bookmarked question"), label("e1", "Private bookmark")]);
+      mock.setTurns([{ text: "Answer" }]);
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        const data = await sessionCommand(rpc, "get_entries");
+        assert((data.entries as RpcRow[]).some(row => row.type === "label" && row.label === "Private bookmark"),
+          JSON.stringify(data));
+        const messages = await conversation(rpc);
+        assert(Bun.deepEquals(transcriptTexts(messages), [["user", "Bookmarked question"]]), JSON.stringify(messages));
+        await settledPrompt(rpc, "Next question");
+      });
+      const wire = requestMessagesJson(mock.requests[0]);
+      assert(wire.includes("Bookmarked question") && !wire.includes("Private bookmark"), wire);
+      return "RPC exposed the saved label and the provider received only conversation content";
+    });
+
+    await runScenario("[#21104] Reopen projects only the active branch into the next provider request", async env => {
+      const path = restoredTranscript(env, [
+        user("Root question"), restoredAssistant("Root answer"),
+        user("Other branch question"), restoredAssistant("Other branch answer"),
+        { ...user("Active branch question"), parentId: "e2" }, restoredAssistant("Active branch answer"),
+      ]);
+      mock.setTurns([{ text: "New answer" }]);
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        const messages = await conversation(rpc);
+        assert(Bun.deepEquals(transcriptTexts(messages), [
+          ["user", "Root question"], ["assistant", "Root answer"],
+          ["user", "Active branch question"], ["assistant", "Active branch answer"],
+        ]), JSON.stringify(messages));
+        await settledPrompt(rpc, "Next question");
+      });
+      const request = mock.requests[0];
+      assert(Bun.deepEquals(requestUserTexts(request), ["Root question", "Active branch question", "Next question"]) &&
+        requestMessagesJson(request).includes("Active branch answer") &&
+        !requestMessagesJson(request).includes("Other branch"), requestMessagesJson(request));
+      return "the provider saw the root and active branch while the sibling stayed in the saved tree";
+    });
+
+    await runScenario("[#19365] Compaction records files touched by nested tool calls", async env => {
+      const call = { type: "toolCall", id: "codemode-1", name: "codemode", arguments: {} };
+      const toolAssistant = restoredAssistant("");
+      const path = restoredTranscript(env, [
+        user("Inspect and update the files"),
+        { ...toolAssistant, message: { ...toolAssistant.message, content: [call], stopReason: "toolUse" } },
+        { type: "message", message: {
+          role: "toolResult", toolCallId: call.id, toolName: call.name, isError: false, timestamp: 3,
+          content: [{ type: "text", text: "Nested operation completed" }],
+          nestedCalls: { complete: false, calls: [
+            { id: "codemode-1/1", name: "read", arguments: { path: "a.ts" }, status: "ok" },
+            { id: "codemode-1/2", name: "edit", arguments: { path: "b.ts", edits: [] }, status: "ok" },
+            { id: "codemode-1/3", name: "write", argumentsBytes: 40_000, status: "ok" },
+            { id: "codemode-1/4", name: "read", arguments: { path: " report.txt " }, status: "ok" },
+            { id: "codemode-1/5", name: "edit", arguments: { path: "   " }, status: "ok" },
+          ] },
+        } },
+        restoredAssistant("Update complete"),
+        user("Latest question"), restoredAssistant("Latest answer"),
+      ]);
+      mock.setTurns([{ text: "Work summary" }]);
+      const summary = "Work summary\n\n<read-files>\n report.txt \na.ts\n</read-files>\n\n<modified-files>\n   \nb.ts\n</modified-files>";
+      const details = { readFiles: [" report.txt ", "a.ts"], modifiedFiles: ["   ", "b.ts"] };
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        const response = await sessionCommand(rpc, "compact", { keepTail: 2 });
+        assert(response.summary === summary, JSON.stringify(response));
+      });
+      const saved = compactions(readSession(path).entries).at(-1);
+      assert(saved?.summary === summary && Bun.deepEquals(saved.details, details), JSON.stringify(saved));
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        const data = await sessionCommand(rpc, "get_entries");
+        const reopened = compactions(data.entries as RpcRow[]).at(-1);
+        assert(Bun.deepEquals(reopened?.details, details), JSON.stringify(reopened));
+      });
+      return "the summary and JSONL details retained the read and edit paths and skipped the omitted arguments";
+    });
+
+    await runScenario("Aborting manual compaction leaves the session ready for another prompt", async env => {
+      const path = restoredTranscript(env, [
+        user("First question"), restoredAssistant("First answer"),
+        user("Second question"), restoredAssistant("Second answer"),
+        user("Recent question"), restoredAssistant("Recent answer"),
+      ]);
+      const gate = makeGate();
+      mock.setTurns([{ text: "Incomplete summary", hold: gate.hold }, { text: "Continued" }]);
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        try {
+          await sessionCommand(rpc, "prompt", { message: "/compact" });
+          await rpc.waitFor(e => e.type === "compaction_start" && e.reason === "manual", "manual compaction started");
+          await waitUntil(() => mock.requests.length === 1, 15_000, "held summary request");
+          await sessionCommand(rpc, "abort");
+          const end = await rpc.waitFor(e => e.type === "compaction_end", "manual compaction cancelled");
+          assert(end.reason === "manual" && end.aborted === true, JSON.stringify(end));
+          await rpc.waitFor(e => e.type === "agent_settled", "compaction settled");
+        } finally {
+          gate.release();
+        }
+        const state = await sessionCommand(rpc, "get_state");
+        assert(state.isStreaming === false && state.isCompacting === false, JSON.stringify(state));
+        await settledPrompt(rpc, "Continue after cancellation");
+      });
+      const rows = readSession(path).entries;
+      assert(compactions(rows).length === 0 && entryMessageText(rows.at(-1)!) === "Continued", JSON.stringify(rows));
+      return "abort settled the held manual compaction without saving a summary, and the next prompt completed";
+    });
 
   } finally {
     mock.stop();

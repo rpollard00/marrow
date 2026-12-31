@@ -1,5 +1,5 @@
 /// Tree-structured JSONL v3 SessionStore (all 11 upstream entry types + lossless Unknown),
-/// deferred file creation, `Fs.truncate` rollback on write failure, and compaction-aware
+/// deferred file creation, write rollback with atomic recovery, and compaction-aware
 /// branch context reconstruction.
 namespace marrow.mito_core
 
@@ -68,6 +68,7 @@ pub struct SessionEntry {
     pub nested_calls_complete: bool = false
     /// Usage attached to tool-result and compaction entries in imported session logs.
     pub recorded_usage: Option<marrow.mito_ai.Usage> = .None
+    pub compaction_details_json: str = ""
 }
 
 @derive(Eq, Show)
@@ -335,6 +336,9 @@ pub fn encode_entry_line(e: SessionEntry) -> str {
                 w.field_u64("tokensBefore", tokens_before)
                 if from_hook { w.field_bool("fromHook", true) }
                 if e.recorded_usage is .Some(u) { write_usage(mut w, u) }
+                if !e.compaction_details_json.is_empty() {
+                    write_raw_or_empty(mut w, "details", e.compaction_details_json)
+                }
             }
             .BranchSummary { from_id, summary, from_hook, usage } => {
                 w.field_str("type", "branch_summary")
@@ -868,8 +872,14 @@ priv fn parse_entry_line_with_version(line: str, line_no: u64, header_version: u
     let nested_calls_complete = false
     let parsed_nested: Vec<NestedToolCall> = []
     let recorded_usage: Option<marrow.mito_ai.Usage> = .None
-    if payload is .Compaction { .. } && j_field(cur, "usage") is .Some(uv) && j_kind(uv) == .Object {
-        recorded_usage = .Some(parse_usage_obj(uv))
+    let compaction_details_json = ""
+    if payload is .Compaction { .. } {
+        if j_field(cur, "usage") is .Some(uv) && j_kind(uv) == .Object {
+            recorded_usage = .Some(parse_usage_obj(uv))
+        }
+        if j_field(cur, "details") is .Some(dv) {
+            compaction_details_json = cs_raw_str(dv)
+        }
     }
     if is_message_entry {
         if j_field(cur, "message") is .Some(mv) && j_kind(mv) == .Object {
@@ -909,7 +919,10 @@ priv fn parse_entry_line_with_version(line: str, line_no: u64, header_version: u
         }
     }
 
-    SessionEntry { id, parent_id, timestamp, payload, nested_calls: parsed_nested, nested_calls_complete, recorded_usage }
+    SessionEntry {
+        id, parent_id, timestamp, payload, nested_calls: parsed_nested, nested_calls_complete,
+        recorded_usage, compaction_details_json,
+    }
 }
 
 // ============================================================================
@@ -923,7 +936,8 @@ pub struct SessionStore {
     pub file_path: Option<str> = .None
     pub flushed: bool = false
     pub next_seq: u64 = 1u64
-
+    // A failed rollback can leave bytes beyond the committed in-memory entries.
+    pub dirty_on_disk: bool = false
 }
 
 pub fn SessionStore.in_memory(id: str, cwd: str, timestamp: str) -> SessionStore {
@@ -1001,11 +1015,11 @@ priv fn open_file_read_only(path: str) -> SessionStore needs { std.sys.Fs } fail
     open_file_impl(path, false, false, .Some(HEADER_SCAN_LIMIT_BYTES))?
 }
 
-priv fn write_store_atomic(
-    path: str,
+priv fn encode_store_lines(
     header: SessionHeader,
-    entries: Vec<SessionEntry>
-) -> () needs { std.sys.Fs } fails { StoreError } {
+    entries: Vec<SessionEntry>,
+    pending_line: str,
+) -> std.bytes.Bytes {
     let buf = std.bytes.Bytes.new()
     buf.push_str(encode_header_line(header))
     buf.push_byte(10u8)
@@ -1013,6 +1027,17 @@ priv fn write_store_atomic(
         buf.push_str(encode_entry_line(e))
         buf.push_byte(10u8)
     }
+    buf.push_str(pending_line)
+    buf
+}
+
+priv fn write_store_atomic(
+    path: str,
+    header: SessionHeader,
+    entries: Vec<SessionEntry>,
+    pending_line: str = "",
+) -> () needs { std.sys.Fs } fails { StoreError } {
+    let buf = encode_store_lines(header, entries, pending_line)
     let wrote = try std.sys.Fs.write_durable(path, buf.view_of(), .Stable)
     if wrote.is_err() {
         fail .Io { detail: "failed to persist session file $path" }
@@ -1106,6 +1131,7 @@ priv fn open_file_impl(
     } else {
         .Some(entries[entries.len() - 1u64].id.clone())
     }
+    let dirty_on_disk = false
     if persist_migration && migrated {
         write_store_atomic(path, hdr, entries)?
     } else if repair_tail {
@@ -1127,7 +1153,7 @@ priv fn open_file_impl(
         } else if text.len() > 0u64 && text.byte(text.len() - 1u64) != 10u8 {
             // Match upstream session-manager behavior: repair a missing trailing newline by
             // appending one (never rewriting or destroying existing history), propagating errors.
-            append_line_atomic(path, "\n")?
+            append_line_atomic(path, std.bytes.of_str("\n"), mut dirty_on_disk)?
         }
     }
     let next_seq = compute_next_seq(entries)
@@ -1154,25 +1180,39 @@ priv fn should_trigger_flush(payload: EntryPayload) -> bool {
     false
 }
 
-priv fn append_line_atomic(path: str, data: str) -> () needs { std.sys.Fs } fails { StoreError } {
+priv fn append_line_atomic(path: str, bytes: [u8], mut dirty_on_disk: bool, create_new: bool = false) -> ()
+    needs { std.sys.Fs }
+    fails { StoreError }
+{
     if (try std.path.parent_in(std.path.host_flavor(), path)) is .Ok(parent_dir) && !parent_dir.is_empty() {
         let _ = (try std.sys.Fs.make_dir_all(parent_dir)).ok()
     }
-    let .Ok(fd) = try std.sys.Fs.open(path, .Append) else {
+    let mode = if create_new { std.sys.OpenHow.CreateNew } else { std.sys.OpenHow.Append }
+    let .Ok(fd) = try std.sys.Fs.open(path, mode) else {
         fail .Io { detail: "failed to open session file $path" }
     }
     defer { let _ = (try std.sys.Fs.close(move fd)).ok() }
     let prev_size_opt = (try std.sys.Fs.size(fd)).ok()
-    let bytes = std.bytes.of_str(data)
-    match try std.sys.Fs.write_all(fd, bytes.view_of()) {
+    match try std.sys.Fs.write_all(fd, bytes) {
         .Ok(()) => ()
         .Err(_) => {
+            if create_new {
+                if (try std.sys.Fs.remove(path)).is_ok() {
+                    fail .Io { detail: "failed to write new session file $path; removed incomplete file" }
+                }
+                dirty_on_disk = true
+                fail .Io { detail: "failed to write new session file $path; could not remove incomplete file" }
+            }
             if prev_size_opt is .Some(prev_size) {
                 match try std.sys.Fs.truncate(fd, prev_size) {
                     .Ok(()) => fail .Io { detail: "write failed on session file $path; rolled back" }
-                    .Err(_) => fail .Io { detail: "write failed on session file $path; rollback truncate failed (partial trailing line may remain)" }
+                    .Err(_) => {
+                        dirty_on_disk = true
+                        fail .Io { detail: "write failed on session file $path; rollback truncate failed (partial trailing line may remain)" }
+                    }
                 }
             }
+            dirty_on_disk = true
             fail .Io { detail: "write failed on session file $path" }
         }
     }
@@ -1206,7 +1246,8 @@ priv fn append_recorded_entry(
     timestamp: str,
     payload: EntryPayload,
     parent_id: Option<str>,
-    recorded_usage: Option<marrow.mito_ai.Usage>
+    recorded_usage: Option<marrow.mito_ai.Usage>,
+    compaction_details_json: str = ""
 ) -> str needs { std.sys.Fs } fails { StoreError } {
     let seq = next_unused_seq(store.entries, store.next_seq)
     let id = "e$seq"
@@ -1214,31 +1255,29 @@ priv fn append_recorded_entry(
         id: id.clone(),
         parent_id: parent_id.clone(),
         timestamp: timestamp.clone(),
-        payload: payload.clone(),
+        payload: match payload {
+            .SessionInfo { name: .Some(name) } => .SessionInfo { name: .Some(sanitize_session_name(name)) }
+            _ => payload.clone()
+        },
         recorded_usage,
+        compaction_details_json: compaction_details_json.clone(),
     }
     let trigger = should_trigger_flush(payload)
 
     // Persist FIRST; mutate in-memory state only after the disk write succeeds so a failed
     // write never leaves an entry (or dangling leaf pointer) that was never append-logged.
-    if store.file_path is .Some(path) {
-        if !store.flushed && trigger {
-            let buf = std.bytes.Bytes.new()
-            buf.push_str(encode_header_line(store.header))
-            buf.push_byte(10u8)
-            for e in store.entries {
-                buf.push_str(encode_entry_line(e))
-                buf.push_byte(10u8)
-            }
-            buf.push_str(encode_entry_line(entry))
-            buf.push_byte(10u8)
-            let text = (try std.text.from_utf8_slice(buf.view_of())).ok() ?? ""
-            append_line_atomic(path, text)?
-            store.flushed = true
-        } else if store.flushed {
-            let line = encode_entry_line(entry)
-            append_line_atomic(path, "$line\n")?
+    if store.file_path is .Some(path) && (store.flushed || trigger) {
+        let line = "${encode_entry_line(entry)}\n"
+        if store.dirty_on_disk {
+            write_store_atomic(path, store.header, store.entries, line)?
+            store.dirty_on_disk = false
+        } else if !store.flushed {
+            let buf = encode_store_lines(store.header, store.entries, line)
+            append_line_atomic(path, buf.view_of(), mut store.dirty_on_disk, true)?
+        } else {
+            append_line_atomic(path, std.bytes.of_str(line), mut store.dirty_on_disk)?
         }
+        store.flushed = true
     }
     store.next_seq = if seq < U64_MAX_MINUS_ONE { seq + 1u64 } else { 1u64 }
     store.entries.push(entry)
@@ -3719,12 +3758,37 @@ pub struct FileOperationTracker {
     pub modified_files: Vec<str> = []
 }
 
+priv fn encode_compaction_file_details(ops: FileOperationTracker) -> str {
+    let writer = std.json.Writer.new()
+    writer.object { mut w =>
+        w.field_array("readFiles") { mut w =>
+            for path in ops.read_files { w.str(path) }
+        }
+        w.field_array("modifiedFiles") { mut w =>
+            for path in ops.modified_files { w.str(path) }
+        }
+    }
+    writer.finish()
+}
+
+priv fn append_compaction_file_sections(summary: str, ops: FileOperationTracker) -> str {
+    let result = summary.clone()
+    if !ops.read_files.is_empty() {
+        let paths = std.text.join(ops.read_files, "\n")
+        result.push("\n\n<read-files>\n$paths\n</read-files>")
+    }
+    if !ops.modified_files.is_empty() {
+        let paths = std.text.join(ops.modified_files, "\n")
+        result.push("\n\n<modified-files>\n$paths\n</modified-files>")
+    }
+    result
+}
+
 priv fn extract_json_path_field(args_json: str) -> Option<str> {
     let cur = std.json.Cursor.new(std.bytes.of_str(args_json).view_of())
     let p_cur = (try cur.field("path")).ok() ?? return .None
-    let s = (try p_cur.as_str()).ok() ?? return .None
-    let trimmed = s.trim()
-    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+    let path = (try p_cur.as_str()).ok() ?? return .None
+    if path.is_empty() { .None } else { .Some(path) }
 }
 
 priv fn push_unique_str(mut xs: Vec<str>, val: str) -> () {
@@ -3734,12 +3798,34 @@ priv fn push_unique_str(mut xs: Vec<str>, val: str) -> () {
     xs.push(val.clone())
 }
 
+priv fn merge_compaction_paths(mut paths: Vec<str>, details: std.json.Cursor, key: str) -> () {
+    let .Some(items) = j_field(details, key) else { return }
+    if j_kind(items) != .Array { return }
+    while ((try items.next_elem()).ok() ?? .None) is .Some(item) {
+        if j_str(item) is .Some(path) { push_unique_str(mut paths, path) }
+    }
+}
+
+priv fn latest_compaction_file_ops(entries: Vec<SessionEntry>) -> Vec<SessionEntry> {
+    let i = entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        if entries[i].payload is .Compaction { .. } { return [entries[i].clone()] }
+    }
+    []
+}
+
 /// Tracks sorted unique file paths read (`read`) and modified (`write`, `edit`) across tool calls,
 /// including nested calls recorded on tool results (`compaction-nested-calls.test.ts`).
 pub fn extract_file_operations(entries: Vec<SessionEntry>) -> FileOperationTracker {
     let reads: Vec<str> = []
     let mods: Vec<str> = []
     for e in entries {
+        if e.payload is .Compaction { from_hook: false, .. } && !e.compaction_details_json.is_empty() {
+            let details = std.json.Cursor.new(std.bytes.of_str(e.compaction_details_json).view_of())
+            merge_compaction_paths(mut reads, details, "readFiles")
+            merge_compaction_paths(mut mods, details, "modifiedFiles")
+        }
         if e.payload is .Message { message: .Assistant { msg } } {
             for b in msg.content {
                 if b is .ToolCall { name, arguments_json, .. } {
@@ -4038,7 +4124,7 @@ pub fn prepare_compaction(
         return .None
     }
 
-    let file_ops_input: Vec<SessionEntry> = []
+    let file_ops_input = latest_compaction_file_ops(entries)
     for e in to_summarize { file_ops_input.push(e.clone()) }
     for e in turn_prefix { file_ops_input.push(e.clone()) }
 
@@ -4128,6 +4214,7 @@ pub fn SessionStore.new_session(
     store.entries = []
     store.leaf_id = .None
     store.flushed = false
+    store.dirty_on_disk = false
     store.next_seq = 1u64
     new_id
 }
@@ -4177,6 +4264,7 @@ pub fn SessionStore.branch_session(
     store.entries = kept
     store.leaf_id = if store.entries.is_empty() { .None } else { .Some(store.entries[store.entries.len() - 1u64].id.clone()) }
     store.flushed = false
+    store.dirty_on_disk = false
     store.next_seq = store.entries.len() + 1u64
     new_id
 }
