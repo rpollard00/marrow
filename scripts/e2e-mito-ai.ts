@@ -1250,6 +1250,28 @@ function createIsolatedEnv(
   };
 }
 
+type MitoChild = Pick<Bun.Subprocess, "exited" | "exitCode" | "signalCode" | "kill">;
+
+async function childExitWithin(child: MitoChild, timeoutMs: number): Promise<number | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      child.exited,
+      new Promise<undefined>(resolve => { timer = setTimeout(resolve, timeoutMs); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function reapChild(child: MitoChild): Promise<number> {
+  if (child.exitCode === null && child.signalCode === null) {
+    child.kill("SIGTERM");
+    if (await childExitWithin(child, 500) === undefined) child.kill("SIGKILL");
+  }
+  return await child.exited;
+}
+
 async function runMito(
   bin: string,
   args: string[],
@@ -1264,25 +1286,23 @@ async function runMito(
     stdout: "pipe",
     stderr: "pipe",
   });
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    try {
-      proc.kill("SIGKILL");
-    } catch {
-      // ignore
+  try {
+    const [code, stdout, stderr] = await Promise.all([
+      (async () => {
+        const code = await childExitWithin(proc, timeoutMs);
+        if (code === undefined) await reapChild(proc);
+        return code;
+      })(),
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+    ]);
+    if (code === undefined) {
+      throw new Error(`mito timed out after ${timeoutMs}ms: ${args.join(" ")}\nstdout=${stdout}\nstderr=${stderr}`);
     }
-  }, timeoutMs);
-  const [stdout, stderr, code] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  clearTimeout(timer);
-  if (timedOut) {
-    throw new Error(`mito timed out after ${timeoutMs}ms: ${args.join(" ")}\nstdout=${stdout}\nstderr=${stderr}`);
+    return { code, stdout, stderr };
+  } finally {
+    await reapChild(proc);
   }
-  return { code, stdout, stderr };
 }
 
 const BASE_FLAGS = [
@@ -1548,17 +1568,14 @@ class RpcClient {
     } catch {
       // ignore
     }
-    const timer = setTimeout(() => {
-      try {
-        this.proc.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
-    }, 5_000);
-    const code = await this.proc.exited;
-    clearTimeout(timer);
-    await Promise.race([this.readerPromise, Bun.sleep(200)]);
-    return code;
+    try {
+      const code = await childExitWithin(this.proc, 5_000);
+      if (code !== undefined) return code;
+      return await reapChild(this.proc);
+    } finally {
+      await this.proc.exited;
+      await Promise.race([this.readerPromise, Bun.sleep(200)]);
+    }
   }
 
   get stderr() {
@@ -1848,13 +1865,6 @@ async function main() {
       proc,
       terminal,
       raw: () => raw,
-      kill: () => {
-        try {
-          proc.kill(9);
-        } catch {
-          // already exited
-        }
-      },
       close: () => {
         try {
           terminal.close();
@@ -1863,6 +1873,13 @@ async function main() {
         }
       },
     };
+  };
+  const disposePty = async (pty: ReturnType<typeof startPty>) => {
+    try {
+      await reapChild(pty.proc);
+    } finally {
+      pty.close();
+    }
   };
   const waitPtyText = async (pty: { raw: () => string }, needle: string, timeoutMs = 8000) => {
     const deadline = Date.now() + timeoutMs;
@@ -1873,10 +1890,9 @@ async function main() {
     throw new Error(`Timed out waiting for PTY text ${JSON.stringify(needle)}; tail=${pty.raw().slice(-1200)}`);
   };
   const waitPtyExit = async (pty: ReturnType<typeof startPty>, timeoutMs = 12000) => {
-    const res = await Promise.race([pty.proc.exited, Bun.sleep(timeoutMs).then(() => -999)]);
-    if (res === -999) {
-      pty.kill();
-      pty.close();
+    const res = await childExitWithin(pty.proc, timeoutMs);
+    if (res === undefined) {
+      await disposePty(pty);
       throw new Error(`Timed out waiting for PTY exit; tail=${pty.raw().slice(-1200)}`);
     }
     await Bun.sleep(50);
@@ -1911,8 +1927,7 @@ async function main() {
       assert(redirectRaw, `missing redirect_uri/callback_url in login URL: ${authUrl.toString()}`);
       return { pty, authUrl, redirectUrl: new URL(redirectRaw), state };
     } catch (err) {
-      pty.kill();
-      pty.close();
+      await disposePty(pty);
       throw err;
     }
   };
@@ -6174,10 +6189,7 @@ async function main() {
       } finally {
         if (spare && !spare.destroyed) spare.destroy();
         for (const login of [first, second]) {
-          if (login && login.pty.proc.exitCode === null) {
-            login.pty.kill();
-            login.pty.close();
-          }
+          if (login) await disposePty(login.pty);
         }
       }
     });
@@ -6195,10 +6207,7 @@ async function main() {
           "timed out login persisted OAuth credentials");
         return "callback wait timed out without persisting credentials";
       } finally {
-        if (login && login.pty.proc.exitCode === null) {
-          login.pty.kill();
-          login.pty.close();
-        }
+        if (login) await disposePty(login.pty);
       }
     });
 
@@ -6210,10 +6219,7 @@ async function main() {
         const code = await waitPtyExit(pty);
         assert(code === 0, `OpenAI API-key login failed exit=${code} out=${pty.raw().slice(-800)}`);
       } finally {
-        if (pty.proc.exitCode === null) {
-          pty.kill();
-          pty.close();
-        }
+        await disposePty(pty);
       }
       const stored = JSON.parse(readFileSync(join(env.agentDir, "auth.json"), "utf8"));
       assert(stored.openai?.type === "api_key" && stored.openai?.key === "sk-openai-login-key", JSON.stringify(stored));
@@ -6236,10 +6242,7 @@ async function main() {
         assert(code === 0 && login.pty.raw().includes("Logged in to OpenAI"),
           `OpenAI OAuth login exit=${code} out=${login.pty.raw().slice(-800)}`);
       } finally {
-        if (login && login.pty.proc.exitCode === null) {
-          login.pty.kill();
-          login.pty.close();
-        }
+        if (login) await disposePty(login.pty);
       }
       const stored = JSON.parse(readFileSync(join(env.agentDir, "auth.json"), "utf8"));
       assert(stored.openai?.type === "oauth" && stored.openai?.access === "oauth-live-access" &&
@@ -6390,9 +6393,7 @@ async function main() {
       } finally {
         spare?.destroy();
         for (const { pty } of logins) {
-          if (pty.proc.exitCode === null) pty.kill();
-          pty.close();
-          await pty.proc.exited;
+          await disposePty(pty);
         }
       }
     });
@@ -6518,9 +6519,7 @@ async function main() {
         assert(mode === 0o600, `auth.json mode is ${mode.toString(8)}`);
         return "the newly written auth.json has mode 0600";
       } finally {
-        if (pty.proc.exitCode === null) pty.kill();
-        pty.close();
-        await pty.proc.exited;
+        await disposePty(pty);
       }
     }, routed("openai"));
 
@@ -6693,6 +6692,431 @@ async function main() {
         res.stderr || res.stdout);
       assert(!existsSync(projectDir), "startup created a project configuration directory");
       return "the prompt completed without creating .pi in the workspace";
+    });
+
+    await runScenario("[#20093] A custom chat model inherits the built-in provider API and URL", async (env) => {
+      env.env.OPENROUTER_API_KEY = "routing-key";
+      writeFileSync(env.modelsJsonPath, JSON.stringify({ providers: { openrouter: {
+        models: [{ id: "local/inherited-model", name: "Inherited model", reasoning: true, input: ["text"] }],
+      } } }));
+      const rpc = new RpcClient(bin, [...BASE_FLAGS, "--mode", "rpc", "--provider", "openrouter",
+        "--model", "local/inherited-model"], env);
+      try {
+        rpc.send({ id: "state", type: "get_state" });
+        const response = await rpc.waitForResponse("state");
+        const model = (response.data as { model: Record<string, unknown> })?.model;
+        assert(response.success && model?.provider === "openrouter" && model.id === "local/inherited-model" &&
+          model.api === "openai-completions" && model.baseUrl === "https://openrouter.ai/api/v1", JSON.stringify(response));
+      } finally {
+        await rpc.close();
+      }
+      return "RPC returned the inherited API and URL for the selected custom model";
+    });
+
+    await runScenario("A same-ID replacement keeps the built-in model's Responses API", async (env) => {
+      writeFileSync(env.modelsJsonPath, JSON.stringify({ providers: { "github-copilot": {
+        apiKey: "local-copilot-key", baseUrl: mock.origin + "/v1",
+        models: [{ id: "gpt-5.4", name: "Local replacement" }],
+      } } }));
+      mock.setTurns([{ text: "replacement answer" }]);
+      const res = await runMito(bin, modelArgs("github-copilot", "gpt-5.4", ["--print", "Use the replacement"]), env);
+      assert(res.code === 0 && res.stdout.includes("replacement answer"), res.stderr || res.stdout);
+      assert(mock.requests.length === 1 && mock.requests[0].path === "/v1/responses" &&
+        mock.requests[0].body.model === "gpt-5.4", JSON.stringify(mock.requests));
+      return "the replacement used the original model's Responses API at the configured endpoint";
+    });
+
+    const runModelTool = async (env: IsolatedEnv, provider: Record<string, unknown>, code: string, turns: MockTurn[] = []) => {
+      writeFileSync(env.modelsJsonPath, JSON.stringify({ providers: {
+        ...defaultModelsConfig(mock.origin).providers, studio: provider,
+      } }));
+      mock.setTurns([
+        { toolCalls: [{ id: "model_probe", name: "codemode", arguments: { code } }] },
+        ...turns, { text: "model probe complete" },
+      ]);
+      const res = await runMito(bin, chatArgs("Run the model probe", ["--tools", "codemode"]), env);
+      const tool = toolExecutions(parseJsonLines(res.stdout)).ends.get("model_probe");
+      assert(res.code === 0 && tool && !tool.isError, res.stderr || res.stdout);
+      const json = tool.text.split("\n").find(line => line.startsWith("{"));
+      assert(json, tool.text);
+      return JSON.parse(json);
+    };
+
+    const runImage = async (env: IsolatedEnv, api: string, path: string, response: unknown) => {
+      const result = await runModelTool(env, {
+        baseUrl: mock.origin + "/studio/v1", apiKey: "studio-key",
+        models: [{ type: "image", id: "image-model", api, cost: { input: 10, output: 10 } }],
+      }, `
+        const model = await models.getModelOfType("image", "studio", "image-model");
+        const result = await models.generateImages(model, { input: [{ type: "text", text: "A compass rose" }] });
+        for (const block of result.output) if (block.type === "image") image(block);
+        return result;
+      `, [{ httpStatus: 200, httpBody: JSON.stringify(response) }]);
+      const request = mock.requests[1];
+      assert(mock.requests.length === 3 && request.path === path &&
+        request.headers.authorization === "Bearer studio-key" && request.body.model === "image-model" &&
+        request.rawBody.includes("A compass rose"), JSON.stringify(mock.requests));
+      return result;
+    };
+
+    await runScenario("Pi Image displays reported cost without token counts", async (env) => {
+      const result = await runImage(env, "pi-image", "/studio/v1/image", {
+        output: [{ type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" }],
+        usage: { cost: { input: 0, output: 0.04, cacheRead: 0, cacheWrite: 0, total: 0.04, totalFromProvider: true } },
+      });
+      assert(result.stopReason === "stop" && result.output[0]?.mimeType === "image/png" &&
+        result.usage?.cost?.total === 0.04 && result.usage.totalTokens === 0, JSON.stringify(result));
+      return "the generated image retained the provider's cost-only usage";
+    });
+
+    await runScenario("OpenRouter chat images display reported cost for a successful generation", async (env) => {
+      const result = await runImage(env, "openrouter-chat-images", "/studio/v1/chat/completions", {
+        id: "generated-image", usage: { prompt_tokens: 15, completion_tokens: 1290, cost: 0.042, is_byok: false },
+        choices: [{ finish_reason: "stop", message: {
+          role: "assistant", content: null, images: [{ image_url: { url: `data:image/png;base64,${TINY_PNG_BASE64}` } }],
+        } }],
+      });
+      assert(result.stopReason === "stop" && result.output[0]?.mimeType === "image/png" &&
+        result.usage?.cost?.total === 0.042 && result.usage.input === 15 && result.usage.output === 1290, JSON.stringify(result));
+      return "the image used the reported total instead of the configured token pricing";
+    });
+
+    await runScenario("OpenRouter image errors display the provider's zero charge", async (env) => {
+      const result = await runImage(env, "openrouter-chat-images", "/studio/v1/chat/completions", {
+        id: "generated-error",
+        usage: { prompt_tokens: 12, completion_tokens: 556, cost: 0, is_byok: false,
+          cost_details: { upstream_inference_cost: 0.00568 } },
+        choices: [{ finish_reason: "error", message: { role: "assistant", content: null } }],
+      });
+      assert(result.stopReason === "error" && result.errorMessage === "Provider finish_reason: error" &&
+        result.output.length === 0 && result.usage?.cost?.total === 0, JSON.stringify(result));
+      return "the live error response retained the reported zero charge";
+    });
+
+    const classifierProvider = (origin: string) => ({
+      baseUrl: origin + "/v1", apiKey: "judge-key",
+      models: [{ type: "classifier", id: "llama-judge", api: "llama-cpp-classify" }],
+    });
+    const classify = (env: IsolatedEnv, context: unknown, origin = mock.origin + "/judge") =>
+      runModelTool(env, classifierProvider(origin), `
+        const model = await models.getModelOfType("classifier", "studio", "llama-judge");
+        return await models.classify(model, ${JSON.stringify(context)});
+      `);
+    const choiceQuestion = { type: "choice", instructions: "Pick a team", criteria: { billing: "", technical: "" } };
+
+    await runScenario("llama.cpp rejects choice counts outside its supported range before any classifier request", async (env) => {
+      for (const [invalid, message] of [
+        [{ ...choiceQuestion, criteria: { only: "" } }, "A choice question needs 2 to 62 options, got 1"],
+        [{ ...choiceQuestion, criteria: Object.fromEntries(Array.from({ length: 63 }, (_, i) => ["choice" + i, ""])) },
+          "A choice question needs 2 to 62 options, got 63"],
+      ] as const) {
+        mock.reset();
+        const result = await classify(env, { state: {}, questions: { valid: choiceQuestion, invalid } });
+        assert(result.stopReason === "error" && result.errorMessage?.includes(message) &&
+          mock.requests.length === 2 && mock.requests.every(req => req.path === "/v1/chat/completions"), JSON.stringify(result));
+      }
+      return "choice questions with 1 and 63 options were rejected before any classifier request";
+    });
+
+    const withLlama = async (env: IsolatedEnv, questions: Record<string, unknown>, openReasoning = false) => {
+      const prompts: string[] = [];
+      const questionContents: string[] = [];
+      let tokenizations = 0;
+      const server = Bun.serve({
+        hostname: "127.0.0.1", port: 0,
+        async fetch(req) {
+          const body = await req.json() as Record<string, unknown>;
+          switch (new URL(req.url).pathname) {
+            case "/tokenize":
+              tokenizations++;
+              const tokens = String(body.content).match(/Yes|No|[\s\S]/gu) ?? [];
+              return Response.json({ tokens: tokens.map(token => token.codePointAt(0)) });
+            case "/apply-template": {
+              if (openReasoning) return Response.json({ prompt: "<|assistant|>\n<think>" });
+              const messages = body.messages as Array<{ content: string }>;
+              questionContents.push(messages.at(-1)!.content);
+              return Response.json({ prompt: messages.map(message => message.content).join("\n") + "\n<assistant>" });
+            }
+            case "/completion": {
+              const prompt = String(body.prompt);
+              prompts.push(prompt);
+              const labels = prompt.includes("Answer Yes or No.") ? ["Yes", "No"] : ["A", "B"];
+              return Response.json({ completion_probabilities: [{ top_logprobs: labels.map((label, i) => ({
+                id: label.codePointAt(0), token: label, logprob: -0.1 - i,
+              })) }] });
+            }
+            default: return new Response("unexpected classifier request", { status: 404 });
+          }
+        },
+      });
+      try {
+        // The classifier uses its own endpoint, so its requests do not consume chat turns.
+        const result = await classify(env, { state: { message: "Payouts failed" }, questions },
+          `http://127.0.0.1:${server.port}`);
+        assert(result.stopReason === "stop" && prompts.length === Object.keys(questions).length && tokenizations > 0,
+          JSON.stringify({ result, prompts, tokenizations }));
+        return { prompts, questionContents };
+      } finally {
+        server.stop(true);
+      }
+    };
+
+    await runScenario("llama.cpp sends the same prompt prefix for choice and yes/no questions", async (env) => {
+      const { questionContents } = await withLlama(env, {
+        team: choiceQuestion,
+        urgent: { type: "bool", instructions: "Is it urgent?", criteria: {
+          true: "The user needs help soon", false: "No time pressure",
+        } },
+      });
+      const [team, urgent] = questionContents;
+      const prefix = (prompt: string) => prompt.slice(0, prompt.lastIndexOf("Question:"));
+      assert(questionContents.length === 2 && prefix(team) === prefix(urgent) &&
+        prefix(team).includes("Payouts failed") && team.endsWith("Answer with one letter.") &&
+        urgent.endsWith("No means: No time pressure\n\nAnswer Yes or No."), JSON.stringify(questionContents));
+      return "choice and yes/no prompts shared a prefix and ended with their own answer instructions";
+    });
+
+    await runScenario("[#12770] llama.cpp closes a reasoning block left open by the template", async (env) => {
+      const { prompts } = await withLlama(env, { team: choiceQuestion }, true);
+      assert(prompts[0] === "<|assistant|>\n<think></think>", JSON.stringify(prompts));
+      return "the completion request closed the template's reasoning block before reading label probabilities";
+    });
+
+    const withLoginPty = async <T>(
+      env: IsolatedEnv, args: string[], action: (pty: ReturnType<typeof startPty>) => Promise<T>,
+    ): Promise<T> => {
+      const pty = startPty([bin, "auth", "login", ...args], env.env, env.cwd);
+      try {
+        return await action(pty);
+      } finally {
+        await disposePty(pty);
+      }
+    };
+
+    const openAiLoginName = "OpenAI (ChatGPT subscription)";
+    await runScenario("[#19180] Forced API-key login saves and announces the credential", async (env) => {
+      await withLoginPty(env, ["openai", "--api-key"], async pty => {
+        await waitPtyText(pty, `Enter ${openAiLoginName} API key: `);
+        pty.terminal.write("batch-key\r");
+        assert(await waitPtyExit(pty) === 0 && pty.raw().includes(`Saved API key for ${openAiLoginName}.`), pty.raw());
+      });
+      const stored = JSON.parse(readFileSync(join(env.agentDir, "auth.json"), "utf8"));
+      const res = await printStoredKey(env);
+      assert(stored.openai?.type === "api_key" && stored.openai.key === "batch-key" &&
+        res.code === 0 && res.stdout === "batch-key\n" && mock.requests.length === 0, res.stderr || res.stdout);
+      return "the live key prompt saved a credential readable by a second CLI process";
+    });
+
+    await runScenario("[#19179] Login reports a saved credential when local model synchronization fails", async (env) => {
+      // Invalid UTF-8 makes the local snapshot unreadable after the credential is saved.
+      writeFileSync(join(env.agentDir, "models-store.json"), Buffer.from([0xff]));
+      await withLoginPty(env, ["openai", "--api-key"], async pty => {
+        await waitPtyText(pty, "API key:");
+        pty.terminal.write("saved-before-sync\r");
+        assert(await waitPtyExit(pty) === 1 &&
+          pty.raw().includes(`Saved API key for ${openAiLoginName}, but local model state could not be synchronized:`), pty.raw());
+      });
+      const stored = JSON.parse(readFileSync(join(env.agentDir, "auth.json"), "utf8"));
+      assert(stored.openai?.type === "api_key" && stored.openai.key === "saved-before-sync", JSON.stringify(stored));
+      return "the failure reported synchronization while the credential was committed on disk";
+    });
+
+    await runScenario("Cancelling the API-key prompt leaves credentials absent", async (env) => {
+      await withLoginPty(env, ["openai", "--api-key"], async pty => {
+        await waitPtyText(pty, "API key:");
+        pty.terminal.write("\x04");
+        assert(await waitPtyExit(pty) === 1 && pty.raw().includes("Login cancelled."), pty.raw());
+      });
+      assert(!existsSync(join(env.agentDir, "auth.json")) && mock.requests.length === 0, "cancellation wrote a credential");
+      return "terminal EOF cancelled login before any credential was saved";
+    });
+
+    const browserRecorder = (env: IsolatedEnv) => {
+      const dir = join(env.root, "bin");
+      const openedPath = join(env.root, "opened-url");
+      mkdirSync(dir);
+      writeFileSync(join(dir, "xdg-open"), '#!/bin/sh\nprintf "%s\\n" "$1" > "$TEST_OPENED_URL"\n', { mode: 0o700 });
+      env.env.PATH = dir + ":" + env.env.PATH;
+      env.env.TEST_OPENED_URL = openedPath;
+      return openedPath;
+    };
+
+    const finishBrowserLogin = async (login: Awaited<ReturnType<typeof authLoginCallback>>) => {
+      const response = await fetch(oauthCallbackUrl(login.redirectUrl, "batch-browser-code", login.state), {
+        signal: AbortSignal.timeout(5_000),
+      });
+      assert(response.ok, await response.text());
+      assert(await waitPtyExit(login.pty) === 0 && login.pty.raw().includes("Logged in to"), login.pty.raw());
+      assert(mock.requests.some(req => req.path === "/oauth/token" && req.body.code === "batch-browser-code"),
+        "the browser code was not exchanged");
+    };
+
+    await runScenario("Default OpenAI account login opens the browser", async (env) => {
+      const openedPath = browserRecorder(env);
+      const login = await authLoginCallback(env, openAiLoginName);
+      try {
+        await waitUntil(() => existsSync(openedPath), 3_000, "browser launch");
+        assert(readFileSync(openedPath, "utf8").trim() === login.authUrl.href &&
+          !login.pty.raw().includes("Select 1-"), login.pty.raw());
+        await finishBrowserLogin(login);
+        const stored = JSON.parse(readFileSync(join(env.agentDir, "auth.json"), "utf8"));
+        assert(stored.openai?.type === "oauth" && stored.openai.access === "oauth-live-access", JSON.stringify(stored));
+      } finally {
+        await disposePty(login.pty);
+      }
+      return "the default browser sign-in persisted the access token from the callback";
+    });
+
+    await runScenario("Headless OpenAI account login completes through the callback", async (env) => {
+      const openedPath = browserRecorder(env);
+      const login = await authLoginCallback(env, "openai", ["--no-browser"]);
+      try {
+        await finishBrowserLogin(login);
+        assert(!existsSync(openedPath) && !login.pty.raw().includes("Select 1-"), login.pty.raw());
+        const stored = JSON.parse(readFileSync(join(env.agentDir, "auth.json"), "utf8"));
+        assert(stored.openai?.type === "oauth" && stored.openai.access === "oauth-live-access", JSON.stringify(stored));
+      } finally {
+        await disposePty(login.pty);
+      }
+      return "the callback completed without launching a browser or showing a method chooser";
+    });
+
+    const routeFlags = BASE_FLAGS.filter(flag => flag !== "--no-extensions" && flag !== "--no-session");
+    const writeRouter = (env: IsolatedEnv, route: string, extra = "") => {
+      const path = join(env.root, "router.mjs");
+      writeFileSync(path, `
+        import { appendFileSync } from "node:fs";
+        const physical = (id) => ({
+          provider: "s5-oai", id, api: "openai-completions",
+          baseUrl: ${JSON.stringify(mock.origin + "/v1")}, contextWindow: 128000,
+          maxTokens: 4096, reasoning: id === "reasoning-model",
+        });
+        export default pi => {
+          ${extra}
+          pi.registerVirtualModel({
+            provider: "router", id: "auto", name: "Auto", thinkingLevels: ["off", "low", "high"],
+            route(request) {
+              appendFileSync(${JSON.stringify(join(env.root, "route.jsonl"))}, JSON.stringify({
+                reason: request.reason, previous: request.previous?.model.id,
+                failed: request.failed?.model.id, thinking: request.thinkingLevel, state: request.state,
+              }) + "\\n");
+              ${route}
+            },
+          });
+        };
+      `);
+      return ["-e", path];
+    };
+    const routeLog = (env: IsolatedEnv) => parseJsonLines(readFileSync(join(env.root, "route.jsonl"), "utf8"));
+
+    const seedVirtual = (env: IsolatedEnv) => {
+      const path = join(env.sessionsDir, "routing.jsonl");
+      const timestamp = "2026-12-31T00:00:00.000Z";
+      writeFileSync(path, [
+        { type: "session", version: 3, id: "routing", timestamp, cwd: env.cwd },
+        { type: "model_change", id: "r0", parentId: null, timestamp, provider: "router", modelId: "auto" },
+      ].map(row => JSON.stringify(row)).join("\n") + "\n");
+      return path;
+    };
+    const withRouterRpc = async (
+      env: IsolatedEnv, path: string, extension: string[], action: (rpc: RpcClient) => Promise<void>, extra: string[] = [],
+    ) => {
+      writeFileSync(env.modelsJsonPath, JSON.stringify({ providers: {
+        ...defaultModelsConfig(mock.origin).providers,
+        router: { api: "pi-virtual", baseUrl: mock.origin + "/router", apiKey: "local-router-key",
+          models: [{ id: "auto", reasoning: true, contextWindow: 1000, maxTokens: 100 }] },
+      } }));
+      const rpc = new RpcClient(bin, [...routeFlags, ...extension, "--session", path, "--mode", "rpc", ...extra], env);
+      try {
+        await action(rpc);
+      } finally {
+        await rpc.close();
+      }
+    };
+    const routerSelection = async (rpc: RpcClient) => {
+      rpc.send({ id: "state", type: "get_state" });
+      const response = await rpc.waitForResponse("state");
+      assert(response.success, JSON.stringify(response));
+      return (response.data as { model: { provider: string; id: string; contextWindow: number; maxTokens: number } }).model;
+    };
+    const routedPrompt = async (rpc: RpcClient, id: string, message: string) => {
+      rpc.send({ id, type: "prompt", message });
+      const res = await rpc.waitForResponse(id);
+      assert(res.success, JSON.stringify(res));
+      return await rpc.waitFor(event => event.type === "agent_settled", "routed turn settled");
+    };
+    const defaultRoute = 'return { model: physical("mock-model"), thinkingLevel: "off" };';
+
+    await runScenario("Routing to a model without reasoning removes the router's requested thinking", async (env) => {
+      const path = seedVirtual(env);
+      const extension = writeRouter(env, 'return { model: physical("mock-model"), thinkingLevel: "high" };');
+      mock.setTurns([{ text: "routed answer" }]);
+      await withRouterRpc(env, path, extension, async rpc => {
+        const model = await routerSelection(rpc);
+        assert(model.provider === "router" && model.id === "auto",
+          JSON.stringify(model));
+        await routedPrompt(rpc, "route", "Route with low thinking");
+      }, ["--thinking", "low"]);
+      assert(routeLog(env).length === 1 && routeLog(env)[0].reason === "user" && mock.requests.length === 1 &&
+        mock.requests[0].body.model === "mock-model" && mock.requests[0].body.reasoning_effort === undefined,
+        JSON.stringify(mock.requests.map(req => ({ model: req.body.model, effort: req.body.reasoning_effort }))));
+      return "the router requested high thinking and the physical request omitted reasoning effort";
+    });
+
+    await runScenario("Before-start extension context leaves a prompt classified as a user turn", async (env) => {
+      const path = seedVirtual(env);
+      const extension = writeRouter(env, defaultRoute,
+        'pi.on("before_agent_start", () => ({ message: { customType: "context", content: "Extra route context", display: false } }));');
+      await withRouterRpc(env, path, extension, async rpc => {
+        await routedPrompt(rpc, "one", "First prompt");
+        await routedPrompt(rpc, "two", "Second prompt");
+      });
+      assert(Bun.deepEquals(routeLog(env).map(row => row.reason), ["user", "user"]) && mock.requests.length === 2 &&
+        mock.requests.every(req => req.rawBody.includes("Extra route context")), JSON.stringify(mock.requests));
+      return "both physical requests included extension context and both route reasons were user";
+    });
+
+    await runScenario("Router state persists across a tool continuation and session reopen", async (env) => {
+      const path = seedVirtual(env);
+      const extension = writeRouter(env, `
+        const state = request.reason === "continuation" ? request.state : { turns: (request.state?.turns ?? 0) + 1 };
+        return { model: physical("mock-model"), thinkingLevel: "off", state };
+      `);
+      mock.setTurns([{ toolCalls: [{ id: "route_read", name: "read", arguments: { path: "a.txt" } }] },
+        { text: "first answer" }, { text: "second answer" }]);
+      for (const [id, message] of [["one", "Read a.txt"], ["two", "Continue the session"]]) {
+        await withRouterRpc(env, path, extension, rpc => routedPrompt(rpc, id, message).then(() => {}), ["--tools", "read"]);
+      }
+      const routes = routeLog(env);
+      const stored = parseJsonLines(readFileSync(path, "utf8")).filter(row => row.customType === "pi.virtual-model-state");
+      assert(Bun.deepEquals(routes.map(row => [row.reason, row.state]), [
+        ["user", undefined], ["continuation", { turns: 1 }], ["user", { turns: 1 }],
+      ]) && Bun.deepEquals(stored.map(row => row.data), [
+        { provider: "router", modelId: "auto", state: { turns: 1 } },
+        { provider: "router", modelId: "auto", state: { turns: 2 } },
+      ]) && mock.requests.length === 3, JSON.stringify({ routes, stored }));
+      return "the continuation reused state and reopening the branch recovered it from disk";
+    });
+
+    await runScenario("[#22175] Physical routing does not append a model change for each prompt", async (env) => {
+      const path = seedVirtual(env);
+      const extension = writeRouter(env, defaultRoute);
+      mock.setTurns([{ text: "first routed answer" }, { text: "second routed answer" }]);
+      await withRouterRpc(env, path, extension, async rpc => {
+        await routedPrompt(rpc, "one", "First prompt");
+        await routedPrompt(rpc, "two", "Second prompt");
+        const selected = await routerSelection(rpc);
+        assert(selected.provider === "router" && selected.id === "auto", JSON.stringify(selected));
+      });
+      const rows = parseJsonLines(readFileSync(path, "utf8"));
+      const changes = rows.filter(row => row.type === "model_change");
+      const physical = rows.flatMap(row => {
+        const message = row.message as { role: string; model: string } | undefined;
+        return message?.role === "assistant" ? [message.model] : [];
+      });
+      assert(changes.length === 1 && changes[0].provider === "router" && changes[0].modelId === "auto" &&
+        Bun.deepEquals(physical, ["mock-model", "mock-model"]), JSON.stringify(rows));
+      return "one virtual selection persisted alongside two physical assistant responses";
     });
 
   } finally {
