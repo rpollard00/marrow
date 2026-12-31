@@ -6366,6 +6366,765 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
         return "the positive control matched and all three unmatched queries returned empty arrays";
       }, undefined, "codemode"));
 
+    // Batch 8: exercise sandbox state through consecutive calls on the live model connection.
+    for (const fixture of [
+      {
+        name: "[#18911] Code Mode exit keeps output and commits only writes before exit",
+        sources: [
+          "console.log('before'); store('k', 1); try { exit(); } catch {} console.log('after'); store('k', 2); return 'unreachable';",
+          "return load('k')",
+        ],
+        expected: [null, 1],
+        console: "before",
+      },
+      {
+        name: "[#18932] Code Mode reads its snapshot and commits updates and deletions",
+        sources: [
+          "store('counter', 41); store('old', 'x'); return 'setup'",
+          `const seen = load("counter");
+           store("counter", seen + 1); store("list", [1, {a: null}]); store("old", undefined);
+           return [seen, load("counter"), load("missing"), load("old")];`,
+          "return [load('counter'), load('list'), load('old')]",
+        ],
+        expected: ["setup", [41, 42, null, null], [42, [1, { a: null }], null]],
+      },
+      {
+        name: "[#18933] Code Mode store and load detach values from script objects",
+        sources: [
+          "store('obj', {a: 1}); return 'setup'",
+          `const value = load("obj"); value.a = 2;
+           const kept = {b: 1}; store("kept", kept); kept.b = 2;
+           return [load("obj").a, load("kept").b];`,
+          "return [load('obj').a, load('kept').b]",
+        ],
+        expected: ["setup", [1, 1], [1, 1]],
+      },
+    ]) {
+      await runScenario(fixture.name, async env => {
+        mock.setTurns([...fixture.sources.map((code, i) => ({
+          toolCalls: [{ id: `store-${i}`, name: "code_mode", args: { code } }],
+        })), { text: "done" }]);
+        const run = await runJson(env, ["--codemode"]);
+        assert(run.code === 0 && run.ends.size === fixture.sources.length, run.stdout + run.stderr);
+        const envelopes = fixture.sources.map((_, i) => parseCodeModeEnvelope(run.ends.get(`store-${i}`)));
+        assert(envelopes.every(result => result.status === "ok")
+          && isDeepStrictEqual(envelopes.map(result => result.result), fixture.expected)
+          && (fixture.console === undefined || envelopes[0].console?.trim() === fixture.console), JSON.stringify(envelopes));
+        return "the native engine returned the expected outputs across consecutive tool calls";
+      });
+    }
+
+    await runScenario("[#18949] Code Mode reports deep recursion as a catchable RangeError", async env => {
+      const [end] = await runBatchScripts(env, [`
+        let depth = 0;
+        function dive() { depth++; dive(); }
+        try { dive(); } catch (error) { return [error.name, depth > 1000]; }
+      `]);
+      assert(!end.isError && scriptBody(end) === '["RangeError",true]', end.text);
+      return "the script caught a RangeError after more than 1,000 frames";
+    });
+
+    const runCatalogQuery = (env: IsolatedEnv, code: string, tools: Parameters<typeof withWireTools>[1],
+      verify: (value: Record<string, unknown>) => void) =>
+      withWireTools(env, tools, async () => {
+        const result = await runRawWireCall(env, code);
+        verify(result);
+        return "the live Code Mode catalog returned the expected declaration or matches";
+      }, undefined, "codemode");
+
+    // Use MCP input properties to exercise the same renderer behind api() and describeTool().
+    const declarationTools = (inputSchema: Record<string, unknown>) => [{ ...batchTool, inputSchema }];
+    const schemaProperties = (properties: Record<string, unknown>, required: string[] = []) =>
+      ({ type: "object", properties, required, additionalProperties: false });
+    for (const fixture of [
+      {
+        name: "[#18826] Code Mode renders primitive, literal, union and intersection property types",
+        schema: schemaProperties({
+          integer: { type: "integer" }, optional: { type: ["string", "null"] },
+          literal: { const: "a" }, choice: { enum: ["a", 1, null] },
+          union: { anyOf: [{ type: "string" }, { type: "number" }] },
+          intersection: { allOf: [{ anyOf: [{ type: "string" }, { type: "number" }] }, { const: 1 }] },
+          open: { anyOf: [{ type: "string" }, {}] }, impossible: false,
+        }),
+        parts: ["integer?: number;", "optional?: string | null;", 'literal?: "a";',
+          'choice?: "a" | 1 | null;', "union?: string | number;", "intersection?: (string | number) & 1;",
+          "open?: unknown;", "impossible?: never;"],
+      },
+      {
+        name: "[#18827] Code Mode sorts object properties and quotes non-identifiers",
+        schema: schemaProperties({ "max-lines": { type: "number" }, city: { type: "string" } }, ["city"]),
+        parts: ['{ city: string; "max-lines"?: number; }'],
+      },
+      {
+        name: "[#18828] Code Mode declarations put nested property descriptions on comment lines",
+        schema: schemaProperties({ outer: { type: "object", description: "Outer",
+          properties: { inner: { type: "string", description: "Inner" } } } }),
+        parts: ["// Outer\n", "outer?: {\n", "// Inner\n", "inner?: string;"],
+      },
+      {
+        name: "[#18829] Code Mode declares numeric, string and array constraints in comments",
+        schema: schemaProperties({
+          timeoutMs: { type: "integer", minimum: 0, maximum: 30000, default: 0, description: "Wait in milliseconds." },
+          id: { type: "string", pattern: "^[a-z]+$", maxLength: 8 },
+          tags: { type: "array", items: { type: "string" }, maxItems: 5, uniqueItems: true, deprecated: true },
+        }, ["id"]),
+        parts: ["// @maxLength 8 @pattern ^[a-z]+$", "// @maxItems 5 @uniqueItems @deprecated",
+          "// Wait in milliseconds.", "// @integer @minimum 0 @maximum 30000 @default 0"],
+      },
+      {
+        name: "[#18830] Code Mode reads constraints from the non-null branch of optional fields",
+        schema: schemaProperties({
+          limit: { anyOf: [{ type: "integer", minimum: 1, maximum: 100 }, { type: "null" }], default: null },
+          n: { anyOf: [{ type: "integer", minimum: 10, maximum: 50, format: "int32" }, { type: "null" }],
+            minimum: 0, maximum: 20, format: "port" },
+        }),
+        parts: ["// @integer @minimum 1 @maximum 100", "limit?: number | null;",
+          "// @integer @minimum 10 @maximum 20 @format port @format int32", "n?: number | null;"],
+      },
+      {
+        name: "[#18831] Code Mode renders draft-04 boolean exclusive bounds",
+        schema: schemaProperties({
+          n: { type: "integer", minimum: 0, exclusiveMinimum: true, maximum: 10, exclusiveMaximum: false },
+          m: { anyOf: [{ type: "number", maximum: 5, exclusiveMaximum: true }, { type: "null" }], maximum: 8 },
+        }),
+        parts: ["// @maximum 8 @exclusiveMaximum 5", "// @integer @exclusiveMinimum 0 @maximum 10"],
+      },
+      {
+        name: "[#18832] Code Mode escapes line terminators and omits oversized constraint tags",
+        schema: schemaProperties({
+          config: { type: "object", default: { text: "x".repeat(100) } },
+          sep: { type: "string", pattern: "^[\r\n\u2028\u2029]$", default: "\u2028", description: "a\u2028b" },
+        }),
+        parts: ["config?: { [key: string]: unknown; };", "// a\n", "// b\n",
+          '@pattern ^[\\u000d\\u000a\\u2028\\u2029]$ @default "\\u2028"'],
+        absent: ["x".repeat(100), "\u2028", "\u2029"],
+      },
+      {
+        name: "[#18834] Code Mode expands local schema references and stops at recursion",
+        schema: {
+          ...schemaProperties({ item: { $ref: "#/$defs/Item" }, legacy: { $ref: "#/definitions/Legacy" },
+            remote: { $ref: "https://example.invalid/schema.json" } }, ["item"]),
+          $defs: { Item: schemaProperties({ id: { type: "string" }, parent: { $ref: "#/$defs/Item" } }, ["id"]) },
+          definitions: { Legacy: { enum: ["a", "b"] } },
+        },
+        parts: ['{ item: { id: string; parent?: unknown; }; legacy?: "a" | "b"; remote?: unknown; }'],
+      },
+      {
+        name: "[#18835] Code Mode distinguishes arrays, tuples and untyped arrays",
+        schema: schemaProperties({
+          list: { type: "array", items: { type: "string" } },
+          tuple: { type: "array", prefixItems: [{ type: "string" }, { type: "number" }] },
+          untyped: { type: "array" },
+        }),
+        parts: ["list?: Array<string>;", "tuple?: [string, number];", "untyped?: unknown[];"],
+      },
+      {
+        name: "[#18837] Code Mode resolves escaped and percent-encoded schema pointer segments",
+        schema: {
+          ...schemaProperties({ slash: { $ref: "#/$defs/a~1b" }, tilde: { $ref: "#/$defs/c~0d" },
+            space: { $ref: "#/$defs/e%20f" }, empty: { $ref: "#/$defs/" } }),
+          $defs: { "a/b": { type: "string" }, "c~d": { type: "boolean" }, "e f": { type: "number" }, "": { type: "null" } },
+        },
+        parts: ["slash?: string;", "tilde?: boolean;", "space?: number;", "empty?: null;"],
+      },
+      {
+        name: "[#18838] Code Mode treats remote, missing and malformed references as unknown",
+        schema: schemaProperties({
+          remote: { $ref: "other.json#/$defs/item" }, missing: { $ref: "#/$defs/missing" },
+          malformed: { $ref: "#/$defs/%E0%A4%A" },
+        }),
+        parts: ["{ malformed?: unknown; missing?: unknown; remote?: unknown; }"],
+      },
+    ]) {
+      await runScenario(fixture.name, env => runCatalogQuery(env,
+        'return { declaration: await describeTool("mcp__wire__probe") }',
+        declarationTools(fixture.schema),
+        ({ declaration }) => {
+          assert(typeof declaration === "string" && fixture.parts.every(part => declaration.includes(part))
+            && (fixture.absent ?? []).every(part => !declaration.includes(part)), String(declaration));
+        }));
+    }
+
+    for (const fixture of [
+      {
+        name: "[#18900] Code Mode search indexes names and descriptions behind local references",
+        schema: { ...schemaProperties({ options: { $ref: "#/$defs/options" } }),
+          $defs: { options: schemaProperties({ mode: { type: "string", description: "reconciliation" } }) } },
+        hits: ["mode", "reconciliation"], misses: ["unrelated"],
+      },
+      {
+        name: "[#18901] Code Mode search follows escaped pointer segments",
+        schema: { ...schemaProperties({ range: { $ref: "#/$defs/date~1range" } }),
+          $defs: { "date/range": { description: "fiscal period" } } },
+        hits: ["fiscal", "period"], misses: ["date"],
+      },
+      {
+        name: "[#18902] Code Mode search traverses recursive and shared schema definitions",
+        schema: {
+          ...schemaProperties({ root: { $ref: "#/$defs/node" }, other: { $ref: "#/$defs/node" }, self: { $ref: "#" } }),
+          $defs: { node: { description: "tree node",
+            properties: { children: { type: "array", items: { $ref: "#/$defs/node" } } } } },
+        },
+        hits: ["children", "tree", "other"], misses: ["unrelated"],
+      },
+      {
+        name: "[#18903] Code Mode search ignores unreferenced, remote and invalid schema definitions",
+        schema: {
+          ...schemaProperties({ remote: { $ref: "https://example.invalid/schema.json#/$defs/x" },
+            missing: { $ref: "#/$defs/missing" }, malformed: { $ref: "#/$defs/%E0%A4%A" } }),
+          $defs: { unused: { description: "reconciliation" } },
+        },
+        hits: ["remote", "missing", "malformed"], misses: ["reconciliation", "unused", "example"],
+      },
+    ]) {
+      await runScenario(fixture.name, env => runCatalogQuery(env, `
+        const names = async term => (await searchTools(term, {namespace: "wire"})).map(hit => hit.name);
+        return { hits: await Promise.all(${JSON.stringify(fixture.hits)}.map(names)),
+          misses: await Promise.all(${JSON.stringify(fixture.misses)}.map(names)) };
+      `, declarationTools(fixture.schema), result => {
+        assert(isDeepStrictEqual(result, {
+          hits: fixture.hits.map(() => ["mcp__wire__probe"]),
+          misses: fixture.misses.map(() => []),
+        }), JSON.stringify(result));
+      }));
+    }
+
+    for (const fixture of [
+      {
+        name: "[#18904] Code Mode initializes the sandbox prelude and discovery globals",
+        code: "return [typeof tools, typeof api, typeof text, typeof image, typeof store, typeof load, typeof exit]",
+        expected: '["object","function","function","function","function","function","function"]',
+      },
+      {
+        name: "[#18950] Code Mode has no host process, module, networking or timer globals",
+        code: `return [typeof process, typeof require, typeof module, typeof setTimeout, typeof fetch,
+          typeof WebAssembly, typeof std, typeof os, typeof globalThis.constructor]`,
+        expected: '["undefined","undefined","undefined","undefined","undefined","undefined","undefined","undefined","function"]',
+      },
+      {
+        name: "[#18954] Code Mode freezes intrinsics reached through instances",
+        code: `return [
+          Object.getPrototypeOf(function* () {}).prototype,
+          Object.getPrototypeOf(async function () {}), Object.getPrototypeOf(Int8Array).prototype,
+          Object.getPrototypeOf([][Symbol.iterator]()), Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]())),
+          Object.getPrototypeOf(new Map()[Symbol.iterator]()), Object.getPrototypeOf(/a/[Symbol.matchAll](""))
+        ].every(Object.isFrozen)`,
+        expected: "true",
+      },
+      {
+        name: "[#18955] Code Mode permits instance overrides of frozen prototype properties",
+        code: `const object = {}; object.toString = () => "custom";
+          function Legacy() {}
+          Legacy.prototype = Object.create(Error.prototype); Legacy.prototype.constructor = Legacy;
+          const bare = new Error(); bare.message = "set later";
+          class MyError extends Error { constructor(message) { super(message); this.name = "MyError"; } }
+          let patched = "silent";
+          try { Error.prototype.name = "Patched"; } catch (error) { patched = error.constructor.name; }
+          return [String(object), new Legacy().constructor === Legacy, bare.message,
+            new MyError("x").name, Error.prototype.name, patched]`,
+        expected: '["custom",true,"set later","MyError","Error","TypeError"]',
+      },
+      {
+        name: "[#18909] Code Mode reports invalid text and image inputs as script errors",
+        code: `const failures = [];
+          for (const call of [() => { const circular = {}; circular.self = circular; text(circular); }, () => image(""), () => image(1),
+              () => image("not-base64!"), () => image("aGVsbG8=")]) {
+            try { call(); failures.push("accepted"); } catch (error) { failures.push(error.name); }
+          }
+          return failures`,
+        expected: '["TypeError","TypeError","TypeError","TypeError","TypeError"]',
+      },
+    ]) {
+      await runScenario(fixture.name, async env => {
+        const [end] = await runBatchScripts(env, [fixture.code]);
+        assert(!end.isError && scriptBody(end) === fixture.expected, end.text);
+        return "the sandbox returned the expected values";
+      });
+    }
+
+    for (const fixture of [
+      {
+        name: "[#18915] Code Mode formats source stack frames and removes prelude frames",
+        sources: ["console.log(new Error('inner'));\nthrow new RangeError('outer')"],
+        patterns: [/Error: inner\n    at .*codemode\.js:1/, /RangeError: outer\n    at .*codemode\.js:2/],
+      },
+      {
+        name: "[#18923] Code Mode rejects an unknown tool call",
+        sources: ["return await tools.missing()"],
+        patterns: [/TypeError:.*missing.*does not exist/],
+      },
+      {
+        name: "[#18927] Code Mode diagnoses a script declaration hiding a global",
+        sources: ['const text = text("a"); return text;', "const value = later; const later = 1; return value;"],
+        patterns: [/text is not initialized: the script declares its own text, which hides the global text/,
+          /later is not initialized/],
+      },
+    ]) {
+      await runScenario(fixture.name, async env => {
+        const ends = await runBatchScripts(env, fixture.sources);
+        assert(ends.every(end => end.isError && !end.text.includes("codemode-prelude.js")), JSON.stringify(ends));
+        const outputs = ends.map(scriptBody);
+        assert(fixture.patterns.every((pattern, i) => pattern.test(outputs.length === 1 ? outputs[0] : outputs[i])),
+          JSON.stringify(outputs));
+        return "source diagnostics identified the actual failing JavaScript or option";
+      });
+    }
+
+    await runScenario("[#18943] Code Mode detects a promise that cannot settle after a tool returns", env =>
+      withWireTools(env, [batchTool], async () => {
+        const [stalled, returned] = await runBatchScripts(env, [
+          "await tools.mcp__wire__probe({}); await new Promise(() => {}); return 'never'",
+          "tools.mcp__wire__probe({}); return 'early'",
+        ]);
+        assert(stalled.isError && /can never settle/.test(stalled.text), stalled.text);
+        assert(!returned.isError && scriptBody(returned) === "early", returned.text);
+        return "the stalled script failed and the early return succeeded";
+      }, () => textResult("ok"), "codemode"));
+
+    await runScenario("[#18907] Code Mode orders text and images and sniffs image format", async env => {
+      const [end] = await runBatchScripts(env, [`
+        text("before"); image("data:image/jpeg;base64,${TINY_PNG_BASE64}"); text("after"); console.log("logged");
+      `]);
+      const images = end.content.filter(block => block.type === "image");
+      assert(!end.isError && images.length === 1 && images[0].mimeType === "image/png"
+        && images[0].data === TINY_PNG_BASE64, JSON.stringify(end.content));
+      const imageAt = end.content.indexOf(images[0]);
+      const findTextLine = (line: string) => end.content.findIndex(block =>
+        typeof block.text === "string" && block.text.split("\n").includes(line));
+      const before = findTextLine("before");
+      assert(before >= 0 && before < imageAt && findTextLine("after") > imageAt
+        && end.text.includes("<console_output>\nlogged\n</console_output>"), JSON.stringify(end.content));
+      return "the PNG was emitted between the surrounding text blocks";
+    });
+
+    await runScenario("[#18920] Code Mode publishes normalized MCP names in its immutable tool catalog", env => {
+      const tools = [{ ...batchTool, name: "get-item", description: "Get the item." }, batchTool];
+      const calls: string[] = [];
+      return withWireTools(env, tools, async () => {
+        const result = await runRawWireCall(env, `
+          try { ALL_TOOLS.push({name: "invented"}); } catch {}
+          const first = await tools.mcp__wire__get_item({});
+          const second = await tools["mcp__wire__get-item"]({});
+          return { listed: ALL_TOOLS.filter(tool => tool.name.includes("wire") || tool.name === "invented"),
+            values: [first.content[0].text, second.content[0].text] };
+        `);
+        assert(isDeepStrictEqual((result.listed as { name: string; description: string }[]).map(tool => ({
+          ...tool, description: tool.description.split("\n\ncodemode tool declaration:")[0],
+        })), [
+          { name: "mcp__wire__get_item", description: "Get the item." },
+          { name: "mcp__wire__probe", description: "" },
+        ]) && isDeepStrictEqual(result.values, ["get-item", "get-item"])
+          && isDeepStrictEqual(calls, ["get-item", "get-item"]), JSON.stringify({ result, calls }));
+        return "both spellings called the same advertised MCP tool";
+      }, name => { calls.push(name); return textResult(name); }, "codemode");
+    });
+
+    await runScenario("[#18925] Code Mode resolves unambiguous case and punctuation variants", env =>
+      withWireTools(env, [{ ...batchTool, name: "members_list" }], async () => {
+        const result = await runRawWireCall(env, `
+          return { same: tools.mcp__wire__MembersList === tools.mcp__wire__members_list,
+            flat: (await tools.mcp__wire__MembersList({})).content[0].text,
+            nested: (await tools.mcp__wire.MembersList({})).content[0].text };
+        `);
+        assert(isDeepStrictEqual(result, { same: true, flat: "members_list", nested: "members_list" }),
+          JSON.stringify(result));
+        return "flat and namespaced variants both resolved to the advertised member";
+      }, name => textResult(name), "codemode"));
+
+    await runScenario("[#18926] Code Mode suggests a close match on an unresolved tool member", env =>
+      withWireTools(env, [{ ...batchTool, name: "web_search" }], async () => {
+        const [end] = await runBatchScripts(env, ["return tools.wire.Search"]);
+        assert(end.isError && end.text.includes("Did you mean tools.mcp__wire__web_search?")
+          && end.text.includes('await api("wire")'), end.text);
+        return "the error named the available search tool and tool catalog";
+      }, undefined, "codemode"));
+
+    await runScenario("[#18957] Code Mode keeps tools and console frozen", env =>
+      withWireTools(env, [batchTool], async () => {
+        const result = await runRawWireCall(env, `
+          try { tools.mcp__wire__probe = () => "replaced"; } catch {}
+          try { tools.extra = () => "added"; } catch {}
+          try { globalThis.tools = null; } catch {}
+          const tool = await tools.mcp__wire__probe({});
+          return { extra: "extra" in tools, frozen: Object.isFrozen(console), value: tool.content[0].text };
+        `);
+        assert(isDeepStrictEqual(result, { extra: false, frozen: true, value: "still" }), JSON.stringify(result));
+        return "the script could neither replace the advertised tool nor add another";
+      }, () => textResult("still"), "codemode"));
+
+    await runScenario("[#21365] Code Mode caps memory for runaway script allocations", async env => {
+      const [end] = await runBatchScripts(env, [
+        '// @options: {"timeout_ms":3000}\nconst held = []; for (;;) held.push(new Array(1 << 20).fill(7))',
+      ]);
+      assert(end.isError && /out of memory|memory limit/i.test(end.text) && !/timed out/i.test(end.text), end.text);
+      return "memory exhaustion reached the model as a script failure";
+    });
+
+    await runScenario("[#20019] exact tool exposure precedes the first matching wildcard", async env => {
+      const pidFile = join(env.cwd, "exposure.pid");
+      const server = createStdioMcpServerScript(env.root);
+      writeMcpConfig(env, { mcpServers: { demo: {
+        command: process.execPath, args: [server, pidFile], exposure: "hidden",
+        toolExposure: { "*echo": "codemode", "args*": "hidden", echo: "direct" },
+      } } });
+      try {
+        mock.setTurns([{ toolCalls: [{ id: "lookup", name: "codemode", args: { code: `
+          const names = Object.keys(tools).filter(name => name.startsWith("mcp__demo__")).sort();
+          const answer = await tools.mcp__demo__args_echo({ text: "first wildcard" });
+          return { names, args: JSON.parse(answer.content[0].text) };
+        ` } }] }, { text: "done" }]);
+        const turn = await runJson(env, ["--codemode"]);
+        const end = turn.ends.get("lookup");
+        assert(turn.code === 0 && turn.reqs.length === 2 && end && !end.isError, turn.stdout + turn.stderr);
+        const defs = toolDefMap(turn.reqs[0]);
+        assert(defs.has("mcp__demo__echo") && !defs.has("mcp__demo__args_echo"), JSON.stringify([...defs.keys()]));
+        const result = codemodeResultObject(end);
+        assert(isDeepStrictEqual(result.names, ["mcp__demo__args_echo", "mcp__demo__echo", "mcp__demo__env_echo"])
+          && isDeepStrictEqual(result.args, { text: "first wildcard" }), JSON.stringify(result));
+        return "the exact rule exposed echo directly and the first wildcard kept args_echo callable in scripts";
+      } finally {
+        if (existsSync(pidFile)) await reapFixturePid(Number(readFileSync(pidFile, "utf8")));
+      }
+    });
+
+    await runScenario("[#21448] servers with direct-only tools stay out of the MCP server prompt section", env =>
+      withWireTools(env, [batchTool], async () => {
+        const turn = await runJson(env, []);
+        assert(turn.code === 0 && turn.reqs.length === 1 && toolDefMap(turn.reqs[0]).has("mcp__wire__probe"), turn.stderr);
+        const system = turn.reqs[0].messages.find(message => message.role === "system")?.content;
+        assert(typeof system === "string" && !/<mcp_servers>|mcp__wire \((codemode|tool_search)\)/.test(system),
+          String(system));
+        return "the tool was declared directly and the system prompt had no MCP server section";
+      }));
+
+    const readSessionToolDetails = (events: Record<string, unknown>[], id: string) =>
+      (events.find(event => event.type === "tool_execution_end" && event.toolCallId === id)?.result as
+        { details?: { calls?: { name: string }[] } } | undefined)?.details;
+
+    await runScenario("[#18865] Code Mode indexes large namespaces and expands an individual tool on request", env => {
+      const tools = Array.from({ length: 300 }, (_, index) => ({
+        ...batchTool, name: `tool_${index}`,
+        description: `Tool number ${index} does a thing with a long description of what exactly it does.`,
+        inputSchema: schemaProperties({ id: { type: "string" } }),
+      }));
+      return runCatalogQuery(env, `
+        return { index: await api("wire"), detail: await api("tool_7"), invalid: await api({tool: "tool_7"}) };
+      `, tools, ({ index, detail, invalid }) => {
+        assert(typeof index === "string" && index.includes("300 tools")
+          && index.includes("mcp__wire__tool_0, mcp__wire__tool_1,") && index.includes("tool_299") && !index.includes("id?: string"),
+          String(index));
+        assert(typeof detail === "string" && detail.includes("tools.mcp__wire__tool_7(")
+          && detail.includes("id?: string"), String(detail));
+        assert(invalid === "// api() takes tool and namespace names, { query, namespace?, limit? } and { namespace }",
+          String(invalid));
+      });
+    });
+
+    await runScenario("[#18866] Code Mode api shows the full tool description and field notes under either name", env =>
+      runCatalogQuery(env, 'return { qualified: await api("wire.list_invoices"), short: await api("list_invoices") }',
+        [{ ...batchTool, name: "list_invoices", description: "List invoices of an account.\nPass next_cursor for the next page.",
+          inputSchema: schemaProperties({ amount: { type: "number", description: "Cents" } }) }],
+        ({ qualified, short }) => {
+          assert(typeof short === "string" && qualified === short
+            && short.includes("// List invoices of an account.\n// Pass next_cursor for the next page.")
+            && short.includes("amount?: number /* Cents */"), String(short));
+        }));
+
+    await runScenario("[#18867] Code Mode keeps full titled-schema notes when explicitly requested alongside a search", env => {
+      const note = `The item's name, ${"long ".repeat(40)}end.`;
+      return runCatalogQuery(env, `
+        return { full: await api({query: "create item"}, "create_item") };
+      `, [{ ...batchTool, name: "create_item", description: "Create an item.",
+        inputSchema: schemaProperties({ item: {
+          title: "Item", type: "object", properties: { name: { type: "string", description: note } },
+        } }) }], ({ full }) => {
+        assert(typeof full === "string" && full.includes(note.slice(0, -1))
+          && full.includes("tools.mcp__wire__create_item("), String(full));
+      });
+    });
+
+    await runScenario("[#18869] Code Mode formats search hits as signatures followed by a compact index", env => {
+      const tools = ["search", "lookup", "find", "inspect", "scan", "retrieve"].map(name => ({
+        ...batchTool, name, description: "Find repository issues, releases and invoices.",
+        inputSchema: schemaProperties({ query: { type: "string" } }, ["query"]),
+      }));
+      return runCatalogQuery(env, `
+        return { search: await api({query: "repository issues release invoices"}),
+          fallback: await api("latest release"), unknown: await api({query: "x", namespace: "nope"}) };
+      `, tools, ({ search, fallback, unknown }) => {
+        assert(typeof search === "string" && search.includes('// best matches for "repository issues release invoices"')
+          && search.includes('// full signatures: api("<name>")') && /\nmcp__wire__\w+\(query\) — /.test(search)
+          && /\ntools\.mcp__wire__\w+\(args:/.test(search), String(search));
+        assert(typeof fallback === "string" && fallback.includes('// no namespace or tool named "latest release"; searching instead')
+          && unknown === '// no namespace named "nope"', JSON.stringify({ fallback, unknown }));
+      });
+    });
+
+    await runScenario("[#18870] Code Mode search preserves a short multiline tool description", env =>
+      runCatalogQuery(env, 'return { hit: await api({query: "invoices account", limit: 1}) }',
+        [{ ...batchTool, name: "list_invoices", description: "List invoices of an account.\nPages hold 10; pass next_cursor for the next page." }],
+        ({ hit }) => {
+          assert(typeof hit === "string" && hit.includes("// List invoices of an account.\n// Pages hold 10; pass next_cursor for the next page.")
+            && hit.includes("tools.mcp__wire__list_invoices("), String(hit));
+        }));
+
+    await runScenario("[#18843] Code Mode includes a normalized per-tool declaration with its description", env =>
+      runCatalogQuery(env, 'return { sample: await describeTool("mcp__wire__build-info") }',
+        [{ ...batchTool, name: "build-info", description: "Build info.", inputSchema: schemaProperties({}) }],
+        ({ sample }) => {
+          assert(sample === "Build info.\n\ncodemode tool declaration:\n```ts\ndeclare const tools: { mcp__wire__build_info(args: {}): Promise<unknown>; };\n```",
+            String(sample));
+        }));
+
+    await runScenario("[#18846] Code Mode tool descriptions cannot close their declaration comments", env =>
+      runCatalogQuery(env, 'return { section: await api("wire") }',
+        [{ ...batchTool, description: "First */ last.", inputSchema: schemaProperties({
+          text: { type: "string", description: "Input */ note." },
+        }) }], ({ section }) => {
+          assert(typeof section === "string" && section.includes(String.raw`Input *\/ note`)
+            && section.includes(String.raw`First *\/ last.`)
+            && !section.includes("Input */ note"), String(section));
+        }));
+
+    await runScenario("[#18898] Code Mode ranks complete tool names above description matches", env => {
+      const tools = [
+        { ...batchTool, name: "app", description: "Launch an application." },
+        { ...batchTool, name: "see", description: "Capture the app window and describe the app." },
+        { ...batchTool, name: "menu", description: "Click a menu item of an app." },
+      ];
+      return runCatalogQuery(env, `
+        const hits = [];
+        for (const q of ["wire app", "open the wire app tool", "describe window"]) {
+          hits.push((await searchTools(q, {limit: 1}))[0]?.name);
+        }
+        return { hits };
+      `, tools, ({ hits }) => {
+        assert(isDeepStrictEqual(hits, ["mcp__wire__app", "mcp__wire__app", "mcp__wire__see"]), JSON.stringify(hits));
+      });
+    });
+
+    await runScenario("[#18899] Code Mode ranks coverage of more query terms above single exact name matches", env => {
+      const tools = [
+        { ...batchTool, name: "app", description: "Launch, quit, focus, or switch applications by name." },
+        { ...batchTool, name: "see", description: "Capture the app window and describe its contents." },
+        { ...batchTool, name: "window", description: "Move, resize, or close an app window." },
+        { ...batchTool, name: "image", description: "Take a screenshot of the screen, an app, or a window." },
+      ];
+      return runCatalogQuery(env, `
+        const hits = [];
+        for (const q of ["screenshot window", "describe app", "window"]) {
+          hits.push((await searchTools(q, {limit: 1}))[0]?.name);
+        }
+        return { hits };
+      `, tools, ({ hits }) => {
+        assert(isDeepStrictEqual(hits, ["mcp__wire__image", "mcp__wire__see", "mcp__wire__window"]), JSON.stringify(hits));
+      });
+    });
+
+    await runScenario("[#18937] Code Mode exposes top-level discovery globals without recording tool calls for them", env =>
+      withWireTools(env, [batchTool], async () => {
+        const id = "global";
+        mock.setTurns([{ toolCalls: [{ id, name: "codemode", args: { code: `
+          const signature = await api("probe");
+          return { same: globalThis.api === api, signature: signature.includes("mcp__wire__probe("),
+            reply: (await tools.mcp__wire__probe({})).content[0].text };
+        ` } }] }, { text: "done" }]);
+        const turn = await runJson(env, []);
+        const end = turn.ends.get(id);
+        assert(turn.code === 0 && end && !end.isError
+          && isDeepStrictEqual(codemodeResultObject(end), { same: true, signature: true, reply: "wire" })
+          && isDeepStrictEqual(readSessionToolDetails(turn.events, id)?.calls?.map(call => call.name), ["mcp__wire__probe"]),
+          turn.stdout + turn.stderr);
+        return "the discovery global was visible but only the nested MCP call was recorded";
+      }, () => textResult("wire"), "codemode"));
+
+    await runScenario("[#18939] Code Mode names close matches within the models namespace", async env => {
+      const [end] = await runBatchScripts(env, ["await models.generateImage();"]);
+      assert(end.isError && end.text.includes("models.generateImage does not exist.")
+        && end.text.includes("Did you mean models.generateImages?")
+        && end.text.includes('Check for a member with "generateImage" in models.'), end.text);
+      return "the error gave a suggestion in the right namespace";
+    });
+
+    await runScenario("[#18930] Code Mode resolves namespaced MCP members in alternate spellings", env => {
+      const calls: string[] = [];
+      return withWireTools(env, [{ ...batchTool, name: "list_members" }], async () => {
+        const result = await runRawWireCall(env, `
+          const all = [];
+          for (const member of ["list_members", "ListMembers", "list-members", "LIST_MEMBERS"]) {
+            all.push((await tools.mcp__wire[member]({})).content[0].text);
+          }
+          return { all };
+        `);
+        assert(isDeepStrictEqual(result.all, Array(4).fill("listed"))
+          && isDeepStrictEqual(calls, Array(4).fill("list_members")), JSON.stringify({ result, calls }));
+        return "all four spellings invoked the exact discovered server member";
+      }, name => { calls.push(name); return textResult("listed"); }, "codemode");
+    });
+
+    const runBatchRpcPrompt = async (env: IsolatedEnv) => {
+      const child = Bun.spawn([bin, ...modelFlags(mock.baseUrl, ["--codemode"]), "--mode", "rpc", "--no-session"], {
+        cwd: env.cwd, env: env.env, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+      });
+      const reader = child.stdout.getReader();
+      const stderr = new Response(child.stderr).text();
+      const decoder = new TextDecoder();
+      const events: Record<string, unknown>[] = [];
+      const readTurn = async () => {
+        let buffer = "";
+        while (true) {
+          const { done, value } = await reader.read();
+          assert(!done, `RPC stdout closed before agent_end: ${JSON.stringify(events)}`);
+          buffer += decoder.decode(value, { stream: true });
+          const last = buffer.lastIndexOf("\n");
+          if (last < 0) continue;
+          events.push(...parseJsonLines(buffer.slice(0, last + 1)));
+          buffer = buffer.slice(last + 1);
+          if (events.some(event => event.type === "agent_end")) return;
+        }
+      };
+      let deadline: ReturnType<typeof setTimeout> | undefined;
+      try {
+        child.stdin.write(JSON.stringify({ id: "prompt", type: "prompt", message: "Run" }) + "\n");
+        child.stdin.flush();
+        await Promise.race([readTurn(), new Promise<never>((_, reject) => {
+          deadline = setTimeout(() => reject(new Error("RPC prompt did not finish within 5 seconds")), 5000);
+        })]);
+        assert(events.some(event => event.type === "response" && event.id === "prompt" && event.success === true),
+          JSON.stringify(events));
+        child.stdin.end();
+        const code = await Promise.race([child.exited, Bun.sleep(1000).then(() => null)]);
+        assert(code === 0, `RPC did not exit cleanly: ${code}`);
+        assert(await stderr === "", "unexpected RPC stderr");
+        return collectToolEnds(events);
+      } finally {
+        clearTimeout(deadline);
+        await stopFixtureProcess(child);
+        await reader.cancel();
+      }
+    };
+
+    await runScenario("[#18905] Code Mode returns JSON values and plain strings through RPC", async env => {
+      mock.setTurns([
+        { toolCalls: [{ id: "object", name: "codemode", args: { code: "return {a: 1, b: [true, 'café']}" } }] },
+        { toolCalls: [{ id: "plain", name: "codemode", args: { code: "return 'plain'" } }] },
+        { text: "done" },
+      ]);
+      const ends = await runBatchRpcPrompt(env);
+      const object = ends.get("object");
+      const plain = ends.get("plain");
+      assert(ends.size === 2 && object && plain && !object.isError && !plain.isError
+        && isDeepStrictEqual(JSON.parse(scriptBody(object)), { a: 1, b: [true, "café"] })
+        && scriptBody(plain) === "plain", JSON.stringify([...ends]));
+      return "RPC preserved the object structure and emitted the string as plain text";
+    });
+
+    await runScenario("[#18913] Code Mode syntax errors keep their source line through RPC", async env => {
+      mock.setTurns([{ toolCalls: [{ id: "syntax", name: "codemode", args: { code: "const a = 1;\nconst b = ;\nreturn a" } }] },
+        { text: "done" }]);
+      const ends = await runBatchRpcPrompt(env);
+      const error = ends.get("syntax");
+      assert(error?.isError && /SyntaxError: .*\n +at .*codemode\.js:2\b/.test(scriptBody(error)), JSON.stringify(error));
+      return "RPC returned a SyntaxError on the second source line";
+    });
+
+    await runScenario("[#18914] Code Mode runtime errors keep their message and source line through RPC", async env => {
+      mock.setTurns([{ toolCalls: [{ id: "thrown", name: "codemode", args: {
+        code: "const a = 1;\nthrow new TypeError('boom ' + a)",
+      } }] }, { text: "done" }]);
+      const ends = await runBatchRpcPrompt(env);
+      const error = ends.get("thrown");
+      assert(error?.isError && /TypeError: boom 1\n +at .*codemode\.js:2\b/.test(scriptBody(error)), JSON.stringify(error));
+      return "RPC returned the original runtime error and the second source line";
+    });
+
+    await runScenario("[#18910] Code Mode accepts wrapped and large base64 images", async env => {
+      const wrapped = TINY_PNG_BASE64.match(/.{1,12}/g)!.join("\r\n");
+      const large = "iVBORw0KGgoA" + "QUJD".repeat(256 * 1024);
+      const [end] = await runBatchScripts(env, [
+        `image(${JSON.stringify("data:image/png;base64," + wrapped)}); image("data:image/png;base64,iVBORw0KGgoA" + "QUJD".repeat(256 * 1024));`,
+      ]);
+      assert(!end.isError, end.text);
+      const images = end.content.filter(block => block.type === "image");
+      assert(images.length === 2 && images.every(image => image.mimeType === "image/png")
+        && images[0].data === TINY_PNG_BASE64 && images[1].data === large,
+        JSON.stringify(images.map(image => ({ mime: image.mimeType, size: String(image.data).length }))));
+      return "both image payloads survived byte for byte";
+    });
+
+    for (const fixture of [
+      {
+        name: "[#18889] Code Mode search splits camelCase and snake_case and folds plurals",
+        label: "listIssues for the GitHub_repo searches queries HTTPServer",
+        queries: ["issues", "query", "hub", "server", "the"],
+        expected: [true, true, true, true, false],
+      },
+      {
+        name: "[#18890] Code Mode search preserves words at mixed-language identifier boundaries",
+        label: "搜索GitHub_repoIssues résumé cafés",
+        queries: ["搜索", "hub", "issue", "résumé", "cafés", "missing"],
+        expected: [true, true, true, true, true, false],
+      },
+      {
+        name: "[#18891] Code Mode search treats decomposed and composed Unicode as equivalent",
+        label: "Rechercher un café",
+        queries: ["CAFÉ", "cafe\u0301", "teahouse"],
+        expected: [true, true, false],
+      },
+      {
+        name: "[#18892] Code Mode search ignores punctuation, whitespace and emoji",
+        label: "Protocol tools",
+        queries: [" \t，。!? 😀 ", "!? protocol 😀", "😀"],
+        expected: [false, true, false],
+      },
+    ]) {
+      await runScenario(fixture.name, env => runCatalogQuery(env, `
+        const hits = [];
+        for (const word of ${JSON.stringify(fixture.queries)}) {
+          hits.push((await searchTools(word, {namespace: "wire"})).map(tool => tool.name));
+        }
+        return { hits };
+      `, [{ ...batchTool, description: fixture.label }], ({ hits }) => {
+        assert(isDeepStrictEqual(hits, fixture.expected.map(hit => hit ? ["mcp__wire__probe"] : [])), JSON.stringify(hits));
+      }));
+    }
+
+    await runScenario("[#18893] Code Mode search applies relevance ranking and the requested hit limit", env => {
+      const tools = [
+        { ...batchTool, name: "list_issues", description: "List issues in a repository. State open or closed." },
+        { ...batchTool, name: "create_pull_request", description: "Open a pull request." },
+        { ...batchTool, name: "search_issues", description: "Search Linear issues by text." },
+        { ...batchTool, name: "search", description: "Search the documentation." },
+      ];
+      return runCatalogQuery(env, `
+        const names = async (query, limit) => (await searchTools(query, {namespace: "wire", limit})).map(hit => hit.name);
+        return { issue: await names("issue", 8), pull: await names("pull requests", 1),
+          search: await names("search", 1), closed: await names("closed", 8) };
+      `, tools, result => {
+        assert(isDeepStrictEqual(result, {
+          issue: ["mcp__wire__search_issues", "mcp__wire__list_issues"],
+          pull: ["mcp__wire__create_pull_request"],
+          search: ["mcp__wire__search"],
+          closed: ["mcp__wire__list_issues"],
+        }), JSON.stringify(result));
+      });
+    });
+
+    await runScenario("[#18896] Code Mode ranks exact tool names ahead of partial matches", env =>
+      runCatalogQuery(env, `
+        const hits = [];
+        for (const q of ["thread_read", "wire__thread_read", "mcp__wire__thread_read", "Thread_Read", "queue"]) {
+          hits.push((await searchTools(q, {limit: 1}))[0]?.name);
+        }
+        return { hits };
+      `, [
+        { ...batchTool, name: "queue_read", description: "Read a queued message of this thread." },
+        { ...batchTool, name: "thread_read", description: "Read a paginated timeline from any thread." },
+      ], ({ hits }) => {
+        assert(isDeepStrictEqual(hits, [...Array(4).fill("mcp__wire__thread_read"), "mcp__wire__queue_read"]),
+          JSON.stringify(hits));
+      }));
+
   } finally {
     httpMcp.stop();
     mock.stop();
