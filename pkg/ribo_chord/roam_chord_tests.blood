@@ -1280,3 +1280,473 @@ test "Chord source maps and store cursors use distinct base64 alphabets and padd
         assert r25_base64url_decode(invalid).is_err()
     }
 }
+
+priv fn wire_varint_push(mut out: Vec<u8>, v: u64) -> () {
+    let cur = v
+    loop () {
+        let low = (cur & 0x7fu64).to_u8()
+        cur = cur >> 7u64
+        if cur == 0u64 { out.push(low); break }
+        out.push(low | 0x80u8)
+        continue()
+    }
+}
+
+priv fn wire_segmented_frame(kind: u8, id: u64, is_call: bool, json: str, deflated: bool, seg_lens: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = [kind]
+    wire_varint_push(mut out, id)
+    if is_call {
+        wire_varint_push(mut out, 1u64)
+        wire_varint_push(mut out, 0u64)
+    }
+    wire_varint_push(mut out, 3u64)
+    let raw_part = Part.from_str(json, false)
+    let payload_bytes: Vec<u8> = if deflated {
+        node_compression_deflate(raw_part.raw.view_of())
+    } else {
+        raw_part.raw
+    }
+    wire_varint_push(mut out, payload_bytes.len() * 2u64 + (if deflated { 1u64 } else { 0u64 }))
+    for i in 0..payload_bytes.len() { out.push(payload_bytes[i]) }
+    wire_varint_push(mut out, seg_lens.len())
+    for i in 0..seg_lens.len() { wire_varint_push(mut out, seg_lens[i]) }
+    for i in 0..seg_lens.len() {
+        for j in 0..seg_lens[i] { out.push(j.to_u8()) }
+    }
+    out
+}
+
+test "Wire endpoint eagerly validates nested $bytes refs on segmented Call while keeping Results lazy" {
+    // Valid segmented Call (single key, integer index in range, including __proto__ and duplicate final key)
+    for ok_json in [
+        "{\"a\":[{\"b\":{\"$$bytes\":0}}]}",
+        "{\"__proto__\":{\"$$bytes\":0}}",
+        "{\"$$bytes\":\"bad\",\"$$bytes\":0}",
+        "{\"a\":{\"$$bytes\":99},\"a\":1}",
+    ] {
+        let frame = wire_segmented_frame(KIND_CALL, 1u64, true, ok_json, false, [2u64])
+        assert (try decode_wire_envelope(frame.view_of())).is_ok()
+    }
+    // Segmented Call with 0 segments accepts plain JSON without $bytes, rejects $bytes:0
+    let zero_ok = wire_segmented_frame(KIND_CALL, 1u64, true, "{\"ok\":1}", false, [])
+    assert (try decode_wire_envelope(zero_ok.view_of())).is_ok()
+    let zero_bad = wire_segmented_frame(KIND_CALL, 1u64, true, "{\"$$bytes\":0}", false, [])
+    assert (try decode_wire_envelope(zero_bad.view_of())) is .Err(.Protocol { .. })
+    // Relays (decode_wire_envelope_with_limit) remain opaque and do not parse $bytes
+    assert (try decode_wire_envelope_with_limit(zero_bad.view_of(), DEFAULT_MAX_PART_BYTES)).is_ok()
+    // Segmented Results are validated lazily by the consumer after call ownership.
+    let zero_res = wire_segmented_frame(KIND_RESULT, 1u64, false, "{\"$$bytes\":0}", false, [])
+    assert (try decode_wire_envelope(zero_res.view_of())).is_ok()
+
+    // Malformed nested $bytes refs rejected on Call; segmented Result decodes lazily (plain & deflated)
+    for bad_json in [
+        "{\"a\":[{\"$$bytes\":1}]}",
+        "{\"a\":[{\"$$bytes\":\"0\"}]}",
+        "{\"a\":[{\"$$bytes\":0,\"x\":1}]}",
+        "{\"$$bytes\":1.5}",
+        "{\"$$bytes\":-1}",
+        "{\"$$bytes\":true}",
+        "{\"$$bytes\":null}",
+        "{\"$$bytes\":0,\"$$bytes\":\"bad\"}",
+        "{\"\\u0024bytes\":0,\"x\":1}",
+        "{\"__proto__\":{\"$$bytes\":1}}",
+    ] {
+        let bad_call = wire_segmented_frame(KIND_CALL, 1u64, true, bad_json, false, [1u64])
+        assert (try decode_wire_envelope(bad_call.view_of())) is .Err(.Protocol { .. })
+        let bad_res = wire_segmented_frame(KIND_RESULT, 1u64, false, bad_json, false, [1u64])
+        assert (try decode_wire_envelope(bad_res.view_of())).is_ok()
+    }
+    let bad_deflated = wire_segmented_frame(KIND_CALL, 1u64, true, "{\"a\":[{\"$$bytes\":2}]}", true, [1u64])
+    assert (try decode_wire_envelope(bad_deflated.view_of())) is .Err(.Protocol { .. })
+    let lazy_deflated_res = wire_segmented_frame(KIND_RESULT, 1u64, false, "{\"a\":[{\"$$bytes\":2}]}", true, [1u64])
+    assert (try decode_wire_envelope(lazy_deflated_res.view_of())).is_ok()
+
+    // Plain non-segmented Call (flags == 1) accepts literal "$bytes" keys unchanged
+    let plain_call = encode_wire_envelope(WireEnvelope.plain(.Call {
+        call_id: 1u64,
+        hold: 1u64,
+        method: 0u64,
+        old: false,
+        payload: .Some(Payload { body: Part.from_str("{\"$$bytes\":0,\"x\":1}", false), segments: [] }),
+    }))?
+    assert (try decode_wire_envelope(plain_call.view_of())).is_ok()
+    let plain_bad_idx = encode_wire_envelope(WireEnvelope.plain(.Call {
+        call_id: 2u64,
+        hold: 1u64,
+        method: 0u64,
+        old: false,
+        payload: .Some(Payload { body: Part.from_str("{\"$$bytes\":\"literal\"}", false), segments: [] }),
+    }))?
+    assert (try decode_wire_envelope(plain_bad_idx.view_of())).is_ok()
+}
+
+priv fn seg_json_nest(levels: u64, leaf: str) -> str {
+    let sb = std.bytes.Bytes.with_capacity(levels * 2u64 + leaf.len())
+    for _ in 0..levels { sb.push_str("[") }
+    sb.push_str(leaf)
+    for _ in 0..levels { sb.push_str("]") }
+    match try sb.to_str() { .Ok(v) => v, .Err(_) => "" }
+}
+
+test "Wire segmented $bytes indexes accept exact JSON integer spellings on Call eagerly" {
+    for ok_json in [
+        "{\"$$bytes\":0.0}",
+        "{\"$$bytes\":-0}",
+        "{\"$$bytes\":-0.0}",
+        "{\"$$bytes\":1e0}",
+        "{\"$$bytes\":1.0e+0}",
+        "{\"$$bytes\":0E0}",
+        "{\"\\u0024bytes\":0.0}",
+        "{\"$$bytes\":\"bad\",\"\\u0024bytes\":0}",
+    ] {
+        let call = wire_segmented_frame(KIND_CALL, 1u64, true, ok_json, false, [1u64, 2u64])
+        assert (try decode_wire_envelope(call.view_of())).is_ok()
+        let res = wire_segmented_frame(KIND_RESULT, 1u64, false, ok_json, false, [1u64, 2u64])
+        assert (try decode_wire_envelope(res.view_of())).is_ok()
+    }
+    for bad_json in [
+        "{\"$$bytes\":0.5}",
+        "{\"$$bytes\":1.5}",
+        "{\"$$bytes\":-1}",
+        "{\"$$bytes\":2.0}",
+        "{\"$$bytes\":1e400}",
+        "{\"$$bytes\":-1e400}",
+        "{\"$$bytes\":0.0,\"x\":1}",
+        "{\"$$bytes\":\"0.0\"}",
+        "{\"$$bytes\":false}",
+    ] {
+        let call = wire_segmented_frame(KIND_CALL, 1u64, true, bad_json, false, [1u64, 2u64])
+        assert (try decode_wire_envelope(call.view_of())) is .Err(.Protocol { .. })
+        let res = wire_segmented_frame(KIND_RESULT, 1u64, false, bad_json, false, [1u64, 2u64])
+        assert (try decode_wire_envelope(res.view_of())).is_ok()
+    }
+    for syntax_bad in [
+        "{\"$$bytes\":01}",
+        "{\"$$bytes\":1.}",
+        "{\"$$bytes\":.5}",
+        "{\"$$bytes\":+1}",
+        "{\"$$bytes\":1e}",
+        "{\"a\":1,}",
+        "{\"a\":\"\u{1}\"}",
+    ] {
+        let call = wire_segmented_frame(KIND_CALL, 1u64, true, syntax_bad, false, [1u64])
+        assert (try decode_wire_envelope(call.view_of())) is .Err(.InvalidJson { .. })
+        let res = wire_segmented_frame(KIND_RESULT, 1u64, false, syntax_bad, false, [1u64])
+        assert (try decode_wire_envelope(res.view_of())).is_ok()
+    }
+}
+
+test "Wire segmented JSON tracks depth up to 512 on Call eagerly and keeps Result depth lazy" {
+    let leaf = "{\"$$bytes\":0}"
+    let ok200 = seg_json_nest(199u64, leaf)
+    let call200 = wire_segmented_frame(KIND_CALL, 1u64, true, ok200, false, [1u64])
+    assert (try decode_wire_envelope(call200.view_of())).is_ok()
+    let res200 = wire_segmented_frame(KIND_RESULT, 1u64, false, seg_json_nest(199u64, leaf), false, [1u64])
+    assert (try decode_wire_envelope(res200.view_of())).is_ok()
+
+    let max512 = seg_json_nest(511u64, leaf)
+    let call512 = wire_segmented_frame(KIND_CALL, 1u64, true, max512, false, [1u64])
+    assert (try decode_wire_envelope(call512.view_of())).is_ok()
+    let res512 = wire_segmented_frame(KIND_RESULT, 1u64, false, seg_json_nest(511u64, leaf), false, [1u64])
+    assert (try decode_wire_envelope(res512.view_of())).is_ok()
+
+    let bad513 = seg_json_nest(512u64, leaf)
+    let call513 = wire_segmented_frame(KIND_CALL, 1u64, true, bad513, false, [1u64])
+    assert (try decode_wire_envelope(call513.view_of())) is .Err(.Protocol { .. })
+    let res513 = wire_segmented_frame(KIND_RESULT, 1u64, false, seg_json_nest(512u64, leaf), false, [1u64])
+    assert (try decode_wire_envelope(res513.view_of())).is_ok()
+    let arrays513 = wire_segmented_frame(KIND_CALL, 1u64, true, seg_json_nest(513u64, "0"), false, [1u64])
+    assert (try decode_wire_envelope(arrays513.view_of())) is .Err(.Protocol { .. })
+    let arrays_res513 = wire_segmented_frame(KIND_RESULT, 1u64, false, seg_json_nest(513u64, "0"), false, [1u64])
+    assert (try decode_wire_envelope(arrays_res513.view_of())).is_ok()
+
+    // The streaming validator still traverses refs at depth 200.
+    let deep_bad = seg_json_nest(199u64, "{\"$$bytes\":1}")
+    let call_bad = wire_segmented_frame(KIND_CALL, 1u64, true, deep_bad, false, [1u64])
+    assert (try decode_wire_envelope(call_bad.view_of())) is .Err(.Protocol { .. })
+}
+
+test "Wire segmented $bytes key dedup preserves distinct unpaired UTF-16 surrogates on eager Calls" {
+    let malformed_hidden = "{\"\\ud800\":{\"$$bytes\":1},\"\\ud801\":0}"
+    let bad_call = wire_segmented_frame(KIND_CALL, 1u64, true, malformed_hidden, false, [1u64])
+    assert (try decode_wire_envelope(bad_call.view_of())) is .Err(.Protocol { .. })
+    let bad_res = wire_segmented_frame(KIND_RESULT, 1u64, false, malformed_hidden, false, [1u64])
+    assert (try decode_wire_envelope(bad_res.view_of())).is_ok()
+
+    let distinct_ok = "{\"\\ud800\":0,\"\\ud801\":1}"
+    let ok_call = wire_segmented_frame(KIND_CALL, 1u64, true, distinct_ok, false, [1u64])
+    assert (try decode_wire_envelope(ok_call.view_of())).is_ok()
+
+    // Exact duplicate unpaired keys still follow last-occurrence-wins.
+    let shadowed = "{\"\\ud800\":{\"$$bytes\":99},\"\\ud800\":1}"
+    let shadow_call = wire_segmented_frame(KIND_CALL, 1u64, true, shadowed, false, [1u64])
+    assert (try decode_wire_envelope(shadow_call.view_of())).is_ok()
+
+    // Escaped surrogate pair matches the same literal UTF-8 emoji key.
+    let pair = "{\"\\ud83d\\ude00\":{\"$$bytes\":1},\"\u{1F600}\":0}"
+    let pair_call = wire_segmented_frame(KIND_CALL, 1u64, true, pair, false, [1u64])
+    assert (try decode_wire_envelope(pair_call.view_of())).is_ok()
+}
+
+
+priv fn chord_p5_repeat(ch: str, n: u64) -> str {
+    let sb = std.bytes.Bytes.with_capacity(ch.len() * n)
+    for _ in 0..n { sb.push_str(ch) }
+    match try sb.to_str() {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+priv fn chord_p5_notes_consumer(limit: Option<u64>) -> (R31Consumer, u64) {
+    let lim = match limit {
+        .Some(l) => R31PartLimits.with_part(l)
+        .None => R31PartLimits.default()
+    }
+    let c = R31Consumer.new("client", lim, false)
+    c.connect(.None)
+    let _ = c.drain_outbox()
+    let b = c.hold_ref("app.notes", 1u64, 1u64, "{\"session\":\"S1\"}", "server", "{}", .None, true, .None, .None, "owner")
+    let out = c.drain_outbox()
+    let hid = 0u64
+    for i in 0..out.len() {
+        match out[i].frame {
+            .Hold { hold, .. } => { hid = hold }
+            _ => {}
+        }
+    }
+    c.recv_frame(WireEnvelope.plain(.Bound {
+        holds: [BoundEntry {
+            hold: hid,
+            granted: [6u64],
+            members: [
+                MemberValue { member: 4u64, value: Part.from_str("[]", false) },
+                MemberValue { member: 1u64, value: Part.from_str("0", false) },
+            ],
+            failed: [],
+            follows: .None,
+        }],
+    }))
+    let _ = c.drain_outbox()
+    (c, b)
+}
+
+priv fn chord_p5_call_status(c: R31Consumer, cid: u64) -> str {
+    match c.find_call_pos(cid) {
+        .Some(cp) => match c.calls[cp].status {
+            .SettledErr { error } => "err:${error.code}",
+            .SettledOk { .. } => "ok",
+            .Sent => "sent",
+            .Queued => "queued"
+        }
+        .None => "missing"
+    }
+}
+
+test "Wire segmented JSON key dedup validates 25,000 keys in linear time" {
+    provide { std.sys.Host } {
+        let count = 25000u64
+        let sb = std.bytes.Bytes.with_capacity(count * 20u64 + 64u64)
+        sb.push_str("{\"method\":\"places.get\",\"id\":\"wire-persisted\"")
+        for i in 0..count {
+            sb.push_str(",\"k$i\":$i")
+        }
+        sb.push_str("}")
+        let json = match try sb.to_str() {
+            .Ok(s) => s
+            .Err(_) => ""
+        }
+        assert !json.is_empty()
+        let frame = wire_segmented_frame(KIND_CALL, 1u64, true, json, false, [1u64])
+        let timer = std.time.Timer.start()
+        let res = try decode_wire_envelope(frame.view_of())
+        let elapsed = timer.elapsed_ms()
+        assert res.is_ok()
+        assert elapsed < 1000u64
+    }
+}
+
+test "Shared $bytes index parser accepts exact JSON integer spellings and rejects malformed indexes" {
+    for ok in ["0", "-0", "0.0", "-0.0", "1e0", "1.0e+0", "0E0", "100000000000000000000e-20"] {
+        assert parse_bytes_segment_index(ok).is_some()
+    }
+    assert parse_bytes_segment_index("-0") == .Some(0u64)
+    assert parse_bytes_segment_index("1e0") == .Some(1u64)
+    assert parse_bytes_segment_index("1.20e1") == .Some(12u64)
+    assert parse_bytes_segment_index("18446744073709551615") == .Some(std.u64.MAX)
+    for bad in ["", "-1", "0.5", "1.5", "-1e0", "1e400", "18446744073709551616", "01", "1.", ".5", "+1", "1e", " 1", "1 "] {
+        assert parse_bytes_segment_index(bad).is_none()
+    }
+}
+
+test "Shared $bytes index parser handles huge exponents without clamping" {
+    let zeros = chord_p5_repeat("0", 1000000u64)
+    let million_zeros = "1$zeros"
+    assert parse_bytes_segment_index("${million_zeros}e-1000001").is_none()
+    assert parse_bytes_segment_index("${million_zeros}e-1000000") == .Some(1u64)
+    assert parse_bytes_segment_index("0e-100000000") == .Some(0u64)
+    assert parse_bytes_segment_index("1e30").is_none()
+    assert parse_bytes_segment_index("-0.0") == .Some(0u64)
+    assert parse_bytes_segment_index("-1e-100000000").is_none()
+}
+
+test "R31 consumer rejects matched zero-segment flags-3 Result with $bytes ref on non-byte method" {
+    let (c, b) = chord_p5_notes_consumer(.None)
+    let cid = c.call_method(b, "echo", "{}", .None, .None, .None, false)
+    let raw = wire_segmented_frame(KIND_RESULT, cid, false, "{\"$$bytes\":0}", false, [])
+    let env = match try decode_wire_envelope(raw.view_of()) {
+        .Ok(e) => e
+        .Err(_) => { assert false; return }
+    }
+    match env.frame {
+        .Result { payload: .Some(p), .. } => assert p.segmented
+        _ => assert false
+    }
+    c.recv_frame(env)
+    assert chord_p5_call_status(c, cid) == "err:unavailable"
+    assert !c.link_open
+    assert c.host_errors.len() == 1u64
+
+    // Encoded zero-segment flags-3 Payload round-trips its segmented flag.
+    let enc = WireEnvelope.plain(.Result {
+        call_id: 77u64,
+        payload: .Some(Payload {
+            body: Part.from_str("{\"$$bytes\":0}", false),
+            segments: [],
+            segmented: true,
+        }),
+    })
+    let dec = decode_wire_envelope(encode_wire_envelope(enc)?.view_of())?
+    match dec.frame {
+        .Result { payload: .Some(p), .. } => assert p.segmented && p.segments.is_empty()
+        _ => assert false
+    }
+}
+
+test "R31 consumer resolves -0, 0.0, and 1e0 $bytes results to exact segment bytes" {
+    let (c, b) = chord_p5_notes_consumer(.None)
+    let jsons = ["{\"$$bytes\":-0}", "{\"$$bytes\":0.0}", "{\"$$bytes\":1e0}"]
+    for i in 0..jsons.len() {
+        let cid = c.call_method(b, "echo", "{}", .None, .None, .None, false)
+        c.recv_frame(WireEnvelope.plain(.Result {
+            call_id: cid,
+            payload: .Some(Payload {
+                body: Part.from_str(jsons[i], false),
+                segments: [[0x11u8, 0x22u8], [0x33u8, 0x44u8]],
+            }),
+        }))
+        assert c.link_open
+        assert chord_p5_call_status(c, cid) == "ok"
+        let .Some(cp) = c.find_call_pos(cid) else { assert false; return }
+        match c.calls[cp].raw_reply_bytes {
+            .Some(rb) => {
+                assert rb.len() == 2u64
+                if i == 2u64 {
+                    assert rb[0] == 0x33u8 && rb[1] == 0x44u8
+                } else {
+                    assert rb[0] == 0x11u8 && rb[1] == 0x22u8
+                }
+            }
+            .None => assert false
+        }
+    }
+}
+
+test "R31 consumer ignores unmatched malformed or oversized segmented Results and keeps link usable" {
+    let (c, b) = chord_p5_notes_consumer(.Some(64u64))
+    c.recv_frame(WireEnvelope.plain(.Result {
+        call_id: 999u64,
+        payload: .Some(Payload { body: Part.from_str("{\"$$bytes\":1}", false), segments: [[1u8]] }),
+    }))
+    c.recv_frame(WireEnvelope.plain(.Result {
+        call_id: 998u64,
+        payload: .Some(Payload { body: Part.from_str("{\"$$bytes\":0}", false), segments: [] }),
+    }))
+    let pad = chord_p5_repeat("q", 100u64)
+    let big = "\"$pad\""
+    c.recv_frame(WireEnvelope.plain(.Result {
+        call_id: 997u64,
+        payload: .Some(Payload { body: Part.from_str(big, false), segments: [[1u8]] }),
+    }))
+    c.recv_frame(WireEnvelope.plain(.Result {
+        call_id: 996u64,
+        payload: .Some(Payload {
+            body: Part { raw: [255u8, 255u8, 255u8], deflated: true },
+            segments: [[1u8]],
+        }),
+    }))
+    c.recv_frame(WireEnvelope.plain(.Ping))
+    let out = c.drain_outbox()
+    assert out.len() == 1u64
+    match out[0].frame {
+        .Pong => {}
+        _ => assert false
+    }
+    assert c.link_open
+    assert c.host_errors.len() == 0u64
+
+    let cid = c.call_method(b, "echo", "{\"x\":1}", .Some([1u8, 2u8]), .None, .None, false)
+    c.recv_frame(WireEnvelope.plain(.Result {
+        call_id: cid,
+        payload: .Some(Payload { body: Part.from_str("{\"$$bytes\":0}", false), segments: [[9u8]] }),
+    }))
+    assert chord_p5_call_status(c, cid) == "ok"
+    let .Some(cp) = c.find_call_pos(cid) else { assert false; return }
+    match c.calls[cp].raw_reply_bytes {
+        .Some(rb) => assert rb.len() == 1u64 && rb[0] == 9u8
+        .None => assert false
+    }
+}
+
+test "R31 consumer rejects matched malformed segmented Results at the call level and oversized with too_large" {
+    let (c, b) = chord_p5_notes_consumer(.None)
+    let cid = c.call_method(b, "echo", "{}", .None, .None, .None, false)
+    c.recv_frame(WireEnvelope.plain(.Result {
+        call_id: cid,
+        payload: .Some(Payload { body: Part.from_str("{\"$$bytes\":2}", false), segments: [[1u8]] }),
+    }))
+    assert chord_p5_call_status(c, cid) == "err:unavailable"
+    assert !c.link_open
+    assert c.host_errors.len() == 1u64
+
+    let (c2, b2) = chord_p5_notes_consumer(.None)
+    let cid2 = c2.call_method(b2, "echo", "{}", .None, .None, .None, false)
+    let deep = seg_json_nest(513u64, "0")
+    c2.recv_frame(WireEnvelope.plain(.Result {
+        call_id: cid2,
+        payload: .Some(Payload { body: Part.from_str(deep, false), segments: [[1u8]] }),
+    }))
+    assert chord_p5_call_status(c2, cid2) == "err:unavailable"
+    assert !c2.link_open
+
+    let (c3, b3) = chord_p5_notes_consumer(.None)
+    let cid3 = c3.call_method(b3, "echo", "{}", .None, .None, .None, false)
+    c3.recv_frame(WireEnvelope.plain(.Result {
+        call_id: cid3,
+        payload: .Some(Payload {
+            body: Part.from_str("{\"\\ud800\":{\"$$bytes\":2},\"\\ud801\":0}", false),
+            segments: [[1u8]],
+        }),
+    }))
+    assert chord_p5_call_status(c3, cid3) == "err:unavailable"
+    assert !c3.link_open
+
+    let (c4, b4) = chord_p5_notes_consumer(.Some(64u64))
+    let cid4 = c4.call_method(b4, "echo", "{}", .None, .None, .None, false)
+    let pad = chord_p5_repeat("y", 100u64)
+    let big = "\"$pad\""
+    c4.recv_frame(WireEnvelope.plain(.Result {
+        call_id: cid4,
+        payload: .Some(Payload { body: Part.from_str(big, false), segments: [[1u8]] }),
+    }))
+    assert chord_p5_call_status(c4, cid4) == "err:too_large"
+    assert c4.link_open
+    assert c4.host_errors.len() == 0u64
+
+    let cid5 = c4.call_method(b4, "echo", "{}", .None, .None, .None, false)
+    c4.recv_frame(WireEnvelope.plain(.Result {
+        call_id: cid5,
+        payload: .Some(Payload { body: Part.from_str("{\"$$bytes\":-0}", false), segments: [[7u8]] }),
+    }))
+    assert chord_p5_call_status(c4, cid5) == "ok"
+}

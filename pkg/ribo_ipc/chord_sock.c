@@ -478,6 +478,82 @@ int32_t bp_chord_sock_send_frame(int32_t fd,
     return 0;
 }
 
+/* Test helper: write only the frame header (optionally carrying one SCM_RIGHTS
+ * descriptor) with no payload bytes, proving header validation precedes body reads. */
+int32_t bp_chord_sock_send_header_only(int32_t fd,
+                                       uint32_t msg_type,
+                                       uint8_t flags,
+                                       uint32_t payload_len,
+                                       int32_t optional_fd) {
+    if (fd < 0) return -EBADF;
+    if (payload_len > BP_IPC_MAX_FRAME_BYTES) return -EMSGSIZE;
+
+    uint8_t hdr[12];
+    hdr[0] = BP_IPC_MAGIC_0;
+    hdr[1] = BP_IPC_MAGIC_1;
+    hdr[2] = BP_IPC_PROTO_VER;
+    hdr[3] = flags;
+    write_u32_le(hdr + 4u, msg_type);
+    write_u32_le(hdr + 8u, payload_len);
+
+    size_t sent = 0u;
+    bool attach_fd = (optional_fd >= 0);
+    uint64_t deadline_ms = monotonic_ms_now() + BP_IPC_WRITE_TIMEOUT_MS;
+    union {
+        uint8_t buf[CMSG_SPACE(sizeof(int))];
+        struct cmsghdr align;
+    } ctrl;
+
+    while (sent < BP_IPC_HEADER_SIZE) {
+        struct iovec iov;
+        iov.iov_base = hdr + sent;
+        iov.iov_len = BP_IPC_HEADER_SIZE - sent;
+
+        struct msghdr msg;
+        memset(&msg, 0, sizeof(msg));
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1u;
+
+        if (attach_fd) {
+            memset(&ctrl, 0, sizeof(ctrl));
+            msg.msg_control = ctrl.buf;
+            msg.msg_controllen = sizeof(ctrl.buf);
+            struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+            cmsg->cmsg_level = SOL_SOCKET;
+            cmsg->cmsg_type = SCM_RIGHTS;
+            cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+            int pass_fd = (int)optional_fd;
+            memcpy(CMSG_DATA(cmsg), &pass_fd, sizeof(int));
+            msg.msg_controllen = cmsg->cmsg_len;
+        }
+
+        if (monotonic_ms_now() >= deadline_ms) {
+            (void)shutdown(fd, SHUT_RDWR);
+            return -ETIMEDOUT;
+        }
+        ssize_t n = sendmsg(fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n < 0) {
+            int err = errno;
+            if (err == EINTR) continue;
+            if (err == EAGAIN || err == EWOULDBLOCK) {
+                int32_t rc = wait_fd_event(fd, POLLOUT, true, deadline_ms, false);
+                if (rc == 0) continue;
+                (void)shutdown(fd, SHUT_RDWR);
+                return rc;
+            }
+            if (sent != 0u) (void)shutdown(fd, SHUT_RDWR);
+            return -err;
+        }
+        if (n == 0) {
+            if (sent != 0u) (void)shutdown(fd, SHUT_RDWR);
+            return -EPIPE;
+        }
+        sent += (size_t)n;
+        attach_fd = false;
+    }
+    return 0;
+}
+
 static BpRxPartial rx_partial_take(int32_t fd) {
     BpRxPartial cur;
     memset(&cur, 0, sizeof(cur));
@@ -685,8 +761,13 @@ int32_t bp_chord_sock_recv_frame(int32_t fd,
 
         cur.msg_type = read_u32_le(cur.hdr + 4u);
         /* MSG_HELLO through MSG_PONG in lib.blood are contiguous. Reject
-         * unknown types before allocating or waiting for their payload. */
+         * unknown types and mismatched FD flags before allocating or waiting
+         * for their payload. */
         if (cur.msg_type < 1u || cur.msg_type > 6u) {
+            rx_partial_discard(&cur);
+            return -EPROTO;
+        }
+        if ((expects_fd && cur.msg_type != 3u) || (!expects_fd && cur.msg_type == 3u)) {
             rx_partial_discard(&cur);
             return -EPROTO;
         }

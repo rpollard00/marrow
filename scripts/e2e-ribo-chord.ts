@@ -393,6 +393,20 @@ async function main() {
       peers.clear();
     }
   }
+  async function runBloodTest(test: string, label: string, timeout = 180_000) {
+    const proc = spawn("blood", ["test", "pkg/ribo_chord", "-k", test, "--timeout", "60"], {
+      env: { ...process.env, BLOOD_NO_VERDICT_CACHE: "1" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let log = "";
+    for (const stream of [proc.stdout, proc.stderr]) stream.on("data", chunk => { log += chunk; });
+    try {
+      const [status] = await within(once(proc, "exit"), label, timeout);
+      eq(status, 0, log || label);
+    } finally {
+      if (proc.exitCode === null && proc.signalCode === null) proc.kill();
+    }
+  }
   async function writeWal(test: string) {
     const writer = Bun.spawn(["blood", "test", "pkg/ribo_chord", "-k", test], {
       env: { ...process.env, MARROW_CHORD_E2E_DIR: dirs.data, BLOOD_NO_VERDICT_CACHE: "1" },
@@ -909,7 +923,388 @@ async function main() {
         await c.bound(1);
         await c.ping();
       });
+
+      // link/values.test.ts — segmented `$bytes` validation on endpoint decode
+      // vs plain non-segmented JSON where `$bytes` is ordinary data.
+      const segFrame = (kind: number, id: number, json: string, segs: Buffer[], deflated = false) => {
+        const prefix = kind === W.call ? wire(W.call, v(id), v(1), v(0)) : wire(W.result, v(id));
+        return wire(prefix[0], prefix.subarray(1), v(3), rawPart(json, deflated),
+          v(segs.length), ...segs.map(s => v(s.length)), ...segs);
+      };
+      for (const [label, frame] of [
+        ["segmented Call with $bytes index past segments", segFrame(W.call, 1, '{"a":[{"$bytes":1}]}', [Buffer.of(1)])],
+        ["segmented Call with zero segments and $bytes:0", segFrame(W.call, 1, '{"$bytes":0}', [])],
+        ["segmented Call with string $bytes index", segFrame(W.call, 1, '{"a":[{"$bytes":"0"}]}', [Buffer.of(1)])],
+        ["segmented Call with float $bytes index", segFrame(W.call, 1, '{"$bytes":1.5}', [Buffer.of(1), Buffer.of(2)])],
+        ["segmented Call with negative $bytes index", segFrame(W.call, 1, '{"$bytes":-1}', [Buffer.of(1)])],
+        ["segmented Call with bool $bytes index", segFrame(W.call, 1, '{"$bytes":true}', [Buffer.of(1)])],
+        ["segmented Call with null $bytes index", segFrame(W.call, 1, '{"$bytes":null}', [Buffer.of(1)])],
+        ["segmented Call with sibling key next to $bytes", segFrame(W.call, 1, '{"a":[{"$bytes":0,"x":1}]}', [Buffer.of(1)])],
+        ["segmented Call with escaped $bytes and sibling key", segFrame(W.call, 1, '{"\\u0024bytes":0,"x":1}', [Buffer.of(1)])],
+        ["segmented Call where final duplicate $bytes is malformed", segFrame(W.call, 1, '{"$bytes":0,"$bytes":"bad"}', [Buffer.of(1)])],
+        ["segmented Call with out-of-bounds $bytes under __proto__", segFrame(W.call, 1, '{"__proto__":{"$bytes":1}}', [Buffer.of(1)])],
+        ["deflated segmented Call with nested malformed $bytes", segFrame(W.call, 1, '{"a":[{"b":{"$bytes":2}}]}', [Buffer.of(1)], true)],
+      ] as const) {
+        await run(`${transport} closes on ${label}`, async () => {
+          const [bad, good] = await Promise.all([open(), open()]);
+          bad.send(hold(1, PLACES));
+          await bad.bound(1);
+          bad.send(frame);
+          const close = await within(bad.ended, label);
+          if (transport === "WebSocket") eq(close, 1002);
+          await good.ping();
+        });
+      }
+      await run(`${transport} ignores unmatched malformed segmented Results while Ping and Call succeed`, async () => {
+        const c = await open();
+        c.send(hold(1, PLACES));
+        await c.bound(1);
+        // Unmatched segmented Results stay lazy: wire decode never validates
+        // them when no call owns the reply.
+        c.send(segFrame(W.result, 5, '{"a":[{"$bytes":1}]}', [Buffer.of(1)]));
+        c.send(segFrame(W.result, 6, '{"$bytes":0}', []));
+        c.send(segFrame(W.result, 7, `{"deep":${"[".repeat(512)}0${"]".repeat(512)}}`, [Buffer.of(1)]));
+        c.send(segFrame(W.result, 8, '{"\\ud800":{"$bytes":1},"\\ud801":0}', [Buffer.of(1)]));
+        await c.ping();
+        c.send(call(1, 1, 0, { method: "places.get", id: "wire-persisted" }));
+        eq(((await c.result(1)).body as { id: string }).id, "wire-persisted");
+      });
+      await run(`${transport} ignores unmatched oversized segmented Result while Ping and Call succeed`, async () => {
+        const c = await open();
+        c.send(hold(1, PLACES));
+        await c.bound(1);
+        // Compressed payload expanding beyond 64 MiB must not be inflated or rejected.
+        const bigDeflated = deflateRawSync(Buffer.alloc(64 * 1024 * 1024 + 1, 32));
+        c.send(wire(W.result, v(9), v(3), v(bigDeflated.length * 2 + 1), bigDeflated, v(1), v(1), Buffer.of(0)));
+        await c.ping();
+        c.send(call(1, 1, 0, { method: "places.get", id: "wire-persisted" }));
+        eq(((await c.result(1)).body as { id: string }).id, "wire-persisted");
+      });
+      await run(`${transport} accepts plain non-segmented Call with literal $bytes keys`, async () => {
+        const c = await open();
+        c.send(hold(1, PLACES));
+        await c.bound(1);
+        c.send(call(1, 1, 0, { method: "places.get", id: "wire-persisted", $bytes: 0, extra: true }));
+        eq(((await c.result(1)).body as { id: string }).id, "wire-persisted");
+        c.send(call(2, 1, 0, { method: "places.get", id: "wire-persisted", meta: { $bytes: "literal" } }));
+        eq(((await c.result(2)).body as { id: string }).id, "wire-persisted");
+      });
+      await run(`${transport} accepts valid segmented Call with duplicate final key, shadowed key, __proto__, and empty segs`, async () => {
+        const c = await open();
+        c.send(hold(1, PLACES));
+        await c.bound(1);
+        c.send(segFrame(W.call, 1,
+          '{"method":"places.get","id":"wire-persisted","a":{"$bytes":99},"a":1,"b":{"$bytes":"bad","$bytes":0},"__proto__":{"$bytes":0}}',
+          [Buffer.of(9, 8)]));
+        eq(((await c.result(1)).body as { id: string }).id, "wire-persisted");
+        c.send(segFrame(W.call, 2, '{"method":"places.get","id":"wire-persisted"}', []));
+        eq(((await c.result(2)).body as { id: string }).id, "wire-persisted");
+        c.send(segFrame(W.result, 9, '{"blob":{"$bytes":0}}', [Buffer.of(1, 2)]));
+        await c.ping();
+      });
+
+      await run(`${transport} accepts exact JSON integer spellings for segmented $bytes indexes`, async () => {
+        const c = await open();
+        c.send(hold(1, PLACES));
+        await c.bound(1);
+        c.send(segFrame(W.call, 1,
+          '{"method":"places.get","id":"wire-persisted","a":{"$bytes":0.0},"b":{"$bytes":-0},"c":{"$bytes":1e0},"d":{"$bytes":1.0e+0}}',
+          [Buffer.of(1), Buffer.of(2)]));
+        eq(((await c.result(1)).body as { id: string }).id, "wire-persisted");
+        c.send(segFrame(W.result, 9, '{"a":{"$bytes":0.0},"b":{"$bytes":-0},"c":{"$bytes":1e0}}',
+          [Buffer.of(1), Buffer.of(2)]));
+        await c.ping();
+      });
+      await run(`${transport} accepts segmented JSON nesting depth 200`, async () => {
+        const c = await open();
+        c.send(hold(1, PLACES));
+        await c.bound(1);
+        const deep = `{"method":"places.get","id":"wire-persisted","deep":${"[".repeat(199)}0${"]".repeat(199)}}`;
+        c.send(segFrame(W.call, 1, deep, []));
+        eq(((await c.result(1)).body as { id: string }).id, "wire-persisted");
+        await c.ping();
+      });
+      await run(`${transport} rejects segmented JSON nesting depth 513`, async () => {
+        const [bad, good] = await Promise.all([open(), open()]);
+        bad.send(hold(1, PLACES));
+        await bad.bound(1);
+        const deep = `{"method":"places.get","id":"wire-persisted","deep":${"[".repeat(512)}0${"]".repeat(512)}}`;
+        bad.send(segFrame(W.call, 1, deep, [Buffer.of(1)]));
+        const close = await within(bad.ended, "depth 513 rejection");
+        if (transport === "WebSocket") eq(close, 1002);
+        await good.ping();
+      });
+      await run(`${transport} rejects malformed $bytes under distinct unpaired surrogate keys`, async () => {
+        const [bad, good] = await Promise.all([open(), open()]);
+        bad.send(hold(1, PLACES));
+        await bad.bound(1);
+        bad.send(segFrame(W.call, 1, '{"method":"places.get","id":"wire-persisted","\\ud800":{"$bytes":1},"\\ud801":0}',
+          [Buffer.of(1)]));
+        const close = await within(bad.ended, "surrogate key rejection");
+        if (transport === "WebSocket") eq(close, 1002);
+        await good.ping();
+      });
+
+      // remote/consumer.test.ts — error recovery without dropping the hold,
+      // release isolation, and rehold on replacement link.
+      await run(`${transport} recovers from call errors without closing the hold`, async () => {
+        const c = await open();
+        c.send(hold(1, PLACES));
+        await c.bound(1);
+        c.send(call(1, 1, 0, { method: "places.get", id: "does-not-exist" }));
+        const err = await c.error(1);
+        ok(err && typeof err === "object");
+        c.send(call(2, 1, 0, { method: "places.get", id: "wire-persisted" }));
+        eq(((await c.result(2)).body as { id: string }).id, "wire-persisted");
+        await c.ping();
+      });
+      await run(`${transport} isolates released hold errors while sibling keeps receiving deltas`, async () => {
+        const c = await open();
+        c.send(hold(1, PLACES));
+        c.send(hold(2, PLACES));
+        await c.bound(1);
+        await c.bound(2);
+        c.send(wire(W.release, v(1)));
+        c.send(call(1, 1, 0, { method: "places.get", id: "wire-persisted" }));
+        ok(JSON.stringify(await c.error(1)).includes("Unbound hold"));
+        c.send(call(2, 2, 1, { id: `iso-${transport.toLowerCase()}`, name: "Isolated", directory: dirs.home }));
+        const [st] = await c.states();
+        eq(st.id, 2);
+        eq(st.members.get(0), [["r", (await c.result(2)).body]]);
+      });
+
+      // data/failure.test.ts & state/framed.test.ts & host/cached-member.test.ts
+      await run(`${transport} accepts all four Failed cause kinds and rejects unknown kind 4`, async () => {
+        const c = await open();
+        const errJson = text('{"kind":"plugin","code":"unavailable","message":"temporarily down"}');
+        for (const kind of [0, 1, 2, 3]) {
+          c.send(wire(W.failed, v(1), v(kind), errJson, v(0)));
+        }
+        await c.ping();
+        c.send(wire(W.failed, v(1), v(4), errJson, v(0)));
+        const close = await within(c.ended, "unknown fail cause rejection");
+        if (transport === "WebSocket") eq(close, 1002);
+      });
+      await run(`${transport} compresses large nested State delta and Result byte-exact`, async () => {
+        const c = await open();
+        const pad = "nested-frame-".repeat(1500);
+        c.send(hold(1, PLACES));
+        await c.bound(1);
+        c.send(call(1, 1, 1, { id: `big-${transport.toLowerCase()}`, name: pad, directory: dirs.home }));
+        const [st] = await c.states();
+        const res = await c.result(1);
+        eq(st.compressed, 1);
+        eq(res.compressed, 1);
+        eq((res.body as { name: string }).name, pad);
+        eq(st.members.get(0), [["r", res.body]]);
+      });
+      await run(`${transport} rejects malformed Bound error JSON and truncated State part`, async () => {
+        const [bad1, bad2, good] = await Promise.all([open(), open(), open()]);
+        bad1.send(wire(W.bound, v(1), v(1), v(0), v(0), v(2), v(0), text("{")));
+        const c1 = await within(bad1.ended, "malformed Bound error_json");
+        if (transport === "WebSocket") eq(c1, 1002);
+        bad2.send(wire(W.state, v(1), v(1), v(1), v(0), v(20), Buffer.of(0x7b)));
+        const c2 = await within(bad2.ended, "truncated State ops part");
+        if (transport === "WebSocket") eq(c2, 1002);
+        await good.ping();
+      });
+      await run(`${transport} swaps Follow sets cleanly across fresh, retired, and empty transitions`, async () => {
+        const c = await open();
+        c.send(hold(1, WORKSPACE, { workspace: "home" }, [0]));
+        await c.bound(1);
+        c.send(follow(1, 2, [0, 2]));
+        const [s2] = await c.states();
+        eq(s2.retired, []);
+        eq(s2.fresh, [[0, 2], [2, 2]]);
+        c.send(follow(1, 3, [2]));
+        const [s3] = await c.states();
+        eq(s3.retired, [0]);
+        eq(s3.fresh, [[2, 3]]);
+        c.send(follow(1, 4, []));
+        const [s4] = await c.states();
+        eq(s4.retired, [2]);
+        eq(s4.fresh, []);
+        c.send(follow(1, 5, [0, 2]));
+        const [s5] = await c.states();
+        eq(s5.retired, []);
+        eq(s5.fresh, [[0, 5], [2, 5]]);
+      });
+      await run(`${transport} replays consecutive mutations in identical commit order`, async () => {
+        const [w, obs] = await Promise.all([open(), open()]);
+        w.send(hold(1, PLACES));
+        obs.send(hold(1, PLACES));
+        await w.bound(1);
+        await obs.bound(1);
+        const prefix = `seq-${transport.toLowerCase()}`;
+        const ids = [`${prefix}-1`, `${prefix}-2`, `${prefix}-3`];
+        for (let i = 0; i < ids.length; i++) {
+          w.send(call(i + 1, 1, 1, { id: ids[i], name: `Seq ${i}`, directory: dirs.home }));
+        }
+        const seen: string[] = [];
+        for (let i = 0; i < ids.length; i++) {
+          const [st] = await obs.states();
+          const [[op, row]] = st.members.get(0) as [[string, { id: string }]];
+          eq(op, "r");
+          seen.push(row.id);
+          await w.states();
+          await w.result(i + 1);
+        }
+        eq(seen, ids);
+      });
     }
+
+    // link/ipc.test.ts — header FD flag mismatch, half-close, and ordered burst.
+    await run("Unix IPC rejects unexpected HAS_FD on Ping before reading payload", async () => {
+      const [bad, good] = await Promise.all([local(false), local()]);
+      const hdr = ipc(IPC.ping, Buffer.alloc(0));
+      hdr[3] = 1;
+      hdr.writeUInt32LE(4096, 8);
+      bad.write(hdr);
+      await within(bad.ended, "HAS_FD mismatch rejection");
+      await good.ping();
+    });
+    for (const [label, partial] of [
+      ["mid-header half-close", ipc(IPC.wire, wire(W.ping)).subarray(0, 5)],
+      ["mid-payload half-close", ipc(IPC.wire, call(1, 1, 0, { pad: "x".repeat(64) })).subarray(0, 20)],
+    ] as const) {
+      await run(`Unix IPC closes cleanly on ${label} without affecting sibling`, async () => {
+        const good = await local();
+        let done!: () => void;
+        const closed = new Promise<void>(res => { done = res; });
+        const sock = await Bun.connect({
+          unix: path,
+          socket: {
+            data() {},
+            end() { done(); },
+            close() { done(); },
+            error() { done(); },
+          },
+        });
+        sock.write(partial);
+        sock.flush();
+        sock.shutdown();
+        await within(closed, label);
+        sock.end();
+        await good.ping();
+      });
+    }
+    await run("Unix IPC answers a complete Wire Ping sent right before half-close", async () => {
+      const chunks: Buffer[] = [];
+      let done!: () => void;
+      const closed = new Promise<void>(res => { done = res; });
+      const sock = await Bun.connect({
+        unix: path,
+        socket: {
+          data(_s, chunk) { chunks.push(Buffer.from(chunk)); },
+          end() { done(); },
+          close() { done(); },
+          error() { done(); },
+        },
+      });
+      sock.write(Buffer.concat([ipc(IPC.wire, hello()), ipc(IPC.wire, wire(W.ping))]));
+      sock.flush();
+      sock.shutdown();
+      await within(closed, "clean half-close completion");
+      sock.end();
+      const data = Buffer.concat(chunks);
+      ok(data.length >= 13, `expected >= 13 bytes, got ${data.length} (${data.toString("hex")})`);
+      const replies: number[] = [];
+      let off = 0;
+      while (off + 12 <= data.length) {
+        eq([...data.subarray(off, off + 4)], [0x43, 0x49, 1, 0]);
+        eq(data.readUInt32LE(off + 4), IPC.wire);
+        const len = data.readUInt32LE(off + 8);
+        ok(off + 12 + len <= data.length);
+        replies.push(data[off + 12]);
+        off += 12 + len;
+      }
+      eq(off, data.length);
+      eq(replies, [W.hello, W.pong]);
+    });
+    await run("Unix IPC preserves sequence order across a 32-frame Ping burst", async () => {
+      const c = await local(false);
+      const encodePing = (i: number) => i < 24 ? Buffer.of(0x81, i) : Buffer.of(0x81, 0x18, i);
+      const batch = Buffer.concat(Array.from({ length: 32 }, (_, i) => ipc(IPC.ping, encodePing(i))));
+      c.write(batch);
+      for (let i = 0; i < 32; i++) {
+        eq(await c.inbox.read(), { type: IPC.pong, body: encodePing(i) });
+      }
+    });
+
+    // link/websocket.test.ts — missing credential, subprotocol negotiation,
+    // and fragmented binary WebSocket continuation frames.
+    await run("WebSocket rejects upgrade missing pi.token credential", async () => {
+      const [status, ...headers] = await upgradeHeaders(port, "pi-roam");
+      ok(status.startsWith("http/1.1 401 ") || status.startsWith("http/1.1 403 "));
+      ok(!headers.some(h => h.startsWith("sec-websocket-protocol:")));
+      await (await web()).ping();
+    });
+    await run("WebSocket negotiates pi-roam with mixed subprotocol order without leaking token", async () => {
+      const [status, ...headers] = await upgradeHeaders(port, `custom, pi-roam, pi.token.${token}`);
+      ok(status.startsWith("http/1.1 101 "));
+      eq(headers.filter(h => h.startsWith("sec-websocket-protocol:")), ["sec-websocket-protocol: pi-roam"]);
+      ok(!headers.some(h => h.includes("pi.token.")));
+    });
+    await run("WebSocket reassembles fragmented binary continuation frames for Hello and Ping", async () => {
+      const socket = createConnection({ host: "127.0.0.1", port });
+      const maskFrame = (opcode: number, fin: boolean, payload: Buffer) => {
+        const mask = randomBytes(4);
+        const hdr = Buffer.alloc(payload.length < 126 ? 6 : 8);
+        hdr[0] = (fin ? 0x80 : 0) | opcode;
+        if (payload.length < 126) {
+          hdr[1] = 0x80 | payload.length;
+          mask.copy(hdr, 2);
+        } else {
+          hdr[1] = 0x80 | 126;
+          hdr.writeUInt16BE(payload.length, 2);
+          mask.copy(hdr, 4);
+        }
+        const masked = Buffer.from(payload);
+        for (let i = 0; i < masked.length; i++) masked[i] ^= mask[i & 3];
+        return Buffer.concat([hdr, masked]);
+      };
+      try {
+        await within(new Promise<void>((res, rej) => {
+          let pending = "";
+          socket.on("error", rej);
+          socket.on("connect", () => socket.write([
+            "GET /chord HTTP/1.1", `Host: 127.0.0.1:${port}`, `Origin: http://127.0.0.1:${port}`,
+            "Connection: Upgrade", "Upgrade: websocket", "Sec-WebSocket-Version: 13",
+            `Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}`,
+            `Sec-WebSocket-Protocol: pi-roam, pi.token.${token}`, "", "",
+          ].join("\r\n")));
+          const onData = (chunk: Buffer) => {
+            pending += chunk.toString("latin1");
+            if (pending.includes("\r\n\r\n")) {
+              ok(pending.startsWith("HTTP/1.1 101 "));
+              socket.off("data", onData);
+              res();
+            }
+          };
+          socket.on("data", onData);
+        }), "raw WS upgrade");
+        const hi = hello();
+        const mid = Math.floor(hi.length / 2);
+        const replyBuf = new Promise<Buffer>((res, rej) => {
+          let acc = Buffer.alloc(0);
+          socket.on("error", rej);
+          socket.on("data", (chunk) => {
+            acc = Buffer.concat([acc, chunk]);
+            if (acc.length >= 2) {
+              const len = acc[1] & 0x7f;
+              if (acc.length >= 2 + len) res(acc.subarray(2, 2 + len));
+            }
+          });
+        });
+        socket.write(maskFrame(0x2, false, hi.subarray(0, mid)));
+        await Bun.sleep(10);
+        socket.write(maskFrame(0x0, true, hi.subarray(mid)));
+        const reply = await within(replyBuf, "fragmented WS Hello reply");
+        eq(reply[0], W.hello);
+      } finally {
+        socket.destroy();
+      }
+    });
     const traceCall = (trace: unknown) => wire(W.call | 64, text(JSON.stringify(trace)), v(7), v(1), v(0), v(0));
     for (const [name, bad] of [
       ["257-code-point address kind", hold(1, PLACES, {}, undefined, "🍊".repeat(257))],
@@ -1276,6 +1671,10 @@ async function main() {
       } finally {
         if (probe.exitCode === null && probe.signalCode === null) probe.kill();
       }
+    });
+    await run("matched flags-3 zero-segment Result with $bytes:0 on a non-byte method is rejected cleanly", async () => {
+      await runBloodTest("R31 consumer rejects matched zero-segment flags-3 Result",
+        "matched zero-segment segmented Result rejection");
     });
     await run("invalid browser credentials cannot open a mutation channel", async () => {
       await rejects(websocket(port, "invalid"), /upgrade rejected/);
