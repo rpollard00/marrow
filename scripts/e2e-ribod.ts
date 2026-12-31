@@ -9752,6 +9752,1232 @@ async function main() {
       }));
     }
 
+    // Batch 9 — live Things mutations, file operations, plugin lifecycle, and durable recovery.
+    type BatchWorkspace = { workspace: string; name: string; parent: string | null; present: boolean };
+    type BatchArchiveRow = { workspace: string; parent: string; name: string; archivedAt: number };
+    type BatchArchive = { rows: BatchArchiveRow[]; moreAfter: boolean };
+
+    const withBatchPeer = (
+      check: (peer: ChordWsClient, fixture: { home: string; dir: string }) => Promise<void>,
+    ) => withLiveDaemon(({ port }, fixture) => withOwnerPeer(port, fixture.dir, peer => check(peer, fixture)));
+
+    function batchWorld(peer: ChordWsClient) {
+      const place = (workspace: string) => peer.hold("pi.things.workspace", { workspace });
+      const archiveList = (workspace: string) => peer.hold("pi.things.archived-list", { workspace });
+      const make = async (parent: string, name: string, kind = "pi.things.folder") => {
+        const hold = await place(parent);
+        try {
+          const { workspace } = JSON.parse((await peer.call(hold.holdId, 2, { kind, name, input: {} }))!) as { workspace: string };
+          assert(workspace, "workspace creation returned no id");
+          return workspace;
+        } finally {
+          peer.release(hold.holdId);
+        }
+      };
+      const setArchived = async (parent: string, workspace: string, archived: boolean) => {
+        const hold = await place(parent);
+        try {
+          deepEqual(JSON.parse((await peer.call(hold.holdId, 0, { workspace, archived }))!), { archived });
+        } finally {
+          peer.release(hold.holdId);
+        }
+      };
+      const remove = async (parent: string, workspace: string) => {
+        const hold = await place(parent);
+        try {
+          await peer.call(hold.holdId, 4, { workspace });
+        } finally {
+          peer.release(hold.holdId);
+        }
+      };
+      const info = async (workspace: string) => {
+        const hold = await place(workspace);
+        try {
+          return peer.getMember<BatchWorkspace>(hold.holdId, 2);
+        } finally {
+          peer.release(hold.holdId);
+        }
+      };
+      return { place, archiveList, make, setArchived, remove, info };
+    }
+
+    await run("[#11439] A fresh Pi has one root and accepts creation under an existing workspace", () =>
+      withBatchPeer(async (peer) => {
+        const world = batchWorld(peer);
+        const root = await world.place("home");
+        deepEqual(peer.getMember<BatchWorkspace>(root.holdId, 2).parent, null);
+        deepEqual(peer.getMember<BatchArchive>(root.holdId, 1).rows, []);
+        const team = await world.make("home", "Team");
+        const child = await world.make(team, "Child");
+        deepEqual((await world.info(child)).parent, team);
+        const absent = await world.place("absent-parent");
+        await peer.callExpectError(absent.holdId, 2, { kind: "pi.things.folder", name: "Orphan", input: {} });
+        deepEqual((await world.info("absent-parent")).present, false);
+      }),
+    );
+
+    async function batchNativeMembers(dir: string, contract: ContractName, params: unknown) {
+      const socket = createConnection(join(dir, "chord.sock"));
+      const chunks = socket[Symbol.asyncIterator]();
+      let pending = Buffer.alloc(0);
+      const send = (wire: Uint8Array) => {
+        const header = Buffer.from([0x43, 0x49, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0]);
+        header.writeUInt32LE(wire.byteLength, 8);
+        socket.write(Buffer.concat([header, wire]));
+      };
+      const read = async () => {
+        while (pending.length < 12 || pending.length < 12 + pending.readUInt32LE(8)) {
+          const chunk = await waitWithDeadline(chunks.next(), "Chord packet");
+          assert(!chunk.done, "Chord closed before returning a packet");
+          pending = Buffer.concat([pending, chunk.value]);
+        }
+        deepEqual([...pending.subarray(0, 4)], [0x43, 0x49, 1, 0]);
+        deepEqual(pending.readUInt32LE(4), 2);
+        const end = 12 + pending.readUInt32LE(8);
+        const { frame } = decodeEnvelope(pending.subarray(12, end));
+        pending = pending.subarray(end);
+        return frame;
+      };
+      try {
+        send(encodeHello(randomUUID()));
+        const hello = await read();
+        assert(hello.kind === "hello" && hello.protocol === WIRE_PROTOCOL_VERSION, JSON.stringify(hello));
+        const { v, fp } = CONTRACTS[contract];
+        send(encodeHold(1, contract, v, fp, params));
+        const bound = await read();
+        assert(bound.kind === "bound" && bound.holds.length === 1 && bound.holds[0].hold === 1, JSON.stringify(bound));
+        return bound.holds[0].members;
+      } finally {
+        socket.destroy();
+      }
+    }
+
+    await run("[#11528] Workspace info over chord.sock reports its parent independently of activity", () =>
+      withBatchPeer(async (peer, { dir }) => {
+        const world = batchWorld(peer);
+        const child = await world.make("home", "Nested");
+        for (const [id, parent] of [["home", null], [child, "home"]] as const) {
+          const members = new Map(await batchNativeMembers(dir, "pi.things.workspace", { workspace: id }));
+          const info = JSON.parse(members.get(2)!) as BatchWorkspace;
+          const activity = JSON.parse(members.get(0)!) as { touchedAt: number; attention: string };
+          deepEqual([info.workspace, info.parent, info.present], [id, parent, true]);
+          assert(typeof activity.touchedAt === "number" && activity.attention === "none", JSON.stringify(activity));
+          assert(!("touchedAt" in info) && !("parent" in activity), JSON.stringify({ info, activity }));
+        }
+      }),
+    );
+
+    await run("[#10445] A leaf refuses nested workspaces while its parent can make folders and sessions", () =>
+      withBatchPeer(async (peer) => {
+        const world = batchWorld(peer);
+        const team = await world.make("home", "Team");
+        const session = await world.make(team, "Leaf", "pi.sessions.session");
+        const folder = await world.make(team, "Container");
+        const leaf = await world.place(session);
+        for (const kind of ["pi.things.folder", "pi.sessions.session", "pi.coding.project"]) {
+          await peer.callExpectError(leaf.holdId, 2, { kind, name: "Impossible", input: {} });
+        }
+        deepEqual(peer.getMember<BatchArchive>(leaf.holdId, 1).rows, []);
+        deepEqual((await world.info(folder)).parent, team);
+      }),
+    );
+
+    await run("[#11447] Removing a workspace removes the Things living there", () =>
+      withBatchPeer(async (peer, { dir }) => {
+        const world = batchWorld(peer);
+        const parent = await world.make("home", "Workspace");
+        const local = await world.place(parent);
+        const { thing } = JSON.parse((await peer.call(local.holdId, 1, {
+          kind: "pi.markdown-documents.document", name: "Notes", input: { markdown: "# Notes" },
+        }))!);
+        const db = new Database(join(dir, "server", "store.sqlite"), { readonly: true });
+        try {
+          const stored = db.query("SELECT workspace_id FROM roam_arch_places WHERE thing_id = ?");
+          deepEqual(stored.all(thing), [{ workspace_id: parent }]);
+          await world.remove("home", parent);
+          deepEqual(stored.all(thing), []);
+          const { v, fp } = CONTRACTS["pi.things.thing-place"];
+          const gone = await peer.holdRaw("pi.things.thing-place", v, fp, { thing });
+          deepEqual(gone.frame.kind, "failed");
+        } finally {
+          db.close();
+        }
+      }),
+    );
+
+    await run("[#11514] Archive accepts a direct child and refuses a Thing, a grandchild, and an unknown workspace", () =>
+      withBatchPeer(async (peer) => {
+        const world = batchWorld(peer);
+        const team = await world.make("home", "Team");
+        const quiet = await world.make(team, "Quiet");
+        const root = await world.place("home");
+        const { thing } = JSON.parse((await peer.call(root.holdId, 1, {
+          kind: "pi.markdown-documents.document", name: "Notes", input: {},
+        }))!);
+        for (const workspace of [thing, quiet, "no-workspace"]) {
+          await peer.callExpectError(root.holdId, 0, { workspace, archived: true });
+        }
+        deepEqual((await world.info(quiet)).present, true);
+        await world.setArchived("home", team, true);
+        deepEqual((await world.info(quiet)).present, false);
+      }),
+    );
+
+    await run("[#11518] Held workspaces and documents become unreadable while archived and return after restore", () =>
+      withBatchPeer(async (peer) => {
+        const world = batchWorld(peer);
+        const team = await world.make("home", "Team");
+        const child = await world.make(team, "Child");
+        const held = await world.place(child);
+        const made = JSON.parse((await peer.call(held.holdId, 1, {
+          kind: "pi.markdown-documents.document", name: "Plan", input: { markdown: "# Plan" },
+        }))!);
+        const document = await peer.hold("pi.markdown-documents.document", { thing: made.thing });
+        deepEqual(JSON.parse((await peer.call(document.holdId, 1, {}))!).markdown, "# Plan");
+        await world.setArchived("home", team, true);
+        await peer.waitForMember<BatchWorkspace>(held.holdId, 2, info => !info.present);
+        await peer.callExpectError(document.holdId, 1, {});
+        await world.setArchived("home", team, false);
+        await peer.waitForMember<BatchWorkspace>(held.holdId, 2, info => info.present);
+        deepEqual(JSON.parse((await peer.call(document.holdId, 1, {}))!).markdown, "# Plan");
+      }),
+    );
+
+    await run("[#9900] Restoration removes access through an already held ArchivedPlace", () =>
+      withBatchPeer(async (peer) => {
+        const world = batchWorld(peer);
+        const team = await world.make("home", "Team");
+        const old = await world.make(team, "Old");
+        await world.setArchived(team, old, true);
+        const placed = await peer.hold("pi.things.archived-place", { workspace: old });
+        deepEqual([peer.getMember(placed.holdId, 0), peer.getMember(placed.holdId, 1)], ["Old", team]);
+        await world.setArchived(team, old, false);
+        const failed = await peer.waitFor(frame => frame.kind === "state" &&
+          frame.holds.some(hold => hold.hold === placed.holdId && hold.retired.includes(0)));
+        deepEqual(failed.kind, "state");
+        const { v, fp } = CONTRACTS["pi.things.archived-place"];
+        deepEqual((await peer.holdRaw("pi.things.archived-place", v, fp, { workspace: old })).frame.kind, "failed");
+      }),
+    );
+
+    async function batchFiles(peer: ChordWsClient) {
+      const { holdId } = await peer.hold("pi.files.files", { machine: "local" });
+      return {
+        call: async (method: number, args: Record<string, unknown>) =>
+          JSON.parse((await peer.call(holdId, method, args))!),
+        refuse: (method: number, args: Record<string, unknown>) => peer.callExpectError(holdId, method, args),
+      };
+    }
+
+    function batchWrite(home: string, files: Record<string, string | Uint8Array>) {
+      for (const [name, contents] of Object.entries(files)) {
+        const path = join(home, name);
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(path, contents);
+      }
+    }
+
+    await run("[#2332] A person with Use can read, inspect, and list the machine's files", () =>
+      withBatchPeer(async (peer, { home }) => {
+        const path = join(home, "hello.txt");
+        writeFileSync(path, "Hello, Files!");
+        const files = await batchFiles(peer);
+        deepEqual(await files.call(9, { path }), { kind: "text", text: "Hello, Files!", size: 13 });
+        const info = await files.call(5, { path });
+        deepEqual([info.kind, info.path, info.name], ["file", path, "hello.txt"]);
+        const list = await peer.hold("pi.files.folder", { machine: "local", path: home });
+        const { rows } = peer.getMember<{ rows: { name: string; path: string }[] }>(list.holdId, 0);
+        deepEqual(rows.map(row => [row.name, row.path]), [["hello.txt", path]]);
+      }),
+    );
+
+    await run("[#2345] Folder choice and completion both use the resolved local spelling", () =>
+      withBatchPeer(async (peer, { home }) => {
+        batchWrite(home, { "real/sub/note.txt": "note" });
+        symlinkSync("real", join(home, "alias"));
+        const folder = join(home, "real/sub");
+        const typed = `${home}/alias/./sub/../sub//`;
+        const files = await batchFiles(peer);
+        deepEqual(await files.call(4, { path: typed }), folder);
+        deepEqual(await files.call(1, { folder: typed, prefix: "no" }), {
+          folder, partial: false, entries: [{ name: "note.txt", kind: "file" }],
+        });
+      }),
+    );
+
+    await run("[#2347] A file on the way blocks folder creation and keeps its contents", () =>
+      withBatchPeer(async (peer, { home }) => {
+        const path = join(home, "occupied");
+        writeFileSync(path, "still a file");
+        const files = await batchFiles(peer);
+        await files.refuse(6, { path: join(path, "child", "grandchild") });
+        deepEqual(readFileSync(path, "utf8"), "still a file");
+        deepEqual(readdirSync(home), ["occupied"]);
+      }),
+    );
+
+    await run("[#2349] Folder planning refuses a file on the way and a dangling folder link", () =>
+      withBatchPeer(async (peer, { home }) => {
+        const path = join(home, "occupied");
+        const link = join(home, "dangling");
+        writeFileSync(path, "still a file");
+        symlinkSync("absent", link);
+        const files = await batchFiles(peer);
+        await files.refuse(7, { path: join(path, "child") });
+        await files.refuse(7, { path: join(link, "child") });
+        deepEqual(readFileSync(path, "utf8"), "still a file");
+        assert(!existsSync(join(home, "absent")), "planning created the dangling target");
+      }),
+    );
+
+    await run("[#2350] Linux folder creation and planning refuse Windows drive spellings", () =>
+      withBatchPeer(async (peer, { home }) => {
+        const files = await batchFiles(peer);
+        for (const path of ["C:/project/draft", "D:\\project\\draft"]) {
+          for (const method of [6, 7]) {
+            assert((await files.refuse(method, { path })).includes("absolute path"), path);
+          }
+        }
+        deepEqual(readdirSync(home), []);
+      }),
+    );
+
+    for (const { title, shown, hidden } of [
+      { title: "[#2232] The default list hides dotted tool state, caches, and repository internals",
+        shown: [".gitignore"], hidden: [".git", ".cache", ".DS_Store", ".zsh_history", ".venv"] },
+      { title: "[#2233] The default list hides desktop junk regardless of case",
+        shown: ["notes.txt"], hidden: ["Thumbs.db", "desktop.ini", ".DS_Store", "THUMBS.DB", "Desktop.INI"] },
+      { title: "[#2234] Project dotfiles and files named for project tools remain visible",
+        shown: [".gitignore", ".github", ".env", ".env.local", ".editorconfig", ".prettierrc.json", ".pi"], hidden: [".cache"] },
+      { title: "[#2235] Ordinary folder entries are visible in the default list",
+        shown: ["src", "README.md", "a.b", "env", "x.gitignore"], hidden: [] },
+    ]) {
+      await run(title, () => withBatchPeer(async (peer, { home }) => {
+        for (const name of [...shown, ...hidden]) writeFileSync(join(home, name), name);
+        const hold = await peer.hold("pi.files.folder", { machine: "local", path: home });
+        const names = (hiddenHold: number) => peer.getMember<{ rows: { name: string }[] }>(hiddenHold, 0).rows.map(row => row.name).sort();
+        deepEqual(names(hold.holdId), shown.toSorted());
+        const all = await peer.hold("pi.files.folder", { machine: "local", path: home, hidden: true });
+        deepEqual(names(all.holdId), [...shown, ...hidden].sort());
+      }));
+    }
+
+    type BatchFound = { files: { path: string; kind: string; score: number }[]; partial: boolean };
+
+    await run("[#2319] Folder-only search matches directory paths without returning their files", () =>
+      withBatchPeer(async (peer, { home }) => {
+        batchWrite(home, { "src/pi/readme.md": "", "src/pi-tools/index.ts": "", "notes/pi.txt": "" });
+        const files = await batchFiles(peer);
+        const result: BatchFound = await files.call(11, { path: home, query: "pi", only: "folders" });
+        deepEqual(result.files.map(({ kind, path }) => [kind, path]).sort(), [
+          ["directory", "src/pi"], ["directory", "src/pi-tools"],
+        ]);
+        deepEqual(result.partial, false);
+      }),
+    );
+
+    await run("[#2320] File search ranks dotted paths after visible paths unless the query names a dot", () =>
+      withBatchPeer(async (peer, { home }) => {
+        batchWrite(home, { "src/env.ts": "", ".env": "", ".config/env.json": "", "docs/environment.md": "" });
+        const files = await batchFiles(peer);
+        const ordinary: BatchFound = await files.call(11, { folder: home, query: "env" });
+        const paths = ordinary.files.map(row => row.path);
+        const visible = paths.filter(path => !path.startsWith("."));
+        assert(visible.includes("src/env.ts") && visible.includes("docs/environment.md"), JSON.stringify(paths));
+        deepEqual(paths.slice(-2).sort(), [".config/env.json", ".env"]);
+        const dotted: BatchFound = await files.call(11, { folder: home, query: ".env" });
+        deepEqual(dotted.files[0]?.path, ".env");
+      }),
+    );
+
+    await run("[#2321] Scores in the returned file search order never increase", () =>
+      withBatchPeer(async (peer, { home }) => {
+        batchWrite(home, { "todo": "", "src/to-do-list.ts": "", ".todo": "", "docs/todo-summary.txt": "" });
+        const files = await batchFiles(peer);
+        const result: BatchFound = await files.call(11, { folder: home, query: "todo" });
+        deepEqual(result.files[0]?.path, "todo");
+        assert(result.files.some(row => row.path === ".todo"), JSON.stringify(result));
+        const scores = result.files.map(row => row.score);
+        assert(scores.length >= 3 && scores.every(Number.isFinite), JSON.stringify(result));
+        deepEqual(scores, scores.toSorted((a, b) => b - a));
+      }),
+    );
+
+    await run("[#2325] Search charges skipped folders against its entry bound", () =>
+      withBatchPeer(async (peer, { home }) => {
+        batchWrite(home, { "node_modules/todo.txt": "ignored", ".git/todo.txt": "ignored", "src/todo.txt": "kept" });
+        const call = await promptSwitchCommands(peer);
+        const full = await call("files.search_bounded", { folder: home, query: "todo" });
+        deepEqual(full.files, ["src/todo.txt"]);
+        assert(full.entries_read >= 4 && !full.partial, JSON.stringify(full));
+        const cut = await call("files.search_bounded", { folder: home, query: "todo", maxEntries: 2 });
+        deepEqual([cut.partial, cut.entries_read], [true, 2]);
+        assert(cut.files.every((path: string) => path === "src/todo.txt"), JSON.stringify(cut));
+      }),
+    );
+
+    await run("[#2328] A search at its entry bound reports a partial listing", () =>
+      withBatchPeer(async (peer, { home }) => {
+        batchWrite(home, Object.fromEntries(Array.from({ length: 24 }, (_, i) => [`todo-${i}.txt`, ""])));
+        const call = await promptSwitchCommands(peer);
+        const partial = await call("files.search_bounded", { folder: home, query: "todo", maxEntries: 7 });
+        deepEqual([partial.entries_read, partial.partial, partial.files.length], [7, true, 7]);
+        const full = await call("files.search_bounded", { folder: home, query: "todo" });
+        deepEqual([full.entries_read, full.partial, full.files.length], [24, false, 24]);
+        assert(partial.files.every((path: string) => full.files.includes(path)), JSON.stringify(partial));
+      }),
+    );
+
+    await run("[#2144] A displaced index walk stays open until its active reader releases it", () =>
+      withBatchPeer(async (peer, { home, dir }) => {
+        batchWrite(home, { "a/one.ts": "", "b/two.ts": "" });
+        const call = await promptSwitchCommands(peer);
+        const acquire = (folder: string) => call("files.index_acquire", { conn_id: "reader", folder });
+        const first = await acquire(home);
+        const second = await acquire(join(home, "b"));
+        assert(second.walk_id !== first.walk_id, JSON.stringify({ first, second }));
+        assert(first.entries.includes("a/one.ts") && second.entries.includes("two.ts"), JSON.stringify({ first, second }));
+        const db = new Database(join(dir, "server", "store.sqlite"), { readonly: true });
+        try {
+          const rows = db.query("SELECT active_readers, closed FROM roam_files_walks WHERE walk_id = ?");
+          deepEqual(rows.get(first.walk_id), { active_readers: 1, closed: 0 });
+          const released = await call("files.index_release", { walk_id: first.walk_id });
+          deepEqual([released.active_readers, released.closed], [0, true]);
+          deepEqual(rows.get(first.walk_id), { active_readers: 0, closed: 1 });
+        } finally {
+          db.close();
+        }
+      }),
+    );
+
+    await run("[#2145] Repeated searches reuse one directory walk and another folder replaces it", () =>
+      withBatchPeer(async (peer, { dir, home }) => {
+        batchWrite(home, { "a/one.ts": "", "b/two.ts": "" });
+        const call = await promptSwitchCommands(peer);
+        const acquire = (folder: string) => call("files.index_acquire", { conn_id: "reuse", folder });
+        const initial = await acquire(home);
+        const again = await acquire(home);
+        deepEqual([again.walk_id, again.active_readers], [initial.walk_id, 2]);
+        for (const walk of [initial, again]) await call("files.index_release", { walk_id: walk.walk_id });
+        const next = await acquire(join(home, "b"));
+        assert(next.walk_id !== initial.walk_id && next.entries.includes("two.ts"), JSON.stringify(next));
+        const db = new Database(join(dir, "server", "store.sqlite"), { readonly: true });
+        try {
+          deepEqual(db.query("SELECT walk_id, closed FROM roam_files_walks WHERE conn_id = ? ORDER BY walk_id").all("reuse"),
+            [{ walk_id: initial.walk_id, closed: 1 }, { walk_id: next.walk_id, closed: 0 }]);
+        } finally {
+          db.close();
+        }
+      }),
+    );
+
+    await run("[#2146] A replacement for a stale walk indexes newly created files", () =>
+      withBatchPeer(async (peer, { home }) => {
+        const call = await promptSwitchCommands(peer);
+        const args = { conn_id: "refresh", folder: home };
+        writeFileSync(join(home, "first.ts"), "");
+        const first = await call("files.index_acquire", args);
+        deepEqual(first.entries, ["first.ts"]);
+        writeFileSync(join(home, "second.ts"), "");
+        await call("files.index_mark_stale", args);
+        const next = await call("files.index_acquire", args);
+        assert(next.walk_id !== first.walk_id, JSON.stringify(next));
+        deepEqual([...next.entries].sort(), ["first.ts", "second.ts"]);
+        const released = await call("files.index_release", { walk_id: first.walk_id });
+        deepEqual(released.closed, true);
+      }),
+    );
+
+    await run("[#2147] Closing a file-index consumer closes its idle walk", () =>
+      withBatchPeer(async (peer, { dir, home }) => {
+        const call = await promptSwitchCommands(peer);
+        writeFileSync(join(home, "a.ts"), "");
+        const { walk_id } = await call("files.index_acquire", { conn_id: "closing", folder: home });
+        const released = await call("files.index_release", { walk_id });
+        deepEqual(released.closed, false);
+        await call("files.index_close", { conn_id: "closing" });
+        const db = new Database(join(dir, "server", "store.sqlite"), { readonly: true });
+        try {
+          deepEqual(db.query("SELECT closed FROM roam_files_walks WHERE walk_id = ?").get(walk_id), { closed: 1 });
+        } finally {
+          db.close();
+        }
+      }),
+    );
+
+    for (const { title, updates, expected } of [
+      { title: "[#2312] A failed folder source disappears and a recovered source returns",
+        updates: [["a", "ready", "work"], ["a", "failed", "work"], ["a", "ready", "work"]],
+        expected: [["work"], [], ["work"]] },
+      { title: "[#2313] An independent folder source continues to publish while another source has failed",
+        updates: [["a", "ready", "first"], ["b", "ready", "second"], ["a", "failed", "first"], ["b", "ready", "third"]],
+        expected: [["first"], ["first", "second"], ["second"], ["third"]] },
+      { title: "[#2314] A folder source whose watch ends stops contributing its folders",
+        updates: [["a", "ready", "work"], ["a", "ended", "work"]],
+        expected: [["work"], []] },
+    ]) {
+      await run(title, () => withBatchPeer(async (peer, { home }) => {
+        const call = await promptSwitchCommands(peer);
+        const workspace = await batchWorld(peer).make("home", "Files");
+        const scope = { place: workspace, machine: "local" };
+        for (const [index, [source_id, state, folder]] of updates.entries()) {
+          const path = join(home, folder);
+          mkdirSync(path, { recursive: true });
+          await call("files.place_set_source", { ...scope, source_id, state, folders: [path] });
+          deepEqual((await call("files.place_folders", scope)).sort(), expected[index].map(name => join(home, name)));
+        }
+      }));
+    }
+
+    await run("[#2405] An upload lands whole with a 255-byte filename", () =>
+      withBatchPeer(async (peer, { home }) => {
+        const { things, placeId, folder } = await prepareUpload(peer, home);
+        const name = `${"n".repeat(251)}.txt`;
+        const path = join(folder, name);
+        deepEqual(Buffer.byteLength(name), 255);
+        const result = await peer.call(things.holdId, 0, {
+          method: "files.upload_land", placeId, folder, name, content: "long",
+        });
+        deepEqual(JSON.parse(result!), { path, size: 4 });
+        deepEqual(readdirSync(folder), [name]);
+        deepEqual(readFileSync(path, "utf8"), "long");
+      }),
+    );
+
+    const batchManifest = { name: "test.polls", version: "1.0.0", title: "Polls", description: "Team polls." };
+
+    function batchPlugin(home: string, name: string, fields: Record<string, unknown> = {}) {
+      const source = join(home, name);
+      mkdirSync(source, { recursive: true });
+      writeFileSync(join(source, "plugin.json"), JSON.stringify({ ...batchManifest, name, ...fields }));
+      return source;
+    }
+
+    async function batchControl(peer: ChordWsClient) {
+      const { holdId } = await peer.holdRaw("things", 1, "0000000000000000", {});
+      const call = async (method: string, args: Record<string, unknown> = {}) =>
+        JSON.parse((await peer.call(holdId, 0, { method: `control.${method}`, ...args }))!);
+      return {
+        call,
+        refuse: (method: string, args: Record<string, unknown>) =>
+          peer.callExpectError(holdId, 0, { method: `control.${method}`, ...args }),
+        install: (source: string) => call("install", { source }),
+        switchPlugin: (plugin: string, on: boolean) => call("switch", { plugins: [plugin], on }),
+      };
+    }
+
+    function batchApplyRecords(dir: string) {
+      const db = new Database(join(dir, "server", "store.sqlite"), { readonly: true });
+      try {
+        return db.query<{ outcome: string }, []>("SELECT outcome FROM roam_ctrl_apply_records ORDER BY seq")
+          .all().map(row => JSON.parse(row.outcome));
+      } finally {
+        db.close();
+      }
+    }
+
+    await run("[#7821] Control has no Apply record before its first rollout and numbers the first one 1", () =>
+      withLiveDaemon(({ port }, { dir }) => withOwnerPeer(port, dir, async peer => {
+        const control = await peer.hold("pi.control.plugins");
+        deepEqual(peer.getMember(control.holdId, 1), null);
+        deepEqual(batchApplyRecords(dir), []);
+        deepEqual(JSON.parse((await peer.call(control.holdId, 0, {}))!), { seq: 1 });
+        await peer.waitForMember<{ seq: number }>(control.holdId, 1, record => record?.seq === 1);
+      }), root => ["--web-dir", makeWebFixture(root)]),
+    );
+
+    await run("[#7822] Control publishes a rollout to its watcher and numbers on from the persisted record", () =>
+      withLiveDaemon(async ({ port }, { dir, restart }) => {
+        let record: { seq: number };
+        await withOwnerPeer(port, dir, async writer => {
+          await withOwnerPeer(port, dir, async watcher => {
+            const watched = await watcher.hold("pi.control.plugins");
+            const applied = await batchControl(writer);
+            deepEqual((await applied.call("apply")).seq, 1);
+            record = await watcher.waitForMember<{ seq: number }>(watched.holdId, 1, value => value?.seq === 1);
+            deepEqual(batchApplyRecords(dir), [record]);
+          });
+        });
+        const next = await restart();
+        await withOwnerPeer(next.port, dir, async peer => {
+          const control = await peer.hold("pi.control.plugins");
+          deepEqual(peer.getMember(control.holdId, 1), record!);
+          deepEqual(JSON.parse((await peer.call(control.holdId, 0, {}))!), { seq: 2 });
+          await peer.waitForMember<{ seq: number }>(control.holdId, 1, value => value?.seq === 2);
+        });
+      }, root => ["--web-dir", makeWebFixture(root)]),
+    );
+
+    await run("[#7823] Concurrent Apply callers leave the newer committed record on disk", () =>
+      withLiveDaemon(({ port }, { dir }) => withOwnerPeer(port, dir, async first => {
+        await withOwnerPeer(port, dir, async second => {
+          const a = await batchControl(first);
+          const b = await batchControl(second);
+          const results = await Promise.all([a.call("apply"), b.call("apply")]);
+          deepEqual(results.map(result => result.seq).sort(), [1, 2]);
+          const records = batchApplyRecords(dir);
+          deepEqual(records.map(record => record.seq), [1, 2]);
+          deepEqual(await b.call("last_apply"), records[1]);
+        });
+      })),
+    );
+
+    await run("[#1880] An owner switch updates both the plugin list and its persisted switch", () =>
+      withBatchPeer(async (peer, { dir, home }) => {
+        const control = await batchControl(peer);
+        const plugin = "test.polls";
+        await control.install(batchPlugin(home, plugin));
+        const find = async () => (await control.call("list")).plugins.find((row: { name: string }) => row.name === plugin);
+        deepEqual((await find()).switch.on, true);
+        deepEqual((await control.switchPlugin(plugin, false)).switched, [{ plugin, on: false }]);
+        deepEqual((await find()).switch, { kind: "free", on: false, from: "app" });
+        const db = new Database(join(dir, "server", "store.sqlite"), { readonly: true });
+        try {
+          deepEqual(db.query("SELECT is_on, switch_from FROM roam_ctrl_plugins WHERE name = ?").get(plugin),
+            { is_on: 0, switch_from: "app" });
+        } finally {
+          db.close();
+        }
+      }),
+    );
+
+    await run("[#1881] Changing a serving plugin increments the pending Apply count and Apply clears it", () =>
+      withBatchPeer(async (peer, { home }) => {
+        const control = await batchControl(peer);
+        const source = batchPlugin(home, "test.polls");
+        const entry = join(source, "server.ts");
+        writeFileSync(entry, "export default 1;\n");
+        await control.install(source);
+        deepEqual(await control.call("to_apply"), { toApply: 0 });
+        writeFileSync(entry, "export default 2;\n");
+        deepEqual(await control.call("to_apply"), { toApply: 1 });
+        const applied = await control.call("apply");
+        deepEqual([applied.seq, applied.applied], [1, 1]);
+        deepEqual(await control.call("to_apply"), { toApply: 0 });
+      }),
+    );
+
+    await run("[#1883] A plugin switch batch naming an unknown plugin leaves its valid switch untouched", () =>
+      withBatchPeer(async (peer, { home }) => {
+        const control = await batchControl(peer);
+        const name = "test.polls";
+        await control.install(batchPlugin(home, name));
+        const before = await control.call("list");
+        const why = await control.refuse("switch", { plugins: [name, "test.unknown"], on: false });
+        assert(why.includes("test.unknown") && why.includes("no plugin has it"), why);
+        deepEqual(await control.call("list"), before);
+      }),
+    );
+
+    await run("[#1888] Plugin list reports switch origin, missing dependencies, and its formatted line", () =>
+      withBatchPeer(async (peer, { home }) => {
+        const control = await batchControl(peer);
+        const dep = "test.base";
+        const name = "test.polls";
+        await control.install(batchPlugin(home, dep));
+        await control.switchPlugin(dep, false);
+        await control.install(batchPlugin(home, name, { requires: [dep] }));
+        const { plugins, lines } = await control.call("list");
+        const row = plugins.find((item: { name: string }) => item.name === name);
+        deepEqual([row.name, row.switch.on, row.requires, row.needs], [name, true, [dep], [dep]]);
+        const base = plugins.find((item: { name: string }) => item.name === dep);
+        deepEqual([row.state, base.state, base.switch.from], ["loaded", "off", "app"]);
+        assert(lines.some((line: string) => line.includes(dep) && line.includes("off") && line.includes("1.0.0")),
+          JSON.stringify({ row, lines }));
+      }),
+    );
+
+    await run("[#1850] A source preview is inert and its ticket can publish the source exactly once", () =>
+      withBatchPeer(async (peer, { dir, home }) => {
+        const control = await batchControl(peer);
+        const source = batchPlugin(home, "test.polls");
+        const before = await control.call("sources");
+        const preview = await control.call("preview", { source });
+        deepEqual([preview.kind, preview.plugin, preview.version], ["ready", "test.polls", "1.0.0"]);
+        assert(preview.ticket, JSON.stringify(preview));
+        deepEqual(await control.call("sources"), before);
+        const request = { ticket: preview.ticket };
+        deepEqual((await control.call("install_ticket", request)).plugins, ["test.polls"]);
+        const listed = await control.call("sources");
+        deepEqual(listed.sources, [...before.sources, { source, layer: "app", plugins: ["test.polls"] }]);
+        assert((await control.refuse("install_ticket", request)).includes("unknown ticket"), "ticket was reusable");
+        deepEqual(await control.call("sources"), listed);
+        const db = new Database(join(dir, "server", "store.sqlite"), { readonly: true });
+        try {
+          deepEqual(db.query("SELECT ticket FROM roam_ctrl_tickets WHERE ticket = ?").all(preview.ticket), []);
+        } finally {
+          db.close();
+        }
+      }),
+    );
+
+    await run("[#1857] Installing a preview switches on the offered requirement selected by the owner", () =>
+      withBatchPeer(async (peer, { home }) => {
+        const control = await batchControl(peer);
+        const dep = "test.base";
+        await control.install(batchPlugin(home, dep));
+        await control.switchPlugin(dep, false);
+        const source = batchPlugin(home, "test.polls", { requires: [dep] });
+        const preview = await control.call("preview", { source });
+        deepEqual(preview.offered, [dep]);
+        const result = await control.call("install_ticket", { ticket: preview.ticket, turnOn: [dep] });
+        deepEqual([result.kind, result.switched, result.plugins], ["installed", true, ["test.polls"]]);
+        const { plugins } = await control.call("list");
+        const base = plugins.find((row: { name: string }) => row.name === dep);
+        const polls = plugins.find((row: { name: string }) => row.name === "test.polls");
+        deepEqual([base.switch.on, base.switch.from, polls.needs], [true, "app", []]);
+      }),
+    );
+
+    await run("[#1859] A direct folder install resolves and lists the source in one call", () =>
+      withBatchPeer(async (peer, { home }) => {
+        const control = await batchControl(peer);
+        const source = batchPlugin(home, "test.polls");
+        const before = await control.call("sources");
+        const result = await control.install(source);
+        deepEqual([result.kind, result.layer, result.plugins], ["installed", "app", ["test.polls"]]);
+        const after = await control.call("sources");
+        deepEqual(after.sources, [...before.sources, { source, layer: "app", plugins: ["test.polls"] }]);
+      }),
+    );
+
+    await run("[#1861] The daemon lists plugin sources in source-key order", () =>
+      withBatchPeer(async (peer, { home }) => {
+        const control = await batchControl(peer);
+        const last = batchPlugin(home, "test.zebra");
+        const first = batchPlugin(home, "test.apple");
+        const middle = batchPlugin(home, "test.middle");
+        for (const source of [last, first, middle]) await control.install(source);
+        const { sources } = await control.call("sources");
+        deepEqual(sources.map((item: { source: string }) => item.source), [first, middle, last]);
+      }),
+    );
+
+    await run("[#9435] A plugin switched off by the owner remains off on the next start", () =>
+      withLiveDaemon(async ({ port }, { dir, home, restart }) => {
+        const name = "test.polls";
+        await withOwnerPeer(port, dir, async peer => {
+          const control = await batchControl(peer);
+          await control.install(batchPlugin(home, name));
+          await control.switchPlugin(name, false);
+        });
+        const next = await restart();
+        await withOwnerPeer(next.port, dir, async peer => {
+          const control = await batchControl(peer);
+          const { plugins } = await control.call("list");
+          const found = plugins.find((row: { name: string }) => row.name === name);
+          deepEqual([found.state, found.switch.on, found.switch.from], ["off", false, "app"]);
+        });
+      }),
+    );
+
+    await run("[#8924] Source preview refuses a malformed manifest and one without a valid name", () =>
+      withBatchPeer(async (peer, { dir, home }) => {
+        const control = await batchControl(peer);
+        const source = batchPlugin(home, "test.polls");
+        const manifest = join(source, "plugin.json");
+        for (const raw of ["{", "[]", "null", "{}", JSON.stringify({ ...batchManifest, name: "Test..Polls" })]) {
+          writeFileSync(manifest, raw);
+          const why = await control.refuse("preview", { source });
+          assert(why.includes("plugin.json") || why.includes("name"), why);
+        }
+        const db = new Database(join(dir, "server", "store.sqlite"), { readonly: true });
+        try {
+          deepEqual(db.query("SELECT source_path FROM roam_ctrl_tickets").all(), []);
+        } finally {
+          db.close();
+        }
+      }),
+    );
+
+    await run("[#8927] Source preview accepts manifest field lengths at the bound and refuses one character past", () =>
+      withBatchPeer(async (peer, { home }) => {
+        const control = await batchControl(peer);
+        const source = batchPlugin(home, "test.polls");
+        const manifest = join(source, "plugin.json");
+        for (const [field, max] of [["name", 128], ["title", 200], ["description", 600], ["version", 256]] as const) {
+          const value = field === "name" ? "test." + "a".repeat(max - 5) : "a".repeat(max);
+          writeFileSync(manifest, JSON.stringify({ ...batchManifest, [field]: value }));
+          deepEqual((await control.call("preview", { source })).kind, "ready");
+          writeFileSync(manifest, JSON.stringify({ ...batchManifest, [field]: value + "b" }));
+          const why = await control.refuse("preview", { source });
+          assert(why.includes(field) && why.includes(String(max)), why);
+        }
+      }),
+    );
+
+    await run("[#8928] Source preview counts astral manifest characters as one code point", () =>
+      withBatchPeer(async (peer, { home }) => {
+        const control = await batchControl(peer);
+        const source = batchPlugin(home, "test.polls", { title: "🌱".repeat(200) });
+        const accepted = await control.call("preview", { source });
+        deepEqual([accepted.kind, accepted.plugin], ["ready", "test.polls"]);
+        batchPlugin(home, "test.polls", { title: "🌱".repeat(201) });
+        const why = await control.refuse("preview", { source });
+        assert(why.includes("title") && why.includes("200"), why);
+      }),
+    );
+
+    function batchDurable(dir: string, session: string) {
+      const db = new Database(join(dir, "server", "store.sqlite"), { readonly: true });
+      try {
+        const { cid } = db.query<{ cid: number }, [string]>(
+          "SELECT cid FROM web_conversations WHERE session = ?",
+        ).get(session)!;
+        return db.transaction(() => ({
+          tasks: db.query<{ id: number; kind: string; status: string; record: string; parent_task_id: number | null }, [number]>(
+            "SELECT id, kind, status, record, parent_task_id FROM tasks WHERE conversation_id = ? ORDER BY id",
+          ).all(cid),
+          entries: db.query<{ id: number; record: string; commit_seq: number }, [number]>(
+            "SELECT id, record, commit_seq FROM entries WHERE conversation_id = ? ORDER BY id",
+          ).all(cid),
+          docs: db.query<{ id: number; kind: string; retired_at: number | null; record: string }, [number]>(
+            "SELECT id, kind, retired_at, record FROM documents WHERE scope_kind = 'conversation' AND owner_id = ? ORDER BY id",
+          ).all(cid),
+          submissions: db.query<{ id: number; status: string; run_epoch: number }, [number]>(
+            "SELECT id, status, run_epoch FROM submissions WHERE conversation_id = ? ORDER BY id",
+          ).all(cid),
+          outbox: db.query<{ id: number }, [number]>(
+            "SELECT id FROM durable_outbox WHERE conversation_id = ? ORDER BY id",
+          ).all(cid),
+        }))();
+      } finally {
+        db.close();
+      }
+    }
+
+    function batchAnswer(peer: ChordWsClient, holdId: number, expected: string) {
+      return peer.waitForMember<ChatView>(holdId, 1,
+        view => view.docs["pi.assistant"]?.text === expected && !view.docs["pi.live"], 12000, expected);
+    }
+
+    const batchSubmit = (peer: ChordWsClient, holdId: number, prompt: string) =>
+      peer.call(holdId, 2, { parts: [prompt], to: "agent" });
+
+    const batchChat = (peer: ChordWsClient, session: string) =>
+      peer.hold("pi.sessions.agent-conversation", { session, conversation: "1" });
+
+    async function withBatchModel(
+      check: (daemon: StartedDaemon, fixture: {
+        dir: string; home: string; restart: () => Promise<StartedDaemon>;
+      }, model: ReturnType<typeof createMockOpenAIServer>) => Promise<void>,
+    ) {
+      const model = createMockOpenAIServer();
+      try {
+        await withLiveDaemon((daemon, fixture) => check(daemon, fixture, model), undefined, {
+          PI_BASE_URL: model.baseUrl, PI_ROAM_MODEL_CATALOG: new URL(model.baseUrl).origin,
+        });
+      } finally {
+        model.close();
+      }
+    }
+
+    async function batchCrash(daemon: StartedDaemon) {
+      daemon.proc.kill("SIGKILL");
+      await waitWithDeadline(daemon.exited, "crashed daemon to exit", 5000);
+      deepEqual(daemon.proc.signalCode, "SIGKILL");
+    }
+
+    await run("[#22656] A settled answer, its committed entry, and its submission survive reopening", () =>
+      withBatchModel(async (daemon, { dir, home, restart }, model) => {
+        const answer = "The answer is 42.";
+        let session = "";
+        await withOwnerPeer(daemon.port, dir, async peer => {
+          const opened = await openParitySession(peer, home);
+          session = opened.session;
+          model.enqueue({ text: answer });
+          await batchSubmit(peer, opened.chat.holdId, "Answer?");
+          await batchAnswer(peer, opened.chat.holdId, answer);
+        });
+        const before = batchDurable(dir, session);
+        deepEqual(before.submissions.map(row => row.status), ["done"]);
+        assert(before.entries.some(entry => entry.record.includes(answer)), JSON.stringify(before.entries));
+        const next = await restart();
+        await withOwnerPeer(next.port, dir, async peer => {
+          const chat = await batchChat(peer, session);
+          deepEqual(peer.getMember<ChatView>(chat.holdId, 1).docs["pi.assistant"]?.text, answer);
+          const after = batchDurable(dir, session);
+          deepEqual({ entries: after.entries, submissions: after.submissions },
+            { entries: before.entries, submissions: before.submissions });
+          deepEqual(model.requests.length, 1);
+        });
+      }),
+    );
+
+    await run("[#23464] A new conversation Hold hydrates its transcript and built-in documents from the reopened WAL", () =>
+      withBatchModel(async (daemon, { dir, home, restart }, model) => {
+        let session = "";
+        let expected: ChatView;
+        await withOwnerPeer(daemon.port, dir, async peer => {
+          const opened = await openParitySession(peer, home);
+          session = opened.session;
+          for (const [prompt, answer] of [["First question", "First answer"], ["Second question", "Second answer"]]) {
+            model.enqueue({ text: answer });
+            await batchSubmit(peer, opened.chat.holdId, prompt);
+            expected = await batchAnswer(peer, opened.chat.holdId, answer);
+          }
+        });
+        const next = await restart();
+        await withOwnerPeer(next.port, dir, async peer => {
+          const chat = await batchChat(peer, session);
+          const restored = peer.getMember<ChatView>(chat.holdId, 1);
+          deepEqual(restored, expected!);
+          deepEqual(restored.docs["pi.user"]?.text, "Second question");
+          deepEqual(restored.docs["pi.assistant"]?.text, "Second answer");
+          const seen = JSON.stringify(restored.entries);
+          assert(seen.includes("First question") && seen.includes("First answer"), seen);
+        });
+      }),
+    );
+
+    await run("[#23470] Live turn state retires at settlement and remounts for the following generation", () =>
+      withBatchModel(async ({ port }, { dir, home }, model) => {
+        await withOwnerPeer(port, dir, async peer => {
+          const { session, chat } = await openParitySession(peer, home);
+          const ids: number[] = [];
+          for (const name of ["first", "second"]) {
+            const gate = Promise.withResolvers<void>();
+            try {
+              model.enqueue({ textChunks: [`partial ${name}`, " finished"], holdAfterChunk: 0, gate: gate.promise });
+              await batchSubmit(peer, chat.holdId, `Run ${name}`);
+              await peer.waitForMember<ChatView>(chat.holdId, 1,
+                view => JSON.stringify(view.docs["pi.live"] ?? {}).includes(`partial ${name}`));
+              const active = batchDurable(dir, session).docs.filter(doc => doc.kind === "pi.live" && doc.retired_at === null);
+              assert(active.length === 1 && active[0].record.includes(`partial ${name}`), JSON.stringify(active));
+              ids.push(active[0].id);
+              gate.resolve();
+              await batchAnswer(peer, chat.holdId, `partial ${name} finished`);
+              const retired = batchDurable(dir, session).docs.find(doc => doc.id === active[0].id);
+              assert(retired?.retired_at != null, JSON.stringify(retired));
+            } finally {
+              gate.resolve();
+            }
+          }
+          assert(ids[0] !== ids[1], "the second turn reused a retired live document");
+        });
+      }),
+    );
+
+    await run("[#23398] A real tool round records its result before the answer and settles the input", () =>
+      withBatchModel(async ({ port }, { dir, home }, model) => {
+        await withOwnerPeer(port, dir, async peer => {
+          const { session, chat } = await openParitySession(peer, home);
+          writeFileSync(join(home, "note.txt"), "durable note");
+          model.enqueue(
+            { toolCalls: [{ id: "read-note", name: "read", args: { path: "note.txt" } }] },
+            { text: "Done reading." },
+          );
+          await batchSubmit(peer, chat.holdId, "Read my note");
+          await batchAnswer(peer, chat.holdId, "Done reading.");
+          deepEqual(model.requests.length, 2);
+          const message = model.requests[1].messages.find(message => message.tool_call_id === "read-note");
+          deepEqual([message?.role, message?.content], ["tool", "durable note"]);
+          const stored = batchDurable(dir, session);
+          const tool = stored.tasks.find(task => task.kind === "tool_call");
+          const parent = stored.tasks.find(task => task.id === tool?.parent_task_id);
+          deepEqual([tool?.status, parent?.kind, parent?.status], ["terminal", "generation", "terminal"]);
+          const toolEntry = stored.entries.findIndex(entry => entry.record.includes("durable note"));
+          const answerEntry = stored.entries.findIndex(entry => entry.record.includes("Done reading."));
+          assert(toolEntry > 0 && answerEntry > toolEntry, JSON.stringify(stored.entries));
+          deepEqual(stored.submissions.map(row => row.status), ["done"]);
+        });
+      }),
+    );
+
+    await run("[#23429] A live generation reads, edits, and runs a command before its final answer", () =>
+      withBatchModel(async ({ port }, { dir, home }, model) => {
+        await withOwnerPeer(port, dir, async peer => {
+          const { session, chat } = await openParitySession(peer, home);
+          const file = join(home, "plan.txt");
+          writeFileSync(file, "draft\n");
+          model.enqueue(
+            { toolCalls: [{ id: "inspect", name: "read", args: { path: "plan.txt" } }] },
+            { toolCalls: [{ id: "edit", name: "edit", args: { path: "plan.txt", oldText: "draft", newText: "ready" } }] },
+            { toolCalls: [{ id: "execute", name: "bash", args: { command: "cat plan.txt" } }] },
+            { text: "The plan is ready." },
+          );
+          await batchSubmit(peer, chat.holdId, "Prepare and verify plan.txt");
+          await batchAnswer(peer, chat.holdId, "The plan is ready.");
+          deepEqual(readFileSync(file, "utf8"), "ready\n");
+          deepEqual(model.requests.length, 4);
+          const final = model.requests[3].messages;
+          deepEqual(final.filter(message => message.role === "tool").map(message => message.tool_call_id),
+            ["inspect", "edit", "execute"]);
+          const result = final.find(message => message.tool_call_id === "execute");
+          assert(String(result?.content).includes("ready"), JSON.stringify(result));
+          const stored = batchDurable(dir, session);
+          deepEqual(stored.tasks.filter(task => task.kind === "tool_call").map(task => task.status),
+            ["terminal", "terminal", "terminal"]);
+        });
+      }),
+    );
+
+    await run("[#23400] A tool omitted from the model's offer gets a durable rejection without executing", () =>
+      withBatchModel(async ({ port }, { dir, home }, model) => {
+        await withOwnerPeer(port, dir, async peer => {
+          const { session, chat } = await openParitySession(peer, home);
+          const coding = await peer.hold("pi.tools.coding", { thing: "pi.tools.coding" });
+          await peer.call(coding.holdId, 0, { tool: "write", on: false });
+          model.enqueue(
+            { toolCalls: [{ id: "unoffered", name: "write", args: { path: "not-written.txt", content: "no" } }] },
+            { text: "The write was unavailable." },
+          );
+          await batchSubmit(peer, chat.holdId, "Try this write");
+          await batchAnswer(peer, chat.holdId, "The write was unavailable.");
+          const offers = model.requests[0].body.tools as { function: { name: string } }[];
+          assert(!offers.some(tool => tool.function.name === "write"), JSON.stringify(offers));
+          assert(!existsSync(join(home, "not-written.txt")), "unoffered write executed");
+          const results = model.requests[1].messages.filter(message => message.tool_call_id === "unoffered");
+          deepEqual(results.length, 1);
+          assert(/unavailable|not offered|disabled/i.test(JSON.stringify(results[0])), JSON.stringify(results));
+          const stored = batchDurable(dir, session);
+          assert(stored.tasks.some(task => task.kind === "tool_call" && task.status === "terminal" &&
+            task.record.includes("unoffered")), JSON.stringify(stored.tasks));
+        });
+      }),
+    );
+
+    await run("[#23034] Reopening a settled run preserves its original end without publishing another", () =>
+      withBatchModel(async ({ port }, { dir, home, restart }, model) => {
+        let session = "";
+        await withOwnerPeer(port, dir, async peer => {
+          const opened = await openParitySession(peer, home);
+          session = opened.session;
+          model.enqueue({ text: "Concluded." });
+          await batchSubmit(peer, opened.chat.holdId, "Conclude");
+          await batchAnswer(peer, opened.chat.holdId, "Concluded.");
+        });
+        const settled = batchDurable(dir, session);
+        deepEqual(settled.outbox.length, 1);
+        const next = await restart();
+        await withOwnerPeer(next.port, dir, async peer => {
+          const chat = await batchChat(peer, session);
+          deepEqual(peer.getMember<ChatView>(chat.holdId, 1).docs["pi.assistant"]?.text, "Concluded.");
+          await peer.ping();
+          deepEqual(batchDurable(dir, session), settled);
+          deepEqual(model.requests.length, 1);
+        });
+      }),
+    );
+
+    await run("[#23210] A submission interrupted after placement settles the same durable record after reopening", () =>
+      withBatchModel(async (daemon, { dir, home, restart }, model) => {
+        const gate = Promise.withResolvers<void>();
+        const first = "unfinished";
+        let session = "";
+        let submission: { id: number; status: string };
+        try {
+          await withOwnerPeer(daemon.port, dir, async peer => {
+            const opened = await openParitySession(peer, home);
+            session = opened.session;
+            model.enqueue({ textChunks: [first], holdAfterChunk: 0, gate: gate.promise }, { text: "Settled after restart." });
+            await batchSubmit(peer, opened.chat.holdId, "Finish this");
+            await peer.waitForMember<ChatView>(opened.chat.holdId, 1,
+              view => JSON.stringify(view.docs["pi.live"] ?? {}).includes(first));
+            const pending = batchDurable(dir, session);
+            deepEqual(pending.submissions.map(row => row.status), ["placed"]);
+            submission = pending.submissions[0];
+            await batchCrash(daemon);
+          });
+          const next = await restart();
+          await withOwnerPeer(next.port, dir, async peer => {
+            const chat = await batchChat(peer, session);
+            await batchAnswer(peer, chat.holdId, "Settled after restart.");
+            const stored = batchDurable(dir, session);
+            deepEqual(stored.submissions.map(row => [row.id, row.status]), [[submission!.id, "done"]]);
+            deepEqual(stored.entries.filter(row => row.record.includes("Finish this")).length, 1);
+            deepEqual(model.requests.length, 2);
+          });
+        } finally {
+          gate.resolve();
+        }
+      }),
+    );
+
+    await run("[#2700] Changing a conversation's model persists and controls the request after a daemon crash", () =>
+      withBatchModel(async (daemon, { dir, home, restart }, model) => {
+        let session = "";
+        await withOwnerPeer(daemon.port, dir, async peer => {
+          const opened = await openParitySession(peer, home);
+          session = opened.session;
+          model.enqueue({ text: "Initial model." });
+          await batchSubmit(peer, opened.chat.holdId, "Identify initial model");
+          await batchAnswer(peer, opened.chat.holdId, "Initial model.");
+          const agent = await peer.hold("pi.sessions.agent", { session, thing: await findAgentThing(peer, session) });
+          await peer.call(agent.holdId, 0, {
+            conversation: "1", model: { provider: "openai", model: "gpt-5.4-mini", thinking: "low" },
+          });
+          await batchCrash(daemon);
+        });
+        const next = await restart();
+        await withOwnerPeer(next.port, dir, async peer => {
+          const chat = await batchChat(peer, session);
+          model.enqueue({ text: "Changed model." });
+          await batchSubmit(peer, chat.holdId, "Identify new model");
+          await batchAnswer(peer, chat.holdId, "Changed model.");
+          deepEqual(model.requests.map(request => request.body.model), ["gpt-4o-mini", "gpt-5.4-mini"]);
+          deepEqual(batchDurable(dir, session).submissions.map(row => row.status), ["done", "done"]);
+        });
+      }),
+    );
+
+    async function batchElevation(peer: ChordWsClient) {
+      const world = batchWorld(peer);
+      const workspace = await world.make("home", "Project");
+      const sessionId = await world.make(workspace, "Session", "pi.sessions.session");
+      const call = await promptSwitchCommands(peer);
+      const ask = (why = "Review the project") => call("harness.ask_elevation", { workspace, sessionId, why });
+      const approve = (request: string) => call("harness.approve_elevation", { request });
+      const dock = await peer.hold("pi.things.session-elevations", { session: sessionId });
+      return { world, workspace, sessionId, ask, approve, dock, call };
+    }
+
+    await run("[#10870] A session can request elevation at itself or above it, with a sibling excluded", () =>
+      withBatchPeer(async peer => {
+        const { world, workspace, sessionId, ask, call } = await batchElevation(peer);
+        const sibling = await world.make(workspace, "Sibling");
+        const { holdId } = await peer.holdRaw("things", 1, "0000000000000000", {});
+        for (const target of [sibling, "missing-workspace"]) {
+          await peer.callExpectError(holdId, 0, {
+            method: "harness.ask_elevation", workspace: target, sessionId, why: "Read the workspace",
+          });
+        }
+        const self = await call("harness.ask_elevation", { workspace: sessionId, sessionId, why: "Read my workspace" });
+        const parent = await ask();
+        assert(self.request && parent.request && self.request !== parent.request, JSON.stringify({ self, parent }));
+        deepEqual([self.status, parent.status], ["open", "open"]);
+      }),
+    );
+
+    await run("[#10872] Elevation requests require a reason of one to five hundred characters", () =>
+      withBatchPeer(async (peer, { dir }) => {
+        const { workspace, sessionId, ask } = await batchElevation(peer);
+        const { holdId } = await peer.holdRaw("things", 1, "0000000000000000", {});
+        for (const why of ["", "a".repeat(501)]) {
+          await peer.callExpectError(holdId, 0, { method: "harness.ask_elevation", workspace, sessionId, why });
+        }
+        const db = new Database(join(dir, "server", "store.sqlite"), { readonly: true });
+        try {
+          const rows = db.query("SELECT why FROM elev_requests WHERE session_id = ? ORDER BY rowid");
+          deepEqual(rows.all(sessionId), []);
+          await ask("a");
+          const own = "b".repeat(500);
+          await peer.call(holdId, 0, { method: "harness.ask_elevation", workspace: sessionId, sessionId, why: own });
+          deepEqual(rows.all(sessionId), [{ why: "a" }, { why: own }]);
+        } finally {
+          db.close();
+        }
+      }),
+    );
+
+    await run("[#10873] Pending elevation requests for the same session and workspace share one receipt", () =>
+      withBatchPeer(async (peer, { dir }) => {
+        const { sessionId, ask, call } = await batchElevation(peer);
+        const first = await ask("First reason");
+        const second = await ask("Another reason");
+        deepEqual(second, first);
+        const own = await call("harness.ask_elevation", { workspace: sessionId, sessionId, why: "Separate place" });
+        assert(own.request && own.request !== first.request, JSON.stringify(own));
+        const db = new Database(join(dir, "server", "store.sqlite"), { readonly: true });
+        try {
+          const found = db.query("SELECT request_id, why FROM elev_requests WHERE session_id = ? ORDER BY rowid").all(sessionId);
+          deepEqual(found, [
+            { request_id: first.request, why: "First reason" },
+            { request_id: own.request, why: "Separate place" },
+          ]);
+        } finally {
+          db.close();
+        }
+      }),
+    );
+
+    await run("[#10877] Approving an outside elevation commits the grant, Private session, and settled request", () =>
+      withBatchPeer(async (peer, { dir }) => {
+        const { world, workspace, sessionId, ask, approve, dock, call } = await batchElevation(peer);
+        const read = await world.place(sessionId);
+        const { request } = await ask();
+        deepEqual(peer.getMember<BatchWorkspace & { private: boolean }>(read.holdId, 2).private, false);
+        deepEqual(peer.getMember(dock.holdId, 0), { rows: [], moreAfter: false });
+        await approve(request);
+        const db = new Database(join(dir, "server", "store.sqlite"), { readonly: true });
+        try {
+          const snapshot = db.query(`SELECT r.status, w.is_private, e.at_workspace, e.party_key, e.request_id
+            FROM elev_requests r JOIN elev_workspaces w ON w.workspace_id = r.session_id
+            JOIN elev_elevations e USING (request_id) WHERE r.request_id = ?`).get(request);
+          deepEqual(snapshot, {
+            status: "resolved", is_private: 1, at_workspace: workspace, party_key: `agent/${sessionId}`, request_id: request,
+          });
+        } finally {
+          db.close();
+        }
+        await peer.waitForMember<{ rows: { at: string }[] }>(dock.holdId, 0,
+          view => view.rows.length === 1 && view.rows[0].at === workspace);
+        deepEqual((await call("harness.request_read", { request })).status, "resolved");
+      }),
+    );
+
+    await run("[#10882] Two live callers answering one elevation request commit only one grant", () =>
+      withLiveDaemon(({ port }, { dir }) => withOwnerPeer(port, dir, async first => {
+        await withOwnerPeer(port, dir, async second => {
+          const { ask, approve, sessionId, workspace } = await batchElevation(first);
+          const { request } = await ask();
+          const reply = await promptSwitchCommands(second);
+          const results = await Promise.allSettled([approve(request), reply("harness.approve_elevation", { request })]);
+          deepEqual(results.map(result => result.status).sort(), ["fulfilled", "rejected"]);
+          const db = new Database(join(dir, "server", "store.sqlite"), { readonly: true });
+          try {
+            deepEqual(db.query("SELECT request_id, at_workspace FROM elev_elevations WHERE party_key = ?")
+              .all(`agent/${sessionId}`), [{ request_id: request, at_workspace: workspace }]);
+          } finally {
+            db.close();
+          }
+        });
+      })),
+    );
+
+    await run("[#10028] Removing a workspace-managed group clears its memberships, roles and invites, keeping the person", () =>
+      withBatchPeer(async (peer, { dir }) => {
+        const { ask, approve, workspace, sessionId, call } = await batchElevation(peer);
+        await approve((await ask()).request);
+        const local = { workspace, sessionId };
+        const { group } = await call("harness.make_group", { ...local, groupId: "reviewers", name: "Reviewers" });
+        const person = "reviewer";
+        await call("harness.add_person", { personId: person, name: "Reviewer" });
+        await call("harness.add_member", { sessionId, group, person });
+        await call("harness.set_role", { ...local, partyKey: `group/${group}`, role: "viewer" });
+        const { invite } = await call("harness.invite", {
+          ...local, group, inviteId: "review-link", role: "viewer", uses: 1, secret: randomUUID(),
+        });
+        deepEqual((await call("harness.group", { sessionId, group })).members, [person]);
+        deepEqual(await call("harness.invites", local), [{ invite, role: "viewer" }]);
+        const db = new Database(join(dir, "server", "store.sqlite"), { readonly: true });
+        try {
+          const members = db.query("SELECT person_id FROM gobj_members WHERE group_id = ?");
+          const roles = db.query("SELECT role FROM roam_arch_roles WHERE party_key = ?");
+          deepEqual(members.all(group), [{ person_id: person }]);
+          deepEqual(roles.all(`group/${group}`), [{ role: "viewer" }]);
+          await call("harness.remove_group", { sessionId, group });
+          deepEqual(await call("harness.groups", local), []);
+          deepEqual(await call("harness.invites", local), []);
+          deepEqual(members.all(group), []);
+          deepEqual(roles.all(`group/${group}`), []);
+          deepEqual(await call("harness.person_exists", { personId: person }), { exists: true });
+        } finally {
+          db.close();
+        }
+      }),
+    );
+
+    await run("[#7857] Unserved font assets fall back to the daemon's page HTML", () =>
+      withLiveDaemon(async ({ port }) => {
+        for (const name of ["departure-mono.css", "files/DepartureMono-Regular.woff2", "licenses/departure-mono.txt"]) {
+          const response = await getLive(port, `/fonts/elanor/${name}`);
+          deepEqual([response.status, response.headers.get("content-type")], [200, "text/html; charset=utf-8"]);
+          assert((await response.text()).includes("<title>Pi Roam</title>"), name);
+        }
+      }),
+    );
+
     await run("71. POST /_pi-roam/sign-out revokes token (204) & closes active WS", async () => {
       const so = await fetch(`http://127.0.0.1:${daemon!.port}/_pi-roam/sign-out`, {
         method: "POST",
