@@ -1740,8 +1740,15 @@ priv fn HostFollow.refresh_values(
 pub linear struct HostRuntime {
     pub store: R25Store
     pub objects: HostObjectTable
+    pub authority: R41RevocationHost
+    pub registries: RegistryHost
     pub plugins: PluginManager
     priv contracts: Map<str, RichContract>
+    /// Desired native declarations. Discovery stages these as a group, keeping
+    /// the last accepted facet on a per-plugin declaration error.
+    pub facets: Vec<StagingPlugin>
+    pub last_rollout: RolloutResult
+    priv staging: HostStagingRuntime
 }
 
 /// A projection bound to one scoped object instance and one link hold. A change to
@@ -1749,6 +1756,9 @@ pub linear struct HostRuntime {
 pub struct HostRuntimeHold {
     priv key: str
     priv instance_id: u64
+    priv lifetime_id: u64
+    priv version: u64
+    priv failed: bool = false
     priv state: Vec<(str, std.json.Value)>
     priv admission: HostAdmission
     priv follow: HostFollow
@@ -1757,15 +1767,24 @@ pub struct HostRuntimeHold {
 pub fn HostRuntime.open(
     path: str, outbox: bool, plugin_roots: [PluginRoot], plugin_kinds: [str], drain_bound_ms: u64
 ) -> HostRuntime needs { marrow.cyto_sqlite.SqlSys } fails { R25Err } {
+    let plugins = PluginManager.new(plugin_roots, plugin_kinds)
+    plugins.drain_bound_ms = drain_bound_ms
     HostRuntime {
         store: r25_store_open(path, outbox)?,
         objects: HostObjectTable.new(drain_bound_ms),
-        plugins: PluginManager.new(plugin_roots, plugin_kinds),
+        authority: r41_revocation_host_new(),
+        registries: RegistryHost.new(),
+        plugins: move plugins,
+        last_rollout: RolloutResult { steps: [], stopped: .None, restart_needed: [] },
         contracts: Map.new(),
+        facets: [],
+        staging: HostStagingRuntime.new(true),
     }
 }
 
 pub fn HostRuntime.close(move runtime: HostRuntime) -> () needs { marrow.cyto_sqlite.SqlSys } {
+    runtime.authority.routes.close_host()
+    runtime.registries.close()
     let HostRuntime { store, objects, plugins, contracts: _ } = move runtime
     let _ = objects.close_all()
     plugins.close()
@@ -1779,6 +1798,13 @@ pub fn HostRuntime.register(mut runtime: HostRuntime, move decl: RichDecl) -> st
     }
     let contract = declare_rich(move decl)?
     let fingerprint = contract.versions[0].fingerprint.clone()
+    let facet = StagingPlugin.new(contract.name, fingerprint)
+    facet.set_object_label(contract.name)
+    facet.add_serve(contract.name, contract.versions[0].version,
+        if contract.kind == .Local { "here" } else { "remote" },
+        if contract.params.is_empty() { "params_empty" } else { "params_nonempty" })
+    runtime.staging.load([facet.clone()])
+    runtime.facets.push(move facet)
     runtime.contracts.insert(contract.name.clone(), move contract)
     fingerprint
 }
@@ -1787,14 +1813,26 @@ pub fn HostRuntime.register(mut runtime: HostRuntime, move decl: RichDecl) -> st
 pub fn HostRuntime.discover(
     mut runtime: HostRuntime, choices: Option<Vec<PluginChoiceEntry>>
 ) -> PluginsDiscovery needs { std.sys.Fs, marrow.sys.PiSysFfi } fails { ChordError } {
-    match choices {
+    let found = match choices {
         .Some(selected) => runtime.plugins.discover(selected.view_of(), true, .None)?
         .None => runtime.plugins.discover([], false, .None)?
     }
+    runtime.apply_rollout(mut found)
+    move found
 }
 
-priv fn HostRuntime.live_instance(runtime: HostRuntime, key: str) -> u64 fails { ChordError } {
-    runtime.objects.live_instance(key) ?? fail .NotFound { msg: "no live object $key" }
+priv fn HostRuntime.check_binding(runtime: HostRuntime, key: str, version: u64) -> u64 fails { ChordError } {
+    let idx = runtime.objects.find_idx(key) ?? fail .NotFound { msg: "no live object $key" }
+    let node = runtime.objects.nodes[idx]
+    if node.phase == .Ended { fail .NotFound { msg: "no live object $key" } }
+    let staged = hs_obj_by_type(runtime.staging.objects, node.type_name)
+    if staged.is_none() && node.phase != .Parked { fail .NotFound { msg: "no serving facet for $key" } }
+    let incompatible = staged is .Some(oi)
+        && runtime.staging.objects[oi].type_version != version
+    if incompatible || node.is_version_refused(version) || node.first_refused_member(version).is_some() {
+        fail .Protocol { msg: "contract_mismatch: $key version $version" }
+    }
+    idx
 }
 
 priv fn HostRuntime.snapshot(
@@ -1849,10 +1887,12 @@ pub fn HostRuntime.bind(
         }
     }
     let key = scope.key()
-    let instance_id = runtime.live_instance(key)?
+    let idx = runtime.check_binding(key, version)?
+    let instance_id = runtime.objects.live_instance(key) ?? fail .NotFound { msg: "no live object $key" }
+    let lifetime_id = runtime.objects.nodes[idx].lifetime_id
     let values = runtime.snapshot(key, state.view_of(), admission, follows)?
     let (follow, bound) = HostFollow.bind_values(flow, hold, granted, values.view_of(), follows)
-    (HostRuntimeHold { key: move key, instance_id, state: move state, admission: move admission, follow: move follow }, move bound)
+    (HostRuntimeHold { key: move key, instance_id, lifetime_id, version, state: move state, admission: move admission, follow: move follow }, move bound)
 }
 
 /// Refresh the hold after a source commit or a Follow frame. Each live hold keeps
@@ -1861,10 +1901,37 @@ pub fn HostRuntime.refresh(
     runtime: HostRuntime, mut binding: HostRuntimeHold, next: Option<HoldFollows>
 ) -> Option<StateEntry> fails { ChordError } {
     if binding.follow.stale_follow(next) { return .None }
-    if runtime.live_instance(binding.key)? != binding.instance_id {
-        fail .Protocol { msg: "object instance changed while held" }
+    let idx = runtime.check_binding(binding.key, binding.version)?
+    let node = runtime.objects.nodes[idx]
+    if node.lifetime_id != binding.lifetime_id {
+        fail .Protocol { msg: "object lifetime changed while held" }
+    }
+    if node.phase == .Loading { return .None }
+    if node.failure is .Some(failure) {
+        if binding.failed { return .None }
+        let error = wire_error_from_plugin(failure.code, failure.message, .None)
+        for i in 0..binding.state.len() {
+            if binding.admission.visible(i, binding.follow.follows) {
+                binding.follow.provider.fail_member(i, error)
+            }
+        }
+        binding.failed = true
+        return binding.follow.provider.flush_state(false)
     }
     let follows = binding.follow.effective_follows(next)
     let values = runtime.snapshot(binding.key, binding.state.view_of(), binding.admission, follows)?
+    if binding.failed || node.instance_id != binding.instance_id {
+        // Keep the old snapshot until every visible replacement has passed
+        // validation. A new attempt starts fresh wire dictionaries.
+        for (id, value) in values {
+            let slot = binding.follow.provider.ensure_slot(id)
+            if binding.follow.provider.slots[slot].tracker.is_some() {
+                binding.follow.provider.slots[slot].encoder = .None
+                binding.follow.provider.update_member(id, value, [.Replace { value: clone_json(value) }])
+            }
+        }
+        binding.instance_id = node.instance_id
+        binding.failed = false
+    }
     binding.follow.refresh_values(values.view_of(), binding.admission, follows)?
 }

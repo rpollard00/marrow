@@ -1,0 +1,224 @@
+namespace marrow.ribo_chord
+
+pub struct DocumentRejection {
+    pub code: str
+    pub reason: str
+    pub message: str
+    priv source: Option<str>
+}
+
+priv struct PendingDocument {
+    ticket: u64
+    owner: str
+    name: str
+    caller: Option<str>
+    call: u64
+    span: Option<u64>
+    failure: Option<DocumentRejection> = .None
+}
+
+/// Settlement and attempt teardown propagate the first cause to a draft,
+/// even if it is still behind a writer.
+pub struct DocumentLine {
+    priv pending: Vec<PendingDocument> = []
+    priv head: u64 = 0u64
+    priv next: u64 = 1u64
+    priv retired_cancellations: Map<u64, PendingDocument> = Map.new()
+    pub attributions: u64 = 0u64
+    pub duration_count: u64 = 0u64
+    pub total_ms: u64 = 0u64
+}
+
+priv fn PendingDocument.reject(mut draft: PendingDocument, reason: str, message: str, source: Option<str>) -> bool {
+    if draft.failure.is_some() { return false }
+    draft.failure = .Some(DocumentRejection {
+        code: if reason == "draft" { "invalid" } else { "released" },
+        reason: reason.clone(), message: message.clone(), source: source.clone(),
+    })
+    true
+}
+
+fn DocumentLine.cancel_call(mut line: DocumentLine, call: u64, reason: str, message: str) {
+    for i in line.head..line.pending.len() {
+        if line.pending[i].call == call {
+            let _ = line.pending[i].reject(reason, message, .None)
+        }
+    }
+    line.advance()
+}
+
+fn CtxRuntime.end_documents(mut ctx: CtxRuntime, key: str, reason: str, message: str) {
+    for i in ctx.documents.head..ctx.documents.pending.len() {
+        if ctx.documents.pending[i].failure.is_some() { continue }
+        let owned = ctx.documents.pending[i].owner == key
+        if !owned && ctx.documents.pending[i].caller != .Some(key.clone()) { continue }
+        // Methods drain with their old instance. Openers, jobs and routines
+        // stop as soon as a replacement attempt seals the current one.
+        if reason == "reloaded" && ctx.calls[ctx.documents.pending[i].call].scope == "method" { continue }
+        let _ = ctx.documents.pending[i].reject(reason, message, .Some(key.clone()))
+    }
+    ctx.documents.advance()
+}
+
+/// Reserve a turn before starting asynchronous draft work. Trace children
+/// use the enclosing handler's cancellation and their own span for the write.
+pub fn HostObjectTable.begin_document(
+    mut table: HostObjectTable, owner: str, name: str, context: u64, caller: Option<str>
+) -> u64 fails { ChordError } {
+    let idx = table.find_idx(owner) ?? fail .NotFound { msg: "no object $owner" }
+    if table.closed || table.nodes[idx].sealed || table.nodes[idx].waiting_for_prev_close
+        || (table.nodes[idx].phase != .Live && table.nodes[idx].phase != .Loading) {
+        fail .InvalidOp { msg: "object $owner is not accepting changes" }
+    }
+    if caller is .Some(key) && table.live_instance(key).is_none() {
+        fail .NotFound { msg: "no calling object $key" }
+    }
+    if context >= table.contexts.calls.len() { fail .InvalidOp { msg: "unknown call context" } }
+    let call = ctx_target_call(table.contexts, context)
+    let ticket = table.contexts.documents.next
+    let draft = PendingDocument {
+        ticket, owner: owner.clone(), name: name.clone(), caller: caller.clone(), call,
+        span: table.contexts.calls[context].trace_span,
+    }
+    if table.contexts.calls[call].is_aborted {
+        let _ = draft.reject("aborted", table.contexts.calls[call].abort_reason, .None)
+    } else if table.contexts.calls[call].settled {
+        let _ = draft.reject("settled", "call already settled", .None)
+    }
+    table.contexts.documents.next += 1u64
+    table.contexts.documents.pending.push(move draft)
+    table.contexts.documents.advance()
+    ticket
+}
+
+pub fn HostObjectTable.reject_document(mut table: HostObjectTable, ticket: u64, message: str) -> bool {
+    for i in table.contexts.documents.head..table.contexts.documents.pending.len() {
+        if table.contexts.documents.pending[i].ticket == ticket {
+            let rejected = table.contexts.documents.pending[i].reject("draft", message, .None)
+            table.contexts.documents.advance()
+            return rejected
+        }
+    }
+    false
+}
+
+priv fn DocumentLine.advance(mut line: DocumentLine) {
+    while line.head < line.pending.len() && line.pending[line.head].failure.is_some() {
+        // Keep the first rejection until the producer finishes this ticket.
+        let draft = line.pending[line.head].clone()
+        line.retired_cancellations.insert(draft.ticket, move draft)
+        line.head += 1u64
+    }
+    if line.head == line.pending.len() {
+        line.pending.clear()
+        line.head = 0u64
+    } else if line.head >= 64u64 && line.head >= line.pending.len() / 2u64 {
+        let rest: Vec<PendingDocument> = []
+        for i in line.head..line.pending.len() { rest.push(line.pending[i].clone()) }
+        line.pending = move rest
+        line.head = 0u64
+    }
+}
+
+priv fn DocumentLine.take(mut line: DocumentLine, ticket: u64) -> PendingDocument fails { R25Err } {
+    if line.head == line.pending.len() || line.pending[line.head].ticket != ticket {
+        let .Some(rejected) = line.retired_cancellations.remove(ticket) else {
+            fail r25_invalid("document change is not at the head of the queue")
+        }
+        return move rejected
+    }
+    let draft = line.pending[line.head].clone()
+    line.head += 1u64
+    line.advance()
+    move draft
+}
+
+/// Finish a draft on the existing durable store. A rejected draft never
+/// touches SQLite. A successful no-op emits no commit or duration sample.
+pub fn HostRuntime.finish_document(
+    mut host: HostRuntime, ticket: u64, value: std.json.Value
+) -> Result<i64, DocumentRejection> needs { marrow.cyto_sqlite.SqlSys, std.sys.Clock } fails { R25Err } {
+    let draft = host.objects.contexts.documents.take(ticket)?
+    if draft.failure is .Some(error) {
+        host.objects.contexts.documents.attributions += 1u64
+        if error.source != .Some(draft.owner.clone()) {
+            host.objects.reports.push(ObjReport {
+                kind: "transaction_cancelled", subject: draft.owner.clone(), detail: error.message.clone(),
+            })
+        }
+        return .Err(error.clone())
+    }
+    let old = host.read_draft(draft.owner, draft.name)?
+    host.commit_draft(draft, old, value)?
+}
+
+priv fn HostRuntime.commit_draft(
+    mut host: HostRuntime, draft: PendingDocument, old: Option<(R25DocRecord, R25Loaded)>, value: std.json.Value
+) -> Result<i64, DocumentRejection> needs { marrow.cyto_sqlite.SqlSys, std.sys.Clock } fails { R25Err } {
+    let start = std.sys.Clock.now()
+    let ops = 1u64
+    let write = match old {
+        .Some((rec, prev)) => {
+            if prev.value == value { return .Ok(host.store.last_seq) }
+            ops = diff_revisions(prev.value, value).len()
+            r25_change_document(rec.id, rec.revision, r25_base_content(prev.version, rec.fingerprint, value))
+        }
+        .None => {
+            let addr = r25_doc_address(draft.owner, "chord", "document", draft.name)
+            r25_create_document(addr, r25_base_content(1u64, "", value), value.encode())?
+        }
+    }
+    let _ = r25_commit_writes(mut host.store, [move write])?
+    host.objects.contexts.commit_call(draft.call)
+    if draft.span is .Some(id) {
+        let duration_ms = (std.sys.Clock.now() - start) / 1_000_000u64
+        host.objects.contexts.spans[id].commits.push(R32CommitEvent { documents: 1u64, ops, table_rows: 0i64, duration_ms })
+        host.objects.contexts.documents.duration_count += 1u64
+        host.objects.contexts.documents.total_ms += duration_ms
+    }
+    .Ok(host.store.last_seq)
+}
+
+/// Synchronous document change. Asynchronous callers can hold a ticket
+/// across the draft and provide its result when it reaches the front.
+pub fn HostRuntime.change(
+    mut host: HostRuntime, owner: str, name: str, context: u64,
+    edit: fn(Option<std.json.Value>) -> Result<std.json.Value, str>
+) -> Result<i64, DocumentRejection> needs { marrow.cyto_sqlite.SqlSys, std.sys.Clock } fails { R25Err, ChordError } {
+    if !host.objects.contexts.documents.pending.is_empty() {
+        fail r25_invalid("a synchronous change cannot overtake another draft")
+    }
+    let ticket = host.objects.begin_document(owner, name, context, .None)?
+    if host.objects.contexts.documents.pending.is_empty() {
+        return host.finish_document(ticket, .Null)?
+    }
+    let previous = match try host.read_draft(owner, name) {
+        .Ok(value) => value
+        .Err(error) => {
+            let _ = host.objects.contexts.documents.take(ticket)?
+            fail error
+        }
+    }
+    let input: Option<std.json.Value> = match previous {
+        .Some((_, loaded)) => .Some(loaded.value.clone())
+        .None => .None
+    }
+    match edit(input) {
+        .Ok(value) => {
+            let draft = host.objects.contexts.documents.take(ticket)?
+            host.commit_draft(draft, previous, value)?
+        }
+        .Err(message) => {
+            let _ = host.objects.reject_document(ticket, message)
+            host.finish_document(ticket, .Null)?
+        }
+    }
+}
+
+priv fn HostRuntime.read_draft(host: HostRuntime, owner: str, name: str) -> Option<(R25DocRecord, R25Loaded)>
+    needs { marrow.cyto_sqlite.SqlSys } fails { R25Err }
+{
+    let rec = r25_find_document(host.store, owner, "chord", "document", name, .None)? ?? return .None
+    let loaded = r25_load_document(host.store, rec, .None)?
+    .Some((move rec, move loaded))
+}

@@ -121,6 +121,7 @@ pub struct ObjNode {
     pub type_name: str
     pub params_key: str
     pub empty_params: bool
+    pub lifetime_id: u64 = 0u64
     pub instance_id: u64
     pub phase: ObjPhase
     pub linger_ms: u64
@@ -133,6 +134,11 @@ pub struct ObjNode {
     pub depends_on: Vec<str>
     pub parked_cause: Option<str>
     pub chain: Vec<str>
+    pub owned_refs: Vec<(str, u64)> = []
+    pub parked_since: Option<u64> = .None
+    pub facet_wait: bool = false
+    pub reported_unbound: bool = false
+    pub reported_parked: bool = false
     pub old_instance_draining: Option<u64>
     pub old_instance_calls: u64
     pub old_instance_deadline_ms: Option<u64>
@@ -154,7 +160,43 @@ pub struct ObjNode {
     pub state_snapshot_id: u64
 }
 
+priv struct MemberProjection {
+    key: str
+    member: str
+    compute: fn([std.json.Value]) -> std.json.Value
+}
+
+pub struct HostOpener {
+    pub key: str
+    pub open: fn(mut HostObjectTable, str) -> Result<(), str>
+}
+
+pub struct HostRoutine {
+    pub key: str
+    pub member: Option<str>
+    pub run: fn(mut HostObjectTable, str, std.json.Value) -> ()
+}
+
+priv struct Invocation {
+    key: str
+    ref_id: u64
+    instance: u64
+    run: fn(mut HostObjectTable, str, std.json.Value) -> ()
+    value: std.json.Value
+}
+
 pub struct HostObjectTable {
+    pub routines: Vec<HostRoutine> = []
+    pub openers: Vec<HostOpener> = []
+    pub ready_timeout_ms: u64 = 30_000u64
+    priv now_ms: u64 = 0u64
+    priv opening: Option<str> = .None
+    priv call_chain: Vec<str> = []
+    pub contexts: CtxRuntime = CtxRuntime.new("host", "", false)
+    priv projections: Vec<MemberProjection> = []
+    priv waiting: Vec<Invocation> = []
+    priv ready: Vec<Invocation> = []
+    priv dispatching: bool = false
     pub nodes: Vec<ObjNode>
     priv node_index: Map<str, u64>
     pub backoff: Backoff
@@ -194,7 +236,7 @@ pub fn HostObjectTable.new(drain_bound_ms: u64) -> HostObjectTable {
     }
 }
 
-priv fn HostObjectTable.find_idx(t: HostObjectTable, key: str) -> Option<u64> {
+fn HostObjectTable.find_idx(t: HostObjectTable, key: str) -> Option<u64> {
     t.node_index.lookup(key)
 }
 
@@ -238,14 +280,14 @@ priv fn ObjNode.find_member_idx(n: ObjNode, name: str) -> Option<u64> {
     .None
 }
 
-priv fn ObjNode.is_version_refused(n: ObjNode, version: u64) -> bool {
+fn ObjNode.is_version_refused(n: ObjNode, version: u64) -> bool {
     for i in 0..n.refused_versions.len() {
         if n.refused_versions[i] == version { return true }
     }
     false
 }
 
-priv fn ObjNode.first_refused_member(n: ObjNode, version: u64) -> Option<str> {
+fn ObjNode.first_refused_member(n: ObjNode, version: u64) -> Option<str> {
     for i in 0..n.refused_members.len() {
         let (v, m) = n.refused_members[i]
         if v == version { return .Some(m.clone()) }
@@ -294,6 +336,10 @@ pub fn HostObjectTable.get_object(
     let key = obj_identity_key(type_name, params_key)
     let ref_id = t.next_ref_id
     t.next_ref_id += 1u64
+    t.now_ms = now_ms
+    if t.opening is .Some(owner) && t.find_idx(owner) is .Some(parent) {
+        t.nodes[parent].owned_refs.push((key.clone(), ref_id))
+    }
 
     match t.find_idx(key) {
         .Some(idx) => {
@@ -346,14 +392,20 @@ pub fn HostObjectTable.get_object(
                 waiting_reason: move wait_opt,
             })
             if t.nodes[idx].phase == .Ended {
-                // Re-activate ended empty-params object immediately.
+                // A handler may release and reacquire the last reference
+                // before returning. Keep its resources until the call exits.
+                let draining = t.nodes[idx].old_instance_calls > 0u64
+                if draining { t.nodes[idx].old_instance_draining = .Some(inst) }
                 let new_inst = t.next_instance_id
                 t.next_instance_id += 1u64
+                t.nodes[idx].chain = t.call_chain.clone()
+                t.nodes[idx].lifetime_id = new_inst
                 t.nodes[idx].instance_id = new_inst
                 t.nodes[idx].phase = .Loading
                 t.nodes[idx].failure = .None
                 t.nodes[idx].sealed = false
-                t.nodes[idx].previous_close_done = true
+                t.nodes[idx].previous_close_done = !draining
+                t.nodes[idx].waiting_for_prev_close = draining
                 return (ref_id, new_inst, true)
             }
             (ref_id, inst, false)
@@ -367,6 +419,7 @@ pub fn HostObjectTable.get_object(
                 type_name: type_name.clone(),
                 params_key: params_key.clone(),
                 empty_params,
+                lifetime_id: inst,
                 instance_id: inst,
                 phase: if waiting_bo { .FailedTransient } else { .Loading },
                 linger_ms,
@@ -392,7 +445,7 @@ pub fn HostObjectTable.get_object(
                 events: [],
                 depends_on: [],
                 parked_cause: .None,
-                chain: [],
+                chain: t.call_chain.clone(),
                 old_instance_draining: .None,
                 old_instance_calls: 0u64,
                 old_instance_deadline_ms: .None,
@@ -421,15 +474,63 @@ pub fn HostObjectTable.get_object(
     }
 }
 
+priv fn HostObjectTable.release_owned(mut t: HostObjectTable, owned: Vec<(str, u64)>) {
+    let now = t.now_ms
+    for (key, id) in owned { let _ = t.release_ref(key, id, now) }
+}
+
+// Establish replacement references before releasing those of the prior
+// attempt. A dependency held by both must never see its count reach zero.
+priv fn HostObjectTable.open_attempt(mut t: HostObjectTable, key: str, idx: u64) -> bool {
+    let old = std.mem.replace(mut t.nodes[idx].owned_refs, [])
+    let instance = t.nodes[idx].instance_id
+    let previous = std.mem.replace(mut t.opening, .Some(key.clone()))
+    let chain = push_chain_bounded(t.nodes[idx].chain.view_of(), "$key#$instance")
+    let caller = std.mem.replace(mut t.call_chain, move chain)
+    let error: Option<str> = .None
+    // A nested activation can change the opener list while this runs.
+    let openers: Vec<HostOpener> = []
+    for opener in t.openers {
+        if opener.key == key { openers.push(opener.clone()) }
+    }
+    for item in openers {
+        let open = item.open
+        if open(mut t, key) is .Err(reason) {
+            error = .Some(reason.clone())
+            break
+        }
+        if t.nodes[idx].phase == .Ended || t.nodes[idx].instance_id != instance { break }
+    }
+    t.call_chain = move caller
+    t.opening = move previous
+    t.release_owned(old)
+    if t.nodes[idx].phase == .Ended || t.nodes[idx].instance_id != instance { return false }
+    if error is .Some(reason) {
+        let _ = t.fail_broken(key, reason)
+        let acquired = std.mem.replace(mut t.nodes[idx].owned_refs, [])
+        t.release_owned(acquired)
+        return false
+    }
+    true
+}
+
 /// Marks an object's activation as successful (`Live`), clearing backoff so future failures start at 1s.
 pub fn HostObjectTable.activate_live(mut t: HostObjectTable, key: str, natives_opened: u64, docs_opened: u64) -> bool {
     let .Some(idx) = t.find_idx(key) else { return false }
-    if t.nodes[idx].phase == .Ended { return false }
+    if t.nodes[idx].phase == .Ended || t.nodes[idx].waiting_for_prev_close || t.closed { return false }
+    if t.nodes[idx].phase == .Live { return true }
+    if !t.openers.is_empty() || !t.nodes[idx].owned_refs.is_empty() {
+        if !t.open_attempt(key, idx) { return false }
+    }
     t.nodes[idx].phase = .Live
+    t.nodes[idx].chain.clear()
+    t.nodes[idx].parked_since = .None
+    t.nodes[idx].facet_wait = false
     t.nodes[idx].failure = .None
     t.nodes[idx].parked_cause = .None
     t.nodes[idx].waiting_for_prev_close = false
     t.nodes[idx].previous_close_done = true
+    t.nodes[idx].natives_closed = 0u64
     t.nodes[idx].natives_open = natives_opened
     t.nodes[idx].documents_count = docs_opened
     t.nodes[idx].sealed = false
@@ -437,17 +538,22 @@ pub fn HostObjectTable.activate_live(mut t: HostObjectTable, key: str, natives_o
     for i in 0..t.nodes[idx].refs.len() {
         if !t.nodes[idx].refs[i].released && !t.nodes[idx].refs[i].refused_version && t.nodes[idx].refs[i].refused_member.is_none() {
             t.nodes[idx].refs[i].waiting_reason = .None
+            t.nodes[idx].refs[i].seen_failure_copy = .None
             t.nodes[idx].refs[i].active = true
         }
     }
     t.backoff.delete(key)
+    t.start_turn(key)
     true
 }
 
 /// Fails an activating object transiently, scheduling exponential backoff (1s -> 2s -> ... -> 60s).
 pub fn HostObjectTable.fail_transient(mut t: HostObjectTable, key: str, message: str, now_ms: u64) -> u64 {
     let .Some(idx) = t.find_idx(key) else { return 0u64 }
+    if t.nodes[idx].phase == .Ended { return 0u64 }
+    t.now_ms = now_ms
     let delay = t.backoff.failed(key, now_ms)
+    t.contexts.end_documents(key, "failed", message)
     t.nodes[idx].phase = .FailedTransient
     t.nodes[idx].failure = .Some(ObjFailureInfo {
         kind: "transient",
@@ -471,6 +577,8 @@ pub fn HostObjectTable.fail_transient(mut t: HostObjectTable, key: str, message:
 /// Fails an activating object as `broken` (never auto-retried; renewed only by `ref.retry()` or re-create).
 pub fn HostObjectTable.fail_broken(mut t: HostObjectTable, key: str, message: str) -> bool {
     let .Some(idx) = t.find_idx(key) else { return false }
+    if t.nodes[idx].phase == .Ended { return false }
+    t.contexts.end_documents(key, "failed", message)
     t.nodes[idx].phase = .FailedBroken
     t.nodes[idx].failure = .Some(ObjFailureInfo {
         kind: "broken",
@@ -510,7 +618,20 @@ pub fn HostObjectTable.set_dependencies(mut t: HostObjectTable, key: str, deps: 
 /// Parks an object on a dependency with zero backoff timer (dependency model §3).
 pub fn HostObjectTable.park_on_dependency(mut t: HostObjectTable, key: str, dep_key: str, cause: str) -> bool {
     let .Some(idx) = t.find_idx(key) else { return false }
+    if t.nodes[idx].phase == .Ended { return false }
+    if t.nodes[idx].phase == .Parked && t.nodes[idx].parked_cause is .Some(old) && old == cause
+        && t.nodes[idx].failure is .Some(f) && f.waiting_on is .Some(target) && target == dep_key {
+        return false
+    }
+    t.backoff.skip(key)
+    if t.nodes[idx].phase != .Parked {
+        t.contexts.end_documents(key, "waiting", cause)
+        t.nodes[idx].parked_since = .Some(t.now_ms)
+        t.nodes[idx].reported_unbound = false
+        t.nodes[idx].reported_parked = false
+    }
     t.nodes[idx].phase = .Parked
+    t.nodes[idx].facet_wait = false
     t.nodes[idx].parked_cause = .Some(cause.clone())
     t.nodes[idx].failure = .Some(ObjFailureInfo {
         kind: "waiting",
@@ -532,16 +653,7 @@ pub fn HostObjectTable.park_on_dependency(mut t: HostObjectTable, key: str, dep_
 pub fn HostObjectTable.update_parked_cause(mut t: HostObjectTable, key: str, dep_key: str, cause: str) -> bool {
     let .Some(idx) = t.find_idx(key) else { return false }
     if t.nodes[idx].phase != .Parked { return false }
-    t.nodes[idx].parked_cause = .Some(cause.clone())
-    t.nodes[idx].failure = .Some(ObjFailureInfo {
-        kind: "waiting",
-        code: "unavailable",
-        message: "waiting on $dep_key: $cause",
-        waiting_on: .Some(dep_key.clone()),
-        stack_text: .None,
-    })
-    t.nodes[idx].state_snapshot_id += 1u64
-    true
+    t.park_on_dependency(key, dep_key, cause)
 }
 
 /// Handles `ref.retry()`:
@@ -605,6 +717,22 @@ priv fn HostObjectTable.retry_walk(mut t: HostObjectTable, key: str, gen: u64, n
 
 /// Polls backoff windows and restarts due `FailedTransient` objects (never `FailedBroken` or `Parked`).
 pub fn HostObjectTable.poll_backoff_due(mut t: HostObjectTable, now_ms: u64) -> Vec<str> {
+    t.now_ms = now_ms
+    for node in mut t.nodes {
+        if node.phase != .Parked { continue }
+        let since = node.parked_since ?? continue
+        if now_ms < since { continue }
+        let .Some(failure) = node.failure else { continue }
+        let target = failure.waiting_on ?? continue
+        if !node.reported_unbound && now_ms - since >= 5_000u64 && !t.node_index.lookup(target).is_some() {
+            t.reports.push(ObjReport { kind: "unbound_long", subject: target.clone(), detail: failure.message.clone() })
+            node.reported_unbound = true
+        }
+        if !node.reported_parked && now_ms - since >= t.ready_timeout_ms {
+            t.reports.push(ObjReport { kind: "parked_long", subject: node.key.clone(), detail: target.clone() })
+            node.reported_parked = true
+        }
+    }
     let due = t.backoff.poll_due(now_ms)
     let restarted: Vec<str> = []
     for i in 0..due.len() {
@@ -784,7 +912,7 @@ pub fn HostObjectTable.read_derive(mut t: HostObjectTable, key: str, name: str) 
     if t.nodes[idx].members[midx].compute_count > 0u64 && t.nodes[idx].members[midx].cached_input_rev == input_rev {
         return .Some((clone_json(t.nodes[idx].members[midx].value), t.nodes[idx].members[midx].compute_count, false))
     }
-    // Recompute summary JSON array of dependency values.
+    // Recompute from the same member inputs used by transaction reads.
     let items: Vec<std.json.Value> = Vec.with_capacity(deps_len)
     for i in 0..deps_len {
         let dep_name = t.nodes[idx].members[midx].deps[i]
@@ -793,12 +921,83 @@ pub fn HostObjectTable.read_derive(mut t: HostObjectTable, key: str, name: str) 
             .None => items.push(.Null)
         }
     }
-    let val: std.json.Value = .List { items: move items.items }
+    let val = t.compute_member(key, name, move items)
     t.nodes[idx].members[midx].value = clone_json(val)
     t.nodes[idx].members[midx].cached_input_rev = input_rev
     t.nodes[idx].members[midx].compute_count += 1u64
     t.nodes[idx].members[midx].rev += 1u64
     .Some((move val, t.nodes[idx].members[midx].compute_count, true))
+}
+
+/// A projection only reads members declared earlier, so the declaration
+/// order is also a valid evaluation order for a batch of dependent writes.
+pub fn HostObjectTable.derive(
+    mut t: HostObjectTable, key: str, name: str, deps: [str],
+    compute: fn([std.json.Value]) -> std.json.Value
+) -> bool {
+    let idx = t.find_idx(key) ?? return false
+    for dep in deps {
+        if t.nodes[idx].find_member_idx(dep).is_none() { return false }
+    }
+    if !t.declare_derive(key, name, deps) { return false }
+    t.projections.push(MemberProjection { key: key.clone(), member: name.clone(), compute })
+    t.read_derive(key, name).is_some()
+}
+
+priv fn HostObjectTable.compute_member(
+    t: HostObjectTable, key: str, name: str, move inputs: Vec<std.json.Value>
+) -> std.json.Value {
+    for projection in t.projections {
+        if projection.key != key || projection.member != name { continue }
+        let compute = projection.compute
+        return compute(inputs.view_of()).clone()
+    }
+    .List { items: move inputs.items }
+}
+
+/// Evaluate against the transaction overlay without replacing the value
+/// currently visible to holds or mutating the live derive cache.
+pub fn HostObjectTable.tx_read(t: HostObjectTable, tx: ObjTx, member: str) -> Option<std.json.Value> {
+    if tx.rolled_back || tx.committed { return .None }
+    let idx = t.find_idx(tx.obj_key) ?? return .None
+    if t.nodes[idx].phase == .Ended || (t.nodes[idx].instance_id != tx.instance_id
+        && t.nodes[idx].old_instance_draining != .Some(tx.instance_id)) { return .None }
+    t.overlay_read(idx, tx, member, t.nodes[idx].members.len())
+}
+
+priv fn HostObjectTable.overlay_read(
+    t: HostObjectTable, idx: u64, tx: ObjTx, member: str, remaining: u64
+) -> Option<std.json.Value> {
+    let pos = tx.staged_sets.len()
+    while pos > 0u64 {
+        pos -= 1u64
+        if tx.staged_sets[pos].0 == member { return .Some(clone_json(tx.staged_sets[pos].1)) }
+    }
+    if remaining == 0u64 { return .None }
+    let mi = t.nodes[idx].find_member_idx(member) ?? return .None
+    if !t.nodes[idx].members[mi].is_derive { return t.read_member(tx.obj_key, member) }
+    let inputs: Vec<std.json.Value> = []
+    for dep in t.nodes[idx].members[mi].deps {
+        let value = t.overlay_read(idx, tx, dep, remaining - 1u64) ?? return .None
+        inputs.push(move value)
+    }
+    .Some(t.compute_member(tx.obj_key, member, move inputs))
+}
+
+priv fn HostObjectTable.stage_projections(t: HostObjectTable, idx: u64, mut tx: ObjTx) {
+    for projection in t.projections {
+        if projection.key != tx.obj_key { continue }
+        let mi = t.nodes[idx].find_member_idx(projection.member) ?? continue
+        let touched = false
+        for (name, _) in tx.staged_sets {
+            if t.nodes[idx].members[mi].deps.contains(name) { touched = true; break }
+        }
+        if !touched { continue }
+        let value = t.tx_read(tx, projection.member) ?? continue
+        if value != t.nodes[idx].members[mi].value {
+            tx.staged_sets.push((projection.member.clone(), move value))
+        }
+    }
 }
 
 /// Registers a member watch subscription on `key` for `ref_id`.
@@ -826,15 +1025,20 @@ pub fn HostObjectTable.watch_members(mut t: HostObjectTable, key: str, ref_id: u
 pub fn HostObjectTable.begin_tx(mut t: HostObjectTable, key: str) -> Result<ObjTx, str> {
     let .Some(idx) = t.find_idx(key) else { return .Err("not_found") }
     if t.nodes[idx].sealed { return .Err("sealed") }
-    if t.nodes[idx].phase == .FailedBroken || t.nodes[idx].phase == .Ended {
+    if t.nodes[idx].phase != .Live && t.nodes[idx].phase != .Loading {
         return .Err("not_live")
+    }
+    let instance = t.nodes[idx].instance_id
+    if t.nodes[idx].old_instance_draining is .Some(old) {
+        if !t.call_chain.contains("$key#$old") { return .Err("draining") }
+        instance = old
     }
     let tx_id = t.next_tx_id
     t.next_tx_id += 1u64
     .Ok(ObjTx {
         tx_id,
         obj_key: key.clone(),
-        instance_id: t.nodes[idx].instance_id,
+        instance_id: instance,
         staged_sets: [],
         staged_events: [],
         admitted_before_seal: true,
@@ -847,6 +1051,9 @@ pub fn HostObjectTable.begin_tx(mut t: HostObjectTable, key: str) -> Result<ObjT
 pub fn HostObjectTable.tx_set(t: HostObjectTable, mut tx: ObjTx, member: str, move val: std.json.Value) -> Result<(), str> {
     if tx.committed || tx.rolled_back { return .Err("tx_done") }
     let .Some(idx) = t.find_idx(tx.obj_key) else { return .Err("not_found") }
+    if t.nodes[idx].find_member_idx(member) is .Some(mi) && t.nodes[idx].members[mi].is_derive {
+        return .Err("read_only:$member")
+    }
     if t.nodes[idx].schema_fields.len() > 0u64 {
         let allowed = false
         for i in 0..t.nodes[idx].schema_fields.len() {
@@ -876,6 +1083,12 @@ pub fn HostObjectTable.commit_tx(mut t: HostObjectTable, mut tx: ObjTx) -> Resul
         tx.rolled_back = true
         return .Err("ended")
     }
+    // Only the current attempt or its still-draining predecessor may publish.
+    if tx.instance_id != t.nodes[idx].instance_id && t.nodes[idx].old_instance_draining != .Some(tx.instance_id) {
+        tx.rolled_back = true
+        return .Err("stale_attempt")
+    }
+    if !t.projections.is_empty() { t.stage_projections(idx, mut tx) }
     t.nodes[idx].commit_rev += 1u64
     let new_rev = t.nodes[idx].commit_rev
     let touched: Vec<str> = Vec.with_capacity(tx.staged_sets.len())
@@ -931,6 +1144,10 @@ pub fn HostObjectTable.commit_tx(mut t: HostObjectTable, mut tx: ObjTx) -> Resul
         }
     }
     tx.committed = true
+    if t.nodes[idx].phase == .Live && !t.routines.is_empty() {
+        t.schedule_sources(tx.obj_key, .Some(move touched))
+        t.run_ready()
+    }
     .Ok(new_rev)
 }
 
@@ -949,6 +1166,7 @@ pub fn HostObjectTable.rollback_tx(mut tx: ObjTx) -> () {
 pub fn HostObjectTable.live_fail(mut t: HostObjectTable, key: str, message: str) -> bool {
     let .Some(idx) = t.find_idx(key) else { return false }
     if t.nodes[idx].phase != .Live { return false }
+    if t.nodes[idx].phase == .Ended { return false }
     t.nodes[idx].phase = .FailedBroken
     t.nodes[idx].sealed = true
     t.nodes[idx].failure = .Some(ObjFailureInfo {
@@ -989,11 +1207,15 @@ pub fn HostObjectTable.reload_restart(
             .None
         }
         .Restart => {
-            let old_inst = t.nodes[idx].instance_id
+            if t.nodes[idx].phase == .Ended { return .None }
+            t.contexts.end_documents(key, "reloaded", "$key: reloaded")
+            let old_inst = t.nodes[idx].old_instance_draining ?? t.nodes[idx].instance_id
             let new_inst = t.next_instance_id
             t.next_instance_id += 1u64
             t.nodes[idx].old_instance_draining = .Some(old_inst)
-            t.nodes[idx].old_instance_deadline_ms = .Some(now_ms + t.drain_bound_ms)
+            if t.nodes[idx].old_instance_deadline_ms.is_none() {
+                t.nodes[idx].old_instance_deadline_ms = .Some(now_ms + std.num.min(t.drain_bound_ms, std.u64.MAX - now_ms))
+            }
             t.nodes[idx].previous_close_done = false
             t.nodes[idx].waiting_for_prev_close = true
             t.nodes[idx].instance_id = new_inst
@@ -1014,9 +1236,9 @@ pub fn HostObjectTable.reload_restart(
                 let ver = t.nodes[idx].refs[i].contract_version
                 let r_ver = t.nodes[idx].is_version_refused(ver)
                 let r_mem = t.nodes[idx].first_refused_member(ver)
+                t.nodes[idx].refs[i].refused_version = r_ver
+                t.nodes[idx].refs[i].refused_member = r_mem.clone()
                 if r_ver || r_mem.is_some() {
-                    t.nodes[idx].refs[i].refused_version = r_ver
-                    t.nodes[idx].refs[i].refused_member = move r_mem
                     t.nodes[idx].refs[i].active = false
                     t.nodes[idx].refs[i].waiting_reason = .Some("contract_mismatch")
                 }
@@ -1031,6 +1253,11 @@ pub fn HostObjectTable.reload_restart(
 pub fn HostObjectTable.finish_old_drain(mut t: HostObjectTable, key: str) -> bool {
     let .Some(idx) = t.find_idx(key) else { return false }
     if t.nodes[idx].old_instance_draining.is_none() { return false }
+    t.contexts.end_documents(key, "drained", "$key: reloaded")
+    if t.nodes[idx].natives_open > t.nodes[idx].natives_closed {
+        t.nodes[idx].natives_closed = t.nodes[idx].natives_open
+        t.nodes[idx].close_order.push("natives")
+    }
     t.nodes[idx].old_instance_draining = .None
     t.nodes[idx].old_instance_calls = 0u64
     t.nodes[idx].old_instance_deadline_ms = .None
@@ -1046,11 +1273,8 @@ pub fn HostObjectTable.poll_drain_bound(mut t: HostObjectTable, now_ms: u64) -> 
         match t.nodes[i].old_instance_deadline_ms {
             .Some(dl) => {
                 if now_ms >= dl && t.nodes[i].old_instance_draining.is_some() {
-                    t.nodes[i].old_instance_draining = .None
-                    t.nodes[i].old_instance_calls = 0u64
-                    t.nodes[i].old_instance_deadline_ms = .None
-                    t.nodes[i].previous_close_done = true
-                    t.nodes[i].waiting_for_prev_close = false
+                    let key = t.nodes[i].key.clone()
+                    let _ = t.finish_old_drain(key)
                     t.reports.push(ObjReport {
                         kind: "drain_timeout",
                         subject: t.nodes[i].key.clone(),
@@ -1076,7 +1300,48 @@ pub fn HostObjectTable.detach_ref_from_old(mut t: HostObjectTable, key: str, ref
 }
 
 priv fn HostObjectTable.end_object_idx(mut t: HostObjectTable, idx: u64) -> () {
+    let owner = t.nodes[idx].key.clone()
+    t.contexts.end_documents(owner, "discarded", "$owner: ended")
     t.nodes[idx].phase = .Ended
+    t.nodes[idx].facet_wait = false
+    if !t.openers.is_empty() {
+        let remaining: Vec<HostOpener> = []
+        for opener in t.openers {
+            if opener.key != t.nodes[idx].key { remaining.push(opener.clone()) }
+        }
+        t.openers = move remaining
+    }
+    if !t.projections.is_empty() {
+        let kept: Vec<MemberProjection> = []
+        for projection in t.projections {
+            if projection.key != t.nodes[idx].key { kept.push(projection.clone()) }
+        }
+        t.projections = move kept
+    }
+    if !t.routines.is_empty() || !t.waiting.is_empty() {
+        let key = t.nodes[idx].key.clone()
+        let kept: Vec<HostRoutine> = []
+        for routine in t.routines {
+            if routine.key != key { kept.push(routine.clone()) }
+        }
+        t.routines = move kept
+        let pending: Vec<Invocation> = []
+        for call in t.waiting {
+            if call.key != key { pending.push(call.clone()) }
+        }
+        t.waiting = move pending
+    }
+    t.nodes[idx].old_instance_draining = .None
+    t.nodes[idx].old_instance_deadline_ms = .None
+    t.nodes[idx].waiting_for_prev_close = false
+    t.nodes[idx].parked_cause = .None
+    t.nodes[idx].failure = .None
+    t.nodes[idx].refused_versions.clear()
+    t.nodes[idx].refused_members.clear()
+    for binding in mut t.nodes[idx].refs {
+        binding.active = false
+        binding.released = true
+    }
     t.nodes[idx].linger_until_ms = .None
     t.nodes[idx].documents_count = 0u64
     t.nodes[idx].members.clear()
@@ -1084,11 +1349,18 @@ priv fn HostObjectTable.end_object_idx(mut t: HostObjectTable, idx: u64) -> () {
     t.nodes[idx].events.clear()
     t.nodes[idx].depends_on.clear()
     t.nodes[idx].chain.clear()
+    if t.nodes[idx].old_instance_calls > 0u64 { return }
+    t.finish_teardown(idx)
+}
+
+priv fn HostObjectTable.finish_teardown(mut t: HostObjectTable, idx: u64) {
     if t.nodes[idx].natives_open > t.nodes[idx].natives_closed {
         t.nodes[idx].natives_closed = t.nodes[idx].natives_open
         t.nodes[idx].close_order.push("natives")
     }
     t.nodes[idx].close_order.push("references")
+    let acquired = std.mem.replace(mut t.nodes[idx].owned_refs, [])
+    t.release_owned(acquired)
 }
 
 /// Releases a reference. When active holders drop to zero:
@@ -1155,11 +1427,12 @@ pub fn HostObjectTable.close_all(mut t: HostObjectTable) -> u64 {
 
 /// GCs all `Ended` objects from the table while preserving active backoff entries separately.
 pub fn HostObjectTable.gc_collect_ended(mut t: HostObjectTable) -> u64 {
+    if t.opening.is_some() || t.dispatching { return 0u64 }
     let old_nodes: Vec<ObjNode> = std.mem.replace(mut t.nodes, [])
     let kept: Vec<ObjNode> = []
     let collected: u64 = 0u64
     for n in move old_nodes {
-        if n.phase == .Ended {
+        if n.phase == .Ended && n.old_instance_calls == 0u64 {
             collected += 1u64
         } else {
             kept.push(move n)
@@ -1195,4 +1468,134 @@ pub fn HostObjectTable.watch_stats(t: HostObjectTable, key: str, sub_id: u64) ->
         }
     }
     .None
+}
+
+/// Reconcile only objects owned by changed native facets. Unserved types
+/// retain their holders so a later apply can rebind the very same links.
+fn HostObjectTable.apply_facets(mut table: HostObjectTable, staging: HostStagingRuntime, diff: StagingPluginDiff) {
+    for i in 0..table.nodes.len() {
+        if table.nodes[i].phase == .Ended { continue }
+        let name = table.nodes[i].type_name.clone()
+        let key = table.nodes[i].key.clone()
+        if diff.retired_types.contains(name) {
+            let _ = table.park_on_dependency(key, name, "$name is not served here")
+            table.nodes[i].facet_wait = true
+            continue
+        }
+        let .Some(oi) = hs_obj_by_type(staging.objects, name) else { continue }
+        let spec = staging.objects[oi]
+        if spec.waiting_on is .Some(target) {
+            let _ = table.park_on_dependency(key, target, "waiting for a declared dependency")
+            table.nodes[i].facet_wait = true
+            continue
+        }
+        let waiting = table.nodes[i].phase == .Parked && table.nodes[i].facet_wait
+        if !diff.changed.contains(spec.plugin) && !diff.added.contains(spec.plugin) && !waiting {
+            continue
+        }
+        let refused: Vec<u64> = []
+        for binding in table.nodes[i].refs {
+            if !binding.released && binding.contract_version != spec.type_version && !refused.contains(binding.contract_version) {
+                refused.push(binding.contract_version)
+            }
+        }
+        let now = table.now_ms
+        let _ = table.reload_restart(key, .Restart, refused.view_of(), [], now)
+        if table.nodes[i].old_instance_calls == 0u64 {
+            let _ = table.finish_old_drain(key)
+            let _ = table.activate_live(key, 0u64, 0u64)
+        }
+    }
+}
+
+/// Enqueue a method on an existing reference. A nested call joins the tail
+/// even if its handler was entered during the transition to live.
+pub fn HostObjectTable.dispatch(
+    mut t: HostObjectTable, key: str, ref_id: u64,
+    run: fn(mut HostObjectTable, str, std.json.Value) -> (), move value: std.json.Value
+) {
+    let idx = t.find_idx(key) ?? return
+    let ref = t.nodes[idx].find_ref_idx(ref_id) ?? return
+    if !t.nodes[idx].refs[ref].active || t.closed { return }
+    let task = Invocation { key: key.clone(), ref_id, instance: t.nodes[idx].instance_id, run, value: move value }
+    if t.nodes[idx].phase != .Live {
+        t.waiting.push(move task)
+        return
+    }
+    t.ready.push(move task)
+    t.run_ready()
+}
+
+priv fn HostObjectTable.start_turn(mut t: HostObjectTable, key: str) {
+    if t.routines.is_empty() && t.waiting.is_empty() { return }
+    let idx = t.find_idx(key) ?? return
+    let instance = t.nodes[idx].instance_id
+    let parked: Vec<Invocation> = []
+    let nested = t.dispatching
+    t.dispatching = true
+    for i in 0..t.waiting.len() {
+        let call = t.waiting[i].clone()
+        if call.key == key {
+            t.dispatch(key, call.ref_id, call.run, move call.value)
+        } else { parked.push(move call) }
+    }
+    t.waiting = move parked
+    for routine in t.routines {
+        if routine.key == key && routine.member.is_none() {
+            t.ready.push(Invocation { key: key.clone(), ref_id: 0u64, instance, run: routine.run, value: .Null })
+        }
+    }
+    t.schedule_sources(key, .None)
+    t.dispatching = nested
+    t.run_ready()
+}
+
+priv fn HostObjectTable.schedule_sources(mut t: HostObjectTable, key: str, changed: Option<Vec<str>>) {
+    let idx = t.find_idx(key) ?? return
+    for routine in t.routines {
+        if routine.key != key { continue }
+        let .Some(member) = routine.member else { continue }
+        if changed is .Some(names) && !names.contains(member) { continue }
+        let .Some(value) = t.read_member(key, member) else { continue }
+        t.ready.push(Invocation {
+            key: key.clone(), ref_id: 0u64, instance: t.nodes[idx].instance_id,
+            run: routine.run, value: move value,
+        })
+    }
+}
+
+priv fn HostObjectTable.run_ready(mut t: HostObjectTable) {
+    if t.dispatching || t.ready.is_empty() { return }
+    t.dispatching = true
+    let pos = 0u64
+    while pos < t.ready.len() {
+        let call = t.ready[pos].clone()
+        pos += 1u64
+        let idx = t.find_idx(call.key) ?? continue
+        if t.nodes[idx].phase != .Live || t.nodes[idx].instance_id != call.instance { continue }
+        if call.ref_id != 0u64 {
+            let ri = t.nodes[idx].find_ref_idx(call.ref_id) ?? continue
+            if !t.nodes[idx].refs[ri].active { continue }
+            t.contexts.activity.call_started()
+        }
+        t.nodes[idx].old_instance_calls += 1u64
+        let handler = call.run
+        t.call_chain = ["${call.key}#${call.instance}"]
+        handler(mut t, call.key, call.value)
+        t.call_chain.clear()
+        if call.ref_id != 0u64 { t.contexts.activity.call_finished() }
+        let current = t.find_idx(call.key) ?? continue
+        if t.nodes[current].old_instance_calls == 0u64 { continue }
+        t.nodes[current].old_instance_calls -= 1u64
+        if t.nodes[current].old_instance_calls != 0u64 { continue }
+        if t.nodes[current].phase == .Ended {
+            t.finish_teardown(current)
+        } else if t.nodes[current].old_instance_draining == .Some(call.instance) {
+            let _ = t.finish_old_drain(call.key)
+            let _ = t.activate_live(call.key, 0u64, 0u64)
+        }
+    }
+    t.ready.clear()
+    t.dispatching = false
+    if t.contexts.activity.scheduled { t.contexts.activity.publish_turn() }
 }
