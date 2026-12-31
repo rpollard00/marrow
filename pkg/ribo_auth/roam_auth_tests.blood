@@ -413,3 +413,160 @@ priv fn chmod_path(mode: str, target: str) -> () needs { std.sys.Process } {
     cmd.args = [mode.clone(), target.clone()]
     let _: Option<std.sys.Output> = try std.sys.Process.run(cmd)
 }
+
+test "redeem_link_atomic rolls back and surfaces Storage error when expired-link commit fails" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let ts = std.sys.Clock.now()
+        let path = "/tmp/bp-auth-fk-${ts}.db"
+        let _ = (try std.sys.Fs.remove(path)).ok()
+
+        let .Ok(db) = try marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_WRITE) else {
+            assert false
+            return
+        }
+        defer {
+            db.close()
+            let _ = (try std.sys.Fs.remove(path)).ok()
+            let _ = (try std.sys.Fs.remove("$path-wal")).ok()
+            let _ = (try std.sys.Fs.remove("$path-shm")).ok()
+        }
+
+        assert (try init_sign_ins_table(db)).is_ok()
+        assert (try init_sign_in_links_table(db)).is_ok()
+
+        let t0: i64 = 1700000000000
+        let minted = mint_owner_link(db, "owner-1", "Reese", t0)?
+
+        // Install a deferred FK constraint triggered on DELETE so commit() fails specifically.
+        db.exec(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE link_guard_parent (link_id TEXT PRIMARY KEY);
+             CREATE TABLE link_guard_child (
+                 link_id TEXT PRIMARY KEY REFERENCES link_guard_parent(link_id) DEFERRABLE INITIALLY DEFERRED
+             );
+             CREATE TRIGGER link_delete_breaks_fk AFTER DELETE ON roam_sign_in_links
+             BEGIN
+                 DELETE FROM link_guard_parent WHERE link_id = OLD.link_id;
+             END;"
+        )?
+        {
+            let ins_p = db.prepare("INSERT INTO link_guard_parent (link_id) VALUES (?1);")?
+            defer ins_p.finalize()
+            ins_p.bind_text(1, minted.link_id)?
+            let _ = ins_p.step()?
+        }
+        {
+            let ins_c = db.prepare("INSERT INTO link_guard_child (link_id) VALUES (?1);")?
+            defer ins_c.finalize()
+            ins_c.bind_text(1, minted.link_id)?
+            let _ = ins_c.step()?
+        }
+
+        // Expired redemption must fail with Storage (not silently report Expired) and roll back.
+        let failed = try redeem_link_atomic(db, minted.wire_token, "Desktop", .Browser, t0 + SINGLE_USE_LINK_TTL_MS)
+        assert failed is .Err(.Storage { .. })
+
+        // Verify the expired link row was rolled back intact.
+        {
+            let chk = db.prepare("SELECT COUNT(*) FROM roam_sign_in_links WHERE link_id = ?1;")?
+            defer chk.finalize()
+            chk.bind_text(1, minted.link_id)?
+            assert chk.step()? == .Row
+            assert chk.col_i64(0) == 1
+        }
+
+        // Once the FK fault is cleared, redeeming commits deletion, returns Expired, and blocks replay.
+        db.exec("DELETE FROM link_guard_child;")?
+        assert (try redeem_link_atomic(db, minted.wire_token, "Desktop", .Browser, t0 + SINGLE_USE_LINK_TTL_MS)) is .Err(.Expired)
+        assert (try redeem_link_atomic(db, minted.wire_token, "Desktop", .Browser, t0 + 1000)) is .Err(.AlreadyUsed)
+    }
+}
+
+test "WS token/header edge cases, Origin canonicalization, and URL-token idle expiry boundary" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        // Bearer parsing accepts space or tab and rejects whitespace/CTL inside token.
+        assert extract_bearer_token(.Some("Bearer\tabc.def")) == .Some("abc.def")
+        assert extract_bearer_token(.Some("bearer   abc.def")) == .Some("abc.def")
+        assert extract_bearer_token(.Some("Bearer abc def")) == .None
+        assert extract_bearer_token(.Some("Bearer abc\r\ndef")) == .None
+        assert extract_bearer_token(.Some("Bearer ")) == .None
+
+        // Sec-WebSocket-Protocol parsing rejects empty or CTL tokens; never echoes pi.token.* (any case).
+        assert extract_ws_protocol_token(.Some("pi-roam, pi.token.")) == .None
+        assert extract_ws_protocol_token(.Some("pi.token.bad\rtok, pi-roam")) == .None
+        assert extract_ws_protocol_token(.Some("pi-roam, pi.token.good.secret")) == .Some("good.secret")
+        assert select_ws_subprotocol(.Some("PI.TOKEN.secret, pi-roam")) == .Some("pi-roam")
+        assert select_ws_subprotocol(.Some("PI.TOKEN.secret")) == .None
+
+        // Host header rejects CR/LF, whitespace, and multiple hosts.
+        let bad_host = WsUpgradeHeaders {
+            host: "127.0.0.1:4000\r\nX-Inject: 1",
+            origin: .Some("http://127.0.0.1:4000"),
+            sec_fetch_site: .Some("same-origin"),
+            sec_fetch_dest: .None,
+            authorization: .None,
+            sec_websocket_protocol: .Some("pi-roam"),
+            cookie: .None,
+        }
+        assert (try verify_ws_origin("http://127.0.0.1:4000", bad_host)) is .Err(.Forbidden { .. })
+
+        // Origin comparison canonicalizes scheme/host case and default ports, rejects null.
+        let canon_origin = WsUpgradeHeaders {
+            host: "127.0.0.1",
+            origin: .Some("HTTP://LOCALHOST:80"),
+            sec_fetch_site: .Some("same-origin"),
+            sec_fetch_dest: .None,
+            authorization: .None,
+            sec_websocket_protocol: .Some("pi-roam"),
+            cookie: .None,
+        }
+        assert (try verify_ws_origin("http://localhost", canon_origin)).is_ok()
+
+        let null_origin = WsUpgradeHeaders {
+            host: "127.0.0.1:4000",
+            origin: .Some("null"),
+            sec_fetch_site: .Some("none"),
+            sec_fetch_dest: .None,
+            authorization: .None,
+            sec_websocket_protocol: .Some("pi-roam"),
+            cookie: .None,
+        }
+        assert (try verify_ws_origin("http://127.0.0.1:4000", null_origin)) is .Err(.Forbidden { .. })
+
+        let iframe_none = WsUpgradeHeaders {
+            host: "127.0.0.1:4000",
+            origin: .None,
+            sec_fetch_site: .Some("none"),
+            sec_fetch_dest: .Some("iframe"),
+            authorization: .None,
+            sec_websocket_protocol: .Some("pi-roam"),
+            cookie: .None,
+        }
+        assert (try verify_ws_origin("http://127.0.0.1:4000", iframe_none)) is .Err(.Forbidden { .. })
+
+        // URL-token idle expiry boundary matches verify_sign_in and upstream (> SIGN_IN_IDLE_MS).
+        let ts = std.sys.Clock.now()
+        let path = "/tmp/bp-auth-idle-${ts}.db"
+        let _ = (try std.sys.Fs.remove(path)).ok()
+        let .Ok(db) = try marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_WRITE) else {
+            assert false
+            return
+        }
+        defer {
+            db.close()
+            let _ = (try std.sys.Fs.remove(path)).ok()
+            let _ = (try std.sys.Fs.remove("$path-wal")).ok()
+            let _ = (try std.sys.Fs.remove("$path-shm")).ok()
+        }
+        init_sign_ins_table(db)?
+        let t0: i64 = 1700000000000
+        let issued = issue_sign_in(db, "owner", "p1", "Browser", .Browser, "p1", "Reese", t0)?
+        let store = UrlTokenStore.new()
+        let (_, utok_exact) = mint_url_token(mut store, issued.sign_in, "/file", t0, SIGN_IN_IDLE_MS + 10, true)?
+        let at_exact = authenticate_http_principal(db, mut store, "/file", .None, .Some(utok_exact), t0 + SIGN_IN_IDLE_MS)?
+        assert at_exact.is_some()
+        let (_, utok_over) = mint_url_token(mut store, issued.sign_in, "/file", t0, SIGN_IN_IDLE_MS + 10, true)?
+        let at_over = authenticate_http_principal(db, mut store, "/file", .None, .Some(utok_over), t0 + SIGN_IN_IDLE_MS + 1)?
+        assert at_over.is_none()
+    }
+}

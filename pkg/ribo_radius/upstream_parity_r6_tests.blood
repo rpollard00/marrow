@@ -73,3 +73,247 @@ test "parity(roam): [sync.test.ts] [#5075] shows the machines to Manage only: an
     eng.sign_out()
     assert eng.held_machines_state(owner_handle) == .Some(.Failed { cause: "notSignedIn" })
 }
+
+priv fn serve_raw_once(listener: std.os.Fd, response: str) -> ()
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let client = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move client)
+    let buf = std.bytes.Bytes.with_capacity(2048u64)
+    while buf.len() < 4096u64 {
+        let got = std.sys.Net.recv_upto(client, mut buf, 4096u64 - buf.len())?
+        if got == 0u64 { break }
+        if find_crlf_crlf(buf.view_of()).is_some() { break }
+    }
+    std.sys.Net.send(client, std.bytes.of_str(response).view_of())?
+}
+
+priv fn serve_masked_binary_ws(listener: std.os.Fd) -> ()
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let client = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move client)
+    let rx = std.bytes.Bytes.with_capacity(2048u64)
+    let head_end: u64 = 0u64
+    let have_head = false
+    while !have_head && rx.len() < 16_384u64 {
+        let got = std.sys.Net.recv_upto(client, mut rx, 4096u64)?
+        if got == 0u64 { break }
+        if find_crlf_crlf(rx.view_of()) is .Some(pos) {
+            head_end = pos
+            have_head = true
+        }
+    }
+    let req_head = (try std.text.from_utf8_slice(rx.view_of()[0..head_end])).ok() ?? ""
+    let ws_key = ""
+    for line in req_head.split("\r\n") {
+        if (try line.find(":")) is .Ok(colon) {
+            if r_ascii_lower(line[0..colon].trim()) == "sec-websocket-key" {
+                ws_key = line[(colon + 1u64)..line.len()].trim()
+            }
+        }
+    }
+    let accept = http.websocket_accept_key(ws_key)
+    let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\nSec-WebSocket-Protocol: $CLIENT_SUBPROTOCOL\r\n\r\n"
+    std.sys.Net.send(client, std.bytes.of_str(resp).view_of())?
+    let mask: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let bad = http.ws_encode_frame(true, http.WS_OPCODE_BINARY, std.bytes.of_str("hi").view_of(), .Some(mask))
+    std.sys.Net.send(client, bad.view_of())?
+}
+
+test "Radius gateway accepts 127/8 loopback, redacts ticket variants, and validates client WS handshake" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        marrow.sys.PiSysFfi,
+        http.DnsLookup
+    } {
+        assert radius_gateway(.Some("http://127.0.0.2:8080/path"))? == "http://127.0.0.2:8080"
+        assert radius_gateway(.Some("http://[::1]:8080"))? == "http://[::1]:8080"
+        assert (try radius_gateway(.Some("http://radius.example.com"))).is_err()
+
+        let r1 = redact_secret("err {\"channel_ticket\" : \"sec-1\"}\n", "")
+        assert !r1.contains("sec-1") && r1.contains("[redacted]")
+        let r2 = redact_secret("channel_ticket : sec-2\r\nnext", "")
+        assert !r2.contains("sec-2") && r2.contains("[redacted]")
+        let r3 = redact_secret("X-Radius-Channel-Ticket: sec-3", "")
+        assert !r3.contains("sec-3") && r3.contains("[redacted]")
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let acc = RadiusAccessValue {
+            gateway: "http://127.0.0.1:$port",
+            principal: "p-1",
+            organization: "org-1",
+            bearer: "tok-123",
+        }
+        let logs: Vec<str> = []
+
+        // Reject HTTP/1.1 1010 faux-upgrade.
+        let r1010: Result<(), RadiusProblem> = scope {
+            let srv = fork { serve_raw_once(listener, "HTTP/1.1 1010 Fake\r\nContent-Length: 0\r\n\r\n")? }
+            let res: Result<(), RadiusProblem> = match try open_client_channel(.Some(acc.clone()), "00000000-0000-4000-8000-000000000001", "t", false, mut logs) {
+                .Ok(ch) => { RadiusClientChannel.close(move ch); .Ok(()) }
+                .Err(e) => .Err(e)
+            }
+            let _ = std.tasks.Task.join(move srv)?
+            res
+        }
+        assert r1010 is .Err(p) && p.key == "connectFailed"
+
+        // Reject 101 with wrong Sec-WebSocket-Accept.
+        let rbad_accept: Result<(), RadiusProblem> = scope {
+            let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: wrong\r\nSec-WebSocket-Protocol: $CLIENT_SUBPROTOCOL\r\n\r\n"
+            let srv = fork { serve_raw_once(listener, resp)? }
+            let res: Result<(), RadiusProblem> = match try open_client_channel(.Some(acc.clone()), "00000000-0000-4000-8000-000000000001", "t", false, mut logs) {
+                .Ok(ch) => { RadiusClientChannel.close(move ch); .Ok(()) }
+                .Err(e) => .Err(e)
+            }
+            let _ = std.tasks.Task.join(move srv)?
+            res
+        }
+        assert rbad_accept is .Err(p) && p.key == "connectFailed"
+
+        // Reject masked binary frame from server (RFC 6455).
+        let rmasked: Result<Vec<u8>, RadiusProblem> = scope {
+            let srv = fork { serve_masked_binary_ws(listener)? }
+            let res: Result<Vec<u8>, RadiusProblem> = match try open_client_channel(.Some(acc), "00000000-0000-4000-8000-000000000001", "t", false, mut logs) {
+                .Ok(ch) => {
+                    let got = try ch.recv_binary()
+                    RadiusClientChannel.close(move ch)
+                    got
+                }
+                .Err(e) => .Err(e)
+            }
+            let _ = std.tasks.Task.join(move srv)?
+            res
+        }
+        assert rmasked is .Err(p) && p.key == "connectFailed"
+    }
+}
+
+priv fn serve_tunnel_upgrade_once(listener: std.os.Fd, subprotocol: str) -> (str, str)
+    needs { std.sys.Net }
+    fails { std.sys.IoError }
+{
+    let client = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move client)
+    let rx = std.bytes.Bytes.with_capacity(2048u64)
+    let head_end: u64 = 0u64
+    let have_head = false
+    while !have_head && rx.len() < 16_384u64 {
+        let got = std.sys.Net.recv_upto(client, mut rx, 4096u64)?
+        if got == 0u64 { break }
+        if find_crlf_crlf(rx.view_of()) is .Some(pos) {
+            head_end = pos
+            have_head = true
+        }
+    }
+    let req_head = (try std.text.from_utf8_slice(rx.view_of()[0..head_end])).ok() ?? ""
+    let ws_key = ""
+    let host_hdr = ""
+    let auth_hdr = ""
+    for line in req_head.split("\r\n") {
+        if (try line.find(":")) is .Ok(colon) {
+            let name = r_ascii_lower(line[0..colon].trim())
+            let val = line[(colon + 1u64)..line.len()].trim()
+            if name == "sec-websocket-key" {
+                ws_key = val
+            } else if name == "host" {
+                host_hdr = val
+            } else if name == "authorization" {
+                auth_hdr = val
+            }
+        }
+    }
+    let accept = http.websocket_accept_key(ws_key)
+    let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\nSec-WebSocket-Protocol: $subprotocol\r\n\r\n"
+    std.sys.Net.send(client, std.bytes.of_str(resp).view_of())?
+    (host_hdr, auth_hdr)
+}
+
+test "Radius tunnel and client channel dial exact loopback host (127.0.0.2 and [::1])" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        marrow.sys.PiSysFfi,
+        http.DnsLookup,
+        marrow.sys.OpenSslTls
+    } {
+        let server_id = "00000000-0000-4000-8000-000000000042"
+
+        // 1. Live 127.0.0.2 listener ONLY (dialing hardcoded 127.0.0.1 fails with ECONNREFUSED).
+        let addr_v4 = std.sys.SocketAddr.parse_ip("127.0.0.2", 0u16)?
+        let l_v4 = std.sys.Net.listen(addr_v4, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l_v4)
+        let port_v4 = std.sys.Net.local_port(l_v4)?
+        let cfg_v4 = RadiusConfig {
+            gateway_url: "http://127.0.0.2:$port_v4",
+            server_id: server_id.clone(),
+            host_secret: "sec-loop-2",
+            enabled: true,
+        }
+        let (got_host_v4, got_auth_v4) = scope {
+            let srv = fork { serve_tunnel_upgrade_once(l_v4, RADIUS_SUBPROTOCOL)? }
+            let conn_res: Result<(), RadiusError> = match try RadiusTunnelClient.connect(cfg_v4) {
+                .Ok(client) => { RadiusTunnelClient.close(move client); .Ok(()) }
+                .Err(e) => .Err(e)
+            }
+            let joined = std.tasks.Task.join(move srv)?
+            conn_res?
+            joined
+        }
+        assert got_host_v4 == "127.0.0.2:$port_v4"
+        assert got_auth_v4 == "Bearer sec-loop-2"
+
+        // Also verify open_client_channel preserves 127.0.0.2 instead of falling back to 127.0.0.1.
+        let acc_v4 = RadiusAccessValue {
+            gateway: "http://127.0.0.2:$port_v4",
+            principal: "p-2",
+            organization: "org-2",
+            bearer: "tok-loop-2",
+        }
+        let logs: Vec<str> = []
+        let (ch_host_v4, ch_auth_v4) = scope {
+            let srv = fork { serve_tunnel_upgrade_once(l_v4, CLIENT_SUBPROTOCOL)? }
+            let ch_res: Result<(), RadiusProblem> = match try open_client_channel(.Some(acc_v4), server_id, "t-2", false, mut logs) {
+                .Ok(ch) => { RadiusClientChannel.close(move ch); .Ok(()) }
+                .Err(e) => .Err(e)
+            }
+            let joined = std.tasks.Task.join(move srv)?
+            ch_res?
+            joined
+        }
+        assert ch_host_v4 == "127.0.0.2:$port_v4"
+        assert ch_auth_v4 == "Bearer tok-loop-2"
+
+        // 2. Live [::1] listener (verifies IPv6 loopback host preserved on dial and Host header).
+        if (try std.sys.SocketAddr.parse_ip("::1", 0u16)) is .Ok(addr_v6) {
+            if (try std.sys.Net.listen(addr_v6, std.sys.ListenOptions {})) is .Ok(l_v6) {
+                defer std.sys.Net.close_quiet(move l_v6)
+                let port_v6 = std.sys.Net.local_port(l_v6)?
+                let cfg_v6 = RadiusConfig {
+                    gateway_url: "http://[::1]:$port_v6",
+                    server_id: server_id,
+                    host_secret: "sec-loop-v6",
+                    enabled: true,
+                }
+                let (got_host_v6, got_auth_v6) = scope {
+                    let srv = fork { serve_tunnel_upgrade_once(l_v6, RADIUS_SUBPROTOCOL)? }
+                    let conn_res: Result<(), RadiusError> = match try RadiusTunnelClient.connect(cfg_v6) {
+                        .Ok(client) => { RadiusTunnelClient.close(move client); .Ok(()) }
+                        .Err(e) => .Err(e)
+                    }
+                    let joined = std.tasks.Task.join(move srv)?
+                    conn_res?
+                    joined
+                }
+                assert got_host_v6 == "[::1]:$port_v6"
+                assert got_auth_v6 == "Bearer sec-loop-v6"
+            }
+        }
+    }
+}
