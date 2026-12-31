@@ -6074,6 +6074,255 @@ printf '"1.3.0"\\n'
       });
     }
 
+    // Batch 8 exercises extension dispatch and installed resources at the provider boundary.
+    await isolated("[#19596] a discovered manifest silently skips a missing extension entry", async ie => {
+      const pkg = join(ie.agentDir, "extensions", "manifest");
+      writeText(join(pkg, "package.json"), JSON.stringify({ pi: { extensions: ["./exists.ts", "./missing.ts"] } }));
+      writeText(join(pkg, "exists.ts"), makeExtToolCode("manifest_exists", "Present manifest entry"));
+      const { req, res } = await runMitoPrompt(bin, ie, server, [], "Check manifest entries");
+      assertTools(req, ["manifest_exists"]);
+      deepStrictEqual(res.stderr.trim(), "");
+    });
+
+    await isolated("[#19605] a discovered module with only a named export has no extension factory", async ie => {
+      const path = join(ie.agentDir, "extensions", "named-only.ts");
+      writeText(path, makeExtToolCode("named_factory", "Named factory").replace("export default function", "export function namedFactory"));
+      writeText(join(ie.agentDir, "extensions", "working.ts"), makeExtToolCode("working_factory", "Valid factory"));
+      const { req, res } = await runMitoPrompt(bin, ie, server, [], "Check discovered factories");
+      assertTools(req, ["working_factory"], ["named_factory"]);
+      const errors = res.stderr.split("\n").filter(line => line.includes(path) && line.includes("factory function"));
+      deepStrictEqual(errors.length, 1, res.stderr);
+    });
+
+    await isolated("[#19633] duplicate discovered tools retain the first definition", async ie => {
+      const extensions = join(ie.agentDir, "extensions");
+      writeText(join(extensions, "a-first.ts"), makeExtToolCode("shared", "First discovered definition"));
+      writeText(join(extensions, "b-second.ts"), makeExtToolCode("shared", "Second discovered definition"));
+      const { req } = await runMitoPrompt(bin, ie, server, [], "Check the shared tool");
+      assertTools(req, ["shared"]);
+      const definitions = req.tools.map(tool => tool.function as Record<string, unknown>);
+      deepStrictEqual(definitions.find(tool => tool.name === "shared")?.description, "First discovered definition");
+    });
+
+    for (const [title, handlers, first, second] of [
+      ["[#19664] an agent_end handler can unsubscribe itself without skipping its neighbor", `
+        const unsubscribe = pi.on("agent_end", () => { visit("A"); unsubscribe(); });
+        pi.on("agent_end", () => visit("B"));
+      `, "AB", "ABB"],
+      ["[#19666] agent_end dispatch finishes its snapshot after a pending handler is removed", `
+        pi.on("agent_end", () => { visit("A"); stopB(); });
+        const stopB = pi.on("agent_end", () => visit("B"));
+        pi.on("agent_end", () => visit("C"));
+      `, "ABC", "ABCAC"],
+      ["[#19667] a handler added during agent_end runs starting with the next dispatch", `
+        pi.on("agent_end", () => { visit("A"); pi.on("agent_end", () => visit("C")); });
+        pi.on("agent_end", () => visit("B"));
+      `, "AB", "ABABC"],
+    ] as const) {
+      await isolated(title, async ie => {
+        const trace = join(ie.root, "agent-end.log");
+        writeText(join(ie.cwd, "subscriptions.js"), `
+          import { appendFileSync } from "node:fs";
+          export default function (pi) {
+            const visit = name => appendFileSync(${JSON.stringify(trace)}, name);
+            ${handlers}
+          }
+        `);
+        server.reset("Turn completed", (_req, index) => ({ text: `SUBSCRIPTION_REPLY_${index}` }));
+        await runTui(bin, ie, ["-e", "subscriptions.js"], async tty => {
+          for (const [index, expected] of [first, second].entries()) {
+            tty.write(`Check extension subscriptions on turn ${index + 1}\r`);
+            await tty.waitForIdleAfter(`SUBSCRIPTION_REPLY_${index}`);
+            await tty.waitFor(expected, () => existsSync(trace) ? readFileSync(trace, "utf8") : "");
+            deepStrictEqual(readFileSync(trace, "utf8"), expected);
+          }
+        });
+        deepStrictEqual(readFileSync(trace, "utf8"), second);
+        deepStrictEqual(server.requests.length, 2);
+      });
+    }
+
+    await isolated("[#20406] leading tilde in a package manifest resolves inside that package", async ie => {
+      const pkg = join(ie.cwd, "tilde-package");
+      writeText(join(pkg, "package.json"), JSON.stringify({
+        pi: { extensions: ["~extensions/main.ts", "~/extensions/alt.ts"], skills: ["~skills", "~/skills"] },
+      }));
+      writeText(join(pkg, "~extensions", "main.ts"), makeExtToolCode("literal_tilde_prefix", "Tilde extension directory"));
+      writeText(join(pkg, "~", "extensions", "alt.ts"), makeExtToolCode("literal_tilde_directory", "Tilde directory component"));
+      writeText(join(ie.home, "extensions", "alt.ts"), makeExtToolCode("incorrect_home_extension", "Home decoy"));
+      const skills = [
+        ["direct-skill", join(pkg, "~skills", "direct-skill", "SKILL.md")],
+        ["slash-skill", join(pkg, "~", "skills", "slash-skill", "SKILL.md")],
+      ];
+      for (const [name, path] of skills) writeText(path, skillText(name, name));
+      setSettings(ie, { packages: [pkg] });
+      const { req } = await runMitoPrompt(bin, ie, server, [], "Check tilde paths");
+      assertTools(req, ["literal_tilde_prefix", "literal_tilde_directory"], ["incorrect_home_extension"]);
+      const system = allSystemText(req);
+      for (const [name, path] of skills) {
+        assert(system.includes(`<name>${name}</name>`) && system.includes(`<location>${path}</location>`), system);
+      }
+    });
+
+    await isolated("[#20439] dot-relative package sources resolve to local directories", async ie => {
+      for (const [source, name] of [
+        ["./packages/agent-timers", "workspace_timers"],
+        ["../packages/agent-timers", "parent_timers"],
+      ]) {
+        writeText(join(ie.cwd, source, "extensions", "timer.ts"), makeExtToolCode(name, "Local timer"));
+        const installed = await runMito(bin, ["install", source], ie, { PI_OFFLINE: "1" });
+        assert(installed.exitCode === 0, installed.stdout + installed.stderr);
+      }
+      const { req } = await runMitoPrompt(bin, ie, server, [], "Check both local packages");
+      assertTools(req, ["workspace_timers", "parent_timers"]);
+    });
+
+    await isolated("[#20444] remove accepts the equivalent absolute path with a trailing slash", async ie => {
+      const relative = "./remove-local-pkg";
+      const pkg = join(ie.cwd, relative);
+      writeText(join(pkg, "extensions", "index.ts"), makeExtToolCode("removable_package_tool", "Removable package"));
+      const installed = await runMito(bin, ["install", relative], ie);
+      assert(installed.exitCode === 0, installed.stdout + installed.stderr);
+      assertTools((await runMitoPrompt(bin, ie, server, [], "Before removal")).req, ["removable_package_tool"]);
+      const removed = await runMito(bin, ["remove", pkg + "/"], ie);
+      assert(removed.exitCode === 0, removed.stdout + removed.stderr);
+      deepStrictEqual(readSettings(join(ie.agentDir, "settings.json")).packages ?? [], []);
+      assertTools((await runMitoPrompt(bin, ie, server, [], "After removal")).req, [], ["removable_package_tool"]);
+    });
+
+    await isolated("[#20464] skill exclusion glob matches the skill directory", async ie => {
+      const skills = join(ie.agentDir, "skills");
+      const good = join(skills, "good-skill", "SKILL.md");
+      const bad = join(skills, "bad-skill", "SKILL.md");
+      writeText(good, skillText("good-skill", "Retained skill"));
+      writeText(bad, skillText("bad-skill", "Excluded skill"));
+      const initial = await runMitoPrompt(bin, ie, server, [], "Before applying exclusions");
+      assert(allSystemText(initial.req).includes(`<location>${bad}</location>`), allSystemText(initial.req));
+      setSettings(ie, { skills: ["skills", "!**/bad-skill"] });
+      const { req } = await runMitoPrompt(bin, ie, server, [], "Check skill exclusion");
+      const system = allSystemText(req);
+      assert(system.includes(`<location>${good}</location>`) && !system.includes("bad-skill"), system);
+    });
+
+    await isolated("[#20466] a manifest glob excludes a matching extension in a dependency directory", async ie => {
+      const pkg = join(ie.cwd, "glob-package");
+      writeText(join(pkg, "package.json"), JSON.stringify({
+        pi: { extensions: ["extensions", "node_modules/dep/extensions", "!**/skip.ts"] },
+      }));
+      writeText(join(pkg, "extensions", "local.ts"), makeExtToolCode("local_entry", "Package extension"));
+      for (const name of ["remote", "skip"]) {
+        writeText(join(pkg, "node_modules", "dep", "extensions", name + ".ts"),
+          makeExtToolCode(name + "_entry", "Dependency extension"));
+      }
+      setSettings(ie, { packages: [pkg] });
+      const { req } = await runMitoPrompt(bin, ie, server, [], "Check manifest dependency paths");
+      assertTools(req, ["local_entry", "remote_entry"], ["skip_entry"]);
+    });
+
+    await isolated("[#20477] a top-level exact inclusion restores one extension after glob exclusion", async ie => {
+      for (const name of ["keep", "excluded", "force_back"]) {
+        writeText(join(ie.agentDir, "extensions", name + ".ts"), makeExtToolCode(name + "_entry", "Glob candidate"));
+      }
+      setSettings(ie, { extensions: ["extensions", "!extensions/*.ts", "+extensions/force_back.ts"] });
+      const { req } = await runMitoPrompt(bin, ie, server, [], "Check exact inclusion");
+      assertTools(req, ["force_back_entry"], ["keep_entry", "excluded_entry"]);
+    });
+
+    await isolated("[#20824] skill discovery ignores companion markdown without emitting a diagnostic", async ie => {
+      const dir = join(ie.agentDir, "skills", "pi-skills", "browser-tools");
+      const skill = join(dir, "SKILL.md");
+      writeText(skill, skillText("browser-tools", "Browser tools"));
+      writeText(join(dir, "EFFICIENCY.md"), "No frontmatter here");
+      const { req, res } = await runMitoPrompt(bin, ie, server, [], "Check companion markdown");
+      const system = allSystemText(req);
+      assert(system.includes(`<location>${skill}</location>`) && !system.includes("EFFICIENCY.md"), system);
+      deepStrictEqual(res.stderr.trim(), "");
+    });
+
+    await isolated("[#20826] invalid prompt frontmatter warns with its location while its sibling expands", async ie => {
+      const invalid = join(ie.agentDir, "prompts", "invalid.md");
+      writeText(invalid, "---\ndescription: Broken: unquoted colon\n---\nDo something.\n");
+      writeText(join(ie.agentDir, "prompts", "valid.md"), "Valid prompt content.");
+      const valid = await runMitoPrompt(bin, ie, server, [], "/valid");
+      deepStrictEqual(allUserText(valid.req), "Valid prompt content.");
+      const warnings = valid.res.stderr.split("\n").filter(line => line.includes(invalid));
+      deepStrictEqual(warnings.length, 1, valid.res.stderr);
+      assert(warnings[0].startsWith("Warning:") && warnings[0].includes("line 1, column 14"), valid.res.stderr);
+      const rejected = await runMitoPrompt(bin, ie, server, [], "/invalid");
+      deepStrictEqual(allUserText(rejected.req), "/invalid");
+    });
+
+    await isolated("[#20838] project APPEND_SYSTEM.md appears in the provider system prompt", async ie => {
+      const preamble = "Local project preamble.";
+      const append = "Additional project instructions.";
+      writeText(join(ie.cwd, ".pi", "SYSTEM.md"), preamble);
+      writeText(join(ie.cwd, ".pi", "APPEND_SYSTEM.md"), append);
+      const { req } = await runMitoPrompt(bin, ie, server, [], "Check appended instructions");
+      const system = allSystemText(req);
+      assert(system.startsWith(preamble) && system.indexOf(append) > preamble.length, system);
+    });
+
+    await isolated("[#20850] explicit skill directory remains active with default skill discovery disabled", async ie => {
+      const dir = join(ie.root, "custom-skills");
+      const skill = join(dir, "custom.md");
+      writeText(skill, skillText("custom", "Custom skill"));
+      writeText(join(ie.agentDir, "skills", "auto-skill", "SKILL.md"), skillText("auto-skill", "Default skill"));
+      const { req } = await runMitoPrompt(bin, ie, server, ["--no-skills", "--skill", dir], "Check explicit skills");
+      const system = allSystemText(req);
+      deepStrictEqual(system.match(/<name>[^<]*<\/name>/g), ["<name>custom</name>"]);
+      assert(system.includes(`<location>${skill}</location>`), system);
+    });
+
+    await isolated("[#21254] a skill file without frontmatter is skipped with a description warning", async ie => {
+      const path = join(ie.agentDir, "skills", "no-frontmatter", "SKILL.md");
+      writeText(path, "Ordinary markdown without skill metadata.");
+      const { req, res } = await runMitoPrompt(bin, ie, server, [], "Check skill diagnostics");
+      assert(!allSystemText(req).includes("<available_skills>"), allSystemText(req));
+      assert(res.stderr.includes(path) && res.stderr.includes("description is required"), res.stderr);
+    });
+
+    await isolated("[#21266] skill XML escapes angle brackets, ampersands, and quotes", async ie => {
+      const path = join(ie.agentDir, "skills", "xml-skill", "SKILL.md");
+      writeText(path, skillText("xml-skill", `'A skill with <special> & "characters".'`));
+      const { req } = await runMitoPrompt(bin, ie, server, [], "Check skill XML escaping");
+      const system = allSystemText(req);
+      assert(system.includes("<description>A skill with &lt;special&gt; &amp; &quot;characters&quot;.</description>"), system);
+    });
+
+    await isolated("[#21269] a manual-only skill leaves no skills section in the system prompt", async ie => {
+      const path = join(ie.agentDir, "skills", "hidden-skill", "SKILL.md");
+      writeText(path, "---\nname: hidden-skill\ndescription: A hidden skill.\ndisable-model-invocation: true\n---\nManual skill instructions.");
+      const { req } = await runMitoPrompt(bin, ie, server, [], "Check manual-only skills");
+      const system = allSystemText(req);
+      assert(!system.includes("<available_skills>") && !system.includes("hidden-skill"), system);
+      const manual = await runMitoPrompt(bin, ie, server, [], "/skill:hidden-skill");
+      assert(allUserText(manual.req).includes("Manual skill instructions."), allUserText(manual.req));
+    });
+
+    for (const [title, body, inputs] of [
+      ["[#20671] wildcard arguments are substituted once", "$ARGUMENTS/$@",
+        [["$1 $ARGUMENTS", "$1 $ARGUMENTS/$1 $ARGUMENTS"], ["$100 $1", "$100 $1/$100 $1"]]],
+      ["[#20683] quoted positional values preserve newlines and tabs", "$1 $2",
+        [['"line1\nline2" "tab\tthere"', "line1\nline2 tab\tthere"]]],
+      ["[#20711] a fallback containing a placeholder remains literal", '${1:-$ARGUMENTS}/${3:-$ARGUMENTS}',
+        [["a b", "a/$ARGUMENTS"]]],
+      ["[#20718] a zero-length slice expands to empty", '[${@:2:0}]/[${@:1:0}]',
+        [["a b c", "[]/[]"], ["a b", "[]/[]"]]],
+      ["[#20728] slicing preserves quoted multiword values", '${@:2}',
+        [['cmd "first arg" "second arg"', "first arg second arg"]]],
+      ["[#20752] empty quoted arguments keep the next argument in position two", 'Review $2. Focus: ${1:-correctness}.',
+        [['"" src/index.ts', "Review src/index.ts. Focus: correctness."],
+          ["'' src/index.ts", "Review src/index.ts. Focus: correctness."]]],
+    ] as const) {
+      await isolated(title, async ie => {
+        writeText(join(ie.agentDir, "prompts", "batch-eight.md"), body);
+        for (const [args, expected] of inputs) {
+          const { req } = await runMitoPrompt(bin, ie, server, [], `/batch-eight ${args}`);
+          deepStrictEqual(allUserText(req), expected);
+        }
+      });
+    }
+
   } finally {
     try {
       await gitDaemon?.stop();
