@@ -606,6 +606,156 @@ function writeText(path: string, content: string): void {
   writeFileSync(path, content);
 }
 
+function readJsonLines(path: string): Array<Record<string, unknown>> {
+  return readFileSync(path, "utf8")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+class LiveRpcClient {
+  private proc: ReturnType<typeof Bun.spawn<"pipe", "pipe", "pipe">>;
+  private buffer = "";
+  private lines: Array<Record<string, unknown>> = [];
+  private waiters: Array<{
+    pred: (ev: Record<string, unknown>) => boolean;
+    resolve: (ev: Record<string, unknown>) => void;
+    reject: (err: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }> = [];
+  private closed = false;
+  private fatalError: Error | null = null;
+  stderr = "";
+
+  constructor(bin: string, ie: IsolatedEnv, args: string[], extraEnv?: Record<string, string>) {
+    this.proc = Bun.spawn([bin, "--mode", "rpc", ...args], {
+      cwd: ie.cwd,
+      env: extraEnv ? { ...ie.env, ...extraEnv } : ie.env,
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    this.pumpStdout();
+    this.pumpStderr();
+  }
+
+  private async pumpStderr() {
+    const reader = this.proc.stderr.getReader();
+    const dec = new TextDecoder();
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        this.stderr += dec.decode(value, { stream: true });
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  private async pumpStdout() {
+    const reader = this.proc.stdout.getReader();
+    const dec = new TextDecoder();
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        this.buffer += dec.decode(value, { stream: true });
+        let nl: number;
+        while ((nl = this.buffer.indexOf("\n")) !== -1) {
+          const rawLine = this.buffer.slice(0, nl).trim();
+          this.buffer = this.buffer.slice(nl + 1);
+          if (!rawLine) continue;
+          let obj: Record<string, unknown>;
+          try {
+            obj = JSON.parse(rawLine) as Record<string, unknown>;
+          } catch (err) {
+            this.fatalError = new Error(`Invalid RPC JSONL line: ${rawLine} (${String(err)})`);
+            this.failAll(this.fatalError);
+            continue;
+          }
+          let matched = false;
+          for (let i = 0; i < this.waiters.length; i++) {
+            const w = this.waiters[i];
+            if (w.pred(obj)) {
+              this.waiters.splice(i, 1);
+              clearTimeout(w.timer);
+              w.resolve(obj);
+              matched = true;
+              break;
+            }
+          }
+          if (!matched) this.lines.push(obj);
+        }
+      }
+    } catch {
+      // ignore
+    } finally {
+      this.closed = true;
+      this.failAll(this.fatalError ?? new Error(`RPC stdout closed; stderr=${this.stderr}`));
+    }
+  }
+
+  private failAll(err: Error) {
+    while (this.waiters.length > 0) {
+      const w = this.waiters.shift()!;
+      clearTimeout(w.timer);
+      w.reject(err);
+    }
+  }
+
+  send(cmd: Record<string, unknown>) {
+    this.proc.stdin.write(`${JSON.stringify(cmd)}\n`);
+    this.proc.stdin.flush();
+  }
+
+  waitFor(
+    pred: (ev: Record<string, unknown>) => boolean,
+    label: string,
+    timeoutMs = 10_000,
+  ): Promise<Record<string, unknown>> {
+    if (this.fatalError) return Promise.reject(this.fatalError);
+    for (let i = 0; i < this.lines.length; i++) {
+      if (pred(this.lines[i])) {
+        const [hit] = this.lines.splice(i, 1);
+        return Promise.resolve(hit);
+      }
+    }
+    if (this.closed) return Promise.reject(new Error(`RPC closed waiting for ${label}; stderr=${this.stderr}`));
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = this.waiters.findIndex((w) => w.timer === timer);
+        if (idx !== -1) this.waiters.splice(idx, 1);
+        reject(new Error(`Timed out waiting for ${label}; stderr=${this.stderr}`));
+      }, timeoutMs);
+      this.waiters.push({ pred, resolve, reject, timer });
+    });
+  }
+
+  waitForResponse(id: string, timeoutMs = 10_000) {
+    return this.waitFor((ev) => ev.type === "response" && ev.id === id, `response ${id}`, timeoutMs);
+  }
+
+  async close(): Promise<number> {
+    try {
+      this.proc.stdin.end();
+    } catch {
+      // ignore
+    }
+    const code = await Promise.race([this.proc.exited, Bun.sleep(2000).then(() => null)]);
+    if (code === null) {
+      try {
+        this.proc.kill();
+      } catch {
+        // ignore
+      }
+      await this.proc.exited;
+    }
+    return code ?? 0;
+  }
+}
+
 function readSettings(path: string): Record<string, unknown> {
   return JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
 }
@@ -642,6 +792,54 @@ export default function(pi) {
   });
 }
 `;
+}
+
+function inputTransformExtensionSrc(): string {
+  return `
+import { appendFileSync } from "node:fs";
+const TRIGGER = /\\b(changes?|diff|modified)\\b/i;
+const FENCE = String.fromCharCode(96, 96, 96);
+export default function (pi) {
+  pi.on("input", async (event) => {
+    appendFileSync(
+      "input.log",
+      [String(event.text ?? ""), String(event.source ?? ""), String(event.streamingBehavior ?? "none")].join("|") + "\\n",
+    );
+    if (event.streamingBehavior === "steer") {
+      return { action: "continue" };
+    }
+    if (!TRIGGER.test(String(event.text ?? ""))) {
+      return { action: "continue" };
+    }
+    const { stdout, code } = await pi.exec("git", ["diff", "--stat"]);
+    if (code !== 0 || !String(stdout ?? "").trim()) {
+      return { action: "continue" };
+    }
+    return {
+      action: "transform",
+      text: String(event.text) + "\\n\\nCurrent uncommitted changes:\\n" + FENCE + "\\n" + stdout.trim() + "\\n" + FENCE,
+    };
+  });
+}
+`;
+}
+
+function writeSessionLog(
+  ie: IsolatedEnv,
+  filename: string,
+  entries: Array<Record<string, unknown>>,
+  sessionId = filename,
+): string {
+  const path = join(ie.sessionsDir, filename);
+  const header = {
+    type: "session",
+    version: 3,
+    id: sessionId,
+    timestamp: "2026-12-31T00:00:00Z",
+    cwd: ie.cwd,
+  };
+  writeText(path, [header, ...entries].map((line) => JSON.stringify(line)).join("\n") + "\n");
+  return path;
 }
 
 async function runTui(
@@ -2571,6 +2769,193 @@ export default function(pi) {
       assert(events === "session_start:startup\nbefore_agent_start\nsession_shutdown:quit\n", events);
     });
 
+    await isolated("input transform: continues when git diff is empty", async (ie) => {
+      runGit(["init", "-b", "main"], ie.cwd);
+      writeText(join(ie.cwd, "src/index.ts"), "export const a = 1;\n");
+      runGit(["add", "-A"], ie.cwd);
+      runGit(["commit", "-m", "initial"], ie.cwd);
+      const ext = join(ie.root, "input-transform.js");
+      writeText(ext, inputTransformExtensionSrc());
+      const { req } = await runMitoPrompt(bin, ie, server, ["-e", ext], "any changes?");
+      assert(allUserText(req) === "any changes?", allUserText(req));
+    });
+
+    await isolated("input transform: continues when git fails", async (ie) => {
+      const ext = join(ie.root, "input-transform.js");
+      writeText(ext, inputTransformExtensionSrc());
+      const { req } = await runMitoPrompt(bin, ie, server, ["-e", ext], "show modified files");
+      assert(allUserText(req) === "show modified files", allUserText(req));
+    });
+
+    // Upstream suite/lax-message-content.test.ts (#21566-#21571).
+    await isolated("lax content: untyped tool omitting content normalizes tool result to []", async (ie) => {
+      const ext = join(ie.root, "untyped-tool.js");
+      writeText(
+        ext,
+        `export default function(pi) {
+  pi.registerTool({
+    name: "web_search",
+    label: "Web Search",
+    description: "Returns a result without content",
+    parameters: { type: "object", properties: {} },
+    execute: async () => ({ details: {} }),
+  });
+}
+`,
+      );
+      const path = join(ie.sessionsDir, "lax-tool.jsonl");
+      server.reset("done", (_req, index) =>
+        index === 0
+          ? { toolCall: { id: "call_search", name: "web_search", args: {} } }
+          : { text: "done" });
+      const res = await runMito(bin, [
+        "--session", path, "--provider", "local", "--model", "mock-model", "--approve", "-e", ext, "search something",
+      ], ie);
+      assert(res.exitCode === 0, `${res.stdout}\n${res.stderr}`);
+      assert(server.requests.length === 2, `expected follow-up turn, got ${server.requests.length}`);
+      const entries = readJsonLines(path);
+      const toolEntry = entries.find(
+        (entry) => entry.type === "message" && (entry.message as Record<string, unknown> | undefined)?.role === "toolResult",
+      );
+      const toolMessage = toolEntry?.message as Record<string, unknown> | undefined;
+      assert(Array.isArray(toolMessage?.content) && (toolMessage.content as unknown[]).length === 0, JSON.stringify(toolEntry));
+    });
+
+    await isolated("lax content: null custom message content normalizes to []", async (ie) => {
+      const ext = join(ie.root, "custom-null.js");
+      writeText(
+        ext,
+        `export default function(pi) {
+  pi.on("session_start", () => {
+    pi.sendMessage({ customType: "test", content: null, display: false, details: undefined });
+  });
+}
+`,
+      );
+      const path = join(ie.sessionsDir, "lax-custom.jsonl");
+      server.reset("OK");
+      const res = await runMito(bin, [
+        "--session", path, "--provider", "local", "--model", "mock-model", "--approve", "-e", ext, "hi",
+      ], ie);
+      assert(res.exitCode === 0, `${res.stdout}\n${res.stderr}`);
+      const entries = readJsonLines(path);
+      const customEntries = entries.filter((entry) => entry.type === "custom_message");
+      assert(customEntries.length === 1, JSON.stringify(entries));
+      const content = customEntries[0].content;
+      assert(
+        (Array.isArray(content) && content.length === 0) || content === "",
+        JSON.stringify(customEntries[0]),
+      );
+    });
+
+    await isolated("lax content: loading null or missing message content normalizes to []", async (ie) => {
+      const path = writeSessionLog(
+        ie,
+        "lax-load-messages.jsonl",
+        [
+          {
+            type: "message", id: "e1", parentId: null, timestamp: "2026-12-31T00:00:00Z",
+            message: { role: "user", content: null, timestamp: 1767225600000 },
+          },
+          {
+            type: "message", id: "e2", parentId: "e1", timestamp: "2026-12-31T00:00:01Z",
+            message: {
+              role: "assistant", content: null, api: "openai-completions", provider: "local",
+              model: "mock-model", usage: { input: 0, output: 0, totalTokens: 0 },
+              stopReason: "stop", timestamp: 1767225601000,
+            },
+          },
+          {
+            type: "message", id: "e3", parentId: "e2", timestamp: "2026-12-31T00:00:02Z",
+            message: {
+              role: "toolResult", toolCallId: "call_1", toolName: "web_search",
+              isError: false, timestamp: 1767225602000,
+            },
+          },
+        ],
+        "lax-load",
+      );
+      const rpc = new LiveRpcClient(bin, ie, [
+        "--session", path, "--provider", "local", "--model", "mock-model", "--approve",
+      ]);
+      try {
+        rpc.send({ id: "e1", type: "get_entries" });
+        const resp = await rpc.waitForResponse("e1");
+        assert(resp.success === true, JSON.stringify(resp));
+        const entries = (resp.data as Record<string, unknown>).entries as Array<Record<string, unknown>>;
+        for (const [id, role] of [["e1", "user"], ["e2", "assistant"], ["e3", "toolResult"]] as const) {
+          const entry = entries.find((item) => item.id === id);
+          assert(entry, `missing ${id}: ${JSON.stringify(entries)}`);
+          const message = entry.message as Record<string, unknown>;
+          assert(message.role === role, JSON.stringify(entry));
+          assert(Array.isArray(message.content) && (message.content as unknown[]).length === 0, JSON.stringify(entry));
+        }
+      } finally {
+        await rpc.close();
+      }
+    });
+
+    await isolated("lax content: loading null custom message content normalizes to []", async (ie) => {
+      const path = writeSessionLog(
+        ie,
+        "lax-load-custom.jsonl",
+        [
+          {
+            type: "custom_message", id: "e1", parentId: null, timestamp: "2026-12-31T00:00:00Z",
+            customType: "test", content: null, display: false, details: undefined,
+          },
+        ],
+        "lax-load-custom",
+      );
+      const rpc = new LiveRpcClient(bin, ie, [
+        "--session", path, "--provider", "local", "--model", "mock-model", "--approve",
+      ]);
+      try {
+        rpc.send({ id: "e1", type: "get_entries" });
+        const resp = await rpc.waitForResponse("e1");
+        assert(resp.success === true, JSON.stringify(resp));
+        const entries = (resp.data as Record<string, unknown>).entries as Array<Record<string, unknown>>;
+        const entry = entries.find((item) => item.id === "e1");
+        assert(entry && entry.type === "custom_message", JSON.stringify(entries));
+        const content = entry.content;
+        assert(
+          Array.isArray(content) && content.length === 0,
+          JSON.stringify(entry),
+        );
+      } finally {
+        await rpc.close();
+      }
+    });
+
+    await isolated("lax content: keeps valid message content untouched when loading sessions", async (ie) => {
+      const path = writeSessionLog(
+        ie,
+        "lax-load-valid.jsonl",
+        [
+          {
+            type: "message", id: "e1", parentId: null, timestamp: "2026-12-31T00:00:00Z",
+            message: { role: "user", content: "hello", timestamp: 1767225600000 },
+          },
+        ],
+        "lax-load-valid",
+      );
+      const rpc = new LiveRpcClient(bin, ie, [
+        "--session", path, "--provider", "local", "--model", "mock-model", "--approve",
+      ]);
+      try {
+        rpc.send({ id: "e1", type: "get_entries" });
+        const resp = await rpc.waitForResponse("e1");
+        assert(resp.success === true, JSON.stringify(resp));
+        const entries = (resp.data as Record<string, unknown>).entries as Array<Record<string, unknown>>;
+        const entry = entries.find((item) => item.id === "e1");
+        assert(entry, JSON.stringify(entries));
+        const message = entry.message as Record<string, unknown>;
+        assert(msgContentText(message) === "hello", JSON.stringify(entry));
+      } finally {
+        await rpc.close();
+      }
+    });
+
     await isolated("extensions: system prompt replacements chain through handlers and context", async (ie) => {
       writeText(join(ie.cwd, "chain.ts"), `
         export default function(pi: any) {
@@ -3030,6 +3415,38 @@ export default function(pi) {
       const { req } = await runMitoPrompt(bin, ie, server, [], "nested markdown");
       const sys = allSystemText(req);
       assert(sys.includes("NESTED_TOPIC") && !sys.includes("HIDDEN_PARENT"), sys);
+    });
+
+    await isolated("prompt-template: configured file URL with escaped space resolves and expands", async (ie) => {
+      const file = join(ie.agentDir, "shared docs", "task.md");
+      writeText(file, "SELECTED $1");
+      const url = Bun.pathToFileURL(file).href;
+      assert(url.includes("shared%20docs"), url);
+      setSettings(ie, { prompts: [url] });
+      const { res, req } = await runMitoPrompt(bin, ie, server, [], "/task argument");
+      assert(res.exitCode === 0 && allUserText(req).endsWith("SELECTED argument"), allUserText(req));
+    });
+
+    await isolated("skills: explicit skill file re-enables one member of an excluded directory", async (ie) => {
+      for (const name of ["one", "two"]) {
+        writeText(join(ie.agentDir, "skills", name, "SKILL.md"),
+          `---\ndescription: Workflow_${name}\n---\nbody`);
+      }
+      setSettings(ie, { skills: ["!skills/**", "+skills/one/SKILL.md"] });
+      const { req } = await runMitoPrompt(bin, ie, server, ["--tools", "read"], "check");
+      const sys = allSystemText(req);
+      assert(sys.includes("Workflow_one") && !sys.includes("Workflow_two"), sys);
+    });
+
+    await isolated("skills: filtered skill yields to same-name explicit skill", async (ie) => {
+      for (const dir of ["skills", "team"]) {
+        writeText(join(ie.agentDir, dir, "shared", "SKILL.md"),
+          `---\ndescription: Shared\n---\nBODY_${dir}`);
+      }
+      setSettings(ie, { skills: ["team", "-skills/shared"] });
+      const { req } = await runMitoPrompt(bin, ie, server, [], "/skill:shared");
+      const user = allUserText(req);
+      assert(user.includes("BODY_team") && !user.includes("BODY_skills"), user);
     });
 
     await isolated("pkg: delta entries retain first match order when later patterns change their state", async (ie) => {
