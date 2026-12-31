@@ -24,7 +24,8 @@ if (!filter) {
   assert.equal(await original.exited, failed ? 1 : 0);
 }
 
-type Turn = string | { name: string, args: Record<string, unknown> };
+type ChunkGate = { after: number; file: string };
+type Turn = string | { name: string, args: Record<string, unknown> } | { chunks: string[], gates?: ChunkGate[] };
 type Options = {
   env?: Record<string, string>;
   theme?: string;
@@ -122,10 +123,48 @@ function fixture(root: string, opts: Options) {
     cmd.push("--session", join(alias, "iris.jsonl"));
   }
   let calls = 0;
+  let sseGateError: Error | undefined;
   const server = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     fetch() {
       const turn = opts.turns?.[calls++] ?? "Turn complete";
+      if (typeof turn === "object" && "chunks" in turn) {
+        const enc = new TextEncoder();
+        const frames = [
+          { delta: { role: "assistant" }, finish: null },
+          ...turn.chunks.map(content => ({ delta: { content }, finish: null })),
+          { delta: {}, finish: "stop" },
+        ];
+        const stream = new ReadableStream({
+          async start(controller) {
+            for (let i = 0; i < frames.length; i++) {
+              const f = frames[i];
+              controller.enqueue(enc.encode("data: " + JSON.stringify({
+                id: "chatcmpl-live", object: "chat.completion.chunk", model: "probe", created: 1700000000,
+                choices: [{ index: 0, delta: f.delta, finish_reason: f.finish }],
+              }) + "\n\n"));
+              const gate = turn.gates?.find(g => g.after + 1 === i);
+              if (gate) {
+                const path = join(root, gate.file);
+                const limit = performance.now() + 5000;
+                while (performance.now() < limit && !existsSync(path)) {
+                  await Bun.sleep(15);
+                }
+                if (performance.now() >= limit) {
+                  sseGateError = new Error("SSE gate " + gate.file + " was not released within 5 seconds");
+                  controller.error(sseGateError);
+                  return;
+                }
+              } else {
+                await Bun.sleep(15);
+              }
+            }
+            controller.enqueue(enc.encode("data: [DONE]\n\n"));
+            controller.close();
+          },
+        });
+        return new Response(stream, { headers: { "Content-Type": "text/event-stream" } });
+      }
       const delta = typeof turn === "string" ? { content: turn } : {
         tool_calls: [{ index: 0, id: "tool_" + calls, type: "function",
           function: { name: turn.name, arguments: JSON.stringify(turn.args) } }],
@@ -144,7 +183,10 @@ function fixture(root: string, opts: Options) {
         id, name: id === "azure" ? "Ocean Blue" : id, contextWindow: 1000000, maxTokens: 4096,
       })) : [])],
   } } }));
-  return { root, sessions, env, cmd, calls: () => calls, stop: () => server.stop(true) };
+  return {
+    root, sessions, env, cmd, calls: () => calls, stop: () => server.stop(true),
+    get sseGateError() { return sseGateError; },
+  };
 }
 
 type Fixture = ReturnType<typeof fixture>;
@@ -153,7 +195,12 @@ async function run(name: string, opts: Options, fn: (f: Fixture) => Promise<void
   const root = mkdtempSync(join(tmpdir(), "mtui-"));
   try {
     const f = fixture(root, opts);
-    try { await fn(f); } finally { f.stop(); }
+    try {
+      await fn(f);
+    } finally {
+      f.stop();
+      if (f.sseGateError) throw f.sseGateError;
+    }
     passed++;
     console.log("[PASS]", name);
   } catch (err) {
@@ -1079,6 +1126,136 @@ await live("p8.overlay.non-capturing-paste-after-selector-resize", async s => {
   s.send(paste(" preserved"));
   await s.see("> draft preserved");
   await s.see(logo);
+});
+
+await live("p9.ansi.ris-and-single-byte-esc", async s => {
+  s.send("run ansi\r");
+  await s.see("ANSI-RIS-DONE");
+  const out = await s.see("RIS=[done]");
+  const body = out.split("\n").filter(l => l.trim().startsWith("RIS=")).join("\n");
+  assert.equal(body.trim(), "RIS=[done] ESC=[ok:ok:ok:ok:ok:ok:ok:ok:ok:ok]", out);
+}, {
+  turns: [
+    { name: "bash", args: { command: "printf 'RIS=[\\033cdone] ESC=[\\033gok:\\033hok:\\033iok:\\033jok:\\033kok:\\033lok:\\033mok:\\033rok:\\033sok:\\033tok]\\n'" } },
+    "ANSI-RIS-DONE",
+  ],
+});
+
+await live("p9.ansi.tool-output-sgr-osc-private-csi-keypad", async s => {
+  s.send("run tool ansi\r");
+  await s.see("ANSI-TOOL-DONE");
+  const out = await s.see("SGR=aredlinkz");
+  const lines = out.split("\n").map(l => l.trim());
+  assert(lines.includes("SGR=aredlinkz"), out);
+  assert(lines.includes("PRIV=step 1|ab|ab|ab|ab|ab"), out);
+  assert(lines.includes("KEY=123 tests passed|42 files|10 items"), out);
+}, {
+  turns: [
+    { name: "bash", args: { command: "printf 'SGR=a\\033[31mred\\033[0m\\033]8;;https://example.com\\007link\\033]8;;\\007z\\nPRIV=\\033[<35;59;1Mstep 1|a\\033[<0;10;20mb|a\\033[>0;276;0cb|a\\033[>cb|a\\033[=5hb|a\\302\\233<35;59;1Mb\\nKEY=\\033[?1h\\033=123 tests passed|\\033[?1l\\033>42 files|\\033<10 items\\n'" } },
+    "ANSI-TOOL-DONE",
+  ],
+});
+
+await live("p9.ansi.streaming-split-private-csi", async (s, f) => {
+  // Use a script file so the bash tool-call preview never contains raw escape fragments.
+  // The live observer paints Bash output at ToolExecutionEnd.
+  writeFileSync(join(f.root, "emit.sh"), [
+    "#!/bin/sh",
+    "printf 'S1[\\033[<35;59'",
+    "sleep 0.15",
+    "printf ';1Mstep 1] S2[\\033[?2026h\\033]8;;https://example.com\\007link\\033]8;;\\007] S3[\\033=123 tests passed] S4[\\033cdone]\\n'",
+  ].join("\n") + "\n", { mode: 0o700 });
+  s.send("run split bash\r");
+  await s.see("ANSI-SPLIT-DONE");
+  const out = await s.see("S4[done]");
+  const lines = out.split("\n").map(l => l.trim());
+  assert(lines.includes("S1[step 1] S2[link] S3[123 tests passed] S4[done]"), out);
+  for (const frag of ["35;59", "[<", "?2026", ";1M", "cdone", "https://example.com"]) {
+    assert(!out.includes(frag), "final leak of " + JSON.stringify(frag) + "\n" + out);
+  }
+}, {
+  turns: [
+    { name: "bash", args: { command: "sh emit.sh" } },
+    "ANSI-SPLIT-DONE",
+  ],
+});
+
+await live("p9.ansi.streaming-split-sse-midstream", async (s, f) => {
+  s.send("stream split ansi\r");
+  const assertNoFragments = (pane: string) => {
+    for (const frag of ["35;59", "[<", "?2026", ";1M", "cdone", "https://example.com"]) {
+      assert(!pane.includes(frag), "SSE leak of " + JSON.stringify(frag) + "\n" + pane);
+    }
+  };
+  for (const [prefix, next, gate] of [
+    ["S1[", "step 1", ".sse-gate-1"],
+    ["S2[", "S2[link]", ".sse-gate-2"],
+    ["S2[link]", "S4[done]", ".sse-gate-3"],
+  ]) {
+    const mid = await s.see(prefix);
+    assert(!mid.includes(next), mid);
+    assertNoFragments(mid);
+    writeFileSync(join(f.root, gate), "1");
+  }
+  const out = await s.see("S4[done]");
+  assert(out.includes("S1[step 1] S2[link] S3[123 tests passed] S4[done]"), out);
+  assertNoFragments(out);
+}, {
+  turns: [{
+    chunks: [
+      "S1[\x1b[<35;59",
+      ";1Mstep 1] S2[\x1b[?2026",
+      "h\x1b]8;;https://example.com",
+      "\x07link\x1b]8;;\x07] S3[\x1b=",
+      "123 tests passed] S4[\x1bc",
+      "done]",
+    ],
+    gates: [
+      { after: 0, file: ".sse-gate-1" },
+      { after: 1, file: ".sse-gate-2" },
+      { after: 3, file: ".sse-gate-3" },
+    ],
+  }],
+});
+
+await live("p9.compaction.empty-session-notice", async s => {
+  s.send("/compact\r");
+  await s.see("Nothing to compact (session too small)");
+  s.send("still-interactive");
+  await s.see("> still-interactive");
+});
+
+await live("p9.compaction.live-compact-expand-collapse", async (s, f) => {
+  for (const label of ["alpha", "beta", "gamma"]) {
+    s.send("msg " + label + "\r");
+    await s.see("reply-" + label);
+  }
+  s.send("/compact\r");
+  const collapsed = await s.see("[compaction] Compacted from");
+  assert(!collapsed.includes("COMPACTED-SUMMARY-MARKER"), collapsed);
+  s.send(mouse(s.row("[compaction] Compacted from")));
+  await s.see("COMPACTED-SUMMARY-MARKER");
+  s.send(mouse(s.row("[compaction] Compacted from")));
+  await s.gone("COMPACTED-SUMMARY-MARKER");
+  s.send("after compact\r");
+  await s.see("POST-COMPACT-OK");
+  assert(f.calls() >= 5);
+}, {
+  turns: ["reply-alpha", "reply-beta", "reply-gamma", "COMPACTED-SUMMARY-MARKER", "POST-COMPACT-OK"],
+});
+
+await live("p9.compaction.settings-auto-compact-toggle", async s => {
+  await openMenu(s, "/settings", "Settings");
+  s.send("auto-compact");
+  await s.see("Auto-compact");
+  const before = s.read();
+  assert(before.includes("Auto-compact") && before.includes("true"), before);
+  s.send("\r");
+  await s.see("false");
+  s.send(esc);
+  await s.gone("Settings");
+  s.send("after-settings");
+  await s.see("> after-settings");
 });
 
 assert(passed + failed > 0, "filter matched no tests");
