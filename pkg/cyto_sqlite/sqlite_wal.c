@@ -17,6 +17,8 @@ typedef struct BpDbSlot {
     sqlite3 *db;
     uint64_t handle;
     bool active;
+    int has_tx_owner;
+    pthread_t tx_owner;
 } BpDbSlot;
 
 typedef struct BpStmtSlot {
@@ -30,6 +32,7 @@ static pthread_cond_t g_idle = PTHREAD_COND_INITIALIZER;
 static BpDbSlot g_dbs[BP_SQL_MAX_DBS];
 static BpStmtSlot g_stmts[BP_SQL_MAX_STMTS];
 static uint64_t g_next_gen = 1u;
+static uint64_t g_next_savepoint_id = 1u;
 
 static _Thread_local struct {
     uint64_t db_handle;
@@ -82,6 +85,16 @@ static void release_db(uint64_t db_h) {
     g_dbs[handle_index(db_h)].active = false;
     pthread_cond_broadcast(&g_idle);
     pthread_mutex_unlock(&g_mu);
+}
+
+/* Called while the connection slot is reserved by the current thread. */
+static void update_transaction_owner(BpDbSlot *slot) {
+    if (sqlite3_get_autocommit(slot->db) != 0) {
+        slot->has_tx_owner = 0;
+    } else if (!slot->has_tx_owner) {
+        slot->has_tx_owner = 1;
+        slot->tx_owner = pthread_self();
+    }
 }
 
 static BpStmtSlot *acquire_stmt(uint64_t stmt_h) {
@@ -219,6 +232,41 @@ int32_t bp_sql_close(uint64_t db_h) {
     return rc;
 }
 
+int32_t bp_sql_in_transaction(uint64_t db_h) {
+    BpDbSlot *slot = acquire_db(db_h);
+    if (!slot) return 0;
+    int32_t active = sqlite3_get_autocommit(slot->db) == 0 &&
+        slot->has_tx_owner && pthread_equal(slot->tx_owner, pthread_self());
+    release_db(db_h);
+    return active;
+}
+
+uint64_t bp_sql_next_savepoint_id(void) {
+    pthread_mutex_lock(&g_mu);
+    uint64_t id = g_next_savepoint_id;
+    if (id != 0) g_next_savepoint_id++;
+    pthread_mutex_unlock(&g_mu);
+    return id;
+}
+
+/* Keep the slot reserved across the batch, but observe each transaction
+ * boundary, including commits of empty deferred transactions. */
+static int exec_statements(BpDbSlot *slot, const char *sql) {
+    int rc = SQLITE_OK;
+    while (rc == SQLITE_OK && *sql) {
+        sqlite3_stmt *stmt = NULL;
+        const char *tail = NULL;
+        rc = sqlite3_prepare_v2(slot->db, sql, -1, &stmt, &tail);
+        if (rc == SQLITE_OK && stmt) {
+            while (sqlite3_step(stmt) == SQLITE_ROW) {}
+            rc = sqlite3_finalize(stmt);
+        }
+        update_transaction_owner(slot);
+        sql = tail;
+    }
+    return rc;
+}
+
 int32_t bp_sql_exec(uint64_t db_h, const uint8_t *sql, size_t sql_len) {
     BpDbSlot *slot = acquire_db(db_h);
     if (!slot) return save_error(db_h, NULL, SQLITE_MISUSE);
@@ -240,7 +288,7 @@ int32_t bp_sql_exec(uint64_t db_h, const uint8_t *sql, size_t sql_len) {
         } else {
             memcpy(buf, sql, sql_len);
             buf[sql_len] = '\0';
-            rc = sqlite3_exec(db, buf, NULL, NULL, NULL);
+            rc = exec_statements(slot, buf);
             if (rc != SQLITE_OK) save_error(db_h, db, rc);
             free(buf);
         }
@@ -337,7 +385,9 @@ int32_t bp_sql_bind_null(uint64_t stmt_h, int32_t idx) {
 int32_t bp_sql_step(uint64_t stmt_h) {
     BpStmtSlot *slot = acquire_stmt(stmt_h);
     if (!slot) return SQLITE_MISUSE;
-    return finish_stmt(slot, sqlite3_step(slot->stmt));
+    int rc = sqlite3_step(slot->stmt);
+    update_transaction_owner(&g_dbs[handle_index(slot->db_handle)]);
+    return finish_stmt(slot, rc);
 }
 
 int32_t bp_sql_reset(uint64_t stmt_h) {
