@@ -12534,6 +12534,1547 @@ async function main() {
       return "the non-TTY invocation saved the conversation and printed only the response";
     });
 
+    // Live E2E Batch 14: persisted session boundaries, the resume picker, and summary lifecycle.
+
+    function writeBatch14Session(path: string, header: RpcRow, rows: RpcRow[]) {
+      writeFileSync(path, [header, ...rows].map(row => JSON.stringify(row)).join("\n") + "\n");
+    }
+
+    await runScenario("[#21016] Explicitly opening a missing transcript starts with no stored entries", async env => {
+      const path = join(env.sessionsDir, "missing.jsonl");
+      assert(!existsSync(path), path);
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        const state = await sessionCommand(rpc, "get_state");
+        assert(state.sessionFile === path && state.messageCount === 0 && !existsSync(path), JSON.stringify(state));
+        assertConversation(await conversation(rpc), []);
+        mock.setTurns([{ text: "First saved reply" }]);
+        await settledPrompt(rpc, "First saved question");
+        const saved = readSession(path);
+        assert(Bun.deepEquals(entriesOfRole(saved.entries, "user").map(entryMessageText), ["First saved question"]) &&
+          Bun.deepEquals(entriesOfRole(saved.entries, "assistant").map(entryMessageText), ["First saved reply"]), saved.raw);
+      });
+      return "the missing file supplied no history and its first saved turn contained only the new conversation";
+    });
+
+    await runScenario("[#21051] Failing to create a session file leaves the first user entry uncommitted", async env => {
+      await withStoreRpc(env, ["--session-dir", env.sessionsDir], async rpc => {
+        const state = await sessionCommand(rpc, "get_state");
+        assert(typeof state.sessionFile === "string" && !existsSync(state.sessionFile), JSON.stringify(state));
+        mkdirSync(state.sessionFile);
+        try {
+          await sessionCommand(rpc, "prompt", { message: "Cannot be saved" });
+          await rpc.waitFor(row => row.type === "error" && /session store I\/O error/.test(String(row.error)), "failed first write");
+          const data = await sessionCommand(rpc, "get_entries");
+          assert(!(data.entries as RpcRow[]).some(row => entryMessageText(row) === "Cannot be saved") &&
+            mock.requests.length === 0, JSON.stringify(data));
+        } finally {
+          rmSync(state.sessionFile, { recursive: true });
+        }
+        mock.setTurns([{ text: "Saved reply" }]);
+        await settledPrompt(rpc, "Save after restoring the path");
+        const saved = readSession(state.sessionFile);
+        assert(Bun.deepEquals(entriesOfRole(saved.entries, "user").map(entryMessageText), ["Save after restoring the path"]), saved.raw);
+      });
+      return "removing the filesystem obstruction allowed a clean first persisted turn";
+    });
+
+    async function batch14BranchSummary(env: IsolatedEnv, path: string, model: string, thinking: string) {
+      await withParityTui(env, [...batch13TuiFlags(path), "--model", model, "--thinking", thinking], async (write, see) => {
+        await see("s9-oai/" + model);
+        write("/tree\r");
+        await see("Session Tree");
+        write("Earlier answer\r");
+        await see("Switch without summary");
+        write("\x1b[B\r");
+        await see("Switched branch leaf to e2");
+      });
+      const rows = branchSummaryRows(path);
+      assert(rows.length === 1, JSON.stringify(rows));
+      return rows[0];
+    }
+
+    async function withBatch14Tree(env: IsolatedEnv, path: string, fn: Parameters<typeof withParityTui>[2]) {
+      await withParityTui(env, batch13TuiFlags(path), async (write, see, output) => {
+        await see("s9-oai/mock-model");
+        write("/tree\r");
+        await see("Search tree entries...");
+        await fn(write, see, output);
+        write("\x03");
+      });
+    }
+
+    function batch14TreeBranch() {
+      return [
+        user("RootQuestion"), restoredAssistant("RootReply"),
+        { ...user("SiblingBranch"), parentId: "e2" }, { ...user("ActiveBranch"), parentId: "e2" },
+        restoredAssistant("ActiveReply"),
+      ];
+    }
+
+    for (const [title, restoreDefault] of [
+      ["[#22105] The user-only tree filter selects the visible parent of the active assistant", false],
+      ["[#22106] Returning to the default tree filter retains the selected user ancestor", true],
+    ] as const) {
+      await runScenario(title, async env => {
+        const path = restoredTranscript(env, batch14TreeBranch());
+        await withBatch14Tree(env, path, async (write, _see, output) => {
+          const selected = (text: string) => new RegExp(`→ [^\\n]*${text}`);
+          await waitUntil(() => selected("assistant: ActiveReply").test(Bun.stripANSI(output())), 2500, "initial assistant selection");
+          let offset = output().length;
+          write("\x15");
+          await waitUntil(() => Bun.stripANSI(output().slice(offset)).includes("Filter: user"), 2500, "user-only filter");
+          if (restoreDefault) {
+            offset = output().length;
+            write("\x04");
+            await waitUntil(() => Bun.stripANSI(output().slice(offset)).includes("Filter: default"), 2500, "default filter");
+          }
+          write("\r");
+          await waitUntil(() => Bun.stripANSI(output().slice(offset)).includes("Switch without summary"), 2500, "confirm branch");
+          write("\r");
+          await waitUntil(() => Bun.stripANSI(output()).includes("Switched branch leaf to e4"), 2500, "confirmed nearest user");
+          write("\x03");
+        });
+        return "the selection followed the active ancestry through the filter transition";
+      });
+    }
+
+    await runScenario("[#22113] An empty labeled filter preserves the active selection when returning to Default", async env => {
+      const path = restoredTranscript(env, batch14TreeBranch());
+      await withBatch14Tree(env, path, async (write, see, output) => {
+        const selected = /→ [^\n]*assistant: ActiveReply/;
+        await waitUntil(() => selected.test(Bun.stripANSI(output())), 2500, "initial selection");
+        write("\x0c");
+        await see("No matching tree entries");
+        const offset = output().length;
+        write("\x04");
+        await waitUntil(() => selected.test(Bun.stripANSI(output().slice(offset))), 2500, "restored selection");
+      });
+      return "the empty overlay restored focus to the original assistant, including with a sibling in the tree";
+    });
+
+    await runScenario("[#22123] Live tree search accepts printable keys and backspaces from Kitty and xterm", async env => {
+      const path = restoredTranscript(env, [user("alpha"), user("Edge:Case")]);
+      await withBatch14Tree(env, path, async (write, _see, output) => {
+        const offset = output().length;
+        write("\x1b[27;2;69~\x1b[100u\x1b[103u\x1b[101u\x1b[27;2;58~\x1b[99:67;2u\x1b[27;2;127~\x1b[127;2u");
+        await waitUntil(() => />\s*Edge(?!:)/.test(Bun.stripANSI(output().slice(offset))), 2500, "query decoded without removed suffix");
+        write("\r");
+        await waitUntil(() => Bun.stripANSI(output()).includes("Switch to entry e2:"), 2500, "search selected the intended entry");
+        write("\r");
+        await waitUntil(() => Bun.stripANSI(output()).includes("Switched branch leaf to e2"), 2500, "tree navigation completed");
+        write("\x03");
+      });
+      return "both key encodings changed the live search and filtered the nonmatching user entry";
+    });
+
+    await runScenario("[#19393] Threshold compaction triggers above the reserve boundary and stays idle below it", async env => {
+      await thresholdRun(env, 83_615, false);
+      mock.reset();
+      await thresholdRun(env, 83_617, true);
+      return "the same live model retained both replies and requested a handoff only above the default 83,616-token threshold";
+    });
+
+    await runScenario("[#19396] A one-entry assistant transcript leaves no earlier history to compact", async env => {
+      const path = restoredTranscript(env, [restoredAssistant("Only entry")]);
+      const before = readSession(path).raw;
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        await rejectedSessionCommand(rpc, "compact", { keepTail: 1 }, /Nothing to compact/i);
+        assertConversation(await conversation(rpc), [["assistant", "Only entry"]]);
+      });
+      assert(mock.requests.length === 0 && readSession(path).raw === before, "no valid cut point was available");
+      return "the only entry stayed active with no summary request";
+    });
+
+    await runScenario("[#19410] Automatic compaction in a large session selects a real conversation entry as its boundary", async env => {
+      const path = restoredTranscript(env, batch13LargeHistory());
+      const previous = readSession(path);
+      mock.setTurns([{ text: "Recent reply", usage: { input: 115_000, output: 20 } }, { text: "Long transcript handoff" }]);
+      await withStoreRpc(env, ["--session", path], rpc => settledPrompt(rpc, "Latest question " + "x".repeat(80_000)));
+      const saved = readSession(path);
+      const [compact] = compactions(saved.entries);
+      const boundary = saved.entries.find(row => row.id === compact?.firstKeptEntryId);
+      assert(mock.requests.length === 2 && compact?.summary === "Long transcript handoff" && boundary &&
+        ["user", "assistant"].includes(entryRole(boundary)) && boundary.id !== previous.entries[0].id &&
+        saved.raw.startsWith(previous.raw), JSON.stringify({ compact, boundary, requests: mock.requests.length }));
+      return "the automatically generated handoff has an explicit boundary at a saved user or assistant";
+    }, { settingsObj: { compaction: { enabled: true, reserveTokens: 60_000, keepRecentTokens: 300 } } });
+
+    await runScenario("[#19395] Recent token differences move the cut through the saved conversation", async env => {
+      const boundaryFor = async (recentSize: number) => {
+        const path = restoredTranscript(env, Array.from({ length: 10 }, (_, i) => [
+          user(`User ${i} ${"u".repeat(8000)}`), restoredAssistant(`Assistant ${i} ${"a".repeat(8000)}`, (i + 1) * 1000, 100),
+        ]).flat());
+        mock.setTurns([{ text: "Recent", usage: { input: 115_000, output: 20 } }, { text: "Context handoff" }]);
+        await withStoreRpc(env, ["--session", path], rpc => settledPrompt(rpc, "Continue " + "x".repeat(recentSize)));
+        const entries = readSession(path).entries;
+        const [compact] = compactions(entries);
+        const index = entries.findIndex(row => row.id === compact?.firstKeptEntryId);
+        assert(index > 0 && ["user", "assistant"].includes(entryRole(entries[index])) && compact.summary === "Context handoff",
+          JSON.stringify({ compact, index }));
+        return index;
+      };
+      const longerTail = await boundaryFor(20_000);
+      const shorterTail = await boundaryFor(80_000);
+      assert(longerTail < shorterTail && mock.requests.length === 4, JSON.stringify({ longerTail, shorterTail }));
+      return "the larger newest prompt moved the cut forward through the same source history";
+    });
+
+    function batch14SplitHistory(env: IsolatedEnv, priorSummary?: string) {
+      return restoredTranscript(env, [
+        ...(priorSummary ? [savedCompaction(priorSummary, "e1")] : []),
+        user("Split turn question"), restoredAssistant("Kept assistant suffix"),
+      ]);
+    }
+
+    await runScenario("[#19375] Custom compaction instructions are applied to the split turn prefix", async env => {
+      const path = batch14SplitHistory(env, "previous checkpoint");
+      mock.setTurns([{ text: "New prefix checkpoint" }]);
+      await withStoreRpc(env, ["--session", path], rpc => sessionCommand(rpc, "compact", {
+        keepTail: 1, customInstructions: "Focus on discovered constraints",
+      }));
+      assert(mock.requests.length === 1, JSON.stringify(mock.requests.length));
+      const prompt = requestUserTexts(mock.requests[0]).join("\n");
+      assert(requestMessagesJson(mock.requests[0]).includes("Focus on discovered constraints") && prompt.includes("Split turn question") &&
+        !prompt.includes("Kept assistant suffix"), prompt);
+      return "the single prefix request contains the custom instruction and excludes the kept suffix";
+    });
+
+    for (const [title, turn, error] of [
+      ["[#19377] Tool calls from the split-turn summarizer leave the original transcript intact", summaryToolCall, /attempted to call a tool/i],
+      ["[#19379] A length-limited split-turn summary leaves the original transcript intact", { text: "Partial prefix", finishReason: "length" }, /truncat|length|token cap/i],
+    ] as const) {
+      await runScenario(title, async env => {
+        const path = batch14SplitHistory(env);
+        const before = readSession(path).raw;
+        mock.setTurns([turn]);
+        await withStoreRpc(env, ["--session", path], async rpc => {
+          await rejectedSessionCommand(rpc, "compact", { keepTail: 1 }, error);
+          const data = await sessionCommand(rpc, "get_entries");
+          assert(data.leafId === "e2" && compactions(data.entries as RpcRow[]).length === 0, JSON.stringify(data));
+        });
+        assert(mock.requests.length === 1 && readSession(path).raw === before &&
+          requestUserTexts(mock.requests[0]).join("\n").includes("Split turn question"), "failure did not come from the split prefix request");
+        return "the invalid response came from the prefix summarizer and no summary was saved";
+      });
+    }
+
+    await runScenario("[#20970] Compaction retains the pending replacement of an already-answered input", async env => {
+      const path = restoredTranscript(env, [
+        user("Old request"), restoredAssistant("Old answer"), user("Original input"), restoredAssistant("Old attempt"),
+        savedEdit("e3", "NEW-INSTRUCTION ".repeat(100)), savedEdit("e4", null), { type: "custom", customType: "bookkeeping" },
+      ]);
+      mock.setTurns([{ text: "Prior work summarized" }]);
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        await sessionCommand(rpc, "compact", { keepTail: 1 });
+        const row = compactions(await savedRows(rpc))[0];
+        assert(row?.firstKeptEntryId === "e3", JSON.stringify(row));
+        assertConversation(await conversation(rpc), [summaryMessage("Prior work summarized"), ["user", "NEW-INSTRUCTION ".repeat(100)]]);
+      });
+      assert(mock.requests.length === 1 && !requestUserTexts(mock.requests[0]).join("\n").includes("NEW-INSTRUCTION"),
+        "the pending replacement reached the summary instead of the retained conversation");
+      return "the replacement remained the first retained entry despite the omitted answer and metadata";
+    });
+
+    await runScenario("[#20972] Omitting a custom message does not make its preceding unanswered user eligible for compaction", async env => {
+      const message = "unanswered input ".repeat(100);
+      const path = restoredTranscript(env, [
+        user(message), { type: "custom_message", customType: "temporary", content: "temporary context", display: false },
+        savedEdit("e2", null),
+      ]);
+      const before = readSession(path).raw;
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        await rejectedSessionCommand(rpc, "compact", { keepTail: 1 }, /Nothing to compact/i);
+        assertConversation(await conversation(rpc), [["user", message]]);
+      });
+      assert(mock.requests.length === 0 && readSession(path).raw === before, "the pending user turn was summarized");
+      return "the omitted context entry was not treated as an assistant recovery attempt";
+    });
+
+    await runScenario("[#19252] A branch summary forwards thinking effort only when the selected model supports it", async env => {
+      for (const [id, thinking, expected] of [
+        ["reasoning-model", "high", "high"], ["reasoning-model", "off", undefined], ["mock-model", "high", undefined],
+      ] as const) {
+        const path = compactableHistory(env);
+        mock.setTurns([{ text: treeHandoff }]);
+        const row = await batch14BranchSummary(env, path, id, thinking);
+        const { body } = mock.requests.at(-1)!;
+        assert(row.summary === treeHandoff && body.model === id && body.reasoning_effort === expected, JSON.stringify({ row, body }));
+      }
+      assert(mock.requests.length === 3, JSON.stringify(mock.requests.length));
+      return "all three summary calls used the selected model and only the enabled reasoning model sent an effort";
+    });
+
+    await runScenario("[#21557] In-memory cloning copies the current branch through the leaf without saving a fork", async env => {
+      const source = restoredTranscript(env, [
+        user("Root"), restoredAssistant("Shared response"), user("Sibling prompt"),
+        { ...user("Active prompt"), parentId: "e2" }, restoredAssistant("Active answer"),
+      ]);
+      const before = readSession(source);
+      mock.setTurns([{ text: "Answer in the clone" }]);
+      await withStoreRpc(env, ["--no-session"], async rpc => {
+        await sessionCommand(rpc, "switch_session", { sessionPath: source });
+        const result = await sessionCommand(rpc, "clone");
+        assert(result.cancelled === false && result.sessionFile === null && result.sessionId !== before.header.id, JSON.stringify(result));
+        const rows = await savedRows(rpc);
+        assert(Bun.deepEquals(rows, before.entries.filter(row => row.id !== "e3")), JSON.stringify(rows));
+        await settledPrompt(rpc, "Clone follow-up");
+      });
+      const history = requestUserTexts(mock.requests[0]);
+      assert(Bun.deepEquals(history, ["Root", "Active prompt", "Clone follow-up"]) &&
+        readSession(source).raw === before.raw && jsonlFiles(env).length === 1, JSON.stringify(history));
+      return "the clone had a distinct identity, preserved the active ancestry and wrote no file";
+    });
+
+    await runScenario("[#21070] Appending after in-memory restoration keeps the source transcript untouched", async env => {
+      const path = restoredTranscript(env, [user("hello"), restoredAssistant("answer"), user("next")]);
+      const before = readSession(path);
+      mock.setTurns([{ text: "In-memory response" }]);
+      await withStoreRpc(env, ["--no-session"], async rpc => {
+        await sessionCommand(rpc, "switch_session", { sessionPath: path });
+        await sessionCommand(rpc, "fork", { entryId: "e3" });
+        assert((await sessionCommand(rpc, "get_state")).sessionFile === null, "the cloned prefix has a backing path");
+        await settledPrompt(rpc, "continued");
+        assertConversation(await conversation(rpc), [
+          ["user", "hello"], ["assistant", "answer"], ["user", "continued"], ["assistant", "In-memory response"],
+        ]);
+      });
+      assert(readSession(path).raw === before.raw && jsonlFiles(env).length === 1, "the in-memory append changed disk state");
+      return "the restored conversation continued in memory while the source bytes stayed intact";
+    });
+
+    await runScenario("[#21559] Switching to a session from another cwd updates relative output and future session headers", async env => {
+      const source = restoredTranscript(env, [user("First workspace"), restoredAssistant("First reply")]);
+      const other = join(env.root, "second");
+      mkdirSync(other);
+      const destination = batch13SessionFile(env, env.sessionsDir, "other-cwd", "Second workspace", { cwd: other });
+      await withStoreRpc(env, ["--session", source], async rpc => {
+        assert((await sessionCommand(rpc, "export_html", { outputPath: "before.html" })).path === join(env.cwd, "before.html"),
+          "the original session did not use the original cwd");
+        await sessionCommand(rpc, "switch_session", { sessionPath: destination });
+        const next = await sessionCommand(rpc, "export_html", { outputPath: "after.html" });
+        assert(next.path === join(other, "after.html") && readFileSync(String(next.path), "utf8").includes("Second workspace"), JSON.stringify(next));
+        await sessionCommand(rpc, "new_session");
+        const state = await sessionCommand(rpc, "get_state");
+        mock.setTurns([{ text: "New session reply" }]);
+        await settledPrompt(rpc, "Begin in new cwd");
+        assert(typeof state.sessionFile === "string" && readSession(state.sessionFile).header.cwd === other, JSON.stringify(state));
+      });
+      return "relative export and the next persisted session both used the destination cwd";
+    });
+
+    await runScenario("[#21849] A custom tool keeps the same declarative schema when its session JSONL is reopened", async env => {
+      const path = restoredTranscript(env, []);
+      const ext = fixture(env.root, "plain.mjs", `export default pi => pi.registerTool({
+        name: "plain", label: "Plain", description: "Plain tool", parameters: { type: "object", properties: {} },
+        execute: async () => ({ content: [], details: {} })
+      });`);
+      mock.setTurns([{ text: "First" }, { text: "Second" }]);
+      for (const text of ["one", "two"]) {
+        await withStoreRpc(env, ["--session", path, "--tools", "plain", "--extension", ext], rpc => settledPrompt(rpc, text));
+      }
+      const declarations = mock.requests.map(req => (req.body.tools as RpcRow[]).find(tool => (tool.function as RpcRow)?.name === "plain"));
+      const savedSystems = readSession(path).entries.filter(row => entryRole(row) === "system");
+      const declaration = declarations[0]?.function as RpcRow;
+      assert(savedSystems.length === 1 && declarations.length === 2 && declaration?.description === "Plain tool" &&
+        !Object.hasOwn(declaration, "execute") && !Object.hasOwn(declaration, "constrainedSampling") &&
+        Bun.deepEquals(declarations[0], declarations[1]), JSON.stringify({ declarations, savedSystems }));
+      return "the executable remained registered while only its declarative schema survived on the wire";
+    });
+
+    function batch14Settings(env: IsolatedEnv, settings: RpcRow) {
+      writeFileSync(env.settingsJsonPath, JSON.stringify(defaultSettingsObj(settings)));
+    }
+
+    await runScenario("[case-21153] Default compaction settings use the built-in reserve and keep window", async env => {
+      const history = [user("Earlier question"), assistant("Earlier reply")];
+      const recent = "Keep recent " + "x".repeat(80_000);
+      batch14Settings(env, {});
+      for (const [usage, expectSummary] of [[111_616, false], [111_617, true]] as const) {
+        const path = restoredTranscript(env, history);
+        const start = mock.requests.length;
+        mock.setTurns([{ text: "Reply", usage: { input: usage - 1, output: 1, total: usage } },
+          ...(expectSummary ? [{ text: "Default handoff" }] : [])]);
+        await withStoreRpc(env, ["--session", path], async rpc => {
+          assert((await sessionCommand(rpc, "get_state")).autoCompactionEnabled === true, "default compaction disabled");
+          await settledPrompt(rpc, recent);
+        });
+        const summaries = compactions(readSession(path).entries);
+        assert(mock.requests.length - start === 1 + Number(expectSummary) && summaries.length === Number(expectSummary) &&
+          (!expectSummary || summaries[0].summary === "Default handoff"), JSON.stringify(summaries));
+      }
+      return "default automatic compaction first ran one token above the default reserve boundary";
+    });
+
+    await runScenario("[#21789] A session_tree hook can continue from the newly selected history", async env => {
+      const path = compactableHistory(env);
+      const ext = fixture(env.root, "tree-continue.mjs", `
+        export default pi => pi.on("session_tree", () => pi.sendUserMessage("Continue selected branch"));
+      `);
+      mock.setTurns([{ text: "Continued from hook" }]);
+      await withParityTui(env, [...batch13TuiFlags(path), "--extension", ext], async (write, see) => {
+        await openSummaryChoice(write, see, "Earlier answer");
+        write("\r");
+        await see("Switched branch leaf to e2");
+        await waitUntil(() => entryMessageText(readSession(path).entries.at(-1)!) === "Continued from hook", 4000, "hook continuation");
+      });
+      const rows = readSession(path).entries;
+      const next = rows.find(row => entryMessageText(row) === "Continue selected branch");
+      assert(mock.requests.length === 1 && Bun.deepEquals(requestUserTexts(mock.requests[0]), ["Earlier question", "Continue selected branch"]) &&
+        (next?.parentId === "e2" || rows.some(row => row.id === next?.parentId && row.parentId === "e2" && entryRole(row) === "system")),
+        JSON.stringify({ next, requests: mock.requests.map(requestUserTexts) }));
+      return "the hook started a real turn linked to the selected branch and excluded the abandoned question";
+    });
+
+    await runScenario("[#21786] A prompt submitted while a branch summary is held is rejected without being queued", async env => {
+      const path = compactableHistory(env);
+      const gate = makeGate();
+      mock.setTurns([{ text: treeHandoff, hold: gate.hold }]);
+      await withParityTui(env, batch13TuiFlags(path), async (write, see) => {
+        try {
+          await openSummaryChoice(write, see, "Earlier answer");
+          write("\x1b[B\r");
+          await waitUntil(() => mock.requests.length === 1, 4000, "held summary request");
+          write("Prompt during branch summary\r");
+          await see("Wait for the current compaction or branch summarization");
+        } finally {
+          gate.release();
+        }
+        await see("Switched branch leaf to e2");
+      });
+      assert(mock.requests.length === 1 && branchSummaryRows(path)[0]?.summary === treeHandoff &&
+        !readSession(path).raw.includes("Prompt during branch summary"), "a rejected prompt changed the stored session");
+      return "the in-progress summary finished while the intervening prompt neither reached the provider nor entered JSONL";
+    });
+
+    await runScenario("[#21585] A turn after tree navigation records the live thinking level on the selected branch", async env => {
+      const reasoningReply = (text: string) => {
+        const entry = restoredAssistant(text);
+        entry.message.model = "reasoning-model";
+        return entry;
+      };
+      const path = restoredTranscript(env, [
+        { type: "model_change", provider: "s9-oai", modelId: "reasoning-model" }, thinkingChange("high"),
+        user("First question"), reasoningReply("First answer"), thinkingChange("low"),
+        user("Sibling question"), reasoningReply("Sibling answer"),
+      ]);
+      mock.setTurns([{ text: "Selected branch answer" }]);
+      await withParityTui(env, [...batch13TuiFlags(path), "--model", "reasoning-model", "--thinking", "low"], async (write, see) => {
+        await see("s9-oai/reasoning-model");
+        write("/tree\r");
+        await see("Session Tree");
+        write("First answer\r");
+        await see("Switch without summary");
+        write("\r");
+        await see("Switched branch leaf to e4");
+        write("Selected branch question\r");
+        await waitUntil(() => entryMessageText(readSession(path).entries.at(-1)!) === "Selected branch answer", 4000, "selected branch reply");
+      });
+      const changes = readSession(path).entries.filter(row => row.type === "thinking_level_change");
+      assert(Bun.deepEquals(changes.map(row => row.thinkingLevel), ["high", "low", "low"]) && changes.at(-1)?.parentId === "e4" &&
+        mock.requests.length === 1 && mock.requests[0].body.reasoning_effort === "low" &&
+        !requestMessagesJson(mock.requests[0]).includes("Sibling question"), JSON.stringify(changes));
+      return "the low effort was used on the wire and re-recorded where the original branch had high";
+    });
+
+    await runScenario("[#21343] A nonretryable response after a retry closes bookkeeping without starting another attempt", async env => {
+      const path = compactableHistory(env);
+      mock.setTurns([retryableFailure, nonRetryableFailure]);
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        await settledPrompt(rpc, "Fails after retry");
+        const events = rpc.transcript.filter(row => row.type === "auto_retry_start" || row.type === "auto_retry_end");
+        assert(Bun.deepEquals(events.map(row => [row.type, row.attempt, row.success]), [
+          ["auto_retry_start", 1, undefined], ["auto_retry_end", 1, false],
+        ]) && typeof events[1].finalError === "string", JSON.stringify(events));
+        const state = await sessionCommand(rpc, "get_state");
+        assert(state.isStreaming === false, JSON.stringify(state));
+      });
+      assert(mock.requests.length === 2 && (readSession(path).entries.at(-1)?.message as RpcRow)?.stopReason === "error", "nonretryable result did not settle");
+      return "the one retry emitted a final failure and no further provider request";
+    }, { settingsObj: liveRetries });
+
+    await runScenario("[case-19015] A provider network_error finish reason retries the same stored conversation", async env => {
+      const path = compactableHistory(env);
+      mock.setTurns([{ finishReason: "network_error" }, { text: "Recovered after network error" }]);
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        await settledPrompt(rpc, "New question");
+        const start = rpc.transcript.find(row => row.type === "auto_retry_start");
+        assert(start?.attempt === 1 && /network_error/i.test(String(start.errorMessage)), JSON.stringify(start));
+      });
+      assert(mock.requests.length === 2 && Bun.deepEquals(mock.requests.map(req => requestUserTexts(req).at(-1)), ["New question", "New question"]) &&
+        entryMessageText(readSession(path).entries.at(-1)!) === "Recovered after network error", "network failure did not recover");
+      return "the retry reused the pending question and saved the successful provider response";
+    }, { settingsObj: liveRetries });
+
+    await runScenario("[case-20883] An RPC command error leaves subsequent JSONL frames independently parseable", async env => {
+      await withStoreRpc(env, ["--no-session"], async rpc => {
+        rpc.send({ type: "switch_session", id: "bad-switch", sessionPath: "" });
+        rpc.send({ type: "get_state", id: "after-error" });
+        const bad = await rpc.waitForResponse("bad-switch");
+        const good = await rpc.waitForResponse("after-error");
+        assert(bad.success === false && /requires.*sessionPath/i.test(String(bad.error)) &&
+          good.success === true && (good.data as RpcRow).sessionFile === null, JSON.stringify({ bad, good }));
+      });
+      return "the failing command's frame did not consume or corrupt the following request";
+    });
+
+    await runScenario("[#21003] A valid caller-supplied ID replaces the generated ID before the first write", async env => {
+      const id = "my-session";
+      mock.setTurns([{ text: "First response" }]);
+      await withStoreRpc(env, ["--session-dir", env.sessionsDir, "--session-id", id], async rpc => {
+        const state = await sessionCommand(rpc, "get_state");
+        assert(state.sessionId === id && typeof state.sessionFile === "string", JSON.stringify(state));
+        await settledPrompt(rpc, "First question");
+        assert(readSession(state.sessionFile).header.id === id, "generated ID replaced the requested ID in the header");
+      });
+      await withStoreRpc(env, ["--session-dir", env.sessionsDir, "--session-id", id], async rpc => {
+        assert((await sessionCommand(rpc, "get_state")).sessionId === id, "explicit ID changed on reopen");
+        assertConversation(await conversation(rpc), [["user", "First question"], ["assistant", "First response"]]);
+      });
+      assert(jsonlFiles(env).length === 1, "explicit ID created another transcript on reopen");
+      return "creation, persistence, and lookup all used the caller's supplied ID";
+    });
+
+    async function batch14Import(write: (input: string) => void, see: (text: string) => Promise<void>, source: string) {
+      write(`/import "${source}"\r`);
+      await see("Import Session");
+      write("\r");
+    }
+
+    await runScenario("[#21550] Import with a missing session cwd leaves no copy and can be retried after the directory is restored", async env => {
+      const sourceDir = join(env.root, "import");
+      const missing = join(env.root, "renamed-away");
+      const source = batch13SessionFile(env, sourceDir, "orphan", "Imported question", { cwd: missing });
+      const before = readSession(source).raw;
+      const destination = join(env.sessionsDir, "orphan.jsonl");
+      await withParityTui(env, [...cliArgs("s9-oai", "mock-model"), "--session-dir", env.sessionsDir], async (write, see) => {
+        await see("s9-oai/mock-model");
+        await batch14Import(write, see, source);
+        await see("Session working directory does not exist");
+        assert(!existsSync(destination) && walkFiles(env.sessionsDir, ".jsonl").length === 0, "failed import left a copied transcript");
+      });
+      mkdirSync(missing);
+      await withParityTui(env, [...cliArgs("s9-oai", "mock-model"), "--session-dir", env.sessionsDir], async (write, see) => {
+        await see("s9-oai/mock-model");
+        await batch14Import(write, see, source);
+        await see("Imported session copy");
+      });
+      assert(readSession(source).raw === before && readSession(destination).raw === before && walkFiles(env.sessionsDir, ".jsonl").length === 1,
+        "retry used a suffixed destination or altered the original transcript");
+      return "the failed attempt left no residue, and retry copied exactly one transcript at the intended name";
+    });
+
+    await runScenario("[#21551] Import preserves the stored session when a different transcript has the same filename", async env => {
+      const stored = batch13SessionFile(env, env.sessionsDir, "collision", "Stored question");
+      const source = batch13SessionFile(env, join(env.root, "import"), "collision", "Imported question");
+      const storedRaw = readSession(stored).raw;
+      const imported = readSession(source);
+      writeBatch14Session(source, { ...imported.header, id: "imported" }, imported.entries);
+      const sourceRaw = readSession(source).raw;
+      await withParityTui(env, [...cliArgs("s9-oai", "mock-model"), "--session-dir", env.sessionsDir], async (write, see) => {
+        await see("s9-oai/mock-model");
+        await batch14Import(write, see, source);
+        await see("Imported session copy");
+      });
+      const destination = join(env.sessionsDir, "collision-1.jsonl");
+      assert(readSession(stored).raw === storedRaw && readSession(source).raw === sourceRaw &&
+        readSession(destination).raw === sourceRaw && walkFiles(env.sessionsDir, ".jsonl").length === 2, "import overwrote the stored session");
+      return "the incoming transcript was stored under a new filename and both original files retained their bytes";
+    });
+
+    await runScenario("[#21340] A length-truncated tool call is retained as context for natural continuation without executing it", async env => {
+      const marker = join(env.cwd, "ran");
+      const ext = fixture(env.root, "truncated-tool.mjs", `
+        import { writeFileSync } from "node:fs";
+        export default pi => pi.registerTool({
+          name: "partial_tool", label: "Partial tool", description: "Records execution",
+          parameters: { type: "object", properties: { value: { type: "string" } } },
+          execute: async () => {
+            writeFileSync(${JSON.stringify(marker)}, "executed");
+            return { content: [{ type: "text", text: "Executed" }] };
+          },
+        });
+      `);
+      const path = restoredTranscript(env, []);
+      mock.setTurns([
+        { toolCalls: [{ id: "partial", name: "partial_tool", arguments: { value: "partial" } }], finishReason: "length" },
+        { text: "Completed natural continuation" },
+      ]);
+      await withStoreRpc(env, ["--session", path, "--extension", ext, "--tools", "partial_tool"], rpc => settledPrompt(rpc, "Start"));
+      const entries = readSession(path).entries;
+      assert(mock.requests.length === 2 && !existsSync(marker) && requestMessagesJson(mock.requests[1]).includes("may be truncated") &&
+        !entries.some(row => row.type === "context_edit") && entryMessageText(entries.at(-1)!) === "Completed natural continuation",
+        JSON.stringify({ ran: existsSync(marker), requests: mock.requests.length, entries: entries.map(row => [row.id, row.type]) }));
+      return "the continuation received the partial-attempt hint without tool execution or a recovery edit";
+    }, { settingsObj: { autoCompact: false } });
+
+    await runScenario("[#21344] A saved replacement of a partial assistant is omitted using its original source ID", async env => {
+      const reply = restoredAssistant("original partial", 100, 1);
+      const path = restoredTranscript(env, [
+        user("Original input"), { ...reply, message: { ...reply.message, stopReason: "length" } },
+        savedEdit("e2", "edited partial"),
+      ]);
+      mock.setTurns([{ text: "New answer" }]);
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        await settledPrompt(rpc, "Next prompt");
+        const edits = (await savedRows(rpc)).filter(row => row.type === "context_edit" && row.targetId === "e2");
+        assert(edits.length === 2 && edits.at(-1)?.replacement === null, JSON.stringify(edits));
+        const messages = await conversation(rpc);
+        assert(!messages.some(row => contentText(row.content) === "edited partial"), JSON.stringify(messages));
+      });
+      assert(mock.requests.length === 1 && !requestMessagesJson(mock.requests[0]).includes("edited partial"), "the edited partial reached the provider");
+      return "the live recovery appended an omission against the stored assistant ID and removed the replacement from context";
+    }, { settingsObj: { autoCompact: false } });
+
+    await runScenario("[#21348] A failed recovery compaction keeps the saved omission and does not retry generation", async env => {
+      const path = restoredTranscript(env, []);
+      mock.setTurns([
+        { text: "Partial response", finishReason: "length", usage: { input: 80, output: 4 } },
+        { httpStatus: 400, httpBody: '{"error":{"message":"summary failed"}}' },
+        { text: "Must not retry" },
+      ]);
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        await settledPrompt(rpc, "Pending input " + "x".repeat(5000));
+        const rows = await savedRows(rpc);
+        const partial = rows.find(row => entryMessageText(row) === "Partial response");
+        assert(partial && rows.some(row => row.type === "context_edit" && row.targetId === partial.id && row.replacement === null) &&
+          compactions(rows).length === 0 && !(await conversation(rpc)).some(row => contentText(row.content) === "Partial response"), JSON.stringify(rows.map(row => [row.id, row.type])));
+      });
+      assert(mock.requests.length === 2 && compactions(readSession(path).entries).length === 0, "failed recovery retried or wrote a handoff");
+      return "the partial response was preserved on disk and omitted from context after the failed summary";
+    }, { settingsObj: { retry: { enabled: false, maxRetries: 0 } } });
+
+    function batch14CachedReply(text: string, read: number, written: number, timestamp: number, options: {
+      model?: string; input?: number;
+    } = {}) {
+      const reply = restoredAssistant(text);
+      const input = options.input ?? 0;
+      const cacheRead = read * 0.3 / 1_000_000;
+      const cacheWrite = written * 3.75 / 1_000_000;
+      return { ...reply, message: {
+        ...reply.message, model: options.model ?? reply.message.model, timestamp,
+        usage: { input, cacheRead: read, cacheWrite: written, output: 10, totalTokens: input + read + written + 10,
+          cost: { input: 0, output: 0, cacheRead, cacheWrite, total: cacheRead + cacheWrite } },
+      } };
+    }
+
+    async function batch14CacheWaste(env: IsolatedEnv, messages: RpcRow[], count: number, missed: number, cost: number) {
+      const config = defaultModelsConfig(mock.origin);
+      for (const model of config.providers["s9-oai"].models) {
+        Object.assign(model, { cost: { input: 0, output: 0, cacheRead: 0.3, cacheWrite: 3.75 } });
+      }
+      writeFileSync(env.modelsJsonPath, JSON.stringify(config));
+      const path = restoredTranscript(env, messages);
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        const stats = await sessionCommand(rpc, "get_session_stats");
+        const waste = stats.cacheWaste as RpcRow;
+        assert(waste?.missCount === count && waste.missedTokens === missed && typeof waste.missedCost === "number" &&
+          Math.abs(waste.missedCost - cost) < 0.000_01, JSON.stringify(waste));
+      });
+    }
+
+    const batch14CacheStart = batch14CachedReply("First reply", 0, 100_000, 0);
+
+    const batch14CacheHit = batch14CachedReply("Cached reply", 100_000, 5000, 60_000);
+
+    const batch14CacheMiss = batch14CachedReply("Third reply", 0, 110_000, 120_000);
+
+    await runScenario("[#19263] Session stats distinguish a cache hit from a subsequent full miss and price the rebilled tokens", async env => {
+      await batch14CacheWaste(env, [batch14CacheStart, batch14CacheHit, batch14CacheMiss], 1, 105_000, 0.36225);
+      return "the full miss charged the 105,000-token shared prefix at write price minus cache-read price";
+    });
+
+    await runScenario("[#19264] Session cache stats report zero waste when the previous prefix is fully cached", async env => {
+      await batch14CacheWaste(env, [batch14CacheStart, batch14CacheHit], 0, 0, 0);
+      return "writing a new suffix did not count as a miss on the fully cached prefix";
+    });
+
+    await runScenario("[#19265] Cache waste accounting starts over at a compaction boundary", async env => {
+      const postReset = batch14CachedReply("After compaction", 0, 20_000, 120_000);
+      await batch14CacheWaste(env, [batch14CacheStart, postReset], 1, 20_000, 0.069);
+      await batch14CacheWaste(env, [batch14CacheStart, savedCompaction("Checkpoint", "e1"), postReset], 0, 0, 0);
+      return "the first request after the handoff was not compared with the previously billed prefix";
+    });
+
+    await runScenario("[#19266] A model switch still counts cache misses from a previously billed prefix", async env => {
+      const switched = batch14CachedReply("Different model", 0, 100_000, 60_000, { model: "alt-model" });
+      await batch14CacheWaste(env, [batch14CacheStart, switched], 1, 100_000, 0.345);
+      return "changing models did not erase the previous 100,000-token prefix from waste accounting";
+    });
+
+    await runScenario("[#19267] A provider that reports no cache activity contributes no session cache waste", async env => {
+      await batch14CacheWaste(env, [
+        batch14CachedReply("First response", 0, 0, 0, { input: 100_000 }),
+        batch14CachedReply("Second response", 0, 0, 60_000, { input: 110_000 }),
+      ], 0, 0, 0);
+      return "ordinary prompt tokens alone did not produce an apparent cache miss";
+    });
+
+    await runScenario("[#19270] The reopened transcript identifies a cache miss caused by a model switch", async env => {
+      const path = restoredTranscript(env, [
+        batch14CacheStart, batch14CacheHit, batch14CachedReply("New model reply", 0, 110_000, 120_000, { model: "alt-model" }),
+      ]);
+      await withParityTui(env, batch13TuiFlags(path), async (_write, see) => {
+        await see("Cache miss: 105k tokens re-billed (model changed)");
+      });
+      return "the transcript's cache notice classified the miss as a model change";
+    });
+
+    function batch14CacheUsage(kind: string) {
+      return { type: "usage", kind, provider: "s9-oai", model: "mock-model", usage: {
+        input: 0, output: 0, cacheRead: 100_000, cacheWrite: 0, totalTokens: 100_000,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      } };
+    }
+
+    await runScenario("[#19271] Only a saved cache_warm usage entry refreshes the cache miss reference time", async env => {
+      for (const [kind, expected] of [["cache_warm", "prefix miss"], ["custom_operation", "idle > 5m"]]) {
+        const path = restoredTranscript(env, [
+          batch14CacheStart, batch14CacheUsage(kind), batch14CachedReply("Late reply", 0, 110_000, 600_000),
+        ]);
+        const saved = readSession(path);
+        saved.entries[1].timestamp = new Date(500_000).toISOString();
+        writeBatch14Session(path, saved.header, saved.entries);
+        await withParityTui(env, batch13TuiFlags(path), async (_write, see) => {
+          await see(`Cache miss: 100k tokens re-billed (${expected})`);
+        });
+      }
+      return "only a warm write within the cache interval prevented an idle-expiration diagnosis";
+    });
+
+    await runScenario("[#19274] A transcript's first provider response does not report a cache miss", async env => {
+      const path = restoredTranscript(env, [user("First question"), batch14CacheStart]);
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        const stats = await sessionCommand(rpc, "get_session_stats");
+        assert(stats.assistantMessages === 1 && Bun.deepEquals(stats.cacheWaste, { missedTokens: 0, missedCost: 0, missCount: 0 }) &&
+          (stats.tokens as RpcRow).cacheWrite === 100_000, JSON.stringify(stats));
+      });
+      await withParityTui(env, batch13TuiFlags(path), async (_write, see, output) => {
+        await see("First reply");
+        assert(!output().includes("Cache miss:"), Bun.stripANSI(output()).slice(-1800));
+      });
+      return "the initial cache write appeared in session usage without a miss or waste notice";
+    });
+
+    await runScenario("[#21144] Session sharing reports a missing temp directory and keeps the session usable", async env => {
+      const path = compactableHistory(env);
+      const missing = join(env.root, "missing-parent", "tmp");
+      env.env.TMPDIR = missing;
+      const before = readSession(path).raw;
+      await withParityTui(env, batch13TuiFlags(path), async (write, see) => {
+        await see("s9-oai/mock-model");
+        write("/share\r");
+        await see("Failed to export session: ENOENT");
+        write("/tree\r");
+        await see("Session Tree");
+        write("\x03");
+      });
+      assert(!existsSync(missing) && readSession(path).raw === before && mock.requests.length === 0, "failed sharing changed the session");
+      return "the tempfile error was visible and the editor could still open the same session tree";
+    });
+
+    await runScenario("[#21145] Forcing Radius session sharing reports missing credentials before uploading", async env => {
+      const path = compactableHistory(env);
+      const before = readSession(path).raw;
+      batch14Settings(env, { sessionShareDestination: "radius" });
+      env.env.TMPDIR = env.root;
+      await withParityTui(env, batch13TuiFlags(path), async (write, see) => {
+        await see("s9-oai/mock-model");
+        write("/share\r");
+        await see("Radius authentication is not configured");
+      });
+      assert(readSession(path).raw === before && !readdirSync(env.root).some(file => file.startsWith("pi-share-")),
+        "the failed upload changed the source or leaked an export");
+      return "the requested destination reported its own login requirement and cleaned the temporary export";
+    });
+
+    await runScenario("[#19834] Interactive compaction renders the kept transcript before the latest summary cost", async env => {
+      const path = restoredTranscript(env, [
+        user("Removed first question"), restoredAssistant("Removed first reply"),
+        user("Kept first question"), restoredAssistant("Kept first reply"),
+        user("Kept second question"), restoredAssistant("Kept second reply"),
+      ]);
+      batch14Settings(env, { notices: { compactionCosts: true } });
+      mock.setTurns([{ text: "Terminal handoff", usage: { input: 100, output: 10, total: 110 } }]);
+      await withParityTui(env, batch13TuiFlags(path), async (write, see, output) => {
+        await see("s9-oai/mock-model");
+        const offset = output().length;
+        write("/compact\r");
+        await see("110 tokens billed");
+        const screen = Bun.stripANSI(output().slice(offset));
+        assert(/Kept first question[\s\S]*Kept second reply[\s\S]*\[compaction\][\s\S]*110 tokens billed/.test(screen) &&
+          !screen.includes("Removed first question"), screen.slice(-2200));
+      });
+      const row = compactions(readSession(path).entries)[0];
+      assert(mock.requests.length === 1 && row?.firstKeptEntryId === "e3" &&
+        (row.usage as RpcRow)?.totalTokens === 110, JSON.stringify(row));
+      return "the live transcript displayed the kept turns, the fresh handoff, and its actual billed cost in order";
+    });
+
+    await runScenario("[#22108] The terminal exposes the tree search cursor only while the search can take input", async env => {
+      const path = compactableHistory(env);
+      await withParityTui(env, batch13TuiFlags(path), async (write, see, output) => {
+        await see("s9-oai/mock-model");
+        let offset = output().length;
+        write("/tree\r");
+        await see("Search tree entries...");
+        await waitUntil(() => output().slice(offset).includes("\x1b[?25h"), 2500, "visible tree cursor");
+        offset = output().length;
+        write("Earlier answer\r");
+        await see("Switch without summary");
+        const raw = output().slice(offset);
+        assert(raw.includes("\x1b[?25l") && raw.lastIndexOf("\x1b[?25l") > raw.lastIndexOf("\x1b[?25h"),
+          JSON.stringify(raw.slice(-1200)));
+        write("\r");
+        await see("Switched branch leaf to e2");
+      });
+      return "the search input showed a cursor and the following confirmation hid it";
+    });
+
+    function batch14OscLink(url: string, text: string, end = "\x1b\\") {
+      return `\x1b]8;;${url}${end}${text}\x1b]8;;${end}`;
+    }
+
+    await runScenario("[case-19544] Exported tool output renders OSC 8 links using both terminal terminators", async env => {
+      const https = batch14OscLink("https://example.com/a?b=1&c=2", "\x1b[4mdocs\x1b[24m");
+      const mail = batch14OscLink("mailto:me@example.com", "mail", "\x07");
+      const html = await exportRestoredHtml(env, historyWithTool(`see ${https}.\n${mail}`));
+      assert(html.includes('see <a href="https://example.com/a?b=1&amp;c=2"><span style="text-decoration:underline">docs</span></a>.') &&
+        html.includes('<a href="mailto:me@example.com">mail</a>'), "exported tool result lost a hyperlink or its underline");
+      return "both OSC terminators became escaped HTML anchors in the standalone transcript";
+    });
+
+    await runScenario("[case-19545] Export closes an unterminated styled hyperlink at the end of its tool-result line", async env => {
+      const html = await exportRestoredHtml(env, historyWithTool("\x1b[31mred \x1b]8;;https://example.com\x1b\\link\nNext line"));
+      const expected = '<span style="color:#800000">red </span><a href="https://example.com"><span style="color:#800000">link</span></a>';
+      assert(html.includes(expected) && html.includes('</a></div><div class="ansi-line">Next line</div>'),
+        "the hyperlink or its style crossed into the next line");
+      return "the colored text was nested correctly and the next line was outside the anchor";
+    });
+
+    await runScenario("[case-19557] HTML export and the provider use the same stored system instruction text", async env => {
+      const system = systemInstruction("Initial instructions", {
+        sections: { rules: "Keep the answer concise.", project_context: "Workspace rules." },
+      });
+      const path = restoredTranscript(env, [system, user("Question"), restoredAssistant("Answer")]);
+      const out = join(env.root, "system.html");
+      mock.setTurns([{ text: "Followed instructions" }]);
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        await sessionCommand(rpc, "export_html", { outputPath: out });
+        await settledPrompt(rpc, "Continue");
+      });
+      assert(mock.requests.length === 1, JSON.stringify(mock.requests.length));
+      const text = providerSystemMessages(mock.requests[0]).map(row => String(row.content)).join("\n");
+      const html = readFileSync(out, "utf8").replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "");
+      const expected = /Initial instructions[\s\S]*Keep the answer concise\.[\s\S]*Workspace rules\./;
+      assert(expected.test(text) && expected.test(html.match(/<article class="msg system"[\s\S]*?<\/article>/)?.[0] ?? ""), JSON.stringify(text));
+      return "the generated transcript and the provider request used the same instruction content and section order";
+    });
+
+    await runScenario("[case-22016] A saved bash tool result references the full spill file when only line count is exceeded", async env => {
+      const path = restoredTranscript(env, []);
+      mock.setTurns([{ toolCalls: [{ id: "line-limit", name: "bash", arguments: { command: "seq 3000" } }] }, { text: "Done" }]);
+      let fullPath: string | undefined;
+      try {
+        await withStoreRpc(env, ["--session", path, "--tools", "bash"], async rpc => {
+          await settledPrompt(rpc, "Run a line-heavy command");
+          const event = rpc.transcript.find(row => row.type === "tool_execution_end" && row.toolCallId === "line-limit");
+          const result = event?.result as RpcRow;
+          const details = result?.details as RpcRow;
+          const truncation = details?.truncation as RpcRow;
+          const tool = entriesOfRole(readSession(path).entries, "toolResult")[0];
+          const text = contentText((tool?.message as RpcRow)?.content);
+          fullPath = text.match(/Full output: (\/tmp\/pi-bash-[a-z0-9]+\.log)\]/)?.[1];
+          assert(fullPath && mock.requests.length === 2 && details?.fullOutputPath === fullPath &&
+            truncation?.truncated === true && truncation.truncatedBy === "lines" && text.includes("Showing lines 1001-3000 of 3000"),
+            JSON.stringify({ details, summary: text.slice(-200) }));
+          assert(readFileSync(fullPath, "utf8") === Array.from({ length: 3000 }, (_, i) => String(i + 1)).join("\n") + "\n",
+            "the spill file omitted part of the shell output");
+        });
+      } finally {
+        if (fullPath) rmSync(fullPath, { force: true });
+      }
+      return "both the live tool event and stored result pointed to the full output before cleanup";
+    });
+
+    function batch14ResumeReports(output: string) {
+      return [...output.matchAll(/\x1b\]7577;([^\x1b]*?)\x1b\\/g)].map(match => {
+        const fields = new Map(match[1].split(":").map(field => {
+          const eq = field.indexOf("=");
+          return [field.slice(0, eq), field.slice(eq + 1)];
+        }));
+        const decode = (value: string) => Buffer.from(value, "base64").toString("utf8");
+        return { argv: fields.get("argv")?.split(",").map(decode), cwd: fields.has("cwd") ? decode(fields.get("cwd")!) : undefined,
+          clear: fields.get("clear") === "1" };
+      });
+    }
+
+    await runScenario("[#19742] A terminal resume report keeps the caller's resource flags in their original form", async env => {
+      const path = compactableHistory(env);
+      env.env.OSC7577_TOKEN = "local-resume-test";
+      const extension = fixture(env.cwd, "resume.mjs", "export default () => {};");
+      const flags = ["-t", "read", "-e", "./resume.mjs"];
+      await withParityTui(env, ["--session", path, ...flags], async (_write, see, output) => {
+        await see("s9-oai/mock-model");
+        const report = batch14ResumeReports(output()).find(row => row.argv);
+        assert(report?.cwd === env.cwd && Bun.deepEquals(report.argv?.slice(1), ["--session", path, ...flags]) &&
+          existsSync(extension), JSON.stringify(report));
+      });
+      return "the reported resume argv retained the typed flag spellings and resolved them from the recorded cwd";
+    });
+
+    await runScenario("[#19741] A live in-memory conversation has no terminal resume command even after a completed turn", async env => {
+      env.env.OSC7577_TOKEN = "local-resume-test";
+      mock.setTurns([{ text: ["Memory reply"] }]);
+      const output = await withParityTui(env, ["--no-session", ...cliArgs("s9-oai", "mock-model", noTools())], async (write, see, capture) => {
+        await see("s9-oai/mock-model");
+        write("Temporary turn\r");
+        await see("Memory reply");
+        return capture;
+      });
+      assert(mock.requests.length === 1 && jsonlFiles(env).length === 0 &&
+        batch14ResumeReports(output()).every(row => row.argv === undefined) && !Bun.stripANSI(output()).includes("To resume this session"),
+        "an in-memory turn produced a persisted resume action");
+      return "the real provider answered but the terminal and the filesystem exposed no resume destination";
+    });
+
+    await runScenario("[#19737] A session file outside the lookup directory remains resumable by its absolute path", async env => {
+      const path = batch13SessionFile(env, join(env.root, "other-storage"), "outside", "External transcript");
+      env.env.OSC7577_TOKEN = "local-resume-test";
+      const external = await withParityTui(env, ["--session", path, "--session-dir", env.sessionsDir], async (_write, see, output) => {
+        await see("External transcript");
+        const report = batch14ResumeReports(output()).find(row => row.argv);
+        assert(report?.cwd === env.cwd && Bun.deepEquals(report.argv?.slice(1), ["--session", path]), JSON.stringify(report));
+        return report.argv!.slice(1);
+      });
+      await withStoreRpc(env, [...external, "--session-dir", env.sessionsDir], async rpc => {
+        assert((await sessionCommand(rpc, "get_state")).sessionFile === path, "resume argument used the session search directory");
+        assert((await conversation(rpc)).some(row => contentText(row.content) === "External transcript"), "external content was not restored");
+      });
+      return "the advertised absolute path reopened the original transcript from outside the search directory";
+    });
+
+    await runScenario("[#19269] A persisted cache miss reports both idle expiration and the rebilled amount", async env => {
+      const missed = batch14CachedReply("Late miss", 0, 110_000, 600_000);
+      const history = [batch14CacheStart, batch14CacheHit, missed];
+      await batch14CacheWaste(env, history, 1, 105_000, 0.36225);
+      const path = restoredTranscript(env, history);
+      await withParityTui(env, batch13TuiFlags(path), async (_write, see) => {
+        await see("Cache miss: 105k tokens re-billed (idle > 5m)");
+      });
+      return "the nine-minute gap was diagnosed as idle expiration and charged exactly the missed prefix";
+    });
+
+    await runScenario("[#19273] A healthy response after an earlier miss leaves the stored cache waste unchanged", async env => {
+      const previous = [batch14CacheStart, batch14CacheHit, batch14CacheMiss];
+      const healthy = batch14CachedReply("Healthy response", 110_000, 2000, 180_000);
+      await batch14CacheWaste(env, previous, 1, 105_000, 0.36225);
+      await batch14CacheWaste(env, [...previous, healthy], 1, 105_000, 0.36225);
+      return "the fully cached response did not add a miss to a transcript that already recorded one";
+    });
+
+    await runScenario("[#18983] An error response compacts only when the last successful usage put the session over its threshold", async env => {
+      for (const [usage, compact] of [[100, false], [112_000, true]] as const) {
+        const path = restoredTranscript(env, [user("Earlier question"), restoredAssistant("Prior successful response", usage, 1)]);
+        const start = mock.requests.length;
+        mock.setTurns([nonRetryableFailure, ...(compact ? [{ text: "Last successful usage handoff" }] : [])]);
+        await withStoreRpc(env, ["--session", path], async rpc => {
+          await settledPrompt(rpc, "Current question " + "x".repeat(80_000));
+          const starts = rpc.transcript.filter(row => row.type === "compaction_start");
+          assert(starts.length === Number(compact) && (!compact || starts[0].reason === "threshold"), JSON.stringify(starts));
+        });
+        const rows = readSession(path).entries;
+        const results = compactions(rows);
+        const latest = entriesOfRole(rows, "assistant").at(-1)?.message as RpcRow;
+        assert(latest?.stopReason === "error" && results.length === Number(compact) &&
+          (!compact || results[0].summary === "Last successful usage handoff") && mock.requests.length - start === 1 + Number(compact),
+          JSON.stringify({ usage, latest, results }));
+      }
+      return "the same terminal provider error produced a saved handoff only with above-threshold prior usage";
+    });
+
+    await runScenario("[#19011] A transient retry preserves an existing session's history and reopens with the successful response", async env => {
+      const path = compactableHistory(env);
+      const original = readSession(path).raw;
+      mock.setTurns([retryableFailure, { text: "Recovered reply" }]);
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        await settledPrompt(rpc, "Retry this question");
+        const starts = rpc.transcript.filter(row => row.type === "auto_retry_start");
+        const ends = rpc.transcript.filter(row => row.type === "auto_retry_end");
+        assert(starts.length === 1 && starts[0].attempt === 1 && ends.length === 1 && ends[0].success === true &&
+          (await sessionCommand(rpc, "get_state")).isStreaming === false, JSON.stringify({ starts, ends }));
+      });
+      const saved = readSession(path);
+      assert(mock.requests.length === 2 && mock.requests.every(req => Bun.deepEquals(requestUserTexts(req),
+        ["Earlier question", "Recent question", "Retry this question"])) && saved.raw.startsWith(original),
+        "retry did not share the saved user prefix");
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        assert(entryMessageText((await savedRows(rpc)).at(-1)!) === "Recovered reply", "recovering response did not survive reopening");
+      });
+      return "the retry reused the original branch and persisted the successful response through restart";
+    }, { settingsObj: liveRetries });
+
+    await runScenario("[#19012] Exhausting a session retry budget leaves the transcript available for a subsequent run", async env => {
+      const path = compactableHistory(env);
+      mock.setTurns([retryableFailure, retryableFailure, retryableFailure]);
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        await settledPrompt(rpc, "Request that exhausts retries");
+        const signals = rpc.transcript.filter(row => row.type === "auto_retry_start" || row.type === "auto_retry_end");
+        assert(Bun.deepEquals(signals.map(row => [row.type, row.attempt, row.success]), [
+          ["auto_retry_start", 1, undefined], ["auto_retry_start", 2, undefined], ["auto_retry_end", 2, false],
+        ]) && (await sessionCommand(rpc, "get_state")).isStreaming === false && mock.requests.length === 3, JSON.stringify(signals));
+      });
+      mock.setTurns([{ text: "Recovered in a new turn" }]);
+      await withStoreRpc(env, ["--session", path], rpc => settledPrompt(rpc, "Continue after reopening"));
+      const rows = readSession(path).entries;
+      assert(mock.requests.length === 4 && entriesOfRole(rows, "user").filter(row =>
+        entryMessageText(row) === "Request that exhausts retries").length === 1 &&
+        entryMessageText(rows.at(-1)!) === "Recovered in a new turn", "the retry exhaustion left an unusable transcript");
+      return "the configured budget ended in one terminal failure and a new process could continue the recorded session";
+    }, { settingsObj: { retry: { enabled: true, maxRetries: 2, baseDelayMs: 1, provider: { maxRetries: 0 } } } });
+
+    await runScenario("[#19014] Delayed assistant message_end hooks do not settle a retried prompt early", async env => {
+      const path = compactableHistory(env);
+      const observed = join(env.root, "assistant-end");
+      const ext = fixture(env.root, "delayed-message-end.mjs", `
+        import { appendFileSync } from "node:fs";
+        export default pi => pi.on("message_end", async event => {
+          if (event.message.role !== "assistant") return;
+          await new Promise(resolve => setTimeout(resolve, 40));
+          appendFileSync(${JSON.stringify(observed)}, event.message.stopReason + "\\n");
+        });
+      `);
+      mock.setTurns([retryableFailure, { text: "Recovered after hooks" }]);
+      await withStoreRpc(env, ["--session", path, "--extension", ext], async rpc => {
+        await settledPrompt(rpc, "Retry with delayed hooks");
+        assert(mock.requests.length === 2 && readFileSync(observed, "utf8").trimEnd().endsWith("stop") &&
+          (await sessionCommand(rpc, "get_state")).isStreaming === false &&
+          rpc.transcript.filter(row => row.type === "agent_settled").length === 1, JSON.stringify(rpc.transcript.slice(-6)));
+      });
+      assert(entryMessageText(readSession(path).entries.at(-1)!) === "Recovered after hooks", "recovery was not saved");
+      return "the delayed extension finished on the successful retry before the prompt settled";
+    }, { settingsObj: liveRetries });
+
+    await runScenario("[#19399] Automatic compaction counts context-visible custom messages toward the keep budget", async env => {
+      for (const [length, compact] of [[4000, false], [90_000, true]] as const) {
+        const message = "Custom workspace context " + "x".repeat(length);
+        const path = restoredTranscript(env, [
+          user("Old question"), restoredAssistant("Old answer"),
+          { type: "custom_message", customType: "workspace", content: message, display: true },
+        ]);
+        const start = mock.requests.length;
+        mock.setTurns([{ text: "Recent answer", usage: { input: 115_000, output: 1 } },
+          ...(compact ? [{ text: "Custom boundary handoff" }] : [])]);
+        await withStoreRpc(env, ["--session", path], async rpc => {
+          await settledPrompt(rpc, "Latest question");
+          const summaries = compactions(await savedRows(rpc));
+          assert(summaries.length === Number(compact) && (!compact || summaries[0].firstKeptEntryId === "e3") &&
+            (await conversation(rpc)).some(row => contentText(row.content) === message), JSON.stringify(summaries));
+        });
+        const requests = mock.requests.slice(start);
+        assert(requests.length === 1 + Number(compact) && requestMessagesJson(requests[0]).includes("Custom workspace context") &&
+          (!compact || !requestMessagesJson(requests[1]).includes("Custom workspace context")), JSON.stringify({ length, count: requests.length }));
+      }
+      return "the larger custom entry caused a cut at its own ID and stayed in the retained context";
+    });
+
+    await runScenario("[#19400] Compaction keeps a tool call with its oversized trailing result at the latest valid cut", async env => {
+      const large = "Large tool result " + "x".repeat(8000);
+      const exchange = historyWithTool(large);
+      const path = restoredTranscript(env, [user("Old history"), restoredAssistant("Old answer"), ...exchange]);
+      mock.setTurns([{ text: "Summarized earlier context" }]);
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        await sessionCommand(rpc, "compact", { keepTail: 1 });
+        const records = await savedRows(rpc);
+        const summary = compactions(records)[0];
+        assert(summary?.firstKeptEntryId === "e4" && summary.summary === "Summarized earlier context", JSON.stringify(summary));
+        const messages = await conversation(rpc);
+        assert(messages.some(row => row.role === "assistant" && (row.content as RpcRow[]).some(block => block.type === "toolCall")) &&
+          messages.some(row => row.role === "toolResult" && contentText(row.content).includes(large)), JSON.stringify(messages.map(row => row.role)));
+      });
+      assert(mock.requests.length === 1, JSON.stringify(mock.requests.length));
+      const transcript = requestUserTexts(mock.requests[0]).join("\n");
+      assert(/Old history[\s\S]*Old answer/.test(transcript) && transcript.includes(entryMessageText(exchange[0])) &&
+        !transcript.includes("Large tool result"), transcript);
+      return "the keep point moved back to the assistant tool call, leaving the full pair out of the summary input";
+    });
+
+    // Live E2E Batch 15: saved session boundaries, tree projections, and compaction.
+    await runScenario("[#20977] A missing stored cwd stops noninteractive resume before dispatch", async env => {
+      const missing = join(env.root, "missing-project");
+      const path = batch13SessionFile(env, env.sessionsDir, "missing-cwd", "Prior question", { cwd: missing });
+      const before = readSession(path).raw;
+      const result = await batchCommand(env, [...sessionArgs(path), "--print", "Continue"]);
+      assert(result.code !== 0 && result.signal === null && result.stderr.includes("Stored session working directory does not exist") &&
+        result.stderr.includes(missing) && result.stderr.includes(path) && result.stderr.includes(env.cwd), JSON.stringify(result));
+      assert(mock.requests.length === 0 && readSession(path).raw === before, "startup used the invalid session");
+      return "startup reported the missing directory, session file and fallback cwd before contacting the model";
+    });
+
+    await runScenario("[#21006] Invalid explicit session IDs are rejected before a transcript is created", async env => {
+      for (const id of ["", "-abc", "abc-", "_abc", "abc_", ".abc", "abc.", "abc/def", "abc\\def", "abc def"]) {
+        const result = await batchCommand(env, [...COMMON_FLAGS, "--session-dir", env.sessionsDir, "--session-id", id, "--print", "hello"]);
+        assert(result.code !== 0 && result.signal === null && /Session id must be non-empty, contain only alphanumeric characters/i.test(result.stderr), JSON.stringify(result));
+      }
+      assert(jsonlFiles(env).length === 0 && mock.requests.length === 0, "invalid identifier reached the session writer or provider");
+      return "empty and path-like identifiers were rejected at startup";
+    });
+
+    async function batch15Replacement(env: IsolatedEnv, command: string, reason: string) {
+      const note = fixture(env.root, "start-once.mjs", `
+        export default pi => {
+          let sequence = 0;
+          pi.on("session_start", event => pi.appendEntry("start-marker", { marker: event.reason + ":" + sequence++ }));
+        };
+      `);
+      const source = compactableHistory(env);
+      const rpc = new RpcClient(bin, [...COMMON_FLAGS.filter(flag => flag !== "--no-extensions"),
+        "--mode", "rpc", "--session", source, "--session-dir", env.sessionsDir, "--extension", note], env);
+      try {
+        await sessionCommand(rpc, "get_state");
+        const offset = rpc.transcript.length;
+        const fields = command === "switch_session"
+          ? { sessionPath: batch13SessionFile(env, env.sessionsDir, "replacement", "Resumed prompt") }
+          : command === "fork" ? { entryId: "e3" } : {};
+        await sessionCommand(rpc, command, fields);
+        const stream = rpc.transcript.slice(offset).filter(row => row.type === "entry_appended").map(row => row.entry as RpcRow);
+        const marks = (rows: RpcRow[]) => rows.filter(row => row.customType === "start-marker").map(row => (row.data as RpcRow).marker);
+        assert(Bun.deepEquals(marks(stream), [reason + ":1"]), JSON.stringify(stream));
+        const saved = marks(await savedRows(rpc));
+        assert(saved.filter(mark => mark !== "startup:0").length === 1 && saved.includes(reason + ":1"), JSON.stringify(saved));
+      } finally {
+        assert(await rpc.closeWithEscalation() === 0, rpc.stderr);
+      }
+    }
+
+    await runScenario("[#21576] RPC new_session runs session_start exactly once and streams its appended entry", async env => {
+      await batch15Replacement(env, "new_session", "new");
+      return "the new transcript and its RPC stream each received one extension marker";
+    });
+
+    await runScenario("[#21577] RPC switch_session runs session_start exactly once after opening the destination", async env => {
+      await batch15Replacement(env, "switch_session", "resume");
+      return "the resumed transcript and its RPC stream each received one extension marker";
+    });
+
+    await runScenario("[#21578] RPC fork runs session_start exactly once and streams its appended entry", async env => {
+      await batch15Replacement(env, "fork", "fork");
+      return "the forked transcript and its RPC stream each received one extension marker";
+    });
+
+    await runScenario("[#21579] RPC clone runs session_start exactly once and streams its appended entry", async env => {
+      await batch15Replacement(env, "clone", "fork");
+      return "the cloned transcript and its RPC stream each received one extension marker";
+    });
+
+    await runScenario("[#21653] An RPC rename delivers session_info_changed to an extension", async env => {
+      const note = fixture(env.root, "renamed.mjs", `
+        import { appendFileSync } from "node:fs";
+        export default pi => pi.on("session_info_changed", event => {
+          appendFileSync(${JSON.stringify(join(env.root, "seen.jsonl"))}, JSON.stringify(event) + "\\n");
+        });
+      `);
+      const path = compactableHistory(env);
+      const marked = await withStoreRpc(env, ["--session", path, "--extension", note], async rpc => {
+        await sessionCommand(rpc, "set_session_name", { name: "Renamed session" });
+        return rpc.waitFor(row => row.type === "session_info_changed", "rename event");
+      });
+      const events = parseJsonLines(readFileSync(join(env.root, "seen.jsonl"), "utf8"));
+      assert(Bun.deepEquals(events, [marked]) && readSession(path).entries.at(-1)?.name === "Renamed session",
+        JSON.stringify({ events, marked }));
+      return "the extension observed the same rename event as the RPC client";
+    });
+
+    await runScenario("[#21695] Extension-supplied session names cannot contain line breaks", async env => {
+      const note = fixture(env.root, "name.mjs", `
+        export default pi => pi.on("session_start", () => pi.setSessionName("Hello\\nWorld\\r\\nTest"));
+      `);
+      const path = compactableHistory(env);
+      await withStoreRpc(env, ["--session", path, "--extension", note], async rpc => {
+        const state = await sessionCommand(rpc, "get_state");
+        assert(typeof state.sessionName === "string" && /^Hello ?World ?Test$/.test(state.sessionName), JSON.stringify(state));
+      });
+      const saved = readSession(path).entries.at(-1)!;
+      assert(saved.type === "session_info" && typeof saved.name === "string" && /^Hello ?World ?Test$/.test(saved.name), JSON.stringify(saved));
+      return "both the live name and its JSONL metadata stayed on one line";
+    });
+
+    await runScenario("[#21615] Sibling navigation prepares only the abandoned branch for summarization", async env => {
+      for (const target of ["SiblingQuestion", "SiblingReply"]) {
+        const path = restoredTranscript(env, [
+          user("SharedQuestion"), restoredAssistant("SharedReply"), user("SiblingQuestion"), restoredAssistant("SiblingReply"),
+          { ...user("AbandonedQuestion"), parentId: "e2" }, restoredAssistant("AbandonedReply"),
+        ]);
+        const recorded = join(env.root, "tree.json");
+        const log = fixture(env.root, "tree-observer.mjs", `
+          import { writeFileSync } from "node:fs";
+          export default pi => pi.on("session_before_tree", event => {
+            writeFileSync(${JSON.stringify(recorded)}, JSON.stringify(event.preparation));
+          });
+        `);
+        mock.setTurns([{ text: treeHandoff }]);
+        await withParityTui(env, [...batch13TuiFlags(path), "--extension", log], async (write, see) => {
+          await openSummaryChoice(write, see, target);
+          write("\x1b[B\r");
+          await see("Switched branch leaf to " + (target === "SiblingReply" ? "e4" : "e3"));
+          if (target === "SiblingQuestion") write("\x15");
+        });
+        const preparation = JSON.parse(readFileSync(recorded, "utf8"));
+        const summaries = branchSummaryRows(path);
+        assert(preparation.commonAncestorId === "e2" && Bun.deepEquals(preparation.entriesToSummarize.map((row: RpcRow) => row.id), ["e5", "e6"]) &&
+          summaries.length === 1 && summaries[0].fromId === "e6" && summaries[0].parentId === (target === "SiblingReply" ? "e4" : "e2") &&
+          summaries[0].summary === treeHandoff, JSON.stringify({ preparation, summaries }));
+      }
+      assert(mock.requests.length === 2, JSON.stringify(mock.requests.length));
+      return "the preflight hook reported the same abandoned suffix and common ancestor for both sibling targets";
+    });
+
+    await runScenario("[#19374] A split compaction keeps its old checkpoint without requesting an empty history summary", async env => {
+      const path = batch14SplitHistory(env, "previous checkpoint");
+      mock.setTurns([{ text: "Turn prefix handoff" }]);
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        await sessionCommand(rpc, "compact", { keepTail: 1 });
+        const [, row] = compactions(await savedRows(rpc));
+        assert(row?.firstKeptEntryId === "e3" && row.summary.includes("previous checkpoint") && row.summary.includes("Turn prefix handoff"),
+          JSON.stringify(row));
+      });
+      const wire = requestUserTexts(mock.requests[0]).join("\n");
+      assert(mock.requests.length === 1 && wire.includes("# Conversation\n[User]: Split turn question") &&
+        wire.includes("# Instructions\nThe messages above are earlier context from an ongoing conversation"), wire);
+      return "the single call summarized the current turn's prefix and carried forward the prior summary";
+    });
+
+    await runScenario("[#19384] Both split-turn summaries contribute to recorded compaction usage", async env => {
+      const path = compactableHistory(env);
+      mock.setTurns([
+        { text: "History handoff", usage: { input: 10, output: 4, total: 14 } },
+        { text: "Current turn handoff", usage: { input: 20, output: 6, total: 26 } },
+      ]);
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        await sessionCommand(rpc, "compact", { keepTail: 1 });
+        const [row] = compactions(await savedRows(rpc));
+        const usage = row?.usage as RpcRow;
+        assert(row?.firstKeptEntryId === "e4" && row.summary.includes("History handoff") && row.summary.includes("Current turn handoff") &&
+          usage?.input === 30 && usage.output === 10 && usage.totalTokens === 40, JSON.stringify(row));
+      });
+      assert(mock.requests.length === 2 && requestMessagesJson(mock.requests[0]).includes("Earlier question") &&
+        requestMessagesJson(mock.requests[1]).includes("Recent question"), JSON.stringify(mock.requests.map(requestUserTexts)));
+      return "the stored handoff combined the text and billed tokens of two distinct provider calls";
+    });
+
+    await runScenario("[#19398] An assistant cut point splits a turn between its question and answer", async env => {
+      const path = batch14SplitHistory(env);
+      mock.setTurns([{ text: "Question prefix handoff" }]);
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        await sessionCommand(rpc, "compact", { keepTail: 1 });
+        const [row] = compactions(await savedRows(rpc));
+        assert(row?.firstKeptEntryId === "e2" && row.summary.includes("Question prefix handoff"), JSON.stringify(row));
+        const context = await conversation(rpc);
+        assert(transcriptTexts(context).at(-1)?.[1] === "Kept assistant suffix", JSON.stringify(context));
+      });
+      const wire = requestMessagesJson(mock.requests[0]);
+      assert(mock.requests.length === 1 && wire.includes("Split turn question") && !wire.includes("Kept assistant suffix"), wire);
+      return "the prefix request summarized the user question while the actual assistant row was retained";
+    });
+
+    await runScenario("[#21385] RPC compact rejects an empty model selection", async env => {
+      writeFileSync(env.modelsJsonPath, JSON.stringify({ providers: {} }));
+      writeFileSync(join(env.agentDir, "auth.json"), "{}");
+      const path = compactableHistory(env);
+      const before = readSession(path).raw;
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        await rejectedSessionCommand(rpc, "compact", {}, /No model selected/i);
+      });
+      assert(mock.requests.length === 0 && readSession(path).raw === before, "missing model changed the transcript");
+      return "the error returned on the RPC command and no summary was attempted";
+    });
+
+    await runScenario("[#21386] RPC compact reports missing auth for the selected provider", async env => {
+      const models = defaultModelsConfig(mock.origin);
+      delete models.providers["s9-oai"].apiKey;
+      writeFileSync(env.modelsJsonPath, JSON.stringify(models));
+      writeFileSync(join(env.agentDir, "auth.json"), "{}");
+      const path = compactableHistory(env);
+      const before = readSession(path).raw;
+      await withStoreRpc(env, ["--session", path, "--provider", "s9-oai", "--model", "mock-model"], async rpc => {
+        await rejectedSessionCommand(rpc, "compact", {}, /No API key found for s9-oai/i);
+      });
+      assert(mock.requests.length === 0 && readSession(path).raw === before, "unauthenticated compaction changed the transcript");
+      return "the command reported the configured provider without writing a partial handoff";
+    });
+
+
+    await runScenario("[#21814] A live response blocks tree navigation before the active leaf can change", async env => {
+      const path = compactableHistory(env);
+      const gate = makeGate();
+      mock.setTurns([{ text: "Held reply", hold: gate.hold }]);
+      await withParityTui(env, batch13TuiFlags(path), async (write, see, output) => {
+        await see("s9-oai/mock-model");
+        try {
+          write("New question\r");
+          await waitUntil(() => mock.requests.length === 1 && entryMessageText(readSession(path).entries.at(-1)!) === "New question",
+            4000, "active turn persisted");
+          const before = readSession(path).raw;
+          const offset = output().length;
+          write("/tree\r");
+          await see("Wait for the current response to finish before navigating the session tree.");
+          assert(!output().slice(offset).includes("Search tree entries...") && readSession(path).raw === before,
+            "navigation changed the active transcript");
+        } finally {
+          gate.release();
+        }
+        await waitUntil(() => entryMessageText(readSession(path).entries.at(-1)!) === "Held reply", 4000, "answer persisted");
+      });
+      const rows = readSession(path).entries;
+      assert(mock.requests.length === 1 && rows.at(-1)?.parentId === rows.at(-2)?.id && entryMessageText(rows.at(-2)!) === "New question",
+        JSON.stringify(rows.slice(-2)));
+      return "the rejected navigation left the held reply attached to its own user turn";
+    });
+
+    await runScenario("[#19838] Esc aborts an interactive response and settles the saved turn", async env => {
+      const path = compactableHistory(env);
+      const gate = makeGate();
+      mock.setTurns([{ text: ["Partial", " should not arrive"], hold: gate.hold }, { text: "After the abort" }]);
+      await withParityTui(env, batch13TuiFlags(path), async (write, see) => {
+        await see("s9-oai/mock-model");
+        try {
+          write("Interrupt this\r");
+          await see("Partial");
+          write("\x1b");
+          await waitUntil(() => (readSession(path).entries.at(-1)?.message as RpcRow)?.stopReason === "aborted",
+            4000, "aborted assistant row");
+        } finally {
+          gate.release();
+        }
+        write("Try again\r");
+        await waitUntil(() => entryMessageText(readSession(path).entries.at(-1)!) === "After the abort", 4000, "subsequent response");
+      });
+      const rows = readSession(path).entries;
+      const stopped = rows.find(row => (row.message as RpcRow | undefined)?.stopReason === "aborted");
+      assert(stopped && entryMessageText(stopped).includes("Partial") && !entryMessageText(stopped).includes("should not arrive") &&
+        mock.requests.length === 2, JSON.stringify(stopped));
+      return "the editor abort interrupted its live response and a later prompt completed";
+    });
+
+
+    await runScenario("[#21313] A custom message and live tool exchange persist in conversation order", async env => {
+      const extension = fixture(env.root, "custom-before-prompt.mjs", `
+        export default pi => {
+          pi.on("session_start", () => pi.sendMessage({ customType: "note", content: "Custom before turn", display: true }));
+          pi.registerTool({
+            name: "echo", label: "Echo", description: "Echo text",
+            parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+            execute: async (_id, args) => ({ content: [{ type: "text", text: "echo:" + args.text }], details: args }),
+          });
+        };
+      `);
+      const path = restoredTranscript(env, []);
+      mock.setTurns([{ toolCalls: [{ id: "echo-one", name: "echo", arguments: { text: "hello" } }] }, { text: "done" }]);
+      await withStoreRpc(env, ["--session", path, "--extension", extension], async rpc => {
+        await settledPrompt(rpc, "start");
+        const rows = await savedRows(rpc);
+        assert(Bun.deepEquals(rows.map(row => row.type), ["custom_message", "message", "message", "message", "message", "message"]) &&
+          rows[0].customType === "note", JSON.stringify(rows.map(row => [row.type, entryRole(row)])));
+        const roles = rows.map(row => row.type === "custom_message" ? "custom" : entryRole(row));
+        assert(Bun.deepEquals(roles, ["custom", "system", "user", "assistant", "toolResult", "assistant"]) &&
+          contentText((rows[4].message as RpcRow).content) === "echo:hello", JSON.stringify(roles));
+      });
+      const wire = requestMessagesJson(mock.requests[1]);
+      assert(mock.requests.length === 2 && /Custom before turn[\s\S]*start[\s\S]*echo:hello/.test(wire), wire);
+      return "the durable rows and tool continuation both preserved the order of custom context and the result";
+    });
+
+
+
+
+
+
+
+
+    await runScenario("[#21893] A completed live prompt persists both user and assistant entries", async env => {
+      mock.setTurns([{ text: "persisted" }]);
+      const path = await withStoreRpc(env, ["--session-dir", env.sessionsDir], async rpc => {
+        await settledPrompt(rpc, "hi");
+        const state = await sessionCommand(rpc, "get_state");
+        assert(typeof state.sessionFile === "string", JSON.stringify(state));
+        return state.sessionFile;
+      });
+      const entries = readSession(path).entries;
+      const userRow = entries.find(row => entryRole(row) === "user");
+      const answerRow = entries.find(row => entryRole(row) === "assistant");
+      assert(userRow && answerRow && entryMessageText(userRow) === "hi" && entryMessageText(answerRow) === "persisted" &&
+        answerRow.parentId === userRow.id && mock.requests.length === 1, JSON.stringify(entries));
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        assertConversation(await conversation(rpc), [["user", "hi"], ["assistant", "persisted"]]);
+      });
+      return "the linked JSONL rows survived closing and reopening the compiled process";
+    });
+
+
+    await runScenario("[#20890] Explicit RPC steering and follow-up acknowledge transformed text in their queues", async env => {
+      const extension = fixture(env.root, "queue-input.mjs", `
+        export default pi => pi.on("input", event => {
+          if (event.text === "A") return { action: "transform", text: "B" };
+        });
+      `);
+      for (const command of ["steer", "follow_up"]) {
+        await withStoreRpc(env, ["--no-session", "--extension", extension], async rpc => {
+          const reply = await sessionCommand(rpc, command, { message: "A" });
+          const update = await rpc.waitFor(row => row.type === "queue_update", "transformed queue", 2500);
+          assert(reply.disposition === "queued" && Bun.deepEquals(update.steering, command === "steer" ? ["B"] : []) &&
+            Bun.deepEquals(update.followUp, command === "follow_up" ? ["B"] : []), JSON.stringify({ reply, update }));
+        });
+      }
+      assert(mock.requests.length === 0, "submitting to an idle queue contacted the model");
+      return "both idle commands queued the transformed text in the corresponding list";
+    });
+
+    await runScenario("[#21661] A signaled interactive shutdown emits no terminal resume hint", async env => {
+      const path = compactableHistory(env);
+      const before = readSession(path).raw;
+      const log = join(env.root, "shutdown.jsonl");
+      const ext = fixture(env.root, "shutdown.mjs", `
+        import { appendFileSync } from "node:fs";
+        export default pi => pi.on("session_shutdown", event => appendFileSync(${JSON.stringify(log)}, JSON.stringify(event) + "\\n"));
+      `);
+      let output = "";
+      const decoder = new TextDecoder();
+      const child = Bun.spawn([bin, ...batch13TuiFlags(path), "--extension", ext, "--mode", "tui", "--offline"], {
+        cwd: env.cwd, env: env.env,
+        terminal: { cols: 110, rows: 32, data(_, bytes) { output += decoder.decode(bytes, { stream: true }); } },
+      });
+      try {
+        await waitUntil(() => output.includes("s9-oai/mock-model"), 4000, "interactive session");
+        child.kill("SIGTERM");
+        await waitUntil(() => child.exitCode !== null || child.signalCode !== null, 5000, "signal shutdown");
+        assert(child.signalCode === null && existsSync(log) && parseJsonLines(readFileSync(log, "utf8")).length === 1 &&
+          !Bun.stripANSI(output).includes("To resume this session:") && readSession(path).raw === before, JSON.stringify({ code: child.exitCode, signal: child.signalCode }));
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+        await child.exited;
+        child.terminal.close();
+      }
+      return "the signal allowed exactly one extension cleanup and produced no resume text";
+    });
+
+    await runScenario("[#21801] A context hook slicing from the summary keeps the request prompt and tool loadout", async env => {
+      const log = join(env.root, "context.json");
+      const ext = fixture(env.root, "slice-context.mjs", `
+        import { writeFileSync } from "node:fs";
+        export default pi => pi.on("context", event => {
+          writeFileSync(${JSON.stringify(log)}, JSON.stringify(event.messages));
+          const start = event.messages.findIndex(message => JSON.stringify(message.content).includes("[Compaction Summary]"));
+          if (start >= 0) return { messages: event.messages.slice(start) };
+        });
+      `);
+      const path = restoredTranscript(env, [
+        systemInstruction("Saved prompt"), user("Earlier request"), restoredAssistant("Earlier reply"),
+        user("Kept question"), restoredAssistant("Kept reply"), savedCompaction("Saved summary", "e4"),
+      ]);
+      mock.setTurns([{ text: "Continued" }]);
+      await withStoreRpc(env, ["--session", path, "--extension", ext, "--tools", "read,grep"], rpc => settledPrompt(rpc, "third"));
+      const seen = JSON.parse(readFileSync(log, "utf8")) as RpcRow[];
+      const system = providerSystemMessages(mock.requests[0]);
+      assert(seen.some(row => contentText(row.content).includes("[Compaction Summary]\nSaved summary")) && !seen.some(row => row.role === "system") &&
+        mock.requests.length === 1 && system.length === 1 && String(system[0].content).includes("Saved prompt") &&
+        Bun.deepEquals(providerToolNames(mock.requests[0]), ["grep", "read"]), JSON.stringify({ roles: seen.map(row => row.role), system }));
+      return "the hook received conversation context while the provider retained its original system prompt and tools";
+    });
+
+    await runScenario("[#19268] Replaying a cache miss attaches its usage notice to the correct assistant", async env => {
+      const path = restoredTranscript(env, [
+        user("First request"), batch14CacheStart,
+        user("Cached request"), batch14CacheHit,
+        user("Missed request"), batch14CacheMiss,
+      ]);
+      await withParityTui(env, batch13TuiFlags(path), async (_write, see, output) => {
+        await see("105k tokens re-billed");
+        const transcript = Bun.stripANSI(output());
+        assert(/First reply[\s\S]*Cached reply[\s\S]*Third reply[\s\S]*105k tokens re-billed/.test(transcript) &&
+          (transcript.match(/Cache miss:/g) ?? []).length === 1, transcript);
+      });
+      return "only the assistant from the full miss was followed by a rebilled-prefix notice";
+    });
+
+
+    await runScenario("[#19372] Split summarization uses fresh routing sessions with prompt caching disabled", async env => {
+      const provider = defaultModelsConfig(mock.origin).providers["s9-oai"];
+      const models = provider.models.map(model => ({
+        ...model, compat: { promptCacheKeyMode: "enabled", supportsLongCacheRetention: true },
+      }));
+      writeFileSync(env.modelsJsonPath, JSON.stringify({ providers: { opencode: { ...provider, models } } }));
+      env.env.PI_CACHE_RETENTION = "long";
+      const path = compactableHistory(env);
+      mock.setTurns([{ text: "First summary" }, { text: "Second summary" }]);
+      await withStoreRpc(env, ["--session", path, "--provider", "opencode", "--model", "mock-model"], async rpc => {
+        await sessionCommand(rpc, "compact", { keepTail: 1 });
+      });
+      const ids = mock.requests.map(request => request.headers["x-opencode-session"]);
+      assert(ids.length === 2 && ids.every(id => typeof id === "string" && id.length > 0) && ids[0] !== ids[1] &&
+        mock.requests.every(request => !Object.hasOwn(request.body, "prompt_cache_key") && !Object.hasOwn(request.body, "prompt_cache_retention")),
+        JSON.stringify({ ids, requests: mock.requests.map(request => request.body) }));
+      return "the loopback endpoint saw separate routing headers and no prompt cache fields";
+    });
+
+    await runScenario("[#20896] Stdin EOF allows an RPC shutdown already started by SIGTERM to finish", async env => {
+      const ready = join(env.root, "disposing");
+      const release = join(env.root, "release");
+      const done = join(env.root, "disposed");
+      const note = fixture(env.root, "slow-shutdown.mjs", `
+        import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+        export default pi => pi.on("session_shutdown", async () => {
+          appendFileSync(${JSON.stringify(ready)}, "start\\n");
+          const deadline = Date.now() + 3000;
+          while (!existsSync(${JSON.stringify(release)}) && Date.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, 10));
+          }
+          if (existsSync(${JSON.stringify(release)})) writeFileSync(${JSON.stringify(done)}, "complete");
+        });
+      `);
+      const child = Bun.spawn([bin, ...COMMON_FLAGS, "--extension", note, "--mode", "rpc", "--no-session"], {
+        cwd: env.cwd, env: env.env, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+      });
+      const stderr = new Response(child.stderr).text();
+      const stdout = child.stdout.getReader();
+      try {
+        child.stdin.write('{"id":"ready","type":"get_state"}\n');
+        child.stdin.flush();
+        const first = await Promise.race([stdout.read(), Bun.sleep(4000).then(() => undefined)]);
+        assert(first?.value && new TextDecoder().decode(first.value).includes('"id":"ready"'), "RPC child did not acknowledge startup");
+        child.kill("SIGTERM");
+        await waitUntil(() => existsSync(ready), 2500, "shutdown handler started");
+        child.stdin.end();
+        assert(child.exitCode === null && child.signalCode === null && !existsSync(done), "process exited before disposal finished");
+        writeFileSync(release, "");
+        await waitUntil(() => child.exitCode !== null || child.signalCode !== null, 3500, "shutdown complete");
+        assert(child.exitCode === 143 && child.signalCode === null && readFileSync(ready, "utf8") === "start\n" &&
+          readFileSync(done, "utf8") === "complete", await stderr);
+      } finally {
+        writeFileSync(release, "");
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+        await child.exited;
+        await stdout.cancel();
+        await stderr;
+      }
+      return "the real signal won over EOF and extension disposal completed exactly once";
+    });
+
+    await runScenario("[#21652] A name set by an extension emits session_info_changed on JSONL", async env => {
+      const note = fixture(env.root, "extension-name.mjs", `
+        export default pi => pi.on("session_start", () => pi.setSessionName("Named by extension"));
+      `);
+      const path = compactableHistory(env);
+      await withStoreRpc(env, ["--session", path, "--extension", note], async rpc => {
+        const event = await rpc.waitFor(row => row.type === "session_info_changed", "extension's name event", 2500);
+        const state = await sessionCommand(rpc, "get_state");
+        const info = (await savedRows(rpc)).filter(row => row.type === "session_info");
+        assert(event.name === "Named by extension" && state.sessionName === event.name && info.length === 1 &&
+          info[0].name === event.name && rpc.transcript.filter(row => row.type === "session_info_changed").length === 1,
+          JSON.stringify({ event, info }));
+      });
+      assert(readSession(path).entries.at(-1)?.name === "Named by extension", "extension's name did not persist");
+      return "the extension's single rename event agreed with RPC state and the stored metadata";
+    });
+
   } finally {
     mock.stop();
   }

@@ -28,9 +28,9 @@ class Rpc {
   #closed = false;
   #nextId = 0;
 
-  constructor(bin: string, root: string, env: Record<string, string>, session: string) {
+  constructor(bin: string, root: string, env: Record<string, string>, session: string, tools = "none") {
     this.#child = Bun.spawn(
-      [bin, "--mode", "rpc", "--provider", "cli-test", "--model", "fixture", "--tools", "none", "--session", session],
+      [bin, "--mode", "rpc", "--provider", "cli-test", "--model", "fixture", "--tools", tools, "--session", session],
       { cwd: root, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" },
     );
     this.#stderr = new Response(this.#child.stderr).text();
@@ -155,7 +155,7 @@ let failed = 0;
 
 async function scenario(name: string, test: (fixture: Fixture) => Promise<void>) {
   if (values.filter && !name.includes(values.filter)) return;
-  const root = mkdtempSync(join(tmpdir(), "mito-cli-"));
+  const root = mkdtempSync(join(tmpdir(), "mcli-"));
   let rpc: Rpc | undefined;
   let server: ReturnType<typeof Bun.serve> | undefined;
   try {
@@ -2753,9 +2753,9 @@ await cliScenario("[#21361] codemode emits only explicitly selected images, with
 
 // Batch 8: CLI operands, JSON deltas, RPC replacement, and compaction accounting.
 
-async function withTimedRpc(fixture: CliFixture, test: (rpc: Rpc) => Promise<void>) {
+async function withTimedRpc(fixture: CliFixture, test: (rpc: Rpc) => Promise<void>, tools = "none") {
   const env = { ...fixture.env, PI_OFFLINE: "1", TMPDIR: fixture.root };
-  const rpc = new Rpc(bin, fixture.root, env, fixture.session);
+  const rpc = new Rpc(bin, fixture.root, env, fixture.session, tools);
   let stopping: Promise<void> | undefined;
   const timer = setTimeout(() => {
     stopping = rpc.terminate();
@@ -4023,7 +4023,7 @@ await cliScenario("[#19169] Batch 10 auth login requires an interactive terminal
   await assertBatch10CliError(fixture, ["auth", "login", "openai"], /requires an interactive terminal/i);
 });
 
-await cliScenario("[case-19475] Batch 10 uses the configured default built-in tool list", async (fixture) => {
+await cliScenario("Batch 10 uses the configured default built-in tool list", async (fixture) => {
   updateSettings(fixture, { defaultTools: ["grep", "ls"] });
   const run = await batch9Cli(fixture, ["-p", ...modelArgs, "--no-session", "inspect"]);
   assert.equal(run.code, 0, run.stderr);
@@ -4202,7 +4202,7 @@ await cliScenario("[#20123] Batch 10 a built-in model override works together wi
   assert.deepEqual(fixture.requests.map((body) => JSON.parse(body).model), ["gpt-oss-120b", "llama-3.3-70b"]);
 });
 
-await cliScenario("[case-20124] Batch 10 an override for an unknown model does not add a catalog entry", async (fixture) => {
+await cliScenario("Batch 10 an override for an unknown model does not add a catalog entry", async (fixture) => {
   batch9ConfigureModels(fixture, (providers) => {
     providers.cerebras = { apiKey: "fixture-key", modelOverrides: { "missing/fixture": { name: "phantom-model" } } };
   });
@@ -4213,7 +4213,7 @@ await cliScenario("[case-20124] Batch 10 an override for an unknown model does n
   assert.doesNotMatch(stderr, /models\.json error/);
 });
 
-await cliScenario("[case-20125] Batch 10 a partial cost override preserves the other built-in cost fields", async (fixture) => {
+await cliScenario("Batch 10 a partial cost override preserves the other built-in cost fields", async (fixture) => {
   const env = { CEREBRAS_API_KEY: "local-catalog-key" };
   const getModel = async () => (await batch10Models(fixture, env)).models
     .find(({ provider, id }) => provider === "cerebras" && id === "gpt-oss-120b");
@@ -4290,7 +4290,7 @@ await cliScenario("[#20205] Batch 10 a session-only model change leaves a saved 
   assert.deepEqual(saved.enabledModels, ["cli-test/fixture"]);
 });
 
-await cliScenario("[case-21078] Batch 10 reopening a session reads names appended after the assistant reply", async (fixture) => {
+await cliScenario("Batch 10 reopening a session reads names appended after the assistant reply", async (fixture) => {
   await withTimedRpc(fixture, async (rpc) => {
     await rpc.prompt("original prompt");
     await rpc.command("set_session_name", { name: "first name" });
@@ -4322,45 +4322,45 @@ await cliScenario("[#20685] Batch 10 wildcard expansion retains spaces within qu
     "Args: first arg second arg; second: [second arg]");
 });
 
-await cliScenario("[case-20699] Batch 10 numbered placeholders preserve positional order", async (fixture) => {
+await cliScenario("Batch 10 numbered placeholders preserve positional order", async (fixture) => {
   await assertBatch10Expansion(fixture, "Numbered: $1/$2/$3", "a b c", "Numbered: a/b/c");
 });
 
-await cliScenario("[case-20702] Batch 10 positional placeholders compose with both wildcard spellings", async (fixture) => {
+await cliScenario("Batch 10 positional placeholders compose with both wildcard spellings", async (fixture) => {
   await assertBatch10Expansion(fixture, "$1: $@ ($ARGUMENTS)", "first second third",
     "first: first second third (first second third)");
 });
 
-await cliScenario("[case-20703] Batch 10 a template with no placeholders ignores unused arguments", async (fixture) => {
+await cliScenario("Batch 10 a template with no placeholders ignores unused arguments", async (fixture) => {
   await assertBatch10Expansion(fixture, "Just plain text", "extra tokens", "Just plain text");
 });
 
-await cliScenario("[case-20704] Batch 10 a template containing only placeholders expands to a prompt", async (fixture) => {
+await cliScenario("Batch 10 a template containing only placeholders expands to a prompt", async (fixture) => {
   await assertBatch10Expansion(fixture, "$1 $2 $@", "a b c", "a b a b c");
 });
 
-await cliScenario("[case-20715] Batch 10 template slices start at the requested one-based argument", async (fixture) => {
+await cliScenario("Batch 10 template slices start at the requested one-based argument", async (fixture) => {
   await assertBatch10Expansion(fixture, 'From second: ${@:2}; from third: ${@:3}', "a b c d",
     "From second: b c d; from third: c d");
 });
 
-await cliScenario("[case-20722] Batch 10 a template slice composes with positional arguments", async (fixture) => {
+await cliScenario("Batch 10 a template slice composes with positional arguments", async (fixture) => {
   await assertBatch10Expansion(fixture, '$1: ${@:2}', "cmd arg1 arg2", "cmd: arg1 arg2");
 });
 
-await cliScenario("[case-20724] Batch 10 slicing an empty argument list produces an empty expansion", async (fixture) => {
+await cliScenario("Batch 10 slicing an empty argument list produces an empty expansion", async (fixture) => {
   await assertBatch10Expansion(fixture, 'Slice=[${@:2}]', "", "Slice=[]");
 });
 
-await cliScenario("[case-20725] Batch 10 template slicing a single argument distinguishes present and missing indices", async (fixture) => {
+await cliScenario("Batch 10 template slicing a single argument distinguishes present and missing indices", async (fixture) => {
   await assertBatch10Expansion(fixture, 'First=[${@:1}], second=[${@:2}]', "only", "First=[only], second=[]");
 });
 
-await cliScenario("[case-20726] Batch 10 a template can insert an argument slice in the middle of text", async (fixture) => {
+await cliScenario("Batch 10 a template can insert an argument slice in the middle of text", async (fixture) => {
   await assertBatch10Expansion(fixture, 'Process ${@:2} with $1', "tool file1 file2", "Process file1 file2 with tool");
 });
 
-await cliScenario("[case-20733] Batch 10 RPC template arguments split on ordinary spaces", async (fixture) => {
+await cliScenario("Batch 10 RPC template arguments split on ordinary spaces", async (fixture) => {
   await assertBatch10Expansion(fixture, "Args: <$1><$2><$3>", "a b c", "Args: <a><b><c>");
 });
 
@@ -4368,7 +4368,7 @@ await cliScenario("[#20734] Batch 10 RPC template arguments recognize double quo
   await assertBatch10Expansion(fixture, "Args: <$1><$2>", '"first arg" second', "Args: <first arg><second>");
 });
 
-await cliScenario("[case-20735] Batch 10 RPC template arguments recognize single quotes", async (fixture) => {
+await cliScenario("Batch 10 RPC template arguments recognize single quotes", async (fixture) => {
   await assertBatch10Expansion(fixture, "Args: <$1><$2>", "'first arg' second", "Args: <first arg><second>");
 });
 
@@ -4376,7 +4376,7 @@ await cliScenario("[#20739] Batch 10 repeated argument separators do not introdu
   await assertBatch10Expansion(fixture, "Args: <$1><$2><$3>", "a  b   c", "Args: <a><b><c>");
 });
 
-await cliScenario("[case-20740] Batch 10 tab-separated template arguments retain their positions", async (fixture) => {
+await cliScenario("Batch 10 tab-separated template arguments retain their positions", async (fixture) => {
   await assertBatch10Expansion(fixture, "Args: <$1><$2><$3>", "a\tb\tc", "Args: <a><b><c>");
 });
 
@@ -4384,7 +4384,7 @@ await cliScenario("[#20743] Batch 10 RPC template arguments retain Unicode text"
   await assertBatch10Expansion(fixture, "Args: <$1><$2><$3>", "日本語 🎉 café", "Args: <日本語><🎉><café>");
 });
 
-await cliScenario("[case-20755] Batch 10 template expansion parses quoting before substituting placeholders", async (fixture) => {
+await cliScenario("Batch 10 template expansion parses quoting before substituting placeholders", async (fixture) => {
   await assertBatch10Expansion(fixture, "Create component $1 with features: $ARGUMENTS",
     'Button "onClick handler" "disabled support"', "Create component Button with features: Button onClick handler disabled support");
 });
@@ -4400,7 +4400,7 @@ await cliScenario("[#21163] Batch 10 persisting a thinking preference preserves 
   assert.deepEqual(saved.enabledModels, scope);
 });
 
-await cliScenario("[#21204] Batch 10 user bash runs without an implicit shell prefix", async (fixture) => {
+await cliScenario("[case-21204] Batch 10 user bash runs without an implicit shell prefix", async (fixture) => {
   await withTimedRpc(fixture, async (rpc) => {
     const result = await rpc.command<{ output: string; exitCode: number }>("bash",
       { command: 'printf "%s" "${BATCH10_PREFIX-unset}"' });
@@ -4409,7 +4409,7 @@ await cliScenario("[#21204] Batch 10 user bash runs without an implicit shell pr
   });
 });
 
-await cliScenario("[case-21318] Batch 10 shell output strips a color reset split inside parameters", async (fixture) => {
+await cliScenario("Batch 10 shell output strips a color reset split inside parameters", async (fixture) => {
   await withTimedRpc(fixture, async (rpc) => {
     const result = await rpc.command<{ output: string }>("bash", {
       command: "printf '\\033[31mERROR: file.py:1\\033[0'; sleep 0.05; printf 'm\\n'",
@@ -4419,7 +4419,7 @@ await cliScenario("[case-21318] Batch 10 shell output strips a color reset split
   });
 });
 
-await cliScenario("[case-21319] Batch 10 shell output strips a color sequence split immediately after ESC", async (fixture) => {
+await cliScenario("Batch 10 shell output strips a color sequence split immediately after ESC", async (fixture) => {
   await withTimedRpc(fixture, async (rpc) => {
     const result = await rpc.command<{ output: string }>("bash", {
       command: "printf 'before\\033'; sleep 0.05; printf '[32mafter\\n'",
@@ -4447,13 +4447,13 @@ await cliScenario("[#21764] Batch 10 JSON streams carry cumulative usage without
   }
 });
 
-await cliScenario("[case-21626] Batch 10 the explicit allowlist admits only named built-in and extension tools", async (fixture) => {
+await cliScenario("Batch 10 the explicit allowlist admits only named built-in and extension tools", async (fixture) => {
   registerAllowlistTools(fixture);
   const tools = await batch9Print(fixture, ["--tools", "read,dynamic_tool"]);
   assert.deepEqual(tools, ["dynamic_tool", "read"]);
 });
 
-await cliScenario("[case-21400] Batch 10 aborting manual compaction leaves the session usable", async (fixture) => {
+await cliScenario("Batch 10 aborting manual compaction leaves the session usable", async (fixture) => {
   await withTimedRpc(fixture, async (rpc) => {
     await rpc.prompt("original context");
     await rpc.prompt("keep this turn");
@@ -4481,7 +4481,7 @@ await cliScenario("[case-21400] Batch 10 aborting manual compaction leaves the s
   });
 });
 
-await cliScenario("[case-21723] Batch 10 manual summarization does not retry when retries are disabled", async (fixture) => {
+await cliScenario("Batch 10 manual summarization does not retry when retries are disabled", async (fixture) => {
   await withTimedRpc(fixture, async (rpc) => {
     await rpc.prompt("original context");
     await rpc.prompt("keep this turn");
@@ -4497,7 +4497,7 @@ await cliScenario("[case-21723] Batch 10 manual summarization does not retry whe
   });
 });
 
-await cliScenario("[case-21722] Batch 10 manual summarization does not retry an insufficient-quota error", async (fixture) => {
+await cliScenario("Batch 10 manual summarization does not retry an insufficient-quota error", async (fixture) => {
   updateSettings(fixture, { retry: { enabled: true, maxRetries: 2, provider: { maxRetries: 0 } } });
   await withTimedRpc(fixture, async (rpc) => {
     await rpc.prompt("original context");
@@ -4533,7 +4533,7 @@ await cliScenario("[#21531] Batch 10 a transient model failure emits retry event
   });
 });
 
-await cliScenario("[case-21534] Batch 10 exhausting the agent retry budget emits a single failed end event", async (fixture) => {
+await cliScenario("Batch 10 exhausting the agent retry budget emits a single failed end event", async (fixture) => {
   batch10RetrySettings(fixture, 2);
   fixture.reply = () => new Response("overloaded_error", { status: 503 });
   await withTimedRpc(fixture, async (rpc) => {
@@ -4544,7 +4544,7 @@ await cliScenario("[case-21534] Batch 10 exhausting the agent retry budget emits
   });
 });
 
-await cliScenario("[case-19013] Batch 10 the agent retry delay is capped by configuration", async (fixture) => {
+await cliScenario("Batch 10 the agent retry delay is capped by configuration", async (fixture) => {
   batch10RetrySettings(fixture, 5, 1, 5);
   fixture.reply = () => fixture.requests.length <= 4 ? new Response("overloaded_error", { status: 503 }) : "recovered";
   await withTimedRpc(fixture, async (rpc) => {
@@ -4649,7 +4649,7 @@ await cliScenario("[#20098] Batch 11 a custom provider sharing a built-in name l
   assert.deepEqual(after.filter(({ provider }) => provider === "openrouter"), before);
 });
 
-await cliScenario("[case-20122] Batch 11 multiple overrides apply independently within one provider", async (fixture) => {
+await cliScenario("Batch 11 multiple overrides apply independently within one provider", async (fixture) => {
   batch9ConfigureModels(fixture, (providers) => {
     providers.cerebras = {
       baseUrl: providers["cli-test"].baseUrl, apiKey: "local-key",
@@ -4805,7 +4805,7 @@ await cliScenario("[#21311] Batch 11 an older bash completion leaves the newer s
   });
 });
 
-await cliScenario("[case-21243] Batch 11 the default shell supports Bash syntax", async (fixture) => {
+await cliScenario("Batch 11 the default shell supports Bash syntax", async (fixture) => {
   await withTimedRpc(fixture, async (rpc) => {
     const result = await rpc.command<{ output: string; exitCode: number }>("bash", {
       command: "parts=(first second); printf '%s:%s' \"${parts[1]}\" \"${BASH_VERSION%%.*}\"",
@@ -4839,7 +4839,7 @@ await cliScenario("[#19573] Batch 11 JSONL sharing appends presentation data wit
   assert.equal(readFileSync(fixture.session, "utf8"), before);
 });
 
-await cliScenario("[case-21142] Batch 11 concurrent live session exports keep their conversations isolated", async (fixture) => {
+await cliScenario("Batch 11 concurrent live session exports keep their conversations isolated", async (fixture) => {
   const other = join(fixture.root, "other.jsonl");
   const sources = [fixture.session, other];
   const prompts = ["FIRST-SESSION-EXPORT", "SECOND-SESSION-EXPORT"];
@@ -4858,7 +4858,7 @@ await cliScenario("[case-21142] Batch 11 concurrent live session exports keep th
   }
 });
 
-await cliScenario("[case-21011] Batch 11 a persisted session uses the custom identity in its filename and header", async (fixture) => {
+await cliScenario("Batch 11 a persisted session uses the custom identity in its filename and header", async (fixture) => {
   const dir = join(fixture.root, "sessions");
   const id = "persisted-id";
   const path = await batch6SeedSession(fixture, fixture.root, dir, id);
@@ -4867,7 +4867,7 @@ await cliScenario("[case-21011] Batch 11 a persisted session uses the custom ide
   assert(entriesOnDisk(path).some(({ message }) => message?.role === "assistant"));
 });
 
-await cliScenario("[case-21014] Batch 11 --fork writes a separate session with the requested new identity", async (fixture) => {
+await cliScenario("Batch 11 --fork writes a separate session with the requested new identity", async (fixture) => {
   const dir = join(fixture.root, "sessions");
   const source = await batch6SeedSession(fixture, fixture.root, dir, "fork-source");
   const run = await batch9Cli(fixture, ["--print", ...modelArgs, "--session-dir", dir,
@@ -4879,7 +4879,7 @@ await cliScenario("[case-21014] Batch 11 --fork writes a separate session with t
   assert.equal(entriesOnDisk(source)[0].id, "fork-source");
 });
 
-await cliScenario("[case-21015] Batch 11 a CLI session fork copies all existing entries intact", async (fixture) => {
+await cliScenario("Batch 11 a CLI session fork copies all existing entries intact", async (fixture) => {
   const dir = join(fixture.root, "sessions");
   const source = await batch6SeedSession(fixture, fixture.root, dir, "fork-source");
   const original = readFileSync(source, "utf8");
@@ -4893,7 +4893,7 @@ await cliScenario("[case-21015] Batch 11 a CLI session fork copies all existing 
   assert.equal(readFileSync(source, "utf8"), original);
 });
 
-await cliScenario("[case-21042] Batch 11 a zero-byte session is initialized with a valid header before append", async (fixture) => {
+await cliScenario("Batch 11 a zero-byte session is initialized with a valid header before append", async (fixture) => {
   writeFileSync(fixture.session, "");
   await withTimedRpc(fixture, async (rpc) => {
     const state = await rpc.command<{ sessionId: string }>("get_state");
@@ -4905,7 +4905,7 @@ await cliScenario("[case-21042] Batch 11 a zero-byte session is initialized with
   });
 });
 
-await cliScenario("[case-21046] Batch 11 a previously blank session can be opened after initialization", async (fixture) => {
+await cliScenario("Batch 11 a previously blank session can be opened after initialization", async (fixture) => {
   writeFileSync(fixture.session, "");
   const args = ["--print", ...modelArgs, "--tools", "none", "--session", fixture.session];
   for (const prompt of ["initialize the file", "reopen the file"]) {
@@ -4937,7 +4937,7 @@ await cliScenario("[#21075] Batch 11 a v1 session is migrated to linked entries 
   });
 });
 
-await cliScenario("[case-21110] Batch 11 forking at a user message writes the branch before the command returns", async (fixture) => {
+await cliScenario("Batch 11 forking at a user message writes the branch before the command returns", async (fixture) => {
   await withTimedRpc(fixture, async (rpc) => {
     await rpc.prompt("parent turn");
     await rpc.prompt("edit this turn");
@@ -4953,7 +4953,7 @@ await cliScenario("[case-21110] Batch 11 forking at a user message writes the br
   });
 });
 
-await cliScenario("[case-20991] Batch 11 resuming a model change uses the saved provider and ID", async (fixture) => {
+await cliScenario("Batch 11 resuming a model change uses the saved provider and ID", async (fixture) => {
   addFixtureModels(fixture, {}, { id: "saved-model" });
   await withTimedRpc(fixture, async (rpc) => {
     await rpc.command("set_model", { provider: "cli-test", modelId: "saved-model" });
@@ -4979,7 +4979,7 @@ await cliScenario("[#19405] Batch 11 the reopened session restores the saved mod
   }), [["reasoning-model", "high"], ["reasoning-model", "high"]]);
 });
 
-await cliScenario("[case-21084] Batch 11 an appended custom entry is linked into the live session tree", async (fixture) => {
+await cliScenario("Batch 11 an appended custom entry is linked into the live session tree", async (fixture) => {
   extend(fixture, `export default pi => pi.registerCommand("record-entry", {
     handler: async () => pi.appendEntry("batch11-note", { label: "metadata in tree" }),
   });`);
@@ -4998,7 +4998,7 @@ await cliScenario("[case-21084] Batch 11 an appended custom entry is linked into
   });
 });
 
-await cliScenario("[case-19406] Batch 11 compaction summarizes conversation separately from the system instructions", async (fixture) => {
+await cliScenario("Batch 11 compaction summarizes conversation separately from the system instructions", async (fixture) => {
   updateSettings(fixture, { compaction: { enabled: false } });
   await withTimedRpc(fixture, async (rpc) => {
     await rpc.prompt("UNIQUE-OLD-CONVERSATION");
@@ -5011,7 +5011,7 @@ await cliScenario("[case-19406] Batch 11 compaction summarizes conversation sepa
   });
 });
 
-await cliScenario("[case-21336] Batch 11 retained assistant usage does not become the active context estimate after compaction", async (fixture) => {
+await cliScenario("Batch 11 retained assistant usage does not become the active context estimate after compaction", async (fixture) => {
   await withTimedRpc(fixture, async (rpc) => {
     fixture.promptTokens = 700;
     await rpc.prompt("older context");
@@ -5069,15 +5069,15 @@ async function batch11FailedKey(fixture: CliFixture, key: string) {
   });
 }
 
-await cliScenario("[case-20146] Batch 11 a failing credential command supplies no key", async (fixture) => {
+await cliScenario("Batch 11 a failing credential command supplies no key", async (fixture) => {
   await batch11FailedKey(fixture, "!printf local-key; exit 8");
 });
 
-await cliScenario("[case-20147] Batch 11 an absent credential command supplies no key", async (fixture) => {
+await cliScenario("Batch 11 an absent credential command supplies no key", async (fixture) => {
   await batch11FailedKey(fixture, "!" + join(fixture.root, "command-does-not-exist"));
 });
 
-await cliScenario("[case-20148] Batch 11 an empty successful credential command supplies no key", async (fixture) => {
+await cliScenario("Batch 11 an empty successful credential command supplies no key", async (fixture) => {
   await batch11FailedKey(fixture, "!printf '   '");
 });
 
@@ -5118,7 +5118,7 @@ await cliScenario("[#20187] Batch 11 supported thinking suffixes reach a fallbac
   assert.deepEqual(fixture.requests.map((body) => JSON.parse(body).reasoning_effort), [undefined, ...levels.slice(1)]);
 });
 
-await cliScenario("[case-22007] Batch 11 the model's bash tool applies the configured command prefix", async (fixture) => {
+await cliScenario("Batch 11 the model's bash tool applies the configured command prefix", async (fixture) => {
   updateSettings(fixture, { shellCommandPrefix: "export BATCH11_PREFIX=present" });
   mockTurns(fixture, { name: "bash", args: { command: 'printf "%s" "${BATCH11_PREFIX-unset}"' } }, "done");
   const { tools } = await runToolJson(fixture, ["--tools", "bash", "--no-session"]);
@@ -5127,7 +5127,7 @@ await cliScenario("[case-22007] Batch 11 the model's bash tool applies the confi
   assert.deepEqual(tools[0].result.content, [{ type: "text", text: "present" }]);
 });
 
-await cliScenario("[case-20757] Batch 11 both all-argument spellings preserve the same quoted operands", async (fixture) => {
+await cliScenario("Batch 11 both all-argument spellings preserve the same quoted operands", async (fixture) => {
   await assertBatch10Expansion(fixture, "First <$@> and second <$ARGUMENTS>", 'one "two words"', "First <one two words> and second <one two words>");
 });
 
@@ -5179,20 +5179,20 @@ function batch11SkillFile(root: string, file: string, name: string) {
   return batch11File(root, file, `---\nname: ${name}\ndescription: ${name} fixture description\n---\nSkill body\n`);
 }
 
-await cliScenario("[case-20383] Batch 11 an extension path in user settings resolves relative to the agent directory", async (fixture) => {
+await cliScenario("Batch 11 an extension path in user settings resolves relative to the agent directory", async (fixture) => {
   const path = batch11Command(fixture.agentDir, "custom/command.ts", "configured-command");
   updateSettings(fixture, { extensions: ["custom/command.ts"] });
   const commands = await batch11Commands(fixture);
   assert.equal(commands.find(({ name }) => name === "configured-command")?.path, path);
 });
 
-await cliScenario("[case-20385] Batch 11 a skill path in user settings is reported as a command", async (fixture) => {
+await cliScenario("Batch 11 a skill path in user settings is reported as a command", async (fixture) => {
   const path = batch11SkillFile(fixture.agentDir, "custom/configured-skill/SKILL.md", "configured-skill");
   updateSettings(fixture, { skills: ["custom/configured-skill"] });
   assert.deepEqual((await batch10Skills(fixture)).map(({ name, path }) => [name, path]), [["skill:configured-skill", path]]);
 });
 
-await cliScenario("[case-20387] Batch 11 approved project extension paths resolve relative to project settings", async (fixture) => {
+await cliScenario("Batch 11 approved project extension paths resolve relative to project settings", async (fixture) => {
   const path = batch11Command(fixture.root, ".pi/custom/command.ts", "project-path-command");
   batch11File(fixture.root, ".pi/settings.json", JSON.stringify({ extensions: ["custom/command.ts"] }));
   const commands = await batch11Commands(fixture, ["--approve"]);
@@ -5206,7 +5206,7 @@ function batch11Package(fixture: CliFixture, manifest: Frame = {}, filters: Fram
   return root;
 }
 
-await cliScenario("[case-20409] Batch 11 a changelog-only manifest still discovers package extensions", async (fixture) => {
+await cliScenario("Batch 11 a changelog-only manifest still discovers package extensions", async (fixture) => {
   const root = batch11Package(fixture, { changelogPath: "changes.md" });
   batch11File(root, "changes.md", "# Local changes\n");
   const path = batch11Command(root, "extensions/local.ts", "changelog-package-command");
@@ -5224,14 +5224,14 @@ await cliScenario("[#20411] Batch 11 a local package auto-discovers extensions a
   assert.equal(commands.find(({ name }) => name === "skill:layout-skill")?.path, skill);
 });
 
-await cliScenario("[case-20467] Batch 11 package skill glob exclusions remove only the matched skill", async (fixture) => {
+await cliScenario("Batch 11 package skill glob exclusions remove only the matched skill", async (fixture) => {
   const root = batch11Package(fixture, { skills: ["skills", "!**/excluded-skill"] });
   batch11SkillFile(root, "skills/good-skill/SKILL.md", "good-skill");
   batch11SkillFile(root, "skills/excluded-skill/SKILL.md", "excluded-skill");
   assert.deepEqual((await batch10Skills(fixture)).map(({ name }) => name), ["skill:good-skill"]);
 });
 
-await cliScenario("[case-20468] Batch 11 positive package skill globs expand nested skill directories", async (fixture) => {
+await cliScenario("Batch 11 positive package skill globs expand nested skill directories", async (fixture) => {
   const root = batch11Package(fixture, { skills: ["plugins/*/skills"] });
   batch11SkillFile(root, "plugins/first/skills/first-skill/SKILL.md", "first-skill");
   batch11SkillFile(root, "plugins/second/skills/second-skill/SKILL.md", "second-skill");
@@ -5247,7 +5247,7 @@ await cliScenario("[#20470] Batch 11 user filters further restrict the resources
   assert.deepEqual((await batch10Skills(fixture)).map(({ name }) => name), ["skill:chosen-skill"]);
 });
 
-await cliScenario("[case-20479] Batch 11 package filters can force-include multiple explicitly named skills", async (fixture) => {
+await cliScenario("Batch 11 package filters can force-include multiple explicitly named skills", async (fixture) => {
   const root = batch11Package(fixture, { skills: ["skills"] }, {
     skills: ["!**", "+skills/first-skill/SKILL.md", "+skills/third-skill/SKILL.md"],
   });
@@ -5257,7 +5257,7 @@ await cliScenario("[case-20479] Batch 11 package filters can force-include multi
   assert.deepEqual((await batch10Skills(fixture)).map(({ name }) => name).sort(), ["skill:first-skill", "skill:third-skill"]);
 });
 
-await cliScenario("[case-20493] Batch 11 an extension subdirectory loads index.ts without launching its helper", async (fixture) => {
+await cliScenario("Batch 11 an extension subdirectory loads index.ts without launching its helper", async (fixture) => {
   const root = batch11Package(fixture);
   const path = batch11Command(root, "extensions/group/index.ts", "index-entry");
   batch11Command(root, "extensions/group/helper.ts", "helper-entry");
@@ -5266,7 +5266,7 @@ await cliScenario("[case-20493] Batch 11 an extension subdirectory loads index.t
   assert(!commands.some(({ name }) => name === "helper-entry"));
 });
 
-await cliScenario("[case-20494] Batch 11 a subdirectory manifest selects its extension entry point", async (fixture) => {
+await cliScenario("Batch 11 a subdirectory manifest selects its extension entry point", async (fixture) => {
   const root = batch11Package(fixture);
   const path = batch11Command(root, "extensions/group/main.ts", "manifest-entry");
   batch11Command(root, "extensions/group/helper.ts", "helper-entry");
@@ -5276,7 +5276,7 @@ await cliScenario("[case-20494] Batch 11 a subdirectory manifest selects its ext
   assert(!commands.some(({ name }) => name === "helper-entry"));
 });
 
-await cliScenario("[case-20495] Batch 11 package discovery loads both top-level and grouped extension entry points", async (fixture) => {
+await cliScenario("Batch 11 package discovery loads both top-level and grouped extension entry points", async (fixture) => {
   const root = batch11Package(fixture);
   const entries = [
     batch11Command(root, "extensions/top.ts", "top-entry"),
@@ -5286,7 +5286,7 @@ await cliScenario("[case-20495] Batch 11 package discovery loads both top-level 
   assert.deepEqual(["top-entry", "group-entry"].map((name) => commands.find((command) => command.name === name)?.path), entries);
 });
 
-await cliScenario("[case-20496] Batch 11 a directory without an extension entry point stays inactive", async (fixture) => {
+await cliScenario("Batch 11 a directory without an extension entry point stays inactive", async (fixture) => {
   const root = batch11Package(fixture);
   batch11Command(root, "extensions/no-index/helper.ts", "unexpected-helper");
   batch11Command(root, "extensions/top.ts", "positive-control");
@@ -5339,7 +5339,7 @@ async function batch11Context(fixture: CliFixture, cwd: string) {
   return wireSystemPrompt(fixture);
 }
 
-await cliScenario("[case-20864] Batch 11 nested worktree context takes priority over the main checkout copy", async (fixture) => {
+await cliScenario("Batch 11 nested worktree context takes priority over the main checkout copy", async (fixture) => {
   const { main, worktree, cwd } = await batch11Worktree(fixture, true);
   batch11File(main, "AGENTS.md", "MAIN-CONTEXT");
   batch11File(worktree, "AGENTS.md", "WORKTREE-CONTEXT");
@@ -5348,7 +5348,7 @@ await cliScenario("[case-20864] Batch 11 nested worktree context takes priority 
   assert.doesNotMatch(context, /MAIN-CONTEXT/);
 });
 
-await cliScenario("[case-20865] Batch 11 a worktree context symlink to the main file is included once", async (fixture) => {
+await cliScenario("Batch 11 a worktree context symlink to the main file is included once", async (fixture) => {
   const { main, worktree, cwd } = await batch11Worktree(fixture, true);
   const mainContext = batch11File(main, "AGENTS.md", "SHARED-CONTEXT");
   symlinkSync(mainContext, join(worktree, "AGENTS.md"));
@@ -5357,7 +5357,7 @@ await cliScenario("[case-20865] Batch 11 a worktree context symlink to the main 
   assert(context.includes(join(worktree, "AGENTS.md")), context);
 });
 
-await cliScenario("[case-20866] Batch 11 matching context symlinks in a worktree and main checkout are deduplicated", async (fixture) => {
+await cliScenario("Batch 11 matching context symlinks in a worktree and main checkout are deduplicated", async (fixture) => {
   const { outer, main, worktree, cwd } = await batch11Worktree(fixture, true);
   const shared = batch11File(outer, "shared.md", "SHARED-SYMLINK-CONTEXT");
   symlinkSync(shared, join(main, "AGENTS.md"));
@@ -5367,13 +5367,13 @@ await cliScenario("[case-20866] Batch 11 matching context symlinks in a worktree
   assert(context.includes(join(worktree, "AGENTS.md")), context);
 });
 
-await cliScenario("[case-20867] Batch 11 nested worktrees inherit the main context when they have no local copy", async (fixture) => {
+await cliScenario("Batch 11 nested worktrees inherit the main context when they have no local copy", async (fixture) => {
   const { main, cwd } = await batch11Worktree(fixture, true);
   batch11File(main, "AGENTS.md", "INHERITED-MAIN-CONTEXT");
   assert.match(await batch11Context(fixture, cwd), /INHERITED-MAIN-CONTEXT/);
 });
 
-await cliScenario("[case-20871] Batch 11 a sibling worktree keeps its unrelated parent context", async (fixture) => {
+await cliScenario("Batch 11 a sibling worktree keeps its unrelated parent context", async (fixture) => {
   const { main, outer, worktree, cwd } = await batch11Worktree(fixture, false);
   batch11File(main, "AGENTS.md", "SIBLING-MAIN-CONTEXT");
   batch11File(outer, "AGENTS.md", "PARENT-CONTEXT");
@@ -5383,7 +5383,7 @@ await cliScenario("[case-20871] Batch 11 a sibling worktree keeps its unrelated 
   assert.doesNotMatch(context, /SIBLING-MAIN-CONTEXT/);
 });
 
-await cliScenario("[case-20873] Batch 11 an ordinary Git checkout preserves ancestor instructions", async (fixture) => {
+await cliScenario("Batch 11 an ordinary Git checkout preserves ancestor instructions", async (fixture) => {
   const outside = join(fixture.root, "outer");
   const repo = join(outside, "repo");
   const cwd = join(repo, "src");
@@ -5395,7 +5395,7 @@ await cliScenario("[case-20873] Batch 11 an ordinary Git checkout preserves ance
   assert.match(await batch11Context(fixture, cwd), /OUTSIDE-CONTEXT[\s\S]*REPO-CONTEXT[\s\S]*LEAF-CONTEXT/);
 });
 
-await cliScenario("[case-20874] Batch 11 stale gitdir metadata does not interrupt ancestor context loading", async (fixture) => {
+await cliScenario("Batch 11 stale gitdir metadata does not interrupt ancestor context loading", async (fixture) => {
   const repo = join(fixture.root, "repo");
   const cwd = join(repo, "src");
   mkdirSync(cwd, { recursive: true });
@@ -5403,6 +5403,1136 @@ await cliScenario("[case-20874] Batch 11 stale gitdir metadata does not interrup
   batch11File(repo, "AGENTS.md", "STALE-GITDIR-CONTEXT");
   batch11File(cwd, "AGENTS.md", "LEAF-CONTEXT");
   assert.match(await batch11Context(fixture, cwd), /STALE-GITDIR-CONTEXT[\s\S]*LEAF-CONTEXT/);
+});
+
+// Batch 12: live CLI diagnostics, prompt templates, and session behavior.
+
+await cliScenario("Batch 12 mixed all-argument substitutions expand within one line", async (fixture) => {
+  await assertBatch10Expansion(fixture, "$@ and $ARGUMENTS", "a b", "a b and a b");
+});
+
+await cliScenario("Batch 12 the named wildcard substitutes a single operand", async (fixture) => {
+  await assertBatch10Expansion(fixture, "Test: $ARGUMENTS", "only", "Test: only");
+});
+
+await cliScenario("Batch 12 the short wildcard substitutes a single operand", async (fixture) => {
+  await assertBatch10Expansion(fixture, "Test: $@", "only", "Test: only");
+});
+
+await cliScenario("Batch 12 swapping wildcard spellings preserves the expansion", async (fixture) => {
+  batch11File(fixture.agentDir, "prompts/short-first.md", "$@ and $ARGUMENTS");
+  batch11File(fixture.agentDir, "prompts/long-first.md", "$ARGUMENTS and $@");
+  await withTimedRpc(fixture, async (rpc) => {
+    await rpc.prompt("/short-first x y z");
+    await rpc.prompt("/long-first x y z");
+  });
+  assert.deepEqual(fixture.requests.map((body) => userText(body).at(-1)), ["x y z and x y z", "x y z and x y z"]);
+});
+
+await cliScenario("Batch 12 a template command with no arguments leaves positions empty", async (fixture) => {
+  await assertBatch10Expansion(fixture, "Args: [$1][$2][$@]", "", "Args: [][][]");
+});
+
+await cliScenario("Batch 12 newlines delimit unquoted template arguments", async (fixture) => {
+  await assertBatch10Expansion(fixture, "$1 / $2 / $3 / $4 / $5 / $6", "label-2\n\nHere is some description #2.",
+    "label-2 / Here / is / some / description / #2.");
+});
+
+await cliScenario("Batch 12 trailing command whitespace does not create an argument", async (fixture) => {
+  await assertBatch10Expansion(fixture, "Args: <$1><$2><$3><$4>", "a b c   ", "Args: <a><b><c><>");
+});
+
+await cliScenario("Batch 12 leading argument whitespace does not create an argument", async (fixture) => {
+  await assertBatch10Expansion(fixture, "Args: <$1><$2><$3>", "   a b c", "Args: <a><b><c>");
+});
+
+await cliScenario("Batch 12 invalid template frontmatter is diagnosed and valid siblings load", async (fixture) => {
+  batch11File(fixture.agentDir, "prompts/invalid.md", "---\ndescription: Broken: unquoted colon\n---\nDo something.");
+  batch11File(fixture.agentDir, "prompts/valid.md", "Valid prompt content.");
+  const run = await batch9Cli(fixture, ["--mode", "rpc", ...modelArgs, "--no-session"], '{"type":"get_commands","id":"commands"}\n');
+  assert.equal(run.code, 0, run.stderr);
+  assert.match(run.stderr, /invalid\.md/);
+  assert.match(run.stderr, /line 1, column 14/);
+  const response = run.stdout.trim().split("\n").map((line) => JSON.parse(line)).find(({ id }) => id === "commands");
+  assert.equal(response?.success, true);
+  const names = response.data.commands.map(({ name }: { name: string }) => name);
+  assert(names.includes("valid"));
+  assert(!names.includes("invalid"));
+});
+
+async function batch12Shell(fixture: CliFixture, path: string) {
+  const shell = join(fixture.env.HOME, "bin", "session-shell");
+  mkdirSync(dirname(shell));
+  writeFileSync(shell, "#!/bin/sh\nprintf 'configured shell: '; exec /bin/bash \"$@\"\n", { mode: 0o755 });
+  updateSettings(fixture, { shellPath: path });
+  const { tools } = await runToolJson(fixture, ["--tools", "bash", "--no-session"]);
+  assert.equal(tools.length, 1);
+  assert.equal(tools[0].isError, false);
+  return tools[0].result.content;
+}
+
+await cliScenario("Batch 12 the configured absolute shell path runs the model command", async (fixture) => {
+  mockTurns(fixture, { name: "bash", args: { command: "printf absolute" } }, "done");
+  const content = await batch12Shell(fixture, join(fixture.env.HOME, "bin/session-shell"));
+  assert.deepEqual(content, [{ type: "text", text: "configured shell: absolute" }]);
+});
+
+await cliScenario("Batch 12 the model uses a home-relative configured shell", async (fixture) => {
+  mockTurns(fixture, { name: "bash", args: { command: "printf home" } }, "done");
+  const content = await batch12Shell(fixture, "~/bin/session-shell");
+  assert.deepEqual(content, [{ type: "text", text: "configured shell: home" }]);
+});
+
+await cliScenario("Batch 12 a missing configured shell is reported as an error", async (fixture) => {
+  const path = join(fixture.root, "missing", "bash");
+  updateSettings(fixture, { shellPath: path });
+  mockTurns(fixture, { name: "bash", args: { command: "printf never-ran" } }, "done");
+  const { tools } = await runToolJson(fixture, ["--tools", "bash", "--no-session"]);
+  assert.equal(tools.length, 1);
+  assert.equal(tools[0].isError, true);
+  assert.match(JSON.stringify(tools[0].result.content), /shell path not found/i);
+  assert(JSON.stringify(tools[0].result.content).includes(path));
+});
+
+await cliScenario("Batch 12 RPC discovers a valid skill and its description", async (fixture) => {
+  const path = batch11File(fixture.agentDir, "skills/valid-skill/SKILL.md",
+    "---\nname: valid-skill\ndescription: A valid skill for testing purposes.\n---\nContent");
+  assert.deepEqual(await batch10Skills(fixture), [{
+    name: "skill:valid-skill", description: "A valid skill for testing purposes.", path, source: "skill",
+  }]);
+});
+
+await cliScenario("Batch 12 RPC discovers every skill across a nested directory", async (fixture) => {
+  const names = ["notes", "search", "review", "verify", "summary", "report"];
+  for (const name of names) {
+    batch11SkillFile(fixture.agentDir, `skills/group/${name}/SKILL.md`, name);
+  }
+  assert.deepEqual((await batch10Skills(fixture)).map(({ name }) => name).sort(),
+    names.map((name) => `skill:${name}`).sort());
+});
+
+await cliScenario("Batch 12 an absent default skill directory yields no commands", async (fixture) => {
+  assert(!existsSync(join(fixture.agentDir, "skills")));
+  assert.deepEqual(await batch10Skills(fixture), []);
+});
+
+await cliScenario("Batch 12 disable-model-invocation hides the skill from the model and retains its command", async (fixture) => {
+  const path = batch11File(fixture.agentDir, "skills/manual-only/SKILL.md",
+    "---\nname: manual-only\ndescription: Manual only fixture.\ndisable-model-invocation: true\n---\nContent");
+  assert.equal((await batch10Skills(fixture)).find(({ name }) => name === "skill:manual-only")?.path, path);
+  const visible = batch10Skill(fixture, "Visible sibling");
+  await batch9Print(fixture, ["--tools", "read"]);
+  const prompt = wireSystemPrompt(fixture);
+  assert(prompt.includes(`<location>${visible}</location>`));
+  assert.doesNotMatch(prompt, /manual-only|Manual only fixture/);
+});
+
+await cliScenario("Batch 12 skills are available to the model by default", async (fixture) => {
+  const path = batch10Skill(fixture, "Default model-visible skill");
+  await batch9Print(fixture, ["--tools", "read"]);
+  assert(wireSystemPrompt(fixture).includes(`<location>${path}</location>`));
+});
+
+await cliScenario("Batch 12 no discovered skills yields no skills XML", async (fixture) => {
+  await batch9Print(fixture, ["--tools", "read"]);
+  assert.doesNotMatch(wireSystemPrompt(fixture), /available_skills/);
+});
+
+await cliScenario("Batch 12 the provider receives skill names, descriptions and paths as XML", async (fixture) => {
+  const path = batch10Skill(fixture, "A test skill.");
+  await batch9Print(fixture, ["--tools", "read"]);
+  const prompt = wireSystemPrompt(fixture);
+  const skills = prompt.match(/<available_skills>([\s\S]+)<\/available_skills>/)?.[1];
+  assert(skills);
+  assert.match(skills, /<skill>[\s\S]*<name>check-it<\/name>[\s\S]*<description>A test skill\.<\/description>[\s\S]*<\/skill>/);
+  assert(skills.includes(`<location>${path}</location>`));
+});
+
+await cliScenario("Batch 12 --skill loads a file outside the default resource directories", async (fixture) => {
+  const path = batch11SkillFile(fixture.root, "explicit/custom/SKILL.md", "custom");
+  assert.deepEqual(await batch10Skills(fixture), []);
+  assert.deepEqual((await batch10Skills(fixture, ["--skill", dirname(path)])).map(({ name, path }) => [name, path]),
+    [["skill:custom", path]]);
+});
+
+await cliScenario("Batch 12 a missing explicit skill path emits a warning", async (fixture) => {
+  const path = join(fixture.root, "missing-skill");
+  const run = await batch9Cli(fixture, ["--mode", "rpc", ...modelArgs, "--no-session", "--skill", path],
+    '{"type":"get_commands","id":"commands"}\n');
+  assert.equal(run.code, 0, run.stderr);
+  assert(run.stderr.includes(path));
+  assert.match(run.stderr, /does not exist|not found/i);
+  const response = run.stdout.trim().split("\n").map((line) => JSON.parse(line)).find(({ id }) => id === "commands");
+  assert.equal(response?.success, true);
+  assert.deepEqual(response.data.commands.filter(({ source }: { source: string }) => source === "skill"), []);
+});
+
+await cliScenario("Batch 12 explicit tilde and absolute skill paths resolve to the same resource", async (fixture) => {
+  const path = batch11SkillFile(fixture.env.HOME, "custom-skills/home-skill/SKILL.md", "home-skill");
+  const absolute = await batch10Skills(fixture, ["--skill", dirname(path)]);
+  const relative = await batch10Skills(fixture, ["--skill", "~/custom-skills/home-skill"]);
+  assert.deepEqual(absolute.map(({ name, path }) => [name, path]), [["skill:home-skill", path]]);
+  assert.deepEqual(relative, absolute);
+});
+
+await cliScenario("Batch 12 skill scanning respects ignore rules", async (fixture) => {
+  batch11File(fixture.agentDir, "skills/.gitignore", "venv\n__pycache__\n");
+  const good = batch11SkillFile(fixture.agentDir, "skills/good-skill/SKILL.md", "good-skill");
+  batch11SkillFile(fixture.agentDir, "skills/venv/bad-skill/SKILL.md", "bad-skill");
+  updateSettings(fixture, { skills: ["skills"] });
+  assert.deepEqual((await batch10Skills(fixture)).map(({ path }) => path), [good]);
+});
+
+await cliScenario("[case-20404] Batch 12 an explicit extension loads from its absolute local path", async (fixture) => {
+  const path = batch11Command(fixture.root, "extension.ts", "explicit-local");
+  const commands = await batch11Commands(fixture, ["--extension", path]);
+  assert.equal(commands.find(({ name }) => name === "explicit-local")?.path, path);
+});
+
+await cliScenario("Batch 12 a symlinked agent directory shares a single ancestor context", async (fixture) => {
+  const shared = join(fixture.root, "shared");
+  const cwd = join(shared, "project");
+  mkdirSync(cwd, { recursive: true });
+  batch11File(shared, "AGENTS.md", "UNIQUE-SHARED-CONTEXT");
+  for (const config of ["settings.json", "models.json"]) {
+    symlinkSync(join(fixture.agentDir, config), join(shared, config));
+  }
+  const agent = join(fixture.root, "linked-agent");
+  symlinkSync(shared, agent);
+  const run = await batch9Cli(fixture, [...printArgs, "--approve", "--cwd", cwd, "inspect context"], "",
+    { PI_CODING_AGENT_DIR: agent });
+  assert.equal(run.code, 0, run.stderr);
+  assert.equal(wireSystemPrompt(fixture).match(/UNIQUE-SHARED-CONTEXT/g)?.length, 1);
+  assert(wireSystemPrompt(fixture).includes(join(agent, "AGENTS.md")));
+});
+
+await cliScenario("[#19208] Batch 12 logging out one provider preserves other stored credentials", async (fixture) => {
+  const credentials = {
+    radius: oauthCredential,
+    openai: { type: "api_key", key: "openai-key" },
+    google: { type: "api_key", key: "google-key" },
+  };
+  writeAuth(fixture, credentials);
+  const run = await batch9Cli(fixture, ["auth", "logout", "radius"]);
+  assert.equal(run.code, 0, run.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(join(fixture.agentDir, "auth.json"), "utf8")), {
+    openai: credentials.openai, google: credentials.google,
+  });
+});
+
+await cliScenario("[#19466] Batch 12 printing an expired OAuth credential refreshes it first", async (fixture) => {
+  writeAuth(fixture, { "openai-codex": { ...oauthCredential, expires: 1 } });
+  await withRefreshServer(async (env, requests) => {
+    const run = await batch9Cli(fixture, ["auth", "print-bearer-token", "--provider", "openai-codex"], "", env);
+    assert.equal(run.code, 0, run.stderr);
+    assert.equal(run.stdout.trim(), "refreshed-access");
+    assert.deepEqual(requests.map((request) => request.get("refresh_token")), ["test-refresh"]);
+    const stored = JSON.parse(readFileSync(join(fixture.agentDir, "auth.json"), "utf8"));
+    assert.equal(stored["openai-codex"].access, "refreshed-access");
+  });
+});
+
+await cliScenario("[#20160] Batch 12 a failed key command runs again on the next credential lookup", async (fixture) => {
+  const path = join(fixture.root, "failed-credential-calls");
+  batch9ConfigureModels(fixture, (providers) => {
+    providers["cli-test"].apiKey = `!printf 'attempt\\n' >> '${path}'; exit 1`;
+  });
+  for (const count of [1, 2]) {
+    const run = await batch9Cli(fixture, ["auth", "print-api-key", "--provider", "cli-test"]);
+    assert.notEqual(run.code, 0);
+    assert.equal(run.stdout.trim(), "");
+    assert.equal(readFileSync(path, "utf8"), "attempt\n".repeat(count));
+  }
+});
+
+await cliScenario("[#20769] Batch 12 auth check avoids fuzzy matching partial provider IDs", async (fixture) => {
+  writeAuth(fixture, { "openai-codex": oauthCredential });
+  const run = await batch9Cli(fixture, ["auth", "check", "--json", "--provider", "openai-code"]);
+  const { status, reason } = JSON.parse(run.stdout);
+  assert.deepEqual({ status, reason }, { status: "not_ready", reason: "provider_not_found" });
+});
+
+await cliScenario("Batch 12 default and exact custom system prompts preserve their preamble", async (fixture) => {
+  await batch9Print(fixture, []);
+  assert(wireSystemPrompt(fixture).startsWith("You are a coding assistant running inside Mito, the terminal coding agent harness of the Marrow stack (mito, cyto, ribo, ribod)."));
+  await batch9Print(fixture, ["--system-prompt", "You are Exact."]);
+  assert(wireSystemPrompt(fixture).startsWith("You are Exact.\n\n"));
+});
+
+function batch12ExtensionTool(fixture: CliFixture, tool: string, activate = true) {
+  return batch11File(fixture.agentDir, `extensions/${tool}.ts`, `export default pi => pi.registerTool({
+    name: "${tool}", label: "${tool}", description: "Fixture tool ${tool}",
+    active: ${activate},
+    parameters: { type: "object", properties: {} },
+    execute: async () => ({ content: [{ type: "text", text: "${tool} ran" }] }),
+  });`);
+}
+
+await cliScenario("Batch 12 different extensions register independently callable tools", async (fixture) => {
+  batch12ExtensionTool(fixture, "tool_a");
+  batch12ExtensionTool(fixture, "tool_b");
+  mockTurns(fixture, { name: "tool_a", args: {} }, { name: "tool_b", args: {} }, "done");
+  const { tools } = await runToolJson(fixture, ["--tools", "tool_a,tool_b", "--no-session"]);
+  assert.deepEqual(tools.map(({ toolName, isError }) => [toolName, isError]), [["tool_a", false], ["tool_b", false]]);
+  assert.deepEqual(tools.map(({ result }) => result.content[0]?.text), ["tool_a ran", "tool_b ran"]);
+});
+
+await cliScenario("Batch 12 explicit extension loading excludes undisclosed tools when discovery is disabled", async (fixture) => {
+  batch12ExtensionTool(fixture, "discovered");
+  const explicit = batch12ExtensionTool(fixture, "explicit");
+  const tools = await batch9Print(fixture, ["--no-extensions", "-e", explicit, "--tools", "explicit,discovered"]);
+  assert.deepEqual(tools, ["explicit"]);
+});
+
+await cliScenario("Batch 12 disabling discovery with no explicit paths loads no extension tools", async (fixture) => {
+  batch12ExtensionTool(fixture, "discovered");
+  assert.deepEqual(await batch9Print(fixture, ["--no-extensions", "--tools", "none"]), []);
+});
+
+await cliScenario("Batch 12 an extension tool without a parameter schema is rejected", async (fixture) => {
+  extend(fixture, `export default pi => pi.registerTool({
+    name: "noop", label: "No-op", description: "Do nothing",
+    execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
+  });`);
+  const run = await batch9Cli(fixture, [...printArgs, "hello"]);
+  assert.match(run.stderr, /Tool "noop".*must define an object parameter schema/);
+  assert.equal(run.code, 0, run.stderr);
+  assert.deepEqual(wireTools(modelRequest(fixture)), []);
+});
+
+await cliScenario("Batch 12 RPC lists commands from both loaded extensions", async (fixture) => {
+  const first = batch11Command(fixture.agentDir, "extensions/a.ts", "cmd-a");
+  const second = batch11Command(fixture.agentDir, "extensions/b.ts", "cmd-b");
+  const commands = (await batch11Commands(fixture)).filter(({ name }) => name.startsWith("cmd-"));
+  assert.deepEqual(commands.map(({ name, path }) => [name, path]), [["cmd-a", first], ["cmd-b", second]]);
+});
+
+await cliScenario("[case-19638] Batch 12 extension contexts report print mode without a UI", async (fixture) => {
+  const path = join(fixture.root, "extension-context.json");
+  extend(fixture, `import { writeFileSync } from "node:fs";
+    export default pi => pi.registerCommand("context-info", {
+      handler: async (_args, ctx) => writeFileSync(${JSON.stringify(path)}, JSON.stringify({ mode: ctx.mode, hasUI: ctx.hasUI })),
+    });`);
+  const run = await batch9Cli(fixture, [...printArgs, "/context-info"]);
+  assert.equal(run.code, 0, run.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { mode: "print", hasUI: false });
+});
+
+await cliScenario("Batch 12 a throwing user_bash hook prevents the shell from running", async (fixture) => {
+  extend(fixture, `export default pi => pi.on("user_bash", () => { throw new Error("Routing failed"); });`);
+  await withTimedRpc(fixture, async (rpc) => {
+    const response = await rpc.response("bash", { command: "touch shell-was-run" });
+    assert.equal(response.success, false);
+    assert.match(String(response.error), /Routing failed/);
+    assert(rpc.transcript.some(({ type, event, error }) =>
+      type === "extension_error" && event === "user_bash" && String(error).includes("Routing failed")));
+    assert(!existsSync(join(fixture.root, "shell-was-run")));
+  });
+});
+
+await cliScenario("Batch 12 chained startup hooks see the preceding system prompt update", async (fixture) => {
+  for (const [name, suffix] of [["a", "first"], ["b", "second"]]) {
+    batch11File(fixture.agentDir, `extensions/${name}.ts`, `export default pi =>
+      pi.on("before_agent_start", async (_event, ctx) => ({
+        systemPrompt: ctx.getSystemPrompt() + ${JSON.stringify("\n" + suffix)},
+      }));`);
+  }
+  await batch9Print(fixture, ["--system-prompt", "base"]);
+  assert.match(wireSystemPrompt(fixture), /^base[\s\S]*\nfirst\nsecond$/);
+});
+
+await cliScenario("Batch 12 a tool modifier activates an otherwise inactive extension tool", async (fixture) => {
+  batch12ExtensionTool(fixture, "inactive_tool", false);
+  updateSettings(fixture, { defaultTools: ["read", "bash", "edit"] });
+  assert.deepEqual(await batch9Print(fixture, []), ["bash", "edit", "read"]);
+  assert.deepEqual(await batch9Print(fixture, ["--tools", "+inactive_tool"]), ["bash", "edit", "inactive_tool", "read"]);
+});
+
+await cliScenario("Batch 12 the bash result includes output from its prefix and the command", async (fixture) => {
+  updateSettings(fixture, { shellCommandPrefix: "printf 'prefix-output\\n'" });
+  mockTurns(fixture, { name: "bash", args: { command: "printf 'command-output\\n'" } }, "done");
+  const { tools } = await runToolJson(fixture, ["--tools", "bash", "--no-session"]);
+  assert.equal(tools.length, 1);
+  assert.equal(tools[0].isError, false);
+  assert.equal(tools[0].result.content[0]?.text?.trim(), "prefix-output\ncommand-output");
+});
+
+await cliScenario("Batch 12 RPC bash saves full output when it exceeds the line limit", async (fixture) => {
+  await withTimedRpc(fixture, async (rpc) => {
+    const result = await rpc.command<{ output: string; truncated: boolean; fullOutputPath: string }>("bash", {
+      command: "seq 3000",
+    });
+    assert.equal(result.truncated, true);
+    assert(result.fullOutputPath);
+    assert.deepEqual(readFileSync(result.fullOutputPath, "utf8").trimEnd().split("\n"),
+      Array.from({ length: 3000 }, (_, i) => String(i + 1)));
+  });
+});
+
+await cliScenario("Batch 12 the model's bash tool writes the full output before returning its path", async (fixture) => {
+  mockTurns(fixture, { name: "bash", args: { command: "seq 3000" } }, "done");
+  const { tools } = await runToolJson(fixture, ["--tools", "bash", "--no-session"]);
+  assert.equal(tools.length, 1);
+  assert.equal(tools[0].isError, false);
+  const path = (tools[0].result as ToolEnd["result"] & { details?: { fullOutputPath: string } }).details?.fullOutputPath;
+  assert(path);
+  assert.deepEqual(readFileSync(path, "utf8").trimEnd().split("\n"), Array.from({ length: 3000 }, (_, i) => String(i + 1)));
+});
+
+await cliScenario("Batch 12 line-truncated bash results link to the complete output", async (fixture) => {
+  mockTurns(fixture, { name: "bash", args: { command: "seq 3000" } }, "done");
+  const { tools } = await runToolJson(fixture, ["--tools", "bash", "--no-session"]);
+  assert.equal(tools.length, 1);
+  const result = tools[0].result as ToolEnd["result"] & {
+    details: { fullOutputPath: string; truncation: { truncated: boolean; truncatedBy: string } };
+  };
+  assert.equal(result.details.truncation.truncated, true);
+  assert.equal(result.details.truncation.truncatedBy, "lines");
+  assert.match(result.content[0]?.text ?? "", /\[Showing lines \d+-\d+ of 3000\. Full output: /);
+  assert(result.content[0]?.text?.includes(result.details.fullOutputPath));
+  const contents = readFileSync(result.details.fullOutputPath, "utf8");
+  assert(contents.startsWith("1\n2\n3\n"));
+  assert(contents.endsWith("2998\n2999\n3000\n"));
+});
+
+await cliScenario("Batch 12 the edit tool matches LF search text in a CRLF file", async (fixture) => {
+  const path = batch11File(fixture.root, "crlf-test.txt", "line one\r\nline two\r\nline three\r\n");
+  mockTurns(fixture, { name: "edit", args: { path, edits: [{ oldText: "line two\n", newText: "replaced line\n" }] } }, "done");
+  const { tools } = await runToolJson(fixture, ["--tools", "edit", "--no-session"]);
+  assert.equal(tools.length, 1);
+  assert.equal(tools[0].isError, false);
+  assert.match(tools[0].result.content[0]?.text ?? "", /Successfully replaced/);
+  assert.equal(readFileSync(path, "utf8"), "line one\r\nreplaced line\r\nline three\r\n");
+});
+
+await cliScenario("[#21526] Batch 12 queued input is removed from the pending count at delivery", async (fixture) => {
+  await withTimedRpc(fixture, async (rpc) => {
+    const gate = Promise.withResolvers<void>();
+    fixture.hold = gate.promise;
+    try {
+      await rpc.command("prompt", { message: "hold in first turn" });
+      await waitUntil(() => fixture.requests.length === 1, "first provider request");
+      await rpc.command("steer", { message: "queued" });
+      assert.equal((await rpc.command<Frame>("get_state")).pendingMessageCount, 1);
+    } finally {
+      gate.resolve();
+    }
+    const start = await rpc.waitFor(({ type, message }) => type === "message_start"
+      && (message as Frame)?.role === "user" && JSON.stringify(message).includes("queued"), "steering delivery");
+    assert.equal((await rpc.command<Frame>("get_state")).pendingMessageCount, 0);
+    assert.match(JSON.stringify(start.message), /queued/);
+    await rpc.waitFor(({ type }) => type === "agent_settled", "settlement after steering");
+    assert.deepEqual(userText(fixture.requests.at(-1)!), ["hold in first turn", "queued"]);
+  });
+});
+
+await cliScenario("Batch 12 an auto-discovered extension command invokes its handler", async (fixture) => {
+  const marker = join(fixture.root, "command-invoked");
+  const path = batch11File(fixture.agentDir, "extensions/command.ts", `import { writeFileSync } from "node:fs";
+    export default pi => pi.registerCommand("test", {
+      handler: async (args) => writeFileSync(${JSON.stringify(marker)}, args),
+    });`);
+  await withTimedRpc(fixture, async (rpc) => {
+    const { commands } = await rpc.command<{ commands: Frame[] }>("get_commands");
+    assert.equal(commands.find(({ name }) => name === "test")?.path, path);
+    assert.deepEqual(await rpc.command("prompt", { message: "/test operand" }), { disposition: "handled" });
+    assert.equal(readFileSync(marker, "utf8"), "operand");
+  });
+});
+
+await cliScenario("Batch 12 a discovered extension tool is advertised and callable", async (fixture) => {
+  batch12ExtensionTool(fixture, "custom_tool");
+  mockTurns(fixture, { name: "custom_tool", args: {} }, "done");
+  const { tools } = await runToolJson(fixture, ["--tools", "custom_tool", "--no-session"]);
+  assert.deepEqual(wireTools(modelRequest(fixture, 0)).map(({ name }) => name), ["custom_tool"]);
+  assert.equal(tools.length, 1);
+  assert.equal(tools[0].isError, false);
+  assert.equal(tools[0].result.content[0]?.text, "custom_tool ran");
+});
+
+await cliScenario("Batch 12 the configured extension list loads a file outside default discovery", async (fixture) => {
+  const path = batch11Command(fixture.root, "extra/my-ext.ts", "explicit-settings-extension");
+  assert(!(await batch11Commands(fixture)).some(({ name }) => name === "explicit-settings-extension"));
+  updateSettings(fixture, { extensions: [path] });
+  assert.equal((await batch11Commands(fixture)).find(({ name }) => name === "explicit-settings-extension")?.path, path);
+});
+
+await cliScenario("Batch 12 a persisted print session emits only the response on piped stdout", async (fixture) => {
+  const run = await batch9Cli(fixture, ["--print", ...modelArgs, "--session", fixture.session, "hello"]);
+  assert.equal(run.code, 0, run.stderr);
+  assert.equal(run.stdout.trim(), "loopback reply");
+  assert(existsSync(fixture.session));
+});
+
+await cliScenario("[#19739] Batch 12 an in-memory terminal session exits without a resume command", async (fixture) => {
+  let output = () => "";
+  await batch9Tui(fixture, ["--no-session"], async (terminal) => {
+    output = terminal.output;
+    terminal.write("hello\r");
+    await terminal.waitFor("loopback reply");
+  });
+  assert.equal(fixture.requests.length, 1);
+  assert.doesNotMatch(output(), /To resume this session:|--session-id\s/);
+});
+
+await cliScenario("[case-21661] Batch 12 a terminal shutdown signal leaves the resume hint unprinted", async (fixture) => {
+  await withTui(fixture, async (tui) => {
+    await tui.waitFor("cli-test/fixture");
+    tui.write("persist this turn\r");
+    await tui.waitFor("loopback reply");
+    tui.signal("SIGTERM");
+    assert.equal(await tui.exited, 0);
+    assert.doesNotMatch(tui.output(), /To resume this session:/);
+  });
+  assert.equal(fixture.requests.length, 1);
+});
+
+await cliScenario("Batch 12 list --approve includes the project's configured packages", async (fixture) => {
+  batch11File(fixture.root, ".pi/settings.json", JSON.stringify({ packages: ["npm:@project/pkg"] }));
+  const run = await batch9Cli(fixture, ["list", "--approve"]);
+  assert.equal(run.code, 0, run.stderr);
+  assert.match(run.stdout, /Project packages:/);
+  assert.match(run.stdout, /npm:@project\/pkg/);
+  assert.doesNotMatch(run.stdout, /No packages installed/);
+});
+
+await cliScenario("Batch 12 list honors the default approval policy for project packages", async (fixture) => {
+  batch11File(fixture.root, ".pi/settings.json", JSON.stringify({ packages: ["npm:@project/pkg"] }));
+  updateSettings(fixture, { defaultProjectTrust: "always" });
+  const run = await batch9Cli(fixture, ["list"]);
+  assert.equal(run.code, 0, run.stderr);
+  assert.match(run.stdout, /Project packages:/);
+  assert.match(run.stdout, /npm:@project\/pkg/);
+});
+
+await cliScenario("Batch 12 an untrusted project cannot install into project settings", async (fixture) => {
+  batch11File(fixture.root, "local-package/package.json", '{"name":"local-package"}');
+  const settings = batch11File(fixture.root, ".pi/settings.json", "{}");
+  const run = await batch9Cli(fixture, ["install", "-l", "./local-package", "--no-approve"]);
+  assert.equal(run.code, 1);
+  assert.match(run.stderr, /Project is not trusted.*--approve/);
+  assert.equal(readFileSync(settings, "utf8"), "{}");
+});
+
+await cliScenario("Batch 12 --offline suppresses an explicit version lookup", async (fixture) => {
+  const run = await batch9Cli(fixture, ["--offline", "version-check"], "", { PI_OFFLINE: "" });
+  assert.equal(run.code, 0, run.stderr);
+  assert.match(run.stdout + run.stderr, /offline|skipp/i);
+});
+
+await cliScenario("Batch 12 offline resource discovery skips an uninstalled package and loads local prompts", async (fixture) => {
+  updateSettings(fixture, { packages: ["npm:@example/not-installed"] });
+  batch11File(fixture.agentDir, "prompts/local.md", "Local prompt.");
+  const commands = await batch11Commands(fixture, ["--offline"]);
+  assert(commands.some(({ name, source }) => name === "local" && source === "prompt"));
+  assert(!existsSync(join(fixture.agentDir, "npm")));
+});
+
+await cliScenario("Batch 12 an offline extension update skips package checks", async (fixture) => {
+  updateSettings(fixture, { packages: ["npm:@example/not-installed"] });
+  const run = await batch9Cli(fixture, ["update", "--extensions", "--offline"], "", { PI_OFFLINE: "" });
+  assert.equal(run.code, 0, run.stderr);
+  assert.match(run.stdout + run.stderr, /offline|skipp/i);
+  assert(!existsSync(join(fixture.agentDir, "npm")));
+});
+
+await cliScenario("Batch 12 HTML export renders the same system instructions sent to the provider", async (fixture) => {
+  const prompt = "Keep the exported summary concise.";
+  const run = await batch9Cli(fixture, ["--print", ...modelArgs, "--tools", "none", "--system-prompt", prompt,
+    "--session", fixture.session, "hello"]);
+  assert.equal(run.code, 0, run.stderr);
+  assert(wireSystemPrompt(fixture).startsWith(prompt));
+  const path = join(fixture.root, "view.html");
+  await withTimedRpc(fixture, async (rpc) => {
+    assert.deepEqual(await rpc.command("export_html", { outputPath: path }), { path });
+  });
+  const html = readFileSync(path, "utf8");
+  const article = html.match(/<article[^>]+data-role="system"[\s\S]*?<\/article>/)?.[0];
+  assert(article, "The exported transcript has no rendered system message");
+  assert(article.includes(prompt));
+  assert(article.includes(wireSystemPrompt(fixture).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")));
+});
+
+await cliScenario("[case-21070] Batch 12 a complete in-memory RPC conversation leaves no session file", async (fixture) => {
+  const input = '{"id":"prompt","type":"prompt","message":"temporary question"}\n';
+  const run = await batch9Cli(fixture, ["--mode", "rpc", ...modelArgs, "--no-session"], input);
+  assert.equal(run.code, 0, run.stderr);
+  const events = run.stdout.trim().split("\n").map((line) => JSON.parse(line));
+  assert(events.some(({ type, message }) => type === "message_end" && message?.role === "assistant"));
+  assert.deepEqual(fixture.requests.map(userText), [["temporary question"]]);
+  const paths = readdirSync(fixture.agentDir, { recursive: true }) as string[];
+  assert.deepEqual(paths.filter((path) => path.endsWith(".jsonl")), []);
+});
+
+await cliScenario("Batch 12 opening an existing session uses the header's session identity", async (fixture) => {
+  const cwd = join(fixture.root, "stored");
+  mkdirSync(cwd);
+  const header = { type: "session", id: "stored-session", cwd, version: 3, timestamp: "2026-01-02T00:00:00.000Z" };
+  writeFileSync(fixture.session, JSON.stringify(header) + "\n");
+  await withTimedRpc(fixture, async (rpc) => {
+    const state = await rpc.command<Frame>("get_state");
+    assert.equal(state.sessionId, "stored-session");
+    assert.equal(state.sessionFile, fixture.session);
+    await rpc.prompt("continue stored conversation");
+  });
+  assert.deepEqual(entriesOnDisk(fixture.session)[0], header);
+});
+
+await cliScenario("[#19644] Batch 12 a valid user_bash result override is returned without running the command", async (fixture) => {
+  extend(fixture, `export default pi => pi.on("user_bash", () => ({
+    result: { output: "handled", exitCode: 0, cancelled: false, truncated: false },
+  }));`);
+  await withTimedRpc(fixture, async (rpc) => {
+    const result = await rpc.command("bash", { command: "touch shell-was-run" });
+    assert.deepEqual(result, { output: "handled", exitCode: 0, cancelled: false, truncated: false });
+    assert(!existsSync(join(fixture.root, "shell-was-run")));
+  });
+});
+
+await cliScenario("Batch 12 a user-only session has no measured assistant token usage", async (fixture) => {
+  const timestamp = "2026-01-02T00:00:00.000Z";
+  const records = [
+    { type: "session", version: 3, id: "before-assistant", timestamp, cwd: fixture.root },
+    { type: "message", id: "u1", parentId: null, timestamp, message: { role: "user", content: "Hello" } },
+  ];
+  writeFileSync(fixture.session, records.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+  await withTimedRpc(fixture, async (rpc) => {
+    const stats = await rpc.command<Batch8Stats & { assistantMessages: number; userMessages: number }>("get_session_stats");
+    assert.equal(stats.userMessages, 1);
+    assert.equal(stats.assistantMessages, 0);
+    assert.equal(stats.tokens.input, 0);
+    assert.equal(stats.tokens.output, 0);
+  });
+});
+
+await cliScenario("[#19491] Batch 12 an explicit tool allowlist replaces a recorded loadout on resume", async (fixture) => {
+  const args = ["--print", ...modelArgs, "--session", fixture.session];
+  const first = await batch9Cli(fixture, [...args, "--tools", "read,bash", "first turn"]);
+  assert.equal(first.code, 0, first.stderr);
+  const second = await batch9Cli(fixture, [...args, "--tools", "read,write", "after resume"]);
+  assert.equal(second.code, 0, second.stderr);
+  assert.deepEqual(wireTools(modelRequest(fixture, 0)).map(({ name }) => name).sort(), ["bash", "read"]);
+  assert.deepEqual(wireTools(modelRequest(fixture, 1)).map(({ name }) => name).sort(), ["read", "write"]);
+});
+
+await cliScenario("Batch 12 later compaction summarizes turns retained at the previous cut", async (fixture) => {
+  await withTimedRpc(fixture, async (rpc) => {
+    await rpc.prompt("older turn summarized by first compaction");
+    await rpc.prompt("turn originally kept by first compaction");
+    fixture.reply = () => "FIRST COMPACTION SUMMARY";
+    const first = await rpc.command<{ summary: string; firstKeptEntryId: string }>("compact", { keepTail: 2 });
+    assert.equal(first.summary, "FIRST COMPACTION SUMMARY");
+    const kept = entriesOnDisk(fixture.session).find(({ id }) => id === first.firstKeptEntryId);
+    assert.match(JSON.stringify(kept?.message), /turn originally kept by first compaction/);
+    fixture.reply = () => "recent answer";
+    await rpc.prompt("new turn after compaction");
+    fixture.reply = () => "SECOND COMPACTION SUMMARY";
+    const second = await rpc.command<{ summary: string; firstKeptEntryId: string }>("compact", { keepTail: 2 });
+    assert.equal(second.summary, "SECOND COMPACTION SUMMARY");
+    assert.notEqual(second.firstKeptEntryId, first.firstKeptEntryId);
+    const summaryInput = userText(fixture.requests.at(-1)!).join("\n");
+    assert.match(summaryInput, /FIRST COMPACTION SUMMARY/);
+    assert.match(summaryInput, /turn originally kept by first compaction/);
+    assert.doesNotMatch(summaryInput, /older turn summarized by first compaction/);
+  });
+});
+
+await cliScenario("Batch 12 compaction keeps all turns when they fit in the retention window", async (fixture) => {
+  await withTimedRpc(fixture, async (rpc) => {
+    await rpc.prompt("first");
+    await rpc.prompt("second");
+    const before = await rpc.command<Entries>("get_entries");
+    const result = await rpc.response("compact", { keepTail: before.entries.length });
+    assert.equal(result.success, false);
+    assert.match(String(result.error), /nothing to compact|too small/i);
+    assert.deepEqual(await rpc.command<Entries>("get_entries"), before);
+    assert.deepEqual(fixture.requests.map(userText), [["first"], ["first", "second"]]);
+  });
+});
+
+await cliScenario("[#21602] Batch 12 aborting a running tool preserves the last assistant answer", async (fixture) => {
+  const started = join(fixture.root, "tool-started");
+  mockTurns(fixture, "Here is the answer.", {
+    name: "bash", args: { command: "touch tool-started; exec sleep 8", timeout: 10 },
+  });
+  await withTimedRpc(fixture, async (rpc) => {
+    await rpc.prompt("first question");
+    const from = rpc.transcript.length;
+    await rpc.command("prompt", { message: "run the blocking tool" });
+    await waitUntil(() => existsSync(started), "blocking tool to start");
+    await rpc.command("abort");
+    await rpc.waitFor(({ type }) => type === "agent_settled", "abort settlement", from);
+    assert.deepEqual(await rpc.command("get_last_assistant_text"), { text: "Here is the answer." });
+  }, "bash");
+});
+
+// Batch 13: live CLI diagnostics, request configuration, and RPC session events.
+
+await cliScenario("[case-19011] Batch 13 retries a transient response and reports successful recovery", async (fixture) => {
+  batch10RetrySettings(fixture, 2);
+  fixture.reply = () => fixture.requests.length === 1 ? new Response("overloaded_error", { status: 503 }) : "recovered";
+  await withTimedRpc(fixture, async (rpc) => {
+    await rpc.prompt("Test");
+    assert.deepEqual(batch10RetryEvents(rpc), [["start", 1], ["end", true]]);
+    assert.equal(fixture.requests.length, 2);
+    assert.equal((await rpc.command<Batch10State>("get_state")).isStreaming, false);
+    assert.deepEqual(await rpc.command("get_last_assistant_text"), { text: "recovered" });
+  });
+});
+
+await cliScenario("[case-19012] Batch 13 reports exhaustion after the configured number of retries", async (fixture) => {
+  batch10RetrySettings(fixture, 2);
+  fixture.reply = () => new Response("overloaded_error", { status: 503 });
+  await withTimedRpc(fixture, async (rpc) => {
+    await rpc.prompt("Test");
+    assert.deepEqual(batch10RetryEvents(rpc), [["start", 1], ["start", 2], ["end", false]]);
+    assert.equal(fixture.requests.length, 3);
+    assert.equal((await rpc.command<Batch10State>("get_state")).isStreaming, false);
+  });
+});
+
+async function observeReplacementStart(fixture: CliFixture, command: string, reason: string) {
+  extend(fixture, `export default pi => {
+    pi.on("session_start", ({ reason }) => pi.appendEntry("replacement-start", reason));
+  };`);
+  await withTimedRpc(fixture, async (rpc) => {
+    await rpc.command("get_entries");
+    let params: Frame = {};
+    if (command !== "new_session") {
+      await rpc.prompt("First turn");
+      if (command === "switch_session") {
+        await rpc.command("new_session");
+        params = { sessionPath: fixture.session };
+      } else if (command === "fork") {
+        const entry = entriesOnDisk(fixture.session).find(({ message }) => message?.role === "user");
+        assert(entry);
+        params = { entryId: entry.id };
+      }
+    }
+    const from = rpc.transcript.length;
+    const result = await rpc.command<{ cancelled: boolean }>(command, params);
+    assert.equal(result.cancelled, false);
+    await rpc.command("get_entries");
+    const markers = rpc.transcript.slice(from).filter(({ type, entry }) =>
+      type === "entry_appended" && (entry as Frame).customType === "replacement-start",
+    );
+    assert.deepEqual(markers.map(({ entry }) => (entry as Frame).data), [reason]);
+  });
+}
+
+await cliScenario("[case-21576] Batch 13 RPC new_session runs the start hook once", async (fixture) => {
+  await observeReplacementStart(fixture, "new_session", "new");
+});
+
+await cliScenario("[case-21577] Batch 13 RPC switch_session runs the start hook once", async (fixture) => {
+  await observeReplacementStart(fixture, "switch_session", "resume");
+});
+
+await cliScenario("[case-21578] Batch 13 RPC fork runs the start hook once", async (fixture) => {
+  await observeReplacementStart(fixture, "fork", "fork");
+});
+
+await cliScenario("[case-21579] Batch 13 RPC clone runs the start hook once", async (fixture) => {
+  await observeReplacementStart(fixture, "clone", "fork");
+});
+
+await cliScenario("[case-21652] Batch 13 an extension rename emits the new name to the RPC client", async (fixture) => {
+  extend(fixture, `export default pi => pi.registerCommand("rename-fixture", {
+    description: "Name the session",
+    handler: async () => { pi.setSessionName("from extension"); },
+  });`);
+  await withTimedRpc(fixture, async (rpc) => {
+    await rpc.command("prompt", { message: "/rename-fixture" });
+    await rpc.command("get_state");
+    assert.deepEqual(rpc.transcript.filter(({ type }) => type === "session_info_changed").map(({ name }) => name),
+      ["from extension"]);
+    assert.equal((await rpc.command<Batch10State>("get_state")).sessionName, "from extension");
+  });
+});
+
+await cliScenario("[case-21695] Batch 13 strips newlines from names assigned by extensions", async (fixture) => {
+  extend(fixture, `export default pi => pi.registerCommand("rename-fixture", {
+    description: "Name the session",
+    handler: async () => { pi.setSessionName("first\\nsecond\\r\\nthird"); },
+  });`);
+  await withTimedRpc(fixture, async (rpc) => {
+    await rpc.command("prompt", { message: "/rename-fixture" });
+    assert.equal((await rpc.command<Batch10State>("get_state")).sessionName, "first second third");
+  });
+});
+
+await cliScenario("[#20112] Batch 13 renaming one built-in model leaves its sibling unchanged", async (fixture) => {
+  const env = { CEREBRAS_API_KEY: "local-catalog-key" };
+  const before = batch10ProviderModels((await batch10Models(fixture, env)).models);
+  const selected = before.find(({ id }) => id === "gpt-oss-120b");
+  assert(selected);
+  batch9ConfigureModels(fixture, (providers) => {
+    providers.cerebras = { modelOverrides: { [selected.id]: { name: "Custom model name" } } };
+  });
+  const after = batch10ProviderModels((await batch10Models(fixture, env)).models);
+  assert.deepEqual(after.map(({ id, name }) => [id, name]),
+    before.map(({ id, name }) => [id, id === selected.id ? "Custom model name" : name]));
+});
+
+await cliScenario("[#20164] Batch 13 an unset configured key keeps the provider unavailable", async (fixture) => {
+  batch9ConfigureModels(fixture, (providers) => {
+    providers.unavailable = { ...providers["cli-test"], apiKey: "$MITO_E2E_MISSING_KEY" };
+  });
+  const unavailable = (await batch10Models(fixture)).models;
+  assert(!unavailable.some(({ provider }) => provider === "unavailable"));
+  const available = (await batch10Models(fixture, { MITO_E2E_MISSING_KEY: "local-key" })).models;
+  assert(available.some(({ provider, id }) => provider === "unavailable" && id === "fixture"));
+});
+
+await cliScenario("[case-20890] Batch 13 acknowledges transformed steering and follow-up as queued", async (fixture) => {
+  extend(fixture, `export default pi => {
+    pi.on("input", ({ text }) => text === "A" ? { action: "transform", text: "B" } : undefined);
+  };`);
+  await withTimedRpc(fixture, async (rpc) => {
+    for (const [command, expected] of [
+      ["steer", { steering: ["B"], followUp: [] }],
+      ["follow_up", { steering: [], followUp: ["B"] }],
+    ] as const) {
+      const from = rpc.transcript.length;
+      assert.deepEqual(await rpc.command(command, { message: "A" }), { disposition: "queued" });
+      const event = await rpc.waitFor(({ type }) => type === "queue_update", "transformed queue update", from);
+      assert.deepEqual(event, { type: "queue_update", ...expected });
+      await rpc.command("clear_queue");
+    }
+  });
+});
+
+await cliScenario("[case-21343] Batch 13 closes retry bookkeeping when the retried request fails permanently", async (fixture) => {
+  batch10RetrySettings(fixture, 3);
+  fixture.reply = () => fixture.requests.length === 1
+    ? new Response("overloaded_error", { status: 503 })
+    : Response.json({ error: { message: "Insufficient quota", code: "insufficient_quota" } }, { status: 429 });
+  await withTimedRpc(fixture, async (rpc) => {
+    await rpc.prompt("retry once");
+    assert.equal(fixture.requests.length, 2);
+    assert.deepEqual(batch10RetryEvents(rpc), [["start", 1], ["end", false]]);
+    assert.equal((await rpc.command<Batch10State>("get_state")).isStreaming, false);
+  });
+});
+
+await cliScenario("[#21346] Batch 13 retries the active turn before delivering a queued follow-up", async (fixture) => {
+  batch10RetrySettings(fixture, 2);
+  fixture.reply = () => fixture.requests.length === 1 ? new Response("overloaded_error", { status: 503 }) : "done";
+  await withTimedRpc(fixture, async (rpc) => {
+    const gate = Promise.withResolvers<void>();
+    fixture.hold = gate.promise;
+    try {
+      assert.deepEqual(await rpc.command("prompt", { message: "active turn" }), { disposition: "started" });
+      await waitUntil(() => fixture.requests.length === 1, "first provider request");
+      assert.deepEqual(await rpc.command("follow_up", { message: "then follow up" }), { disposition: "queued" });
+    } finally {
+      gate.resolve();
+    }
+    await rpc.waitFor(({ type }) => type === "agent_settled", "both turns settle");
+    assert.deepEqual(batch10RetryEvents(rpc), [["start", 1], ["end", true]]);
+    assert.deepEqual(fixture.requests.map(userText), [
+      ["active turn"], ["active turn"], ["active turn", "then follow up"],
+    ]);
+  });
+});
+
+await cliScenario("[#19017] Batch 13 reports each settings diagnostic only once across RPC replacements", async (fixture) => {
+  const settings = join(fixture.agentDir, "settings.json");
+  writeFileSync(settings, "{ invalid settings");
+  const child = Bun.spawn([bin, ...modelArgs, "--mode", "rpc", "--session", fixture.session], {
+    cwd: fixture.root, env: { ...fixture.env, TMPDIR: fixture.root, PI_OFFLINE: "1" },
+    stdin: "pipe", stdout: "pipe", stderr: "pipe",
+  });
+  const output = new Response(child.stdout).text();
+  const errors: string[] = [];
+  const stderr = (async () => {
+    for await (const chunk of child.stderr.pipeThrough(new TextDecoderStream())) errors.push(chunk);
+  })();
+  const send = (id: string) => {
+    child.stdin.write(JSON.stringify({ id, type: "new_session" }) + "\n");
+    child.stdin.flush();
+  };
+  const deadline = setTimeout(() => void stopParityChild(child), 30_000);
+  try {
+    await waitUntil(() => errors.join("").includes("settings.json"), "startup settings diagnostic");
+    writeFileSync(settings, JSON.stringify({ enabledModels: ["unmatched-local-model"] }));
+    send("once");
+    await waitUntil(() => errors.join("").includes("unmatched-local-model"), "new model diagnostic");
+    send("twice");
+    child.stdin.end();
+    assert.equal(await child.exited, 0, errors.join(""));
+    await stderr;
+    const frames = (await output).trim().split("\n").map((line) => JSON.parse(line));
+    for (const id of ["once", "twice"]) {
+      assert.equal(frames.find((frame) => frame.id === id)?.success, true);
+    }
+    assert.equal(errors.join("").split("\n").filter((line) => line.includes("settings.json")).length, 1);
+    assert.equal(errors.join("").split("\n").filter((line) => line.includes("unmatched-local-model")).length, 1);
+  } finally {
+    clearTimeout(deadline);
+    await stopParityChild(child);
+    await Promise.all([output, stderr]);
+  }
+});
+
+await cliScenario("[case-20400] Batch 13 deduplicates a user skill directory linked to the home skills directory", async (fixture) => {
+  const path = batch11SkillFile(fixture.env.HOME, ".agents/skills/local-skill/SKILL.md", "local-skill");
+  symlinkSync(join(fixture.env.HOME, ".agents", "skills"), join(fixture.agentDir, "skills"));
+  const commands = await batch10Skills(fixture);
+  assert.deepEqual(commands.map(({ name }) => name), ["skill:local-skill"]);
+  assert.equal(readFileSync(commands[0].path, "utf8"), readFileSync(path, "utf8"));
+});
+
+await cliScenario("[case-20402] Batch 13 a parent ignore rule does not hide project skills", async (fixture) => {
+  writeFileSync(join(fixture.root, ".gitignore"), ".pi\n");
+  const path = batch11SkillFile(fixture.root, ".pi/skills/auto-skill/SKILL.md", "auto-skill");
+  assert.deepEqual((await batch10Skills(fixture, ["--approve"])).map(({ name, path }) => [name, path]),
+    [["skill:auto-skill", path]]);
+});
+
+await cliScenario("[#21288] Batch 13 --list-models lists cached models without issuing a provider request", async (fixture) => {
+  const catalog = JSON.parse(readFileSync(join(fixture.agentDir, "models.json"), "utf8"));
+  const { baseUrl } = catalog.providers["cli-test"];
+  extend(fixture, `export default pi => {
+    const models = [{ ...${JSON.stringify(catalog.providers["cli-test"].models[0])}, id: "cached-model" }];
+    pi.registerProvider("gateway-fixture", {
+      api: "openai-completions", baseUrl: ${JSON.stringify(baseUrl)}, apiKey: "loopback-key", models,
+      getDefaultModelId: () => "cached-model",
+      async refreshModels({ allowNetwork }) {
+        if (allowNetwork) console.error("unexpected model discovery");
+        return models;
+      },
+    });
+  };`);
+  const result = await batch9Cli(fixture, ["--list-models"], "", { PI_OFFLINE: "0" });
+  assert.equal(result.code, 0, result.stderr);
+  assert.match(result.stdout, /gateway-fixture\s+cached-model/);
+  assert.equal(result.stderr, "");
+  assert.deepEqual(fixture.requests, []);
+});
+
+await cliScenario("[#19200] Batch 13 stored credential environment takes precedence in the live provider request", async (fixture) => {
+  writeAuth(fixture, {
+    "cli-test": { type: "api_key", key: "$SCOPED_KEY", env: { SCOPED_KEY: "scoped-value", REGION: "test-region" } },
+  });
+  const result = await batch9Cli(fixture, [...printArgs, "hello"], "", { SCOPED_KEY: "process-value" });
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(fixture.requestHeaders[0]?.get("authorization"), "Bearer scoped-value");
+});
+
+await cliScenario("[case-21996] Batch 13 a failed model shell call reports its output and nonzero status", async (fixture) => {
+  mockTurns(fixture, { name: "bash", args: { command: "printf partial-output; exit 17" } });
+  const result = await batch9Cli(fixture, ["--mode", "json", ...modelArgs, "--tools", "bash", "--no-session", "run the command"]);
+  assert.equal(result.code, 0, result.stderr);
+  const frames = result.stdout.trim().split("\n").map((line) => JSON.parse(line));
+  const tool = frames.find(({ type }) => type === "tool_execution_end");
+  assert.equal(tool?.isError, true);
+  assert.match(tool.result.content[0].text, /partial-output[\s\S]*exited with code 17/i);
+  assert.equal(tool.result.structuredContent?.exit_code, 17);
+  assert.equal(tool.result.structuredContent?.output, "partial-output");
+  assert.equal(tool.result.structuredContent?.truncated, false);
+});
+
+await cliScenario("[case-21386] Batch 13 manual compaction reports missing model auth", async (fixture) => {
+  await withTimedRpc(fixture, async (rpc) => { await rpc.prompt("turn to summarize"); });
+  batch9ConfigureModels(fixture, (providers) => { providers["cli-test"].apiKey = "$MITO_E2E_MISSING_KEY"; });
+  await withTimedRpc(fixture, async (rpc) => {
+    const result = await rpc.response("compact", { keepTail: 1 });
+    assert.equal(result.success, false);
+    assert.match(String(result.error), /no api key.*cli-test/i);
+    assert(!entriesOnDisk(fixture.session).some(({ type }) => type === "compaction"));
+  });
+  assert.equal(fixture.requests.length, 1);
+});
+
+await cliScenario("[#20173] Batch 13 a failed configured authHeader command prevents provider dispatch", async (fixture) => {
+  batch9ConfigureModels(fixture, (providers) => {
+    providers["cli-test"].apiKey = "!exit 2";
+    providers["cli-test"].authHeader = true;
+  });
+  await withTimedRpc(fixture, async (rpc) => {
+    const response = await rpc.response("prompt", { message: "requires authorization" });
+    assert.equal(response.success, false);
+    assert.match(String(response.error), /api key|authheader/i);
+    assert.deepEqual(fixture.requests, []);
+  });
+});
+
+await cliScenario("[case-21003] Batch 13 a custom session ID appears in the persisted header and active RPC state", async (fixture) => {
+  const id = "my-custom-session";
+  const result = await batch9Cli(fixture, ["--print", ...modelArgs, "--session-id", id, "first turn"]);
+  assert.equal(result.code, 0, result.stderr);
+  const [state] = await batch9Responses<{ sessionId: string; sessionFile: string }>(fixture, ["--session", id], [{ type: "get_state" }]);
+  assert.equal(state.success, true);
+  assert.equal(state.data.sessionId, id);
+  assert.equal(entriesOnDisk(state.data.sessionFile)[0].id, id);
+});
+
+await cliScenario("[case-21006] Batch 13 rejects invalid custom session IDs before dispatch", async (fixture) => {
+  for (const id of ["", "-abc", "abc-", "_abc", "abc_", ".abc", "abc.", "abc/def", "abc\\def", "abc def"]) {
+    const result = await batch9Cli(fixture, ["--print", ...modelArgs, "--session-id", id, "hello"]);
+    assert.notEqual(result.code, 0);
+    assert.match(result.stderr, /session.id/i);
+  }
+  assert.deepEqual(fixture.requests, []);
+  assert(!existsSync(join(fixture.agentDir, "sessions")));
+});
+
+await cliScenario("[case-19379] Batch 13 a split-turn summary stopped at the token cap leaves the session uncompacted", async (fixture) => {
+  await withTimedRpc(fixture, async (rpc) => {
+    await rpc.prompt("turn to split");
+    fixture.reply = () => completion({ content: "partial" }, "length");
+    const before = await rpc.command<Entries>("get_entries");
+    const response = await rpc.response("compact", { keepTail: 1 });
+    assert.equal(response.success, false);
+    assert.match(String(response.error), /token (?:cap|limit)/i);
+    assert.deepEqual(await rpc.command<Entries>("get_entries"), before);
+    assert.equal(fixture.requests.length, 2);
+  });
+});
+
+await cliScenario("[case-21997] Batch 13 shell structured content retains the larger script output budget", async (fixture) => {
+  for (const count of [3000, 300_000]) {
+    mockTurns(fixture, { name: "bash", args: { command: `seq 1 ${count}` } });
+    const result = await batch9Cli(fixture, ["--mode", "json", ...modelArgs, "--tools", "bash", "--no-session", "run command"]);
+    assert.equal(result.code, 0, result.stderr);
+    const frames = result.stdout.trim().split("\n").map((line) => JSON.parse(line));
+    const tool = frames.find(({ type }) => type === "tool_execution_end");
+    assert.equal(tool?.isError, false);
+    const payload = tool.result.structuredContent;
+    assert.equal(tool.result.details.truncation.truncated, true);
+    assert.equal(payload.truncated, count > 3000);
+    if (count === 3000) {
+      assert.equal(payload.output, Array.from({ length: count }, (_, index) => `${index + 1}\n`).join(""));
+    } else {
+      assert(payload.output.startsWith("1\n2\n3\n"));
+      assert(payload.output.endsWith("299999\n300000\n"));
+      assert.match(payload.output, /\[\.\.\. \d+ bytes omitted \.\.\.\]/);
+      assert(Buffer.byteLength(payload.output) < 1024 * 1024 + 100);
+      assert.equal(payload.full_output_path, tool.result.details.fullOutputPath);
+      assert(readFileSync(payload.full_output_path, "utf8").endsWith("300000\n"));
+    }
+  }
+});
+
+await cliScenario("[case-20896] Batch 13 SIGTERM shutdown finishes after stdin EOF", async (fixture) => {
+  const entered = join(fixture.root, "shutdown-started");
+  const release = join(fixture.root, "release-shutdown");
+  const finished = join(fixture.root, "shutdown-finished");
+  extend(fixture, `
+    import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+    export default pi => pi.on("session_shutdown", async () => {
+      appendFileSync(${JSON.stringify(entered)}, "started\\n");
+      while (!existsSync(${JSON.stringify(release)})) await Bun.sleep(10);
+      writeFileSync(${JSON.stringify(finished)}, "done");
+    });
+  `);
+  const child = Bun.spawn([bin, ...modelArgs, "--mode", "rpc", "--no-session"], {
+    cwd: fixture.root, env: { ...fixture.env, TMPDIR: fixture.root, PI_OFFLINE: "1" },
+    stdin: "pipe", stdout: "pipe", stderr: "pipe",
+  });
+  const stderr = new Response(child.stderr).text();
+  const reader = child.stdout.pipeThrough(new TextDecoderStream()).getReader();
+  const deadline = setTimeout(() => {
+    writeFileSync(release, "");
+    void stopParityChild(child);
+  }, 8_000);
+  try {
+    child.stdin.write('{"type":"get_state","id":"ready"}\n');
+    child.stdin.flush();
+    let firstFrame = "";
+    while (!firstFrame.includes("\n")) {
+      const chunk = await reader.read();
+      assert(!chunk.done, "RPC exited before startup");
+      firstFrame += chunk.value;
+    }
+    assert.equal(JSON.parse(firstFrame.split("\n")[0]).id, "ready");
+    child.kill("SIGTERM");
+    await waitUntil(() => existsSync(entered) || child.exitCode !== null, "RPC shutdown hook");
+    assert.equal(readFileSync(entered, "utf8"), "started\n");
+    child.stdin.end();
+    assert.equal(await Promise.race([child.exited.then(() => "exited"), Bun.sleep(50).then(() => "running")]), "running");
+    writeFileSync(release, "");
+    assert.equal(await child.exited, 143, await stderr);
+    assert.equal(readFileSync(finished, "utf8"), "done");
+    assert.equal(readFileSync(entered, "utf8"), "started\n");
+  } finally {
+    clearTimeout(deadline);
+    writeFileSync(release, "");
+    await stopParityChild(child);
+    await reader.cancel();
+    await stderr;
+  }
+});
+
+await cliScenario("[case-21214] Batch 13 stores new transcripts in the home-relative configured session directory", async (fixture) => {
+  updateSettings(fixture, { sessionDir: "~/sessions" });
+  const result = await batch9Cli(fixture, ["--print", ...modelArgs, "--session-id", "home-relative", "hello"]);
+  assert.equal(result.code, 0, result.stderr);
+  const directory = join(fixture.env.HOME, "sessions");
+  const filenames = readdirSync(directory).filter((name) => name.endsWith(".jsonl"));
+  assert.equal(filenames.length, 1);
+  const entries = entriesOnDisk(join(directory, filenames[0]));
+  assert.equal(entries[0].id, "home-relative");
+  assert.equal(entries.filter(({ message }) => message?.role === "user").length, 1);
+  assert(!existsSync(join(fixture.agentDir, "sessions")));
+});
+
+await cliScenario("[case-21215] Batch 13 falls back to normal storage when sessionDir is unset", async (fixture) => {
+  const result = await batch9Cli(fixture, ["--print", ...modelArgs, "--session-id", "default-storage", "hello"]);
+  assert.equal(result.code, 0, result.stderr);
+  const [state] = await batch9Responses<{ sessionFile: string }>(fixture, ["--session", "default-storage"], [{ type: "get_state" }]);
+  assert.equal(state.success, true);
+  assert(state.data.sessionFile.startsWith(join(fixture.agentDir, "sessions") + "/"));
+  assert.equal(entriesOnDisk(state.data.sessionFile)[0].id, "default-storage");
+});
+
+await cliScenario("[#21772] Batch 13 reads BOM-prefixed prompt frontmatter and both settings scopes", async (fixture) => {
+  addFixtureModels(fixture, { id: "bom-model" });
+  batch11File(fixture.agentDir, "settings.json", '\uFEFF{"defaultModel":"bom-model"}');
+  batch11File(fixture.root, ".pi/settings.json", '\uFEFF{"defaultProvider":"cli-test"}');
+  const path = batch11File(fixture.agentDir, "prompts/demo.md", "\uFEFF---\nname: demo\ndescription: Test\n---\nBody");
+  const commands = await batch11Commands(fixture);
+  assert.deepEqual(commands.filter(({ name }) => name === "demo"),
+    [{ name: "demo", path, description: "Test", source: "prompt" }]);
+  const result = await batch9Cli(fixture, ["--print", "--approve", "--no-session", "/demo"]);
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(JSON.parse(fixture.requests[0]).model, "bom-model");
+  assert.deepEqual(userText(fixture.requests[0]), ["Body"]);
+});
+
+await cliScenario("[case-21795] Batch 13 reload replaces an idle extension and fires its lifecycle hooks once", async (fixture) => {
+  const log = join(fixture.root, "reload.log");
+  const install = (version: string) => extend(fixture, `
+    import { appendFileSync } from "node:fs";
+    export default pi => {
+      for (const type of ["session_start", "session_shutdown"]) {
+        pi.on(type, ({ reason }) => appendFileSync(${JSON.stringify(log)},
+          JSON.stringify({ version: ${JSON.stringify(version)}, type, reason }) + "\\n"));
+      }
+      pi.registerCommand("version-command", {
+        handler: async (_args, ctx) => ctx.ui.notify(${JSON.stringify(version)}),
+      });
+    };
+  `);
+  install("VERSION-ONE");
+  await withTui(fixture, async (terminal) => {
+    await terminal.waitFor("cli-test/fixture");
+    terminal.write("/version-command\r");
+    await terminal.waitFor("VERSION-ONE");
+    install("VERSION-TWO");
+    terminal.write("/reload\r");
+    await waitUntil(() => readFileSync(log, "utf8").includes('"reason":"reload"'), "reload lifecycle");
+    terminal.write("/version-command\r");
+    await terminal.waitFor("VERSION-TWO");
+    assert.deepEqual(readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line)), [
+      { version: "VERSION-ONE", type: "session_start", reason: "startup" },
+      { version: "VERSION-ONE", type: "session_shutdown", reason: "reload" },
+      { version: "VERSION-TWO", type: "session_start", reason: "reload" },
+    ]);
+    terminal.write("/quit\r");
+    assert.equal(await terminal.exited, 0);
+  });
 });
 
 console.log(`mito CLI/RPC: ${passed} passed, ${failed} failed`);

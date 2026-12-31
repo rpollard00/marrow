@@ -158,6 +158,24 @@ async function within<T>(promise: Promise<T>, label: string, ms = 4_000): Promis
   }
 }
 
+async function reapChild(
+  child: { exitCode: number | null; signalCode: unknown; kill(signal: "SIGTERM" | "SIGKILL"): unknown },
+  exited: Promise<unknown>,
+) {
+  try {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGTERM");
+      try {
+        await within(exited, "child SIGTERM", 2_000);
+      } catch {
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      }
+    }
+  } finally {
+    await exited;
+  }
+}
+
 class Peer {
   constructor(readonly inbox: Inbox, readonly send: (body: Buffer) => void,
     readonly close: () => void, readonly ended: Promise<unknown>) {}
@@ -366,14 +384,7 @@ async function main() {
   async function stop() {
     const child = daemon;
     if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
-    const exited = once(child, "exit");
-    child.kill("SIGTERM");
-    try {
-      await within(exited, "graceful daemon exit", 2_000);
-    } catch {
-      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-    }
-    await exited;
+    await reapChild(child, once(child, "exit"));
   }
   async function local(greet = true) {
     const peer = await unix(path);
@@ -407,11 +418,12 @@ async function main() {
     });
     let log = "";
     for (const stream of [proc.stdout, proc.stderr]) stream.on("data", chunk => { log += chunk; });
+    const exited = once(proc, "exit");
     try {
-      const [status] = await within(once(proc, "exit"), label, timeout);
+      const [status] = await within(exited, label, timeout);
       eq(status, 0, log || label);
     } finally {
-      if (proc.exitCode === null && proc.signalCode === null) proc.kill();
+      await reapChild(proc, exited);
     }
   }
   async function writeWal(test: string) {
@@ -422,10 +434,7 @@ async function main() {
     try {
       eq(await within(writer.exited, "second WAL writer", 180_000), 0);
     } finally {
-      if (writer.exitCode === null) {
-        writer.kill();
-        await within(writer.exited, "stopping WAL writer");
-      }
+      await reapChild(writer, writer.exited);
     }
   }
 
@@ -686,17 +695,23 @@ async function main() {
       for (const state of states) eq(state.members.get(0), [["r", { version: 1, value: "dark" }]]);
       await c.result(1);
     });
+    // A place name is capped at 200 characters. Carry the compressible data in
+    // the persisted directory field so both the request and replies stay large.
+    const paddedDirectory = (value: string, count: number) =>
+      dirs.home + "/" + value.repeat(count);
     await run("daemon inflates a compressed request larger than 16 KiB decoded", async () => {
       const c = await local();
-      const name = "text".repeat(8_000);
+      const name = "Compressed place";
+      const directory = paddedDirectory("text", 8_000);
       c.send(hold(1, PLACES));
       await c.bound(1);
-      c.send(call(1, 1, 1, { id: "wire-compressed", name, directory: dirs.home }, true));
+      c.send(call(1, 1, 1, { id: "wire-compressed", name, directory }, true));
       const [state] = await c.states();
       const reply = await c.result(1);
       eq(reply.compressed, 1);
       eq(state.compressed, 1);
       eq((reply.body as { name: string }).name, name);
+      eq((reply.body as { directory: string }).directory, directory);
       eq(state.members.get(0), [["r", reply.body]]);
     });
     await run("daemon receives an uncompressed Unix Wire frame larger than 256 KiB", async () => {
@@ -1211,15 +1226,17 @@ async function main() {
       });
       await run(`${transport} compresses large nested State delta and Result byte-exact`, async () => {
         const c = await open();
-        const pad = "nested-frame-".repeat(1500);
+        const pad = "Nested frame";
+        const directory = paddedDirectory("nested-frame-", 1500);
         c.send(hold(1, PLACES));
         await c.bound(1);
-        c.send(call(1, 1, 1, { id: `big-${transport.toLowerCase()}`, name: pad, directory: dirs.home }));
+        c.send(call(1, 1, 1, { id: `big-${transport.toLowerCase()}`, name: pad, directory }));
         const [st] = await c.states();
         const res = await c.result(1);
         eq(st.compressed, 1);
         eq(res.compressed, 1);
         eq((res.body as { name: string }).name, pad);
+        eq((res.body as { directory: string }).directory, directory);
         eq(st.members.get(0), [["r", res.body]]);
       });
       await run(`${transport} rejects malformed Bound error JSON and truncated State part`, async () => {
@@ -1793,7 +1810,7 @@ async function main() {
         ok(before !== after);
         eq(readFileSync(marker("connected-1"), "utf8").replaceAll("-", ""), after);
       } finally {
-        if (probe.exitCode === null && probe.signalCode === null) probe.kill();
+        await reapChild(probe, finished);
       }
     });
     await run("matched flags-3 zero-segment Result with $bytes:0 on a non-byte method is rejected cleanly", async () => {
@@ -1842,7 +1859,7 @@ async function main() {
       ok(typeof ticket === "string" && ticket.length >= 32);
       return ticket;
     }
-    async function attach(ticket: string) {
+    async function attach(ticket: string, callWindow = 20) {
       const socket = new WebSocket(`ws://127.0.0.1:${port}/chord`, {
         protocols: ["pi-roam", `pi.token.${token}`],
         headers: { Origin: `http://127.0.0.1:${port}`, "X-Pi-Relay-Ticket": ticket },
@@ -1858,7 +1875,7 @@ async function main() {
         socket.onerror = () => fail(new Error("peer rejected"));
       }), "worker registration");
       const incarnation = randomUUID();
-      peer.send(wire(W.hello, v(6), Buffer.from(incarnation.replaceAll("-", ""), "hex"), v(20)));
+      peer.send(wire(W.hello, v(6), Buffer.from(incarnation.replaceAll("-", ""), "hex"), v(callWindow)));
       const reply = await peer.frame(W.hello);
       eq(reply.uint(), 6);
       reply.raw(16);
@@ -4054,6 +4071,197 @@ async function main() {
         eq(await bindPeer(page, target, session, 2), origin);
       });
 
+      // Batch 8: Unix relay outcomes from the Chord remote suites.
+      await run("[#17436] a first Bound reports a member already failed before the Hold", async () => {
+        const session = "b8BoundFailure";
+        seedSession(session);
+        const [page, target] = await Promise.all([local(), worker(session)]);
+        page.send(routed(1, session));
+        const origin = await receivedHold(target, session);
+        const failure = pluginError("unavailable", "source failed");
+        const frame = wire(W.bound, v(1), v(1), v(1), v(0), v(1),
+          v(1), part("healthy"), v(2), v(0), text(JSON.stringify(failure)));
+        target.send(upstream(origin, frame));
+        const bound = await page.bound(1);
+        eq([bound.grants, [...bound.members], bound.failures], [[0], [[1, "healthy"]], [[0, failure]]]);
+        await credit(target, origin);
+        target.send(upstream(origin, wire(W.state, v(1), stateEntry(1, "healed"))));
+        const [healed] = await page.states();
+        eq([healed.id, healed.failures, healed.members.get(0)], [1, [], [["r", "healed"]]]);
+        await credit(target, origin);
+      });
+      await run("[#17469] a routed rebind carries the new member failure and can heal on that binding", async () => {
+        const { page, target, origin } = await unixRoute("b8RebindFailure");
+        const failure = pluginError("unavailable", "successor source failed");
+        target.send(upstream(origin, wire(12, v(1))));
+        await expectWire(page, wire(12, v(1)));
+        target.send(upstream(origin,
+          wire(W.bound, v(1), v(1), v(0), v(0), v(2), v(0), text(JSON.stringify(failure)))));
+        const rebound = await page.bound(1);
+        eq([...rebound.members], []);
+        eq(rebound.failures, [[0, failure]]);
+        await credit(target, origin);
+        target.send(upstream(origin, wire(W.state, v(1), stateEntry(1, "healed"))));
+        const [state] = await page.states();
+        eq([state.id, state.failures, [...state.members]], [1, [], [[0, [["r", "healed"]]]]]);
+        await credit(target, origin);
+      });
+      await run("[#17588] first Bounds can carry constants, member failures and an empty grant together", async () => {
+        const session = "b8MixedBound";
+        seedSession(session);
+        const [page, target] = await Promise.all([local(), worker(session)]);
+        page.send(routed(1, session));
+        page.send(routed(2, session));
+        const origin = await receivedHold(target, session, 1);
+        eq(await receivedHold(target, session, 2), origin);
+        const failure = pluginError("unavailable", "watched member failed");
+        const frame = wire(W.bound, v(2),
+          v(1), v(1), v(0), v(1), v(0), part("constant"), v(2), v(1), text(JSON.stringify(failure)),
+          v(2), v(0), v(0), v(0));
+        target.send(upstream(origin, frame));
+        const reader = await page.frame(W.bound);
+        const [first, second] = reader.list(() => decodeBound(reader));
+        reader.done();
+        eq([first.id, first.grants, [...first.members], first.failures], [1, [0], [[0, "constant"]], [[1, failure]]]);
+        eq([second.id, second.grants, [...second.members], second.failures], [2, [], [], []]);
+        page.send(wire(W.ack));
+        await credit(target, origin);
+      });
+      await run("[#17486] a forwarded Call survives the worker's Loading and receives the result after rebind", async () => {
+        const { page, target, origin } = await unixRoute("b8WorkerReloadCall");
+        await routedCall(page, target, origin, 4);
+        const loading = wire(12, v(1));
+        target.send(upstream(origin, loading));
+        await expectWire(page, loading);
+        target.send(upstream(origin, snapshot(1, "successor")));
+        eq((await page.bound(1)).members.get(0), "successor");
+        await credit(target, origin);
+        target.send(upstream(origin, routedResult(4, 2)));
+        eq((await page.result(4)).body, 2);
+      });
+      await run("[#17487] dropping a Unix consumer during Loading ends its pending worker origin", async () => {
+        const { page, target, origin, session } = await unixRoute("b8ClosedDuringReload");
+        await routedCall(page, target, origin, 8);
+        target.send(upstream(origin, wire(12, v(1))));
+        await expectWire(page, wire(12, v(1)));
+        page.close();
+        await within(page.ended, "consumer closed during Loading");
+        await expectWire(target, upstream(origin, wire(14)));
+        const next = await local();
+        const current = await bindPeer(next, target, session);
+        ok(current !== origin);
+        target.send(upstream(origin, routedResult(8, "discarded")));
+        await target.ping();
+        await next.ping();
+      });
+      await run("[#17547] aborting a forwarded Call drops its late Result and preserves the binding", async () => {
+        const { page, target, origin } = await unixRoute("b8LateCancelledResult");
+        await routedCall(page, target, origin, 12);
+        page.send(wire(W.abort, v(12)));
+        await expectWire(target, upstream(origin, wire(W.abort, v(12))));
+        target.send(upstream(origin, routedResult(12, "cancelled")));
+        await target.ping();
+        await routedCall(page, target, origin, 13);
+        target.send(upstream(origin, routedResult(13, "live")));
+        eq((await page.result(13)).body, "live");
+      });
+      await run("[#17579] a native Call sends waiting State from both Holds before its Result", async () => {
+        const { page } = await unixRoute("b8WindowAnswer");
+        const writer = await unixPlaces();
+        for (const id of [10, 11]) {
+          page.send(hold(id, PLACES));
+          await unackedBound(page, id);
+        }
+        const row = await putPlace(writer, "b8-window-answer", "Both watchers");
+        await page.ping();
+        page.send(call(1, 10, 0, { method: "places.get", id: row.id }));
+        const waiting = await unackedState(page);
+        eq(waiting.map(state => [state.id, state.members.get(0)]), [[10, [["r", row]]], [11, [["r", row]]]]);
+        eq((await page.result(1)).body, row);
+        for (let i = 0; i < 3; i++) page.send(wire(W.ack));
+        await page.ping();
+      });
+      // Chord remote/relay.test.ts: open workers with their advertised Call credit.
+      async function windowRoute(session: string, calls = 2) {
+        seedSession(session);
+        const [page, target] = await Promise.all([local(), issueTicket(session).then(ticket => attach(ticket, calls))]);
+        return { page, target, origin: await bindPeer(page, target, session), session };
+      }
+      async function sendWindowCalls(page: Peer, target: Peer, origin: number, count: number) {
+        for (let id = 0; id < count; id++) page.send(call(id, 1, 0));
+        await page.ping();
+        for (const id of [0, 1]) await expectWire(target, upstream(origin, call(id, 1, 0)));
+        await target.ping();
+      }
+      await run("[#17634] the relay drains Calls in order as a Result and Error free worker credit", async () => {
+        const { page, target, origin } = await windowRoute("b8ResultCredit");
+        await sendWindowCalls(page, target, origin, 5);
+        target.send(upstream(origin, routedResult(0, "done")));
+        eq((await page.result(0)).body, "done");
+        await expectWire(target, upstream(origin, call(2, 1, 0)));
+        const error = pluginError("unavailable", "worker declined");
+        target.send(upstream(origin, errorFrame(1, error)));
+        eq(await page.error(1), error);
+        await expectWire(target, upstream(origin, call(3, 1, 0)));
+        await target.ping();
+        target.send(upstream(origin, routedResult(2, "next")));
+        eq((await page.result(2)).body, "next");
+        await expectWire(target, upstream(origin, call(4, 1, 0)));
+      });
+      await run("[#17636] Abort removes a waiting Call and a forwarded Call frees its slot", async () => {
+        const { page, target, origin } = await windowRoute("b8CancelCredit");
+        await sendWindowCalls(page, target, origin, 4);
+        page.send(wire(W.abort, v(2)));
+        page.send(wire(W.abort, v(0)));
+        await expectWire(target, upstream(origin, wire(W.abort, v(0))));
+        await expectWire(target, upstream(origin, call(3, 1, 0)));
+        await target.ping();
+        target.send(upstream(origin, routedResult(3, "survived")));
+        eq((await page.result(3)).body, "survived");
+      });
+      await run("[#17638] a disconnected Unix consumer has no queued Calls sent and sends one Closed upstream", async () => {
+        const { page, target, origin } = await windowRoute("b8ClosedCredit");
+        await sendWindowCalls(page, target, origin, 3);
+        page.close();
+        await expectWire(target, upstream(origin, wire(14)));
+        await target.ping();
+      });
+      // Mega-Batch 9: remote/relay.test.ts through the Unix worker route.
+      await run("[#17649] the relay forwards Gone and forgets the worker route for that Hold", async () => {
+        const { page, target, origin, session } = await unixRoute("b9Gone");
+        const error = { kind: "chord", error: { code: "unavailable", message: "revoked" } };
+        const gone = wire(W.gone, v(1), text(JSON.stringify(error)));
+        target.send(upstream(origin, gone));
+        await expectWire(page, gone);
+        page.send(call(9, 1, 0));
+        await page.ping();
+        await target.ping();
+        eq(await bindPeer(page, target, session), origin);
+        await routedCall(page, target, origin, 10);
+        target.send(upstream(origin, routedResult(10, "fresh route")));
+        eq((await page.result(10)).body, "fresh route");
+      });
+      await run("[#17550] reusing an in-flight routed Call ID closes the sending Unix connection", async () => {
+        const { page, target, origin } = await unixRoute("b9DuplicateCall");
+        await routedCall(page, target, origin, 12);
+        page.send(call(12, 1, 0));
+        await within(page.ended, "duplicate live Call rejection");
+        await expectWire(target, upstream(origin, wire(14)));
+        await target.ping();
+      });
+      await run("[#17540] the Unix owner's Workspace Hold has the owner grant and initial snapshot", async () => {
+        const localOwner = await local();
+        const browserOwner = await web();
+        const request = hold(1, WORKSPACE, { workspace: "home" }, [1]);
+        for (const peer of [localOwner, browserOwner]) peer.send(request);
+        const [native, browser] = await Promise.all([localOwner.bound(1), browserOwner.bound(1)]);
+        eq(native.members, browser.members);
+        eq(native.grants, browser.grants);
+        ok(native.grants.includes(1) && native.grants.includes(6));
+        eq(native.failures, []);
+        eq(native.follows, 1);
+      });
+
     } finally {
       relayDb.close();
     }
@@ -4188,8 +4396,9 @@ async function main() {
       peer.send(hold(1, PLACES));
       await peer.bound(1);
       for (const [id, size, compressed] of [[1, 5_400, 0], [2, 16_385, 1]]) {
-        const name = "x".repeat(size);
-        peer.send(call(id, 1, 1, { id: `batch4-ascii-${id}`, name }));
+        const name = "x";
+        const directory = "/" + "x".repeat(size - 100);
+        peer.send(call(id, 1, 1, { id: `b8c${id}`, name, directory }));
         await peer.states();
         const reply = await peer.frame(W.result);
         eq([reply.uint(), reply.uint()], [id, 1]);
@@ -4198,7 +4407,9 @@ async function main() {
         eq(tag % 2, compressed);
         if (compressed) ok(Math.floor(tag / 2) < 200);
         reply.offset = start;
-        eq((reply.jsonPart() as { name: string }).name, name);
+        const body = reply.jsonPart() as { name: string; directory: string };
+        eq(body.name, name);
+        eq(body.directory, directory);
         reply.done();
       }
     });
@@ -4207,25 +4418,29 @@ async function main() {
       peer.send(hold(1, PLACES));
       await peer.bound(1);
       for (const [id, char, compressed] of [[1, "x", 0], [2, "界", 1]] as const) {
-        const name = char.repeat(6_000);
-        peer.send(call(id, 1, 1, { id: `batch4-utf8-${id}`, name }));
+        const name = char.repeat(100);
+        const directory = paddedDirectory(char, 6_000);
+        peer.send(call(id, 1, 1, { id: `batch4-utf8-${id}`, name, directory }));
         await peer.states();
         const result = await peer.result(id);
         eq(result.compressed, compressed);
         eq((result.body as { name: string }).name, name);
+        eq((result.body as { directory: string }).directory, directory);
       }
     });
     await run("[#16381] the provider opens a raw-deflated argument within the decoded limit", async () => {
       const peer = await local();
       peer.send(hold(1, PLACES));
       await peer.bound(1);
-      const name = "x".repeat(99_000);
-      const request = call(1, 1, 1, { id: "batch4-inflated", name }, true);
+      const name = "Deflated arguments";
+      const directory = paddedDirectory("x", 99_000);
+      const request = call(1, 1, 1, { id: "batch4-inflated", name, directory }, true);
       ok(request.length < 1_000);
       peer.send(request);
       const [state] = await peer.states();
       const { body } = await peer.result(1);
       eq((body as { name: string }).name, name);
+      eq((body as { directory: string }).directory, directory);
       eq(state.members.get(0), [["r", body]]);
     });
     await run("[#16385] a corrupt raw DEFLATE argument is a protocol error", async () => {
@@ -5102,8 +5317,8 @@ async function main() {
       await peer.bound(1);
       return peer;
     }
-    async function putPlace(peer: Peer, id: string, name: string, callId = 1) {
-      peer.send(call(callId, 1, 1, { id, name }));
+    async function putPlace(peer: Peer, id: string, name: string, callId = 1, directory?: string) {
+      peer.send(call(callId, 1, 1, { id, name, directory }));
       const changes = await peer.states();
       const { body } = await peer.result(callId);
       const row = body as PlaceRow;
@@ -5187,7 +5402,13 @@ async function main() {
     await run("[#16341] queued replies retain their own payloads across later encodes", async () => {
       const c = await unixPlaces();
       const a = await putPlace(c, "b6-buffer-a", "Earlier");
-      const b = await putPlace(c, "b6-buffer-b", "Later".repeat(4_000));
+      const name = "Later";
+      const directory = paddedDirectory("Later", 4_000);
+      c.send(call(1, 1, 1, { id: "b6-buffer-b", name, directory }));
+      const [state] = await c.states();
+      const b = (await c.result(1)).body as PlaceRow & { directory: string };
+      eq([b.id, b.name, b.directory], ["b6-buffer-b", name, directory]);
+      eq([state.id, state.members.get(0)], [1, [["r", b]]]);
       const requests = [a.id, b.id, a.id, b.id];
       c.write(Buffer.concat(requests.map((id, n) => ipc(IPC.wire, call(n, 1, 0, { method: "places.get", id })))));
       const results = [];
@@ -5217,7 +5438,9 @@ async function main() {
     await run("[#16368] Unix mutations preserve strings across encoder buffer growth", async () => {
       const c = await unixPlaces();
       for (const n of [1_023, 1_024, 1_025, 4_095, 4_096, 4_097]) {
-        const row = await putPlace(c, `b6-grow-${n}`, "a".repeat(n - 2) + "界!");
+        const directory = paddedDirectory("a", n - 2) + "界!";
+        const row = await putPlace(c, `b6-grow-${n}`, "Buffer growth", n, directory);
+        eq((row as PlaceRow & { directory: string }).directory, directory);
         c.send(call(n, 1, 0, { method: "places.get", id: row.id }));
         eq((await c.result(n)).body, row);
       }
@@ -5324,7 +5547,7 @@ async function main() {
       ok(typeof error.message === "string" && error.message.length > 0);
       return error.message as string;
     }
-    await run("[#11483] removing a direct child workspace updates the held children", async () => {
+    await run("[case-11483] removing a direct child workspace updates the held children", async () => {
       const root = await createWorkspace("home", "Batch 6 removal");
       const middle = await createWorkspace(root, "Middle");
       const leaf = await createWorkspace(middle, "Leaf");
@@ -5444,7 +5667,7 @@ async function main() {
       eq((await replayList(peer, next, 0, paths)).rows, []);
       await peer.ping();
     });
-    await run("[#9886] the archive list includes nested archived roots newest first", async () => {
+    await run("[case-9886] the archive list includes nested archived roots newest first", async () => {
       const root = await createWorkspace("home", "Batch 6 newest archive");
       const parent = await createWorkspace(root, "Parent");
       const nested = await createWorkspace(parent, "Earlier nested");
@@ -5457,7 +5680,7 @@ async function main() {
       eq(page.moreAfter, false);
     });
     const archivedPlaceContract: Contract = ["pi.things.archived-place", 1, "fef26bc85975f71f"];
-    await run("[#9898] ArchivedPlace gives parent and name only for a visible archived row", async () => {
+    await run("[case-9898] ArchivedPlace gives parent and name only for a visible archived row", async () => {
       const root = await createWorkspace("home", "Batch 6 archived place");
       const archived = await createWorkspace(root, "Archived");
       const live = await createWorkspace(root, "Live");
@@ -5758,7 +5981,7 @@ async function main() {
       eq(withActivity.rows.map(({ activity, ...row }) => row), value.rows);
       ok(withActivity.rows.every(row => row.activity?.attention === "none"));
     });
-    await run("[#11605] archiving a folder removes its sessions together from a held RolePlaces view", async () => {
+    await run("[case-11605] archiving a folder removes its sessions together from a held RolePlaces view", async () => {
       const root = await createWorkspace("home", "Batch 7 session view");
       const folder = await createWorkspace(root, "Archivable folder");
       const sessions = await Promise.all(["First", "Second"].map(name => createWorkspace(folder, name, "pi.sessions.session")));
@@ -5820,7 +6043,7 @@ async function main() {
       eq((await thingPeer(instructions, thing)).bound.members.get(1), "typed data");
     });
 
-    await run("[#2356] a held folder alias resolves its target after the missing directory is created", async () => {
+    await run("[case-2356] a held folder alias resolves its target after the missing directory is created", async () => {
       const dir = fileFixture("b7flnk-");
       const target = join(dir, "target");
       const alias = join(dir, "alias");
@@ -5880,7 +6103,7 @@ async function main() {
       eq(state.id, 1);
       ok(state.members.size > 0);
     }
-    await run("[#3290] document Make, replacement and edit enforce the two-MiB UTF-8 bound", async () => {
+    await run("[case-3290] document Make, replacement and edit enforce the two-MiB UTF-8 bound", async () => {
       const value = "界".repeat(Math.floor((2 * 1024 * 1024) / 3));
       const workspace = await workspacePeer("home");
       for (const [i, markdown] of [value + "界", value + "😀"].entries()) {
@@ -5892,7 +6115,7 @@ async function main() {
         "Invalid document operation or ambiguous edit");
       eq(await callMethod(peer, 3, 1, {}), { markdown: "replace-me" });
     });
-    await run("[#3288] a document edit applies exact matches in order and rejects a batch atomically", async () => {
+    await run("[case-3288] a document edit applies exact matches in order and rejects a batch atomically", async () => {
       const { peer } = await makeDocument("Batch 7 edit order", "alpha beta alpha");
       await editDocument(peer, 1, [{ old: "beta", new: "middle" }, { old: "alpha middle", new: "first" }]);
       eq(await callMethod(peer, 2, 1, {}), { markdown: "first alpha" });
@@ -6247,6 +6470,957 @@ async function main() {
       eq((await readMember(PREF, { key: "pi.chrome.theme" })).value, value);
     });
 
+    // Batch 8: live Unix provider snapshots, Calls and State.
+    await run("[#17389] a newly held workspace is hydrated and immediately callable under the Unix owner grant", async () => {
+      const workspace = await createWorkspace("home", "Batch 8 hydrated");
+      const peer = await local();
+      peer.send(hold(1, WORKSPACE, { workspace }, [1]));
+      const bound = await peer.bound(1);
+      eq(bound.members.get(1), { rows: [], moreAfter: false });
+      eq((bound.members.get(2) as { name: string }).name, "Batch 8 hydrated");
+      ok(bound.grants.includes(6));
+      eq(await callMethod(peer, 1, 6, { name: "Renamed" }), undefined);
+      const [state] = await peer.states();
+      const ops = state.members.get(2) as unknown[][];
+      ok(ops.some(op => op[0] === "s" && JSON.stringify(op[1]) === '["name"]' && op[2] === "Renamed"));
+      eq((await workspaceInfo(workspace)).value.name, "Renamed");
+    });
+    await run("[#17390] a directory refresh delivers its rows and count in one State entry", async () => {
+      const dir = fileFixture("b8batch");
+      writeFileSync(join(dir, "first"), "");
+      const peer = await local();
+      const { page, status } = await folderView(peer, 1, dir);
+      eq(status, { kind: "read", count: 1 });
+      writeFileSync(join(dir, "last"), "");
+      eq(await callMethod(peer, 1, 1, {}), undefined);
+      const [state, ...extra] = await peer.states();
+      eq(extra, []);
+      eq([...state.members.keys()].sort(), [0, 1]);
+      eq(state.members.get(1), [["s", ["count"], 2]]);
+      const next = applyWindowOps(page, state.members.get(0) as unknown[][], new Map());
+      eq(next.rows.map(row => row.name), ["first", "last"]);
+      await peer.ping();
+    });
+    await run("[#15217] Apply preserves a folder Hold's expanded page", async () => {
+      const dir = fileFixture("b8pgap-");
+      const names = Array.from({ length: 210 }, (_, n) => "entry-" + String(n).padStart(3, "0"));
+      for (const name of names) writeFileSync(join(dir, name), "");
+      const peer = await local();
+      const first = (await folderView(peer, 1, dir)).page;
+      eq([first.rows.map(row => row.name), first.moreAfter], [names.slice(0, 200), true]);
+      await callMethod(peer, 1, 0, {});
+      const expanded = await replayList(peer, first);
+      eq([expanded.rows.map(row => row.name), expanded.moreAfter], [names, false]);
+      eq((await command("apply")).value, "applied");
+      await peer.ping();
+      // Refresh after Apply must append into the expanded window.
+      writeFileSync(join(dir, "z-last"), "");
+      eq(await callMethod(peer, 2, 1, {}), undefined);
+      const next = await replayList(peer, expanded, 0);
+      eq([next.rows.map(row => row.name), next.moreAfter], [[...names, "z-last"], false]);
+    });
+    await run("[#11009] RolePlaces projects the selected root and its live subtree only", async () => {
+      const top = await createWorkspace("home", "Batch 8 ancestor");
+      const root = await createWorkspace(top, "Selected");
+      const leaf = await createWorkspace(root, "Descendant");
+      await createWorkspace(top, "Sibling");
+      const result = (await rolePlaces(root)).value;
+      eq(result.rows.map(row => row.workspace).sort(), [root, leaf].sort());
+      eq(result.rows.find(row => row.workspace === leaf)?.path.slice(-3).map(row => row.workspace), [top, root, leaf]);
+      eq(result.moreAfter, false);
+    });
+    await run("[#3289] an open document Hold still receives a text edit after Apply", async () => {
+      const { thing, peer } = await makeDocument("Batch 8 live reload", "# Plan\n\nFirst step\n");
+      eq((await command("apply")).value, "applied");
+      await peer.ping();
+      await editDocument(peer, 1, [{ old: "First", new: "Reloaded" }]);
+      eq(await callMethod(peer, 2, 1, {}), { markdown: "# Plan\n\nReloaded step\n" });
+      eq(await callMethod((await thingPeer(documentContract, thing)).peer, 1, 1, {}),
+        { markdown: "# Plan\n\nReloaded step\n" });
+    });
+    await run("[#5189] live Apply preserves search hits and scan bookmarks", async () => {
+      const session = "b8-search-apply";
+      const text = "purple field notebook";
+      const search = await searchPeer();
+      const cursor = await search.index(session, 0, 1, text);
+      const hits = await search.matches(session, "field notebook");
+      eq(hits.map(hit => [hit.entry, hit.snippet]), [[1, text]]);
+      eq((await command("apply")).value, "applied");
+      eq(await search.bookmark(session), cursor);
+      eq(await search.matches(session, "field notebook"), hits);
+      eq(await (await searchPeer()).matches(session, "field notebook"), hits);
+    });
+    await run("[#5197] a lost index reply resumes at the stored bookmark without a duplicate hit", async () => {
+      const session = "b8-search-lost-reply";
+      const writer = await local();
+      writer.send(hold(1, ["things", 1, PLACES[2]]));
+      await writer.bound(1);
+      const args = { method: "search.index_retry", session, after: 0, through: 1, entry: 1,
+        conversation: 1, text: "jasmine window", role: "user" };
+      writer.send(call(1, 1, 0, args));
+      const observer = await searchPeer();
+      const deadline = Date.now() + 4_000;
+      while ((await observer.bookmark(session)).through === 0) {
+        ok(Date.now() < deadline, "index commit with an unread reply");
+        await Bun.sleep(10);
+      }
+      writer.close();
+      await within(writer.ended, "lost search reply");
+      const reader = await searchPeer();
+      eq((await reader.bookmark(session)).through, 1);
+      eq((await reader.index(session, 0, 1, args.text)).through, 1);
+      eq((await reader.matches(session, "jasmine window")).map(hit => [hit.entry, hit.snippet]), [[1, args.text]]);
+    });
+    await run("[#2428] tracked and untracked VCS changes are merged in path order", async () => {
+      const { dir } = await repoFixture();
+      writeFileSync(join(dir, "z-last.txt"), "new\n");
+      writeFileSync(join(dir, "base.txt"), "changed\n");
+      writeFileSync(join(dir, "a-first.txt"), "new\n");
+      const { files, folders, cut } = await changedFiles(await reviewPeer(), 1, dir);
+      eq([files.map(row => [row.path, row.status, row.additions, row.deletions]), folders, cut],
+        [[["a-first.txt", "added", 1, 0], ["base.txt", "modified", 1, 1], ["z-last.txt", "added", 1, 0]], [], false]);
+    });
+    await run("[#17928] a held preference starts at its snapshot and receives each subsequent committed value", async () => {
+      const watch = await readMember<{ version: number; value: string }>(PREF, { key: "pi.chrome.theme" });
+      const writer = await readMember<typeof watch.value>(PREF, { key: "pi.chrome.theme" });
+      eq(writer.value, watch.value);
+      const choices = watch.value.value === "dark" ? ["light", "dark"] : ["dark", "light"];
+      const paths = new Map<number, unknown>();
+      for (const [id, value] of choices.entries()) {
+        const expected = { version: 1, value };
+        writer.peer.send(call(id, 1, 0, expected));
+        const [change] = await watch.peer.states();
+        eq([change.id, [...change.members.keys()]], [1, [0]]);
+        const edits = [];
+        for (const [verb, path, next] of change.members.get(0) as [string, number | string[], unknown][]) {
+          if (verb === "#") paths.set(path as number, next);
+          else edits.push([verb, typeof path === "number" ? paths.get(path) : path, next]);
+        }
+        eq(edits, [["s", ["value"], value]]);
+        eq((await writer.peer.states())[0].members.get(0), [["r", expected]]);
+        eq((await writer.peer.result(id)).body, undefined);
+      }
+      await watch.peer.ping();
+    });
+    await run("[#14330] a reconstructed children array carries a narrow update for its renamed row", async () => {
+      const root = await createWorkspace("home", "Batch 8 leaf edit");
+      const first = await createWorkspace(root, "Before");
+      const second = await createWorkspace(root, "Unaffected");
+      const { peer, page } = await childrenWatch(root);
+      const firstIndex = page.rows.findIndex(row => row.workspace === first);
+      ok(firstIndex >= 0);
+      await renameWorkspace(first, "After");
+      const [state] = await peer.states();
+      const ops = state.members.get(1) as unknown[][];
+      ok(ops.some(op => op[0] === "s" && JSON.stringify(op[1]) === JSON.stringify(["rows", firstIndex, "name"])
+        && op[2] === "After"));
+      ok(ops.every(op => op[0] === "s" || op[0] === "#"));
+      const paths = new Map<unknown, unknown[]>(ops.filter(([op]) => op === "#")
+        .map(([, id, path]) => [id, path as unknown[]]));
+      for (const [verb, path] of ops) {
+        if (verb === "#") continue;
+        const fields = typeof path === "number" ? paths.get(path) : path;
+        ok(Array.isArray(fields));
+        eq(fields.slice(0, 2), ["rows", firstIndex]);
+      }
+      const next = (await childrenWatch(root)).page;
+      eq(next.rows[firstIndex].name, "After");
+      eq(next.rows.find(row => row.workspace === second), page.rows.find(row => row.workspace === second));
+    });
+    await run("[#2425] VCS Stack yields real Git commit metadata newest first", async () => {
+      const { dir, git, initial } = await repoFixture();
+      writeFileSync(join(dir, "base.txt"), "second version\n");
+      await git("commit", "-am", "Later revision");
+      const next = await git("rev-parse", "HEAD");
+      writeFileSync(join(dir, "base.txt"), "working version\n");
+      const { stack } = await stackAt(await reviewPeer(), 1, dir);
+      eq(stack?.revisions.filter(row => row.kind === "commit").map(row => [row.revision, row.author, row.title]),
+        [[next, "Fixture Author", "Later revision"], [initial, "Fixture Author", "Initial revision"]]);
+    });
+    await run("[#2426] a committed rename retains both the old and new paths in VCS Files", async () => {
+      const { dir, git } = await repoFixture();
+      await git("mv", "base.txt", "moved.txt");
+      await git("commit", "-m", "Rename base");
+      const revision = await git("rev-parse", "HEAD");
+      const { files } = await callMethod(await reviewPeer(), 1, 2, {
+        at: repoAt(dir), range: { from: revision, to: revision },
+      }) as Changes;
+      eq(files, [{ path: "moved.txt", previous: "base.txt", status: "renamed", additions: 0, deletions: 0, binary: false }]);
+    });
+    await run("[#2427] VCS numstats attach rename counts to the new path and distinguish binary additions", async () => {
+      const { dir, git } = await repoFixture();
+      writeFileSync(join(dir, "base.txt"), "one\ntwo\nthree\nfour\nfive\n");
+      await git("commit", "-am", "Text to rename");
+      await git("mv", "base.txt", "moved.txt");
+      writeFileSync(join(dir, "moved.txt"), "one\ntwo\nthree\nfour\nchanged\n");
+      writeFileSync(join(dir, "image.bin"), Buffer.of(0, 1, 2, 3));
+      await git("add", "-A");
+      await git("commit", "-m", "Rename and add binary");
+      const revision = await git("rev-parse", "HEAD");
+      const { files } = await callMethod(await reviewPeer(), 1, 2, {
+        at: repoAt(dir), range: { from: revision, to: revision },
+      }) as Changes;
+      eq(files.map(file => [file.path, file.binary, file.additions, file.deletions]),
+        [["image.bin", true, 0, 0], ["moved.txt", false, 1, 1]]);
+    });
+    // Roam files/search.test.ts and files/server.test.ts through the Unix Files contract.
+    await run("[#2318] Unix file search returns the best relative file and folder matches within its result limit", async () => {
+      const dir = fileFixture("b8find-");
+      mkdirSync(join(dir, "source"));
+      mkdirSync(join(dir, "config"));
+      writeFileSync(join(dir, "source", "config.ts"), "");
+      writeFileSync(join(dir, "other.md"), "");
+      const match = await findFiles(dir, "config");
+      eq(match.files.map(row => [row.path, row.kind]), [["config", "directory"], ["source/config.ts", "file"]]);
+      eq(match.partial, false);
+      for (let i = 0; i < 25; i++) writeFileSync(join(dir, "config-" + i), "");
+      eq((await findFiles(dir, "config")).files.length, 20);
+    });
+    await run("[#2358] Unix file content reports only the size of oversized text and of binary files", async () => {
+      const dir = fileFixture("b8read-");
+      const peer = await filesPeer();
+      const big = join(dir, "too-big.txt");
+      const binary = join(dir, "binary");
+      const latin1 = join(dir, "latin1.txt");
+      writeFileSync(big, "x".repeat(1024 * 1024 + 1));
+      writeFileSync(binary, Buffer.of(104, 0, 105));
+      writeFileSync(latin1, Buffer.of(0xe9));
+      eq(await callMethod(peer, 1, 9, { path: big }), { kind: "download", size: 1024 * 1024 + 1 });
+      eq(await callMethod(peer, 2, 9, { path: binary }), { kind: "download", size: 3 });
+      eq(await callMethod(peer, 3, 9, { path: latin1 }), { kind: "download", size: 1 });
+    });
+    await run("[#11535] a present workspace binds as present with callable methods", async () => {
+      const root = await createWorkspace("home", "Batch 8 present");
+      const { peer, bound } = await childrenWatch(root);
+      const info = bound.members.get(2) as { workspace: string; present: boolean };
+      eq([info.workspace, info.present], [root, true]);
+      ok(bound.grants.includes(6));
+      eq(await callMethod(peer, 1, 6, { name: "Still present" }), undefined);
+      eq((await workspaceInfo(root)).value.name, "Still present");
+    });
+    // Chord list and delta tests through live folder snapshots and native State ops.
+    const numberedFolder = (prefix: string, count: number) => {
+      const dir = fileFixture(prefix);
+      const names = Array.from({ length: count }, (_, i) => "row-" + String(i).padStart(4, "0"));
+      for (const name of names) writeFileSync(join(dir, name), "");
+      return { dir, names };
+    };
+    async function folderWindow(dir: string) {
+      const peer = await local();
+      const { page, status } = await folderView(peer, 1, dir);
+      const paths = new Map<number, string[]>();
+      async function update(id: number, method: number, before: FolderPage) {
+        eq(await callMethod(peer, id, method, {}), undefined);
+        const [state, ...extra] = await peer.states();
+        eq([state.id, state.failures, extra], [1, [], []]);
+        const ops = state.members.get(0) as unknown[][];
+        return { page: applyWindowOps(before, ops, paths), ops, state };
+      }
+      return { peer, page, status, update };
+    }
+    await run("[#15195] inserting and removing a contiguous run each use one list splice", async () => {
+      const { dir, names } = numberedFolder("b8splice", 3);
+      const view = await folderWindow(dir);
+      writeFileSync(join(dir, "a"), "");
+      writeFileSync(join(dir, "b"), "");
+      const inserted = await view.update(1, 1, view.page);
+      eq(inserted.page.rows.map(row => row.name), ["a", "b", ...names]);
+      eq(inserted.ops.filter(op => op[0] !== "#").map(op => [op[0], op[2], op[3]]), [["p", 0, 0]]);
+      rmSync(join(dir, "a"));
+      rmSync(join(dir, "b"));
+      const removed = await view.update(2, 1, inserted.page);
+      eq(removed.page, view.page);
+      eq(removed.ops.filter(op => op[0] !== "#").map(op => [op[0], op[2], op[3], op[4]]), [["p", 0, 2, []]]);
+    });
+    await run("[#15196] an in-place file change emits a row diff and an equal refresh emits nothing", async () => {
+      const { dir, names } = numberedFolder("b8delta-", 2);
+      const view = await folderWindow(dir);
+      writeFileSync(join(dir, names[1]), "larger");
+      const changed = await view.update(1, 1, view.page);
+      eq(changed.page, (await folderView(await local(), 1, dir)).page);
+      eq(changed.page.rows[0], view.page.rows[0]);
+      ok(changed.ops.every(op => op[0] === "s" || op[0] === "#"));
+      eq(await callMethod(view.peer, 2, 1, {}), undefined);
+      await view.peer.ping();
+    });
+    await run("[#15205] refreshing a whole folder delivers every row added in one State", async () => {
+      const { dir, names } = numberedFolder("b8bulk-", 2);
+      const view = await folderWindow(dir);
+      const additions = Array.from({ length: 60 }, (_, i) => "new-" + String(i).padStart(2, "0"));
+      for (const file of additions) writeFileSync(join(dir, file), "");
+      const change = await view.update(1, 1, view.page);
+      eq(change.page.rows.map(row => row.name), [...additions, ...names]);
+      eq(change.page.moreAfter, false);
+      await view.peer.ping();
+    });
+    await run("[#15522] a folder window changes moreAfter when rows cross the page boundary", async () => {
+      const { dir, names } = numberedFolder("b8edge-", 200);
+      const view = await folderWindow(dir);
+      eq(view.page.moreAfter, false);
+      const last = join(dir, "z-last");
+      writeFileSync(last, "");
+      const grew = await view.update(1, 1, view.page);
+      eq([grew.page.rows.map(row => row.name), grew.page.moreAfter], [names, true]);
+      rmSync(last);
+      const shrank = await view.update(2, 1, grew.page);
+      eq(shrank.page, view.page);
+    });
+    await run("[#15523] More extends a refreshed folder with its current next page", async () => {
+      const { dir, names } = numberedFolder("b8more-", 203);
+      const view = await folderWindow(dir);
+      eq(view.page.rows.map(row => row.name), names.slice(0, 200));
+      rmSync(join(dir, names.at(-1)!));
+      writeFileSync(join(dir, "z-last"), "");
+      eq(await callMethod(view.peer, 1, 1, {}), undefined);
+      await view.peer.ping();
+      const next = await view.update(2, 0, view.page);
+      eq([next.page.rows.map(row => row.name), next.page.moreAfter], [[...names.slice(0, -1), "z-last"], false]);
+    });
+    await run("[#15528] two Unix folder viewers keep independent paging windows", async () => {
+      const { dir, names } = numberedFolder("b8pair-", 203);
+      const [a, b] = await Promise.all([folderWindow(dir), folderWindow(dir)]);
+      eq(a.page, b.page);
+      eq((await a.update(1, 0, a.page)).page.rows.map(row => row.name), names);
+      await b.peer.ping();
+      const next = await b.update(1, 0, b.page);
+      eq([next.page.rows.map(row => row.name), next.page.moreAfter], [names, false]);
+      await a.peer.ping();
+    });
+    await run("[#15570] a change behind two folder windows keeps their row members quiet", async () => {
+      const { dir, names } = numberedFolder("b8clip-", 204);
+      const [a, b] = await Promise.all([folderWindow(dir), folderWindow(dir)]);
+      renameSync(join(dir, names.at(-1)!), join(dir, "z-last"));
+      for (const view of [a, b]) {
+        eq(await callMethod(view.peer, 1, 1, {}), undefined);
+        await view.peer.ping();
+      }
+      eq((await folderView(await local(), 1, dir)).page, a.page);
+      eq((await a.update(2, 0, a.page)).page.rows.map(row => row.name), [...names.slice(0, -1), "z-last"]);
+    });
+    await run("[#14334] one directory refresh combines a removal, append and a retained row edit", async () => {
+      const { dir, names } = numberedFolder("b8mix-", 6);
+      const view = await folderWindow(dir);
+      rmSync(join(dir, names[1]));
+      writeFileSync(join(dir, names[3]), "changed");
+      writeFileSync(join(dir, "z-last"), "");
+      const { page, ops } = await view.update(1, 1, view.page);
+      eq(page, (await folderView(await local(), 1, dir)).page);
+      eq(page.rows.map(row => row.name), [...names.filter((_, i) => i !== 1), "z-last"]);
+      eq(ops.filter(op => op[0] === "p").map(op => op[3]).sort(), [0, 1]);
+      ok(ops.some(op => op[0] === "s"));
+    });
+    await run("[#14336] appending, popping and removing from a long held directory use bounded splices", async () => {
+      const { dir, names } = numberedFolder("b8long-", 199);
+      const view = await folderWindow(dir);
+      const last = join(dir, "z-last");
+      writeFileSync(last, "");
+      const appended = await view.update(1, 1, view.page);
+      eq(appended.page.rows.map(row => row.name), [...names, "z-last"]);
+      rmSync(last);
+      const popped = await view.update(2, 1, appended.page);
+      eq(popped.page, view.page);
+      rmSync(join(dir, names[90]));
+      const removed = await view.update(3, 1, popped.page);
+      eq(removed.page.rows.map(row => row.name), names.filter((_, i) => i !== 90));
+      for (const [step, edit] of [[appended, [199, 0]], [popped, [199, 1]], [removed, [90, 1]]] as const) {
+        eq(step.ops.filter(op => op[0] !== "#").map(op => [op[0], op[2], op[3]]), [["p", ...edit]]);
+      }
+    });
+    await run("[#14338] a refreshed large directory sends only leaf edits for one retained row", async () => {
+      const { dir, names } = numberedFolder("b8leaf-", 197);
+      const view = await folderWindow(dir);
+      writeFileSync(join(dir, names[150]), "changed");
+      const change = await view.update(1, 1, view.page);
+      eq(change.page, (await folderView(await local(), 1, dir)).page);
+      eq(change.page.rows.filter((row, i) => JSON.stringify(row) !== JSON.stringify(view.page.rows[i])).map(row => row.name),
+        [names[150]]);
+      ok(change.ops.length <= 4 && change.ops.every(op => op[0] === "#" || op[0] === "s"));
+    });
+    // Git patch fixtures use the daemon's VCS provider and the real Git backend.
+    async function workingPatch(dir: string, path: string, peer?: Peer, id = 1) {
+      const reply = await callMethod(peer ?? await reviewPeer(), id, 4, { at: repoAt(dir), range: working, path });
+      return reply as { text: string; cut: boolean };
+    }
+    await run("[#7632] VCS Patch retains both no-newline markers from Git", async () => {
+      const { dir, git } = await repoFixture();
+      writeFileSync(join(dir, "base.txt"), "old without newline");
+      await git("commit", "-am", "No newline");
+      writeFileSync(join(dir, "base.txt"), "new without newline");
+      const { text, cut } = await workingPatch(dir, "base.txt");
+      eq(cut, false);
+      ok(text.endsWith("-old without newline\n\\ No newline at end of file\n" +
+        "+new without newline\n\\ No newline at end of file\n"), text);
+    });
+    await run("[#7634] an unchanged file produces an empty VCS Patch", async () => {
+      const { dir } = await repoFixture();
+      eq(await workingPatch(dir, "base.txt"), { text: "", cut: false });
+    });
+    await run("[#2430] VCS lists deep all-new directories without grouping an adjacent changed directory", async () => {
+      const { dir, git } = await repoFixture();
+      mkdirSync(join(dir, "src"));
+      writeFileSync(join(dir, "src", "tracked.txt"), "old\n");
+      await git("add", ".");
+      await git("commit", "-m", "Track source");
+      makeGitFiles(dir, "eval/out/run1", 100);
+      makeGitFiles(dir, "src/new", 3);
+      writeFileSync(join(dir, "src", "tracked.txt"), "edited\n");
+      const reply = await changedFiles(await reviewPeer(), 1, dir);
+      eq(reply.folders, [{ path: "eval/out/run1", files: 100 }]);
+      eq(reply.files.map(file => [file.path, file.status]), [
+        ["src/new/file-0", "added"], ["src/new/file-1", "added"], ["src/new/file-2", "added"], ["src/tracked.txt", "modified"],
+      ]);
+    });
+    await run("[#2176] a POSIX Files Call reads a literal backslash in an entry name", async () => {
+      const dir = fileFixture("b8path-");
+      const name = "C:\\x";
+      writeFileSync(join(dir, name), "literal name");
+      const peer = await filesPeer();
+      const found = await callMethod(peer, 1, 3, { path: dir, name }) as { kind: string; entry: { path: string } };
+      eq([found.kind, found.entry.path], ["present", join(dir, name)]);
+      eq(await callMethod(peer, 2, 9, { path: found.entry.path }), { kind: "text", text: "literal name", size: 12 });
+    });
+    await run("[#2190] a missing named file with no recursive match yields no candidate", async () => {
+      const dir = fileFixture("b8none-");
+      mkdirSync(join(dir, "src"));
+      writeFileSync(join(dir, "src", "present.ts"), "");
+      const peer = await filesPeer();
+      eq(await callMethod(peer, 1, 3, { path: dir, name: "absent.ts" }), { kind: "absent" });
+      eq((await findFiles(dir, "absent.ts")).files, []);
+      eq((await findFiles(dir, "present.ts")).files.map(file => file.path), ["src/present.ts"]);
+    });
+    await run("[case-2327] a real directory search reports when it reaches the entry budget", async () => {
+      const { dir } = numberedFolder("b8cap-", 20_001);
+      const result = await findFiles(dir, "row");
+      eq(result.partial, true);
+      eq(result.files.length, 20);
+      ok(result.files.every(row => row.kind === "file" && row.path.startsWith("row-")));
+    });
+    await run("[#3950] an Instructions Make refuses non-text input without adding a list entry", async () => {
+      const root = await createWorkspace("home", "Batch 8 instructions schema");
+      const options = { workspace: root, kind: instructions[0], from: "here" };
+      const before = await readMember(thingsListContract, options);
+      await refusal(await workspacePeer(root), 1, 1, { kind: instructions[0], name: "Invalid", input: { text: 10 } });
+      await before.peer.ping();
+      eq((await readMember(thingsListContract, options)).value, before.value);
+    });
+    await run("[#11520] archive views omit archived rows below a removed parent", async () => {
+      const root = await createWorkspace("home", "Batch 8 cut archive");
+      const parent = await createWorkspace(root, "Parent");
+      const child = await createWorkspace(parent, "Archived child");
+      await changeWorkspace(parent, child, true);
+      const watch = await heldArchive(root);
+      eq(watch.page.rows.map(row => row.workspace), [child]);
+      await changeWorkspace(root, parent);
+      eq((await applyListChange(watch.peer, watch.page)).rows, []);
+      eq((await heldArchive(root)).page.rows, []);
+    });
+    await run("[#11606] removing the scope of a held RolePlaces view clears its rows in one State", async () => {
+      const root = await createWorkspace("home", "Batch 8 cut view");
+      const child = await createWorkspace(root, "Child");
+      const watch = await rolePlaces(root);
+      eq(watch.value.rows.map(row => row.workspace).sort(), [root, child].sort());
+      await changeWorkspace("home", root);
+      const next = await replayList(watch.peer, watch.value);
+      eq(next, { rows: [], moreAfter: false });
+      await watch.peer.ping();
+    });
+    await run("[#11531] releasing a followed Workspace detaches its children list from later commits", async () => {
+      const first = await createWorkspace("home", "Batch 8 detach");
+      const second = await createWorkspace("home", "Batch 8 survivor");
+      const watch = await childrenWatch(first);
+      watch.peer.send(hold(2, WORKSPACE, { workspace: second }, [1]));
+      eq((await watch.peer.bound(2)).members.get(1), { rows: [], moreAfter: false });
+      watch.peer.send(wire(W.release, v(1)));
+      await watch.peer.ping();
+      await createWorkspace(first, "No subscriber");
+      const child = await createWorkspace(second, "Still watched");
+      const [state, ...extra] = await watch.peer.states();
+      eq([state.id, extra], [2, []]);
+      const next = applyWindowOps(watch.page, state.members.get(1) as unknown[][], new Map());
+      eq(next.rows.map(row => row.workspace), [child]);
+      await watch.peer.ping();
+    });
+    await run("[#17932] a constant Files member stays quiet while its folder rows change", async () => {
+      const dir = fileFixture("b8const-");
+      const access = await filesPeer();
+      const view = await folderWindow(dir);
+      writeFileSync(join(dir, "new.txt"), "new");
+      eq((await view.update(1, 1, view.page)).page.rows.map(row => row.name), ["new.txt"]);
+      await access.ping();
+      await (await filesPeer()).ping();
+    });
+    await run("[#16319] a provider round-trips a Wire payload with UTF-8 arguments and its exact State", async () => {
+      const peer = await unixPlaces();
+      const row = await putPlace(peer, "b8-wire-value", "Crème 松 ⛰");
+      peer.send(call(128, 1, 0, { method: "places.get", id: row.id }));
+      eq(await peer.result(128), { body: row, compressed: 0 });
+      await peer.ping();
+    });
+    // Roam placed-folder.test.ts: ask the Unix Files provider to resolve the real path.
+    await run("[#8795] a folder Call normalizes dot segments and repeated separators", async () => {
+      const dir = fileFixture("b8norm-");
+      const work = join(dir, "work");
+      const target = join(work, "p4");
+      mkdirSync(target, { recursive: true });
+      mkdirSync(join(work, "x"));
+      const peer = await filesPeer();
+      for (const [i, path] of [work + "/./p4/", dir + "//work/x/../p4", target].entries()) {
+        eq(await callMethod(peer, i + 1, 4, { path }), target);
+      }
+    });
+    await run("[#8797] a placed folder keeps CJK names and their ideographic space", async () => {
+      const dir = join(fileFixture("b8cjk-"), "文書", "議事録　12月");
+      mkdirSync(dir, { recursive: true });
+      eq(await callMethod(await filesPeer(), 1, 4, { path: dir }), dir);
+    });
+    await run("[#8798] folder placement refuses a missing path, regular file and relative spelling", async () => {
+      const dir = fileFixture("b8bad-");
+      const file = join(dir, "file.txt");
+      writeFileSync(file, "file");
+      const peer = await filesPeer();
+      for (const [i, path] of [join(dir, "missing"), file, "relative/path"].entries()) {
+        await refusal(peer, i + 1, 4, { path });
+      }
+      eq(await callMethod(peer, 4, 4, { path: dir }), dir);
+    });
+    await run("[#8802] Linux folder placement preserves normalization and width distinctions", async () => {
+      const dir = fileFixture("b8utf-");
+      const names = ["한글".normalize("NFC"), "한글".normalize("NFD"), "Ａ", "A"];
+      const peer = await filesPeer();
+      for (const [i, name] of names.entries()) {
+        const path = join(dir, name);
+        mkdirSync(path);
+        eq(await callMethod(peer, i + 1, 4, { path }), path);
+      }
+    });
+    await run("[#17586] an unknown native Hold ignores its Call before processing the next bound Call", async () => {
+      const peer = await unixPlaces();
+      const saved = await putPlace(peer, "batch8-unknown-hold", "Known place");
+      peer.send(call(9, 123, 0, { method: "places.get", id: saved.id }));
+      peer.send(call(10, 1, 0, { method: "places.get", id: saved.id }));
+      eq((await peer.result(10)).body, saved);
+      await peer.ping();
+    });
+    await run("[#17600] compressed arguments on unknown and released Holds do not reach the provider", async () => {
+      const peer = await unixPlaces();
+      const pending = { id: "b8-discarded-compressed", name: "Must never be created" };
+      peer.send(call(1, 10, 1, pending, true));
+      await peer.ping();
+      peer.send(wire(W.release, v(1)));
+      peer.send(call(2, 1, 1, pending, true));
+      await peer.ping();
+      peer.send(hold(1, PLACES));
+      const bound = await peer.bound(1);
+      const rows = bound.members.get(0) as PlaceRow[];
+      ok(!rows.some(row => row.id === pending.id));
+    });
+    await run("[#11602] a live sessions view drops a removed branch and retains its sibling", async () => {
+      const root = await createWorkspace("home", "Batch 8 sessions view");
+      const branch = await createWorkspace(root, "Branch");
+      const removed = await createWorkspace(branch, "Removed session", "pi.sessions.session");
+      const kept = await createWorkspace(root, "Kept session", "pi.sessions.session");
+      const watch = await rolePlaces(root, { kind: "pi.sessions.session" });
+      eq(watch.value.rows.map(row => row.workspace).sort(), [removed, kept].sort());
+      await changeWorkspace(root, branch);
+      eq((await replayList(watch.peer, watch.value)).rows.map(row => row.workspace), [kept]);
+      await watch.peer.ping();
+    });
+    await run("[#11590] tied names in RolePlaces have a stable ID order after a rename", async () => {
+      const root = await createWorkspace("home", "Batch 8 equal names");
+      const a = await createWorkspace(root, "Tied", "pi.sessions.session");
+      const b = await createWorkspace(root, "Other", "pi.sessions.session");
+      await renameWorkspace(b, "Tied");
+      const view = (await rolePlaces(root, { kind: "pi.sessions.session" })).value;
+      eq(view.rows.map(row => [row.workspace, row.name]), [a, b].sort().map(id => [id, "Tied"]));
+    });
+    await run("[#10444] a Make through a workspace below a removed parent cannot add a child", async () => {
+      const root = await createWorkspace("home", "Batch 8 removed parent");
+      const child = await createWorkspace(root, "Descendant");
+      const editor = await workspacePeer(child);
+      await changeWorkspace("home", root);
+      eq((await editor.states())[0].id, 1);
+      await refusal(editor, 1, 1, { kind: documentContract[0], name: "Must not be made", input: {} });
+      eq((await locate(child)).value, { kind: "denied" });
+    });
+    await run("[#10435] a Make whose input fails its schema leaves the scoped Things list unchanged", async () => {
+      const root = await createWorkspace("home", "Batch 8 document validation");
+      const options = { workspace: root, kind: documentContract[0], from: "here" };
+      const reader = await readMember(thingsListContract, options);
+      const writer = await workspacePeer(root);
+      await refusal(writer, 1, 1, { kind: documentContract[0], name: "Invalid input", input: { markdown: 42 } });
+      await reader.peer.ping();
+      eq((await readMember(thingsListContract, options)).value, reader.value);
+    });
+
+    // Mega-Batch 9: Chord provider acknowledgements, follows and binary parts.
+    await run("[#16278] Unix Wire traffic before Hello closes the connection without binding", async () => {
+      const peer = await local(false);
+      peer.send(hold(1, PLACES));
+      await within(peer.ended, "ungreeted Unix Wire connection");
+      await rejects(peer.inbox.read(), /connection closed/);
+    });
+    await run("[#17497] a followed cold list sends its snapshot at the next State slot", async () => {
+      const root = await createWorkspace("home", "Batch 9 cold window");
+      const child = await createWorkspace(root, "Already there");
+      const peer = await local();
+      peer.send(hold(1, WORKSPACE, { workspace: root }, []));
+      ok(!(await unackedBound(peer, 1)).members.has(1));
+      peer.send(hold(2, PLACES));
+      await unackedBound(peer, 2);
+      peer.send(follow(1, 2, [1]));
+      await peer.ping();
+      peer.send(wire(W.ack));
+      const [state] = await peer.states();
+      const [[op, page]] = state.members.get(1) as [[string, { rows: { workspace: string }[] }]];
+      eq([state.id, state.fresh, op, page.rows.map(row => row.workspace)], [1, [[1, 2]], "r", [child]]);
+      await peer.ping();
+    });
+    await run("[#16371] long ASCII, multibyte, emoji and leading BOM strings survive native Results", async () => {
+      const strings = [
+        "x".repeat(10_000), "€".repeat(10_000), "😀".repeat(5_000),
+        "a".repeat(4093) + "😀€", "\uFEFF" + "y".repeat(5000),
+      ];
+      for (const markdown of strings) {
+        const { peer } = await makeDocument("Batch 9 Wire text", markdown);
+        eq(await callMethod(peer, 1, 1, {}), { markdown });
+        await peer.ping();
+      }
+    });
+    await run("[#17520] native JSON parts are inflated at the provider and emitted compressed", async () => {
+      const peer = await unixPlaces();
+      const directory = paddedDirectory("€", 6_000);
+      peer.send(call(2, 1, 1, { id: "b9-compressed", name: "Large JSON", directory }, true));
+      const [state] = await peer.states();
+      const reply = await peer.result(2);
+      eq([reply.compressed, state.compressed], [1, 1]);
+      eq((reply.body as { directory: string }).directory, directory);
+      eq(state.members.get(0), [["r", reply.body]]);
+      peer.send(call(3, 1, 0, { method: "places.get", id: "b9-compressed" }));
+      eq(await peer.result(3), reply);
+    });
+    // Files completion boundary from apps/roam/plugins/files/test/complete.test.ts.
+    await run("[#2121] completion at the exact directory entry limit is whole", async () => {
+      const { dir } = numberedFolder("b9limit-", 4999);
+      writeFileSync(join(dir, "f1"), "");
+      eq(await callMethod(await filesPeer(), 1, 1, { folder: dir, prefix: "f1" }),
+        { folder: dir, partial: false, entries: [{ name: "f1", kind: "file" }] });
+    });
+
+    // Chord ordered-list and immutable diff cases against real Files holds.
+    function expandRepeatedSplicePaths(ops: unknown[][]) {
+      let previous: unknown;
+      return ops.map(op => {
+        if (op[0] === "p" && op.length === 4) {
+          ok(previous !== undefined, "splice omitted its initial path");
+          return ["p", previous, ...op.slice(1)];
+        }
+        previous = op[0] === "p" ? op[1] : undefined;
+        return op;
+      });
+    }
+    async function refreshSplices(view: Awaited<ReturnType<typeof folderWindow>>) {
+      eq(await callMethod(view.peer, 1, 1, {}), undefined);
+      const [state, ...rest] = await view.peer.states();
+      eq([state.id, state.failures, rest], [1, [], []]);
+      const ops = expandRepeatedSplicePaths(state.members.get(0) as unknown[][]);
+      for (const op of ops) eq(op.slice(0, 2), ["p", ["rows"]]);
+      return { page: applyWindowOps(view.page, ops, new Map()), ops };
+    }
+    await run("[#15524] two pipelined More Calls each expand a native folder page", async () => {
+      const { dir, names } = numberedFolder("b9more-", 610);
+      const { peer, page } = await folderWindow(dir);
+      eq([page.rows.map(row => row.name), page.moreAfter], [names.slice(0, 200), true]);
+      for (const id of [1, 2]) peer.send(call(id, 1, 0, {}));
+      const paths = new Map<number, string[]>();
+      const answered = new Set<number>();
+      let expanded = page;
+      while (answered.size < 2 || expanded.rows.length < 600) {
+        const packet = await peer.inbox.read();
+        eq(packet.type, IPC.wire);
+        const reply = new Reader(packet.body);
+        const kind = reply.uint();
+        if (kind === W.result) {
+          const id = reply.uint();
+          ok((id === 1 || id === 2) && !answered.has(id));
+          answered.add(id);
+          eq(reply.uint(), 0);
+        } else {
+          eq(kind, W.state);
+          const [state, ...extra] = reply.list(() => decodeState(reply));
+          eq([state.id, state.failures, extra], [1, [], []]);
+          expanded = applyWindowOps(expanded, state.members.get(0) as unknown[][], paths);
+          peer.send(wire(W.ack));
+        }
+        reply.done();
+      }
+      eq([expanded.rows.map(row => row.name), expanded.moreAfter], [names.slice(0, 600), true]);
+      await peer.ping();
+    });
+    await run("[#15675] a native folder with no end admits new rows at both ends", async () => {
+      const dir = fileFixture("b9whole");
+      for (const name of ["b", "d"]) writeFileSync(join(dir, name), "");
+      const view = await folderWindow(dir);
+      eq([view.page.rows.map(row => row.name), view.page.moreAfter], [["b", "d"], false]);
+      for (const name of ["z", "a"]) writeFileSync(join(dir, name), "");
+      const { page } = await refreshSplices(view);
+      eq([page.rows.map(row => row.name), page.moreAfter], [["a", "b", "d", "z"], false]);
+      await view.peer.ping();
+    });
+    await run("[#15684] More on an exhausted folder leaves its value quiet and later rows join", async () => {
+      const { dir, names } = numberedFolder("b9done-", 4);
+      const view = await folderWindow(dir);
+      eq(view.page.moreAfter, false);
+      eq(await callMethod(view.peer, 1, 0, {}), undefined);
+      await view.peer.ping();
+      writeFileSync(join(dir, "z"), "");
+      const { page } = await view.update(2, 1, view.page);
+      eq([page.rows.map(row => row.name), page.moreAfter], [[...names, "z"], false]);
+    });
+    await run("[#14331] a native listing emits payload-free splices for scattered removals", async () => {
+      const { dir, names } = numberedFolder("b9drops", 7);
+      const view = await folderWindow(dir);
+      for (const i of [1, 3, 5]) rmSync(join(dir, names[i]));
+      const { page, ops } = await refreshSplices(view);
+      eq(page.rows.map(row => row.name), names.filter((_, i) => i % 2 === 0));
+      eq(ops.map(op => op.slice(0, 1).concat(op.slice(2))),
+        [["p", 1, 1, []], ["p", 2, 1, []], ["p", 3, 1, []]]);
+    });
+    await run("[#14325] a fixed-length folder update sends one removal and one append splice", async () => {
+      const { dir, names } = numberedFolder("b9queue", 5);
+      const view = await folderWindow(dir);
+      rmSync(join(dir, names[0]));
+      writeFileSync(join(dir, "z"), "");
+      const { page, ops } = await refreshSplices(view);
+      eq(page.rows.map(row => row.name), [...names.slice(1), "z"]);
+      eq(ops.map(op => [op[0], op[2], op[3], (op[4] as FolderPage["rows"]).map(row => row.name)]),
+        [["p", 0, 1, []], ["p", 4, 0, ["z"]]]);
+    });
+    await run("[#15521] one folder refresh delivers both a splice and a retained row's leaf diff", async () => {
+      const dir = fileFixture("b9mixed");
+      for (const name of ["b", "d", "f"]) writeFileSync(join(dir, name), "");
+      const view = await folderWindow(dir);
+      writeFileSync(join(dir, "a"), "");
+      writeFileSync(join(dir, "d"), "updated");
+      const { page, ops } = await view.update(1, 1, view.page);
+      eq(page.rows.map(row => row.name), ["a", "b", "d", "f"]);
+      const splices = ops.filter(op => op[0] === "p");
+      eq(splices.map(op => [op[2], op[3], (op[4] as FolderPage["rows"]).map(row => row.name)]), [[0, 0, ["a"]]]);
+      const dictionary = new Map(ops.filter(op => op[0] === "#").map(op => [op[1], op[2]]));
+      ok(ops.some(op => op[0] === "s" && op[2] === 7 &&
+        JSON.stringify(dictionary.get(op[1]) ?? op[1]) === '["rows",2,"size"]'));
+      await view.peer.ping();
+    });
+
+    await run("[#18626] a personal preference survives a full daemon restart and re-Hold", async () => {
+      const peer = await local();
+      const key = { key: "pi.chrome.theme" };
+      peer.send(hold(1, PREF, key));
+      const initial = (await peer.bound(1)).members.get(0) as { value: string };
+      const value = { version: 1, value: initial.value === "dark" ? "light" : "dark" };
+      peer.send(call(1, 1, 0, value));
+      eq((await peer.states())[0].members.get(0), [["r", value]]);
+      await peer.result(1);
+      peer.close();
+      await within(peer.ended, "preference reader disconnect");
+      await stop();
+      await start();
+      token = await ownerToken(port, join(dirs.data, "server.sock"));
+      const next = await local();
+      next.send(hold(1, PREF, key));
+      eq((await next.bound(1)).members.get(0), value);
+      await next.ping();
+    });
+    await run("[#9807] a thing ID can only bind under its own kind's Wire contract", async () => {
+      const { thing } = await makeDocument("Batch 9 kind");
+      const wrong = await local();
+      wrong.send(hold(1, instructions, { thing }));
+      const failed = await wrong.frame(W.failed);
+      eq(failed.uint(), 1);
+      eq(failed.uint(), 3);
+      const error = JSON.parse(failed.text());
+      ok(typeof error.message === "string" && error.message.length > 0);
+      eq(failed.uint(), 0);
+      failed.done();
+      wrong.send(hold(2, documentContract, { thing }));
+      const right = await wrong.bound(2);
+      ok(right.grants.length > 0);
+      eq(right.members.get(0), "Batch 9 kind");
+    });
+
+    const terminals: Contract = ["pi.terminals.terminals", 1, "c80403a6f00180c1"];
+    async function terminalPeer(session: string) {
+      const peer = await local();
+      peer.send(hold(1, terminals, { session }));
+      const bound = await peer.bound(1);
+      eq(bound.members.get(1), { rows: [], moreAfter: false });
+      return peer;
+    }
+    type TerminalRow = {
+      terminal: string; name: string; number: number; openedAt: number;
+    };
+    async function terminalOpen(peer: Peer, id: number, name: string) {
+      const result = await callMethod(peer, id, 2, {
+        name, at: { machine: "local", folder: dirs.home }, size: { cols: 80, rows: 24 },
+      }) as { terminal: string };
+      ok(result.terminal.length > 0);
+      return result.terminal;
+    }
+    async function terminalPage(peer: Peer, previous: { rows: TerminalRow[]; moreAfter: boolean },
+      paths = new Map<number, string[]>()) {
+      const [state] = await peer.states();
+      eq(state.id, 1);
+      return applyWindowOps(previous, expandRepeatedSplicePaths(state.members.get(1) as unknown[][]), paths);
+    }
+    await run("[#6358] native terminals reuse the lowest free number and list in opening order per session", async () => {
+      const session = await createWorkspace("home", "Batch 9 terminals", "pi.sessions.session");
+      const otherSession = await createWorkspace("home", "Batch 9 other terminals", "pi.sessions.session");
+      const peer = await terminalPeer(session);
+      const other = await terminalPeer(otherSession);
+      const active = new Map<Peer, string[]>();
+      active.set(peer, []);
+      active.set(other, []);
+      let id = 0;
+      const open = async (owner: Peer, name: string) => {
+        const terminal = await terminalOpen(owner, ++id, name);
+        active.get(owner)!.push(terminal);
+        return terminal;
+      };
+      let page = { rows: [] as TerminalRow[], moreAfter: false };
+      const paths = new Map<number, string[]>();
+      try {
+        const a = await open(peer, "First");
+        page = await terminalPage(peer, page, paths);
+        const b = await open(peer, "Second");
+        page = await terminalPage(peer, page, paths);
+        eq(page.rows.map(row => [row.terminal, row.number, row.name]), [[a, 1, "First"], [b, 2, "Second"]]);
+        ok(page.rows[1].openedAt > page.rows[0].openedAt);
+        eq(await callMethod(peer, ++id, 1, { terminal: a, force: true }), { kind: "closed" });
+        active.get(peer)!.shift();
+        page = await terminalPage(peer, page, paths);
+        const c = await open(peer, "Third");
+        page = await terminalPage(peer, page, paths);
+        eq(page.rows.map(row => [row.terminal, row.number]), [[b, 2], [c, 1]]);
+        const d = await open(other, "Other session");
+        const separate = await terminalPage(other, { rows: [], moreAfter: false });
+        eq(separate.rows.map(row => [row.terminal, row.number]), [[d, 1]]);
+      } finally {
+        for (const [owner, held] of active) {
+          for (const terminal of held) {
+            eq(await callMethod(owner, ++id, 1, { terminal, force: true }), { kind: "closed" });
+            await owner.states();
+          }
+        }
+      }
+    });
+    await run("[#6360] a native terminal cannot be renamed through a different session", async () => {
+      const first = await createWorkspace("home", "Batch 9 terminal owner", "pi.sessions.session");
+      const second = await createWorkspace("home", "Batch 9 other owner", "pi.sessions.session");
+      const peer = await terminalPeer(first);
+      const other = await terminalPeer(second);
+      const terminal = await terminalOpen(peer, 1, "Original name");
+      try {
+        const before = await terminalPage(peer, { rows: [], moreAfter: false });
+        eq(before.rows.map(row => [row.terminal, row.name]), [[terminal, "Original name"]]);
+        other.send(call(2, 1, 3, { terminal, name: "Changed name" }));
+        const error = await other.error(2);
+        eq([error.kind, error.message], ["plugin", "Terminal unavailable"]);
+        await peer.ping();
+        await other.ping();
+      } finally {
+        eq(await callMethod(peer, 3, 1, { terminal, force: true }), { kind: "closed" });
+        await peer.states();
+      }
+    });
+    await run("[case-6402] a held Unix terminal list sees its row renamed in place", async () => {
+      const session = await createWorkspace("home", "Batch 9 terminal rename", "pi.sessions.session");
+      const peer = await terminalPeer(session);
+      const terminal = await terminalOpen(peer, 1, "Original");
+      const paths = new Map<number, string[]>();
+      try {
+        const before = await terminalPage(peer, { rows: [], moreAfter: false }, paths);
+        eq(before.rows.map(row => [row.terminal, row.name]), [[terminal, "Original"]]);
+        eq(await callMethod(peer, 2, 3, { terminal, name: "server" }), undefined);
+        const after = await terminalPage(peer, before, paths);
+        eq(after.rows, before.rows.map(row => ({ ...row, name: "server" })));
+        await peer.ping();
+      } finally {
+        eq(await callMethod(peer, 3, 1, { terminal, force: true }), { kind: "closed" });
+        await peer.states();
+      }
+    });
+    // Search database contracts exercised through the daemon's native Things calls.
+    async function indexHistory(peer: Peer, id: number, session: string, query: string, options = {}) {
+      return await callMethod(peer, id, 0, { method: "search.history_search", session, query, ...options }) as {
+        hits: SearchHit[]; more: boolean; indexedThrough: number;
+      };
+    }
+    await run("[#5177] native history search applies transcript and entry bounds before ranking and limiting", async () => {
+      const writer = await searchPeer();
+      const session = "b9-history";
+      const strong = "needle ".repeat(20);
+      await writer.index("b9-other-history", 0, 5, strong);
+      await writer.index(session, 0, 6, strong, 6, 2);
+      await writer.index(session, 0, 3, "needle here");
+      await writer.index(session, 3, 4, "needle two");
+      await writer.index(session, 4, 50, strong);
+      const peer = await local();
+      peer.send(hold(1, ["things", 1, PLACES[2]]));
+      await peer.bound(1);
+      const bounds = { conversation: 1, beforeEntry: 50 };
+      const first = await indexHistory(peer, 1, session, "needl*", { ...bounds, limit: 1 });
+      eq([first.hits.map(hit => [hit.entry, hit.role, hit.snippet]), first.more, first.indexedThrough],
+        [[[4, "user", "needle two"]], true, 50]);
+      const all = await indexHistory(peer, 2, session, "needl*", { ...bounds, limit: 20 });
+      eq(all.hits.map(hit => hit.entry), [4, 3]);
+      eq(await indexHistory(peer, 3, session, "...", bounds), { hits: [], more: false, indexedThrough: 50 });
+    });
+    await run("[#5180] native history queries require all terms and handle phrases and prefixes literally", async () => {
+      const { index } = await searchPeer();
+      const session = "b9-query";
+      for (const [i, value] of [
+        "tx draft next diff ts R6", "compaction reload exact phrase other",
+        "compaction only exact broken phrase other", "a OR b NEAR c", "a b c",
+      ].entries()) {
+        eq((await index(session, i, i + 1, value)).through, i + 1);
+      }
+      const peer = await local();
+      peer.send(hold(1, ["things", 1, PLACES[2]]));
+      await peer.bound(1);
+      for (const [i, [query, entries]] of ([
+        ["tx.draft", [1]], ["next/diff.ts R6", [1]], ["compac* reload", [2]],
+        ['"exact phrase" other', [2]], ['a OR b NEAR( "c', [4]], ["  ... --- ", []],
+      ] as const).entries()) {
+        eq((await indexHistory(peer, i + 1, session, query)).hits.map(hit => hit.entry), entries);
+      }
+    });
+    await run("[#15671] a native directory stays quiet on equal refresh and sends a retained row's own diff", async () => {
+      const { dir, names } = numberedFolder("b9equal", 3);
+      const view = await folderWindow(dir);
+      eq(await callMethod(view.peer, 1, 1, {}), undefined);
+      await view.peer.ping();
+      writeFileSync(join(dir, names[1]), "changed");
+      const { page, ops, state } = await view.update(2, 1, view.page);
+      eq([...state.members.keys()], [0]);
+      eq(page.rows.map(row => row.name), names);
+      const dictionary = new Map(ops.filter(op => op[0] === "#").map(op => [op[1], op[2]]));
+      const edits = ops.filter(op => op[0] !== "#").map(op => [op[0], dictionary.get(op[1]) ?? op[1], op[2]]);
+      ok(edits.some(([op, path, value]) => op === "s" && JSON.stringify(path) === '["rows",1,"size"]' && value === 7));
+      ok(edits.every(([op, path]) => op === "s" &&
+        Array.isArray(path) && path[0] === "rows" && path[1] === 1 &&
+        (path[2] === "size" || path[2] === "modified")));
+    });
+    await run("[#15683] native More moves its page end until exhausted and a later append joins", async () => {
+      const { dir, names } = numberedFolder("b9page-", 407);
+      const view = await folderWindow(dir);
+      const first = await view.update(1, 0, view.page);
+      eq([first.page.rows.map(row => row.name), first.page.moreAfter], [names.slice(0, 400), true]);
+      const second = await view.update(2, 0, first.page);
+      eq([second.page.rows.map(row => row.name), second.page.moreAfter], [names, false]);
+      writeFileSync(join(dir, "z"), "");
+      const third = await view.update(3, 1, second.page);
+      eq([third.page.rows.map(row => row.name), third.page.moreAfter], [[...names, "z"], false]);
+      await view.peer.ping();
+    });
     await run("invalid browser credentials cannot open a mutation channel", async () => {
       await rejects(websocket(port, "invalid"), /upgrade rejected/);
       await (await web()).ping();

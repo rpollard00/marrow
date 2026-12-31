@@ -10658,7 +10658,7 @@ async function main() {
       }),
     );
 
-    await run("[#23398] A real tool round records its result before the answer and settles the input", () =>
+    await run("[case-23398] A real tool round records its result before the answer and settles the input", () =>
       withBatchModel(async ({ port }, { dir, home }, model) => {
         await withOwnerPeer(port, dir, async peer => {
           const { session, chat } = await openParitySession(peer, home);
@@ -10684,7 +10684,7 @@ async function main() {
       }),
     );
 
-    await run("[#23429] A live generation reads, edits, and runs a command before its final answer", () =>
+    await run("[case-23429] A live generation reads, edits, and runs a command before its final answer", () =>
       withBatchModel(async ({ port }, { dir, home }, model) => {
         await withOwnerPeer(port, dir, async peer => {
           const { session, chat } = await openParitySession(peer, home);
@@ -10712,7 +10712,7 @@ async function main() {
       }),
     );
 
-    await run("[#23400] A tool omitted from the model's offer gets a durable rejection without executing", () =>
+    await run("[case-23400] A tool omitted from the model's offer gets a durable rejection without executing", () =>
       withBatchModel(async ({ port }, { dir, home }, model) => {
         await withOwnerPeer(port, dir, async peer => {
           const { session, chat } = await openParitySession(peer, home);
@@ -10975,6 +10975,1944 @@ async function main() {
           deepEqual([response.status, response.headers.get("content-type")], [200, "text/html; charset=utf-8"]);
           assert((await response.text()).includes("<title>Pi Roam</title>"), name);
         }
+      }),
+    );
+
+    // Batch 10 — file discovery, workspace state, plugin configuration, and daemon recovery.
+
+    await run("[#2356] A file hold resolves links and refreshes once a missing file appears", () =>
+      withBatchPeer(async (peer, { home }) => {
+        batchWrite(home, { "original.txt": "old" });
+        symlinkSync("original.txt", join(home, "linked.txt"));
+        const opened = await peer.hold("pi.files.file", { machine: "local", path: join(home, "linked.txt") });
+        const found = peer.getMember<{ kind: string; entry: { path: string } }>(opened.holdId, 0);
+        deepEqual([found.kind, found.entry.path], ["found", join(home, "original.txt")]);
+        const path = join(home, "later.txt");
+        const pending = await peer.hold("pi.files.file", { machine: "local", path });
+        deepEqual(peer.getMember<{ kind: string }>(pending.holdId, 0).kind, "failed");
+        writeFileSync(path, "ready");
+        await peer.call(pending.holdId, 0, {});
+        await peer.waitForMember<typeof found>(pending.holdId, 0, value =>
+          value.kind === "found" && value.entry.path === path);
+      }),
+    );
+
+    async function batch10Document(peer: ChordWsClient, workspace: string, name: string, markdown: string) {
+      const hold = await batchWorld(peer).place(workspace);
+      try {
+        const result = await peer.call(hold.holdId, 1, {
+          kind: "pi.markdown-documents.document", name, input: { markdown },
+        });
+        const { thing } = JSON.parse(result!) as { thing: string };
+        assert(thing, "document creation returned no id");
+        return thing;
+      } finally {
+        peer.release(hold.holdId);
+      }
+    }
+
+    async function batch10ReadStore<T>(dir: string, read: (db: Database) => T): Promise<T> {
+      const db = new Database(join(dir, "server", "store.sqlite"), { readonly: true });
+      try {
+        return read(db);
+      } finally {
+        db.close();
+      }
+    }
+
+    await run("[#9886] A held archive list orders independently archived descendants ahead of older entries", () =>
+      withBatchPeer(async peer => {
+        const world = batchWorld(peer);
+        const team = await world.make("home", "Team");
+        const branch = await world.make(team, "Branch");
+        await world.make(branch, "Included in Branch", "pi.sessions.session");
+        const older = await world.make(team, "Older", "pi.sessions.session");
+        const newer = await world.make(team, "Newer", "pi.sessions.session");
+        const list = await world.archiveList(team);
+        await world.setArchived(team, older, true);
+        await world.setArchived(team, branch, true);
+        await world.setArchived(team, newer, true);
+        const page = await peer.waitForMember<BatchArchive>(list.holdId, 0, view => view.rows.length === 3);
+        deepEqual(page.rows.map(row => row.workspace), [newer, branch, older]);
+        assert(page.rows[0].archivedAt > page.rows[1].archivedAt && page.rows[1].archivedAt > page.rows[2].archivedAt,
+          JSON.stringify(page));
+        deepEqual(page.moreAfter, false);
+      }),
+    );
+
+    await run("[#9898] An archived place returns its name and parent only while listed for restoration", () =>
+      withBatchPeer(async peer => {
+        const world = batchWorld(peer);
+        const team = await world.make("home", "Team");
+        const old = await world.make(team, "Archived");
+        const live = await world.make(team, "Live");
+        const descendant = await world.make(old, "Descendant");
+        await world.setArchived(team, old, true);
+        const { v, fp } = CONTRACTS["pi.things.archived-place"];
+        const archived = await peer.hold("pi.things.archived-place", { workspace: old });
+        deepEqual([peer.getMember(archived.holdId, 0), peer.getMember(archived.holdId, 1)], ["Archived", team]);
+        const denied = [];
+        for (const workspace of [live, descendant, "unknown"]) {
+          const answer = await peer.holdRaw("pi.things.archived-place", v, fp, { workspace });
+          assert(answer.frame.kind === "failed", JSON.stringify(answer.frame));
+          denied.push(answer.frame.error);
+        }
+        deepEqual(new Set(denied).size, 1);
+      }),
+    );
+
+    await run("[#11350] The server's native Things provider reports a document's place only while live", () =>
+      withBatchPeer(async (peer, { dir }) => {
+        const world = batchWorld(peer);
+        const workspace = await world.make("home", "Notes");
+        const thing = await batch10Document(peer, workspace, "Plan", "First draft");
+        const where = new Map(await batchNativeMembers(dir, "pi.things.thing-place", { thing }));
+        deepEqual(JSON.parse(where.get(0)!), workspace);
+        await world.setArchived("home", workspace, true);
+        await assertRejectsBatch10(batchNativeMembers(dir, "pi.things.thing-place", { thing }), "failed");
+        await world.setArchived("home", workspace, false);
+        deepEqual(new Map(await batchNativeMembers(dir, "pi.things.thing-place", { thing })), where);
+      }),
+    );
+
+    await run("[#10546] Setting a mark writes its row and the default value removes it", () =>
+      withBatchPeer(async (peer, { dir }) => {
+        const row = await batchWorld(peer).make("home", "Review", "pi.sessions.session");
+        const marks = await peer.hold("pi.things.my-marks", { workspace: "home" });
+        const set = (value: boolean) => peer.call(marks.holdId, 0, { row, mark: "pi.sessions.starred", value });
+        const stored = () => batch10ReadStore(dir, db =>
+          db.query("SELECT value_enc FROM my_marks WHERE row_id = ? AND mark_name = 'pi.sessions.starred'").all(row));
+        await set(true);
+        deepEqual(await stored(), [{ value_enc: "b:1" }]);
+        await set(false);
+        deepEqual(await stored(), []);
+      }),
+    );
+
+    await run("[#11483] Workspace remove methods clear a local Thing and a direct child", () =>
+      withBatchPeer(async (peer, { dir }) => {
+        const world = batchWorld(peer);
+        const workspace = await world.make("home", "Team");
+        const child = await world.make(workspace, "Child");
+        const thing = await batch10Document(peer, workspace, "Draft", "Delete me");
+        const local = await world.place(workspace);
+        await peer.call(local.holdId, 3, { thing });
+        const { v, fp } = CONTRACTS["pi.things.thing-place"];
+        deepEqual((await peer.holdRaw("pi.things.thing-place", v, fp, { thing })).frame.kind, "failed");
+        await world.remove(workspace, child);
+        deepEqual([(await world.info(child)).present, (await world.info(workspace)).present], [false, true]);
+        deepEqual(await batch10ReadStore(dir, db =>
+          db.query("SELECT thing_id FROM roam_arch_things WHERE thing_id = ?").all(thing)), []);
+      }),
+    );
+
+    await run("[#3280] Document removal deletes its text without removing another document's text", () =>
+      withBatchPeer(async (peer, { dir }) => {
+        const world = batchWorld(peer);
+        const space = await world.make("home", "Drafts");
+        const removed = await batch10Document(peer, space, "Old", "Old text");
+        const kept = await batch10Document(peer, space, "New", "New text");
+        const hold = await world.place(space);
+        await peer.call(hold.holdId, 3, { thing: removed });
+        const docs = await batch10ReadStore(dir, db =>
+          db.query("SELECT doc_id, markdown FROM roam_agent_docs WHERE workspace_id = ?").all(space));
+        deepEqual(docs, [{ doc_id: kept, markdown: "New text" }]);
+        const active = await peer.hold("pi.markdown-documents.document", { thing: kept });
+        deepEqual(JSON.parse((await peer.call(active.holdId, 1, {}))!).markdown, "New text");
+      }),
+    );
+
+    await run("[#1846] Installing a stale preview refuses a requirement switched off since the preview", () =>
+      withBatchPeer(async (peer, { home }) => {
+        const control = await batchControl(peer);
+        const base = "test.base";
+        await control.install(batchPlugin(home, base));
+        const source = batchPlugin(home, "test.polls", { requires: [base] });
+        const preview = await control.call("preview", { source });
+        deepEqual(preview.offered, []);
+        await control.switchPlugin(base, false);
+        const before = await control.call("sources");
+        const error = await control.refuse("install_ticket", { ticket: preview.ticket });
+        assert(error.includes(base) && error.includes("switched off after preview"), error);
+        deepEqual(await control.call("sources"), before);
+      }),
+    );
+
+    await run("[#1847] Preview refuses a plugin name taken by another source before issuing a ticket", () =>
+      withBatchPeer(async (peer, { home, dir }) => {
+        const control = await batchControl(peer);
+        const source = batchPlugin(home, "test.polls");
+        await control.install(source);
+        const duplicate = batchPlugin(join(home, "other"), "test.polls");
+        const before = await control.call("sources");
+        const why = await control.refuse("preview", { source: duplicate });
+        assert(why.includes("test.polls"), why);
+        deepEqual(await control.call("sources"), before);
+        deepEqual(await batch10ReadStore(dir, db => db.query("SELECT source_path FROM roam_ctrl_tickets").all()), []);
+      }),
+    );
+
+    await run("[#1858] A refused source install leaves the offered requirement switched off", () =>
+      withBatchPeer(async (peer, { home }) => {
+        const control = await batchControl(peer);
+        const base = "test.base";
+        await control.install(batchPlugin(home, base));
+        await control.switchPlugin(base, false);
+        const source = batchPlugin(home, "test.polls", { requires: [base] });
+        const preview = await control.call("preview", { source });
+        deepEqual(preview.offered, [base]);
+        await control.install(batchPlugin(join(home, "conflict"), "test.polls"));
+        const before = await control.call("sources");
+        await control.refuse("install_ticket", { ticket: preview.ticket, turnOn: [base] });
+        deepEqual(await control.call("sources"), before);
+        const { plugins } = await control.call("list");
+        deepEqual(plugins.find((row: { name: string }) => row.name === base).switch.on, false);
+      }),
+    );
+
+    await run("[#1878] Direct install publishes its source and returns the install status and output lines", () =>
+      withBatchPeer(async (peer, { home }) => {
+        const control = await batchControl(peer);
+        const source = batchPlugin(home, "test.polls");
+        const before = await control.call("sources");
+        const added = await control.install(source);
+        deepEqual([added.kind, added.failed], ["installed", false]);
+        assert(added.lines.some((line: string) => line.includes("test.polls")), JSON.stringify(added));
+        deepEqual((await control.call("sources")).sources, [
+          ...before.sources, { source, layer: "app", plugins: ["test.polls"] },
+        ]);
+      }),
+    );
+
+    await run("[#1879] Malformed install arguments are refused while the source-list command remains available", () =>
+      withBatchPeer(async (peer, { home }) => {
+        const control = await batchControl(peer);
+        const source = batchPlugin(home, "test.polls");
+        await control.install(source);
+        const listed = await control.call("sources");
+        for (const input of [{}, { source: ["not a string"] }, { source: null }]) {
+          const why = await control.refuse("install", input);
+          assert(why.includes("source"), why);
+        }
+        deepEqual(await control.call("sources"), listed);
+      }),
+    );
+
+    await run("[#8922] A minimal plugin manifest installs with the default enabled switch and no requirements", () =>
+      withBatchPeer(async (peer, { home }) => {
+        const control = await batchControl(peer);
+        const source = batchPlugin(home, "test.polls");
+        await control.install(source);
+        const { plugins } = await control.call("list");
+        const plugin = plugins.find((row: { name: string }) => row.name === "test.polls");
+        deepEqual([plugin.name, plugin.version, plugin.switch, plugin.requires, plugin.needs],
+          ["test.polls", "1.0.0", { kind: "free", on: true, from: "default" }, [], []]);
+      }),
+    );
+
+    await run("[#8926] Source preview names each missing, non-string, or empty required manifest field", () =>
+      withBatchPeer(async (peer, { home, dir }) => {
+        const control = await batchControl(peer);
+        const source = batchPlugin(home, "test.polls");
+        for (const field of ["name", "title", "description", "version"]) {
+          for (const value of [undefined, 42, ""]) {
+            writeFileSync(join(source, "plugin.json"), JSON.stringify({ ...batchManifest, [field]: value }));
+            const why = await control.refuse("preview", { source });
+            assert(why.includes(field), JSON.stringify({ field, value, why }));
+          }
+        }
+        deepEqual(await batch10ReadStore(dir, db => db.query("SELECT ticket FROM roam_ctrl_tickets").all()), []);
+      }),
+    );
+
+    function batch10Policy(root: string, plugins: Record<string, unknown>) {
+      const policyDir = join(root, "policy");
+      mkdirSync(policyDir, { recursive: true, mode: 0o755 });
+      chmodSync(policyDir, 0o755);
+      const path = join(policyDir, "pi.json");
+      writeFileSync(path, JSON.stringify({ plugins }), { mode: 0o600 });
+      return path;
+    }
+
+    async function batch10RefusePolicy(plugins: Record<string, unknown>, expected: string[]) {
+      const root = mkdtempSync(join(tmpdir(), "bp-"));
+      let started: StartedDaemon | undefined;
+      try {
+        const policy = batch10Policy(root, plugins);
+        const dir = join(root, "data");
+        const home = join(root, "home");
+        mkdirSync(home);
+        let refusal = "";
+        try {
+          started = await startDaemonWithReadyFd(bin, ["--dir", dir, "--home", home, "--port", "0", "--policy", policy], baseEnv);
+        } catch (error) {
+          refusal = String(error);
+        }
+        assert(refusal.includes("Daemon exited early with 1."), refusal || "daemon accepted the invalid policy");
+        for (const text of expected) assert(refusal.includes(text), refusal);
+        assert(!existsSync(join(dir, "port.json")), "failed startup published a port");
+      } finally {
+        if (started) await stopLiveDaemon(started);
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
+    await run("[#8960] An unknown device plugin policy key rejects startup", async () => {
+      await batch10RefusePolicy({ deny: [], denied: [] }, ["denied"]);
+    });
+
+    await run("[#8968] A required device plugin name must meet the manifest naming rules", async () => {
+      await batch10RefusePolicy({ required: ["Bad Plugin"] }, ["Invalid required plugins"]);
+    });
+
+    await run("[#8975] Device policy refuses to start with the same plugin required and denied", async () => {
+      await batch10RefusePolicy({ required: ["test.polls"], deny: ["test.polls"] }, ["test.polls", "required", "denied"]);
+    });
+
+    await run("[#2644] An elevated session creates, fills, renames, empties, and removes a managed group", () =>
+      withBatchPeer(async peer => {
+        const { ask, approve, workspace, sessionId, call } = await batchElevation(peer);
+        await approve((await ask()).request);
+        const scope = { workspace, sessionId };
+        const { group } = await call("harness.make_group", { ...scope, name: "Reviewers", groupId: "reviewers" });
+        const person = "member";
+        await call("harness.add_person", { personId: person, name: "Reviewer" });
+        const member = { sessionId, group, person };
+        await call("harness.add_member", member);
+        deepEqual((await call("harness.group", member)).members, [person]);
+        await call("harness.rename_group", { sessionId, group, name: "Readers" });
+        deepEqual(await call("harness.groups", scope), [{ group, name: "Readers" }]);
+        await call("harness.remove_member", member);
+        deepEqual((await call("harness.group", member)).members, []);
+        await call("harness.remove_group", { sessionId, group });
+        deepEqual(await call("harness.groups", scope), []);
+        deepEqual(await call("harness.person_exists", { personId: person }), { exists: true });
+      }),
+    );
+
+    await run("[#2647] An Editor session cannot list or read a managed group", () =>
+      withBatchPeer(async peer => {
+        const { ask, approve, workspace, sessionId, call } = await batchElevation(peer);
+        await approve((await ask()).request);
+        const { group } = await call("harness.make_group", { workspace, sessionId, name: "Reviewers", groupId: "reviewers" });
+        const editor = await batchWorld(peer).make(workspace, "Editor", "pi.sessions.session");
+        await call("harness.set_role", { workspace, sessionId, partyKey: `agent/${editor}`, role: "editor" });
+        await assertRejectsBatch10(call("harness.groups", { workspace, sessionId: editor }), "Share");
+        await assertRejectsBatch10(call("harness.group", { group, sessionId: editor }), "Share");
+        deepEqual(await call("harness.groups", { workspace, sessionId }), [{ group, name: "Reviewers" }]);
+      }),
+    );
+
+    async function assertRejectsBatch10(promise: Promise<unknown>, expected: string) {
+      const result = await Promise.allSettled([promise]);
+      const failed = result[0];
+      assert(failed.status === "rejected" && String(failed.reason).toLowerCase().includes(expected.toLowerCase()),
+        JSON.stringify(failed.status === "rejected" ? String(failed.reason) : failed.value));
+    }
+
+    await run("[#2821] An elevated session gives a person a role that appears in the workspace share list", () =>
+      withBatchPeer(async (peer, { dir }) => {
+        const { call, ask, approve, workspace, sessionId } = await batchElevation(peer);
+        await approve((await ask()).request);
+        await call("harness.add_person", { personId: "reviewer", name: "Reviewer" });
+        const share = await peer.hold("pi.things.share-list", { workspace });
+        const partyKey = "person/reviewer";
+        await call("harness.set_role", { workspace, sessionId, partyKey, role: "viewer" });
+        await peer.waitForMember<{ rows: unknown[] }>(share.holdId, 0, value =>
+          value.rows.some(row => JSON.stringify(row).includes("reviewer")));
+        const roles = await batch10ReadStore(dir, db =>
+          db.query("SELECT party_key, role FROM roam_arch_roles WHERE at_id = ? AND party_key = ?").all(workspace, partyKey));
+        deepEqual(roles, [{ party_key: partyKey, role: "viewer" }]);
+      }),
+    );
+
+    await run("[#5964] A browser with an existing sign-in can redeem a fresh owner link exactly once", () =>
+      withLiveDaemon(async ({ port }, { dir }) => {
+        const previous = await liveBrowserToken(port, dir);
+        const { token } = JSON.parse(await unixExchange(join(dir, "server.sock"), { kind: "owner-link" }));
+        const headers = { Authorization: `Bearer ${previous}`, "Content-Type": "application/json" };
+        const redeem = () => getLive(port, "/_pi-roam/sign-in/owner/", {
+          method: "POST", headers, body: JSON.stringify({ token }),
+        });
+        const grant = await redeem();
+        deepEqual(grant.status, 200);
+        const next = await grant.json() as { ok: boolean; token: string; person: string };
+        assert(next.ok && next.token && next.token !== previous, "owner sign-in was not renewed");
+        const person = async (token: string) => {
+          const response = await getLive(port, "/_pi-roam/signed-in", { headers: { Authorization: `Bearer ${token}` } });
+          deepEqual(response.status, 200);
+          return (await response.json() as { person: string }).person;
+        };
+        deepEqual([await person(next.token), await person(previous)], [next.person, next.person]);
+        deepEqual((await redeem()).status, 403);
+      }),
+    );
+
+    // Compare the prompt received by the provider with the expected expanded send.
+    for (const { title, body, examples } of [
+      { title: "[#4049] A send without arguments substitutes empty positional and all-argument fields",
+        body: "<$1><$@><$ARGUMENTS><${@:2}>", examples: [["", "<><><><>"]] },
+      { title: "[#4052] Inline placeholders expand without expanding unknown names",
+        body: "pre$@post $arguments $X", examples: [["a", "preapost $arguments $X"]] },
+      { title: "[#4053] Positional defaults handle absent and empty arguments and preserve supplied ones",
+        body: "Focus on ${1:-correctness}.",
+        examples: [["", "Focus on correctness."], ['""', "Focus on correctness."], ["speed", "Focus on speed."]] },
+      { title: "[#4054] Defaults for both all-argument placeholders apply to an empty send",
+        body: "${@:-everything} / ${ARGUMENTS:-all}",
+        examples: [["", "everything / all"], ["a b", "a b / a b"]] },
+      { title: "[#4055] An argument slice starts at its requested position",
+        body: "<${@:2}> <${@:0}> <${@:9}>", examples: [["a b c", "<b c> <a b c> <>"]] },
+      { title: "[#4058] Tabs and newlines outside quotes delimit a template send's arguments",
+        body: "[$1][$2][$3]", examples: [["  a\n\n\tb  c  ", "[a][b][c]"]] },
+      { title: "[#4061] Apostrophes in a word remain literal in a template send",
+        body: "[$1][$2][$3][$4][$5]", examples: [["why doesn't the user's cache", "[why][doesn't][the][user's][cache]"]] },
+      { title: "[#4062] Unclosed quotes remain literal in the arguments received by a template",
+        body: "<$1> <$2> <$3>", examples: [['say "hello world', '<say> <"hello> <world>'], ["'tis the", "<'tis> <the> <>"]] },
+      { title: "[#4066] A template that uses every argument appends nothing",
+        body: "Review $1 for ${2:-correctness}.", examples: [["plan.md clarity", "Review plan.md for clarity."]] },
+    ]) {
+      await run(title, () => withPromptRequest(async ({ work, send }) => {
+        putReviewTemplate(work, body);
+        for (const [input, expected] of examples) {
+          const command = input ? `/review ${input}` : "/review";
+          deepEqual((await send(command)).user, expected);
+        }
+      }));
+    }
+
+    await run("[#3937] An empty working-folder AGENTS.md contributes no system section", () =>
+      withPromptRequest(async ({ home, work, send }) => {
+        const file = join(work, "AGENTS.md");
+        writeFileSync(join(home, "AGENTS.md"), "Read the local notes.");
+        writeFileSync(file, "");
+        const empty = await send("First");
+        assert(empty.system.includes("Read the local notes.") && !empty.system.includes(file), empty.system);
+        writeFileSync(file, "Review the draft.");
+        const populated = await send("Second");
+        assert(populated.system.includes("Review the draft."), populated.system);
+      }),
+    );
+
+    await run("[#3941] Working in the server home includes its global AGENTS.md only once", () =>
+      withBatchModel(async ({ port }, { dir, home }, model) => {
+        const note = "Home-only instructions.";
+        writeFileSync(join(home, "AGENTS.md"), note);
+        await withOwnerPeer(port, dir, async peer => {
+          const { chat } = await openParitySession(peer, home);
+          model.enqueue({ text: "Understood." });
+          await batchSubmit(peer, chat.holdId, "Read the context.");
+          await batchAnswer(peer, chat.holdId, "Understood.");
+          const system = model.requests[0].messages.filter(message => message.role === "system");
+          deepEqual(JSON.stringify(system).split(note).length - 1, 1);
+        });
+      }),
+    );
+
+    await run("[#3864] Creating an ancestor AGENTS.md changes the next request in an existing session", () =>
+      withBatchModel(async ({ port }, { dir, home }, model) => {
+        const work = join(home, "project", "child");
+        batchWrite(home, { "project/child/AGENTS.md": "Child notes." });
+        await withOwnerPeer(port, dir, async peer => {
+          const { chat } = await openParitySession(peer, work);
+          const middle = "New notes in the parent.";
+          for (const [i, reply] of ["First answer.", "Second answer."].entries()) {
+            model.enqueue({ text: reply });
+            await batchSubmit(peer, chat.holdId, "Read the context.");
+            await batchAnswer(peer, chat.holdId, reply);
+            const system = JSON.stringify(model.requests[i].messages.filter(message => message.role === "system"));
+            assert(system.includes("Child notes."), system);
+            deepEqual(system.includes(middle), i > 0);
+            writeFileSync(join(home, "project/AGENTS.md"), middle);
+          }
+        });
+      }),
+    );
+
+    await run("[#6402] Renaming a terminal updates an existing list and a fresh hold", () =>
+      withBatchPeer(async (peer, { home }) => {
+        const session = await batchWorld(peer).make("home", "Work", "pi.sessions.session");
+        const held = await peer.hold("pi.terminals.terminals", { session });
+        const { terminal } = JSON.parse((await peer.call(held.holdId, 2, {
+          name: "Initial", at: { machine: "local", folder: home }, size: { cols: 80, rows: 24 },
+        }))!) as { terminal: string };
+        try {
+          type Page = { rows: { terminal: string; name: string }[] };
+          const has = (name: string) => ({ rows }: Page) => rows.some(row => row.terminal === terminal && row.name === name);
+          await peer.waitForMember<Page>(held.holdId, 1, has("Initial"));
+          await peer.call(held.holdId, 3, { terminal, name: "Renamed" });
+          await peer.waitForMember<Page>(held.holdId, 1, has("Renamed"));
+          const fresh = await peer.hold("pi.terminals.terminals", { session });
+          assert(has("Renamed")(peer.getMember<Page>(fresh.holdId, 1)), "fresh list has the old name");
+        } finally {
+          await peer.call(held.holdId, 1, { terminal, force: true });
+        }
+      }),
+    );
+
+    await run("[#6398] A terminal at an idle shell prompt closes without force", () =>
+      withLiveDaemon(({ port }, { dir, home }) => withOwnerPeer(port, dir, async peer => {
+        const session = await batchWorld(peer).make("home", "Work", "pi.sessions.session");
+        const held = await peer.hold("pi.terminals.terminals", { session });
+        const { terminal } = JSON.parse((await peer.call(held.holdId, 2, {
+          name: "Shell", at: { machine: "local", folder: home }, size: { cols: 80, rows: 24 },
+        }))!) as { terminal: string };
+        const { url } = JSON.parse((await peer.call(held.holdId, 0, { terminal }))!) as { url: string };
+        const socket = new WebSocket(`ws://127.0.0.1:${port}${url}`, {
+          headers: { Origin: `http://127.0.0.1:${port}` },
+        } as unknown as string[]);
+        socket.binaryType = "arraybuffer";
+        try {
+          await waitWithDeadline(new Promise<void>((resolve, reject) => {
+            let output = "";
+            socket.addEventListener("message", event => {
+              if (event.data instanceof ArrayBuffer) output += dec.decode(event.data);
+              if (output.includes("$ ") || output.includes("# ")) resolve();
+            });
+            socket.addEventListener("error", () => reject(new Error("terminal attach failed")), { once: true });
+          }), "idle shell prompt", 5000);
+          const ended = new Promise<void>(resolve => socket.addEventListener("message", event => {
+            if (typeof event.data === "string" && JSON.parse(event.data).type === "ended") resolve();
+          }));
+          deepEqual(JSON.parse((await peer.call(held.holdId, 1, { terminal, force: false }))!).kind, "closed");
+          await waitWithDeadline(ended, "closed shell", 5000);
+          await peer.waitForMember<{ rows: { terminal: string }[] }>(held.holdId, 1,
+            value => !value.rows.some(row => row.terminal === terminal));
+        } finally {
+          socket.close();
+        }
+      })),
+    );
+
+    await run("[#2327] Bounded search stops reading at the supplied entry budget and reports a partial result", () =>
+      withBatchPeer(async (peer, { home }) => {
+        for (let i = 0; i < 30; i++) writeFileSync(join(home, `report-${i}.txt`), "");
+        const call = await promptSwitchCommands(peer);
+        const before = await call("files.search_bounded", { folder: home, query: "report", maxEntries: 30 });
+        const limited = await call("files.search_bounded", { folder: home, query: "report", maxEntries: 3 });
+        deepEqual([limited.partial, limited.entries_read, limited.files.length], [true, 3, 3]);
+        deepEqual([before.entries_read, before.files.length], [30, 30]);
+        assert(limited.files.every((path: string) => before.files.includes(path)), JSON.stringify(limited));
+      }),
+    );
+
+    await run("[#3290] Making, replacing, and editing a document enforce the same UTF-8 byte ceiling", () =>
+      withBatchPeer(async (peer, { dir }) => {
+        const markdown = "é".repeat(1_048_576);
+        const world = batchWorld(peer);
+        const workspace = await world.make("home", "Drafts");
+        const held = await world.place(workspace);
+        const kind = "pi.markdown-documents.document";
+        await peer.callExpectError(held.holdId, 1, { kind, name: "Oversized", input: { markdown: markdown + "x" } });
+        const check = () => batch10ReadStore(dir, db => db.query(
+          "SELECT name, length(CAST(markdown AS BLOB)) AS bytes, version FROM roam_agent_docs WHERE workspace_id = ?",
+        ).all(workspace));
+        deepEqual(await check(), []);
+        const thing = await batch10Document(peer, workspace, "Draft", markdown.slice(1) + "ok");
+        const document = await peer.hold(kind, { thing });
+        const before = await check();
+        deepEqual(before, [{ name: "Draft", bytes: 2_097_152, version: 1 }]);
+        await peer.callExpectError(document.holdId, 3, { markdown: markdown + "x" });
+        await peer.callExpectError(document.holdId, 0, { edits: [{ old: "ok", new: "new" }] });
+        deepEqual(await check(), before);
+      }),
+    );
+
+    await run("[#3288] Sequential document edits match the latest text and refuse an ambiguous match atomically", () =>
+      withBatchPeer(async (peer, { dir }) => {
+        const workspace = await batchWorld(peer).make("home", "Drafts");
+        const thing = await batch10Document(peer, workspace, "Draft", "first second");
+        const document = await peer.hold("pi.markdown-documents.document", { thing });
+        const read = async () => JSON.parse((await peer.call(document.holdId, 1, {}))!).markdown;
+        await peer.call(document.holdId, 0, { edits: [
+          { old: "first", new: "third" }, { old: "third second", new: "ready ready" },
+        ] });
+        deepEqual(await read(), "ready ready");
+        await peer.callExpectError(document.holdId, 0, { edits: [
+          { old: "ready", new: "bad" }, { old: "absent", new: "never" },
+        ] });
+        deepEqual(await read(), "ready ready");
+        deepEqual(storedMarkdown(dir, thing), "ready ready");
+      }),
+    );
+
+    await run("[#2069] A fresh daemon seeds one This device Thing at its root", () =>
+      withBatchPeer(async (peer, { dir }) => {
+        const kind = "pi.environments.this-device";
+        const held = await peer.hold(kind, { thing: "local" });
+        deepEqual(peer.getMember(held.holdId, 0), "This device");
+        const rows = await batch10ReadStore(dir, db => db.query(
+          "SELECT t.name, p.workspace_id FROM roam_arch_things t JOIN roam_arch_places p USING (thing_id) WHERE t.kind_name = ?",
+        ).all(kind));
+        deepEqual(rows, [{ name: "This device", workspace_id: "home" }]);
+      }),
+    );
+
+    await run("[#2070] Reopening a daemon retains the same single This device identifier", () =>
+      withLiveDaemon(async (daemon, { dir, restart }) => {
+        const devices = () => batch10ReadStore(dir, db =>
+          db.query("SELECT thing_id FROM roam_arch_things WHERE kind_name = 'pi.environments.this-device'").all());
+        const read = async (port: number) => {
+          await withOwnerPeer(port, dir, async peer => {
+            const h = await peer.hold("pi.environments.this-device", { thing: "local" });
+            deepEqual(peer.getMember(h.holdId, 1), "ready");
+          });
+          return devices();
+        };
+        const before = await read(daemon.port);
+        deepEqual(before.length, 1);
+        deepEqual(await read((await restart()).port), before);
+      }),
+    );
+
+    await run("[#2072] The local machine and its This device hold report ready together", () =>
+      withBatchPeer(async peer => {
+        const device = await peer.hold("pi.environments.this-device", { thing: "local" });
+        const machines = await peer.hold("pi.environments.machines", { workspace: "home" });
+        deepEqual(peer.getMember(device.holdId, 1), "ready");
+        const rows = peer.getMember<{ rows: { machine: string; status: string }[] }>(machines.holdId, 0).rows;
+        deepEqual(rows.filter(row => row.machine === "local").map(row => row.status), ["ready"]);
+      }),
+    );
+
+    await run("[#5676] The session Things list marks its own agent fixed", () =>
+      withBatchPeer(async peer => {
+        const session = await batchWorld(peer).make("home", "Work", "pi.sessions.session");
+        const list = await peer.hold("pi.things.things-list", { workspace: session, kind: "pi.sessions.agent", from: "here" });
+        const rows = peer.getMember<{ rows: { kind: string; fixed: boolean }[] }>(list.holdId, 0).rows;
+        deepEqual(rows.map(({ kind, fixed }) => [kind, fixed]), [["pi.sessions.agent", true]]);
+      }),
+    );
+
+    await run("[#5510] The first sent message replaces the stand-in title and subsequent turns keep that name", () =>
+      withBatchModel(async ({ port }, { dir, home }, model) => withOwnerPeer(port, dir, async peer => {
+        const { chat, session } = await openParitySession(peer, home, true);
+        const world = batchWorld(peer);
+        deepEqual((await world.info(session)).name, "New session");
+        model.enqueue({ text: "First answer." });
+        await batchSubmit(peer, chat.holdId, "Review the draft");
+        await batchAnswer(peer, chat.holdId, "First answer.");
+        deepEqual((await world.info(session)).name, "Review the draft");
+        model.enqueue({ text: "Second answer." });
+        await batchSubmit(peer, chat.holdId, "Read the next version");
+        await batchAnswer(peer, chat.holdId, "Second answer.");
+        deepEqual((await world.info(session)).name, "Review the draft");
+      })),
+    );
+
+    await run("[#5516] Sending to a session with an explicit name preserves that name", () =>
+      withBatchModel(async ({ port }, { dir, home }, model) => withOwnerPeer(port, dir, async peer => {
+        const { chat, session } = await openParitySession(peer, home);
+        model.enqueue({ text: "Done." });
+        await batchSubmit(peer, chat.holdId, "An alternative title");
+        await batchAnswer(peer, chat.holdId, "Done.");
+        deepEqual((await batchWorld(peer).info(session)).name, "New session");
+      })),
+    );
+
+    await run("[#5557] A refused session make adds no recent folder", () =>
+      withBatchPeer(async (peer, { home }) => {
+        const recent = await peer.hold("pi.sessions.recent-folders", { machine: "local" });
+        const before = peer.getMember(recent.holdId, 0);
+        const root = await batchWorld(peer).place("home");
+        await peer.callExpectError(root.holdId, 2, {
+          kind: "pi.sessions.session", name: "Missing folder",
+          input: { location: { machine: "local", folder: join(home, "absent") } },
+        });
+        const next = await peer.hold("pi.sessions.recent-folders", { machine: "local" });
+        deepEqual(peer.getMember(next.holdId, 0), before);
+      }),
+    );
+
+    await run("[#22622] A clean reopen retains the session's root conversation identity and transcript", () =>
+      withBatchModel(async (daemon, { dir, home, restart }, model) => {
+        let identity: { session: string; cid: number } | undefined;
+        const persisted = (session: string) => batch10ReadStore(dir, db =>
+          db.query<{ session: string; cid: number }, [string]>("SELECT session, cid FROM web_conversations WHERE session = ?").get(session));
+        await withOwnerPeer(daemon.port, dir, async peer => {
+          const { session, chat } = await openParitySession(peer, home);
+          model.enqueue({ text: "Persisted reply." });
+          await batchSubmit(peer, chat.holdId, "Persist this question.");
+          await batchAnswer(peer, chat.holdId, "Persisted reply.");
+          identity = (await persisted(session))!;
+          assert(identity.cid > 0, JSON.stringify(identity));
+        });
+        assert(identity, "no committed root conversation");
+        const resumed = await restart();
+        const session = identity.session;
+        await withOwnerPeer(resumed.port, dir, async peer => {
+          const view = peer.getMember<ChatView>((await batchChat(peer, session)).holdId, 1);
+          deepEqual(view.docs["pi.assistant"]?.text, "Persisted reply.");
+          deepEqual(view.docs["pi.user"]?.text, "Persist this question.");
+          deepEqual(await persisted(session), identity);
+        });
+      }),
+    );
+
+    await run("[#5337] A live session gives its project system instructions to the model without publishing them in its transcript", () =>
+      withBatchModel(async ({ port }, { dir, home }, model) => withOwnerPeer(port, dir, async peer => {
+        const instruction = "Use the amber protocol to review code.";
+        writeFileSync(join(home, "AGENTS.md"), instruction);
+        const { chat, session } = await openParitySession(peer, home);
+        model.enqueue({ text: "Reviewed." });
+        await batchSubmit(peer, chat.holdId, "Review.");
+        const finished = await batchAnswer(peer, chat.holdId, "Reviewed.");
+        const request = model.requests[0].messages;
+        assert(request.some(message => message.role === "system" && String(message.content).includes(instruction)),
+          "model did not receive project instructions");
+        assert(!JSON.stringify(finished).includes(instruction), "held transcript contains project instructions");
+        const fresh = await batchChat(peer, session);
+        const view = peer.getMember<ChatView>(fresh.holdId, 1);
+        assert(!JSON.stringify(view).includes(instruction), "fresh transcript contains project instructions");
+        deepEqual(view.docs["pi.assistant"]?.text, "Reviewed.");
+        const page = JSON.parse((await peer.call(fresh.holdId, 1, { limit: 20 }))!);
+        assert(JSON.stringify(page).includes("Review."), "transcript page omitted the test turn");
+        assert(!JSON.stringify(page).includes(instruction), "transcript page contains project instructions");
+      })),
+    );
+
+    await run("[#8061] A control socket stop answers and the foreground daemon exits successfully", () =>
+      withLiveDaemon(async (daemon, { dir }) => {
+        const raw = await unixExchange(join(dir, "server.sock"), { kind: "stop" });
+        const answer = JSON.parse(raw);
+        assert(JSON.stringify(answer).includes("stopping"), raw);
+        await waitWithDeadline(daemon.exited, "daemon stop", 5000);
+        deepEqual(daemon.exitCode(), 0);
+        assert(!existsSync(join(dir, "chord.sock")), "Chord socket remained after shutdown");
+      }),
+    );
+
+    await run("[#8046] A new daemon clears stale sockets after its predecessor is killed", () =>
+      withLiveDaemon(async (daemon, { dir, restart }) => {
+        await batchNativeMembers(dir, "pi.things.workspace", { workspace: "home" });
+        await batchCrash(daemon);
+        assert(existsSync(join(dir, "chord.sock")) && existsSync(join(dir, "server.sock")),
+          "expected sockets from the killed process");
+        const next = await restart();
+        assert(next.pid !== daemon.pid, "startup reused the killed process");
+        const native = new Map(await batchNativeMembers(dir, "pi.things.workspace", { workspace: "home" }));
+        deepEqual(JSON.parse(native.get(2)!).present, true);
+        deepEqual((await getLive(next.port, "/health")).status, 200);
+      }),
+    );
+
+    await run("[#7858] The daemon serves its branded tokens stylesheet to a signed-out visitor", () =>
+      withLiveDaemon(async ({ port }) => {
+        for (const path of ["/tokens.css", "/invite/tokens.css"]) {
+          const response = await getLive(port, path);
+          deepEqual([response.status, response.headers.get("content-type")], [200, "text/css; charset=utf-8"]);
+          const css = await response.text();
+          assert(css.includes("--semantic-color-background-canvas:"), `${path} has no canvas background token`);
+        }
+      }),
+    );
+
+    for (const { title, text, description, argumentHint } of [
+      { title: "[#4094] A template without a description uses the first nonempty body line",
+        text: "---\nargument-hint: <file>\n---\n\n\nExplain $1.\nThen stop.\n", description: "Explain $1.", argumentHint: "<file>" },
+      { title: "[#4096] A template without either description or body has an empty description",
+        text: "---\nargument-hint: x\n---\n", description: "", argumentHint: "x" },
+    ]) {
+      await run(title, () => withPromptProject(async fixture => {
+        const path = putPromptFile(join(fixture.work, ".pi/prompts/review.md"), text);
+        const templates = await promptTemplates(fixture);
+        deepEqual(templates.map(row => [row.path, row.description, row.argumentHint]),
+          [[path, description, argumentHint]]);
+      }));
+    }
+
+    await run("[#4095] A template's fallback description marks a first line longer than sixty characters", () =>
+      withPromptProject(async fixture => {
+        putPromptFile(join(fixture.work, ".pi/prompts/long.md"), "x".repeat(61) + "\n");
+        putPromptFile(join(fixture.work, ".pi/prompts/exact.md"), "y".repeat(60) + "\n");
+        deepEqual((await promptTemplates(fixture)).map(({ name, description }) => [name, description]),
+          [["exact", "y".repeat(60)], ["long", "x".repeat(60) + "..."]]);
+      }),
+    );
+
+    await run("[#4099] A template with no frontmatter sends its entire body", () =>
+      withPromptRequest(async ({ work, send }) => {
+        putReviewTemplate(work, "Say hi.\nSecond line.");
+        deepEqual((await send("/review")).user, "Say hi.\nSecond line.");
+      }),
+    );
+
+    await run("[#4101] A template send uses the supplied fallback for a missing argument", () =>
+      withPromptRequest(async ({ work, send }) => {
+        putReviewTemplate(work);
+        deepEqual((await send("/review plan.md")).user, "Review plan.md for correctness.");
+      }),
+    );
+
+    await run("[#4126] Template holds preserve full paths, source labels, and hints from both search roots", () =>
+      withPromptProject(async fixture => {
+        const project = putPromptFile(join(fixture.work, ".pi/prompts/review.md"),
+          "---\nargument-hint: <scope>\n---\nReview.");
+        const user = putPromptFile(join(fixture.home, ".config/pi/prompts/explain.md"),
+          "---\nargument-hint: <subject>\n---\nExplain.");
+        deepEqual((await promptTemplates(fixture)).map(({ name, path, source, argumentHint }) =>
+          [name, path, source, argumentHint]),
+          [["review", project, "project", "<scope>"], ["explain", user, "user", "<subject>"]]);
+      }),
+    );
+
+    await run("[#5677] Session creation stores a stand-in only when first-message naming was requested", () =>
+      withBatchPeer(async (peer, { dir, home }) => {
+        const pending = await openParitySession(peer, home, true);
+        const explicit = await openParitySession(peer, home, false);
+        const rows = await batch10ReadStore(dir, db => db.query(
+          "SELECT session_id, stand_in FROM rs_agents WHERE session_id IN (?, ?)",
+        ).all(pending.session, explicit.session));
+        deepEqual(new Map(rows.map(row => {
+          const { session_id, stand_in } = row as { session_id: string; stand_in: string };
+          return [session_id, stand_in];
+        })), new Map([[pending.session, "New session"], [explicit.session, ""]]));
+      }),
+    );
+
+    await run("[#11605] A selection loses both sessions when their folder is archived and restores each row once", () =>
+      withBatchPeer(async peer => {
+        const world = batchWorld(peer);
+        const branch = await world.make("home", "Branch");
+        const first = await world.make(branch, "First", "pi.sessions.session");
+        const second = await world.make(branch, "Second", "pi.sessions.session");
+        const spared = await world.make("home", "Spared", "pi.sessions.session");
+        const held = await peer.hold("pi.things.selection-list", { workspace: "home" });
+        type Selection = { rows: { row: string }[] };
+        const sessions = (page: Selection) => page.rows.map(row => row.row)
+          .filter(row => [first, second, spared].includes(row)).sort();
+        const all = [first, second, spared].sort();
+        deepEqual(sessions(peer.getMember(held.holdId, 0)), all);
+        await world.setArchived("home", branch, true);
+        const hidden = await peer.waitForMember<Selection>(held.holdId, 0, page => sessions(page).length === 1);
+        deepEqual(sessions(hidden), [spared]);
+        await world.setArchived("home", branch, false);
+        const restored = await peer.waitForMember<Selection>(held.holdId, 0, page => sessions(page).length === 3);
+        deepEqual(sessions(restored), all);
+      }),
+    );
+
+    await run("[#9985] Revoking elevation removes the Admin grant and preserves the underlying Editor role", () =>
+      withBatchPeer(async (peer, { dir }) => {
+        const { call, ask, approve, workspace, sessionId, dock } = await batchElevation(peer);
+        const { request } = await ask();
+        await approve(request);
+        const partyKey = `agent/${sessionId}`;
+        await call("harness.set_role", { workspace, sessionId, partyKey, role: "editor" });
+        const read = () => batch10ReadStore(dir, db => ({
+          grant: db.query("SELECT party_key FROM elev_elevations WHERE at_workspace = ? AND party_key = ?").all(workspace, partyKey),
+          role: db.query("SELECT role FROM roam_arch_roles WHERE at_id = ? AND party_key = ?").all(workspace, partyKey),
+        }));
+        deepEqual(await read(), { grant: [{ party_key: partyKey }], role: [{ role: "editor" }] });
+        await call("harness.take_back_elevation", { workspace, sessionId });
+        await peer.waitForMember<{ rows: unknown[] }>(dock.holdId, 0, page => page.rows.length === 0);
+        deepEqual(await read(), { grant: [], role: [{ role: "editor" }] });
+        await assertRejectsBatch10(call("harness.make_group", {
+          workspace, sessionId, name: "Review", groupId: "review",
+        }), "Share");
+      }),
+    );
+
+    await run("[#2695] A session can ask for a new grant after its first granted elevation is taken back", () =>
+      withBatchPeer(async peer => {
+        const { ask, approve, workspace, sessionId, dock, call } = await batchElevation(peer);
+        const first = await ask("First request");
+        await approve(first.request);
+        await peer.waitForMember<{ rows: { at: string }[] }>(dock.holdId, 0,
+          page => page.rows.some(row => row.at === workspace));
+        await call("harness.take_back_elevation", { workspace, sessionId });
+        await peer.waitForMember<{ rows: unknown[] }>(dock.holdId, 0, page => page.rows.length === 0);
+        const next = await ask("Second request");
+        assert(next.request !== first.request, "renewal reused the old request");
+        deepEqual(next.status, "open");
+        await approve(next.request);
+        await peer.waitForMember<{ rows: { at: string }[] }>(dock.holdId, 0,
+          page => page.rows.some(row => row.at === workspace));
+      }),
+    );
+
+    await run("[#5952] Fifty sign-ins are visible initially and paging exposes the remaining sign-ins once", () =>
+      withLiveDaemon(async ({ port }, { dir }) => {
+        const tokens = [];
+        for (let i = 0; i < 52; i++) tokens.push(await liveBrowserToken(port, dir));
+        const peer = await ChordWsClient.connect(port, tokens[0]);
+        try {
+          await peer.hello();
+          const held = await peer.hold("pi.sign-in.mine");
+          type SignIns = { rows: { signIn: string; lastUsedAt: number; kind: string }[]; moreAfter: boolean };
+          const first = peer.getMember<SignIns>(held.holdId, 0);
+          deepEqual([first.rows.length, first.moreAfter], [50, true]);
+          const current = tokens[0].split(".")[0];
+          assert(first.rows.every(row => row.signIn !== current), "the oldest sign-in was on the first page");
+          await peer.call(held.holdId, 1, {});
+          const next = await peer.waitForMember<SignIns>(held.holdId, 0, page => !page.moreAfter);
+          deepEqual(next.rows.slice(0, 50), first.rows);
+          deepEqual(next.rows.filter(row => row.kind === "browser").map(row => row.signIn).sort(),
+            tokens.map(token => token.split(".")[0]).sort());
+          const newest = next.rows.map(row => row.lastUsedAt);
+          deepEqual(newest, newest.toSorted((a, b) => b - a));
+        } finally {
+          peer.close();
+        }
+      }),
+    );
+
+    await run("[#23223] A provider sees an idle send only after its submission and input are present in SQLite", () =>
+      withBatchModel(async ({ port }, { dir, home }, model) => withOwnerPeer(port, dir, async peer => {
+        const { session, chat } = await openParitySession(peer, home);
+        const streamed = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const prompt = "Observe the committed input.";
+        model.enqueue({
+          textChunks: ["Started", " and finished."],
+          holdAfterChunk: 0, onChunkHeld: () => streamed.resolve(), gate: release.promise,
+        });
+        try {
+          await batchSubmit(peer, chat.holdId, prompt);
+          await waitWithDeadline(streamed.promise, "provider received the committed input");
+          const during = batchDurable(dir, session);
+          deepEqual(during.submissions.length, 1);
+          deepEqual(during.entries.filter(entry => entry.record.includes(prompt)).length, 1);
+          assert(model.requests[0].messages.some(message => message.role === "user" && message.content === prompt),
+            "provider request omitted the submitted input");
+        } finally {
+          release.resolve();
+        }
+        await batchAnswer(peer, chat.holdId, "Started and finished.");
+        deepEqual(batchDurable(dir, session).submissions.map(row => row.status), ["done"]);
+      })),
+    );
+
+    await run("[#2071] This device keeps its fixed root placement after a removal is refused", () =>
+      withBatchPeer(async (peer, { dir }) => {
+        const get = () => batch10ReadStore(dir, db => db.query<{ thing: string; fixed: number; parent: string }, []>(
+          "SELECT t.thing_id AS thing, t.is_fixed AS fixed, p.workspace_id AS parent FROM roam_arch_things t " +
+          "JOIN roam_arch_places p USING (thing_id) WHERE t.kind_name = 'pi.environments.this-device'",
+        ).all());
+        const initial = await get();
+        deepEqual(initial.map(row => [row.fixed, row.parent]), [[1, "home"]]);
+        const root = await batchWorld(peer).place("home");
+        await peer.callExpectError(root.holdId, 3, { thing: initial[0].thing });
+        deepEqual(await get(), initial);
+        const device = await peer.hold("pi.environments.this-device", { thing: "local" });
+        deepEqual(peer.getMember(device.holdId, 1), "ready");
+      }),
+    );
+
+    // Batch 11 — daemon startup, plugins, workspace state, and durable generations.
+    await run("[#8112] A malformed device policy prevents startup and identifies its file", async () => {
+      const root = mkdtempSync(join(tmpdir(), "rp-"));
+      let daemon: StartedDaemon | undefined;
+      try {
+        const policy = batch10Policy(root, {});
+        writeFileSync(policy, "{\n  \"plugins\": [\n}");
+        const dir = join(root, "data");
+        const home = join(root, "home");
+        mkdirSync(home);
+        try {
+          daemon = await startDaemonWithReadyFd(bin, ["--dir", dir, "--home", home, "--port", "0", "--policy", policy], baseEnv);
+        } catch (error) {
+          const reason = String(error);
+          assert(reason.includes(policy) && /json|parse/i.test(reason), reason);
+          assert(!existsSync(join(dir, "port.json")), "the refused startup advertised a port");
+          return;
+        }
+        throw new Error("The daemon started with a malformed device policy");
+      } finally {
+        if (daemon) await stopLiveDaemon(daemon);
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    await run("[#8972] Device policy refuses plugin directories writable by other users", async () => {
+      const root = mkdtempSync(join(tmpdir(), "rp-"));
+      try {
+        const repository = batchPlugin(root, "test.polls");
+        chmodSync(repository, 0o777);
+        await batch10RefusePolicy({ sources: [repository] }, [repository, "permissions"]);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    // Upstream command.test.ts and files.test.ts.
+    await run("[#8023] The Pi list reports a running daemon with no config file", () =>
+      withLiveDaemon(async ({ proc }, { dir }) => {
+        assert(!existsSync(join(dir, "pi.json")), "the fixture supplied a configuration");
+        const listed = runCli(bin, ["list", "--json", "--dir", dir], baseEnv);
+        deepEqual(listed.status, 0);
+        const { pis } = JSON.parse(listed.stdout);
+        deepEqual(pis.map((row: { state: string; dataDir: string }) => [row.state, row.dataDir]), [["running", dir]]);
+        deepEqual(proc.exitCode, null);
+      }),
+    );
+
+    await run("[#8029] Listing an empty Pi directory returns a successful empty list", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "rp-"));
+      try {
+        const result = runCli(bin, ["list", "--json", "--dir", dir], baseEnv);
+        deepEqual(result.status, 0);
+        deepEqual(JSON.parse(result.stdout).pis, []);
+        deepEqual(readdirSync(dir), []);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    await run("[#8268] Startup rejects invalid decimal ports without opening a listener", async () => {
+      const root = mkdtempSync(join(tmpdir(), "rp-"));
+      try {
+        const dir = join(root, "data");
+        for (const value of ["1.5", "NaN", "-1", "65536"]) {
+          const result = runCli(bin, ["start", "--dir", dir, "--port", value], baseEnv, 4000);
+          assert(result.status !== 0 && result.stderr.includes("--port"), `${value}: ${result.stderr}`);
+          assert(!existsSync(join(dir, "port.json")), "invalid port was published");
+        }
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    await run("[#8269] Reopening the data directory restores its private permissions", () =>
+      withLiveDaemon(async (first, { dir, restart }) => {
+        deepEqual(statSync(dir).mode & 0o777, 0o700);
+        await stopLiveDaemon(first);
+        chmodSync(dir, 0o755);
+        await restart();
+        deepEqual(statSync(dir).mode & 0o777, 0o700);
+      }),
+    );
+
+    await run("[#8060] CLI stop lets the foreground daemon exit cleanly on its own", () =>
+      withLiveDaemon(async (daemon, { dir }) => {
+        const stopped = runCli(bin, ["stop", "--dir", dir, "--wait", "5"], baseEnv, 8000);
+        deepEqual(stopped.status, 0);
+        assert(/stopped/i.test(stopped.stdout) && !/killed/i.test(stopped.stdout), stopped.stdout);
+        await waitWithDeadline(daemon.exited, "foreground daemon to exit", 5000);
+        deepEqual([daemon.proc.exitCode, daemon.proc.signalCode], [0, null]);
+      }),
+    );
+
+    await run("[#8079] Starting with an occupied port fails promptly and reports the listener conflict", async () => {
+      const listener = createServer();
+      const listening = new Promise<void>((resolve, reject) => {
+        listener.once("error", reject);
+        listener.listen(0, "127.0.0.1", resolve);
+      });
+      const root = mkdtempSync(join(tmpdir(), "rp-"));
+      let running: StartedDaemon | undefined;
+      try {
+        await waitWithDeadline(listening, "port reservation", 3000);
+        const { port } = listener.address() as { port: number };
+        const home = join(root, "home");
+        const data = join(root, "data");
+        mkdirSync(home);
+        try {
+          running = await startDaemonWithReadyFd(bin, ["--dir", data, "--home", home, "--port", String(port)], baseEnv);
+        } catch (error) {
+          const text = String(error);
+          assert(text.includes("Daemon exited early with 1.") && text.includes("AddressInUse") && text.includes(`127.0.0.1:${port}`), text);
+          assert(!existsSync(join(data, "port.json")), "failed daemon published a port");
+          return;
+        }
+        throw new Error("Daemon reported ready with the port already taken");
+      } finally {
+        try {
+          if (running) await stopLiveDaemon(running);
+        } finally {
+          await new Promise<void>(resolve => listener.close(() => resolve()));
+          rmSync(root, { recursive: true, force: true });
+        }
+      }
+    });
+
+    // Upstream test/plugin-policy.test.ts and plugins/control/test/sources-object.test.ts.
+    for (const { title, policy, expected } of [
+      { title: "[#8961] Source policy requires exactly one tag in each allowSources entry",
+        policy: { allowSources: [{ npm: "@acme/*", git: "example.test/acme/*" }] }, expected: ["allowSources/0"] },
+    ]) {
+      await run(title, async () => batch10RefusePolicy(policy, expected));
+    }
+
+    await run("[#9140] A source whose manifest changes after preview needs a fresh ticket", () =>
+      withBatchPeer(async (peer, { home }) => {
+        const control = await batchControl(peer);
+        const source = batchPlugin(home, "test.polls");
+        const first = await control.call("preview", { source });
+        batchPlugin(home, "test.polls", { version: "2.0.0" });
+        const error = await control.refuse("install_ticket", { ticket: first.ticket });
+        assert(/changed|again|stale/i.test(error), error);
+        deepEqual((await control.call("sources")).sources, []);
+        const fresh = await control.call("preview", { source });
+        deepEqual(fresh.version, "2.0.0");
+        deepEqual((await control.call("install_ticket", { ticket: fresh.ticket })).plugins, ["test.polls"]);
+      }),
+    );
+
+    await run("[#9138] A folder source installed through a symlink is listed by its real path", () =>
+      withBatchPeer(async (peer, { home }) => {
+        const control = await batchControl(peer);
+        const source = batchPlugin(home, "test.polls");
+        const alias = join(home, "alias");
+        symlinkSync(source, alias);
+        await control.install(alias);
+        const { sources } = await control.call("sources");
+        deepEqual(sources, [{ layer: "app", source, plugins: ["test.polls"] }]);
+      }),
+    );
+
+    await run("[#9145] Source staging rejects an empty folder and an ordinary file", () =>
+      withBatchPeer(async (peer, { home }) => {
+        const control = await batchControl(peer);
+        const empty = join(home, "empty");
+        const file = join(home, "file");
+        mkdirSync(empty);
+        writeFileSync(file, "ordinary file");
+        for (const path of [empty, file]) assert((await control.refuse("preview", { source: path })).length > 0, path);
+        deepEqual((await control.call("sources")).sources, []);
+      }),
+    );
+
+    // Upstream plugins/terminals/test/terminals-object.test.ts.
+    async function batch11Terminal(
+      peer: ChordWsClient, home: string, check: (holdId: number, terminal: string) => Promise<void>, folder?: string,
+    ) {
+      const session = await batchWorld(peer).make("home", "Terminal session", "pi.sessions.session");
+      const { holdId } = await peer.hold("pi.terminals.terminals", { session });
+      const { terminal } = JSON.parse((await peer.call(holdId, 2, {
+        name: "Shell", at: { machine: "local", folder }, size: { cols: 80, rows: 24 },
+      }))!) as { terminal: string };
+      try {
+        const row = await peer.waitForMember<{ rows: { terminal: string; location: { folder: string } }[] }>(
+          holdId, 1, page => page.rows.some(entry => entry.terminal === terminal));
+        const entry = row.rows.find(value => value.terminal === terminal)!;
+        deepEqual(entry.location.folder, folder ?? home);
+        await check(holdId, terminal);
+      } finally {
+        await peer.call(holdId, 1, { terminal, force: true });
+      }
+    }
+
+    await run("[#6393] A browser terminal attachment address admits one connection", () =>
+      withLiveDaemon(async ({ port }, { dir, home }) => withOwnerPeer(port, dir, async peer => {
+        await batch11Terminal(peer, home, async (hold, terminal) => {
+          const { url } = JSON.parse((await peer.call(hold, 0, { terminal }))!) as { url: string };
+          const connect = () => new WebSocket(`ws://127.0.0.1:${port}${url}`, {
+            headers: { Origin: `http://127.0.0.1:${port}` },
+          } as unknown as string[]);
+          const first = connect();
+          let repeated: WebSocket | undefined;
+          try {
+            const opened = (socket: WebSocket) => new Promise<boolean>(resolve => {
+              socket.addEventListener("open", () => resolve(true), { once: true });
+              socket.addEventListener("error", () => resolve(false), { once: true });
+            });
+            deepEqual(await waitWithDeadline(opened(first), "first terminal attachment", 5000), true);
+            repeated = connect();
+            deepEqual(await waitWithDeadline(opened(repeated), "spent terminal attachment", 5000), false);
+            deepEqual(first.readyState, WebSocket.OPEN);
+          } finally {
+            repeated?.close();
+            first.close();
+          }
+        }, home);
+      })),
+    );
+
+    await run("[#6404] The v1 terminal contract grants resize and theme on a live terminal", () =>
+      withBatchPeer(async (peer, { home }) => {
+        await batch11Terminal(peer, home, async (hold, terminal) => {
+          await peer.call(hold, 4, { terminal, size: { cols: 99, rows: 29 } });
+          await peer.call(hold, 5, { terminal, foreground: 0xeeeeee, background: 0x222222 });
+          const incompatible = await peer.holdRaw("pi.terminals.terminals", 2, "c80403a6f00180c1", {});
+          deepEqual(incompatible.frame.kind, "failed");
+        }, home);
+      }),
+    );
+
+    // Upstream prompt discovery and assembly through the daemon's list and send paths.
+    for (const { title, header, body, description, hint } of [
+      { title: "[#3868] Template frontmatter is consumed and its body reaches the model trimmed",
+        header: "name: review\ndescription: Reviews a change.", body: "\n# Review\nRead the patch.\n",
+        description: "Reviews a change.", hint: null },
+      { title: "[#3869] Quoted frontmatter values retain their escaped quotes",
+        header: 'description: "Says \\"hi\\": twice"\nargument-hint: \'it\'\'s\'',
+        body: "Use this template.", description: 'Says "hi": twice', hint: "it's" },
+      { title: "[#3871] A plain frontmatter value continues on its indented line",
+        header: "description: Reviews code\n  for bugs.\nname: review",
+        body: "Review the code.", description: "Reviews code for bugs.", hint: null },
+      { title: "[#3872] A frontmatter comment after a plain value is excluded",
+        header: "description: Short review # author note", body: "Read the change.",
+        description: "Short review", hint: null },
+      { title: "[#3874] A nested frontmatter key cannot replace a top-level template field",
+        header: "metadata:\n  description: Wrong value\ndescription: Correct value",
+        body: "Use the top-level description.", description: "Correct value", hint: null },
+      { title: "[#4093] A template lists its description and argument hint and sends its body",
+        header: "description: Explain a file\nargument-hint: <file>", body: "Explain the source.",
+        description: "Explain a file", hint: "<file>" },
+      { title: "[#4097] An omitted template argument hint stays empty",
+        header: "description: Check spelling.", body: "Read the prose.",
+        description: "Check spelling.", hint: null },
+      { title: "[#4098] A blank description falls back to the first body line",
+        header: 'description: ""', body: "Explain the code.\nStop when done.",
+        description: "Explain the code.", hint: null },
+    ]) {
+      await run(title, () => withPromptRequest(async ({ work, send, peer }) => {
+        putReviewTemplate(work, `---\n${header}\n---\n${body}\n`);
+        const files = await peer.hold("pi.prompt.templates-list", { machine: "local", folder: work, workspace: "home" });
+        const { templates } = peer.getMember<FoundTemplates>(files.holdId, 0);
+        deepEqual(templates.map(template => [template.name, template.description, template.argumentHint ?? null]),
+          [["review", description, hint]]);
+        deepEqual((await send("/review")).user, body.trim());
+      }));
+    }
+
+    await run("[#4127] Template discovery lists both same-name files with their source", () =>
+      withPromptProject(async fixture => {
+        const project = putPromptFile(join(fixture.work, ".pi/prompts/review.md"), "Project review.");
+        const user = putPromptFile(join(fixture.home, ".config/pi/prompts/review.md"), "User review.");
+        deepEqual((await promptTemplates(fixture)).map(row => [row.name, row.source, row.path, row.description]), [
+          ["review", "project", project, "Project review."], ["review", "user", user, "User review."],
+        ]);
+      }),
+    );
+
+    await run("[#3945] A turn with no AGENTS.md file has no project-context section", () =>
+      withPromptRequest(async ({ send }) => {
+        const result = await send("No project instructions needed.");
+        assert(!result.system.includes("AGENTS.md") && !result.system.includes("Project Context"), result.system);
+      }),
+    );
+
+    await run("[#3906] Removing an AGENTS.md file drops its section on the next turn", () =>
+      withPromptRequest(async ({ work, send }) => {
+        const path = join(work, "AGENTS.md");
+        const instructions = "Write a changelog entry for each release.";
+        writeFileSync(path, instructions);
+        assert((await send("Read the release rules.")).system.includes(instructions), "first request omitted the file");
+        rmSync(path);
+        assert(!(await send("Review again.")).system.includes(instructions), "deleted file remained in the next request");
+      }),
+    );
+
+    await run("[#4150] Empty instructions generate no instruction section", () =>
+      withPromptRequest(async ({ peer, send }) => {
+        const root = await batchWorld(peer).place("home");
+        await makeInstructions(peer, root.holdId, "Empty instructions", { text: "" });
+        const { system } = await send("Read the project.");
+        assert(!system.includes("Empty instructions") && !system.includes("<instructions"), system);
+      }),
+    );
+
+    await run("[#4151] A live agent reads edited instructions on its next request", () =>
+      withPromptRequest(async ({ peer, send }) => {
+        const root = await batchWorld(peer).place("home");
+        const old = "Use tables for comparisons.";
+        const updated = "Use lists for comparisons.";
+        const { hold } = await makeInstructions(peer, root.holdId, "Review", { text: old });
+        assert((await send("Read the rules")).system.includes(old), "first request omitted instructions");
+        await peer.call(hold.holdId, 0, { text: updated });
+        const { system } = await send("Read them again");
+        assert(system.includes(updated) && !system.includes(old), system);
+      }),
+    );
+
+    // Upstream things and session creation exercised through Workspace, agent, and native tool holds.
+    async function batch11MakeWorkspace(peer: ChordWsClient, workspace: string, kind: string, name: string, input: unknown) {
+      const parent = await batchWorld(peer).place(workspace);
+      try {
+        const response = await peer.call(parent.holdId, 2, { kind, name, input });
+        return (JSON.parse(response!) as { workspace: string }).workspace;
+      } finally {
+        peer.release(parent.holdId);
+      }
+    }
+
+    await run("[#1273] A coding project can be made at Pi and in a nested folder", () =>
+      withBatchPeer(async (peer, { home }) => {
+        const world = batchWorld(peer);
+        const parent = await world.make("home", "Family");
+        for (const [under, name] of [["home", "Direct"], [parent, "Nested"]]) {
+          const folder = join(home, name);
+          mkdirSync(folder);
+          const made = await batch11MakeWorkspace(peer, under, "pi.coding.project", name, { folder });
+          const info = await world.info(made);
+          deepEqual([info.parent, info.name, info.present], [under, name, true]);
+        }
+      }),
+    );
+
+    await run("[#1276] A project created with Private is private on first hold and an ordinary one is shared", () =>
+      withBatchPeer(async (peer, { home }) => {
+        const world = batchWorld(peer);
+        for (const [name, input, expected] of [
+          ["Private", { folder: home, private: true }, true], ["Shared", { folder: home }, false],
+        ] as const) {
+          const id = await batch11MakeWorkspace(peer, "home", "pi.coding.project", name, input);
+          const workspace = await world.place(id);
+          deepEqual(peer.getMember<{ private: boolean }>(workspace.holdId, 2).private, expected);
+        }
+      }),
+    );
+
+    await run("[#1279] A new project contains Defaults and no other local Things", () =>
+      withBatchPeer(async (peer, { home }) => {
+        const workspace = await batch11MakeWorkspace(peer, "home", "pi.coding.project", "Project", { folder: home });
+        const list = await peer.hold("pi.things.things-list", { workspace, kind: "", from: "here" });
+        const { rows } = peer.getMember<{ rows: { kind: string }[] }>(list.holdId, 0);
+        deepEqual(rows.map(row => row.kind), ["pi.sessions.defaults"]);
+      }),
+    );
+
+    await run("[#5680] An unavailable model refuses session creation without leaving its agent", () =>
+      withBatchPeer(async (peer, { dir }) => {
+        const root = await batchWorld(peer).place("home");
+        const sessions = () => batch10ReadStore(dir, db => db.query("SELECT session_id, agent_thing_id FROM rs_agents").all());
+        const before = await sessions();
+        const error = await peer.callExpectError(root.holdId, 2, {
+          kind: "pi.sessions.session", name: "Unavailable",
+          input: { model: { provider: "openai", model: "no-such-model", thinking: "off" } },
+        });
+        assert(/model/i.test(error), error);
+        deepEqual(await sessions(), before);
+      }),
+    );
+
+    await run("[#5685] An explicit null location creates a new empty local scratch folder", () =>
+      withBatchPeer(async peer => {
+        const id = await batch11MakeWorkspace(peer, "home", "pi.sessions.session", "Scratch", { location: null });
+        const agent = await peer.hold("pi.sessions.agent", { session: id, thing: await findAgentThing(peer, id) });
+        const location = peer.getMember<{ machine: string; folder: string }>(agent.holdId, 2);
+        deepEqual(location.machine, "local");
+        assert(location.folder.includes(id), location.folder);
+        deepEqual(readdirSync(location.folder), []);
+      }),
+    );
+
+    await run("[#5556] Making a scratch session leaves the person's recent folders empty", () =>
+      withBatchPeer(async peer => {
+        const holds = () => peer.hold("pi.sessions.recent-folders", { machine: "local" });
+        const before = await holds();
+        deepEqual(peer.getMember(before.holdId, 0), { rows: [], moreAfter: false });
+        const session = await batch11MakeWorkspace(peer, "home", "pi.sessions.session", "Scratch", { location: null });
+        const agent = await peer.hold("pi.sessions.agent", { session, thing: await findAgentThing(peer, session) });
+        assert(peer.getMember<{ folder: string }>(agent.holdId, 2).folder.includes(session), "session did not receive scratch");
+        deepEqual(peer.getMember((await holds()).holdId, 0), { rows: [], moreAfter: false });
+      }),
+    );
+
+    await run("[#5686] A project session with no location selected inherits the project's folder", () =>
+      withBatchPeer(async (peer, { home }) => {
+        const folder = join(home, "project");
+        mkdirSync(folder);
+        const project = await batch11MakeWorkspace(peer, "home", "pi.coding.project", "Project", { folder: folder + "/." });
+        const session = await batch11MakeWorkspace(peer, project, "pi.sessions.session", "In project", {});
+        const agent = await peer.hold("pi.sessions.agent", { session, thing: await findAgentThing(peer, session) });
+        deepEqual(peer.getMember(agent.holdId, 2), { machine: "local", folder });
+      }),
+    );
+
+    await run("[#11516] Archiving refuses a removed place, and an archived place refuses creation", () =>
+      withBatchPeer(async peer => {
+        const world = batchWorld(peer);
+        const room = await world.make("home", "Room");
+        const removed = await world.make(room, "Removed");
+        const archived = await world.make(room, "Archived");
+        const root = await world.place(room);
+        await world.remove(room, removed);
+        await peer.callExpectError(root.holdId, 0, { workspace: removed, archived: true });
+        await world.setArchived(room, archived, true);
+        const hidden = await world.place(archived);
+        await peer.callExpectError(hidden.holdId, 2, { kind: "pi.things.folder", name: "Refused", input: {} });
+        await world.remove(room, archived);
+        const list = await world.archiveList(room);
+        deepEqual(peer.getMember<BatchArchive>(list.holdId, 0).rows, []);
+      }),
+    );
+
+    // Upstream Things group and invitation tools.
+    await run("[#2655] A newcomer still signing in prevents a revoke with people but allows revoking just the link", () =>
+      withBatchPeer(async peer => {
+        const { ask, approve, workspace, sessionId, call } = await batchElevation(peer);
+        await approve((await ask()).request);
+        const at = { workspace, sessionId };
+        const { invite } = await call("harness.invite", { ...at, inviteId: "join", secret: randomUUID(), uses: 1, role: "viewer" });
+        await call("harness.invite_redeem", { invite, personId: "newcomer", name: "Newcomer", pending: true });
+        deepEqual(await call("harness.invites", at), [{ invite, role: "viewer" }]);
+        await assertRejectsBatch10(call("harness.revoke_invite", { ...at, invite, removePeople: true }), "signing in");
+        await call("harness.revoke_invite", { ...at, invite, removePeople: false });
+        deepEqual(await call("harness.invites", at), []);
+        deepEqual(await call("harness.person_exists", { personId: "newcomer" }), { exists: true });
+      }),
+    );
+
+    await run("[#10110] A link can omit a note and a supplied note survives creation", () =>
+      withBatchPeer(async (peer, { dir }) => {
+        const { ask, approve, workspace, sessionId, call } = await batchElevation(peer);
+        await approve((await ask()).request);
+        for (const [inviteId, note] of [["plain", undefined], ["annotated", "For review"]]) {
+          await call("harness.invite", { workspace, sessionId, inviteId, role: "viewer", uses: 2, note, secret: randomUUID() });
+        }
+        deepEqual(await batch10ReadStore(dir, db => db.query(
+          "SELECT invite_id, note FROM roam_harness_invites WHERE workspace_id = ? ORDER BY invite_id",
+        ).all(workspace)), [{ invite_id: "annotated", note: "For review" }, { invite_id: "plain", note: "" }]);
+      }),
+    );
+
+    await run("[#2645] An ancestor's managed group is offered for invitations and omitted from child role groups", () =>
+      withBatchPeer(async peer => {
+        const { ask, approve, workspace, sessionId, call, world } = await batchElevation(peer);
+        await approve((await ask()).request);
+        const child = await world.make(workspace, "Child");
+        const { group } = await call("harness.make_group", { workspace, sessionId, groupId: "crew", name: "Crew" });
+        const roles = await call("harness.groups", { workspace: child, sessionId });
+        deepEqual(roles, []);
+        const invitations = await call("harness.groups", { workspace: child, sessionId, for: "invites" });
+        deepEqual(invitations, [{ group, name: "Crew" }]);
+      }),
+    );
+
+    await run("[#10109] Revoking an invitation without removePeople leaves the newcomer in place", () =>
+      withBatchPeer(async peer => {
+        const { ask, approve, workspace, sessionId, call } = await batchElevation(peer);
+        await approve((await ask()).request);
+        const at = { workspace, sessionId };
+        const { invite } = await call("harness.invite", { ...at, inviteId: "review", role: "viewer", uses: 2, secret: randomUUID() });
+        await call("harness.invite_redeem", { invite, personId: "reader", name: "Reader" });
+        deepEqual((await call("harness.invite_link", { ...at, invite })).peopleCount, 1);
+        await call("harness.revoke_invite", { ...at, invite, removePeople: false });
+        deepEqual(await call("harness.invites", at), []);
+        deepEqual(await call("harness.person_exists", { personId: "reader" }), { exists: true });
+      }),
+    );
+
+    await run("[#10107] A spent invite is retained for revocation while its place is archived", () =>
+      withBatchPeer(async peer => {
+        const { ask, approve, workspace, sessionId, call, world } = await batchElevation(peer);
+        await approve((await ask()).request);
+        const at = { workspace, sessionId };
+        const { invite } = await call("harness.invite", { ...at, inviteId: "archived-link", role: "viewer", uses: 1, secret: randomUUID() });
+        await call("harness.invite_redeem", { invite, personId: "reader", name: "Reader" });
+        await world.setArchived("home", workspace, true);
+        await assertRejectsBatch10(call("harness.invite_link", { ...at, invite }), "role");
+        await world.setArchived("home", workspace, false);
+        await call("harness.revoke_invite", { ...at, invite, removePeople: true });
+        deepEqual(await call("harness.person_exists", { personId: "reader" }), { exists: false });
+      }),
+    );
+
+    await run("[#5693] Concurrent updates to separate Defaults fields both commit", () =>
+      withLiveDaemon(async ({ port }, { dir }) => withOwnerPeer(port, dir, async first => {
+        const kind = "pi.sessions.defaults";
+        const list = await first.hold("pi.things.things-list", { workspace: "home", kind, from: "here" });
+        const rows = first.getMember<{ rows: { thing: string }[] }>(list.holdId, 0).rows;
+        deepEqual(rows.length, 1);
+        const args = { workspace: "home", thing: rows[0].thing };
+        const a = await first.hold(kind, args);
+        await withOwnerPeer(port, dir, async second => {
+          const b = await second.hold(kind, args);
+          const [share, opens] = await Promise.all([
+            first.call(a.holdId, 0, { shared: false }).then(result => JSON.parse(result!)),
+            second.call(b.holdId, 0, { opensWith: "pi.things.settings" }).then(result => JSON.parse(result!)),
+          ]);
+          deepEqual([share.shared, opens.opensWith], [false, "pi.things.settings"]);
+          assert([share, opens].some(row => !row.shared && row.opensWith === "pi.things.settings"), "last commit omitted the earlier one");
+          const fresh = await second.hold(kind, args);
+          const actual = second.getMember<{ shared: boolean; opensWith: string }>(fresh.holdId, 0);
+          deepEqual([actual.shared, actual.opensWith], [false, "pi.things.settings"]);
+        });
+      })),
+    );
+
+    await run("[#5687] A session with no defaults location gets its own scratch directory", () =>
+      withBatchPeer(async (peer, { dir }) => {
+        const world = batchWorld(peer);
+        const parent = await world.make("home", "Parent");
+        const session = await world.make(parent, "Scratch", "pi.sessions.session");
+        const agent = await peer.hold("pi.sessions.agent", { session, thing: await findAgentThing(peer, session) });
+        const expected = join(dir, "scratch", session);
+        deepEqual(peer.getMember(agent.holdId, 2), { machine: "local", folder: expected });
+        assert(statSync(expected).isDirectory(), expected);
+      }),
+    );
+
+    await run("[#5532] The first turn preserves an explicit session name even after reopening", () =>
+      withBatchModel(async (first, { dir, home, restart }, model) => {
+        let session = "";
+        await withOwnerPeer(first.port, dir, async peer => {
+          session = await batch11MakeWorkspace(peer, "home", "pi.sessions.session", "Chosen name", {
+            location: { machine: "local", folder: home },
+            model: { provider: "openai", model: "gpt-4o-mini", thinking: "off" },
+          });
+          const chat = await batchChat(peer, session);
+          model.enqueue({ text: "First answer." });
+          await batchSubmit(peer, chat.holdId, "First proposed title");
+          await batchAnswer(peer, chat.holdId, "First answer.");
+          deepEqual((await batchWorld(peer).info(session)).name, "Chosen name");
+        });
+        const next = await restart();
+        await withOwnerPeer(next.port, dir, async peer => {
+          const chat = await batchChat(peer, session);
+          model.enqueue({ text: "Second answer." });
+          await batchSubmit(peer, chat.holdId, "Second proposed title");
+          await batchAnswer(peer, chat.holdId, "Second answer.");
+          deepEqual((await batchWorld(peer).info(session)).name, "Chosen name");
+        });
+      }),
+    );
+
+    await run("[#10551] Deleting a marked session clears its mark row", () =>
+      withBatchPeer(async (peer, { dir }) => {
+        const world = batchWorld(peer);
+        const session = await world.make("home", "Marked", "pi.sessions.session");
+        const { holdId } = await peer.hold("pi.things.my-marks", { workspace: "home" });
+        await peer.call(holdId, 0, { row: session, mark: "pi.sessions.starred", value: true });
+        const rows = () => batch10ReadStore(dir, db => db.query("SELECT row_id FROM my_marks WHERE row_id = ?").all(session));
+        deepEqual(await rows(), [{ row_id: session }]);
+        await world.remove("home", session);
+        deepEqual(await rows(), []);
+      }),
+    );
+
+    await run("[#5500] An archived session leaves its selection and comes back with its mark", () =>
+      withBatchPeer(async peer => {
+        const world = batchWorld(peer);
+        const workspace = await world.make("home", "Folder");
+        const session = await world.make(workspace, "Review", "pi.sessions.session");
+        const selection = await peer.hold("pi.things.selection-list", { workspace });
+        const marks = await peer.hold("pi.things.my-marks", { workspace });
+        type Selection = { rows: { row: string; marks: Record<string, unknown> }[] };
+        const get = (value: Selection) => value.rows.find(row => row.row === session);
+        await peer.call(marks.holdId, 0, { row: session, mark: "pi.sessions.starred", value: true });
+        const before = await peer.waitForMember<Selection>(selection.holdId, 0, value => get(value)?.marks["pi.sessions.starred"] === true);
+        await world.setArchived(workspace, session, true);
+        await peer.waitForMember<Selection>(selection.holdId, 0, value => !get(value));
+        await world.setArchived(workspace, session, false);
+        const after = await peer.waitForMember<Selection>(selection.holdId, 0, value => !!get(value));
+        deepEqual(get(after)?.marks, get(before)?.marks);
+      }),
+    );
+
+    // Upstream backup folder and onboarding tests.
+    async function batch11Backup(peer: ChordWsClient) {
+      return (await peer.hold("pi.backup.backup", { thing: "pi.backup.backup" })).holdId;
+    }
+
+    for (const { title, kind, eligible } of [
+      { title: "[#513] The backup wizard accepts a fresh Pi with its initial seeded Things", kind: null, eligible: true },
+      { title: "[#514] Backups cannot be restored onto a Pi that has an archived session", kind: "pi.sessions.session", eligible: false },
+      { title: "[#515] Creating a folder without a session leaves the Pi eligible for restore", kind: "pi.things.folder", eligible: true },
+    ]) {
+      await run(title, () => withBatchPeer(async peer => {
+        const backup = await batch11Backup(peer);
+        if (kind) {
+          const world = batchWorld(peer);
+          const id = await world.make("home", "Work", kind);
+          if (kind === "pi.sessions.session") {
+            deepEqual(JSON.parse((await peer.call(backup, 2, {}))!), false);
+            await world.setArchived("home", id, true);
+          }
+        }
+        deepEqual(JSON.parse((await peer.call(backup, 2, {}))!), eligible);
+      }));
+    }
+
+    await run("[#502] Selecting a missing backup folder refuses without creating it", () =>
+      withBatchPeer(async (peer, { home }) => {
+        const backup = await batch11Backup(peer);
+        const missing = join(home, "missing");
+        const initial = peer.getMember(backup, 5);
+        await peer.callExpectError(backup, 5, { type: "folder", settings: { machine: "local", path: missing } });
+        assert(!existsSync(missing), "backup created a missing target");
+        deepEqual(peer.getMember(backup, 5), initial);
+      }),
+    );
+
+    await run("[#504] Backup folder choices refuse relative paths, plain files, and Pi's data directory", () =>
+      withBatchPeer(async (peer, { home, dir }) => {
+        const backup = await batch11Backup(peer);
+        const path = join(home, "regular.txt");
+        const alias = join(home, "data-alias");
+        writeFileSync(path, "ordinary file");
+        symlinkSync(dir, alias);
+        const target = (path: string) => ({ type: "folder", settings: { machine: "local", path } });
+        for (const blocked of ["relative", path, dir, alias]) await peer.callExpectError(backup, 5, target(blocked));
+        const beside = join(home, "backups");
+        mkdirSync(beside);
+        await peer.call(backup, 5, target(beside));
+        const selected = await peer.waitForMember<{ type: string; settings: { machine: string; path: string } }>(
+          backup, 5, value => value?.settings.path === beside);
+        deepEqual({ type: selected.type, settings: selected.settings }, target(beside));
+      }),
+    );
+
+    await run("[#499] A linked backup folder is opened at its canonical path", () =>
+      withBatchPeer(async (peer, { home }) => {
+        const backup = await batch11Backup(peer);
+        const real = join(home, "backups");
+        const alias = join(home, "backup-link");
+        mkdirSync(real);
+        symlinkSync(real, alias);
+        await peer.call(backup, 5, { type: "folder", settings: { machine: "local", path: alias } });
+        const saved = await peer.waitForMember<{ settings: { path: string } }>(backup, 5, value => value?.settings.path === real);
+        deepEqual(saved.settings.path, real);
+        const elsewhere = join(home, "elsewhere");
+        mkdirSync(elsewhere);
+        rmSync(alias);
+        symlinkSync(elsewhere, alias);
+        await peer.call(backup, 4, true);
+        const exportResult = JSON.parse((await peer.call(backup, 6, {}))!) as { path: string };
+        assert(exportResult.path.startsWith(real + "/") && existsSync(exportResult.path), exportResult.path);
+        deepEqual(readdirSync(elsewhere), []);
+      }),
+    );
+
+    const batch11BackupFolder = (path: string) => ({ type: "folder", settings: { machine: "local", path } });
+
+    async function batch11Export(peer: ChordWsClient, folder: string) {
+      const holdId = await batch11Backup(peer);
+      await peer.call(holdId, 5, batch11BackupFolder(folder));
+      await peer.call(holdId, 4, true);
+      const { device, path } = JSON.parse((await peer.call(holdId, 6, {}))!) as { device: string; path: string };
+      assert(device && existsSync(path), "the daemon did not publish an export");
+      return { device, path };
+    }
+
+    await run("[#500] A backup folder's symlink and canonical path select the same stored target", () =>
+      withBatchPeer(async (peer, { home }) => {
+        const backup = await batch11Backup(peer);
+        const folder = join(home, "backups");
+        mkdirSync(folder);
+        const alias = join(home, "alias");
+        symlinkSync(folder, alias);
+        const select = (path: string) => peer.call(backup, 5, batch11BackupFolder(path));
+        await select(alias);
+        const target = await peer.waitForMember<{ target: string; settings: { path: string } }>(
+          backup, 5, value => value?.settings.path === folder);
+        assert(target.target.length > 0, "missing target identity");
+        await select(folder + "/./");
+        const fresh = await batch11Backup(peer);
+        deepEqual(peer.getMember(fresh, 5), target);
+      }),
+    );
+
+    await run("[#516] Two real backups are listed by device with the time each was committed", async () => {
+      const folder = mkdtempSync(join(tmpdir(), "rb-"));
+      try {
+        const devices: string[] = [];
+        for (let i = 0; i < 2; i++) {
+          await withBatchPeer(async peer => { devices.push((await batch11Export(peer, folder)).device); });
+        }
+        assert(devices[0] !== devices[1], "isolated Pis have the same backup device identity");
+        await withBatchPeer(async peer => {
+          const backup = await batch11Backup(peer);
+          const rows = JSON.parse((await peer.call(backup, 0, batch11BackupFolder(folder)))!) as
+            { device: string; backedUpAt: number; name: string | null; sessions: number }[];
+          deepEqual(rows.map(row => row.device).sort(), devices.sort());
+          assert(rows.every(row => row.sessions === 0 && row.name === null && row.backedUpAt > 0), JSON.stringify(rows));
+        });
+      } finally {
+        rmSync(folder, { recursive: true, force: true });
+      }
+    });
+
+    for (const { title, hasSession, refusal } of [
+      { title: "[#517] Restore onto a Pi with an existing session is refused before staging",
+        hasSession: true, refusal: "isn't new" },
+      { title: "[#520] An unsupervised Pi refuses a valid restore before staging",
+        hasSession: false, refusal: "supervisor" },
+    ]) {
+      await run(title, async () => {
+        const folder = mkdtempSync(join(tmpdir(), "rb-"));
+        try {
+          let device = "";
+          await withBatchPeer(async peer => { ({ device } = await batch11Export(peer, folder)); });
+          await withBatchPeer(async (peer, { dir }) => {
+            if (hasSession) await batchWorld(peer).make("home", "Existing", "pi.sessions.session");
+            const backup = await batch11Backup(peer);
+            const error = await peer.callExpectError(backup, 3, { target: batch11BackupFolder(folder), device });
+            assert(error.toLowerCase().includes(refusal), error);
+            assert(!existsSync(join(dir, "staged")), "refused restore staged data");
+          });
+        } finally {
+          rmSync(folder, { recursive: true, force: true });
+        }
+      });
+    }
+
+    // Upstream packages/durable/test, exercised through a live conversation.
+    await run("[#22657] A model answer settles exactly one input and one durable submission", () =>
+      withBatchModel(async ({ port }, { dir, home }, model) => withOwnerPeer(port, dir, async peer => {
+        const { session, chat } = await openParitySession(peer, home);
+        model.enqueue({ text: "The answer is 42." });
+        await batchSubmit(peer, chat.holdId, "What is the answer?");
+        await batchAnswer(peer, chat.holdId, "The answer is 42.");
+        const committed = batchDurable(dir, session);
+        deepEqual(committed.entries.filter(row => row.record.includes("What is the answer?")).length, 1);
+        deepEqual(committed.entries.filter(row => row.record.includes("The answer is 42.")).length, 1);
+        deepEqual(committed.submissions.map(row => row.status), ["done"]);
+        deepEqual(model.requests.length, 1);
+      })),
+    );
+
+    await run("[#23204] A busy conversation rejects a second input without committing it", () =>
+      withBatchModel(async ({ port }, { dir, home }, model) => withOwnerPeer(port, dir, async peer => {
+        const { session, chat } = await openParitySession(peer, home);
+        const held = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        model.enqueue({
+          textChunks: ["Working", " and finished."], holdAfterChunk: 0,
+          onChunkHeld: () => held.resolve(), gate: release.promise,
+        });
+        try {
+          await batchSubmit(peer, chat.holdId, "First input");
+          await waitWithDeadline(held.promise, "first input reached the provider");
+          const before = batchDurable(dir, session);
+          deepEqual(before.submissions.map(row => row.status), ["placed"]);
+          const busy = await peer.callExpectError(chat.holdId, 2, { parts: ["Second input"], to: "agent", whenBusy: "reject" });
+          assert(busy.includes("busy"), busy);
+          const after = batchDurable(dir, session);
+          deepEqual([after.entries, after.submissions], [before.entries, before.submissions]);
+        } finally {
+          release.resolve();
+        }
+        await batchAnswer(peer, chat.holdId, "Working and finished.");
+        deepEqual(model.requests.length, 1);
+      })),
+    );
+
+    await run("[#22665] A non-retryable provider error settles the input without a second request", () =>
+      withBatchModel(async ({ port }, { dir, home }, model) => withOwnerPeer(port, dir, async peer => {
+        const { session, chat } = await openParitySession(peer, home);
+        model.enqueue({ httpStatus: 400 }, { text: "Unexpected retry." });
+        await batchSubmit(peer, chat.holdId, "Fail once.");
+        const agent = await peer.hold("pi.sessions.agent", { session, thing: await findAgentThing(peer, session) });
+        await peer.waitForMember<{ rows: { run: { kind: string } }[] }>(agent.holdId, 1, view =>
+          model.requests.length > 0 && view.rows[0]?.run.kind === "failed");
+        const result = batchDurable(dir, session);
+        deepEqual(result.submissions.map(row => row.status), ["unanswered"]);
+        const run = result.tasks.find(task => task.kind === "generation");
+        assert(run?.status === "terminal" && run.record.includes("400"), JSON.stringify(run));
+        deepEqual(model.requests.length, 1);
+      })),
+    );
+
+    await run("[#23047] Cancelling an active generation records its abort durably", () =>
+      withBatchModel(async ({ port }, { dir, home }, model) => withOwnerPeer(port, dir, async peer => {
+        const { session, chat } = await openParitySession(peer, home);
+        const streamed = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        model.enqueue({ textChunks: ["Started.", " Never finished."], holdAfterChunk: 0, onChunkHeld: () => streamed.resolve(), gate: release.promise });
+        try {
+          await batchSubmit(peer, chat.holdId, "Cancel this.");
+          await waitWithDeadline(streamed.promise, "active model stream");
+          const live = await peer.waitForMember<ChatView>(chat.holdId, 1, value => !!value.docs["pi.live"]);
+          await peer.call(chat.holdId, 0, {});
+          await peer.waitForMember<{ docs: { "pi.live"?: { runFailure?: { reason: string } } } }>(
+            chat.holdId, 1, value => value.docs["pi.live"]?.runFailure?.reason === "aborted");
+          const persisted = batchDurable(dir, session);
+          const task = persisted.tasks.find(row => row.id === live.docs["pi.live"]!.run.taskId);
+          assert(task?.status === "terminal" && task.record.includes("Aborted"), JSON.stringify(task));
+          deepEqual(persisted.submissions.map(row => row.status), ["unanswered"]);
+        } finally {
+          release.resolve();
+        }
+      })),
+    );
+
+    await run("[#23007] A terminal answer has one matching run-end record at settlement", () =>
+      withBatchModel(async ({ port }, { dir, home }, model) => withOwnerPeer(port, dir, async peer => {
+        const { session, chat } = await openParitySession(peer, home);
+        model.enqueue({ text: "Finished once." });
+        await batchSubmit(peer, chat.holdId, "Run once.");
+        await batchAnswer(peer, chat.holdId, "Finished once.");
+        const committed = batchDurable(dir, session);
+        deepEqual(committed.outbox.length, 1);
+        deepEqual(committed.submissions.map(row => row.status), ["done"]);
+        deepEqual(committed.tasks.map(row => [row.kind, row.status]), [["generation", "terminal"]]);
+      })),
+    );
+
+    await run("[#23023] An intermediate tool round does not publish a generation end", () =>
+      withBatchModel(async ({ port }, { dir, home }, model) => withOwnerPeer(port, dir, async peer => {
+        const { session, chat } = await openParitySession(peer, home);
+        writeFileSync(join(home, "note.txt"), "Real tool input.");
+        const next = Promise.withResolvers<void>();
+        const finish = Promise.withResolvers<void>();
+        model.enqueue(
+          { toolCalls: [{ id: "read_note", name: "read", args: { path: "note.txt" } }] },
+          { textChunks: ["Final", " answer."], holdAfterChunk: 0, onChunkHeld: () => next.resolve(), gate: finish.promise },
+        );
+        try {
+          await batchSubmit(peer, chat.holdId, "Read the note then answer.");
+          await waitWithDeadline(next.promise, "tool result reached the next request");
+          assert(model.requests[1].messages.some(row => row.role === "tool" && String(row.content).includes("Real tool input.")),
+            "tool did not run");
+          deepEqual(batchDurable(dir, session).outbox, []);
+        } finally {
+          finish.resolve();
+        }
+        await batchAnswer(peer, chat.holdId, "Final answer.");
+        deepEqual(batchDurable(dir, session).outbox.length, 1);
+      })),
+    );
+
+    await run("[#23978] A real tool command that exits nonzero reports its exit status in the next request", () =>
+      withBatchModel(async ({ port }, { dir, home }, model) => withOwnerPeer(port, dir, async peer => {
+        const { session, chat } = await openParitySession(peer, home);
+        model.enqueue(
+          { toolCalls: [{ id: "exit_command", name: "bash", args: { command: "printf 'before exit\\n'; exit 2" } }] },
+          { text: "Exit noted." },
+        );
+        await batchSubmit(peer, chat.holdId, "Run the command and report its exit.");
+        await batchAnswer(peer, chat.holdId, "Exit noted.");
+        const result = model.requests[1].messages.find(row => row.tool_call_id === "exit_command");
+        assert(result?.role === "tool" && String(result.content).includes("before exit") && /exit[^\n]*2/i.test(String(result.content)),
+          JSON.stringify(result));
+        const recorded = batchDurable(dir, session).entries.map(row => JSON.parse(row.record))
+          .map(row => JSON.parse(row.payload_json)).find(row => row.toolCallId === "exit_command");
+        deepEqual(recorded?.isError, true);
+      })),
+    );
+
+    await run("[#23772] Live turns mint independent conversation, task, and entry IDs", () =>
+      withBatchModel(async ({ port }, { dir, home }, model) => withOwnerPeer(port, dir, async peer => {
+        const sessions = await Promise.all([openParitySession(peer, home), openParitySession(peer, home)]);
+        for (const [index, { chat }] of sessions.entries()) {
+          model.enqueue({ text: `Answer ${index}` });
+          await batchSubmit(peer, chat.holdId, `Turn ${index}`);
+          await batchAnswer(peer, chat.holdId, `Answer ${index}`);
+        }
+        const recordings = sessions.map(({ session }) => batchDurable(dir, session));
+        const conversations = await batch10ReadStore(dir, db => db.query<{ cid: number }, []>(
+          "SELECT cid FROM web_conversations ORDER BY cid",
+        ).all());
+        deepEqual(new Set(conversations.map(row => row.cid)).size, 2);
+        for (const field of ["tasks", "entries"] as const) {
+          const ids = recordings.flatMap(value => value[field].map(row => row.id));
+          assert(recordings.every(value => value[field].length > 0) && ids.every(id => id > 0), JSON.stringify(ids));
+          deepEqual(new Set(ids).size, ids.length);
+        }
+      })),
+    );
+
+    await run("[#23835] Reopening preserves committed records and advances durable ID allocation", () =>
+      withBatchModel(async (first, { dir, home, restart }, model) => {
+        let session = "";
+        await withOwnerPeer(first.port, dir, async peer => {
+          const opened = await openParitySession(peer, home);
+          session = opened.session;
+          model.enqueue({ text: "Before reopen." });
+          await batchSubmit(peer, opened.chat.holdId, "Before.");
+          await batchAnswer(peer, opened.chat.holdId, "Before reopen.");
+        });
+        const before = batchDurable(dir, session);
+        const next = await restart();
+        await withOwnerPeer(next.port, dir, async peer => {
+          const held = await batchChat(peer, session);
+          deepEqual(batchDurable(dir, session), before);
+          model.enqueue({ text: "After reopen." });
+          await batchSubmit(peer, held.holdId, "After.");
+          await batchAnswer(peer, held.holdId, "After reopen.");
+        });
+        const after = batchDurable(dir, session);
+        deepEqual(after.entries.slice(0, before.entries.length), before.entries);
+        assert(after.entries.at(-1)!.commit_seq > before.entries.at(-1)!.commit_seq, "commit sequence failed to advance");
+        for (const field of ["entries", "tasks", "submissions"] as const) {
+          assert(after[field].at(-1)!.id > before[field].at(-1)!.id, field);
+        }
+      }),
+    );
+
+    await run("[#22651] A restart resumes the stored backoff for the same generation and submission", () =>
+      withBatchModel(async (first, { dir, home, restart }, model) => {
+        model.enqueue({ httpStatus: 503 }, { text: "Answer after reopening." });
+        let session = "";
+        let retry: { id: number; attempt: number; wake: number; submission: number } | undefined;
+        await withOwnerPeer(first.port, dir, async peer => {
+          const opened = await openParitySession(peer, home);
+          session = opened.session;
+          await batchSubmit(peer, opened.chat.holdId, "Resume this input.");
+          const deadline = Date.now() + 3000;
+          while (Date.now() < deadline) {
+            const snapshot = batchDurable(dir, session);
+            const waiting = snapshot.tasks.find(task => task.kind === "generation" && task.status === "waiting_timer");
+            if (waiting) {
+              const record = JSON.parse(waiting.record);
+              retry = { id: waiting.id, attempt: record.attempt, wake: record.state.WaitingTimer.wake_at_ms,
+                submission: snapshot.submissions[0].id };
+              deepEqual(model.requests.length, 1);
+              await batchCrash(first);
+              break;
+            }
+            await sleep(10);
+          }
+        });
+        assert(retry && retry.attempt === 2, "the first failure did not schedule a durable retry");
+        const snapshot = retry;
+        const second = await restart();
+        await withOwnerPeer(second.port, dir, async peer => {
+          const chat = await batchChat(peer, session);
+          await batchAnswer(peer, chat.holdId, "Answer after reopening.");
+        });
+        const committed = batchDurable(dir, session);
+        const generations = committed.tasks.filter(task => task.kind === "generation");
+        deepEqual(generations.map(task => [task.id, task.status, JSON.parse(task.record).attempt]),
+          [[snapshot.id, "terminal", snapshot.attempt]]);
+        assert(JSON.parse(generations[0].record).updated_at_ms >= snapshot.wake, "the retry settled before the saved wake");
+        deepEqual(committed.submissions.map(row => [row.id, row.status]), [[snapshot.submission, "done"]]);
+        deepEqual(model.requests.length, 2);
+      }),
+    );
+
+    // Upstream plugins/commands/test/key-entries.test.ts.
+    await run("[#1669] Pi's keybinding reader drops schema information and invalid entries", () =>
+      withBatchPeer(async (peer, { dir }) => {
+        writeFileSync(join(dir, "keybindings.json"), JSON.stringify({
+          $schema: "./keys-schema.json", "test.valid": { add: ["mod+t"] }, "test.invalid": [7],
+        }));
+        const held = await peer.hold("pi.commands.pi-keys");
+        deepEqual(peer.getMember(held.holdId, 1), { "test.valid": { add: ["mod+t"] } });
+      }),
+    );
+
+    // Upstream MCP server holds exercised with loopback JSON-RPC peers.
+    async function batch11Mcp(peer: ChordWsClient, transport: unknown) {
+      const root = await batchWorld(peer).place("home");
+      const { thing } = JSON.parse((await peer.call(root.holdId, 1, { kind: "pi.mcp.server", name: "Local tools", input: { transport } }))!);
+      return { thing, root: root.holdId, held: await peer.hold("pi.mcp.server", { thing }) };
+    }
+
+    await run("[#3504] Holding an HTTP MCP Thing connects to the server and reads its tool catalog", () =>
+      withBatchPeer(async peer => {
+        const { held } = await batch11Mcp(peer, mcpTransport);
+        await peer.waitForMember<McpStatus>(held.holdId, 7, status => status.kind === "connected");
+        deepEqual(peer.getMember<{ name: string }[]>(held.holdId, 8).map(row => row.name), ["harvest"]);
+      }),
+    );
+
+    await run("[#3519] Invalid MCP addresses in make and configure preserve the working server", () =>
+      withBatchPeer(async peer => {
+        const { held, root } = await batch11Mcp(peer, mcpTransport);
+        const transport = { kind: "http", url: "not a URL" };
+        await peer.callExpectError(root, 1, { kind: "pi.mcp.server", name: "Bad server", input: { transport } });
+        await peer.callExpectError(held.holdId, 3, { transport });
+        deepEqual(peer.getMember<McpStatus>(held.holdId, 7).kind, "connected");
+        const response = await peer.call(held.holdId, 0, { tool: "harvest", arguments: { fruit: "plum" } });
+        assert(response?.includes("picked plum"), String(response));
+      }),
+    );
+
+    await run("[#3520] Removing an MCP server clears its stored transport", () =>
+      withBatchPeer(async (peer, { dir }) => {
+        const { thing, root } = await batch11Mcp(peer, mcpTransport);
+        const stored = () => batch10ReadStore(dir, db => db.query(
+          "SELECT thing FROM roam_mcp_servers WHERE thing = ?",
+        ).all(thing));
+        deepEqual(await stored(), [{ thing }]);
+        await peer.call(root, 3, { thing });
+        deepEqual(await stored(), []);
+        await peer.callExpectError(root, 3, { thing });
+        deepEqual(await stored(), []);
       }),
     );
 

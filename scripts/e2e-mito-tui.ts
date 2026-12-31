@@ -201,6 +201,8 @@ interface VtCell {
   ch: string;
   width: number; // 0 = continuation, 1 = narrow, 2 = wide
   bold: boolean;
+  italic?: boolean;
+  fg?: string;
   underline?: boolean;
   strike?: boolean;
   reverse?: boolean;
@@ -231,6 +233,8 @@ class VirtualTerminal {
   overflowedCols = false;
   overflowCount = 0;
   private curBold = false;
+  private curItalic = false;
+  private curFg = "";
   private curUnderline = false;
   private curStrike = false;
   private curReverse = false;
@@ -334,7 +338,7 @@ class VirtualTerminal {
       }
       this.grid[this.cy][this.cx] = {
         ch, width: w, bold: this.curBold, bg: this.curBg,
-        underline: this.curUnderline, strike: this.curStrike, reverse: this.curReverse, link: this.curLink,
+        italic: this.curItalic, fg: this.curFg, underline: this.curUnderline, strike: this.curStrike, reverse: this.curReverse, link: this.curLink,
       };
       this.lastGlyph = { x: this.cx, y: this.cy };
       if (w === 2 && this.cx + 1 < this.cols) {
@@ -575,6 +579,8 @@ class VirtualTerminal {
   private applySgr(parts: number[]): void {
     if (parts.length === 0) {
       this.curBold = false;
+      this.curItalic = false;
+      this.curFg = "";
       this.curUnderline = false;
       this.curStrike = false;
       this.curReverse = false;
@@ -585,12 +591,16 @@ class VirtualTerminal {
       const p = parts[i];
       if (p === 0) {
         this.curBold = false;
+        this.curItalic = false;
+        this.curFg = "";
         this.curUnderline = false;
         this.curStrike = false;
         this.curReverse = false;
         this.curBg = "";
       } else if (p === 1) {
         this.curBold = true;
+      } else if (p === 3 || p === 23) {
+        this.curItalic = p === 3;
       } else if (p === 4 || p === 24) {
         this.curUnderline = p === 4;
       } else if (p === 7 || p === 27) {
@@ -611,10 +621,16 @@ class VirtualTerminal {
           this.curBg = `rgb:${parts[i + 2]},${parts[i + 3]},${parts[i + 4]}`;
           i += 4;
         }
+      } else if (p === 39) {
+        this.curFg = "";
+      } else if ((p >= 30 && p <= 37) || (p >= 90 && p <= 97)) {
+        this.curFg = `sgr:${p}`;
       } else if (p === 38 && i + 1 < parts.length) {
         if (parts[i + 1] === 5 && i + 2 < parts.length) {
+          this.curFg = `256:${parts[i + 2]}`;
           i += 2;
         } else if (parts[i + 1] === 2 && i + 4 < parts.length) {
+          this.curFg = `rgb:${parts[i + 2]},${parts[i + 3]},${parts[i + 4]}`;
           i += 4;
         }
       }
@@ -5829,6 +5845,1230 @@ A=
       assert(s.vt.cy === caretRow + 8, "height-only resize left the caret at its previous screen row");
     }, 78, 26);
 
+
+    // Batch 5. Use real terminal cells and submitted prompts to check the upstream editor cases.
+    for (const [name, text, moves] of [
+      ["batch5.words.backward-dotted-name [case-25844]", "foo.bar", [[KEY.ALT_B, 4], [KEY.ALT_B, 3], [KEY.ALT_B, 0]]],
+      ["batch5.words.backward-past-trailing-spaces [case-25848]", "  hello  ", [[KEY.ALT_B, 2], [KEY.ALT_B, 0]]],
+      ["batch5.words.backward-punctuation-run [case-25849]", "foo...bar", [[KEY.ALT_B, 6], [KEY.ALT_B, 3], [KEY.ALT_B, 0]]],
+      ["batch5.words.forward-dotted-name [case-25852]", "foo.bar", [[KEY.HOME, 0], [KEY.ALT_F, 3], [KEY.ALT_F, 4], [KEY.ALT_F, 7]]],
+      ["batch5.words.forward-past-leading-spaces [case-25856]", "  hello  ", [[KEY.HOME, 0], [KEY.ALT_F, 7], [KEY.ALT_F, 9]]],
+    ] as const) {
+      await live(name, async (s) => { await moveWords(s, text, moves); });
+    }
+
+    for (const [name, motion, column] of [
+      ["batch5.words.backward-from-word-after-paste [case-25859]", KEY.ALT_B, 7 + pasteMarker.length],
+      ["batch5.words.backward-over-atomic-paste [case-25860]", KEY.ALT_B.repeat(2), 6],
+      ["batch5.words.forward-over-atomic-paste [case-25861]", KEY.HOME + KEY.RIGHT.repeat(6) + KEY.ALT_F, 6 + pasteMarker.length],
+    ] as const) {
+      await live(name, async (s) => {
+        await s.write("hello " + paste(twentyLines) + " world");
+        await draft(s, "hello " + pasteMarker + " world", 15 + pasteMarker.length);
+        await s.write(motion);
+        await draft(s, "hello " + pasteMarker + " world", 3 + column);
+        await exactPrompt(s, "hello " + twentyLines + " world");
+      });
+    }
+
+    // The live composer reserves three leading cells and one caret cell.
+    for (const [name, width, text, expected] of [
+      ["batch5.editor.mixed-width-text-fills-one-row [case-24864]", 15, "Test ✅ OK 日本", ["Test ✅ OK 日本"]],
+      ["batch5.editor.continuations-start-at-word-boundaries [case-24869]", 19,
+        "Word1 Word2 Word3 Word4 Word5 Word6", ["Word1 Word2 Word3", "Word4 Word5 Word6"]],
+      ["batch5.editor.wraps-word-ending-at-right-edge [case-24874]", 11, "hello world test", ["hello", "world test"]],
+      ["batch5.editor.space-after-full-width-word [case-24876]", 12, "aaaaaaaaaaaa aaaa", ["aaaaaaaaaaaa", " aaaa"]],
+      ["batch5.editor.breaks-space-run-at-row-boundary [case-24882]", 30,
+        "Lorem ipsum dolor sit amet," + " ".repeat(26) + "consectetur", ["Lorem ipsum dolor sit", "amet,", " consectetur"]],
+      ["batch5.editor.breaks-space-run-across-rows [case-24883]", 30,
+        "Lorem ipsum dolor sit amet," + " ".repeat(37) + "consectetur", ["Lorem ipsum dolor sit", "amet,", "            consectetur"]],
+      ["batch5.editor.force-breaks-before-overflowing-wide-glyph [case-24884]", 187,
+        " " + "a".repeat(186) + "你", [" " + "a".repeat(186), "你"]],
+    ] as const) {
+      await live(name, async (s) => {
+        if (s.vt.cols !== width + 4) await reflow(s, width + 4, 28, "─");
+        await s.write(text);
+        await editorRowsAre(s, expected);
+        assert(s.vt.cx === 3 + strDisplayWidth(expected[expected.length - 1]), "caret drifted after wrapping");
+        await exactPrompt(s, text);
+      }, Math.max(32, width + 4), 28);
+    }
+
+    await live("batch5.editor.yanks-killed-word-at-start [case-24890]", async (s) => {
+      await s.write("foo bar baz" + KEY.CTRL_W);
+      await draft(s, "foo bar", 11);
+      await s.write(KEY.HOME + KEY.CTRL_Y);
+      await draft(s, "bazfoo bar", 6);
+      await exactPrompt(s, "bazfoo bar ");
+    });
+
+    await live("batch5.editor.multiline-yank-pop-in-middle [case-24907]", async (s) => {
+      await s.write("SINGLE" + KEY.CTRL_W + "A" + KEY.SHIFT_ENTER + "B" + KEY.CTRL_U.repeat(3));
+      await draft(s, "");
+      await s.write("hello world" + KEY.HOME + KEY.RIGHT.repeat(6) + KEY.CTRL_Y);
+      await editorRowsAre(s, ["hello A", "Bworld"]);
+      await s.write(KEY.ALT_Y);
+      await draft(s, "hello SINGLEworld", 15);
+      await exactPrompt(s, "hello SINGLEworld");
+    });
+
+    await live("batch5.editor.undo-deleted-word [case-24917]", async (s) => {
+      await s.write("hello world" + KEY.CTRL_W);
+      await draft(s, "hello", 9);
+      await s.write(undo);
+      await draft(s, "hello world", 14);
+    });
+
+    for (const [name, insert, expected, column] of [
+      ["batch5.editor.undo-atomic-path-insertion [#24925]", "/tmp/image.png", ["hello/tmp/image.png world"], 22],
+      ["batch5.editor.insert-multiline-text-at-caret [#24926]", "line1\nline2\nline3", ["helloline1", "line2", "line3 world"], 8],
+    ] as const) {
+      await live(name, async (s) => {
+        await s.write("hello world" + KEY.HOME + KEY.RIGHT.repeat(5) + paste(insert));
+        await editorRowsAre(s, expected);
+        assert(s.vt.cx === column && s.vt.lineText(s.vt.cy).slice(3).trimEnd() === expected[expected.length - 1],
+          "caret was not placed at the end of the insertion");
+        await s.write(undo);
+        await draft(s, "hello world", 8);
+        await s.write("|");
+        await draft(s, "hello| world", 9);
+      });
+    }
+
+    await live("batch5.editor.normalizes-cr-and-crlf-on-insertion [#24927]", async (s) => {
+      await s.write(paste("a\r\nb\r\nc"));
+      await editorRowsAre(s, ["a", "b", "c"]);
+      await s.write(undo);
+      await draft(s, "");
+      await s.write(paste("x\ry\rz"));
+      await editorRowsAre(s, ["x", "y", "z"]);
+      await exactPrompt(s, "x\ny\nz");
+    });
+
+    await live("batch5.editor.sticky-column-resets-after-word-right [case-24992]", async (s) => {
+      await s.write(paste("hello world\n\nhello world") + KEY.UP.repeat(2) + KEY.HOME);
+      await editorRowsAre(s, ["hello world", "", "hello world"]);
+      const top = s.vt.cy;
+      await s.write(KEY.DOWN.repeat(2));
+      await s.waitForPredicate(() => s.vt.cy === top + 2 && s.vt.cx === 3, "bottom row at column zero");
+      await s.write(KEY.CTRL_RIGHT);
+      await s.waitForPredicate(() => s.vt.cy === top + 2 && s.vt.cx === 8, "caret after hello");
+      await s.write(KEY.UP.repeat(2));
+      await s.waitForPredicate(() => s.vt.cy === top && s.vt.cx === 8, "word movement set the new sticky column");
+    });
+
+    await live("batch5.editor.undo-resets-sticky-column [case-24993]", async (s) => {
+      const line = "1234567890";
+      await s.write(paste(line + "\n\n" + line) + KEY.UP.repeat(2) + KEY.HOME + KEY.RIGHT.repeat(8));
+      await editorRowsAre(s, [line, "", line]);
+      const top = s.vt.cy;
+      await s.write(KEY.DOWN.repeat(2) + "X");
+      await editorRowsAre(s, [line, "", "12345678X90"]);
+      await s.write(KEY.UP.repeat(2));
+      await s.waitForPredicate(() => s.vt.cy === top && s.vt.cx === 12, "column nine before undo");
+      await s.write(undo);
+      await editorRowsAre(s, [line, "", line]);
+      await s.waitForPredicate(() => s.vt.cy === top + 2 && s.vt.cx === 11, "undo restored the edit location");
+      await s.write(KEY.UP.repeat(2));
+      await s.waitForPredicate(() => s.vt.cy === top && s.vt.cx === 11, "column eight after undo");
+    });
+
+    await live("batch5.editor.vertical-navigation-through-wrapped-rows [case-24995]", async (s) => {
+      await reflow(s, 18, 28, "─");
+      await s.write(paste("short\n" + "1234567890".repeat(3)));
+      await editorRowsAre(s, ["short", "12345678901234", "56789012345678", "90"]);
+      const bottom = s.vt.cy;
+      for (let i = 1; i <= 3; i++) {
+        await s.write(KEY.UP);
+        await s.waitForPredicate(() => s.vt.cy === bottom - i && s.vt.cx === 5, "caret moved up one visual row");
+      }
+    }, 32, 28);
+
+    await live("batch5.editor.right-at-end-replaces-preferred-column [case-24997]", async (s) => {
+      const lines = ["111111111x1111111111", "", "333333333_"];
+      await s.write(paste(lines.join("\n")) + KEY.UP.repeat(2) + KEY.END);
+      await editorRowsAre(s, lines);
+      const top = s.vt.cy;
+      await s.write(KEY.DOWN.repeat(2));
+      await s.waitForPredicate(() => s.vt.cy === top + 2 && s.vt.cx === 13, "caret clamped to short row");
+      await s.write(KEY.RIGHT + KEY.UP.repeat(2));
+      await s.waitForPredicate(() => s.vt.cy === top && s.vt.cx === 13, "Right at document end reset the preferred column");
+    });
+
+    await live("batch5.editor.rewraps-the-edited-line [case-25026]", async (s) => {
+      await reflow(s, 23, 28, "─");
+      await s.write(paste("short\nlast") + KEY.UP + KEY.END + " and now long enough to wrap");
+      await editorRowsAre(s, ["short and now long", "enough to wrap", "last"]);
+      const continuation = s.vt.cy;
+      await s.write(KEY.HOME + KEY.DOWN);
+      await s.waitForPredicate(() => s.vt.cy === continuation && s.vt.cx === 3, "Down reached the edited line's continuation");
+      await s.write(KEY.DOWN);
+      await s.waitForPredicate(() => s.vt.cy === continuation + 1 && s.vt.cx === 3, "Down reached the next logical line");
+    }, 32, 28);
+
+    await live("batch5.editor.narrowing-rewraps-before-vertical-motion [case-25029]", async (s) => {
+      await s.write(paste("aaaa bbbb cccc dddd eeee\nlast") + KEY.UP);
+      await editorRowsAre(s, ["aaaa bbbb cccc dddd eeee", "last"]);
+      await s.waitForPredicate(() => s.vt.cx === 7, "caret rose to column four");
+      await s.write(KEY.DOWN);
+      await reflow(s, 13, 28, "dddd eeee");
+      await editorRowsAre(s, ["aaaa", "bbbb", "cccc", "dddd eeee", "last"]);
+      await s.write(KEY.UP);
+      await s.waitForPredicate(() => s.vt.lineText(s.vt.cy).includes("dddd eeee") && s.vt.cx === 7,
+        "caret landed in the final rewrapped row at column four");
+    });
+
+    await live("batch5.keys.ctrl-j-newline-aliases [case-25095]", async (s) => {
+      await s.write("legacy" + KEY.CTRL_J + "kitty" + "\x1b[106;5u" + "shift" + KEY.SHIFT_ENTER + "tail");
+      await editorRowsAre(s, ["legacy", "kitty", "shift", "tail"]);
+      assert(mock.requests.length === 0, "a newline binding submitted the prompt");
+      await exactPrompt(s, "legacy\nkitty\nshift\ntail");
+    });
+
+    for (const [name, input, binding] of [
+      ["batch5.keys.cyrillic-control-c-uses-base-key [case-25102]", "\x1b[1089::99;5u", null],
+      ["batch5.keys.nul-decodes-as-control-space [case-25136]", "\x00", "ctrl+space"],
+    ] as const) {
+      await live(name, async (s) => {
+        await s.write("draft");
+        await draft(s, "draft", 8);
+        await s.write(input);
+        if (binding) await s.waitForText("── Model Selector ─");
+        else await draft(s, "");
+        assert(mock.requests.length === 0, "key event submitted the draft");
+      }, 90, 28, binding ? (env) => {
+        writeFileSync(join(env.agentDir, "keybindings.json"), JSON.stringify({ "app.model.select": binding }));
+      } : undefined);
+    }
+
+    await live("batch5.keys.xterm-modify-other-keys-control-z [case-25120]", async (s) => {
+      await s.write("draft" + "\x1b[27;5;122~");
+      await s.waitForText("Suspend (Ctrl+Z)");
+      await draft(s, "draft", 8);
+      assert(mock.requests.length === 0, "the suspend chord submitted the draft");
+    });
+
+    for (const [name, input, expected] of [
+      ["batch5.keys.ignores-unmapped-kitty-function-keys [case-25150]", "\x1b[57376u\x1b[57398;2u\x1b[57382u", ""],
+      ["batch5.keys.printable-kitty-keypad-keys [case-25151]",
+        "\x1b[57399u\x1b[57400u\x1b[57409u\x1b[57410u\x1b[57411u\x1b[57412u\x1b[57413u\x1b[57415u\x1b[57416u\x1b[57417u" + KEY.END, "01./*-+=,"],
+      ["batch5.keys.rejects-del-and-c1-as-printable [#25153]",
+        KEY.HOME + "\x1b[27;2;127~\x1b[127;2u\x1b[127u\x1b[27;2;128~\x1b[159u" + KEY.END + "\x1b[126u\x1b[160u", "~\u00a0"],
+    ] as const) {
+      await live(name, async (s) => {
+        await s.write("before" + input + "after");
+        await draft(s, "before" + expected + "after", 14 + strDisplayWidth(expected));
+        await exactPrompt(s, "before" + expected + "after");
+      });
+    }
+
+    await live("batch5.keys.latin-control-key-prefers-reported-character [case-25114]", async (s) => {
+      await s.write("hello world" + KEY.HOME + KEY.RIGHT.repeat(5));
+      await draft(s, "hello world", 8);
+      await s.write("\x1b[107::118;5u");
+      await draft(s, "hello", 8);
+      await s.write(KEY.CTRL_Y);
+      await draft(s, "hello world", 14);
+    });
+
+    for (const [name, input, match] of [
+      ["batch5.complete.explicit-skill-prefix [case-24740]", "/skill:side", "/skill:to-sidecar"],
+      ["batch5.complete.fuzzy-skill-prefix [case-24742]", "/skbra", "/skill:brainstorm"],
+    ] as const) {
+      await live(name, async (s) => {
+        await s.write(input);
+        await selected(s, match);
+        await s.write(KEY.TAB);
+        await draft(s, match);
+        assert(mock.requests.length === 0, "Tab completion dispatched a command");
+      }, 92, 28, prepareSkills);
+    }
+
+    await live("batch5.complete.skill-prefix-lists-fixture-skills [case-24741]", async (s) => {
+      await s.write("/skill");
+      const expected = ["/skill:brainstorm", "/skill:invent-deep-experiment-a", "/skill:research-idea", "/skill:to-sidecar"];
+      await s.waitForPredicate(() => {
+        const choices = s.vt.lines().flatMap((line) => /^\s*│\s+(\/skill:[\w-]+)\s/.exec(line)?.[1] ?? []);
+        return choices.join("\n") === expected.join("\n");
+      }, "all four skills in prefix order");
+    }, 92, 28, prepareSkills);
+
+    await live("batch5.complete.slash-command-keeps-leading-whitespace [case-24738]", async (s) => {
+      // Paste the tab so the editor receives it as content instead of a completion key.
+      for (const prefix of ["  ", "\t"]) {
+        await s.write(paste(prefix) + "/mod");
+        await selected(s, "/model");
+        await s.write(KEY.TAB + "local/mock-fast");
+        await s.waitForPredicate(() => s.vt.editorInputRowText().endsWith("/model local/mock-fast"),
+          "selected command kept its argument separator");
+        const expectedIndent = prefix === "\t" ? 3 : 2;
+        assert(s.vt.editorInputRowText() === " ".repeat(expectedIndent) + "/model local/mock-fast",
+          "completion dropped indentation: " + JSON.stringify(s.vt.editorInputRowText()));
+        await s.write(KEY.CTRL_C);
+        await draft(s, "");
+      }
+    }, 92, 28, prepareSkills);
+
+    await live("batch5.complete.leading-whitespace-keeps-command-arguments [case-24739]", async (s) => {
+      await s.write("  /model local/mock-f");
+      await s.waitForText("mock-fast");
+      await s.write(KEY.TAB);
+      await draft(s, "  /model local/mock-fast");
+      assert(mock.requests.length === 0, "Tab sent the completed model argument to the provider");
+    });
+
+    await live("batch5.complete.does-not-treat-slash-command-as-path [#24745]", async (s) => {
+      await s.write("/model");
+      await selected(s, "/model");
+      await s.write(KEY.TAB);
+      await s.waitForPredicate(() => s.vt.cx === 10 && s.vt.editorInputRowText() === "/model", "slash command completed with its separator");
+      assert(!s.vt.screenText().includes("╭─ files"), "force completion entered path mode for a command name");
+    });
+
+    await live("batch5.complete.quoted-directories-precede-files [case-24787]", async (s) => {
+      await s.write(KEY.TAB);
+      await s.waitForText("z folder/");
+      await s.waitForText("z，folder/");
+      await s.waitForText("a.txt");
+      const items = s.vt.lines().flatMap((row) => /^\s*│\s*(?:→ )?(.+?)\s*│\s*$/.exec(row)?.[1] ?? []);
+      assert(items.join("\n") === "z folder/\nz，folder/\na.txt", "quoted directories did not precede the file: " + JSON.stringify(items));
+    }, 100, 32, (env) => {
+      for (const path of ["src", "notes", "README.md", "alpha.txt", "alpha_two.txt", "beta.txt"]) {
+        rmSync(join(env.cwd, path), { recursive: true });
+      }
+      addPaths(env, ["z folder/a.txt", "z，folder/a.txt", "a.txt"]);
+    });
+
+    await live("batch5.complete.moving-into-command-clears-stale-arguments [#24955]", async (s) => {
+      const argument = " local/mock-";
+      await s.write("/model" + argument);
+      await s.waitForText("mock-fast");
+      await s.write(KEY.LEFT.repeat(argument.length));
+      await s.waitForNoText("mock-fast");
+      await draft(s, "/model" + argument, 9);
+    });
+
+    await live("batch5.settings.space-changes-a-setting-before-search [#25466]", async (s, env) => {
+      await openSelector(s, "/settings", "Settings");
+      await s.write(KEY.DOWN.repeat(2));
+      await s.waitForPredicate(() => s.vt.lines().some((line) => /^\s*→ Hide thinking\s+false/.test(line)),
+        "Hide thinking selected with the search empty");
+      await s.write(" ");
+      await s.waitForPredicate(() => s.vt.lines().some((line) => /^\s*→ Hide thinking\s+true/.test(line)),
+        "Space toggled Hide thinking");
+      assert(JSON.parse(readFileSync(join(env.agentDir, "settings.json"), "utf8")).hideThinkingBlock === true,
+        "Space did not persist the changed setting");
+    });
+
+    await live("batch5.overlay.dismissing-restores-hardware-cursor [#25420]", async (s) => {
+      await openSelector(s, "/model", "Model Selector");
+      await s.write(KEY.ESC);
+      await s.waitForNoText("── Model Selector ─");
+      await draft(s, "", 3);
+      assert(s.vt.cursorVisible, "dismissing the last overlay left the hardware cursor hidden");
+      await s.write("draft");
+      await draft(s, "draft", 8);
+    }, 90, 28, (env) => {
+      const path = join(env.agentDir, "settings.json");
+      const settings = JSON.parse(readFileSync(path, "utf8"));
+      writeFileSync(path, JSON.stringify({ ...settings, showHardwareCursor: true }));
+    });
+
+    // The assistant transcript adds a cell of padding on either side of upstream Markdown examples.
+    const renderBatchMarkdown = async (s: PtySession, source: string, cols = s.vt.cols) => {
+      await markdownTurn(s, source);
+      await s.waitForIdlePrompt();
+      if (cols !== s.vt.cols) await reflow(s, cols, s.vt.rows, "─");
+    };
+    const batchMarkdownRows = async (s: PtySession, source: string, expected: readonly string[], cols: number) => {
+      await renderBatchMarkdown(s, "Begin\n\n" + source + "\n\nEnd sample", cols);
+      const rows = s.vt.lines();
+      const start = rowOf(s, "Begin");
+      const end = rowOf(s, "End sample");
+      const margin = rows[start].indexOf("Begin");
+      const actual = rows.slice(start + 1, end).map((row) => row.slice(margin).trimEnd());
+      assert(actual.join("\n") === ["", ...expected, ""].join("\n"), "unexpected Markdown rows: " + JSON.stringify(actual));
+    };
+    for (const [name, cols, source, expected] of [
+      ["batch5.markdown.ordered-list-hanging-indent [case-25229]", 22,
+        "1. alpha beta gamma delta epsilon", ["1. alpha beta gamma", "   delta epsilon"]],
+      ["batch5.markdown.table-natural-width [case-25248]", 80,
+        "| A | B |\n--- | --- |\n1 | 2 |",
+        ["┌───┬───┐", "│ A │ B │", "├───┼───┤", "│ 1 │ 2 │", "└───┴───┘"]],
+      ["batch5.markdown.quoted-list-keeps-ordered-and-unordered-markers [case-25292]", 80,
+        "> 1. bla bla\n>    - nested bullet", ["│ 1. bla bla", "│    - nested bullet"]],
+    ] as const) {
+      await live(name, async (s) => { await batchMarkdownRows(s, source, expected, cols); }, Math.max(32, cols), 32);
+    }
+
+    const tableFrame = (s: PtySession) => {
+      const lines = s.vt.lines();
+      const top = lines.findIndex((line) => line.trimStart().startsWith("┌"));
+      const bottom = lines.findIndex((line, i) => i > top && line.trimStart().startsWith("└"));
+      assert(top >= 0 && bottom > top, "table frame missing");
+      return lines.slice(top, bottom + 1).map((line) => line.trim());
+    };
+
+    await live("batch5.markdown.table-has-header-and-data-row-dividers [case-25237]", async (s) => {
+      await markdownTurn(s, "| Name | Age |\n--- | --- |\nAlice | 30 |\nBob | 25 |");
+      const rows = tableFrame(s);
+      assert(rows.filter((line) => /^├.*┼.*┤$/.test(line)).length === 2, "expected two complete table dividers");
+      assert(rows[2].includes("┼") && rows[4].includes("┼"), "dividers did not separate the header and both data rows");
+    });
+
+    await live("batch5.markdown.table-sizes-columns-to-different-content-widths [case-25240]", async (s) => {
+      await markdownTurn(s, "| Short | Very long column header |\n--- | --- |\nA | This is a much longer cell content |\nB | Short |");
+      const rows = tableFrame(s);
+      const [first, second] = rows[0].slice(1, -1).split("┬");
+      assert(first.length === 7 && second.length === 36, "columns did not use their own content widths");
+      assert(rows[1].includes("Very long column header") && rows[3].includes("This is a much longer cell content"),
+        "the long column lost its heading or cell content");
+      assert(rows.every((row) => row.length === rows[0].length), "the wider column shifted its border");
+    });
+
+    await live("batch5.markdown.long-table-cell-wraps-with-borders [case-25244]", async (s) => {
+      const text = "This is a very long cell content that should wrap";
+      await renderBatchMarkdown(s, "| Header |\n--- |\n" + text + " |", 27);
+      const rows = tableFrame(s).slice(3, -1);
+      assert(rows.length > 1 && rows.every((row) => /^│[^│]+│$/.test(row)), "wrapped data escaped the table frame");
+      assert(rows.map((row) => row.slice(1, -1).trim()).join(" ") === text, "wrapped cell text changed");
+    }, 40, 30);
+
+    const cellAt = (s: PtySession, token: string) => {
+      const y = rowOf(s, token);
+      const x = strDisplayWidth(s.vt.lineText(y).split(token, 1)[0]);
+      return s.vt.grid[y][x];
+    };
+
+    await live("batch5.markdown.wrapping-inline-code-keeps-table-borders [case-25246]", async (s) => {
+      const text = "averyveryveryverylongidentifier";
+      await renderBatchMarkdown(s, "| Code |\n--- |\n`" + text + "` |", 22);
+      const rows = tableFrame(s).slice(3, -1);
+      assert(rows.length > 1 && rows.every((row) => /^│[^│]+│$/.test(row)), "inline code broke the table borders");
+      const fragments = rows.map((row) => row.slice(1, -1).trim());
+      assert(fragments.join("") === text, "the identifier was clipped");
+      const first = rowOf(s, fragments[0]);
+      for (const [i, fragment] of fragments.entries()) {
+        const y = first + i;
+        const col = s.vt.lineText(y).indexOf(fragment);
+        const fg = s.vt.grid[y][col].fg;
+        const border = s.vt.grid[y][s.vt.lineText(y).indexOf("│")];
+        assert(fg && fg !== border.fg && s.vt.grid[y].slice(col, col + fragment.length).every((cell) => cell.fg === fg),
+          "inline code color was lost or leaked to a border");
+      }
+    }, 40, 30);
+
+    await live("batch5.markdown.three-column-table-at-narrow-width [case-25247]", async (s) => {
+      await renderBatchMarkdown(s, "| A | B | C |\n--- | --- | --- |\n1 | 2 | 3 |", 17);
+      const frame = tableFrame(s);
+      assert(frame[1] === "│ A │ B │ C │" && frame[3] === "│ 1 │ 2 │ 3 │", "narrow table lost a column");
+      assert(frame.every((row) => row.length === 13), "narrow table borders shifted");
+    }, 40, 32);
+
+    await live("batch5.markdown.table-honors-assistant-message-padding [#25249]", async (s) => {
+      await renderBatchMarkdown(s, "| Column One | Column Two |\n--- | --- |\nData 1 | Data 2 |", 40);
+      const rows = tableFrame(s);
+      assert(rows[1].includes("Column One") && rows[1].includes("Column Two"), "header text escaped the padded layout");
+      const top = s.vt.lineText(rowOf(s, rows[0]));
+      const left = top.indexOf("┌");
+      const right = top.indexOf("┐");
+      assert(left > 0 && right < s.vt.cols - 1, "table occupied the assistant message padding");
+    }, 40, 30);
+
+    await live("batch5.markdown.lists-and-table-share-a-message [case-25251]", async (s) => {
+      await markdownTurn(s, "# Test Document\n\n- Item 1\n  - Nested item\n- Item 2\n\nCol1 | Col2 |\n--- | --- |\nA | B |");
+      const heading = rowOf(s, "Test Document");
+      const item = rowOf(s, "- Item 1");
+      const nested = rowOf(s, "- Nested item");
+      const table = rowOf(s, "│ Col1");
+      const rows = s.vt.lines();
+      assert(heading < item && item < nested && nested < table &&
+        rows[nested].indexOf("- Nested item") === rows[item].indexOf("- Item 1") + 4, "list and table lost their layout");
+      assert(tableFrame(s)[3] === "│ A    │ B    │", "table data row was lost");
+    });
+
+    await live("batch5.markdown.wrapped-quote-repeats-border-and-keeps-text [case-25293]", async (s) => {
+      const text = "This is a very long blockquote line that should wrap to multiple lines when rendered";
+      await markdownTurn(s, "> " + text);
+      const first = rowOf(s, "This is a very long");
+      const last = rowOf(s, "rendered");
+      const rows = s.vt.lines().slice(first, last + 1).map((line) => line.trim());
+      assert(rows.length > 1 && rows.every((row) => row.startsWith("│ ")), "a wrapped quote lost its border");
+      assert(rows.map((row) => row.slice(2)).join(" ") === text, "wrapping changed the quoted text");
+    }, 32, 30);
+
+    for (const [name, second] of [
+      ["batch5.markdown.explicit-quote-continuation-keeps-quote-style [#25291]", ">bar"],
+    ] as const) {
+      await live(name, async (s) => {
+        await assertMarkdownRows(s, ">Foo\n" + second, ["│ Foo", "│ bar"]);
+        const firstCell = cellAt(s, "Foo");
+        const secondCell = cellAt(s, "bar");
+        assert(firstCell.italic && secondCell.italic && firstCell.fg && firstCell.fg === secondCell.fg,
+          "quote styling changed across lines");
+        assert(firstCell.fg !== cellAt(s, "Sample end").fg, "the quote inherited ordinary message color");
+      });
+    }
+
+    await live("batch5.markdown.wrapped-quote-uses-italic-on-every-row [#25294]", async (s) => {
+      const source = "This is styled text that is long enough to wrap";
+      await renderBatchMarkdown(s, "> " + source, 27);
+      const rows = s.vt.lines().flatMap((row, y) => row.trimStart().startsWith("│ ") ? [{ row, y }] : []);
+      assert(rows.length > 1, "styled quote did not wrap into bordered rows");
+      assert(rows.map(({ row }) => row.trim().slice(2)).join(" ") === source, "quote lost text or a continuation border");
+      const bodyColor = cellAt(s, "Render the formatting").fg;
+      for (const { row, y } of rows) {
+        const x = row.indexOf("│ ") + 2;
+        assert(s.vt.grid[y].slice(x, row.trimEnd().length).every((cell) => cell.italic && cell.fg !== bodyColor),
+          "wrapped quote lost its italic or quote color");
+      }
+    }, 40, 30);
+
+    await live("batch5.markdown.inline-styles-inside-quote-restore-outer-style [#25295]", async (s) => {
+      await markdownTurn(s, "> Quote with **bold** and `code`");
+      assert(s.vt.lineText(rowOf(s, "Quote with")).trim() === "│ Quote with bold and code", "quote exposed markdown delimiters");
+      assert(cellAt(s, "bold").bold && cellAt(s, "Quote with").italic && cellAt(s, "and code").italic &&
+        cellAt(s, "code").fg !== cellAt(s, "Quote with").fg, "nested formatting did not preserve the quote style");
+    });
+
+    for (const [name, source, start, inline, tail, underline] of [
+      ["batch5.markdown.third-level-heading-restores-style-after-code [#25296]",
+        "### Why `sourceInfo` should not be optional", "Why", "sourceInfo", "should not be optional", false],
+      ["batch5.markdown.h1-restores-underline-after-code [#25297]",
+        "# Title with `code` inside", "Title with", "code", "inside", true],
+      ["batch5.markdown.h2-restores-style-after-bold [#25299]",
+        "## Heading with **bold** and more", "Heading with", "bold", "and more", false],
+    ] as const) {
+      await live(name, async (s) => {
+        await markdownTurn(s, source);
+        const head = cellAt(s, start);
+        const middle = cellAt(s, inline);
+        const end = cellAt(s, tail);
+        assert(head.bold && end.bold && head.fg && end.fg === head.fg && Boolean(end.underline) === underline,
+          "heading style was lost after inline formatting");
+        if (inline === "bold") assert(middle.bold, "the strong span lost bold");
+        else assert(middle.fg && middle.fg !== head.fg, "inline code did not use a distinct color");
+      });
+    }
+
+    await live("batch5.markdown.h1-inline-code-does-not-underline-padding [#25298]", async (s) => {
+      await markdownTurn(s, "# Important distinction from `open()`");
+      const y = rowOf(s, "Important distinction from open()");
+      const row = s.vt.lineText(y);
+      assert(cellAt(s, "Important").underline, "heading was not underlined");
+      assert(s.vt.grid[y].slice(row.trimEnd().length).every((cell) => !cell.underline), "heading underline leaked into padding");
+    });
+
+    await live("batch5.markdown.explicit-link-has-url-fallback [case-25312]", async (s) => {
+      await assertMarkdownRows(s, "[click here](https://example.com)", ["click here (https://example.com)"]);
+      assert(!s.vt.rawLog.includes("\x1b]8;;"), "disabled hyperlinks still emitted OSC 8");
+    }, 80, 30, (env) => { env.env.PI_HYPERLINKS = "0"; });
+
+    for (const [name, start, input, expected] of [
+      ["batch5.input.up-then-plain-text [case-25497]", "\nend", KEY.HOME + KEY.UP + "abc", ["abc", "end"]],
+      ["batch5.input.ordered-batch-of-arrows [case-25498]", "top\nend", KEY.HOME + KEY.UP + KEY.DOWN + KEY.RIGHT + "X", ["top", "eXnd"]],
+    ] as const) {
+      await live(name, async (s) => {
+        await s.write(paste(start) + input);
+        await editorRowsAre(s, expected);
+        await exactPrompt(s, expected.join("\n"));
+      });
+    }
+
+    for (const [name, input, expected] of [
+      ["batch5.input.kitty-multiple-press-release-pairs [case-25503]", "\x1b[97u\x1b[97;1:3u\x1b[98u\x1b[98;1:3u", "ab"],
+      ["batch5.input.dedupes-raw-non-ascii-after-kitty [case-25510]", "\x1b[224uà", "à"],
+      ["batch5.input.keeps-character-after-modified-kitty-key [case-25513]", "x\x1b[64;3u@", "x@"],
+    ] as const) {
+      await live(name, async (s) => {
+        await s.write(input + "x");
+        await draft(s, expected + "x", 4 + strDisplayWidth(expected));
+        await exactPrompt(s, expected + "x");
+      });
+    }
+
+    await live("batch5.input.delete-release-keeps-character [case-25505]", async (s) => {
+      await s.write("abc" + KEY.HOME + "\x1b[3;1:3~" + "X");
+      await draft(s, "Xabc", 4);
+      await exactPrompt(s, "Xabc");
+    });
+
+    for (const [name, before, payload, after] of [
+      ["batch5.input.multiline-paste-stays-in-composer [case-25536]", "", "line1\nline2\nline3", ""],
+      ["batch5.input.unicode-bracketed-paste [case-25537]", "", "Hello 世界 🎉", ""],
+    ] as const) {
+      await live(name, async (s) => {
+        const expected = before + payload + after;
+        await s.write(before + paste(payload) + after);
+        await editorRowsAre(s, expected.split("\n"));
+        assert(mock.requests.length === 0, "paste submitted before Enter");
+        await exactPrompt(s, expected);
+      });
+    }
+
+    await live("batch5.input.paste-delivers-only-after-closing-marker [case-25533]", async (s) => {
+      await s.write(KEY.PASTE_START);
+      await s.write("hello ");
+      await s.waitForStable();
+      await draft(s, "");
+      await s.write("world" + KEY.PASTE_END);
+      await draft(s, "hello world", 14);
+      await exactPrompt(s, "hello world");
+    });
+
+    await runScenario("batch5.theme.automatic-theme-resolves-terminal-appearance [#21908]", async (env) => {
+      const path = join(env.agentDir, "settings.json");
+      const saved = JSON.parse(readFileSync(path, "utf8"));
+      const samples: string[] = [];
+      for (const [theme, terminal] of [
+        ["dark", "0;15"], ["light/dark", "15;0"], ["light", "0;15"], ["light/dark", "0;15"], ["light/dark/extra", "15;0"],
+      ] as const) {
+        writeFileSync(path, JSON.stringify({ ...saved, theme }));
+        env.env.COLORFGBG = terminal;
+        const s = await launchMito(bin, env, 90, 28);
+        try {
+          const prompt = "Theme sample " + (samples.length + 1);
+          mock.pushTurn({ text: "Theme sample painted" });
+          await s.write(prompt);
+          await exactPrompt(s, prompt, samples.length + 1);
+          await s.waitForText("Theme sample painted");
+          samples.push(cellAt(s, prompt).bg);
+        } finally {
+          await s.killAndClose();
+        }
+      }
+      assert(samples[0] && samples[2] && samples[0] !== samples[2], "explicit themes did not paint distinct prompt backgrounds");
+      assert(samples[1] === samples[0] && samples[3] === samples[2], "automatic theme chose the wrong side of the pair");
+      assert(samples[4] !== samples[2], "an invalid theme pair selected its light theme");
+      return "verified explicit and automatic theme choices on light and dark terminals";
+    });
+
+    await live("batch5.status.encodes-blocked-kind-app-and-message [#25439]", async (s) => {
+      const offset = s.vt.rawLog.length;
+      await openSelector(s, "/trust", "Project Trust");
+      const title = "Trust project folder?";
+      const encoded = Buffer.from(title).toString("base64");
+      await s.waitForPredicate(() => s.vt.rawLog.slice(offset)
+        .includes(oscStatus("state=blocked:app=pi:kind=permission:msg=" + encoded)), "permission report with a base64 title");
+      await s.write(KEY.ESC);
+      await s.waitForPredicate(() => s.vt.rawLog.slice(offset).includes(oscStatus("state=idle:app=pi")),
+        "clearing the dialog reported idle");
+      assert(mock.requests.length === 0, "permission dialog reached the model");
+    }, 90, 28, (env) => { env.env.PI_PROGRAM_STATUS = "1"; });
+
+    // Batch 6. Check the application effects of the upstream terminal input cases.
+    for (const [name, input, expected] of [
+      ["batch6.input.single-ordinary-character [case-25473]", "a", "a"],
+      ["batch6.input.multiple-ordinary-characters [case-25474]", "abc", "abc"],
+      ["batch6.input.rapid-kitty-typing-with-releases [case-25514]", "\x1b[104u\x1b[104;1:3u\x1b[105u\x1b[105;1:3u", "hi"],
+      ["batch6.input.complete-bracketed-paste [case-25532]", paste("hello world"), "hello world"],
+      ["batch6.input.old-style-mouse-keeps-following-character [#25520]", "\x1b[M abc", "c"],
+    ] as const) {
+      await live(name, async (s) => {
+        await s.write(input);
+        await draft(s, expected, 3 + expected.length);
+        assert(mock.requests.length === 0, "key input submitted before Enter");
+        await exactPrompt(s, expected);
+      });
+    }
+
+    for (const [name, arrow] of [
+      ["batch6.input.complete-csi-up [case-25477]", "\x1b[A"],
+      ["batch6.input.complete-ss3-up [case-25480]", "\x1bOA"],
+    ] as const) {
+      await live(name, async (s) => {
+        await s.write(paste("abc\ndef"));
+        await editorRowsAre(s, ["abc", "def"]);
+        const bottom = s.vt.cy;
+        await s.write(arrow);
+        await s.waitForPredicate(() => s.vt.cy === bottom - 1 && s.vt.cx === 6, "whole Up sequence moved the caret");
+        await s.write("!");
+        await editorRowsAre(s, ["abc!", "def"]);
+        await exactPrompt(s, "abc!\ndef");
+      });
+    }
+
+    await live("batch6.input.text-before-csi-up [case-25496]", async (s) => {
+      await s.write("top" + KEY.SHIFT_ENTER);
+      await s.write("abc\x1b[A");
+      await editorRowsAre(s, ["top", "abc"]);
+      const top = s.vt.cy;
+      await s.write("!");
+      await editorRowsAre(s, ["top!", "abc"]);
+      assert(s.vt.cy === top, "text preceding Up changed which row was edited");
+      await exactPrompt(s, "top!\nabc");
+    });
+
+    await live("batch6.keys.ctrl-c-clears-draft [case-25131]", async (s) => {
+      await s.write("abc");
+      await draft(s, "abc");
+      await s.write(KEY.CTRL_C + "x");
+      await draft(s, "x", 4);
+      await exactPrompt(s, "x");
+    });
+
+    for (const [name, sequence] of [
+      ["batch6.input.batched-escape-and-release [case-25507]", "\x1b\x1b[27;1:3u"],
+      ["batch6.input.standalone-escape-times-out [#25523]", KEY.ESC],
+    ] as const) {
+      await live(name, async (s) => {
+        await openSelector(s, "/model", "Model Selector");
+        await s.write(sequence);
+        await s.waitForNoText("── Model Selector ─");
+        await s.write("x");
+        await draft(s, "x", 4);
+        await exactPrompt(s, "x");
+      });
+    }
+
+    await live("batch6.input.osc-unterminated-reply-recovery [case-25494]", async (s) => {
+      await s.write("top" + KEY.SHIFT_ENTER + "end");
+      await editorRowsAre(s, ["top", "end"]);
+      await s.write("\x1b]4;1;rgb:eaea/6c");
+      await sleep(100);
+      await s.write(KEY.ESC);
+      await sleep(100);
+      await s.write("[Ahello");
+      await editorRowsAre(s, ["tophello", "end"]);
+      await exactPrompt(s, "tophello\nend");
+    });
+
+    await live("batch6.input.escape-before-delayed-enter [case-25485]", async (s) => {
+      await s.write("abc" + KEY.CTRL_L);
+      await s.waitForText("── Model Selector ─");
+      await s.write(KEY.ESC);
+      await s.waitForNoText("── Model Selector ─");
+      await draft(s, "abc");
+      await exactPrompt(s, "abc");
+    });
+
+    await live("batch6.keys.csi-arrows-move-caret-in-four-directions [case-25162]", async (s) => {
+      await s.write(paste("abc\ndef"));
+      await editorRowsAre(s, ["abc", "def"]);
+      const bottom = s.vt.cy;
+      for (const [key, x, y] of [
+        [KEY.LEFT, 5, bottom], [KEY.UP, 5, bottom - 1],
+        [KEY.RIGHT, 6, bottom - 1], [KEY.DOWN, 6, bottom],
+      ] as const) {
+        await s.write(key);
+        await s.waitForPredicate(() => s.vt.cx === x && s.vt.cy === y, "CSI arrow moved caret to " + x + "," + y);
+      }
+    });
+
+    await live("batch6.keys.ss3-arrows-and-endpoints [case-25163]", async (s) => {
+      await s.write(paste("abc\ndef"));
+      await editorRowsAre(s, ["abc", "def"]);
+      const bottom = s.vt.cy;
+      for (const [key, x, y] of [
+        ["\x1bOH", 3, bottom], ["\x1bOC", 4, bottom], ["\x1bOA", 4, bottom - 1],
+        ["\x1bOD", 3, bottom - 1], ["\x1bOF", 6, bottom - 1], ["\x1bOB", 6, bottom],
+      ] as const) {
+        await s.write(key);
+        await s.waitForPredicate(() => s.vt.cx === x && s.vt.cy === y, "SS3 key moved caret to " + x + "," + y);
+      }
+    });
+
+    await live("batch6.input.complete-legacy-function-key [case-25478]", async (s) => {
+      await s.write("\x1b[11~");
+      await s.waitForText("── Model Selector ─");
+      assert(mock.requests.length === 0, "function key reached the model");
+    }, 90, 28, (env) => {
+      writeFileSync(join(env.agentDir, "keybindings.json"), JSON.stringify({ "app.model.select": "f1" }));
+    });
+
+    await live("batch6.input.complete-meta-key [case-25479]", async (s) => {
+      await s.write("\x1ba");
+      await s.waitForText("── Model Selector ─");
+      assert(mock.requests.length === 0, "Meta key reached the model");
+    }, 90, 28, (env) => {
+      writeFileSync(join(env.agentDir, "keybindings.json"), JSON.stringify({ "app.model.select": "alt+a" }));
+    });
+
+    await live("batch6.keys.double-bracket-page-up [#25165]", async (s) => {
+      await s.write("open src/page-" + KEY.TAB);
+      await selected(s, "src/page-00.txt");
+      await s.write(KEY.PGDN);
+      await selected(s, "src/page-05.txt");
+      await s.write("\x1b[[5~");
+      await selected(s, "src/page-00.txt");
+    }, 80, 26, makePages);
+
+    // The rendered caret and submitted prompt expose atomic paste and sticky columns.
+    for (const [name, width, leading, lineCount, trailing, motion] of [
+      ["batch6.editor.marker-wider-than-editor [case-25016]", 12, "", 47, "", ""],
+      ["batch6.editor.caret-on-marker-at-wrap-boundary [case-25017]", 57, "b".repeat(35), 27, "bbbb", KEY.LEFT.repeat(5)],
+      ["batch6.editor.checks-overflow-again-after-backtracking [case-25018]", 57, " " + "b".repeat(35), 27, "bbbb", ""],
+    ] as const) {
+      await live(name, async (s) => {
+        const payload = "line\n".repeat(lineCount).trimEnd();
+        const marker = "[paste #1 +" + lineCount + " lines]";
+        await s.write(leading + paste(payload) + trailing + motion);
+        await reflow(s, width, 34, "paste");
+        const rows = composerRows(s);
+        assert(rows.length > 1, "oversized input did not wrap");
+        assert(rows.join("").replace(/\s/g, "") === (leading + marker + trailing).replace(/\s/g, ""),
+          "wrapping lost or reordered composer text: " + JSON.stringify(rows));
+        await exactPrompt(s, leading + payload + trailing);
+      }, 90, 34);
+    }
+
+    for (const [name, lines, columns] of [
+      ["batch6.editor.down-snaps-to-paste-marker-start [case-25020]",
+        ["12345678901234567890", "", "hello " + "[paste #1 2000 chars]"], [0, 6]],
+      ["batch6.editor.sticky-column-survives-a-paste-marker-row [case-25021]",
+        ["1234567890123456", "", "[paste #1 2000 chars]", "", "abcdefghijklmnop"], [0, 0, 0, 10]],
+    ] as const) {
+      await live(name, async (s) => {
+        const payload = "x".repeat(2000);
+        await s.write(lines.map((line) => line.replace("[paste #1 2000 chars]", paste(payload))).join(KEY.SHIFT_ENTER));
+        await editorRowsAre(s, lines);
+        const top = s.vt.cy - (lines.length - 1);
+        await s.write(KEY.UP.repeat(lines.length - 1) + KEY.HOME + KEY.RIGHT.repeat(10));
+        await s.waitForPredicate(() => s.vt.cy === top && s.vt.cx === 13, "initialized preferred column");
+        for (const [i, col] of columns.entries()) {
+          await s.write(KEY.DOWN);
+          await s.waitForPredicate(() => s.vt.cy === top + i + 1 && s.vt.cx === 3 + col,
+            "Down reached logical row " + (i + 1) + " at column " + col);
+        }
+        await exactPrompt(s, lines.join("\n").replace("[paste #1 2000 chars]", payload));
+      });
+    }
+
+    await live("batch6.editor.empty-document-stays-one-row [case-24872]", async (s) => {
+      await s.waitForIdlePrompt();
+      const y = s.vt.cy;
+      await s.write("x" + KEY.BS);
+      await draft(s, "", 3);
+      assert(s.vt.cy === y && composerRows(s).length === 1, "empty document occupied extra rows");
+      await s.write(KEY.ENTER + "x");
+      await draft(s, "x", 4);
+      assert(mock.requests.length === 0, "empty document submitted a request");
+    });
+
+    await live("batch6.editor.resize-clamps-and-then-restores-preferred-column [case-24999]", async (s) => {
+      await s.write(paste("short\n12345678901234567890") + KEY.HOME + KEY.RIGHT.repeat(15));
+      await s.waitForPredicate(() => s.vt.cx === 18, "caret initialized on the long row");
+      await s.write(KEY.UP);
+      await s.waitForPredicate(() => s.vt.lineText(s.vt.cy).includes("short") && s.vt.cx === 8, "Up clamped on short row");
+      await reflow(s, 13, 28, "short");
+      await s.write(KEY.DOWN);
+      await s.waitForPredicate(() => s.vt.lineText(s.vt.cy).includes("123456789") && s.vt.cx === 11, "Down clamped after narrowing");
+      await s.write(KEY.UP);
+      await s.waitForPredicate(() => s.vt.lineText(s.vt.cy).includes("short") && s.vt.cx === 8, "Up clamped on short row again");
+      await reflow(s, 80, 28, "12345678901234567890");
+      await s.write(KEY.DOWN);
+      await s.waitForPredicate(() => s.vt.lineText(s.vt.cy).includes("12345678901234567890") && s.vt.cx === 18,
+        "widening restored the original preferred column");
+    }, 80, 28);
+
+    // Use isolated paths and actual completion menus, including selection commit.
+    await live("batch6.complete.fuzzy-ranking-keeps-skill-first [case-24736]", async (s) => {
+      await s.write("/idea");
+      await selected(s, "/skill:research-idea");
+      await s.write(KEY.TAB);
+      await draft(s, "/skill:research-idea");
+      assert(mock.requests.length === 0, "completing a skill submitted it");
+    }, 90, 28, prepareSkills);
+
+    await live("batch6.complete.ordinary-slash-command-among-skills [case-24737]", async (s) => {
+      await s.write("/mod");
+      await selected(s, "/model");
+      await s.write(KEY.TAB);
+      await draft(s, "/model");
+      assert(mock.requests.length === 0, "completing a command submitted it");
+    }, 90, 28, prepareSkills);
+
+    await live("batch6.complete.selects-one-page-at-a-time [#24935]", async (s) => {
+      await s.write("open src/page-" + KEY.TAB);
+      await selected(s, "src/page-00.txt");
+      for (const [key, label] of [
+        [KEY.PGDN, "src/page-05.txt"], [KEY.PGDN, "src/page-10.txt"], [KEY.PGUP, "src/page-05.txt"],
+      ] as const) {
+        await s.write(key);
+        await selected(s, label);
+      }
+      await s.write(KEY.ENTER);
+      await draft(s, "open src/page-05.txt");
+      assert(mock.requests.length === 0, "selecting a result submitted the prompt");
+      await exactPrompt(s, "open src/page-05.txt");
+    }, 80, 26, makePages);
+
+    await live("batch6.markdown.nesting-beyond-quote-width-keeps-content [case-25288]", async (s) => {
+      const source = ">".repeat(60) + "x";
+      await markdownTurn(s, "Sample start\n\n" + source + "\n\nSample end");
+      const rows = s.vt.lines().slice(rowOf(s, "Sample start") + 1, rowOf(s, "Sample end"))
+        .filter((line) => line.trim());
+      assert(rows.length === 1 && rows[0].trimEnd().endsWith("x"), "deep quote lost its text or occupied multiple rows");
+    }, 84, 30);
+
+    await live("batch6.markdown.unclosed-backslash-math-remains-literal [case-25261]", async (s) => {
+      const inline = String.raw`Map \(\mathbb{C}^3`;
+      await assertMarkdownRows(s, inline + "\n\n\\[\nx^2", [inline, "", "\\[", "x^2"]);
+    }, 84, 30);
+
+    await live("batch6.markdown.renders-simple-table [case-25236]", async (s) => {
+      await markdownTurn(s, "| Name | Age |\n| --- | --- |\n| Alice | 30 |\n| Bob | 25 |");
+      const rows = tableFrame(s);
+      assert(rows[0].includes("─") && rows.at(-1)?.includes("─"), "horizontal table borders were lost");
+      assert(tableBody(s).map((row) => row.map((cell) => cell.trim()).join("|")).join("\n") === "Name|Age\nAlice|30\nBob|25",
+        "table headers and values did not preserve row and column order");
+    });
+
+    await live("batch6.markdown.quote-color-survives-list-markers [#25234]", async (s) => {
+      await renderBatchMarkdown(s, "> - alpha beta gamma delta epsilon\n> 1. one two", 32);
+      const alpha = cellAt(s, "alpha");
+      const delta = cellAt(s, "delta");
+      const one = cellAt(s, "one two");
+      assert(alpha.italic && delta.italic && one.italic, "list text escaped the surrounding quote style");
+      assert(alpha.fg && delta.fg === alpha.fg && one.fg === alpha.fg, "bullet colors leaked into the quote text");
+    }, 44, 30);
+
+    for (const [name, cols, source, expected, token] of [
+      ["batch6.wrap.plain-words-at-width-ten [#25875]", 12, "hello world this is a test", ["hello", "world this", "is a test"], ""],
+      ["batch6.wrap.bold-reset-stays-before-wrap [#25865]", 11,
+        "aaaa **bold** next word", ["aaaa bold", "next word"], "bold"],
+      ["batch6.wrap.strike-restores-across-wrap-and-clears-before-plain-text [#25869]", 14,
+        "aaaa ~~strike me~~ next", ["aaaa strike", "me next"], "strike"],
+    ] as const) {
+      await live(name, async (s) => {
+        await renderBatchMarkdown(s, "BEGIN\n\n" + source + "\n\nEND", cols);
+        const from = rowOf(s, "BEGIN");
+        const to = rowOf(s, "END");
+        const rows = s.vt.lines().slice(from + 2, to - 1);
+        assert(rows.map((line) => line.trim()).join("\n") === expected.join("\n"), "wrap altered text or row breaks: " + JSON.stringify(rows));
+        if (token === "bold") {
+          assert(cellAt(s, "bold").bold && !cellAt(s, "next word").bold, "bold style crossed the row break");
+        }
+        if (token === "strike") {
+          assert(cellAt(s, "strike").strike && cellAt(s, "me next").strike && !cellAt(s, "next").strike,
+            "strikethrough did not cover both wrapped words exclusively");
+        }
+      }, 84, 30);
+    }
+
+    await live("batch6.markdown.wrapped-osc8-reopens-on-continuation [#25883]", async (s) => {
+      const url = "https://example.com";
+      await renderBatchMarkdown(s, "[0123456789012345678901](" + url + ")\n\nafter", 14);
+      const start = rowOf(s, "012345678901");
+      const end = s.vt.lines().findIndex((line, y) => y > start && line.includes("2345678901"));
+      assert(end === start + 1, "link did not wrap at twelve visible characters");
+      assert(s.vt.grid.slice(start, end + 1).map((row) =>
+        row.filter((cell) => cell.link === url && cell.width > 0).map((cell) => cell.ch).join("")).join("|") ===
+        "012345678901|2345678901",
+        "continuation failed to reopen the OSC 8 link");
+      assert(!s.vt.grid[rowOf(s, "after")].some((cell) => cell.link), "hyperlink leaked into plain text");
+    }, 84, 30, hyperlinkEnv);
+
+    await live("batch6.markdown.only-link-text-uses-osc8 [#25886]", async (s) => {
+      const url = "https://example.com";
+      await markdownTurn(s, "before [link](" + url + ") after");
+      assert(linkedCells(s, "before link after", url) === "link", "plain prefix or suffix inherited OSC 8");
+      const raw = s.vt.rawLog;
+      assert(raw.includes("\x1b]8;;" + url + "\x1b\\") && raw.includes("\x1b]8;;\x1b\\"), "missing OSC 8 open or close");
+    }, 84, 28, hyperlinkEnv);
+
+    await live("batch6.viewport.alt-wheel-scrolls-five-lines [#25709]", async (s) => {
+      await markdownTurn(s, wheelHistory);
+      await s.waitForText("VIEW_74");
+      await s.write(sgrMouse(72, 8, 8));
+      await s.waitForText("↑ 5 lines");
+      await s.waitForNoText("VIEW_74");
+    }, 84, 26, (env) => {
+      writeFileSync(join(env.agentDir, "settings.json"), JSON.stringify({ theme: "dark", fullscreenWheelScrollLines: 1 }));
+    });
+
+    for (const [name, input, cells] of [
+      ["batch6.width.partial-and-complete-flag-pair [#25880]", ["🇨", "🇨🇳"], [2, 2]],
+      ["batch6.width.all-regional-indicator-singletons [#25450]",
+        Array.from({ length: 26 }, (_, i) => String.fromCodePoint(0x1f1e6 + i)), Array(26).fill(2)],
+      ["batch6.width.representative-flag-pairs [#25451]", ["🇯🇵", "🇺🇸", "🇱🇹", "🇨🇳", "🇩🇪", "🇫🇷"], [2, 2, 2, 2, 2, 2]],
+      ["batch6.width.streaming-emoji-intermediates [#25452]", ["👍", "👍🏻", "✅", "⚡", "⚡️", "👨", "👨‍💻", "🏳️‍🌈"],
+        [2, 2, 2, 2, 2, 2, 2, 2]],
+      ["batch6.width.complex-graphemes-between-box-drawing [#25836]", ["│́│", "─ा", "│日本│", "│👩‍💻│", "│❤️│", "café é →"],
+        [2, 2, 6, 4, 4, 8]],
+    ] as const) {
+      await live(name, async (s) => {
+        for (const [i, value] of input.entries()) {
+          await s.write(value + "x");
+          await draft(s, value + "x", 4 + cells[i]);
+          await s.write(KEY.CTRL_C);
+          await draft(s, "", 3);
+        }
+        assert(mock.requests.length === 0, "width probe submitted before Enter");
+      }, 90, 30);
+    }
+
+    await live("batch6.mouse.positions-single-line-caret-on-press [#25328]", async (s) => {
+      await openSelector(s, "/model", "Model Selector");
+      await s.write("mock");
+      await s.waitForText("> mock");
+      const y = rowOf(s, "> mock");
+      const x = s.vt.lines()[y].indexOf("mock") + 1;
+      await s.write(sgrMouse(0, x, y));
+      await s.waitForPredicate(() => s.vt.cy === y && s.vt.cx === x, "mouse press repositioned the search caret");
+      await s.write("x");
+      await s.waitForText("> mxock");
+      assert(mock.requests.length === 0, "search field sent an agent prompt");
+    });
+
+    await live("batch6.mouse.selects-and-activates-selector-row [#25329]", async (s) => {
+      await modelRows(s);
+      await clickRow(s, "mock-fast [local]");
+      await s.waitForNoText("── Model Selector ─");
+      await s.waitForText("Switched model to local/mock-fast");
+      await exactPromptAfterTyping(s, "Verify clicked model");
+      assert(mock.requests[0].model === "mock-fast", "clicked row changed to a different model");
+    });
+
+    await live("batch6.settings.page-keys-advance-and-return-by-one-page [case-25467]", async (s) => {
+      await openSelector(s, "/settings", "Settings");
+      const choices = () => {
+        const lines = s.vt.lines();
+        const top = rowOf(s, "── Settings ─");
+        const from = lines.findIndex((row, i) => i > top && /^  →/.test(row));
+        assert(from > top, "no settings selection");
+        return lines[from].trim();
+      };
+      const first = choices();
+      await s.write(KEY.PGDN);
+      await s.waitForPredicate(() => choices() !== first, "Page Down moved the selected setting");
+      const second = choices();
+      await s.write(KEY.PGDN);
+      await s.waitForPredicate(() => choices() !== second, "second Page Down moved the selected setting");
+      await s.write(KEY.PGUP);
+      await s.waitForPredicate(() => choices() === second, "Page Up restored the prior page selection");
+    }, 90, 18);
+
+    await live("batch6.viewport.wheel-runtime-setting-controls-normal-and-alt-distance [#25715]", async (s) => {
+      await markdownTurn(s, wheelHistory);
+      await s.write(sgrMouse(64, 8, 8));
+      await s.waitForText("↑ 3 lines");
+      await s.write("\x1b[1;5F");
+      await s.waitForText("VIEW_74");
+      await openSelector(s, "/settings", "Settings");
+      await s.write("Fullscreen wheel scrolling");
+      await s.waitForText("Fullscreen wheel scrolling  3");
+      await s.write(KEY.ENTER);
+      await s.waitForText("Fullscreen wheel scrolling  5");
+      await s.write(KEY.ESC);
+      await s.waitForNoText("── Settings ─");
+      await s.write(sgrMouse(64, 8, 8));
+      await s.waitForText("↑ 5 lines");
+      await s.write(sgrMouse(65, 8, 8));
+      await s.waitForText("VIEW_74");
+      await s.write(sgrMouse(72, 8, 8));
+      await s.waitForText("↑ 25 lines");
+    });
+
+    await live("batch6.viewport.fixed-wheel-step-regardless-of-timing [#25837]", async (s) => {
+      await markdownTurn(s, wheelHistory);
+      await s.write(sgrMouse(64, 8, 8).repeat(3));
+      await s.waitForText("↑ 9 lines");
+      await sleep(250);
+      await s.write(sgrMouse(64, 8, 8));
+      await s.waitForText("↑ 12 lines");
+    });
+
+    await live("batch6.viewport.fixed-scroll-anchor-survives-stream-append [#25700]", async (s) => {
+      const resume = Promise.withResolvers<void>();
+      mock.pushTurn({
+        chunks: [wheelHistory, "\nVIEW_75\nVIEW_76"],
+        beforeChunk: (index) => index === 1 ? resume.promise : Promise.resolve(),
+      });
+      try {
+        await exactPromptAfterTyping(s, "Stream after I scroll");
+        await s.waitForText("VIEW_74");
+        await s.write(sgrMouse(64, 8, 8));
+        await s.waitForText("↑ 3 lines");
+        const visible = () => s.vt.lines().flatMap((line) => line.match(/VIEW_\d+/g) ?? []);
+        const before = visible();
+        assert(before.length > 2 && !before.includes("VIEW_74"), "wheel did not move the transcript");
+        resume.resolve();
+        await s.waitForText("↑55");
+        assert(visible().join() === before.join(), "stream updates moved the manually positioned viewport");
+        await s.write("\x1b[1;5F");
+        await s.waitForText("VIEW_76");
+      } finally {
+        resume.resolve();
+      }
+    }, 84, 26);
+
+    await live("batch6.render.style-resets-before-plain-row [#25807]", async (s) => {
+      await assertMarkdownRows(s, "*Italic*\n\nPlain", ["Italic", "", "Plain"]);
+      assert(cellAt(s, "Italic").italic && !cellAt(s, "Plain").italic, "italic style leaked to the following row");
+    });
+
+    await live("batch6.render.shrinking-editor-clears-former-rows [#25802]", async (s) => {
+      const rows = ["Line 0", "Line 1", "Line 2", "Line 3", "Line 4", "Line 5"];
+      await s.write(paste(rows.join("\n")));
+      await editorRowsAre(s, rows);
+      await s.write(KEY.HOME + KEY.BS + KEY.CTRL_K + KEY.HOME + KEY.BS + KEY.CTRL_K +
+        KEY.HOME + KEY.BS + KEY.CTRL_K + KEY.HOME + KEY.BS + KEY.CTRL_K);
+      await editorRowsAre(s, rows.slice(0, 2));
+      assert(rows.slice(2).every((line) => !s.vt.screenText().includes(line)), "removed input rows left visible text");
+    });
+
+    await live("batch6.render.redraw-after-clearing-to-empty-and-typing-again [#25811]", async (s) => {
+      await s.write("Composer before clear");
+      await draft(s, "Composer before clear");
+      await s.write(KEY.CTRL_C);
+      await draft(s, "");
+      await s.waitForNoText("Composer before clear");
+      await s.write("Composer after clear");
+      await draft(s, "Composer after clear", 23);
+      await exactPrompt(s, "Composer after clear");
+    });
+
+    await live("batch6.viewport.page-navigation-keeps-four-rows-overlap [#25717]", async (s) => {
+      await markdownTurn(s, wheelHistory);
+      const visible = () => s.vt.lines().flatMap((line) => line.match(/VIEW_\d+/g) ?? []);
+      const end = visible();
+      await s.write(KEY.PGUP);
+      await s.waitForNoText("VIEW_74");
+      const previous = visible();
+      assert(previous.filter((line) => end.includes(line)).length === 4, "Page Up did not retain four transcript rows");
+      await s.write(KEY.PGDN);
+      await s.waitForText("VIEW_74");
+      assert(visible().join() === end.join(), "Page Down did not restore the starting viewport");
+    }, 84, 26);
+
+    await live("batch6.complete.exact-model-argument-wins-on-enter [#24961]", async (s) => {
+      await s.write("/model local/mock-fast");
+      await selected(s, "local/mock-fast");
+      await s.write(KEY.ENTER);
+      await draft(s, "/model local/mock-fast");
+      assert(mock.requests.length === 0, "accepting the exact model argument sent a prompt");
+      await s.write(KEY.ENTER);
+      await s.waitForText("Switched model to local/mock-fast");
+    });
+
+    await live("batch6.keys.dvorak-latin-codepoint-wins-over-base-layout [#25155]", async (s) => {
+      await s.write("hello world" + KEY.HOME + KEY.RIGHT.repeat(6) + "\x1b[107::118;5u");
+      await draft(s, "hello", 9);
+      await s.write("again");
+      await exactPrompt(s, "hello again");
+    });
+
+    await live("batch6.keys.kitty-keypad-digits-symbols-and-navigation [#25109]", async (s) => {
+      const keypad = (code: number) => "\x1b[" + code + "u";
+      await s.write("abc" + keypad(57423) + keypad(57399) + keypad(57400) + keypad(57410) + keypad(57424) +
+        keypad(57409) + keypad(57413) + keypad(57416));
+      await draft(s, "01/abc.+,", 12);
+      await s.write(keypad(57417) + keypad(57426) + keypad(57418));
+      await draft(s, "01/abc.+", 11);
+      await exactPrompt(s, "01/abc.+");
+    });
+
+    await live("batch6.input.canceled-terminal-replies-keep-following-input [case-25495]", async (s) => {
+      for (const [i, cancel] of ["\x18", "\x1a"].entries()) {
+        await s.write("\x1b]11;rgb:0000" + cancel + "x");
+        await draft(s, "x".repeat(i + 1), i + 4);
+      }
+      await exactPrompt(s, "xx");
+    });
+
+    await live("batch6.mouse.split-sgr-report-activates-only-when-complete [#25518]", async (s) => {
+      await openSelector(s, "/model", "Model Selector");
+      await s.write("mock");
+      await s.waitForText("> mock");
+      const y = rowOf(s, "> mock");
+      const x = s.vt.lines()[y].indexOf("mock") + 1;
+      const report = sgrMouse(0, x, y);
+      const end = s.vt.cx;
+      for (const fragment of [report.slice(0, 4), report.slice(4, -1)]) {
+        await s.write(fragment);
+        await sleep(15);
+        assert(s.vt.cx === end && s.vt.cy === y, "incomplete SGR report moved the search caret");
+      }
+      await s.write(report.slice(-1));
+      await s.waitForPredicate(() => s.vt.cx === x && s.vt.cy === y, "completed mouse report set the caret");
+      await s.write("x");
+      await s.waitForText("> mxock");
+    });
+
+    await live("batch6.mouse.nested-search-keeps-selector-focus [#25333]", async (s) => {
+      await openSelector(s, "/model", "Model Selector");
+      await s.write("moc");
+      await s.waitForText("> moc");
+      const y = rowOf(s, "> moc");
+      const x = s.vt.lines()[y].indexOf("moc") + 3;
+      await s.write(sgrMouse(0, x, y) + sgrMouse(0, x, y, true) + "k");
+      await s.waitForText("> mock");
+      await s.write(KEY.ESC);
+      await s.waitForNoText("── Model Selector ─");
+      await draft(s, "");
+      assert(mock.requests.length === 0, "nested search forwarded input to the model");
+    });
+
+    await live("batch6.mouse.settings-list-refocuses-after-theme-click [#25334]", async (s, env) => {
+      await openSelector(s, "/settings", "Settings");
+      await s.write("theme" + KEY.ENTER);
+      await s.waitForText("── Theme Selector ─");
+      await clickRow(s, "light");
+      await s.waitForNoText("── Theme Selector ─");
+      await s.waitForText("── Settings ─");
+      const settings = JSON.parse(readFileSync(join(env.agentDir, "settings.json"), "utf8"));
+      assert(settings.theme === "light", "theme click did not persist the selected row");
+      await s.write(KEY.ESC);
+      await s.waitForNoText("── Settings ─");
+      await draft(s, "");
+    });
+
+    await live("batch6.footer.does-not-abbreviate-home-prefix-sibling [#19715]", async (s, env) => {
+      const footer = s.vt.lines().at(-2);
+      assert(footer?.trimStart().startsWith(env.cwd + " (tui-test)"), "sibling of HOME was shown as a home descendant");
+    }, 100, 32, (env) => {
+      const adjacent = env.home + "2";
+      mkdirSync(join(adjacent, ".git"), { recursive: true });
+      writeFileSync(join(adjacent, ".git", "HEAD"), "ref: refs/heads/tui-test\n");
+      env.cwd = adjacent;
+    });
+
+    await live("batch6.footer.long-wide-session-name-stays-in-footer [#19717]", async (s) => {
+      const session = "한글".repeat(30);
+      await s.write("/name " + session + KEY.ENTER);
+      await s.waitForIdlePrompt();
+      await s.waitForPredicate(() => s.vt.lines().at(-2)?.includes("• 한글") ?? false, "wide name appeared in footer");
+      assert(s.vt.lines().at(-1)?.includes("local/mock-model"), "wide name spilled into the model stats row");
+    }, 93, 34);
+
+    await live("batch6.status.truncates-working-message-on-utf8-boundary [#25442]", async (s) => {
+      const parts = Array.from({ length: 5 }, () => "é".repeat(400));
+      await s.write(paste("/name " + parts[0]) + paste(parts[1]) + paste(parts[2]) + KEY.ENTER);
+      await s.waitForText("Session name set to:");
+      await s.waitForIdlePrompt();
+      const finished = Promise.withResolvers<void>();
+      mock.pushTurn({ chunks: ["Named response"], beforeChunk: () => finished.promise });
+      try {
+        await exactPromptAfterTyping(s, "Start a turn with a wide name");
+        const offset = "\x1b]7501;state=working:app=pi:msg=";
+        await s.waitForPredicate(() => s.vt.rawLog.includes(offset), "working status with a message");
+        const status = s.vt.rawLog.slice(s.vt.rawLog.lastIndexOf(offset));
+        const encoded = status.slice(offset.length).split("\x1b\\", 1)[0];
+        assert(Buffer.from(encoded, "base64").toString("utf8") === "é".repeat(1024), "status cut through a character or used the wrong limit");
+        assert(offset.length + encoded.length + 2 <= 4096, "status exceeded the terminal sequence limit");
+      } finally {
+        finished.resolve();
+      }
+      await s.waitForText("Named response");
+    }, 90, 36, (env) => { env.env.PI_PROGRAM_STATUS = "1"; });
+
+    await live("batch6.render.shrink-to-one-editor-row-clears-removed-content [#25803]", async (s) => {
+      await s.write(paste("Only line\nLine 1\nLine 2\nLine 3"));
+      await editorRowsAre(s, ["Only line", "Line 1", "Line 2", "Line 3"]);
+      await s.write((KEY.HOME + KEY.BS + KEY.CTRL_K).repeat(3));
+      await editorRowsAre(s, ["Only line"]);
+      assert(!s.vt.lines().some((line) => /Line [123]/.test(line)), "single-line editor left stale rows");
+      await exactPrompt(s, "Only line");
+    });
+
+    await live("batch6.render.shrink-to-empty-editor-clears-removed-content [#25804]", async (s) => {
+      await s.write(paste("Line 0\nLine 1\nLine 2"));
+      await editorRowsAre(s, ["Line 0", "Line 1", "Line 2"]);
+      await s.write(KEY.CTRL_C);
+      await draft(s, "", 3);
+      assert(!s.vt.lines().some((line) => /Line [012]/.test(line)), "empty editor left stale rows");
+    });
 
   } finally {
     mock.stop();

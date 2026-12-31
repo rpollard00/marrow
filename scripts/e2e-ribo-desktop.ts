@@ -11,7 +11,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import {
   copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync,
-  renameSync, rmSync, statSync, writeFileSync,
+  renameSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { createConnection, createServer, type Socket } from "node:net";
 import { join, resolve } from "node:path";
@@ -49,9 +49,11 @@ class Running {
   stderr = "";
   private spawnError?: Error;
 
-  constructor(readonly label: string, argv: string[], env: NodeJS.ProcessEnv, cwd: string) {
+  constructor(readonly label: string, argv: string[], env: NodeJS.ProcessEnv, cwd: string,
+    input: "ignore" | "pipe" = "ignore",
+  ) {
     this.proc = spawn(argv[0], argv.slice(1), {
-      cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"],
+      cwd, env, detached: true, stdio: [input, "pipe", "pipe"],
     });
     this.proc.stdout.on("data", chunk => { this.stdout += chunk.toString(); });
     this.proc.stderr.on("data", chunk => { this.stderr += chunk.toString(); });
@@ -301,12 +303,12 @@ async function main() {
       compositor: () => Promise<NodeJS.ProcessEnv>;
       daemon: (dataDir: string) => Promise<Running>;
       command: (args: string[], env: NodeJS.ProcessEnv) => Promise<Running>;
-      start: (args: string[], env: NodeJS.ProcessEnv) => Running;
+      start: (args: string[], env: NodeJS.ProcessEnv, input?: "pipe") => Running;
     }) => Promise<void>) {
       const dir = mkdtempSync(join(root, "t-"));
       const children: Running[] = [];
-      const start = (argv: string[], env: NodeJS.ProcessEnv) => {
-        const child = new Running(argv.slice(0, 3).join(" "), argv, env, dir);
+      const start = (argv: string[], env: NodeJS.ProcessEnv, input?: "pipe") => {
+        const child = new Running(argv.slice(0, 3).join(" "), argv, env, dir, input);
         children.push(child);
         return child;
       };
@@ -345,6 +347,13 @@ async function main() {
               /xdg_surface[#@]\d+\.ack_configure\(/.test(child.stderr) &&
               !!
               /wl_surface[#@]\d+\.attach\(wl_buffer[#@]/.test(child.stderr), child);
+            // The first submitted buffer can precede the host event loop and
+            // its shutdown handlers. Tests may signal the window immediately.
+            await waitFor("desktop shutdown handlers", () => {
+              const caught = /^SigCgt:\s+([0-9a-f]+)$/m.exec(readFileSync(`/proc/${child.pid}/status`, "utf8"));
+              const shutdownSignals = 0x4002n; // SIGTERM and SIGINT
+              return caught !== null && (BigInt(`0x${caught[1]}`) & shutdownSignals) === shutdownSignals;
+            }, child);
             const socket = desktopSocket(desktopEnv, id);
             ok(isSocket(socket), `Missing desktop control socket ${socket}`);
             return child;
@@ -663,13 +672,15 @@ function record(message) {
   fetch(url, { mode: "no-cors" }).catch(() => {});
 }
 addEventListener("pi-host", ({ detail }) => {
-  // Sample after the upstream fixture applies values or changes the address.
-  setTimeout(() => {
+  const sample = () => {
     record({ ...detail, kind: "host:" + detail.kind });
     if (detail.kind === "navigate" && detail.key === "/stand-in.html?replace-document") {
       location.replace("/stand-in.html?second-document");
     }
-  });
+  };
+  // A same-document push can report its address before WPE commits history.length.
+  if (detail.kind === "navigate") requestAnimationFrame(() => requestAnimationFrame(sample));
+  else setTimeout(sample);
 });
 ` + instrumented);
         copyFileSync(join(source, "stand-in.html"), join(fixture, "stand-in.html"));
@@ -1113,8 +1124,15 @@ ${script}
         async function move(route: string) {
           const after = Math.max(...events.map(e => e.order));
           await forward(ctx, deepLink(route));
-          return expect(`page report for ${route}`, e => e.document === ready.document &&
-            e.order > after && e.message.kind === "route" && e.message.key === route);
+          const forThisMove = (e: LiveEvent) =>
+            e.document === ready.document && e.order > after && e.message.key === route;
+          // WPE can post Route synchronously inside the host's navigate listener.
+          // Wait for both observations before callers inspect the message log.
+          const [arrival] = await Promise.all([
+            expect(`page report for ${route}`, e => forThisMove(e) && e.message.kind === "route"),
+            expect(`host navigation for ${route}`, e => forThisMove(e) && e.message.kind === "host:navigate"),
+          ]);
+          return arrival;
         }
         await check({ desktop, display, events, ready, expect, key, move });
         await desktop.signalAndExpectExit("SIGTERM");
@@ -2323,6 +2341,1568 @@ addEventListener("keydown", e => {
       }, desktop);
       await desktop.signalAndExpectExit("SIGTERM");
       await stopDaemon(ctx, dataDir, server);
+    });
+
+    // Mega-Batch 5: live daemon replacement and desktop shell behavior.
+    async function liveNative(ctx: DesktopCase) {
+      const dataDir = defaultDir(ctx.env);
+      const socket = join(dataDir, "chord.sock");
+      const server = await ctx.daemon(dataDir);
+      const display = await ctx.compositor();
+      const desktop = await ctx.launch(["--dir", dataDir, "--ui", "native", "--url", deepLink(homeWorkspace)], display);
+      await waitFor("native desktop accepted by ribod", () => daemonHasChordClient(server, socket), desktop);
+      return { dataDir, socket, server, display, desktop };
+    }
+
+    async function desktopFrame(ctx: DesktopCase, desktop: Running, display: NodeJS.ProcessEnv,
+      name: string, x: number, y: number, width: number, height: number) {
+      desktop.assertRunning();
+      const path = join(ctx.dir, name + ".ppm");
+      await ctx.command(["grim", "-t", "ppm", "-g", `${x},${y} ${width}x${height}`, path], display);
+      const header = Buffer.from(`P6\n${width} ${height}\n255\n`);
+      const frame = readFileSync(path);
+      deepStrictEqual(frame.subarray(0, header.length), header);
+      equal(frame.length, header.length + width * height * 3);
+      return frame.subarray(header.length);
+    }
+
+    await run("the same native Wayland window automatically rebinds to a replacement ribod", async ctx => {
+      const { desktop, display, server, dataDir, socket } = await liveNative(ctx);
+      const pid = desktop.pid;
+      const surface = /get_toplevel\(new id xdg_toplevel[#@](\d+)\)/;
+      const toplevel = desktop.stderr.match(surface)?.[1];
+      ok(toplevel);
+      await stopDaemon(ctx, dataDir, server);
+      ok(isSocket(desktopSocket(display)));
+      await resize(ctx, display, desktop, 1080, 680);
+      const next = await ctx.daemon(dataDir);
+      ok(next.pid !== server.pid);
+      await waitFor("the replacement ribod accepted the existing native window", () =>
+        daemonHasChordClient(next, socket), desktop);
+      await resize(ctx, display, desktop, 1024, 640);
+      equal(desktop.pid, pid);
+      equal(desktop.stderr.split("get_toplevel(new id ").length, 2);
+      const destroyed = new RegExp(`xdg_toplevel[#@]${toplevel}\\.destroy\\(`);
+      ok(!destroyed.test(desktop.stderr));
+      await desktop.signalAndExpectExit("SIGTERM");
+      await waitFor("replacement ribod released the window's connection", () =>
+        !daemonHasChordClient(next, socket), next);
+      await stopDaemon(ctx, dataDir, next);
+    });
+
+    await run("a native window connects when the selected Pi first starts", async ctx => {
+      // Use a standalone copy so the window can reach its waiting state before ribod is started.
+      const bin = join(ctx.dir, "ribo");
+      copyFileSync(ribo, bin);
+      const dataDir = defaultDir(ctx.env);
+      const display = await ctx.compositor();
+      const desktop = ctx.start([bin, "--no-update-check", "--dir", dataDir, "--ui", "native",
+        "--url", deepLink(homeWorkspace)], display);
+      await waitFor("native window registers before its Pi starts", () => isSocket(desktopSocket(display)), desktop);
+      await resize(ctx, display, desktop, 1050, 670);
+      noDaemonSockets(dataDir);
+      const server = await ctx.daemon(dataDir);
+      await waitFor("late native client attached", () =>
+        daemonHasChordClient(server, join(dataDir, "chord.sock")), desktop);
+      await resize(ctx, display, desktop, 1000, 640);
+      await desktop.signalAndExpectExit("SIGTERM");
+      await stopDaemon(ctx, dataDir, server);
+    });
+
+    await run("a native window regains its Chord connection after abrupt daemon loss", async ctx => {
+      const { desktop, display, server, dataDir, socket } = await liveNative(ctx);
+      ok(server.proc.kill("SIGKILL"));
+      await within(server.exited, exitMs, "abrupt ribod exit");
+      equal(server.proc.signalCode, "SIGKILL");
+      ok(isSocket(socket), "the abruptly stopped daemon leaves its published socket");
+      await resize(ctx, display, desktop, 1040, 660);
+      const next = await ctx.daemon(dataDir);
+      await waitFor("automatic reconnect after stale socket recovery", () =>
+        daemonHasChordClient(next, socket), desktop);
+      await desktop.signalAndExpectExit("SIGTERM");
+      await stopDaemon(ctx, dataDir, next);
+    });
+
+    async function modalArrival(ctx: DesktopCase, address: string, canonical: string) {
+      await withLivePage(ctx, async ({ ready, expect, events }) => {
+        await forward(ctx, deepLink(address));
+        const host = await expect("host's canonical modal address", e => e.message.kind === "host:navigate");
+        const route = await expect("page reaches that canonical address", e =>
+          e.message.kind === "route" && e.order > ready.order);
+        for (const event of [host, route]) {
+          equal(event.document, ready.document);
+          equal(event.message.key, canonical);
+          equal(event.message.entry, "push");
+        }
+        equal(route.href, canonical);
+        equal(route.history, ready.history + 1);
+        equal(events.filter(e => e.message.kind === "ready").length, 1);
+      });
+    }
+
+    await run("the live bridge moves the modal field after the page query", async ctx => {
+      await modalArrival(ctx, "/?modal=me/profile&tab=1", "/?tab=1&modal=me/profile");
+    });
+
+    await run("modal normalization keeps the first modal and preserves repeated page fields", async ctx => {
+      await modalArrival(ctx, "/?modal=me/a%2Fb&tab=a+b&modal=ignored&tab=b", "/?tab=a+b&tab=b&modal=me/a%2Fb");
+    });
+
+    await run("a bare modal query survives as an empty named modal", async ctx => {
+      await modalArrival(ctx, "/?modal&tab=1", "/?tab=1&modal=");
+    });
+
+    await run("reordering modal and page fields replaces the current WPE history entry [#9381]", async ctx => {
+      await withLivePage(ctx, async ({ ready, move, expect, key }) => {
+        const original = await move("/?tab=1&modal=me");
+        const first = await expect("initial modal navigation delivered", e => e.message.kind === "host:navigate");
+        await forward(ctx, deepLink("/?modal=me&tab=1"));
+        const nav = await expect("normalized replace delivered to WPE", e =>
+          e.order > first.order && e.message.kind === "host:navigate");
+        equal(nav.message.key, original.href);
+        equal(nav.message.entry, "replace");
+        const same = await expect("page acknowledged the replace", e =>
+          e.order > original.order && e.message.kind === "route");
+        equal(same.document, ready.document);
+        equal(same.href, original.href);
+        equal(same.history, original.history);
+        await key("Left", "alt");
+        await expect("one Back returns to the address below the modal", e =>
+          e.order > same.order && e.message.kind === "route" && e.href === ready.href);
+      });
+    });
+
+    await run("choosing another modal over the same page creates a separate Back stop [#9382]", async ctx => {
+      await withLivePage(ctx, async ({ ready, move, expect, key }) => {
+        const first = await move("/?tab=1&modal=me/profile");
+        const next = await move("/?tab=1&modal=me/preferences");
+        equal(next.history, first.history + 1);
+        equal(next.message.entry, "push");
+        await key("Left", "alt");
+        const back = await expect("the original modal is restored by Back", e =>
+          e.order > next.order && e.message.kind === "route" && e.href === first.href);
+        equal(back.document, ready.document);
+        equal(back.message.entry, "replace");
+      });
+    });
+
+    await run("WebKit greets the replacement document on commit while its load is still pending", async ctx => {
+      const reply = Promise.withResolvers<Response>();
+      const events: { kind: string; visit: string; sequence?: number }[] = [];
+      let requested = false;
+      const resource = Bun.serve({
+        hostname: "127.0.0.1", port: 0,
+        fetch(request) {
+          const url = new URL(request.url);
+          if (url.pathname === "/image") {
+            requested = true;
+            return reply.promise;
+          }
+          const event = url.searchParams.get("event");
+          if (event) events.push(JSON.parse(event));
+          return new Response(null, { status: 204 });
+        },
+      });
+      try {
+        const dataDir = defaultDir(ctx.env);
+        const daemon = await ctx.daemon(dataDir);
+        const display = await ctx.compositor();
+        const source = join(repo, "fixtures/host-bridge");
+        const fixture = join(ctx.dir, "fixtures/host-bridge");
+        mkdirSync(fixture, { recursive: true });
+        const html = readFileSync(join(source, "stand-in.html"), "utf8");
+        const bridge = readFileSync(join(source, "stand-in.js"), "utf8");
+        const observed = bridge.replace("const send = (message) => channel.postMessage(message);",
+          "const send = (message) => { record(message); channel.postMessage(message); };");
+        ok(observed !== bridge);
+        writeFileSync(join(fixture, "stand-in.js"), observed);
+        const observe = `
+          const visit = location.search;
+          const endpoint = ${JSON.stringify(resource.url.href)};
+          let reports = Promise.resolve();
+          function record({ kind, sequence }) {
+            const url = new URL(endpoint);
+            url.searchParams.set("event", JSON.stringify({ kind, sequence, visit }));
+            reports = reports.then(() => fetch(url, { mode: "no-cors" })).catch(() => {});
+          }
+          addEventListener("pi-host", e => record({ ...e.detail, kind: "host:" + e.detail.kind }));
+          addEventListener("load", () => record({ kind: "load-finished" }));
+          if (visit === "?replacement") {
+            const image = new Image();
+            image.src = new URL("image", endpoint);
+            document.head.append(image);
+          }
+          addEventListener("keydown", e => {
+            if (e.key === "j") location.assign("/stand-in.html?replacement");
+          });
+        `;
+        writeFileSync(join(fixture, "stand-in.html"),
+          html.replace("<script", () => `<script>${observe}</script><script`));
+        const desktop = await ctx.launch(["--dir", dataDir, "--stand-in", "--shm"], display);
+        await waitFor("first document Ready", () => events.some(e => e.kind === "ready" && e.visit === ""), desktop);
+        await press(ctx, display, "j");
+        await waitFor("replacement document requests its slow image", () => requested, desktop);
+        const replacement = () => events.filter(e => e.visit === "?replacement");
+        await waitFor("replacement document Ready before its image finishes", () =>
+          replacement().some(e => e.kind === "ready"), desktop);
+        const visit = replacement();
+        const readyIndex = visit.findIndex(e => e.kind === "ready");
+        const prior = visit.slice(0, readyIndex);
+        ok(prior.some(e => e.kind === "host:hello"));
+        const lastValues = prior.findLast(e => e.kind === "host:values" || e.kind === "host:hello");
+        equal(visit[readyIndex].sequence, lastValues!.sequence);
+        ok(!replacement().some(e => e.kind === "load-finished"));
+        reply.resolve(new Response(null, { status: 204 }));
+        await waitFor("the replacement finishes after its image responds", () =>
+          replacement().some(e => e.kind === "load-finished"), desktop);
+        await desktop.signalAndExpectExit("SIGTERM");
+        await stopDaemon(ctx, dataDir, daemon);
+      } finally {
+        reply.resolve(new Response(null, { status: 204 }));
+        resource.stop(true);
+      }
+    });
+
+    await run("the page reports its route before acknowledging the host sequence [#2982]", async ctx => {
+      await withLivePage(ctx, async ({ ready, expect, events, display, desktop, key }) => {
+        const hello = await expect("host Hello for the current page", e => e.message.kind === "host:hello");
+        const route = await expect("initial route for the current page", e => e.message.kind === "route");
+        equal(ready.message.sequence, hello.message.sequence);
+        equal(route.document, ready.document);
+        ok(hello.order < ready.order && route.order < ready.order);
+        equal(route.message.entry, "replace");
+        await resize(ctx, display, desktop, 1000, 650);
+        const values = await expect("new values for this visit", e =>
+          e.message.kind === "host:values" && e.viewport === 1000);
+        await key("j");
+        const fence = await expect("page still receives input after values", e => e.message.kind === "values-fence");
+        ok(values.order < fence.order);
+        equal(events.filter(e => e.document === ready.document && e.order <= fence.order &&
+          e.message.kind === "ready").length, 1);
+      }, `addEventListener("keydown", e => { if (e.key === "j") observe({ kind: "values-fence" }); });`);
+    });
+
+    await run("initial WPE Hello applies each safe area before Ready [#2959]", async ctx => {
+      await withLivePage(ctx, async ({ ready, expect }) => {
+        const hello = await expect("host Hello with initial geometry", e => e.message.kind === "host:hello");
+        checkSafeAreaCSS({ ...hello, css: ready.css });
+        const { x, width } = hello.message.values!.titlebarArea;
+        ok(x >= 0 && width > 0 && x + width <= ready.viewport);
+      });
+    });
+
+    await run("a held Reload opens one new WebKit document and keeps Back available", async ctx => {
+      await withLivePage(ctx, async ({ ready, desktop, display, move, expect, events, key }) => {
+        const current = await move("/?settings=appearance");
+        await ctx.command(["wtype", "-M", "ctrl", "-P", "r", "-s", "850", "-p", "r", "-m", "ctrl"], display);
+        const reloaded = await expect("one reload at the current route", e =>
+          e.document !== ready.document && e.message.kind === "ready" && e.href === current.href);
+        await key("Left", "alt");
+        const back = await expect("Back in that same reload document", e =>
+          e.document === reloaded.document && e.message.kind === "route" && e.href === ready.href);
+        ok(back.order > reloaded.order);
+        equal(new Set(events.map(event => event.document)).size, 2);
+        await pageTitle(desktop, "Desktop parity fixture");
+      });
+    });
+
+    await run("a live WebKit modal arrival keeps the focused field and its draft [#803]", async ctx => {
+      await withLivePage(ctx, async ({ display, move, expect }) => {
+        await ctx.command(["wtype", "-s", "150", "draft before opening"], display);
+        await move("/?modal=me/profile");
+        await ctx.command(["wtype", "-s", "150", " and after"], display);
+        await expect("same input owns the edit across arrival", e =>
+          e.message.kind === "draft-text" && e.message.key === "draft before opening and after");
+      }, textInputScript);
+    });
+
+    const pageScrollProbe = `
+      addEventListener("DOMContentLoaded", () => {
+        document.body.style.minHeight = "2400px";
+        document.addEventListener("keydown", e => {
+          if (e.key === "j") scrollTo(0, 480);
+          if (e.key === "F2") observe({ kind: "scroll-position", title: String(scrollY) });
+        });
+      });
+    `;
+
+    async function expectScrolled(key: (key: string, ...mods: string[]) => Promise<void>,
+      expect: (label: string, predicate: (event: LiveEvent) => boolean) => Promise<LiveEvent>, after = 0) {
+      await key("F2");
+      const scroll = await expect("page scroll position", e => e.order > after && e.message.kind === "scroll-position");
+      equal(scroll.message.title, "480");
+      return scroll;
+    }
+
+    await run("opening a modal over a scrolled WPE page preserves its position [#813]", async ctx => {
+      await withLivePage(ctx, async ({ key, expect, move }) => {
+        await key("j");
+        await expectScrolled(key, expect);
+        const modal = await move("/?modal=me/profile");
+        await expectScrolled(key, expect, modal.order);
+      }, pageScrollProbe);
+    });
+
+    await run("browser Back from a modal preserves the underlying WPE page position [#814]", async ctx => {
+      await withLivePage(ctx, async ({ ready, key, expect, move }) => {
+        await key("j");
+        await expectScrolled(key, expect);
+        const modal = await move("/?modal=me/profile");
+        await key("k");
+        const back = await expect("browser traversal closed the modal", e =>
+          e.order > modal.order && e.message.kind === "route" && e.href === ready.href);
+        equal(back.document, modal.document);
+        await expectScrolled(key, expect, back.order);
+      }, pageScrollProbe + `addEventListener("keydown", e => { if (e.key === "k") history.back(); });`);
+    });
+
+    await run("a native settings panel can reopen after Escape and leave the saved zoom intact", async ctx => {
+      await nativePrefs(ctx, { text_scale: "compact" }, async ({ desktop, display, key, read }) => {
+        const row = (label: string, check: (pixels: Buffer) => boolean) =>
+          waitForRow(ctx, desktop, display, label, 550, 260, 180, check);
+        const clear = await row("workspace without settings", () => true);
+        for (const visit of ["first", "second"]) {
+          await key("semicolon", "ctrl");
+          const open = await row(visit + " live settings visit", pixels => !pixels.equals(clear));
+          await key("Escape");
+          await row("settings dismissed", pixels => !pixels.equals(open));
+          equal(read().text_scale, "compact");
+        }
+      });
+    });
+
+    await run("the Wayland shortcut for reducing text size persists from a Files tab", async ctx => {
+      await nativePrefs(ctx, { text_scale: "default" }, async ({ desktop, display, key, read }) => {
+        await palette(ctx, display, "Open Files");
+        await key("minus", "ctrl");
+        await waitFor("compact text preference while Files has focus", () => read().text_scale === "compact", desktop);
+      });
+    });
+
+    await run("native sidebar collapse remains operable after the live output is resized", async ctx => {
+      await nativePrefs(ctx, { sidebar_width_pt: 272 }, async ({ desktop, display, key }) => {
+        await resize(ctx, display, desktop, 970, 650);
+        const rail = (label: string, check: (pixels: Buffer) => boolean) =>
+          waitForRow(ctx, desktop, display, label, 132, 518, 100, check);
+        const expanded = await rail("expanded rail", () => true);
+        await key("b", "ctrl");
+        const collapsed = await rail("collapsed rail", pixels => !pixels.equals(expanded));
+        await key("b", "ctrl");
+        await rail("expanded rail restored without reopening the surface", pixels =>
+          pixels.equals(expanded) && !pixels.equals(collapsed));
+      });
+    });
+
+    await run("Wayland keyboard cancellation restores editing after a WPE dialog", async ctx => {
+      await withLivePage(ctx, async ({ display, key, expect }) => {
+        await ctx.command(["wtype", "-s", "150", "before"], display);
+        await key("F3");
+        await key("Escape");
+        const answer = await expect("the original field regains control after the prompt", e =>
+          e.message.kind === "focus-after-prompt");
+        equal(answer.message.title, "draft");
+        await ctx.command(["wtype", "-s", "150", " after"], display);
+        await expect("keystrokes reach the restored field", e =>
+          e.message.kind === "draft-text" && e.message.key === "before after");
+      }, textInputScript + `
+        addEventListener("keydown", e => {
+          if (e.key !== "F3") return;
+          prompt("Edit the label", "unchanged");
+          observe({ kind: "focus-after-prompt", title: document.activeElement.id });
+        });
+      `);
+    });
+
+    await run("a WebKit download can be read back from the isolated Downloads directory after Quit", async ctx => {
+      await withLivePage(ctx, async ({ desktop, key }) => {
+        await key("j");
+        await expectDownload(ctx, desktop, "quit-export.txt");
+      }, downloadScript("quit-export.txt"));
+      equal(readFileSync(join(ctx.env.HOME!, "Downloads/quit-export.txt"), "utf8"), exportText);
+    });
+
+    await run("downloads stay available in the native toolbar after same-document navigation", async ctx => {
+      await withLivePage(ctx, async ({ desktop, key, ready, move, expect, display }) => {
+        await key("j");
+        await expectDownload(ctx, desktop, "tab-export.txt");
+        const { message } = await expect("downloads toolbar region", e => e.message.kind === "host:values" &&
+          e.message.values!.regions.some(region => region.id === "downloads"));
+        const route = await move("/?tab=after-download");
+        equal(route.document, ready.document);
+        const region = message.values!.regions.find(region => region.id === "downloads")!;
+        const x = Math.min(region.x - 95, route.viewport - 140);
+        const row = (label: string, check: (pixels: Buffer) => boolean) =>
+          waitForRow(ctx, desktop, display, label, x, 106, 130, check);
+        const before = await row("popover closed at the destination", () => true);
+        await key("l", "ctrl", "alt");
+        const after = await row("downloads popover opened in the same window", pixels => !pixels.equals(before));
+        await key("Escape");
+        await row("dismissed downloads return to the current page", pixels =>
+          pixels.equals(before) && !pixels.equals(after));
+      }, downloadScript("tab-export.txt"));
+    });
+
+    await run("a same-origin HTTP file download leaves the current WPE document open", async ctx => {
+      const name = "from-ribod.txt";
+      const webDir = join(ctx.dir, "web");
+      mkdirSync(webDir);
+      writeFileSync(join(webDir, name), exportText);
+      await withLivePage(ctx, async ({ desktop, key, ready, move }) => {
+        await key("j");
+        await expectDownload(ctx, desktop, name);
+        const after = await move("/?export=complete");
+        equal(after.document, ready.document);
+      }, `addEventListener("keydown", e => {
+        if (e.key !== "j") return;
+        const anchor = document.createElement("a");
+        anchor.href = "/from-ribod.txt";
+        anchor.download = "from-ribod.txt";
+        document.body.append(anchor);
+        anchor.click();
+        anchor.remove();
+      });`);
+    });
+
+    await run("a forwarded shell link keeps the window on its connected Pi origin [#11749]", async ctx => {
+      await withLivePage(ctx, async ({ ready, expect, move, events, key }) => {
+        await forward(ctx, deepLink("//example.invalid/sign-in"));
+        const route = await move("/?settings=profile");
+        await key("j");
+        const origin = await expect("origin of the active document", e => e.message.kind === "current-origin");
+        match(origin.message.title!, /^http:\/\/127\.0\.0\.1:\d+$/);
+        equal(origin.document, ready.document);
+        equal(route.document, ready.document);
+        equal(events.filter(e => e.message.kind === "host:navigate").length, 1);
+      }, `addEventListener("keydown", e => {
+        if (e.key === "j") observe({ kind: "current-origin", title: location.origin });
+      });`);
+    });
+
+    await run("a WPE page-owned route publishes its Unicode title to the Wayland toplevel", async ctx => {
+      await withLivePage(ctx, async ({ desktop, ready, key, expect }) => {
+        await key("j");
+        const report = await expect("updated route with its Unicode title", e =>
+          e.message.kind === "route" && e.message.title === "Review café" && e.href === "/?view=review");
+        equal(report.document, ready.document);
+        equal(report.message.entry, "replace");
+        equal(report.history, ready.history);
+        await pageTitle(desktop, "Review café");
+      }, `addEventListener("keydown", e => {
+        if (e.key !== "j") return;
+        document.title = "Review café";
+        history.replaceState(history.state, "", "/?view=review");
+      });`);
+    });
+
+    await run("a temporary Wayland fullscreen transition preserves the browser entry count", async ctx => {
+      await withLivePage(ctx, async ({ desktop, ready, move, key, expect }) => {
+        const page = await move("/?settings=fullscreen");
+        for (const request of [".set_fullscreen(", ".unset_fullscreen("]) {
+          const after = desktop.stderr.length;
+          await key("F11");
+          await waitFor(request, () => desktop.stderr.slice(after).includes(request), desktop);
+        }
+        await key("j");
+        const current = await expect("unchanged page after exiting fullscreen", e => e.message.kind === "window-state");
+        equal(current.document, ready.document);
+        equal(current.href, page.href);
+        equal(current.history, page.history);
+      }, `addEventListener("keydown", e => { if (e.key === "j") observe({ kind: "window-state" }); });`);
+    });
+
+    await run("a WPE editor keeps unsubmitted text across a live Wayland resize", async ctx => {
+      await withLivePage(ctx, async ({ desktop, display, ready, expect }) => {
+        await ctx.command(["wtype", "-s", "150", "draft before resize"], display);
+        const first = await expect("editor receives initial text", e =>
+          e.message.kind === "draft-text" && e.message.key === "draft before resize");
+        await resize(ctx, display, desktop, 1010, 665);
+        await expect("WPE receives new width", e => e.order > first.order && e.viewport === 1010);
+        await ctx.command(["wtype", "-s", "150", " and after"], display);
+        const edit = await expect("draft continues in the same field", e =>
+          e.message.kind === "draft-text" && e.message.key === "draft before resize and after");
+        equal(edit.document, ready.document);
+      }, textInputScript);
+    });
+
+    await run("native workspace tabs keep the same selected mark through a Wayland resize", async ctx => {
+      await nativePrefs(ctx, { theme: "dark" }, async ({ desktop, display }) => {
+        const blueMark = (row: Buffer) => {
+          const [red, , blue] = pixel(row, 90);
+          return blue > 170 && blue - red > 50;
+        };
+        await palette(ctx, display, "Open Files");
+        const before = await waitForRow(ctx, desktop, display, "Files tab selected", 260, 48, 220, blueMark);
+        await resize(ctx, display, desktop, 1040, 680);
+        const after = await waitForRow(ctx, desktop, display, "Files tab still selected", 260, 48, 220, blueMark);
+        deepStrictEqual(pixel(before, 90), pixel(after, 90));
+      });
+    });
+
+    await run("Escape restores a native Files tab's active underline after the command menu", async ctx => {
+      await nativePrefs(ctx, { theme: "dark" }, async ({ desktop, display, key }) => {
+        await palette(ctx, display, "Open Files");
+        const row = (label: string, check: (line: Buffer) => boolean) =>
+          waitForRow(ctx, desktop, display, label, 260, 48, 210, check);
+        const selected = await row("Files active", line => {
+          const [red, , blue] = pixel(line, 90);
+          return blue > 170 && blue - red > 50;
+        });
+        await key("k", "ctrl");
+        await row("command menu dims the active tab", line => !line.equals(selected));
+        await key("Escape");
+        await row("command menu restored the same selected tab", line => line.equals(selected));
+      });
+    });
+
+    await run("the bottom terminal can open and close without deselecting Files", async ctx => {
+      await nativePrefs(ctx, { theme: "dark" }, async ({ desktop, display, key }) => {
+        await palette(ctx, display, "Open Files");
+        const files = await waitForRow(ctx, desktop, display, "Files selected above the terminal", 260, 48, 220,
+          line => pixel(line, 90)[2] > 170);
+        const baseline = await desktopFrame(ctx, desktop, display, "terminal-before", 420, 480, 440, 220);
+        const region = async (label: string, changed: boolean) => {
+          for (let time = performance.now() + startupMs; performance.now() < time;) {
+            const current = await desktopFrame(ctx, desktop, display, "terminal-state", 420, 480, 440, 220);
+            if ((!current.equals(baseline)) === changed) return;
+          }
+          throw new Error(`Timed out waiting for ${label}`);
+        };
+        await key("t", "ctrl", "shift");
+        await region("terminal drawer", true);
+        await key("t", "ctrl", "shift");
+        await region("workspace after drawer closes", false);
+        await waitForRow(ctx, desktop, display, "original selected Files tab", 260, 48, 220,
+          line => line.equals(files));
+      });
+    });
+
+    await run("a native window restores the stored theme after a clean daemon and desktop restart", async ctx => {
+      const dataDir = defaultDir(ctx.env);
+      const path = join(dataDir, "ribo-ui-prefs.json");
+      const { desktop, display, server } = await liveNative(ctx);
+      await palette(ctx, display, "Toggle theme");
+      await waitFor("new theme saved by the native desktop", () =>
+        existsSync(path) && JSON.parse(readFileSync(path, "utf8")).theme === "light", desktop);
+      const before = await waitForRow(ctx, desktop, display, "light workspace", 600, 280, 100,
+        row => pixel(row, 0)[0] > 180);
+      await desktop.signalAndExpectExit("SIGTERM");
+      await stopDaemon(ctx, dataDir, server);
+      const next = await ctx.daemon(dataDir);
+      const reopened = await ctx.launch(["--dir", dataDir, "--ui", "native", "--url", deepLink(homeWorkspace)], display);
+      await waitFor("new window connects to the new daemon", () =>
+        daemonHasChordClient(next, join(dataDir, "chord.sock")), reopened);
+      await waitForRow(ctx, reopened, display, "saved light theme drawn after restart", 600, 280, 100,
+        row => row.equals(before));
+      await reopened.signalAndExpectExit("SIGTERM");
+      await stopDaemon(ctx, dataDir, next);
+    });
+
+    const clipboardPng = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
+
+    await run("native clipboard PNG reaches ribod over Chord and lands byte for byte", async ctx => {
+      await withNativeWorkspace(ctx, homeWorkspace, async ({ desktop, display, sent, received }) => {
+        await palette(ctx, display, "New chat");
+        const file = join(ctx.dir, "clipboard.png");
+        writeFileSync(file, clipboardPng);
+        const clipboard = ctx.start(["bash", "-c", 'exec wl-copy --foreground --type image/png < "$1"',
+          "clipboard", file], display);
+        try {
+          await waitFor("image clipboard ownership", () => clipboard.stderr.includes(".set_selection("), clipboard);
+          await press(ctx, display, "v", "ctrl");
+          await waitFor("the binary upload call with the exact PNG payload", () =>
+            observedFrame(sent, 2, [3], clipboardPng.toString("base64")) &&
+            observedFrame(sent, 2, [3], "files.upload_land_binary"), desktop);
+          const home = ctx.env.HOME!;
+          await waitFor("successful binary upload reply and landed file", () =>
+            observedFrame(received, 2, [8], "clipboard.png") && readdirSync(home).some(name =>
+              name.endsWith("-clipboard.png") && readFileSync(join(home, name)).equals(clipboardPng)), desktop);
+          const files = readdirSync(home).filter(name => name.endsWith("-clipboard.png"));
+          equal(files.length, 1);
+          const landed = join(home, files[0]);
+          deepStrictEqual(readFileSync(landed), clipboardPng);
+          const afterUpload = sent.length;
+          await press(ctx, display, "Return");
+          await waitFor("the composer sends the landed path as an attachment mention", () =>
+            observedFrame(sent.slice(afterUpload), 2, [3], landed), desktop);
+        } finally {
+          await clipboard.cleanup();
+        }
+      });
+    });
+
+    await run("keyboard compose and send joins the actual daemon transcript [#7174]", async ctx => {
+      await withNativeWorkspace(ctx, homeWorkspace, async ({ desktop, display, sent }) => {
+        await palette(ctx, display, "New chat");
+        await ctx.command(["wtype", "-s", "150", "review first line"], display);
+        await press(ctx, display, "Return", "shift");
+        await ctx.command(["wtype", "-s", "150", "review second line"], display);
+        await press(ctx, display, "Return");
+        await waitFor("one multiline prompt sent by the compiled desktop", () =>
+          observedFrame(sent, 2, [3], "review first line\\nreview second line"), desktop);
+      });
+    });
+
+    await run("the native rail redraws alongside an active conversation", async ctx => {
+      await nativePrefs(ctx, { theme: "dark" }, async ({ desktop, display, key }) => {
+        const rail = (label: string, check: (pixels: Buffer) => boolean) =>
+          waitForRow(ctx, desktop, display, label, 132, 518, 100, check);
+        const expanded = await rail("expanded rail before opening a conversation", () => true);
+        await palette(ctx, display, "New chat");
+        await key("b", "ctrl");
+        const closed = await rail("conversation with the compact rail", pixels => !pixels.equals(expanded));
+        await key("b", "ctrl");
+        await rail("rail reopens alongside the existing conversation", pixels =>
+          pixels.equals(expanded) && !pixels.equals(closed));
+      });
+    });
+
+    await run("live WPE keyboard editing can replace a selection with typed Unicode", async ctx => {
+      await withLivePage(ctx, async ({ display, key, expect }) => {
+        await ctx.command(["wtype", "-s", "150", "project notes"], display);
+        await expect("initial editor contents", e => e.message.kind === "draft-text" && e.message.key === "project notes");
+        await key("Home");
+        await key("Right", "ctrl", "shift");
+        await ctx.command(["wtype", "-s", "150", "café"], display);
+        await expect("only the selected word is replaced", e =>
+          e.message.kind === "draft-text" && e.message.key === "café notes");
+      }, textInputScript);
+    });
+
+    await run("WebKit Home from a modal leaves that modal reachable via browser Back", async ctx => {
+      await withLivePage(ctx, async ({ ready, move, key, expect }) => {
+        const modal = await move("/?tab=1&modal=me/profile");
+        await key("h", "ctrl", "shift");
+        const home = await expect("the native Home button route was pushed", e =>
+          e.order > modal.order && e.message.kind === "route" && e.href === ready.href);
+        equal(home.history, modal.history + 1);
+        await key("j");
+        const back = await expect("the page's browser Back returns to the modal", e =>
+          e.order > home.order && e.message.kind === "route" && e.href === modal.href);
+        equal(back.document, ready.document);
+        equal(back.message.entry, "replace");
+      }, browserBack);
+    });
+
+    await run("WebKit reports the draft's document identity after a rejected desktop link", async ctx => {
+      await withLivePage(ctx, async ({ display, ready, move, expect }) => {
+        await ctx.command(["wtype", "-s", "150", "before the link"], display);
+        await expect("initial draft", e => e.message.kind === "draft-text" && e.message.key === "before the link");
+        await forward(ctx, `${appId}://close/default/`);
+        const next = await move("/?after=invalid-action");
+        await ctx.command(["wtype", "-s", "150", " after the link"], display);
+        const draft = await expect("same editor retained typed content", e => e.message.kind === "draft-text" &&
+          e.message.key === "before the link after the link");
+        equal(next.document, ready.document);
+        equal(draft.document, ready.document);
+      }, textInputScript);
+    });
+
+    await run("a native desktop reloads durable chat history from the replacement daemon", async ctx => {
+      const dataDir = defaultDir(ctx.env);
+      const socket = join(dataDir, "chord.sock");
+      const relay = join(ctx.dir, "relay.sock");
+      const display = await ctx.compositor();
+      const first = await ctx.daemon(dataDir);
+      const prompt = "Remember the blue notebook";
+      await withChordRelay(relay, socket, async (trace, active) => {
+        const desktop = await ctx.launch(["--dir", dataDir, "--native-chord", relay, "--url", deepLink(homeWorkspace)], display);
+        const sent = trace.get("desktop")!;
+        const received = trace.get("daemon")!;
+        await waitFor("the live workspace and places hold", () =>
+          observedFrame(sent, 2, [1], "places") && observedFrame(received, 2, [5]), desktop);
+        await palette(ctx, display, "New chat");
+        await waitFor("ribod allocated a durable conversation for the native window", () =>
+          observedFrame(received, 2, [8], '"conversationId"'), desktop);
+        await ctx.command(["wtype", "-s", "150", prompt], display);
+        await press(ctx, display, "Return");
+        await waitFor("the prompt actually reached the daemon", () =>
+          observedFrame(sent, 2, [3], prompt), desktop);
+        // No provider credentials are used. The user message is committed before model execution.
+        await waitFor("ribod settled the local turn", () =>
+          observedFrame(received, 2, [9], "error"), desktop);
+        await stopDaemon(ctx, dataDir, first);
+        await waitFor("the old native connection closed", () => active.size === 0, desktop);
+        sent.length = 0;
+        received.length = 0;
+        const next = await ctx.daemon(dataDir);
+        await waitFor("the native window requests fresh history after reconnecting", () =>
+          observedFrame(sent, 2, [3], "chat.history"), desktop);
+        await waitFor("the replacement daemon replies with the durable prompt", () =>
+          observedFrame(received, 2, [8], prompt), desktop);
+        await desktop.signalAndExpectExit("SIGTERM");
+        await stopDaemon(ctx, dataDir, next);
+      });
+    });
+
+    await run("the native rail renders a working mark while a conversation waits for ribod", async ctx => {
+      await withNativeWorkspace(ctx, homeWorkspace, async ({ desktop, server, display, sent, received }) => {
+        await palette(ctx, display, "New chat");
+        await waitFor("conversation allocated", () => observedFrame(received, 2, [8], '"conversationId"'), desktop);
+        const prompt = "Check the notebook";
+        await ctx.command(["wtype", "-s", "150", prompt], display);
+        const rail = () => desktopFrame(ctx, desktop, display, "rail-status", 210, 125, 44, 180);
+        const accentPixels = (frame: Buffer) => {
+          let hits = 0;
+          for (let i = 0; i < frame.length; i += 3) {
+            if (frame[i + 2] > 170 && frame[i + 2] - frame[i] > 50) hits++;
+          }
+          return hits;
+        };
+        const idle = accentPixels(await rail());
+        ok(server.proc.kill("SIGSTOP"), "pause the real daemon before it can finish the prompt");
+        async function waitForAccent(label: string, check: (count: number) => boolean) {
+          const deadline = performance.now() + exitMs;
+          do {
+            if (check(accentPixels(await rail()))) return;
+          } while (performance.now() < deadline);
+          throw new Error(`Timed out waiting for ${label}`);
+        }
+        try {
+          await press(ctx, display, "Return");
+          await waitFor("prompt queued to the paused daemon", () => observedFrame(sent, 2, [3], prompt), desktop);
+          await waitForAccent("the rail's blue working mark", count => count >= idle + 10);
+        } finally {
+          ok(server.proc.kill("SIGCONT"), "resume the daemon for reaping");
+        }
+        await waitForAccent("the rail working mark to clear after settlement", count => count === idle);
+      });
+    });
+
+    // Mega-Batch 6: native commands, real PTY input and WPE window lifecycles.
+    type NativeSession = Parameters<Parameters<typeof nativePrefs>[2]>[0];
+
+    function nativeStrip(ctx: DesktopCase, { desktop, display }: NativeSession, index: number) {
+      return waitForRow(ctx, desktop, display, "selected workspace tab underline", 260, 48, 300,
+        row => pixel(row, index)[2] > 170);
+    }
+
+    await run("choosing Settings closes the command menu and leaves its own sheet open [#1705]", async ctx => {
+      await nativePrefs(ctx, { theme: "dark", sidebar_width_pt: 272 }, async session => {
+        const { desktop, display, key, read } = session;
+        await palette(ctx, display, "Open Files");
+        const tab = await nativeStrip(ctx, session, 90);
+        await palette(ctx, display, "Open Settings");
+        await waitForRow(ctx, desktop, display, "settings sheet covers Files", 260, 48, 300, row => !row.equals(tab));
+        await key("Right", "alt", "shift");
+        equal(read().sidebar_width_pt, 272);
+        await key("Escape");
+        await waitForRow(ctx, desktop, display, "one dismissal uncovers Files", 260, 48, 300, row => row.equals(tab));
+        await key("Right", "alt", "shift");
+        await waitFor("sidebar shortcut works after the sheet closed", () => read().sidebar_width_pt === 288, desktop);
+      });
+    });
+
+    await run("the opening chord closes the command menu and gives the composer its draft back [#1724]", async ctx => {
+      await withNativeWorkspace(ctx, homeWorkspace, async ({ desktop, display, sent, received }) => {
+        await palette(ctx, display, "New chat");
+        await waitFor("new chat reply", () => observedFrame(received, 2, [8], '"conversationId"'), desktop);
+        await ctx.command(["wtype", "-s", "150", "Draft before search"], display);
+        await press(ctx, display, "k", "ctrl");
+        await ctx.command(["wtype", "-s", "150", "Open Files"], display);
+        await press(ctx, display, "k", "ctrl");
+        await ctx.command(["wtype", "-s", "150", " and after."], display);
+        await press(ctx, display, "Return");
+        await waitFor("original composer receives input after dismissal", () =>
+          observedFrame(sent, 2, [3], "Draft before search and after."), desktop);
+      });
+    });
+
+    await run("typing ranks Open Files ahead of commands with matching search terms [#1716]", async ctx => {
+      await nativePrefs(ctx, { theme: "dark" }, async session => {
+        await palette(ctx, session.display, "Files");
+        await nativeStrip(ctx, session, 90);
+      });
+    });
+
+    await run("a command search with no results can be dismissed and followed by a valid command", async ctx => {
+      await nativePrefs(ctx, { theme: "dark" }, async session => {
+        const { desktop, display, key } = session;
+        await key("k", "ctrl");
+        await ctx.command(["wtype", "-s", "150", "opne chagnes"], display);
+        await key("Return");
+        await key("Escape");
+        await key("k", "ctrl");
+        await ctx.command(["wtype", "-s", "150", "Open Changes"], display);
+        await key("Return");
+        await waitForRow(ctx, desktop, display, "Changes is the only workspace pane tab",
+          260, 48, 300, row => pixel(row, 90)[2] > 170 && pixel(row, 195)[2] < 170);
+        await palette(ctx, display, "Open Files");
+        await nativeStrip(ctx, session, 195);
+      });
+    });
+
+    await run("native zoom steps up, down and resets from a compact saved preference [#1078]", async ctx => {
+      await nativePrefs(ctx, { text_scale: "compact", sidebar_width_pt: 272, theme: "dark" },
+        async ({ desktop, key, read }) => {
+          for (const [shortcut, scale] of [["equal", "default"], ["equal", "large"], ["minus", "default"],
+            ["minus", "compact"], ["0", "default"]]) {
+            await key(shortcut, "ctrl");
+            await waitFor("saved text size " + scale, () => read().text_scale === scale, desktop);
+          }
+          deepStrictEqual(read(), { ui_mode: "native", sidebar_width_pt: 272, text_scale: "default", theme: "dark" });
+        });
+    });
+
+    await run("the collapsed desktop rail does not consume or save a sidebar resize", async ctx => {
+      await nativePrefs(ctx, { sidebar_width_pt: 272, theme: "dark" }, async ({ desktop, display, key, read }) => {
+        const row = (label: string, test: (pixels: Buffer) => boolean) =>
+          waitForRow(ctx, desktop, display, label, 132, 518, 100, test);
+        const expanded = await row("original rail", () => true);
+        await key("b", "ctrl");
+        await row("rail collapsed", pixels => !pixels.equals(expanded));
+        await key("Right", "alt", "shift");
+        await key("b", "ctrl");
+        await row("rail reopened at the original width", pixels => pixels.equals(expanded));
+        equal(read().sidebar_width_pt, 272);
+        await key("Right", "alt", "shift");
+        await waitFor("resize applies to the expanded rail", () => read().sidebar_width_pt === 288, desktop);
+      });
+    });
+
+    async function terminalCommand(ctx: DesktopCase, display: NodeJS.ProcessEnv, line: string) {
+      await ctx.command(["wtype", "-s", "150", line], display);
+      await press(ctx, display, "Return");
+    }
+
+    function artifact(ctx: DesktopCase, desktop: Running, name: string, contents: string) {
+      const path = join(ctx.dir, name);
+      return waitFor("the real PTY wrote " + name, () =>
+        existsSync(path) && readFileSync(path, "utf8") === contents, desktop);
+    }
+
+    await run("the terminal shortcut spawns a shell and focuses its input [#6355]", async ctx => {
+      await nativePrefs(ctx, {}, async ({ desktop, display, key }) => {
+        await key("t", "ctrl");
+        await terminalCommand(ctx, display, 'printf "%s" "$$" > ' + join(ctx.dir, "shell-pid"));
+        const path = join(ctx.dir, "shell-pid");
+        await waitFor("PTY child writes its PID", () => existsSync(path) && /^\d+$/.test(readFileSync(path, "utf8")), desktop);
+        const pid = Number(readFileSync(path, "utf8"));
+        ok(pid > 1 && pid !== desktop.pid);
+        match(readFileSync("/proc/" + pid + "/stat", "utf8"), /^[0-9]+ \([^\n]+\) [A-Z] [0-9]+/);
+        match(readlinkSync("/proc/" + pid + "/fd/0"), /^\/dev\/pts\/\d+$/);
+      });
+    });
+
+    await run("a new terminal opens in the workspace working directory [#6354]", async ctx => {
+      await nativePrefs(ctx, {}, async ({ desktop, display, key }) => {
+        await key("t", "ctrl");
+        await terminalCommand(ctx, display, "pwd > " + join(ctx.dir, "cwd"));
+        await artifact(ctx, desktop, "cwd", ctx.env.HOME! + "\n");
+      });
+    });
+
+    await run("terminal editing keeps Ctrl+U in the shell while Ctrl+= changes text size [#6365]", async ctx => {
+      await nativePrefs(ctx, { text_scale: "default" }, async ({ desktop, display, key, read }) => {
+        await key("t", "ctrl");
+        await terminalCommand(ctx, display, "printf ready > " + join(ctx.dir, "ready"));
+        await artifact(ctx, desktop, "ready", "ready");
+        await ctx.command(["wtype", "-s", "150", "echo unwanted"], display);
+        await key("u", "ctrl");
+        await key("equal", "ctrl");
+        await waitFor("text size shortcut works over terminal focus", () => read().text_scale === "large", desktop);
+        await terminalCommand(ctx, display, "printf cleaned > " + join(ctx.dir, "edited"));
+        await artifact(ctx, desktop, "edited", "cleaned");
+      });
+    });
+
+    await run("hiding the terminal preserves the shell and its working state", async ctx => {
+      await nativePrefs(ctx, {}, async ({ desktop, display, key }) => {
+        await key("t", "ctrl");
+        await terminalCommand(ctx, display, "marker=kept; printf ready > " + join(ctx.dir, "ready"));
+        await artifact(ctx, desktop, "ready", "ready");
+        await key("t", "ctrl", "shift");
+        await key("t", "ctrl", "shift");
+        await terminalCommand(ctx, display, 'printf "%s" "$marker" > ' + join(ctx.dir, "restored"));
+        await artifact(ctx, desktop, "restored", "kept");
+      });
+    });
+
+    await run("closing the terminal drawer gives keyboard input back to the chat composer", async ctx => {
+      await withNativeWorkspace(ctx, homeWorkspace, async ({ desktop, display, sent, received }) => {
+        await palette(ctx, display, "New chat");
+        await waitFor("new chat reply", () => observedFrame(received, 2, [8], '"conversationId"'), desktop);
+        await press(ctx, display, "t", "ctrl");
+        await terminalCommand(ctx, display, "printf terminal > " + join(ctx.dir, "terminal"));
+        await artifact(ctx, desktop, "terminal", "terminal");
+        await press(ctx, display, "t", "ctrl", "shift");
+        await terminalCommand(ctx, display, "Review the notes from the terminal");
+        await waitFor("composer sends the new input", () =>
+          observedFrame(sent, 2, [3], "Review the notes from the terminal"), desktop);
+      });
+    });
+
+    await run("the native composer receives its first keyboard input when a chat opens [#7166]", async ctx => {
+      await withNativeWorkspace(ctx, homeWorkspace, async ({ desktop, display, sent, received }) => {
+        await palette(ctx, display, "New chat");
+        await waitFor("new chat reply", () => observedFrame(received, 2, [8], '"conversationId"'), desktop);
+        await terminalCommand(ctx, display, "Café notes for tomorrow");
+        await waitFor("daemon receives the complete Unicode draft", () =>
+          observedFrame(sent, 2, [3], "Café notes for tomorrow"), desktop);
+      });
+    });
+
+    await run("native Back removes a modal in place and the page acknowledges the replacement [#2956]", async ctx => {
+      await withLivePage(ctx, async ({ ready, move, key, expect }) => {
+        const base = await move("/?tab=notes");
+        const modal = await move("/?tab=notes&modal=me/profile");
+        await key("Left", "alt");
+        const host = await expect("exact replace without the modal", e =>
+          e.order > modal.order && e.message.kind === "host:navigate" && e.message.key === base.href);
+        const route = await expect("route acknowledged without the modal", e =>
+          e.order > modal.order && e.message.kind === "route" && e.href === base.href);
+        equal(host.message.entry, "replace");
+        equal(route.message.entry, "replace");
+        equal(route.document, ready.document);
+        equal(route.history, modal.history);
+      });
+    });
+
+    await run("native Forward bracket restores a route while a WebKit text field is focused", async ctx => {
+      await withLivePage(ctx, async ({ move, expect, key, ready, display }) => {
+        const target = await move("/?tab=forward");
+        await key("bracketleft", "ctrl");
+        const back = await expect("Back while the field owns focus", e =>
+          e.order > target.order && e.message.kind === "route" && e.href === ready.href);
+        await key("bracketright", "ctrl");
+        const forward = await expect("Forward while the field owns focus", e =>
+          e.order > back.order && e.message.kind === "route" && e.href === target.href);
+        equal(forward.document, ready.document);
+        equal(forward.history, target.history);
+        await ctx.command(["wtype", "-s", "150", "draft after Forward"], display);
+        await expect("editor remains focused", e => e.order > forward.order &&
+          e.message.kind === "draft-text" && e.message.key === "draft after Forward");
+      }, textInputScript);
+    });
+
+    await run("a route of exactly 2048 code points reaches WPE and the next longer route does not [#2966]", async ctx => {
+      await withLivePage(ctx, async ({ ready, move, key, expect, events }) => {
+        const prefix = "/?title=";
+        const boundary = prefix + "a".repeat(2048 - prefix.length);
+        const arrived = await move(boundary);
+        equal(arrived.document, ready.document);
+        equal(arrived.history, ready.history + 1);
+        await forward(ctx, deepLink(boundary + "b"));
+        await key("j");
+        const sample = await expect("page sampled after overlong route", e => e.message.kind === "route-boundary-sample");
+        equal(sample.href, boundary);
+        equal(sample.history, arrived.history);
+        ok(!events.some(e => e.message.kind === "host:navigate" && e.message.key === boundary + "b"));
+      }, `addEventListener("keydown", e => {
+        if (e.key === "j") observe({ kind: "route-boundary-sample" });
+      });`);
+    });
+
+    // Cage publishes wlroots' virtual pointer. Drive native widgets through
+    // the compositor, using the same Wayland client library as wtype.
+    let pointerBinary: string | undefined;
+    const pointers = new WeakMap<DesktopCase, Running>();
+    async function click(ctx: DesktopCase, display: NodeJS.ProcessEnv, x: number, y: number) {
+      if (!pointerBinary) {
+        const source = join(root, "pointer.c");
+        const binary = join(root, "pointer");
+        writeFileSync(source, `
+#include <linux/input-event-codes.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <wayland-client.h>
+
+static const struct wl_message pointer_requests[] = {
+    { "motion", "uff", NULL },
+    { "motion_absolute", "uuuuu", NULL },
+    { "button", "uuu", NULL },
+    { "axis", "uuf", NULL },
+    { "frame", "", NULL }
+};
+static const struct wl_interface pointer_interface = {
+    "zwlr_virtual_pointer_v1", 1, 5, pointer_requests, 0, NULL
+};
+static const struct wl_interface *create_types[] = { &wl_seat_interface, &pointer_interface };
+static const struct wl_message manager_requests[] = {
+    { "create_virtual_pointer", "?on", create_types }
+};
+static const struct wl_interface manager_interface = {
+    "zwlr_virtual_pointer_manager_v1", 1, 1, manager_requests, 0, NULL
+};
+
+static void global(void *data, struct wl_registry *registry, uint32_t name,
+                   const char *interface, uint32_t version) {
+    (void)version;
+    struct wl_proxy **manager = data;
+    if (strcmp(interface, manager_interface.name) == 0)
+        *manager = wl_registry_bind(registry, name, &manager_interface, 1);
+}
+
+static void removed(void *data, struct wl_registry *registry, uint32_t name) {
+    (void)data;
+    (void)registry;
+    (void)name;
+}
+
+static void settle(struct wl_display *display) {
+    wl_display_roundtrip(display);
+    struct timespec delay = { .tv_nsec = 45000000 };
+    nanosleep(&delay, NULL);
+}
+
+static uint32_t now_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint32_t)(now.tv_sec * 1000 + now.tv_nsec / 1000000);
+}
+
+int main(void) {
+    struct wl_display *display = wl_display_connect(NULL);
+    if (!display) return 2;
+    struct wl_registry *registry = wl_display_get_registry(display);
+    struct wl_proxy *manager = NULL;
+    const struct wl_registry_listener listener = { global, removed };
+    wl_registry_add_listener(registry, &listener, &manager);
+    if (wl_display_roundtrip(display) < 0 || !manager) {
+        fputs("Cage virtual pointer manager unavailable\\n", stderr);
+        wl_display_disconnect(display);
+        return 3;
+    }
+    struct wl_proxy *pointer =
+        wl_proxy_marshal_flags(manager, 0, &pointer_interface, 1, 0, NULL, NULL);
+    // Let other clients bind the seat's new pointer before sending input.
+    settle(display);
+    uint32_t x, y;
+    while (scanf("%u %u", &x, &y) == 2) {
+        wl_proxy_marshal_flags(pointer, 1, NULL, 1, 0, now_ms(), x, y, 1280u, 720u);
+        wl_proxy_marshal_flags(pointer, 4, NULL, 1, 0);
+        settle(display);
+        wl_proxy_marshal_flags(pointer, 2, NULL, 1, 0, now_ms(), BTN_LEFT, 1u);
+        wl_proxy_marshal_flags(pointer, 4, NULL, 1, 0);
+        settle(display);
+        wl_proxy_marshal_flags(pointer, 2, NULL, 1, 0, now_ms(), BTN_LEFT, 0u);
+        wl_proxy_marshal_flags(pointer, 4, NULL, 1, 0);
+        settle(display);
+        puts("clicked");
+        fflush(stdout);
+    }
+    wl_proxy_destroy(pointer);
+    wl_proxy_destroy(manager);
+    wl_registry_destroy(registry);
+    wl_display_disconnect(display);
+    return 0;
+}
+`);
+        await ctx.command([process.env.BLOOD_CC || "cc", source, "-lwayland-client", "-o", binary], display);
+        pointerBinary = binary;
+      }
+      let pointer = pointers.get(ctx);
+      if (!pointer) {
+        pointer = ctx.start([pointerBinary], display, "pipe");
+        pointers.set(ctx, pointer);
+        pointer.proc.stdin!.on("error", () => {
+          // The write callback reports failures to the test.
+        });
+      }
+      const progress = pointer.stdout.length;
+      const input = pointer.proc.stdin!;
+      await within(new Promise<void>((done, fail) => {
+        input.write(`${x} ${y}\n`, error => error ? fail(error) : done());
+      }), exitMs, "send pointer input");
+      await waitFor("Cage dispatched the click", () => pointer.stdout.length > progress, pointer, exitMs);
+    }
+
+    await run("a data URL export preserves its JSON bytes and opens the Downloads list [#11832]", async ctx => {
+      const content = JSON.stringify({ "commands.open": "Ctrl+K" }) + "\n";
+      await withLivePage(ctx, async ({ desktop, display, key, expect }) => {
+        const first = await expect("initial titlebar geometry", e => e.message.kind === "host:hello");
+        ok(!first.message.values!.regions.some(region => region.id === "downloads"));
+        await key("j");
+        const path = join(ctx.env.HOME!, "Downloads/pi-keys.json");
+        await waitFor("keyboard data URL written to disk", () =>
+          existsSync(path) && readFileSync(path, "utf8") === content, desktop);
+        const values = await expect("toolbar exposes Downloads", e => e.message.kind === "host:values" &&
+          e.message.values!.regions.some(region => region.id === "downloads"));
+        const region = values.message.values!.regions.find(item => item.id === "downloads")!;
+        const x = Math.min(region.x - 95, values.viewport - 140);
+        const row = (label: string, test: (pixels: Buffer) => boolean) =>
+          waitForRow(ctx, desktop, display, label, x, 106, 130, test);
+        const closed = await row("original page", () => true);
+        await key("l", "ctrl", "alt");
+        await row("download list opened by shortcut", pixels => !pixels.equals(closed));
+        await click(ctx, display, Math.floor(region.x + region.width / 2), Math.floor(region.y + region.height / 2));
+        await row("download list closed by toolbar button", pixels => pixels.equals(closed));
+      }, `addEventListener("keydown", e => {
+        if (e.key !== "j") return;
+        const link = document.createElement("a");
+        link.href = "data:application/json," + encodeURIComponent(${JSON.stringify(content)});
+        link.download = "pi-keys.json";
+        document.body.append(link);
+        link.click();
+        link.remove();
+      });`);
+    });
+
+    await run("numbered download destinations preserve a file already in Downloads", async ctx => {
+      const downloads = join(ctx.env.HOME!, "Downloads");
+      mkdirSync(downloads);
+      const original = join(downloads, "report.txt");
+      writeFileSync(original, "original report");
+      await withLivePage(ctx, async ({ desktop, key, ready, move }) => {
+        await key("j");
+        await expectDownload(ctx, desktop, "report 2.txt");
+        equal(readFileSync(original, "utf8"), "original report");
+        equal((await move("/?after=report")).document, ready.document);
+      }, downloadScript("report.txt"));
+    });
+
+    await run("an HTTP download with an empty filename uses the resource basename", async ctx => {
+      const webDir = join(ctx.dir, "web");
+      mkdirSync(webDir);
+      writeFileSync(join(webDir, "report.bin"), exportText);
+      await withLivePage(ctx, async ({ desktop, key, move, ready }) => {
+        // The real daemon serves the binary resource. An anchor without a
+        // download name lets WebKit take the name from the HTTP resource.
+        await key("j");
+        await expectDownload(ctx, desktop, "report.bin");
+        equal((await move("/?export=saved")).document, ready.document);
+      }, `addEventListener("keydown", e => {
+        if (e.key !== "j") return;
+        const link = document.createElement("a");
+        link.href = "/report.bin";
+        link.download = "";
+        document.body.append(link);
+        link.click();
+        link.remove();
+      });`);
+    });
+
+    await run("Wayland toolbar buttons and the keyboard traverse the same WPE routes [#11834]", async ctx => {
+      await withLivePage(ctx, async ({ ready, key, move, expect, display }) => {
+        const first = await move("/?tab=settings");
+        const next = await move("/?tab=shortcuts");
+        await click(ctx, display, 23, 22);
+        const back = await expect("toolbar Back reaches settings", e =>
+          e.order > next.order && e.message.kind === "route" && e.href === first.href);
+        await click(ctx, display, 56, 22);
+        const forward = await expect("toolbar Forward reaches shortcuts", e =>
+          e.order > back.order && e.message.kind === "route" && e.href === next.href);
+        await click(ctx, display, 96, 22);
+        const home = await expect("toolbar Home opens root", e =>
+          e.order > forward.order && e.message.kind === "route" && e.href === "/");
+        await key("Left", "alt");
+        const restored = await expect("keyboard Back uses the same history", e =>
+          e.order > home.order && e.message.kind === "route" && e.href === next.href);
+        for (const event of [back, forward, home, restored]) equal(event.document, ready.document);
+        equal(home.history, next.history + 1);
+      });
+    });
+
+    await run("the native Downloads Clear button removes the finished row and preserves the file", async ctx => {
+      await withLivePage(ctx, async ({ desktop, key, expect, display, ready, move }) => {
+        await key("j");
+        await expectDownload(ctx, desktop, "clear-export.txt");
+        const shown = await expect("Downloads control present", e => e.message.kind === "host:values" &&
+          e.message.values!.regions.some(region => region.id === "downloads"));
+        const button = shown.message.values!.regions.find(region => region.id === "downloads")!;
+        const x = Math.floor(button.x - 80);
+        const sample = (label: string, test: (row: Buffer) => boolean) =>
+          waitForRow(ctx, desktop, display, label, x, 106, 130, test);
+        const closed = await sample("popover closed", () => true);
+        await click(ctx, display, Math.floor(button.x + button.width / 2), Math.floor(button.y + button.height / 2));
+        await sample("Downloads opened by its toolbar button", row => !row.equals(closed));
+        await click(ctx, display, 1235, 68);
+        await expect("Downloads control gone after Clear", e => e.order > shown.order &&
+          e.message.kind === "host:values" && !e.message.values!.regions.some(region => region.id === "downloads"));
+        equal((await move("/?after=clear")).document, ready.document);
+        equal(readFileSync(join(ctx.env.HOME!, "Downloads/clear-export.txt"), "utf8"), exportText);
+      }, downloadScript("clear-export.txt"));
+    });
+
+    await run("Wayland keyboard input submits replacement text from a native WebKit prompt", async ctx => {
+      await withLivePage(ctx, async ({ desktop, display, key, expect, ready }) => {
+        const snapshot = (label: string, test: (row: Buffer) => boolean) =>
+          waitForRow(ctx, desktop, display, label, 560, 360, 160, test);
+        const before = await snapshot("page before prompt", () => true);
+        await key("j");
+        await snapshot("native prompt appeared", row => !row.equals(before));
+        await click(ctx, display, 640, 151);
+        await key("a", "ctrl");
+        await ctx.command(["wtype", "-s", "150", "Résumé reviewed"], display);
+        await key("Return");
+        const result = await expect("page receives new prompt text", e => e.message.kind === "edited-prompt");
+        equal(result.document, ready.document);
+        equal(result.message.key, "Résumé reviewed");
+      }, `addEventListener("keydown", e => {
+        if (e.key === "j") observe({ kind: "edited-prompt", key: prompt("Title", "Draft") });
+      });`);
+    });
+
+    await run("a modal alert consumes its confirmation keys without typing into the page underneath", async ctx => {
+      await withLivePage(ctx, async ({ desktop, display, key, expect, events }) => {
+        const snapshot = (label: string, test: (row: Buffer) => boolean) =>
+          waitForRow(ctx, desktop, display, label, 560, 360, 160, test);
+        await ctx.command(["wtype", "-s", "150", "original draft"], display);
+        const draft = await expect("initial input", e => e.message.kind === "draft-text" &&
+          e.message.key === "original draft");
+        const before = await snapshot("page before alert", () => true);
+        await key("F2");
+        await snapshot("native dialog drawn", row => !row.equals(before));
+        await key("x");
+        await key("Return");
+        const result = await expect("alert returns to its original editor", e => e.message.kind === "alert-draft");
+        equal(result.message.key, "original draft");
+        ok(!events.some(e => e.message.kind === "draft-text" && e.order > draft.order && e.order < result.order));
+        await ctx.command(["wtype", "-s", "150", " kept"], display);
+        await expect("editor handles keys again", e => e.message.kind === "draft-text" &&
+          e.message.key === "original draft kept");
+      }, textInputScript + `
+addEventListener("keydown", e => {
+  if (e.key !== "F2") return;
+  alert("Confirm before editing");
+  observe({ kind: "alert-draft", key: document.querySelector("#draft").value });
+});`);
+    });
+
+    await run("a WPE settings reload keeps Back and creates a new editor document [#11835]", async ctx => {
+      await withLivePage(ctx, async ({ display, desktop, move, key, expect, ready }) => {
+        const settings = await move("/?settings=keyboard");
+        await ctx.command(["wtype", "-s", "150", "temporary shortcut search"], display);
+        await expect("search draft in the original settings visit", e => e.message.kind === "draft-text" &&
+          e.message.key === "temporary shortcut search");
+        await key("r", "ctrl");
+        const reloaded = await expect("settings reloaded by the native shortcut", e => e.message.kind === "ready" &&
+          e.document !== settings.document && e.href === settings.href);
+        await ctx.command(["wtype", "-s", "150", "fresh"], display);
+        await expect("reload starts with no old draft", e => e.document === reloaded.document &&
+          e.message.kind === "draft-text" && e.message.key === "fresh");
+        await key("Left", "alt");
+        await expect("Back leaves settings in the new document", e => e.document === reloaded.document &&
+          e.message.kind === "route" && e.href === ready.href);
+        desktop.assertRunning();
+      }, textInputScript);
+    });
+
+    await run("a WebKit route arrival keeps the body focus set by the page [#804]", async ctx => {
+      await withLivePage(ctx, async ({ key, ready, move, expect }) => {
+        const view = await move("/?tab=views");
+        await key("j", "alt");
+        const focused = await expect("script-focused body owns the keyboard", e => e.message.kind === "body-focused");
+        equal(focused.message.key, "BODY");
+        await forward(ctx, deepLink("/?modal=me/profile&tab=views"));
+        const route = await expect("modal arrived above the body-focused view", e =>
+          e.order > view.order && e.message.kind === "route" && e.href === "/?tab=views&modal=me/profile");
+        await key("k");
+        const after = await expect("keyboard goes to the original body", e =>
+          e.order > route.order && e.message.kind === "body-key");
+        equal(after.document, ready.document);
+        equal(after.message.key, "BODY");
+      }, textInputScript + `
+addEventListener("keydown", e => {
+  if (e.key === "j" && e.altKey) {
+    document.body.tabIndex = -1;
+    document.body.focus();
+    observe({ kind: "body-focused", key: document.activeElement.tagName });
+  }
+  if (e.key === "k") observe({ kind: "body-key", key: e.target.tagName });
+});`);
+    });
+
+    await run("a script navigation to another origin leaves the local WPE document in place", async ctx => {
+      let requests = 0;
+      const other = Bun.serve({
+        hostname: "127.0.0.1", port: 0,
+        fetch() {
+          requests++;
+          return new Response("<title>Another origin</title>", { headers: { "content-type": "text/html" } });
+        },
+      });
+      try {
+        await withLivePage(ctx, async ({ ready, expect, key, move }) => {
+          await expect("page attempted navigation outside its Pi", e => e.message.kind === "external-attempt");
+          await key("j");
+          const sample = await expect("old document keeps keyboard focus", e => e.message.kind === "external-fence");
+          equal(sample.document, ready.document);
+          equal(sample.href, ready.href);
+          equal(requests, 0);
+          equal((await move("/?after=external")).document, ready.document);
+        }, `
+addEventListener("load", () => {
+  observe({ kind: "external-attempt" });
+  setTimeout(() => { location.href = ${JSON.stringify(other.url.href)}; }, 0);
+});
+addEventListener("keydown", e => { if (e.key === "j") observe({ kind: "external-fence" }); });`);
+      } finally {
+        other.stop(true);
+      }
+    });
+
+    await run("the first WebKit address includes the deep link given before the window opens", async ctx => {
+      const { dataDir, server } = await localWebDaemon(ctx, "cold-route");
+      const webDir = join(ctx.dir, "web");
+      writeFileSync(join(webDir, "probe.js"), 'document.title = "Cold route " + location.pathname + location.search;');
+      const display = await ctx.compositor();
+      const route = "/?tab=shortcuts&modal=me/preferences";
+      const desktop = await ctx.launch(["--dir", dataDir, "--webview", "--shm", "--url", deepLink(route)], display);
+      await pageTitle(desktop, "Cold route " + route);
+      ok(!desktop.stderr.includes('set_title("Cold route /")'));
+      await desktop.signalAndExpectExit("SIGTERM");
+      await stopDaemon(ctx, dataDir, server);
+    });
+
+    await run("a Pi path alias reopens the same WPE store while another data directory stays separate [#11765]", async ctx => {
+      const first = await localWebDaemon(ctx, "original-profile");
+      const secondDir = join(ctx.dir, "second");
+      const secondContext = { ...ctx, dir: secondDir, env: isolatedEnv(secondDir) };
+      const second = await localWebDaemon(secondContext, "second-profile");
+      const display = await ctx.compositor();
+      const other = { ...display, XDG_RUNTIME_DIR: secondContext.env.XDG_RUNTIME_DIR };
+      const desktop = await ctx.launch(["--dir", first.dataDir, "--webview", "--shm"], display);
+      const otherDesktop = await ctx.launch(["--dir", second.dataDir, "--webview", "--shm"], other);
+      await pageTitle(desktop, "original-profile-visit-1");
+      await pageTitle(otherDesktop, "second-profile-visit-1");
+      await otherDesktop.signalAndExpectExit("SIGTERM");
+      await press(ctx, display, "r", "ctrl");
+      await pageTitle(desktop, "original-profile-visit-2");
+      ok(!desktop.stderr.includes("second-profile-visit-"));
+      await desktop.signalAndExpectExit("SIGTERM");
+      const alias = join(ctx.dir, "alias");
+      symlinkSync(first.dataDir, alias, "dir");
+      const reopened = await ctx.launch(["--dir", alias, "--webview", "--shm"], display);
+      await pageTitle(reopened, "original-profile-visit-3");
+      ok(!reopened.stderr.includes("original-profile-visit-1"));
+      await reopened.signalAndExpectExit("SIGTERM");
+      await stopDaemon(ctx, first.dataDir, first.server);
+      await stopDaemon(secondContext, second.dataDir, second.server);
+    });
+
+    // The stock headless output is 1280×720 at scale 1. In the default native
+    // layout the Files tree starts at x=260, and its rows below the tab strip
+    // start at y=123. Each row is 28px tall with one pixel between rows.
+    async function filesWorkspace(
+      ctx: DesktopCase, files: Record<string, string>, check: (session: NativeSession) => Promise<void>,
+    ) {
+      for (const [file, contents] of Object.entries(files)) {
+        const path = join(ctx.env.HOME!, file);
+        mkdirSync(resolve(path, ".."), { recursive: true });
+        writeFileSync(path, contents);
+      }
+      await nativePrefs(ctx, { theme: "dark" }, async session => {
+        await palette(ctx, session.display, "Open Files");
+        await nativeStrip(ctx, session, 90);
+        await check(session);
+      });
+    }
+
+    async function filesRegion(ctx: DesktopCase, { desktop, display }: NativeSession,
+      label: string, region: readonly [number, number, number, number], test: (frame: Buffer) => boolean) {
+      const deadline = performance.now() + startupMs;
+      do {
+        const frame = await desktopFrame(ctx, desktop, display, "files-region", ...region);
+        if (test(frame)) return frame;
+      } while (performance.now() < deadline);
+      throw new Error("Timed out waiting for " + label + "\n" + desktop.output());
+    }
+
+    function countLightPixels(frame: Buffer) {
+      let count = 0;
+      for (let i = 0; i < frame.length; i += 3) {
+        if (frame[i] > 105 && frame[i + 1] > 105 && frame[i + 2] > 105) count++;
+      }
+      return count;
+    }
+
+    const markdown = "# Release notes\n\n## Changes\n\nThe new native viewer keeps the footer visible.\n";
+    const treeLabel = [299, 123, 138, 23] as const;
+    const previewBody = [527, 115, 400, 115] as const;
+    const previewFooter = [527, 690, 480, 25] as const;
+
+    async function openFirstFile(ctx: DesktopCase, session: NativeSession) {
+      await filesRegion(ctx, session, "file name rendered in the tree", treeLabel, frame => countLightPixels(frame) > 20);
+      await click(ctx, session.display, 330, 135);
+      return filesRegion(ctx, session, "file contents rendered", previewBody, frame => countLightPixels(frame) > 120);
+    }
+
+    await run("a Markdown file opens rendered and can switch to its numbered source [#2218]", async ctx => {
+      await filesWorkspace(ctx, { "notes.md": markdown }, async session => {
+        const rendered = await openFirstFile(ctx, session);
+        const footer = await filesRegion(ctx, session, "size and type footer", previewFooter, frame => countLightPixels(frame) > 25);
+        await click(ctx, session.display, 1240, 99);
+        const source = await filesRegion(ctx, session, "source has a different body", previewBody, frame =>
+          !frame.equals(rendered) && countLightPixels(frame) > 120);
+        await filesRegion(ctx, session, "source gutter contains line numbers", [531, 118, 22, 100],
+          frame => countLightPixels(frame) > 12);
+        await filesRegion(ctx, session, "same size and type footer after switching", previewFooter,
+          frame => frame.equals(footer));
+        await click(ctx, session.display, 1177, 99);
+        await filesRegion(ctx, session, "original rendered Markdown", previewBody,
+          frame => frame.equals(rendered) && !frame.equals(source));
+      });
+    });
+
+    await run("native Files Refresh rereads changed content of the selected file", async ctx => {
+      await filesWorkspace(ctx, { "notes.txt": "Release notes for the native file viewer.\nMore notes.\n" }, async session => {
+        const initial = await openFirstFile(ctx, session);
+        const facts = await filesRegion(ctx, session, "original file metadata", previewFooter,
+          frame => countLightPixels(frame) > 25);
+        writeFileSync(join(ctx.env.HOME!, "notes.txt"), "A longer note saved to disk outside the desktop file browser.\nA third point.\n");
+        await click(ctx, session.display, 460, 102);
+        await filesRegion(ctx, session, "new source bytes rendered in the existing viewer", previewBody,
+          frame => !frame.equals(initial) && countLightPixels(frame) > 120);
+        await filesRegion(ctx, session, "updated size in the existing footer", previewFooter,
+          frame => !frame.equals(facts) && countLightPixels(frame) > 25);
+      });
+    });
+
+    await run("folding an expanded native directory keeps its open file visible [#2254]", async ctx => {
+      await filesWorkspace(ctx, { "docs/plan.txt": "The plan still appears after folding the folder.\nReview next steps.\n" },
+        async session => {
+          await filesRegion(ctx, session, "directory label", treeLabel, frame => countLightPixels(frame) > 15);
+          const child = [308, 151, 150, 24] as const;
+          const expanded = await filesRegion(ctx, session, "selected file's parent is expanded", child,
+            frame => countLightPixels(frame) > 15);
+          await click(ctx, session.display, 350, 164);
+          const body = await filesRegion(ctx, session, "nested file body", previewBody, frame => countLightPixels(frame) > 120);
+          await click(ctx, session.display, 330, 135);
+          await filesRegion(ctx, session, "nested row removed by folding", child,
+            frame => !frame.equals(expanded) && countLightPixels(frame) === 0);
+          await filesRegion(ctx, session, "same open preview after folding", previewBody, frame => frame.equals(body));
+        });
+    });
+
+    await run("Show hidden files refreshes the real tree while preserving a visible file's preview", async ctx => {
+      await filesWorkspace(ctx, {
+        ".cache-state": "local app state",
+        "notes.txt": "These notes stay open while the file visibility changes.\n",
+      }, async session => {
+        const body = await openFirstFile(ctx, session);
+        const second = [299, 151, 138, 24] as const;
+        const hidden = await filesRegion(ctx, session, "hidden path is excluded initially", second,
+          frame => countLightPixels(frame) === 0);
+        await click(ctx, session.display, 348, 705);
+        await filesRegion(ctx, session, "tree gains a second row", second, frame => countLightPixels(frame) > 15);
+        await filesRegion(ctx, session, "visible file keeps its preview", previewBody, frame => frame.equals(body));
+        await click(ctx, session.display, 348, 705);
+        await filesRegion(ctx, session, "the additional row disappears", second, frame => frame.equals(hidden));
+      });
+    });
+
+    await run("Refresh shows a file created on disk after the native Files pane opened", async ctx => {
+      await filesWorkspace(ctx, { "notes.txt": "The first project file" }, async session => {
+        await filesRegion(ctx, session, "initial tree has notes", treeLabel, frame => countLightPixels(frame) > 15);
+        const second = [299, 151, 138, 24] as const;
+        await filesRegion(ctx, session, "initial tree has one row", second, frame => countLightPixels(frame) === 0);
+        writeFileSync(join(ctx.env.HOME!, "review.txt"), "Fresh review added while Ribo is running.\nSecond line.\n");
+        await click(ctx, session.display, 470, 98);
+        await filesRegion(ctx, session, "new row from the refreshed filesystem", second, frame => countLightPixels(frame) > 15);
+        await click(ctx, session.display, 345, 164);
+        await filesRegion(ctx, session, "newly created file opens in the viewer", previewBody,
+          frame => countLightPixels(frame) > 120);
+      });
+    });
+
+    await run("a second file replaces the pending native viewer while Files stays available", async ctx => {
+      await filesWorkspace(ctx, {
+        "a.txt": "The first file uses concise lines.\nLine two.\n",
+        "b.txt": "The second file has distinctly different text and more characters.\n\nMore text below.\n",
+      }, async session => {
+        const one = await openFirstFile(ctx, session);
+        await click(ctx, session.display, 348, 164);
+        const two = await filesRegion(ctx, session, "replacement file body", previewBody,
+          frame => !frame.equals(one) && countLightPixels(frame) > 120);
+        await click(ctx, session.display, 350, 62);
+        await nativeStrip(ctx, session, 90);
+        await click(ctx, session.display, 430, 62);
+        await filesRegion(ctx, session, "same second file when its tab is reselected", previewBody, frame => frame.equals(two));
+      });
+    });
+
+    await run("the terminal pane's New button focuses a separate shell and keeps the first session [#6320]", async ctx => {
+      await nativePrefs(ctx, {}, async ({ desktop, display, key }) => {
+        await key("t", "ctrl");
+        await terminalCommand(ctx, display, 'marker=first; printf "%s" "$$" > ' + join(ctx.dir, "first"));
+        const first = join(ctx.dir, "first");
+        await waitFor("first shell PID", () => existsSync(first) && /^\d+$/.test(readFileSync(first, "utf8")), desktop);
+        const firstPid = Number(readFileSync(first, "utf8"));
+        // With the first drawer open, the new-session button starts another PTY.
+        await click(ctx, display, 1263, 548);
+        await terminalCommand(ctx, display, 'printf "%s:%s" "$$" "$marker" > ' + join(ctx.dir, "second"));
+        const second = join(ctx.dir, "second");
+        await waitFor("second shell PID and environment", () =>
+          existsSync(second) && /^\d+:$/.test(readFileSync(second, "utf8")), desktop);
+        const secondPid = Number(readFileSync(second, "utf8").split(":")[0]);
+        ok(firstPid !== secondPid);
+        ok(existsSync("/proc/" + firstPid));
+        for (const pid of [firstPid, secondPid]) match(readlinkSync("/proc/" + pid + "/fd/0"), /^\/dev\/pts\/\d+$/);
+      });
+    });
+
+    await run("a same-origin WebKit iframe does not receive the main page bridge [#11742]", async ctx => {
+      const webDir = join(ctx.dir, "web");
+      mkdirSync(webDir);
+      writeFileSync(join(webDir, "child.html"),
+        "<!doctype html><title>Embedded file viewer</title><p>Project README preview</p>");
+      await withLivePage(ctx, async ({ desktop, ready, expect, move }) => {
+        const child = await expect("same-origin child document loaded", e => e.message.kind === "child-rendered");
+        equal(child.document, ready.document);
+        equal(child.href, ready.href);
+        equal(child.message.key, "false");
+        await pageTitle(desktop, "Parent file viewer");
+        const next = await move("/?tab=main");
+        equal(next.history, ready.history + 1);
+        ok(!desktop.stderr.includes('set_title("Embedded file viewer")'));
+      }, `
+addEventListener("DOMContentLoaded", () => {
+  const frame = document.createElement("iframe");
+  frame.name = "readme-preview";
+  frame.addEventListener("load", () => {
+    if (frame.contentDocument?.title !== "Embedded file viewer") return;
+    const bridge = frame.contentWindow.webkit?.messageHandlers?.piHost;
+    bridge?.postMessage({ kind: "route", version: 1, key: "/?from=child", entry: "push", title: frame.contentDocument.title });
+    observe({ kind: "child-rendered", key: String(!!bridge) });
+  });
+  frame.src = "/child.html";
+  document.body.append(frame);
+});`, "Parent file viewer");
+    });
+
+    await run("a WebKit multi-file chooser cancellation keeps its input empty and returns focus", async ctx => {
+      await withLivePage(ctx, async ({ ready, key, expect, display }) => {
+        await key("Return");
+        const cancelled = await expect("native multi-file selection cancelled", e => e.message.kind === "multi-cancel");
+        equal(cancelled.document, ready.document);
+        equal(cancelled.message.key, "0");
+        await key("Tab");
+        await ctx.command(["wtype", "-s", "150", "notes after cancelling"], display);
+        await expect("focus flows back to the adjacent editor", e => e.message.kind === "after-selection" &&
+          e.message.key === "notes after cancelling");
+      }, `addEventListener("DOMContentLoaded", () => {
+        const input = document.createElement("input");
+        input.type = "file";
+        input.multiple = true;
+        input.addEventListener("cancel", () => observe({ kind: "multi-cancel", key: String(input.files.length) }));
+        const editor = document.createElement("input");
+        editor.addEventListener("input", () => observe({ kind: "after-selection", key: editor.value }));
+        document.body.append(input, editor);
+        input.focus();
+      });`);
+    });
+
+    await run("a WPE draft survives opening a second Wayland window and returning to the first", async ctx => {
+      await withLivePage(ctx, async ({ desktop, display, key, ready, expect }) => {
+        await ctx.command(["wtype", "-s", "150", "first window"], display);
+        await expect("first window's draft populated", e =>
+          e.message.kind === "draft-text" && e.message.key === "first window");
+        await key("n", "ctrl");
+        const second = await expect("the other window starts its own WPE document", e =>
+          e.document !== ready.document && e.message.kind === "ready");
+        await ctx.command(["wtype", "-s", "150", "independent"], display);
+        await expect("the new window owns its own draft", e => e.document === second.document &&
+          e.message.kind === "draft-text" && e.message.key === "independent");
+        await key("w", "ctrl");
+        await waitFor("the second toplevel destroyed", () =>
+          /xdg_toplevel[#@]\d+\.destroy\(/.test(desktop.stderr), desktop);
+        await ctx.command(["wtype", "-s", "150", " still here"], display);
+        await expect("the original window resumes editing its own draft", e => e.document === ready.document &&
+          e.message.kind === "draft-text" && e.message.key === "first window still here");
+      }, textInputScript);
     });
   } finally {
     rmSync(root, { recursive: true, force: true });

@@ -7124,6 +7124,2302 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
         assert(isDeepStrictEqual(hits, [...Array(4).fill("mcp__wire__thread_read"), "mcp__wire__queue_read"]),
           JSON.stringify(hits));
       }));
+    // Batch 9: MCP commands, wire transports, and Code Mode calls through the live binary.
+    const mcpList = (env: IsolatedEnv, ...flags: string[]) =>
+      runMito(bin, ["mcp", "list", ...flags], env, 7000);
+    const loopbackFixture = (fetch: (req: Request) => Response | Promise<Response>) =>
+      Bun.serve({ hostname: "127.0.0.1", port: 0, fetch });
+    const wireReply = (entry: HttpExchange, result: unknown, headers?: Record<string, string>) =>
+      Response.json(batchEnvelope(entry.id, result), { headers });
+    const wireError = (entry: HttpExchange, code: number, message: string) =>
+      Response.json({ jsonrpc: "2.0", id: entry.id, error: { code, message } });
+    const mcpEntries = (output: string) => JSON.parse(output).servers as {
+      name: string; state: string; tools: string[];
+    }[];
+
+    await runScenario("[#19418] MCP configuration edits preserve the schema declaration", async env => {
+      const schema = "https://example.invalid/mcp.schema.json";
+      writeMcpConfig(env, { $schema: schema, mcpServers: {} });
+      const add = await runMito(bin, ["mcp", "add", "fixture", "--", "echo", "fixture"], env, 5000);
+      assert(add.code === 0 && isDeepStrictEqual(JSON.parse(readFileSync(join(env.agentDir, "mcp.json"), "utf8")),
+        { $schema: schema, mcpServers: { fixture: { command: "echo", args: ["fixture"] } } }), add.stdout + add.stderr);
+      const remove = await runMito(bin, ["mcp", "remove", "fixture"], env, 5000);
+      assert(remove.code === 0 && isDeepStrictEqual(JSON.parse(readFileSync(join(env.agentDir, "mcp.json"), "utf8")),
+        { $schema: schema, mcpServers: {} }), remove.stdout + remove.stderr);
+      return "the add and remove commands preserved the original schema URI";
+    });
+
+    await runScenario("[#20042] MCP connects without enumerating advertised resources", env =>
+      withBatchHttp(env, entry => {
+        if (entry.method === "initialize") return wireReply(entry, {
+          ...wireInitialize("2025-06-18"), capabilities: { tools: {}, resources: {} },
+        });
+        if (entry.method === "resources/read") return wireReply(entry, {
+          contents: [{ uri: entry.params!.uri, text: "read without an inventory" }],
+        });
+        if (entry.method.startsWith("resources/")) return wireError(entry, -32601, "unexpected resource enumeration");
+      }, async traffic => {
+        mock.setTurns([{ toolCalls: [{ id: "read", name: "read_mcp_resource", args: { server: "wire", uri: "docs://guide" } }] },
+          { text: "done" }]);
+        const turn = await runJson(env, []);
+        const end = turn.ends.get("read");
+        assert(turn.code === 0 && end && !end.isError && end.text.includes("read without an inventory")
+          && isDeepStrictEqual(traffic.map(entry => entry.method),
+            ["initialize", "notifications/initialized", "tools/list", "resources/read"]), turn.stdout + turn.stderr);
+        return "the resource was read by URI after tool discovery, without a list request";
+      }));
+
+    await runScenario("[#24206] MCP paginates resource inventories, lists templates and reads a resource", env =>
+      withBatchHttp(env, entry => {
+        if (entry.method === "initialize") return wireReply(entry, {
+          ...wireInitialize("2025-06-18"), capabilities: { tools: {}, resources: {} },
+        });
+        if (entry.method === "resources/list") return wireReply(entry, entry.params?.cursor === "p2"
+          ? { resources: [{ uri: "docs://second" }] }
+          : { resources: [{ uri: "docs://first", name: "First", mimeType: "text/plain" }], nextCursor: "p2" });
+        if (entry.method === "resources/templates/list") return wireReply(entry, {
+          resourceTemplates: [{ uriTemplate: "docs://{page}", name: "Page" }],
+        });
+        if (entry.method === "resources/read") return wireReply(entry, {
+          contents: [{ uri: entry.params?.uri, text: "resource body" }],
+        });
+      }, async traffic => {
+        mock.setTurns([
+          { toolCalls: [{ id: "list", name: "list_mcp_resources", args: { server: "wire" } }] },
+          { toolCalls: [{ id: "templates", name: "list_mcp_resource_templates", args: { server: "wire" } }] },
+          { toolCalls: [{ id: "read", name: "read_mcp_resource", args: { server: "wire", uri: "docs://second" } }] },
+          { text: "done" },
+        ]);
+        const turn = await runJson(env, []);
+        assert(turn.code === 0, turn.stdout + turn.stderr);
+        const list = turn.ends.get("list");
+        const templates = turn.ends.get("templates");
+        const read = turn.ends.get("read");
+        assert(list && !list.isError && list.text.includes("docs://first") && list.text.includes("docs://second")
+          && templates && !templates.isError && templates.text.includes("docs://{page}")
+          && read && !read.isError && read.text.includes("resource body")
+          && isDeepStrictEqual(traffic.filter(entry => entry.method === "resources/list").map(entry => entry.params?.cursor),
+            [undefined, "p2"]), JSON.stringify([...turn.ends]));
+        return "both resource pages, the template and the resource body reached the model";
+      }));
+
+    await runScenario("[#24204] MCP completes initialization before discovery and uses the negotiated version", env =>
+      withBatchHttp(env, entry => {
+        if (entry.method === "initialize") return wireReply(entry, {
+          ...wireInitialize("2025-06-18"), instructions: "Use the test catalog.",
+        }, { "mcp-session-id": "connected-test" });
+      }, async traffic => {
+        const result = await mcpList(env);
+        assert(result.code === 0 && result.stdout.includes("wire: connected, 1 tool")
+          && isDeepStrictEqual(traffic.map(entry => entry.method), ["initialize", "notifications/initialized", "tools/list"])
+          && traffic[0].id !== undefined && traffic[1].id === undefined
+          && traffic.slice(1).every(entry => entry.headers.get("mcp-session-id") === "connected-test"
+            && entry.headers.get("mcp-protocol-version") === "2025-06-18"), result.stdout + JSON.stringify(traffic));
+        return "initialize, notification and discovery arrived in order";
+      }));
+
+    await runScenario("[#24250] Stateless MCP mirrors method and original tool, prompt and resource names", env =>
+      withBatchHttp(env, entry => {
+        if (entry.method === "server/discover") return wireReply(entry, {
+          ...batchDiscover, capabilities: { tools: {}, prompts: {}, resources: {} },
+        });
+        if (entry.method === "tools/list") return wireReply(entry, { tools: [{ ...batchTool, name: "café" }] });
+        if (entry.method === "tools/call") return wireReply(entry, textResult("tool body"));
+        if (entry.method === "prompts/list") return wireReply(entry, { prompts: [{
+          name: "greet", arguments: [{ name: "who", required: true }],
+        }] });
+        if (entry.method === "prompts/get") return wireReply(entry, {
+          messages: [{ role: "user", content: { type: "text", text: `prompt body ${entry.params?.arguments?.who}` } }],
+        });
+        if (entry.method === "resources/read") return wireReply(entry, {
+          contents: [{ uri: entry.params?.uri, text: "resource body" }],
+        });
+      }, async traffic => {
+        mock.setTurns([
+          { toolCalls: [{ id: "tool", name: "mcp_call_tool", args: { server_name: "wire", tool_name: "café", arguments: {} } }] },
+          { toolCalls: [{ id: "prompts", name: "mcp_list_prompts", args: { server: "wire" } }] },
+          { toolCalls: [{ id: "prompt", name: "mcp_get_prompt", args: { server: "wire", name: "greet", arguments: { who: "reader" } } }] },
+          { toolCalls: [{ id: "read", name: "read_mcp_resource", args: { server: "wire", uri: "file:///a%20b.txt" } }] },
+          { text: "done" },
+        ]);
+        const turn = await runJson(env, []);
+        assert(turn.code === 0 && ["tool", "prompts", "prompt", "read"].every((id, index) => {
+          const end = turn.ends.get(id);
+          return end && !end.isError && end.text.includes(["tool body", "greet", "prompt body reader", "resource body"][index]);
+        }), turn.stdout + turn.stderr);
+        const headers = traffic.map(entry => [entry.method, entry.headers.get("mcp-method"), entry.headers.get("mcp-name")]);
+        assert(isDeepStrictEqual(headers, [
+          ["server/discover", "server/discover", null], ["tools/list", "tools/list", null],
+          ["tools/call", "tools/call", "=?base64?Y2Fmw6k=?="], ["prompts/list", "prompts/list", null], ["prompts/get", "prompts/get", "greet"],
+          ["resources/read", "resources/read", "file:///a%20b.txt"],
+        ]), JSON.stringify(headers));
+        return "the method and each protocol name reached the loopback server";
+      }, batchStatelessConfig));
+
+    for (const fixture of [
+      { name: "[#24260] MCP stdio waits for the newline before dispatching fragmented replies", mode: "newline" },
+      { name: "[#24261] MCP stdio decodes split UTF-8 and skips blank CRLF frames", mode: "unicode" },
+      { name: "[#24263] MCP stdio reports an unterminated message at EOF", mode: "eof" },
+      { name: "[#24262] MCP stdio discards an oversized message and reads the next frame", mode: "large" },
+      { name: "[#24308] MCP stdio closes stdin and lets the server exit voluntarily", mode: "close" },
+      { name: "[#24313] MCP stdio initializes, lists and calls over real pipes in order", mode: "round-trip" },
+      { name: "[#24214] MCP stdio does not send a cancellation notification for timed-out initialize", mode: "timeout" },
+    ]) {
+      await runScenario(fixture.name, async env => {
+        const script = join(env.cwd, "stdio.cjs");
+        const pidFile = join(env.cwd, "pid");
+        const trace = join(env.cwd, "trace.jsonl");
+        const shutdown = join(env.cwd, "shutdown");
+        writeFileSync(script, `
+          const fs = require("node:fs");
+          const [pidFile, trace, shutdown, mode] = process.argv.slice(2);
+          fs.writeFileSync(pidFile, String(process.pid));
+          process.on("SIGTERM", () => {
+            fs.appendFileSync(shutdown, "terminated\\n");
+            process.exit(0);
+          });
+          const send = async chunk => new Promise(resolve => process.stdout.write(chunk, resolve));
+          const lines = require("node:readline").createInterface({ input: process.stdin });
+          let received = 0;
+          lines.on("line", line => {
+            received++;
+            fs.appendFileSync(trace, line + "\\n");
+          });
+          for await (const line of lines) {
+            const msg = JSON.parse(line);
+            const beforeReply = received;
+            if (mode === "timeout") continue;
+            let result;
+            if (msg.method === "initialize") result = ${JSON.stringify(wireInitialize("2025-06-18"))};
+            if (msg.method === "tools/list") result = { tools: [${JSON.stringify(batchTool)}] };
+            if (msg.method === "tools/call") result = ${JSON.stringify(textResult("café €"))};
+            if (result === undefined) continue;
+            const reply = JSON.stringify({jsonrpc: "2.0", id: msg.id, result});
+            if (mode === "eof") {
+              await send(reply);
+              process.exit(0);
+            }
+            if (msg.method === "tools/list" && mode === "large") {
+              const oversized = { jsonrpc: "2.0", id: msg.id, result: { tools: [{
+                name: "oversized", description: "x".repeat(16_777_217), inputSchema: { type: "object" },
+              }] } };
+              await send(JSON.stringify(oversized) + "\\n");
+            }
+            if (mode === "newline" || mode === "unicode") {
+              const bytes = Buffer.from(reply);
+              const split = mode === "unicode" && msg.method === "tools/call" ? bytes.indexOf(0xc3) + 1 : 7;
+              await send(bytes.subarray(0, split));
+              await Bun.sleep(15);
+              await send(bytes.subarray(split));
+              await Bun.sleep(15);
+              if (mode === "newline" && received !== beforeReply) process.exit(3);
+              await send(mode === "unicode" ? "\\r\\n\\r\\n" : "\\n");
+            } else await send(reply + "\\n");
+          }
+          fs.appendFileSync(shutdown, "stdin closed\\n");
+        `);
+        writeMcpConfig(env, { mcpServers: { wire: {
+          command: process.execPath, args: [script, pidFile, trace, shutdown, fixture.mode],
+          exposure: "direct", ...(fixture.mode === "timeout" ? { timeoutMs: 200 } : {}),
+        } } });
+        try {
+          if (fixture.mode === "eof" || fixture.mode === "timeout") {
+            const result = await mcpList(env);
+            const expected = fixture.mode === "eof" ? /incomplete JSON-RPC message/ : /timed out/i;
+            assert(result.code === 1 && expected.test(result.stdout + result.stderr)
+              && isDeepStrictEqual(parseJsonLines(readFileSync(trace, "utf8")).map(msg => msg.method), ["initialize"]),
+              result.stdout + result.stderr);
+            return "the failed initialization surfaced its transport error without sending another request";
+          }
+          const end = await runBatchProbe(env);
+          assert(!end.isError && end.text === "café €", end.text);
+          const messages = parseJsonLines(readFileSync(trace, "utf8"));
+          assert(isDeepStrictEqual(messages.map(msg => msg.method),
+            ["initialize", "notifications/initialized", "tools/list", "tools/call"]), JSON.stringify(messages));
+          assert(waitDead(Number(readFileSync(pidFile, "utf8")), 1000), "stdio child survived process shutdown");
+          if (fixture.mode === "close") assert(readFileSync(shutdown, "utf8") === "stdin closed\n", readFileSync(shutdown, "utf8"));
+          return "initialization and the UTF-8 tool exchange succeeded over child pipes";
+        } finally {
+          if (existsSync(pidFile)) await reapFixturePid(Number(readFileSync(pidFile, "utf8")));
+        }
+      });
+    }
+
+    for (const fixture of [
+      { name: "[#24357] SSE matches a string-form JSON-RPC response ID", mode: "string-id" },
+      { name: "[#24356] SSE resumes a response with the last event ID", mode: "resume" },
+    ]) {
+      await runScenario(fixture.name, env => {
+        let callId: number | undefined;
+        return withBatchHttp(env, entry => {
+          if (entry.method === "initialize" && fixture.mode === "resume") {
+            return wireReply(entry, wireInitialize("2025-06-18"), { "mcp-session-id": "resume-test" });
+          }
+          if (fixture.mode === "resume" && entry.method === "GET") {
+            return batchStream([`data: ${JSON.stringify(batchEnvelope(callId, textResult("resumed")))}\n\n`], batchSseHeaders);
+          }
+          if (entry.method !== "tools/call") return;
+          if (fixture.mode === "resume") {
+            callId = entry.id;
+            return batchStream(['id: checkpoint\ndata: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}\n\n'],
+              batchSseHeaders);
+          }
+          const response = { ...batchEnvelope(entry.id, textResult("string id")), id: String(entry.id) };
+          return batchStream([`id: event\nretry: 5\ndata: ${JSON.stringify(response)}\n\n`], batchSseHeaders);
+        }, async traffic => {
+          const end = await runBatchProbe(env);
+          const expected = fixture.mode === "resume" ? "resumed" : "string id";
+          assert(!end.isError && end.text === expected, end.text);
+          const get = traffic.filter(entry => entry.method === "GET");
+          assert(traffic.filter(entry => entry.method === "tools/call").length === 1
+            && get.length === (fixture.mode === "resume" ? 1 : 0)
+            && get.every(entry => entry.headers.get("last-event-id") === "checkpoint"
+              && entry.headers.get("mcp-session-id") === "resume-test"), JSON.stringify(traffic));
+          return "the compiled SSE client returned the expected result with one POST";
+        });
+      });
+    }
+
+    await runScenario("[#18952] Code Mode rejects dynamic module imports", async env => {
+      const [end] = await runBatchScripts(env, [
+        'try { await import("example-module"); return "imported"; } catch (error) { return error.constructor.name; }',
+      ]);
+      assert(!end.isError && scriptBody(end) === "ReferenceError", end.text);
+      return "the VM rejected the module import and the script caught the error";
+    });
+
+    await runScenario("[#18941] Code Mode interrupts a synchronous infinite loop at its deadline", async env => {
+      const started = performance.now();
+      const [end] = await runBatchScripts(env, ['// @options: {"timeout_ms": 200}\nwhile (true) {}']);
+      assert(end.isError && /(?:timed out|timeout)/i.test(scriptBody(end)) && performance.now() - started < 5000, end.text);
+      return "the interpreter returned a timeout before the outer process deadline";
+    });
+
+    await runScenario("[#18951] Code Mode evaluates generated functions inside the same VM", env =>
+      runCatalogQuery(env, `return { values: [eval("typeof process"), new Function("return typeof process")(),
+        tools.mcp__wire__probe.constructor("return typeof require")(),
+        (async () => {}).constructor("return typeof setTimeout")() instanceof Promise] }`,
+      [batchTool], result => assert(isDeepStrictEqual(result.values, ["undefined", "undefined", "undefined", true]),
+        JSON.stringify(result))));
+
+    await runScenario("[#18953] Code Mode protects built-ins used by the prelude and nested tool calls", env =>
+      withWireTools(env, [batchTool], async () => {
+        const result = await runRawWireCall(env, `
+          Array.prototype.toJSON = () => null;
+          Object.prototype.toJSON = () => 5;
+          Promise.prototype.then = () => {};
+          Map.prototype.get = () => undefined;
+          globalThis.JSON = { stringify: () => "x", parse: () => "x" };
+          store("k", [1]);
+          const reply = await tools.mcp__wire__probe({ values: [2] });
+          return { kept: load("k"), values: reply.structuredContent, encoded: JSON.stringify({ a: 1 }) };
+        `);
+        assert(isDeepStrictEqual(result, { kept: [1], values: [2], encoded: '{"a":1}' }), JSON.stringify(result));
+        return "the prelude retained its serializers, host exchange, and stored value";
+      }, (_, args) => ({ content: [], structuredContent: args.values }), "codemode"));
+
+    for (const fixture of [
+      { name: "[#24295] MCP output at the byte limit preserves text and image blocks", mode: "at-limit" },
+      { name: "[#24298] MCP text truncation preserves multibyte character boundaries", mode: "unicode" },
+    ]) {
+      await runScenario(fixture.name, env => {
+        const full = fixture.mode === "at-limit" ? "x".repeat(20_480) : `a${"é".repeat(20_000)}end`;
+        const image = { type: "image", mimeType: "image/png", data: TINY_PNG_BASE64 };
+        const content = [{ type: "text", text: full }, image];
+        return withWireTools(env, [batchTool], async () => {
+          const end = await runBatchProbe(env);
+          assert(!end.isError && isDeepStrictEqual(end.content[1], image) && end.content.length === 2, JSON.stringify(end.content));
+          if (fixture.mode === "at-limit") {
+            assert(end.content[0].text === full, "the at-limit text was changed");
+          } else {
+            const text = String(end.content[0].text);
+            const preview = /\n\n([\s\S]*?)…(\d+) chars truncated…([\s\S]*)$/.exec(text);
+            assert(preview && !text.includes("\uFFFD") && text.startsWith("Warning: truncated output")
+              && full.startsWith(preview[1]) && full.endsWith(preview[3])
+              && Buffer.byteLength(preview[1]) <= 10240 && Buffer.byteLength(preview[3]) <= 10240
+              && Array.from(preview[1] + preview[3]).length + Number(preview[2]) === Array.from(full).length,
+              JSON.stringify({ head: text.slice(0, 120), tail: text.slice(-120) }));
+          }
+          return "text and image blocks retained the expected bytes";
+        }, () => ({ content }));
+      });
+    }
+
+    await runScenario("[#24248] MCP preserves model text and image blocks and converts unsupported audio", env =>
+      withWireTools(env, [batchTool], async () => {
+        const end = await runBatchProbe(env);
+        const image = { type: "image", mimeType: "image/png", data: TINY_PNG_BASE64 };
+        assert(!end.isError && isDeepStrictEqual(end.content, [
+          { type: "text", text: "hello" }, image, { type: "text", text: "[audio audio/wav omitted]" },
+        ]), JSON.stringify(end.content));
+        return "the text and image bytes survived and audio had the placeholder";
+      }, () => ({ content: [{ type: "text", text: "hello" },
+        { type: "image", mimeType: "image/png", data: TINY_PNG_BASE64 },
+        { type: "audio", mimeType: "audio/wav", data: "" }] })));
+
+    await runScenario("[#20026] MCP opens a fresh session after HTTP 404 and retries exactly once", env => {
+      let initializeCount = 0;
+      return withBatchHttp(env, entry => {
+        const session = entry.headers.get("mcp-session-id");
+        if (entry.method === "initialize") return wireReply(entry, wireInitialize("2025-06-18"),
+          { "mcp-session-id": `wire-${++initializeCount}` });
+        if (entry.method === "tools/call") return session === "wire-1" ? new Response(null, { status: 404 })
+          : wireReply(entry, textResult("retried once"));
+      }, async traffic => {
+        const end = await runBatchProbe(env);
+        assert(!end.isError && end.text === "retried once" && initializeCount === 2
+          && isDeepStrictEqual(traffic.filter(entry => entry.method === "tools/call")
+            .map(entry => entry.headers.get("mcp-session-id")), ["wire-1", "wire-2"]), JSON.stringify(traffic));
+        return "one expired-session retry used the new session";
+      });
+    });
+
+    await runScenario("[#24369] HTTP MCP surfaces a second expired-session 404 after one reconnect", env => {
+      let opens = 0;
+      return withBatchHttp(env, entry => {
+        if (entry.method === "initialize") return wireReply(entry, wireInitialize("2025-06-18"),
+          { "mcp-session-id": `established-${++opens}` });
+        if (entry.method === "tools/call") return new Response("expired", { status: 404 });
+      }, async traffic => {
+        const end = await runBatchProbe(env);
+        const calls = traffic.filter(entry => entry.method === "tools/call");
+        assert(end.isError && /expired|404/i.test(end.text) && opens === 2
+          && isDeepStrictEqual(calls.map(entry => entry.headers.get("mcp-session-id")), ["established-1", "established-2"]),
+          end.text + JSON.stringify(calls));
+        return "a second expired-session response reached the model as an error";
+      });
+    });
+
+    for (const fixture of [
+      { name: "[#24286] MCP login rejects a non-HTTP authorization URL before opening the browser", mode: "scheme" },
+      { name: "[#24324] MCP OAuth refuses the token exchange for a callback with mismatched state", mode: "state" },
+      { name: "[#24288] MCP OAuth refuses a callback whose authorization issuer differs", mode: "issuer" },
+      { name: "[#24293] MCP OAuth accepts callbacks only on the configured path", mode: "path" },
+      { name: "[#20057] MCP OAuth registers a client if the server does not advertise client ID documents", mode: "register" },
+      { name: "[#20055] MCP OAuth uses explicit dynamic registration when client documents are advertised", mode: "dcr" },
+      { name: "[#24284] MCP OAuth registers a loopback client as a native application", mode: "application" },
+      { name: "[#20058] MCP OAuth registers the configured display name", mode: "name" },
+      { name: "[#20063] MCP OAuth with explicit client metadata mode fails when it is unsupported", mode: "cimd" },
+    ]) {
+      await runScenario(fixture.name, async env => {
+        const registrations: Record<string, unknown>[] = [];
+        const exchanges: URLSearchParams[] = [];
+        const server = loopbackFixture(async req => {
+          const url = new URL(req.url);
+          switch (url.pathname) {
+            case "/.well-known/oauth-protected-resource/mcp":
+              return Response.json({ resource: new URL("/mcp", url).href, authorization_servers: [url.origin] });
+            case "/.well-known/oauth-authorization-server":
+              return Response.json({
+                issuer: url.origin,
+                authorization_endpoint: fixture.mode === "scheme" ? "file:///example/authorize" : new URL("/authorize", url).href,
+                registration_endpoint: new URL("/register", url).href,
+                token_endpoint: new URL("/token", url).href,
+                response_types_supported: ["code"], code_challenge_methods_supported: ["S256"],
+                authorization_response_iss_parameter_supported: fixture.mode === "issuer",
+                client_id_metadata_document_supported: fixture.mode === "dcr",
+                token_endpoint_auth_methods_supported: ["none"],
+              });
+            case "/register": {
+              const registration = await req.json() as Record<string, unknown>;
+              registrations.push(registration);
+              return Response.json({ ...registration, client_id: "fixture-client" }, { status: 201 });
+            }
+            case "/token":
+              exchanges.push(new URLSearchParams(await req.text()));
+              return Response.json({ access_token: "fixture-grant", token_type: "Bearer" });
+            default:
+              return new Response(null, { status: 404 });
+          }
+        });
+        const capture = join(env.cwd, "browser-url");
+        const oauthCfg = {
+          callbackUrl: "http://127.0.0.1/callback",
+          ...(fixture.mode === "name" ? { clientName: "Loopback MCP test" } : {}),
+          ...(fixture.mode === "cimd" ? { clientRegistration: "cimd" } : {}),
+          ...(fixture.mode === "dcr" ? { clientRegistration: "dcr" } : {}),
+        };
+        writeFileSync(join(env.cwd, "xdg-open"),
+          '#!/bin/sh\nprintf "%s\\n" "$1" > "$BROWSER_CAPTURE.tmp"\nmv "$BROWSER_CAPTURE.tmp" "$BROWSER_CAPTURE"\n',
+          { mode: 0o755 });
+        writeMcpConfig(env, { mcpServers: { wire: { url: new URL("/mcp", server.url).href, oauth: oauthCfg } } });
+        const child = Bun.spawn([bin, "mcp", "login", "wire", "--timeout", "5"], {
+          cwd: env.cwd, env: { ...env.env, PATH: `${env.cwd}:${env.env.PATH}`, BROWSER_CAPTURE: capture },
+          stdin: "ignore", stdout: "pipe", stderr: "pipe",
+        });
+        const finished = Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+        try {
+          const deadline = performance.now() + 6000;
+          while (!existsSync(capture) && child.exitCode === null && performance.now() < deadline) await Bun.sleep(15);
+          if (fixture.mode === "scheme" || fixture.mode === "cimd") {
+            assert(child.exitCode !== null, "login did not return a validation error");
+            const [code, stdout, stderr] = await finished;
+            const expected = fixture.mode === "scheme" ? /invalid authorization endpoint/i : /does not support.*client.*metadata/i;
+            assert(code === 1 && expected.test(stdout + stderr) && !existsSync(capture)
+              && registrations.length === 0 && exchanges.length === 0, stdout + stderr);
+            return "login failed before client registration, browser launch, or exchange";
+          }
+          assert(existsSync(capture), child.exitCode === null ? "browser did not launch" : JSON.stringify(await finished));
+          const authorization = new URL(readFileSync(capture, "utf8").trim());
+          const redirect = new URL(authorization.searchParams.get("redirect_uri")!);
+          const state = authorization.searchParams.get("state");
+          assert(state && authorization.pathname === "/authorize" && registrations.length === 1
+            && authorization.searchParams.get("client_id") === "fixture-client", JSON.stringify(registrations));
+          if (fixture.mode === "application") assert(registrations[0].application_type === "native"
+            && isDeepStrictEqual(registrations[0].redirect_uris, [redirect.href]), JSON.stringify(registrations));
+          if (fixture.mode === "name") assert(registrations[0].client_name === "Loopback MCP test", JSON.stringify(registrations));
+          redirect.searchParams.set("state", state);
+          redirect.searchParams.set("code", "fixture-authorization");
+          if (fixture.mode === "issuer") redirect.searchParams.set("iss", "http://127.0.0.1:1");
+          const callback = (url: URL) => fetch(url, { signal: AbortSignal.timeout(2000) });
+          if (fixture.mode === "state" || fixture.mode === "path") {
+            const wrong = new URL(redirect);
+            if (fixture.mode === "state") wrong.searchParams.set("state", "some-other-request");
+            else wrong.pathname = "/different-callback";
+            const rejected = await callback(wrong);
+            await rejected.text();
+            assert(rejected.status === (fixture.mode === "state" ? 400 : 404) && exchanges.length === 0,
+              `unexpected callback result ${rejected.status}`);
+          }
+          const accepted = await callback(redirect);
+          await accepted.text();
+          const [code, stdout, stderr] = await finished;
+          if (fixture.mode === "issuer") {
+            assert(code === 1 && /issuer.*mismatch|unexpected.*issuer/i.test(stdout + stderr)
+              && exchanges.length === 0, stdout + stderr);
+          } else {
+            assert(code === 0 && exchanges.length === 1 && exchanges[0].get("grant_type") === "authorization_code"
+              && exchanges[0].get("code") === "fixture-authorization"
+              && exchanges[0].get("redirect_uri") === authorization.searchParams.get("redirect_uri"), stdout + stderr);
+          }
+          return "the loopback OAuth flow produced the expected registration and exchange behavior";
+        } finally {
+          await stopFixtureProcess(child);
+          await server.stop(true);
+        }
+      });
+    }
+
+    await runScenario("[#24241] MCP config loads explicit and inferred stdio and HTTP transports", env =>
+      withBatchHttp(env, entry => {
+        if (entry.method === "server/discover") return wireReply(entry, batchDiscover);
+      }, async (traffic, url) => {
+        writeMcpConfig(env, { mcpServers: {
+          files: { command: "unused", args: ["-y", "fixture"], env: { FLAG: "1" }, cwd: "sub", enabled: false },
+          typed: { type: "stdio", command: "unused", enabled: false },
+          docs: { type: "http", url: url.href, protocol: "2026-07-28", timeout: 30,
+            description: "Docs", headers: { Authorization: "Bearer test-token" } },
+          stream: { type: "streamable-http", url: url.href },
+        } });
+        const result = await mcpList(env, "--json");
+        assert(result.code === 0 && isDeepStrictEqual(mcpEntries(result.stdout).map(({name, state, tools}) => [name, state, tools]),
+          [["files", "disabled", []], ["typed", "disabled", []], ["docs", "connected", ["probe"]], ["stream", "connected", ["probe"]]])
+          && traffic.find(entry => entry.method === "server/discover")?.headers.get("authorization") === "Bearer test-token",
+          result.stdout + result.stderr);
+        return "stdio entries stayed disabled and both HTTP transport spellings connected";
+      }));
+
+    const discoveryProbe = (name: string, description: string, outputSchema?: Record<string, unknown>) =>
+      ({ ...batchTool, name, description, ...(outputSchema === undefined ? {} : { outputSchema }) });
+    const systemPrompt = (request: CapturedRequest) =>
+      request.messages.filter(message => message.role === "system").map(message => message.content).join("\n");
+
+    await runScenario("[#18868] Code Mode resolves a named tool within its namespace", env => runCatalogQuery(env, `
+      const found = [];
+      for (const name of ["wire.list", "Wire/list", "mcp__wire__list", "list"]) found.push(await api(name));
+      return { found };
+    `, [discoveryProbe("list", "List notes."), discoveryProbe("read", "Read one note.")], ({ found }) => {
+      assert(Array.isArray(found) && found.length === 4 && found.every(entry => entry === found[0])
+        && found[0].includes("tools.mcp__wire__list(") && !found[0].includes("tools.mcp__wire__read("), JSON.stringify(found));
+    }));
+
+    await runScenario("[#18873] Code Mode discovery helpers describe known tools and reject invalid queries", env =>
+      runCatalogQuery(env, `
+        let error;
+        try { await searchTools(1); } catch (caught) { error = caught.message; }
+        return { good: await describeTool("mcp__wire__read_note"), missing: await describeTool("nope"),
+          namespace: await describeNamespace("wire"), error };
+      `, [discoveryProbe("read_note", "Read one note.")], result => {
+        assert(typeof result.good === "string" && result.good.includes("codemode tool declaration:")
+          && result.missing === undefined && /searchTools\(\) expects a query string/.test(String(result.error))
+          && isDeepStrictEqual((result.namespace as any)?.tools, ["mcp__wire__read_note"]), JSON.stringify(result));
+      }));
+
+    await runScenario("[#18864] Code Mode shows the whole small namespace under alternate spellings", env =>
+      runCatalogQuery(env, 'return { bare: await api("Wire"), full: await api("mcp__wire") }', [
+        { ...discoveryProbe("read", "Read notes."), inputSchema: schemaProperties({ name: { type: "string" } }, ["name"]) },
+        discoveryProbe("list", "List notes."),
+      ], ({ bare, full }) => assert(typeof bare === "string" && bare === full && /\/\/ wire\n/.test(bare)
+        && bare.includes("// Read notes.") && bare.includes("// List notes.")
+        && bare.includes("tools.mcp__wire__read(args: { name: string })")
+        && bare.includes("tools.mcp__wire__list("), String(bare))));
+
+    await runScenario("[#21438] Code Mode reaches deferred MCP tools when tool_search is unavailable", env =>
+      withBatchHttp(env, entry => {
+        if (entry.method === "tools/call") return wireReply(entry, textResult("deferred result"));
+      }, async traffic => {
+        mock.setTurns([{ toolCalls: [{ id: "nested", name: "codemode", args: {
+          code: "return (await tools.mcp__wire__probe({})).content[0].text;",
+        } }] }, { text: "done" }]);
+        const turn = await runJson(env, ["--codemode", "--tools", "codemode"]);
+        const end = turn.ends.get("nested");
+        assert(turn.code === 0 && isDeepStrictEqual([...toolDefMap(turn.reqs[0]).keys()], ["codemode"])
+          && end && !end.isError && scriptBody(end) === "deferred result"
+          && traffic.some(entry => entry.method === "tools/call"), JSON.stringify([...turn.ends]));
+        return "only Code Mode was declared and the deferred tool returned its live result";
+      }, { exposure: "deferred" }));
+
+    await runScenario("[#21429] Direct MCP exposure advertises and invokes each discovered tool without Code Mode", env =>
+      withWireTools(env, [
+        { ...discoveryProbe("search", "Search notes."), annotations: { readOnlyHint: true } },
+        discoveryProbe("fail", "Report an error."), discoveryProbe("shot", "Take a snapshot."),
+      ], async () => {
+        mock.setTurns([{ toolCalls: [{ id: "search", name: "mcp__wire__search", args: { query: "direct" } }] },
+          { text: "done" }]);
+        const turn = await runJson(env, []);
+        const defs = [...toolDefMap(turn.reqs[0]).keys()];
+        assert(turn.code === 0 && !defs.includes("codemode")
+          && isDeepStrictEqual(defs.filter(name => name.startsWith("mcp__wire__")),
+            ["mcp__wire__search", "mcp__wire__fail", "mcp__wire__shot"])
+          && turn.ends.get("search")?.text === "direct guide\ndirect faq" && !turn.ends.get("search")?.isError,
+          JSON.stringify({ defs, result: turn.ends.get("search") }));
+        return "all direct tools were declared and the search result reached the model";
+      }, (_, args) => ({ content: textResult(`${args.query} guide`).content.concat(textResult(`${args.query} faq`).content) })));
+
+    await runScenario("[#21458] Code Mode cannot call itself or an excluded direct tool", async env => {
+      mock.setTurns([{ toolCalls: [{ id: "visibility", name: "codemode", args: { code: `
+        const seen = [];
+        for (const name of ["codemode", "bash"]) {
+          try { await tools[name]({}); seen.push("ran"); }
+          catch (error) { seen.push(error.constructor.name + ": " + error.message); }
+        }
+        return seen;
+      ` } }] }, { text: "done" }]);
+      const turn = await runJson(env, ["--codemode", "--tools", "codemode,read"]);
+      const end = turn.ends.get("visibility");
+      assert(turn.code === 0 && end && !end.isError, turn.stdout + turn.stderr);
+      const errors = JSON.parse(scriptBody(end));
+      assert(errors.length === 2 && errors.every((message: string, index: number) =>
+        message.startsWith("TypeError:") && message.includes(["codemode", "bash"][index]) && message.includes("does not exist")),
+        JSON.stringify(errors));
+      return "both calls were rejected inside the sandbox without dispatch";
+    });
+
+    await runScenario("[#18922] Code Mode converts a failed MCP call into a catchable Error", env =>
+      withBatchHttp(env, entry => {
+        if (entry.method === "tools/call") return wireError(entry, -32603, "tool exploded");
+      }, async traffic => {
+        const result = await runRawWireCall(env, `
+          try { await tools.mcp__wire__probe(); return { caught: false }; }
+          catch (error) { return { caught: error instanceof Error, message: error.message }; }
+        `);
+        assert(result.caught === true && String(result.message).includes("tool exploded")
+          && traffic.filter(entry => entry.method === "tools/call").length === 1, JSON.stringify(result));
+        return "the JSON-RPC failure was catchable as an Error in the live VM";
+      }, { exposure: "codemode" }));
+
+    await runScenario("[#18928] Code Mode resolves and enumerates dotted MCP namespaces", env => {
+      const names = ["members_list", "orgs_list"];
+      return withWireTools(env, names.map(name => discoveryProbe(name, "")), async () => {
+        const result = await runRawWireCall(env, `
+          const calls = [await tools.mcp__wire.members_list(), await tools.mcp.wire.orgs_list(), await tools.mcp.wire__orgs_list()];
+          const errors = [];
+          try { tools.mcp__wire.member_list; } catch (error) { errors.push(String(error)); }
+          try { await tools.mcp__wire({}); } catch (error) { errors.push(String(error)); }
+          return { calls: calls.map(call => call.content[0].text), same: tools.mcp__wire === tools.mcp.wire,
+            flat: "mcp__wire" in tools, members: Object.keys(tools.mcp__wire), errors };
+        `);
+        assert(isDeepStrictEqual(result.calls, ["members_list", "orgs_list", "orgs_list"])
+          && result.same === true && result.flat === false && isDeepStrictEqual(result.members, names)
+          && (result.errors as string[])[0]?.includes("Available: members_list, orgs_list")
+          && (result.errors as string[])[1]?.includes("is a namespace, not a tool"), JSON.stringify(result));
+        return "all three spellings worked and member and namespace diagnostics stayed distinct";
+      }, name => textResult(name), "codemode");
+    });
+
+    for (const fixture of [
+      { name: "[#24299] MCP pipe splits coalesced replies and server requests after fragmenting the first frame", mode: "coalesced" },
+      { name: "[#24300] MCP pipe accepts whitespace-only and CRLF frames between valid messages", mode: "whitespace" },
+      { name: "[#24302] MCP pipe recovers after both buffered and unterminated oversized frames", mode: "overflow" },
+      { name: "[#24216] MCP answers roots/list and handles the following catalog notification", mode: "roots" },
+    ]) {
+      await runScenario(fixture.name, async env => {
+        const stdio = join(env.cwd, "framing.cjs");
+        const trace = join(env.cwd, "framing.jsonl");
+        const pid = join(env.cwd, "fixture.pid");
+        const tool = { ...batchTool, description: "Find notes." };
+        writeFileSync(stdio, `
+          const fs = require("node:fs");
+          const [trace, pid, mode] = process.argv.slice(2);
+          fs.writeFileSync(pid, String(process.pid));
+          const lines = require("node:readline").createInterface({ input: process.stdin });
+          const send = chunk => new Promise(resolve => process.stdout.write(chunk, resolve));
+          const msg = (id, result) => JSON.stringify({ jsonrpc: "2.0", id, result });
+          const request = (id, method) => JSON.stringify({ jsonrpc: "2.0", id, method });
+          let lists = 0;
+          for await (const line of lines) {
+            const entry = JSON.parse(line);
+            fs.appendFileSync(trace, line + "\\n");
+            if (entry.method === "initialize") {
+              const hello = ${JSON.stringify(wireInitialize("2025-06-18"))};
+              if (mode === "roots") hello.capabilities.tools = { listChanged: true };
+              await send(msg(entry.id, hello) + "\\n");
+            }
+            if (entry.method === "tools/list") {
+              lists++;
+              const listed = msg(entry.id, {tools: [${JSON.stringify(tool)}]});
+              if (mode === "coalesced") {
+                const first = request("first", "ping");
+                await send(first.slice(0, 9));
+                await Bun.sleep(20);
+                await send(first.slice(9) + "\\n" + request("second", "ping") + "\\n" + listed + "\\n");
+              } else if (mode === "whitespace") {
+                await send("\\n\\r\\n  \\t\\r\\n" + request("whitespace", "ping") + "\\r\\n\\r\\n" + listed + "\\r\\n");
+              } else if (mode === "overflow") {
+                const oversized = id => JSON.stringify({
+                  jsonrpc: "2.0", id, method: "ping", params: { data: "x".repeat(16_777_217) },
+                });
+                await send(oversized("drop-complete") + "\\n" + request("before", "ping") + "\\n");
+                await send(oversized("drop-incomplete"));
+                await Bun.sleep(20);
+                await send("\\n" + request("after", "ping") + "\\n" + listed + "\\n");
+              } else {
+                await send(listed + "\\n");
+              }
+            }
+            if (entry.method === "tools/call") {
+              if (mode === "roots") {
+                await send(request("roots", "roots/list") + "\\n");
+                await send(JSON.stringify({jsonrpc:"2.0",method:"notifications/tools/list_changed"}) + "\\n");
+              }
+              await send(msg(entry.id, ${JSON.stringify(textResult("wire result"))}) + "\\n");
+            }
+          }
+        `);
+        writeMcpConfig(env, { mcpServers: { wire: { command: process.execPath, args: [stdio, trace, pid, fixture.mode],
+          exposure: "direct", timeoutMs: 2500 } } });
+        try {
+          mock.setTurns([
+            { toolCalls: [{ id: "probe", name: "mcp__wire__probe", args: {} }] },
+            { toolCalls: [{ id: "again", name: "mcp__wire__probe", args: {} }] },
+            { text: "done" },
+          ]);
+          const turn = await runJson(env, []);
+          assert(turn.code === 0 && ["probe", "again"].every(id => {
+            const end = turn.ends.get(id);
+            return end && !end.isError && end.text === "wire result";
+          }), JSON.stringify([...turn.ends]));
+          const seen = parseJsonLines(readFileSync(trace, "utf8"));
+          if (fixture.mode === "roots") {
+            const roots = seen.filter(entry => entry.id === "roots");
+            assert(roots.length === 2 && roots.every(entry => {
+              const paths = (entry.result as { roots: { uri: string; name: string }[] })?.roots;
+              return paths?.length === 1 && new URL(paths[0].uri).pathname === env.cwd && paths[0].name === "workspace";
+            }) && seen.filter(entry => entry.method === "tools/list").length > 1, JSON.stringify(seen));
+          } else {
+            const expected = fixture.mode === "coalesced" ? ["first", "second"] : fixture.mode === "whitespace"
+              ? ["whitespace"] : ["before", "after"];
+            const replies = seen.filter(entry => typeof entry.id === "string").map(entry => [entry.id, entry.result]);
+            assert(isDeepStrictEqual(replies, expected.map(id => [id, {}])), JSON.stringify(seen));
+          }
+          return "the live pipe responded to each valid request and both tool calls";
+        } finally {
+          if (existsSync(pid)) await reapFixturePid(Number(readFileSync(pid, "utf8")));
+        }
+      });
+    }
+
+    await runScenario("[#24311] MCP reports spawn failure when a configured program cannot open", async env => {
+      const missing = join(env.cwd, "no-executable");
+      writeMcpConfig(env, { mcpServers: { wire: { command: missing, exposure: "direct" } } });
+      const result = await mcpList(env);
+      assert(result.code === 1 && result.stdout.includes("wire: failed") && result.stdout.includes(missing)
+        && /spawn|No such file|ENOENT/i.test(result.stdout + result.stderr)
+        && !result.stdout.includes("tools:"), result.stdout + result.stderr);
+      return "the missing executable produced a startup error before tools were advertised";
+    });
+
+    await runScenario("[#24205] MCP preserves tool properties across paginated discovery", env =>
+      withBatchHttp(env, entry => {
+        if (entry.method === "tools/list") return wireReply(entry, entry.params?.cursor === "page2"
+          ? { tools: [{ name: "read", description: "Read note.", inputSchema: schemaProperties({ id: { type: "string" } }, ["id"]),
+            outputSchema: { type: "object" }, annotations: { readOnlyHint: true } }], nextCursor: "" }
+          : { tools: [{ name: "search", description: "Search notes.", inputSchema: schemaProperties({ query: { type: "string" } }) }],
+            nextCursor: "page2" });
+        if (entry.method === "tools/call") return wireReply(entry, textResult(String(entry.params?.arguments?.id)));
+      }, async traffic => {
+        mock.setTurns([{ toolCalls: [{ id: "second-page", name: "mcp__wire__read", args: { id: "page-two-id" } }] }, { text: "done" }]);
+        const turn = await runJson(env, []);
+        const defs = toolDefMap(turn.reqs[0]);
+        const end = turn.ends.get("second-page");
+        assert(turn.code === 0 && defs.get("mcp__wire__search")?.description === "Search notes."
+          && isDeepStrictEqual(defs.get("mcp__wire__read")?.parameters, schemaProperties({ id: { type: "string" } }, ["id"]))
+          && end && !end.isError && end.text === "page-two-id"
+          && isDeepStrictEqual(traffic.filter(entry => entry.method === "tools/list").map(entry => entry.params?.cursor),
+            [undefined, "page2"]), JSON.stringify({ defs: [...defs], end }));
+        return "both page definitions reached the model and the second-page tool was callable";
+      }));
+
+    await runScenario("[#24227] MCP rejects unsupported input and bounds endlessly repeated input requests", env =>
+      withBatchHttp(env, entry => {
+        if (entry.method === "server/discover") return wireReply(entry, batchDiscover);
+        if (entry.method !== "tools/call") return;
+        if (entry.params?.arguments?.loop) return wireReply(entry, { resultType: "input_required", requestState: "again" });
+        return wireReply(entry, {
+          resultType: "input_required", inputRequests: { extra: { method: "elicitation/create", params: {} } },
+        });
+      }, async traffic => {
+        mock.setTurns([
+          { toolCalls: [{ id: "form", name: "mcp__wire__probe", args: {} }] },
+          { toolCalls: [{ id: "loop", name: "mcp__wire__probe", args: { loop: true } }] },
+          { text: "done" },
+        ]);
+        const turn = await runJson(env, []);
+        const form = turn.ends.get("form");
+        const loop = turn.ends.get("loop");
+        const calls = traffic.filter(entry => entry.method === "tools/call");
+        assert(turn.code === 0 && form?.isError
+          && form.text.includes("MCP server asked for input this client does not provide: elicitation/create")
+          && loop?.isError && loop.text.includes("still asks for input after 16 rounds")
+          && calls.filter(entry => !entry.params?.arguments?.loop).length === 1
+          && calls.filter(entry => entry.params?.arguments?.loop).length === 16, JSON.stringify({ form, loop, calls }));
+        return "unsupported elicitation failed immediately and repeated requests stopped at the round limit";
+      }, batchStatelessConfig));
+
+    await runScenario("[#24231] MCP mirrors valid stateless headers and withholds tools with invalid annotations", env =>
+      withBatchHttp(env, entry => {
+        if (entry.method === "server/discover") return wireReply(entry, batchDiscover);
+        if (entry.method === "tools/list") return wireReply(entry, { tools: [
+          { ...batchTool, inputSchema: schemaProperties({
+            region: { type: "string", "x-mcp-header": "Region" }, urgent: { type: "boolean", "x-mcp-header": "Urgent" },
+          }) },
+          { name: "duplicate", inputSchema: schemaProperties({
+            a: { type: "string", "x-mcp-header": "Region" }, b: { type: "integer", "x-mcp-header": "region" },
+          }) },
+          { name: "bad_value", inputSchema: schemaProperties({ a: { type: "object", "x-mcp-header": "Payload" } }) },
+        ] });
+        if (entry.method === "tools/call") return wireReply(entry, textResult("accepted"));
+      }, async traffic => {
+        const args = { region: "Café", urgent: false };
+        mock.setTurns([{ toolCalls: [{ id: "headers", name: "mcp__wire__probe", args }] }, { text: "done" }]);
+        const turn = await runJson(env, []);
+        const defs = [...toolDefMap(turn.reqs[0]).keys()].filter(name => name.startsWith("mcp__wire__"));
+        const call = traffic.find(entry => entry.method === "tools/call");
+        assert(turn.code === 0 && turn.ends.get("headers")?.text === "accepted" && isDeepStrictEqual(defs, ["mcp__wire__probe"])
+          && isDeepStrictEqual(call?.params?.arguments, args)
+          && call?.headers.get("mcp-param-region") === "=?base64?Q2Fmw6k=?="
+          && call.headers.get("mcp-param-urgent") === "false", JSON.stringify({ defs, call }));
+        return "only the valid tool appeared and the wire carried the exact mirrored values";
+      }, batchStatelessConfig));
+
+    for (const fixture of [
+      { name: "[#22306] Code Mode renders text items, return value and console output in order",
+        code: 'text("one"); console.log("log", 1); text({ two: 2 }); return "three";',
+        text: '==> text 1/3 <==\none\n==> text 2/3 <==\n{"two":2}\n==> text 3/3 <==\nthree\n<console_output>\nlog 1\n</console_output>' },
+      { name: "[#22313] Code Mode calls a deferred tool found in ALL_TOOLS", mode: "deferred" },
+      { name: "[#22316] Code Mode reports the failure and the calls that completed before it", mode: "failure" },
+    ]) {
+      await runScenario(fixture.name, async env => {
+        if (fixture.code !== undefined) {
+          const [end] = await runBatchScripts(env, [fixture.code]);
+          assert(!end.isError && scriptBody(end) === fixture.text, end.text);
+          return "the result preserved all items followed by the console block";
+        }
+        return withWireTools(env, [discoveryProbe("probe", "A tool reachable through scripts.")], async () => {
+          if (fixture.mode === "deferred") {
+            mock.setTurns([{ toolCalls: [{ id: "catalog", name: "codemode", args: { code: `
+              const found = ALL_TOOLS.some(tool => tool.name === "mcp__wire__probe");
+              const result = await tools.mcp__wire__probe({});
+              return [result.content[0].text, found];
+            ` } }] }, { text: "done" }]);
+            const turn = await runJson(env, ["--codemode", "--tools", "codemode"]);
+            const end = turn.ends.get("catalog");
+            assert(turn.code === 0 && !toolDefMap(turn.reqs[0]).has("mcp__wire__probe") && end && !end.isError
+              && scriptBody(end) === '["nested result",true]', JSON.stringify(end));
+          } else {
+            const [end] = await runBatchScripts(env, ['await tools.mcp__wire__probe({}); throw new Error("boom");']);
+            assert(end.isError && scriptBody(end).includes("Error: boom")
+              && scriptBody(end).includes("Tool calls made before the failure (they are not undone): mcp__wire__probe (ok)"), end.text);
+          }
+          return "the live MCP call was reflected in the script result and the model's tool catalog";
+        }, () => textResult("nested result"), fixture.mode === "deferred" ? "deferred" : "codemode");
+      });
+    }
+
+    for (const fixture of [
+      { name: "[#22307] Code Mode spills full text above a small script token budget", code:
+        '// @options: {"max_output_tokens":20}\ntext("BEGIN" + "x".repeat(1000) + "END");',
+        expected: "BEGIN" + "x".repeat(1000) + "END" },
+      { name: "[#22311] Code Mode saves emitted image bytes and attaches the same PNG to the result", code:
+        `image("data:image/png;base64,${TINY_PNG_BASE64}");`, expected: TINY_PNG_BASE64 },
+      { name: "[#22312] Code Mode reads a real text file and re-emits a real image file", code:
+        'const picture = await tools.read({path:"pixel.png"}); image(picture); text(await tools.read({path:"note.txt"}));',
+        expected: TINY_PNG_BASE64 },
+    ]) {
+      await runScenario(fixture.name, async env => {
+        if (fixture.code.includes("tools.read")) {
+          writeFileSync(join(env.cwd, "pixel.png"), Buffer.from(TINY_PNG_BASE64, "base64"));
+          writeFileSync(join(env.cwd, "note.txt"), "hello");
+        }
+        const [end] = await runBatchScripts(env, [fixture.code]);
+        assert(!end.isError, end.text);
+        if (fixture.expected === TINY_PNG_BASE64) {
+          const saved = /\[Image saved to (\S+) \(image\/png, \d+B\)\]/.exec(end.text);
+          assert(saved && readFileSync(saved[1]).toString("base64") === fixture.expected
+            && end.content.some(item => item.type === "image" && item.data === fixture.expected)
+            && (!fixture.code.includes("tools.read") || end.text.includes("hello")), end.text);
+        } else {
+          const saved = /\[Full output: (\S+).*\]/.exec(end.text);
+          assert(saved && /Warning: truncated output/.test(end.text) && end.text.includes("BEGIN")
+            && end.text.includes("END") && readFileSync(saved[1], "utf8") === fixture.expected, end.text);
+        }
+        return "the referenced file contained the full expected bytes";
+      });
+    }
+
+    await runScenario("[#22294] Code Mode preserves structured MCP error values and rejects protocol failures", env =>
+      withBatchHttp(env, entry => {
+        if (entry.method !== "tools/call") return;
+        return entry.params?.arguments?.protocol ? wireError(entry, -32603, "tool transport failed")
+          : wireReply(entry, { ...textResult("permission denied"), structuredContent: { allowed: false }, isError: true });
+      }, async () => {
+        const result = await runRawWireCall(env, `
+          const value = await tools.mcp__wire__probe({});
+          let error = "";
+          try { await tools.mcp__wire__probe({ protocol: true }); } catch (failure) { error = failure.message; }
+          return { value, error };
+        `);
+        assert(isDeepStrictEqual(result.value, { ...textResult("permission denied"), structuredContent: { allowed: false }, isError: true })
+          && String(result.error).includes("tool transport failed"), JSON.stringify(result));
+        return "the tool error value survived and the protocol error became an exception";
+      }, { exposure: "codemode" }));
+
+    for (const fixture of [
+      { name: "[#24217] MCP falls back to stateless discovery after an explicit initialize rejection", revision: "rejected" },
+      { name: "[#24220] MCP follows a stateless initialize response with discovery before tools/list", revision: "selected" },
+    ]) {
+      await runScenario(fixture.name, env => withBatchHttp(env, entry => {
+        if (entry.method === "initialize") {
+          return fixture.revision === "selected" ? wireReply(entry, wireInitialize(statelessRevision))
+            : wireError(entry, -32022, "Unsupported protocol version");
+        }
+        if (entry.method === "server/discover") return wireReply(entry, {
+          ...batchDiscover, resultType: "complete", instructions: "Stateless docs.",
+          _meta: { "io.modelcontextprotocol/serverInfo": { name: "stateless-docs", version: "1.0" } },
+        });
+        if (entry.method === "tools/call") return wireReply(entry, { ...textResult("stateless docs"), resultType: "complete" });
+      }, async traffic => {
+        const end = await runBatchProbe(env);
+        assert(!end.isError && end.text === "stateless docs"
+          && isDeepStrictEqual(traffic.map(entry => entry.method), ["initialize", "server/discover", "tools/list", "tools/call"])
+          && traffic.slice(1).every(entry => entry.headers.get("mcp-protocol-version") === statelessRevision
+            && !entry.headers.has("mcp-session-id")), JSON.stringify({ end, traffic }));
+        for (const entry of traffic.slice(1)) {
+          const meta = (entry.params as { _meta?: Record<string, unknown> })?._meta;
+          assert(meta?.["io.modelcontextprotocol/protocolVersion"] === statelessRevision
+            && (meta["io.modelcontextprotocol/clientInfo"] as { name?: string })?.name === "mito",
+            JSON.stringify(entry.params));
+        }
+        return "initialize, discovery, listing and invocation used the expected protocol sequence";
+      }));
+    }
+
+    await runScenario("[#18946] Code Mode stops excessive script output even when the script catches exceptions", async env => {
+      const [textOverrun, entriesOverrun] = await runBatchScripts(env, [
+        'const block = "x".repeat(1 << 20); for (;;) { try { text(block); } catch {} }',
+        'for (;;) { try { text(""); } catch {} }',
+      ]);
+      for (const end of [textOverrun, entriesOverrun]) {
+        assert(end.isError && /RangeError.*script output exceeded/is.test(end.text) && !/timed out/i.test(end.text), end.text.slice(-500));
+      }
+      return "the VM terminated both byte-count and item-count overruns as output errors";
+    });
+
+    await runScenario("[#22317] Code Mode discovery helpers agree with the live tool catalog", env =>
+      runCatalogQuery(env, `
+        const hits = await searchTools("issues", { namespace: "wire" });
+        const apiText = await api("wire");
+        const tool = await describeTool("mcp__wire__list_issues");
+        const namespace = await describeNamespace("wire");
+        return { names: hits.map(hit => hit.name), api: apiText.includes("tools.mcp__wire__list_issues("),
+          sample: tool.includes("mcp__wire__list_issues(args:"),
+          namespace: namespace.tools, listed: ALL_TOOLS.some(tool => tool.name === "mcp__wire__list_issues") };
+      `, [discoveryProbe("list_issues", "List issues in a repository.")], result => {
+        assert(isDeepStrictEqual(result, { names: ["mcp__wire__list_issues"], api: true,
+          sample: true, namespace: ["mcp__wire__list_issues"], listed: true }), JSON.stringify(result));
+      }));
+
+    await runScenario("[#18872] Code Mode searches tools within a namespace using tool text alone", env =>
+      withBatchHttp(env, entry => {
+        if (entry.method === "initialize") return wireReply(entry, {
+          ...wireInitialize("2025-06-18"), instructions: "Repositories are owner/name.",
+        });
+        if (entry.method === "tools/list") return wireReply(entry, { tools: [
+          discoveryProbe("get_release", "Get latest release. Drafts are left out."),
+          discoveryProbe("create_comment", "Create a comment."),
+        ] });
+      }, async () => {
+        const result = await runRawWireCall(env, `
+          const q = async word => (await searchTools(word, { namespace: "wire" })).map(hit => hit.name);
+          return { drafts: await q("drafts"), instructions: await q("owner name") };
+        `);
+        assert(isDeepStrictEqual(result, { drafts: ["mcp__wire__get_release"], instructions: [] }), JSON.stringify(result));
+        return "tool descriptions matched and shared namespace instructions did not";
+      }, { exposure: "codemode" }));
+
+    await runScenario("[#21349] Code Mode settings change which tools the model can call directly", async env => {
+      writeFileSync(join(env.cwd, "notes.txt"), "read through script");
+      const settings = join(env.agentDir, "settings.json");
+      for (const mode of ["on", "only", "off"]) {
+        writeFileSync(settings, mode === "off" ? "{}" : JSON.stringify({ codemode: { mode } }));
+        mock.setTurns(mode === "only" ? [
+          { toolCalls: [{ id: "read", name: "codemode", args: { code: 'return await tools.read({path:"notes.txt"});' } }] },
+          { text: "done" },
+        ] : [{ text: "done" }]);
+        const result = await runJson(env, ["--tools", mode === "off" ? "read" : "read,codemode"]);
+        assert(result.code === 0 && result.reqs.length > 0, result.stdout + result.stderr);
+        const tools = toolDefMap(result.reqs[0]);
+        const system = systemPrompt(result.reqs[0]);
+        if (mode === "only") {
+          const end = result.ends.get("read");
+          assert(tools.has("codemode") && !tools.has("read") && system.includes("### `read`")
+            && end && !end.isError && scriptBody(end) === "read through script", JSON.stringify({ tools: [...tools], end }));
+        } else {
+          assert(tools.has("read") && tools.has("codemode") === (mode === "on")
+            && !system.includes("### `read`"), JSON.stringify({ mode, tools: [...tools] }));
+        }
+      }
+      return "on offered both tools, only routed the read through Code Mode, and off offered read";
+    });
+
+    await runScenario("[#24282] MCP OAuth scope escalation asks for sign-in without using a refresh token", async env => {
+      const received: (string | null)[] = [];
+      const tokenRequests: string[] = [];
+      const server = loopbackFixture(async req => {
+        const url = new URL(req.url);
+        if (url.pathname === "/token") {
+          tokenRequests.push(await req.text());
+          return Response.json({ error: "invalid_grant" }, { status: 400 });
+        }
+        const auth = req.headers.get("authorization");
+        received.push(auth);
+        if (req.method !== "POST") return new Response(null, { status: 405 });
+        const entry = await req.json() as HttpExchange;
+        if (entry.method === "initialize") return wireReply(entry, wireInitialize("2025-06-18"));
+        if (entry.method === "tools/list") return wireReply(entry, { tools: [batchTool] });
+        if (entry.method === "tools/call") return new Response("need write scope", {
+          status: 403, headers: { "www-authenticate": 'Bearer error="insufficient_scope", scope="write"' },
+        });
+        return new Response(null, { status: 202 });
+      });
+      try {
+        const url = new URL("/mcp", server.url).href;
+        const dir = join(env.agentDir, "mcp-oauth");
+        mkdirSync(dir, { recursive: true });
+        const state = join(dir, "wire.json");
+        writeFileSync(state, JSON.stringify({
+          serverUrl: url, tokens: { token_type: "Bearer", access_token: "read-token", refresh_token: "existing-refresh", scope: "read" },
+          clientInformation: { client_id: "fixture", token_endpoint_auth_method: "none" },
+          discovery: { authorizationServerUrl: server.url.origin, authorizationServerMetadata: {
+            issuer: server.url.origin, authorization_endpoint: new URL("/authorize", server.url).href,
+            token_endpoint: new URL("/token", server.url).href, response_types_supported: ["code"],
+          } },
+        }), { mode: 0o600 });
+        writeMcpConfig(env, { mcpServers: { wire: { url, exposure: "direct", oauth: {} } } });
+        const end = await runBatchProbe(env);
+        const saved = JSON.parse(readFileSync(state, "utf8"));
+        assert(end.isError && /sign.in|authoriz.*required/i.test(end.text) && end.text.includes("write")
+          && received.includes("Bearer read-token") && tokenRequests.length === 0 && saved.tokens.scope === "read",
+          JSON.stringify({ end, received, tokenRequests, saved }));
+        return "the challenged grant stayed intact and the client requested additional authorization";
+      } finally {
+        await server.stop(true);
+      }
+    });
+
+    await runScenario("[#24226] Stateless MCP supplies roots and resends the request until it completes", env => {
+      const answered: unknown[] = [];
+      return withBatchHttp(env, entry => {
+        if (entry.method === "server/discover") return wireReply(entry, batchDiscover);
+        if (entry.method !== "tools/call") return;
+        const params = entry.params as Record<string, unknown> | undefined;
+        if (params?.requestState === "second") {
+          answered.push(params.inputResponses);
+          return wireReply(entry, { resultType: "complete", ...textResult("roots accepted") });
+        }
+        if (params?.requestState === "first") answered.push(params.inputResponses);
+        const round = params?.requestState === "first" ? "second" : "first";
+        return wireReply(entry, { resultType: "input_required", requestState: round,
+          inputRequests: { [round]: { method: "roots/list", params: {} } } });
+      }, async traffic => {
+        const end = await runBatchProbe(env);
+        const calls = traffic.filter(entry => entry.method === "tools/call");
+        assert(!end.isError && end.text === "roots accepted" && calls.length === 3 && answered.length === 2,
+          JSON.stringify({ end, calls, answered }));
+        assert(calls.every(entry => entry.params?.name === "probe" && isDeepStrictEqual(entry.params?.arguments, {}))
+          && answered.every((response, i) => {
+            const roots = (response as Record<string, { result?: { roots?: { uri: string }[] }; roots?: { uri: string }[] }>)
+              ?.[i === 0 ? "first" : "second"];
+            const rows = roots?.result?.roots ?? roots?.roots;
+            return rows?.length === 1 && new URL(rows[0].uri).pathname === env.cwd;
+          }), JSON.stringify({ calls, answered }));
+        return "both rounds carried the isolated workspace root and preserved the original call";
+      }, batchStatelessConfig);
+    });
+
+    await runScenario("[#24234] Stateless MCP refreshes tool header annotations and retries one mismatch", env => {
+      let lists = 0;
+      let calls = 0;
+      return withBatchHttp(env, entry => {
+        if (entry.method === "server/discover") return wireReply(entry, batchDiscover);
+        if (entry.method === "tools/list") return wireReply(entry, { tools: [{
+          ...batchTool, inputSchema: schemaProperties({ region: { type: "string", "x-mcp-header": ++lists === 1 ? "Old" : "New" } }),
+        }] });
+        if (entry.method === "tools/call") {
+          if (++calls === 1) return wireError(entry, -32020, "Header mismatch: Mcp-Param-Old");
+          return wireReply(entry, textResult("correct headers"));
+        }
+      }, async traffic => {
+        mock.setTurns([{ toolCalls: [{ id: "retry", name: "mcp__wire__probe", args: { region: "north" } }] }, { text: "done" }]);
+        const turn = await runJson(env, []);
+        const end = turn.ends.get("retry");
+        const headers = traffic.filter(entry => entry.method === "tools/call")
+          .map(entry => [entry.headers.get("mcp-param-old"), entry.headers.get("mcp-param-new")]);
+        assert(turn.code === 0 && end && !end.isError && end.text === "correct headers" && lists === 2
+          && isDeepStrictEqual(headers, [["north", null], [null, "north"]]), JSON.stringify({ end, lists, headers }));
+        return "the retried call carried only the freshly advertised parameter header";
+      }, batchStatelessConfig);
+    });
+
+    // Batch 10. Config precedence, provider-facing names, and extension registrations.
+
+    const projectMcp = (env: IsolatedEnv, config: unknown, trusted: boolean) => {
+      const dir = join(env.cwd, ".pi");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "mcp.json"), JSON.stringify(config));
+      writeFileSync(join(env.agentDir, "settings.json"), JSON.stringify({
+        defaultProjectTrust: trusted ? "always" : "never",
+      }));
+    };
+
+    await runScenario("[#20013] MCP loads trusted project servers and reports invalid entries", env =>
+      withBatchHttp(env, () => undefined, async (traffic, url) => {
+        writeMcpConfig(env, { mcpServers: { global: { url: url.href } } });
+        const config = { mcpServers: { local: { url: url.href }, broken: { args: ["missing command"] } } };
+        projectMcp(env, config, true);
+        const trusted = await mcpList(env, "--json");
+        assert(trusted.code === 1 && isDeepStrictEqual(
+          mcpEntries(trusted.stdout).map(row => [row.name, row.state]), [["global", "connected"], ["local", "connected"]])
+          && JSON.parse(trusted.stdout).errors.some((error: string) => error.includes('server "broken" needs')), trusted.stdout);
+        projectMcp(env, config, false);
+        const untrusted = await mcpList(env, "--json");
+        assert(untrusted.code === 0 && isDeepStrictEqual(mcpEntries(untrusted.stdout).map(row => row.name), ["global"])
+          && traffic.filter(entry => entry.method === "initialize").length === 3, untrusted.stdout);
+        return "trust enabled the project connection and validation";
+      }));
+
+    await runScenario("[#20014] Trusted project MCP overrides retain the original transport", env =>
+      withBatchHttp(env, () => undefined, async (traffic, url) => {
+        writeMcpConfig(env, { mcpServers: { docs: { url: url.href, exposure: "direct" } } });
+        projectMcp(env, { mcpServers: { docs: { enabled: false, exposure: "codemode" } } }, true);
+        const disabled = await runJson(env, []);
+        assert(disabled.code === 0 && !toolDefMap(disabled.reqs[0]).has("mcp__docs__probe") && traffic.length === 0,
+          disabled.stdout + disabled.stderr);
+        projectMcp(env, { mcpServers: { docs: { enabled: true, exposure: "codemode" } } }, true);
+        mock.setTurns([{ text: "ready" }]);
+        const turn = await runJson(env, []);
+        const tools = toolDefMap(turn.reqs[0]);
+        assert(turn.code === 0 && tools.has("codemode") && !tools.has("mcp__docs__probe")
+          && traffic.filter(entry => entry.method === "tools/list").length === 1, turn.stdout + turn.stderr);
+        return "the project changed exposure and enablement while keeping the HTTP endpoint";
+      }));
+
+    await runScenario("[#24247] MCP recognizes project overrides without transport fields", env =>
+      withBatchHttp(env, () => undefined, async (traffic, url) => {
+        writeMcpConfig(env, { mcpServers: { docs: { url: url.href } } });
+        for (const override of [{ enabled: false }, {}]) {
+          projectMcp(env, { mcpServers: { docs: override } }, true);
+          const result = await runJson(env, []);
+          assert(result.code === 0 && (traffic.filter(entry => entry.method === "tools/list").length === 1) ===
+            !("enabled" in override), result.stdout + result.stderr);
+        }
+        assert(traffic.filter(entry => entry.method === "initialize").length === 1, JSON.stringify(traffic));
+        return "both project entries reused the global transport";
+      }));
+
+    const checkWireNames = async (env: IsolatedEnv, serverName: string, rawNames: string[],
+      checkNames: (names: string[]) => void) => withBatchHttp(env, entry => {
+        if (entry.method === "tools/list") return wireReply(entry, { tools: rawNames.map(name => ({ ...batchTool, name })) });
+        if (entry.method === "tools/call") return wireReply(entry, textResult(String(entry.params?.name)));
+      }, async (traffic, url) => {
+        writeMcpConfig(env, { mcpServers: { [serverName]: { url: url.href, exposure: "direct" } } });
+        mock.setTurns([{ text: "ready" }]);
+        const first = await runJson(env, []);
+        assert(first.code === 0 && first.reqs.length === 1, first.stdout + first.stderr);
+        const names = [...toolDefMap(first.reqs[0]).keys()].filter(name => name.startsWith("mcp__"));
+        assert(names.length === rawNames.length && new Set(names).size === rawNames.length, JSON.stringify(names));
+        checkNames(names);
+        mock.setTurns([...names.map((name, index) => ({
+          toolCalls: [{ id: `name-${index}`, name, args: { value: index } }],
+        })), { text: "done" }]);
+        const second = await runJson(env, []);
+        assert(second.code === 0 && isDeepStrictEqual(
+          [...toolDefMap(second.reqs[0]).keys()].filter(name => name.startsWith("mcp__")), names), second.stdout + second.stderr);
+        for (const [index, raw] of rawNames.entries()) {
+          const end = second.ends.get(`name-${index}`);
+          assert(end && !end.isError && end.text === raw, JSON.stringify(end));
+        }
+        const calls = traffic.filter(entry => entry.method === "tools/call").map(entry => entry.params);
+        assert(isDeepStrictEqual(calls, rawNames.map((name, index) => ({ name, arguments: { value: index } }))),
+          JSON.stringify(calls));
+        return "each advertised name dispatched to the original MCP name with its arguments";
+      });
+
+    await runScenario("[#24274] MCP normalizes punctuation and dispatches the advertised name", env =>
+      checkWireNames(env, "my-server", ["get.item/v2"], names =>
+        assert(isDeepStrictEqual(names, ["mcp__my_server__get_item_v2"]), JSON.stringify(names))));
+
+    await runScenario("[#24275] MCP gives long tool names distinct stable 64-character names", env =>
+      checkWireNames(env, "server", ["x".repeat(100), "x".repeat(100) + "y"], names =>
+        assert(names.every(name => name.length === 64 && /^mcp__server__x+_[0-9a-f]{8}$/.test(name)), JSON.stringify(names))));
+
+    await runScenario("[#24276] MCP disambiguates names that sanitize to the same spelling", env =>
+      checkWireNames(env, "s", ["a_b", "a-b"], names =>
+        assert(names[0] === "mcp__s__a_b" && /^mcp__s__a_b_[0-9a-f]{8}$/.test(names[1]), JSON.stringify(names))));
+
+    await runScenario("[#20021] MCP provider-safe aliases route both truncated and colliding names", env =>
+      checkWireNames(env, "my-server", ["search", "get.item/v2", "x".repeat(100), "a_b", "a-b"], names =>
+        assert(names[0] === "mcp__my_server__search" && names[1] === "mcp__my_server__get_item_v2"
+          && /^mcp__my_server__x+_[0-9a-f]{8}$/.test(names[2]) && names[2].length === 64
+          && names[3] === "mcp__my_server__a_b" && /^mcp__my_server__a_b_[0-9a-f]{8}$/.test(names[4]), JSON.stringify(names))));
+
+    const runRegisteredMcp = async (env: IsolatedEnv, extensions: string[], turns: MockTurn[], extraFlags: string[] = []) => {
+      const flags = extensions.flatMap((source, i) => {
+        const path = join(env.cwd, `plugin-${i}.js`);
+        writeFileSync(path, source);
+        return ["--extension", path];
+      });
+      mock.setTurns(turns);
+      return runJson(env, [...flags, ...extraFlags]);
+    };
+
+    await runScenario("[#21462] An extension registers a live MCP server during loading", env =>
+      withBatchHttp(env, entry => entry.method === "tools/call" ? wireReply(entry, textResult("extension result")) : undefined,
+        async (traffic, url) => {
+          writeMcpConfig(env, {});
+          const config = JSON.stringify({ url: url.href, exposure: "direct" });
+          const turn = await runRegisteredMcp(env, [`export default pi => pi.registerMcpServer("plugin", ${config});`], [
+            { toolCalls: [{ id: "plugin", name: "mcp__plugin__probe", args: {} }] }, { text: "done" },
+          ]);
+          const result = turn.ends.get("plugin");
+          assert(turn.code === 0 && toolDefMap(turn.reqs[0]).has("mcp__plugin__probe") && result && !result.isError
+            && result.text === "extension result" && traffic.some(entry => entry.method === "tools/call"), turn.stdout + turn.stderr);
+          return "the registered server supplied a real direct tool for the first prompt";
+        }));
+
+    const withMcpRpc = async (
+      env: IsolatedEnv, flags: string[], run: (rpc: {
+        send: (command: Record<string, unknown>) => void;
+        until: (predicate: (event: Record<string, unknown>) => boolean) => Promise<Record<string, unknown>>;
+      }) => Promise<string>,
+    ) => {
+      const child = Bun.spawn([bin, ...modelFlags(mock.baseUrl, flags), "--mode", "rpc", "--no-session"], {
+        cwd: env.cwd, env: env.env, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+      });
+      const reader = child.stdout.getReader();
+      const decoder = new TextDecoder();
+      const errors = new Response(child.stderr).text();
+      const seen: Record<string, unknown>[] = [];
+      const queued: Record<string, unknown>[] = [];
+      let pending = "";
+      let deadline: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const result = await Promise.race([
+          run({
+            send(command) { child.stdin.write(JSON.stringify(command) + "\n"); child.stdin.flush(); },
+            async until(predicate) {
+              while (true) {
+                while (queued.length > 0) {
+                  const event = queued.shift()!;
+                  seen.push(event);
+                  if (predicate(event)) return event;
+                }
+                const { done, value } = await reader.read();
+                if (done) throw new Error(JSON.stringify({ seen, stderr: await errors }));
+                pending += decoder.decode(value, { stream: true });
+                const newline = pending.lastIndexOf("\n");
+                if (newline < 0) continue;
+                queued.push(...parseJsonLines(pending.slice(0, newline)));
+                pending = pending.slice(newline + 1);
+              }
+            },
+          }), new Promise<never>((_, reject) => {
+            deadline = setTimeout(() => reject(new Error("MCP RPC fixture timed out: " + JSON.stringify(seen.slice(-4)))), 8000);
+          }),
+        ]);
+        child.stdin.end();
+        const exit = await Promise.race([child.exited, Bun.sleep(2000).then(() => null)]);
+        assert(exit === 0, exit === null ? "MCP RPC shutdown timed out" : await errors);
+        return result;
+      } finally {
+        clearTimeout(deadline);
+        await stopFixtureProcess(child);
+        await reader.cancel();
+      }
+    };
+
+    await runScenario("[#21463] An extension registers a server during execution and revokes the tool", env =>
+      withBatchHttp(env, entry => {
+        if (entry.method === "tools/call") return wireReply(entry, textResult("live extension tool"));
+      }, async (traffic, url) => {
+        writeMcpConfig(env, {});
+        const config = JSON.stringify({ url: url.href, exposure: "direct" });
+        const extension = join(env.cwd, "live-mcp.js");
+        writeFileSync(extension, `
+          export default pi => {
+            pi.registerTool({
+              name: "change_server", description: "Change the MCP registration",
+              parameters: {type:"object", properties:{enabled:{type:"boolean"}},required:["enabled"]},
+              async execute(id, {enabled}) {
+                if (enabled) pi.registerMcpServer("late", ${config});
+                else pi.unregisterMcpServer("late");
+                return {content:[{type:"text",text:enabled ? "registered" : "revoked"}]};
+              }
+            });
+          };
+        `);
+        return withMcpRpc(env, ["--extension", extension], async rpc => {
+          const count = mock.requests.length;
+          const prompt = async (id: string, tool: ToolCallSpec) => {
+            mock.setTurns([{ toolCalls: [tool] }, { text: "done" }]);
+            rpc.send({ id, type: "prompt", message: id });
+            const response = await rpc.until(event => event.type === "response" && event.id === id);
+            assert(response.success === true, JSON.stringify(response));
+            const end = await rpc.until(event => event.type === "tool_execution_end" && event.toolCallId === tool.id);
+            await rpc.until(event => event.type === "agent_end");
+            return collectToolEnds([end]).get(tool.id)!;
+          };
+          await prompt("Register", { id: "register", name: "change_server", args: { enabled: true } });
+          const invoked = await prompt("Invoke", { id: "invoke", name: "mcp__late__probe", args: {} });
+          await prompt("Revoke", { id: "revoke", name: "change_server", args: { enabled: false } });
+          const revoked = await prompt("Verify", { id: "revoked", name: "mcp__late__probe", args: {} });
+          const declared = mock.requests.slice(count).map(req => toolDefMap(req).has("mcp__late__probe"));
+          assert(isDeepStrictEqual(declared, [false, false, true, true, true, true, false, false])
+            && !invoked.isError && invoked.text === "live extension tool" && revoked.isError
+            && traffic.filter(entry => entry.method === "tools/call").length === 1, JSON.stringify({ declared, invoked, revoked }));
+          return "only the call made while the registration was live reached the server";
+        });
+      }));
+
+    await runScenario("[#21464] Configured MCP wins over identical and normalized extension names", env =>
+      withBatchHttp(env, entry => entry.method === "tools/call" ? wireReply(entry, textResult("configured result")) : undefined,
+        async (traffic, url) => {
+          const extensionTraffic: string[] = [];
+          const extensionServer = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+            extensionTraffic.push((await req.json()).method);
+            return new Response(null, { status: 503 });
+          } });
+          try {
+            writeMcpConfig(env, { mcpServers: { "my-docs": { url: url.href, exposure: "direct" } } });
+            for (const name of ["my-docs", "my_docs"]) {
+              const config = JSON.stringify({ url: extensionServer.url.href, exposure: "direct" });
+              const turn = await runRegisteredMcp(env, [`export default pi => pi.registerMcpServer(${JSON.stringify(name)}, ${config});`], [
+                { toolCalls: [{ id: "configured", name: "mcp__my_docs__probe", args: {} }] }, { text: "done" },
+              ]);
+              const end = turn.ends.get("configured");
+              assert(turn.code === 0 && end && !end.isError && end.text === "configured result", turn.stdout + turn.stderr);
+            }
+            assert(extensionTraffic.length === 0 && traffic.filter(entry => entry.method === "tools/call").length === 2,
+              JSON.stringify(extensionTraffic));
+            return "both colliding registrations left the configured transport in control";
+          } finally {
+            await extensionServer.stop(true);
+          }
+        }));
+
+    await runScenario("[#21465] MCP registration collisions preserve the owning extension's replacement", env =>
+      withBatchHttp(env, entry => entry.method === "tools/call" ? wireReply(entry, textResult("owner replacement")) : undefined,
+        async (_traffic, url) => {
+          writeMcpConfig(env, {});
+          const first = JSON.stringify({ command: "unused", exposure: "direct" });
+          const replacement = JSON.stringify({ url: url.href, exposure: "direct" });
+          const turn = await runRegisteredMcp(env, [`
+            export default pi => {
+              pi.registerMcpServer("taken", ${first});
+              pi.registerMcpServer("taken", ${replacement});
+              pi.registerMcpServer("my-server", ${replacement});
+            };
+          `, `
+            export default pi => {
+              const errors = [];
+              for (const name of ["taken", "my_server"]) {
+                try { pi.registerMcpServer(name, ${first}); } catch (error) { errors.push(String(error)); }
+              }
+              pi.registerTool({
+                name: "registration_errors", description: "Report the registration results", parameters: {type:"object"},
+                async execute() { return {content:[{type:"text",text:JSON.stringify(errors)}]}; }
+              });
+            };
+          `], [
+            { toolCalls: [{ id: "errors", name: "registration_errors", args: {} }] },
+            { toolCalls: [{ id: "owner", name: "mcp__taken__probe", args: {} }] }, { text: "done" },
+          ]);
+          const errors = JSON.parse(turn.ends.get("errors")?.text ?? "null");
+          assert(turn.code === 0 && errors?.length === 2 && /"taken" is already registered by extension/.test(errors[0])
+            && errors[1] === 'Error: MCP server "my_server" conflicts with registered server "my-server"'
+            && turn.ends.get("owner")?.text === "owner replacement" && turn.ends.get("owner")?.isError === false,
+            JSON.stringify({ errors, ends: [...turn.ends] }));
+          return "both collision forms were rejected and the owner's replacement was callable";
+        }));
+    const scriptTurn = (id: string, code: string): MockTurn => ({
+      toolCalls: [{ id, name: "codemode", args: { code } }],
+    });
+
+    const scriptValue = (end: ToolEnd | undefined) => {
+      assert(end && !end.isError, JSON.stringify(end));
+      return scriptBody(end);
+    };
+
+    const storeDelta = (session: string) => parseJsonLines(readFileSync(session, "utf8"))
+      .filter(row => row.type === "custom" && row.customType === "codemode-store")
+      .map(row => {
+        const { set, delete: removed, writeId } = row.data as Record<string, unknown>;
+        assert(typeof writeId === "string" && writeId.length > 0, JSON.stringify(row));
+        return { set, delete: removed };
+      });
+
+    const incrementStore = 'const next = (load("count") ?? 0) + 1; store("count", next); return next;';
+
+    const persistedScript = async (env: IsolatedEnv, session: string, code: string) => {
+      mock.setTurns([scriptTurn("persisted", code), { text: "done" }]);
+      const run = await runMito(bin, [...modelFlags(mock.baseUrl, ["--codemode"]), "--session", session, "--mode", "json", "Run"],
+        env, 10_000);
+      assert(run.code === 0, run.stdout + run.stderr);
+      return scriptValue(collectToolEnds(parseJsonLines(run.stdout)).get("persisted"));
+    };
+
+    await runScenario("[#21370] Code Mode commits store deltas and reloads them across processes", async env => {
+      const session = join(env.cwd, "state.jsonl");
+      assert(await persistedScript(env, session, incrementStore) === "1", "first write did not set count to 1");
+      assert(await persistedScript(env, session, incrementStore) === "2", "reopened session did not load count");
+      assert(isDeepStrictEqual(storeDelta(session), [{ set: { count: 1 }, delete: [] }, { set: { count: 2 }, delete: [] }]),
+        JSON.stringify(storeDelta(session)));
+      const removed = await persistedScript(env, session, 'store("count", undefined); return load("count") === undefined;');
+      assert(removed === "true" && isDeepStrictEqual(storeDelta(session).at(-1), { set: {}, delete: ["count"] }),
+        JSON.stringify(storeDelta(session)));
+      return "the two writes and deletion were persisted as separate custom entries";
+    });
+
+    await runScenario("[#21373] Code Mode reads only store writes inherited by a session fork", async env => {
+      const session = join(env.cwd, "branch.jsonl");
+      assert(await persistedScript(env, session, incrementStore) === "1", "first increment failed");
+      assert(await persistedScript(env, session, incrementStore) === "2", "second increment failed");
+      const entries = parseJsonLines(readFileSync(session, "utf8"));
+      const firstPrompt = entries.find(row => row.type === "message"
+        && (row.message as Record<string, unknown>)?.role === "user");
+      assert(typeof firstPrompt?.id === "string", JSON.stringify(entries));
+      const child = Bun.spawn([bin, ...modelFlags(mock.baseUrl, ["--codemode"]), "--mode", "rpc", "--session", session], {
+        cwd: env.cwd, env: env.env, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+      });
+      const output = new Response(child.stdout).text();
+      const stderr = new Response(child.stderr).text();
+      try {
+        child.stdin.write(JSON.stringify({ id: "branch", type: "fork", entryId: firstPrompt.id }) + "\n");
+        child.stdin.write(JSON.stringify({ id: "state", type: "get_state" }) + "\n");
+        child.stdin.end();
+        const exit = await Promise.race([child.exited, Bun.sleep(5000).then(() => null)]);
+        assert(exit === 0, exit === null ? "RPC fork timed out" : await stderr);
+        const events = parseJsonLines(await output);
+        const response = events.find(row => row.type === "response" && row.id === "branch");
+        const state = events.find(row => row.type === "response" && row.id === "state");
+        const fork = (state?.data as Record<string, unknown>)?.sessionFile;
+        assert(response?.success === true && typeof fork === "string" && fork !== session && existsSync(fork),
+          JSON.stringify(response));
+        assert(isDeepStrictEqual(storeDelta(fork), []), JSON.stringify(storeDelta(fork)));
+        assert(await persistedScript(env, fork, incrementStore) === "1", "the fork inherited another branch's writes");
+        assert(isDeepStrictEqual(storeDelta(session), [{ set: { count: 1 }, delete: [] }, { set: { count: 2 }, delete: [] }]),
+          JSON.stringify(storeDelta(session)));
+        return "the fork started from the upstream branch point and left the original entries intact";
+      } finally {
+        await stopFixtureProcess(child);
+      }
+    });
+
+    await runScenario("[#21368] Code Mode bash returns output, status and elapsed time for a failed command", async env => {
+      const [end] = await runBatchScripts(env, [
+        'const r = await tools.bash({command:"echo out; exit 3"}); return [r.output, r.exit_code, typeof r.wall_time_seconds];',
+      ]);
+      assert(scriptValue(end) === '["out\\n",3,"number"]', end.text);
+      return "the nonzero command result remained a structured script value";
+    });
+
+    await runScenario("[#18963] Code Mode options preserve the source line of a runtime error", async env => {
+      const [valid, failure] = await runBatchScripts(env, [
+        '  // @options:{"max_output_tokens":0,"timeout_ms":1500}\r\nreturn 1;',
+        '// @options: {"timeout_ms":1500}\nconst a = 1;\nthrow new Error("line " + a);',
+      ]);
+      const output = scriptValue(valid);
+      const spill = /\[Full output: (\S+) \(read with offset\/limit\)\]/.exec(output);
+      assert(spill && /1 tokens truncated/.test(output) && readFileSync(spill[1], "utf8").trim() === "1"
+        && failure.isError && /Error: line 1/.test(failure.text)
+        && /(?:line 3|:3:\d+)/i.test(failure.text), JSON.stringify({ valid, failure }));
+      return "the directive was parsed and the error pointed to the original third line";
+    });
+
+    await runScenario("[#18966] Code Mode rejects invalid options and missing source", async env => {
+      const fixtures = [
+        ["", /(?:Expected JavaScript source text|requires non-empty.*code)/],
+        ["  \n", /(?:Expected JavaScript source text|requires non-empty.*code)/],
+        ["// @options:\ntext(1)", /@options must be a JSON object/],
+        ["// @options: {timeout_ms: 1}\ntext(1)", /@options must be valid JSON/],
+        ["// @options: [1]\ntext(1)", /@options must be a JSON object/],
+        ['// @options: {"yield":1}\ntext(1)', /@options only supports.*yield/],
+        ['// @options: {"max_output_tokens":1.5}\ntext(1)', /max_output_tokens.*non-negative.*integer/],
+        ['// @options: {"timeout_ms":0}\ntext(1)', /timeout_ms.*positive integer/],
+        ['// @options: {"timeout_ms":1}', /must be followed by JavaScript source/],
+        ['// @options: {"timeout_ms":1}\n  \n', /must be followed by JavaScript source/],
+      ] as const;
+      const ends = await runBatchScripts(env, fixtures.map(([code]) => code));
+      for (const [index, [, expected]] of fixtures.entries()) {
+        assert(ends[index].isError && expected.test(ends[index].text), JSON.stringify(ends[index]));
+      }
+      return "each invalid directive returned its specific diagnostic";
+    });
+    // The loopback peer supplies the upstream protocol cases and records the requests made by mito.
+
+    await runScenario("[#24223] Stateless MCP discovery obeys the connection timeout", async env => {
+      let requests = 0;
+      let release = () => {};
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const server = loopbackFixture(async req => {
+        const msg = await req.json();
+        assert(msg.method === "server/discover", JSON.stringify(msg));
+        requests++;
+        await gate;
+        return Response.json(batchEnvelope(msg.id, batchDiscover));
+      });
+      try {
+        writeMcpConfig(env, { mcpServers: { wire: {
+          url: server.url.href, protocol: "2026-07-28", timeout: 60, connectTimeoutMs: 200,
+        } } });
+        const list = await mcpList(env);
+        assert(list.code === 1 && list.stdout.includes("wire: failed") && /timed out/i.test(list.stdout) && list.ms >= 180
+          && requests === 1 && list.ms < 3000, JSON.stringify({ requests, list }));
+        return "the connection deadline fired while the request remained unanswered";
+      } finally {
+        release();
+        await server.stop(true);
+      }
+    });
+
+    await runScenario("[#24372] HTTP reports sign-in when fallback stateless discovery returns 401", env =>
+      withBatchHttp(env, entry => {
+        if (entry.method === "initialize") return new Response(JSON.stringify({
+          jsonrpc: "2.0", id: entry.id, error: { code: -32020, message: "Missing MCP-Protocol-Version header" },
+        }), { status: 400, headers: { "content-type": "application/json" } });
+        if (entry.method === "server/discover") return new Response("login required", {
+          status: 401, headers: { "WWW-Authenticate": "Bearer" },
+        });
+      }, async traffic => {
+        const list = await mcpList(env);
+        assert(list.code === 1 && /status 401: login required/.test(list.stdout)
+          && isDeepStrictEqual(traffic.map(entry => entry.method), ["initialize", "server/discover"]), list.stdout);
+        return "the stateless authentication challenge was exposed in the CLI inventory";
+      }));
+
+    await runScenario("[#24347] HTTP assembles a large SSE event across many chunks", env => {
+      let nextChunk = 0;
+      return withBatchHttp(env, entry => {
+        if (entry.method !== "tools/call") return;
+        const encoded = JSON.stringify(batchEnvelope(entry.id, { structuredContent: { data: "x".repeat(256 * 1024) }, content: [] }));
+        const event = "data: " + encoded + "\n\n";
+        const chunks = new TextEncoder().encode(event);
+        return new Response(new ReadableStream<Uint8Array>({
+          pull(controller) {
+            const offset = nextChunk * 1024;
+            if (offset >= chunks.length) controller.close();
+            else controller.enqueue(chunks.subarray(offset, offset + 1024));
+            nextChunk++;
+          },
+        }), { headers: batchSseHeaders });
+      }, async () => {
+        const result = await runRawWireCall(env, `
+          const result = await tools.mcp__wire__probe({});
+          return {length:result.structuredContent.data.length, allX:/^x+$/.test(result.structuredContent.data)};
+        `);
+        assert(isDeepStrictEqual(result, { length: 256 * 1024, allX: true }), JSON.stringify(result));
+        return "the script received and checked the full assembled value";
+      }, { exposure: "codemode" });
+    });
+
+    const withOversizedSse = (env: IsolatedEnv, mode: "event" | "line" | "cancel") => {
+      let cancelled = false;
+      let emitted = 0;
+      return withBatchHttp(env, entry => {
+        if (entry.method !== "tools/call") return;
+        const chunk = mode === "line" ? "x".repeat(64 * 1024) : "data: " + "x".repeat(64 * 1024) + "\n";
+        const bytes = new TextEncoder().encode(chunk);
+        return new Response(new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            if (++emitted <= 300) controller.enqueue(mode === "line" && emitted === 1
+              ? new TextEncoder().encode("data: " + chunk) : bytes);
+            if (emitted % 16 === 0) await Bun.sleep(2);
+          },
+          cancel() { cancelled = true; },
+        }), { headers: batchSseHeaders });
+      }, async traffic => {
+        const result = await runBatchProbe(env);
+        assert(result.isError && /(?:exceeds|invalid SSE framing)/i.test(result.text)
+          && emitted > 1 && emitted < 300
+          && traffic.filter(entry => entry.method === "tools/call").length === 1, JSON.stringify({ result, emitted }));
+        if (mode === "cancel") {
+          const deadline = performance.now() + 2000;
+          while (!cancelled && performance.now() < deadline) await Bun.sleep(10);
+          assert(cancelled, "the peer did not observe cancellation of the oversized SSE stream");
+        }
+        return mode === "cancel" ? "the open peer stream observed cancellation after the limit"
+          : "the client rejected the oversized response before an event terminator arrived";
+      });
+    };
+
+    await runScenario("[#24349] HTTP bounds accumulated SSE data before a blank line", env => withOversizedSse(env, "event"));
+
+    await runScenario("[#24350] HTTP bounds an SSE line before its line ending", env => withOversizedSse(env, "line"));
+
+    await runScenario("[#24351] HTTP cancels a stream that exceeded the SSE event limit", env => withOversizedSse(env, "cancel"));
+
+    await runScenario("[#21431] Direct MCP resource tools enumerate, template and read resources", env =>
+      withBatchHttp(env, entry => {
+        const resource = { uri: "docs://intro", name: "intro", mimeType: "text/markdown" };
+        if (entry.method === "initialize") return wireReply(entry, { ...wireInitialize("2025-06-18"),
+          capabilities: { tools: {}, resources: {} } });
+        if (entry.method === "resources/list") return wireReply(entry, { resources: [resource] });
+        if (entry.method === "resources/templates/list") return wireReply(entry, { resourceTemplates: [
+          { uriTemplate: "docs://{slug}", name: "Docs", mimeType: "text/markdown" },
+        ] });
+        if (entry.method === "resources/read") return wireReply(entry, { contents: [{ ...resource, text: "# docs://intro" }] });
+      }, async traffic => {
+        mock.setTurns([
+          { toolCalls: [{ id: "resources", name: "list_mcp_resources", args: { server: "wire" } }] },
+          { toolCalls: [{ id: "templates", name: "list_mcp_resource_templates", args: { server: "wire" } }] },
+          { toolCalls: [{ id: "resource", name: "read_mcp_resource", args: { server: "wire", uri: "docs://intro" } }] },
+          { text: "done" },
+        ]);
+        const turn = await runJson(env, []);
+        const defs = toolDefMap(turn.reqs[0]);
+        assert(turn.code === 0 && ["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"].every(name => defs.has(name))
+          && ["resources", "templates", "resource"].every((id, index) => {
+            const end = turn.ends.get(id);
+            return end && !end.isError && end.text.includes(["docs://intro", "docs://{slug}", "# docs://intro"][index]);
+          }) && traffic.find(entry => entry.method === "resources/read")?.params?.uri === "docs://intro", turn.stdout + turn.stderr);
+        return "the declared resource tools reached all three live protocol methods";
+      }));
+
+    await runScenario("[#21433] Per-tool exposure controls both the provider list and nested calls", env =>
+      withBatchHttp(env, entry => {
+        if (entry.method === "tools/list") return wireReply(entry, { tools: ["search", "shot", "fail"].map(name => ({ ...batchTool, name })) });
+        if (entry.method === "tools/call") return wireReply(entry, textResult(String(entry.params?.name)));
+      }, async traffic => {
+        mock.setTurns([scriptTurn("exposure", `
+          const names = ALL_TOOLS.map(tool => tool.name).filter(name => name.startsWith("mcp__wire__")).sort();
+          return [names, (await tools.mcp__wire__shot({})).content[0].text];
+        `), { text: "done" }]);
+        const turn = await runJson(env, []);
+        const defs = toolDefMap(turn.reqs[0]);
+        assert(turn.code === 0 && isDeepStrictEqual([...defs.keys()].filter(name => name.startsWith("mcp__")), ["mcp__wire__search"])
+          && !String(defs.get("codemode")?.description).includes("mcp__wire__shot")
+          && scriptValue(turn.ends.get("exposure")) === '[["mcp__wire__search","mcp__wire__shot"],"shot"]'
+          && traffic.filter(entry => entry.method === "tools/call").map(entry => entry.params?.name).join() === "shot",
+          turn.stdout + turn.stderr);
+        return "the direct, nested-only and hidden tools had distinct visibility";
+      }, { exposure: "hidden", toolExposure: { search: "direct", "s*": "codemode" } }));
+
+    await runScenario("[#21427] Sanitization collisions route correctly whichever tool takes the plain name", async env => {
+      for (const rawNames of [["a_b", "a-b"], ["a-b", "a_b"]]) {
+        await checkWireNames(env, "s", rawNames, names => {
+          assert(names[rawNames.indexOf("a_b")] === "mcp__s__a_b"
+            && /^mcp__s__a_b_[0-9a-f]{8}$/.test(names[rawNames.indexOf("a-b")]), JSON.stringify(names));
+        });
+      }
+      return "both catalog orders dispatched each alias to its own raw tool";
+    });
+    await runScenario("[#18881] Code Mode omits structured-return guidance for text-only local tools", async env => {
+      const turn = await runJson(env, ["--codemode", "--tools", "codemode,read,edit"]);
+      const prompt = systemPrompt(turn.reqs[0]);
+      assert(turn.code === 0 && toolDefMap(turn.reqs[0]).has("read") && toolDefMap(turn.reqs[0]).has("edit")
+        && !prompt.includes("the tools you are offered resolve to text, except"), prompt);
+      return "the prompt omitted a structured-return note for the text-only selection";
+    });
+    await runScenario("[#21444] The Code Mode description stays stable across a new live MCP connection", env =>
+      withBatchHttp(env, () => undefined, async (traffic, url) => {
+        writeMcpConfig(env, {});
+        const extension = join(env.cwd, "descriptor.js");
+        writeFileSync(extension, `
+          export default pi => pi.registerTool({
+            name: "connect_server", description: "Register a server for the next prompt",
+            parameters: {type:"object"},
+            async execute() {
+              pi.registerMcpServer("late", {url:${JSON.stringify(url.href)},exposure:"codemode"});
+              return {content:[{type:"text",text:"registered"}]};
+            }
+          });
+        `);
+        return withMcpRpc(env, ["--extension", extension, "--codemode"], async rpc => {
+          mock.setTurns([{ toolCalls: [{ id: "register", name: "connect_server", args: {} }] }, { text: "registered" }]);
+          rpc.send({ id: "before", type: "prompt", message: "Register the server" });
+          await rpc.until(event => event.type === "agent_end");
+          const before = toolDefMap(mock.requests[0]).get("codemode")?.description;
+          assert(typeof before === "string" && traffic.length === 0, JSON.stringify({ before, traffic }));
+          mock.setTurns([scriptTurn("lookup", 'return await api("mcp__late");'), { text: "done" }]);
+          rpc.send({ id: "after", type: "prompt", message: "Look up the server's tools" });
+          const event = await rpc.until(row => row.type === "tool_execution_end" && row.toolCallId === "lookup");
+          await rpc.until(row => row.type === "agent_end");
+          const after = toolDefMap(mock.requests.at(-1)!).get("codemode")?.description;
+          assert(before === after && !before.includes("mcp__late") && traffic.some(entry => entry.method === "tools/list")
+            && scriptValue(collectToolEnds([event]).get("lookup")).includes("tools.mcp__late__probe("),
+            JSON.stringify({ before, after, event }));
+          return "the server connected between prompts without redefining the Code Mode tool";
+        });
+      }));
+    const withLiveAuth = async (env: IsolatedEnv, exercise: (fixture: {
+      base: string; resource: string; stateFile: string; grants: URLSearchParams[]; visits: URL[];
+      requests: string[]; registrations: Record<string, unknown>[]; checked: (string | null)[]; closed: (string | null)[];
+      login: () => Promise<Awaited<ReturnType<typeof runMito>>>;
+      requireRefresh: () => void;
+      challengeScope: (scope: string) => void;
+    }) => Promise<string>, options: {
+      callbackUrl?: string;
+      clientDocuments?: boolean;
+      clientRegistration?: "cimd";
+      denyFirst?: boolean;
+      rejectRefresh?: boolean;
+      rotateRefresh?: boolean;
+      sessionId?: boolean;
+    } = {}) => {
+      let active = "";
+      let expired = false;
+      let challenge = "";
+      const grants: URLSearchParams[] = [];
+      const visits: URL[] = [];
+      const requests: string[] = [];
+      const registrations: Record<string, unknown>[] = [];
+      const checked: (string | null)[] = [];
+      const closed: (string | null)[] = [];
+      const codes = new Map<string, { verifierHash: string; redirect: string; scope: string | null }>();
+      const server = loopbackFixture(async req => {
+        const url = new URL(req.url);
+        requests.push(url.pathname);
+        switch (url.pathname) {
+          case "/mcp": {
+            const header = req.headers.get("authorization");
+            const metadata = `resource_metadata="${url.origin}/protected"`;
+            checked.push(header);
+            if (expired || !active || header !== `Bearer ${active}`) return new Response("sign-in required", {
+              status: 401, headers: { "WWW-Authenticate": `Bearer ${metadata}` },
+            });
+            if (challenge) return new Response("scope required", {
+              status: 403, headers: { "WWW-Authenticate": `Bearer error="insufficient_scope", scope="${challenge}", ${metadata}` },
+            });
+            if (req.method === "DELETE") {
+              closed.push(header);
+              return new Response(null, { status: 204 });
+            }
+            const msg = await req.json();
+            if (!("id" in msg)) return new Response(null, { status: 202 });
+            const result = msg.method === "initialize" ? wireInitialize("2025-06-18")
+              : msg.method === "tools/list" ? { tools: [batchTool] } : textResult(active);
+            return Response.json(batchEnvelope(msg.id, result),
+              options.sessionId ? { headers: { "MCP-Session-Id": "oauth-session" } } : undefined);
+          }
+          case "/protected":
+          case "/.well-known/oauth-protected-resource/mcp":
+            return Response.json({ resource: `${url.origin}/mcp`, authorization_servers: [url.origin] });
+          case "/.well-known/oauth-authorization-server":
+            return Response.json({
+              issuer: url.origin, authorization_endpoint: `${url.origin}/authorize`,
+              token_endpoint: `${url.origin}/token`, registration_endpoint: `${url.origin}/register`,
+              response_types_supported: ["code"], code_challenge_methods_supported: ["S256"],
+              token_endpoint_auth_methods_supported: ["none"],
+              client_id_metadata_document_supported: options.clientDocuments === true,
+            });
+          case "/register": {
+            const registration = await req.json();
+            registrations.push(registration);
+            return Response.json({ ...registration, client_id: `fixture-client-${registrations.length}` }, { status: 201 });
+          }
+          case "/authorize": {
+            visits.push(url);
+            const redirect = new URL(url.searchParams.get("redirect_uri")!);
+            const code = `browser-code-${visits.length}`;
+            codes.set(code, { verifierHash: url.searchParams.get("code_challenge") ?? "",
+              redirect: redirect.href, scope: url.searchParams.get("scope") });
+            redirect.searchParams.set("state", url.searchParams.get("state")!);
+            if (options.denyFirst && visits.length === 1) {
+              redirect.searchParams.set("error", "access_denied");
+              redirect.searchParams.set("error_description", "Denied");
+            } else {
+              redirect.searchParams.set("code", code);
+            }
+            return Response.redirect(redirect);
+          }
+          case "/token": {
+            const form = new URLSearchParams(await req.text());
+            grants.push(form);
+            const refresh = form.get("grant_type") === "refresh_token";
+            if (refresh && options.rejectRefresh) return Response.json({ error: "invalid_grant" }, { status: 400 });
+            const code = codes.get(form.get("code") ?? "");
+            if (refresh ? form.get("refresh_token") !== "fixture-refresh"
+              : !code || form.get("redirect_uri") !== code.redirect
+                || createHash("sha256").update(form.get("code_verifier") ?? "").digest("base64url") !== code.verifierHash) {
+              return Response.json({ error: "invalid_grant" }, { status: 400 });
+            }
+            active = `access-${grants.length}`;
+            expired = false;
+            const scope = code?.scope ?? "read";
+            if (challenge && scope.split(" ").includes(challenge)) challenge = "";
+            return Response.json({ access_token: active, token_type: "Bearer", scope, refresh_token: refresh && options.rotateRefresh ? "refresh-2" : "fixture-refresh" });
+          }
+          default:
+            return new Response(null, { status: 404 });
+        }
+      });
+      try {
+        const base = server.url.origin;
+        const resource = base + "/mcp";
+        env.env.PATH = `${env.cwd}:${env.env.PATH}`;
+        writeFileSync(join(env.cwd, "xdg-open"),
+          '#!/bin/sh\nexec curl --silent --location --max-time 4 "$1" >/dev/null\n', { mode: 0o755 });
+        const oauth = {
+          scope: "read", callbackUrl: options.callbackUrl, clientRegistration: options.clientRegistration,
+
+        };
+        writeMcpConfig(env, { mcpServers: { wire: { url: resource, oauth, exposure: "direct" } } });
+        return await exercise({ base, resource, stateFile: join(env.agentDir, "mcp-oauth", "wire.json"), grants, visits,
+          requests, registrations, checked, closed, login: () => runMito(bin, ["mcp", "login", "wire", "--timeout", "6"], env, 9000),
+          requireRefresh() { expired = true; }, challengeScope(scope) { challenge = scope; },
+        });
+      } finally {
+        await server.stop(true);
+      }
+    };
+
+    await runScenario("[#24280] OAuth discovers metadata, registers, exchanges a PKCE code and refreshes a rejected bearer", env =>
+      withLiveAuth(env, async ({ resource, visits, grants, registrations, requests, checked, stateFile, login, requireRefresh }) => {
+        const loggedIn = await login();
+        assert(loggedIn.code === 0 && registrations.length === 1 && visits.length === 1
+          && visits[0].searchParams.get("code_challenge_method") === "S256"
+          && visits[0].searchParams.get("resource") === resource && grants[0]?.get("resource") === resource
+          && requests.includes("/.well-known/oauth-protected-resource/mcp") && requests.includes("/.well-known/oauth-authorization-server"),
+          JSON.stringify({ loggedIn, requests, visits: visits.map(url => url.href) }));
+        const first = await runBatchProbe(env);
+        assert(!first.isError && first.text === "access-1", JSON.stringify(first));
+        requireRefresh();
+        const next = await runBatchProbe(env);
+        assert(!next.isError && next.text === "access-2" && checked.includes("Bearer access-2")
+          && isDeepStrictEqual(grants.map(grant => grant.get("grant_type")), ["authorization_code", "refresh_token"])
+          && JSON.parse(readFileSync(stateFile, "utf8")).tokens.access_token === "access-2", JSON.stringify(next));
+        return "the executable signed in, retried with the refreshed bearer and saved it";
+      }));
+
+    await runScenario("[#21410] CLI OAuth sign-in, refresh and logout control live MCP access", env =>
+      withLiveAuth(env, async ({ login, requireRefresh, stateFile, grants }) => {
+        const start = await runJson(env, []);
+        assert(start.code === 0 && !toolDefMap(start.reqs[0]).has("mcp__wire__probe"), start.stdout + start.stderr);
+        const loginResult = await login();
+        assert(loginResult.code === 0, loginResult.stdout + loginResult.stderr);
+        const ready = await runBatchProbe(env);
+        assert(!ready.isError && ready.text === "access-1", ready.text);
+        requireRefresh();
+        const refreshed = await runBatchProbe(env);
+        assert(!refreshed.isError && refreshed.text === "access-2" && grants[1]?.get("grant_type") === "refresh_token", refreshed.text);
+        const logout = await runMito(bin, ["mcp", "logout", "wire"], env);
+        const after = await runJson(env, []);
+        assert(logout.code === 0 && !existsSync(stateFile) && after.code === 0
+          && !toolDefMap(after.reqs[0]).has("mcp__wire__probe"), logout.stdout + logout.stderr + after.stdout);
+        return "sign-out removed the refreshed credential and the endpoint required authorization again";
+      }));
+
+    await runScenario("[#24334] OAuth falls back to dynamic registration for an unlisted redirect", env =>
+      withLiveAuth(env, async ({ login, visits, registrations }) => {
+        const result = await login();
+        assert(result.code === 0 && registrations.length === 1 && visits.length === 1
+          && registrations[0].redirect_uris instanceof Array
+          && registrations[0].redirect_uris[0] === visits[0].searchParams.get("redirect_uri")
+          && new URL(visits[0].searchParams.get("redirect_uri")!).pathname === "/custom-callback"
+          && visits[0].searchParams.get("client_id") === "fixture-client-1", result.stdout + result.stderr);
+        return "the advertised document support did not override the custom callback eligibility";
+      }, { clientDocuments: true, callbackUrl: "http://127.0.0.1/custom-callback" }));
+
+    await runScenario("[#24337] OAuth refuses forced client documents for an unlisted callback", env =>
+      withLiveAuth(env, async ({ login, grants, visits, registrations }) => {
+        const result = await login();
+        assert(result.code === 1 && /(?:redirect|callback).*(?:document|listed|supported)|(?:document|listed).*(?:callback|redirect)/i
+          .test(result.stdout + result.stderr) && visits.length === 0 && grants.length === 0 && registrations.length === 0,
+          result.stdout + result.stderr);
+        return "forced client-document mode failed before opening the browser or exchanging a code";
+      }, { clientDocuments: true, callbackUrl: "http://127.0.0.1/custom-callback", clientRegistration: "cimd" }));
+    const withBatchStdio = async (env: IsolatedEnv, program: string,
+      exercise: (requests: () => HttpExchange[]) => Promise<string>, config: Record<string, unknown> = {}) => {
+      const script = join(env.cwd, "peer.cjs");
+      const trace = join(env.cwd, "peer.jsonl");
+      const pidfile = join(env.cwd, "peer.pid");
+      writeFileSync(script, `
+        const fs = require("node:fs");
+        const [trace, pidfile] = process.argv.slice(2);
+        const send = value => process.stdout.write(JSON.stringify(value) + "\\n");
+        const envelope = (id, result) => ({jsonrpc:"2.0",id,result});
+        fs.writeFileSync(pidfile, String(process.pid));
+        const input = require("node:readline").createInterface({input:process.stdin});
+        for await (const row of input) {
+          const msg = JSON.parse(row);
+          fs.appendFileSync(trace, row + "\\n");
+          const reply = result => send(envelope(msg.id, result));
+          ${program}
+        }
+      `);
+      writeMcpConfig(env, { mcpServers: { wire: {
+        command: process.execPath, args: [script, trace, pidfile], exposure: "direct", ...config,
+      } } });
+      try {
+        return await exercise(() => existsSync(trace) ? parseJsonLines(readFileSync(trace, "utf8")) as unknown as HttpExchange[] : []);
+      } finally {
+        if (existsSync(pidfile)) await reapFixturePid(Number(readFileSync(pidfile, "utf8")));
+      }
+    };
+
+    const stdioHandshake = `
+      if (msg.method === "initialize") reply(${JSON.stringify(wireInitialize("2025-06-18"))});
+      if (msg.method === "tools/list") reply({tools:[${JSON.stringify(batchTool)}]});
+    `;
+
+    await runScenario("[#24209] Stdio cancels a tool request that times out", env =>
+      withBatchStdio(env, stdioHandshake, async requests => {
+        const end = await runBatchProbe(env);
+        const seen = requests();
+        const call = seen.find(entry => entry.method === "tools/call");
+        const cancel = seen.find(entry => entry.method === "notifications/cancelled");
+        assert(end.isError && /timed out/i.test(end.text) && typeof call?.id === "number"
+          && cancel?.params?.requestId === call.id && /timed out/i.test(String(cancel.params?.reason)), JSON.stringify({ end, seen }));
+        return "the server received a cancellation for the exact timed-out request id";
+      }, { timeoutMs: 400 }));
+
+    await runScenario("[#24301] Stdio ignores malformed messages and still handles valid frames", env =>
+      withBatchStdio(env, stdioHandshake + `
+        if (msg.method === "tools/call") {
+          process.stdout.write('not json\\n{"jsonrpc":"1.0"}\\n');
+          reply({content:[{type:"text",text:"following frame"}]});
+        }
+      `, async requests => {
+        const end = await runBatchProbe(env);
+        assert(!end.isError && end.text === "following frame" && requests().filter(entry => entry.method === "tools/call").length === 1,
+          JSON.stringify(end));
+        return "the requested response arrived after both malformed frames";
+      }));
+
+    await runScenario("[#24306] Stdio reports an unprompted failure after successful discovery", env =>
+      withBatchStdio(env, stdioHandshake + `
+        if (msg.method === "tools/call") {
+          process.stderr.write("fixture failed during tool call\\n");
+          process.exit(7);
+        }
+      `, async requests => {
+        const end = await runBatchProbe(env);
+        assert(end.isError && /closed|exited|connection lost/i.test(end.text)
+          && requests().map(entry => entry.method).join() === "initialize,notifications/initialized,tools/list,tools/call",
+          JSON.stringify({ end, trace: requests() }));
+        return "the pending call failed after the discovered server exited";
+      }));
+
+    await runScenario("[#24230] Stateless MCP does not resend again after the next attempt fails", env =>
+      withBatchHttp(env, entry => {
+        if (entry.method === "server/discover") return wireReply(entry, batchDiscover);
+        if (entry.method !== "tools/call") return;
+        if (entry.params?.requestState) return wireError(entry, -32603, "second attempt failed");
+        return wireReply(entry, { resultType: "input_required", requestState: "roots",
+          inputRequests: { roots: { method: "roots/list", params: {} } } });
+      }, async traffic => {
+        const end = await runBatchProbe(env);
+        const calls = traffic.filter(entry => entry.method === "tools/call");
+        assert(end.isError && end.text.includes("second attempt failed") && calls.length === 2
+          && calls[1].params?.requestState === "roots" && calls[1].params?.inputResponses?.roots, JSON.stringify({ end, calls }));
+        return "the resumed request's failure propagated without a third call";
+      }, batchStatelessConfig));
+    await runScenario("[#21466] Disabled MCP reports an orphaned extension registration", async env => {
+      const turn = await runRegisteredMcp(env, [
+        'export default pi => pi.registerMcpServer("orphan", {command:"cat"});',
+      ], [{ text: "done" }], ["--no-mcp"]);
+      assert(turn.code === 0 && /MCP server "orphan" is registered, but no loaded extension/.test(turn.stderr)
+        && ![...toolDefMap(turn.reqs[0]).keys()].some(name => name.startsWith("mcp__orphan")), turn.stdout + turn.stderr);
+      return "the extension registration was reported without a connected MCP plugin";
+    });
+
+    await runScenario("[#24281] Concurrent live MCP connections share a refresh after a rejected bearer", env =>
+      withLiveAuth(env, async ({ login, requireRefresh, grants, checked, stateFile }) => {
+        assert((await login()).code === 0, "initial login failed");
+        requireRefresh();
+        const [first, second] = await Promise.all([runJson(env, []), runJson(env, [])]);
+        assert(first.code === 0 && second.code === 0 && mock.requests.length === 2
+          && mock.requests.every(request => toolDefMap(request).has("mcp__wire__probe")) && checked.filter(header => header === "Bearer access-1").length >= 1
+          && checked.filter(header => header === "Bearer access-2").length >= 2
+          && isDeepStrictEqual(grants.map(grant => grant.get("grant_type")), ["authorization_code", "refresh_token"])
+          && JSON.parse(readFileSync(stateFile, "utf8")).tokens.access_token === "access-2",
+          JSON.stringify({ first, second, grants: grants.map(grant => grant.get("grant_type")) }));
+        return "both processes connected using the one refreshed token";
+      }));
+
+    await runScenario("[#21413] MCP session teardown uses the current bearer without refreshing", env =>
+      withLiveAuth(env, async ({ login, grants, checked, stateFile, closed }) => {
+        assert((await login()).code === 0, "initial login failed");
+        const saved = JSON.parse(readFileSync(stateFile, "utf8"));
+        saved.tokensExpireAt = Date.now() + 60_000;
+        writeFileSync(stateFile, JSON.stringify(saved), { mode: 0o600 });
+        const call = await runBatchProbe(env);
+        assert(!call.isError && call.text === "access-1" && checked.at(-1) === "Bearer access-1"
+          && isDeepStrictEqual(closed, ["Bearer access-1"])
+          && grants.length === 1 && grants[0].get("grant_type") === "authorization_code", JSON.stringify({ call, checked, closed }));
+        return "shutdown reused the bearer and did not call the token endpoint";
+      }, { sessionId: true }));
+
+    await runScenario("[#18836] Code Mode renders input types above its declaration budget as unknown", env => {
+      const input = schemaProperties(Object.fromEntries(Array.from({ length: 1200 }, (_, i) => [`field${i}`, { type: "string" }])));
+      return runCatalogQuery(env, `
+        const decl = await describeTool("mcp__wire__probe");
+        return {unknown:decl.includes("mcp__wire__probe(args: unknown)"), tail:decl.includes("field1199")};
+      `, declarationTools(input), value => assert(isDeepStrictEqual(value, { unknown: true, tail: false }), JSON.stringify(value)));
+    });
+
+    await runScenario("[#24222] A discovery connection drop preserves the initial MCP rejection", async env => {
+      const { createServer: createHttpServer } = await import("node:http");
+      const methods: string[] = [];
+      const server = createHttpServer(async (request, response) => {
+        let raw = "";
+        for await (const chunk of request) raw += chunk.toString();
+        const msg = JSON.parse(raw);
+        methods.push(msg.method);
+        if (msg.method === "server/discover") {
+          response.destroy();
+          return;
+        }
+        response.writeHead(200, { "Content-Type": "application/json", Connection: "close" });
+        response.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id,
+          error: { code: -32022, message: "Unsupported protocol version: 2025-11-25" } }));
+      });
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      try {
+        const address = server.address();
+        assert(address && typeof address !== "string", "fixture did not bind TCP");
+        writeMcpConfig(env, { mcpServers: { wire: { url: `http://127.0.0.1:${address.port}/mcp`, connectTimeoutMs: 400 } } });
+        const result = await mcpList(env);
+        assert(result.code === 1 && result.stdout.includes("Unsupported protocol version: 2025-11-25")
+          && isDeepStrictEqual(methods, ["initialize", "server/discover"]), result.stdout + result.stderr);
+        return "a real disconnected socket left the initialize diagnostic in place";
+      } finally {
+        server.closeAllConnections();
+        await new Promise<void>(resolve => server.close(() => resolve()));
+      }
+    });
+
+    await runScenario("[#24294] The OAuth listener renders approval and denial pages as HTML", env =>
+      withLiveAuth(env, async ({ login, grants }) => {
+        const response = join(env.cwd, "callback-response");
+        writeFileSync(join(env.cwd, "xdg-open"),
+          '#!/bin/sh\nexec curl --silent --location --max-time 4 --include "$1" -o callback-response\n', { mode: 0o755 });
+        const result = await login();
+        const text = readFileSync(response, "utf8");
+        assert(result.code === 1 && grants.length === 0 && /Denied/.test(result.stdout + result.stderr)
+          && /Content-Type: text\/html; charset=utf-8/i.test(text) && /<p>Authorization failed\./.test(text),
+          JSON.stringify({ result, text }));
+        const approved = await login();
+        const html = readFileSync(response, "utf8");
+        assert(approved.code === 0 && Number(grants.length) === 1 && /Content-Type: text\/html; charset=utf-8/i.test(html)
+          && /<p>Authorization complete\./.test(html), JSON.stringify({ approved, html }));
+        return "the first denied callback rendered failure and the second rendered success";
+      }, { denyFirst: true }));
+
+    await runScenario("[#18833] Code Mode drops over-budget constraint notes while keeping the input type", env => {
+      const schema = schemaProperties(Object.fromEntries(Array.from({ length: 600 }, (_, i) => [`field${i}`,
+        { type: "integer", minimum: 1, maximum: 100, multipleOf: 2 }])));
+      return runCatalogQuery(env, `
+        const decl = await describeTool("mcp__wire__probe");
+        return {first:decl.includes("field0?: number"), last:decl.includes("field599?: number"),
+          constraints:decl.includes("@minimum") || decl.includes("@integer")};
+      `, declarationTools(schema), value => assert(isDeepStrictEqual(value, { first: true, last: true, constraints: false }),
+        JSON.stringify(value)));
+    });
+    // Roam's file and worker fixtures exercise the same MCP discovery and dispatch on a local workspace.
+
+    await runScenario("[#3344] A project enablement override turns one saved server off and another on", env =>
+      withBatchHttp(env, entry => entry.method === "tools/call" ? wireReply(entry, textResult("re-enabled")) : undefined,
+        async traffic => {
+          const configured = JSON.parse(readFileSync(join(env.agentDir, "mcp.json"), "utf8"));
+          const url = configured.mcpServers.wire.url;
+          writeMcpConfig(env, { mcpServers: {
+            shared: { url, exposure: "direct" }, sleepy: { url, enabled: false, exposure: "direct" },
+          } });
+          projectMcp(env, { mcpServers: { shared: { enabled: false }, sleepy: { enabled: true } } }, true);
+          mock.setTurns([{ toolCalls: [{ id: "active", name: "mcp__sleepy__probe", args: {} }] }, { text: "done" }]);
+          const run = await runJson(env, []);
+          const tools = toolDefMap(run.reqs[0]);
+          assert(run.code === 0 && !tools.has("mcp__shared__probe") && tools.has("mcp__sleepy__probe")
+            && run.ends.get("active")?.text === "re-enabled" && !run.ends.get("active")?.isError
+            && traffic.filter(entry => entry.method === "initialize").length === 1, run.stdout + run.stderr);
+          return "the override selected one real connection without changing its transport";
+        }));
+
+    await runScenario("[#3348] Project switches apply before privately configured project servers are added", env =>
+      withBatchHttp(env, () => undefined, async (traffic, url) => {
+        writeMcpConfig(env, { mcpServers: {
+          on: { url: url.href, exposure: "direct" }, off: { url: url.href, enabled: false, exposure: "direct" },
+        } });
+        projectMcp(env, { mcpServers: { on: { enabled: false }, off: { enabled: true },
+          own: { url: url.href, exposure: "direct" }, idle: { url: url.href, enabled: false, exposure: "direct" },
+        } }, true);
+        const run = await runJson(env, []);
+        const tools = [...toolDefMap(run.reqs[0]).keys()].filter(name => name.startsWith("mcp__"));
+        assert(run.code === 0 && isDeepStrictEqual(tools, ["mcp__off__probe", "mcp__own__probe"])
+          && traffic.filter(entry => entry.method === "initialize").length === 2, JSON.stringify(tools));
+        return "the re-enabled global entry and the enabled project entry were the only connections";
+      }));
+
+    await runScenario("[#3349] A trusted project MCP file works with no global inventory", env =>
+      withBatchHttp(env, () => undefined, async (traffic, url) => {
+        rmSync(join(env.agentDir, "mcp.json"));
+        projectMcp(env, { mcpServers: { own: { url: url.href, exposure: "direct" } } }, true);
+        const run = await mcpList(env, "--json");
+        const entries = JSON.parse(run.stdout).servers;
+        assert(run.code === 0 && isDeepStrictEqual(entries.map((row: Record<string, unknown>) => [row.name, row.scope, row.state]),
+          [["own", "project", "connected"]]) && traffic.filter(entry => entry.method === "initialize").length === 1, run.stdout);
+        return "the only connection came from the trusted project's MCP file";
+      }));
+
+    await runScenario("[#3449] An empty MCP inventory has no connections or errors", async env => {
+      writeMcpConfig(env, { mcpServers: {} });
+      const [plain, json] = await Promise.all([mcpList(env), mcpList(env, "--json")]);
+      assert(plain.code === 0 && plain.stdout.trim() === "No MCP servers configured."
+        && json.code === 0 && isDeepStrictEqual(JSON.parse(json.stdout), { servers: [], errors: [] }), plain.stdout + json.stdout);
+      return "both inventory formats reported an empty configuration successfully";
+    });
+
+    await runScenario("[#3336] Explicit and inferred HTTP servers keep their configured endpoints", env =>
+      withBatchHttp(env, () => undefined, async (traffic, url) => {
+        const web = new URL("/web", url).href;
+        const local = new URL("/local", url).href;
+        writeMcpConfig(env, { mcpServers: {
+          web: { type: "http", url: web, description: "The web", headers: { "X-Server": "web" } },
+          local: { url: local, headers: { "X-Server": "local" } },
+        } });
+        const list = await mcpList(env, "--json");
+        const entries = JSON.parse(list.stdout).servers;
+        assert(list.code === 0 && isDeepStrictEqual(entries.map((row: Record<string, unknown>) => [row.name, row.transport, row.state]),
+          [["web", web, "connected"], ["local", local, "connected"]])
+          && isDeepStrictEqual(traffic.filter(entry => entry.method === "initialize").map(entry => entry.headers.get("x-server")),
+            ["web", "local"]), list.stdout);
+        return "both HTTP endpoints retained their configuration and received initialization";
+      }));
+
+    await runScenario("[#3356] A stdio server discovered from disk lists a tool and answers it", env =>
+      withBatchStdio(env, stdioHandshake + `
+        if (msg.method === "tools/call") reply({content:[{type:"text",text:msg.params.arguments.text}]});
+      `, async requests => {
+        mock.setTurns([{ toolCalls: [{ id: "echo", name: "mcp__wire__probe", args: { text: "hi" } }] }, { text: "done" }]);
+        const run = await runJson(env, []);
+        const names = [...toolDefMap(run.reqs[0]).keys()].filter(name => name.startsWith("mcp__"));
+        assert(run.code === 0 && isDeepStrictEqual(names, ["mcp__wire__probe"]) && run.ends.get("echo")?.text === "hi"
+          && run.ends.get("echo")?.isError === false
+          && isDeepStrictEqual(requests().map(entry => entry.method), ["initialize", "notifications/initialized", "tools/list", "tools/call"]),
+          run.stdout + run.stderr);
+        return "one real server initialized, listed its only tool and echoed the call";
+      }));
+
+    await runScenario("[#3386] File-discovered stdio tools are available to Code Mode scripts", env =>
+      withBatchStdio(env, stdioHandshake + `
+        if (msg.method === "tools/call") reply({content:[{type:"text",text:msg.params.arguments.text}]});
+      `, async requests => {
+        const result = await runRawWireCall(env, `
+          const value = await tools.mcp__wire__probe({text:"hi"});
+          return {value, names:ALL_TOOLS.filter(tool => tool.name.startsWith("mcp__")).map(tool => tool.name)};
+        `);
+        assert(isDeepStrictEqual(result, { value: textResult("hi"), names: ["mcp__wire__probe"] })
+          && requests().find(entry => entry.method === "tools/call")?.params?.arguments?.text === "hi", JSON.stringify(result));
+        return "the sandbox catalog and call used the server independently of direct exposure";
+      }, { exposure: "codemode" }));
+
+    await runScenario("[#3573] A Code Mode script returns the exact HTTP tool result from its MCP server", env =>
+      withBatchHttp(env, entry => entry.method === "tools/call"
+        ? wireReply(entry, textResult(String(entry.params?.arguments?.text))) : undefined, async traffic => {
+        const result = await runRawWireCall(env, 'return {result:await tools.mcp__wire__probe({text:"hi"})};');
+        assert(isDeepStrictEqual(result, { result: textResult("hi") })
+          && traffic.find(entry => entry.method === "tools/call")?.params?.arguments?.text === "hi", JSON.stringify(result));
+        return "the script returned the exact protocol content from the loopback server";
+      }, { exposure: "codemode" }));
+
+    await runScenario("[#3577] Code Mode keeps each MCP server's names in a separate namespace", env =>
+      withBatchHttp(env, () => undefined, async (traffic, url) => {
+        writeMcpConfig(env, { mcpServers: {
+          files: { url: url.href, exposure: "codemode" }, remote: { url: url.href, exposure: "codemode" },
+        } });
+        const result = await runRawWireCall(env, `
+          return {local:await api("mcp__files"), remote:await api("mcp__remote")};
+        `);
+        const { local, remote } = result;
+        assert(typeof local === "string" && typeof remote === "string"
+          && /^\/\/ files\n/.test(local) && /^\/\/ remote\n/.test(remote)
+          && local.includes("tools.mcp__files__probe(") && !local.includes("mcp__remote__probe")
+          && remote.includes("tools.mcp__remote__probe(") && !remote.includes("mcp__files__probe")
+          && traffic.filter(entry => entry.method === "tools/list").length === 2, JSON.stringify(result));
+        return "both discovered servers kept the shared tool name in their own catalog namespace";
+      }));
+
+    await runScenario("[#3540] MCP OAuth login refuses a configured stdio server", async env => {
+      writeMcpConfig(env, { mcpServers: { wire: { command: "cat" } } });
+      const result = await runMito(bin, ["mcp", "login", "wire"], env, 3500);
+      assert(result.code === 1 && /stdio|HTTP|OAuth configured/i.test(result.stdout + result.stderr)
+        && !existsSync(join(env.agentDir, "mcp-oauth", "wire.json")), result.stdout + result.stderr);
+      return "the CLI refused the non-HTTP server without creating credentials";
+    });
+
+    await runScenario("[#3509] MCP refreshes the cached stdio catalog after a list change", env =>
+      withBatchStdio(env, `
+        if (msg.method === "initialize") reply(${JSON.stringify(wireInitialize("2025-06-18"))});
+        if (msg.method === "tools/list") reply({tools:fs.existsSync(trace + ".grown")
+          ? [${JSON.stringify(batchTool)}, {name:"grown",inputSchema:{type:"object"}}] : [${JSON.stringify(batchTool)}]});
+        if (msg.method === "tools/call" && msg.params.name === "probe") {
+          fs.writeFileSync(trace + ".grown", "");
+          send({jsonrpc:"2.0",method:"notifications/tools/list_changed"});
+          reply({content:[{type:"text",text:"reset listing"}]});
+        }
+        if (msg.method === "tools/call" && msg.params.name === "grown") reply({content:[{type:"text",text:"new tool"}]});
+      `, async requests => {
+        mock.setTurns([
+          scriptTurn("change", "return (await tools.mcp__wire__probe({})).content[0].text;"),
+          scriptTurn("new", "return (await tools.mcp__wire__grown({})).content[0].text;"),
+          { text: "done" },
+        ]);
+        const run = await runJson(env, []);
+        const seen = requests();
+        assert(run.code === 0 && scriptValue(run.ends.get("change")) === "reset listing"
+          && scriptValue(run.ends.get("new")) === "new tool"
+          && seen.filter(entry => entry.method === "tools/list").length === 2
+          && isDeepStrictEqual(seen.filter(entry => entry.method === "tools/call").map(entry => entry.params?.name), ["probe", "grown"]),
+          JSON.stringify({ seen, ends: [...run.ends] }));
+        return "the live client re-listed the tools and reached the newly published member";
+      }, { exposure: "codemode" }));
+
+    await runScenario("[#3513] MCP reports a stdio server that disappears between calls", env =>
+      withBatchStdio(env, stdioHandshake + `
+        if (msg.method === "tools/call") {
+          reply({content:[{type:"text",text:"last response"}]});
+          process.stdout.end(() => process.exit(7));
+        }
+      `, async requests => {
+        mock.setTurns([
+          { toolCalls: [{ id: "before", name: "mcp__wire__probe", args: {} }] },
+          { toolCalls: [{ id: "after", name: "mcp__wire__probe", args: {} }] }, { text: "done" },
+        ]);
+        const run = await runJson(env, []);
+        const before = run.ends.get("before");
+        const after = run.ends.get("after");
+        assert(run.code === 0 && before && !before.isError && before.text === "last response" && after?.isError
+          && /connection|closed|failed to write|exited/i.test(after.text)
+          && requests().filter(entry => entry.method === "tools/call").length === 1, JSON.stringify([...run.ends]));
+        return "the second call surfaced the closed process after the first succeeded";
+      }));
+
+    await runScenario("[#3516] A failed MCP connection cannot forward a tool call", env =>
+      withBatchHttp(env, entry => entry.method === "initialize" ? new Response("endpoint unavailable", { status: 500 }) : undefined,
+        async traffic => {
+          const inventory = await mcpList(env);
+          const call = await runBatchProbe(env);
+          assert(inventory.code === 1 && inventory.stdout.includes("500") && inventory.stdout.includes("endpoint unavailable")
+            && call.isError && /mcp__wire__probe not found/i.test(call.text)
+            && traffic.filter(entry => entry.method === "initialize").length >= 2
+            && !traffic.some(entry => entry.method === "tools/call"), JSON.stringify({ inventory, call }));
+          return "both startup attempts saw the unavailable endpoint and never sent a tool call";
+        }, { connectTimeoutMs: 300 }));
+
+    await runScenario("[#3508] Closing the last stdio MCP connection ends its server process", async env => {
+      const peer = createStdioMcpServerScript(env.root);
+      const pidFile = join(env.cwd, "last.pid");
+      const trace = join(env.cwd, "close.jsonl");
+      writeMcpConfig(env, { mcpServers: { process: { command: process.execPath, args: [peer, pidFile, trace],
+        exposure: "direct", allowedTools: ["echo"], env: { E2E_MCP_CASE: "graceful-close" } } } });
+      try {
+        const list = await mcpList(env, "--json");
+        assert(list.code === 0 && mcpEntries(list.stdout)[0]?.state === "connected" && existsSync(pidFile),
+          list.stdout + list.stderr);
+        const pid = Number(readFileSync(pidFile, "utf8"));
+        const events = parseJsonLines(readFileSync(trace, "utf8")).map(row => row.kind);
+        assert(waitDead(pid, 1000) && events.includes("stdin-closed") && events.includes("flushed"), JSON.stringify(events));
+        return "closing the live inventory connection gave stdin EOF and reaped the server";
+      } finally {
+        if (existsSync(pidFile)) await reapFixturePid(Number(readFileSync(pidFile, "utf8")));
+      }
+    });
+
+    await runScenario("[#3390] Closing a live RPC session reaps its file-discovered MCP program", async env => {
+      const peer = createStdioMcpServerScript(env.root);
+      const pidFile = join(env.cwd, "close.pid");
+      const trace = join(env.cwd, "close.jsonl");
+      writeMcpConfig(env, { mcpServers: { files: { command: process.execPath, args: [peer, pidFile, trace],
+        exposure: "codemode", allowedTools: ["echo"], env: { E2E_MCP_CASE: "graceful-close" } } } });
+      try {
+        await withMcpRpc(env, [], async rpc => {
+          mock.setTurns([scriptTurn("echo", 'return (await tools.mcp__files__echo({text:"hello"})).content[0].text;'), { text: "done" }]);
+          rpc.send({ id: "run", type: "prompt", message: "Run" });
+          const end = await rpc.until(event => event.type === "tool_execution_end" && event.toolCallId === "echo");
+          await rpc.until(event => event.type === "agent_end");
+          assert(scriptValue(collectToolEnds([end]).get("echo")) === "ECHO:hello"
+            && existsSync(pidFile) && !waitDead(Number(readFileSync(pidFile, "utf8")), 50), JSON.stringify(end));
+          return "the MCP program stayed alive during its session";
+        });
+        assert(waitDead(Number(readFileSync(pidFile, "utf8")), 1000)
+          && parseJsonLines(readFileSync(trace, "utf8")).some(row => row.kind === "flushed"), "session teardown left the program alive");
+        return "RPC shutdown closed and reaped the MCP server after a live script call";
+      } finally {
+        if (existsSync(pidFile)) await reapFixturePid(Number(readFileSync(pidFile, "utf8")));
+      }
+    });
+
+    await runScenario("[#3534] A browser OAuth grant authorizes the next MCP initialization and discovery", env =>
+      withLiveAuth(env, async ({ login, checked, requests }) => {
+        const denied = await runJson(env, []);
+        assert(denied.code === 0 && !toolDefMap(denied.reqs[0]).has("mcp__wire__probe"), denied.stdout + denied.stderr);
+        assert((await login()).code === 0, "browser sign-in did not complete");
+        const start = checked.length;
+        const probe = await runBatchProbe(env);
+        assert(!probe.isError && probe.text === "access-1" && checked.slice(start).length >= 3
+          && checked.slice(start).every(header => header === "Bearer access-1")
+          && requests.includes("/authorize") && requests.includes("/token"), JSON.stringify({ probe, checked }));
+        return "the bearer from the browser flow accompanied discovery and the first tool call";
+      }));
+
+    await runScenario("[#3541] OAuth writes both rotated tokens after refreshing an expired grant", env =>
+      withLiveAuth(env, async ({ login, requireRefresh, stateFile, grants }) => {
+        assert((await login()).code === 0, "browser sign-in did not complete");
+        requireRefresh();
+        const run = await runBatchProbe(env);
+        const state = JSON.parse(readFileSync(stateFile, "utf8"));
+        assert(!run.isError && run.text === "access-2" && state.tokens.access_token === "access-2"
+          && state.tokens.refresh_token === "refresh-2" && grants[1]?.get("refresh_token") === "fixture-refresh",
+          JSON.stringify({ run, state, grants: grants.map(grant => grant.get("grant_type")) }));
+        return "the token store captured the new access token and the new refresh token";
+      }, { rotateRefresh: true }));
+
+    await runScenario("[#3542] OAuth fetches a new grant only after a rejected refresh is surfaced", env =>
+      withLiveAuth(env, async ({ login, requireRefresh, grants }) => {
+        assert((await login()).code === 0, "browser sign-in did not complete");
+        requireRefresh();
+        const turn = await runJson(env, []);
+        assert(turn.code === 0 && !toolDefMap(turn.reqs[0]).has("mcp__wire__probe")
+          && isDeepStrictEqual(grants.map(grant => grant.get("grant_type")), ["authorization_code", "refresh_token"]),
+          JSON.stringify({ declared: [...toolDefMap(turn.reqs[0]).keys()], grants: grants.map(grant => grant.get("grant_type")) }));
+        assert((await login()).code === 0 && grants.at(-1)?.get("grant_type") === "authorization_code",
+          "the second sign-in did not acquire a new authorization code");
+        const probe = await runBatchProbe(env);
+        assert(!probe.isError && probe.text === "access-3", JSON.stringify(probe));
+        return "a rejected refresh stopped live access until the next browser sign-in";
+      }, { rejectRefresh: true }));
 
   } finally {
     httpMcp.stop();

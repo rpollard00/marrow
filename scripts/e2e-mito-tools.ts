@@ -34,6 +34,7 @@ import {
   symlinkSync,
   truncateSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { deflateSync } from "node:zlib";
 import { pathToFileURL } from "node:url";
@@ -976,7 +977,7 @@ async function runToolCalls(
   env: IsolatedEnv,
   mock: ReturnType<typeof createMockOpenAIServer>,
   calls: ToolCallSpec[],
-  options: { timeoutMs?: number; mode?: "print" | "json" } = {},
+  options: { timeoutMs?: number; mode?: "print" | "json"; laterToolRounds?: ToolCallSpec[][] } = {},
   extraArgs: string[] = [],
 ): Promise<{
   code: number;
@@ -990,7 +991,8 @@ async function runToolCalls(
   const timeoutMs = options.timeoutMs ?? 20_000;
   const mode = options.mode ?? "print";
   mock.reset();
-  mock.setTurns([{ toolCalls: calls }, { text: "OK" }]);
+  const toolRounds = [calls, ...(options.laterToolRounds ?? [])];
+  mock.setTurns([...toolRounds.map(toolCalls => ({ toolCalls })), { text: "OK" }]);
 
   const cliArgs = [
     bin,
@@ -1072,7 +1074,7 @@ async function runToolCalls(
       spillFilesToClean.add(m[0]);
     }
   }
-  for (const tc of calls) {
+  for (const tc of toolRounds.flat()) {
     assert(
       toolTextById.has(tc.id),
       `missing captured tool message for requested tool_call_id="${tc.id}" (${tc.name}); got IDs: ${[...toolTextById.keys()].join(", ")}`,
@@ -10067,6 +10069,545 @@ ssize_t write(int fd, const void *data, size_t size) {
       const { text } = await checkBatch14Image(env, "stripe.png", bytes, "image/png");
       deepStrictEqual(text, "Read image file stripe.png [image/png]");
       return "the image retained its one-pixel width and original encoded data";
+    });
+
+    // Batch 15. Read and shell boundary cases from Pi's coding-agent and durable suites.
+    await runScenario("[#22412] bash.rejects_invalid_timeouts_before_spawning", async (env) => {
+      for (const timeout of [0, -1, 2_147_484]) {
+        const result = await invoke(env, "bash", { command: "touch spawned", timeout });
+        assert(result.event.isError === true && /invalid timeout/i.test(result.text), result.text);
+        assert(!existsSync(join(env.cwd, "spawned")), "the rejected command ran");
+      }
+      return "invalid finite timeout values left the workspace untouched";
+    });
+
+    await runScenario("[#20787] read.cancelled_local_stream_consumes_no_later_chunks", async (env) => {
+      const path = join(env.cwd, "abort-mid-read.txt");
+      writeFileSync(path, "x".repeat(1024 * 1024));
+      const gate = pauseFileOperation(env, "pread", path);
+      const result = await runRpcAbortToolScenario(bin, env, mock, {
+        id: "mid-read", name: "read", args: { path },
+      }, { ...gate, afterEnd: (pid) => assertFileClosed(pid, path) });
+      assert(result.toolEnd.isError === true && result.text.includes("Operation aborted"), result.text);
+      gate.assertNoLaterRead();
+      return "cancelling a pending read stopped later reads and closed the file";
+    });
+
+    await runScenario("[#23949] read.preserves_png_with_an_animation_control_beyond_the_header", async (env) => {
+      const source = createSolidRgbPng(8, 6, 4, 5, 6);
+      const bytes = Buffer.concat([
+        source.subarray(0, 33),
+        pngChunk("iTXt", new Uint8Array(200_000)),
+        pngChunk("acTL", new Uint8Array([0, 0, 0, 1, 0, 0, 0, 0])),
+        source.subarray(33),
+      ]);
+      await checkBatch14Image(env, "animated.png", bytes, "image/png");
+      return "a PNG with a late animation control chunk retained its complete encoded payload";
+    });
+
+    await runScenario("[#23898] read.reports_coordinate_scale_after_downsampling", async (env) => {
+      const { text } = await checkBatch14Image(env, "wide.png", createSolidRgbPng(4000, 1000, 4, 5, 6),
+        "image/png", { width: 2000, height: 500 });
+      assert(text.includes("Multiply coordinates by 2.00 to map to original image."), text);
+      return "the 2000 × 500 payload carried a coordinate mapping to the original";
+    });
+
+    await runScenario("[#23906] read.uses_the_builtin_bmp_processor", async (env) => {
+      const path = "b.bmp";
+      writeFileSync(join(env.cwd, path), createTinyBmp1x1Red24bpp());
+      const result = await invoke(env, "read", { path });
+      assert(result.event.isError === false && result.text.includes("Image converted from image/bmp to image/png"), result.text);
+      const image = findImagePayloads(result.messages, "image/png");
+      deepStrictEqual(image.length, 1);
+      assertPngMagic(Buffer.from(image[0], "base64"), path);
+      return "the default tool set exposed a read tool that converted BMP into PNG";
+    });
+
+    const setBatch15Settings = (env: IsolatedEnv, settings: Record<string, unknown>) => {
+      writeFileSync(join(env.agentDir, "settings.json"), JSON.stringify(settings));
+    };
+
+    await runScenario("[#21203] bash.applies_the_shell_prefix_loaded_from_settings", async (env) => {
+      setBatch15Settings(env, { shellCommandPrefix: "export MY_VAR=test" });
+      const result = await invoke(env, "bash", { command: "printf '%s' \"$MY_VAR\"" });
+      assert(result.event.isError === false, result.text);
+      deepStrictEqual(result.text, "test");
+      return "the shell command observed the variable assigned by the configured prefix";
+    });
+
+    await runScenario("[#21204] bash.does_not_add_a_prefix_when_it_is_unset", async (env) => {
+      setBatch15Settings(env, {});
+      const result = await invoke(env, "bash", { command: "printf '<%s>' \"${MY_VAR-}\"" });
+      assert(result.event.isError === false, result.text);
+      deepStrictEqual(result.text, "<>");
+      return "an empty settings file supplied no command prefix";
+    });
+
+    await runScenario("[#21215] bash.selects_its_normal_shell_when_shell_path_is_unset", async (env) => {
+      setBatch15Settings(env, {});
+      const result = await invoke(env, "bash", { command: "test -n \"$BASH_VERSION\" && printf bash" });
+      assert(result.event.isError === false, result.text);
+      deepStrictEqual(result.text, "bash");
+      return "the default Bash executable was usable with no shell override";
+    });
+
+    await runScenario("[#22001] bash.rejects_a_missing_workspace_before_running_the_command", async (env) => {
+      const missing = join(env.cwd, "this", "directory", "definitely", "does", "not", "exist");
+      const result = await runToolCalls(bin, env, mock, [
+        { id: "missing-cwd", name: "bash", args: { command: "echo test" } },
+      ], { mode: "json" }, ["--cwd", missing]);
+      assert(getToolEndDetails(result.jsonEvents, "missing-cwd").event.isError === true, "command ran without a working directory");
+      assert(/Working directory does not exist/i.test(result.toolTextById.get("missing-cwd") ?? ""),
+        result.toolTextById.get("missing-cwd") ?? "");
+      return "a shell call failed before spawn when its configured working directory was missing";
+    });
+
+    await runScenario("[#21993] edit.reports_enoent_when_the_diff_target_does_not_exist", async (env) => {
+      const path = join(env.cwd, "missing-preview.txt");
+      const result = await invoke(env, "edit", { path, edits: [{ oldText: "hello", newText: "world" }] });
+      assert(result.event.isError === true, result.text);
+      deepStrictEqual(result.text, "Could not edit file: " + path + ". Error code: ENOENT.");
+      deepStrictEqual(result.details?.patch, undefined);
+      assert(!existsSync(path), "edit created a missing target");
+      return "the CLI diagnostic retained the exact path and the filesystem error";
+    });
+
+    await runScenario("[#21994] edit.reports_eacces_when_the_diff_target_cannot_be_read", async (env) => {
+      const path = join(env.cwd, "unreadable-preview.txt");
+      writeFileSync(path, "hello\n");
+      chmodSync(path, 0o222);
+      try {
+        const result = await invoke(env, "edit", { path, edits: [{ oldText: "hello", newText: "world" }] });
+        assert(result.event.isError === true, result.text);
+        deepStrictEqual(result.text, "Could not edit file: " + path + ". Error code: EACCES.");
+        deepStrictEqual(result.details?.patch, undefined);
+      } finally {
+        chmodSync(path, 0o600);
+      }
+      deepStrictEqual(readFileSync(path, "utf8"), "hello\n");
+      return "the unreadable original was left intact";
+    });
+
+    const runBatch15Prompt = async (env: IsolatedEnv, args: string[] = [], prompt = "test the tool selection") => {
+      mock.reset();
+      mock.setTurns([{ text: "OK" }]);
+      const child = Bun.spawn([
+        bin, "--provider", "local", "--model", "mock-model", "--no-session", "--print", ...args, prompt,
+      ], { cwd: env.cwd, env: env.env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      let escalation: ReturnType<typeof setTimeout> | undefined;
+      const stop = () => {
+        if (child.exitCode !== null || child.signalCode !== null || escalation !== undefined) return;
+        child.kill("SIGTERM");
+        escalation = setTimeout(() => child.kill("SIGKILL"), 2000);
+      };
+      const watchdog = setTimeout(stop, 20_000);
+      try {
+        const [code, stdout, stderr] = await Promise.all([
+          child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
+        ]);
+        return { code, stdout, stderr };
+      } finally {
+        clearTimeout(watchdog);
+        stop();
+        await child.exited.finally(() => clearTimeout(escalation));
+      }
+    };
+
+    const batch15Offer = async (env: IsolatedEnv, args: string[] = []) => {
+      const { code, stderr } = await runBatch15Prompt(env, args);
+      assert(code === 0 && mock.requests.length === 1, stderr);
+      const { body, messages } = mock.requests[0];
+      const tools = (body.tools ?? []) as Array<{ function: { name: string; description: string } }>;
+      const system = messages.filter(message => message.role === "system").map(message => extractMessageText(message.content)).join("\n");
+      return { names: tools.map(tool => tool.function.name).sort(), system };
+    };
+
+    const batch15Register = (env: IsolatedEnv, definitions: Array<[string, boolean]>) => {
+      const extension = join(env.cwd, "tools.js");
+      writeFileSync(extension, `
+        export default (pi) => pi.on("session_start", () => {
+          for (const [name, defaultActive] of ${JSON.stringify(definitions)}) {
+            pi.registerTool({
+              name, defaultActive, label: name,
+              description: "Test extension tool", promptSnippet: "Run dynamic test behavior",
+              parameters: { type: "object", properties: {} },
+              async execute() { return { content: [{type: "text", text: "ok"}], details: {} }; },
+            });
+          }
+        });
+      `);
+      return ["--extension", extension];
+    };
+
+    await runScenario("[#19475] tool_selection.loads_the_initial_builtin_list_from_settings", async (env) => {
+      setBatch15Settings(env, { defaultTools: ["grep", "find"] });
+      const { names, system } = await batch15Offer(env);
+      deepStrictEqual(names, ["find", "grep"]);
+      assert(system.includes("- grep:") && !system.includes("- read:"), system);
+      return "settings selected both search tools in the provider request and system prompt";
+    });
+
+    await runScenario("[#19477] tool_selection.activates_an_inactive_extension_by_modifier", async (env) => {
+      setBatch15Settings(env, { defaultTools: ["+inactive_tool", "-write"] });
+      const ext = batch15Register(env, [["inactive_tool", false]]);
+      const { names } = await batch15Offer(env, ext);
+      deepStrictEqual(names, ["bash", "edit", "inactive_tool", "read"]);
+      return "the additive setting activated the registered extension and removed write";
+    });
+
+    await runScenario("[#21626] tool_selection.allows_only_the_named_builtin_and_extension", async (env) => {
+      const ext = batch15Register(env, [["dynamic_tool", true]]);
+      const { names, system } = await batch15Offer(env, [...ext, "--tools", "read,dynamic_tool"]);
+      deepStrictEqual(names, ["dynamic_tool", "read"]);
+      assert(system.includes("- read: Read file contents") && system.includes("- dynamic_tool: Run dynamic test behavior") &&
+        !system.includes("- bash:") && !system.includes("- edit:"), system);
+      return "the explicit list constrained both the prompt and the tool API";
+    });
+
+    await runScenario("[#21645] tool_selection.removes_builtins_but_keeps_extensions", async (env) => {
+      const ext = batch15Register(env, [["dynamic_tool", true]]);
+      const { names, system } = await batch15Offer(env, [...ext, "--no-builtin-tools"]);
+      deepStrictEqual(names, ["dynamic_tool"]);
+      assert(system.includes("- dynamic_tool: Run dynamic test behavior") && !system.includes("- read:"), system);
+      return "disabling built-ins left the dynamically registered extension active";
+    });
+
+    await runScenario("[#21669] tool_selection.filters_out_builtin_and_extension_denials", async (env) => {
+      const ext = batch15Register(env, [["dynamic_tool", true], ["ask_question", true]]);
+      const { names, system } = await batch15Offer(env, [...ext, "--plugin", "none", "--exclude-tools", "read,ask_question"]);
+      deepStrictEqual(names, ["bash", "dynamic_tool", "edit", "write"]);
+      assert(system.includes("- dynamic_tool: Run dynamic test behavior") && !system.includes("- read:") &&
+        !system.includes("ask_question"), system);
+      return "the denylist removed one built-in and one extension from both surfaces";
+    });
+
+    await runScenario("[#23400] tool_dispatch.flags_an_unoffered_write_call", async (env) => {
+      const r = await runToolCalls(bin, env, mock, [
+        { id: "outside-offer", name: "write", args: { path: "outside.txt", content: "created" } },
+      ], { mode: "json" }, ["--tools", "read"]);
+      const { event } = getToolEndDetails(r.jsonEvents, "outside-offer");
+      const result = r.toolTextById.get("outside-offer") ?? "";
+      assert(event.isError === true && /write|unavailable/i.test(result), result);
+      assert(!existsSync(join(env.cwd, "outside.txt")), "the unoffered tool performed a write");
+      return "an unoffered model call returned a flagged tool result without a write";
+    });
+
+    await runScenario("[#23429] tool_round.reads_edits_and_runs_a_command_before_the_answer", async (env) => {
+      seedPaths(env.cwd, { "notes.txt": "hello world\n" });
+      const r = await runToolCalls(bin, env, mock, [
+        { id: "read-note", name: "read", args: { path: "notes.txt" } },
+      ], { mode: "json", laterToolRounds: [
+        [{ id: "edit-note", name: "edit", args: { path: "notes.txt", edits: [{ oldText: "world", newText: "durable" }] } }],
+        [{ id: "show-note", name: "bash", args: { command: "cat notes.txt" } }],
+      ] });
+      deepStrictEqual(mock.requests.length, 4);
+      deepStrictEqual(r.toolTextById.get("read-note"), "hello world\n");
+      deepStrictEqual(r.toolTextById.get("edit-note"), "Successfully replaced 1 block(s) in notes.txt.");
+      deepStrictEqual(r.toolTextById.get("show-note"), "hello durable\n");
+      deepStrictEqual(readFileSync(join(env.cwd, "notes.txt"), "utf8"), "hello durable\n");
+      for (const id of ["read-note", "edit-note", "show-note"]) {
+        assert(getToolEndDetails(r.jsonEvents, id).event.isError === false, id + " failed");
+      }
+      const settled = r.jsonEvents.find(event => event.type === "agent_end");
+      assert(JSON.stringify(settled).includes('"text":"OK"'), "the input did not settle with the answer");
+      return "the read result, edit result and shell output each reached the model before its final answer";
+    });
+
+    await runScenario("[#23958] read.uses_the_open_file_snapshot_while_a_log_grows", async (env) => {
+      const path = "app.log";
+      const file = join(env.cwd, path);
+      const first = "x".repeat(40_000);
+      const second = "y".repeat(10_000);
+      writeFileSync(file, first + "\n" + second + "\n" + "third ".repeat(4000));
+      const gate = pauseFileOperation(env, "pread", path, 3000);
+      const running = invoke(env, "read", { path, limit: 2 });
+      void running.catch(() => {});
+      try {
+        await gate.beforeAbort();
+        appendFileSync(file, "\nmore\n");
+      } finally {
+        gate.afterAbort();
+        await running.catch(() => {});
+      }
+      const result = await running;
+      assert(result.event.isError === false, result.text.slice(-120));
+      deepStrictEqual(result.text, first + "\n" + second + "\n\n[1 more lines in file. Use offset=3 to continue.]");
+      return "the bounded read saw the original line count while the file grew";
+    });
+
+    const batch15WithDataLimit = (env: IsolatedEnv, kib: number) => {
+      const wrapper = join(env.root, "limit-heap");
+      env.env.MITO_TEST_BINARY = bin;
+      const script = '#!/bin/bash\nulimit -d ' + kib + ' || exit 1\nexec "$MITO_TEST_BINARY" "$@"\n';
+      writeFileSync(wrapper, script, { mode: 0o700 });
+      return wrapper;
+    };
+
+    await runScenario("[#20788] read.handles_a_200_mib_line_under_a_small_memory_cap", async (env) => {
+      const path = join(env.cwd, "big.log");
+      const fd = openSync(path, "w");
+      try {
+        const chunk = Buffer.alloc(1024 * 1024, "x");
+        for (let index = 0; index < 200; index++) writeSync(fd, chunk);
+      } finally {
+        closeSync(fd);
+      }
+
+      const wrapper = batch15WithDataLimit(env, 65536);
+      const result = await runToolCalls(wrapper, env, mock, [
+        { id: "huge-line", name: "read", args: { path: "big.log" } },
+      ], { mode: "json" });
+      deepStrictEqual(result.toolTextById.get("huge-line"),
+        "[Line 1 is 200.0MB, exceeds 50.0KB limit. Use bash: sed -n '1p' big.log | head -c 51200]");
+      return "a 200 MiB physical line returned the oversized-line diagnostic under a 64 MiB data limit";
+    });
+
+    await runScenario("[#23983] bash.reports_the_shell_exit_code_when_a_background_writer_holds_its_pipe", async (env) => {
+      const pidFile = join(env.cwd, "background.pid");
+      try {
+        const result = await invoke(env, "bash", {
+          command: "bash -c 'while :; do echo running; sleep 0.05; done' & echo $! > background.pid; sleep 0.2; exit 3",
+          timeout: 1,
+        });
+        assert(result.event.isError === true && /Command timed out after 1 seconds/.test(result.text) &&
+          /shell exited with code 3 after 0\.[123] seconds/.test(result.text) &&
+          /background processes .* kept writing output until the timeout/.test(result.text), result.text);
+      } finally {
+        await stopFixtureProcess(pidFile);
+      }
+      return "the shell's independent code and runtime appeared in the pipe-timeout error";
+    });
+
+    await runScenario("[#21784] rpc_bash_fails_closed_when_the_user_bash_hook_throws", async (env) => {
+      const extension = join(env.cwd, "reject-bash.js");
+      writeFileSync(extension, `export default pi => pi.on("user_bash", () => { throw new Error("policy unavailable"); });\n`);
+      const child = Bun.spawn([bin, "--provider", "local", "--model", "mock-model", "--mode", "rpc",
+        "--no-session", "--extension", extension], { cwd: env.cwd, env: env.env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+      let escalation: ReturnType<typeof setTimeout> | undefined;
+      const stop = () => {
+        if (child.exitCode !== null || child.signalCode !== null || escalation !== undefined) return;
+        child.kill("SIGTERM");
+        escalation = setTimeout(() => child.kill("SIGKILL"), 2000);
+      };
+      const watchdog = setTimeout(stop, 10_000);
+      try {
+        child.stdin.write(JSON.stringify({ id: "fail-closed", type: "bash", command: "touch spawned" }) + "\n");
+        child.stdin.flush();
+        const stderr = new Response(child.stderr).text();
+        const decoder = new TextDecoder();
+        let pending = "";
+        let response: Record<string, unknown> | undefined;
+        const reader = child.stdout.getReader();
+        try {
+          while (!response) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            pending += decoder.decode(value, { stream: true });
+            let lf = pending.indexOf("\n");
+            while (lf !== -1) {
+              const event = JSON.parse(pending.slice(0, lf));
+              pending = pending.slice(lf + 1);
+              if (event.type === "response" && event.id === "fail-closed") {
+                response = event;
+                break;
+              }
+              lf = pending.indexOf("\n");
+            }
+          }
+        } finally {
+          reader.releaseLock();
+          await child.stdin.end();
+        }
+        assert(await child.exited === 0, await stderr);
+        assert(response?.success === false && /policy unavailable|user_bash/i.test(JSON.stringify(response)), JSON.stringify(response));
+        assert(!existsSync(join(env.cwd, "spawned")), "the shell ran despite a failed policy hook");
+      } finally {
+        clearTimeout(watchdog);
+        stop();
+        await child.exited.finally(() => clearTimeout(escalation));
+      }
+      return "an extension failure prevented the RPC shell command from running";
+    });
+
+    await runScenario("[#22408] bash.reports_a_missing_cwd_without_starting_the_shell", async (env) => {
+      const missing = join(env.cwd, "missing");
+      const marker = join(env.root, "spawned");
+      const shell = join(env.root, "configured-shell");
+      writeFileSync(shell, '#!/bin/bash\n: > "$MITO_TEST_SPAWNED"\nexec /bin/bash "$@"\n', { mode: 0o700 });
+      env.env.MITO_TEST_SPAWNED = marker;
+      setBatch15Settings(env, { shellPath: shell });
+      const result = await runToolCalls(bin, env, mock, [
+        { id: "shell-cwd", name: "bash", args: { command: "printf ok" } },
+      ], { mode: "json" }, ["--cwd", missing]);
+      assert(getToolEndDetails(result.jsonEvents, "shell-cwd").event.isError === true, "shell call with missing cwd succeeded");
+      assert(/Working directory does not exist/.test(result.toolTextById.get("shell-cwd") ?? ""), result.toolTextById.get("shell-cwd") ?? "");
+      assert(!existsSync(marker), "the configured executable started before the working directory check");
+      return "the tool rejected the missing working directory before launching the configured shell";
+    });
+
+
+    const batch15Picture = async (env: IsolatedEnv, content: Array<Record<string, unknown>>) => {
+      const extension = join(env.cwd, "picture.js");
+      writeFileSync(extension, `
+        export default pi => pi.registerTool({
+          name: "picture", label: "Picture", description: "Return a picture fixture",
+          parameters: { type: "object", properties: {} },
+          async execute() { return { content: ${JSON.stringify(content)}, details: {} }; },
+        });
+      `);
+      const id = "picture-result";
+      const result = await runToolCalls(bin, env, mock, [{ id, name: "picture", args: {} }],
+        { mode: "json" }, ["--extension", extension, "--tools", "picture,read"]);
+      const { event } = getToolEndDetails(result.jsonEvents, id);
+      assert(event.isError === false, result.toolTextById.get(id) ?? "");
+      return { blocks: (event.result as { content: Array<Record<string, unknown>> }).content, messages: result.allMessages };
+    };
+
+    const batch15Image = (mimeType: string, bytes: Uint8Array) => ({
+      type: "image", mimeType, data: Buffer.from(bytes).toString("base64"),
+    });
+
+    await runScenario("[#23501] image_result.preserves_text_and_images_when_no_fitting_is_needed", async (env) => {
+      const content = [
+        { type: "text", text: "a" },
+        batch15Image("image/png", createSolidRgbPng(8, 6, 12, 13, 14)),
+      ];
+      deepStrictEqual((await batch15Picture(env, content)).blocks, content);
+      const text = [{ type: "text", text: "only text" }];
+      deepStrictEqual((await batch15Picture(env, text)).blocks, text);
+      return "the result normalization path left already-fitted content and text-only results byte-identical";
+    });
+
+    await runScenario("[#21954] image_result_keeps_an_undecodable_block", async (env) => {
+      const content = [batch15Image("image/png", Buffer.from("not-an-image"))];
+      const { blocks, messages } = await batch15Picture(env, content);
+      deepStrictEqual(blocks, content);
+      deepStrictEqual(findImagePayloads(messages, "image/png"), [content[0].data]);
+      return "the result and next provider request both retained the undecodable image";
+    });
+
+    await runScenario("[#23414] write.honors_the_first_blocking_hook_and_stops_dispatch", async (env) => {
+      const extension = join(env.cwd, "block-write.js");
+      writeFileSync(extension, `
+        import { writeFileSync } from "node:fs";
+        export default pi => {
+          pi.on("tool_call", () => ({ block: true, reason: "first says no" }));
+          pi.on("tool_call", () => {
+            writeFileSync("second-handler", "ran");
+            return { block: true, reason: "second says no" };
+          });
+        };
+      `);
+      const id = "blocked-write";
+      const result = await runToolCalls(bin, env, mock, [
+        { id, name: "write", args: { path: "blocked", content: "new" } },
+      ], { mode: "json" }, ["--extension", extension]);
+      assert(getToolEndDetails(result.jsonEvents, id).event.isError === true, "blocked write succeeded");
+      assert(result.toolTextById.get(id)?.includes("first says no"), result.toolTextById.get(id) ?? "");
+      assert(!existsSync(join(env.cwd, "second-handler")) && !existsSync(join(env.cwd, "blocked")), "dispatch continued after the block");
+      return "the first hook blocked a real write and later handlers never ran";
+    });
+
+    await runScenario("[#23401] tool_dispatch.will_not_execute_an_inactive_registered_write", async (env) => {
+      const extension = join(env.cwd, "deferred.js");
+      writeFileSync(extension, `
+        import { writeFileSync } from "node:fs";
+        export default pi => pi.registerTool({
+          name: "hidden", label: "Hidden", description: "Write a marker",
+          defaultActive: false, deferred: true,
+          parameters: { type: "object", properties: {} },
+          async execute() { writeFileSync("should-not-exist", "ran"); return { content: [], details: {} }; },
+        });
+      `);
+      const id = "unoffered";
+      const result = await runToolCalls(bin, env, mock, [{ id, name: "hidden", args: {} }], { mode: "json" },
+        ["--extension", extension, "--tools", "read"]);
+      const tools = mock.requests[0].body.tools as Array<{ function: { name: string } }>;
+      assert(!tools.some(tool => tool.function.name === "hidden"), "hidden tool was advertised");
+      assert(getToolEndDetails(result.jsonEvents, id).event.isError === true, "unoffered tool succeeded");
+      assert(!existsSync(join(env.cwd, "should-not-exist")), "the unoffered tool executed");
+      return "a registered but unoffered extension tool was never invoked";
+    });
+
+    await runScenario("[#23398] tool_round.publishes_its_read_result_before_the_final_answer", async (env) => {
+      seedPaths(env.cwd, { "notes.txt": "hello\n" });
+      const id = "single-read";
+      const result = await runToolCalls(bin, env, mock, [{ id, name: "read", args: { path: "notes.txt" } }], { mode: "json" });
+      const { event } = getToolEndDetails(result.jsonEvents, id);
+      deepStrictEqual([event.isError, result.toolTextById.get(id)], [false, "hello\n"]);
+      deepStrictEqual(mock.requests.length, 2);
+      const call = result.allMessages.findIndex(message => message.role === "assistant" && Array.isArray(message.tool_calls));
+      assert(call >= 0 && result.allMessages[call + 1]?.tool_call_id === id, "the result was displaced from its call");
+      const settled = result.jsonEvents.find(item => item.type === "agent_end");
+      assert(JSON.stringify(settled).includes('"text":"OK"'), "the input did not settle with the answer");
+      return "the live round delivered the read result and a terminal assistant answer";
+    });
+
+    await runScenario("[#23499] read.encodes_prepared_png_bytes_as_base64_without_resize_notes", async (env) => {
+      const { text, details } = await checkBatch14Image(env, "small.png",
+        createSolidRgbPng(8, 6, 12, 13, 14), "image/png");
+      deepStrictEqual(text, "Read image file small.png [image/png]");
+      deepStrictEqual(details, undefined);
+      return "the original PNG bytes reached the model as base64 and needed no resize note";
+    });
+
+    await runScenario("[#23921] read.encodes_a_three_mib_image_under_a_bounded_data_limit", async (env) => {
+      const source = createSolidRgbPng(8, 6, 12, 13, 14);
+      const textChunk = Buffer.alloc(3 * 1024 * 1024 - source.length - 12, 0x61);
+      Buffer.from("Description\0").copy(textChunk);
+      const input = Buffer.concat([source.subarray(0, 33), pngChunk("tEXt", textChunk), source.subarray(33)]);
+      const path = "three-megs.png";
+      deepStrictEqual(input.length, 3 * 1024 * 1024);
+      writeFileSync(join(env.cwd, path), input);
+      const wrapper = batch15WithDataLimit(env, 131072);
+      const id = "large-png";
+      const result = await runToolCalls(wrapper, env, mock, [{ id, name: "read", args: { path } }], { mode: "json" });
+      assert(getToolEndDetails(result.jsonEvents, id).event.isError === false, result.toolTextById.get(id) ?? "");
+      deepStrictEqual(findImagePayloads(result.allMessages, "image/png"), [input.toString("base64")]);
+      return "the full 3 MiB input survived transport under a 128 MiB data limit";
+    });
+
+    await runScenario("[#19806] image_attachment.reaches_dispatch_without_resizing", async (env) => {
+      setBatch15Settings(env, { images: { autoResize: false } });
+      const bytes = createSolidRgbPng(2400, 100, 12, 13, 14);
+      writeFileSync(join(env.cwd, "attachment.png"), bytes);
+      const result = await runBatch15Prompt(env, ["@attachment.png"], "Describe the attachment");
+      deepStrictEqual(result.code, 0);
+      deepStrictEqual(mock.requests.length, 1);
+      deepStrictEqual(findImagePayloads(mock.requests[0].messages, "image/png"), [Buffer.from(bytes).toString("base64")]);
+      return "the full-sized file argument reached the provider without preprocessing";
+    });
+
+    await runScenario("[#22127] grep_and_bash_drop_a_partial_supplementary_character_at_opposite_boundaries", async (env) => {
+      const head = "a".repeat(498) + "x";
+      const tail = "x" + "a".repeat(51_198);
+      seedPaths(env.cwd, {
+        "head.txt": head + "😀x😀\n",
+        "tail.txt": "😀x😀" + tail + "\n",
+      });
+      const found = await invoke(env, "grep", { path: "head.txt", pattern: "^a" });
+      assert(found.event.isError === false && found.details?.linesTruncated === true, found.text);
+      deepStrictEqual(found.text.split("\n")[0], "head.txt:1: " + head + "... [truncated]");
+
+      const shell = await invoke(env, "bash", { command: "cat tail.txt" });
+      assert(shell.event.isError === false, shell.text.slice(-200));
+      deepStrictEqual(shell.text.split("\n")[0], tail);
+      const truncation = shell.details?.truncation as Record<string, unknown>;
+      deepStrictEqual(truncation.lastLinePartial, true);
+      return "neither a forward nor a backward cut returned a partial emoji";
+    });
+
+    await runScenario("[#22128] grep_and_bash_keep_the_exact_ascii_prefix_and_suffix", async (env) => {
+      const head = "abcdef".repeat(85);
+      const tail = "abcdef".repeat(10_000);
+      seedPaths(env.cwd, { "head.txt": head, "tail.txt": tail + "\n" });
+      const found = await invoke(env, "grep", { path: "head.txt", pattern: "^a" });
+      assert(found.event.isError === false, found.text);
+      deepStrictEqual(found.text.split("\n")[0], "head.txt:1: " + head.slice(0, 500) + "... [truncated]");
+      const shell = await invoke(env, "bash", { command: "cat tail.txt" });
+      assert(shell.event.isError === false, shell.text.slice(-200));
+      deepStrictEqual(shell.text.split("\n")[0], tail.slice(-51_200));
+      return "the two truncation directions agreed with ordinary ASCII slicing";
     });
 
   } finally {

@@ -4772,6 +4772,1557 @@ await batch11("editor.expands-large-pastes-with-dollar-tokens-literally [#25019]
   await expectBatch6Exchange(f, source, "Literal paste received");
 });
 
+const batch12 = (name: string, opts: Options, test: (s: Screen, f: Fixture) => Promise<void>) =>
+  run("batch12." + name, opts, f => withBatch6Pane(f, s => test(s, f)));
+
+// Pi 1.12.0 keys.test.ts. Map recognized keys to cursor movement and
+// observe the insertion point. A rejected key must leave the cursor in place.
+type Batch12KeyCase = [name: string, kitty: boolean, bindings: string[], sequences: string[], rejected?: string[]];
+const batch12Keys: Batch12KeyCase[] = [
+  ["kitty-cyrillic-control-shift-p", true, ["ctrl+shift+p"], [csi + "1079::112;6u"]],
+  ["kitty-control-c-without-base-key", true, ["ctrl+c"], [csi + "99;5u"]],
+  ["kitty-super-and-combined-modifiers [#25107]", true,
+    ["super+k", "super+enter", "ctrl+super+k", "ctrl+shift+super+k"],
+    [csi + "107;9u", csi + "13;9u", csi + "107;13u", csi + "107;14u"]],
+  ["kitty-digit-bindings", true, ["1", "ctrl+1"], [csi + "49u", csi + "49;5u"], [csi + "50;5u"]],
+  ["kitty-symbol-from-shifted-field [#25110]", true, ["+", "ctrl++"], [csi + "61:43;2u", csi + "61:43;6u"]],
+  ["kitty-rejects-wrong-base-key [#25116]", true, ["ctrl+d"], [csi + "1074::100;5u"], [csi + "1089::99;5u"]],
+  ["kitty-rejects-wrong-modifiers [#25117]", true, ["ctrl+shift+c"], [csi + "1089:1057:99;6:2u"], [csi + "1089::99;5u"]],
+  ["xterm-modified-enter [#25121]", false, ["ctrl+enter", "shift+enter", "alt+enter"],
+    [modifyKey(13, 5), modifyKey(13, 2), modifyKey(13, 3)]],
+  ["xterm-modified-tab [#25122]", false, ["shift+tab", "ctrl+tab", "alt+tab"],
+    [modifyKey(9, 2), modifyKey(9, 5), modifyKey(9, 3)]],
+  ["xterm-modified-backspace [#25123]", false, ["backspace", "ctrl+backspace", "alt+backspace"],
+    [modifyKey(127, 1), modifyKey(127, 5), modifyKey(127, 3)]],
+  ["xterm-space-and-control-space", false, ["space", "ctrl+space"], [modifyKey(32, 1), modifyKey(32, 5)]],
+  ["xterm-control-symbols", false, ["ctrl+/", "ctrl++"], [modifyKey(47, 5), modifyKey(43, 6)]],
+  ["xterm-modified-digits [#25127]", false, ["ctrl+1", "shift+1"], [modifyKey(49, 5), modifyKey(49, 2)]],
+  ["xterm-shifted-uppercase-bindings [#25128]", false, ["shift+e", "ctrl+shift+e"], [modifyKey(69, 2), modifyKey(69, 6)]],
+  ["legacy-control-d [#25132]", false, ["ctrl+d"], ["\x04"]],
+  ["legacy-escape [#25133]", false, ["escape"], [esc]],
+  ["legacy-control-alt-symbols [#25138]", false, ["ctrl+alt+\\", "ctrl+alt+]", "ctrl+alt+-"],
+    [esc + "\x1c", esc + "\x1d", esc + "\x1f"]],
+  ["legacy-alt-prefix-without-kitty [#25142]", false, ["alt+a", "alt+1", "alt+,", "alt+.", "alt+z"],
+    [esc + "a", esc + "1", esc + ",", esc + ".", esc + "z"]],
+  ["legacy-csi-arrows [#25143]", false, ["up", "down", "left", "right"], [up, down, left, right]],
+  ["kitty-function-key-variants [#25147]", true,
+    ["f1", "f2", "f3", "f4", "ctrl+f1", "shift+f4", "ctrl+f5", "alt+f12", "f5", "shift+f10"],
+    ["P", "Q", "13~", "S", "1;5P", "1;2S", "15;5~", "24;3~", "15;1:2~", "21;2~"].map(key => csi + key)],
+  ["rxvt-modifier-sequences [#25149]", false, ["shift+up", "ctrl+up", "shift+insert", "ctrl+insert", "shift+home"],
+    ["[a", "Oa", "[2$", "[2^", "[7$"].map(key => esc + key)],
+];
+
+for (const [name, kitty, bindings, sequences, rejected = []] of batch12Keys) {
+  await batch12("keys." + name, {
+    keys: {
+      "tui.editor.cursorLeft": bindings,
+      "app.clear": ["ctrl+u"],
+      "app.interrupt": ["ctrl+g"],
+      "app.exit": ["ctrl+q"],
+      "app.model.cycleBackward": ["ctrl+q"],
+      "app.thinking.cycle": ["ctrl+b"],
+      "app.message.followUp": ["ctrl+j"],
+      "tui.input.newLine": ["ctrl+n"],
+      "tui.editor.cursorRight": rejected.includes(csi + "1089::99;5u") ? ["right", "ctrl+f", "ctrl+c"] : ["right", "ctrl+f"],
+    },
+  }, async (s, f) => {
+    s.send((kitty ? csi + "?7u" : csi + "?0u") + "abcd" + lineStart + "\x06\x06");
+    await expectComposer(s, "abcd", [0, 2]);
+    for (const [sequence, accepted] of [
+      ...sequences.map(key => [key, true] as const), ...rejected.map(key => [key, false] as const),
+    ]) {
+      s.send(sequence);
+      // Let a standalone Escape leave the terminal input buffer before typing.
+      if (sequence === esc) await expectComposer(s, "abcd", [0, 1]);
+      s.send("|");
+      const cyrillicControlC = !accepted && sequence === csi + "1089::99;5u";
+      await expectComposer(s, accepted ? "a|bcd" : cyrillicControlC ? "abc|d" : "ab|cd",
+        [0, accepted ? 2 : cyrillicControlC ? 4 : 3]);
+      s.send(killStart + killEnd + "abcd" + lineStart + "\x06\x06");
+      await expectComposer(s, "abcd", [0, 2]);
+    }
+    s.send(killStart + killEnd);
+    await expectComposer(s, "");
+    assert.equal(f.calls(), 0);
+    s.send("/quit\r");
+  });
+}
+
+await batch12("keys.xterm-inserts-shifted-printable-characters [#25152]", {}, async (s, f) => {
+  s.send(modifyKey(69, 2) + modifyKey(196, 2) + modifyKey(32, 2) + modifyKey(69, 6) + "x");
+  await expectComposer(s, "EÄ x", [0, 4]);
+  s.send(killStart);
+  await expectComposer(s, "");
+  assert.equal(f.calls(), 0);
+});
+
+// Pi 1.12.0 terminal.test.ts. Read the raw terminal protocol without tmux.
+const batch12FallbackOn = csi + ">4;2m", batch12FallbackOff = csi + ">4;0m";
+await direct("batch12.terminal.enables-kitty-on-nonzero-flags [#25658]", {}, async p => {
+  await p.see(csi + "?u");
+  p.send(csi + "?7u" + csi + "?62;4;52c" + "kitty answer");
+  await p.see("kitty answer");
+  p.send(killStart);
+  await p.quit();
+  assert.equal(p.raw().split(csi + "<u").length - 1, 1);
+  assert(!p.raw().includes(batch12FallbackOn));
+  assert(!p.raw().includes(batch12FallbackOff));
+});
+await direct("batch12.terminal.falls-back-on-device-attributes-without-kitty [#25660]", {}, async p => {
+  await p.see(csi + "?u");
+  assert(!p.raw().includes(batch12FallbackOn));
+  p.send(csi + "?62;4;52c");
+  await p.see(batch12FallbackOn);
+  p.send(csi + "?62;4;52c");
+  await p.quit();
+  assert.equal(p.raw().split(batch12FallbackOn).length - 1, 1);
+});
+await direct("batch12.terminal.forwards-typing-during-kitty-negotiation [#25662]", {}, async p => {
+  await p.see(csi + "?u");
+  p.send("typed before terminal reply");
+  await p.see("typed before terminal reply");
+  assert(!p.raw().includes(batch12FallbackOn));
+  p.send(csi + "?62;4;52c");
+  await p.see(batch12FallbackOn);
+  p.send(killStart);
+  await p.quit();
+});
+await direct("batch12.terminal.tracks-a-split-kitty-answer [#25663]", {}, async p => {
+  await p.see(csi + "?u");
+  p.send(csi + "?7");
+  await Bun.sleep(15);
+  p.send("u" + csi + "?62;4;52c" + "split answer");
+  const output = await p.see("split answer");
+  assert(!output.includes("usplit answer"), output);
+  p.send(killStart);
+  await p.quit();
+  assert(!p.raw().includes(batch12FallbackOn));
+});
+for (const [name, size] of [
+  ["height-change-repaints-the-document", [100, 26]],
+  ["width-change-repaints-the-document", [76, 32]],
+] as const) {
+  await direct("batch12.resize." + name, { turns: ["Reply remains visible after resize"] }, async p => {
+    p.send("Prompt remains visible after resize\r");
+    await p.see("Reply remains visible after resize");
+    p.send("unsent resize draft");
+    await p.see("unsent resize draft");
+    const before = p.raw().length;
+    p.resize(...size);
+    const frame = await until(() => p.raw().slice(before), "unsent resize draft");
+    assert(frame.includes("Prompt remains visible after resize"), frame);
+    assert(frame.includes("Reply remains visible after resize"), frame);
+    assert(frame.includes(csi + "?2026h"), frame);
+    p.send(killStart);
+    await p.quit();
+  });
+}
+
+// Pi 1.12.0 autocomplete.test.ts, through the actual attachment and Tab menus.
+const batch12PathCases: Pick<Batch11PathCase, "name" | "files" | "queries">[] = [
+  { name: "matches-leading-hyphens-literally", files: ["-draft.txt", "--help.txt", "help.txt", "other.txt"],
+    queries: [["@--help", ["@--help.txt"]], ["@-draft", ["@-draft.txt"]]] },
+  { name: "keeps-searching-inside-a-quoted-attachment",
+    files: ["my folder/test.txt", "my folder/other.txt", "other.txt"],
+    queries: [['@"my folder/', ['@my folder/test.txt', '@my folder/other.txt']]] },
+];
+
+for (const { name, files = [], queries } of batch12PathCases) {
+  await run("batch12.autocomplete." + name, { files: files.map(file => "project/" + file) }, async f => {
+    const project = join(f.root, "project");
+    mkdirSync(project, { recursive: true });
+    await withBatch6Pane({ ...f, cmd: ["env", "--chdir=" + project, ...f.cmd] }, async s => {
+      for (const [query, expected] of queries) {
+        s.send(query);
+        await expectComposer(s, query);
+        const labels = () => batch11MenuRows(s.read());
+        await until(() => {
+          const actual = labels();
+          const matches = expected.every(item => actual.includes(item)) && actual.length === expected.length;
+          return matches ? "attachment menu matched" : actual.join("\n") + "\n" + s.read();
+        }, "attachment menu matched");
+        s.send("\x03");
+        await expectComposer(s, "");
+      }
+      assert.equal(f.calls(), 0);
+    });
+  });
+}
+
+await batch12("autocomplete.email-and-word-internal-at-signs-do-not-open-attachments", {
+  files: ["README.md", "example.com"],
+}, async (s, f) => {
+  for (const before of ["user", "查看", "あ", "カ", "한", "ㄅ", "𠮷", "が", "禰󠄀", "々", "Ａ", "foo("]) {
+    for (const tail of ["REA", "example.com"]) {
+      const draft = before + "@" + tail;
+      s.send(draft);
+      await expectComposer(s, draft);
+      await Bun.sleep(autocompleteObservationMs);
+      assert.deepEqual(batch11MenuRows(s.read()), [], draft);
+      s.send("\x03");
+      await expectComposer(s, "");
+    }
+  }
+  s.send("@example");
+  await s.see("→ @example.com");
+  s.send("\x03");
+  await expectComposer(s, "");
+  assert.equal(f.calls(), 0);
+});
+
+await batch12("autocomplete.context-after-cjk-punctuation", {
+  files: ["说明.md", "文档/说明.md"],
+}, async (s, f) => {
+  for (const sep of [" ", "　", "，", "：", "；", "。", "！", "？", "（", "「", "《"]) {
+    const before = "查看𠮷" + sep;
+    const suffix = " 后文";
+    s.send(before + "文档/说" + suffix + left.repeat(suffix.length));
+    await expectComposer(s, before + "文档/说" + suffix);
+    s.send("\t|");
+    await expectComposer(s, before + "文档/说明.md|" + suffix);
+    s.send("\x03");
+    await expectComposer(s, "");
+  }
+  assert.equal(f.calls(), 0);
+});
+
+await run("batch12.autocomplete.cwd-name-does-not-affect-attachment-ranking [#24771]", {}, async f => {
+  const lists: string[][] = [];
+  for (const cwd of ["cwd-normal", "cwd-plan-repro"]) {
+    const project = join(f.root, cwd);
+    mkdirSync(join(project, "extensions/plan-mode"), { recursive: true });
+    mkdirSync(join(project, "docs"), { recursive: true });
+    writeFileSync(join(project, "extensions/plan-mode/README.md"), "plan extension");
+    writeFileSync(join(project, "docs/plan.md"), "plan documentation");
+    await withBatch6Pane({ ...f, cmd: ["env", "--chdir=" + project, ...f.cmd] }, async s => {
+      s.send("@plan");
+      const pane = await s.see("@docs/plan.md");
+      lists.push(batch11MenuRows(pane));
+      assert(lists.at(-1)!.includes("@extensions/plan-mode/"), pane);
+      s.send("\x03");
+      await expectComposer(s, "");
+    });
+  }
+  assert.deepEqual(lists[0], lists[1]);
+  assert.equal(f.calls(), 0);
+});
+
+// Pi 1.12.0 input.test.ts, through the search input of the model selector.
+async function batch12ModelQuery(s: Screen, expected: string, cell?: number) {
+  await until(() => {
+    const pane = s.read(), rows = pane.split("\n");
+    const field = rows[rows.findIndex(row => row.includes("Model Selector")) + 2];
+    const wanted = expected || "Type to filter models...";
+    return field?.trimEnd() === "  > " + wanted.trimEnd() &&
+      (cell === undefined || s.cursorColumn() === 4 + cell) ? "model input matched" : pane;
+  }, "model input matched");
+}
+
+for (const [name, steps] of [
+  ["backslash-is-a-regular-character [#25053]", [["\\", "\\", 1], ["x", "\\x", 2]]],
+  ["undo-on-an-empty-stack-leaves-the-input-ready [#25081]", [[undo + "after", "after", 5], [undo, "", 0]]],
+  ["kill-ring-rotation-persists-across-yanks [#25074]", [
+    ["first" + killWord + "second" + killWord + "third" + killWord, ""],
+    [yank, "third"], [yankPop, "second"], ["x" + "\x7f".repeat(7), ""], [yank, "second"],
+  ]],
+] satisfies [string, [keys: string, value: string, cell?: number][]][]) {
+  await batch12("model-search." + name, { keys: { "app.models.save": ["ctrl+s"] } }, async (s, f) => {
+    await openMenu(s, "/model", "Model Selector");
+    for (const [keys, expected, cell] of steps) {
+      s.send(keys);
+      await batch12ModelQuery(s, expected, cell);
+    }
+    s.send(esc);
+    await s.gone("Model Selector");
+    assert.equal(f.calls(), 0);
+  });
+}
+
+await batch12("model-search.keeps-wide-input-and-cursor-within-the-panel [#25060]", {}, async (s, f) => {
+  s.resize(42, 24);
+  await openMenu(s, "/model", "Model Selector");
+  for (const text of ["这是一段测试文本，用于验证中文字符在终端中的显示宽度", "ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴ"]) {
+    s.send(text);
+    await s.see(text.slice(0, 10));
+    const lastVisibleCell = 39;
+    await until(() => s.cursorColumn() === lastVisibleCell ? "cursor stays within field" : s.read(),
+      "cursor stays within field");
+    s.send(lineStart);
+    await s.see(text.slice(0, 4));
+    assert.equal(s.cursorColumn(), 4);
+    s.send(right.repeat(10));
+    await until(() => s.cursorColumn() === 24 ? "cursor moved by twenty cells" : s.read(), "cursor moved by twenty cells");
+    s.send(killEnd + killStart);
+    await batch12ModelQuery(s, "");
+  }
+  s.send(esc);
+  await s.gone("Model Selector");
+  assert.equal(f.calls(), 0);
+});
+
+// Pi 1.12.0 editor.test.ts and word-navigation.test.ts.
+for (const [name, steps] of [
+  ["wraps-at-word-boundaries", [
+    ["alpha bravo charlie delta echo", "alpha bravo\ncharlie delta echo", [1, 18]],
+  ]],
+  ["splits-a-long-unbroken-url", [
+    ["https://example.test/path/long", "https://example.tes\nt/path/long", [1, 11]],
+  ]],
+  ["keeps-an-exact-width-word-on-one-row", [["abcdefghijklmnopqrs", "abcdefghijklmnopqrs", [0, 19]]]],
+  ["combines-backward-and-forward-kills-in-document-order", [
+    ["one two three" + lineStart + right.repeat(4), "one two three", [0, 4]],
+    [killWord, "two three", [0, 0]], [killNext, " three", [0, 0]], [yank, "one two three", [0, 7]],
+  ]],
+  ["moves-forward-through-cjk-segments-and-latin [#25855]", [
+    ["你好世界 test" + lineStart, "你好世界 test", [0, 0]], [wordRight, "你好世界 test", [0, 4]],
+    [wordRight, "你好世界 test", [0, 8]], [wordRight, "你好世界 test", [0, 13]],
+  ]],
+] satisfies [string, ComposerStep[]][]) {
+  await batch12("editor." + name, {}, async (s, f) => {
+    if (/^(wraps-|splits-|keeps-an-exact)/.test(name)) {
+      s.resize(23, 24);
+      await expectComposer(s, "");
+    }
+    for (const [keys, expected, cell] of steps) {
+      s.send(keys);
+      await expectComposer(s, expected, cell);
+    }
+    s.send("\x03");
+    await expectComposer(s, "");
+    assert.equal(f.calls(), 0);
+  });
+}
+
+await batch12("editor.recalls-the-last-submitted-prompt-from-empty-input [#24821]", {
+  turns: ["First history response", "Second history response"],
+}, async (s, f) => {
+  await batch8Submit(s, "older history prompt", "First history response");
+  await batch8Submit(s, "latest history prompt", "Second history response");
+  await expectComposer(s, "");
+  s.send(up);
+  await expectComposer(s, "latest history prompt", [0, 0]);
+  s.send("\x03");
+  await expectComposer(s, "");
+  assert.equal(f.calls(), 2);
+});
+
+// Pi 1.12.0 tree-selector.test.ts, with branches loaded from a real session file.
+const batch12TreeOptions: Options = { args: ["--session", "{root}/records/iris.jsonl"] };
+async function batch12Tree(f: Fixture, entries: Record<string, unknown>[], test: (s: Screen) => Promise<void>) {
+  batch7Session(f, entries);
+  await withBatch6Pane(f, async s => {
+    await openMenu(s, "/tree", "Session Tree");
+    await test(s);
+    s.send(esc);
+    await s.gone("Session Tree");
+    assert.equal(f.calls(), 0);
+  });
+}
+
+const batch12TreeRoot = batch7Message("root", null, "user", [textBlock("opening question")]);
+const batch12TreeReply = batch7Message("reply", "root", "assistant", [textBlock("opening response")]);
+const batch12TreeSibling = batch7Message("other", "reply", "user", [textBlock("other branch")]);
+const batch12TreeActive = batch7Message("active", "reply", "user", [textBlock("active branch")]);
+const batch12TreeLeaf = batch7Message("leaf", "active", "assistant", [textBlock("active response")]);
+const batch12TreeEntries = [batch12TreeRoot, batch12TreeReply, batch12TreeSibling, batch12TreeActive, batch12TreeLeaf];
+
+async function batch12TreeSelection(s: Screen, selected: string) {
+  await until(() => {
+    const pane = s.read();
+    const row = pane.split("\n").find(line => /^  → /.test(line));
+    return row?.includes(selected) ? "tree selection matched" : pane;
+  }, "tree selection matched");
+}
+
+for (const [name, filters] of [
+  ["switches-to-nearest-visible-user [case-22105]", [["\x15", "user: active branch"]]],
+  ["returns-to-default-on-the-same-ancestor [case-22106]",
+    [["\x15", "user: active branch"], ["\x04", "user: active branch"]]],
+  ["restores-selection-after-an-empty-labeled-filter [case-22113]",
+    [["\x0c", ""], ["\x04", "assistant: active response"]]],
+] as const) {
+  await run("batch12.tree." + name, batch12TreeOptions, f => batch12Tree(f, batch12TreeEntries, async s => {
+    await batch12TreeSelection(s, "assistant: active response");
+    for (const [key, selection] of filters) {
+      s.send(key);
+      if (selection) await batch12TreeSelection(s, selection);
+      else await s.see("No matching tree entries");
+    }
+  }));
+}
+
+await run("batch12.tree.search-accepts-kitty-and-xterm-printable-keys [case-22123]", batch12TreeOptions, f => batch12Tree(f, [
+  batch7Message("alpha", null, "user", [textBlock("alpha entry")]),
+  batch7Message("edge", "alpha", "user", [textBlock("Edge:Case")]),
+], async s => {
+  s.send(modifyKey(69, 2) + csi + "100u" + csi + "103u" + csi + "101u" +
+    modifyKey(58, 2) + csi + "99:67;2u");
+  await s.see("> Edge:C");
+  s.send(modifyKey(127, 2) + csi + "127;2u");
+  const pane = await until(() => {
+    const pane = s.read();
+    return pane.split("\n").some(line => line.trim() === "> Edge") ? "tree query matched\n" + pane : pane;
+  }, "tree query matched");
+  await batch12TreeSelection(s, "user: Edge:Case");
+  assert(!pane.split("\n").some(line => line.includes("user: alpha entry")), pane);
+}));
+
+await run("batch12.tree.keeps-the-search-caret-inside-a-narrow-terminal [#22110]", batch12TreeOptions, f => batch12Tree(f, batch12TreeEntries, async s => {
+  s.resize(26, 24);
+  s.send("a long search query that cannot match");
+  await s.see("a long search");
+  const col = s.cursorColumn();
+  assert(col > 4 && col < 25, s.read());
+  s.send("\x7f".repeat(36) + "active branch");
+  await batch12TreeSelection(s, "user: active");
+}));
+
+// Pi 1.12.0 select-list.test.ts and settings-list.test.ts.
+await batch12("model-selector.pages-by-the-visible-list-height [#25463]", {
+  extraModels: Array.from({ length: 28 }, (_, i) => ({ id: "page-" + String(i).padStart(2, "0") })),
+}, async (s, f) => {
+  await openMenu(s, "/model", "Model Selector");
+  s.send("page-");
+  await s.see("→   page-00");
+  const visible = s.read().split("\n").filter(row => /^  (?:→ |  )[ ✓] page-\d\d\b/.test(row)).length;
+  assert(visible > 1 && visible < 28, s.read());
+  s.send(csi + "6~");
+  await s.see("→   page-" + String(visible).padStart(2, "0"));
+  s.send(csi + "5~");
+  await s.see("→   page-00");
+  s.send(esc);
+  await s.gone("Model Selector");
+  assert.equal(f.calls(), 0);
+});
+
+await batch12("settings.cursor-movement-keeps-the-selection [#25465]", {}, async (s, f) => {
+  await openMenu(s, "/settings", "Settings");
+  s.send("show");
+  await s.see("> show");
+  await s.see("→ Show images");
+  const selection = () => s.read().split("\n").find(row => /^  → /.test(row));
+  const first = selection();
+  s.send(down);
+  await until(() => selection() === first ? s.read() : "config selection changed", "config selection changed");
+  const selected = selection();
+  assert(selected, s.read());
+  s.send(left);
+  await until(() => s.cursorColumn() === 7 ? "cursor moved left" : s.read(), "cursor moved left");
+  assert.equal(selection(), selected);
+  s.send(csi + "H");
+  await until(() => s.cursorColumn() === 4 ? "cursor moved home" : s.read(), "cursor moved home");
+  assert.equal(selection(), selected);
+  s.send("\r");
+  await s.see("→ Show hardware cursor        true");
+  s.send(esc);
+  await s.gone("Settings");
+  assert.equal(f.calls(), 0);
+});
+
+// Pi 1.12.0 markdown.test.ts, compare contiguous rendered transcript rows.
+for (const [name, source, rendered] of [
+  ["table-survives-an-orphan-display-math-opener [#11159]",
+    "Intro\n\n$$\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\nAfter",
+    ["Intro", "", "$$", "", "┌───┬───┐", "│ A │ B │", "├───┼───┤", "│ 1 │ 2 │", "└───┴───┘", "", "After"]],
+  ["renders-inline-code-emphasis-and-cjk-emphasis [#10154]",
+    "# Heading\n\n**bold** *italic* `inline code` ~~strike~~ [label](https://example.test) 中文**强调**文字",
+    ["Heading", "", "bold italic inline code strike label 中文强调文字"]],
+  ["keeps-nested-blockquotes-and-bounds-deep-nesting [#11272]",
+    "> Outer quote\n>> Inner quote\n\n" + "> ".repeat(60) + "Deep quote",
+    ["Outer quote", "Inner quote", "Deep quote"]],
+] as const) {
+  const begin = "Start Markdown sample", end = "End Markdown sample";
+  await batch12("markdown." + name, { env: { PI_HYPERLINKS: "1" }, turns: [[begin, source, end].join("\n\n")] }, async (s, f) => {
+    await batch8Submit(s, "Render this Markdown", end);
+    const pane = s.read(), lines = pane.split("\n");
+    const a = lines.findIndex(line => line.trim() === begin);
+    const b = lines.findIndex(line => line.trim() === end);
+    assert(a >= 0 && b > a, pane);
+    const gutter = lines[a].indexOf(begin);
+    const body = lines.slice(a + 1, b).map(line => line.slice(gutter).trimEnd());
+    if (name.startsWith("keeps-nested")) {
+      assert.deepEqual(body.filter(line => line.trim()).map(line => line.replace(/^[\s│>]+/, "")), rendered, pane);
+      assert(body.every(line => line.length < 100), pane);
+    } else {
+      assert.deepEqual(body, ["", ...rendered, ""], pane);
+    }
+    assert.equal(f.calls(), 1);
+  });
+}
+
+await direct("batch12.terminal.skips-program-status-probe-for-explicit-overrides", {
+  env: { PI_PROGRAM_STATUS: "0" }, turns: ["Program status disabled reply"],
+}, async p => {
+  p.send("Program status disabled prompt\r");
+  await p.see("Program status disabled reply");
+  await p.quit();
+  assert(!p.raw().includes(esc + "]7501;"), p.raw());
+});
+
+await batch12("keys.legacy-ss3-arrows-home-and-end", {}, async (s, f) => {
+  const draft = "abcde\n12345";
+  s.send(paste(draft));
+  await expectComposer(s, draft, [1, 5]);
+  for (const [key, row, col] of [
+    ["OD", 1, 4], ["OA", 0, 4], ["OH", 0, 0], ["OC", 0, 1], ["OB", 1, 1], ["OF", 1, 5],
+  ] as const) {
+    s.send(esc + key);
+    await expectComposer(s, draft, [row, col]);
+  }
+  s.send("\x03");
+  await expectComposer(s, "");
+  assert.equal(f.calls(), 0);
+});
+
+await batch12("keys.xterm-modified-viewport-keys [#25145]", {
+  turns: [Array.from({ length: 56 }, (_, i) => "Transcript entry " + String(i).padStart(2, "0")).join("\n\n")],
+}, async (s, f) => {
+  await batch8Submit(s, "Populate transcript", "Transcript entry 55");
+  s.send(csi + "1;5H");
+  await s.see("Transcript entry 00");
+  await s.gone("Transcript entry 55");
+  s.send(csi + "1;5F");
+  await s.see("Transcript entry 55");
+  s.send(csi + "5;5~");
+  await s.gone("Transcript entry 55");
+  s.send(csi + "6;5~");
+  await s.see("Transcript entry 55");
+  assert.equal(f.calls(), 1);
+});
+
+await batch12("settings.search-includes-a-space-without-changing-a-setting", {}, async (s, f) => {
+  await openMenu(s, "/settings", "Settings");
+  const path = join(f.root, "agent", "settings.json");
+  const original = readFileSync(path, "utf8");
+  s.send("quiet startup");
+  await s.see("> quiet startup");
+  const before = await s.see("Quiet startup");
+  assert.match(before, /→ Quiet startup\s+(?:false|off|no)\b/i);
+  assert.equal(readFileSync(path, "utf8"), original);
+  s.send("\r");
+  await until(() => {
+    const pane = s.read();
+    return /→ Quiet startup\s+true\b/.test(pane) ? "quiet startup enabled" : pane;
+  }, "quiet startup enabled");
+  s.send(esc);
+  await s.gone("Settings");
+  assert.equal(JSON.parse(readFileSync(path, "utf8")).quietStartup, true);
+  assert.equal(f.calls(), 0);
+});
+
+await batch12("settings.hint-names-custom-confirm-and-cancel-keys [#25468]", {
+  keys: { "tui.select.confirm": ["ctrl+y"], "tui.select.cancel": ["ctrl+q"] },
+}, async (s, f) => {
+  await openMenu(s, "/settings", "Settings");
+  const pane = await s.see("ctrl+y");
+  assert.match(pane, /ctrl\+y[^\n]*ctrl\+q/i);
+  s.send("\x11");
+  await s.gone("Settings");
+  assert.equal(f.calls(), 0);
+});
+
+// Pi 1.12.0 latex.test.ts, through assistant Markdown in the transcript.
+type Batch12MathCase = [name: string, display: boolean, examples: [formula: string, rendered: string][]];
+const batch12Math: Batch12MathCase[] = [
+  ["renders-accents-and-binomial-notation", false, [
+    [String.raw`\binom{n}{k}+\vec{x}+\hat{y}+\overline{AB}`, "(n choose k)+x⃗+ŷ+overline(AB)"],
+  ]],
+  ["renders-extended-symbols-and-negated-relations", false, [
+    [String.raw`\epsilon+\varepsilon+\varsigma+\varkappa+\oplus+\otimes+\therefore+\because`, "ϵ+ε+ς+ϰ+⊕+⊗+∴+∵"],
+    [String.raw`A\not\subseteq B,\quad x\not\in X`, "A ⊈ B, x ∉ X"],
+  ]],
+  ["renders-delimiters-and-invisible-delimiters", false, [
+    [String.raw`\lvert{x}\rvert+\lVert{v}\rVert+\left.\frac{dy}{dx}\right|_{x=0}`, "|x|+‖v‖+dy/(dx)|ₓ₌₀"],
+    [String.raw`\left\lbrace x \middle| x>0 \right\rbrace`, "{ x | x > 0 }"],
+  ]],
+  ["renders-named-and-modular-operators", false, [
+    [String.raw`\operatorname*{arg\,max}_{x\in X} f(x)`, "arg max[x∈X] f(x)"],
+    [String.raw`a\bmod n,\quad a\equiv b\pmod n`, "a mod n, a ≡ b (mod n)"],
+    [String.raw`\overset{!}{=}+\underset{n}{x}+\stackrel{def}{=}`, "=^!+xₙ+=ᵈᵉᶠ"],
+  ]],
+  ["renders-indexed-roots-accents-and-text-wrappers", false, [
+    [String.raw`\sqrt[2]{x}+\sqrt[3]{x}+\sqrt[4]{x}+\sqrt[n]{x}+\sqrt[k]{x+1}`, "√x+∛x+∜x+ⁿ√x+ᵏ√(x+1)"],
+    [String.raw`\acute{x}+\grave{y}+\widehat{xyz}+\overrightarrow{AB}`, "x́+ỳ+widehat(xyz)+overrightarrow(AB)"],
+    [String.raw`\textnormal{hello}+\mbox{world}+\boldsymbol{x}+{\rm roman}+{\bf bold}+{\it italic}+{\sf sans}+{\tt mono}+{\cal calligraphic}+{\sl slanted}`,
+      "hello+world+x+roman+bold+italic+sans+mono+calligraphic+slanted"],
+  ]],
+  ["renders-split-equation-and-alignedat", true, [
+    [String.raw`\begin{equation}\begin{split}a&=b\\&=c\end{split}\end{equation}`, "a = b\n= c"],
+    [String.raw`\begin{alignedat}{2}a&=b&\quad c&=d\\e&=f&g&=h\end{alignedat}`, "a = b c = d\ne = f g = h"],
+  ]],
+  ["renders-natural-case-conditions-and-aligns-matrices", true, [
+    [String.raw`f(x)=\begin{cases}a & x<0 \\ b & \text{if }x=0 \\ c & \text{otherwise}\end{cases}`,
+      "       ⎧ a if x < 0\nf(x) = ⎨ b if x = 0\n       ⎩ c otherwise"],
+    [String.raw`\begin{pmatrix}1&200\\3000&4\end{pmatrix}`, "⎛ 1    │ 200 ⎞\n⎝ 3000 │ 4   ⎠"],
+  ]],
+  ["normalizes-relation-multiplication-and-operator-spacing", false, [
+    ["x=y", "x = y"], ["x_{i=0}", "xᵢ₌₀"], [String.raw`x\neq0`, "x ≠ 0"], [String.raw`A\to B`, "A → B"],
+    [String.raw`\pi\cdot\frac{1}{\pi}`, "π · 1/π"], [String.raw`\sin\theta`, "sin θ"],
+    [String.raw`\sin^2 x`, "sin² x"], [String.raw`-\sin\theta`, "-sin θ"],
+    [String.raw`i\sin\theta`, "i sin θ"], [String.raw`\det(A)`, "det(A)"],
+  ]],
+  ["uses-control-space-at-escaped-line-endings", true, [
+    ["a\\\nb", "a b"],
+    [String.raw`\boxed{(1,1,1),\ (1,1,2),\ (1,2,5),\ (1,5,13),\ (2,5,29),\
+(1,13,34),\ (1,34,89)}.`, "[(1,1,1), (1,1,2), (1,2,5), (1,5,13), (2,5,29), (1,13,34), (1,34,89)]."],
+  ]],
+  ["stacks-operator-limits-in-display-math", true, [
+    [String.raw`\sum_{i=0}^n x_i`, " n\n ∑  xᵢ\ni=0"],
+    [String.raw`\min_{x\in X} f(x)`, "min f(x)\nx∈X"],
+    [String.raw`\operatorname*{arg\,max}_{x\in X} f(x)`, "arg max f(x)\n  x∈X"],
+    [String.raw`\int\nolimits_0^1 f(x)\,dx`, "∫₀¹ f(x) dx"],
+    [String.raw`\int\limits_0^1 f(x)\,dx`, "1\n∫ f(x) dx\n0"],
+  ]],
+  ["centers-even-cases-on-a-middle-brace", true, [
+    [String.raw`f(x) = \begin{cases} x^{2} & x \geq 0 \\ -x & x < 0 \end{cases}`,
+      "       ⎧ x² if x ≥ 0\nf(x) = ⎨\n       ⎩ -x if x < 0"],
+  ]],
+  ["stacks-fractions-in-display-math", true, [
+    [String.raw`x=\frac{-b\pm\sqrt{b^2-4ac}}{2a}`, "    -b±√(b²-4ac)\nx = ────────────\n         2a"],
+    [String.raw`\frac{x^2+1}{x-1}`, "x²+1\n────\nx-1"], ["\\frac{1}\n{2}", "1\n─\n2"],
+  ]],
+  ["keeps-nested-display-fractions-linear", true, [
+    [String.raw`\frac{\frac{x^2+1}{x-1}-\frac{2x}{x+1}}{\frac{x}{x^2-1}}`,
+      "(x²+1)/(x-1)-2x/(x+1)\n─────────────────────\n      x/(x²-1)"],
+    [String.raw`\lim_{x\to 0}\frac{\frac{\sin x}{x}-1}{\frac{e^x-1}{x}-1}=0`,
+      "     (sin x)/x-1\nlim  ─────────── = 0\nx→0  (eˣ-1)/x-1"],
+    [String.raw`\frac{1+\frac{1}{1+\frac{1}{x}}}{1-\frac{1}{1-\frac{1}{x}}}`,
+      "1+1/(1+1/x)\n───────────\n1-1/(1-1/x)"],
+  ]],
+];
+
+for (const [name, display, examples] of batch12Math) {
+  const formula = (text: string) => display ? "$$\n" + text + "\n$$" : "$" + text + "$";
+  const start = (i: number) => "Formula " + i + " start";
+  const end = (i: number) => "Formula " + i + " end";
+  await batch12("math." + name, {
+    turns: examples.map(([text], i) => [start(i), formula(text), end(i)].join("\n\n")),
+  }, async (s, f) => {
+    for (const [i, [, rendered]] of examples.entries()) {
+      await batch8Submit(s, "Render formula " + i, end(i));
+      const pane = s.read(), rows = pane.split("\n");
+      const first = rows.findIndex(row => row.trim() === start(i));
+      const last = rows.findIndex(row => row.trim() === end(i));
+      assert(first >= 0 && last > first, pane);
+      const gutter = rows[first].indexOf(start(i));
+      assert.deepEqual(rows.slice(first + 1, last).map(row => row.slice(gutter).trimEnd()),
+        ["", ...rendered.split("\n"), ""], pane);
+    }
+    assert.equal(f.calls(), examples.length);
+  });
+}
+
+const batch13Pane = (test: (s: Screen, f: Fixture) => Promise<void>) =>
+  (f: Fixture) => withBatch6Pane(f, s => test(s, f));
+
+async function batch13Composer(s: Screen, f: Fixture, steps: ComposerStep[], clear = "\x03") {
+  for (const [input, draft, cursor] of steps) {
+    s.send(input);
+    await expectComposer(s, draft, cursor);
+  }
+  assert.equal(f.calls(), 0);
+  s.send(clear);
+  await expectComposer(s, "", [0, 0]);
+}
+
+// Pi editor.test.ts: exercise wrapping, editing and sticky columns in the live composer.
+const batch13Sticky = "hello world\n\nhello world";
+const batch13Clamp = "111111111x1111111111\n\n333333333_";
+const batch13Markers = "[paste #1 +20 lines] [paste #2 +20 lines]";
+for (const [name, width, steps] of [
+  ["wide-emoji-fits-on-one-row [#24860]", 23, [["Hello ✅ World", "Hello ✅ World", [0, 14]]]],
+  ["mixed-ascii-and-wide-text-fits-at-the-boundary [#24864]", 19, [["Test ✅ OK 日本", "Test ✅ OK 日本", [0, 15]]]],
+  ["wraps-without-leading-whitespace [#24869]", 23, [
+    ["Word1 Word2 Word3 Word4 Word5 Word6", "Word1 Word2 Word3\nWord4 Word5 Word6", [1, 17]],
+  ]],
+  ["preserves-internal-spaces [#24871]", 54, [["Word1   Word2    Word3", "Word1   Word2    Word3", [0, 22]]]],
+  ["word-kill-yanks-at-the-start [#24890]", 100, [
+    ["foo bar baz", "foo bar baz", [0, 11]], [killWord, "foo bar ", [0, 8]],
+    [lineStart + yank, "bazfoo bar ", [0, 3]],
+  ]],
+  ["yank-pop-replaces-a-multiline-kill-in-place [#24907]", 100, [
+    ["SINGLE" + killWord, "", [0, 0]], [paste("A\nB"), "A\nB", [1, 1]],
+    [killStart.repeat(3), "", [0, 0]],
+    ["hello world" + lineStart + right.repeat(6) + yank, "hello A\nBworld", [1, 1]],
+    [yankPop, "hello SINGLEworld", [0, 12]],
+  ]],
+  ["undo-restores-a-backward-word-kill [#24917]", 100, [
+    ["hello world", "hello world", [0, 11]], [killWord, "hello ", [0, 6]], [undo, "hello world", [0, 11]],
+  ]],
+  ["forward-word-movement-resets-sticky-column [#24992]", 100, [
+    [paste(batch13Sticky) + up.repeat(2) + lineStart, batch13Sticky, [0, 0]],
+    [down, batch13Sticky, [1, 0]], [down, batch13Sticky, [2, 0]],
+    [wordRight, batch13Sticky, [2, 5]], [up, batch13Sticky, [1, 0]], [up, batch13Sticky, [0, 5]],
+  ]],
+  ["undo-restores-sticky-column-from-the-restored-cursor [#24993]", 100, [
+    [paste(stickyDraft) + up.repeat(2) + lineStart + right.repeat(8), stickyDraft, [0, 8]],
+    [down, stickyDraft, [1, 0]], [down, stickyDraft, [2, 8]],
+    ["X", "1234567890\n\n12345678X90", [2, 9]],
+    [up.repeat(2), "1234567890\n\n12345678X90", [0, 9]],
+    [undo, stickyDraft, [2, 8]], [up, stickyDraft, [1, 0]], [up, stickyDraft, [0, 8]],
+  ]],
+  ["right-at-prompt-end-updates-the-sticky-column [#24997]", 100, [
+    [paste(batch13Clamp) + up.repeat(2) + lineEnd, batch13Clamp, [0, 20]],
+    [down, batch13Clamp, [1, 0]], [down, batch13Clamp, [2, 10]],
+    [right, batch13Clamp, [2, 10]], [up, batch13Clamp, [1, 0]], [up, batch13Clamp, [0, 10]],
+  ]],
+  ["arrows-cross-multiple-paste-markers-as-units [#25014]", 100, [
+    [paste(batch11Paste) + " " + paste(batch11Paste) + lineStart, batch13Markers, [0, 0]],
+    [right, batch13Markers, [0, batch11Marker.length]],
+    [right, batch13Markers, [0, batch11Marker.length + 1]],
+    [right, batch13Markers, [0, batch13Markers.length]],
+  ]],
+] satisfies [string, number, ComposerStep[]][]) {
+  await run("batch13.editor." + name, {}, batch13Pane(async (s, f) => {
+    s.resize(width, 36);
+    await expectComposer(s, "");
+    await batch13Composer(s, f, steps);
+  }));
+}
+
+await run("batch13.editor.undo-restores-both-pastes-after-deleting-the-first [#25010]", {
+  turns: ["Both pastes received"],
+}, batch13Pane(async (s, f) => {
+  const first = Array(20).fill("alpha").join("\n");
+  const second = Array(20).fill("beta").join("\n");
+  s.send(paste(first) + paste(second));
+  const both = "[paste #1 +20 lines][paste #2 +20 lines]";
+  await expectComposer(s, both, [0, both.length]);
+  s.send(lineStart + right + "\x7f");
+  await expectComposer(s, batch11Marker, [0, 0]);
+  s.send(undo);
+  await expectComposer(s, both);
+  await batch8Submit(s, "", "Both pastes received");
+  await expectBatch6Exchange(f, first + second, "Both pastes received");
+}));
+
+// Pi word-navigation.test.ts: the rendered cursor must visit each upstream boundary.
+for (const [name, draft, forward, stops] of [
+  ["backward-through-space-separated-words [#25843]", "hello world", false, [6, 0]],
+  ["backward-through-a-dotted-name [#25844]", "foo.bar", false, [4, 3, 0]],
+  ["backward-through-leading-and-trailing-spaces [#25848]", "  hello  ", false, [2, 0]],
+  ["backward-through-a-punctuation-run [#25849]", "foo...bar", false, [6, 3, 0]],
+  ["forward-through-a-dotted-name [#25852]", "foo.bar", true, [3, 4, 7]],
+  ["forward-through-leading-and-trailing-spaces [#25856]", "  hello  ", true, [7, 9]],
+] as const) {
+  await run("batch13.words." + name, {}, batch13Pane((s, f) => batch13Composer(s, f, [
+    [draft + (forward ? lineStart : ""), draft, [0, forward ? 0 : draft.length]],
+    ...stops.map((cell): ComposerStep => [forward ? wordRight : wordLeft, draft, [0, cell]]),
+  ])));
+}
+
+// Pi stdin-buffer.test.ts: send actual terminal bytes, then read exact editor cells.
+for (const [name, steps] of [
+  ["decodes-unicode-as-typed [#25475]", [["hello 世界", "hello 世界", [0, 10]]]],
+  ["joins-split-csi-before-moving-the-cursor [#25482]", [
+    ["ab", "ab", [0, 2]], [esc + "[", "ab", [0, 2]], ["D", "ab", [0, 1]],
+  ]],
+  ["keeps-typing-after-a-complete-escape-sequence [#25497]", [
+    ["ab", "ab", [0, 2]], [left + "X", "aXb", [0, 2]],
+  ]],
+  ["dispatches-consecutive-complete-sequences [#25498]", [
+    ["abc", "abc", [0, 3]], [left + left + right, "abc", [0, 2]],
+  ]],
+  ["kitty-press-inserts-the-reported-letter [#25500]", [[csi + "?7u" + csi + "97u", "a", [0, 1]]]],
+  ["kitty-press-and-release-inserts-once [#25502]", [
+    [csi + "?7u" + csi + "97u" + csi + "97;1:3u", "a", [0, 1]],
+  ]],
+  ["kitty-batched-events-preserve-letter-order [#25503]", [
+    [csi + "?7u" + csi + "97u" + csi + "97;1:3u" + csi + "98u" + csi + "98;1:3u", "ab", [0, 2]],
+  ]],
+  ["kitty-arrow-press-moves-up [#25504]", [
+    [csi + "?7u" + paste("one\ntwo"), "one\ntwo", [1, 3]], [csi + "1;1:1A", "one\ntwo", [0, 3]],
+  ]],
+  ["plain-letter-before-kitty-release-appears-once [#25509]", [
+    [csi + "?7u" + "a" + csi + "97;1:3u", "a", [0, 1]],
+  ]],
+  ["drops-an-immediate-raw-kitty-duplicate [#25510]", [[csi + "?7u" + csi + "224uà", "à", [0, 1]]]],
+  ["preserves-a-different-letter-after-kitty-printable-input [#25512]", [
+    [csi + "?7u" + csi + "97ub", "ab", [0, 2]],
+  ]],
+  ["preserves-raw-input-after-a-modified-kitty-key [#25513]", [
+    [csi + "?7u" + csi + "64;3u@", "@", [0, 1]],
+  ]],
+  ["bracketed-paste-preserves-input-around-it [#25535]", [
+    ["a", "a", [0, 1]], [paste("pasted"), "apasted", [0, 7]], ["b", "apastedb", [0, 8]],
+  ]],
+  ["bracketed-paste-preserves-newlines [#25536]", [[paste("line1\nline2\nline3"), "line1\nline2\nline3", [2, 5]]]],
+  ["bracketed-paste-preserves-cjk-and-emoji [#25537]", [[paste("Hello 世界 🎉"), "Hello 世界 🎉", [0, 13]]]],
+] satisfies [string, ComposerStep[]][]) {
+  await run("batch13.stdin." + name, {}, batch13Pane((s, f) => batch13Composer(s, f, steps)));
+}
+
+await run("batch13.stdin.holds-multiple-paste-chunks-until-the-closing-marker [#25533]", {}, batch13Pane((s, f) =>
+  batch13Composer(s, f, [
+    [csi + "200~", "", [0, 0]], ["hello ", "", [0, 0]], ["world" + csi + "201~", "hello world", [0, 11]],
+  ])));
+
+await run("batch13.stdin.reassembles-a-paste-end-marker-at-every-split [#25534]", {}, batch13Pane(async (s, f) => {
+  const input = paste("ab") + "c";
+  for (let size = 1; size <= input.length; size++) {
+    for (let offset = 0; offset < input.length; offset += size) s.send(input.slice(offset, offset + size));
+    await expectComposer(s, "abc", [0, 3]);
+    s.send("\x03");
+    await expectComposer(s, "");
+  }
+  assert.equal(f.calls(), 0);
+}));
+
+// Pi markdown.test.ts: compare the assistant's rendered rows between transcript markers.
+type Batch13Markdown = [name: string, source: string, rows: string[], width?: number];
+const batch13Table = "| A | B |\n|---|---|\n| 1 | 2 |";
+const batch13TableRows = ["┌───┬───┐", "│ A │ B │", "├───┼───┤", "│ 1 │ 2 │", "└───┴───┘"];
+const batch13People = "| Name | Age |\n| --- | --- |\n| Alice | 30 |\n| Bob | 25 |";
+const batch13PeopleRows = [
+  "┌───────┬─────┐", "│ Name  │ Age │", "├───────┼─────┤", "│ Alice │ 30  │",
+  "├───────┼─────┤", "│ Bob   │ 25  │", "└───────┴─────┘",
+];
+const batch13Markdown: Batch13Markdown[] = [
+  ["retains-numbering-across-unindented-code-fences [#25227]",
+    "1. First item\n\n```typescript\n// code block\n```\n\n2. Second item\n\n```typescript\n// another code block\n```\n\n3. Third item",
+    ["1. First item", "", "```typescript", "  // code block", "```", "", "2. Second item", "",
+      "```typescript", "  // another code block", "```", "", "3. Third item"]],
+  ["indents-wrapped-ordered-items [#25229]", "1. alpha beta gamma delta epsilon",
+    ["1. alpha beta gamma", "   delta epsilon"], 22],
+  ["draws-dividers-between-data-rows [#25237]", batch13People, batch13PeopleRows],
+  ["sizes-table-columns-to-different-content-widths [#25240]",
+    "| Short | Very long column header |\n| --- | --- |\n| A | This is a much longer cell content |\n| B | Short |",
+    [
+      "┌───────┬" + "─".repeat(36) + "┐",
+      "│ Short │ " + "Very long column header".padEnd(34) + " │",
+      "├───────┼" + "─".repeat(36) + "┤",
+      "│ A     │ This is a much longer cell content │",
+      "├───────┼" + "─".repeat(36) + "┤",
+      "│ B     │ " + "Short".padEnd(34) + " │",
+      "└───────┴" + "─".repeat(36) + "┘",
+    ]],
+  ["renders-a-table-at-its-natural-width [#25248]", batch13Table, batch13TableRows],
+  ["keeps-list-hierarchy-and-table-borders-together [#25251]",
+    "# Test Document\n\n- Item 1\n  - Nested item\n- Item 2\n\n| Col1 | Col2 |\n| --- | --- |\n| A | B |",
+    ["Test Document", "", "- Item 1", "    - Nested item", "- Item 2", "",
+      "┌──────┬──────┐", "│ Col1 │ Col2 │", "├──────┼──────┤", "│ A    │ B    │", "└──────┴──────┘"]],
+  ["keeps-a-table-after-orphan-math-and-equation-text [#25266]", "$$\nx = 1\n\n" + batch13Table,
+    ["$$", "x = 1", "", ...batch13TableRows]],
+  ["keeps-the-table-after-an-orphan-backslash-bracket [#25269]", "\\\\[\nx^2\n\n" + batch13Table,
+    ["\\[", "x^2", "", ...batch13TableRows]],
+  ["retains-a-list-inside-a-blockquote [#25292]", "> 1. bla bla\n> - nested bullet",
+    ["│ 1. bla bla", "│ - nested bullet"]],
+  ["continues-the-quote-border-on-every-wrapped-row [#25293]",
+    "> This is a very long blockquote line that should wrap to multiple lines when rendered",
+    ["│ This is a very long", "│ blockquote line that should", "│ wrap to multiple lines when", "│ rendered"], 32],
+  ["shows-explicit-link-targets-without-osc8 [#25312]", "[click here](https://example.com)",
+    ["click here (https://example.com)"]],
+];
+
+const batch13Begin = "Sample start";
+const batch13End = "Sample end";
+function batch13MarkdownRows(s: Screen) {
+  const pane = s.read();
+  const lines = pane.split("\n");
+  const first = lines.findIndex(line => line.trim() === batch13Begin);
+  const end = lines.findIndex(line => line.trim() === batch13End);
+  assert(first >= 0 && end > first, pane);
+  const gutter = lines[first].indexOf(batch13Begin);
+  return lines.slice(first + 1, end).map(line => line.slice(gutter).trimEnd());
+}
+
+for (const [name, source, rows, width = 100] of batch13Markdown) {
+  await run("batch13.markdown." + name, {
+    env: { PI_HYPERLINKS: "0" }, turns: [[batch13Begin, source, batch13End].join("\n\n")],
+  }, batch13Pane(async (s, f) => {
+    s.resize(width, 36);
+    await batch8Submit(s, "Render sample", batch13End);
+    assert.deepEqual(batch13MarkdownRows(s), ["", ...rows, ""]);
+    assert.equal(f.calls(), 1);
+  }));
+}
+
+await run("batch13.markdown.wraps-long-table-cells-with-intact-borders [#25244]", {
+  turns: [[batch13Begin, "| Header |\n| --- |\n| This is a very long cell content that should wrap |", batch13End].join("\n\n")],
+}, batch13Pane(async (s, f) => {
+  s.resize(27, 36);
+  await batch8Submit(s, "Render sample", batch13End);
+  const rows = batch13MarkdownRows(s).filter(line => line.startsWith("│"));
+  assert(rows.length > 2, s.read());
+  assert(rows.every(line => /^│[^│]*│$/.test(line) && line.length <= 25), s.read());
+  assert.equal(rows.slice(1).map(line => line.slice(1, -1).trim()).join(" "),
+    "This is a very long cell content that should wrap");
+  assert.equal(f.calls(), 1);
+}));
+
+await run("batch13.markdown.streamed-math-renders-when-the-delimiter-closes [#25273]", {
+  turns: [{ chunks: [String.raw`Map $\mathbb{C}^3`, "$"], gates: [{ after: 0, file: "math-close" }] }],
+}, batch13Pane(async (s, f) => {
+  s.send("Render sample\r");
+  await s.see(String.raw`Map $\mathbb{C}^3`);
+  writeFileSync(join(f.root, "math-close"), "");
+  await s.see("Map ℂ³");
+  await s.gone(String.raw`Map $\mathbb{C}^3`);
+  assert.equal(f.calls(), 1);
+}));
+
+// Pi keys.test.ts: bind otherwise non-printing controls to observable cursor actions.
+for (const [name, kitty, bindings, opposite, inputs] of [
+  ["cyrillic-control-c-uses-the-base-layout-key [#25102]", true, ["ctrl+c"], [], [csi + "1089::99;5u"]],
+  ["latin-codepoint-takes-priority-over-base-layout [#25114]", true, ["ctrl+k"], ["ctrl+v"], [csi + "107::118;5u"]],
+  ["legacy-nul-is-control-space [#25136]", false, ["ctrl+space"], [], ["\x00"]],
+  ["legacy-control-symbol-keys [#25137]", false, ["ctrl+\\", "ctrl+]", "ctrl+-"], [], ["\x1c", "\x1d", "\x1f"]],
+] satisfies [string, boolean, string[], string[], string[]][]) {
+  await run("batch13.keys." + name, { keys: {
+    "tui.editor.cursorLeft": bindings,
+    "tui.editor.cursorRight": ["ctrl+f", ...opposite],
+    "app.clear": ["ctrl+g"],
+    "app.interrupt": ["alt+g"],
+    "tui.editor.undo": ["alt+-"],
+    "tui.editor.deleteToLineEnd": ["alt+k"],
+  } }, batch13Pane(async (s, f) => {
+    s.send(kitty ? csi + "?7u" : csi + "?0u");
+    await batch13Composer(s, f, [
+      ...inputs.flatMap((input): ComposerStep[] => [
+        ["abc" + lineStart + "\x06", "abc", [0, 1]],
+        [input + "|", "|abc", [0, 1]],
+        ["\x07", "", [0, 0]],
+      ]),
+    ], "\x07");
+  }));
+}
+
+await run("batch13.keys.ignores-unmapped-kitty-function-codes [#25150]", {}, batch13Pane((s, f) =>
+  batch13Composer(s, f, [
+    [csi + "?7u" + "a" + csi + "57376u" + csi + "57398;2u" + csi + "57382u" + "b", "ab", [0, 2]],
+  ])));
+
+await run("batch13.keys.decodes-kitty-keypad-printables-without-inserting-navigation [#25151]", {}, batch13Pane((s, f) =>
+  batch13Composer(s, f, [
+    [csi + "?7u" + [57399, 57400, 57409, 57410, 57411, 57412, 57413, 57415, 57416]
+      .map(code => csi + code + "u").join(""), "01./*-+=,", [0, 9]],
+    [csi + "57417u", "01./*-+=,", [0, 8]],
+  ])));
+
+await run("batch13.keys.kitty-linefeed-inserts-a-newline-without-submitting [#25135]", {}, batch13Pane((s, f) =>
+  batch13Composer(s, f, [[csi + "?7u" + "one\ntwo", "one\ntwo", [1, 3]]])));
+
+await run("batch13.editor.rewraps-the-previous-row-after-a-pty-resize [#25029]", {}, batch13Pane(async (s, f) => {
+  const full = "aaaa bbbb cccc dddd eeee\nlast";
+  s.send(paste(full) + up);
+  await expectComposer(s, full, [0, 4]);
+  s.send(down);
+  await expectComposer(s, full, [1, 4]);
+  s.resize(13, 36);
+  const wrapped = "aaaa\nbbbb\ncccc\ndddd eeee\nlast";
+  await expectComposer(s, wrapped, [4, 4]);
+  s.send(up);
+  await expectComposer(s, wrapped, [3, 4]);
+  s.resize(100, 36);
+  await expectComposer(s, full, [0, 19]);
+  s.send("\x03");
+  await expectComposer(s, "", [0, 0]);
+  assert.equal(f.calls(), 0);
+}));
+
+// Pi editor-history-keybindings.test.ts: preserve both the original draft and its insertion point.
+await run("batch13.editor.history-shortcuts-restore-a-multiline-entry-and-draft [#24819]", {
+  keys: { "tui.editor.historyPrevious": ["ctrl+p"], "tui.editor.historyNext": ["ctrl+n"] },
+  turns: ["Older response", "Newer response"],
+}, batch13Pane(async (s, f) => {
+  await batch8Submit(s, "older prompt", "Older response");
+  await batch8Submit(s, paste("newer\nmultiline prompt"), "Newer response");
+  s.send("draft" + left.repeat(2));
+  await expectComposer(s, "draft", [0, 3]);
+  for (const [input, draft, cursor] of [
+    ["\x10", "newer\nmultiline prompt", [0, 0]], ["\x10", "older prompt", [0, 0]],
+    ["\x0e", "newer\nmultiline prompt", [1, 16]], ["\x0e", "draft", [0, 3]],
+  ] satisfies ComposerStep[]) {
+    s.send(input);
+    await expectComposer(s, draft, cursor);
+  }
+  s.send("\x03");
+  await expectComposer(s, "");
+  assert.equal(f.calls(), 2);
+}));
+
+await run("batch13.editor.moves-up-through-wrapped-rows [#24995]", {}, batch13Pane(async (s, f) => {
+  const wrapped = "short\n1234567890\n1234567890\n1234567890";
+  s.resize(14, 36);
+  s.send(paste("short\n" + "1234567890".repeat(3)));
+  await expectComposer(s, wrapped, [3, 10]);
+  for (const cursor of [[2, 9], [1, 9], [0, 5]] satisfies [number, number][]) {
+    s.send(up);
+    await expectComposer(s, wrapped, cursor);
+  }
+  s.send("\x03");
+  s.resize(100, 36);
+  await expectComposer(s, "", [0, 0]);
+  assert.equal(f.calls(), 0);
+}));
+
+for (const [name, input] of [
+  ["cyrillic-control-z-uses-the-base-layout-key [#25104]", csi + "?7u" + csi + "1103::122;5u"],
+  ["xterm-reports-control-z [#25120]", csi + "?0u" + modifyKey(122, 5)],
+] as const) {
+  await run("batch13.keys." + name, {}, batch13Pane(async (s, f) => {
+    s.send(input);
+    await s.see("Suspend (Ctrl+Z)");
+    await expectComposer(s, "", [0, 0]);
+    assert.equal(f.calls(), 0);
+  }));
+}
+
+await direct("batch13.terminal.restores-terminal-modes-once-on-normal-exit [#25031]", {}, async p => {
+  await p.quit();
+  for (const suffix of ["?1006l", "?1004l", "<u", "?2004l", "?1049l"]) {
+    assert.equal(p.raw().split(csi + suffix).length - 1, 1, suffix);
+  }
+});
+
+await run("batch13.stdin.drops-a-raw-kitty-duplicate-on-the-next-read [#25511]", {}, batch13Pane(async (s, f) => {
+  s.send(csi + "?7u" + csi + "64u");
+  await expectComposer(s, "@", [0, 1]);
+  await batch13Composer(s, f, [["@x", "@x", [0, 2]]]);
+}));
+
+await run("batch13.stdin.separates-the-wezterm-escape-press-from-the-release [#25506]", {
+  models: true,
+}, batch13Pane(async (s, f) => {
+  await openMenu(s, "/model", "Model Selector");
+  s.send(csi + "?7u" + esc + csi + "27;129:3u");
+  await s.gone("Model Selector");
+  await batch13Composer(s, f, [["draft after escape", "draft after escape", [0, 18]]]);
+}));
+
+// Pi autocomplete-skill-slash.test.ts: Tab completes a real builtin and retains the leading space.
+await run("batch13.autocomplete.leading-whitespace-survives-slash-command-completion [#24738]", {}, batch13Pane(async (s, f) => {
+  for (const prefix of [" /", "  /mod"]) {
+    s.send(prefix);
+    await expectComposer(s, prefix, [0, prefix.length]);
+    await s.see("/model");
+    if (prefix === " /") {
+      s.send("mod");
+      await expectComposer(s, " /mod", [0, 5]);
+    }
+    s.send("\t");
+    const expected = prefix.slice(0, prefix.indexOf("/")) + "/model ";
+    await expectComposer(s, expected, [0, expected.length]);
+    s.send("\x03");
+    await expectComposer(s, "");
+  }
+  assert.equal(f.calls(), 0);
+}));
+
+// Pi input.test.ts: the real model search keeps a wide-text caret inside its clipped field.
+await run("batch13.model-selector.keeps-the-caret-visible-in-a-scrolled-korean-query [#25061]", {}, batch13Pane(async (s, f) => {
+  const query = "가나다라마바사아자차카타파하";
+  s.resize(22, 26);
+  await openMenu(s, "/model", "Model Selector");
+  s.send(query);
+  await s.see("가나다라마바사");
+  assert(s.cursorColumn() < 22, s.read());
+  s.send(lineStart + right.repeat(5));
+  await until(() => s.cursorColumn() === 14 ? "caret at fifth grapheme" : s.read(), "caret at fifth grapheme");
+  const pane = s.read();
+  assert(pane.split("\n").some(line => line.startsWith("  > 가나다라마")), pane);
+  s.send(esc);
+  await s.gone("Model Selector");
+  assert.equal(f.calls(), 0);
+}));
+
+// Pi tree-selector.test.ts: opening the tree focuses its query and closing it restores the composer.
+await run("batch13.tree.search-caret-follows-focus-through-overlay-close [case-22108]", batch12TreeOptions, async f => {
+  batch7Session(f, [batch12TreeRoot]);
+  await withBatch6Pane(f, async s => {
+    await openMenu(s, "/tree", "Session Tree");
+    const position = () => (s.row("Search tree entries...") - 1) + ",4";
+    await until(() => s.cursorPosition() === position() ? "search owns the caret" : s.read(), "search owns the caret");
+    s.send("opening");
+    await s.see("> opening");
+    await batch12TreeSelection(s, "user: opening question");
+    s.send(esc);
+    await s.gone("Session Tree");
+    await expectComposer(s, "", [0, 0]);
+    await batch13Composer(s, f, [["composer focused", "composer focused", [0, 16]]]);
+  });
+});
+
+// Pi interactive-mode-import-command.test.ts: a missing file reports an error and the session stays usable.
+await run("batch13.slash.missing-import-is-nonfatal [#19863]", { turns: ["Still active"] }, batch13Pane(async (s, f) => {
+  const missing = join(f.root, "missing.jsonl");
+  s.send(paste("/import " + missing) + "\r");
+  await s.see("Failed to import session: File not found: " + missing);
+  assert.deepEqual(sessionPaths(f), []);
+  assert.equal(f.calls(), 0);
+  await batch8Submit(s, "Continue after missing import", "Still active");
+  await expectBatch6Exchange(f, "Continue after missing import", "Still active");
+}));
+
+// Pi 1.12.0 editor.test.ts and word-navigation.test.ts through the live composer.
+const batch14Digits = "12345678901234567890";
+const batch14Paste2000 = paste("x".repeat(2000));
+const batch14Paste100 = paste(Array(100).fill("line").join("\n"));
+
+for (const [name, width, steps] of [
+  ["wrap.moves-an-exact-boundary-word-to-the-next-line [#24874]", 15, [
+    ["hello world test", "hello \nworld test", [1, 10]],
+  ]],
+  ["wrap.keeps-space-after-a-full-width-word [#24876]", 16, [
+    ["aaaaaaaaaaaa aaaa", "aaaaaaaaaaaa\n aaaa", [1, 5]],
+  ]],
+  ["wrap.breaks-long-whitespace-at-the-line-boundary [#24882]", 34, [
+    ["Lorem ipsum dolor sit amet," + " ".repeat(26) + "consectetur",
+      "Lorem ipsum dolor sit \namet," + " ".repeat(25) + "\n consectetur", [2, 12]],
+  ]],
+  ["wrap.breaks-whitespace-spanning-full-lines [#24883]", 34, [
+    ["Lorem ipsum dolor sit amet," + " ".repeat(37) + "consectetur",
+      "Lorem ipsum dolor sit \namet," + " ".repeat(25) + "\n            consectetur", [2, 23]],
+  ]],
+  ["wrap.force-breaks-a-wide-character-after-backtracking [#24884]", 191, [
+    [" " + "a".repeat(186) + "你", " " + "a".repeat(186) + "\n你", [1, 2]],
+  ]],
+  ["editor.rewraps-the-edited-line-before-vertical-navigation [#25026]", 23, [
+    [paste("short\nlast") + up + lineEnd + " and now long enough to wrap",
+      "short and now long\nenough to wrap\nlast", [1, 14]],
+    [lineStart + down, "short and now long\nenough to wrap\nlast", [1, 0]],
+    [down.repeat(2), "short and now long\nenough to wrap\nlast", [2, 0]],
+  ]],
+  ["editor.vertical-movement-snaps-to-the-start-of-a-paste [#25020]", 83, [
+    [paste(batch14Digits + "\n\nhello ") + batch14Paste2000 + up.repeat(2) + lineStart + right.repeat(10),
+      batch14Digits + "\n\nhello [paste #1 2000 chars]", [0, 10]],
+    [down, batch14Digits + "\n\nhello [paste #1 2000 chars]", [1, 0]],
+    [down, batch14Digits + "\n\nhello [paste #1 2000 chars]", [2, 6]],
+  ]],
+  ["editor.restores-the-sticky-column-after-crossing-a-paste [#25021]", 33, [
+    [paste("1234567890123456\n\n") + batch14Paste2000 + paste("\n\nabcdefghijklmnop") +
+      up.repeat(4) + lineStart + right.repeat(10), "1234567890123456\n\n[paste #1 2000 chars]\n\nabcdefghijklmnop", [0, 10]],
+    ...([[1, 0], [2, 0], [3, 0], [4, 10]] satisfies [number, number][]).map((cursor): ComposerStep =>
+      [down, "1234567890123456\n\n[paste #1 2000 chars]\n\nabcdefghijklmnop", cursor]),
+  ]],
+  ["words.backward-skips-the-word-after-an-atomic-paste [#25859]", 100, [
+    ["hello " + paste(batch11Paste) + " world" + wordLeft, "hello " + batch11Marker + " world", [0, 7 + batch11Marker.length]],
+  ]],
+  ["words.backward-crosses-whitespace-and-an-atomic-paste [#25860]", 100, [
+    ["hello " + paste(batch11Paste) + " world" + wordLeft.repeat(2), "hello " + batch11Marker + " world", [0, 6]],
+  ]],
+  ["words.forward-crosses-a-whole-atomic-paste [#25861]", 100, [
+    ["hello " + paste(batch11Paste) + " world" + lineStart + right.repeat(6) + wordRight,
+      "hello " + batch11Marker + " world", [0, 6 + batch11Marker.length]],
+  ]],
+] satisfies [string, number, ComposerStep[]][]) {
+  await run("batch14." + name, {}, batch13Pane(async (s, f) => {
+    s.resize(width, 36);
+    for (const [keys, draft, cursor] of steps) {
+      s.send(keys);
+      await expectComposer(s, draft, cursor);
+    }
+    s.resize(100, 36);
+    s.send("\x03");
+    await expectComposer(s, "", [0, 0]);
+    assert.equal(f.calls(), 0);
+  }));
+}
+
+await run("batch14.editor.empty-draft-occupies-one-row-between-borders [#24872]", {}, batch13Pane(async (s, f) => {
+  s.resize(44, 36);
+  await expectComposer(s, "", [0, 0]);
+  const lines = s.read().split("\n");
+  const row = lines.findIndex(line => line.includes("> Message mito…"));
+  assert.match(lines[row - 1], /^─{44}$/);
+  assert.match(lines[row + 1], /^─{44}$/);
+  assert.equal(f.calls(), 0);
+}));
+
+await run("batch14.resize.restores-sticky-column-after-narrowing-on-a-short-row [#24999]", {}, batch13Pane(async (s, f) => {
+  const wide = "short\n" + batch14Digits;
+  const narrow = "short\n123456789\n012345678\n90";
+  s.send(paste(wide) + lineStart + right.repeat(15));
+  await expectComposer(s, wide, [1, 15]);
+  s.send(up);
+  await expectComposer(s, wide, [0, 5]);
+  s.resize(13, 36);
+  await expectComposer(s, narrow, [0, 5]);
+  s.send(down);
+  await expectComposer(s, narrow, [1, 8]);
+  s.send(up);
+  await expectComposer(s, narrow, [0, 5]);
+  s.resize(100, 36);
+  await expectComposer(s, wide, [0, 5]);
+  await batch13Composer(s, f, [[down, wide, [1, 15]]]);
+}));
+
+for (const [name, column, steps] of [
+  ["can-descend-into-text-after-a-wrapped-paste [#25022]", 6,
+    [[down, [1, 0]], [down, [2, 6]], [up, [1, 0]], [up, [0, 6]]]],
+  ["skips-a-wrapped-paste-tail-when-the-target-is-inside-it [#25023]", 3,
+    [[down, [1, 0]], [down, [3, 3]], [up, [1, 0]], [up, [0, 3]]]],
+] satisfies [string, number, [string, [number, number]][]][]) {
+  await run("batch14.editor." + name, {}, batch13Pane((s, f) => {
+    s.resize(23, 36);
+    const wrapped = "abcdefgh\n[paste #1 +100 \nlines]ijklmnopqr\n123456789012345678";
+    return batch13Composer(s, f, [
+      ["abcdefgh" + batch14Paste100 + "ijklmnopqr" + paste("\n123456789012345678") + up.repeat(3) +
+        lineStart + right.repeat(column), wrapped, [0, column]],
+      ...steps.map(([key, cursor]): ComposerStep => [key, wrapped, cursor]),
+    ]);
+  }));
+}
+
+// Pi keys.test.ts and stdin-buffer.test.ts. Custom bindings make the recognized
+// key visible as cursor movement, even for keys without a default composer action.
+for (const [name, bindings, inputs] of [
+  ["legacy-control-c [#25131]", ["ctrl+c"], ["\x03"]],
+  ["stdin.passes-a-complete-function-key [#25478]", ["f1"], [csi + "11~"]],
+  ["stdin.passes-a-meta-key [#25479]", ["alt+a"], [esc + "a"]],
+  ["stdin.passes-an-ss3-arrow [#25480]", ["up"], [esc + "OA"]],
+] satisfies [string, string[], string[]][]) {
+  await run("batch14.keys." + name, {
+    keys: { "app.clear": ["ctrl+g"], "app.interrupt": ["alt+g"], "tui.editor.cursorLeft": ["left", ...bindings] },
+  }, batch13Pane(async (s, f) => {
+    s.send(csi + "?0u");
+    await batch13Composer(s, f, inputs.flatMap((input): ComposerStep[] => [
+      ["abc" + left, "abc", [0, 2]],
+      [input + "|", "a|bc", [0, 2]],
+      ["\x07", "", [0, 0]],
+    ]), "\x07");
+  }));
+}
+
+const batch14ArrowDraft = "abc\ndef";
+for (const [name, arrows, homeEnd] of [
+  ["legacy-csi-arrows [#25162]", [up, down, left, right]],
+  ["ss3-arrows-home-and-end [#25163]", ["OA", "OB", "OD", "OC"].map(key => esc + key), [esc + "OH", esc + "OF"]],
+] satisfies [string, string[], string[]?][]) {
+  await run("batch14.keys." + name, {}, batch13Pane((s, f) => batch13Composer(s, f, [
+    [csi + "?0u" + paste(batch14ArrowDraft), batch14ArrowDraft, [1, 3]],
+    ...arrows.map((key, index): ComposerStep => [key, batch14ArrowDraft,
+      ([[0, 3], [1, 3], [1, 2], [1, 3]] satisfies [number, number][])[index]]),
+    ...(homeEnd ?? []).map((key, index): ComposerStep => [key, batch14ArrowDraft, [1, index * 3]]),
+  ])));
+}
+
+await run("batch14.keys.ctrl-j-and-shift-enter-are-newline-aliases [#25095]", {}, batch13Pane((s, f) =>
+  batch13Composer(s, f, [
+    [csi + "?7u" + "first\nsecond", "first\nsecond", [1, 6]],
+    [csi + "106;5u" + "third", "first\nsecond\nthird", [2, 5]],
+    [csi + "13;2u" + "fourth", "first\nsecond\nthird\nfourth", [3, 6]],
+  ])));
+
+for (const [name, steps] of [
+  ["passes-printable-ascii-immediately [#25473]", [["a", "a", [0, 1]]]],
+  ["passes-a-batch-of-printable-ascii-in-order [#25474]", [["abc", "abc", [0, 3]]]],
+  ["passes-complete-csi-arrow [#25477]", [
+    [paste("abc\ndef"), "abc\ndef", [1, 3]], [up, "abc\ndef", [0, 3]],
+  ]],
+  ["preserves-typing-then-dispatches-the-arrow-in-the-same-read [#25496]", [
+    [paste("first\n"), "first\n", [1, 0]], ["abc" + up, "first\nabc", [0, 3]],
+  ]],
+  ["kitty-delete-release-leaves-the-following-character-intact [#25505]", [
+    [csi + "?7u" + "ab" + lineStart, "ab", [0, 0]],
+    [csi + "3;1:3~" + "x", "xab", [0, 1]],
+  ]],
+  ["interleaved-kitty-presses-and-releases-type-each-letter-once [#25514]", [
+    [csi + "?7u" + csi + "104u" + csi + "104;1:3u" + csi + "105u" + csi + "105;1:3u", "hi", [0, 2]],
+  ]],
+  ["a-complete-bracketed-paste-inserts-one-undoable-edit [#25532]", [
+    [paste("hello world"), "hello world", [0, 11]], [undo, "", [0, 0]],
+  ]],
+  ["canceled-color-reply-leaves-following-typing-intact [#25495]", [
+    [esc + "]11;rgb:0000\x18x", "x", [0, 1]],
+    [esc + "]11;rgb:0000\x1ax", "xx", [0, 2]],
+  ]],
+] satisfies [string, ComposerStep[]][]) {
+  await run("batch14.stdin." + name, {}, batch13Pane((s, f) => batch13Composer(s, f, steps)));
+}
+
+await run("batch14.stdin.escape-batched-with-its-kitty-release-closes-the-overlay [#25507]", {
+  models: true,
+}, batch13Pane(async (s, f) => {
+  await openMenu(s, "/model", "Model Selector");
+  s.send(csi + "?7u" + esc + csi + "27;1:3u");
+  await s.gone("Model Selector");
+  await batch13Composer(s, f, [["editor focused", "editor focused", [0, 14]]]);
+}));
+
+// Pi markdown.test.ts: check rendered transcript rows and styles.
+await run("batch14.markdown.preserves-both-incomplete-backslash-math-delimiters [#25261]", {
+  turns: [{ chunks: [String.raw`Map \(\mathbb{C}^3` + "\n\n\\[\nx^2"],
+    gates: [{ after: 0, file: "incomplete-math" }] }],
+}, batch13Pane(async (s, f) => {
+  s.send("Stream incomplete delimiters\r");
+  const pane = await s.see("x^2");
+  const rows = pane.split("\n").map(row => row.trim());
+  const index = rows.indexOf(String.raw`Map \(\mathbb{C}^3`);
+  assert(index >= 0, pane);
+  assert.deepEqual(rows.slice(index, index + 4), [String.raw`Map \(\mathbb{C}^3`, "", "\\[", "x^2"], pane);
+  writeFileSync(join(f.root, "incomplete-math"), "");
+  await expectComposer(s, "");
+  assert.equal(f.calls(), 1);
+}));
+
+await run("batch14.markdown.keeps-inline-code-and-borders-when-a-cell-wraps [#25246]", {
+  turns: [[batch13Begin, "| Code |\n| --- |\n| `averyveryveryverylongidentifier` |", batch13End].join("\n\n")],
+}, batch13Pane(async (s, f) => {
+  s.resize(22, 36);
+  await batch8Submit(s, "Render a code table", batch13End);
+  const rows = batch13MarkdownRows(s);
+  const cells = rows.filter(row => row.startsWith("│"));
+  assert(cells.length > 2, s.read());
+  assert(rows.every(row => row.length <= 20), s.read());
+  assert(cells.every(row => /^│[^│]*│$/.test(row)), s.read());
+  assert.equal(cells.slice(1).map(row => row.slice(1, -1).trim()).join(""), "averyveryveryverylongidentifier");
+  const styledCells = s.styled().split("\n").filter(row => row.includes("│"));
+  const fragments = styledCells.slice(1).map(row => {
+    const ink = row.match(/\x1b\[38;2;199;130;212m([a-z]+)\x1b\[/);
+    assert(ink, row);
+    return ink[1];
+  });
+  assert.equal(fragments.join(""), "averyveryveryverylongidentifier");
+  assert.equal(f.calls(), 1);
+}));
+
+await run("batch14.markdown.renders-a-two-column-table-with-borders [#25236]", {
+  turns: [[batch13Begin, "| Name | Age |\n| --- | --- |\n| Alice | 30 |\n| Bob | 25 |", batch13End].join("\n\n")],
+}, batch13Pane(async (s, f) => {
+  await batch8Submit(s, "Render a simple table", batch13End);
+  const rows = batch13MarkdownRows(s);
+  assert.deepEqual(rows.filter(row => row.startsWith("│")),
+    ["│ Name  │ Age │", "│ Alice │ 30  │", "│ Bob   │ 25  │"], s.read());
+  assert(rows.some(row => /^┌─+┬─+┐$/.test(row)), s.read());
+  assert(rows.some(row => /^└─+┴─+┘$/.test(row)), s.read());
+  assert.equal(f.calls(), 1);
+}));
+
+await run("batch14.markdown.keeps-deeply-nested-quote-content-on-one-row [#25288]", {
+  turns: [[batch13Begin, ">".repeat(60) + "x", batch13End].join("\n\n")],
+}, batch13Pane(async (s, f) => {
+  await batch8Submit(s, "Render deeply nested quote", batch13End);
+  const rows = batch13MarkdownRows(s).slice(1, -1);
+  assert.equal(rows.length, 1, s.read());
+  assert.match(rows[0], /^(?:│ )+x$/);
+  assert.equal(f.calls(), 1);
+}));
+
+await run("batch14.markdown.renders-a-table-within-a-fifteen-cell-content-area [#25247]", {
+  turns: [["Start", "| A | B | C |\n| --- | --- | --- |\n| 1 | 2 | 3 |", "End"].join("\n\n")],
+}, batch13Pane(async (s, f) => {
+  s.resize(17, 36);
+  await batch8Submit(s, "Table", "End");
+  const pane = s.read(), lines = pane.split("\n");
+  const first = lines.findIndex(row => row.trim() === "Start");
+  const last = lines.findIndex(row => row.trim() === "End");
+  assert(first >= 0 && last > first, pane);
+  const gutter = lines[first].indexOf("Start");
+  const rows = lines.slice(first + 1, last).map(row => row.slice(gutter).trimEnd()).filter(Boolean);
+  assert(rows.length > 0 && rows.every(row => Bun.stringWidth(row) <= 15), pane);
+  assert.equal(f.calls(), 1);
+}));
+
+await run("batch14.math.keeps-unsupported-commands-literal [#25184]", {
+  turns: [[batch13Begin, String.raw`$x + \unknown{y}$`, batch13End].join("\n\n")],
+}, batch13Pane(async (s, f) => {
+  await batch8Submit(s, "Render unknown command", batch13End);
+  assert.deepEqual(batch13MarkdownRows(s), ["", String.raw`$x + \unknown{y}$`, ""]);
+  assert.equal(f.calls(), 1);
+}));
+
+
+// Pi autocomplete-skill-slash.test.ts through skills discovered at startup.
+const batch14Skills = ["deep-research", "research-idea", "to-sidecar", "brainstorm"];
+const batch14SkillFiles = Object.fromEntries(batch14Skills.map(name => [
+  "agent/skills/" + name + "/SKILL.md",
+  "---\nname: " + name + "\ndescription: Live skill fixture\n---\nUse this when requested.\n",
+]));
+for (const [name, query, expected, other] of [
+  ["ranks-a-skill-name-above-a-scattered-match [#24736]", "/idea", "/skill:research-idea", "/skill:deep-research"],
+  ["still-suggests-a-builtin-with-skills-installed [#24737]", "/mod", "/model"],
+  ["explicit-skill-prefix-finds-the-skill [#24740]", "/skill:side", "/skill:to-sidecar"],
+  ["lists-all-skills-for-the-skill-prefix [#24741]", "/skill", "/skill:brainstorm"],
+  ["fuzzy-skill-prefix-shorthand-finds-the-skill [#24742]", "/skbra", "/skill:brainstorm"],
+] as const) {
+  await run("batch14.autocomplete." + name, { files: batch14SkillFiles }, batch13Pane(async (s, f) => {
+    s.send(query);
+    const pane = await s.see("│ " + expected);
+    const items = pane.split("\n").flatMap(row => row.match(/^ │ (\/\S+)/)?.[1] ?? []);
+    assert.equal(items[0], expected, pane);
+    if (other) assert(items.indexOf(other) > 0, pane);
+    if (query === "/skill") {
+      assert.deepEqual(items.filter(item => item.startsWith("/skill:")),
+        [...batch14Skills].sort().map(skill => "/skill:" + skill), pane);
+    }
+    s.send("\t");
+    await expectComposer(s, expected + " ", [0, expected.length + 1]);
+    s.send("\x03");
+    await expectComposer(s, "");
+    assert.equal(f.calls(), 0);
+  }));
+}
+
+await run("batch14.autocomplete.completes-model-arguments-after-leading-space [#24739]", { models: true }, batch13Pane(async (s, f) => {
+  s.send("  /model az");
+  await s.see("azure");
+  s.send("\t");
+  await expectComposer(s, "  /model local/azure");
+  assert.equal(f.calls(), 0);
+  s.send("\x03");
+  await expectComposer(s, "");
+}));
+
+await run("batch14.autocomplete.lists-quoted-directories-before-unquoted-files [#24787]", {
+  files: ["project/a.txt"],
+}, async f => {
+  const project = join(f.root, "project");
+  mkdirSync(join(project, "z folder"));
+  mkdirSync(join(project, "z，folder"));
+  await withBatch6Pane({ ...f, cmd: ["env", "--chdir=" + project, ...f.cmd] }, async s => {
+    s.send("\t");
+    const pane = await s.see("a.txt");
+    const labels = batch11MenuRows(pane).map(row => row.replaceAll('"', ""));
+    assert.deepEqual(labels, ["z folder/", "z，folder/", "a.txt"], pane);
+    s.send("\x03");
+    await expectComposer(s, "");
+    assert.equal(f.calls(), 0);
+  });
+});
+
+// Pi editor.test.ts constructs atomic segments directly. Create them with real
+// bracketed pastes here and check both terminal rows and the submitted payload.
+const batch14Paste30 = Array(30).fill("line").join("\n");
+const batch14Paste27 = Array(27).fill("line").join("\n");
+const batch14Paste47 = Array(47).fill("line").join("\n");
+for (const [name, cols, before, pastes, after, markStart, firstRow, lastRow] of [
+  ["splits-an-oversized-paste-between-ordinary-characters [#24885]", 14, "A", [batch11Paste], "B", false],
+  ["splits-an-oversized-paste-at-the-start-of-a-line [#24886]", 14, "", [batch11Paste], "B", false, undefined, "B"],
+  ["splits-an-oversized-paste-at-the-end-of-a-line [#24887]", 14, "A", [batch11Paste], "", false, "A"],
+  ["splits-consecutive-oversized-paste-markers [#24888]", 14, "", [batch11Paste, batch14Paste30], "", false],
+  ["resumes-word-wrapping-after-an-oversized-paste [#24889]", 14, "", [batch11Paste], " hello world", false,
+    undefined, "world"],
+  ["splits-a-paste-marker-wider-than-the-editor [#25016]", 11, "", [batch14Paste47], "", false],
+  ["fits-a-marker-with-the-caret-at-its-start [#25017]", 57, "b".repeat(35), [batch14Paste27], "bbbb", true],
+  ["rechecks-overflow-after-backtracking-before-a-paste [#25018]", 57, " " + "b".repeat(35), [batch14Paste27], "bbbb", false],
+] satisfies [string, number, string, string[], string, boolean, string?, string?][]) {
+  await run("batch14.wrap." + name, { turns: ["Paste payload received"] }, batch13Pane(async (s, f) => {
+    const visible = before + pastes.map((source, index) =>
+      "[paste #" + (index + 1) + " +" + source.split("\n").length + " lines]").join("") + after;
+    s.send(before + pastes.map(paste).join("") + after + (markStart ? left.repeat(after.length + 1) : ""));
+    await expectComposer(s, visible, [0, markStart ? before.length : visible.length]);
+    s.resize(cols, 36);
+    await until(() => {
+      const pane = s.read(), lines = pane.split("\n");
+      const first = lines.findIndex(row => row.startsWith(" > "));
+      const end = lines.findIndex((row, i) => i > first && /^─+$/.test(row));
+      if (first < 0 || end <= first) return pane;
+      const rows = lines.slice(first, end).map(row => row.slice(3));
+      const contentsMatch = rows.join("").replaceAll(" ", "") === visible.replaceAll(" ", "");
+      if (rows.length > 1 && contentsMatch && rows.every(row => row.length <= cols - 4) &&
+        (!firstRow || rows[0] === firstRow) && (!lastRow || rows.at(-1)?.endsWith(lastRow))) return "wrapped paste matched";
+      return pane;
+    }, "wrapped paste matched");
+    s.resize(100, 36);
+    await expectComposer(s, visible);
+    await batch8Submit(s, "", "Paste payload received");
+    await expectBatch6Exchange(f, before + pastes.join("") + after, "Paste payload received");
+    assert.equal(f.calls(), 1);
+  }));
+}
+
+// Pi settings-list.test.ts: page selection in the real settings panel.
+await run("batch14.settings.page-keys-move-one-visible-list-page [#25467]", {}, batch13Pane(async (s, f) => {
+  await openMenu(s, "/settings", "Settings");
+  const rows = () => s.read().split("\n");
+  const selected = () => rows().find(row => /^  → /.test(row))?.slice(4).trim();
+  const first = selected();
+  assert(first, s.read());
+  const top = rows().findIndex(row => /^  → /.test(row));
+  const bottom = rows().findIndex((row, index) => index > top && row.includes("Esc"));
+  const pageRows = rows().slice(top, bottom).filter(row => /^  (?:→ |  )\S.* {2,}\S/.test(row)).length;
+  assert(pageRows > 1, s.read());
+  s.send(csi + "6~");
+  await until(() => selected() !== first ? "next page" : s.read(), "next page");
+  const next = selected();
+  for (let i = 0; i < pageRows; i++) s.send(up);
+  await until(() => selected() === first ? "original row" : s.read(), "original row");
+  s.send(csi + "6~");
+  await until(() => selected() === next ? "same next page" : s.read(), "same next page");
+  s.send(csi + "5~");
+  await until(() => selected() === first ? "original row" : s.read(), "original row");
+  s.send(up);
+  await until(() => selected() !== first ? "wrapped to last row" : s.read(), "wrapped to last row");
+  const last = selected();
+  assert(last, s.read());
+  s.send(up.repeat(pageRows));
+  await until(() => selected() !== last ? "before last page" : s.read(), "before last page");
+  const previous = selected();
+  assert(previous, s.read());
+  s.send((csi + "6~").repeat(5));
+  await until(() => selected() === last ? "clamped at last row" : s.read(), "clamped at last row");
+  s.send(csi + "5~");
+  await until(() => selected() === previous ? "one page back" : s.read(), "one page back");
+  s.send(esc);
+  await s.gone("Settings");
+  assert.equal(f.calls(), 0);
+}));
+
+// Pi stdin-buffer.test.ts and terminal-colors.test.ts. Separate PTY writes
+// reproduce replies split across reads and leave visible editor actions as witnesses.
+await run("batch14.stdin.keeps-an-osc-reply-buffered-over-multiple-delays [#25490]", {}, batch13Pane(async (s, f) => {
+  s.send(esc + "]4;1;rgb:eaea/6c");
+  await Bun.sleep(100);
+  await expectComposer(s, "", [0, 0]);
+  s.send("6c/6d6d");
+  await Bun.sleep(100);
+  await expectComposer(s, "", [0, 0]);
+  await batch13Composer(s, f, [["\x07x", "x", [0, 1]]]);
+}));
+
+await run("batch14.stdin.recovers-from-an-unterminated-reply-on-a-new-escape [#25494]", {}, batch13Pane(async (s, f) => {
+  s.send(paste("first\nsecond"));
+  await expectComposer(s, "first\nsecond", [1, 6]);
+  s.send(esc + "]4;1;rgb:eaea/6c");
+  await Bun.sleep(100);
+  s.send(esc);
+  await Bun.sleep(100);
+  await batch13Composer(s, f, [["[Ahello", "firsthello\nsecond", [0, 10]]]);
+}));
+
+await run("batch14.stdin.recognizes-a-color-reply-whose-header-spans-reads [#25493]", {}, batch13Pane(async (s, f) => {
+  s.send(esc + "]1");
+  await Bun.sleep(5);
+  s.send("0;");
+  await Bun.sleep(200);
+  await expectComposer(s, "", [0, 0]);
+  await batch13Composer(s, f, [["rgb:ffff/ffff/ffff" + esc + "\\x", "x", [0, 1]]]);
+}));
+
+await run("batch14.stdin.keeps-a-delayed-palette-reply-intact-at-each-payload-split [#25489]", {
+  keys: { "tui.editor.cursorLeft": ["ctrl+g", "left"] },
+}, batch13Pane(async (s, f) => {
+  const header = esc + "]4;1;";
+  const reply = header + "rgb:eaea/6c6c/6d6d\x07";
+  for (let split = header.length; split < reply.length; split++) {
+    s.send("ab" + reply.slice(0, split));
+    await expectComposer(s, "ab", [0, 2]);
+    await Bun.sleep(90);
+    s.send(reply.slice(split) + "x");
+    await expectComposer(s, "abx", [0, 3]);
+    s.send("\x03");
+    await expectComposer(s, "", [0, 0]);
+  }
+  assert.equal(f.calls(), 0);
+}));
+
+await run("batch14.stdin.a-bare-kitty-release-does-not-insert-text [#25501]", {}, batch13Pane((s, f) =>
+  batch13Composer(s, f, [[csi + "?7u" + csi + "97;1:3u" + "x", "x", [0, 1]]])));
+
+await run("batch14.stdin.standalone-escape-resolves-before-a-later-return [#25485]", {
+  turns: ["Delayed return submitted"],
+}, batch13Pane(async (s, f) => {
+  s.send(csi + "?0u" + "delayed return");
+  await expectComposer(s, "delayed return", [0, 14]);
+  s.send(esc);
+  await Bun.sleep(80);
+  s.send("\r");
+  await s.see("Delayed return submitted");
+  await expectBatch6Exchange(f, "delayed return", "Delayed return submitted");
+  assert.equal(f.calls(), 1);
+}));
+
 assert(passed + failed > 0, "filter matched no tests");
 console.log("[e2e-mito-tui-pty] " + passed + " passed, " + failed + " failed, 0 skipped (" + (passed + failed) + " total)");
 if (failed) process.exitCode = 1;
