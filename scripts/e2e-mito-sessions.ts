@@ -9302,6 +9302,10 @@ async function main() {
         assert(child.exitCode === 0, output.slice(-1500));
         return result;
       } finally {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGTERM");
+          await Promise.race([child.exited, Bun.sleep(500)]);
+        }
         if (child.exitCode === null) child.kill("SIGKILL");
         await child.exited;
         child.terminal.close();
@@ -10030,6 +10034,294 @@ async function main() {
       assert(compactions(rows).length === 0 && entryMessageText(rows.at(-1)!) === "Continued", JSON.stringify(rows));
       return "abort settled the held manual compaction without saving a summary, and the next prompt completed";
     });
+    // Live E2E Batch 9
+    async function waitForSessionFile<T>(path: string, parse: (raw: string) => T, expected: (value: T) => boolean) {
+      let result!: T;
+      await waitUntil(() => {
+        try {
+          const value = parse(readFileSync(path, "utf8"));
+          if (!expected(value)) return false;
+          result = value;
+          return true;
+        } catch (error) {
+          if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === "ENOENT") return false;
+          throw error;
+        }
+      }, 8_000, `expected content in ${path}`);
+      return result;
+    }
+
+    await runScenario("[#21026] An explicit resume streams a session larger than Node's string limit", async env => {
+      const { appendFileSync, closeSync, openSync, writeSync } = await import("node:fs");
+      const { constants } = await import("node:buffer");
+      const header = { type: "session", version: 3, id: "abc", timestamp: "2025-01-01T00:00:00Z", cwd: env.cwd };
+      const path = fixture(env.sessionsDir, "large.jsonl", JSON.stringify(header) + "\n");
+      const fd = openSync(path, "r+");
+      try {
+        const stride = 16 * 1024 * 1024;
+        for (let offset = stride; offset <= constants.MAX_STRING_LENGTH + stride; offset += stride) {
+          writeSync(fd, Buffer.from("\n"), 0, 1, offset);
+        }
+      } finally {
+        closeSync(fd);
+      }
+      const message = { role: "user", content: "hi", timestamp: 1 };
+      appendFileSync(path, JSON.stringify({ type: "message", id: "1", parentId: null, timestamp: "2025-01-01T00:00:01Z", message }) + "\n");
+      assert(statSync(path).size > constants.MAX_STRING_LENGTH, "the sparse file must exceed Node's string limit");
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        assert((await sessionCommand(rpc, "get_state")).sessionId === "abc", "the header did not survive the large file");
+        const { entries } = await sessionCommand(rpc, "get_entries");
+        const messages = (await sessionCommand(rpc, "get_messages")).messages as RpcRow[];
+        assert((entries as RpcRow[]).length === 1 && messages.length === 1 &&
+          messages[0].role === message.role && contentText(messages[0].content) === message.content &&
+          messages[0].timestamp === message.timestamp, JSON.stringify({ entries, messages }));
+      });
+      return "the live session recovered the original header and its only message";
+    });
+
+    await runScenario("Resume retains valid records around invalid UTF-8 bytes", async env => {
+      const path = restoredTranscript(env, [user("alpha"), restoredAssistant("kept reply")]);
+      const { header, entries } = readSession(path);
+      const [left, right] = JSON.stringify(entries[0]).replace("alpha", "prefix PLACEHOLDER suffix").split("PLACEHOLDER");
+      const raw = Buffer.concat([
+        Buffer.from(JSON.stringify(header) + "\n"),
+        Buffer.from([255, 10]),
+        Buffer.from(left),
+        Buffer.from([255]),
+        Buffer.from(right + "\n"),
+        Buffer.from(JSON.stringify(entries[1])),
+      ]);
+      writeFileSync(path, raw);
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        assert(Bun.deepEquals(transcriptTexts(await conversation(rpc)),
+          [["user", "prefix � suffix"], ["assistant", "kept reply"]]), "valid history was lost");
+      });
+      assert(readFileSync(path).equals(Buffer.concat([raw, Buffer.from("\n")])), "resume modified the original bytes");
+      return "a damaged standalone line was skipped and invalid bytes in a valid message decoded as replacements";
+    });
+
+    await runScenario("Session discovery and explicit reopen decode the same damaged header", async env => {
+      const path = restoredTranscript(env, [user("Existing question")]);
+      const bytes = readFileSync(path);
+      const marker = Buffer.from('"id":"source"');
+      const start = bytes.indexOf(marker);
+      assert(start !== -1, "the fixture has no source ID");
+      const offset = start + marker.length - 1;
+      const damaged = Buffer.concat([bytes.subarray(0, offset), Buffer.from([255]), bytes.subarray(offset)]);
+      writeFileSync(path, damaged);
+
+      for (const args of [["--continue"], ["--session", "source�"], ["--session", path]]) {
+        await withStoreRpc(env, ["--session-dir", env.sessionsDir, ...args], async rpc => {
+          const state = await sessionCommand(rpc, "get_state");
+          assert(state.sessionId === "source�" && state.sessionFile === path, JSON.stringify(state));
+          assert(Bun.deepEquals(transcriptTexts(await conversation(rpc)), [["user", "Existing question"]]),
+            "session discovery did not recover the saved message");
+        });
+      }
+      assert(readFileSync(path).equals(damaged), "discovery rewrote the header bytes");
+      return "continue, ID lookup, and explicit open recovered the same transcript without changing it";
+    });
+
+    const modelFields = (modelId: string) => ({ provider: "s9-oai", modelId });
+    const reasoningArgs = ["--provider", "s9-oai", "--model", "reasoning-model", "--no-session"];
+
+    await runScenario("Changing reasoning models preserves the current thinking level without defaults", async env => {
+      await withStoreRpc(env, reasoningArgs, async rpc => {
+        await sessionCommand(rpc, "set_thinking_level", { level: "high" });
+        await sessionCommand(rpc, "set_model", modelFields("alt-model"));
+        const state = await sessionCommand(rpc, "get_state");
+        assert((state.model as RpcRow).id === "alt-model" && state.thinkingLevel === "high", JSON.stringify(state));
+      });
+      return "the model switch used the current session thinking level when no default applied";
+    });
+
+    await runScenario("[#21479] Scoped model cycling restores the scoped thinking preference", async env => {
+      await withStoreRpc(env, [...reasoningArgs, "--models", "s9-oai/reasoning-model:high,s9-oai/mock-model"], async rpc => {
+        await sessionCommand(rpc, "set_thinking_level", { level: "high" });
+        for (const [id, level] of [["mock-model", "off"], ["reasoning-model", "high"]]) {
+          await sessionCommand(rpc, "cycle_model");
+          const state = await sessionCommand(rpc, "get_state");
+          assert((state.model as RpcRow).id === id && state.thinkingLevel === level, JSON.stringify(state));
+        }
+      });
+      return "the non-reasoning model clamped to off and returning restored the scoped high preference";
+    });
+
+    await runScenario("A non-reasoning model clamps thinking and has no next level", async env => {
+      await withStoreRpc(env, ["--provider", "s9-oai", "--model", "mock-model", "--no-session"], async rpc => {
+        await sessionCommand(rpc, "set_thinking_level", { level: "high" });
+        assert((await sessionCommand(rpc, "get_state")).thinkingLevel === "off", "thinking did not clamp to off");
+        assert(await sessionCommand(rpc, "cycle_thinking_level") === null, "non-reasoning model reported a next level");
+      });
+      return "high clamped to off and cycling returned no level";
+    });
+
+    await runScenario("Thinking cycle advances through xhigh and max before returning to off", async env => {
+      const config = defaultModelsConfig(mock.origin);
+      const target = config.providers["s9-oai"].models[1];
+      Object.assign(target, { thinkingLevelMap: { xhigh: "xhigh", max: "max" } });
+      writeFileSync(env.modelsJsonPath, JSON.stringify(config));
+      await withStoreRpc(env, reasoningArgs, async rpc => {
+        const { levels } = await sessionCommand(rpc, "get_available_thinking_levels");
+        assert(Bun.deepEquals(levels, ["off", "minimal", "low", "medium", "high", "xhigh", "max"]), JSON.stringify(levels));
+        await sessionCommand(rpc, "set_thinking_level", { level: "high" });
+        for (const level of ["xhigh", "max", "off"]) {
+          const next = await sessionCommand(rpc, "cycle_thinking_level");
+          assert(next.level === level, JSON.stringify(next));
+        }
+      });
+      return "the advertised and actual cycle matched the full supported level order";
+    });
+
+    await runScenario("[#21483] Selecting a model without configured authentication fails", async env => {
+      const config = defaultModelsConfig(mock.origin);
+      const { apiKey: _, ...provider } = config.providers["s9-oai"];
+      writeFileSync(env.modelsJsonPath, JSON.stringify({ providers: { "s9-oai": provider } }));
+      await withStoreRpc(env, ["--no-session"], async rpc => {
+        rpc.send({ id: "unauthenticated", type: "set_model", ...modelFields("alt-model") });
+        const response = await rpc.waitForResponse("unauthenticated");
+        assert(response.success === false && String(response.error).includes("No API key for s9-oai/alt-model"), JSON.stringify(response));
+      });
+      return "the unauthenticated target was rejected with its provider and model ID";
+    });
+
+    await runScenario("An explicit model switch appends a selection without changing global defaults", async env => {
+      await withStoreRpc(env, reasoningArgs, async rpc => {
+        const before = (await sessionCommand(rpc, "get_entries")).entries as RpcRow[];
+        await sessionCommand(rpc, "set_model", modelFields("alt-model"));
+        const state = await sessionCommand(rpc, "get_state");
+        const { entries } = await sessionCommand(rpc, "get_entries");
+        const models = (entries as RpcRow[]).slice(before.length).filter(row => row.type === "model_change");
+        assert((state.model as RpcRow).id === "alt-model" && models.length === 1 &&
+          models[0].provider === "s9-oai" && models[0].modelId === "alt-model", JSON.stringify({ state, models }));
+      });
+      const settings = JSON.parse(readFileSync(env.settingsJsonPath, "utf8"));
+      assert(settings.defaultProvider === undefined && settings.defaultModel === undefined, JSON.stringify(settings));
+      return "the new model was recorded in the session without adding global defaults";
+    });
+
+    const uuidV7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+    await runScenario("[#21005] A custom session ID accepts interior punctuation", async env => {
+      const id = "abc-123_def.456";
+      await withStoreRpc(env, ["--no-session", "--session-id", id], async rpc => {
+        const state = await sessionCommand(rpc, "get_state");
+        assert(state.sessionId === id && state.sessionFile === null, JSON.stringify(state));
+      });
+      return "the in-memory session retained all three kinds of interior punctuation";
+    });
+
+    for (const [title, parentSession] of [
+      ["[#21007] A new in-memory session receives a UUIDv7", undefined],
+      ["[#21008] Creating a new session with only a parent still generates a UUIDv7", "parent.jsonl"],
+    ] as const) {
+      await runScenario(title, async env => {
+        await withStoreRpc(env, ["--no-session"], async rpc => {
+          const previous = (await sessionCommand(rpc, "get_state")).sessionId;
+          await sessionCommand(rpc, "new_session", parentSession ? { parentSession } : {});
+          const state = await sessionCommand(rpc, "get_state");
+          assert(typeof state.sessionId === "string" && uuidV7.test(state.sessionId) &&
+            state.sessionId !== previous && state.sessionFile === null, JSON.stringify(state));
+        });
+        return "the replacement received a fresh UUIDv7 without creating a file";
+      });
+    }
+
+    await runScenario("[#21013] Forking another file generates a UUIDv7 and records the parent", async env => {
+      const path = restoredTranscript(env, [restoredAssistant("hello")]);
+      const before = readFileSync(path, "utf8");
+      await withStoreRpc(env, ["--session-dir", env.sessionsDir, "--fork", path], async rpc => {
+        const { sessionFile } = await sessionCommand(rpc, "get_state");
+        assert(typeof sessionFile === "string" && sessionFile !== path, JSON.stringify(sessionFile));
+        const [header] = await waitForSessionFile(
+          sessionFile,
+          raw => raw.split("\n").filter(line => line.trim()).map(line => JSON.parse(line) as RpcRow),
+          rows => rows[0]?.type === "session" && rows.some(row => entryMessageText(row) === "hello"),
+        );
+        assert(typeof header.id === "string" && uuidV7.test(header.id) && header.parentSession === path, JSON.stringify(header));
+      });
+      assert(readFileSync(path, "utf8") === before, "forking changed the source");
+      return "the fork header used a new UUIDv7 and recorded the original transcript as its parent";
+    });
+
+    await runScenario("[#21079] Replacing a session resets the cached title", async env => {
+      const path = restoredTranscript(env, [{ type: "session_info", name: "named" }]);
+      await withStoreRpc(env, ["--no-session"], async rpc => {
+        await sessionCommand(rpc, "set_model", modelFields("reasoning-model"));
+        assert((await sessionCommand(rpc, "get_state")).sessionName === null, "fresh session unexpectedly had a title");
+        await sessionCommand(rpc, "switch_session", { sessionPath: path });
+        assert((await sessionCommand(rpc, "get_state")).sessionName === "named", "the saved title was not loaded");
+        await sessionCommand(rpc, "new_session");
+        assert((await sessionCommand(rpc, "get_state")).sessionName === null, "the prior title survived replacement");
+      });
+      return "the title was absent, loaded from the destination, then cleared on replacement";
+    });
+
+    await runScenario("[#20989] Replaying a thinking change restores its level outside the conversation", async env => {
+      const path = restoredTranscript(env, [
+        user("hello"), { type: "thinking_level_change", thinkingLevel: "high" }, restoredAssistant("thinking hard"),
+      ]);
+      await withStoreRpc(env, ["--provider", "s9-oai", "--model", "reasoning-model", "--session", path], async rpc => {
+        assert((await sessionCommand(rpc, "get_state")).thinkingLevel === "high", "saved thinking level was not restored");
+        const messages = (await sessionCommand(rpc, "get_messages")).messages as RpcRow[];
+        assert(Bun.deepEquals(transcriptTexts(messages), [["user", "hello"], ["assistant", "thinking hard"]]),
+          "thinking metadata altered the two-message conversation");
+      });
+      return "the saved thinking selection was high and the conversation contained the two original messages";
+    });
+
+    await runScenario("[#20993] A compaction keeping the first message replays the entire conversation", async env => {
+      const path = restoredTranscript(env, [
+        user("first"), restoredAssistant("response"),
+        { type: "compaction", summary: "Empty summary", firstKeptEntryId: "e1", tokensBefore: 10 },
+        user("second"),
+      ]);
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        const messages = (await sessionCommand(rpc, "get_messages")).messages as RpcRow[];
+        assert(messages.length === 4 && contentText(messages[0].content).includes("Empty summary"), JSON.stringify(messages));
+        assert(Bun.deepEquals(transcriptTexts(messages.slice(1)), [["user", "first"], ["assistant", "response"], ["user", "second"]]),
+          "compaction discarded some of the conversation even though it kept from the first entry");
+      });
+      return "the summary preceded all three conversation messages in replay";
+    });
+
+    await runScenario("[#20999] Replaying a branch summary excludes its abandoned source branch", async env => {
+      const path = restoredTranscript(env, [
+        user("start"), restoredAssistant("response"), user("abandoned path"),
+        { type: "branch_summary", parentId: "e2", fromId: "e3", summary: "Summary of abandoned work" },
+        user("new direction"),
+      ]);
+      await withStoreRpc(env, ["--session", path], async rpc => {
+        const messages = (await sessionCommand(rpc, "get_messages")).messages as RpcRow[];
+        assert(messages.length === 4 && contentText(messages[2].content).includes("Summary of abandoned work") &&
+          contentText(messages[3].content) === "new direction", JSON.stringify(messages));
+      });
+      return "the resumed context contained the branch summary and the new direction";
+    });
+
+    await runScenario("[#21210] Project-only tool modifiers apply to the built-in defaults", async env => {
+      writeProjectSettings(env, { defaultTools: ["+codemode"] });
+      mock.setTurns([{ text: "Done" }]);
+      const result = await runMito(bin, cliArgs("s9-oai", "mock-model", ["--approve", "--print", "--no-session", "Tools?"]), env);
+      const tools = (mock.requests[0]?.body.tools as { function: { name: string } }[] | undefined)?.map(tool => tool.function.name);
+      assert(result.code === 0 && mock.requests.length === 1 &&
+        Bun.deepEquals(tools, ["read", "bash", "edit", "write", "codemode"]), JSON.stringify({ tools, stderr: result.stderr }));
+      return "the project addition kept the four built-in tools in order";
+    });
+
+    await runScenario("[#21164] A live theme save preserves settings added externally after startup", async env => {
+      const extension = fixture(env.root, "external.mjs", "export default () => {};");
+      await withParityTui(env, [...resourceArgs, "--no-session"], async (write, see) => {
+        await see("s9-oai/mock-model");
+        const settings = JSON.parse(readFileSync(env.settingsJsonPath, "utf8"));
+        writeFileSync(env.settingsJsonPath, JSON.stringify({ ...settings, shellPath: "/bin/zsh", extensions: [extension] }));
+        write("/theme light\r");
+        const saved = await waitForSessionFile<RpcRow>(env.settingsJsonPath, JSON.parse, settings => settings.theme === "light");
+        assert(saved.shellPath === "/bin/zsh" && Bun.deepEquals(saved.extensions, [extension]) && saved.theme === "light",
+          JSON.stringify(saved));
+      });
+      return "saving the theme retained both externally added settings";
+    }, { settingsObj: { defaultModel: "mock-model" } });
 
   } finally {
     mock.stop();
