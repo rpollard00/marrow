@@ -866,7 +866,10 @@ pub fn apply_file_edits_with_spans(raw_content: str, edits: Vec<EditOp>, display
 
     let new_lf = apply_replacements_slice(normalized_lf, final_reps, 0u64)
     if new_lf == normalized_lf {
-        return .Err("No changes made to ${display_path}. The replacement produced identical content.")
+        if edits.len() == 1u64 {
+            return .Err("No changes made to ${display_path}. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected.")
+        }
+        return .Err("No changes made to ${display_path}. The replacements produced identical content.")
     }
 
     let body_out = if content_no_bom == normalized_lf {
@@ -1107,6 +1110,125 @@ pub fn format_edit_details_json(diff_res: EditDiffResult) -> str {
     w.finish()
 }
 
+priv fn edit_lock_keys(raw_path: str, cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let keys: Vec<str> = []
+    for cand in read_path_candidates(raw_path, cwd) {
+        let key = canonical_lock_key(cand.1)
+        if !keys.contains(key.clone()) {
+            keys.push(key)
+        }
+    }
+    keys.sort_by { a, b => cmp_str_bytes(a, b) }
+    keys
+}
+
+priv fn with_edit_locks(
+    locks: std.sync.Shared<std.sync.Mutex<PathLockTable>>,
+    keys: [str],
+    idx: u64,
+    run: () -> EditRunResult from { run },
+) -> EditRunResult {
+    if idx >= keys.len() {
+        return run()
+    }
+    let lock = acquire_path_lock(locks, keys[idx].clone())
+    defer std.sync.Shared.release_mutex(move lock)
+    lock.with_mutex { _ =>
+        with_edit_locks(locks, keys, idx + 1u64, run)
+    }
+}
+
+priv fn copy_edit_ops(edits: [EditOp]) -> Vec<EditOp> {
+    let out: Vec<EditOp> = []
+    for e in edits {
+        out.push(EditOp {
+            old_text: e.old_text.clone(),
+            new_text: e.new_text.clone(),
+        })
+    }
+    out
+}
+
+priv fn perform_edit_locked(
+    display_path: str,
+    abs_path: str,
+    edits: Vec<EditOp>,
+    diff_fn: fn(str, str, str, Vec<EditSpan>) -> Result<EditDiffResult, str>,
+) -> Result<(u64, EditDiffResult), str>
+    needs { std.sys.Fs, marrow.mito_ai.AbortSignal }
+{
+    if marrow.mito_ai.AbortSignal.is_aborted() { return .Err("Operation aborted") }
+    let stat_res = stat_follow(abs_path)
+    let .Ok(st) = stat_res else {
+        let .Err(io_err) = stat_res else {
+            return .Err("Could not edit file: ${display_path}. Error code: ENOENT.")
+        }
+        let code = format_io_error_code(io_err)
+        return .Err("Could not edit file: ${display_path}. Error code: ${code}.")
+    }
+    if st.kind == std.sys.FileKind.Dir {
+        return .Err("Could not edit file: ${display_path}. Error code: EISDIR.")
+    }
+
+    // Verify real OS read+write access before editing (so read-only 0444 files fail with EACCES
+    // instead of being silently replaced via atomic rename in a writable parent directory).
+    let access_res = try std.sys.Fs.open(abs_path, std.sys.OpenHow.ReadWrite)
+    match access_res {
+        .Ok(fd) => {
+            let _ = (try std.sys.Fs.close(move fd)).ok()
+        }
+        .Err(io_err) => {
+            let code = format_io_error_code(io_err)
+            return .Err("Could not edit file: ${display_path}. Error code: ${code}.")
+        }
+    }
+
+    let read_res = try std.sys.Fs.read(abs_path)
+    let .Ok(raw_bytes) = read_res else {
+        let .Err(io_err) = read_res else {
+            return .Err("Could not edit file: ${display_path}. Error code: EIO.")
+        }
+        let code = format_io_error_code(io_err)
+        return .Err("Could not edit file: ${display_path}. Error code: ${code}.")
+    }
+    if is_binary_bytes(raw_bytes.view_of()) {
+        return .Err("Cannot edit binary file: ${display_path}")
+    }
+    let .Ok(raw_text) = try std.text.from_utf8_slice(raw_bytes.view_of()) else {
+        return .Err("Cannot edit non-UTF-8 file: ${display_path}")
+    }
+
+    let edit_count = edits.len()
+    let (updated, diff_spans) = match apply_file_edits_with_spans(raw_text, edits, display_path) {
+        .Ok(pair) => pair
+        .Err(msg) => return .Err(msg)
+    }
+
+    // Compute edit diff before writing using exact disjoint edit spans so unchanged gaps collapse
+    // and a diff failure leaves the file unchanged.
+    let (_, old_body) = split_utf8_bom(raw_text)
+    let (_, new_body) = split_utf8_bom(updated)
+    let old_lf = normalize_to_lf(old_body)
+    let new_lf = normalize_to_lf(new_body)
+    let computed_diff = match diff_fn(display_path, old_lf, new_lf, diff_spans) {
+        .Ok(d) => d
+        .Err(diff_err) => return .Err(diff_err)
+    }
+
+    if marrow.mito_ai.AbortSignal.is_aborted() { return .Err("Operation aborted") }
+    // Follow symlinks when writing so atomic save updates the target file instead of replacing the symlink
+    let write_path = match try std.sys.Fs.stat(abs_path) {
+        .Ok(lst) if lst.kind == std.sys.FileKind.Symlink => (try std.sys.Fs.resolve(abs_path)).ok() ?? abs_path.clone()
+        _ => abs_path.clone()
+    }
+    let wr = try std.sys.Fs.write(write_path, std.bytes.of_str(updated))
+    if wr is .Err(io_err) {
+        let code = format_io_error_code(io_err)
+        return .Err("Could not edit file: ${display_path}. Error code: ${code}.")
+    }
+    .Ok((edit_count, computed_diff))
+}
+
 pub fn exec_edit_with_ops(
     args_json: str,
     cwd: str,
@@ -1148,11 +1270,11 @@ pub fn exec_edit_with_ops(
 
     if edits.is_empty() {
         return EditRunResult {
-            outcome: ToolOutcome.err_text("Edit tool input is invalid. Provide 'edits' array or 'oldText'/'newText'."),
+            outcome: ToolOutcome.err_text("Edit tool input is invalid. edits must contain at least one replacement."),
         }
     }
 
-    if marrow.mito_ai.AbortSignal.is_aborted() {
+    if marrow.mito_ai.AbortSignal.is_aborted() || !(ops.on_abort_check)(0u64) {
         return EditRunResult {
             outcome: ToolOutcome.err_text("Operation aborted"),
             path_probes: 0u64,
@@ -1160,124 +1282,59 @@ pub fn exec_edit_with_ops(
         }
     }
 
-    let (display_path, abs_path, probes) = match resolve_read_path_with_ops_probes(
-        raw_path,
-        cwd,
-        ops.is_directory,
-        ops.on_abort_check,
-    ) {
-        .Ok(triple) => triple
-        .Err((abort_msg, p)) => return EditRunResult {
-            outcome: ToolOutcome.err_text(abort_msg),
-            path_probes: p,
-            lock_acquired: false,
-        }
-    }
-
-    if marrow.mito_ai.AbortSignal.is_aborted() {
-        return EditRunResult {
-            outcome: ToolOutcome.err_text("Operation aborted"),
-            path_probes: probes,
-            lock_acquired: false,
-        }
-    }
-
-    let lock_key = canonical_lock_key(abs_path)
-    let path_lock = acquire_path_lock(locks, lock_key)
-    defer std.sync.Shared.release_mutex(move path_lock)
-
-    let edit_count = edits.len()
-    let edit_outcome: Result<(u64, EditDiffResult), str> = path_lock.with_mutex { _ =>
-        if marrow.mito_ai.AbortSignal.is_aborted() { return .Err("Operation aborted") }
-        let stat_res = stat_follow(abs_path)
-        let .Ok(st) = stat_res else {
-            let .Err(io_err) = stat_res else {
-                return .Err("Could not edit file: ${display_path}. Error code: ENOENT.")
-            }
-            let code = format_io_error_code(io_err)
-            return .Err("Could not edit file: ${display_path}. Error code: ${code}.")
-        }
-        if st.kind == std.sys.FileKind.Dir {
-            return .Err("Could not edit file: ${display_path}. Error code: EISDIR.")
-        }
-
-        // Verify real OS read+write access before editing (so read-only 0444 files fail with EACCES
-        // instead of being silently replaced via atomic rename in a writable parent directory).
-        let access_res = try std.sys.Fs.open(abs_path, std.sys.OpenHow.ReadWrite)
-        match access_res {
-            .Ok(fd) => {
-                let _ = (try std.sys.Fs.close(move fd)).ok()
-            }
-            .Err(io_err) => {
-                let code = format_io_error_code(io_err)
-                return .Err("Could not edit file: ${display_path}. Error code: ${code}.")
+    // Queue on every spelling the lookup may pick before looking the file up, so an edit
+    // and a later write of the same file keep request order and other files run in parallel.
+    let lock_keys = edit_lock_keys(raw_path, cwd)
+    with_edit_locks(locks, lock_keys, 0u64, { =>
+        let (display_path, abs_path, probes) = match resolve_read_path_with_ops_probes(
+            raw_path,
+            cwd,
+            ops.is_directory,
+            ops.on_abort_check,
+        ) {
+            .Ok(triple) => triple
+            .Err((abort_msg, p)) => return EditRunResult {
+                outcome: ToolOutcome.err_text(abort_msg),
+                path_probes: p,
+                lock_acquired: false,
             }
         }
 
-        let read_res = try std.sys.Fs.read(abs_path)
-        let .Ok(raw_bytes) = read_res else {
-            let .Err(io_err) = read_res else {
-                return .Err("Could not edit file: ${display_path}. Error code: EIO.")
+        if marrow.mito_ai.AbortSignal.is_aborted() {
+            return EditRunResult {
+                outcome: ToolOutcome.err_text("Operation aborted"),
+                path_probes: probes,
+                lock_acquired: false,
             }
-            let code = format_io_error_code(io_err)
-            return .Err("Could not edit file: ${display_path}. Error code: ${code}.")
-        }
-        if is_binary_bytes(raw_bytes.view_of()) {
-            return .Err("Cannot edit binary file: ${display_path}")
-        }
-        let .Ok(raw_text) = try std.text.from_utf8_slice(raw_bytes.view_of()) else {
-            return .Err("Cannot edit non-UTF-8 file: ${display_path}")
         }
 
-        let (updated, diff_spans) = match apply_file_edits_with_spans(raw_text, edits, display_path) {
-            .Ok(pair) => pair
-            .Err(msg) => return .Err(msg)
-        }
+        let edit_outcome: Result<(u64, EditDiffResult), str> = perform_edit_locked(
+            display_path.clone(),
+            abs_path,
+            copy_edit_ops(edits),
+            diff_fn,
+        )
 
-        // Compute edit diff before writing using exact disjoint edit spans so unchanged gaps collapse
-        // and a diff failure leaves the file unchanged.
-        let (_, old_body) = split_utf8_bom(raw_text)
-        let (_, new_body) = split_utf8_bom(updated)
-        let old_lf = normalize_to_lf(old_body)
-        let new_lf = normalize_to_lf(new_body)
-        let computed_diff = match diff_fn(display_path, old_lf, new_lf, diff_spans) {
-            .Ok(d) => d
-            .Err(diff_err) => return .Err(diff_err)
+        match edit_outcome {
+            .Ok((cnt, computed_diff)) => EditRunResult {
+                outcome: ToolOutcome {
+                    content: [marrow.mito_ai.ContentBlock.Text { text: "Successfully replaced ${cnt} block(s) in ${display_path}." }],
+                    is_error: false,
+                    truncated: false,
+                    spill_path: .None,
+                    details_json: .Some(format_edit_details_json(computed_diff)),
+                },
+                path_probes: probes,
+                lock_acquired: true,
+                diff_result: .Some(computed_diff),
+            }
+            .Err(msg) => EditRunResult {
+                outcome: ToolOutcome.err_text(msg),
+                path_probes: probes,
+                lock_acquired: true,
+            }
         }
-
-        if marrow.mito_ai.AbortSignal.is_aborted() { return .Err("Operation aborted") }
-        // Follow symlinks when writing so atomic save updates the target file instead of replacing the symlink
-        let write_path = match try std.sys.Fs.stat(abs_path) {
-            .Ok(lst) if lst.kind == std.sys.FileKind.Symlink => (try std.sys.Fs.resolve(abs_path)).ok() ?? abs_path.clone()
-            _ => abs_path.clone()
-        }
-        let wr = try std.sys.Fs.write(write_path, std.bytes.of_str(updated))
-        if wr is .Err(io_err) {
-            let code = format_io_error_code(io_err)
-            return .Err("Could not edit file: ${display_path}. Error code: ${code}.")
-        }
-        .Ok((edit_count, computed_diff))
-    }
-
-    match edit_outcome {
-        .Ok((cnt, computed_diff)) => EditRunResult {
-            outcome: ToolOutcome {
-                content: [marrow.mito_ai.ContentBlock.Text { text: "Successfully replaced ${cnt} block(s) in ${display_path}." }],
-                is_error: false,
-                truncated: false,
-                spill_path: .None,
-                details_json: .Some(format_edit_details_json(computed_diff)),
-            },
-            path_probes: probes,
-            lock_acquired: true,
-            diff_result: .Some(computed_diff),
-        }
-        .Err(msg) => EditRunResult {
-            outcome: ToolOutcome.err_text(msg),
-            path_probes: probes,
-            lock_acquired: true,
-        }
-    }
+    })
 }
 
 /// Executes the `edit` tool, computing the diff via `diff_fn` before writing to disk so a
