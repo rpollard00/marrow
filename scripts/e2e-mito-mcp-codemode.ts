@@ -4609,6 +4609,147 @@ return { isError: r.isError, isArr: Array.isArray(r.content), len: r.content.len
         }
       });
     }
+    await runScenario("[#3574] codemode gains a newly advertised tool and receives its server error", async env => {
+      const catalogs: string[][] = [];
+      const calls: string[] = [];
+      let grown = false;
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+        const message = await req.json();
+        if (!("id" in message)) return new Response(null, { status: 202 });
+        const reply = (result: unknown) => ({ jsonrpc: "2.0", id: message.id, result });
+        if (message.method === "initialize") return Response.json(reply({
+          protocolVersion: "2025-06-18", capabilities: { tools: { listChanged: true } },
+          serverInfo: { name: "Local", version: "1" },
+        }));
+        if (message.method === "tools/list") {
+          const names = grown ? ["echo", "grown"] : ["echo"];
+          catalogs.push(names);
+          return Response.json(reply({ tools: names.map(name => ({ name, inputSchema: {
+            type: "object", properties: name === "echo" ? { text: { type: "string" } } : {},
+          } })) }));
+        }
+        if (message.method !== "tools/call") return new Response(null, { status: 400 });
+        const { name, arguments: args } = message.params;
+        calls.push(name);
+        if (name === "echo") {
+          grown = true;
+          const notification = { jsonrpc: "2.0", method: "notifications/tools/list_changed", params: {} };
+          const result = reply({ content: [{ type: "text", text: args.text }] });
+          return new Response(`data: ${JSON.stringify(notification)}\n\ndata: ${JSON.stringify(result)}\n\n`,
+            { headers: { "Content-Type": "text/event-stream" } });
+        }
+        return Response.json(reply({ content: [{ type: "text", text: "no such tool" }], isError: true }));
+      } });
+      try {
+        writeMcpConfig(env, { mcpServers: { Local: { url: server.url.href, exposure: "codemode" } } });
+        mock.setTurns([
+          { toolCalls: [{ id: "echo", name: "codemode", args: { code: `
+            const before = Object.keys(tools).includes("mcp__Local__grown");
+            const answer = await tools.mcp__Local__echo({ text: "here" });
+            return { before, answer };
+          ` } }] },
+          { toolCalls: [{ id: "grown", name: "codemode", args: { code: `
+            return { result: await tools.mcp__Local__grown({}) };
+          ` } }] },
+          { text: "done" },
+        ]);
+        const res = await runJson(env, []);
+        assert(res.code === 0, res.stderr);
+        const first = res.ends.get("echo");
+        const second = res.ends.get("grown");
+        assert(first && !first.isError && second && !second.isError, JSON.stringify({ first, second }));
+        const before = JSON.parse(first.text.slice(first.text.indexOf("{")));
+        const after = JSON.parse(second.text.slice(second.text.indexOf("{")));
+        assert(before.before === false && before.answer.content[0].text === "here", first.text);
+        assert(after.result.isError === true && JSON.stringify(after.result.content)
+          === JSON.stringify([{ type: "text", text: "no such tool" }]), second.text);
+        assert(catalogs[0]?.join(",") === "echo" && catalogs.some(names => names.join(",") === "echo,grown")
+          && calls.join(",") === "echo,grown", JSON.stringify({ calls, catalogs }));
+        return "one live session refreshed the catalog and forwarded the newly listed tool's real error";
+      } finally {
+        server.stop(true);
+      }
+    });
+    await runScenario("[#24289] cancellation stops OAuth discovery and refresh before browser authorization", async env => {
+      const stateFile = join(env.agentDir, "mcp-oauth", "issues.json");
+      const lockFile = stateFile + ".refresh.lock";
+      const sharedStore = join(env.agentDir, "mcp-auth.json");
+      const paths: string[] = [];
+      const grants: string[] = [];
+      const releaseResponse = Promise.withResolvers<void>();
+      let registrations = 0;
+      let browserVisits = 0;
+      let stall: "discovery" | "refresh" | undefined = "discovery";
+      const server = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 0, async fetch(req) {
+        const url = new URL(req.url);
+        paths.push(url.pathname);
+        switch (url.pathname) {
+          case "/.well-known/oauth-protected-resource/mcp":
+            if (stall === "discovery") await releaseResponse.promise;
+            return Response.json({ resource: `${url.origin}/mcp`, authorization_servers: [url.origin] });
+          case "/.well-known/oauth-authorization-server":
+            return Response.json({
+              issuer: url.origin, authorization_endpoint: `${url.origin}/authorize`,
+              registration_endpoint: `${url.origin}/register`, token_endpoint: `${url.origin}/token`,
+              response_types_supported: ["code"], code_challenge_methods_supported: ["S256"],
+            });
+          case "/register": {
+            registrations++;
+            return Response.json({ ...await req.json(), client_id: "fixture-client" }, { status: 201 });
+          }
+          case "/authorize": {
+            browserVisits++;
+            const redirect = new URL(url.searchParams.get("redirect_uri")!);
+            redirect.searchParams.set("code", "fixture-code");
+            redirect.searchParams.set("state", url.searchParams.get("state")!);
+            return Response.redirect(redirect);
+          }
+          case "/token": {
+            const grant = new URLSearchParams(await req.text()).get("grant_type");
+            assert(grant === "refresh_token" || grant === "authorization_code", JSON.stringify(grant));
+            grants.push(grant);
+            const refresh = grant === "refresh_token";
+            if (refresh && stall === "refresh") await releaseResponse.promise;
+            return Response.json({
+              access_token: refresh ? "access-refreshed" : "access-first",
+              refresh_token: "refresh-fixture", token_type: "Bearer", expires_in: 3600,
+            });
+          }
+          default:
+            return new Response(null, { status: 404 });
+        }
+      } });
+      const saved = () => JSON.parse(readFileSync(stateFile, "utf8"));
+      const login = (timeout: string) => runMito(bin, ["mcp", "login", "issues", "--timeout", timeout], env);
+      const expectCancelled = (result: Awaited<ReturnType<typeof login>>) =>
+        assert(result.code === 1 && result.stderr.includes('Sign-in to "issues" was cancelled or not completed within 2s.'),
+          JSON.stringify(result));
+      try {
+        const browser = join(env.cwd, "xdg-open");
+        writeFileSync(browser, '#!/bin/sh\nexec curl --silent --location --max-time 10 "$1" >/dev/null\n', { mode: 0o755 });
+        env.env.PATH = `${env.cwd}:${env.env.PATH}`;
+        writeMcpConfig(env, { mcpServers: { issues: { url: new URL("/mcp", server.url).href, oauth: {} } } });
+
+        expectCancelled(await login("2"));
+        assert(paths.join(",") === "/.well-known/oauth-protected-resource/mcp"
+          && !existsSync(sharedStore) && !existsSync(lockFile), JSON.stringify(paths));
+
+        stall = undefined;
+        const first = await login("15");
+        assert(first.code === 0 && saved().tokens.access_token === "access-first"
+          && grants.join(",") === "authorization_code" && browserVisits === 1, JSON.stringify(first));
+
+        stall = "refresh";
+        expectCancelled(await login("2"));
+        assert(grants.join(",") === "authorization_code,refresh_token" && browserVisits === 1
+          && registrations === 1 && saved().tokens.access_token === "access-first"
+          && !existsSync(lockFile), JSON.stringify(paths));
+        return "both stalled HTTP operations were cancelled without opening a fallback authorization";
+      } finally {
+        releaseResponse.resolve();
+        server.stop(true);
+      }
+    });
   } finally {
     httpMcp.stop();
     mock.stop();
