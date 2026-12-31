@@ -29,6 +29,7 @@ import {
   readFileSync,
   readlinkSync,
   readdirSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   truncateSync,
@@ -7125,6 +7126,281 @@ async function main() {
       deepStrictEqual(parseImageDimsFromBytes(Buffer.from(images[0], "base64")), { width: 2000, height: 1000 });
       return "the note reported both sizes and the 2.00 scale of the emitted attachment";
     });
+    // Pi 1.12.0 coding-agent/test/tools.test.ts.
+    await runScenario("[#21977] read.returns_a_png_block_for_a_bmp_on_disk", async (env) => {
+      const path = join(env.cwd, "image.bmp");
+      writeFileSync(path, createTinyBmp1x1Red24bpp());
+      const { event, text, messages } = await invoke(env, "read", { path });
+      deepStrictEqual(event.isError, false);
+      const blocks = (event.result as { content: Array<{ type: string; mimeType?: string; data?: string }> }).content;
+      deepStrictEqual(blocks[0]?.type, "text");
+      deepStrictEqual(text, `Read image file ${path} [image/png]\n[Image converted from image/bmp to image/png.]`);
+      const image = blocks.find((block) => block.type === "image");
+      assert(image?.mimeType === "image/png" && typeof image.data === "string", "missing PNG image block");
+      deepStrictEqual(parseImageDimsFromBytes(Buffer.from(image.data, "base64")), { width: 1, height: 1 });
+      deepStrictEqual(findImagePayloads(messages, "image/png"), [image.data]);
+      return "the result block and provider request carried the same converted PNG";
+    });
+
+    await runScenario("[#21978] read.returns_text_from_a_non_image_png_path", async (env) => {
+      const path = join(env.cwd, "not-an-image.png");
+      const content = "definitely not a png";
+      writeFileSync(path, content);
+      const { event, messages } = await invoke(env, "read", { path });
+      deepStrictEqual(event.isError, false);
+      deepStrictEqual((event.result as { content: unknown[] }).content, [{ type: "text", text: content }]);
+      deepStrictEqual(countImageBlocks(messages), 0);
+      return "the result and provider request contained no image";
+    });
+
+    await runScenario("[#21979] write.returns_an_absolute_destination_without_details", async (env) => {
+      const path = join(env.cwd, "write-test.txt");
+      const { event, text, details } = await invoke(env, "write", { path, content: "Test content" });
+      deepStrictEqual(event.isError, false);
+      deepStrictEqual(text, `Successfully wrote to ${path}`);
+      deepStrictEqual(details, undefined);
+      deepStrictEqual(readFileSync(path, "utf8"), "Test content");
+      return "the response named the absolute path and omitted tool details";
+    });
+
+    await runScenario("[#21981] edit.returns_a_patch_for_an_unterminated_line", async (env) => {
+      const path = "edit-test.txt";
+      const original = "Hello, world!";
+      const expected = "Hello, testing!";
+      seedPaths(env.cwd, { [path]: original });
+      const { event, text, details } = await invoke(env, "edit", {
+        path, edits: [{ oldText: "world", newText: "testing" }],
+      });
+      assert(event.isError === false && text.includes("Successfully replaced"), text);
+      const diff = details?.diff;
+      const patch = details?.patch;
+      assert(typeof diff === "string" && diff.includes("testing"), String(diff));
+      assert(typeof patch === "string", "missing patch");
+      for (const part of ["--- ", "+++ ", "@@", "-Hello, world!", "+Hello, testing!"]) {
+        assert(patch.includes(part), patch);
+      }
+      assertAppliedPatch(env, path, patch, original, expected);
+      deepStrictEqual(readFileSync(join(env.cwd, path), "utf8"), expected);
+      return "the reported unified patch applied cleanly to the original file";
+    });
+
+    await runScenario("[#21983] edit.names_the_missing_absolute_path_and_enoent", async (env) => {
+      const path = join(env.cwd, "missing.txt");
+      const { event, text } = await invoke(env, "edit", { path, edits: [{ oldText: "hello", newText: "world" }] });
+      deepStrictEqual(event.isError, true);
+      deepStrictEqual(text, `Could not edit file: ${path}. Error code: ENOENT.`);
+      assert(!existsSync(path), "edit created the missing file");
+      return "the error named the requested absolute path and ENOENT";
+    });
+
+    await runScenario("[#21985] edit.reports_both_disjoint_replacements_in_its_diff", async (env) => {
+      const path = join(env.cwd, "edit-multi.txt");
+      writeFileSync(path, "alpha\nbeta\ngamma\ndelta\n");
+      const { event, text, details } = await invoke(env, "edit", { path, edits: [
+        { oldText: "alpha\n", newText: "ALPHA\n" },
+        { oldText: "gamma\n", newText: "GAMMA\n" },
+      ] });
+      assert(event.isError === false && text.includes("Successfully replaced 2 block(s)"), text);
+      assert(typeof details?.diff === "string" && details.diff.includes("ALPHA") && details.diff.includes("GAMMA"),
+        String(details?.diff));
+      deepStrictEqual(readFileSync(path, "utf8"), "ALPHA\nbeta\nGAMMA\ndelta\n");
+      return "the diff and the file both contain the two requested edits";
+    });
+
+    await runScenario("[#21990] edit.leaves_every_block_unchanged_when_one_is_missing", async (env) => {
+      const path = join(env.cwd, "edit-no-partial.txt");
+      const original = "alpha\nbeta\ngamma\n";
+      writeFileSync(path, original);
+      const { event, text } = await invoke(env, "edit", { path, edits: [
+        { oldText: "alpha\n", newText: "ALPHA\n" },
+        { oldText: "missing\n", newText: "MISSING\n" },
+      ] });
+      assert(event.isError === true && /Could not find/.test(text), text);
+      deepStrictEqual(readFileSync(path, "utf8"), original);
+      return "the missing block rejected the call before either edit reached disk";
+    });
+
+    await runScenario("[#22083] edit.matches_smart_quotes_and_nbsp_in_the_same_call", async (env) => {
+      await assertWrittenEdit(env, "fuzzy-multi.txt", "console.log(\u2018hello\u2019);\nhello\u00A0world\n", [
+        { oldText: "console.log('hello');\n", newText: "console.log('world');\n" },
+        { oldText: "hello world\n", newText: "hello universe\n" },
+      ], "console.log('world');\nhello universe\n");
+      return "both fuzzy replacements produced the expected file bytes";
+    });
+
+    await runScenario("[#22089] edit.counts_duplicates_across_lf_and_crlf", async (env) => {
+      const path = join(env.cwd, "mixed-endings.txt");
+      const original = "hello\r\nworld\r\n---\r\nhello\nworld\n";
+      writeFileSync(path, original);
+      const { event, text } = await invoke(env, "edit", {
+        path, edits: [{ oldText: "hello\nworld\n", newText: "replaced\n" }],
+      });
+      assert(event.isError === true && /Found 2 occurrences/.test(text), text);
+      deepStrictEqual(readFileSync(path, "utf8"), original);
+      return "both newline forms counted toward ambiguity";
+    });
+
+    await runScenario("[#22092] edit.normalizes_inserted_line_breaks_to_crlf", async (env) => {
+      await assertWrittenEdit(env, "crlf-bytes.txt", "first\r\nsecond\r\nthird",
+        [{ oldText: "second\nthird", newText: "2a\r\n2b\nthird!" }], "first\r\n2a\r\n2b\r\nthird!");
+      return "inserted CRLF and LF both became CRLF";
+    });
+
+    await runScenario("[#22093] edit.normalizes_inserted_line_breaks_to_lf", async (env) => {
+      await assertWrittenEdit(env, "lf-bytes.txt", "first\nsecond\nthird",
+        [{ oldText: "second\nthird", newText: "2a\r\n2b\nthird!" }], "first\n2a\n2b\nthird!");
+      return "inserted CRLF and LF both became LF";
+    });
+
+    await runScenario("[#22019] grep.limits_matches_but_preserves_both_context_lines", async (env) => {
+      const path = join(env.cwd, "context.txt");
+      writeFileSync(path, ["before", "match one", "after", "middle", "match two", "after two"].join("\n"));
+      const { event, text, details } = await invoke(env, "grep", { pattern: "match", path, limit: 1, context: 1 });
+      deepStrictEqual(event.isError, false);
+      deepStrictEqual(text, "context.txt-1- before\ncontext.txt:2: match one\ncontext.txt-3- after\n\n"
+        + "[1 matches limit reached. Use limit=2 for more, or refine pattern]");
+      deepStrictEqual(details, { matchLimitReached: 1 });
+      return "only the first match and its surrounding lines were listed";
+    });
+
+    await runScenario("[#22021] grep.prints_a_further_match_as_trailing_context", async (env) => {
+      const path = join(env.cwd, "rg-context.txt");
+      writeFileSync(path, ["a", "match one", "b", "match two", "match three", "c", "match four"].join("\n"));
+      const { event, text } = await invoke(env, "grep", { pattern: "match", path, context: 1, limit: 2 });
+      deepStrictEqual(event.isError, false);
+      deepStrictEqual(text.split("\n\n")[0], [
+        "rg-context.txt-1- a", "rg-context.txt:2: match one", "rg-context.txt-3- b",
+        "rg-context.txt:4: match two", "rg-context.txt-5- match three",
+      ].join("\n"));
+      return "overlapping context appeared once and the third match used a context prefix";
+    });
+
+    await runScenario("[#22022] grep.counts_matches_after_the_output_byte_cap", async (env) => {
+      const path = join(env.cwd, "byte-cap.txt");
+      writeFileSync(path, Array(200).fill(`match ${"x".repeat(400)}`).join("\n"));
+      const { event, text, details } = await invoke(env, "grep", { pattern: "match", path, limit: 150 });
+      assert(event.isError === false && text.includes("150 matches limit reached")
+        && text.includes("50.0KB limit reached"), text.slice(-300));
+      deepStrictEqual(details?.matchLimitReached, 150);
+      deepStrictEqual((details?.truncation as { totalLines?: number })?.totalLines, 150);
+      return "the cap shortened the output while the reported totals reached the match limit";
+    });
+
+    await runScenario("[#22025] grep.decodes_utf16le_matches_and_context", async (env) => {
+      const path = join(env.cwd, "utf16.txt");
+      writeFileSync(path, Buffer.from("\uFEFFbefore\nneedle 中文\nafter\n", "utf16le"));
+      const { event, text } = await invoke(env, "grep", { pattern: "needle", path, context: 1 });
+      deepStrictEqual(event.isError, false);
+      deepStrictEqual(text, "utf16.txt-1- before\nutf16.txt:2: needle 中文\nutf16.txt-3- after");
+      return "all three numbered rows were decoded from UTF-16LE";
+    });
+
+    await runScenario("grep.replaces_invalid_utf16_in_matches_and_context", async (env) => {
+      const path = join(env.cwd, "broken.txt");
+      for (const bigEndian of [false, true]) {
+        const bytes = Buffer.from("\uFEFFbefore\nneedle \uD800A\uDC00😀\nafter ", "utf16le");
+        if (bigEndian) bytes.swap16();
+        writeFileSync(path, Buffer.concat([bytes, Buffer.from([0xff])]));
+        const { event, text } = await invoke(env, "grep", { pattern: "needle", path, context: 1 });
+        deepStrictEqual(event.isError, false);
+        deepStrictEqual(text, "broken.txt-1- before\nbroken.txt:2: needle �A�😀\nbroken.txt-3- after �");
+      }
+      return "both BOM byte orders returned the match with ripgrep-compatible replacement characters";
+    });
+
+    // Pi 1.12.0 coding-agent/test/package-command-paths.test.ts.
+    const packageCommand = async (env: IsolatedEnv, ...args: string[]) => {
+      const child = Bun.spawn([bin, ...args], {
+        cwd: env.cwd, env: env.env, stdin: "ignore", stdout: "pipe", stderr: "pipe",
+      });
+      let killTimer: ReturnType<typeof setTimeout> | undefined;
+      let timedOut = false;
+      const signal = (name: "SIGTERM" | "SIGKILL") => {
+        if (child.exitCode === null && child.signalCode === null) child.kill(name);
+      };
+      const terminate = () => {
+        if (killTimer !== undefined || child.exitCode !== null || child.signalCode !== null) return;
+        killTimer = setTimeout(() => signal("SIGKILL"), 2_000);
+        signal("SIGTERM");
+      };
+      const watchdog = setTimeout(() => {
+        timedOut = true;
+        terminate();
+      }, 15_000);
+      try {
+        const [stdout, stderr, code] = await Promise.all([
+          new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
+        ]);
+        assert(!timedOut, `mito ${args.join(" ")} timed out: ${stderr}`);
+        return { stdout, stderr, code };
+      } finally {
+        clearTimeout(watchdog);
+        terminate();
+        await child.exited.finally(() => clearTimeout(killTimer));
+      }
+    };
+
+    const readPackageSources = (env: IsolatedEnv): string[] | undefined =>
+      JSON.parse(readFileSync(join(env.agentDir, "settings.json"), "utf8")).packages;
+
+    await runScenario("[#20328] install.resolves_the_stored_package_relative_to_global_settings", async (env) => {
+      const relative = "./packages/local-package";
+      const directory = join(env.cwd, relative);
+      mkdirSync(directory, { recursive: true });
+      const { code, stderr } = await packageCommand(env, "install", relative);
+      assert(code === 0, stderr);
+      const sources = readPackageSources(env);
+      assert(sources?.length === 1, JSON.stringify(sources));
+      deepStrictEqual(realpathSync(join(env.agentDir, sources[0])), realpathSync(directory));
+      return "the single stored entry resolved from the global settings directory";
+    });
+
+    await runScenario("[#20329] remove.accepts_a_trailing_slash_on_a_local_package", async (env) => {
+      const directory = join(env.root, "local-package");
+      mkdirSync(directory);
+      const source = directory + "/";
+      const installed = await packageCommand(env, "install", source);
+      assert(installed.code === 0, installed.stderr);
+      deepStrictEqual(readPackageSources(env)?.length, 1);
+      const removed = await packageCommand(env, "remove", source);
+      assert(removed.code === 0, removed.stderr);
+      deepStrictEqual(readPackageSources(env) ?? [], []);
+      return "install added one entry and remove deleted it using the same slash-terminated path";
+    });
+
+    await runScenario("[#20337] update.warns_when_npm_keeps_the_older_installed_version", async (env) => {
+      const installed = join(env.agentDir, "npm", "node_modules", "fake-package", "package.json");
+      const npm = join(env.root, "fake-stale-npm.cjs");
+      seedPaths(env.agentDir, {
+        "npm/node_modules/fake-package/package.json": JSON.stringify({ name: "fake-package", version: "1.2.0" }),
+      });
+      writeFileSync(npm, 'if (process.argv.includes("view")) console.log(JSON.stringify("1.3.0"));');
+      writeFileSync(join(env.agentDir, "settings.json"), JSON.stringify({
+        packages: ["npm:fake-package"], npmCommand: [process.execPath, npm],
+      }));
+      const { stdout, stderr, code } = await packageCommand(env, "update", "--extensions");
+      assert(code === 0, stderr);
+      assert((stdout + stderr).includes("npm:fake-package is still 1.2.0 (registry reports 1.3.0)"), stdout + stderr);
+      assert(stdout.includes("No packages were updated, see the warnings above"), stdout);
+      assert(!stdout.includes("up to date"), stdout);
+      deepStrictEqual(JSON.parse(readFileSync(installed, "utf8")).version, "1.2.0");
+      return "the update reported the installed and registry versions and omitted a success claim";
+    });
+
+    await runScenario("[#20339] update.uses_saved_trust_to_update_project_packages", async (env) => {
+      const record = join(env.root, "trusted-project-update.json");
+      const npm = join(env.root, "fake-trusted-project-npm.cjs");
+      writeFileSync(npm, `require("node:fs").writeFileSync(${JSON.stringify(record)}, JSON.stringify(process.argv.slice(2)));`);
+      writeFileSync(join(env.agentDir, "trust.json"), JSON.stringify({ [realpathSync(env.cwd)]: true }));
+      seedPaths(env.cwd, { ".pi/settings.json": JSON.stringify({
+        packages: ["npm:fake-package"], npmCommand: [process.execPath, npm],
+      }) });
+      const { code, stderr } = await packageCommand(env, "update", "--extensions");
+      assert(code === 0, stderr);
+      assert(existsSync(record), "update did not use the trusted project's npm command");
+      return "the remembered trust decision allowed the project's configured npm executable to run";
+    });
+
   } finally {
     mock.stop();
     for (const sp of spillFilesToClean) {
