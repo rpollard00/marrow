@@ -4240,6 +4240,417 @@ async function main() {
       }
       return "custom_message array blocks preserved in HTML body, LLM wire replay, and compaction";
     });
+
+    // Resource discovery and invocation through the same process flags as normal sessions.
+    const resourceArgs = cliArgs("s9-oai", "mock-model").filter(
+      (arg) => !["--no-prompt-templates", "--no-skills", "--no-context-files"].includes(arg),
+    );
+    function fixture(root: string, relative: string, text: string) {
+      const path = join(root, relative);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, text, "utf8");
+      return path;
+    }
+    async function rpcRequest(env: IsolatedEnv, args: string[], command: Record<string, unknown>) {
+      const rpc = new RpcClient(bin, [...args, "--mode", "rpc"], env);
+      try {
+        rpc.send({ ...command, id: "request" });
+        return await rpc.waitForResponse("request");
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+    }
+    async function commands(env: IsolatedEnv, args = resourceArgs) {
+      const response = await rpcRequest(env, args, { type: "get_commands" });
+      assert(response.success, JSON.stringify(response));
+      return (response.data as { commands: { name: string; description: string; path: string }[] }).commands;
+    }
+    async function printOnce(env: IsolatedEnv, prompt: string, args = resourceArgs) {
+      mock.setTurns([{ text: "RESOURCE_REPLY" }]);
+      const result = await runMito(bin, [...args, "--print", "--no-session", prompt], env);
+      assert(result.code === 0 && result.stdout.includes("RESOURCE_REPLY"), result.stderr || result.stdout);
+      assert(mock.requests.length === 1, "expected one provider request");
+      return mock.requests[0];
+    }
+
+    for (const [name, root] of [
+      ["108. explicit null frontmatter", "null"],
+      ["109. YAML tilde frontmatter", "~"],
+    ]) {
+      await runScenario(name + " loads with empty metadata", async (env) => {
+        const path = fixture(env.agentDir, "prompts/plain.md", "---\n" + root + "\n---\n  PLAIN_BODY  ");
+        const item = (await commands(env)).find((c) => c.path === path);
+        assert(item?.description === "PLAIN_BODY", "missing body-derived description");
+        const wire = await printOnce(env, "/plain");
+        assert(requestUserTexts(wire).at(-1) === "PLAIN_BODY", "unexpected prompt expansion");
+        return "registered and expanded the trimmed body";
+      });
+    }
+
+    for (const [name, root] of [
+      ["110. plain scalar frontmatter", "plain text"],
+      ["111. sequence frontmatter", "- first\n- second"],
+      ["112. nested mapping after unquoted colon", "description: Broken: unquoted colon"],
+    ]) {
+      await runScenario(name + " rejects only the malformed prompt", async (env) => {
+        fixture(env.agentDir, "prompts/broken.md", "---\n" + root + "\n---\nREJECTED_BODY");
+        const valid = fixture(env.agentDir, "prompts/valid.md", "---\n---\nVALID_BODY");
+        const list = await commands(env);
+        assert(!list.some((c) => c.name === "broken"), "malformed prompt registered");
+        assert(list.some((c) => c.path === valid && c.description === "VALID_BODY"), "missing valid sibling");
+        return "get_commands retained the empty-map sibling";
+      });
+    }
+
+    await runScenario("113. Unicode prompt description truncates at 60 UTF-16 units", async (env) => {
+      const prefix = "世界🌏".repeat(15);
+      fixture(env.agentDir, "prompts/i18n.md", prefix + "extra\nsecond line");
+      const item = (await commands(env)).find((c) => c.name === "i18n");
+      assert(item?.description === prefix + "...", JSON.stringify(item));
+      return "multibyte first line retained up to the JS string limit";
+    });
+
+    for (const [name, template, input, expected] of [
+      ["114. quoted empty positional default", "Review $2 for ${1:-bugs}", '/review "" "a file.ts"', "Review a file.ts for bugs"],
+      ["115. unquoted newline argument boundaries", "$1 | ${@:2}", "/review\ntitle\n\none two", "title | one two"],
+      ["116. no recursive placeholder expansion", "$1 / ${2:-$1}", "/review $ARGUMENTS", "$ARGUMENTS / $1"],
+      ["117. maximum u64 slice length", "tail ${@:2:18446744073709551615}", "/review a b c", "tail b c"],
+      ["118. overflowing slice index", "left${@:18446744073709551616}right", "/review a b", "leftright"],
+      ["119. BOM and CRLF prompt with quoted colon", '\uFEFF---\r\ndescription: "task: review"\r\n---\r\nRun $@', "/review now", "Run now"],
+    ]) {
+      await runScenario(name, async (env) => {
+        fixture(env.agentDir, "prompts/review.md", template);
+        const wire = await printOnce(env, input);
+        assert(requestUserTexts(wire).at(-1) === expected, JSON.stringify(requestUserTexts(wire)));
+        return "expanded prompt matched the provider request";
+      });
+    }
+
+    await runScenario("120. trusted project prompt overrides the user template", async (env) => {
+      fixture(env.agentDir, "prompts/review.md", "GLOBAL $1");
+      fixture(env.cwd, ".pi/prompts/review.md", "PROJECT $1");
+      const wire = await printOnce(env, "/review test", [...resourceArgs, "--approve"]);
+      assert(requestUserTexts(wire).at(-1) === "PROJECT test", "project template lost collision");
+      return "project winner expanded";
+    });
+
+    await runScenario("121. untrusted project cannot replace a user prompt", async (env) => {
+      fixture(env.agentDir, "prompts/review.md", "GLOBAL $1");
+      fixture(env.cwd, ".pi/prompts/review.md", "PROJECT $1");
+      const wire = await printOnce(env, "/review test");
+      assert(requestUserTexts(wire).at(-1) === "GLOBAL test", "untrusted project template loaded");
+      return "user prompt remained active";
+    });
+
+    await runScenario("122. skill root suppresses nested skills and sibling markdown", async (env) => {
+      const skill = "---\ndescription: workflow\n---\nROOT_SKILL";
+      fixture(env.agentDir, "skills/work/SKILL.md", skill);
+      fixture(env.agentDir, "skills/work/nested/SKILL.md", skill);
+      fixture(env.agentDir, "skills/work/other.md", "---\nname: other\ndescription: unrelated\n---\nOTHER");
+      const skills = (await commands(env)).filter((c) => c.name.startsWith("skill:"));
+      assert(skills.length === 1 && skills[0].name === "skill:work", JSON.stringify(skills));
+      return "get_commands listed just the root skill";
+    });
+
+    await runScenario("123. hidden skill remains manually invocable", async (env) => {
+      const path = fixture(env.agentDir, "skills/work/SKILL.md",
+        "---\ndescription: HIDDEN_SKILL_DESCRIPTION\ndisable-model-invocation: true\n---\nWORK_BODY");
+      const wire = await printOnce(env, "/skill:work selected.txt", [...resourceArgs, "--tools", "read"]);
+      const user = requestUserTexts(wire).at(-1) ?? "";
+      assert(user.includes(path) && user.includes("WORK_BODY") && user.endsWith("selected.txt"), user);
+      assert(!requestMessagesJson(wire).includes("HIDDEN_SKILL_DESCRIPTION"), "hidden skill advertised");
+      return "manual invocation included the body, path and arguments";
+    });
+
+    await runScenario("124. visible skill XML escapes descriptions and omits the body", async (env) => {
+      fixture(env.agentDir, "skills/work/SKILL.md", '---\ndescription: "Read <data> & check"\n---\nPRIVATE_BODY');
+      const wire = await printOnce(env, "check skills", [...resourceArgs, "--tools", "read"]);
+      const messages = requestMessagesJson(wire);
+      assert(messages.includes("Read &lt;data&gt; &amp; check") && !messages.includes("PRIVATE_BODY"), messages);
+      return "escaped skill listing reached the system message";
+    });
+
+    await runScenario("125. AGENTS.override.md shadows the local file and retains ancestors", async (env) => {
+      fixture(env.agentDir, "AGENTS.md", "GLOBAL_GUIDE");
+      fixture(env.cwd, "AGENTS.md", "SHADOWED_GUIDE");
+      fixture(env.cwd, "AGENTS.override.md", "LOCAL_GUIDE");
+      const messages = requestMessagesJson(await printOnce(env, "context", [...resourceArgs, "--approve"]));
+      assert(messages.includes("GLOBAL_GUIDE") && messages.indexOf("LOCAL_GUIDE") > messages.indexOf("GLOBAL_GUIDE"), messages);
+      assert(!messages.includes("SHADOWED_GUIDE"), "both local context files loaded");
+      return "global guide precedes the local override";
+    });
+
+    await runScenario("126. trusted SYSTEM and APPEND_SYSTEM override global files", async (env) => {
+      for (const file of ["SYSTEM.md", "APPEND_SYSTEM.md"]) {
+        fixture(env.agentDir, file, "GLOBAL_" + file);
+        fixture(env.cwd, ".pi/" + file, "PROJECT_" + file);
+      }
+      const messages = requestMessagesJson(await printOnce(env, "context", [...resourceArgs, "--approve"]));
+      assert(messages.includes("PROJECT_SYSTEM.md") && messages.includes("PROJECT_APPEND_SYSTEM.md"), messages);
+      assert(!messages.includes("GLOBAL_"), "project and global prompts combined");
+      return "both project prompt sources selected";
+    });
+
+    for (const [name, key, expected, extra] of [
+      ["127. auth file takes priority over provider config", "stored-key", "stored-key", []],
+      ["128. stored credential resolves environment reference", "$SESSION_TEST_KEY", "resolved-key", []],
+      ["129. explicit API key overrides stored credentials", "stored-key", "cli-key", ["--api-key", "cli-key"]],
+    ] as const) {
+      await runScenario(name, async (env) => {
+        env.env.SESSION_TEST_KEY = "resolved-key";
+        const raw = JSON.stringify({ "s9-oai": { type: "api_key", key } });
+        const path = fixture(env.agentDir, "auth.json", raw);
+        const wire = await printOnce(env, "auth", [...resourceArgs, ...extra]);
+        assert(wire.headers.authorization === "Bearer " + expected, "wrong credential on request");
+        assert(readFileSync(path, "utf8") === raw, "credential file modified by read");
+        return "verified loopback authorization and unchanged auth file";
+      });
+    }
+
+    await runScenario("130. provider-qualified model resolves a thinking suffix", async (env) => {
+      const wire = await printOnce(env, "model", [...COMMON_FLAGS, "--model", "s9-oai/reasoning-model:high"]);
+      assert(wire.body.model === "reasoning-model" && wire.body.reasoning_effort === "high", "wrong model or effort");
+      return "qualified model and thinking level reached provider";
+    });
+
+    await runScenario("131. project thinking override retains global provider and model", async (env) => {
+      const path = writeProjectSettings(env, { defaultThinkingLevel: "high" });
+      const global = readFileSync(env.settingsJsonPath, "utf8");
+      const project = readFileSync(path, "utf8");
+      const wire = await printOnce(env, "settings", [...COMMON_FLAGS, "--approve"]);
+      assert(wire.body.model === "reasoning-model" && wire.body.reasoning_effort === "high", "bad merged settings");
+      assert(readFileSync(env.settingsJsonPath, "utf8") === global && readFileSync(path, "utf8") === project,
+        "merged settings leaked into a source file");
+      return "partial override affected only the request";
+    }, { settingsObj: { defaultProvider: "s9-oai", defaultModel: "reasoning-model", defaultThinkingLevel: "low" } });
+
+    await runScenario("132. CLI instructions take precedence over discovered prompt files", async (env) => {
+      fixture(env.agentDir, "SYSTEM.md", "FILE_BASE");
+      fixture(env.agentDir, "APPEND_SYSTEM.md", "FILE_APPEND");
+      const wire = await printOnce(env, "check", [...resourceArgs, "--system-prompt", "CLI_BASE",
+        "--append-system-prompt", "CLI_APPEND"]);
+      const messages = requestMessagesJson(wire);
+      assert(messages.includes("CLI_BASE") && messages.includes("CLI_APPEND") && !messages.includes("FILE_"), messages);
+      return "explicit base and addendum replaced file defaults";
+    });
+
+    await runScenario("133. untrusted project system files fall back to user instructions", async (env) => {
+      fixture(env.agentDir, "SYSTEM.md", "USER_BASE");
+      fixture(env.agentDir, "APPEND_SYSTEM.md", "USER_APPEND");
+      fixture(env.cwd, ".pi/SYSTEM.md", "UNTRUSTED_BASE");
+      fixture(env.cwd, ".pi/APPEND_SYSTEM.md", "UNTRUSTED_APPEND");
+      const messages = requestMessagesJson(await printOnce(env, "check"));
+      assert(messages.includes("USER_BASE") && messages.includes("USER_APPEND") && !messages.includes("UNTRUSTED_"), messages);
+      return "untrusted files excluded";
+    });
+
+    // Small upstream v3 transcripts keep branch placement and compaction boundaries explicit.
+    function seed(env: IsolatedEnv, entries: Record<string, unknown>[]) {
+      const header = { type: "session", version: 3, id: "source", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd };
+      const rows = entries.map((entry, i) => ({
+        id: "e" + (i + 1), parentId: i ? "e" + i : null, timestamp: "t" + (i + 1), ...entry,
+      }));
+      return fixture(env.sessionsDir, "source.jsonl", [header, ...rows].map((row) => JSON.stringify(row)).join("\n") + "\n");
+    }
+    const user = (text: string) => ({ type: "message", message: { role: "user", content: text, timestamp: 1 } });
+    const assistant = (text: string) => ({ type: "message", message: {
+      role: "assistant", content: [{ type: "text", text }], provider: "s9-oai", api: "openai-completions",
+      model: "mock-model", stopReason: "stop", timestamp: 2,
+    } });
+    const label = (targetId: string, value: string | null) => ({ type: "label", targetId, label: value });
+    const sessionArgs = (path: string) => cliArgs("s9-oai", "mock-model", [...noTools(), "--session", path]);
+
+    async function branchCopy(env: IsolatedEnv, path: string, entryId?: string) {
+      const original = readFileSync(path, "utf8");
+      const rpc = new RpcClient(bin, [...sessionArgs(path), "--mode", "rpc"], env);
+      try {
+        rpc.send(entryId ? { id: "copy", type: "fork", entryId } : { id: "copy", type: "clone" });
+        const copy = await rpc.waitForResponse("copy");
+        assert(copy.success, JSON.stringify(copy));
+        rpc.send({ id: "state", type: "get_state" });
+        const state = await rpc.waitForResponse("state");
+        const newPath = (state.data as { sessionFile: string }).sessionFile;
+        const child = readSession(newPath);
+        assert(child.header.parentSession === path && newPath !== path, "missing parent link");
+        assert(readFileSync(path, "utf8") === original, "branch operation mutated the source");
+        return child;
+      } finally {
+        assert((await rpc.close()) === 0, rpc.stderr);
+      }
+    }
+
+    await runScenario("134. fork carries a later label but excludes off-path targets", async (env) => {
+      const path = seed(env, [user("root"), assistant("answer"), user("omitted"), label("e3", "off-path"), label("e1", "saved")]);
+      const child = await branchCopy(env, path, "e2");
+      const labels = child.entries.filter((e) => e.type === "label");
+      assert(labels.length === 1 && labels[0].label === "saved" && labels[0].timestamp === "t5", child.raw);
+      assert(labels[0].parentId === "e2" && labels[0].targetId === "e1" && !child.raw.includes("omitted"), child.raw);
+      return "on-path label and original timestamp survived";
+    });
+
+    await runScenario("135. clear after fork point removes stale inline label and rewires children", async (env) => {
+      const path = seed(env, [user("root"), label("e1", "old"), assistant("answer"), label("e1", null)]);
+      const child = await branchCopy(env, path, "e3");
+      assert(child.entries.length === 2 && child.entries[1].id === "e3" && child.entries[1].parentId === "e1", child.raw);
+      return "no orphaned child or stale label";
+    });
+
+    await runScenario("136. clone advances compaction boundary past consecutive labels", async (env) => {
+      const path = seed(env, [user("root"), label("e1", "old"), label("e1", "new"), assistant("retained"),
+        { type: "compaction", firstKeptEntryId: "e2", summary: "checkpoint", tokensBefore: 100 }]);
+      const child = await branchCopy(env, path);
+      assert(child.entries.find((e) => e.type === "compaction")?.firstKeptEntryId === "e4", child.raw);
+      assert(child.entries.length === 4 && child.entries[1].parentId === "e1" && child.entries[3].label === "new", child.raw);
+      return "clone kept only the winning label and a valid retained boundary";
+    });
+
+    await runScenario("137. sibling model and thinking changes cannot alter resumed branch defaults", async (env) => {
+      const path = seed(env, [user("root"), { type: "model_change", provider: "s9-alt", modelId: "alt-model" },
+        { type: "thinking_level_change", thinkingLevel: "high" }, { ...user("active"), parentId: "e1" }]);
+      const state = await rpcRequest(env, [...COMMON_FLAGS, "--session", path], { type: "get_state" });
+      const data = state.data as { model: { id: string }; thinkingLevel: string };
+      assert(data.model.id === "reasoning-model" && data.thinkingLevel === "low", JSON.stringify(data));
+      return "only active branch settings restored";
+    }, { settingsObj: { defaultProvider: "s9-oai", defaultModel: "reasoning-model", defaultThinkingLevel: "low" } });
+
+    await runScenario("138. sibling system prompt cannot leak into a resumed request", async (env) => {
+      const path = seed(env, [user("root"), { type: "message", message: { role: "system", content: "OTHER_BRANCH_SYSTEM" } },
+        { ...user("ACTIVE_INPUT"), parentId: "e1" }]);
+      mock.setTurns([{ text: "reply" }]);
+      const res = await runMito(bin, [...sessionArgs(path), "--print", "continue"], env);
+      assert(res.code === 0, res.stderr);
+      const messages = requestMessagesJson(mock.requests[0]);
+      assert(messages.includes("ACTIVE_INPUT") && !messages.includes("OTHER_BRANCH_SYSTEM"), messages);
+      return "active path contained no sibling instructions";
+    });
+
+    await runScenario("139. compaction rejects text accompanied by a tool call", async (env) => {
+      const path = seed(env, [user("root"), assistant("answer"), user("kept"), assistant("recent")]);
+      mock.setTurns([{ text: "partial summary", toolCalls: [{ id: "unexpected", name: "read", arguments: { path: "a.txt" } }] }]);
+      const cmp = await rpcRequest(env, sessionArgs(path), { type: "compact", keepTail: 2 });
+      assert(!cmp.success && String(cmp.error).includes("attempted to call a tool"), JSON.stringify(cmp));
+      assert(mock.requests.length === 1 && !readSession(path).entries.some((e) => e.type === "compaction"), "invalid summary persisted");
+      return "no follow-on request or checkpoint";
+    });
+
+    await runScenario("140. compaction includes assistant tool arguments and omits thinking", async (env) => {
+      const path = seed(env, [user("root"), { type: "message", message: {
+        ...assistant("").message, stopReason: "toolUse", content: [
+          { type: "thinking", thinking: "PRIVATE_PLAN" },
+          { type: "toolCall", id: "call1", name: "read", arguments: { path: "source.ts" } },
+        ],
+      } }, { type: "message", message: { role: "toolResult", toolCallId: "call1", toolName: "read",
+        content: [{ type: "text", text: "FILE_CONTENT" }], isError: false } }, user("kept"), assistant("recent")]);
+      mock.setTurns([{ text: "summary" }]);
+      const cmp = await rpcRequest(env, sessionArgs(path), { type: "compact", keepTail: 2 });
+      assert(cmp.success, JSON.stringify(cmp));
+      const transcript = requestUserTexts(mock.requests[0]).join("\n");
+      assert(transcript.includes('[Assistant tool calls]: read(path="source.ts")') && transcript.includes("FILE_CONTENT"), transcript);
+      assert(!transcript.includes("PRIVATE_PLAN"), "thinking exposed");
+      return "summary input preserved tool provenance";
+    });
+
+    await runScenario("141. compaction uses the current reasoning level on capable models", async (env) => {
+      const path = seed(env, [user("root"), assistant("answer"), user("kept"), assistant("recent")]);
+      mock.setTurns([{ text: "summary" }]);
+      const args = cliArgs("s9-oai", "reasoning-model", ["--session", path, "--thinking", "high"]);
+      const cmp = await rpcRequest(env, args, { type: "compact", keepTail: 2 });
+      assert(cmp.success, JSON.stringify(cmp));
+      assert(mock.requests[0].body.reasoning_effort === "high", "missing reasoning effort");
+      return "summary request used high reasoning";
+    });
+
+    await runScenario("142. HTML export keeps Unicode and suppresses unsafe mixed-case markdown URLs", async (env) => {
+      const path = seed(env, [user("question"), assistant("世界🌏 [visible](JaVaScRiPt:alert) [docs](https://example.org)")]);
+      const outputPath = join(env.root, "links.html");
+      const result = await rpcRequest(env, sessionArgs(path), { type: "export_html", outputPath });
+      assert(result.success, JSON.stringify(result));
+      const body = readFileSync(outputPath, "utf8").replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "");
+      assert(body.includes("世界🌏") && body.includes("visible") && body.includes('href="https://example.org"'), "missing link or text");
+      assert(!/href=["']javascript:/i.test(body), "unsafe URL rendered as a link");
+      return "safe link retained, unsafe scheme removed";
+    });
+
+    await runScenario("143. resume applies discovered system instructions exactly once", async (env) => {
+      fixture(env.agentDir, "SYSTEM.md", "RESUME_BASE");
+      fixture(env.agentDir, "APPEND_SYSTEM.md", "RESUME_ADDENDUM");
+      const path = join(env.sessionsDir, "resume.jsonl");
+      mock.setTurns([{ text: "first reply" }, { text: "second reply" }]);
+      for (const prompt of ["first", "second"]) {
+        const result = await runMito(bin, [...sessionArgs(path), "--print", prompt], env);
+        assert(result.code === 0, result.stderr);
+      }
+      assert(mock.requests.length === 2, "expected two turns");
+      for (const req of mock.requests) {
+        const messages = requestMessagesJson(req);
+        assert(messages.split("RESUME_BASE").length === 2 && messages.split("RESUME_ADDENDUM").length === 2, messages);
+      }
+      return "recorded prompt and addendum each appeared once per request";
+    });
+
+    await runScenario("144. trusted project skill wins a name collision on manual invocation", async (env) => {
+      fixture(env.agentDir, "skills/work/SKILL.md", "---\ndescription: global\n---\nGLOBAL_WORK");
+      const path = fixture(env.cwd, ".pi/skills/work/SKILL.md", "---\ndescription: project\n---\nPROJECT_WORK");
+      const wire = await printOnce(env, "/skill:work", [...resourceArgs, "--approve"]);
+      const input = requestUserTexts(wire).at(-1) ?? "";
+      assert(input.includes(path) && input.includes("PROJECT_WORK") && !input.includes("GLOBAL_WORK"), input);
+      return "project skill path and content selected";
+    });
+
+    await runScenario("145. stored command credential resolves for a live request", async (env) => {
+      const key = "!printf 'command-key'";
+      const path = fixture(env.agentDir, "auth.json", JSON.stringify({ "s9-oai": { type: "api_key", key } }));
+      const wire = await printOnce(env, "auth command");
+      assert(wire.headers.authorization === "Bearer command-key", "command-backed credential was not resolved");
+      assert(JSON.parse(readFileSync(path, "utf8"))["s9-oai"].key === key, "credential expression overwritten");
+      return "resolved value went to the loopback endpoint only";
+    });
+
+    await runScenario("146. proxy toolcall_end metadata survives execution and resume", async (env) => {
+      const path = join(env.sessionsDir, "proxy.jsonl");
+      fixture(env.cwd, "source.txt", "PROXY_SOURCE");
+      const toolCall = {
+        type: "toolCall", id: "call_test|fc_test", name: "read", arguments: { path: "source.txt" },
+        namespace: "dynamic_tools", thoughtSignature: "c2ln",
+      };
+      const stream = (...events: unknown[]): MockTurn => ({
+        httpStatus: 200, contentType: "text/event-stream", httpBody: [{ type: "start" }, ...events].map(sseFrame).join(""),
+      });
+      const reply = stream(
+        { type: "text_start", contentIndex: 0 },
+        { type: "text_delta", contentIndex: 0, delta: "PROXY_REPLY" },
+        { type: "text_end", contentIndex: 0 },
+        { type: "done", reason: "stop" },
+      );
+      mock.setTurns([
+        stream(
+          { type: "toolcall_start", contentIndex: 0, id: toolCall.id, toolName: toolCall.name },
+          { type: "toolcall_delta", contentIndex: 0, delta: JSON.stringify(toolCall.arguments) },
+          { type: "toolcall_end", contentIndex: 0, toolCall },
+          { type: "done", reason: "toolUse" },
+        ),
+        reply, reply,
+      ]);
+      const args = cliArgs("s9-oai", "mock-model", [
+        "--proxy-url", mock.origin, "--proxy-auth-token", "test-token", "--tools", "read", "--session", path, "--print",
+      ]);
+      for (const prompt of ["read source", "resume"]) {
+        const result = await runMito(bin, [...args, prompt], env);
+        assert(result.code === 0 && result.stdout.includes("PROXY_REPLY"), result.stderr || result.stdout);
+      }
+      assert(mock.requests.length === 3, "expected tool call, follow-up and resume");
+      for (const req of mock.requests.slice(1)) {
+        assert(req.path === "/api/stream", req.path);
+        const { messages } = req.body.context as { messages: { role: string; content: unknown }[] };
+        const content = messages.find((m) => m.role === "assistant")?.content;
+        const call = Array.isArray(content) && content[0];
+        assert(call?.namespace === toolCall.namespace && call.thoughtSignature === toolCall.thoughtSignature,
+          "lost namespace or signature on replay");
+        assert(call.id === toolCall.id && call.name === "read" && call.arguments.path === "source.txt", "lost tool call");
+        assert(messages.some((m) => m.role === "toolResult" && contentText(m.content).includes("PROXY_SOURCE")), "missing read result");
+      }
+      return "tool metadata and read result reached both follow-up requests";
+    });
   } finally {
     mock.stop();
   }
