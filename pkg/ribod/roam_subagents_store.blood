@@ -166,6 +166,11 @@ pub fn subagents_init_db(db: marrow.cyto_sqlite.Db) -> ()
             kind TEXT NOT NULL,
             created_at INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS roam_subagent_durable (
+            conversation TEXT PRIMARY KEY,
+            durable_cid INTEGER NOT NULL,
+            anchor_task_id INTEGER NOT NULL
+        ) STRICT;
     "
     match try db.exec(ddl) {
         .Ok(_) => ()
@@ -603,6 +608,11 @@ pub fn subagents_send_message(
     if wait && !subagent_can_wait_for(from_conv, to_conv) {
         fail .Invalid { message: "a subagent cannot wait for itself" }
     }
+    if lookup_subagent_stored_place(db, from_conv) is .Some(source) {
+        if lookup_subagent_stored_place(db, to_conv) is .Some(target) && source != target {
+            fail .Forbidden { message: "cross-place message delivery denied" }
+        }
+    }
     let sql = "INSERT INTO pi_subagent_messages (to_conv, from_conv, author_name, text, kind, created_at) VALUES ('${sa_esc(to_conv)}', '${sa_esc(from_conv)}', '${sa_esc(author_name)}', '${sa_esc(text)}', '${sa_esc(kind)}', $now_ms);"
     match try db.exec(sql) { .Ok(_) => (), .Err(e) => fail sa_sql_err(e) }
 }
@@ -647,16 +657,170 @@ priv fn sa_json_opt_bool(args_json: str, field: str) -> Option<bool> {
 }
 
 /// Dispatches `subagents.*` methods against the real SQLite WAL store.
+pub fn subagents_record_durable(
+    db: marrow.cyto_sqlite.Db,
+    conv: str,
+    durable_cid: u64,
+    anchor_task_id: u64
+) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SubagentsError }
+{
+    subagents_init_db(db)?
+    let st = match try db.prepare("INSERT INTO roam_subagent_durable(conversation, durable_cid, anchor_task_id) VALUES(?1, ?2, ?3);") {
+        .Ok(s) => s
+        .Err(e) => fail sa_sql_err(e)
+    }
+    defer st.finalize()
+    if (try st.bind_text(1, conv)) is .Err(e) { fail sa_sql_err(e) }
+    if (try st.bind_i64(2, durable_cid.to_i64())) is .Err(e) { fail sa_sql_err(e) }
+    if (try st.bind_i64(3, anchor_task_id.to_i64())) is .Err(e) { fail sa_sql_err(e) }
+    if (try st.step()) is .Err(e) {
+        fail sa_sql_err(e)
+    }
+}
+
+pub fn subagents_lookup_durable(
+    db: marrow.cyto_sqlite.Db,
+    conv: str
+) -> Option<(u64, u64)>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let .Ok(st) = try db.prepare("SELECT durable_cid, anchor_task_id FROM roam_subagent_durable WHERE conversation=?1 LIMIT 1;") else { return .None }
+    defer st.finalize()
+    let _ = try st.bind_text(1, conv)
+    if (try st.step()) is .Ok(.Row) {
+        let cid = st.col_i64(0).to_u64()
+        let tid = st.col_i64(1).to_u64()
+        return .Some((cid, tid))
+    }
+    .None
+}
+
+// Use the same persisted identity and restrictions for initial and recovered turns.
+priv fn subagents_run_meta(db: marrow.cyto_sqlite.Db, conv: str, cid: u64, place: str) -> Option<SubagentRunMeta>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let (mapped, anchor) = subagents_lookup_durable(db, conv) ?? return .None
+    if mapped != cid || lookup_subagent_stored_place(db, conv) != .Some(place.clone()) { return .None }
+    let .Ok(st) = try db.prepare("SELECT name, COALESCE(parent_conv,''), COALESCE(allowlist_json,'null') FROM pi_subagent_rows WHERE conversation=?1") else { return .None }
+    defer st.finalize()
+    if (try st.bind_text(1, conv)).is_err() || (try st.step()) != .Ok(.Row) { return .None }
+    let name = (try st.col_text(0)).ok() ?? return .None
+    let parent = (try st.col_text(1)).ok() ?? return .None
+    let raw = (try st.col_text(2)).ok() ?? return .None
+    let tools: Option<Vec<str>> = if raw == "null" {
+        .None
+    } else {
+        let list = (try std.json.decode<std.json.Value>(raw)).ok() ?? return .None
+        .Some(ls_json_str_array(list) ?? return .None)
+    }
+    .Some(SubagentRunMeta {
+        conversation: conv.clone(), name, place_id: place.clone(), anchor_task_id: anchor, tools,
+        parent_conv: if parent.is_empty() { .None } else { .Some(parent) },
+    })
+}
+
+/// Settles a subagent row from a completed/failed/aborted live durable turn without
+/// overwriting a row that was already explicitly cancelled or completed.
+pub fn subagents_complete_from_turn(
+    db: marrow.cyto_sqlite.Db,
+    conv: str,
+    parent_conv: Option<str>,
+    name: str,
+    status: str,
+    text: str,
+    now_ms: i64
+) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    if (try subagents_init_db(db)).is_err() { return false }
+    let .Ok(chk) = try db.prepare("SELECT status FROM pi_subagent_rows WHERE conversation=?1 LIMIT 1;") else { return false }
+    let cur_status = ""
+    let found = false
+    let _ = try chk.bind_text(1, conv)
+    if (try chk.step()) is .Ok(.Row) {
+        found = true
+        cur_status = (try chk.col_text(0)).ok() ?? ""
+    }
+    chk.finalize()
+    if !found || cur_status == "cancelled" {
+        return false
+    }
+    if cur_status == "completed" && status != "completed" {
+        return false
+    }
+    if (try subagents_set_status(db, conv, status, text)).is_err() {
+        return false
+    }
+    if parent_conv is .Some(pconv) {
+        if !pconv.is_empty() {
+            let msg_kind = if status == "cancelled" { "cancelled" } else { "result" }
+            let _ = try subagents_send_message(db, pconv, conv, name, text, msg_kind, false, false, now_ms)
+        }
+    }
+    true
+}
+
+priv fn sa_verify_place(db: marrow.cyto_sqlite.Db, conv: str, args_json: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SubagentsError }
+{
+    let req_pid = sa_json_opt_str(args_json, "placeId") ?? return
+    if req_pid.is_empty() { return }
+    if lookup_subagent_stored_place(db, conv) is .Some(stored_pid) {
+        if stored_pid != req_pid {
+            fail .Forbidden { message: "subagent '$conv' belongs to place '$stored_pid', not '$req_pid'" }
+        }
+    }
+}
+
+priv fn sa_bind_place(db: marrow.cyto_sqlite.Db, kind: str, id: str, place: str) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { SubagentsError }
+{
+    if id.trim().is_empty() || place.trim().is_empty() { fail .Invalid { message: "empty subagent identifier or place" } }
+    let existing = if kind == "subagent" { lookup_subagent_stored_place(db, id) } else { lookup_resource_place(db, kind, id) }
+    if existing is .Some(stored) && stored != place {
+        fail .Forbidden { message: "cannot reassign $kind ownership" }
+    }
+    if kind == "subagent" && existing.is_none() {
+        // Never let a new spawn claim a pre-existing unowned mailbox.
+        if web_lookup(db, "SELECT to_conv FROM pi_subagent_messages WHERE to_conv=?1 LIMIT 1", id).is_some() {
+            fail .Forbidden { message: "mailbox has no verified owner" }
+        }
+    }
+    record_resource_place(db, kind, id, place)
+    if lookup_resource_place(db, kind, id) != .Some(place.clone()) {
+        fail .Forbidden { message: "cannot bind $kind to this place" }
+    }
+}
+
+priv fn sa_requested_tools(args_json: str) -> Option<str> fails { SubagentsError } {
+    let obj = (try std.json.decode<std.json.Value>(args_json)).ok() ?? fail .Invalid { message: "invalid spawn request" }
+    let tools = ls_json_get(obj, "tools") ?? return .None
+    if tools is .Null { return .None }
+    // Older clients pass the JSON-encoded allowlist returned by subagents.list.
+    let list = match tools {
+        .Str { value } => (try std.json.decode<std.json.Value>(value)).ok() ?? fail .Invalid { message: "invalid tools JSON" }
+        _ => tools
+    }
+    let names = ls_json_str_array(list) ?? fail .Invalid { message: "tools must be an array of names or null" }
+    .Some(std.json.encode(names))
+}
+
 pub fn subagents_dispatch_json(
     db: marrow.cyto_sqlite.Db,
     method: str,
     args_json: str,
-    now_ms: i64
+    now_ms: i64,
+    authorized_place: Option<str> = .None
 ) -> str
     needs { marrow.cyto_sqlite.SqlSys }
     fails { SubagentsError }
 {
     subagents_init_db(db)?
+    let place = authorized_place ?? (sa_json_opt_str(args_json, "placeId") ?? marrow.ribo_things.DEFAULT_HOME_PLACE_ID)
     let thing_id = sa_json_opt_str(args_json, "thing") ?? "pi.subagents.default"
     if method == "subagents.config" {
         let cfg = subagents_effective_switches(db, thing_id)?
@@ -717,6 +881,7 @@ pub fn subagents_dispatch_json(
     }
     if method == "subagents.answer" {
         let conv = sa_json_opt_str(args_json, "conversation") ?? fail .Invalid { message: "conversation required" }
+        sa_verify_place(db, conv, args_json)?
         let (status, ans) = subagents_read_answer(db, conv)?
         let w = std.json.Writer.new()
         w.object { mut w =>
@@ -730,13 +895,249 @@ pub fn subagents_dispatch_json(
     }
     if method == "subagents.send" {
         let to_c = sa_json_opt_str(args_json, "to") ?? fail .Invalid { message: "to required" }
+        sa_verify_place(db, to_c, args_json)?
         let from_c = sa_json_opt_str(args_json, "from") ?? "main"
+        sa_verify_place(db, from_c, args_json)?
         let author = sa_json_opt_str(args_json, "author") ?? from_c
         let text = sa_json_opt_str(args_json, "text") ?? ""
+        let kind = sa_json_opt_str(args_json, "kind") ?? "message"
         let once = sa_json_opt_bool(args_json, "once") ?? false
         let wait = sa_json_opt_bool(args_json, "wait") ?? false
-        subagents_send_message(db, to_c, from_c, author, text, "message", once, wait, now_ms)?
+        sa_bind_place(db, "subagent", to_c, place)?
+        subagents_send_message(db, to_c, from_c, author, text, kind, once, wait, now_ms)?
         return "{\"ok\":true}"
+    }
+    if method == "subagents.spawn" {
+        let session = sa_json_opt_str(args_json, "session") ?? fail .Invalid { message: "session required" }
+        let name = sa_json_opt_str(args_json, "name") ?? fail .Invalid { message: "name required" }
+        let conv = sa_json_opt_str(args_json, "conversation") ?? "sub-$session-$name-$now_ms"
+        let caller_is_sub = sa_json_opt_bool(args_json, "callerIsSubagent") ?? false
+        let parent_conv = sa_json_opt_str(args_json, "parentConversation")
+        let provider = sa_json_opt_str(args_json, "provider") ?? "openai"
+        let model = sa_json_opt_str(args_json, "model") ?? "gpt-4o-mini"
+        let main_spec = SubagentModelSpec { provider: provider.clone(), model: model.clone() }
+        let allowlist = sa_requested_tools(args_json)?
+        let req_spec: Option<SubagentModelSpec> = if sa_json_opt_str(args_json, "requestedProvider") is .Some(rp) {
+            let rm = sa_json_opt_str(args_json, "requestedModel") ?? model.clone()
+            .Some(SubagentModelSpec { provider: rp, model: rm })
+        } else {
+            .None
+        }
+        let offered: Vec<SubagentModelSpec> = [main_spec.clone()]
+        if sa_json_opt_str(args_json, "offeredProvider") is .Some(op) {
+            let om = sa_json_opt_str(args_json, "offeredModel") ?? model.clone()
+            offered.push(SubagentModelSpec { provider: op, model: om })
+        }
+        if (try db.begin_immediate()) is .Err(e) { fail sa_sql_err(e) }
+        let committed = false
+        defer { if !committed { db.rollback() } }
+        sa_bind_place(db, "subagent_session", session, place)?
+        sa_bind_place(db, "subagent", conv, place)?
+        if parent_conv is .Some(parent) {
+            if parent == conv { fail .Invalid { message: "subagent cannot parent itself" } }
+            sa_bind_place(db, "subagent", parent, place)?
+        }
+        let row = subagents_spawn_row(
+            db,
+            session,
+            conv,
+            name,
+            caller_is_sub,
+            parent_conv.clone(),
+            req_spec,
+            main_spec,
+            offered.view_of(),
+            allowlist,
+            .None
+        )?
+        if sa_json_opt_str(args_json, "prompt") is .Some(prompt) {
+            if !prompt.is_empty() {
+                let from_c = parent_conv ?? "main"
+                subagents_send_message(db, row.conversation, from_c, "main", prompt, "spawn", false, false, now_ms)?
+            }
+        }
+        if (try db.commit()) is .Err(e) { fail sa_sql_err(e) }
+        committed = true
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("ok", true)
+            w.field_str("session", row.session)
+            w.field_str("conversation", row.conversation)
+            w.field_str("name", row.name)
+            w.field_str("provider", row.provider)
+            w.field_str("model", row.model_id)
+            w.field_str("status", row.status)
+            match row.parent_conv {
+                .Some(p) => w.field_str("parentConversation", p)
+                .None => w.field_null("parentConversation")
+            }
+        }
+        return w.finish()
+    }
+    if method == "subagents.status" {
+        let conv = sa_json_opt_str(args_json, "conversation") ?? fail .Invalid { message: "conversation required" }
+        sa_verify_place(db, conv, args_json)?
+        let status = sa_json_opt_str(args_json, "status") ?? fail .Invalid { message: "status required" }
+        let text = sa_json_opt_str(args_json, "lastText") ?? (sa_json_opt_str(args_json, "text") ?? "")
+        let deliver = sa_json_opt_bool(args_json, "deliverToParent") ?? (status == "completed" || status == "done" || status == "failed")
+        subagents_set_status(db, conv, status, text)?
+        let delivered_to: Option<str> = .None
+        if deliver && !text.is_empty() {
+            let p_stmt = match try db.prepare("SELECT COALESCE(parent_conv, ''), name FROM pi_subagent_rows WHERE conversation = '${sa_esc(conv)}' LIMIT 1;") {
+                .Ok(s) => s
+                .Err(e) => fail sa_sql_err(e)
+            }
+            if (try p_stmt.step()) is .Ok(.Row) {
+                let pconv = (try p_stmt.col_text(0)).ok() ?? ""
+                let sname = (try p_stmt.col_text(1)).ok() ?? conv.clone()
+                p_stmt.finalize()
+                if !pconv.is_empty() {
+                    subagents_send_message(db, pconv, conv, sname, text, "result", false, false, now_ms)?
+                    delivered_to = .Some(pconv)
+                }
+            } else {
+                p_stmt.finalize()
+            }
+        }
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("ok", true)
+            w.field_str("conversation", conv)
+            w.field_str("status", status)
+            match delivered_to {
+                .Some(dt) => w.field_str("deliveredTo", dt)
+                .None => w.field_null("deliveredTo")
+            }
+        }
+        return w.finish()
+    }
+    if method == "subagents.cancel" {
+        let conv = sa_json_opt_str(args_json, "conversation") ?? fail .Invalid { message: "conversation required" }
+        sa_verify_place(db, conv, args_json)?
+        let reason = sa_json_opt_str(args_json, "reason") ?? "cancelled"
+        let chk = match try db.prepare("SELECT COALESCE(parent_conv, ''), name FROM pi_subagent_rows WHERE conversation = '${sa_esc(conv)}' LIMIT 1;") {
+            .Ok(s) => s
+            .Err(e) => fail sa_sql_err(e)
+        }
+        let found = false
+        let pconv = ""
+        let sname = ""
+        if (try chk.step()) is .Ok(.Row) {
+            found = true
+            pconv = (try chk.col_text(0)).ok() ?? ""
+            sname = (try chk.col_text(1)).ok() ?? conv.clone()
+        }
+        chk.finalize()
+        if !found {
+            fail .Invalid { message: "subagent not found: $conv" }
+        }
+        subagents_set_status(db, conv, "cancelled", reason)?
+        // Propagate cancellation to all descendant subagents (BFS).
+        let queue: Vec<str> = [conv.clone()]
+        let cancelled_children: Vec<str> = []
+        let qi: u64 = 0u64
+        while qi < queue.len() {
+            let cur_p = queue[qi].clone()
+            qi += 1u64
+            let ch_stmt = match try db.prepare("SELECT conversation FROM pi_subagent_rows WHERE parent_conv = '${sa_esc(cur_p)}';") {
+                .Ok(s) => s
+                .Err(e) => fail sa_sql_err(e)
+            }
+            let direct: Vec<str> = []
+            while (try ch_stmt.step()) is .Ok(.Row) {
+                let cid = (try ch_stmt.col_text(0)).ok() ?? ""
+                if !cid.is_empty() { direct.push(cid) }
+            }
+            ch_stmt.finalize()
+            for cid in direct {
+                if queue.contains(cid) { continue }
+                if lookup_subagent_stored_place(db, cid) != .Some(place.clone()) {
+                    fail .Forbidden { message: "descendant belongs to another place" }
+                }
+                subagents_set_status(db, cid, "cancelled", reason)?
+                cancelled_children.push(cid.clone())
+                queue.push(cid.clone())
+            }
+        }
+        if !pconv.is_empty() {
+            subagents_send_message(db, pconv, conv, sname, reason, "cancelled", false, false, now_ms)?
+        }
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("ok", true)
+            w.field_str("conversation", conv)
+            w.field_bool("cancelled", true)
+            w.field_array("cancelledChildren") { mut a =>
+                for i in 0..cancelled_children.len() { a.str(cancelled_children[i]) }
+            }
+        }
+        return w.finish()
+    }
+    if method == "subagents.archive" {
+        let conv = sa_json_opt_str(args_json, "conversation") ?? fail .Invalid { message: "conversation required" }
+        sa_verify_place(db, conv, args_json)?
+        let archived = sa_json_opt_bool(args_json, "archived") ?? true
+        subagents_set_archived(db, conv, archived)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("ok", true)
+            w.field_str("conversation", conv)
+            w.field_bool("archived", archived)
+        }
+        return w.finish()
+    }
+    if method == "subagents.messages" {
+        let conv = sa_json_opt_str(args_json, "conversation") ?? fail .Invalid { message: "conversation required" }
+        sa_verify_place(db, conv, args_json)?
+        if lookup_subagent_stored_place(db, conv) != .Some(place.clone()) {
+            fail .Forbidden { message: "mailbox has no matching owner" }
+        }
+        let stmt = match try db.prepare("SELECT from_conv, author_name, text, kind, created_at FROM pi_subagent_messages WHERE to_conv = '${sa_esc(conv)}' ORDER BY id ASC;") {
+            .Ok(s) => s
+            .Err(e) => fail sa_sql_err(e)
+        }
+        defer stmt.finalize()
+        let rows: Vec<(str, str, str, str, i64)> = []
+        while (try stmt.step()) is .Ok(.Row) {
+            let f = (try stmt.col_text(0)).ok() ?? ""
+            let a = (try stmt.col_text(1)).ok() ?? ""
+            let t = (try stmt.col_text(2)).ok() ?? ""
+            let k = (try stmt.col_text(3)).ok() ?? "message"
+            let c = stmt.col_i64(4)
+            rows.push((f, a, t, k, c))
+        }
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("conversation", conv)
+            w.field_array("messages") { mut a =>
+                for i in 0..rows.len() {
+                    let r = rows[i]
+                    a.object { mut o =>
+                        o.field_str("from", r.0)
+                        o.field_str("author", r.1)
+                        o.field_str("text", r.2)
+                        o.field_str("kind", r.3)
+                        o.field_i64("createdAt", r.4)
+                    }
+                }
+            }
+        }
+        return w.finish()
+    }
+    if method == "subagents.configure" {
+        let conv = sa_json_opt_str(args_json, "conversation") ?? fail .Invalid { message: "conversation required" }
+        sa_verify_place(db, conv, args_json)?
+        let prov = sa_json_opt_str(args_json, "provider") ?? "openai"
+        let mdl = sa_json_opt_str(args_json, "model") ?? "gpt-4o-mini"
+        let chosen = subagents_configure_model(db, conv, .Some(SubagentModelSpec { provider: prov.clone(), model: mdl.clone() }), SubagentModelSpec { provider: prov, model: mdl })?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("ok", true)
+            w.field_str("conversation", conv)
+            w.field_str("provider", chosen.provider)
+            w.field_str("model", chosen.model)
+        }
+        return w.finish()
     }
     fail .Invalid { message: "unknown subagents method: $method" }
 }

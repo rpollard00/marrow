@@ -485,6 +485,7 @@ pub fn RoamDaemon.start(options: DaemonOptions) -> RoamDaemon
         }
     }
     let _ = admission.set_role("owner", .Owner)
+    load_place_roles_into_admission(chord_store.db, mut admission)
 
     // 4. Bind `chord.sock` (0600) and loopback TCP HTTP/WS (`server.sock` already bound exclusively).
     let chord_listener = match try marrow.ribo_ipc.ChordUnixListener.bind(chord_sock_path) {
@@ -696,12 +697,16 @@ priv fn record_dispatch_effects(
     if dispatch.start_chat is .Some(launch) {
         fx.chats.push((link_id, is_ws, launch.clone()))
     }
+    if dispatch.spawn_subagent is .Some(sa_launch) {
+        fx.chats.push((0u64, false, sa_launch.clone()))
+    }
     if dispatch.abort_call_id is .Some(cid) {
         fx.abort_calls.push((link_id, cid))
     }
     if dispatch.abort_conversation_id is .Some(conv_id) {
         fx.abort_convs.push(conv_id)
     }
+    for id in dispatch.cancel_subagent_ids { fx.abort_convs.push(id) }
     for ti in 0..dispatch.cancel_thread_ids.len() {
         fx.cancel_threads.push(dispatch.cancel_thread_ids[ti].clone())
     }
@@ -741,7 +746,8 @@ priv fn handle_ws_buffer(
         std.sys.Net,
         std.sys.Poll,
         http.Tls,
-        http.HostLookup
+        http.HostLookup,
+        std.tasks.Tasks
     }
 {
     loop () {
@@ -887,7 +893,8 @@ priv fn handle_http_client_event(
         std.sys.Net,
         std.sys.Poll,
         http.Tls,
-        http.HostLookup
+        http.HostLookup,
+        std.tasks.Tasks
     }
 {
     match read_socket_nonblocking(client.fd, 65_536u64) {
@@ -1041,7 +1048,8 @@ priv fn handle_chord_ipc_slot_readable(
         std.sys.Net,
         std.sys.Poll,
         http.Tls,
-        http.HostLookup
+        http.HostLookup,
+        std.tasks.Tasks
     }
 {
     loop () {
@@ -1183,14 +1191,26 @@ priv fn send_envelope_to_link(
     }
 }
 
-/// Broadcasts a `State` frame for `contract_type` to EVERY matching WebSocket AND `chord.sock`
-/// subscriber holding that contract (optionally excluding `exclude_link_id` when the caller
-/// already received its own `State` reply).
+priv fn session_can_receive_broadcast(
+    admission: marrow.ribo_things.RoamAdmission,
+    sess: ChordSession,
+    place_id_opt: Option<str>
+) -> bool {
+    match place_id_opt {
+        .None => true
+        .Some(pid) => admission.authorize_action(sess.principal, sess.channel, .ReadThing, .Some(pid.clone())).is_ok()
+    }
+}
+
+/// Broadcasts a `State` frame for `contract_type` to matching WebSocket, `chord.sock`,
+/// and Radius subscribers holding that contract (filtering by `place_id_opt` authorization
+/// whenever present so clients without access to a place never receive its mutation frames).
 priv fn broadcast_contract_update(
     mut d: RoamDaemon,
     contract_type: str,
     ops_json: str,
-    exclude_link_id: Option<u64>
+    exclude_link_id: Option<u64>,
+    place_id_opt: Option<str> = .None
 ) -> ()
     needs { RoamNetFfi, marrow.ribo_ipc.ChordSockFfi }
 {
@@ -1199,6 +1219,7 @@ priv fn broadcast_contract_update(
         if d.http_clients[i].mode != .WebSocket { continue }
         if d.http_clients[i].session is .Some(sess) {
             if exclude_link_id == .Some(sess.link_id) { continue }
+            if !session_can_receive_broadcast(d.admission, sess, place_id_opt) { continue }
             for hi in 0..sess.holds.len() {
                 if contract_matches(sess.holds[hi].contract_type, contract_type) {
                     let st = marrow.ribo_chord.StateEntry {
@@ -1226,6 +1247,7 @@ priv fn broadcast_contract_update(
     // 2. Broadcast to matching `chord.sock` IPC holders
     for j in 0..d.chord_clients.len() {
         if exclude_link_id == .Some(d.chord_clients[j].session.link_id) { continue }
+        if !session_can_receive_broadcast(d.admission, d.chord_clients[j].session, place_id_opt) { continue }
         let holds_len = d.chord_clients[j].session.holds.len()
         for hi in 0..holds_len {
             if contract_matches(d.chord_clients[j].session.holds[hi].contract_type, contract_type) {
@@ -1249,6 +1271,7 @@ priv fn broadcast_contract_update(
     // 3. Broadcast to matching Radius relay virtual streams
     for k in 0..d.radius_streams.len() {
         if exclude_link_id == .Some(d.radius_streams[k].session.link_id) { continue }
+        if !session_can_receive_broadcast(d.admission, d.radius_streams[k].session, place_id_opt) { continue }
         let holds_len = d.radius_streams[k].session.holds.len()
         for hi in 0..holds_len {
             if contract_matches(d.radius_streams[k].session.holds[hi].contract_type, contract_type) {
@@ -1323,7 +1346,7 @@ priv fn apply_client_effects(mut d: RoamDaemon, fx: PendingClientEffects, now_ms
     }
     for bi in 0..fx.broadcasts.len() {
         let pair = fx.broadcasts[bi].clone()
-        broadcast_contract_update(mut d, pair.1.contract_type, pair.1.ops_json, pair.0)
+        broadcast_contract_update(mut d, pair.1.contract_type, pair.1.ops_json, pair.0, pair.1.place_id)
     }
 
     for wi in 0..fx.widget_forwards.len() {
@@ -1368,15 +1391,24 @@ priv fn apply_client_effects(mut d: RoamDaemon, fx: PendingClientEffects, now_ms
                     let result = if launch.req.fork_before.is_some() { std.json.encode(launch.req.place_id) } else { "null" }
                     send_envelope_to_link(mut d, lid, wrap_envelope(launch.origin, web_result(launch.call_id, result)))
                 }
+                if launch.req.subagent is .Some(sa_meta) {
+                    let _ = try subagents_set_status(d.chord_store.db, sa_meta.conversation, "running", "")
+                }
                 d.active_chats.push_linear(move job)
             }
             .Err(e) => {
+                if launch.req.subagent is .Some(sa_meta) {
+                    finish_subagent(mut d, sa_meta, "failed", "$e", now_ms)
+                    continue
+                }
                 if launch.req.web_session { web_finish(mut d, launch.req.place_id, .Some("$e")) }
-                send_envelope_to_link(
-                    mut d,
-                    lid,
-                    wrap_envelope(launch.origin, .Error { call_id: launch.call_id, error_json: make_error_json("spawn_failed", "$e") })
-                )
+                if lid > 0u64 {
+                    send_envelope_to_link(
+                        mut d,
+                        lid,
+                        wrap_envelope(launch.origin, .Error { call_id: launch.call_id, error_json: make_error_json("spawn_failed", "$e") })
+                    )
+                }
             }
         }
     }
@@ -1407,13 +1439,15 @@ priv fn apply_client_effects(mut d: RoamDaemon, fx: PendingClientEffects, now_ms
                 if !d.active_chats[ji].aborted_notified && !d.active_chats[ji].req.web_session {
                     d.active_chats[ji].aborted_notified = true
                     let lid = d.active_chats[ji].link_id
-                    let cid = d.active_chats[ji].call_id
-                    let orig = d.active_chats[ji].origin
-                    send_envelope_to_link(
-                        mut d,
-                        lid,
-                        wrap_envelope(orig, .Error { call_id: cid, error_json: make_error_json("aborted", "turn aborted") })
-                    )
+                    if lid > 0u64 {
+                        let cid = d.active_chats[ji].call_id
+                        let orig = d.active_chats[ji].origin
+                        send_envelope_to_link(
+                            mut d,
+                            lid,
+                            wrap_envelope(orig, .Error { call_id: cid, error_json: make_error_json("aborted", "turn aborted") })
+                        )
+                    }
                 }
             }
         }
@@ -1529,6 +1563,59 @@ priv fn format_server_sock_chat_error(msg: str) -> str {
     line
 }
 
+priv fn settle_subagent_anchor(
+    mut d: RoamDaemon, anchor_id: u64, status: str, text: str, now_ms: i64
+) -> bool needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+    let result = try {
+        provide { marrow.cyto_store.SqliteStoreLayer(d.db_path, "", now_ms) } {
+            let .Ok(tx) = try marrow.cyto_runtime.SessionTableTx.open(d.harness.session) else { return false }
+            let id = marrow.cyto_core.TaskId.new(anchor_id)
+            let task = tx.snap.tasks.lookup(id) ?? return false
+            if task.state.is_terminal() { return true }
+            let outcome: marrow.cyto_core.TaskOutcome = match status {
+                "completed" => .Completed { result_json: std.json.encode(text) }
+                "cancelled" => .Aborted { forced: true, reason: text.clone() }
+                _ => .Failed { error: text.clone() }
+            }
+            task.state = .Terminal { outcome }
+            task.abort_requested = status == "cancelled"
+            task.updated_at_ms = now_ms
+            if tx.set_task(task).is_err() { return false }
+            tx.commit(mut d.harness.session, now_ms).is_ok()
+        }
+    }
+    result.ok() ?? false
+}
+
+priv fn finish_subagent(
+    mut d: RoamDaemon, sa: SubagentRunMeta, status: str, text: str, now_ms: i64
+) -> () needs { RoamNetFfi, marrow.ribo_ipc.ChordSockFfi, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+    // An explicit cancel may already have updated the row before the worker exits.
+    let cancelled = web_lookup(d.chord_store.db, "SELECT status FROM pi_subagent_rows WHERE conversation=?1", sa.conversation) == .Some("cancelled")
+    let final_status = if cancelled { "cancelled" } else { status.clone() }
+    if !settle_subagent_anchor(mut d, sa.anchor_task_id, final_status, text, now_ms) {
+        let _ = try subagents_set_status(d.chord_store.db, sa.conversation, "failed", "could not settle durable task")
+        return
+    }
+    if !subagents_complete_from_turn(d.chord_store.db, sa.conversation, sa.parent_conv, sa.name, final_status, text, now_ms) { return }
+    let bw = std.json.Writer.new()
+    bw.object { mut w =>
+        w.field_str("event", "subagents.status")
+        w.field_str("placeId", sa.place_id)
+        w.field_object("result") { mut r =>
+            r.field_bool("ok", true)
+            r.field_str("conversation", sa.conversation)
+            r.field_str("status", final_status)
+            if sa.parent_conv is .Some(parent) {
+                r.field_str("deliveredTo", parent)
+            } else {
+                r.field_null("deliveredTo")
+            }
+        }
+    }
+    broadcast_contract_update(mut d, "things", bw.finish(), .None, .Some(sa.place_id.clone()))
+}
+
 priv fn drain_active_chats(mut d: RoamDaemon, now_ms: i64) -> ()
     needs {
         RoamNetFfi,
@@ -1553,6 +1640,9 @@ priv fn drain_active_chats(mut d: RoamDaemon, now_ms: i64) -> ()
                         }
                         .Delta { event, live_json: frame } => {
                             if !job.aborted_notified {
+                                if job.req.subagent.is_some() {
+                                    continue()
+                                }
                                 if job.req.web_session {
                                     let docs = "{\"pi.live\":$frame}"
                                     let _ = try web_turn(d.chord_store.db, job.req.place_id, "{\"kind\":\"busy\"}", docs)
@@ -1578,15 +1668,19 @@ priv fn drain_active_chats(mut d: RoamDaemon, now_ms: i64) -> ()
                                         job.link_id,
                                         wrap_envelope(job.origin, .State { holds: [live_st] })
                                     )
-                                    broadcast_contract_update(mut d, "chat", live_json, .Some(job.link_id))
+                                    broadcast_contract_update(mut d, "chat", live_json, .Some(job.link_id), .Some(job.req.place_id.clone()))
                                 } else {
-                                    broadcast_contract_update(mut d, "chat", live_json, .None)
+                                    broadcast_contract_update(mut d, "chat", live_json, .None, .Some(job.req.place_id.clone()))
                                 }
                             }
                             continue()
                         }
                         .Completed { result } => {
                             finished = true
+                            if job.req.subagent is .Some(sa_meta) {
+                                finish_subagent(mut d, sa_meta, "completed", result.assistant_text, now_ms)
+                                break
+                            }
                             if !job.aborted_notified {
                                 let (actual_tid, thing_delta_json) = match try upsert_conversation_thing(
                                     mut d.chord_store,
@@ -1614,14 +1708,14 @@ priv fn drain_active_chats(mut d: RoamDaemon, now_ms: i64) -> ()
                                 }
                                 if job.req.web_session {
                                     web_finish(mut d, job.req.place_id, .None)
-                                    broadcast_contract_update(mut d, "things", thing_delta_json, .None)
+                                    broadcast_contract_update(mut d, "things", thing_delta_json, .None, .Some(job.req.place_id.clone()))
                                 } else if job.server_sock_fd >= 0 {
                                     let ans_line = format_server_sock_chat_answer(final_res)
                                     let _ = write_socket_all(job.server_sock_fd, std.bytes.of_str(ans_line).view_of(), 2000)
                                     RoamNetFfi.close(job.server_sock_fd)
                                     job.server_sock_fd = -1
-                                    broadcast_contract_update(mut d, "things", thing_delta_json.clone(), .None)
-                                    broadcast_contract_update(mut d, "chat", thing_delta_json, .None)
+                                    broadcast_contract_update(mut d, "things", thing_delta_json.clone(), .None, .Some(job.req.place_id.clone()))
+                                    broadcast_contract_update(mut d, "chat", thing_delta_json, .None, .Some(job.req.place_id.clone()))
                                 } else if job.link_id > 0u64 {
                                     let thing_st = marrow.ribo_chord.StateEntry {
                                         hold: job.hold_id,
@@ -1640,8 +1734,8 @@ priv fn drain_active_chats(mut d: RoamDaemon, now_ms: i64) -> ()
                                         job.link_id,
                                         wrap_envelope(job.origin, .State { holds: [thing_st] })
                                     )
-                                    broadcast_contract_update(mut d, "things", thing_delta_json.clone(), .Some(job.link_id))
-                                    broadcast_contract_update(mut d, "chat", thing_delta_json, .Some(job.link_id))
+                                    broadcast_contract_update(mut d, "things", thing_delta_json.clone(), .Some(job.link_id), .Some(job.req.place_id.clone()))
+                                    broadcast_contract_update(mut d, "chat", thing_delta_json, .Some(job.link_id), .Some(job.req.place_id.clone()))
                                     let res_json = encode_chat_send_result_json(final_res)
                                     send_envelope_to_link(
                                         mut d,
@@ -1658,14 +1752,18 @@ priv fn drain_active_chats(mut d: RoamDaemon, now_ms: i64) -> ()
                                         )
                                     )
                                 } else {
-                                    broadcast_contract_update(mut d, "things", thing_delta_json.clone(), .None)
-                                    broadcast_contract_update(mut d, "chat", thing_delta_json, .None)
+                                    broadcast_contract_update(mut d, "things", thing_delta_json.clone(), .None, .Some(job.req.place_id.clone()))
+                                    broadcast_contract_update(mut d, "chat", thing_delta_json, .None, .Some(job.req.place_id.clone()))
                                 }
                             }
                             break
                         }
                         .Aborted { reason } => {
                             finished = true
+                            if job.req.subagent is .Some(sa_meta) {
+                                finish_subagent(mut d, sa_meta, "cancelled", reason, now_ms)
+                                break
+                            }
                             if job.req.web_session { web_finish(mut d, job.req.place_id, .None); break }
                             if !job.aborted_notified {
                                 job.aborted_notified = true
@@ -1686,6 +1784,10 @@ priv fn drain_active_chats(mut d: RoamDaemon, now_ms: i64) -> ()
                         }
                         .Failed { error } => {
                             finished = true
+                            if job.req.subagent is .Some(sa_meta) {
+                                finish_subagent(mut d, sa_meta, "failed", error, now_ms)
+                                break
+                            }
                             if job.req.web_session { web_finish(mut d, job.req.place_id, .Some(error.clone())); break }
                             if !job.aborted_notified {
                                 if job.server_sock_fd >= 0 {
@@ -1966,7 +2068,7 @@ priv fn extract_meta_str_field(meta_json: str, field: str) -> Option<str> {
 /// background chat worker pool so interrupted turns retry and complete after `roamd` restart.
 priv fn pump_pending_durable_generations(mut d: RoamDaemon, now_ms: i64) -> ()
     needs {
-        RoamNetFfi, std.sys.Fs,
+        RoamNetFfi, std.sys.Fs, marrow.ribo_ipc.ChordSockFfi,
         marrow.cyto_sqlite.SqlSys,
         marrow.sys.PiSysFfi
     }
@@ -1989,8 +2091,12 @@ priv fn pump_pending_durable_generations(mut d: RoamDaemon, now_ms: i64) -> ()
         if t.state == .Pending && d.pending_recovery_tasks.contains(t.id.raw) {
             if t.kind is .Generation { model_id, .. } {
                 let place_id = marrow.ribo_things.DEFAULT_HOME_PLACE_ID
+                let child: Option<str> = .None
+                let principal = ""
                 let thing_id = "conv-${t.conversation_id.raw}"
                 if snap.conversations.lookup(t.conversation_id) is .Some(conv) {
+                    child = extract_meta_str_field(conv.meta_json, "subagent")
+                    principal = extract_meta_str_field(conv.meta_json, "principal") ?? ""
                     if extract_meta_str_field(conv.meta_json, "placeId") is .Some(pid) {
                         place_id = pid
                     }
@@ -2003,6 +2109,7 @@ priv fn pump_pending_durable_generations(mut d: RoamDaemon, now_ms: i64) -> ()
                 snap.entries.for_each { _, ent =>
                     if ent.conversation_id == t.conversation_id && ent.kind == "user_message" && ent.id.raw >= best_entry_id {
                         if extract_meta_str_field(ent.payload_json, "text") is .Some(txt) {
+                            principal = extract_meta_str_field(ent.payload_json, "principal") ?? principal.clone()
                             last_prompt = txt
                             best_entry_id = ent.id.raw
                         }
@@ -2011,7 +2118,13 @@ priv fn pump_pending_durable_generations(mut d: RoamDaemon, now_ms: i64) -> ()
                 if last_prompt.is_empty() {
                     last_prompt = "Continue"
                 }
-                let safe_tid = sanitize_chat_thing_id(d.chord_store, .Some(thing_id))
+                let sa: Option<SubagentRunMeta> = .None
+                if child is .Some(conv_name) {
+                    sa = subagents_run_meta(d.chord_store.db, conv_name, t.conversation_id.raw, place_id)
+                    if sa.is_none() || principal.is_empty() { return }
+                    thing_id = conv_name
+                }
+                let safe_tid: Option<str> = if sa.is_some() { .Some(thing_id) } else { sanitize_chat_thing_id(d.chord_store, .Some(thing_id)) }
                 let model_opt: Option<str> = if model_id.trim().is_empty() { .None } else { .Some(model_id.clone()) }
                 pending_reqs.push((
                     t.id.raw,
@@ -2021,9 +2134,10 @@ priv fn pump_pending_durable_generations(mut d: RoamDaemon, now_ms: i64) -> ()
                         place_id: place_id.clone(),
                         prompt: last_prompt,
                         model: model_opt,
-                        principal: "owner",
+                        principal: if principal.is_empty() { "owner" } else { principal },
+                        subagent: sa.clone(),
                         resume_task_id: .Some(t.id.raw),
-                        web_session: web_lookup(d.chord_store.db, "SELECT session FROM web_conversations WHERE session=?1 AND cid=${t.conversation_id.raw}", place_id).is_some(),
+                        web_session: sa.is_none() && web_lookup(d.chord_store.db, "SELECT session FROM web_conversations WHERE session=?1 AND cid=${t.conversation_id.raw}", place_id).is_some(),
                     }
                 ))
             }
@@ -2032,6 +2146,14 @@ priv fn pump_pending_durable_generations(mut d: RoamDaemon, now_ms: i64) -> ()
 
     for i in 0..pending_reqs.len() {
         let (task_raw, req) = pending_reqs[i].clone()
+        if req.subagent is .Some(sa) {
+            let status = web_lookup(d.chord_store.db, "SELECT status FROM pi_subagent_rows WHERE conversation=?1", sa.conversation)
+            if status == .Some("cancelled") || (try authorize_builtin_plugin(d.admission, req.principal, .LocalLoopback, req.place_id, "subagents.spawn")).is_err() {
+                finish_subagent(mut d, sa, "cancelled", "subagent cancelled or access revoked", now_ms)
+                let _ = d.pending_recovery_tasks.remove(task_raw)
+                continue
+            }
+        }
         let cwd = resolve_chat_cwd(d.chord_store, req.place_id)
         let eff_cfg = d.agent_config.clone()
         if req.web_session {
@@ -2087,7 +2209,8 @@ priv fn drain_radius_inbound(mut d: RoamDaemon, mut fx: PendingClientEffects, no
         std.sys.Net,
         std.sys.Poll,
         http.Tls,
-        http.HostLookup
+        http.HostLookup,
+        std.tasks.Tasks
     }
 {
     loop () {

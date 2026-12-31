@@ -1919,6 +1919,415 @@ pub fn docs_dispatch_json(
     fail .Invalid { message: "docs: unknown method '$method'" }
 }
 
+// ===========================================================================
+// Markdown document comments & agent document read/edit tools (SQLite WAL)
+// ===========================================================================
+
+priv fn docs_comments_init_db(db: marrow.cyto_sqlite.Db) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { DocsError }
+{
+    let ddl = "CREATE TABLE IF NOT EXISTS roam_doc_comments (
+        comment_id TEXT PRIMARY KEY,
+        doc_id TEXT NOT NULL,
+        quote TEXT NOT NULL,
+        body TEXT NOT NULL,
+        anchor_start INTEGER NOT NULL,
+        anchor_end INTEGER NOT NULL,
+        orphaned INTEGER NOT NULL DEFAULT 0,
+        author TEXT NOT NULL,
+        resolved INTEGER NOT NULL DEFAULT 0,
+        created_ms INTEGER NOT NULL,
+        resolved_ms INTEGER
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS idx_roam_doc_comments_doc ON roam_doc_comments(doc_id, created_ms);"
+    if (try db.exec(ddl)) is .Err(e) {
+        fail .Db { message: "docs comments init failed: $e" }
+    }
+    if (try marrow.ribo_things.init_agent_documents_store(db)) is .Err(e) {
+        fail .Db { message: "docs agent store init failed: $e" }
+    }
+}
+
+priv fn docs_find_unique_span(text: str, quote: str) -> Option<(i64, i64)> {
+    if quote.is_empty() { return .None }
+    let at = (try text.find(quote)).ok() ?? return .None
+    let next = at + 1u64
+    while next < text.len() && (text.byte(next) & 0xc0u8) == 0x80u8 { next += 1u64 }
+    if text[next..].contains(quote) { return .None }
+    .Some((at.to_i64(), (at + quote.len()).to_i64()))
+}
+
+priv fn docs_reanchor_comments_for_doc(db: marrow.cyto_sqlite.Db, doc_id: str, markdown: str) -> (u64, u64)
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { DocsError }
+{
+    let st = match try db.prepare("SELECT comment_id, quote FROM roam_doc_comments WHERE doc_id = ?1 AND resolved = 0;") {
+        .Ok(s) => s
+        .Err(e) => fail .Db { message: "docs reanchor select failed: $e" }
+    }
+    let _ = try st.bind_text(1, doc_id)
+    let rows: Vec<(str, str)> = []
+    while (try st.step()) is .Ok(.Row) {
+        let cid = (try st.col_text(0)).ok() ?? ""
+        let q = (try st.col_text(1)).ok() ?? ""
+        if !cid.is_empty() { rows.push((cid, q)) }
+    }
+    st.finalize()
+    let anchored: u64 = 0u64
+    let orphaned: u64 = 0u64
+    for r in rows {
+        let up = match try db.prepare("UPDATE roam_doc_comments SET anchor_start = ?2, anchor_end = ?3, orphaned = ?4 WHERE comment_id = ?1;") {
+            .Ok(s) => s
+            .Err(e) => fail .Db { message: "docs reanchor update failed: $e" }
+        }
+        let _ = try up.bind_text(1, r.0)
+        match docs_find_unique_span(markdown, r.1) {
+            .Some((s0, s1)) => {
+                let _ = try up.bind_i64(2, s0)
+                let _ = try up.bind_i64(3, s1)
+                let _ = try up.bind_i64(4, 0)
+                anchored += 1u64
+            }
+            .None => {
+                let _ = try up.bind_i64(2, -1)
+                let _ = try up.bind_i64(3, -1)
+                let _ = try up.bind_i64(4, 1)
+                orphaned += 1u64
+            }
+        }
+        let _ = try up.step()
+        up.finalize()
+    }
+    (anchored, orphaned)
+}
+
+priv fn docs_opt_expected_revision(args_json: str) -> Result<Option<i64>, str> {
+    let raw = roam_raw(args_json, "expectedRevision") ?? return .Ok(.None)
+    let trimmed = raw.trim()
+    if trimmed == "null" || trimmed.is_empty() { return .Ok(.None) }
+    let parsed: Option<i64> = try std.num.parse_i64(trimmed)
+    match parsed {
+        .Some(v) if v >= 0 => .Ok(.Some(v))
+        _ => .Err("invalid expectedRevision: expected non-negative integer")
+    }
+}
+
+priv fn docs_check_place_match(stored_ws: str, args_json: str) -> () fails { DocsError } {
+    if dj_str(args_json, "placeId") is .Some(pid) {
+        if !pid.is_empty() && pid != stored_ws {
+            fail .Forbidden { message: "document belongs to place '$stored_ws', not '$pid'" }
+        }
+    }
+    if dj_str(args_json, "workspaceId") is .Some(wid) {
+        if !wid.is_empty() && wid != stored_ws {
+            fail .Forbidden { message: "document belongs to workspace '$stored_ws', not '$wid'" }
+        }
+    }
+}
+
+pub fn docs_ext_dispatch_json(
+    db: marrow.cyto_sqlite.Db,
+    method: str,
+    args_json: str,
+    principal: str,
+    now_ms: i64
+) -> str
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { DocsError }
+{
+    docs_comments_init_db(db)?
+    if method == "docs.agent.create" {
+        let doc_id = dj_str(args_json, "docId") ?? "doc-$now_ms"
+        let req_ws = dj_str(args_json, "workspaceId")
+        let req_pl = dj_str(args_json, "placeId")
+        if req_ws is .Some(ws_v) {
+            if req_pl is .Some(pl_v) {
+                if !ws_v.is_empty() && !pl_v.is_empty() && ws_v != pl_v {
+                    fail .Forbidden { message: "workspaceId '$ws_v' disagrees with placeId '$pl_v'" }
+                }
+            }
+        }
+        let ws_id = req_ws ?? (req_pl ?? marrow.ribo_things.DEFAULT_HOME_PLACE_ID)
+        if ws_id.trim().is_empty() { fail .Invalid { message: "empty workspace" } }
+        let name = dj_str(args_json, "name") ?? fail .Invalid { message: "docs.agent.create requires 'name'" }
+        if name.trim().is_empty() || name.len() > 200u64 {
+            fail .Invalid { message: "docs.agent.create invalid name" }
+        }
+        let md = dj_str(args_json, "markdown") ?? ""
+        if md.len() > 2_097_152u64 {
+            fail .Invalid { message: "document exceeds 2 MiB limit" }
+        }
+        if (try db.begin_immediate()).is_err() {
+            fail .Db { message: "docs.agent.create begin failed" }
+        }
+        let committed = false
+        defer { if !committed { db.rollback() } }
+        let ok = web_sql(db, "INSERT INTO roam_agent_docs(doc_id,workspace_id,name,markdown,version) VALUES(?1,?2,?3,?4,1)", [doc_id.clone(), ws_id.clone(), name.clone(), md.clone()])
+        if ok && web_lookup(db, "SELECT name FROM sqlite_master WHERE type='table' AND name=?1", "rs_things").is_some() {
+            ok = web_sql(db, "INSERT INTO rs_things(id,kind,workspace_id,name,fixed,removed) VALUES(?1,?2,?3,?4,0,0)", [doc_id.clone(), WEB_DOCUMENT, ws_id.clone(), name.clone()])
+        }
+        if !ok || (try db.commit()).is_err() {
+            fail .Db { message: "docs.agent.create insert failed" }
+        }
+        committed = true
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("ok", true)
+            w.field_str("docId", doc_id)
+            w.field_str("workspaceId", ws_id)
+            w.field_str("name", name)
+            w.field_i64("version", 1)
+            w.field_u64("byteLength", md.len())
+        }
+        return w.finish()
+    }
+    if method == "docs.agent.list" {
+        let ws_id = dj_str(args_json, "workspaceId") ?? (dj_str(args_json, "placeId") ?? marrow.ribo_things.DEFAULT_HOME_PLACE_ID)
+        docs_check_place_match(ws_id, args_json)?
+        let st = match try db.prepare("SELECT doc_id, workspace_id, name, version, length(markdown) FROM roam_agent_docs WHERE workspace_id = ?1 ORDER BY name ASC;") {
+            .Ok(s) => s
+            .Err(e) => fail .Db { message: "docs.agent.list prepare failed: $e" }
+        }
+        defer st.finalize()
+        if (try st.bind_text(1, ws_id)).is_err() { fail .Db { message: "docs.agent.list bind failed" } }
+        let rows: Vec<(str, str, str, i64, i64)> = []
+        while (try st.step()) is .Ok(.Row) {
+            rows.push((
+                (try st.col_text(0)).ok() ?? "",
+                (try st.col_text(1)).ok() ?? "",
+                (try st.col_text(2)).ok() ?? "",
+                st.col_i64(3),
+                st.col_i64(4)
+            ))
+        }
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_array("docs") { mut a =>
+                for r in rows {
+                    a.object { mut o =>
+                        o.field_str("docId", r.0)
+                        o.field_str("workspaceId", r.1)
+                        o.field_str("name", r.2)
+                        o.field_i64("version", r.3)
+                        o.field_i64("length", r.4)
+                    }
+                }
+            }
+        }
+        return w.finish()
+    }
+    if method == "docs.agent.read" {
+        let doc_id = dj_str(args_json, "docId") ?? fail .Invalid { message: "docs.agent.read requires 'docId'" }
+        let st = match try db.prepare("SELECT name, markdown, version, workspace_id FROM roam_agent_docs WHERE doc_id = ?1 LIMIT 1;") {
+            .Ok(s) => s
+            .Err(e) => fail .Db { message: "docs.agent.read prepare failed: $e" }
+        }
+        defer st.finalize()
+        let _ = try st.bind_text(1, doc_id)
+        if !((try st.step()) is .Ok(.Row)) {
+            fail .Gone { message: "document not found: $doc_id" }
+        }
+        let name = (try st.col_text(0)).ok() ?? ""
+        let md = (try st.col_text(1)).ok() ?? ""
+        let ver = st.col_i64(2)
+        let stored_ws = (try st.col_text(3)).ok() ?? ""
+        docs_check_place_match(stored_ws, args_json)?
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("ok", true)
+            w.field_str("docId", doc_id)
+            w.field_str("workspaceId", stored_ws)
+            w.field_str("name", name)
+            w.field_str("markdown", md)
+            w.field_i64("version", ver)
+        }
+        return w.finish()
+    }
+    if method == "docs.agent.edit" || method == "docs.agent.write" {
+        let doc_id = dj_str(args_json, "docId") ?? fail .Invalid { message: "$method requires 'docId'" }
+        let stored_ws = web_lookup(db, "SELECT workspace_id FROM roam_agent_docs WHERE doc_id=?1", doc_id) ?? fail .Gone { message: "document not found: $doc_id" }
+        docs_check_place_match(stored_ws, args_json)?
+        let expected_rev = match docs_opt_expected_revision(args_json) {
+            .Ok(v) => v
+            .Err(m) => fail .Invalid { message: m }
+        }
+        let md = web_lookup(db, "SELECT markdown FROM roam_agent_docs WHERE doc_id=?1", doc_id) ?? fail .Gone { message: "document not found: $doc_id" }
+        let updated: Option<str> = if method == "docs.agent.edit" {
+            web_document_edit(md, args_json)
+        } else {
+            dj_str(args_json, "markdown")
+        }
+        let .Some(next_md) = updated else {
+            fail .Invalid { message: "invalid document operation or ambiguous edit" }
+        }
+        if next_md.len() > 2_097_152u64 {
+            fail .Invalid { message: "document exceeds 2 MiB limit" }
+        }
+        match expected_rev {
+            .Some(exp) => {
+                if !web_sql(db, "UPDATE roam_agent_docs SET markdown=?2, version=version+1 WHERE doc_id=?1 AND markdown=?3 AND version=?4", [doc_id.clone(), next_md.clone(), md, "$exp"])
+                    || db.changes() != 1i64 {
+                    fail .Db { message: "revision conflict: expectedRevision $exp did not match current version" }
+                }
+            }
+            .None => {
+                if !web_sql(db, "UPDATE roam_agent_docs SET markdown=?2, version=version+1 WHERE doc_id=?1 AND markdown=?3", [doc_id.clone(), next_md.clone(), md])
+                    || db.changes() != 1i64 {
+                    fail .Db { message: "could not update document" }
+                }
+            }
+        }
+        let (anchored, orphaned) = docs_reanchor_comments_for_doc(db, doc_id, next_md)?
+        let ver_s = web_lookup(db, "SELECT CAST(version AS TEXT) FROM roam_agent_docs WHERE doc_id=?1", doc_id) ?? "1"
+        let ver = (try std.num.parse_i64(ver_s)).ok() ?? 1
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("ok", true)
+            w.field_str("docId", doc_id)
+            w.field_str("workspaceId", stored_ws)
+            w.field_i64("version", ver)
+            w.field_u64("anchoredComments", anchored)
+            w.field_u64("orphanedComments", orphaned)
+        }
+        return w.finish()
+    }
+    if method == "docs.comments.add" {
+        let doc_id = dj_str(args_json, "docId") ?? fail .Invalid { message: "docs.comments.add requires 'docId'" }
+        let stored_ws = web_lookup(db, "SELECT workspace_id FROM roam_agent_docs WHERE doc_id=?1", doc_id) ?? fail .Gone { message: "document not found: $doc_id" }
+        docs_check_place_match(stored_ws, args_json)?
+        let quote = dj_str(args_json, "quote") ?? fail .Invalid { message: "docs.comments.add requires 'quote'" }
+        let body = dj_str(args_json, "body") ?? fail .Invalid { message: "docs.comments.add requires 'body'" }
+        if body.trim().is_empty() {
+            fail .Invalid { message: "comment body must be non-empty" }
+        }
+        let comment_id = dj_str(args_json, "commentId") ?? "cmt-$now_ms-${body.len()}"
+        let md = web_lookup(db, "SELECT markdown FROM roam_agent_docs WHERE doc_id=?1", doc_id) ?? fail .Gone { message: "document not found: $doc_id" }
+        let (a_start, a_end, is_orphaned): (i64, i64, i64) = match docs_find_unique_span(md, quote) {
+            .Some((s0, s1)) => (s0, s1, 0i64)
+            .None => (-1i64, -1i64, 1i64)
+        }
+        let ins = match try db.prepare("INSERT INTO roam_doc_comments(comment_id, doc_id, quote, body, anchor_start, anchor_end, orphaned, author, resolved, created_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9);") {
+            .Ok(s) => s
+            .Err(e) => fail .Db { message: "docs.comments.add prepare failed: $e" }
+        }
+        defer ins.finalize()
+        let _ = try ins.bind_text(1, comment_id)
+        let _ = try ins.bind_text(2, doc_id)
+        let _ = try ins.bind_text(3, quote)
+        let _ = try ins.bind_text(4, body)
+        let _ = try ins.bind_i64(5, a_start)
+        let _ = try ins.bind_i64(6, a_end)
+        let _ = try ins.bind_i64(7, is_orphaned)
+        let _ = try ins.bind_text(8, principal)
+        let _ = try ins.bind_i64(9, now_ms)
+        if (try ins.step()) is .Err(e) {
+            fail .Db { message: "docs.comments.add step failed: $e" }
+        }
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_bool("ok", true)
+            w.field_str("commentId", comment_id)
+            w.field_str("docId", doc_id)
+            w.field_i64("anchorStart", a_start)
+            w.field_i64("anchorEnd", a_end)
+            w.field_bool("orphaned", is_orphaned != 0)
+        }
+        return w.finish()
+    }
+    if method == "docs.comments.list" {
+        let doc_id = dj_str(args_json, "docId") ?? fail .Invalid { message: "docs.comments.list requires 'docId'" }
+        let stored_ws = web_lookup(db, "SELECT workspace_id FROM roam_agent_docs WHERE doc_id=?1", doc_id) ?? fail .Gone { message: "document not found: $doc_id" }
+        docs_check_place_match(stored_ws, args_json)?
+        let include_resolved = dj_bool(args_json, "includeResolved") ?? true
+        let sql = if include_resolved {
+            "SELECT comment_id, quote, body, anchor_start, anchor_end, orphaned, author, resolved, created_ms, COALESCE(resolved_ms, 0) FROM roam_doc_comments WHERE doc_id = ?1 ORDER BY created_ms ASC, comment_id ASC;"
+        } else {
+            "SELECT comment_id, quote, body, anchor_start, anchor_end, orphaned, author, resolved, created_ms, COALESCE(resolved_ms, 0) FROM roam_doc_comments WHERE doc_id = ?1 AND resolved = 0 ORDER BY created_ms ASC, comment_id ASC;"
+        }
+        let st = match try db.prepare(sql) {
+            .Ok(s) => s
+            .Err(e) => fail .Db { message: "docs.comments.list prepare failed: $e" }
+        }
+        defer st.finalize()
+        let _ = try st.bind_text(1, doc_id)
+        let rows: Vec<(str, str, str, i64, i64, bool, str, bool, i64, i64)> = []
+        while (try st.step()) is .Ok(.Row) {
+            rows.push((
+                (try st.col_text(0)).ok() ?? "",
+                (try st.col_text(1)).ok() ?? "",
+                (try st.col_text(2)).ok() ?? "",
+                st.col_i64(3),
+                st.col_i64(4),
+                st.col_i64(5) != 0,
+                (try st.col_text(6)).ok() ?? "",
+                st.col_i64(7) != 0,
+                st.col_i64(8),
+                st.col_i64(9)
+            ))
+        }
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            w.field_str("docId", doc_id)
+            w.field_array("comments") { mut a =>
+                for r in rows {
+                    a.object { mut o =>
+                        o.field_str("commentId", r.0)
+                        o.field_str("quote", r.1)
+                        o.field_str("body", r.2)
+                        o.field_i64("anchorStart", r.3)
+                        o.field_i64("anchorEnd", r.4)
+                        o.field_bool("orphaned", r.5)
+                        o.field_str("author", r.6)
+                        o.field_bool("resolved", r.7)
+                        o.field_i64("createdMs", r.8)
+                        if r.7 {
+                            o.field_i64("resolvedMs", r.9)
+                        } else {
+                            o.field_null("resolvedMs")
+                        }
+                    }
+                }
+            }
+        }
+        return w.finish()
+    }
+    if method == "docs.comments.resolve" {
+        let cid = dj_str(args_json, "commentId") ?? fail .Invalid { message: "docs.comments.resolve requires 'commentId'" }
+        if web_lookup(db, "SELECT d.workspace_id FROM roam_doc_comments c JOIN roam_agent_docs d ON d.doc_id = c.doc_id WHERE c.comment_id = ?1 LIMIT 1", cid) is .Some(stored_ws) {
+            docs_check_place_match(stored_ws, args_json)?
+        }
+        let resolved = dj_bool(args_json, "resolved") ?? true
+        let up = match try db.prepare("UPDATE roam_doc_comments SET resolved = ?2, resolved_ms = ?3 WHERE comment_id = ?1;") {
+            .Ok(s) => s
+            .Err(e) => fail .Db { message: "docs.comments.resolve prepare failed: $e" }
+        }
+        let _ = try up.bind_text(1, cid)
+        let _ = try up.bind_i64(2, if resolved { 1 } else { 0 })
+        if resolved {
+            let _ = try up.bind_i64(3, now_ms)
+        } else {
+            let _ = try up.bind_null(3)
+        }
+        let rc = try up.step()
+        up.finalize()
+        if rc is .Err(e) { fail .Db { message: "docs.comments.resolve step failed: $e" } }
+        if db.changes() == 0i64 {
+            fail .Gone { message: "comment not found: $cid" }
+        }
+        return "{\"ok\":true,\"commentId\":${std.json.encode(cid)},\"resolved\":$resolved}"
+    }
+    if method == "docs.comments.reanchor" {
+        let doc_id = dj_str(args_json, "docId") ?? fail .Invalid { message: "docs.comments.reanchor requires 'docId'" }
+        let stored_ws = web_lookup(db, "SELECT workspace_id FROM roam_agent_docs WHERE doc_id=?1", doc_id) ?? fail .Gone { message: "document not found: $doc_id" }
+        docs_check_place_match(stored_ws, args_json)?
+        let md = web_lookup(db, "SELECT markdown FROM roam_agent_docs WHERE doc_id=?1", doc_id) ?? fail .Gone { message: "document not found: $doc_id" }
+        let (anchored, orphaned) = docs_reanchor_comments_for_doc(db, doc_id, md)?
+        return "{\"ok\":true,\"docId\":${std.json.encode(doc_id)},\"workspaceId\":${std.json.encode(stored_ws)},\"anchored\":$anchored,\"orphaned\":$orphaned}"
+    }
+    fail .Invalid { message: "docs: unknown extended method '$method'" }
+}
+
 // A whole-document edit is a new text lineage. Followers reopen the snapshot
 // whenever a writer replaces it, without replaying stale character IDs.
 priv fn web_document_edit(markdown: str, body: str) -> Option<str> {
@@ -1951,10 +2360,30 @@ priv fn web_document_call(db: marrow.cyto_sqlite.Db, id: str, call: u64, method:
         let counts = if count == 0u64 { "[]" } else { "[$count]" }
         return web_result(call, "{\"snapshot\":{\"lineage\":\"$id-$version\",\"counter\":$version,\"clients\":1,\"text\":${std.json.encode(md)},\"ids\":{\"bunchIds\":$ids,\"signedCounts\":$counts,\"startCounterDeltas\":[],\"startCounterValues\":[]}},\"client\":1,\"taken\":0}")
     }
+    let expected_rev = match docs_opt_expected_revision(body) {
+        .Ok(v) => v
+        .Err(m) => return web_failure(call, m)
+    }
     let updated: Option<str> = if method == 0u64 { web_document_edit(md, body) }
         else if method == 3u64 { json_opt_str_field(body, "markdown") } else { .None }
     let .Some(text) = updated else { return web_failure(call, "Invalid document operation or ambiguous edit") }
-    if text.len() > 2_097_152u64 || !web_sql(db, "UPDATE roam_agent_docs SET markdown=?2,version=version+1 WHERE doc_id=?1 AND markdown=?3", [id.clone(),text,md])
-        || db.changes() != 1i64 { return web_failure(call, "Could not write document") }
+    if text.len() > 2_097_152u64 { return web_failure(call, "Could not write document") }
+    match expected_rev {
+        .Some(exp) => {
+            if !web_sql(db, "UPDATE roam_agent_docs SET markdown=?2,version=version+1 WHERE doc_id=?1 AND markdown=?3 AND version=?4", [id.clone(),text.clone(),md,"$exp"])
+                || db.changes() != 1i64 {
+                return web_failure(call, "revision conflict: expectedRevision $exp did not match current version")
+            }
+        }
+        .None => {
+            if !web_sql(db, "UPDATE roam_agent_docs SET markdown=?2,version=version+1 WHERE doc_id=?1 AND markdown=?3", [id.clone(),text.clone(),md])
+                || db.changes() != 1i64 {
+                return web_failure(call, "Could not write document")
+            }
+        }
+    }
+    if (try docs_comments_init_db(db)).is_ok() {
+        let _ = (try docs_reanchor_comments_for_doc(db, id, text)).ok()
+    }
     web_result(call, "null")
 }

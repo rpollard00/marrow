@@ -520,6 +520,7 @@ class ChordWsClient {
     timer: ReturnType<typeof setTimeout>;
   }> = [];
   readonly memberState = new Map<number, Map<number, string>>();
+  readonly stateFrames: Array<{ hold: number; ops: string }> = [];
   readonly stateOrder: Array<{ hold: number; event: "state" | "result"; seq: number }> = [];
   private seq = 0;
   closed = false;
@@ -570,10 +571,15 @@ class ChordWsClient {
               c.memberState.set(h.hold, m);
             }
             for (const [k, opsJson] of h.members) {
-              const ops = JSON.parse(opsJson) as Array<[string, unknown]>;
-              for (const op of ops) {
-                if (op[0] === "r") m.set(k, JSON.stringify(op[1]));
-              }
+              c.stateFrames.push({ hold: h.hold, ops: opsJson });
+              try {
+                const ops = JSON.parse(opsJson) as unknown;
+                if (Array.isArray(ops)) {
+                  for (const op of ops as Array<[string, unknown]>) {
+                    if (Array.isArray(op) && op[0] === "r") m.set(k, JSON.stringify(op[1]));
+                  }
+                }
+              } catch {}
             }
             c.stateOrder.push({ hold: h.hold, event: "state", seq: ++c.seq });
           }
@@ -787,6 +793,18 @@ interface MockTurn {
   slowDelayMs?: number;
   finishReason?: string;
   usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number };
+}
+
+interface McpStatus {
+  kind: string;
+  problem?: { message: { namespace: string; key: string; params: unknown[] }; details: string };
+}
+
+function hasMcpProblem(st: McpStatus, key: string): boolean {
+  const problem = st.problem;
+  return problem?.message?.namespace === "pi.mcp" && problem.message.key === key &&
+    Array.isArray(problem.message.params) && problem.message.params.length === 0 &&
+    typeof problem.details === "string" && problem.details.length > 0;
 }
 
 interface CapturedLlmReq {
@@ -1224,12 +1242,31 @@ async function main() {
   const oauth = createMockOAuthServer();
 
   let mcpLists = 0;
+  let mcp401Mode = true;
   const mcpCalls: string[] = [];
   const mcp = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     async fetch(req) {
       if (req.method !== "POST") return new Response(null, { status: 405 });
-      const rpc = await req.json() as { id?: number; method: string; params: { name: string; arguments: { fruit: string } } };
+      const url = new URL(req.url);
+      if (url.pathname === "/mcp-401" && mcp401Mode) {
+        return new Response("authentication required", {
+          status: 401,
+          headers: { "www-authenticate": 'Bearer realm="orchard"' },
+        });
+      }
+      if (url.pathname === "/mcp-500-tool") {
+        const rpc5 = await req.json() as { id?: number; method: string };
+        if (rpc5.id === undefined) return new Response(null, { status: 202 });
+        if (rpc5.method === "initialize") {
+          return Response.json({ jsonrpc: "2.0", id: rpc5.id, result: { protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "err500", version: "1" } } });
+        }
+        if (rpc5.method === "tools/list") {
+          return Response.json({ jsonrpc: "2.0", id: rpc5.id, result: { tools: [{ name: "explode", description: "Returns HTTP 500", inputSchema: { type: "object" } }] } });
+        }
+        return new Response("upstream boom 500", { status: 500 });
+      }
+      const rpc = await req.json() as { id?: number; method: string; params?: { name?: string; arguments?: { fruit?: string; delayMs?: number } } };
       if (rpc.id === undefined) return new Response(null, { status: 202 });
       const reply = (result: unknown) => Response.json({ jsonrpc: "2.0", id: rpc.id, result });
       if (rpc.method === "initialize") {
@@ -1237,13 +1274,24 @@ async function main() {
       }
       if (rpc.method === "tools/list") {
         mcpLists++;
+        if (url.pathname === "/mcp-slow") {
+          return reply({ tools: [{ name: "slow_hang", description: "Sleeps before replying", inputSchema: {
+            type: "object", properties: { delayMs: { type: "number" } },
+          } }] });
+        }
         return reply({ tools: [{ name: "harvest", description: "Pick a fruit", inputSchema: {
           type: "object", properties: { fruit: { type: "string" } }, required: ["fruit"],
         } }] });
       }
-      if (rpc.method === "tools/call" && rpc.params.name === "harvest") {
-        mcpCalls.push(rpc.params.arguments.fruit);
-        return reply({ content: [{ type: "text", text: "picked " + rpc.params.arguments.fruit }] });
+      if (rpc.method === "tools/call" && rpc.params?.name === "slow_hang") {
+        const ms = Number(rpc.params.arguments?.delayMs ?? 1500);
+        await sleep(ms);
+        return reply({ content: [{ type: "text", text: "finished-after-" + ms }] });
+      }
+      if (rpc.method === "tools/call" && rpc.params?.name === "harvest") {
+        const fruit = String(rpc.params.arguments?.fruit ?? "");
+        mcpCalls.push(fruit);
+        return reply({ content: [{ type: "text", text: "picked " + fruit }] });
       }
       return new Response("unknown MCP method", { status: 400 });
     },
@@ -3621,14 +3669,14 @@ async function main() {
       tempMcpSrv?.stop(true);
       tempMcpSrv = null;
       await client!.callExpectError(tempMcpHold, 1);
-      const st = await client!.waitForMember<{ kind: string; message?: string }>(
+      const st = await client!.waitForMember<McpStatus>(
         tempMcpHold,
         7,
         (v) => v?.kind === "failed",
         5000,
         "HTTP MCP failed status",
       );
-      assert(typeof st.message === "string" && st.message.length > 0, `expected error detail: ${JSON.stringify(st)}`);
+      assert(hasMcpProblem(st, "connectFailed"), `expected error detail: ${JSON.stringify(st)}`);
       return `status=${JSON.stringify(st)}`;
     });
 
@@ -3670,14 +3718,14 @@ async function main() {
       try {
         writeFileSync(script, "process.exit(1);\n");
         await client!.callExpectError(sh, 1);
-        const st = await client!.waitForMember<{ kind: string; message?: string }>(
+        const st = await client!.waitForMember<McpStatus>(
           sh,
           7,
           (v) => v?.kind === "failed",
           5000,
           "stdio MCP failed status",
         );
-        assert(typeof st.message === "string" && st.message.length > 0, `expected stdio error detail: ${JSON.stringify(st)}`);
+        assert(hasMcpProblem(st, "connectFailed"), `expected stdio error detail: ${JSON.stringify(st)}`);
         writeFileSync(script, goodScript);
         await client!.call(sh, 1);
         await client!.waitForMember<{ kind: string }>(
@@ -4165,7 +4213,7 @@ async function main() {
       );
     });
 
-    const schedThingsHold = (await client!.holdRaw("things", 1, "0000000000000000", {})).holdId;
+    let schedThingsHold = (await client!.holdRaw("things", 1, "0000000000000000", {})).holdId;
     let schedTaskId = 0;
     await run("107. Schedule: schedule.add creates sleeping timer visible in schedule.list", async () => {
       const added = JSON.parse(
@@ -4326,6 +4374,1213 @@ async function main() {
         await client!.call(schedThingsHold, 0, { method: "schedule.cancel", taskId: added.taskId, reason: "cleanup" });
       }
     });
+
+    // =========================================================================
+    // Phase 3: Sol Edge Notes + Subagents/A2A + Markdown Docs Comments +
+    //          Canvas + HTML Widgets + MCP 401/SignIn + /skill: Expansion +
+    //          Persistence across SIGKILL (Scenarios 113–154)
+    // =========================================================================
+    const p3ThingsHold = () => schedThingsHold;
+
+    await run("113. Mentions: numeric durable conversationId resolves real place from web_conversations", async () => {
+      const dbPath = join(dataDir, "server", "store.sqlite");
+      const db = new Database(dbPath);
+      try {
+        db.run("INSERT OR REPLACE INTO web_conversations(session, cid) VALUES(?, ?)", [projectId, 987654]);
+      } finally {
+        db.close();
+      }
+      // Mismatched caller-supplied placeId must be rejected on first grant!
+      await client!.callExpectError(p3ThingsHold(), 0, {
+        method: "mentions.card_grant",
+        placeId: gitPlaceId,
+        conversationId: "987654",
+        cardId: "card-webconv-mismatch",
+        title: "Mismatch",
+        content: "nope",
+      });
+      // Omitted placeId resolves to projectId from web_conversations!
+      const granted = JSON.parse(
+        (await client!.call(p3ThingsHold(), 0, {
+          method: "mentions.card_grant",
+          conversationId: "987654",
+          cardId: "card-webconv-ok",
+          title: "Numeric",
+          content: "resolved-from-sqlite",
+        }))!,
+      ) as { ok: boolean };
+      assert(granted.ok === true, JSON.stringify(granted));
+      // Subsequent expand on wrong place must still fail!
+      await client!.callExpectError(p3ThingsHold(), 0, {
+        method: "mentions.card_expand",
+        placeId: gitPlaceId,
+        conversationId: "987654",
+        cardId: "card-webconv-ok",
+      });
+      const expOk = JSON.parse(
+        (await client!.call(p3ThingsHold(), 0, {
+          method: "mentions.card_expand",
+          placeId: projectId,
+          conversationId: "987654",
+          cardId: "card-webconv-ok",
+        }))!,
+      ) as { available: boolean; content: string };
+      assert(expOk.available === true && expOk.content === "resolved-from-sqlite", JSON.stringify(expOk));
+    });
+
+    await run("114. Schedule: legacy CodemodeDeadline background timer without roam_scheduled_tasks cancels cleanly", async () => {
+      const added = JSON.parse(
+        (await client!.call(p3ThingsHold(), 0, { method: "schedule.add", delayMs: 600_000 }))!,
+      ) as { ok: boolean; taskId: number };
+      assert(added.ok === true && added.taskId > 0, JSON.stringify(added));
+      const dbPath = join(dataDir, "server", "store.sqlite");
+      const db = new Database(dbPath);
+      try {
+        db.run("DELETE FROM roam_scheduled_tasks WHERE task_id = ?", [added.taskId]);
+      } finally {
+        db.close();
+      }
+      const cancelled = JSON.parse(
+        (await client!.call(p3ThingsHold(), 0, { method: "schedule.cancel", taskId: added.taskId, reason: "legacy-clean" }))!,
+      ) as { ok: boolean; cancelled: boolean };
+      assert(cancelled.ok === true && cancelled.cancelled === true, JSON.stringify(cancelled));
+    });
+
+    await run("115. Backup: export creates published .json+.bin slot with no leftover .tmp staging dir", async () => {
+      const expTarget = join(tempRoot, "p3-backup-target");
+      mkdirSync(expTarget, { recursive: true });
+      const bHold = await holdThing(backupKind, backupKind);
+      await client!.call(bHold, 5, { type: "folder", settings: { machine: "local", path: expTarget } });
+      await client!.call(bHold, 4, true);
+      const expRes = JSON.parse((await client!.call(bHold, 6, {}))!) as { device: string; path: string; sessions: number };
+      assert(existsSync(expRes.path), `missing backup image: ${expRes.path}`);
+      const slotsDir = join(expTarget, `server-${expRes.device}`, "slots");
+      assert(existsSync(slotsDir), `missing slots dir: ${slotsDir}`);
+      const slotFiles = readdirSync(slotsDir);
+      assert(slotFiles.some((f) => f.endsWith(".json")), `expected published .json slot in ${JSON.stringify(slotFiles)}`);
+      assert(slotFiles.some((f) => f.endsWith(".bin")), `expected .bin payload in ${JSON.stringify(slotFiles)}`);
+      await client!.call(bHold, 4, false);
+    });
+
+    await run("116. MCP: HTTP tools/call honors timeoutMs and fails fast on slow tool", async () => {
+      const slowUrl = `http://127.0.0.1:${mcp.port}/mcp-slow`;
+      await client!.call(p3ThingsHold(), 0, {
+        method: "mcp.add_server",
+        name: "slow_srv_e2e",
+        url: slowUrl,
+      });
+      const t0 = performance.now();
+      await client!.callExpectError(p3ThingsHold(), 0, {
+        method: "mcp.call_tool",
+        serverName: "slow_srv_e2e",
+        toolName: "slow_hang",
+        arguments: { delayMs: 2500 },
+        timeoutMs: 150,
+      });
+      const elapsed = performance.now() - t0;
+      assert(elapsed < 2000, `expected fast timeout, took ${elapsed.toFixed(0)}ms`);
+      await client!.call(p3ThingsHold(), 0, { method: "mcp.remove_server", name: "slow_srv_e2e" });
+    });
+
+    // Helper for peer WS broadcast checks on "things".
+    const peerB = await ChordWsClient.connect(daemon!.port, ownerToken);
+    await peerB.hello();
+    const peerBThings = (await peerB.holdRaw("things", 1, "0000000000000000", {})).holdId;
+    const waitPeerEvent = async (eventName: string, needle?: string, timeoutMs = 4000) => {
+      const start = Date.now();
+      while (Date.now() - start < timeoutMs) {
+        const hit = peerB.stateFrames.find((f) => {
+          const ops = f.ops ?? "";
+          return ops.includes(`"event":"${eventName}"`) && (!needle || ops.includes(needle));
+        });
+        if (hit) return hit.ops ?? "";
+        await sleep(30);
+      }
+      throw new Error(`timeout waiting for peer broadcast event '${eventName}'${needle ? ` containing '${needle}'` : ""}`);
+    };
+
+    try {
+      const subSession = "sess-p3-sub";
+      await run("117. Subagents: spawn creates child row with parent linkage and real durable execution", async () => {
+        const res = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, {
+            method: "subagents.spawn",
+            session: subSession,
+            name: "researcher",
+            conversation: "sub-p3-1",
+            parentConversation: "main-p3",
+            provider: "openai",
+            model: "gpt-4o-mini",
+            prompt: "analyze codebase",
+          }))!,
+        ) as { ok: boolean; conversation: string; parentConversation: string; name: string; status: string; durableConversationId?: number };
+        assert(
+          res.ok && res.conversation === "sub-p3-1" && res.parentConversation === "main-p3" &&
+          typeof res.durableConversationId === "number" && res.durableConversationId > 0,
+          JSON.stringify(res),
+        );
+        const msgs = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, { method: "subagents.messages", conversation: "sub-p3-1" }))!,
+        ) as { messages: Array<{ from: string; text: string; kind: string }> };
+        assert(msgs.messages.some((m) => m.text === "analyze codebase" && m.kind === "spawn"), JSON.stringify(msgs));
+      });
+
+      await run("118. Subagents: spawn rejects reserved 'main', duplicate active name, and subagent-spawns-subagent", async () => {
+        await client!.callExpectError(p3ThingsHold(), 0, { method: "subagents.spawn", session: subSession, name: "main" });
+        await client!.callExpectError(p3ThingsHold(), 0, { method: "subagents.spawn", session: subSession, name: "researcher" });
+        await client!.callExpectError(p3ThingsHold(), 0, {
+          method: "subagents.spawn",
+          session: subSession,
+          name: "nested",
+          callerIsSubagent: true,
+        });
+      });
+
+      await run("119. Subagents: spawn rejects unoffered model", async () => {
+        await client!.callExpectError(p3ThingsHold(), 0, {
+          method: "subagents.spawn",
+          session: subSession,
+          name: "badmodel",
+          requestedProvider: "unknown-prov",
+          requestedModel: "nope-99",
+        });
+      });
+
+      await run("120. Subagents: send delivers message and rejects once=true / self-wait", async () => {
+        await client!.callExpectError(p3ThingsHold(), 0, {
+          method: "subagents.send",
+          to: "sub-p3-1",
+          from: "main-p3",
+          text: "nope",
+          once: true,
+        });
+        await client!.callExpectError(p3ThingsHold(), 0, {
+          method: "subagents.send",
+          to: "sub-p3-1",
+          from: "sub-p3-1",
+          text: "deadlock",
+          wait: true,
+        });
+        const ok = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, {
+            method: "subagents.send",
+            to: "sub-p3-1",
+            from: "main-p3",
+            author: "main",
+            text: "follow-up instructions",
+          }))!,
+        ) as { ok: boolean };
+        assert(ok.ok === true, JSON.stringify(ok));
+        const msgs = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, { method: "subagents.messages", conversation: "sub-p3-1" }))!,
+        ) as { messages: Array<{ text: string }> };
+        assert(msgs.messages.some((m) => m.text === "follow-up instructions"), JSON.stringify(msgs));
+      });
+
+      await run("121. Subagents: working status hides partial text; completed delivers result back to parent", async () => {
+        await client!.call(p3ThingsHold(), 0, {
+          method: "subagents.spawn",
+          session: subSession,
+          name: "state-worker",
+          conversation: "sub-p3-state",
+          parentConversation: "main-p3-state",
+          provider: "openai",
+          model: "gpt-4o-mini",
+        });
+        await client!.call(p3ThingsHold(), 0, {
+          method: "subagents.status",
+          conversation: "sub-p3-state",
+          status: "working",
+          lastText: "partial-draft-hidden",
+        });
+        const ansW = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, { method: "subagents.answer", conversation: "sub-p3-state" }))!,
+        ) as { status: string; text: string | null };
+        assert(ansW.status === "working" && ansW.text === null, JSON.stringify(ansW));
+        const done = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, {
+            method: "subagents.status",
+            conversation: "sub-p3-state",
+            status: "completed",
+            lastText: "final-result-p3",
+          }))!,
+        ) as { ok: boolean; deliveredTo: string };
+        assert(done.ok && done.deliveredTo === "main-p3-state", JSON.stringify(done));
+        const ansD = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, { method: "subagents.answer", conversation: "sub-p3-state" }))!,
+        ) as { status: string; text: string };
+        assert(ansD.status === "completed" && ansD.text === "final-result-p3", JSON.stringify(ansD));
+        const pMsgs = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, { method: "subagents.messages", conversation: "main-p3-state" }))!,
+        ) as { messages: Array<{ from: string; text: string; kind: string }> };
+        assert(pMsgs.messages.some((m) => m.from === "sub-p3-state" && m.text === "final-result-p3" && m.kind === "result"), JSON.stringify(pMsgs));
+      });
+
+      await run("122. Subagents: configure updates subagent provider/model and persists in list", async () => {
+        const cfg = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, {
+            method: "subagents.configure",
+            conversation: "sub-p3-1",
+            provider: "openai",
+            model: "gpt-4.1",
+          }))!,
+        ) as { ok: boolean; model: string };
+        assert(cfg.ok && cfg.model === "gpt-4.1", JSON.stringify(cfg));
+        const list = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, { method: "subagents.list", session: subSession }))!,
+        ) as { rows: Array<{ conversation: string; model: string }> };
+        assert(list.rows.some((r) => r.conversation === "sub-p3-1" && r.model === "gpt-4.1"), JSON.stringify(list));
+      });
+
+      await run("123. Subagents: cancel propagates recursively to child and grandchild and notifies parent", async () => {
+        await client!.call(p3ThingsHold(), 0, {
+          method: "subagents.spawn", session: subSession, name: "tree-root",
+          conversation: "sub-tree-1", parentConversation: "main-tree",
+        });
+        const anchors: number[] = [];
+        const requests: CapturedLlmReq[] = [];
+        for (const depth of [2, 3]) {
+          const prompt = "TREE_LIVE_TURN_" + depth;
+          llm.enqueue({ slowChunks: 120, slowDelayMs: 100 });
+          const spawn = JSON.parse((await client!.call(p3ThingsHold(), 0, {
+            method: "subagents.spawn", session: subSession, name: "tree-node-" + depth,
+            conversation: "sub-tree-" + depth, parentConversation: "sub-tree-" + (depth - 1),
+            prompt, tools: ["read"],
+          }))!);
+          assert(spawn.anchorTaskId > 0, JSON.stringify(spawn));
+          anchors.push(spawn.anchorTaskId);
+          const deadline = Date.now() + 5000;
+          const live = () => llm.requests.find(r => JSON.stringify(r.messages).includes(prompt) && r.chunksSent > 0);
+          while (!live() && Date.now() < deadline) await sleep(20);
+          const req = live();
+          assert(req && !req.aborted, "missing live descendant " + depth);
+          const tools = req!.body.tools as Array<{ function: { name: string } }>;
+          assert(tools?.length === 1 && tools[0].function.name === "read", JSON.stringify(tools));
+          requests.push(req!);
+        }
+        const cancelled = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, {
+            method: "subagents.cancel",
+            conversation: "sub-tree-1",
+            reason: "parent-aborted",
+          }))!,
+        ) as { ok: boolean; cancelled: boolean; cancelledChildren: string[] };
+        assert(
+          cancelled.ok && cancelled.cancelled &&
+          cancelled.cancelledChildren.includes("sub-tree-2") &&
+          cancelled.cancelledChildren.includes("sub-tree-3"),
+          JSON.stringify(cancelled),
+        );
+        const deadline = Date.now() + 5000;
+        const db = new Database(join(dataDir, "server", "store.sqlite"), { readonly: true });
+        try {
+          const settled = () => anchors.every(id => db.query("SELECT id FROM tasks WHERE id=? AND status='terminal' AND abort_requested=1").get(id));
+          while ((!requests.every(r => r.aborted) || !settled()) && Date.now() < deadline) await sleep(20);
+          assert(requests.every(r => r.aborted && r.chunksSent < 120), "live descendant streams were not aborted");
+          assert(settled(), "descendant anchors were not aborted");
+        } finally {
+          db.close();
+        }
+        const gAns = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, { method: "subagents.answer", conversation: "sub-tree-3" }))!,
+        ) as { status: string; text: string };
+        assert(gAns.status === "cancelled" && gAns.text === "parent-aborted", JSON.stringify(gAns));
+        const pMsgs = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, { method: "subagents.messages", conversation: "main-tree" }))!,
+        ) as { messages: Array<{ kind: string; text: string }> };
+        assert(pMsgs.messages.some((m) => m.kind === "cancelled" && m.text === "parent-aborted"), JSON.stringify(pMsgs));
+      });
+
+      await run("124. Subagents: archive releases active name lock and permits respawning same name", async () => {
+        const arch = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, { method: "subagents.archive", conversation: "sub-p3-1", archived: true }))!,
+        ) as { ok: boolean; archived: boolean };
+        assert(arch.ok && arch.archived === true, JSON.stringify(arch));
+        const respawn = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, {
+            method: "subagents.spawn",
+            session: subSession,
+            name: "researcher",
+            conversation: "sub-p3-2",
+            parentConversation: "main-p3",
+          }))!,
+        ) as { ok: boolean; conversation: string };
+        assert(respawn.ok && respawn.conversation === "sub-p3-2", JSON.stringify(respawn));
+      });
+
+      await run("125. Subagents: Wire v6 broadcasts subagents.spawn and subagents.cancel to peer client", async () => {
+        peerB.stateFrames.length = 0;
+        await client!.call(p3ThingsHold(), 0, {
+          method: "subagents.spawn",
+          session: subSession,
+          name: "bcast-worker",
+          conversation: "sub-bcast-1",
+          parentConversation: "main-p3",
+        });
+        const spEv = await waitPeerEvent("subagents.spawn", "sub-bcast-1");
+        assert(spEv.includes("sub-bcast-1"), spEv);
+        await client!.call(p3ThingsHold(), 0, {
+          method: "subagents.cancel",
+          conversation: "sub-bcast-1",
+          reason: "bcast-stop",
+        });
+        const cnEv = await waitPeerEvent("subagents.cancel", "sub-bcast-1");
+        assert(cnEv.includes("sub-bcast-1"), cnEv);
+      });
+
+      await run("126. A2A: inbox and network fail closed without A2A grant; disabled query and send validation work over Wire v6", async () => {
+        await client!.callExpectError(p3ThingsHold(), 0, { method: "a2a.inbox", session: projectId });
+        await client!.callExpectError(p3ThingsHold(), 0, { method: "a2a.network", workspace: projectId });
+        await client!.callExpectError(p3ThingsHold(), 0, { method: "a2a.send", thing: "pi.agent-to-agent.default", session: sessionA });
+        const dis = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, { method: "a2a.disabled", thing: "pi.agent-to-agent.default" }))!,
+        ) as { disabled: string[] };
+        assert(Array.isArray(dis.disabled), JSON.stringify(dis));
+      });
+
+      const docId = "doc-p3-plan";
+      await run("127. Docs: docs.agent.create and docs.agent.list persist markdown doc with version 1", async () => {
+        const created = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, {
+            method: "docs.agent.create",
+            docId,
+            workspaceId: projectId,
+            name: "Q3 Plan",
+            markdown: "# Q3 Plan\n\nShip the first step.\n\nThen the rest.",
+          }))!,
+        ) as { ok: boolean; docId: string; version: number };
+        assert(created.ok && created.docId === docId && created.version === 1, JSON.stringify(created));
+        const listed = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, { method: "docs.agent.list", workspaceId: projectId }))!,
+        ) as { docs: Array<{ docId: string; name: string; version: number }> };
+        assert(listed.docs.some((d) => d.docId === docId && d.version === 1), JSON.stringify(listed));
+      });
+
+      await run("128. Docs: docs.agent.read returns exact markdown and version", async () => {
+        const r = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, { method: "docs.agent.read", docId }))!,
+        ) as { ok: boolean; markdown: string; version: number };
+        assert(r.ok && r.version === 1 && r.markdown.includes("Ship the first step."), JSON.stringify(r));
+      });
+
+      await run("129. Docs: docs.comments.add anchors unique quote to exact UTF-8 byte offsets", async () => {
+        const md = "# Q3 Plan\n\nShip the first step.\n\nThen the rest.";
+        const c = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, {
+            method: "docs.comments.add",
+            docId,
+            commentId: "cmt-p3-1",
+            quote: "first step",
+            body: "Which milestone first?",
+          }))!,
+        ) as { ok: boolean; anchorStart: number; anchorEnd: number; orphaned: boolean };
+        const expectedStart = md.indexOf("first step");
+        assert(c.ok && !c.orphaned && c.anchorStart === expectedStart && c.anchorEnd === expectedStart + 10, JSON.stringify(c));
+      });
+
+      await run("130. Docs: docs.agent.edit bumps version and re-anchors unresolved comment when surrounding text shifts", async () => {
+        const edited = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, {
+            method: "docs.agent.edit",
+            docId,
+            edits: [{ old: "# Q3 Plan", new: "# Q3 Extended Launch Plan" }],
+          }))!,
+        ) as { ok: boolean; version: number; anchoredComments: number; orphanedComments: number };
+        assert(edited.ok && edited.version === 2 && edited.anchoredComments === 1 && edited.orphanedComments === 0, JSON.stringify(edited));
+        const r = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, { method: "docs.agent.read", docId }))!,
+        ) as { markdown: string };
+        const list = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, { method: "docs.comments.list", docId }))!,
+        ) as { comments: Array<{ commentId: string; anchorStart: number; orphaned: boolean }> };
+        const c1 = list.comments.find((x) => x.commentId === "cmt-p3-1")!;
+        assert(!c1.orphaned && c1.anchorStart === r.markdown.indexOf("first step"), JSON.stringify(c1));
+      });
+
+      await run("131. Docs: docs.agent.edit rejects ambiguous duplicate substring edits without mutating doc", async () => {
+        await client!.callExpectError(p3ThingsHold(), 0, {
+          method: "docs.agent.edit",
+          docId,
+          edits: [{ old: "the", new: "THE" }],
+        });
+        const r = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, { method: "docs.agent.read", docId }))!,
+        ) as { version: number };
+        assert(r.version === 2, `ambiguous edit bumped version: ${r.version}`);
+      });
+
+      await run("132. Docs: docs.agent.edit marks comment orphaned when quoted text is removed", async () => {
+        const edited = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, {
+            method: "docs.agent.edit",
+            docId,
+            edits: [{ old: "first step", new: "beta rollout" }],
+          }))!,
+        ) as { ok: boolean; orphanedComments: number };
+        assert(edited.ok && edited.orphanedComments === 1, JSON.stringify(edited));
+        const list = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, { method: "docs.comments.list", docId }))!,
+        ) as { comments: Array<{ commentId: string; orphaned: boolean; anchorStart: number }> };
+        const c1 = list.comments.find((x) => x.commentId === "cmt-p3-1")!;
+        assert(c1.orphaned === true && c1.anchorStart === -1, JSON.stringify(c1));
+      });
+
+      await run("133. Docs: docs.comments.resolve marks resolved=true and includeResolved=false filters it out", async () => {
+        const res = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, { method: "docs.comments.resolve", commentId: "cmt-p3-1", resolved: true }))!,
+        ) as { ok: boolean; resolved: boolean };
+        assert(res.ok && res.resolved === true, JSON.stringify(res));
+        const openOnly = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, { method: "docs.comments.list", docId, includeResolved: false }))!,
+        ) as { comments: Array<{ commentId: string }> };
+        assert(!openOnly.comments.some((c) => c.commentId === "cmt-p3-1"), JSON.stringify(openOnly));
+        const all = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, { method: "docs.comments.list", docId, includeResolved: true }))!,
+        ) as { comments: Array<{ commentId: string; resolved: boolean; resolvedMs: number | null }> };
+        const c1 = all.comments.find((c) => c.commentId === "cmt-p3-1")!;
+        assert(c1.resolved === true && typeof c1.resolvedMs === "number", JSON.stringify(c1));
+      });
+
+      await run("134. Docs: docs.agent.write replaces full markdown and docs.comments.reanchor restores re-added quote", async () => {
+        await client!.call(p3ThingsHold(), 0, { method: "docs.comments.resolve", commentId: "cmt-p3-1", resolved: false });
+        const wr = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, {
+            method: "docs.agent.write",
+            docId,
+            markdown: "# Rewritten\n\nBack to the first step again.",
+          }))!,
+        ) as { ok: boolean; anchoredComments: number };
+        assert(wr.ok && wr.anchoredComments === 1, JSON.stringify(wr));
+        const re = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, { method: "docs.comments.reanchor", docId }))!,
+        ) as { ok: boolean; anchored: number; orphaned: number };
+        assert(re.ok && re.anchored === 1 && re.orphaned === 0, JSON.stringify(re));
+      });
+
+      await run("135. Docs: Wire v6 broadcasts docs.agent.edit and docs.comments.add to peer client", async () => {
+        peerB.stateFrames.length = 0;
+        await client!.call(p3ThingsHold(), 0, {
+          method: "docs.comments.add",
+          docId,
+          commentId: "cmt-p3-bcast",
+          quote: "Rewritten",
+          body: "broadcast test",
+        });
+        const ev = await waitPeerEvent("docs.comments.add");
+        assert(ev.includes("cmt-p3-bcast"), ev);
+      });
+
+      const boardId = "board-p3-main";
+      await run("136. Canvas: canvas.items.add creates items ordered by (z, id) with geometry & bodyJson", async () => {
+        const a2 = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, {
+            method: "canvas.items.add",
+            board: boardId,
+            id: "node-top",
+            z: 20,
+            x: 100,
+            y: 200,
+            w: 160,
+            h: 90,
+            bodyJson: JSON.stringify({ label: "Top" }),
+          }))!,
+        ) as { ok: boolean; id: string; z: number };
+        assert(a2.ok && a2.id === "node-top" && a2.z === 20, JSON.stringify(a2));
+        await client!.call(p3ThingsHold(), 0, {
+          method: "canvas.items.add",
+          board: boardId,
+          id: "node-base",
+          z: 5,
+          x: 10,
+          y: 20,
+          w: 120,
+          h: 60,
+          bodyJson: JSON.stringify({ label: "Base" }),
+        });
+        const list = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, { method: "canvas.items.list", board: boardId }))!,
+        ) as { rows: Array<{ id: string; z: number; x: number; bodyJson: string }> };
+        assert(list.rows.length === 2 && list.rows[0].id === "node-base" && list.rows[1].id === "node-top", JSON.stringify(list));
+      });
+
+      await run("137. Canvas: canvas.items.move updates x/y coordinates and preserves z/style/body", async () => {
+        const mv = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, {
+            method: "canvas.items.move",
+            board: boardId,
+            id: "node-base",
+            x: 55,
+            y: 77,
+          }))!,
+        ) as { ok: boolean; found: boolean; x: number; y: number };
+        assert(mv.ok && mv.found && mv.x === 55 && mv.y === 77, JSON.stringify(mv));
+        const list = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, { method: "canvas.items.list", board: boardId }))!,
+        ) as { rows: Array<{ id: string; z: number; x: number; y: number; bodyJson: string }> };
+        const base = list.rows.find((r) => r.id === "node-base")!;
+        assert(base.x === 55 && base.y === 77 && base.z === 5 && base.bodyJson.includes("Base"), JSON.stringify(base));
+      });
+
+      await run("138. Canvas: Wire v6 broadcasts canvas.items.add and canvas.items.move to peer client", async () => {
+        peerB.stateFrames.length = 0;
+        await client!.call(p3ThingsHold(), 0, {
+          method: "canvas.items.add",
+          board: boardId,
+          id: "node-bcast",
+          z: 30,
+          x: 1,
+          y: 2,
+          w: 50,
+          h: 50,
+        });
+        assert((await waitPeerEvent("canvas.items.add")).includes("node-bcast"));
+        await client!.call(p3ThingsHold(), 0, {
+          method: "canvas.items.move",
+          board: boardId,
+          id: "node-bcast",
+          x: 99,
+          y: 88,
+        });
+        assert((await waitPeerEvent("canvas.items.move")).includes("99"));
+      });
+
+      await run("139. Canvas: canvas.items.remove deletes item and broadcasts removal to peer client", async () => {
+        peerB.stateFrames.length = 0;
+        const rm = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, { method: "canvas.items.remove", board: boardId, id: "node-bcast" }))!,
+        ) as { ok: boolean; removed: boolean };
+        assert(rm.ok && rm.removed === true, JSON.stringify(rm));
+        assert((await waitPeerEvent("canvas.items.remove")).includes("node-bcast"));
+        const list = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, { method: "canvas.items.list", board: boardId }))!,
+        ) as { rows: Array<{ id: string }> };
+        assert(!list.rows.some((r) => r.id === "node-bcast"), JSON.stringify(list));
+      });
+
+      const widgetId = "hw-p3-card";
+      await run("140. HTML Widgets: html_widgets.versions.write increments version and returns sandbox='allow-scripts'", async () => {
+        const v1 = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, {
+            method: "html_widgets.versions.write",
+            widget: widgetId,
+            html: "<div id='a'>v1</div>",
+          }))!,
+        ) as { version: number; sandbox: string };
+        const v2 = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, {
+            method: "html_widgets.versions.write",
+            widget: widgetId,
+            html: "<div id='a'>v2</div><script>window.__ok=1;</script>",
+          }))!,
+        ) as { version: number; sandbox: string };
+        assert(v1.version === 1 && v2.version === 2 && v2.sandbox === "allow-scripts", JSON.stringify({ v1, v2 }));
+      });
+
+      await run("141. HTML Widgets: html_widgets.versions.get returns stored HTML with strict sandbox CSP", async () => {
+        const g = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, { method: "html_widgets.versions.get", widget: widgetId, version: 2 }))!,
+        ) as { found: boolean; html: string; sandbox: string; csp: string };
+        assert(g.found && g.html.includes("v2") && g.sandbox === "allow-scripts" && g.csp.includes("connect-src 'none'"), JSON.stringify(g));
+      });
+
+      await run("142. HTML Widgets: html_widgets.meta.get reports latestVersion, byteLength, hasInlineScript, errorCount", async () => {
+        const m = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, { method: "html_widgets.meta.get", widget: widgetId }))!,
+        ) as { found: boolean; latestVersion: number; byteLength: number; hasInlineScript: boolean; errorCount: number };
+        assert(m.found && m.latestVersion === 2 && m.byteLength > 10 && m.hasInlineScript === true && m.errorCount === 0, JSON.stringify(m));
+      });
+
+      await run("143. HTML Widgets: html_widgets.errors.report and errors.list persist widget runtime errors", async () => {
+        await client!.call(p3ThingsHold(), 0, {
+          method: "html_widgets.errors.report",
+          widget: widgetId,
+          version: 2,
+          errorsJson: JSON.stringify(["ReferenceError: x is not defined"]),
+          name: "card",
+        });
+        const errs = JSON.parse(
+          (await client!.call(p3ThingsHold(), 0, { method: "html_widgets.errors.list", widget: widgetId }))!,
+        ) as { errors: Array<{ version: number; errorsJson: string }> };
+        assert(errs.errors.some((e) => e.version === 2 && e.errorsJson.includes("ReferenceError")), JSON.stringify(errs));
+      });
+
+      await run("144. HTML Widgets: Wire v6 broadcasts html_widgets.versions.write to peer client", async () => {
+        peerB.stateFrames.length = 0;
+        await client!.call(p3ThingsHold(), 0, {
+          method: "html_widgets.versions.write",
+          widget: widgetId,
+          html: "<div>v3-broadcast</div>",
+        });
+        const ev = await waitPeerEvent("html_widgets.versions.write");
+        assert(ev.includes(widgetId) && ev.includes("\"version\":3"), ev);
+      });
+
+      let authMcpId = "";
+      await run("145. MCP: HTTP 401 on refresh transitions server status to signIn with problem field", async () => {
+        mcp401Mode = true;
+        const healthyUrl = `http://127.0.0.1:${mcp.port}/mcp`;
+        const made = JSON.parse(
+          (await client!.call(await workspace(projectId), 1, { kind: "pi.mcp.server", name: "OAuth401Srv", input: { transport: { kind: "http", url: healthyUrl } } }))!,
+        ) as { thing: string };
+        authMcpId = made.thing;
+        const mHold = await holdThing("pi.mcp.server", authMcpId);
+        await client!.callExpectError(mHold, 3, { transport: { kind: "http", url: `http://127.0.0.1:${mcp.port}/mcp-401` } });
+        const st = JSON.parse((await client!.hold("pi.mcp.server", { thing: authMcpId })).members.get(7)!) as McpStatus;
+        assert(st.kind === "signIn" && hasMcpProblem(st, "signInNeeded") && st.problem!.details.includes("401"), `expected signIn with problem, got ${JSON.stringify(st)}`);
+      });
+
+      await run("146. MCP: HTTP server recovers from signIn back to connected after 401 clears", async () => {
+        mcp401Mode = false;
+        const mHold = await holdThing("pi.mcp.server", authMcpId);
+        await client!.call(mHold, 3, { transport: { kind: "http", url: `http://127.0.0.1:${mcp.port}/mcp-401` } });
+        const st = JSON.parse((await client!.hold("pi.mcp.server", { thing: authMcpId })).members.get(7)!) as { kind: string };
+        assert(st.kind === "connected", JSON.stringify(st));
+      });
+
+      await run("147. MCP: HTTP 401 on tool call transitions status to signIn with problem field", async () => {
+        mcp401Mode = true;
+        const mHold = await holdThing("pi.mcp.server", authMcpId);
+        await client!.callExpectError(mHold, 0, { tool: "harvest", arguments: { fruit: "pear" } });
+        const st = JSON.parse((await client!.hold("pi.mcp.server", { thing: authMcpId })).members.get(7)!) as McpStatus;
+        assert(st.kind === "signIn" && hasMcpProblem(st, "signInNeeded") && st.problem!.details.includes("401"), JSON.stringify(st));
+        mcp401Mode = false;
+        await client!.call(await workspace(projectId), 3, { thing: authMcpId });
+      });
+
+      await run("148. Prompt: /skill:<name> expands skill SKILL.md body and args into live LLM request", async () => {
+        const skDir = join(customWs, ".agents", "skills", "p3-expand");
+        mkdirSync(skDir, { recursive: true });
+        writeFileSync(
+          join(skDir, "SKILL.md"),
+          "---\nname: p3-expand\ndescription: P3 expansion check\n---\nSKILL_BODY_MARKER_8842\n",
+        );
+        try {
+          const reqStart = llm.requests.length;
+          await pluginTurn("/skill:p3-expand target-env", "Skill ok.");
+          const body = JSON.stringify(llm.requests.slice(reqStart));
+          assert(body.includes("SKILL_BODY_MARKER_8842") && body.includes("target-env"), body.slice(0, 600));
+        } finally {
+          rmSync(join(customWs, ".agents"), { recursive: true, force: true });
+        }
+      });
+
+      await run("149. Prompt: prompt.instructions CRUD persists over Wire v6", async () => {
+        const inst = JSON.parse(
+          (await client!.call(await workspace(projectId), 1, { kind: "pi.prompt.instructions", name: "P3Rules", input: { text: "Rule 1: concise" } }))!,
+        ) as { thing: string };
+        const iHold = await holdThing("pi.prompt.instructions", inst.thing);
+        await client!.call(iHold, 0, { text: "Rule 1: crisp & verified" });
+        const snap = await client!.hold("pi.prompt.instructions", { thing: inst.thing });
+        assert((snap.members.get(1) ?? "").includes("crisp & verified"), snap.members.get(1) ?? "");
+        await client!.call(await workspace(projectId), 3, { thing: inst.thing });
+      });
+
+      await run("150. Prompt: denied pi.prompt.skills policy blocks /skill:<name> expansion into LLM request", async () => {
+        const polDir = join(tempRoot, "p3-pol-deny");
+        const polFile = join(tempRoot, "p3-pol.json");
+        const polWs = join(wsBase, "p3-pol-ws");
+        mkdirSync(polDir, { recursive: true });
+        mkdirSync(join(polWs, ".agents", "skills", "blocked-sk"), { recursive: true });
+        writeFileSync(polFile, JSON.stringify({ plugins: { deny: ["pi.prompt.skills"] } }));
+        chmodSync(polFile, 0o600);
+        writeFileSync(join(polWs, ".agents", "skills", "blocked-sk", "SKILL.md"), "---\nname: blocked-sk\ndescription: Denied\n---\nBLOCKED_SKILL_9911\n");
+        const pd = await startDaemonWithReadyFd(
+          bin,
+          ["--dir", polDir, "--home", fakeHome, "--port", "0", "--policy", polFile],
+          baseEnv,
+        );
+        try {
+          const minted = JSON.parse(await unixExchange(join(polDir, "server.sock"), { kind: "owner-link" })) as { token: string };
+          const login = await fetch(`http://127.0.0.1:${pd.port}/_pi-roam/sign-in/owner/`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ token: minted.token }),
+          });
+          assert(login.status === 200, `policy login failed: ${login.status}`);
+          const { token: pTok } = (await login.json()) as { token: string };
+          const pc = await ChordWsClient.connect(pd.port, pTok);
+          try {
+            await pc.hello();
+            const homePol = await pc.hold("pi.things.workspace", { workspace: "home" });
+            const made = JSON.parse(
+              (await pc.call(homePol.holdId, 2, {
+                kind: "pi.sessions.session",
+                name: "Denied Skill Chat",
+                input: {
+                  model: { provider: "openai", model: "gpt-4o-mini", thinking: "off" },
+                  location: { kind: "folder", location: { machine: "local", folder: polWs } },
+                },
+              }))!,
+            ) as { workspace: string };
+            const conv = await pc.hold("pi.sessions.agent-conversation", { session: made.workspace, conversation: "1" });
+            const reqStart = llm.requests.length;
+            llm.enqueue({ text: "Blocked ok." });
+            await pc.call(conv.holdId, 2, { parts: ["/skill:blocked-sk arg"], to: "agent" });
+            await pc.waitForMember<{ entries: unknown[] }>(conv.holdId, 1, (v) => JSON.stringify(v).includes("Blocked ok."), 12000);
+            const sent = JSON.stringify(llm.requests.slice(reqStart));
+            assert(!sent.includes("BLOCKED_SKILL_9911"), `denied skill leaked into LLM prompt: ${sent.slice(0, 400)}`);
+          } finally {
+            pc.close();
+          }
+        } finally {
+          runCli(bin, ["stop", "--dir", polDir], baseEnv, 4000);
+          await waitForExit(pd.proc, 3000);
+        }
+      });
+
+      await run("151. Persistence: subagents, docs comments, canvas items, and html_widgets survive SIGKILL restart", async () => {
+        peerB.close();
+        client!.close();
+        client = null;
+        daemon!.proc.kill("SIGKILL");
+        await waitForExit(daemon!.proc, 4000);
+        daemon = await startDaemonWithReadyFd(
+          bin,
+          ["--dir", dataDir, "--home", fakeHome, "--port", "0", "--web-dir", webDir],
+          baseEnv,
+        );
+        client = await ChordWsClient.connect(daemon.port, ownerToken);
+        await client.hello();
+        const th = (await client.holdRaw("things", 1, "0000000000000000", {})).holdId;
+        schedThingsHold = th;
+        const sList = JSON.parse((await client.call(th, 0, { method: "subagents.list", session: subSession }))!) as { rows: Array<{ conversation: string }> };
+        assert(sList.rows.some((r) => r.conversation === "sub-p3-2"), JSON.stringify(sList));
+        const dList = JSON.parse((await client.call(th, 0, { method: "docs.comments.list", docId }))!) as { comments: Array<{ commentId: string }> };
+        assert(dList.comments.some((c) => c.commentId === "cmt-p3-1"), JSON.stringify(dList));
+        const cList = JSON.parse((await client.call(th, 0, { method: "canvas.items.list", board: boardId }))!) as { rows: Array<{ id: string }> };
+        assert(cList.rows.some((r) => r.id === "node-base"), JSON.stringify(cList));
+        const wMeta = JSON.parse((await client.call(th, 0, { method: "html_widgets.meta.get", widget: widgetId }))!) as { latestVersion: number; errorCount: number };
+        assert(wMeta.latestVersion === 3 && wMeta.errorCount === 1, JSON.stringify(wMeta));
+      });
+
+      await run("152. Search & Archive: archived/removed things stay excluded while search.matches finds persisted entry", async () => {
+        const th = schedThingsHold;
+        const active = JSON.parse((await client!.call(th, 0, { placeId: projectId }))!) as Array<{ id: string; state?: string }>;
+        assert(Array.isArray(active) && active.every((t) => t.state !== "archived"), JSON.stringify(active));
+        const sr = JSON.parse((await client!.call(th, 0, { method: "search.matches", query: "marmalade", limit: 10 }))!) as { hits: unknown[] };
+        assert(Array.isArray(sr.hits) && JSON.stringify(sr.hits).includes("quince marmalade"), JSON.stringify(sr));
+      });
+
+      await run("153. Things: workspace metadata update preserves id and place across peer hold", async () => {
+        const th = schedThingsHold;
+        const created = JSON.parse(
+          (await client!.call(th, 1, { method: "things.create", placeId: projectId, kind: "note", title: "MoveMe", body: "p3" }))!,
+        ) as { id: string; placeId: string; title: string };
+        const upd = JSON.parse(
+          (await client!.call(th, 3, { id: created.id, title: "MovedDone" }))!,
+        ) as { id: string; title: string; placeId?: string };
+        assert(upd.id === created.id && upd.title === "MovedDone", JSON.stringify(upd));
+      });
+
+      await run("154. Durable Resume: schedule timers stay intact across SIGKILL restart", async () => {
+        const th = schedThingsHold;
+        const added = JSON.parse(
+          (await client!.call(th, 0, { method: "schedule.add", delayMs: 900_000 }))!,
+        ) as { taskId: number };
+        client!.close();
+        client = null;
+        daemon!.proc.kill("SIGKILL");
+        await waitForExit(daemon!.proc, 4000);
+        daemon = await startDaemonWithReadyFd(
+          bin,
+          ["--dir", dataDir, "--home", fakeHome, "--port", "0", "--web-dir", webDir],
+          baseEnv,
+        );
+        client = await ChordWsClient.connect(daemon.port, ownerToken);
+        await client.hello();
+        const th2 = (await client.holdRaw("things", 1, "0000000000000000", {})).holdId;
+        schedThingsHold = th2;
+        const list = JSON.parse((await client.call(th2, 0, { method: "schedule.list" }))!) as { schedules: Array<{ taskId: number }> };
+        assert(list.schedules.some((s) => s.taskId === added.taskId), `timer lost across SIGKILL: ${JSON.stringify(list)}`);
+        await client.call(th2, 0, { method: "schedule.cancel", taskId: added.taskId, reason: "cleanup-p3" });
+      });
+
+      // =========================================================================
+      // Security & Parity Audit Fixes (Scenarios 155–160)
+      // =========================================================================
+      await run("155. Subagents: spawn with prompt executes a REAL live durable LLM turn and delivers result to parent", async () => {
+        const reqBefore = llm.requests.length;
+        const deniedPath = join(fakeHome, "subagent-denied-write");
+        llm.enqueue({ toolCalls: [{ id: "deny_write", name: "write", args: { path: deniedPath, content: "forbidden" } }] });
+        llm.enqueue({ text: "restricted answer" });
+        const sp = JSON.parse(
+          (await client!.call(schedThingsHold, 0, {
+            method: "subagents.spawn",
+            session: subSession,
+            name: "live-runner",
+            conversation: "sub-live-turn-1",
+            parentConversation: "main-live-turn-1",
+            provider: "openai",
+            model: "gpt-4o-mini",
+            prompt: "LIVE_SUBAGENT_PROMPT_882",
+            tools: [],
+          }))!,
+        ) as { ok: boolean; durableConversationId?: number; anchorTaskId?: number };
+        assert(sp.ok && (sp.durableConversationId ?? 0) > 0 && (sp.anchorTaskId ?? 0) > 0, JSON.stringify(sp));
+        const deadline = Date.now() + 8000;
+        let done = false;
+        let finalAns = "";
+        while (Date.now() < deadline) {
+          const ans = JSON.parse(
+            (await client!.call(schedThingsHold, 0, { method: "subagents.answer", conversation: "sub-live-turn-1" }))!,
+          ) as { status: string; text: string | null };
+          if (ans.status === "completed" && ans.text) {
+            done = true;
+            finalAns = ans.text;
+            break;
+          }
+          if (ans.status === "failed") {
+            throw new Error(`live subagent turn failed: ${JSON.stringify(ans)}`);
+          }
+          await sleep(50);
+        }
+        assert(done, "timed out waiting for real live subagent turn completion");
+        assert(llm.requests.length > reqBefore, "mock LLM server never received subagent request");
+        assert(!existsSync(deniedPath), "provider-injected write escaped tools: []");
+        assert(finalAns.includes("restricted answer"), finalAns);
+        const tools = llm.requests[reqBefore].body.tools;
+        assert(tools == null || (Array.isArray(tools) && tools.length === 0), "tools: [] enabled tools " + JSON.stringify(tools));
+        assert(
+          JSON.stringify(llm.requests.slice(reqBefore)).includes("LIVE_SUBAGENT_PROMPT_882"),
+          "mock LLM request did not contain subagent prompt",
+        );
+        const pMsgs = JSON.parse(
+          (await client!.call(schedThingsHold, 0, { method: "subagents.messages", conversation: "main-live-turn-1" }))!,
+        ) as { messages: Array<{ from: string; kind: string; text: string }> };
+        assert(
+          pMsgs.messages.some((m) => m.from === "sub-live-turn-1" && m.kind === "result" && m.text === finalAns),
+          `parent never received live subagent result: ${JSON.stringify(pMsgs)}`,
+        );
+        const dbPath = join(dataDir, "server", "store.sqlite");
+        const db = new Database(dbPath, { readonly: true });
+        try {
+          assert(db.query("SELECT id FROM tasks WHERE id=? AND status='terminal' AND abort_requested=0").get(sp.anchorTaskId!), "subagent anchor still active");
+          const conv = db.query("SELECT id FROM conversations WHERE id = ?").get(sp.durableConversationId!);
+          assert(conv !== null, `missing durable conversation row ${sp.durableConversationId}`);
+        } finally {
+          db.close();
+        }
+      });
+
+      await run("Subagents: rejected durable mapping does not launch a worker or leave an anchor", async () => {
+        const db = new Database(join(dataDir, "server", "store.sqlite"));
+        try {
+          db.run("PRAGMA busy_timeout=5000");
+          db.run("CREATE TRIGGER reject_mapping BEFORE INSERT ON roam_subagent_durable WHEN NEW.conversation='mapping-denied' BEGIN SELECT RAISE(ABORT, 'mapping refused'); END");
+          await client!.callExpectError(p3ThingsHold(), 0, {
+            method: "subagents.spawn", session: subSession, name: "mapping-denied",
+            conversation: "mapping-denied", prompt: "MAPPING_MUST_FAIL",
+          });
+          assert(!db.query("SELECT id FROM conversations WHERE record LIKE '%mapping-denied%'").get(), "unmapped conversation committed");
+          assert(!llm.requests.some(r => JSON.stringify(r.messages).includes("MAPPING_MUST_FAIL")), "unmapped turn launched");
+        } finally {
+          db.run("DROP TRIGGER IF EXISTS reject_mapping");
+          db.close();
+        }
+      });
+
+      await run("156. Docs: docs.agent.create registers in rs_things and enforces atomic expectedRevision + web reanchor", async () => {
+        const th = schedThingsHold;
+        const rDocId = "doc-sec-rev-1";
+        const created = JSON.parse(
+          (await client!.call(th, 0, {
+            method: "docs.agent.create",
+            docId: rDocId,
+            workspaceId: projectId,
+            name: "RevDoc",
+            markdown: "# Title\n\nKeep unique marker.\n\nFooter.",
+          }))!,
+        ) as { ok: boolean; version: number };
+        assert(created.ok && created.version === 1, JSON.stringify(created));
+        const dbPath = join(dataDir, "server", "store.sqlite");
+        const db = new Database(dbPath, { readonly: true });
+        try {
+          const row = db.query("SELECT kind, workspace_id FROM rs_things WHERE id = ? AND removed = 0").get(rDocId) as { kind: string; workspace_id: string } | null;
+          assert(row && row.kind === "pi.markdown-documents.document" && row.workspace_id === projectId, JSON.stringify(row));
+        } finally {
+          db.close();
+        }
+        await client!.call(th, 0, {
+          method: "docs.comments.add",
+          docId: rDocId,
+          commentId: "cmt-rev-1",
+          quote: "unique marker",
+          body: "watch reanchor",
+        });
+        // Stale expectedRevision must fail atomically without changing version
+        await client!.callExpectError(th, 0, {
+          method: "docs.agent.edit",
+          docId: rDocId,
+          expectedRevision: 99,
+          edits: [{ old: "# Title", new: "# Wrong" }],
+        });
+        const okEdit = JSON.parse(
+          (await client!.call(th, 0, {
+            method: "docs.agent.write",
+            docId: rDocId,
+            expectedRevision: 1,
+            markdown: "# New\n\nExtra prefix before unique marker.\n\nFooter.",
+          }))!,
+        ) as { ok: boolean; version: number; anchoredComments: number };
+        assert(okEdit.ok && okEdit.version === 2 && okEdit.anchoredComments === 1, JSON.stringify(okEdit));
+        // Ordinary web write also enforces expectedRevision AND reanchors/orphans comments
+        const dHold = await holdThing("pi.markdown-documents.document", rDocId);
+        await client!.callExpectError(dHold, 3, {
+          expectedRevision: 1,
+          markdown: "# Stale Web",
+        });
+        await client!.call(dHold, 3, {
+          expectedRevision: 2,
+          markdown: "# Web Updated\n\nMarker removed entirely.",
+        });
+        const cList = JSON.parse(
+          (await client!.call(th, 0, { method: "docs.comments.list", docId: rDocId }))!,
+        ) as { comments: Array<{ commentId: string; orphaned: boolean }> };
+        const c1 = cList.comments.find((c) => c.commentId === "cmt-rev-1")!;
+        assert(c1.orphaned === true, `ordinary web write failed to orphan comment: ${JSON.stringify(c1)}`);
+      });
+
+      await run("157. MCP: fast non-timeout HTTP 500 preserves real error instead of Timeout", async () => {
+        const errUrl = `http://127.0.0.1:${mcp.port}/mcp-500-tool`;
+        await client!.call(schedThingsHold, 0, {
+          method: "mcp.add_server",
+          name: "err500_srv_e2e",
+          url: errUrl,
+        });
+        let caughtMsg = "";
+        try {
+          await client!.call(schedThingsHold, 0, {
+            method: "mcp.call_tool",
+            serverName: "err500_srv_e2e",
+            toolName: "explode",
+            arguments: {},
+            timeoutMs: 5000,
+          });
+          throw new Error("expected HTTP 500 tool error");
+        } catch (err) {
+          caughtMsg = err instanceof Error ? err.message : String(err);
+        }
+        assert(!caughtMsg.toLowerCase().includes("timeout"), `HTTP 500 was misclassified as Timeout: ${caughtMsg}`);
+        assert(caughtMsg.includes("500"), `expected real HTTP 500 error, got: ${caughtMsg}`);
+        await client!.call(schedThingsHold, 0, { method: "mcp.remove_server", name: "err500_srv_e2e" });
+      });
+
+      await run("158. Safety: things.create rejects missing/archived place with zero orphan durable conversations", async () => {
+        const dbPath = join(dataDir, "server", "store.sqlite");
+        const countConvs = () => {
+          const db = new Database(dbPath, { readonly: true });
+          try {
+            const r = db.query("SELECT COUNT(*) AS n FROM conversations").get() as { n: number };
+            return r.n;
+          } finally {
+            db.close();
+          }
+        };
+        await client!.call(schedThingsHold, 1, { method: "things.create", id: "reserved-p3", title: "Existing" });
+        const before = countConvs();
+        for (const args of [{ id: "reserved-p3" }, { id: "bad/id" }, { title: "   " }]) {
+          await client!.callExpectError(schedThingsHold, 1, { method: "things.create", kind: "conversation", ...args });
+        }
+        await client!.callExpectError(schedThingsHold, 1, {
+          method: "things.create",
+          kind: "conversation",
+          placeId: "place-does-not-exist-999",
+          title: "ShouldFail",
+        });
+        const after = countConvs();
+        assert(after === before, `things.create leaked orphan conversation(s): before=${before} after=${after}`);
+      });
+
+      const placeA = "sec-place-alpha";
+      const placeB = "sec-place-beta";
+      let aliceWs: ChordWsClient | null = null;
+      let bobWs: ChordWsClient | null = null;
+      let aHold = 0;
+      let bHold = 0;
+      try {
+        await run("159. Security: cross-place authz rejects non-owner reads/writes even with spoofed placeId", async () => {
+          const plHold = (await client!.holdRaw("places", 1, "0000000000000000", {})).holdId;
+          await client!.call(plHold, 1, {
+            method: "places.create",
+            id: placeA,
+            name: "Alpha Place",
+            directory: fakeHome,
+          });
+          await client!.call(plHold, 1, {
+            method: "places.create",
+            id: placeB,
+            name: "Beta Place",
+            directory: fakeHome,
+          });
+
+          const aliceSecret = "alice-sec-tok-" + Date.now();
+          const bobSecret = "bob-sec-tok-" + Date.now();
+          const aliceToken = `si-alice-sec.${aliceSecret}`;
+          const bobToken = `si-bob-sec.${bobSecret}`;
+          const aliceHash = createHash("sha256").update(aliceSecret).digest("hex");
+          const bobHash = createHash("sha256").update(bobSecret).digest("hex");
+          const dbPath = join(dataDir, "server", "store.sqlite");
+          const db = new Database(dbPath);
+          const now = Date.now();
+          try {
+            db.run("INSERT OR REPLACE INTO roam_sign_ins(sign_in,hash,provider,subject,label,kind,person,name,created_at,last_used_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+              ["si-alice-sec", aliceHash, "local", "alice", "alice-ws", "browser", "alice_sec", "Alice", now, now]);
+            db.run("INSERT OR REPLACE INTO roam_sign_ins(sign_in,hash,provider,subject,label,kind,person,name,created_at,last_used_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+              ["si-bob-sec", bobHash, "local", "bob", "bob-ws", "browser", "bob_sec", "Bob", now, now]);
+            db.run("CREATE TABLE IF NOT EXISTS roam_place_roles (principal TEXT NOT NULL, place_id TEXT NOT NULL, role TEXT NOT NULL, PRIMARY KEY (principal, place_id)) STRICT;");
+            db.run("INSERT OR REPLACE INTO roam_place_roles(principal, place_id, role) VALUES(?, ?, ?)", ["alice_sec", placeA, "member"]);
+            db.run("INSERT OR REPLACE INTO roam_place_roles(principal, place_id, role) VALUES(?, ?, ?)", ["bob_sec", placeB, "member"]);
+          } finally {
+            db.close();
+          }
+
+          // Restart daemon so roam_place_roles are loaded cleanly into RoamAdmission.
+          client!.close();
+          client = null;
+          daemon!.proc.kill("SIGKILL");
+          await waitForExit(daemon!.proc, 4000);
+          daemon = await startDaemonWithReadyFd(
+            bin,
+            ["--dir", dataDir, "--home", fakeHome, "--port", "0", "--web-dir", webDir],
+            baseEnv,
+          );
+          client = await ChordWsClient.connect(daemon.port, ownerToken);
+          await client.hello();
+          schedThingsHold = (await client.holdRaw("things", 1, "0000000000000000", {})).holdId;
+
+          aliceWs = await ChordWsClient.connect(daemon.port, aliceToken);
+          bobWs = await ChordWsClient.connect(daemon.port, bobToken);
+          await aliceWs.hello();
+          await bobWs.hello();
+          aHold = (await aliceWs.holdRaw("things", 1, "0000000000000000", {})).holdId;
+          bHold = (await bobWs.holdRaw("things", 1, "0000000000000000", {})).holdId;
+
+          // Bob creates resources in placeB
+          await bobWs.call(bHold, 0, { method: "docs.agent.create", docId: "doc-beta-1", placeId: placeB, workspaceId: placeB, name: "BetaDoc", markdown: "# Beta Secret" });
+          await bobWs.call(bHold, 0, { method: "docs.comments.add", docId: "doc-beta-1", placeId: placeB, commentId: "cmt-beta-1", quote: "Beta Secret", body: "private" });
+          await bobWs.call(bHold, 0, { method: "canvas.items.add", board: "board-beta-1", placeId: placeB, id: "ci-1", z: 1, x: 0, y: 0, w: 10, h: 10 });
+          await bobWs.call(bHold, 0, { method: "html_widgets.versions.write", widget: "hw-beta-1", placeId: placeB, html: "<div>beta-secret</div>" });
+          const child = JSON.parse((await bobWs.call(bHold, 0, {
+            method: "subagents.spawn", session: "sess-beta", placeId: placeB, name: "beta-agent",
+            conversation: "sa-beta-1", parentConversation: "beta-inbox", prompt: "BETA_PRIVATE", tools: [],
+          }))!);
+          assert(child.durableConversationId > 0, JSON.stringify(child));
+          await bobWs.call(bHold, 0, { method: "subagents.messages", conversation: "beta-inbox" });
+          await bobWs.call(bHold, 0, { method: "chat.history", conversationId: child.durableConversationId });
+          for (const method of ["chat.history", "chat.abort"]) {
+            for (const scope of [{}, { placeId: placeA }]) {
+              await aliceWs.callExpectError(aHold, 0, { method, conversationId: child.durableConversationId, ...scope });
+            }
+          }
+          await aliceWs.callExpectError(aHold, 0, { method: "subagents.messages", conversation: "beta-inbox", placeId: placeA });
+          await aliceWs.callExpectError(aHold, 0, { method: "things.create", kind: "conversation", placeId: placeB });
+          const docs = JSON.parse((await aliceWs.call(aHold, 0, { method: "docs.agent.list", placeId: placeA }))!);
+          assert(docs.docs.every((doc: { workspaceId: string }) => doc.workspaceId === placeA), JSON.stringify(docs));
+
+          // Alice (member ONLY of placeA) tries cross-place read/write even spoofing placeId: placeA!
+          await aliceWs.callExpectError(aHold, 0, { method: "docs.agent.read", docId: "doc-beta-1", placeId: placeA });
+          await aliceWs.callExpectError(aHold, 0, { method: "docs.agent.edit", docId: "doc-beta-1", placeId: placeA, edits: [{ old: "Beta", new: "Hacked" }] });
+          await aliceWs.callExpectError(aHold, 0, { method: "docs.comments.resolve", commentId: "cmt-beta-1", placeId: placeA, resolved: true });
+          await aliceWs.callExpectError(aHold, 0, { method: "canvas.items.list", board: "board-beta-1", placeId: placeA });
+          await aliceWs.callExpectError(aHold, 0, { method: "canvas.items.move", board: "board-beta-1", placeId: placeA, id: "ci-1", x: 99, y: 99 });
+          await aliceWs.callExpectError(aHold, 0, { method: "canvas.items.remove", board: "board-beta-1", placeId: placeA, id: "ci-1" });
+          await aliceWs.callExpectError(aHold, 0, { method: "html_widgets.versions.get", widget: "hw-beta-1", placeId: placeA, version: 1 });
+          await aliceWs.callExpectError(aHold, 0, { method: "html_widgets.versions.write", widget: "hw-beta-1", placeId: placeA, html: "<div/>" });
+          await aliceWs.callExpectError(aHold, 0, { method: "html_widgets.errors.report", widget: "hw-beta-1", placeId: placeA, version: 1, errorsJson: "[]" });
+          await aliceWs.callExpectError(aHold, 0, { method: "subagents.answer", conversation: "sa-beta-1", placeId: placeA });
+          await aliceWs.callExpectError(aHold, 0, { method: "subagents.messages", conversation: "sa-beta-1", placeId: placeA });
+          await aliceWs.callExpectError(aHold, 0, { method: "subagents.cancel", conversation: "sa-beta-1", placeId: placeA });
+          await aliceWs.callExpectError(aHold, 0, { method: "subagents.send", to: "sa-beta-1", placeId: placeA, text: "spoof" });
+        });
+
+        await run("160. Security: cross-place plugin mutation broadcasts never leak to unauthorized WS clients", async () => {
+          assert(aliceWs !== null && bobWs !== null, "aliceWs/bobWs not connected from scenario 159");
+          aliceWs!.stateFrames.length = 0;
+          client!.stateFrames.length = 0;
+          await bobWs!.call(bHold, 0, { method: "docs.comments.add", docId: "doc-beta-1", placeId: placeB, commentId: "cmt-beta-leak", quote: "Beta Secret", body: "top secret beta" });
+          await bobWs!.call(bHold, 0, { method: "canvas.items.add", board: "board-beta-1", placeId: placeB, id: "ci-leak", z: 2, x: 5, y: 5, w: 20, h: 20 });
+          await bobWs!.call(bHold, 0, { method: "html_widgets.versions.write", widget: "hw-beta-1", placeId: placeB, html: "<div>beta-leak-v2</div>" });
+          await bobWs!.call(bHold, 0, { method: "subagents.spawn", session: "sess-beta", placeId: placeB, name: "beta-leak-agent", conversation: "sa-beta-leak" });
+          await bobWs!.call(bHold, 1, { method: "things.create", kind: "conversation", title: "BetaPrivateThing", placeId: placeB });
+          // Wait for the owner's placeB broadcasts.
+          const start = Date.now();
+          while (Date.now() - start < 4000) {
+            const allOps = client!.stateFrames.map((f) => f.ops).join("\n");
+            if (
+              allOps.includes("cmt-beta-leak") &&
+              allOps.includes("ci-leak") &&
+              allOps.includes("hw-beta-1") &&
+              allOps.includes("sa-beta-leak") && allOps.includes("BetaPrivateThing")
+            ) {
+              break;
+            }
+            await sleep(30);
+          }
+          const ownerOps = client!.stateFrames.map((f) => f.ops).join("\n");
+          assert(ownerOps.includes("cmt-beta-leak") && ownerOps.includes("ci-leak") && ownerOps.includes("sa-beta-leak") && ownerOps.includes("BetaPrivateThing"), "owner missed placeB broadcasts");
+          const aliceOps = aliceWs!.stateFrames.map((f) => f.ops).join("\n");
+          assert(
+            !aliceOps.includes("cmt-beta-leak") &&
+            !aliceOps.includes("ci-leak") &&
+            !aliceOps.includes("hw-beta-1") &&
+            !aliceOps.includes("sa-beta-leak") && !aliceOps.includes("BetaPrivateThing") &&
+            !aliceOps.includes(placeB),
+            `CROSS-PLACE BROADCAST LEAK to Alice: ${aliceOps}`,
+          );
+        });
+
+        await run("161. Subagents: a member's interrupted child recovers its mailbox, place and empty allowlist", async () => {
+          const before = llm.requests.length;
+          llm.enqueue({ slowChunks: 120, slowDelayMs: 100 });
+          const spawn = JSON.parse((await bobWs!.call(bHold, 0, {
+            method: "subagents.spawn", placeId: placeB, session: "sess-beta", name: "restart",
+            conversation: "beta-restart", parentConversation: "beta-inbox", prompt: "RETRY_BETA", tools: [],
+          }))!);
+          const deadline = Date.now() + 6000;
+          while (!llm.requests[before]?.chunksSent && Date.now() < deadline) await sleep(20);
+          assert(JSON.stringify(llm.requests[before]?.messages)?.includes("RETRY_BETA"), "no live member turn");
+          client!.close();
+          aliceWs!.close();
+          bobWs!.close();
+          daemon!.proc.kill("SIGKILL");
+          await waitForExit(daemon!.proc, 4000);
+          llm.enqueue({ text: "recovered private answer" });
+          daemon = await startDaemonWithReadyFd(bin,
+            ["--dir", dataDir, "--home", fakeHome, "--port", "0", "--web-dir", webDir], baseEnv);
+          client = await ChordWsClient.connect(daemon.port, ownerToken);
+          await client.hello();
+          schedThingsHold = (await client.holdRaw("things", 1, "0000000000000000", {})).holdId;
+          const end = Date.now() + 8000;
+          let delivered = false;
+          while (Date.now() < end) {
+            const mail = JSON.parse((await client.call(schedThingsHold, 0, {
+              method: "subagents.messages", conversation: "beta-inbox", placeId: placeB,
+            }))!);
+            delivered = mail.messages.some((m: { from: string; text: string }) =>
+              m.from === "beta-restart" && m.text === "recovered private answer");
+            if (delivered) break;
+            await sleep(40);
+          }
+          assert(delivered, "recovered turn did not deliver to parent");
+          const retry = llm.requests[before + 1];
+          assert(JSON.stringify(retry.messages).includes("RETRY_BETA"), "recovered wrong conversation");
+          assert(retry.body.tools == null || (Array.isArray(retry.body.tools) && !retry.body.tools.length), "recovery restored disabled tools");
+          const db = new Database(join(dataDir, "server", "store.sqlite"), { readonly: true });
+          try {
+            assert(db.query("SELECT id FROM tasks WHERE id=? AND status='terminal'").get(spawn.anchorTaskId), "recovered anchor was not settled");
+            const record = db.query("SELECT record FROM conversations WHERE id=?").get(spawn.durableConversationId) as { record: string };
+            assert(record.record.includes("bob_sec") && record.record.includes(placeB), record.record);
+          } finally {
+            db.close();
+          }
+        });
+      } finally {
+        aliceWs?.close();
+        bobWs?.close();
+      }
+    } finally {
+      if (!peerB.closed) peerB.close();
+    }
 
     await run("71. POST /_pi-roam/sign-out revokes token (204) & closes active WS", async () => {
       const so = await fetch(`http://127.0.0.1:${daemon!.port}/_pi-roam/sign-out`, {

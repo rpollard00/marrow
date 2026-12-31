@@ -367,7 +367,8 @@ pub fn dispatch_http_request(
         http.HostLookup,
         RoamNetFfi,
         marrow.cyto_sqlite.SqlSys,
-        marrow.sys.PiSysFfi
+        marrow.sys.PiSysFfi,
+        std.tasks.Tasks
     }
 {
     if req.path == "/_pi-roam/prefs/ui" && (req.method == "GET" || req.method == "POST") {
@@ -922,6 +923,7 @@ pub fn ChordSession.new(
 pub struct ContractBroadcast {
     pub contract_type: str
     pub ops_json: str
+    pub place_id: Option<str> = .None
 }
 
 @derive(Eq, Show)
@@ -939,8 +941,10 @@ pub struct ChordDispatchOutput {
     pub replies: Vec<marrow.ribo_chord.WireEnvelope> = []
     pub broadcasts: Vec<ContractBroadcast> = []
     pub start_chat: Option<PendingChatLaunch> = .None
+    pub spawn_subagent: Option<PendingChatLaunch> = .None
     pub abort_call_id: Option<u64> = .None
     pub abort_conversation_id: Option<u64> = .None
+    pub cancel_subagent_ids: Vec<u64> = []
     pub cancel_thread_ids: Vec<str> = []
     pub replay_widgets_to_holder: bool = false
 }
@@ -1143,7 +1147,8 @@ priv fn run_plugin_with_sqlite(
         std.sys.Net,
         std.sys.Poll,
         http.Tls,
-        http.HostLookup
+        http.HostLookup,
+        std.tasks.Tasks
     }
     fails { marrow.cyto_store.StoreError }
 {
@@ -1190,10 +1195,106 @@ priv fn parse_thing_kind_opt(s_opt: Option<str>) -> marrow.ribo_things.ThingKind
     }
 }
 
-priv fn allocate_conversation_for_thing(
+priv fn stored_chat_meta(db: marrow.cyto_sqlite.Db, cid: u64) -> Option<str>
+    needs { marrow.cyto_sqlite.SqlSys }
+{
+    let raw = web_lookup(db, "SELECT record FROM conversations WHERE id=?1", "$cid") ?? return .None
+    let record = (try std.json.decode<marrow.cyto_core.ConversationRecord>(raw)).ok() ?? return .None
+    .Some(record.meta_json)
+}
+
+priv fn can_access_chat(
+    db: marrow.cyto_sqlite.Db, cid: u64, sess: ChordSession,
+    admission: marrow.ribo_things.RoamAdmission, action: marrow.ribo_things.RoamAction,
+    requested: Option<str>
+) -> bool needs { marrow.cyto_sqlite.SqlSys } {
+    let meta = stored_chat_meta(db, cid) ?? return false
+    let place = json_opt_str_field(meta, "placeId") ?? return false
+    if place.is_empty() || (requested.is_some() && requested != .Some(place.clone())) { return false }
+    admission.authorize_action(sess.principal, sess.channel, action, .Some(place)).is_ok()
+}
+
+priv fn allocate_conversation_for_subagent(
+    db: marrow.cyto_sqlite.Db,
+    principal: str,
     db_path: str,
     place_id: str,
-    thing_id: str,
+    subagent_conv: str,
+    parent_cid_opt: Option<u64>,
+    name: str,
+    mut coord: marrow.cyto_runtime.CommitCoordinator,
+    now_ms: i64
+) -> Result<(u64, u64), str>
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi }
+{
+    let res = try {
+        provide { marrow.cyto_store.SqliteStoreLayer(db_path, "", now_ms) } {
+            // A failed flush restores pending plans. Isolate this allocation so a
+            // rejected spawn cannot materialize a running anchor on a later flush.
+            if coord.pending_count() > 0u64 {
+                if (try coord.flush_all(now_ms)) is .Err(e) { return .Err("subagent flush failed: $e") }
+            }
+            let raw_id = marrow.cyto_store.DurableStore.allocate_id("conversation")?
+            let anchor_raw = marrow.cyto_store.DurableStore.allocate_id("task")?
+            let cid = marrow.cyto_core.ConversationId.new(raw_id)
+            let anchor_id = marrow.cyto_core.TaskId.new(anchor_raw)
+            let owner_cid: Option<marrow.cyto_core.ConversationId> = match parent_cid_opt {
+                .Some(pid) if pid > 0u64 => .Some(marrow.cyto_core.ConversationId.new(pid))
+                _ => .None
+            }
+            let snap = marrow.cyto_store.DurableStore.snapshot()?
+            let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
+                let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+                wtx.put_conversation(marrow.cyto_core.ConversationRecord {
+                    id: cid,
+                    owner_conversation_id: owner_cid,
+                    owner_task_id: .None,
+                    run_epoch: marrow.cyto_core.RunEpoch.new(1u64),
+                    active_submission: .None,
+                    budget: marrow.cyto_core.TurnBudget.default(),
+                    usage: marrow.cyto_core.TurnUsage.zero(),
+                    meta_json: "{\"principal\":${std.json.encode(principal)},\"subagent\":${std.json.encode(subagent_conv)},\"name\":${std.json.encode(name)},\"placeId\":${std.json.encode(place_id)}}",
+                })
+                wtx.put_task(marrow.cyto_core.TaskRecord {
+                    id: anchor_id,
+                    conversation_id: cid,
+                    parent_task_id: .None,
+                    kind: .CodemodeDeadline { deadline_ms: 0u64 },
+                    state: .Running,
+                    abort_requested: false,
+                    background: true,
+                    attempt: 0u32,
+                    max_attempts: 1u32,
+                    created_at_ms: now_ms,
+                    updated_at_ms: now_ms,
+                })
+                marrow.cyto_core.WriteTx.finish(move wtx)
+            }
+            if (try subagents_record_durable(db, subagent_conv, raw_id, anchor_raw)) is .Err(e) {
+                return .Err("subagent mapping failed: $e")
+            }
+            let isolated = coord.clone()
+            match try isolated.commit_one(plan, now_ms) {
+                .Ok(.Some(_)) => {
+                    coord = isolated
+                    (raw_id, anchor_raw)
+                }
+                .Ok(.None) => return .Err("subagent commit did not flush")
+                .Err(e) => return .Err("subagent commit failed: $e")
+            }
+        }
+    }
+    match res {
+        .Ok(ids) => .Ok(ids)
+        .Err(e) => .Err("subagent allocation failed: $e")
+    }
+}
+
+priv fn allocate_conversation_for_thing(
+    store: marrow.ribo_chord.ChordStore,
+    db_path: str,
+    place_id: str,
+    explicit_id: Option<str>,
     mut coord: marrow.cyto_runtime.CommitCoordinator,
     now_ms: i64
 ) -> Option<u64>
@@ -1202,6 +1303,10 @@ priv fn allocate_conversation_for_thing(
     let res = try {
         provide { marrow.cyto_store.SqliteStoreLayer(db_path, "", now_ms) } {
             let raw_id = marrow.cyto_store.DurableStore.allocate_id("conversation")?
+            let thing_id = explicit_id ?? "conv-$raw_id"
+            if explicit_id.is_none() && !((try marrow.ribo_things.get_thing(store, thing_id)) is .Ok(.None)) {
+                return .None
+            }
             let cid = marrow.cyto_core.ConversationId.new(raw_id)
             let snap = marrow.cyto_store.DurableStore.snapshot()?
             let plan = marrow.cyto_core.plan_commit(move snap) { move rtx =>
@@ -1214,11 +1319,11 @@ priv fn allocate_conversation_for_thing(
                     active_submission: .None,
                     budget: marrow.cyto_core.TurnBudget.default(),
                     usage: marrow.cyto_core.TurnUsage.zero(),
-                    meta_json: "{\"placeId\":\"$place_id\",\"thingId\":\"$thing_id\"}",
+                    meta_json: "{\"placeId\":${std.json.encode(place_id)},\"thingId\":${std.json.encode(thing_id)}}",
                 })
                 marrow.cyto_core.WriteTx.finish(move wtx)
             }
-            let _ = (try coord.commit_one(plan, now_ms)).ok()
+            if !((try coord.commit_one(plan, now_ms)) is .Ok(.Some(_))) { return .None }
             raw_id
         }
     }
@@ -1261,7 +1366,8 @@ pub fn handle_chord_wire_envelope(
         std.sys.Net,
         std.sys.Poll,
         http.Tls,
-        http.HostLookup
+        http.HostLookup,
+        std.tasks.Tasks
     }
 {
     let origin_opt = env.origin
@@ -1479,6 +1585,15 @@ pub fn handle_chord_wire_envelope(
                         return out
                     }
                 }
+                if chat_req.conversation_id is .Some(cid) {
+                    let meta = stored_chat_meta(store.db, cid) ?? ""
+                    let stored_place = json_opt_str_field(meta, "placeId") ?? ""
+                    if stored_place.is_empty() || json_opt_str_field(meta, "subagent").is_some() {
+                        out.replies.push(wrap_envelope(origin_opt, .Error { call_id, error_json: make_error_json("forbidden", "cannot continue this conversation") }))
+                        return out
+                    }
+                    chat_req.place_id = stored_place
+                }
                 match admission.authorize_action(
                     sess.principal,
                     sess.channel,
@@ -1492,6 +1607,12 @@ pub fn handle_chord_wire_envelope(
                     }
                 }
                 chat_req.thing_id = sanitize_chat_thing_id(store, chat_req.thing_id)
+                if chat_req.thing_id is .Some(tid) {
+                    if (try marrow.ribo_things.get_thing(store, tid)) is .Ok(.Some(existing)) && existing.meta.place_id != chat_req.place_id {
+                        out.replies.push(wrap_envelope(origin_opt, .Error { call_id, error_json: make_error_json("forbidden", "conversation belongs to another place") }))
+                        return out
+                    }
+                }
                 out.start_chat = .Some(PendingChatLaunch {
                     call_id,
                     hold_id: hold,
@@ -1530,6 +1651,10 @@ pub fn handle_chord_wire_envelope(
                 if mut_tid.is_empty() && resolved_cid > 0u64 {
                     mut_tid = "conv-$resolved_cid"
                 }
+                if !can_access_chat(store.db, resolved_cid, sess, admission, .ReadThing, json_opt_str_field(body_str, "placeId")) {
+                    out.replies.push(wrap_envelope(origin_opt, .Error { call_id, error_json: make_error_json("forbidden", "cannot read this conversation") }))
+                    return out
+                }
                 let hist_json = load_chat_history_json(db_path, resolved_cid, mut_tid, now_ms)
                 out.replies.push(wrap_envelope(
                     origin_opt,
@@ -1550,8 +1675,16 @@ pub fn handle_chord_wire_envelope(
                 .None => method == 3u64 && canon == "chat"
             }
             if is_chat_abort {
-                out.abort_call_id = json_opt_u64_field(body_str, "callId")
-                out.abort_conversation_id = json_opt_u64_field(body_str, "conversationId")
+                if json_opt_u64_field(body_str, "conversationId") is .Some(cid) {
+                    if !can_access_chat(store.db, cid, sess, admission, .UpdateThing, json_opt_str_field(body_str, "placeId")) {
+                        out.replies.push(wrap_envelope(origin_opt, .Error { call_id, error_json: make_error_json("forbidden", "cannot abort this conversation") }))
+                        return out
+                    }
+                    out.abort_conversation_id = .Some(cid)
+                } else {
+                    // Call IDs are local to this link. The daemon matches both.
+                    out.abort_call_id = json_opt_u64_field(body_str, "callId")
+                }
                 out.replies.push(wrap_envelope(
                     origin_opt,
                     .Result {
@@ -1663,6 +1796,83 @@ pub fn handle_chord_wire_envelope(
                 }
                 match plug_res {
                     .Ok(res_json) => {
+                        let out_res_json = res_json.clone()
+                        let resolved_place_opt: Option<str> = (try resolve_plugin_target_place(
+                            store,
+                            pmethod,
+                            body_str,
+                            json_opt_str_field(body_str, "placeId")
+                        )).ok()
+                        if pmethod == "subagents.spawn" {
+                            let sa_prompt = json_opt_str_field(body_str, "prompt") ?? ""
+                            if !sa_prompt.is_empty() {
+                                if json_opt_str_field(res_json, "conversation") is .Some(sa_conv) {
+                                    let sa_name = json_opt_str_field(res_json, "name") ?? sa_conv.clone()
+                                    let sa_parent = json_opt_str_field(res_json, "parentConversation")
+                                    let sa_place = resolved_place_opt ?? marrow.ribo_things.DEFAULT_HOME_PLACE_ID
+                                    let parent_durable_opt: Option<u64> = match sa_parent {
+                                        .Some(pstr) => {
+                                            match subagents_lookup_durable(store.db, pstr) {
+                                                .Some((pc, _)) => .Some(pc)
+                                                .None => (try std.num.parse_u64(pstr)).ok()
+                                            }
+                                        }
+                                        .None => .None
+                                    }
+                                    let allocation = allocate_conversation_for_subagent(
+                                        store.db,
+                                        sess.principal,
+                                        db_path,
+                                        sa_place,
+                                        sa_conv,
+                                        parent_durable_opt,
+                                        sa_name,
+                                        mut coord,
+                                        now_ms
+                                    )
+                                    if allocation is .Err(msg) {
+                                        let _ = try subagents_set_status(store.db, sa_conv, "failed", msg)
+                                        out.replies.push(wrap_envelope(origin_opt, .Error { call_id, error_json: make_error_json("spawn_failed", msg) }))
+                                        return out
+                                    }
+                                    if allocation is .Ok((durable_cid, anchor_task_id)) {
+                                        let .Some(run_meta) = subagents_run_meta(store.db, sa_conv, durable_cid, sa_place) else {
+                                            out.replies.push(wrap_envelope(origin_opt, .Error { call_id, error_json: make_error_json("spawn_failed", "missing subagent metadata") }))
+                                            return out
+                                        }
+                                        let req_model = json_opt_str_field(res_json, "model")
+                                        out.spawn_subagent = .Some(PendingChatLaunch {
+                                            call_id,
+                                            hold_id: hold,
+                                            origin: origin_opt,
+                                            req: ChatSendRequest {
+                                                conversation_id: .Some(durable_cid),
+                                                thing_id: .Some(sa_conv.clone()),
+                                                place_id: sa_place.clone(),
+                                                prompt: sa_prompt,
+                                                model: req_model,
+                                                principal: sess.principal.clone(),
+                                                subagent: .Some(run_meta),
+                                            },
+                                        })
+                                        if res_json.ends_with("}") {
+                                            let prefix = res_json[0..res_json.len() - 1u64].clone()
+                                            out_res_json = "$prefix,\"durableConversationId\":$durable_cid,\"anchorTaskId\":$anchor_task_id}"
+                                        }
+                                    }
+                                }
+                            }
+                        } else if pmethod == "subagents.cancel" {
+                            if json_opt_str_field(body_str, "conversation") is .Some(sa_conv) {
+                                let cancelled = pa_json_str_array(res_json, "cancelledChildren")
+                                cancelled.push(sa_conv)
+                                for conv in cancelled {
+                                    if subagents_lookup_durable(store.db, conv) is .Some((durable_cid, _)) {
+                                        out.cancel_subagent_ids.push(durable_cid)
+                                    }
+                                }
+                            }
+                        }
                         if pmethod.starts_with("thread.") && pmethod != "thread.list" && pmethod != "thread.read" {
                             let tsnap = snapshot_threads_json(thread_orch)
                             out.broadcasts.push(ContractBroadcast { contract_type: "threads", ops_json: tsnap })
@@ -1677,13 +1887,40 @@ pub fn handle_chord_wire_envelope(
                         } else if pmethod == "environment.link" || pmethod == "environment.unlink" {
                             let esnap = snapshot_environments_json(thread_orch)
                             out.broadcasts.push(ContractBroadcast { contract_type: "environments", ops_json: esnap })
+                        } else if (pmethod.starts_with("canvas.items.") && pmethod != "canvas.items.list")
+                            || pmethod == "html_widgets.versions.write"
+                            || pmethod == "html_widgets.errors.report"
+                            || pmethod == "subagents.spawn"
+                            || pmethod == "subagents.cancel"
+                            || pmethod == "subagents.status"
+                            || pmethod == "subagents.archive"
+                            || pmethod == "subagents.send"
+                            || pmethod == "docs.comments.add"
+                            || pmethod == "docs.comments.resolve"
+                            || pmethod == "docs.comments.reanchor"
+                            || pmethod == "docs.agent.create"
+                            || pmethod == "docs.agent.edit"
+                            || pmethod == "docs.agent.write"
+                        {
+                            let scope_place = resolved_place_opt ?? marrow.ribo_things.DEFAULT_HOME_PLACE_ID
+                            let bw = std.json.Writer.new()
+                            bw.object { mut w =>
+                                w.field_str("event", pmethod)
+                                w.field_str("placeId", scope_place)
+                                write_raw_json_field(mut w, "result", out_res_json)
+                            }
+                            out.broadcasts.push(ContractBroadcast {
+                                contract_type: "things",
+                                ops_json: bw.finish(),
+                                place_id: .Some(scope_place),
+                            })
                         }
                         out.replies.push(wrap_envelope(
                             origin_opt,
                             .Result {
                                 call_id,
                                 payload: .Some(marrow.ribo_chord.Payload {
-                                    body: marrow.ribo_chord.Part.from_str(res_json, true),
+                                    body: marrow.ribo_chord.Part.from_str(out_res_json, true),
                                     segments: [],
                                 }),
                             }
@@ -1859,14 +2096,58 @@ pub fn handle_chord_wire_envelope(
                 let body_val = json_opt_str_field(body_str, "body") ?? ""
                 let summary_val = json_opt_str_field(body_str, "summary") ?? ""
                 let explicit_id = json_opt_str_field(body_str, "id")
+                if admission.authorize_action(sess.principal, sess.channel, .CreateThing, .Some(place_id.clone())).is_err() {
+                    out.replies.push(wrap_envelope(origin_opt, .Error { call_id, error_json: make_error_json("forbidden", "cannot create in this place") }))
+                    return out
+                }
+                if title.trim().is_empty() {
+                    out.replies.push(wrap_envelope(origin_opt, .Error { call_id, error_json: make_error_json("things_error", "empty title") }))
+                    return out
+                }
+                if explicit_id is .Some(id) {
+                    if id.trim().is_empty() || id.contains("/") || id.contains("\n") || id.contains("\r") || id.contains("\0")
+                        || !((try marrow.ribo_things.get_thing(store, id)) is .Ok(.None)) {
+                        out.replies.push(wrap_envelope(origin_opt, .Error { call_id, error_json: make_error_json("things_error", "invalid or duplicate thing id") }))
+                        return out
+                    }
+                }
+                // Validate destination place BEFORE allocating/committing a durable conversation
+                // so rejected creates never leave orphan durable conversations.
+                match try marrow.ribo_things.get_place(store, place_id) {
+                    .Ok(.Some(p)) => {
+                        if p.status == .Archived {
+                            out.replies.push(wrap_envelope(
+                                origin_opt,
+                                .Error { call_id, error_json: make_error_json("things_error", "place is archived: $place_id") }
+                            ))
+                            return out
+                        }
+                    }
+                    .Ok(.None) => {
+                        out.replies.push(wrap_envelope(
+                            origin_opt,
+                            .Error { call_id, error_json: make_error_json("things_error", "place not found: $place_id") }
+                        ))
+                        return out
+                    }
+                    .Err(e) => {
+                        out.replies.push(wrap_envelope(
+                            origin_opt,
+                            .Error { call_id, error_json: make_error_json("things_error", "$e") }
+                        ))
+                        return out
+                    }
+                }
                 let conv_id_opt: Option<str> = match json_opt_str_field(body_str, "conversationId") {
                     .Some(cs) if !cs.is_empty() => .Some(cs)
                     _ => {
                         if kind == .Conversation {
-                            let prelim_tid = explicit_id ?? "conv-$now_ms"
-                            match allocate_conversation_for_thing(db_path, place_id, prelim_tid, mut coord, now_ms) {
+                            match allocate_conversation_for_thing(store, db_path, place_id, explicit_id, mut coord, now_ms) {
                                 .Some(cid_raw) => .Some("$cid_raw")
-                                .None => .None
+                                .None => {
+                                    out.replies.push(wrap_envelope(origin_opt, .Error { call_id, error_json: make_error_json("things_error", "could not allocate conversation") }))
+                                    return out
+                                }
                             }
                         } else {
                             .None
@@ -1888,7 +2169,7 @@ pub fn handle_chord_wire_envelope(
                         title,
                         summary: summary_val,
                         body: body_val,
-                        place_id,
+                        place_id: place_id.clone(),
                         conversation_id: conv_id_opt,
                         created_by: sess.principal.clone(),
                     },
@@ -1910,11 +2191,13 @@ pub fn handle_chord_wire_envelope(
                         out.replies.push(wrap_envelope(origin_opt, .State { holds: [st_entry] }))
                         out.broadcasts.push(ContractBroadcast {
                             contract_type: "things",
+                            place_id: .Some(place_id.clone()),
                             ops_json: mut_res.delta_wire_json.clone(),
                         })
                         if kind == .Conversation {
                             out.broadcasts.push(ContractBroadcast {
                                 contract_type: "chat",
+                                place_id: .Some(place_id.clone()),
                                 ops_json: mut_res.delta_wire_json,
                             })
                         }
@@ -1953,6 +2236,11 @@ pub fn handle_chord_wire_envelope(
                         let conv_u64: u64 = match th.meta.conversation_id {
                             .Some(cs) => (try std.num.parse_u64(cs)).ok() ?? 0u64
                             .None => 0u64
+                        }
+                        if admission.authorize_action(sess.principal, sess.channel, .ReadThing, .Some(th.meta.place_id.clone())).is_err()
+                            || (conv_u64 > 0u64 && !can_access_chat(store.db, conv_u64, sess, admission, .ReadThing, .Some(th.meta.place_id.clone()))) {
+                            out.replies.push(wrap_envelope(origin_opt, .Error { call_id, error_json: make_error_json("forbidden", "cannot read this thing") }))
+                            return out
                         }
                         let hist_raw = if conv_u64 > 0u64 {
                             load_chat_history_json(db_path, conv_u64, th.id, now_ms)
@@ -2171,7 +2459,7 @@ pub fn handle_chord_wire_envelope(
 }
 
 test "Labs prefs HTTP requires a bearer, validates mode and follows the live Pi store" {
-    provide { std.sys.Host, RoamNetFfi, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi, marrow.sys.OpenSslTlsFfi, marrow.sys.OpenSslTls, http.DnsLookup } {
+    provide { std.sys.Host, RoamNetFfi, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi, marrow.sys.OpenSslTlsFfi, marrow.sys.OpenSslTls, http.DnsLookup, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("uiprefs")?
         defer { let _ = try tmp.close() }
         let data = std.path.join(tmp.path(), "pi")

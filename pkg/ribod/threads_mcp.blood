@@ -858,6 +858,103 @@ pub fn mcp_list_tools_for_spec(spec: marrow.mito_drivers.McpServerSpec) -> Vec<m
     fail .InvalidArg { msg: "MCP server '${spec.name}' has neither url nor command" }
 }
 
+priv fn extract_sse_or_json_rpc(raw: str) -> str {
+    let trimmed = raw.trim()
+    if !trimmed.starts_with("event:") && !trimmed.starts_with("data:") {
+        return trimmed.clone()
+    }
+    let last_data = ""
+    for line in trimmed.lines() {
+        let lt = line.trim()
+        if lt.starts_with("data:") {
+            let payload = lt[5u64..lt.len()].trim()
+            if !payload.is_empty() && payload != "[DONE]" {
+                last_data = payload.clone()
+            }
+        }
+    }
+    if !last_data.is_empty() { last_data } else { trimmed.clone() }
+}
+
+priv fn http_mcp_call_tool_once_cancel(
+    url: str,
+    bearer_token: Option<str>,
+    session_id: Option<str>,
+    protocol_version: Option<str>,
+    tool_name: str,
+    arguments_json: str,
+    cancel: std.tasks.CancelToken
+) -> marrow.mito_mcp.McpCallResult
+    needs {
+        std.sys.Net,
+        std.sys.Clock,
+        std.sys.Poll,
+        http.Tls,
+        http.HostLookup,
+        std.tasks.Tasks,
+        marrow.sys.PiSysFfi
+    }
+    fails { marrow.mito_mcp.McpError }
+{
+    if cancel.is_cancelled() {
+        fail .Timeout
+    }
+    let params = marrow.mito_mcp.encode_call_tool_params(tool_name, arguments_json)
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("jsonrpc", "2.0")
+        w.field_u64("id", 2u64)
+        w.field_str("method", "tools/call")
+        write_raw_json_field(mut w, "params", params)
+    }
+    let payload = w.finish()
+    let req = http.ClientRequest.post(url).with_json_body(payload)
+    if protocol_version is .Some(pv) && !pv.is_empty() {
+        req = (try req.with_header("MCP-Protocol-Version", pv)).ok() ?? fail .Protocol { detail: "bad protocol header" }
+    }
+    if session_id is .Some(sid) && !sid.is_empty() {
+        req = (try req.with_header("Mcp-Session-Id", sid)).ok() ?? fail .Protocol { detail: "bad session header" }
+    }
+    if bearer_token is .Some(tok) && !tok.is_empty() {
+        req = (try req.with_bearer(tok)).ok() ?? fail .Protocol { detail: "bad bearer header" }
+    }
+    req = (try req.with_header("Content-Type", "application/json")).ok() ?? fail .Protocol { detail: "bad Content-Type" }
+    req = (try req.with_header("Accept", "application/json, text/event-stream")).ok() ?? fail .Protocol { detail: "bad Accept" }
+    let cfg = marrow.sys.user_endpoint_stream_config(url)
+    let .Ok(stream) = try http.HttpStream.open_with_cancel(req, cfg, cancel) else {
+        if cancel.is_cancelled() {
+            fail .Timeout
+        }
+        fail .Transport { detail: "HTTP MCP connect failed to $url" }
+    }
+    defer http.HttpStream.close(move stream)
+    let st = stream.status()
+    if st < 200u16 || st >= 300u16 {
+        let err_bytes = (try stream.read_all_bytes_with_cancel(cancel)).ok() ?? []
+        let err_body = (try std.text.from_utf8(err_bytes)).ok() ?? ""
+        let trimmed = err_body.trim()
+        if trimmed.is_empty() {
+            fail .Transport { detail: "HTTP MCP status $st" }
+        }
+        fail .Transport { detail: "HTTP MCP status $st: $trimmed" }
+    }
+    if st == 202u16 || st == 204u16 {
+        fail .Protocol { detail: "HTTP MCP request accepted (status $st) without a response" }
+    }
+    let raw_bytes = match try stream.read_all_bytes_with_cancel(cancel) {
+        .Ok(b) => b
+        .Err(_) => {
+            if cancel.is_cancelled() {
+                fail .Timeout
+            }
+            fail .Transport { detail: "HTTP MCP read failed from $url" }
+        }
+    }
+    let raw = (try std.text.from_utf8(raw_bytes)).ok() ?? ""
+    let rpc_json = extract_sse_or_json_rpc(raw)
+    marrow.mito_mcp.parse_tool_call_response(rpc_json)?
+}
+
 pub fn mcp_call_tool_for_spec_with_opts(
     spec: marrow.mito_drivers.McpServerSpec,
     tool_name: str,
@@ -878,19 +975,52 @@ pub fn mcp_call_tool_for_spec_with_opts(
     fails { DaemonError }
 {
     if spec.is_http() {
+        let url = (spec.url ?? "").clone()
         let pinned: Option<str> = if protocol.trim().is_empty() { .None } else { .Some(protocol.trim().clone()) }
         let client = marrow.mito_mcp.HttpMcpClient {
             server_name: spec.name.clone(),
-            endpoint_url: (spec.url ?? "").clone(),
+            endpoint_url: url.clone(),
             bearer_token: spec.bearer_token.clone(),
             request_timeout_ms: timeout_ms,
-            pinned_protocol: pinned,
+            pinned_protocol: pinned.clone(),
         }
         let _ = match try client.initialize_with_timeout("roamd", ROAMD_VERSION) {
             .Ok(s) => s
             .Err(e) => fail .Mcp { err: e }
         }
-        let res = try client.call_tool(tool_name, arguments_json)
+        let res: Result<marrow.mito_mcp.McpCallResult, marrow.mito_mcp.McpError> = match timeout_ms {
+            .Some(ms) if ms > 0u64 => {
+                let sid = client.session_id.clone()
+                let pv: Option<str> = match client.protocol_version {
+                    .Some(p) => .Some(p.clone())
+                    .None => pinned
+                }
+                let bearer = spec.bearer_token.clone()
+                let src = std.tasks.CancelSource.new()
+                let tok = src.token()
+                let timer_src = src.share()
+                let (r, timed_out) = scope {
+                    let timer = fork {
+                        let _ = timer_src.token().wait_timeout(ms * 1_000_000u64)
+                        timer_src.cancel()
+                    }
+                    let call_r = try http_mcp_call_tool_once_cancel(url, bearer, sid, pv, tool_name, arguments_json, tok)
+                    let fired = src.is_cancelled() && call_r.is_err()
+                    src.cancel()
+                    let _ = std.tasks.Task.join(move timer)
+                    (call_r, fired)
+                }
+                src.close()
+                timer_src.close()
+                match r {
+                    .Ok(out) => .Ok(out)
+                    .Err(e) => {
+                        if timed_out || e is .Timeout { .Err(.Timeout) } else { .Err(e) }
+                    }
+                }
+            }
+            _ => try client.call_tool(tool_name, arguments_json)
+        }
         client.close_session()
         match res {
             .Ok(r) => return r
@@ -1066,7 +1196,8 @@ pub fn dispatch_t3_or_mcp_method(
         std.sys.Net,
         std.sys.Poll,
         http.Tls,
-        http.HostLookup
+        http.HostLookup,
+        std.tasks.Tasks
     }
     fails { DaemonError }
 {
@@ -1660,8 +1791,17 @@ pub fn dispatch_t3_or_mcp_method(
 
     if method == "mcp.list_tools" {
         let sn_opt = tm_str2(cur, "server_name", "serverName")
+        let tmo_opt: Option<u64> = match tm_u64(cur, "timeoutMs") {
+            .Some(v) => .Some(v)
+            .None => tm_u64(cur, "timeout_ms")
+        }
+        let proto = tm_str2(cur, "protocol", "protocolVersion") ?? ""
         if find_mcp_server_spec(cur, mcp_servers.view_of(), sn_opt) is .Some(spec) {
-            let tools = mcp_list_tools_for_spec(spec)?
+            let tools = if tmo_opt.is_some() || !proto.is_empty() {
+                mcp_list_tools_for_spec_with_opts(spec, tmo_opt, proto)?
+            } else {
+                mcp_list_tools_for_spec(spec)?
+            }
             return encode_mcp_tools_json(tools.view_of())
         }
         if sn_opt is .Some(sn) && !sn.trim().is_empty() {
@@ -1669,7 +1809,11 @@ pub fn dispatch_t3_or_mcp_method(
         }
         let all_tools: Vec<marrow.mito_mcp.McpTool> = []
         for i in 0..mcp_servers.len() {
-            let ts = mcp_list_tools_for_spec(mcp_servers[i].clone())?
+            let ts = if tmo_opt.is_some() || !proto.is_empty() {
+                mcp_list_tools_for_spec_with_opts(mcp_servers[i].clone(), tmo_opt, proto)?
+            } else {
+                mcp_list_tools_for_spec(mcp_servers[i].clone())?
+            }
             for j in 0..ts.len() {
                 all_tools.push(ts[j].clone())
             }
@@ -1686,7 +1830,16 @@ pub fn dispatch_t3_or_mcp_method(
             fail .InvalidArg { msg: "unknown MCP server: ${sn_opt ?? ""}" }
         }
         let args_obj = tm_raw_field(cur, "arguments") ?? "{}"
-        let res = mcp_call_tool_for_spec(spec, tool_name, args_obj)?
+        let tmo_opt: Option<u64> = match tm_u64(cur, "timeoutMs") {
+            .Some(v) => .Some(v)
+            .None => tm_u64(cur, "timeout_ms")
+        }
+        let proto = tm_str2(cur, "protocol", "protocolVersion") ?? ""
+        let res = if tmo_opt.is_some() || !proto.is_empty() {
+            mcp_call_tool_for_spec_with_opts(spec, tool_name, args_obj, tmo_opt, proto)?
+        } else {
+            mcp_call_tool_for_spec(spec, tool_name, args_obj)?
+        }
         return encode_mcp_call_result_json(res)
     }
 
