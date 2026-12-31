@@ -639,21 +639,16 @@ pub fn OAuthCallbackListener.redirect_uri(s: OAuthCallbackListener) -> str {
     "http://${s.redirect_host}:${s.port}${s.path}"
 }
 
-priv enum OAuthCallbackConnOutcome {
-    Done { payload: OAuthCallbackPayload }
-    Continue
-}
-
-priv fn handle_oauth_callback_conn(
+priv fn decode_oauth_callback(
     s: OAuthCallbackListener,
-    move client_fd: std.os.Fd,
+    client_fd: std.os.Fd,
     expected_state: Option<str>,
-    req_query: str
-) -> OAuthCallbackConnOutcome
+    req_query: str,
+    claimed: bool
+) -> Option<OAuthCallbackPayload>
     needs { std.sys.Net }
     fails { OAuthCallbackError }
 {
-    defer std.sys.Net.close_quiet(move client_fd)
     let params = parse_query_params(req_query)
     let state_opt = query_get(params, "state")
     if expected_state is .Some(exp) && !exp.is_empty() {
@@ -663,8 +658,12 @@ priv fn handle_oauth_callback_conn(
         }
         if !matched {
             send_http_html_response(client_fd, 400u16, "Bad Request", oauth_error_html("State mismatch."))
-            return .Continue
+            return .None
         }
+    }
+    if claimed {
+        send_http_html_response(client_fd, 409u16, "Conflict", oauth_error_html("This sign-in has already been handled."))
+        return .None
     }
     if query_get(params, "error") is .Some(err_code) && !err_code.is_empty() {
         let desc = match query_get(params, "error_description") {
@@ -682,25 +681,45 @@ priv fn handle_oauth_callback_conn(
     let code_opt = query_get(params, "code")
     let .Some(code) = code_opt else {
         send_http_html_response(client_fd, 400u16, "Bad Request", oauth_error_html("Missing authorization code."))
-        return .Continue
+        return .None
     }
     if code.is_empty() {
         send_http_html_response(client_fd, 400u16, "Bad Request", oauth_error_html("Missing authorization code."))
-        return .Continue
+        return .None
     }
-    send_http_html_response(
-        client_fd,
-        200u16,
-        "OK",
-        oauth_success_html("Signed in to ${s.provider_name}. You may now close this page.")
-    )
-    .Done {
-        payload: OAuthCallbackPayload {
-            code,
-            state: state_opt,
-            client_id: query_get(params, "client_id"),
-        },
+    .Some(OAuthCallbackPayload { code, state: state_opt, client_id: query_get(params, "client_id") })
+}
+
+priv fn finish_oauth_callback<T>(
+    provider_name: str, client_fd: std.os.Fd, move completion: Result<T, str>
+) -> Result<T, str> needs { std.sys.Net } {
+    match move completion {
+        .Ok(value) => {
+            send_http_html_response(client_fd, 200u16, "OK",
+                oauth_success_html("Signed in to $provider_name. You may now close this page."))
+            .Ok(move value)
+        }
+        .Err(detail) => {
+            send_http_html_response(client_fd, 502u16, "Bad Gateway",
+                oauth_error_html("$provider_name sign-in failed.", .Some(detail.clone())))
+            .Err(detail)
+        }
     }
+}
+
+priv fn handle_oauth_callback_conn(
+    s: OAuthCallbackListener,
+    move client_fd: std.os.Fd,
+    expected_state: Option<str>,
+    req_query: str
+) -> Option<OAuthCallbackPayload>
+    needs { std.sys.Net }
+    fails { OAuthCallbackError }
+{
+    defer std.sys.Net.close_quiet(move client_fd)
+    let .Some(payload) = decode_oauth_callback(s, client_fd, expected_state, req_query, false)? else { return .None }
+    let _ = finish_oauth_callback(s.provider_name, client_fd, .Ok(()))
+    .Some(payload)
 }
 
 /// Waits for a valid `GET <path>?code=...` callback on the loopback server, serving an HTML
@@ -727,9 +746,8 @@ pub fn OAuthCallbackListener.wait_for_callback(
             e => fail .Io { detail: "OAuth callback poll failed: $e" }
         }
         let .Some((client, query)) = move request else { continue }
-        match handle_oauth_callback_conn(s, move client, expected_state, query)? {
-            .Done { payload } => return payload
-            .Continue => ()
+        if handle_oauth_callback_conn(s, move client, expected_state, query)? is .Some(payload) {
+            return payload
         }
     }
 }
@@ -2424,17 +2442,147 @@ pub fn wait_for_callback_or_manual_input(
         }
         let .Some((client, query)) = move request else { continue }
         match try handle_oauth_callback_conn(s, move client, expected_state, query) {
-            .Ok(.Done { payload }) => {
+            .Ok(.Some(payload)) => {
                 let _ = manual_cancel_tx.try_send(true)
                 return .Callback { payload }
             }
-            .Ok(.Continue) => ()
+            .Ok(.None) => ()
             .Err(err) => {
                 let _ = manual_cancel_tx.try_send(true)
                 fail err
             }
         }
     }
+}
+
+priv fn exchange_openrouter_callback_code(token_url: str, verifier: str, code: str) -> Result<AuthCredential, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+{
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("code", code)
+        w.field_str("code_verifier", verifier)
+        w.field_str("code_challenge_method", "S256")
+    }
+    match try oauth_http_post(token_url, "application/json", w.finish()) {
+        .Ok((status, response)) => openrouter_parse_key_response(status, response)
+        .Err(_) => .Err("OpenRouter OAuth key exchange failed")
+    }
+}
+
+// The HTTP client owns its transport. Give it short waits so the loopback listener
+// can reject a second callback while the first code is being exchanged.
+priv shareable service OAuthExchangeProgress {
+    fn step() -> () fails { std.sys.IoError }
+}
+
+priv linear struct OAuthCallbackSession {
+    listener: OAuthCallbackListener
+    poll: OAuthCallbackPoll
+}
+
+priv layer CallbackExchangeProgress(
+    session: std.sync.Mutex<OAuthCallbackSession>, timer: std.time.Timer, timeout_ms: u64
+): OAuthExchangeProgress needs { std.sys.Net, std.sys.Poll, std.sys.Clock, AbortSignal } {
+    fn step() fails { std.sys.IoError } {
+        if AbortSignal.is_aborted() || timer.elapsed_ms() >= timeout_ms {
+            fail std.sys.IoError { kind: .Other { code: std.os.ECANCELED }, path: "" }
+        }
+        let request = session.with { mut state =>
+            try poll_oauth_callback(mut state.poll, state.listener, timer, timeout_ms, 0u64)
+        }
+        if move request? is .Some((client, query)) {
+            defer std.sys.Net.close_quiet(move client)
+            let _ = session.with { state => try decode_oauth_callback(state.listener, client, .None, query, true) }
+        }
+    }
+}
+
+priv fn oauth_exchange_slice(timer: std.time.Timer, timeout_ns: Option<u64>) -> u64 needs { std.sys.Clock } {
+    let slice = 5_000_000u64
+    if timeout_ns is .Some(ns) { std.num.min(slice, ns - std.num.min(ns, timer.elapsed_ns())) } else { slice }
+}
+
+priv layer OAuthExchangePoll: std.sys.Poll needs { std.sys.Poll, std.sys.Clock, OAuthExchangeProgress } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64
+        fails { std.sys.IoError }
+    {
+        let timer = std.time.Timer.start()
+        loop {
+            OAuthExchangeProgress.step()?
+            let n = std.sys.Poll.wait(mut p, mut out, .Some(oauth_exchange_slice(timer, timeout_ns)))?
+            if n > 0u64 || (timeout_ns is .Some(ns) && timer.elapsed_ns() >= ns) { return n }
+        }
+    }
+    ..
+}
+
+priv fn oauth_exchange_tls_step() -> () needs { OAuthExchangeProgress } fails { http.ClientError } {
+    if (try OAuthExchangeProgress.step()).is_err() {
+        fail .Request { method: .Post, url: "", kind: .Cancelled }
+    }
+}
+
+priv layer OAuthExchangeTls: http.Tls needs { http.Tls, std.sys.Clock, OAuthExchangeProgress } {
+    fn handshake_within(s: http.TlsStream, timeout_ns: Option<u64>) -> Option<http.TlsAlpn> fails { http.ClientError } {
+        let timer = std.time.Timer.start()
+        loop {
+            oauth_exchange_tls_step()?
+            let got = http.Tls.handshake_within(s, .Some(oauth_exchange_slice(timer, timeout_ns)))?
+            if got.is_some() || (timeout_ns is .Some(ns) && timer.elapsed_ns() >= ns) { return got }
+        }
+    }
+
+    fn read_within(s: http.TlsStream, max_bytes: u64, timeout_ns: Option<u64>) -> Option<Vec<u8>>
+        fails { http.ClientError }
+    {
+        let timer = std.time.Timer.start()
+        loop {
+            oauth_exchange_tls_step()?
+            let got = http.Tls.read_within(s, max_bytes, .Some(oauth_exchange_slice(timer, timeout_ns)))?
+            if got.is_some() || (timeout_ns is .Some(ns) && timer.elapsed_ns() >= ns) { return got }
+        }
+    }
+
+    fn write_some_within(s: http.TlsStream, data: [u8], timeout_ns: Option<u64>) -> Option<u64>
+        fails { http.ClientError }
+    {
+        let timer = std.time.Timer.start()
+        loop {
+            oauth_exchange_tls_step()?
+            let got = http.Tls.write_some_within(s, data, .Some(oauth_exchange_slice(timer, timeout_ns)))?
+            if got.is_some() || (timeout_ns is .Some(ns) && timer.elapsed_ns() >= ns) { return got }
+        }
+    }
+    ..
+}
+
+priv fn close_oauth_callback_session(move session: std.sync.Mutex<OAuthCallbackSession>)
+    needs { std.sys.Poll, std.sys.Net }
+{
+    let OAuthCallbackSession { listener, poll } = std.sync.Mutex.into_inner(move session)
+    close_oauth_callback_poll(move poll)
+    OAuthCallbackListener.close(move listener)
+}
+
+priv fn exchange_openrouter_code_with_listener(
+    session: std.sync.Mutex<OAuthCallbackSession>,
+    timer: std.time.Timer,
+    timeout_ms: u64,
+    token_url: str,
+    verifier: str,
+    code: str
+) -> Result<AuthCredential, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup, AbortSignal }
+{
+    let result = provide { CallbackExchangeProgress(session, timer, timeout_ms) } {
+        provide { OAuthExchangePoll, OAuthExchangeTls } {
+            exchange_openrouter_callback_code(token_url, verifier, code)
+        }
+    }
+    if AbortSignal.is_aborted() { return .Err("Login cancelled") }
+    if timer.elapsed_ms() >= timeout_ms { return .Err("OpenRouter OAuth timed out") }
+    result
 }
 
 /// Runs OpenRouter PKCE login over a real one-shot loopback `OAuthCallbackListener` and
@@ -2460,92 +2608,61 @@ pub fn openrouter_login_pkce_loopback(
         .Ok(l) => l
         .Err(_) => return .Err("Failed to bind OpenRouter OAuth callback server")
     }
-    defer OAuthCallbackListener.close(move listener)
     let .Ok(poll) = try open_oauth_callback_poll(listener.fd) else {
+        OAuthCallbackListener.close(move listener)
         return .Err("Failed to open OpenRouter OAuth callback poller")
     }
-    defer close_oauth_callback_poll(move poll)
-    let redirect = OAuthCallbackListener.redirect_uri(listener)
+    let redirect = listener.redirect_uri()
+    let session = std.sync.Mutex.new(OAuthCallbackSession { listener: move listener, poll: move poll })
+    defer close_oauth_callback_session(move session)
     let _ = callback_url_tx.try_send(redirect.clone())
     let timer = std.time.Timer.start()
-    let outcome: std.Result<AuthCredential, str> = loop {
+    loop {
         if AbortSignal.is_aborted() {
             let _ = manual_cancel_tx.try_send(true)
-            break .Err("Login cancelled")
+            return .Err("Login cancelled")
         }
         let elapsed = timer.elapsed_ms()
         if elapsed >= timeout_ms {
             let _ = manual_cancel_tx.try_send(true)
-            break .Err("OpenRouter OAuth timed out")
+            return .Err("OpenRouter OAuth timed out")
         }
         if manual_rx.try_recv() is .Ok(mres) {
-            match mres {
-                .Err(msg) => break .Err(msg)
-                .Ok(raw_input) => {
-                    let code = match openrouter_parse_manual_input(raw_input) {
-                        .Ok(c) => c
-                        .Err(e) => break .Err(e)
-                    }
-                    let w = std.json.Writer.new()
-                    w.object { mut w =>
-                        w.field_str("code", code)
-                        w.field_str("code_verifier", pkce.verifier)
-                        w.field_str("code_challenge_method", "S256")
-                    }
-                    let ex_body = w.finish()
-                    match try oauth_http_post(token_url, "application/json", ex_body) {
-                        .Ok((st, resp)) => break openrouter_parse_key_response(st, resp)
-                        .Err(_) => break .Err("OpenRouter OAuth key exchange failed")
-                    }
+            let code = match mres {
+                .Ok(raw_input) => match openrouter_parse_manual_input(raw_input) {
+                    .Ok(c) => c
+                    .Err(e) => return .Err(e)
                 }
+                .Err(msg) => return .Err(msg)
             }
+            return exchange_openrouter_code_with_listener(
+                session, timer, timeout_ms, token_url, pkce.verifier, code
+            )
         }
-        let .Ok(request) = try poll_oauth_callback(mut poll, listener, timer, timeout_ms, std.num.min(5u64, timeout_ms - elapsed)) else {
+        let .Ok(request) = session.with { mut state =>
+            try poll_oauth_callback(mut state.poll, state.listener, timer, timeout_ms, std.num.min(5u64, timeout_ms - elapsed))
+        } else {
             let _ = manual_cancel_tx.try_send(true)
-            break .Err("OpenRouter OAuth callback poll failed")
+            return .Err("OpenRouter OAuth callback poll failed")
         }
-        let .Some((client_fd, req_query)) = move request else { continue }
-        defer std.sys.Net.close_quiet(move client_fd)
-        let params = parse_query_params(req_query)
-        let .Some(code) = query_get(params, "code") else {
-            send_http_html_response(client_fd, 400u16, "Bad Request", oauth_error_html("Missing authorization code."))
-            continue
-        }
-        let w = std.json.Writer.new()
-        w.object { mut w =>
-            w.field_str("code", code)
-            w.field_str("code_verifier", pkce.verifier)
-            w.field_str("code_challenge_method", "S256")
-        }
-        let ex_body = w.finish()
-        let ex_res: std.Result<AuthCredential, str> = match try oauth_http_post(token_url, "application/json", ex_body) {
-            .Ok((st, resp)) => openrouter_parse_key_response(st, resp)
-            .Err(_) => .Err("OpenRouter OAuth key exchange failed")
-        }
-        match ex_res {
-            .Ok(cred) => {
-                send_http_html_response(
-                    client_fd,
-                    200u16,
-                    "OK",
-                    oauth_success_html("Signed in to OpenRouter. You may now close this page.")
+        let .Some((client, query)) = move request else { continue }
+        defer std.sys.Net.close_quiet(move client)
+        let decoded = session.with { state => try decode_oauth_callback(state.listener, client, .None, query, false) }
+        match decoded {
+            .Ok(.None) => continue
+            .Ok(.Some(payload)) => {
+                let completion = exchange_openrouter_code_with_listener(
+                    session, timer, timeout_ms, token_url, pkce.verifier, payload.code
                 )
                 let _ = manual_cancel_tx.try_send(true)
-                break .Ok(cred)
+                return finish_oauth_callback("OpenRouter", client, move completion)
             }
-            .Err(err_msg) => {
-                send_http_html_response(
-                    client_fd,
-                    502u16,
-                    "Bad Gateway",
-                    oauth_error_html("OpenRouter login failed.", .Some(err_msg.clone()))
-                )
+            .Err(err) => {
                 let _ = manual_cancel_tx.try_send(true)
-                break .Err(err_msg)
+                return .Err("$err")
             }
         }
     }
-    outcome
 }
 
 /// Auth fields derived from a stored OAuth credential by `oauth_to_auth`.
