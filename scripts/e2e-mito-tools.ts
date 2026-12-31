@@ -6853,6 +6853,278 @@ async function main() {
       deepStrictEqual(readdirSync(env.cwd), [path]);
       return "write, read, and edit operated on the same literal filename";
     });
+
+    await runScenario("[#22026] grep.preserves_a_lone_cr_with_or_without_context", async (env) => {
+      const path = "mixed-cr.txt";
+      seedPaths(env.cwd, { [path]: "one\rtwo needle\r\nnext\r\n" });
+      for (const context of [undefined, 1]) {
+        const { event, text } = await invoke(env, "grep", { path, pattern: "needle", context });
+        assert(event.isError === false, text);
+        deepStrictEqual(text, "mixed-cr.txt:1: one\rtwo needle" + (context ? "\nmixed-cr.txt-2- next" : ""));
+      }
+      return "both searches retained the embedded CR and stripped CRLF terminators";
+    });
+
+    await runScenario("grep.matches_ripgrep_line_anchors_with_a_utf8_bom_and_crlf", async (env) => {
+      const path = "lines.txt";
+      seedPaths(env.cwd, { [path]: "\uFEFFneedle\nneedle\r\nneedle\n" });
+      const lf = await invoke(env, "grep", { path, pattern: "^needle$" });
+      assert(lf.event.isError === false, lf.text);
+      deepStrictEqual(lf.text, "lines.txt:1: needle\nlines.txt:3: needle");
+      const crlf = await invoke(env, "grep", { path, pattern: "^needle\\r$" });
+      assert(crlf.event.isError === false, crlf.text);
+      deepStrictEqual(crlf.text, "lines.txt:2: needle");
+      return "the BOM was consumed and CR participated in matching before being stripped from display";
+    });
+
+    await runScenario("[#22027] grep.requires_an_extra_match_for_the_limit_notice", async (env) => {
+      const path = "exact-limit.txt";
+      const pattern = "match";
+      const notice = "[1 matches limit reached. Use limit=2 for more, or refine pattern]";
+      seedPaths(env.cwd, { [path]: "match one\nx\nmatch two\ny" });
+      for (const context of [0, 1]) {
+        const exact = await invoke(env, "grep", { path, pattern, context, limit: 2 });
+        assert(exact.event.isError === false && !exact.text.includes("limit reached"), exact.text);
+        deepStrictEqual(exact.details?.matchLimitReached, undefined);
+        const over = await invoke(env, "grep", { path, pattern, context, limit: 1 });
+        assert(over.event.isError === false && over.text.includes(notice), over.text);
+        deepStrictEqual(over.details?.matchLimitReached, 1);
+      }
+      const fractional = await invoke(env, "grep", { path, pattern, limit: 1.5 });
+      assert(fractional.event.isError === false && fractional.text.includes(notice), fractional.text);
+      return "exact, exceeded, and fractional limits produced upstream notices and metadata";
+    });
+
+    await runScenario("[#22028] grep.ignores_the_user_ripgrep_config", async (env) => {
+      env.env.RIPGREP_CONFIG_PATH = join(env.root, "rg-config");
+      writeFileSync(env.env.RIPGREP_CONFIG_PATH, "--fixed-strings\n");
+      seedPaths(env.cwd, { "fixture.txt": "aXb\na.b\n" });
+      const { event, text } = await invoke(env, "grep", { path: "fixture.txt", pattern: "a.b", literal: false });
+      assert(event.isError === false && text.includes("fixture.txt:1: aXb") && text.includes("fixture.txt:2: a.b"), text);
+      return "the regex matched both lines with a fixed-string config in the child environment";
+    });
+
+    await runScenario("[#22029] grep.anchors_folder_globs_under_real_and_symlinked_roots", async (env) => {
+      seedPaths(env.cwd, { "repo/migrations/main/a.js": "hello\n", "repo/nested/migrations/main/b.js": "hello\n" });
+      const repo = join(env.cwd, "repo");
+      const link = join(env.cwd, "repo-link");
+      symlinkSync(repo, link);
+      const direct = "migrations/main/a.js:1: hello";
+      const nested = "nested/migrations/main/b.js:1: hello";
+      for (const path of [repo, link]) {
+        for (const [glob, expected] of [
+          ["migrations/main/*.js", direct],
+          ["**/migrations/main/*.js", [direct, nested]],
+          ["./migrations/main/*.js", direct],
+          ["!./migrations/**", nested],
+        ] as const) {
+          const { event, text } = await invoke(env, "grep", { path, pattern: "hello", glob });
+          assert(event.isError === false, text);
+          deepStrictEqual(typeof expected === "string" ? text : text.split("\n").sort(), expected);
+        }
+      }
+      return "anchored, any-depth, dot-slash, and negated globs agreed under both roots";
+    });
+
+    await runScenario("[#22035] find.strips_repeated_dot_slashes_and_preserves_basename_matching", async (env) => {
+      seedPaths(env.cwd, { "src/a.ts": "a", "package.json": "{}" });
+      for (const pattern of ["./src/*.ts", "./src/**/*.ts", "././src/*.ts"]) {
+        await expectFind(env, env.cwd, pattern, ["src/a.ts"]);
+      }
+      seedPaths(env.cwd, { "src/b.json": "{}" });
+      await expectFind(env, env.cwd, "./*.json", ["package.json", "src/b.json"]);
+      return "relative path patterns and recursive basename patterns both survived the prefix stripping";
+    });
+
+    await runScenario("[#22036] find.requires_an_extra_result_for_the_limit_notice", async (env) => {
+      seedPaths(env.cwd, { "a.txt": "a.txt", "b.txt": "b.txt", "c.txt": "c.txt" });
+      const args = { path: env.cwd, pattern: "*.txt" };
+      const exact = await invoke(env, "find", { ...args, limit: 3 });
+      assert(exact.event.isError === false, exact.text);
+      deepStrictEqual(exact.text.split("\n").sort(), ["a.txt", "b.txt", "c.txt"]);
+      deepStrictEqual(exact.details, undefined);
+      const over = await invoke(env, "find", { ...args, limit: 2 });
+      assert(over.event.isError === false, over.text);
+      const [listing, notice] = over.text.split("\n\n");
+      deepStrictEqual(listing.split("\n").length, 2);
+      deepStrictEqual(notice, "[2 results limit reached. Use limit=4 for more, or refine pattern]");
+      deepStrictEqual(over.details, { resultLimitReached: 2 });
+      return "the exact limit omitted details and an extra result triggered the notice";
+    });
+
+    await runScenario("[#22037] find.clamps_small_limits_and_floors_fractional_limits", async (env) => {
+      seedPaths(env.cwd, { "a.txt": "a.txt", "b.txt": "b.txt", "c.txt": "c.txt" });
+      for (const limit of [0, -5, 0.5, 1.9]) {
+        const { event, text, details } = await invoke(env, "find", { path: env.cwd, pattern: "*.txt", limit });
+        assert(event.isError === false, text);
+        const [listing, notice] = text.split("\n\n");
+        deepStrictEqual(listing.split("\n").length, 1);
+        deepStrictEqual(notice, "[1 results limit reached. Use limit=2 for more, or refine pattern]");
+        deepStrictEqual(details, { resultLimitReached: 1 });
+      }
+      return "all four inputs returned one entry with the same notice and details";
+    });
+
+    await runScenario("[#22038] find.reports_full_truncation_totals_for_a_byte_capped_listing", async (env) => {
+      const names = Array.from({ length: 300 }, (_, i) => `${String(i).padStart(3, "0")}${"x".repeat(193)}.txt`);
+      seedPaths(env.cwd, Object.fromEntries(names.map((name) => [name, ""])));
+      const { event, text, details } = await invoke(env, "find", { path: env.cwd, pattern: "*.txt" });
+      assert(event.isError === false, text);
+      const truncation = details?.truncation as { content?: string } | undefined;
+      const expected = streamTruncateHead(names.join("\n"), Number.MAX_SAFE_INTEGER);
+      deepStrictEqual(truncation, {
+        ...expected,
+        content: truncation?.content,
+        lastLinePartial: false,
+        maxLines: Number.MAX_SAFE_INTEGER,
+        maxBytes: STREAM_MAX_BYTES,
+      });
+      deepStrictEqual(truncation?.content?.split("\n").length, expected.outputLines);
+      deepStrictEqual(details?.resultLimitReached, undefined);
+      assert(text.endsWith("\n\n[50.0KB limit reached]"), text.slice(-120));
+      return "full totals and retained line counts agreed at the byte limit";
+    });
+
+    await runScenario("[#22041] ls.clamps_small_limits_and_floors_fractional_limits", async (env) => {
+      seedPaths(env.cwd, { "a.txt": "a.txt", "b.txt": "b.txt", "c.txt": "c.txt" });
+      for (const limit of [0, -5, 0.5, 1.9]) {
+        const { event, text, details } = await invoke(env, "ls", { path: env.cwd, limit });
+        assert(event.isError === false, text);
+        deepStrictEqual(text, "a.txt\n\n[1 entries limit reached. Use limit=2 for more]");
+        deepStrictEqual(details, { entryLimitReached: 1 });
+      }
+      return "all four inputs returned the first entry and identical metadata";
+    });
+
+    await runScenario("[#22042] ls.omits_limit_details_when_the_entry_count_equals_the_limit", async (env) => {
+      seedPaths(env.cwd, { "a.txt": "a.txt", "b.txt": "b.txt", "c.txt": "c.txt" });
+      const { event, text, details } = await invoke(env, "ls", { path: env.cwd, limit: 3 });
+      assert(event.isError === false, text);
+      deepStrictEqual(text, "a.txt\nb.txt\nc.txt");
+      deepStrictEqual(details, undefined);
+      return "the complete three-entry listing had no limit notice or metadata";
+    });
+
+    const assertAppliedPatch = (env: IsolatedEnv, path: string, patch: unknown, before: string, after: string) => {
+      assert(typeof patch === "string" && patch.length > 0, "expected a unified patch");
+      const dir = join(env.root, "patch-check");
+      seedPaths(dir, { [path]: before });
+      const applied = Bun.spawnSync(["git", "apply", "-"], { cwd: dir, env: env.env, stdin: Buffer.from(patch) });
+      assert(applied.exitCode === 0, applied.stderr.toString());
+      deepStrictEqual(readFileSync(join(dir, path), "utf8"), after);
+    };
+
+    await runScenario("[#22084] edit.keeps_a_nearby_line_equal_to_the_fuzzy_replacement", async (env) => {
+      const path = "fuzzy-preserve-duplicate-line.txt";
+      const original = ["replace me" + " ".repeat(3), "after" + " ".repeat(3), ""].join("\n");
+      const expected = ["after", "after" + " ".repeat(3), ""].join("\n");
+      seedPaths(env.cwd, { [path]: original });
+      const { event, text, details } = await invoke(env, "edit", { path, edits: [{ oldText: "replace me\n", newText: "after\n" }] });
+      assert(event.isError === false, text);
+      deepStrictEqual(readFileSync(join(env.cwd, path), "utf8"), expected);
+      assertAppliedPatch(env, path, details?.patch, original, expected);
+      return "the untouched line kept its spaces on disk and after applying the patch";
+    });
+
+    await runScenario("[#22085] edit.fuzzy_multi_edit_preserves_untouched_lines_in_the_file_and_patch", async (env) => {
+      const path = "fuzzy-preserve-multi.txt";
+      const before = "keep before\u0020\u0020";
+      const middle = "keep middle\u0020\u0020\u0020";
+      const after = "keep after\u0020\u0020";
+      const original = [before, "first target\u0020\u0020", "first after", middle, "second target\u0020\u0020", "second after", after, ""].join("\n");
+      const expected = [before, "FIRST", "FIRST2", middle, "SECOND", "SECOND2", after, ""].join("\n");
+      seedPaths(env.cwd, { [path]: original });
+      const { event, text, details } = await invoke(env, "edit", { path, edits: [
+        { oldText: "first target\nfirst after", newText: "FIRST\nFIRST2" },
+        { oldText: "second target\nsecond after", newText: "SECOND\nSECOND2" },
+      ] });
+      assert(event.isError === false, text);
+      deepStrictEqual(readFileSync(join(env.cwd, path), "utf8"), expected);
+      assertAppliedPatch(env, path, details?.patch, original, expected);
+      return "both fuzzy replacements preserved all untouched whitespace on disk and in the patch";
+    });
+
+    const assertWrittenEdit = async (
+      env: IsolatedEnv, path: string, original: string, edits: { oldText: string; newText: string }[], expected: string,
+    ) => {
+      seedPaths(env.cwd, { [path]: original });
+      const { event, text } = await invoke(env, "edit", { path, edits });
+      assert(event.isError === false, text);
+      deepStrictEqual(readFileSync(join(env.cwd, path)), Buffer.from(expected));
+    };
+
+    await runScenario("[#22094] edit.keeps_crlf_when_the_first_line_ends_with_lf", async (env) => {
+      await assertWrittenEdit(env, "mixed-lf-first.txt", "a\nb\r\nX = 1\r\n",
+        [{ oldText: "X = 1", newText: "X = 2" }], "a\nb\r\nX = 2\r\n");
+      return "the edited CRLF line kept its terminator";
+    });
+
+    await runScenario("[#22095] edit.keeps_lf_when_the_first_line_ends_with_crlf", async (env) => {
+      await assertWrittenEdit(env, "mixed-crlf-first.txt", "a\r\nb\nc",
+        [{ oldText: "c", newText: "C" }], "a\r\nb\nC");
+      return "both original terminators survived an edit to the unterminated last line";
+    });
+
+    await runScenario("[#22096] edit.keeps_an_untouched_lone_cr", async (env) => {
+      await assertWrittenEdit(env, "lone-cr.txt", "a\rb\nX = 1\n",
+        [{ oldText: "X = 1", newText: "X = 2" }], "a\rb\nX = 2\n");
+      return "the lone CR was preserved in the file bytes";
+    });
+
+    await runScenario("[#22097] edit.uses_each_replaced_lines_ending_for_its_insertions", async (env) => {
+      await assertWrittenEdit(env, "mixed-multi.txt", "lf1\nlf2\ncr1\r\ncr2\r\n", [
+        { oldText: "lf1\n", newText: "A\nB\n" },
+        { oldText: "cr1\n", newText: "C\nD\n" },
+      ], "A\nB\nlf2\nC\r\nD\r\ncr2\r\n");
+      return "the two replacements inserted LF and CRLF respectively";
+    });
+
+    await runScenario("[#22098] edit.preserves_mixed_endings_when_fuzzy_matching_widens_to_a_line", async (env) => {
+      await assertWrittenEdit(env, "mixed-fuzzy.txt", "a\r\nfoo   \r\nb\n",
+        [{ oldText: "foo\n", newText: "FOO\n" }], "a\r\nFOO\r\nb\n");
+      return "widening the fuzzy span preserved the surrounding LF and CRLF bytes";
+    });
+
+    await runScenario("[#22099] edit.keeps_two_line_breaks_when_a_splice_joins_cr_and_lf", async (env) => {
+      for (const [index, { newText, written, diffed }] of [
+        { newText: "\nB", written: "a\r\n\nB\nc", diffed: "a\n\nB\nc" },
+        { newText: "", written: "a\r\n\nc", diffed: "a\n\nc" },
+      ].entries()) {
+        const path = `cr-seam-${index}.txt`;
+        seedPaths(env.cwd, { [path]: "a\rb\nc" });
+        const { event, text, details } = await invoke(env, "edit", { path, edits: [{ oldText: "b", newText }] });
+        assert(event.isError === false, text);
+        deepStrictEqual(readFileSync(join(env.cwd, path)), Buffer.from(written));
+        assertAppliedPatch(env, path, details?.patch, "a\nb\nc", diffed);
+      }
+      return "insertion and deletion both kept two line breaks in the file and the normalized patch";
+    });
+
+    await runScenario("[#19801] read.omits_the_dimension_note_for_an_unchanged_image", async (env) => {
+      const path = "square.png";
+      const png = Buffer.from(createSolidRgbPng(100, 100, 10, 20, 30));
+      writeFileSync(join(env.cwd, path), png);
+      const { event, text, messages } = await invoke(env, "read", { path });
+      assert(event.isError === false, text);
+      deepStrictEqual(text, "Read image file square.png [image/png]");
+      deepStrictEqual(findImagePayloads(messages, "image/png"), [png.toString("base64")]);
+      return "the unchanged 100×100 image reached the provider without a dimension note";
+    });
+
+    await runScenario("[#19802] read.formats_the_dimensions_and_two_decimal_coordinate_scale", async (env) => {
+      const path = "landscape.png";
+      // Use the same two-to-one reduction as the formatter test, at the CLI's default limits.
+      writeFileSync(join(env.cwd, path), createSolidRgbPng(4000, 2000, 10, 20, 30));
+      const { event, text, messages } = await invoke(env, "read", { path });
+      assert(event.isError === false, text);
+      deepStrictEqual(text.split("\n").slice(1), [
+        "[Image: original 4000x2000, displayed at 2000x1000. Multiply coordinates by 2.00 to map to original image.]",
+      ]);
+      const images = ["image/png", "image/jpeg"].flatMap(mime => findImagePayloads(messages, mime));
+      deepStrictEqual(images.length, 1);
+      deepStrictEqual(parseImageDimsFromBytes(Buffer.from(images[0], "base64")), { width: 2000, height: 1000 });
+      return "the note reported both sizes and the 2.00 scale of the emitted attachment";
+    });
   } finally {
     mock.stop();
     for (const sp of spillFilesToClean) {
