@@ -54,13 +54,6 @@ pub fn plan_crash_recovery_with_policy(
     let report = RecoveryReport.zero()
     let next_id = snap.next_record_id
 
-    let active_live_docs: Vec<marrow.cyto_core.DocumentId> = []
-    snap.documents.for_each { _, doc =>
-        if doc.kind == "pi.live" && doc.retired_at is .None {
-            active_live_docs.push(doc.id)
-        }
-    }
-
     let tasks_snapshot: Vec<marrow.cyto_core.TaskRecord> = []
     let failed_holds: Vec<marrow.cyto_core.TaskId> = []
     snap.tasks.for_each { _, t =>
@@ -111,11 +104,27 @@ pub fn plan_crash_recovery_with_policy(
     let exhausted = Set.new<marrow.cyto_core.TaskId>()
     let unanswered: Vec<(marrow.cyto_core.ConversationRecord, Option<marrow.cyto_core.SubmissionRecord>, str)> = []
     let parked = Set.new<marrow.cyto_core.TaskId>()
+    let sleeping_rounds = Set.new<marrow.cyto_core.TaskId>()
+    let open_parks = Map.new<marrow.cyto_core.TaskId, marrow.cyto_core.DocumentRecord>()
+    let progress = Map.new<str, marrow.cyto_core.DocumentRecord>()
+    let slot_details = Map.new<marrow.cyto_core.TaskId, str>()
     let legacy_gate_wakes = Map.new<marrow.cyto_core.TaskId, marrow.cyto_core.DocumentRecord>()
     snap.documents.for_each { _, doc =>
-        if doc.kind == TOOL_PARK_DOC_KIND && doc.retired_at.is_none() {
+        if doc.retired_at.is_some() { return }
+        if doc.kind == TOOL_PROGRESS_DOC_KIND && doc.scope is .Conversation { conversation_id } {
+            progress.insert("${conversation_id.raw}:${doc.key}", doc.clone())
+        }
+        if doc.kind == TOOL_PARK_DOC_KIND {
             if (try std.json.decode<ToolParkRecord>(doc.value_json)) is .Ok(park) && !park.closed {
                 let _ = parked.insert(park.task_id)
+                if snap.tasks.lookup(park.task_id) is .Some(t) && !aborted.contains(t.id) {
+                    if t.state.is_sleeping() && !t.background && t.parent_task_id is .Some(parent) {
+                        let _ = sleeping_rounds.insert(parent)
+                    }
+                    if t.state == .Running {
+                        open_parks.insert(t.id, closed_park_document(doc, park, "interrupted"))
+                    }
+                }
                 // A legacy gate already Running before its deadline claimed a real wake.
                 if park.gate_phase && park.deadline_ms is .Some(deadline)
                     && snap.tasks.lookup(park.task_id) is .Some(task) && task.state == .Running
@@ -125,6 +134,28 @@ pub fn plan_crash_recovery_with_policy(
             }
         }
     }
+
+    // A claimed tool round is Running, but no provider request has started.
+    // Classify it before deciding whether a crash exhausted provider retries.
+    let claimed_rounds = Set.new<marrow.cyto_core.TaskId>()
+    let active_live_docs: Vec<marrow.cyto_core.DocumentId> = []
+    snap.documents.for_each { _, doc =>
+        if doc.kind != "pi.live" || doc.retired_at.is_some() { return }
+        if live_round_owner(snap, doc) is .Some(gen) && !aborted.contains(gen.id) {
+            if gen.state == .Running { let _ = claimed_rounds.insert(gen.id) }
+            if json_field_get(doc.value_json, "tools") is .Some(raw) && parse_json_array_items(raw) is .Ok(slots) {
+                for slot in slots {
+                    if json_field_get(slot, "details") is .Some(details) {
+                        let tid = std.json.Cursor.new(slot).u64_or("taskId", 0) ?? 0
+                        slot_details.insert(marrow.cyto_core.TaskId.new(tid), details)
+                    }
+                }
+            }
+            return
+        }
+        active_live_docs.push(doc.id)
+    }
+
     for task in tasks_snapshot {
         if !(task.kind is .Generation { .. }) { continue }
         let canceled = aborted.contains(task.id)
@@ -140,7 +171,7 @@ pub fn plan_crash_recovery_with_policy(
                 parent = .Some(id)
             }
         } else {
-            if (task.state != .Running && !generation_waiting_on_tools(task)) || task.attempt < task.max_attempts { continue }
+            if task.state != .Running || task.attempt < task.max_attempts || claimed_rounds.contains(task.id) { continue }
             let _ = exhausted.insert(task.id)
         }
         if snap.conversations.lookup(task.conversation_id) is .Some(conv) && conv.active_submission is .Some(sid) {
@@ -157,12 +188,17 @@ pub fn plan_crash_recovery_with_policy(
         }
     }
 
+    let heads = Map.new<marrow.cyto_core.ConversationId, marrow.cyto_core.RecordId>()
     for task in tasks_snapshot {
         if aborted.contains(task.id) { continue }
         if task.parent_task_id is .Some(parent) && exhausted.contains(parent) {
             if close_tool_park(snap, task.id, "generation retry budget exhausted") is .Some(doc) {
                 parks_to_close.push(doc)
             }
+        }
+        if task.kind is .ToolCall { .. } && task.state == .Running {
+            let cid = task.conversation_id
+            if !heads.contains(cid) && latest_head_entry_id(snap, cid) is .Some(id) { heads.insert(cid, id) }
         }
     }
 
@@ -215,13 +251,18 @@ pub fn plan_crash_recovery_with_policy(
             next_id += 1u64
         }
 
+        let waiting: Vec<marrow.cyto_core.TaskRecord> = []
+        let runnable_rounds = Set.new<marrow.cyto_core.TaskId>()
         // 2. Reconcile all non-terminal tasks.
         for i in 0..tasks_snapshot.len() {
             let t = tasks_snapshot[i].clone()
             if aborted.contains(t.id) { continue }
             match t.kind.clone() {
                 .Generation { model_id, turn_index, phase: _ } => {
-                    if t.state is .Running || t.state is .Cancelling || generation_waiting_on_tools(t) {
+                    if generation_waiting_on_tools(t) || claimed_rounds.contains(t.id) {
+                        // Decide after classifying all children, regardless of task order.
+                        waiting.push(t.clone())
+                    } else if t.state is .Running || t.state is .Cancelling {
                         if t.attempt < t.max_attempts {
                             report.generations_requeued += 1u64
                             wtx.put_task(marrow.cyto_core.TaskRecord {
@@ -260,62 +301,92 @@ pub fn plan_crash_recovery_with_policy(
                     let cur_policy_opt = current_replay(tool_name.clone())
                     let both_safe = replay == .Safe && cur_policy_opt == .Some(.Safe)
                     let parent_ended = t.parent_task_id is .Some(parent) && exhausted.contains(parent)
+                    if !t.background && t.state == .Pending && t.parent_task_id is .Some(parent) {
+                        let _ = runnable_rounds.insert(parent)
+                    }
                     if !parent_ended && parked.contains(t.id) && (t.state.is_sleeping() || t.state == .Pending) { continue }
-                    if (!both_safe && post_intent) || parent_ended {
+                    let saved_progress = progress.lookup("${t.conversation_id.raw}:$call_id")
+                    // A reserved wake is Pending. Once claimed, even a gate
+                    // still carrying its checkpoint is a running invocation.
+                    let at_limit = !parent_ended && both_safe && t.state == .Running
+                        && (post_intent || parked.contains(t.id)) && t.max_attempts > 0 && t.attempt >= t.max_attempts
+                    if (!both_safe && post_intent) || parent_ended || at_limit {
                         // NEVER re-execute post-intent Unsafe (or now-unsafe/deselected) tools!
                         // Emit Interrupted + synthetic tool result entry.
-                        report.unsafe_tools_interrupted += 1u64
-                        let reason_msg = if parent_ended {
+                        if !at_limit { report.unsafe_tools_interrupted += 1u64 }
+                        let reason_msg = if at_limit {
+                            "Tool $tool_name was interrupted ${t.attempt} times in a row; it is not run again"
+                        } else if parent_ended {
                             "generation retry budget exhausted after crash; tool not replayed"
                         } else if cur_policy_opt is .None {
                             "tool $tool_name is no longer selected; interrupted after intent"
                         } else {
                             "process crashed after tool intent was committed; not replayed"
                         }
+                        if !parent_ended && open_parks.lookup(t.id) is .Some(doc) {
+                            wtx.put_document(doc.clone(), false, doc.value_json.clone())
+                        }
+                        let message = if at_limit || parent_ended || cur_policy_opt.is_none() { reason_msg.clone() }
+                            else { "Tool $tool_name was interrupted and may have partially run" }
+                        let diagnostic = "<harness>\n[error] $message\n</harness>"
+                        let output = if saved_progress is .Some(doc)
+                            && (try std.json.decode<ToolProgressState>(doc.value_json)) is .Ok(saved)
+                            && saved.committed && !saved.output.is_empty() {
+                            "${saved.output}|$diagnostic"
+                        } else { diagnostic }
                         let payload = std.json.Writer.new()
                         payload.object { mut w =>
                             w.field_str("call_id", call_id)
                             w.field_str("tool", tool_name)
-                            w.field_str("status", "interrupted")
+                            w.field_str("status", if at_limit { "failed" } else { "interrupted" })
+                            if at_limit {
+                                w.field_array("diagnostics") { mut list =>
+                                    list.object { mut item =>
+                                        item.field_str("code", "restart_limit")
+                                        item.field_str("severity", "error")
+                                        item.field_str("message", message)
+                                    }
+                                }
+                            }
                             w.field_str("error", reason_msg)
                             w.field_str("toolCallId", call_id)
                             w.field_str("toolName", tool_name)
-                            w.field_str("output", reason_msg)
+                            w.field_str("output", output)
                             w.field_bool("isError", true)
                             w.field_i64("timestamp", now_ms)
                         }
                         let synth_json = payload.finish()
-                        wtx.put_task(marrow.cyto_core.TaskRecord {
-                            id: t.id
-                            conversation_id: t.conversation_id
-                            parent_task_id: t.parent_task_id
-                            kind: .ToolCall { call_id: call_id.clone(), tool_name: tool_name.clone(), replay, cancel_grace_ms, phase }
-                            state: .Terminal {
-                                outcome: .Interrupted {
-                                    reason: "unsafe tool interrupted by crash"
-                                    synthetic_result_json: .Some(synth_json.clone())
-                                }
+                        if slot_details.lookup(t.id) is .Some(details) {
+                            if json_set_at_path(synth_json, ["details"], 0, details) is .Ok(enriched) { synth_json = enriched }
+                        }
+                        let ended = t.clone()
+                        ended.state = .Terminal { outcome: if at_limit {
+                            marrow.cyto_core.TaskOutcome.Failed { error: "restart_limit" }
+                        } else {
+                            marrow.cyto_core.TaskOutcome.Interrupted {
+                                reason: "unsafe tool interrupted by crash", synthetic_result_json: .Some(synth_json.clone())
                             }
-                            abort_requested: t.abort_requested
-                            background: t.background
-                            attempt: t.attempt
-                            max_attempts: t.max_attempts
-                            created_at_ms: t.created_at_ms
-                            updated_at_ms: now_ms
-                        })
+                        } }
+                        ended.updated_at_ms = now_ms
+                        wtx.put_task(ended)
                         let synth_id = marrow.cyto_core.RecordId.new(next_id)
                         next_id += 1u64
                         wtx.append_entry(marrow.cyto_core.EntryDraft {
                             id: synth_id
                             conversation_id: t.conversation_id
-                            parent_id: .None
+                            parent_id: heads.lookup(t.conversation_id)
                             is_head: true
                             kind: "tool_result_synthetic"
                             payload_json: synth_json
                         })
+                        heads.insert(t.conversation_id, synth_id)
                     } else if t.state is .Running || t.state is .Cancelling {
                         // Safe (or pre-intent) tool can re-execute cleanly.
+                        if !t.background && t.parent_task_id is .Some(parent) {
+                            let _ = runnable_rounds.insert(parent)
+                        }
                         report.safe_tools_requeued += 1u64
+                        if saved_progress is .Some(doc) { clear_tool_output(mut wtx, doc) }
                         if legacy_gate_wakes.lookup(t.id) is .Some(doc) {
                             wtx.put_document(doc.clone(), false, doc.value_json.clone())
                         }
@@ -437,6 +508,18 @@ pub fn plan_crash_recovery_with_policy(
             }
         }
 
+        for owner in waiting {
+            let next = owner.clone()
+            if sleeping_rounds.contains(owner.id) && !runnable_rounds.contains(owner.id) {
+                if generation_waiting_on_tools(owner) { continue }
+                next.state = .WaitingSignal { signal_key: "pi.tools:${owner.id.raw}" }
+            } else {
+                next.state = .Pending
+                report.generations_requeued += 1
+            }
+            next.updated_at_ms = now_ms
+            wtx.put_task(next)
+        }
         marrow.cyto_core.WriteTx.finish(move wtx)
     }
 
@@ -477,6 +560,10 @@ pub fn recover_on_startup_live(
     let snap = match try marrow.cyto_store.DurableStore.snapshot() {
         .Ok(s) => s
         .Err(e) => fail map_store_err(e)
+    }
+    let rounds: Vec<marrow.cyto_core.DocumentRecord> = []
+    snap.documents.for_each { _, doc =>
+        if live_round_owner(snap, doc).is_some() { rounds.push(doc.clone()) }
     }
     let (report, plan_opt) = plan_crash_recovery(
         move snap,
@@ -519,6 +606,8 @@ pub fn recover_on_startup_live(
                 _ => ()
             }
         }
+        // Slot references must use the actual allocated entry ids.
+        for round in rounds { restore_tool_slots(round, mut reserved)? }
         let _ = coord.commit_one(reserved, now_ms)?
     }
     report
@@ -548,7 +637,7 @@ pub fn drain_outbox(
         fence_token: coord.fence_token, owner_id: coord.owner_id.clone(), now_ms,
         lease_ttl_ms: coord.lease_ttl_ms, plans: []
     }
-    let (slot, ticket) = match try enter_writer_queue(req, "outbox-consumer", session_snapshot()?) {
+    let (slot, ticket, _) = match try enter_writer_queue(req, "outbox-consumer", session_snapshot()?) {
         .Ok(pair) => pair
         .Err(.Busy) => return 0u64
         .Err(e) => fail map_store_err(e)

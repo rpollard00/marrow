@@ -217,6 +217,7 @@ priv fn slot_change(
         ops.push(.Set { path: ["tools", "$i", "output"], value_json: std.json.encode(text) })
     }
     if result is .Some(id) { ops.push(.Set { path: ["tools", "$i", "entry"], value_json: "${id.raw}" }) }
+    if status == "sleeping" { ops.push(.Delete { path: ["tools", "$i", "output"] }) }
     if status == "done" {
         for key in ["output", "details", "diagnostics"] { ops.push(.Delete { path: ["tools", "$i", key.clone()] }) }
     }
@@ -391,4 +392,99 @@ priv fn handoff_tool_round(
     tx.staged_tasks.push(next)
     if tx.commit_with_harness(mut h, .None, now_ms) is .Err(e) { fail e }
     (id, turn_index)
+}
+
+// The tools array replaces the streaming generation at handoff. It is a
+// committed checkpoint, including any diagnostics from a parked invocation.
+priv fn live_round_owner(
+    snap: marrow.cyto_core.SnapshotView, doc: marrow.cyto_core.DocumentRecord
+) -> Option<marrow.cyto_core.TaskRecord> {
+    if doc.kind != "pi.live" || doc.retired_at.is_some() { return .None }
+    let .Conversation { conversation_id } = doc.scope else { return .None }
+    let root = std.json.Cursor.new(doc.value_json)
+    let run = root.field("run") ?? return .None
+    let id = marrow.cyto_core.TaskId.new(run.u64_or("taskId", 0) ?? return .None)
+    let .Some(task) = snap.tasks.lookup(id) else { return .None }
+    if task.conversation_id != conversation_id || !(task.kind is .Generation { .. })
+        || task.state.is_terminal() || task.abort_requested || task.state == .Cancelling { return .None }
+    let tools = root.field("tools") ?? return .None
+    if (try root.field("generation")).is_ok() || (try tools.index(0)).is_err() { return .None }
+    .Some(task)
+}
+
+priv fn restore_tool_slots(
+    round: marrow.cyto_core.DocumentRecord, mut plan: marrow.cyto_core.CommitPlan
+) -> () fails { RuntimeError } {
+    let .Conversation { conversation_id } = round.scope else { return }
+    if plan.touched_docs.contains(round.id) { return }
+    let replay = Set.new<marrow.cyto_core.TaskId>()
+    let interrupted = Map.new<str, marrow.cyto_core.RecordId>()
+    for op in plan.ops {
+        if op is .PutTask { task } && task.conversation_id == conversation_id
+            && task.kind is .ToolCall { .. } && task.state == .Pending {
+            let _ = replay.insert(task.id)
+        }
+        if op is .AppendEntry { entry } && entry.conversation_id == conversation_id
+            && entry.kind == "tool_result_synthetic"
+            && extract_json_str_field(entry.payload_json, "toolCallId") is .Some(call_id) {
+            interrupted.insert(call_id, entry.id)
+        }
+    }
+    let edits: Vec<DocOp> = []
+    let slots = std.json.Cursor.new(round.value_json).field("tools") ?? return
+    let i: u64 = 0
+    while (slots.next_elem() ?? .None) is .Some(slot) {
+        let id = marrow.cyto_core.TaskId.new(slot.u64_or("taskId", 0) ?? 0)
+        if replay.contains(id) {
+            edits.push(.Set { path: ["tools","$i","status"], value_json: "\"pending\"" })
+            edits.push(.Delete { path: ["tools","$i","output"] })
+        } else if interrupted.lookup(slot.str_or("callId", "") ?? "") is .Some(entry) {
+            edits.push(.Set { path: ["tools","$i","status"], value_json: "\"done\"" })
+            edits.push(.Set { path: ["tools","$i","entry"], value_json: "${entry.raw}" })
+            for field in ["output", "details", "diagnostics"] {
+                edits.push(.Delete { path: ["tools","$i",field.clone()] })
+            }
+        }
+        i += 1
+    }
+    if edits.is_empty() { return }
+    let .Ok(value) = apply_doc_ops(round.value_json, edits) else { fail .InvalidState { msg: "invalid recovered tool slots" } }
+    let doc = round.clone()
+    doc.value_json = value.clone()
+    plan.touched_docs.push(doc.id)
+    plan.ops.push(.PutDocument { doc, is_delta: false, content_json: value })
+}
+
+// Once the slot is folded into its result the live fields go away. Carry
+// the parked invocation's details unless the resumed tool replaced them.
+priv fn parked_result(
+    doc: marrow.cyto_core.DocumentRecord, index: u64, task: marrow.cyto_core.TaskRecord, result: str, now_ms: i64
+) -> str {
+    let .ToolCall { call_id, .. } = task.kind else { return result.clone() }
+    if extract_json_str_field(result, "toolCallId") != .Some(call_id.clone()) { return result.clone() }
+    let duration = std.num.max(now_ms, task.created_at_ms) - task.created_at_ms
+    let .Ok(value) = json_set_at_path(result, ["durationMs"], 0, "$duration") else { return result.clone() }
+    let path: Vec<str> = ["tools", "$index"]
+    let .Some(slot) = json_get_at_path(doc.value_json, path) else { return value }
+    if json_field_get(result, "details").is_none() && json_field_get(slot, "details") is .Some(details) {
+        if json_set_at_path(value, ["details"], 0, details) is .Ok(next) { value = next }
+    }
+    if json_field_get(result, "diagnostics").is_none() && json_field_get(slot, "diagnostics") is .Some(diagnostics) {
+        if json_set_at_path(value, ["diagnostics"], 0, diagnostics) is .Ok(next) { value = next }
+        let output = extract_json_str_field(result, "output") ?? ""
+        let cursor = std.json.Cursor.new(diagnostics)
+        let block = ""
+        while (cursor.next_elem() ?? .None) is .Some(d) {
+            let .Ok(message) = try d.field("message") else { continue }
+            let text = message.as_str() ?? continue
+            let severity = d.str_or("severity", "info") ?? "info"
+            block.push("\n[$severity] $text")
+        }
+        if !block.is_empty() {
+            if !output.is_empty() { output.push("|") }
+            output.push("<harness>$block\n</harness>")
+            if json_set_at_path(value, ["output"], 0, std.json.encode(output)) is .Ok(next) { value = next }
+        }
+    }
+    value
 }

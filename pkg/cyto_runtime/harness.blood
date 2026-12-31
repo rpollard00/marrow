@@ -1941,21 +1941,22 @@ pub fn DurableHarness.begin_tool_call(
             fail .InvalidState { msg: "tool owner cannot accept new work" }
         }
     }
-    let reserved: Option<marrow.cyto_core.TaskId> = .None
+    let reserved: Option<marrow.cyto_core.TaskRecord> = .None
     let duplicate = false
     snap.tasks.for_each { _, child =>
         if child.parent_task_id != parent_task_id || child.conversation_id != conv_id || child.state.is_terminal() { return }
         let .ToolCall { call_id: active, tool_name: name, phase, .. } = child.kind else { return }
         if active != call_id { return }
         if child.state == .Pending && !child.abort_requested && phase == .PendingIntent && name == tool_name
-            && !background && live_tool_slot(snap, child).is_some() && reserved.is_none() {
-            reserved = .Some(child.id)
+            && !background && !pending_gate_expiry(snap, child) && live_tool_slot(snap, child).is_some() && reserved.is_none() {
+            reserved = .Some(child.clone())
         } else { duplicate = true }
     }
     if duplicate { fail .InvalidState { msg: "tool call $call_id already has live work" } }
-    let tid = match reserved {
-        .Some(id) => id
-        .None => marrow.cyto_core.TaskId.new(session_alloc_id("task")?)
+    // Rebinding a recovered slot must not reset its restart budget.
+    let (tid, attempt, max_attempts) = match reserved {
+        .Some(saved) => (saved.id, saved.attempt, saved.max_attempts)
+        .None => (marrow.cyto_core.TaskId.new(session_alloc_id("task")?), 1u32, 3u32)
     }
     let task = marrow.cyto_core.TaskRecord {
         id: tid
@@ -1971,8 +1972,8 @@ pub fn DurableHarness.begin_tool_call(
         state: .Running
         abort_requested: false
         background
-        attempt: 1u32
-        max_attempts: 3u32
+        attempt
+        max_attempts
         created_at_ms: now_ms
         updated_at_ms: now_ms
     }
@@ -2076,6 +2077,13 @@ priv fn tool_gate_deadline_reserved(
     tool_gate_has_unmarked_null_wake(doc, park)
 }
 
+// A timer reservation leaves the gate pending for an explicit expiry
+// decision. Generic phase admission must never turn it into a running call.
+priv fn pending_gate_expiry(snap: marrow.cyto_core.SnapshotView, task: marrow.cyto_core.TaskRecord) -> bool {
+    task.state == .Pending && task.kind is .ToolCall { .. }
+        && find_tool_park_doc(snap, task.id) is .Some((doc, park)) && tool_gate_deadline_reserved(task, doc, park)
+}
+
 priv fn expire_tool_park(
     mut harness: DurableHarness, move snap: marrow.cyto_core.SnapshotView,
     task: marrow.cyto_core.TaskRecord, park_doc: marrow.cyto_core.DocumentRecord, park_rec: ToolParkRecord, now_ms: i64
@@ -2131,6 +2139,11 @@ priv fn park_tool_internal(
         return .Err("tool task ${task_id.raw} cannot park in its current state")
     }
 
+    let existing_park_opt = find_tool_park_doc(snap, task_id)
+    if task.state != .Running && existing_park_opt is .Some((_, previous)) && !previous.closed {
+        return .Err("tool must claim its wake before parking again")
+    }
+
     // Validate wait condition: must wait on a non-empty signal_key OR a deadline_ms.
     let valid_sig = match signal_key.clone() {
         .Some(k) => !k.trim().is_empty()
@@ -2163,7 +2176,6 @@ priv fn park_tool_internal(
     }
 
     // Check prior park doc: reject re-parking on a signal key that already woke this call!
-    let existing_park_opt = find_tool_park_doc(snap, task_id)
     let prior_woken: Vec<str> = []
     let doc_id: marrow.cyto_core.DocumentId = marrow.cyto_core.DocumentId.new(0u64)
     let next_ver: u32 = 1u32
@@ -2271,15 +2283,23 @@ priv fn park_tool_internal(
         ))
         .None => .None
     }
+    let slot = slot_change(snap, task, "sleeping", .None, .None)?
+    let progress: Option<marrow.cyto_core.DocumentRecord> = if slot.is_some() {
+        let .ToolCall { call_id: id, .. } = task.kind else { fail .InvalidState { msg: "missing tool call" } }
+        find_active_doc_in_snap(snap, TOOL_PROGRESS_DOC_KIND, .Conversation { conversation_id: task.conversation_id }, id)
+    } else { .None }
     let plan = plan_task_commit(move snap) { move rtx =>
         let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
         if wait_doc is .Some(doc) { wtx.put_document(doc.clone(), false, doc.value_json.clone()) }
+        if slot is .Some((doc, delta, content)) { wtx.put_document(doc.clone(), delta, content.clone()) }
+        if progress is .Some(doc) { clear_tool_output(mut wtx, doc) }
         wtx.put_task(updated_task.clone())
         wtx.put_document(park_doc.clone(), false, park_json.clone())
         marrow.cyto_core.WriteTx.finish(move wtx)
     }
     if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
         harness.wakes.apply_delta(res.delta)
+        publish_slot(mut harness.session, slot, res.new_seq)
     }
     if updated_task.state is .WaitingSignal { .. } && deadline_ms is .Some(wake_at_ms) {
         harness.wakes.timers.push(marrow.cyto_core.WakeEntry { task_id, conversation_id: task.conversation_id, wake_at_ms })
@@ -2311,7 +2331,7 @@ pub fn DurableHarness.evaluate_tool_gates(
     let .ToolCall { call_id, tool_name, replay, cancel_grace_ms, phase: .PendingIntent } = task.kind else {
         fail .InvalidState { msg: "tool task ${task_id.raw} is past its intent gate" }
     }
-    if task.abort_requested || !(task.state == .Pending || task.state == .Running) {
+    if task.abort_requested || owner_aborting(snap, task) || !(task.state == .Pending || task.state == .Running) {
         fail .InvalidState { msg: "tool task ${task_id.raw} cannot commit intent in its current state" }
     }
     if task.parent_task_id is .Some(parent_id) && snap.tasks.lookup(parent_id) is .Some(parent) {
@@ -2417,6 +2437,25 @@ pub fn DurableHarness.park_tool_call(
     park_tool_internal(mut harness, task_id, false, signal_key, deadline_ms, checkpoint_json, now_ms)?
 }
 
+// The terminal task revision and park closure are the cancellation claim.
+// Commit both against the snapshot that supplied the callback checkpoint.
+priv fn abort_park(
+    mut harness: DurableHarness, move snap: marrow.cyto_core.SnapshotView,
+    task: marrow.cyto_core.TaskRecord, now_ms: i64
+) -> () needs { marrow.cyto_store.DurableStore } fails { RuntimeError } {
+    let (ended, closed) = task_abortion(snap, task, false, "parked tool aborted", now_ms)
+    let .Some(doc) = closed else { fail .InvalidState { msg: "park cancellation superseded" } }
+    let plan = plan_task_commit(move snap) { move rtx =>
+        let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+        wtx.put_task(ended.clone())
+        wtx.put_document(doc.clone(), false, doc.value_json.clone())
+        marrow.cyto_core.WriteTx.finish(move wtx)
+    }
+    let .Some(res) = harness.session.coord.commit_one(plan, now_ms)?
+        else { fail .InvalidState { msg: "park cancellation not committed" } }
+    harness.wakes.apply_delta(res.delta)
+}
+
 /// Resumes a durably parked tool call (works seamlessly after full SQLite close & reopen!).
 /// Handles approval/denial, deadline expiry (closing late answers), abort, and wake-key tracking.
 pub fn DurableHarness.resume_parked_tool(
@@ -2451,7 +2490,9 @@ pub fn DurableHarness.resume_parked_tool(
     if task.state.is_terminal() {
         return .AlreadyClosed { reason: "task ended" }
     }
-    let reason = if task.abort_requested { ToolWakeReason.Aborted } else { reason }
+    let reason = if task.abort_requested || task.state == .Cancelling || owner_aborting(snap, task) {
+        ToolWakeReason.Aborted
+    } else { reason }
     // Running owns this delivery for the active lease. Recovery can return
     // the task to Pending while keeping the checkpoint and wake intact.
     if task.state != .Pending && !task.state.is_sleeping() && !(reason is .Aborted) {
@@ -2471,42 +2512,7 @@ pub fn DurableHarness.resume_parked_tool(
     }
 
     if reason is .Aborted {
-        park_rec.closed = true
-        park_rec.closed_reason = .Some("aborted")
-        let pjson = std.json.encode(park_rec)
-        let upd_doc = marrow.cyto_core.DocumentRecord {
-            id: park_doc.id
-            kind: park_doc.kind
-            family: park_doc.family
-            key: park_doc.key
-            scope: park_doc.scope
-            version: park_doc.version + 1u32
-            created_at: park_doc.created_at
-            retired_at: .None
-            value_json: pjson.clone()
-        }
-        let upd_task = marrow.cyto_core.TaskRecord {
-            id: task.id
-            conversation_id: task.conversation_id
-            parent_task_id: task.parent_task_id
-            kind: task.kind
-            state: .Terminal { outcome: .Aborted { forced: false, reason: "parked tool aborted" } }
-            abort_requested: true
-            background: task.background
-            attempt: task.attempt
-            max_attempts: task.max_attempts
-            created_at_ms: task.created_at_ms
-            updated_at_ms: now_ms
-        }
-        let plan = plan_task_commit(move snap) { move rtx =>
-            let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
-            wtx.put_task(upd_task.clone())
-            wtx.put_document(upd_doc.clone(), false, pjson.clone())
-            marrow.cyto_core.WriteTx.finish(move wtx)
-        }
-        if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
-            harness.wakes.apply_delta(res.delta)
-        }
+        abort_park(mut harness, move snap, task, now_ms)?
         return .Aborted
     }
 
@@ -2585,14 +2591,17 @@ pub fn DurableHarness.resume_parked_tool(
         updated_at_ms: now_ms
     }
 
+    let slot = slot_change(snap, task, "running", .None, .None)?
     let plan = plan_task_commit(move snap) { move rtx =>
         let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
         wtx.put_task(upd_task.clone())
+        if slot is .Some((doc, delta, content)) { wtx.put_document(doc.clone(), delta, content.clone()) }
         if upd_doc is .Some(doc) { wtx.put_document(doc.clone(), false, doc.value_json.clone()) }
         marrow.cyto_core.WriteTx.finish(move wtx)
     }
     if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
         harness.wakes.apply_delta(res.delta)
+        publish_slot(mut harness.session, slot, res.new_seq)
     }
     if harness.telemetry.enabled {
         let si = harness.telemetry.begin_phase_span(
@@ -2626,13 +2635,16 @@ pub fn DurableHarness.finish_tool_call(
     let snap = session_snapshot()?
     let task = tool_for_settlement(snap, task_id)?
     let decision = after_tool_hook(raw_output_json.clone(), is_error)
-    let final_output = raw_output_json.clone()
+    let final_output = if decision is .Keep && find_tool_park_doc(snap, task_id) is .Some((_, park))
+        && !park.gate_phase && live_tool_slot(snap, task) is .Some((doc, index)) {
+        parked_result(doc, index, task, raw_output_json, now_ms)
+    } else { raw_output_json.clone() }
     let terminate_round = false
     let blocked = false
     let final_outcome = if is_error {
-        marrow.cyto_core.TaskOutcome.Failed { error: raw_output_json.clone() }
+        marrow.cyto_core.TaskOutcome.Failed { error: final_output.clone() }
     } else {
-        marrow.cyto_core.TaskOutcome.Completed { result_json: raw_output_json.clone() }
+        marrow.cyto_core.TaskOutcome.Completed { result_json: final_output.clone() }
     }
 
     match decision {
@@ -2680,7 +2692,8 @@ priv fn tool_for_settlement(
         fail .InvalidState { msg: "tool task ${task_id.raw} not found" }
     }
     if !(task.kind is .ToolCall { .. }) { fail .InvalidState { msg: "expected a tool task" } }
-    if task.state.is_terminal() || task.state.is_sleeping() || task.abort_requested || is_task_completing(snap, task_id) {
+    if task.state.is_terminal() || task.state.is_sleeping() || task.abort_requested || owner_aborting(snap, task)
+        || is_task_completing(snap, task_id) || pending_gate_expiry(snap, task) {
         fail .InvalidState { msg: "tool task ${task_id.raw} cannot commit a result in its current state" }
     }
     task
@@ -3788,7 +3801,7 @@ priv fn stage_tool_continuations(
         let id = spec.waiter_task_id
         if !spec.ended_task_ids.is_empty() || changed.contains(id.raw) { return }
         let .Some(parent) = snap.tasks.lookup(id) else { return }
-        if parent.abort_requested || !parent.state.is_sleeping() { return }
+        if parent.abort_requested || owner_aborting(snap, parent) || !parent.state.is_sleeping() { return }
         let touched = false
         for child_id in spec.on_task_ids {
             if changed.lookup(child_id.raw) is .Some(child) && child.state.is_terminal() {
@@ -3891,14 +3904,22 @@ pub fn DurableHarness.cancel_parked_tool_with_cleanup(
     needs { marrow.cyto_store.DurableStore }
     fails { RuntimeError }
 {
+    ensure_session_writable(harness.session)?
+    renew_writer_lease(mut harness.session.coord, now_ms)?
     let snap = session_snapshot()?
-    let .Some((_park_doc, park_rec)) = find_tool_park_doc(snap, task_id) else {
+    let .Some((_, park_rec)) = find_tool_park_doc(snap, task_id) else {
         fail .InvalidState { msg: "no durable park state found for tool task ${task_id.raw}" }
     }
-    if !park_rec.closed && park_rec.resume_payload_json.is_some() && snap.tasks.lookup(task_id) is .Some(t) && t.state == .Running {
-        if harness.mark_task_abort_requested(task_id, now_ms)? == .Ok(true) {
-            on_execute_abort(EnvContext.aborted("parked tool aborted"))
+    let .Some(task) = snap.tasks.lookup(task_id) else { fail .InvalidState { msg: "missing parked tool" } }
+    if park_rec.closed || task.state.is_terminal() {
+        return ParkCancelReport {
+            cancelled: false, abort_outcome: .AlreadyClosed { reason: park_rec.closed_reason ?? "task ended" },
+            reported_errors: [], cancel_checkpoint: .None, cancel_env_cwd: .None
         }
+    }
+    abort_park(mut harness, move snap, task, now_ms)?
+    if park_rec.resume_payload_json.is_some() && task.state == .Running {
+        on_execute_abort(EnvContext.aborted("parked tool aborted"))
     }
     let reported: Vec<str> = []
     let cancelled = false
@@ -3912,10 +3933,9 @@ pub fn DurableHarness.cancel_parked_tool_with_cleanup(
             reported.push(msg)
         }
     }
-    let outcome = harness.resume_parked_tool(task_id, .Aborted, .None, "", now_ms)?
     ParkCancelReport {
         cancelled
-        abort_outcome: outcome
+        abort_outcome: .Aborted
         reported_errors: reported
         cancel_checkpoint: cancel_ckpt
         cancel_env_cwd: env_cwd.clone()
@@ -4006,10 +4026,6 @@ pub fn DurableHarness.wake_parked_tool_checked(
                 cleared_output: true
             }
         }
-        let rep_opt: Option<str> = match cancel_fn(park_rec.checkpoint_json.clone()) {
-            .Ok(()) => .None
-            .Err(m) => .Some(m)
-        }
         park_rec.closed = true
         park_rec.closed_reason = .Some("interrupted")
         let pjson = std.json.encode(park_rec)
@@ -4044,8 +4060,12 @@ pub fn DurableHarness.wake_parked_tool_checked(
             wtx.put_document(upd_doc.clone(), false, pjson.clone())
             marrow.cyto_core.WriteTx.finish(move wtx)
         }
-        if harness.session.coord.commit_one(plan, now_ms)? is .Some(res) {
-            harness.wakes.apply_delta(res.delta)
+        let .Some(res) = harness.session.coord.commit_one(plan, now_ms)?
+            else { fail .InvalidState { msg: "park interruption not committed" } }
+        harness.wakes.apply_delta(res.delta)
+        let rep_opt: Option<str> = match cancel_fn(park_rec.checkpoint_json.clone()) {
+            .Ok(()) => .None
+            .Err(m) => .Some(m)
         }
         return .Interrupted { reported_error: rep_opt, cancel_checkpoint: .Some(park_rec.checkpoint_json) }
     }
@@ -4092,9 +4112,10 @@ pub fn DurableHarness.park_tool_call_abort_aware(
     let snap = session_snapshot()?
     if snap.tasks.lookup(task_id) is .Some(task) && task.abort_requested && !task.state.is_terminal()
         && task.kind is .ToolCall { .. } {
-        let (ended, _) = task_abortion(snap, task, false, "abort-marked at park commit", now_ms)
+        let (ended, closed) = task_abortion(snap, task, false, "abort-marked at park commit", now_ms)
         let plan = plan_task_commit(move snap) { move rtx =>
             let wtx = marrow.cyto_core.ReadTx.into_write(move rtx)
+            if closed is .Some(doc) { wtx.put_document(doc.clone(), false, doc.value_json.clone()) }
             wtx.put_task(ended.clone())
             marrow.cyto_core.WriteTx.finish(move wtx)
         }

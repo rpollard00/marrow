@@ -210,6 +210,28 @@ priv fn live_owned_work(
     collect_live_owned_tasks(snap, TaskGraphView.from_snapshot(snap), owner_tid)
 }
 
+// A parent mark is durable before its cascade. Follow the same ownership
+// edges as recovery, including through ended ancestors and owned conversations.
+priv fn owner_aborting(snap: marrow.cyto_core.SnapshotView, task: marrow.cyto_core.TaskRecord) -> bool {
+    if task.background { return false }
+    let parent = task.parent_task_id
+    let cid = task.conversation_id
+    let seen = Set.new<marrow.cyto_core.TaskId>()
+    loop {
+        if parent.is_none() {
+            let .Some(c) = snap.conversations.get_view(cid) else { return false }
+            parent = c.owner_task_id
+        }
+        let .Some(id) = parent else { return false }
+        if !seen.insert(id) { return false }
+        let .Some(owner) = snap.tasks.get_view(id) else { return false }
+        if owner.abort_requested || owner.state == .Cancelling { return true }
+        if owner.background { return false }
+        parent = owner.parent_task_id
+        cid = owner.conversation_id
+    }
+}
+
 // Keep only chains with foreground descendants. Walk up from live work, so
 // even a long prefix of ended owners costs nothing once its last leaf ends.
 // The set belongs to this snapshot and cannot leak across rejected commits.
@@ -465,7 +487,7 @@ pub fn DurableHarness.run_task_phase_isolated(
     if task0.state is .Terminal { outcome } {
         return .AlreadyTerminalPreserved { outcome: outcome.clone(), late_error: .None }
     }
-    if task0.state.is_sleeping() || is_task_completing(snap0, task_id) {
+    if task0.state.is_sleeping() || is_task_completing(snap0, task_id) || pending_gate_expiry(snap0, task0) {
         return .Rejected { reason: "Task ${task_id.raw} is suspended" }
     }
     if task0.abort_requested {
@@ -578,7 +600,7 @@ pub fn DurableHarness.begin_task_phase(
     let .Some(task) = snap.tasks.lookup(task_id) else {
         fail .InvalidState { msg: "task ${task_id.raw} not found" }
     }
-    if task.state.is_sleeping() || task.state.is_terminal() || task.abort_requested || is_task_completing(snap, task_id) {
+    if task.state.is_sleeping() || task.state.is_terminal() || task.abort_requested || is_task_completing(snap, task_id) || pending_gate_expiry(snap, task) {
         fail .InvalidState { msg: "task is unavailable for a run phase" }
     }
     let sleep_checkpoint: Option<(marrow.cyto_core.DocumentRecord, SignalSleepDoc)> =
@@ -1104,14 +1126,25 @@ pub fn DurableHarness.propagate_sibling_failure(
     needs { marrow.cyto_store.DurableStore }
     fails { RuntimeError }
 {
+    let (report, _) = mark_failed_siblings(mut harness, now_ms)?
+    report
+}
+
+// The post-commit sweep also needs to know whether any owner holds exist.
+// Discover them during the same WAL scan as the fail-fast waits.
+priv fn mark_failed_siblings(mut harness: DurableHarness, now_ms: i64) -> (FailFastReport, bool)
+    needs { marrow.cyto_store.DurableStore } fails { RuntimeError }
+{
     ensure_session_writable(harness.session)?
     let snap = session_snapshot()?
+    let has_holds = false
     let marked: Vec<marrow.cyto_core.TaskId> = []
     let sources: Vec<marrow.cyto_core.TaskId> = []
     let updates: Vec<marrow.cyto_core.TaskRecord> = []
     let already_marked: Map<marrow.cyto_core.TaskId, bool> = Map.new()
 
     snap.documents.for_each { _, doc =>
+        if doc.retired_at.is_none() && doc.kind == TASK_HOLD_DOC_KIND { has_holds = true }
         if doc.retired_at is .None && doc.kind == TASK_WAIT_DOC_KIND {
             if (try std.json.decode<TaskWaitDoc>(doc.value_json)) is .Ok(wdoc) {
                 if wdoc.policy != .FailFast { return }
@@ -1171,7 +1204,7 @@ pub fn DurableHarness.propagate_sibling_failure(
         }
         let _ = harness.session.coord.commit_one(plan, now_ms)?
     }
-    FailFastReport { marked_siblings: marked, failing_sources: sources }
+    (FailFastReport { marked_siblings: marked, failing_sources: sources }, has_holds)
 }
 
 priv fn finalize_task_internal(
@@ -1302,9 +1335,13 @@ priv fn settle_owners_after_terminal_commit(mut harness: DurableHarness, now_ms:
     needs { marrow.cyto_store.DurableStore }
 {
     if session_sealed(harness.session) { return }
-    if (try harness.propagate_sibling_failure(now_ms)) is .Err(err) {
-        seal_after_terminal_commit(mut harness, err)
-        return
+    match try mark_failed_siblings(mut harness, now_ms) {
+        .Err(err) => {
+            seal_after_terminal_commit(mut harness, err)
+            return
+        }
+        .Ok((_, false)) => return
+        .Ok((_, true)) => ()
     }
     if (try finalize_ready_holds(mut harness, now_ms)) is .Err(err) {
         seal_after_terminal_commit(mut harness, err)
@@ -1456,15 +1493,21 @@ priv fn close_tool_park(
     snap: marrow.cyto_core.SnapshotView, id: marrow.cyto_core.TaskId, reason: str
 ) -> Option<marrow.cyto_core.DocumentRecord> {
     if find_tool_park_doc(snap, id) is .Some((previous_doc, previous_park)) && !previous_park.closed {
-        let doc = previous_doc.clone()
-        let park = previous_park.clone()
-        park.closed = true
-        park.closed_reason = .Some(reason.clone())
-        doc.version += 1u32
-        doc.value_json = std.json.encode(park)
-        return .Some(doc)
+        return .Some(closed_park_document(previous_doc, previous_park, reason))
     }
     .None
+}
+
+priv fn closed_park_document(
+    previous_doc: marrow.cyto_core.DocumentRecord, previous_park: ToolParkRecord, reason: str
+) -> marrow.cyto_core.DocumentRecord {
+    let doc = previous_doc.clone()
+    let park = previous_park.clone()
+    park.closed = true
+    park.closed_reason = .Some(reason.clone())
+    doc.version += 1u32
+    doc.value_json = std.json.encode(park)
+    doc
 }
 
 /// Aborts `root_task_id` and its entire owned foreground subtree in strict bottom-up order

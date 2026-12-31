@@ -620,6 +620,13 @@ pub fn CommitCoordinator.commit_one(
     needs { marrow.cyto_store.DurableStore }
     fails { RuntimeError }
 {
+    // A receipt from an earlier full batch says nothing about this plan.
+    // Drain those batches before admission so a failed predecessor cannot
+    // leave the caller's unacknowledged write queued behind it.
+    if coord.max_batch_size == 0 { fail .InvalidState { msg: "empty commit batch capacity" } }
+    while coord.pending_count() >= coord.max_batch_size {
+        let _ = flush_batch_inner(mut coord, now_ms, false)?
+    }
     coord.enqueue(plan)?
     flush_batch_inner(mut coord, now_ms, false)?
 }
@@ -815,7 +822,7 @@ priv fn writer_poll_delay(mut driver: schedule.Driver, jitter: u64) -> u64 {
 priv fn enter_writer_queue(
     req: marrow.cyto_store.BatchCommitRequest, lane: str, before: marrow.cyto_core.SnapshotView,
     consuming: bool = false
-) -> (str, WriterTicket) needs { marrow.cyto_store.DurableStore } fails { marrow.cyto_store.StoreError } {
+) -> (str, WriterTicket, marrow.cyto_core.SnapshotView) needs { marrow.cyto_store.DurableStore } fails { marrow.cyto_store.StoreError } {
     let id = std.perf.thread_id()
     let prefix = "durable.$lane:"
     let key = if consuming { "$CONSUMER_TICKET_PREFIX$id" } else { "$prefix$id" }
@@ -843,7 +850,7 @@ priv fn enter_writer_queue(
     loop {
         let snap = marrow.cyto_store.DurableStore.snapshot()?
         if !ticket_is_live(ticket, std.perf.now_ns()) { fail .Busy }
-        if !earlier_ticket(snap, prefix, key, fence, ticket.seq) { return (key, ticket) }
+        if !earlier_ticket(snap, prefix, key, fence, ticket.seq) { return (key, ticket, snap) }
         let _ = pause.wait_timeout(writer_poll_delay(mut poll, jitter))
     }
 }
@@ -894,6 +901,18 @@ priv fn plan_task_commit(
     plan
 }
 
+priv fn needs_owner_fence(snap: marrow.cyto_core.SnapshotView, task: marrow.cyto_core.TaskRecord) -> bool {
+    if task.kind is .ToolCall { .. } || task.parent_task_id.is_some() { return true }
+    if task.background { return false }
+    let .Some(conv) = snap.conversations.get_view(task.conversation_id) else { return false }
+    if conv.owner_task_id.is_none() { return false }
+    // Late registrations and the initial claim of a new chat input must
+    // remain visible to the abort cascade. Fence existing managed work.
+    let .Some(previous) = snap.tasks.get_view(task.id) else { return false }
+    return !(previous.kind is .Generation { phase: .Streaming, .. }
+        && previous.state == .Pending && task.state == .Running)
+}
+
 priv fn commit_checked(req: marrow.cyto_store.BatchCommitRequest) -> marrow.cyto_store.BatchCommitResult
     needs { marrow.cyto_store.DurableStore } fails { marrow.cyto_store.StoreError }
 {
@@ -910,11 +929,19 @@ priv fn commit_checked(req: marrow.cyto_store.BatchCommitRequest) -> marrow.cyto
     // from one lease. Serialize their validation through the WAL. Standalone
     // managed task transactions retain their single-commit receipt contract.
     let transition = false
+    let exclusive = false
     let claims = Map.new<marrow.cyto_core.DocumentId, u32>()
     for plan in req.plans {
         for op in plan.ops {
             if op is .PutTask { task } {
-                if task.kind is .ToolCall { .. } || task.kind is .Generation { phase: .Streaming, .. } { transition = true }
+                // Never let another writer pass a stalled park claim or
+                // owner abort between admission and the fenced commit.
+                if needs_owner_fence(before, task)
+                    || task.abort_requested || task.state == .Cancelling {
+                    exclusive = true
+                    transition = true
+                }
+                if task.kind is .Generation { phase: .Streaming, .. } { transition = true }
                 if before.tasks.lookup(task.id) is .Some(prev) {
                     // A timer and an abort handler can both plan from the same sleep.
                     // Queue both before checking the revision, including the abort mark.
@@ -944,12 +971,15 @@ priv fn commit_checked(req: marrow.cyto_store.BatchCommitRequest) -> marrow.cyto
         }
     }
 
-    let admission: Option<(str, WriterTicket)> = if transition {
-        .Some(enter_writer_queue(req, "writer", before, !claims.is_empty())?)
-    } else { .None }
+    // The snapshot which observed the preceding writer release its ticket
+    // already contains that writer's commit. Validate against that same read.
+    let admission: Option<(str, WriterTicket)> = .None
+    let current = if transition {
+        let (key, ticket, admitted) = enter_writer_queue(req, "writer", before, exclusive || !claims.is_empty())?
+        admission = .Some((key, ticket))
+        admitted
+    } else { before }
     errdefer { if admission is .Some((key, _)) { release_writer_ticket(req, key) } }
-    // Read the current snapshot after admission, including the preceding writer's changes.
-    let current = if transition { marrow.cyto_store.DurableStore.snapshot()? } else { before }
     let batch = req.clone()
     let seen = Map.new<u64, marrow.cyto_core.TaskRecord>()
     let live_values = Map.new<marrow.cyto_core.DocumentId, str>()
@@ -984,6 +1014,12 @@ priv fn commit_checked(req: marrow.cyto_store.BatchCommitRequest) -> marrow.cyto
                 if current.memos.get_cloned_str(rev_key) is .Some(raw) {
                     let .Ok(rev) = try std.json.decode<u64>(raw) else { fail .Corruption { msg: "invalid task revision" } }
                     if rev > plan.base_seq.raw { fail .InvalidRequest { msg: STALE_TRANSITION } }
+                }
+                // The child's revision does not change when its owner is
+                // marked. Permit the abort cascade itself to close the park.
+                if needs_owner_fence(current, task) && !task.abort_requested && task.state != .Cancelling
+                    && !(task.state is .Terminal { outcome: .Aborted { .. } }) && owner_aborting(current, task) {
+                    fail .InvalidRequest { msg: STALE_TRANSITION }
                 }
                 if !current.tasks.contains(task.id) && task.kind is .ToolCall { .. } && task.parent_task_id is .Some(pid) {
                     if current.tasks.lookup(pid) is .Some(parent) && (parent.state.is_terminal() || parent.abort_requested) {
