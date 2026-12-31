@@ -4,8 +4,10 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { existsSync } from "node:fs";
+import { readdirSync, renameSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { basename } from "node:path";
 import { parseArgs } from "node:util";
 
 type Entry = { type: string; id: string; message?: { role: string; output?: string } };
@@ -614,6 +616,7 @@ async function withTui(fixture: CliFixture, test: (tui: {
       output: () => output,
     });
   } finally {
+    await stopParityChild(child);
     if (child.exitCode === null) child.kill("SIGKILL");
     await child.exited;
     child.terminal?.close();
@@ -2166,6 +2169,280 @@ await cliScenario("[#21624] skill collision diagnostics identify the losing pack
   assert.deepEqual(diagnostics, [`Skill "web-fetch" collision: ${loser} (skipped, using ${winner})`]);
   assert.match(wireSystemPrompt(fixture, 0), /User web-fetch override/);
   assert.doesNotMatch(wireSystemPrompt(fixture, 0), /Package web-fetch skill/);
+});
+
+await cliScenario("[#19831] /clone reports an empty session and leaves its file unchanged", async (fixture) => {
+  const session = join(fixture.root, "tui.jsonl");
+  await withTui(fixture, async (tui) => {
+    await tui.waitFor("cli-test/fixture");
+    tui.write("/clone\r");
+    await tui.waitFor("Nothing to clone yet");
+    assert(!tui.output().includes("Cloned to new session"));
+    assert.equal(existsSync(join(fixture.agentDir, "sessions")), false);
+    assert.equal(existsSync(session), false);
+    tui.write("first prompt\r");
+    await tui.waitFor("loopback reply");
+    tui.write("\x04");
+    assert.equal(await tui.exited, 0);
+  });
+  assert(entriesOnDisk(session).some((entry) => entry.message?.role === "assistant"));
+});
+
+async function batch6SessionState(fixture: CliFixture, args: string[]) {
+  const run = await runParityCliWithInput(fixture, ["--mode", "rpc", ...modelArgs, ...args],
+    '{"type":"get_state","id":"state"}\n');
+  assert.equal(run.code, 0, run.stderr);
+  const state = run.stdout.trim().split("\n").map((line) => JSON.parse(line)).find((frame) => frame.id === "state");
+  assert.equal(state?.success, true, run.stdout);
+  return state.data as { sessionFile: string; sessionId: string };
+}
+
+async function batch6SeedSession(fixture: CliFixture, cwd: string, directory: string, id: string) {
+  mkdirSync(cwd, { recursive: true });
+  const flags = ["--cwd", cwd, "--session-dir", directory, "--session-id", id];
+  const run = await runParityCli(fixture, ["--print", ...modelArgs, ...flags, "seed " + id]);
+  assert.equal(run.code, 0, run.stderr);
+  const state = await batch6SessionState(fixture, flags);
+  assert.equal(state.sessionId, id);
+  return state.sessionFile;
+}
+
+await cliScenario("[#20983] exact session IDs do not reopen sessions from a different cwd in shared storage", async (fixture) => {
+  const cwdA = join(fixture.root, "project-a");
+  const cwdB = join(fixture.root, "project-b");
+  const shared = join(fixture.root, "sessions");
+  mkdirSync(cwdA);
+  const foreign = await batch6SeedSession(fixture, cwdB, shared, "foreign-id");
+  const flags = ["--session-dir", shared, "--session-id", "foreign-id"];
+  const local = await batch6SessionState(fixture, ["--cwd", cwdA, ...flags]);
+  assert.equal(local.sessionId, "foreign-id");
+  assert.notEqual(local.sessionFile, foreign);
+  assert.equal(existsSync(local.sessionFile), false);
+  assert.equal((await batch6SessionState(fixture, ["--cwd", cwdB, ...flags])).sessionFile, foreign);
+});
+
+await cliScenario("[#20984] CLI fork rejects an already occupied session ID", async (fixture) => {
+  const directory = join(fixture.root, "sessions");
+  const source = await batch6SeedSession(fixture, fixture.root, directory, "source-id");
+  const target = await batch6SeedSession(fixture, fixture.root, directory, "existing-id");
+  const before = [source, target].map((path) => readFileSync(path, "utf8"));
+  const run = await runParityCli(fixture, ["--print", ...modelArgs, "--session-dir", directory,
+    "--fork", "source-id", "--session-id", "existing-id", "fork prompt"]);
+  assert.equal(run.code, 1);
+  assert.match(run.stderr, /Session already exists with id 'existing-id'/);
+  assert.deepEqual([source, target].map((path) => readFileSync(path, "utf8")), before);
+  assert.equal(fixture.requests.length, 2);
+});
+
+await cliScenario("CLI forks recover from a stale lockfile and reserve one target ID across a shared session directory", async (fixture) => {
+  const directory = join(fixture.root, "sessions");
+  const otherCwd = join(fixture.root, "other");
+  mkdirSync(otherCwd);
+  const source = await batch6SeedSession(fixture, fixture.root, directory, "source-id");
+  const sourceBefore = readFileSync(source, "utf8");
+  const lock = join(directory, ".fork-id.lock");
+  const fork = (cwd: string, prompt: string) => runParityCli(fixture, ["--print", ...modelArgs,
+    "--cwd", cwd, "--session-dir", directory, "--fork", "source-id", "--session-id", "shared-target", prompt]);
+
+  writeFileSync(lock, "left by an interrupted fork", { flag: "wx" });
+  const results = await Promise.all([fork(fixture.root, "first fork"), fork(otherCwd, "second fork")]);
+  assert.deepEqual(results.map(({ code }) => code).sort(), [0, 1], JSON.stringify(results));
+  assert.match(results.find(({ code }) => code === 1)!.stderr, /Session already exists with id 'shared-target'/);
+  const files = readdirSync(directory);
+  const targets = files.filter((name) => name.endsWith("_shared-target.jsonl"));
+  assert.equal(targets.length, 1);
+  assert.equal(files.length, 3);
+  assert.equal(readFileSync(lock, "utf8"), "left by an interrupted fork");
+  const forked = join(directory, targets[0]);
+  const [header] = entriesOnDisk(forked);
+  assert.equal(header.id, "shared-target");
+  assert.equal((header as Entry & { parentSession: string }).parentSession, source);
+  const winner = results[0].code === 0 ? "first fork" : "second fork";
+  const loser = results[0].code === 0 ? "second fork" : "first fork";
+  const forkedText = readFileSync(forked, "utf8");
+  assert(forkedText.includes("seed source-id") && forkedText.includes(winner) && !forkedText.includes(loser));
+  assert.equal(readFileSync(source, "utf8"), sourceBefore);
+  assert.equal(fixture.requests.length, 2);
+
+  const renamed = join(directory, "renamed-fork.jsonl");
+  renameSync(forked, renamed);
+  const retry = await fork(results[0].code === 0 ? otherCwd : fixture.root, "retry fork");
+  assert.equal(retry.code, 1);
+  assert.match(retry.stderr, /Session already exists with id 'shared-target'/);
+  assert.equal(readFileSync(renamed, "utf8"), forkedText);
+  assert.deepEqual(readdirSync(directory).sort(), [basename(lock), basename(renamed), basename(source)].sort());
+  assert.equal(fixture.requests.length, 2);
+});
+
+await cliScenario("[#21035] CLI continuation chooses the most recent file for each cwd in shared storage", async (fixture) => {
+  const cwdA = join(fixture.root, "project-a");
+  const cwdB = join(fixture.root, "project-b");
+  const shared = join(fixture.root, "sessions");
+  const a = await batch6SeedSession(fixture, cwdA, shared, "project-a");
+  const olderA = await batch6SeedSession(fixture, cwdA, shared, "project-a-older");
+  const b = await batch6SeedSession(fixture, cwdB, shared, "project-b");
+  utimesSync(olderA, 100, 100);
+  utimesSync(a, 200, 200);
+  utimesSync(b, 300, 300);
+  const flags = ["--continue", "--session-dir", shared];
+  assert.equal((await batch6SessionState(fixture, ["--cwd", cwdA, ...flags])).sessionFile, a);
+  assert.equal((await batch6SessionState(fixture, ["--cwd", cwdB, ...flags])).sessionFile, b);
+});
+
+async function batch6Rename(fixture: CliFixture, name: string, expected: string) {
+  await withParityRpc(fixture, async (rpc) => {
+    await rpc.prompt("persist this session");
+    const from = rpc.transcript.length;
+    await rpc.command("set_session_name", { name });
+    const state = await rpc.command<{ sessionName: string }>("get_state");
+    assert.equal(state.sessionName, expected);
+    assert.deepEqual(rpc.transcript.slice(from).filter((frame) => frame.type === "session_info_changed")
+      .map(({ name }) => name), [expected]);
+    assert.deepEqual(entriesOnDisk(fixture.session).filter((entry) => entry.type === "session_info")
+      .map((entry) => (entry as Entry & { name: string }).name), [expected]);
+  });
+}
+
+await cliScenario("[#21651] RPC rename emits session_info_changed with the saved name", async (fixture) => {
+  await batch6Rename(fixture, "hello world", "hello world");
+});
+
+await cliScenario("[#21694] RPC rename removes CR and LF from the saved name and event", async (fixture) => {
+  await batch6Rename(fixture, "hello\nworld\r\nagain", "hello world again");
+});
+
+await cliScenario("[#21369] codemode read returns text and a showable image block", async (fixture) => {
+  writeFileSync(join(fixture.root, "notes.txt"), "hello");
+  writeFileSync(join(fixture.root, "pixel.png"), Buffer.from(tinyPng, "base64"));
+  const result = await runScript(fixture,
+    'text(await tools.read({ path: "notes.txt" }));\nconst shot = await tools.read({ path: "pixel.png" });\ntext(shot.note);\nimage(shot);',
+    "codemode,read");
+  const output = scriptOutput(result);
+  const saved = output.split("\n").find((line) => line.startsWith("[Image saved to "));
+  assert(saved);
+  assertSavedPng(saved, fixture.root);
+  assert.equal(output.replace(saved, "<saved>"),
+    "==> text 1/2 <==\nhello\n==> text 2/2 <==\nRead image file pixel.png [image/png]\n<saved>\n<image>");
+  assert.deepEqual(result.result.content.at(-1), { type: "image", data: tinyPng, mimeType: "image/png" });
+});
+
+await cliScenario("[#21040] explicitly passing the cwd's default session directory uses default storage", async (fixture) => {
+  const implicit = await batch6SessionState(fixture, []);
+  const directory = join(implicit.sessionFile, "..");
+  const explicitFresh = await batch6SessionState(fixture, ["--session-dir", directory]);
+  assert.equal(join(explicitFresh.sessionFile, ".."), directory);
+  const other = join(fixture.root, "other");
+  const stored = await batch6SeedSession(fixture, other, directory, "imported");
+  const explicit = await batch6SessionState(fixture, ["--session-dir", directory, "--continue"]);
+  assert.equal(join(explicit.sessionFile, ".."), directory);
+  assert.equal(explicit.sessionFile, stored);
+});
+
+await cliScenario("[#21472] set_model saves the selected model and emits model_select to extensions", async (fixture) => {
+  addFixtureModels(fixture, {}, { id: "second" });
+  const events = join(fixture.root, "model-select.jsonl");
+  extend(fixture, `
+    import { appendFileSync } from "node:fs";
+    export default pi => {
+      pi.on("model_select", ({ previousModel, model, source }) => {
+        appendFileSync(${JSON.stringify(events)}, JSON.stringify([previousModel?.id, model.id, source]) + "\\n");
+      });
+    };
+  `);
+  await withParityRpc(fixture, async (rpc) => {
+    const before = await rpc.command<{ entries: Entry[] }>("get_entries");
+    const state = await rpc.command<{ id: string }>("set_model", { provider: "cli-test", modelId: "second" });
+    assert.equal(state.id, "second");
+    assert.equal((await rpc.command<{ model: { id: string } }>("get_state")).model.id, "second");
+    assert.deepEqual(readFileSync(events, "utf8").trim().split("\n").map((line) => JSON.parse(line)),
+      [["fixture", "second", "set"]]);
+    const after = await rpc.command<{ entries: (Entry & { provider: string; modelId: string })[] }>("get_entries");
+    assert.deepEqual(after.entries.slice(before.entries.length).filter((entry) => entry.type === "model_change")
+      .map(({ provider, modelId }) => `${provider}/${modelId}`), ["cli-test/second"]);
+    const settings = JSON.parse(readFileSync(join(fixture.agentDir, "settings.json"), "utf8"));
+    assert.equal(settings.defaultProvider, undefined);
+    assert.equal(settings.defaultModel, undefined);
+    await rpc.prompt("persist the selected model");
+    const persisted = entriesOnDisk(fixture.session).filter((entry) => entry.type === "model_change")
+      .map((entry) => (entry as Entry & { modelId: string }).modelId);
+    assert.deepEqual(persisted, ["fixture", "second"]);
+  });
+});
+
+await cliScenario("[#21473] RPC model and thinking defaults are saved only when requested", async (fixture) => {
+  addFixtureModels(fixture, {}, { id: "second" });
+  const settings = () => JSON.parse(readFileSync(join(fixture.agentDir, "settings.json"), "utf8"));
+  await withParityRpc(fixture, async (rpc) => {
+    const model = { provider: "cli-test", modelId: "second" };
+    await rpc.command("set_model", model);
+    assert.equal(settings().defaultProvider, undefined);
+    assert.equal(settings().defaultModel, undefined);
+    await rpc.command("set_thinking_level", { level: "low" });
+    assert.equal(settings().defaultThinkingLevel, undefined);
+    await rpc.command("set_model", { ...model, persist: true });
+    assert.equal(settings().defaultProvider, "cli-test");
+    assert.equal(settings().defaultModel, "second");
+    await rpc.command("set_thinking_level", { level: "high", persist: true });
+    assert.equal(settings().defaultThinkingLevel, "high");
+  });
+});
+
+await cliScenario("[#21474] persisted thinking default retains the requested level after clamping", async (fixture) => {
+  await withParityRpc(fixture, async (rpc) => {
+    await rpc.command("set_thinking_level", { level: "max", persist: true });
+    assert.equal((await rpc.command<{ thinkingLevel: string }>("get_state")).thinkingLevel, "high");
+    const settings = JSON.parse(readFileSync(join(fixture.agentDir, "settings.json"), "utf8"));
+    assert.equal(settings.defaultThinkingLevel, "max");
+  });
+});
+
+await cliScenario("[#21508] prompt is rejected while a manual compaction request is in flight", async (fixture) => {
+  await withParityRpc(fixture, async (rpc) => {
+    await rpc.prompt("first");
+    await rpc.prompt("second");
+    const release = Promise.withResolvers<void>();
+    fixture.hold = release.promise;
+    fixture.reply = () => "manual compacted";
+    const compaction = rpc.response("compact", { keepTail: 1 });
+    try {
+      await waitUntil(() => fixture.requests.length === 3, "manual compaction model request");
+      const prompt = await rpc.response("prompt", { message: "third" });
+      assert.equal(prompt.success, false);
+      assert.equal(prompt.error, "Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.");
+    } finally {
+      release.resolve();
+      const response = await compaction;
+      assert.equal(response.success, true, JSON.stringify(response));
+    }
+    assert.equal(fixture.requests.length, 3);
+  });
+});
+
+await cliScenario("[#21509] RPC rejects a prompt without a selected model", async (fixture) => {
+  writeFileSync(join(fixture.agentDir, "models.json"), "{}");
+  const run = await runParityCliWithInput(fixture, ["--mode", "rpc", "--no-session"],
+    '{"type":"prompt","id":"prompt","message":"hi"}\n');
+  assert.equal(run.code, 0, run.stderr);
+  const frames = run.stdout.trim().split("\n").map((line) => JSON.parse(line));
+  assert.deepEqual(frames.filter(({ type, id }) => type === "response" && id === "prompt"), [
+    { id: "prompt", type: "response", command: "prompt", success: false, error: "No model selected." },
+  ]);
+  assert.equal(fixture.requests.length, 0);
+});
+
+await cliScenario("[#21510] RPC rejects a prompt when no key is configured for the selected model", async (fixture) => {
+  const catalogPath = join(fixture.agentDir, "models.json");
+  const catalog = JSON.parse(readFileSync(catalogPath, "utf8"));
+  delete catalog.providers["cli-test"].apiKey;
+  writeFileSync(catalogPath, JSON.stringify(catalog));
+  await withParityRpc(fixture, async (rpc) => {
+    const { model } = await rpc.command<{ model: { provider: string; id: string } }>("get_state");
+    assert.equal(model.id, "fixture");
+    const response = await rpc.response("prompt", { message: "hi" });
+    assert.equal(response.success, false);
+    assert.equal(response.error, `No API key found for ${model.provider}.`);
+    assert.equal(fixture.requests.length, 0);
+  });
 });
 
 console.log(`mito CLI/RPC: ${passed} passed, ${failed} failed`);

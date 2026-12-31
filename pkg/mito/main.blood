@@ -1531,11 +1531,88 @@ pub fn emit_cli_help(args: CliArgs) needs { std.sys.Stdio } {
     }
 }
 
+priv fn fork_cli_session(
+    source: str,
+    sessions_dir: str,
+    cwd: str,
+    new_id: str,
+    ts: str
+) -> Result<(marrow.mito_core.SessionStore, bool), str> needs { std.sys.Fs } {
+    if !marrow.mito_core.is_valid_session_id(new_id) {
+        return .Err("Session id must be non-empty, contain only alphanumeric characters, hyphens, underscores, or dots, and start and end with an alphanumeric character: $new_id")
+    }
+    let .Some(found_path) = marrow.mito_core.find_session(sessions_dir, source) else {
+        return .Err("Session not found for --fork: $source")
+    }
+    if (try std.sys.Fs.make_dir_all(sessions_dir)).is_err() {
+        return .Err("Failed to create sessions directory '$sessions_dir'")
+    }
+
+    let lock_path = std.path.join(sessions_dir, ".fork-id.lock")
+    std.sys.Fs.with_lock(lock_path, .Exclusive) {
+        fork_cli_session_locked(source, found_path, sessions_dir, cwd, new_id, ts)
+    } catch {
+        std.sys.IoError { .. } => .Err("Failed to reserve session id '$new_id' in '$sessions_dir'")
+    }
+}
+
+priv fn fork_cli_session_locked(
+    source: str,
+    found_path: str,
+    sessions_dir: str,
+    cwd: str,
+    new_id: str,
+    ts: str
+) -> Result<(marrow.mito_core.SessionStore, bool), str> needs { std.sys.Fs } {
+    let occupied = "Session already exists with id '$new_id'"
+    // A fork target ID is reserved for the whole directory, including other cwd values.
+    if marrow.mito_core.find_session_by_id(sessions_dir, new_id).is_some() {
+        return .Err(occupied)
+    }
+
+    let .Ok(cloned) = try marrow.mito_core.SessionStore.open_file_with_cwd_override(found_path, .Some(cwd.clone())) else {
+        return .Err("Failed to open session for --fork: $source")
+    }
+    if cloned.leaf_id is .Some(leaf) {
+        if (try cloned.fork_in_memory(leaf.clone())) is .Err(err) {
+            return .Err("Failed to fork session '$source': ${format_engine_error(.Store { err })}")
+        }
+    } else {
+        cloned.entries = []
+    }
+    let target_path = marrow.mito_core.new_persisted_session_path(sessions_dir, ts, new_id)
+    cloned.header = marrow.mito_core.SessionHeader {
+        id: new_id.clone(),
+        timestamp: ts.clone(),
+        cwd: cloned.header.cwd.clone(),
+        parent_session: cloned.file_path.clone(),
+    }
+    cloned.file_path = .Some(target_path.clone())
+    cloned.flushed = true
+
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(marrow.mito_core.encode_header_line(cloned.header))
+    bytes.push_byte('\n')
+    for entry in cloned.entries {
+        bytes.push_str(marrow.mito_core.encode_entry_line(entry))
+        bytes.push_byte('\n')
+    }
+    let .Ok(exists) = try std.sys.Fs.exists(target_path) else {
+        return .Err("Failed to check fork session file '$target_path'")
+    }
+    if exists { return .Err(occupied) }
+    if (try std.sys.Fs.write_durable(target_path, bytes.view_of(), .Stable)).is_err() {
+        return .Err("Failed to write fork session file '$target_path'")
+    }
+    .Ok((cloned, true))
+}
+
 priv fn open_or_create_session_store(
     args: CliArgs,
     sessions_dir: str,
     cwd: str,
-    ts: str
+    ts: str,
+    default_sessions_dir: str = ""
 ) -> Result<(marrow.mito_core.SessionStore, bool), str>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
 {
@@ -1545,18 +1622,13 @@ priv fn open_or_create_session_store(
         return .Ok((marrow.mito_core.SessionStore.in_memory(new_id, cwd, ts), false))
     }
 
+    let cwd_filter: Option<str> = if std.path.normalize(sessions_dir) == std.path.normalize(default_sessions_dir) {
+        .None
+    } else {
+        .Some(cwd.clone())
+    }
     if args.fork_target is .Some(ft) && !ft.trim().is_empty() {
-        let .Some(found_path) = marrow.mito_core.find_session(sessions_dir, ft) else {
-            return .Err("Session not found for --fork: $ft")
-        }
-        let .Ok(orig) = try marrow.mito_core.SessionStore.open_file(found_path) else {
-            return .Err("Failed to open session for --fork: $ft")
-        }
-        let next_path = marrow.mito_core.new_persisted_session_path(sessions_dir, ts, new_id)
-        match try marrow.mito_core.clone_session_to_file(orig, next_path, new_id, ts) {
-            .Ok(cloned) => return .Ok((cloned, true))
-            .Err(err) => return .Err("Failed to fork session '$ft': ${format_engine_error(.Store { err })}")
-        }
+        return fork_cli_session(ft, sessions_dir, cwd, new_id, ts)
     }
 
     if args.session_path is .Some(sp) && !sp.trim().is_empty() {
@@ -1581,17 +1653,24 @@ priv fn open_or_create_session_store(
     }
 
     if args.continue_session {
-        let recent = marrow.mito_core.list_sessions(sessions_dir)
-        if !recent.is_empty() {
-            if (try marrow.mito_core.SessionStore.open_file(recent[0].path)) is .Ok(s) {
-                return .Ok((s, true))
+        let latest_path: Option<str> = .None
+        let latest_ns: i64 = std.i64.MIN
+        for candidate in marrow.mito_core.list_sessions(sessions_dir) {
+            if cwd_filter.is_some() && std.path.normalize(candidate.cwd) != std.path.normalize(cwd) { continue }
+            let .Ok(info) = try std.sys.Fs.stat(candidate.path) else { continue }
+            if latest_path.is_none() || info.modified.ns > latest_ns {
+                latest_path = .Some(candidate.path.clone())
+                latest_ns = info.modified.ns
             }
+        }
+        if latest_path is .Some(path) && (try marrow.mito_core.SessionStore.open_file(path)) is .Ok(s) {
+            return .Ok((s, true))
         }
     }
 
     // N10: Reuse existing persisted session when `--session-id <id>` already exists in sessions_dir!
     if args.session_id is .Some(sid) && !sid.trim().is_empty() {
-        if marrow.mito_core.find_session(sessions_dir, sid.trim()) is .Some(existing_path) {
+        if marrow.mito_core.find_session_by_id(sessions_dir, sid, cwd_filter) is .Some(existing_path) {
             match try marrow.mito_core.SessionStore.open_file(existing_path) {
                 .Ok(opened) => return .Ok((opened, true))
                 .Err(err) => return .Err("Failed to reopen session '${sid.trim()}': ${format_engine_error(.Store { err })}")
@@ -1991,7 +2070,8 @@ pub fn run_cli(args: CliArgs, resume_token: str = "") -> u8
     }
 
     // 9. Open or create session store (persisted by default unless `--no-session`)
-    let (store, reopened_existing) = match open_or_create_session_store(args, sessions_dir, cwd, ts) {
+    let default_sessions_dir = marrow.mito_core.default_sessions_dir(agent_dir, cwd)
+    let (store, reopened_existing) = match open_or_create_session_store(args, sessions_dir, cwd, ts, default_sessions_dir) {
         .Ok(pair) => pair
         .Err(err_msg) => {
             std.sys.Stdio.eprintln("Error: $err_msg")
