@@ -1294,42 +1294,85 @@ pub fn FolderListingState.new(folder: str, only_folders: bool, show_hidden: bool
     FolderListingState { folder: folder.clone(), only_folders, show_hidden }
 }
 
+// DirFd operations need Libc, which the public files API cannot require.
+// On Linux the proc descriptor link anchors each Fs call to the live directory.
+priv fn pinned_dir_path(dir: std.os.Fd) -> str {
+    "/proc/self/fd/${dir.borrow().raw_fd()}"
+}
+
+priv fn open_native_directory(path: str, how: std.sys.OpenHow) -> std.os.Fd
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.sys.Fs.open(path, how)?
+    errdefer std.sys.close_quiet(move dir)
+    if std.sys.Fs.native_fd(dir).is_none() {
+        fail std.sys.io_of(std.os.ENOTSUP, path)
+    }
+    if std.sys.Fs.stat_fd(dir)?.kind != .Dir {
+        fail std.sys.io_of(std.os.ENOTDIR, path)
+    }
+    dir
+}
+
+// Resolve aliases for the reach check, then walk the checked spelling from
+// the filesystem root without following any substituted path component.
+priv fn open_pinned_dir(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = open_native_directory("/", .ReadNonBlockNoFollow)?
+    for component in path.split("/") {
+        if component.is_empty() { continue }
+        if component == "." || component == ".." {
+            std.sys.close_quiet(move dir)
+            fail std.sys.io_of(std.os.EINVAL, path)
+        }
+        let child = open_native_directory("${pinned_dir_path(dir)}/$component", .ReadNonBlockNoFollow) catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.close_quiet(move dir)
+                fail std.sys.IoError { kind, path: path.clone() }
+            }
+        }
+        std.sys.close_quiet(move dir)
+        dir = child
+    }
+    dir
+}
+
+priv fn stat_pinned_entry(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = parent_path(path) ?? "/"
+    let name = if path == "/" { "." } else { last_name(path) }
+    let dir = open_pinned_dir(parent)?
+    defer std.sys.close_quiet(move dir)
+    std.sys.Fs.lstat("${pinned_dir_path(dir)}/$name")?
+}
+
+priv fn open_reachable_file(path: str, reach: FilesReach) -> std.os.Fd
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if reach == .Use { return std.sys.Fs.open(path, .ReadNonBlockNoFollow)? }
+    let parent = parent_path(path) ?? "/"
+    let name = if path == "/" { "." } else { last_name(path) }
+    let dir = open_pinned_dir(parent)?
+    defer std.sys.close_quiet(move dir)
+    std.sys.Fs.open("${pinned_dir_path(dir)}/$name", .ReadNonBlockNoFollow)?
+}
+
 /// Reads one directory with the same reach checks and ordering as the paged file view.
 pub fn list_folder_entries(
     folder: str, reach: FilesReach, only_folders: bool, show_hidden: bool
 ) -> Result<Vec<FileEntryInfo>, FilesError> needs { std.sys.Fs, PosixNet } {
-    let rf = check_reachable_path(folder, reach)?
-    let st = match try std.sys.Fs.stat(rf) {
-        .Ok(st) => st
-        .Err(e) => return .Err(io_err_to_files(e))
-    }
-    if st.kind != .Dir {
-        return .Err(files_err("invalid", "notFolder", "not a folder"))
-    }
-    let raw = match try std.sys.Fs.list(rf) {
-        .Ok(entries) => entries
-        .Err(e) => return .Err(io_err_to_files(e))
-    }
+    let rf = reachable_entry(folder, reach)?
     let items: Vec<FileEntryInfo> = []
-    for e in raw {
-        if !show_hidden && is_hidden_name(e.name) {
-            continue
+    if reach == .Use {
+        let st = match try std.sys.Fs.stat(rf) {
+            .Ok(info) => info
+            .Err(err) => return .Err(io_err_to_files(err))
         }
-        let k = fs_kind_of(e.kind)
-        if only_folders && k != .Directory {
-            continue
+        if st.kind != .Dir { return .Err(files_err("invalid", "notFolder", "not a folder")) }
+        collect_folder_entries(rf, rf, only_folders, show_hidden, mut items)?
+    } else {
+        let dir = match try open_pinned_dir(rf) {
+            .Ok(d) => d
+            .Err(e) => return .Err(io_err_to_files(e))
         }
-        let fp = joined(rf, e.name)
-        let info = (try std.sys.Fs.lstat(fp)).ok()
-        let sz = match info {
-            .Some(s) => s.len
-            .None => 0u64
-        }
-        let mod_ms = match info {
-            .Some(s) => s.modified.ns / 1000000i64
-            .None => 0i64
-        }
-        items.push(FileEntryInfo { name: e.name.clone(), path: fp, kind: k, size: sz, modified_ms: mod_ms })
+        defer std.sys.close_quiet(move dir)
+        collect_folder_entries(pinned_dir_path(dir), rf, only_folders, show_hidden, mut items)?
     }
     items.sort_by { a, b =>
         let ad = a.kind == .Directory
@@ -1345,6 +1388,25 @@ pub fn list_folder_entries(
         }
     }
     .Ok(move items)
+}
+
+priv fn collect_folder_entries(
+    listing_path: str, display_path: str, only_folders: bool, show_hidden: bool, mut rows: Vec<FileEntryInfo>
+) -> Result<(), FilesError> needs { std.sys.Fs } {
+    let raw = match try std.sys.Fs.list(listing_path) {
+        .Ok(entries) => entries
+        .Err(e) => return .Err(io_err_to_files(e))
+    }
+    for e in raw {
+        if !show_hidden && is_hidden_name(e.name) { continue }
+        let k = fs_kind_of(e.kind)
+        if only_folders && k != .Directory { continue }
+        let info = (try std.sys.Fs.lstat(joined(listing_path, e.name))).ok()
+        let size = info.map { move st => st.len } ?? 0u64
+        let modified_ms = info.map { move st => st.modified.ns / 1000000i64 } ?? 0i64
+        rows.push(FileEntryInfo { name: e.name.clone(), path: joined(display_path, e.name), kind: k, size, modified_ms })
+    }
+    .Ok(())
 }
 
 pub fn FolderListingState.refresh(mut ls: FolderListingState, reach: FilesReach) needs { std.sys.Fs, PosixNet } {
@@ -1390,41 +1452,9 @@ pub fn FileShownState.new(path: str) -> FileShownState {
 }
 
 pub fn FileShownState.refresh(mut fs_st: FileShownState, reach: FilesReach) needs { std.sys.Fs, PosixNet } {
-    let real_opt = resolve_realpath_strict(fs_st.path)
-    if real_opt is .None {
-        if reach is .Read { folders } {
-            let norm = resolved_path(fs_st.path, "") ?? fs_st.path.clone()
-            if !in_folders(folders, norm) {
-                fs_st.entry = .Failed { key: "outsideFolders", details: "outside folders" }
-                return
-            }
-        }
-        fs_st.entry = .Failed { key: "notFound", details: "not found" }
-        return
-    }
-    let real = real_opt ?? fs_st.path.clone()
-    if reach is .Read { folders } {
-        if !in_folders(folders, real) {
-            fs_st.entry = .Failed { key: "outsideFolders", details: "outside folders" }
-            return
-        }
-    }
-    match try std.sys.Fs.stat(real) {
-        .Ok(s) => {
-            fs_st.entry = .Found {
-                entry: FileEntryInfo {
-                    name: last_name(real),
-                    path: real,
-                    kind: fs_kind_of(s.kind),
-                    size: s.len,
-                    modified_ms: s.modified.ns / 1000000i64,
-                },
-            }
-        }
-        .Err(e) => {
-            let fe = io_err_to_files(e)
-            fs_st.entry = .Failed { key: fe.key, details: fe.message }
-        }
+    fs_st.entry = match file_info_at(fs_st.path, reach) {
+        .Ok(entry) => .Found { entry }
+        .Err(e) => .Failed { key: e.key, details: e.message }
     }
 }
 
@@ -1437,17 +1467,34 @@ pub enum FileReadContent {
 }
 
 pub fn read_file_content(path: str, reach: FilesReach) -> Result<FileReadContent, FilesError> needs { std.sys.Fs, PosixNet } {
-    let real = match check_reachable_path(path, reach) {
+    let real = match reachable_entry(path, reach) {
         .Ok(r) => r
         .Err(e) => return .Err(e)
     }
-    let bytes = match try std.sys.Fs.read(real) {
-        .Ok(b) => b
+    // Check and read one open file. A growing or very large file must not
+    // put more than the inline limit into memory.
+    let fd = match try open_reachable_file(real, reach) {
+        .Ok(f) => f
         .Err(e) => return .Err(io_err_to_files(e))
     }
-    let size = bytes.len()
-    if size > FILES_TEXT_MAX {
-        return .Ok(.Download { size })
+    defer std.sys.close_quiet(move fd)
+    let info = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(st) => st
+        .Err(e) => return .Err(io_err_to_files(e))
+    }
+    if info.kind != .File {
+        return .Err(files_err("invalid", "notFile", "files: $path is no file"))
+    }
+    let size = info.len
+    if size > FILES_TEXT_MAX { return .Ok(.Download { size }) }
+    let bytes = std.bytes.Bytes.with_capacity(size)
+    while bytes.len() < size {
+        let offset = bytes.len()
+        match try std.sys.Fs.read_at(fd, offset, size - offset, mut bytes) {
+            .Ok(0) => break
+            .Ok(_) => ()
+            .Err(e) => return .Err(io_err_to_files(e))
+        }
     }
     if decode_utf8_prefix(bytes.view_of(), false) is .Some(text) {
         .Ok(.Text { text, size })
@@ -1456,46 +1503,73 @@ pub fn read_file_content(path: str, reach: FilesReach) -> Result<FileReadContent
     }
 }
 
+// A drive path can be absolute on a remote machine and still be relative
+// here. Linux allows a backslash in a component.
+priv fn full_local_path(path: str) -> bool {
+    path.starts_with("/") && !path.contains("\u{0}")
+}
+
+/// Check an existing path. Under Read, an unresolved path alone cannot
+/// establish that the caller may know whether its target exists.
 pub fn check_reachable_path(raw_path: str, reach: FilesReach) -> Result<str, FilesError> needs { PosixNet } {
     if reach == .None {
         return .Err(files_err("forbidden", "notHere", "not allowed on this machine"))
     }
-    if !is_full_path(raw_path) || raw_path.contains("\\") {
+    if !full_local_path(raw_path) {
         return .Err(files_err("invalid", "notFullPath", "not a full path on this machine"))
     }
-    let real_opt = resolve_realpath_strict(raw_path)
-    match reach {
-        .Use => {
-            let r = real_opt ?? return .Err(files_err("invalid", "notFound", "not found"))
-            .Ok(r)
-        }
-        .Read { folders } => {
-            if real_opt is .Some(r) {
-                if !in_folders(folders, r) {
-                    return .Err(files_err("forbidden", "outsideFolders", "outside place folders"))
-                }
-                .Ok(r)
-            } else {
-                // Dangling link or missing path: check normalized path AND parent's realpath!
-                let norm = resolved_path(raw_path, "") ?? raw_path.clone()
-                if !in_folders(folders, norm) {
-                    return .Err(files_err("forbidden", "outsideFolders", "outside place folders"))
-                }
-                .Err(files_err("invalid", "notFound", "not found"))
-            }
-        }
-        .None => .Err(files_err("forbidden", "notHere", "not allowed"))
+    let real = resolve_realpath_strict(raw_path)
+    if reach is .Read { folders } {
+        if real is .Some(r) && in_folders(folders, r) { return .Ok(r.clone()) }
+        return .Err(files_err("forbidden", "outsideFolders", "outside place folders"))
     }
+    let found = real ?? return .Err(files_err("invalid", "notFound", "not found"))
+    .Ok(found)
+}
+
+// Report only paths whose closest existing entry can be pinned inside
+// the granted folders. A missing target behind a dangling link stays private.
+priv fn missing_inside_folders(path: str, folders: Vec<str>) -> bool needs { PosixNet, std.sys.Fs } {
+    let original = resolved_path(path, "") ?? path.clone()
+    let step = original.clone()
+    while step != "/" {
+        let parent = parent_path(step) ?? return false
+        if resolve_realpath_strict(parent) is .Some(real_parent) {
+            let entry = joined(real_parent, last_name(step))
+            if in_folders(folders, entry) {
+                match try stat_pinned_entry(entry) {
+                    .Ok(st) => return step != original && st.kind != .Symlink
+                    .Err(e) => if e.kind != .NotFound { return false }
+                }
+            } else { return false }
+        }
+        step = parent
+    }
+    in_folders(folders, "/")
+}
+
+priv fn reachable_entry(path: str, reach: FilesReach) -> Result<str, FilesError> needs { PosixNet, std.sys.Fs } {
+    let checked = check_reachable_path(path, reach)
+    if checked is .Err(err) && err.key == "outsideFolders" && reach is .Read { folders } {
+        if missing_inside_folders(path, folders) { return .Err(files_err("invalid", "notFound", "not found")) }
+    }
+    checked
 }
 
 pub fn file_info_at(path: str, reach: FilesReach) -> Result<FileEntryInfo, FilesError> needs { std.sys.Fs, PosixNet } {
-    let real = match check_reachable_path(path, reach) {
+    let real = match reachable_entry(path, reach) {
         .Ok(r) => r
         .Err(e) => return .Err(e)
     }
-    let st = match try std.sys.Fs.stat(real) {
-        .Ok(s) => s
+    let stat = try {
+        if reach == .Use { std.sys.Fs.stat(real)? } else { stat_pinned_entry(real)? }
+    }
+    let st = match stat {
+        .Ok(info) => info
         .Err(e) => return .Err(io_err_to_files(e))
+    }
+    if st.kind == .Symlink {
+        return .Err(files_err("invalid", "notFound", "file changed during lookup"))
     }
     .Ok(FileEntryInfo {
         name: last_name(real),
@@ -1506,39 +1580,19 @@ pub fn file_info_at(path: str, reach: FilesReach) -> Result<FileEntryInfo, Files
     })
 }
 
-pub fn nearest_folder_missing(path: str, reach: FilesReach) -> Result<Vec<str>, FilesError> needs { std.sys.Fs, PosixNet } {
-    match reach {
-        .Use => ()
-        .Read { .. } => return .Err(files_err("forbidden", "makeNeedsUse", "only people with Use can make folders"))
-        .None => return .Err(files_err("forbidden", "notHere", "not allowed"))
-    }
-    if !path.starts_with("/") || path.contains("\\") {
-        return .Err(files_err("invalid", "notFullPath", "not a full path on this machine"))
-    }
+priv fn nearest_entry(path: str) -> Result<(str, std.sys.FileKind, Vec<str>), FilesError> needs { std.sys.Fs } {
     let step = resolved_path(path, "") ?? path.clone()
     let missing_rev: Vec<str> = []
     while true {
         match try std.sys.Fs.lstat(step) {
             .Ok(st) => {
-                if st.kind == .Symlink {
-                    let real = resolve_realpath_strict(step) ?? return .Err(files_err("invalid", "notFound", "dangling symlink"))
-                    let tst = match try std.sys.Fs.stat(real) {
-                        .Ok(s) => s
-                        .Err(e) => return .Err(io_err_to_files(e))
-                    }
-                    if tst.kind != .Dir {
-                        return .Err(files_err("invalid", "notFolder", "not a folder"))
-                    }
-                } else if st.kind != .Dir {
-                    return .Err(files_err("invalid", "notFolder", "not a folder"))
-                }
                 let out: Vec<str> = []
                 let i = missing_rev.len()
                 while i > 0u64 {
                     i -= 1u64
                     out.push(missing_rev[i].clone())
                 }
-                return .Ok(out)
+                return .Ok((step, st.kind, out))
             }
             .Err(e) => {
                 if e.kind != .NotFound {
@@ -1553,7 +1607,30 @@ pub fn nearest_folder_missing(path: str, reach: FilesReach) -> Result<Vec<str>, 
             }
         }
     }
-    .Ok([])
+    .Err(files_err("invalid", "notFound", "not found"))
+}
+
+pub fn nearest_folder_missing(path: str, reach: FilesReach) -> Result<Vec<str>, FilesError> needs { std.sys.Fs, PosixNet } {
+    match reach {
+        .Use => ()
+        .Read { .. } => return .Err(files_err("forbidden", "makeNeedsUse", "only people with Use can make folders"))
+        .None => return .Err(files_err("forbidden", "notHere", "not allowed"))
+    }
+    if !full_local_path(path) {
+        return .Err(files_err("invalid", "notFullPath", "not a full path on this machine"))
+    }
+    let (step, kind, missing) = nearest_entry(path)?
+    let folder_kind = if kind == .Symlink {
+        let real = resolve_realpath_strict(step) ?? return .Err(files_err("invalid", "notFound", "dangling symlink"))
+        match try std.sys.Fs.stat(real) {
+            .Ok(st) => st.kind
+            .Err(e) => return .Err(io_err_to_files(e))
+        }
+    } else { kind }
+    if folder_kind != .Dir {
+        return .Err(files_err("invalid", "notFolder", "not a folder"))
+    }
+    .Ok(missing)
 }
 
 pub fn make_folder_at(path: str, reach: FilesReach) -> Result<str, FilesError> needs { std.sys.Fs, PosixNet } {
@@ -1614,6 +1691,7 @@ pub struct HttpRouteResponse {
     pub x_frame_options: Option<str>
     pub x_content_type_options: str
     pub body: Vec<u8>
+    pub content_range: Option<str> = .None
 }
 
 pub fn http_error_resp(status: u16) -> HttpRouteResponse {
@@ -1635,28 +1713,10 @@ pub fn page_csp_header(framer: Option<str>) -> (str, Option<str>) {
     }
 }
 
-priv fn parse_byte_range(header: str, size: u64) -> Option<(u64, u64)> {
-    if !header.starts_with("bytes=") {
-        return .None
-    }
-    let spec = header[6..header.len()].clone()
-    let dash = (try spec.find("-")).ok() ?? return .None
-    let s_str = spec[0..dash].clone()
-    let e_str = spec[(dash + 1u64)..spec.len()].clone()
-    let start = (try std.num.parse_u64(s_str)).ok() ?? return .None
-    if start >= size {
-        return .None
-    }
-    let end = if e_str.is_empty() {
-        size - 1u64
-    } else {
-        let parsed = (try std.num.parse_u64(e_str)).ok() ?? return .None
-        if parsed < size { parsed } else { size - 1u64 }
-    }
-    if end < start {
-        return .None
-    }
-    .Some((start, end))
+priv fn range_not_satisfiable(total: u64) -> HttpRouteResponse {
+    let response = http_error_resp(416u16)
+    response.content_range = .Some("bytes */$total")
+    response
 }
 
 pub fn handle_download_route(
@@ -1686,7 +1746,7 @@ pub fn handle_download_route(
     } else if reach == .None {
         return http_error_resp(403u16)
     }
-    let real = match check_reachable_path(path, reach) {
+    let real = match reachable_entry(path, reach) {
         .Ok(r) => r
         .Err(e) => {
             if e.code == "forbidden" {
@@ -1699,21 +1759,40 @@ pub fn handle_download_route(
     if is_page_route && !is_page(name) {
         return http_error_resp(404u16)
     }
-    let data = match try std.sys.Fs.read(real) {
-        .Ok(b) => b
-        .Err(_) => return http_error_resp(404u16)
-    }
-    let size = data.len()
-    let (status, payload): (u16, Vec<u8>) = match range_header {
-        .Some(rh) => {
-            if parse_byte_range(rh, size) is .Some((start, end)) {
-                (206u16, data.slice(start, end + 1u64))
-            } else {
-                return http_error_resp(416u16)
+    let fd = (try open_reachable_file(real, reach)).ok() ?? return http_error_resp(404u16)
+    defer std.sys.close_quiet(move fd)
+    let info = (try std.sys.Fs.stat_fd(fd)).ok() ?? return http_error_resp(404u16)
+    if info.kind != .File { return http_error_resp(404u16) }
+    let data = std.bytes.Bytes.new()
+    let (status, content_range): (u16, Option<str>) = if range_header is .Some(header) {
+        let range = match http.parse_byte_range(header, info.len) {
+            .Satisfied(r) => r
+            _ => return range_not_satisfiable(info.len)
+        }
+        let offset = range.start
+        while offset < range.end {
+            let step = std.num.min(range.end - offset, 65536u64)
+            match try std.sys.Fs.read_at(fd, offset, step, mut data) {
+                .Ok(0) => {
+                    let current = (try std.sys.Fs.stat_fd(fd)).ok() ?? info
+                    return range_not_satisfiable(current.len)
+                }
+                .Ok(got) => offset += got
+                .Err(_) => return http_error_resp(404u16)
             }
         }
-        .None => (200u16, data)
+        (206u16, .Some("bytes ${range.start}-${range.end - 1u64}/${info.len}"))
+    } else {
+        while true {
+            match try std.sys.Fs.read_some(fd, mut data) {
+                .Ok(0) => break
+                .Ok(_) => ()
+                .Err(_) => return http_error_resp(404u16)
+            }
+        }
+        (200u16, .None)
     }
+    let payload = std.bytes.Bytes.into_vec(move data)
     if is_page_route {
         let (csp, xfo) = page_csp_header(framer)
         HttpRouteResponse {
@@ -1724,6 +1803,7 @@ pub fn handle_download_route(
             x_frame_options: xfo,
             x_content_type_options: "nosniff",
             body: payload,
+            content_range,
         }
     } else {
         HttpRouteResponse {
@@ -1734,6 +1814,7 @@ pub fn handle_download_route(
             x_frame_options: .None,
             x_content_type_options: "nosniff",
             body: payload,
+            content_range,
         }
     }
 }
@@ -1745,6 +1826,23 @@ priv fn cleanup_temp_upload(temp: str, mut reported_errors: Vec<str>) needs { st
     }
 }
 
+priv fn errors_for_landed_upload(folder: str, e: std.sys.IoError, mut errors: Vec<str>) {
+    errors.push("files: upload landed but folder $folder could not be flushed: ${e.kind}")
+}
+
+// The rename commits the upload. A later failure to persist directory
+// metadata is reportable, but refusing the already landed file would be wrong.
+priv fn commit_upload(folder: str, temp: str, target: str, mut errors: Vec<str>)
+    -> Result<(), FilesError> needs { std.sys.Fs } {
+    if (try std.sys.Fs.rename(temp, target)) is .Err(e) {
+        return .Err(io_err_to_files(e))
+    }
+    if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))) is .Err(e) {
+        errors_for_landed_upload(folder, e, mut errors)
+    }
+    .Ok(())
+}
+
 /// Atomically lands upload bytes via a temp file in the target folder, reporting failed temp removal.
 pub fn land_upload_atomic_reported(
     folder: str,
@@ -1754,13 +1852,19 @@ pub fn land_upload_atomic_reported(
     mut reported_errors: Vec<str>
 ) -> Result<(), FilesError> needs { std.sys.Fs } {
     let temp = joined(folder, ".pi-roam-upload-$temp_id")
-    if (try std.sys.Fs.write(temp, body.to_vec())) is .Err(e) {
-        return .Err(io_err_to_files(e))
+    let file = match try std.sys.Fs.open(temp, .CreateNew) {
+        .Ok(f) => f
+        .Err(e) => return .Err(io_err_to_files(e))
     }
-    if (try std.sys.Fs.rename(temp, target_path)) is .Err(e) {
-        cleanup_temp_upload(temp, mut reported_errors)
-        return .Err(io_err_to_files(e))
-    }
+    let landed = false
+    defer { if !landed { cleanup_temp_upload(temp, mut reported_errors) } }
+    let written = try std.sys.Fs.write_all(file, body)
+    if written.is_ok() { written = try std.sys.Fs.sync(file, .Stable) }
+    let closed = try std.sys.Fs.close(move file)
+    if written is .Err(e) { return .Err(io_err_to_files(e)) }
+    if closed is .Err(e) { return .Err(io_err_to_files(e)) }
+    commit_upload(folder, temp, target_path, mut reported_errors)?
+    landed = true
     .Ok(())
 }
 
@@ -1790,52 +1894,77 @@ pub fn land_upload_stream(
     if expected_len > FILES_UPLOAD_MAX {
         return .Err(files_err("invalid", "tooLarge", "upload exceeds maximum size"))
     }
-    let temp = joined(folder, ".pi-roam-upload-$temp_id")
-    let acc: Vec<u8> = []
-    if (try std.sys.Fs.write(temp, [])) is .Err(e) {
+    let name = last_name(target_path)
+    let temp = ".pi-roam-upload-$temp_id"
+    if !valid_upload_name(name) || !valid_upload_name(temp) || joined(folder, name) != target_path {
+        return .Err(files_err("invalid", "badName", "invalid upload destination"))
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
         return .Err(io_err_to_files(e))
     }
-    while acc.len() < expected_len {
-        let allowed = use_granted.with_mutex { g => g }
-        if !allowed {
-            cleanup_temp_upload(temp, mut reported_errors)
+    let dir = match try open_native_directory(folder, .ReadNonBlock) {
+        .Ok(d) => d
+        .Err(e) => return .Err(io_err_to_files(e))
+    }
+    defer std.sys.close_quiet(move dir)
+    if !std.sys.Fs.allow_native_child_mutations(dir) {
+        return .Err(io_err_to_files(std.sys.io_of(std.os.ENOTSUP, folder)))
+    }
+    let temp_path = "${pinned_dir_path(dir)}/$temp"
+    let file = match try std.sys.Fs.open(temp_path, .CreateNew) {
+        .Ok(f) => f
+        .Err(e) => return .Err(io_err_to_files(e))
+    }
+    let landed = false
+    defer {
+        if !landed && (try std.sys.Fs.remove(temp_path)).is_err() {
+            reported_errors.push("files: temp file ${joined(folder, temp)} was not removed")
+        }
+    }
+    defer std.sys.close_quiet(move file)
+    let remaining = expected_len
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    while remaining > 0 {
+        if !use_granted.with_mutex({ g => g }) {
             return .Err(files_err("forbidden", "notHere", "upload ended when Use was withdrawn"))
         }
-        let want = expected_len - acc.len()
-        let step = if want < 4096u64 { want } else { 4096u64 }
-        let chunk = std.bytes.Bytes.with_capacity(step)
+        chunk.clear()
+        let step = std.num.min(remaining, 65536u64)
         match try std.sys.Net.recv_upto(fd, mut chunk, step) {
             .Ok(got) => {
-                if got == 0u64 {
-                    cleanup_temp_upload(temp, mut reported_errors)
-                    return .Err(files_err("invalid", "truncated", "upload body cut short"))
-                }
-                for b in chunk.view_of() {
-                    acc.push(b)
-                }
-                if (try std.sys.Fs.write(temp, acc.clone())) is .Err(e) {
-                    cleanup_temp_upload(temp, mut reported_errors)
+                if got == 0 { return .Err(files_err("invalid", "truncated", "upload body cut short")) }
+                if (try std.sys.Fs.write_all(file, chunk.view_of())) is .Err(e) {
                     return .Err(io_err_to_files(e))
                 }
+                remaining -= got
             }
             .Err(e) => {
                 if e.kind == .WouldBlock {
                     SshEnvPosix.bp_se_sleep_ms(5)
                     continue
                 }
-                cleanup_temp_upload(temp, mut reported_errors)
                 return .Err(io_err_to_files(e))
             }
         }
     }
-    let allowed_end = use_granted.with_mutex { g => g }
-    if !allowed_end {
-        cleanup_temp_upload(temp, mut reported_errors)
-        return .Err(files_err("forbidden", "notHere", "upload ended when Use was withdrawn"))
+    if (try std.sys.Fs.sync(file, .Stable)) is .Err(e) { return .Err(io_err_to_files(e)) }
+    let raw_dir = dir.borrow().raw_fd()
+    let commit: Result<(), FilesError> = provide { std.mem.Arena } {
+        let from_name = std.ffi.CStr.from_str(temp) ?? return .Err(files_err("invalid", "badName", "invalid temporary name"))
+        let to_name = std.ffi.CStr.from_str(name) ?? return .Err(files_err("invalid", "badName", "invalid target name"))
+        use_granted.with_mutex { granted =>
+            if !granted {
+                .Err(files_err("forbidden", "notHere", "upload ended when Use was withdrawn"))
+            } else {
+                let rc = SshEnvPosix.bp_se_rename_in_dir(raw_dir, from_name, to_name)
+                if rc == 0 { .Ok(()) } else { .Err(io_err_to_files(std.sys.io_of(rc, target_path))) }
+            }
+        }
     }
-    if (try std.sys.Fs.rename(temp, target_path)) is .Err(e) {
-        cleanup_temp_upload(temp, mut reported_errors)
-        return .Err(io_err_to_files(e))
+    commit?
+    landed = true
+    if (try std.sys.Fs.sync(dir, .Stable)) is .Err(e) {
+        errors_for_landed_upload(folder, e, mut reported_errors)
     }
     .Ok(())
 }
@@ -1908,46 +2037,68 @@ priv fn put_file_with_abort_inner(
             return .Ok(0u16)
         }
     }
-    let fd = match try std.sys.Net.connect(addr, .None) {
-        .Ok(f) => f
+    let started_ms = SshEnvPosix.bp_se_now_ms()
+    let (fd, pending) = match try std.sys.Net.connect_start(addr) {
+        .Ok(.Connected { fd }) => (fd, false)
+        .Ok(.InProgress { fd }) => (fd, true)
         .Err(_) => return .Ok(0u16)
     }
     defer std.sys.Net.close_quiet(move fd)
-    let hdr = "PUT $path HTTP/1.1\r\nHost: $host_port\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
-    let wire = std.bytes.of_str(hdr)
-    for b in body {
-        wire.push(b)
-    }
-    let sent: u64 = 0u64
-    while sent < wire.len() {
-        if check_abort_opt(abort_reason) is .Some(reason) {
-            return .Err(reason)
-        }
-        let rem_len = wire.len() - sent
-        let step = if rem_len < 4096u64 { rem_len } else { 4096u64 }
-        let chunk = wire.slice(sent, sent + step)
-        match try std.sys.Net.send(fd, chunk.view_of()) {
-            .Ok(_) => sent += step
-            .Err(e) => {
-                if e.kind == .WouldBlock {
-                    SshEnvPosix.bp_se_sleep_ms(5)
-                    continue
-                }
+    if pending {
+        provide { std.sys.Poll.Live } {
+            if std.sys.Net.native_fd(fd).is_none() { return .Ok(0u16) }
+            let poller = (try std.sys.Poll.open()).ok() ?? return .Ok(0u16)
+            defer { let _ = try std.sys.Poll.close(mut poller) }
+            let token = std.sys.Token { raw: 1u64 }
+            if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), token, std.sys.Interest.of(.Writable))).is_err() {
                 return .Ok(0u16)
+            }
+            let events: Vec<std.sys.PollEvent> = []
+            while true {
+                if check_abort_opt(abort_reason) is .Some(reason) { return .Err(reason) }
+                let remaining_ms = head_timeout_ms - (SshEnvPosix.bp_se_now_ms() - started_ms)
+                if remaining_ms <= 0 { return .Ok(0u16) }
+                let timeout_ns = std.num.min(remaining_ms, 5i64).to_u64() * 1_000_000u64
+                match try std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns)) {
+                    .Ok(0) => continue
+                    .Ok(_) => break
+                    .Err(_) => return .Ok(0u16)
+                }
+            }
+        }
+        if (try std.sys.Net.connect_finish(fd)).is_err() { return .Ok(0u16) }
+    }
+    let hdr = "PUT $path HTTP/1.1\r\nHost: $host_port\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    let wire = std.bytes.Bytes.new()
+    wire.push_str(hdr)
+    let body_offset = 0u64
+    let sent = 0u64
+    while sent < wire.len() || body_offset < body.len() {
+        if check_abort_opt(abort_reason) is .Some(reason) { return .Err(reason) }
+        if SshEnvPosix.bp_se_now_ms() - started_ms >= head_timeout_ms { return .Ok(0u16) }
+        if sent == wire.len() {
+            wire.clear()
+            let chunk = std.num.min(body.len() - body_offset, 65536u64)
+            wire.push_bytes(body[body_offset..(body_offset + chunk)])
+            body_offset += chunk
+            sent = 0u64
+        }
+        match try std.sys.Net.send_from(fd, wire, sent) {
+            .Ok(0) => return .Ok(0u16)
+            .Ok(got) => sent += got
+            .Err(e) => {
+                if e.kind != .WouldBlock { return .Ok(0u16) }
+                SshEnvPosix.bp_se_sleep_ms(5)
             }
         }
     }
-    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
-        return .Ok(0u16)
-    }
     let resp_buf = std.bytes.Bytes.with_capacity(4096u64)
     let last_scan: u64 = 0u64
-    let head_started_ms = SshEnvPosix.bp_se_now_ms()
     while resp_buf.len() < PUT_FILE_MAX_HEAD_BYTES {
         if check_abort_opt(abort_reason) is .Some(reason) {
             return .Err(reason)
         }
-        if SshEnvPosix.bp_se_now_ms() - head_started_ms >= head_timeout_ms {
+        if SshEnvPosix.bp_se_now_ms() - started_ms >= head_timeout_ms {
             return .Ok(0u16)
         }
         let rem = PUT_FILE_MAX_HEAD_BYTES - resp_buf.len()

@@ -115,6 +115,10 @@ int32_t bp_se_getpid(void) {
     return (int32_t)getpid();
 }
 
+int32_t bp_se_rename_in_dir(int32_t fd, const char *from_name, const char *to_name) {
+    return renameat(fd, from_name, fd, to_name) == 0 ? 0 : errno;
+}
+
 int64_t bp_se_now_ms(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {

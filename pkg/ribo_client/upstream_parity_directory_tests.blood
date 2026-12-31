@@ -1,0 +1,286 @@
+namespace marrow.ribo_client
+
+priv fn list_dev(root: str, state: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("$root/list", "{\"v\":1,\"pis\":[{\"name\":\"dev\",\"state\":\"$state\",\"dataDir\":\"$root\"}]}")?
+}
+
+priv fn local_source(root: str) -> ThisMacSource needs { std.sys.Fs, PosixNet } fails { std.sys.IoError } {
+    write_executable("$root/ribod", "[ \"$$*\" = 'list --json' ] || exit 2\n/bin/cat \"$$HOME/list\"")?
+    let source = ThisMacSource.new(XdgDirs.from_home(root))
+    source.login_env = .Some([("HOME", root.clone()), (RIBOD_BIN_ENV, "$root/ribod")])
+    source
+}
+
+test "ThisMacSource #11787 list decodes each stable state code and leaves unfamiliar text unknown" {
+    let states: Vec<(str, marrow.ribo_core.PiRunState)> = [
+        ("running", .Running), ("starting", .Starting), ("stopped", .Stopped),
+        ("notAnswering", .NotAnswering), ("supervisorNotAnswering", .NotAnswering),
+        ("unproven", .NotAnswering), ("supervisorUnproven", .NotAnswering),
+        ("unknown", .Unknown), ("sleeping", .Unknown), ("not answering", .Unknown),
+    ]
+    for (code, state) in states {
+        let listed = parse_roam_list_json("{\"v\":1,\"pis\":[{\"name\":\"dev\",\"state\":\"$code\",\"port\":null,\"dataDir\":\"/pis/dev\"}]}")?
+        assert listed == [ListedLocalPi { name: "dev", state, data_dir: "/pis/dev" }]
+    }
+    for invalid in ["{\"v\":true,\"pis\":[]}", "{\"v\":1,\"pis\":[1]}", "{\"v\":1,\"pis\":[]} trailing"] {
+        assert (try parse_roam_list_json(invalid)) == .Err(.BadAnswer)
+    }
+    assert (try parse_roam_list_json("{\"v\":2}")) == .Err(.UnsupportedVersion { version: 2 })
+}
+
+test "ThisMacSource #11788 runs list in the login environment and keeps the last good list when the command or answer fails" {
+    provide { std.sys.Host, PosixNet, CommandTransport.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("list")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        let source = local_source(root)?
+        assert source.listing == .Loading
+        std.sys.write_text("$root/list", "{\"v\":1,\"pis\":[{\"name\":\"dev\",\"dataDir\":\"/pis/dev\"},{\"name\":\"default\",\"state\":\"stopped\",\"dataDir\":\"/elsewhere\"},{\"name\":\"dev\",\"state\":\"running\",\"dataDir\":\"/duplicate\"}]}")?
+        source.refresh()
+        let before = source.listing.pis()
+        assert before.len() == 2 && before[0].name == "default" && before[0].state == .Stopped
+        assert before[1].name == "dev" && before[1].state == .Unknown
+        std.sys.Fs.remove("$root/list")?
+        source.refresh()
+        assert source.listing is .Failed { previous, .. } && previous == before
+        std.sys.write_text("$root/list", "{\"v\":2,\"pis\":[]}")?
+        source.refresh()
+        assert source.listing is .Failed { previous, why } && previous == before && why.contains("2")
+        std.sys.write_text("$root/list", "{\"v\":1,\"pis\":[]}")?
+        source.refresh()
+        assert source.listing is .Loaded { pis } && pis.len() == 1 && pis[0].state == .Unknown
+    }
+}
+
+test "Cold local discovery restores Radius IDs for disk routes when list fails" {
+    provide { std.sys.Host, PosixNet, CommandTransport.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("cold")?
+        defer { let _ = try tmp.close() }
+        let source = local_source(tmp.path())?
+        let data = source.xdg.pi_data_dir("dev")
+        std.sys.Fs.make_dir_all("$data/server")?
+        let store = "${source.xdg.state_home}/bloodpie/radius-servers"
+        std.sys.Fs.make_dir_all(store)?
+        let dir = physical_home(data) ?? data.clone()
+        std.sys.write_text("$store/${pi_profile_id_local(dir)}", STUDIO_ID)?
+        source.refresh()
+        assert source.listing is .Failed { .. }
+        let pis = source.listing.pis()
+        assert pis.len() == 2 && pis[1].id == .Local { name: "dev" }
+        assert pis[1].state == .Stopped && pis[1].radius_server == .Some(STUDIO_ID)
+    }
+}
+
+test "ThisMacSource #11789 radius-status distinguishes absent registration from a malformed reply" {
+    provide { std.sys.Host, PosixNet, std.tasks.PoolTasks, CommandTransport.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("status")?
+        defer { let _ = try tmp.close() }
+        let listener = std.sys.Unix.listen(socket_path_in(tmp.path()), 8)?
+        defer std.sys.Net.close_quiet(move listener)
+        let ch = CommandChannel.new(tmp.path())
+        let replies: Vec<str> = [
+            answered("{\"server\":\"$STUDIO_ID\",\"name\":\"Studio\"}"),
+            answered("{\"server\":null,\"name\":\"\"}"), answered("{\"status\":\"signedOut\"}"),
+            answered("{\"server\":5}"), answered("{\"name\":5}"), answered("{\"server\":\"bad\"}"),
+        ]
+        scope {
+            let server = fork { serve_pi_requests(listener, replies)? }
+            assert (try ch.radius_status()) == .Ok(RadiusStatus { server: .Some(STUDIO_ID), name: .Some("Studio") })
+            for _ in 0..2 { assert (try ch.radius_status()) == .Ok(RadiusStatus { server: .None, name: .None }) }
+            for _ in 0..3 { assert (try ch.radius_status()) is .Err(.Unexpected { .. }) }
+            for request in std.tasks.Task.join(move server)? {
+                assert request == "{\"kind\":\"command\",\"name\":\"radius-status\"}\n"
+            }
+        }
+    }
+}
+
+test "ThisMacSource #11790 a fresh source knows a stopped Pi's Radius identity until the Pi reports none" {
+    provide { std.sys.Host, PosixNet, std.tasks.PoolTasks, CommandTransport.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("dev")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        let first = local_source(root)?
+        list_dev(root, "running")?
+        let listener = std.sys.Unix.listen(socket_path_in(root), 8)?
+        defer std.sys.Net.close_quiet(move listener)
+        scope {
+            let answer = answered("{\"server\":\"$STUDIO_ID\"}")
+            let replies: Vec<str> = [answer.clone(), answer]
+            let server = fork { serve_pi_requests(listener, replies)? }
+            first.refresh_from_listed([ListedLocalPi { name: "dev", state: .Running, data_dir: root.clone() }], true)
+            first.refresh()
+            let query = "{\"kind\":\"command\",\"name\":\"radius-status\"}\n"
+            assert std.tasks.Task.join(move server)? == [query.clone(), query]
+        }
+        assert first.listing.pis()[1].radius_server == .Some(STUDIO_ID)
+        list_dev(root, "stopped")?
+        let second = local_source(root)?
+        second.refresh()
+        assert second.listing.pis()[1].radius_server == .Some(STUDIO_ID)
+        list_dev(root, "running")?
+        scope {
+            let server = fork { serve_pi_requests(listener, ["{\"kind\":\"unknown\"}", answered("{\"server\":null}")])? }
+            second.refresh()
+            assert second.listing.pis()[1].radius_server == .Some(STUDIO_ID)
+            second.refresh()
+            assert std.tasks.Task.join(move server)?.len() == 2
+        }
+        assert second.listing.pis()[1].radius_server.is_none()
+        list_dev(root, "stopped")?
+        let third = local_source(root)?
+        third.refresh()
+        assert third.listing.pis()[1].radius_server.is_none()
+    }
+}
+
+test "ThisMacSource #11791 a running Pi keeps its owner name on failure and drops it at stop" {
+    provide { std.sys.Host, PosixNet, std.tasks.PoolTasks, CommandTransport.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("names")?
+        defer { let _ = try tmp.close() }
+        let source = ThisMacSource.new(XdgDirs.from_home(tmp.path()))
+        let listener = std.sys.Unix.listen(socket_path_in(tmp.path()), 8)?
+        defer std.sys.Net.close_quiet(move listener)
+        let replies: Vec<str> = [
+            answered("{\"name\":\"Studio\"}"), answered("{\"name\":null}"), answered("{\"name\":\"Desk\"}"),
+            "{\"kind\":\"failed\"}", "{\"kind\":\"failed\"}",
+        ]
+        scope {
+            let server = fork { serve_pi_requests(listener, replies)? }
+            for (state, expected) in [
+                (marrow.ribo_core.PiRunState.Running, "Studio"), (.Running, "dev"), (.Running, "Desk"),
+                (.Running, "Desk"), (.Stopped, "dev"), (.Running, "dev"),
+            ] {
+                source.refresh_from_listed([ListedLocalPi { name: "dev", state, data_dir: tmp.path().clone() }], true)
+                let pi = source.listing.pis()[1]
+                assert pi.id == .Local { name: "dev" } && pi.name == expected
+            }
+            assert std.tasks.Task.join(move server)?.len() == 5
+        }
+    }
+}
+
+test "ThisMacSource #11792 local discovery omits never-started Pis and lists default, stopped and running Pis" {
+    provide { std.sys.Host, PosixNet, std.tasks.PoolTasks, CommandTransport.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("data")?
+        defer { let _ = try tmp.close() }
+        let root = resolve_pi_data_dir(tmp.path())
+        let xdg = XdgDirs.from_home(root)
+        let dev = xdg.pi_data_dir("dev")
+        let live = xdg.pi_data_dir("live")
+        let never = xdg.pi_data_dir("never")
+        std.sys.Fs.make_dir_all("$dev/server")?
+        std.sys.Fs.make_dir_all(never)?
+        std.sys.Fs.make_dir_all(live)?
+        assert PosixNet.bp_chmod(std.bytes.of_str(live), 0o700) == 0
+        let source = local_source(root)?
+        std.sys.write_text("$root/list", "{\"v\":1,\"pis\":[{\"name\":\"dev\",\"state\":\"stopped\",\"dataDir\":\"$dev\"},{\"name\":\"live\",\"state\":\"running\",\"dataDir\":\"$live\"},{\"name\":\"never\",\"state\":\"stopped\",\"dataDir\":\"$never\"}]}")?
+        scope {
+            let listener = std.sys.Unix.listen(socket_path_in(live), 4)?
+            defer std.sys.Net.close_quiet(move listener)
+            assert scan_local_pi_dirs(xdg) == [
+                ListedLocalPi { name: "dev", data_dir: dev, state: .Stopped },
+                ListedLocalPi { name: "live", data_dir: live.clone(), state: .Unknown },
+            ]
+            let server = fork { serve_pi_requests(listener, [answered("{}")])? }
+            source.refresh()
+            assert std.tasks.Task.join(move server)? == ["{\"kind\":\"command\",\"name\":\"radius-status\"}\n"]
+        }
+        let .Loaded { pis } = source.listing else { assert false; return }
+        assert pis.len() == 3
+        assert pis[0].id == .Local { name: "default" } && pis[0].state == .Unknown
+        assert pis[1].id == .Local { name: "dev" } && pis[1].state == .Stopped
+        assert pis[2].id == .Local { name: "live" } && pis[2].state == .Running
+
+        // A build of the daemon can exercise the same case across the real CLI.
+        if std.sys.Env.var("MARROW_CLIENT_E2E_RIBOD") is .Some(bin) {
+            if std.sys.Fs.exists(socket_path_in(live))? { std.sys.Fs.remove(socket_path_in(live))? }
+            let env: Vec<(str, str)> = [(RIBOD_BIN_ENV, bin.clone()), ("HOME", root.clone()), ("PATH", "/usr/bin:/bin"),
+                ("XDG_RUNTIME_DIR", root.clone()), ("PI_OFFLINE", "1"), ("PI_CODING_AGENT_DIR", "$root/agent")]
+            assert resolve_daemon_bin(.Some(env.clone())).path == bin
+            start_pi_with_env("live", root, .Some(env.clone()))?
+            defer { let _ = try stop_pi_with_env("live", root, .Some(env.clone())) }
+            let actual = ThisMacSource.new(xdg)
+            actual.login_env = .Some(env.clone())
+            actual.refresh()
+            assert actual.listing == .Loaded { pis }
+            assert CommandChannel.new(live).server_pid()? > 1
+        }
+    }
+}
+
+test "PiDirectory #11767 restored Radius identities find local Pis while shared Pis retain their own identity" {
+    let shared_srv = "11111111-2222-3333-4444-555555555555"
+    let local_pis: Vec<marrow.ribo_core.PiEntry> = [
+        marrow.ribo_core.PiEntry {
+            id: .Local { name: "default" }
+            name: "default"
+            kind: .Local
+            state: .Stopped
+            radius_server: .Some(shared_srv.clone())
+            showable: true
+            shared: false
+        }
+        marrow.ribo_core.PiEntry {
+            id: .Local { name: "work" }
+            name: "work"
+            kind: .Local
+            state: .Unknown
+            radius_server: .Some("22222222-3333-4444-5555-666666666666")
+            showable: true
+            shared: false
+        }
+    ]
+    let radius_pis: Vec<marrow.ribo_core.PiEntry> = [
+        // Own Pi matching local default -> MUST link to local default, keeping Stopped!
+        marrow.ribo_core.PiEntry {
+            id: .Radius { gateway: "https://radius.example", organization: "org-1", server: shared_srv.clone() }
+            name: "Default"
+            kind: .RadiusOwn
+            state: .Running
+            radius_server: .Some(shared_srv.clone())
+            showable: true
+            shared: false
+        }
+        // Own Pi matching local work -> MUST link and upgrade Unknown -> Running!
+        marrow.ribo_core.PiEntry {
+            id: .Radius { gateway: "https://radius.example", organization: "org-1", server: "22222222-3333-4444-5555-666666666666" }
+            name: "Work"
+            kind: .RadiusOwn
+            state: .Running
+            radius_server: .Some("22222222-3333-4444-5555-666666666666")
+            showable: true
+            shared: false
+        }
+        // Shared Pi with SAME server ID as local default -> MUST NOT link!
+        marrow.ribo_core.PiEntry {
+            id: .Radius { gateway: "https://radius.example", organization: "org-other", server: shared_srv.clone() }
+            name: "Teammate · Other"
+            kind: .RadiusShared
+            state: .Running
+            radius_server: .Some(shared_srv.clone())
+            showable: true
+            shared: true
+        }
+    ]
+    let directory = Directory.new(XdgDirs.from_home("/home/me"), CommandChannel.new("/tmp/default"))
+    directory.local.listing = .Loaded { pis: local_pis.clone() }
+    assert directory.find_pi(radius_pis[0].id).is_none()
+    directory.radius.listing = .Loaded { pis: radius_pis.clone() }
+    assert directory.find_pi(radius_pis[0].id) == .Some(local_pis[0].clone())
+    assert directory.find_pi(radius_pis[2].id) == .Some(radius_pis[2].clone())
+    assert directory.pis_of_source(1) == [radius_pis[2].clone()]
+    let (merged, links) = merge_source_pis([local_pis, radius_pis])
+    assert merged.len() == 3u64
+    // local default kept Stopped despite Radius reporting Running (local wins on conflict).
+    assert merged[0u64].entry.id == .Local { name: "default" }
+    assert merged[0u64].entry.state == .Stopped
+    assert merged[0u64].source_index == 0u64
+    // local work upgraded Unknown -> Running.
+    assert merged[1u64].entry.id == .Local { name: "work" }
+    assert merged[1u64].entry.state == .Running
+    // shared Pi kept separate in source 1.
+    assert merged[2u64].entry.shared
+    assert merged[2u64].source_index == 1u64
+    assert links.len() == 2u64
+}
