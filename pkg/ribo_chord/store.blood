@@ -94,15 +94,44 @@ pub linear struct ChordStore {
     pub outbox_enabled: bool
 }
 
-/// Opens (or initializes) a `ChordStore` at `path` with full `chord_*` `STRICT` schema.
-pub fn ChordStore.open(path: str, outbox_enabled: bool) -> ChordStore
+// All Chord writers must check encoding before creating any schema.
+fn open_store_backend(path: str) -> marrow.cyto_sqlite.Db
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ChordError }
 {
     let db = match try marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_WRITE) {
         .Ok(d) => d
-        .Err(e) => fail map_sql_err(e)
+        .Err(e) => fail .Storage { msg: "$e" }
     }
+    let enc_res: Result<str, marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare("PRAGMA encoding;")?
+        defer st.finalize()
+        if st.step()? == .Row {
+            st.col_text(0)?
+        } else {
+            "UTF-8"
+        }
+    }
+    let enc = match enc_res {
+        .Ok(s) => s
+        .Err(e) => {
+            db.close()
+            fail .Storage { msg: "$e" }
+        }
+    }
+    if enc != "UTF-8" {
+        db.close()
+        fail .Storage { msg: "store: the database encoding is $enc, not UTF-8" }
+    }
+    move db
+}
+
+/// Opens (or initializes) a `ChordStore` at `path` with full `chord_*` `STRICT` schema.
+pub fn ChordStore.open(path: str, outbox_enabled: bool) -> ChordStore
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ChordError }
+{
+    let db = open_store_backend(path)?
     match try init_chord_schema(db, outbox_enabled) {
         .Ok((last_seq, next_id, outbox_on)) => {
             ChordStore { db: move db, last_seq, next_id, outbox_enabled: outbox_on }
@@ -185,11 +214,19 @@ pub fn init_chord_schema(db: marrow.cyto_sqlite.Db, outbox_enabled: bool) -> (i6
         SqliteMigration.new(4u64, []),
     ]
     apply_sqlite_migrations(db, migrations.view_of(), "chord_store_schema")?
-    let meta: Result<Option<(i64, i64, bool)>, marrow.cyto_sqlite.SqlError> = try {
-        let sel = db.prepare("SELECT last_seq, next_id, outbox FROM chord_meta WHERE singleton = 1;")?
+    let (seq, next_id, enabled, _) = read_store_metadata(db)?
+    (seq, next_id, enabled)
+}
+
+fn read_store_metadata(db: marrow.cyto_sqlite.Db) -> (i64, i64, bool, i64)
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ChordError }
+{
+    let meta: Result<Option<(i64, i64, bool, i64)>, marrow.cyto_sqlite.SqlError> = try {
+        let sel = db.prepare("SELECT last_seq, next_id, outbox, outbox_floor FROM chord_meta WHERE singleton = 1;")?
         defer sel.finalize()
         if sel.step()? == .Row {
-            .Some((sel.col_i64(0), sel.col_i64(1), sel.col_i64(2) != 0))
+            .Some((sel.col_i64(0), sel.col_i64(1), sel.col_i64(2) != 0, sel.col_i64(3)))
         } else {
             .None
         }
@@ -264,7 +301,7 @@ struct CommitBatchProgress {
     seq_overflow: bool = false
 }
 
-priv fn rollback_batch(db: marrow.cyto_sqlite.Db) needs { marrow.cyto_sqlite.SqlSys } fails { ChordError } {
+fn rollback_batch(db: marrow.cyto_sqlite.Db) needs { marrow.cyto_sqlite.SqlSys } fails { ChordError } {
     // A trigger can roll back SQLite's transaction before returning the error.
     if db.in_transaction() {
         match try db.try_rollback() {
@@ -274,9 +311,20 @@ priv fn rollback_batch(db: marrow.cyto_sqlite.Db) needs { marrow.cyto_sqlite.Sql
     }
 }
 
-priv fn step_write(st: marrow.cyto_sqlite.Stmt) needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+fn step_write(st: marrow.cyto_sqlite.Stmt) needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
     if st.step()? != .Done {
         fail .Sqlite { code: marrow.cyto_sqlite.SQLITE_ROW, msg: "Chord write unexpectedly returned a row" }
+    }
+}
+
+// RAISE(IGNORE) also returns Done. A missing row would leave the durable
+// cursor behind the batch the host is about to publish.
+fn step_single_write(db: marrow.cyto_sqlite.Db, st: marrow.cyto_sqlite.Stmt)
+    needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError }
+{
+    step_write(st)?
+    if db.changes() != 1 {
+        fail .Sqlite { code: marrow.cyto_sqlite.SQLITE_CONSTRAINT, msg: "expected one Chord row to be written" }
     }
 }
 
@@ -315,10 +363,10 @@ fn ChordStore.write_commit_batch(
 
     // Another WAL writer may have advanced both counters since this handle
     // opened. Read them under the same writer lock as the guards and writes.
-    let (cur_seq, cur_next_id) = match try store.read_persisted_meta() {
+    let (cur_seq, cur_next_id, outbox, _) = match try read_store_metadata(store.db) {
         .Ok(meta) => meta
         .Err(e) => {
-            store.db.rollback()
+            rollback_batch(store.db)?
             fail e
         }
     }
@@ -353,7 +401,9 @@ fn ChordStore.write_commit_batch(
         }
 
         if ci < raises.len() && raises[ci] is .Some(id) && id >= cur_next_id {
-            cur_next_id = std.num.min(id, MAX_SAFE_INTEGER.to_i64() - 1i64) + 1i64
+            let allocator = StoreIdAllocator.new(cur_next_id)
+            allocator.raise(id)
+            cur_next_id = allocator.next_id
             update_meta = true
         }
         progress.next_id = cur_next_id
@@ -389,7 +439,7 @@ fn ChordStore.write_commit_batch(
             }
         }
 
-        if store.outbox_enabled {
+        if outbox {
             let ow = std.json.Writer.new()
             ow.begin_array()
             for ti in 0..outbox_tags.len() {
@@ -404,7 +454,7 @@ fn ChordStore.write_commit_batch(
                 st.bind_i64(2, OUTBOX_FORMAT)?
                 st.bind_i64(3, cur_next_id)?
                 st.bind_text(4, writes_json)?
-                step_write(st)?
+                step_single_write(store.db, st)?
             }
             match ob_res {
                 .Ok(_) => {}
@@ -425,7 +475,7 @@ fn ChordStore.write_commit_batch(
             defer st.finalize()
             st.bind_i64(1, cur_seq)?
             st.bind_i64(2, cur_next_id)?
-            step_write(st)?
+            step_single_write(store.db, st)?
         }
         match meta_res {
             .Ok(_) => {}
@@ -439,7 +489,7 @@ fn ChordStore.write_commit_batch(
     match try store.db.commit() {
         .Ok(_) => {}
         .Err(e) => {
-            store.db.rollback()
+            rollback_batch(store.db)?
             fail map_sql_err(e)
         }
     }
@@ -447,6 +497,7 @@ fn ChordStore.write_commit_batch(
     // Lockstep post-COMMIT adoption: in-memory counters update ONLY after COMMIT succeeds.
     store.last_seq = cur_seq
     store.next_id = cur_next_id
+    store.outbox_enabled = outbox
 
     match refused_info {
         .None => .Committed { stored: move stored, last_seq: cur_seq, next_id: cur_next_id }
@@ -486,11 +537,9 @@ priv fn execute_write(
             }
         }
         .CreateDocument { owner, namespace_name, kind, key, history, created_at, version, fingerprint, host, initial_json } => {
-            if next_id >= MAX_SAFE_INTEGER.to_i64() {
-                fail .Storage { msg: "commitSeries document id overflow" }
-            }
-            let doc_id = next_id
-            next_id += 1
+            let allocator = StoreIdAllocator.new(next_id)
+            let doc_id = allocator.mint() ?? fail .Storage { msg: "commitSeries document id overflow" }
+            next_id = allocator.next_id
             let r = try {
                 let ins = db.prepare(
                     "INSERT INTO chord_documents (id, owner, namespace, kind, key, history, created_at, retired_at, meta, revision, version, fingerprint, host)
@@ -510,7 +559,7 @@ priv fn execute_write(
                     .Some(h) => ins.bind_text(10, h)?
                     .None => ins.bind_null(10)?
                 }
-                step_write(ins)?
+                step_single_write(db, ins)?
 
                 let rev = db.prepare(
                     "INSERT INTO chord_revisions (document_id, seq, kind, version, content)
@@ -521,7 +570,7 @@ priv fn execute_write(
                 rev.bind_i64(2, seq)?
                 rev.bind_i64(3, version)?
                 rev.bind_text(4, initial_json)?
-                step_write(rev)?
+                step_single_write(db, rev)?
             }
             match r {
                 .Ok(_) => {
@@ -563,7 +612,7 @@ priv fn execute_write(
                 ins.bind_i64(2, seq)?
                 ins.bind_i64(3, new_version)?
                 ins.bind_text(4, content_json)?
-                step_write(ins)?
+                step_single_write(db, ins)?
 
                 // The replacement base and retention update must commit together.
                 let prune = db.prepare(
@@ -610,7 +659,7 @@ priv fn execute_write(
                 ins.bind_i64(2, seq)?
                 ins.bind_i64(3, expected_version)?
                 ins.bind_text(4, delta_wire_json)?
-                step_write(ins)?
+                step_single_write(db, ins)?
             }
             match r2 {
                 .Ok(_) => outbox_tags.push("delta:$document_id")
@@ -700,16 +749,8 @@ pub fn ChordStore.read_persisted_meta(store: ChordStore) -> (i64, i64)
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ChordError }
 {
-    let r = try {
-        let st = store.db.prepare("SELECT last_seq, next_id FROM chord_meta WHERE singleton = 1;")?
-        defer st.finalize()
-        let _ = st.step()?
-        (st.col_i64(0), st.col_i64(1))
-    }
-    match r {
-        .Ok(pair) => pair
-        .Err(e) => fail map_sql_err(e)
-    }
+    let (seq, next_id, _, _) = read_store_metadata(store.db)?
+    (seq, next_id)
 }
 
 /// Reads the count of rows recorded in `chord_outbox`.

@@ -58,8 +58,7 @@ pub fn Backoff.failed(mut b: Backoff, identity: str, now_ms: u64) -> u64 {
                 })
                 return INITIAL_BACKOFF_MS
             }
-            let next_delay = b.entries[idx].delay_ms * 2u64
-            let capped = if next_delay > MAX_BACKOFF_MS { MAX_BACKOFF_MS } else { next_delay }
+            let capped = routine_next_delay(.Some(b.entries[idx].delay_ms))
             b.entries[idx].delay_ms = capped
             b.entries[idx].deadline_ms = .Some(now_ms + capped)
             b.entries[idx].fired = false
@@ -676,6 +675,23 @@ pub fn export_chord_snapshot_gzip(store: ChordStore) -> Vec<u8>
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ChordError }
 {
+    // A WAL writer can commit between the catalog, document and revision
+    // reads. Pin one read snapshot, preserving any caller-owned transaction.
+    let name = match try store.db.begin_savepoint() {
+        .Ok(n) => n
+        .Err(e) => fail map_sql_err(e)
+    }
+    let archive = try read_snapshot_archive(store)
+    if (try store.db.exec("RELEASE SAVEPOINT $name;")) is .Err(e) { fail map_sql_err(e) }
+    match archive {
+        .Ok(plain) => std.compress.gzip.compress(plain.view_of())
+        .Err(e) => fail e
+    }
+}
+
+priv fn read_snapshot_archive(store: ChordStore) -> std.bytes.Bytes
+    needs { marrow.cyto_sqlite.SqlSys } fails { ChordError }
+{
     let (last_seq, next_id) = store.read_persisted_meta()?
     let body = std.bytes.Bytes.with_capacity(512u64)
     let table_count: u64 = 0u64
@@ -713,7 +729,8 @@ pub fn export_chord_snapshot_gzip(store: ChordStore) -> Vec<u8>
             "SELECT id, owner, namespace, kind, key, history, created_at,
                     CASE WHEN retired_at IS NULL THEN 1 ELSE 0 END, COALESCE(retired_at, 0),
                     revision, version, fingerprint,
-                    CASE WHEN host IS NULL THEN 1 ELSE 0 END, COALESCE(host, '')
+                    CASE WHEN host IS NULL THEN 1 ELSE 0 END, COALESCE(host, ''),
+                    meta IS NULL, COALESCE(meta, '')
              FROM chord_documents ORDER BY id ASC;"
         )?
         defer st.finalize()
@@ -742,6 +759,7 @@ pub fn export_chord_snapshot_gzip(store: ChordStore) -> Vec<u8>
             } else {
                 w.field_str("host", st.col_text(13)?)
             }
+            if st.col_i64(14) == 0 { w.field_str("meta", st.col_text(15)?) }
             w.end_object()
             lines.push(w.finish())
         }
@@ -808,7 +826,7 @@ pub fn export_chord_snapshot_gzip(store: ChordStore) -> Vec<u8>
     full.push_str(mw.finish())
     full.push_byte(10u8)
     full.push_str(body_str)
-    std.compress.gzip.compress(full.view_of())
+    move full
 }
 
 /// Imports a gzipped snapshot archive into a `ChordStore`, verifying the manifest FNV-64 checksum,
@@ -859,11 +877,47 @@ pub fn import_chord_snapshot_gzip(gz_bytes: [u8], mut dest: ChordStore) -> Snaps
         fail .Protocol { msg: "snapshot checksum mismatch: expected $expected_cs, got $actual_cs" }
     }
 
-    match try dest.db.begin_immediate() {
-        .Ok(_) => {}
-        .Err(e) => fail .Storage { msg: "$e" }
+    if last_seq < 0 || last_seq > MAX_SAFE_INTEGER.to_i64() || next_id < FIRST_ID || next_id > MAX_SAFE_INTEGER.to_i64() {
+        fail .Protocol { msg: "invalid snapshot sequence or allocator" }
     }
+    if !payload_body.is_empty() && !payload_body.ends_with("\n") {
+        fail .Protocol { msg: "truncated snapshot record" }
+    }
+    let manifest = SnapshotManifest { last_seq, next_id, table_count, doc_count, rev_count, checksum: expected_cs }
+    if (try dest.db.begin_immediate()) is .Err(e) { fail map_sql_err(e) }
+    match try write_snapshot_archive(dest.db, payload_body, manifest) {
+        .Err(e) => {
+            rollback_batch(dest.db)?
+            fail e
+        }
+        .Ok(enabled) => {
+            dest.last_seq = last_seq
+            dest.next_id = next_id
+            dest.outbox_enabled = enabled
+            move manifest
+        }
+    }
+}
 
+priv fn write_snapshot_archive(db: marrow.cyto_sqlite.Db, payload_body: str, manifest: SnapshotManifest) -> bool
+    needs { marrow.cyto_sqlite.SqlSys } fails { ChordError }
+{
+    let (head, allocator, enabled, _) = read_store_metadata(db)?
+    let empty = try {
+        let st = db.prepare("SELECT 1 FROM chord_tables UNION ALL SELECT 1 FROM chord_documents
+            UNION ALL SELECT 1 FROM chord_revisions UNION ALL SELECT 1 FROM chord_outbox LIMIT 1;")?
+        defer st.finalize()
+        st.step()? == .Done
+    }
+    match empty {
+        .Ok(clear) => {
+            if !clear || head != 0 || allocator != FIRST_ID { fail .Protocol { msg: "snapshot destination is not empty" } }
+        }
+        .Err(e) => fail map_sql_err(e)
+    }
+    let last_seq = manifest.last_seq
+    let next_id = manifest.next_id
+    let ids: Set<i64> = Set.new()
     let seen_tables: u64 = 0u64
     let seen_docs: u64 = 0u64
     let seen_revs: u64 = 0u64
@@ -874,87 +928,62 @@ pub fn import_chord_snapshot_gzip(gz_bytes: [u8], mut dest: ChordStore) -> Snaps
         start = i + 1u64
         let v_res = try std.json.Value.parse(line)
         let .Ok(.Object { keys, values }) = v_res else {
-            dest.db.rollback()
             fail .Protocol { msg: "invalid snapshot record line" }
         }
         let .Some(.Str { value: rkind }) = json_obj_get(keys, values, "kind") else {
-            dest.db.rollback()
             fail .Protocol { msg: "snapshot record missing kind" }
         }
         if rkind == "table" {
             let .Some(.Str { value: tname }) = json_obj_get(keys, values, "name") else {
-                dest.db.rollback()
                 fail .Protocol { msg: "table record missing name" }
             }
             let .Some(.Str { value: tdef }) = json_obj_get(keys, values, "definition") else {
-                dest.db.rollback()
                 fail .Protocol { msg: "table record missing definition" }
             }
             let r = try {
-                let st = dest.db.prepare("INSERT OR REPLACE INTO chord_tables (name, definition) VALUES (?1, ?2);")?
+                let st = db.prepare("INSERT INTO chord_tables (name, definition) VALUES (?1, ?2);")?
                 defer st.finalize()
                 st.bind_text(1, tname)?
                 st.bind_text(2, tdef)?
-                let _ = st.step()?
+                step_single_write(db, st)?
             }
             if r.is_err() {
-                dest.db.rollback()
                 fail .Storage { msg: "failed importing table $tname" }
             }
             seen_tables += 1u64
         } else if rkind == "doc" {
-            let id = match try require_i64_field(keys, values, "id") {
-                .Ok(v) => v
-                .Err(e) => { dest.db.rollback(); fail e }
-            }
-            let owner = match try require_str_field(keys, values, "owner") {
-                .Ok(v) => v
-                .Err(e) => { dest.db.rollback(); fail e }
-            }
-            let ns = match try require_str_field(keys, values, "namespace") {
-                .Ok(v) => v
-                .Err(e) => { dest.db.rollback(); fail e }
-            }
-            let dkind = match try require_str_field(keys, values, "docKind") {
-                .Ok(v) => v
-                .Err(e) => { dest.db.rollback(); fail e }
-            }
-            let dkey = match try require_str_field(keys, values, "key") {
-                .Ok(v) => v
-                .Err(e) => { dest.db.rollback(); fail e }
-            }
-            let hist = match try require_str_field(keys, values, "history") {
-                .Ok(v) => v
-                .Err(e) => { dest.db.rollback(); fail e }
-            }
-            let cat = match try require_i64_field(keys, values, "createdAt") {
-                .Ok(v) => v
-                .Err(e) => { dest.db.rollback(); fail e }
-            }
-            let rev = match try require_i64_field(keys, values, "revision") {
-                .Ok(v) => v
-                .Err(e) => { dest.db.rollback(); fail e }
-            }
-            let ver = match try require_i64_field(keys, values, "version") {
-                .Ok(v) => v
-                .Err(e) => { dest.db.rollback(); fail e }
-            }
-            let fp = match try require_str_field(keys, values, "fingerprint") {
-                .Ok(v) => v
-                .Err(e) => { dest.db.rollback(); fail e }
+            let id = require_i64_field(keys, values, "id")?
+            let owner = require_str_field(keys, values, "owner")?
+            let ns = require_str_field(keys, values, "namespace")?
+            let dkind = require_str_field(keys, values, "docKind")?
+            let dkey = require_str_field(keys, values, "key")?
+            let hist = require_str_field(keys, values, "history")?
+            let cat = require_i64_field(keys, values, "createdAt")?
+            let rev = require_i64_field(keys, values, "revision")?
+            let ver = require_i64_field(keys, values, "version")?
+            let fp = require_str_field(keys, values, "fingerprint")?
+            if id < FIRST_ID || id >= next_id || !ids.insert(id) {
+                fail .Protocol { msg: "invalid or duplicate snapshot document id $id" }
             }
             let retired_opt: Option<i64> = match json_obj_get(keys, values, "retiredAt") {
-                .Some(.Number { value: n }) => try std.num.parse_i64(n.text)
-                _ => .None
+                .Some(.Number { .. }) => .Some(require_i64_field(keys, values, "retiredAt")?)
+                .Some(.Null) | .None => .None
+                _ => fail .Protocol { msg: "invalid retiredAt" }
             }
             let host_opt: Option<str> = match json_obj_get(keys, values, "host") {
                 .Some(.Str { value: s }) => .Some(s)
-                _ => .None
+                .Some(.Null) | .None => .None
+                _ => fail .Protocol { msg: "invalid host" }
+            }
+            let meta: Option<str> = match json_obj_get(keys, values, "meta") {
+                .Some(.Str { value: s }) => .Some(s)
+                .Some(.Null) | .None => .None
+                _ => fail .Protocol { msg: "invalid document metadata" }
             }
             let r = try {
-                let st = dest.db.prepare(
+                let st = db.prepare(
                     "INSERT INTO chord_documents (id, owner, namespace, kind, key, history, created_at, retired_at, meta, revision, version, fingerprint, host)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11, ?12);"
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?13, ?9, ?10, ?11, ?12);"
                 )?
                 defer st.finalize()
                 st.bind_i64(1, id)?
@@ -968,6 +997,10 @@ pub fn import_chord_snapshot_gzip(gz_bytes: [u8], mut dest: ChordStore) -> Snaps
                     .Some(rt) => st.bind_i64(8, rt)?
                     .None => st.bind_null(8)?
                 }
+                match meta {
+                    .Some(value) => st.bind_text(13, value)?
+                    .None => st.bind_null(13)?
+                }
                 st.bind_i64(9, rev)?
                 st.bind_i64(10, ver)?
                 st.bind_text(11, fp)?
@@ -975,40 +1008,23 @@ pub fn import_chord_snapshot_gzip(gz_bytes: [u8], mut dest: ChordStore) -> Snaps
                     .Some(h) => st.bind_text(12, h)?
                     .None => st.bind_null(12)?
                 }
-                let _ = st.step()?
+                step_single_write(db, st)?
             }
             if r.is_err() {
-                dest.db.rollback()
                 fail .Storage { msg: "failed importing document $id" }
             }
             seen_docs += 1u64
         } else if rkind == "rev" {
-            let doc_id = match try require_i64_field(keys, values, "documentId") {
-                .Ok(v) => v
-                .Err(e) => { dest.db.rollback(); fail e }
+            let doc_id = require_i64_field(keys, values, "documentId")?
+            let seq = require_i64_field(keys, values, "seq")?
+            if !ids.contains(doc_id) || seq < 1 || seq > last_seq {
+                fail .Protocol { msg: "invalid snapshot revision ($doc_id, $seq) for lastSeq $last_seq" }
             }
-            let seq = match try require_i64_field(keys, values, "seq") {
-                .Ok(v) => v
-                .Err(e) => { dest.db.rollback(); fail e }
-            }
-            if seq > last_seq {
-                dest.db.rollback()
-                fail .Protocol { msg: "revision seq $seq exceeds manifest lastSeq $last_seq" }
-            }
-            let rk = match try require_str_field(keys, values, "revKind") {
-                .Ok(v) => v
-                .Err(e) => { dest.db.rollback(); fail e }
-            }
-            let ver = match try require_i64_field(keys, values, "version") {
-                .Ok(v) => v
-                .Err(e) => { dest.db.rollback(); fail e }
-            }
-            let content = match try require_str_field(keys, values, "content") {
-                .Ok(v) => v
-                .Err(e) => { dest.db.rollback(); fail e }
-            }
+            let rk = require_str_field(keys, values, "revKind")?
+            let ver = require_i64_field(keys, values, "version")?
+            let content = require_str_field(keys, values, "content")?
             let r = try {
-                let st = dest.db.prepare(
+                let st = db.prepare(
                     "INSERT INTO chord_revisions (document_id, seq, kind, version, content) VALUES (?1, ?2, ?3, ?4, ?5);"
                 )?
                 defer st.finalize()
@@ -1017,40 +1033,31 @@ pub fn import_chord_snapshot_gzip(gz_bytes: [u8], mut dest: ChordStore) -> Snaps
                 st.bind_text(3, rk)?
                 st.bind_i64(4, ver)?
                 st.bind_text(5, content)?
-                let _ = st.step()?
+                step_single_write(db, st)?
             }
             if r.is_err() {
-                dest.db.rollback()
                 fail .Storage { msg: "failed importing revision ($doc_id, $seq)" }
             }
             seen_revs += 1u64
+        } else {
+            fail .Protocol { msg: "unknown snapshot record kind" }
         }
     }
 
-    if seen_tables != table_count || seen_docs != doc_count || seen_revs != rev_count {
-        dest.db.rollback()
+    if seen_tables != manifest.table_count || seen_docs != manifest.doc_count || seen_revs != manifest.rev_count {
         fail .Protocol { msg: "snapshot record count mismatch" }
     }
 
-    let meta_res = try {
-        let st = dest.db.prepare("UPDATE chord_meta SET last_seq = ?1, next_id = ?2 WHERE singleton = 1;")?
+    let result = try {
+        let st = db.prepare("UPDATE chord_meta SET last_seq = ?1, next_id = ?2, outbox_floor = ?1 WHERE singleton = 1;")?
         defer st.finalize()
         st.bind_i64(1, last_seq)?
         st.bind_i64(2, next_id)?
-        let _ = st.step()?
-        dest.db.commit()?
+        step_single_write(db, st)?
+        db.commit()?
     }
-    match meta_res {
-        .Ok(_) => {
-            dest.last_seq = last_seq
-            dest.next_id = next_id
-            SnapshotManifest { last_seq, next_id, table_count, doc_count, rev_count, checksum: expected_cs }
-        }
-        .Err(e) => {
-            dest.db.rollback()
-            fail .Storage { msg: "$e" }
-        }
-    }
+    if result is .Err(e) { fail map_sql_err(e) }
+    enabled
 }
 
 priv fn require_i64_field(keys: buf<str>, values: buf<std.json.Value>, name: str) -> i64 fails { ChordError } {

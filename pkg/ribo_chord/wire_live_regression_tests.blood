@@ -155,3 +155,174 @@ test "Wire regression: relay waits for worker replies when Hello advertises two 
         }
     }
 }
+
+priv fn window_call(id: u64, hold: u64) -> WireEnvelope {
+    WireEnvelope.plain(.Call { hold, call_id: id, method: 0, old: false, payload: .None })
+}
+
+test "Chord integration relay rejects stale queued methods before forwarding each worker notice" {
+    let cause = encode_wire_error(wire_error_from_chord("unavailable", .Some("down"), "offline"))
+    for notice in [
+        WireFrame.Loading { hold: 7 },
+        WireFrame.Failed { hold: 7, cause_kind: .Denied, error_json: cause.clone(), retry_in_ms: .None },
+        WireFrame.Failed { hold: 7, cause_kind: .Transient, error_json: cause.clone(), retry_in_ms: .Some(300) },
+        WireFrame.Gone { hold: 7, error_json: cause.clone() },
+    ] {
+        let r = RelayRouter.new()
+        let origin = r.register_downstream(10, false)
+        let flow = OriginFlow.new_with_key(10, origin, .None, std.crypto.SipKey.from_bytes([0u8; 16]))
+        r.note_peer_calls(20, .Some(1))
+        for hold in [7u64, 8u64] {
+            assert r.dispatch_downstream(mut flow, 10, 20, regression_hold(hold))?.len() == 1
+        }
+        assert r.dispatch_downstream(mut flow, 10, 0, window_call(1, 7))?.len() == 1
+        assert r.dispatch_downstream(mut flow, 10, 0, window_call(2, 7))?.is_empty()
+        assert r.dispatch_downstream(mut flow, 10, 0, window_call(3, 8))?.is_empty()
+        let env = WireEnvelope.with_origin(origin, notice.clone())
+        assert r.dispatch_upstream(mut flow, 21, env.clone()).is_empty()
+        let actions = r.dispatch_upstream(mut flow, 20, move env)
+        assert actions.len() >= 2
+        let .Forward { frame: rejection } = actions[0] else { assert false; return }
+        let .Error { call_id: 2, error_json } = rejection.env.frame else { assert false; return }
+        assert rejection.target_link == 10
+        if notice is .Failed { cause_kind: .Denied, .. } {
+            assert decode_wire_error(error_json)? is .Chord { code: "forbidden", reason: .Some("revoked"), .. }
+        } else if notice is .Loading { .. } {
+            assert decode_wire_error(error_json)? is .Chord { code: "unavailable", .. }
+        } else { assert error_json == cause }
+        assert actions[1] is .Forward { frame } && frame.env.frame == notice
+        let reply = WireEnvelope.with_origin(origin, .Result { call_id: 1, payload: .None })
+        let later = r.dispatch_upstream(mut flow, 20, reply)
+        if notice is .Gone { .. } {
+            assert later.is_empty() && actions.len() == 3
+            assert actions[2] is .Forward { frame } && frame.env.frame is .Call { call_id: 3, .. }
+        } else {
+            assert actions.len() == 2 && later.len() == 2
+            assert later[1] is .Forward { frame } && frame.env.frame is .Call { call_id: 3, .. }
+        }
+    }
+}
+
+test "Chord integration unlimited relay abort and release discard late results" {
+    let r = RelayRouter.new()
+    let origin = r.register_downstream(10, false)
+    let flow = OriginFlow.new_with_key(10, origin, .None, std.crypto.SipKey.from_bytes([0u8; 16]))
+    assert r.dispatch_downstream(mut flow, 10, 20, regression_hold())?.len() == 1
+    assert r.dispatch_downstream(mut flow, 10, 0, window_call(1, 7))?.len() == 1
+    assert (try r.dispatch_downstream(mut flow, 10, 0, window_call(1, 7))) is .Err(.Protocol { .. })
+    assert r.dispatch_downstream(mut flow, 10, 0, WireEnvelope.plain(.Abort { call_id: 1 }))?.len() == 1
+    assert r.dispatch_downstream(mut flow, 10, 0, window_call(2, 7))?.len() == 1
+    assert r.dispatch_downstream(mut flow, 10, 0, WireEnvelope.plain(.Release { hold: 7 }))?.len() == 1
+    for call_id in [1u64, 2u64] {
+        let reply = WireEnvelope.with_origin(origin, .Result { call_id, payload: .None })
+        assert r.dispatch_upstream(mut flow, 20, reply).is_empty()
+    }
+}
+
+test "Chord integration public relay forwards abort once and ignores its late reply" {
+    let r = RelayRouter.new()
+    let origin = r.register_downstream(10, false)
+    assert r.route_downstream(10, 20, regression_hold()).is_some()
+    assert r.route_downstream(10, 0, window_call(1, 7)).is_some()
+    let abort = WireEnvelope.plain(.Abort { call_id: 1 })
+    assert r.route_downstream(10, 0, abort.clone()) is .Some(f) && f.target_link == 20
+    assert r.route_downstream(10, 0, abort).is_none()
+    assert r.route_upstream(20, WireEnvelope.with_origin(origin, .Result { call_id: 1, payload: .None })).is_none()
+}
+
+test "Chord integration already inflated parts obey the current link decoded budget" {
+    let a = R30Part.Deflated { bytes: [1], inflated: .Bytes { data: [1, 2] } }
+    let b = R35Part.Deflated { bytes: [1], inflated: .Bytes { data: [1, 2] } }
+    let m = R30PartMetrics.new()
+    let n = R35PartMetrics.new()
+    assert r30_open_part(a, r30_link_limits(true, .None, .Some(1)), .Disabled, mut m) is .Err(e) && e.code == "too_large"
+    assert r35_open_part(b, R35PartLimits { part: .None, decoded: .Some(1) }, false, mut n) is .Err(e) && e.code == "too_large"
+    assert m.inflates == 0 && n.inflates == 0
+}
+
+test "Chord integration worker replacement on an unlimited link fails pending calls before reholding" {
+    let r = RelayRouter.new()
+    let origin = r.register_downstream(10, false)
+    let flow = OriginFlow.new_with_key(10, origin, .None, std.crypto.SipKey.from_bytes([0u8; 16]))
+    assert r.dispatch_downstream(mut flow, 10, 20, regression_hold())?.len() == 1
+    assert r.dispatch_downstream(mut flow, 10, 0, window_call(1, 7))?.len() == 1
+    let actions = r.replace_worker(flow, 20, 21)
+    assert actions.len() == 2
+    assert actions[0] is .Forward { frame } && frame.env.frame is .Error { call_id: 1, .. }
+    assert actions[1] is .Forward { frame } && frame.target_link == 21 && frame.env.frame is .Hold { .. }
+    assert r.dispatch_downstream(mut flow, 10, 0, window_call(1, 7))?.len() == 1
+}
+
+test "Chord integration traced relay calls carry a child span and settle on the matching reply" {
+    let router = RelayRouter.new()
+    let origin = router.register_downstream(10, false)
+    assert router.route_downstream(10, 20, regression_hold()).is_some()
+    let call = window_call(1, 7)
+    let parent = R31TraceCarrier { trace_id: 41, span_id: 1 }
+    call.trace = .Some(r31_trace_carrier_to_entries(parent))
+    let .Some(sent) = router.route_downstream(10, 0, call) else { assert false; return }
+    let .Some(trace) = sent.env.trace else { assert false; return }
+    let .Some(child) = r31_trace_carrier_from_entries(trace) else { assert false; return }
+    assert child.trace_id == parent.trace_id && child.span_id != parent.span_id
+    let cause = encode_wire_error(wire_error_from_chord("unavailable", .None, "offline"))
+    let reply = WireEnvelope.with_origin(origin, .Error { call_id: 1, error_json: cause })
+    assert router.route_upstream(21, reply.clone()).is_none()
+    assert router.hold_telemetry.spans[0].status == .Unset
+    assert router.route_upstream(20, reply).is_some()
+    assert router.hold_telemetry.spans.len() == 1
+    let span = router.hold_telemetry.spans[0]
+    assert span.ended && span.status == .Error && span.error_msg == .Some("offline")
+    assert span.parent_id == .Some(1u64) && span.name == "chord.relay"
+}
+
+test "Chord integration activation telemetry bounds text at a complete UTF-16 character" {
+    let table = HostObjectTable.new(100)
+    table.contexts = CtxRuntime.new("owner", "host", true)
+    let scope = HostScope { caller: "owner", type_name: "notes", params_key: "a" }
+    let _ = scope.open(mut table, 1, 0)?
+    let text = ""
+    for _ in 0..499u64 { text.push("é") }
+    let full = "${text}🌐end"
+    let _ = table.fail_transient(scope.key(), full, 0)
+    let idx = table.contexts.span_id_of("chord.activate") ?? { assert false; return }
+    assert table.contexts.spans[idx].error_message == text
+    assert table.nodes[0].failure is .Some(info) && info.message == full
+}
+
+test "Chord integration a watch can replay every delta to a repeated member in one commit" {
+    let table = HostObjectTable.new(100)
+    let (id, _, _) = table.get_object("notes", "", false, "owner", 1, 0, 0)?
+    assert table.declare_member("notes:", "text", r25_jobj([("s", r25_str("a"))]))
+    assert table.activate_live("notes:", 0, 0)
+    assert table.watch_members("notes:", id, ["text"]).is_some()
+    let .Ok(tx) = table.begin_tx("notes:") else { assert false; return }
+    for (suffix, final_text) in [("b", "ab"), ("c", "abc")] {
+        tx.incoming.push(("text", .Value {
+            value: r25_jobj([("s", r25_str(final_text))]), ops: [.Append { path: [.Key { name: "s" }], suffix: suffix.clone() }], retired: false,
+        }))
+    }
+    assert table.commit_tx(mut tx).is_ok()
+    let watch = table.nodes[0].watches[0]
+    assert watch.deliveries == 1
+    let .Some(.Value { value, ops, .. }) = watch.frame else { assert false; return }
+    assert value == r25_jobj([("s", r25_str("abc"))])
+    assert apply_batch(r25_jobj([("s", r25_str("a"))]), ops.view_of())? == value
+}
+
+test "Chord integration public relay returns credit after delivering a reply" {
+    let r = RelayRouter.new()
+    let origin = r.register_downstream(10, false)
+    r.note_peer_calls(20, .Some(1))
+    assert r.route_downstream(10, 20, regression_hold()).is_some()
+    assert r.route_downstream(10, 0, window_call(1, 7)).is_some()
+    assert r.route_downstream(10, 0, window_call(2, 7)).is_none()
+    let reply = WireEnvelope.with_origin(origin, .Result { call_id: 1, payload: .None })
+    let .Some(last) = r.route_upstream(20, reply) else { assert false; return }
+    let earlier = r.drain_deliveries(10)
+    assert earlier.len() == 1
+    assert earlier[0] is .Forward { frame } && frame.target_link == 10 && frame.env.frame is .Result { call_id: 1, .. }
+    assert last.target_link == 20 && last.env.frame is .Call { call_id: 2, .. }
+    let next = WireEnvelope.with_origin(origin, .Result { call_id: 2, payload: .None })
+    assert r.route_upstream(20, next) is .Some(done) && done.target_link == 10
+    assert r.drain_deliveries(10).is_empty()
+}
