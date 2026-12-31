@@ -12,13 +12,13 @@ Run `./scripts/ci.sh` before every push (installed as `.git/hooks/pre-push` via 
 ## Continuous Subagents & Single Integrator Workflow
 
 - **Always delegate via T3 (`mcp_t3-code_delegate_task`)** — NEVER via Antigravity `invoke_subagent` (especially for `gemini-helium`, so workers get full T3 worktree/runtime access without sandbox cancellations).
-- **Continuous rolling pool (no wave barriers):** Keep **~8–10 concurrent T3 subagents** active at all times on strictly disjoint package/file ownership (`isolation: "worktree"` for builders, `isolation: "shared"` for read-only auditors/architects). When any builder finishes, immediately dispatch an auditor and backfill the freed slot rather than waiting on sibling tasks.
+- **Continuous rolling pool (no wave barriers):** Keep **~16–20 concurrent T3 subagents** active at all times on strictly disjoint package/file ownership (`isolation: "worktree"` for builders, `isolation: "shared"` for read-only auditors/architects). Never drift back down to 8–10 lanes while disjoint work remains. When any builder finishes, immediately dispatch a cross-model auditor and backfill the freed slot rather than waiting on sibling tasks.
 - **Single integrator:** Only the coordinator merges/cherry-picks audited commits onto `main`, runs `./scripts/ci.sh`, pushes to `origin/main`, and updates parity tracking. Workers commit locally on their worktree branch and never push.
-- **Model rotation across the pool:** Distribute concurrent work across:
-  - `antigravity` / `gemini-helium` (`options: { thought_level: "high" }`)
-  - `opencode` / `opencode-go/deepseek-v4.1-flash` (`options: { variant: "high" }`)
-  - `codex` / `gpt-6.3-astra` (`options: { reasoningEffort: "high" }`)
-  - `codex` / `gpt-6.2-sol` (`options: { reasoningEffort: "high" }`)
+- **Standing Codex-first high-parallelism routing (standard tier ONLY):** Maximize OpenAI `codex` throughput with `options: { reasoningEffort: "high", serviceTier: "default" }` (NEVER `"priority"`):
+  - `codex` / `gpt-6.3-astra` — complex multi-seam, crash-safety, architecture, and heavyweight `GAP-OPEN` batches (cross-audited by `gpt-6.2-sol`).
+  - `codex` / `gpt-6.2-sol` — parallel builders, fixers, and live E2E batches (cross-audited by `gpt-6.1-terra`).
+  - `codex` / `gpt-6.1-terra` — strict read-only cross-model audits of `gpt-6.2-sol` commits.
+  - Keep `antigravity` / `gemini-helium` (`options: { thought_level: "high" }`) and `opencode` / `opencode-go/deepseek-v4.1-flash` (`options: { variant: "high" }`) as fallback capacity if Codex is ever throttled.
 
 ## Blood First-Party Packages & External Utilities
 
