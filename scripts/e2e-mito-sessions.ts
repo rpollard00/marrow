@@ -3251,6 +3251,995 @@ async function main() {
       }
       return "finish_reason=length compaction rejected with token-cap error and 0 persisted compaction entries";
     });
+
+    // ======================================================================
+    // Phase 3: Steering/Follow-up, Export XSS, Compaction, Tree & Session Lifecycle
+    // ======================================================================
+
+    await runScenario("74. steering queued during multi-tool batch delivers after both sequential tools complete (Pi 1.12.0)", async (env) => {
+      const sessPath = join(env.sessionsDir, "steer-multi-tool.jsonl");
+      const gate = makeGate();
+      mock.setTurns([
+        {
+          hold: gate.hold,
+          toolCalls: [
+            { id: "tc_m1", name: "read", arguments: { path: "a.txt" } },
+            { id: "tc_m2", name: "read", arguments: { path: "b.txt" } },
+          ],
+        },
+        { text: "AFTER_MULTI_TOOL_AND_STEER" },
+      ]);
+      writeFileSync(join(env.cwd, "b.txt"), "BETA_FILE_CONTENT\n", "utf8");
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", ["--tools", "read", "--mode", "rpc", "--session", sessPath]),
+        env,
+      );
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "RUN_TWO_TOOLS" });
+        await rpc.waitForResponse("p1");
+        await gate.entered;
+        rpc.send({ id: "st", type: "steer", message: "STEER_DURING_BATCH" });
+        await rpc.waitForResponse("st");
+        const done = rpc.waitFor((ev) => ev.type === "agent_end", "multi-tool steer end", 20_000);
+        gate.release();
+        await done;
+        assert(mock.requests.length === 2, `expected 2 requests, got ${mock.requests.length}`);
+        const req2 = requestMessagesJson(mock.requests[1]);
+        assert(req2.includes("ALPHA_FILE_CONTENT") && req2.includes("BETA_FILE_CONTENT"), `expected both tool results in req2: ${req2.slice(0, 900)}`);
+        assert(req2.includes("STEER_DURING_BATCH"), `steering missing from req2: ${req2.slice(0, 900)}`);
+        const toolEnds = rpc.transcript.filter((e) => e.type === "tool_execution_end");
+        assert(toolEnds.length === 2, `expected 2 tool_execution_end events, got ${toolEnds.length}`);
+        const toolEnd1Idx = rpc.transcript.findIndex((e) => e.type === "tool_execution_end" && e.toolCallId === "tc_m1");
+        const toolEnd2Idx = rpc.transcript.findIndex((e) => e.type === "tool_execution_end" && e.toolCallId === "tc_m2");
+        const toolMsg1Idx = rpc.transcript.findIndex((e) => {
+          const msg = e.message as Record<string, unknown> | undefined;
+          return e.type === "message_start" && msg?.role === "toolResult" && msg?.toolCallId === "tc_m1";
+        });
+        const toolMsg2Idx = rpc.transcript.findIndex((e) => {
+          const msg = e.message as Record<string, unknown> | undefined;
+          return e.type === "message_start" && msg?.role === "toolResult" && msg?.toolCallId === "tc_m2";
+        });
+        const steerMsgIdx = rpc.transcript.findIndex((e) => {
+          const msg = e.message as Record<string, unknown> | undefined;
+          return e.type === "message_start" && msg?.role === "user" && JSON.stringify(msg?.content ?? "").includes("STEER_DURING_BATCH");
+        });
+        assert(toolEnd1Idx >= 0 && toolEnd2Idx >= 0, `missing tool_execution_end IDs: ${toolEnd1Idx}, ${toolEnd2Idx}`);
+        assert(toolEnd1Idx < toolEnd2Idx, `expected tc_m1 end before tc_m2 end: ${toolEnd1Idx}, ${toolEnd2Idx}`);
+        assert(rpc.transcript[toolEnd1Idx].isError === false && rpc.transcript[toolEnd2Idx].isError === false, "expected both tool executions to succeed");
+        assert(toolMsg1Idx >= 0 && toolMsg2Idx >= 0, `missing toolResult message_start events: ${toolMsg1Idx}, ${toolMsg2Idx}`);
+        assert(steerMsgIdx >= 0, `missing steering user message_start event in transcript`);
+        assert(toolEnd1Idx < steerMsgIdx && toolEnd2Idx < steerMsgIdx, `both tool_execution_end events must precede steer message: ${toolEnd1Idx}, ${toolEnd2Idx}, ${steerMsgIdx}`);
+        assert(toolMsg1Idx < steerMsgIdx && toolMsg2Idx < steerMsgIdx, `both toolResult message_start events must precede steer message: ${toolMsg1Idx}, ${toolMsg2Idx}, ${steerMsgIdx}`);
+      } finally {
+        gate.release();
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "both tools executed in order before steering injected on next turn";
+    });
+
+    await runScenario("75. set_follow_up_mode=one-at-a-time delivers two queued follow-ups in separate turns", async (env) => {
+      const gate = makeGate();
+      mock.setTurns([
+        { text: "T1_INIT", hold: gate.hold },
+        { text: "T2_FU1" },
+        { text: "T3_FU2" },
+      ]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session-dir", env.sessionsDir]),
+        env,
+      );
+      try {
+        rpc.send({ id: "fm", type: "set_follow_up_mode", mode: "one-at-a-time" });
+        assert((await rpc.waitForResponse("fm")).success === true, "set_follow_up_mode one-at-a-time failed");
+        rpc.send({ id: "p1", type: "prompt", message: "INIT_FU_ONE" });
+        await rpc.waitForResponse("p1");
+        await gate.entered;
+        rpc.send({ id: "f1", type: "follow_up", message: "FU_ONE_FIRST" });
+        await rpc.waitForResponse("f1");
+        rpc.send({ id: "f2", type: "follow_up", message: "FU_ONE_SECOND" });
+        await rpc.waitForResponse("f2");
+        const done = rpc.waitFor((ev) => ev.type === "agent_end", "fu one-at-a-time end", 20_000);
+        gate.release();
+        await done;
+        assert(mock.requests.length === 3, `expected 3 requests (1 per follow_up), got ${mock.requests.length}`);
+        const r2 = requestUserTexts(mock.requests[1]);
+        const r3 = requestUserTexts(mock.requests[2]);
+        assert(r2.includes("FU_ONE_FIRST") && !r2.includes("FU_ONE_SECOND"), `req2 should only deliver FU_ONE_FIRST: ${JSON.stringify(r2)}`);
+        assert(r3.includes("FU_ONE_SECOND"), `req3 should deliver FU_ONE_SECOND: ${JSON.stringify(r3)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "follow_up_mode=one-at-a-time delivered queued follow-ups strictly one per turn";
+    });
+
+    await runScenario("76. switching set_follow_up_mode from all back to one-at-a-time takes effect live", async (env) => {
+      const gate1 = makeGate();
+      const gate2 = makeGate();
+      mock.setTurns([
+        { text: "P1", hold: gate1.hold },
+        { text: "P1_BATCH" },
+        { text: "P2", hold: gate2.hold },
+        { text: "P2_ONE" },
+        { text: "P2_TWO" },
+      ]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session-dir", env.sessionsDir]),
+        env,
+      );
+      try {
+        rpc.send({ id: "fm1", type: "set_follow_up_mode", mode: "all" });
+        assert((await rpc.waitForResponse("fm1")).success === true, "set all failed");
+        rpc.send({ id: "p1", type: "prompt", message: "RUN1" });
+        await rpc.waitForResponse("p1");
+        await gate1.entered;
+        rpc.send({ id: "a1", type: "follow_up", message: "ALL_A" });
+        await rpc.waitForResponse("a1");
+        rpc.send({ id: "a2", type: "follow_up", message: "ALL_B" });
+        await rpc.waitForResponse("a2");
+        const done1 = rpc.waitFor((ev) => ev.type === "agent_end", "run1 end", 20_000);
+        gate1.release();
+        await done1;
+        assert(mock.requests.length === 2, `expected 2 requests for all mode, got ${mock.requests.length}`);
+
+        rpc.send({ id: "fm2", type: "set_follow_up_mode", mode: "one-at-a-time" });
+        assert((await rpc.waitForResponse("fm2")).success === true, "set one-at-a-time failed");
+        rpc.send({ id: "p2", type: "prompt", message: "RUN2" });
+        await rpc.waitForResponse("p2");
+        await gate2.entered;
+        rpc.send({ id: "o1", type: "follow_up", message: "ONE_A" });
+        await rpc.waitForResponse("o1");
+        rpc.send({ id: "o2", type: "follow_up", message: "ONE_B" });
+        await rpc.waitForResponse("o2");
+        const done2 = rpc.waitFor((ev) => ev.type === "agent_end" && rpc.transcript.filter((e) => e.type === "agent_end").length >= 2, "run2 end", 20_000);
+        gate2.release();
+        await done2;
+        assert(mock.requests.length === 5, `expected 5 total requests after mode switch, got ${mock.requests.length}`);
+        const r4 = requestUserTexts(mock.requests[3]);
+        assert(r4.includes("ONE_A") && !r4.includes("ONE_B"), `req4 should contain only ONE_A: ${JSON.stringify(r4)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "switched follow_up_mode from all (batched) to one-at-a-time (split across turns)";
+    });
+
+    await runScenario("77. set_steering_mode rejects invalid mode cleanly", async (env) => {
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session-dir", env.sessionsDir]),
+        env,
+      );
+      try {
+        rpc.send({ id: "bad", type: "set_steering_mode", mode: "invalid-mode" });
+        const resp = await rpc.waitForResponse("bad");
+        assert(resp.success === false, `expected error for invalid steering mode, got ${JSON.stringify(resp)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "invalid steering mode rejected with success=false";
+    });
+
+    await runScenario("78. clear_queue drains pending steering and follow_up messages and returns both", async (env) => {
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session-dir", env.sessionsDir]),
+        env,
+      );
+      try {
+        rpc.send({ id: "s1", type: "steer", message: "QUEUED_STEER" });
+        assert((await rpc.waitForResponse("s1")).success === true, "steer queue failed");
+        rpc.send({ id: "f1", type: "follow_up", message: "QUEUED_FU" });
+        assert((await rpc.waitForResponse("f1")).success === true, "follow_up queue failed");
+        rpc.send({ id: "cq", type: "clear_queue" });
+        const cq = await rpc.waitForResponse("cq");
+        assert(cq.success === true, `clear_queue failed: ${JSON.stringify(cq)}`);
+        const data = cq.data as { steering?: string[]; followUp?: string[] };
+        assert(JSON.stringify(data.steering) === JSON.stringify(["QUEUED_STEER"]), `unexpected steering: ${JSON.stringify(data)}`);
+        assert(JSON.stringify(data.followUp) === JSON.stringify(["QUEUED_FU"]), `unexpected followUp: ${JSON.stringify(data)}`);
+        rpc.send({ id: "st", type: "get_state" });
+        const st = await rpc.waitForResponse("st");
+        assert(((st.data as Record<string, unknown>).pendingMessageCount) === 0, `pendingMessageCount should be 0: ${JSON.stringify(st)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "clear_queue returned drained steering/followUp arrays and reset pendingMessageCount=0";
+    });
+
+    await runScenario("79. get_state while streaming reports live pendingMessageCount for queued steer and follow_up", async (env) => {
+      const gate = makeGate();
+      mock.setTurns([
+        { text: "STREAMING_NOW", hold: gate.hold },
+        { text: "STEER_DONE" },
+        { text: "FU_DONE" },
+      ]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session-dir", env.sessionsDir]),
+        env,
+      );
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "START_LIVE_COUNT" });
+        await rpc.waitForResponse("p1");
+        await gate.entered;
+        rpc.send({ id: "s1", type: "steer", message: "COUNT_STEER" });
+        await rpc.waitForResponse("s1");
+        rpc.send({ id: "f1", type: "follow_up", message: "COUNT_FU" });
+        await rpc.waitForResponse("f1");
+        rpc.send({ id: "gs", type: "get_state" });
+        const gs = await rpc.waitForResponse("gs");
+        const data = gs.data as Record<string, unknown>;
+        assert(data.isStreaming === true, `expected isStreaming=true, got ${JSON.stringify(data)}`);
+        assert(data.pendingMessageCount === 2, `expected pendingMessageCount=2, got ${JSON.stringify(data)}`);
+        const done = rpc.waitFor((ev) => ev.type === "agent_end", "live count end", 20_000);
+        gate.release();
+        await done;
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "get_state reported isStreaming=true and pendingMessageCount=2 mid-stream";
+    });
+
+    await runScenario("80. steering one-at-a-time drains all steers before delivering queued follow_up", async (env) => {
+      const gate = makeGate();
+      mock.setTurns([
+        { text: "T0", hold: gate.hold },
+        { text: "T1_S1" },
+        { text: "T2_S2" },
+        { text: "T3_FU" },
+      ]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session-dir", env.sessionsDir]),
+        env,
+      );
+      try {
+        rpc.send({ id: "sm", type: "set_steering_mode", mode: "one-at-a-time" });
+        assert((await rpc.waitForResponse("sm")).success === true, "set steering mode failed");
+        rpc.send({ id: "p1", type: "prompt", message: "ORDER_ROOT" });
+        await rpc.waitForResponse("p1");
+        await gate.entered;
+        rpc.send({ id: "f1", type: "follow_up", message: "ORDER_FU" });
+        await rpc.waitForResponse("f1");
+        rpc.send({ id: "s1", type: "steer", message: "ORDER_S1" });
+        await rpc.waitForResponse("s1");
+        rpc.send({ id: "s2", type: "steer", message: "ORDER_S2" });
+        await rpc.waitForResponse("s2");
+        const done = rpc.waitFor((ev) => ev.type === "agent_end", "order end", 20_000);
+        gate.release();
+        await done;
+        assert(mock.requests.length === 4, `expected 4 requests, got ${mock.requests.length}`);
+        const r2 = requestUserTexts(mock.requests[1]);
+        const r3 = requestUserTexts(mock.requests[2]);
+        const r4 = requestUserTexts(mock.requests[3]);
+        assert(r2.includes("ORDER_S1") && !r2.includes("ORDER_S2") && !r2.includes("ORDER_FU"), `req2 bad: ${JSON.stringify(r2)}`);
+        assert(r3.includes("ORDER_S2") && !r3.includes("ORDER_FU"), `req3 bad: ${JSON.stringify(r3)}`);
+        assert(r4.includes("ORDER_FU"), `req4 bad: ${JSON.stringify(r4)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "delivered ORDER_S1 -> ORDER_S2 -> ORDER_FU in strict separate turns";
+    });
+
+    await runScenario("81. export_html escapes XSS across title, user, assistant markdown, tool args, and tool output", async (env) => {
+      const sessPath = join(env.sessionsDir, "export-xss-full.jsonl");
+      const outHtml = join(env.root, "xss-full.html");
+      mock.setTurns([
+        {
+          toolCalls: [{ id: "tc_x", name: "read", arguments: { path: "</script><svg onload=alert('arg')>" } }],
+        },
+        {
+          text: "See [evil](javascript:alert('link')) and [attr](https://example.com/\" onclick=\"alert('attr')) and <script>alert('asst')</script>",
+        },
+      ]);
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", ["--tools", "read", "--mode", "rpc", "--session", sessPath]),
+        env,
+      );
+      try {
+        rpc.send({ id: "nm", type: "set_session_name", name: "</title><script>alert('title')</script>" });
+        assert((await rpc.waitForResponse("nm")).success === true, "set_session_name failed");
+        rpc.send({ id: "p1", type: "prompt", message: "<img src=x onerror=alert('user')> XSS_FULL_CHECK" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "xss full end", 20_000);
+        rpc.send({ id: "ex", type: "export_html", outputPath: outHtml });
+        const ex = await rpc.waitForResponse("ex");
+        assert(ex.success === true, `export_html failed: ${JSON.stringify(ex)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      const html = readFileSync(outHtml, "utf8");
+      assert(html.includes("XSS_FULL_CHECK"), "missing content marker");
+      assert(!html.includes("<script>alert("), "leaked raw <script>alert(");
+      assert(!html.includes("<img src=x onerror="), "leaked raw img onerror");
+      assert(!html.includes("<svg onload="), "leaked raw svg onload");
+      assert(!html.includes("href=\"javascript:"), "leaked javascript: href");
+      assert(!html.includes("\" onclick=\"alert('attr')\""), "leaked onclick attribute breakout");
+      assert(!html.includes("</title><script>"), "leaked title breakout");
+      return "export_html neutralized XSS payloads across title, messages, markdown links, and tool args";
+    });
+
+    await runScenario("82. export_html renders and escapes custom_message, branch_summary, and bashExecution entries", async (env) => {
+      const sessPath = join(env.sessionsDir, "export-extra-types.jsonl");
+      const outHtml = join(env.root, "extra-types.html");
+      const lines = [
+        JSON.stringify({ type: "session", version: 3, id: "ex-extra", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "user", content: [{ type: "text", text: "HELLO" }], timestamp: 1 } }),
+        JSON.stringify({ type: "custom_message", id: "e2", parentId: "e1", timestamp: "t2", customType: "note", content: "</script><script>alert('cm')</script> CM_BODY", display: true }),
+        JSON.stringify({ type: "branch_summary", id: "e3", parentId: "e2", timestamp: "t3", fromId: "old", summary: "<img src=x onerror=alert('bs')> BS_BODY" }),
+        JSON.stringify({ type: "message", id: "e4", parentId: "e3", timestamp: "t4", message: { role: "bashExecution", command: "echo hi", output: "<script>alert('bash')</script> BASH_BODY", exitCode: 0, cancelled: false, truncated: false, excludeFromContext: false } }),
+      ];
+      writeFileSync(sessPath, `${lines.join("\n")}\n`, "utf8");
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "ex", type: "export_html", outputPath: outHtml });
+        assert((await rpc.waitForResponse("ex")).success === true, "export_html failed");
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      const html = readFileSync(outHtml, "utf8");
+      const bodyOnly = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "");
+      assert(bodyOnly.includes("custom-message"), "missing rendered .custom-message HTML markup outside <script>");
+      assert(bodyOnly.includes("bash-execution"), "missing rendered .bash-execution HTML markup outside <script>");
+      assert(bodyOnly.includes("Custom: note"), "missing rendered CustomMessage header outside <script>");
+      assert(bodyOnly.includes("Branch Summary"), "missing rendered BranchSummary header outside <script>");
+      assert(bodyOnly.includes("Bash: echo hi"), "missing rendered BashExecution header outside <script>");
+      assert(bodyOnly.includes("CM_BODY") && bodyOnly.includes("BS_BODY") && bodyOnly.includes("BASH_BODY"), "missing rendered extra entry bodies outside <script>");
+      assert(!bodyOnly.includes("<script>alert("), "leaked script tag from extra entry types");
+      assert(!bodyOnly.includes("<img src=x onerror="), "leaked img tag from branch_summary");
+      assert(!html.includes("<script>alert("), "leaked script tag in full HTML");
+      assert(!html.includes("<img src=x onerror="), "leaked img tag in full HTML");
+      return "custom_message, branch_summary, and bashExecution rendered in DOM outside <script> with XSS escaping";
+    });
+
+    await runScenario("83. export_html on unflushed empty session fails cleanly without creating file", async (env) => {
+      const outHtml = join(env.root, "should-not-exist.html");
+      const rpc = new RpcClient(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session-dir", env.sessionsDir]),
+        env,
+      );
+      try {
+        rpc.send({ id: "ex", type: "export_html", outputPath: outHtml });
+        const ex = await rpc.waitForResponse("ex");
+        assert(ex.success === false, `expected export_html error on empty session, got ${JSON.stringify(ex)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      assert(!existsSync(outHtml), "empty export_html should not create output file");
+      return "empty session export_html rejected cleanly without writing file";
+    });
+
+    await runScenario("84. export_html without outputPath creates default <id>.html in cwd", async (env) => {
+      const sessPath = join(env.sessionsDir, "export-default-path.jsonl");
+      mock.setTurns([{ text: "DEFAULT_EXPORT_OK" }]);
+      let returnedPath = "";
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "nm", type: "set_session_name", name: "Default Export Title" });
+        await rpc.waitForResponse("nm");
+        rpc.send({ id: "p1", type: "prompt", message: "HELLO_DEFAULT_EXPORT" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "default export end");
+        rpc.send({ id: "ex", type: "export_html" });
+        const ex = await rpc.waitForResponse("ex");
+        assert(ex.success === true, `default export_html failed: ${JSON.stringify(ex)}`);
+        returnedPath = String((ex.data as Record<string, unknown>).path ?? "");
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      assert(returnedPath.endsWith(".html") && existsSync(returnedPath), `expected existing .html path, got ${returnedPath}`);
+      const html = readFileSync(returnedPath, "utf8");
+      assert(html.includes("<title>Default Export Title</title>"), "missing session title in exported HTML");
+      return "default outputPath created .html using session_info title";
+    });
+
+    await runScenario("85. export_html strips unsafe OSC-8 javascript hyperlink scheme in tool output", async (env) => {
+      const sessPath = join(env.sessionsDir, "export-osc8.jsonl");
+      const outHtml = join(env.root, "osc8.html");
+      const oscPayload = "\x1b]8;;javascript:alert(1)\x07BADLINK\x1b]8;;\x07 \x1b]8;;https://example.com\x07GOODLINK\x1b]8;;\x07";
+      const lines = [
+        JSON.stringify({ type: "session", version: 3, id: "ex-osc", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "toolResult", toolCallId: "tc1", toolName: "bash", content: [{ type: "text", text: oscPayload }], isError: false, timestamp: 1 } }),
+      ];
+      writeFileSync(sessPath, `${lines.join("\n")}\n`, "utf8");
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "ex", type: "export_html", outputPath: outHtml });
+        assert((await rpc.waitForResponse("ex")).success === true, "export_html osc8 failed");
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      const html = readFileSync(outHtml, "utf8");
+      assert(html.includes("BADLINK") && html.includes("GOODLINK"), "missing link text");
+      assert(!html.includes("href=\"javascript:"), "unsafe OSC-8 javascript: link leaked");
+      assert(html.includes("href=\"https://example.com\""), "safe OSC-8 https link missing");
+      return "unsafe OSC-8 javascript: scheme stripped while preserving safe https: link";
+    });
+
+    await runScenario("86. resuming JSONL with non-contiguous entry IDs avoids ID collision on append", async (env) => {
+      const sessPath = join(env.sessionsDir, "sparse-ids.jsonl");
+      const lines = [
+        JSON.stringify({ type: "session", version: 3, id: "sparse-e2e", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "user", content: [{ type: "text", text: "SPARSE_1" }], timestamp: 1 } }),
+        JSON.stringify({ type: "message", id: "e10", parentId: "e1", timestamp: "t2", message: { role: "assistant", content: [{ type: "text", text: "SPARSE_10" }], api: "openai-completions", provider: "s9-oai", model: "mock-model", stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 }, timestamp: 2 } }),
+      ];
+      writeFileSync(sessPath, `${lines.join("\n")}\n`, "utf8");
+      mock.setTurns([{ text: "SPARSE_REPLY" }]);
+      const res = await runMito(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--session", sessPath, "SPARSE_NEXT"]), env);
+      assert(res.code === 0, `sparse resume failed: ${res.stderr}`);
+      const loaded = readSession(sessPath);
+      const ids = loaded.entries.map((e) => String(e.id));
+      assert(new Set(ids).size === ids.length, `entry ID collision detected: ${JSON.stringify(ids)}`);
+      assert(ids.includes("e11"), `expected next_seq to start at e11, got ${JSON.stringify(ids)}`);
+      return "non-contiguous JSONL IDs resumed and appended starting at e11 with 0 collisions";
+    });
+
+    await runScenario("87. multi-compaction after retain-none compaction chains prior summary", async (env) => {
+      const sessPath = join(env.sessionsDir, "compact-after-rn.jsonl");
+      const lines = [
+        JSON.stringify({ type: "session", version: 3, id: "rn-c2", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "user", content: [{ type: "text", text: "DROPPED_ORIGIN" }], timestamp: 1 } }),
+        JSON.stringify({ type: "compaction", id: "e2", parentId: "e1", timestamp: "t2", summary: "RN_SUM_WAVE1", firstKeptEntryId: "e2", tokensBefore: 400 }),
+        JSON.stringify({ type: "message", id: "e3", parentId: "e2", timestamp: "t3", message: { role: "user", content: [{ type: "text", text: "POST_RN_U1" }], timestamp: 3 } }),
+        JSON.stringify({ type: "message", id: "e4", parentId: "e3", timestamp: "t4", message: { role: "assistant", content: [{ type: "text", text: "POST_RN_A1" }], api: "openai-completions", provider: "s9-oai", model: "mock-model", stopReason: "stop", usage: { input: 2, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 4 }, timestamp: 4 } }),
+        JSON.stringify({ type: "message", id: "e5", parentId: "e4", timestamp: "t5", message: { role: "user", content: [{ type: "text", text: "POST_RN_U2" }], timestamp: 5 } }),
+        JSON.stringify({ type: "message", id: "e6", parentId: "e5", timestamp: "t6", message: { role: "assistant", content: [{ type: "text", text: "POST_RN_A2" }], api: "openai-completions", provider: "s9-oai", model: "mock-model", stopReason: "stop", usage: { input: 2, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 4 }, timestamp: 6 } }),
+      ];
+      writeFileSync(sessPath, `${lines.join("\n")}\n`, "utf8");
+      mock.setTurns([{ text: "RN_CHAIN_OK" }]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "c2", type: "compact", keepTail: 2 });
+        const c2 = await rpc.waitForResponse("c2");
+        assert(c2.success === true, `second compact after retain-none failed: ${JSON.stringify(c2)}`);
+        const wireBody = mock.requests[0].rawBody;
+        assert(wireBody.includes("RN_SUM_WAVE1") && wireBody.includes("POST_RN_U1"), `summarizer wire missing chained content: ${wireBody}`);
+        assert(!wireBody.includes("DROPPED_ORIGIN"), `summarizer wire leaked pre-retain-none entry: ${wireBody}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "compaction after retain-none chained RN_SUM_WAVE1 and dropped pre-boundary origin";
+    });
+
+    await runScenario("88. compact includes branch_summary and custom_message entries in summary", async (env) => {
+      const sessPath = join(env.sessionsDir, "compact-bs-cm.jsonl");
+      const lines = [
+        JSON.stringify({ type: "session", version: 3, id: "bs-cm-1", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "branch_summary", id: "e1", parentId: null, timestamp: "t1", fromId: "old", summary: "KEEP_BS_FACT" }),
+        JSON.stringify({ type: "custom_message", id: "e2", parentId: "e1", timestamp: "t2", customType: "memo", content: "KEEP_CM_FACT", display: true }),
+        JSON.stringify({ type: "message", id: "e3", parentId: "e2", timestamp: "t3", message: { role: "user", content: [{ type: "text", text: "RECENT_U" }], timestamp: 3 } }),
+        JSON.stringify({ type: "message", id: "e4", parentId: "e3", timestamp: "t4", message: { role: "assistant", content: [{ type: "text", text: "RECENT_A" }], api: "openai-completions", provider: "s9-oai", model: "mock-model", stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 }, timestamp: 4 } }),
+      ];
+      writeFileSync(sessPath, `${lines.join("\n")}\n`, "utf8");
+      mock.setTurns([{ text: "BS_CM_SUMMARY" }]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "cmp", type: "compact", keepTail: 2 });
+        const cmp = await rpc.waitForResponse("cmp");
+        assert(cmp.success === true, `compact failed: ${JSON.stringify(cmp)}`);
+        const wireBody = mock.requests[0].rawBody;
+        assert(wireBody.includes("KEEP_BS_FACT") && wireBody.includes("KEEP_CM_FACT"), `summarizer wire dropped branch_summary/custom_message: ${wireBody}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "compaction summary preserved branch_summary and custom_message entries";
+    });
+
+    await runScenario("89. compact preserves included bashExecution and omits excludeFromContext=true", async (env) => {
+      const sessPath = join(env.sessionsDir, "compact-bash-exc.jsonl");
+      const lines = [
+        JSON.stringify({ type: "session", version: 3, id: "be-cmp", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "bashExecution", command: "ls", output: "BASH_INCLUDED_OUT", exitCode: 0, cancelled: false, truncated: false, excludeFromContext: false } }),
+        JSON.stringify({ type: "message", id: "e2", parentId: "e1", timestamp: "t2", message: { role: "bashExecution", command: "env", output: "BASH_EXCLUDED_OUT", exitCode: 0, cancelled: false, truncated: false, excludeFromContext: true } }),
+        JSON.stringify({ type: "message", id: "e3", parentId: "e2", timestamp: "t3", message: { role: "user", content: [{ type: "text", text: "TAIL_U" }], timestamp: 3 } }),
+        JSON.stringify({ type: "message", id: "e4", parentId: "e3", timestamp: "t4", message: { role: "assistant", content: [{ type: "text", text: "TAIL_A" }], api: "openai-completions", provider: "s9-oai", model: "mock-model", stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 }, timestamp: 4 } }),
+      ];
+      writeFileSync(sessPath, `${lines.join("\n")}\n`, "utf8");
+      mock.setTurns([{ text: "BASH_EXC_SUMMARY" }]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "cmp", type: "compact", keepTail: 2 });
+        const cmp = await rpc.waitForResponse("cmp");
+        assert(cmp.success === true, `compact failed: ${JSON.stringify(cmp)}`);
+        const wireBody = mock.requests[0].rawBody;
+        assert(wireBody.includes("BASH_INCLUDED_OUT"), `summarizer wire dropped included bashExecution: ${wireBody}`);
+        assert(!wireBody.includes("BASH_EXCLUDED_OUT"), `summarizer wire leaked excluded bashExecution: ${wireBody}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "compaction included visible bashExecution and omitted excludeFromContext=true";
+    });
+
+    await runScenario("90. compact walks cut backwards across toolResult so assistant toolCall stays paired", async (env) => {
+      const sessPath = join(env.sessionsDir, "compact-tool-pair.jsonl");
+      const lines = [
+        JSON.stringify({ type: "session", version: 3, id: "tp-1", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "user", content: [{ type: "text", text: "FIRST_U" }], timestamp: 1 } }),
+        JSON.stringify({ type: "message", id: "e2", parentId: "e1", timestamp: "t2", message: { role: "assistant", content: [{ type: "toolCall", id: "tc1", name: "read", arguments: { path: "a.txt" } }], api: "openai-completions", provider: "s9-oai", model: "mock-model", stopReason: "toolUse", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 }, timestamp: 2 } }),
+        JSON.stringify({ type: "message", id: "e3", parentId: "e2", timestamp: "t3", message: { role: "toolResult", toolCallId: "tc1", toolName: "read", content: [{ type: "text", text: "FILE_DATA" }], isError: false, timestamp: 3 } }),
+        JSON.stringify({ type: "message", id: "e4", parentId: "e3", timestamp: "t4", message: { role: "assistant", content: [{ type: "text", text: "DONE" }], api: "openai-completions", provider: "s9-oai", model: "mock-model", stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 }, timestamp: 4 } }),
+      ];
+      writeFileSync(sessPath, `${lines.join("\n")}\n`, "utf8");
+      mock.setTurns([{ text: "TOOL_PAIR_SUMMARY" }]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        // keepTail=2 would naively cut at e3 (toolResult); must walk back to e2 (toolCall)
+        rpc.send({ id: "cmp", type: "compact", keepTail: 2 });
+        const cmp = await rpc.waitForResponse("cmp");
+        assert(cmp.success === true, `tool-pair compact failed: ${JSON.stringify(cmp)}`);
+        assert((cmp.data as Record<string, unknown>).firstKeptEntryId === "e2", `expected firstKeptEntryId=e2, got ${JSON.stringify(cmp.data)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "compaction cut walked back from toolResult (e3) to toolCall (e2)";
+    });
+
+    await runScenario("91. compact after prior compaction with only 1 new message fails cleanly with NothingToCompact", async (env) => {
+      const sessPath = join(env.sessionsDir, "compact-post-small.jsonl");
+      const lines = [
+        JSON.stringify({ type: "session", version: 3, id: "ps-1", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "user", content: [{ type: "text", text: "OLD" }], timestamp: 1 } }),
+        JSON.stringify({ type: "compaction", id: "e2", parentId: "e1", timestamp: "t2", summary: "PRIOR_SUM", firstKeptEntryId: "e2", tokensBefore: 100 }),
+        JSON.stringify({ type: "message", id: "e3", parentId: "e2", timestamp: "t3", message: { role: "user", content: [{ type: "text", text: "ONLY_ONE" }], timestamp: 3 } }),
+      ];
+      writeFileSync(sessPath, `${lines.join("\n")}\n`, "utf8");
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "cmp", type: "compact", keepTail: 2 });
+        const cmp = await rpc.waitForResponse("cmp");
+        assert(cmp.success === false, `expected NothingToCompact, got ${JSON.stringify(cmp)}`);
+        const loaded = readSession(sessPath);
+        assert(loaded.entries.filter((e) => e.type === "compaction").length === 1, "prior compaction should remain untouched");
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "insufficient post-compaction window returned NothingToCompact and preserved prior summary";
+    });
+
+    await runScenario("92. compact with keepTail larger than entry count fails cleanly", async (env) => {
+      const sessPath = join(env.sessionsDir, "compact-huge-kt.jsonl");
+      mock.setTurns([{ text: "small" }]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "hello" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "huge kt p1");
+        rpc.send({ id: "cmp", type: "compact", keepTail: 99 });
+        const cmp = await rpc.waitForResponse("cmp");
+        assert(cmp.success === false, `expected NothingToCompact for keepTail=99, got ${JSON.stringify(cmp)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "oversized keepTail failed cleanly with NothingToCompact";
+    });
+
+    await runScenario("93. /compact slash command on tiny session fails cleanly and keeps session usable", async (env) => {
+      const sessPath = join(env.sessionsDir, "slash-compact-tiny.jsonl");
+      mock.setTurns([{ text: "tiny-ok" }, { text: "STILL_USABLE" }]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "one turn" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "tiny p1");
+        rpc.send({ id: "slash", type: "prompt", message: "/compact" });
+        await rpc.waitForResponse("slash");
+        await rpc.waitFor((ev) => ev.type === "error" || (ev.type === "agent_end" && rpc.transcript.filter((e) => e.type === "agent_end").length >= 2), "tiny slash compact outcome", 10_000);
+        rpc.send({ id: "p2", type: "prompt", message: "after tiny slash compact" });
+        await rpc.waitForResponse("p2");
+        await rpc.waitFor((ev) => ev.type === "message_end" && JSON.stringify(ev).includes("STILL_USABLE"), "usable after tiny slash compact", 15_000);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "/compact on tiny session failed gracefully without breaking subsequent prompts";
+    });
+
+    await runScenario("94. multiple context_edit entries targeting same message apply latest edit on wire", async (env) => {
+      const sessPath = join(env.sessionsDir, "ctx-edit-chain.jsonl");
+      const lines = [
+        JSON.stringify({ type: "session", version: 3, id: "ce-chain", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "user", content: [{ type: "text", text: "ORIG_TEXT" }], timestamp: 1 } }),
+        JSON.stringify({ type: "context_edit", id: "e2", parentId: "e1", timestamp: "t2", targetId: "e1", replacement: { content: "FIRST_EDIT" } }),
+        JSON.stringify({ type: "context_edit", id: "e3", parentId: "e2", timestamp: "t3", targetId: "e1", replacement: { content: "SECOND_EDIT_WINS" } }),
+      ];
+      writeFileSync(sessPath, `${lines.join("\n")}\n`, "utf8");
+      mock.setTurns([{ text: "CE_OK" }]);
+      const res = await runMito(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--session", sessPath, "FOLLOW"]), env);
+      assert(res.code === 0, `ctx edit chain failed: ${res.stderr}`);
+      const wire = requestMessagesJson(mock.requests[0]);
+      assert(wire.includes("SECOND_EDIT_WINS"), `wire missing latest edit: ${wire}`);
+      assert(!wire.includes("ORIG_TEXT") && !wire.includes("FIRST_EDIT"), `wire leaked superseded text: ${wire}`);
+      const raw = readFileSync(sessPath, "utf8");
+      assert(raw.includes("ORIG_TEXT") && raw.includes("FIRST_EDIT") && raw.includes("SECOND_EDIT_WINS"), "raw JSONL lost history");
+      return "latest context_edit won on wire while preserving full raw JSONL history";
+    });
+
+    await runScenario("95. context_edit targeting branch_summary rewrites summary on wire", async (env) => {
+      const sessPath = join(env.sessionsDir, "ctx-edit-bs.jsonl");
+      const lines = [
+        JSON.stringify({ type: "session", version: 3, id: "ce-bs", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "branch_summary", id: "e1", parentId: null, timestamp: "t1", fromId: "old", summary: "OLD_BS_TEXT" }),
+        JSON.stringify({ type: "context_edit", id: "e2", parentId: "e1", timestamp: "t2", targetId: "e1", replacement: { content: "EDITED_BS_TEXT" } }),
+      ];
+      writeFileSync(sessPath, `${lines.join("\n")}\n`, "utf8");
+      mock.setTurns([{ text: "BS_EDIT_OK" }]);
+      const res = await runMito(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--session", sessPath, "CHECK"]), env);
+      assert(res.code === 0, `bs context_edit failed: ${res.stderr}`);
+      const wire = requestMessagesJson(mock.requests[0]);
+      assert(wire.includes("EDITED_BS_TEXT") && !wire.includes("OLD_BS_TEXT"), `unexpected wire: ${wire}`);
+      return "context_edit rewrote branch_summary on wire while preserving raw JSONL";
+    });
+
+    await runScenario("96. context_edit omit after compaction drops target message without leaking pre-compaction turns", async (env) => {
+      const sessPath = join(env.sessionsDir, "ctx-edit-post-cmp.jsonl");
+      const lines = [
+        JSON.stringify({ type: "session", version: 3, id: "ce-cmp", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "user", content: [{ type: "text", text: "PRE_CMP_SECRET" }], timestamp: 1 } }),
+        JSON.stringify({ type: "compaction", id: "e2", parentId: "e1", timestamp: "t2", summary: "CMP_SUM_OK", firstKeptEntryId: "e2", tokensBefore: 200 }),
+        JSON.stringify({ type: "message", id: "e3", parentId: "e2", timestamp: "t3", message: { role: "user", content: [{ type: "text", text: "POST_CMP_DROP_ME" }], timestamp: 3 } }),
+        JSON.stringify({ type: "message", id: "e4", parentId: "e3", timestamp: "t4", message: { role: "user", content: [{ type: "text", text: "POST_CMP_KEEP_ME" }], timestamp: 4 } }),
+        JSON.stringify({ type: "context_edit", id: "e5", parentId: "e4", timestamp: "t5", targetId: "e3", replacement: null }),
+      ];
+      writeFileSync(sessPath, `${lines.join("\n")}\n`, "utf8");
+      mock.setTurns([{ text: "OMIT_OK" }]);
+      const res = await runMito(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--session", sessPath, "NEXT"]), env);
+      assert(res.code === 0, `post-compaction omit failed: ${res.stderr}`);
+      const wire = requestMessagesJson(mock.requests[0]);
+      assert(wire.includes("CMP_SUM_OK") && wire.includes("POST_CMP_KEEP_ME"), `wire missing summary/kept: ${wire}`);
+      assert(!wire.includes("PRE_CMP_SECRET") && !wire.includes("POST_CMP_DROP_ME"), `wire leaked omitted/compacted entry: ${wire}`);
+      return "post-compaction context_edit omitted target cleanly without leaking compacted entries";
+    });
+
+    await runScenario("97. label clearing (label: null) overrides earlier label in get_tree across reopen", async (env) => {
+      const sessPath = join(env.sessionsDir, "label-clear.jsonl");
+      const lines = [
+        JSON.stringify({ type: "session", version: 3, id: "lbl-clr", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "user", content: [{ type: "text", text: "TARGET" }], timestamp: 1 } }),
+        JSON.stringify({ type: "label", id: "e2", parentId: "e1", timestamp: "t2", targetId: "e1", label: "old-bookmark" }),
+        JSON.stringify({ type: "label", id: "e3", parentId: "e2", timestamp: "t3", targetId: "e1", label: null }),
+      ];
+      writeFileSync(sessPath, `${lines.join("\n")}\n`, "utf8");
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "gt", type: "get_tree" });
+        const gt = await rpc.waitForResponse("gt");
+        assert(gt.success === true, `get_tree failed: ${JSON.stringify(gt)}`);
+        const gtData = gt.data as Record<string, unknown>;
+        const nodes = ((gtData.tree ?? gtData.entries ?? gtData.nodes) as Array<Record<string, unknown>>) ?? [];
+        const e1Node = nodes.find((n) => {
+          const entry = n.entry as Record<string, unknown> | undefined;
+          return n.entryId === "e1" || n.id === "e1" || entry?.id === "e1";
+        });
+        assert(e1Node !== undefined && (e1Node.label === null || e1Node.label === undefined || e1Node.label === ""), `expected cleared label on e1, got ${JSON.stringify(e1Node)} in ${JSON.stringify(gt.data).slice(0, 400)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "null label entry cleared earlier label on e1 across reopen";
+    });
+
+    await runScenario("98. set_thinking_level persists across reopen and rejects invalid level", async (env) => {
+      const sessPath = join(env.sessionsDir, "thinking-persist.jsonl");
+      mock.setTurns([{ text: "THINK_OK" }]);
+      const rpc1 = new RpcClient(bin, cliArgs("s9-oai", "reasoning-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc1.send({ id: "bad", type: "set_thinking_level", level: "turbo-ultra" });
+        assert((await rpc1.waitForResponse("bad")).success === false, "invalid thinking level should fail");
+        rpc1.send({ id: "tl", type: "set_thinking_level", level: "high" });
+        assert((await rpc1.waitForResponse("tl")).success === true, "set_thinking_level high failed");
+        rpc1.send({ id: "p1", type: "prompt", message: "FLUSH_THINKING" });
+        await rpc1.waitForResponse("p1");
+        await rpc1.waitFor((ev) => ev.type === "agent_end", "thinking flush end");
+      } finally {
+        assert((await rpc1.close()) === 0, `rpc1 stderr: ${rpc1.stderr}`);
+      }
+      const rpc2 = new RpcClient(bin, cliArgs("s9-oai", "reasoning-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc2.send({ id: "gs", type: "get_state" });
+        const gs = await rpc2.waitForResponse("gs");
+        assert((gs.data as Record<string, unknown>).thinkingLevel === "high", `expected thinkingLevel=high on reopen, got ${JSON.stringify(gs)}`);
+      } finally {
+        assert((await rpc2.close()) === 0, `rpc2 stderr: ${rpc2.stderr}`);
+      }
+      return "thinking_level_change persisted on disk, restored on reopen, and invalid level rejected";
+    });
+
+    await runScenario("99. set_model + set_thinking_level persist together in JSONL and survive reopen", async (env) => {
+      const sessPath = join(env.sessionsDir, "model-think-both.jsonl");
+      mock.setTurns([{ text: "BOTH_OK" }]);
+      const rpc1 = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc1.send({ id: "sm", type: "set_model", provider: "s9-oai", modelId: "alt-model" });
+        assert((await rpc1.waitForResponse("sm")).success === true, "set_model failed");
+        rpc1.send({ id: "tl", type: "set_thinking_level", level: "medium" });
+        assert((await rpc1.waitForResponse("tl")).success === true, "set_thinking_level failed");
+        rpc1.send({ id: "p1", type: "prompt", message: "SAVE_BOTH" });
+        await rpc1.waitForResponse("p1");
+        await rpc1.waitFor((ev) => ev.type === "agent_end", "save both end");
+      } finally {
+        assert((await rpc1.close()) === 0, `rpc1 stderr: ${rpc1.stderr}`);
+      }
+      const loaded = readSession(sessPath);
+      assert(loaded.entries.some((e) => e.type === "model_change" && e.modelId === "alt-model"), "missing model_change entry");
+      assert(loaded.entries.some((e) => e.type === "thinking_level_change" && e.thinkingLevel === "medium"), "missing thinking_level_change entry");
+      const rpc2 = new RpcClient(bin, [...COMMON_FLAGS, ...noTools(), "--mode", "rpc", "--session", sessPath], env);
+      try {
+        rpc2.send({ id: "gs", type: "get_state" });
+        const data = ((await rpc2.waitForResponse("gs")).data as Record<string, unknown>);
+        const model = data.model as Record<string, unknown>;
+        assert(model.id === "alt-model" && data.thinkingLevel === "medium", `reopen mismatch: ${JSON.stringify(data)}`);
+      } finally {
+        assert((await rpc2.close()) === 0, `rpc2 stderr: ${rpc2.stderr}`);
+      }
+      return "model_change and thinking_level_change persisted and restored together on reopen";
+    });
+
+    await runScenario("100. fork from very first user entry creates empty branch and returns original prompt text", async (env) => {
+      const sessPath = join(env.sessionsDir, "fork-first-user.jsonl");
+      mock.setTurns([{ text: "FIRST_REPLY" }]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "INITIAL_EDITABLE_PROMPT" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "fork first p1");
+        rpc.send({ id: "fm", type: "get_fork_messages" });
+        const fm = await rpc.waitForResponse("fm");
+        const msgs = ((fm.data as Record<string, unknown>).messages as Array<Record<string, unknown>>) ?? [];
+        assert(msgs.length === 1, `expected 1 fork message, got ${JSON.stringify(msgs)}`);
+        const entryId = String(msgs[0].entryId ?? "");
+        rpc.send({ id: "fk", type: "fork", entryId });
+        const fk = await rpc.waitForResponse("fk");
+        assert(fk.success === true, `fork first user failed: ${JSON.stringify(fk)}`);
+        const fdata = fk.data as Record<string, unknown>;
+        assert(fdata.text === "INITIAL_EDITABLE_PROMPT", `expected extracted text, got ${JSON.stringify(fdata)}`);
+        rpc.send({ id: "gm", type: "get_messages" });
+        const gm = await rpc.waitForResponse("gm");
+        const afterMsgs = ((gm.data as Record<string, unknown>).messages as Array<Record<string, unknown>>) ?? [];
+        const nonSys = afterMsgs.filter((m) => m.role !== "system");
+        assert(nonSys.length === 0, `forked branch before first user should have 0 non-system messages, got ${JSON.stringify(nonSys)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "forking first user entry yielded empty branch and returned editable prompt text";
+    });
+
+    await runScenario("101. fork from unknown entry ID fails cleanly without modifying active session", async (env) => {
+      const sessPath = join(env.sessionsDir, "fork-bad-id.jsonl");
+      mock.setTurns([{ text: "KEEP_INTACT" }]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "STAY_HERE" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "fork bad p1");
+        rpc.send({ id: "fk", type: "fork", entryId: "does-not-exist-999" });
+        const fk = await rpc.waitForResponse("fk");
+        assert(fk.success === false, `expected fork failure on unknown ID, got ${JSON.stringify(fk)}`);
+        rpc.send({ id: "la", type: "get_last_assistant_text" });
+        const la = await rpc.waitForResponse("la");
+        assert((la.data as Record<string, unknown>).text === "KEEP_INTACT", `session mutated after bad fork: ${JSON.stringify(la)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "unknown entryId fork rejected and active session remained intact";
+    });
+
+    await runScenario("102. switch_session to nonexistent path opens fresh deferred session without touching disk", async (env) => {
+      const sessPath = join(env.sessionsDir, "switch-origin.jsonl");
+      const missingPath = join(env.sessionsDir, "no-such-file.jsonl");
+      mock.setTurns([{ text: "ORIGIN_TURN" }]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "ACTIVE_TURN" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "switch missing p1");
+        rpc.send({ id: "sw", type: "switch_session", sessionPath: missingPath });
+        const sw = await rpc.waitForResponse("sw");
+        assert(sw.success === true, `switch_session to new path failed: ${JSON.stringify(sw)}`);
+        assert(!existsSync(missingPath), "missing switch_session path should remain deferred on disk");
+        rpc.send({ id: "gs", type: "get_state" });
+        const gs = await rpc.waitForResponse("gs");
+        const data = gs.data as Record<string, unknown>;
+        assert(data.sessionFile === missingPath && data.messageCount === 0, `unexpected deferred state: ${JSON.stringify(data)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "switch_session to nonexistent path created clean deferred session without touching disk";
+    });
+
+    await runScenario("103. set_session_name updates and clearing with empty name removes sessionName across reopen", async (env) => {
+      const sessPath = join(env.sessionsDir, "rename-clear.jsonl");
+      mock.setTurns([{ text: "NAME_OK" }]);
+      const rpc1 = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc1.send({ id: "n1", type: "set_session_name", name: "Alpha Name" });
+        assert((await rpc1.waitForResponse("n1")).success === true, "set name failed");
+        rpc1.send({ id: "p1", type: "prompt", message: "FLUSH_NAME" });
+        await rpc1.waitForResponse("p1");
+        await rpc1.waitFor((ev) => ev.type === "agent_end", "name flush");
+        rpc1.send({ id: "n2", type: "set_session_name", name: "" });
+        assert((await rpc1.waitForResponse("n2")).success === true, "clear name failed");
+        rpc1.send({ id: "gs", type: "get_state" });
+        const gs = await rpc1.waitForResponse("gs");
+        const sname = (gs.data as Record<string, unknown>).sessionName;
+        assert(sname === undefined || sname === null || sname === "", `expected cleared sessionName, got ${JSON.stringify(gs)}`);
+      } finally {
+        assert((await rpc1.close()) === 0, `rpc1 stderr: ${rpc1.stderr}`);
+      }
+      const rpc2 = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc2.send({ id: "gs", type: "get_state" });
+        const gs = await rpc2.waitForResponse("gs");
+        const sname = (gs.data as Record<string, unknown>).sessionName;
+        assert(sname === undefined || sname === null || sname === "", `expected cleared sessionName after reopen, got ${JSON.stringify(gs)}`);
+      } finally {
+        assert((await rpc2.close()) === 0, `rpc2 stderr: ${rpc2.stderr}`);
+      }
+      return "set_session_name empty string cleared sessionName and persisted across reopen";
+    });
+
+    await runScenario("104. abort during stream persists stopReason=aborted and leaves clean reopenable session", async (env) => {
+      const sessPath = join(env.sessionsDir, "abort-persist.jsonl");
+      const gate = makeGate();
+      mock.setTurns([
+        { text: ["PART_1", "PART_2"], hold: gate.hold },
+      ]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "p1", type: "prompt", message: "ABORT_ME_PROMPT" });
+        await rpc.waitForResponse("p1");
+        await gate.entered;
+        rpc.send({ id: "ab", type: "abort" });
+        assert((await rpc.waitForResponse("ab")).success === true, "abort failed");
+        gate.release();
+        await rpc.waitFor((ev) => ev.type === "agent_end", "abort end", 15_000);
+        rpc.send({ id: "gs", type: "get_state" });
+        const gs = await rpc.waitForResponse("gs");
+        assert((gs.data as Record<string, unknown>).isStreaming === false, `expected isStreaming=false after abort: ${JSON.stringify(gs)}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      const loaded = readSession(sessPath);
+      const asst = entriesOfRole(loaded.entries, "assistant");
+      assert(asst.length === 1 && (asst[0].message as Record<string, unknown>).stopReason === "aborted", `expected persisted aborted assistant, got ${JSON.stringify(asst)}`);
+      return "mid-stream abort persisted stopReason=aborted and reset isStreaming=false";
+    });
+
+    await runScenario("105. RPC bash non-zero exit code reports exact exitCode and replays output on next prompt", async (env) => {
+      const sessPath = join(env.sessionsDir, "bash-nonzero.jsonl");
+      mock.setTurns([{ text: "SAW_FAIL_EXIT" }]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "b1", type: "bash", command: "printf 'ERR_MARKER\\n' && exit 7" });
+        const b1 = await rpc.waitForResponse("b1");
+        assert(b1.success === true, `bash RPC failed: ${JSON.stringify(b1)}`);
+        const data = b1.data as Record<string, unknown>;
+        assert(data.exitCode === 7, `expected exitCode=7, got ${JSON.stringify(data)}`);
+        assert(String(data.output ?? "").includes("ERR_MARKER"), `missing output: ${JSON.stringify(data)}`);
+        rpc.send({ id: "p1", type: "prompt", message: "WHAT_HAPPENED" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "bash nonzero prompt end");
+        const wire = requestMessagesJson(mock.requests[0]);
+        assert(wire.includes("ERR_MARKER"), `bash output missing from wire: ${wire}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "bash non-zero exit returned exitCode=7 and replayed output on wire";
+    });
+
+    await runScenario("106. compaction sends edited projection (omitted/replaced entries) to summarization LLM", async (env) => {
+      const sessPath = join(env.sessionsDir, "compact-context-edit.jsonl");
+      const lines = [
+        JSON.stringify({ type: "session", version: 3, id: "cmp-edit-e2e", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({ type: "message", id: "e1", parentId: null, timestamp: "t1", message: { role: "user", content: [{ type: "text", text: "OMIT_ME_SECRET" }], timestamp: 1 } }),
+        JSON.stringify({ type: "message", id: "e2", parentId: "e1", timestamp: "t2", message: { role: "assistant", content: [{ type: "text", text: "ORIG_ME_SECRET" }], api: "openai-completions", provider: "s9-oai", model: "mock-model", stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 }, timestamp: 2 } }),
+        JSON.stringify({ type: "custom_message", id: "e3", parentId: "e2", timestamp: "t3", customType: "hint", content: "OMIT_CM_SECRET", display: true }),
+        JSON.stringify({ type: "message", id: "e4", parentId: "e3", timestamp: "t4", message: { role: "user", content: [{ type: "text", text: "KEEP_U1" }], timestamp: 4 } }),
+        JSON.stringify({ type: "message", id: "e5", parentId: "e4", timestamp: "t5", message: { role: "assistant", content: [{ type: "text", text: "KEEP_A1" }], api: "openai-completions", provider: "s9-oai", model: "mock-model", stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 }, timestamp: 5 } }),
+        JSON.stringify({ type: "context_edit", id: "e6", parentId: "e5", timestamp: "t6", targetId: "e1", replacement: null }),
+        JSON.stringify({ type: "context_edit", id: "e7", parentId: "e6", timestamp: "t7", targetId: "e2", replacement: { content: "EDITED_SAFE_REPLY" } }),
+        JSON.stringify({ type: "context_edit", id: "e8", parentId: "e7", timestamp: "t8", targetId: "e3", replacement: null }),
+      ];
+      writeFileSync(sessPath, `${lines.join("\n")}\n`, "utf8");
+      mock.setTurns([{ text: "SUMMARY_WITH_EDITS" }]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "cmp", type: "compact", keepTail: 4 });
+        const cmp = await rpc.waitForResponse("cmp");
+        assert(cmp.success === true, `compact failed: ${JSON.stringify(cmp)}`);
+        assert(mock.requests.length === 1, `expected 1 summarization request, got ${mock.requests.length}`);
+        const wire = requestMessagesJson(mock.requests[0]);
+        assert(!wire.includes("OMIT_ME_SECRET"), `omitted user message leaked into compaction wire: ${wire}`);
+        assert(!wire.includes("ORIG_ME_SECRET"), `original unedited assistant message leaked into compaction wire: ${wire}`);
+        assert(!wire.includes("OMIT_CM_SECRET"), `omitted custom_message leaked into compaction wire: ${wire}`);
+        assert(wire.includes("EDITED_SAFE_REPLY"), `replacement text missing from compaction wire: ${wire}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "compaction LLM received only edited projection with omitted/original secrets stripped";
+    });
+
+    await runScenario("107. custom_message content block array preserved in wire replay, HTML export body, and compaction", async (env) => {
+      const sessPath = join(env.sessionsDir, "cm-array-blocks.jsonl");
+      const outHtml = join(env.root, "cm-array.html");
+      const imgB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+      const lines = [
+        JSON.stringify({ type: "session", version: 3, id: "cm-arr-e2e", timestamp: "2026-12-31T00:00:00Z", cwd: env.cwd }),
+        JSON.stringify({
+          type: "custom_message",
+          id: "e1",
+          parentId: null,
+          timestamp: "t1",
+          customType: "ext",
+          content: [
+            { type: "text", text: "CM_ARR_HEAD" },
+            { type: "image", data: imgB64, mimeType: "image/png" },
+            { type: "text", text: "CM_ARR_TAIL" },
+          ],
+          display: true,
+        }),
+        JSON.stringify({ type: "message", id: "e2", parentId: "e1", timestamp: "t2", message: { role: "user", content: [{ type: "text", text: "KEEP_U" }], timestamp: 2 } }),
+        JSON.stringify({ type: "message", id: "e3", parentId: "e2", timestamp: "t3", message: { role: "assistant", content: [{ type: "text", text: "KEEP_A" }], api: "openai-completions", provider: "s9-oai", model: "mock-model", stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 }, timestamp: 3 } }),
+      ];
+      writeFileSync(sessPath, `${lines.join("\n")}\n`, "utf8");
+      mock.setTurns([
+        { text: "SAW_CM_ARRAY" },
+        { text: "CMP_CM_ARRAY_OK" },
+      ]);
+      const rpc = new RpcClient(bin, cliArgs("s9-oai", "mock-model", [...noTools(), "--mode", "rpc", "--session", sessPath]), env);
+      try {
+        rpc.send({ id: "ex", type: "export_html", outputPath: outHtml });
+        assert((await rpc.waitForResponse("ex")).success === true, "export_html failed");
+        const html = readFileSync(outHtml, "utf8");
+        const bodyOnly = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "");
+        assert(bodyOnly.includes("custom-message"), "missing .custom-message markup in HTML body");
+        assert(bodyOnly.includes("CM_ARR_HEAD") && bodyOnly.includes("CM_ARR_TAIL"), "custom_message text blocks missing from HTML body");
+        assert(bodyOnly.includes(`src="data:image/png;base64,${imgB64}"`), "custom_message image block missing from HTML body");
+
+        rpc.send({ id: "p1", type: "prompt", message: "CHECK_BLOCKS" });
+        await rpc.waitForResponse("p1");
+        await rpc.waitFor((ev) => ev.type === "agent_end", "cm array prompt end");
+        const wire1 = requestMessagesJson(mock.requests[0]);
+        assert(wire1.includes("CM_ARR_HEAD") && wire1.includes("CM_ARR_TAIL"), `custom_message text blocks missing on wire: ${wire1}`);
+        assert(wire1.includes(imgB64), `custom_message image block missing on wire: ${wire1.slice(0, 800)}`);
+
+        rpc.send({ id: "cmp", type: "compact", keepTail: 4 });
+        const cmp = await rpc.waitForResponse("cmp");
+        assert(cmp.success === true, `compact failed: ${JSON.stringify(cmp)}`);
+        const wire2 = requestMessagesJson(mock.requests[1]);
+        assert(wire2.includes("CM_ARR_HEAD") && wire2.includes("CM_ARR_TAIL") && wire2.includes("[image: image/png]"), `custom_message blocks missing from compaction wire: ${wire2}`);
+      } finally {
+        const code = await rpc.close();
+        assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
+      }
+      return "custom_message array blocks preserved in HTML body, LLM wire replay, and compaction";
+    });
   } finally {
     mock.stop();
   }
