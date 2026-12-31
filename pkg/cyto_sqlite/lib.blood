@@ -37,6 +37,7 @@ pub shareable extern service SqlSys {
     fn col_bytes(stmt: u64, col: i32, mut out: [u8], @ptr mut out_len: [u64]) -> i32 = "bp_sql_col_bytes"
     fn changes(db: u64) -> i64 = "bp_sql_changes"
     fn last_insert_rowid(db: u64) -> i64 = "bp_sql_last_insert_rowid"
+    // Read immediately after a failed call on the same thread. Use db = 0 for open failures.
     fn errmsg(db: u64, mut out: [u8]) -> u64 = "bp_sql_errmsg"
 }
 
@@ -50,16 +51,20 @@ pub enum SqlError {
     Sqlite { code: i32, msg: str }
 }
 
-priv fn db_error(db_h: u64, code: i32) -> SqlError needs { SqlSys } {
+priv fn error_message(db_h: u64, code: i32) -> str needs { SqlSys } {
     let buf = Vec.filled(512u64, 0u8)
     let n = SqlSys.errmsg(db_h, mut buf.items.slice_mut(0u64, 512u64))
-    let msg = if n > 0u64 {
+    if n > 0u64 {
         (try std.text.from_utf8_slice(buf[0..n])).ok() ?? "sqlite error $code"
     } else {
         "sqlite error $code"
     }
+}
+
+priv fn db_error(db_h: u64, code: i32) -> SqlError needs { SqlSys } {
     if code == SQLITE_BUSY || code == SQLITE_LOCKED { return .Busy }
     if code == SQLITE_FULL { return .DiskFull }
+    let msg = error_message(db_h, code)
     if code == SQLITE_CONSTRAINT { return .Constraint { msg } }
     .Sqlite { code, msg }
 }
@@ -83,7 +88,9 @@ pub fn Db.open(path: str, flags: u32) -> Db needs { SqlSys } fails { SqlError } 
     let rc_out: Vec<i32> = [0]
     let h = SqlSys.open(std.bytes.of_str(path).view_of(), flags, mut rc_out.items.slice_mut(0u64, 1u64))
     if h == 0u64 {
-        fail .Sqlite { code: rc_out[0], msg: "failed to open sqlite db: $path" }
+        let code = rc_out[0]
+        let msg = error_message(0u64, code)
+        fail .Sqlite { code, msg: "failed to open sqlite db: $path ($msg)" }
     }
     Db { handle: h }
 }
@@ -106,8 +113,14 @@ pub fn Db.commit(db: Db) -> () needs { SqlSys } fails { SqlError } {
     db.exec("COMMIT;")?
 }
 
+/// Best-effort rollback for cleanup paths. Use try_rollback to observe failures.
 pub fn Db.rollback(db: Db) -> () needs { SqlSys } {
-    let _ = SqlSys.exec(db.handle, std.bytes.of_str("ROLLBACK;").view_of())
+    db.try_rollback() ?? ()
+}
+
+/// Roll back the active transaction and report SQLite failures, including an absent transaction.
+pub fn Db.try_rollback(db: Db) -> () needs { SqlSys } fails { SqlError } {
+    db.exec("ROLLBACK;")?
 }
 
 pub fn Db.changes(db: Db) -> i64 needs { SqlSys } {
@@ -156,21 +169,26 @@ pub fn Stmt.col_i64(s: Stmt, col: i32) -> i64 needs { SqlSys } {
     SqlSys.col_i64(s.handle, col)
 }
 
+priv fn decode_column_text(bytes: [u8]) -> str fails { SqlError } {
+    let .Ok(text) = try std.text.from_utf8_slice(bytes) else {
+        fail .Sqlite { code: 20, msg: "SQLite column is not valid UTF-8" }
+    }
+    text
+}
+
 pub fn Stmt.col_text(s: Stmt, col: i32) -> str needs { SqlSys } fails { SqlError } {
     let need_out: Vec<u64> = [0u64]
     let small = Vec.filled(512u64, 0u8)
     let rc = SqlSys.col_bytes(s.handle, col, mut small.items.slice_mut(0u64, 512u64), mut need_out.items.slice_mut(0u64, 1u64))
     if rc == SQLITE_OK {
-        let n = need_out[0]
-        if n == 0u64 { return "" }
-        return (try std.text.from_utf8_slice(small[0..n])).ok() ?? ""
+        return decode_column_text(small[0..need_out[0]])?
     }
-    if rc == SQLITE_TOOBIG {
+    if rc == SQLITE_TOOBIG && need_out[0] > 512u64 {
         let n = need_out[0]
         let big = Vec.filled(n, 0u8)
         let rc2 = SqlSys.col_bytes(s.handle, col, mut big.items.slice_mut(0u64, n), mut need_out.items.slice_mut(0u64, 1u64))
         if rc2 != SQLITE_OK { fail db_error(s.db_handle, rc2) }
-        return (try std.text.from_utf8_slice(big[0..n])).ok() ?? ""
+        return decode_column_text(big[0..need_out[0]])?
     }
     fail db_error(s.db_handle, rc)
 }
@@ -195,8 +213,28 @@ pub fn init_lease_table(db: Db) -> () needs { SqlSys } fails { SqlError } {
 }
 
 /// Acquires (or takes over an expired) cross-process writer lease and returns the new monotonic fence token.
+/// If rollback fails, closes the connection and reports both errors.
 pub fn acquire_lease(db: Db, owner_id: str, now_ms: i64, ttl_ms: i64) -> i64 needs { SqlSys } fails { SqlError } {
     db.begin_immediate()?
+    let acquisition_error = match try acquire_lease_in_transaction(db, owner_id, now_ms, ttl_ms) {
+        .Ok(fence) => return fence
+        .Err(error) => error
+    }
+    let .Err(rollback_error) = try db.try_rollback() else { fail acquisition_error }
+
+    // Closing finalizes any live statements and releases the transaction's locks.
+    let _ = SqlSys.close(db.handle)
+    let code = match rollback_error {
+        .Sqlite { code, .. } => code
+        .Busy => SQLITE_BUSY
+        .DiskFull => SQLITE_FULL
+        .Constraint { .. } => SQLITE_CONSTRAINT
+        _ => 1
+    }
+    fail .Sqlite { code, msg: "lease acquisition failed ($acquisition_error), rollback failed ($rollback_error), connection closed" }
+}
+
+priv fn acquire_lease_in_transaction(db: Db, owner_id: str, now_ms: i64, ttl_ms: i64) -> i64 needs { SqlSys } fails { SqlError } {
     let found = false
     let cur_fence: i64 = 0
     let cur_owner: str = ""
@@ -223,7 +261,6 @@ pub fn acquire_lease(db: Db, owner_id: str, now_ms: i64, ttl_ms: i64) -> i64 nee
         1
     } else {
         if cur_exp > now_ms && cur_owner != owner_id {
-            db.rollback()
             fail .LockedByOtherWriter { owner_id: cur_owner, expires_at_ms: cur_exp }
         }
         let nf = cur_fence + 1
@@ -238,7 +275,6 @@ pub fn acquire_lease(db: Db, owner_id: str, now_ms: i64, ttl_ms: i64) -> i64 nee
             let _ = upd.step()?
         }
         if db.changes() != 1 {
-            db.rollback()
             fail .Busy
         }
         nf
@@ -260,7 +296,7 @@ pub fn verify_and_renew_fence(db: Db, fence: i64, owner_id: str, now_ms: i64, tt
         let _ = upd.step()?
     }
     if db.changes() != 1 {
-        db.rollback()
+        db.try_rollback()?
         fail .LeaseLost { expected: fence }
     }
 }
