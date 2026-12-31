@@ -1,0 +1,587 @@
+/// Live storage parity regressions for `pkg/cyto_store`:
+/// - batch commit wake/signal index persistence and deterministic ordering
+/// - real legacy v1 SQLite schema migration preserving rows, documents, indexes, counters
+/// - newer-schema rejection on plain open and close-gating of every read path
+namespace marrow.cyto_store
+
+priv fn lsp_task(id: u64, state: marrow.cyto_core.TaskState) -> marrow.cyto_core.TaskRecord {
+    marrow.cyto_core.TaskRecord {
+        id: marrow.cyto_core.TaskId.new(id)
+        conversation_id: marrow.cyto_core.ConversationId.new(1u64)
+        parent_task_id: .None
+        kind: .Generation { model_id: "gpt-5", turn_index: 0u32, phase: .Preparing }
+        state: state.clone()
+        abort_requested: false
+        background: false
+        attempt: 1u32
+        max_attempts: 3u32
+        created_at_ms: 1000
+        updated_at_ms: 1000
+    }
+}
+
+test "sqlite batch commit maintains wake and signal indexes across reopen and task transitions" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("cs_bw_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let path = std.path.join(tmp.path(), "bw.db")
+
+        let .Ok(store) = try SqliteDurableStore.open(path, "", 1000) else { assert false; return }
+        defer SqliteDurableStore.close(move store)
+        let .Ok(fence) = try store.acquire_lease("w", 1000, 60_000) else { assert false; return }
+
+        let r = store.commit_batches_ex(
+            [
+                [
+                    .Task { task: lsp_task(20u64, .WaitingTimer { wake_at_ms: 5000 }) },
+                    .Task { task: lsp_task(21u64, .WaitingTimer { wake_at_ms: 4000 }) },
+                    .Task { task: lsp_task(22u64, .WaitingTimer { wake_at_ms: 4000 }) },
+                    .Task { task: lsp_task(12u64, .WaitingSignal { signal_key: "sig:z" }) },
+                    .Task { task: lsp_task(11u64, .WaitingSignal { signal_key: "sig:z" }) },
+                ],
+                [
+                    .Task { task: lsp_task(20u64, .WaitingTimer { wake_at_ms: 3000 }) },
+                    .Task { task: lsp_task(11u64, .Pending) },
+                ],
+            ],
+            fence, "w", 1001, 60_000, false, "w"
+        )?
+        assert r is .Stored { stored: 2u64, .. }
+
+        let wakes = store.due_wakes(10_000, 10u64)?
+        assert wakes.len() == 3u64
+        assert wakes[0u64].task_id == marrow.cyto_core.TaskId.new(20u64)
+        assert wakes[0u64].wake_at_ms == 3000
+        assert wakes[1u64].task_id == marrow.cyto_core.TaskId.new(21u64)
+        assert wakes[2u64].task_id == marrow.cyto_core.TaskId.new(22u64)
+        assert store.next_wake_ms()? == .Some(3000)
+        let waiters = store.signal_waiters("sig:z")?
+        assert waiters.len() == 1u64
+        assert waiters[0u64].task_id == marrow.cyto_core.TaskId.new(12u64)
+
+        // Indexes survive reopen from real SQLite WAL.
+        let .Ok(reopened) = try SqliteDurableStore.open(path, "", 2000) else { assert false; return }
+        defer SqliteDurableStore.close(move reopened)
+        let wakes2 = reopened.due_wakes(10_000, 10u64)?
+        assert wakes2.len() == 3u64
+        assert wakes2[0u64].task_id == marrow.cyto_core.TaskId.new(20u64)
+        assert wakes2[1u64].task_id == marrow.cyto_core.TaskId.new(21u64)
+        assert wakes2[2u64].task_id == marrow.cyto_core.TaskId.new(22u64)
+        let waiters2 = reopened.signal_waiters("sig:z")?
+        assert waiters2.len() == 1u64 && waiters2[0u64].task_id == marrow.cyto_core.TaskId.new(12u64)
+
+        // MemoryStore batch path stays in lockstep (including deterministic signal ordering).
+        let mem = MemoryStoreState.new(7u64)
+        let mf = mem.acquire_lease("m", 1000, 60_000)?
+        let mr = mem.commit_batches(
+            [
+                [
+                    .Task { task: lsp_task(12u64, .WaitingSignal { signal_key: "sig:m" }) },
+                    .Task { task: lsp_task(11u64, .WaitingSignal { signal_key: "sig:m" }) },
+                    .Task { task: lsp_task(30u64, .WaitingTimer { wake_at_ms: 8000 }) },
+                ],
+                [
+                    .Task { task: lsp_task(30u64, .Pending) },
+                ],
+            ],
+            mf, "m", 1001, 60_000
+        )?
+        assert mr is .Stored { stored: 2u64, .. }
+        assert mem.next_wake_ms() == .None
+        let mw = mem.signal_waiters("sig:m")
+        assert mw.len() == 2u64
+        assert mw[0u64].task_id == marrow.cyto_core.TaskId.new(11u64)
+        assert mw[1u64].task_id == marrow.cyto_core.TaskId.new(12u64)
+    }
+}
+
+test "real Pi v1 SQLite schema migrates preserving tasks documents indexes counters and wakes and reopen" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("cs_v1_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let path = std.path.join(tmp.path(), "v1.db")
+
+        {
+            let raw = marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_WRITE)?
+            defer marrow.cyto_sqlite.Db.close(move raw)
+            // Upstream Pi v1 SQLite initial schema: durable_schema singleton/version layout,
+            // TEXT next_id metadata, old tasks/record_ids CHECKs, and no durable_outbox,
+            // durable_wakes, durable_signal_waits, or durable_leases tables yet.
+            assert (try raw.exec("
+                CREATE TABLE durable_schema (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    version INTEGER NOT NULL CHECK (version >= 0)
+                ) STRICT;
+                INSERT INTO durable_schema (singleton, version) VALUES (1, 1);
+                CREATE TABLE durable_metadata (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    next_id TEXT NOT NULL,
+                    next_seq INTEGER NOT NULL
+                ) STRICT;
+                INSERT INTO durable_metadata (singleton, next_id, next_seq) VALUES (1, '77', 9);
+                CREATE TABLE record_ids (
+                    id INTEGER PRIMARY KEY,
+                    record_type TEXT NOT NULL CHECK (record_type IN ('conversation', 'entry', 'task', 'submission', 'document'))
+                ) STRICT;
+                CREATE TABLE conversations (
+                    id INTEGER PRIMARY KEY,
+                    owner_conversation_id INTEGER,
+                    owner_task_id INTEGER,
+                    record TEXT NOT NULL CHECK (json_valid(record))
+                ) STRICT;
+                CREATE INDEX conversations_by_owner_conversation ON conversations (owner_conversation_id, id);
+                CREATE INDEX conversations_by_owner_task ON conversations (owner_task_id, id);
+                CREATE TABLE entries (
+                    id INTEGER PRIMARY KEY,
+                    conversation_id INTEGER NOT NULL,
+                    head INTEGER,
+                    commit_seq INTEGER NOT NULL,
+                    record TEXT NOT NULL CHECK (json_valid(record))
+                ) STRICT;
+                CREATE INDEX entries_by_conversation ON entries (conversation_id, id DESC);
+                CREATE INDEX entry_heads_by_conversation ON entries (conversation_id, id DESC) WHERE head IS NOT NULL;
+                CREATE TABLE tasks (
+                    id INTEGER PRIMARY KEY,
+                    conversation_id INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'waiting', 'completing', 'terminal')),
+                    abort_requested INTEGER NOT NULL CHECK (abort_requested IN (0, 1)),
+                    background INTEGER NOT NULL CHECK (background IN (0, 1)),
+                    record TEXT NOT NULL CHECK (json_valid(record))
+                ) STRICT;
+                CREATE INDEX tasks_by_status ON tasks (status, id);
+                CREATE INDEX tasks_by_conversation ON tasks (conversation_id, id);
+                CREATE INDEX tasks_by_kind ON tasks (kind, id);
+                CREATE INDEX tasks_by_abort_requested ON tasks (abort_requested, id);
+                CREATE INDEX tasks_by_background ON tasks (background, id);
+                CREATE TABLE submissions (
+                    id INTEGER PRIMARY KEY,
+                    conversation_id INTEGER NOT NULL,
+                    request_id TEXT,
+                    status TEXT NOT NULL CHECK (status IN ('queued', 'placed', 'done', 'unanswered')),
+                    record TEXT NOT NULL CHECK (json_valid(record))
+                ) STRICT;
+                CREATE INDEX submissions_by_request ON submissions (conversation_id, request_id);
+                CREATE INDEX submissions_by_conversation ON submissions (conversation_id, id);
+                CREATE INDEX submissions_by_status ON submissions (status, id);
+                CREATE TABLE documents (
+                    id INTEGER PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    family INTEGER NOT NULL CHECK (family IN (0, 1)),
+                    key_value TEXT NOT NULL,
+                    scope_kind TEXT NOT NULL CHECK (scope_kind IN ('session', 'conversation', 'task')),
+                    owner_id INTEGER NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    retired_at INTEGER,
+                    record TEXT NOT NULL CHECK (json_valid(record))
+                ) STRICT;
+                CREATE INDEX documents_by_address ON documents (kind, scope_kind, owner_id, family, key_value, created_at DESC, retired_at);
+                CREATE INDEX documents_by_scope ON documents (scope_kind, owner_id, id);
+                CREATE INDEX documents_by_scope_kind ON documents (scope_kind, owner_id, kind, id);
+                CREATE TABLE document_revisions (
+                    document_id INTEGER NOT NULL,
+                    seq INTEGER NOT NULL,
+                    kind TEXT NOT NULL CHECK (kind IN ('base', 'delta')),
+                    version INTEGER NOT NULL,
+                    content TEXT NOT NULL CHECK (json_valid(content)),
+                    PRIMARY KEY (document_id, seq)
+                ) STRICT;
+                CREATE INDEX document_revisions_by_kind ON document_revisions (document_id, kind, seq DESC);
+            ")).is_ok()
+
+            assert (try raw.exec("INSERT INTO record_ids (id, record_type) VALUES (5, 'task'), (8, 'document');")).is_ok()
+
+            // Legacy v1 waiting tasks: JSON-encoded indexed kind, old status vocabulary,
+            // one timer sleeper and one signal waiter so both indexes must be backfilled.
+            let legacy_task = lsp_task(5u64, .WaitingTimer { wake_at_ms: 6000 })
+            let task_json = std.json.encode(legacy_task)
+            {
+                let st = raw.prepare("INSERT INTO tasks (id, conversation_id, kind, status, abort_requested, background, record) VALUES (5, 1, ?1, 'waiting', 0, 0, ?2);")?
+                defer marrow.cyto_sqlite.Stmt.finalize(move st)
+                st.bind_text(1, "\"test.task\"")?
+                st.bind_text(2, task_json)?
+                let _ = st.step()?
+            }
+            let signal_task = lsp_task(12u64, .WaitingSignal { signal_key: "sig:seed" })
+            let signal_json = std.json.encode(signal_task)
+            {
+                let st = raw.prepare("INSERT INTO tasks (id, conversation_id, kind, status, abort_requested, background, record) VALUES (12, 1, ?1, 'waiting', 0, 0, ?2);")?
+                defer marrow.cyto_sqlite.Stmt.finalize(move st)
+                st.bind_text(1, "\"test.task\"")?
+                st.bind_text(2, signal_json)?
+                let _ = st.step()?
+            }
+
+            // Real upstream Pi v1 task JSON shape matching sqlite-migrations.test.ts:83
+            // (camelCase fields, string kind, string-tagged state.status, optional wake/signals),
+            // plus sleeping rows so wake/signal index backfill is exercised from Pi records.
+            let pi_waiting = "{\"id\":20,\"conversationId\":1,\"kind\":\"test.task\",\"version\":1,\"input\":null,\"background\":false,\"abortRequested\":false,\"state\":{\"status\":\"waiting\",\"checkpoint\":{\"phase\":\"run\"},\"on\":[],\"policy\":\"allSettled\"}}"
+            {
+                let st = raw.prepare("INSERT INTO tasks (id, conversation_id, kind, status, abort_requested, background, record) VALUES (20, 1, ?1, 'waiting', 0, 0, ?2);")?
+                defer marrow.cyto_sqlite.Stmt.finalize(move st)
+                st.bind_text(1, "\"test.task\"")?
+                st.bind_text(2, pi_waiting)?
+                let _ = st.step()?
+            }
+            let pi_sleep_timer = "{\"id\":21,\"conversationId\":1,\"kind\":\"pi.tool\",\"version\":1,\"input\":null,\"background\":false,\"abortRequested\":false,\"state\":{\"status\":\"sleeping\",\"checkpoint\":{\"phase\":\"run\"},\"until\":7000}}"
+            {
+                let st = raw.prepare("INSERT INTO tasks (id, conversation_id, kind, status, abort_requested, background, record) VALUES (21, 1, ?1, 'waiting', 0, 0, ?2);")?
+                defer marrow.cyto_sqlite.Stmt.finalize(move st)
+                st.bind_text(1, "\"pi.tool\"")?
+                st.bind_text(2, pi_sleep_timer)?
+                let _ = st.step()?
+            }
+            let pi_sleep_signal = "{\"id\":22,\"conversationId\":1,\"kind\":\"pi.tool\",\"version\":1,\"input\":null,\"background\":false,\"abortRequested\":false,\"state\":{\"status\":\"sleeping\",\"checkpoint\":{\"phase\":\"run\"},\"signals\":[{\"signal\":\"app.answer\",\"key\":\"a\"}]}}"
+            {
+                let st = raw.prepare("INSERT INTO tasks (id, conversation_id, kind, status, abort_requested, background, record) VALUES (22, 1, ?1, 'waiting', 0, 0, ?2);")?
+                defer marrow.cyto_sqlite.Stmt.finalize(move st)
+                st.bind_text(1, "\"pi.tool\"")?
+                st.bind_text(2, pi_sleep_signal)?
+                let _ = st.step()?
+            }
+            let pi_wake_alias = "{\"id\":23,\"conversationId\":1,\"kind\":\"test.task\",\"version\":1,\"input\":null,\"background\":false,\"abortRequested\":false,\"wakeAt\":8000,\"state\":{\"status\":\"sleeping\",\"checkpoint\":{\"phase\":\"run\"}}}"
+            {
+                let st = raw.prepare("INSERT INTO tasks (id, conversation_id, kind, status, abort_requested, background, record) VALUES (23, 1, ?1, 'waiting', 0, 0, ?2);")?
+                defer marrow.cyto_sqlite.Stmt.finalize(move st)
+                st.bind_text(1, "\"test.task\"")?
+                st.bind_text(2, pi_wake_alias)?
+                let _ = st.step()?
+            }
+
+            let legacy_doc = marrow.cyto_core.DocumentRecord {
+                id: marrow.cyto_core.DocumentId.new(8u64)
+                kind: "legacy.doc"
+                family: false
+                key: "k"
+                scope: .Session
+                version: 1u32
+                created_at: marrow.cyto_core.CommitSeq.new(3u64)
+                retired_at: .None
+                value_json: "{\"n\":1}"
+            }
+            let doc_json = std.json.encode(legacy_doc)
+            {
+                let st = raw.prepare("INSERT INTO documents (id, kind, family, key_value, scope_kind, owner_id, created_at, retired_at, record) VALUES (8, ?1, 0, ?2, 'session', 0, 3, NULL, ?3);")?
+                defer marrow.cyto_sqlite.Stmt.finalize(move st)
+                st.bind_text(1, "\"legacy.doc\"")?
+                st.bind_text(2, "\"k\"")?
+                st.bind_text(3, doc_json)?
+                let _ = st.step()?
+            }
+            {
+                let st = raw.prepare("INSERT INTO document_revisions (document_id, seq, kind, version, content) VALUES (8, 3, 'base', 1, '{\"n\":1}');")?
+                defer marrow.cyto_sqlite.Stmt.finalize(move st)
+                let _ = st.step()?
+            }
+        }
+
+        let .Ok(migrated) = try SqliteDurableStore.open_migrated(path, "", 2000) else { assert false; return }
+        defer SqliteDurableStore.close(move migrated)
+        assert migrated.schema_version()? == 3u32
+        let snap = migrated.snapshot()?
+        assert snap.next_record_id == 77u64
+        assert snap.seq == marrow.cyto_core.CommitSeq.new(9u64)
+        let .Some(migrated_task) = snap.tasks.lookup(marrow.cyto_core.TaskId.new(5u64)) else { assert false; return }
+        assert migrated_task.state is .WaitingTimer { wake_at_ms: 6000 }
+        let .Some(migrated_signal_task) = snap.tasks.lookup(marrow.cyto_core.TaskId.new(12u64)) else { assert false; return }
+        assert migrated_signal_task.state is .WaitingSignal { signal_key: "sig:seed" }
+        // Pi v1 task JSON fixtures were converted into decodable Marrow TaskRecord rows.
+        let .Some(pi_wait) = snap.tasks.lookup(marrow.cyto_core.TaskId.new(20u64)) else { assert false; return }
+        assert pi_wait.state is .WaitingTimer { wake_at_ms: 2000 }
+        let .Some(pi_timer) = snap.tasks.lookup(marrow.cyto_core.TaskId.new(21u64)) else { assert false; return }
+        assert pi_timer.state is .WaitingTimer { wake_at_ms: 7000 }
+        let .Some(pi_sig) = snap.tasks.lookup(marrow.cyto_core.TaskId.new(22u64)) else { assert false; return }
+        assert pi_sig.state is .WaitingSignal { signal_key: "app.answer:a" }
+        let .Some(pi_wake_alias) = snap.tasks.lookup(marrow.cyto_core.TaskId.new(23u64)) else { assert false; return }
+        assert pi_wake_alias.state is .WaitingTimer { wake_at_ms: 8000 }
+        let .Some(migrated_doc) = snap.documents.lookup(marrow.cyto_core.DocumentId.new(8u64)) else { assert false; return }
+        assert migrated_doc.kind == "legacy.doc" && migrated_doc.key == "k"
+        assert migrated.document_revisions(marrow.cyto_core.DocumentId.new(8u64))?.len() == 1u64
+
+        // Preserved sleepers are IMMEDIATELY visible through the wake/signal indexes.
+        let wakes_now = migrated.due_wakes(10_000, 10u64)?
+        assert wakes_now.len() == 4u64
+        assert wakes_now[0u64].task_id == marrow.cyto_core.TaskId.new(20u64)
+        assert wakes_now[0u64].wake_at_ms == 2000
+        assert wakes_now[1u64].task_id == marrow.cyto_core.TaskId.new(5u64)
+        assert wakes_now[1u64].wake_at_ms == 6000
+        assert wakes_now[2u64].task_id == marrow.cyto_core.TaskId.new(21u64)
+        assert wakes_now[2u64].wake_at_ms == 7000
+        assert wakes_now[3u64].task_id == marrow.cyto_core.TaskId.new(23u64)
+        assert wakes_now[3u64].wake_at_ms == 8000
+        let sig_now = migrated.signal_waiters("sig:seed")?
+        assert sig_now.len() == 1u64 && sig_now[0u64].task_id == marrow.cyto_core.TaskId.new(12u64)
+        let pi_sig_waiters = migrated.signal_waiters("app.answer:a")?
+        assert pi_sig_waiters.len() == 1u64 && pi_sig_waiters[0u64].task_id == marrow.cyto_core.TaskId.new(22u64)
+
+        // Migrated schema accepts current sleeping statuses and supports new commits.
+        let fence = migrated.acquire_lease("mig", 2000, 60_000)?
+        let r = migrated.commit_batches(
+            [[.Task { task: lsp_task(6u64, .WaitingSignal { signal_key: "sig:v1" }) }]],
+            fence, "mig", 2001, 60_000
+        )?
+        assert r is .Stored { stored: 1u64, .. }
+        assert migrated.signal_waiters("sig:v1")?.len() == 1u64
+
+        let raw2 = marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_ONLY)?
+        defer marrow.cyto_sqlite.Db.close(move raw2)
+        {
+            let st = raw2.prepare("SELECT status, kind, CASE WHEN parent_task_id IS NULL THEN 'null' ELSE 'set' END FROM tasks WHERE id = 5;")?
+            defer marrow.cyto_sqlite.Stmt.finalize(move st)
+            assert st.step()? == .Row
+            assert st.col_text(0)? == "waiting_timer"
+            assert st.col_text(1)? == "test.task"
+            assert st.col_text(2)? == "null"
+        }
+        {
+            let st = raw2.prepare("SELECT status FROM tasks WHERE id = 12;")?
+            defer marrow.cyto_sqlite.Stmt.finalize(move st)
+            assert st.step()? == .Row && st.col_text(0)? == "waiting_signal"
+        }
+        {
+            let st = raw2.prepare("SELECT status, kind, record FROM tasks WHERE id = 20;")?
+            defer marrow.cyto_sqlite.Stmt.finalize(move st)
+            assert st.step()? == .Row
+            assert st.col_text(0)? == "waiting_timer"
+            assert st.col_text(1)? == "test.task"
+            let .Ok(converted) = try std.json.decode<marrow.cyto_core.TaskRecord>(st.col_text(2)?) else { assert false; return }
+            assert converted.id == marrow.cyto_core.TaskId.new(20u64)
+            assert converted.state is .WaitingTimer { wake_at_ms: 2000 }
+        }
+        {
+            let st = raw2.prepare("SELECT id, kind, key_value FROM documents WHERE id = 8;")?
+            defer marrow.cyto_sqlite.Stmt.finalize(move st)
+            assert st.step()? == .Row
+            assert st.col_i64(0) == 8 && st.col_text(1)? == "legacy.doc" && st.col_text(2)? == "k"
+        }
+        {
+            let st = raw2.prepare("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'tasks';")?
+            defer marrow.cyto_sqlite.Stmt.finalize(move st)
+            assert st.step()? == .Row && st.col_i64(0) >= 5
+        }
+        {
+            let st = raw2.prepare("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'durable_wakes_due';")?
+            defer marrow.cyto_sqlite.Stmt.finalize(move st)
+            assert st.step()? == .Row && st.col_i64(0) == 1
+        }
+        {
+            let st = raw2.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'record_ids';")?
+            defer marrow.cyto_sqlite.Stmt.finalize(move st)
+            assert st.step()? == .Row && st.col_text(0)?.contains("'outbox'")
+        }
+        {
+            let st = raw2.prepare("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('durable_outbox', 'durable_leases', 'durable_wakes', 'durable_signal_waits');")?
+            defer marrow.cyto_sqlite.Stmt.finalize(move st)
+            assert st.step()? == .Row && st.col_i64(0) == 4
+        }
+        {
+            let st = raw2.prepare("SELECT next_id, next_seq FROM durable_metadata WHERE singleton = 1;")?
+            defer marrow.cyto_sqlite.Stmt.finalize(move st)
+            assert st.step()? == .Row && st.col_i64(0) == 77 && st.col_i64(1) == 10
+        }
+
+        // A reopened migrated store is zero-write/migration-free and keeps every row and index.
+        let .Ok(reopened) = try SqliteDurableStore.open_migrated(path, "", 3000) else { assert false; return }
+        defer SqliteDurableStore.close(move reopened)
+        assert reopened.schema_version()? == 3u32
+        assert reopened.tx_count() == 0u64
+        let snap2 = reopened.snapshot()?
+        assert snap2.tasks.lookup(marrow.cyto_core.TaskId.new(5u64)) is .Some(_)
+        assert snap2.tasks.lookup(marrow.cyto_core.TaskId.new(6u64)) is .Some(_)
+        assert snap2.documents.lookup(marrow.cyto_core.DocumentId.new(8u64)) is .Some(_)
+        assert reopened.due_wakes(10_000, 10u64)?.len() == 4u64
+        assert reopened.signal_waiters("sig:seed")?.len() == 1u64
+    }
+}
+
+test "real v1 Marrow DB migrates literal quoted keys without stripping surrounding quotes" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("cs_v1_lit_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let path = std.path.join(tmp.path(), "marrow_v1.db")
+
+        {
+            // Real Marrow v1 store: its own durable_schema version-row layout and plain-text keys.
+            let .Ok(seed) = try SqliteDurableStore.open(path, "", 1000) else { assert false; return }
+            defer SqliteDurableStore.close(move seed)
+            assert seed.schema_version()? == 1u32
+            let .Ok(fence) = try seed.acquire_lease("w", 1000, 60_000) else { assert false; return }
+            let r = seed.commit_batches(
+                [[.DocumentCreate {
+                    doc: marrow.cyto_core.DocumentRecord {
+                        id: marrow.cyto_core.DocumentId.new(5u64)
+                        kind: "\"literal.kind\""
+                        family: false
+                        key: "\"foo\""
+                        scope: .Session
+                        version: 1u32
+                        created_at: marrow.cyto_core.CommitSeq.new(1u64)
+                        retired_at: .None
+                        value_json: "{\"ok\":true}"
+                    }
+                    is_delta: false
+                    content_json: "{\"ok\":true}"
+                    history_latest: false
+                }]],
+                fence, "w", 1001, 60_000
+            )?
+            assert r is .Stored { stored: 1u64, .. }
+        }
+
+        let store = SqliteDurableStore.open(path, "", 2000)?
+        defer SqliteDurableStore.close(move store)
+        let report = store.migrate_schema(2000)?
+        assert report.initial_version == 1u32 && report.final_version == 3u32
+        assert report.strings_normalized == 0u64
+        let snap = store.snapshot()?
+        let .Some(doc) = snap.documents.lookup(marrow.cyto_core.DocumentId.new(5u64)) else { assert false; return }
+        assert doc.kind == "\"literal.kind\"" && doc.key == "\"foo\""
+
+        let raw = marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_ONLY)?
+        defer marrow.cyto_sqlite.Db.close(move raw)
+        {
+            let st = raw.prepare("SELECT kind, key_value FROM documents WHERE id = 5;")?
+            defer marrow.cyto_sqlite.Stmt.finalize(move st)
+            assert st.step()? == .Row
+            assert st.col_text(0)? == "\"literal.kind\""
+            assert st.col_text(1)? == "\"foo\""
+        }
+    }
+}
+
+test "current schema open is zero-write preserving literal quoted keys and migrate_schema honors close gate" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("cs_cur_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let path = std.path.join(tmp.path(), "current.db")
+
+        {
+            let .Ok(seed) = try SqliteDurableStore.open_migrated(path, "", 1000) else { assert false; return }
+            defer SqliteDurableStore.close(move seed)
+            let .Ok(fence) = try seed.acquire_lease("w", 1000, 60_000) else { assert false; return }
+            let r = seed.commit_batches(
+                [[.DocumentCreate {
+                    doc: marrow.cyto_core.DocumentRecord {
+                        id: marrow.cyto_core.DocumentId.new(5u64)
+                        kind: "\"literal.kind\""
+                        family: false
+                        key: "\"quoted\""
+                        scope: .Session
+                        version: 1u32
+                        created_at: marrow.cyto_core.CommitSeq.new(1u64)
+                        retired_at: .None
+                        value_json: "{\"ok\":true}"
+                    }
+                    is_delta: false
+                    content_json: "{\"ok\":true}"
+                    history_latest: false
+                }]],
+                fence, "w", 1001, 60_000
+            )?
+            assert r is .Stored { stored: 1u64, .. }
+        }
+
+        // Reopening an already-current schema must not rewrite literal quote-surrounded keys
+        // or run any write transaction.
+        let .Ok(reopened) = try SqliteDurableStore.open_migrated(path, "", 2000) else { assert false; return }
+        defer SqliteDurableStore.close(move reopened)
+        assert reopened.tx_count() == 0u64
+        let snap = reopened.snapshot()?
+        let .Some(doc) = snap.documents.lookup(marrow.cyto_core.DocumentId.new(5u64)) else { assert false; return }
+        assert doc.kind == "\"literal.kind\"" && doc.key == "\"quoted\""
+
+        let raw = marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_ONLY)?
+        defer marrow.cyto_sqlite.Db.close(move raw)
+        {
+            let st = raw.prepare("SELECT kind, key_value FROM documents WHERE id = 5;")?
+            defer marrow.cyto_sqlite.Stmt.finalize(move st)
+            assert st.step()? == .Row
+            assert st.col_text(0)? == "\"literal.kind\""
+            assert st.col_text(1)? == "\"quoted\""
+        }
+
+        // Close-gate ordering: migrate_schema must fail once request_close has run, even on current schema.
+        reopened.request_close()
+        match try reopened.migrate_schema(3000) {
+            .Err(.Io { msg }) => assert msg.contains("closed"),
+            _ => assert false
+        }
+    }
+}
+
+test "newer SQLite schema is refused on plain open and every read path close-gates" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+        let tmp = std.r#test.TempDir.with_prefix("cs_gc_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let future_path = std.path.join(tmp.path(), "future.db")
+        {
+            let s = SqliteDurableStore.open(future_path, "", 1000)?
+            SqliteDurableStore.close(move s)
+            let raw = marrow.cyto_sqlite.Db.open(future_path, marrow.cyto_sqlite.OPEN_READ_WRITE)?
+            defer marrow.cyto_sqlite.Db.close(move raw)
+            assert (try raw.exec("INSERT INTO durable_schema (version, applied_at_ms) VALUES (99, 1000);")).is_ok()
+        }
+        match try SqliteDurableStore.open(future_path, "", 2000) {
+            .Ok(s) => {
+                SqliteDurableStore.close(move s)
+                assert false
+                return
+            }
+            .Err(.Corruption { msg }) => assert msg.contains("newer than supported version"),
+            .Err(_) => assert false
+        }
+
+        let path = std.path.join(tmp.path(), "gate.db")
+        let .Ok(store) = try SqliteDurableStore.open(path, "", 1000) else { assert false; return }
+        defer SqliteDurableStore.close(move store)
+        let .Ok(fence) = try store.acquire_lease("g", 1000, 60_000) else { assert false; return }
+        let _ = store.commit_batches(
+            [[.Task { task: lsp_task(10u64, .WaitingTimer { wake_at_ms: 5000 }) }]],
+            fence, "g", 1001, 60_000
+        )?
+        store.request_close()
+        match try store.schema_version() {
+            .Err(.Io { msg }) => assert msg.contains("closed"),
+            _ => assert false
+        }
+        match try store.materialize_document(marrow.cyto_core.DocumentId.new(1u64), .None) {
+            .Err(.Io { msg }) => assert msg.contains("closed"),
+            _ => assert false
+        }
+        match try store.document_revisions(marrow.cyto_core.DocumentId.new(1u64)) {
+            .Err(.Io { msg }) => assert msg.contains("closed"),
+            _ => assert false
+        }
+        match try store.export_jsonl() {
+            .Err(.Io { msg }) => assert msg.contains("closed"),
+            _ => assert false
+        }
+        match try store.explain_query_plan("SELECT 1;", []) {
+            .Err(.Io { msg }) => assert msg.contains("closed"),
+            _ => assert false
+        }
+        match try store.table_count() {
+            .Err(.Io { msg }) => assert msg.contains("closed"),
+            _ => assert false
+        }
+        match try store.last_seq() {
+            .Err(.Io { msg }) => assert msg.contains("closed"),
+            _ => assert false
+        }
+        match try store.attach_batch_host() {
+            .Err(.Io { msg }) => assert msg.contains("closed"),
+            _ => assert false
+        }
+        match try store.get_entry(marrow.cyto_core.RecordId.new(10u64)) {
+            .Err(.Io { msg }) => assert msg.contains("closed"),
+            _ => assert false
+        }
+        match try store.commit_batches(
+            [[.Task { task: lsp_task(11u64, .Pending) }]],
+            fence, "g", 1002, 60_000
+        ) {
+            .Err(.Io { msg }) => assert msg.contains("released"),
+            _ => assert false
+        }
+    }
+}

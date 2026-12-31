@@ -117,20 +117,45 @@ priv fn contains_forbidden_json_escape(raw: str) -> bool {
 
 /// Normalizes a legacy v2 JSON-encoded indexed string to plain text, rejecting NUL bytes
 /// and lone surrogates cleanly. Returns `(normalized_value, was_changed)`.
-priv fn normalize_v2_indexed_string(kind: str, raw: str, allow_empty: bool) -> (str, bool) fails { StoreError } {
-    if raw.len() >= 2u64 && raw.byte(0u64) == 34u8 && raw.byte(raw.len() - 1u64) == 34u8 {
-        if contains_forbidden_json_escape(raw) {
-            fail .Corruption { msg: "forbidden NUL or lone surrogate in $kind during v3 migration" }
+///
+/// When `record_expected` is supplied from the enclosing record JSON, a quote-surrounded
+/// value is only decoded if it agrees with that field; otherwise it is a legitimate
+/// plain-text key that merely starts/ends with quote characters and is preserved verbatim.
+priv fn normalize_v2_indexed_string(
+    kind: str,
+    raw: str,
+    allow_empty: bool,
+    record_expected: Option<str>
+) -> (str, bool) fails { StoreError } {
+    let quoted = raw.len() >= 2u64 && raw.byte(0u64) == 34u8 && raw.byte(raw.len() - 1u64) == 34u8
+    if quoted {
+        let forbidden = contains_forbidden_json_escape(raw)
+        match try std.json.decode<str>(raw) {
+            .Ok(decoded) => {
+                let matches_record = match record_expected {
+                    .Some(expected) => decoded == expected,
+                    .None => true
+                }
+                if matches_record {
+                    if forbidden {
+                        fail .Corruption { msg: "forbidden NUL or lone surrogate in $kind during v3 migration" }
+                    }
+                    match try marrow.cyto_core.validate_identity(kind, decoded, allow_empty) {
+                        .Ok(()) => ()
+                        .Err(e) => fail .Corruption { msg: "invalid identity in $kind: $e" }
+                    }
+                    return (decoded, true)
+                }
+            }
+            .Err(e) => {
+                if record_expected is .None {
+                    if forbidden {
+                        fail .Corruption { msg: "forbidden NUL or lone surrogate in $kind during v3 migration" }
+                    }
+                    fail .Corruption { msg: "invalid JSON string in $kind during v3 migration: $e" }
+                }
+            }
         }
-        let decoded = match try std.json.decode<str>(raw) {
-            .Ok(s) => s
-            .Err(e) => fail .Corruption { msg: "invalid JSON string in $kind during v3 migration: $e" }
-        }
-        match try marrow.cyto_core.validate_identity(kind, decoded, allow_empty) {
-            .Ok(()) => ()
-            .Err(e) => fail .Corruption { msg: "invalid identity in $kind: $e" }
-        }
-        return (decoded, true)
     }
     match try marrow.cyto_core.validate_identity(kind, raw, allow_empty) {
         .Ok(()) => ()
@@ -161,8 +186,576 @@ pub fn SqliteDurableStore.schema_version(store: SqliteDurableStore) -> u32
     needs { marrow.cyto_sqlite.SqlSys }
     fails { StoreError }
 {
+    store.begin_admitted_read()?
+    defer store.end_admitted_read()
     std.sync.Mutex.with(store.inner) { mut st =>
         read_max_schema_version(st.db, st.schema)?
+    }
+}
+
+priv fn table_has_column(db: marrow.cyto_sqlite.Db, table: str, column: str) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { StoreError }
+{
+    let sel = prep_sql(db, "PRAGMA table_info(${table});")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move sel)
+    while step_stmt(sel)? == .Row {
+        if col_text(sel, 1)? == column {
+            return true
+        }
+    }
+    false
+}
+
+priv fn table_ddl(db: marrow.cyto_sqlite.Db, table: str) -> str
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { StoreError }
+{
+    let sel = prep_sql(db, "SELECT COALESCE(sql, '') FROM sqlite_master WHERE type = 'table' AND name = ?1;")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move sel)
+    bind_text(sel, 1, table)?
+    if step_stmt(sel)? == .Row {
+        col_text(sel, 0)?
+    } else {
+        ""
+    }
+}
+
+/// Converts the upstream Pi `durable_schema(singleton, version)` layout into this
+/// store's version-row layout while preserving the observed schema version.
+priv fn migrate_durable_schema_layout(db: marrow.cyto_sqlite.Db, s: SqliteSchema, now_ms: i64) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { StoreError }
+{
+    if !table_has_column(db, s.durable_schema, "singleton")? {
+        return
+    }
+    let current = read_max_schema_version(db, s)?
+    let rebuilt = "${s.durable_schema}_v1_layout"
+    exec_sql(db, "DROP TABLE IF EXISTS ${rebuilt};")?
+    exec_sql(
+        db,
+        "CREATE TABLE ${rebuilt} (
+            version INTEGER PRIMARY KEY,
+            applied_at_ms INTEGER NOT NULL
+        ) STRICT;"
+    )?
+    let v: u32 = 1u32
+    while v <= current {
+        let ins = prep_sql(db, "INSERT OR REPLACE INTO ${rebuilt} (version, applied_at_ms) VALUES (?1, ?2);")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move ins)
+        bind_i64(ins, 1, v.to_i64())?
+        bind_i64(ins, 2, now_ms)?
+        let _ = step_stmt(ins)?
+        v += 1u32
+    }
+    exec_sql(db, "DROP TABLE ${s.durable_schema};")?
+    exec_sql(db, "ALTER TABLE ${rebuilt} RENAME TO ${s.durable_schema};")?
+}
+
+priv fn jv_field(node: JsonVal, name: str) -> Option<JsonVal> {
+    match node {
+        .Obj { entries } => {
+            for i in 0u64..entries.len() {
+                let (k, v) = entries[i].clone()
+                if k == name {
+                    return .Some(v)
+                }
+            }
+        }
+        _ => ()
+    }
+    .None
+}
+
+priv fn jv_str(node: JsonVal, name: str) -> Option<str> {
+    match jv_field(node, name) {
+        .Some(.Str { v }) => .Some(v),
+        _ => .None
+    }
+}
+
+priv fn jv_i64(node: JsonVal, name: str) -> Option<i64> {
+    match jv_field(node, name) {
+        .Some(.Int { v }) => .Some(v),
+        _ => .None
+    }
+}
+
+priv fn jv_bool(node: JsonVal, name: str) -> Option<bool> {
+    match jv_field(node, name) {
+        .Some(.Bool { v }) => .Some(v),
+        _ => .None
+    }
+}
+
+priv fn jv_signal_key(node: JsonVal) -> Option<str> {
+    match node {
+        .Str { v } => if v.trim().is_empty() { .None } else { .Some(v.clone()) },
+        .Obj { .. } => {
+            let sig = jv_str(node, "signal")
+            let key = jv_str(node, "key")
+            match sig {
+                .Some(s) => match key {
+                    .Some(k) => .Some("$s:$k"),
+                    .None => .Some(s)
+                },
+                .None => key
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn jv_first_signal(node: JsonVal) -> Option<str> {
+    let direct: Option<JsonVal> = match jv_field(node, "signalKey") {
+        .Some(v) => .Some(v),
+        .None => match jv_field(node, "signal_key") {
+            .Some(v) => .Some(v),
+            .None => .None
+        }
+    }
+    match direct {
+        .Some(v) => match jv_signal_key(v) {
+            .Some(sk) => return .Some(sk),
+            .None => ()
+        },
+        .None => ()
+    }
+    let list: Option<JsonVal> = match jv_field(node, "signals") {
+        .Some(v) => .Some(v),
+        .None => jv_field(node, "signalKeys")
+    }
+    match list {
+        .Some(.Arr { items }) => {
+            for i in 0u64..items.len() {
+                match jv_signal_key(items[i]) {
+                    .Some(sk) => return .Some(sk),
+                    .None => ()
+                }
+            }
+        }
+        _ => ()
+    }
+    .None
+}
+
+priv fn jv_first_wake_ms(node: JsonVal) -> Option<i64> {
+    match jv_i64(node, "wakeAt") {
+        .Some(v) => return .Some(v),
+        .None => ()
+    }
+    match jv_i64(node, "wakeAtMs") {
+        .Some(v) => return .Some(v),
+        .None => ()
+    }
+    match jv_i64(node, "wake_at_ms") {
+        .Some(v) => return .Some(v),
+        .None => ()
+    }
+    match jv_i64(node, "until") {
+        .Some(v) => return .Some(v),
+        .None => ()
+    }
+    .None
+}
+
+priv fn pi_task_kind(kind: str, background: bool, deadline_ms: i64) -> marrow.cyto_core.TaskKind {
+    match kind {
+        "pi.generation" | "generation" => marrow.cyto_core.TaskKind.Generation {
+            model_id: ""
+            turn_index: 0u32
+            phase: .Preparing
+        }
+        "pi.tool" | "tool_call" | "tool" => marrow.cyto_core.TaskKind.ToolCall {
+            call_id: ""
+            tool_name: ""
+            replay: .Safe
+            cancel_grace_ms: 2000u64
+            phase: .PendingIntent
+        }
+        "pi.compaction" | "compaction" => marrow.cyto_core.TaskKind.Compaction {
+            target_entry_id: marrow.cyto_core.RecordId.new(0u64)
+            background
+        }
+        "pi.codemode.deadline" | "codemode_deadline" => marrow.cyto_core.TaskKind.CodemodeDeadline {
+            deadline_ms: deadline_ms.to_u64()
+        }
+        _ => marrow.cyto_core.TaskKind.Generation {
+            model_id: kind.clone()
+            turn_index: 0u32
+            phase: .Preparing
+        }
+    }
+}
+
+priv fn pi_task_outcome(outcome: Option<JsonVal>) -> marrow.cyto_core.TaskOutcome {
+    let .Some(v) = outcome else {
+        return .Completed { result_json: "null" }
+    }
+    let status = jv_str(v, "status") ?? ""
+    match status {
+        "failed" | "faulted" | "orphaned" => {
+            let err = match jv_field(v, "error") {
+                .Some(e) => jv_str(e, "message") ?? jv_str(v, "reason") ?? ""
+                .None => jv_str(v, "reason") ?? ""
+            }
+            .Failed { error: err }
+        }
+        "aborted" => .Aborted {
+            forced: jv_bool(v, "forced") ?? false
+            reason: jv_str(v, "reason") ?? ""
+        }
+        "interrupted" => .Interrupted {
+            reason: jv_str(v, "reason") ?? ""
+            synthetic_result_json: .None
+        }
+        _ => {
+            let result_json = match jv_field(v, "result") {
+                .Some(r) => encode_json_val(r),
+                .None => "null"
+            }
+            .Completed { result_json }
+        }
+    }
+}
+
+/// Decodes an upstream Pi v1/v2 task JSON record (camelCase fields, string `kind`,
+/// string-tagged `state.status`, optional `wakeAt`/`until`/`signals`) into Marrow's
+/// closed `TaskRecord` layout. Returns `(record, original_kind_string)`.
+priv fn decode_pi_task_migration(
+    raw: str,
+    tid_hint: i64,
+    cid_hint: i64,
+    status_hint: str,
+    now_ms: i64
+) -> Option<(marrow.cyto_core.TaskRecord, str)> {
+    let root = match try parse_json_val(raw) {
+        .Ok(v) => v,
+        .Err(_) => return .None
+    }
+    let state_node = match jv_field(root, "state") {
+        .Some(v) => v,
+        .None => return .None
+    }
+    let state_status_opt = jv_str(state_node, "status")
+    let has_camel = jv_field(root, "conversationId") is .Some(_)
+        || jv_field(root, "abortRequested") is .Some(_)
+    if !has_camel && state_status_opt is .None {
+        return .None
+    }
+    let state_status = state_status_opt ?? status_hint.clone()
+    let tid = jv_i64(root, "id") ?? tid_hint
+    let cid = jv_i64(root, "conversationId")
+        ?? jv_i64(root, "conversation_id")
+        ?? cid_hint
+    let parent_task_id: Option<marrow.cyto_core.TaskId> = match jv_i64(root, "parent_task_id") {
+        .Some(p) => .Some(marrow.cyto_core.TaskId.new(p.to_u64())),
+        .None => match jv_i64(root, "parentTaskId") {
+            .Some(p) => .Some(marrow.cyto_core.TaskId.new(p.to_u64())),
+            .None => .None
+        }
+    }
+    let background = jv_bool(root, "background") ?? false
+    let abort_requested = jv_bool(root, "abortRequested")
+        ?? jv_bool(root, "abort_requested")
+        ?? false
+    let wake: Option<i64> = match jv_first_wake_ms(state_node) {
+        .Some(v) => .Some(v),
+        .None => jv_first_wake_ms(root)
+    }
+    let signal: Option<str> = match jv_first_signal(state_node) {
+        .Some(sk) => .Some(sk),
+        .None => jv_first_signal(root)
+    }
+    let task_state: marrow.cyto_core.TaskState = match state_status {
+        "pending" => .Pending
+        "running" => .Running
+        "completing" => .Cancelling
+        "terminal" => .Terminal { outcome: pi_task_outcome(jv_field(state_node, "outcome")) }
+        "waiting" | "sleeping" => {
+            match signal {
+                .Some(sk) => match wake {
+                    .Some(w) => .WaitingTimer { wake_at_ms: w },
+                    .None => .WaitingSignal { signal_key: sk }
+                },
+                .None => .WaitingTimer { wake_at_ms: wake ?? now_ms }
+            }
+        }
+        _ => if status_hint == "waiting" || status_hint == "sleeping" || status_hint == "waiting_timer" {
+            .WaitingTimer { wake_at_ms: wake ?? now_ms }
+        } else if status_hint == "waiting_signal" {
+            .WaitingSignal { signal_key: signal ?? "" }
+        } else if status_hint == "cancelling" || status_hint == "completing" {
+            .Cancelling
+        } else if status_hint == "terminal" {
+            .Terminal { outcome: .Completed { result_json: "null" } }
+        } else if status_hint == "running" {
+            .Running
+        } else {
+            .Pending
+        }
+    }
+    let kind_str = jv_str(root, "kind") ?? ""
+    let kind = pi_task_kind(kind_str.clone(), background, wake ?? 0)
+    let created = jv_i64(root, "createdAt")
+        ?? jv_i64(root, "created_at_ms")
+        ?? now_ms
+    let updated = jv_i64(root, "updatedAt")
+        ?? jv_i64(root, "updated_at_ms")
+        ?? jv_i64(root, "endedAt")
+        ?? created
+    .Some((marrow.cyto_core.TaskRecord {
+        id: marrow.cyto_core.TaskId.new(tid.to_u64())
+        conversation_id: marrow.cyto_core.ConversationId.new(cid.to_u64())
+        parent_task_id
+        kind
+        state: task_state
+        abort_requested
+        background
+        attempt: 1u32
+        max_attempts: 1u32
+        created_at_ms: created
+        updated_at_ms: updated
+    }, kind_str))
+}
+
+/// Upgrades a legacy v1 (or upstream Pi) layout in place to the complete strict schema
+/// required by this store, rebuilding indexed tables and backfilling wake/signal indexes
+/// from persisted sleeping tasks so timers are immediately visible after migration.
+priv fn ensure_legacy_schema_layout(db: marrow.cyto_sqlite.Db, s: SqliteSchema, now_ms: i64) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { StoreError }
+{
+    let p = s.prefix
+    migrate_durable_schema_layout(db, s.clone(), now_ms)?
+
+    // Upstream Pi v1 stores durable_metadata.next_id as TEXT; this store requires native INTEGER.
+    let meta_ddl = table_ddl(db, s.durable_metadata)?
+    if meta_ddl.contains("next_id TEXT") {
+        let rebuilt = "${s.durable_metadata}_v1_rebuild"
+        exec_sql(db, "DROP TABLE IF EXISTS ${rebuilt};")?
+        exec_sql(
+            db,
+            "CREATE TABLE ${rebuilt} (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                next_id INTEGER NOT NULL,
+                next_seq INTEGER NOT NULL
+            ) STRICT;"
+        )?
+        exec_sql(
+            db,
+            "INSERT OR IGNORE INTO ${rebuilt} (singleton, next_id, next_seq)
+             SELECT singleton, CAST(next_id AS INTEGER), CAST(next_seq AS INTEGER)
+             FROM ${s.durable_metadata};"
+        )?
+        exec_sql(db, "DROP TABLE ${s.durable_metadata};")?
+        exec_sql(db, "ALTER TABLE ${rebuilt} RENAME TO ${s.durable_metadata};")?
+    }
+
+    // Extension tables absent from upstream Pi v1 SQLite storage.
+    exec_sql(
+        db,
+        "CREATE TABLE IF NOT EXISTS ${s.durable_leases} (
+            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+            fence_token INTEGER NOT NULL,
+            owner_id TEXT NOT NULL,
+            acquired_at_ms INTEGER NOT NULL,
+            heartbeat_at_ms INTEGER NOT NULL,
+            expires_at_ms INTEGER NOT NULL
+        ) STRICT;"
+    )?
+    exec_sql(
+        db,
+        "CREATE TABLE IF NOT EXISTS ${s.durable_wakes} (
+            wake_at_ms INTEGER NOT NULL,
+            task_id INTEGER PRIMARY KEY,
+            conversation_id INTEGER NOT NULL
+        ) STRICT;"
+    )?
+    exec_sql(
+        db,
+        "CREATE TABLE IF NOT EXISTS ${s.durable_signal_waits} (
+            signal_key TEXT NOT NULL,
+            task_id INTEGER NOT NULL,
+            conversation_id INTEGER NOT NULL,
+            PRIMARY KEY (signal_key, task_id)
+        ) STRICT;"
+    )?
+    exec_sql(
+        db,
+        "CREATE TABLE IF NOT EXISTS ${s.durable_outbox} (
+            id INTEGER PRIMARY KEY,
+            kind TEXT NOT NULL,
+            conversation_id INTEGER NOT NULL,
+            payload TEXT NOT NULL CHECK (json_valid(payload)),
+            created_at_ms INTEGER NOT NULL,
+            delivered_at_ms INTEGER
+        ) STRICT;"
+    )?
+
+    // Upstream Pi v1 record_ids CHECK excludes 'outbox'.
+    let rid_ddl = table_ddl(db, s.record_ids)?
+    if !rid_ddl.contains("'outbox'") {
+        let rebuilt = "${s.record_ids}_v1_rebuild"
+        exec_sql(db, "DROP TABLE IF EXISTS ${rebuilt};")?
+        exec_sql(
+            db,
+            "CREATE TABLE ${rebuilt} (
+                id INTEGER PRIMARY KEY,
+                record_type TEXT NOT NULL CHECK (record_type IN ('conversation', 'entry', 'task', 'submission', 'document', 'outbox'))
+            ) STRICT;"
+        )?
+        exec_sql(db, "INSERT INTO ${rebuilt} (id, record_type) SELECT id, record_type FROM ${s.record_ids};")?
+        exec_sql(db, "DROP TABLE ${s.record_ids};")?
+        exec_sql(db, "ALTER TABLE ${rebuilt} RENAME TO ${s.record_ids};")?
+    }
+
+    if !table_has_column(db, s.conversations, "run_epoch")? {
+        exec_sql(db, "ALTER TABLE ${s.conversations} ADD COLUMN run_epoch INTEGER NOT NULL DEFAULT 0;")?
+    }
+    if !table_has_column(db, s.submissions, "run_epoch")? {
+        exec_sql(db, "ALTER TABLE ${s.submissions} ADD COLUMN run_epoch INTEGER NOT NULL DEFAULT 0;")?
+    }
+    let had_parent = table_has_column(db, s.tasks, "parent_task_id")?
+    if !had_parent {
+        exec_sql(db, "ALTER TABLE ${s.tasks} ADD COLUMN parent_task_id INTEGER;")?
+    }
+    let task_ddl = table_ddl(db, s.tasks)?
+    if !task_ddl.contains("waiting_timer") || !task_ddl.contains("waiting_signal") {
+        let rebuilt = "${s.tasks}_v1_rebuild"
+        let parent_expr = if had_parent { "parent_task_id" } else { "NULL" }
+        exec_sql(db, "DROP TABLE IF EXISTS ${rebuilt};")?
+        exec_sql(
+            db,
+            "CREATE TABLE ${rebuilt} (
+                id INTEGER PRIMARY KEY,
+                conversation_id INTEGER NOT NULL,
+                parent_task_id INTEGER,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'waiting_timer', 'waiting_signal', 'cancelling', 'terminal')),
+                abort_requested INTEGER NOT NULL CHECK (abort_requested IN (0, 1)),
+                background INTEGER NOT NULL CHECK (background IN (0, 1)),
+                record TEXT NOT NULL CHECK (json_valid(record))
+            ) STRICT;"
+        )?
+        exec_sql(
+            db,
+            "INSERT INTO ${rebuilt} (id, conversation_id, parent_task_id, kind, status, abort_requested, background, record)
+             SELECT id, conversation_id, ${parent_expr}, kind,
+                    CASE status
+                        WHEN 'waiting' THEN 'waiting_timer'
+                        WHEN 'sleeping' THEN 'waiting_timer'
+                        WHEN 'completing' THEN 'cancelling'
+                        ELSE status
+                    END,
+                    abort_requested, background, record
+             FROM ${s.tasks};"
+        )?
+        exec_sql(db, "DROP TABLE ${s.tasks};")?
+        exec_sql(db, "ALTER TABLE ${rebuilt} RENAME TO ${s.tasks};")?
+    }
+
+    exec_sql(db, "CREATE INDEX IF NOT EXISTS ${p}conversations_by_owner_conv ON ${s.conversations} (owner_conversation_id, id);")?
+    exec_sql(db, "CREATE INDEX IF NOT EXISTS ${p}conversations_by_owner_task ON ${s.conversations} (owner_task_id, id);")?
+    exec_sql(db, "CREATE INDEX IF NOT EXISTS ${p}entries_by_conversation ON ${s.entries} (conversation_id, id DESC);")?
+    exec_sql(db, "CREATE INDEX IF NOT EXISTS ${p}entry_heads_by_conversation ON ${s.entries} (conversation_id, id DESC) WHERE head IS NOT NULL;")?
+    exec_sql(db, "CREATE INDEX IF NOT EXISTS ${p}tasks_by_status ON ${s.tasks} (status, id);")?
+    exec_sql(db, "CREATE INDEX IF NOT EXISTS ${p}tasks_by_conversation ON ${s.tasks} (conversation_id, id);")?
+    exec_sql(db, "CREATE INDEX IF NOT EXISTS ${p}tasks_by_parent ON ${s.tasks} (parent_task_id, id);")?
+    exec_sql(db, "CREATE INDEX IF NOT EXISTS ${p}tasks_by_kind ON ${s.tasks} (kind, id);")?
+    exec_sql(db, "CREATE INDEX IF NOT EXISTS ${p}tasks_by_abort_requested ON ${s.tasks} (abort_requested, id);")?
+    exec_sql(db, "CREATE INDEX IF NOT EXISTS ${p}tasks_by_background ON ${s.tasks} (background, id);")?
+    exec_sql(db, "CREATE INDEX IF NOT EXISTS ${p}submissions_by_request ON ${s.submissions} (conversation_id, request_id);")?
+    exec_sql(db, "CREATE INDEX IF NOT EXISTS ${p}submissions_by_conversation ON ${s.submissions} (conversation_id, id);")?
+    exec_sql(db, "CREATE INDEX IF NOT EXISTS ${p}submissions_by_status ON ${s.submissions} (status, id);")?
+    exec_sql(db, "CREATE INDEX IF NOT EXISTS ${p}documents_by_address ON ${s.documents} (kind, scope_kind, owner_id, family, key_value, created_at DESC, retired_at);")?
+    exec_sql(db, "CREATE INDEX IF NOT EXISTS ${p}documents_by_scope ON ${s.documents} (scope_kind, owner_id, id);")?
+    exec_sql(db, "CREATE INDEX IF NOT EXISTS ${p}documents_by_scope_kind ON ${s.documents} (scope_kind, owner_id, kind, id);")?
+    exec_sql(db, "CREATE INDEX IF NOT EXISTS ${p}document_revisions_by_kind ON ${s.document_revisions} (document_id, kind, seq DESC);")?
+    exec_sql(db, "CREATE INDEX IF NOT EXISTS ${p}durable_wakes_due ON ${s.durable_wakes} (wake_at_ms ASC, task_id ASC);")?
+    exec_sql(db, "CREATE INDEX IF NOT EXISTS ${p}durable_signal_waits_task ON ${s.durable_signal_waits} (task_id);")?
+    exec_sql(db, "CREATE INDEX IF NOT EXISTS ${p}durable_outbox_pending ON ${s.durable_outbox} (id ASC) WHERE delivered_at_ms IS NULL;")?
+
+    // Rebuild wake/signal indexes from persisted tasks, reconciling status vocabulary too.
+    exec_sql(db, "DELETE FROM ${s.durable_wakes};")?
+    exec_sql(db, "DELETE FROM ${s.durable_signal_waits};")?
+    let task_rows: Vec<(i64, i64, str, str)> = []
+    {
+        let sel = prep_sql(db, "SELECT id, conversation_id, status, record FROM ${s.tasks};")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move sel)
+        while step_stmt(sel)? == .Row {
+            task_rows.push((sel.col_i64(0), sel.col_i64(1), col_text(sel, 2)?, col_text(sel, 3)?))
+        }
+    }
+    for i in 0u64..task_rows.len() {
+        let (tid, cid, status, raw) = task_rows[i].clone()
+        let converted_kind: Option<str> = .None
+        let decoded: Option<marrow.cyto_core.TaskRecord> = match try std.json.decode<marrow.cyto_core.TaskRecord>(raw.clone()) {
+            .Ok(task) => .Some(task),
+            .Err(_) => match decode_pi_task_migration(raw, tid, cid, status, now_ms) {
+                .Some((task, orig_kind)) => {
+                    converted_kind = .Some(orig_kind)
+                    .Some(task)
+                }
+                .None => .None
+            }
+        }
+        let .Some(task) = decoded else { continue }
+        let expected = task.state.status_str()
+        match converted_kind {
+            .Some(orig_kind) => {
+                let kind_column = if orig_kind.trim().is_empty() { task.kind.kind_name() } else { orig_kind }
+                let upd = prep_sql(
+                    db,
+                    "UPDATE ${s.tasks} SET kind = ?1, status = ?2, abort_requested = ?3, background = ?4, parent_task_id = ?5, record = ?6 WHERE id = ?7;"
+                )?
+                defer marrow.cyto_sqlite.Stmt.finalize(move upd)
+                bind_text(upd, 1, kind_column)?
+                bind_text(upd, 2, expected)?
+                bind_i64(upd, 3, if task.abort_requested { 1i64 } else { 0i64 })?
+                bind_i64(upd, 4, if task.background { 1i64 } else { 0i64 })?
+                match task.parent_task_id {
+                    .Some(pt) => bind_i64(upd, 5, pt.raw.to_i64())?
+                    .None => bind_null(upd, 5)?
+                }
+                bind_text(upd, 6, std.json.encode(task))?
+                bind_i64(upd, 7, tid)?
+                let _ = step_stmt(upd)?
+            }
+            .None => if expected != status {
+                let upd = prep_sql(db, "UPDATE ${s.tasks} SET status = ?1 WHERE id = ?2;")?
+                defer marrow.cyto_sqlite.Stmt.finalize(move upd)
+                bind_text(upd, 1, expected)?
+                bind_i64(upd, 2, tid)?
+                let _ = step_stmt(upd)?
+            }
+        }
+        match task.state {
+            .WaitingTimer { wake_at_ms } => {
+                let ins = prep_sql(
+                    db,
+                    "INSERT OR REPLACE INTO ${s.durable_wakes} (wake_at_ms, task_id, conversation_id) VALUES (?1, ?2, ?3);"
+                )?
+                defer marrow.cyto_sqlite.Stmt.finalize(move ins)
+                bind_i64(ins, 1, wake_at_ms)?
+                bind_i64(ins, 2, tid)?
+                bind_i64(ins, 3, cid)?
+                let _ = step_stmt(ins)?
+            }
+            .WaitingSignal { signal_key } => {
+                let ins = prep_sql(
+                    db,
+                    "INSERT OR REPLACE INTO ${s.durable_signal_waits} (signal_key, task_id, conversation_id) VALUES (?1, ?2, ?3);"
+                )?
+                defer marrow.cyto_sqlite.Stmt.finalize(move ins)
+                bind_text(ins, 1, signal_key)?
+                bind_i64(ins, 2, tid)?
+                bind_i64(ins, 3, cid)?
+                let _ = step_stmt(ins)?
+            }
+            _ => ()
+        }
     }
 }
 
@@ -172,29 +765,56 @@ pub fn SqliteDurableStore.migrate_schema(store: SqliteDurableStore, now_ms: i64)
     needs { marrow.cyto_sqlite.SqlSys }
     fails { StoreError }
 {
+    // Close-gate check happens BEFORE reading schema_version so a closed store can
+    // never report a successful migration (including the already-current fast path).
+    let pre_ver = store.schema_version()?
+    if pre_ver > CURRENT_SCHEMA_VERSION {
+        fail .Corruption { msg: "database schema version $pre_ver is newer than supported version $CURRENT_SCHEMA_VERSION" }
+    }
+    if pre_ver == CURRENT_SCHEMA_VERSION {
+        return MigrationReport {
+            initial_version: pre_ver
+            final_version: CURRENT_SCHEMA_VERSION
+            migrations_applied: 0u32
+            strings_normalized: 0u64
+        }
+    }
+
+    begin_admitted_write(store.close_gate)?
+    defer end_admitted_write(store.close_gate)
     std.sync.Mutex.with(store.inner) { mut st =>
+        assert_not_stopped(st.stopped, st.stopped_reason)?
         let db = st.db
         let s = st.schema.clone()
-        let p = s.prefix
 
         exec_sql(db, "BEGIN IMMEDIATE;")?
         errdefer db.rollback()
 
-        let initial_ver = read_max_schema_version(db, s)?
+        let initial_ver = read_max_schema_version(db, s.clone())?
         if initial_ver > CURRENT_SCHEMA_VERSION {
             fail .Corruption { msg: "database schema version $initial_ver is newer than supported version $CURRENT_SCHEMA_VERSION" }
+        }
+        if initial_ver == CURRENT_SCHEMA_VERSION {
+            exec_sql(db, "COMMIT;")?
+            return MigrationReport {
+                initial_version: initial_ver
+                final_version: initial_ver
+                migrations_applied: 0u32
+                strings_normalized: 0u64
+            }
         }
 
         let cur_ver = initial_ver
         let applied: u32 = 0u32
         let normalized: u64 = 0u64
 
-        // v1 -> v2: ensure sleeping task indexes & wake/signal tables exist cleanly under prefix.
+        // Upgrade legacy v1/v2 layouts in place (missing wake/signal/outbox/lease tables,
+        // upstream Pi durable_schema/durable_metadata/record_ids shapes, legacy
+        // run_epoch / parent_task_id columns, legacy task status CHECK), then recreate
+        // every index under the store prefix without losing any rows.
+        ensure_legacy_schema_layout(db, s.clone(), now_ms)?
+
         if cur_ver < 2u32 {
-            exec_sql(db, "CREATE INDEX IF NOT EXISTS ${p}tasks_by_status ON ${s.tasks} (status, id);")?
-            exec_sql(db, "CREATE INDEX IF NOT EXISTS ${p}tasks_by_parent ON ${s.tasks} (parent_task_id, id);")?
-            exec_sql(db, "CREATE INDEX IF NOT EXISTS ${p}durable_wakes_due ON ${s.durable_wakes} (wake_at_ms ASC, task_id ASC);")?
-            exec_sql(db, "CREATE INDEX IF NOT EXISTS ${p}durable_signal_waits_task ON ${s.durable_signal_waits} (task_id);")?
             {
                 let ins = prep_sql(db, "INSERT OR REPLACE INTO ${s.durable_schema} (version, applied_at_ms) VALUES (2, ?1);")?
                 defer marrow.cyto_sqlite.Stmt.finalize(move ins)
@@ -208,15 +828,23 @@ pub fn SqliteDurableStore.migrate_schema(store: SqliteDurableStore, now_ms: i64)
         // v2 -> v3: normalize JSON-encoded indexed strings (tasks.kind, submissions.request_id,
         // documents.kind, documents.key_value) to plain text, rejecting NUL / lone surrogates atomically.
         if cur_ver < 3u32 {
-            // 1. tasks.kind
+            // 1. tasks.kind (only decode when it agrees with the record's own kind)
             let task_updates: Vec<(i64, str)> = []
             {
-                let sel = prep_sql(db, "SELECT id, kind FROM ${s.tasks};")?
+                let sel = prep_sql(db, "SELECT id, kind, record FROM ${s.tasks};")?
                 defer marrow.cyto_sqlite.Stmt.finalize(move sel)
                 while step_stmt(sel)? == .Row {
                     let tid = sel.col_i64(0)
                     let raw = col_text(sel, 1)?
-                    let (plain, changed) = normalize_v2_indexed_string("task.kind", raw, false)?
+                    let raw_rec = col_text(sel, 2)?
+                    let expected_kind: Option<str> = match try std.json.decode<marrow.cyto_core.TaskRecord>(raw_rec.clone()) {
+                        .Ok(_) => .None
+                        .Err(_) => match try parse_json_val(raw_rec) {
+                            .Ok(v) => jv_str(v, "kind"),
+                            .Err(_) => .None
+                        }
+                    }
+                    let (plain, changed) = normalize_v2_indexed_string("task.kind", raw, false, expected_kind)?
                     if changed {
                         task_updates.push((tid, plain))
                     }
@@ -232,15 +860,23 @@ pub fn SqliteDurableStore.migrate_schema(store: SqliteDurableStore, now_ms: i64)
                 normalized += 1u64
             }
 
-            // 2. submissions.request_id (nullable)
+            // 2. submissions.request_id (nullable; only decode when it agrees with the record)
             let sub_updates: Vec<(i64, str)> = []
             {
-                let sel = prep_sql(db, "SELECT id, request_id FROM ${s.submissions} WHERE request_id IS NOT NULL;")?
+                let sel = prep_sql(db, "SELECT id, request_id, record FROM ${s.submissions} WHERE request_id IS NOT NULL;")?
                 defer marrow.cyto_sqlite.Stmt.finalize(move sel)
                 while step_stmt(sel)? == .Row {
                     let sid = sel.col_i64(0)
                     let raw = col_text(sel, 1)?
-                    let (plain, changed) = normalize_v2_indexed_string("submission.request_id", raw, false)?
+                    let raw_rec = col_text(sel, 2)?
+                    let expected_req: Option<str> = match try std.json.decode<marrow.cyto_core.SubmissionRecord>(raw_rec) {
+                        .Ok(rec) => match rec.request_id {
+                            .Some(rid) => .Some(rid),
+                            .None => .None
+                        }
+                        .Err(_) => .None
+                    }
+                    let (plain, changed) = normalize_v2_indexed_string("submission.request_id", raw, false, expected_req)?
                     if changed {
                         sub_updates.push((sid, plain))
                     }
@@ -256,29 +892,56 @@ pub fn SqliteDurableStore.migrate_schema(store: SqliteDurableStore, now_ms: i64)
                 normalized += 1u64
             }
 
-            // 3. documents.kind & documents.key_value
-            let doc_updates: Vec<(i64, str, str)> = []
+            // 3. documents.kind & documents.key_value (skip durable memo docs whose keys are literal)
+            let doc_updates: Vec<(i64, str, str, str)> = []
             {
-                let sel = prep_sql(db, "SELECT id, kind, key_value FROM ${s.documents};")?
+                let sel = prep_sql(db, "SELECT id, kind, key_value, record FROM ${s.documents};")?
                 defer marrow.cyto_sqlite.Stmt.finalize(move sel)
                 while step_stmt(sel)? == .Row {
                     let did = sel.col_i64(0)
                     let raw_kind = col_text(sel, 1)?
                     let raw_key = col_text(sel, 2)?
-                    let (plain_kind, ch_k) = normalize_v2_indexed_string("document.kind", raw_kind, false)?
-                    let (plain_key, ch_v) = normalize_v2_indexed_string("document.key", raw_key, true)?
+                    let raw_rec = col_text(sel, 3)?
+                    if raw_kind == MEMO_DOC_KIND { continue }
+                    let expected_kind: Option<str> = .None
+                    let expected_key: Option<str> = .None
+                    match try std.json.decode<marrow.cyto_core.DocumentRecord>(raw_rec.clone()) {
+                        .Ok(r) => {
+                            expected_kind = .Some(r.kind.clone())
+                            expected_key = .Some(r.key.clone())
+                        }
+                        .Err(_) => ()
+                    }
+                    let (plain_kind, ch_k) = normalize_v2_indexed_string("document.kind", raw_kind, false, expected_kind)?
+                    let (plain_key, ch_v) = normalize_v2_indexed_string("document.key", raw_key, true, expected_key)?
                     if ch_k || ch_v {
-                        doc_updates.push((did, plain_kind, plain_key))
+                        let decoded = match try std.json.decode<marrow.cyto_core.DocumentRecord>(raw_rec) {
+                            .Ok(r) => r
+                            .Err(e) => fail .Corruption { msg: "document $did cannot be migrated: $e" }
+                        }
+                        let updated = marrow.cyto_core.DocumentRecord {
+                            id: decoded.id
+                            kind: plain_kind.clone()
+                            family: decoded.family
+                            key: plain_key.clone()
+                            scope: decoded.scope
+                            version: decoded.version
+                            created_at: decoded.created_at
+                            retired_at: decoded.retired_at
+                            value_json: decoded.value_json
+                        }
+                        doc_updates.push((did, plain_kind, plain_key, std.json.encode(updated)))
                     }
                 }
             }
             for i in 0..doc_updates.len() {
-                let (did, pk, pv) = doc_updates[i].clone()
-                let upd = prep_sql(db, "UPDATE ${s.documents} SET kind = ?1, key_value = ?2 WHERE id = ?3;")?
+                let (did, pk, pv, prec) = doc_updates[i].clone()
+                let upd = prep_sql(db, "UPDATE ${s.documents} SET kind = ?1, key_value = ?2, record = ?3 WHERE id = ?4;")?
                 defer marrow.cyto_sqlite.Stmt.finalize(move upd)
                 bind_text(upd, 1, pk)?
                 bind_text(upd, 2, pv)?
-                bind_i64(upd, 3, did)?
+                bind_text(upd, 3, prec)?
+                bind_i64(upd, 4, did)?
                 let _ = step_stmt(upd)?
                 normalized += 1u64
             }
@@ -311,13 +974,6 @@ pub fn SqliteDurableStore.open_migrated(path: str, prefix: str, now_ms: i64) -> 
 {
     let store = SqliteDurableStore.open(path, prefix, now_ms)?
     match try store.migrate_schema(now_ms) {
-        .Ok(_) => ()
-        .Err(e) => {
-            SqliteDurableStore.close(move store)
-            fail e
-        }
-    }
-    match try store.migrate_legacy_document_addresses() {
         .Ok(_) => move store
         .Err(e) => {
             SqliteDurableStore.close(move store)
@@ -732,6 +1388,8 @@ pub fn SqliteDurableStore.document_revisions(
     needs { marrow.cyto_sqlite.SqlSys }
     fails { StoreError }
 {
+    store.begin_admitted_read()?
+    defer store.end_admitted_read()
     std.sync.Mutex.with(store.inner) { mut st =>
         let db = st.db
         let s = st.schema.clone()
@@ -840,6 +1498,8 @@ pub fn SqliteDurableStore.export_jsonl(store: SqliteDurableStore) -> str
     needs { marrow.cyto_sqlite.SqlSys }
     fails { StoreError }
 {
+    store.begin_admitted_read()?
+    defer store.end_admitted_read()
     std.sync.Mutex.with(store.inner) { mut st =>
         let db = st.db
         let s = st.schema.clone()
@@ -946,17 +1606,16 @@ pub fn SqliteDurableStore.export_jsonl(store: SqliteDurableStore) -> str
         }
 
         {
-            let sel = prep_sql(db, "SELECT id, kind, conversation_id, payload, created_at_ms, delivered_at_ms FROM ${s.durable_outbox} ORDER BY id ASC;")?
+            let sel = prep_sql(db, "SELECT id, kind, conversation_id, payload, created_at_ms, COALESCE(delivered_at_ms, -1) FROM ${s.durable_outbox} ORDER BY id ASC;")?
             defer marrow.cyto_sqlite.Stmt.finalize(move sel)
             while step_stmt(sel)? == .Row {
                 let kind_str = col_text(sel, 1)?
-                // Check if delivered_at_ms is non-null by reading via a separate query or SQLite NULL check.
                 let oid = marrow.cyto_core.OutboxId.new(sel.col_i64(0).to_u64())
                 let cid = marrow.cyto_core.ConversationId.new(sel.col_i64(2).to_u64())
                 let payload = col_text(sel, 3)?
                 let created = sel.col_i64(4)
                 let deliv_raw = sel.col_i64(5)
-                let delivered: Option<i64> = if deliv_raw > 0 { .Some(deliv_raw) } else { .None }
+                let delivered: Option<i64> = if deliv_raw >= 0 { .Some(deliv_raw) } else { .None }
                 let ev = marrow.cyto_core.OutboxEvent {
                     id: oid
                     kind: parse_outbox_kind(kind_str)
@@ -1020,6 +1679,12 @@ pub fn SqliteDurableStore.migrate_legacy_document_addresses(store: SqliteDurable
     needs { marrow.cyto_sqlite.SqlSys }
     fails { StoreError }
 {
+    // Only legacy schemas used JSON-encoded indexed strings; current-schema keys are
+    // plain text and may legitimately start/end with quote characters.
+    let schema_ver = store.schema_version()?
+    if schema_ver >= CURRENT_SCHEMA_VERSION {
+        return 0u64
+    }
     begin_admitted_write(store.close_gate)?
     defer end_admitted_write(store.close_gate)
     std.sync.Mutex.with(store.inner) { mut st =>
@@ -1047,8 +1712,17 @@ pub fn SqliteDurableStore.migrate_legacy_document_addresses(store: SqliteDurable
         for i in 0u64..rows.len() {
             let (id, raw_kind, raw_key, raw_rec) = rows[i].clone()
             if raw_kind == MEMO_DOC_KIND { continue }
-            let (norm_kind, kind_changed) = normalize_v2_indexed_string("document.kind", raw_kind, false)?
-            let (norm_key, key_changed) = normalize_v2_indexed_string("document.key", raw_key, true)?
+            let expected_kind: Option<str> = .None
+            let expected_key: Option<str> = .None
+            match try std.json.decode<marrow.cyto_core.DocumentRecord>(raw_rec.clone()) {
+                .Ok(r) => {
+                    expected_kind = .Some(r.kind.clone())
+                    expected_key = .Some(r.key.clone())
+                }
+                .Err(_) => ()
+            }
+            let (norm_kind, kind_changed) = normalize_v2_indexed_string("document.kind", raw_kind, false, expected_kind)?
+            let (norm_key, key_changed) = normalize_v2_indexed_string("document.key", raw_key, true, expected_key)?
             if kind_changed || key_changed {
                 let decoded = match try std.json.decode<marrow.cyto_core.DocumentRecord>(raw_rec) {
                     .Ok(r) => r

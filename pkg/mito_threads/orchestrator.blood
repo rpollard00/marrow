@@ -337,11 +337,12 @@ pub fn ThreadOrchestrator.launch_thread(
         created_at_ms: now,
         updated_at_ms: now,
     }
-    match try orch.store.commit_launch_thread(rec.clone(), req.initial_prompt.clone(), now) {
+    let worktree_owned = created_wt_branch.is_some()
+    match try orch.store.commit_launch_thread(rec.clone(), req.initial_prompt.clone(), now, worktree_owned) {
         .Ok(()) => ()
         .Err(e) => {
             if created_wt_branch is .Some(br) {
-                cleanup_failed_worktree(req.workspace_dir, actual_workspace, br, true)
+                let _ = cleanup_failed_worktree(req.workspace_dir, actual_workspace, br, true)
             }
             fail e
         }
@@ -516,11 +517,12 @@ pub fn ThreadOrchestrator.delegate_task(
         created_at_ms: now,
         updated_at_ms: now,
     }
-    match try orch.store.commit_delegate_task(child_rec, task_rec.clone(), req.parent_thread_id.clone(), req.prompt, now) {
+    let worktree_owned = created_wt_branch.is_some()
+    match try orch.store.commit_delegate_task(child_rec, task_rec.clone(), req.parent_thread_id.clone(), req.prompt, now, worktree_owned) {
         .Ok(()) => ()
         .Err(e) => {
             if created_wt_branch is .Some(br) {
-                cleanup_failed_worktree(base_ws, child_ws, br, true)
+                let _ = cleanup_failed_worktree(base_ws, child_ws, br, true)
             }
             fail e
         }
@@ -675,82 +677,31 @@ pub fn ThreadOrchestrator.send_message(
     }
 
     let now = now_unix_ms()
-    let effective_mode: SendMode = match req.mode {
-        .Auto => {
-            if thread.status == .Running {
-                .Steer
-            } else if thread.status == .Queued || thread.status == .Preparing || thread.status == .Starting || thread.status == .WaitingForChildren {
-                .Queue
-            } else {
-                .Auto
-            }
-        }
-        other => other
-    }
-
-    let next_status: ThreadStatus = match effective_mode {
-        .Auto => .Running
-        .Steer => if thread.status == .Running { .Running } else { .Running }
-        .Queue => if thread.status == .Idle || thread.status == .Completed { .Queued } else { thread.status }
-        .Restart => .Running
-    }
-
     let sender_str: Option<str> = match req.sender_thread_id {
         .Some(sid) => .Some(sid.raw.clone())
         .None => .None
     }
-
-    let existing_mailbox: Option<MailboxMessage> = if req.client_request_id is .Some(cid) && !cid.is_empty() {
-        orch.store.find_mailbox_by_client_request_id(req.target_thread_id.clone(), cid)?
-    } else {
-        .None
-    }
-
-    let mail = orch.store.enqueue_mailbox(
+    let committed = orch.store.commit_send_message(
         req.target_thread_id.clone(),
         req.sender_thread_id.clone(),
-        effective_mode,
+        sender_str,
+        req.mode,
         req.message,
         req.client_request_id.clone(),
         now
     )?
-
-    let msg = orch.store.append_message(
-        req.target_thread_id.clone(),
-        "user",
-        "message",
-        req.message,
-        sender_str.clone(),
-        req.client_request_id.clone(),
-        now
-    )?
-
-    // Only mutate thread state / emit restart activity on first delivery (not duplicate client_request_id).
-    if existing_mailbox.is_none() {
-        if effective_mode == .Restart {
-            let _ = orch.store.append_message(
-                req.target_thread_id.clone(),
-                "activity",
-                "activity",
-                "turn_restarted: interrupted previous turn",
-                sender_str,
-                .None,
-                now
-            )?
-        }
-        let next_ws: WorkState = if next_status == .Queued { .Queued } else { .Working }
-        orch.store.update_thread_state(req.target_thread_id.clone(), next_status, next_ws, now)?
-    }
 
     let sig_key = thread_signal_key(req.target_thread_id.clone())
-    record_signal(mut orch, sig_key.clone(), "{\"event\":\"mailbox_message\",\"mode\":\"${effective_mode.as_str()}\",\"mailbox_id\":${mail.id}}")
+    if committed.was_new {
+        record_signal(mut orch, sig_key.clone(), "{\"event\":\"mailbox_message\",\"mode\":\"${committed.effective_mode.as_str()}\",\"mailbox_id\":${committed.mailbox.id}}")
+    }
 
     SendMessageResult {
         thread_id: req.target_thread_id.raw.clone(),
-        effective_mode: effective_mode.as_str(),
-        thread_status: next_status.as_str(),
-        mailbox_id: mail.id,
-        message_position: msg.position,
+        effective_mode: committed.effective_mode.as_str(),
+        thread_status: committed.thread_status.as_str(),
+        mailbox_id: committed.mailbox.id,
+        message_position: committed.message.position,
         wake_signal_key: sig_key,
         remote_response: .None,
     }
@@ -1017,7 +968,7 @@ pub fn ThreadOrchestrator.cancel_task(
     task_id: TaskId,
     reason: str
 ) -> CancelTaskResult
-    needs { marrow.cyto_sqlite.SqlSys, std.sys.Clock }
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Clock, std.sys.Process }
     fails { ThreadError }
 {
     let .Some(root_task) = orch.store.get_task(task_id.clone())? else {
@@ -1048,6 +999,7 @@ pub fn ThreadOrchestrator.cancel_task(
     }
 
     // Cancel every descendant thread and any task attached to it.
+    let cancelled_records: Vec<ThreadRecord> = []
     for i in 0..target_threads.len() {
         let tid = target_threads[i].clone()
         if orch.store.get_thread(tid.clone())? is .Some(trec) {
@@ -1063,6 +1015,7 @@ pub fn ThreadOrchestrator.cancel_task(
                     now
                 )?
                 cancelled_threads.push(tid.raw.clone())
+                cancelled_records.push(trec.clone())
                 record_signal(mut orch, thread_signal_key(tid.clone()), "{\"event\":\"cancelled\"}")
             }
         }
@@ -1080,6 +1033,51 @@ pub fn ThreadOrchestrator.cancel_task(
                 )?
                 cancelled_tasks.push(ct.task_id.raw.clone())
             }
+        }
+    }
+
+    // Best-effort cleanup of isolated worktrees/branches owned by newly cancelled local
+    // threads, deepest-first so nested worktrees still resolve their parent repo root.
+    // Remote-delegation mirrors and worktrees we did not create locally are never deleted.
+    for idx in 0..cancelled_records.len() {
+        let ri = cancelled_records.len() - 1u64 - idx
+        let trec = cancelled_records[ri].clone()
+        let is_local_thread = match trec.environment_id {
+            .Some(env_id) => env_id.raw.is_empty() || env_id.raw == orch.local_environment_id,
+            .None => true
+        }
+        if !is_local_thread {
+            continue
+        }
+        let owned = orch.store.is_thread_worktree_owned(trec.id.clone())?
+        if !owned {
+            continue
+        }
+        match trec.isolation {
+            .Worktree { branch, .. } => {
+                let parent_ws = match trec.parent_thread_id {
+                    .Some(pid) => match orch.store.get_thread(pid)? {
+                        .Some(p) => p.workspace_dir,
+                        .None => ""
+                    }
+                    .None => ""
+                }
+                if parent_ws.trim().is_empty() || trec.workspace_dir.trim().is_empty() || branch.trim().is_empty() {
+                    continue
+                }
+                if !is_safe_worktree_removal_target(parent_ws.clone(), trec.workspace_dir.clone()) {
+                    continue
+                }
+                if !worktree_is_owned_checkout(parent_ws.clone(), trec.workspace_dir.clone(), branch.clone()) {
+                    continue
+                }
+                // Persist the cleared workspace BEFORE deleting the git worktree on disk
+                // (and propagate DB errors) so a crash or failed update never leaves a
+                // deleted path eligible for sends.
+                orch.store.mark_thread_workspace_destroyed(trec.id.clone(), now)?
+                let _removed = cleanup_failed_worktree(parent_ws, trec.workspace_dir.clone(), branch.clone(), true)
+            }
+            .Shared => ()
         }
     }
 

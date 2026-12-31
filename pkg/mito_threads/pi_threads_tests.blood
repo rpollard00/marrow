@@ -1098,3 +1098,392 @@ test "9: real git worktree rollback on failed worktree_handoff and clean persist
         assert !wt_list.contains("wt2")
     }
 }
+
+test "10: atomic send_message idempotency and cancelled worktree lifecycle coherence" {
+    provide {
+        std.sys.Host,
+        marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.sys.OpenSslTls,
+        http.DnsLookup
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("mt_lp_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let repo = std.path.join(tmp.path(), "repo")
+        init_test_git_repo(repo)?
+        let db_path = std.path.join(tmp.path(), "threads.sqlite")
+
+        let .Ok(orch) = try ThreadOrchestrator.open(db_path, "env_local") else { assert false; return }
+        defer ThreadOrchestrator.close(move orch)
+        let root = orch.launch_thread(LaunchThreadRequest {
+            title: "Root",
+            workspace_dir: repo.clone(),
+            access_level: .FullAccess,
+        })?
+        let wt_dir = std.path.join(tmp.path(), "wt_cancel")
+        let child_task = orch.delegate_task(DelegateTaskRequest {
+            parent_thread_id: root.id.clone(),
+            title: "WT Child",
+            prompt: "Run in worktree",
+            workspace_dir: .Some(repo.clone()),
+            worktree_dest_dir: .Some(wt_dir.clone()),
+            isolation: .Worktree { branch: "feat/cancel", base_ref: .Some("main") },
+        })?
+        assert (try std.sys.Fs.exists(wt_dir)).ok() ?? false
+        assert (run_git_test(repo, ["branch", "--list", "feat/cancel"])?).contains("feat/cancel")
+
+        // Cancelling the delegated task removes its orphaned worktree and owned branch,
+        // and clears the destroyed workspace path instead of leaving a stale deleted path.
+        let cancel = orch.cancel_task(child_task.task_id.clone(), "stop subtree")?
+        assert cancel.cancelled_thread_ids.len() >= 1u64
+        assert !((try std.sys.Fs.exists(wt_dir)).ok() ?? false)
+        assert !(run_git_test(repo, ["worktree", "list"])?).contains(wt_dir)
+        assert (run_git_test(repo, ["branch", "--list", "feat/cancel"])?).trim().is_empty()
+        let .Some(th_cancelled) = orch.store.get_thread(child_task.child_thread_id.clone())? else { assert false; return }
+        assert th_cancelled.status == .Cancelled && th_cancelled.work_state == .Cancelled
+        assert th_cancelled.workspace_dir.is_empty()
+        let msgs_after_cancel = orch.store.read_messages(child_task.child_thread_id.clone(), .Messages, .None, .None, 100u64)?
+        assert msgs_after_cancel.len() == 1u64
+
+        // Queueing to a thread whose isolated worktree was destroyed is rejected atomically:
+        // no stale workspace path reaches ribod's worker pump.
+        let blocked = try orch.send_message(SendMessageRequest {
+            target_thread_id: child_task.child_thread_id.clone(),
+            sender_thread_id: .Some(root.id.clone()),
+            mode: .Queue,
+            message: "resume destroyed worktree",
+            client_request_id: .Some("idem-destroyed"),
+        })
+        match blocked {
+            .Err(.Conflict { detail }) => assert detail.contains("worktree"),
+            _ => assert false
+        }
+        let .Some(th_blocked) = orch.store.get_thread(child_task.child_thread_id.clone())? else { assert false; return }
+        assert th_blocked.status == .Cancelled && th_blocked.work_state == .Cancelled
+        assert th_blocked.workspace_dir.is_empty()
+        assert orch.store.read_messages(child_task.child_thread_id.clone(), .Messages, .None, .None, 100u64)?.len() == 1u64
+        assert orch.store.find_mailbox_by_client_request_id(child_task.child_thread_id.clone(), "idem-destroyed")? is .None
+
+        // Shared-workspace cancelled threads remain resumable: queueing transitions atomically
+        // into Queued/Queued and duplicate client IDs stay idempotent without re-emitting signals.
+        let shared_child = orch.delegate_task(DelegateTaskRequest {
+            parent_thread_id: root.id.clone(),
+            title: "Shared Child",
+            prompt: "Run in shared workspace",
+            workspace_dir: .Some(repo.clone()),
+            isolation: .Shared,
+        })?
+        let cancel_shared = orch.cancel_task(shared_child.task_id.clone(), "stop shared")?
+        assert cancel_shared.cancelled_thread_ids.len() >= 1u64
+        let .Some(shared_cancelled) = orch.store.get_thread(shared_child.child_thread_id.clone())? else { assert false; return }
+        assert shared_cancelled.status == .Cancelled && shared_cancelled.workspace_dir == repo.clone()
+
+        let sig_before = orch.emitted_signals.len()
+        let send_req = SendMessageRequest {
+            target_thread_id: shared_child.child_thread_id.clone(),
+            sender_thread_id: .Some(root.id.clone()),
+            mode: .Queue,
+            message: "resume after cancel",
+            client_request_id: .Some("idem-send-1"),
+        }
+        let s1 = orch.send_message(send_req.clone())?
+        assert s1.effective_mode == "queue"
+        assert s1.thread_status == "queued"
+        let .Some(th1) = orch.store.get_thread(shared_child.child_thread_id.clone())? else { assert false; return }
+        assert th1.status == .Queued && th1.work_state == .Queued
+        assert orch.emitted_signals.len() == sig_before + 1u64
+
+        let s2 = orch.send_message(send_req)?
+        assert s2.mailbox_id == s1.mailbox_id
+        assert s2.message_position == s1.message_position
+        assert orch.emitted_signals.len() == sig_before + 1u64
+        let msgs = orch.store.read_messages(shared_child.child_thread_id.clone(), .Messages, .None, .None, 100u64)?
+        assert msgs.len() == 2u64
+        assert msgs[0u64].content == "Run in shared workspace"
+        assert msgs[1u64].content == "resume after cancel"
+
+        let .Ok(reopened) = try ThreadOrchestrator.open(db_path, "env_local") else { assert false; return }
+        defer ThreadOrchestrator.close(move reopened)
+        let .Some(th2) = reopened.store.get_thread(shared_child.child_thread_id.clone())? else { assert false; return }
+        assert th2.status == .Queued && th2.work_state == .Queued
+        let msgs2 = reopened.store.read_messages(shared_child.child_thread_id.clone(), .Messages, .None, .None, 100u64)?
+        assert msgs2.len() == 2u64
+    }
+}
+
+test "11: cancel_task never deletes remote-delegation mirrors or unowned external linked worktrees" {
+    provide {
+        std.sys.Host,
+        marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.sys.OpenSslTls,
+        http.DnsLookup
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("mt_own_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let repo = std.path.join(tmp.path(), "repo")
+        init_test_git_repo(repo)?
+        let db_path = std.path.join(tmp.path(), "threads.sqlite")
+
+        let .Ok(orch) = try ThreadOrchestrator.open(db_path, "env_local") else { assert false; return }
+        defer ThreadOrchestrator.close(move orch)
+        let root = orch.launch_thread(LaunchThreadRequest {
+            title: "Root",
+            workspace_dir: repo.clone(),
+            access_level: .FullAccess,
+        })?
+
+        let remote_dir = std.path.join(tmp.path(), "wt_remote_mirror")
+        let external_dir = std.path.join(tmp.path(), "wt_external_local")
+        let _ = create_worktree(repo.clone(), "feat/remote-mirror", .Some("main"), remote_dir.clone())?
+        let _ = create_worktree(repo.clone(), "feat/ext-local", .Some("main"), external_dir.clone())?
+
+        // Remote-delegation mirror record points at a real linked worktree in this repo,
+        // but it is hosted on another environment and locally owned by nobody here.
+        let remote_tid = ThreadId.new("thr_remote_mirror_case")
+        orch.store.insert_thread(ThreadRecord {
+            id: remote_tid.clone(),
+            parent_thread_id: .Some(root.id.clone()),
+            environment_id: .Some(EnvironmentId.new("env_remote_peer")),
+            title: "Remote Mirror",
+            status: .Running,
+            work_state: .Working,
+            workspace_dir: remote_dir.clone(),
+            isolation: .Worktree { branch: "feat/remote-mirror", base_ref: .Some("main") },
+            target: ThreadTarget {},
+            access_level: .FullAccess,
+            client_request_id: .None,
+            handed_off_to_env: .None,
+            handed_off_thread_id: .None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        })?
+        orch.store.insert_task(DelegatedTaskRecord {
+            task_id: TaskId.new("task_remote_mirror_case"),
+            parent_thread_id: root.id.clone(),
+            child_thread_id: remote_tid.clone(),
+            remote_environment_id: .Some(EnvironmentId.new("env_remote_peer")),
+            remote_thread_id: .Some("thr_peer_remote"),
+            prompt: "Remote work",
+            status: .Running,
+            work_state: .Working,
+            summary: .None,
+            delivered: false,
+            client_request_id: .None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        })?
+        let cancel_remote = orch.cancel_task(TaskId.new("task_remote_mirror_case"), "cancel mirror")?
+        assert cancel_remote.cancelled_thread_ids.len() == 1u64
+        assert (try std.sys.Fs.exists(remote_dir)).ok() ?? false
+        assert (run_git_test(repo, ["worktree", "list"])?).contains(remote_dir)
+        assert (run_git_test(repo, ["branch", "--list", "feat/remote-mirror"])?).contains("feat/remote-mirror")
+        let .Some(remote_after) = orch.store.get_thread(remote_tid)? else { assert false; return }
+        assert remote_after.workspace_dir == remote_dir
+
+        // A local thread record pointing at an externally-created worktree (no local
+        // ownership flag) also must never be deleted on cancel.
+        let external_tid = ThreadId.new("thr_external_local_case")
+        orch.store.insert_thread(ThreadRecord {
+            id: external_tid.clone(),
+            parent_thread_id: .Some(root.id.clone()),
+            environment_id: .Some(EnvironmentId.new("env_local")),
+            title: "External Linked Worktree",
+            status: .Running,
+            work_state: .Working,
+            workspace_dir: external_dir.clone(),
+            isolation: .Worktree { branch: "feat/ext-local", base_ref: .Some("main") },
+            target: ThreadTarget {},
+            access_level: .FullAccess,
+            client_request_id: .None,
+            handed_off_to_env: .None,
+            handed_off_thread_id: .None,
+            created_at_ms: 2,
+            updated_at_ms: 2,
+        })?
+        orch.store.insert_task(DelegatedTaskRecord {
+            task_id: TaskId.new("task_external_local_case"),
+            parent_thread_id: root.id.clone(),
+            child_thread_id: external_tid.clone(),
+            remote_environment_id: .None,
+            remote_thread_id: .None,
+            prompt: "External worktree work",
+            status: .Running,
+            work_state: .Working,
+            summary: .None,
+            delivered: false,
+            client_request_id: .None,
+            created_at_ms: 2,
+            updated_at_ms: 2,
+        })?
+        let cancel_external = orch.cancel_task(TaskId.new("task_external_local_case"), "cancel external")?
+        assert cancel_external.cancelled_thread_ids.len() == 1u64
+        assert (try std.sys.Fs.exists(external_dir)).ok() ?? false
+        assert (run_git_test(repo, ["worktree", "list"])?).contains(external_dir)
+        assert (run_git_test(repo, ["branch", "--list", "feat/ext-local"])?).contains("feat/ext-local")
+        let .Some(external_after) = orch.store.get_thread(external_tid)? else { assert false; return }
+        assert external_after.workspace_dir == external_dir
+
+        remove_worktree(repo.clone(), remote_dir)?
+        remove_worktree(repo.clone(), external_dir)?
+    }
+}
+
+test "12: legacy partial send retry backfills persisted mailbox content and repairs status coherence" {
+    provide {
+        std.sys.Host,
+        marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.sys.OpenSslTls,
+        http.DnsLookup
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("mt_partial_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let db_path = std.path.join(tmp.path(), "threads.sqlite")
+
+        let .Ok(orch) = try ThreadOrchestrator.open(db_path, "env_local") else { assert false; return }
+        defer ThreadOrchestrator.close(move orch)
+        let root = orch.launch_thread(LaunchThreadRequest {
+            title: "Root",
+            workspace_dir: tmp.path(),
+            access_level: .FullAccess,
+        })?
+        let target = orch.launch_thread(LaunchThreadRequest {
+            title: "Legacy Partial Target",
+            workspace_dir: tmp.path(),
+            access_level: .FullAccess,
+        })?
+
+        // Legacy partial send state: a pending mailbox row exists, but the transcript row
+        // was never written and the cancelled thread state was never transitioned.
+        orch.store.update_thread_state(target.id.clone(), .Cancelled, .Cancelled, 1000)?
+        let mail = orch.store.enqueue_mailbox(
+            target.id.clone(),
+            .Some(root.id.clone()),
+            .Queue,
+            "original persisted mailbox content",
+            .Some("legacy-partial-1"),
+            1111
+        )?
+
+        // Retry payload and sender differ, but idempotent backfill must use the persisted row.
+        let retry = orch.send_message(SendMessageRequest {
+            target_thread_id: target.id.clone(),
+            sender_thread_id: .None,
+            mode: .Queue,
+            message: "retry payload must not enter transcript",
+            client_request_id: .Some("legacy-partial-1"),
+        })?
+        assert retry.mailbox_id == mail.id
+        assert retry.effective_mode == "queue"
+        assert retry.thread_status == "queued"
+        assert retry.message_position == 0
+        let .Some(after_retry) = orch.store.get_thread(target.id.clone())? else { assert false; return }
+        assert after_retry.status == .Queued && after_retry.work_state == .Queued
+
+        let msgs = orch.store.read_messages(target.id.clone(), .Messages, .None, .None, 100u64)?
+        assert msgs.len() == 1u64
+        assert msgs[0u64].content == "original persisted mailbox content"
+        assert msgs[0u64].sender_thread_id == .Some(root.id.raw.clone())
+        assert msgs[0u64].client_request_id == .Some("legacy-partial-1")
+        assert msgs[0u64].created_at_ms == 1111
+        let mailbox_rows = orch.store.pending_mailbox(target.id.clone())?
+        assert mailbox_rows.len() == 1u64 && mailbox_rows[0u64].id == mail.id
+
+        // Once delivered and terminal, duplicate retries stay idempotent and never reopen.
+        orch.store.mark_mailbox_delivered(mail.id)?
+        orch.store.update_thread_state(target.id.clone(), .Completed, .ResultAvailable, 2500)?
+        let retry2 = orch.send_message(SendMessageRequest {
+            target_thread_id: target.id.clone(),
+            sender_thread_id: .None,
+            mode: .Queue,
+            message: "another retry payload",
+            client_request_id: .Some("legacy-partial-1"),
+        })?
+        assert retry2.mailbox_id == mail.id
+        assert retry2.thread_status == "completed"
+        let .Some(after_retry2) = orch.store.get_thread(target.id.clone())? else { assert false; return }
+        assert after_retry2.status == .Completed && after_retry2.work_state == .ResultAvailable
+        let msgs2 = orch.store.read_messages(target.id.clone(), .Messages, .None, .None, 100u64)?
+        assert msgs2.len() == 1u64
+        assert msgs2[0u64].content == "original persisted mailbox content"
+    }
+}
+
+test "13: worktree cancel persists cleared workspace before disk removal and refuses replaced checkouts" {
+    provide {
+        std.sys.Host,
+        marrow.cyto_sqlite.SqlSys,
+        marrow.sys.PiSysFfi,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.sys.OpenSslTls,
+        http.DnsLookup
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("mt_wt_safe_")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).ok() }
+        let repo = std.path.join(tmp.path(), "repo")
+        init_test_git_repo(repo)?
+        let db_path = std.path.join(tmp.path(), "threads.sqlite")
+
+        let .Ok(orch) = try ThreadOrchestrator.open(db_path.clone(), "env_local") else { assert false; return }
+        defer ThreadOrchestrator.close(move orch)
+        let root = orch.launch_thread(LaunchThreadRequest {
+            title: "Root",
+            workspace_dir: repo.clone(),
+            access_level: .FullAccess,
+        })?
+
+        // DB-first ordering: if persisting the cleared workspace fails, git worktree removal
+        // must not run and the DB error must propagate.
+        let wt_db_first = std.path.join(tmp.path(), "wt_db_first")
+        let task_db_first = orch.delegate_task(DelegateTaskRequest {
+            parent_thread_id: root.id.clone(),
+            title: "DB First Child",
+            prompt: "Work in worktree",
+            workspace_dir: .Some(repo.clone()),
+            worktree_dest_dir: .Some(wt_db_first.clone()),
+            isolation: .Worktree { branch: "feat/db-first", base_ref: .Some("main") },
+        })?
+        assert (try std.sys.Fs.exists(wt_db_first.clone())).ok() ?? false
+        let raw_db = marrow.cyto_sqlite.Db.open(db_path.clone(), marrow.cyto_sqlite.OPEN_READ_WRITE)?
+        defer marrow.cyto_sqlite.Db.close(move raw_db)
+        raw_db.exec("CREATE TRIGGER fail_cancel_ws BEFORE UPDATE OF workspace_dir ON pi_threads BEGIN SELECT RAISE(ABORT, 'inject cancel ws fail'); END;")?
+        let failed_cancel = try orch.cancel_task(task_db_first.task_id.clone(), "stop db-first")
+        assert failed_cancel.is_err()
+        assert (try std.sys.Fs.exists(wt_db_first.clone())).ok() ?? false
+        assert (run_git_test(repo.clone(), ["worktree", "list"])?).contains(wt_db_first)
+        assert (run_git_test(repo.clone(), ["branch", "--list", "feat/db-first"])?).contains("feat/db-first")
+        let .Some(th_db_first) = orch.store.get_thread(task_db_first.child_thread_id.clone())? else { assert false; return }
+        assert th_db_first.workspace_dir == wt_db_first
+        raw_db.exec("DROP TRIGGER fail_cancel_ws;")?
+
+        // Replacement safety: after the original worktree is removed and a different linked
+        // worktree is created at the same path on another branch, cancel must not delete it.
+        let wt_replaced = std.path.join(tmp.path(), "wt_replaced")
+        let task_replaced = orch.delegate_task(DelegateTaskRequest {
+            parent_thread_id: root.id.clone(),
+            title: "Replaced Child",
+            prompt: "Work in worktree",
+            workspace_dir: .Some(repo.clone()),
+            worktree_dest_dir: .Some(wt_replaced.clone()),
+            isolation: .Worktree { branch: "feat/replaced", base_ref: .Some("main") },
+        })?
+        assert (try std.sys.Fs.exists(wt_replaced.clone())).ok() ?? false
+        remove_worktree(repo.clone(), wt_replaced.clone())?
+        let _ = create_worktree(repo.clone(), "feat/replacement", .Some("main"), wt_replaced.clone())?
+        assert (run_git_test(repo.clone(), ["worktree", "list"])?).contains(wt_replaced)
+        let cancel_replaced = orch.cancel_task(task_replaced.task_id.clone(), "stop replaced")?
+        assert cancel_replaced.cancelled_thread_ids.len() >= 1u64
+        assert (try std.sys.Fs.exists(wt_replaced.clone())).ok() ?? false
+        assert (run_git_test(repo.clone(), ["worktree", "list"])?).contains(wt_replaced)
+        assert (run_git_test(repo.clone(), ["branch", "--list", "feat/replacement"])?).contains("feat/replacement")
+        let .Some(th_replaced) = orch.store.get_thread(task_replaced.child_thread_id.clone())? else { assert false; return }
+        assert th_replaced.workspace_dir == wt_replaced
+
+        remove_worktree(repo.clone(), wt_db_first)?
+        remove_worktree(repo.clone(), wt_replaced)?
+    }
+}

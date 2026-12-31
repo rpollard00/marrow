@@ -30,6 +30,7 @@ pub fn init_thread_schema(db: marrow.cyto_sqlite.Db) -> ()
             isolation_kind TEXT NOT NULL,
             isolation_branch TEXT,
             isolation_base_ref TEXT,
+            worktree_owned INTEGER NOT NULL DEFAULT 0,
             target_env_id TEXT,
             driver_kind TEXT NOT NULL,
             model TEXT,
@@ -120,6 +121,37 @@ pub fn init_thread_schema(db: marrow.cyto_sqlite.Db) -> ()
     match try db.exec(ddl) {
         .Ok(()) => ()
         .Err(e) => fail map_sql_err(e)
+    }
+
+    // Add the explicit local worktree ownership flag to pre-existing pi_threads tables.
+    let has_worktree_owned = false
+    {
+        let stmt = match try db.prepare("PRAGMA table_info(pi_threads);") {
+            .Ok(st) => st
+            .Err(e) => fail map_sql_err(e)
+        }
+        defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+        loop {
+            match try stmt.step() {
+                .Ok(.Row) => {
+                    let col = match try stmt.col_text(1) {
+                        .Ok(t) => t
+                        .Err(e) => fail map_sql_err(e)
+                    }
+                    if col == "worktree_owned" {
+                        has_worktree_owned = true
+                    }
+                }
+                .Ok(.Done) => break
+                .Err(e) => fail map_sql_err(e)
+            }
+        }
+    }
+    if !has_worktree_owned {
+        match try db.exec("ALTER TABLE pi_threads ADD COLUMN worktree_owned INTEGER NOT NULL DEFAULT 0;") {
+            .Ok(()) => ()
+            .Err(e) => fail map_sql_err(e)
+        }
     }
 }
 
@@ -400,6 +432,57 @@ pub fn ThreadStore.update_thread_workspace(
     bind_opt_text(stmt, 4, iso_base)?
     let _ = match try stmt.bind_i64(5, now_ms) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
     let _ = match try stmt.bind_text(6, id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.step() { .Ok(_) => (), .Err(e) => fail map_sql_err(e) }
+}
+
+/// Records whether this thread's isolated worktree was created and is locally owned by us.
+pub fn ThreadStore.is_thread_worktree_owned(s: ThreadStore, id: ThreadId) -> bool
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let stmt = match try s.db.prepare("SELECT COALESCE(worktree_owned, 0) FROM pi_threads WHERE id = ?1;") {
+        .Ok(st) => st
+        .Err(e) => fail map_sql_err(e)
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    let _ = match try stmt.bind_text(1, id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    match try stmt.step() {
+        .Ok(.Row) => stmt.col_i64(0) != 0,
+        .Ok(.Done) => false,
+        .Err(e) => fail map_sql_err(e)
+    }
+}
+
+priv fn set_thread_worktree_owned_in_tx(s: ThreadStore, id: ThreadId, owned: bool) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let stmt = match try s.db.prepare("UPDATE pi_threads SET worktree_owned = ?1 WHERE id = ?2;") {
+        .Ok(st) => st
+        .Err(e) => fail map_sql_err(e)
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    let flag: i64 = if owned { 1 } else { 0 }
+    let _ = match try stmt.bind_i64(1, flag) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_text(2, id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.step() { .Ok(_) => (), .Err(e) => fail map_sql_err(e) }
+}
+
+/// Marks a cancelled thread's removed isolated worktree as destroyed so stale deleted
+/// workspace paths are never used for later queued sends or cleanup retries.
+pub fn ThreadStore.mark_thread_workspace_destroyed(s: ThreadStore, id: ThreadId, now_ms: i64) -> ()
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    let stmt = match try s.db.prepare(
+        "UPDATE pi_threads SET workspace_dir = '', worktree_owned = 0, updated_at_ms = ?1 WHERE id = ?2;"
+    ) {
+        .Ok(st) => st
+        .Err(e) => fail map_sql_err(e)
+    }
+    defer marrow.cyto_sqlite.Stmt.finalize(move stmt)
+    let _ = match try stmt.bind_i64(1, now_ms) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
+    let _ = match try stmt.bind_text(2, id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
     let _ = match try stmt.step() { .Ok(_) => (), .Err(e) => fail map_sql_err(e) }
 }
 
@@ -729,12 +812,205 @@ pub fn ThreadStore.append_message(
     msg
 }
 
+@derive(Eq, Show)
+pub struct SendMessageCommit {
+    pub mailbox: MailboxMessage
+    pub message: ThreadMessage
+    pub effective_mode: SendMode
+    pub thread_status: ThreadStatus
+    pub was_new: bool
+}
+
+priv fn send_next_status(current: ThreadStatus, mode: SendMode) -> ThreadStatus {
+    match mode {
+        .Queue => if current == .Idle
+            || current == .Completed
+            || current == .Interrupted
+            || current == .Failed
+            || current == .Cancelled
+        {
+            .Queued
+        } else {
+            current
+        }
+        .Auto => .Running
+        .Steer => .Running
+        .Restart => .Running
+    }
+}
+
+priv fn send_next_work_state(status: ThreadStatus) -> WorkState {
+    if status == .Queued {
+        .Queued
+    } else if status == .WaitingForChildren {
+        .WaitingForChildren
+    } else {
+        .Working
+    }
+}
+
+/// Atomically delivers one peer message: resolves Auto/Queue/Steer/Restart mode and the
+/// target thread's status transition inside a single `BEGIN IMMEDIATE` transaction,
+/// persists the mailbox row, message row, optional Restart activity, and coherent
+/// thread status/work_state together (idempotent on `client_request_id`).
+pub fn ThreadStore.commit_send_message(
+    s: ThreadStore,
+    target_thread_id: ThreadId,
+    sender_thread_id: Option<ThreadId>,
+    sender_label: Option<str>,
+    requested_mode: SendMode,
+    message: str,
+    client_request_id: Option<str>,
+    now_ms: i64
+) -> SendMessageCommit
+    needs { marrow.cyto_sqlite.SqlSys }
+    fails { ThreadError }
+{
+    match try s.db.begin_immediate() {
+        .Ok(()) => ()
+        .Err(e) => fail map_sql_err(e)
+    }
+    errdefer s.db.rollback()
+
+    let .Some(thread) = s.get_thread(target_thread_id.clone())? else {
+        fail .NotFound { entity: "thread", id: target_thread_id.raw.clone() }
+    }
+    if thread.status == .HandedOff {
+        fail .Conflict { detail: "thread ${target_thread_id.raw} was handed off and is read-only here" }
+    }
+    // A cancelled thread whose locally-owned isolated worktree was removed has no usable
+    // workspace; reject queueing sends instead of leaving a stale deleted path for ribod.
+    if thread.isolation is .Worktree { .. } && thread.workspace_dir.trim().is_empty() {
+        fail .Conflict { detail: "thread ${target_thread_id.raw} isolated worktree was removed" }
+    }
+
+    let effective_mode: SendMode = match requested_mode {
+        .Auto => if thread.status == .Running {
+            .Steer
+        } else if thread.status == .Queued
+            || thread.status == .Preparing
+            || thread.status == .Starting
+            || thread.status == .WaitingForChildren
+        {
+            .Queue
+        } else {
+            .Auto
+        }
+        other => other
+    }
+
+    let existing_mailbox: Option<MailboxMessage> = if client_request_id is .Some(cid) && !cid.is_empty() {
+        s.find_mailbox_by_client_request_id(target_thread_id.clone(), cid)?
+    } else {
+        .None
+    }
+    if existing_mailbox is .Some(mail) {
+        let existing_msg: Option<ThreadMessage> = if client_request_id is .Some(cid) && !cid.is_empty() {
+            s.find_message_by_client_request_id(target_thread_id.clone(), cid)?
+        } else {
+            .None
+        }
+        let mail_sender: Option<str> = match mail.sender_thread_id {
+            .Some(sid) => .Some(sid.raw.clone())
+            .None => .None
+        }
+        let msg = match existing_msg {
+            .Some(m) => m
+            .None => append_message_in_tx(
+                s,
+                target_thread_id.clone(),
+                "user",
+                "message",
+                mail.content.clone(),
+                mail_sender,
+                mail.client_request_id.clone(),
+                mail.created_at_ms
+            )?
+        }
+        // Legacy partial sends could leave a pending mailbox row while the thread stayed
+        // terminal/idle; apply the same status transition as a first delivery so ribod's
+        // queue pump sees coherent non-terminal state. Delivered duplicates never reopen.
+        let next_status: ThreadStatus = if mail.delivered {
+            thread.status
+        } else {
+            send_next_status(thread.status, mail.send_mode)
+        }
+        let next_ws: WorkState = if mail.delivered {
+            thread.work_state
+        } else {
+            send_next_work_state(next_status)
+        }
+        if next_status != thread.status || next_ws != thread.work_state {
+            s.update_thread_state(target_thread_id.clone(), next_status, next_ws, now_ms)?
+        }
+        match try s.db.commit() {
+            .Ok(()) => ()
+            .Err(e) => fail map_sql_err(e)
+        }
+        return SendMessageCommit {
+            mailbox: mail.clone()
+            message: msg
+            effective_mode: mail.send_mode
+            thread_status: next_status
+            was_new: false
+        }
+    }
+
+    let mail = s.enqueue_mailbox(
+        target_thread_id.clone(),
+        sender_thread_id,
+        effective_mode,
+        message.clone(),
+        client_request_id.clone(),
+        now_ms
+    )?
+    let msg = append_message_in_tx(
+        s,
+        target_thread_id.clone(),
+        "user",
+        "message",
+        message,
+        sender_label.clone(),
+        client_request_id,
+        now_ms
+    )?
+
+    let next_status: ThreadStatus = send_next_status(thread.status, effective_mode)
+    let next_ws: WorkState = send_next_work_state(next_status)
+    s.update_thread_state(target_thread_id.clone(), next_status, next_ws, now_ms)?
+    if effective_mode == .Restart {
+        let _ = append_message_in_tx(
+            s,
+            target_thread_id,
+            "activity",
+            "activity",
+            "turn_restarted: interrupted previous turn",
+            sender_label,
+            .None,
+            now_ms
+        )?
+    }
+
+    match try s.db.commit() {
+        .Ok(()) => ()
+        .Err(e) => fail map_sql_err(e)
+    }
+    SendMessageCommit {
+        mailbox: mail
+        message: msg
+        effective_mode: effective_mode
+        thread_status: next_status
+        was_new: true
+    }
+}
+
 /// Atomically inserts a newly launched thread and its optional initial prompt message/mailbox entry.
 pub fn ThreadStore.commit_launch_thread(
     s: ThreadStore,
     rec: ThreadRecord,
     initial_prompt: Option<str>,
-    now_ms: i64
+    now_ms: i64,
+    worktree_owned: bool
 ) -> ()
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThreadError }
@@ -746,6 +1022,9 @@ pub fn ThreadStore.commit_launch_thread(
     errdefer s.db.rollback()
 
     s.insert_thread(rec.clone())?
+    if worktree_owned {
+        set_thread_worktree_owned_in_tx(s, rec.id.clone(), true)?
+    }
     if initial_prompt is .Some(p) && !p.trim().is_empty() {
         let _ = append_message_in_tx(s, rec.id.clone(), "user", "message", p, .None, .None, now_ms)?
         let _ = s.enqueue_mailbox(rec.id.clone(), .None, .Auto, p, .None, now_ms)?
@@ -765,7 +1044,8 @@ pub fn ThreadStore.commit_delegate_task(
     task_rec: DelegatedTaskRecord,
     parent_id: ThreadId,
     prompt: str,
-    now_ms: i64
+    now_ms: i64,
+    worktree_owned: bool
 ) -> ()
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThreadError }
@@ -777,7 +1057,10 @@ pub fn ThreadStore.commit_delegate_task(
     errdefer s.db.rollback()
 
     let child_tid = child_rec.id.clone()
-    s.insert_thread(child_rec)?
+    s.insert_thread(child_rec.clone())?
+    if worktree_owned {
+        set_thread_worktree_owned_in_tx(s, child_tid.clone(), true)?
+    }
     let _ = append_message_in_tx(s, child_tid.clone(), "user", "message", prompt, .Some(parent_id.raw.clone()), .None, now_ms)?
     let _ = s.enqueue_mailbox(child_tid.clone(), .Some(parent_id.clone()), .Auto, prompt, .None, now_ms)?
     s.insert_task(task_rec.clone())?
@@ -807,7 +1090,8 @@ pub fn ThreadStore.commit_worktree_handoff(
     isolation: WorkspaceIsolation,
     branch: str,
     continuation_prompt: str,
-    now_ms: i64
+    now_ms: i64,
+    worktree_owned: bool
 ) -> ()
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThreadError }
@@ -819,6 +1103,7 @@ pub fn ThreadStore.commit_worktree_handoff(
     errdefer s.db.rollback()
 
     s.update_thread_workspace(thread_id.clone(), workspace_dir.clone(), isolation, now_ms)?
+    set_thread_worktree_owned_in_tx(s, thread_id.clone(), worktree_owned)?
     let _ = append_message_in_tx(
         s,
         thread_id.clone(),
