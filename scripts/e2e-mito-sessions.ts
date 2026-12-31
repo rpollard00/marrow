@@ -1609,8 +1609,8 @@ async function main() {
         assert(wireMsgs.includes("user-turn-2") && wireMsgs.includes("reply-turn-2"), `kept turns missing from post-compact wire: ${wireMsgs.slice(0, 700)}`);
         assert(wireMsgs.includes("AFTER_COMPACT_PROMPT"), "new post-compact prompt missing");
         assert(!wireMsgs.includes("user-turn-1") && !wireMsgs.includes("reply-turn-1"), `dropped pre-compaction turns leaked: ${wireMsgs.slice(0, 700)}`);
-        assert(rpc.transcript.some((e) => e.type === "auto_compaction_start"), "missing compaction start event");
-        assert(rpc.transcript.some((e) => e.type === "auto_compaction_end"), "missing compaction end event");
+        assert(rpc.transcript.some((e) => e.type === "compaction_start"), "missing compaction start event");
+        assert(rpc.transcript.some((e) => e.type === "compaction_end"), "missing compaction end event");
       } finally {
         const code = await rpc.close();
         assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
@@ -1673,7 +1673,7 @@ async function main() {
         const slash = await rpc.waitForResponse("slash");
         assert(slash.success === true, `/compact prompt failed: ${JSON.stringify(slash)}`);
         await rpc.waitFor(
-          (e) => e.type === "auto_compaction_end" && e.summary === "CUSTOM_FOCUS_SUMMARY",
+          (e) => e.type === "compaction_end" && (e.result as RpcRow | undefined)?.summary === "CUSTOM_FOCUS_SUMMARY",
           "custom compaction end",
           15_000,
         );
@@ -1738,8 +1738,8 @@ async function main() {
         assert(typeof comp.firstKeptEntryId === "string" && String(comp.firstKeptEntryId).length > 0, "auto compaction firstKeptEntryId missing");
         const assts = entriesOfRole(loaded.entries, "assistant");
         assert(assts.some((e) => entryMessageText(e) === "RECOVERED_AFTER_OVERFLOW"), "recovered assistant reply not persisted");
-        assert(rpc.transcript.some((e) => e.type === "auto_compaction_start"), "missing auto_compaction_start event");
-        assert(rpc.transcript.some((e) => e.type === "auto_compaction_end" && e.summary === "AUTO_OVERFLOW_SUMMARY"), "missing auto_compaction_end summary");
+        assert(rpc.transcript.some((e) => e.type === "compaction_start"), "missing compaction_start event");
+        assert(rpc.transcript.some((e) => e.type === "compaction_end" && (e.result as RpcRow | undefined)?.summary === "AUTO_OVERFLOW_SUMMARY"), "missing compaction_end summary");
       } finally {
         const code = await rpc.close();
         assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
@@ -1769,7 +1769,7 @@ async function main() {
         assert(p1.success === true, `prompt failed unexpectedly: ${JSON.stringify(p1)}`);
         await rpc.waitFor((ev) => ev.type === "agent_end", "disabled overflow agent_end");
         assert(mock.requests.length === 1, `disabled auto-compaction still made extra request: ${mock.requests.length}`);
-        assert(!rpc.transcript.some((e) => e.type === "auto_compaction_start"), "unexpected compaction start event");
+        assert(!rpc.transcript.some((e) => e.type === "compaction_start"), "unexpected compaction start event");
         const loaded = readSession(sessPath);
         assert(!loaded.entries.some((e) => e.type === "compaction"), "unexpected compaction entry when disabled");
         const asst = entriesOfRole(loaded.entries, "assistant")[0];
@@ -2269,16 +2269,16 @@ async function main() {
           mock.requests.length === 6,
           `repeated overflow did not stop at one compact-and-retry (expected 6 requests, got ${mock.requests.length})`,
         );
-        const compStarts = rpc.transcript.filter((ev) => ev.type === "auto_compaction_start");
-        const compEnds = rpc.transcript.filter((ev) => ev.type === "auto_compaction_end");
+        const compStarts = rpc.transcript.filter((ev) => ev.type === "compaction_start");
+        const compEnds = rpc.transcript.filter((ev) => ev.type === "compaction_end");
         assert(compStarts.length === 1, `expected exactly one compaction attempt, got ${compStarts.length}`);
         assert(compEnds.length === 2, `expected compaction completion + terminal failure event, got ${JSON.stringify(compEnds)}`);
         assert(
-          String(compEnds[0].summary ?? "") === "CEILING_SUMMARY",
+          String((compEnds[0].result as RpcRow | undefined)?.summary ?? "") === "CEILING_SUMMARY",
           `unexpected compaction summary: ${JSON.stringify(compEnds[0])}`,
         );
         assert(
-          String(compEnds[1].summary ?? "").includes("Context overflow recovery failed after one compact-and-retry attempt"),
+          String(compEnds[1].errorMessage ?? "").includes("Context overflow recovery failed after one compact-and-retry attempt"),
           `missing terminal overflow failure compaction_end: ${JSON.stringify(compEnds[1])}`,
         );
         assert(rpc.transcript.some((ev) => ev.type === "agent_end"), "missing terminal agent_end event");
@@ -3257,9 +3257,9 @@ async function main() {
         await rpc.waitForResponse("p1");
         await rpc.waitFor((ev) => ev.type === "agent_end", "tiny overflow end", 15_000);
         assert(mock.requests.length === 1, `should not retry after failed overflow compaction, got ${mock.requests.length}`);
-        const compEnds = rpc.transcript.filter((e) => e.type === "auto_compaction_end");
-        assert(compEnds.length === 1, `expected terminal auto_compaction_end failure, got ${JSON.stringify(compEnds)}`);
-        assert(String(compEnds[0].summary ?? "").startsWith("Compaction failed:"), `unexpected failure summary: ${JSON.stringify(compEnds[0])}`);
+        const compEnds = rpc.transcript.filter((e) => e.type === "compaction_end");
+        assert(compEnds.length === 1, `expected terminal compaction_end failure, got ${JSON.stringify(compEnds)}`);
+        assert(String(compEnds[0].errorMessage ?? "").startsWith("Context overflow recovery failed:"), `unexpected failure summary: ${JSON.stringify(compEnds[0])}`);
       } finally {
         const code = await rpc.close();
         assert(code === 0, `rpc exit ${code}: ${rpc.stderr}`);
@@ -3302,7 +3302,7 @@ async function main() {
         }
         rpc.send({ id: "slash", type: "prompt", message: '/compact keep "API v2" errors & exit-code: 1' });
         assert((await rpc.waitForResponse("slash")).success === true, "/compact with quotes failed");
-        await rpc.waitFor((e) => e.type === "auto_compaction_end" && e.summary === "QUOTED_FOCUS_SUMMARY", "quoted compact end");
+        await rpc.waitFor((e) => e.type === "compaction_end" && (e.result as RpcRow | undefined)?.summary === "QUOTED_FOCUS_SUMMARY", "quoted compact end");
         const wireBody = requestMessagesJson(mock.requests[3]);
         assert(wireBody.includes('keep \\"API v2\\" errors & exit-code: 1') || wireBody.includes('keep "API v2" errors & exit-code: 1'), `custom instructions mangled: ${wireBody.slice(0, 800)}`);
       } finally {
@@ -5505,7 +5505,7 @@ async function main() {
       assert(response.success && existsSync(path), JSON.stringify(response));
       mock.setTurns([{ text: "OK" }]);
       const result = await runMito(bin, [...sessionArgs(path), "--print", "resume"], env);
-      assert(result.code === 0 && requestUserTexts(mock.requests[0])[0].endsWith("SHELL_ONLY"), result.stderr);
+      assert(result.code === 0 && requestUserTexts(mock.requests[0])[0] === "Ran `printf %s SHELL_ONLY`\n```\nSHELL_ONLY\n```", result.stderr);
       return "shell result persisted independently of user messages";
     });
 
@@ -5702,8 +5702,8 @@ async function main() {
           rpc.send({ id: "turn", type: "prompt", message: tail });
           assert((await rpc.waitForResponse("turn")).success, "turn did not start");
           await rpc.waitFor(e => e.type === "agent_settled", "threshold settlement");
-          const events = rpc.transcript.filter(e => String(e.type).startsWith("auto_compaction_")).map(e => e.type);
-          assert(Bun.deepEquals(events, compact ? ["auto_compaction_start", "auto_compaction_end"] : []), JSON.stringify(events));
+          const events = rpc.transcript.filter(e => String(e.type).startsWith("compaction_")).map(e => e.type);
+          assert(Bun.deepEquals(events, compact ? ["compaction_start", "compaction_end"] : []), JSON.stringify(events));
           assert(mock.requests.length === (compact ? 2 : 1), "unexpected request count");
           const rows = readSession(path).entries;
           const summaries = rows.filter(e => e.type === "compaction");
@@ -5791,8 +5791,8 @@ async function main() {
         rpc.send({ id: "turn", type: "prompt", message: "x".repeat(80000) });
         assert((await rpc.waitForResponse("turn")).success, "prompt rejected");
         await rpc.waitFor(e => e.type === "agent_settled", "failed summary");
-        const ended = rpc.transcript.filter(e => e.type === "auto_compaction_end");
-        assert(ended.length === 1 && /fail|cap/i.test(String(ended[0].summary)), JSON.stringify(ended));
+        const ended = rpc.transcript.filter(e => e.type === "compaction_end");
+        assert(ended.length === 1 && /fail|cap/i.test(String(ended[0].errorMessage)), JSON.stringify(ended));
         const rows = readSession(path).entries;
         assert(mock.requests.length === 2 && !rows.some(e => e.type === "compaction") && entryMessageText(rows.at(-1)!) === "FINAL", "failed summary changed history");
       } finally {
@@ -6060,10 +6060,10 @@ async function main() {
       const partial = { text: "PARTIAL", finishReason: "length", usage: { input: 100, output: 3 } };
       mock.setTurns([partial, { text: "SUMMARY" }, partial]);
       const res = await runMito(bin, cliArgs("s9-oai", "mock-model", ["--mode", "json", "go"]), env);
-      const ends = parseJsonLines(res.stdout).filter(e => e.type === "auto_compaction_end");
+      const ends = parseJsonLines(res.stdout).filter(e => e.type === "compaction_end");
       assert(res.code === 1 && res.stderr.includes("stopReason=length"), res.stderr);
       assert(mock.requests.length === 3 && ends.length === 2, JSON.stringify(ends));
-      assert(String(ends[1].summary).startsWith("Truncated response recovery failed"), JSON.stringify(ends));
+      assert(String(ends[1].errorMessage).startsWith("Truncated response recovery failed"), JSON.stringify(ends));
       return "one summary, one retry and terminal failure";
     });
 
@@ -6985,7 +6985,7 @@ async function main() {
       mock.setTurns([{ text: "Reached the limit", finishReason: "length", usage: { input: 100, output: 4096 } }]);
       await withSessionRpc(env, path, async rpc => {
         await settledPrompt(rpc, "Write a full answer");
-        assert(mock.requests.length === 1 && !rpc.transcript.some(e => e.type === "auto_compaction_start"), JSON.stringify(rpc.transcript));
+        assert(mock.requests.length === 1 && !rpc.transcript.some(e => e.type === "compaction_start"), JSON.stringify(rpc.transcript));
         const entries = readSession(path).entries;
         assert(compactions(entries).length === 0 && (entries.at(-1)?.message as RpcRow).stopReason === "length", JSON.stringify(entries));
       });
@@ -7009,7 +7009,7 @@ async function main() {
           const entries = readSession(path).entries;
           const last = entriesOfRole(entries, "assistant").at(-1)?.message as RpcRow | undefined;
           assert(last?.stopReason === "error", JSON.stringify(last));
-          assert(mock.requests.length === 1 && !rpc.transcript.some(e => e.type === "auto_compaction_start"), "the failed turn started a compaction");
+          assert(mock.requests.length === 1 && !rpc.transcript.some(e => e.type === "compaction_start"), "the failed turn started a compaction");
           assert(Bun.deepEquals(compactions(entries).map(e => e.summary), retainedUsage ? ["Existing summary"] : []), "the error added a compaction record");
         });
         return "the provider error settled with no new compaction or provider request";
@@ -7028,7 +7028,7 @@ async function main() {
           const entries = readSession(path).entries;
           const last = entriesOfRole(entries, "assistant").at(-1);
           assert(last && entryMessageText(last) === "Completed answer", "missing completed answer");
-          assert(mock.requests.length === 1 && compactions(entries).length === 0 && !rpc.transcript.some(e => e.type === "auto_compaction_start"),
+          assert(mock.requests.length === 1 && compactions(entries).length === 0 && !rpc.transcript.some(e => e.type === "compaction_start"),
             `unexpected compaction with enabled=${enabled} and usage=${total}`);
         });
       }
@@ -7104,7 +7104,7 @@ async function main() {
         const entries = readSession(path).entries;
         const last = entriesOfRole(entries, "assistant").at(-1)?.message as RpcRow | undefined;
         assert(last?.stopReason === "stop" && (last.usage as RpcRow)?.totalTokens === 0, JSON.stringify(last));
-        assert(mock.requests.length === 1 && compactions(entries).length === 0 && !rpc.transcript.some(e => e.type === "auto_compaction_start"),
+        assert(mock.requests.length === 1 && compactions(entries).length === 0 && !rpc.transcript.some(e => e.type === "compaction_start"),
           "zero usage on a short turn unexpectedly started compaction");
       });
       return "the zero-usage turn settled without summarization under the configured 90-token threshold";
@@ -7520,7 +7520,7 @@ async function main() {
         await settledPrompt(rpc, "New question");
         const entries = readSession(path).entries;
         assert(Bun.deepEquals(compactions(entries).map(e => e.summary), ["Existing summary"]), JSON.stringify(entries));
-        assert(mock.requests.length === 1 && !rpc.transcript.some(e => e.type === "auto_compaction_start"), JSON.stringify(rpc.transcript));
+        assert(mock.requests.length === 1 && !rpc.transcript.some(e => e.type === "compaction_start"), JSON.stringify(rpc.transcript));
         const request = requestMessagesJson(mock.requests[0]);
         assert(request.includes("Existing summary") && request.includes("Earlier answer") && request.includes("New question"), request);
       });
@@ -7543,8 +7543,8 @@ async function main() {
         const entries = readSession(path).entries;
         const lastAnswer = entriesOfRole(entries, "assistant").at(-1)?.message as RpcRow | undefined;
         assert(lastAnswer?.stopReason === "stop" && (lastAnswer.usage as RpcRow).totalTokens === 0, "provider usage was not zero");
-        const events = rpc.transcript.filter(e => e.type === "auto_compaction_start" || e.type === "auto_compaction_end");
-        assert(Bun.deepEquals(events.map(e => e.type), ["auto_compaction_start", "auto_compaction_end"]), JSON.stringify(events));
+        const events = rpc.transcript.filter(e => e.type === "compaction_start" || e.type === "compaction_end");
+        assert(Bun.deepEquals(events.map(e => e.type), ["compaction_start", "compaction_end"]), JSON.stringify(events));
         const summaries = compactions(entries);
         assert(mock.requests.length === 2 && summaries.length === 1 && summaries[0].summary === "Estimated-size summary",
           "estimation did not persist a summary");
@@ -7806,7 +7806,7 @@ async function main() {
         mock.setTurns([retryableFailure]);
         await withSessionRpc(env, path, async rpc => {
           await settledPrompt(rpc, "Retry");
-          assert(mock.requests.length === 1 && !rpc.transcript.some(e => e.type === "auto_compaction_start"),
+          assert(mock.requests.length === 1 && !rpc.transcript.some(e => e.type === "compaction_start"),
             JSON.stringify(rpc.transcript));
         });
         const saved = readSession(path);
@@ -8158,6 +8158,435 @@ async function main() {
       assert(rows.length === 1 && Bun.deepEquals((rows[0].message as RpcRow).content, []), JSON.stringify(rows));
       return "the replacement normalized to an empty array in both RPC and JSONL";
     });
+
+    // Batch 4: session setup, restoration, and persistence through the compiled CLI.
+    await runScenario("[#20940] The agent directory determines the default persisted session location", async env => {
+      const expected = join(env.agentDir, "sessions", `--${env.cwd.slice(1).replace(/[/\\:]/g, "-")}--`);
+      mock.setTurns([{ text: "Saved reply" }]);
+      await withRpcArgs(env, [], async rpc => {
+        const state = await sessionCommand(rpc, "get_state");
+        assert(typeof state.sessionFile === "string" && dirname(state.sessionFile) === expected, JSON.stringify(state));
+        await settledPrompt(rpc, "Save here");
+        assert(readSession(state.sessionFile).header.id === state.sessionId, "default file held a different session");
+      });
+      return "the default project directory and the resulting JSONL file were both under the configured agent directory";
+    });
+
+    await runScenario("[#21077] An extension custom entry stays in the tree and out of the provider conversation", async env => {
+      const path = restoredTranscript(env, [user("First question")]);
+      const extension = 'export default pi => pi.on("session_start", () => pi.appendEntry("my_data", { foo: "bar" }));';
+      mock.setTurns([{ text: "Answer" }]);
+      await withTestExtension(env, path, extension, async rpc => {
+        await settledPrompt(rpc, "Continue");
+        const [root] = await sessionTree(rpc);
+        const custom = root.children[0]?.entry;
+        assert(root.entry.id === "e1" && custom?.type === "custom" && custom.parentId === "e1" &&
+          custom.customType === "my_data" && Bun.deepEquals(custom.data, { foo: "bar" }), JSON.stringify(root));
+        assert(Bun.deepEquals(transcriptTexts(await conversation(rpc)), [["user", "First question"], ["user", "Continue"], ["assistant", "Answer"]]),
+          "custom data leaked into the conversation or changed the message order");
+      });
+      const { entries } = readSession(path);
+      assert(entries.some(entry => entry.type === "custom" && entry.customType === "my_data") &&
+        !requestMessagesJson(mock.requests[0]).includes("my_data"), JSON.stringify(entries));
+      return "the custom record was linked beneath the user entry and omitted from the provider context";
+    });
+
+    async function navigateWithoutSummary(
+      env: IsolatedEnv, path: string, target: string, targetId: string, noOp: boolean, nextPrompt?: string,
+    ) {
+      const ttyEnv: Record<string, string> = { ...env.env, TERM: "xterm-256color", COLORTERM: "truecolor" };
+      delete ttyEnv.NO_COLOR;
+      const decode = new TextDecoder();
+      let output = "";
+      const before = readSession(path).raw;
+      const child = Bun.spawn([bin, ...sessionArgs(path), "--mode", "tui", "--offline", "--approve"], {
+        cwd: env.cwd,
+        env: ttyEnv,
+        terminal: { cols: 110, rows: 32, data(_, bytes) { output += decode.decode(bytes, { stream: true }); } },
+      });
+      const waitFor = async (token: string) => {
+        await waitUntil(() => output.includes(token) || child.exitCode !== null, 15_000, token);
+        assert(output.includes(token), output.slice(-1500));
+      };
+      try {
+        await waitFor("s9-oai/mock-model");
+        child.terminal.write("/tree\r");
+        await waitFor("Session Tree");
+        child.terminal.write(`${target}\r`);
+        await waitFor(`Switch to entry ${targetId}`);
+        child.terminal.write("\r");
+        await waitFor(noOp ? "Already at this point" : `Switched branch leaf to ${targetId}`);
+        assert(readFileSync(path, "utf8") === before && mock.requests.length === 0, "navigation wrote an entry or requested a summary");
+        // Submit the prefilled editor, or insert a fresh prompt when the editor is empty.
+        child.terminal.write(`${nextPrompt ?? ""}\r`);
+        await waitUntil(() => entryMessageText(readSession(path).entries.at(-1)!) === "Navigation reply", 15_000, "navigation reply");
+        child.terminal.write("\x04");
+        await waitUntil(() => child.exitCode !== null, 15_000, "TUI exit after navigation");
+        assert(child.exitCode === 0, output.slice(-1500));
+      } finally {
+        if (child.exitCode === null) child.kill("SIGKILL");
+        await child.exited;
+        child.terminal.close();
+      }
+      const saved = readSession(path);
+      assert(saved.raw.startsWith(before), "navigation or the next prompt rewrote the original branch");
+      return saved.entries;
+    }
+
+    for (const [title, target, targetId, noOp, users] of [
+      ["[#19032] Navigating to the root user entry prefills an editor on an empty branch", "RootQuestion", "e1", false, ["RootQuestion"]],
+      ["[#19033] Navigating to the current assistant leaves the editor empty", "RootReply", "e2", true, ["RootQuestion", "After navigation"]],
+      ["[#19038] Tree navigation without summarization adds no entry", "RootReply", "e2", false, ["RootQuestion", "After navigation"]],
+      ["[#19039] Selecting the current leaf is a no-op", "LatestReply", "e4", true, ["RootQuestion", "LaterQuestion", "After navigation"]],
+    ] as const) {
+      await runScenario(title, async env => {
+        const history = [user("RootQuestion"), restoredAssistant("RootReply")];
+        if (!noOp || targetId === "e4") history.push(user("LaterQuestion"), restoredAssistant("LatestReply"));
+        const path = restoredTranscript(env, history);
+        mock.setTurns([{ text: "Navigation reply" }]);
+        const entries = await navigateWithoutSummary(env, path, target, targetId, noOp, targetId === "e1" ? undefined : "After navigation");
+        assert(entries.every(entry => entry.type !== "branch_summary") && mock.requests.length === 1, JSON.stringify(entries));
+        assert(Bun.deepEquals(requestUserTexts(mock.requests[0]), users), requestMessagesJson(mock.requests[0]));
+        const next = entriesOfRole(entries, "user").at(-1);
+        assert(next && entryMessageText(next) === users.at(-1), JSON.stringify(next));
+        if (targetId === "e1") {
+          const parent = entries.find(entry => entry.id === next.parentId);
+          assert(next.parentId === null || (parent?.parentId === null && entryRole(parent) === "system"), JSON.stringify({ next, parent }));
+        } else {
+          assert(next.parentId === targetId, JSON.stringify(next));
+        }
+        return "the live tree selection and editor produced the expected next branch without a summary";
+      });
+    }
+
+    await runScenario("[#18982] Pre-prompt checks ignore high usage from before a persisted compaction", async env => {
+      const path = restoredTranscript(env, [
+        user("Before compaction"), restoredAssistant("Earlier answer", 600_000, 10_000),
+        { type: "compaction", summary: "Prior summary", firstKeptEntryId: "e1", tokensBefore: 610_000 },
+        user("Recovery payload"),
+      ]);
+      const before = compactions(readSession(path).entries);
+      mock.setTurns([{ text: "Resumed normally" }]);
+      await withSessionRpc(env, path, async rpc => {
+        await settledPrompt(rpc, "New prompt");
+        assert(!rpc.transcript.some(e => e.type === "compaction_start") && mock.requests.length === 1, JSON.stringify(rpc.transcript));
+        assert(Bun.deepEquals(compactions(readSession(path).entries), before), "stale usage wrote a second compaction");
+        const wire = requestMessagesJson(mock.requests[0]);
+        assert(wire.includes("Prior summary") && wire.includes("Recovery payload") && wire.includes("New prompt"), wire);
+      });
+      return "reopening kept the previous summary and issued the new prompt without another compaction";
+    });
+
+    const echoTool = `
+      pi.registerTool({
+        name: "echo", label: "Echo", description: "Echo a value",
+        parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+        execute: async (_id, { text }) => ({ content: [{ type: "text", text: "echo:" + text }], details: { text } }),
+      });
+    `;
+
+    for (const [title, waitInHandler] of [
+      ["[#21617] Tool results stay after their assistant when message end handlers yield", true],
+      ["[#21618] The assistant tool call is durable before extension tool_call runs", false],
+    ] as const) {
+      await runScenario(title, async env => {
+        const path = join(env.sessionsDir, "tool-order.jsonl");
+        const log = join(env.root, "handler-roles.json");
+        const source = `
+          import { readFileSync, writeFileSync } from "node:fs";
+          export default pi => {
+            ${echoTool}
+            ${waitInHandler ? `pi.on("message_end", async event => {
+              if (event.message.role === "assistant") await new Promise(resolve => setTimeout(resolve, 20));
+            });` : `pi.on("tool_call", () => {
+              const entries = readFileSync(${JSON.stringify(path)}, "utf8").trim().split("\\n").map(line => JSON.parse(line));
+              writeFileSync(${JSON.stringify(log)}, JSON.stringify(entries.filter(entry => entry.type === "message").map(entry => entry.message.role)));
+            });`}
+          };
+        `;
+        const calls = (waitInHandler ? ["one", "two"] : ["one"]).map(text => ({ id: `echo-${text}`, name: "echo", arguments: { text } }));
+        mock.setTurns([{ toolCalls: calls }, { text: "Done" }]);
+        await withTestExtension(env, path, source, async rpc => {
+          await settledPrompt(rpc, "Run the tool");
+          const stored = readSession(path).entries.filter(e => e.type === "message");
+          assert(Bun.deepEquals(stored.map(entryRole), ["system", "user", "assistant", ...calls.map(() => "toolResult"), "assistant"]), JSON.stringify(stored));
+          assert(Bun.deepEquals(entriesOfRole(stored, "toolResult").map(entry => (entry.message as RpcRow).toolCallId), calls.map(call => call.id)), "wrong persisted tool results");
+          if (!waitInHandler) assert(Bun.deepEquals(JSON.parse(readFileSync(log, "utf8")), ["system", "user", "assistant"]), "tool_call ran before assistant persistence");
+        }, ["--tools", "echo"]);
+        return "the persisted assistant and tool results remained linked in execution order";
+      });
+    }
+
+    await runScenario("[#20980] Explicit session IDs create a missing session and reopen the resulting file", async env => {
+      const id = "persisted-id";
+      mock.setTurns([{ text: "Saved response" }]);
+      const args = ["--session-dir", env.sessionsDir, "--session-id", id];
+      const first = await withRpcArgs(env, args, async rpc => {
+        const state = await sessionCommand(rpc, "get_state");
+        assert(state.sessionId === id && typeof state.sessionFile === "string" && !existsSync(state.sessionFile), JSON.stringify(state));
+        await settledPrompt(rpc, "Persist me");
+        assert(readSession(state.sessionFile).header.id === id, "persisted header lost the requested ID");
+        return state.sessionFile;
+      });
+      const raw = readSession(first).raw;
+      await withRpcArgs(env, args, async rpc => {
+        const state = await sessionCommand(rpc, "get_state");
+        assert(state.sessionFile === first && state.sessionId === id, JSON.stringify(state));
+        assert(Bun.deepEquals(transcriptTexts(await conversation(rpc)), [["user", "Persist me"], ["assistant", "Saved response"]]), "reopen lost the transcript");
+      });
+      assert(jsonlFiles(env).length === 1 && readFileSync(first, "utf8") === raw, "reopening created a second session");
+      return "the requested ID created one JSONL and both processes resolved the same session path";
+    });
+
+    await runScenario("[#21655] The finalized assistant cost replacement reaches message_end subscribers", async env => {
+      const source = `
+        export default pi => pi.on("message_end", event => {
+          const message = event.message;
+          if (message.role !== "assistant") return;
+          const usage = message.usage;
+          return { message: { ...message, usage: { ...usage, cost: { ...usage.cost, total: 0.123 } } } };
+        });
+      `;
+      const path = join(env.sessionsDir, "subscriber-cost.jsonl");
+      const cost = (message: RpcRow | undefined) => ((message?.usage as RpcRow | undefined)?.cost as RpcRow | undefined)?.total;
+      mock.setTurns([{ text: "Hello" }]);
+      await withTestExtension(env, path, source, async rpc => {
+        await settledPrompt(rpc, "Hi");
+        const ends = rpc.transcript.filter(event => event.type === "message_end" && (event.message as RpcRow)?.role === "assistant");
+        assert(ends.length === 1 && cost(ends[0].message as RpcRow) === 0.123, JSON.stringify(ends));
+        assert(cost((await conversation(rpc)).at(-1)) === 0.123, "RPC context did not receive the finalized replacement");
+      });
+      return "the final assistant event and session context shared the overridden cost";
+    });
+
+    await runScenario("[#21803] A context handler's in-place message edit reaches the provider without persisting", async env => {
+      const path = join(env.sessionsDir, "in-place-context.jsonl");
+      const source = `
+        export default pi => pi.on("context", async event => {
+          event.messages.splice(0, 0, {
+            role: "user", content: [{ type: "text", text: "injected" }], timestamp: 0,
+          });
+        });
+      `;
+      mock.setTurns([{ text: "Done" }]);
+      await withTestExtension(env, path, source, async rpc => {
+        await settledPrompt(rpc, "hello");
+      }, ["--tools", "read"]);
+      assert(mock.requests.length === 1, "context edit did not reach a single request");
+      const [request] = mock.requests;
+      assert(Bun.deepEquals((request.body.messages as RpcRow[]).map(message => message.role), ["system", "user", "user"]) &&
+        Bun.deepEquals(requestUserTexts(request), ["injected", "hello"]), requestMessagesJson(request));
+      assert((request.body.tools as { function: { name: string } }[]).some(tool => tool.function.name === "read"), "context edit dropped declared tools");
+      assert(Bun.deepEquals(entriesOfRole(readSession(path).entries, "user").map(entryMessageText), ["hello"]), "ephemeral content was persisted");
+      return "the provider saw the in-place injection and the original tool, while JSONL kept the original prompt";
+    });
+
+    await runScenario("[#21515] Idle extension commands complete without pending messages or a provider turn", async env => {
+      const path = join(env.sessionsDir, "command-only.jsonl");
+      const log = join(env.root, "args.txt");
+      const source = `
+        import { appendFileSync } from "node:fs";
+        export default pi => pi.registerCommand("testcmd", {
+          description: "Record command arguments",
+          handler: async args => appendFileSync(${JSON.stringify(log)}, args + "\\n"),
+        });
+      `;
+      await withTestExtension(env, path, source, async rpc => {
+        for (const text of ["hello world", "another command"]) {
+          await sessionCommand(rpc, "prompt", { message: `/testcmd ${text}` });
+          assert((await sessionCommand(rpc, "get_state")).pendingMessageCount === 0, "idle command was queued");
+        }
+        assert(readFileSync(log, "utf8") === "hello world\nanother command\n", "idle commands lost or reordered their arguments");
+        assert((await conversation(rpc)).length === 0 && !rpc.transcript.some(event => event.type === "agent_start"), "command started an agent run");
+      });
+      assert(mock.requests.length === 0 && !existsSync(path), "command called the provider or created a transcript");
+      return "both commands ran synchronously from idle without queue entries, provider traffic, or persisted messages";
+    });
+
+    await runScenario("[#21208] Default tool modifiers affect the provider request", async env => {
+      for (const [selection, expected] of [
+        [["+codemode", "-write"], ["read", "bash", "edit", "codemode"]],
+        [["read", "+grep", "+read"], ["read", "grep"]],
+      ]) {
+        writeFileSync(env.settingsJsonPath, JSON.stringify(defaultSettingsObj({ defaultTools: selection })));
+        mock.reset();
+        mock.setTurns([{ text: "Done" }]);
+        const result = await runMito(bin, cliArgs("s9-oai", "mock-model", ["--print", "Check the enabled tools"]), env);
+        assert(result.code === 0 && mock.requests.length === 1, result.stderr);
+        const tools = (mock.requests[0].body.tools as { function: { name: string } }[]).map(tool => tool.function.name);
+        assert(Bun.deepEquals(tools, expected), JSON.stringify({ selection, tools }));
+      }
+      return "modifiers applied to built-in defaults and to an explicit selection without duplicating a tool";
+    });
+
+    await runScenario("[#21517] Follow-up submitted during a tool call waits for the original tool loop", async env => {
+      const path = join(env.sessionsDir, "follow-up-order.jsonl");
+      const release = join(env.cwd, "release-follow-up");
+      mock.setTurns([
+        { toolCalls: [{ id: "wait", name: "bash", arguments: { command: 'while [ ! -f release-follow-up ]; do sleep 0.05; done; printf "released"' } }] },
+        { text: "Original answer" }, { text: "Follow-up response" },
+      ]);
+      await withRpcArgs(env, ["--session", path, "--tools", "bash"], async rpc => {
+        try {
+          await sessionCommand(rpc, "prompt", { message: "Start" });
+          await rpc.waitFor(e => e.type === "tool_execution_start" && e.toolCallId === "wait", "blocked tool");
+          await sessionCommand(rpc, "follow_up", { message: "After current run" });
+          assert((await sessionCommand(rpc, "get_state")).pendingMessageCount === 1, "follow-up did not queue");
+        } finally {
+          writeFileSync(release, "");
+        }
+        await rpc.waitFor(e => e.type === "agent_settled", "follow-up settlement");
+        await sessionCommand(rpc, "get_entries");
+      });
+      assert(mock.requests.length === 3 && Bun.deepEquals(requestUserTexts(mock.requests[1]), ["Start"]) &&
+        Bun.deepEquals(requestUserTexts(mock.requests[2]), ["Start", "After current run"]), "queued input interrupted the tool continuation");
+      const { entries } = readSession(path);
+      assert(Bun.deepEquals(entriesOfRole(entries, "assistant").map(entryMessageText), ["", "Original answer", "Follow-up response"]), JSON.stringify(entries));
+      return "the first tool loop finished before the queued message reached the next provider request";
+    });
+
+    await runScenario("[#21535] Session settlement waits for retry and a yielding assistant message handler", async env => {
+      const path = join(env.sessionsDir, "delayed-retry.jsonl");
+      const done = join(env.root, "assistant-observed");
+      const source = `
+        import { writeFileSync } from "node:fs";
+        export default pi => pi.on("message_end", async event => {
+          if (event.message.role !== "assistant") return;
+          await new Promise(resolve => setTimeout(resolve, 30));
+          if (event.message.stopReason === "stop") writeFileSync(${JSON.stringify(done)}, "done");
+        });
+      `;
+      const gate = makeGate();
+      mock.setTurns([retryableFailure, { text: "Recovered", hold: gate.hold }]);
+      await withTestExtension(env, path, source, async rpc => {
+        try {
+          await sessionCommand(rpc, "prompt", { message: "Test" });
+          await rpc.waitFor(e => e.type === "auto_retry_start", "retry start");
+          await waitUntil(() => mock.requests.length === 2, 15_000, "retried provider request");
+          assert(!existsSync(done) && !rpc.transcript.some(e => e.type === "agent_settled"), "prompt settled while the retry was held");
+        } finally {
+          gate.release();
+        }
+        await rpc.waitFor(e => e.type === "agent_settled", "retried prompt settlement");
+        assert(readFileSync(done, "utf8") === "done", "assistant hook was still running at settlement");
+        assert(rpc.transcript.some(e => e.type === "auto_retry_end" && e.success === true), "retry did not complete successfully");
+      });
+      assert(entryMessageText(readSession(path).entries.at(-1)!) === "Recovered", "retry answer was not persisted");
+      return "settlement followed the retry response, yielding extension handler, and persisted final answer";
+    }, { settingsObj: { retry: { enabled: true, maxRetries: 3, baseDelayMs: 1, provider: { maxRetries: 0 } } } });
+
+    await runScenario("[#21542] A complete tool turn emits the ordered message, tool, and settlement events", async env => {
+      const path = join(env.sessionsDir, "tool-events.jsonl");
+      mock.setTurns([{ toolCalls: [{ id: "echo-call", name: "echo", arguments: { text: "hello" } }] }, { text: "Done" }]);
+      await withTestExtension(env, path, `export default pi => { ${echoTool} };`, async rpc => {
+        await settledPrompt(rpc, "Hi");
+        const events: string[] = [];
+        for (const event of rpc.transcript) {
+          const type = String(event.type);
+          if (type === "message_start" || type === "message_end") events.push(`${type}:${(event.message as RpcRow).role}`);
+          else if (type === "tool_execution_start" || type === "tool_execution_end") events.push(`${type}:${event.toolName}`);
+          else if (type === "message_update") {
+            if (events.at(-1) !== type) events.push(type);
+          } else if (["agent_start", "turn_start", "turn_end", "agent_end", "agent_settled"].includes(type)) events.push(type);
+        }
+        assert(Bun.deepEquals(events, [
+          "agent_start", "turn_start", "message_start:system", "message_end:system",
+          "message_start:user", "message_end:user", "message_start:assistant", "message_update", "message_end:assistant",
+          "tool_execution_start:echo", "tool_execution_end:echo", "message_start:toolResult", "message_end:toolResult", "turn_end",
+          "turn_start", "message_start:assistant", "message_update", "message_end:assistant", "turn_end", "agent_end", "agent_settled",
+        ]), JSON.stringify(events));
+      }, ["--tools", "echo"]);
+      const [result] = entriesOfRole(readSession(path).entries, "toolResult");
+      assert(contentText((result?.message as RpcRow | undefined)?.content) === "echo:hello", JSON.stringify(result));
+      return "the live RPC subscriber observed the tool call, result, response, and final settlement in order";
+    });
+
+    for (const [title, busy] of [
+      ["[#21502] Idle input handlers receive no streaming behavior for a prompt", false],
+      ["[#21503] Busy input handlers receive the requested follow-up behavior", true],
+    ] as const) {
+      await runScenario(title, async env => {
+        const gate = makeGate();
+        const log = join(env.root, "input-events.jsonl");
+        const source = `
+          import { appendFileSync } from "node:fs";
+          export default pi => pi.on("input", ({ text, streamingBehavior }) => {
+            appendFileSync(${JSON.stringify(log)}, JSON.stringify([text, streamingBehavior ?? null]) + "\\n");
+          });
+        `;
+        const path = join(env.sessionsDir, "input.jsonl");
+        mock.setTurns(busy ? [{ text: "First response", hold: gate.hold }, { text: "Follow-up response" }] : [{ text: "Idle response" }]);
+        await withTestExtension(env, path, source, async rpc => {
+          try {
+            await sessionCommand(rpc, "prompt", { message: "First", streamingBehavior: "followUp" });
+            if (busy) {
+              await rpc.waitFor(e => e.type === "message_update", "held first response");
+              const queued = await sessionCommand(rpc, "prompt", { message: "Follow-up", streamingBehavior: "followUp" });
+              assert(queued.disposition === "queued" && mock.requests.length === 1, JSON.stringify(queued));
+            }
+            const rows = readFileSync(log, "utf8").trim().split("\n").map(row => JSON.parse(row));
+            assert(Bun.deepEquals(rows, busy ? [["First", null], ["Follow-up", "followUp"]] : [["First", null]]), JSON.stringify(rows));
+          } finally {
+            gate.release();
+          }
+          await rpc.waitFor(e => e.type === "agent_settled", "input turn settlement");
+          await sessionCommand(rpc, "get_entries");
+        });
+        assert(Bun.deepEquals(entriesOfRole(readSession(path).entries, "user").map(entryMessageText), busy ? ["First", "Follow-up"] : ["First"]), "wrong persisted input order");
+        return "the extension observed the streaming policy only on input submitted during an active turn";
+      });
+    }
+
+    await runScenario("[#21859] A custom tool without a prompt snippet remains callable without a prompt description", async env => {
+      const path = join(env.sessionsDir, "unsnippeted-tool.jsonl");
+      const source = `export default pi => { ${echoTool} };`;
+      mock.setTurns([{ toolCalls: [{ id: "snippet", name: "echo", arguments: { text: "run" } }] }, { text: "Done" }]);
+      await withTestExtension(env, path, source, rpc => settledPrompt(rpc, "Run the tool"), ["--tools", "read,echo"]);
+      const first = mock.requests[0];
+      const system = (first.body.messages as RpcRow[]).find(message => message.role === "system");
+      const names = (first.body.tools as { function: { name: string } }[]).map(tool => tool.function.name);
+      assert(names.includes("echo") && typeof system?.content === "string" &&
+        system.content.includes("- read:") && !system.content.includes("- echo:"), JSON.stringify(first.body));
+      const [result] = entriesOfRole(readSession(path).entries, "toolResult");
+      assert(contentText((result?.message as RpcRow | undefined)?.content) === "echo:run", JSON.stringify(result));
+      return "the callable tool stayed out of the textual tool section because it had no prompt snippet";
+    });
+
+    await runScenario("[#21564] A direct extension tool result keeps its data without nested-call metadata", async env => {
+      const path = join(env.sessionsDir, "direct-result.jsonl");
+      mock.setTurns([{ toolCalls: [{ id: "direct-call", name: "echo", arguments: { text: "x" } }] }, { text: "Done" }]);
+      const source = `export default pi => { ${echoTool} };`;
+      const verify = (result: RpcRow | undefined) => {
+        assert(result?.toolCallId === "direct-call" && result.toolName === "echo" && result.isError === false &&
+          contentText(result.content) === "echo:x" && !Object.hasOwn(result, "nestedCalls"), JSON.stringify(result));
+      };
+      await withTestExtension(env, path, source, async rpc => {
+        await settledPrompt(rpc, "Go");
+        verify((await conversation(rpc)).find(row => row.role === "toolResult"));
+      }, ["--tools", "echo"]);
+      verify(entriesOfRole(readSession(path).entries, "toolResult")[0]?.message as RpcRow);
+      await withSessionRpc(env, path, async rpc => verify((await conversation(rpc)).find(row => row.role === "toolResult")));
+      return "a direct tool result retained its ID, text, and shape on disk and after replay";
+    });
+
+    for (const [title, flag, check] of [
+      ["[#21647] Disabling built-in tools leaves a session with no active default tools", "--no-builtin-tools", "<tools>\n(none)\n"],
+      ["[#21850] A session without tools declares an empty tool section", "--no-tools", "<tools>\n(none)\n"],
+      ["[#21851] The saved prompt still gives file path guidance with tools disabled", "--no-tools", "Show file paths clearly"],
+    ] as const) {
+      await runScenario(title, async env => {
+        const path = join(env.sessionsDir, "empty-tools.jsonl");
+        mock.setTurns([{ text: "Done" }]);
+        const result = await runMito(bin, cliArgs("s9-oai", "mock-model", [flag, "--session", path, "--print", "Check the prompt"]), env);
+        assert(result.code === 0 && mock.requests.length === 1, result.stderr);
+        const message = (mock.requests[0].body.messages as RpcRow[]).find(row => row.role === "system");
+        assert(typeof message?.content === "string" && message.content.includes(check) && !message.content.includes("- read:"), JSON.stringify(message));
+        assert(!mock.requests[0].body.tools || Bun.deepEquals(mock.requests[0].body.tools, []), "disabled tools appeared in the provider request");
+        const [saved] = entriesOfRole(readSession(path).entries, "system");
+        assert(saved && contentText((saved.message as RpcRow).content).includes(check), JSON.stringify(saved));
+        return "the provider and stored system declaration both reflected the no-tools session configuration";
+      });
+    }
 
   } finally {
     mock.stop();

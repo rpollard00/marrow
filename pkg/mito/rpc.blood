@@ -277,6 +277,13 @@ pub fn should_emit_session_event_json(ev: marrow.mito_core.SessionEvent) -> bool
 /// Serializes a `SessionEvent` into an upstream-compatible `--mode json` NDJSON line
 /// with `partial` stripped from streaming `message_update` events (N21 + Prior #37 parity).
 pub fn encode_session_event_json(ev: marrow.mito_core.SessionEvent) -> str {
+    if ev is .CompactionStart { return encode_compaction_start("overflow") }
+    if ev is .CompactionEnd { summary, kept_entries } {
+        if compaction_failed(summary, kept_entries) {
+            return encode_compaction_failure("overflow", summary)
+        }
+        return encode_compaction_end("overflow", .None, false, false)
+    }
     let w = std.json.Writer.new()
     w.object { mut w =>
         match ev {
@@ -348,14 +355,7 @@ pub fn encode_session_event_json(ev: marrow.mito_core.SessionEvent) -> str {
                     }
                 }
             }
-            .CompactionStart => {
-                w.field_str("type", "auto_compaction_start")
-            }
-            .CompactionEnd { summary, kept_entries } => {
-                w.field_str("type", "auto_compaction_end")
-                w.field_str("summary", summary)
-                w.field_u64("keptEntries", kept_entries)
-            }
+            .CompactionStart | .CompactionEnd { .. } => ()
             .AgentEnd { turns, last_message, messages, system_message, system_timestamp_ms, aborted } => {
                 w.field_str("type", "agent_end")
                 w.field_u64("turns", turns.to_u64())
@@ -384,6 +384,65 @@ pub fn encode_session_event_json(ev: marrow.mito_core.SessionEvent) -> str {
         }
     }
     w.finish()
+}
+
+priv fn encode_compaction_start(reason: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("type", "compaction_start")
+        w.field_str("reason", reason)
+    }
+    w.finish()
+}
+
+priv fn encode_compaction_end(
+    reason: str,
+    result: Option<marrow.mito_core.SessionEntry>,
+    aborted: bool,
+    will_retry: bool,
+    error_message: Option<str> = .None
+) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("type", "compaction_end")
+        w.field_str("reason", reason)
+        if result is .Some(entry) && entry.payload is .Compaction { summary, first_kept_entry_id, tokens_before, .. } {
+            w.field_object("result") { mut w =>
+                w.field_str("summary", summary)
+                w.field_str("firstKeptEntryId", first_kept_entry_id)
+                w.field_u64("tokensBefore", tokens_before)
+                if entry.recorded_usage is .Some(usage) { write_usage(mut w, usage) }
+            }
+        }
+        w.field_bool("aborted", aborted)
+        w.field_bool("willRetry", will_retry)
+        if error_message is .Some(message) { w.field_str("errorMessage", message) }
+    }
+    w.finish()
+}
+
+priv fn compaction_failed(summary: str, kept_entries: u64) -> bool {
+    kept_entries == 0u64 && (summary == "Compaction aborted"
+        || summary.starts_with("Compaction failed:")
+        || summary == "Failed to persist compaction"
+        || summary.contains("recovery failed after one compact-and-retry attempt"))
+}
+
+priv fn encode_manual_compaction_failure(detail: str, aborted: bool) -> str {
+    let error_message: Option<str> = if aborted { .None } else { .Some("Compaction failed: $detail") }
+    encode_compaction_end("manual", .None, aborted, false, error_message)
+}
+
+priv fn encode_compaction_failure(reason: str, summary: str) -> str {
+    let aborted = summary == "Compaction aborted"
+    let error_message: Option<str> = if aborted { .None }
+        else if reason == "manual" || summary.contains("recovery failed after one compact-and-retry attempt") { .Some(summary.clone()) }
+        else {
+            let detail = (try std.text.strip_prefix(summary, "Compaction failed: ")).ok() ?? summary.clone()
+            let prefix = if reason == "overflow" { "Context overflow recovery failed" } else { "Auto-compaction failed" }
+            .Some("$prefix: $detail")
+        }
+    encode_compaction_end(reason, .None, aborted, false, error_message)
 }
 
 /// Serializes an external driver event (`agy`/`codex`) for `--mode json` and RPC.
@@ -1679,11 +1738,11 @@ pub fn RpcSession.handle_line(
             return [encode_rpc_err(req_id_raw, cmd, "bash requires non-empty 'command'")]
         }
         let (output, exit_code, truncated) = exec_rpc_bash_cmd(command, sess.cwd)
-        let _ = (try sess.engine.store.append(timestamp, .CustomMessage {
-            custom_type: "bashExecution",
-            content: "$ $command\n$output",
-            display: true,
-        })).ok()
+        sess.engine.record_bash_result(command, marrow.mito_core.BashRunResult {
+            output: output.clone(),
+            exit_code: .Some(exit_code.to_i64()),
+            truncated,
+        }, timestamp)
         let out_lines: Vec<str> = []
         if !output.is_empty() {
             let uw = std.json.Writer.new()
@@ -2212,12 +2271,12 @@ pub fn RpcSession.handle_line(
         let comp_res = try sess.engine.compact(timestamp, keep_tail, mut evs)
         sess.is_compacting = false
         let out: Vec<str> = []
-        for ev in evs {
-            out.push(encode_session_event_json(ev))
-        }
+        if evs.contains(.CompactionStart) { out.push(encode_compaction_start("manual")) }
         match comp_res {
             .Ok(summary) => {
-                let (first_kept, tokens_before) = last_compaction_metadata(sess.engine.store.entries)
+                let result = last_compaction_entry(sess.engine.store.entries)
+                let (first_kept, tokens_before) = compaction_metadata(result)
+                out.push(encode_compaction_end("manual", result, false, false))
                 let w = std.json.Writer.new()
                 w.object { mut w =>
                     write_rpc_id(mut w, req_id_raw)
@@ -2233,7 +2292,11 @@ pub fn RpcSession.handle_line(
                 out.push(w.finish())
             }
             .Err(err) => {
-                out.push(encode_rpc_err(req_id_raw, cmd, format_engine_error(err)))
+                let detail = format_engine_error(err)
+                if evs.contains(.CompactionStart) {
+                    out.push(encode_manual_compaction_failure(detail, false))
+                }
+                out.push(encode_rpc_err(req_id_raw, cmd, detail))
             }
         }
         return out
@@ -2422,7 +2485,8 @@ pub fn RpcSession.handle_line_live(
         sess.is_compacting = false
         return match comp_res {
             .Ok(summary) => {
-                let (first_kept, tokens_before) = last_compaction_metadata(sess.engine.store.entries)
+                let result = last_compaction_entry(sess.engine.store.entries)
+                let (first_kept, tokens_before) = compaction_metadata(result)
                 let w = std.json.Writer.new()
                 w.object { mut w =>
                     write_rpc_id(mut w, req_id_raw)
@@ -2435,22 +2499,34 @@ pub fn RpcSession.handle_line_live(
                         w.field_u64("tokensBefore", tokens_before)
                     }
                 }
-                [w.finish()]
+                [encode_compaction_end("manual", result, false, false), w.finish()]
             }
-            .Err(err) => [encode_rpc_err(req_id_raw, cmd, format_engine_error(err))]
+            .Err(err) => {
+                let detail = format_engine_error(err)
+                let response = encode_rpc_err(req_id_raw, cmd, detail)
+                if !evs.contains(.CompactionStart) { [response] }
+                else {
+                    [encode_manual_compaction_failure(detail, sess.engine.last_compaction_aborted), response]
+                }
+            }
         }
     }
 
     sess.handle_line(line, timestamp)
 }
 
-priv fn last_compaction_metadata(entries: Vec<marrow.mito_core.SessionEntry>) -> (str, u64) {
+priv fn last_compaction_entry(entries: Vec<marrow.mito_core.SessionEntry>) -> Option<marrow.mito_core.SessionEntry> {
     let i = entries.len()
     while i > 0u64 {
         i = i - 1u64
-        if entries[i].payload is .Compaction { first_kept_entry_id, tokens_before, .. } {
-            return (first_kept_entry_id.clone(), tokens_before)
-        }
+        if entries[i].payload is .Compaction { .. } { return .Some(entries[i].clone()) }
+    }
+    .None
+}
+
+priv fn compaction_metadata(entry: Option<marrow.mito_core.SessionEntry>) -> (str, u64) {
+    if entry is .Some(saved) && saved.payload is .Compaction { first_kept_entry_id, tokens_before, .. } {
+        return (first_kept_entry_id.clone(), tokens_before)
     }
     ("", 0u64)
 }
@@ -2477,16 +2553,43 @@ priv fn write_jsonl_lines_locked(
 
 /// Thread-safe live JSONL observer used by async RPC worker tasks.
 priv layer LockedLiveJsonObserver(
-    stdout_lock: std.sync.Shared<std.sync.Mutex<()>>
+    stdout_lock: std.sync.Shared<std.sync.Mutex<()>>,
+    retry_state: std.sync.Shared<std.sync.Mutex<RpcRetryState>>,
+    manual: bool
 ): marrow.mito_core.SessionObserver
     needs { std.sys.Stdio, DurableSink }
 {
     fn on_event(ev: marrow.mito_core.SessionEvent) -> () {
         DurableSink.on_durable_event(ev)
-        if should_emit_session_event_json(ev) {
-            let line = encode_session_event_json(ev)
-            let _ = write_jsonl_lines_locked(stdout_lock, [line])
+        if !should_emit_session_event_json(ev) { return }
+        if ev is .TurnEnd { message, .. } {
+            retry_state.with_mutex { mut state =>
+                state.completed_overflow = message.stop_reason == .Stop
+                    && marrow.mito_ai.is_context_overflow(message, state.context_window)
+            }
         }
+        let line = match ev {
+            .CompactionStart => {
+                let reason = retry_state.with_mutex { state => rpc_compaction_reason(state, manual) }
+                encode_compaction_start(reason)
+            }
+            .CompactionEnd { summary, kept_entries } => {
+                // The engine's completion hook supplies the persisted result and retry decision.
+                // Only failure notifications lack a matching hook.
+                if manual || kept_entries != 0u64 { return }
+                let (reason, completed) = retry_state.with_mutex { mut state =>
+                    let reason = rpc_compaction_reason(state, false)
+                    let completed = state.compaction_result_emitted
+                    state.compaction_result_emitted = false
+                    state.threshold_compaction = false
+                    (reason, completed)
+                }
+                if completed || !compaction_failed(summary, kept_entries) { return }
+                encode_compaction_failure(reason, summary)
+            }
+            _ => encode_session_event_json(ev)
+        }
+        let _ = write_jsonl_lines_locked(stdout_lock, [line])
     }
 }
 
@@ -2866,6 +2969,45 @@ priv fn try_exec_rpc_extension_command(
 priv struct RpcRetryState {
     pub deadline_ns: u64 = 0u64
     pub aborted: bool = false
+    pub threshold_compaction: bool = false
+    pub manual_compaction: bool = false
+    pub context_window: u64 = 0u64
+    pub completed_overflow: bool = false
+    pub compaction_result_emitted: bool = false
+}
+
+priv fn rpc_compaction_reason(state: RpcRetryState, manual: bool) -> str {
+    if manual || state.manual_compaction { return "manual" }
+    // The settlement loop uses the threshold path for a completed response over the window.
+    if state.threshold_compaction && !state.completed_overflow { return "threshold" }
+    "overflow"
+}
+
+priv fn set_rpc_compaction_mode(
+    state: std.sync.Shared<std.sync.Mutex<RpcRetryState>>,
+    message: str,
+    context_window: u64
+) -> () {
+    let command = message.trim()
+    state.with_mutex { mut retry =>
+        retry = RpcRetryState {
+            manual_compaction: command == "/compact" || command.starts_with("/compact "),
+            context_window,
+        }
+    }
+}
+
+priv fn merge_rpc_prompt_engine(
+    mut session: RpcSession,
+    engine: marrow.mito_core.SessionEngine,
+    timestamp: str
+) -> () needs { std.sys.Fs } {
+    let pending_bash = std.mem.take(mut session.engine.pending_bash_messages)
+    session.engine = engine.clone()
+    for result in pending_bash {
+        session.engine.pending_bash_messages.push(result.clone())
+    }
+    session.engine.flush_pending_bash_messages(timestamp)
 }
 
 priv layer RpcRetryObserver(
@@ -2897,8 +3039,29 @@ priv layer RpcRetryObserver(
         state.with_mutex { retry => retry.aborted }
     }
 
+    fn compaction_reason(reason: str) -> () {
+        state.with_mutex { mut retry => retry.threshold_compaction = reason == "threshold" }
+    }
+
+    fn compaction_finished(event: marrow.mito_core.SessionCompactEvent) -> () {
+        let (reason, will_retry) = state.with_mutex { mut retry =>
+            let reason = rpc_compaction_reason(retry, false)
+            // The legacy keep-tail engine path fires the manual hook after its raw end event.
+            // When invoked for automatic compaction it is the compact-and-retry path.
+            let legacy = event.reason == "manual"
+            retry.compaction_result_emitted = !legacy
+            let will_retry = if legacy { !retry.manual_compaction } else { event.will_retry }
+            (reason, will_retry)
+        }
+        let line = encode_compaction_end(reason, .Some(event.compaction_entry.clone()), false, will_retry)
+        let _ = write_jsonl_lines_locked(output, [line])
+    }
+
     fn end(success: bool, attempt: u32, final_error: Option<str>) -> () {
-        state.with_mutex { mut retry => retry = RpcRetryState {} }
+        state.with_mutex { mut retry =>
+            retry.deadline_ns = 0u64
+            retry.aborted = false
+        }
         let w = std.json.Writer.new()
         w.object { mut w =>
             w.field_str("type", "auto_retry_end")
@@ -3172,7 +3335,7 @@ priv fn handle_rpc_async_line(
             marrow.sys.OpenSslTls,
             http.DnsLookup,
             GuardedLocalToolRunnerAdapter(cwd, 120_000u64, allowed_tools),
-            LockedLiveJsonObserver(stdout_lock),
+            LockedLiveJsonObserver(stdout_lock, retry_state, cmd == "compact"),
             marrow.mito_core.ForwardAiToSessionObserver,
             marrow.mito_ai.ObservedHttpTransport
         } {
@@ -3184,6 +3347,135 @@ priv fn handle_rpc_async_line(
         std.sys.Stdio.eprintln(sw)
     }
     write_jsonl_lines_locked(stdout_lock, out_lines)
+}
+
+priv fn run_rpc_bash_worker(
+    bash_ch: std.sync.Channel<RpcBashJob>,
+    sess_box: std.sync.Shared<std.sync.Mutex<RpcSession>>,
+    stdout_lock: std.sync.Shared<std.sync.Mutex<()>>,
+    bash_aborted: std.sync.Shared<std.sync.Atomic<bool>>,
+    bash_stopping: std.sync.Shared<std.sync.Atomic<bool>>,
+    ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>,
+    cwd: str
+) -> () needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock,
+    std.sys.ProcSys, marrow.sys.PiSysFfi, RpcBashFfi, RpcBashGroupOpen
+} {
+    let bw_sess = sess_box.share()
+    let bw_out = stdout_lock.share()
+    let bw_aborted = bash_aborted.share()
+    let bw_stopping = bash_stopping.share()
+    let bw_ext = ext_host.share()
+    let bw_cwd = cwd.clone()
+    defer std.sync.Shared.release_mutex(move bw_sess)
+    defer std.sync.Shared.release_mutex(move bw_out)
+    defer std.sync.Shared.release_atomic(move bw_aborted)
+    defer std.sync.Shared.release_atomic(move bw_stopping)
+    defer close_shared_ext_host(move bw_ext)
+
+    let groups = RpcBashGroups {}
+    defer close_rpc_bash_groups(groups)
+    loop {
+        let .Ok(bjob) = try bash_ch.recv() else { break }
+        if (bw_stopping.with { a => a.load(.SeqCst) }) { break }
+        // Emit `user_bash` extension hook and fail closed on thrown/invalid results (#9068).
+        let ub_pw = std.json.Writer.new()
+        ub_pw.object { mut w =>
+            w.field_str("type", "user_bash")
+            w.field_str("command", bjob.command)
+            w.field_bool("excludeFromContext", false)
+            w.field_str("cwd", bw_cwd)
+        }
+        let ub_opts = marrow.mito_extensions.ExtCallOptions {
+            cwd: bw_cwd.clone(),
+            has_ui: false,
+            mode: "rpc",
+        }
+        if ext_host_emit_event(bw_ext, "user_bash", ub_pw.finish(), ub_opts) is .Some(ub_res) {
+            if ub_res.blocked || !ub_res.errors.is_empty() {
+                let err_msg = if !ub_res.reason.is_empty() {
+                    ub_res.reason.clone()
+                } else if !ub_res.errors.is_empty() {
+                    ub_res.errors[0u64].error.clone()
+                } else {
+                    "user_bash handler failed"
+                }
+                let ev_w = std.json.Writer.new()
+                ev_w.object { mut w =>
+                    w.field_str("type", "extension_error")
+                    w.field_str("event", "user_bash")
+                    w.field_str("error", err_msg)
+                }
+                let _ = write_jsonl_lines_locked(bw_out, [
+                    ev_w.finish(),
+                    encode_rpc_err(bjob.req_id_raw, "bash", err_msg),
+                ])
+                continue
+            }
+            if ub_res.action == "handled" {
+                let pbytes = std.bytes.of_str(ub_res.payload_json)
+                let pcur = std.json.Cursor.new(pbytes.view_of())
+                if c_field(pcur, "result") is .Some(rc) {
+                    if c_raw(rc) is .Some(raw_res) {
+                        let rw = std.json.Writer.new()
+                        rw.object { mut w =>
+                            write_rpc_id(mut w, bjob.req_id_raw)
+                            w.field_str("type", "response")
+                            w.field_str("command", "bash")
+                            w.field_bool("success", true)
+                            write_raw_json_or(mut w, "data", raw_res, "{}")
+                        }
+                        let _ = write_jsonl_lines_locked(bw_out, [rw.finish()])
+                        continue
+                    }
+                }
+            }
+        }
+        let (output, exit_code, cancelled, truncated, full_output_path) = exec_rpc_bash_abortable(
+            bjob.command,
+            bw_cwd,
+            mut groups,
+            bw_aborted,
+            bw_stopping,
+        )
+        bw_sess.with_mutex { mut s =>
+            s.engine.record_bash_result(bjob.command, marrow.mito_core.BashRunResult {
+                output: output.clone(),
+                exit_code: .Some(exit_code.to_i64()),
+                cancelled,
+                truncated,
+                full_output_path: full_output_path.clone(),
+            }, bjob.timestamp)
+        }
+        let out_lines: Vec<str> = []
+        if !cancelled && !output.is_empty() {
+            let uw = std.json.Writer.new()
+            uw.object { mut w =>
+                w.field_str("type", "bash_execution_update")
+                write_rpc_id(mut w, bjob.req_id_raw)
+                w.field_str("delta", output)
+            }
+            out_lines.push(uw.finish())
+        }
+        let w = std.json.Writer.new()
+        w.object { mut w =>
+            write_rpc_id(mut w, bjob.req_id_raw)
+            w.field_str("type", "response")
+            w.field_str("command", "bash")
+            w.field_bool("success", true)
+            w.field_object("data") { mut w =>
+                w.field_str("output", if cancelled { "" } else { output })
+                w.field_i64("exitCode", exit_code.to_i64())
+                w.field_bool("cancelled", cancelled)
+                w.field_bool("truncated", truncated)
+                if full_output_path is .Some(fp) {
+                    w.field_str("fullOutputPath", fp)
+                }
+            }
+        }
+        out_lines.push(w.finish())
+        let _ = write_jsonl_lines_locked(bw_out, out_lines)
+    }
 }
 
 /// Runs the production async stdin/stdout JSONL RPC loop with:
@@ -3303,380 +3595,22 @@ pub fn run_rpc_stdio_async(
             }
         }
         let bash_worker = fork {
-            let bw_sess = sess_box.share()
-            let bw_out = stdout_lock.share()
-            let bw_aborted = bash_aborted.share()
-            let bw_stopping = bash_stopping.share()
-            let bw_ext = ext_host.share()
-            let bw_cwd = cwd.clone()
-            defer std.sync.Shared.release_mutex(move bw_sess)
-            defer std.sync.Shared.release_mutex(move bw_out)
-            defer std.sync.Shared.release_atomic(move bw_aborted)
-            defer std.sync.Shared.release_atomic(move bw_stopping)
-            defer close_shared_ext_host(move bw_ext)
-
-            let groups = RpcBashGroups {}
-            defer close_rpc_bash_groups(groups)
-            loop {
-                let .Ok(bjob) = try bash_ch.recv() else { break }
-                if (bw_stopping.with { a => a.load(.SeqCst) }) { break }
-                // Emit `user_bash` extension hook and fail closed on thrown/invalid results (#9068).
-                let ub_pw = std.json.Writer.new()
-                ub_pw.object { mut w =>
-                    w.field_str("type", "user_bash")
-                    w.field_str("command", bjob.command)
-                    w.field_bool("excludeFromContext", false)
-                    w.field_str("cwd", bw_cwd)
-                }
-                let ub_opts = marrow.mito_extensions.ExtCallOptions {
-                    cwd: bw_cwd.clone(),
-                    has_ui: false,
-                    mode: "rpc",
-                }
-                if ext_host_emit_event(bw_ext, "user_bash", ub_pw.finish(), ub_opts) is .Some(ub_res) {
-                    if ub_res.blocked || !ub_res.errors.is_empty() {
-                        let err_msg = if !ub_res.reason.is_empty() {
-                            ub_res.reason.clone()
-                        } else if !ub_res.errors.is_empty() {
-                            ub_res.errors[0u64].error.clone()
-                        } else {
-                            "user_bash handler failed"
-                        }
-                        let ev_w = std.json.Writer.new()
-                        ev_w.object { mut w =>
-                            w.field_str("type", "extension_error")
-                            w.field_str("event", "user_bash")
-                            w.field_str("error", err_msg)
-                        }
-                        let _ = write_jsonl_lines_locked(bw_out, [
-                            ev_w.finish(),
-                            encode_rpc_err(bjob.req_id_raw, "bash", err_msg),
-                        ])
-                        continue
-                    }
-                    if ub_res.action == "handled" {
-                        let pbytes = std.bytes.of_str(ub_res.payload_json)
-                        let pcur = std.json.Cursor.new(pbytes.view_of())
-                        if c_field(pcur, "result") is .Some(rc) {
-                            if c_raw(rc) is .Some(raw_res) {
-                                let rw = std.json.Writer.new()
-                                rw.object { mut w =>
-                                    write_rpc_id(mut w, bjob.req_id_raw)
-                                    w.field_str("type", "response")
-                                    w.field_str("command", "bash")
-                                    w.field_bool("success", true)
-                                    write_raw_json_or(mut w, "data", raw_res, "{}")
-                                }
-                                let _ = write_jsonl_lines_locked(bw_out, [rw.finish()])
-                                continue
-                            }
-                        }
-                    }
-                }
-                let (output, exit_code, cancelled, truncated, full_output_path) = exec_rpc_bash_abortable(
-                    bjob.command,
-                    bw_cwd,
-                    mut groups,
-                    bw_aborted,
-                    bw_stopping,
-                )
-                if !cancelled {
-                    bw_sess.with_mutex { mut s =>
-                        let _ = (try s.engine.store.append(bjob.timestamp, .CustomMessage {
-                            custom_type: "bashExecution",
-                            content: "$ ${bjob.command}\n$output",
-                            display: true,
-                        })).ok()
-                    }
-                }
-                let out_lines: Vec<str> = []
-                if !cancelled && !output.is_empty() {
-                    let uw = std.json.Writer.new()
-                    uw.object { mut w =>
-                        w.field_str("type", "bash_execution_update")
-                        write_rpc_id(mut w, bjob.req_id_raw)
-                        w.field_str("delta", output)
-                    }
-                    out_lines.push(uw.finish())
-                }
-                let w = std.json.Writer.new()
-                w.object { mut w =>
-                    write_rpc_id(mut w, bjob.req_id_raw)
-                    w.field_str("type", "response")
-                    w.field_str("command", "bash")
-                    w.field_bool("success", true)
-                    w.field_object("data") { mut w =>
-                        w.field_str("output", if cancelled { "" } else { output })
-                        w.field_i64("exitCode", exit_code.to_i64())
-                        w.field_bool("cancelled", cancelled)
-                        w.field_bool("truncated", truncated)
-                        if full_output_path is .Some(fp) {
-                            w.field_str("fullOutputPath", fp)
-                        }
-                    }
-                }
-                out_lines.push(w.finish())
-                let _ = write_jsonl_lines_locked(bw_out, out_lines)
-            }
+            run_rpc_bash_worker(bash_ch, sess_box, stdout_lock, bash_aborted, bash_stopping, ext_host, cwd)
         }
 
         let worker = fork {
-            let w_sess = sess_box.share()
-            let w_out = stdout_lock.share()
-            let w_streaming = streaming_flag.share()
-            let w_eng_streaming = engine_streaming_flag.share()
-            let w_abort = abort_requested.share()
-            let w_retry = retry_state.share()
-            defer std.sync.Shared.release_mutex(move w_retry)
-            let w_cancel = cancel_box.share()
-            let w_steer = live_steer.share()
-            let w_followup = live_followup.share()
-            let w_ext = ext_host.share()
-            let w_cwd = cwd.clone()
-            let w_allowed = allowed_tools.clone()
-            let w_args = args.clone()
-            let w_agy = agy_spec.clone()
-            let w_target = ResolvedTarget {
-                model: target.model.clone(),
-                has_model: target.has_model,
-                api_key: target.api_key.clone(),
-                catalog: target.catalog.clone(),
-                auth_creds: target.auth_creds.clone(),
-                registry: target.registry.clone(),
-                settings: target.settings.clone(),
-                scoped_models: target.scoped_models.clone(),
-                thinking: target.thinking,
-                warnings: [],
-            }
-            defer std.sync.Shared.release_mutex(move w_sess)
-            defer std.sync.Shared.release_mutex(move w_out)
-            defer std.sync.Shared.release_atomic(move w_streaming)
-            defer std.sync.Shared.release_atomic(move w_eng_streaming)
-            defer std.sync.Shared.release_atomic(move w_abort)
-            defer {
-                std.sync.Shared.release_mutex_with(move w_cancel) { move opt =>
-                    close_opt_cancel(move opt)
-                }
-            }
-            defer std.sync.Shared.release_mutex(move w_steer)
-            defer std.sync.Shared.release_mutex(move w_followup)
-            defer close_shared_ext_host(move w_ext)
-
-            provide {
-                marrow.sys.OpenSslTls,
-                http.DnsLookup,
-                GuardedLocalToolRunnerAdapter(w_cwd, 120_000u64, w_allowed),
-                LockedLiveJsonObserver(w_out),
-                marrow.mito_core.ForwardAiToSessionObserver
-            } {
-                loop {
-                    let .Ok(job) = try job_ch.recv() else { break }
-                    let warm_generation = idle_cache_generation(warm_control)
-                    let receipt = std.sync.Shared.new_mutex(Option<marrow.mito_ai.StreamRequest>.None)
-                    defer std.sync.Shared.release_mutex(move receipt)
-                    let cs = std.tasks.CancelSource.new()
-                    if (w_abort.with { a => a.load(.SeqCst) }) {
-                        cs.cancel()
-                    }
-                    let cs_for_box = cs.share()
-                    w_cancel.with_mutex { mut opt =>
-                        let old = std.mem.replace(mut opt, .Some(move cs_for_box))
-                        close_opt_cancel(move old)
-                    }
-
-                    let (eng_snapshot, driver, mcp_specs, w_proxy) = w_sess.with_mutex { mut s =>
-                        s.is_streaming = true
-                        s.engine.clear_abort()
-                        (s.engine.clone(), s.driver, s.mcp_specs.clone(), s.proxy_opts.clone())
-                    }
-                    let eng = eng_snapshot
-                    let was_aborted = false
-
-                    if driver != .Native {
-                        let drv_args = w_args.clone()
-                        drv_args.mode = .Json
-                        let code = run_external_driver_with_agy(drv_args, w_target, mut eng, job.message, w_cwd, job.timestamp, mcp_specs, w_agy)
-                        if code != 0u8 {
-                            let err_w = std.json.Writer.new()
-                            err_w.object { mut w =>
-                                w.field_str("type", "error")
-                                w.field_str("error", "Driver '${DriverChoice.as_str(driver)}' exited with code $code")
-                            }
-                            let _ = write_jsonl_lines_locked(w_out, [err_w.finish()])
-                        }
-                    } else {
-                        let cs_http = cs.share()
-                        let cs_sig = cs.share()
-                        let sg_flag = w_eng_streaming.share()
-                        let first_context = std.sync.Shared.new_atomic(false)
-                        defer std.sync.Shared.release_atomic(move first_context)
-                        let retry_policy = marrow.mito_ai.RetryPolicy {
-                            enabled: eng.config.retry_enabled,
-                            max_retries: eng.config.max_retries.to_u64(),
-                            base_delay_ms: eng.config.retry_base_delay_ms,
-                            max_agent_delay_ms: eng.config.retry_max_delay_ms,
-                        }
-                        provide {
-                            marrow.mito_ai.CancelAbortSignal(cs_sig),
-                            RpcRetryObserver(w_out, w_retry, retry_policy),
-                            CacheCapturingTurnTransport(cs_http, job.images, w_proxy, w_ext, receipt),
-                            marrow.mito_core.SharedQueueSource(w_steer, w_followup),
-                            ExtensionEngineHooks(w_ext, w_cwd, "rpc", sg_flag, first_context)
-                        } {
-                            provide { marrow.mito_tools.AbortableLocalToolExecutor() } {
-                                provide { GuardedLocalToolRunnerAdapter(w_cwd, 120_000u64, w_allowed) } {
-                                    let evs: Vec<marrow.mito_core.SessionEvent> = []
-                                    let res = run_session_prompt(mut eng, job.message, job.timestamp, w_ext, mut evs)
-                                    for ev in evs {
-                                        if ev is .AgentEnd { aborted, .. } {
-                                            was_aborted = aborted
-                                        }
-                                    }
-                                    if res is .Err(err) {
-                                        let err_w = std.json.Writer.new()
-                                        err_w.object { mut w =>
-                                            w.field_str("type", "error")
-                                            w.field_str("error", err)
-                                        }
-                                        let _ = write_jsonl_lines_locked(w_out, [err_w.finish()])
-                                    }
-                                }
-                            }
-                        }
-                        std.tasks.CancelSource.close(move cs_http)
-                        std.tasks.CancelSource.close(move cs_sig)
-                        std.sync.Shared.release_atomic(move sg_flag)
-                    }
-
-                    let settled_w = std.json.Writer.new()
-                    settled_w.object { mut w =>
-                        w.field_str("type", "agent_settled")
-                        w.field_bool("aborted", was_aborted || (w_abort.with { a => a.load(.SeqCst) }))
-                    }
-                    let _ = write_jsonl_lines_locked(w_out, [settled_w.finish()])
-
-                    let queued_s = w_steer.with_mutex { mut q => std.mem.take(mut q) }
-                    let queued_f = w_followup.with_mutex { mut q => std.mem.take(mut q) }
-                    for s_item in queued_s { eng.steer(s_item) }
-                    for f_item in queued_f { eng.follow_up(f_item) }
-
-                    w_sess.with_mutex { mut s =>
-                        s.engine = eng.clone()
-                        if !was_aborted && !(w_abort.with { a => a.load(.SeqCst) }) {
-                            schedule_idle_cache_refresh(warm_jobs, warm_control, s.engine, warm_generation, receipt)
-                        }
-                        s.engine.config.retry_enabled = s.auto_retry
-                        s.is_streaming = false
-                    }
-                    w_cancel.with_mutex { mut opt =>
-                        let old = std.mem.take(mut opt)
-                        close_opt_cancel(move old)
-                    }
-                    std.tasks.CancelSource.close(move cs)
-                    w_abort.with { a => a.store(false, .SeqCst) }
-                    w_streaming.with { a => a.store(false, .SeqCst) }
-                }
-            }
-        }
-
-        let read_chunk = std.bytes.Bytes.with_capacity(4096u64)
-        let pending = std.bytes.Bytes.with_capacity(4096u64)
-        let keep_reading = true
-        let shutdown_by_ext = false
-        let shutdown_by_sig = false
-
-        while keep_reading {
-            if !(streaming_flag.with { a => a.load(.SeqCst) }) {
-                sess_box.with_mutex { mut s => warm.commit_usage(mut s.engine.store) }
-            }
-            if sig_reg.try_recv() is .Some(_) {
-                shutdown_by_sig = true
-                keep_reading = false
-                break
-            }
-            // Check stdin readiness before idle shutdown so a command that arrives before the
-            // idle shutdown check runs is always processed and responded to first.
-            let ready = RpcStdinReady.wait_ready(20_000_000u64)
-            if !ready {
-                if sig_reg.try_recv() is .Some(_) {
-                    shutdown_by_sig = true
-                    keep_reading = false
-                    break
-                }
-                if !(streaming_flag.with { a => a.load(.SeqCst) })
-                    && ext_host_poll_shutdown_requested(ext_host)
-                {
-                    shutdown_by_ext = true
-                    keep_reading = false
-                    break
-                }
-                continue
-            }
-            read_chunk.clear()
-            let got_res = try std.sys.Stdio.read_in(mut read_chunk)
-            let .Ok(n) = got_res else { break }
-            if n == 0u64 { break }
-            let chunk = read_chunk.view_of()
-            let start: u64 = 0u64
-            for i in 0..chunk.len() {
-                if chunk[i] == 10u8 {
-                    if i > start {
-                        pending.push_bytes(chunk[start..i])
-                    }
-                    let line = (try std.text.from_utf8_slice(pending.view_of())).ok() ?? ""
-                    pending.clear()
-                    if !handle_rpc_async_line(
-                        line,
-                        sess_box,
-                        stdout_lock,
-                        streaming_flag,
-                        engine_streaming_flag,
-                        abort_requested,
-                        retry_state,
-                        cancel_box,
-                        live_steer,
-                        live_followup,
-                        bash_aborted,
-                        ext_host,
-                        job_sink,
-                        bash_sink,
-                        warm,
-                        cwd,
-                        allowed_tools
-                    ) {
-                        keep_reading = false
-                        break
-                    }
-                    start = i + 1u64
-                }
-            }
-            if start < chunk.len() {
-                pending.push_bytes(chunk[start..chunk.len()])
-            }
-        }
-
-        if keep_reading && !pending.is_empty() {
-            let line = (try std.text.from_utf8_slice(pending.view_of())).ok() ?? ""
-            let _ = handle_rpc_async_line(
-                line,
-                sess_box,
-                stdout_lock,
-                streaming_flag,
-                engine_streaming_flag,
-                abort_requested,
-                retry_state,
-                cancel_box,
-                live_steer,
-                live_followup,
-                bash_aborted,
-                ext_host,
-                job_sink,
-                bash_sink,
-                warm,
-                cwd,
-                allowed_tools
+            run_rpc_prompt_worker(
+                job_ch, sess_box, stdout_lock, streaming_flag, engine_streaming_flag, abort_requested,
+                retry_state, cancel_box, live_steer, live_followup, ext_host, cwd, allowed_tools,
+                args, target, agy_spec, warm_jobs, warm_control,
             )
         }
+
+        let (shutdown_by_sig, shutdown_by_ext) = read_rpc_async_input(
+            sig_reg, sess_box, stdout_lock, streaming_flag, engine_streaming_flag, abort_requested,
+            retry_state, cancel_box, live_steer, live_followup, bash_aborted, ext_host,
+            job_sink, bash_sink, warm, cwd, allowed_tools,
+        )
 
         bash_stopping.with { a => a.store(true, .SeqCst) }
         std.sync.Sink.close(bash_sink)
@@ -3688,6 +3622,352 @@ pub fn run_rpc_stdio_async(
         std.tasks.Task.join_ok(move worker)
         warm.stop_and_join(move warm_worker)
         sess_box.with_mutex { mut s => warm.commit_usage(mut s.engine.store) }
+        finish_rpc_shutdown(move sig_reg, shutdown_by_sig, shutdown_by_ext, ext_host, cwd)
+    }
+
+    std.sync.Channel.release(move job_ch)
+    std.sync.Channel.release(move bash_ch)
+    rpc_exit_code
+}
+
+priv fn run_rpc_prompt_worker(
+    job_ch: std.sync.Channel<RpcPromptJob>,
+    sess_box: std.sync.Shared<std.sync.Mutex<RpcSession>>,
+    stdout_lock: std.sync.Shared<std.sync.Mutex<()>>,
+    streaming_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    engine_streaming_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    abort_requested: std.sync.Shared<std.sync.Atomic<bool>>,
+    retry_state: std.sync.Shared<std.sync.Mutex<RpcRetryState>>,
+    cancel_box: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>,
+    live_steer: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    live_followup: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>,
+    cwd: str,
+    allowed_tools: Option<Vec<str>>,
+    args: CliArgs,
+    target: ResolvedTarget,
+    agy_spec: Option<marrow.mito_drivers.AgyBinarySpec>,
+    warm_jobs: std.sync.Channel<IdleCacheWarmJob>,
+    warm_control: std.sync.Shared<std.sync.Mutex<IdleCacheWarmState>>
+) -> () needs {
+    std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, marrow.sys.PiSysFfi, marrow.sys.OpenSslTlsFfi,
+    marrow.mito_tools.ToolExecutor, ExtendedToolDispatch, DurableSink
+} {
+    let w_sess = sess_box.share()
+    let w_out = stdout_lock.share()
+    let w_streaming = streaming_flag.share()
+    let w_eng_streaming = engine_streaming_flag.share()
+    let w_abort = abort_requested.share()
+    let w_retry = retry_state.share()
+    defer std.sync.Shared.release_mutex(move w_retry)
+    let w_cancel = cancel_box.share()
+    let w_steer = live_steer.share()
+    let w_followup = live_followup.share()
+    let w_ext = ext_host.share()
+    let w_cwd = cwd.clone()
+    let w_allowed = allowed_tools.clone()
+    let w_args = args.clone()
+    let w_agy = agy_spec.clone()
+    let w_target = ResolvedTarget {
+        model: target.model.clone(),
+        has_model: target.has_model,
+        api_key: target.api_key.clone(),
+        catalog: target.catalog.clone(),
+        auth_creds: target.auth_creds.clone(),
+        registry: target.registry.clone(),
+        settings: target.settings.clone(),
+        scoped_models: target.scoped_models.clone(),
+        thinking: target.thinking,
+        warnings: [],
+    }
+    defer std.sync.Shared.release_mutex(move w_sess)
+    defer std.sync.Shared.release_mutex(move w_out)
+    defer std.sync.Shared.release_atomic(move w_streaming)
+    defer std.sync.Shared.release_atomic(move w_eng_streaming)
+    defer std.sync.Shared.release_atomic(move w_abort)
+    defer {
+        std.sync.Shared.release_mutex_with(move w_cancel) { move opt =>
+            close_opt_cancel(move opt)
+        }
+    }
+    defer std.sync.Shared.release_mutex(move w_steer)
+    defer std.sync.Shared.release_mutex(move w_followup)
+    defer close_shared_ext_host(move w_ext)
+
+    provide {
+        marrow.sys.OpenSslTls,
+        http.DnsLookup,
+        GuardedLocalToolRunnerAdapter(w_cwd, 120_000u64, w_allowed),
+        LockedLiveJsonObserver(w_out, w_retry, false),
+        marrow.mito_core.ForwardAiToSessionObserver
+    } {
+        loop {
+            let .Ok(job) = try job_ch.recv() else { break }
+            let warm_generation = idle_cache_generation(warm_control)
+            let receipt = std.sync.Shared.new_mutex(Option<marrow.mito_ai.StreamRequest>.None)
+            defer std.sync.Shared.release_mutex(move receipt)
+            let cs = std.tasks.CancelSource.new()
+            if (w_abort.with { a => a.load(.SeqCst) }) {
+                cs.cancel()
+            }
+            let cs_for_box = cs.share()
+            w_cancel.with_mutex { mut opt =>
+                let old = std.mem.replace(mut opt, .Some(move cs_for_box))
+                close_opt_cancel(move old)
+            }
+
+            let (eng_snapshot, driver, mcp_specs, w_proxy) = w_sess.with_mutex { mut s =>
+                s.is_streaming = true
+                s.engine.clear_abort()
+                let snapshot = s.engine.clone()
+                // Defer bash results while the prompt worker owns the active engine.
+                s.engine.is_streaming = true
+                (snapshot, s.driver, s.mcp_specs.clone(), s.proxy_opts.clone())
+            }
+            let eng = eng_snapshot
+            let was_aborted = false
+
+            if driver != .Native {
+                let drv_args = w_args.clone()
+                drv_args.mode = .Json
+                let code = run_external_driver_with_agy(drv_args, w_target, mut eng, job.message, w_cwd, job.timestamp, mcp_specs, w_agy)
+                if code != 0u8 {
+                    let err_w = std.json.Writer.new()
+                    err_w.object { mut w =>
+                        w.field_str("type", "error")
+                        w.field_str("error", "Driver '${DriverChoice.as_str(driver)}' exited with code $code")
+                    }
+                    let _ = write_jsonl_lines_locked(w_out, [err_w.finish()])
+                }
+            } else {
+                let cs_http = cs.share()
+                let cs_sig = cs.share()
+                let sg_flag = w_eng_streaming.share()
+                let first_context = std.sync.Shared.new_atomic(false)
+                defer std.sync.Shared.release_atomic(move first_context)
+                let retry_policy = marrow.mito_ai.RetryPolicy {
+                    enabled: eng.config.retry_enabled,
+                    max_retries: eng.config.max_retries.to_u64(),
+                    base_delay_ms: eng.config.retry_base_delay_ms,
+                    max_agent_delay_ms: eng.config.retry_max_delay_ms,
+                }
+                set_rpc_compaction_mode(w_retry, job.message, eng.effective_limits_model().context_window)
+                provide {
+                    marrow.mito_ai.CancelAbortSignal(cs_sig),
+                    RpcRetryObserver(w_out, w_retry, retry_policy),
+                    CacheCapturingTurnTransport(cs_http, job.images, w_proxy, w_ext, receipt),
+                    marrow.mito_core.SharedQueueSource(w_steer, w_followup),
+                    ExtensionEngineHooks(w_ext, w_cwd, "rpc", sg_flag, first_context)
+                } {
+                    provide { marrow.mito_tools.AbortableLocalToolExecutor() } {
+                        provide { GuardedLocalToolRunnerAdapter(w_cwd, 120_000u64, w_allowed) } {
+                            let evs: Vec<marrow.mito_core.SessionEvent> = []
+                            let res = run_session_prompt(mut eng, job.message, job.timestamp, w_ext, mut evs)
+                            for ev in evs {
+                                if ev is .AgentEnd { aborted, .. } {
+                                    was_aborted = aborted
+                                }
+                            }
+                            if res is .Err(err) {
+                                if evs.contains(.CompactionStart) && (w_retry.with_mutex { state => state.manual_compaction }) {
+                                    let event = encode_manual_compaction_failure(err, eng.last_compaction_aborted)
+                                    let _ = write_jsonl_lines_locked(w_out, [event])
+                                }
+                                let err_w = std.json.Writer.new()
+                                err_w.object { mut w =>
+                                    w.field_str("type", "error")
+                                    w.field_str("error", err)
+                                }
+                                let _ = write_jsonl_lines_locked(w_out, [err_w.finish()])
+                            }
+                        }
+                    }
+                }
+                std.tasks.CancelSource.close(move cs_http)
+                std.tasks.CancelSource.close(move cs_sig)
+                std.sync.Shared.release_atomic(move sg_flag)
+            }
+
+            let settled_w = std.json.Writer.new()
+            settled_w.object { mut w =>
+                w.field_str("type", "agent_settled")
+                w.field_bool("aborted", was_aborted || (w_abort.with { a => a.load(.SeqCst) }))
+            }
+            let _ = write_jsonl_lines_locked(w_out, [settled_w.finish()])
+
+            let queued_s = w_steer.with_mutex { mut q => std.mem.take(mut q) }
+            let queued_f = w_followup.with_mutex { mut q => std.mem.take(mut q) }
+            for s_item in queued_s { eng.steer(s_item) }
+            for f_item in queued_f { eng.follow_up(f_item) }
+
+            w_sess.with_mutex { mut s =>
+                merge_rpc_prompt_engine(mut s, eng, job.timestamp)
+                if !was_aborted && !(w_abort.with { a => a.load(.SeqCst) }) {
+                    schedule_idle_cache_refresh(warm_jobs, warm_control, s.engine, warm_generation, receipt)
+                }
+                s.engine.config.retry_enabled = s.auto_retry
+                s.is_streaming = false
+            }
+            w_cancel.with_mutex { mut opt =>
+                let old = std.mem.take(mut opt)
+                close_opt_cancel(move old)
+            }
+            std.tasks.CancelSource.close(move cs)
+            w_abort.with { a => a.store(false, .SeqCst) }
+            w_streaming.with { a => a.store(false, .SeqCst) }
+        }
+    }
+}
+
+priv fn read_rpc_async_input(
+    sig_reg: SignalShutdownRegistry,
+    sess_box: std.sync.Shared<std.sync.Mutex<RpcSession>>,
+    stdout_lock: std.sync.Shared<std.sync.Mutex<()>>,
+    streaming_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    engine_streaming_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    abort_requested: std.sync.Shared<std.sync.Atomic<bool>>,
+    retry_state: std.sync.Shared<std.sync.Mutex<RpcRetryState>>,
+    cancel_box: std.sync.Shared<std.sync.Mutex<Option<std.tasks.CancelSource>>>,
+    live_steer: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    live_followup: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    bash_aborted: std.sync.Shared<std.sync.Atomic<bool>>,
+    ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>,
+    job_sink: std.sync.Sink<RpcPromptJob>,
+    bash_sink: std.sync.Sink<RpcBashJob>,
+    warm: IdleCacheWarmer,
+    cwd: str,
+    allowed_tools: Option<Vec<str>>
+) -> (bool, bool)
+    needs {
+        std.sys.Stdio,
+        std.sys.Fs,
+        std.sys.Env,
+        std.sys.Process,
+        std.sys.Clock,
+        std.sys.Random,
+        std.sys.Net,
+        std.sys.Dns,
+        std.sys.Poll,
+        std.tasks.Tasks,
+        marrow.sys.PiSysFfi,
+        marrow.sys.OpenSslTlsFfi,
+        marrow.mito_tools.ToolExecutor,
+        ExtendedToolDispatch,
+        DurableSink,
+        RpcStdinReady,
+        std.sys.Signals
+    }
+{
+    let read_chunk = std.bytes.Bytes.with_capacity(4096u64)
+    let pending = std.bytes.Bytes.with_capacity(4096u64)
+    let keep_reading = true
+    let shutdown_by_ext = false
+    let shutdown_by_sig = false
+
+    while keep_reading {
+        if !(streaming_flag.with { a => a.load(.SeqCst) }) {
+            sess_box.with_mutex { mut s => warm.commit_usage(mut s.engine.store) }
+        }
+        if sig_reg.try_recv() is .Some(_) {
+            shutdown_by_sig = true
+            keep_reading = false
+            break
+        }
+        // Check stdin readiness before idle shutdown so a command that arrives before the
+        // idle shutdown check runs is always processed and responded to first.
+        let ready = RpcStdinReady.wait_ready(20_000_000u64)
+        if !ready {
+            if sig_reg.try_recv() is .Some(_) {
+                shutdown_by_sig = true
+                keep_reading = false
+                break
+            }
+            if !(streaming_flag.with { a => a.load(.SeqCst) })
+                && ext_host_poll_shutdown_requested(ext_host)
+            {
+                shutdown_by_ext = true
+                keep_reading = false
+                break
+            }
+            continue
+        }
+        read_chunk.clear()
+        let got_res = try std.sys.Stdio.read_in(mut read_chunk)
+        let .Ok(n) = got_res else { break }
+        if n == 0u64 { break }
+        let chunk = read_chunk.view_of()
+        let start: u64 = 0u64
+        for i in 0..chunk.len() {
+            if chunk[i] == 10u8 {
+                if i > start {
+                    pending.push_bytes(chunk[start..i])
+                }
+                let line = (try std.text.from_utf8_slice(pending.view_of())).ok() ?? ""
+                pending.clear()
+                if !handle_rpc_async_line(
+                    line,
+                    sess_box,
+                    stdout_lock,
+                    streaming_flag,
+                    engine_streaming_flag,
+                    abort_requested,
+                    retry_state,
+                    cancel_box,
+                    live_steer,
+                    live_followup,
+                    bash_aborted,
+                    ext_host,
+                    job_sink,
+                    bash_sink,
+                    warm,
+                    cwd,
+                    allowed_tools
+                ) {
+                    keep_reading = false
+                    break
+                }
+                start = i + 1u64
+            }
+        }
+        if start < chunk.len() {
+            pending.push_bytes(chunk[start..chunk.len()])
+        }
+    }
+
+    if keep_reading && !pending.is_empty() {
+        let line = (try std.text.from_utf8_slice(pending.view_of())).ok() ?? ""
+        let _ = handle_rpc_async_line(
+            line,
+            sess_box,
+            stdout_lock,
+            streaming_flag,
+            engine_streaming_flag,
+            abort_requested,
+            retry_state,
+            cancel_box,
+            live_steer,
+            live_followup,
+            bash_aborted,
+            ext_host,
+            job_sink,
+            bash_sink,
+            warm,
+            cwd,
+            allowed_tools
+        )
+    }
+    (shutdown_by_sig, shutdown_by_ext)
+}
+
+priv fn finish_rpc_shutdown(
+    move sig_reg: SignalShutdownRegistry,
+    shutdown_by_sig: bool,
+    shutdown_by_ext: bool,
+    ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>,
+    cwd: str
+) -> u8 needs { std.tasks.Tasks, std.sys.Clock, std.sys.Signals, std.sys.Process, marrow.sys.PiSysFfi } {
+    scope {
         let dispose_done = std.sync.Channel.new<bool>(1u64)
         defer std.sync.Channel.release(move dispose_done)
         let should_emit_shutdown = shutdown_by_ext || shutdown_by_sig || ext_host_is_shutdown_requested(ext_host)
@@ -3715,10 +3995,6 @@ pub fn run_rpc_stdio_async(
         close_shared_ext_host(move shut_ext)
         code
     }
-
-    std.sync.Channel.release(move job_ch)
-    std.sync.Channel.release(move bash_ch)
-    rpc_exit_code
 }
 
 priv fn parse_rpc_queued_images(cur: std.json.Cursor) -> Vec<marrow.mito_core.QueuedImageAttachment> {
