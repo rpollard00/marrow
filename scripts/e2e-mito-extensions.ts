@@ -16,6 +16,7 @@
  *   - Binds ephemeral loopback HTTP (OpenAI-compatible SSE) and git-daemon servers on 127.0.0.1.
  */
 
+import { deepStrictEqual } from "node:assert/strict";
 import {
   chmodSync,
   existsSync,
@@ -4078,6 +4079,362 @@ exit 0
       });
       assert(readSettings(join(ie.agentDir, "settings.json")).theme === "pkg-valid-theme", "package theme not saved");
     });
+
+    await isolated("#20002 mcp list --json reports connected and disabled servers", async (ie) => {
+      const fixture = join(ie.root, "mcp-fixture.js");
+      writeText(fixture, `
+        import { createInterface } from "node:readline";
+        for await (const line of createInterface({ input: process.stdin })) {
+          const { id, method } = JSON.parse(line);
+          if (id === undefined) continue;
+          const result = method === "initialize"
+            ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } }
+            : { tools: [{ name: "echo", inputSchema: { type: "object", properties: {} } }] };
+          console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+        }
+      `);
+      const config = { command: process.execPath, args: [fixture] };
+      writeText(join(ie.agentDir, "mcp.json"), JSON.stringify({ mcpServers: { fixture: config, parked: { ...config, enabled: false } } }));
+      const result = await runMito(bin, ["mcp", "list", "--json"], ie);
+      assert(result.exitCode === 0, result.stdout + result.stderr);
+      const { servers } = JSON.parse(result.stdout);
+      deepStrictEqual(servers.map(({ name, state, tools }: Record<string, unknown>) => ({ name, state, tools })), [
+        { name: "fixture", state: "connected", tools: ["echo"] },
+        { name: "parked", state: "disabled", tools: [] },
+      ]);
+    });
+
+    await isolated("#20003 mcp login and logout reject unknown and non-OAuth servers", async (ie) => {
+      writeText(join(ie.agentDir, "mcp.json"), JSON.stringify({ mcpServers: {
+        fixture: { command: "node" }, broken: { command: "missing" }, parked: { command: "node", enabled: false },
+      } }));
+      const unknown = await runMito(bin, ["mcp", "login", "nope"], ie);
+      assert(unknown.exitCode === 1 && unknown.stderr.trim() === 'No MCP server named "nope". Configured: fixture, broken, parked.', unknown.stderr);
+      const stdio = await runMito(bin, ["mcp", "logout", "fixture"], ie);
+      assert(stdio.exitCode === 1 && stdio.stderr.trim() ===
+        'MCP server "fixture" does not use OAuth. Only HTTP servers without an Authorization header do.', stdio.stderr);
+      const wrongCommand = await runMito(bin, ["mcp", "frobnicate"], ie);
+      assert(wrongCommand.exitCode === 1, wrongCommand.stdout + wrongCommand.stderr);
+    });
+
+    await isolated("#20004 mcp login suggests a configured name for a typo", async (ie) => {
+      writeText(join(ie.agentDir, "mcp.json"), JSON.stringify({ mcpServers: {
+        fixture: { command: "node" }, broken: { command: "missing" }, parked: { command: "node", enabled: false },
+      } }));
+      const result = await runMito(bin, ["mcp", "login", "fixtures"], ie);
+      assert(result.exitCode === 1 && result.stderr.trim() ===
+        'No MCP server named "fixtures". Did you mean "fixture"? Configured: fixture, broken, parked.', result.stderr);
+    });
+
+    await isolated("#20006 mcp list quotes the invalid option as typed", async (ie) => {
+      const result = await runMito(bin, ["mcp", "list", "-l"], ie);
+      assert(result.exitCode === 1 && result.stderr.includes("Unknown option -l."), result.stdout + result.stderr);
+    });
+
+    await isolated("#20007 mcp login and logout with --local restrict the scope", async (ie) => {
+      const globalConfig = join(ie.agentDir, "mcp.json");
+      writeText(globalConfig, JSON.stringify({ mcpServers: { fixture: { command: "node" } } }));
+      const added = await runMito(bin, ["mcp", "add", "-l", "local", "--", "node", "server.js"], ie);
+      assert(added.exitCode === 0, added.stdout + added.stderr);
+      writeText(join(ie.agentDir, "trust.json"), JSON.stringify({ [ie.cwd]: true }));
+      const project = await runMito(bin, ["mcp", "logout", "-l", "local"], ie);
+      assert(project.exitCode === 1 && project.stderr.trim() ===
+        'MCP server "local" does not use OAuth. Only HTTP servers without an Authorization header do.', project.stderr);
+      const global = await runMito(bin, ["mcp", "login", "-l", "fixture"], ie);
+      assert(global.exitCode === 1 && global.stderr.trim() ===
+        `MCP server "fixture" is defined in ${globalConfig}, not in the project; omit --local.`, global.stderr);
+    });
+
+    await isolated("#20008 mcp add preserves stdio argv and replaces the server definition", async (ie) => {
+      const config = join(ie.agentDir, "mcp.json");
+      const added = await runMito(bin, [
+        "mcp", "add", "--env", "A=1", "--env", "B=x=y", "files", "--", "npx", "-y", "server", "--root", ".",
+      ], ie);
+      assert(added.exitCode === 0 && added.stdout.includes('Added global MCP server "files"'), added.stdout + added.stderr);
+      deepStrictEqual(readSettings(config), {
+        mcpServers: { files: { command: "npx", args: ["-y", "server", "--root", "."], env: { A: "1", B: "x=y" } } },
+      });
+      const replaced = await runMito(bin, ["mcp", "add", "files", "node", "server.js", "--port", "1"], ie);
+      assert(replaced.exitCode === 0 && replaced.stdout.includes('Replaced global MCP server "files"'), replaced.stdout + replaced.stderr);
+      deepStrictEqual(readSettings(config), {
+        mcpServers: { files: { command: "node", args: ["server.js", "--port", "1"] } },
+      });
+    });
+
+    await isolated("#20009 mcp add preserves existing HTTP config and stores OAuth options", async (ie) => {
+      const config = join(ie.agentDir, "mcp.json");
+      const fixture = { command: "node", args: ["fixture.js"] };
+      writeText(config, JSON.stringify({ mcpServers: { fixture }, metadata: { keep: true } }));
+      const added = await runMito(bin, [
+        "mcp", "add", "docs", "--url", "https://example.com/mcp", "--bearer-token-env-var", "DOCS_TOKEN",
+        "--header", "X-Team=core", "--exposure", "direct", "--description", "Product docs",
+      ], ie);
+      assert(added.exitCode === 0 && !added.stdout.includes("mcp login"), added.stdout + added.stderr);
+      const afterAdd = {
+        fixture,
+        docs: {
+          url: "https://example.com/mcp", headers: { "X-Team": "core", Authorization: "Bearer ${DOCS_TOKEN}" },
+          exposure: "direct", description: "Product docs",
+        },
+      };
+      deepStrictEqual(readSettings(config), { mcpServers: afterAdd, metadata: { keep: true } });
+      const sentry = await runMito(bin, [
+        "mcp", "add", "sentry", "--url", "https://mcp.sentry.dev/mcp",
+        "--oauth-client-id", "pi", "--oauth-client-name", "Claude Code",
+      ], ie);
+      assert(sentry.exitCode === 0 && sentry.stdout.includes("If it requires sign-in: pi mcp login sentry"), sentry.stdout + sentry.stderr);
+      const linear = await runMito(bin, [
+        "mcp", "add", "linear", "--url", "https://mcp.linear.app/mcp", "--oauth-client-registration", "dcr",
+      ], ie);
+      assert(linear.exitCode === 0, linear.stdout + linear.stderr);
+      deepStrictEqual(readSettings(config), {
+        metadata: { keep: true },
+        mcpServers: {
+          ...afterAdd,
+          sentry: { url: "https://mcp.sentry.dev/mcp", oauth: { clientId: "pi", clientName: "Claude Code" } },
+          linear: { url: "https://mcp.linear.app/mcp", oauth: { clientRegistration: "dcr" } },
+        },
+      });
+    });
+
+    await isolated("#20010 mcp add rejects invalid invocations before creating a config", async (ie) => {
+      for (const args of [
+        ["x"],
+        ["x", "--url", "https://example.com", "--", "cmd"],
+        ["bad name", "--", "cmd"],
+        ["x", "--url", "ftp://example.com"],
+        ["x", "--env", "A=1", "--url", "https://example.com"],
+        ["x", "--header", "A=1", "--", "cmd"],
+        ["x", "--env", "NOVALUE", "--", "cmd"],
+        ["x", "--exposure", "loud", "--", "cmd"],
+        ["x", "--url", "https://example.com", "--oauth-client-registration", "maybe"],
+      ]) {
+        const result = await runMito(bin, ["mcp", "add", ...args], ie);
+        assert(result.exitCode === 1, JSON.stringify({ args, result }));
+        assert(!existsSync(join(ie.agentDir, "mcp.json")), JSON.stringify(args));
+      }
+    });
+
+    await isolated("#20011 mcp remove requires the project scope for project servers", async (ie) => {
+      const config = join(ie.cwd, ".pi", "mcp.json");
+      writeText(join(ie.agentDir, "trust.json"), JSON.stringify({ [ie.cwd]: false }));
+      const added = await runMito(bin, ["mcp", "add", "-l", "local", "--", "node", "server.js"], ie);
+      assert(added.exitCode === 0 && added.stdout.includes("The project is not trusted"), added.stdout + added.stderr);
+      const expected = { mcpServers: { local: { command: "node", args: ["server.js"] } } };
+      deepStrictEqual(readSettings(config), expected);
+      const wrongScope = await runMito(bin, ["mcp", "remove", "local"], ie);
+      assert(wrongScope.exitCode === 1 && wrongScope.stderr.includes(`It is defined in ${config}; use --local.`), wrongScope.stderr);
+      deepStrictEqual(readSettings(config), expected);
+      const removed = await runMito(bin, ["mcp", "remove", "local", "--local"], ie);
+      assert(removed.exitCode === 0 && removed.stdout.includes('Removed project MCP server "local"'), removed.stdout + removed.stderr);
+      deepStrictEqual(readSettings(config), { mcpServers: {} });
+    });
+
+    await isolated("#20012 mcp remove preserves other global server entries", async (ie) => {
+      const config = join(ie.agentDir, "mcp.json");
+      const fixture = { command: "node", args: ["fixture.js"] };
+      const parked = { ...fixture, enabled: false };
+      const bad = { args: ["no command"] };
+      writeText(config, JSON.stringify({ mcpServers: { fixture, broken: { command: "missing" }, parked, bad } }));
+      const removed = await runMito(bin, ["mcp", "remove", "broken"], ie);
+      assert(removed.exitCode === 0, removed.stdout + removed.stderr);
+      deepStrictEqual(readSettings(config), { mcpServers: { fixture, parked, bad } });
+      const missing = await runMito(bin, ["mcp", "remove", "broken"], ie);
+      assert(missing.exitCode === 1 && missing.stderr.includes('No global MCP server named "broken"'), missing.stderr);
+    });
+
+    await isolated("#20381 HTTPS, SSH and prefixed SCP share one package identity", async (ie) => {
+      const aliases = [https, "ssh://git@forge.example/org/pkg", "git:" + scp];
+      let checkout: string | undefined;
+      for (const [index, source] of aliases.entries()) {
+        offlineGit(ie, source.replace(/^git:/, ""), fixture.bareDir);
+        const result = await runMito(bin, ["install", source], ie);
+        assert(result.exitCode === 0, result.stdout + result.stderr);
+        checkout ??= singleCheckout(ie);
+        deepStrictEqual(singleCheckout(ie), checkout);
+        const alias = aliases[(index + 1) % aliases.length];
+        const removed = await runMito(bin, ["remove", alias], ie);
+        assert(removed.exitCode === 0 && !existsSync(checkout), removed.stdout + removed.stderr);
+      }
+    });
+
+    for (const [id, check] of [
+      [21580, 'typeof models.clampThinkingLevel === "function"'],
+      [21581, 'legacy === models'],
+    ] as const) {
+      await isolated(`#${id} pi-ai/models is available through the extension loader`, async (ie) => {
+        const ext = join(ie.root, "models-module.ts");
+        writeText(ext, `
+          import * as models from "@earendil-works/pi-ai/models";
+          ${id === 21581 ? 'import * as legacy from "@mariozechner/pi-ai/models";' : ""}
+          export default pi => pi.on("before_agent_start", event => {
+            if (!(${check})) throw new Error("Unexpected models module");
+            return { systemPrompt: event.systemPrompt + "\\nMODELS_MODULE_OK" };
+          });
+        `);
+        const { req, res } = await runMitoPrompt(bin, ie, server, ["-e", ext], "inspect models");
+        assert(allSystemText(req).includes("MODELS_MODULE_OK"), res.stderr);
+      });
+    }
+
+    await isolated("#21745 an npm manifest keeps its prompt when the skills field is invalid", async (ie) => {
+      const pkg = join(ie.agentDir, "npm", "node_modules", "bad-package");
+      writeText(join(pkg, "package.json"), JSON.stringify({
+        name: "bad-package", version: "1.0.0", pi: { skills: "./skills", prompts: ["./prompts"] },
+      }));
+      writeText(join(pkg, "skills", "bad", "SKILL.md"), skillText("bad", "Must not load"));
+      writeText(join(pkg, "prompts", "valid.md"), "VALID_NPM_PROMPT");
+      setSettings(ie, { packages: ["npm:bad-package"] });
+      const { req } = await runMitoPrompt(bin, ie, server, [], "/valid");
+      deepStrictEqual(allUserText(req), "VALID_NPM_PROMPT");
+      assert(!allSystemText(req).includes("<name>bad</name>"), allSystemText(req));
+    });
+
+    await isolated("#21766 a symlinked extension imports its dependency from the pnpm store", async (ie) => {
+      const modules = join(ie.cwd, "node_modules");
+      const store = join(modules, ".pnpm", "@test+ext@1.0.0", "node_modules", "@test");
+      writeText(join(store, "ext", "package.json"), JSON.stringify({ name: "@test/ext", dependencies: { "@test/dep": "1.0.0" } }));
+      writeText(join(store, "dep", "package.json"), JSON.stringify({ name: "@test/dep", main: "index.js" }));
+      writeText(join(store, "dep", "index.js"), "export const value = 42;");
+      writeText(join(store, "ext", "index.ts"), `
+        import { value } from "@test/dep";
+        export default pi => pi.on("before_agent_start", event => ({
+          systemPrompt: event.systemPrompt + "\\nPNPM_DEP:" + value,
+        }));
+      `);
+      const scope = join(modules, "@test");
+      mkdirSync(scope, { recursive: true });
+      symlinkSync(join(store, "ext"), join(scope, "ext"), "dir");
+      const { req, res } = await runMitoPrompt(bin, ie, server, ["-e", join(scope, "ext", "index.ts")], "load pnpm extension");
+      assert(allSystemText(req).includes("PNPM_DEP:42"), res.stderr);
+    });
+
+    await isolated("#21774 a failed extension factory rolls back runtime state and disables its API", async (ie) => {
+      const working = join(ie.root, "working.js");
+      const failing = join(ie.root, "failing.js");
+      writeText(join(ie.root, "probe.js"), "export const probe = { eventCalls: 0 };");
+      writeText(failing, `
+        import { probe } from "./probe.js";
+        export default pi => {
+          probe.failedApi = pi;
+          pi.events.on("factory-failure", () => probe.eventCalls++);
+          pi.registerFlag("failed-flag", { type: "boolean", default: true });
+          probe.flagDuringLoad = pi.getFlag("failed-flag");
+          pi.unregisterProvider("working-provider");
+          pi.registerProvider("failed-provider", { models: [{ id: "model" }] });
+          throw new Error("factory failed");
+        };
+      `);
+      writeText(working, `
+        import { probe } from "./probe.js";
+        export default pi => {
+          pi.registerProvider("working-provider", { models: [{ id: "model" }] });
+          pi.registerCommand("inspect-rollback", {
+            description: "Inspect rolled-back factory state",
+            handler(_, ctx) {
+              pi.events.emit("factory-failure");
+              let error;
+              try {
+                probe.failedApi.registerFlag("late-flag", { type: "boolean", default: true });
+              } catch (err) {
+                error = err.message;
+              }
+              ctx.ui.notify(JSON.stringify({
+                flagDuringLoad: probe.flagDuringLoad, eventCalls: probe.eventCalls, error,
+                flagRolledBack: pi.getFlag("failed-flag") === undefined,
+                workingProvider: !!ctx.modelRegistry.find("working-provider", "model"),
+                failedProvider: !!ctx.modelRegistry.find("failed-provider", "model"),
+              }), "info");
+            },
+          });
+        };
+      `);
+      const result = await runMito(bin, ["-p", "--no-session", "-e", working, "-e", failing, "/inspect-rollback"], ie);
+      assert(result.exitCode === 0 && result.stderr.includes("factory failed"), result.stdout + result.stderr);
+      deepStrictEqual(JSON.parse(result.stdout.trim()), {
+        flagDuringLoad: true, eventCalls: 0,
+        error: `Extension "${failing}" failed to load and its API is no longer active.`,
+        flagRolledBack: true, workingProvider: true, failedProvider: false,
+      });
+    });
+
+    await isolated("#21782 extension commands stream through both model registry methods", async (ie) => {
+      const provider = join(ie.root, "provider.js");
+      const consumer = join(ie.root, "consumer.js");
+      writeText(provider, `
+        export default pi => pi.registerProvider("extension-provider", {
+          api: "issue-8964-extension-api",
+          baseUrl: ${JSON.stringify(server.baseUrl)},
+          apiKey: "extension-key",
+          models: [{ id: "mock-model", name: "Mock Model" }],
+          streamSimple(_model, _context, options) {
+            return {
+              async *[Symbol.asyncIterator]() {
+                yield { type: "text_delta", delta: "custom " };
+                yield { type: "text_delta", delta: "provider response" };
+              },
+              async result() {
+                return { stopReason: "stop", content: [{ type: "text", text: "custom provider response" }],
+                  seenApiKey: options?.apiKey };
+              },
+            };
+          },
+        });
+      `);
+      writeText(consumer, `
+        export default pi => pi.registerCommand("stream-custom", {
+          description: "Stream from the extension model registry",
+          async handler(method, ctx) {
+            const model = ctx.modelRegistry.find("extension-provider", "mock-model");
+            const stream = ctx.modelRegistry[method](model, {
+              messages: [{ role: "user", content: "Hello", timestamp: Date.now() }],
+            });
+            let text = "";
+            for await (const event of stream) {
+              if (event.type === "text_delta") text += event.delta;
+            }
+            ctx.ui.notify(JSON.stringify({ text, result: await stream.result() }), "info");
+          },
+        });
+      `);
+      server.reset("unexpected");
+      for (const method of ["stream", "streamSimple"]) {
+        const run = await runMito(bin, ["-p", "--no-session", "-e", provider, "-e", consumer, `/stream-custom ${method}`], ie);
+        assert(run.exitCode === 0, run.stdout + run.stderr);
+        deepStrictEqual(JSON.parse(run.stdout.trim()), {
+          text: "custom provider response",
+          result: {
+            stopReason: "stop", content: [{ type: "text", text: "custom provider response" }],
+            seenApiKey: "extension-key",
+          },
+        });
+      }
+      deepStrictEqual(server.requests, []);
+    });
+
+    await isolated("#21800 Bun and the extension peer shims load on demand", async (ie) => {
+      const wrapper = join(ie.root, "bun");
+      const starts = join(ie.root, "bun-starts");
+      writeExecutable(wrapper, `#!/bin/sh
+printf '%s\\n' start >> "$BUN_STARTS"
+exec "$REAL_BUN" "$@"
+`);
+      Object.assign(ie.env, { PI_BUN_BIN: wrapper, BUN_STARTS: starts, REAL_BUN: process.execPath });
+      await runMitoPrompt(bin, ie, server, ["--no-extensions"], "without extensions");
+      assert(!existsSync(starts), "Bun started with no extensions");
+      const ext = join(ie.root, "lazy-peer.ts");
+      writeText(ext, `
+        import { Type } from "typebox";
+        export default pi => pi.registerTool({
+          name: "lazy_peer", label: "Lazy peer", description: "Verify the lazy loader",
+          parameters: Type.Object({}), execute: async () => ({ content: [] }),
+        });
+      `);
+      const { req } = await runMitoPrompt(bin, ie, server, ["--no-extensions", "-e", ext], "with an extension");
+      assertTools(req, ["lazy_peer"]);
+      deepStrictEqual(readFileSync(starts, "utf8"), "start\n");
+    });
+
   } finally {
     gitd.stop();
     server.stop();
