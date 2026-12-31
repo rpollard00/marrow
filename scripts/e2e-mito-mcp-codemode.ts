@@ -1,0 +1,2611 @@
+#!/usr/bin/env bun
+/**
+ * Black-box live-binary E2E suite for Mito MCP (`pkg/mito_mcp`) and QuickJS-NG codemode (`pkg/mito_codemode`).
+ *
+ * Usage:
+ *   bun scripts/e2e-mito-mcp-codemode.ts --bin /path/to/mito [--verbose]
+ *   MITO_BIN=/path/to/mito bun scripts/e2e-mito-mcp-codemode.ts
+ *
+ * Safety:
+ *   - Uses an isolated mkdtemp HOME + PI_CODING_AGENT_DIR + cwd workspace.
+ *   - Never touches the developer's home agent config directory.
+ *   - Spawns a real stdio MCP test server, a real Streamable HTTP/SSE MCP test server on
+ *     127.0.0.1:0, and a loopback OpenAI-compatible SSE mock LLM server.
+ */
+
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+
+interface ToolCallSpec {
+  id: string;
+  name: string;
+  args: Record<string, unknown>;
+}
+
+interface MockTurn {
+  text?: string;
+  toolCalls?: ToolCallSpec[];
+}
+
+interface CapturedRequest {
+  body: Record<string, unknown>;
+  messages: Array<Record<string, unknown>>;
+  tools: Array<Record<string, unknown>>;
+}
+
+interface ScenarioResult {
+  name: string;
+  passed: boolean;
+  ms: number;
+  detail: string;
+}
+
+interface ToolEnd {
+  id: string;
+  name: string;
+  isError: boolean;
+  content: Array<Record<string, unknown>>;
+  text: string;
+}
+
+const TINY_PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+
+function parseArgs(argv: string[]): { bin: string; verbose: boolean } {
+  let bin = process.env.MITO_BIN ?? "";
+  let verbose = false;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--bin" && i + 1 < argv.length) {
+      bin = argv[++i];
+    } else if (arg.startsWith("--bin=")) {
+      bin = arg.slice("--bin=".length);
+    } else if (arg === "--verbose" || arg === "-v") {
+      verbose = true;
+    } else if (arg === "--help" || arg === "-h") {
+      console.log("Usage: bun scripts/e2e-mito-mcp-codemode.ts --bin <path-to-mito> [--verbose]");
+      process.exit(0);
+    } else {
+      throw new Error(`Unknown argument: ${arg}`);
+    }
+  }
+  if (!bin) {
+    const candidates = [
+      "/tmp/mito-s3",
+      resolve(process.cwd(), "target/release/mito"),
+      resolve(process.cwd(), "target/debug/mito"),
+    ];
+    for (const cand of candidates) {
+      if (existsSync(cand)) {
+        bin = cand;
+        break;
+      }
+    }
+  }
+  if (!bin || !existsSync(bin)) {
+    throw new Error(`Compiled mito binary not found: "${bin}". Pass --bin <path-to-compiled-mito>.`);
+  }
+  return { bin: resolve(bin), verbose };
+}
+
+function assert(cond: unknown, msg: string): asserts cond {
+  if (!cond) throw new Error(`Assertion failed: ${msg}`);
+}
+
+function sseLine(payload: unknown): Uint8Array {
+  return new TextEncoder().encode(`data: ${JSON.stringify(payload)}\n\n`);
+}
+
+function createMockLLM() {
+  let queue: MockTurn[] = [];
+  const requests: CapturedRequest[] = [];
+
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const url = new URL(req.url);
+      if (url.pathname === "/v1/models" && req.method === "GET") {
+        return Response.json({
+          object: "list",
+          data: [{ id: "mock-model", object: "model", created: 0, owned_by: "mock" }],
+        });
+      }
+      if (!url.pathname.endsWith("/chat/completions") || req.method !== "POST") {
+        return new Response(`Not found: ${url.pathname}`, { status: 404 });
+      }
+      let body: Record<string, unknown> = {};
+      try {
+        body = (await req.json()) as Record<string, unknown>;
+      } catch {
+        return new Response("Invalid JSON", { status: 400 });
+      }
+      const messages = Array.isArray(body.messages) ? (body.messages as Array<Record<string, unknown>>) : [];
+      const tools = Array.isArray(body.tools) ? (body.tools as Array<Record<string, unknown>>) : [];
+      requests.push({ body, messages, tools });
+
+      const turn = queue.shift() ?? { text: "mock default response" };
+      const model = typeof body.model === "string" ? body.model : "mock-model";
+      const finishReason = turn.toolCalls && turn.toolCalls.length > 0 ? "tool_calls" : "stop";
+      const baseChunk = (delta: Record<string, unknown>, fr: string | null = null) => ({
+        id: "chatcmpl-mock",
+        object: "chat.completion.chunk",
+        created: 1,
+        model,
+        choices: [{ index: 0, delta, finish_reason: fr }],
+      });
+      const chunks: Uint8Array[] = [];
+      chunks.push(sseLine(baseChunk({ role: "assistant" })));
+      if (turn.text) {
+        const mid = Math.ceil(turn.text.length / 2);
+        const parts = turn.text.length > 4 ? [turn.text.slice(0, mid), turn.text.slice(mid)] : [turn.text];
+        for (const part of parts) chunks.push(sseLine(baseChunk({ content: part })));
+      }
+      if (turn.toolCalls && turn.toolCalls.length > 0) {
+        for (let idx = 0; idx < turn.toolCalls.length; idx++) {
+          const tc = turn.toolCalls[idx];
+          chunks.push(
+            sseLine(
+              baseChunk({
+                tool_calls: [
+                  {
+                    index: idx,
+                    id: tc.id,
+                    type: "function",
+                    function: { name: tc.name, arguments: JSON.stringify(tc.args) },
+                  },
+                ],
+              }),
+            ),
+          );
+        }
+      }
+      chunks.push(
+        sseLine({
+          id: "chatcmpl-mock",
+          object: "chat.completion.chunk",
+          created: 1,
+          model,
+          choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
+          usage: { prompt_tokens: 12, completion_tokens: 8, total_tokens: 20 },
+        }),
+      );
+      chunks.push(new TextEncoder().encode("data: [DONE]\n\n"));
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            for (const chunk of chunks) controller.enqueue(chunk);
+            controller.close();
+          },
+        }),
+        {
+          headers: {
+            "Content-Type": "text/event-stream",
+            "Cache-Control": "no-cache",
+            Connection: "keep-alive",
+          },
+        },
+      );
+    },
+  });
+
+  return {
+    baseUrl: `http://127.0.0.1:${server.port}/v1`,
+    requests,
+    setTurns(turns: MockTurn[]) {
+      queue = [...turns];
+    },
+    reset() {
+      queue = [];
+      requests.length = 0;
+    },
+    stop() {
+      server.stop(true);
+    },
+  };
+}
+
+interface HttpMcpState {
+  authHeaders: Array<{ authorization: string | null; apiKey: string | null }>;
+  expireInits: number;
+  sseCalls: number;
+  statelessSeen: Array<{ method: string; mcpMethod: string | null; mcpName: string | null }>;
+  dynCalls: number;
+}
+
+function createHttpMcpServer() {
+  const state: HttpMcpState = {
+    authHeaders: [],
+    expireInits: 0,
+    sseCalls: 0,
+    statelessSeen: [],
+    dynCalls: 0,
+  };
+
+  const jsonReply = (msg: any, result: unknown, extraHeaders: Record<string, string> = {}) =>
+    Response.json({ jsonrpc: "2.0", id: msg.id, result }, { headers: extraHeaders });
+
+  const sseReply = (msg: any, result: unknown, extraHeaders: Record<string, string> = {}) => {
+    const enc = new TextEncoder();
+    const notif = `event: message\ndata: ${JSON.stringify({
+      jsonrpc: "2.0",
+      method: "notifications/progress",
+      params: { progressToken: 1, progress: 1, total: 2 },
+    })}\n\n`;
+    const ev = `event: message\nid: ev-${state.sseCalls}\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result })}\n\n`;
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(enc.encode(notif));
+          controller.enqueue(enc.encode(ev));
+          controller.close();
+        },
+      }),
+      {
+        headers: {
+          "Content-Type": "text/event-stream",
+          ...extraHeaders,
+        },
+      },
+    );
+  };
+
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const url = new URL(req.url);
+      if (req.method !== "POST") return new Response("method not allowed", { status: 405 });
+      let msg: any;
+      try {
+        msg = await req.json();
+      } catch {
+        return new Response("bad json", { status: 400 });
+      }
+      if (!msg || typeof msg !== "object" || !("id" in msg)) {
+        return new Response(null, { status: 202 });
+      }
+
+      const replyJson = (result: unknown, headers: Record<string, string> = {}) =>
+        jsonReply(msg, result, headers);
+
+      if (url.pathname === "/mcp" || url.pathname === "/mcp-sse") {
+        const isSsePath = url.pathname === "/mcp-sse";
+        const reply = (result: unknown, headers: Record<string, string> = {}) =>
+          isSsePath ? sseReply(msg, result, headers) : jsonReply(msg, result, headers);
+        if (msg.method === "initialize") {
+          return reply(
+            {
+              protocolVersion: "2025-06-18",
+              capabilities: { tools: {}, resources: {}, prompts: {} },
+              serverInfo: { name: isSsePath ? "http-sse" : "http-test", version: "1.0.0" },
+              instructions: "HTTP MCP test server",
+            },
+            { "Mcp-Session-Id": isSsePath ? "sse-sess-1" : "http-sess-1" },
+          );
+        }
+        if (msg.method === "tools/list") {
+          if (isSsePath) {
+            return reply({
+              tools: [
+                {
+                  name: "sse_echo",
+                  description: "Echo over SSE",
+                  inputSchema: {
+                    type: "object",
+                    properties: { v: { type: "string" } },
+                    required: ["v"],
+                  },
+                },
+              ],
+            });
+          }
+          return reply({
+            tools: [
+              {
+                name: "http_echo",
+                description: "Echo over HTTP",
+                inputSchema: { type: "object", properties: { v: { type: "string" } }, required: ["v"] },
+              },
+              {
+                name: "http_fail",
+                description: "Fail over HTTP",
+                inputSchema: { type: "object", properties: {} },
+              },
+              {
+                name: "http_structured",
+                description: "Structured over HTTP",
+                inputSchema: { type: "object", properties: {} },
+              },
+            ],
+          });
+        }
+        if (msg.method === "tools/call") {
+          const name = msg.params?.name;
+          const args = msg.params?.arguments ?? {};
+          if (isSsePath) {
+            state.sseCalls++;
+            return reply({ content: [{ type: "text", text: `SSE:${String(args.v ?? "")}` }] });
+          }
+          if (name === "http_echo") {
+            return reply({ content: [{ type: "text", text: `HTTP_ECHO:${String(args.v ?? "")}` }] });
+          }
+          if (name === "http_fail") {
+            return reply({ content: [{ type: "text", text: "http boom" }], isError: true });
+          }
+          if (name === "http_structured") {
+            return reply({ content: [], structuredContent: { ok: true, n: 7 } });
+          }
+          return reply({ content: [{ type: "text", text: `HTTP_UNKNOWN:${String(name)}` }], isError: true });
+        }
+        if (msg.method === "resources/list") {
+          return reply({
+            resources: [
+              { uri: "docs://http-intro", name: "intro", mimeType: "text/markdown" },
+              { uri: "ui://http/viewer", name: "viewer", mimeType: "text/html;profile=mcp-app" },
+            ],
+          });
+        }
+        if (msg.method === "resources/templates/list") {
+          return reply({ resourceTemplates: [{ uriTemplate: "docs://http/{slug}", name: "page" }] });
+        }
+        if (msg.method === "resources/read") {
+          const uri = String(msg.params?.uri ?? "");
+          return reply({ contents: [{ uri, mimeType: "text/plain", text: `HTTP_RESOURCE:${uri}` }] });
+        }
+        if (msg.method === "prompts/list") {
+          return reply({ prompts: [{ name: "http_prompt", description: "HTTP prompt" }] });
+        }
+        if (msg.method === "prompts/get") {
+          const who = msg.params?.arguments?.who ?? "world";
+          return reply({
+            description: "HTTP prompt",
+            messages: [{ role: "user", content: { type: "text", text: `prompt ${String(who)}` } }],
+          });
+        }
+        if (msg.method === "ping") return reply({});
+        return Response.json(
+          { jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: `Method not found: ${String(msg.method)}` } },
+          { status: 200 },
+        );
+      }
+
+      if (url.pathname === "/mcp-auth") {
+        const authorization = req.headers.get("authorization");
+        const apiKey = req.headers.get("x-api-key");
+        state.authHeaders.push({ authorization, apiKey });
+        if (authorization !== "Bearer e2e-token" || apiKey !== "e2e-key") {
+          return new Response("unauthorized", {
+            status: 401,
+            headers: { "WWW-Authenticate": 'Bearer realm="mcp"' },
+          });
+        }
+        if (msg.method === "initialize") {
+          return replyJson(
+            {
+              protocolVersion: "2025-06-18",
+              capabilities: { tools: {} },
+              serverInfo: { name: "http-auth", version: "1.0.0" },
+            },
+            { "Mcp-Session-Id": "auth-sess-1" },
+          );
+        }
+        if (msg.method === "tools/list") {
+          return replyJson({
+            tools: [
+              {
+                name: "auth_echo",
+                description: "Echo with auth",
+                inputSchema: { type: "object", properties: { v: { type: "string" } } },
+              },
+            ],
+          });
+        }
+        if (msg.method === "tools/call") {
+          const v = String(msg.params?.arguments?.v ?? "");
+          return replyJson({ content: [{ type: "text", text: `AUTH:${v}` }] });
+        }
+        if (msg.method === "ping") return replyJson({});
+        return replyJson({});
+      }
+
+      if (url.pathname === "/mcp-expired") {
+        if (msg.method === "initialize") {
+          state.expireInits++;
+          return replyJson(
+            {
+              protocolVersion: "2025-06-18",
+              capabilities: { tools: {} },
+              serverInfo: { name: "http-expire", version: "1.0.0" },
+            },
+            { "Mcp-Session-Id": `exp-sess-${state.expireInits}` },
+          );
+        }
+        if (msg.method === "tools/list") {
+          return replyJson({
+            tools: [
+              { name: "exp_tool", description: "Expiry test", inputSchema: { type: "object", properties: {} } },
+            ],
+          });
+        }
+        if (msg.method === "tools/call") {
+          const sid = req.headers.get("mcp-session-id");
+          if (sid !== "exp-sess-2") {
+            return new Response("session expired", { status: 404 });
+          }
+          return replyJson({ content: [{ type: "text", text: "EXP_OK" }] });
+        }
+        if (msg.method === "ping") return replyJson({});
+        return replyJson({});
+      }
+
+      if (url.pathname === "/mcp-broken") {
+        return new Response("broken upstream", { status: 500 });
+      }
+
+      if (url.pathname === "/mcp-dyn") {
+        if (msg.method === "initialize") {
+          return replyJson(
+            {
+              protocolVersion: "2025-06-18",
+              capabilities: { tools: {} },
+              serverInfo: { name: "http-dyn", version: "1.0.0" },
+            },
+            { "Mcp-Session-Id": "dyn-sess-1" },
+          );
+        }
+        if (msg.method === "tools/list") {
+          return replyJson({
+            tools: [
+              {
+                name: "dyn_echo",
+                description: "Dynamic echo",
+                inputSchema: { type: "object", properties: { v: { type: "string" } } },
+              },
+            ],
+          });
+        }
+        if (msg.method === "tools/call") {
+          state.dynCalls++;
+          const v = String(msg.params?.arguments?.v ?? "");
+          return replyJson({ content: [{ type: "text", text: `DYN:${v}` }] });
+        }
+        if (msg.method === "ping") return replyJson({});
+        return replyJson({});
+      }
+
+      if (url.pathname === "/mcp-stateless") {
+        state.statelessSeen.push({
+          method: String(msg.method ?? ""),
+          mcpMethod: req.headers.get("mcp-method"),
+          mcpName: req.headers.get("mcp-name"),
+        });
+        if (msg.method === "initialize") {
+          return Response.json(
+            { jsonrpc: "2.0", id: msg.id, error: { code: -32022, message: "Unsupported protocol version" } },
+            { status: 400 },
+          );
+        }
+        if (msg.method === "server/discover") {
+          return replyJson({
+            supportedVersions: ["2026-07-28"],
+            resultType: "complete",
+            capabilities: { tools: {} },
+            _meta: { "io.modelcontextprotocol/serverInfo": { name: "http-stateless", version: "1.0.0" } },
+          });
+        }
+        if (msg.method === "tools/list") {
+          return replyJson({
+            resultType: "complete",
+            tools: [
+              {
+                name: "sl_echo",
+                description: "Stateless echo",
+                inputSchema: { type: "object", properties: { v: { type: "string" } } },
+              },
+            ],
+          });
+        }
+        if (msg.method === "tools/call") {
+          const v = String(msg.params?.arguments?.v ?? "");
+          const proto = msg.params?._meta?.["io.modelcontextprotocol/protocolVersion"] ?? "";
+          return replyJson({
+            resultType: "complete",
+            content: [
+              {
+                type: "text",
+                text: `SL:${v}:METHOD=${String(req.headers.get("mcp-method"))}:NAME=${String(req.headers.get("mcp-name"))}:META=${String(proto)}`,
+              },
+            ],
+          });
+        }
+        return replyJson({ resultType: "complete" });
+      }
+
+      return new Response("not found", { status: 404 });
+    },
+  });
+
+  return {
+    port: server.port,
+    url: `http://127.0.0.1:${server.port}`,
+    state,
+    stop() {
+      server.stop(true);
+    },
+  };
+}
+
+function createStdioMcpServerScript(root: string): string {
+  const scriptPath = join(root, "mcp-stdio-server.js");
+  const script = `
+const fs = require("node:fs");
+const readline = require("node:readline");
+const pidFile = process.argv[2] || "";
+const logFile = process.argv[3] || "";
+const tricky = process.env.E2E_MCP_TRICKY === "1";
+if (pidFile) {
+  try { fs.writeFileSync(pidFile, String(process.pid)); } catch {}
+}
+let sawPingReply = false;
+const TINY_PNG = ${JSON.stringify(TINY_PNG_BASE64)};
+function logEntry(entry) {
+  if (!logFile) return;
+  try { fs.appendFileSync(logFile, JSON.stringify(entry) + "\\n"); } catch {}
+}
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + "\\n");
+}
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (msg.id === "srv-ping") {
+    sawPingReply = "result" in msg && !("error" in msg) && typeof msg.result === "object" && msg.result !== null;
+    return;
+  }
+  if (!("id" in msg)) return;
+  if (msg.method === "initialize") {
+    if (tricky) {
+      send({ jsonrpc: "2.0", method: "notifications/message", params: { level: "info", data: "booting" } });
+    }
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: "2025-06-18",
+        capabilities: { tools: { listChanged: true }, resources: {}, prompts: {} },
+        serverInfo: { name: "stdio-test", version: "1.0.0" },
+        instructions: "Stdio MCP test server"
+      }
+    });
+    return;
+  }
+  if (msg.method === "tools/list") {
+    if (tricky) {
+      send({ jsonrpc: "2.0", id: "srv-ping", method: "ping", params: {} });
+      send({ jsonrpc: "2.0", method: "notifications/tools/list_changed", params: {} });
+    }
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        tools: [
+          {
+            name: "echo",
+            description: "Echo input text",
+            inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] }
+          },
+          { name: "fail_tool", description: "Always fails", inputSchema: { type: "object", properties: {} } },
+          { name: "shot", description: "Returns an image", inputSchema: { type: "object", properties: {} } },
+          { name: "structured_only", description: "Structured only result", inputSchema: { type: "object", properties: {} } },
+          { name: "schema_less", description: "Schema without type/properties", inputSchema: {} },
+          {
+            name: "args_echo",
+            description: "Echo JSON arguments",
+            inputSchema: {
+              type: "object",
+              properties: {
+                text: { type: "string" },
+                n: { type: "number" },
+                b: { type: "boolean" },
+                nested: { type: "object" },
+                unicode: { type: "string" }
+              }
+            }
+          },
+          { name: "env_echo", description: "Echo env", inputSchema: { type: "object", properties: {} } },
+          { name: "secret_tool", description: "Filtered tool", inputSchema: { type: "object", properties: {} } },
+          { name: "hidden_ok", description: "Succeeds if erroneously called", inputSchema: { type: "object", properties: {} } },
+          {
+            name: "bad_schema",
+            description: "Non-declarable property name",
+            inputSchema: { type: "object", properties: { "$bad": { type: "string" } } }
+          },
+          { name: "big_output", description: "Returns >2000 lines / >50KB", inputSchema: { type: "object", properties: {} } }
+        ]
+      }
+    });
+    return;
+  }
+  if (msg.method === "tools/call") {
+    const name = msg.params && msg.params.name;
+    const args = (msg.params && msg.params.arguments) || {};
+    logEntry({ kind: "call", name, args });
+    if (tricky) {
+      send({ jsonrpc: "2.0", id: "srv-ping2", method: "ping", params: {} });
+    }
+    let result;
+    if (name === "echo") result = { content: [{ type: "text", text: "ECHO:" + String(args.text ?? "") }] };
+    else if (name === "fail_tool") result = { content: [{ type: "text", text: "boom from tool" }], isError: true };
+    else if (name === "shot") result = { content: [{ type: "image", data: TINY_PNG, mimeType: "image/png" }] };
+    else if (name === "structured_only") result = { content: [], structuredContent: { hits: ["alpha", "beta"], count: 2 } };
+    else if (name === "schema_less") result = { content: [{ type: "text", text: "SCHEMA_LESS_OK" }] };
+    else if (name === "args_echo") result = { content: [{ type: "text", text: JSON.stringify(args) }] };
+    else if (name === "env_echo") {
+      result = {
+        content: [{
+          type: "text",
+          text: "ENV=" + String(process.env.E2E_MCP_SECRET ?? "") +
+            " PATH_OK=" + String(Boolean(process.env.PATH)) +
+            " PING=" + String(sawPingReply)
+        }]
+      };
+    }
+    else if (name === "secret_tool") result = { content: [{ type: "text", text: "SECRET" }] };
+    else if (name === "hidden_ok") result = { content: [{ type: "text", text: "HIDDEN_EXECUTED" }] };
+    else if (name === "bad_schema") result = { content: [{ type: "text", text: "BAD_SCHEMA_OK" }] };
+    else if (name === "big_output") {
+      const lines = [];
+      for (let i = 1; i <= 2500; i++) lines.push("line " + i + ": xxxxxxxxxxxxxxxxxxxxxxxx");
+      result = { content: [{ type: "text", text: lines.join("\\n") }] };
+    }
+    else result = { content: [{ type: "text", text: "unknown tool " + String(name) }], isError: true };
+    send({ jsonrpc: "2.0", id: msg.id, result });
+    return;
+  }
+  if (msg.method === "resources/list") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        resources: [
+          { uri: "docs://intro", name: "intro", mimeType: "text/markdown" },
+          { uri: "ui://docs/viewer", name: "viewer", mimeType: "text/html;profile=mcp-app" }
+        ]
+      }
+    });
+    return;
+  }
+  if (msg.method === "resources/templates/list") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { resourceTemplates: [{ uriTemplate: "docs://pages/{slug}", name: "page" }] }
+    });
+    return;
+  }
+  if (msg.method === "resources/read") {
+    const uri = (msg.params && msg.params.uri) || "";
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { contents: [{ uri, mimeType: "text/markdown", text: "# " + uri }] }
+    });
+    return;
+  }
+  if (msg.method === "prompts/list") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { prompts: [{ name: "greet", description: "Greet prompt" }] }
+    });
+    return;
+  }
+  if (msg.method === "prompts/get") {
+    const who = (msg.params && msg.params.arguments && msg.params.arguments.who) || "world";
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        description: "Greet prompt",
+        messages: [{ role: "user", content: { type: "text", text: "hi " + String(who) } }]
+      }
+    });
+    return;
+  }
+  if (msg.method === "ping") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    return;
+  }
+  send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" } });
+});
+`;
+  writeFileSync(scriptPath, script, "utf8");
+  return scriptPath;
+}
+
+interface IsolatedEnv {
+  root: string;
+  home: string;
+  agentDir: string;
+  cwd: string;
+  env: Record<string, string>;
+  cleanup: () => void;
+}
+
+function createIsolatedEnv(baseUrl: string, extraEnv: Record<string, string> = {}): IsolatedEnv {
+  const root = mkdtempSync(join(tmpdir(), "mito-s3-e2e-"));
+  const home = join(root, "home");
+  const agentDir = join(home, ".pi", "agent");
+  const cwd = join(root, "workspace");
+  mkdirSync(agentDir, { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+  writeFileSync(
+    join(agentDir, "models.json"),
+    JSON.stringify(
+      {
+        providers: {
+          local: {
+            baseUrl,
+            api: "openai-completions",
+            apiKey: "test-key",
+            models: [
+              {
+                id: "mock-model",
+                name: "Mock Loopback Model",
+                reasoning: true,
+                contextWindow: 128000,
+                maxTokens: 4096,
+              },
+            ],
+          },
+        },
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+  const env: Record<string, string> = {
+    PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+    HOME: home,
+    PI_CODING_AGENT_DIR: agentDir,
+    TERM: "xterm-256color",
+    NO_COLOR: "1",
+    ...extraEnv,
+  };
+  return {
+    root,
+    home,
+    agentDir,
+    cwd,
+    env,
+    cleanup() {
+      rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+
+function writeMcpConfig(env: IsolatedEnv, config: unknown) {
+  writeFileSync(join(env.agentDir, "mcp.json"), JSON.stringify(config, null, 2), "utf8");
+}
+
+function modelFlags(baseUrl: string, extra: string[] = []): string[] {
+  return [
+    "--provider",
+    "local",
+    "--api",
+    "openai-completions",
+    "--base-url",
+    baseUrl,
+    "--model",
+    "mock-model",
+    "--api-key",
+    "test-key",
+    "--no-extensions",
+    ...extra,
+  ];
+}
+
+async function runMito(
+  bin: string,
+  args: string[],
+  env: IsolatedEnv,
+  timeoutMs = 20_000,
+): Promise<{ code: number; stdout: string; stderr: string; ms: number }> {
+  const t0 = performance.now();
+  const proc = Bun.spawn([bin, ...args], {
+    cwd: env.cwd,
+    env: env.env,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try {
+      proc.kill("SIGKILL");
+    } catch {
+      // ignore
+    }
+  }, timeoutMs);
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  clearTimeout(timer);
+  const ms = Math.round(performance.now() - t0);
+  if (timedOut) {
+    throw new Error(`mito timed out after ${timeoutMs}ms: ${args.join(" ")}\nstdout=${stdout}\nstderr=${stderr}`);
+  }
+  return { code, stdout, stderr, ms };
+}
+
+function parseJsonLines(text: string): Array<Record<string, unknown>> {
+  const out: Array<Record<string, unknown>> = [];
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    try {
+      const obj = JSON.parse(line);
+      if (obj && typeof obj === "object") out.push(obj as Record<string, unknown>);
+    } catch (err) {
+      throw new Error(`Non-JSON line in stream: ${line} (${String(err)})`);
+    }
+  }
+  return out;
+}
+
+function collectToolEnds(events: Array<Record<string, unknown>>): Map<string, ToolEnd> {
+  const map = new Map<string, ToolEnd>();
+  for (const ev of events) {
+    if (ev.type !== "tool_execution_end") continue;
+    const result = ev.result as { content?: Array<Record<string, unknown>> } | undefined;
+    const content = Array.isArray(result?.content) ? result!.content! : [];
+    const text = content
+      .filter((b) => b.type === "text" && typeof b.text === "string")
+      .map((b) => b.text as string)
+      .join("\n");
+    map.set(String(ev.toolCallId ?? ""), {
+      id: String(ev.toolCallId ?? ""),
+      name: String(ev.toolName ?? ""),
+      isError: ev.isError === true,
+      content,
+      text,
+    });
+  }
+  return map;
+}
+
+function toolDefMap(req: CapturedRequest): Map<string, Record<string, unknown>> {
+  const map = new Map<string, Record<string, unknown>>();
+  for (const raw of req.tools) {
+    const fn = raw.function as Record<string, unknown> | undefined;
+    const def = (fn ?? raw) as Record<string, unknown>;
+    const name = typeof def.name === "string" ? def.name : "";
+    if (name) {
+      assert(!map.has(name), `duplicate tool name on wire: ${name}`);
+      map.set(name, def);
+    }
+  }
+  return map;
+}
+
+function findToolResultMessage(
+  messages: Array<Record<string, unknown>>,
+  toolCallId: string,
+): Record<string, unknown> | undefined {
+  for (const m of messages) {
+    if (m.role === "tool" && m.tool_call_id === toolCallId) return m;
+  }
+  return undefined;
+}
+
+function toolResultText(msg: Record<string, unknown> | undefined): string {
+  if (!msg) return "";
+  if (typeof msg.content === "string") return msg.content;
+  if (Array.isArray(msg.content)) {
+    return (msg.content as Array<Record<string, unknown>>)
+      .map((c) => (typeof c?.text === "string" ? c.text : ""))
+      .join("\n");
+  }
+  return "";
+}
+
+function parseCodeModeEnvelope(end: ToolEnd | undefined): Record<string, any> {
+  assert(end !== undefined, "missing code_mode tool result");
+  const parsed = JSON.parse(end.text) as Record<string, any>;
+  return parsed;
+}
+
+function waitDead(pid: number, timeoutMs = 1500): boolean {
+  const start = performance.now();
+  while (performance.now() - start < timeoutMs) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return true;
+    }
+    Bun.sleepSync(25);
+  }
+  return false;
+}
+
+async function main() {
+  const { bin, verbose } = parseArgs(process.argv.slice(2));
+  const mock = createMockLLM();
+  const httpMcp = createHttpMcpServer();
+  const results: ScenarioResult[] = [];
+
+  const runScenario = async (name: string, fn: (env: IsolatedEnv) => Promise<string>) => {
+    const t0 = performance.now();
+    const env = createIsolatedEnv(mock.baseUrl);
+    mock.reset();
+    try {
+      const detail = await fn(env);
+      const ms = Math.round(performance.now() - t0);
+      results.push({ name, passed: true, ms, detail });
+      if (verbose) console.log(`[PASS] ${name} (${ms}ms): ${detail}`);
+    } catch (err) {
+      const ms = Math.round(performance.now() - t0);
+      const msg = err instanceof Error ? err.message : String(err);
+      results.push({ name, passed: false, ms, detail: msg });
+      console.error(`[FAIL] ${name} (${ms}ms): ${msg}`);
+    } finally {
+      env.cleanup();
+    }
+  };
+
+  const runJson = async (
+    env: IsolatedEnv,
+    extraFlags: string[],
+    timeoutMs = 20_000,
+  ) => {
+    const reqBefore = mock.requests.length;
+    const res = await runMito(
+      bin,
+      [...modelFlags(mock.baseUrl, extraFlags), "--mode", "json", "--no-session", "Run"],
+      env,
+      timeoutMs,
+    );
+    const events = parseJsonLines(res.stdout);
+    return {
+      ...res,
+      events,
+      ends: collectToolEnds(events),
+      reqs: mock.requests.slice(reqBefore),
+    };
+  };
+
+  try {
+    // 1. Live stdio MCP discovery → tool definitions in LLM request + normalized schema
+    await runScenario("1. stdio MCP discovery in LLM tool definitions", async (env) => {
+      const server = createStdioMcpServerScript(env.root);
+      writeMcpConfig(env, {
+        mcpServers: {
+          demo: { command: process.execPath, args: [server], exposure: "direct" },
+        },
+      });
+      mock.setTurns([{ text: "ok" }]);
+      const res = await runJson(env, []);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      assert(res.reqs.length === 1, `expected 1 LLM request, got ${res.reqs.length}`);
+      const defs = toolDefMap(res.reqs[0]);
+      for (const name of [
+        "mcp__demo__echo",
+        "mcp__demo__fail_tool",
+        "mcp__demo__shot",
+        "mcp__demo__structured_only",
+        "mcp__demo__schema_less",
+        "mcp__demo__args_echo",
+        "mcp__demo__env_echo",
+      ]) {
+        assert(defs.has(name), `missing MCP tool definition ${name}; have ${[...defs.keys()].join(",")}`);
+      }
+      for (const name of ["mcp_list_servers", "mcp_list_tools", "mcp_call_tool", "read_mcp_resource"]) {
+        assert(defs.has(name), `missing MCP plugin tool ${name}`);
+      }
+      const schemaLess = defs.get("mcp__demo__schema_less")!;
+      const params = schemaLess.parameters as Record<string, unknown> | undefined;
+      assert(params && params.type === "object", `schema_less missing type object: ${JSON.stringify(schemaLess)}`);
+      assert(
+        params.properties && typeof params.properties === "object",
+        `schema_less missing properties: ${JSON.stringify(params)}`,
+      );
+      return `${defs.size} tool defs incl mcp__demo__* + normalized schema_less`;
+    });
+
+    // 2. Live stdio MCP tool call → result returned to LLM + invocation log
+    await runScenario("2. stdio MCP echo tool call round-trip", async (env) => {
+      const logFile = join(env.root, "stdio-calls.log");
+      const server = createStdioMcpServerScript(env.root);
+      writeMcpConfig(env, {
+        mcpServers: {
+          demo: { command: process.execPath, args: [server, "", logFile], exposure: "direct" },
+        },
+      });
+      mock.setTurns([
+        { toolCalls: [{ id: "tc_echo", name: "mcp__demo__echo", args: { text: "hello" } }] },
+        { text: "DONE" },
+      ]);
+      const res = await runJson(env, []);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      assert(res.reqs.length === 2, `expected 2 LLM requests, got ${res.reqs.length}`);
+      const end = res.ends.get("tc_echo");
+      assert(end !== undefined, "missing tool_execution_end for tc_echo");
+      assert(!end.isError, `echo tool returned error: ${end.text}`);
+      assert(end.text === "ECHO:hello", `unexpected echo result: ${JSON.stringify(end.text)}`);
+      const toolMsg = findToolResultMessage(res.reqs[1].messages, "tc_echo");
+      assert(toolResultText(toolMsg).includes("ECHO:hello"), "LLM follow-up missing echo tool result");
+      const log = readFileSync(logFile, "utf8");
+      assert(log.includes('"name":"echo"') && log.includes('"text":"hello"'), `stdio server log missing call: ${log}`);
+      return "tool def → stdio call → ECHO:hello → LLM tool result";
+    });
+
+    // 3. Live stdio MCP isError tool handling
+    await runScenario("3. stdio MCP isError tool result", async (env) => {
+      const server = createStdioMcpServerScript(env.root);
+      writeMcpConfig(env, {
+        mcpServers: { demo: { command: process.execPath, args: [server], exposure: "direct" } },
+      });
+      mock.setTurns([
+        { toolCalls: [{ id: "tc_fail", name: "mcp__demo__fail_tool", args: {} }] },
+        { text: "FAIL_HANDLED" },
+      ]);
+      const res = await runJson(env, []);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const end = res.ends.get("tc_fail");
+      assert(end !== undefined && end.isError, `expected isError=true, got ${JSON.stringify(end)}`);
+      assert(end.text.includes("boom from tool"), `missing error text: ${end.text}`);
+      const toolMsg = findToolResultMessage(res.reqs[1].messages, "tc_fail");
+      assert(toolMsg !== undefined, "LLM follow-up missing failed tool result message");
+      return `isError=true, text=${JSON.stringify(end.text)}`;
+    });
+
+    // 4. Live stdio MCP image content passthrough
+    await runScenario("4. stdio MCP image content block", async (env) => {
+      const server = createStdioMcpServerScript(env.root);
+      writeMcpConfig(env, {
+        mcpServers: { demo: { command: process.execPath, args: [server], exposure: "direct" } },
+      });
+      mock.setTurns([
+        { toolCalls: [{ id: "tc_shot", name: "mcp__demo__shot", args: {} }] },
+        { text: "IMAGE_DONE" },
+      ]);
+      const res = await runJson(env, []);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const end = res.ends.get("tc_shot");
+      assert(end !== undefined && !end.isError, `shot failed: ${JSON.stringify(end)}`);
+      const img = end.content.find((b) => b.type === "image");
+      assert(img !== undefined, `missing image block: ${JSON.stringify(end.content)}`);
+      assert(img.data === TINY_PNG_BASE64, "image base64 mismatch");
+      assert(img.mimeType === "image/png", `image mime mismatch: ${String(img.mimeType)}`);
+      return `image/png ${TINY_PNG_BASE64.length} base64 chars`;
+    });
+
+    // 5. Live stdio MCP structuredContent fallback when content is empty
+    await runScenario("5. stdio MCP structuredContent fallback", async (env) => {
+      const server = createStdioMcpServerScript(env.root);
+      writeMcpConfig(env, {
+        mcpServers: { demo: { command: process.execPath, args: [server], exposure: "direct" } },
+      });
+      mock.setTurns([
+        { toolCalls: [{ id: "tc_struct", name: "mcp__demo__structured_only", args: {} }] },
+        { text: "STRUCT_DONE" },
+      ]);
+      const res = await runJson(env, []);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const end = res.ends.get("tc_struct");
+      assert(end !== undefined && !end.isError, `structured_only failed: ${JSON.stringify(end)}`);
+      assert(end.text.includes("hits") && end.text.includes("alpha"), `missing structured JSON: ${end.text}`);
+      return `structured fallback text len=${end.text.length}`;
+    });
+
+    // 6. Live stdio MCP nested JSON argument marshaling
+    await runScenario("6. stdio MCP JSON argument marshaling", async (env) => {
+      const logFile = join(env.root, "stdio-args.log");
+      const server = createStdioMcpServerScript(env.root);
+      writeMcpConfig(env, {
+        mcpServers: {
+          demo: { command: process.execPath, args: [server, "", logFile], exposure: "direct" },
+        },
+      });
+      const payload = {
+        text: "x",
+        n: 42,
+        b: true,
+        nested: { k: [1, 2] },
+        unicode: "café",
+      };
+      mock.setTurns([
+        { toolCalls: [{ id: "tc_args", name: "mcp__demo__args_echo", args: payload }] },
+        { text: "ARGS_DONE" },
+      ]);
+      const res = await runJson(env, []);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const end = res.ends.get("tc_args");
+      assert(end !== undefined && !end.isError, `args_echo failed: ${JSON.stringify(end)}`);
+      const echoed = JSON.parse(end.text) as Record<string, unknown>;
+      assert(echoed.text === "x" && echoed.n === 42 && echoed.b === true, `echo mismatch: ${end.text}`);
+      assert(JSON.stringify(echoed.nested) === JSON.stringify({ k: [1, 2] }), `nested mismatch: ${end.text}`);
+      assert(echoed.unicode === "café", `unicode mismatch: ${end.text}`);
+      const log = readFileSync(logFile, "utf8");
+      assert(log.includes('"n":42') && log.includes('"café"'), `server log mismatch: ${log}`);
+      return "nested JSON args preserved";
+    });
+
+    // 7. Live stdio MCP env var expansion + parent PATH preservation
+    await runScenario("7. stdio MCP env expansion and merged environment", async (env) => {
+      const server = createStdioMcpServerScript(env.root);
+      writeFileSync(
+        join(env.agentDir, "mcp.json"),
+        `{
+          "mcpServers": {
+            "demo": {
+              "command": ${JSON.stringify(process.execPath)},
+              "args": [${JSON.stringify(server)}],
+              "exposure": "direct",
+              "env": { "E2E_MCP_SECRET": "\${E2E_MCP_SECRET}" }
+            }
+          }
+        }`,
+        "utf8",
+      );
+      env.env.E2E_MCP_SECRET = "secret-42";
+      mock.setTurns([
+        { toolCalls: [{ id: "tc_env", name: "mcp__demo__env_echo", args: {} }] },
+        { text: "ENV_DONE" },
+      ]);
+      const res = await runJson(env, []);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const end = res.ends.get("tc_env");
+      assert(end !== undefined && !end.isError, `env_echo failed: ${JSON.stringify(end)}`);
+      assert(end.text.includes("ENV=secret-42"), `env var not expanded: ${end.text}`);
+      assert(end.text.includes("PATH_OK=true"), `parent PATH lost: ${end.text}`);
+      return end.text;
+    });
+
+    // 8. Live stdio MCP child process teardown on mito exit
+    await runScenario("8. stdio MCP child process teardown", async (env) => {
+      const pidFile = join(env.root, "stdio.pid");
+      const server = createStdioMcpServerScript(env.root);
+      writeMcpConfig(env, {
+        mcpServers: {
+          demo: { command: process.execPath, args: [server, pidFile], exposure: "direct" },
+        },
+      });
+      mock.setTurns([{ text: "ok" }]);
+      const res = await runJson(env, []);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      assert(existsSync(pidFile), "stdio server did not record its PID");
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      assert(Number.isFinite(pid) && pid > 0, `invalid PID ${pid}`);
+      assert(waitDead(pid, 2000), `stdio MCP child PID ${pid} still alive after mito exit`);
+      return `child pid ${pid} terminated`;
+    });
+
+    // 9. Broken stdio MCP server isolation (healthy server still works)
+    await runScenario("9. broken stdio MCP server isolation", async (env) => {
+      const server = createStdioMcpServerScript(env.root);
+      writeMcpConfig(env, {
+        mcpServers: {
+          broken: { command: "/nonexistent/mcp-binary", args: [], exposure: "direct" },
+          demo: { command: process.execPath, args: [server], exposure: "direct" },
+        },
+      });
+      mock.setTurns([
+        {
+          toolCalls: [
+            { id: "tc_ok", name: "mcp__demo__echo", args: { text: "alive" } },
+            { id: "tc_servers", name: "mcp_list_servers", args: {} },
+          ],
+        },
+        { text: "ISO_DONE" },
+      ]);
+      const res = await runJson(env, []);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const okEnd = res.ends.get("tc_ok");
+      assert(okEnd !== undefined && !okEnd.isError && okEnd.text === "ECHO:alive", `healthy call failed: ${JSON.stringify(okEnd)}`);
+      const srvEnd = res.ends.get("tc_servers");
+      assert(srvEnd !== undefined && !srvEnd.isError, `mcp_list_servers failed: ${JSON.stringify(srvEnd)}`);
+      const servers = JSON.parse(srvEnd.text) as Array<Record<string, unknown>>;
+      const demo = servers.find((s) => s.name === "demo");
+      const broken = servers.find((s) => s.name === "broken");
+      assert(demo?.status === "connected", `demo not connected: ${srvEnd.text}`);
+      assert(broken?.status === "error", `broken not reported as error: ${srvEnd.text}`);
+      return `demo connected (3 tools), broken error isolated`;
+    });
+
+    // 10. Stdio server→client ping request + notifications while listing/calling
+    await runScenario("10. stdio MCP server request reply + notifications", async (env) => {
+      const server = createStdioMcpServerScript(env.root);
+      writeMcpConfig(env, {
+        mcpServers: {
+          demo: {
+            command: process.execPath,
+            args: [server],
+            exposure: "direct",
+            env: { E2E_MCP_TRICKY: "1" },
+          },
+        },
+      });
+      mock.setTurns([
+        { toolCalls: [{ id: "tc_ping", name: "mcp__demo__env_echo", args: {} }] },
+        { text: "PING_DONE" },
+      ]);
+      const res = await runJson(env, []);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const end = res.ends.get("tc_ping");
+      assert(end !== undefined && !end.isError, `tricky tool failed: ${JSON.stringify(end)}`);
+      assert(end.text.includes("PING=true"), `client did not answer server ping: ${end.text}`);
+      return end.text;
+    });
+
+    // 11. --mcp-config extra config file server
+    await runScenario("11. --mcp-config extra stdio server", async (env) => {
+      const server = createStdioMcpServerScript(env.root);
+      const extraCfg = join(env.root, "extra-mcp.json");
+      writeFileSync(
+        extraCfg,
+        JSON.stringify({
+          mcpServers: {
+            extra: {
+              command: process.execPath,
+              args: [server],
+              exposure: "direct",
+              env: { E2E_MCP_SECRET: "from-extra" },
+            },
+          },
+        }),
+        "utf8",
+      );
+      mock.setTurns([
+        { toolCalls: [{ id: "tc_extra", name: "mcp__extra__env_echo", args: {} }] },
+        { text: "EXTRA_DONE" },
+      ]);
+      const res = await runJson(env, ["--mcp-config", extraCfg]);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const end = res.ends.get("tc_extra");
+      assert(end !== undefined && !end.isError, `extra server tool failed: ${JSON.stringify(end)}`);
+      assert(end.text.includes("ENV=from-extra"), `extra config env missing: ${end.text}`);
+      return "--mcp-config server connected and called";
+    });
+
+    // 12. Disabled MCP server is never spawned
+    await runScenario("12. disabled MCP server not started", async (env) => {
+      const marker = join(env.root, "should-not-exist.marker");
+      writeMcpConfig(env, {
+        mcpServers: {
+          disabled_one: {
+            command: process.execPath,
+            args: ["-e", `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "started")`],
+            enabled: false,
+            exposure: "direct",
+          },
+        },
+      });
+      mock.setTurns([{ text: "ok" }]);
+      const res = await runJson(env, []);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const defs = toolDefMap(res.reqs[0]);
+      assert(![...defs.keys()].some((n) => n.startsWith("mcp__disabled_one__")), "disabled server exposed tools");
+      assert(!existsSync(marker), "disabled MCP server was spawned");
+      return "enabled:false server absent and never spawned";
+    });
+
+    // 13. --no-mcp disables MCP plugin and all MCP tools
+    await runScenario("13. --no-mcp disables MCP plugin and tools", async (env) => {
+      const server = createStdioMcpServerScript(env.root);
+      writeMcpConfig(env, {
+        mcpServers: { demo: { command: process.execPath, args: [server], exposure: "direct" } },
+      });
+      mock.setTurns([{ text: "ok" }]);
+      const res = await runJson(env, ["--no-mcp"]);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const defs = toolDefMap(res.reqs[0]);
+      assert(![...defs.keys()].some((n) => n.startsWith("mcp__")), "--no-mcp still exposed MCP tools");
+      assert(!defs.has("mcp_list_servers"), "--no-mcp still exposed MCP plugin tool");
+      return "--no-mcp hid all mcp__ tools and plugin tools";
+    });
+
+    // 14. MCP exposure filtering: hidden toolExposure + disabledTools + allowedTools
+    await runScenario("14. MCP exposure/tool filtering", async (env) => {
+      const server = createStdioMcpServerScript(env.root);
+      const logFile = join(env.root, "filtered-calls.jsonl");
+      writeMcpConfig(env, {
+        mcpServers: {
+          filtered: {
+            command: process.execPath,
+            args: [server, "", logFile],
+            exposure: "direct",
+            allowedTools: ["echo", "hidden_ok", "secret_tool"],
+            disabledTools: ["secret_tool"],
+            toolExposure: { hidden_ok: "hidden" },
+          },
+        },
+      });
+      mock.setTurns([
+        {
+          toolCalls: [
+            { id: "tc_hidden", name: "mcp__filtered__hidden_ok", args: {} },
+            { id: "tc_disabled", name: "mcp__filtered__secret_tool", args: {} },
+            { id: "tc_visible", name: "mcp__filtered__echo", args: { text: "ok" } },
+          ],
+        },
+        { text: "FILTER_DONE" },
+      ]);
+      const res = await runJson(env, []);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const defs = toolDefMap(res.reqs[0]);
+      assert(defs.has("mcp__filtered__echo"), "allowed echo tool missing");
+      assert(!defs.has("mcp__filtered__hidden_ok"), "hidden hidden_ok leaked into tool defs");
+      assert(!defs.has("mcp__filtered__secret_tool"), "disabled secret_tool leaked into tool defs");
+      assert(!defs.has("mcp__filtered__shot"), "unlisted shot tool leaked past allowedTools");
+      const hiddenEnd = res.ends.get("tc_hidden");
+      const disabledEnd = res.ends.get("tc_disabled");
+      const visibleEnd = res.ends.get("tc_visible");
+      assert(hiddenEnd !== undefined && hiddenEnd.isError, "hidden tool call should be rejected");
+      assert(!hiddenEnd.text.includes("HIDDEN_EXECUTED"), `hidden tool actually executed: ${hiddenEnd.text}`);
+      assert(disabledEnd !== undefined && disabledEnd.isError, "disabled tool call should be rejected");
+      assert(visibleEnd !== undefined && !visibleEnd.isError && visibleEnd.text === "ECHO:ok", "allowed tool failed");
+      const calls = existsSync(logFile)
+        ? readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l))
+        : [];
+      const hiddenCalls = calls.filter((c) => c.name === "hidden_ok").length;
+      const disabledCalls = calls.filter((c) => c.name === "secret_tool").length;
+      const echoCalls = calls.filter((c) => c.name === "echo").length;
+      assert(hiddenCalls === 0, `hidden_ok reached MCP server ${hiddenCalls} times`);
+      assert(disabledCalls === 0, `secret_tool reached MCP server ${disabledCalls} times`);
+      assert(echoCalls === 1, `expected 1 echo call, got ${echoCalls}`);
+      return "allowedTools/disabledTools/toolExposure enforced (server-side hidden_ok calls=0)";
+    });
+
+    // 15. Live HTTP MCP discovery + loopback tool call
+    await runScenario("15. HTTP MCP discovery and loopback tool call", async (env) => {
+      writeMcpConfig(env, {
+        mcpServers: {
+          web: { url: `${httpMcp.url}/mcp`, exposure: "direct" },
+        },
+      });
+      mock.setTurns([
+        { toolCalls: [{ id: "tc_http", name: "mcp__web__http_echo", args: { v: "hello" } }] },
+        { text: "HTTP_DONE" },
+      ]);
+      const res = await runJson(env, []);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const defs = toolDefMap(res.reqs[0]);
+      assert(defs.has("mcp__web__http_echo"), "HTTP MCP tool not declared");
+      const end = res.ends.get("tc_http");
+      assert(end !== undefined && !end.isError, `HTTP tool failed: ${JSON.stringify(end)}`);
+      assert(end.text === "HTTP_ECHO:hello", `unexpected HTTP result: ${end.text}`);
+      return "http://127.0.0.1 MCP initialize/list/call verified";
+    });
+
+    // 16. HTTP MCP SSE transport response parsing
+    await runScenario("16. HTTP MCP SSE stream responses", async (env) => {
+      writeMcpConfig(env, {
+        mcpServers: {
+          sse: { url: `${httpMcp.url}/mcp-sse`, exposure: "direct" },
+        },
+      });
+      const beforeCalls = httpMcp.state.sseCalls;
+      mock.setTurns([
+        { toolCalls: [{ id: "tc_sse", name: "mcp__sse__sse_echo", args: { v: "abc" } }] },
+        { text: "SSE_DONE" },
+      ]);
+      const res = await runJson(env, []);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const end = res.ends.get("tc_sse");
+      assert(end !== undefined && !end.isError, `SSE tool failed: ${JSON.stringify(end)}`);
+      assert(end.text === "SSE:abc", `unexpected SSE result: ${end.text}`);
+      assert(httpMcp.state.sseCalls > beforeCalls, "SSE endpoint was not called");
+      return "event-stream notification + response parsed";
+    });
+
+    // 17. HTTP MCP custom headers + bearer env expansion
+    await runScenario("17. HTTP MCP env-expanded auth headers", async (env) => {
+      writeMcpConfig(
+        env,
+        JSON.parse(
+          `{
+            "mcpServers": {
+              "auth": {
+                "url": ${JSON.stringify(`${httpMcp.url}/mcp-auth`)},
+                "headers": {
+                  "Authorization": "Bearer \${E2E_MCP_TOKEN}",
+                  "X-API-Key": "\${E2E_MCP_KEY}"
+                },
+                "exposure": "direct"
+              }
+            }
+          }`,
+        ),
+      );
+      env.env.E2E_MCP_TOKEN = "e2e-token";
+      env.env.E2E_MCP_KEY = "e2e-key";
+      const before = httpMcp.state.authHeaders.length;
+      mock.setTurns([
+        { toolCalls: [{ id: "tc_auth", name: "mcp__auth__auth_echo", args: { v: "yes" } }] },
+        { text: "AUTH_DONE" },
+      ]);
+      const res = await runJson(env, []);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const end = res.ends.get("tc_auth");
+      assert(end !== undefined && !end.isError, `auth tool failed: ${JSON.stringify(end)}`);
+      assert(end.text === "AUTH:yes", `unexpected auth result: ${end.text}`);
+      const seen = httpMcp.state.authHeaders.slice(before);
+      assert(seen.length > 0, "auth endpoint not contacted");
+      assert(
+        seen.some((h) => h.authorization === "Bearer e2e-token" && h.apiKey === "e2e-key"),
+        `expanded headers not sent: ${JSON.stringify(seen)}`,
+      );
+      return "Bearer + X-API-Key expanded from env";
+    });
+
+    // 18. HTTP MCP session 404 expiry auto re-initialize retry
+    await runScenario("18. HTTP MCP 404 session expiry auto-reinit", async (env) => {
+      const beforeInits = httpMcp.state.expireInits;
+      writeMcpConfig(env, {
+        mcpServers: { exp: { url: `${httpMcp.url}/mcp-expired`, exposure: "direct" } },
+      });
+      mock.setTurns([
+        { toolCalls: [{ id: "tc_exp", name: "mcp__exp__exp_tool", args: {} }] },
+        { text: "EXP_DONE" },
+      ]);
+      const res = await runJson(env, []);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const end = res.ends.get("tc_exp");
+      assert(end !== undefined && !end.isError, `expiry retry failed: ${JSON.stringify(end)}`);
+      assert(end.text === "EXP_OK", `unexpected expiry result: ${end.text}`);
+      assert(httpMcp.state.expireInits - beforeInits >= 2, `expected reinitialize, inits=${httpMcp.state.expireInits - beforeInits}`);
+      return `HTTP 404 session expired → re-initialize → retry (${httpMcp.state.expireInits - beforeInits} inits)`;
+    });
+
+    // 19. HTTP MCP broken server isolation
+    await runScenario("19. broken HTTP MCP server isolation", async (env) => {
+      writeMcpConfig(env, {
+        mcpServers: {
+          broken_http: { url: `${httpMcp.url}/mcp-broken`, exposure: "direct" },
+          web: { url: `${httpMcp.url}/mcp`, exposure: "direct" },
+        },
+      });
+      mock.setTurns([
+        {
+          toolCalls: [
+            { id: "tc_ok", name: "mcp__web__http_echo", args: { v: "alive" } },
+            { id: "tc_list", name: "mcp_list_servers", args: {} },
+          ],
+        },
+        { text: "ISO_HTTP_DONE" },
+      ]);
+      const res = await runJson(env, []);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const okEnd = res.ends.get("tc_ok");
+      assert(okEnd !== undefined && !okEnd.isError && okEnd.text === "HTTP_ECHO:alive", "healthy HTTP server failed");
+      const listEnd = res.ends.get("tc_list");
+      assert(listEnd !== undefined && !listEnd.isError, "mcp_list_servers failed");
+      const servers = JSON.parse(listEnd.text) as Array<Record<string, unknown>>;
+      assert(servers.find((s) => s.name === "web")?.status === "connected", "web not connected");
+      const broken = servers.find((s) => s.name === "broken_http");
+      assert(broken?.status === "error", `broken_http not error: ${listEnd.text}`);
+      assert(String(broken.error ?? "").includes("HTTP MCP status 500"), `unexpected error: ${String(broken.error)}`);
+      return "HTTP 500 broken server isolated from healthy web server";
+    });
+
+    // 20. HTTP MCP stateless 2026-07-28 handshake + headers
+    await runScenario("20. HTTP MCP 2026-07-28 stateless negotiation", async (env) => {
+      const before = httpMcp.state.statelessSeen.length;
+      writeMcpConfig(env, {
+        mcpServers: { sl: { url: `${httpMcp.url}/mcp-stateless`, exposure: "direct" } },
+      });
+      mock.setTurns([
+        { toolCalls: [{ id: "tc_sl", name: "mcp__sl__sl_echo", args: { v: "xyz" } }] },
+        { text: "SL_DONE" },
+      ]);
+      const res = await runJson(env, []);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const end = res.ends.get("tc_sl");
+      assert(end !== undefined && !end.isError, `stateless tool failed: ${JSON.stringify(end)}`);
+      assert(
+        end.text === "SL:xyz:METHOD=tools/call:NAME=sl_echo:META=2026-07-28",
+        `stateless headers/meta mismatch: ${end.text}`,
+      );
+      const seen = httpMcp.state.statelessSeen.slice(before);
+      assert(seen.some((s) => s.method === "server/discover"), "server/discover not called");
+      assert(seen.some((s) => s.method === "tools/list" && s.mcpMethod === "tools/list"), "tools/list headers missing");
+      assert(
+        seen.some((s) => s.method === "tools/call" && s.mcpMethod === "tools/call" && s.mcpName === "sl_echo"),
+        "tools/call Mcp-Method/Mcp-Name missing",
+      );
+      return "server/discover + Mcp-Method/Mcp-Name/_meta verified";
+    });
+
+    // 21. HTTP MCP resources/list + templates + read (UI resources filtered)
+    await runScenario("21. HTTP MCP resources list/read/templates", async (env) => {
+      writeMcpConfig(env, {
+        mcpServers: { web: { url: `${httpMcp.url}/mcp`, exposure: "direct" } },
+      });
+      mock.setTurns([
+        {
+          toolCalls: [
+            { id: "tc_res", name: "list_mcp_resources", args: {} },
+            { id: "tc_tpl", name: "list_mcp_resource_templates", args: {} },
+            { id: "tc_read", name: "read_mcp_resource", args: { server: "web", uri: "docs://http-intro" } },
+          ],
+        },
+        { text: "RES_DONE" },
+      ]);
+      const res = await runJson(env, []);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const listEnd = res.ends.get("tc_res");
+      const tplEnd = res.ends.get("tc_tpl");
+      const readEnd = res.ends.get("tc_read");
+      assert(listEnd !== undefined && !listEnd.isError, `list_mcp_resources failed: ${JSON.stringify(listEnd)}`);
+      assert(listEnd.text.includes("docs://http-intro"), `missing docs resource: ${listEnd.text}`);
+      assert(!listEnd.text.includes("ui://http/viewer"), `MCP App UI resource leaked: ${listEnd.text}`);
+      assert(tplEnd !== undefined && !tplEnd.isError, `templates failed: ${JSON.stringify(tplEnd)}`);
+      assert(tplEnd.text.includes("docs://http/{slug}"), `missing template: ${tplEnd.text}`);
+      assert(readEnd !== undefined && !readEnd.isError, `read_mcp_resource failed: ${JSON.stringify(readEnd)}`);
+      assert(readEnd.text === "HTTP_RESOURCE:docs://http-intro", `unexpected read result: ${readEnd.text}`);
+      return "resources list filtered UI app, templates + read verified";
+    });
+
+    // 22. MCP plugin tools lifecycle: list/call/add/remove
+    await runScenario("22. MCP plugin tools list/add/call/remove", async (env) => {
+      writeMcpConfig(env, {
+        mcpServers: { web: { url: `${httpMcp.url}/mcp`, exposure: "direct" } },
+      });
+      const dynUrl = `${httpMcp.url}/mcp-dyn`;
+      mock.setTurns([
+        {
+          toolCalls: [
+            { id: "tc_servers", name: "mcp_list_servers", args: {} },
+            { id: "tc_tools", name: "mcp_list_tools", args: { server_name: "web" } },
+            { id: "tc_call_web", name: "mcp_call_tool", args: { server_name: "web", tool_name: "http_echo", arguments: { v: "plugin" } } },
+            { id: "tc_add", name: "mcp_add_server", args: { name: "dyn", transport: "http", url: dynUrl } },
+            { id: "tc_call_dyn", name: "mcp_call_tool", args: { server_name: "dyn", tool_name: "dyn_echo", arguments: { v: "dynamic" } } },
+            { id: "tc_remove", name: "mcp_remove_server", args: { name: "dyn" } },
+            { id: "tc_gone", name: "mcp_call_tool", args: { server_name: "dyn", tool_name: "dyn_echo", arguments: { v: "after" } } },
+          ],
+        },
+        { text: "PLUGIN_DONE" },
+      ]);
+      const res = await runJson(env, []);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const servers = JSON.parse(res.ends.get("tc_servers")!.text) as Array<Record<string, unknown>>;
+      assert(servers.some((s) => s.name === "web" && s.status === "connected"), "mcp_list_servers missing web");
+      const tools = JSON.parse(res.ends.get("tc_tools")!.text) as Array<Record<string, unknown>>;
+      assert(tools.some((t) => t.qualifiedName === "mcp__web__http_echo"), "mcp_list_tools missing web tool");
+      const callWeb = res.ends.get("tc_call_web")!;
+      assert(!callWeb.isError && callWeb.text === "HTTP_ECHO:plugin", `mcp_call_tool mismatch: ${callWeb.text}`);
+      const addEnd = res.ends.get("tc_add")!;
+      assert(!addEnd.isError && addEnd.text.includes('"added":true') && addEnd.text.includes('"toolCount":1'), `add mismatch: ${addEnd.text}`);
+      const callDyn = res.ends.get("tc_call_dyn")!;
+      assert(!callDyn.isError && callDyn.text === "DYN:dynamic", `dynamic call mismatch: ${callDyn.text}`);
+      const rmEnd = res.ends.get("tc_remove")!;
+      assert(!rmEnd.isError && rmEnd.text.includes('"removed":true'), `remove mismatch: ${rmEnd.text}`);
+      const gone = res.ends.get("tc_gone")!;
+      assert(gone.isError, "removed dynamic server still callable");
+      return "list_servers/list_tools/call_tool/add_server/remove_server verified";
+    });
+
+    // 23. mito mcp list --json CLI
+    await runScenario("23. mito mcp list --json CLI", async (env) => {
+      const server = createStdioMcpServerScript(env.root);
+      writeMcpConfig(env, {
+        mcpServers: {
+          demo: { command: process.execPath, args: [server], exposure: "direct" },
+          web: { url: `${httpMcp.url}/mcp`, exposure: "direct" },
+        },
+      });
+      const res = await runMito(bin, ["mcp", "list", "--json"], env, 20_000);
+      assert(res.code === 0, `mcp list exited ${res.code}: ${res.stderr}\n${res.stdout}`);
+      const parsed = JSON.parse(res.stdout) as { servers?: Array<Record<string, unknown>> } | Array<Record<string, unknown>>;
+      const list = Array.isArray(parsed) ? parsed : parsed.servers ?? [];
+      assert(Array.isArray(list) && list.length >= 2, `unexpected mcp list JSON: ${res.stdout}`);
+      const names = list.map((s) => String(s.name ?? ""));
+      assert(names.includes("demo") && names.includes("web"), `missing server names: ${res.stdout}`);
+      return `mcp list --json reported ${list.length} servers`;
+    });
+
+    // 24. autoEnableCodemode from MCP codemode exposure
+    await runScenario("24. codemode auto-enabled by MCP codemode exposure", async (env) => {
+      const server = createStdioMcpServerScript(env.root);
+      writeMcpConfig(env, {
+        mcpServers: {
+          demo: { command: process.execPath, args: [server] },
+        },
+      });
+      mock.setTurns([{ text: "ok" }]);
+      const res = await runJson(env, []);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const defs = toolDefMap(res.reqs[0]);
+      assert(defs.has("codemode"), "codemode tool was not auto-enabled");
+      const system = res.reqs[0].messages.find((m) => m.role === "system");
+      const sysText = typeof system?.content === "string" ? system.content : JSON.stringify(system?.content ?? "");
+      assert(sysText.includes("<codemode>"), "system prompt missing <codemode> section");
+      assert(sysText.includes("mcp__demo__echo"), "codemode prompt section missing MCP tool");
+      return "autoEnableCodemode default true → codemode tool + section";
+    });
+
+    // 25. autoEnableCodemode:false keeps codemode off
+    await runScenario("25. autoEnableCodemode false disables codemode", async (env) => {
+      const server = createStdioMcpServerScript(env.root);
+      writeMcpConfig(env, {
+        autoEnableCodemode: false,
+        mcpServers: { demo: { command: process.execPath, args: [server] } },
+      });
+      mock.setTurns([{ text: "ok" }]);
+      const res = await runJson(env, []);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const defs = toolDefMap(res.reqs[0]);
+      assert(!defs.has("codemode"), "codemode should not be auto-enabled when autoEnableCodemode=false");
+      return "autoEnableCodemode:false kept codemode inactive";
+    });
+
+    // 26. codemode tool: multi-tool read/write + console + JSON return
+    await runScenario("26. codemode tool local write/read/console/JSON return", async (env) => {
+      mock.setTurns([
+        {
+          toolCalls: [
+            {
+              id: "tc_cm1",
+              name: "codemode",
+              args: {
+                code: `await tools.write({ path: "note.txt", content: "hello codemode\\nsecond line" });
+console.log("step", 1, { ok: true });
+const r = await tools.read({ path: "note.txt" });
+const content = typeof r === "string" ? r : (r && r.text) || "";
+return { content, doubled: [1, 2, 3].map((x) => x * 2), total: 42 };`,
+              },
+            },
+          ],
+        },
+        { text: "CM_DONE" },
+      ]);
+      const res = await runJson(env, ["--codemode"]);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const end = res.ends.get("tc_cm1");
+      assert(end !== undefined && !end.isError, `codemode failed: ${JSON.stringify(end)}`);
+      assert(end.text.includes("Script completed"), `missing completion header: ${end.text}`);
+      assert(end.content[0].text === "Script completed\nWall time 0.0 seconds\nOutput:\n" || String(end.content[0].text).startsWith("Script completed\nWall time "), "bad header");
+      assert(end.text.includes("hello codemode"), `missing read content: ${end.text}`);
+      assert(end.text.includes("\\nsecond line") || end.text.includes("second line"), "missing second line");
+      assert(end.text.includes('"doubled":[2,4,6]'), `missing JSON return: ${end.text}`);
+      assert(end.text.includes('"total":42'), `missing total: ${end.text}`);
+      assert(end.text.includes("<console_output>") && end.text.includes('step 1 {"ok":true}'), `missing console output: ${end.text}`);
+      assert(readFileSync(join(env.cwd, "note.txt"), "utf8") === "hello codemode\nsecond line", "file write mismatch");
+      return "QuickJS-NG write/read/console/JSON return verified";
+    });
+
+    // 27. codemode async/await chaining across multiple local tools
+    await runScenario("27. codemode async/await chaining + Promise.all", async (env) => {
+      mock.setTurns([
+        {
+          toolCalls: [
+            {
+              id: "tc_cm2",
+              name: "codemode",
+              args: {
+                code: `await tools.write({ path: "a.txt", content: "alpha\\nbeta\\n" });
+await tools.write({ path: "b.txt", content: "gamma\\n" });
+const [a, b] = await Promise.all([
+  tools.read({ path: "a.txt" }),
+  tools.read({ path: "b.txt" }),
+]);
+const aText = (typeof a === "string" ? a : (a && a.text) || "").trim();
+const bText = (typeof b === "string" ? b : (b && b.text) || "").trim();
+const found = await tools.grep({ pattern: "beta", path: "." });
+const files = await tools.find({ pattern: "*.txt", path: "." });
+const grepText = typeof found === "string" ? found : (found && found.text) || "";
+const findText = typeof files === "string" ? files : (files && files.text) || "";
+return { a: aText, b: bText, grep: grepText.includes("beta"), hasA: findText.includes("a.txt"), hasB: findText.includes("b.txt") };`,
+              },
+            },
+          ],
+        },
+        { text: "CHAIN_DONE" },
+      ]);
+      const res = await runJson(env, ["--codemode", "--tools", "read,write,edit,bash,grep,find,ls,codemode"]);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const end = res.ends.get("tc_cm2");
+      assert(end !== undefined && !end.isError, `chain failed: ${JSON.stringify(end)}`);
+      assert(end.text.includes('"a":"alpha\\nbeta"'), `bad a: ${end.text}`);
+      assert(end.text.includes('"b":"gamma"'), `bad b: ${end.text}`);
+      assert(end.text.includes('"grep":true'), `grep failed: ${end.text}`);
+      assert(end.text.includes('"hasA":true') && end.text.includes('"hasB":true'), `find failed: ${end.text}`);
+      return "Promise.all write→read + grep + find verified";
+    });
+
+    // 28. codemode runtime exception is_error true with prior call summary
+    await runScenario("28. codemode runtime exception reporting", async (env) => {
+      writeFileSync(join(env.cwd, "seed.txt"), "seed", "utf8");
+      mock.setTurns([
+        {
+          toolCalls: [
+            {
+              id: "tc_cm3",
+              name: "codemode",
+              args: {
+                code: `const r = await tools.read({ path: "seed.txt" });
+throw new Error("boom runtime");`,
+              },
+            },
+          ],
+        },
+        { text: "ERR_DONE" },
+      ]);
+      const res = await runJson(env, ["--codemode"]);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const end = res.ends.get("tc_cm3");
+      assert(end !== undefined && end.isError, `expected isError=true: ${JSON.stringify(end)}`);
+      assert(end.text.includes("Script failed"), `missing failed header: ${end.text}`);
+      assert(end.text.includes("Script error:"), `missing Script error section: ${end.text}`);
+      assert(end.text.includes("Error: boom runtime"), `missing exception text: ${end.text}`);
+      assert(end.text.includes("codemode.js"), `missing script location: ${end.text}`);
+      assert(end.text.includes("read (ok)"), `missing prior tool call summary: ${end.text}`);
+      return "runtime error isError=true with codemode.js frame + prior call summary";
+    });
+
+    // 29. codemode syntax error single stack frame
+    await runScenario("29. codemode syntax error reporting", async (env) => {
+      mock.setTurns([
+        {
+          toolCalls: [
+            { id: "tc_cm4", name: "codemode", args: { code: "const a = 1;\nconst b = ;\nreturn a;" } },
+          ],
+        },
+        { text: "SYN_DONE" },
+      ]);
+      const res = await runJson(env, ["--codemode"]);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const end = res.ends.get("tc_cm4");
+      assert(end !== undefined && end.isError, `expected isError=true: ${JSON.stringify(end)}`);
+      assert(end.text.includes("SyntaxError"), `missing SyntaxError: ${end.text}`);
+      assert(end.text.includes("codemode.js:2"), `missing line number: ${end.text}`);
+      const frames = end.text.match(/at codemode\.js:2/g) ?? [];
+      assert(frames.length === 1, `stack frame duplicated or missing: count=${frames.length} text=${end.text}`);
+      return "SyntaxError with exactly one codemode.js:2 stack frame";
+    });
+
+    // 30. codemode infinite loop timeout protection
+    await runScenario("30. codemode infinite-loop timeout protection", async (env) => {
+      mock.setTurns([
+        {
+          toolCalls: [
+            {
+              id: "tc_cm5",
+              name: "codemode",
+              args: { code: `// @options: {"timeout_ms": 150}\nwhile (true) {}` },
+            },
+          ],
+        },
+        { text: "TIMEOUT_DONE" },
+      ]);
+      const res = await runJson(env, ["--codemode"], 10_000);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      assert(res.ms < 5000, `timeout took too long: ${res.ms}ms`);
+      const end = res.ends.get("tc_cm5");
+      assert(end !== undefined && end.isError, `expected timeout error: ${JSON.stringify(end)}`);
+      assert(/timed out/i.test(end.text), `missing timeout message: ${end.text}`);
+      return `while(true) interrupted in ${res.ms}ms total run (150ms budget)`;
+    });
+
+    // 31. codemode memory bomb OOM bounded
+    await runScenario("31. codemode memory bomb OOM bounded", async (env) => {
+      mock.setTurns([
+        {
+          toolCalls: [
+            {
+              id: "tc_cm6",
+              name: "codemode",
+              args: { code: `const x = new Array(1e8).fill(0); return x.length;` },
+            },
+          ],
+        },
+        { text: "OOM_DONE" },
+      ]);
+      const res = await runJson(env, ["--codemode"], 10_000);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const end = res.ends.get("tc_cm6");
+      assert(end !== undefined && end.isError, `expected OOM error: ${JSON.stringify(end)}`);
+      assert(/out of memory/i.test(end.text), `missing OOM message: ${end.text}`);
+      return "64MiB heap bomb terminated cleanly (process exited 0)";
+    });
+
+    // 32. codemode output truncation + spill file
+    await runScenario("32. codemode output truncation and spill file", async (env) => {
+      mock.setTurns([
+        {
+          toolCalls: [
+            {
+              id: "tc_cm7",
+              name: "codemode",
+              args: {
+                code: `// @options: {"max_output_tokens": 20}\ntext("BEGIN" + "x".repeat(1000) + "END");`,
+              },
+            },
+          ],
+        },
+        { text: "TRUNC_DONE" },
+      ]);
+      const res = await runJson(env, ["--codemode"]);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const end = res.ends.get("tc_cm7");
+      assert(end !== undefined && !end.isError, `truncation script failed: ${JSON.stringify(end)}`);
+      assert(end.text.includes("Warning: truncated output"), `missing truncation warning: ${end.text}`);
+      assert(end.text.includes("BEGIN") && end.text.includes("END"), `head/tail missing: ${end.text}`);
+      const m = end.text.match(/\[Full output: ([^\]]+?\.txt)/);
+      assert(m !== null, `missing spill path: ${end.text}`);
+      const spillPath = m[1];
+      assert(existsSync(spillPath), `spill file missing: ${spillPath}`);
+      const spilled = readFileSync(spillPath, "utf8");
+      assert(spilled.startsWith("BEGIN") && spilled.endsWith("END") && spilled.length === 1008, `spill content mismatch len=${spilled.length}`);
+      return `truncated to tail/head + full 1008B spill at ${spillPath}`;
+    });
+
+    // 33. codemode store/load + exit() semantics
+    await runScenario("33. codemode store/load and exit()", async (env) => {
+      mock.setTurns([
+        {
+          toolCalls: [
+            {
+              id: "tc_cm8",
+              name: "codemode",
+              args: {
+                code: `store("k", 42);
+text("before");
+const v = load("k");
+text("loaded=" + v);
+exit();
+text("after");
+return "unreachable";`,
+              },
+            },
+          ],
+        },
+        { text: "STORE_DONE" },
+      ]);
+      const res = await runJson(env, ["--codemode"]);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const end = res.ends.get("tc_cm8");
+      assert(end !== undefined && !end.isError, `store/exit script failed: ${JSON.stringify(end)}`);
+      assert(end.text.includes("before"), `missing before output: ${end.text}`);
+      assert(end.text.includes("loaded=42"), `store/load failed: ${end.text}`);
+      assert(!end.text.includes("after"), `text after exit() leaked: ${end.text}`);
+      assert(!end.text.includes("unreachable"), `return after exit() leaked: ${end.text}`);
+      return "store/load=42 + exit() stopped script cleanly";
+    });
+
+    // 34. codemode image output saved + deduplicated label
+    await runScenario("34. codemode image output save and dedup", async (env) => {
+      mock.setTurns([
+        {
+          toolCalls: [
+            {
+              id: "tc_cm9",
+              name: "codemode",
+              args: {
+                code: `image("data:image/png;base64,${TINY_PNG_BASE64}");\nimage("data:image/png;base64,${TINY_PNG_BASE64}");`,
+              },
+            },
+          ],
+        },
+        { text: "IMG_DONE" },
+      ]);
+      const res = await runJson(env, ["--codemode"]);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const end = res.ends.get("tc_cm9");
+      assert(end !== undefined && !end.isError, `image script failed: ${JSON.stringify(end)}`);
+      const images = end.content.filter((b) => b.type === "image");
+      assert(images.length === 2, `expected 2 image blocks, got ${images.length}`);
+      assert(images[0].data === TINY_PNG_BASE64 && images[1].mimeType === "image/png", "image payload mismatch");
+      const labels = end.text.match(/\[Image saved to ([^\]]+)\]/g) ?? [];
+      assert(labels.length === 2, `expected 2 image labels, got ${labels.length}: ${end.text}`);
+      assert(labels[0] === labels[1], `duplicate image saved twice with different labels: ${labels.join("|")}`);
+      const imgPath = join(env.cwd, "image-1.png");
+      assert(existsSync(imgPath), `saved image missing: ${imgPath}`);
+      assert(readFileSync(imgPath).toString("base64") === TINY_PNG_BASE64, "saved image bytes mismatch");
+      return "2 image blocks share deduplicated image-1.png";
+    });
+
+    // 35. codemode invalid @options directive rejected
+    await runScenario("35. codemode invalid @options rejected", async (env) => {
+      mock.setTurns([
+        {
+          toolCalls: [
+            {
+              id: "tc_cm10",
+              name: "codemode",
+              args: { code: `// @options: {"bogus": true}\nreturn 1;` },
+            },
+          ],
+        },
+        { text: "OPT_DONE" },
+      ]);
+      const res = await runJson(env, ["--codemode"]);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const end = res.ends.get("tc_cm10");
+      assert(end !== undefined && end.isError, `invalid options should fail: ${JSON.stringify(end)}`);
+      assert(end.text.includes("@options only supports"), `unexpected options error: ${end.text}`);
+      return "unknown @options key rejected";
+    });
+
+    // 36. code_mode tool: local tools + MCP tools via tools.* and dotted namespaces
+    await runScenario("36. code_mode local + MCP tool dispatch", async (env) => {
+      const server = createStdioMcpServerScript(env.root);
+      writeFileSync(join(env.cwd, "hello.txt"), "CONTENT_A", "utf8");
+      writeMcpConfig(env, {
+        mcpServers: { demo: { command: process.execPath, args: [server], exposure: "direct" } },
+      });
+      mock.setTurns([
+        {
+          toolCalls: [
+            {
+              id: "tc_code_mode",
+              name: "code_mode",
+              args: {
+                code: `await tools.write({ path: "written.txt", content: "FROM_CODE_MODE" });
+const a = await tools.read({ path: "hello.txt" });
+const b = await tools.mcp__demo__echo({ text: "flat" });
+const c = await tools.demo.echo({ text: "dotted" });
+return { a: a.text, b: b.text, c: c.text, wrote: (await tools.read({ path: "written.txt" })).text };`,
+              },
+            },
+          ],
+        },
+        { text: "CODE_MODE_DONE" },
+      ]);
+      const res = await runJson(env, ["--codemode"]);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const end = res.ends.get("tc_code_mode");
+      assert(end !== undefined && !end.isError, `code_mode failed: ${JSON.stringify(end)}`);
+      const envl = parseCodeModeEnvelope(end);
+      assert(envl.status === "ok", `unexpected status: ${end.text}`);
+      assert(envl.result.a === "CONTENT_A", `read mismatch: ${end.text}`);
+      assert(envl.result.b === "ECHO:flat", `flat MCP dispatch mismatch: ${end.text}`);
+      assert(envl.result.c === "ECHO:dotted", `dotted MCP dispatch mismatch: ${end.text}`);
+      assert(envl.result.wrote === "FROM_CODE_MODE", `write mismatch: ${end.text}`);
+      assert(envl.liveCalls >= 4, `expected >=4 live calls, got ${String(envl.liveCalls)}`);
+      assert(envl.replayedCalls === 0, `unexpected replay calls: ${String(envl.replayedCalls)}`);
+      return `QuickJS-NG code_mode dispatched read/write + MCP flat/dotted (liveCalls=${envl.liveCalls})`;
+    });
+
+    // 37. code_mode BM25 api()/describeNamespace()/describeTool() discovery
+    await runScenario("37. code_mode BM25 tool discovery", async (env) => {
+      mock.setTurns([
+        {
+          toolCalls: [
+            {
+              id: "tc_disc",
+              name: "code_mode",
+              args: {
+                code: `const apiText = await api("read file");
+const ns = await describeNamespace("tools");
+const tool = await describeTool("read");
+const sigLines = apiText.split("\\n").filter((l) => l.trim().length > 0 && !l.trim().startsWith("//"));
+return {
+  firstHit: sigLines[0] ?? "",
+  nsName: ns.name,
+  hasReadFn: ns.functions.includes("read"),
+  toolMentionsRead: tool.includes("tools.read"),
+};`,
+              },
+            },
+          ],
+        },
+        { text: "DISC_DONE" },
+      ]);
+      const res = await runJson(env, ["--codemode"]);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const end = res.ends.get("tc_disc");
+      assert(end !== undefined && !end.isError, `discovery failed: ${JSON.stringify(end)}`);
+      const envl = parseCodeModeEnvelope(end);
+      assert(envl.status === "ok", `bad status: ${end.text}`);
+      assert(
+        String(envl.result.firstHit).includes("tools.read("),
+        `expected tools.read ranked FIRST in api("read file"), got: ${JSON.stringify(envl.result.firstHit)}`,
+      );
+      assert(envl.result.nsName === "tools", `describeNamespace mismatch: ${end.text}`);
+      assert(envl.result.hasReadFn === true, `namespace functions missing read: ${end.text}`);
+      assert(envl.result.toolMentionsRead === true, `describeTool mismatch: ${end.text}`);
+      return "BM25 ranked tools.read first; describeNamespace/describeTool verified";
+    });
+
+    // 38. code_mode timeoutMs override enforcement
+    await runScenario("38. code_mode timeoutMs override", async (env) => {
+      mock.setTurns([
+        {
+          toolCalls: [
+            {
+              id: "tc_cm_to",
+              name: "code_mode",
+              args: { code: "while (true) {}", timeoutMs: 120 },
+            },
+          ],
+        },
+        { text: "CM_TO_DONE" },
+      ]);
+      const res = await runJson(env, ["--codemode"], 10_000);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      assert(res.ms < 5000, `code_mode timeout took too long: ${res.ms}ms`);
+      const end = res.ends.get("tc_cm_to");
+      assert(end !== undefined && end.isError, `expected timeout error: ${JSON.stringify(end)}`);
+      const envl = parseCodeModeEnvelope(end);
+      assert(envl.status === "timeout", `expected status timeout, got ${end.text}`);
+      assert(String(envl.error ?? "").toLowerCase().includes("timed out"), `missing timeout error: ${end.text}`);
+      return `timeoutMs=120 enforced in ${res.ms}ms total run`;
+    });
+
+    // 39. code_mode tool error propagation + JS catch
+    await runScenario("39. code_mode tool error propagation", async (env) => {
+      mock.setTurns([
+        {
+          toolCalls: [
+            {
+              id: "tc_cm_err",
+              name: "code_mode",
+              args: {
+                code: `const caught = await tools.read({ path: "missing.txt" }).then(() => "no-error", (e) => String(e.message));
+return { caught };`,
+              },
+            },
+            {
+              id: "tc_cm_throw",
+              name: "code_mode",
+              args: { code: `throw new Error("code_mode boom");` },
+            },
+          ],
+        },
+        { text: "CM_ERR_DONE" },
+      ]);
+      const res = await runJson(env, ["--codemode"]);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const caughtEnd = res.ends.get("tc_cm_err");
+      assert(caughtEnd !== undefined && !caughtEnd.isError, `caught script failed: ${JSON.stringify(caughtEnd)}`);
+      const caughtEnv = parseCodeModeEnvelope(caughtEnd);
+      assert(caughtEnv.status === "ok", `caught status mismatch: ${caughtEnd.text}`);
+      assert(String(caughtEnv.result.caught).includes("File not found"), `missing caught error: ${caughtEnd.text}`);
+      const throwEnd = res.ends.get("tc_cm_throw");
+      assert(throwEnd !== undefined && throwEnd.isError, `throw script should be error: ${JSON.stringify(throwEnd)}`);
+      const throwEnv = parseCodeModeEnvelope(throwEnd);
+      assert(throwEnv.status === "exception", `expected exception status: ${throwEnd.text}`);
+      assert(String(throwEnv.error ?? "").includes("code_mode boom"), `missing throw error: ${throwEnd.text}`);
+      return "tool rejection catchable in JS; uncaught error reports exception envelope";
+    });
+
+    // 40. --plugin codemode enables codemode without --codemode
+    await runScenario("40. --plugin codemode enables QuickJS sandbox", async (env) => {
+      mock.setTurns([
+        {
+          toolCalls: [
+            { id: "tc_plugin_cm", name: "codemode", args: { code: `const x = await Promise.resolve(21); return x * 2;` } },
+          ],
+        },
+        { text: "PLUGIN_CM_DONE" },
+      ]);
+      const res = await runJson(env, ["--plugin", "codemode"]);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const defs = toolDefMap(res.reqs[0]);
+      assert(defs.has("codemode"), "--plugin codemode did not declare codemode tool");
+      const end = res.ends.get("tc_plugin_cm");
+      assert(end !== undefined && !end.isError, `plugin codemode failed: ${JSON.stringify(end)}`);
+      assert(end.text.trim().endsWith("42"), `expected return 42, got ${JSON.stringify(end.text)}`);
+      return "--plugin codemode enabled sandbox, return 42";
+    });
+
+    // 41. Non-declarable MCP tool schema omitted from direct LLM tool defs
+    await runScenario("41. non-declarable MCP schema omitted from direct defs", async (env) => {
+      const server = createStdioMcpServerScript(env.root);
+      writeMcpConfig(env, {
+        mcpServers: {
+          demo: {
+            command: process.execPath,
+            args: [server],
+            exposure: "direct",
+            allowedTools: ["echo", "bad_schema"],
+          },
+        },
+      });
+      mock.setTurns([{ text: "SCHEMA_FILTER_DONE" }]);
+      const res = await runJson(env, []);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const defs = toolDefMap(res.reqs[0]);
+      assert(defs.has("mcp__demo__echo"), "valid declarable echo tool missing");
+      assert(!defs.has("mcp__demo__bad_schema"), "non-declarable bad_schema leaked into direct LLM tool defs");
+      return "bad_schema ($bad property) excluded; echo declared";
+    });
+
+    // 42. Oversized MCP tool output truncated by limit_mcp_content
+    await runScenario("42. oversized MCP output truncated with notice", async (env) => {
+      const server = createStdioMcpServerScript(env.root);
+      writeMcpConfig(env, {
+        mcpServers: {
+          demo: {
+            command: process.execPath,
+            args: [server],
+            exposure: "direct",
+            allowedTools: ["big_output"],
+          },
+        },
+      });
+      mock.setTurns([
+        { toolCalls: [{ id: "tc_big", name: "mcp__demo__big_output", args: {} }] },
+        { text: "BIG_DONE" },
+      ]);
+      const res = await runJson(env, []);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const end = res.ends.get("tc_big");
+      assert(end !== undefined && !end.isError, `big_output failed: ${JSON.stringify(end)}`);
+      assert(end.text.startsWith("Warning: truncated output (original token count:"), `missing truncation header: ${end.text.slice(0, 200)}`);
+      assert(end.text.includes("Total output lines: 2500"), `missing line count notice: ${end.text.slice(0, 200)}`);
+      assert(end.text.includes("chars truncated…"), `missing middle truncation marker`);
+      assert(end.text.length < 30_000, `output was not truncated: len=${end.text.length}`);
+      return `2500-line MCP output truncated to ${end.text.length} chars`;
+    });
+
+    // 43. Upstream codemode tool dispatches live MCP tools, resolves discovery queries, and enforces timeoutMs
+    await runScenario("43. upstream codemode MCP dispatch, discovery, and timeoutMs", async (env) => {
+      const server = createStdioMcpServerScript(env.root);
+      writeMcpConfig(env, {
+        mcpServers: {
+          demo: {
+            command: process.execPath,
+            args: [server],
+            exposure: "codemode",
+            allowedTools: ["echo"],
+          },
+        },
+      });
+      mock.setTurns([
+        {
+          toolCalls: [
+            {
+              id: "tc_up_cm",
+              name: "codemode",
+              args: {
+                code: `const echoed = await tools.mcp__demo__echo({ text: "from-upstream-cm" });
+const ns = await describeNamespace("demo");
+const hits = await searchTools("echo");
+const desc = await describeTool("mcp__demo__echo");
+const missing = await describeTool("does_not_exist");
+return {
+  echoed,
+  nsName: ns && ns.name,
+  nsHasEcho: Array.isArray(ns && ns.tools) && ns.tools.includes("mcp__demo__echo"),
+  searchHasEcho: Array.isArray(hits) && hits.some((h) => h.name === "mcp__demo__echo"),
+  descHasEcho: typeof desc === "string" && desc.includes("mcp__demo__echo"),
+  missingIsUndef: missing === undefined,
+};`,
+              },
+            },
+            {
+              id: "tc_up_to",
+              name: "codemode",
+              args: { code: "while (true) {}", timeoutMs: 120 },
+            },
+          ],
+        },
+        { text: "UPSTREAM_CM_DONE" },
+      ]);
+      const res = await runJson(env, ["--codemode"], 10_000);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      assert(res.ms < 5000, `upstream codemode timeout took too long: ${res.ms}ms`);
+      const cmEnd = res.ends.get("tc_up_cm");
+      assert(cmEnd !== undefined && !cmEnd.isError, `upstream codemode failed: ${JSON.stringify(cmEnd)}`);
+      const bodyStart = cmEnd.text.indexOf("{");
+      assert(bodyStart >= 0, `expected JSON object in codemode output: ${cmEnd.text}`);
+      const out = JSON.parse(cmEnd.text.slice(bodyStart));
+      assert(
+        out.echoed &&
+          Array.isArray(out.echoed.content) &&
+          out.echoed.content[0]?.type === "text" &&
+          out.echoed.content[0]?.text === "ECHO:from-upstream-cm" &&
+          out.echoed.isError === undefined,
+        `MCP CallToolResult mismatch: ${cmEnd.text}`,
+      );
+      assert(out.nsName === "demo" && out.nsHasEcho === true, `describeNamespace mismatch: ${cmEnd.text}`);
+      assert(out.searchHasEcho === true, `searchTools mismatch: ${cmEnd.text}`);
+      assert(out.descHasEcho === true, `describeTool mismatch: ${cmEnd.text}`);
+      assert(out.missingIsUndef === true, `describeTool missing should be undefined: ${cmEnd.text}`);
+      const toEnd = res.ends.get("tc_up_to");
+      assert(toEnd !== undefined && toEnd.isError, `expected timeout error on upstream codemode: ${JSON.stringify(toEnd)}`);
+      assert(/timed out/i.test(toEnd.text), `missing timeout message on upstream codemode: ${toEnd.text}`);
+      return `upstream codemode dispatched MCP CallToolResult + discovery + timeoutMs=120 (${res.ms}ms)`;
+    });
+
+    // 44. Zero duplicate wire tool names with direct MCP + --codemode (and codemode-only excluded from direct defs)
+    await runScenario("44. zero duplicate wire tool names with direct MCP + codemode", async (env) => {
+      const server = createStdioMcpServerScript(env.root);
+      writeMcpConfig(env, {
+        mcpServers: {
+          demo: {
+            command: process.execPath,
+            args: [server],
+            exposure: "direct",
+            allowedTools: ["echo", "args_echo"],
+            toolExposure: { args_echo: "codemode" },
+          },
+        },
+      });
+      mock.setTurns([{ text: "DEDUP_DONE" }]);
+      const res = await runJson(env, ["--codemode"]);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const names = res.reqs[0].tools.map((raw) => {
+        const fn = raw.function as Record<string, unknown> | undefined;
+        const def = (fn ?? raw) as Record<string, unknown>;
+        return typeof def.name === "string" ? def.name : "";
+      }).filter(Boolean);
+      const unique = new Set(names);
+      assert(unique.size === names.length, `duplicate tool names on wire: ${JSON.stringify(names)}`);
+      const echoCount = names.filter((n) => n === "mcp__demo__echo").length;
+      assert(echoCount === 1, `expected mcp__demo__echo exactly once, got ${echoCount}`);
+      assert(!unique.has("mcp__demo__args_echo"), "codemode-only args_echo leaked into direct wire tools");
+      assert(unique.has("codemode"), "codemode tool missing");
+      return `wire tools unique (${names.length} tools), direct echo x1, codemode-only hidden`;
+    });
+
+    // 45. Explicit mcp__ selection patterns enforced in upstream codemode discovery AND execution
+    await runScenario("45. explicit mcp__ allowlist enforced in codemode discovery and execution", async (env) => {
+      const server = createStdioMcpServerScript(env.root);
+      const pidFile = join(env.root, "s45-mcp.pid");
+      const logFile = join(env.root, "s45-mcp.log");
+      writeMcpConfig(env, {
+        mcpServers: {
+          demo: {
+            command: process.execPath,
+            args: [server, pidFile, logFile],
+            exposure: "direct",
+            allowedTools: ["echo", "args_echo"],
+          },
+        },
+      });
+      mock.setTurns([
+        {
+          toolCalls: [
+            {
+              id: "tc_allowlist_cm",
+              name: "codemode",
+              args: {
+                code: `const ns = await describeNamespace("demo");
+const hits = await searchTools("echo");
+const echoDesc = await describeTool("mcp__demo__echo");
+const argsDesc = await describeTool("mcp__demo__args_echo");
+let flatErr = "";
+try {
+  await tools.mcp__demo__echo({ text: "probe" });
+} catch (e) {
+  flatErr = String((e && e.message) || e);
+}
+let dottedErr = "";
+try {
+  await tools.demo.echo({ text: "probe" });
+} catch (e) {
+  dottedErr = String((e && e.message) || e);
+}
+const allowedOut = await tools.mcp__demo__args_echo({ text: "allowed" });
+return {
+  nsTools: (ns && ns.tools) || [],
+  hitNames: Array.isArray(hits) ? hits.map((h) => h.name) : [],
+  echoDescUndef: echoDesc === undefined,
+  argsDescOk: typeof argsDesc === "string" && argsDesc.includes("mcp__demo__args_echo"),
+  flatErr,
+  dottedErr,
+  allowedOut,
+};`,
+              },
+            },
+          ],
+        },
+        { text: "ALLOWLIST_CM_DONE" },
+      ]);
+      const res = await runJson(env, ["--tools", "read,codemode,mcp__demo__args*"]);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const defs = toolDefMap(res.reqs[0]);
+      assert(!defs.has("mcp__demo__echo"), "disallowed mcp__demo__echo leaked into wire tool defs");
+      assert(defs.has("mcp__demo__args_echo"), "allowed mcp__demo__args_echo missing from wire tool defs");
+      const cmEnd = res.ends.get("tc_allowlist_cm");
+      assert(cmEnd !== undefined && !cmEnd.isError, `codemode failed: ${JSON.stringify(cmEnd)}`);
+      const bodyStart = cmEnd.text.indexOf("{");
+      assert(bodyStart >= 0, `expected JSON object in codemode output: ${cmEnd.text}`);
+      const out = JSON.parse(cmEnd.text.slice(bodyStart));
+      assert(!out.nsTools.includes("mcp__demo__echo"), `echo leaked into describeNamespace: ${cmEnd.text}`);
+      assert(out.nsTools.includes("mcp__demo__args_echo"), `args_echo missing from describeNamespace: ${cmEnd.text}`);
+      assert(!out.hitNames.includes("mcp__demo__echo"), `echo leaked into searchTools: ${cmEnd.text}`);
+      assert(out.hitNames.includes("mcp__demo__args_echo"), `args_echo missing from searchTools: ${cmEnd.text}`);
+      assert(out.echoDescUndef === true, `describeTool(echo) should be undefined: ${cmEnd.text}`);
+      assert(out.argsDescOk === true, `describeTool(args_echo) missing: ${cmEnd.text}`);
+      assert(out.flatErr.length > 0 && /does not exist|not found/i.test(out.flatErr), `flat echo call not rejected: ${cmEnd.text}`);
+      assert(out.dottedErr.length > 0 && /does not exist|not found/i.test(out.dottedErr), `dotted echo call not rejected: ${cmEnd.text}`);
+      assert(
+        out.allowedOut &&
+          Array.isArray(out.allowedOut.content) &&
+          out.allowedOut.content[0]?.type === "text" &&
+          JSON.parse(out.allowedOut.content[0].text).text === "allowed",
+        `args_echo CallToolResult mismatch: ${cmEnd.text}`,
+      );
+      const logLines = existsSync(logFile)
+        ? readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as { name?: string })
+        : [];
+      const serverEchoCalls = logLines.filter((l) => l.name === "echo").length;
+      const serverArgsEchoCalls = logLines.filter((l) => l.name === "args_echo").length;
+      assert(serverEchoCalls === 0, `disallowed echo reached MCP server ${serverEchoCalls} times`);
+      assert(serverArgsEchoCalls === 1, `expected args_echo once on MCP server, got ${serverArgsEchoCalls}`);
+      return "echo hidden & rejected (serverEchoCalls=0); args_echo discovered & succeeded";
+    });
+
+    // 46. Upstream codemode dispatches HTTP MCP tools via call_any_tool with full CallToolResult shape
+    await runScenario("46. upstream codemode HTTP MCP discovery and CallToolResult dispatch", async (env) => {
+      writeMcpConfig(env, {
+        mcpServers: {
+          web: {
+            url: `${httpMcp.url}/mcp`,
+            exposure: "codemode",
+          },
+        },
+      });
+      mock.setTurns([
+        {
+          toolCalls: [
+            {
+              id: "tc_http_cm",
+              name: "codemode",
+              args: {
+                code: `const ns = await describeNamespace("web");
+const hits = await searchTools("http_echo");
+const desc = await describeTool("mcp__web__http_echo");
+const echoed = await tools.mcp__web__http_echo({ v: "from-http-cm" });
+const structured = await tools.mcp__web__http_structured({});
+const failed = await tools.mcp__web__http_fail({});
+return {
+  nsName: ns && ns.name,
+  nsHasTool: Array.isArray(ns && ns.tools) && ns.tools.includes("mcp__web__http_echo"),
+  searchHasTool: Array.isArray(hits) && hits.some((h) => h.name === "mcp__web__http_echo"),
+  descHasTool: typeof desc === "string" && desc.includes("mcp__web__http_echo"),
+  echoed,
+  structured,
+  failed,
+};`,
+              },
+            },
+          ],
+        },
+        { text: "HTTP_CM_DONE" },
+      ]);
+      const res = await runJson(env, ["--codemode"]);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const defs = toolDefMap(res.reqs[0]);
+      assert(!defs.has("mcp__web__http_echo"), "codemode-only HTTP MCP tool leaked into direct wire defs");
+      const cmEnd = res.ends.get("tc_http_cm");
+      assert(cmEnd !== undefined && !cmEnd.isError, `HTTP codemode failed: ${JSON.stringify(cmEnd)}`);
+      const bodyStart = cmEnd.text.indexOf("{");
+      assert(bodyStart >= 0, `expected JSON object in HTTP codemode output: ${cmEnd.text}`);
+      const out = JSON.parse(cmEnd.text.slice(bodyStart));
+      assert(out.nsName === "web" && out.nsHasTool === true, `describeNamespace(web) mismatch: ${cmEnd.text}`);
+      assert(out.searchHasTool === true, `searchTools(http_echo) mismatch: ${cmEnd.text}`);
+      assert(out.descHasTool === true, `describeTool(http_echo) mismatch: ${cmEnd.text}`);
+      assert(
+        out.echoed &&
+          Array.isArray(out.echoed.content) &&
+          out.echoed.content[0]?.type === "text" &&
+          out.echoed.content[0]?.text === "HTTP_ECHO:from-http-cm" &&
+          out.echoed.isError === undefined,
+        `HTTP MCP CallToolResult mismatch: ${cmEnd.text}`,
+      );
+      assert(
+        out.structured &&
+          Array.isArray(out.structured.content) &&
+          out.structured.structuredContent?.ok === true &&
+          out.structured.structuredContent?.n === 7,
+        `HTTP MCP structuredContent mismatch: ${cmEnd.text}`,
+      );
+      assert(
+        out.failed &&
+          out.failed.isError === true &&
+          Array.isArray(out.failed.content) &&
+          out.failed.content[0]?.text === "http boom",
+        `HTTP MCP isError CallToolResult mismatch: ${cmEnd.text}`,
+      );
+      return "upstream codemode discovered and returned CallToolResult for HTTP echo, structured, and error";
+    });
+
+    // 47. --tools read,codemode preserves codemode-exposed MCP tools; --exclude-tools & --no-tools filter them
+    await runScenario("47. --tools read,codemode preserves MCP, --exclude-tools and --no-tools filter", async (env) => {
+      const server = createStdioMcpServerScript(env.root);
+      const pidFile = join(env.root, "s47-mcp.pid");
+      const logFile = join(env.root, "s47-mcp.log");
+      writeMcpConfig(env, {
+        mcpServers: {
+          demo: {
+            command: process.execPath,
+            args: [server, pidFile, logFile],
+            exposure: "codemode",
+            allowedTools: ["echo", "args_echo"],
+          },
+        },
+      });
+
+      // (a) --tools read,codemode keeps both codemode-exposed MCP tools discoverable & callable
+      mock.setTurns([
+        {
+          toolCalls: [
+            {
+              id: "tc_keep_cm",
+              name: "codemode",
+              args: {
+                code: `const ns = await describeNamespace("demo");
+const e = await tools.mcp__demo__echo({ text: "kept" });
+const a = await tools.mcp__demo__args_echo({ text: "also-kept" });
+return {
+  nsTools: (ns && ns.tools) || [],
+  echoText: e && e.content && e.content[0] && e.content[0].text,
+  argsText: a && a.content && a.content[0] && a.content[0].text,
+};`,
+              },
+            },
+          ],
+        },
+        { text: "KEEP_CM_DONE" },
+      ]);
+      const keepRes = await runJson(env, ["--tools", "read,codemode"]);
+      assert(keepRes.code === 0, `keep exit ${keepRes.code}: ${keepRes.stderr}`);
+      const keepDefs = toolDefMap(keepRes.reqs[0]);
+      assert(keepDefs.has("read") && keepDefs.has("codemode"), "read or codemode missing");
+      assert(!keepDefs.has("mcp__demo__echo") && !keepDefs.has("mcp__demo__args_echo"), "codemode MCP tools leaked onto wire");
+      const keepEnd = keepRes.ends.get("tc_keep_cm");
+      assert(keepEnd !== undefined && !keepEnd.isError, `keep codemode failed: ${JSON.stringify(keepEnd)}`);
+      const keepOut = JSON.parse(keepEnd.text.slice(keepEnd.text.indexOf("{")));
+      assert(
+        keepOut.nsTools.includes("mcp__demo__echo") && keepOut.nsTools.includes("mcp__demo__args_echo"),
+        `--tools read,codemode dropped MCP tools from discovery: ${keepEnd.text}`,
+      );
+      assert(keepOut.echoText === "ECHO:kept", `echo call failed: ${keepEnd.text}`);
+      assert(JSON.parse(keepOut.argsText).text === "also-kept", `args_echo call failed: ${keepEnd.text}`);
+
+      // (b) --tools read,codemode --exclude-tools mcp__demo__echo hides/blocks echo while keeping args_echo
+      const logFileB = join(env.root, "s47b-mcp.log");
+      writeMcpConfig(env, {
+        mcpServers: {
+          demo: {
+            command: process.execPath,
+            args: [server, pidFile, logFileB],
+            exposure: "codemode",
+            allowedTools: ["echo", "args_echo"],
+          },
+        },
+      });
+      mock.reset();
+      mock.setTurns([
+        {
+          toolCalls: [
+            {
+              id: "tc_excl_cm",
+              name: "codemode",
+              args: {
+                code: `const ns = await describeNamespace("demo");
+let echoErr = "";
+try {
+  await tools.mcp__demo__echo({ text: "blocked" });
+} catch (e) {
+  echoErr = String((e && e.message) || e);
+}
+const a = await tools.mcp__demo__args_echo({ text: "allowed" });
+return {
+  nsTools: (ns && ns.tools) || [],
+  echoErr,
+  argsText: a && a.content && a.content[0] && a.content[0].text,
+};`,
+              },
+            },
+          ],
+        },
+        { text: "EXCL_CM_DONE" },
+      ]);
+      const exclRes = await runJson(env, ["--tools", "read,codemode", "--exclude-tools", "mcp__demo__echo"]);
+      assert(exclRes.code === 0, `excl exit ${exclRes.code}: ${exclRes.stderr}`);
+      const exclEnd = exclRes.ends.get("tc_excl_cm");
+      assert(exclEnd !== undefined && !exclEnd.isError, `excl codemode failed: ${JSON.stringify(exclEnd)}`);
+      const exclOut = JSON.parse(exclEnd.text.slice(exclEnd.text.indexOf("{")));
+      assert(!exclOut.nsTools.includes("mcp__demo__echo"), `excluded echo leaked into discovery: ${exclEnd.text}`);
+      assert(exclOut.nsTools.includes("mcp__demo__args_echo"), `args_echo missing after excluding echo: ${exclEnd.text}`);
+      assert(/does not exist|not found/i.test(exclOut.echoErr), `excluded echo not rejected: ${exclEnd.text}`);
+      assert(JSON.parse(exclOut.argsText).text === "allowed", `args_echo failed after excluding echo: ${exclEnd.text}`);
+      const logB = existsSync(logFileB)
+        ? readFileSync(logFileB, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as { name?: string })
+        : [];
+      assert(logB.filter((l) => l.name === "echo").length === 0, "excluded echo reached MCP server");
+      assert(logB.filter((l) => l.name === "args_echo").length === 1, "args_echo did not reach MCP server");
+
+      // (c) --no-tools hides/blocks all MCP tools
+      mock.reset();
+      mock.setTurns([{ text: "NO_TOOLS_DONE" }]);
+      const ntRes = await runJson(env, ["--no-tools"]);
+      assert(ntRes.code === 0, `no-tools exit ${ntRes.code}: ${ntRes.stderr}`);
+      assert(ntRes.reqs[0].tools.length === 0, `--no-tools exposed tools: ${JSON.stringify(ntRes.reqs[0].tools)}`);
+      return "read,codemode keeps MCP; --exclude-tools blocks echo; --no-tools exposes 0 tools";
+    });
+
+    // 48. Stdio MCP CallToolResult shape in codemode: content, structuredContent, isError (resolves), image block
+    await runScenario("48. codemode stdio MCP CallToolResult structuredContent, isError, and image", async (env) => {
+      const server = createStdioMcpServerScript(env.root);
+      writeMcpConfig(env, {
+        mcpServers: {
+          demo: {
+            command: process.execPath,
+            args: [server],
+            exposure: "codemode",
+            allowedTools: ["structured_only", "fail_tool", "shot"],
+          },
+        },
+      });
+      mock.setTurns([
+        {
+          toolCalls: [
+            {
+              id: "tc_ctr_cm",
+              name: "codemode",
+              args: {
+                code: `const [st, fl, sh] = await Promise.all([
+  tools.mcp__demo__structured_only({}),
+  tools.mcp__demo__fail_tool({}),
+  tools.mcp__demo__shot({}),
+]);
+image(sh.content[0]);
+text(JSON.stringify({
+  hits: st.structuredContent.hits,
+  count: st.structuredContent.count,
+  hasContent: Array.isArray(st.content),
+  failed: fl.isError,
+  failure: fl.content[0].text,
+  shotType: sh.content[0].type,
+  shotMime: sh.content[0].mimeType,
+  stErrUndef: st.isError === undefined,
+}));`,
+              },
+            },
+          ],
+        },
+        { text: "CTR_CM_DONE" },
+      ]);
+      const res = await runJson(env, ["--codemode"]);
+      assert(res.code === 0, `exit ${res.code}: ${res.stderr}`);
+      const cmEnd = res.ends.get("tc_ctr_cm");
+      assert(cmEnd !== undefined && !cmEnd.isError, `CallToolResult codemode failed: ${JSON.stringify(cmEnd)}`);
+      const bodyStart = cmEnd.text.indexOf("{");
+      assert(bodyStart >= 0, `expected JSON object in output: ${cmEnd.text}`);
+      const out = JSON.parse(cmEnd.text.slice(bodyStart));
+      assert(
+        Array.isArray(out.hits) && out.hits[0] === "alpha" && out.hits[1] === "beta" && out.count === 2,
+        `structuredContent mismatch: ${cmEnd.text}`,
+      );
+      assert(out.hasContent === true && out.stErrUndef === true, `content/isError mismatch: ${cmEnd.text}`);
+      assert(out.failed === true && out.failure === "boom from tool", `fail_tool did not resolve with isError: ${cmEnd.text}`);
+      assert(out.shotType === "image" && out.shotMime === "image/png", `image content block mismatch: ${cmEnd.text}`);
+      const imgBlock = cmEnd.content.find((b) => b.type === "image");
+      assert(imgBlock !== undefined && imgBlock.mimeType === "image/png", `image() did not emit image block: ${JSON.stringify(cmEnd.content)}`);
+      return "stdio CallToolResult verified: content, structuredContent, isError resolve, image()";
+    });
+  } finally {
+    httpMcp.stop();
+    mock.stop();
+  }
+
+  console.log("\n=== mito Live-Binary MCP + Codemode E2E Summary ===");
+  const nameWidth = Math.max(...results.map((r) => r.name.length), 10);
+  for (const r of results) {
+    const status = r.passed ? "PASS" : "FAIL";
+    console.log(`  [${status}] ${r.name.padEnd(nameWidth)}  ${String(r.ms).padStart(5)}ms  ${r.detail}`);
+  }
+  const failed = results.filter((r) => !r.passed).length;
+  console.log(`\nTotal: ${results.length - failed}/${results.length} passed`);
+  if (failed > 0) {
+    process.exit(1);
+  }
+}
+
+await main();

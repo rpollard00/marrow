@@ -362,7 +362,8 @@ priv layer FullCodemodeHostHandler(
 ): marrow.mito_codemode.HostToolHandler
     needs {
         marrow.mito_tools.ToolExecutor,
-        std.sys.Clock
+        std.sys.Clock,
+        std.sys.Fs
     }
 {
     fn invoke(req: marrow.mito_codemode.HostCallRequest) -> marrow.mito_codemode.HostCallResponse {
@@ -405,7 +406,7 @@ pub layer NoopExtendedTools: ExtendedToolDispatch {
 
 /// `ExtendedToolDispatch` for stdio MCP servers only (used in unit tests without network/TLS).
 pub layer StdioMcpExtendedTools(mcp_hub: std.sync.Shared<std.sync.Mutex<McpHub>>): ExtendedToolDispatch
-    needs { std.sys.Clock }
+    needs { std.sys.Clock, std.sys.Fs }
 {
     fn try_execute(name: str, args_json: str) -> Option<marrow.mito_core.ToolDispatchResult> {
         if parse_mcp_tool_name(name) is .Some((server, tool)) {
@@ -449,6 +450,7 @@ pub layer FullExtendedTools(
         std.sys.Random,
         marrow.mito_tools.ToolExecutor,
         std.sys.Clock,
+        std.sys.Fs,
         std.sys.Net,
         std.sys.Dns,
         std.sys.Poll
@@ -992,6 +994,7 @@ pub struct CodemodeToolOutcome {
     pub details_json: str = "{}"
     pub usage: Option<marrow.mito_ai.Usage> = .None
     pub note: Option<str> = .None
+    pub resolve_as_call_result: bool = false
 }
 
 @derive(Eq, Show)
@@ -1923,6 +1926,22 @@ priv fn release_codemode_session_options(move opts: CodemodeSessionOptions) -> (
     }
 }
 
+/// Host-thread MCP dispatch service invoked by `execute_session_codemode_with_host_mcp`
+/// so non-shareable HTTP/TLS capabilities stay off parallel worker tasks.
+pub service HostMcpToolCaller {
+    fn call_mcp(name: str, args_json: str) -> CodemodeToolOutcome
+}
+
+/// Default no-op `HostMcpToolCaller` used by `execute_session_codemode`.
+pub layer NoopHostMcpToolCaller: HostMcpToolCaller {
+    fn call_mcp(name: str, args_json: str) -> CodemodeToolOutcome {
+        CodemodeToolOutcome {
+            content: [.Text { text: "Tool $name not found (host MCP dispatcher unavailable; args_bytes=${args_json.len()})" }],
+            is_error: true,
+        }
+    }
+}
+
 /// Executes a session-owned codemode script using real QuickJS-NG (`QjsSession.configure_sandbox`),
 /// parallel `std.tasks.PoolTasks` dispatch for `Promise.all` / pending namespaces, extension hooks,
 /// deduplicated PNG saving, `models.*` globals, aggregated `Usage`, and `codemode-store` persistence.
@@ -1940,19 +1959,101 @@ pub fn execute_session_codemode(
         std.tasks.Tasks
     }
 {
-    let res = execute_session_codemode_borrowed(code, opts, tool_handler)
+    let res = provide { NoopHostMcpToolCaller } {
+        execute_session_codemode_core(code, opts, false, tool_handler)
+    }
     release_codemode_session_options(move opts)
     res
 }
 
-priv fn execute_session_codemode_borrowed(
+/// Executes a session-owned codemode script like `execute_session_codemode`, but routes
+/// `mcp__*` tool calls directly on the host loop thread via `HostMcpToolCaller` so non-shareable
+/// capabilities (e.g. `http.Tls` / `http.HostLookup` for HTTP MCP) stay off parallel workers.
+pub fn execute_session_codemode_with_host_mcp(
     code: str,
-    opts: CodemodeSessionOptions,
+    move opts: CodemodeSessionOptions,
     tool_handler: (str, str) -> CodemodeToolOutcome
 ) -> CodemodeSessionResult
     needs {
         marrow.mito_codemode.QjsFfi,
         CodemodeSessionHooks,
+        HostMcpToolCaller,
+        std.sys.Fs,
+        std.sys.Clock,
+        std.sys.Random,
+        std.tasks.Tasks
+    }
+{
+    let res = execute_session_codemode_core(code, opts, true, tool_handler)
+    release_codemode_session_options(move opts)
+    res
+}
+
+priv fn serialize_mcp_call_tool_result(out: CodemodeToolOutcome) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        write_content_blocks(mut w, out.content)
+        if out.structured_json is .Some(sj) {
+            write_raw_json_or(mut w, "structuredContent", sj, "null")
+        }
+        if out.is_error {
+            w.field_bool("isError", true)
+        }
+    }
+    w.finish()
+}
+
+priv fn finalize_codemode_tool_call(
+    call_id: u64,
+    cid_str: str,
+    resolved_name: str,
+    raw_out: CodemodeToolOutcome
+) -> PendingTaskDone needs { CodemodeSessionHooks } {
+    let patches = CodemodeSessionHooks.on_tool_result(resolved_name, raw_out)
+    let final_out = apply_tool_result_patches(raw_out, patches)
+    let text_parts: Vec<str> = []
+    for b in final_out.content {
+        if b is .Text { text, .. } { text_parts.push(text.clone()) }
+    }
+    let joined = marrow.mito_ai.join_strs(text_parts, "\n")
+    let payload = if final_out.resolve_as_call_result {
+        serialize_mcp_call_tool_result(final_out)
+    } else if final_out.is_error {
+        joined
+    } else if final_out.structured_json is .Some(sj) {
+        sj
+    } else {
+        std.json.encode(joined)
+    }
+    let cost_n = match final_out.usage {
+        .Some(u) => cost_to_nanos(u.cost.total)
+        .None => 0u64
+    }
+    PendingTaskDone {
+        call_id,
+        ok: final_out.resolve_as_call_result || !final_out.is_error,
+        payload,
+        call_record: .Some(CodemodeNestedCall {
+            id: cid_str.clone(),
+            name: resolved_name.clone(),
+            status: if final_out.is_error { "error" } else { "ok" },
+            error: if final_out.is_error { .Some(joined) } else { .None },
+            cost_nanos: cost_n,
+        }),
+        usage: if final_out.is_error { .None } else { final_out.usage },
+    }
+}
+
+priv fn execute_session_codemode_core(
+    code: str,
+    opts: CodemodeSessionOptions,
+    route_mcp_on_host: bool,
+    tool_handler: (str, str) -> CodemodeToolOutcome
+) -> CodemodeSessionResult
+    needs {
+        marrow.mito_codemode.QjsFfi,
+        CodemodeSessionHooks,
+        HostMcpToolCaller,
         std.sys.Fs,
         std.sys.Clock,
         std.sys.Random,
@@ -2053,17 +2154,80 @@ priv fn execute_session_codemode_borrowed(
         }
         if batch.is_empty() { break }
 
-        let req_ch = std.sync.Channel.new<(str, marrow.mito_codemode.PendingRequest)>(batch.len() + 4u64)
-        let req_tx = req_ch.sink()
-        let done_ch = std.sync.Channel.new<PendingTaskDone>(batch.len() + 4u64)
-        let parent_tx = done_ch.sink()
-        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        let expected: u64 = batch.len()
-
+        let host_items: Vec<(str, u64, str, str)> = []
+        let fork_items: Vec<(str, marrow.mito_codemode.PendingRequest)> = []
         for req in batch {
             call_seq = call_seq + 1u64
             let cid_str = "${opts.tool_call_id}/${call_seq}"
-            let _ = req_tx.try_send((cid_str, req.clone()))
+            let routed_to_host = false
+            if route_mcp_on_host {
+                if req is .HostCall { call_id, ns, fn_name, args_json } {
+                    let resolved_name = if ns.is_empty() { fn_name.clone() } else { "${ns}__${fn_name}" }
+                    if resolved_name.starts_with("mcp__") {
+                        host_items.push((cid_str.clone(), call_id, resolved_name, args_json.clone()))
+                        routed_to_host = true
+                    }
+                }
+            }
+            if !routed_to_host {
+                fork_items.push((cid_str, req.clone()))
+            }
+        }
+
+        // Dispatch HTTP/stdio MCP calls directly on the host loop thread so non-shareable
+        // capabilities (http.Tls, http.HostLookup) never cross parallel task boundaries.
+        for hi in host_items {
+            let h_cid = hi.0.clone()
+            let h_call_id = hi.1
+            let h_name = hi.2.clone()
+            let h_args = hi.3.clone()
+            let dec = CodemodeSessionHooks.on_tool_call(h_name, h_args)
+            let done = if dec.block {
+                PendingTaskDone {
+                    call_id: h_call_id,
+                    ok: false,
+                    payload: dec.reason.clone(),
+                    call_record: .Some(CodemodeNestedCall {
+                        id: h_cid,
+                        name: h_name,
+                        status: "error",
+                        error: .Some(dec.reason),
+                    }),
+                }
+            } else {
+                let raw_out = HostMcpToolCaller.call_mcp(h_name, h_args)
+                finalize_codemode_tool_call(h_call_id, h_cid, h_name, raw_out)
+            }
+            if done.call_record is .Some(cr) {
+                calls.push(cr)
+            }
+            total_usage = add_usage_opt(total_usage, done.usage)
+            let settle_res = if done.is_undefined {
+                try session.settle_ex(done.call_id, true, marrow.mito_codemode.QJS_SETTLE_UNDEFINED, "", "", 0)
+            } else if done.ok {
+                try session.settle(done.call_id, true, done.payload, 0)
+            } else {
+                try session.settle_ex(done.call_id, false, marrow.mito_codemode.QJS_SETTLE_RAW_STRING, done.payload, "", 0)
+            }
+            match settle_res {
+                .Ok(next_st) => status = next_st
+                .Err(_) => status = .Exception
+            }
+        }
+
+        if fork_items.is_empty() {
+            continue
+        }
+
+        let req_ch = std.sync.Channel.new<(str, marrow.mito_codemode.PendingRequest)>(fork_items.len() + 4u64)
+        let req_tx = req_ch.sink()
+        let done_ch = std.sync.Channel.new<PendingTaskDone>(fork_items.len() + 4u64)
+        let parent_tx = done_ch.sink()
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let expected: u64 = fork_items.len()
+
+        for fi in fork_items {
+            let _ = req_tx.try_send(fi.clone())
         }
 
         scope {
@@ -2076,8 +2240,8 @@ priv fn execute_session_codemode_borrowed(
                         .HostCall { call_id, ns, fn_name, args_json } => {
                             let resolved_name = if ns.is_empty() { fn_name.clone() } else { "${ns}__${fn_name}" }
                             let dec = CodemodeSessionHooks.on_tool_call(resolved_name, args_json)
-                            if dec.block {
-                                let _ = tx.try_send(PendingTaskDone {
+                            let done = if dec.block {
+                                PendingTaskDone {
                                     call_id,
                                     ok: false,
                                     payload: dec.reason.clone(),
@@ -2087,41 +2251,12 @@ priv fn execute_session_codemode_borrowed(
                                         status: "error",
                                         error: .Some(dec.reason),
                                     }),
-                                })
+                                }
                             } else {
                                 let raw_out = tool_handler(resolved_name, args_json)
-                                let patches = CodemodeSessionHooks.on_tool_result(resolved_name, raw_out)
-                                let final_out = apply_tool_result_patches(raw_out, patches)
-                                let text_parts: Vec<str> = []
-                                for b in final_out.content {
-                                    if b is .Text { text, .. } { text_parts.push(text.clone()) }
-                                }
-                                let joined = marrow.mito_ai.join_strs(text_parts, "\n")
-                                let payload = if final_out.is_error {
-                                    joined
-                                } else if final_out.structured_json is .Some(sj) {
-                                    sj
-                                } else {
-                                    std.json.encode(joined)
-                                }
-                                let cost_n = match final_out.usage {
-                                    .Some(u) => cost_to_nanos(u.cost.total)
-                                    .None => 0u64
-                                }
-                                let _ = tx.try_send(PendingTaskDone {
-                                    call_id,
-                                    ok: !final_out.is_error,
-                                    payload,
-                                    call_record: .Some(CodemodeNestedCall {
-                                        id: cid_str,
-                                        name: resolved_name,
-                                        status: if final_out.is_error { "error" } else { "ok" },
-                                        error: if final_out.is_error { .Some(joined) } else { .None },
-                                        cost_nanos: cost_n,
-                                    }),
-                                    usage: if final_out.is_error { .None } else { final_out.usage },
-                                })
+                                finalize_codemode_tool_call(call_id, cid_str, resolved_name, raw_out)
                             }
+                            let _ = tx.try_send(done)
                         }
                         .GlobalCall { call_id, name, args_json } => {
                             if name == "api" {
@@ -2174,7 +2309,89 @@ priv fn execute_session_codemode_borrowed(
                                 payload: std.json.encode(ans),
                             })
                         }
-                        _ => {}
+                        .DescribeNamespace { call_id, ns } => {
+                            let payload = match opts.discovery {
+                                .Some(cat) => match marrow.mito_codemode.discover_describe_namespace(cat, ns) {
+                                    .Some(d) => {
+                                        let w = std.json.Writer.new()
+                                        w.object { mut w =>
+                                            w.field_str("name", d.name)
+                                            w.field_str("description", d.description)
+                                            if !d.instructions.is_empty() {
+                                                w.field_str("instructions", d.instructions)
+                                            }
+                                            w.field_array("tools") { mut w =>
+                                                for tn in d.tools {
+                                                    w.str(tn)
+                                                }
+                                            }
+                                        }
+                                        w.finish()
+                                    }
+                                    .None => "null"
+                                }
+                                .None => "null"
+                            }
+                            let _ = tx.try_send(PendingTaskDone {
+                                call_id,
+                                ok: true,
+                                payload,
+                            })
+                        }
+                        .SearchTools { call_id, args_json } => {
+                            let payload = match opts.discovery {
+                                .Some(cat) => {
+                                    let ab = std.bytes.of_str(args_json)
+                                    let ac = std.json.Cursor.new(ab.view_of())
+                                    let query = c_fstr(ac, "query") ?? ""
+                                    let ns_opt = c_fstr(ac, "namespace")
+                                    let limit = match c_fu64(ac, "limit") {
+                                        .Some(l) if l > 0u64 => l
+                                        _ => marrow.mito_codemode.DEFAULT_SEARCH_LIMIT
+                                    }
+                                    let found = (try marrow.mito_codemode.discover_search_tools(cat, query, limit, ns_opt)).ok() ?? []
+                                    let w = std.json.Writer.new()
+                                    w.array { mut w =>
+                                        for hit in found {
+                                            w.object { mut w =>
+                                                w.field_str("name", hit.name)
+                                                w.field_str("description", hit.description)
+                                            }
+                                        }
+                                    }
+                                    w.finish()
+                                }
+                                .None => "[]"
+                            }
+                            let _ = tx.try_send(PendingTaskDone {
+                                call_id,
+                                ok: true,
+                                payload,
+                            })
+                        }
+                        .DescribeTool { call_id, name } => {
+                            let found_opt: Option<str> = match opts.discovery {
+                                .Some(cat) => marrow.mito_codemode.discover_describe_tool(cat, name)
+                                .None => .None
+                            }
+                            match found_opt {
+                                .Some(sample) => {
+                                    let _ = tx.try_send(PendingTaskDone {
+                                        call_id,
+                                        ok: true,
+                                        payload: sample,
+                                    })
+                                }
+                                .None => {
+                                    let _ = tx.try_send(PendingTaskDone {
+                                        call_id,
+                                        is_undefined: true,
+                                        ok: true,
+                                        payload: "",
+                                    })
+                                }
+                            }
+                        }
                     }
                     }
                     std.sync.Sink.release(move tx)
