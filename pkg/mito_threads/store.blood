@@ -13,7 +13,7 @@ priv fn map_sql_err(e: marrow.cyto_sqlite.SqlError) -> ThreadError {
     }
 }
 
-/// Initializes all 5 `STRICT` tables and idempotency/tree indexes on an existing SQLite WAL `Db`.
+/// Initializes `STRICT` tables and idempotency/tree indexes on an existing SQLite WAL `Db`.
 pub fn init_thread_schema(db: marrow.cyto_sqlite.Db) -> ()
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThreadError }
@@ -48,6 +48,23 @@ pub fn init_thread_schema(db: marrow.cyto_sqlite.Db) -> ()
         CREATE INDEX IF NOT EXISTS idx_pi_threads_parent
             ON pi_threads(parent_thread_id);
 
+        CREATE TABLE IF NOT EXISTS pi_thread_peer_cursor (
+            thread_id TEXT PRIMARY KEY REFERENCES pi_threads(id) ON DELETE CASCADE,
+            peer_position INTEGER NOT NULL,
+            local_position INTEGER NOT NULL
+        ) STRICT;
+
+        CREATE TABLE IF NOT EXISTS pi_thread_exports (
+            thread_id TEXT PRIMARY KEY REFERENCES pi_threads(id) ON DELETE CASCADE,
+            bundle_json TEXT NOT NULL
+        ) STRICT;
+
+        CREATE TABLE IF NOT EXISTS pi_thread_cleanup (
+            thread_id TEXT PRIMARY KEY REFERENCES pi_threads(id) ON DELETE CASCADE,
+            common_dir TEXT NOT NULL,
+            branch_tip TEXT NOT NULL
+        ) STRICT;
+
         CREATE TABLE IF NOT EXISTS pi_thread_messages (
             id INTEGER PRIMARY KEY,
             thread_id TEXT NOT NULL,
@@ -65,6 +82,15 @@ pub fn init_thread_schema(db: marrow.cyto_sqlite.Db) -> ()
             ON pi_thread_messages(thread_id, client_request_id) WHERE client_request_id IS NOT NULL;
         CREATE INDEX IF NOT EXISTS idx_pi_msg_thread_pos
             ON pi_thread_messages(thread_id, position);
+
+        CREATE TABLE IF NOT EXISTS pi_thread_peer_messages (
+            local_id INTEGER PRIMARY KEY REFERENCES pi_thread_messages(id) ON DELETE CASCADE,
+            thread_id TEXT NOT NULL REFERENCES pi_threads(id) ON DELETE CASCADE,
+            peer_position INTEGER NOT NULL,
+            peer_id INTEGER,
+            UNIQUE(thread_id, peer_position),
+            UNIQUE(thread_id, peer_id)
+        ) STRICT;
 
         CREATE TABLE IF NOT EXISTS pi_thread_tasks (
             task_id TEXT PRIMARY KEY,
@@ -474,6 +500,8 @@ pub fn ThreadStore.mark_thread_workspace_destroyed(s: ThreadStore, id: ThreadId,
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThreadError }
 {
+    if (try s.db.begin_immediate()) is .Err(e) { fail map_sql_err(e) }
+    errdefer s.db.rollback()
     let stmt = match try s.db.prepare(
         "UPDATE pi_threads SET workspace_dir = '', worktree_owned = 0, updated_at_ms = ?1
          WHERE id = ?2 AND status = 'cancelled' AND worktree_owned = 1;"
@@ -485,6 +513,11 @@ pub fn ThreadStore.mark_thread_workspace_destroyed(s: ThreadStore, id: ThreadId,
     let _ = match try stmt.bind_i64(1, now_ms) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
     let _ = match try stmt.bind_text(2, id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
     let _ = match try stmt.step() { .Ok(_) => (), .Err(e) => fail map_sql_err(e) }
+    let clear = catalog_prepare(s.db, "DELETE FROM pi_thread_cleanup WHERE thread_id = ?1;")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move clear)
+    s_bt(clear, 1, id.raw)?
+    let _ = s_step(clear)?
+    if (try s.db.commit()) is .Err(e) { fail map_sql_err(e) }
 }
 
 pub fn ThreadStore.mark_thread_handed_off(
@@ -1031,7 +1064,9 @@ pub fn ThreadStore.commit_launch_thread(
     }
     if initial_prompt is .Some(p) && !p.trim().is_empty() {
         let _ = append_message_in_tx(s, rec.id.clone(), "user", "message", p, .None, .None, now_ms)?
-        let _ = s.enqueue_mailbox(rec.id.clone(), .None, .Auto, p, .None, now_ms)?
+        if rec.environment_id.is_none() {
+            let _ = s.enqueue_mailbox(rec.id.clone(), .None, .Auto, p, .None, now_ms)?
+        }
     }
 
     match try s.db.commit() {
@@ -1054,19 +1089,48 @@ pub fn ThreadStore.commit_delegate_task(
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThreadError }
 {
+    commit_delegation(s, child_rec, task_rec, parent_id, prompt, now_ms, worktree_owned, .None)?
+}
+
+priv fn commit_delegation(
+    s: ThreadStore, child_rec: ThreadRecord, task_rec: DelegatedTaskRecord, parent_id: ThreadId,
+    prompt: str, now_ms: i64, worktree_owned: bool, common_dir: Option<str>
+) -> () needs { marrow.cyto_sqlite.SqlSys } fails { ThreadError }
+{
     match try s.db.begin_immediate() {
         .Ok(()) => ()
         .Err(e) => fail map_sql_err(e)
     }
     errdefer s.db.rollback()
 
+    // Git and peer calls run before the writer lock. Revalidate the sender
+    // here so a concurrent cancellation cannot leave a live descendant.
+    let .Some(parent) = s.get_thread(parent_id)? else {
+        fail .NotFound { entity: "thread", id: parent_id.raw.clone() }
+    }
+    if parent.status == .Cancelled || parent.status == .HandedOff {
+        fail .Conflict { detail: "cannot delegate from thread in status ${parent.status.as_str()}" }
+    }
+    if child_rec.parent_thread_id != .Some(parent_id.clone()) || task_rec.parent_thread_id != parent_id
+        || task_rec.child_thread_id != child_rec.id {
+        fail .InvalidInput { detail: "delegation does not match its sender or child" }
+    }
     let child_tid = child_rec.id.clone()
     s.insert_thread(child_rec.clone())?
     if worktree_owned {
         set_thread_worktree_owned_in_tx(s, child_tid.clone(), true)?
+        if common_dir is .Some(dir) {
+            let save = catalog_prepare(s.db, "INSERT INTO pi_thread_cleanup(thread_id,common_dir,branch_tip) VALUES(?1,?2,'');")?
+            defer marrow.cyto_sqlite.Stmt.finalize(move save)
+            s_bt(save, 1, child_tid.raw)?
+            s_bt(save, 2, dir)?
+            let _ = s_step(save)?
+        }
     }
-    let _ = append_message_in_tx(s, child_tid.clone(), "user", "message", prompt, .Some(parent_id.raw.clone()), .None, now_ms)?
-    let _ = s.enqueue_mailbox(child_tid.clone(), .Some(parent_id.clone()), .Auto, prompt, .None, now_ms)?
+    if task_rec.remote_environment_id.is_none() {
+        let _ = append_message_in_tx(s, child_tid.clone(), "user", "message", prompt, .Some(parent_id.raw.clone()), .None, now_ms)?
+        let _ = s.enqueue_mailbox(child_tid.clone(), .Some(parent_id.clone()), .Auto, prompt, .None, now_ms)?
+    }
     s.insert_task(task_rec.clone())?
     let _ = s.recompute_parent_work_state(parent_id.clone(), now_ms)?
     let _ = append_message_in_tx(
@@ -1245,6 +1309,12 @@ pub fn ThreadStore.cancel_task_tree(
         let tid = target_threads[i].clone()
         if s.get_thread(tid.clone())? is .Some(trec) {
             if !trec.status.is_terminal() {
+                // Retire outstanding inputs in the same commit. Preserve their
+                // request IDs and transcript rows so retries cannot restart work.
+                let retire = catalog_prepare(s.db, "UPDATE pi_thread_mailbox SET delivered = 1 WHERE target_thread_id = ?1 AND delivered = 0;")?
+                defer marrow.cyto_sqlite.Stmt.finalize(move retire)
+                s_bt(retire, 1, tid.raw)?
+                let _ = s_step(retire)?
                 s.update_thread_state(tid.clone(), .Cancelled, .Cancelled, now)?
                 let _ = append_message_in_tx(
                     s,
@@ -1365,7 +1435,16 @@ pub fn ThreadStore.all_messages(s: ThreadStore, thread_id: ThreadId) -> Vec<Thre
     needs { marrow.cyto_sqlite.SqlSys }
     fails { ThreadError }
 {
-    s.read_messages(thread_id, .Activity, .None, .None, 10_000u64)?
+    // A full transcript follows the peer timeline. Paginated read_messages
+    // always uses the original local insertion order, even on its first page.
+    let st = catalog_prepare(s.db, "SELECT m.id,m.thread_id,m.position,m.role,m.kind,m.content,m.sender_thread_id,m.client_request_id,m.created_at_ms
+        FROM pi_thread_messages m LEFT JOIN pi_thread_peer_messages p ON p.local_id=m.id
+        WHERE m.thread_id=?1 ORDER BY p.peer_position IS NULL, p.peer_position, m.position;")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move st)
+    s_bt(st, 1, thread_id.raw)?
+    let out: Vec<ThreadMessage> = []
+    while s_step(st)? is .Row { out.push(read_msg_row(st)?) }
+    out
 }
 
 // ============================================================================
@@ -1537,6 +1616,25 @@ pub fn ThreadStore.update_task_result(
     let _ = match try stmt.bind_i64(4, now_ms) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
     let _ = match try stmt.bind_text(5, task_id.raw) { .Ok(()) => (), .Err(e) => fail map_sql_err(e) }
     let _ = match try stmt.step() { .Ok(_) => (), .Err(e) => fail map_sql_err(e) }
+}
+
+/// Only one reader can claim the report. A failed parent update also rolls
+/// back the receipt, so a later read can deliver the same answer.
+priv fn acknowledge_result(s: ThreadStore, task_id: TaskId, now: i64) -> bool
+    needs { marrow.cyto_sqlite.SqlSys } fails { ThreadError }
+{
+    if (try s.db.begin_immediate()) is .Err(e) { fail map_sql_err(e) }
+    errdefer s.db.rollback()
+    let .Some(current) = s.get_task(task_id)? else {
+        fail .NotFound { entity: "task", id: task_id.raw.clone() }
+    }
+    let claim = current.work_state == .ResultAvailable && !current.delivered
+    if claim {
+        s.mark_task_delivered(task_id, now)?
+        let _ = s.recompute_parent_work_state(current.parent_thread_id, now)?
+    }
+    if (try s.db.commit()) is .Err(e) { fail map_sql_err(e) }
+    claim
 }
 
 pub fn ThreadStore.mark_task_delivered(s: ThreadStore, task_id: TaskId, now_ms: i64) -> ()

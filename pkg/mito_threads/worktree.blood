@@ -87,7 +87,101 @@ pub fn is_git_repo(dir: str) -> bool needs { std.sys.Process } {
     }
 }
 
-/// Creates a new git worktree on a new branch (`git worktree add -b <branch> <dest_dir> [<base_ref>]`).
+/// A prepared update-ref holds Git's own locks until commit or EOF (abort).
+/// Keep the pipes open so a failed check releases every lock without a write.
+priv fn prepare_ref_transaction(repo: str, edit: str) -> std.sys.IoChild
+    needs { std.sys.Process } fails { ThreadError }
+{
+    let cmd = git_command(repo, ["update-ref", "--no-deref", "--stdin"])
+    let opts = std.sys.SpawnOptions.piped()
+    opts.own_group = true
+    let .Ok(child) = try std.sys.spawn_io(cmd, opts) else {
+        fail .Git { detail: "cannot start ref transaction" }
+    }
+    errdefer {
+        // A stuck hook prevents Git from seeing EOF. Give Git time to unlink
+        // locks on TERM, then SIGKILL any remaining group members and reap.
+        let _ = (try std.sys.Process.kill(child.pid().to_u64(), marrow.sys.SIGTERM)).ok()
+        let _ = (try child.wait_within(250_000_000u64)).ok()
+        child.abort()
+    }
+    let input = std.bytes.of_str("start\n$edit\nprepare\n")
+    let reply = std.bytes.Bytes.new()
+    let ready = "start: ok\nprepare: ok\n"
+    if (try child.write_all(input.view_of())).is_err() {
+        fail .Git { detail: "cannot write ref transaction" }
+    }
+    while reply.len() < ready.len() {
+        match try child.read_stdout_within(mut reply, 5_000_000_000u64) {
+            .Err(e) if e.kind == std.sys.IoKind.TimedOut => fail .Git { detail: "timed out preparing Git ref transaction" }
+            .Ok(n) if n > 0 => ()
+            _ => fail .Git { detail: "cannot lock Git ref" }
+        }
+    }
+    if (reply.to_str() ?? "") != ready {
+        fail .Git { detail: "unexpected ref transaction response" }
+    }
+    child
+}
+
+/// A branch OID check alone permits a concurrent switch. Lock each live HEAD
+/// with Git's verify operation, then prepare the expected-OID deletion. Git
+/// has no global worktree registration lock, so recheck membership under the
+/// ref locks before committing. Unsupported transactions leave cleanup pending.
+priv fn delete_unused_branch(repo: str, branch: str, expected: str) -> bool needs { std.sys.Process } {
+    if expected.is_empty() { return false }
+    let ref = "refs/heads/$branch"
+    let .Ok(guard) = try run_git(repo, ["for-each-ref", "--format=%(refname)%00%(worktreepath)%00%(symref)%00%(objectname)", ref.clone()]) else {
+        return false
+    }
+    if guard != "$ref\0\0\0$expected\n" { return false }
+    let common_args: Vec<str> = ["rev-parse", "--path-format=absolute", "--git-common-dir"]
+    let .Ok(common) = try run_git(repo, common_args) else { return false }
+    let args: Vec<str> = ["worktree", "list", "--porcelain", "-z"]
+    let .Ok(snapshot) = try run_git_bytes(repo, args) else { return false }
+    let .Ok(list) = try std.text.from_utf8(snapshot) else { return false }
+    let locks = Vec.new_linear<std.sys.IoChild>()
+    defer {
+        Vec.drain_with(move locks) { move lock =>
+            lock.close_stdin()
+            let _ = (try lock.wait()).ok()
+        }
+    }
+    for record in list.split("\0\0") {
+        if record.is_empty() { continue }
+        let fields = record.split("\0")
+        if !fields[0].starts_with("worktree ") { return false }
+        let path = fields[0]["worktree ".len()..fields[0].len()].clone()
+        let verify = ""
+        let stale = false
+        for field in fields {
+            if field == "branch $ref" { return false }
+            if field.starts_with("branch ") {
+                verify = "symref-verify HEAD ${field[7u64..field.len()]}"
+            } else if field.starts_with("HEAD ") {
+                verify = "verify HEAD ${field[5u64..field.len()]}"
+            } else if field.starts_with("prunable ") || field == "prunable" {
+                stale = true
+            }
+        }
+        if stale { continue }
+        // A stale registration may now name a checkout of an unrelated repo.
+        // Never invoke its reference-transaction hook to lock our HEAD.
+        let .Ok(owner) = try run_git(path, common_args) else { return false }
+        if verify.is_empty() || owner != common { return false }
+        let .Ok(lock) = try prepare_ref_transaction(path, verify) else { return false }
+        locks.push_linear(move lock)
+    }
+    let .Ok(tx) = try prepare_ref_transaction(repo, "delete $ref $expected") else { return false }
+    let unchanged = (try run_git_bytes(repo, args)) is .Ok(current) && current == snapshot
+    let commit = unchanged && (try tx.write_all(std.bytes.of_str("commit\n").view_of())).is_ok()
+    tx.close_stdin()
+    let status = try tx.wait()
+    commit && status is .Ok(.Code { code: 0 })
+}
+
+/// Create the branch separately. Git's add -b can leave it behind even
+/// when the destination is occupied, and a failed add alone proves no ownership.
 pub fn create_worktree(
     repo_root: str,
     branch: str,
@@ -101,11 +195,20 @@ pub fn create_worktree(
     if dest_dir.trim().is_empty() {
         fail .InvalidInput { detail: "worktree dest_dir must be non-empty" }
     }
-    let args: Vec<str> = ["worktree", "add", "-b", branch.clone(), dest_dir.clone()]
+    let args: Vec<str> = ["branch", "--", branch.clone()]
     if base_ref is .Some(ref_name) && !ref_name.trim().is_empty() {
         args.push(ref_name.trim().clone())
     }
     let _ = run_git(repo_root, args)?
+    let created_tip = run_git(repo_root, ["rev-parse", "--verify", "refs/heads/$branch"])?.trim()
+    if (try run_git(repo_root, ["worktree", "add", "--", dest_dir.clone(), branch.clone()])) is .Err(e) {
+        // A failing post-checkout hook can leave a registered checkout.
+        if (try registered_branch(repo_root, dest_dir)) is .Ok(.Some(actual)) && actual == branch {
+            let _ = cleanup_failed_worktree(repo_root, dest_dir, branch, false)
+        }
+        let _ = delete_unused_branch(repo_root, branch, created_tip)
+        fail e
+    }
     dest_dir.clone()
 }
 
@@ -226,21 +329,88 @@ pub fn remove_worktree(repo_root: str, worktree_dir: str) -> ()
 /// Failure to inspect the parent leaves cleanup pending, as does a replacement or symlink.
 priv fn worktree_path_is_absent(worktree_dir: str) -> bool needs { std.sys.Process } {
     let path = std.path.normalize(worktree_dir.trim())
-    let .Ok(parent) = try std.path.parent(path) else { return false }
-    let cmd = std.sys.command("find")
-    std.sys.arg(mut cmd, "-H")
-    std.sys.arg(mut cmd, parent)
-    std.sys.arg(mut cmd, "-mindepth")
-    std.sys.arg(mut cmd, "1")
-    std.sys.arg(mut cmd, "-maxdepth")
-    std.sys.arg(mut cmd, "1")
-    std.sys.arg(mut cmd, "-print0")
-    let .Ok(out) = try std.sys.run_bytes(cmd, 0u64) else { return false }
-    if out.truncated || !(out.status is .Code { code: 0 }) {
+    while path != "/" {
+        let .Ok(parent) = try std.path.parent(path) else { return false }
+        let cmd = std.sys.argv_command(["find", "-H", parent.clone(), "-mindepth", "1", "-maxdepth", "1", "-print0"])
+        let .Ok(out) = try std.sys.run_bytes(cmd, 0u64) else { return false }
+        if out.truncated { return false }
+        if out.status is .Code { code: 0 } {
+            return !std.text.from_utf8_lossy(out.stdout.view_of()).split("\0").contains(path)
+        }
+        // A failed listing alone proves nothing. Check for a missing ancestor
+        // in the first directory we can actually enumerate.
+        path = parent
+    }
+    false
+}
+
+/// A checkout can disappear before Git forgets it. Inspect the exact registration
+/// (including its branch) instead of pruning every stale worktree in the repo.
+priv fn registered_branch(repo: str, path: str) -> Option<str>
+    needs { std.sys.Process } fails { ThreadError }
+{
+    let bytes = run_git_bytes(repo, ["worktree", "list", "--porcelain", "-z"])?
+    let .Ok(list) = try std.text.from_utf8(bytes) else {
+        fail .Git { detail: "cannot identify worktree registration" }
+    }
+    for record in list.split("\0\0") {
+        let fields = record.split("\0")
+        if fields.is_empty() || fields[0] != "worktree ${std.path.normalize(path)}" { continue }
+        for field in fields {
+            if field.starts_with("branch refs/heads/") {
+                return .Some(field["branch refs/heads/".len()..field.len()].clone())
+            }
+        }
+        return .Some("")
+    }
+    .None
+}
+
+/// Persist the verified ref before Git removes its checkout. Only that ref in
+/// that repository may be retried once the checkout no longer proves ownership.
+priv fn cleanup_cancelled_checkout(store: ThreadStore, thread: ThreadRecord, parent: str, branch: str) -> bool
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Process } fails { ThreadError }
+{
+    let path = thread.workspace_dir
+    // An explicit workspace override may point into a different repository.
+    // Older rows have only the parent's workspace to identify the repository.
+    let repo = {
+        let origin = catalog_prepare(store.db, "SELECT common_dir FROM pi_thread_cleanup WHERE thread_id=?1;")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move origin)
+        s_bt(origin, 1, thread.id.raw)?
+        if s_step(origin)? is .Row { col_text_req(origin, 0)? } else { parent.clone() }
+    }
+    if !is_safe_worktree_removal_target(repo, path) || branch.is_empty() { return false }
+    let .Ok(common) = try run_git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"]) else { return false }
+    let .Ok(registration) = try registered_branch(repo, path) else { return false }
+    let absent = worktree_path_is_absent(path)
+    if registration is .Some(name) {
+        if name != branch || (!absent && !worktree_is_owned_checkout(repo, path, branch)) { return false }
+    } else if !absent {
         return false
     }
-    let entries = std.text.from_utf8_lossy(out.stdout.view_of()).split("\0")
-    !entries.contains(path)
+    let ref = "refs/heads/$branch"
+    let .Ok(found) = try run_git(repo, ["for-each-ref", "--format=%(objectname)", ref.clone()]) else { return false }
+    let tip = found.trim()
+    if registration.is_none() && tip.is_empty() { return true }
+    if registration.is_some() {
+        if tip.is_empty() { return false }
+        let save = catalog_prepare(store.db, "INSERT INTO pi_thread_cleanup(thread_id,common_dir,branch_tip)
+            SELECT id, ?2, ?3 FROM pi_threads WHERE id=?1 AND status='cancelled' AND worktree_owned=1
+            ON CONFLICT(thread_id) DO UPDATE SET branch_tip=excluded.branch_tip WHERE branch_tip='' AND common_dir=excluded.common_dir;")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move save)
+        s_bt(save, 1, thread.id.raw)?
+        s_bt(save, 2, common.trim())?
+        s_bt(save, 3, tip)?
+        let _ = s_step(save)?
+    }
+    let check = catalog_prepare(store.db, "SELECT common_dir,branch_tip FROM pi_thread_cleanup WHERE thread_id=?1;")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move check)
+    s_bt(check, 1, thread.id.raw)?
+    let .Row = s_step(check)? else { return false }
+    if col_text_req(check, 0)? != common.trim() || col_text_req(check, 1)? != tip { return false }
+    if registration.is_some() && (try remove_worktree(repo, path)).is_err() { return false }
+    delete_unused_branch(repo, branch, tip)
 }
 
 /// Best-effort rollback for a worktree/branch freshly created during a failed launch, delegate, or handoff,
@@ -255,12 +425,15 @@ pub fn cleanup_failed_worktree(repo_root: str, worktree_dir: str, branch: str, b
     if !branch.trim().is_empty() && !worktree_is_owned_checkout(repo_root, worktree_dir, branch) {
         return false
     }
+    let tip: Option<str> = if branch_created && !branch.trim().is_empty() {
+        (try run_git(repo_root, ["rev-parse", "--verify", "refs/heads/$branch"])).ok()
+    } else { .None }
     let removed = match try remove_worktree(repo_root, worktree_dir) {
         .Ok(()) => true
         .Err(_) => false
     }
-    if removed && branch_created && !branch.trim().is_empty() {
-        let _ = (try run_git(repo_root, ["branch", "-D", branch.trim().clone()])).ok()
+    if removed && tip is .Some(oid) {
+        let _ = delete_unused_branch(repo_root, branch, oid.trim())
     }
     removed
 }

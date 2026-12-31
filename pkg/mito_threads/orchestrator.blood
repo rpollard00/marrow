@@ -260,7 +260,7 @@ pub fn ThreadOrchestrator.launch_thread(
         let remote_resp = remote_thread_launch(env_link, w.finish())?
         let remote_tid_str = match extract_json_str_opt(remote_resp, "thread_id") {
             .Some(rt) if !rt.is_empty() => rt
-            _ => generate_id("thr")?
+            _ => fail .Network { detail: "peer did not return a launched thread id" }
         }
         let remote_ws = match extract_json_str_opt(remote_resp, "workspace_dir") {
             .Some(rws) if !rws.is_empty() => rws
@@ -300,9 +300,8 @@ pub fn ThreadOrchestrator.launch_thread(
             created_at_ms: now,
             updated_at_ms: now,
         }
-        orch.store.insert_thread(rec.clone())?
-        if req.initial_prompt is .Some(p) && !p.trim().is_empty() {
-            let _ = orch.store.append_message(remote_tid.clone(), "user", "message", p, .None, .None, now)?
+        orch.store.commit_launch_thread(rec, req.initial_prompt, now, false)?
+        if has_prompt {
             record_signal(mut orch, thread_signal_key(remote_tid), "{\"event\":\"remote_thread_launched\"}")
         }
         return rec
@@ -325,14 +324,10 @@ pub fn ThreadOrchestrator.launch_thread(
     // or Idle (if empty) rather than falsely claiming Running/Working.
     let status: ThreadStatus = if has_prompt { .Queued } else { .Idle }
     let work_state: WorkState = if has_prompt { .Queued } else { .Idle }
-    let env_id: Option<EnvironmentId> = match req.target.environment_id {
-        .Some(e) => .Some(EnvironmentId.new(e))
-        .None => .None
-    }
     let rec = ThreadRecord {
         id: tid.clone(),
         parent_thread_id: .None,
-        environment_id: env_id,
+        environment_id: .None,
         title: clean_title,
         status,
         work_state,
@@ -430,17 +425,25 @@ pub fn ThreadOrchestrator.delegate_task(
             w.field_str("title", child_title)
             w.field_str("prompt", req.prompt)
             w.field_str("driver_kind", req.target.driver_kind)
+            w.field_str("access_level", child_access.as_str())
+            if req.target.model is .Some(model) { w.field_str("model", model) }
+            if req.target.effort is .Some(effort) { w.field_str("effort", effort) }
+            if req.workspace_dir is .Some(dir) { w.field_str("workspace_dir", dir) }
+            if req.isolation is .Worktree { branch, base_ref } {
+                w.field_str("isolation", "worktree")
+                w.field_str("branch", branch)
+                if base_ref is .Some(base) { w.field_str("base_ref", base) }
+                if req.worktree_dest_dir is .Some(dir) { w.field_str("worktree_dest_dir", dir) }
+            }
             if req.client_request_id is .Some(cid) {
                 w.field_str("client_request_id", cid)
             }
         }
         let remote_resp = remote_delegate_task(env_link, w.finish())?
-        let remote_tid: Option<str> = match extract_json_str_opt(remote_resp, "thread_id") {
-            .Some(v) => .Some(v)
-            .None => match extract_json_str_opt(remote_resp, "child_thread_id") {
-                .Some(v) => .Some(v)
-                .None => .Some(child_tid_str.clone())
-            }
+        let remote_tid = extract_json_str_opt(remote_resp, "thread_id")
+            ?? extract_json_str_opt(remote_resp, "child_thread_id") ?? ""
+        if remote_tid.trim().is_empty() {
+            fail .Network { detail: "peer did not return a delegated thread id" }
         }
 
         let child_rec = ThreadRecord {
@@ -460,13 +463,12 @@ pub fn ThreadOrchestrator.delegate_task(
             created_at_ms: now,
             updated_at_ms: now,
         }
-        orch.store.insert_thread(child_rec)?
         let task_rec = DelegatedTaskRecord {
             task_id: task_id.clone(),
             parent_thread_id: req.parent_thread_id.clone(),
             child_thread_id: child_tid,
             remote_environment_id: .Some(env_id),
-            remote_thread_id: remote_tid,
+            remote_thread_id: .Some(remote_tid),
             prompt: req.prompt.clone(),
             status: .Running,
             work_state: .Working,
@@ -476,18 +478,19 @@ pub fn ThreadOrchestrator.delegate_task(
             created_at_ms: now,
             updated_at_ms: now,
         }
-        orch.store.insert_task(task_rec.clone())?
-        let _ = orch.store.recompute_parent_work_state(req.parent_thread_id.clone(), now)?
+        orch.store.commit_delegate_task(child_rec, task_rec, req.parent_thread_id, req.prompt, now, false)?
         return task_rec
     }
 
     // Local delegation branch
     let base_ws = req.workspace_dir.clone() ?? parent.workspace_dir.clone()
     let created_wt_branch: Option<str> = .None
+    let common_dir: Option<str> = .None
     let child_ws = match req.isolation {
         .Shared => base_ws.clone()
         .Worktree { branch, base_ref } => {
             let dest = resolve_worktree_dest(base_ws, branch, req.worktree_dest_dir, child_tid_str)
+            common_dir = .Some(run_git(base_ws, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?.trim().clone())
             let created = create_worktree(base_ws, branch, base_ref, dest)?
             created_wt_branch = .Some(branch.clone())
             created
@@ -527,7 +530,7 @@ pub fn ThreadOrchestrator.delegate_task(
         updated_at_ms: now,
     }
     let worktree_owned = created_wt_branch.is_some()
-    match try orch.store.commit_delegate_task(child_rec, task_rec.clone(), req.parent_thread_id.clone(), req.prompt, now, worktree_owned) {
+    match try commit_delegation(orch.store, child_rec, task_rec, req.parent_thread_id, req.prompt, now, worktree_owned, common_dir) {
         .Ok(()) => ()
         .Err(e) => {
             if created_wt_branch is .Some(br) {
@@ -584,112 +587,133 @@ pub fn ThreadOrchestrator.send_message(
         fail .InvalidInput { detail: "message must be non-empty" }
     }
 
-    if req.target_environment_id is .Some(env_str) && !env_str.is_empty() && env_str != orch.local_environment_id {
-        let .Some(env_link) = orch.store.get_environment(EnvironmentId.new(env_str.clone()))? else {
-            fail .NotFound { entity: "environment", id: env_str.clone() }
+    let local = orch.store.get_thread(req.target_thread_id)?
+    let mirrored_env = match local {
+        .Some(t) => match t.environment_id {
+            .Some(env) if env.raw != orch.local_environment_id => env.raw.clone()
+            _ => ""
         }
-        let remote_tid = match orch.store.find_task_by_child_thread(req.target_thread_id.clone())? {
-            .Some(task) => match task.remote_thread_id {
-                .Some(rt) if !rt.is_empty() => rt
-                _ => req.target_thread_id.raw.clone()
-            }
-            .None => req.target_thread_id.raw.clone()
+        .None => ""
+    }
+    let explicit = req.target_environment_id ?? ""
+    let direct = !explicit.is_empty() && explicit != orch.local_environment_id
+    let destination = if direct { explicit.clone() } else { mirrored_env.clone() }
+    let sender_str: Option<str> = match req.sender_thread_id {
+        .Some(sid) => .Some(sid.raw.clone())
+        .None => .None
+    }
+    if !destination.is_empty() {
+        let .Some(env) = orch.store.get_environment(EnvironmentId.new(destination))? else {
+            fail .NotFound { entity: "environment", id: destination.clone() }
         }
-        let resp = remote_thread_send(
-            env_link,
-            remote_tid,
-            req.mode,
-            req.message,
-            req.client_request_id.clone()
-        )?
-        let now = now_unix_ms()
-        let msg_pos: i64 = -1
-        if orch.store.get_thread(req.target_thread_id.clone())? is .Some(_) {
-            let sender_str: Option<str> = match req.sender_thread_id {
-                .Some(sid) => .Some(sid.raw.clone())
-                .None => .None
+        // An explicit peer can own the same ID as an unrelated local thread.
+        // Only map the ID and record the send for this peer's mirror.
+        let mirror = destination == mirrored_env
+        let remote_tid = req.target_thread_id.raw.clone()
+        if mirror {
+            if local is .Some(t) && (t.status == .HandedOff || t.status == .Cancelled) {
+                fail .Conflict { detail: "remote mirror is ${t.status.as_str()}" }
             }
-            let m = orch.store.append_message(
-                req.target_thread_id.clone(),
-                "user",
-                "message",
-                req.message,
-                sender_str,
-                req.client_request_id.clone(),
-                now
-            )?
-            msg_pos = m.position
-            orch.store.update_thread_state(req.target_thread_id.clone(), .Running, .Working, now)?
+            if orch.store.find_task_by_child_thread(req.target_thread_id)? is .Some(task)
+                && task.remote_environment_id == .Some(env.id.clone())
+                && task.remote_thread_id is .Some(peer_id) && !peer_id.is_empty() {
+                remote_tid = peer_id.clone()
+            }
+            if req.client_request_id is .Some(id) && !id.is_empty() {
+                // Autocommit the first attempt's cursor before dispatch. A retry may
+                // arrive after sync has already imported the unacknowledged echo.
+                if (try orch.store.db.exec("CREATE TABLE IF NOT EXISTS pi_thread_pending_sends (
+                    thread_id TEXT NOT NULL REFERENCES pi_threads(id) ON DELETE CASCADE,
+                    client_request_id TEXT NOT NULL, pre_send_cursor INTEGER NOT NULL,
+                    PRIMARY KEY(thread_id, client_request_id)
+                ) STRICT;")) is .Err(e) { fail map_sql_err(e) }
+                let mark = catalog_prepare(orch.store.db, "INSERT INTO pi_thread_pending_sends(thread_id,client_request_id,pre_send_cursor)
+                    SELECT ?1,?2,COALESCE(MAX(peer_position),-1) FROM pi_thread_peer_messages
+                    WHERE thread_id=?1 AND peer_id IS NOT NULL
+                    ON CONFLICT(thread_id,client_request_id) DO NOTHING;")?
+                defer marrow.cyto_sqlite.Stmt.finalize(move mark)
+                s_bt(mark, 1, req.target_thread_id.raw)?
+                s_bt(mark, 2, id)?
+                let _ = s_step(mark)?
+            }
+        }
+        let resp = if sender_str.is_some() {
+            remote_thread_send_from(env, remote_tid, req.mode, req.message, req.client_request_id, sender_str)?
+        } else {
+            remote_thread_send(env, remote_tid, req.mode, req.message, req.client_request_id)?
+        }
+        let position: i64 = -1
+        if mirror {
+            let now = now_unix_ms()
+            if (try orch.store.db.begin_immediate()) is .Err(e) { fail map_sql_err(e) }
+            errdefer orch.store.db.rollback()
+            let .Some(current) = orch.store.get_thread(req.target_thread_id)? else {
+                fail .NotFound { entity: "thread", id: req.target_thread_id.raw.clone() }
+            }
+            if current.environment_id != .Some(env.id.clone()) || current.status == .Cancelled || current.status == .HandedOff {
+                fail .Conflict { detail: "remote mirror changed while sending" }
+            }
+            let bytes = std.bytes.of_str(resp)
+            let peer_pos = arg_i64(std.json.Cursor.new(bytes), "message_position") ?? -1
+            let prior = mirror_message_at(orch.store, current.id, peer_pos)?
+            if req.client_request_id is .Some(id) && !id.is_empty() {
+                // Consume the marker in the same transaction as the local receipt.
+                let pending = catalog_prepare(orch.store.db, "DELETE FROM pi_thread_pending_sends
+                    WHERE thread_id=?1 AND client_request_id=?2 RETURNING pre_send_cursor;")?
+                defer marrow.cyto_sqlite.Stmt.finalize(move pending)
+                s_bt(pending, 1, current.id.raw)?
+                s_bt(pending, 2, id)?
+                let marked = s_step(pending)?
+                if prior.is_none() { prior = orch.store.find_message_by_client_request_id(current.id, id)? }
+                if prior.is_none() && peer_pos < 0 && marked is .Row {
+                    // Sync may have imported a legacy echo after our first local
+                    // commit failed. Keep its position and bind the retry ID once.
+                    let claim = catalog_prepare(orch.store.db, "UPDATE pi_thread_messages SET client_request_id=?4
+                        WHERE id=(SELECT m.id FROM pi_thread_peer_messages p JOIN pi_thread_messages m ON m.id=p.local_id
+                            WHERE p.thread_id=?1 AND m.thread_id=?1 AND p.peer_id IS NOT NULL
+                            AND p.peer_position>?5
+                            AND m.role='user' AND m.kind='message' AND m.client_request_id IS NULL
+                            AND m.content=?2 AND m.sender_thread_id IS ?3
+                            ORDER BY p.peer_position DESC LIMIT 1)
+                        RETURNING id,thread_id,position,role,kind,content,sender_thread_id,client_request_id,created_at_ms;")?
+                    defer marrow.cyto_sqlite.Stmt.finalize(move claim)
+                    s_bt(claim, 1, current.id.raw)?
+                    s_bt(claim, 2, req.message)?
+                    bind_opt_text(claim, 3, sender_str)?
+                    s_bt(claim, 4, id)?
+                    s_bi(claim, 5, pending.col_i64(0))?
+                    if s_step(claim)? is .Row { prior = .Some(read_msg_row(claim)?) }
+                }
+            }
+            if prior is .Some(msg) {
+                position = msg.position
+            } else {
+                let msg = append_message_in_tx(orch.store, current.id, "user", "message", req.message, sender_str, req.client_request_id, now)?
+                position = msg.position
+                if peer_pos >= 0 {
+                    let save = catalog_prepare(orch.store.db, "INSERT INTO pi_thread_peer_messages(local_id,thread_id,peer_position) VALUES(?1,?2,?3);")?
+                    defer marrow.cyto_sqlite.Stmt.finalize(move save)
+                    s_bi(save, 1, msg.id)?
+                    s_bt(save, 2, current.id.raw)?
+                    s_bi(save, 3, peer_pos)?
+                    let _ = s_step(save)?
+                }
+                orch.store.update_thread_state(current.id, .Running, .Working, now)?
+            }
+            if (try orch.store.db.commit()) is .Err(e) { fail map_sql_err(e) }
         }
         return SendMessageResult {
             thread_id: req.target_thread_id.raw.clone(),
             effective_mode: req.mode.as_str(),
-            thread_status: "remote",
+            thread_status: if direct { "remote" } else { "running" },
             mailbox_id: 0,
-            message_position: msg_pos,
-            wake_signal_key: thread_signal_key(req.target_thread_id),
-            remote_response: .Some(resp),
-        }
-    }
-
-    let .Some(thread) = orch.store.get_thread(req.target_thread_id.clone())? else {
-        fail .NotFound { entity: "thread", id: req.target_thread_id.raw.clone() }
-    }
-    if thread.status == .HandedOff {
-        fail .Conflict { detail: "thread ${thread.id.raw} was handed off and is read-only here" }
-    }
-
-    // If this local record mirrors a thread hosted on a linked remote environment,
-    // transparently forward the send over HTTP federation and update the local mirror!
-    if thread.environment_id is .Some(rem_env_id) && !rem_env_id.raw.is_empty() && rem_env_id.raw != orch.local_environment_id {
-        let .Some(env_link) = orch.store.get_environment(rem_env_id.clone())? else {
-            fail .NotFound { entity: "environment", id: rem_env_id.raw.clone() }
-        }
-        let remote_tid = match orch.store.find_task_by_child_thread(thread.id.clone())? {
-            .Some(task) => match task.remote_thread_id {
-                .Some(rt) if !rt.is_empty() => rt
-                _ => thread.id.raw.clone()
-            }
-            .None => thread.id.raw.clone()
-        }
-        let resp = remote_thread_send(
-            env_link,
-            remote_tid,
-            req.mode,
-            req.message,
-            req.client_request_id.clone()
-        )?
-        let now = now_unix_ms()
-        let sender_str: Option<str> = match req.sender_thread_id {
-            .Some(sid) => .Some(sid.raw.clone())
-            .None => .None
-        }
-        let msg = orch.store.append_message(
-            req.target_thread_id.clone(),
-            "user",
-            "message",
-            req.message,
-            sender_str,
-            req.client_request_id.clone(),
-            now
-        )?
-        orch.store.update_thread_state(req.target_thread_id.clone(), .Running, .Working, now)?
-        return SendMessageResult {
-            thread_id: req.target_thread_id.raw.clone(),
-            effective_mode: req.mode.as_str(),
-            thread_status: "running",
-            mailbox_id: 0,
-            message_position: msg.position,
+            message_position: position,
             wake_signal_key: thread_signal_key(req.target_thread_id),
             remote_response: .Some(resp),
         }
     }
 
     let now = now_unix_ms()
-    let sender_str: Option<str> = match req.sender_thread_id {
-        .Some(sid) => .Some(sid.raw.clone())
-        .None => .None
-    }
     let committed = orch.store.commit_send_message(
         req.target_thread_id.clone(),
         req.sender_thread_id.clone(),
@@ -784,7 +808,7 @@ pub fn ThreadOrchestrator.read_thread(
     // Actively pull fresh remote state & messages for mirrored remote threads before returning.
     if pre_thread.environment_id is .Some(rem_env) && !rem_env.raw.is_empty() && rem_env.raw != orch.local_environment_id {
         if !pre_thread.status.is_terminal() {
-            let _ = (try orch.sync_remote_thread_mirror(req.thread_id.clone())).ok()
+            let _ = orch.sync_remote_thread_mirror(req.thread_id)?
         }
     }
     let .Some(thread) = orch.store.get_thread(req.thread_id.clone())? else {
@@ -812,10 +836,9 @@ pub fn ThreadOrchestrator.read_thread(
     let delivered_tid: Option<str> = .None
     if orch.store.find_task_by_child_thread(req.thread_id.clone())? is .Some(task) {
         if task.work_state == .ResultAvailable && !task.delivered {
-            let now = now_unix_ms()
-            orch.store.mark_task_delivered(task.task_id.clone(), now)?
-            let _ = orch.store.recompute_parent_work_state(task.parent_thread_id.clone(), now)?
-            delivered_tid = .Some(task.task_id.raw.clone())
+            if acknowledge_result(orch.store, task.task_id, now_unix_ms())? {
+                delivered_tid = .Some(task.task_id.raw.clone())
+            }
         }
     }
 
@@ -869,8 +892,9 @@ pub fn ThreadOrchestrator.sync_remote_thread_mirror(
     if rem_env_id.raw.is_empty() || rem_env_id.raw == orch.local_environment_id {
         return false
     }
+    if tr.status.is_terminal() { return false }
     let .Some(env_link) = orch.store.get_environment(rem_env_id.clone())? else {
-        return false
+        fail .NotFound { entity: "environment", id: rem_env_id.raw.clone() }
     }
     let task_opt = orch.store.find_task_by_child_thread(local_thread_id.clone())?
     let remote_tid: str = match task_opt {
@@ -881,62 +905,163 @@ pub fn ThreadOrchestrator.sync_remote_thread_mirror(
         .None => local_thread_id.raw.clone()
     }
 
-    let raw_page = remote_thread_read(env_link, remote_tid, .Messages, .None, .None, 200u64)?
-    let remote_page = match try std.json.decode<ReadThreadPage>(raw_page) {
-        .Ok(p) => p
-        .Err(_) => return false
+    // No SQLite writer lock spans the network. Each batch has a bounded
+    // size and only publishes terminal state once the last page arrives.
+    let (peer_pos, local_pos) = mirror_cursor(orch.store, local_thread_id)?
+    let after = peer_pos
+    let incoming: Vec<ThreadMessage> = []
+    let status = tr.status
+    let work = tr.work_state
+    loop {
+        let raw = remote_thread_read(env_link, remote_tid, .Messages, .Some(after), .None, 200u64)?
+        let .Ok(page) = try std.json.decode<ReadThreadPage>(raw) else {
+            fail .Network { detail: "invalid peer thread page" }
+        }
+        if page.thread.id.raw != remote_tid || page.messages.len() > 200u64 {
+            fail .Network { detail: "unexpected peer thread page" }
+        }
+        for msg in page.messages {
+            if msg.thread_id != page.thread.id || msg.position <= after || msg.kind != "message" {
+                fail .Network { detail: "invalid peer message identity or order" }
+            }
+            after = msg.position
+            incoming.push(msg.clone())
+        }
+        if page.messages.len() < 200u64 {
+            status = page.thread.status
+            work = page.thread.work_state
+            break
+        }
+        if incoming.len() >= 2000u64 { break }
     }
 
     let now = now_unix_ms()
-    let changed = false
-
-    // Sync any new messages from peer B (append messages beyond our current local count).
-    let local_msgs = orch.store.read_messages(local_thread_id.clone(), .Messages, .None, .None, 500u64)?
-    let last_assistant_reply = ""
-    for i in 0..remote_page.messages.len() {
-        let rm = remote_page.messages[i]
-        if rm.role == "assistant" && !rm.content.is_empty() {
-            last_assistant_reply = rm.content.clone()
-        }
-        if i >= local_msgs.len() {
-            let _ = orch.store.append_message(
-                local_thread_id,
-                rm.role,
-                rm.kind,
-                rm.content,
-                rm.sender_thread_id,
-                .None,
-                rm.created_at_ms
-            )?
-            changed = true
-        }
+    if (try orch.store.db.begin_immediate()) is .Err(e) { fail map_sql_err(e) }
+    errdefer orch.store.db.rollback()
+    let .Some(current) = orch.store.get_thread(local_thread_id)? else {
+        fail .NotFound { entity: "thread", id: local_thread_id.raw.clone() }
     }
-
-    let r_status = remote_page.thread.status
-    let r_work = remote_page.thread.work_state
-    if r_status != tr.status || r_work != tr.work_state {
-        orch.store.update_thread_state(local_thread_id.clone(), r_status, r_work, now)?
+    if current != tr || mirror_cursor(orch.store, local_thread_id)? != (peer_pos, local_pos) {
+        orch.store.db.rollback()
+        return false
+    }
+    let changed = false
+    if !incoming.is_empty() {
+        // Local positions are durable pagination tokens. A later peer page can
+        // confirm a send below the local high-water mark without moving it.
+        let pos = local_pos
+        for msg in incoming {
+            pos = std.num.max(pos, record_peer_message(orch.store, local_thread_id, msg)?)
+        }
+        changed = true
+        let save = catalog_prepare(orch.store.db, "INSERT OR REPLACE INTO pi_thread_peer_cursor(thread_id, peer_position, local_position) VALUES(?1,?2,?3);")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move save)
+        s_bt(save, 1, local_thread_id.raw)?
+        s_bi(save, 2, after)?
+        s_bi(save, 3, pos)?
+        let _ = s_step(save)?
+    }
+    if status != tr.status || work != tr.work_state {
+        orch.store.update_thread_state(local_thread_id, status, work, now)?
         changed = true
     }
-
-    if task_opt is .Some(task) && !task.status.is_terminal() {
-        if r_status == .Failed {
-            let err_summary = if !last_assistant_reply.is_empty() { last_assistant_reply.clone() } else { "Remote thread failed" }
-            orch.store.update_task_result(task.task_id.clone(), .Failed, .ResultAvailable, .Some(err_summary), now)?
-            let _ = orch.store.recompute_parent_work_state(task.parent_thread_id.clone(), now)?
-            changed = true
-        } else if r_status == .Cancelled {
-            orch.store.update_task_result(task.task_id.clone(), .Cancelled, .Cancelled, .Some("Cancelled remotely"), now)?
-            let _ = orch.store.recompute_parent_work_state(task.parent_thread_id.clone(), now)?
-            changed = true
-        } else if r_status == .Completed || (r_status == .Idle && (r_work == .ResultAvailable || !last_assistant_reply.is_empty())) {
-            let sum_opt: Option<str> = if last_assistant_reply.is_empty() { .None } else { .Some(last_assistant_reply.clone()) }
-            orch.store.update_task_result(task.task_id.clone(), .Completed, .ResultAvailable, sum_opt, now)?
-            let _ = orch.store.recompute_parent_work_state(task.parent_thread_id.clone(), now)?
+    let wake: Option<(str, str)> = .None
+    if orch.store.find_task_by_child_thread(local_thread_id)? is .Some(task) && !task.status.is_terminal() {
+        let answer = latest_mirror_answer(orch.store, local_thread_id)?
+        let finished = status == .Completed || (status == .Idle && (work == .ResultAvailable || answer.is_some()))
+        if finished || status == .Failed || status == .Cancelled {
+            let result: ThreadStatus = if finished { .Completed } else { status }
+            let state: WorkState = if status == .Cancelled { .Cancelled } else { .ResultAvailable }
+            let summary: Option<str> = if status == .Cancelled {
+                .Some("Cancelled remotely")
+            } else if status == .Failed && answer.is_none() {
+                .Some("Remote thread failed")
+            } else { answer }
+            orch.store.update_task_result(task.task_id, result, state, summary, now)?
+            let _ = orch.store.recompute_parent_work_state(task.parent_thread_id, now)?
+            wake = .Some((thread_signal_key(task.parent_thread_id), task_signal_json("child_completed", task.task_id)))
             changed = true
         }
     }
+    if (try orch.store.db.commit()) is .Err(e) { fail map_sql_err(e) }
+    if wake is .Some((key, payload)) {
+        record_signal(mut orch, key, payload)
+    }
     changed
+}
+
+/// A send receipt can identify a peer position before the read returning its message ID.
+priv fn mirror_message_at(s: ThreadStore, tid: ThreadId, peer_pos: i64) -> Option<ThreadMessage>
+    needs { marrow.cyto_sqlite.SqlSys } fails { ThreadError }
+{
+    if peer_pos < 0 { return .None }
+    let st = catalog_prepare(s.db, "SELECT m.id,m.thread_id,m.position,m.role,m.kind,m.content,m.sender_thread_id,m.client_request_id,m.created_at_ms
+        FROM pi_thread_peer_messages p JOIN pi_thread_messages m ON m.id=p.local_id
+        WHERE p.thread_id=?1 AND p.peer_position=?2;")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move st)
+    s_bt(st, 1, tid.raw)?
+    s_bi(st, 2, peer_pos)?
+    let .Row = s_step(st)? else { return .None }
+    .Some(read_msg_row(st)?)
+}
+
+priv fn record_peer_message(s: ThreadStore, tid: ThreadId, msg: ThreadMessage) -> i64
+    needs { marrow.cyto_sqlite.SqlSys } fails { ThreadError }
+{
+    let prior = mirror_message_at(s, tid, msg.position)?
+    // Initial launch prompts and older peers may have neither receipt nor request ID.
+    // Never consume a send already reserved for a later peer position.
+    if prior.is_none() && msg.role == "user" && msg.client_request_id.is_none() {
+        let st = catalog_prepare(s.db, "SELECT m.id,m.thread_id,m.position,m.role,m.kind,m.content,m.sender_thread_id,m.client_request_id,m.created_at_ms
+            FROM pi_thread_messages m LEFT JOIN pi_thread_peer_messages p ON p.local_id=m.id
+            WHERE m.thread_id=?1 AND m.kind='message' AND m.role='user'
+            AND p.local_id IS NULL AND m.content=?2
+            AND (?3 IS NULL OR m.sender_thread_id IS NULL OR m.sender_thread_id=?3)
+            ORDER BY m.position LIMIT 1;")?
+        defer marrow.cyto_sqlite.Stmt.finalize(move st)
+        s_bt(st, 1, tid.raw)?
+        s_bt(st, 2, msg.content)?
+        bind_opt_text(st, 3, msg.sender_thread_id)?
+        if s_step(st)? is .Row { prior = .Some(read_msg_row(st)?) }
+    }
+    let local = prior ?? append_message_in_tx(s, tid, msg.role, msg.kind, msg.content,
+        msg.sender_thread_id, msg.client_request_id, msg.created_at_ms)?
+    if local.role != msg.role || local.content != msg.content {
+        fail .Network { detail: "conflicting peer message identity" }
+    }
+    let save = catalog_prepare(s.db, "INSERT INTO pi_thread_peer_messages(local_id,thread_id,peer_position,peer_id)
+        VALUES(?1,?2,?3,?4) ON CONFLICT(local_id) DO UPDATE SET peer_id=excluded.peer_id
+        WHERE peer_id IS NULL AND peer_position=excluded.peer_position;")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move save)
+    s_bi(save, 1, local.id)?
+    s_bt(save, 2, tid.raw)?
+    s_bi(save, 3, msg.position)?
+    s_bi(save, 4, msg.id)?
+    let _ = s_step(save)?
+    if s.db.changes() != 1 { fail .Network { detail: "peer message changed position" } }
+    local.position
+}
+
+priv fn mirror_cursor(s: ThreadStore, tid: ThreadId) -> (i64, i64)
+    needs { marrow.cyto_sqlite.SqlSys } fails { ThreadError }
+{
+    let st = catalog_prepare(s.db, "SELECT peer_position, local_position FROM pi_thread_peer_cursor WHERE thread_id=?1;")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move st)
+    s_bt(st, 1, tid.raw)?
+    let .Row = s_step(st)? else { return (-1, -1) }
+    (st.col_i64(0), st.col_i64(1))
+}
+
+priv fn latest_mirror_answer(s: ThreadStore, tid: ThreadId) -> Option<str>
+    needs { marrow.cyto_sqlite.SqlSys } fails { ThreadError }
+{
+    let st = catalog_prepare(s.db, "SELECT CASE WHEN role='assistant' THEN NULLIF(content,'') END FROM pi_thread_peer_messages p
+        JOIN pi_thread_messages m ON m.id=p.local_id WHERE p.thread_id=?1 AND m.kind='message'
+        AND m.role IN ('user','assistant') ORDER BY p.peer_position DESC LIMIT 1;")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move st)
+    s_bt(st, 1, tid.raw)?
+    let .Row = s_step(st)? else { return .None }
+    col_opt_text(st, 0)?
 }
 
 /// Reads a delegated task's status; for active remote tasks syncs peer state first,
@@ -959,15 +1084,13 @@ pub fn ThreadOrchestrator.task_status(
         fail .NotFound { entity: "task", id: task_id.raw.clone() }
     }
     if initial_task.remote_environment_id.is_some() && !initial_task.status.is_terminal() {
-        let _ = (try orch.sync_remote_thread_mirror(initial_task.child_thread_id.clone())).ok()
+        let _ = orch.sync_remote_thread_mirror(initial_task.child_thread_id)?
     }
     let .Some(task) = orch.store.get_task(task_id.clone())? else {
         fail .NotFound { entity: "task", id: task_id.raw.clone() }
     }
     if task.work_state == .ResultAvailable && !task.delivered {
-        let now = now_unix_ms()
-        orch.store.mark_task_delivered(task_id.clone(), now)?
-        let _ = orch.store.recompute_parent_work_state(task.parent_thread_id.clone(), now)?
+        let _ = acknowledge_result(orch.store, task_id, now_unix_ms())?
         match orch.store.get_task(task_id.clone())? {
             .Some(updated) => return updated
             .None => return task
@@ -1022,15 +1145,7 @@ pub fn ThreadOrchestrator.cancel_task(
                     }
                     .None => ""
                 }
-                if parent_ws.trim().is_empty() || trec.workspace_dir.trim().is_empty() || branch.trim().is_empty() {
-                    continue
-                }
-                let safe = is_safe_worktree_removal_target(parent_ws, trec.workspace_dir)
-                // Failed removal keeps the durable ownership record. Confirmed absence
-                // also lets a retry finish after a crash between removal and this update.
-                if safe && (cleanup_failed_worktree(parent_ws, trec.workspace_dir, branch, true)
-                    || worktree_path_is_absent(trec.workspace_dir))
-                {
+                if cleanup_cancelled_checkout(orch.store, trec, parent_ws, branch)? {
                     orch.store.mark_thread_workspace_destroyed(trec.id.clone(), now)?
                 } else {
                     for ancestor in orch.store.ancestors_of(trec.id)? {
@@ -1043,6 +1158,26 @@ pub fn ThreadOrchestrator.cancel_task(
     }
 
     result
+}
+
+priv fn committed_export(store: ThreadStore, tid: ThreadId, target_env: Option<str>) -> HandoffBundle
+    needs { marrow.cyto_sqlite.SqlSys } fails { ThreadError }
+{
+    let st = catalog_prepare(store.db, "SELECT bundle_json FROM pi_thread_exports WHERE thread_id=?1;")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move st)
+    s_bt(st, 1, tid.raw)?
+    let .Row = s_step(st)? else {
+        fail .Conflict { detail: "no saved export for handed-off thread ${tid.raw}" }
+    }
+    let encoded = col_text_req(st, 0)?
+    let .Ok(bundle) = try std.json.decode<HandoffBundle>(encoded) else {
+        fail .Sql { detail: "invalid saved handoff bundle" }
+    }
+    if bundle.source_thread_id != tid.raw || bundle.target_environment_id != target_env {
+        fail .Conflict { detail: "saved handoff has a different source or destination" }
+    }
+    verify_handoff_digest(bundle)?
+    bundle
 }
 
 /// Exports a thread into a cryptographically signed `HandoffBundle` (metadata + transcript JSONL
@@ -1068,7 +1203,7 @@ pub fn ThreadOrchestrator.handoff_export(
         fail .NotFound { entity: "thread", id: thread_id.raw.clone() }
     }
     if thread.status == .HandedOff {
-        fail .Conflict { detail: "thread ${thread_id.raw} was already handed off" }
+        return committed_export(orch.store, thread_id, target_env)?
     }
 
     let msgs = orch.store.all_messages(thread_id.clone())?
@@ -1131,9 +1266,29 @@ pub fn ThreadOrchestrator.handoff_export(
         sha256_digest_hex: digest,
     }
 
+    // Building the patch can take time. Reject a stale snapshot before
+    // freezing the source and writing its export event in the same commit.
+    if (try orch.store.db.begin_immediate()) is .Err(e) { fail map_sql_err(e) }
+    errdefer orch.store.db.rollback()
+    let last: i64 = -1
+    for msg in msgs { last = std.num.max(last, msg.position) }
+    let current = orch.store.get_thread(thread_id)?
+    if current is .Some(record) && record.status == .HandedOff {
+        orch.store.db.rollback()
+        return committed_export(orch.store, thread_id, target_env)?
+    }
+    if current != .Some(thread.clone())
+        || !orch.store.read_messages(thread_id, .Activity, .Some(last), .None, 1)?.is_empty() {
+        fail .Conflict { detail: "thread changed during handoff export" }
+    }
+    let save = catalog_prepare(orch.store.db, "INSERT INTO pi_thread_exports(thread_id,bundle_json) VALUES(?1,?2);")?
+    defer marrow.cyto_sqlite.Stmt.finalize(move save)
+    s_bt(save, 1, thread_id.raw)?
+    s_bt(save, 2, std.json.encode(signed))?
+    let _ = s_step(save)?
     orch.store.mark_thread_handed_off(thread_id.clone(), target_env, .None, now)?
-    let _ = orch.store.append_message(
-        thread_id,
+    let _ = append_message_in_tx(
+        orch.store, thread_id,
         "activity",
         "activity",
         "handoff_exported: ${signed.handoff_id}",
@@ -1141,6 +1296,7 @@ pub fn ThreadOrchestrator.handoff_export(
         .None,
         now
     )?
+    if (try orch.store.db.commit()) is .Err(e) { fail map_sql_err(e) }
     signed
 }
 
