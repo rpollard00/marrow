@@ -3,6 +3,9 @@
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { dirname } from "node:path";
+
+// RIBOD_BIN can override the companion daemon used by the live service scenarios.
 import {
   accessSync, chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
   readdirSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
@@ -11,6 +14,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
+const runBuild = run;
 const cliTimeoutMs = 15_000;
 const stack = ["marrow", "mito", "ribo", "ribod"];
 const oldRelease = "0.0.1";
@@ -197,6 +201,7 @@ function checkNamed(report: Doctor, name: string): DoctorCheck {
 let passed = 0;
 let failed = 0;
 let bin: string;
+let ribodBin: string;
 
 async function scenario(name: string, test: (fixture: Fixture) => Promise<void>) {
   const root = mkdtempSync(join(tmpdir(), "m-e2e-"));
@@ -215,10 +220,46 @@ async function scenario(name: string, test: (fixture: Fixture) => Promise<void>)
 async function buildMarrow(target: string): Promise<string> {
   const output = join(target, "marrow");
   const result = await run(
+    releaseBuild(
     ["blood", "--db", join(target, "build.k2"), "build", "--dev", "marrow.cli.main", "-o", output],
+    ),
     resolve(import.meta.dir, ".."),
     {
       ...process.env,
+      HOME: target,
+      XDG_RUNTIME_DIR: join(target, "run"),
+      XDG_CACHE_HOME: join(target, "cache"),
+      XDG_CONFIG_HOME: join(target, "config"),
+      XDG_DATA_HOME: join(target, "data"),
+      XDG_STATE_HOME: join(target, "state"),
+      TMPDIR: target,
+    },
+    300_000,
+  );
+  assert.equal(result.code, 0, result.stdout + result.stderr);
+  return output;
+}
+
+// Keep the baseline build argument list while exercising optimized binaries.
+function releaseBuild(command: string[]) {
+  const compiler = Bun.which(command[0]);
+  assert(compiler, "blood is required to build the E2E binaries");
+  return [realpathSync(compiler), ...command.slice(1).map(arg => arg === "--dev" ? "--release" : arg)];
+}
+
+async function resolveRibod(target: string) {
+  const sibling = join(dirname(bin), "ribod");
+  if (process.env.RIBOD_BIN) return resolve(process.env.RIBOD_BIN);
+  if (process.env.MARROW_BIN && existsSync(sibling)) return sibling;
+
+  const output = join(target, "ribod");
+  const result = await runBuild(
+    releaseBuild(["blood", "--db", join(target, "build.k2"), "build", "--release", "marrow.ribod.main", "-o", output]),
+    resolve(import.meta.dir, ".."),
+    {
+      ...process.env,
+      HOME: target,
+      XDG_RUNTIME_DIR: join(target, "run"),
       XDG_CACHE_HOME: join(target, "cache"),
       XDG_CONFIG_HOME: join(target, "config"),
       XDG_DATA_HOME: join(target, "data"),
@@ -233,11 +274,16 @@ async function buildMarrow(target: string): Promise<string> {
 
 async function main() {
   const target = mkdtempSync(join(tmpdir(), "marrow-build-"));
+  const previousUmask = process.umask(0o002);
   try {
     bin = process.env.MARROW_BIN ? resolve(process.env.MARROW_BIN) : await buildMarrow(target);
     accessSync(bin, constants.X_OK);
+    ribodBin = await resolveRibod(target);
+    accessSync(ribodBin, constants.X_OK);
     await scenarios();
+    await batchTwo();
   } finally {
+    process.umask(previousUmask);
     rmSync(target, { recursive: true, force: true });
   }
 
@@ -704,6 +750,671 @@ async function scenarios() {
         heldResponse.resolve(manifest());
       }
     });
+  });
+}
+
+async function doctorJson(fixture: Fixture, env: Record<string, string> = {}): Promise<Doctor> {
+  return JSON.parse(ok(await fixture.cli(["doctor", "--json"], env)));
+}
+
+async function withTcpServer(
+  onConnection: (socket: import("node:net").Socket) => void,
+  exercise: (url: URL, count: () => number) => Promise<void>,
+) {
+  const sockets = new Set<import("node:net").Socket>();
+  let connections = 0;
+  const server = createServer(socket => {
+    connections++;
+    sockets.add(socket);
+    socket.on("error", () => socket.destroy());
+    socket.once("close", () => sockets.delete(socket));
+    onConnection(socket);
+  });
+  try {
+    await bounded(new Promise<void>((ready, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", ready);
+    }), 2_000, "TCP fixture listener");
+    const address = server.address();
+    assert(address && typeof address === "object");
+    await exercise(new URL(`http://127.0.0.1:${address.port}`), () => connections);
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await bounded(new Promise<void>(ready => server.close(() => ready())), 2_000, "TCP fixture shutdown");
+  }
+}
+
+function updateArgs(url: URL, ...options: string[]) {
+  return ["update", "--url", new URL(manifestPath, url).href, ...options];
+}
+
+async function rejectedManifest(
+  fixture: Fixture,
+  response: () => Response,
+  error: RegExp,
+  options: string[] = [],
+) {
+  seedActive(fixture);
+  const before = snapshot(fixture);
+  await withReleaseServer(response, async (url, requests) => {
+    fails(await fixture.cli(updateArgs(url, ...options)), 1, error);
+    assert.deepEqual(requests, [`GET ${manifestPath}`]);
+    assert.deepEqual(snapshot(fixture), before);
+  });
+}
+
+async function redirectedManifest(fixture: Fixture, status: number, location: string) {
+  await withReleaseServer(path => path === manifestPath
+    ? new Response(null, { status, headers: { Location: location } })
+    : manifest({ notes: "Redirected release" }),
+  async (url, requests) => {
+    assert.match(ok(await fixture.cli(updateArgs(url, "--check"))),
+      /^Update available: Marrow 999\.1\.0 .*\n  Notes: Redirected release\n/);
+    assert.deepEqual(requests, [`GET ${manifestPath}`, "GET /release.json"]);
+    assert.equal(existsSync(fixture.install), false);
+  });
+}
+
+async function rejectedArchive(fixture: Fixture, bytes: Uint8Array, error: RegExp) {
+  seedActive(fixture);
+  const before = snapshot(fixture);
+  await withReleaseServer((path, url) => path === manifestPath
+    ? manifest({ tarball: asset(new URL(archivePath, url).href, bytes) })
+    : new Response(bytes),
+  async (url, requests) => {
+    fails(await fixture.cli(updateArgs(url)), 1, error);
+    assert.deepEqual(requests, [`GET ${manifestPath}`, `GET ${archivePath}`]);
+    assert.deepEqual(snapshot(fixture), before);
+  });
+}
+
+async function concurrentCommands(commands: Promise<Result>[]) {
+  const results = await Promise.allSettled(commands);
+  return results.map(result => {
+    if (result.status === "rejected") throw result.reason;
+    return ok(result.value);
+  });
+}
+
+async function withRibod(
+  fixture: Fixture,
+  test: (daemon: { pid: number; port: number; stop: (signal: NodeJS.Signals) => Promise<Result> }) => Promise<void>,
+) {
+  const { piDir, root, env } = fixture;
+  const policy = join(root, "policy");
+  mkdirSync(policy, { recursive: true, mode: 0o700 });
+  const child = Bun.spawn([ribodBin, "start", "--dir", piDir, "--home", fixture.home, "--port", "0", "--policy", policy], {
+    cwd: root, env, stdin: "ignore", stdout: "pipe", stderr: "pipe",
+  });
+  const output = Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+  const running = () => child.exitCode === null && child.signalCode === null;
+  const portFile = join(piDir, "port.json");
+  try {
+    const deadline = performance.now() + 5_000;
+    let port: number | undefined;
+    while (running() && performance.now() < deadline) {
+      if (existsSync(portFile)) {
+        const record = JSON.parse(readFileSync(portFile, "utf8"));
+        if (record.pid === child.pid) {
+          port = record.port;
+          break;
+        }
+      }
+      await Bun.sleep(20);
+    }
+    if (port === undefined && !running()) throw new Error((await bounded(output, 1_000, "ribod output"))[2]);
+    assert(port !== undefined && Number.isInteger(port) && port > 0 && port <= 65535, "ribod did not publish a valid port");
+    await test({
+      pid: child.pid,
+      port,
+      async stop(signal) {
+        assert(running(), "ribod exited before the signal");
+        child.kill(signal);
+        const [code, stdout, stderr] = await bounded(output, 5_000, `ribod shutdown after ${signal}`);
+        return { code, stdout, stderr, signal: child.signalCode };
+      },
+    });
+  } finally {
+    try {
+      if (running()) {
+        child.kill("SIGTERM");
+        await Promise.race([child.exited, Bun.sleep(500)]);
+        if (running()) child.kill("SIGKILL");
+      }
+    } finally {
+      await child.exited;
+      await bounded(output, 1_000, "ribod output pipes");
+    }
+  }
+}
+
+function linkRibod(fixture: Fixture) {
+  symlinkSync(ribodBin, join(fixture.binDir, "ribod"));
+}
+
+async function assertRibodStopped(fixture: Fixture) {
+  fails(await fixture.cli(["daemon", "status", "--dir", fixture.piDir]), 1, /^not running\n$/);
+  for (const entry of ["port.json", "server.sock", "chord.sock"]) {
+    assert.throws(() => lstatSync(join(fixture.piDir, entry)), { code: "ENOENT" });
+  }
+}
+
+async function batchTwo() {
+  await scenario("Every Marrow help route prints the same versioned banner and usage", async ({ cli, install }) => {
+    const version = /^marrow (\S+)$/m.exec(ok(await cli(["-V"])))?.[1];
+    assert(version);
+    const result = await cli(["help"]);
+    const help = ok(result);
+    assert(help.startsWith(`     ╭───╮   ╭───╮   Marrow v${version}\n`));
+    assert(result.stdout.endsWith("  help                   Show this help message\n"));
+    for (const command of ["version", "versions", "update", "rollback", "channel", "ui", "labs", "doctor"]) {
+      assert.equal(ok(await cli([command, "--help"])), help);
+    }
+    assert.equal(existsSync(install), false);
+  });
+
+  await scenario("Non-JSON commands reject JSON flags and point to usage", async ({ cli, install }) => {
+    for (const command of ["versions", "rollback", "channel", "ui", "labs", "upgrade"]) {
+      const result = await cli([command, "--json"]);
+      fails(result, 2, /--json|invalid channel|Usage: marrow ui/);
+      assert(result.stderr.endsWith("Run 'marrow --help' for usage.\n"));
+    }
+    assert.equal(existsSync(install), false);
+  });
+
+  await scenario("Extra channel, UI and rollback operands fail before mutation", async fixture => {
+    seedActive(fixture);
+    const before = snapshot(fixture);
+    fails(await fixture.cli(["channel", "stable", "nightly"]), 2, /expected at most one channel argument/);
+    fails(await fixture.cli(["labs", "native", "webview"]), 2, /Usage: marrow ui/);
+    fails(await fixture.cli(["rollback", oldRelease, newRelease]), 2, /unexpected extra argument/);
+    assert.deepEqual(snapshot(fixture), before);
+    assert.equal(existsSync(fixture.prefs), false);
+    assert.equal(existsSync(join(fixture.install, "channel")), false);
+  });
+
+  await scenario("Custom install paths are reported after trimming the environment", async ({ cli, root }) => {
+    const home = join(root, "install custom");
+    const bin = join(root, "bin custom");
+    const version = ok(await cli(["version"], { MARROW_HOME: `  ${home}///  `, MARROW_BIN_DIR: ` ${bin}/ ` }));
+    assert(version.endsWith(`  install: versioned (${home}/current, bin: ${bin})`), version);
+    assert.equal(existsSync(home), false);
+    assert.equal(existsSync(bin), false);
+  });
+
+  await scenario("Doctor JSON has a stable ordered schema and boolean summary", async fixture => {
+    const report = await doctorJson(fixture);
+    assert.deepEqual(Object.keys(report).sort(), ["channel", "checks", "ok", "version"]);
+    assert.match(report.version, /^\d+\.\d+\.\d+\S*$/);
+    assert.deepEqual(report.checks.map(check => check.name),
+      ["install", "binary:marrow", "binary:mito", "binary:ribo", "binary:ribod", "path", "bun", "ribod", "wayland"]);
+    for (const check of report.checks) {
+      assert.deepEqual(Object.keys(check).sort(), ["detail", "name", "ok"]);
+      assert.equal(typeof check.ok, "boolean");
+      assert.equal(typeof check.detail, "string");
+      assert(check.detail.length > 0);
+    }
+    assert.equal(report.ok, report.checks.every(check => check.ok));
+  });
+
+  await scenario("Doctor exposes the effective channel for missing, invalid and repaired state", async fixture => {
+    const { cli, install } = fixture;
+    assert.equal((await doctorJson(fixture)).channel, "stable");
+    assert.match(ok(await cli(["channel", "stable"])), /channel set to 'stable'/);
+    const channel = join(install, "channel");
+    writeFileSync(channel, "unsupported\n");
+    const report = await doctorJson(fixture, { MARROW_CHANNEL: "nightly" });
+    assert.equal(report.channel, "nightly");
+    assert.match(checkNamed(report, "install").detail, /channel: nightly/);
+    assert.equal(readFileSync(channel, "utf8"), "unsupported\n");
+    assert.match(ok(await cli(["channel", "stable"])), /channel set to 'stable'/);
+    assert.equal((await doctorJson(fixture, { MARROW_CHANNEL: "nightly" })).channel, "stable");
+  });
+
+  await scenario("Doctor reports a dangling current link and each broken launcher", async fixture => {
+    seedActive(fixture);
+    rmSync(join(fixture.versions, oldRelease), { recursive: true });
+    const report = await doctorJson(fixture);
+    assert.deepEqual(checkNamed(report, "install"), {
+      name: "install", ok: false,
+      detail: `Broken/dangling install: ${fixture.current} -> versions/${oldRelease} (missing or non-executable binaries; channel: stable)`,
+    });
+    for (const name of stack) assert.equal(checkNamed(report, `binary:${name}`).ok, false);
+    assert.equal(readlinkSync(fixture.current), `versions/${oldRelease}`);
+  });
+
+  await scenario("Doctor diagnoses a single lost executable under a group-writable umask", async fixture => {
+    seedActive(fixture);
+    const mito = join(fixture.current, "bin/mito");
+    chmodSync(mito, 0o664);
+    const report = await doctorJson(fixture);
+    assert.equal(checkNamed(report, "install").ok, false);
+    assert.equal(checkNamed(report, "binary:mito").ok, false);
+    for (const name of ["marrow", "ribo", "ribod"]) assert.equal(checkNamed(report, `binary:${name}`).ok, true);
+    assert.equal(statSync(mito).mode & 0o777, 0o664);
+  });
+
+  await scenario("Doctor distinguishes missing and nonexecutable AppImages from a usable image", async fixture => {
+    const app = join(fixture.root, "Ribo.AppImage");
+    const env = { APPIMAGE: app };
+    const missing = { name: "install", ok: false, detail: `AppImage missing or not executable: ${app} (channel: stable)` };
+    assert.deepEqual(checkNamed(await doctorJson(fixture, env), "install"), missing);
+    writeFileSync(app, "fixture", { mode: 0o644 });
+    assert.deepEqual(checkNamed(await doctorJson(fixture, env), "install"), missing);
+    chmodSync(app, 0o755);
+    assert.deepEqual(checkNamed(await doctorJson(fixture, env), "install"),
+      { name: "install", ok: true, detail: `AppImage: ${app} (channel: stable)` });
+  });
+
+  await scenario("Doctor treats a failing Bun version probe as unavailable", async fixture => {
+    writeFileSync(join(fixture.binDir, "bun"), "#!/bin/sh\nprintf '100.0.0\\n'\nexit 3\n", { mode: 0o755 });
+    assert.deepEqual(checkNamed(await doctorJson(fixture), "bun"), {
+      name: "bun", ok: false, detail: "bun not found on PATH (needed for Pi TypeScript extensions)",
+    });
+  });
+
+  await scenario("Doctor accepts a trailing slash on the configured launcher PATH", async fixture => {
+    const { binDir, root } = fixture;
+    const present = await doctorJson(fixture, { PATH: `${root}/other:${binDir}/` });
+    assert.deepEqual(checkNamed(present, "path"), { name: "path", ok: true, detail: `${binDir} is on PATH` });
+    const absent = await doctorJson(fixture, { PATH: `${binDir}-other` });
+    assert.deepEqual(checkNamed(absent, "path"), { name: "path", ok: false, detail: `${binDir} is not on PATH` });
+  });
+
+  await scenario("UI preferences accept JSON whitespace and preserve nested values on rewrite", async ({ cli, prefs }) => {
+    writeFileSync(prefs, ' \r\n{\t"ui_mode":"native", "appearance":{"name":"日本語","scale":1.25}} \t\r\n');
+    assert.match(ok(await cli(["ui"])), /^Ribo UI: native /);
+    assert.match(ok(await cli(["ui", "webview"])), /^Ribo UI: webview /);
+    assert.deepEqual(JSON.parse(readFileSync(prefs, "utf8")),
+      { appearance: { name: "日本語", scale: 1.25 }, ui_mode: "webview" });
+  });
+
+  await scenario("UI rejects BOM-prefixed preferences intact and accepts corrected JSON", async ({ cli, prefs }) => {
+    const json = '{"ui_mode":"native","scale":2}';
+    const original = "\uFEFF" + json;
+    writeFileSync(prefs, original);
+    assert.match(ok(await cli(["ui"])), /^Ribo UI: webview /);
+    fails(await cli(["ui", "webview"]), 1, /^Could not save UI preferences to /);
+    assert.equal(readFileSync(prefs, "utf8"), original);
+    writeFileSync(prefs, json);
+    assert.match(ok(await cli(["ui"])), /^Ribo UI: native /);
+    assert.match(ok(await cli(["ui", "webview"])), /^Ribo UI: webview /);
+    assert.deepEqual(JSON.parse(readFileSync(prefs, "utf8")), { scale: 2, ui_mode: "webview" });
+  });
+
+  await scenario("UI refuses a second JSON document and recovers after config repair", async ({ cli, prefs }) => {
+    const invalid = '{"ui_mode":"native"}\n{"theme":"dark"}';
+    writeFileSync(prefs, invalid);
+    assert.match(ok(await cli(["ui"])), /^Ribo UI: webview /);
+    fails(await cli(["labs", "native"]), 1, /^Could not save UI preferences to /);
+    assert.equal(readFileSync(prefs, "utf8"), invalid);
+    writeFileSync(prefs, '{"theme":"dark"}');
+    assert.match(ok(await cli(["labs", "native"])), /^Ribo UI: native /);
+    assert.deepEqual(JSON.parse(readFileSync(prefs, "utf8")), { theme: "dark", ui_mode: "native" });
+  });
+
+  await scenario("UI cannot replace preferences in an unwritable data directory", async fixture => {
+    const { cli, piDir, prefs } = fixture;
+    writeFileSync(prefs, '{"ui_mode":"native"}');
+    chmodSync(piDir, 0o500);
+    try {
+      assert.match(ok(await cli(["ui"])), /^Ribo UI: native /);
+      fails(await cli(["ui", "webview"]), 1, /^Could not save UI preferences to /);
+      assert.equal(readFileSync(prefs, "utf8"), '{"ui_mode":"native"}');
+      assert.deepEqual(readdirSync(piDir), ["ribo-ui-prefs.json"]);
+    } finally {
+      chmodSync(piDir, 0o700);
+    }
+  });
+
+  await scenario("Concurrent UI readers and writers preserve a complete preference document", async ({ cli, prefs, piDir }) => {
+    const appearance = { filters: [null, "accent"], scale: 1.5 };
+    writeFileSync(prefs, JSON.stringify({ appearance, ui_mode: "webview" }));
+    const outputs = await concurrentCommands(Array.from({ length: 8 }, (_, index) => [
+      cli(["ui", index % 2 ? "native" : "webview"]), cli(["labs"]),
+    ]).flat());
+    for (const output of outputs) assert.match(output, /^Ribo UI: (native|webview) /);
+    const final = JSON.parse(readFileSync(prefs, "utf8"));
+    assert.match(final.ui_mode, /^(native|webview)$/);
+    assert.deepEqual(final, { appearance, ui_mode: final.ui_mode });
+    assert.deepEqual(readdirSync(piDir), ["ribo-ui-prefs.json"]);
+    assert(ok(await cli(["ui"])).startsWith(`Ribo UI: ${final.ui_mode} `));
+  });
+
+  await scenario("Channel accepts mixed case and whitespace and writes canonical state", async ({ cli, install }) => {
+    const channel = join(install, "channel");
+    assert.match(ok(await cli(["channel", " NiGhTlY \t"])), /channel set to 'nightly'/);
+    assert.equal(readFileSync(channel, "utf8"), "nightly\n");
+    writeFileSync(channel, " \tStAbLe \r\n");
+    assert.equal(ok(await cli(["channel"], { MARROW_CHANNEL: "nightly" })), "stable");
+    assert.equal(readFileSync(channel, "utf8"), " \tStAbLe \r\n");
+  });
+
+  await scenario("Concurrent channel changes leave a canonical final channel on disk", async ({ cli, install }) => {
+    assert.match(ok(await cli(["channel", "stable"])), /channel set to 'stable'/);
+    const outputs = await concurrentCommands(Array.from({ length: 8 }, (_, index) => [
+      cli(["channel", index % 2 ? "nightly" : "stable"]), cli(["channel"]),
+    ]).flat());
+    for (const [index, output] of outputs.entries()) {
+      if (index % 2) assert.match(output, /^(stable|nightly)$/);
+      else assert(output.includes(`channel set to '${index % 4 === 0 ? "stable" : "nightly"}'`), output);
+    }
+    const final = readFileSync(join(install, "channel"), "utf8");
+    assert.match(final, /^(stable|nightly)\n$/);
+    assert.equal(ok(await cli(["channel"])), final.trim());
+    assert.deepEqual(readdirSync(install), ["channel"]);
+  });
+
+  await scenario("Non-directory install state makes a channel write fail without replacement", async ({ cli, install }) => {
+    writeFileSync(install, "occupied");
+    fails(await cli(["channel", "nightly"]), 1, /^failed saving channel: .*failed creating/);
+    assert.equal(readFileSync(install, "utf8"), "occupied");
+    assert.equal(ok(await cli(["channel"])), "stable");
+  });
+
+  await scenario("Manifest follows HTTP 301 with an origin-relative location", async fixture => {
+    await redirectedManifest(fixture, 301, "/release.json");
+  });
+
+  await scenario("Manifest follows HTTP 302 with a relative location", async fixture => {
+    await redirectedManifest(fixture, 302, "release.json");
+  });
+
+  await scenario("Manifest follows HTTP 307 with a relative dot segment", async fixture => {
+    await redirectedManifest(fixture, 307, "./release.json");
+  });
+
+  await scenario("Manifest redirect loops stop at the hop limit", async fixture => {
+    seedActive(fixture);
+    const before = snapshot(fixture);
+    await withReleaseServer(path => new Response(null, {
+      status: 302, headers: { Location: path === manifestPath ? "/loop" : manifestPath },
+    }), async (url, requests) => {
+      fails(await fixture.cli(updateArgs(url)), 1, /^update check failed: .*too many HTTP redirects/);
+      assert.deepEqual(requests, Array.from({ length: 6 }, (_, index) => index % 2 ? "GET /loop" : `GET ${manifestPath}`));
+      assert.deepEqual(snapshot(fixture), before);
+    });
+  });
+
+  await scenario("Manifest HTTP 307 without Location retains the original status", async fixture => {
+    await rejectedManifest(fixture, () => new Response(null, { status: 307 }), /^update check failed: .*HttpStatus.*307/);
+  });
+
+  await scenario("Manifest HTTP 404 stops before asset lookup", async fixture => {
+    await rejectedManifest(fixture, () => new Response(null, { status: 404 }), /^update check failed: .*HttpStatus.*404/);
+  });
+
+  await scenario("Manifest HTTP 503 with Retry-After returns without retrying", async fixture => {
+    await rejectedManifest(fixture,
+      () => new Response("offline for maintenance", { status: 503, headers: { "Retry-After": "120" } }),
+      /^update check failed: .*HttpStatus.*503/);
+  });
+
+  await scenario("Truncated chunked manifest fails as a transport error", async fixture => {
+    seedActive(fixture);
+    const before = snapshot(fixture);
+    await withTcpServer(socket => socket.once("data", () => {
+      socket.end('HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n20\r\n{"version":');
+    }), async (url, count) => {
+      fails(await fixture.cli(updateArgs(url)), 1, /^update check failed: .*failed reading response/);
+      assert.equal(count(), 1);
+      assert.deepEqual(snapshot(fixture), before);
+    });
+  });
+
+  await scenario("Manifest with overstated Content-Length fails even when the JSON is complete", async fixture => {
+    seedActive(fixture);
+    const before = snapshot(fixture);
+    const body = JSON.stringify({ version: newRelease, channel: "stable" });
+    await withTcpServer(socket => socket.once("data", () => {
+      socket.end(`HTTP/1.1 200 OK\r\nContent-Length: ${Buffer.byteLength(body) + 20}\r\nConnection: close\r\n\r\n${body}`);
+    }), async (url, count) => {
+      fails(await fixture.cli(updateArgs(url, "--check")), 1, /^update check failed: .*failed reading response/);
+      assert.equal(count(), 1);
+      assert.deepEqual(snapshot(fixture), before);
+    });
+  });
+
+  await scenario("Asset body shorter than its manifest size cannot publish", async fixture => {
+    seedActive(fixture);
+    const before = snapshot(fixture);
+    const bytes = Buffer.from("short body");
+    await withReleaseServer((path, url) => path === manifestPath
+      ? manifest({ tarball: { ...asset(new URL(archivePath, url).href, bytes), size: bytes.length + 1 } })
+      : new Response(bytes),
+    async (url, requests) => {
+      fails(await fixture.cli(updateArgs(url)), 1, /^tarball update failed: .*SizeMismatch/);
+      assert.deepEqual(requests, [`GET ${manifestPath}`, `GET ${archivePath}`]);
+      assert.deepEqual(snapshot(fixture), before);
+    });
+  });
+
+  await scenario("SemVer with a leading zero fails manifest validation", async fixture => {
+    await rejectedManifest(fixture, () => manifest({ version: "999.01.0" }),
+      /^update check failed: .*InvalidSemVer.*999\.01\.0/);
+  });
+
+  await scenario("Manifest rejects a trailing JSON document before checking versions", async fixture => {
+    await rejectedManifest(fixture, () => new Response('{"version":"999.1.0"}\n{}'),
+      /^update check failed: .*InvalidJson.*unexpected data/);
+  });
+
+  await scenario("Manifest without a tarball can be checked but cannot update a versioned install", async fixture => {
+    seedActive(fixture);
+    const before = snapshot(fixture);
+    await withReleaseServer((_, url) => manifest({
+      appimage: asset(new URL("/Ribo.AppImage", url).href, Buffer.from("unused")),
+    }), async (url, requests) => {
+      assert.match(ok(await fixture.cli(updateArgs(url, "--check", "--yes"))), /^Update available: Marrow 999\.1\.0 /);
+      fails(await fixture.cli(updateArgs(url)), 1, /^release 999\.1\.0 does not include a tarball asset/);
+      assert.deepEqual(requests, [`GET ${manifestPath}`, `GET ${manifestPath}`]);
+      assert.deepEqual(snapshot(fixture), before);
+    });
+  });
+
+  await scenario("AppImage update rejects a tarball-only release before requesting the archive", async fixture => {
+    const app = join(fixture.root, "Ribo.AppImage");
+    writeFileSync(app, "original", { mode: 0o755 });
+    await withReleaseServer((_, url) => manifest({
+      tarball: asset(new URL(archivePath, url).href, Buffer.from("unused")),
+    }), async (url, requests) => {
+      fails(await fixture.cli(updateArgs(url), { APPIMAGE: app }), 1, /^release 999\.1\.0 does not include an AppImage asset/);
+      assert.deepEqual(requests, [`GET ${manifestPath}`]);
+      assert.equal(readFileSync(app, "utf8"), "original");
+      assert.equal(statSync(app).mode & 0o777, 0o755);
+    });
+  });
+
+  await scenario("Repeated older and equal manifests never change the active release", async fixture => {
+    const compiled = /^marrow (\S+)$/m.exec(ok(await fixture.cli(["version"])))?.[1];
+    assert(compiled);
+    seedActive(fixture, compiled);
+    const before = snapshot(fixture);
+    await withReleaseServer((path, url) => manifest({
+      version: path === manifestPath ? "0.0.0" : compiled,
+      tarball: asset(new URL(archivePath, url).href, Buffer.from("unused")),
+    }), async (url, requests) => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        for (const path of [manifestPath, "/same.json"]) {
+          assert.equal(ok(await fixture.cli(["update", "--manifest-url", new URL(path, url).href])),
+            `Marrow ${compiled} is already up to date (stable).`);
+          assert.deepEqual(snapshot(fixture), before);
+        }
+      }
+      assert.deepEqual(requests, [`GET ${manifestPath}`, "GET /same.json", `GET ${manifestPath}`, "GET /same.json"]);
+    });
+  });
+
+  await scenario("Tarball extraction rejects a parent-directory archive entry", async fixture => {
+    const tar = Bun.which("tar");
+    assert(tar);
+    const archive = join(fixture.root, "parent.tar.gz");
+    writeFileSync(join(fixture.root, "marker"), "fixture");
+    ok(await run([tar, "-czf", archive, "-C", fixture.root, "--transform=s|^marker$|../escaped|", "marker"], fixture.root, {
+      ...fixture.env, PATH: process.env.PATH ?? "/usr/bin:/bin",
+    }));
+    await rejectedArchive(fixture, readFileSync(archive), /^tarball update failed: .*ExtractFailed/);
+    assert.equal(existsSync(join(fixture.root, "escaped")), false);
+  });
+
+  await scenario("Tarball extraction rejects links pointing outside the bundle", async fixture => {
+    const tar = Bun.which("tar");
+    assert(tar);
+    const bundle = join(fixture.root, "bundle");
+    const archive = join(fixture.root, "link.tar.gz");
+    const target = join(fixture.root, "untouched");
+    writeFileSync(target, "original");
+    seedRelease(bundle, newRelease);
+    symlinkSync(target, join(bundle, "bin/marrow"));
+    ok(await run([tar, "-czf", archive, "-C", fixture.root, "bundle"], fixture.root, {
+      ...fixture.env, PATH: process.env.PATH ?? "/usr/bin:/bin",
+    }));
+    await rejectedArchive(fixture, readFileSync(archive), /^tarball update failed: .*ExtractFailed.*invalid or unreadable release archive/);
+    assert.equal(readFileSync(target, "utf8"), "original");
+  });
+
+  await scenario("AppImage update normalizes executable permissions to 0755 under umask 0002", async fixture => {
+    const app = join(fixture.root, "Ribo.AppImage");
+    writeFileSync(app, "old", { mode: 0o700 });
+    const bytes = Buffer.from("#!/bin/sh\nprintf 'updated\\n'\n");
+    await withReleaseServer((path, url) => path === manifestPath
+      ? manifest({ appimage: asset(new URL("/app", url).href, bytes) })
+      : new Response(bytes),
+    async (url, requests) => {
+      assert.match(ok(await fixture.cli(updateArgs(url), { APPIMAGE: app })), /^Updated Marrow AppImage to 999\.1\.0 /);
+      assert.deepEqual(requests, [`GET ${manifestPath}`, "GET /app"]);
+    });
+    assert.equal(statSync(app).mode & 0o777, 0o755);
+    assert.equal(ok(await run([app], fixture.root, fixture.env)), "updated");
+  });
+
+  await scenario("Named and implicit rollbacks record each transition across three versions", async fixture => {
+    seedActive(fixture, "3.0.0");
+    for (const version of ["1.0.0", "2.0.0"]) seedRelease(join(fixture.versions, version), version, fixture.bin);
+    for (const [from, to, args] of [
+      ["3.0.0", "2.0.0", ["2.0.0"]],
+      ["2.0.0", "1.0.0", ["1.0.0"]],
+      ["1.0.0", "2.0.0", []],
+    ] as const) {
+      assert(ok(await fixture.cli(["rollback", ...args])).startsWith(`Rolled back Marrow to ${to} `));
+      assert.equal(readlinkSync(fixture.current), `versions/${to}`);
+      assert.equal(readFileSync(fixture.previous, "utf8"), `${from}\n`);
+      for (const name of stack) {
+        assert.equal(realpathSync(join(fixture.binDir, name)), join(fixture.versions, to, "bin", name));
+      }
+    }
+  });
+
+  await scenario("Deleted rollback history falls back to the newest intact inactive version", async fixture => {
+    seedActive(fixture, "4.0.0");
+    seedRelease(join(fixture.versions, "2.0.0"), "2.0.0", fixture.bin);
+    mkdirSync(join(fixture.versions, "3.0.0"));
+    writeFileSync(fixture.previous, "5.0.0\n");
+    assert.match(ok(await fixture.cli(["rollback"])), /^Rolled back Marrow to 2\.0\.0 /);
+    assert.equal(readlinkSync(fixture.current), "versions/2.0.0");
+    assert.equal(readFileSync(fixture.previous, "utf8"), "4.0.0\n");
+  });
+
+  await scenario("Rollback refuses corrupt history when no other intact release exists", async fixture => {
+    seedActive(fixture, "2.0.0");
+    seedRelease(join(fixture.versions, "1.0.0"), "1.0.0");
+    unlinkSync(join(fixture.versions, "1.0.0/bin/ribod"));
+    writeFileSync(fixture.previous, "1.0.0\n");
+    const before = snapshot(fixture);
+    fails(await fixture.cli(["rollback"]), 1, /^no previous valid installed Marrow version/);
+    assert.deepEqual(snapshot(fixture), before);
+  });
+
+  await scenario("Offline check and forced upgrade open zero TCP connections", async fixture => {
+    await withTcpServer(socket => socket.destroy(), async (url, count) => {
+      const endpoint = new URL(manifestPath, url).href;
+      const env = { MARROW_RELEASE_BASE_URL: url.href, MARROW_UPDATE_URL: endpoint };
+      for (const value of ["1", " TRUE ", "oN"]) {
+        assert.match(ok(await fixture.cli(["upgrade", "--check", "--force", "--channel", "nightly"], {
+          ...env, PI_OFFLINE: value,
+        })), /^Offline: update check skipped/);
+      }
+      assert.equal(count(), 0);
+      fails(await fixture.cli(updateArgs(url, "--check"), { ...env, PI_OFFLINE: "0" }), 1, /^update check failed: .*Network/);
+      assert.equal(count(), 1);
+      assert.equal(existsSync(fixture.install), false);
+    });
+  });
+
+  await scenario("Unsupported offline flag returns usage before opening a TCP connection", async fixture => {
+    await withTcpServer(socket => socket.destroy(), async (url, count) => {
+      fails(await fixture.cli(updateArgs(url, "--offline")), 2, /unknown option for 'marrow update': --offline/);
+      assert.equal(count(), 0);
+      fails(await fixture.cli(updateArgs(url)), 1, /^update check failed: .*Network/);
+      assert.equal(count(), 1);
+    });
+  });
+
+  await scenario("Daemon list forwards the live service JSON schema in an empty home", async fixture => {
+    linkRibod(fixture);
+    const { cli, piDir } = fixture;
+    const list = JSON.parse(ok(await cli(["daemon", "list", "--json", "--dir", piDir])));
+    assert.equal(list.v, 1);
+    assert(Array.isArray(list.pis));
+    assert(list.pis.every((pi: { state: string }) => pi.state !== "running"));
+    await assertRibodStopped(fixture);
+  });
+
+  await scenario("Daemon status and doctor report the same live service socket", async fixture => {
+    linkRibod(fixture);
+    await withRibod(fixture, async ({ pid, port }) => {
+      const status = JSON.parse(ok(await fixture.cli(["daemon", "status", "--dir", fixture.piDir])));
+      assert.equal(status.kind, "running");
+      assert.equal(status.pid, pid);
+      assert.equal(status.port, port);
+      const socket = join(fixture.piDir, "server.sock");
+      assert.deepEqual(checkNamed(await doctorJson(fixture), "ribod"),
+        { name: "ribod", ok: true, detail: `running (${socket})` });
+      for (const entry of ["server.sock", "chord.sock", "port.json"]) {
+        assert.equal(statSync(join(fixture.piDir, entry)).mode & 0o777, 0o600);
+      }
+    });
+  });
+
+  await scenario("Doctor reports a stale socket and ribod start reclaims its PID and sockets", async fixture => {
+    linkRibod(fixture);
+    let stalePid: number | undefined;
+    await withRibod(fixture, async ({ pid, stop }) => {
+      stalePid = pid;
+      assert.equal((await stop("SIGKILL")).signal, "SIGKILL");
+    });
+    const portFile = join(fixture.piDir, "port.json");
+    assert.equal(JSON.parse(readFileSync(portFile, "utf8")).pid, stalePid);
+    assert(lstatSync(join(fixture.piDir, "server.sock")).isSocket());
+    assert.equal(checkNamed(await doctorJson(fixture), "ribod").ok, false);
+    await withRibod(fixture, async ({ pid, port, stop }) => {
+      assert.notEqual(pid, stalePid);
+      const status = JSON.parse(ok(await fixture.cli(["daemon", "status", "--dir", fixture.piDir])));
+      assert.equal(status.pid, pid);
+      assert.equal(status.port, port);
+      assert.equal((await stop("SIGTERM")).code, 0);
+    });
+    await assertRibodStopped(fixture);
+  });
+
+  await scenario("SIGINT shuts down the service and removes its socket and PID state", async fixture => {
+    linkRibod(fixture);
+    await withRibod(fixture, async ({ stop }) => {
+      const result = await stop("SIGINT");
+      assert.equal(result.code, 0, JSON.stringify(result));
+      assert.equal(result.signal, null);
+    });
+    await assertRibodStopped(fixture);
+  });
+
+  await scenario("Daemon stop forwards a matching PID and refuses an incorrect identity", async fixture => {
+    linkRibod(fixture);
+    await withRibod(fixture, async ({ pid }) => {
+      const stop = (target: number) => fixture.cli(["daemon", "stop", "--dir", fixture.piDir, "--expected-pid", String(target)]);
+      fails(await stop(pid === 1 ? 2 : 1), 1, /server identity changed/);
+      assert.equal(ok(await stop(pid)), "stopped");
+    });
+    await assertRibodStopped(fixture);
   });
 }
 
