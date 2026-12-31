@@ -30,6 +30,7 @@ typedef struct {
     uint64_t wv_handle;
     uint64_t id;
     uint32_t last_pct;
+    bool announced;
 } BpDlCtx;
 
 typedef struct {
@@ -766,12 +767,10 @@ static gboolean on_decide_policy(WebKitWebView *web_view,
             return FALSE;
         }
         gboolean user_gest = action ? webkit_navigation_action_is_user_gesture(action) : FALSE;
-        WebKitNavigationType nav_type = action ? webkit_navigation_action_get_navigation_type(action) : WEBKIT_NAVIGATION_TYPE_OTHER;
         gboolean is_redirect = action ? webkit_navigation_action_is_redirect(action) : FALSE;
-        bool user_click = user_gest || (nav_type == WEBKIT_NAVIGATION_TYPE_LINK_CLICKED);
 
         if (g_ascii_strncasecmp(uri, "mailto:", 7) == 0) {
-            if (user_click) bp_wv_push_ev(wv, BP_WEB_EV_EXTERNAL_URI, 0, uri);
+            if (user_gest) bp_wv_push_ev(wv, BP_WEB_EV_EXTERNAL_URI, 0, uri);
             webkit_policy_decision_ignore(decision);
             return TRUE;
         }
@@ -784,7 +783,7 @@ static gboolean on_decide_policy(WebKitWebView *web_view,
             }
             if (wv->expected_origin[0]) {
                 if (strcmp(uri_origin, wv->expected_origin) != 0) {
-                    if (user_click || (is_redirect && bp_uri_is_radius_forward(uri))) {
+                    if (user_gest || (is_redirect && bp_uri_is_radius_forward(uri))) {
                         bp_wv_push_ev(wv, BP_WEB_EV_EXTERNAL_URI, 0, uri);
                     }
                     webkit_policy_decision_ignore(decision);
@@ -924,6 +923,7 @@ static gboolean on_dl_decide_destination(WebKitDownload *dl, const gchar *sugges
     if (wv) {
         char *info = g_strdup_printf("%s\t%s", name, dest);
         bp_wv_push_ev(wv, BP_WEB_EV_DOWNLOAD_START, (int32_t)(ctx->id & 0x7FFFFFFFu), info);
+        ctx->announced = true;
         g_free(info);
     }
     g_free(dest);
@@ -968,6 +968,9 @@ static void on_dl_failed(WebKitDownload *dl, GError *err, gpointer user_data) {
     BpWebView *wv = bp_wpe_get_ptr(ctx->wv_handle);
     uint64_t id = ctx->id;
     if (!wv) return;
+    if (!ctx->announced) {
+        bp_wv_push_ev(wv, BP_WEB_EV_DOWNLOAD_START, (int32_t)(id & 0x7FFFFFFFu), "download\t");
+    }
     bp_wv_push_ev(wv, BP_WEB_EV_DOWNLOAD_FAIL, (int32_t)(id & 0x7FFFFFFFu), err ? err->message : "download failed");
     bp_remove_active_dl(wv, id);
 }
@@ -975,51 +978,25 @@ static void on_dl_failed(WebKitDownload *dl, GError *err, gpointer user_data) {
 static void on_download_started(WebKitNetworkSession *session, WebKitDownload *dl, gpointer user_data) {
     (void)session;
     BpWebView *wv = (BpWebView *)user_data;
-    if (!wv) return;
-    uint64_t id = ++wv->next_dl_id;
-
-    WebKitURIResponse *resp = webkit_download_get_response(dl);
-    const char *suggested = resp ? webkit_uri_response_get_suggested_filename(resp) : NULL;
-    WebKitURIRequest *req = webkit_download_get_request(dl);
-    const char *req_uri = req ? webkit_uri_request_get_uri(req) : NULL;
-    if (!suggested || !suggested[0]) {
-        if (req_uri) {
-            const char *sl = strrchr(req_uri, '/');
-            suggested = (sl && sl[1]) ? sl + 1 : "download";
-        } else {
-            suggested = "download";
-        }
-    }
-    const char *existing_dest = webkit_download_get_destination(dl);
-    char *default_dest = NULL;
-    if (!existing_dest || !existing_dest[0]) {
-        default_dest = bp_unique_download_path(suggested);
-        webkit_download_set_destination(dl, default_dest);
-        existing_dest = default_dest;
-    }
+    // A persistent network session can be shared by several windows.
+    if (!wv || webkit_download_get_web_view(dl) != wv->web_view) return;
 
     for (uint32_t i = 0; i < BP_MAX_ACTIVE_DOWNLOADS; i++) {
-        if (wv->active_dls[i].id == 0) {
-            BpDlCtx *ctx = calloc(1, sizeof(*ctx));
-            if (ctx) {
-                ctx->wv_handle = wv->handle;
-                ctx->id = id;
-                ctx->last_pct = UINT32_MAX;
-                wv->active_dls[i].id = id;
-                wv->active_dls[i].dl = g_object_ref(dl);
-                wv->active_dls[i].ctx = ctx;
-                g_signal_connect(dl, "decide-destination", G_CALLBACK(on_dl_decide_destination), ctx);
-                g_signal_connect(dl, "received-data", G_CALLBACK(on_dl_received_data), ctx);
-                g_signal_connect(dl, "finished", G_CALLBACK(on_dl_finished), ctx);
-                g_signal_connect(dl, "failed", G_CALLBACK(on_dl_failed), ctx);
-            }
-            break;
-        }
+        if (wv->active_dls[i].id != 0) continue;
+        BpDlCtx *ctx = calloc(1, sizeof(*ctx));
+        if (!ctx) break;
+        ctx->wv_handle = wv->handle;
+        ctx->id = ++wv->next_dl_id;
+        ctx->last_pct = UINT32_MAX;
+        wv->active_dls[i] = (BpActiveDownload){ctx->id, g_object_ref(dl), ctx};
+        // WebKit supplies the authoritative filename after it has the response.
+        g_signal_connect(dl, "decide-destination", G_CALLBACK(on_dl_decide_destination), ctx);
+        g_signal_connect(dl, "received-data", G_CALLBACK(on_dl_received_data), ctx);
+        g_signal_connect(dl, "finished", G_CALLBACK(on_dl_finished), ctx);
+        g_signal_connect(dl, "failed", G_CALLBACK(on_dl_failed), ctx);
+        return;
     }
-    char *info = g_strdup_printf("%s\t%s", suggested, existing_dest ? existing_dest : "");
-    bp_wv_push_ev(wv, BP_WEB_EV_DOWNLOAD_START, (int32_t)(id & 0x7FFFFFFFu), info);
-    g_free(info);
-    g_free(default_dest);
+    webkit_download_cancel(dl);
 }
 
 static void on_eval_js_done(GObject *source, GAsyncResult *res, gpointer user_data) {
@@ -1751,19 +1728,26 @@ int32_t blood_host_webview_has_address(uint64_t h) {
 
 uint64_t blood_host_webview_poll_message(uint64_t h, uint8_t *dst, uint64_t dst_cap) {
     BpWebView *wv = bp_wpe_get_ptr(h);
-    if (!wv || wv->msg_count == 0) return 0;
-    BpBridgeMsg m = wv->msgs[wv->msg_head];
-    wv->msgs[wv->msg_head].json = NULL;
-    wv->msg_head = (wv->msg_head + 1u) % BP_MAX_MSG_QUEUE;
-    wv->msg_count--;
-    uint64_t n = m.json ? strlen(m.json) : 0;
-    if (dst && dst_cap > 0 && n > 0) {
-        uint64_t copy = n < dst_cap ? n : dst_cap;
-        memcpy(dst, m.json, copy);
-        n = copy;
+    if (!wv) return 0;
+    while (wv->msg_count > 0) {
+        BpBridgeMsg m = wv->msgs[wv->msg_head];
+        wv->msgs[wv->msg_head].json = NULL;
+        wv->msg_head = (wv->msg_head + 1u) % BP_MAX_MSG_QUEUE;
+        wv->msg_count--;
+        if (m.doc_gen != wv->doc_gen) {
+            free(m.json);
+            continue;
+        }
+        uint64_t n = m.json ? strlen(m.json) : 0;
+        if (dst && dst_cap > 0 && n > 0) {
+            uint64_t copy = n < dst_cap ? n : dst_cap;
+            memcpy(dst, m.json, copy);
+            n = copy;
+        }
+        free(m.json);
+        return n;
     }
-    free(m.json);
-    return n;
+    return 0;
 }
 
 uint32_t blood_host_webview_poll_event(uint64_t h, int32_t *out_code, uint64_t *out_doc_gen,
