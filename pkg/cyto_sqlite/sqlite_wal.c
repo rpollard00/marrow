@@ -25,6 +25,7 @@ typedef struct BpStmtSlot {
     sqlite3_stmt *stmt;
     uint64_t handle;
     uint64_t db_handle;
+    int terminal;
 } BpStmtSlot;
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -321,7 +322,7 @@ uint64_t bp_sql_prepare(uint64_t db_h, const uint8_t *sql, size_t sql_len, int32
             for (size_t i = 0; i < BP_SQL_MAX_STMTS; i++) {
                 if (!g_stmts[i].handle) {
                     handle = make_handle(i);
-                    if (handle) g_stmts[i] = (BpStmtSlot){ stmt, handle, db_h };
+                    if (handle) g_stmts[i] = (BpStmtSlot){ .stmt = stmt, .handle = handle, .db_handle = db_h };
                     break;
                 }
             }
@@ -385,7 +386,14 @@ int32_t bp_sql_bind_null(uint64_t stmt_h, int32_t idx) {
 int32_t bp_sql_step(uint64_t stmt_h) {
     BpStmtSlot *slot = acquire_stmt(stmt_h);
     if (!slot) return SQLITE_MISUSE;
+    /* sqlite3_step can implicitly reset and run the SQL again. Keep exhaustion
+     * and failures latched until an explicit reset, without losing reset's
+     * diagnostic or preventing a caller from retrying a lock conflict. */
+    if (slot->terminal) return finish_stmt(slot, slot->terminal);
     int rc = sqlite3_step(slot->stmt);
+    if (rc != SQLITE_ROW && rc != SQLITE_BUSY && rc != SQLITE_LOCKED) {
+        slot->terminal = rc == SQLITE_DONE ? SQLITE_DONE : SQLITE_MISUSE;
+    }
     update_transaction_owner(&g_dbs[handle_index(slot->db_handle)]);
     return finish_stmt(slot, rc);
 }
@@ -395,6 +403,7 @@ int32_t bp_sql_reset(uint64_t stmt_h) {
     if (!slot) return SQLITE_MISUSE;
 
     int rc = sqlite3_reset(slot->stmt);
+    slot->terminal = 0;
     if (rc != SQLITE_OK) save_error(slot->db_handle, sqlite3_db_handle(slot->stmt), rc);
     int clear_rc = sqlite3_clear_bindings(slot->stmt);
     if (rc == SQLITE_OK) return finish_stmt(slot, clear_rc);
