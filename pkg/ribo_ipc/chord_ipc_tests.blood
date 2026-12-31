@@ -1049,6 +1049,8 @@ test "IPC rejects invalid text and nested control values and reads the next fram
 
 priv extern service ListenerTestFfi {
     fn exhaust_pin_fds(path: [u8]) -> i32 = "bp_chord_sock_test_pin_exhaustion"
+    fn lock_listener(path: [u8]) -> i32 = "bp_chord_sock_test_lock_listener"
+    fn is_nonblocking(fd: i32) -> bool = "bp_chord_sock_test_is_nonblocking"
 }
 
 test "IPC bind and close clean up the socket and descriptors under FD exhaustion" {
@@ -1160,5 +1162,131 @@ test "IPC resumes a partial large control payload across receive buffer growth" 
         assert (try server.recv(0)) == .Err(.TimedOut)
         std.sys.Net.send(client, payload[6000..payload.len()])?
         assert server.recv(0)? == .WidgetReady { widget_id, seq: 42u64 }
+    }
+}
+
+test "IPC listener readiness always leads to a nonblocking accept syscall" {
+    provide { ChordSockFfi, ListenerTestFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ipcacc")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let sock = std.path.join(tmp.path(), "chord.sock")
+        let listener = ChordUnixListener.bind(sock)?
+        defer ChordUnixListener.close(move listener)
+        let peer = ChordUnixConn.connect(sock)?
+        defer ChordUnixConn.close(move peer)
+        let conn = listener.accept(0)?
+        defer ChordUnixConn.close(move conn)
+        peer.send(.Ping { seq: 31u64 })?
+        assert conn.recv(100)? == .Ping { seq: 31u64 }
+        // Another acceptor may drain the queue between poll and accept4.
+        assert ListenerTestFfi.is_nonblocking(listener.fd())
+    }
+}
+
+test "IPC listener bind times out while the sidecar lock is held and can retry" {
+    provide { ChordSockFfi, ListenerTestFfi, std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("ipclock")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let sock = std.path.join(tmp.path(), "chord.sock")
+        let lock_fd = ListenerTestFfi.lock_listener(std.bytes.of_str(sock).view_of())
+        assert lock_fd >= 0
+        let done = std.sync.Latch.new(1u64)
+        let timed_out = scope {
+            let attempt = fork {
+                defer done.count_down()
+                match try ChordUnixListener.bind(sock) {
+                    .Ok(listener) => {
+                        ChordUnixListener.close(move listener)
+                        false
+                    }
+                    .Err(e) => e == .TimedOut
+                }
+            }
+            let finished_under_lock = done.wait_timeout(std.time.seconds(1))
+            close_fd(lock_fd)
+            let bind_timed_out = std.tasks.Task.join(move attempt)?
+            finished_under_lock && bind_timed_out
+        }
+        assert timed_out
+        let listener = ChordUnixListener.bind(sock)?
+        defer ChordUnixListener.close(move listener)
+        assert socket_mode(sock)? == 0o600u32
+    }
+}
+
+test "IPC closes both directions on a truncated frame and preserves clean half-close replies" {
+    provide { ChordSockFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ipceof")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let sock = std.path.join(tmp.path(), "chord.sock")
+        let listener = ChordUnixListener.bind(sock)?
+        defer ChordUnixListener.close(move listener)
+        let header = std.bytes.Bytes.new()
+        header.push_str("CI")
+        header.push_byte(1u8)
+        header.push_byte(0u8)
+        header.push_u32_le(MSG_WIDGET_READY)
+        header.push_u32_le(5u32)
+        // CBOR WidgetReady tuple with a two-byte text field, cut inside π.
+        header.push_bytes([0x82u8, 0x62u8, 0xcfu8])
+        let path_bytes = std.bytes.of_str(sock)
+        for size in [0u64, 5u64, header.len()] {
+            let fd: Vec<i32> = [-1]
+            let uid: Vec<u32> = [0u32]
+            let pid: Vec<i32> = [-1]
+            let rc = ChordSockFfi.connect(path_bytes.view_of(),
+                mut fd.items.slice_mut(0u64, 1u64),
+                mut uid.items.slice_mut(0u64, 1u64),
+                mut pid.items.slice_mut(0u64, 1u64))
+            assert rc == 0
+            let peer = std.os.from_raw(fd[0])
+            defer std.sys.Net.close_quiet(move peer)
+            let conn = listener.accept(100)?
+            defer ChordUnixConn.close(move conn)
+            std.sys.Net.send(peer, header.view_of()[0..size])?
+            assert (try conn.recv(0)) == .Err(.TimedOut)
+            std.sys.Net.shutdown_write(peer)?
+            assert (try conn.recv(100)) == .Err(.Closed)
+            let sent = try conn.send(.Pong { seq: 31u64 })
+            if size == 0u64 {
+                sent?
+            } else {
+                assert sent == .Err(.Closed)
+            }
+        }
+    }
+}
+
+test "IPC delivers queued Wire data after the heartbeat interval even when the peer closes" {
+    provide { ChordSockFfi, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ipcping")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let sock = std.path.join(tmp.path(), "chord.sock")
+        let listener = ChordUnixListener.bind(sock)?
+        defer ChordUnixListener.close(move listener)
+        let conn = ChordUnixConn.connect(sock)?
+        defer ChordUnixConn.close(move conn)
+        {
+            let peer = listener.accept(100)?
+            defer ChordUnixConn.close(move peer)
+            let hello = ChordIpcMessage.ChordFrame { frame: .Hello {
+                protocol: marrow.ribo_chord.PROTOCOL_VERSION
+                incarnation: "0195a3b0-1111-7222-8333-abcdef012345"
+                calls: .None
+            } }
+            peer.send(hello.clone())?
+            assert conn.recv(100)? == hello
+            // Age the last received Wire frame while keeping real socket I/O and monotonic time.
+            let idle_since = monotonic_ns() / 1_000_000u64 - marrow.ribo_chord.DEFAULT_HEARTBEAT_PING_MS
+            conn.last_wire_rx_ms = idle_since
+            assert (try conn.recv(0)) == .Err(.TimedOut)
+            assert peer.recv(100)? == .ChordFrame { frame: .Ping }
+            peer.send(.ChordFrame { frame: .Pong })?
+            assert conn.recv(100)? == .ChordFrame { frame: .Pong }
+            conn.last_wire_rx_ms = idle_since
+            peer.send(.ChordFrame { frame: .Ack { events: .Some(3u64) } })?
+        }
+        assert (try conn.recv(0)) == .Ok(.ChordFrame { frame: .Ack { events: .Some(3u64) } })
+        assert (try conn.recv(0)) == .Err(.Closed)
     }
 }

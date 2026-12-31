@@ -36,6 +36,7 @@ static const uint32_t BP_IPC_MAX_FRAME_BYTES = 16u * 1024u * 1024u;
 static const size_t BP_IPC_CMSG_MAX_FDS = 4u;
 static const size_t BP_IPC_INITIAL_PAYLOAD_CAP = 4096u;
 static const uint64_t BP_IPC_WRITE_TIMEOUT_MS = 2000u;
+static const uint64_t BP_IPC_LOCK_TIMEOUT_MS = 250u;
 
 typedef struct BpRxPartial {
     int32_t fd;
@@ -144,20 +145,15 @@ static int32_t fill_sockaddr_un(const uint8_t *path, uint64_t path_len, struct s
 }
 
 static int32_t wait_fd_event(int32_t fd, short events, bool has_deadline, uint64_t deadline_ms, bool nonblocking) {
-    bool polled_once = false;
     for (;;) {
         int wait_ms = -1;
         if (nonblocking) {
             wait_ms = 0;
         } else if (has_deadline) {
             uint64_t now = monotonic_ms_now();
-            if (now >= deadline_ms) {
-                if (polled_once) return -ETIMEDOUT;
-                wait_ms = 0;
-            } else {
-                uint64_t rem = deadline_ms - now;
-                wait_ms = (rem > (uint64_t)INT32_MAX) ? INT32_MAX : (int)rem;
-            }
+            if (now >= deadline_ms) return -ETIMEDOUT;
+            uint64_t rem = deadline_ms - now;
+            wait_ms = (rem > (uint64_t)INT32_MAX) ? INT32_MAX : (int)rem;
         }
 
         struct pollfd pfd;
@@ -170,7 +166,6 @@ static int32_t wait_fd_event(int32_t fd, short events, bool has_deadline, uint64
             if (errno == EINTR) continue;
             return -errno;
         }
-        polled_once = true;
         if (rc == 0) return -ETIMEDOUT;
         if ((pfd.revents & POLLNVAL) != 0) return -EBADF;
         return 0;
@@ -227,10 +222,17 @@ static int lock_socket_path(int parent_fd, const char *name) {
         err = errno;
         goto fail;
     }
-    while (flock(fd, LOCK_EX) != 0) {
-        if (errno == EINTR) continue;
+    uint64_t deadline_ms = monotonic_ms_now() + BP_IPC_LOCK_TIMEOUT_MS;
+    while (flock(fd, LOCK_EX | LOCK_NB) != 0) {
         err = errno;
-        goto fail;
+        if (err != EWOULDBLOCK && err != EINTR) goto fail;
+        uint64_t now = monotonic_ms_now();
+        if (now >= deadline_ms) {
+            err = ETIMEDOUT;
+            goto fail;
+        }
+        uint64_t remaining = deadline_ms - now;
+        (void)poll(NULL, 0, remaining < 5u ? (int)remaining : 5);
     }
     struct stat current;
     if (fstatat(parent_fd, lock_name, &current, AT_SYMLINK_NOFOLLOW) != 0) {
@@ -290,7 +292,8 @@ static int bind_socket_node(int parent_fd, const char *name, int32_t *out_fd, in
     int node_fd = -1;
     bool bound = false;
     int rc = 0;
-    fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    // Acceptors sharing the listener can consume readiness before our accept4.
+    fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0 || bind(fd, (const struct sockaddr *)&stage_addr, sizeof(stage_addr)) != 0) {
         rc = -errno;
         goto done;
@@ -368,6 +371,23 @@ int32_t bp_chord_sock_listen(const uint8_t *path, uint64_t path_len, int32_t *ou
     int32_t rc = bp_chord_sock_listen_owned(path, path_len, out_fd, &node_fd, NULL);
     if (rc == 0) close(node_fd);
     return rc;
+}
+
+int32_t bp_chord_sock_test_lock_listener(const uint8_t *path, uint64_t path_len) {
+    struct sockaddr_un addr;
+    int rc = fill_sockaddr_un(path, path_len, &addr);
+    if (rc < 0) return rc;
+    const char *name;
+    int parent_fd = open_socket_parent(addr.sun_path, &name);
+    if (parent_fd < 0) return parent_fd;
+    int lock_fd = lock_socket_path(parent_fd, name);
+    close(parent_fd);
+    return lock_fd;
+}
+
+bool bp_chord_sock_test_is_nonblocking(int32_t fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    return flags >= 0 && (flags & O_NONBLOCK) != 0;
 }
 
 void bp_chord_sock_close_listener(int32_t fd, int32_t node_fd, int32_t parent_fd,
@@ -458,7 +478,7 @@ int32_t bp_chord_sock_accept_expect_uid(int32_t listen_fd,
         int32_t wrc = wait_fd_event(listen_fd, POLLIN, has_deadline, deadline_ms, nonblocking);
         if (wrc < 0) return wrc;
 
-        int client_fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC | (nonblocking ? SOCK_NONBLOCK : 0));
+        int client_fd = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
         if (client_fd < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED) {
@@ -467,13 +487,6 @@ int32_t bp_chord_sock_accept_expect_uid(int32_t listen_fd,
             }
             return -errno;
         }
-        if (nonblocking) {
-            int fl = fcntl(client_fd, F_GETFL, 0);
-            if (fl >= 0 && (fl & O_NONBLOCK) != 0) {
-                (void)fcntl(client_fd, F_SETFL, fl & ~O_NONBLOCK);
-            }
-        }
-
         struct ucred cred;
         memset(&cred, 0, sizeof(cred));
         socklen_t cred_len = (socklen_t)sizeof(cred);
@@ -816,7 +829,7 @@ static void rx_partial_discard(BpRxPartial *cur) {
 
 static int32_t rx_frame_failure(BpRxPartial *cur, int32_t result) {
     rx_partial_discard(cur);
-    if (result == -EPROTO || result == -EMSGSIZE) {
+    if (result == -EPROTO || result == -EMSGSIZE || result == -ECONNRESET) {
         /* Discard unread bytes with the stream after losing a frame boundary. */
         (void)shutdown(cur->fd, SHUT_RDWR);
     }
