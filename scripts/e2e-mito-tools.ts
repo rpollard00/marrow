@@ -17,9 +17,11 @@
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readlinkSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -268,16 +270,165 @@ function createMinimalGif89a(width: number, height: number): Uint8Array {
 }
 
 function createMinimalWebpVp8l(width: number, height: number): Uint8Array {
-  const bits = ((width - 1) & 0x3fff) | (((height - 1) & 0x3fff) << 14);
+  // Real valid RFC 9649 VP8L lossless WebP (solid opaque red, 1-symbol Huffman codes).
+  let bits = 0;
+  let nbits = 0;
+  const body: number[] = [0x2f];
+  const write = (val: number, n: number): void => {
+    bits |= (val & ((1 << n) - 1)) << nbits;
+    nbits += n;
+    while (nbits >= 8) {
+      body.push(bits & 0xff);
+      bits >>>= 8;
+      nbits -= 8;
+    }
+  };
+  write(width - 1, 14);
+  write(height - 1, 14);
+  write(0, 1); // alpha_is_used = 0
+  write(0, 3); // version = 0
+  write(0, 1); // no transforms
+  write(0, 1); // no color cache
+  write(0, 1); // no meta huffman
+  for (const sym of [0, 255, 0, 255, 0]) {
+    write(1, 1); // simple code
+    write(0, 1); // 1 symbol
+    write(1, 1); // 8-bit symbol
+    write(sym, 8);
+  }
+  if (nbits > 0) body.push(bits & 0xff);
+  const pad = body.length % 2 === 1 ? [0x00] : [];
+  const riffSize = 4 + 8 + body.length + pad.length;
+  const out = new Uint8Array(8 + riffSize);
+  const dv = new DataView(out.buffer);
+  out.set([0x52, 0x49, 0x46, 0x46], 0); // RIFF
+  dv.setUint32(4, riffSize, true);
+  out.set([0x57, 0x45, 0x42, 0x50], 8); // WEBP
+  out.set([0x56, 0x50, 0x38, 0x4c], 12); // VP8L
+  dv.setUint32(16, body.length, true);
+  out.set(body, 20);
+  if (pad.length > 0) out[20 + body.length] = 0;
+  return out;
+}
+
+function createHeaderOnlyPng(width: number, height: number): Uint8Array {
+  const ihdr = new Uint8Array(13);
+  const iv = new DataView(ihdr.buffer);
+  iv.setUint32(0, width, false);
+  iv.setUint32(4, height, false);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // RGB
+  const c1 = pngChunk("IHDR", ihdr);
+  const out = new Uint8Array(8 + c1.length);
+  out.set(PNG_MAGIC, 0);
+  out.set(c1, 8);
+  return out;
+}
+
+function createAdam7Png(width: number, height: number): Uint8Array {
+  // Minimal valid Adam7-interlaced PNG; 1x1 RGB has one pixel in pass 1 and no data in passes 2-7.
+  const ihdr = new Uint8Array(13);
+  const iv = new DataView(ihdr.buffer);
+  iv.setUint32(0, width, false);
+  iv.setUint32(4, height, false);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // RGB
+  ihdr[12] = 1; // Adam7 interlace
+  const raw = new Uint8Array([0x00, 0xff, 0x00, 0x00]);
+  const c1 = pngChunk("IHDR", ihdr);
+  const c2 = pngChunk("IDAT", new Uint8Array(deflateSync(raw)));
+  const c3 = pngChunk("IEND", new Uint8Array(0));
+  const out = new Uint8Array(8 + c1.length + c2.length + c3.length);
+  out.set(PNG_MAGIC, 0);
+  out.set(c1, 8);
+  out.set(c2, 8 + c1.length);
+  out.set(c3, 8 + c1.length + c2.length);
+  return out;
+}
+
+function createMinimalProgressiveJpeg(width: number, height: number): Uint8Array {
+  // Real valid ITU-T.81 grayscale progressive JPEG (DQT + SOF2 + DHT DC/AC + DC SOS + AC SOS + EOI).
+  const blocks = Math.ceil(width / 8) * Math.ceil(height / 8);
+  const scanLen = Math.max(1, Math.ceil(blocks / 8));
+  const scanBytes = new Array<number>(scanLen).fill(0x00);
+  // Pad unused trailing bits of last byte with 1s per JPEG spec (MSB-first 0 bits for DC=0 / EOB).
+  const rem = blocks % 8;
+  if (rem !== 0) {
+    scanBytes[scanLen - 1] = (1 << (8 - rem)) - 1;
+  }
+  const dqt = [0xff, 0xdb, 0x00, 0x43, 0x00, ...new Array<number>(64).fill(16)];
+  const sof2 = [
+    0xff, 0xc2, 0x00, 0x0b, 0x08,
+    (height >> 8) & 0xff, height & 0xff,
+    (width >> 8) & 0xff, width & 0xff,
+    0x01, 0x01, 0x11, 0x00,
+  ];
+  const dhtDc = [0xff, 0xc4, 0x00, 0x14, 0x00, 0x01, ...new Array<number>(15).fill(0), 0x00];
+  const dhtAc = [0xff, 0xc4, 0x00, 0x14, 0x10, 0x01, ...new Array<number>(15).fill(0), 0x00];
+  const sosDc = [0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, ...scanBytes];
+  const sosAc = [0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x01, 0x3f, 0x00, ...scanBytes];
+  return new Uint8Array([0xff, 0xd8, ...dqt, ...sof2, ...dhtDc, ...dhtAc, ...sosDc, ...sosAc, 0xff, 0xd9]);
+}
+
+function createVp8xOnlyWebp(width: number, height: number): Uint8Array {
+  const payload = new Uint8Array(10);
+  const w = width - 1;
+  const h = height - 1;
+  payload[4] = w & 0xff;
+  payload[5] = (w >> 8) & 0xff;
+  payload[6] = (w >> 16) & 0xff;
+  payload[7] = h & 0xff;
+  payload[8] = (h >> 8) & 0xff;
+  payload[9] = (h >> 16) & 0xff;
+  const riffSize = 4 + 8 + payload.length;
+  const out = new Uint8Array(12 + 8 + payload.length);
+  const dv = new DataView(out.buffer);
+  out.set([0x52, 0x49, 0x46, 0x46], 0);
+  dv.setUint32(4, riffSize, true);
+  out.set([0x57, 0x45, 0x42, 0x50], 8);
+  out.set([0x56, 0x50, 0x38, 0x58], 12);
+  dv.setUint32(16, payload.length, true);
+  out.set(payload, 20);
+  return out;
+}
+
+function createEmptySubblockGif(width: number, height: number): Uint8Array {
+  // GIF89a image descriptor + LZW min code followed immediately by zero-length terminator and trailer.
   return new Uint8Array([
-    0x52, 0x49, 0x46, 0x46, // RIFF
-    0x1a, 0x00, 0x00, 0x00, // file size - 8
-    0x57, 0x45, 0x42, 0x50, // WEBP
-    0x56, 0x50, 0x38, 0x4c, // VP8L
-    0x0d, 0x00, 0x00, 0x00, // chunk size
-    0x2f, // VP8L signature
-    bits & 0xff, (bits >> 8) & 0xff, (bits >> 16) & 0xff, (bits >> 24) & 0xff,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x47, 0x49, 0x46, 0x38, 0x39, 0x61,
+    width & 0xff, (width >> 8) & 0xff,
+    height & 0xff, (height >> 8) & 0xff,
+    0x80, 0x00, 0x00,
+    0xff, 0x00, 0x00,
+    0x00, 0x00, 0xff,
+    0x2c, 0x00, 0x00, 0x00, 0x00,
+    width & 0xff, (width >> 8) & 0xff,
+    height & 0xff, (height >> 8) & 0xff,
+    0x00,
+    0x02,
+    0x00,
+    0x3b,
+  ]);
+}
+
+function createCorruptJpegHeader(width: number, height: number): Uint8Array {
+  // SOI + plausible SOF0 frame header with no scan data / EOI.
+  return new Uint8Array([
+    0xff, 0xd8,
+    0xff, 0xc0, 0x00, 0x0b, 0x08,
+    (height >> 8) & 0xff, height & 0xff,
+    (width >> 8) & 0xff, width & 0xff,
+    0x01, 0x01, 0x11, 0x00,
+  ]);
+}
+
+function createCorruptGifHeader(width: number, height: number): Uint8Array {
+  // GIF89a + logical screen descriptor claiming a global color table that is missing.
+  return new Uint8Array([
+    0x47, 0x49, 0x46, 0x38, 0x39, 0x61,
+    width & 0xff, (width >> 8) & 0xff,
+    height & 0xff, (height >> 8) & 0xff,
+    0x80, 0x00, 0x00,
   ]);
 }
 
@@ -875,9 +1026,13 @@ async function main() {
         { id: "r_nul", name: "read", args: { path: "nul.bin" } },
         { id: "r_utf8", name: "read", args: { path: "bad.bin" } },
       ]);
-      assert(/binary/i.test(r.toolTextById.get("r_nul") ?? ""), "NUL file not rejected as binary");
-      assert(/binary/i.test(r.toolTextById.get("r_utf8") ?? ""), "invalid UTF-8 file not rejected as binary");
-      return "binary & invalid UTF-8 rejected";
+      const nulOut = r.toolTextById.get("r_nul") ?? "";
+      const utf8Out = r.toolTextById.get("r_utf8") ?? "";
+      assert(!/binary/i.test(nulOut), `NUL file should decode as text, got: ${JSON.stringify(nulOut)}`);
+      assert(nulOut === "\u0001\u0002\u0000\u0003", `NUL text decode mismatch: ${JSON.stringify(nulOut)}`);
+      assert(!/binary/i.test(utf8Out), `invalid UTF-8 should decode as text, got: ${JSON.stringify(utf8Out)}`);
+      assert(utf8Out === "\uFFFD\uFFFD\uFFFD\uFFFD", `invalid UTF-8 replacement mismatch: ${JSON.stringify(utf8Out)}`);
+      return "non-image NUL & invalid UTF-8 decoded as text matching upstream Pi";
     });
 
     await runScenario("read.image_magic_and_bmp", async (env) => {
@@ -1845,19 +2000,22 @@ async function main() {
       return "corrupt PNG omitted cleanly with no image block";
     });
 
-    await runScenario("read.image_oversized_gif_omitted", async (env) => {
+    await runScenario("read.image_oversized_gif_resized", async (env) => {
       writeFileSync(join(env.cwd, "big.gif"), createMinimalGif89a(3000, 3000));
       const r = await runToolCalls(bin, env, mock, [{ id: "ri_bgif", name: "read", args: { path: "big.gif" } }], { mode: "json" });
       const out = r.toolTextById.get("ri_bgif") ?? "";
-      assert(out.includes("Read image file big.gif [image/gif]") && out.includes("[Image omitted:"), `unexpected oversized GIF output: ${out}`);
-      assert(countImageBlocks(r.allMessages) === 0, "oversized GIF must not emit any image block on wire");
-      const { event } = getToolEndDetails(r.jsonEvents, "ri_bgif");
-      const resultContent = (event.result as Record<string, unknown> | undefined)?.content;
       assert(
-        !Array.isArray(resultContent) || !resultContent.some((b) => b && typeof b === "object" && (b as Record<string, unknown>).type === "image"),
-        "oversized GIF tool_execution_end must not contain type=image block",
+        out.includes("Read image file big.gif [image/png]")
+          && out.includes("original 3000x3000, displayed at 2000x2000")
+          && out.includes("Multiply coordinates by 1.50"),
+        `unexpected oversized GIF output: ${out}`,
       );
-      return "oversized 3000x3000 GIF omitted cleanly with no image block";
+      assert(countImageBlocks(r.allMessages) === 1, "oversized GIF must emit resized image block on wire");
+      const pngPayloads = findImagePayloads(r.allMessages, "image/png");
+      assert(pngPayloads.length === 1, "oversized GIF must emit PNG image block on wire");
+      const raw = Buffer.from(pngPayloads[0], "base64");
+      assertPngMagic(raw, "resized big.gif");
+      return "oversized 3000x3000 GIF decoded and Lanczos3-resized to 2000x2000 PNG";
     });
 
     // =========================================================================
@@ -2345,6 +2503,635 @@ async function main() {
       const expected = [".dot", "a_file", "B_file", "c_file", "D_dir/", "self_loop/"];
       assert(JSON.stringify(lines) === JSON.stringify(expected), `ls sort/symlink mismatch: got ${JSON.stringify(lines)}, expected ${JSON.stringify(expected)}`);
       return "case-insensitive sort + self-loop trailing / exact";
+    });
+
+    // =========================================================================
+    // PARITY P2: READ/WRITE/EDIT/BASH/GREP/FIND/LS DEEP EDGE CASES (24 scenarios)
+    // =========================================================================
+
+    await runScenario("read.offset_zero_limit_zero_edges", async (env) => {
+      writeFileSync(join(env.cwd, "edge.txt"), "L1\nL2\nL3\nL4\nL5", "utf8");
+      const r = await runToolCalls(bin, env, mock, [
+        { id: "r_off0", name: "read", args: { path: "edge.txt", offset: 0 } },
+        { id: "r_lim0", name: "read", args: { path: "edge.txt", limit: 0 } },
+        { id: "r_last", name: "read", args: { path: "edge.txt", offset: 5, limit: 10 } },
+        { id: "r_beyond", name: "read", args: { path: "edge.txt", offset: 6 } },
+      ]);
+      assert(r.toolTextById.get("r_off0") === "L1\nL2\nL3\nL4\nL5", `offset=0 mismatch: ${JSON.stringify(r.toolTextById.get("r_off0"))}`);
+      assert(
+        r.toolTextById.get("r_lim0") === "\n\n[5 more lines in file. Use offset=1 to continue.]",
+        `limit=0 mismatch: ${JSON.stringify(r.toolTextById.get("r_lim0"))}`,
+      );
+      assert(r.toolTextById.get("r_last") === "L5", `last-line slice mismatch: ${JSON.stringify(r.toolTextById.get("r_last"))}`);
+      assert((r.toolTextById.get("r_beyond") ?? "").includes("Offset 6 is beyond end of file (5 lines total)"), `offset past EOF mismatch: ${r.toolTextById.get("r_beyond")}`);
+      return "offset=0, limit=0, exact last line, offset past EOF exact";
+    });
+
+    await runScenario("read.huge_line_offset_continuation", async (env) => {
+      writeFileSync(join(env.cwd, "huge.txt"), `${"A".repeat(60_000)}\nsecond line\nthird line`, "utf8");
+      const r = await runToolCalls(
+        bin,
+        env,
+        mock,
+        [
+          { id: "r_h1", name: "read", args: { path: "huge.txt", offset: 1, limit: 1 } },
+          { id: "r_h2", name: "read", args: { path: "huge.txt", offset: 2 } },
+        ],
+        { mode: "json" },
+      );
+      const h1 = r.toolTextById.get("r_h1") ?? "";
+      assert(h1.includes("Line 1 is 58.6KB, exceeds 50.0KB limit"), `huge line notice mismatch: ${h1}`);
+      assert(h1.includes("sed -n '1p' huge.txt | head -c 51200"), `sed guidance mismatch: ${h1}`);
+      const { details: h1Details } = getToolEndDetails(r.jsonEvents, "r_h1");
+      const h1Tr = h1Details?.truncation as Record<string, unknown> | undefined;
+      assert(h1Tr && h1Tr.firstLineExceedsLimit === true && h1Tr.totalLines === 1 && h1Tr.totalBytes === 60000, `huge line details mismatch: ${JSON.stringify(h1Tr)}`);
+      assert(r.toolTextById.get("r_h2") === "second line\nthird line", `offset past huge line mismatch: ${JSON.stringify(r.toolTextById.get("r_h2"))}`);
+      return "huge line notice + firstLineExceedsLimit details + offset=2 after huge line OK";
+    });
+
+    await runScenario("read.binary_nul_past_head_probe", async (env) => {
+      const lateNul = Buffer.concat([
+        Buffer.alloc(5000, 0x61),
+        Buffer.from([0x00]),
+        Buffer.from("tail", "utf8"),
+      ]);
+      writeFileSync(join(env.cwd, "late.bin"), lateNul);
+      const r = await runToolCalls(bin, env, mock, [{ id: "r_late", name: "read", args: { path: "late.bin" } }]);
+      const out = r.toolTextById.get("r_late") ?? "";
+      assert(!/binary/i.test(out), `late NUL file should decode as text: ${out}`);
+      assert(Buffer.byteLength(out, "utf8") === 5005, `late NUL decoded byte length mismatch: ${Buffer.byteLength(out, "utf8")}`);
+      assert(out.charCodeAt(5000) === 0, "late NUL was not preserved in decoded text");
+      assert(out.endsWith("tail"), `late NUL tail missing: ${JSON.stringify(out.slice(-16))}`);
+      return "late NUL past 4096-byte head probe decoded as text matching upstream Pi";
+    });
+
+    await runScenario("write.symlink_target_preserved", async (env) => {
+      const target = join(env.cwd, "real.txt");
+      const link = join(env.cwd, "alias.txt");
+      writeFileSync(target, "old-target\n", "utf8");
+      symlinkSync("real.txt", link);
+      const r = await runToolCalls(bin, env, mock, [
+        { id: "w_sym", name: "write", args: { path: "alias.txt", content: "new-via-link\n" } },
+      ]);
+      assert((r.toolTextById.get("w_sym") ?? "").includes("Successfully wrote"), `symlink write failed: ${r.toolTextById.get("w_sym")}`);
+      assert(readFileSync(target, "utf8") === "new-via-link\n", "symlink target content mismatch");
+      const st = lstatSync(link);
+      assert(st.isSymbolicLink(), "write replaced symlink with regular file");
+      assert(readlinkSync(link) === "real.txt", "symlink target changed");
+      return "write followed symlink, updated target, preserved link";
+    });
+
+    await runScenario("write.readonly_parent_eacces", async (env) => {
+      if (process.getuid?.() === 0) {
+        throw new SkipScenarioError("running as uid 0 (root bypasses 0555 EACCES)");
+      }
+      const dir = join(env.cwd, "ro_parent");
+      mkdirSync(dir);
+      chmodSync(dir, 0o555);
+      try {
+        const r = await runToolCalls(bin, env, mock, [
+          { id: "w_ro", name: "write", args: { path: "ro_parent/new.txt", content: "denied" } },
+        ]);
+        const out = r.toolTextById.get("w_ro") ?? "";
+        assert(out.includes("EACCES"), `expected EACCES for read-only parent: ${out}`);
+        assert(!existsSync(join(dir, "new.txt")), "file unexpectedly created in read-only dir");
+        return "read-only parent EACCES reported";
+      } finally {
+        chmodSync(dir, 0o755);
+      }
+    });
+
+    await runScenario("write.utf8_bom_crlf_exact_bytes", async (env) => {
+      const p = join(env.cwd, "bomcrlf.txt");
+      const content = "\uFEFFline1\r\ncafé 🚀 日本語\nline3\n";
+      const r = await runToolCalls(bin, env, mock, [
+        { id: "w_u1", name: "write", args: { path: "bomcrlf.txt", content } },
+        { id: "w_u2", name: "write", args: { path: "bomcrlf.txt", content: "plain ascii\n" } },
+      ]);
+      assert((r.toolTextById.get("w_u1") ?? "").includes("Successfully wrote"), "BOM/CRLF write failed");
+      assert((r.toolTextById.get("w_u2") ?? "").includes("Successfully wrote"), "overwrite ASCII failed");
+      assert(readFileSync(p).equals(Buffer.from("plain ascii\n", "utf8")), "overwrite did not replace UTF-8 bytes exactly");
+      // Separate file retains exact BOM/CRLF/multibyte bytes as written.
+      const p2 = join(env.cwd, "bomcrlf2.txt");
+      const r2 = await runToolCalls(bin, env, mock, [
+        { id: "w_u3", name: "write", args: { path: "bomcrlf2.txt", content } },
+      ]);
+      assert((r2.toolTextById.get("w_u3") ?? "").includes("Successfully wrote"), "BOM/CRLF second write failed");
+      assert(readFileSync(p2).equals(Buffer.from(content, "utf8")), "BOM/CRLF/UTF-8 bytes altered on write");
+      return "UTF-8 BOM/CRLF/multibyte exact bytes written and cleanly replaced";
+    });
+
+    await runScenario("edit.fuzzy_circled_digit_match", async (env) => {
+      const p = join(env.cwd, "circled.txt");
+      writeFileSync(p, "title \u2460\ncount \u2461\n", "utf8");
+      const r = await runToolCalls(bin, env, mock, [
+        { id: "e_circ", name: "edit", args: { path: "circled.txt", edits: [{ oldText: "title 1", newText: "title ONE" }] } },
+      ]);
+      assert((r.toolTextById.get("e_circ") ?? "").includes("Successfully replaced 1 block(s)"), `circled edit failed: ${r.toolTextById.get("e_circ")}`);
+      assert(readFileSync(p, "utf8") === "title ONE\ncount \u2461\n", `circled edit content mismatch: ${JSON.stringify(readFileSync(p, "utf8"))}`);
+      return "title ① matched by title 1 and untouched ② preserved";
+    });
+
+    await runScenario("edit.fuzzy_nfkc_superscript_fullwidth_nfd_chinese", async (env) => {
+      writeFileSync(join(env.cwd, "sup.txt"), "area 5m\u00B2\n", "utf8");
+      writeFileSync(join(env.cwd, "fw.txt"), "\uFF21\uFF22\uFF23\uFF11\uFF12\uFF13\ncafe\u0301\n", "utf8");
+      writeFileSync(join(env.cwd, "zh.txt"), "你好\uFF0C世界\n你好\uFF08世界\uFF09\n", "utf8");
+      const r = await runToolCalls(bin, env, mock, [
+        { id: "e_sup", name: "edit", args: { path: "sup.txt", edits: [{ oldText: "area 5m2", newText: "area 5m^2" }] } },
+        { id: "e_fw", name: "edit", args: { path: "fw.txt", edits: [{ oldText: "ABC123\ncafé", newText: "XYZ789\ncoffee" }] } },
+        { id: "e_zh", name: "edit", args: { path: "zh.txt", edits: [{ oldText: "你好,世界\n你好(世界)", newText: "你好，pi\n你好(pi)" }] } },
+      ]);
+      assert((r.toolTextById.get("e_sup") ?? "").includes("Successfully replaced"), `superscript edit failed: ${r.toolTextById.get("e_sup")}`);
+      assert(readFileSync(join(env.cwd, "sup.txt"), "utf8") === "area 5m^2\n", "superscript normalization mismatch");
+      assert((r.toolTextById.get("e_fw") ?? "").includes("Successfully replaced"), `fullwidth/NFD edit failed: ${r.toolTextById.get("e_fw")}`);
+      assert(readFileSync(join(env.cwd, "fw.txt"), "utf8") === "XYZ789\ncoffee\n", "fullwidth/NFD normalization mismatch");
+      assert((r.toolTextById.get("e_zh") ?? "").includes("Successfully replaced"), `Chinese punctuation edit failed: ${r.toolTextById.get("e_zh")}`);
+      assert(readFileSync(join(env.cwd, "zh.txt"), "utf8") === "你好，pi\n你好(pi)\n", "Chinese punctuation normalization mismatch");
+      return "superscript ², fullwidth ABC123, NFD café, Chinese fullwidth punctuation normalized";
+    });
+
+    await runScenario("edit.fuzzy_nfkc_duplicate_detection", async (env) => {
+      const c = join(env.cwd, "dupcirc.txt");
+      const s = join(env.cwd, "dupsup.txt");
+      writeFileSync(c, "title \u2460\ntitle 1\n", "utf8");
+      writeFileSync(s, "x\u00B2\nx2\n", "utf8");
+      const r = await runToolCalls(bin, env, mock, [
+        { id: "e_dc", name: "edit", args: { path: "dupcirc.txt", edits: [{ oldText: "title 1", newText: "X" }] } },
+        { id: "e_ds", name: "edit", args: { path: "dupsup.txt", edits: [{ oldText: "x2", newText: "Y" }] } },
+      ]);
+      assert((r.toolTextById.get("e_dc") ?? "").includes("Found 2 occurrences"), `circled duplicate not detected: ${r.toolTextById.get("e_dc")}`);
+      assert((r.toolTextById.get("e_ds") ?? "").includes("Found 2 occurrences"), `superscript duplicate not detected: ${r.toolTextById.get("e_ds")}`);
+      assert(readFileSync(c, "utf8") === "title \u2460\ntitle 1\n", "circled duplicate file mutated");
+      assert(readFileSync(s, "utf8") === "x\u00B2\nx2\n", "superscript duplicate file mutated");
+      return "NFKC-equivalent duplicates detected for circled and superscript forms";
+    });
+
+    await runScenario("edit.crlf_bom_out_of_order_multi", async (env) => {
+      const p = join(env.cwd, "crlfmulti.txt");
+      writeFileSync(p, "\uFEFFalpha\r\nbeta\r\ngamma\r\ndelta\r\n", "utf8");
+      const r = await runToolCalls(bin, env, mock, [
+        {
+          id: "e_crlf",
+          name: "edit",
+          args: {
+            path: "crlfmulti.txt",
+            edits: [
+              { oldText: "delta", newText: "D1\nD2" },
+              { oldText: "alpha", newText: "ALPHA" },
+              { oldText: "beta", newText: "BETA" },
+            ],
+          },
+        },
+      ]);
+      assert((r.toolTextById.get("e_crlf") ?? "").includes("Successfully replaced 3 block(s)"), `CRLF out-of-order edit failed: ${r.toolTextById.get("e_crlf")}`);
+      const bytes = readFileSync(p);
+      assert(bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf, "BOM lost in out-of-order multi edit");
+      assert(
+        bytes.toString("utf8") === "\uFEFFALPHA\r\nBETA\r\ngamma\r\nD1\r\nD2\r\n",
+        `CRLF out-of-order content mismatch: ${JSON.stringify(bytes.toString("utf8"))}`,
+      );
+      return "out-of-order multi-edit preserved BOM + CRLF and adapted inserted lines";
+    });
+
+    await runScenario("edit.overlap_out_of_order_atomic", async (env) => {
+      const p = join(env.cwd, "ovorder.txt");
+      const orig = "a\nb\nc\nd\n";
+      writeFileSync(p, orig, "utf8");
+      const r = await runToolCalls(bin, env, mock, [
+        {
+          id: "e_ovo",
+          name: "edit",
+          args: {
+            path: "ovorder.txt",
+            edits: [
+              { oldText: "c\nd\n", newText: "CD\n" },
+              { oldText: "b\nc\n", newText: "BC\n" },
+            ],
+          },
+        },
+      ]);
+      const out = r.toolTextById.get("e_ovo") ?? "";
+      assert(out.includes("overlap") && out.includes("edits[1]") && out.includes("edits[0]"), `out-of-order overlap error mismatch: ${out}`);
+      assert(readFileSync(p, "utf8") === orig, "file mutated on out-of-order overlap");
+      return "overlap detected regardless of input order and left file untouched";
+    });
+
+    await runScenario("edit.multi_edit_mixed_exact_fuzzy", async (env) => {
+      const p = join(env.cwd, "mixfuzzy.txt");
+      writeFileSync(p, "const a = 'exact';\nconsole.log(\u2018hi\u2019);\n", "utf8");
+      const r = await runToolCalls(bin, env, mock, [
+        {
+          id: "e_mix",
+          name: "edit",
+          args: {
+            path: "mixfuzzy.txt",
+            edits: [
+              { oldText: "const a = 'exact';", newText: "const a = 'changed';" },
+              { oldText: "console.log('hi');", newText: "console.log('bye');" },
+            ],
+          },
+        },
+      ]);
+      assert((r.toolTextById.get("e_mix") ?? "").includes("Successfully replaced 2 block(s)"), `mixed exact/fuzzy multi-edit failed: ${r.toolTextById.get("e_mix")}`);
+      assert(readFileSync(p, "utf8") === "const a = 'changed';\nconsole.log('bye');\n", `mixed exact/fuzzy content mismatch: ${JSON.stringify(readFileSync(p, "utf8"))}`);
+      return "multi-edit mixed exact + fuzzy matched both blocks in one call";
+    });
+
+    await runScenario("edit.parallel_same_file_aliases_no_lost_updates", async (env) => {
+      mkdirSync(join(env.cwd, "sub"));
+      const p = join(env.cwd, "shared.txt");
+      writeFileSync(p, Array.from({ length: 8 }, (_, i) => `slot-${i}=OLD`).join("\n") + "\n", "utf8");
+      const calls: ToolCallSpec[] = [];
+      for (let i = 0; i < 8; i++) {
+        const relPath = i % 2 === 0 ? "shared.txt" : "sub/../shared.txt";
+        calls.push({
+          id: `e_par_${i}`,
+          name: "edit",
+          args: { path: relPath, edits: [{ oldText: `slot-${i}=OLD`, newText: `slot-${i}=DONE` }] },
+        });
+      }
+      const r = await runToolCalls(bin, env, mock, calls);
+      for (let i = 0; i < 8; i++) {
+        assert((r.toolTextById.get(`e_par_${i}`) ?? "").includes("Successfully replaced 1 block(s)"), `edit ${i} failed: ${r.toolTextById.get(`e_par_${i}`)}`);
+      }
+      const after = readFileSync(p, "utf8");
+      for (let i = 0; i < 8; i++) {
+        assert(after.includes(`slot-${i}=DONE`), `lost update for slot-${i}: ${after}`);
+        assert(!after.includes(`slot-${i}=OLD`), `stale old value for slot-${i}: ${after}`);
+      }
+      return "8 same-file edit calls (direct + sub/../ alias) applied with zero lost updates";
+    });
+
+    await runScenario("write.parallel_same_file_aliases_serialized", async (env) => {
+      mkdirSync(join(env.cwd, "sub"));
+      const p = join(env.cwd, "wshared.txt");
+      const calls: ToolCallSpec[] = [];
+      for (let i = 0; i < 6; i++) {
+        const relPath = i % 2 === 0 ? "wshared.txt" : "sub/../wshared.txt";
+        calls.push({ id: `w_par_${i}`, name: "write", args: { path: relPath, content: `version-${i}\n` } });
+      }
+      const r = await runToolCalls(bin, env, mock, calls);
+      for (let i = 0; i < 6; i++) {
+        assert((r.toolTextById.get(`w_par_${i}`) ?? "").includes("Successfully wrote"), `write ${i} failed: ${r.toolTextById.get(`w_par_${i}`)}`);
+      }
+      const after = readFileSync(p, "utf8");
+      assert(/^version-[0-5]\n$/.test(after), `write calls interleaved/corrupted same file: ${JSON.stringify(after)}`);
+      return `6 same-file write calls serialized cleanly to ${JSON.stringify(after)}`;
+    });
+
+    await runScenario("edit_write.same_file_batch_combined", async (env) => {
+      const p = join(env.cwd, "combo.txt");
+      writeFileSync(p, "slot-0=OLD\nslot-1=OLD\n", "utf8");
+      const r = await runToolCalls(bin, env, mock, [
+        { id: "c_e0", name: "edit", args: { path: "combo.txt", edits: [{ oldText: "slot-0=OLD", newText: "slot-0=DONE" }] } },
+        { id: "c_w", name: "write", args: { path: "combo.txt", content: "slot-0=DONE\nslot-1=OLD\nslot-2=NEW\n" } },
+        { id: "c_e1", name: "edit", args: { path: "combo.txt", edits: [{ oldText: "slot-1=OLD", newText: "slot-1=DONE" }] } },
+        { id: "c_e2", name: "edit", args: { path: "combo.txt", edits: [{ oldText: "slot-2=NEW", newText: "slot-2=FINAL" }] } },
+      ]);
+      assert((r.toolTextById.get("c_e0") ?? "").includes("Successfully replaced"), "combo edit0 failed");
+      assert((r.toolTextById.get("c_w") ?? "").includes("Successfully wrote"), "combo write failed");
+      assert((r.toolTextById.get("c_e1") ?? "").includes("Successfully replaced"), "combo edit1 failed");
+      assert((r.toolTextById.get("c_e2") ?? "").includes("Successfully replaced"), "combo edit2 failed");
+      assert(readFileSync(p, "utf8") === "slot-0=DONE\nslot-1=DONE\nslot-2=FINAL\n", `combo final mismatch: ${JSON.stringify(readFileSync(p, "utf8"))}`);
+      return "mixed edit/write same-file batch produced deterministic serialized result";
+    });
+
+    await runScenario("bash.details_totalbytes_utf8_and_invalid", async (env) => {
+      const validCmd = "python3 -c \"import sys; sys.stdout.buffer.write((b'\\xf0\\x9f\\x98\\x80\\n') * 2500)\"";
+      const mixedCmd = "python3 -c \"import sys; sys.stdout.buffer.write((b'\\xe2\\x82\\xac\\xff\\n') * 2500)\"";
+      const r = await runToolCalls(
+        bin,
+        env,
+        mock,
+        [
+          { id: "b_tb_valid", name: "bash", args: { command: validCmd } },
+          { id: "b_tb_mixed", name: "bash", args: { command: mixedCmd } },
+        ],
+        { mode: "json", timeoutMs: 30_000 },
+      );
+      const vDet = getToolEndDetails(r.jsonEvents, "b_tb_valid").details;
+      const vTr = vDet?.truncation as Record<string, unknown> | undefined;
+      assert(vTr && vTr.totalLines === 2500 && vTr.totalBytes === 12500, `multibyte UTF-8 totalBytes mismatch: ${JSON.stringify(vTr)}`);
+      const fpV = vDet?.fullOutputPath;
+      assert(typeof fpV === "string" && existsSync(fpV), `multibyte spill missing: ${String(fpV)}`);
+      spillFilesToClean.add(fpV);
+      const mDet = getToolEndDetails(r.jsonEvents, "b_tb_mixed").details;
+      const mTr = mDet?.truncation as Record<string, unknown> | undefined;
+      assert(mTr && mTr.totalLines === 2500 && mTr.totalBytes === 17500, `mixed invalid UTF-8 totalBytes mismatch (expected 2500*7=17500): ${JSON.stringify(mTr)}`);
+      const fpM = mDet?.fullOutputPath;
+      assert(typeof fpM === "string" && existsSync(fpM), `mixed invalid spill missing: ${String(fpM)}`);
+      spillFilesToClean.add(fpM);
+      assert((r.toolTextById.get("b_tb_mixed") ?? "").includes("Showing lines 501-2500 of 2500"), `mixed output notice mismatch: ${r.toolTextById.get("b_tb_mixed")}`);
+      return "bash details.totalBytes uses decoded UTF-8 bytes (emoji 12500, invalid-expanded 17500)";
+    });
+
+    await runScenario("bash.details_invalid_utf8_expansion_bytecap", async (env) => {
+      const cmd = "python3 -c \"import sys; sys.stdout.buffer.write(bytes([0xff]) * 40000)\"";
+      const r = await runToolCalls(
+        bin,
+        env,
+        mock,
+        [{ id: "b_expand", name: "bash", args: { command: cmd } }],
+        { mode: "json", timeoutMs: 30_000 },
+      );
+      const { details } = getToolEndDetails(r.jsonEvents, "b_expand");
+      const tr = details?.truncation as Record<string, unknown> | undefined;
+      assert(tr && tr.truncated === true && tr.truncatedBy === "bytes", `expected byte truncation from decoded expansion: ${JSON.stringify(tr)}`);
+      assert(tr.totalBytes === 120000 && tr.totalLines === 1, `decoded expansion totals mismatch: ${JSON.stringify(tr)}`);
+      assert(tr.lastLinePartial === true, `expected partial last line: ${JSON.stringify(tr)}`);
+      const fp = details?.fullOutputPath;
+      assert(typeof fp === "string" && existsSync(fp), `expansion spill missing: ${String(fp)}`);
+      spillFilesToClean.add(fp);
+      const out = r.toolTextById.get("b_expand") ?? "";
+      assert(out.includes("Showing last 50.0KB of line 1."), `expansion notice mismatch: ${out.slice(-160)}`);
+      return "raw 40KB invalid bytes -> 120KB decoded totalBytes triggers byte-cap spill";
+    });
+
+    await runScenario("grep.regex_brace_quantifiers", async (env) => {
+      writeFileSync(
+        join(env.cwd, "q.txt"),
+        ["aa", "aaa", "aaaa", "a", "b", "bb", "bbb", "c", "ccc", "cccc", "abab", "ababab"].join("\n"),
+        "utf8",
+      );
+      const r = await runToolCalls(
+        bin,
+        env,
+        mock,
+        [
+          { id: "g_brace_lazy", name: "grep", args: { pattern: "^a{2,3}?$", path: "q.txt" } },
+          { id: "g_brace_exact", name: "grep", args: { pattern: "^b{2}$", path: "q.txt" } },
+          { id: "g_brace_open", name: "grep", args: { pattern: "^c{2,}$", path: "q.txt" } },
+          { id: "g_brace_group", name: "grep", args: { pattern: "^(ab){2,3}?$", path: "q.txt" } },
+        ],
+        { mode: "json" },
+      );
+      assert(
+        r.toolTextById.get("g_brace_lazy") === "q.txt:1: aa\nq.txt:2: aaa",
+        `a{2,3}? mismatch: ${JSON.stringify(r.toolTextById.get("g_brace_lazy"))}`,
+      );
+      assert(r.toolTextById.get("g_brace_exact") === "q.txt:6: bb", `b{2} mismatch: ${JSON.stringify(r.toolTextById.get("g_brace_exact"))}`);
+      assert(
+        r.toolTextById.get("g_brace_open") === "q.txt:9: ccc\nq.txt:10: cccc",
+        `c{2,} mismatch: ${JSON.stringify(r.toolTextById.get("g_brace_open"))}`,
+      );
+      assert(
+        r.toolTextById.get("g_brace_group") === "q.txt:11: abab\nq.txt:12: ababab",
+        `(ab){2,3}? mismatch: ${JSON.stringify(r.toolTextById.get("g_brace_group"))}`,
+      );
+      return "brace quantifiers {2,3}?, {2}, {2,} and grouped {2,3}? match/exclude correctly";
+    });
+
+    await runScenario("grep.regex_hex_escape_valid_and_invalid", async (env) => {
+      writeFileSync(join(env.cwd, "hex.txt"), "A is 0x41\nB is 0x42\n", "utf8");
+      const r = await runToolCalls(
+        bin,
+        env,
+        mock,
+        [
+          { id: "g_hex41", name: "grep", args: { pattern: "\\x41", path: "hex.txt" } },
+          { id: "g_hex42", name: "grep", args: { pattern: "\\x42", path: "hex.txt" } },
+          { id: "g_hex_bare", name: "grep", args: { pattern: "\\x", path: "hex.txt" } },
+          { id: "g_hex_short", name: "grep", args: { pattern: "\\x4", path: "hex.txt" } },
+          { id: "g_hex_bad", name: "grep", args: { pattern: "\\x4G", path: "hex.txt" } },
+        ],
+        { mode: "json" },
+      );
+      assert(r.toolTextById.get("g_hex41") === "hex.txt:1: A is 0x41", `\\x41 mismatch: ${JSON.stringify(r.toolTextById.get("g_hex41"))}`);
+      assert(r.toolTextById.get("g_hex42") === "hex.txt:2: B is 0x42", `\\x42 mismatch: ${JSON.stringify(r.toolTextById.get("g_hex42"))}`);
+      for (const id of ["g_hex_bare", "g_hex_short", "g_hex_bad"]) {
+        const { event } = getToolEndDetails(r.jsonEvents, id);
+        assert(event.isError === true, `${id}: expected isError=true`);
+        assert((r.toolTextById.get(id) ?? "").includes("regex parse error"), `${id}: missing regex parse error: ${r.toolTextById.get(id)}`);
+      }
+      return "\\x41/\\x42 match hex bytes; bare \\x, \\x4, \\x4G rejected";
+    });
+
+    await runScenario("read.image_corrupt_png_plausible_header_omitted", async (env) => {
+      writeFileSync(join(env.cwd, "header-only.png"), createHeaderOnlyPng(10, 10));
+      const r = await runToolCalls(bin, env, mock, [{ id: "ri_hp", name: "read", args: { path: "header-only.png" } }], { mode: "json" });
+      const out = r.toolTextById.get("ri_hp") ?? "";
+      assert(out.includes("Read image file header-only.png [image/png]") && out.includes("[Image omitted:"), `corrupt header PNG not omitted: ${out}`);
+      assert(countImageBlocks(r.allMessages) === 0, "header-only PNG emitted image block on wire");
+      const { event } = getToolEndDetails(r.jsonEvents, "ri_hp");
+      const resultContent = (event.result as Record<string, unknown> | undefined)?.content;
+      assert(
+        !Array.isArray(resultContent) || !resultContent.some((b) => b && typeof b === "object" && (b as Record<string, unknown>).type === "image"),
+        "corrupt header PNG tool_execution_end contained image block",
+      );
+      return "plausible-header corrupt PNG rejected before fast path";
+    });
+
+    await runScenario("read.image_corrupt_jpeg_plausible_header_omitted", async (env) => {
+      writeFileSync(join(env.cwd, "header-only.jpg"), createCorruptJpegHeader(10, 10));
+      const r = await runToolCalls(bin, env, mock, [{ id: "ri_hj", name: "read", args: { path: "header-only.jpg" } }], { mode: "json" });
+      const out = r.toolTextById.get("ri_hj") ?? "";
+      assert(out.includes("Read image file header-only.jpg [image/jpeg]") && out.includes("[Image omitted:"), `corrupt header JPEG not omitted: ${out}`);
+      assert(countImageBlocks(r.allMessages) === 0, "header-only JPEG emitted image block on wire");
+      const { event } = getToolEndDetails(r.jsonEvents, "ri_hj");
+      const resultContent = (event.result as Record<string, unknown> | undefined)?.content;
+      assert(
+        !Array.isArray(resultContent) || !resultContent.some((b) => b && typeof b === "object" && (b as Record<string, unknown>).type === "image"),
+        "corrupt header JPEG tool_execution_end contained image block",
+      );
+      return "plausible-header corrupt JPEG rejected before fast path";
+    });
+
+    await runScenario("read.image_corrupt_gif_and_webp_plausible_headers_omitted", async (env) => {
+      writeFileSync(join(env.cwd, "header-only.gif"), createCorruptGifHeader(10, 10));
+      const truncatedWebp = createMinimalWebpVp8l(4, 3).slice(0, 25);
+      writeFileSync(join(env.cwd, "truncated.webp"), truncatedWebp);
+      const r = await runToolCalls(
+        bin,
+        env,
+        mock,
+        [
+          { id: "ri_hg", name: "read", args: { path: "header-only.gif" } },
+          { id: "ri_hw", name: "read", args: { path: "truncated.webp" } },
+        ],
+        { mode: "json" },
+      );
+      const gifOut = r.toolTextById.get("ri_hg") ?? "";
+      const webpOut = r.toolTextById.get("ri_hw") ?? "";
+      assert(gifOut.includes("Read image file header-only.gif [image/gif]") && gifOut.includes("[Image omitted:"), `corrupt GIF not omitted: ${gifOut}`);
+      assert(webpOut.includes("Read image file truncated.webp [image/webp]") && webpOut.includes("[Image omitted:"), `corrupt WebP not omitted: ${webpOut}`);
+      assert(countImageBlocks(r.allMessages) === 0, "corrupt GIF/WebP emitted image block on wire");
+      for (const id of ["ri_hg", "ri_hw"]) {
+        const { event } = getToolEndDetails(r.jsonEvents, id);
+        const resultContent = (event.result as Record<string, unknown> | undefined)?.content;
+        assert(
+          !Array.isArray(resultContent) || !resultContent.some((b) => b && typeof b === "object" && (b as Record<string, unknown>).type === "image"),
+          `${id}: corrupt image tool_execution_end contained image block`,
+        );
+      }
+      return "plausible-header corrupt GIF and truncated WebP rejected before fast path";
+    });
+
+    await runScenario("find.gitignore_negation_deep_hidden_and_limit_details", async (env) => {
+      mkdirSync(join(env.cwd, "deep/sub"), { recursive: true });
+      writeFileSync(join(env.cwd, ".gitignore"), "*.txt\n", "utf8");
+      writeFileSync(join(env.cwd, "deep/sub/.gitignore"), "!important.txt\n!.hidden.txt\n", "utf8");
+      writeFileSync(join(env.cwd, "deep/sub/important.txt"), "", "utf8");
+      writeFileSync(join(env.cwd, "deep/sub/drop.txt"), "", "utf8");
+      writeFileSync(join(env.cwd, "deep/sub/.hidden.txt"), "", "utf8");
+      writeFileSync(join(env.cwd, "deep/sub/.hidden"), "", "utf8");
+      const r = await runToolCalls(
+        bin,
+        env,
+        mock,
+        [
+          { id: "f_neg", name: "find", args: { pattern: "*.txt" } },
+          { id: "f_hid", name: "find", args: { pattern: "**/.hidden" } },
+          { id: "f_lim", name: "find", args: { pattern: "*.txt", limit: 1 } },
+        ],
+        { mode: "json" },
+      );
+      const negLines = (r.toolTextById.get("f_neg") ?? "").split("\n").filter((l) => l.length > 0).sort();
+      assert(
+        JSON.stringify(negLines) === JSON.stringify(["deep/sub/.hidden.txt", "deep/sub/important.txt"]),
+        `deep negation mismatch: ${JSON.stringify(negLines)}`,
+      );
+      assert(r.toolTextById.get("f_hid") === "deep/sub/.hidden", `hidden dotfile find mismatch: ${JSON.stringify(r.toolTextById.get("f_hid"))}`);
+      const limDet = getToolEndDetails(r.jsonEvents, "f_lim").details;
+      assert(limDet?.resultLimitReached === 1, `find limit details mismatch: ${JSON.stringify(limDet)}`);
+      return "deep nested .gitignore negation re-included files + hidden dotfile found + limit metadata verified";
+    });
+
+    await runScenario("ls.hidden_dotfiles_entry_limit_details", async (env) => {
+      const dir = join(env.cwd, "ldot");
+      mkdirSync(dir);
+      writeFileSync(join(dir, ".alpha"), "", "utf8");
+      writeFileSync(join(dir, ".hidden"), "", "utf8");
+      mkdirSync(join(dir, "adir"));
+      writeFileSync(join(dir, "Beta.txt"), "", "utf8");
+      const r = await runToolCalls(
+        bin,
+        env,
+        mock,
+        [
+          { id: "l_dot_lim", name: "ls", args: { path: "ldot", limit: 2 } },
+          { id: "l_dot_all", name: "ls", args: { path: "ldot", limit: 4 } },
+        ],
+        { mode: "json" },
+      );
+      assert(
+        r.toolTextById.get("l_dot_lim") === ".alpha\n.hidden\n\n[2 entries limit reached. Use limit=4 for more]",
+        `ls hidden+limit mismatch: ${JSON.stringify(r.toolTextById.get("l_dot_lim"))}`,
+      );
+      assert(
+        r.toolTextById.get("l_dot_all") === ".alpha\n.hidden\nadir/\nBeta.txt",
+        `ls hidden sort mismatch: ${JSON.stringify(r.toolTextById.get("l_dot_all"))}`,
+      );
+      const limDet = getToolEndDetails(r.jsonEvents, "l_dot_lim").details;
+      assert(limDet?.entryLimitReached === 2 && !limDet?.truncation, `ls hidden limit details mismatch: ${JSON.stringify(limDet)}`);
+      const allDet = getToolEndDetails(r.jsonEvents, "l_dot_all").details;
+      assert(!allDet || allDet.entryLimitReached === undefined, `ls exact limit unexpectedly reported metadata: ${JSON.stringify(allDet)}`);
+      return "ls dotfiles sorted first, directory slash, entryLimitReached=2 metadata exact";
+    });
+
+    await runScenario("grep.regex_redos_quantifier_zero_width_class_hex_reversed_brace", async (env) => {
+      writeFileSync(join(env.cwd, "redos.txt"), `${"a".repeat(24)}b`, "utf8");
+      writeFileSync(join(env.cwd, "q65.txt"), "a".repeat(65), "utf8");
+      writeFileSync(join(env.cwd, "zw.txt"), "a\n", "utf8");
+      writeFileSync(join(env.cwd, "cls.txt"), "A\nx\n4\n1\n", "utf8");
+      const redosPattern = `^${"a{0,1}".repeat(24)}$`;
+      const r = await runToolCalls(
+        bin,
+        env,
+        mock,
+        [
+          { id: "g_rd", name: "grep", args: { pattern: redosPattern, path: "redos.txt" } },
+          { id: "g_65", name: "grep", args: { pattern: "^(a){65,}$", path: "q65.txt" } },
+          { id: "g_zw", name: "grep", args: { pattern: "^(a?){2}$", path: "zw.txt" } },
+          { id: "g_cls", name: "grep", args: { pattern: "[\\x41]", path: "cls.txt" } },
+          { id: "g_rev", name: "grep", args: { pattern: "a{2,1}", path: "cls.txt" } },
+        ],
+        { mode: "json" },
+      );
+      assert(r.toolTextById.get("g_rd") === "No matches found", `ReDoS pattern mismatch: ${JSON.stringify(r.toolTextById.get("g_rd"))}`);
+      assert((r.toolTextById.get("g_65") ?? "").startsWith("q65.txt:1: aaaaaaaaaa"), `65+ group quantifier mismatch: ${JSON.stringify(r.toolTextById.get("g_65"))}`);
+      assert(r.toolTextById.get("g_zw") === "zw.txt:1: a", `zero-width group mismatch: ${JSON.stringify(r.toolTextById.get("g_zw"))}`);
+      assert(r.toolTextById.get("g_cls") === "cls.txt:1: A", `class hex escape mismatch: ${JSON.stringify(r.toolTextById.get("g_cls"))}`);
+      const revEvent = getToolEndDetails(r.jsonEvents, "g_rev").event;
+      assert(revEvent.isError === true, "reversed brace range must error");
+      assert((r.toolTextById.get("g_rev") ?? "").includes("regex parse error"), `reversed brace parse error missing: ${r.toolTextById.get("g_rev")}`);
+      return "ReDoS bounded + 65+ group + zero-width group + [\\x41] + a{2,1} rejection";
+    });
+
+    await runScenario("edit.fuzzy_nfkc_subscript_duplicate", async (env) => {
+      writeFileSync(join(env.cwd, "dup.txt"), "H\u2093\nHx\n", "utf8");
+      const r1 = await runToolCalls(bin, env, mock, [
+        { id: "e_sub_dup", name: "edit", args: { path: "dup.txt", edits: [{ oldText: "Hx", newText: "Z" }] } },
+      ]);
+      assert(/Found 2 occurrences/.test(r1.toolTextById.get("e_sub_dup") ?? ""), `subscript duplicate not detected: ${r1.toolTextById.get("e_sub_dup")}`);
+
+      writeFileSync(join(env.cwd, "one.txt"), "H\u2093\n", "utf8");
+      const r2 = await runToolCalls(bin, env, mock, [
+        { id: "e_sub_one", name: "edit", args: { path: "one.txt", edits: [{ oldText: "Hx", newText: "Z" }] } },
+      ]);
+      assert((r2.toolTextById.get("e_sub_one") ?? "").includes("Successfully replaced"), `subscript edit failed: ${r2.toolTextById.get("e_sub_one")}`);
+      assert(readFileSync(join(env.cwd, "one.txt"), "utf8") === "Z\n", "subscript edit content mismatch");
+      return "Hₓ normalizes to Hx: duplicate detection + single edit OK";
+    });
+
+    await runScenario("bash.utf8_maximal_subpart_boundary", async (env) => {
+      const command = "head -c 51196 /dev/zero | tr '\\0' 'a'; printf '\\342\\202'";
+      const r = await runToolCalls(bin, env, mock, [
+        { id: "b_u8", name: "bash", args: { command } },
+      ]);
+      const out = r.toolTextById.get("b_u8") ?? "";
+      assert(!out.includes("Full output"), `unexpected spill notice: ${out.slice(-200)}`);
+      assert(!out.includes("limit)"), `unexpected truncation notice: ${out.slice(-200)}`);
+      assert(out.length === 51197, `decoded string length mismatch: ${out.length}`);
+      assert(Buffer.byteLength(out, "utf8") === 51199, `decoded byte length mismatch: ${Buffer.byteLength(out, "utf8")}`);
+      assert(out.endsWith("\uFFFD"), "incomplete E2 82 should decode to one U+FFFD at EOF");
+      return "51196 ASCII + incomplete E2 82 => 51199 decoded bytes with no spill/truncation";
+    });
+
+    await runScenario("read.image_adam7_png_and_progressive_jpeg_accepted", async (env) => {
+      const adam7 = Buffer.from(createAdam7Png(1, 1));
+      const progressive = Buffer.from(createMinimalProgressiveJpeg(10, 10));
+      writeFileSync(join(env.cwd, "adam7.png"), adam7);
+      writeFileSync(join(env.cwd, "progressive.jpg"), progressive);
+      const r = await runToolCalls(
+        bin,
+        env,
+        mock,
+        [
+          { id: "ri_adam7", name: "read", args: { path: "adam7.png" } },
+          { id: "ri_prog", name: "read", args: { path: "progressive.jpg" } },
+        ],
+        { mode: "json" },
+      );
+      const pngOut = r.toolTextById.get("ri_adam7") ?? "";
+      const jpgOut = r.toolTextById.get("ri_prog") ?? "";
+      assert(pngOut.includes("Read image file adam7.png [image/png]") && !pngOut.includes("[Image omitted:"), `valid Adam7 PNG rejected: ${pngOut}`);
+      assert(jpgOut.includes("Read image file progressive.jpg [image/jpeg]") && !jpgOut.includes("[Image omitted:"), `valid progressive JPEG rejected: ${jpgOut}`);
+      const pngPayloads = findImagePayloads(r.allMessages, "image/png");
+      const jpgPayloads = findImagePayloads(r.allMessages, "image/jpeg");
+      assert(pngPayloads.length === 1 && Buffer.from(pngPayloads[0], "base64").equals(adam7), `Adam7 PNG payload mismatch: ${pngPayloads.length}`);
+      assert(jpgPayloads.length === 1 && Buffer.from(jpgPayloads[0], "base64").equals(progressive), `progressive JPEG payload mismatch: ${jpgPayloads.length}`);
+      return "valid Adam7 PNG + progressive SOF2 JPEG accepted untouched on fast path";
+    });
+
+    await runScenario("read.image_vp8x_only_webp_and_empty_subblock_gif_omitted", async (env) => {
+      writeFileSync(join(env.cwd, "vp8x-only.webp"), createVp8xOnlyWebp(10, 10));
+      writeFileSync(join(env.cwd, "empty-subblocks.gif"), createEmptySubblockGif(10, 10));
+      const r = await runToolCalls(
+        bin,
+        env,
+        mock,
+        [
+          { id: "ri_vp8x", name: "read", args: { path: "vp8x-only.webp" } },
+          { id: "ri_egif", name: "read", args: { path: "empty-subblocks.gif" } },
+        ],
+        { mode: "json" },
+      );
+      const webpOut = r.toolTextById.get("ri_vp8x") ?? "";
+      const gifOut = r.toolTextById.get("ri_egif") ?? "";
+      assert(webpOut.includes("Read image file vp8x-only.webp [image/webp]") && webpOut.includes("[Image omitted:"), `VP8X-only WebP not omitted: ${webpOut}`);
+      assert(gifOut.includes("Read image file empty-subblocks.gif [image/gif]") && gifOut.includes("[Image omitted:"), `empty-subblock GIF not omitted: ${gifOut}`);
+      assert(countImageBlocks(r.allMessages) === 0, "corrupt VP8X-only WebP / empty-subblock GIF emitted image block on wire");
+      return "VP8X-only WebP and zero-data-subblock GIF rejected";
     });
   } finally {
     mock.stop();
