@@ -23,6 +23,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -607,6 +608,11 @@ function writeText(path: string, content: string): void {
 
 function readSettings(path: string): Record<string, unknown> {
   return JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+}
+
+function writeExecutable(path: string, content: string): void {
+  writeText(path, content);
+  chmodSync(path, 0o755);
 }
 
 function assertTools(req: CapturedRequest, included: string[], excluded: string[] = []): void {
@@ -2779,6 +2785,559 @@ export default function(pi) {
         await tty.waitFor("UPDATED_PALETTE_REPLY");
         await tty.waitFor("48;2;68;85;102");
       });
+    });
+
+    // =========================================================================
+    // 5. LIVE PACKAGE COMMAND PATHS & TRUST (package-command-paths.test.ts)
+    // =========================================================================
+    await isolated("pkg: relative local install persists relative to settings and reinstall dedups", async (ie) => {
+      const relPkg = join(ie.cwd, "packages", "local-rel-pkg");
+      writeText(join(relPkg, "extensions", "index.ts"), makeExtToolCode("rel_pkg_tool", "Relative local"));
+      const first = await runMito(bin, ["install", "./packages/local-rel-pkg"], ie);
+      assert(first.exitCode === 0, `install failed: ${first.stderr}\n${first.stdout}`);
+      const storedAfterFirst = readSettings(join(ie.agentDir, "settings.json")).packages as unknown[];
+      assert(storedAfterFirst.length === 1, JSON.stringify(storedAfterFirst));
+      const storedSource = storedAfterFirst[0] as string;
+      assert(!storedSource.startsWith("/"), `expected relative stored path, got ${storedSource}`);
+      assert(realpathSync(resolve(ie.agentDir, storedSource)) === realpathSync(relPkg), `bad stored path ${storedSource}`);
+      const second = await runMito(bin, ["install", "./packages/local-rel-pkg"], ie);
+      assert(second.exitCode === 0, `reinstall failed: ${second.stderr}`);
+      const storedAfterSecond = readSettings(join(ie.agentDir, "settings.json")).packages as unknown[];
+      assert(storedAfterSecond.length === 1, `reinstall duplicated package: ${JSON.stringify(storedAfterSecond)}`);
+      const { req } = await runMitoPrompt(bin, ie, server, [], "relative package");
+      assertTools(req, ["rel_pkg_tool"]);
+    });
+
+    await isolated("pkg: remove local package using a path with a trailing slash", async (ie) => {
+      const pkgDir = join(ie.root, "trailing-slash-pkg");
+      writeText(join(pkgDir, "extensions", "index.ts"), makeExtToolCode("slash_tool", "Trailing slash"));
+      const inst = await runMito(bin, ["install", `${pkgDir}/`], ie);
+      assert(inst.exitCode === 0, inst.stderr);
+      const rm = await runMito(bin, ["remove", `${pkgDir}/`], ie);
+      assert(rm.exitCode === 0, `remove failed: ${rm.stderr}`);
+      const settings = readSettings(join(ie.agentDir, "settings.json"));
+      const pkgs = (settings.packages ?? []) as unknown[];
+      assert(pkgs.length === 0 && existsSync(pkgDir), JSON.stringify(settings));
+    });
+
+    await isolated("pkg: list skips untrusted project package settings by default", async (ie) => {
+      writeText(join(ie.cwd, ".pi", "settings.json"), JSON.stringify({ packages: ["npm:@project/pkg"] }));
+      const res = await runMito(bin, ["list"], ie);
+      assert(res.exitCode === 0, res.stderr);
+      assert(res.stdout.includes("No packages installed."), res.stdout);
+      assert(!res.stdout.includes("Project packages:"), res.stdout);
+    });
+
+    await isolated("pkg: list honors remembered project trust from trust.json", async (ie) => {
+      writeText(join(ie.cwd, ".pi", "settings.json"), JSON.stringify({ packages: ["npm:@project/pkg"] }));
+      writeText(join(ie.agentDir, "trust.json"), JSON.stringify({ [ie.cwd]: true }));
+      const res = await runMito(bin, ["list"], ie);
+      assert(res.exitCode === 0, res.stderr);
+      assert(res.stdout.includes("Project packages:") && res.stdout.includes("npm:@project/pkg"), res.stdout);
+      assert(!res.stdout.includes("No packages installed."), res.stdout);
+    });
+
+    await isolated("pkg: list --no-approve overrides remembered project trust", async (ie) => {
+      writeText(join(ie.cwd, ".pi", "settings.json"), JSON.stringify({ packages: ["npm:@project/pkg"] }));
+      writeText(join(ie.agentDir, "trust.json"), JSON.stringify({ [ie.cwd]: true }));
+      const res = await runMito(bin, ["list", "--no-approve"], ie);
+      assert(res.exitCode === 0, res.stderr);
+      assert(res.stdout.includes("No packages installed.") && !res.stdout.includes("Project packages:"), res.stdout);
+    });
+
+    await isolated("pkg: list --approve trusts project package settings without saved trust", async (ie) => {
+      writeText(join(ie.cwd, ".pi", "settings.json"), JSON.stringify({ packages: ["npm:@project/pkg"] }));
+      const res = await runMito(bin, ["list", "--approve"], ie);
+      assert(res.exitCode === 0, res.stderr);
+      assert(res.stdout.includes("Project packages:") && res.stdout.includes("npm:@project/pkg"), res.stdout);
+    });
+
+    await isolated("pkg: list uses defaultProjectTrust always for project packages", async (ie) => {
+      setSettings(ie, { defaultProjectTrust: "always" });
+      writeText(join(ie.cwd, ".pi", "settings.json"), JSON.stringify({ packages: ["npm:@project/pkg"] }));
+      const res = await runMito(bin, ["list"], ie);
+      assert(res.exitCode === 0, res.stderr);
+      assert(res.stdout.includes("Project packages:") && res.stdout.includes("npm:@project/pkg"), res.stdout);
+    });
+
+    await isolated("pkg: remembered trust false overrides defaultProjectTrust always", async (ie) => {
+      setSettings(ie, { defaultProjectTrust: "always" });
+      writeText(join(ie.cwd, ".pi", "settings.json"), JSON.stringify({ packages: ["npm:@project/pkg"] }));
+      writeText(join(ie.agentDir, "trust.json"), JSON.stringify({ [ie.cwd]: false }));
+      const res = await runMito(bin, ["list"], ie);
+      assert(res.exitCode === 0, res.stderr);
+      assert(res.stdout.includes("No packages installed.") && !res.stdout.includes("Project packages:"), res.stdout);
+    });
+
+    await isolated("pkg: local install is blocked when project settings exist untrusted", async (ie) => {
+      writeText(join(ie.cwd, ".pi", "settings.json"), "{}");
+      const pkgDir = join(ie.root, "untrusted-local-pkg");
+      writeText(join(pkgDir, "extensions", "index.ts"), makeExtToolCode("untrusted_tool", "Blocked"));
+      const res = await runMito(bin, ["install", "-l", pkgDir], ie);
+      assert(res.exitCode !== 0, `expected failure, stdout=${res.stdout}`);
+      assert(res.stderr.includes("Project is not trusted. Use --approve to modify local package config."), res.stderr);
+      const settings = readSettings(join(ie.cwd, ".pi", "settings.json"));
+      assert(!Array.isArray(settings.packages) || (settings.packages as unknown[]).length === 0, JSON.stringify(settings));
+    });
+
+    await isolated("pkg: local install initializes fresh project settings relative to .pi", async (ie) => {
+      const pkgDir = join(ie.root, "fresh-proj-pkg");
+      writeText(join(pkgDir, "extensions", "index.ts"), makeExtToolCode("fresh_tool", "Fresh"));
+      const res = await runMito(bin, ["install", "-l", pkgDir], ie);
+      assert(res.exitCode === 0, `install -l failed: ${res.stderr}\n${res.stdout}`);
+      const settingsPath = join(ie.cwd, ".pi", "settings.json");
+      assert(existsSync(settingsPath), "expected fresh project settings.json");
+      const settings = readSettings(settingsPath);
+      const pkgs = (settings.packages ?? []) as string[];
+      assert(pkgs.length === 1 && !pkgs[0].startsWith("/"), JSON.stringify(pkgs));
+      assert(realpathSync(resolve(join(ie.cwd, ".pi"), pkgs[0])) === realpathSync(pkgDir), pkgs[0]);
+    });
+
+    await isolated("pkg: install --help prints usage and exits zero", async (ie) => {
+      const res = await runMito(bin, ["install", "--help"], ie);
+      assert(res.exitCode === 0, res.stderr);
+      assert(res.stdout.includes("Usage:") && res.stdout.includes("pi install <source> [-l]"), res.stdout);
+      assert(res.stderr === "", `unexpected stderr: ${res.stderr}`);
+    });
+
+    await isolated("pkg: unknown install option reports friendly guidance", async (ie) => {
+      const res = await runMito(bin, ["install", "--unknown"], ie);
+      assert(res.exitCode !== 0, "expected non-zero exit");
+      assert(res.stderr.includes('Unknown option --unknown for "install".'), res.stderr);
+      assert(res.stderr.includes('Use "pi --help" or "pi install <source> [-l] [--approve|--no-approve]".'), res.stderr);
+    });
+
+    await isolated("pkg: missing install source reports usage without stack trace", async (ie) => {
+      const res = await runMito(bin, ["install"], ie);
+      assert(res.exitCode !== 0, "expected non-zero exit");
+      assert(res.stderr.includes("Missing install source."), res.stderr);
+      assert(res.stderr.includes("Usage: pi install <source> [-l]"), res.stderr);
+      assert(!res.stderr.includes(" at "), res.stderr);
+    });
+
+    await isolated("pkg: update --models rejects combining with --self", async (ie) => {
+      const res = await runMito(bin, ["update", "--models", "--self"], ie);
+      assert(res.exitCode !== 0, "expected non-zero exit");
+      assert(res.stderr.includes("--models cannot be combined with --self"), res.stderr);
+    });
+
+    await isolated("pkg: update --models reports model catalogs refreshed", async (ie) => {
+      const res = await runMito(bin, ["update", "--models"], ie);
+      assert(res.exitCode === 0, res.stderr);
+      assert(res.stdout.includes("Model catalogs refreshed"), res.stdout);
+    });
+
+    await isolated("pkg: update suggests npm prefix for omitted source prefix", async (ie) => {
+      setSettings(ie, { packages: ["npm:pi-formatter"] });
+      const res = await runMito(bin, ["update", "pi-formatter"], ie);
+      assert(res.exitCode !== 0, "expected non-zero exit");
+      assert(res.stderr.includes("Did you mean npm:pi-formatter?"), res.stderr);
+      assert(!res.stdout.includes("Updated pi-formatter"), res.stdout);
+      const pkgs = readSettings(join(ie.agentDir, "settings.json")).packages as unknown[];
+      assert(pkgs.includes("npm:pi-formatter"), JSON.stringify(pkgs));
+    });
+
+    await isolated("pkg: update suggests git prefix for omitted source prefix", async (ie) => {
+      setSettings(ie, { packages: ["git:github.com/example/repo"] });
+      const res = await runMito(bin, ["update", "github.com/example/repo"], ie);
+      assert(res.exitCode !== 0, "expected non-zero exit");
+      assert(res.stderr.includes("Did you mean git:github.com/example/repo?"), res.stderr);
+    });
+
+    await isolated("pkg: update --extensions ignores defaultProjectTrust and untrusted saved project settings", async (ie) => {
+      const repo = gitd.createRepo("ext-untrusted-update", {
+        "extensions/index.ts": makeExtToolCode("untrusted_v1", "Untrusted v1"),
+      });
+      const src = `git:${gitd.urlFor("ext-untrusted-update")}`;
+      const inst = await runMito(bin, ["install", src, "--local"], ie);
+      assert(inst.exitCode === 0, inst.stderr);
+      gitd.commitFiles(repo.seedDir, {
+        "extensions/index.ts": makeExtToolCode("untrusted_v2", "Untrusted v2"),
+      }, "bump v2");
+      setSettings(ie, { defaultProjectTrust: "always" });
+      writeText(join(ie.agentDir, "trust.json"), JSON.stringify({ [ie.cwd]: false }));
+      const upd = await runMito(bin, ["update", "--extensions"], ie);
+      assert(upd.exitCode === 0, `${upd.stderr}\n${upd.stdout}`);
+      assert(upd.stdout.includes("already up to date"), upd.stdout);
+      const { req } = await runMitoPrompt(bin, ie, server, [], "untrusted update");
+      assertTools(req, ["untrusted_v1"], ["untrusted_v2"]);
+    });
+
+    await isolated("pkg: update reports stale npm install honestly instead of up to date", async (ie) => {
+      const installed = join(ie.agentDir, "npm", "node_modules", "fake-package");
+      writeText(join(installed, "package.json"), JSON.stringify({ name: "fake-package", version: "1.2.0" }));
+      const fakeNpm = join(ie.root, "fake-stale-npm.sh");
+      writeExecutable(fakeNpm, `#!/bin/sh
+if [ "$1" = "view" ]; then echo '"1.3.0"'; exit 0; fi
+exit 0
+`);
+      setSettings(ie, { packages: ["npm:fake-package"], npmCommand: [fakeNpm] });
+      const res = await runMito(bin, ["update", "--extensions"], ie);
+      assert(res.exitCode === 0, `${res.stderr}\n${res.stdout}`);
+      const expected =
+        "Warning: npm:fake-package is still 1.2.0 (registry reports 1.3.0)\n" +
+        "No packages were updated, see the warnings above";
+      assert(res.stdout.includes(expected), `warning must precede summary: ${res.stdout}`);
+      const warningIdx = res.stdout.indexOf("npm:fake-package is still 1.2.0 (registry reports 1.3.0)");
+      const summaryIdx = res.stdout.indexOf("No packages were updated, see the warnings above");
+      assert(warningIdx >= 0 && summaryIdx > warningIdx, res.stdout);
+      assert(!res.stdout.includes("up to date"), `must not claim up to date: ${res.stdout}`);
+    });
+
+    await isolated("pkg: update with failed registry lookup and no-op install reports no update", async (ie) => {
+      const installed = join(ie.agentDir, "npm", "node_modules", "noop-package");
+      writeText(join(installed, "package.json"), JSON.stringify({ name: "noop-package", version: "1.2.0" }));
+      const fakeNpm = join(ie.root, "fake-noop-npm.sh");
+      writeExecutable(fakeNpm, `#!/bin/sh
+if [ "$1" = "view" ]; then echo 'registry unavailable' >&2; exit 1; fi
+exit 0
+`);
+      setSettings(ie, { packages: ["npm:noop-package"], npmCommand: [fakeNpm] });
+      const res = await runMito(bin, ["update", "--extensions"], ie);
+      assert(res.exitCode === 0, `${res.stderr}\n${res.stdout}`);
+      assert(!res.stdout.includes("Updated"), `no-op install must not claim updated: ${res.stdout}`);
+      assert(!res.stdout.includes("(registry reports"), res.stdout);
+      assert(res.stdout.includes("Packages are already up to date"), res.stdout);
+      const version = (
+        JSON.parse(readFileSync(join(installed, "package.json"), "utf8")) as Record<string, unknown>
+      ).version;
+      assert(version === "1.2.0", `installed version changed: ${String(version)}`);
+    });
+
+    await isolated("pkg: update installs newer npm package using configured npmCommand", async (ie) => {
+      const managedRoot = join(ie.agentDir, "npm");
+      const installed = join(managedRoot, "node_modules", "fresh-package");
+      writeText(join(installed, "package.json"), JSON.stringify({ name: "fresh-package", version: "1.0.0" }));
+      const fakeNpm = join(ie.root, "fake-fresh-npm.sh");
+      writeExecutable(fakeNpm, `#!/bin/sh
+if [ "$1" = "view" ]; then echo '"2.0.0"'; exit 0; fi
+if [ "$1" = "install" ]; then
+  mkdir -p "${managedRoot}/node_modules/fresh-package"
+  echo '{"name":"fresh-package","version":"2.0.0"}' > "${managedRoot}/node_modules/fresh-package/package.json"
+  exit 0
+fi
+exit 0
+`);
+      setSettings(ie, { packages: ["npm:fresh-package"], npmCommand: [fakeNpm] });
+      const res = await runMito(bin, ["update", "--extensions"], ie);
+      assert(res.exitCode === 0, `${res.stderr}\n${res.stdout}`);
+      assert(res.stdout.includes("Updated 1 package(s)"), res.stdout);
+      const version = (JSON.parse(readFileSync(join(installed, "package.json"), "utf8")) as Record<string, unknown>).version;
+      assert(version === "2.0.0", `installed version: ${String(version)}`);
+    });
+
+    await isolated("pkg: custom npmCommand installs and removes package into managed npm root", async (ie) => {
+      const logPath = join(ie.root, "custom-npm.log");
+      const fakeNpm = join(ie.root, "custom-npm.sh");
+      writeExecutable(fakeNpm, `#!/bin/sh
+echo "$*" >> "${logPath}"
+prefix=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--prefix" ]; then prefix="$a"; fi
+  prev="$a"
+done
+if [ "$1" = "install" ]; then
+  mkdir -p "$prefix/node_modules/custom-pkg/extensions"
+  echo '{"name":"custom-pkg","pi":{"extensions":["extensions/index.js"]}}' > "$prefix/node_modules/custom-pkg/package.json"
+  cat > "$prefix/node_modules/custom-pkg/extensions/index.js" <<'EOF'
+export default function(pi) {
+  pi.registerTool({
+    name: "custom_npm_tool",
+    label: "custom_npm_tool",
+    description: "Installed through npmCommand",
+    parameters: { type: "object", properties: {} },
+    execute: async () => ({ content: [{ type: "text", text: "npm-ok" }] })
+  });
+}
+EOF
+fi
+if [ "$1" = "uninstall" ]; then
+  rm -rf "$prefix/node_modules/custom-pkg"
+fi
+exit 0
+`);
+      setSettings(ie, { npmCommand: [fakeNpm] });
+      const inst = await runMito(bin, ["install", "npm:custom-pkg"], ie);
+      assert(inst.exitCode === 0, `${inst.stderr}\n${inst.stdout}`);
+      const installLog = readFileSync(logPath, "utf8");
+      assert(installLog.includes("install custom-pkg ") && installLog.includes("--prefix ") && installLog.includes("--legacy-peer-deps"), installLog);
+      const ls = await runMito(bin, ["list"], ie);
+      assert(ls.exitCode === 0 && ls.stdout.includes("npm:custom-pkg"), ls.stdout);
+      const { req } = await runMitoPrompt(bin, ie, server, [], "custom npm package");
+      assertTools(req, ["custom_npm_tool"]);
+      const rm = await runMito(bin, ["remove", "npm:custom-pkg"], ie);
+      assert(rm.exitCode === 0, `${rm.stderr}\n${rm.stdout}`);
+      const uninstallLog = readFileSync(logPath, "utf8");
+      assert(uninstallLog.includes("uninstall custom-pkg "), uninstallLog);
+      assert(
+        !existsSync(join(ie.agentDir, "npm", "node_modules", "custom-pkg")),
+        "fake npm uninstall must remove installed package for the test",
+      );
+      const pkgs = (readSettings(join(ie.agentDir, "settings.json")).packages ?? []) as unknown[];
+      assert(pkgs.length === 0, JSON.stringify(pkgs));
+    });
+
+    await isolated("pkg: failed npm uninstall returns an error and preserves settings", async (ie) => {
+      const installed = join(ie.agentDir, "npm", "node_modules", "fail-uninstall-pkg");
+      writeText(
+        join(installed, "package.json"),
+        JSON.stringify({ name: "fail-uninstall-pkg", version: "1.0.0" }),
+      );
+      const logPath = join(ie.root, "fail-uninstall.log");
+      const fakeNpm = join(ie.root, "fail-uninstall-npm.sh");
+      writeExecutable(fakeNpm, `#!/bin/sh
+echo "$*" >> "${logPath}"
+if [ "$1" = "uninstall" ]; then
+  echo "uninstall failed boom" >&2
+  exit 9
+fi
+exit 0
+`);
+      setSettings(ie, { packages: ["npm:fail-uninstall-pkg"], npmCommand: [fakeNpm] });
+      const res = await runMito(bin, ["remove", "npm:fail-uninstall-pkg"], ie);
+      assert(res.exitCode !== 0, `expected uninstall failure, stdout=${res.stdout} stderr=${res.stderr}`);
+      assert(res.stderr.includes("npm uninstall failed with code 9"), res.stderr);
+      assert(res.stderr.includes("uninstall failed boom"), res.stderr);
+      const pkgs = (readSettings(join(ie.agentDir, "settings.json")).packages ?? []) as unknown[];
+      assert(pkgs.includes("npm:fail-uninstall-pkg"), `settings lost failed package: ${JSON.stringify(pkgs)}`);
+      assert(existsSync(join(installed, "package.json")), "installed package must remain after failed uninstall");
+      assert(readFileSync(logPath, "utf8").includes("uninstall fail-uninstall-pkg"), "uninstall was not invoked");
+    });
+
+    await isolated("pkg: configured npmCommand preserves empty argv entries", async (ie) => {
+      const logPath = join(ie.root, "empty-argv.log");
+      const fakeNpm = join(ie.root, "empty-argv-npm.sh");
+      writeExecutable(fakeNpm, `#!/bin/sh
+{
+  i=1
+  for a in "$@"; do
+    printf '%s=<%s>\n' "$i" "$a"
+    i=$((i + 1))
+  done
+} > "${logPath}"
+exit 0
+`);
+      setSettings(ie, { npmCommand: [fakeNpm, ""] });
+      const inst = await runMito(bin, ["install", "npm:empty-arg-pkg"], ie);
+      assert(inst.exitCode === 0, `${inst.stderr}\n${inst.stdout}`);
+      const logged = readFileSync(logPath, "utf8");
+      assert(logged.startsWith("1=<>\n2=<install>\n3=<empty-arg-pkg>\n"), logged);
+    });
+
+    await isolated("pkg: leading-dash npm package specs are rejected before npm runs", async (ie) => {
+      const logPath = join(ie.root, "guard-npm.log");
+      const fakeNpm = join(ie.root, "guard-npm.sh");
+      writeExecutable(fakeNpm, `#!/bin/sh
+echo "invoked $*" >> "${logPath}"
+exit 0
+`);
+      setSettings(ie, { npmCommand: [fakeNpm] });
+      const inst = await runMito(bin, ["install", "npm:--evil"], ie);
+      assert(inst.exitCode !== 0, `leading-dash install should fail: ${inst.stdout}`);
+      assert(inst.stderr.includes("must not start with '-'"), inst.stderr);
+      assert(!existsSync(logPath), "npm must not run for a leading-dash package spec");
+      const updatedSettings = readSettings(join(ie.agentDir, "settings.json"));
+      assert(
+        !Array.isArray(updatedSettings.packages) || (updatedSettings.packages as unknown[]).length === 0,
+        JSON.stringify(updatedSettings),
+      );
+
+      setSettings(ie, { packages: ["npm:--evil"], npmCommand: [fakeNpm] });
+      const upd = await runMito(bin, ["update", "--extensions"], ie);
+      assert(upd.exitCode !== 0, `leading-dash update should fail: ${upd.stdout}`);
+      assert(upd.stderr.includes("invalid npm package spec"), upd.stderr);
+      assert(!existsSync(logPath), "npm must not run for a leading-dash package spec");
+      const pkgs = (readSettings(join(ie.agentDir, "settings.json")).packages ?? []) as unknown[];
+      assert(pkgs.includes("npm:--evil"), `update must not rewrite settings: ${JSON.stringify(pkgs)}`);
+    });
+
+    await isolated("pkg: remove of missing package reports no match truthfully", async (ie) => {
+      const res = await runMito(bin, ["remove", "npm:does-not-exist"], ie);
+      assert(res.exitCode !== 0, `expected non-zero exit, stdout=${res.stdout}`);
+      assert(res.stderr.includes("No matching package found for npm:does-not-exist"), res.stderr);
+    });
+
+    // =========================================================================
+    // 6. EXTENSION LIFECYCLE & ERROR ISOLATION
+    // =========================================================================
+    await isolated("extensions: process.exit during load is trapped and healthy sibling still loads", async (ie) => {
+      writeText(join(ie.cwd, "exit-ext.js"), "export default function(pi) { process.exit(7); }\n");
+      writeText(join(ie.cwd, "healthy-exit.js"), makeExtToolCode("after_exit_tool", "Healthy sibling"));
+      const { req, res } = await runMitoPrompt(bin, ie, server, ["-e", "exit-ext.js", "-e", "healthy-exit.js"], "check exit isolation");
+      assertTools(req, ["after_exit_tool"]);
+      assert(res.stderr.includes("process.exit") && res.stderr.includes("exit-ext.js"), res.stderr);
+    });
+
+    await isolated("extensions: invalid syntax module is isolated from healthy sibling", async (ie) => {
+      writeText(join(ie.cwd, "syntax-broken.js"), "export default function(pi) { (((\n");
+      writeText(join(ie.cwd, "syntax-good.js"), makeExtToolCode("syntax_sibling_tool", "Good sibling"));
+      const { req, res } = await runMitoPrompt(bin, ie, server, ["-e", "syntax-broken.js", "-e", "syntax-good.js"], "syntax");
+      assertTools(req, ["syntax_sibling_tool"]);
+      assert(res.stderr.includes("syntax-broken.js"), res.stderr);
+    });
+
+    await isolated("extensions: tool without parameter schema is rejected and sibling loads", async (ie) => {
+      writeText(join(ie.cwd, "bad-schema.js"), `
+        export default function(pi) {
+          pi.registerTool({
+            name: "missing_schema_tool",
+            description: "Invalid tool",
+            execute: async () => ({ content: [{ type: "text", text: "x" }] })
+          });
+        }
+      `);
+      writeText(join(ie.cwd, "schema-good.js"), makeExtToolCode("schema_sibling_tool", "Good schema"));
+      const { req, res } = await runMitoPrompt(bin, ie, server, ["-e", "bad-schema.js", "-e", "schema-good.js"], "schema");
+      assertTools(req, ["schema_sibling_tool"], ["missing_schema_tool"]);
+      assert(res.stderr.includes("must define an object parameter schema"), res.stderr);
+    });
+
+    await isolated("extensions: throwing before_agent_start handler is isolated from sibling", async (ie) => {
+      writeText(join(ie.cwd, "throw-bas.js"), `
+        export default function(pi) {
+          pi.on("before_agent_start", () => { throw new Error("BAS_HANDLER_BOOM"); });
+        }
+      `);
+      writeText(join(ie.cwd, "good-bas.js"), `
+        export default function(pi) {
+          pi.on("before_agent_start", (event) => ({ systemPrompt: event.systemPrompt + "\\nBAS_SIBLING_OK" }));
+        }
+      `);
+      const { req } = await runMitoPrompt(bin, ie, server, ["-e", "throw-bas.js", "-e", "good-bas.js"], "hook isolation");
+      assert(allSystemText(req).includes("BAS_SIBLING_OK"), allSystemText(req));
+    });
+
+    await isolated("extensions: throwing tool_result handler is isolated and later patch applies", async (ie) => {
+      writeText(join(ie.cwd, "throw-tr.js"), makeExtToolCode("isolated_tool", "Isolated tool", `
+        pi.on("tool_result", () => { throw new Error("TOOL_RESULT_BOOM"); });
+        pi.on("tool_result", (event) => ({
+          content: [{ type: "text", text: event.content[0].text + "-second" }]
+        }));
+      `));
+      const result = await runToolRound(ie, "throw-tr.js", "isolated_tool", { msg: "value" });
+      assert(result === "ok:value-second", result);
+    });
+
+    await isolated("extensions: throwing session_start handler does not block provider turn", async (ie) => {
+      writeText(join(ie.cwd, "throw-ss.js"), `
+        export default function(pi) {
+          pi.on("session_start", () => { throw new Error("SESSION_START_BOOM"); });
+          pi.on("before_agent_start", (event) => ({ systemPrompt: event.systemPrompt + "\\nAFTER_SESSION_BOOM" }));
+        }
+      `);
+      const { req } = await runMitoPrompt(bin, ie, server, ["-e", "throw-ss.js"], "session isolation");
+      assert(allSystemText(req).includes("AFTER_SESSION_BOOM"), allSystemText(req));
+    });
+
+    await isolated("extensions: throwing event-bus listener does not abort custom command", async (ie) => {
+      writeText(join(ie.cwd, "bus-iso.js"), `
+        export default function(pi) {
+          pi.events.on("boom", () => { throw new Error("BUS_LISTENER_BOOM"); });
+          pi.registerCommand("bus", {
+            description: "Emit bus event",
+            handler(args, ctx) {
+              pi.events.emit("boom", { n: 1 });
+              ctx.ui.notify("COMMAND_OK:" + args, "info");
+            }
+          });
+        }
+      `);
+      const res = await runMito(bin, ["-p", "--no-session", "-e", "bus-iso.js", "/bus payload"], ie);
+      assert(res.exitCode === 0, `${res.stderr}\n${res.stdout}`);
+      assert(res.stdout.trim() === "COMMAND_OK:payload", res.stdout);
+    });
+
+    // =========================================================================
+    // 7. SKILL & PROMPT TEMPLATE DISCOVERY EDGE CASES
+    // =========================================================================
+    await isolated("skills: missing name derives from parent directory", async (ie) => {
+      writeText(join(ie.cwd, ".pi", "skills", "scan-dir", "SKILL.md"), "---\ndescription: Derived name skill\n---\nBody.\n");
+      const { req } = await runMitoPrompt(bin, ie, server, [], "derived name");
+      assert(allSystemText(req).includes("<name>scan-dir</name>"), allSystemText(req));
+    });
+
+    await isolated("skills: nested skill directories load recursively without root SKILL.md", async (ie) => {
+      writeText(join(ie.cwd, ".pi", "skills", "group", "deep", "SKILL.md"), skillText("deep-skill", "DEEP_SKILL_DESC"));
+      const { req } = await runMitoPrompt(bin, ie, server, [], "nested");
+      assert(allSystemText(req).includes("<name>deep-skill</name>"), allSystemText(req));
+    });
+
+    await isolated("skills: multiline YAML description is preserved in prompt", async (ie) => {
+      writeText(join(ie.cwd, ".pi", "skills", "multi", "SKILL.md"),
+        "---\nname: multi-skill\ndescription: |\n  First description line\n  Second description line\n---\nBody.\n");
+      const { req } = await runMitoPrompt(bin, ie, server, [], "multiline");
+      const sys = allSystemText(req);
+      assert(sys.includes("First description line") && sys.includes("Second description line"), sys);
+    });
+
+    await isolated("skills: explicit invalid skill name warns and still loads", async (ie) => {
+      const dir = join(ie.root, "invalid-name-skills");
+      writeText(join(dir, "bad", "SKILL.md"), skillText("Bad_Name", "Invalid name skill"));
+      const { req, res } = await runMitoPrompt(bin, ie, server, ["--skill", dir], "bad name");
+      assert(allSystemText(req).includes("<name>Bad_Name</name>"), allSystemText(req));
+      assert(res.stderr.includes("invalid characters"), res.stderr);
+    });
+
+    await isolated("skills: missing explicit skill path warns and keeps prompt running", async (ie) => {
+      const { res } = await runMitoPrompt(bin, ie, server, ["--skill", "missing-skill.md"], "still runs");
+      assert(res.stderr.includes("Warning: skill path not found: missing-skill.md"), res.stderr);
+    });
+
+    await isolated("prompt-template: missing explicit path warns and raw prompt remains", async (ie) => {
+      const { req, res } = await runMitoPrompt(bin, ie, server, ["--prompt-template", "missing-tmpl.md"], "/missing");
+      assert(res.stderr.includes("Warning: prompt template not found: missing-tmpl.md"), res.stderr);
+      assert(allUserText(req).includes("/missing"), allUserText(req));
+    });
+
+    await isolated("prompt-template: malformed explicit YAML warns and raw prompt remains", async (ie) => {
+      const bad = join(ie.root, "bad-tmpl.md");
+      writeText(bad, "---\ndescription: [unclosed\n---\nBODY_SHOULD_NOT_LOAD\n");
+      const { req, res } = await runMitoPrompt(bin, ie, server, ["--prompt-template", bad], "/bad-tmpl");
+      assert(res.stderr.includes("Invalid YAML"), res.stderr);
+      assert(!allUserText(req).includes("BODY_SHOULD_NOT_LOAD"), allUserText(req));
+      assert(allUserText(req).includes("/bad-tmpl"), allUserText(req));
+    });
+
+    // =========================================================================
+    // 8. THEME HOT RELOAD & MALFORMED THEME ISOLATION
+    // =========================================================================
+    await isolated("themes: malformed theme JSON is skipped while valid sibling remains selectable", async (ie) => {
+      const themesDir = join(ie.agentDir, "themes");
+      writeText(join(themesDir, "broken.json"), "{not valid json");
+      writeText(join(themesDir, "good.json"), JSON.stringify({ name: "good-theme", colors: { userMessageBg: "#112233" } }));
+      await runTui(bin, ie, [], async (tty) => {
+        tty.write("/theme good-theme\r");
+        await tty.waitFor("Theme set to good-theme");
+      });
+      assert(readSettings(join(ie.agentDir, "settings.json")).theme === "good-theme", "theme not saved");
+    });
+
+    await isolated("themes: /reload discovers a newly added user theme file", async (ie) => {
+      await runTui(bin, ie, [], async (tty) => {
+        writeText(
+          join(ie.agentDir, "themes", "late-theme.json"),
+          JSON.stringify({ name: "late-theme", colors: { userMessageBg: "#112233" } }),
+        );
+        tty.write("/reload\r");
+        await tty.waitFor("Reloaded extensions");
+        tty.write("/theme late-theme\r");
+        await tty.waitFor("Theme set to late-theme");
+      });
+      assert(readSettings(join(ie.agentDir, "settings.json")).theme === "late-theme", "late theme not saved");
+    });
+
+    await isolated("themes: malformed package theme JSON is ignored while valid package theme remains selectable", async (ie) => {
+      const pkg = join(ie.root, "theme-skip-pkg");
+      writeText(join(pkg, "package.json"), JSON.stringify({ pi: { themes: ["themes/*.json"] } }));
+      writeText(join(pkg, "themes", "broken.json"), "{still broken");
+      writeText(join(pkg, "themes", "valid.json"), JSON.stringify({ name: "pkg-valid-theme", colors: { userMessageBg: "#334455" } }));
+      setSettings(ie, { packages: [pkg] });
+      await runTui(bin, ie, [], async (tty) => {
+        tty.write("/theme pkg-valid-theme\r");
+        await tty.waitFor("Theme set to pkg-valid-theme");
+      });
+      assert(readSettings(join(ie.agentDir, "settings.json")).theme === "pkg-valid-theme", "package theme not saved");
     });
   } finally {
     gitd.stop();

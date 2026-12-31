@@ -8,6 +8,10 @@ pub const SUBAGENT_PER_TASK_OUTPUT_CAP: u64 = 51200u64
 pub const SUBAGENT_DEFAULT_MAX_LINES: u64 = 2000u64
 pub const SUBAGENT_DEFAULT_MAX_BYTES: u64 = 51200u64
 pub const SUBAGENT_TRUNCATION_NOTICE_RESERVE: u64 = 256u64
+pub const SUBAGENT_MAX_STDERR_BYTES: u64 = 262144u64
+pub const SUBAGENT_STDERR_DRAIN_MAX_READS_PER_TICK: u64 = 8u64
+pub const SUBAGENT_STDERR_DRAIN_MAX_BYTES_PER_TICK: u64 = 16384u64
+pub const SUBAGENT_PROMPT_TMP_PREFIX: str = "sub-"
 
 @derive(Eq, Show, Copy)
 pub enum SubagentScope {
@@ -392,9 +396,26 @@ pub fn parse_subagent_invocation(params_json: str) -> Result<SubagentInvocation,
     if ext_j_kind(cur) != .Object {
         return .Err(.InvalidArgument { detail: "Subagent parameters must be a JSON object" })
     }
-    let has_chain = ext_j_field(cur, "chain").is_some()
-    let has_tasks = ext_j_field(cur, "tasks").is_some()
-    let has_single = ext_j_field(cur, "agent").is_some() || ext_j_field(cur, "task").is_some()
+    let has_chain = false
+    if ext_j_field(cur, "chain") is .Some(cc) && ext_j_kind(cc) == .Array {
+        let cit = cc
+        while ((try cit.next_elem()).ok() ?? .None) is .Some(_) {
+            has_chain = true
+            break
+        }
+    }
+    let has_tasks = false
+    if ext_j_field(cur, "tasks") is .Some(tc) && ext_j_kind(tc) == .Array {
+        let tit = tc
+        while ((try tit.next_elem()).ok() ?? .None) is .Some(_) {
+            has_tasks = true
+            break
+        }
+    }
+    let has_single = match (ext_j_fstr(cur, "agent"), ext_j_fstr(cur, "task")) {
+        (.Some(a), .Some(t)) => !a.trim().is_empty() && !t.trim().is_empty()
+        _ => false
+    }
     let mode_count = (if has_chain { 1u64 } else { 0u64 })
         + (if has_tasks { 1u64 } else { 0u64 })
         + (if has_single { 1u64 } else { 0u64 })
@@ -957,6 +978,36 @@ priv fn count_assistant_messages_in_jsonl(jsonl: str) -> u64 {
     count
 }
 
+/// Creates a private `0700` directory under the process temp root for one subagent's
+/// system prompt, using a short prefix (`<= 8` chars) and exclusive creation so concurrent
+/// children never share or collide on prompt files.
+priv fn create_subagent_prompt_dir() -> Result<str, ()>
+    needs { std.sys.Fs, std.sys.Env, marrow.sys.PiSysFfi }
+{
+    let tmp_root = match std.sys.Env.var("TMPDIR") {
+        .Some(v) if !v.trim().is_empty() => v.trim().clone()
+        _ => "/tmp"
+    }
+    let flavor = std.path.host_flavor()
+    for _ in 0..16u64 {
+        let raw = match try marrow.sys.random_bytes(8u64) {
+            .Ok(b) => b
+            .Err(_) => return .Err(())
+        }
+        let suffix = std.enc.hex_str(raw.view_of())
+        let candidate = std.path.join_in(flavor, tmp_root, "${SUBAGENT_PROMPT_TMP_PREFIX}${suffix}")
+        match try std.sys.Fs.create_dir_mode(candidate, 0o700u32) {
+            .Ok(_) => return .Ok(candidate)
+            .Err(e) => {
+                if e.kind != .Exists {
+                    return .Err(())
+                }
+            }
+        }
+    }
+    .Err(())
+}
+
 /// Runs a single real subagent child process in its own process group:
 /// - Preserves `ENOENT` spawn error details when `resolved_cwd` does not exist.
 /// - Streams JSONL stdout lines and records `.Running` across tool-calling messages until close.
@@ -970,7 +1021,7 @@ pub fn run_subagent_child_live(
     abort_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     mut streaming_statuses: Vec<SubagentChildStatus>
 ) -> SubagentSingleResult
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, marrow.sys.PiSysFfi }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, marrow.sys.PiSysFfi }
 {
     if !((try std.sys.Fs.exists(resolved_cwd)).ok() ?? false) {
         return SubagentSingleResult {
@@ -986,6 +1037,57 @@ pub fn run_subagent_child_live(
         }
     }
     let cli_args = build_subagent_cli_args(agent_cfg, task, .None, .None, [], .None, .None)
+    let prompt_tmp_dir = ""
+    defer {
+        if !prompt_tmp_dir.is_empty() {
+            let _ = (try std.sys.Fs.remove_tree(prompt_tmp_dir)).ok()
+        }
+    }
+    let prompt_tmp_path = ""
+    if !agent_cfg.system_prompt.trim().is_empty() {
+        match create_subagent_prompt_dir() {
+            .Ok(dir) => {
+                prompt_tmp_dir = dir
+                prompt_tmp_path = std.path.join_in(std.path.host_flavor(), prompt_tmp_dir, "prompt.md")
+            }
+            .Err(_) => {
+                return SubagentSingleResult {
+                    agent: agent_cfg.name.clone(),
+                    agent_source: agent_cfg.source.clone(),
+                    task: task.clone(),
+                    status: .Failed,
+                    stderr: "failed to write subagent system prompt temp file",
+                    error_message: .Some("failed to write subagent system prompt temp file"),
+                    model: agent_cfg.model.clone(),
+                }
+            }
+        }
+        if (try std.sys.Fs.write(prompt_tmp_path, std.bytes.of_str(agent_cfg.system_prompt))).is_err() {
+            return SubagentSingleResult {
+                agent: agent_cfg.name.clone(),
+                agent_source: agent_cfg.source.clone(),
+                task: task.clone(),
+                status: .Failed,
+                stderr: "failed to write subagent system prompt temp file",
+                error_message: .Some("failed to write subagent system prompt temp file"),
+                model: agent_cfg.model.clone(),
+            }
+        }
+        let .Ok(task_arg) = try cli_args.pop() else {
+            return SubagentSingleResult {
+                agent: agent_cfg.name.clone(),
+                agent_source: agent_cfg.source.clone(),
+                task: task.clone(),
+                status: .Failed,
+                stderr: "failed to build subagent CLI args",
+                error_message: .Some("failed to build subagent CLI args"),
+                model: agent_cfg.model.clone(),
+            }
+        }
+        cli_args.push("--append-system-prompt")
+        cli_args.push(prompt_tmp_path.clone())
+        cli_args.push(task_arg)
+    }
     let cmd = std.sys.command(config.child_program)
     for pa in config.child_prefix_args { std.sys.arg(mut cmd, pa) }
     for ca in cli_args { std.sys.arg(mut cmd, ca) }
@@ -1011,6 +1113,7 @@ pub fn run_subagent_child_live(
     let sigkill_deadline: Option<u64> = .None
     let exit_st: Option<std.sys.Exit> = .None
     let eof = false
+    let stderr_eof = false
     let saw_running_msg = false
 
     loop {
@@ -1050,15 +1153,57 @@ pub fn run_subagent_child_live(
                 _ => ()
             }
         }
-        let echunk = std.bytes.Bytes.with_capacity(2048u64)
-        if (try child.read_stderr_within(mut echunk, 5_000_000u64)) is .Ok(en) && en > 0u64 {
-            let ep = (try std.text.from_utf8_slice(echunk.view_of()[0..en])).ok() ?? ""
-            err_buf.push_str(ep)
+        if !stderr_eof {
+            let drain_all = exit_st.is_some() || eof
+            let err_reads = 0u64
+            let err_drained = 0u64
+            while drain_all
+                || (err_reads < SUBAGENT_STDERR_DRAIN_MAX_READS_PER_TICK
+                    && err_drained < SUBAGENT_STDERR_DRAIN_MAX_BYTES_PER_TICK)
+            {
+                let err_len = err_buf.len()
+                let rem = if err_len < SUBAGENT_MAX_STDERR_BYTES {
+                    SUBAGENT_MAX_STDERR_BYTES - err_len
+                } else {
+                    0u64
+                }
+                let cap = if rem == 0u64 {
+                    8192u64
+                } else if rem < 8192u64 {
+                    rem
+                } else {
+                    8192u64
+                }
+                let echunk = std.bytes.Bytes.with_capacity(cap)
+                match try child.read_stderr_within(mut echunk, 5_000_000u64) {
+                    .Ok(en) if en > 0u64 => {
+                        err_reads += 1u64
+                        err_drained += en
+                        if err_len < SUBAGENT_MAX_STDERR_BYTES {
+                            let room = SUBAGENT_MAX_STDERR_BYTES - err_len
+                            let take = if en > room { room } else { en }
+                            let ep = (try std.text.from_utf8_slice(echunk.view_of()[0..take])).ok() ?? ""
+                            err_buf.push_str(ep)
+                        }
+                    }
+                    .Ok(0u64) => {
+                        stderr_eof = true
+                        break
+                    }
+                    .Ok(_) => ()
+                    .Err(_) => {
+                        if exit_st is .Some(_) && (eof || sigterm_sent) {
+                            stderr_eof = true
+                        }
+                        break
+                    }
+                }
+            }
         }
-        if exit_st.is_some() && eof {
+        if exit_st.is_some() && eof && stderr_eof {
             break
         }
-        if exit_st.is_some() && sigterm_sent {
+        if exit_st.is_some() && sigterm_sent && stderr_eof {
             break
         }
     }
@@ -1096,6 +1241,198 @@ pub fn run_subagent_child_live(
     res
 }
 
+priv linear struct ActiveSubagent {
+    child: std.sys.IoChild
+    idx: u64
+    agent_cfg: SubagentAgentConfig
+    task: str
+    prompt_tmp_dir: str
+    out_buf: std.bytes.Bytes
+    err_buf: std.bytes.Bytes
+    aborted: bool
+    sigterm_sent: bool
+    sigkill_deadline: Option<u64>
+    exit_st: Option<std.sys.Exit>
+    eof: bool
+    stderr_eof: bool
+    saw_running_msg: bool
+}
+
+/// Polls one live child once. Returns `Ok(result)` once the child finished and was
+/// finalized, otherwise returns the still-running `ActiveSubagent` for the next poll.
+priv fn advance_active_subagent(
+    move act: ActiveSubagent,
+    config: SubagentRunConfig,
+    abort_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    mut streaming_statuses: Vec<SubagentChildStatus>
+) -> Result<SubagentSingleResult, ActiveSubagent>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, marrow.sys.PiSysFfi }
+{
+    let now = std.sys.Clock.now()
+    let should_abort = abort_flag.with { a => a.load(.Acquire) }
+    if should_abort && !act.sigterm_sent {
+        act.aborted = true
+        act.sigterm_sent = true
+        let _ = (try marrow.sys.kill_process_group(act.child.pid(), marrow.sys.SIGTERM)).ok()
+        act.sigkill_deadline = .Some(now + config.sigterm_grace_ns)
+    }
+    if act.sigkill_deadline is .Some(kd) && act.exit_st is .None && now >= kd {
+        let _ = (try marrow.sys.kill_process_group(act.child.pid(), marrow.sys.SIGKILL)).ok()
+        act.sigkill_deadline = .None
+    }
+    if act.exit_st is .None {
+        if ((try act.child.wait_within(12_000_000u64)).ok() ?? .None) is .Some(st) {
+            act.exit_st = .Some(st)
+        }
+    }
+    if !act.eof {
+        let chunk = std.bytes.Bytes.with_capacity(4096u64)
+        match try act.child.read_stdout_within(mut chunk, 12_000_000u64) {
+            .Ok(n) if n > 0u64 => {
+                let piece = (try std.text.from_utf8_slice(chunk.view_of()[0..n])).ok() ?? ""
+                act.out_buf.push_str(piece)
+                if !act.saw_running_msg && act.exit_st is .None {
+                    let partial = (try act.out_buf.to_str()).ok() ?? ""
+                    if count_assistant_messages_in_jsonl(partial) > 0u64 {
+                        act.saw_running_msg = true
+                        streaming_statuses.push(.Running)
+                    }
+                }
+            }
+            .Ok(0u64) => {
+                act.eof = true
+            }
+            _ => ()
+        }
+    }
+    if !act.stderr_eof {
+        let drain_all = act.exit_st.is_some() || act.eof
+        let err_reads = 0u64
+        let err_drained = 0u64
+        while drain_all
+            || (err_reads < SUBAGENT_STDERR_DRAIN_MAX_READS_PER_TICK
+                && err_drained < SUBAGENT_STDERR_DRAIN_MAX_BYTES_PER_TICK)
+        {
+            let err_len = act.err_buf.len()
+            let rem = if err_len < SUBAGENT_MAX_STDERR_BYTES {
+                SUBAGENT_MAX_STDERR_BYTES - err_len
+            } else {
+                0u64
+            }
+            let cap = if rem == 0u64 {
+                8192u64
+            } else if rem < 8192u64 {
+                rem
+            } else {
+                8192u64
+            }
+            let echunk = std.bytes.Bytes.with_capacity(cap)
+            match try act.child.read_stderr_within(mut echunk, 4_000_000u64) {
+                .Ok(en) if en > 0u64 => {
+                    err_reads += 1u64
+                    err_drained += en
+                    if err_len < SUBAGENT_MAX_STDERR_BYTES {
+                        let room = SUBAGENT_MAX_STDERR_BYTES - err_len
+                        let take = if en > room { room } else { en }
+                        let ep = (try std.text.from_utf8_slice(echunk.view_of()[0..take])).ok() ?? ""
+                        act.err_buf.push_str(ep)
+                    }
+                }
+                .Ok(0u64) => {
+                    act.stderr_eof = true
+                    break
+                }
+                .Ok(_) => ()
+                .Err(_) => {
+                    if act.exit_st is .Some(_) && (act.eof || act.aborted) {
+                        act.stderr_eof = true
+                    }
+                    break
+                }
+            }
+        }
+    }
+    let done = act.exit_st is .Some(_) && (act.eof || act.aborted) && act.stderr_eof
+    if !done {
+        return .Err(move act)
+    }
+    let ActiveSubagent {
+        child,
+        idx,
+        agent_cfg,
+        task,
+        prompt_tmp_dir,
+        out_buf,
+        err_buf,
+        aborted,
+        sigterm_sent: _,
+        sigkill_deadline: _,
+        exit_st,
+        eof: _,
+        stderr_eof: _,
+        saw_running_msg,
+    } = move act
+    if !prompt_tmp_dir.is_empty() {
+        let _ = (try std.sys.Fs.remove_tree(prompt_tmp_dir)).ok()
+    }
+    let waited = (try child.wait()).ok()
+    let final_st: Option<std.sys.Exit> = match exit_st {
+        .Some(s) => .Some(s)
+        .None => waited
+    }
+    let stdout_str = (try out_buf.to_str()).ok() ?? ""
+    let stderr_str = (try err_buf.to_str()).ok() ?? ""
+    let assistant_text = extract_assistant_text_from_jsonl(stdout_str)
+    let exit_code: Option<i64> = match final_st {
+        .Some(s) => .Some(subagent_exit_code(s))
+        .None => .None
+    }
+    let term_sig: Option<str> = match final_st {
+        .Some(s) => subagent_exit_signal(s)
+        .None => .None
+    }
+    let res = finalize_subagent_child_result(
+        agent_cfg.name,
+        task,
+        exit_code,
+        term_sig,
+        assistant_text,
+        stderr_str,
+        stdout_str,
+        aborted
+    )
+    res.agent_source = agent_cfg.source.clone()
+    res.model = agent_cfg.model.clone()
+    res.step = .Some(idx + 1u64)
+    if saw_running_msg {
+        streaming_statuses.push(res.status)
+    }
+    .Ok(res)
+}
+
+priv fn discard_active_subagent(move act: ActiveSubagent) needs { std.sys.Fs, std.sys.Process } {
+    let ActiveSubagent {
+        child,
+        idx: _,
+        agent_cfg: _,
+        task: _,
+        prompt_tmp_dir,
+        out_buf: _,
+        err_buf: _,
+        aborted: _,
+        sigterm_sent: _,
+        sigkill_deadline: _,
+        exit_st: _,
+        eof: _,
+        stderr_eof: _,
+        saw_running_msg: _,
+    } = move act
+    if !prompt_tmp_dir.is_empty() {
+        let _ = (try std.sys.Fs.remove_tree(prompt_tmp_dir)).ok()
+    }
+    std.sys.IoChild.abort(move child)
+}
+
 /// Executes a parsed `SubagentInvocation`:
 /// - Resolves each task's relative `cwd` against `cfg.session_cwd`.
 /// - Discovers project agents from each resolved child task `cwd`.
@@ -1108,7 +1445,7 @@ pub fn execute_subagent_tasks(
     config: SubagentRunConfig,
     abort_flag: std.sync.Shared<std.sync.Atomic<bool>>
 ) -> SubagentExecutionResult
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, marrow.sys.PiSysFfi }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, marrow.sys.PiSysFfi }
 {
     let exec_res = SubagentExecutionResult {}
     if invocation.tasks.is_empty() {
@@ -1118,6 +1455,7 @@ pub fn execute_subagent_tasks(
     }
     let task_cwds: Vec<str> = []
     let task_agents: Vec<SubagentAgentConfig> = []
+    let task_unknown_errors: Vec<Option<str>> = []
     let confirm_tasks: Vec<SubagentTaskSpec> = []
     let trusted_agents_dir: Option<str> = if config.project_trusted {
         match find_nearest_project_agents_dir(config.session_cwd) {
@@ -1142,6 +1480,20 @@ pub fn execute_subagent_tasks(
                 found = .Some(a.clone())
                 break
             }
+        }
+        let available_names: Vec<str> = []
+        for a in disc.agents {
+            available_names.push("\"${a.name}\"")
+        }
+        let available_str = if available_names.is_empty() { "none" } else { std.text.join(available_names, ", ") }
+        let unknown_err: Option<str> = match found {
+            .Some(_) => .None
+            .None => .Some("Unknown agent: \"${t.agent}\". Available agents: $available_str.")
+        }
+        if unknown_err is .Some(ue) {
+            task_unknown_errors.push(.Some(ue))
+        } else {
+            task_unknown_errors.push(.None)
         }
         let chosen = found ?? SubagentAgentConfig {
             name: t.agent.clone(),
@@ -1201,6 +1553,65 @@ pub fn execute_subagent_tasks(
         }
     }
 
+    if invocation.mode == .Chain {
+        let previous_output = ""
+        let idx = 0u64
+        while idx < invocation.tasks.len() {
+            let spec = invocation.tasks[idx]
+            if (abort_flag.with { a => a.load(.Acquire) }) {
+                exec_res.results.push(SubagentSingleResult {
+                    agent: spec.agent.clone(),
+                    task: spec.task.clone(),
+                    status: .Aborted,
+                    error_message: .Some("aborted"),
+                    model: task_agents[idx].model.clone(),
+                    step: .Some(idx + 1u64),
+                })
+                break
+            }
+            let task_text = substitute_chain_previous(spec.task, previous_output)
+            let r = if task_unknown_errors[idx] is .Some(ue) {
+                SubagentSingleResult {
+                    agent: spec.agent.clone(),
+                    task: task_text.clone(),
+                    status: .Failed,
+                    error_message: .Some(ue.clone()),
+                    model: task_agents[idx].model.clone(),
+                }
+            } else {
+                run_subagent_child_live(
+                    task_agents[idx],
+                    task_text,
+                    task_cwds[idx],
+                    config,
+                    abort_flag,
+                    mut exec_res.streaming_statuses
+                )
+            }
+            r.step = .Some(idx + 1u64)
+            let failed = is_failed_child(r)
+            let next_previous = r.assistant_text.clone()
+            exec_res.results.push(r)
+            if failed { break }
+            previous_output = next_previous
+            idx += 1u64
+        }
+        exec_res.is_error = is_subagent_result_error(exec_res.results)
+        let first_err = ""
+        for r in exec_res.results {
+            if r.status == .Failed || r.status == .Aborted {
+                first_err = format_subagent_failure_evidence(r)
+                break
+            }
+        }
+        if !first_err.is_empty() {
+            exec_res.text = first_err
+        } else if !exec_res.results.is_empty() {
+            exec_res.text = exec_res.results[exec_res.results.len() - 1u64].assistant_text.clone()
+        }
+        return exec_res
+    }
+
     let max_c = if config.max_concurrency == 0u64 { 1u64 } else { config.max_concurrency }
     let batch_start = 0u64
     while batch_start < invocation.tasks.len() {
@@ -1224,10 +1635,13 @@ pub fn execute_subagent_tasks(
         } else {
             invocation.tasks.len()
         }
+        let batch_results: Vec<Option<SubagentSingleResult>> = []
+        let active = Vec.new_linear<ActiveSubagent>()
         for idx in batch_start..batch_end {
+            batch_results.push(.None)
             if (abort_flag.with { a => a.load(.Acquire) }) {
                 let t = invocation.tasks[idx]
-                exec_res.results.push(SubagentSingleResult {
+                batch_results[idx - batch_start] = .Some(SubagentSingleResult {
                     agent: t.agent.clone(),
                     task: t.task.clone(),
                     status: .Aborted,
@@ -1237,16 +1651,152 @@ pub fn execute_subagent_tasks(
                 })
                 continue
             }
-            let r = run_subagent_child_live(
-                task_agents[idx],
-                invocation.tasks[idx].task,
-                task_cwds[idx],
-                config,
-                abort_flag,
-                mut exec_res.streaming_statuses
-            )
-            r.step = .Some(idx + 1u64)
-            exec_res.results.push(r)
+            if task_unknown_errors[idx] is .Some(ue) {
+                let t = invocation.tasks[idx]
+                batch_results[idx - batch_start] = .Some(SubagentSingleResult {
+                    agent: t.agent.clone(),
+                    task: t.task.clone(),
+                    status: .Failed,
+                    error_message: .Some(ue.clone()),
+                    model: task_agents[idx].model.clone(),
+                    step: .Some(idx + 1u64),
+                })
+                continue
+            }
+            let resolved_cwd = task_cwds[idx]
+            if !((try std.sys.Fs.exists(resolved_cwd)).ok() ?? false) {
+                batch_results[idx - batch_start] = .Some(SubagentSingleResult {
+                    agent: task_agents[idx].name.clone(),
+                    agent_source: task_agents[idx].source.clone(),
+                    task: invocation.tasks[idx].task.clone(),
+                    status: .Failed,
+                    stderr: "ENOENT: no such file or directory, chdir '$resolved_cwd'",
+                    error_message: .Some("ENOENT: no such file or directory, chdir '$resolved_cwd'"),
+                    model: task_agents[idx].model.clone(),
+                    step: .Some(idx + 1u64),
+                })
+                continue
+            }
+            let cli_args = build_subagent_cli_args(task_agents[idx], invocation.tasks[idx].task, .None, .None, [], .None, .None)
+            let prompt_tmp_dir = ""
+            let keep_prompt_dir = false
+            defer {
+                if !prompt_tmp_dir.is_empty() && !keep_prompt_dir {
+                    let _ = (try std.sys.Fs.remove_tree(prompt_tmp_dir)).ok()
+                }
+            }
+            let prompt_tmp_path = ""
+            let prompt_ok = true
+            if !task_agents[idx].system_prompt.trim().is_empty() {
+                match create_subagent_prompt_dir() {
+                    .Ok(dir) => {
+                        prompt_tmp_dir = dir
+                        prompt_tmp_path = std.path.join_in(std.path.host_flavor(), prompt_tmp_dir, "prompt.md")
+                    }
+                    .Err(_) => {
+                        prompt_ok = false
+                    }
+                }
+                if prompt_ok && (try std.sys.Fs.write(prompt_tmp_path, std.bytes.of_str(task_agents[idx].system_prompt))).is_err() {
+                    prompt_ok = false
+                }
+                if prompt_ok && cli_args.len() > 0u64 {
+                    match try cli_args.pop() {
+                        .Ok(task_arg) => {
+                            cli_args.push("--append-system-prompt")
+                            cli_args.push(prompt_tmp_path.clone())
+                            cli_args.push(task_arg)
+                        }
+                        .Err(_) => {
+                            prompt_ok = false
+                        }
+                    }
+                }
+            }
+            if !prompt_ok {
+                if !prompt_tmp_dir.is_empty() {
+                    let _ = (try std.sys.Fs.remove_tree(prompt_tmp_dir)).ok()
+                }
+                batch_results[idx - batch_start] = .Some(SubagentSingleResult {
+                    agent: task_agents[idx].name.clone(),
+                    agent_source: task_agents[idx].source.clone(),
+                    task: invocation.tasks[idx].task.clone(),
+                    status: .Failed,
+                    stderr: "failed to write subagent system prompt temp file",
+                    error_message: .Some("failed to write subagent system prompt temp file"),
+                    model: task_agents[idx].model.clone(),
+                    step: .Some(idx + 1u64),
+                })
+                continue
+            }
+            let cmd = std.sys.command(config.child_program)
+            for pa in config.child_prefix_args { std.sys.arg(mut cmd, pa) }
+            for ca in cli_args { std.sys.arg(mut cmd, ca) }
+            cmd.cwd = resolved_cwd.clone()
+            let opts = std.sys.SpawnOptions.piped()
+            opts.own_group = true
+            let spawn_res = try std.sys.spawn_io(cmd, opts)
+            match spawn_res {
+                .Ok(child) => {
+                    keep_prompt_dir = true
+                    active.push_linear(ActiveSubagent {
+                        child,
+                        idx,
+                        agent_cfg: task_agents[idx].clone(),
+                        task: invocation.tasks[idx].task.clone(),
+                        prompt_tmp_dir: prompt_tmp_dir.clone(),
+                        out_buf: std.bytes.Bytes.new(),
+                        err_buf: std.bytes.Bytes.new(),
+                        aborted: false,
+                        sigterm_sent: false,
+                        sigkill_deadline: .None,
+                        exit_st: .None,
+                        eof: false,
+                        stderr_eof: false,
+                        saw_running_msg: false,
+                    })
+                }
+                .Err(_) => {
+                    if !prompt_tmp_dir.is_empty() {
+                        let _ = (try std.sys.Fs.remove_tree(prompt_tmp_dir)).ok()
+                    }
+                    batch_results[idx - batch_start] = .Some(SubagentSingleResult {
+                        agent: task_agents[idx].name.clone(),
+                        agent_source: task_agents[idx].source.clone(),
+                        task: invocation.tasks[idx].task.clone(),
+                        status: .Failed,
+                        stderr: "ENOENT: failed to spawn ${config.child_program}",
+                        error_message: .Some("ENOENT: failed to spawn ${config.child_program}"),
+                        model: task_agents[idx].model.clone(),
+                        step: .Some(idx + 1u64),
+                    })
+                }
+            }
+        }
+        while active.len_linear() > 0u64 {
+            let moved = std.mem.replace(mut active, Vec.new_linear<ActiveSubagent>())
+            moved.drain_with { move act =>
+                let slot = act.idx - batch_start
+                match advance_active_subagent(move act, config, abort_flag, mut exec_res.streaming_statuses) {
+                    .Ok(done) => {
+                        batch_results[slot] = .Some(done)
+                    }
+                    .Err(still) => {
+                        active.push_linear(move still)
+                    }
+                }
+            }
+            if active.len_linear() > 0u64 {
+                std.sys.Clock.sleep(std.time.millis(5i64))
+            }
+        }
+        Vec.drain_with(move active) { move act =>
+            discard_active_subagent(move act)
+        }
+        for slot in 0u64..batch_results.len() {
+            if batch_results[slot] is .Some(r) {
+                exec_res.results.push(r.clone())
+            }
         }
         batch_start = batch_end
     }
