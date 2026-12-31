@@ -6615,6 +6615,244 @@ async function main() {
       assert(event.isError === true && text.includes("ENOENT") && text.includes(path) && !text.includes("a b"), text);
       return "the error kept the exact requested spelling when every spelling was absent";
     });
+
+    await runScenario("[#20529] ls.bare_tilde_lists_the_isolated_home", async (env) => {
+      const home = join(env.home, "test-home");
+      seedPaths(home, { "home-marker": "" });
+      seedPaths(env.cwd, { "~/cwd-marker": "" });
+      env.env.HOME = home;
+      const { event, text } = await invoke(env, "ls", { path: "~" });
+      assert(event.isError === false && text === "home-marker", text);
+      return "bare tilde selected HOME";
+    });
+
+    await runScenario("[#20531] read.keeps_tilde_prefixed_filenames_literal", async (env) => {
+      seedPaths(env.cwd, { "~draft.md": "literal" });
+      seedPaths(env.home, { "draft.md": "home decoy" });
+      await expectRead(env, "~draft.md", "literal");
+      return "a tilde without a following slash stayed in the filename";
+    });
+
+    await runScenario("[#20532] read.keeps_a_leading_at_sign", async (env) => {
+      seedPaths(env.cwd, { "@types/global.d.ts": "literal", "types/global.d.ts": "decoy" });
+      await expectRead(env, "@types/global.d.ts", "literal");
+      return "the leading at sign stayed in the directory name";
+    });
+
+    await runScenario("[#20533] read.keeps_unicode_spaces_as_written", async (env) => {
+      seedPaths(env.cwd, {
+        "file\u00a0name.txt": "no-break space", "file name.txt": "decoy",
+        "会議\u3000メモ.md": "ideographic space", "会議 メモ.md": "decoy",
+      });
+      await expectRead(env, "file\u00a0name.txt", "no-break space");
+      await expectRead(env, "会議\u3000メモ.md", "ideographic space");
+      return "both names retained their original space characters";
+    });
+
+    await runScenario("[#20534] write.resolves_an_absolute_path_without_cwd", async (env) => {
+      const path = join(env.root, "absolute/path/file.txt");
+      const { event, text } = await invoke(env, "write", { path, content: "outside cwd" });
+      assert(event.isError === false, text);
+      assert(readFileSync(path, "utf8") === "outside cwd", text);
+      assert(readdirSync(env.cwd).length === 0, "absolute write created a working-tree entry");
+      return "the file was written at its absolute destination";
+    });
+
+    await runScenario("[#20535] write.resolves_a_relative_path_against_cwd", async (env) => {
+      seedPaths(env.root, { "relative/file.txt": "outside cwd" });
+      const path = "relative/file.txt";
+      const { event, text } = await invoke(env, "write", { path, content: "inside cwd" });
+      assert(event.isError === false, text);
+      assert(readFileSync(join(env.cwd, path), "utf8") === "inside cwd", text);
+      assert(readFileSync(join(env.root, path), "utf8") === "outside cwd", "write changed the parent directory copy");
+      return "the relative destination was resolved against the working directory";
+    });
+
+    await runScenario("[#20537] write.resolves_at_prefixed_paths_inside_the_named_directory", async (env) => {
+      const path = "@types/global.d.ts";
+      seedPaths(env.cwd, { "types/global.d.ts": "decoy" });
+      const { event, text } = await invoke(env, "write", { path, content: "target" });
+      assert(event.isError === false, text);
+      assert(readFileSync(join(env.cwd, path), "utf8") === "target", text);
+      assert(readFileSync(join(env.cwd, "types/global.d.ts"), "utf8") === "decoy", "write changed the directory without @");
+      return "the resolved destination retained the @types component";
+    });
+
+    await runScenario("[#20538] write.resolves_unicode_spaces_in_destinations_as_written", async (env) => {
+      seedPaths(env.cwd, { "会議 メモ.md": "decoy", "my notes.md": "decoy" });
+      for (const [path, plain] of [["会議\u3000メモ.md", "会議 メモ.md"], ["my\u00a0notes.md", "my notes.md"]]) {
+        const { event, text } = await invoke(env, "write", { path, content: "exact" });
+        assert(event.isError === false, text);
+        assert(readFileSync(join(env.cwd, path), "utf8") === "exact", text);
+        assert(readFileSync(join(env.cwd, plain), "utf8") === "decoy", text);
+      }
+      return "write used both literal Unicode spellings as destinations";
+    });
+
+    await runScenario("[#20540] read.finds_a_decomposed_filename_from_nfc", async (env) => {
+      const nfc = "fileé.txt";
+      const nfd = nfc.normalize("NFD");
+      assert(nfd !== nfc && !Buffer.from(nfd).equals(Buffer.from(nfc)), "fixture spellings must differ");
+      seedPaths(env.cwd, { [nfd]: "decomposed" });
+      await expectRead(env, nfc, "decomposed");
+      return "the composed request found the decomposed accented filename";
+    });
+
+    await runScenario("[#20541] read.finds_a_curly_apostrophe_from_a_straight_one", async (env) => {
+      seedPaths(env.cwd, { "Capture d’cran.txt": "curly" });
+      await expectRead(env, "Capture d'cran.txt", "curly");
+      return "the straight apostrophe selected the curly-apostrophe filename";
+    });
+
+    await runScenario("[#20542] read.finds_a_curly_apostrophe_next_to_an_nfc_accent", async (env) => {
+      seedPaths(env.cwd, { "Capture d’écran.txt": "curly with accent" });
+      await expectRead(env, "Capture d'écran.txt", "curly with accent");
+      return "the apostrophe fallback kept the adjacent composed accent";
+    });
+
+    await runScenario("[#20543] read.finds_a_screenshot_with_a_narrow_space_before_am", async (env) => {
+      seedPaths(env.cwd, { "Screenshot 2024-01-01 at 10.00.00\u202fAM.png": "screenshot fixture" });
+      await expectRead(env, "Screenshot 2024-01-01 at 10.00.00 AM.png", "screenshot fixture");
+      return "the ordinary space in the request fell back to a narrow no-break space";
+    });
+
+    await runScenario("[#20544] read.prefers_all_three_written_space_spellings_over_plain_siblings", async (env) => {
+      for (const [path, plain] of [
+        ["会議\u3000メモ.md", "会議 メモ.md"],
+        ["my\u00a0notes.md", "my notes.md"],
+        ["Screenshot 2024-01-01 at 10.00.00\u202fAM.png", "Screenshot 2024-01-01 at 10.00.00 AM.png"],
+      ]) {
+        seedPaths(env.cwd, { [path]: "exact", [plain]: "sibling" });
+        await expectRead(env, path, "exact");
+      }
+      return "ideographic, no-break, and narrow no-break spaces all kept exact precedence";
+    });
+
+    await runScenario("[#20545] read.finds_plain_spaces_from_no_break_and_ideographic_spaces", async (env) => {
+      seedPaths(env.cwd, { "my notes.md": "notes", "会議 メモ.md": "memo" });
+      await expectRead(env, "my\u00a0notes.md", "notes");
+      await expectRead(env, "会議\u3000メモ.md", "memo");
+      return "both Unicode space requests found their plain-space files";
+    });
+
+    await runScenario("[#20547] read.reports_the_original_path_when_no_spelling_exists", async (env) => {
+      for (const [path, plain] of [["会議\u3000メモ.md", "会議 メモ.md"], ["my\u00a0notes.md", "my notes.md"]]) {
+        const { event, text } = await invoke(env, "read", { path });
+        assert(event.isError === true && text.includes("ENOENT") && text.includes(path) && !text.includes(plain), text);
+      }
+      return "both missing paths kept their original space characters in the error";
+    });
+
+    await runScenario("[#20549] read.finds_a_screenshot_with_a_narrow_space_before_lowercase_am", async (env) => {
+      seedPaths(env.cwd, { "Screenshot 2024-01-01 at 10.00.00\u202fam.png": "lowercase screenshot" });
+      await expectRead(env, "Screenshot 2024-01-01 at 10.00.00 am.png", "lowercase screenshot");
+      return "the screenshot fallback recognized a lowercase meridiem";
+    });
+
+    await runScenario("[#20551] read.chooses_the_first_remaining_spelling_for_every_unicode_space", async (env) => {
+      const codes = [0xa0, ...Array.from({ length: 11 }, (_, i) => 0x2000 + i), 0x202f, 0x205f, 0x3000];
+      for (const code of codes) {
+        const space = String.fromCodePoint(code);
+        const forms = (gap: string) => [
+          `10 AM.d'é${gap}memo`,
+          `10\u202fAM.d'é${gap}memo`,
+          `10 AM.d'e\u0301${gap.normalize("NFD")}memo`,
+          `10 AM.d’é${gap}memo`,
+          `10 AM.d’e\u0301${gap.normalize("NFD")}memo`,
+        ];
+        const names = [...new Set([...forms(space), ...forms(" ")])];
+        const [requested] = names;
+        seedPaths(env.cwd, Object.fromEntries(names.map(name => [name, name])));
+        for (const name of names) {
+          await expectRead(env, requested, name);
+          rmSync(join(env.cwd, name));
+        }
+        const { event, text } = await invoke(env, "read", { path: requested });
+        assert(event.isError === true && text.includes("ENOENT") && text.includes(requested), text);
+      }
+      return "the actual files were selected in order for all fifteen Unicode spaces";
+    });
+
+    await runScenario("[#20575] read.resolves_an_absolute_file_url_from_another_directory", async (env) => {
+      const path = "file with spaces.txt";
+      seedPaths(env.root, { [path]: "URL target" });
+      seedPaths(env.cwd, { [path]: "cwd decoy" });
+      await expectRead(env, pathToFileURL(join(env.root, path)).href, "URL target");
+      return "the percent-encoded absolute file URL resolved outside the working directory";
+    });
+
+    await runScenario("[#20576] read.rejects_a_malformed_file_url", async (env) => {
+      const url = "file:///%E0%A4%A";
+      const { event, text } = await invoke(env, "read", { path: url });
+      assert(event.isError === true && text.includes("Invalid file URL") && text.includes(url), text);
+      return "the malformed encoded path was rejected as a file URL";
+    });
+
+    await runScenario("[#20577] read.keeps_literal_percent_sequences_in_absolute_paths", async (env) => {
+      const files = { "report%2026.md": "literal space escape", "foo%2Fbar": "literal slash escape", "malformed%A.md": "literal malformed escape" };
+      seedPaths(env.root, { ...files, "report 26.md": "decoy", "foo/bar": "decoy" });
+      for (const [name, content] of Object.entries(files)) await expectRead(env, join(env.root, name), content);
+      return "ordinary POSIX paths kept both valid and malformed percent sequences as filename bytes";
+    });
+
+    await runScenario("[#21642] find.scopes_gitignore_rules_to_one_sibling_directory", async (env) => {
+      seedPaths(env.cwd, {
+        "a/.gitignore": "ignored.txt\n", "a/ignored.txt": "", "a/kept.txt": "",
+        "b/ignored.txt": "", "b/kept.txt": "", "root.txt": "",
+      });
+      await expectFind(env, ".", "**/*.txt", ["a/kept.txt", "b/ignored.txt", "b/kept.txt", "root.txt"]);
+      return "the nested ignore file applied only inside a/";
+    });
+
+    await runScenario("[#21703] find.keeps_the_first_path_segment_for_a_file_found_from_root", async (env) => {
+      const name = "root-search-file.txt";
+      seedPaths(env.cwd, { [name]: "" });
+      const path = join(env.cwd, name);
+      await expectFind(env, "/", path, [path.slice(1)]);
+      return "the result removed the leading slash and preserved the whole first segment";
+    });
+
+    await runScenario("[#21705] find.keeps_a_trailing_backslash_in_a_posix_filename", async (env) => {
+      const name = "file\\";
+      seedPaths(env.cwd, { [name]: "" });
+      await expectFind(env, env.cwd, "file*", [name]);
+      return "the file's final backslash was preserved as a filename character";
+    });
+
+    await runScenario("[#19512] edit.emits_an_applicable_patch_for_a_150000_line_replacement", async (env) => {
+      const path = "f.txt";
+      const original = "a\nb\n";
+      const newText = "x\n".repeat(150_000);
+      const expected = `${newText}b\n`;
+      seedPaths(env.cwd, { [path]: original });
+      const { event, text, details } = await invoke(env, "edit", { path, edits: [{ oldText: "a\n", newText }] });
+      const patch = details?.patch;
+      assert(event.isError === false && typeof patch === "string" && patch.length > 0, text);
+      assert(readFileSync(join(env.cwd, path), "utf8") === expected, "the replacement on disk differs from the requested content");
+
+      const patchDir = join(env.root, "patch-check");
+      seedPaths(patchDir, { [path]: original });
+      const applied = Bun.spawnSync(["git", "apply", "-"], {
+        cwd: patchDir,
+        env: env.env,
+        stdin: Buffer.from(patch),
+      });
+      assert(applied.exitCode === 0, applied.stderr.toString());
+      assert(readFileSync(join(patchDir, path), "utf8") === expected, "the emitted patch did not reproduce the replacement");
+      return "the emitted patch reproduced all 150,000 inserted lines on a fresh copy";
+    });
+
+    await runScenario("file_tools.keep_whitespace_only_filenames", async (env) => {
+      const path = " \t ";
+      const wrote = await invoke(env, "write", { path, content: "before" });
+      assert(wrote.event.isError === false, wrote.text);
+      await expectRead(env, path, "before");
+      const edited = await invoke(env, "edit", { path, edits: [{ oldText: "before", newText: "after" }] });
+      assert(edited.event.isError === false, edited.text);
+      assert(readFileSync(join(env.cwd, path), "utf8") === "after", "edit missed the whitespace-only filename");
+      deepStrictEqual(readdirSync(env.cwd), [path]);
+      return "write, read, and edit operated on the same literal filename";
+    });
   } finally {
     mock.stop();
     for (const sp of spillFilesToClean) {
