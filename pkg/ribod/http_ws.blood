@@ -757,11 +757,13 @@ pub fn encode_ws_client_frame(opcode: u8, payload: [u8], mask_key: [u8; 4]) -> V
 // 4. Chord Wire v6 Session Handler (shared by WebSocket `/chord` and `chord.sock`)
 // ============================================================================
 
-@derive(Eq, Show)
 pub struct ChordHoldBinding {
     pub web_origin: Option<u64> = .None
-    pub web_last: Vec<str> = []
-    pub web_follow: Option<marrow.ribo_chord.HoldFollows> = .None
+    priv web_host: Option<marrow.ribo_chord.HostFollow> = .None
+    priv web_ref: Option<(str, u64)> = .None
+    priv generation: Option<u64> = .None
+    priv watched: Vec<u64> = []
+    priv acknowledge: Vec<u64> = []
     pub web_params: Option<str> = .None
     pub hold_id: u64
     pub sub_id: u64
@@ -780,6 +782,7 @@ pub struct ChordSession {
     pub hello_received: bool
     pub peer_incarnation: Option<str>
     pub flow: marrow.ribo_chord.OriginFlow
+    priv objects: marrow.ribo_chord.HostObjectTable
     pub holds: Vec<ChordHoldBinding>
 }
 
@@ -806,6 +809,7 @@ pub fn ChordSession.new(
         hello_received: false,
         peer_incarnation: .None,
         flow,
+        objects: marrow.ribo_chord.HostObjectTable.new(0u64),
         holds: [],
     }
 }
@@ -954,7 +958,11 @@ priv fn snapshot_json_for_contract(
 priv fn find_hold(holds: [ChordHoldBinding], hold_id: u64, origin: Option<u64>) -> Option<ChordHoldBinding> {
     for i in 0..holds.len() {
         if holds[i].hold_id == hold_id && holds[i].web_origin == origin {
-            return .Some(holds[i].clone())
+            // Calls borrow the identity only. The encoder stays with its link.
+            return .Some(ChordHoldBinding {
+                hold_id, sub_id: holds[i].sub_id, web_origin: origin,
+                contract_type: holds[i].contract_type.clone(), web_params: holds[i].web_params.clone(),
+            })
         }
     }
     .None
@@ -978,6 +986,7 @@ priv fn make_error_json(code: str, msg: str) -> str {
 
 priv struct PluginCallContext {
     db_path: str
+    data_dir: str
     method: str
     args_json: str
     principal: str
@@ -1057,7 +1066,7 @@ priv fn run_plugin_with_sqlite(
             home_dir,
             mut mcp_servers,
             mut widget_reg,
-            now_ms
+            now_ms, ctx.data_dir, ctx.db_path
         )
     }
 }
@@ -1295,7 +1304,7 @@ pub fn handle_chord_wire_envelope(
             let web = contract_type == "marrow.labs.turns" || contract_type.starts_with("pi.") || contract_type.starts_with("chord.")
             let web_params: Option<str> = if web { (try params.into_str(65_536u64)).ok() } else { .None }
             let negotiated: Option<marrow.ribo_chord.BoundEntry> = .None
-            let last: Vec<str> = []
+            let host: Option<marrow.ribo_chord.HostFollow> = .None
             if web {
                 if !roam_version(contract_type, version, fingerprint) || web_params.is_none() {
                     out.replies.push(wrap_envelope(origin_opt, .Failed {
@@ -1311,16 +1320,14 @@ pub fn handle_chord_wire_envelope(
                     }))
                     return out
                 }
-                let n: Option<u64> = if follows is .Some(f) { .Some(f.n) } else { .None }
-                let initial = roam_bound(hold, contract_type, values.view_of(), n)
-                if follows is .Some(f) {
-                    let kept: Vec<marrow.ribo_chord.MemberValue> = []
-                    for entry in initial.members {
-                        if web_watched(contract_type, entry.member, f.members.view_of()) { kept.push(entry.clone()) }
-                    }
-                    initial.members = move kept
+                let .Ok((sub, initial)) = try web_bind(sess, hold, contract_type, values.view_of(), follows) else {
+                    out.replies.push(wrap_envelope(origin_opt, .Failed {
+                        hold, cause_kind: .Broken, retry_in_ms: .None,
+                        error_json: roam_error("invalid_hold", "Invalid snapshot or followed member"),
+                    }))
+                    return out
                 }
-                last = values.clone()
+                host = .Some(move sub)
                 negotiated = .Some(initial)
             }
             let snap_json = if web { "" } else { snapshot_json_for_contract(
@@ -1363,10 +1370,32 @@ pub fn handle_chord_wire_envelope(
                     return out
                 }
             }
+            let web_ref: Option<(str, u64)> = .None
+            if web_params is .Some(raw) {
+                let scope = marrow.ribo_chord.HostScope {
+                    caller: "${std.json.encode(sess.principal)}:${std.json.encode(origin_opt)}",
+                    type_name: contract_type.clone(), params_key: raw.clone(),
+                }
+                let .Ok((ref_id, _, created)) = try scope.open(mut sess.objects, version, now_ms.to_u64()) else {
+                    admission.evaluator.arena.remove(sub_id)
+                    out.replies.push(wrap_envelope(origin_opt, .Failed {
+                        hold, cause_kind: .Broken, retry_in_ms: .None, error_json: roam_error("unavailable", "Object unavailable"),
+                    }))
+                    return out
+                }
+                if created { let _ = sess.objects.activate_live(scope.key(), 0u64, 0u64) }
+                web_ref = .Some((scope.key(), ref_id))
+            }
+            let generation: Option<u64> = .None
+            let watched: Vec<u64> = []
+            if follows is .Some(f) {
+                generation = .Some(f.n)
+                watched = f.members.clone()
+            }
             sess.holds.push(ChordHoldBinding {
                 hold_id: hold,
                 sub_id,
-                web_params, web_last: move last, web_origin: origin_opt, web_follow: follows.clone(),
+                web_params, web_ref, web_host: move host, web_origin: origin_opt, generation, watched,
                 contract_type: contract_type.clone(),
             })
 
@@ -1390,37 +1419,25 @@ pub fn handle_chord_wire_envelope(
         }
         .Follow { hold, members, n } => {
             for hi in 0..sess.holds.len() {
-                let binding = sess.holds[hi].clone()
-                if binding.hold_id != hold || binding.web_origin != origin_opt { continue }
-                if binding.web_follow is .Some(old) && n <= old.n { return out }
-                let params = binding.web_params ?? return out
-                let values = roam_values(binding.contract_type, params, sess, store, admission, data_dir, agent_cfg, home_dir) ?? return out
-                let state = marrow.ribo_chord.StateEntry { hold, members: [], failed: [], retired: [], fresh: [] }
-                if binding.web_follow is .Some(old) {
-                    for mi in old.members {
-                        if !members.contains(mi) { state.retired.push(mi) }
-                    }
+                if sess.holds[hi].hold_id != hold || sess.holds[hi].web_origin != origin_opt { continue }
+                let params = sess.holds[hi].web_params ?? return out
+                let name = sess.holds[hi].contract_type.clone()
+                let values = roam_values(name, params, sess, store, admission, data_dir, agent_cfg, home_dir)
+                let next = marrow.ribo_chord.HoldFollows { n, members: members.clone() }
+                if web_delta(mut sess.holds[hi], sess.principal, values, .Some(next)) is .Some(state) {
+                    out.replies.push(wrap_envelope(origin_opt, .State { holds: [state] }))
                 }
-                sess.holds[hi].web_follow = .Some(marrow.ribo_chord.HoldFollows { n, members: members.clone() })
-                sess.holds[hi].web_last = values.clone()
-                for index in members {
-                    if index >= values.len() { continue }
-                    let ops = "[[\"r\",${values[index]}]]"
-                    state.members.push(marrow.ribo_chord.MemberOps { member: index, ops: marrow.ribo_chord.Part.from_str(ops, false) })
-                    state.fresh.push(marrow.ribo_chord.FreshEntry { member: index, n })
-                }
-                out.replies.push(wrap_envelope(origin_opt, .State { holds: [state] }))
                 return out
             }
         }
         .Release { hold } => {
             let kept: Vec<ChordHoldBinding> = []
-            for i in 0..sess.holds.len() {
-                if sess.holds[i].hold_id == hold && sess.holds[i].web_origin == origin_opt {
-                    admission.evaluator.arena.remove(sess.holds[i].sub_id)
-                } else {
-                    kept.push(sess.holds[i].clone())
-                }
+            let bindings = std.mem.replace(mut sess.holds, [])
+            for binding in move bindings {
+                if binding.hold_id == hold && binding.web_origin == origin_opt {
+                    admission.evaluator.arena.remove(binding.sub_id)
+                    if binding.web_ref is .Some(pair) { let _ = sess.objects.release_ref(pair.0, pair.1, now_ms.to_u64()) }
+                } else { kept.push(move binding) }
             }
             sess.holds = move kept
         }
@@ -1445,7 +1462,7 @@ pub fn handle_chord_wire_envelope(
                     return out
                 }
                 let reply = if roam_preference_key(binding).is_some() {
-                    roam_call(sess, hold, call_id, method, body_str, data_dir, origin_opt, mut out)
+                    roam_call(mut sess, hold, call_id, method, body_str, data_dir, origin_opt, mut out)
                 } else if admission.effective_role(sess.principal, .None) != .Owner {
                     marrow.ribo_chord.WireFrame.Error { call_id, error_json: roam_error("forbidden", "Owner access required") }
                 } else if web_builtin_target(store.db, contract, method, body_str) {
@@ -1457,6 +1474,15 @@ pub fn handle_chord_wire_envelope(
                     web_dispatch(binding, call_id, method, body_str, mut store, db_path, sess.principal, now_ms, agent_cfg, origin_opt, mut out)
                 }
                 out.web_changed = reply is .Result { .. } || contract == WEB_MCP
+                // The explicit workspace metadata subscription acknowledges
+                // its own rename with a root. Observers get ordinary deltas.
+                if contract == "pi.things.workspace" && method == 6u64 && out.web_changed {
+                    for i in 0..sess.holds.len() {
+                        if sess.holds[i].sub_id == binding.sub_id && sess.holds[i].watched.contains(2u64) {
+                            sess.holds[i].acknowledge = [2u64]
+                        }
+                    }
+                }
                 if out.start_chat.is_some() { return out }
                 out.replies.push(wrap_envelope(origin_opt, move reply))
                 return out
@@ -1667,6 +1693,7 @@ pub fn handle_chord_wire_envelope(
                 let plug_res: Result<str, DaemonError> = match try run_plugin_with_sqlite(
                     PluginCallContext {
                         db_path: db_path.clone(),
+                        data_dir: data_dir.clone(),
                         method: pmethod.clone(),
                         args_json: body_str.clone(),
                         principal: sess.principal.clone(),
@@ -1687,6 +1714,7 @@ pub fn handle_chord_wire_envelope(
                 }
                 match plug_res {
                     .Ok(res_json) => {
+                        if pmethod.starts_with("harness.") || pmethod.starts_with("control.") { out.web_changed = true }
                         let out_res_json = res_json.clone()
                         let resolved_place_opt: Option<str> = (try resolve_plugin_target_place(
                             store,

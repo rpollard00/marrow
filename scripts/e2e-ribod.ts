@@ -90,6 +90,9 @@ const CONTRACTS = {
   "pi.things.things-list": { v: 1, fp: "8259ed8b1441fe36" },
   "pi.things.role-places": { v: 1, fp: "8002bb81f62ade82" },
   "pi.things.workspace": { v: 1, fp: "b5e0f084cdba4c33" },
+  "pi.things.selection-list": { v: 1, fp: "f3cd770fba254a7c" },
+  "pi.things.share-list": { v: 1, fp: "475b7b8e63a5e517" },
+  "pi.things.session-elevations": { v: 1, fp: "6c1f218a939b48f7" },
   "pi.things.my-marks": { v: 1, fp: "76aff2ccbe776111" },
   "pi.things.locate": { v: 1, fp: "d0828a64fe3f96ab" },
   "pi.things.request-inbox": { v: 1, fp: "ec017cdc9bfeffa5" },
@@ -507,7 +510,41 @@ function decodeEnvelope(raw: Uint8Array): { origin: number | null; frame: Decode
 // Wire v6 WebSocket Client
 // ============================================================================
 
+// Wire v6 dictionaries live for one member generation. Path omission
+// applies only within a batch, while numeric path IDs survive across frames.
+type DeltaPath = Array<string | number>;
+function applyMemberOps(raw: string | undefined, ops: any[][], paths: Map<number, DeltaPath>): string {
+  const root = { value: raw === undefined ? undefined : JSON.parse(raw) };
+  const arity: Record<string, number> = { s: 3, d: 2, a: 3, t: 3, p: 5, m: 3 };
+  let path: DeltaPath | undefined;
+  for (const [tag, ...args] of ops) {
+    if (tag === "#") { paths.set(args[0], args[1]); continue; }
+    if (tag === "r") { paths.clear(); path = undefined; root.value = args[0]; continue; }
+    if (args.length + 1 === arity[tag]) {
+      const ref = args.shift();
+      path = typeof ref === "number" ? paths.get(ref) : ref;
+    }
+    assert(path !== undefined, "missing delta path");
+    let parent: any = root;
+    let key: string | number = "value";
+    for (const segment of path) { parent = parent[key]; key = segment; }
+    const old = parent[key];
+    switch (tag) {
+      case "s": Object.defineProperty(parent, key, { value: args[0], enumerable: true, configurable: true, writable: true }); break;
+      case "d": delete parent[key]; break;
+      case "a": parent[key] += args[0]; break;
+      case "t": parent[key] = old.slice(args[0]); break;
+      case "p": old.splice(args[0], args[1], ...args[2]); break;
+      case "m": parent[key] = args[0].map((i: number) => old[i]); break;
+      default: throw new Error(`Unknown delta op ${tag}`);
+    }
+  }
+  return JSON.stringify(root.value);
+}
+
 class ChordWsClient {
+  private webHolds = new Set<number>();
+  private paths = new Map<string, Map<number, DeltaPath>>();
   ws!: WebSocket;
   selectedProtocol = "";
   private nextHoldId = 1;
@@ -570,16 +607,19 @@ class ChordWsClient {
               m = new Map<number, string>();
               c.memberState.set(h.hold, m);
             }
+            for (const k of h.retired) {
+              m.delete(k);
+              c.paths.delete(`${h.hold}:${k}`);
+            }
             for (const [k, opsJson] of h.members) {
               c.stateFrames.push({ hold: h.hold, ops: opsJson });
-              try {
-                const ops = JSON.parse(opsJson) as unknown;
-                if (Array.isArray(ops)) {
-                  for (const op of ops as Array<[string, unknown]>) {
-                    if (Array.isArray(op) && op[0] === "r") m.set(k, JSON.stringify(op[1]));
-                  }
-                }
-              } catch {}
+              if (!c.webHolds.has(h.hold)) continue;
+              const ops = JSON.parse(opsJson);
+              if (!Array.isArray(ops) || !ops.length || !Array.isArray(ops[0])) continue;
+              const slot = `${h.hold}:${k}`;
+              const paths = c.paths.get(slot) ?? new Map<number, DeltaPath>();
+              c.paths.set(slot, paths);
+              m.set(k, applyMemberOps(m.get(k), ops, paths));
             }
             c.stateOrder.push({ hold: h.hold, event: "state", seq: ++c.seq });
           }
@@ -640,6 +680,7 @@ class ChordWsClient {
     follows?: { members: number[]; n: number },
   ): Promise<{ holdId: number; frame: DecodedFrame }> {
     const holdId = this.nextHoldId++;
+    if (contractType in CONTRACTS) this.webHolds.add(holdId);
     this.sendRaw(encodeHold(holdId, contractType, version, fingerprint, params, follows));
     const frame = await this.waitFor(
       (f) =>
@@ -1722,6 +1763,100 @@ async function main() {
       return `sessionA=${sessionA} sessionB=${sessionB}`;
     });
 
+    const project = { workspace: projectId };
+    const liveThings = (await client!.holdRaw("things", 1, "0000000000000000", {})).holdId;
+    const pluginCall = async (method: string, args: Record<string, unknown> = {}) =>
+      JSON.parse((await client!.call(liveThings, 0, { method, ...args }))!);
+    const rowsOf = async (contract: ContractName, params: unknown) =>
+      JSON.parse((await client!.hold(contract, params)).members.get(0)!).rows;
+    let pendingRequest = "";
+    await run("29a. Peer receives a field delta on an independently bound workspace", async () => {
+      const peer = await ChordWsClient.connect(daemon!.port, ownerToken);
+      try {
+        await peer.hello();
+        const a = await client!.hold("pi.things.workspace", project);
+        const b = await peer.hold("pi.things.workspace", project);
+        assert(JSON.parse(b.members.get(2)!).name === "Orchard App", "initial full snapshot");
+        await client!.call(a.holdId, 6, { name: "Orchard App v2" });
+        await peer.waitForMember<{name: string}>(b.holdId, 2, m => m.name === "Orchard App v2");
+        const frame = await peer.waitFor(f => f.kind === "state" && f.holds.some(h => h.hold === b.holdId && h.members.has(2)));
+        assert(frame.kind === "state", "peer workspace state");
+        const ops = JSON.parse(frame.holds.find(h => h.hold === b.holdId)!.members.get(2)!);
+        assert(ops.every(([op]: string[]) => op !== "r") && ops.some(([op]: string[]) => op === "a" || op === "s"), JSON.stringify(ops));
+        await client!.call(a.holdId, 6, { name: "Orchard App" });
+        await peer.waitForMember<{name: string}>(b.holdId, 2, m => m.name === "Orchard App");
+      } finally { peer.close(); }
+    });
+    await run("29b. Follow retires the prior member and restores it with a fresh root", async () => {
+      const h = await client!.hold("pi.things.workspace", project, { members: [1], n: 1 });
+      assert(h.members.has(1) && !h.members.has(0), "initial selection");
+      const drop = await client!.follow(h.holdId, [0], 2);
+      assert(drop.retired.join() === "1" && drop.fresh[0].member === 0, "retired children");
+      const back = await client!.follow(h.holdId, [1], 3);
+      assert(back.retired.join() === "0" && back.fresh[0].member === 1, "fresh children");
+      assert(JSON.parse(back.members.get(1)!)[0][0] === "r", "new member generation resets dictionary");
+      client!.release(h.holdId);
+    });
+    await run("29c. Selection contains the two live sessions", async () => {
+      const rows = await rowsOf("pi.things.selection-list", project);
+      assert([sessionA, sessionB].every(id => rows.some((r: any) => r.row === id)), JSON.stringify(rows));
+    });
+    await run("29c2. Scoped selection page reports more rows without changing the full view", async () => {
+      const page = await client!.hold("pi.things.selection-list", { ...project, pageSize: 1 });
+      const data = JSON.parse(page.members.get(0)!);
+      assert(data.rows.length === 1 && data.moreAfter, "one-row window");
+      assert((await rowsOf("pi.things.selection-list", project)).length >= 2, "full projection");
+    });
+    await run("29d. Person mark writes update a held selection", async () => {
+      const h = await client!.hold("pi.things.selection-list", project);
+      const marks = await client!.hold("pi.things.my-marks", project);
+      await client!.call(marks.holdId, 0, { mark: "pi.sessions.starred", row: sessionA, value: true });
+      await client!.waitForMember<any>(h.holdId, 0, v => v.rows.some((r: any) => r.row === sessionA && r.marks["pi.sessions.starred"]));
+      assert((await rowsOf("pi.things.my-marks", project)).some((r: any) => r.row === sessionA && r.value), "stored mark");
+      await client!.callExpectError(marks.holdId, 0, { mark: "pi.sessions.starred", row: "home", value: true });
+    });
+    await run("29e. Request inbox tracks an open elevation and its approval", async () => {
+      const inbox = await client!.hold("pi.things.request-inbox");
+      const ask = await pluginCall("harness.ask_elevation", { ...project, sessionId: sessionA, why: "Review" });
+      await client!.waitForMember<string>(inbox.holdId, 0, rev => rev.includes(ask.request));
+      assert(JSON.parse((await client!.call(inbox.holdId, 1))!) === 1, "one open request");
+      assert(JSON.parse((await client!.call(inbox.holdId, 0))!).rows[0].request === ask.request, "inbox page");
+      await pluginCall("harness.approve_elevation", { request: ask.request });
+      assert(JSON.parse((await client!.call(inbox.holdId, 1))!) === 0, "resolved request");
+      pendingRequest = (await pluginCall("harness.ask_elevation", { ...project, sessionId: sessionB, why: "Edit" })).request;
+    });
+    await run("29f. Share shows elevated party and excludes sibling session", async () => {
+      const rows = await rowsOf("pi.things.share-list", project);
+      assert(rows.some((r: any) => r.party === "agent/" + sessionA && r.elevated), JSON.stringify(rows));
+      assert(!rows.some((r: any) => r.party === "agent/" + sessionB), "pending request gives no grant");
+    });
+    await run("29g. Session elevation dock is scoped to the approved session", async () => {
+      assert((await rowsOf("pi.things.session-elevations", { session: sessionA }))[0].at === projectId, "project grant");
+      assert(!(await rowsOf("pi.things.session-elevations", { session: sessionB })).length, "no sibling grant");
+    });
+    const source = join(fakeHome, "control-fixture");
+    await run("29h. Control catalog validates and previews a folder manifest", async () => {
+      mkdirSync(source);
+      const manifest = join(source, "plugin.json");
+      writeFileSync(manifest, JSON.stringify({ name: "test.folder", version: "1" }));
+      const error = await client!.callExpectError(liveThings, 0, { method: "control.preview", source });
+      assert(error.includes("title"), error);
+      writeFileSync(manifest, JSON.stringify({ name: "test.folder", version: "1", title: "Fixture", description: "Folder test" }));
+      const preview = await pluginCall("control.preview", { source });
+      assert(preview.plugin === "test.folder" && preview.version === "1", JSON.stringify(preview));
+      await pluginCall("control.install_ticket", { ticket: preview.ticket });
+    });
+    await run("29i. Control status counts edited plugins and clears after apply", async () => {
+      assert((await pluginCall("control.to_apply")).toApply === 0, "clean plugin");
+      writeFileSync(join(source, "server.ts"), "export default 123;");
+      assert((await pluginCall("control.to_apply")).toApply === 1, "changed plugin");
+      const control = await client!.hold("pi.control.plugins");
+      assert(JSON.parse(control.members.get(8)!).kind === "changed" && control.members.get(10) === "1", "held catalog status");
+      assert((await pluginCall("control.apply")).applied === 1, "applied plugin");
+      await client!.waitForMember<number>(control.holdId, 10, pending => pending === 0);
+      assert((await pluginCall("control.to_apply")).toApply === 0, "clean after apply");
+    });
+
     // A final text delta can arrive before the worker releases the turn.
     const waitIdle = async (hold: number) => {
       await client!.waitForMember<{ rows: { run: { kind: string } }[] }>(
@@ -2117,6 +2252,28 @@ async function main() {
       agentHoldA = ag.holdId;
       assert(JSON.parse(ag.members.get(2)!).folder === customWs, "cwd did not survive restart");
       workspaceHoldA = (await client.hold("pi.things.workspace", { workspace: sessionA })).holdId;
+    });
+
+    await run("39-live. Restart preserves the selection and its marks", async () => {
+      const rows = await rowsOf("pi.things.selection-list", project);
+      assert(rows.some((r: any) => r.row === sessionA && r.marks["pi.sessions.starred"]), "restored selection");
+      assert((await rowsOf("pi.things.my-marks", project)).some((r: any) => r.row === sessionA && r.value), "restored marks");
+    });
+    await run("39-inbox. Restart recovers the pending request and count", async () => {
+      const h = await client!.hold("pi.things.request-inbox");
+      assert(pendingRequest && JSON.parse(h.members.get(0)!).includes(pendingRequest), "restored inbox revision");
+      assert(JSON.parse((await client!.call(h.holdId, 1))!) === 1, "restored count");
+    });
+    await run("39-share. Restart recovers the active grant in both views", async () => {
+      assert((await rowsOf("pi.things.share-list", project)).some((r: any) => r.party === "agent/" + sessionA && r.elevated), "restored share");
+      assert((await rowsOf("pi.things.session-elevations", { session: sessionA }))[0].at === projectId, "restored dock");
+    });
+    await run("39-revoke. Taking back the grant updates the held session dock", async () => {
+      const dock = await client!.hold("pi.things.session-elevations", { session: sessionA });
+      const th = (await client!.holdRaw("things", 1, "0000000000000000", {})).holdId;
+      await client!.call(th, 0, { method: "harness.take_back_elevation", ...project, sessionId: sessionA });
+      await client!.waitForMember<any>(dock.holdId, 0, v => !v.rows.length);
+      assert(!(await rowsOf("pi.things.share-list", project)).some((r: any) => r.elevated), "share revoked");
     });
 
     // Inspect only the temporary daemon WAL, read-only. The public Wire view
@@ -5027,6 +5184,14 @@ async function main() {
         assert(list.rows.length === 2 && list.rows[0].id === "node-base" && list.rows[1].id === "node-top", JSON.stringify(list));
       });
 
+      await run("136a. Canvas rejects invalid geometry without persisting a partial item", async () => {
+        await client!.callExpectError(p3ThingsHold(), 0, { method: "canvas.items.add", board: boardId, id: "bad-size", w: -1 });
+        const rows = JSON.parse((await client!.call(p3ThingsHold(), 0, { method: "canvas.items.list", board: boardId }))!).rows;
+        assert(!rows.some((r: any) => r.id === "bad-size"), "invalid item persisted");
+        const above = JSON.parse((await client!.call(p3ThingsHold(), 0, { method: "canvas.items.list", board: boardId, afterZ: rows[0].z }))!).rows;
+        assert(above.length === rows.filter((r: any) => r.z > rows[0].z).length, "z-filtered listing");
+      });
+
       await run("137. Canvas: canvas.items.move updates x/y coordinates and preserves z/style/body", async () => {
         const mv = JSON.parse(
           (await client!.call(p3ThingsHold(), 0, {
@@ -5098,6 +5263,12 @@ async function main() {
           }))!,
         ) as { version: number; sandbox: string };
         assert(v1.version === 1 && v2.version === 2 && v2.sandbox === "allow-scripts", JSON.stringify({ v1, v2 }));
+      });
+
+      await run("140a. Empty widget HTML fails without consuming a version", async () => {
+        await client!.callExpectError(p3ThingsHold(), 0, { method: "html_widgets.versions.write", widget: widgetId, html: "" });
+        const meta = JSON.parse((await client!.call(p3ThingsHold(), 0, { method: "html_widgets.meta.get", widget: widgetId }))!);
+        assert(meta.latestVersion === 2, "rejected write changed the latest version");
       });
 
       await run("141. HTML Widgets: html_widgets.versions.get returns stored HTML with strict sandbox CSP", async () => {

@@ -201,27 +201,110 @@ pub fn control_register_plugin(
     st.finalize()
 }
 
-/// Counts plugins whose on-disk file changed since last register/apply (`switches.test.ts` #1881).
-pub fn control_to_apply_count(db: marrow.cyto_sqlite.Db) -> u64
-    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs }
-    fails { ControlPluginError }
-{
+priv fn cp_catalog(data: str, admin: marrow.ribo_auth.AdminPluginsPolicy) -> marrow.ribo_plugins.ControlCatalog
+    needs { std.sys.Fs, marrow.sys.PiSysFfi } fails { ControlPluginError } {
+    let root = "$data/plugins"
+    let base = match try marrow.ribo_plugins.SourcesBase.open(data, root, "$data/server/plugin-copies") {
+        .Ok(v) => v
+        .Err(e) => fail .Io { message: "Cannot read plugin sources: $e" }
+    }
+    base.admin_sources = admin.sources.clone()
+    base.denied_sources = admin.deny.clone()
+    let policy = marrow.ribo_plugins.default_plugins_policy()
+    policy.own_folder_on = admin.own_folder
+    match marrow.ribo_plugins.ControlCatalog.open(.Owner, base, policy, root, ROAMD_VERSION) {
+        .Ok(v) => v
+        .Err(message) => fail .Invalid { message }
+    }
+}
+
+priv fn cp_folder(view: marrow.ribo_plugins.ControlCatalog, source: str, data: str, admin: marrow.ribo_auth.AdminPluginsPolicy)
+    -> (str, marrow.ribo_plugins.PluginManifest) needs { std.sys.Fs, marrow.sys.PiSysFfi } fails { ControlPluginError } {
+    let (key, request) = match view.resolve(source, data) {
+        .Ok(v) => v
+        .Err(message) => fail .Invalid { message }
+    }
+    if !key.starts_with("dir:") { fail .Invalid { message: "a folder source is required" } }
+    let path = key[4..key.len()].clone()
+    let allowed = admin.allow_sources.is_empty() || admin.sources.contains(request)
+    for pattern in admin.allow_sources {
+        if pattern is .Folder { path: glob } && wildcard_match_plugin(glob, path) { allowed = true }
+    }
+    if !allowed { fail .Invalid { message: "source denied by policy" } }
+    let preview = match view.preview(source, data) {
+        .Ok(v) => v
+        .Err(message) => fail .Invalid { message }
+    }
+    for pat in admin.deny {
+        if wildcard_match_plugin(pat, preview.manifest.name) { fail .Invalid { message: "plugin denied by policy" } }
+    }
+    (path, preview.manifest)
+}
+
+priv fn cp_changes(db: marrow.cyto_sqlite.Db) -> Vec<(str, str)>
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs } fails { ControlPluginError } {
     control_init_db(db)?
-    let st = match try db.prepare("SELECT dir_path, file_digest FROM roam_ctrl_plugins WHERE dir_path != '';") {
+    let st = match try db.prepare("SELECT name, dir_path, file_digest FROM roam_ctrl_plugins WHERE dir_path != '';") {
         .Ok(s) => s
         .Err(e) => fail cp_sql_err(e)
     }
-    let changed: u64 = 0u64
-    while match try st.step() { .Ok(.Row) => true, _ => false } {
-        let dir = (try st.col_text(0)).ok() ?? ""
-        let saved = (try st.col_text(1)).ok() ?? ""
-        let now_digest = cp_file_digest_str(dir)
-        if now_digest != saved {
-            changed += 1u64
+    defer st.finalize()
+    let changes: Vec<(str, str)> = []
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        while st.step()? == .Row {
+            let digest = cp_file_digest_str(st.col_text(1)?)
+            if digest != st.col_text(2)? { changes.push((st.col_text(0)?, digest)) }
         }
     }
-    st.finalize()
-    changed
+    if res is .Err(e) { fail cp_sql_err(e) }
+    changes
+}
+
+priv fn cp_status(db: marrow.cyto_sqlite.Db, view: marrow.ribo_plugins.ControlCatalog) -> marrow.ribo_plugins.ControlStatus
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs } fails { ControlPluginError } {
+    let marks = marrow.ribo_plugins.empty_plugin_marks()
+    for pair in cp_changes(db)? { marks.dirty.push(pair.0.clone()) }
+    let rows = cp_store_rows(db)?
+    view.status(rows.view_of(), marrow.ribo_plugins.EntryInputs {
+        marks, failures: [], applied: marrow.ribo_plugins.AppliedIdentity { entries: [] },
+        owed: marrow.ribo_plugins.empty_owed_state(), projection: [],
+    }, 0u64)
+}
+
+priv fn cp_web_status(db: marrow.cyto_sqlite.Db, data: str, admin: marrow.ribo_auth.AdminPluginsPolicy)
+    -> (str, str, u64, str) needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs, marrow.sys.PiSysFfi } fails { ControlPluginError } {
+    let view = cp_catalog(data, admin)?
+    let state = cp_status(db, view)?
+    let rows = std.json.Writer.new()
+    rows.array { mut a =>
+        for r in state.rows {
+            a.object { mut w =>
+                w.field_str("name", r.name)
+                w.field_str("origin", r.origin)
+                w.field_str("state", r.state)
+                w.field_array("needs") { mut list => for name in r.needs { list.str(name) } }
+            }
+        }
+    }
+    let status = match state.status {
+        .Failed { count } => "{\"kind\":\"failed\",\"count\":$count}"
+        .Policy => "{\"kind\":\"policy\"}"
+        .Restart => "{\"kind\":\"restart\"}"
+        .Changed { count } => "{\"kind\":\"changed\",\"count\":$count}"
+        .Updates { count } => "{\"kind\":\"updates\",\"count\":$count}"
+        .None => "{\"kind\":\"none\"}"
+    }
+    let seq = control_last_apply_seq(db)?
+    let last = if seq is .Some(n) { "{\"seq\":$n}" }
+        else if view.last_apply is .Some(record) { "{\"seq\":${record.seq}}" } else { "null" }
+    ("{\"rows\":${rows.finish()},\"moreAfter\":false}", status, state.to_apply, last)
+}
+
+pub fn control_to_apply_count(db: marrow.cyto_sqlite.Db, data: str, admin: marrow.ribo_auth.AdminPluginsPolicy = marrow.ribo_auth.AdminPluginsPolicy.default())
+    -> u64 needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs, marrow.sys.PiSysFfi } fails { ControlPluginError } {
+    let view = cp_catalog(data, admin)?
+    if view.validate() is .Err(message) { fail .Invalid { message } }
+    cp_status(db, view)?.to_apply
 }
 
 /// Returns the monotonic sequence number of the most recent recorded `control_apply`, or `None`.
@@ -255,24 +338,10 @@ pub fn control_apply(db: marrow.cyto_sqlite.Db) -> u64
         .Ok(_) => ()
         .Err(e) => fail cp_sql_err(e)
     }
-    let st = match try db.prepare("SELECT name, dir_path, file_digest FROM roam_ctrl_plugins WHERE dir_path != '';") {
-        .Ok(s) => s
-        .Err(e) => {
-            db.rollback()
-            fail cp_sql_err(e)
-        }
+    let updates = match try cp_changes(db) {
+        .Ok(rows) => rows
+        .Err(e) => { db.rollback(); fail e }
     }
-    let updates: Vec<(str, str)> = []
-    while match try st.step() { .Ok(.Row) => true, _ => false } {
-        let name = (try st.col_text(0)).ok() ?? ""
-        let dir = (try st.col_text(1)).ok() ?? ""
-        let saved = (try st.col_text(2)).ok() ?? ""
-        let now_digest = cp_file_digest_str(dir)
-        if now_digest != saved {
-            updates.push((name, now_digest))
-        }
-    }
-    st.finalize()
     for i in 0..updates.len() {
         let stu = match try db.prepare("UPDATE roam_ctrl_plugins SET file_digest = ?1 WHERE name = ?2;") {
             .Ok(s) => s
@@ -360,56 +429,47 @@ pub fn control_switch_plugins(
 }
 
 /// Lists plugins with switch state, requires, needs (requirements currently off), and formatted CLI line (`#1888`).
-pub fn control_list_plugins(db: marrow.cyto_sqlite.Db) -> Vec<ControlPluginRow>
-    needs { marrow.cyto_sqlite.SqlSys }
-    fails { ControlPluginError }
-{
+priv fn cp_store_rows(db: marrow.cyto_sqlite.Db) -> Vec<marrow.ribo_plugins.PluginRow>
+    needs { marrow.cyto_sqlite.SqlSys } fails { ControlPluginError } {
     control_init_db(db)?
-    let st = match try db.prepare("SELECT name, origin, version, is_on, switch_from, requires_csv FROM roam_ctrl_plugins ORDER BY name ASC;") {
-        .Ok(s) => s
-        .Err(e) => fail cp_sql_err(e)
-    }
-    let raw: Vec<(str, str, str, bool, str, Vec<str>)> = []
-    while match try st.step() { .Ok(.Row) => true, _ => false } {
-        raw.push((
-            (try st.col_text(0)).ok() ?? "",
-            (try st.col_text(1)).ok() ?? "yours",
-            (try st.col_text(2)).ok() ?? "0.0.0",
-            st.col_i64(3) == 1i64,
-            (try st.col_text(4)).ok() ?? "default",
-            cp_split_csv((try st.col_text(5)).ok() ?? ""),
-        ))
-    }
-    st.finalize()
-    let out: Vec<ControlPluginRow> = []
-    for i in 0..raw.len() {
-        let (name, origin, version, is_on, switch_from, reqs) = raw[i]
-        let missing_reqs: Vec<str> = []
-        for r in 0..reqs.len() {
-            let req_name = reqs[r]
-            let req_on = false
-            for j in 0..raw.len() {
-                if raw[j].0 == req_name {
-                    req_on = raw[j].3
-                    break
-                }
-            }
-            if !req_on {
-                missing_reqs.push(req_name.clone())
-            }
+    let out: Vec<marrow.ribo_plugins.PluginRow> = []
+    let res: Result<(), marrow.cyto_sqlite.SqlError> = try {
+        let st = db.prepare("SELECT name, origin, version, is_on, switch_from, requires_csv, dir_path FROM roam_ctrl_plugins ORDER BY name;")?
+        defer st.finalize()
+        while st.step()? == .Row {
+            let name = st.col_text(0)?
+            let origin = st.col_text(1)?
+            let enabled = st.col_i64(3) != 0
+            out.push(marrow.ribo_plugins.PluginRow {
+                plugin: name.clone(), root: origin.clone(), dir: st.col_text(6)?, origin,
+                root_required: false, warnings: [], has_readme: false, has_changelog: false, verdict: .Chosen,
+                switch: .Some(.Free { on: enabled, from: st.col_text(4)? }),
+                manifest: .Some(marrow.ribo_plugins.PluginManifest {
+                    name: name.clone(), version: st.col_text(2)?, title: name, description: "", icon: .None,
+                    reqs: cp_split_csv(st.col_text(5)?), default_on: enabled,
+                }),
+            })
         }
-        let state = if is_on { "loaded" } else { "off" }
-        let line = format_plugin_list_line(origin, name, is_on, version)
+    }
+    if res is .Err(e) { fail cp_sql_err(e) }
+    out
+}
+
+pub fn control_list_plugins(db: marrow.cyto_sqlite.Db) -> Vec<ControlPluginRow>
+    needs { marrow.cyto_sqlite.SqlSys } fails { ControlPluginError } {
+    let rows = cp_store_rows(db)?
+    let inputs = marrow.ribo_plugins.EntryInputs {
+        marks: marrow.ribo_plugins.empty_plugin_marks(), failures: [], applied: marrow.ribo_plugins.AppliedIdentity { entries: [] },
+        owed: marrow.ribo_plugins.empty_owed_state(), projection: [],
+    }
+    let out: Vec<ControlPluginRow> = []
+    for entry in marrow.ribo_plugins.judged_rows(rows.view_of(), inputs) {
+        let .Some(m) = entry.row.manifest else { continue }
+        let .Some(.Free { on, from }) = entry.switch else { continue }
         out.push(ControlPluginRow {
-            name: name.clone(),
-            origin: origin.clone(),
-            version: version.clone(),
-            on: is_on,
-            switch_from: switch_from.clone(),
-            state,
-            required_plugins: reqs.clone(),
-            missing_reqs,
-            line,
+            name: m.name.clone(), origin: entry.row.origin.clone(), version: m.version.clone(),
+            on, switch_from: from.clone(), state: entry.state.kind_name(), required_plugins: m.reqs.clone(),
+            missing_reqs: entry.needs.clone(), line: format_plugin_list_line(entry.row.origin, m.name, on, m.version),
         })
     }
     out
@@ -417,23 +477,18 @@ pub fn control_list_plugins(db: marrow.cyto_sqlite.Db) -> Vec<ControlPluginRow>
 
 /// Installs a folder plugin source by reading real `plugin.json` from disk (`#1775`, `#1878`).
 pub fn control_install_folder_source(
+    view: marrow.ribo_plugins.ControlCatalog, data: str, admin: marrow.ribo_auth.AdminPluginsPolicy,
     db: marrow.cyto_sqlite.Db,
-    source_path: str,
+    source: str,
 ) -> (ControlSourceRow, Vec<str>)
-    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs }
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs, marrow.sys.PiSysFfi }
     fails { ControlPluginError }
 {
     control_init_db(db)?
-    let manifest_path = std.path.join(source_path, "plugin.json")
-    let raw_bytes = match try std.sys.Fs.read(manifest_path) {
-        .Ok(b) => b
-        .Err(e) => fail .Io { message: "cannot read $manifest_path: $e" }
-    }
-    let raw_text = (try std.text.from_utf8_slice(raw_bytes.view_of())).ok()
-        ?? fail .Invalid { message: "invalid utf-8 in $manifest_path" }
-    let pname = cp_json_str(raw_text, "name")
-        ?? fail .Invalid { message: "plugin.json missing 'name'" }
-    let version = cp_json_str(raw_text, "version") ?? "0.0.0"
+    let (source_path, manifest) = cp_folder(view, source, data, admin)?
+    let pname = manifest.name
+    let version = manifest.version
+    let reqs = manifest.reqs
     let st = match try db.prepare("INSERT INTO roam_ctrl_sources(source, layer, plugins_csv) VALUES(?1, 'app', ?2) ON CONFLICT(source) DO UPDATE SET plugins_csv = excluded.plugins_csv;") {
         .Ok(s) => s
         .Err(e) => fail cp_sql_err(e)
@@ -442,7 +497,7 @@ pub fn control_install_folder_source(
     let _ = try st.bind_text(2, pname)
     let _ = try st.step()
     st.finalize()
-    control_register_plugin(db, pname, "yours", version, source_path, "", true)?
+    control_register_plugin(db, pname, "yours", version, source_path, cp_join_csv(reqs.view_of()), true)?
     let row = ControlSourceRow {
         source: source_path.clone(),
         layer: "app",
@@ -489,24 +544,18 @@ priv fn cp_join_csv(items: [str]) -> str {
 /// Reads real `plugin.json` from `source_path`, inspects required plugins currently switched off,
 /// records a ticket in SQLite `roam_ctrl_tickets`, and offers those requirements (`#1845`).
 pub fn control_preview_source(
+    view: marrow.ribo_plugins.ControlCatalog, data: str, admin: marrow.ribo_auth.AdminPluginsPolicy,
     db: marrow.cyto_sqlite.Db,
-    source_path: str,
+    source: str,
 ) -> ControlPreviewResult
-    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs }
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs, marrow.sys.PiSysFfi }
     fails { ControlPluginError }
 {
     control_init_db(db)?
-    let manifest_path = std.path.join(source_path, "plugin.json")
-    let raw_bytes = match try std.sys.Fs.read(manifest_path) {
-        .Ok(b) => b
-        .Err(e) => fail .Io { message: "cannot read $manifest_path: $e" }
-    }
-    let raw_text = (try std.text.from_utf8_slice(raw_bytes.view_of())).ok()
-        ?? fail .Invalid { message: "invalid utf-8 in $manifest_path" }
-    let pname = cp_json_str(raw_text, "name")
-        ?? fail .Invalid { message: "plugin.json missing 'name'" }
-    let version = cp_json_str(raw_text, "version") ?? "0.0.0"
-    let reqs = cp_json_str_array(raw_text, "requires") ?? []
+    let (source_path, manifest) = cp_folder(view, source, data, admin)?
+    let pname = manifest.name
+    let version = manifest.version
+    let reqs = manifest.reqs
     let offered: Vec<str> = []
     for i in 0..reqs.len() {
         if cp_plugin_is_on(db, reqs[i])? == .Some(false) {
@@ -534,12 +583,13 @@ pub fn control_preview_source(
 /// Installs a previewed source ticket, verifying no requirement changed switch state since preview
 /// and turning on the requested `turn_on` requirements in SQLite (`#1845`).
 pub fn control_install_with_ticket(
+    view: marrow.ribo_plugins.ControlCatalog, data: str, admin: marrow.ribo_auth.AdminPluginsPolicy,
     db: marrow.cyto_sqlite.Db,
     db_path: str,
     ticket: str,
     turn_on: [str],
 ) -> (ControlSourceRow, bool)
-    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs }
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs, marrow.sys.PiSysFfi }
     fails { ControlPluginError }
 {
     control_init_db(db)?
@@ -563,6 +613,10 @@ pub fn control_install_with_ticket(
     st.finalize()
     let .Some((source_path, pname, version, reqs_csv, offered_csv)) = row_opt else {
         fail .NotFound { message: "unknown ticket: $ticket" }
+    }
+    let (current, manifest) = cp_folder(view, source_path, data, admin)?
+    if current != source_path || manifest.name != pname || manifest.version != version || cp_join_csv(manifest.reqs.view_of()) != reqs_csv {
+        fail .Invalid { message: "Source changed since preview" }
     }
     let reqs = cp_split_csv(reqs_csv)
     let offered = cp_split_csv(offered_csv)
@@ -603,28 +657,21 @@ pub fn control_install_with_ticket(
 /// Updates all listed plugin sources as one batch, judging the post-update plugin name set
 /// together so one source giving up a name another takes succeeds atomically (`#1849`).
 pub fn control_update_all_sources(
+    view: marrow.ribo_plugins.ControlCatalog, data: str, admin: marrow.ribo_auth.AdminPluginsPolicy,
     db: marrow.cyto_sqlite.Db,
     source_paths: [str],
 ) -> Vec<(str, str)>
-    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs }
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs, marrow.sys.PiSysFfi }
     fails { ControlPluginError }
 {
     control_init_db(db)?
     let staged: Vec<(str, str, str, str)> = [] // (source, new_name, new_version, reqs_csv)
     let target_names: Vec<str> = []
     for i in 0..source_paths.len() {
-        let src = source_paths[i]
-        let manifest_path = std.path.join(src, "plugin.json")
-        let raw_bytes = match try std.sys.Fs.read(manifest_path) {
-            .Ok(b) => b
-            .Err(e) => fail .Io { message: "cannot read $manifest_path: $e" }
-        }
-        let raw_text = (try std.text.from_utf8_slice(raw_bytes.view_of())).ok()
-            ?? fail .Invalid { message: "invalid utf-8 in $manifest_path" }
-        let pname = cp_json_str(raw_text, "name")
-            ?? fail .Invalid { message: "plugin.json missing 'name'" }
-        let version = cp_json_str(raw_text, "version") ?? "0.0.0"
-        let reqs_csv = cp_join_csv((cp_json_str_array(raw_text, "requires") ?? []).view_of())
+        let (src, manifest) = cp_folder(view, source_paths[i], data, admin)?
+        let pname = manifest.name
+        let version = manifest.version
+        let reqs_csv = cp_join_csv(manifest.reqs.view_of())
         for j in 0..target_names.len() {
             if target_names[j] == pname {
                 fail .Invalid { message: "duplicate plugin name in update batch: $pname" }
@@ -858,11 +905,18 @@ pub fn control_dispatch_json(
     data_dir: str,
     method: str,
     args_json: str,
+    admin: marrow.ribo_auth.AdminPluginsPolicy = marrow.ribo_auth.AdminPluginsPolicy.default(),
 ) -> str
-    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs }
+    needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs, marrow.sys.PiSysFfi }
     fails { ControlPluginError }
 {
     control_init_db(db)?
+    if method == "control.to_apply" {
+        let count = control_to_apply_count(db, data_dir, admin)?
+        return "{\"toApply\":$count}"
+    }
+    let view = cp_catalog(data_dir, admin)?
+    if view.validate() is .Err(message) { fail .Invalid { message } }
     if method == "control.switch" || method == "plugin-switch" {
         let names = cp_json_str_array(args_json, "plugins")
             ?? fail .Invalid { message: "pi-roam: not a switch: missing plugins array" }
@@ -926,7 +980,7 @@ pub fn control_dispatch_json(
     if method == "control.install" || method == "plugin-install" {
         let source = cp_json_str(args_json, "source")
             ?? fail .Invalid { message: "plugin-install requires string 'source'" }
-        let (row, lines) = control_install_folder_source(db, source)?
+        let (row, lines) = control_install_folder_source(view, data_dir, admin, db, source)?
         let w = std.json.Writer.new()
         w.object { mut w =>
             w.field_str("kind", "installed")
@@ -944,7 +998,7 @@ pub fn control_dispatch_json(
     if method == "control.preview" {
         let source = cp_json_str(args_json, "source")
             ?? fail .Invalid { message: "control.preview requires string 'source'" }
-        let p = control_preview_source(db, source)?
+        let p = control_preview_source(view, data_dir, admin, db, source)?
         let w = std.json.Writer.new()
         w.object { mut w =>
             w.field_str("kind", "ready")
@@ -961,7 +1015,7 @@ pub fn control_dispatch_json(
         let ticket = cp_json_str(args_json, "ticket")
             ?? fail .Invalid { message: "control.install_ticket requires string 'ticket'" }
         let turn_on = cp_json_str_array(args_json, "turnOn") ?? []
-        let (row, switched) = control_install_with_ticket(db, db_path, ticket, turn_on.view_of())?
+        let (row, switched) = control_install_with_ticket(view, data_dir, admin, db, db_path, ticket, turn_on.view_of())?
         let w = std.json.Writer.new()
         w.object { mut w =>
             w.field_str("kind", "installed")
@@ -975,7 +1029,7 @@ pub fn control_dispatch_json(
     if method == "control.update_all" {
         let sources = cp_json_str_array(args_json, "sources")
             ?? fail .Invalid { message: "control.update_all requires 'sources' array" }
-        let outcomes = control_update_all_sources(db, sources.view_of())?
+        let outcomes = control_update_all_sources(view, data_dir, admin, db, sources.view_of())?
         let w = std.json.Writer.new()
         w.object { mut w =>
             w.field_array("sources") { mut w =>
@@ -1016,14 +1070,6 @@ pub fn control_dispatch_json(
     if method == "control.config" || method == "config" {
         let files = control_read_config_checked(data_dir)
         return cp_write_config_json(files.view_of())
-    }
-    if method == "control.to_apply" {
-        let count = control_to_apply_count(db)?
-        let w = std.json.Writer.new()
-        w.object { mut w =>
-            w.field_u64("toApply", count)
-        }
-        return w.finish()
     }
     if method == "control.apply" {
         let applied = control_apply(db)?
