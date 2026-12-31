@@ -757,6 +757,65 @@ async function main() {
   };
 
   try {
+    await runScenario("Auth logout: requires exactly one provider", async (env) => {
+      for (const args of [[], ["--api-key"], ["radius", "extra"]]) {
+        const res = await runMito(bin, ["auth", "logout", ...args], env);
+        assert(res.code === 1 && res.stdout === "" && res.stderr === "Usage: pi auth logout <provider>\n", JSON.stringify(res));
+      }
+      return "all three invalid invocations print usage";
+    });
+
+    const oauth = { type: "oauth", access: "access", refresh: "refresh", expires: Date.now() + 3_600_000 };
+    for (const fixture of [
+      { label: "removes an account login", provider: "radius", stored: { radius: oauth }, remaining: {},
+        stdout: "Logged out of Radius." },
+      { label: "removes an API key by name and keeps other credentials", provider: "OpenAI",
+        stored: { openai: { type: "api_key", key: "sk-test" }, radius: { ...oauth, accountId: "account-fixture" } },
+        remaining: { radius: { ...oauth, accountId: "account-fixture" } },
+        stdout: "Removed stored API key for OpenAI. Environment variables and models.json config are unchanged." },
+      { label: "succeeds repeatedly without stored credentials", provider: "radius", stored: {}, remaining: {}, repeat: true,
+        stdout: "No stored credentials for Radius. Environment variables and models.json config are unchanged." },
+      { label: "removes an unloaded provider by ID", provider: "extension-provider",
+        stored: { "extension-provider": oauth }, remaining: {}, stdout: "Logged out of extension-provider." },
+      { label: "reports credential removal failure", provider: "radius", stored: { radius: oauth },
+        remaining: { radius: oauth }, storageFailure: true,
+        stderr: /^Logout failed: .*auth\.json temp file\n$/ },
+      { label: "reports synchronization failure after removal commits", provider: "radius",
+        stored: { radius: oauth }, remaining: {}, syncFailure: true,
+        stderr: /^Credentials removed for Radius, but local model state could not be synchronized: .*Malformed models-store\.json\n$/ },
+      { label: "rejects an unknown provider and lists stored credentials", provider: "nope",
+        stored: { radius: oauth }, remaining: { radius: oauth },
+        stderr: /^Unknown provider "nope"\.\nStored credentials: radius\n$/ },
+    ]) {
+      await runScenario(`Auth logout: ${fixture.label}`, async (env) => {
+        const authPath = join(env.agentDir, "auth.json");
+        const modelsPath = join(env.agentDir, "models.json");
+        const modelsBefore = readFileSync(modelsPath, "utf8");
+        writeFileSync(authPath, JSON.stringify(fixture.stored), { mode: 0o600 });
+        if (fixture.storageFailure) mkdirSync(authPath + ".tmp");
+        if (fixture.syncFailure) writeFileSync(join(env.agentDir, "models-store.json"), "{broken");
+
+        for (let i = 0; i < (fixture.repeat ? 2 : 1); i++) {
+          const res = await runMito(bin, ["auth", "logout", fixture.provider], env);
+          if (fixture.stderr) {
+            assert(res.code === 1 && res.stdout === "" && fixture.stderr.test(res.stderr), JSON.stringify(res));
+          } else {
+            assert(res.code === 0 && res.stderr === "" && res.stdout === fixture.stdout + "\n", JSON.stringify(res));
+          }
+        }
+
+        const stored = JSON.parse(readFileSync(authPath, "utf8"));
+        assert(Object.keys(stored).length === Object.keys(fixture.remaining).length, "wrong number of credentials");
+        for (const [provider, credential] of Object.entries(fixture.remaining)) {
+          assert(stored[provider] && Object.keys(stored[provider]).length === Object.keys(credential).length
+            && Object.entries(credential).every(([key, value]) => stored[provider][key] === value),
+          `stored credential for ${provider} changed`);
+        }
+        assert(readFileSync(modelsPath, "utf8") === modelsBefore, "models.json changed");
+        return "verified exit status, terminal output, and persisted credentials";
+      });
+    }
+
     const authCheck = ["auth", "check", "--provider", "openai", "--json"];
     for (const fixture of [
       { label: "stored key is ready", stored: { type: "api_key", key: "stored-key" }, code: 0, status: "ready" },
@@ -959,7 +1018,7 @@ async function main() {
       { label: "older prerelease", version: "1.12.0-beta.20", expected: "up to date", calls: 1 },
       { label: "release notes and package name", version: "9.0.0", expected: "@fixture/pi: 9.0.0", notes: true, calls: 1 },
       { label: "explicit retry", version: "1.13.0", expected: "Update available", errors: 2, calls: 3 },
-      { label: "rejects invalid release metadata", version: "unavailable", expected: "Invalid release version", calls: 3, code: 1 },
+      { label: "rejects invalid release metadata", version: "\x1b[31munavailable\x1b[0m\x07", expected: "Invalid release version", calls: 3, code: 1 },
       { label: "server failure", version: "1.13.0", expected: "HTTP 503", errors: 3, calls: 3, code: 1 },
       { label: "offline environment", version: "1.13.0", expected: "Offline:", offline: true, calls: 0 },
       { label: "offline flag", version: "1.13.0", expected: "Offline:", flags: ["--offline"], calls: 0 },
@@ -971,7 +1030,7 @@ async function main() {
         const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
           requests.push(req.headers);
           if (requests.length <= (fixture.errors ?? 0)) return new Response(null, { status: 503 });
-          return Response.json({ version: fixture.version, ...(fixture.notes ? { packageName: "@fixture/pi", note: "  Release notes  " } : {}) });
+          return Response.json({ version: fixture.version, ...(fixture.notes ? { packageName: "\x1b[31m@fixture/pi\x1b[0m\r", note: "  Release \x1b]8;;https://example.invalid\x07notes\x1b]8;;\x07\x7f  " } : {}) });
         } });
         env.env.PI_VERSION_CHECK_URL = server.url.href;
         if (fixture.offline) env.env.PI_OFFLINE = "1";
@@ -984,9 +1043,16 @@ async function main() {
             const res = await runMito(bin, [...(fixture.flags ?? []), "version-check"], env);
             assert(res.code === (fixture.code ?? 0) && (res.stdout + res.stderr).includes(fixture.expected), JSON.stringify(res));
             if (fixture.notes) assert(res.stdout.includes("\nRelease notes\n"), res.stdout);
+            assert(!/[\x00-\x09\x0b-\x1f\x7f-\x9f]/u.test(res.stdout + res.stderr), JSON.stringify(res));
           }
           assert(requests.length === fixture.calls, `expected ${fixture.calls} requests, got ${requests.length}`);
           assert(requests.every(h => h.get("accept") === "application/json" && h.get("user-agent")?.startsWith("pi/1.12.0 ")), "wrong version-check request headers");
+          if (fixture.label === "rejects invalid release metadata") {
+            env.env.PI_VERSION_CHECK_URL = "bad-url-\x1b[31mfixture\x07";
+            const invalidUrl = await runMito(bin, ["version-check"], env);
+            assert(invalidUrl.code === 1 && invalidUrl.stderr.includes("bad-url-fixture"), JSON.stringify(invalidUrl));
+            assert(!/[\x00-\x09\x0b-\x1f\x7f-\x9f]/u.test(invalidUrl.stderr), JSON.stringify(invalidUrl));
+          }
           return `${requests.length} requests`;
         } finally { server.stop(true); }
       });
