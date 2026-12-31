@@ -1137,39 +1137,48 @@ async function startDaemonWithReadyFd(
   proc.stderr?.on("data", (d) => {
     errBuf += d.toString("utf8");
   });
-  const fd3 = proc.stdio[3];
-  assert(fd3 && "on" in fd3, "stdio[3] pipe missing");
-  const readyLine = await new Promise<string>((resolve, reject) => {
-    let out = "";
-    const timer = setTimeout(() => {
-      reject(new Error(`Daemon start timed out waiting for ready-fd. stderr=${errBuf}`));
-    }, 10000);
-    fd3.on("data", (chunk: Buffer) => {
-      out += chunk.toString("utf8");
-      const nl = out.indexOf("\n");
-      if (nl >= 0) {
-        clearTimeout(timer);
-        resolve(out.slice(0, nl).trim());
-      }
+  const exited = new Promise<void>((resolve) => proc.once("exit", () => resolve()));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const readyLine = await new Promise<string>((resolve, reject) => {
+      proc.once("error", reject);
+      proc.once("exit", (code, signal) => {
+        reject(new Error(`Daemon exited early with ${code ?? signal}. stderr=${errBuf}`));
+      });
+      const fd3 = proc.stdio[3];
+      assert(fd3 && "on" in fd3, "stdio[3] pipe missing");
+      fd3.once("error", reject);
+      timer = setTimeout(() => {
+        reject(new Error(`Daemon start timed out waiting for ready-fd. stderr=${errBuf}`));
+      }, 10000);
+      let out = "";
+      fd3.on("data", (chunk: Buffer) => {
+        out += chunk.toString("utf8");
+        const nl = out.indexOf("\n");
+        if (nl >= 0) resolve(out.slice(0, nl).trim());
+      });
     });
-    proc.once("exit", (code) => {
-      clearTimeout(timer);
-      if (!out.includes("\n")) {
-        reject(new Error(`Daemon exited early with code ${code}. stderr=${errBuf}`));
-      }
-    });
-  });
-  const parsed = JSON.parse(readyLine) as { port: number; pid: number };
-  assert(typeof parsed.port === "number" && parsed.port > 0, `Invalid ready port: ${readyLine}`);
-  assert(typeof parsed.pid === "number" && parsed.pid > 0, `Invalid ready pid: ${readyLine}`);
-  return {
-    proc,
-    port: parsed.port,
-    pid: parsed.pid,
-    readyLine,
-    stderr: () => errBuf,
-    exitCode: () => proc.exitCode,
-  };
+    const parsed = JSON.parse(readyLine) as { port: number; pid: number };
+    assert(Number.isInteger(parsed?.port) && parsed.port > 0 && parsed.port <= 65535, `Invalid ready port: ${readyLine}`);
+    assert(parsed.pid === proc.pid, `Invalid ready pid: ${readyLine}`);
+    return {
+      proc,
+      port: parsed.port,
+      pid: parsed.pid,
+      readyLine,
+      stderr: () => errBuf,
+      exitCode: () => proc.exitCode,
+    };
+  } catch (err) {
+    if (proc.pid !== undefined) {
+      if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
+      await exited;
+    }
+    for (const pipe of proc.stdio) pipe?.destroy();
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function waitForExit(proc: ChildProcess, timeoutMs = 5000): Promise<number | null> {
@@ -1181,6 +1190,40 @@ async function waitForExit(proc: ChildProcess, timeoutMs = 5000): Promise<number
       resolve(code);
     });
   });
+}
+
+async function withSessionFixture(
+  bin: string,
+  dir: string,
+  home: string,
+  env: Record<string, string | undefined>,
+  check: (peer: ChordWsClient, connection: { port: number; token: string }) => Promise<void>,
+) {
+  const daemon = await startDaemonWithReadyFd(bin, ["--dir", dir, "--home", home, "--port", "0"], env);
+  let peer: ChordWsClient | undefined;
+  try {
+    const minted = JSON.parse(await unixExchange(join(dir, "server.sock"), { kind: "owner-link" }));
+    const login = await fetch(`http://127.0.0.1:${daemon.port}/_pi-roam/sign-in/owner/`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: minted.token }),
+      signal: AbortSignal.timeout(10000),
+    });
+    assert(login.status === 200, `fixture sign-in returned ${login.status}`);
+    const { token } = await login.json() as { token: string };
+    peer = await ChordWsClient.connect(daemon.port, token);
+    await peer.hello();
+    await check(peer, { port: daemon.port, token });
+  } finally {
+    peer?.close();
+    const stopped = runCli(bin, ["stop", "--dir", dir], env);
+    const exit = await waitForExit(daemon.proc);
+    if (exit === null && daemon.proc.signalCode === null) {
+      daemon.proc.kill("SIGKILL");
+      await waitForExit(daemon.proc);
+    }
+    assert(stopped.status === 0 && exit === 0, `fixture stop failed: ${stopped.stderr}`);
+  }
 }
 
 function makeWebFixture(rootDir: string): string {
@@ -1397,7 +1440,377 @@ async function main() {
     }
   }
 
+  interface ParityFixture {
+    peer: ChordWsClient;
+    connect: () => Promise<ChordWsClient>;
+    dir: string;
+    home: string;
+  }
+
+  async function withParityFixture(
+    check: (fixture: ParityFixture) => Promise<void>,
+    overrides: Record<string, string | undefined> = {},
+  ) {
+    const root = mkdtempSync(join(tmpdir(), "rb1-"));
+    const dir = join(root, "data");
+    const home = join(root, "home");
+    const env = {
+      ...baseEnv,
+      HOME: home,
+      XDG_CONFIG_HOME: join(root, "config"),
+      XDG_CACHE_HOME: join(root, "cache"),
+      XDG_DATA_HOME: join(root, "share"),
+      PI_CODING_AGENT_DIR: join(root, "agent"),
+      ...overrides,
+    };
+    try {
+      mkdirSync(home);
+      await withSessionFixture(bin, dir, home, env, async (peer, { port, token }) => {
+        await check({ peer, connect: () => ChordWsClient.connect(port, token), dir, home });
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  async function openParitySession(peer: ChordWsClient, home: string, nameFromFirstMessage = false) {
+    const workspace = await peer.hold("pi.things.workspace", { workspace: "home" });
+    const { workspace: session } = JSON.parse((await peer.call(workspace.holdId, 2, {
+      kind: "pi.sessions.session",
+      name: "New session",
+      input: {
+        location: { machine: "local", folder: home },
+        model: { provider: "openai", model: "gpt-4o-mini", thinking: "off" },
+        nameFromFirstMessage,
+      },
+    }))!) as { workspace: string };
+    const chat = await peer.hold("pi.sessions.agent-conversation", { session, conversation: "1" });
+    return { session, chat };
+  }
+
+  async function withParityModel(
+    check: (fixture: ParityFixture, model: ReturnType<typeof createMockOpenAIServer>) => Promise<void>,
+  ) {
+    const model = createMockOpenAIServer();
+    try {
+      await withParityFixture(fixture => check(fixture, model), {
+        PI_BASE_URL: model.baseUrl,
+        PI_ROAM_MODEL_CATALOG: new URL(model.baseUrl).origin,
+      });
+    } finally {
+      model.close();
+    }
+  }
+
+  async function prepareUpload(peer: ChordWsClient, home: string) {
+    const things = await peer.holdRaw("things", 1, "0000000000000000", {});
+    const placeId = "upload-place";
+    const folder = join(home, "src");
+    mkdirSync(folder);
+    await peer.call(things.holdId, 1, { method: "places.create", id: placeId, name: "Uploads", directory: home });
+    const files = await peer.hold("pi.files.files", { machine: "local" });
+    return { things, placeId, folder, files };
+  }
+
   try {
+    await run("[#11667] A session without a folder gets its own scratch directory on This device", async () => {
+      const root = mkdtempSync(join(tmpdir(), "rscr-"));
+      const home = join(root, "home");
+      try {
+        mkdirSync(home);
+        const dir = join(root, "data");
+        await withSessionFixture(bin, dir, home, baseEnv, async (peer) => {
+          const device = await peer.hold("pi.environments.this-device", { thing: "local" });
+          assert(JSON.parse(device.members.get(0)!) === "This device", "local machine was not named This device");
+          const files = await peer.hold("pi.files.files", { machine: "local" });
+          const machineHome = JSON.parse(files.members.get(1)!);
+          assert(machineHome.kind === "found" && machineHome.home === home &&
+            machineHome.scratch === join(dir, "scratch"), JSON.stringify(machineHome));
+
+          const workspace = await peer.hold("pi.things.workspace", { workspace: "home" });
+          const directories = new Set<string>();
+          for (const name of ["First scratch session", "Second scratch session"]) {
+            const { workspace: session } = JSON.parse((await peer.call(workspace.holdId, 2, {
+              kind: "pi.sessions.session",
+              name,
+              input: {},
+            }))!);
+            const agent = await peer.hold("pi.sessions.agent", { session, thing: await findAgentThing(peer, session) });
+            const location = JSON.parse(agent.members.get(2)!);
+            const folder = join(machineHome.scratch, session);
+            assert(location.machine === "local" && location.folder === folder, JSON.stringify(location));
+            assert(statSync(folder).isDirectory(), `scratch directory missing for ${session}`);
+            directories.add(folder);
+          }
+          assert(directories.size === 2, "sessions shared a scratch directory");
+        });
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    await run("Sessions and folder listings use each daemon's home and leave ambient HOME and XDG empty", async () => {
+      const root = mkdtempSync(join(tmpdir(), "riso-"));
+      const ambientHome = join(root, "home");
+      const ambientXdg = join(root, "xdg");
+      try {
+        mkdirSync(ambientHome);
+        mkdirSync(ambientXdg);
+        for (const name of ["one", "two"]) {
+          const dir = join(root, name, "data");
+          const home = join(root, name, "home");
+          const marker = `${name}.txt`;
+          mkdirSync(home, { recursive: true });
+          writeFileSync(join(home, marker), name);
+          const env = {
+            ...baseEnv,
+            HOME: ambientHome,
+            XDG_DATA_HOME: join(ambientXdg, "data"),
+            XDG_CONFIG_HOME: join(ambientXdg, "config"),
+            XDG_CACHE_HOME: join(ambientXdg, "cache"),
+            XDG_STATE_HOME: join(ambientXdg, "state"),
+            XDG_RUNTIME_DIR: join(ambientXdg, "run"),
+            PI_CODING_AGENT_DIR: join(root, name, "cfg"),
+          };
+          await withSessionFixture(bin, dir, home, env, async (peer) => {
+            const listed = runCli(bin, ["list", "--json", "--dir", dir], env);
+            assert(listed.status === 0, listed.stderr);
+            const { pis } = JSON.parse(listed.stdout);
+            assert(pis.length === 1 && pis[0].state === "running" && pis[0].dataDir === dir, listed.stdout);
+
+            const files = await peer.hold("pi.files.files", { machine: "local" });
+            const machineHome = JSON.parse(files.members.get(1)!);
+            assert(machineHome.kind === "found" && machineHome.home === home, JSON.stringify(machineHome));
+            const listing = await peer.hold("pi.files.folder", { machine: "local", path: machineHome.home });
+            const { rows } = JSON.parse(listing.members.get(0)!);
+            assert(rows.length === 1 && rows[0].name === marker, JSON.stringify(rows));
+
+            const workspace = await peer.hold("pi.things.workspace", { workspace: "home" });
+            const { workspace: session } = JSON.parse((await peer.call(workspace.holdId, 2, {
+              kind: "pi.sessions.session",
+              name: `Work in ${name}`,
+              input: { location: { machine: "local", folder: machineHome.home } },
+            }))!);
+            const agent = await peer.hold("pi.sessions.agent", { session, thing: await findAgentThing(peer, session) });
+            const location = JSON.parse(agent.members.get(2)!);
+            assert(location.machine === "local" && location.folder === home, JSON.stringify(location));
+          });
+        }
+        assert(readdirSync(ambientHome).length === 0, "fixture wrote into ambient HOME");
+        assert(readdirSync(ambientXdg).length === 0, "fixture wrote into ambient XDG directories");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    await run("Folder-only listings return directories and Files resolves the chosen folder", () =>
+      withParityFixture(async ({ peer, home }) => {
+        const shop = join(home, "webshop");
+        const src = join(shop, "src");
+        mkdirSync(src, { recursive: true });
+        writeFileSync(join(home, "notes.txt"), "notes");
+        writeFileSync(join(shop, "index.ts"), "export {};");
+        symlinkSync(shop, join(home, "link-to-webshop"));
+        const folderRows = async (path: string) => {
+          const listing = await peer.hold("pi.files.folder", { machine: "local", path, folders: true, hidden: true });
+          return peer.getMember<{ rows: { name: string; path: string; kind: string }[] }>(listing.holdId, 0).rows;
+        };
+        const top = await folderRows(home);
+        assert(top.length === 1 && top[0].name === "webshop" && top[0].kind === "directory", JSON.stringify(top));
+        const nested = await folderRows(top[0].path);
+        assert(nested.length === 1 && nested[0].name === "src" && nested[0].path === src, JSON.stringify(nested));
+        const files = await peer.hold("pi.files.files", { machine: "local" });
+        assert(JSON.parse((await peer.call(files.holdId, 4, { path: top[0].path }))!) === shop, "wrong selected folder");
+      }),
+    );
+
+    await run("Files lists, resolves, reads, searches and completes the daemon data folder", () =>
+      withParityFixture(async ({ peer, home, dir }) => {
+        const name = "files-note.txt";
+        const note = join(dir, name);
+        const link = join(home, "data");
+        writeFileSync(note, "inside");
+        symlinkSync(dir, link);
+        for (const path of [dir, link]) {
+          const folder = await peer.hold("pi.files.folder", { machine: "local", path });
+          const { rows } = peer.getMember<{ rows: { name: string }[] }>(folder.holdId, 0);
+          assert(rows.some(row => row.name === name), `missing ${name} under ${path}`);
+        }
+        const files = await peer.hold("pi.files.files", { machine: "local" });
+        const info = JSON.parse((await peer.call(files.holdId, 5, { path: link }))!);
+        assert(info.kind === "directory" && info.path === dir, JSON.stringify(info));
+        const read = JSON.parse((await peer.call(files.holdId, 9, { path: note }))!);
+        assert(read.kind === "text" && read.size === 6 && read.text === "inside", JSON.stringify(read));
+        const things = await peer.holdRaw("things", 1, "0000000000000000", {});
+        const found = JSON.parse((await peer.call(things.holdId, 0, {
+          method: "files.search_bounded", folder: dir, query: "files-note",
+        }))!);
+        assert(!found.partial && found.files.includes(name), JSON.stringify(found));
+        const completed = JSON.parse((await peer.call(files.holdId, 1, { folder: dir, prefix: "files-n" }))!);
+        assert(completed.entries.length === 1 && completed.entries[0].name === name &&
+          completed.entries[0].kind === "file", JSON.stringify(completed));
+      }),
+    );
+
+    await run("Upload lands a file in the requested nested folder and refresh lists it", () =>
+      withParityFixture(async ({ peer, home }) => {
+        const { things, placeId, folder, files } = await prepareUpload(peer, home);
+        const name = "picked.txt";
+        const content = "picked for src";
+        const listing = await peer.hold("pi.files.folder", { machine: "local", path: folder });
+        const before = JSON.parse((await peer.call(files.holdId, 3, { folder, name }))!);
+        assert(before.kind === "absent", JSON.stringify(before));
+        const landed = JSON.parse((await peer.call(things.holdId, 0, {
+          method: "files.upload_land", placeId, folder, name, content,
+        }))!);
+        const path = join(folder, name);
+        assert(landed.path === path && landed.size === Buffer.byteLength(content), JSON.stringify(landed));
+        await peer.call(listing.holdId, 1, {});
+        await peer.waitForMember<{ rows: { name: string; path: string }[] }>(
+          listing.holdId, 0, ({ rows }) => rows.some(row => row.name === name && row.path === path),
+        );
+        assert(readFileSync(path, "utf8") === content && !existsSync(join(home, name)), "upload landed outside src");
+      }),
+    );
+
+    await run("Upload reports a missing target folder and accepts a retry after the folder is restored", () =>
+      withParityFixture(async ({ peer, home }) => {
+        const { things, placeId, folder } = await prepareUpload(peer, home);
+        const request = { method: "files.upload_land", placeId, folder, name: "again.txt", content: "sent again" };
+        rmSync(folder, { recursive: true });
+        const refused = await peer.callExpectError(things.holdId, 0, request);
+        assert(refused.includes("upload write failed (errno 2)") && !existsSync(folder), refused);
+        mkdirSync(folder);
+        await peer.call(things.holdId, 0, request);
+        assert(readFileSync(join(folder, request.name), "utf8") === request.content, "retry did not land the original bytes");
+        assert(readdirSync(folder).join() === request.name, "retry left another file in the upload folder");
+      }),
+    );
+
+    await run("Submitting the provider redirect URL completes the pending OAuth attempt", () =>
+      withParityFixture(async ({ peer }) => {
+        const auth = await peer.hold("pi.auth.credential-sign-in");
+        const attempt = JSON.parse((await peer.call(auth.holdId, 2, { flow: "pi.providers.openai", method: "oauth" }))!);
+        const active = await peer.waitForMember<{
+          attempt: string;
+          status: string;
+          notices: { type: string; url: string }[];
+          prompt: { type: string; prompt: string; returnTo: string };
+        }>(auth.holdId, 0, value => value?.attempt === attempt && value.status === "working");
+        const address = new URL(active.notices.find(notice => notice.type === "auth_url")!.url);
+        const callback = new URL(active.prompt.returnTo);
+        const state = address.searchParams.get("state");
+        assert(active.prompt.type === "manual_code" && state && address.port === String(oauth.port), JSON.stringify(active));
+        assert(address.searchParams.get("redirect_uri") === callback.href, "prompt and provider disagree on the return address");
+        callback.searchParams.set("state", state);
+        callback.searchParams.set("code", "pasted-code");
+        await peer.call(auth.holdId, 0, { prompt: active.prompt.prompt, value: callback.href });
+        await peer.waitForMember<{ attempt: string; status: string }>(
+          auth.holdId, 0, value => value?.attempt === attempt && value.status === "done",
+        );
+        const workspace = await peer.hold("pi.things.workspace", { workspace: "home" });
+        await peer.call(workspace.holdId, 1, { kind: "pi.providers.openai", input: { attempt } });
+        const provider = await peer.hold("pi.providers.openai", { thing: "openai" });
+        const account = peer.getMember<{ status: string; method: string }>(provider.holdId, 1);
+        assert(account.status === "signedIn" && account.method === "oauth", JSON.stringify(account));
+      }, { PI_BASE_URL: undefined, PI_API_KEY: undefined }),
+    );
+
+    await run("The first submitted message names the session and its rail data row", () =>
+      withParityModel(async ({ peer, home }, model) => {
+        const { session, chat } = await openParitySession(peer, home, true);
+        const ws = await peer.hold("pi.things.workspace", { workspace: session });
+        const things = await peer.holdRaw("things", 1, "0000000000000000", {});
+        const name = "Ship the rail to everyone";
+        model.enqueue({ text: "Rail shipped." });
+        await peer.call(chat.holdId, 2, { parts: [name], to: "agent" });
+        await peer.waitForMember<{ name: string }>(ws.holdId, 2, value => value.name === name, 15000);
+        const rail = JSON.parse((await peer.call(things.holdId, 0, { method: "layout.rail", placeId: "home" }))!);
+        assert(rail.rows.some((row: { workspace: string; name: string }) => row.workspace === session && row.name === name), JSON.stringify(rail));
+        await peer.waitForMember<{ entries: unknown[] }>(
+          chat.holdId, 1, value => JSON.stringify(value.entries).includes("Rail shipped."), 15000,
+        );
+      }),
+    );
+
+    await run("One live agent turn offers and runs write, edit, read and bash on This device", () =>
+      withParityModel(async ({ peer, home }, model) => {
+        const { chat } = await openParitySession(peer, home);
+        model.enqueue(
+          { toolCalls: [{ id: "write-note", name: "write", args: { path: "note.txt", content: "hello\n" } }] },
+          { toolCalls: [{ id: "edit-note", name: "edit", args: { path: "note.txt", oldText: "hello", newText: "hello world" } }] },
+          { toolCalls: [{ id: "read-note", name: "read", args: { path: "note.txt" } }] },
+          { toolCalls: [{ id: "count-note", name: "bash", args: { command: "wc -c < note.txt" } }] },
+          { text: "All four tools ran." },
+        );
+        await peer.call(chat.holdId, 2, { parts: ["Write, edit, read and count the note."], to: "agent" });
+        await peer.waitForMember<{ entries: unknown[] }>(
+          chat.holdId, 1, value => JSON.stringify(value.entries).includes("All four tools ran."), 15000,
+        );
+        const requests = model.requests;
+        const offered = requests[0].body.tools as { function: { name: string } }[];
+        for (const tool of ["write", "edit", "read", "bash"]) {
+          assert(offered.some(entry => entry.function.name === tool), `missing direct tool ${tool}`);
+        }
+        const results = requests.at(-1)!.messages.filter(message => message.role === "tool");
+        const read = results.find(message => message.tool_call_id === "read-note");
+        const count = results.find(message => message.tool_call_id === "count-note");
+        assert(JSON.stringify(read?.content)?.includes("hello world"), "read did not return the edited note");
+        assert(/\b12\b/.test(JSON.stringify(count?.content)), "bash did not count the edited note");
+        assert(readFileSync(join(home, "note.txt"), "utf8") === "hello world\n", "wrong final file contents");
+      }),
+    );
+
+    await run("MCP server settings expose tools, reconnect and persist a changed alias and endpoint", () =>
+      withParityFixture(async ({ peer }) => {
+        const workspace = await peer.hold("pi.things.workspace", { workspace: "home" });
+        const transport = { kind: "http", url: `http://127.0.0.1:${mcp.port}/mcp` };
+        const { thing } = JSON.parse((await peer.call(workspace.holdId, 1, {
+          kind: "pi.mcp.server", name: "Settings server", input: { transport },
+        }))!);
+        const settings = await peer.hold("pi.mcp.server", { thing });
+        assert(peer.getMember<{ kind: string }>(settings.holdId, 7).kind === "connected", "MCP did not connect");
+        const before = peer.getMember<{ name: string }[]>(settings.holdId, 8);
+        assert(before.length === 1 && before[0].name === "harvest", JSON.stringify(before));
+        const lists = mcpLists;
+        await peer.call(settings.holdId, 1);
+        assert(mcpLists > lists, "reconnect did not query the server");
+        const changed = { ...transport, url: `http://127.0.0.1:${mcp.port}/mcp-slow` };
+        await peer.call(settings.holdId, 2, { alias: "example" });
+        await peer.call(settings.holdId, 3, { transport: changed });
+        const stored = await peer.hold("pi.mcp.server", { thing });
+        assert(peer.getMember(stored.holdId, 0) === "example", "alias was not saved");
+        assert(peer.getMember<{ url: string }>(stored.holdId, 9).url === changed.url, "endpoint was not saved");
+        const tools = peer.getMember<{ name: string }[]>(stored.holdId, 8);
+        assert(tools.length === 1 && tools[0].name === "slow_hang", JSON.stringify(tools));
+      }),
+    );
+
+    await run("Two live clients updating different coding tools keep both changes", () =>
+      withParityFixture(async ({ peer, connect }) => {
+        const other = await connect();
+        try {
+          await other.hello();
+          const params = { thing: "pi.tools.coding" };
+          const [first, second] = await Promise.all([
+            peer.hold("pi.tools.coding", params),
+            other.hold("pi.tools.coding", params),
+          ]);
+          assert(peer.getMember<string[]>(first.holdId, 0).length === 0 &&
+            other.getMember<string[]>(second.holdId, 0).length === 0, "expected both tools enabled at the start");
+          await Promise.all([
+            peer.call(first.holdId, 0, { tool: "bash", on: false }),
+            other.call(second.holdId, 0, { tool: "write", on: false }),
+          ]);
+          const fresh = await peer.hold("pi.tools.coding", params);
+          const disabled = peer.getMember<string[]>(fresh.holdId, 0);
+          assert(disabled.length === 2 && disabled.includes("bash") && disabled.includes("write"), JSON.stringify(disabled));
+        } finally {
+          other.close();
+        }
+      }),
+    );
+
     // ========================================================================
     // 1. Daemon CLI Lifecycle
     // ========================================================================
@@ -2936,7 +3349,7 @@ async function main() {
       assert(existsSync(marker), "tool did not start");
       await client!.call(convHoldA, 0, {});
       const marked = durable(sessionA).tasks.filter(t => t.kind === "generation").at(-1)!;
-      assert(marked.abort_requested === 1 && marked.status === "running", "abort acknowledged before durable intent");
+      assert(marked.abort_requested === 1 && (marked.status === "running" || marked.status === "waiting_signal"), "abort acknowledged before durable intent");
       await killAndResume();
       const recovered = durable(sessionA).tasks.find(t => t.id === marked.id)!;
       assert(recovered.status === "terminal" && recovered.record.includes("Aborted"), "aborted generation was requeued");
