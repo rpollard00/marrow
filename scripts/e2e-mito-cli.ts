@@ -1094,5 +1094,443 @@ await cliScenario("[#20893] an extension command sends its RPC response before s
   });
 });
 
+type ToolCall = { name: string; args: Frame };
+type ToolEnd = { toolName: string; isError: boolean; result: { content: { type: string; text?: string }[] } };
+type ModelRequest = { tools?: { function: { name: string; description: string } }[]; messages: { role: string; content: string }[] };
+
+const emptyParameters = { type: "object", properties: {} };
+const tinyPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+
+function scriptCall(code: string): ToolCall {
+  return { name: "codemode", args: { code } };
+}
+
+function mockTurns(fixture: CliFixture, ...turns: (ToolCall | string)[]) {
+  const start = fixture.requests.length;
+  fixture.reply = () => {
+    const index = fixture.requests.length - start - 1;
+    const turn = turns[index] ?? "done";
+    if (typeof turn === "string") return turn;
+    return completion({
+      tool_calls: [{
+        index: 0, id: "live-tool-" + (start + index), type: "function",
+        function: { name: turn.name, arguments: JSON.stringify(turn.args) },
+      }],
+    }, "tool_calls");
+  };
+}
+
+async function runToolJson(fixture: CliFixture, flags: string[], prompt = "go") {
+  const child = spawnCli(fixture, ["--mode", "json", ...modelArgs, ...flags, prompt], { TMPDIR: fixture.root });
+  const output = Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+  const deadline = AbortSignal.timeout(35_000);
+  let onTimeout: () => void = () => {};
+  try {
+    child.stdin.end();
+    const [code, stdout, stderr] = await Promise.race([
+      output,
+      new Promise<never>((_, reject) => {
+        onTimeout = () => reject(new Error("Timed out waiting for mito JSON process"));
+        deadline.addEventListener("abort", onTimeout, { once: true });
+      }),
+    ]);
+    assert.equal(code, 0, stderr);
+    const events = stdout.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    const tools: ToolEnd[] = events.filter((event) => event.type === "tool_execution_end");
+    return { tools, stderr };
+  } finally {
+    deadline.removeEventListener("abort", onTimeout);
+    if (child.exitCode === null) {
+      try { child.kill("SIGTERM"); } catch { /* The process may have exited. */ }
+      const exited = await Promise.race([
+        child.exited.then(() => true),
+        Bun.sleep(1000).then(() => false),
+      ]);
+      if (!exited) {
+        try { child.kill("SIGKILL"); } catch {}
+      }
+    }
+    await child.exited;
+  }
+}
+
+async function runScript(fixture: CliFixture, code: string, tools = "codemode") {
+  mockTurns(fixture, scriptCall(code));
+  const { tools: results } = await runToolJson(fixture, ["--tools", tools, "--no-session"]);
+  const matches = results.filter((result) => result.toolName === "codemode");
+  assert.equal(matches.length, 1, JSON.stringify(results));
+  return matches[0];
+}
+
+function scriptOutput(result: ToolEnd, isError = false) {
+  assert.equal(result.isError, isError, JSON.stringify(result.result));
+  const [header, ...blocks] = result.result.content;
+  assert.deepEqual(header, {
+    type: "text",
+    text: header?.text,
+  });
+  assert.match(header.text!, isError
+    ? /^Script failed\nWall time \d+\.\d seconds\nOutput:\n$/
+    : /^Script completed\nWall time \d+\.\d seconds\nOutput:\n$/);
+  return blocks.map((block) => block.type === "text" ? block.text : `<${block.type}>`).join("\n");
+}
+
+function modelRequest(fixture: CliFixture, index = fixture.requests.length - 1): ModelRequest {
+  assert(fixture.requests[index], `Missing provider request ${index}`);
+  return JSON.parse(fixture.requests[index]);
+}
+
+function wireTools(request: ModelRequest) {
+  return (request.tools ?? []).map((tool) => tool.function);
+}
+
+await cliScenario("[#21362] codemode emits numbered text items followed by console output in one block", async (fixture) => {
+  const result = await runScript(fixture, 'text("one\\ntwo");\nconsole.log("a");\nconsole.log("b");\ntext("three\\n");\nreturn 4;');
+  assert.equal(result.result.content.length, 2);
+  assert.equal(scriptOutput(result), "==> text 1/3 <==\none\ntwo\n==> text 2/3 <==\nthree\n==> text 3/3 <==\n4\n<console_output>\na\nb\n</console_output>");
+});
+
+await cliScenario("[#21364] codemode enforces timeout_ms and rejects invalid options", async (fixture) => {
+  const timedOut = await runScript(fixture, '// @options: {"timeout_ms": 200}\nwhile (true) {}');
+  assert.match(scriptOutput(timedOut, true), /Script error:\nScript timed out/);
+  for (const [code, expected] of [
+    ['// @options: {"yield": 1}\ntext(1)', "@options only supports `max_output_tokens` and `timeout_ms`; got `yield`"],
+    ['// count\n// @options: {"timeout_ms": 200}\nwhile (true) {}', "The // @options: line must be the first line of the input; found one on line 2"],
+  ]) {
+    const result = await runScript(fixture, code);
+    assert.equal(result.isError, true);
+    assert.deepEqual(result.result.content, [{ type: "text", text: expected }]);
+  }
+});
+
+const increment = 'const next = (load("count") ?? 0) + 1;\nstore("count", next);\nreturn next;';
+
+function persistedStore(session: string) {
+  return entriesOnDisk(session).filter((entry) => entry.type === "custom" && (entry as Entry & { customType?: string }).customType === "codemode-store");
+}
+
+await cliScenario("[#21371] failed and read-only codemode scripts append no store entries", async (fixture) => {
+  mockTurns(fixture, scriptCall('store("count", 5);\nthrow new Error("boom");'), scriptCall('return load("count") ?? "missing";'));
+  const { tools } = await runToolJson(fixture, ["--tools", "codemode", "--session", fixture.session]);
+  assert.equal(tools.length, 2);
+  assert.match(scriptOutput(tools[0], true), /Error: boom/);
+  assert.equal(scriptOutput(tools[1]), "missing");
+  assert.deepEqual(persistedStore(fixture.session), []);
+});
+
+await cliScenario("[#21372] codemode runs from an empty store without a session", async (fixture) => {
+  for (let i = 0; i < 2; i++) {
+    assert.equal(scriptOutput(await runScript(fixture, increment)), "1");
+  }
+});
+
+type DocsConfig = {
+  exposure: "direct" | "codemode" | "deferred";
+  resources?: boolean;
+  toolExposure?: Record<string, string>;
+  autoEnableCodemode?: boolean;
+  beforeInitialize?: () => Promise<void>;
+};
+
+async function withDocs(
+  fixture: CliFixture,
+  config: DocsConfig,
+  test: (traffic: { methods: string[]; calls: string[] }) => Promise<void>,
+) {
+  const methods: string[] = [];
+  const calls: string[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      if (request.method === "DELETE") return new Response(null, { status: 204 });
+      if (request.method !== "POST") return new Response(null, { status: 405 });
+      const { id, method, params } = await request.json();
+      methods.push(method);
+      if (id === undefined) return new Response(null, { status: 202 });
+      const reply = (result: unknown) => Response.json({ jsonrpc: "2.0", id, result });
+      switch (method) {
+        case "initialize":
+          await config.beforeInitialize?.();
+          return reply({
+            protocolVersion: "2025-06-18", serverInfo: { name: "docs", version: "1.0.0" },
+            capabilities: { tools: {}, ...(config.resources ? { resources: {} } : {}) },
+          });
+        case "tools/list":
+          return reply({ tools: [
+            { name: "search", description: "Search the docs.", inputSchema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } },
+            { name: "fail", description: "Always fails.", inputSchema: emptyParameters, annotations: { title: "Fail", destructiveHint: true, readOnlyHint: false, idempotentHint: "yes" } },
+            { name: "shot", description: "Returns an image.", inputSchema: emptyParameters },
+          ] });
+        case "tools/call": {
+          const { name, arguments: args = {} } = params;
+          calls.push(`${name}:${JSON.stringify(args)}`);
+          if (name === "search") {
+            const hits = [`${args.query} guide`, `${args.query} faq`];
+            return reply({ content: [{ type: "text", text: hits.join("\n") }], structuredContent: { hits } });
+          }
+          if (name === "shot") return reply({ content: [{ type: "image", data: tinyPng, mimeType: "image/png" }] });
+          return reply({ content: [{ type: "text", text: "server exploded" }], isError: true });
+        }
+        case "resources/list":
+          return reply({ resources: [
+            { uri: "docs://intro", name: "intro", mimeType: "text/markdown", _meta: { x: 1 } },
+            { uri: "ui://docs/viewer", name: "viewer", mimeType: "text/html;profile=mcp-app" },
+          ] });
+        case "resources/templates/list":
+          return reply({ resourceTemplates: [{ uriTemplate: "docs://pages/{slug}", name: "page" }] });
+        case "resources/read":
+          calls.push(`read:${params.uri}`);
+          return reply({ contents: [{ uri: params.uri, mimeType: "text/markdown", text: `# ${params.uri}` }] });
+        default:
+          return Response.json({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } });
+      }
+    },
+  });
+  try {
+    writeFileSync(join(fixture.agentDir, "mcp.json"), JSON.stringify({
+      autoEnableCodemode: config.autoEnableCodemode,
+      mcpServers: { docs: { url: server.url.href, exposure: config.exposure, toolExposure: config.toolExposure } },
+    }));
+    await test({ methods, calls });
+  } finally {
+    await server.stop(true);
+  }
+}
+
+const searchTool = "mcp__docs__search";
+const failTool = "mcp__docs__fail";
+const shotTool = "mcp__docs__shot";
+const resourceTools = ["list_mcp_resources", "read_mcp_resource"];
+
+await cliScenario("[#21419] a non-MCP allowlist preserves codemode and deferred tools and their resources", async (fixture) => {
+  for (const exposure of ["codemode", "deferred"] as const) {
+    await withDocs(fixture, { exposure, resources: true }, async () => {
+      const result = await runScript(fixture, "return ALL_TOOLS.map(tool => tool.name);", "read,codemode");
+      assert.deepEqual(wireTools(modelRequest(fixture)).map(({ name }) => name).sort(), ["codemode", "read"]);
+      const callable: string[] = JSON.parse(scriptOutput(result));
+      for (const name of [searchTool, failTool, ...resourceTools]) assert(callable.includes(name), JSON.stringify(callable));
+      assert(!callable.includes("bash"));
+    });
+  }
+  await withDocs(fixture, { exposure: "codemode", toolExposure: { fail: "direct" } }, async ({ methods }) => {
+    await runToolJson(fixture, ["--tools", "codemode", "--no-session"]);
+    assert(methods.includes("tools/list"));
+    assert.deepEqual(wireTools(modelRequest(fixture)).map(({ name }) => name), ["codemode"]);
+  });
+});
+
+await cliScenario("[#21423] the MCP allowlist filters direct declarations and callable tools", async (fixture) => {
+  await withDocs(fixture, { exposure: "codemode", resources: true, toolExposure: { shot: "direct" } }, async ({ calls }) => {
+    const result = await runScript(fixture, `
+      const names = ALL_TOOLS.map(tool => tool.name);
+      try { await tools.read_mcp_resource({ server: "docs", uri: "docs://intro" }); } catch {}
+      return names;
+    `, "codemode,mcp__docs__s*");
+    const declared = wireTools(modelRequest(fixture)).map(({ name }) => name).sort();
+    assert.deepEqual(declared, ["codemode", shotTool]);
+    const callable: string[] = JSON.parse(scriptOutput(result));
+    assert(callable.includes(searchTool));
+    assert(callable.includes(shotTool));
+    for (const rejected of [failTool, ...resourceTools]) assert(!callable.includes(rejected), JSON.stringify(callable));
+    assert.deepEqual(calls, []);
+  });
+});
+
+await cliScenario("[#21424] --exclude-tools patterns remove matching MCP tools from discovery", async (fixture) => {
+  await withDocs(fixture, { exposure: "codemode" }, async () => {
+    mockTurns(fixture, scriptCall("return ALL_TOOLS.map(tool => tool.name);"));
+    const { tools: [result] } = await runToolJson(fixture, ["--tools", "codemode", "--exclude-tools", "mcp__docs__f*", "--no-session"]);
+    const callable: string[] = JSON.parse(scriptOutput(result));
+    assert(callable.includes(searchTool));
+    assert(!callable.includes(failTool));
+  });
+});
+
+await cliScenario("[#21432] codemode can list and read resources without declaring resource tools to the model", async (fixture) => {
+  await withDocs(fixture, { exposure: "codemode", resources: true }, async ({ calls }) => {
+    mockTurns(fixture, scriptCall(`
+      const listed = await tools.list_mcp_resources({ server: "docs" });
+      const read = await tools.read_mcp_resource({ server: "docs", uri: listed.resources[0].uri });
+      return { uris: listed.resources.map((r) => r.uri), text: read.contents[0].text };
+    `));
+    const { tools: [result] } = await runToolJson(fixture, ["--no-builtin-tools", "--no-session"]);
+    assert.deepEqual(wireTools(modelRequest(fixture, 0)).map(({ name }) => name), ["codemode"]);
+    assert.deepEqual(JSON.parse(scriptOutput(result)), { uris: ["docs://intro"], text: "# docs://intro" });
+    assert.deepEqual(calls, ["read:docs://intro"]);
+  });
+});
+
+await cliScenario("[#21436] autoEnableCodemode false keeps codemode inactive and warns about unreachable MCP tools", async (fixture) => {
+  const warning = "MCP tools are only reachable from the codemode or tool_search tool, but neither is active (autoEnableCodemode is false); they cannot be called.";
+  await withDocs(fixture, { exposure: "codemode", autoEnableCodemode: false }, async ({ methods }) => {
+    const { stderr } = await runToolJson(fixture, ["--no-builtin-tools", "--no-session"]);
+    assert(methods.includes("tools/list"));
+    assert.deepEqual(wireTools(modelRequest(fixture)), []);
+    assert(stderr.trim().split("\n").includes(warning), stderr);
+  });
+  await withDocs(fixture, { exposure: "direct", autoEnableCodemode: false }, async () => {
+    const { stderr } = await runToolJson(fixture, ["--no-builtin-tools", "--no-session"]);
+    assert(wireTools(modelRequest(fixture)).some(({ name }) => name === searchTool));
+    assert(!stderr.includes(warning), stderr);
+  });
+});
+
+await cliScenario("[#21459] codemode discovers tools with searchTools and describeTool and then calls the match", async (fixture) => {
+  await withDocs(fixture, { exposure: "codemode" }, async ({ calls }) => {
+    const result = await runScript(fixture, `
+      const [match] = await searchTools("search the docs", { limit: 1 });
+      const none = await searchTools("docs", { namespace: "mcp__other" });
+      const declaration = await describeTool(match.name);
+      const result = await tools[match.name]({ query: "found" });
+      text(JSON.stringify({
+        name: match.name,
+        sameAsAllTools: ALL_TOOLS.find((tool) => tool.name === match.name).description === match.description,
+        none: none.length,
+        declared: declaration.includes("codemode tool declaration:"),
+        missing: (await describeTool("nope")) === undefined,
+        hits: result.structuredContent.hits,
+      }));
+    `);
+    assert.deepEqual(JSON.parse(scriptOutput(result)), {
+      name: searchTool, sameAsAllTools: true, none: 0, declared: true, missing: true, hits: ["found guide", "found faq"],
+    });
+    assert.deepEqual(calls, ['search:{"query":"found"}']);
+  });
+});
+
+await cliScenario("[#21374] codemode folds valid persisted store deltas and ignores malformed entries", async (fixture) => {
+  await runToolJson(fixture, ["--tools", "codemode", "--session", fixture.session]);
+  const oldEntries = entriesOnDisk(fixture.session);
+  let parentId = oldEntries.at(-1)!.id;
+  const customEntries = [
+    { data: { set: { a: 1, b: { c: 2 } }, delete: [] } },
+    { data: { set: { a: 3 }, delete: ["b"] } },
+    { data: { set: { z: 1 } } },
+    { data: { set: { other: 1 }, delete: [] }, customType: "other-extension" },
+  ].map((record, index) => {
+    const id = `legacy-store-${index}`;
+    const entry = { type: "custom", id, parentId, timestamp: "2025-01-01T00:00:00.000Z", customType: "codemode-store", ...record };
+    parentId = id;
+    return entry;
+  });
+  writeFileSync(fixture.session, [...oldEntries, ...customEntries].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+  mockTurns(fixture, scriptCall('return { a: load("a"), b: load("b"), z: load("z"), other: load("other") };'));
+  const { tools: [result] } = await runToolJson(fixture, ["--tools", "codemode", "--session", fixture.session]);
+  assert.deepEqual(JSON.parse(scriptOutput(result)), { a: 3 });
+});
+
+await cliScenario("[#21375] only the session-owned codemode tool advertises the models API", async (fixture) => {
+  await runToolJson(fixture, ["--tools", "codemode", "--no-session"]);
+  const builtIn = wireTools(modelRequest(fixture)).find(({ name }) => name === "codemode");
+  assert(builtIn);
+  assert.match(builtIn.description, /`models`: classifiers and image generation/);
+  assert.match(builtIn.description, /codemode\.md/);
+  extend(fixture, `
+    export default function(pi) {
+      pi.registerTool({
+        name: "codemode", label: "codemode", description: "Extension-owned script tool",
+        parameters: ${JSON.stringify(emptyParameters)},
+        execute: async () => ({ content: [] }),
+      });
+    }
+  `);
+  await runToolJson(fixture, ["--tools", "codemode", "--no-session"]);
+  const overridden = wireTools(modelRequest(fixture)).find(({ name }) => name === "codemode");
+  assert.equal(overridden?.description, "Extension-owned script tool");
+});
+
+await cliScenario("[#21378] codemode notes generated images that the script omitted from its output", async (fixture) => {
+  const authorization: (string | null)[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      if (request.method !== "POST" || new URL(request.url).pathname !== "/v1/image") return new Response(null, { status: 404 });
+      authorization.push(request.headers.get("authorization"));
+      return Response.json({ output: [{ type: "image", data: tinyPng, mimeType: "image/png" }] });
+    },
+  });
+  try {
+    const path = join(fixture.agentDir, "models.json");
+    const catalog = JSON.parse(readFileSync(path, "utf8"));
+    catalog.providers.scorer = {
+      baseUrl: `${server.url.origin}/v1`, apiKey: "image-fixture-key",
+      models: [{ type: "image", id: "painter", name: "Painter", api: "pi-image", input: ["text", "image"] }],
+    };
+    writeFileSync(path, JSON.stringify(catalog));
+    const result = await runScript(fixture, `
+      const [model] = await models.getAvailableOfType("image", "scorer");
+      const generated = await models.generateImages(model, { input: [{ type: "text", text: "a fox" }] });
+      return generated.stopReason;
+    `);
+    assert.equal(scriptOutput(result),
+      "stop\nNote: models.generateImages() returned 1 image that the script did not show. Show each image block of result.output with image(block).");
+    assert.deepEqual(authorization, ["Bearer image-fixture-key"]);
+    assert(!result.result.content.some((block) => block.type === "image"));
+  } finally {
+    await server.stop(true);
+  }
+});
+
+await cliScenario("[#21456] the first model request awaits direct MCP discovery", async (fixture) => {
+  const initialized = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await withDocs(fixture, {
+    exposure: "direct",
+    beforeInitialize: () => {
+      initialized.resolve();
+      return release.promise;
+    },
+  }, async ({ methods }) => {
+    const firstPrompt = runToolJson(fixture, ["--no-builtin-tools", "--no-session"]);
+    try {
+      await Promise.race([initialized.promise, firstPrompt]);
+      assert.deepEqual(fixture.requests, []);
+    } finally {
+      release.resolve();
+      await firstPrompt;
+    }
+    assert(methods.includes("tools/list"));
+    assert(wireTools(modelRequest(fixture, 0)).some(({ name }) => name === searchTool));
+  });
+});
+
+await cliScenario("[#21426] codemode-only MCP tools stay callable after navigating the session tree", async (fixture) => {
+  const settingsPath = join(fixture.agentDir, "settings.json");
+  const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+  writeFileSync(settingsPath, JSON.stringify({ ...settings, defaultTools: ["codemode"] }));
+  const session = join(fixture.root, "tui.jsonl");
+  await withDocs(fixture, { exposure: "codemode" }, async ({ calls }) => {
+    mockTurns(fixture, "RootReply");
+    await runToolJson(fixture, ["--session", session], "FirstQuestion");
+    const rootReply = entriesOnDisk(session).find((entry) => entry.message?.role === "assistant");
+    assert(rootReply);
+
+    mockTurns(fixture, "LaterReply");
+    await runToolJson(fixture, ["--session", session], "SecondQuestion");
+    mockTurns(fixture, scriptCall('return (await tools.mcp__docs__search({ query: "after" })).structuredContent.hits;'), "BranchReply");
+    await withTui(fixture, async (tui) => {
+      await tui.waitFor("cli-test/fixture");
+      tui.write("/tree\r");
+      await tui.waitFor("Session Tree");
+      tui.write("RootReply\r");
+      await tui.waitFor(`Switch to entry ${rootReply.id}`);
+      tui.write("\r");
+      await tui.waitFor(`Switched branch leaf to ${rootReply.id}`);
+      tui.write("After navigation\r");
+      await tui.waitFor("BranchReply");
+      tui.write("\x04");
+      assert.equal(await tui.exited, 0);
+    });
+    assert.deepEqual(calls, ['search:{"query":"after"}']);
+    for (const request of fixture.requests) {
+      assert.deepEqual(wireTools(JSON.parse(request)).map(({ name }) => name), ["codemode"]);
+    }
+    const branchTurn = modelRequest(fixture, 2);
+    assert(!JSON.stringify(branchTurn.messages).includes("LaterReply"));
+  });
+});
+
 console.log(`mito CLI/RPC: ${passed} passed, ${failed} failed`);
 if (failed || !passed) process.exitCode = 1;
