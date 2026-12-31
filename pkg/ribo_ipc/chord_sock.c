@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <endian.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -116,25 +117,20 @@ static uint64_t monotonic_ms_now(void) {
 }
 
 static void write_u32_le(uint8_t *dst, uint32_t v) {
-    dst[0] = (uint8_t)(v & 0xFFu);
-    dst[1] = (uint8_t)((v >> 8u) & 0xFFu);
-    dst[2] = (uint8_t)((v >> 16u) & 0xFFu);
-    dst[3] = (uint8_t)((v >> 24u) & 0xFFu);
+    uint32_t wire = htole32(v);
+    memcpy(dst, &wire, sizeof(wire));
 }
 
 static uint32_t read_u32_le(const uint8_t *src) {
-    return (uint32_t)src[0]
-         | ((uint32_t)src[1] << 8u)
-         | ((uint32_t)src[2] << 16u)
-         | ((uint32_t)src[3] << 24u);
+    uint32_t wire;
+    memcpy(&wire, src, sizeof(wire));
+    return le32toh(wire);
 }
 
 static int32_t fill_sockaddr_un(const uint8_t *path, uint64_t path_len, struct sockaddr_un *out_addr) {
     if (!path || path_len == 0u || !out_addr) return -EINVAL;
     if (path_len >= sizeof(out_addr->sun_path)) return -ENAMETOOLONG;
-    for (uint64_t i = 0u; i < path_len; i++) {
-        if (path[i] == 0u) return -EINVAL;
-    }
+    if (memchr(path, '\0', (size_t)path_len)) return -EINVAL;
     memset(out_addr, 0, sizeof(*out_addr));
     out_addr->sun_family = AF_UNIX;
     memcpy(out_addr->sun_path, path, (size_t)path_len);
@@ -617,6 +613,15 @@ static void rx_partial_discard(BpRxPartial *cur) {
     cur->payload_got = 0u;
 }
 
+static int32_t rx_frame_failure(BpRxPartial *cur, int32_t result) {
+    rx_partial_discard(cur);
+    if (result == -EPROTO || result == -EMSGSIZE) {
+        /* Discard unread bytes with the stream after losing a frame boundary. */
+        (void)shutdown(cur->fd, SHUT_RDWR);
+    }
+    return result;
+}
+
 static int32_t recv_progress_cmsg(int32_t fd,
                                   uint8_t *dst,
                                   size_t need,
@@ -734,29 +739,21 @@ int32_t bp_chord_sock_recv_frame(int32_t fd,
             &cur.pending_fd);
         if (rc < 0) {
             if (rc == -ETIMEDOUT) return rx_partial_save(&cur, rc);
-            rx_partial_discard(&cur);
-            return rc;
+            return rx_frame_failure(&cur, rc);
         }
 
         if (cur.hdr[0] != BP_IPC_MAGIC_0 || cur.hdr[1] != BP_IPC_MAGIC_1 || cur.hdr[2] != BP_IPC_PROTO_VER) {
-            rx_partial_discard(&cur);
-            return -EPROTO;
+            return rx_frame_failure(&cur, -EPROTO);
         }
 
         uint8_t flags = cur.hdr[3];
         if ((flags & (uint8_t)(~BP_IPC_FLAG_HAS_FD)) != 0u) {
-            rx_partial_discard(&cur);
-            return -EPROTO;
+            return rx_frame_failure(&cur, -EPROTO);
         }
 
         bool expects_fd = (flags & BP_IPC_FLAG_HAS_FD) != 0u;
-        if (expects_fd && cur.pending_fd < 0) {
-            rx_partial_discard(&cur);
-            return -EPROTO;
-        }
-        if (!expects_fd && cur.pending_fd >= 0) {
-            rx_partial_discard(&cur);
-            return -EPROTO;
+        if (expects_fd != (cur.pending_fd >= 0)) {
+            return rx_frame_failure(&cur, -EPROTO);
         }
 
         cur.msg_type = read_u32_le(cur.hdr + 4u);
@@ -764,17 +761,14 @@ int32_t bp_chord_sock_recv_frame(int32_t fd,
          * unknown types and mismatched FD flags before allocating or waiting
          * for their payload. */
         if (cur.msg_type < 1u || cur.msg_type > 6u) {
-            rx_partial_discard(&cur);
-            return -EPROTO;
+            return rx_frame_failure(&cur, -EPROTO);
         }
-        if ((expects_fd && cur.msg_type != 3u) || (!expects_fd && cur.msg_type == 3u)) {
-            rx_partial_discard(&cur);
-            return -EPROTO;
+        if (expects_fd != (cur.msg_type == 3u)) {
+            return rx_frame_failure(&cur, -EPROTO);
         }
         cur.payload_len = read_u32_le(cur.hdr + 8u);
         if (cur.payload_len > BP_IPC_MAX_FRAME_BYTES) {
-            rx_partial_discard(&cur);
-            return -EMSGSIZE;
+            return rx_frame_failure(&cur, -EMSGSIZE);
         }
         /* Hello, Ping and Pong encode a definite one-element CBOR array
          * followed by an unsigned integer. Each item occupies 1..9 bytes,
@@ -782,15 +776,20 @@ int32_t bp_chord_sock_recv_frame(int32_t fd,
          * or park the connection for an impossible control body. */
         if ((cur.msg_type == 1u || cur.msg_type == 5u || cur.msg_type == 6u) &&
             (cur.payload_len < 2u || cur.payload_len > 18u)) {
-            rx_partial_discard(&cur);
-            return -EPROTO;
+            return rx_frame_failure(&cur, -EPROTO);
+        }
+        /* A Wire frame needs its tag byte. Attach and Ready need an array
+         * header and at least one byte per tuple field. */
+        if ((cur.msg_type == 2u && cur.payload_len < 1u) ||
+            (cur.msg_type == 3u && cur.payload_len < 4u) ||
+            (cur.msg_type == 4u && cur.payload_len < 3u)) {
+            return rx_frame_failure(&cur, -EPROTO);
         }
         cur.hdr_validated = true;
     }
 
     if ((uint64_t)cur.payload_len > frame_limit) {
-        rx_partial_discard(&cur);
-        return -EMSGSIZE;
+        return rx_frame_failure(&cur, -EMSGSIZE);
     }
 
     if (cur.payload_len > 0u) {
@@ -813,8 +812,7 @@ int32_t bp_chord_sock_recv_frame(int32_t fd,
             NULL);
         if (rc < 0) {
             if (rc == -ETIMEDOUT) return rx_partial_save(&cur, rc);
-            rx_partial_discard(&cur);
-            return rc;
+            return rx_frame_failure(&cur, rc);
         }
         if ((uint64_t)cur.payload_len > buf_cap) {
             *out_len = (uint64_t)cur.payload_len;
