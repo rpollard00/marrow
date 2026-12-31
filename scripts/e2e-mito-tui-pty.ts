@@ -263,6 +263,8 @@ function screen(f: Fixture) {
       assert(row >= 0, "missing row " + text);
       return row + 1;
     },
+    history: () => tmux("capture-pane", "-p", "-S", "-"),
+    styled: () => tmux("capture-pane", "-p", "-e"),
     read,
   };
 }
@@ -2693,6 +2695,550 @@ await liveEditor("batch5.bash.remapped-interrupt-hint [#19240]", {
   } finally {
     writeFileSync(join(f.root, "release"), "");
   }
+});
+
+// Batch 6 keeps the tmux server as a child so every case can reap it, even on assertion failure.
+async function withBatch6Pane(
+  f: Fixture,
+  test: (s: Screen, quit: () => Promise<string>) => Promise<void>,
+) {
+  const env = { TMPDIR: f.root, ...f.env };
+  const s = screen({ ...f, env });
+  const tmuxArgs = ["tmux", "-f", "/dev/null", "-S", join(f.root, "socket")];
+  const proc = Bun.spawn([...tmuxArgs, "-D"], { cwd: f.root, env, stdout: "ignore", stderr: "inherit" });
+  let panePid: number | undefined;
+  const signalPane = (signal: NodeJS.Signals) => {
+    if (panePid === undefined) return;
+    try {
+      process.kill(-panePid, signal);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ESRCH") throw err;
+    }
+  };
+  const quit = async () => {
+    if (s.exitStatus() === "running") s.send("\x04");
+    assert.equal(await until(s.exitStatus, "exited:0"), "exited:0");
+    return s.history();
+  };
+  try {
+    await until(() => {
+      const result = Bun.spawnSync([...tmuxArgs, "set-option", "-g", "remain-on-exit", "on"],
+        { env, stdout: "ignore", stderr: "pipe" });
+      return result.exitCode === 0 ? "server ready" : result.stderr.toString();
+    }, "server ready");
+    s.start();
+    const pid = s.panePid();
+    assert(Number.isInteger(pid) && pid > 0);
+    panePid = pid;
+    await s.see("> Message mito…");
+    await test(s, quit);
+    await quit();
+  } finally {
+    try {
+      if (panePid !== undefined && s.exitStatus() === "running") {
+        signalPane("SIGTERM");
+        try {
+          await until(s.exitStatus, "exited:");
+        } catch {
+          signalPane("SIGKILL");
+          await until(s.exitStatus, "exited:");
+        }
+      }
+    } finally {
+      if (proc.exitCode === null) proc.kill("SIGTERM");
+      try {
+        await waitForPtyExit(proc);
+      } catch {
+        proc.kill("SIGKILL");
+      } finally {
+        await proc.exited;
+      }
+    }
+  }
+}
+
+const batch6 = (name: string, opts: Options, test: (s: Screen, f: Fixture) => Promise<void>) =>
+  run("batch6." + name, opts, f => withBatch6Pane(f, s => test(s, f)));
+
+const sessionPaths = (f: Fixture) =>
+  Array.from(sessionLogs.scanSync({ cwd: f.sessions, absolute: true })).sort();
+
+async function batch6Reply(s: Screen, reply: string) {
+  await s.see(reply);
+  return s.see("> Message mito…");
+}
+
+async function jsonlRows(source: string | (() => string | undefined), ready: (rows: any[]) => boolean) {
+  const limit = performance.now() + 5000;
+  for (;;) {
+    const path = typeof source === "string" ? source : source();
+    let detail = "session log has not appeared";
+    if (path) {
+      let rows: any[] | undefined;
+      try {
+        const contents = readFileSync(path, "utf8").trim();
+        rows = contents ? contents.split("\n").map(line => JSON.parse(line)) : [];
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code ?? "";
+        if (!(err instanceof SyntaxError) && !["ENOENT", "EAGAIN", "EINTR", "EBUSY", "ESTALE"].includes(code)) throw err;
+        detail = String(err);
+      }
+      if (rows) {
+        if (ready(rows)) return rows;
+        detail = "expected entries missing from " + rows.length + " parsed rows";
+      }
+    }
+    if (performance.now() >= limit) throw Error("Timed out waiting for JSONL rows: " + (path ? path + ": " : "") + detail);
+    await Bun.sleep(30);
+  }
+}
+
+const conversationRows = (rows: Awaited<ReturnType<typeof jsonlRows>>) =>
+  rows.filter(row => row.type === "message" && row.message.role !== "system");
+
+async function expectBatch6Exchange(f: Fixture, prompt: string, reply: string) {
+  const rows = await jsonlRows(() => sessionPaths(f)[0], rows =>
+    rows.some(row => row.message?.role === "user" && row.message.content[0]?.text === prompt) &&
+    rows.some(row => row.message?.role === "assistant" && row.message.content[0]?.text === reply));
+  const paths = sessionPaths(f);
+  assert.equal(paths.length, 1);
+  assert.deepEqual(conversationRows(rows).map(row => [
+    row.message.role, row.message.content[0].text,
+  ]), [["user", prompt], ["assistant", reply]]);
+}
+
+const externalEditorCases = [
+  ["private-prompt-directory [#19672]", "printf 'edited draft' > \"$1\"", "Loaded from external editor", "edited draft"],
+  ["failed-edit-preserves-draft [#19673]", "printf 'discard this' > \"$1\"; exit 1",
+    "External editor exited with code 1; prompt unchanged", "original draft"],
+  ["empty-edit-clears-draft [#19674]", ": > \"$1\"", "Loaded from external editor", ""],
+] as const;
+for (const [name, edit, notice, expected] of externalEditorCases) {
+  await batch6("external-editor." + name, {
+    env: { VISUAL: "editor-probe" },
+    clipboard: { "editor-probe": [
+      'set -eu',
+      'dir=${1%/*}',
+      'printf "%s\n" "$1" > editor.path',
+      'stat -c "%a" "$dir" > editor.mode',
+      'ls -A "$dir" > editor.entries',
+      'cat "$1" > editor.input',
+      edit,
+    ].join("\n") },
+  }, async (s, f) => {
+    s.send("original draft");
+    await s.see("> original draft");
+    s.send("\x07");
+    await s.see(notice);
+    assert.equal(readFileSync(join(f.root, "editor.input"), "utf8"), "original draft");
+    assert.equal(readFileSync(join(f.root, "editor.entries"), "utf8").trim(), "prompt.md");
+    const path = readFileSync(join(f.root, "editor.path"), "utf8").trim();
+    assert.equal(dirname(dirname(path)), f.root);
+    assert.match(path, /\/pi-editor-[^/]+\/prompt\.md$/);
+    assert.equal(Number.parseInt(readFileSync(join(f.root, "editor.mode"), "utf8"), 8) & 0o077, 0);
+    assert(!existsSync(dirname(path)), path);
+    // An empty editor result must submit only the newly typed text.
+    const submitted = expected || "fresh prompt after empty edit";
+    s.resize(101, 36);
+    await s.see(expected ? "> " + expected : "> Message mito…");
+    s.send((expected ? "" : submitted) + "\r");
+    await batch6Reply(s, "Turn complete");
+    await expectBatch6Exchange(f, submitted, "Turn complete");
+  });
+}
+
+for (const [name, env, ready, notice] of [
+  ["reports-missing-temp-directory [#19675]", { VISUAL: "true", TMPDIR: "/proc/no-editor" },
+    "prompt unchanged", /External editor failed: ENOENT [^\n]*; prompt unchanged$/m],
+  ["reports-launch-failure [#19676]", { VISUAL: "pi-external-editor-does-not-exist" },
+    "Failed to launch external editor:", /Failed to launch external editor: pi-external-editor-does-not-exist$/m],
+] as const) {
+  await batch6("external-editor." + name, { env }, async (s, f) => {
+    s.resize(160, 36);
+    s.send("original draft");
+    await s.see("> original draft");
+    s.send("\x07");
+    const pane = await s.see(ready);
+    assert.match(pane, notice);
+    s.resize(161, 36);
+    await s.see("> original draft");
+    s.send("\r");
+    await batch6Reply(s, "Turn complete");
+    await expectBatch6Exchange(f, "original draft", "Turn complete");
+  });
+}
+
+await batch6("clone.copies-through-the-active-leaf [#19830]", {
+  turns: ["answer on inactive branch", "answer before clone", "answer on clone"],
+}, async (s, f) => {
+  s.send("question on inactive branch\r");
+  await batch6Reply(s, "answer on inactive branch");
+  await openMenu(s, "/tree", "Session Tree");
+  s.send("\x15");
+  await s.see("→ user: question on inactive branch");
+  s.send("\r");
+  await s.see("→ Switch without summary");
+  s.send("\r");
+  await s.see("Switched branch leaf to ");
+  await s.see("> question on inactive branch");
+  s.send("\x15");
+  await s.see("> Message mito…");
+  s.send("question before clone\r");
+  await batch6Reply(s, "answer before clone");
+  const before = await jsonlRows(() => sessionPaths(f)[0], rows =>
+    rows.some(row => row.message?.role === "assistant" && row.message.content[0]?.text === "answer before clone"));
+  const [source] = sessionPaths(f);
+  const original = readFileSync(source, "utf8");
+  const messages = conversationRows(before);
+  assert.deepEqual(messages.map(row => row.message.content[0].text), [
+    "question on inactive branch", "answer on inactive branch", "question before clone", "answer before clone",
+  ]);
+  s.send("/clone\r");
+  const pane = await s.see("Cloned to new session");
+  assert(pane.includes("answer before clone") && pane.includes("> Message mito…"), pane);
+  const [header, ...entries] = await jsonlRows(() => sessionPaths(f).find(path => path !== source), rows =>
+    rows.some(row => row.id === messages[3].id));
+  const paths = sessionPaths(f);
+  assert.equal(paths.length, 2);
+  const clone = paths.find(path => path !== source)!;
+  assert.notEqual(header.id, before[0].id);
+  assert.deepEqual(conversationRows(entries), messages.slice(2));
+  s.send("question on clone\r");
+  await batch6Reply(s, "answer on clone");
+  const continued = conversationRows(await jsonlRows(clone, rows =>
+    rows.some(row => row.message?.role === "assistant" && row.message.content[0]?.text === "answer on clone")));
+  assert.deepEqual(continued.map(row => row.message.content[0].text),
+    ["question before clone", "answer before clone", "question on clone", "answer on clone"]);
+  assert.equal(continued[2].parentId, messages[3].id);
+  assert.equal(readFileSync(source, "utf8"), original);
+});
+
+await batch6("path-commands.require-a-complete-command-token [#19860]", { sessions: true }, async (s, f) => {
+  const before = sessionPaths(f);
+  for (const [command, arg] of [["/important", "records/iris.jsonl"], ["/exporter", "misparsed.html"]]) {
+    s.send(paste(command + " " + arg) + "\r");
+    const pane = await s.see("Unknown command: " + command);
+    assert(!pane.includes("Import Session") && !pane.includes("Exported session"), pane);
+    await s.see("> Message mito…");
+  }
+  assert(!existsSync(join(f.root, "misparsed.html")));
+  const path = join(f.sessions, "iris.jsonl");
+  s.send(paste("/import " + path) + "\r");
+  await s.see("Import Session");
+  await s.see("Replace current session with " + path + "?");
+  s.send(esc);
+  await s.gone("Import Session");
+  assert.deepEqual(sessionPaths(f), before);
+  assert.equal(f.calls(), 0);
+});
+
+for (const [name, path, arg] of [
+  ["imports-quoted-path [#19861]", "spaced dir/transcript.jsonl", '"spaced dir/transcript.jsonl"'],
+  ["imports-unquoted-apostrophe [#19862]", "john's/transcript.jsonl", "john's/transcript.jsonl"],
+] as const) {
+  await batch6("import." + name, { sessions: true, turns: ["reply after import"] }, async (s, f) => {
+    s.resize(140, 36);
+    const source = join(f.root, path);
+    mkdirSync(dirname(source), { recursive: true });
+    const data = readFileSync(join(f.sessions, "iris.jsonl"), "utf8").replaceAll('"iris"', '"imported-iris"');
+    writeFileSync(source, data);
+    const before = sessionPaths(f);
+    s.send(paste("/import " + arg) + "\r");
+    await s.see("Import Session");
+    await s.see("Replace current session with " + source + "?");
+    s.send("\r");
+    const pane = await s.see("Imported session copy");
+    assert(pane.includes("imported-iris"), pane);
+    const copied = sessionPaths(f).filter(path => !before.includes(path));
+    assert.equal(copied.length, 1);
+    s.send("continue the imported chat\r");
+    await batch6Reply(s, "reply after import");
+    const messages = (await jsonlRows(copied[0], rows =>
+      rows.some(row => row.message?.role === "assistant" && row.message.content[0]?.text === "reply after import")))
+      .filter(row => row.type === "message");
+    assert.deepEqual(messages.map(row => row.message.content[0].text),
+      ["imported-iris", "continue the imported chat", "reply after import"]);
+    assert.equal(readFileSync(source, "utf8"), data);
+  });
+}
+
+const batch6Scope = ["--models", "local/probe:high,local/azure"];
+await run("batch6.startup.model-scope-in-fullscreen-header [#19864]", {
+  models: true, reasoning: true, args: batch6Scope, settings: { fullscreenExitOutput: "resume-hint" },
+}, f => withBatch6Pane(f, async (s, quit) => {
+  const notice = "Model scope: probe:high, azure (Ctrl+P to cycle)";
+  await s.see(notice);
+  const history = await quit();
+  assert(!history.includes("Model scope:"), history);
+}));
+
+await batch6("startup.quiet-hides-model-scope [#19865]", {
+  models: true, reasoning: true, args: batch6Scope, settings: { quietStartup: true },
+}, async s => {
+  const pane = await s.see("local/probe");
+  assert(!pane.includes("Model scope:") && !pane.includes("mito v"), pane);
+});
+
+await batch6("tree.reselecting-assistant-leaf-is-a-no-op [#19925]", {
+  turns: ["still the current leaf"],
+}, async (s, f) => {
+  s.send("keep this question\r");
+  await batch6Reply(s, "still the current leaf");
+  await jsonlRows(() => sessionPaths(f)[0], rows =>
+    rows.some(row => row.message?.role === "assistant" && row.message.content[0]?.text === "still the current leaf"));
+  const [path] = sessionPaths(f);
+  const original = readFileSync(path, "utf8");
+  await openMenu(s, "/tree", "Session Tree");
+  await s.see("→ assistant: still the current leaf");
+  s.send("\r");
+  await s.see("→ Switch without summary");
+  s.send("\r");
+  const pane = await s.see("Already at this point");
+  assert(!pane.includes("Session Tree"), pane);
+  assert.equal(readFileSync(path, "utf8"), original);
+  assert.equal(f.calls(), 1);
+});
+
+await run("batch6.tree.reselecting-user-leaf-restores-its-draft [#19924]", {
+  sessions: true, args: ["--session", "{root}/records/iris.jsonl"], turns: ["tree draft resubmitted"],
+}, async f => {
+  const path = join(f.sessions, "iris.jsonl");
+  // Set the fixture's active leaf before Mito opens the session.
+  const [header, user] = await jsonlRows(path, rows => rows.length >= 2);
+  writeFileSync(path, [header, user].map(row => JSON.stringify(row)).join("\n") + "\n");
+  await withBatch6Pane(f, async s => {
+    await openMenu(s, "/tree", "Session Tree");
+    await s.see("→ user: iris •");
+    s.send("\r");
+    await s.see("→ Switch without summary");
+    s.send("\r");
+    await s.see("Switched branch leaf to " + user.id);
+    const pane = await s.see("> iris");
+    assert(!pane.includes("Already at this point"), pane);
+    s.send("\r");
+    await batch6Reply(s, "tree draft resubmitted");
+    const messages = (await jsonlRows(path, rows =>
+      rows.some(row => row.message?.role === "assistant" && row.message.content[0]?.text === "tree draft resubmitted")))
+      .filter(row => row.type === "message");
+    assert.deepEqual(messages.map(row => row.message.content[0].text), ["iris", "iris", "tree draft resubmitted"]);
+    assert.equal(messages[1].parentId, user.parentId);
+    assert.equal(messages[2].parentId, messages[1].id);
+    assert.equal(f.calls(), 1);
+  });
+});
+
+for (const [name, options] of [
+  ["legacy-file-path-keeps-read-heading [#21926]", { file_path: "sample.txt" }],
+  ["builtin-read-renders-one-heading [#21930]", { path: "sample.txt" }],
+] as const) {
+  await batch6("tool." + name, {
+    turns: [{ name: "read", args: options }, "Tool probe complete"],
+  }, async (s, f) => {
+    s.send("Read the fixture\r");
+    const pane = await batch6Reply(s, "Tool probe complete");
+    assert.match(pane, /\bread\s+sample\.txt\b/);
+    const result = (await jsonlRows(() => sessionPaths(f)[0], rows =>
+      rows.some(row => row.message?.role === "toolResult") &&
+      rows.some(row => row.message?.role === "assistant" && row.message.content[0]?.text === "Tool probe complete")))
+      .find(row => row.message?.role === "toolResult");
+    assert.equal(result.message.toolName, "read");
+    // The upstream legacy case covers the header. The current tool schema still requires `path`.
+    if ("path" in options) {
+      assert.equal(pane.match(/\bread\b/g)?.length, 1, pane);
+      assert.match(result.message.content[0].text, /TOP-SECRET-ROW/);
+    }
+  });
+}
+
+const alphaScope = ["local/alpha-2", "local/alpha-3", "local/alpha-1"];
+const alphaModels = ["alpha-1", "alpha-2", "alpha-3", "beta-1"].map(id => ({ id }));
+for (const [name, scope, first] of [
+  ["all-search-selects-first-result [#21747]", false, "alpha-1"],
+  ["scoped-search-selects-first-result [#21748]", true, "alpha-2"],
+] as const) {
+  await batch6("model." + name, {
+    extraModels: alphaModels,
+    args: ["--model", "alpha-1", ...(scope ? ["--models", alphaScope.join(",")] : [])],
+  }, async s => {
+    await openMenu(s, "/model", "Model Selector");
+    await s.see("→ ✓ alpha-1");
+    if (scope) {
+      await s.see("Scope: [scoped]");
+      assert.deepEqual(modelRows(s.read()).map(row => row.match(/alpha-\d(?= \[local\])/u)?.[0]),
+        ["alpha-2", "alpha-3", "alpha-1"]);
+    } else {
+      s.send(down.repeat(2));
+      await s.see("→   alpha-3");
+      await s.see("beta-1 [local]");
+    }
+    s.send("alpha");
+    const pane = await s.see("> alpha");
+    const rows = modelRows(pane);
+    assert.equal(rows.length, 3, pane);
+    assert(rows[0].includes("→ ") && rows[0].includes(first + " [local]"), pane);
+    assert(!pane.includes("beta-1 [local]"), pane);
+    s.send(esc);
+    await s.gone("Model Selector");
+  });
+}
+
+await batch6("scoped-models.removes-unavailable-model-from-saved-scope [#21728]", {
+  models: true, settings: { enabledModels: ["local/probe", "local/unavailable"] },
+}, async (s, f) => {
+  await openMenu(s, "/scoped-models", scopedModelTitle);
+  const pane = await s.see("✓ unavailable [local] [unavailable]");
+  assert(pane.includes("✓ probe [local]"), pane);
+  const row = s.styled().split("\n").find(row => row.includes("unavailable [local] [unavailable]"));
+  assert.match(row ?? "", /\x1b\[(?:\d+;)*9(?:;\d+)*m[^\n]*unavailable/);
+  s.send("unavailable");
+  await s.see("→ ✓ unavailable [local] [unavailable]");
+  s.send("\r");
+  await s.see("→   unavailable [local] [unavailable]");
+  s.send("\x13");
+  await s.see("Saved 1 scoped model(s)");
+  const settings = JSON.parse(readFileSync(join(f.root, "agent", "settings.json"), "utf8"));
+  assert.deepEqual(settings.enabledModels, ["local/probe"]);
+});
+
+await batch6("scoped-models.reorders-available-models-with-missing-entry [#21731]", {
+  models: true, settings: { enabledModels: ["local/probe", "local/amber", "local/unavailable"] },
+}, async (s, f) => {
+  await openMenu(s, "/scoped-models", scopedModelTitle);
+  await s.see("→ ✓ probe [local]");
+  await s.see("✓ unavailable [local] [unavailable]");
+  s.send(csi + "1;3B");
+  await until(() => modelRows(s.read()).map(row => row.trim()).slice(0, 2).join("\n"),
+    "✓ amber [local]\n→ ✓ probe [local]");
+  const settingsPath = join(f.root, "agent", "settings.json");
+  const before = readFileSync(settingsPath, "utf8");
+  s.send(esc);
+  await s.gone(scopedModelTitle);
+  await openMenu(s, "/model", "Model Selector");
+  const pane = await s.see("Scope: [scoped]");
+  assert.deepEqual(modelRows(pane).map(row => row.match(/(?:amber|probe)(?= \[local\])/u)?.[0]), ["amber", "probe"]);
+  s.send(esc);
+  await s.gone("Model Selector");
+  assert.equal(readFileSync(settingsPath, "utf8"), before);
+});
+
+await batch6("clipboard.writes-unicode-to-system-helper [#19292]", {
+  env: clipboardEnv, turns: ["café 日本語"],
+  clipboard: { xclip: 'cat > "$HOME/clipboard-result"' },
+}, async (s, f) => {
+  s.send("Prepare text to copy\r");
+  await batch6Reply(s, "café 日本語");
+  s.send("/copy\r");
+  await s.see("Copied last agent message to clipboard");
+  assert.equal(readFileSync(join(f.root, "clipboard-result"), "utf8"), "café 日本語");
+});
+
+await run("batch6.clipboard.successful-text-helper-stops-fallback [#19311]", {
+  env: clipboardEnv,
+  clipboard: {
+    "wl-paste": 'case "$*" in --list-types) echo text/plain;; "--no-newline --type text") exec "$HOME/text-helper" wl-paste;; *) exit 1;; esac',
+    xclip: 'case "$*" in *TARGETS*) echo text/plain;; "-selection clipboard -out") exec "$HOME/text-helper" xclip;; *) exit 1;; esac',
+    xsel: 'test "$*" = "--clipboard --output" && exec "$HOME/text-helper" xsel',
+    "text-helper": [
+      'printf "%s\\n" "$1" >> "$HOME/text-helper.calls"',
+      'test "$(cat "$HOME/text-helper.winner")" = "$1" || exit 1',
+      'cat "$HOME/text-helper.input"',
+    ].join("\n"),
+  },
+}, async f => {
+  const callsPath = join(f.root, "text-helper.calls");
+  for (const helpers of [["wl-paste"], ["xclip"], ["xclip", "xsel"]]) {
+    const winner = helpers.at(-1)!;
+    writeFileSync(join(f.root, "text-helper.winner"), winner);
+    await withBatch6Pane({ ...f, env: { ...f.env, WAYLAND_DISPLAY: winner === "wl-paste" ? "probe" : "" } }, async s => {
+      s.send("keep draft");
+      await s.see("> keep draft");
+      for (const clipboardText of ["", "clipboard text"]) {
+        writeFileSync(callsPath, "");
+        writeFileSync(join(f.root, "text-helper.input"), clipboardText);
+        s.send("\x16");
+        if (clipboardText) {
+          await s.see("> keep draftclipboard text");
+        } else {
+          const pane = await s.see("No image found in clipboard");
+          assert(pane.includes("> keep draft"), pane);
+        }
+        assert.deepEqual(readFileSync(callsPath, "utf8").trim().split("\n"), helpers);
+      }
+      s.send("\x03");
+      await s.see("> Message mito…");
+    });
+  }
+});
+
+await batch6("clipboard.wayland-writer-requests-plain-text [#19320]", {
+  env: { ...clipboardEnv, WAYLAND_DISPLAY: "probe" },
+  turns: ["def foo"],
+  clipboard: {
+    "wl-copy": 'printf "%s\n" "$@" >> "$HOME/wl-copy.args"; cat > "$HOME/wl-copy.input"',
+    xclip: 'touch "$HOME/unexpected-xclip"; exit 1',
+    xsel: 'touch "$HOME/unexpected-xsel"; exit 1',
+  },
+}, async (s, f) => {
+  s.send("Prepare a clipboard sample\r");
+  await batch6Reply(s, "def foo");
+  s.send("/copy\r");
+  await s.see("Copied last agent message to clipboard");
+  assert.deepEqual(readFileSync(join(f.root, "wl-copy.args"), "utf8").trim().split("\n"), ["-t", "text/plain"]);
+  assert.equal(readFileSync(join(f.root, "wl-copy.input"), "utf8"), "def foo");
+  assert(!existsSync(join(f.root, "unexpected-xclip")));
+  assert(!existsSync(join(f.root, "unexpected-xsel")));
+});
+
+await batch6("trust.confirms-and-persists-selected-project [#22140]", {}, async (s, f) => {
+  const path = join(f.root, "agent", "trust.json");
+  assert(!existsSync(path));
+  await openMenu(s, "/trust", "Project Trust");
+  await s.see("Current session: untrusted");
+  await s.see("→   Trust");
+  s.send("\r");
+  await s.see("Trusted project: " + f.root);
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { [f.root]: true });
+  await openMenu(s, "/trust", "Project Trust");
+  await s.see("Current session: trusted");
+  s.send(esc);
+  await s.gone("Project Trust");
+});
+
+const settingsSchema = "https://pi.dev/schemas/settings.schema.json";
+await batch6("settings.accepts-schema-and-preserves-extension-fields [#19428]", {
+  theme: "light",
+  settings: { $schema: settingsSchema, extensionSetting: { enabled: true } },
+}, async (s, f) => {
+  await openMenu(s, "/theme", "Theme Selector");
+  await s.see("→ ✓ light (current)");
+  s.send(esc);
+  await s.gone("Theme Selector");
+  await openMenu(s, "/settings", "Settings");
+  s.send("Quiet startup");
+  await until(() => selectedSetting(s), "→ Quiet startup false");
+  s.send("\r");
+  await until(() => selectedSetting(s), "→ Quiet startup true");
+  const settings = JSON.parse(readFileSync(join(f.root, "agent", "settings.json"), "utf8"));
+  assert.equal(settings.$schema, settingsSchema);
+  assert.deepEqual(settings.extensionSetting, { enabled: true });
+  assert.equal(settings.theme, "light");
+  assert.equal(settings.quietStartup, true);
+  s.send(esc);
+  await s.gone("── Settings ");
+});
+
+await batch6("startup.invalid-settings-warning-remains-in-transcript [#21763]", {
+  files: { "agent/settings.json": "{ broken json" }, turns: [dockTranscript],
+}, async (s, f) => {
+  const warning = "Warning: Invalid settings file";
+  const startup = await s.see(warning);
+  assert(startup.includes(join(f.root, "agent", "settings.json")) && startup.includes("Malformed settings.json"), startup);
+  s.send("Proceed with fallback settings\r");
+  await batch6Reply(s, "viewport-row-49");
+  await s.gone(warning);
+  s.send(csi + "1;5H");
+  const pane = await s.see(warning);
+  assert(pane.indexOf(warning) < pane.indexOf("Proceed with fallback settings"), pane);
 });
 
 assert(passed + failed > 0, "filter matched no tests");
