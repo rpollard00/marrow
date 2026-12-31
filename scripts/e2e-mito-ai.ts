@@ -21,7 +21,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 const TINY_PNG_BASE64 =
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lK3Q6wAAAABJRU5ErkJggg==";
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
 
 interface ToolCallTurn {
   id: string;
@@ -62,6 +62,9 @@ interface MockTurn {
   omitRetryAfter?: boolean;
   /** Raw SSE frames (already formatted including `data:` / blank lines). */
   rawSse?: string[];
+  holdStreamMs?: number;
+  headerDelayMs?: number;
+  frameDelayMs?: number;
   /** OpenAI Responses encrypted reasoning replay payload on output_item.done. */
   reasoningEncrypted?: string;
   /** OpenAI Responses: omit response.output_item.done for function calls. */
@@ -77,7 +80,7 @@ interface MockTurn {
 }
 
 interface CapturedRequest {
-  protocol: "completions" | "responses" | "google" | "unknown";
+  protocol: "completions" | "responses" | "google" | "interactions" | "unknown";
   path: string;
   query: string;
   method: string;
@@ -87,6 +90,8 @@ interface CapturedRequest {
   body: Record<string, unknown>;
   sseChunksSent: number;
   contentChunksSent: number;
+  streaming: boolean;
+  aborted: boolean;
 }
 
 interface ScenarioResult {
@@ -176,8 +181,6 @@ function googleArgsValue(tc: ToolCallTurn): unknown {
 function createMockAiServer() {
   let queue: MockTurn[] = [];
   const requests: CapturedRequest[] = [];
-  let inFlightCount = 0;
-  let abortedCount = 0;
 
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -203,6 +206,7 @@ function createMockAiServer() {
       if (url.pathname.endsWith("/chat/completions")) protocol = "completions";
       else if (url.pathname.endsWith("/responses")) protocol = "responses";
       else if (url.pathname.includes(":streamGenerateContent")) protocol = "google";
+      else if (url.pathname.endsWith("/interactions:createPerUserQuota")) protocol = "interactions";
 
       const captured: CapturedRequest = {
         protocol,
@@ -215,10 +219,13 @@ function createMockAiServer() {
         body,
         sseChunksSent: 0,
         contentChunksSent: 0,
+        streaming: false,
+        aborted: false,
       };
       requests.push(captured);
 
       const turn = queue.shift() ?? { text: "mock default response" };
+      if (turn.headerDelayMs) await Bun.sleep(turn.headerDelayMs);
 
       if (turn.httpStatus !== undefined) {
         const status = turn.httpStatus;
@@ -247,9 +254,8 @@ function createMockAiServer() {
           sleep: (ms: number) => Promise<void>,
         ) => Promise<void>,
       ) => {
-        inFlightCount++;
+        captured.streaming = true;
         let isClosed = false;
-        let abortAccounted = false;
         const encoder = new TextEncoder();
         const stream = new ReadableStream<Uint8Array>({
           async start(controller) {
@@ -266,10 +272,7 @@ function createMockAiServer() {
             };
             const closed = () => isClosed || req.signal.aborted;
             const onAbort = () => {
-              if (!abortAccounted) {
-                abortAccounted = true;
-                abortedCount++;
-              }
+              captured.aborted = true;
               isClosed = true;
               try {
                 controller.close();
@@ -286,14 +289,11 @@ function createMockAiServer() {
               }
             } finally {
               req.signal.removeEventListener("abort", onAbort);
-              inFlightCount = Math.max(0, inFlightCount - 1);
+              captured.streaming = false;
             }
           },
           cancel() {
-            if (!abortAccounted) {
-              abortAccounted = true;
-              abortedCount++;
-            }
+            captured.aborted = true;
             isClosed = true;
           },
         });
@@ -308,11 +308,13 @@ function createMockAiServer() {
       };
 
       if (turn.rawSse !== undefined) {
-        return streamResponse(async (send, closed) => {
-          for (const frame of turn.rawSse!) {
-            if (closed()) return;
-            if (!send(frame)) return;
+        return streamResponse(async (send, closed, sleep) => {
+          for (const [index, frame] of turn.rawSse!.entries()) {
+            if (index > 0 && turn.frameDelayMs) await sleep(turn.frameDelayMs);
+            if (closed() || !send(frame)) return;
           }
+          const deadline = performance.now() + (turn.holdStreamMs ?? 0);
+          while (!closed() && performance.now() < deadline) await sleep(20);
         });
       }
 
@@ -641,13 +643,12 @@ function createMockAiServer() {
     reset() {
       queue = [];
       requests.length = 0;
-      abortedCount = 0;
     },
     get inFlightCount() {
-      return inFlightCount;
+      return requests.filter((request) => request.streaming).length;
     },
     get abortedCount() {
-      return abortedCount;
+      return requests.filter((request) => request.aborted).length;
     },
     stop() {
       server.stop(true);
@@ -666,6 +667,10 @@ interface IsolatedEnv {
   env: Record<string, string>;
   cleanup: () => void;
 }
+
+const CODEX_TOKEN = `test.${Buffer.from(JSON.stringify({
+  "https://api.openai.com/auth": { chatgpt_account_id: "phase-four-account" },
+})).toString("base64url")}.test`;
 
 function defaultModelsConfig(origin: string) {
   return {
@@ -734,6 +739,32 @@ function defaultModelsConfig(origin: string) {
             headers: { "X-Model-Override": "override-hdr" },
           },
         },
+      },
+      "s5-codex": {
+        baseUrl: `${origin}/backend-api/`,
+        api: "openai-codex-responses",
+        apiKey: CODEX_TOKEN,
+        models: [
+          { id: "gpt-5.5", name: "Codex SSE fixture", reasoning: true,
+            thinkingLevelMap: { minimal: "low", low: "low", xhigh: "xhigh" } },
+          { id: "codex-headers", name: "Codex overridden identity",
+            headers: { Originator: "test-client", "user-agent": "mito-e2e/1" },
+            compat: { promptCacheKeyMode: "disabled" } },
+        ],
+      },
+      "s5-interactions": {
+        baseUrl: `${origin}/v1beta`,
+        api: "google-interactions",
+        apiKey: "ultra-loopback-token",
+        models: [
+          { id: "gemini-4-hydrogen", name: "Interactions Hydrogen", reasoning: true,
+            thinkingLevelMap: { off: "low", low: "low", medium: "medium", high: "high" } },
+        ],
+      },
+      "llama.cpp": {
+        baseUrl: `${origin}/v1`,
+        api: "openai-completions",
+        models: [{ id: "local-llama", name: "Local llama.cpp", contextWindow: 8192 }],
       },
       "s5-responses": {
         name: "S5 Responses Loopback",
@@ -4778,6 +4809,345 @@ async function main() {
         return `explicit ${role} role reached the Responses input`;
       });
     }
+
+    const codexArgs = (prompt: string, extra: string[] = [], model = "gpt-5.5") =>
+      modelArgs("s5-codex", model, ["--mode", "json", ...extra, prompt]);
+    await runScenario("126. Codex sends the account, affinity and developer instructions over SSE", async (env) => {
+      mock.setTurns([{ text: ["Hello", " Codex"], usage: { input: 8, output: 3, cacheRead: 4 } }]);
+      const res = await runMito(bin, codexArgs("Hello", sysTextArg("Be concise.")), env);
+      assert(res.code === 0 && mock.requests.length === 1, res.stderr);
+      const req = mock.requests[0];
+      assert(req.path === "/backend-api/codex/responses", req.path);
+      assert(req.headers.authorization === `Bearer ${CODEX_TOKEN}` && !req.headers["x-api-key"], JSON.stringify(req.headers));
+      assert(req.headers["chatgpt-account-id"] === "phase-four-account" &&
+        req.headers["openai-beta"] === "responses=experimental" && req.headers.originator === "pi" &&
+        req.headers.accept === "text/event-stream", JSON.stringify(req.headers));
+      const input = req.body.input as Array<Record<string, unknown>>;
+      assert(input[0].role === "developer" && String(input[0].content).includes("Be concise."), req.rawBody);
+      assert(!("instructions" in req.body), req.rawBody);
+      const key = req.body.prompt_cache_key;
+      assert(typeof key === "string" && key.length > 0 &&
+        req.headers["session-id"] === key && req.headers["x-client-request-id"] === key, req.rawBody);
+      const events = parseJsonLines(res.stdout);
+      const usage = messageUsage(lastAssistant(events));
+      assert(textDeltas(events) === "Hello Codex" && usage.input === 8 &&
+        usage.output === 3 && usage.cacheRead === 4 && usage.totalTokens === 15, JSON.stringify(usage));
+      return "wire identity, instruction role, content deltas and cached usage verified";
+    });
+
+    await runScenario("127. Codex honors model identity header overrides", async (env) => {
+      mock.setTurns([{ text: "Identity verified" }]);
+      const res = await runMito(bin, codexArgs("Who is the client?", sysTextArg("Identify the client."), "codex-headers"), env);
+      assert(res.code === 0 && messageText(lastAssistant(parseJsonLines(res.stdout))) === "Identity verified", res.stderr);
+      const { headers, body } = mock.requests[0];
+      assert(headers.originator === "test-client" && headers["user-agent"] === "mito-e2e/1", JSON.stringify(headers));
+      assert(!("prompt_cache_key" in body), JSON.stringify(body));
+      const instruction = (body.input as Array<Record<string, unknown>>)[0];
+      assert(instruction.role === "system" && String(instruction.content).includes("Identify the client."), JSON.stringify(instruction));
+      return "both model headers reached the server and the disabled cache key stayed unset";
+    });
+
+    for (const [requested, expected] of [["minimal", "low"], ["xhigh", "xhigh"]]) {
+      await runScenario(`128. Codex maps ${requested} reasoning to ${expected}`, async (env) => {
+        mock.setTurns([{ text: "Answer", reasoning: ["Plan", " complete"], usage: { output: 8, reasoning: 3 } }]);
+        const res = await runMito(bin, codexArgs("Think", ["--thinking", requested]), env);
+        const events = parseJsonLines(res.stdout);
+        const req = mock.requests[0];
+        assert(res.code === 0 && (req.body.reasoning as Record<string, unknown>)?.effort === expected, req.rawBody);
+        const usage = messageUsage(lastAssistant(events));
+        assert(thinkingDeltas(events) === "Plan complete" && usage.output === 8 &&
+          usage.totalTokens === 20, JSON.stringify(usage));
+        return "request effort, reasoning deltas and usage verified";
+      });
+    }
+
+    await runScenario("129. Codex streams a tool call and replays encrypted reasoning", async (env) => {
+      mock.setTurns([
+        { reasoning: "Read a file", reasoningEncrypted: "encrypted-replay",
+          toolCalls: [{ id: "codex_read", name: "read", arguments: { path: "a.txt" }, chunks: ['{"path":', '"a.txt"}'] }] },
+        { text: "Read complete" },
+      ]);
+      const res = await runMito(bin, codexArgs("Read a.txt", ["--tools", "read", "--thinking", "low"]), env);
+      const events = parseJsonLines(res.stdout);
+      assert(res.code === 0 && messageText(lastAssistant(events)) === "Read complete" && mock.requests.length === 2, res.stderr);
+      const input = mock.requests[1].body.input as Array<Record<string, unknown>>;
+      assert(input.some((item) => item.type === "reasoning" && item.encrypted_content === "encrypted-replay"), JSON.stringify(input));
+      assert(input.some((item) => item.type === "function_call_output" &&
+        item.call_id === "codex_read" && String(item.output).includes("ALPHA_FILE_CONTENT")), JSON.stringify(input));
+      return "split arguments executed once and the tool output matched its call";
+    });
+
+    const responseEnd = (status: string, details: Record<string, unknown> = {}) => ({
+      type: `response.${status}`, response: { id: "codex_terminal", status, ...details },
+    });
+    for (const status of ["completed", "incomplete"]) {
+      for (const ending of ["open stream", "bare EOF"]) {
+        await runScenario(`130. Codex handles ${status} with ${ending}`, async (env) => {
+          const terminal = responseEnd(status, { incomplete_details: { reason: "max_output_tokens" } });
+          mock.setTurns([{ rawSse: [
+            sseFrame({ type: "response.output_text.delta", delta: "Available text" }),
+            ending === "bare EOF" ? `data: ${JSON.stringify(terminal)}` : sseFrame(terminal),
+          ], holdStreamMs: ending === "open stream" ? 5_000 : undefined }]);
+          const res = await runMito(bin, codexArgs("Terminal event"), env, 3_000);
+          const msg = lastAssistant(parseJsonLines(res.stdout));
+          assert(messageText(msg) === "Available text" &&
+            messageStopReason(msg) === (status === "completed" ? "stop" : "length"), JSON.stringify(msg));
+          return "terminal event finalized the visible answer";
+        });
+      }
+    }
+
+    for (const status of [429, 503]) {
+      await runScenario(`131. Codex refuses a ${status} retry beyond the delay cap`, async (env) => {
+        mock.setTurns([{ httpStatus: status, retryAfter: "5" }]);
+        const res = await runMito(bin, codexArgs("Delay cap"), env);
+        assert(res.code !== 0 && mock.requests.length === 1 &&
+          `${res.stdout}\n${res.stderr}`.includes("Server requested 5s retry delay (max: 1s)"), res.stdout);
+        return "retry rejected before a second request";
+      }, { settingsRaw: retrySettings(2, 1_000) });
+    }
+
+    await runScenario("132. Codex retries using Retry-After-Ms ahead of Retry-After", async (env) => {
+      mock.setTurns([{ httpStatus: 429, retryAfter: "5", retryAfterMs: "15" }, { text: "Recovered" }]);
+      const res = await runMito(bin, codexArgs("Retry"), env);
+      assert(res.code === 0 && mock.requests.length === 2 &&
+        messageText(lastAssistant(parseJsonLines(res.stdout))) === "Recovered", res.stderr);
+      return "the millisecond header took precedence and the retry completed";
+    }, { settingsRaw: retrySettings(1, 1_000) });
+
+    await runScenario("133. Codex reports the provider's in-stream failure", async (env) => {
+      mock.setTurns([{ rawSse: [sseFrame(responseEnd("failed", {
+        error: { code: "invalid_request_error", message: "Codex rejected the message" },
+      }))] }]);
+      const res = await runMito(bin, codexArgs("Fail"), env);
+      const msg = lastAssistant(parseJsonLines(res.stdout));
+      assert(res.code !== 0 && messageStopReason(msg) === "error" &&
+        String(msg.errorMessage).includes("Codex rejected the message"), JSON.stringify(msg));
+      return "failure text survived the Responses codec";
+    });
+
+    const interactionsArgs = (prompt: string, extra: string[] = []) =>
+      modelArgs("s5-interactions", "gemini-4-hydrogen", ["--mode", "json", ...extra, prompt]);
+    const interactionFrame = (event_type: string, payload: Record<string, unknown> = {}) =>
+      `event: ${event_type}\n${sseFrame({ event_type, ...payload })}`;
+    const interactionStart = (index: number, type: string, fields: Record<string, unknown> = {}) =>
+      interactionFrame("step.start", { index, step: { type, ...fields } });
+    const interactionDelta = (index: number, type: string, fields: Record<string, unknown>) =>
+      interactionFrame("step.delta", { index, delta: { type, ...fields } });
+    const interactionStop = (index: number) => interactionFrame("step.stop", { index });
+    const interactionEnd = (status: string, fields: Record<string, unknown> = {}) =>
+      interactionFrame("interaction.completed", { interaction: { status, id: "int_loopback", ...fields } });
+    const interactionText = (text: string) => [
+      interactionStart(0, "model_output"),
+      interactionDelta(0, "text", { text }),
+      interactionStop(0),
+    ];
+    const interactionAnswer = (text: string) => ({
+      rawSse: [...interactionText(text), interactionEnd("completed")],
+    });
+
+    await runScenario("134. Google Interactions streams signed thoughts, usage and a tool round trip", async (env) => {
+      mock.setTurns([{ rawSse: [
+        interactionStart(0, "thought"),
+        interactionDelta(0, "thought_summary", { content: { type: "text", text: "Need the file." } }),
+        interactionDelta(0, "thought_signature", { signature: "c2" }),
+        interactionDelta(0, "thought_signature", { signature: "ln" }),
+        interactionStop(0),
+        interactionStart(1, "function_call", { id: "g_read", name: "read" }),
+        interactionDelta(1, "arguments_delta", { arguments: '{"path":' }),
+        interactionDelta(1, "arguments_delta", { arguments: '"a.txt"}' }),
+        interactionStop(1),
+        interactionEnd("requires_action", { usage: {
+          total_input_tokens: 114, total_cached_tokens: 10, total_output_tokens: 26,
+          total_thought_tokens: 44, total_tokens: 184,
+        } }),
+      ] }, interactionAnswer("File read")]);
+      const res = await runMito(bin, interactionsArgs("Read a.txt", ["--tools", "read", "--thinking", "minimal",
+        ...sysTextArg("Be brief.")]), env);
+      const events = parseJsonLines(res.stdout);
+      const msgs = assistantMessages(events);
+      assert(res.code === 0 && mock.requests.length === 2 && messageText(lastAssistant(events)) === "File read", res.stderr);
+      const first = mock.requests[0];
+      assert(first.path === "/v1beta/interactions:createPerUserQuota" &&
+        first.headers.authorization === "Bearer ultra-loopback-token", JSON.stringify(first));
+      assert(first.body.store === false && first.body.stream === true &&
+        (first.body.generation_config as Record<string, unknown>)?.thinking_level === "low" &&
+        !JSON.stringify(first.body.generation_config).includes("temperature") &&
+        String(first.body.system_instruction).includes("Be brief."), first.rawBody);
+      assert((first.body.input as Array<Record<string, unknown>>)[0].type === "user_input", first.rawBody);
+      const usage = messageUsage(msgs[0]);
+      assert(messageStopReason(msgs[0]) === "toolUse" && usage.input === 104 && usage.output === 70 &&
+        usage.cacheRead === 10 && usage.totalTokens === 184, JSON.stringify(msgs[0]));
+      assert(thinkingDeltas(events) === "Need the file.", res.stdout);
+      const replay = mock.requests[1].body.input as Array<Record<string, unknown>>;
+      const thought = replay.findIndex((step) => step.type === "thought" && step.signature === "c2ln");
+      const tool = replay.findIndex((step) => step.type === "function_call" && step.id === "g_read");
+      assert(thought >= 0 && thought < tool && replay[tool + 1]?.type === "function_result" &&
+        replay[tool + 1]?.call_id === "g_read" && String(replay[tool + 1]?.result).includes("ALPHA_FILE_CONTENT"),
+        JSON.stringify(replay));
+      return "incremental events, summed usage and signed same-model replay verified";
+    });
+
+    for (const [status, stop] of [["completed", "stop"], ["incomplete", "length"], ["failed", "error"]]) {
+      await runScenario(`135. Google Interactions maps ${status} while the body stays open`, async (env) => {
+        mock.setTurns([{ rawSse: [...interactionText("Partial answer"), interactionEnd(status)], holdStreamMs: 5_000 }]);
+        const res = await runMito(bin, interactionsArgs("Status"), env, 3_000);
+        const msg = lastAssistant(parseJsonLines(res.stdout));
+        assert(messageStopReason(msg) === stop && messageText(msg) === "Partial answer", JSON.stringify(msg));
+        return `terminal reason ${stop} arrived without waiting for EOF`;
+      });
+    }
+
+    for (const [label, frames, error] of [
+      ["missing completion", interactionText("Tentative"), "ended before interaction.completed"],
+      ["provider error", [interactionFrame("error", { error: { message: "Interaction provider rejected this request" } })], "Interaction provider rejected this request"],
+      ["unfinished tool call", [
+        interactionStart(0, "function_call", { id: "unsafe_partial", name: "read" }),
+        interactionDelta(0, "arguments_delta", { arguments: '{"path":"secret.txt"}' }),
+        interactionEnd("requires_action"),
+      ], "unfinished tool call"],
+    ] as const) {
+      await runScenario(`136. Google Interactions rejects ${label}`, async (env) => {
+        mock.setTurns([{ rawSse: [...frames] }]);
+        const res = await runMito(bin, interactionsArgs("Broken stream", ["--tools", "read"]), env);
+        const events = parseJsonLines(res.stdout);
+        const msg = lastAssistant(events);
+        const errorMatches = label === "provider error" ? msg.errorMessage === error : String(msg.errorMessage).includes(error);
+        assert(res.code !== 0 && errorMatches &&
+          toolExecutions(events).starts.size === 0 && mock.requests.length === 1, JSON.stringify(msg));
+        return "error surfaced before any tool ran";
+      });
+    }
+
+    for (const { status, message, expected, retryAfter } of [
+      { status: 429, message: "You've reached your monthly Google AI Ultra allowance.", expected: "Resets in 10m", retryAfter: "600" },
+      { status: 429, message: "Please upgrade your tier", expected: "not available on the Google AI Ultra plan" },
+      { status: 401, message: "Expired token", expected: "Please sign in again." },
+      { status: 403, message: "Request had insufficient authentication scopes.", expected: "Please sign in again." },
+      { status: 403, message: "Denied by account plan", expected: "does not have an eligible Google AI Ultra plan" },
+    ]) {
+      await runScenario(`137. Google Interactions explains ${message}`, async (env) => {
+        mock.setTurns([{ httpStatus: status, retryAfter, omitRetryAfter: true,
+          httpBody: JSON.stringify(status === 401 ? [{ code: 401, message }] : { error: { message } }) }]);
+        const res = await runMito(bin, interactionsArgs("Denied"), env);
+        const msg = lastAssistant(parseJsonLines(res.stdout));
+        assert(res.code !== 0 && mock.requests.length === 1 && String(msg.errorMessage).includes(expected), JSON.stringify(msg));
+        return "the classified provider error reached the assistant without a provider retry";
+      }, { settingsRaw: retrySettings(2, 1_000) });
+    }
+
+    await runScenario("138. Google Interactions retries a per-minute quota response", async (env) => {
+      mock.setTurns([{ httpStatus: 429, retryAfter: "0.025", httpBody: '{"error":{"message":"Requests per minute exceeded"}}' },
+        interactionAnswer("Quota retry succeeded")]);
+      const res = await runMito(bin, interactionsArgs("Retry"), env);
+      assert(res.code === 0 && mock.requests.length === 2 &&
+        messageText(lastAssistant(parseJsonLines(res.stdout))) === "Quota retry succeeded", res.stderr);
+      return "temporary quota error retried through the same endpoint";
+    }, { settingsRaw: retrySettings(1, 1_000) });
+
+    await runScenario("139. llama.cpp reports the server context overflow text", async (env) => {
+      const error = "the request exceeds the available context size, try increasing it";
+      mock.setTurns([{ httpStatus: 400, httpBody: JSON.stringify({ error: { message: error, type: "exceed_context_size_error" } }) }]);
+      const res = await runMito(bin, modelArgs("llama.cpp", "local-llama", ["--mode", "json", "Overflow"]), env);
+      const msg = lastAssistant(parseJsonLines(res.stdout));
+      assert(res.code !== 0 && mock.requests.length === 1 && msg.provider === "llama.cpp" &&
+        !mock.requests[0].headers.authorization && String(msg.errorMessage).includes(error), JSON.stringify(msg));
+      return "the unauthenticated local endpoint's overflow error reached the assistant";
+    });
+
+    const timeoutSettings = JSON.stringify({
+      retry: { enabled: false, provider: { maxRetries: 0, timeoutMs: 150 } },
+      autoCompact: false,
+      cacheWarming: "off",
+    });
+    for (const { name, args } of [
+      { name: "Codex", args: codexArgs },
+      { name: "Google", args: interactionsArgs },
+    ]) {
+      await runScenario(`140. ${name} rejects a delayed response header`, async (env) => {
+        mock.setTurns([{ ...interactionAnswer("Too late"), headerDelayMs: 1_000 }]);
+        const res = await runMito(bin, args("Delay the headers"), env);
+        const error = String(lastAssistant(parseJsonLines(res.stdout)).errorMessage);
+        assert(res.code !== 0 && mock.requests.length === 1 &&
+          error.includes("response headers timed out after 150ms"), error);
+        return "the provider settings applied a real response-header deadline";
+      }, { settingsRaw: timeoutSettings });
+    }
+
+    await runScenario("141. Google Interactions keeps streaming after the header deadline", async (env) => {
+      mock.setTurns([{ ...interactionAnswer("Slow but valid"), frameDelayMs: 200 }]);
+      const res = await runMito(bin, interactionsArgs("Slow body"), env);
+      assert(res.code === 0 && messageText(lastAssistant(parseJsonLines(res.stdout))) === "Slow but valid", res.stderr);
+      return "successful headers cleared the configured request timer";
+    }, { settingsRaw: timeoutSettings });
+
+    await runScenario("142. Codex aborts an active SSE body and starts a fresh turn", async (env) => {
+      return abortThenFollowUpRpcScenario(env, "s5-codex", "gpt-5.5", {
+        slowChunks: 50, slowDelayMs: 100, slowTextPrefix: "codex-slow",
+      });
+    });
+
+    await runScenario("143. Model runtime selects the built-in Google Interactions model", async (env) => {
+      const config = defaultModelsConfig(mock.origin);
+      Object.assign(config.providers, {
+        "google-ai-ultra": { baseUrl: `${mock.origin}/v1beta`, apiKey: "ultra-local" },
+      });
+      writeFileSync(env.modelsJsonPath, JSON.stringify(config));
+      mock.setTurns([interactionAnswer("Catalog model selected")]);
+      const res = await runMito(bin, modelArgs("google-ai-ultra", "gemini-4-hydrogen", ["--mode", "json", "Catalog model"]), env);
+      const msg = lastAssistant(parseJsonLines(res.stdout));
+      assert(res.code === 0 && msg.api === "google-interactions" &&
+        msg.provider === "google-ai-ultra" && msg.model === "gemini-4-hydrogen" &&
+        messageText(msg) === "Catalog model selected", JSON.stringify(msg));
+      assert(mock.requests[0].protocol === "interactions" &&
+        mock.requests[0].headers.authorization === "Bearer ultra-local", mock.requests[0].rawBody);
+      return "the model registry selected the Interactions codec and configured credentials";
+    });
+
+    await runScenario("144. Google handoff replays cross-model thinking as unsigned text", async (env) => {
+      mock.setTurns([
+        { googleParts: [
+          { thought: true, thoughtSignature: "c2ln", text: "Source reasoning" },
+          { text: "Source reply" },
+        ] },
+        { text: "Handoff completed" },
+      ]);
+      const rpc = new RpcClient(bin, modelArgs("s5-google", "gemini-2.5-flash", ["--mode", "rpc"]), env);
+      try {
+        rpc.send({ id: "source", type: "prompt", message: "Start" });
+        assert((await rpc.waitForResponse("source")).success === true, "source prompt rejected");
+        assert(JSON.stringify(await rpc.waitFor((ev) => ev.type === "agent_end", "source end")).includes("Source reply"), "source reply missing");
+        rpc.send({ id: "model", type: "set_model", provider: "s5-google", modelId: "gemini-3.5-flash" });
+        assert((await rpc.waitForResponse("model")).success === true, "handoff model rejected");
+        rpc.send({ id: "target", type: "prompt", message: "Continue" });
+        assert((await rpc.waitForResponse("target")).success === true, "handoff prompt rejected");
+        assert(JSON.stringify(await rpc.waitFor((ev) => ev.type === "agent_end", "target end")).includes("Handoff completed"), "target reply missing");
+        const req = mock.requests[1];
+        const contents = req.body.contents as Array<{ role: string; parts: Array<Record<string, unknown>> }>;
+        const part = contents.find((entry) => entry.role === "model")?.parts.find((item) => item.text === "Source reasoning");
+        assert(part && !("thought" in part) && !("thoughtSignature" in part), req.rawBody);
+        return "visible reasoning survived the model switch without reusing the prior signature";
+      } finally {
+        await rpc.close();
+      }
+    });
+
+    await runScenario("145. Codex keeps streaming after a mid-reasoning pause", async (env) => {
+      mock.setTurns([{ rawSse: [
+        sseFrame({ type: "response.reasoning_summary_text.delta", delta: "Start reasoning." }),
+        sseFrame({ type: "response.reasoning_summary_text.delta", delta: " Continue reasoning." }),
+        sseFrame({ type: "response.output_text.delta", delta: "Slow Codex reply" }),
+        sseFrame(responseEnd("completed")),
+      ], frameDelayMs: 300 }]);
+      const res = await runMito(bin, codexArgs("Pause while reasoning", ["--thinking", "low"]), env);
+      const events = parseJsonLines(res.stdout);
+      const msg = lastAssistant(events);
+      assert(res.code === 0 && mock.requests.length === 1 && messageStopReason(msg) === "stop" &&
+        messageText(msg) === "Slow Codex reply" &&
+        thinkingDeltas(events) === "Start reasoning. Continue reasoning.", JSON.stringify(msg));
+      return "Codex finished after a 300ms pause with a 150ms header timeout";
+    }, { settingsRaw: timeoutSettings });
+
   } finally {
     mock.stop();
   }
