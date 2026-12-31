@@ -4334,6 +4334,444 @@ for (const [name, query, file, files, cells] of [
   });
 }
 
+const batch11 = (name: string, opts: Options, test: (s: Screen, f: Fixture) => Promise<void>) =>
+  run("batch11." + name, opts, f => withBatch6Pane(f, s => test(s, f)));
+
+// Pi 1.12.0 packages/tui/test/input.test.ts, through the model search field.
+const batch11InputCases: [string, [keys: string, value: string, cell?: number][]][] = [
+  ["kills-a-word-and-yanks-it-at-line-start [#25062]", [
+    ["foo bar baz" + lineEnd + killWord, "foo bar ", 8], [lineStart + yank, "bazfoo bar ", 3],
+  ]],
+  ["kills-and-restores-the-prefix [#25065]", [
+    ["hello world" + lineStart + right.repeat(6) + killStart, "world"], [yank, "hello world"],
+  ]],
+  ["kills-and-restores-the-whole-field [#25066]", [
+    ["hello world" + lineStart + killEnd, ""], [yank, "hello world"],
+  ]],
+  ["cycles-through-three-kills-and-wraps [#25068]", [
+    ["first" + killWord + "second" + killWord + "third" + killWord, ""],
+    [yank, "third"], [yankPop, "second"], [yankPop, "first"], [yankPop, "third"],
+  ]],
+  ["ignores-yank-pop-without-a-yank [#25069]", [
+    ["test" + killWord + "otherx", "otherx"], [yankPop + "|", "otherx|"], ["\x7f", "otherx"],
+  ]],
+  ["coalesces-three-consecutive-word-kills [#25071]", [
+    ["one two three" + killWord.repeat(3), ""], [yank, "one two three"],
+  ]],
+  ["kills-forward-at-unicode-word-boundaries [#25078]", [
+    ["你好世界。你好，世界" + lineStart, "你好世界。你好，世界", 0],
+    ...["世界。你好，世界", "。你好，世界", "你好，世界", "，世界", "世界", ""]
+      .map((value): [string, string, number] => [killNext, value, 0]),
+  ]],
+  ["yanks-into-the-middle-of-the-field [#25079]", [
+    ["word" + killWord + "hello world" + lineStart + right.repeat(6), "hello world", 6],
+    [yank, "hello wordworld", 10],
+  ]],
+  ["yank-pop-replaces-the-middle-span [#25080]", [
+    ["FIRST" + killWord + "SECOND" + killWord + "hello world" + lineStart + right.repeat(6), "hello world", 6],
+    [yank, "hello SECONDworld"], [yankPop, "hello FIRSTworld"],
+  ]],
+  ["undo-groups-typed-word-characters [#25082]", [
+    ["hello world", "hello world"], [undo, "hello"], [undo, ""],
+  ]],
+  ["undo-removes-spaces-one-at-a-time [#25083]", [
+    ["hello  ", "hello  ", 7], [undo, "hello ", 6], [undo, "hello", 5], [undo, ""],
+  ]],
+  ["undo-removes-a-whole-bracketed-paste [#25090]", [
+    ["hello world" + lineStart + right.repeat(5), "hello world", 5],
+    [paste("beep boop"), "hellobeep boop world", 14], [undo, "hello world", 5],
+  ]],
+  ["decodes-shifted-printable-input [#25093]", [
+    [csi + "27;2;69~" + csi + "27;2;34~" + csi + "27;2;58~" + csi + "97:65;2u" +
+      csi + "98u" + csi + "27;5;69~", 'E":Ab', 5],
+  ]],
+  ["deletes-with-shifted-backspace-and-delete [#25094]", [
+    ["abcdef" + csi + "27;2;127~" + csi + "127;2u", "abcd"],
+    [csi + "H" + csi + "3;2~", "bcd"],
+  ]],
+];
+
+for (const [name, steps] of batch11InputCases) {
+  await batch11("model-search." + name, { keys: { "app.models.save": ["ctrl+s"] } }, async (s, f) => {
+    await openMenu(s, "/model", "Model Selector");
+    await s.see("Type to filter models...");
+    for (const [keys, value, cell] of steps) {
+      s.send(keys);
+      await until(() => {
+        const pane = s.read(), rows = pane.split("\n");
+        const field = rows[rows.findIndex(row => row.includes("Model Selector")) + 2];
+        if (field?.startsWith("  > ") && field.slice(4).trimEnd() === (value.trimEnd() || "Type to filter models...") &&
+            (cell === undefined || s.cursorColumn() === 4 + cell)) return "search field matched";
+        return "waiting for search value " + JSON.stringify(value) + "\n" + pane;
+      }, "search field matched");
+    }
+    s.send(esc);
+    await s.gone("Model Selector");
+    assert.equal(f.calls(), 0);
+  });
+}
+
+for (const [name, initial, steps] of [
+  ["rename-submits-a-trailing-backslash [#25052]", "seed", [[killStart + "hello\\", "hello\\"]]],
+  ["rename-cursor-starts-after-the-prefilled-value [#25054]", "son", [["net", "sonnet"], ["\x7f", "sonne"]]],
+] as const) {
+  await batch11("input." + name, {
+    sessions: true, sessionNames: { orchid: initial },
+  }, async (s, f) => {
+    await openMenu(s, "/resume", "Resume Session");
+    await s.see("→ " + initial);
+    s.send("\x12");
+    await s.see("Rename: " + initial);
+    for (const [keys, name] of steps) {
+      s.send(keys);
+      await until(() => s.read().split("\n").some(row => row.trim() === "Rename: " + name)
+        ? "rename field matched" : s.read(), "rename field matched");
+    }
+    const expected = steps.at(-1)![1];
+    s.send("\r");
+    const path = join(f.sessions, "orchid.jsonl");
+    await jsonlRows(path, rows => rows.some(row => row.type === "session_info" && row.name === expected));
+    await s.see("Resume Session");
+    s.send(esc);
+    await s.gone("Resume Session");
+    assert.equal(f.calls(), 0);
+  });
+}
+
+// Pi 1.12.0 packages/tui/test/word-navigation.test.ts.
+for (const [name, draft, key, cells] of [
+  ["backward-across-a-colon [#25845]", "foo:bar", wordLeft, [4, 3, 0]],
+  ["backward-across-path-separators [#25846]", "path/to/file", wordLeft, [8, 7, 5, 4, 0]],
+  ["backward-at-the-first-cell [#25850]", "hello", wordLeft, [0]],
+  ["forward-across-two-words [#25851]", "hello world", wordRight, [5, 11]],
+  ["forward-across-a-colon [#25853]", "foo:bar", wordRight, [3, 4, 7]],
+  ["forward-across-path-separators [#25854]", "path/to/file", wordRight, [4, 5, 7, 8, 12]],
+  ["forward-across-a-run-of-punctuation [#25857]", "foo...bar", wordRight, [3, 6, 9]],
+  ["forward-at-the-last-cell [#25858]", "hello", wordRight, [5]],
+] as const) {
+  await batch11("word-navigation." + name, {}, async (s, f) => {
+    const atBoundary = cells.length === 1;
+    const startCell = atBoundary ? cells[0] : key === wordRight ? 0 : draft.length;
+    s.send(draft + (startCell === 0 ? lineStart : ""));
+    await expectComposer(s, draft, [0, startCell]);
+    let previous = startCell;
+    for (const cell of cells) {
+      if (cell === previous) {
+        // A following insertion makes reaching the same cursor position observable.
+        s.send(key + "|");
+        await expectComposer(s, draft.slice(0, cell) + "|" + draft.slice(cell), [0, cell + 1]);
+      } else {
+        s.send(key);
+        await expectComposer(s, draft, [0, cell]);
+      }
+      previous = cell;
+    }
+    assert.equal(f.calls(), 0);
+    s.send("\x03");
+    await expectComposer(s, "");
+  });
+}
+
+// Pi 1.12.0 packages/tui/test/keys.test.ts. Map each expected key to a
+// cursor action so accepted and rejected sequences are visible in the draft.
+const modifyKey = (code: number, modifier: number) => csi + "27;" + modifier + ";" + code + "~";
+for (const [name, binding, sequence, kitty] of [
+  ["kitty-cyrillic-control-d [#25103]", "ctrl+d", csi + "1074::100;5u", true],
+  ["kitty-shifted-key-field [#25111]", "shift+c", csi + "99:67:99;2u", true],
+  ["kitty-shifted-base-and-repeat-fields [#25113]", "ctrl+shift+c", csi + "1089:1057:99;6:2u", true],
+  ["kitty-symbol-beats-base-layout [#25115]", "ctrl+/", csi + "47::91;5u", true],
+  ["xterm-control-c [#25118]", "ctrl+c", modifyKey(99, 5), false],
+  ["xterm-control-d [#25119]", "ctrl+d", modifyKey(100, 5), false],
+  ["xterm-escape [#25124]", "escape", modifyKey(27, 1), false],
+  ["csi-u-control-alt-with-kitty-inactive [#25129]", "ctrl+alt+h", csi + "104;7u", false],
+  ["xterm-control-alt-letter [#25130]", "ctrl+alt+h", modifyKey(104, 7), false],
+] as const) {
+  await batch11("keys." + name, {
+    keys: {
+      "tui.editor.cursorLeft": [binding],
+      "tui.editor.cursorLineEnd": ["end", "ctrl+["],
+      "app.clear": ["ctrl+u"],
+      "app.interrupt": ["ctrl+g"],
+      "app.exit": binding === "ctrl+d" ? ["ctrl+q"] : ["ctrl+d"],
+    },
+  }, async (s, f) => {
+    s.send((kitty ? csi + "?1u" : csi + "?0u") + "abcd" + lineStart + right.repeat(2));
+    await expectComposer(s, "abcd", [0, 2]);
+    s.send(sequence + "|");
+    await expectComposer(s, "a|bcd", [0, 2]);
+    s.send(killStart);
+    await expectComposer(s, "");
+    assert.equal(f.calls(), 0);
+    if (binding === "ctrl+d") s.send("/quit\r");
+  });
+}
+
+// Pi 1.12.0 packages/tui/test/autocomplete.test.ts. Keep search fixtures
+// in their own working directory so generated agent files cannot match.
+type Batch11PathCase = {
+  name: string;
+  files?: string[];
+  dirs?: string[];
+  links?: [target: string, name: string][];
+  queries: [query: string, labels: string[]][];
+  ordered?: boolean;
+  allowExtra?: boolean;
+  forbiddenPrefix?: string;
+};
+const batch11PathCases: Batch11PathCase[] = [
+  { name: "empty-attachment-query-lists-files-and-folders [#24747]", files: ["README.md"], dirs: ["src"],
+    queries: [["@", ["@README.md", "@src/"]]] },
+  { name: "regex-metacharacters-are-literal [#24756]", files: ["pages/[id].tsx", "pages/index.tsx", "pages/(group).ts"],
+    queries: [["@pages/[", ["@pages/[id].tsx"]], ["@pages/(", ["@pages/(group).ts"]], ["@[id", ["@pages/[id].tsx"]]] },
+  { name: "directories-rank-before-files [#24759]", dirs: ["src"], files: ["src.txt"], ordered: true,
+    queries: [["@src", ["@src/", "@src.txt"]]] },
+  { name: "nested-file-result-keeps-its-directory [#24760]", files: ["src/index.ts"],
+    queries: [["@index", ["@src/index.ts"]]] },
+  { name: "hidden-paths-are-found-but-dot-git-is-excluded [#24767]", dirs: [".git"],
+    files: [".pi/config.json", ".github/workflows/ci.yml", ".git/config"], allowExtra: true, forbiddenPrefix: "@.git/",
+    queries: [["@", ["@.pi/", "@.github/"]]] },
+  { name: "fuzzy-search-descends-into-symlinked-directories [#24768]",
+    files: ["dir/some_file.txt", "../outside/some_file.txt"], links: [["../outside", "symlinked_dir"]],
+    queries: [["@some", ["@dir/some_file.txt", "@symlinked_dir/some_file.txt"]]] },
+  { name: "symlinked-directory-matches-by-name [#24769]",
+    files: ["../outside/nested/file.txt"], links: [["../outside", "symlinked_dir"]], allowExtra: true,
+    queries: [["@symlinked", ["@symlinked_dir/"]]] },
+  { name: "symlinked-file-matches-by-name [#24770]", files: ["original.txt"], links: [["original.txt", "link.txt"]],
+    queries: [["@link", ["@link.txt"]]] },
+  { name: "attachment-results-retain-cjk-and-inner-at-sign [#24752]", files: ["文档/说明.md", "文档@备份/说明.md"],
+    queries: ["", "查看，"].flatMap(before => ["文档", "文档@备份"].map((dir): [string, string[]] =>
+      [before + "@" + dir + "/说", ["@" + dir + "/说明.md"]])) },
+];
+
+function batch11MenuRows(pane: string) {
+  return pane.split("\n").flatMap(row => {
+    const match = row.match(/^ │ (?:→ |  )(.+?) *│$/);
+    return match ? [match[1]] : [];
+  });
+}
+
+for (const probe of batch11PathCases) {
+  await run("batch11.autocomplete." + probe.name, {}, async f => {
+    const project = join(f.root, "project");
+    mkdirSync(project);
+    for (const dir of probe.dirs ?? []) mkdirSync(join(project, dir), { recursive: true });
+    for (const file of probe.files ?? []) {
+      const path = join(project, file);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, "path fixture");
+    }
+    for (const [target, name] of probe.links ?? []) symlinkSync(target, join(project, name));
+    await withBatch6Pane({ ...f, cmd: ["env", "--chdir=" + project, ...f.cmd] }, async s => {
+      for (const [query, items] of probe.queries) {
+        s.send(query);
+        await expectComposer(s, query);
+        const pane = await until(() => {
+          const pane = s.read(), actual = batch11MenuRows(pane);
+          const matches = probe.ordered ? JSON.stringify(actual) === JSON.stringify(items) :
+            items.every(item => actual.includes(item)) && (probe.allowExtra || actual.length === items.length);
+          return matches ? "menu matched\n" + pane : "expected " + JSON.stringify(items) + "\n" + pane;
+        }, "menu matched");
+        const forbidden = probe.forbiddenPrefix;
+        if (forbidden) {
+          assert(!batch11MenuRows(pane).some(item => item === forbidden.slice(0, -1) || item.startsWith(forbidden)), pane);
+        }
+        s.send("\x03");
+        await expectComposer(s, "");
+      }
+      assert.equal(f.calls(), 0);
+    });
+  });
+}
+
+for (const [name, files, completions] of [
+  ["tab-after-opening-wrappers [#24780]", ["src/main.ts"],
+    ["(", "[", "{", "<", "`", "((", "(`"].flatMap(wrapper => ["", "./"].map(prefix => [
+      "see " + wrapper + prefix + "src/ma", "see " + wrapper + prefix + "src/main.ts",
+    ]))],
+  ["tab-after-wrapper-before-quoted-path [#24781]", ["my dir/main.ts"],
+    [['see ("my dir/ma', 'see ("my dir/main.ts"']]],
+  ["tab-keeps-paired-wrappers-in-path [#24782]", ["[slug]/page.tsx", "(group)/layout.tsx"],
+    [["see [slug]/pa", "see [slug]/page.tsx"], ["see (group)/la", "see (group)/layout.tsx"],
+      ["see ./[slug]/pa", "see ./[slug]/page.tsx"]]],
+  ["tab-preserves-dot-slash-on-directories [#24785]", ["src/index.ts"], [["./sr", "./src/"]]],
+] as const) {
+  await batch11("autocomplete." + name, { files: [...files] }, async (s, f) => {
+    for (const [query, result] of completions) {
+      s.send(query);
+      await expectComposer(s, query);
+      s.send("\t|");
+      await expectComposer(s, result + "|");
+      s.send("\x03");
+      await expectComposer(s, "");
+    }
+    assert.equal(f.calls(), 0);
+  });
+}
+
+await batch11("autocomplete.pasted-token-does-not-open-completion [#24922]", { files: ["probe-path.txt"] }, async (s, f) => {
+  s.send(paste("@probe"));
+  await expectComposer(s, "@probe");
+  await Bun.sleep(autocompleteObservationMs);
+  assert.deepEqual(batch11MenuRows(s.read()), []);
+  s.send("\x03");
+  await expectComposer(s, "");
+  s.send("@probe");
+  await s.see("→ @probe-path.txt");
+  s.send("\x03");
+  await expectComposer(s, "");
+  assert.equal(f.calls(), 0);
+});
+
+// Pi 1.12.0 packages/tui/test/markdown.test.ts. Compare transcript cells
+// after the assistant turn completes, keeping indentation and blank rows.
+const batch11MarkdownCases: [string, [source: string, expected: string[]][]][] = [
+  ["simple-nesting [#25219]", [[
+    "- Item 1\n  - Nested 1.1\n  - Nested 1.2\n- Item 2",
+    ["- Item 1", "    - Nested 1.1", "    - Nested 1.2", "- Item 2"],
+  ]]],
+  ["mixed-nesting [#25224]", [[
+    "1. Ordered item\n   - Unordered nested\n   - Another nested\n2. Second ordered\n   - More nested",
+    ["1. Ordered item", "    - Unordered nested", "    - Another nested", "2. Second ordered", "    - More nested"],
+  ]]],
+  ["loose-list-keeps-paragraph-spacing [#25225]", [[
+    "1. Lorem ipsum dolor sit amet.\n\n   Ut enim ad minim veniam.\n\n" +
+      "2. Duis aute irure dolor.\n\n   Excepteur sint occaecat cupidatat.\n\n3. Beep boop",
+    ["1. Lorem ipsum dolor sit amet.", "", "   Ut enim ad minim veniam.", "", "2. Duis aute irure dolor.",
+      "", "   Excepteur sint occaecat cupidatat.", "", "3. Beep boop"],
+  ]]],
+  ["task-list-markers [#25226]", [["- [ ] beep\n- [x] boop", ["- [ ] beep", "- [x] boop"]]]],
+  ["spaces-paragraphs-around-fences [#25280]", [
+    ...["\n", "\n\n"].map((sep): [string, string[]] => [
+      ["hello this is text", "```\ncode block\n```", "more text"].join(sep),
+      ["hello this is text", "", "```", "  code block", "```", "", "more text"],
+    ]),
+  ]],
+  ["one-blank-row-after-heading [#25284]", [["# Hello\n\nThis is a paragraph", ["Hello", "", "This is a paragraph"]]]],
+  ["preserves-currency-and-shell-variables [#25258]", [
+    ["Costs $5 and $10 or $8k–$12k; use `$x$`, $HOME, and ${PATH}.", ["Costs $5 and $10 or $8k–$12k; use $x$, $HOME, and ${PATH}."]],
+    ["Paths: $HOME/$USER and $XDG_CONFIG_HOME/$APP_CONFIG", ["Paths: $HOME/$USER and $XDG_CONFIG_HOME/$APP_CONFIG"]],
+  ]],
+  ["unclosed-currency-keeps-following-markdown [#25259]", [
+    ["Costs +$50 for **this** option.", ["Costs +$50 for this option."]],
+    ["**A:** costs +$50 (once).\n**B:** next.", ["A: costs +$50 (once).", "B: next."]],
+    ["**A:** costs $x + y\n**B:** next.", ["A: costs $x + y", "B: next."]],
+  ]],
+  ["keeps-unsupported-and-incomplete-math-literal [#25260]", [
+    ["Unknown $x + \\unknown{y}$ after", ["Unknown $x + \\unknown{y}$ after"]],
+    ["Streaming $\\mathbb{C}^3", ["Streaming $\\mathbb{C}^3"]],
+  ]],
+  ["shows-html-like-tags-in-prose [#25320]", [[
+    "This is text with <thinking>hidden content</thinking> that should be visible",
+    ["This is text with <thinking>hidden content</thinking> that should be visible"],
+  ]]],
+  ["shows-html-in-code-blocks [#25321]", [[
+    "```html\n<div>Some HTML</div>\n```", ["```html", "  <div>Some HTML</div>", "```"],
+  ]]],
+  ["preserves-text-next-to-html-comments [#25326]", [
+    ["with <tag> markers", ["with <tag> markers"]],
+    ["<!-- c --> trailing text", ["trailing text"]],
+    ["<div>\n<!-- c -->a</div>", ["<div>", "a</div>"]],
+  ]],
+];
+
+for (const [name, examples] of batch11MarkdownCases) {
+  const sampleStart = (index: number) => "Rendering sample " + (index + 1);
+  const sampleEnd = (index: number) => "Finished sample " + (index + 1);
+  await batch11("markdown." + name, {
+    turns: examples.map(([source], index) => [sampleStart(index), source, sampleEnd(index)].join("\n\n")),
+  }, async (s, f) => {
+    for (const [index, [, expected]] of examples.entries()) {
+      await batch8Submit(s, "Render sample " + (index + 1), sampleEnd(index));
+      const pane = s.read(), lines = pane.split("\n");
+      const first = lines.findIndex(line => line.trim() === sampleStart(index));
+      const last = lines.findIndex(line => line.trim() === sampleEnd(index));
+      assert(first >= 0 && last > first, pane);
+      const gutter = lines[first].indexOf(sampleStart(index));
+      assert.deepEqual(lines.slice(first + 1, last)
+        .map(line => line.slice(gutter).trimEnd()), ["", ...expected, ""], pane);
+    }
+    assert.equal(f.calls(), examples.length);
+  });
+}
+
+// Pi 1.12.0 packages/tui/test/editor.test.ts. Populate history through
+// submitted turns and assert both the recalled text and cursor positions.
+const batch11HistoryCases: [string, string[], ComposerStep[]][] = [
+  ["up-moves-to-start-before-browsing [#24823]", ["prompt"], [
+    ["draft" + left.repeat(2), "draft", [0, 3]], [up, "draft", [0, 0]],
+    [up, "prompt"], [down, "draft", [0, 0]],
+  ]],
+  ["consecutive-duplicates-use-one-history-slot [#24828]", ["older", "same", "same", "same"], [
+    [up, "same"], [up, "older"],
+  ]],
+  ["non-consecutive-duplicate-moves-to-most-recent [#24829]", ["first", "second", "first"], [
+    [up, "first"], [up, "second"], [up + "!", "!second"],
+  ]],
+  ["up-moves-within-a-multiline-draft [#24831]", ["history item"], [
+    [paste("line1\nline2"), "line1\nline2", [1, 5]], [up + "X", "line1X\nline2", [0, 6]],
+  ]],
+  ["up-recalls-a-multiline-entry-at-its-start [#24833]", ["older entry", "line1\nline2\nline3"], [
+    [up, "line1\nline2\nline3", [0, 0]], [up, "older entry", [0, 0]],
+  ]],
+  ["down-recalls-a-multiline-entry-at-its-end [#24834]", ["older entry", "line1\nline2\nline3", "newer entry"], [
+    [up.repeat(3), "older entry", [0, 0]], [down, "line1\nline2\nline3", [2, 5]], [down, "newer entry"],
+  ]],
+  ["opposite-arrows-move-inside-a-recalled-entry [#24835]", ["line1\nline2\nline3"], [
+    [up, "line1\nline2\nline3", [0, 0]], [down, "line1\nline2\nline3", [1, 0]],
+    [up, "line1\nline2\nline3", [0, 0]],
+  ]],
+];
+
+for (const [name, history, steps] of batch11HistoryCases) {
+  const replies = history.map((_, i) => "Recorded prompt " + (i + 1));
+  await batch11("history." + name, { turns: replies }, async (s, f) => {
+    for (const [index, prompt] of history.entries()) {
+      await batch8Submit(s, paste(prompt), replies[index]);
+    }
+    for (const [keys, text, cursor] of steps) {
+      s.send(keys);
+      await expectComposer(s, text, cursor);
+    }
+    await batch8ExpectPrompts(f, replies.at(-1)!, history);
+    assert.equal(f.calls(), history.length);
+    s.send("\x03");
+    await expectComposer(s, "");
+  });
+}
+
+const batch11Paste = Array(20).fill("line").join("\n");
+const batch11Marker = "[paste #1 +20 lines]";
+for (const [name, steps] of [
+  ["large-paste-collapses-to-a-marker [#25002]", [[paste(batch11Paste), batch11Marker, [0, batch11Marker.length]]]],
+  ["word-movement-crosses-a-whole-marker [#25007]", [
+    ["X " + paste(batch11Paste) + " Y" + lineStart, "X " + batch11Marker + " Y", [0, 0]],
+    [wordRight, "X " + batch11Marker + " Y", [0, 1]],
+    [wordRight, "X " + batch11Marker + " Y", [0, 2 + batch11Marker.length]],
+  ]],
+  ["undo-restores-a-deleted-marker [#25008]", [
+    ["A" + paste(batch11Paste) + "B" + lineStart + right.repeat(2), "A" + batch11Marker + "B", [0, 1 + batch11Marker.length]],
+    ["\x7f", "AB", [0, 1]], [undo, "A" + batch11Marker + "B"],
+  ]],
+] satisfies [string, ComposerStep[]][]) {
+  await batch11("editor." + name, {}, async (s, f) => {
+    for (const [keys, text, cursor] of steps) {
+      s.send(keys);
+      await expectComposer(s, text, cursor);
+    }
+    assert.equal(f.calls(), 0);
+    s.send("\x03");
+    await expectComposer(s, "");
+  });
+}
+
+await batch11("editor.expands-large-pastes-with-dollar-tokens-literally [#25019]", { turns: ["Literal paste received"] }, async (s, f) => {
+  const source = Array.from({ length: 10 }, (_, i) => "line " + (i + 1)).concat("tokens $1 $2 $& $$ $` $' end").join("\n");
+  s.send(paste(source));
+  await expectComposer(s, "[paste #1 +11 lines]");
+  await batch8Submit(s, "", "Literal paste received");
+  await expectBatch6Exchange(f, source, "Literal paste received");
+});
+
 assert(passed + failed > 0, "filter matched no tests");
 console.log("[e2e-mito-tui-pty] " + passed + " passed, " + failed + " failed, 0 skipped (" + (passed + failed) + " total)");
 if (failed) process.exitCode = 1;
