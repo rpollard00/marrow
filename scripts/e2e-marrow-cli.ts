@@ -7,8 +7,8 @@ import { dirname } from "node:path";
 
 // RIBOD_BIN can override the companion daemon used by the live service scenarios.
 import {
-  accessSync, chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
-  readdirSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
+  accessSync, chmodSync, constants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync,
+  readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -282,6 +282,7 @@ async function main() {
     accessSync(ribodBin, constants.X_OK);
     await scenarios();
     await batchTwo();
+    await batchThree();
   } finally {
     process.umask(previousUmask);
     rmSync(target, { recursive: true, force: true });
@@ -1415,6 +1416,623 @@ async function batchTwo() {
       assert.equal(ok(await stop(pid)), "stopped");
     });
     await assertRibodStopped(fixture);
+  });
+}
+
+async function checkActiveComparison(fixture: Fixture, active: string, offered: string, newer: boolean) {
+  seedActive(fixture, active);
+  const before = snapshot(fixture);
+  await withReleaseServer(() => manifest({ version: offered }), async (url, requests) => {
+    const result = ok(await fixture.cli(updateArgs(url, "--check")));
+    assert.equal(result, newer
+      ? `Update available: Marrow ${offered} (current: ${active}, channel: stable).\nRun 'marrow update' to install.`
+      : `Marrow ${active} is already up to date (stable).`);
+    assert.deepEqual(requests, [`GET ${manifestPath}`]);
+    assert.deepEqual(snapshot(fixture), before);
+  });
+}
+
+async function rejectDuplicateManifest(fixture: Fixture, json: string, field: string) {
+  await rejectedManifest(fixture, () => new Response(json),
+    new RegExp(`^update check failed: .*InvalidJson.*duplicate manifest field ${field}`));
+}
+
+async function releaseTarball(fixture: Fixture, bundle: string): Promise<Uint8Array> {
+  const tar = Bun.which("tar");
+  assert(tar, "tar is required to make the release fixture");
+  const archive = join(fixture.root, "bundle.tar.gz");
+  ok(await run([tar, "-czf", archive, "-C", dirname(bundle), "bundle"], fixture.root, {
+    ...fixture.env, PATH: process.env.PATH ?? "/usr/bin:/bin",
+  }));
+  return readFileSync(archive);
+}
+
+async function rejectAssetLength(fixture: Fixture, kind: "tarball" | "appimage", declared: number) {
+  seedActive(fixture);
+  const before = snapshot(fixture);
+  const app = join(fixture.root, "Ribo.AppImage");
+  const env = kind === "appimage" ? { APPIMAGE: app } : {};
+  if (kind === "appimage") writeFileSync(app, "installed", { mode: 0o750 });
+  const rootBefore = readdirSync(fixture.root).sort();
+  const bytes = Buffer.from("asset");
+  await withTcpServer(socket => socket.once("data", () => {
+    // Leave the body unsent so only a rejection based on the headers can complete.
+    socket.write(`HTTP/1.1 200 OK\r\nContent-Length: ${declared}\r\nConnection: close\r\n\r\n`);
+  }), async (assetUrl, connections) => {
+    await withReleaseServer(() => manifest({ [kind]: asset(new URL("/asset", assetUrl).href, bytes) }),
+      async (url, requests) => {
+        const label = kind === "appimage" ? "AppImage" : "tarball";
+        fails(await fixture.cli(updateArgs(url), env), 1,
+          new RegExp(`^${label} update failed: .*SizeMismatch.*expected: ${bytes.length}.*actual: ${declared}`));
+        assert.equal(connections(), 1);
+        assert.deepEqual(requests, [`GET ${manifestPath}`]);
+      });
+  });
+  assert.deepEqual(snapshot(fixture), before);
+  assert.deepEqual(readdirSync(fixture.root).sort(), rootBefore);
+  if (kind === "appimage") {
+    assert.equal(readFileSync(app, "utf8"), "installed");
+    assert.equal(statSync(app).mode & 0o777, 0o750);
+  }
+}
+
+async function interruptedDownload(
+  fixture: Fixture,
+  kind: "tarball" | "appimage",
+  whileDownloading?: (stage: string) => Promise<void>,
+) {
+  const app = join(fixture.root, "Ribo.AppImage");
+  const versioned = kind === "tarball";
+  if (versioned) seedActive(fixture);
+  else writeFileSync(app, "installed", { mode: 0o755 });
+  const env = versioned ? {} : { APPIMAGE: app };
+  const parent = versioned ? fixture.versions : fixture.root;
+  const prefix = `.marrow-${kind}-`;
+  const archive = versioned ? "release.tar.gz" : "AppImage";
+  const bytes = Buffer.alloc(64 * 1024, "x");
+  const partial = bytes.subarray(0, 16 * 1024);
+  const requested = Promise.withResolvers<void>();
+  let stage: string | undefined;
+  await withTcpServer(socket => socket.once("data", () => {
+    socket.write(`HTTP/1.1 200 OK\r\nContent-Length: ${bytes.length}\r\nConnection: close\r\n\r\n`);
+    socket.write(partial);
+    requested.resolve();
+  }), async (assetUrl, connections) => {
+    await withReleaseServer(() => manifest({ [kind]: asset(new URL("/asset", assetUrl).href, bytes) }),
+      async (url, requests) => {
+        const staged = requested.promise.then(async () => {
+          const deadline = performance.now() + 3_000;
+          while (performance.now() < deadline) {
+            const entry = readdirSync(parent).find(name => name.startsWith(prefix));
+            if (entry) {
+              const dir = join(parent, entry);
+              const file = join(dir, archive);
+              if (existsSync(file) && statSync(file).size > 0) {
+                assert.match(entry, new RegExp(`^${prefix}\\d+-\\d+$`));
+                assert.equal(lstatSync(dir).mode & 0o777, 0o700);
+                assert.equal(lstatSync(file).mode & 0o777, 0o600);
+                if (versioned) assert.deepEqual(readdirSync(join(dir, "unpacked")), []);
+                await whileDownloading?.(dir);
+                stage = dir;
+                return;
+              }
+            }
+            await Bun.sleep(10);
+          }
+          throw new Error("download did not create a partial staging file");
+        });
+        const result = await fixture.cli(updateArgs(url), env, staged);
+        assert.equal(result.signal, "SIGTERM", JSON.stringify(result));
+        assert.equal(result.stderr, "");
+        assert.equal(result.stdout, "");
+        assert.equal(connections(), 1);
+        assert.deepEqual(requests, [`GET ${manifestPath}`]);
+      });
+  });
+  assert(stage);
+  const saved = readFileSync(join(stage, archive));
+  assert(saved.length > 0 && saved.length <= partial.length);
+  assert.deepEqual(saved, partial.subarray(0, saved.length));
+  return { stage, env, app };
+}
+
+function staleTarballStage(fixture: Fixture, suffix = "2147483647-1", mode = 0o700) {
+  const stage = join(fixture.versions, `.marrow-tarball-${suffix}`);
+  mkdirSync(stage, { mode });
+  writeFileSync(join(stage, "release.tar.gz"), "partial archive", { mode: 0o600 });
+  return stage;
+}
+
+async function batchThree() {
+  await scenario("Prefix offline bypasses the explicit manifest and leaves the installed release intact", async fixture => {
+    seedActive(fixture);
+    const before = snapshot(fixture);
+    await withTcpServer(socket => socket.destroy(), async (url, count) => {
+      assert.equal(ok(await fixture.cli(["--offline", ...updateArgs(url)])),
+        "Offline: update check skipped (--offline is set).");
+      assert.equal(count(), 0);
+      fails(await fixture.cli(updateArgs(url)), 1, /^update check failed: .*Network/);
+      assert.equal(count(), 1);
+      assert.deepEqual(snapshot(fixture), before);
+    });
+  });
+
+  await scenario("The upgrade alias stays offline with flags on both sides and a forced nightly check", async fixture => {
+    await withTcpServer(socket => socket.destroy(), async (url, count) => {
+      const env = { MARROW_UPDATE_URL: new URL(manifestPath, url).href, MARROW_OFFLINE: "0", PI_OFFLINE: "no" };
+      assert.equal(ok(await fixture.cli(["--offline", "upgrade", "--channel", "nightly", "--force", "--offline"], env)),
+        "Offline: update check skipped (--offline is set).");
+      assert.equal(count(), 0);
+      assert.equal(existsSync(fixture.install), false);
+    });
+  });
+
+  await scenario("Offline flag in the update operand list wins over a configured manifest URL", async fixture => {
+    await withTcpServer(socket => socket.destroy(), async (url, count) => {
+      const env = { MARROW_UPDATE_URL: new URL(manifestPath, url).href };
+      assert.equal(ok(await fixture.cli(["update", "--offline", "--check"], env)),
+        "Offline: update check skipped (--offline is set).");
+      assert.equal(count(), 0);
+      fails(await fixture.cli(["update", "--check"], env), 1, /^update check failed: .*Network/);
+      assert.equal(count(), 1);
+    });
+  });
+
+  await scenario("An offline request still returns a usage error for a missing manifest operand", async fixture => {
+    await withTcpServer(socket => socket.destroy(), async (url, count) => {
+      fails(await fixture.cli(["--offline", "update", "--manifest-url"], { MARROW_RELEASE_BASE_URL: url.href }),
+        2, /^marrow: --manifest-url requires a manifest URL\nRun 'marrow --help' for usage\.\n$/);
+      assert.equal(count(), 0);
+      assert.equal(existsSync(fixture.install), false);
+    });
+  });
+
+  await scenario("Update help with a configured network endpoint exits successfully without contacting it", async fixture => {
+    await withTcpServer(socket => socket.destroy(), async (url, count) => {
+      const help = ok(await fixture.cli(["help"]));
+      const env = { MARROW_UPDATE_URL: new URL(manifestPath, url).href };
+      assert.equal(ok(await fixture.cli(["update", "--check", "-h"], env)), help);
+      assert.equal(count(), 0);
+      assert.equal(existsSync(fixture.install), false);
+    });
+  });
+
+  await scenario("An offline prefix without a subcommand shows top-level help", async ({ cli, install }) => {
+    const help = ok(await cli(["--help"]));
+    assert.equal(ok(await cli(["--offline", "--offline"])), help);
+    assert.equal(existsSync(install), false);
+  });
+
+  await scenario("The pinned launcher uses the newer active release for skip and offer decisions", async fixture => {
+    seedActive(fixture, "3.0.0");
+    const before = snapshot(fixture);
+    const version = ok(await run([join(fixture.binDir, "marrow"), "version"], fixture.root, fixture.env));
+    assert.match(version, /^marrow 0\.1\.0\n  active:  3\.0\.0\n/);
+    let offered = "3.0.0";
+    await withReleaseServer(() => manifest({ version: offered }), async (url, requests) => {
+      const launcher = [join(fixture.binDir, "marrow")];
+      for (const release of ["3.0.0", "2.0.0"]) {
+        offered = release;
+        assert.equal(ok(await run([...launcher, ...updateArgs(url)], fixture.root, fixture.env)),
+          "Marrow 3.0.0 is already up to date (stable).");
+      }
+      offered = "3.0.1";
+      assert.equal(ok(await run([...launcher, ...updateArgs(url, "--check")], fixture.root, fixture.env)),
+        "Update available: Marrow 3.0.1 (current: 3.0.0, channel: stable).\nRun 'marrow update' to install.");
+      assert.deepEqual(requests, Array(3).fill(`GET ${manifestPath}`));
+      assert.deepEqual(snapshot(fixture), before);
+    });
+  });
+
+  await scenario("An active version wins over changes confined to SemVer build metadata", async fixture => {
+    await checkActiveComparison(fixture, "3.0.0+local", "3.0.0+remote", false);
+  });
+
+  await scenario("A final release outranks the active release candidate", async fixture => {
+    await checkActiveComparison(fixture, "3.0.0-rc.9", "3.0.0", true);
+  });
+
+  await scenario("An earlier prerelease cannot replace an active final release", async fixture => {
+    await checkActiveComparison(fixture, "3.0.0", "3.0.0-rc.12", false);
+  });
+
+  await scenario("Numeric prerelease identifiers are compared by value in a live update check", async fixture => {
+    await checkActiveComparison(fixture, "3.0.0-rc.9", "3.0.0-rc.10", true);
+  });
+
+  await scenario("An active numeric minor component outranks a lexically greater older release", async fixture => {
+    await checkActiveComparison(fixture, "3.10.0", "3.9.99", false);
+  });
+
+  await scenario("A broken active release is discarded when choosing the comparison baseline", async fixture => {
+    seedActive(fixture, "3.0.0");
+    chmodSync(join(fixture.current, "bin/ribod"), 0o644);
+    const before = snapshot(fixture);
+    const compiled = /^marrow (\S+)$/m.exec(ok(await fixture.cli(["version"])))?.[1];
+    assert(compiled);
+    await withReleaseServer(() => manifest({ version: "2.0.0" }), async (url, requests) => {
+      assert.equal(ok(await fixture.cli(updateArgs(url, "--check"))),
+        `Update available: Marrow 2.0.0 (current: ${compiled}, channel: stable).\nRun 'marrow update' to install.`);
+      assert.deepEqual(requests, [`GET ${manifestPath}`]);
+    });
+    assert.deepEqual(snapshot(fixture), before);
+    assert.equal(statSync(join(fixture.current, "bin/ribod")).mode & 0o777, 0o644);
+  });
+
+  await scenario("Duplicate manifest version is detected even when the second key uses a JSON escape", async fixture => {
+    await rejectDuplicateManifest(fixture, '{"version":"999.1.0","vers\\u0069on":"999.2.0"}', "version");
+  });
+
+  await scenario("Conflicting manifest channel declarations fail before choosing a release", async fixture => {
+    await rejectDuplicateManifest(fixture, '{"version":"999.1.0","channel":"stable","channel":"nightly"}', "channel");
+  });
+
+  await scenario("Repeated release notes fail even when both declarations agree", async fixture => {
+    await rejectDuplicateManifest(fixture, '{"version":"999.1.0","notes":"same","notes":"same"}', "notes");
+  });
+
+  await scenario("A null tarball declaration cannot mask a duplicate tarball field", async fixture => {
+    await rejectDuplicateManifest(fixture, '{"version":"999.1.0","tarball":null,"tarball":{}}', "tarball");
+  });
+
+  await scenario("Duplicate tarball size fails before the asset request", async fixture => {
+    const sha = digest(Buffer.from("x"));
+    await rejectDuplicateManifest(fixture,
+      `{"version":"999.1.0","tarball":{"url":"http://127.0.0.1:1/asset","sha256":"${sha}","size":1,"size":2}}`, "size");
+  });
+
+  await scenario("Duplicate AppImage URL is rejected during manifest validation", async fixture => {
+    const sha = digest(Buffer.from("x"));
+    await rejectDuplicateManifest(fixture,
+      `{"version":"999.1.0","appimage":{"url":"http://127.0.0.1:1/one","url":"http://127.0.0.1:1/two","sha256":"${sha}","size":1}}`, "url");
+  });
+
+  await scenario("A forced stable update rejects a nightly manifest before fetching its tarball", async fixture => {
+    seedActive(fixture);
+    const before = snapshot(fixture);
+    await withReleaseServer((_, url) => manifest({
+      channel: "nightly", tarball: asset(new URL(archivePath, url).href, Buffer.from("unused")),
+    }), async (url, requests) => {
+      fails(await fixture.cli(updateArgs(url, "--force")), 1,
+        /^update check failed: expected stable release manifest, received nightly\n$/);
+      assert.deepEqual(requests, [`GET ${manifestPath}`]);
+    });
+    assert.deepEqual(snapshot(fixture), before);
+  });
+
+  await scenario("Persisted nightly rejects an implicit stable manifest even when its release is older", async fixture => {
+    seedActive(fixture, "3.0.0");
+    ok(await fixture.cli(["channel", "nightly"]));
+    const before = snapshot(fixture);
+    await withReleaseServer(() => Response.json({ version: "2.0.0" }), async (url, requests) => {
+      fails(await fixture.cli(updateArgs(url, "--check"), { MARROW_CHANNEL: "stable" }), 1,
+        /^update check failed: expected nightly release manifest, received stable\n$/);
+      assert.deepEqual(requests, [`GET ${manifestPath}`]);
+    });
+    assert.deepEqual(snapshot(fixture), before);
+    assert.equal(readFileSync(join(fixture.install, "channel"), "utf8"), "nightly\n");
+  });
+
+  await scenario("An explicit channel selects the matching route without changing the saved channel", async fixture => {
+    ok(await fixture.cli(["channel", "nightly"]));
+    const nightly = "/nightly/latest-linux.json";
+    await withReleaseServer(path => manifest({ channel: path === nightly ? "nightly" : "stable" }), async (url, requests) => {
+      const env = { MARROW_RELEASE_BASE_URL: url.href };
+      assert.match(ok(await fixture.cli(["update", "--check", "--channel", "stable"], env)), /channel: stable/);
+      assert.equal(ok(await fixture.cli(["channel"])), "nightly");
+      assert.match(ok(await fixture.cli(["update", "--check"], env)), /channel: nightly/);
+      assert.deepEqual(requests, [`GET ${manifestPath}`, `GET ${nightly}`]);
+    });
+    assert.equal(readFileSync(join(fixture.install, "channel"), "utf8"), "nightly\n");
+  });
+
+  await scenario("An unrecognized channel in a manifest is rejected before comparing versions", async fixture => {
+    await rejectedManifest(fixture, () => manifest({ version: "0.0.0", channel: "preview" }),
+      /^update check failed: .*InvalidChannel.*preview/);
+  });
+
+  await scenario("Channel writes refuse a symlink and preserve its target and permissions", async fixture => {
+    mkdirSync(fixture.install);
+    const target = join(fixture.root, "channel-original");
+    const channel = join(fixture.install, "channel");
+    writeFileSync(target, "stable\n", { mode: 0o600 });
+    symlinkSync(target, channel);
+    fails(await fixture.cli(["channel", "nightly"]), 1, /^failed saving channel: .*cannot replace .* with a channel file/);
+    assert.equal(readlinkSync(channel), target);
+    assert.equal(readFileSync(target, "utf8"), "stable\n");
+    assert.equal(statSync(target).mode & 0o777, 0o600);
+    assert.deepEqual(readdirSync(fixture.install), ["channel"]);
+  });
+
+  await scenario("Rollback through a relative install home resolves every launcher from the launcher directory", async fixture => {
+    seedActive(fixture, "3.0.0");
+    seedRelease(join(fixture.versions, "2.0.0"), "2.0.0", fixture.bin);
+    const env = { MARROW_HOME: "./home/.marrow", MARROW_BIN_DIR: "./home/.local/bin" };
+    assert.equal(ok(await fixture.cli(["rollback", "v2.0.0"], env)),
+      `Rolled back Marrow to v2.0.0 (${fixture.versions}/2.0.0).`);
+    assert.equal(readlinkSync(fixture.current), "versions/2.0.0");
+    assert.equal(readFileSync(fixture.previous, "utf8"), "3.0.0\n");
+    for (const name of stack) {
+      assert.equal(realpathSync(join(fixture.binDir, name)), join(fixture.versions, "2.0.0", "bin", name));
+    }
+    assert.equal(ok(await run([join(fixture.binDir, "mito")], fixture.root, fixture.env)), "mito 2.0.0");
+  });
+
+  await scenario("A relative install home publishes callable launchers for a downloaded release", async fixture => {
+    seedActive(fixture);
+    const bundle = join(fixture.root, "bundle");
+    seedRelease(bundle, newRelease, fixture.bin);
+    chmodSync(join(bundle, "bin/ribod"), 0o644);
+    const bytes = await releaseTarball(fixture, bundle);
+    await withReleaseServer((path, url) => path === manifestPath
+      ? manifest({ tarball: asset(new URL(archivePath, url).href, bytes) })
+      : new Response(bytes), async (url, requests) => {
+      assert.match(ok(await fixture.cli(updateArgs(url), { MARROW_HOME: "./home/.marrow", MARROW_BIN_DIR: "./home/.local/bin" })),
+        /^Updated Marrow to 999\.1\.0 /);
+      assert.deepEqual(requests, [`GET ${manifestPath}`, `GET ${archivePath}`]);
+    });
+    assert.equal(readlinkSync(fixture.current), `versions/${newRelease}`);
+    assert.equal(readFileSync(fixture.previous, "utf8"), `${oldRelease}\n`);
+    assert.deepEqual(readdirSync(fixture.versions).sort(), [oldRelease, newRelease]);
+    for (const name of stack) {
+      const launcher = join(fixture.binDir, name);
+      assert.equal(readlinkSync(launcher), join(fixture.current, "bin", name));
+      assert.equal(realpathSync(launcher), join(fixture.versions, newRelease, "bin", name));
+    }
+    const ribod = join(fixture.binDir, "ribod");
+    assert.equal(statSync(ribod).mode & 0o777, 0o755);
+    assert.equal(ok(await run([ribod], fixture.root, fixture.env)), `ribod ${newRelease}`);
+  });
+
+  await scenario("Implicit rollback ignores symlinked versions even when history names a valid outside release", async fixture => {
+    seedActive(fixture, "3.0.0");
+    seedRelease(join(fixture.versions, "2.0.0"), "2.0.0", fixture.bin);
+    writeFileSync(fixture.previous, "2.0.0\n");
+    const outside = join(fixture.root, "outside");
+    renameSync(fixture.versions, outside);
+    symlinkSync(outside, fixture.versions);
+    const before = snapshot(fixture);
+    fails(await fixture.cli(["rollback"]), 1, /^no previous valid installed Marrow version/);
+    fails(await fixture.cli(["rollback", "2.0.0"]), 1, /^rollback failed: .*VersionNotInstalled/);
+    assert.equal(readlinkSync(fixture.versions), outside);
+    assert.deepEqual(snapshot(fixture), before);
+  });
+
+  await scenario("A rollback with an empty optional launcher refuses to switch releases", async fixture => {
+    seedActive(fixture, "3.0.0");
+    const target = join(fixture.versions, "2.0.0");
+    seedRelease(target, "2.0.0");
+    writeFileSync(join(target, "bin/marrow"), "", { mode: 0o755 });
+    const before = snapshot(fixture);
+    fails(await fixture.cli(["rollback", "2.0.0"]), 1, /^rollback failed: .*MissingBinary.*\/bin\/marrow/);
+    assert.deepEqual(snapshot(fixture), before);
+  });
+
+  await scenario("Rollback preserves the compiled launcher when activating a three-binary release", async fixture => {
+    seedActive(fixture, "3.0.0");
+    seedRelease(join(fixture.versions, "2.0.0"), "2.0.0");
+    assert.match(ok(await fixture.cli(["rollback", "2.0.0"])), /^Rolled back Marrow to 2\.0\.0 /);
+    const launcher = join(fixture.binDir, "marrow");
+    assert.equal(realpathSync(launcher), join(fixture.versions, "3.0.0/bin/marrow"));
+    assert.match(ok(await run([launcher, "--version"], fixture.root, fixture.env)), /^  active:  2\.0\.0$/m);
+    assert.equal(readFileSync(fixture.previous, "utf8"), "3.0.0\n");
+    for (const name of stack.slice(1)) {
+      assert.equal(realpathSync(join(fixture.binDir, name)), join(fixture.versions, "2.0.0", "bin", name));
+    }
+  });
+
+  await scenario("Rollback rejects a launcher directory aliased into the active release", async fixture => {
+    seedActive(fixture, "3.0.0");
+    seedRelease(join(fixture.versions, "2.0.0"), "2.0.0", fixture.bin);
+    const alias = join(fixture.root, "alias");
+    const activeBin = join(fixture.current, "bin");
+    symlinkSync(activeBin, alias);
+    const before = snapshot(fixture);
+    fails(await fixture.cli(["rollback", "2.0.0"], { MARROW_BIN_DIR: alias }), 1,
+      /^rollback failed: .*bin directory .* is inside the managed installation/);
+    assert.equal(readlinkSync(alias), activeBin);
+    assert.deepEqual(snapshot(fixture), before);
+  });
+
+  await scenario("A missing named rollback target is a runtime error with its resolved install path", async fixture => {
+    seedActive(fixture);
+    const before = snapshot(fixture);
+    const result = await fixture.cli(["rollback", "2.0.0"]);
+    fails(result, 1, /^rollback failed: .*VersionNotInstalled/);
+    assert(result.stderr.includes(join(fixture.versions, "2.0.0")));
+    assert.deepEqual(snapshot(fixture), before);
+  });
+
+  await scenario("Rollback listing in AppImage mode returns an explanatory runtime error", async fixture => {
+    const app = join(fixture.root, "Ribo.AppImage");
+    writeFileSync(app, "installed", { mode: 0o755 });
+    const result = await fixture.cli(["rollback", "--list"], { APPIMAGE: app });
+    fails(result, 1, /^rollback is only available for versioned tarball installs \(current mode: AppImage at /);
+    assert(result.stderr.endsWith(`AppImage at ${app}).\n`));
+    assert.equal(readFileSync(app, "utf8"), "installed");
+    assert.equal(existsSync(fixture.install), false);
+  });
+
+  await scenario("A verified tarball containing an empty required executable never becomes active", async fixture => {
+    const bundle = join(fixture.root, "bundle");
+    seedRelease(bundle, newRelease, fixture.bin);
+    const binary = join(bundle, "bin/mito");
+    writeFileSync(binary, "");
+    assert.equal(statSync(binary).size, 0);
+    await rejectedArchive(fixture, await releaseTarball(fixture, bundle), /^tarball update failed: .*MissingBinary.*\/bin\/mito/);
+  });
+
+  await scenario("A tarball with a group-writable empty daemon is rejected after download", async fixture => {
+    const bundle = join(fixture.root, "bundle");
+    seedRelease(bundle, newRelease, fixture.bin);
+    const binary = join(bundle, "bin/ribod");
+    writeFileSync(binary, "");
+    chmodSync(binary, 0o775);
+    await rejectedArchive(fixture, await releaseTarball(fixture, bundle), /^tarball update failed: .*MissingBinary.*\/bin\/ribod/);
+  });
+
+  await scenario("An oversized AppImage Content-Length is rejected without waiting for a body", async fixture => {
+    await rejectAssetLength(fixture, "appimage", 6);
+  });
+
+  await scenario("An undersized tarball Content-Length is rejected without waiting for a body", async fixture => {
+    await rejectAssetLength(fixture, "tarball", 4);
+  });
+
+  await scenario("UI preference reads ignore a final-component symlink and writes preserve it", async fixture => {
+    const target = join(fixture.root, "prefs-original");
+    const original = '{"ui_mode":"native","theme":"dark"}';
+    writeFileSync(target, original, { mode: 0o600 });
+    symlinkSync(target, fixture.prefs);
+    assert.match(ok(await fixture.cli(["ui"])), /^Ribo UI: webview /);
+    fails(await fixture.cli(["ui", "webview"]), 1, /^Could not save UI preferences to /);
+    assert.equal(readlinkSync(fixture.prefs), target);
+    assert.equal(readFileSync(target, "utf8"), original);
+    assert.equal(statSync(target).mode & 0o777, 0o600);
+    assert.deepEqual(readdirSync(fixture.piDir), ["ribo-ui-prefs.json"]);
+  });
+
+  await scenario("Updating UI preferences does not create the target of a dangling preference link", async fixture => {
+    const target = join(fixture.root, "missing-prefs");
+    symlinkSync(target, fixture.prefs);
+    fails(await fixture.cli(["labs", "native"]), 1, /^Could not save UI preferences to /);
+    assert.equal(readlinkSync(fixture.prefs), target);
+    assert.equal(existsSync(target), false);
+    assert.deepEqual(readdirSync(fixture.piDir), ["ribo-ui-prefs.json"]);
+  });
+
+  await scenario("Both UI aliases retain private preference permissions and unrelated fields", async fixture => {
+    const fields = { theme: "dark", zoom: 1.25, ui_mode: "webview" };
+    writeFileSync(fixture.prefs, JSON.stringify(fields), { mode: 0o600 });
+    for (const [command, mode] of [["labs", "native"], ["ui", "webview"]]) {
+      assert(ok(await fixture.cli([command, mode])).startsWith(`Ribo UI: ${mode} `));
+      assert.deepEqual(JSON.parse(readFileSync(fixture.prefs, "utf8")), { ...fields, ui_mode: mode });
+      assert.equal(statSync(fixture.prefs).mode & 0o777, 0o600);
+      assert.deepEqual(readdirSync(fixture.piDir), ["ribo-ui-prefs.json"]);
+    }
+  });
+
+  await scenario("UI rejects a preference directory without moving its contents", async fixture => {
+    mkdirSync(fixture.prefs);
+    const marker = join(fixture.prefs, "marker");
+    writeFileSync(marker, "keep");
+    fails(await fixture.cli(["ui", "native"]), 1, /^Could not save UI preferences to /);
+    assert(lstatSync(fixture.prefs).isDirectory());
+    assert.deepEqual(readdirSync(fixture.prefs), ["marker"]);
+    assert.equal(readFileSync(marker, "utf8"), "keep");
+  });
+
+  await scenario("AppImage update refuses a destination symlink before downloading", async fixture => {
+    const target = join(fixture.root, "installed");
+    const app = join(fixture.root, "Ribo.AppImage");
+    writeFileSync(target, "original image", { mode: 0o750 });
+    symlinkSync(target, app);
+    await withReleaseServer((_, url) => manifest({
+      appimage: asset(new URL("/image", url).href, Buffer.from("new image")),
+    }), async (url, requests) => {
+      fails(await fixture.cli(updateArgs(url), { APPIMAGE: app }), 1, /^AppImage update failed: .*cannot replace .* with an AppImage/);
+      assert.deepEqual(requests, [`GET ${manifestPath}`]);
+    });
+    assert.equal(readlinkSync(app), target);
+    assert.equal(readFileSync(target, "utf8"), "original image");
+    assert.equal(statSync(target).mode & 0o777, 0o750);
+  });
+
+  await scenario("Offline update reaps a real interrupted tarball stage without another connection", async fixture => {
+    const { stage } = await interruptedDownload(fixture, "tarball");
+    const before = snapshot(fixture);
+    await withTcpServer(socket => socket.destroy(), async (url, count) => {
+      assert.equal(ok(await fixture.cli(["--offline", ...updateArgs(url)])),
+        "Offline: update check skipped (--offline is set).");
+      assert.equal(count(), 0);
+    });
+    assert.throws(() => lstatSync(stage), { code: "ENOENT" });
+    assert.deepEqual(snapshot(fixture), { ...before, versions: [oldRelease] });
+  });
+
+  await scenario("Doctor preserves a running tarball download while collecting a prior interrupted stage", async fixture => {
+    const { stage } = await interruptedDownload(fixture, "tarball", async live => {
+      const stale = staleTarballStage(fixture);
+      const report = await doctorJson(fixture);
+      assert.equal(checkNamed(report, "install").ok, true);
+      assert.throws(() => lstatSync(stale), { code: "ENOENT" });
+      assert(lstatSync(join(live, "release.tar.gz")).isFile());
+    });
+    const before = snapshot(fixture);
+    assert.equal(checkNamed(await doctorJson(fixture), "install").ok, true);
+    assert.throws(() => lstatSync(stage), { code: "ENOENT" });
+    assert.deepEqual(snapshot(fixture), { ...before, versions: [oldRelease] });
+  });
+
+  await scenario("Doctor removes a real interrupted AppImage download and preserves the executable", async fixture => {
+    const { stage, env, app } = await interruptedDownload(fixture, "appimage");
+    assert.deepEqual(checkNamed(await doctorJson(fixture, env), "install"),
+      { name: "install", ok: true, detail: `AppImage: ${app} (channel: stable)` });
+    assert.throws(() => lstatSync(stage), { code: "ENOENT" });
+    assert.equal(readFileSync(app, "utf8"), "installed");
+    assert.equal(statSync(app).mode & 0o777, 0o755);
+  });
+
+  await scenario("Doctor preserves abandoned staging that contains recovery data", async fixture => {
+    seedActive(fixture);
+    const stage = staleTarballStage(fixture);
+    const stale = staleTarballStage(fixture, "2147483647-2");
+    mkdirSync(join(stage, "unpacked"));
+    const backup = join(stage, "unpacked/rollback-copy");
+    writeFileSync(backup, "recoverable release");
+    assert.equal(checkNamed(await doctorJson(fixture), "install").ok, true);
+    assert.equal(readFileSync(backup, "utf8"), "recoverable release");
+    assert.equal(readFileSync(join(stage, "release.tar.gz"), "utf8"), "partial archive");
+    assert.throws(() => lstatSync(stale), { code: "ENOENT" });
+    assert.equal(readlinkSync(fixture.current), `versions/${oldRelease}`);
+  });
+
+  await scenario("Offline cleanup keeps permissive lookalikes and refuses staging symlinks", async fixture => {
+    seedActive(fixture);
+    const publicStage = staleTarballStage(fixture, "2147483647-1", 0o775);
+    const malformed = staleTarballStage(fixture, "2147483647-02");
+    const stale = staleTarballStage(fixture, "2147483647-3");
+    const alias = join(fixture.versions, ".marrow-tarball-2147483647-4");
+    symlinkSync(publicStage, alias);
+    assert.equal(ok(await fixture.cli(["update", "--offline"])), "Offline: update check skipped (--offline is set).");
+    assert.throws(() => lstatSync(stale), { code: "ENOENT" });
+    assert.equal(readlinkSync(alias), publicStage);
+    assert.equal(statSync(publicStage).mode & 0o777, 0o775);
+    for (const stage of [publicStage, malformed]) {
+      assert.equal(readFileSync(join(stage, "release.tar.gz"), "utf8"), "partial archive");
+    }
+  });
+
+  await scenario("Doctor retains a staging archive with another hard link", async fixture => {
+    seedActive(fixture);
+    const stage = staleTarballStage(fixture);
+    const stale = staleTarballStage(fixture, "2147483647-2");
+    const archive = join(stage, "release.tar.gz");
+    const external = join(fixture.root, "other-copy");
+    linkSync(archive, external);
+    assert.equal(checkNamed(await doctorJson(fixture), "install").ok, true);
+    assert.equal(statSync(external).ino, statSync(archive).ino);
+    assert.equal(statSync(archive).nlink, 2);
+    assert.equal(readFileSync(archive, "utf8"), "partial archive");
+    assert.throws(() => lstatSync(stale), { code: "ENOENT" });
+  });
+
+  await scenario("Doctor reports a healthy managed install independently of missing optional prerequisites", async fixture => {
+    seedActive(fixture);
+    const report = await doctorJson(fixture, { WAYLAND_DISPLAY: "wayland-private" });
+    assert.equal(report.ok, false);
+    assert.deepEqual(checkNamed(report, "wayland"),
+      { name: "wayland", ok: true, detail: "WAYLAND_DISPLAY=wayland-private" });
+    assert.deepEqual(checkNamed(report, "install"), {
+      name: "install", ok: true,
+      detail: `Versioned install: ${fixture.current} -> versions/${oldRelease} (channel: stable, bin: ${fixture.binDir})`,
+    });
+    assert.equal(checkNamed(report, "bun").ok, false);
+    assert.equal(checkNamed(report, "ribod").ok, false);
+    for (const name of stack) {
+      assert.deepEqual(checkNamed(report, `binary:${name}`),
+        { name: `binary:${name}`, ok: true, detail: join(fixture.versions, oldRelease, "bin", name) });
+    }
   });
 }
 
