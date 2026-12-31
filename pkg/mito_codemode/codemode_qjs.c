@@ -3,6 +3,7 @@
 
 #include <pthread.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,7 +17,6 @@
 #define BP_QJS_DEFAULT_TIMEOUT   5000u
 #define BP_QJS_MAX_OUTPUT_CHARS (16u * 1024u * 1024u)
 #define BP_QJS_MAX_OUTPUT_ITEMS 100000u
-#define BP_QJS_MAX_CONSOLE_BYTES (BP_QJS_MAX_OUTPUT_CHARS + 4096u)
 #define BP_QJS_MAX_PENDING_REQS  1024u
 
 #define BP_QJS_STATUS_OK               0
@@ -79,7 +79,11 @@ typedef struct BpQjsSession {
     bool in_step;
 
     bool timed_out;
-    bool cancelled;
+    atomic_bool cancelled;
+    bool config_failed;
+    bool started;
+    uint64_t interrupt_budget;
+    uint64_t polls;
     bool oom;
     bool output_overflow;
     bool done;
@@ -102,7 +106,9 @@ typedef struct BpQjsSession {
     size_t req_tail;
     size_t req_count;
     size_t req_cap;
-    size_t inflight_promises;
+    // Only replies to calls already handed to this host may advance virtual time.
+    uint64_t waiting[BP_QJS_MAX_PENDING_REQS];
+    size_t waiting_count;
 } BpQjsSession;
 
 typedef struct BpSlot {
@@ -206,32 +212,6 @@ static void bp_buf_set_cstr(BpBuf *b, const char *s) {
     bp_buf_set(b, s, strlen(s));
 }
 
-static bool bp_buf_append_json_str(BpBuf *b, const char *src, size_t len) {
-    static const char hex[] = "0123456789abcdef";
-    if (!bp_buf_append(b, "\"", 1u)) return false;
-    for (size_t i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)src[i];
-        switch (c) {
-            case '"':  if (!bp_buf_append(b, "\\\"", 2u)) return false; break;
-            case '\\': if (!bp_buf_append(b, "\\\\", 2u)) return false; break;
-            case '\b': if (!bp_buf_append(b, "\\b", 2u)) return false; break;
-            case '\f': if (!bp_buf_append(b, "\\f", 2u)) return false; break;
-            case '\n': if (!bp_buf_append(b, "\\n", 2u)) return false; break;
-            case '\r': if (!bp_buf_append(b, "\\r", 2u)) return false; break;
-            case '\t': if (!bp_buf_append(b, "\\t", 2u)) return false; break;
-            default:
-                if (c < 0x20u) {
-                    char esc[6] = { '\\', 'u', '0', '0', hex[(c >> 4) & 0xFu], hex[c & 0xFu] };
-                    if (!bp_buf_append(b, esc, 6u)) return false;
-                } else {
-                    if (!bp_buf_append(b, (const char *)&c, 1u)) return false;
-                }
-                break;
-        }
-    }
-    return bp_buf_append(b, "\"", 1u);
-}
-
 static char *bp_dup_str(const char *s, size_t len) {
     char *p = (char *)malloc(len + 1u);
     if (!p) return NULL;
@@ -251,7 +231,7 @@ static bool bp_req_push(BpQjsSession *s, int32_t kind, uint64_t call_id,
                         const char *ns, size_t ns_len,
                         const char *fn, size_t fn_len,
                         const char *args, size_t args_len) {
-    if (s->req_count >= BP_QJS_MAX_PENDING_REQS) return false;
+    if (s->req_count + s->waiting_count >= BP_QJS_MAX_PENDING_REQS) return false;
     if (s->req_count == s->req_cap) {
         size_t ncap = s->req_cap ? s->req_cap * 2u : 16u;
         BpPendingReq *nreqs = (BpPendingReq *)calloc(ncap, sizeof(BpPendingReq));
@@ -280,7 +260,6 @@ static bool bp_req_push(BpQjsSession *s, int32_t kind, uint64_t call_id,
     }
     s->req_tail = (s->req_tail + 1u) % s->req_cap;
     s->req_count++;
-    s->inflight_promises++;
     return true;
 }
 
@@ -350,7 +329,24 @@ static int bp_qjs_interrupt_cb(JSContext *ctx, void *opaque) {
     BpQjsSession *s = (BpQjsSession *)opaque;
     if (!s) return 0;
     if (s->done || s->output_overflow || s->cancelled) return 1;
-    return bp_qjs_check_timeout(s) ? 1 : 0;
+    if (bp_qjs_check_timeout(s)) return 1;
+    if (s->in_step && s->interrupt_budget != UINT64_MAX && ++s->polls > s->interrupt_budget) {
+        s->timed_out = true;
+        return 1;
+    }
+    return 0;
+}
+
+static int32_t bp_timeout_status(BpQjsSession *s) {
+    if (s->polls > s->interrupt_budget) {
+        char message[96];
+        snprintf(message, sizeof(message), "Execution exceeded its interrupt budget of %llu",
+                 (unsigned long long)s->interrupt_budget);
+        bp_buf_set_cstr(&s->error_buf, message);
+    } else {
+        bp_buf_set_cstr(&s->error_buf, "Execution timed out");
+    }
+    return BP_QJS_STATUS_TIMEOUT;
 }
 
 static void bp_step_begin(BpQjsSession *s) {
@@ -367,114 +363,67 @@ static void bp_step_end(BpQjsSession *s) {
 }
 
 /* Native bridge functions passed exclusively to the frozen prelude */
-static JSValue bp_emit_text_item(JSContext *ctx, JSValueConst val, bool is_console) {
-    BpQjsSession *s = (BpQjsSession *)JS_GetContextOpaque(ctx);
-    if (!s) return JS_UNDEFINED;
-    if (s->done || s->output_overflow || s->cancelled) return JS_UNDEFINED;
-    size_t len = 0;
-    const char *txt = JS_ToCStringLen(ctx, &len, val);
-    if (!txt) return JS_EXCEPTION;
-    size_t next_chars = s->output_chars + len;
-    size_t next_items = s->output_items + 1u;
-    if (next_chars > BP_QJS_MAX_OUTPUT_CHARS || next_items > BP_QJS_MAX_OUTPUT_ITEMS) {
-        JS_FreeCString(ctx, txt);
-        s->output_overflow = true;
-        s->done = true;
-        s->done_ok = false;
-        const char *limit_msg =
-            "RangeError: script output exceeded the limit of 16777216 characters or 100000 text(), image(), and console calls. "
-            "Print a summary instead, or write large data to a file with a tool.";
-        bp_buf_set_cstr(&s->error_buf, limit_msg);
-        return JS_ThrowRangeError(ctx,
-            "script output exceeded the limit of 16777216 characters or 100000 text(), image(), and console calls. "
-            "Print a summary instead, or write large data to a file with a tool.");
-    }
-    s->output_chars = next_chars;
-    s->output_items = next_items;
-    size_t sep = (s->console_buf.len > 0) ? 1u : 0u;
-    if (s->console_buf.len + sep + len > BP_QJS_MAX_CONSOLE_BYTES) {
-        JS_FreeCString(ctx, txt);
-        s->output_overflow = true;
-        s->done = true;
-        s->done_ok = false;
-        bp_buf_set_cstr(&s->error_buf,
-            "RangeError: script output exceeded the limit of 16777216 characters or 100000 text(), image(), and console calls. "
-            "Print a summary instead, or write large data to a file with a tool.");
-        return JS_ThrowRangeError(ctx,
-            "script output exceeded the limit of 16777216 characters or 100000 text(), image(), and console calls. "
-            "Print a summary instead, or write large data to a file with a tool.");
-    }
-    if (sep > 0) bp_buf_append(&s->console_buf, "\n", 1u);
-    bp_buf_append(&s->console_buf, txt, len);
-    s->console_items++;
-
-    if (s->output_items_buf.len > 0) bp_buf_append(&s->output_items_buf, ",", 1u);
-    bp_buf_append(&s->output_items_buf, "{\"type\":\"text\",\"console\":", 25u);
-    bp_buf_append(&s->output_items_buf, is_console ? "true" : "false", is_console ? 4u : 5u);
-    bp_buf_append(&s->output_items_buf, ",\"text\":", 8u);
-    bp_buf_append_json_str(&s->output_items_buf, txt, len);
-    bp_buf_append(&s->output_items_buf, "}", 1u);
-
-    JS_FreeCString(ctx, txt);
-    return JS_UNDEFINED;
+static JSValue bp_output_limit(JSContext *ctx, BpQjsSession *s) {
+    static const char message[] =
+        "RangeError: script output exceeded the limit of 16777216 characters or 100000 text(), image(), and console calls. "
+        "Print a summary instead, or write large data to a file with a tool.";
+    s->output_overflow = true;
+    s->done = true;
+    s->done_ok = false;
+    bp_buf_set_cstr(&s->error_buf, message);
+    return JS_ThrowRangeError(ctx, "%s", message + strlen("RangeError: "));
 }
 
-static JSValue js_bridge_console(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    (void)this_val;
-    if (argc < 1) return JS_UNDEFINED;
-    return bp_emit_text_item(ctx, argv[0], true);
-}
+/* The private prelude supplies the plain output record and its text or base64 field.
+ * Check JS string length before allocating UTF-8 or serializing the record. */
+static JSValue js_bridge_output(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv) {
+    (void)self;
+    BpQjsSession *s = JS_GetContextOpaque(ctx);
+    if (!s || argc < 3 || s->done || s->cancelled) return JS_UNDEFINED;
+    int64_t units;
+    if (JS_GetLength(ctx, argv[0], &units) < 0) return JS_EXCEPTION;
+    if (s->output_chars + units > BP_QJS_MAX_OUTPUT_CHARS || s->output_items >= BP_QJS_MAX_OUTPUT_ITEMS)
+        return bp_output_limit(ctx, s);
 
-static JSValue js_bridge_text(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    (void)this_val;
-    if (argc < 1) return JS_UNDEFINED;
-    return bp_emit_text_item(ctx, argv[0], false);
-}
-
-static JSValue js_bridge_image(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
-    (void)this_val;
-    BpQjsSession *s = (BpQjsSession *)JS_GetContextOpaque(ctx);
-    if (!s || argc < 2) return JS_UNDEFINED;
-    if (s->done || s->output_overflow || s->cancelled) return JS_UNDEFINED;
-    size_t dlen = 0, mlen = 0;
-    const char *data = JS_ToCStringLen(ctx, &dlen, argv[0]);
-    if (!data) return JS_EXCEPTION;
-    const char *mime = JS_ToCStringLen(ctx, &mlen, argv[1]);
-    if (!mime) {
-        JS_FreeCString(ctx, data);
-        return JS_EXCEPTION;
+    JSValue json = JS_JSONStringify(ctx, argv[1], JS_UNDEFINED, JS_UNDEFINED);
+    if (JS_IsException(json)) return JS_EXCEPTION;
+    size_t len;
+    const char *item = JS_ToCStringLen(ctx, &len, json);
+    JS_FreeValue(ctx, json);
+    if (!item) return JS_EXCEPTION;
+    BpBuf *items = &s->output_items_buf;
+    bool ok = bp_buf_reserve(items, items->len + len + 2u);
+    if (ok && JS_ToBool(ctx, argv[2])) {
+        size_t text_len;
+        const char *text = JS_ToCStringLen(ctx, &text_len, argv[0]);
+        if (!text) {
+            JS_FreeCString(ctx, item);
+            return JS_EXCEPTION;
+        }
+        // Preserve leading blank lines when there is text, keeping all-empty output empty.
+        size_t separators = s->console_buf.len ? 1u : (text_len ? s->console_items : 0u);
+        ok = bp_buf_reserve(&s->console_buf, s->console_buf.len + separators + text_len + 1u);
+        if (ok) {
+            for (size_t i = 0; i < separators; i++) bp_buf_append(&s->console_buf, "\n", 1u);
+            bp_buf_append(&s->console_buf, text, text_len);
+            s->console_items++;
+        }
+        JS_FreeCString(ctx, text);
     }
-    size_t next_chars = s->output_chars + dlen;
-    size_t next_items = s->output_items + 1u;
-    if (next_chars > BP_QJS_MAX_OUTPUT_CHARS || next_items > BP_QJS_MAX_OUTPUT_ITEMS) {
-        JS_FreeCString(ctx, mime);
-        JS_FreeCString(ctx, data);
-        s->output_overflow = true;
-        s->done = true;
-        s->done_ok = false;
-        bp_buf_set_cstr(&s->error_buf,
-            "RangeError: script output exceeded the limit of 16777216 characters or 100000 text(), image(), and console calls. "
-            "Print a summary instead, or write large data to a file with a tool.");
-        return JS_ThrowRangeError(ctx,
-            "script output exceeded the limit of 16777216 characters or 100000 text(), image(), and console calls. "
-            "Print a summary instead, or write large data to a file with a tool.");
+    if (ok) {
+        if (items->len) bp_buf_append(items, ",", 1u);
+        bp_buf_append(items, item, len);
+        s->output_chars += units;
+        s->output_items++;
     }
-    s->output_chars = next_chars;
-    s->output_items = next_items;
-    if (s->output_items_buf.len > 0) bp_buf_append(&s->output_items_buf, ",", 1u);
-    bp_buf_append(&s->output_items_buf, "{\"type\":\"image\",\"mimeType\":", 27u);
-    bp_buf_append_json_str(&s->output_items_buf, mime, mlen);
-    bp_buf_append(&s->output_items_buf, ",\"data\":", 8u);
-    bp_buf_append_json_str(&s->output_items_buf, data, dlen);
-    bp_buf_append(&s->output_items_buf, "}", 1u);
-    JS_FreeCString(ctx, mime);
-    JS_FreeCString(ctx, data);
-    return JS_UNDEFINED;
+    JS_FreeCString(ctx, item);
+    return ok ? JS_UNDEFINED : JS_ThrowOutOfMemory(ctx);
 }
 
 static JSValue js_bridge_request(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     (void)this_val;
     BpQjsSession *s = (BpQjsSession *)JS_GetContextOpaque(ctx);
+    if (s && (s->done || s->cancelled || s->timed_out)) return JS_UNDEFINED;
     if (!s || argc < 5) return JS_ThrowTypeError(ctx, "bridge.request expects 5 args");
 
     int32_t kind = 0;
@@ -517,6 +466,7 @@ static JSValue js_bridge_done(JSContext *ctx, JSValueConst this_val, int argc, J
     BpQjsSession *s = (BpQjsSession *)JS_GetContextOpaque(ctx);
     if (!s || argc < 3) return JS_UNDEFINED;
 
+    if (s->done || s->cancelled || s->timed_out) return JS_UNDEFINED;
     int ok = JS_ToBool(ctx, argv[0]);
     int is_oom = JS_ToBool(ctx, argv[2]);
     s->done = true;
@@ -531,7 +481,6 @@ static JSValue js_bridge_done(JSContext *ctx, JSValueConst this_val, int argc, J
                 bp_buf_set(&s->result_buf, payload, len);
             } else {
                 bp_buf_set(&s->error_buf, payload, len);
-                if (strstr(payload, "out of memory") != NULL) s->oom = true;
             }
             JS_FreeCString(ctx, payload);
         }
@@ -670,7 +619,7 @@ static const char *PRELUDE_JS =
 "      throw new TypeErrorCtor(e instanceof ErrorCtor ? e.message : String(e));\n"
 "    }\n"
 "    if (finished) return;\n"
-"    bridge.text(s);\n"
+"    bridge.output(s, { type: 'text', console: false, text: s }, true);\n"
 "  }\n"
 "\n"
 "  function imageUrl(input) {\n"
@@ -716,7 +665,7 @@ static const char *PRELUDE_JS =
 "      throw new TypeErrorCtor('invalid image output. The image data is not a PNG, JPEG, GIF, or WebP image');\n"
 "    }\n"
 "    if (finished) return;\n"
-"    bridge.image(data, sig[0]);\n"
+"    bridge.output(data, { type: 'image', mimeType: sig[0], data }, false);\n"
 "  }\n"
 "\n"
 "  function load(key) {\n"
@@ -777,7 +726,7 @@ static const char *PRELUDE_JS =
 "    consoleObj[level] = function (...args) {\n"
 "      const line = args.map(formatValue).join(' ');\n"
 "      if (finished) return;\n"
-"      bridge.console(line);\n"
+"      bridge.output(line, { type: 'text', console: true, text: line }, true);\n"
 "    };\n"
 "  }\n"
 "  Object.freeze(consoleObj);\n"
@@ -792,8 +741,8 @@ static const char *PRELUDE_JS =
 "  function enqueueRequest(kind, ns, fnName, argsJson, parseJsonResult) {\n"
 "    return new Promise((resolve, reject) => {\n"
 "      const id = nextCallId++;\n"
-"      pending.set(id, { resolve, reject, parseJsonResult, kind });\n"
 "      bridge.request(kind, id, ns, fnName, argsJson);\n"
+"      pending.set(id, { resolve, reject, parseJsonResult, kind });\n"
 "    });\n"
 "  }\n"
 "\n"
@@ -936,9 +885,10 @@ static const char *PRELUDE_JS =
 "    getPrototypeOf: readOnlyProto\n"
 "  });\n"
 "\n"
+"  let activeHostCall = hostCall;\n"
 "  let activeToolsProxy = toolsProxy;\n"
 "  let activeApi = api;\n"
-"  Object.defineProperty(globalThis, 'hostCall', { value: hostCall, writable: false, enumerable: true, configurable: false });\n"
+"  Object.defineProperty(globalThis, 'hostCall', { get: () => activeHostCall, enumerable: true, configurable: false });\n"
 "  Object.defineProperty(globalThis, 'api', { get: function () { return activeApi; }, enumerable: true, configurable: false });\n"
 "  Object.defineProperty(globalThis, 'describeNamespace', { value: describeNamespace, writable: false, enumerable: true, configurable: false });\n"
 "  Object.defineProperty(globalThis, 'searchTools', { value: searchTools, writable: false, enumerable: true, configurable: false });\n"
@@ -1005,11 +955,6 @@ static const char *PRELUDE_JS =
 "    }\n"
 "  })();\n"
 "\n"
-"  function stripPreludeFrames(stack) {\n"
-"    if (typeof stack !== 'string') return '';\n"
-"    return stack.split('\\n').filter((line) => !line.includes('codemode-prelude.js')).join('\\n').trim();\n"
-"  }\n"
-"\n"
 "  function reportError(err) {\n"
 "    if (finished) return;\n"
 "    finished = true;\n"
@@ -1050,57 +995,30 @@ static const char *PRELUDE_JS =
 "    bridge.done(true, json, false, '', serializeStoreWrites(), hasReturn);\n"
 "  }\n"
 "\n"
+"  function loadStore(storeJson) {\n"
+"    storeState.clear();\n"
+"    storeSet.clear();\n"
+"    storeDel.clear();\n"
+"    storedChars = 0;\n"
+"    const obj = parse(storeJson || '{}');\n"
+"    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) throw new TypeErrorCtor('Invalid store snapshot');\n"
+"    for (const k of Object.keys(obj)) {\n"
+"      const s = stringify(obj[k]);\n"
+"      storeState.set(k, s);\n"
+"      storedChars += k.length + s.length;\n"
+"    }\n"
+"  }\n"
 "  return {\n"
 "    configure(storeJson, allToolsJson) {\n"
-"      storeState.clear();\n"
-"      storeSet.clear();\n"
-"      storeDel.clear();\n"
-"      storedChars = 0;\n"
-"      if (typeof storeJson === 'string' && storeJson !== '') {\n"
-"        try {\n"
-"          const obj = parse(storeJson);\n"
-"          if (obj && typeof obj === 'object' && !Array.isArray(obj)) {\n"
-"            for (const k of Object.keys(obj)) {\n"
-"              const s = stringify(obj[k]);\n"
-"              if (s !== undefined) {\n"
-"                storeState.set(k, s);\n"
-"                storedChars += k.length + s.length;\n"
-"              }\n"
-"            }\n"
-"          }\n"
-"        } catch {}\n"
-"      }\n"
-"      if (typeof allToolsJson === 'string' && allToolsJson !== '') {\n"
-"        try {\n"
-"          const arr = parse(allToolsJson);\n"
-"          if (Array.isArray(arr)) {\n"
-"            for (const item of arr) {\n"
-"              if (item && typeof item === 'object') Object.freeze(item);\n"
-"            }\n"
-"            allToolsArr = Object.freeze(arr);\n"
-"          }\n"
-"        } catch {}\n"
-"      }\n"
+"      loadStore(storeJson);\n"
+"      const arr = parse(allToolsJson || '[]');\n"
+"      if (!Array.isArray(arr)) throw new TypeErrorCtor('Invalid tool catalog');\n"
+"      for (const item of arr) Object.freeze(item);\n"
+"      allToolsArr = Object.freeze(arr);\n"
 "    },\n"
 "    configureSandbox(toolsJson, globalsJson, pendingJson, storeJson) {\n"
-"      storeState.clear();\n"
-"      storeSet.clear();\n"
-"      storeDel.clear();\n"
-"      storedChars = 0;\n"
-"      if (typeof storeJson === 'string' && storeJson !== '') {\n"
-"        try {\n"
-"          const obj = parse(storeJson);\n"
-"          if (obj && typeof obj === 'object' && !Array.isArray(obj)) {\n"
-"            for (const k of Object.keys(obj)) {\n"
-"              const s = stringify(obj[k]);\n"
-"              if (s !== undefined) {\n"
-"                storeState.set(k, s);\n"
-"                storedChars += k.length + s.length;\n"
-"              }\n"
-"            }\n"
-"          }\n"
-"        } catch {}\n"
-"      }\n"
+"      activeHostCall = undefined;\n"
+"      loadStore(storeJson);\n"
 "      const toIdent = (name) => {\n"
 "        let id = '';\n"
 "        for (const ch of name) {\n"
@@ -1112,45 +1030,18 @@ static const char *PRELUDE_JS =
 "      const comparable = (name) => name.toLowerCase().replace(/[^a-z0-9]/g, '');\n"
 "      const segmentsOf = (name) => name.split('__').map(comparable);\n"
 "      const startsWith = (segs, start) => start.every((seg, i) => segs[i] === seg);\n"
-"      const caller = (kindNum, name, spread) => function (...args) {\n"
-"        return new Promise((resolve, reject) => {\n"
-"          let json;\n"
-"          try {\n"
-"            const payload = spread ? args : args[0];\n"
-"            json = payload === undefined ? undefined : stringify(payload);\n"
-"          } catch (e) {\n"
-"            reject(e);\n"
-"            return;\n"
-"          }\n"
-"          const id = nextCallId++;\n"
-"          pending.set(id, { resolve, reject, parseJsonResult: true, kind: kindNum });\n"
-"          bridge.request(kindNum, id, '', name, json);\n"
-"        });\n"
+"      const caller = (kind, name, spread) => (...args) => {\n"
+"        try {\n"
+"          return enqueueRequest(kind, '', name, stringify(spread ? args : args[0]), true);\n"
+"        } catch (e) { return Promise.reject(e); }\n"
 "      };\n"
-"      const apiCaller = function (...args) {\n"
-"        return new Promise((resolve, reject) => {\n"
-"          let payload;\n"
-"          try {\n"
-"            if (args.length === 1 && typeof args[0] === 'string') payload = args[0];\n"
-"            else if (args.length === 1) {\n"
-"              const v = args[0];\n"
-"              payload = (v !== null && typeof v === 'object') ? stringify(v) : String(v);\n"
-"            } else {\n"
-"              const norm = args.map((a) => {\n"
-"                if (typeof a === 'string') return a;\n"
-"                if (a !== null && typeof a === 'object') return parse(stringify(a));\n"
-"                return String(a);\n"
-"              });\n"
-"              payload = stringify(norm);\n"
-"            }\n"
-"          } catch (e) {\n"
-"            reject(e);\n"
-"            return;\n"
-"          }\n"
-"          const id = nextCallId++;\n"
-"          pending.set(id, { resolve, reject, parseJsonResult: true, kind: 6 });\n"
-"          bridge.request(6, id, '', 'api', stringify([payload]));\n"
-"        });\n"
+"      const apiCaller = (...args) => {\n"
+"        try {\n"
+"          const norm = args.map(a => a !== null && typeof a === 'object' ? a : String(a));\n"
+"          const payload = norm.length === 1 && typeof norm[0] === 'string' ? norm[0]\n"
+"            : stringify(norm.length === 1 ? norm[0] : norm);\n"
+"          return enqueueRequest(6, '', 'api', stringify([payload]), true);\n"
+"        } catch (e) { return Promise.reject(e); }\n"
 "      };\n"
 "      function guard(target, label, names, hint, fallback, apply) {\n"
 "        return new Proxy(target, {\n"
@@ -1177,10 +1068,15 @@ static const char *PRELUDE_JS =
 "      const parsedTools = (typeof toolsJson === 'string' && toolsJson !== '') ? parse(toolsJson) : [];\n"
 "      const parsedGlobals = (typeof globalsJson === 'string' && globalsJson !== '') ? parse(globalsJson) : [];\n"
 "      const parsedPending = (typeof pendingJson === 'string' && pendingJson !== '') ? parse(pendingJson) : [];\n"
+"      if (!Array.isArray(parsedTools) || !Array.isArray(parsedPending)) throw new TypeErrorCtor('Invalid tool catalog');\n"
+"      const rawNames = new Set();\n"
 "      const strictTools = Object.create(null);\n"
 "      const nextAll = [];\n"
 "      for (const entry of parsedTools) {\n"
 "        const name = entry.name;\n"
+"        if (typeof name !== 'string') throw new TypeErrorCtor('Invalid tool name');\n"
+"        if (rawNames.has(name)) throw new TypeErrorCtor('Tool names must be unique');\n"
+"        rawNames.add(name);\n"
 "        const jsName = (typeof entry.jsName === 'string' && entry.jsName !== '') ? entry.jsName : toIdent(name);\n"
 "        const description = typeof entry.description === 'string' ? entry.description : '';\n"
 "        const fn = caller(1, name, false);\n"
@@ -1365,15 +1261,13 @@ static int32_t bp_classify_exception(BpQjsSession *s) {
         return BP_QJS_STATUS_EXCEPTION;
     }
     if (s->output_overflow) {
-        if (s->error_buf.len == 0) bp_buf_set_cstr(&s->error_buf, "RangeError: script output exceeded 4194304 bytes");
         return BP_QJS_STATUS_EXCEPTION;
     }
     if (s->done && s->done_ok) {
         return BP_QJS_STATUS_OK;
     }
     if (s->timed_out) {
-        bp_buf_set_cstr(&s->error_buf, "Execution timed out");
-        return BP_QJS_STATUS_TIMEOUT;
+        return bp_timeout_status(s);
     }
     JSValue exc = JS_GetException(s->ctx);
     if (JS_IsNull(exc) || JS_IsUndefined(exc)) {
@@ -1405,14 +1299,10 @@ static int32_t bp_classify_exception(BpQjsSession *s) {
         JS_FreeValue(s->ctx, st_val);
     }
     bool is_oom = (strstr(msg, "out of memory") != NULL);
-    bool is_interrupted = (strstr(msg, "interrupted") != NULL);
     JS_FreeCString(s->ctx, msg);
     JS_FreeValue(s->ctx, exc);
 
-    if (s->timed_out || is_interrupted) {
-        s->timed_out = true;
-        return BP_QJS_STATUS_TIMEOUT;
-    }
+    if (s->timed_out) return bp_timeout_status(s);
     if (s->oom || is_oom) {
         s->oom = true;
         return BP_QJS_STATUS_OOM;
@@ -1422,31 +1312,26 @@ static int32_t bp_classify_exception(BpQjsSession *s) {
 
 static int32_t bp_drain_jobs(BpQjsSession *s) {
     uint32_t jobs = 0;
-    while (JS_IsJobPending(s->rt)) {
+    while (!s->done && !s->cancelled && !s->timed_out && JS_IsJobPending(s->rt)) {
         JSContext *pctx = NULL;
         int rc = JS_ExecutePendingJob(s->rt, &pctx);
         if (rc < 0) {
             return bp_classify_exception(s);
         }
-        if ((++jobs & 31u) == 0u && bp_qjs_check_timeout(s)) {
-            bp_buf_set_cstr(&s->error_buf, "Execution timed out");
-            return BP_QJS_STATUS_TIMEOUT;
-        }
+        if (!s->done && (++jobs & 31u) == 0u && bp_qjs_check_timeout(s)) break;
     }
     if (s->cancelled) {
         if (s->error_buf.len == 0) bp_buf_set_cstr(&s->error_buf, "Script aborted");
         return BP_QJS_STATUS_EXCEPTION;
     }
     if (s->output_overflow) {
-        if (s->error_buf.len == 0) bp_buf_set_cstr(&s->error_buf, "RangeError: script output exceeded 4194304 bytes");
         return BP_QJS_STATUS_EXCEPTION;
     }
     if (s->done && s->done_ok) {
         return BP_QJS_STATUS_OK;
     }
     if (s->timed_out) {
-        bp_buf_set_cstr(&s->error_buf, "Execution timed out");
-        return BP_QJS_STATUS_TIMEOUT;
+        return bp_timeout_status(s);
     }
     if (s->oom) {
         if (s->error_buf.len == 0) bp_buf_set_cstr(&s->error_buf, "InternalError: out of memory");
@@ -1455,7 +1340,7 @@ static int32_t bp_drain_jobs(BpQjsSession *s) {
     if (s->done) {
         return s->done_ok ? BP_QJS_STATUS_OK : BP_QJS_STATUS_EXCEPTION;
     }
-    if (s->req_count > 0 || s->inflight_promises > 0) {
+    if (s->req_count > 0 || s->waiting_count > 0) {
         return BP_QJS_STATUS_HOST_CALL_NEEDED;
     }
     bp_buf_set_cstr(&s->error_buf, "Error: script stalled: The script is waiting on a promise that can never settle: no tool call is pending, and timers do not exist here.");
@@ -1497,6 +1382,8 @@ uint64_t bp_qjs_create(uint64_t max_mem_bytes, uint64_t max_stack_bytes, uint64_
     BpQjsSession *s = (BpQjsSession *)calloc(1, sizeof(BpQjsSession));
     if (!s) return 0;
 
+    atomic_init(&s->cancelled, false);
+    s->interrupt_budget = UINT64_MAX;
     s->prelude_api = JS_UNDEFINED;
     s->prelude_run = JS_UNDEFINED;
     s->prelude_settle = JS_UNDEFINED;
@@ -1543,21 +1430,16 @@ uint64_t bp_qjs_create(uint64_t max_mem_bytes, uint64_t max_stack_bytes, uint64_
         return 0;
     }
 
-    JS_AddIntrinsicBaseObjects(s->ctx);
-    JS_AddIntrinsicDate(s->ctx);
-    JS_AddIntrinsicEval(s->ctx);
     JS_AddIntrinsicRegExpCompiler(s->ctx);
-    JS_AddIntrinsicRegExp(s->ctx);
-    JS_AddIntrinsicJSON(s->ctx);
-    JS_AddIntrinsicProxy(s->ctx);
-    JS_AddIntrinsicMapSet(s->ctx);
-    JS_AddIntrinsicTypedArrays(s->ctx);
-    JS_AddIntrinsicPromise(s->ctx);
-    JS_AddIntrinsicBigInt(s->ctx);
-    JS_AddIntrinsicDOMException(s->ctx);
-    JS_AddIntrinsicAToB(s->ctx);
-    if (!s->deterministic) {
-        JS_AddIntrinsicWeakRef(s->ctx);
+    if (JS_AddIntrinsicBaseObjects(s->ctx) < 0 || JS_AddIntrinsicDate(s->ctx) < 0 ||
+        JS_AddIntrinsicEval(s->ctx) < 0 || JS_AddIntrinsicRegExp(s->ctx) < 0 ||
+        JS_AddIntrinsicJSON(s->ctx) < 0 || JS_AddIntrinsicProxy(s->ctx) < 0 ||
+        JS_AddIntrinsicMapSet(s->ctx) < 0 || JS_AddIntrinsicTypedArrays(s->ctx) < 0 ||
+        JS_AddIntrinsicPromise(s->ctx) < 0 || JS_AddIntrinsicBigInt(s->ctx) < 0 ||
+        JS_AddIntrinsicDOMException(s->ctx) < 0 || JS_AddIntrinsicAToB(s->ctx) < 0 ||
+        (!s->deterministic && JS_AddIntrinsicWeakRef(s->ctx) < 0)) {
+        bp_session_free_internal(s);
+        return 0;
     }
 
     JS_SetContextOpaque(s->ctx, s);
@@ -1568,9 +1450,7 @@ uint64_t bp_qjs_create(uint64_t max_mem_bytes, uint64_t max_stack_bytes, uint64_
         bp_session_free_internal(s);
         return 0;
     }
-    JS_SetPropertyStr(s->ctx, bridge, "console", JS_NewCFunction(s->ctx, js_bridge_console, "console", 1));
-    JS_SetPropertyStr(s->ctx, bridge, "text", JS_NewCFunction(s->ctx, js_bridge_text, "text", 1));
-    JS_SetPropertyStr(s->ctx, bridge, "image", JS_NewCFunction(s->ctx, js_bridge_image, "image", 2));
+    JS_SetPropertyStr(s->ctx, bridge, "output", JS_NewCFunction(s->ctx, js_bridge_output, "output", 3));
     JS_SetPropertyStr(s->ctx, bridge, "request", JS_NewCFunction(s->ctx, js_bridge_request, "request", 5));
     JS_SetPropertyStr(s->ctx, bridge, "done", JS_NewCFunction(s->ctx, js_bridge_done, "done", 6));
     JS_SetPropertyStr(s->ctx, bridge, "virtualNow", JS_NewCFunction(s->ctx, js_bridge_virtual_now, "virtualNow", 0));
@@ -1655,6 +1535,9 @@ int32_t bp_qjs_start(uint64_t h, const uint8_t *code, uint64_t code_len) {
     BpQjsSession *s = lookup_session(h);
     if (!s) return BP_QJS_STATUS_ERR_HANDLE;
 
+    if (s->config_failed) return BP_QJS_STATUS_EXCEPTION;
+    if (s->started) return BP_QJS_STATUS_ERR_HANDLE;
+    s->started = true;
     const char *prefix = "(async () => {";
     const char *suffix = "\n})";
     size_t pre_len = strlen(prefix);
@@ -1725,26 +1608,50 @@ int32_t bp_qjs_pop_pending(uint64_t h, uint8_t *ns_out, uint64_t ns_cap,
     if (r->fn_len > 0 && fn_out) memcpy(fn_out, r->fn_name, r->fn_len);
     if (r->args_len > 0 && args_out) memcpy(args_out, r->args_json, r->args_len);
 
+    s->waiting[s->waiting_count++] = r->call_id;
     bp_req_free(r);
     s->req_head = (s->req_head + 1u) % s->req_cap;
     s->req_count--;
     return 1;
 }
 
+int32_t bp_qjs_reject_config(uint64_t h, const uint8_t *msg, uint64_t len) {
+    BpQjsSession *s = lookup_session(h);
+    if (!s || s->started) return BP_QJS_STATUS_ERR_HANDLE;
+    s->config_failed = true;
+    bp_buf_set(&s->error_buf, (const char *)msg, len);
+    return BP_QJS_STATUS_EXCEPTION;
+}
+
+int32_t bp_qjs_set_budget(uint64_t h, uint64_t budget) {
+    BpQjsSession *s = lookup_session(h);
+    if (!s || s->started) return BP_QJS_STATUS_ERR_HANDLE;
+    s->interrupt_budget = budget;
+    return BP_QJS_STATUS_OK;
+}
+
 int32_t bp_qjs_configure_durable(uint64_t h,
                                  const uint8_t *store_json, uint64_t store_len,
                                  const uint8_t *all_tools_json, uint64_t all_tools_len) {
     BpQjsSession *s = lookup_session(h);
-    if (!s) return BP_QJS_STATUS_ERR_HANDLE;
+    if (!s || s->started || s->config_failed) return BP_QJS_STATUS_ERR_HANDLE;
+    s->config_failed = true;
     JSValue args[2];
     args[0] = JS_NewStringLen(s->ctx, store_json ? (const char *)store_json : "", (size_t)store_len);
     args[1] = JS_NewStringLen(s->ctx, all_tools_json ? (const char *)all_tools_json : "", (size_t)all_tools_len);
+    for (int i = 0; i < 2; i++) {
+        if (JS_IsException(args[i])) {
+            for (int j = 0; j < 2; j++) JS_FreeValue(s->ctx, args[j]);
+            return bp_classify_exception(s);
+        }
+    }
     JSValue ret = JS_Call(s->ctx, s->prelude_configure, s->prelude_api, 2, args);
     JS_FreeValue(s->ctx, args[1]);
     JS_FreeValue(s->ctx, args[0]);
     if (JS_IsException(ret)) {
         return bp_classify_exception(s);
     }
+    s->config_failed = false;
     JS_FreeValue(s->ctx, ret);
     return BP_QJS_STATUS_OK;
 }
@@ -1755,17 +1662,25 @@ int32_t bp_qjs_configure_sandbox(uint64_t h,
                                  const uint8_t *pending_json, uint64_t pending_len,
                                  const uint8_t *store_json, uint64_t store_len) {
     BpQjsSession *s = lookup_session(h);
-    if (!s) return BP_QJS_STATUS_ERR_HANDLE;
+    if (!s || s->started || s->config_failed) return BP_QJS_STATUS_ERR_HANDLE;
+    s->config_failed = true;
     JSValue args[4];
     args[0] = JS_NewStringLen(s->ctx, tools_json ? (const char *)tools_json : "[]", (size_t)tools_len);
     args[1] = JS_NewStringLen(s->ctx, globals_json ? (const char *)globals_json : "[]", (size_t)globals_len);
     args[2] = JS_NewStringLen(s->ctx, pending_json ? (const char *)pending_json : "[]", (size_t)pending_len);
     args[3] = JS_NewStringLen(s->ctx, store_json ? (const char *)store_json : "{}", (size_t)store_len);
+    for (int i = 0; i < 4; i++) {
+        if (JS_IsException(args[i])) {
+            for (int j = 0; j < 4; j++) JS_FreeValue(s->ctx, args[j]);
+            return bp_classify_exception(s);
+        }
+    }
     JSValue ret = JS_Call(s->ctx, s->prelude_configure_sandbox, s->prelude_api, 4, args);
     for (int i = 0; i < 4; i++) JS_FreeValue(s->ctx, args[i]);
     if (JS_IsException(ret)) {
         return bp_classify_exception(s);
     }
+    s->config_failed = false;
     JS_FreeValue(s->ctx, ret);
     return BP_QJS_STATUS_OK;
 }
@@ -1774,10 +1689,13 @@ int32_t bp_qjs_get_fingerprint(uint64_t h, uint8_t *out, uint64_t cap, uint64_t 
     BpQjsSession *s = lookup_session(h);
     if (!s) return BP_QJS_STATUS_ERR_HANDLE;
     char buf[256];
+    char budget[32] = "none";
+    if (s->interrupt_budget != UINT64_MAX)
+        snprintf(budget, sizeof(budget), "%llu", (unsigned long long)s->interrupt_budget);
     uint32_t hash = bp_fnv1a_utf8(PRELUDE_JS);
     int n = snprintf(buf, sizeof(buf),
-                     "quickjs-wasi native, quickjs %s, prelude %08x, deterministic 1, stack %zu, heap %zu, budget none",
-                     JS_GetVersion(), hash, s->max_stack_bytes, s->max_mem_bytes);
+                     "quickjs-wasi native, quickjs %s, prelude %08x, deterministic %d, stack %zu, heap %zu, budget %s",
+                     JS_GetVersion(), hash, s->deterministic, s->max_stack_bytes, s->max_mem_bytes, budget);
     if (n < 0) n = 0;
     uint64_t len = (uint64_t)n;
     if (out_len) *out_len = len;
@@ -1797,10 +1715,13 @@ int32_t bp_qjs_settle_ex(uint64_t h, uint64_t call_id, uint32_t ok, uint32_t mod
         return BP_QJS_STATUS_EXCEPTION;
     }
 
+    size_t i = 0;
+    while (i < s->waiting_count && s->waiting[i] != call_id) ++i;
+    if (i == s->waiting_count || s->done || s->timed_out) return BP_QJS_STATUS_ERR_HANDLE;
+    s->waiting[i] = s->waiting[--s->waiting_count];
     if (s->deterministic && virtual_time_ms > s->virtual_time_ms) {
         s->virtual_time_ms = virtual_time_ms;
     }
-    if (s->inflight_promises > 0) s->inflight_promises--;
 
     JS_UpdateStackTop(s->rt);
     bp_step_begin(s);
@@ -1839,10 +1760,15 @@ int32_t bp_qjs_settle(uint64_t h, uint64_t call_id, uint32_t ok,
 }
 
 int32_t bp_qjs_cancel(uint64_t h) {
-    BpQjsSession *s = lookup_session(h);
-    if (!s) return BP_QJS_STATUS_ERR_HANDLE;
-    s->cancelled = true;
-    return BP_QJS_STATUS_OK;
+    // Cancellation may race worker teardown. Pin the generation until the atomic store.
+    uint32_t idx = (uint32_t)h - 1u;
+    if (idx >= BP_QJS_MAX_SESSIONS) return BP_QJS_STATUS_ERR_HANDLE;
+    pthread_mutex_lock(&g_mu);
+    BpSlot *slot = &g_slots[idx];
+    bool live = slot->in_use && slot->gen == (uint32_t)(h >> 32);
+    if (live) slot->sess->cancelled = true;
+    pthread_mutex_unlock(&g_mu);
+    return live ? BP_QJS_STATUS_OK : BP_QJS_STATUS_ERR_HANDLE;
 }
 
 static int32_t bp_copy_buf(const BpBuf *src, uint8_t *out, uint64_t cap, uint64_t *out_len) {

@@ -1,0 +1,255 @@
+namespace marrow.mito_codemode
+
+test "live sandbox rejects invalid configuration even when its caller ignores the error" {
+    provide { std.sys.Host, QjsFfi } {
+        for globals in ["[{\"name\":\"bad-name\",\"spread\":false}]", "[{\"name\":\"store\"}]", "not json"] {
+            let .Ok(s) = try QjsSession.create(0u64, 0u64, 500u64, 1u32, 0, false) else { assert false; return }
+            defer QjsSession.close(move s)
+            assert (try s.configure_sandbox("[]", globals, "[]", "{}")).is_err()
+            assert (try s.start("text('ran'); return 42")) is .Ok(.Exception)
+            assert s.output_items_json() == "[]"
+            assert !s.error_text().is_empty()
+        }
+    }
+}
+
+test "live tool discovery and QuickJS use the same Unicode identifier and escaped schema keys" {
+    provide { std.sys.Host, QjsFfi } {
+        let schema = "{\"type\":\"object\",\"properties\":{\"x\\\"y\":{\"type\":\"string\"}},\"required\":[\"x\\\"y\"]}"
+        let tool = DiscoveryTool.new("🔥-lookup", .None, "Lookup", .Some(schema))
+        let cat = DiscoveryCatalog.new([tool.clone()], [])
+        let .Some(sample) = discover_describe_tool(cat, "__lookup") else { assert false; return }
+        assert sample == "Lookup\n\ncodemode tool declaration:\n```ts\ndeclare const tools: { __lookup(args: { \"x\\\"y\": string; }): Promise<unknown>; };\n```"
+        assert schema_to_type("{\"const\":\"🔥\"}", 4u64) == "\"🔥\""
+        let .Ok(s) = try QjsSession.create(0u64, 0u64, 500u64, 1u32, 0, false) else { assert false; return }
+        defer QjsSession.close(move s)
+        let defs = encode_sandbox_tools_json([SandboxToolDef { name: tool.name.clone() }])
+        assert (try s.configure_sandbox(defs, "[]", "[]", "{}")).is_ok()
+        assert (try s.start("return [ALL_TOOLS[0].name, await tools.__lookup(42)]")) is .Ok(.HostCallNeeded)
+        assert (try s.pop_pending()) is .Ok(.Some(.HostCall { call_id, ns, fn_name, args_json })) &&
+            call_id == 1u64 && ns == "" && fn_name == tool.name && args_json == "42"
+        assert (try s.settle(1u64, true, "42", 0)) is .Ok(.Ok)
+        assert s.result_json() == "[\"__lookup\",42]"
+    }
+}
+
+test "live strict sandbox confines dynamic code and cannot reach the unrestricted host dispatcher" {
+    provide { std.sys.Host, QjsFfi } {
+        let .Ok(s) = try QjsSession.create(0u64, 0u64, 500u64, 1u32, 0, false) else { assert false; return }
+        defer QjsSession.close(move s)
+        assert (try s.configure_sandbox("[]", "[]", "[]", "{}")).is_ok()
+        assert (try s.start("""
+            const dynamic = ({}).constructor.constructor("return typeof process + ':' + typeof hostCall");
+            return [eval("typeof require"), dynamic(), typeof Bun, typeof fetch, typeof bridge,
+                    Object.isFrozen(Object.prototype), Object.getPrototypeOf(tools) === null];
+        """)) is .Ok(.Ok)
+        assert s.result_json() == "[\"undefined\",\"undefined:undefined\",\"undefined\",\"undefined\",\"undefined\",true,true]"
+    }
+}
+
+test "engine preserves blank output and does not classify script messages as native memory failures" {
+    provide { std.sys.Host, QjsFfi } {
+        let .Ok(engine) = try create_default_engine(ApiCatalog.new()) else { assert false; return }
+        let .Ok(result) = try engine.execute_pure("text(''); text('after'); throw Error('out of memory')") else { assert false; return }
+        assert result.console_output == "\nafter"
+        assert result.status == .Exception
+        assert result.error_text == "Error: out of memory"
+    }
+}
+
+test "deterministic fingerprint budget interrupts the actual VM and invalid JSON leaves the call waiting" {
+    provide { std.sys.Host, QjsFfi } {
+        let opts = DetRunOptions { started_at_ms: 100, budget_label: "100", timeout_ms: 1000u64, tools: [SandboxToolDef { name: "wait" }] }
+        let .Ok(run) = CodemodeDetRun.start("await tools.wait(); while (true) await null;", opts) else { assert false; return }
+        defer CodemodeDetRun.close(move run)
+        assert run.fingerprint.ends_with("budget 100")
+        assert run.deliver(1, 110.0, 1u64, DetOutcome { ok: true, payload_json: "1 true" }).is_err()
+        assert run.deliver(1, 110.0, 1u64, DetOutcome { ok: true, payload_json: "1" }).is_ok()
+        assert run.result is .Some(r) && r.error is .Some(e) && e.kind == .Timeout && e.message == "Execution exceeded its interrupt budget of 100"
+    }
+}
+
+test "worker reuses admission without dropping a burst of output or retaining completed runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QjsFfi, DefaultWorkerSandboxHooks, EchoArgExecutor } {
+        let sandbox = CodemodeWorkerSandbox.new(WorkerSandboxOptions { use_sandbox_config: true, tools: [SandboxToolDef { name: "echo" }] })
+        defer CodemodeWorkerSandbox.release(move sandbox)
+        let first = sandbox.execute("globalThis.privateState = 1; for (let n = 0; n < 5000; ++n) console.log(n); return 2;", std.sync.Shared.new_atomic<bool>(false))
+        assert first.ok && first.output.len() == 5000u64 && first.output[4999].text == "4999"
+        let next = sandbox.start("return [typeof privateState, await tools.echo(3)]", std.sync.Shared.new_atomic<bool>(false))
+        assert next.result.ok && next.result.value_json == "[\"undefined\",3]"
+        assert sandbox.active_runs.with_mutex { mut runs => runs.len() } == 0u64
+        sandbox.close()
+    }
+}
+
+test "portable remote enforces both server caps across awaits and preserves image and store metadata" {
+    provide { std.sys.Host, QjsFfi } {
+        let opts = RemoteServeOptions { max_memory_limit_bytes: 8_388_608u64, max_interrupt_budget: 1000u64 }
+        for code in ["while (true) {}", "while (true) await null", "for (;;) { for (let i=0;i<1e5;i++); await tools.tick() }"] {
+            let (result, stats) = execute_remote_codemode(
+                RemoteExecuteRequest { code: code.clone(), interrupt_budget: 1_000_000u64 },
+                opts, { _ns, _name, _args => .Ok("1") }, { => false }
+            )
+            assert stats.vm_disposed
+            assert result.error is .Some(e) && e.kind == .Timeout && e.message == "Execution exceeded its interrupt budget of 1000"
+            if code.contains("tick") { assert result.calls.len() > 1u64 }
+        }
+        let (oom, disposed) = execute_remote_codemode(
+            RemoteExecuteRequest { code: "return new ArrayBuffer(12 << 20).byteLength", max_mem_bytes: 0u64 },
+            opts, { _ns, _name, _args => .Ok("1") }, { => false }
+        )
+        assert disposed.vm_disposed && !oom.ok && oom.error is .Some(err) && err.message.contains("out of memory")
+        let (ok, _) = execute_remote_codemode(
+            RemoteExecuteRequest { code: "image('data:;base64,R0lGODlh'); store('key', 1); exit();" },
+            opts, { _ns, _name, _args => .Ok("1") }, { => false }
+        )
+        assert ok.ok && ok.output[0].mime_type == "image/gif"
+        assert ok.writes_json == "{\"set\":{\"key\":1},\"delete\":[]}"
+    }
+}
+
+test "live settlement rejects duplicate and unknown replies without moving the clock or consuming a wait" {
+    provide { std.sys.Host, QjsFfi } {
+        let .Ok(s) = try QjsSession.create(0u64, 0u64, 500u64, 1u32, 100, true) else { assert false; return }
+        defer QjsSession.close(move s)
+        let defs = encode_sandbox_tools_json([SandboxToolDef { name: "echo" }])
+        assert (try s.configure_sandbox(defs, "[]", "[]", "{}")).is_ok()
+        assert (try s.start("""
+            const pair = await Promise.all([tools.echo(1), tools.echo(2)]);
+            return [pair, Date.now(), performance.now()];
+        """)) is .Ok(.HostCallNeeded)
+        assert (try s.pop_pending()) is .Ok(.Some(.HostCall { .. }))
+        assert (try s.pop_pending()) is .Ok(.Some(.HostCall { .. }))
+        assert (try s.settle(3u64, true, "3", 999)).is_err()
+        assert s.virtual_time_ms() == 100
+        assert (try s.settle(2u64, true, "2", 120)) is .Ok(.HostCallNeeded)
+        assert (try s.settle(2u64, true, "22", 999)).is_err()
+        assert (try s.settle(1u64, true, "1", 110)) is .Ok(.Ok)
+        assert s.result_json() == "[[1,2],120,20]"
+    }
+}
+
+test "worker races a waiting tool against a fast sibling and cancels the loser" {
+    let called = std.sync.Shared.new(std.sync.WaitFlag.new())
+    let aborted = std.sync.Shared.new_atomic<bool>(false)
+    defer {
+        std.sync.Shared.release(move called)
+        std.sync.Shared.release_atomic(move aborted)
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, QjsFfi, DefaultWorkerSandboxHooks, RacingTools(called, aborted) } {
+        let sandbox = CodemodeWorkerSandbox.new(WorkerSandboxOptions {
+            tools: [SandboxToolDef { name: "wait" }, SandboxToolDef { name: "go" }],
+            timeout_ms: 2000u64,
+        })
+        defer CodemodeWorkerSandbox.release(move sandbox)
+        let result = sandbox.execute("return Promise.race([tools.wait(), tools.go()])", std.sync.Shared.new_atomic<bool>(false))
+        assert result.ok && result.value_json == "42"
+        assert result.calls.len() == 2u64 && result.calls[0].status == "cancelled" && result.calls[1].status == "ok"
+        assert aborted.with { a => a.load(.Acquire) }
+        sandbox.close()
+    }
+}
+
+priv layer RacingTools(
+    called: std.sync.Shared<std.sync.WaitFlag>,
+    aborted: std.sync.Shared<std.sync.Atomic<bool>>
+): WorkerToolExecutor needs { std.tasks.Tasks } {
+    fn execute_tool(ns: str, fn_name: str, args_json: str, move abort_flag: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<str, str> {
+        let _ = ns
+        let _ = args_json
+        defer std.sync.Shared.release_atomic(move abort_flag)
+        if fn_name == "go" {
+            let _ = called.with { f => f.wait_timeout(1_000_000_000u64) }
+            return .Ok("42")
+        }
+        called.with { f => f.notify_all() }
+        while !(abort_flag.with { a => a.load(.Acquire) }) {
+            std.tasks.sleep(std.time.millis(1)) catch { std.tasks.Cancelled {} => break }
+        }
+        aborted.with { a => a.store(true, .Release) }
+        .Err("aborted")
+    }
+}
+
+test "strict worker applies its registered catalog without an extra configuration switch" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QjsFfi, DefaultWorkerSandboxHooks, EchoArgExecutor } {
+        let sandbox = CodemodeWorkerSandbox.new(WorkerSandboxOptions { tools: [SandboxToolDef { name: "my-tool" }] })
+        defer CodemodeWorkerSandbox.release(move sandbox)
+        let result = sandbox.execute("return [Object.keys(tools), typeof hostCall, await tools.MyTool('ok')]", std.sync.Shared.new_atomic<bool>(false))
+        assert result.ok && result.value_json == "[[\"my_tool\",\"my-tool\"],\"undefined\",\"ok\"]"
+        sandbox.close()
+    }
+}
+
+test "engine replays undefined through the same delivery path and enforces an inline budget" {
+    provide { std.sys.Host, QjsFfi } {
+        let .Ok(index) = try Bm25Index.build(ApiCatalog.new()) else { assert false; return }
+        let engine = CodemodeEngine.new(CodemodeConfig { interrupt_budget: 1000u64 }, move index)
+        let code = "return (await hostCall('tools', 'empty', {})) === undefined"
+        let .Ok(first) = try engine.execute_with(code) { _req => HostCallResponse.ok("") } else { assert false; return }
+        assert first.status == .Ok && first.result_json == "true"
+        engine.journal.reset_replay()
+        let .Ok(replay) = try engine.execute_pure(code) else { assert false; return }
+        assert replay.replayed_calls == 1u64 && replay.result_json == "true"
+        let .Ok(timeout) = try engine.execute_pure("while (true) await null") else { assert false; return }
+        assert timeout.status == .Timeout && timeout.error_text == "Execution exceeded its interrupt budget of 1000"
+    }
+}
+
+test "strict worker stays restricted after unregistering its last tool" {
+    provide { std.sys.Host, std.tasks.PoolTasks, QjsFfi, DefaultWorkerSandboxHooks, EchoArgExecutor } {
+        let sandbox = CodemodeWorkerSandbox.new(WorkerSandboxOptions {})
+        defer CodemodeWorkerSandbox.release(move sandbox)
+        assert sandbox.register_tool(SandboxToolDef { name: "echo" }).is_ok()
+        assert sandbox.unregister_tool("echo")
+        let result = sandbox.execute("return await tools.echo('x')", std.sync.Shared.new_atomic<bool>(false))
+        assert !result.ok && result.calls.is_empty()
+        assert result.error is .Some(e) && e.message.contains("tools.echo does not exist")
+        sandbox.close()
+    }
+}
+
+priv layer AbortRunningWorker(signal: std.sync.Shared<std.sync.Atomic<bool>>): WorkerSandboxHooks {
+    fn on_worker_started(move exit_handle: WorkerExitHandle) -> Result<(), str> {
+        defer WorkerExitHandle.release(move exit_handle)
+        if !exit_handle.wait_timeout_ns(100_000_000u64) {
+            signal.with { a => a.store(true, .Release) }
+        }
+        .Ok(())
+    }
+}
+
+test "worker abort interrupts synchronous QuickJS before its deadline and releases the VM" {
+    let signal = std.sync.Shared.new_atomic<bool>(false)
+    let sandbox = CodemodeWorkerSandbox.new(WorkerSandboxOptions { timeout_ms: 5_000u64 })
+    defer {
+        CodemodeWorkerSandbox.release(move sandbox)
+        std.sync.Shared.release_atomic(move signal)
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, QjsFfi, AbortRunningWorker(signal), NoopWorkerToolExecutor } {
+        let timer = std.time.Timer.start()
+        let result = sandbox.execute("while (true) {}", signal.share())
+        assert result.error is .Some(err) && err.kind == .Aborted
+        assert timer.elapsed_ms() < 1_000u64
+        let next = sandbox.execute("return 42", std.sync.Shared.new_atomic<bool>(false))
+        assert next.ok && next.value_json == "42"
+        sandbox.close()
+    }
+}
+
+test "sandbox retains escaped and prototype-named store keys across real sessions" {
+    provide { std.sys.Host, QjsFfi } {
+        let snapshot = DurableStore.new()
+        let .Ok(one) = CodemodeDetRun.start("store('__proto__', {v:1}); store('a\"b', 2);", DetRunOptions { started_at_ms: 1 }) else { assert false; return }
+        defer CodemodeDetRun.close(move one)
+        let .Some(first) = one.result else { assert false; return }
+        assert first.ok
+        snapshot.apply_writes(first.writes_json)
+        let .Ok(two) = CodemodeDetRun.start("return [load('__proto__').v, load('a\"b'), ({}).v]", DetRunOptions {
+            started_at_ms: 2,
+            store_json: snapshot.json.clone(),
+        }) else { assert false; return }
+        defer CodemodeDetRun.close(move two)
+        assert two.result is .Some(second) && second.ok && second.value_json == "[1,2,null]"
+    }
+}

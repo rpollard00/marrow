@@ -27,6 +27,7 @@ pub struct RemoteOutputItem {
     pub is_text: bool
     pub text: str
     pub data: str
+    pub mime_type: str = ""
     pub console: bool
 }
 
@@ -58,6 +59,7 @@ pub struct RemoteCallRecord {
 @derive(Eq, Show)
 pub struct RemoteResult {
     pub ok: bool
+    pub writes_json: str = ""
     pub value_json: str
     pub output: Vec<RemoteOutputItem>
     pub calls: Vec<RemoteCallRecord>
@@ -72,6 +74,7 @@ pub struct RemoteExecuteRequest {
     pub globals_json: str = "[]"
     pub pending_json: str = "[]"
     pub use_sandbox_config: bool = false
+    pub interrupt_budget: u64 = NO_INTERRUPT_BUDGET
     pub max_mem_bytes: u64 = QJS_DEFAULT_MEMORY_BYTES
     pub max_stack_bytes: u64 = QJS_DEFAULT_STACK_BYTES
     pub timeout_ms: u64 = QJS_DEFAULT_TIMEOUT_MS
@@ -82,6 +85,7 @@ pub struct RemoteExecuteRequest {
 
 @derive(Copy, Eq, Show)
 pub struct RemoteServeOptions {
+    pub max_interrupt_budget: u64 = QJS_DEFAULT_INTERRUPT_BUDGET
     pub max_memory_limit_bytes: u64 = QJS_DEFAULT_MEMORY_BYTES
     pub flush_items: u64 = REMOTE_FLUSH_ITEMS
     pub flush_chars: u64 = REMOTE_FLUSH_CHARS
@@ -96,30 +100,17 @@ pub struct RemoteExchangeStats {
 
 priv fn parse_output_items(json_str: str) -> Vec<RemoteOutputItem> {
     let out: Vec<RemoteOutputItem> = []
-    if json_str.is_empty() || json_str == "[]" { return out }
-    let raw = std.bytes.of_str(json_str)
-    let cur = std.json.Cursor.new(raw.view_of())
-    if ((try cur.kind()).ok() ?? std.json.Kind.Null) != std.json.Kind.Array {
-        return out
-    }
-    let arr = cur
-    loop {
-        let .Ok(.Some(el)) = try arr.next_elem() else { break }
-        let ty = ((try el.opt_str("type")).ok() ?? .None) ?? ""
-        if ty == "text" {
-            let txt = ((try el.opt_str("text")).ok() ?? .None) ?? ""
-            let is_con = ((try el.opt_bool("console")).ok() ?? .None) ?? false
-            out.push(RemoteOutputItem { is_text: true, text: txt, data: "", console: is_con })
-        } else if ty == "image" {
-            let data = ((try el.opt_str("data")).ok() ?? .None) ?? ""
-            out.push(RemoteOutputItem { is_text: false, text: "", data, console: false })
+    for item in parse_output_items_json(json_str) {
+        match item {
+            .Text { text, is_console } => out.push(RemoteOutputItem { is_text: true, text: text.clone(), data: "", console: is_console })
+            .Image { data, mime_type } => out.push(RemoteOutputItem { is_text: false, text: "", data: data.clone(), mime_type: mime_type.clone(), console: false })
         }
     }
     out
 }
 
 priv fn item_char_len(item: RemoteOutputItem) -> u64 {
-    if item.is_text { item.text.len() } else { item.data.len() }
+    if item.is_text { count_utf16_units(item.text) } else { item.data.len() }
 }
 
 priv fn flush_new_outputs(
@@ -136,9 +127,8 @@ priv fn flush_new_outputs(
         emitted_idx = emitted_idx + 1u64
         buffered_chars = buffered_chars + item_char_len(item)
         buffered.push(RemoteMessage.Output { item })
-        if buffered.len() >= opts.flush_items || buffered_chars >= opts.flush_chars {
-            let batch = buffered.clone()
-            buffered = []
+        if emitted_idx < all_items.len() && (buffered.len() >= opts.flush_items || buffered_chars >= opts.flush_chars) {
+            let batch = std.mem.take(mut buffered)
             buffered_chars = 0u64
             stats.exchange_sizes.push(batch.len())
             let rep = exchange(batch)
@@ -161,18 +151,29 @@ pub fn serve_codemode_remote(
 ) -> ()
     needs { QjsFfi }
 {
-    let eff_mem = if opts.max_memory_limit_bytes > 0u64 && req.max_mem_bytes > opts.max_memory_limit_bytes {
+    serve_session(req, opts, { _handle => true }, exchange, mut stats)
+}
+
+priv fn serve_session(
+    req: RemoteExecuteRequest,
+    opts: RemoteServeOptions,
+    on_ready: (u64) -> bool,
+    exchange: (Vec<RemoteMessage>) -> RemoteReply,
+    mut stats: RemoteExchangeStats
+) -> () needs { QjsFfi } {
+    let eff_mem = if opts.max_memory_limit_bytes > 0u64 && (req.max_mem_bytes == 0u64 || req.max_mem_bytes > opts.max_memory_limit_bytes) {
         opts.max_memory_limit_bytes
     } else {
         req.max_mem_bytes
     }
-    let session_res = try QjsSession.create(
+    let session_res = try create_session_with_budget(
         eff_mem,
         req.max_stack_bytes,
         req.timeout_ms,
         req.seed,
         req.start_time_ms,
-        req.deterministic
+        req.deterministic,
+        if req.interrupt_budget < opts.max_interrupt_budget { req.interrupt_budget } else { opts.max_interrupt_budget }
     )
     let .Ok(session) = session_res else {
         let batch: Vec<RemoteMessage> = [
@@ -193,10 +194,16 @@ pub fn serve_codemode_remote(
         stats.vm_disposed = true
     }
 
-    if req.use_sandbox_config {
-        let _ = try session.configure_sandbox(req.tools_json, req.globals_json, req.pending_json, req.store_json)
+    if !on_ready(session.handle) { return }
+    let config = if req.use_sandbox_config {
+        try session.configure_sandbox(req.tools_json, req.globals_json, req.pending_json, req.store_json)
     } else {
-        let _ = try session.configure_durable(req.store_json, req.tools_json)
+        try session.configure_durable(req.store_json, req.tools_json)
+    }
+    if config.is_err() {
+        stats.exchange_sizes.push(1u64)
+        let _ = exchange([.Failure { error: RemoteCodemodeError { kind: .Sandbox, message: session.error_text() } }])
+        return
     }
     let status_res = try session.start(req.code)
     let .Ok(status) = status_res else {
@@ -217,7 +224,7 @@ pub fn serve_codemode_remote(
     let buffered_chars: u64 = 0u64
     let emitted_idx: u64 = 0u64
 
-    while status == .HostCallNeeded {
+    loop {
         let items = parse_output_items(session.output_items_json())
         let stopped = flush_new_outputs(
             items,
@@ -229,109 +236,49 @@ pub fn serve_codemode_remote(
             mut stats
         )
         if stopped { return }
+        if status != .HostCallNeeded { break }
 
         let req_opt = (try session.pop_pending()).ok() ?? .None
-        let .Some(pending) = req_opt else { break }
         let cur_vt = session.virtual_time_ms()
-
-        match pending {
-            .GlobalCall { call_id, name, args_json } => {
-                let batch = buffered
-                buffered = []
-                buffered_chars = 0u64
-                batch.push(RemoteMessage.Call { id: call_id, ns: "__global__", fn_name: name, args_json })
-                stats.exchange_sizes.push(batch.len())
-                let rep = exchange(batch)
-                match rep {
-                    .Stop => {
-                        stats.stop_sent = true
-                        return
-                    }
-                    .Settle { id, ok, result_json, virtual_time_ms } => {
-                        let next_vt = if virtual_time_ms > cur_vt { virtual_time_ms } else { cur_vt }
-                        let sres = try session.settle(id, ok, result_json, next_vt)
-                        let .Ok(ns_status) = sres else { return }
-                        status = ns_status
-                    }
-                    .Ack => {
-                        return
-                    }
-                }
+        // Workers acknowledge queued calls and send their completions at idle. A
+        // synchronous transport can answer each call directly in the same exchange.
+        let message = match req_opt {
+            .Some(.GlobalCall { call_id, name, args_json }) => RemoteMessage.Call { id: call_id, ns: "__global__", fn_name: name, args_json }
+            .Some(.HostCall { call_id, ns, fn_name, args_json }) => RemoteMessage.Call { id: call_id, ns, fn_name, args_json }
+            .None => RemoteMessage.Idle
+            .Some(.ApiQuery { call_id, .. }) => {
+                status = (try session.settle(call_id, false, "api() unavailable on bare remote", cur_vt)).ok() ?? return
+                continue
             }
-            .HostCall { call_id, ns, fn_name, args_json } => {
-                let batch = buffered
-                buffered = []
-                buffered_chars = 0u64
-                batch.push(RemoteMessage.Call { id: call_id, ns, fn_name, args_json })
-                stats.exchange_sizes.push(batch.len())
-                let rep = exchange(batch)
-                match rep {
-                    .Stop => {
-                        stats.stop_sent = true
-                        return
-                    }
-                    .Settle { id, ok, result_json, virtual_time_ms } => {
-                        let next_vt = if virtual_time_ms > cur_vt { virtual_time_ms } else { cur_vt }
-                        let sres = try session.settle(id, ok, result_json, next_vt)
-                        let .Ok(ns_status) = sres else {
-                            let err_batch: Vec<RemoteMessage> = [
-                                RemoteMessage.Failure {
-                                    error: RemoteCodemodeError {
-                                        kind: .Sandbox,
-                                        message: "Failed to settle host call"
-                                    }
-                                }
-                            ]
-                            stats.exchange_sizes.push(err_batch.len())
-                            let _ = exchange(err_batch)
-                            return
-                        }
-                        status = ns_status
-                    }
-                    .Ack => {
-                        return
-                    }
-                }
+            .Some(.DescribeNamespace { call_id, .. }) => {
+                status = (try session.settle(call_id, true, "null", cur_vt)).ok() ?? return
+                continue
             }
-            .ApiQuery { call_id, query: _ } => {
-                let sres = try session.settle(call_id, false, "api() unavailable on bare remote", cur_vt)
-                let .Ok(ns_status) = sres else { return }
-                status = ns_status
+            .Some(.SearchTools { call_id, .. }) => {
+                status = (try session.settle(call_id, true, "[]", cur_vt)).ok() ?? return
+                continue
             }
-            .DescribeNamespace { call_id, ns: _ } => {
-                let sres = try session.settle(call_id, true, "null", cur_vt)
-                let .Ok(ns_status) = sres else { return }
-                status = ns_status
-            }
-            .SearchTools { call_id, args_json: _ } => {
-                let sres = try session.settle(call_id, true, "[]", cur_vt)
-                let .Ok(ns_status) = sres else { return }
-                status = ns_status
-            }
-            .DescribeTool { call_id, name: _ } => {
-                let sres = try session.settle_ex(call_id, true, QJS_SETTLE_UNDEFINED, "", "", cur_vt)
-                let .Ok(ns_status) = sres else { return }
-                status = ns_status
+            .Some(.DescribeTool { call_id, .. }) => {
+                status = (try session.settle_ex(call_id, true, QJS_SETTLE_UNDEFINED, "", "", cur_vt)).ok() ?? return
+                continue
             }
         }
-    }
-
-    // Flush any remaining output items emitted before completion, bundling terminal message.
-    let final_items = parse_output_items(session.output_items_json())
-    while emitted_idx < final_items.len() {
-        let item = final_items[emitted_idx].clone()
-        emitted_idx = emitted_idx + 1u64
-        buffered_chars = buffered_chars + item_char_len(item)
-        buffered.push(RemoteMessage.Output { item })
-        if emitted_idx < final_items.len() && (buffered.len() >= opts.flush_items || buffered_chars >= opts.flush_chars) {
-            let batch = buffered
-            buffered = []
-            buffered_chars = 0u64
-            stats.exchange_sizes.push(batch.len())
-            let rep = exchange(batch)
-            if rep is .Stop {
-                stats.stop_sent = true
-                return
+        let idle = message is .Idle
+        buffered.push(message)
+        stats.exchange_sizes.push(buffered.len())
+        let reply = exchange(buffered)
+        buffered = []
+        buffered_chars = 0u64
+        match reply {
+            .Stop => { stats.stop_sent = true; return }
+            .Ack => { if idle { return } }
+            .Settle { id, ok, result_json, virtual_time_ms } => {
+                let .Ok(next) = try deliver_host_result(session, id, ok, result_json, virtual_time_ms) else {
+                    stats.exchange_sizes.push(1u64)
+                    let _ = exchange([.Failure { error: RemoteCodemodeError { kind: .Sandbox, message: "Failed to settle host call" } }])
+                    return
+                }
+                status = next
             }
         }
     }
@@ -393,15 +340,16 @@ priv fn handle_remote_exchange(
     mut aborted: bool,
     mut ok: bool,
     mut value_json: str,
+    mut writes_json: str,
     mut err_opt: Option<RemoteCodemodeError>,
     tool_handler: (str, str, str) -> Result<str, str>,
     should_abort: () -> bool
 ) -> RemoteReply {
-    if aborted {
+    if aborted || settled {
         return RemoteReply.Stop
     }
     let has_done = for i in 0..messages.len() {
-        if messages[i] is .Done { ok: _, value_json: _, error_text: _, writes_json: _ } {
+        if messages[i] is .Done { .. } || messages[i] is .Failure { .. } {
             break true
         }
     } else {
@@ -409,6 +357,7 @@ priv fn handle_remote_exchange(
     }
     let reply = RemoteReply.Ack
     for i in 0..messages.len() {
+        if settled { break }
         match messages[i] {
             .Started => {}
             .Idle => {}
@@ -418,7 +367,8 @@ priv fn handle_remote_exchange(
                 ok = false
                 err_opt = .Some(error.clone())
             }
-            .Done { ok: dok, value_json: dv, error_text: de, writes_json: _ } => {
+            .Done { ok: dok, value_json: dv, error_text: de, writes_json: dw } => {
+                writes_json = dw.clone()
                 settled = true
                 ok = dok
                 value_json = dv.clone()
@@ -524,6 +474,7 @@ pub fn execute_remote_via(
     let aborted = false
     let ok = false
     let value_json = ""
+    let writes_json = ""
     let err_opt: Option<RemoteCodemodeError> = .None
 
     match connect() {
@@ -551,6 +502,7 @@ pub fn execute_remote_via(
             mut aborted,
             mut ok,
             mut value_json,
+            mut writes_json,
             mut err_opt,
             tool_handler,
             should_abort
@@ -579,6 +531,7 @@ pub fn execute_remote_via(
     RemoteResult {
         ok: ok && !aborted && err_opt.is_none(),
         value_json,
+        writes_json,
         output: outputs,
         calls,
         error: err_opt
