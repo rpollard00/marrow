@@ -8,6 +8,7 @@ pub const DEFAULT_RELEASE_BASE_URL: str = "https://github.com/rpollard00/marrow/
 
 priv const MAX_REDIRECTS: u64 = 5u64
 priv const MAX_MANIFEST_BYTES: u64 = 1_048_576u64
+priv const MAX_DOWNLOAD_BYTES: u64 = 4_294_967_296u64
 priv const IO_CHUNK_BYTES: u64 = 65_536u64
 
 @derive(Eq, Show)
@@ -114,17 +115,20 @@ pub fn compute_sha256_hex(bytes: [u8]) -> str {
 
 /// Streams a file from disk in 64 KiB chunks and returns its lowercase hex SHA-256 digest.
 pub fn compute_file_sha256_hex(path: str) -> str needs { std.sys.Fs } fails { Error } {
-    let fd = match try std.sys.Fs.open(path, .Read) {
+    let fd = match try std.sys.Fs.open(path, .ReadNonBlock) {
         .Ok(f) => f
         .Err(_) => fail .Io { detail: "failed to open $path for SHA-256 verification" }
     }
     defer std.sys.Fs.close_quiet(move fd)
+    let st = (try std.sys.Fs.stat_fd(fd)).ok()
+        ?? fail .Io { detail: "failed to stat $path for SHA-256 verification" }
+    if st.kind != .File { fail .Io { detail: "$path is not a regular file" } }
 
     let hasher = std.crypto.Sha256.new()
     let chunk = std.bytes.Bytes.with_capacity(IO_CHUNK_BYTES)
     loop {
         chunk.clear()
-        let n = match try std.sys.Fs.read_some(fd, mut chunk) {
+        let n = match try std.sys.Fs.read_some_max(fd, mut chunk, IO_CHUNK_BYTES) {
             .Ok(got) => got
             .Err(_) => fail .Io { detail: "failed to read $path during SHA-256 verification" }
         }
@@ -155,9 +159,15 @@ priv fn is_loopback_host(host: str) -> bool {
     host == "127.0.0.1" || host == "localhost" || host == "[::1]"
 }
 
-priv fn is_loopback_url(url: str) -> bool {
-    let .Ok(parsed) = try http.parse_url(url) else { return false }
-    is_loopback_host(parsed.host)
+priv layer UpdateLoopbackLookup: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        match host {
+            "localhost" => ["127.0.0.1", "::1"]
+            "127.0.0.1" => ["127.0.0.1"]
+            "[::1]" => ["::1"]
+            _ => fail http.FetchError.NoAddress { host: host.clone() }
+        }
+    }
 }
 
 priv fn resolve_redirect_url(current_url: str, location: str) -> str fails { Error } {
@@ -167,8 +177,8 @@ priv fn resolve_redirect_url(current_url: str, location: str) -> str fails { Err
     let .Ok(next) = try http.resolve_location(base, location) else {
         fail .Network { detail: "invalid redirect location" }
     }
-    if base.scheme == .Https && next.scheme == .Http && !is_loopback_host(next.host) {
-        fail .Network { detail: "refused HTTPS to HTTP redirect downgrade to ${http.url_text(next)}" }
+    if next.scheme == .Http && !is_loopback_host(next.host) {
+        fail .Network { detail: "refused non-loopback HTTP redirect to ${http.url_text(next)}" }
     }
     http.url_text(next)
 }
@@ -184,7 +194,9 @@ priv fn open_http_get_following_redirects(
     let cur_url = initial_url.clone()
     let hops: u64 = 0u64
     loop {
-        let loopback = is_loopback_url(cur_url)
+        let parsed = (try http.parse_url(cur_url)).ok()
+            ?? fail .Network { detail: "invalid update URL" }
+        let loopback = is_loopback_host(parsed.host)
         let req = http.ClientRequest.get(cur_url)
         req = (try req.with_header("Accept", accept)).ok()
             ?? fail .Network { detail: "invalid Accept header" }
@@ -198,7 +210,12 @@ priv fn open_http_get_following_redirects(
             allow_private_ips: loopback
             max_body_bytes,
         }
-        let stream = match try http.HttpStream.open(req, cfg) {
+        let opened = if loopback {
+            provide { UpdateLoopbackLookup } { try http.HttpStream.open(req, cfg) }
+        } else {
+            try http.HttpStream.open(req, cfg)
+        }
+        let stream = match move opened {
             .Ok(s) => s
             .Err(e) => fail .Network { detail: "HTTP GET $cur_url failed: ${e.describe()}" }
         }
@@ -236,14 +253,17 @@ priv fn http_get_text(url: str) -> str
     }
 }
 
-priv fn http_download_to_file(url: str, dest_path: str, mode: u32) -> u64
+priv fn http_download_to_file(url: str, dest_path: str, expected_size: u64) -> ()
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
     fails { Error }
 {
+    if expected_size > MAX_DOWNLOAD_BYTES {
+        fail .Io { detail: "release asset exceeds the download limit" }
+    }
     let stream = open_http_get_following_redirects(url, "application/octet-stream, */*", .None)?
     defer http.HttpStream.close(move stream)
 
-    let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dest_path), .CreateNew, mode) {
+    let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dest_path), .CreateNew, 0o600u32) {
         .Ok(f) => f
         .Err(_) => fail .Io { detail: "failed to create temp file $dest_path" }
     }
@@ -257,15 +277,25 @@ priv fn http_download_to_file(url: str, dest_path: str, mode: u32) -> u64
         }
         let .Some(chunk) = chunk_opt else { break }
         if !chunk.is_empty() {
+            if chunk.len() > MAX_DOWNLOAD_BYTES - total {
+                fail .Io { detail: "release download exceeds the download limit" }
+            }
+            total += chunk.len()
+            if expected_size > 0u64 && total > expected_size {
+                fail .SizeMismatch { path: dest_path.clone(), expected: expected_size, actual: total }
+            }
             match try std.sys.Fs.write_all(fd, chunk.view_of()) {
                 .Ok(()) => ()
                 .Err(_) => fail .Io { detail: "failed writing download bytes to $dest_path" }
             }
-            total += chunk.len()
         }
     }
-    let _ = (try std.sys.Fs.sync(fd, .Ordered)).ok()
-    total
+    if expected_size > 0u64 && total != expected_size {
+        fail .SizeMismatch { path: dest_path.clone(), expected: expected_size, actual: total }
+    }
+    if (try std.sys.Fs.sync(fd, .Ordered)).is_err() {
+        fail .Io { detail: "failed syncing download to $dest_path" }
+    }
 }
 
 /// Checks whether a newer Marrow release is available for `current_version`.
@@ -330,7 +360,8 @@ priv fn is_dir_entry(path: str) -> bool needs { std.sys.Fs } {
 
 priv fn verify_version_dir_binaries(version_dir: str, version_label: str) -> () needs { std.sys.Fs } fails { Error } {
     let version_bin = std.path.join(version_dir, "bin")
-    if !is_dir_entry(version_dir) || !is_dir_entry(version_bin) {
+    let versions_dir = (try std.path.parent(version_dir)).ok() ?? ""
+    if !is_dir_entry(versions_dir) || !is_dir_entry(version_dir) || !is_dir_entry(version_bin) {
         fail .VersionNotInstalled { version: version_label.clone(), path: version_dir.clone() }
     }
     let required: [str; 3] = ["mito", "ribo", "ribod"]
@@ -341,8 +372,10 @@ priv fn verify_version_dir_binaries(version_dir: str, version_label: str) -> () 
         }
     }
     let marrow_path = std.path.join(version_bin, "marrow")
-    if ((try std.sys.Fs.exists(marrow_path)).ok() ?? false) && !is_regular_executable_file(marrow_path) {
-        fail .MissingBinary { path: marrow_path }
+    match try std.sys.Fs.stat(marrow_path) {
+        .Ok(st) if st.kind == .File && (st.mode & 0o111u16) != 0u16 => ()
+        .Err(e) if e.kind == .NotFound => ()
+        _ => fail .MissingBinary { path: marrow_path }
     }
 }
 
@@ -355,89 +388,102 @@ pub fn is_valid_installed_version(marrow_home: str, version: str) -> bool needs 
     (try verify_version_dir_binaries(version_dir, clean_ver)).is_ok()
 }
 
-priv enum PriorLink {
-    Absent
-    Symlink { target: str }
-    Other
+priv fn preflight_symlink_target(path: str) -> () needs { std.sys.Fs } fails { Error } {
+    if (try std.sys.Fs.stat(path)) is .Ok(st) && st.kind == .Dir {
+        fail .Io { detail: "cannot replace directory $path with symlink" }
+    }
 }
 
-priv fn inspect_prior_link(path: str) -> PriorLink needs { std.sys.Fs } {
-    match try std.sys.Fs.stat(path) {
-        .Ok(st) => {
-            if st.kind == .Symlink {
-                match try std.sys.Fs.read_link(path) {
-                    .Ok(target) => .Symlink { target }
-                    .Err(_) => .Other
-                }
-            } else {
-                .Other
+priv enum LinkSwapError {
+    Publication { error: Error }
+    IncompleteRollback { detail: str }
+}
+
+priv fn LinkSwapError.into_update_error(move swap_error: LinkSwapError) -> Error {
+    match swap_error {
+        .Publication { error } => error
+        .IncompleteRollback { detail } => .Io { detail }
+    }
+}
+
+// Keep the original directory entry until the whole link plan succeeds.
+priv fn publish_link(target: str, path: str) -> Option<str> needs { std.sys.Fs } fails { LinkSwapError } {
+    let existed = match try std.sys.Fs.stat(path) {
+        .Ok(st) if st.kind != .Dir => true
+        .Err(e) if e.kind == .NotFound => false
+        _ => fail .Publication { error: .Io { detail: "cannot replace $path with symlink" } }
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed("symlink")
+    let temp = "$path.tmp.$pid.$nonce"
+    if (try std.sys.Fs.symlink(target, temp)).is_err() {
+        fail .Publication { error: .Io { detail: "failed creating temp symlink $temp" } }
+    }
+    let publication = if existed {
+        try std.sys.Fs.exchange(temp, path)
+    } else {
+        try std.sys.Fs.rename(temp, path)
+    }
+    if publication.is_err() {
+        let action = if existed { "exchanging" } else { "publishing" }
+        let detail = "failed $action symlink $path -> $target"
+        if (try std.sys.Fs.remove(temp)) is .Err(e) {
+            fail .IncompleteRollback {
+                detail: "$detail; incomplete recovery: failed removing temp symlink: ${e.kind.message()} (retained temp symlink at $temp)"
             }
         }
-        .Err(_) => .Absent
+        fail .Publication { error: .Io { detail } }
     }
-}
-
-priv fn preflight_symlink_target(path: str) -> () needs { std.sys.Fs } fails { Error } {
-    if (try std.sys.Fs.stat(path)) is .Ok(st) {
-        if st.kind == .Dir {
-            fail .Io { detail: "cannot replace directory $path with symlink" }
-        }
-    }
-}
-
-priv fn clone_prior_link(prior: PriorLink) -> PriorLink {
-    match prior {
-        .Absent => .Absent
-        .Symlink { target } => .Symlink { target: target.clone() }
-        .Other => .Other
-    }
-}
-
-priv fn restore_prior_link(path: str, prior: PriorLink) -> () needs { std.sys.Fs } {
-    match prior {
-        .Symlink { target } => {
-            let _ = (try atomic_symlink(target, path)).ok()
-        }
-        .Absent => {
-            let _ = (try std.sys.Fs.remove(path)).ok()
-        }
-        .Other => ()
-    }
+    if existed { .Some(temp) } else { .None }
 }
 
 priv fn swap_links_with_rollback(
     current_link: str,
     new_current_target: str,
     link_plan: Vec<(str, str)>
-) -> () needs { std.sys.Fs } fails { Error } {
-    preflight_symlink_target(current_link)?
-    for i in 0..link_plan.len() {
-        preflight_symlink_target(link_plan[i].0)?
+) -> () needs { std.sys.Fs } fails { LinkSwapError } {
+    let preflight = try {
+        preflight_symlink_target(current_link)?
+        for (path, _) in link_plan {
+            preflight_symlink_target(path)?
+        }
     }
-
-    let prev_current = inspect_prior_link(current_link)
-    let priors: Vec<PriorLink> = []
-    for i in 0..link_plan.len() {
-        priors.push(inspect_prior_link(link_plan[i].0))
+    if preflight is .Err(error) {
+        fail .Publication { error }
     }
-
-    atomic_symlink(new_current_target, current_link)?
-
-    let swapped_count: u64 = 0u64
-    for i in 0..link_plan.len() {
-        match try atomic_symlink(link_plan[i].1, link_plan[i].0) {
-            .Ok(()) => {
-                swapped_count += 1u64
-            }
-            .Err(e) => {
-                let j = swapped_count
-                while j > 0u64 {
-                    j -= 1u64
-                    restore_prior_link(link_plan[j].0, clone_prior_link(priors[j]))
+    let published: Vec<(str, Option<str>)> = []
+    let publication = try {
+        published.push((current_link.clone(), publish_link(new_current_target, current_link)?))
+        for (path, target) in link_plan {
+            published.push((path.clone(), publish_link(target, path)?))
+        }
+    }
+    if publication is .Err(error) {
+        let rollback_errors: Vec<str> = []
+        let i = published.len()
+        while i > 0u64 {
+            i -= 1u64
+            let (path, prior) = published[i]
+            if prior is .Some(backup) {
+                if (try std.sys.Fs.rename(backup, path)) is .Err(e) {
+                    rollback_errors.push("failed restoring $path: ${e.kind.message()} (backup path $backup)")
                 }
-                restore_prior_link(current_link, prev_current)
-                fail e
+            } else if (try std.sys.Fs.remove(path)) is .Err(e) {
+                rollback_errors.push("failed removing published link $path: ${e.kind.message()}")
             }
+        }
+        if rollback_errors.is_empty() {
+            fail error
+        }
+        let errors = std.text.join(rollback_errors, "; ")
+        let detail = match move error {
+            .Publication { error } => "${std.text.show(error)}; incomplete recovery: $errors"
+            .IncompleteRollback { detail } => "$detail; $errors"
+        }
+        fail .IncompleteRollback { detail }
+    }
+    for (_, prior) in published {
+        if prior is .Some(backup) {
+            let _ = (try std.sys.Fs.remove(backup)).ok()
         }
     }
 }
@@ -445,6 +491,7 @@ priv fn swap_links_with_rollback(
 priv fn chmod_0755(path: str) -> () needs { std.sys.Process } fails { Error } {
     let cmd = std.sys.command("chmod")
     std.sys.arg(mut cmd, "0755")
+    std.sys.arg(mut cmd, "--")
     std.sys.arg(mut cmd, path)
     let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
     if res.is_none() {
@@ -452,25 +499,23 @@ priv fn chmod_0755(path: str) -> () needs { std.sys.Process } fails { Error } {
     }
 }
 
-priv fn atomic_symlink(target: str, link_path: str) -> () needs { std.sys.Fs } fails { Error } {
-    let (pid, nonce) = std.sys.Fs.temp_seed("symlink")
-    let tmp_link = "$link_path.tmp.$pid.$nonce"
-    match try std.sys.Fs.symlink(target, tmp_link) {
-        .Ok(()) => ()
-        .Err(_) => fail .Io { detail: "failed creating temp symlink $tmp_link -> $target" }
+priv fn create_update_staging(parent: str, label: str) -> str needs { std.sys.Fs } fails { Error } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(label)
+    let path = std.path.join(parent, ".marrow-$label-$pid-$nonce")
+    if (try std.sys.Fs.create_dir_mode(path, 0o700u32)).is_err() {
+        fail .Io { detail: "failed creating private staging directory $path" }
     }
-    errdefer {
-        let _ = (try std.sys.Fs.remove(tmp_link)).ok()
-    }
-    match try std.sys.Fs.rename(tmp_link, link_path) {
-        .Ok(()) => ()
-        .Err(_) => fail .Io { detail: "failed atomically swapping symlink $link_path -> $target" }
-    }
+    path
 }
 
-/// Downloads an AppImage release asset to `<appimage_path>.tmp.<pid>.<nonce>`,
-/// strictly verifies its SHA-256 digest (cleaning up and failing without touching
-/// `appimage_path` on mismatch), sets `0755`, and atomically `rename()`s it into place.
+priv fn lock_update_home(home: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(home, "current")
+    (try std.sys.Fs.lock_path(path)).ok()
+        ?? fail .Io { detail: "failed locking update state under $home" }
+}
+
+/// Downloads an AppImage into a private sibling staging directory, verifies its size and
+/// SHA-256 digest, sets `0755`, and atomically renames it into place.
 pub fn apply_appimage_update(
     appimage_path: str,
     asset: ReleaseAsset,
@@ -492,23 +537,20 @@ pub fn apply_appimage_update(
         fail .ChecksumMismatch { path: appimage_path.clone(), expected: target_sha, actual: "" }
     }
 
-    if (try std.path.parent(appimage_path)) is .Ok(parent_dir) && !parent_dir.is_empty() {
+    let parent_dir = (try std.path.parent(appimage_path)).ok() ?? "."
+    if !parent_dir.is_empty() {
         match try std.sys.Fs.make_dir_all(parent_dir) {
             .Ok(()) => ()
             .Err(_) => fail .Io { detail: "failed creating parent directory $parent_dir" }
         }
     }
 
-    let (pid, nonce) = std.sys.Fs.temp_seed("appimage")
-    let tmp_path = "$appimage_path.tmp.$pid.$nonce"
-    let downloaded = http_download_to_file(asset.url, tmp_path, 0o755u32)?
-    errdefer {
-        let _ = (try std.sys.Fs.remove(tmp_path)).ok()
+    let staging_dir = create_update_staging(parent_dir, "appimage")?
+    defer {
+        let _ = (try std.sys.Fs.remove_tree(staging_dir)).ok()
     }
-
-    if asset.size > 0u64 && downloaded != asset.size {
-        fail .SizeMismatch { path: tmp_path.clone(), expected: asset.size, actual: downloaded }
-    }
+    let tmp_path = std.path.join(staging_dir, "AppImage")
+    http_download_to_file(asset.url, tmp_path, asset.size)?
     let actual_sha = compute_file_sha256_hex(tmp_path)?
     if !ct_str_eq(actual_sha, target_sha) {
         fail .ChecksumMismatch { path: tmp_path.clone(), expected: target_sha, actual: actual_sha }
@@ -523,7 +565,7 @@ pub fn apply_appimage_update(
 
 priv fn locate_unpacked_root(unpacked_dir: str) -> str needs { std.sys.Fs } fails { Error } {
     let direct_bin = std.path.join(unpacked_dir, "bin")
-    if ((try std.sys.Fs.exists(direct_bin)).ok() ?? false) {
+    if is_dir_entry(direct_bin) {
         return unpacked_dir.clone()
     }
     let entries = match try std.sys.Fs.list(unpacked_dir) {
@@ -533,7 +575,7 @@ priv fn locate_unpacked_root(unpacked_dir: str) -> str needs { std.sys.Fs } fail
     if entries.len() == 1u64 {
         let candidate = std.path.join(unpacked_dir, entries[0].name)
         let nested_bin = std.path.join(candidate, "bin")
-        if ((try std.sys.Fs.exists(nested_bin)).ok() ?? false) {
+        if is_dir_entry(candidate) && is_dir_entry(nested_bin) {
             return candidate
         }
     }
@@ -551,7 +593,7 @@ priv fn verify_and_fix_required_binaries(version_root: str) -> Vec<str>
     }
     let names: Vec<str> = []
     for e in entries {
-        if !e.name.starts_with(".") {
+        if e.kind == .File && !e.name.starts_with(".") {
             names.push(e.name.clone())
         }
     }
@@ -633,40 +675,35 @@ pub fn apply_tarball_update(
         .Err(_) => fail .Io { detail: "failed creating $bdir" }
     }
 
-    let (pid, nonce) = std.sys.Fs.temp_seed("tarball")
-    let staging_dir = std.path.join(versions_dir, ".staging-$clean_ver-$pid-$nonce")
-    let unpacked_dir = std.path.join(staging_dir, "unpacked")
-    match try std.sys.Fs.make_dir_all(unpacked_dir) {
-        .Ok(()) => ()
-        .Err(_) => fail .Io { detail: "failed creating staging dir $staging_dir" }
+    if !is_dir_entry(versions_dir) {
+        fail .Io { detail: "$versions_dir is not a real directory" }
     }
+    let staging_dir = create_update_staging(versions_dir, "tarball")?
+    let cleanup_staging = true
     defer {
-        let _ = (try std.sys.Fs.remove_tree(staging_dir)).ok()
+        if cleanup_staging {
+            let _ = (try std.sys.Fs.remove_tree(staging_dir)).ok()
+        }
+    }
+    let unpacked_dir = std.path.join(staging_dir, "unpacked")
+    if (try std.sys.Fs.create_dir(unpacked_dir)).is_err() {
+        fail .Io { detail: "failed creating extraction directory $unpacked_dir" }
     }
 
     let archive_path = std.path.join(staging_dir, "release.tar.gz")
-    let downloaded = http_download_to_file(asset.url, archive_path, 0o600u32)?
-    if asset.size > 0u64 && downloaded != asset.size {
-        fail .SizeMismatch { path: archive_path, expected: asset.size, actual: downloaded }
-    }
+    http_download_to_file(asset.url, archive_path, asset.size)?
     let actual_sha = compute_file_sha256_hex(archive_path)?
     if !ct_str_eq(actual_sha, expected_sha) {
         fail .ChecksumMismatch { path: archive_path, expected: expected_sha, actual: actual_sha }
     }
 
-    let tar_cmd = std.sys.command("tar")
-    std.sys.arg(mut tar_cmd, "-xzf")
-    std.sys.arg(mut tar_cmd, archive_path)
-    std.sys.arg(mut tar_cmd, "-C")
-    std.sys.arg(mut tar_cmd, unpacked_dir)
-    let tar_res: Option<std.sys.Output> = try std.sys.Process.run(tar_cmd)
-    if tar_res.is_none() {
-        fail .ExtractFailed { detail: "tar -xzf failed extracting $archive_path" }
-    }
+    extract_release_archive(archive_path, unpacked_dir)?
 
     let extracted_root = locate_unpacked_root(unpacked_dir)?
     let installed_bins = verify_and_fix_required_binaries(extracted_root)?
 
+    let update_lock = lock_update_home(home)?
+    defer std.sys.Fs.Lock.release(move update_lock)
     let current_link = std.path.join(home, "current")
     let current_marrow = std.path.join(std.path.join(current_link, "bin"), "marrow")
     let bin_marrow = std.path.join(bdir, "marrow")
@@ -705,18 +742,49 @@ pub fn apply_tarball_update(
     let prev_ver_opt = current_installed_version(home)
 
     let version_dir = std.path.join(versions_dir, clean_ver)
-    if ((try std.sys.Fs.exists(version_dir)).ok() ?? false) {
-        match try std.sys.Fs.remove_tree(version_dir) {
-            .Ok(()) => ()
-            .Err(_) => fail .Io { detail: "failed removing existing version dir $version_dir" }
-        }
+    let reinstall = match try std.sys.Fs.stat(version_dir) {
+        .Ok(st) if st.kind == .Dir => true
+        .Err(e) if e.kind == .NotFound => false
+        _ => fail .Io { detail: "cannot install release at $version_dir" }
     }
-    match try std.sys.Fs.rename(extracted_root, version_dir) {
+    let publish = if reinstall {
+        try std.sys.Fs.exchange(extracted_root, version_dir)
+    } else {
+        try std.sys.Fs.rename(extracted_root, version_dir)
+    }
+    match publish {
         .Ok(()) => ()
-        .Err(_) => fail .Io { detail: "failed moving extracted release into $version_dir" }
+        .Err(_) => fail .Io { detail: "failed publishing extracted release at $version_dir" }
     }
 
-    swap_links_with_rollback(current_link, "versions/$clean_ver", link_plan)?
+    match try swap_links_with_rollback(current_link, "versions/$clean_ver", link_plan) {
+        .Ok(()) => ()
+        .Err(.IncompleteRollback { detail }) => {
+            // A published or temporary link may still resolve to the new release.
+            let recovery = "$detail; new release retained at $version_dir"
+            if reinstall {
+                cleanup_staging = false
+                fail .Io { detail: "$recovery; previous version backup retained at $extracted_root" }
+            }
+            fail .Io { detail: recovery }
+        }
+        .Err(.Publication { error }) => {
+            let restored = if reinstall {
+                try std.sys.Fs.exchange(extracted_root, version_dir)
+            } else {
+                try std.sys.Fs.rename(version_dir, extracted_root)
+            }
+            if restored is .Err(e) {
+                cleanup_staging = false
+                let recovery = "${std.text.show(error)}; incomplete recovery: failed restoring $version_dir: ${e.kind.message()}; staging kept at $staging_dir"
+                if reinstall {
+                    fail .Io { detail: "$recovery; previous version backup path $extracted_root" }
+                }
+                fail .Io { detail: recovery }
+            }
+            fail error
+        }
+    }
 
     if prev_ver_opt is .Some(prev_ver) && prev_ver != clean_ver {
         let _ = (try save_previous_version(home, prev_ver)).ok()
@@ -756,7 +824,7 @@ pub fn save_update_channel(marrow_home: str, channel: ReleaseChannel) -> ()
     }
     let path = std.path.join(home, "channel")
     let content = "${ReleaseChannel.as_str(channel)}\n"
-    match try std.sys.write_text(path, content) {
+    match try std.sys.Fs.write_atomic(path, std.bytes.of_str(content)) {
         .Ok(()) => ()
         .Err(_) => fail .Io { detail: "failed writing channel file $path" }
     }
@@ -782,14 +850,14 @@ priv fn save_previous_version(marrow_home: str, version: str) -> ()
         .Err(_) => fail .Io { detail: "failed creating $home" }
     }
     let path = std.path.join(home, "previous_version")
-    match try std.sys.write_text(path, "$clean\n") {
+    match try std.sys.Fs.write_atomic(path, std.bytes.of_str("$clean\n")) {
         .Ok(()) => ()
         .Err(_) => fail .Io { detail: "failed writing previous_version file $path" }
     }
 }
 
 priv fn find_fallback_marrow_binary(home: str, prev_ver_opt: Option<str>) -> Option<str> needs { std.sys.Fs } {
-    if prev_ver_opt is .Some(old_ver) {
+    if prev_ver_opt is .Some(old_ver) && is_valid_installed_version(home, old_ver) {
         let cand = std.path.join(std.path.join(std.path.join(home, "versions"), old_ver), "bin/marrow")
         if is_regular_executable_file(cand) {
             return .Some(cand)
@@ -800,7 +868,7 @@ priv fn find_fallback_marrow_binary(home: str, prev_ver_opt: Option<str>) -> Opt
     while i > 0u64 {
         i -= 1u64
         let cand = std.path.join(std.path.join(std.path.join(home, "versions"), installed[i]), "bin/marrow")
-        if is_regular_executable_file(cand) {
+        if is_valid_installed_version(home, installed[i]) && is_regular_executable_file(cand) {
             return .Some(cand)
         }
     }
@@ -815,13 +883,17 @@ pub fn rollback_version(marrow_home: str, target_version: str) -> str
 {
     let clean_ver = validate_safe_version(target_version)?
     let home = trim_trailing_slashes(marrow_home)
+    let update_lock = lock_update_home(home)?
+    defer std.sys.Fs.Lock.release(move update_lock)
     let version_dir = std.path.join(std.path.join(home, "versions"), clean_ver)
     verify_version_dir_binaries(version_dir, clean_ver)?
 
     let current_link = std.path.join(home, "current")
     preflight_symlink_target(current_link)?
     let prev_ver_opt = current_installed_version(home)
-    atomic_symlink("versions/$clean_ver", current_link)?
+    swap_links_with_rollback(current_link, "versions/$clean_ver", []) catch {
+        e => fail e.into_update_error()
+    }
 
     if prev_ver_opt is .Some(prev_ver) && prev_ver != clean_ver && is_valid_installed_version(home, prev_ver) {
         let _ = (try save_previous_version(home, prev_ver)).ok()
@@ -839,6 +911,8 @@ pub fn rollback_version_with_bin(marrow_home: str, bin_dir: str, target_version:
     let clean_ver = validate_safe_version(target_version)?
     let home = trim_trailing_slashes(marrow_home)
     let bdir = trim_trailing_slashes(bin_dir)
+    let update_lock = lock_update_home(home)?
+    defer std.sys.Fs.Lock.release(move update_lock)
     let version_dir = std.path.join(std.path.join(home, "versions"), clean_ver)
     verify_version_dir_binaries(version_dir, clean_ver)?
 
@@ -872,7 +946,9 @@ pub fn rollback_version_with_bin(marrow_home: str, bin_dir: str, target_version:
         ))
     }
 
-    swap_links_with_rollback(current_link, "versions/$clean_ver", link_plan)?
+    swap_links_with_rollback(current_link, "versions/$clean_ver", link_plan) catch {
+        e => fail e.into_update_error()
+    }
 
     if prev_ver_opt is .Some(prev_ver) && prev_ver != clean_ver && is_valid_installed_version(home, prev_ver) {
         let _ = (try save_previous_version(home, prev_ver)).ok()
@@ -888,7 +964,7 @@ pub fn current_installed_version(marrow_home: str) -> Option<str> needs { std.sy
     let prefix = "versions/"
     if target.starts_with(prefix) {
         let rest = target[prefix.len()..target.len()].clone()
-        if !rest.is_empty() && !rest.contains("/") {
+        if (try validate_safe_version(rest)).is_ok() {
             return .Some(rest)
         }
     }
@@ -902,13 +978,16 @@ pub fn list_installed_versions(marrow_home: str) -> Vec<str> needs { std.sys.Fs 
     if !((try std.sys.Fs.exists(versions_dir)).ok() ?? false) {
         return []
     }
+    if !is_dir_entry(versions_dir) {
+        fail .Io { detail: "$versions_dir is not a real directory" }
+    }
     let entries = match try std.sys.Fs.list(versions_dir) {
         .Ok(es) => es
         .Err(_) => fail .Io { detail: "failed listing $versions_dir" }
     }
     let parsed: Vec<SemVer> = []
     for e in entries {
-        if !e.name.starts_with(".") {
+        if e.kind == .Dir && !e.name.starts_with(".") {
             if (try SemVer.parse(e.name)) is .Ok(sv) {
                 parsed.push(sv)
             }

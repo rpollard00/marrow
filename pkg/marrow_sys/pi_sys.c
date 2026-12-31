@@ -75,11 +75,13 @@ int32_t bp_sys_proc_start_ticks(int32_t pid, uint64_t *out_ticks) {
         while (*p == ' ') p++;
         field++;
     }
-    if (field != 22 || !*p) return -EINVAL;
+    if (field != 22 || *p < '0' || *p > '9') return -EINVAL;
 
     char *end = NULL;
+    errno = 0;
     unsigned long long ticks = strtoull(p, &end, 10);
-    if (end == p) return -EINVAL;
+    if (errno == ERANGE) return -ERANGE;
+    if (*end != ' ') return -EINVAL;
     *out_ticks = (uint64_t)ticks;
     return 0;
 }
@@ -161,7 +163,8 @@ uint64_t bp_dl_open(const uint8_t *path, uint64_t path_len,
                     const uint8_t *prefix, uint64_t prefix_len,
                     int32_t *out_err) {
     if (out_err) *out_err = 0;
-    if (!path || path_len == 0 || path_len > 4095 || prefix_len > 127) {
+    if (!path || path_len == 0 || path_len > 4095 || memchr(path, 0, path_len) ||
+        prefix_len > 127 || (prefix_len > 0 && (!prefix || memchr(prefix, 0, prefix_len)))) {
         if (out_err) *out_err = -EINVAL;
         return 0;
     }
@@ -216,7 +219,7 @@ int32_t bp_dl_call_bytes(uint64_t h,
                          int32_t *out_trap) {
     if (out_len) *out_len = 0;
     if (out_trap) *out_trap = 0;
-    if (h == 0 || !sym || sym_len == 0 || sym_len > 255) return -EINVAL;
+    if (h == 0 || !sym || sym_len == 0 || sym_len > 255 || memchr(sym, 0, sym_len)) return -EINVAL;
 
     pthread_mutex_lock(&g_dl_mu);
     uint32_t idx = (uint32_t)(h & 0xFFFFFFFFu) - 1u;
@@ -329,7 +332,9 @@ int32_t bp_tls_start(int32_t fd, const uint8_t *host, uint64_t host_len,
                      uint32_t alpn_h2, uint32_t *out_slot, uint32_t *out_gen) {
     if (out_slot) *out_slot = 0;
     if (out_gen) *out_gen = 0;
-    if (fd < 0 || !host || host_len == 0 || host_len > 253) return BP_TLS_ERR_PROTOCOL;
+    if (fd < 0 || !host || host_len == 0 || host_len > 253 || memchr(host, 0, host_len)) {
+        return BP_TLS_ERR_PROTOCOL;
+    }
 
     char chost[256];
     memcpy(chost, host, host_len);
@@ -370,8 +375,11 @@ int32_t bp_tls_start(int32_t fd, const uint8_t *host, uint64_t host_len,
         return BP_TLS_ERR_HANDSHAKE;
     }
 
-    SSL_set_tlsext_host_name(ssl, chost);
-    SSL_set1_host(ssl, chost);
+    if (SSL_set_tlsext_host_name(ssl, chost) != 1 || SSL_set1_host(ssl, chost) != 1) {
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        return BP_TLS_ERR_PROTOCOL;
+    }
     SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
 
     if (alpn_h2) {
