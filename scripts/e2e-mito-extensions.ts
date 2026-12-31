@@ -6543,6 +6543,295 @@ printf '"1.3.0"\\n'
       });
     }
 
+    // Batch 10 checks template expansion at the provider and resource registration through RPC.
+    for (const [title, cases] of [
+      ["[#20668] the named wildcard joins every argument", [["Test: $ARGUMENTS", "a b c", "Test: a b c"]]],
+      ["[#20669] the short wildcard joins every argument", [["Test: $@", "a b c", "Test: a b c"]]],
+      ["[#20672] a positional argument can precede the named wildcard", [["$1: $ARGUMENTS", "prefix a b", "prefix: prefix a b"]]],
+      ["[#20673] a positional argument can precede the short wildcard", [["$1: $@", "prefix a b", "prefix: prefix a b"]]],
+      ["[#20674] the named wildcard is empty without arguments", [["[Test: $ARGUMENTS]", "", "[Test: ]"]]],
+      ["[#20675] the short wildcard is empty without arguments", [["[Test: $@]", "", "[Test: ]"]]],
+      ["[#20676] a positional placeholder is empty without arguments", [["[Test: $1]", "", "[Test: ]"]]],
+      ["[#20677] each occurrence of the named wildcard expands", [["$ARGUMENTS and $ARGUMENTS", "a b", "a b and a b"]]],
+      ["[#20678] each occurrence of the short wildcard expands", [["$@ and $@", "a b", "a b and a b"]]],
+      ["[#20680] positional and wildcard expansion preserve special argument characters", [
+        ["$1 $2: $ARGUMENTS", "arg100 @user", "arg100 @user: arg100 @user"],
+      ]],
+      ["[#20681] missing numbered arguments preserve separating spaces", [["[$1 $2 $3 $4 $5]", "a b", "[a b   ]"]]],
+      ["[#20682] the named wildcard preserves Unicode", [["$ARGUMENTS", "日本語 🎉 café", "日本語 🎉 café"]]],
+      ["[#20684] adjacent positional placeholders expand without spacing", [["$1$2", "a b", "ab"]]],
+      ["[#20688] the zero positional index expands to empty", [["[$0]", "a b", "[]"]]],
+      ["[#20689] only the integer part of a decimal-looking placeholder is substituted", [["$1.5", "a", "a.5"]]],
+      ["[#20690] the named wildcard expands within a word", [["pre$ARGUMENTS", "a b", "prea b"]]],
+      ["[#20691] the short wildcard expands within a word", [["pre$@", "a b", "prea b"]]],
+      ["[#20692] the named wildcard preserves an empty middle argument", [["$ARGUMENTS", 'a "" c', "a  c"]]],
+      ["[#20693] quoted argument padding survives named wildcard expansion", [
+        ["[$ARGUMENTS]", '"  leading" "trailing  "', "[  leading trailing  ]"],
+      ]],
+      ["[#20694] argument text resembling part of a placeholder stays literal", [
+        ["Prefix $ARGUMENTS suffix", "ARGUMENTS", "Prefix ARGUMENTS suffix"],
+      ]],
+      ["[#20695] unrecognized dollar patterns remain literal", [["$A $$ $ $ARGS", "a", "$A $$ $ $ARGS"]]],
+      ["[#20696] the named wildcard is case sensitive", [["$arguments $Arguments $ARGUMENTS", "a b", "$arguments $Arguments a b"]]],
+      ["[#20700] multi-digit placeholders select arguments beyond nine", [
+        ["$10 $12 $15", Array.from({ length: 15 }, (_, i) => `val${i}`).join(" "), "val9 val11 val14"],
+      ]],
+      ["[#20701] a backslash before a dollar placeholder is preserved", [[String.raw`Price: \$100`, "", "Price: \\"]]],
+      ["[#20705] positional fallback fills a missing argument", [['List exactly ${1:-7} next steps', "", "List exactly 7 next steps"]]],
+      ["[#20707] a supplied positional argument replaces the fallback", [['List exactly ${1:-7} next steps', "3", "List exactly 3 next steps"]]],
+      ["[#20708] an explicitly empty positional argument uses its fallback", [['Mode: ${1:-brief}', '""', "Mode: brief"]]],
+      ["[#20709] positional defaults apply independently", [
+        ['${1:-7} ${2:-brief}', "", "7 brief"], ['${1:-7} ${2:-brief}', "3", "3 brief"],
+        ['${1:-7} ${2:-brief}', "3 verbose", "3 verbose"],
+      ]],
+      ["[#20710] a supplied defaultable argument is expanded only once", [
+        ['${1:-7}', "$ARGUMENTS", "$ARGUMENTS"], ['${1:-7}', "$1", "$1"],
+      ]],
+      ["[#20712] positional fallback text can contain spaces", [['${1:-seven steps}', "", "seven steps"]]],
+      ["[#20713] positional fallback works beyond the last supplied argument", [['${3:-fallback}', "a b", "fallback"]]],
+      ["[#20714] positional defaults coexist with ordinary and wildcard placeholders", [['$1 ${2:-x} $ARGUMENTS', "a", "a x a"]]],
+      ["[#20716] slices honor their requested start and length", [
+        ['${@:2:2}', "a b c d", "b c"], ['${@:1:1}', "a b c", "a"],
+        ['${@:3:1}', "a b c d", "c"], ['${@:2:3}', "a b c d e", "b c d"],
+      ]],
+      ["[#20717] out-of-range slices expand to empty", [
+        ['[${@:99}]', "a b", "[]"], ['[${@:5}]', "a b", "[]"], ['[${@:10:5}]', "a b", "[]"],
+      ]],
+      ["[#20719] a slice ends at the last argument even if the length is larger", [
+        ['${@:2:99}', "a b c", "b c"], ['${@:1:10}', "a b", "a b"],
+      ]],
+      ["[#20720] slices and short wildcards expand independently", [
+        ['${@:2} vs $@', "a b c", "b c vs a b c"], ['First: ${@:1:1}, All: $@', "x y z", "First: x, All: x y z"],
+      ]],
+      ["[#20723] a zero slice start includes all arguments", [['${@:0}', "a b c", "a b c"]]],
+      ["[#20732] a slice can abut literal text on both sides", [['prefix${@:2}suffix', "a b c", "prefixb csuffix"]]],
+      ["[#20737] mixed quote styles preserve individual arguments", [
+        ["[$1][$2][$3]", `"double" 'single' "double again"`, "[double][single][double again]"],
+      ]],
+      ["[#20742] special characters survive parsing as separate arguments", [["[$1][$2][$3]", "$100 @user #tag", "[$100][@user][#tag]"]]],
+      ["[#20744] a newline inside quotes remains inside the argument", [['[$1][$2]', '"line1\nline2" second', "[line1\nline2][second]"]]],
+      ["[#20756] the documented component template expands quoted features", [
+        ["Create a React component named $1 with features: $ARGUMENTS", 'Button "onClick handler" "disabled support"',
+          "Create a React component named Button with features: Button onClick handler disabled support"],
+      ]],
+    ] as const) {
+      await isolated(title, async ie => {
+        const path = join(ie.agentDir, "prompts", "batch-ten.md");
+        for (const [body, args, expected] of cases) {
+          writeText(path, body);
+          const prompt = args ? `/batch-ten ${args}` : "/batch-ten";
+          const { req } = await runMitoPrompt(bin, ie, server, [], prompt);
+          deepStrictEqual(allUserText(req), expected);
+        }
+      });
+    }
+
+    for (const [title, files, entries, expected] of [
+      ["[#19584] direct JavaScript extensions are discovered", ["foo.js"], undefined, ["foo.js"]],
+      ["[#19585] an index.ts file makes its immediate directory discoverable", ["my-extension/index.ts"], undefined, ["my-extension/index.ts"]],
+      ["[#19587] discovery prefers index.ts over index.js in the same directory",
+        ["my-extension/index.ts", "my-extension/index.js"], undefined, ["my-extension/index.ts"]],
+      ["[#19588] a package manifest can select an extension below its src directory",
+        ["my-package/src/entry.ts"], ["./src/entry.ts"], ["my-package/src/entry.ts"]],
+      ["[#19590] discovery loads both entries declared in one package manifest",
+        ["my-package/ext1.ts", "my-package/ext2.ts"], ["./ext1.ts", "./ext2.ts"], ["my-package/ext1.ts", "my-package/ext2.ts"]],
+      ["[#19593] a directory containing only helper modules contributes no extensions",
+        ["helpers/helper.ts", "helpers/utils.ts"], undefined, []],
+      ["[#19594] discovery does not descend two levels to find an index",
+        ["container/nested/index.ts"], undefined, []],
+    ] as const) {
+      await isolated(title, async ie => {
+        const root = join(ie.agentDir, "extensions");
+        const paths = files.map(file => join(root, file));
+        for (const [index, path] of paths.entries()) {
+          writeText(path, makeExtToolCode(`entry_${index}`, path,
+            `pi.registerCommand("entry-${index}", { description: "Discovery probe", handler() {} });`));
+        }
+        if (entries) {
+          writeText(join(root, "my-package", "package.json"), JSON.stringify({
+            name: "my-package", pi: { extensions: entries },
+          }));
+        }
+        const commands = await batchNineCommands(ie);
+        deepStrictEqual(commands.filter(command => command.name.startsWith("entry-"))
+          .map(command => command.path).sort(), expected.map(file => join(root, file)).sort());
+        const { req, res } = await runMitoPrompt(bin, ie, server, [], "Check discovered entries");
+        deepStrictEqual(toolNames(req).filter(name => name.startsWith("entry_")).sort(),
+          expected.map(file => `entry_${paths.indexOf(join(root, file))}`).sort());
+        deepStrictEqual(res.stderr, "");
+      });
+    }
+
+    await isolated("[#19591] a discovery manifest takes precedence over index.ts", async ie => {
+      const pkg = join(ie.agentDir, "extensions", "my-package");
+      writeText(join(pkg, "index.ts"), makeExtToolCode("from_index", "Fallback entry"));
+      writeText(join(pkg, "custom.ts"), makeExtToolCode("from_custom", "Manifest entry",
+        'pi.registerCommand("manifest-selection", { description: "Manifest entry", handler() {} });'));
+      writeText(join(pkg, "package.json"), JSON.stringify({ name: "my-package", pi: { extensions: ["./custom.ts"] } }));
+      const commands = await batchNineCommands(ie);
+      deepStrictEqual(commands.filter(command => command.name === "manifest-selection"),
+        [{ name: "manifest-selection", description: "Manifest entry", source: "extension", path: join(pkg, "custom.ts") }]);
+      const { req, res } = await runMitoPrompt(bin, ie, server, [], "Check manifest precedence");
+      assertTools(req, ["from_custom"], ["from_index"]);
+      deepStrictEqual(res.stderr, "");
+    });
+
+    for (const [title, name, code, diagnostic] of [
+      ["[#19600] invalid extension source is reported with its path", "invalid.ts", "this is not valid javascript {{{{", "error"],
+      ["[#19604] an extension initializer failure reports the thrown error and its path", "throws.ts",
+        'export default function() { throw new Error("Init error!"); }', "Init error!"],
+    ] as const) {
+      await isolated(title, async ie => {
+        const extensions = join(ie.agentDir, "extensions");
+        const path = join(extensions, name);
+        writeText(path, code);
+        writeText(join(extensions, "working.ts"), makeExtToolCode("working_entry", "Working extension"));
+        const { req, res } = await runMitoPrompt(bin, ie, server, [], "Check extension startup errors");
+        assertTools(req, ["working_entry"]);
+        const errors = res.stderr.split("\n").filter(line => line.includes(path));
+        deepStrictEqual(errors.length, 1, res.stderr);
+        assert(errors[0].toLowerCase().includes(diagnostic.toLowerCase()), res.stderr);
+      });
+    }
+
+    await isolated("[#19659] a later tool-result patch preserves earlier content and details", async ie => {
+      const ext = join(ie.agentDir, "extensions");
+      writeText(join(ext, "a.ts"), makeExtToolCode("partial_result", "Patch target", `
+        pi.on("tool_result", () => ({
+          content: [{ type: "text", text: "first" }],
+          details: { source: "ext1" },
+        }));
+      `));
+      writeText(join(ext, "b.ts"), 'export default pi => pi.on("tool_result", () => ({ isError: true }));');
+      writeText(join(ext, "c.ts"), `
+        import { writeFileSync } from "node:fs";
+        export default pi => pi.on("tool_result", ({ content, details, isError }) => {
+          writeFileSync("tool-result.json", JSON.stringify({ content, details, isError }));
+        });
+      `);
+      const result = await runToolRound(ie, join(ext, "a.ts"), "partial_result", {});
+      deepStrictEqual(result, "first");
+      deepStrictEqual(readSettings(join(ie.cwd, "tool-result.json")), {
+        content: [{ type: "text", text: "first" }], details: { source: "ext1" }, isError: true,
+      });
+    });
+
+    for (const [title, remembered, fallback, flag, visible] of [
+      ["[#20331] package list reads a remembered approval", true, undefined, undefined, true],
+      ["[#20332] explicit denial takes precedence over remembered package-list approval", true, undefined, "--no-approve", false],
+      ["[#20340] remembered denial takes precedence over default package-list approval", false, "always", undefined, false],
+    ] as const) {
+      await isolated(title, async ie => {
+        writeText(join(ie.cwd, ".pi", "settings.json"), JSON.stringify({ packages: ["npm:@project/pkg"] }));
+        if (remembered !== undefined) writeText(join(ie.agentDir, "trust.json"), JSON.stringify({ [ie.cwd]: remembered }));
+        if (fallback) setSettings(ie, { defaultProjectTrust: fallback });
+        const args = flag ? ["list", flag] : ["list"];
+        const res = await runMito(bin, args, ie);
+        deepStrictEqual(res.exitCode, 0, res.stderr);
+        deepStrictEqual([
+          res.stdout.includes("Project packages:"),
+          res.stdout.includes("npm:@project/pkg"),
+          res.stdout.includes("No packages installed."),
+        ], [visible, visible, !visible], res.stdout);
+      });
+    }
+
+    for (const [title, project, stored] of [
+      ["[#20442] global install stores a local package relative to global settings", false, "../workspace/local-pkg"],
+      ["[#20443] project install stores a local package relative to project settings", true, "../local-pkg"],
+    ] as const) {
+      await isolated(title, async ie => {
+        const pkg = join(ie.cwd, "local-pkg");
+        writeText(join(pkg, "extensions", "index.ts"), makeExtToolCode("installed_local", "Local package"));
+        const args = project ? ["install", "-l", "./local-pkg"] : ["install", "./local-pkg"];
+        const res = await runMito(bin, args, ie);
+        deepStrictEqual(res.exitCode, 0, res.stderr);
+        const dir = project ? join(ie.cwd, ".pi") : ie.agentDir;
+        deepStrictEqual(readSettings(join(dir, "settings.json")).packages, [stored]);
+        const { req } = await runMitoPrompt(bin, ie, server, [], "Check the installed package");
+        assertTools(req, ["installed_local"]);
+      });
+    }
+
+    for (const [title, global, patterns, loaded] of [
+      ["[#20461] a global extension exclusion leaves the other entry enabled", true,
+        ["extensions", "!**/beta.ts"], ["alpha", "gamma"]],
+      ["[#20473] a package combines positive globs with an exclusion", false,
+        ["**/alpha.ts", "**/beta.ts", "!**/beta.ts"], ["alpha"]],
+      ["[#20474] a package filter accepts an exact entry path", false,
+        ["extensions/alpha.ts"], ["alpha"]],
+      ["[#20484] a top-level force-exclusion wins over force-inclusion", true,
+        ["extensions", "+extensions/alpha.ts", "-extensions/alpha.ts"], ["beta", "gamma"]],
+      ["[#20485] a package force-exclusion wins over both a glob and an exact inclusion", false,
+        ["extensions/*.ts", "+extensions/alpha.ts", "-extensions/alpha.ts"], ["beta", "gamma"]],
+    ] as const) {
+      await isolated(title, async ie => {
+        const root = global ? ie.agentDir : join(ie.root, "ext-package");
+        for (const name of ["alpha", "beta", "gamma"]) {
+          writeText(join(root, "extensions", name + ".ts"), makeExtToolCode(name + "_candidate", name));
+        }
+        setSettings(ie, global ? { extensions: patterns } : { packages: [{ source: root, extensions: patterns }] });
+        const { req } = await runMitoPrompt(bin, ie, server, [], "Check extension filters");
+        deepStrictEqual(toolNames(req).filter(name => name.endsWith("_candidate")).sort(),
+          loaded.map(name => name + "_candidate").sort());
+      });
+    }
+
+    await isolated("[#20483] a force-included prompt survives a directory-wide exclusion", async ie => {
+      for (const name of ["review", "explain", "debug"]) {
+        writeText(join(ie.agentDir, "prompts", name + ".md"), `Template for ${name}`);
+      }
+      setSettings(ie, { prompts: ["prompts", "!prompts/*.md", "+prompts/debug.md"] });
+      const commands = await batchNineCommands(ie);
+      deepStrictEqual(commands.filter(command => command.source === "prompt").map(command => command.name), ["debug"]);
+      const { req } = await runMitoPrompt(bin, ie, server, [], "/debug");
+      deepStrictEqual(allUserText(req), "Template for debug");
+    });
+
+    for (const [title, files, expected] of [
+      ["[#20386] a root Markdown file in the user skill directory is discovered",
+        [["single-file.md", "single-file", "A root markdown skill"]], ["single-file"]],
+      ["[#21252] skill discovery reaches a nested skill folder",
+        [["nested/child-skill/SKILL.md", "child-skill", "Nested skill."]], ["child-skill"]],
+      ["[#21253] a root SKILL.md stops discovery below that directory", [
+        ["root-skill-preferred/SKILL.md", "root-skill-preferred", "Root skill should win."],
+        ["root-skill-preferred/nested/SKILL.md", "nested", "Nested skill should be ignored."],
+      ], ["root-skill-preferred"]],
+      ["[#21267] multiple model-invocable skills produce separate XML entries", [
+        ["skill-one/SKILL.md", "skill-one", "First skill."], ["skill-two/SKILL.md", "skill-two", "Second skill."],
+      ], ["skill-one", "skill-two"]],
+    ] as const) {
+      await isolated(title, async ie => {
+        const skills = join(ie.agentDir, "skills");
+        for (const [file, name, description] of files) writeText(join(skills, file), skillText(name, description));
+        const { req, res } = await runMitoPrompt(bin, ie, server, [], "Check skill discovery");
+        const system = allSystemText(req);
+        const entries = system.match(/<skill>[\s\S]*?<\/skill>/g) ?? [];
+        deepStrictEqual(entries.length, expected.length);
+        for (const name of expected) {
+          const fixture = files.find(([, skill]) => skill === name);
+          assert(fixture, name);
+          assert(entries.some(entry => entry.includes(`<name>${name}</name>`) &&
+            entry.includes(`<description>${fixture[2]}</description>`) &&
+            entry.includes(`<location>${join(skills, fixture[0])}</location>`)), system);
+        }
+        deepStrictEqual(res.stderr, "");
+      });
+    }
+
+    await isolated("[#21268] a manual-only skill stays out of XML alongside a visible skill", async ie => {
+      writeText(join(ie.agentDir, "skills", "visible-skill", "SKILL.md"), skillText("visible-skill", "A visible skill."));
+      const hidden = join(ie.agentDir, "skills", "hidden-skill", "SKILL.md");
+      writeText(hidden, "---\nname: hidden-skill\ndescription: A hidden skill.\ndisable-model-invocation: true\n---\nManual.");
+      const { req } = await runMitoPrompt(bin, ie, server, [], "Check model-visible skills");
+      const system = allSystemText(req);
+      deepStrictEqual(system.match(/<name>[^<]*<\/name>/g), ["<name>visible-skill</name>"]);
+      deepStrictEqual(system.match(/<skill>/g), ["<skill>"]);
+      assert(!system.includes("hidden-skill"), system);
+      const commands = await batchNineCommands(ie);
+      deepStrictEqual(commands.filter(command => command.name === "skill:hidden-skill").map(command => command.path), [hidden]);
+    });
+
   } finally {
     try {
       await gitDaemon?.stop();
