@@ -8858,6 +8858,342 @@ async function main() {
       }),
     );
 
+    const ownerPath = "/_pi-roam/sign-in/owner/";
+    const legacyOwnerPath = "/_p4/sign-in/owner/";
+    const postOwnerLink = (port: number, path: string, body: unknown) =>
+      getLive(port, path, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    const issueOwnerLink = async (dir: string) =>
+      JSON.parse(await unixExchange(join(dir, "server.sock"), { kind: "owner-link" })) as {
+        token: string;
+        value: string;
+        expiresAt: number;
+        linkId: string;
+      };
+
+    await run("[#5956] An owner link is served at the daemon origin and issues a cookie-free sign-in once", () =>
+      withLiveDaemon(async ({ port }, { dir }) => {
+        const { token, value: url } = await issueOwnerLink(dir);
+        deepEqual(url, `http://127.0.0.1:${port}${ownerPath}#${token}`);
+        const page = await getLive(port, ownerPath);
+        deepEqual(page.status, 200);
+        const html = await page.text();
+        assert(html.includes("location.hash.slice(1)") && html.includes("fetch(location.pathname"), "page did not post its fragment");
+        const reply = await postOwnerLink(port, ownerPath, { token });
+        deepEqual(reply.status, 200);
+        deepEqual(reply.headers.get("set-cookie"), null);
+        const signed = await reply.json() as { token: string; person: string };
+        const state = await getLive(port, "/_pi-roam/signed-in", { headers: { authorization: `Bearer ${signed.token}` } });
+        deepEqual(state.status, 200);
+        const who = await state.json() as { person: string; provider: string };
+        deepEqual([who.person, who.provider], ["owner", "owner"]);
+        deepEqual(who.person, signed.person);
+        deepEqual((await postOwnerLink(port, ownerPath, { token })).status, 403);
+      }),
+    );
+
+    await run("[#5957] The legacy owner page redeems the same single-use link as the current route", () =>
+      withLiveDaemon(async ({ port }, { dir }) => {
+        const { token } = await issueOwnerLink(dir);
+        const page = await getLive(port, legacyOwnerPath);
+        deepEqual(page.status, 200);
+        assert((await page.text()).includes("fetch(location.pathname"), "legacy page did not post to its own path");
+        deepEqual((await postOwnerLink(port, legacyOwnerPath, { token })).status, 200);
+        deepEqual((await postOwnerLink(port, ownerPath, { token })).status, 403);
+      }),
+    );
+
+    await run("[#5958] Owner links expire after ten minutes and a new link replaces the previous one", () =>
+      withLiveDaemon(async ({ port }, { dir }) => {
+        const first = await issueOwnerLink(dir);
+        const start = Date.now();
+        const next = await issueOwnerLink(dir);
+        assert(next.expiresAt >= start + 600_000 && next.expiresAt <= Date.now() + 600_000, "unexpected owner link lifetime");
+        deepEqual((await postOwnerLink(port, ownerPath, { token: first.token })).status, 403);
+
+        // Move the new link's deadline into the past without waiting ten minutes.
+        const db = new Database(join(dir, "server", "store.sqlite"));
+        try {
+          db.run("PRAGMA busy_timeout = 5000");
+          deepEqual(db.run("UPDATE roam_sign_in_links SET expires_at = ? WHERE link_id = ?", Date.now() - 1000, next.linkId).changes, 1);
+        } finally {
+          db.close();
+        }
+        deepEqual((await postOwnerLink(port, ownerPath, { token: next.token })).status, 403);
+        const fresh = await issueOwnerLink(dir);
+        deepEqual((await postOwnerLink(port, ownerPath, { token: fresh.token })).status, 200);
+      }),
+    );
+
+    await run("[#5959] Wrong or missing owner tokens are refused while the issued link remains usable", () =>
+      withLiveDaemon(async ({ port }, { dir }) => {
+        const { token } = await issueOwnerLink(dir);
+        for (const body of [{ token: "wrong" }, { nothing: true }, null]) {
+          const reply = await postOwnerLink(port, ownerPath, body);
+          deepEqual(reply.status, 403);
+          deepEqual(reply.headers.get("set-cookie"), null);
+        }
+        deepEqual((await postOwnerLink(port, ownerPath, { token })).status, 200);
+      }),
+    );
+
+    await run("[#6018] The legacy sign-out route ends a live browser sign-in", () =>
+      withLiveDaemon(async ({ port }, { dir }) => {
+        const token = await liveBrowserToken(port, dir);
+        const headers = { authorization: `Bearer ${token}` };
+        const peer = await ChordWsClient.connect(port, token);
+        try {
+          await peer.hello();
+          deepEqual((await getLive(port, "/_p4/sign-out", { method: "POST", headers })).status, 204);
+          await waitWithDeadline(peer.closePromise, "signed-out browser to close");
+          deepEqual((await getLive(port, "/_pi-roam/signed-in", { headers })).status, 401);
+        } finally {
+          peer.close();
+        }
+      }),
+    );
+
+    await run("[#5953] Two browser sign-ins for one person see the same list of devices", () =>
+      withLiveDaemon(async ({ port }, { dir }) => {
+        const tokens = [await liveBrowserToken(port, dir), await liveBrowserToken(port, dir)];
+        const expected = tokens.map(token => token.split(".")[0]).sort();
+        assert(expected[0] !== expected[1], "expected distinct sign-ins");
+        for (const token of tokens) {
+          const peer = await ChordWsClient.connect(port, token);
+          try {
+            await peer.hello();
+            const held = await peer.hold("pi.sign-in.mine");
+            const { rows } = peer.getMember<{ rows: { signIn: string; kind: string }[] }>(held.holdId, 0);
+            deepEqual(rows.filter(row => row.kind === "browser").map(row => row.signIn).sort(), expected);
+          } finally {
+            peer.close();
+          }
+        }
+      }),
+    );
+
+    async function makeInstructions(peer: ChordWsClient, workspace: number, name: string, input: { text?: string }) {
+      const { thing } = JSON.parse((await peer.call(workspace, 1, { kind: "pi.prompt.instructions", name, input }))!) as { thing: string };
+      const hold = await peer.hold("pi.prompt.instructions", { thing });
+      return { thing, hold };
+    }
+
+    await run("[#3949] Instructions start with their supplied text or empty text", () =>
+      withPromptProject(async ({ peer, params }) => {
+        const root = await peer.hold("pi.things.workspace", { workspace: "home" });
+        const project = await peer.hold("pi.things.workspace", { workspace: params.workspace });
+        const rules = await makeInstructions(peer, root.holdId, "Rules", { text: "Use pnpm." });
+        const bare = await makeInstructions(peer, project.holdId, "Empty", {});
+        deepEqual(peer.getMember(rules.hold.holdId, 1), "Use pnpm.");
+        deepEqual(peer.getMember(bare.hold.holdId, 1), "");
+      }),
+    );
+
+    await run("[#3951] Removing instructions withdraws that text and keeps another thing's text", () =>
+      withPromptProject(async ({ peer, params, dir }) => {
+        const root = await peer.hold("pi.things.workspace", { workspace: "home" });
+        const project = await peer.hold("pi.things.workspace", { workspace: params.workspace });
+        const removed = await makeInstructions(peer, root.holdId, "Remove", { text: "Delete this rule." });
+        const kept = await makeInstructions(peer, project.holdId, "Keep", { text: "Keep this rule." });
+        deepEqual(peer.getMember(removed.hold.holdId, 1), "Delete this rule.");
+        await peer.call(root.holdId, 3, { thing: removed.thing });
+        const missing = await peer.holdRaw("pi.prompt.instructions", 1, CONTRACTS["pi.prompt.instructions"].fp, { thing: removed.thing });
+        deepEqual(missing.frame.kind, "failed");
+        const fresh = await peer.hold("pi.prompt.instructions", { thing: kept.thing });
+        deepEqual(peer.getMember(fresh.holdId, 1), "Keep this rule.");
+        const db = new Database(join(dir, "server", "store.sqlite"), { readonly: true });
+        try {
+          const stored = db.query("SELECT text FROM roam_prompt_instructions WHERE thing = ?");
+          deepEqual(stored.get(removed.thing), null);
+          deepEqual(stored.get(kept.thing), { text: "Keep this rule." });
+        } finally {
+          db.close();
+        }
+      }),
+    );
+
+    await run("[#3959] Saved instructions retain their full text after a daemon restart", () =>
+      withLiveDaemon(async ({ port }, { dir, restart }) => {
+        const token = await liveBrowserToken(port, dir);
+        const first = await ChordWsClient.connect(port, token);
+        let thing: string;
+        const saved = "Run the tests.\nRecord the result.";
+        try {
+          await first.hello();
+          const { holdId } = await first.hold("pi.things.workspace", { workspace: "home" });
+          const created = await makeInstructions(first, holdId, "Checklist", { text: "Draft." });
+          thing = created.thing;
+          await first.call(created.hold.holdId, 0, { text: saved });
+          await first.waitForMember(created.hold.holdId, 1, value => value === saved);
+        } finally {
+          first.close();
+        }
+        const next = await restart();
+        const second = await ChordWsClient.connect(next.port, await liveBrowserToken(next.port, dir));
+        try {
+          await second.hello();
+          const hold = await second.hold("pi.prompt.instructions", { thing });
+          deepEqual(second.getMember(hold.holdId, 1), saved);
+        } finally {
+          second.close();
+        }
+      }),
+    );
+
+    function assertStoredInstructions(dir: string, thing: string, expected: string) {
+      const db = new Database(join(dir, "server", "store.sqlite"), { readonly: true });
+      try {
+        const stored = db.query<{ text: string }, [string]>("SELECT text FROM roam_prompt_instructions WHERE thing = ?");
+        assert(stored.get(thing)?.text === expected, `SQLite did not store the full ${expected.length}-character instructions for ${thing}`);
+      } finally {
+        db.close();
+      }
+    }
+
+    await run("[#3960] Saving instructions updates a second link and the live agent", () =>
+      withParityModel(async ({ peer, home, connect, dir }, model) => {
+        const { session, chat } = await openParitySession(peer, home);
+        const { holdId } = await peer.hold("pi.things.workspace", { workspace: session });
+        const { thing, hold } = await makeInstructions(peer, holdId, "Review", { text: "Old rules." });
+        const updated = "Run the tests first.";
+        const reader = await connect();
+        try {
+          await reader.hello();
+          const watching = await reader.hold("pi.prompt.instructions", { thing });
+          deepEqual(reader.getMember(watching.holdId, 1), "Old rules.");
+          await peer.call(hold.holdId, 0, { text: updated });
+          await reader.waitForMember(watching.holdId, 1, value => value === updated);
+          assertStoredInstructions(dir, thing, updated);
+          model.enqueue({ text: "I read the rules." });
+          await peer.call(chat.holdId, 2, { parts: ["Read the rules."], to: "agent" });
+          await peer.waitForMember<ChatView>(chat.holdId, 1, view => JSON.stringify(view.entries).includes("I read the rules."));
+          const system = model.requests[0]?.messages.filter(message => message.role === "system" || message.role === "developer");
+          const prompt = JSON.stringify(system ?? []);
+          assert(prompt.includes(updated) && !prompt.includes("Old rules."), "the agent did not receive the saved instructions");
+        } finally {
+          reader.close();
+        }
+      }),
+    );
+
+    await run("[#3961] Instructions accept and update 100,000 characters end to end", () =>
+      withPromptProject(async ({ peer, params, dir }) => {
+        const { holdId } = await peer.hold("pi.things.workspace", { workspace: params.workspace });
+        const text = "x".repeat(100_000);
+        const { thing, hold } = await makeInstructions(peer, holdId, "Long instructions", { text });
+        deepEqual(peer.getMember(hold.holdId, 1), text);
+        assertStoredInstructions(dir, thing, text);
+        await peer.call(hold.holdId, 0, { text: text + "y" });
+        await peer.waitForMember(hold.holdId, 1, value => value === text + "y");
+        assertStoredInstructions(dir, thing, text + "y");
+      }),
+    );
+
+    await run("[#4124] Template discovery with no prompts directories succeeds with an empty list", () =>
+      withPromptProject(async fixture => deepEqual(await promptTemplates(fixture), [])),
+    );
+
+    await run("[#4128] Adding a template publishes it on the existing list hold", () =>
+      withPromptProject(async ({ peer, params, work }) => {
+        const { holdId } = await peer.hold("pi.prompt.templates-list", params);
+        deepEqual(peer.getMember(holdId, 0), { kind: "found", templates: [] });
+        const path = putSkillFixture(join(work, ".pi/prompts/review.md"), "Review the changes.\n");
+        const result = await peer.waitForMember<FoundTemplates>(holdId, 0, value => value.templates?.length === 1);
+        deepEqual(result.templates, [{ name: "review", path, source: "project", description: "Review the changes." }]);
+      }),
+    );
+
+    await run("[#4129] Editing a template refreshes its description on the existing hold", () =>
+      withPromptProject(async ({ peer, params, work }) => {
+        const path = putSkillFixture(join(work, ".pi/prompts/review.md"), "Old description.\n");
+        const { holdId } = await peer.hold("pi.prompt.templates-list", params);
+        deepEqual(peer.getMember<FoundTemplates>(holdId, 0).templates[0]?.description, "Old description.");
+        writeFileSync(path, "New description.\n");
+        const result = await peer.waitForMember<FoundTemplates>(holdId, 0, value => value.templates?.[0]?.description === "New description.");
+        deepEqual(result.templates, [{ name: "review", path, source: "project", description: "New description." }]);
+      }),
+    );
+
+    await run("[#4130] Deleting a template removes it from the existing list hold", () =>
+      withPromptProject(async ({ peer, params, work }) => {
+        const path = putSkillFixture(join(work, ".pi/prompts/review.md"), "Review the patch.");
+        const { holdId } = await peer.hold("pi.prompt.templates-list", params);
+        deepEqual(peer.getMember<FoundTemplates>(holdId, 0).templates.map(template => template.path), [path]);
+        rmSync(path);
+        const result = await peer.waitForMember<FoundTemplates>(holdId, 0, value => value.templates?.length === 0);
+        deepEqual(result, { kind: "found", templates: [] });
+      }),
+    );
+
+    await run("[#4131] A template list rooted at machine home omits the project's templates", () =>
+      withPromptProject(async ({ peer, params, home, work }) => {
+        putSkillFixture(join(work, ".pi/prompts/review.md"), "Review a patch.");
+        const path = putSkillFixture(join(home, ".config/pi/prompts/commit.md"), "Write a commit.");
+        const { holdId } = await peer.hold("pi.prompt.templates-list", { ...params, folder: "" });
+        deepEqual(peer.getMember(holdId, 0), {
+          kind: "found",
+          templates: [{ name: "commit", path, source: "user", description: "Write a commit." }],
+        });
+      }),
+    );
+
+    await run("[#3968] Explicit false and omitted invocation flags both allow model invocation", () =>
+      withPromptProject(async fixture => {
+        const path = putSkillFixture(join(fixture.work, ".pi/skills/review/SKILL.md"),
+          "---\nname: review\ndescription: Review patches.\ndisable-model-invocation: false\n---\n");
+        const commit = putListedSkill(fixture.work, ".pi/skills/commit/SKILL.md", "Write commits.");
+        deepEqual((await listedSkills(fixture)).skills, [
+          { name: "commit", description: "Write commits.", path: commit, source: "project", disableModelInvocation: false },
+          { name: "review", description: "Review patches.", path, source: "project", disableModelInvocation: false },
+        ]);
+      }),
+    );
+
+    await run("[#3969] A whitespace-only skill description is treated as missing", () =>
+      withPromptProject(async fixture => {
+        const blank = putSkillFixture(join(fixture.work, ".pi/skills/blank/SKILL.md"),
+          "---\nname: blank\ndescription: '   '\n---\nBody.\n");
+        const empty = putSkillFixture(join(fixture.work, ".pi/skills/empty/SKILL.md"),
+          "---\nname: empty\ndescription:\n---\nBody.\n");
+        const found = await listedSkills(fixture);
+        deepEqual(found.skills, []);
+        deepEqual(found.skipped.map(skill => skill.path), [blank, empty]);
+      }),
+    );
+
+    await run("[#3971] Unknown skill frontmatter keys leave the recognized fields intact", () =>
+      withPromptProject(async fixture => {
+        const path = putSkillFixture(join(fixture.work, ".pi/skills/review/SKILL.md"),
+          "---\nlicense: MIT\nmetadata:\n  name: nested\n  description: Ignore this.\ndescription: Review patches.\n---\n");
+        deepEqual((await listedSkills(fixture)).skills, [
+          { name: "review", description: "Review patches.", path, source: "project", disableModelInvocation: false },
+        ]);
+      }),
+    );
+
+    await run("[#4003] A linked skill updates when its target changes and a directory loop is ignored", () =>
+      withSkillRepo(async ({ root, work, peer, params }) => {
+        const target = putListedSkill(root, "elsewhere/review/SKILL.md", "Old review.");
+        const skills = join(work, ".pi/skills");
+        mkdirSync(skills, { recursive: true });
+        chmodSync(dirname(skills), 0o755);
+        chmodSync(skills, 0o755);
+        symlinkSync(dirname(target), join(skills, "review"));
+        symlinkSync(dirname(skills), join(skills, "loop"));
+        const { holdId } = await peer.hold("pi.prompt.skills-list", params);
+        const descriptions = (found: { skills: ListedSkill[] }) =>
+          found.skills.map(({ name, description }) => [name, description]);
+        deepEqual(descriptions(peer.getMember(holdId, 0)), [["review", "Old review."]]);
+        writeFileSync(target, "---\ndescription: New review.\n---\nReview it.\n");
+        const result = await peer.waitForMember<{ skills: ListedSkill[] }>(holdId, 0,
+          value => value.skills?.[0]?.description === "New review.");
+        deepEqual(descriptions(result), [["review", "New review."]]);
+      }),
+    );
+
     await run("71. POST /_pi-roam/sign-out revokes token (204) & closes active WS", async () => {
       const so = await fetch(`http://127.0.0.1:${daemon!.port}/_pi-roam/sign-out`, {
         method: "POST",
