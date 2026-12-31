@@ -814,6 +814,88 @@ async function runToolCalls(
   return { code, stdout, stderr, toolTextById, toolMessages, allMessages: lastMsgs, jsonEvents };
 }
 
+
+async function runRpcAbortToolScenario(
+  bin: string,
+  env: IsolatedEnv,
+  mock: ReturnType<typeof createMockOpenAIServer>,
+  toolCall: ToolCallSpec,
+  afterStartDelayMs: number,
+): Promise<{ toolEnd: Record<string, unknown>; text: string; abortMs: number }> {
+  mock.reset();
+  mock.setTurns([{ toolCalls: [toolCall] }, { text: "AFTER_ABORT" }]);
+  const proc = Bun.spawn(
+    [bin, "--provider", "local", "--model", "mock-model", "--tools", "all", "--no-session", "--mode", "rpc"],
+    { cwd: env.cwd, env: env.env, stdin: "pipe", stdout: "pipe", stderr: "pipe" },
+  );
+  const lines: string[] = [];
+  let readDone = false;
+  const readerPromise = (async () => {
+    const reader = proc.stdout.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let idx: number;
+      while ((idx = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (line) lines.push(line);
+      }
+    }
+    readDone = true;
+  })();
+  try {
+    proc.stdin.write(JSON.stringify({ id: "p1", type: "prompt", message: "run-abort-tool" }) + "\n");
+    const startDeadline = performance.now() + 8000;
+    let sawStart = false;
+    while (performance.now() < startDeadline) {
+      sawStart = lines.some(
+        (l) => l.includes('"type":"tool_execution_start"') && l.includes(`"toolCallId":"${toolCall.id}"`),
+      );
+      if (sawStart) break;
+      await new Promise((res) => setTimeout(res, 2));
+    }
+    assert(sawStart, `tool_execution_start for ${toolCall.name} never arrived (${lines.length} lines)`);
+    if (afterStartDelayMs > 0) {
+      await new Promise((res) => setTimeout(res, afterStartDelayMs));
+    }
+    const tAbort = performance.now();
+    proc.stdin.write(JSON.stringify({ id: "ab1", type: "abort" }) + "\n");
+    const endDeadline = performance.now() + 8000;
+    while (performance.now() < endDeadline) {
+      if (lines.some((l) => l.includes('"type":"agent_end"'))) break;
+      await new Promise((res) => setTimeout(res, 15));
+    }
+    const abortMs = Math.round(performance.now() - tAbort);
+    proc.stdin.end();
+    await Promise.race([readerPromise, new Promise((res) => setTimeout(res, 3000))]);
+    const events = lines.map((l) => {
+      try {
+        return JSON.parse(l) as Record<string, unknown>;
+      } catch {
+        return {};
+      }
+    });
+    const toolEnd = events.find((ev) => ev.type === "tool_execution_end" && ev.toolCallId === toolCall.id);
+    assert(toolEnd, `missing tool_execution_end for ${toolCall.id} (${lines.length} lines)`);
+    const resObj = toolEnd.result as Record<string, unknown> | undefined;
+    const text = extractMessageText(resObj?.content);
+    return { toolEnd, text, abortMs };
+  } finally {
+    try {
+      proc.kill("SIGKILL");
+    } catch {
+      // already gone
+    }
+    if (!readDone) {
+      await Promise.race([proc.exited, new Promise((res) => setTimeout(res, 500))]);
+    }
+  }
+}
+
 function extractMessageText(content: unknown): string {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
@@ -3133,6 +3215,473 @@ async function main() {
       assert(countImageBlocks(r.allMessages) === 0, "corrupt VP8X-only WebP / empty-subblock GIF emitted image block on wire");
       return "VP8X-only WebP and zero-data-subblock GIF rejected";
     });
+
+    // =========================================================================
+    // PARITY P3: LIVE TOOL EDGE CASES + LIVE ABORT WIRING (24 scenarios)
+    // =========================================================================
+
+    await runScenario("read.negative_fractional_ranges", async (env) => {
+      writeFileSync(join(env.cwd, "four.txt"), "one\ntwo\nthree\nfour", "utf8");
+      const r = await runToolCalls(bin, env, mock, [
+        { id: "r_neg_lim", name: "read", args: { path: "four.txt", limit: -1 } },
+        { id: "r_frac_off", name: "read", args: { path: "four.txt", offset: 2.5, limit: 1 } },
+        { id: "r_frac_lim", name: "read", args: { path: "four.txt", offset: 1, limit: 1.5 } },
+        { id: "r_neg_off", name: "read", args: { path: "four.txt", offset: -2, limit: 2 } },
+      ]);
+      assert(
+        r.toolTextById.get("r_neg_lim") === "one\ntwo\nthree\n\n[5 more lines in file. Use offset=0 to continue.]",
+        `limit -1 mismatch: ${JSON.stringify(r.toolTextById.get("r_neg_lim"))}`,
+      );
+      assert(
+        r.toolTextById.get("r_frac_off") === "two\n\n[1.5 more lines in file. Use offset=3.5 to continue.]",
+        `offset 2.5 mismatch: ${JSON.stringify(r.toolTextById.get("r_frac_off"))}`,
+      );
+      assert(
+        r.toolTextById.get("r_frac_lim") === "one\n\n[2.5 more lines in file. Use offset=2.5 to continue.]",
+        `limit 1.5 mismatch: ${JSON.stringify(r.toolTextById.get("r_frac_lim"))}`,
+      );
+      assert(
+        r.toolTextById.get("r_neg_off") === "one\ntwo\n\n[2 more lines in file. Use offset=3 to continue.]",
+        `offset -2 mismatch: ${JSON.stringify(r.toolTextById.get("r_neg_off"))}`,
+      );
+      return "negative limit/offset and fractional offset/limit match JS slice reference";
+    });
+
+    await runScenario("read.negative_sub_one_limit_empty_selection", async (env) => {
+      writeFileSync(join(env.cwd, "four.txt"), "one\ntwo\nthree\nfour", "utf8");
+      const r = await runToolCalls(bin, env, mock, [
+        { id: "r_neg_half", name: "read", args: { path: "four.txt", offset: 1, limit: -0.5 } },
+        { id: "r_neg_off_half", name: "read", args: { path: "four.txt", offset: 2, limit: -1.5 } },
+        { id: "r_huge_off", name: "read", args: { path: "four.txt", offset: 1e30 } },
+      ]);
+      assert(
+        r.toolTextById.get("r_neg_half") === "\n\n[4.5 more lines in file. Use offset=0.5 to continue.]",
+        `offset=1 limit=-0.5 must select zero lines: ${JSON.stringify(r.toolTextById.get("r_neg_half"))}`,
+      );
+      assert(
+        r.toolTextById.get("r_neg_off_half") === "\n\n[4.5 more lines in file. Use offset=0.5 to continue.]",
+        `offset=2 limit=-1.5 must select zero lines: ${JSON.stringify(r.toolTextById.get("r_neg_off_half"))}`,
+      );
+      const huge = r.toolTextById.get("r_huge_off") ?? "";
+      assert(huge.includes("is beyond end of file (4 lines total)"), `huge offset must fail cleanly: ${JSON.stringify(huge)}`);
+      return "sub-one negative limits select no lines (JS slice truncation toward zero) and huge offsets fail cleanly";
+    });
+
+    await runScenario("read.empty_file_limit_fractional", async (env) => {
+      writeFileSync(join(env.cwd, "empty.txt"), "", "utf8");
+      const r = await runToolCalls(bin, env, mock, [
+        { id: "r_e1", name: "read", args: { path: "empty.txt", offset: 1 } },
+        { id: "r_e2", name: "read", args: { path: "empty.txt", offset: 2 } },
+        { id: "r_e0", name: "read", args: { path: "empty.txt", limit: 0 } },
+        { id: "r_e15", name: "read", args: { path: "empty.txt", offset: 1.5 } },
+      ]);
+      const e1 = r.toolTextById.get("r_e1") ?? "";
+      assert(e1 === "" || e1 === "(no tool output)", `empty offset1 mismatch: ${JSON.stringify(e1)}`);
+      assert(
+        (r.toolTextById.get("r_e2") ?? "").includes("Offset 2 is beyond end of file (1 lines total)"),
+        `empty offset2 mismatch: ${JSON.stringify(r.toolTextById.get("r_e2"))}`,
+      );
+      assert(
+        r.toolTextById.get("r_e0") === "\n\n[1 more lines in file. Use offset=1 to continue.]",
+        `empty limit0 mismatch: ${JSON.stringify(r.toolTextById.get("r_e0"))}`,
+      );
+      const e15 = r.toolTextById.get("r_e15") ?? "";
+      assert(e15 === "" || e15 === "(no tool output)", `empty offset1.5 mismatch: ${JSON.stringify(e15)}`);
+      return "empty file offset/limit matches split(\"\\n\") reference";
+    });
+
+    await runScenario("read.crlf_bom_chunk_offset_boundary", async (env) => {
+      const lines: string[] = [];
+      for (let i = 1; i <= 2500; i++) lines.push(`L${i}:${"é".repeat(30)}`);
+      const content = `\uFEFF${lines.join("\r\n")}`;
+      writeFileSync(join(env.cwd, "big.txt"), content, "utf8");
+      assert(Buffer.byteLength(content, "utf8") > 128 * 1024, "fixture must exceed two 64KB chunks");
+      const r = await runToolCalls(bin, env, mock, [
+        { id: "r_b1", name: "read", args: { path: "big.txt", offset: 1, limit: 1 } },
+        { id: "r_b2", name: "read", args: { path: "big.txt", offset: 1799, limit: 2 } },
+        { id: "r_b3", name: "read", args: { path: "big.txt", offset: 2500, limit: 1 } },
+      ]);
+      assert(
+        r.toolTextById.get("r_b1") ===
+          `\uFEFFL1:${"é".repeat(30)}\r\n\n[2499 more lines in file. Use offset=2 to continue.]`,
+        `BOM line mismatch: ${JSON.stringify(r.toolTextById.get("r_b1"))}`,
+      );
+      assert(
+        r.toolTextById.get("r_b2") ===
+          `L1799:${"é".repeat(30)}\r\nL1800:${"é".repeat(30)}\r\n\n[700 more lines in file. Use offset=1801 to continue.]`,
+        `chunk boundary mismatch: ${JSON.stringify(r.toolTextById.get("r_b2"))}`,
+      );
+      assert(
+        r.toolTextById.get("r_b3") === `L2500:${"é".repeat(30)}`,
+        `last line mismatch: ${JSON.stringify(r.toolTextById.get("r_b3"))}`,
+      );
+      return "BOM + CRLF + multibyte offsets across 64KB chunk boundary exact";
+    });
+
+    await runScenario("write.parent_component_is_file_error", async (env) => {
+      writeFileSync(join(env.cwd, "blocker"), "keep-me\n", "utf8");
+      const r = await runToolCalls(bin, env, mock, [
+        { id: "w_pf", name: "write", args: { path: "blocker/child.txt", content: "nope" } },
+      ]);
+      const out = r.toolTextById.get("w_pf") ?? "";
+      assert(out.includes("Failed to create parent directory") || out.includes("ENOTDIR"), `expected parent dir failure: ${out}`);
+      assert(readFileSync(join(env.cwd, "blocker"), "utf8") === "keep-me\n", "blocker file was modified");
+      assert(!existsSync(join(env.cwd, "blocker", "child.txt")), "child file unexpectedly created");
+      return "regular-file parent component rejected cleanly";
+    });
+
+    await runScenario("write.overwrite_preserves_mode", async (env) => {
+      const p = join(env.cwd, "mode.txt");
+      writeFileSync(p, "old\n", "utf8");
+      chmodSync(p, 0o640);
+      const r = await runToolCalls(bin, env, mock, [
+        { id: "w_mode", name: "write", args: { path: "mode.txt", content: "new-content\n" } },
+      ]);
+      assert((r.toolTextById.get("w_mode") ?? "").includes("Successfully wrote"), "write failed");
+      assert(readFileSync(p, "utf8") === "new-content\n", "content mismatch");
+      assert((lstatSync(p).mode & 0o777) === 0o640, `file mode changed: ${(lstatSync(p).mode & 0o777).toString(8)}`);
+      return "overwriting existing file preserves 0640 mode";
+    });
+
+    await runScenario("write.unicode_path_and_content", async (env) => {
+      const rel = "dir/会議\u3000ノート.txt";
+      const content = "\uFEFFcafé 🚀 日本語\r\nline 2\n";
+      const r = await runToolCalls(bin, env, mock, [
+        { id: "w_u", name: "write", args: { path: rel, content } },
+      ]);
+      assert((r.toolTextById.get("w_u") ?? "").includes(`Successfully wrote to ${rel}`), `unicode write msg: ${r.toolTextById.get("w_u")}`);
+      assert(readFileSync(join(env.cwd, rel)).equals(Buffer.from(content, "utf8")), "unicode path/content bytes mismatch");
+      return "U+3000 path + BOM/emoji/CRLF content exact bytes";
+    });
+
+    await runScenario("edit.crlf_multi_hunk_patch_details", async (env) => {
+      const p = join(env.cwd, "win.txt");
+      const lines = Array.from({ length: 40 }, (_, i) => `line-${String(i + 1).padStart(2, "0")}`);
+      lines[1] = "alpha";
+      lines[34] = "omega";
+      const orig = `\uFEFF${lines.join("\r\n")}\r\n`;
+      writeFileSync(p, orig, "utf8");
+      const r = await runToolCalls(
+        bin,
+        env,
+        mock,
+        [
+          {
+            id: "e_crlf_hunks",
+            name: "edit",
+            args: {
+              path: "win.txt",
+              edits: [
+                { oldText: "omega", newText: "OMEGA" },
+                { oldText: "alpha", newText: "ALPHA" },
+              ],
+            },
+          },
+        ],
+        { mode: "json" },
+      );
+      assert((r.toolTextById.get("e_crlf_hunks") ?? "").includes("Successfully replaced 2 block(s)"), "CRLF multi-hunk edit failed");
+      const bytes = readFileSync(p);
+      assert(bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf, "BOM lost");
+      const text = bytes.toString("utf8");
+      assert(text.includes("\uFEFFline-01\r\nALPHA\r\n"), "CRLF first hunk mismatch");
+      assert(text.includes("line-34\r\nOMEGA\r\nline-36"), "CRLF second hunk mismatch");
+      const { event, details } = getToolEndDetails(r.jsonEvents, "e_crlf_hunks");
+      assert(event.isError === false, "edit unexpectedly errored");
+      const diff = typeof details?.diff === "string" ? details.diff : "";
+      const patch = typeof details?.patch === "string" ? details.patch : "";
+      assert(details?.firstChangedLine === 2, `firstChangedLine mismatch: ${JSON.stringify(details?.firstChangedLine)}`);
+      assert(diff.includes("ALPHA") && diff.includes("OMEGA") && diff.includes("..."), `CRLF diff mismatch: ${diff}`);
+      assert((patch.match(/^@@/gm) ?? []).length >= 2, `expected two patch hunks: ${patch}`);
+      return "CRLF+BOM multi-hunk diff/patch metadata and bytes preserved";
+    });
+
+    await runScenario("edit.fuzzy_nbsp_dash_multiline_edits", async (env) => {
+      const p = join(env.cwd, "fuzzy.txt");
+      writeFileSync(p, "keep\nrange 1\u20132\u00A0units\n\u201Cquote\u201D line\nend\n", "utf8");
+      const r = await runToolCalls(bin, env, mock, [
+        {
+          id: "e_nbsp",
+          name: "edit",
+          args: {
+            path: "fuzzy.txt",
+            edits: [
+              { oldText: "range 1-2 units", newText: "RANGE 1-2 units" },
+              { oldText: '\"quote\" line', newText: "replaced quote line" },
+            ],
+          },
+        },
+      ]);
+      assert((r.toolTextById.get("e_nbsp") ?? "").includes("Successfully replaced 2 block(s)"), `fuzzy multi edit failed: ${r.toolTextById.get("e_nbsp")}`);
+      assert(
+        readFileSync(p, "utf8") === "keep\nRANGE 1-2 units\nreplaced quote line\nend\n",
+        `fuzzy multi edit content mismatch: ${JSON.stringify(readFileSync(p, "utf8"))}`,
+      );
+      return "NBSP, en-dash, smart quotes matched across multi-edit";
+    });
+
+    await runScenario("edit.stringified_edits_and_snake_case", async (env) => {
+      const p = join(env.cwd, "legacy.txt");
+      writeFileSync(p, "a\nb\nc\n", "utf8");
+      const r = await runToolCalls(bin, env, mock, [
+        {
+          id: "e_str",
+          name: "edit",
+          args: { path: "legacy.txt", edits: JSON.stringify([{ oldText: "a", newText: "A" }]) },
+        },
+        {
+          id: "e_snake",
+          name: "edit",
+          args: { path: "legacy.txt", old_string: "b", new_string: "B" },
+        },
+      ]);
+      assert((r.toolTextById.get("e_str") ?? "").includes("Successfully replaced 1 block(s)"), `stringified edits failed: ${r.toolTextById.get("e_str")}`);
+      assert((r.toolTextById.get("e_snake") ?? "").includes("Successfully replaced 1 block(s)"), `snake_case legacy failed: ${r.toolTextById.get("e_snake")}`);
+      assert(readFileSync(p, "utf8") === "A\nB\nc\n", `legacy combined mismatch: ${JSON.stringify(readFileSync(p, "utf8"))}`);
+      return "stringified edits JSON + old_string/new_string legacy accepted";
+    });
+
+    await runScenario("bash.timeout_validation_and_null_default", async (env) => {
+      const r = await runToolCalls(bin, env, mock, [
+        { id: "b_null", name: "bash", args: { command: "printf ok", timeout: null } },
+        { id: "b_neg", name: "bash", args: { command: "echo hi", timeout: -1 } },
+        { id: "b_str", name: "bash", args: { command: "echo hi", timeout: "fast" } },
+        { id: "b_bool", name: "bash", args: { command: "echo hi", timeout: true } },
+      ]);
+      assert(r.toolTextById.get("b_null") === "ok", `null timeout mismatch: ${JSON.stringify(r.toolTextById.get("b_null"))}`);
+      assert(/greater than 0|timeout/i.test(r.toolTextById.get("b_neg") ?? ""), `negative timeout not rejected: ${r.toolTextById.get("b_neg")}`);
+      assert((r.toolTextById.get("b_str") ?? "").includes("timeout"), `string timeout not rejected: ${r.toolTextById.get("b_str")}`);
+      assert((r.toolTextById.get("b_bool") ?? "").includes("timeout"), `bool timeout not rejected: ${r.toolTextById.get("b_bool")}`);
+      return "timeout null falls back; negative/string/bool rejected";
+    });
+
+    await runScenario("bash.env_special_chars_and_utf8_output", async (env) => {
+      env.env.MARROW_E2E_UTF8 = "café ' \" $HOME 😀";
+      const r = await runToolCalls(bin, env, mock, [
+        { id: "b_spec", name: "bash", args: { command: "printf '%s' \"$MARROW_E2E_UTF8\"" } },
+      ]);
+      assert(r.toolTextById.get("b_spec") === env.env.MARROW_E2E_UTF8, `special env mismatch: ${JSON.stringify(r.toolTextById.get("b_spec"))}`);
+      return "quotes/dollar/emoji env value preserved verbatim";
+    });
+
+    await runScenario("bash.large_output_multibyte_tail_window", async (env) => {
+      const cmd = "python3 -c \"import sys; sys.stdout.write(''.join(f'L{i}:€\\n' for i in range(1, 2101)))\"";
+      const r = await runToolCalls(bin, env, mock, [{ id: "b_mb", name: "bash", args: { command: cmd } }], {
+        mode: "json",
+        timeoutMs: 30_000,
+      });
+      const out = r.toolTextById.get("b_mb") ?? "";
+      assert(out.includes("Showing lines 101-2100 of 2100"), `line window notice mismatch: ${out.slice(-160)}`);
+      const { details } = getToolEndDetails(r.jsonEvents, "b_mb");
+      const fp = details?.fullOutputPath;
+      assert(typeof fp === "string" && existsSync(fp), `spill missing: ${String(fp)}`);
+      spillFilesToClean.add(fp);
+      const spilled = readFileSync(fp, "utf8");
+      assert(spilled.startsWith("L1:€\n") && spilled.endsWith("L2100:€\n"), "multibyte spill incomplete");
+      const tr = details?.truncation as Record<string, unknown> | undefined;
+      assert(tr && tr.totalLines === 2100 && tr.truncatedBy === "lines", `multibyte details mismatch: ${JSON.stringify(tr)}`);
+      return "2100-line multibyte output spills full bytes, tail shows 101-2100";
+    });
+
+    await runScenario("grep.literal_unicode_ignore_case", async (env) => {
+      writeFileSync(
+        join(env.cwd, "u.txt"),
+        "Café au lait\nCAFÉ NOIR\ncafé glacé\nПРИВЕТ мир\nC++ code\n",
+        "utf8",
+      );
+      const r = await runToolCalls(bin, env, mock, [
+        { id: "g_ic1", name: "grep", args: { pattern: "café", path: "u.txt", literal: true, ignoreCase: true } },
+        { id: "g_ic2", name: "grep", args: { pattern: "привет", path: "u.txt", literal: true, ignoreCase: true } },
+        { id: "g_ic3", name: "grep", args: { pattern: "C++", path: "u.txt", literal: true, ignoreCase: true } },
+        { id: "g_cs", name: "grep", args: { pattern: "café", path: "u.txt", literal: true } },
+      ]);
+      assert(
+        r.toolTextById.get("g_ic1") === "u.txt:1: Café au lait\nu.txt:2: CAFÉ NOIR\nu.txt:3: café glacé",
+        `literal unicode fold mismatch: ${JSON.stringify(r.toolTextById.get("g_ic1"))}`,
+      );
+      assert(r.toolTextById.get("g_ic2") === "u.txt:4: ПРИВЕТ мир", `cyrillic literal fold mismatch: ${JSON.stringify(r.toolTextById.get("g_ic2"))}`);
+      assert(r.toolTextById.get("g_ic3") === "u.txt:5: C++ code", `literal metachar ignoreCase mismatch: ${JSON.stringify(r.toolTextById.get("g_ic3"))}`);
+      assert(r.toolTextById.get("g_cs") === "u.txt:3: café glacé", `case-sensitive literal mismatch: ${JSON.stringify(r.toolTextById.get("g_cs"))}`);
+      return "literal ignoreCase folds Latin/Cyrillic Unicode and escapes regex meta";
+    });
+
+    await runScenario("grep.literal_metacharacters_exact", async (env) => {
+      writeFileSync(join(env.cwd, "meta.txt"), "a+b[1].*? end\nplain a+b end\n$^|{}()\\d\n", "utf8");
+      const r = await runToolCalls(bin, env, mock, [
+        { id: "g_m1", name: "grep", args: { pattern: "a+b[1].*?", path: "meta.txt", literal: true } },
+        { id: "g_m2", name: "grep", args: { pattern: "$^|{}()\\d", path: "meta.txt", literal: true } },
+        { id: "g_re", name: "grep", args: { pattern: "a\\+b\\[1\\]\\.\\*\\?", path: "meta.txt" } },
+      ]);
+      assert(r.toolTextById.get("g_m1") === "meta.txt:1: a+b[1].*? end", `literal meta1 mismatch: ${JSON.stringify(r.toolTextById.get("g_m1"))}`);
+      assert(r.toolTextById.get("g_m2") === "meta.txt:3: $^|{}()\\d", `literal meta2 mismatch: ${JSON.stringify(r.toolTextById.get("g_m2"))}`);
+      assert(r.toolTextById.get("g_re") === "meta.txt:1: a+b[1].*? end", `escaped regex mismatch: ${JSON.stringify(r.toolTextById.get("g_re"))}`);
+      return "literal metacharacters match exact bytes; equivalent escaped regex works";
+    });
+
+    await runScenario("grep.context_multiple_files_crlf", async (env) => {
+      writeFileSync(join(env.cwd, "a.txt"), "pre1\r\nhit1\r\npost1\r\nend\r\n", "utf8");
+      writeFileSync(join(env.cwd, "b.txt"), "hit2\r\nlast\r\n", "utf8");
+      const r = await runToolCalls(bin, env, mock, [
+        { id: "g_ctx2", name: "grep", args: { pattern: "hit", context: 1 } },
+      ]);
+      const out = r.toolTextById.get("g_ctx2") ?? "";
+      assert(
+        out ===
+          "a.txt-1- pre1\na.txt:2: hit1\na.txt-3- post1\nb.txt:1: hit2\nb.txt-2- last",
+        `multi-file CRLF context mismatch: ${JSON.stringify(out)}`,
+      );
+      assert(out.includes("hit1$") === false && !out.includes("\r"), "CRLF leaked into context output");
+      return "multi-file context lines preserve order, strip CRLF, include trailing context";
+    });
+
+    await runScenario("grep.ignore_case_regex_unicode_cyrillic_greek", async (env) => {
+      writeFileSync(
+        join(env.cwd, "uni.txt"),
+        "ПРИВЕТ мир\nпривет мир\nΑΛΦΑ beta\nαλφα beta\nÉCOLE\nécole\n",
+        "utf8",
+      );
+      const r = await runToolCalls(bin, env, mock, [
+        { id: "g_ru_ic", name: "grep", args: { pattern: "привет", path: "uni.txt", ignoreCase: true } },
+        { id: "g_gr_ic", name: "grep", args: { pattern: "αλφα", path: "uni.txt", ignoreCase: true } },
+        { id: "g_fr_ic", name: "grep", args: { pattern: "école", path: "uni.txt", ignoreCase: true } },
+        { id: "g_ru_cs", name: "grep", args: { pattern: "привет", path: "uni.txt" } },
+      ]);
+      assert(
+        r.toolTextById.get("g_ru_ic") === "uni.txt:1: ПРИВЕТ мир\nuni.txt:2: привет мир",
+        `cyrillic regex icase mismatch: ${JSON.stringify(r.toolTextById.get("g_ru_ic"))}`,
+      );
+      assert(
+        r.toolTextById.get("g_gr_ic") === "uni.txt:3: ΑΛΦΑ beta\nuni.txt:4: αλφα beta",
+        `greek regex icase mismatch: ${JSON.stringify(r.toolTextById.get("g_gr_ic"))}`,
+      );
+      assert(
+        r.toolTextById.get("g_fr_ic") === "uni.txt:5: ÉCOLE\nuni.txt:6: école",
+        `latin accent regex icase mismatch: ${JSON.stringify(r.toolTextById.get("g_fr_ic"))}`,
+      );
+      assert(r.toolTextById.get("g_ru_cs") === "uni.txt:2: привет мир", `case-sensitive cyrillic mismatch: ${JSON.stringify(r.toolTextById.get("g_ru_cs"))}`);
+      return "regex ignoreCase folds Cyrillic/Greek/Latin accents; default case-sensitive";
+    });
+
+    await runScenario("grep.glob_brace_negation_charclass", async (env) => {
+      for (const f of ["a.ts", "b.tsx", "c.js", "d.md", "e1.txt", "e2.txt", "eA.txt"]) {
+        writeFileSync(join(env.cwd, f), "hit\n", "utf8");
+      }
+      const r = await runToolCalls(bin, env, mock, [
+        { id: "g_br", name: "grep", args: { pattern: "hit", glob: "*.{ts,js}" } },
+        { id: "g_cls", name: "grep", args: { pattern: "hit", glob: "e[0-9].txt" } },
+        { id: "g_neg", name: "grep", args: { pattern: "hit", glob: "!*.js" } },
+      ]);
+      const br = (r.toolTextById.get("g_br") ?? "").split("\n").sort();
+      assert(JSON.stringify(br) === JSON.stringify(["a.ts:1: hit", "c.js:1: hit"]), `brace glob mismatch: ${JSON.stringify(br)}`);
+      const cls = (r.toolTextById.get("g_cls") ?? "").split("\n").sort();
+      assert(JSON.stringify(cls) === JSON.stringify(["e1.txt:1: hit", "e2.txt:1: hit"]), `charclass glob mismatch: ${JSON.stringify(cls)}`);
+      const neg = r.toolTextById.get("g_neg") ?? "";
+      assert(!neg.includes("c.js") && neg.includes("a.ts") && neg.includes("d.md"), `negated glob mismatch: ${neg}`);
+      return "brace, char-class, and !negated grep globs verified";
+    });
+
+    await runScenario("grep.max_line_truncation_utf8_boundary", async (env) => {
+      const longLine = `${"a".repeat(498)}é😀tail`;
+      writeFileSync(join(env.cwd, "long.txt"), `${longLine}\n`, "utf8");
+      const r = await runToolCalls(bin, env, mock, [{ id: "g_ml", name: "grep", args: { pattern: "^a", path: "long.txt" } }], { mode: "json" });
+      const out = r.toolTextById.get("g_ml") ?? "";
+      assert(out.includes("é😀... [truncated]"), `500-char unicode truncation mismatch: ${JSON.stringify(out)}`);
+      assert(!out.includes("\uFFFD"), "unicode truncation produced replacement char");
+      assert(out.includes("Some lines truncated to 500 chars"), `missing truncation notice: ${out.slice(-120)}`);
+      const { details } = getToolEndDetails(r.jsonEvents, "g_ml");
+      assert(details?.linesTruncated === true, `linesTruncated details missing: ${JSON.stringify(details)}`);
+      return "500-char line cap keeps multibyte boundary and records linesTruncated";
+    });
+
+    await runScenario("find.brace_charclass_escaped_hidden", async (env) => {
+      for (const f of [".env", "a[1].txt", "a1.txt", "b.ts", "c.js", "d.md"]) {
+        writeFileSync(join(env.cwd, f), "", "utf8");
+      }
+      const r = await runToolCalls(bin, env, mock, [
+        { id: "f_br", name: "find", args: { pattern: "*.{ts,js}" } },
+        { id: "f_hid", name: "find", args: { pattern: "**/.*" } },
+        { id: "f_esc", name: "find", args: { pattern: "a\\[1\\].txt" } },
+      ]);
+      const br = (r.toolTextById.get("f_br") ?? "").split("\n").sort();
+      assert(JSON.stringify(br) === JSON.stringify(["b.ts", "c.js"]), `find brace mismatch: ${JSON.stringify(br)}`);
+      assert(r.toolTextById.get("f_hid") === ".env", `hidden find mismatch: ${JSON.stringify(r.toolTextById.get("f_hid"))}`);
+      assert(r.toolTextById.get("f_esc") === "a[1].txt", `escaped bracket find mismatch: ${JSON.stringify(r.toolTextById.get("f_esc"))}`);
+      return "brace, hidden dotfile, and escaped bracket globs verified";
+    });
+
+    await runScenario("find.negated_gitignore_deep_hidden", async (env) => {
+      mkdirSync(join(env.cwd, "sub"), { recursive: true });
+      mkdirSync(join(env.cwd, ".secret"), { recursive: true });
+      writeFileSync(join(env.cwd, ".gitignore"), "*.log\n", "utf8");
+      writeFileSync(join(env.cwd, "sub/.gitignore"), "!keep.log\n", "utf8");
+      writeFileSync(join(env.cwd, "root.log"), "", "utf8");
+      writeFileSync(join(env.cwd, "sub/drop.log"), "", "utf8");
+      writeFileSync(join(env.cwd, "sub/keep.log"), "", "utf8");
+      writeFileSync(join(env.cwd, ".secret/hidden.log"), "", "utf8");
+      const r = await runToolCalls(bin, env, mock, [{ id: "f_neg", name: "find", args: { pattern: "**/*.log" } }]);
+      assert(r.toolTextById.get("f_neg") === "sub/keep.log", `negated gitignore mismatch: ${JSON.stringify(r.toolTextById.get("f_neg"))}`);
+      return "deep .gitignore negation re-included only sub/keep.log";
+    });
+
+    await runScenario("ls.dangling_symlink_skipped", async (env) => {
+      writeFileSync(join(env.cwd, ".a"), "", "utf8");
+      writeFileSync(join(env.cwd, "real.txt"), "", "utf8");
+      mkdirSync(join(env.cwd, "dir"));
+      symlinkSync("missing_target", join(env.cwd, "broken"));
+      symlinkSync(join(env.cwd, "dir"), join(env.cwd, "linkdir"));
+      const r = await runToolCalls(bin, env, mock, [{ id: "l_dang", name: "ls", args: {} }]);
+      const lines = (r.toolTextById.get("l_dang") ?? "").split("\n");
+      assert(
+        JSON.stringify(lines) === JSON.stringify([".a", "dir/", "linkdir/", "real.txt"]),
+        `dangling symlink mismatch: ${JSON.stringify(lines)}`,
+      );
+      return "dangling symlink skipped; valid dir link keeps trailing slash";
+    });
+
+    await runScenario("ls.unicode_names_sorted", async (env) => {
+      mkdirSync(join(env.cwd, "会議　dir"));
+      writeFileSync(join(env.cwd, "Äpfel.txt"), "", "utf8");
+      writeFileSync(join(env.cwd, "café.txt"), "", "utf8");
+      writeFileSync(join(env.cwd, ".hidden"), "", "utf8");
+      const r = await runToolCalls(bin, env, mock, [{ id: "l_uni", name: "ls", args: {} }]);
+      const lines = (r.toolTextById.get("l_uni") ?? "").split("\n");
+      assert(lines.includes(".hidden"), "hidden dotfile missing");
+      assert(lines.includes("Äpfel.txt") && lines.includes("café.txt"), "unicode file names missing");
+      assert(lines.includes("会議　dir/"), "unicode directory slash missing");
+      return "unicode and dotfile entries listed with directory slash";
+    });
+
+    await runScenario("grep.abort_signal_rpc", async (env) => {
+      const block = Array.from({ length: 200 }, (_, i) => `line-${i}-nothing-matches-this-token`).join("\n") + "\n";
+      writeFileSync(join(env.cwd, "big_grep.txt"), block.repeat(4000), "utf8");
+      const { toolEnd, text, abortMs } = await runRpcAbortToolScenario(
+        bin,
+        env,
+        mock,
+        { id: "g_ab", name: "grep", args: { pattern: "ZZZ_NEVER_PRESENT_987654", path: "big_grep.txt" } },
+        25,
+      );
+      assert(toolEnd.isError === true && text.includes("Operation aborted"), `expected grep Operation aborted, got: ${text.slice(-200)}`);
+      assert(abortMs < 5000, `grep abort took too long: ${abortMs}ms`);
+      return `RPC abort cancelled live grep mid-scan in ${abortMs}ms`;
+    });
+
+    await runScenario("find.abort_signal_rpc", async (env) => {
+      const many = join(env.cwd, "many_find");
+      mkdirSync(many);
+      for (let i = 0; i < 40000; i++) writeFileSync(join(many, `f${i}.txt`), "");
+      const { toolEnd, text, abortMs } = await runRpcAbortToolScenario(
+        bin,
+        env,
+        mock,
+        { id: "f_ab", name: "find", args: { pattern: "*.txt", path: "many_find", limit: 1000000 } },
+        2,
+      );
+      assert(toolEnd.isError === true && text.includes("Operation aborted"), `expected find Operation aborted, got: ${text.slice(-200)}`);
+      assert(abortMs < 5000, `find abort took too long: ${abortMs}ms`);
+      return `RPC abort cancelled live find mid-walk in ${abortMs}ms`;
+    });
+
   } finally {
     mock.stop();
     for (const sp of spillFilesToClean) {
