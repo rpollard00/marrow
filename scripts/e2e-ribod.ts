@@ -1003,12 +1003,16 @@ function createMockOpenAIServer() {
   };
 }
 
+const chatGptClientId = "oaiapp_issued";
+const chatGptAuthorizeUrl = "https://auth.openai.com/api/accounts/authorize";
+
 function createMockOAuthServer() {
   let tokenPolls = 0;
   let copilotExchanges = 0;
   let copilotModelsFetches = 0;
   let deviceRequests = 0;
   let lastPkceCodeVerifier: string | null = null;
+  let lastPkceClientId: string | null = null;
   let lastModelsAuth: string | null = null;
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -1030,10 +1034,13 @@ function createMockOAuthServer() {
         const form = new URLSearchParams(bodyText);
         if (form.get("grant_type") === "authorization_code" || (form.has("code") && !form.has("device_code"))) {
           lastPkceCodeVerifier = form.get("code_verifier");
+          lastPkceClientId = form.get("client_id");
           return Response.json({
             access_token: "sk_pkce_loopback_secret_777",
             refresh_token: "rt_pkce_loopback_777",
             expires_in: 3600,
+            id_token: "oauth-live-id",
+            scope: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
           });
         }
         tokenPolls++;
@@ -1082,6 +1089,7 @@ function createMockOAuthServer() {
       copilotModelsFetches,
       lastModelsAuth,
       lastPkceCodeVerifier,
+      lastPkceClientId,
     }),
     close: () => server.stop(true),
   };
@@ -1809,10 +1817,12 @@ async function main() {
         const address = new URL(active.notices.find(notice => notice.type === "auth_url")!.url);
         const callback = new URL(active.prompt.returnTo);
         const state = address.searchParams.get("state");
-        assert(active.prompt.type === "manual_code" && state && address.port === String(oauth.port), JSON.stringify(active));
+        assert(active.prompt.type === "manual_code" && state, JSON.stringify(active));
+        deepEqual(address.origin + address.pathname, chatGptAuthorizeUrl);
         assert(address.searchParams.get("redirect_uri") === callback.href, "prompt and provider disagree on the return address");
         callback.searchParams.set("state", state);
         callback.searchParams.set("code", "pasted-code");
+        callback.searchParams.set("client_id", chatGptClientId);
         await peer.call(auth.holdId, 0, { prompt: active.prompt.prompt, value: callback.href });
         await peer.waitForMember<{ attempt: string; status: string }>(
           auth.holdId, 0, value => value?.attempt === attempt && value.status === "done",
@@ -2264,10 +2274,10 @@ async function main() {
     const anotherBrowser = async () => {
       const minted = JSON.parse(await unixExchange(join(dataDir, "server.sock"), { kind: "owner-link" }));
       const response = await rawHttpGet(daemon!.port, "/_pi-roam/signed-in?token=" + encodeURIComponent(minted.token));
-      const { token, signIn } = JSON.parse(response.body);
+      const { token, signIn, person } = JSON.parse(response.body);
       const ws = await ChordWsClient.connect(daemon!.port, token);
       await ws.hello();
-      return { token, signIn, ws };
+      return { token, signIn, person, ws };
     };
     const checkBrowser = async (token: string) =>
       (await rawHttpGet(daemon!.port, "/_pi-roam/signed-in", { Authorization: "Bearer " + token })).status;
@@ -2293,13 +2303,44 @@ async function main() {
         client!.release(mine.holdId);
       } finally { ws.close(); }
     });
-    await run("MySignIns slot 0 rejects linkDevice and HTTP signs out the current browser", async () => {
-      const { token, ws } = await anotherBrowser();
+    await run("MySignIns links a device once and HTTP signs out the current browser", async () => {
+      const { token, person, ws } = await anotherBrowser();
       try {
+        const origin = `http://127.0.0.1:${daemon!.port}`;
+        const path = "/_pi-roam/sign-in/link/";
         const mine = await ws.hold("pi.sign-in.mine");
-        const error = await ws.callExpectError(mine.holdId, 0, { origin: "https://example.org" });
-        assert(error.includes("unsupported_method") && await checkBrowser(token) === 200, "unexpected sign-out");
-        const signedOut = await fetch("http://127.0.0.1:" + daemon!.port + "/_pi-roam/sign-out", {
+        const { url, expiresAt } = JSON.parse((await ws.call(mine.holdId, 0, { origin }))!);
+        const prefix = `${origin}${path}#`;
+        assert(typeof url === "string" && url.startsWith(prefix) && url.length > prefix.length, "invalid device link URL");
+        const now = Date.now();
+        assert(expiresAt > now && expiresAt <= now + 600_000, "invalid device link lifetime");
+
+        const page = await rawHttpGet(daemon!.port, path);
+        assert(page.status === 200 && page.headers.get("content-type")?.startsWith("text/html"), "missing device link page");
+        assert(page.body.includes("location.hash") && page.body.includes(`fetch(${JSON.stringify(path)}, { method: 'POST'`),
+          "device link page did not post its fragment");
+        const redeem = () => fetch(origin + path, {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ token: url.slice(prefix.length) }),
+        });
+        const reply = await redeem();
+        deepEqual(reply.status, 200);
+        deepEqual(reply.headers.get("set-cookie"), null);
+        const { token: linkedToken } = await reply.json() as { token: string };
+        assert(typeof linkedToken === "string" && linkedToken.length > 0, "redemption did not issue a session token");
+        deepEqual((await redeem()).status, 403);
+
+        const linked = await rawHttpGet(daemon!.port, "/_pi-roam/signed-in", { Authorization: "Bearer " + linkedToken });
+        deepEqual(linked.status, 200);
+        const identity = JSON.parse(linked.body);
+        assert(identity.person === person && identity.provider === "link", "device linked to the wrong person");
+        const refreshed = await ws.hold("pi.sign-in.mine");
+        const row = JSON.parse(refreshed.members.get(0)!).rows.find((entry: { signIn: string }) => entry.signIn === identity.signIn);
+        deepEqual(row?.provider, "link");
+        deepEqual(row.via, { namespace: "pi.sign-in", key: "link", params: [] });
+        assert(await ws.call(mine.holdId, 2, { signIn: identity.signIn }) === "true", "could not revoke the linked sign-in");
+
+        const signedOut = await fetch(origin + "/_pi-roam/sign-out", {
           method: "POST", headers: { Authorization: "Bearer " + token },
         });
         assert(signedOut.status === 204 && await checkBrowser(token) === 401
@@ -2436,6 +2477,9 @@ async function main() {
       JSON.parse((await client!.call(liveThings, 0, { method, ...args }))!);
     const rowsOf = async (contract: ContractName, params: unknown) =>
       JSON.parse((await client!.hold(contract, params)).members.get(0)!).rows;
+    const storedStar = (row: string) => batch10ReadStore(dataDir, db => db.query(
+      "SELECT value_enc FROM my_marks WHERE row_id = ? AND mark_name = 'pi.sessions.starred'",
+    ).all(row));
     let pendingRequest = "";
     await run("Coding rail links and sharing recipients follow admitted sessions", async () => {
       const rail = await pluginCall("layout.rail", { placeId: projectId, sharing: sessionA, query: "beta" });
@@ -2620,7 +2664,8 @@ async function main() {
       const marks = await client!.hold("pi.things.my-marks", project);
       await client!.call(marks.holdId, 0, { mark: "pi.sessions.starred", row: sessionA, value: true });
       await client!.waitForMember<any>(h.holdId, 0, v => v.rows.some((r: any) => r.row === sessionA && r.marks["pi.sessions.starred"]));
-      assert((await rowsOf("pi.things.my-marks", project)).some((r: any) => r.row === sessionA && r.value), "stored mark");
+      deepEqual(marks.members.size, 0);
+      deepEqual(await storedStar(sessionA), [{ value_enc: "b:1" }]);
       await client!.callExpectError(marks.holdId, 0, { mark: "pi.sessions.starred", row: "home", value: true });
     });
     const sharesBeforeGrant = await client!.hold("pi.things.share-list", project);
@@ -2756,7 +2801,7 @@ async function main() {
     await run("Control separates external package restart marks from server failures", async () => {
       const path = join(source, "package.json");
       writeFileSync(path, JSON.stringify({ chord: { external: ["test-lib"] } }));
-      const control = await client!.hold("pi.control.plugins");
+      const control = await client!.hold("pi.control.plugins", {}, { members: [0], n: 1 });
       try {
         const marks = JSON.parse(control.members.get(2)!);
         assert(marks.dirty.includes("test.folder") && marks.restart.includes("test.folder"), JSON.stringify(marks));
@@ -3189,7 +3234,7 @@ async function main() {
     await run("39-live. Restart preserves the selection and its marks", async () => {
       const rows = await rowsOf("pi.things.selection-list", project);
       assert(rows.some((r: any) => r.row === sessionA && r.marks["pi.sessions.starred"]), "restored selection");
-      assert((await rowsOf("pi.things.my-marks", project)).some((r: any) => r.row === sessionA && r.value), "restored marks");
+      deepEqual(await storedStar(sessionA), [{ value_enc: "b:1" }]);
     });
     await run("39-inbox. Restart recovers the pending request and count", async () => {
       const h = await client!.hold("pi.things.request-inbox");
@@ -4563,16 +4608,17 @@ async function main() {
           const state = authUrl.searchParams.get("state")!;
           const codeChallenge = authUrl.searchParams.get("code_challenge");
           const codeChallengeMethod = authUrl.searchParams.get("code_challenge_method");
-          assert(authUrl.origin === `http://127.0.0.1:${oauth.port}`, `bad auth origin: ${authUrl.origin}`);
+          deepEqual(authUrl.origin + authUrl.pathname, chatGptAuthorizeUrl);
+          deepEqual(authUrl.searchParams.get("client_id"), "dynamic_agent_client");
           assert(codeChallenge && codeChallenge.length > 10, `missing PKCE code_challenge: ${authUrl.toString()}`);
           assert(codeChallengeMethod === "S256", `expected code_challenge_method=S256, got ${codeChallengeMethod}`);
           await pc.callExpectError(auth.holdId, 0, {
             prompt: active.prompt.prompt,
-            value: `${active.prompt.returnTo}?state=wrong&code=abc`,
+            value: `${active.prompt.returnTo}?state=wrong&code=abc&client_id=${chatGptClientId}`,
           });
           await pc.call(auth.holdId, 0, {
             prompt: active.prompt.prompt,
-            value: `${active.prompt.returnTo}?state=${encodeURIComponent(state)}&code=pkce_code_ok`,
+            value: `${active.prompt.returnTo}?state=${encodeURIComponent(state)}&code=pkce_code_ok&client_id=${chatGptClientId}`,
           });
           const done = await pc.waitForMember<{ status: string }>(
             auth.holdId,
@@ -4580,7 +4626,8 @@ async function main() {
             (v) => v?.attempt === attemptId && v?.status === "done",
           );
           assert(!JSON.stringify(done).includes("sk_pkce_loopback_secret_777"), "PKCE token leaked!");
-          const codeVerifier = oauth.stats().lastPkceCodeVerifier;
+          const { lastPkceCodeVerifier: codeVerifier, lastPkceClientId } = oauth.stats();
+          deepEqual(lastPkceClientId, chatGptClientId);
           assert(codeVerifier && codeVerifier.length >= 43, `missing or short PKCE code_verifier: ${String(codeVerifier)}`);
           const expectedChallenge = createHash("sha256").update(codeVerifier).digest("base64url");
           assert(

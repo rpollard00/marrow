@@ -231,10 +231,15 @@ function createMockAiServer() {
       requests.push(captured);
 
       if (url.pathname === "/oauth/token") {
+        const chatGptGrant = body.resource === "https://api.openai.com/v1" ? {
+          id_token: "oauth-live-id",
+          scope: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
+        } : {};
         return Response.json({
           access_token: "oauth-live-access",
           refresh_token: "oauth-live-refresh",
           expires_in: 3600,
+          ...chatGptGrant,
         });
       }
 
@@ -1935,10 +1940,12 @@ async function main() {
       throw err;
     }
   };
-  const oauthCallbackUrl = (redirectUrl: URL, code: string, state: string): string => {
+  const chatGptClientId = "oaiapp_issued";
+  const oauthCallbackUrl = (redirectUrl: URL, code: string, state: string, clientId?: string): string => {
     const url = new URL(redirectUrl.toString());
     url.searchParams.set("code", code);
     if (state) url.searchParams.set("state", state);
+    if (clientId) url.searchParams.set("client_id", clientId);
     return url.toString();
   };
 
@@ -6242,9 +6249,9 @@ async function main() {
         login = await authLoginCallback(env, "openai", ["--no-browser"]);
         assert(login.redirectUrl.hostname === "127.0.0.1" && login.redirectUrl.port === "1455",
           `unexpected OpenAI redirect ${login.redirectUrl}`);
-        const response = await fetch(oauthCallbackUrl(login.redirectUrl, "openai-code", login.state));
+        const response = await fetch(oauthCallbackUrl(login.redirectUrl, "openai-code", login.state, chatGptClientId));
         const page = await response.text();
-        assert(response.status === 200 && page.includes("Signed in to OpenAI"),
+        assert(response.status === 200 && page.includes("Signed in to ChatGPT. You may now close this page."),
           `OpenAI callback status=${response.status} body=${page.slice(0, 200)}`);
         const code = await waitPtyExit(login.pty);
         assert(code === 0 && login.pty.raw().includes("Logged in to OpenAI"),
@@ -6254,9 +6261,11 @@ async function main() {
       }
       const stored = JSON.parse(readFileSync(join(env.agentDir, "auth.json"), "utf8"));
       assert(stored.openai?.type === "oauth" && stored.openai?.access === "oauth-live-access" &&
-        stored.openai?.refresh === "oauth-live-refresh", JSON.stringify(stored));
-      assert(mock.requests.some((req) => req.path === "/oauth/token" && req.rawBody.includes("code=openai-code")),
-        "OpenAI token exchange did not reach loopback token endpoint");
+        stored.openai?.refresh === "oauth-live-refresh" && stored.openai?.clientId === chatGptClientId,
+        JSON.stringify(stored));
+      const exchange = mock.requests.find((req) => req.path === "/oauth/token" && req.body.code === "openai-code");
+      assert(exchange?.body.client_id === chatGptClientId && typeof exchange.body.code_verifier === "string" &&
+        exchange.body.code_verifier.length > 0, "OpenAI token exchange did not receive the issued client ID and verifier");
       mock.setTurns([{ text: "OPENAI_CHATGPT_LOGIN_OK" }]);
       const res = await runMito(bin, modelArgs("openai", "gpt-6-sol", ["--print", "Ping"]), env);
       const req = mock.requests.find((item) => item.protocol === "responses");
@@ -6952,13 +6961,13 @@ async function main() {
     };
 
     const finishBrowserLogin = async (login: Awaited<ReturnType<typeof authLoginCallback>>) => {
-      const response = await fetch(oauthCallbackUrl(login.redirectUrl, "batch-browser-code", login.state), {
+      const response = await fetch(oauthCallbackUrl(login.redirectUrl, "batch-browser-code", login.state, chatGptClientId), {
         signal: AbortSignal.timeout(5_000),
       });
       assert(response.ok, await response.text());
       assert(await waitPtyExit(login.pty) === 0 && login.pty.raw().includes("Logged in to"), login.pty.raw());
-      assert(mock.requests.some(req => req.path === "/oauth/token" && req.body.code === "batch-browser-code"),
-        "the browser code was not exchanged");
+      assert(mock.requests.some(req => req.path === "/oauth/token" && req.body.code === "batch-browser-code" &&
+        req.body.client_id === chatGptClientId), "the browser code was not exchanged with the issued client ID");
     };
 
     await runScenario("Default OpenAI account login opens the browser", async (env) => {
@@ -9094,7 +9103,7 @@ async function main() {
         const valid = await callbackFetch(oauthCallbackUrl(redirectUrl, "the-code", state));
         const page = await valid.text();
         assert(valid.status === 200 && valid.headers.get("content-type") === "text/html; charset=utf-8" &&
-          page.includes("Sign-in Complete") && page.includes("Signed in to Radius Gateway.") &&
+          page.includes("Authentication successful") && page.includes("Signed in to Radius Gateway.") &&
           await waitPtyExit(pty, 5_000) === 0 && mock.requests.length === 1 &&
           mock.requests[0].body.code === "the-code" && existsSync(join(env.agentDir, "auth.json")), page);
         return "four stray requests were ignored and only the valid code was exchanged";
