@@ -119,12 +119,20 @@ int32_t bp_se_rename_in_dir(int32_t fd, const char *from_name, const char *to_na
     return renameat(fd, from_name, fd, to_name) == 0 ? 0 : errno;
 }
 
-int64_t bp_se_now_ms(void) {
+static int64_t se_clock_ms(clockid_t clock) {
     struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+    if (clock_gettime(clock, &ts) != 0) {
         return 0;
     }
     return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
+
+int64_t bp_se_now_ms(void) {
+    return se_clock_ms(CLOCK_MONOTONIC);
+}
+
+int64_t bp_se_wall_ms(void) {
+    return se_clock_ms(CLOCK_REALTIME);
 }
 
 void bp_se_sleep_ms(int32_t ms) {
