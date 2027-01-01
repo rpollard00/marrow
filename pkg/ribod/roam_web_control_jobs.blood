@@ -1,0 +1,130 @@
+namespace marrow.ribod
+
+// SessionStore commits a submission and its input together. Capture the
+// submission id in that same WAL transaction, including sends while busy.
+priv fn control_jobs_init(db: marrow.cyto_sqlite.Db) needs { marrow.cyto_sqlite.SqlSys } fails { marrow.cyto_sqlite.SqlError } {
+    db.exec("CREATE TABLE IF NOT EXISTS web_control_jobs(id INTEGER PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS web_control_stops(session TEXT PRIMARY KEY);
+        CREATE TRIGGER IF NOT EXISTS web_control_input AFTER INSERT ON rs_submissions
+        WHEN NEW.request_id GLOB 'inputs:agent:*:a2a:*' OR NEW.request_id GLOB 'inputs:person:*:review:*'
+        BEGIN INSERT INTO web_control_jobs VALUES(NEW.id); END;
+        CREATE TRIGGER IF NOT EXISTS web_control_admitted AFTER INSERT ON entries
+        WHEN instr(NEW.record,'controlSubmission')>0 AND json_extract(NEW.record,'$$.kind')='user_message'
+        BEGIN DELETE FROM web_control_jobs
+          WHERE id=json_extract(json_extract(NEW.record,'$$.payload_json'),'$$.controlSubmission');
+        END;
+        CREATE TRIGGER IF NOT EXISTS web_control_stop AFTER UPDATE OF stops_count ON rs_conversations
+        WHEN NEW.stops_count>OLD.stops_count AND NEW.conversation_key='1'
+        BEGIN INSERT OR IGNORE INTO web_control_stops VALUES(NEW.session_id);
+          DELETE FROM web_control_jobs WHERE id IN (SELECT id FROM rs_submissions
+            WHERE session_id=NEW.session_id AND conversation_key='1' AND status='queued');
+        END;")?
+}
+
+priv fn control_take(db: marrow.cyto_sqlite.Db, id: i64, session: str, now: i64, steering: bool) -> bool needs { marrow.cyto_sqlite.SqlSys } {
+    if (try db.begin_immediate()).is_err() { return false }
+    // A new turn retires the job with start_generation. A busy turn has
+    // already committed its idempotent Cyto submission before this point.
+    let ok = web_lookup(db, "SELECT id FROM web_control_jobs WHERE id=?1", "$id").is_some()
+        && web_sql(db, "INSERT INTO rs_entries(session_id,conversation_key,kind,data_json,role,text_content,has_author,author_json,timestamp_ms)
+            SELECT i.session_id,i.conversation_key,i.entry_kind,i.entry_data_json,'user',i.text_content,1,i.author_json,?2
+            FROM rs_inbox i JOIN rs_submissions s USING(session_id,conversation_key,request_id)
+            WHERE s.id=?1 AND s.status='queued' AND i.placed=0", ["$id", "$now"])
+        && web_sql(db, "UPDATE rs_inbox SET placed=1 WHERE session_id=?1 AND conversation_key='1'
+            AND request_id=(SELECT request_id FROM rs_submissions WHERE id=?2)", [session.clone(), "$id"])
+        && web_sql(db, "UPDATE rs_submissions SET entry_id=last_insert_rowid(),status='placed' WHERE id=?1 AND status='queued'", ["$id"])
+        && (if steering { web_sql(db, "DELETE FROM web_control_jobs WHERE id=?1", ["$id"]) }
+            else { (try web_turn(db, session, "{\"kind\":\"busy\"}", "{}")).is_ok() })
+    web_finish_projection(db, ok)
+}
+
+// The worker owns the active generation. Read committed peer sends here so
+// a fast provider response cannot overtake the daemon's next dispatch pass.
+priv fn submit_control_steers(mut h: marrow.cyto_runtime.DurableHarness, path: str, session: str,
+    cid: marrow.cyto_core.ConversationId, now: i64)
+    needs { marrow.cyto_sqlite.SqlSys, marrow.cyto_store.DurableStore } fails { DaemonError } {
+    let db = marrow.cyto_sqlite.Db.open(path, marrow.cyto_sqlite.OPEN_READ_WRITE)
+        ?? fail .Io { msg: "Cannot open peer inbox" }
+    defer db.close()
+    let batch: Vec<(i64, str, str)> = []
+    {
+        let st = db.prepare("SELECT j.id,i.text_content,i.author_json FROM web_control_jobs j
+            JOIN rs_submissions s ON s.id=j.id JOIN rs_inbox i USING(session_id,conversation_key,request_id)
+            WHERE s.session_id=?1 AND s.conversation_key='1' AND s.status='queued'
+            AND i.placed=0 AND i.mode='steer' ORDER BY j.id LIMIT 128")
+            ?? fail .Io { msg: "Cannot read peer inbox" }
+        defer st.finalize()
+        st.bind_text(1, session) ?? fail .Io { msg: "Cannot select peer inbox" }
+        while (st.step() ?? fail .Io { msg: "Cannot read peer inputs" }) == .Row {
+            batch.push((st.col_i64(0), st.col_text(1) ?? "", st.col_text(2) ?? ""))
+        }
+    }
+    for (id, text, raw) in batch {
+        let author = std.json.decode<marrow.mito_threads.InputAuthor>(raw) ?? fail .Protocol { msg: "Missing peer author" }
+        let req = ChatSendRequest {
+            web_author: .Some(author.clone()), control_submission: .Some(id), place_id: session.clone(),
+            principal: marrow.mito_threads.input_author_key(author), prompt: "${marrow.mito_threads.format_sender_block(author)}\n$text",
+        }
+        let entry = marrow.cyto_runtime.InputEntrySpec.new("steer", .Some(encode_user_entry_json(req, now, "off")))
+        match try h.submit_input_entry(cid, .Steer, req.prompt, .Some(entry), .Some("control:$id"), false, now, []) {
+            .Ok(.Ok(_)) => ()
+            .Ok(.Err(msg)) => fail .Protocol { msg }
+            .Err(e) => fail .Runtime { err: e }
+        }
+        let _ = control_take(db, id, session, now, true)
+    }
+}
+
+priv fn collect_control_jobs(mut d: RoamDaemon, mut fx: PendingClientEffects, now: i64)
+    needs { marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi } {
+    let db = d.chord_store.db
+    if (try db.prepare("DELETE FROM web_control_stops RETURNING session")) is .Ok(stops) {
+        defer stops.finalize()
+        while (try stops.step()) == .Ok(.Row) {
+            let .Ok(session) = try stops.col_text(0) else { continue }
+            if web_lookup(db, "SELECT CAST(cid AS TEXT) FROM web_conversations WHERE session=?1", session) is .Some(raw)
+                && json_opt_u64_field("{\"id\":$raw}", "id") is .Some(cid) {
+                fx.aborts.push(PendingAbort { link: 0, conversation: .Some(cid) })
+            }
+        }
+    }
+    let .Ok(st) = try db.prepare("SELECT j.id,s.session_id,coalesce(e.text_content,i.text_content),
+        coalesce(e.author_json,i.author_json),a.model_json,
+        EXISTS(SELECT 1 FROM submissions q JOIN web_conversations c ON c.cid=q.conversation_id
+            WHERE c.session=s.session_id AND q.request_id='control:'||j.id)
+        FROM web_control_jobs j
+        JOIN rs_submissions s ON s.id=j.id JOIN rs_agents a ON a.session_id=s.session_id AND a.main_key=s.conversation_key
+        LEFT JOIN rs_entries e ON e.id=s.entry_id
+        LEFT JOIN rs_inbox i ON i.session_id=s.session_id AND i.conversation_key=s.conversation_key AND i.request_id=s.request_id AND i.placed=0
+        LEFT JOIN web_turn t ON t.session=s.session_id
+        WHERE s.conversation_key='1' AND coalesce(json_extract(t.run,'$$.kind'),'idle')!='busy'
+        AND (e.id IS NOT NULL OR i.id IS NOT NULL) ORDER BY j.id LIMIT 16") else { return }
+    let pending: Vec<(i64, str, str, str, str, bool)> = []
+    while (try st.step()) == .Ok(.Row) {
+        pending.push((st.col_i64(0), st.col_text(1) ?? "", st.col_text(2) ?? "", st.col_text(3) ?? "", st.col_text(4) ?? "",
+            st.col_i64(5) != 0))
+    }
+    st.finalize()
+    let started: Set<str> = Set.new()
+    for (id, session, text, raw, model, submitted) in pending {
+        if submitted {
+            if control_take(db, id, session, now, true) { fx.web_changed = true }
+            continue
+        }
+        if web_agent_id(db, session).is_none() { continue }
+        let .Ok(author) = try std.json.decode<marrow.mito_threads.InputAuthor>(raw) else { continue }
+        let cid = web_cid(db, d.db_path, session, now) ?? continue
+        let prompt = "${marrow.mito_threads.format_sender_block(author)}\n$text"
+        let req = ChatSendRequest {
+            control_submission: .Some(id), web_author: .Some(author.clone()),
+            web_session: true, place_id: session.clone(), conversation_id: .Some(cid), thing_id: .Some("chat-$session"),
+            prompt,
+            principal: marrow.mito_threads.input_author_key(author), model: json_opt_str_field(model, "model"),
+            thinking_level: json_opt_str_field(model, "thinking"),
+        }
+        if !started.insert(session.clone()) || !web_model_valid(d.agent_config, model)
+            || !control_take(db, id, session, now, false) { continue }
+        fx.chats.push((0, false, PendingChatLaunch { call_id: 0, hold_id: 0, origin: .None, req }))
+        fx.web_changed = true
+    }
+}

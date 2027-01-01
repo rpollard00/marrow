@@ -381,7 +381,9 @@ int32_t bp_roam_net_unix_connect(
  * 3. Nonblocking poll() Multiplexer & Stream I/O
  * ============================================================================ */
 
-int32_t bp_roam_net_poll(
+int32_t bp_roam_net_poll_io(
+    const uint8_t *writing,
+    uint64_t writing_len,
     const int32_t *fds,
     uint64_t fds_len,
     uint32_t *out_revents,
@@ -395,12 +397,12 @@ int32_t bp_roam_net_poll(
         return 0;
     }
     if (!fds || !out_revents || revents_len < fds_len) return -EINVAL;
-    if (fds_len > 1024u) return -EINVAL;
+    if (fds_len > 1024u || (writing && writing_len != fds_len)) return -EINVAL;
 
     struct pollfd pfds[1024];
     for (uint64_t i = 0u; i < fds_len; i++) {
         pfds[i].fd = fds[i];
-        pfds[i].events = fds[i] >= 0 ? POLLIN : 0;
+        pfds[i].events = fds[i] < 0 ? 0 : (writing && writing[i] ? POLLOUT : POLLIN);
         pfds[i].revents = 0;
         out_revents[i] = 0u;
     }
@@ -414,10 +416,24 @@ int32_t bp_roam_net_poll(
     for (uint64_t i = 0u; i < fds_len; i++) {
         uint32_t mask = 0u;
         if ((pfds[i].revents & POLLIN) != 0) mask |= 1u;
+        if ((pfds[i].revents & POLLOUT) != 0) mask |= 4u;
         if ((pfds[i].revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) mask |= 2u;
         out_revents[i] = mask;
     }
     return (int32_t)rc;
+}
+
+int32_t bp_roam_net_poll(
+    const int32_t *fds, uint64_t fds_len, uint32_t *out_revents, uint64_t revents_len, int32_t timeout_ms
+) {
+    return bp_roam_net_poll_io(NULL, 0, fds, fds_len, out_revents, revents_len, timeout_ms);
+}
+
+int32_t bp_roam_net_send_some(int32_t fd, const uint8_t *data, uint64_t len) {
+    if (fd < 0 || !data || len == 0 || len > INT32_MAX) return -EINVAL;
+    ssize_t n = send(fd, data, (size_t)len, MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+    return n > 0 ? (int32_t)n : -EPIPE;
 }
 
 int32_t bp_roam_net_read(

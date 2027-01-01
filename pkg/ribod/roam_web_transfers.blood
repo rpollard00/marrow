@@ -1,0 +1,348 @@
+namespace marrow.ribod
+
+priv fn file_address(mut host: DaemonHost, db: marrow.cyto_sqlite.Db, who: marrow.ribo_auth.Principal,
+    params: str, call: u64, method: u64, body: str, now: i64, reach: marrow.ribo_client.FilesReach) -> marrow.ribo_chord.WireFrame
+    needs { std.sys.Random, marrow.ribo_client.PosixNet, marrow.cyto_sqlite.SqlSys, std.sys.Fs, marrow.sys.PiSysFfi }
+{
+    let ws = web_id(params)
+    if who.kind != "person" || who.sign_in.is_empty() || json_opt_str_field(params, "machine") != .Some("local")
+        || !marrow.ribo_client.valid_workspace_id(ws) || !web_live(db, ws) { return web_failure(call, "Files unavailable") }
+    if reach == .None || (method == 12 && reach != .Use) { return web_failure(call, "Upload requires Use") }
+    let path = json_opt_str_field(body, "path") ?? ""
+    let upload = method == 0 || method == 12
+    if upload {
+        let name = json_opt_str_field(body, "name") ?? ""
+        if !marrow.ribo_client.valid_upload_name(name) { return web_failure(call, "Invalid file name") }
+        if method == 0 {
+            let .Ok(seed) = csprng_hex(16) else { return web_failure(call, "Cannot allocate attachment") }
+            let .Ok((_, target)) = marrow.ribo_client.attach_target("${host.data_dir}/uploads", ws, name, seed)
+                else { return web_failure(call, "Cannot create attachment folder") }
+            path = target
+        } else {
+            let folder = json_opt_str_field(body, "folder") ?? ""
+            if !folder.starts_with("/") { return web_failure(call, "An absolute folder is required") }
+            let .Ok(dir) = try web_folder(folder) else { return web_failure(call, "Folder unavailable") }
+            path = marrow.ribo_client.joined(dir, name)
+        }
+    }
+    if !path.starts_with("/") || !marrow.ribo_client.valid_file_path_strict(path) { return web_failure(call, "Invalid file path") }
+    if method == 8 && !marrow.ribo_client.is_page(path) { return web_failure(call, "Expected HTML") }
+    if !upload && reach != .Use && marrow.ribo_client.check_reachable_path(path, reach) is .Err(e) {
+        return web_failure(call, e.message)
+    }
+    let route = if upload { marrow.ribo_client.upload_path(ws, "local", path) }
+        else if method == 8 { marrow.ribo_client.page_path(ws, "local", path) }
+        else { marrow.ribo_client.download_path(ws, "local", path) }
+    let lasts = if upload { "once" } else if method == 8 { "hour" } else { json_opt_str_field(body, "lasts") ?? "once" }
+    let ttl: i64 = match lasts {
+        "once" => marrow.ribo_auth.URL_TOKEN_ONCE_MS
+        "hour" => 3600000
+        "day" => 86400000
+        _ => return web_failure(call, "Invalid download lifetime")
+    }
+    let .Ok((url, _)) = try marrow.ribo_auth.mint_url_token(mut host.file_tokens, who.sign_in, route, now, ttl, lasts == "once")
+        else { return web_failure(call, "Cannot sign file URL") }
+    if method == 0 && reach is .Read { .. } {
+        // Index by the same digest as the one-use URL. A bearer for the
+        // same person and path cannot redeem an attachment slot.
+        for key in host.attachments.keys_view().to_vec() {
+            if host.attachments.get_view(key) is .Some(entry) && entry.0 <= now { let _ = host.attachments.remove(key) }
+        }
+        let issued = host.file_tokens.entries[host.file_tokens.entries.len() - 1]
+        let slots = marrow.ribo_client.AttachSlots.new()
+        let secret = slots.issue("local", path, who.person)
+        url.push("&${marrow.ribo_client.SLOT_PARAM}=$secret")
+        host.attachments.insert(issued.hash_hex.clone(), (issued.expires_at, move slots))
+    }
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("url", url)
+        if method == 0 { w.field_str("path", path) }
+    }
+    web_result(call, w.finish())
+}
+
+priv fn transfer_reply(status: u16) -> Vec<u8> {
+    let reason = match status {
+        200 => "OK"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        413 => "Payload Too Large"
+        _ => "Transfer failed"
+    }
+    build_http_response(status, reason, "application/json", "{}")
+}
+
+priv fn download_response(move file: marrow.ribo_client.HttpRouteResponse, length: u64) -> Vec<u8> {
+    let code = match file.status {
+        200 => "200 OK"
+        206 => "206 Partial Content"
+        416 => "416 Range Not Satisfiable"
+        _ => return transfer_reply(file.status)
+    }
+    let b = std.bytes.Bytes.with_capacity(file.body.len() + 512)
+    b.push_str("HTTP/1.1 $code\r\nCache-Control: no-store\r\nConnection: close\r\nAccept-Ranges: bytes\r\n")
+    b.push_str("Content-Type: ${file.content_type}\r\nX-Content-Type-Options: nosniff\r\n")
+    if file.content_range is .Some(range) { b.push_str("Content-Range: $range\r\n") }
+    if !file.content_disposition.is_empty() {
+        let disposition = file.content_disposition.replace("\r", "_").replace("\n", "_")
+        b.push_str("Content-Disposition: $disposition\r\n")
+    }
+    if file.csp is .Some(csp) { b.push_str("Content-Security-Policy: $csp\r\n") }
+    if file.x_frame_options is .Some(xfo) { b.push_str("X-Frame-Options: $xfo\r\n") }
+    b.push_str("Content-Length: $length\r\n\r\n")
+    b.push_bytes(file.body.view_of())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv const DOWNLOAD_BLOCK: u64 = 65536
+
+priv struct WebDownload {
+    workspace: str
+    who: marrow.ribo_auth.Principal
+    reach: marrow.ribo_client.FilesReach
+    star: Option<str>
+    page: bool
+    next: u64
+    end: u64
+    total: u64
+    sent: u64 = 0
+}
+
+// Bound even an open-ended Range to one block. Each range goes through
+// ribo_client's pinned directory walk and normal page / path checks.
+priv fn start_file_download(mut client: HttpClientSlot, ws: str, who: marrow.ribo_auth.Principal,
+    path: str, star: Option<str>, reach: marrow.ribo_client.FilesReach, req: HttpRequest, page: bool, framer: Option<str>)
+    -> Vec<u8> needs { std.sys.Fs, marrow.ribo_client.PosixNet } {
+    let info = match marrow.ribo_client.file_info_at(path, reach) {
+        .Ok(row) => row
+        .Err(e) => return transfer_reply(if e.code == "forbidden" { 403 } else { 404 })
+    }
+    if info.kind != .File { return transfer_reply(404) }
+    let range = req.headers.get_cloned_str("range")
+    let start = 0u64
+    let end = info.size
+    if range is .Some(header) {
+        let .Satisfied(r) = http.parse_byte_range(header, info.size) else {
+            let bad = marrow.ribo_client.http_error_resp(416)
+            bad.content_range = .Some("bytes */${info.size}")
+            return download_response(move bad, 0)
+        }
+        start = r.start
+        end = r.end
+    }
+    let next = start + std.num.min(end - start, DOWNLOAD_BLOCK)
+    let first: Option<str> = if next == 0 { .None } else { .Some("bytes=$start-${next - 1}") }
+    let urls = marrow.ribo_client.SignedUrlStore.new()
+    let file = marrow.ribo_client.handle_download_route(ws, "local", star, reach, .None, first, page, framer, mut urls)
+    if file.status != 206 && file.status != 200 { return download_response(move file, 0) }
+    if file.body.len() != next - start { return transfer_reply(404) }
+    if range.is_none() {
+        file.status = 200
+        file.content_range = .None
+    } else {
+        file.content_range = .Some("bytes $start-${end - 1}/${info.size}")
+    }
+    if next < end {
+        client.download = .Some(WebDownload { workspace: ws.clone(), who: who.clone(), reach: reach.clone(),
+            star: star.clone(), page, next, end, total: info.size })
+    }
+    download_response(move file, end - start)
+}
+
+// One nonblocking send per writable event. A revoked stream closes short
+// of Content-Length, without inserting another HTTP response into its body.
+priv fn continue_file_download(mut client: HttpClientSlot, host: DaemonHost, db: marrow.cyto_sqlite.Db,
+    admission: marrow.ribo_things.RoamAdmission) -> bool
+    needs { RoamNetFfi, std.sys.Fs, marrow.cyto_sqlite.SqlSys, marrow.ribo_client.PosixNet } {
+    let .Some(d) = std.mem.replace(mut client.download, .None) else { return false }
+    if file_access(host, db, admission, d.who, d.workspace) != d.reach { return false }
+    if d.sent == client.recv_buf.len() {
+        let end = d.next + std.num.min(d.end - d.next, DOWNLOAD_BLOCK)
+        let urls = marrow.ribo_client.SignedUrlStore.new()
+        let file = marrow.ribo_client.handle_download_route(d.workspace, "local", d.star, d.reach, .None,
+            .Some("bytes=${d.next}-${end - 1}"), d.page, .None, mut urls)
+        if file.status != 206 || file.content_range != .Some("bytes ${d.next}-${end - 1}/${d.total}") { return false }
+        client.recv_buf = file.body
+        d.next = end
+        d.sent = 0
+    }
+    let n = RoamNetFfi.send_some(client.fd, client.recv_buf.view_of()[d.sent..client.recv_buf.len()])
+    if n < 0 { return false }
+    d.sent += n.to_u64()
+    if d.sent == client.recv_buf.len() && d.next == d.end { return false }
+    client.download = .Some(move d)
+    true
+}
+
+// Owns the temporary file until commit, disconnect, or daemon shutdown.
+priv struct WebUpload {
+    fd: i32
+    temp: str
+    folder: str
+    target: str
+    workspace: str
+    who: marrow.ribo_auth.Principal
+    reach: marrow.ribo_client.FilesReach
+    length: u64
+    received: u64 = 0
+    decoder: Option<http.ChunkedDecoder> = .None
+}
+
+priv fn upload_warning(message: str) needs { RoamNetFfi } {
+    let _ = RoamNetFfi.write_fd(2, std.bytes.of_str("roamd: ${std.json.encode(message)}\n").view_of())
+}
+
+priv fn remove_upload(temp: str) needs { RoamNetFfi, std.sys.Fs } {
+    if (try std.sys.Fs.remove(temp)) is .Err(e) { upload_warning("Temporary upload $temp was not removed: ${e.kind}") }
+}
+
+priv fn discard_upload(upload: Option<WebUpload>) needs { RoamNetFfi, std.sys.Fs } {
+    if upload is .Some(u) {
+        std.sys.close_quiet(std.os.from_raw(u.fd))
+        remove_upload(u.temp)
+    }
+}
+
+// Use follows the machine at its own workspace. A session-only grant
+// permits reading the session location and its separate attachment folder.
+priv fn file_reach(sessions: marrow.mito_threads.SessionStore, data: str, db: marrow.cyto_sqlite.Db,
+    admission: marrow.ribo_things.RoamAdmission, person: str, workspace: str) -> marrow.ribo_client.FilesReach
+    needs { marrow.cyto_sqlite.SqlSys } {
+    if web_plugin_denied(admission.policy.plugins.deny.view_of(), "pi.files.files") || !web_live(db, workspace) { return .None }
+    let caller = marrow.mito_threads.SessionPrincipal.Person { person_id: person.clone(), name: person.clone() }
+    let .Ok(.Some(role)) = try sessions.effective_workspace_role(workspace, caller) else { return .None }
+    if role == .None || (try sessions.is_thing_visible_at(workspace, "local")) != .Ok(true) { return .None }
+    let .Ok(.Some(device)) = try sessions.get_machine("local") else { return .None }
+    if !device.reachable { return .None }
+    let .Ok(.Some(local)) = try sessions.effective_thing_role(workspace, "local", caller) else { return .None }
+    let .Ok(machine) = try sessions.effective_thing_role(device.workspace_id, "local", caller) else { return .None }
+    if machine is .Some(grant) && marrow.mito_threads.machine_role_ticks(grant, false).contains("use") { return .Use }
+    if local == .None { return .None }
+    let folders: Vec<str> = ["$data/uploads/$workspace"]
+    if (try sessions.get_agent_by_session(workspace)) is .Ok(.Some(agent))
+        && agent.location is .Some(loc) && loc.machine == "local" { folders.push(loc.folder.clone()) }
+    .Read { folders }
+}
+
+priv fn file_access(host: DaemonHost, db: marrow.cyto_sqlite.Db, admission: marrow.ribo_things.RoamAdmission,
+    who: marrow.ribo_auth.Principal, workspace: str) -> marrow.ribo_client.FilesReach needs { marrow.cyto_sqlite.SqlSys } {
+    if who.kind != "person" || web_lookup(db, "SELECT person FROM roam_sign_ins WHERE sign_in=?1", who.sign_in) != .Some(who.person.clone()) {
+        return .None
+    }
+    file_reach(host.sessions, host.data_dir, db, admission, who.person, workspace)
+}
+
+priv fn file_framer(host: DaemonHost, req: HttpRequest) -> Option<str> {
+    if !marrow.ribo_radius.verify_relayed_request_secret(false, req.headers.get_cloned_str("x-pi-radius-secret"), host.relay_secret) {
+        return .None
+    }
+    let shell = req.headers.get_cloned_str("x-pi-radius-shell") ?? return .None
+    let .Ok(base) = try std.url.parse(host.relay_base ?? return .None) else { return .None }
+    if !marrow.ribo_radius.is_radius_origin(shell) || base.origin() != shell { return .None }
+    .Some(base.origin())
+}
+
+priv fn continue_file_upload(mut client: HttpClientSlot, bytes: [u8], mut host: DaemonHost,
+    db: marrow.cyto_sqlite.Db, admission: marrow.ribo_things.RoamAdmission) -> Option<Vec<u8>>
+    needs { RoamNetFfi, std.sys.Fs, marrow.cyto_sqlite.SqlSys }
+{
+    let .Some(u) = std.mem.replace(mut client.upload, .None) else { return .Some(transfer_reply(400)) }
+    let fd = std.os.from_raw(u.fd)
+    let landed = false
+    let keep = false
+    defer {
+        if keep { let _ = std.os.into_raw(move fd) }
+        else {
+            std.sys.close_quiet(move fd)
+            if !landed { remove_upload(u.temp) }
+        }
+    }
+    if file_access(host, db, admission, u.who, u.workspace) != u.reach { return .Some(transfer_reply(403)) }
+    let done = false
+    if u.decoder is .Some(saved) {
+        let decoder = saved
+        let data = std.bytes.Bytes.new()
+        let _ = decoder.feed_bounded(bytes, mut data, marrow.ribo_client.FILES_UPLOAD_MAX - u.received) catch {
+            http.BadReply { .. } => return .Some(transfer_reply(400))
+            http.BodyTooLarge { .. } => return .Some(transfer_reply(413))
+        }
+        u.received += data.len()
+        if (try std.sys.Fs.write_all(fd, data.view_of())).is_err() { return .Some(transfer_reply(500)) }
+        done = decoder.is_done()
+        u.decoder = .Some(move decoder)
+    } else {
+        let count = std.num.min(bytes.len(), u.length - u.received)
+        if (try std.sys.Fs.write_all(fd, bytes[0..count])).is_err() { return .Some(transfer_reply(500)) }
+        u.received += count
+        done = u.received == u.length
+    }
+    if !done { keep = true; client.upload = .Some(u.clone()); return .None }
+    if (try std.sys.Fs.sync(fd, .Stable)).is_err() || (try std.sys.Fs.rename(u.temp, u.target)).is_err() {
+        return .Some(transfer_reply(500))
+    }
+    landed = true
+    // Rename commits the upload. A directory flush failure cannot undo it.
+    if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(u.folder))) is .Err(e) {
+        upload_warning("Upload landed but folder ${u.folder} was not flushed: ${e.kind}")
+    }
+    let _ = host.uploaded_folders.insert(u.folder.clone())
+    .Some(transfer_reply(200))
+}
+
+priv fn file_http(req: HttpRequest, bytes: [u8], mut client: HttpClientSlot, mut host: DaemonHost,
+    db: marrow.cyto_sqlite.Db, admission: marrow.ribo_things.RoamAdmission, now: i64) -> Option<Vec<u8>>
+    needs { RoamNetFfi, std.sys.Random, std.sys.Fs, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi, marrow.ribo_client.PosixNet }
+{
+    let parts = req.path.split("/")
+    if parts.len() < 7 { return .Some(transfer_reply(400)) }
+    let put = parts[3] == "upload" && req.method == "PUT"
+    if !put && (req.method != "GET" || (parts[3] != "download" && parts[3] != "page")) { return .Some(transfer_reply(404)) }
+    let ws = parts[4]
+    let machine = parts[5]
+    let star: Option<str> = .Some(std.text.join(parts.slice(6, parts.len()), "/"))
+    let path = marrow.ribo_client.transfer_segments_path(star) ?? return .Some(transfer_reply(400))
+    if !path.starts_with("/") || !marrow.ribo_client.valid_file_subject(machine, path)
+        || !marrow.ribo_client.valid_workspace_id(ws) { return .Some(transfer_reply(400)) }
+    let token = parse_query_param(req.query, marrow.ribo_auth.URL_TOKEN_PARAM)
+    let bearer = req.headers.get_cloned_str("authorization")
+    let .Ok(.Some(auth)) = try marrow.ribo_auth.authenticate_http_principal(db, mut host.file_tokens, req.path,
+        bearer, token, now)
+        else { return .Some(transfer_reply(401)) }
+    let reach = file_access(host, db, admission, auth.principal, ws)
+    if machine != "local" || reach == .None { return .Some(transfer_reply(403)) }
+    // Authentication, expiry, revocation and one-use consumption are handled by ribo_auth.
+    if !put {
+        return .Some(start_file_download(mut client, ws, auth.principal, path, star, reach, req, parts[3] == "page", file_framer(host, req)))
+    }
+    if req.upload_length > marrow.ribo_client.FILES_UPLOAD_MAX { return .Some(transfer_reply(413)) }
+    let slots = marrow.ribo_client.AttachSlots.new()
+    if bearer.is_none() && token is .Some(signed) && (try marrow.ribo_auth.sha256_hex(signed)) is .Ok(hash)
+        && host.attachments.remove(hash) is .Some(entry) { slots = entry.1 }
+    let secret = parse_query_param(req.query, marrow.ribo_client.SLOT_PARAM)
+    if reach != .Use && (slots.slots.is_empty() || secret.is_none()) { return .Some(transfer_reply(403)) }
+    let name = marrow.ribo_client.last_name(path)
+    if !marrow.ribo_client.valid_upload_name(name) { return .Some(transfer_reply(400)) }
+    let parent = marrow.ribo_client.parent_path(path) ?? return .Some(transfer_reply(400))
+    let folder = marrow.ribo_client.resolve_realpath_strict(parent) ?? return .Some(transfer_reply(404))
+    let .Ok(seed) = csprng_hex(16) else { return .Some(transfer_reply(500)) }
+    if !req.upload_chunked && bytes.len() >= req.upload_length {
+        let urls = marrow.ribo_client.SignedUrlStore.new()
+        let errors: Vec<str> = []
+        let status = marrow.ribo_client.handle_upload_route(ws, machine, star, auth.principal.person, reach,
+            req.upload_length, bytes[0..req.upload_length], secret, .None, seed, mut slots, mut urls, mut errors)
+        for e in errors { upload_warning(e) }
+        if status == 200 { let _ = host.uploaded_folders.insert(folder) }
+        return .Some(transfer_reply(status))
+    }
+    let target = marrow.ribo_client.joined(folder, name)
+    if reach != .Use && !slots.take(machine, target, auth.principal.person, secret ?? "") { return .Some(transfer_reply(403)) }
+    let temp = marrow.ribo_client.joined(folder, ".pi-roam-upload-$seed")
+    let .Ok(file) = try std.sys.Fs.open(temp, .CreateNew) else { return .Some(transfer_reply(404)) }
+    client.upload = .Some(WebUpload { fd: std.os.into_raw(move file), temp, folder: folder.clone(),
+        target, reach, workspace: ws.clone(), who: auth.principal.clone(),
+        length: req.upload_length, decoder: if req.upload_chunked { .Some(http.ChunkedDecoder.new()) } else { .None } })
+    continue_file_upload(mut client, bytes, mut host, db, admission)
+}
