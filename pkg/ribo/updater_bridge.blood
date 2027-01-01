@@ -44,6 +44,33 @@ pub enum UpdateWorkDone {
     Applied { state: UpdateState }
 }
 
+// A recurring check can supersede an offer, but cannot undo a download or
+// a staged restart. An offline or failed check returns Idle.
+priv fn accept_update_result(mut current: UpdateState, move result: UpdateWorkDone) {
+    match move result {
+        .Applied { state } => { current = state }
+        .Checked { state } => {
+            if current is .Idle || current is .Checking {
+                current = state
+            } else if current is .Available { manifest: old } && state is .Available { manifest: next }
+                && ((try marrow.update.is_newer(next.version, old.version)).ok() ?? false) {
+                current = state
+            }
+        }
+    }
+}
+
+priv fn sync_update_activation(mut active: bool, focused: bool, requests: std.sync.Channel<UpdateWorkReq>) {
+    if active != focused && requests.try_send(.Activation { active: focused }).is_ok() {
+        active = focused
+    }
+}
+
+priv fn answer_reminder(state: UpdateState, answer: marrow.update.ReminderAnswer, requests: std.sync.Channel<UpdateWorkReq>) -> bool {
+    let .Reminder { question, .. } = state else { return false }
+    requests.try_send(.Answered { question, answer }).is_ok()
+}
+
 pub struct UpdatePillColors {
     pub bg: ui.Color
     pub hover_bg: ui.Color
@@ -384,6 +411,14 @@ priv fn UpdateWorker.ready_state(worker: UpdateWorker) -> UpdateState {
     .ReadyToRestart { version: version.clone(), restart_bin: restart_bin.clone() }
 }
 
+priv fn update_activation_state(mut worker: UpdateWorker, active: bool, now_ms: u64) -> Option<UpdateState> {
+    let before = worker.machine.visible_question(worker.active)
+    worker.active = active
+    let _ = worker.machine.take(.Tick { active }, now_ms)
+    if worker.machine.visible_question(active) == before { return .None }
+    .Some(worker.ready_state())
+}
+
 priv fn UpdateWorker.check(mut worker: UpdateWorker, config: UpdateConfig, now_ms: u64) -> UpdateState
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
 {
@@ -454,11 +489,8 @@ pub fn ribo_update_worker_loop(
                     }
                 }
                 .Activation { active } => {
-                    let before = worker.machine.visible_question(worker.active)
-                    worker.active = active
-                    let _ = worker.machine.take(.Tick { active }, now_ms)
-                    if worker.machine.visible_question(active) == before { continue }
-                    .Applied { state: worker.ready_state() }
+                    let state = update_activation_state(mut worker, active, now_ms) ?? continue
+                    .Applied { state }
                 }
                 .Answered { question, answer } => {
                     if worker.machine.take(.Answered { question, answer }, now_ms).is_empty() { continue }
@@ -505,4 +537,123 @@ test "updater bridge preserves the pin and exposes a due question only while act
     assert worker.machine.take(.Answered { question: 1, answer: .Later }, due + 1).len() == 1
     assert worker.wait_ms(due + 1) == .Some(604_800_000)
     assert worker.ready_state() is .ReadyToRestart { .. }
+}
+
+// Keep the weekly question independent of page dialogs, server restarts and
+// the tray. A Wayland focus transfer to this window keeps the app active.
+@derive(Copy)
+priv struct ReminderApp {
+    theme: ui.tokens.Theme
+    answer: Option<marrow.update.ReminderAnswer> = .None
+}
+
+impl ui.App<marrow.update.ReminderAnswer> for ReminderApp {
+    fn draw(app: ReminderApp, mut v: ui.View<marrow.update.ReminderAnswer>) {
+        let palette = chrome_palette(app.theme)
+        let surface = v.style(ui.Style { bg: .Some(palette.surface), pad: ui.Insets.all(24.0) })
+        v.col("reminder", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 16.0, style: surface }, |mut v| {
+            v.describe_dialog()
+            let title = v.style(ui.Style { color: .Some(palette.text), font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD) })
+            v.text("title", "An update is ready", title)
+            let body = v.style(ui.Style { color: .Some(palette.text), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+            v.text("message", "Restart Ribo to update?", body)
+            v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }, |mut v| {
+                ui.kit.button(mut v, "later", "Later", ui.kit.ButtonStyle { kind: .Secondary, size: .Md }, app.theme, .Later)
+                ui.kit.button(mut v, "restart", "Restart to Update", ui.kit.ButtonStyle { kind: .Primary, size: .Md }, app.theme, .Restart)
+            })
+        })
+    }
+
+    fn on(mut app: ReminderApp, answer: marrow.update.ReminderAnswer, mut _cmds: ui.Cmds<marrow.update.ReminderAnswer>) {
+        app.answer = .Some(answer)
+    }
+}
+
+priv const PROMPT_EVENT_BYTES: u64 = 64 * RAW_EVENT_BYTES
+
+priv struct UpdatePrompt {
+    question: u64
+    window: marrow.ribo_host.HostWindow
+    focused: bool = false
+    scene: ui.Scene<marrow.update.ReminderAnswer> = ui.Scene.open(64, 480.0, 360.0)
+    app: ReminderApp
+    backend: CaptureBackend
+    text: AppTextSystem = AppTextSystem {}
+    events: Vec<u8> = Vec.filled(PROMPT_EVENT_BYTES, 0u8)
+}
+
+priv fn close_update_prompt(mut prompt: Option<UpdatePrompt>) needs { marrow.ribo_host.HostSys } {
+    if std.mem.replace(mut prompt, .None) is .Some(old) {
+        old.window.close()
+        old.scene.close()
+    }
+}
+
+priv fn update_prompt_input(mut prompt: UpdatePrompt, ev: RawHostEvent) needs { marrow.ribo_host.HostSys } {
+    let x = ev.a.to_f32() / 16.0f32
+    let y = ev.b.to_f32() / 16.0f32
+    match ev.kind {
+        EV_FOCUS => { prompt.focused = true }
+        EV_BLUR => { prompt.focused = false }
+        EV_QUIT => { prompt.app.answer = .Some(.Later) }
+        EV_KEY if ev.mods & MOD_REPEAT == 0 => {
+            if ev.a == KEY_ESCAPE { prompt.app.answer = .Some(.Later) }
+            if ev.a == KEY_ENTER { prompt.app.answer = .Some(.Restart) }
+        }
+        EV_RESIZE if x > 0.0 && y > 0.0 => prompt.scene.input(mut prompt.app, .Resize { width: x, height: y })
+        EV_SCALE if ev.a > 0 => {
+            let scale = ev.a.to_f32() / 120.0f32
+            prompt.text.calibrate(scale)
+            prompt.scene.set_pixel_scale(scale)
+        }
+        EV_MOVE => prompt.scene.input(mut prompt.app, .Move { x, y })
+        EV_DOWN if (ev.mods >> BUTTON_SHIFT) & 0x3Fu32 == BUTTON_LEFT => {
+            if y < 32.0 { prompt.window.begin_move() } else { prompt.scene.input(mut prompt.app, .Down { x, y }) }
+        }
+        EV_UP if (ev.mods >> BUTTON_SHIFT) & 0x3Fu32 == BUTTON_LEFT => prompt.scene.input(mut prompt.app, .Up { x, y })
+        _ => {}
+    }
+}
+
+priv fn pump_update_prompt(
+    mut slot: Option<UpdatePrompt>, state: UpdateState, focused: bool, has_windows: bool,
+    theme: ui.tokens.Theme, app_id: str
+) -> (bool, Option<marrow.update.ReminderAnswer>) needs { marrow.ribo_host.HostSys } {
+    let .Reminder { question, .. } = state else {
+        close_update_prompt(mut slot)
+        return (false, .None)
+    }
+    if !has_windows || (slot is .Some(old) && old.question != question) { close_update_prompt(mut slot) }
+    if slot.is_none() && focused {
+        let window = marrow.ribo_host.HostWindow.open(480, 360, "Update Ribo", app_id)
+        if !window.is_open() { return (false, .None) }
+        window.set_theme(theme_is_light(theme))
+        let text = AppTextSystem {}
+        text.calibrate(1.0)
+        slot = .Some(UpdatePrompt { question, window, app: ReminderApp { theme }, backend: CaptureBackend.new(theme), text })
+    }
+    let prompt = std.mem.replace(mut slot, .None) ?? return (false, .None)
+    let count = marrow.ribo_host.HostSys.window_poll_events(prompt.window.handle, mut prompt.events.items.slice_mut(0, PROMPT_EVENT_BYTES))
+    for i in 0..count {
+        let ev = decode_raw_event(prompt.events.view_of(), i)
+        update_prompt_input(mut prompt, ev)
+        if prompt.app.answer.is_some() { break }
+    }
+    let active = prompt.focused
+    let answer = prompt.app.answer
+    if answer.is_some() || (!focused && !active) {
+        prompt.window.close()
+        prompt.scene.close()
+    } else {
+        if count > 0 || !prompt.backend.has_frame {
+            let _ = prompt.scene.step(prompt.app, mut prompt.backend, prompt.text)
+            let fb = prompt.backend.fb
+            let _ = marrow.ribo_host.HostSys.window_present_fb(
+                prompt.window.handle, fb.tris.view_of(), fb.quads.view_of(), fb.runs.view_of(),
+                prompt.backend.text_bytes.view_of(), fb.strokes.view_of(), fb.images.view_of(), fb.clips.view_of()
+            )
+        }
+        slot = .Some(move prompt)
+    }
+    (active, answer)
 }
