@@ -469,6 +469,7 @@ Exec=ribo %U
 Icon=ribo
 Terminal=false
 Categories=Development;IDE;
+MimeType=x-scheme-handler/com.earendil.pi-roam;
 StartupWMClass=com.earendil.pi-roam
 EOF
 

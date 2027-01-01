@@ -151,6 +151,16 @@ case "$(uname -m)" in
   *) fail "unsupported architecture $(uname -m); Linux x86_64 is required" ;;
 esac
 
+glibc_version="$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '$1 == "glibc" { print $2 }')"
+if [ -z "$glibc_version" ]; then
+  glibc_version="$(LC_ALL=C ldd --version 2>/dev/null | awk 'NR == 1 && /GLIBC|GNU libc/ { print $NF }')"
+fi
+if [ -z "$glibc_version" ]; then
+  step "Warning: could not detect host glibc. Marrow release binaries require glibc 2.38 or newer."
+elif printf '%s\n' "$glibc_version" | awk -F. '{ exit !($1 < 2 || ($1 == 2 && $2 < 38)) }'; then
+  step "Warning: detected glibc $glibc_version. Marrow release binaries require glibc 2.38 or newer and may fail to start. Upgrade your distribution or build from source."
+fi
+
 case "$channel" in
   stable | nightly) ;;
   *) fail "MARROW_CHANNEL must be stable or nightly (got: ${channel})" ;;
@@ -430,6 +440,47 @@ verify_sha256() {
   [ "$actual" = "$expected" ] || fail "SHA-256 checksum mismatch for ${label} (expected ${expected}, got ${actual})"
 }
 
+install_desktop() {
+  icon_dir="$xdg_data_home/icons/hicolor/scalable/apps"
+  mkdir -p "$xdg_data_home/applications" "$icon_dir"
+  if [ -f "$2" ]; then
+    cp "$2" "$icon_dir/ribo.svg"
+  else
+    # Keep the release icon available without executing or mounting the AppImage.
+    cat > "$icon_dir/ribo.svg" <<'EOF'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <rect width="128" height="128" rx="28" fill="#111318"/>
+  <circle cx="64" cy="64" r="42" fill="none" stroke="#e25845" stroke-width="8"/>
+  <circle cx="64" cy="64" r="22" fill="#e25845" opacity="0.22"/>
+  <circle cx="64" cy="64" r="11" fill="#f3f5f8"/>
+  <circle cx="94" cy="36" r="7" fill="#e8b85c"/>
+  <circle cx="34" cy="92" r="7" fill="#5cc4c0"/>
+</svg>
+EOF
+  fi
+
+  # Escape both the desktop string and its quoted Exec argument.
+  desktop_exec="$(printf '%s' "$1" | sed 's/\\/\\\\\\\\/g; s/["`$]/\\\\&/g; s/%/%%/g')"
+  cat > "${xdg_data_home}/applications/ribo.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Ribo
+GenericName=Marrow AI Workspace
+Comment=Native Wayland + Vulkan AI coding workspace
+Exec="$desktop_exec" %U
+Icon=ribo
+Terminal=false
+Categories=Development;IDE;Utility;
+MimeType=x-scheme-handler/com.earendil.pi-roam;
+StartupWMClass=com.earendil.pi-roam
+EOF
+
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$xdg_data_home/applications" ||
+      step "Warning: could not refresh the desktop database for Ribo links."
+  fi
+}
+
 # Resolve latest-linux.json URL
 manifest_url=""
 if [ -n "$update_url" ]; then
@@ -488,7 +539,7 @@ if [ "$install_mode" = "appimage" ]; then
   [ -n "$asset_url" ] || fail "release ${version} does not include an AppImage asset"
   [ -n "$asset_sha" ] || fail "release ${version} AppImage entry is missing sha256"
 
-  mkdir -p "$apps_dir" "$bin_dir" "${xdg_data_home}/applications"
+  mkdir -p "$apps_dir" "$bin_dir"
   appimage_dest="${apps_dir}/Ribo.AppImage"
   appimage_tmp="${apps_dir}/.Ribo.AppImage.tmp.$$"
   trap 'rm -f "$appimage_tmp"; cleanup' EXIT
@@ -508,39 +559,24 @@ if [ "$install_mode" = "appimage" ]; then
   trap cleanup EXIT
 
   step "Installing .desktop launcher and CLI shims..."
-  cat > "${xdg_data_home}/applications/ribo.desktop" <<EOF
-[Desktop Entry]
-Type=Application
-Name=Ribo
-GenericName=Marrow AI Workspace
-Comment=Native Wayland + Vulkan AI coding workspace
-Exec=${appimage_dest} %U
-Icon=ribo
-Terminal=false
-Categories=Development;IDE;Utility;
-StartupWMClass=com.earendil.pi-roam
-EOF
+  install_desktop "$appimage_dest" ""
 
+  quoted_target="$(printf '%s' "$appimage_dest" | sed "s/'/'\\\\''/g")"
+  quoted_bin="$(printf '%s' "$bin_dir" | sed "s/'/'\\\\''/g")"
   write_shim() {
     shim_name="$1"
-    shim_entry="$2"
     shim_dest="${bin_dir}/${shim_name}"
     shim_tmp="${bin_dir}/.${shim_name}.tmp.$$"
-    quoted_target="$(printf '%sx' "$appimage_dest" | sed "s/'/'\\\\''/g")"
-    quoted_target="${quoted_target%x}"
-    if [ "$shim_entry" = "ribo" ]; then
-      printf '#!/bin/sh\nexec '\''%s'\'' "$@"\n' "$quoted_target" > "$shim_tmp"
-    else
-      printf '#!/bin/sh\nMARROW_APPIMAGE_ENTRYPOINT=%s exec '\''%s'\'' "$@"\n' "$shim_entry" "$quoted_target" > "$shim_tmp"
-    fi
+    printf "#!/bin/sh\nMARROW_BIN_DIR='%s' MARROW_APPIMAGE_ENTRYPOINT=%s exec '%s' \"\$@\"\n" \
+      "$quoted_bin" "$shim_name" "$quoted_target" > "$shim_tmp"
     chmod 0755 "$shim_tmp"
     mv -f "$shim_tmp" "$shim_dest"
   }
 
-  write_shim marrow marrow
-  write_shim ribo ribo
-  write_shim mito mito
-  write_shim ribod ribod
+  write_shim marrow
+  write_shim ribo
+  write_shim mito
+  write_shim ribod
 
   if "$interactive"; then printf '\r\033[2K' >&2; fi
   printf '  %sInstalled Marrow %s (AppImage)%s\n' "$green" "$version" "$reset" >&2
@@ -620,14 +656,7 @@ else
     fi
   done
 
-  if [ -f "${target_dir}/share/applications/ribo.desktop" ]; then
-    mkdir -p "${xdg_data_home}/applications"
-    cp "${target_dir}/share/applications/ribo.desktop" "${xdg_data_home}/applications/ribo.desktop"
-  fi
-  if [ -f "${target_dir}/share/icons/hicolor/scalable/apps/ribo.svg" ]; then
-    mkdir -p "${xdg_data_home}/icons/hicolor/scalable/apps"
-    cp "${target_dir}/share/icons/hicolor/scalable/apps/ribo.svg" "${xdg_data_home}/icons/hicolor/scalable/apps/ribo.svg"
-  fi
+  install_desktop "$bin_dir/ribo" "$target_dir/share/icons/hicolor/scalable/apps/ribo.svg"
 
   if "$interactive"; then printf '\r\033[2K' >&2; fi
   printf '  %sInstalled Marrow %s%s\n' "$green" "$version" "$reset" >&2
