@@ -69,6 +69,7 @@ struct BpWebView {
     WebKitInputMethodContext *im_ctx;
     GCancellable *cancellable;
     char host_nonce[33];
+    char download_nonce[33];
     char expected_origin[BP_ORIGIN_CAP];
     int navigation_mode;
     char last_error[512];
@@ -918,6 +919,12 @@ static bool bp_download_allowed(BpWebView *wv, WebKitURIRequest *req) {
         if ((referrer && !bp_same_origin(wv, referrer)) ||
             (origin && !bp_same_origin(wv, origin))) return false;
     }
+    if (g_str_has_prefix(uri, "data:")) {
+        // The view URI alone says nothing about which frame clicked the link.
+        const char *fragment = strchr(uri, '#');
+        return wv->expected_origin[0] && fragment && !strcmp(fragment + 1, wv->download_nonce) &&
+               bp_same_origin(wv, webkit_web_view_get_uri(wv->web_view));
+    }
     return bp_same_origin(wv, g_str_has_prefix(uri, "blob:") ? uri + 5 : uri);
 }
 
@@ -1017,6 +1024,10 @@ static gboolean on_decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *
                    bp_uri_is_radius_forward(uri)) {
             bp_wv_push_ev(wv, BP_WEB_EV_EXTERNAL_URI, 0, uri);
         } else if (wv->navigation_mode == BP_NAV_PI) {
+            if (g_str_has_prefix(uri, "data:") && bp_download_allowed(wv, req)) {
+                webkit_policy_decision_download(decision);
+                return TRUE;
+            }
             if (!strcmp(uri, "about:blank") ||
                 (!wv->expected_origin[0] && g_str_has_prefix(uri, "data:")) ||
                 (g_str_has_prefix(uri, "blob:") && bp_same_origin(wv, uri + 5))) return FALSE;
@@ -1396,6 +1407,7 @@ uint64_t blood_host_webview_open(const uint8_t *storage_dir, uint64_t storage_le
     wv->navigation_mode = BP_NAV_PI;
     wv->cancellable = g_cancellable_new();
     bp_gen_nonce_hex(wv->host_nonce);
+    bp_gen_nonce_hex(wv->download_nonce);
 
     g_strlcpy(wv->expected_origin, pin, sizeof(wv->expected_origin));
 
@@ -1447,19 +1459,18 @@ uint64_t blood_host_webview_open(const uint8_t *storage_dir, uint64_t storage_le
     webkit_user_content_manager_add_script(wv->ucm, us);
     webkit_user_script_unref(us);
 
-    // WPE 2.54 omits the source frame on data: downloads. Give downloads
-    // from the Pi a blob: URL carrying the creator origin, and reject raw
-    // data: requests. Detached anchors do not bubble clicks to the document.
-    const char *data_download =
+    // WPE omits the source frame for data: downloads. Mark clicks from the
+    // Pi with a private fragment, leaving decoding to WebKit. Fetching the
+    // data: URL to create a blob instead violates the Pi's connect-src.
+    g_autofree char *data_download = g_strdup_printf(
         "(() => {"
         "  try { if (top.location.origin !== location.origin) return; } catch { return; }"
         "  const click = HTMLAnchorElement.prototype.click;"
         "  const isData = a => a instanceof HTMLAnchorElement && a.hasAttribute('download') && a.protocol === 'data:';"
-        "  async function save(src, name) {"
-        "    const blob = await (await fetch(src)).blob();"
-        "    const url = URL.createObjectURL(blob);"
+        "  function save(src, name) {"
+        "    const url = new URL(src); url.hash = '%s';"
         "    const a = document.createElement('a'); a.href = url; a.download = name;"
-        "    click.call(a); setTimeout(() => URL.revokeObjectURL(url), 30000);"
+        "    click.call(a);"
         "  }"
         "  HTMLAnchorElement.prototype.click = function() {"
         "    if (this.isConnected || !isData(this)) return click.call(this);"
@@ -1469,7 +1480,7 @@ uint64_t blood_host_webview_open(const uint8_t *storage_dir, uint64_t storage_le
         "    const a = e.composedPath().find(isData);"
         "    if (a && !e.defaultPrevented) { e.preventDefault(); save(a.href, a.download); }"
         "  });"
-        "})();";
+        "})();", wv->download_nonce);
     us = webkit_user_script_new(data_download, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
                                 WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
     webkit_user_content_manager_add_script(wv->ucm, us);
