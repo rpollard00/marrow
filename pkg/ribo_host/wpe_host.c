@@ -56,6 +56,8 @@ typedef struct {
     WebKitNetworkSession *session;
 } BpSessionCache;
 
+enum { BP_NAV_NONE, BP_NAV_SIGN_IN, BP_NAV_PI };
+
 struct BpWebView {
     uint64_t handle;
     WebKitWebView *web_view;
@@ -68,6 +70,7 @@ struct BpWebView {
     GCancellable *cancellable;
     char host_nonce[33];
     char expected_origin[BP_ORIGIN_CAP];
+    int navigation_mode;
     char last_error[512];
     uint64_t doc_gen;
     uint32_t width_pt;
@@ -87,6 +90,9 @@ struct BpWebView {
 
     WebKitScriptDialog *pending_dialog;
     WebKitFileChooserRequest *pending_chooser;
+    WebKitWebView *pending_popup;
+    guint popup_cleanup;
+    bool popup_finished;
     BpActiveDownload active_dls[BP_MAX_ACTIVE_DOWNLOADS];
     uint64_t next_dl_id;
 
@@ -275,25 +281,14 @@ G_DECLARE_FINAL_TYPE(BpWpeClipboard, bp_wpe_clipboard, BP, WPE_CLIPBOARD, WPECli
 
 struct _BpWpeClipboard {
     WPEClipboard parent_instance;
+    bool importing;
 };
 
 G_DEFINE_FINAL_TYPE(BpWpeClipboard, bp_wpe_clipboard, WPE_TYPE_CLIPBOARD)
 
 static GBytes *bp_clipboard_read(WPEClipboard *clipboard, const char *format) {
     (void)clipboard;
-    if (!format) return NULL;
-    if (strcmp(format, "text/plain;charset=utf-8") != 0 && strcmp(format, "text/plain") != 0 &&
-        strcmp(format, "UTF8_STRING") != 0) {
-        return NULL;
-    }
-    uint8_t *buf = malloc(1024u * 1024u);
-    if (!buf) return NULL;
-    uint64_t n = blood_host_clipboard_get(buf, 1024u * 1024u);
-    if (n == 0) {
-        free(buf);
-        return NULL;
-    }
-    return g_bytes_new_take(buf, (gsize)n);
+    return bp_wl_clipboard_read(format);
 }
 
 static void bp_clipboard_changed(WPEClipboard *clipboard, GPtrArray *formats,
@@ -301,19 +296,15 @@ static void bp_clipboard_changed(WPEClipboard *clipboard, GPtrArray *formats,
     if (WPE_CLIPBOARD_CLASS(bp_wpe_clipboard_parent_class)->changed) {
         WPE_CLIPBOARD_CLASS(bp_wpe_clipboard_parent_class)->changed(clipboard, formats, is_local, content);
     }
-    if (!is_local || !content) return;
-    const char *txt = wpe_clipboard_content_get_text(content);
-    if (txt) {
-        blood_host_clipboard_set((const uint8_t *)txt, (uint64_t)strlen(txt));
-        return;
-    }
-    GBytes *b = wpe_clipboard_content_get_bytes(content, "text/plain;charset=utf-8");
-    if (!b) b = wpe_clipboard_content_get_bytes(content, "text/plain");
-    if (b) {
-        gsize sz = 0;
-        const uint8_t *p = (const uint8_t *)g_bytes_get_data(b, &sz);
-        if (p && sz > 0) blood_host_clipboard_set(p, (uint64_t)sz);
-    }
+    if (!is_local || !content || BP_WPE_CLIPBOARD(clipboard)->importing) return;
+    GBytes *plain = wpe_clipboard_content_get_bytes(content, "text/plain;charset=utf-8");
+    if (!plain) plain = wpe_clipboard_content_get_bytes(content, "text/plain");
+    if (!plain) plain = wpe_clipboard_content_get_bytes(content, "UTF8_STRING");
+    const char *text = wpe_clipboard_content_get_text(content);
+    g_autoptr(GBytes) fallback = !plain && text ? g_bytes_new(text, strlen(text)) : NULL;
+    GBytes *html = wpe_clipboard_content_get_bytes(content, "text/html");
+    if (!html) html = wpe_clipboard_content_get_bytes(content, "text/html;charset=utf-8");
+    bp_wl_clipboard_set(plain ? plain : fallback, html, wpe_clipboard_content_get_bytes(content, "image/png"));
 }
 
 static void bp_wpe_clipboard_class_init(BpWpeClipboardClass *klass) {
@@ -329,11 +320,59 @@ G_DECLARE_FINAL_TYPE(BpImContext, bp_im_context, BP, IM_CONTEXT, WebKitInputMeth
 
 struct _BpImContext {
     WebKitInputMethodContext parent_instance;
+    uint64_t handle;
+    bool focused;
+    char surrounding[4001];
+    guint cursor, anchor;
 };
 
 G_DEFINE_FINAL_TYPE(BpImContext, bp_im_context, WEBKIT_TYPE_INPUT_METHOD_CONTEXT)
 
-static void bp_im_context_class_init(BpImContextClass *klass) { (void)klass; }
+// text-input-v3 permits up to 4000 UTF-8 bytes, with both ends of the
+// selection inside the advertised window. WebKit reports byte indexes too.
+static void bp_im_surrounding(WebKitInputMethodContext *context, const char *text,
+                              guint length, guint cursor, guint anchor) {
+    BpImContext *im = BP_IM_CONTEXT(context);
+    BpWebView *wv = bp_wpe_get_ptr(im->handle);
+    if (!wv || !im->focused) return;
+    guint lo = MIN(cursor, anchor), hi = MAX(cursor, anchor);
+    if (!text || hi > length || hi - lo > 4000) {
+        text = "";
+        cursor = anchor = length = lo = hi = 0;
+    }
+    guint start = lo - MIN(lo, (4000 - (hi - lo)) / 2);
+    guint end = start + MIN(length - start, 4000u);
+    while (start < lo && (text[start] & 0xc0) == 0x80) start++;
+    while (end < length && end > hi && (text[end] & 0xc0) == 0x80) end--;
+    memcpy(im->surrounding, text + start, end - start);
+    im->surrounding[end - start] = 0;
+    im->cursor = cursor - start;
+    im->anchor = anchor - start;
+    bp_wl_set_surrounding(wv->target, im->surrounding, im->cursor, im->anchor);
+}
+
+void bp_wpe_delete_surrounding(BpVkTarget *target, uint32_t before, uint32_t after) {
+    if (!target) return;
+    for (size_t i = 0; i < BP_MAX_WEBVIEWS; i++) {
+        BpWebView *wv = g_webviews[i].wv;
+        if (!wv || wv->target != target) continue;
+        BpImContext *im = BP_IM_CONTEXT(wv->im_ctx);
+        guint lo = MIN(im->cursor, im->anchor), hi = MAX(im->cursor, im->anchor);
+        if (!im->focused || before > lo || hi + (uint64_t)after > strlen(im->surrounding)) return;
+        // WebKit's delete-surrounding signal counts UTF-16 units relative to
+        // the selection start. Reject incomplete UTF-8 spans.
+        glong offset, count;
+        const char *start = im->surrounding + lo - before;
+        g_autofree gunichar2 *prefix = g_utf8_to_utf16(start, before, NULL, &offset, NULL);
+        g_autofree gunichar2 *span = g_utf8_to_utf16(start, before + hi - lo + after, NULL, &count, NULL);
+        if (prefix && span) g_signal_emit_by_name(im, "delete-surrounding", -(gint)offset, (guint)count);
+        return;
+    }
+}
+
+static void bp_im_context_class_init(BpImContextClass *klass) {
+    WEBKIT_INPUT_METHOD_CONTEXT_CLASS(klass)->notify_surrounding = bp_im_surrounding;
+}
 static void bp_im_context_init(BpImContext *self) { (void)self; }
 
 #define BP_TYPE_DISPLAY (bp_wpe_display_get_type())
@@ -469,14 +508,44 @@ void bp_wpe_clipboard_notify_external(void) {
     if (!g_wpe_display) return;
     BpWpeDisplay *self = BP_WPE_DISPLAY(g_wpe_display);
     if (!self->clipboard) return;
-    GPtrArray *fmts = g_ptr_array_new_with_free_func(g_free);
-    g_ptr_array_add(fmts, g_strdup("text/plain;charset=utf-8"));
-    g_ptr_array_add(fmts, g_strdup("text/plain"));
+    GPtrArray *fmts = g_ptr_array_new_null_terminated(5, g_free, TRUE);
+    const char *formats[] = {"text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "text/html", "image/png"};
+    for (size_t i = 0; i < G_N_ELEMENTS(formats); ++i) {
+        if (bp_wl_clipboard_has(formats[i])) g_ptr_array_add(fmts, g_strdup(formats[i]));
+    }
     WPEClipboardClass *cc = WPE_CLIPBOARD_GET_CLASS(self->clipboard);
     if (cc && cc->changed) {
         cc->changed(self->clipboard, fmts, FALSE, NULL);
     }
     g_ptr_array_unref(fmts);
+}
+
+// WPE 2.54 enumerates external MIME types but DOM paste reads the local
+// content snapshot. Import on the paste gesture, without taking ownership of
+// the Wayland selection or pre-reading arbitrary clipboard data on focus.
+static void bp_prepare_paste(void) {
+    if (!bp_wl_clipboard_has("image/png") && !bp_wl_clipboard_has("text/html") &&
+        !bp_wl_clipboard_has("text/plain")) return;
+    WPEClipboard *clipboard = BP_WPE_DISPLAY(g_wpe_display)->clipboard;
+    WPEClipboardContent *content = wpe_clipboard_content_new();
+    const char *types[] = {"image/png", "text/html", "text/plain;charset=utf-8"};
+    for (size_t i = 0; i < G_N_ELEMENTS(types); i++) {
+        g_autoptr(GBytes) data = bp_clipboard_read(clipboard, types[i]);
+        if (!data) continue;
+        if (!strcmp(types[i], "text/plain;charset=utf-8")) {
+            gsize len;
+            const char *bytes = g_bytes_get_data(data, &len);
+            if (!len || !g_utf8_validate(bytes, len, NULL)) continue;
+            g_autofree char *text = g_strndup(bytes, len);
+            wpe_clipboard_content_set_text(content, text);
+        } else {
+            wpe_clipboard_content_set_bytes(content, types[i], data);
+        }
+    }
+    BP_WPE_CLIPBOARD(clipboard)->importing = true;
+    wpe_clipboard_set_content(clipboard, content);
+    BP_WPE_CLIPBOARD(clipboard)->importing = false;
+    wpe_clipboard_content_unref(content);
 }
 
 static void bp_wpe_display_init(BpWpeDisplay *self) { (void)self; }
@@ -506,6 +575,7 @@ bool bp_wpe_ensure_init(const char *render_node, bool force_shm) {
         return false;
     }
     wpe_display_set_primary(g_wpe_display);
+    bp_wpe_clipboard_notify_external();
     return true;
 }
 
@@ -723,79 +793,248 @@ static bool bp_uri_is_radius_forward(const char *uri) {
     return match;
 }
 
-static gboolean on_decide_policy(WebKitWebView *web_view,
-                                 WebKitPolicyDecision *decision,
-                                 WebKitPolicyDecisionType type,
-                                 gpointer user_data) {
-    (void)web_view;
+static bool bp_is_external_open_uri(const char *uri) {
+    if (!uri || !uri[0]) return false;
+    return g_ascii_strncasecmp(uri, "https://", 8) == 0 ||
+           g_ascii_strncasecmp(uri, "http://", 7) == 0 ||
+           g_ascii_strncasecmp(uri, "mailto:", 7) == 0;
+}
+
+static void bp_wv_clear_popup(BpWebView *wv) {
+    if (!wv) return;
+    if (wv->popup_cleanup) {
+        g_source_remove(wv->popup_cleanup);
+        wv->popup_cleanup = 0;
+    }
+    if (wv->pending_popup) {
+        WebKitWebView *popup = wv->pending_popup;
+        wv->pending_popup = NULL;
+        g_signal_handlers_disconnect_by_data(popup, wv);
+        webkit_web_view_stop_loading(popup);
+        webkit_web_view_try_close(popup);
+        g_object_unref(popup);
+    }
+}
+
+// Both timeout and idle sources use the generation-checked parent handle.
+// Replacing a popup or closing its parent cancels whichever source is armed.
+static gboolean bp_popup_cleanup(gpointer data) {
+    BpWebView *wv = bp_wpe_get_ptr((uintptr_t)data);
+    if (wv) {
+        wv->popup_cleanup = 0;
+        bp_wv_clear_popup(wv);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static void on_popup_close(WebKitWebView *popup, gpointer data) {
+    BpWebView *wv = data;
+    if (wv->pending_popup != popup || wv->popup_finished) return;
+    wv->popup_finished = true;
+    if (wv->popup_cleanup) g_source_remove(wv->popup_cleanup);
+    wv->popup_cleanup = g_idle_add(bp_popup_cleanup, (gpointer)(uintptr_t)wv->handle);
+}
+
+static gboolean on_popup_decide_policy(WebKitWebView *popup, WebKitPolicyDecision *decision,
+                                       WebKitPolicyDecisionType type, gpointer data) {
+    BpWebView *wv = data;
+    if (!wv->popup_finished && type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION) {
+        WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action(
+            WEBKIT_NAVIGATION_POLICY_DECISION(decision));
+        WebKitURIRequest *req = action ? webkit_navigation_action_get_request(action) : NULL;
+        const char *uri = req ? webkit_uri_request_get_uri(req) : NULL;
+        if (!uri || !*uri || !strcmp(uri, "about:blank")) return FALSE;
+        if (wv->navigation_mode == BP_NAV_PI && bp_is_external_open_uri(uri)) {
+            bp_wv_push_ev(wv, BP_WEB_EV_NEW_WINDOW, 0, uri);
+        }
+        on_popup_close(popup, wv);
+    }
+    webkit_policy_decision_ignore(decision);
+    return TRUE;
+}
+
+static WebKitWebView *on_create_web_view(WebKitWebView *web_view,
+                                         WebKitNavigationAction *action,
+                                         gpointer user_data) {
     BpWebView *wv = (BpWebView *)user_data;
+    if (!wv || wv->navigation_mode != BP_NAV_PI || !action) return NULL;
+    if (!webkit_navigation_action_is_user_gesture(action)) return NULL;
+    WebKitURIRequest *req = webkit_navigation_action_get_request(action);
+    const char *uri = req ? webkit_uri_request_get_uri(req) : NULL;
+    if (bp_is_external_open_uri(uri)) {
+        bp_wv_push_ev(wv, BP_WEB_EV_NEW_WINDOW, 0, uri);
+        return NULL;
+    }
+    if (!uri || !uri[0] || strcmp(uri, "about:blank") == 0) {
+        // Support two-step OAuth flows (window.open("about:blank") followed by opened.location.href = authUrl).
+        bp_wv_clear_popup(wv);
+        WebKitWebView *popup = g_object_new(WEBKIT_TYPE_WEB_VIEW,
+                                            "related-view", web_view,
+                                            "settings", wv->settings,
+                                            NULL);
+        if (!popup) return NULL;
+        // WPE 2.54 retains the page. The host owns the constructor reference
+        // to the view until bp_wv_clear_popup disconnects and releases it.
+        wv->pending_popup = popup;
+        wv->popup_finished = false;
+        g_signal_connect(popup, "decide-policy", G_CALLBACK(on_popup_decide_policy), wv);
+        g_signal_connect(popup, "close", G_CALLBACK(on_popup_close), wv);
+        wv->popup_cleanup = g_timeout_add_seconds(30, bp_popup_cleanup, (gpointer)(uintptr_t)wv->handle);
+        return popup;
+    }
+    return NULL;
+}
+
+void blood_host_webview_set_navigation_mode(uint64_t h, int32_t mode) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (!wv) return;
+    wv->navigation_mode = (mode == BP_NAV_PI || mode == BP_NAV_SIGN_IN) ? mode : BP_NAV_NONE;
+    if (wv->navigation_mode != BP_NAV_PI) bp_wv_clear_popup(wv);
+}
+
+static bool bp_same_origin(BpWebView *wv, const char *uri) {
+    char origin[BP_ORIGIN_CAP];
+    return bp_parse_origin(uri, false, origin, sizeof(origin)) &&
+           (!wv->expected_origin[0] || !strcmp(origin, wv->expected_origin));
+}
+
+static bool bp_sign_in_document(const char *uri) {
+    // Compare the encoded path exactly, without decoding escaped separators.
+    const char *authority = strstr(uri, "://");
+    if (!authority) return false;
+    const char *path = strpbrk(authority + 3, "/?#");
+    const char signed_in[] = "/_pi-roam/signed-in";
+    return path && strcspn(path, "?#") == sizeof(signed_in) - 1 && g_str_has_prefix(path, signed_in);
+}
+
+static bool bp_download_allowed(BpWebView *wv, WebKitURIRequest *req) {
+    if (!req || wv->navigation_mode != BP_NAV_PI) return false;
+    const char *uri = webkit_uri_request_get_uri(req);
+    if (!uri) return false;
+    SoupMessageHeaders *headers = webkit_uri_request_get_http_headers(req);
+    if (headers) {
+        const char *referrer = soup_message_headers_get_one(headers, "Referer");
+        const char *origin = soup_message_headers_get_one(headers, "Origin");
+        if ((referrer && !bp_same_origin(wv, referrer)) ||
+            (origin && !bp_same_origin(wv, origin))) return false;
+    }
+    return bp_same_origin(wv, g_str_has_prefix(uri, "blob:") ? uri + 5 : uri);
+}
+
+// WPE 2.54 can omit both frame name and Sec-Fetch-Dest for a new iframe.
+// Hold the decision until an isolated world confirms a pending child frame.
+// A Referer alone is identical for iframe.src and top-level location.href.
+typedef struct {
+    uint64_t handle, doc_gen;
+    WebKitPolicyDecision *decision;
+} BpFrameCheck;
+
+static void on_frame_checked(GObject *source, GAsyncResult *result, gpointer data) {
+    BpFrameCheck *check = data;
+    g_autoptr(JSCValue) value = webkit_web_view_call_async_javascript_function_finish(
+        WEBKIT_WEB_VIEW(source), result, NULL);
+    BpWebView *wv = bp_wpe_get_ptr(check->handle);
+    if (wv && wv->doc_gen == check->doc_gen && wv->navigation_mode == BP_NAV_PI &&
+        value && jsc_value_is_boolean(value) && jsc_value_to_boolean(value)) {
+        webkit_policy_decision_use(check->decision);
+    } else {
+        webkit_policy_decision_ignore(check->decision);
+    }
+    g_object_unref(check->decision);
+    g_free(check);
+}
+
+static void bp_check_child_frame(BpWebView *wv, WebKitPolicyDecision *decision, const char *uri) {
+    static const char script[] =
+        "const seen = globalThis.checkedFrames ||= new WeakSet();"
+        "for (const frame of document.querySelectorAll('iframe[src],frame[src]')) {"
+        "  if (frame.src !== uri || seen.has(frame) || frame.hasAttribute('srcdoc')) continue;"
+        "  try { if (frame.contentWindow.location.href !== 'about:blank') continue; } catch { continue; }"
+        "  seen.add(frame); return true;"
+        "}"
+        "return false;";
+    BpFrameCheck *check = g_new(BpFrameCheck, 1);
+    *check = (BpFrameCheck){ wv->handle, wv->doc_gen, g_object_ref(decision) };
+    GVariantDict args;
+    g_variant_dict_init(&args, NULL);
+    g_variant_dict_insert(&args, "uri", "s", uri);
+    g_autoptr(GVariant) arguments = g_variant_ref_sink(g_variant_dict_end(&args));
+    webkit_web_view_call_async_javascript_function(wv->web_view, script, -1, arguments,
+        "ribo-frame-policy", NULL, wv->cancellable, on_frame_checked, check);
+}
+
+static gboolean on_decide_policy(WebKitWebView *web_view, WebKitPolicyDecision *decision,
+                                 WebKitPolicyDecisionType type, gpointer user_data) {
+    (void)web_view;
+    BpWebView *wv = user_data;
     if (type == WEBKIT_POLICY_DECISION_TYPE_RESPONSE) {
         WebKitResponsePolicyDecision *rd = WEBKIT_RESPONSE_POLICY_DECISION(decision);
-        if (!webkit_response_policy_decision_is_mime_type_supported(rd)) {
-            webkit_policy_decision_download(decision);
+        WebKitURIResponse *response = webkit_response_policy_decision_get_response(rd);
+        const char *response_uri = webkit_uri_response_get_uri(response);
+        bool main_resource = webkit_response_policy_decision_is_main_frame_main_resource(rd);
+        if (main_resource && bp_is_external_open_uri(response_uri) && !bp_same_origin(wv, response_uri)) {
+            webkit_policy_decision_ignore(decision);
             return TRUE;
         }
-        return FALSE;
-    }
-    if (type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
-        WebKitNavigationPolicyDecision *nd = WEBKIT_NAVIGATION_POLICY_DECISION(decision);
-        WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action(nd);
-        WebKitURIRequest *req = action ? webkit_navigation_action_get_request(action) : NULL;
-        const char *uri = req ? webkit_uri_request_get_uri(req) : NULL;
-        gboolean user_gest = action ? webkit_navigation_action_is_user_gesture(action) : FALSE;
-        if (user_gest && uri && uri[0]) bp_wv_push_ev(wv, BP_WEB_EV_NEW_WINDOW, 0, uri);
-        webkit_policy_decision_ignore(decision);
+        SoupMessageHeaders *headers = webkit_uri_response_get_http_headers(response);
+        g_autofree char *disposition = NULL;
+        if (headers) soup_message_headers_get_content_disposition(headers, &disposition, NULL);
+        if (webkit_response_policy_decision_is_mime_type_supported(rd) &&
+            (!disposition || g_ascii_strcasecmp(disposition, "attachment"))) return FALSE;
+        WebKitURIRequest *request = webkit_response_policy_decision_get_request(rd);
+        SoupMessageHeaders *request_headers = webkit_uri_request_get_http_headers(request);
+        bool trusted_frame = main_resource ||
+            (request_headers && bp_same_origin(wv, soup_message_headers_get_one(request_headers, "Referer")));
+        if (trusted_frame && bp_download_allowed(wv, request)) {
+            webkit_policy_decision_download(decision);
+        } else {
+            webkit_policy_decision_ignore(decision);
+        }
         return TRUE;
     }
-    if (type == WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION) {
-        WebKitNavigationPolicyDecision *nd = WEBKIT_NAVIGATION_POLICY_DECISION(decision);
-        WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action(nd);
-        const char *frame_name = action ? webkit_navigation_action_get_frame_name(action) : NULL;
-        if (frame_name && frame_name[0] &&
-            strcmp(frame_name, "_top") != 0 && strcmp(frame_name, "_self") != 0) {
-            return FALSE;
+    if (type != WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION &&
+        type != WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) return FALSE;
+    WebKitNavigationAction *action = webkit_navigation_policy_decision_get_navigation_action(
+        WEBKIT_NAVIGATION_POLICY_DECISION(decision));
+    WebKitURIRequest *req = action ? webkit_navigation_action_get_request(action) : NULL;
+    const char *uri = req ? webkit_uri_request_get_uri(req) : NULL;
+    bool gesture = action && webkit_navigation_action_is_user_gesture(action);
+    if (type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
+        if (wv->navigation_mode == BP_NAV_PI && gesture && bp_is_external_open_uri(uri)) {
+            bp_wv_push_ev(wv, BP_WEB_EV_NEW_WINDOW, 0, uri);
         }
-        WebKitURIRequest *req = action ? webkit_navigation_action_get_request(action) : NULL;
-        const char *uri = req ? webkit_uri_request_get_uri(req) : NULL;
-        if (!uri || !uri[0]) {
-            webkit_policy_decision_ignore(decision);
-            return TRUE;
-        }
-        if (strcmp(uri, "about:blank") == 0 ||
-            g_ascii_strncasecmp(uri, "blob:", 5) == 0 ||
-            g_ascii_strncasecmp(uri, "data:", 5) == 0) {
-            return FALSE;
-        }
-        gboolean user_gest = action ? webkit_navigation_action_is_user_gesture(action) : FALSE;
-        gboolean is_redirect = action ? webkit_navigation_action_is_redirect(action) : FALSE;
+    } else if (uri && *uri) {
+        const char *frame = webkit_navigation_action_get_frame_name(action);
+        SoupMessageHeaders *headers = webkit_uri_request_get_http_headers(req);
+        const char *dest = headers ? soup_message_headers_get_one(headers, "Sec-Fetch-Dest") : NULL;
+        if ((dest && (!strcmp(dest, "iframe") || !strcmp(dest, "frame"))) ||
+            (!dest && frame && *frame && frame[0] != '_')) return FALSE;
 
-        if (g_ascii_strncasecmp(uri, "mailto:", 7) == 0) {
-            if (user_gest) bp_wv_push_ev(wv, BP_WEB_EV_EXTERNAL_URI, 0, uri);
-            webkit_policy_decision_ignore(decision);
-            return TRUE;
-        }
-        if (g_ascii_strncasecmp(uri, "http://", 7) == 0 ||
-            g_ascii_strncasecmp(uri, "https://", 8) == 0) {
-            char uri_origin[BP_ORIGIN_CAP];
-            if (!bp_parse_origin(uri, false, uri_origin, sizeof(uri_origin))) {
-                webkit_policy_decision_ignore(decision);
+        if (bp_same_origin(wv, uri)) {
+            bool sign_in = wv->expected_origin[0] && bp_sign_in_document(uri);
+            if (wv->navigation_mode == (sign_in ? BP_NAV_SIGN_IN : BP_NAV_PI)) return FALSE;
+        } else if (webkit_navigation_action_is_redirect(action) && bp_is_external_open_uri(uri) &&
+                   bp_uri_is_radius_forward(uri)) {
+            bp_wv_push_ev(wv, BP_WEB_EV_EXTERNAL_URI, 0, uri);
+        } else if (wv->navigation_mode == BP_NAV_PI) {
+            if (!strcmp(uri, "about:blank") ||
+                (!wv->expected_origin[0] && g_str_has_prefix(uri, "data:")) ||
+                (g_str_has_prefix(uri, "blob:") && bp_same_origin(wv, uri + 5))) return FALSE;
+            WebKitNavigationType nav = webkit_navigation_action_get_navigation_type(action);
+            if (!dest && nav == WEBKIT_NAVIGATION_TYPE_OTHER && !webkit_navigation_action_is_redirect(action) &&
+                (g_str_has_prefix(uri, "http://") || g_str_has_prefix(uri, "https://"))) {
+                bp_check_child_frame(wv, decision, uri);
                 return TRUE;
             }
-            if (wv->expected_origin[0]) {
-                if (strcmp(uri_origin, wv->expected_origin) != 0) {
-                    if (user_gest || (is_redirect && bp_uri_is_radius_forward(uri))) {
-                        bp_wv_push_ev(wv, BP_WEB_EV_EXTERNAL_URI, 0, uri);
-                    }
-                    webkit_policy_decision_ignore(decision);
-                    return TRUE;
-                }
+            const char *referrer = headers ? soup_message_headers_get_one(headers, "Referer") : NULL;
+            if (gesture && nav == WEBKIT_NAVIGATION_TYPE_LINK_CLICKED &&
+                (!referrer || bp_same_origin(wv, referrer)) && bp_is_external_open_uri(uri)) {
+                bp_wv_push_ev(wv, BP_WEB_EV_EXTERNAL_URI, 0, uri);
             }
-            return FALSE;
         }
-        webkit_policy_decision_ignore(decision);
-        return TRUE;
     }
-    return FALSE;
+    webkit_policy_decision_ignore(decision);
+    return TRUE;
 }
 
 static gboolean on_script_dialog(WebKitWebView *web_view, WebKitScriptDialog *dialog, gpointer user_data) {
@@ -980,6 +1219,11 @@ static void on_download_started(WebKitNetworkSession *session, WebKitDownload *d
     BpWebView *wv = (BpWebView *)user_data;
     // A persistent network session can be shared by several windows.
     if (!wv || webkit_download_get_web_view(dl) != wv->web_view) return;
+    // An explicit download attribute can bypass response policy.
+    if (!bp_download_allowed(wv, webkit_download_get_request(dl))) {
+        webkit_download_cancel(dl);
+        return;
+    }
 
     for (uint32_t i = 0; i < BP_MAX_ACTIVE_DOWNLOADS; i++) {
         if (wv->active_dls[i].id != 0) continue;
@@ -1149,6 +1393,7 @@ uint64_t blood_host_webview_open(const uint8_t *storage_dir, uint64_t storage_le
     wv->height_pt = h_pt ? h_pt : 480;
     wv->scale = scale >= 0.25 ? scale : 1.0;
     wv->doc_gen = 1;
+    wv->navigation_mode = BP_NAV_PI;
     wv->cancellable = g_cancellable_new();
     bp_gen_nonce_hex(wv->host_nonce);
 
@@ -1202,6 +1447,34 @@ uint64_t blood_host_webview_open(const uint8_t *storage_dir, uint64_t storage_le
     webkit_user_content_manager_add_script(wv->ucm, us);
     webkit_user_script_unref(us);
 
+    // WPE 2.54 omits the source frame on data: downloads. Give downloads
+    // from the Pi a blob: URL carrying the creator origin, and reject raw
+    // data: requests. Detached anchors do not bubble clicks to the document.
+    const char *data_download =
+        "(() => {"
+        "  try { if (top.location.origin !== location.origin) return; } catch { return; }"
+        "  const click = HTMLAnchorElement.prototype.click;"
+        "  const isData = a => a instanceof HTMLAnchorElement && a.hasAttribute('download') && a.protocol === 'data:';"
+        "  async function save(src, name) {"
+        "    const blob = await (await fetch(src)).blob();"
+        "    const url = URL.createObjectURL(blob);"
+        "    const a = document.createElement('a'); a.href = url; a.download = name;"
+        "    click.call(a); setTimeout(() => URL.revokeObjectURL(url), 30000);"
+        "  }"
+        "  HTMLAnchorElement.prototype.click = function() {"
+        "    if (this.isConnected || !isData(this)) return click.call(this);"
+        "    save(this.href, this.download);"
+        "  };"
+        "  addEventListener('click', e => {"
+        "    const a = e.composedPath().find(isData);"
+        "    if (a && !e.defaultPrevented) { e.preventDefault(); save(a.href, a.download); }"
+        "  });"
+        "})();";
+    us = webkit_user_script_new(data_download, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+                                WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
+    webkit_user_content_manager_add_script(wv->ucm, us);
+    webkit_user_script_unref(us);
+
     wv->settings = webkit_settings_new();
     webkit_settings_set_user_agent_with_application_details(wv->settings, "RiboWPE", "1");
     webkit_settings_set_enable_developer_extras(wv->settings, TRUE);
@@ -1234,6 +1507,7 @@ uint64_t blood_host_webview_open(const uint8_t *storage_dir, uint64_t storage_le
     g_signal_connect(wv->web_view, "notify::title", G_CALLBACK(on_title_changed), wv);
     g_signal_connect(wv->web_view, "web-process-terminated", G_CALLBACK(on_web_process_terminated), wv);
     g_signal_connect(wv->web_view, "decide-policy", G_CALLBACK(on_decide_policy), wv);
+    g_signal_connect(wv->web_view, "create", G_CALLBACK(on_create_web_view), wv);
     g_signal_connect(wv->web_view, "script-dialog", G_CALLBACK(on_script_dialog), wv);
     g_signal_connect(wv->web_view, "run-file-chooser", G_CALLBACK(on_run_file_chooser), wv);
 
@@ -1243,6 +1517,7 @@ uint64_t blood_host_webview_open(const uint8_t *storage_dir, uint64_t storage_le
             g_webviews[i].gen = g_wv_gen++;
             if (g_wv_gen == 0) g_wv_gen = 1;
             wv->handle = bp_wv_pack(i, g_webviews[i].gen);
+            BP_IM_CONTEXT(wv->im_ctx)->handle = wv->handle;
             return wv->handle;
         }
     }
@@ -1299,6 +1574,7 @@ void blood_host_webview_close(uint64_t h) {
         webkit_file_chooser_request_cancel(wv->pending_chooser);
         g_clear_object(&wv->pending_chooser);
     }
+    bp_wv_clear_popup(wv);
     for (uint32_t i = 0; i < BP_MAX_ACTIVE_DOWNLOADS; i++) {
         if (wv->active_dls[i].dl && wv->active_dls[i].ctx) {
             g_signal_handlers_disconnect_by_data(wv->active_dls[i].dl, wv->active_dls[i].ctx);
@@ -1367,6 +1643,7 @@ int32_t blood_host_webview_try_set_expected_origin(uint64_t h, const uint8_t *or
     BpWebView *wv = bp_wpe_get_ptr(h);
     char pin[BP_ORIGIN_CAP];
     if (!wv || !bp_prepare_origin(origin, len, pin)) return 0;
+    if (strcmp(wv->expected_origin, pin)) bp_wv_clear_popup(wv);
     g_strlcpy(wv->expected_origin, pin, sizeof(wv->expected_origin));
     return 1;
 }
@@ -1879,6 +2156,8 @@ void blood_host_webview_send_key(uint64_t h, uint32_t down, uint32_t mods, uint3
     BpWebView *wv = bp_wpe_get_ptr(h);
     if (!wv || !wv->wpe_view) return;
     guint32 ms = (guint32)(bp_now_ns() / 1000000uLL);
+    if (down && (mods & (BP_MOD_CTRL | BP_MOD_OPT | BP_MOD_CMD)) == BP_MOD_CTRL &&
+        (keyval == 'v' || keyval == 'V')) bp_prepare_paste();
     uint32_t wpe_kv = bp_wire_key_to_wpe_keyval(keyval);
     WPEEvent *ev = wpe_event_keyboard_new(down ? WPE_EVENT_KEYBOARD_KEY_DOWN : WPE_EVENT_KEYBOARD_KEY_UP,
                                           wv->wpe_view, WPE_INPUT_SOURCE_KEYBOARD, ms,
@@ -1889,10 +2168,14 @@ void blood_host_webview_send_key(uint64_t h, uint32_t down, uint32_t mods, uint3
 void blood_host_webview_send_focus(uint64_t h, uint32_t focused) {
     BpWebView *wv = bp_wpe_get_ptr(h);
     if (!wv || !wv->wpe_view) return;
+    BpImContext *im = BP_IM_CONTEXT(wv->im_ctx);
+    im->focused = focused != 0;
     if (focused) {
         wpe_view_focus_in(wv->wpe_view);
         if (wv->im_ctx) webkit_input_method_context_notify_focus_in(wv->im_ctx);
     } else {
+        im->surrounding[0] = 0;
+        im->anchor = im->cursor = 0;
         wpe_view_focus_out(wv->wpe_view);
         if (wv->im_ctx) webkit_input_method_context_notify_focus_out(wv->im_ctx);
     }
@@ -1913,6 +2196,8 @@ void blood_host_webview_exec_command(uint64_t h, const uint8_t *cmd, uint64_t le
     if (!wv || !wv->web_view || !cmd || len == 0) return;
     char *s = strndup((const char *)cmd, (size_t)len);
     if (!s) return;
+    if (!strcmp(s, WEBKIT_EDITING_COMMAND_PASTE) ||
+        !strcmp(s, WEBKIT_EDITING_COMMAND_PASTE_AS_PLAIN_TEXT)) bp_prepare_paste();
     webkit_web_view_execute_editing_command(wv->web_view, s);
     free(s);
 }

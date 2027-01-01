@@ -187,6 +187,7 @@ _Static_assert(sizeof(BpHostEvent) == 24, "BpHostEvent size");
 #define BP_BUTTON_BACK    3u
 #define BP_BUTTON_FORWARD 4u
 #define BP_WHEEL_PRECISE (1u << 22)
+#define BP_WHEEL_STOP    (1u << 21)
 
 #define BP_KEY_TAB       9
 #define BP_KEY_ENTER     13
@@ -374,7 +375,13 @@ BpVkTarget *bp_wl_window_vk_target(uint64_t h);
 
 bool bp_wpe_ensure_init(const char *render_node, bool force_shm);
 void bp_wpe_shutdown(void);
+typedef struct _GBytes GBytes;
+bool bp_wl_clipboard_set(GBytes *text, GBytes *html, GBytes *png);
+GBytes *bp_wl_clipboard_read(const char *format);
+bool bp_wl_clipboard_has(const char *format);
 void bp_wpe_clipboard_notify_external(void);
+void bp_wl_set_surrounding(BpVkTarget *target, const char *text, int32_t cursor, int32_t anchor);
+void bp_wpe_delete_surrounding(BpVkTarget *target, uint32_t before, uint32_t after);
 bool bp_wpe_attach_target(BpWebView *wv, BpVkTarget *tgt, uint32_t ext_slot);
 void bp_wpe_detach_target(BpWebView *wv, BpVkTarget *tgt);
 bool bp_wpe_composite_latest(BpWebView *wv, BpVkTarget *tgt, uint32_t ext_slot, uint32_t *out_flags);

@@ -63,14 +63,15 @@ typedef struct queued_event {
     struct queued_event *next;
 } queued_event;
 
-typedef struct pending_chooser {
+typedef struct portal_request {
     blood_desktop *ctx;
     uint64_t request_id;
     char *request_path;
+    char *fallback_target;
     sd_bus_slot *signal_slot;
     sd_bus_slot *call_slot;
-    struct pending_chooser *next;
-} pending_chooser;
+    struct portal_request *next;
+} portal_request;
 
 typedef struct sock_client {
     int fd;
@@ -103,7 +104,7 @@ struct blood_desktop {
     char *socket_path;
     sock_client clients[BLOOD_MAX_SOCK_CLIENTS];
 
-    pending_chooser *choosers;
+    portal_request *requests;
 
     queued_event *ev_head;
     queued_event *ev_tail;
@@ -196,7 +197,7 @@ static void free_menu_items(owned_tray_item *items, size_t count) {
     free(items);
 }
 
-static void free_chooser(pending_chooser *c) {
+static void free_request(portal_request *c) {
     if (!c) {
         return;
     }
@@ -206,20 +207,48 @@ static void free_chooser(pending_chooser *c) {
     if (c->call_slot) {
         sd_bus_slot_unref(c->call_slot);
     }
+    free(c->fallback_target);
     free(c->request_path);
     free(c);
 }
 
-static void unlink_chooser(blood_desktop *ctx, pending_chooser *target) {
-    pending_chooser **pp = &ctx->choosers;
+static void unlink_request(blood_desktop *ctx, portal_request *target) {
+    portal_request **pp = &ctx->requests;
     while (*pp) {
         if (*pp == target) {
             *pp = target->next;
-            free_chooser(target);
+            free_request(target);
             return;
         }
         pp = &(*pp)->next;
     }
+}
+
+// In the detached child, compact the inherited environment in place. Avoid
+// setenv's allocator and locks after forking the multithreaded WebKit host.
+static void sanitize_appimage_env_for_external_launcher(void) {
+    const char *roots[] = {getenv("MARROW_APPDIR"), getenv("APPDIR")};
+    char **out = environ;
+    for (char **p = environ; *p; ++p) {
+        char *entry = *p;
+        if (strncmp(entry, "MARROW_APPDIR=", 14) == 0 ||
+            strncmp(entry, "APPDIR=", 7) == 0 || strncmp(entry, "APPIMAGE=", 9) == 0) continue;
+        bool omit = false;
+        for (size_t i = 0; i < 2; ++i) {
+            const char *root = roots[i];
+            if (!root || !*root) continue;
+            if (strncmp(entry, "LD_LIBRARY_PATH=", 16) == 0 && strstr(entry + 16, root)) omit = true;
+            if (strncmp(entry, "PATH=", 5) != 0) continue;
+            char *path = entry + 5;
+            size_t n = strlen(root);
+            while (strncmp(path, root, n) == 0 && strncmp(path + n, "/usr/bin:", 9) == 0) {
+                memmove(path, path + n + 9, strlen(path + n + 9) + 1);
+            }
+            if (strncmp(path, root, n) == 0 && strcmp(path + n, "/usr/bin") == 0) omit = true;
+        }
+        if (!omit) *out++ = entry;
+    }
+    *out = nullptr;
 }
 
 static int spawn_xdg_open_detached(const char *target) {
@@ -243,6 +272,7 @@ static int spawn_xdg_open_detached(const char *target) {
                     close(devnull);
                 }
             }
+            sanitize_appimage_env_for_external_launcher();
             char *argv[] = {"xdg-open", (char *)target, nullptr};
             execvp("xdg-open", argv);
             _exit(127);
@@ -1339,15 +1369,20 @@ static int on_watcher_owner_changed(sd_bus_message *m, void *userdata, sd_bus_er
     return 0;
 }
 
-static int on_chooser_response(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+static int on_portal_response(sd_bus_message *m, void *userdata, sd_bus_error *error) {
     (void)error;
-    pending_chooser *c = userdata;
+    portal_request *c = userdata;
     blood_desktop *ctx = c->ctx;
     uint32_t response = 2;
     char *joined = nullptr;
     size_t joined_len = 0;
 
     int r = sd_bus_message_read(m, "u", &response);
+    if (c->fallback_target) {
+        // The portal handled this request. Cancellations and failures are final.
+        unlink_request(ctx, c);
+        return 0;
+    }
     if (r >= 0) {
         r = sd_bus_message_enter_container(m, 'a', "{sv}");
         if (r >= 0) {
@@ -1402,11 +1437,11 @@ static int on_chooser_response(sd_bus_message *m, void *userdata, sd_bus_error *
         nullptr
     );
     free(joined);
-    unlink_chooser(ctx, c);
+    unlink_request(ctx, c);
     return 0;
 }
 
-static int subscribe_chooser_signal(pending_chooser *c, const char *path) {
+static int subscribe_portal_signal(portal_request *c, const char *path) {
     if (c->signal_slot) {
         sd_bus_slot_unref(c->signal_slot);
         c->signal_slot = nullptr;
@@ -1421,32 +1456,48 @@ static int subscribe_chooser_signal(pending_chooser *c, const char *path) {
         path,
         BLOOD_PORTAL_REQUEST_IFACE,
         "Response",
-        on_chooser_response,
+        on_portal_response,
         c
     );
 }
 
-static int on_chooser_call_reply(sd_bus_message *m, void *userdata, sd_bus_error *error) {
-    (void)error;
-    pending_chooser *c = userdata;
-    blood_desktop *ctx = c->ctx;
+static bool portal_unavailable(sd_bus_message *m) {
+    static const char *const unavailable[] = {
+        SD_BUS_ERROR_SERVICE_UNKNOWN, SD_BUS_ERROR_NAME_HAS_NO_OWNER,
+        SD_BUS_ERROR_NO_REPLY, SD_BUS_ERROR_TIMEOUT, SD_BUS_ERROR_TIMED_OUT,
+        SD_BUS_ERROR_DISCONNECTED, SD_BUS_ERROR_UNKNOWN_METHOD,
+        SD_BUS_ERROR_UNKNOWN_INTERFACE, SD_BUS_ERROR_UNKNOWN_OBJECT,
+    };
+    for (size_t i = 0; i < sizeof(unavailable) / sizeof(unavailable[0]); ++i) {
+        if (sd_bus_message_is_method_error(m, unavailable[i]) > 0) return true;
+    }
+    const sd_bus_error *error = sd_bus_message_get_error(m);
+    static const char spawn[] = "org.freedesktop.DBus.Error.Spawn.";
+    return error && error->name && strncmp(error->name, spawn, sizeof(spawn) - 1) == 0;
+}
 
-    if (sd_bus_message_is_method_error(m, nullptr)) {
-        push_event(ctx, BLOOD_DESKTOP_EVENT_FILE_CHOOSER_RESULT, 2, 0, c->request_id, "", nullptr);
-        unlink_chooser(ctx, c);
+static bool bus_transport_failed(int r) {
+    return r == -ENOTCONN || r == -ECONNRESET || r == -ECONNREFUSED ||
+           r == -EPIPE || r == -ETIMEDOUT;
+}
+
+static int on_portal_call_reply(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)error;
+    portal_request *c = userdata;
+    const char *path = nullptr;
+    if (sd_bus_message_is_method_error(m, nullptr) ||
+        sd_bus_message_read(m, "o", &path) <= 0 ||
+        (strcmp(c->request_path, path) != 0 && subscribe_portal_signal(c, path) < 0)) {
+        if (c->fallback_target) {
+            // Explicit policy errors (NotAllowed, AccessDenied) must stay terminal.
+            if (portal_unavailable(m)) (void)spawn_xdg_open_detached(c->fallback_target);
+        } else {
+            push_event(c->ctx, BLOOD_DESKTOP_EVENT_FILE_CHOOSER_RESULT, 2, 0, c->request_id, "", nullptr);
+        }
+        unlink_request(c->ctx, c);
         return 0;
     }
-
-    const char *actual_path = nullptr;
-    if (sd_bus_message_read(m, "o", &actual_path) >= 0 && actual_path) {
-        if (!c->request_path || strcmp(c->request_path, actual_path) != 0) {
-            (void)subscribe_chooser_signal(c, actual_path);
-        }
-    }
-    if (c->call_slot) {
-        sd_bus_slot_unref(c->call_slot);
-        c->call_slot = nullptr;
-    }
+    c->call_slot = sd_bus_slot_unref(c->call_slot);
     return 0;
 }
 
@@ -1781,10 +1832,10 @@ void blood_desktop_destroy(blood_desktop *ctx) {
     if (!ctx) {
         return;
     }
-    while (ctx->choosers) {
-        pending_chooser *next = ctx->choosers->next;
-        free_chooser(ctx->choosers);
-        ctx->choosers = next;
+    while (ctx->requests) {
+        portal_request *next = ctx->requests->next;
+        free_request(ctx->requests);
+        ctx->requests = next;
     }
     if (ctx->settings_slot) {
         sd_bus_slot_unref(ctx->settings_slot);
@@ -1959,11 +2010,65 @@ size_t blood_desktop_event_copy_str_b(const blood_desktop *ctx, uint8_t *dst, si
     return n;
 }
 
-static int on_open_portal_reply(sd_bus_message *m, void *userdata, sd_bus_error *error) {
-    (void)m;
-    (void)userdata;
-    (void)error;
-    return 0;
+// Subscribe before sending: the portal can emit Response before the method reply.
+static int send_portal_request(blood_desktop *ctx, sd_bus_message *m, uint64_t request_id, const char *target) {
+    const char *unique = nullptr;
+    int r = sd_bus_get_unique_name(ctx->bus, &unique);
+    if (r < 0 || !unique) {
+        return r < 0 ? r : -ENOTCONN;
+    }
+
+    char sanitized[128];
+    size_t si = 0;
+    const char *u = (unique[0] == ':') ? unique + 1 : unique;
+    for (; *u != '\0' && si + 1 < sizeof(sanitized); u++) {
+        sanitized[si++] = (*u == '.') ? '_' : *u;
+    }
+    sanitized[si] = '\0';
+
+    ctx->request_seq++;
+    char token[96];
+    snprintf(
+        token,
+        sizeof(token),
+        "bloodpie_%lu_%llu",
+        (unsigned long)getpid(),
+        (unsigned long long)ctx->request_seq
+    );
+
+    char expected_path[256];
+    snprintf(
+        expected_path,
+        sizeof(expected_path),
+        "/org/freedesktop/portal/desktop/request/%s/%s",
+        sanitized,
+        token
+    );
+
+    portal_request *c = calloc(1, sizeof(*c));
+    if (!c) {
+        return -ENOMEM;
+    }
+    if (target && !(c->fallback_target = xstrdup(target))) {
+        free(c);
+        return -ENOMEM;
+    }
+    c->ctx = ctx;
+    c->request_id = request_id;
+    c->next = ctx->requests;
+    ctx->requests = c;
+
+    r = subscribe_portal_signal(c, expected_path);
+    if (r < 0) {
+        unlink_request(ctx, c);
+        return r;
+    }
+
+    r = append_dict_str(m, "handle_token", token);
+    if (r >= 0) r = sd_bus_message_close_container(m);
+    if (r >= 0) r = sd_bus_call_async(ctx->bus, &c->call_slot, m, on_portal_call_reply, c, 0);
+    if (r < 0) unlink_request(ctx, c);
+    return r < 0 ? r : 0;
 }
 
 int blood_desktop_open_uri(blood_desktop *ctx, const char *uri, const char *activation_token) {
@@ -1991,12 +2096,8 @@ int blood_desktop_open_uri(blood_desktop *ctx, const char *uri, const char *acti
     if (r >= 0 && activation_token && activation_token[0] != '\0') {
         r = append_dict_str(m, "activation_token", activation_token);
     }
-    if (r >= 0) {
-        r = sd_bus_message_close_container(m);
-    }
-    if (r >= 0) {
-        r = sd_bus_call_async(ctx->bus, nullptr, m, on_open_portal_reply, nullptr, 0);
-    }
+    if (r >= 0) r = send_portal_request(ctx, m, 0, uri);
+    if (bus_transport_failed(r)) r = spawn_xdg_open_detached(uri);
     sd_bus_message_unref(m);
     return r < 0 ? r : 0;
 }
@@ -2030,12 +2131,8 @@ int blood_desktop_open_file(blood_desktop *ctx, const char *path, const char *ac
     if (r >= 0 && activation_token && activation_token[0] != '\0') {
         r = append_dict_str(m, "activation_token", activation_token);
     }
-    if (r >= 0) {
-        r = sd_bus_message_close_container(m);
-    }
-    if (r >= 0) {
-        r = sd_bus_call_async(ctx->bus, nullptr, m, on_open_portal_reply, nullptr, 0);
-    }
+    if (r >= 0) r = send_portal_request(ctx, m, 0, path);
+    if (bus_transport_failed(r)) r = spawn_xdg_open_detached(path);
     close(fd);
     sd_bus_message_unref(m);
     return r < 0 ? r : 0;
@@ -2070,12 +2167,8 @@ int blood_desktop_open_directory(blood_desktop *ctx, const char *path, const cha
     if (r >= 0 && activation_token && activation_token[0] != '\0') {
         r = append_dict_str(m, "activation_token", activation_token);
     }
-    if (r >= 0) {
-        r = sd_bus_message_close_container(m);
-    }
-    if (r >= 0) {
-        r = sd_bus_call_async(ctx->bus, nullptr, m, on_open_portal_reply, nullptr, 0);
-    }
+    if (r >= 0) r = send_portal_request(ctx, m, 0, path);
+    if (bus_transport_failed(r)) r = spawn_xdg_open_detached(path);
     close(dir_fd);
     sd_bus_message_unref(m);
     return r < 0 ? r : 0;
@@ -2091,56 +2184,8 @@ int blood_desktop_open_file_chooser(
     if (!ctx || !ctx->bus) {
         return -ENOTCONN;
     }
-    const char *unique = nullptr;
-    int r = sd_bus_get_unique_name(ctx->bus, &unique);
-    if (r < 0 || !unique) {
-        return r < 0 ? r : -ENOTCONN;
-    }
-
-    char sanitized[128];
-    size_t si = 0;
-    const char *u = (unique[0] == ':') ? unique + 1 : unique;
-    for (; *u != '\0' && si + 1 < sizeof(sanitized); u++) {
-        sanitized[si++] = (*u == '.') ? '_' : *u;
-    }
-    sanitized[si] = '\0';
-
-    ctx->request_seq++;
-    char token[96];
-    snprintf(
-        token,
-        sizeof(token),
-        "bloodpie_%lu_%llu",
-        (unsigned long)getpid(),
-        (unsigned long long)ctx->request_seq
-    );
-
-    char expected_path[256];
-    snprintf(
-        expected_path,
-        sizeof(expected_path),
-        "/org/freedesktop/portal/desktop/request/%s/%s",
-        sanitized,
-        token
-    );
-
-    pending_chooser *c = calloc(1, sizeof(*c));
-    if (!c) {
-        return -ENOMEM;
-    }
-    c->ctx = ctx;
-    c->request_id = request_id;
-    c->next = ctx->choosers;
-    ctx->choosers = c;
-
-    r = subscribe_chooser_signal(c, expected_path);
-    if (r < 0) {
-        unlink_chooser(ctx, c);
-        return r;
-    }
-
     sd_bus_message *m = nullptr;
-    r = sd_bus_message_new_method_call(
+    int r = sd_bus_message_new_method_call(
         ctx->bus,
         &m,
         BLOOD_PORTAL_DEST,
@@ -2155,26 +2200,16 @@ int blood_desktop_open_file_chooser(
         r = sd_bus_message_open_container(m, 'a', "{sv}");
     }
     if (r >= 0) {
-        r = append_dict_str(m, "handle_token", token);
-    }
-    if (r >= 0) {
         r = append_dict_bool(m, "multiple", multiple ? 1 : 0);
     }
     if (r >= 0 && accept_label && accept_label[0] != '\0') {
         r = append_dict_str(m, "accept_label", accept_label);
     }
     if (r >= 0) {
-        r = sd_bus_message_close_container(m);
-    }
-    if (r >= 0) {
-        r = sd_bus_call_async(ctx->bus, &c->call_slot, m, on_chooser_call_reply, c, 0);
+        r = send_portal_request(ctx, m, request_id, nullptr);
     }
     sd_bus_message_unref(m);
-    if (r < 0) {
-        unlink_chooser(ctx, c);
-        return r;
-    }
-    return 0;
+    return r;
 }
 
 int blood_desktop_query_color_scheme(blood_desktop *ctx) {

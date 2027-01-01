@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <glib-unix.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -31,6 +32,10 @@
 typedef struct BpDataOffer {
     struct wl_data_offer *offer;
     bool has_utf8;
+    bool has_utf8_string;
+    bool has_png;
+    bool has_html;
+    bool has_html_utf8;
     bool has_text;
     bool has_uri_list;
     uint32_t source_actions;
@@ -117,8 +122,9 @@ struct BpWlDisplay {
     uint32_t last_key_serial;
     BpWlWindow *pointer_focus;
     BpWlWindow *keyboard_focus;
-    char *clipboard_text;
-    size_t clipboard_len;
+    GBytes *clipboard_text;
+    GBytes *clipboard_html;
+    GBytes *clipboard_png;
 
     double scroll_axis[2];
     int32_t scroll_v120[2];
@@ -126,6 +132,7 @@ struct BpWlDisplay {
     bool scroll_has_v120[2];
     bool scroll_has_source;
     bool scroll_precise;
+    bool scroll_stop;
 
     BpWlWindow *ti_focus;
     char *ti_pending_preedit;
@@ -133,6 +140,7 @@ struct BpWlDisplay {
     char *ti_pending_commit;
     bool ti_has_preedit;
     bool ti_has_commit;
+    uint32_t ti_before, ti_after;
 
     int repeat_fd;
     int32_t repeat_rate;
@@ -275,6 +283,7 @@ static void bp_reset_scroll_frame(BpWlDisplay *d) {
     d->scroll_has_v120[1] = false;
     d->scroll_has_source = false;
     d->scroll_precise = false;
+    d->scroll_stop = false;
 }
 
 static void on_ptr_enter(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *surf,
@@ -384,6 +393,10 @@ static void on_ptr_frame(void *data, struct wl_pointer *p) {
             uint32_t mods = d->mods | ((!d->scroll_has_source || d->scroll_precise) ? BP_WHEEL_PRECISE : 0u);
             bp_win_push_ev(d->pointer_focus, BP_EV_SCROLL, mods, cont_dx, cont_dy);
         }
+        if (d->scroll_stop) {
+            // Keep the final delta and follow it with one zero-delta stop per frame.
+            bp_win_push_ev(d->pointer_focus, BP_EV_SCROLL, d->mods | BP_WHEEL_PRECISE | BP_WHEEL_STOP, 0, 0);
+        }
     }
     bp_reset_scroll_frame(d);
 }
@@ -395,7 +408,11 @@ static void on_ptr_axis_source(void *data, struct wl_pointer *p, uint32_t src) {
     d->scroll_precise = (src == WL_POINTER_AXIS_SOURCE_FINGER || src == WL_POINTER_AXIS_SOURCE_CONTINUOUS);
 }
 
-static void on_ptr_axis_stop(void *d, struct wl_pointer *p, uint32_t time, uint32_t axis) { (void)d; (void)p; (void)time; (void)axis; }
+static void on_ptr_axis_stop(void *data, struct wl_pointer *p, uint32_t time, uint32_t axis) {
+    (void)p; (void)time; (void)axis;
+    BpWlDisplay *d = data;
+    d->scroll_stop = true;
+}
 static void on_ptr_axis_discrete(void *d, struct wl_pointer *p, uint32_t axis, int32_t disc) { (void)d; (void)p; (void)axis; (void)disc; }
 
 static void on_ptr_axis_value120(void *data, struct wl_pointer *p, uint32_t axis, int32_t v120) {
@@ -610,7 +627,15 @@ static void on_data_offer_mime(void *data, struct wl_data_offer *offer, const ch
     (void)offer;
     BpDataOffer *o = (BpDataOffer *)data;
     if (!o || !mime) return;
-    if (strcmp(mime, "text/plain;charset=utf-8") == 0 || strcmp(mime, "UTF8_STRING") == 0) {
+    if (!strcmp(mime, "image/png")) {
+        o->has_png = true;
+    } else if (!strcmp(mime, "text/html")) {
+        o->has_html = true;
+    } else if (!strcmp(mime, "text/html;charset=utf-8")) {
+        o->has_html_utf8 = true;
+    } else if (!strcmp(mime, "UTF8_STRING")) {
+        o->has_utf8_string = true;
+    } else if (!strcmp(mime, "text/plain;charset=utf-8")) {
         o->has_utf8 = true;
     } else if (strcmp(mime, "text/plain") == 0) {
         o->has_text = true;
@@ -672,6 +697,7 @@ static void on_data_dev_enter(void *data, struct wl_data_device *dev, uint32_t s
             const char *mime = NULL;
             if (d->dnd_offer->has_uri_list) mime = "text/uri-list";
             else if (d->dnd_offer->has_utf8) mime = "text/plain;charset=utf-8";
+            else if (d->dnd_offer->has_utf8_string) mime = "UTF8_STRING";
             else if (d->dnd_offer->has_text) mime = "text/plain";
             wl_data_offer_accept(d->dnd_offer->offer, serial, mime);
             if (wl_proxy_get_version((struct wl_proxy *)d->dnd_offer->offer) >= WL_DATA_OFFER_SET_ACTIONS_SINCE_VERSION) {
@@ -718,6 +744,7 @@ static void on_data_dev_drop(void *data, struct wl_data_device *dev) {
         bool is_uris = false;
         if (d->dnd_offer->has_uri_list) { mime = "text/uri-list"; is_uris = true; }
         else if (d->dnd_offer->has_utf8) { mime = "text/plain;charset=utf-8"; }
+        else if (d->dnd_offer->has_utf8_string) { mime = "UTF8_STRING"; }
         else if (d->dnd_offer->has_text) { mime = "text/plain"; }
 
         if (mime) {
@@ -806,28 +833,96 @@ static void on_data_src_target(void *data, struct wl_data_source *src, const cha
     (void)data; (void)src; (void)mime;
 }
 
-static void on_data_src_send(void *data, struct wl_data_source *src, const char *mime, int32_t fd) {
-    (void)src; (void)mime;
-    BpWlDisplay *d = (BpWlDisplay *)data;
-    if (d && d->clipboard_text && d->clipboard_len > 0) {
-        size_t off = 0;
-        while (off < d->clipboard_len) {
-            ssize_t w = write(fd, d->clipboard_text + off, d->clipboard_len - off);
-            if (w > 0) {
-                off += (size_t)w;
-            } else if (w < 0 && errno == EINTR) {
-                continue;
-            } else {
-                break;
-            }
-        }
+static void bp_clipboard_clear(BpWlDisplay *d) {
+    g_clear_pointer(&d->clipboard_text, g_bytes_unref);
+    g_clear_pointer(&d->clipboard_html, g_bytes_unref);
+    g_clear_pointer(&d->clipboard_png, g_bytes_unref);
+}
+
+// Translate WPE's canonical names to the exact MIME spelling offered by the peer.
+static GBytes *bp_clipboard_lookup(BpWlDisplay *d, const char *format, const char **remote) {
+    BpDataOffer *o = d->clip_source ? NULL : d->clip_offer;
+    *remote = NULL;
+    if (!format) return NULL;
+    if (!strcmp(format, "image/png")) {
+        if (o && o->has_png) *remote = "image/png";
+        return d->clipboard_png;
     }
-    close(fd);
+    if (!strcmp(format, "text/html") || !strcmp(format, "text/html;charset=utf-8")) {
+        if (o && o->has_html) *remote = "text/html";
+        else if (o && o->has_html_utf8) *remote = "text/html;charset=utf-8";
+        return d->clipboard_html;
+    }
+    if (!strcmp(format, "text/plain") || !strcmp(format, "text/plain;charset=utf-8") ||
+        !strcmp(format, "UTF8_STRING")) {
+        if (o && o->has_utf8) *remote = "text/plain;charset=utf-8";
+        else if (o && o->has_text) *remote = "text/plain";
+        else if (o && o->has_utf8_string) *remote = "UTF8_STRING";
+        return d->clipboard_text;
+    }
+    return NULL;
+}
+
+// A screenshot can exceed pipe capacity. Retain that selection independently
+// while GLib drains it, even if the user copies something else in the meantime.
+typedef struct {
+    int fd;
+    GBytes *bytes;
+    gsize offset;
+    guint source;
+    guint timeout;
+} BpClipboardWrite;
+
+static void bp_clipboard_write_free(gpointer data) {
+    BpClipboardWrite *w = data;
+    if (w->timeout) g_source_remove(w->timeout);
+    close(w->fd);
+    g_bytes_unref(w->bytes);
+    g_free(w);
+}
+
+static gboolean bp_clipboard_write_timeout(gpointer data) {
+    BpClipboardWrite *w = data;
+    w->timeout = 0;
+    g_source_remove(w->source);
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean bp_clipboard_write(int fd, GIOCondition events, gpointer data) {
+    BpClipboardWrite *w = data;
+    if (events & (G_IO_ERR | G_IO_HUP | G_IO_NVAL)) return G_SOURCE_REMOVE;
+    gsize length;
+    const uint8_t *bytes = g_bytes_get_data(w->bytes, &length);
+    if (w->offset >= length) return G_SOURCE_REMOVE;
+    ssize_t n = write(fd, bytes + w->offset, length - w->offset);
+    if (n < 0) return errno == EAGAIN || errno == EINTR;
+    w->offset += n;
+    return n > 0 && w->offset < length;
+}
+
+static void on_data_src_send(void *data, struct wl_data_source *src, const char *mime, int32_t fd) {
+    BpWlDisplay *d = data;
+    const char *remote;
+    GBytes *bytes = src == d->clip_source ? bp_clipboard_lookup(d, mime, &remote) : NULL;
+    if (!bytes || !g_unix_set_fd_nonblocking(fd, TRUE, NULL)) {
+        close(fd);
+        return;
+    }
+    BpClipboardWrite *w = g_new0(BpClipboardWrite, 1);
+    w->fd = fd;
+    w->bytes = g_bytes_ref(bytes);
+    w->source = g_unix_fd_add_full(G_PRIORITY_DEFAULT, fd, G_IO_OUT | G_IO_ERR | G_IO_HUP,
+                                    bp_clipboard_write, w, bp_clipboard_write_free);
+    w->timeout = g_timeout_add_seconds(30, bp_clipboard_write_timeout, w);
 }
 
 static void on_data_src_cancelled(void *data, struct wl_data_source *src) {
     BpWlDisplay *d = (BpWlDisplay *)data;
-    if (d && d->clip_source == src) d->clip_source = NULL;
+    if (d && d->clip_source == src) {
+        d->clip_source = NULL;
+        bp_clipboard_clear(d);
+        bp_wpe_clipboard_notify_external();
+    }
     wl_data_source_destroy(src);
 }
 
@@ -887,6 +982,7 @@ static void on_ti_leave(void *data, struct zwp_text_input_v3 *ti, struct wl_surf
     (void)surface;
     BpWlDisplay *d = (BpWlDisplay *)data;
     d->ti_focus = NULL;
+    d->ti_before = d->ti_after = 0;
     free(d->ti_pending_preedit); d->ti_pending_preedit = NULL; d->ti_has_preedit = false;
     free(d->ti_pending_commit); d->ti_pending_commit = NULL; d->ti_has_commit = false;
     zwp_text_input_v3_disable(ti);
@@ -913,7 +1009,10 @@ static void on_ti_commit_string(void *data, struct zwp_text_input_v3 *ti, const 
 
 static void on_ti_delete_surrounding(void *data, struct zwp_text_input_v3 *ti,
                                      uint32_t before_len, uint32_t after_len) {
-    (void)data; (void)ti; (void)before_len; (void)after_len;
+    (void)ti;
+    BpWlDisplay *d = data;
+    d->ti_before = before_len;
+    d->ti_after = after_len;
 }
 
 static void on_ti_done(void *data, struct zwp_text_input_v3 *ti, uint32_t serial) {
@@ -921,6 +1020,9 @@ static void on_ti_done(void *data, struct zwp_text_input_v3 *ti, uint32_t serial
     BpWlDisplay *d = (BpWlDisplay *)data;
     BpWlWindow *w = d->ti_focus ? d->ti_focus : d->keyboard_focus;
     if (w) {
+        if (d->ti_before || d->ti_after) {
+            bp_wpe_delete_surrounding(w->vk, d->ti_before, d->ti_after);
+        }
         if (d->ti_has_commit && d->ti_pending_commit && d->ti_pending_commit[0]) {
             bp_push_utf8_text(w, d->mods, d->ti_pending_commit, true);
             bp_win_push_ev(w, BP_EV_COMMIT, d->mods, (int32_t)strlen(d->ti_pending_commit), 0);
@@ -932,6 +1034,7 @@ static void on_ti_done(void *data, struct zwp_text_input_v3 *ti, uint32_t serial
             bp_win_push_ev(w, BP_EV_PREEDIT, d->mods, d->ti_preedit_cursor, 0);
         }
     }
+    d->ti_before = d->ti_after = 0;
     free(d->ti_pending_preedit); d->ti_pending_preedit = NULL; d->ti_has_preedit = false;
     free(d->ti_pending_commit); d->ti_pending_commit = NULL; d->ti_has_commit = false;
 }
@@ -1225,7 +1328,7 @@ void bp_wl_display_shutdown(void) {
     if (g_wl->xkb_state) xkb_state_unref(g_wl->xkb_state);
     if (g_wl->xkb_keymap) xkb_keymap_unref(g_wl->xkb_keymap);
     if (g_wl->xkb_ctx) xkb_context_unref(g_wl->xkb_ctx);
-    free(g_wl->clipboard_text);
+    bp_clipboard_clear(g_wl);
     if (g_wl->repeat_fd >= 0) close(g_wl->repeat_fd);
     if (g_wl->display) wl_display_disconnect(g_wl->display);
     free(g_wl);
@@ -1250,7 +1353,10 @@ static void bp_wl_destroy_window_proxies(BpWlDisplay *d, BpWlWindow *w) {
         if (d->pointer_focus == w) d->pointer_focus = NULL;
         if (d->keyboard_focus == w) d->keyboard_focus = NULL;
         if (d->dnd_focus == w) d->dnd_focus = NULL;
-        if (d->ti_focus == w) d->ti_focus = NULL;
+        if (d->ti_focus == w) {
+            d->ti_focus = NULL;
+            d->ti_before = d->ti_after = 0;
+        }
     }
 }
 
@@ -1480,6 +1586,13 @@ uint64_t blood_host_window_ime_preedit(uint64_t h, uint8_t *out, uint64_t cap) {
     return len;
 }
 
+void bp_wl_set_surrounding(BpVkTarget *target, const char *text, int32_t cursor, int32_t anchor) {
+    BpWlDisplay *d = g_wl;
+    if (!target || !d || !d->ti || !d->ti_focus || d->ti_focus->vk != target) return;
+    zwp_text_input_v3_set_surrounding_text(d->ti, text, cursor, anchor);
+    zwp_text_input_v3_commit(d->ti);
+}
+
 void blood_host_window_set_ime_rect(uint64_t h, int32_t x, int32_t y, int32_t w_pt, int32_t h_pt) {
     BpWlWindow *w = bp_wl_get_win(h);
     if (!w || !g_wl->ti) return;
@@ -1537,61 +1650,92 @@ uint64_t blood_host_window_take_dnd_uris(uint64_t h, uint8_t *dst, uint64_t dst_
     return n;
 }
 
-int32_t blood_host_clipboard_set(const uint8_t *text, uint64_t len) {
+bool bp_wl_clipboard_set(GBytes *text, GBytes *html, GBytes *png) {
     BpWlDisplay *d = g_wl;
-    if (!d || d->disconnected || !d->data_mgr || !d->data_dev || !text) return 0;
+    if (!d || d->disconnected || !d->data_mgr || !d->data_dev || (!text && !html && !png)) return false;
     uint32_t serial = d->last_key_serial ? d->last_key_serial : d->last_button_serial;
-    if (!serial) return 0;
-
-    char *copy = malloc((size_t)len + 1u);
-    if (!copy) return 0;
-    if (len > 0) memcpy(copy, text, (size_t)len);
-    copy[len] = '\0';
-    free(d->clipboard_text);
-    d->clipboard_text = copy;
-    d->clipboard_len = (size_t)len;
-
-    if (d->clip_source) {
-        wl_data_source_destroy(d->clip_source);
-        d->clip_source = NULL;
+    if (!serial) return false;
+    struct wl_data_source *source = wl_data_device_manager_create_data_source(d->data_mgr);
+    if (!source) return false;
+    if (d->clip_source) wl_data_source_destroy(d->clip_source);
+    bp_clipboard_clear(d);
+    d->clip_source = source;
+    wl_data_source_add_listener(source, &k_data_src_listener, d);
+    if (text) {
+        d->clipboard_text = g_bytes_ref(text);
+        wl_data_source_offer(source, "text/plain;charset=utf-8");
+        wl_data_source_offer(source, "text/plain");
+        wl_data_source_offer(source, "UTF8_STRING");
     }
-    d->clip_source = wl_data_device_manager_create_data_source(d->data_mgr);
-    if (!d->clip_source) return 0;
-    wl_data_source_add_listener(d->clip_source, &k_data_src_listener, d);
-    wl_data_source_offer(d->clip_source, "text/plain;charset=utf-8");
-    wl_data_source_offer(d->clip_source, "text/plain");
-    wl_data_device_set_selection(d->data_dev, d->clip_source, serial);
+    if (html) {
+        d->clipboard_html = g_bytes_ref(html);
+        wl_data_source_offer(source, "text/html");
+    }
+    if (png) {
+        d->clipboard_png = g_bytes_ref(png);
+        wl_data_source_offer(source, "image/png");
+    }
+    wl_data_device_set_selection(d->data_dev, source, serial);
     bp_wl_flush(d);
-    return 1;
+    return true;
 }
 
-uint64_t blood_host_clipboard_get(uint8_t *dst, uint64_t dst_cap) {
+bool bp_wl_clipboard_has(const char *format) {
+    const char *remote;
+    return g_wl && (bp_clipboard_lookup(g_wl, format, &remote) || remote);
+}
+
+GBytes *bp_wl_clipboard_read(const char *format) {
     BpWlDisplay *d = g_wl;
-    if (!d || d->disconnected || !dst || dst_cap == 0) return 0;
-    if (d->clip_source && d->clipboard_text) {
-        uint64_t copy = d->clipboard_len < dst_cap ? (uint64_t)d->clipboard_len : dst_cap;
-        memcpy(dst, d->clipboard_text, (size_t)copy);
-        return copy;
-    }
-    if (!d->clip_offer || (!d->clip_offer->has_utf8 && !d->clip_offer->has_text)) return 0;
+    if (!d || d->disconnected) return NULL;
+    const char *remote;
+    GBytes *local = bp_clipboard_lookup(d, format, &remote);
+    if (local) return g_bytes_ref(local);
+    if (!remote) return NULL;
     int fds[2];
-    if (pipe2(fds, O_CLOEXEC) != 0) return 0;
-    const char *mime = d->clip_offer->has_utf8 ? "text/plain;charset=utf-8" : "text/plain";
-    wl_data_offer_receive(d->clip_offer->offer, mime, fds[1]);
+    if (pipe2(fds, O_CLOEXEC) != 0) return NULL;
+    wl_data_offer_receive(d->clip_offer->offer, remote, fds[1]);
     close(fds[1]);
     bp_wl_flush(d);
 
-    uint64_t total = 0;
+    // WPE's read vfunc is synchronous. Bound memory and total wait, and
+    // distinguish EOF from a partial PNG or an unresponsive clipboard owner.
+    g_autoptr(GByteArray) bytes = g_byte_array_new();
     struct pollfd pfd = { .fd = fds[0], .events = POLLIN };
-    while (total < dst_cap) {
-        int pr = poll(&pfd, 1, 100);
+    gint64 deadline = g_get_monotonic_time() + G_TIME_SPAN_SECOND;
+    bool complete = false;
+    for (;;) {
+        gint64 left = deadline - g_get_monotonic_time();
+        if (left <= 0) break;
+        int pr = poll(&pfd, 1, (int)((left + 999) / 1000));
+        if (pr < 0 && errno == EINTR) continue;
         if (pr <= 0) break;
-        ssize_t r = read(fds[0], dst + total, (size_t)(dst_cap - total));
-        if (r > 0) total += (uint64_t)r;
-        else break;
+        uint8_t buf[32768];
+        ssize_t n = read(fds[0], buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n == 0) { complete = true; break; }
+        if (n < 0 || bytes->len + n > 32u * 1024u * 1024u) break;
+        g_byte_array_append(bytes, buf, (guint)n);
     }
     close(fds[0]);
-    return total;
+    return complete ? g_byte_array_free_to_bytes(g_steal_pointer(&bytes)) : NULL;
+}
+
+int32_t blood_host_clipboard_set(const uint8_t *text, uint64_t len) {
+    if (!text) return 0;
+    g_autoptr(GBytes) bytes = g_bytes_new(text, len);
+    return bp_wl_clipboard_set(bytes, NULL, NULL);
+}
+
+uint64_t blood_host_clipboard_get(uint8_t *dst, uint64_t dst_cap) {
+    if (!dst || !dst_cap) return 0;
+    g_autoptr(GBytes) bytes = bp_wl_clipboard_read("text/plain");
+    if (!bytes) return 0;
+    gsize size;
+    const void *data = g_bytes_get_data(bytes, &size);
+    size = MIN(size, dst_cap);
+    if (size) memcpy(dst, data, size);
+    return size;
 }
 
 uint64_t blood_host_window_present(
