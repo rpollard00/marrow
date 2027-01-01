@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 // Build the shipping bundle with scripts/build-roam-web.sh. In bloodpie-demo:latest,
-// with Bun on PATH, build and run the smoke suite with:
+// with Bun on PATH, build and run the live suite with:
 //
 //   umask 0002
 //   mkdir -p build/roam-e2e-bin
@@ -13,7 +13,7 @@
 import { deepStrictEqual, equal, match, ok } from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { join, resolve } from "node:path";
 import { dlopen, type Pointer } from "bun:ffi";
@@ -50,7 +50,7 @@ class Process {
   stderr = "";
   status?: string;
 
-  constructor(readonly label: string, argv: string[], env: NodeJS.ProcessEnv, cwd: string, input?: Uint8Array) {
+  constructor(readonly label: string, argv: string[], env: NodeJS.ProcessEnv, cwd: string, input?: Uint8Array | "pipe") {
     this.child = spawn(argv[0], argv.slice(1), { env, cwd, stdio: [input ? "pipe" : "ignore", "pipe", "pipe"] });
     this.child.stdout!.on("data", chunk => { this.stdout += chunk; });
     this.child.stderr!.on("data", chunk => { this.stderr += chunk; });
@@ -60,7 +60,7 @@ class Process {
     });
     if (input) {
       this.child.stdin!.on("error", error => { this.stderr += String(error); });
-      this.child.stdin!.end(input);
+      if (input !== "pipe") this.child.stdin!.end(input);
     }
   }
 
@@ -172,7 +172,7 @@ async function openSocket(url: string, protocols?: string[], headers?: Record<st
   return socket;
 }
 
-type Bound = { id: number; members: Map<number, unknown> };
+type Bound = { id: number; contract: string; members: Map<number, unknown> };
 
 class Chord {
   private nextHold = 0;
@@ -181,36 +181,74 @@ class Chord {
   private received = Promise.withResolvers<void>();
   private closed?: string;
 
-  private constructor(private readonly socket: WebSocket) {
-    socket.binaryType = "arraybuffer";
-    socket.addEventListener("message", ({ data }) => {
-      this.frames.push(new Reader(Buffer.from(data as ArrayBuffer)));
-      this.received.resolve();
-      this.received = Promise.withResolvers<void>();
-    });
-    socket.addEventListener("close", ({ code, reason }) => {
-      this.closed = `/chord closed (${code}) ${reason}`;
-      this.received.resolve();
-    });
+  private constructor(private readonly socket: { send(bytes: Buffer): void; close(code: number): void }) {}
+
+  private receive(bytes: Buffer) {
+    this.frames.push(new Reader(bytes));
+    this.received.resolve();
+    this.received = Promise.withResolvers<void>();
+  }
+
+  private disconnect(reason: string) {
+    this.closed = reason;
+    this.received.resolve();
   }
 
   static async connect(origin: string, token: string): Promise<Chord> {
     const socket = await openSocket(origin.replace(/^http/, "ws") + "/chord",
       ["pi-roam", `pi.token.${token}`], { Origin: origin });
     const peer = new Chord(socket);
+    socket.binaryType = "arraybuffer";
+    socket.addEventListener("message", ({ data }) => peer.receive(Buffer.from(data as ArrayBuffer)));
+    socket.addEventListener("close", ({ code, reason }) => peer.disconnect(`/chord closed (${code}) ${reason}`));
     try {
       equal(socket.protocol, "pi-roam");
-      peer.send(wire.hello, uint(6), Buffer.from(randomUUID().replaceAll("-", ""), "hex"), uint(16));
-      await peer.reply("Wire v6 Hello", (kind, frame) => {
-        if (kind !== wire.hello) return;
-        equal(frame.uint(), 6);
-        return true;
-      });
+      await peer.greet();
       return peer;
     } catch (error) {
       peer.close();
       throw error;
     }
+  }
+
+  static async local(path: string) {
+    const socket = createConnection(path);
+    const peer = new Chord({
+      send(bytes) {
+        const header = Buffer.from([0x43, 0x49, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0]);
+        header.writeUInt32LE(bytes.length, 8);
+        socket.write(Buffer.concat([header, bytes]));
+      },
+      close: () => socket.destroy(),
+    });
+    let pending = Buffer.alloc(0);
+    socket.on("data", (chunk: Buffer) => {
+      pending = Buffer.concat([pending, chunk]);
+      while (pending.length >= 12) {
+        const end = 12 + pending.readUInt32LE(8);
+        if (pending.length < end) return;
+        if (pending.readUInt32LE(4) === 2) peer.receive(pending.subarray(12, end));
+        pending = pending.subarray(end);
+      }
+    });
+    socket.on("error", error => peer.disconnect(String(error)));
+    socket.on("close", () => peer.disconnect(`${path} closed`));
+    try {
+      await peer.greet();
+      return peer;
+    } catch (error) {
+      peer.close();
+      throw error;
+    }
+  }
+
+  private async greet() {
+    this.send(wire.hello, uint(6), Buffer.from(randomUUID().replaceAll("-", ""), "hex"), uint(16));
+    await this.reply("Wire v6 Hello", (kind, frame) => {
+      if (kind !== wire.hello) return;
+      equal(frame.uint(), 6);
+      return true;
+    });
   }
 
   close() { this.socket.close(1000); }
@@ -262,20 +300,36 @@ class Chord {
         const member = frame.uint();
         throw new Error(`${name} bound with failed member ${member}: ${frame.text()}`);
       }
-      return { id, members };
+      return { id, contract: name, members };
     });
   }
 
   release(hold: Bound) { this.send(wire.release, uint(hold.id)); }
 
-  async call<T>(hold: Bound, method: number, label: string, body: unknown): Promise<T> {
+  call<T>(hold: Bound, method: number, label: string, body: unknown): Promise<T> {
+    // Preserve the original scenarios' fixture indexes across the addition
+    // of Workspace.Share and AgentConversation.image to the sorted wire methods.
+    let slot = method;
+    if (hold.contract === workspace[0] && (method === 1 || method === 2)) slot += 3;
+    if (hold.contract === conversation[0] && method === 2) slot = 3;
+    return this.callSlot(hold, slot, label, body);
+  }
+
+  async callSlot<T>(hold: Bound, slot: number, label: string, body: unknown): Promise<T> {
     const id = ++this.nextCall;
-    this.send(wire.call, uint(id), uint(hold.id), uint(method), uint(1), jsonPart(body));
+    this.send(wire.call, uint(id), uint(hold.id), uint(slot), uint(1), jsonPart(body));
     const { result } = await this.reply(label, (kind, frame) => {
       if (kind !== wire.result && kind !== wire.error) return;
       equal(frame.uint(), id, label);
       if (kind === wire.error) throw new Error(`${label}: ${frame.text()}`);
-      return { result: frame.uint() & 1 ? frame.json() : undefined };
+      const flags = frame.uint();
+      const result = flags & 1 ? frame.json() : undefined;
+      if (flags === 3) {
+        deepStrictEqual(result, { "$bytes": 0 }, `${label} segment reference`);
+        equal(frame.uint(), 1, `${label} segment count`);
+        return { result: frame.raw(frame.uint()) };
+      }
+      return { result };
     });
     return result as T;
   }
@@ -467,21 +521,288 @@ class WebView {
       return await waitFor(label, read);
     } catch (error) {
       const ui = await this.evaluate<{ path: string; text: string }>(
-        "({ path: location.pathname, text: document.body?.innerText?.slice(0, 950) })");
+        "({ path: location.pathname + location.search, text: document.body?.innerText?.slice(-2200) })");
       throw new Error(`${error}; WPE at ${ui.path}: ${ui.text}`);
     }
   }
+}
+
+// The same wlroots pointer protocol used by e2e-ribo-shell.ts. One client keeps
+// the seat and pointer focus alive between clicks, including hover-only controls.
+const pointerSource = String.raw`
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+#include <wayland-client.h>
+
+static const struct wl_message pointer_requests[] = {
+    { "motion", "uff", NULL }, { "motion_absolute", "uuuuu", NULL },
+    { "button", "uuu", NULL }, { "axis", "uuf", NULL }, { "frame", "", NULL }
+};
+static const struct wl_interface pointer_interface = {
+    "zwlr_virtual_pointer_v1", 1, 5, pointer_requests, 0, NULL
+};
+static const struct wl_interface *create_types[] = { &wl_seat_interface, &pointer_interface };
+static const struct wl_message manager_requests[] = {
+    { "create_virtual_pointer", "?on", create_types }
+};
+static const struct wl_interface manager_interface = {
+    "zwlr_virtual_pointer_manager_v1", 1, 1, manager_requests, 0, NULL
+};
+
+static void global(void *data, struct wl_registry *registry, uint32_t name,
+                   const char *interface, uint32_t version) {
+    struct wl_proxy **manager = data;
+    if (strcmp(interface, manager_interface.name) == 0)
+        *manager = wl_registry_bind(registry, name, &manager_interface, 1);
+}
+static void removed(void *data, struct wl_registry *registry, uint32_t name) {}
+
+static uint32_t now_ms(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint32_t)(now.tv_sec * 1000 + now.tv_nsec / 1000000);
+}
+
+static void settle(struct wl_display *display, struct wl_proxy *pointer) {
+    wl_proxy_marshal_flags(pointer, 4, NULL, 1, 0);
+    wl_display_roundtrip(display);
+    struct timespec pause = { .tv_nsec = 45000000 };
+    nanosleep(&pause, NULL);
+}
+
+static int pointer_loop(void) {
+    struct wl_display *display = wl_display_connect(NULL);
+    if (!display) return 2;
+    struct wl_registry *registry = wl_display_get_registry(display);
+    struct wl_proxy *manager = NULL;
+    const struct wl_registry_listener listener = { global, removed };
+    wl_registry_add_listener(registry, &listener, &manager);
+    if (wl_display_roundtrip(display) < 0 || !manager) return 3;
+    struct wl_proxy *pointer = wl_proxy_marshal_flags(manager, 0, &pointer_interface, 1, 0, NULL, NULL);
+    settle(display, pointer);
+    uint32_t x, y, button;
+    while (scanf("%u %u %u", &x, &y, &button) == 3) {
+        wl_proxy_marshal_flags(pointer, 1, NULL, 1, 0, now_ms(), x, y, 1280u, 720u);
+        settle(display, pointer);
+        if (button) {
+            wl_proxy_marshal_flags(pointer, 2, NULL, 1, 0, now_ms(), button, 1u);
+            settle(display, pointer);
+            wl_proxy_marshal_flags(pointer, 2, NULL, 1, 0, now_ms(), button, 0u);
+            settle(display, pointer);
+        }
+        puts("clicked");
+    }
+    wl_proxy_destroy(pointer);
+    wl_proxy_destroy(manager);
+    wl_registry_destroy(registry);
+    wl_display_disconnect(display);
+    return 0;
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    return pointer_loop();
+}
+`;
+
+type StartProcess = (label: string, args: string[], env: NodeJS.ProcessEnv, input?: Uint8Array | "pipe") => Process;
+
+class Wayland {
+  private pointer?: Process;
+
+  constructor(private readonly root: string, private readonly env: NodeJS.ProcessEnv,
+    private readonly start: StartProcess, private readonly view: WebView) {}
+
+  async command(args: string[]) {
+    const process = this.start(args[0], args, this.env);
+    equal(await within(process.exited, args.join(" ")), "0", process.stderr);
+    return process.stdout;
+  }
+
+  private async pointerEvent(x: number, y: number, button: number) {
+    if (!this.pointer) {
+      const source = join(this.root, "pointer.c");
+      const binary = join(this.root, "pointer");
+      writeFileSync(source, pointerSource);
+      await this.command(["cc", source, "-o", binary, "-lwayland-client"]);
+      this.pointer = this.start("Wayland pointer", [binary], this.env, "pipe");
+    }
+    const offset = this.pointer.stdout.length;
+    this.pointer.child.stdin!.write(`${x} ${y} ${button}\n`);
+    await waitFor(`Wayland pointer at ${x},${y}`, () => {
+      this.pointer!.assertAlive();
+      return this.pointer!.stdout.length > offset ? true : undefined;
+    });
+  }
+
+  screenClick(x: number, y: number) { return this.pointerEvent(x, y, 272); }
+
+  private async control(selector: string, label?: string, shadow?: string) {
+    return this.view.until(label ?? selector, () => this.view.evaluate<{ x: number; y: number } | undefined>(`(() => {
+      const name = ${JSON.stringify(label ?? null)};
+      const nested = ${JSON.stringify(shadow ?? null)};
+      for (const host of document.querySelectorAll(${JSON.stringify(selector)})) {
+        const node = nested ? host.shadowRoot?.querySelector(nested) : host;
+        if (!node) continue;
+        if (node.matches(":disabled, [aria-disabled=true]") || !node.getClientRects().length
+          || getComputedStyle(node).visibility !== "visible") continue;
+        if (name !== null && ![node.innerText?.trim(), node.getAttribute("aria-label"), node.getAttribute("title")].includes(name)) continue;
+        const before = node.getBoundingClientRect();
+        if (before.top < 0 || before.bottom > innerHeight) node.scrollIntoView({ block: "center" });
+        const box = node.getBoundingClientRect();
+        const x = Math.round(box.left + box.width / 2), y = Math.round(box.top + box.height / 2);
+        const root = nested ? host.shadowRoot : document;
+        const hit = root.elementFromPoint(x, y);
+        if (hit && node.contains(hit)) return { x, y: y + 720 - innerHeight };
+      }
+    })()`));
+  }
+
+  async click(selector: string, label?: string) {
+    const { x, y } = await this.control(selector, label);
+    await this.screenClick(x, y);
+  }
+
+  async clickShadow(selector: string, shadow: string) {
+    const { x, y } = await this.control(selector, undefined, shadow);
+    await this.screenClick(x, y);
+  }
+
+  async contextClick(selector: string) {
+    const { x, y } = await this.control(selector);
+    await this.pointerEvent(x, y, 273);
+  }
+
+  async hover(selector: string, label?: string) {
+    const { x, y } = await this.control(selector, label);
+    await this.pointerEvent(x, y, 0);
+  }
+
+  text(label: string, scope = "body") {
+    return this.click(`:is(${scope}) :is(button, a, [role=option], [role=menuitem], [role=menuitemradio], [role=tab], [role=treeitem], label)`, label);
+  }
+
+  async keys(...args: string[]) {
+    await this.command(["wtype", "-d", "8", ...args]);
+    await Bun.sleep(80);
+  }
+  key(key: string) { return this.keys("-k", key); }
+  shortcut(modifier: string, key: string) { return this.keys("-M", modifier, "-k", key, "-m", modifier); }
+  type(text: string) { return this.keys(text, "-s", "120"); }
+
+  async fill(selector: string, text: string) {
+    await this.click(selector);
+    await this.shortcut("ctrl", "a");
+    await this.type(text);
+  }
+
+  async paste(mime: string, bytes: Uint8Array) {
+    const clipboard = this.start("wl-copy", ["wl-copy", "--foreground", "--type", mime], {
+      ...this.env, WAYLAND_DEBUG: "client",
+    }, bytes);
+    try {
+      await waitFor("Wayland clipboard selection", () => {
+        clipboard.assertAlive();
+        return clipboard.stderr.includes(".set_selection(") ? true : undefined;
+      });
+      await this.shortcut("ctrl", "v");
+      await waitFor("application reads the clipboard", () =>
+        clipboard.stderr.includes(".send(") ? true : undefined);
+    } finally {
+      await clipboard.stop();
+    }
+  }
+
+  async screenshot(name: string, region?: string) {
+    const path = join(this.root, name);
+    await this.command(["grim", "-t", "ppm", ...(region ? ["-g", region] : []), path]);
+    return readFileSync(path);
+  }
+}
+
+async function visibleText(view: WebView, selector: string, expected: string) {
+  await view.until(`${selector} shows ${JSON.stringify(expected)}`, () => view.evaluate<true | undefined>(`(
+    [...document.querySelectorAll(${JSON.stringify(selector)})].some(node =>
+      node.getClientRects().length && node.innerText?.includes(${JSON.stringify(expected)})) || undefined
+  )`));
+}
+
+function consoleMessages(view: WebView, from: number): string[] {
+  return view.events.slice(from).flatMap(event => event.method === "Console.messageAdded"
+    ? [String(event.params?.message?.text ?? "")] : []);
 }
 
 function localServices() {
   const exchanges: URLSearchParams[] = [];
   const prompts: string[] = [];
   const answer = "The local model answered the Roam smoke test.";
+  const responses: { model: string; input: { role?: string; content?: { type: string; image_url?: string }[] }[] }[] = [];
+  const refreshes: string[] = [];
+  const finishHeldTurn = Promise.withResolvers<void>();
+  const heldText = "The local provider is holding this turn open.";
+  const responsesAnswer = "The local Responses turn finished.";
+  const catalog = [
+    { id: "o4-mini", name: "o4-mini", reasoning: true },
+    { id: "gpt-4.1", name: "GPT-4.1", reasoning: false },
+    { id: "roam-catalog-test", name: "Roam catalog test model", reasoning: false },
+  ].map(model => ({
+    ...model, input: ["text", "image"], contextWindow: 200000, maxTokens: 8192,
+    cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+  }));
+  const sse = (event: object) => `data: ${JSON.stringify(event)}\n\n`;
+  const sseHeaders = { "content-type": "text/event-stream" };
+  const complete = { type: "response.completed", response: {
+    id: "roam-response", status: "completed", usage: { input_tokens: 1000, output_tokens: 500, total_tokens: 1500 },
+  } };
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
+    idleTimeout: 0,
     async fetch(request) {
       const path = new URL(request.url).pathname;
+      if (request.method === "GET" && path === "/api/models/providers/openai") {
+        refreshes.push(request.url);
+        return Response.json(catalog);
+      }
+      if (request.method === "POST" && path === "/mcp") {
+        const rpc = await request.json() as { id?: number; method: string; params?: { protocolVersion: string } };
+        if (rpc.method === "notifications/initialized") return new Response(null, { status: 202 });
+        if (rpc.method === "initialize") {
+          return Response.json({ jsonrpc: "2.0", id: rpc.id, result: {
+            protocolVersion: rpc.params?.protocolVersion, capabilities: { tools: {} },
+            serverInfo: { name: "Roam e2e MCP", version: "1.0.0" },
+          } });
+        }
+        if (rpc.method === "tools/list") return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { tools: [] } });
+      }
+      if (request.method === "POST" && path === "/v1/responses") {
+        const body = await request.json() as typeof responses[number];
+        responses.push(body);
+        const latest = JSON.stringify(body.input.findLast(item => item.role === "user"));
+        const delta = (text: string) => ({ type: "response.output_text.delta", delta: text });
+        if (latest?.includes("Roam hold this turn")) {
+          return new Response(new ReadableStream<Uint8Array>({
+            async start(controller) {
+              controller.enqueue(Buffer.from(sse(delta(heldText))));
+              await finishHeldTurn.promise;
+              controller.enqueue(Buffer.from(sse(delta(responsesAnswer)) + sse(complete)));
+              controller.close();
+            },
+          }), { headers: sseHeaders });
+        }
+        for (const status of [401, 500]) {
+          if (latest?.includes(`Roam exercise HTTP ${status}`)) {
+            return Response.json({ error: { message: `Roam provider HTTP ${status}` } }, { status });
+          }
+        }
+        if (latest?.includes("Roam exercise SSE failure")) {
+          const failure = { type: "response.failed", response: { error: { message: "Roam provider SSE failure" } } };
+          return new Response(sse(delta("Partial provider answer.")) + sse(failure), { headers: sseHeaders });
+        }
+        return new Response(sse(delta(responsesAnswer)) + sse(complete), { headers: sseHeaders });
+      }
       if (request.method === "POST" && path === "/token") {
         const form = new URLSearchParams(await request.text());
         exchanges.push(form);
@@ -503,7 +824,7 @@ function localServices() {
       return new Response("Unexpected mock request", { status: 404 });
     },
   });
-  return { server, exchanges, prompts, answer };
+  return { server, exchanges, prompts, answer, responses, refreshes, finishHeldTurn, heldText, responsesAnswer };
 }
 
 async function connectable(port: number): Promise<true | undefined> {
@@ -527,7 +848,7 @@ async function main() {
   ok(manifest.set.plugins.some(plugin => plugin.name === "marrow-labs"), "Expected the shipping bundle manifest");
   const root = mkdtempSync("/tmp/roam-e2e-");
   const children: Process[] = [];
-  const start = (label: string, args: string[], env: NodeJS.ProcessEnv, input?: Uint8Array) => {
+  const start: StartProcess = (label, args, env, input) => {
     const child = new Process(label, args, env, root, input);
     children.push(child);
     return child;
@@ -548,7 +869,8 @@ async function main() {
     DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS,
     LANG: "C.UTF-8",
     TERM: "xterm-256color",
-    PI_OFFLINE: "1",
+    PI_ROAM_MODEL_CATALOG: services.server.url.origin,
+    MARROW_RIBOD_BIN: join(root, "bin", "ribod"),
     NO_COLOR: "1",
     GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_CONFIG_NOSYSTEM: "1",
@@ -564,7 +886,31 @@ async function main() {
       "XDG_STATE_HOME", "PI_CODING_AGENT_DIR"]) mkdirSync(env[key]!, { mode: 0o700 });
     mkdirSync(join(root, "bin"));
     writeFileSync(join(root, "bin", "xdg-open"), '#!/bin/sh\nprintf "%s\\n" "$@" >> "$ROAM_E2E_OPEN_LOG"\n', { mode: 0o755 });
-    const daemon = start("ribod", [ribod, "start", "--dir", dataDir, "--home", env.HOME!, "--port", "0", "--web-dir", webDir], env);
+    // The native switcher starts the same release daemon with its own args.
+    // Keep the release web root explicit for both launches.
+    symlinkSync(ribod, env.MARROW_RIBOD_BIN!);
+    mkdirSync(join(env.HOME!, "build"));
+    symlinkSync(webDir, join(env.HOME!, "build", "roam-web"), "dir");
+    const daemonArgs = [ribod, "start", "--dir", dataDir, "--home", env.HOME!, "--port", "0", "--web-dir", webDir];
+    const legacy = start("ribod legacy fixture", daemonArgs, env);
+    const chordPath = join(dataDir, "chord.sock");
+    await waitFor("legacy daemon socket", () => {
+      legacy.assertAlive();
+      return statSync(chordPath, { throwIfNoEntry: false })?.isSocket() ? true : undefined;
+    });
+    const native = await Chord.local(chordPath);
+    try {
+      const places = await native.hold(["places", 1, "0000000000000000"], {}, "local");
+      const row = await native.call<{ id: string; parentId?: string }>(places, 1, "legacy places.create", {
+        id: "roam-e2e-legacy", name: "Legacy Roam project", directory: env.HOME,
+      });
+      equal(row.id, "roam-e2e-legacy");
+      ok(!row.parentId, "Legacy project must start without a parent");
+    } finally {
+      native.close();
+      await legacy.stop();
+    }
+    const daemon = start("ribod", daemonArgs, env);
     const cage = start("Cage", ["cage", "-d"], {
       ...env, WLR_BACKENDS: "headless", WLR_HEADLESS_OUTPUTS: "1", WLR_RENDERER: "pixman",
       WLR_LIBINPUT_NO_DEVICES: "1",
@@ -595,6 +941,7 @@ async function main() {
     let passed = 0;
     let failed = 0;
     const view = page;
+    const ui = new Wayland(root, desktopEnv, start, view);
     async function scenario(name: string, body: () => Promise<void>) {
       try {
         desktop.assertAlive();
@@ -621,12 +968,13 @@ async function main() {
       equal(await within(child.exited, args[0]), "0", child.stderr);
     }
 
-    async function makeSession(name: string, model?: { provider: string; model: string; thinking: string }) {
+    async function makeSession(name: string, model?: { provider: string; model: string; thinking: string },
+      parent = "home", folder = env.HOME) {
       const chord = await ownerPeer();
-      const home = await chord.hold(workspace, { workspace: "home" });
+      const home = await chord.hold(workspace, { workspace: parent });
       try {
         const result = await chord.call<{ workspace: string }>(home, 2, "workspace.spawn session", {
-          kind: "pi.sessions.session", name, input: { location: { machine: "local", folder: env.HOME }, model },
+          kind: "pi.sessions.session", name, input: { location: { machine: "local", folder }, model },
         });
         ok(result.workspace, "No session ID returned");
         return result.workspace;
@@ -923,6 +1271,662 @@ async function main() {
       }
     });
 
+    const coding = "?app=pi.coding.app";
+    const sessionPath = (id: string, parent = "home") => `/w/home/${parent === "home" ? "" : parent + "/"}${id}${coding}`;
+    const field = "[data-message][contenteditable]";
+    const transcript = "[data-transcript]";
+    const homeSettings = "/w/home/-/~settings" + coding;
+    async function go(path: string) {
+      const actual = await view.evaluate<string>("location.pathname + location.search");
+      if (actual === path) return;
+      await view.evaluate(`location.href = ${JSON.stringify(path)}`);
+      await view.until(`navigate to ${path}`, async () =>
+        await view.evaluate(`location.pathname + location.search === ${JSON.stringify(path)} &&
+          document.getElementById('root')?.childElementCount > 0 && document.hasFocus()`) ? true : undefined);
+    }
+    const shown = (selector: string) => view.until(selector, async () => await view.visible(selector) ? true : undefined);
+    const hidden = (selector: string) => view.until(`close ${selector}`, async () => !await view.visible(selector) ? true : undefined);
+    const attr = (selector: string, key: string) => view.evaluate<string | null>(
+      `document.querySelector(${JSON.stringify(selector)})?.getAttribute(${JSON.stringify(key)}) ?? null`);
+    const reload = async (selector: string) => {
+      const from = view.events.length;
+      await ui.shortcut("ctrl", "r");
+      await view.until("a new shipping document after reload", () => view.events.slice(from).find(event =>
+        event.method === "Network.responseReceived" && event.params?.type === "Document"));
+      await shown(selector);
+    };
+    const typeAndSend = async (text: string) => {
+      await ui.click(field);
+      await ui.type(text);
+      await visibleText(view, field, text);
+      await ui.click("[data-composer-send]");
+    };
+    const projectRow = (id: string) => `[data-coding-places] [data-coding-row="${id}"]`;
+    const pinnedRow = (id: string) => `[data-coding-pinned-item="${id}"]`;
+    const sessionComposer = (id: string) => `[data-coding-session="${id}"] ${field}`;
+    let freshProject = "";
+
+    await scenario("New project focuses a blinking caret and appears once outside Pinned", async () => {
+      await go("/w/home" + coding);
+      await ui.click("[data-coding-new-more]");
+      await ui.click('[data-coding-new-entry="pi.coding.project"]');
+      await ui.click("[data-things-make-name-open]");
+      const input = "[data-things-make-name]";
+      await shown(input);
+      await ui.shortcut("ctrl", "a");
+      await ui.key("BackSpace");
+      equal(await view.evaluate(`document.activeElement.matches('${input}') && document.hasFocus()`), true);
+      const region = await view.evaluate<string>(`(() => {
+        const input = document.activeElement, box = input.getBoundingClientRect(), style = getComputedStyle(input);
+        if (input.value !== "") throw new Error("Name field is not empty");
+        const x = Math.floor(box.left + parseFloat(style.paddingLeft) + parseFloat(style.borderLeftWidth)) - 2;
+        const y = Math.floor(box.top) + 3 + 720 - innerHeight;
+        return x + "," + y + " 8x" + (Math.floor(box.height) - 6);
+      })()`);
+      const frames: Buffer[] = [];
+      const height = Number(region.split("x").at(-1));
+      await view.until("vertical caret pixels blinking in the name field", async () => {
+        const frame = (await ui.screenshot("caret.ppm", region)).subarray(-8 * height * 3);
+        if (frames.some(sample => sample.equals(frame))) return;
+        for (const earlier of frames) {
+          const columns = Array.from({ length: 8 }, () => 0);
+          for (let pixel = 0; pixel < 8 * height; pixel++) {
+            const at = pixel * 3;
+            if (!frame.subarray(at, at + 3).equals(earlier.subarray(at, at + 3))) columns[pixel % 8]++;
+          }
+          if (Math.max(...columns) >= 8 && columns.filter(count => count > 0).length <= 4) return true;
+        }
+        frames.push(frame);
+      });
+      await ui.type("Fresh Roam project");
+      equal(await view.evaluate(`document.activeElement.value`), "Fresh Roam project");
+      await ui.key("Return");
+      await ui.click("[data-coding-project-make] [data-sessions-location]");
+      await ui.click('[data-command-row="Home"]');
+      await ui.click("[data-things-make-go]");
+      freshProject = await view.until("new Home project in the rail", async () =>
+        await view.evaluate<string | undefined>(`[...document.querySelectorAll("[data-coding-places] [data-coding-row]")]
+          .find(row => row.innerText.trim() === "Fresh Roam project")?.dataset.codingRow`));
+      await shown(projectRow(freshProject));
+      equal(await view.evaluate(`document.querySelectorAll('[data-coding-row="${freshProject}"]').length`), 1);
+      ok(!await view.visible(pinnedRow(freshProject)), "Created project also appeared in Pinned");
+    });
+
+    await scenario("A project session pins and unpins without pinning its project", async () => {
+      ok(freshProject, "Expected the freshly created project");
+      const session = await makeSession("Roam pin test", undefined, freshProject);
+      await go(sessionPath(session, freshProject));
+      await shown(sessionComposer(session));
+      await ui.contextClick(projectRow(session));
+      await ui.text("Pin", "[data-coding-context-menu]");
+      await shown(pinnedRow(session));
+      ok(!await view.visible(pinnedRow(freshProject)));
+      await ui.contextClick(`${pinnedRow(session)} [data-coding-row]`);
+      await ui.text("Unpin", "[data-coding-context-menu]");
+      await hidden(pinnedRow(session));
+      await shown(projectRow(session));
+    });
+
+    async function archiveRestoreDelete(project: string, name: string) {
+      await go("/w/home" + coding);
+      const row = projectRow(project);
+      const archived = `[data-coding-archived-row="${project}"]`;
+      await visibleText(view, row, name);
+      await ui.contextClick(row);
+      await ui.click('[data-coding-action="pi.coding.archive"]');
+      await hidden(row);
+      if (await attr("[data-coding-archive]", "data-coding-archive") !== "open") {
+        await ui.click("[data-coding-archive-fold]");
+      }
+      await visibleText(view, archived, name);
+      await ui.click(`[data-coding-restore-line="${project}"]`);
+      if (await view.visible('[role="alertdialog"]')) await ui.text("Restore", '[role="alertdialog"]');
+      await visibleText(view, row, name);
+      await hidden(archived);
+      await ui.contextClick(row);
+      await ui.click('[data-coding-action="pi.coding.remove"]');
+      await ui.text("Delete", "[data-coding-confirm]");
+      await hidden(row);
+      await reload("[data-coding-rail]");
+      await visibleText(view, "[data-coding-places]", "Roam smoke screenshot");
+      ok(!await view.visible(row), `Deleted project ${name} returned on reload`);
+    }
+
+    await scenario("Archive, restore and delete a fresh project", async () => {
+      ok(freshProject, "Expected the freshly created project");
+      await archiveRestoreDelete(freshProject, "Fresh Roam project");
+    });
+    await scenario("Archive, restore and delete a legacy top-level project", async () => {
+      await archiveRestoreDelete("roam-e2e-legacy", "Legacy Roam project");
+    });
+
+    await scenario("+ New from chat opens an empty composer and the native Back returns", async () => {
+      const session = await makeSession("Roam Back target");
+      await go(sessionPath(session));
+      await shown(sessionComposer(session));
+      await ui.click("[data-coding-new]");
+      await shown("[data-coding-start-composer] [data-message][data-empty]");
+      await hidden(sessionComposer(session));
+      await ui.screenClick(26, 24);
+      await shown(sessionComposer(session));
+    });
+
+    async function makeProvider(flow: string, name: string, api: string) {
+      const chord = await ownerPeer();
+      const signIn = await chord.hold(credentials);
+      const attempt = await chord.call<string>(signIn, 2, "start disposable provider sign-in", {
+        flow: "pi.providers." + flow, method: "api_key",
+      });
+      chord.release(signIn);
+      const current = await chord.hold(credentials);
+      try {
+        const state = current.members.get(0) as { attempt: string; prompt?: { prompt: string } };
+        equal(state.attempt, attempt);
+        ok(state.prompt?.prompt);
+        await chord.call(current, 0, "set disposable provider key", { prompt: state.prompt.prompt, value: "roam-e2e-key" });
+      } finally {
+        chord.release(current);
+      }
+      const home = await chord.hold(workspace, { workspace: "home" });
+      try {
+        return (await chord.call<{ thing: string }>(home, 1, "make disposable provider", {
+          kind: "pi.providers." + flow, name,
+          input: { attempt, connection: { baseUrl: services.server.url.origin + "/v1", api } },
+        })).thing;
+      } finally {
+        chord.release(home);
+      }
+    }
+
+    let provider: Promise<string> | undefined;
+    const responsesProvider = () => provider ??= makeProvider("openai", "Roam Responses fixture", "openai-responses");
+    async function responsesSession(name: string) {
+      const id = await makeSession(name, { provider: await responsesProvider(), model: "gpt-4.1", thinking: "off" });
+      await go(sessionPath(id));
+      await shown(sessionComposer(id));
+      return id;
+    }
+    async function inspectConversation<T>(session: string, read: (chord: Chord, hold: Bound) => Promise<T>) {
+      const chord = await ownerPeer();
+      const hold = await chord.hold(conversation, { session, conversation: "1" }, "session", { session });
+      try {
+        return await read(chord, hold);
+      } finally {
+        chord.release(hold);
+      }
+    }
+
+    await scenario("Busy Queue and Steer appear in pi.inbox and withdraw before the SSE turn finishes", async () => {
+      const session = await responsesSession("Roam held streaming turn");
+      const start = services.responses.length;
+      try {
+        await typeAndSend("Roam hold this turn");
+        await waitFor("POST /v1/responses for held turn", () => services.responses[start]);
+        await visibleText(view, transcript, services.heldText);
+        for (const [mode, wireMode] of [["followUp", "followUp"], ["steer", "steer"]]) {
+          const message = `Roam queued input ${mode}`;
+          const row = `${transcript} [data-transcript-user="own"]:has([data-transcript-action="cancel"])`;
+          await ui.click(field);
+          await ui.type(message);
+          await visibleText(view, field, message);
+          await ui.contextClick("[data-composer-send]");
+          await ui.click(`[data-composer-send-as="${mode}"]`);
+          await visibleText(view, row, message);
+          await inspectConversation(session, async (_chord, hold) => {
+            const live = JSON.stringify([...hold.members.values()]);
+            ok(live.includes('"pi.inbox"') && live.includes(message) && live.includes(`"mode":"${wireMode}"`), live);
+          });
+          await ui.hover(row);
+          await ui.click(`${row} [data-transcript-action="cancel"]`);
+          await view.until("withdrawn input disappears from the transcript", async () => await view.evaluate<boolean>(
+            `!document.querySelector('[data-transcript]')?.innerText.includes(${JSON.stringify(message)})`) ? true : undefined);
+          await inspectConversation(session, async (_chord, hold) => {
+            ok(!JSON.stringify([...hold.members.values()]).includes(message), "Withdraw left the input in pi.inbox");
+          });
+          equal(services.responses.length, start + 1, "Withdrawn input was sent to the provider");
+        }
+      } finally {
+        services.finishHeldTurn.resolve();
+      }
+      await visibleText(view, transcript, services.responsesAnswer);
+    });
+
+    let imageSession = "";
+    await scenario("Wayland clipboard PNG goes to Responses and the transcript retrieves it as a Wire image segment", async () => {
+      imageSession = await responsesSession("Roam attachment delivery");
+      const before = services.responses.length;
+      const capture = join(root, "delivery.png");
+      await ui.command(["grim", "-g", "0,60 24x24", capture]);
+      const png = readFileSync(capture);
+      const base64 = png.toString("base64");
+      await ui.click(field);
+      await ui.type("Roam attachment delivery");
+      await ui.paste("image/png", png);
+      await visibleText(view, `${field} [data-file-chip="name"]`, "image.png");
+      await ui.click("[data-composer-send]");
+      const request = await waitFor("POST /v1/responses with the pasted image", () => services.responses[before]);
+      const images = request.input.filter(item => item.role === "user")
+        .flatMap(item => item.content ?? []).filter(part => part.type === "input_image");
+      deepStrictEqual(images.map(part => part.image_url), [`data:image/png;base64,${base64}`]);
+      await visibleText(view, transcript, services.responsesAnswer);
+      await inspectConversation(imageSession, async (chord, hold) => {
+        const entries = await chord.call<{ items: { model?: { content: { type: string; ref?: object }[] }[] }[] }>(
+          hold, 1, "AgentConversation.entries", { limit: 10 });
+        const image = entries.items.flatMap(entry => entry.model ?? []).flatMap(msg => msg.content)
+          .find(part => part.type === "image");
+        ok(image?.ref, "Transcript did not reference the image");
+        ok(!JSON.stringify(entries).includes(base64), "Transcript embedded the image bytes");
+        const bytes = await chord.callSlot<Buffer>(hold, 2, "AgentConversation.image", image.ref);
+        ok(bytes.equals(png), "The image segment differs from the clipboard PNG");
+      });
+      // The transcript shows a file chip. Pi strips a mention's expansion
+      // blocks from the reader's bubble, while the model and Wire see them.
+      await visibleText(view, `${transcript} [data-file-chip="name"]`, "image.png");
+    });
+
+    for (const failure of ["HTTP 401", "HTTP 500", "SSE failure"]) {
+      await scenario(`${failure} appears as a transcript error and survives reload`, async () => {
+        const session = await responsesSession(`Roam provider ${failure}`);
+        const from = services.responses.length;
+        await typeAndSend(`Roam exercise ${failure}`);
+        await waitFor(`POST /v1/responses for ${failure}`, () => services.responses[from]);
+        await visibleText(view, transcript, `Roam provider ${failure}`);
+        await reload(sessionComposer(session));
+        await visibleText(view, transcript, `Roam provider ${failure}`);
+      });
+    }
+
+    function browserFrames(from: number, direction: "Sent" | "Received") {
+      const sockets = new Set(view.events.filter(event => event.method === "Network.webSocketCreated" &&
+        event.params?.url === chordUrl).map(event => event.params!.requestId));
+      return view.events.slice(from).flatMap(event => event.method === `Network.webSocketFrame${direction}` &&
+        sockets.has(event.params?.requestId) && event.params?.response.opcode === 2
+        ? [Buffer.from(event.params.response.payloadData, "base64")] : []);
+    }
+    async function sawContract(from: number, name: string) {
+      await view.until(`shipping bundle holds ${name}`, () => browserFrames(from, "Sent").find(bytes => {
+        const frame = new Reader(bytes);
+        if (frame.uint() !== wire.hold) return false;
+        frame.uint();
+        return frame.text() === name;
+      }));
+    }
+    async function noUiErrors(from: number, pattern: RegExp) {
+      const body = await view.evaluate<string>("document.body.innerText");
+      const wireErrors = browserFrames(from, "Received").flatMap(bytes => {
+        const frame = new Reader(bytes);
+        const kind = frame.uint();
+        if (kind === wire.error) { frame.uint(); return [frame.text()]; }
+        if (kind === wire.failed) { frame.uint(); frame.uint(); return [frame.text()]; }
+        return [];
+      });
+      const errors = [...wireErrors, ...consoleMessages(view, from), body].filter(text => pattern.test(text));
+      deepStrictEqual(errors, []);
+    }
+
+    await scenario("Cost detail and Session info load on their session-addressed Chord contracts", async () => {
+      ok(imageSession, "Expected the completed image session");
+      const from = view.events.length;
+      await go(sessionPath(imageSession));
+      await ui.click('[data-figure="cost"]');
+      await shown('[data-figure-detail="cost"] [data-figure-headline]');
+      await sawContract(from, "pi.sessions.session-spend");
+      await ui.key("Escape");
+      await ui.click("[data-coding-add]");
+      await ui.text("Session info", "[data-coding-add-menu]");
+      await shown("[data-debug-pane]");
+      await shown("[data-debug-conversation-row]");
+      await sawContract(from, "pi.debug.session-debug");
+      await noUiErrors(from, /No greeted upstream|unsupported_contract/i);
+    });
+
+    await scenario("New Markdown Document edits emoji and persists through reload", async () => {
+      const from = view.events.length;
+      const session = await makeSession("Roam Markdown document");
+      await go(sessionPath(session));
+      await shown(sessionComposer(session));
+      await ui.click("[data-coding-add]");
+      await shown("[data-coding-add-menu]");
+      await ui.click("[data-coding-add-new]");
+      await ui.click('[data-things-make="pi.markdown-documents.document"]');
+      await shown("[data-markdown-documents-view]");
+      await ui.click("[data-markdown-documents-edit]");
+      const editor = "[data-markdown-documents-editing] [data-text-editor]";
+      await ui.clickShadow(editor, ".cm-content");
+      const editable = `document.querySelector('${editor}')?.shadowRoot`;
+      equal(await view.evaluate(`${editable}?.activeElement?.matches('.cm-content')`), true, "Markdown editor has keyboard focus");
+      await ui.type("Plan ");
+      await ui.paste("text/plain;charset=utf-8", Buffer.from("😀"));
+      await view.until("emoji in the live Markdown editor", async () => await view.evaluate<boolean>(
+        `${editable}?.querySelector('.cm-content')?.textContent === 'Plan 😀'`) ? true : undefined);
+      await ui.click("[data-markdown-documents-done]");
+      await visibleText(view, "[data-markdown-documents-text]", "Plan 😀");
+      await reload("[data-markdown-documents-view]");
+      await visibleText(view, "[data-markdown-documents-text]", "Plan 😀");
+      await noUiErrors(from, /cursors\.on|unsupported_contract|No greeted upstream/i);
+    });
+
+    await scenario("Changes Branch compares against origin/main's merge base and stamps review now", async () => {
+      const folder = join(env.HOME!, "review-repo");
+      mkdirSync(folder);
+      const git = (...args: string[]) => ui.command(["git", "-C", folder, "-c", "user.name=Roam E2E",
+        "-c", "user.email=roam@example.test", ...args]);
+      await git("init", "-q", "-b", "main");
+      writeFileSync(join(folder, "plan.md"), "Shared baseline\n");
+      await git("add", "plan.md");
+      await git("commit", "-qm", "Shared baseline");
+      const base = (await git("rev-parse", "HEAD")).trim();
+      await git("checkout", "-qb", "roam-topic");
+      writeFileSync(join(folder, "plan.md"), "Shared baseline\nOne topic change\n");
+      await git("commit", "-qam", "Topic for review");
+      const topic = (await git("rev-parse", "HEAD")).trim();
+      await git("checkout", "-q", "main");
+      writeFileSync(join(folder, "main-only.md"), "Remote-only change\n");
+      await git("add", "main-only.md");
+      await git("commit", "-qm", "Main moved since branching");
+      // A real remote-tracking ref. No network is needed for merge-base.
+      await git("update-ref", "refs/remotes/origin/main", "HEAD");
+      await git("checkout", "-q", "roam-topic");
+      writeFileSync(join(folder, "working-notes.md"), "Uncommitted working notes\n");
+      await git("add", "working-notes.md");
+      equal((await git("merge-base", "HEAD", "origin/main")).trim(), base);
+      const session = await makeSession("Roam git review", undefined, "home", folder);
+      await go(sessionPath(session));
+      await ui.click("[data-coding-add]");
+      await ui.text("Changes", "[data-coding-add-menu]");
+      await ui.click('[data-vcs-scope="branch"]');
+      await visibleText(view, "[data-vcs-branch]", "origin/main");
+      if (await attr("[data-vcs-navigator]", "aria-expanded") === "false") await ui.click("[data-vcs-navigator]");
+      await visibleText(view, `[data-vcs-revision="${topic}"]`, "Topic for review");
+      ok(!await view.visible(`[data-vcs-revision="${base}"]`), "Merge base appeared as a topic commit");
+      ok(!await view.evaluate<boolean>("document.querySelector('[data-vcs-pane]').innerText.includes('No base branch found')"));
+      const section = '[data-vcs-file="plan.md"]';
+      if (!await view.visible(section)) {
+        if (await attr("[data-vcs-navigator]", "aria-expanded") === "false") await ui.click("[data-vcs-navigator]");
+        await ui.click('[data-vcs-tree-file="plan.md"]');
+      }
+      await visibleText(view, section, "One topic change");
+      ok(!await view.visible('[data-vcs-file="main-only.md"]'), "The diff includes a change from main after the fork");
+      await ui.click(`${section} [data-vcs-line="new:2"]`);
+      await ui.type("Review this topic line");
+      await ui.click("[data-vcs-comment-save]");
+      await visibleText(view, "[data-vcs-comment]", "Review this topic line");
+      await visibleText(view, "[data-vcs-thread]", "now");
+      ok(!await view.evaluate<boolean>("document.querySelector('[data-vcs-thread]').innerText.includes('20,774d')"));
+    });
+
+    const settingsError = /unsupported_contract|is not a function|No greeted upstream/i;
+    const setting = (id: string) => `:is([data-things-row="${id}"], [data-things-kind-item="${id}"])`;
+    const settingGroup = (kind: string) => `[data-things-kind-group="${kind}"]`;
+    async function openSetting(id: string, content: string, group?: string) {
+      await go(homeSettings);
+      await shown("[data-things-workspace-settings]");
+      if (group) {
+        const fold = settingGroup(group);
+        await shown(`${fold}, ${setting(id)}`);
+        if (await attr(fold, "aria-expanded") === "false" && !await view.visible(setting(id))) await ui.click(fold);
+      }
+      await ui.click(setting(id));
+      await shown(content);
+    }
+
+    await scenario("Owner Profile saves the edited name across reload", async () => {
+      const from = view.events.length;
+      await go(homeSettings);
+      await ui.click("[data-account]");
+      await ui.click('[data-me-section="profile"]');
+      await ui.fill("[data-me-name-field]", "Roam test owner");
+      await ui.key("Return");
+      await visibleText(view, "[data-account]", "Roam test owner");
+      await reload("[data-me-name-field]");
+      equal(await view.evaluate("document.querySelector('[data-me-name-field]').value"), "Roam test owner");
+      await noUiErrors(from, settingsError);
+    });
+
+    await scenario("Preferences Light, Dark and System synchronize with the web theme", async () => {
+      const from = view.events.length;
+      await go(homeSettings);
+      await ui.click("[data-account]");
+      await ui.click('[data-me-section="preferences"]');
+      const theme = '[data-preference-choice="pi.chrome.theme"]';
+      await shown(theme);
+      const systemDark = await view.evaluate<boolean>("matchMedia('(prefers-color-scheme: dark)').matches");
+      for (const choice of ["Light", "Dark", "System"]) {
+        const scheme = choice === "System" ? null : choice.toLowerCase();
+        await ui.click(theme);
+        await ui.click(`[data-pick-option="${choice.toLowerCase()}"]`);
+        const dark = scheme === null ? systemDark : scheme === "dark";
+        const assertScheme = () => view.until(`${choice} applied to WPE and the page`, async () =>
+          await view.evaluate<boolean>(`document.documentElement.getAttribute('data-color-scheme') === ${JSON.stringify(scheme)} &&
+            matchMedia('(prefers-color-scheme: dark)').matches === ${dark}`) ? true : undefined);
+        await assertScheme();
+        await reload(theme);
+        await assertScheme();
+        await visibleText(view, theme, choice);
+      }
+      await noUiErrors(from, settingsError);
+    });
+
+    await scenario("Provider Refresh models retrieves and persists the new model catalog", async () => {
+      const from = view.events.length;
+      await openSetting("openai", "[data-providers-settings]", "pi.providers.openai");
+      const before = services.refreshes.length;
+      const previous = await attr("[data-providers-models-refreshed]", "data-providers-models-refreshed");
+      await ui.click("[data-providers-refresh-models]");
+      await waitFor("provider refresh reaches loopback catalog", () => services.refreshes[before]);
+      const refreshed = await view.until("provider refresh timestamp updates", async () => {
+        const value = await attr("[data-providers-models-refreshed]", "data-providers-models-refreshed");
+        return value && value !== previous && Math.abs(Date.now() - Number(value)) < 60_000 ? value : undefined;
+      });
+      await reload("[data-providers-models-refreshed]");
+      equal(await attr("[data-providers-models-refreshed]", "data-providers-models-refreshed"), refreshed);
+      await ui.click("[data-providers-models-open]");
+      await visibleText(view, "[data-providers-models-list]", "Roam catalog test model");
+      await noUiErrors(from, settingsError);
+    });
+
+    await scenario("Defaults switches from high thinking to non-reasoning GPT-4.1", async () => {
+      const from = view.events.length;
+      const defaults = "[data-sessions-defaults]";
+      const model = `${defaults} [data-providers-model-trigger]`;
+      const thinking = `${defaults} [data-providers-thinking]`;
+      await openSetting("defaults", defaults);
+      await ui.click(model);
+      await ui.click('[data-providers-group="openai"] [data-providers-model="o4-mini"]');
+      await shown(thinking);
+      await ui.click(thinking);
+      await ui.click('[data-providers-level="high"]');
+      await visibleText(view, thinking, "high");
+      await ui.click(model);
+      await ui.click('[data-providers-group="openai"] [data-providers-model="gpt-4.1"]');
+      await visibleText(view, model, "GPT-4.1");
+      await hidden(thinking);
+      await reload(defaults);
+      await visibleText(view, model, "GPT-4.1");
+      await hidden(thinking);
+      await noUiErrors(from, /Model unavailable|unsupported_contract|is not a function/i);
+    });
+
+    async function deleteSetting(id: string, content: string, group?: string) {
+      await openSetting(id, content, group);
+      await ui.click("[data-things-delete]");
+      await ui.click("[data-things-confirm-delete] [data-things-confirm-go]");
+      await hidden("[data-things-confirm-delete]");
+      await go(homeSettings);
+      await reload(setting("defaults"));
+      if (group && await attr(settingGroup(group), "aria-expanded") === "false") await ui.click(settingGroup(group));
+      ok(!await view.visible(setting(id)), `Deleted item ${id} returned at Settings after reload`);
+    }
+
+    await scenario("Settings deletes a disposable model provider", async () => {
+      const from = view.events.length;
+      const disposable = await makeProvider("compatible", "Roam disposable provider", "openai-completions");
+      await deleteSetting(disposable, "[data-providers-settings]", "pi.providers.compatible");
+      await noUiErrors(from, settingsError);
+    });
+
+    await scenario("Settings deletes a disposable MCP server", async () => {
+      const from = view.events.length;
+      const chord = await ownerPeer();
+      const home = await chord.hold(workspace, { workspace: "home" });
+      let tool: { thing: string };
+      try {
+        tool = await chord.call(home, 1, "make disposable MCP server", {
+          kind: "pi.mcp.server", name: "Roam disposable MCP",
+          input: { transport: { kind: "http", url: services.server.url.origin + "/mcp" } },
+        });
+      } finally {
+        chord.release(home);
+      }
+      ok(tool.thing, "No disposable MCP server ID");
+      await deleteSetting(tool.thing, "[data-mcp-settings]");
+      await noUiErrors(from, settingsError);
+    });
+
+    await scenario("Workspace Settings Opens with selection persists across reload", async () => {
+      const from = view.events.length;
+      await go(homeSettings);
+      const opensWith = "[data-things-opens-with] button";
+      await ui.click(opensWith);
+      await ui.click('[data-pick-option="app pi.home.app"]');
+      await visibleText(view, opensWith, "Home");
+      await reload(opensWith);
+      await visibleText(view, opensWith, "Home");
+      await noUiErrors(from, settingsError);
+      await ui.click(opensWith);
+      await ui.click('[data-pick-option="app pi.coding.app"]');
+      await visibleText(view, opensWith, "Coding");
+    });
+
+    await scenario("Coding Tools configure both output limits and reload their saved values", async () => {
+      const from = view.events.length;
+      await openSetting("pi.tools.coding", "[data-tools-limits]");
+      const limits = [["lines", "5,000 lines"], ["bytes", "100 KB"]];
+      for (const [key, value] of limits) {
+        const control = `[data-tools-limit="${key}"] button`;
+        await ui.click(control);
+        await ui.text(value);
+        await visibleText(view, control, value);
+      }
+      await reload("[data-tools-limits]");
+      for (const [key, value] of limits) await visibleText(view, `[data-tools-limit="${key}"] button`, value);
+      await noUiErrors(from, settingsError);
+    });
+
+    for (const [name, id] of [["Skills", "pi.prompt.skills"], ["Templates", "pi.prompt.templates"],
+      ["AGENTS.md", "pi.prompt.agents-files"], ["MCP files", "pi.mcp.files"]]) {
+      await scenario(`${name} saves Agents in here can change this`, async () => {
+        const from = view.events.length;
+        const manage = '[data-switch="manage"]';
+        const checked = () => attr(manage, "aria-checked");
+        await openSetting(id, manage);
+        await visibleText(view, 'label:has([data-switch="manage"])', "Agents in here can change this");
+        const before = await checked();
+        ok(before === "true" || before === "false", "Manage switch has no checked state");
+        const flipped = before === "true" ? "false" : "true";
+        await ui.click(manage);
+        await view.until("manage switch saves", async () => await checked() === flipped ? true : undefined);
+        await reload(manage);
+        equal(await checked(), flipped);
+        await noUiErrors(from, settingsError);
+      });
+    }
+
+    await scenario("Workspace Share loads the owner and share controls", async () => {
+      const from = view.events.length;
+      await go("/w/home" + coding);
+      await ui.click('[data-coding-pi-settings="off"]');
+      await shown('[data-things-share-row="person/owner"]');
+      await shown("[data-things-invite-open]");
+      await noUiErrors(from, settingsError);
+    });
+
+    for (const [name, selector, ready, contract] of [
+      ["All People", "people", "Manage access and sign-ins for this Pi.", "people"],
+      ["All Groups", "groups", "No groups yet", "groups"],
+      ["All Invite Links", "links", "No open invite links", "invite-links"],
+    ]) {
+      await scenario(`${name} opens without unsupported_contract errors`, async () => {
+        const from = view.events.length;
+        await go(homeSettings);
+        await ui.click(`[data-things-all-${selector}-open]`);
+        await visibleText(view, "[role=dialog]", ready);
+        await sawContract(from, "pi.things.all-" + contract);
+        await noUiErrors(from, settingsError);
+        await ui.key("Escape");
+        await hidden("[role=dialog]");
+      });
+    }
+
+    for (const [name, id, content, contract] of [
+      ["This device", "local", "[data-radius-this-device]", "pi.radius.this-device"],
+      ["Backup", "pi.backup.backup", "[data-backup-settings]", "pi.backup.backup"],
+    ]) {
+      await scenario(`${name} opens without unsupported_contract errors`, async () => {
+        const from = view.events.length;
+        await openSetting(id, content);
+        await sawContract(from, contract);
+        await noUiErrors(from, settingsError);
+      });
+    }
+
+    await scenario("Keyboard Shortcuts opens without unsupported_contract errors", async () => {
+      const from = view.events.length;
+      await go(homeSettings);
+      await ui.click("[data-account]");
+      await ui.click('[data-me-section="keys"]');
+      await shown("[data-keys-editor] [data-keys-list]");
+      await noUiErrors(from, settingsError);
+    });
+
+    await scenario("Plugins opens Marrow Labs and Radius details and completes Check updates", async () => {
+      const from = view.events.length;
+      await go(homeSettings);
+      await ui.click("[data-chrome-plugins-row]");
+      await shown("[data-chrome-plugins]");
+      for (const plugin of ["marrow-labs", "radius"]) {
+        await ui.click(`[data-chrome-plugin="${plugin}"]`);
+        await shown(`[data-chrome-plugin-view="${plugin}"] [data-chrome-plugin-facts]`);
+        await noUiErrors(from, settingsError);
+        await ui.click("[data-chrome-plugin-up]");
+      }
+      await ui.click("[data-chrome-plugins-check] button");
+      await visibleText(view, '[data-chrome-plugins-check=""]', "Checked ");
+      await sawContract(from, "pi.control.plugins");
+      await noUiErrors(from, settingsError);
+    });
+
+    await scenario("Native Pi switcher Stop shows Start and reconnects to the shipping bundle", async () => {
+      await go("/w/home" + coding);
+      await shown("[data-coding-app]");
+      const account = await view.evaluate<string>("document.querySelector('[data-account]').innerText");
+      const initial = JSON.parse(readFileSync(portFile, "utf8")) as { pid: number };
+      await ui.screenClick(151, 24);
+      const stop = await ui.screenshot("switcher-stop.ppm", "373,89 53x28");
+      await ui.screenClick(400, 103);
+      equal(await within(daemon.exited, "native Stop shuts down ribod"), "0");
+      await waitFor("the stopped Pi removes port.json", () => !existsSync(portFile) ? true : undefined);
+      const stopped = await ui.screenshot("switcher-start.ppm", "373,89 53x28");
+      ok(!stopped.equals(stop), "The switcher continued to show the running action");
+      await ui.screenClick(400, 103);
+      const restarted = await waitFor("native Start publishes a new daemon PID and origin", () => {
+        if (!existsSync(portFile)) return;
+        const port = JSON.parse(readFileSync(portFile, "utf8")) as { pid: number; origin: string };
+        return port.pid > 1 && port.pid !== initial.pid && port.origin ? port : undefined;
+      });
+      const restartedBase = await http(restarted.origin + "/_chord/web/base");
+      equal(JSON.parse(await responseText(restartedBase, 200, "restarted Pi shipping base")), manifest.set.base);
+      desktop.assertAlive();
+      view.close();
+      const restartedPage = new WebView(inspectorPort, restarted.origin);
+      page = restartedPage;
+      await visibleText(restartedPage, "[data-account]", account);
+      equal(await restartedPage.evaluate("document.title"), "Pi Roam");
+      ok(await restartedPage.evaluate<boolean>(`[...document.scripts].some(script =>
+          new URL(script.src, location.href).pathname === ${JSON.stringify(manifest.set.combined)})`),
+        "Restarted Pi did not reconnect to the shipping facets");
+    });
+
     const consoleErrors = view.events.flatMap(event => {
       if (event.method !== "Console.messageAdded") return [];
       const message = event.params?.message;
@@ -940,9 +1944,16 @@ async function main() {
   } finally {
     page?.close();
     peer?.close();
-    for (const child of children.reverse()) await child.stop();
-    await services.server.stop(true);
-    rmSync(root, { recursive: true, force: true });
+    try {
+      if (statSync(join(dataDir, "server.sock"), { throwIfNoEntry: false })?.isSocket()) {
+        const stop = start("ribod cleanup", [ribod, "stop", "--dir", dataDir], env);
+        await within(stop.exited, "stop detached Pi");
+      }
+    } finally {
+      for (const child of children.reverse()) await child.stop();
+      await services.server.stop(true);
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 }
 
