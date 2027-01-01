@@ -5873,7 +5873,7 @@ finally:
       mock.setTurns([{ text: "FIRST-REPLY", textChunkSize: 32 }, { text: "SECOND-REPLY", textChunkSize: 32 }]);
       const tui = await batch8Tui(env, ["-e", extension, ...ephemeralArgs, ...options], [
         ["\x1b[?2004h", "Before reload\r"], ["FIRST-REPLY", "", "/edit-tool-settings\r"],
-        ["Edited tool settings", "/reload\r"], ["Reloaded extensions", "After reload\r"], ["SECOND-REPLY", "", "\x04"],
+        ["Edited tool settings", "/reload\r"], ["models, skills, prompts, themes, and keybindings", "After reload\r"], ["SECOND-REPLY", "", "\x04"],
       ]);
       assert(tui.code === 0, tui.output);
       return mock.requests.map(request => toolNames(request).sort());

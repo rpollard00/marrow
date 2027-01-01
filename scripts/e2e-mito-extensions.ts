@@ -7784,7 +7784,7 @@ printf '"1.3.0"\\n'
         await tty.waitFor("original:before\n", read);
         generation("next");
         tty.write("/reload\r");
-        await tty.waitFor("Reloaded");
+        await tty.waitFor("models, skills, prompts, themes, and keybindings");
         tty.write("/emit-probe after\r");
         await tty.waitFor("next:after\n", read);
       });

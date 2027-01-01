@@ -758,7 +758,10 @@ signal.signal(signal.SIGTERM, terminate_helper)
 
 def cmd_reader():
     global stop_flag
-    for raw in sys.stdin:
+    while True:
+        raw = sys.stdin.readline()
+        if not raw:
+            break
         raw = raw.strip()
         if not raw:
             continue
@@ -860,7 +863,7 @@ try:
             break
 finally:
     try:
-        rc = proc.wait(timeout=2.0)
+        rc = proc.wait(timeout=0.3 if stop_flag else 2.0)
     except Exception:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -1066,7 +1069,7 @@ class PtySession {
       if (this.exitCode === null) {
         this.proc.stdin.write('{"type":"terminate"}\n');
         this.proc.stdin.flush();
-        await Promise.race([this.exitPromise, sleep(500)]);
+        await Promise.race([this.exitPromise, sleep(120)]);
       }
       if (this.exitCode === null) {
         this.proc.stdin.write(JSON.stringify({ type: "kill" }) + "\n");
@@ -1080,14 +1083,14 @@ class PtySession {
     } catch {
       // ignore
     }
-    await Promise.race([this.exitPromise, sleep(1500)]);
+    await Promise.race([this.exitPromise, sleep(350)]);
     try {
       this.proc.kill("SIGTERM");
     } catch {
       // ignore
     } finally {
       try {
-        if (await Promise.race([this.proc.exited, sleep(2500).then(() => null)]) === null) {
+        if (await Promise.race([this.proc.exited, sleep(500).then(() => null)]) === null) {
           this.proc.kill("SIGKILL");
         }
       } finally {
