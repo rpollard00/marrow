@@ -263,18 +263,32 @@ static int spawn_xdg_open_detached(const char *target) {
         (void)setsid();
         pid_t grand = fork();
         if (grand == 0) {
-            int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
-            if (devnull >= 0) {
-                (void)dup2(devnull, STDIN_FILENO);
-                (void)dup2(devnull, STDOUT_FILENO);
-                (void)dup2(devnull, STDERR_FILENO);
-                if (devnull > STDERR_FILENO) {
-                    close(devnull);
-                }
+            // Launchers may echo the full sign-in URL. Only exec failure may
+            // write to Ribo's stderr, and no launcher inherits that descriptor.
+            int diagnostic = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 3);
+            int devnull = open("/dev/null", O_RDWR);
+            if (devnull < 0 || dup2(devnull, STDIN_FILENO) < 0 ||
+                dup2(devnull, STDOUT_FILENO) < 0 || dup2(devnull, STDERR_FILENO) < 0) {
+                _exit(127);
             }
+            if (devnull > STDERR_FILENO) close(devnull);
             sanitize_appimage_env_for_external_launcher();
             char *argv[] = {"xdg-open", (char *)target, nullptr};
             execvp("xdg-open", argv);
+            if (errno == ENOENT) {
+                char *gio[] = {"gio", "open", (char *)target, nullptr};
+                execvp("gio", gio);
+                // Accept a single executable, never a command template or list.
+                char *browser = getenv("BROWSER");
+                const char *allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./+-";
+                if (browser && *browser && browser[strspn(browser, allowed)] == '\0') {
+                    char *args[] = {browser, (char *)target, nullptr};
+                    execvp(browser, args);
+                }
+            }
+            // Avoid stdio locks after fork, and keep sign-in URLs out of logs.
+            static const char message[] = "[ribo] open_uri: failed to launch xdg-open/gio/$BROWSER\n";
+            if (diagnostic >= 0) (void)write(diagnostic, message, sizeof(message) - 1);
             _exit(127);
         }
         _exit(grand < 0 ? 127 : 0);
@@ -1379,7 +1393,11 @@ static int on_portal_response(sd_bus_message *m, void *userdata, sd_bus_error *e
 
     int r = sd_bus_message_read(m, "u", &response);
     if (c->fallback_target) {
-        // The portal handled this request. Cancellations and failures are final.
+        // Success and explicit user cancellation are terminal.
+        if (response >= 2) {
+            fprintf(stderr, "[ribo] portal OpenURI returned response=%u, falling back to xdg-open\n", response);
+            (void)spawn_xdg_open_detached(c->fallback_target);
+        }
         unlink_request(ctx, c);
         return 0;
     }
@@ -1461,21 +1479,6 @@ static int subscribe_portal_signal(portal_request *c, const char *path) {
     );
 }
 
-static bool portal_unavailable(sd_bus_message *m) {
-    static const char *const unavailable[] = {
-        SD_BUS_ERROR_SERVICE_UNKNOWN, SD_BUS_ERROR_NAME_HAS_NO_OWNER,
-        SD_BUS_ERROR_NO_REPLY, SD_BUS_ERROR_TIMEOUT, SD_BUS_ERROR_TIMED_OUT,
-        SD_BUS_ERROR_DISCONNECTED, SD_BUS_ERROR_UNKNOWN_METHOD,
-        SD_BUS_ERROR_UNKNOWN_INTERFACE, SD_BUS_ERROR_UNKNOWN_OBJECT,
-    };
-    for (size_t i = 0; i < sizeof(unavailable) / sizeof(unavailable[0]); ++i) {
-        if (sd_bus_message_is_method_error(m, unavailable[i]) > 0) return true;
-    }
-    const sd_bus_error *error = sd_bus_message_get_error(m);
-    static const char spawn[] = "org.freedesktop.DBus.Error.Spawn.";
-    return error && error->name && strncmp(error->name, spawn, sizeof(spawn) - 1) == 0;
-}
-
 static bool bus_transport_failed(int r) {
     return r == -ENOTCONN || r == -ECONNRESET || r == -ECONNREFUSED ||
            r == -EPIPE || r == -ETIMEDOUT;
@@ -1489,8 +1492,13 @@ static int on_portal_call_reply(sd_bus_message *m, void *userdata, sd_bus_error 
         sd_bus_message_read(m, "o", &path) <= 0 ||
         (strcmp(c->request_path, path) != 0 && subscribe_portal_signal(c, path) < 0)) {
         if (c->fallback_target) {
-            // Explicit policy errors (NotAllowed, AccessDenied) must stay terminal.
-            if (portal_unavailable(m)) (void)spawn_xdg_open_detached(c->fallback_target);
+            const sd_bus_error *err = sd_bus_message_get_error(m);
+            fprintf(stderr, "[ribo] portal OpenURI error %s\n",
+                    err && err->name ? err->name : "InvalidReply");
+            if (!sd_bus_error_has_name(err, "org.freedesktop.portal.Error.NotAllowed") &&
+                !sd_bus_error_has_name(err, SD_BUS_ERROR_ACCESS_DENIED)) {
+                (void)spawn_xdg_open_detached(c->fallback_target);
+            }
         } else {
             push_event(c->ctx, BLOOD_DESKTOP_EVENT_FILE_CHOOSER_RESULT, 2, 0, c->request_id, "", nullptr);
         }
@@ -2067,6 +2075,7 @@ static int send_portal_request(blood_desktop *ctx, sd_bus_message *m, uint64_t r
     r = append_dict_str(m, "handle_token", token);
     if (r >= 0) r = sd_bus_message_close_container(m);
     if (r >= 0) r = sd_bus_call_async(ctx->bus, &c->call_slot, m, on_portal_call_reply, c, 0);
+    if (r >= 0 && target) r = sd_bus_flush(ctx->bus);
     if (r < 0) unlink_request(ctx, c);
     return r < 0 ? r : 0;
 }
