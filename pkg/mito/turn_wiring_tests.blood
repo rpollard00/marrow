@@ -1,0 +1,184 @@
+namespace marrow.mito
+
+test "turn wiring rejects a keyless RPC destination without forwarding the active provider secret" {
+    let scripted = std.sync.Shared.new_mutex(marrow.mito_ai.ScriptedResponses { turns: [] })
+    defer std.sync.Shared.release_mutex(move scripted)
+    provide { std.sys.Host, marrow.mito_ai.ScriptedTransport(scripted), MockCliToolRunner } {
+        let src = r4t_make_model("paid", "primary", false)
+        let dst = r4t_make_model("keyless-local", "local", false)
+        let rpc = r4t_make_rpc([src.clone()], true, "/tmp")
+        rpc.registry.cli_api_key = .None
+        rpc.registry.providers.push(marrow.mito_ai.ProviderConfig {
+            name: dst.provider.clone(), api: dst.api, base_url: dst.base_url.clone(), models: [dst.clone()],
+        })
+        let response = rpc.handle_line(r#"{"type":"set_model","provider":"keyless-local","modelId":"local"}"#, "2026-12-29T00:00:00Z")
+        assert response[0].contains("No API key for keyless-local/local")
+        assert rpc.engine.config.model.provider == "paid"
+        rpc.scoped_models = [marrow.mito_ai.ScopedModelEntry { model: src }, marrow.mito_ai.ScopedModelEntry { model: dst }]
+        let _ = rpc.handle_line(r#"{"type":"cycle_model"}"#, "2026-12-29T00:00:00Z")
+        assert rpc.engine.config.model.provider == "keyless-local" && rpc.engine.config.api_key.is_none()
+        rpc.registry.cli_api_key = .Some("explicit-paid-key")
+        assert session_api_key(rpc.registry, "keyless-local", "paid").is_none()
+        assert session_api_key(rpc.registry, "paid", "paid") == .Some("explicit-paid-key")
+    }
+}
+
+test "turn wiring runs MCP stdio servers in their configured cwd on startup and reload" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi, http.DnsLookup, http.TlsNone } {
+        let td = std.r#test.TempDir.with_prefix("mcpcwd")?
+        defer { let _ = (try td.close()).ok() }
+        let dir = td.path()
+        let script = "import os\nopen(sys.argv[1] + '.cwd','w').write(os.getcwd())"
+        let server = MCP_WIRING_SERVER.replace("import json, sys", "import json, sys\n$script")
+        let args: Vec<str> = ["-u", "-c", server, "$dir/log"]
+        let config = "{\"mcpServers\":{\"docs\":{\"command\":\"python3\",\"args\":${std.json.encode(args)},\"cwd\":\"$dir\"}}}"
+        let hub = McpHub.connect_all_with_env(parse_mcp_config_json(config), "/")
+        defer McpHub.close(move hub)
+        assert hub.stdio_clients.len() == 1u64
+        assert std.sys.Fs.read_text("$dir/log.cwd")? == dir
+        let home = std.sys.Env.var("HOME") ?? ""
+        let changed = config.replace("\"cwd\":\"$dir\"", "\"cwd\":\"~\",\"protocol\":\"2026-07-28\"")
+        let _ = hub.sync_configs(parse_mcp_config_json(changed), "/")
+        assert std.sys.Fs.read_text("$dir/log.cwd")? == home
+    }
+}
+
+test "turn wiring resolves generated Vertex URLs for regional and global requests" {
+    let model = r4t_make_model("google-vertex", "gemini-2.5-pro", false)
+    model.api = .GoogleVertex
+    model.base_url = "https://{location}-aiplatform.googleapis.com"
+    let req = marrow.mito_ai.StreamRequest {
+        model, messages: [], api_key: .Some("ya29.test"),
+        env: [("GOOGLE_CLOUD_PROJECT", "project-a"), ("GOOGLE_CLOUD_LOCATION", "us-east1")],
+    }
+    let path = "publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+    assert marrow.mito_ai.build_request_url(req) == "https://us-east1-aiplatform.googleapis.com/v1/projects/project-a/locations/us-east1/$path"
+    req.api_key = .Some("test-api-key")
+    assert marrow.mito_ai.build_request_url(req) == "https://aiplatform.googleapis.com/v1/$path"
+    req.model.base_url = "http://localhost:9999/v1"
+    assert marrow.mito_ai.build_request_url(req) == "http://localhost:9999/v1/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+}
+
+test "turn wiring ignores a foreign PI_OAUTH_TOKEN_URL and posts to the registered provider endpoint" {
+    // Reject both hostnames at lookup so the real POST reports its destination without going online.
+    provide { std.sys.Host, http.TlsNone, http.LiteralLookup } {
+        let td = std.r#test.TempDir.with_prefix("oauth")?
+        defer { let _ = (try td.close()).ok() }
+        let .Some(info) = marrow.mito_ai.find_oauth_provider("openai") else { assert false; return }
+        let .Some(other) = marrow.mito_ai.find_oauth_provider("xai") else { assert false; return }
+        let model = r4t_make_model(info.id, "gpt-5", false)
+        let cfg = marrow.mito_core.EngineConfig { model: model.clone() }
+        marrow.mito_ai.upsert_auth_credential("${td.path()}/auth.json", marrow.mito_ai.AuthCredential {
+            provider: info.id.clone(), kind: "oauth", key: "old", refresh_token: .Some("rotate"),
+            client_id: .Some("issued"), expires_at_ms: 1,
+        })?
+        let reg = marrow.mito_ai.ModelRegistry.load(td.path(), .None)
+        let req = marrow.mito_ai.StreamRequest { model, messages: [] }
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PI_OAUTH_TOKEN_URL", other.token_url)
+            let auth = turn_auth(reg, cfg, false)
+            let .Err(.Config { detail }) = try prepare_turn_auth(mut req, auth) else { assert false; return }
+            assert detail.contains(info.token_url) && !detail.contains(other.token_url)
+        }
+    }
+}
+
+test "turn wiring refreshes within five minutes and reuses the persisted access token on the next request" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let td = std.r#test.TempDir.with_prefix("oauth")?
+        defer { let _ = (try td.close()).ok() }
+        let path = "${td.path()}/auth.json"
+        let model = r4t_make_model("openai", "gpt-5", false)
+        let cfg = marrow.mito_core.EngineConfig { model: model.clone(), api_key: .Some("old") }
+        let old = marrow.mito_ai.AuthCredential {
+            provider: "openai", kind: "oauth", key: "old", refresh_token: .Some("rotate"),
+            client_id: .Some("issued"), expires_at_ms: std.time.wall_ns() / 1_000_000 + 240_000,
+        }
+        marrow.mito_ai.upsert_auth_credential(path, old)?
+        let reg = marrow.mito_ai.ModelRegistry.load(td.path(), .None)
+        let auth = turn_auth(reg, cfg, false)
+        let req = marrow.mito_ai.StreamRequest { model, messages: [], api_key: cfg.api_key.clone() }
+        let server = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move server)
+        let port = std.sys.Net.local_port(server)?
+        let (result, raw) = scope {
+            let worker = fork {
+                try mcp_test_serve_one(server, MockHttpReply {
+                    status_line: "200 OK", content_type: "application/json",
+                    body: r#"{"access_token":"fresh","refresh_token":"next","expires_in":3600,"scope":"chatgpt.tokens.use.direct"}"#,
+                })
+            }
+            let res = try prepare_turn_auth(mut req, auth, .Some("http://127.0.0.1:$port/token"))
+            if req.api_key != .Some("fresh") {
+                if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(wake) {
+                    std.sys.Net.close_quiet(move wake)
+                }
+            }
+            (res, std.tasks.Task.join_ok(move worker))
+        }
+        assert result.is_ok()
+        assert raw is .Ok(post) && post.contains("refresh_token=rotate") && post.contains("client_id=issued")
+        assert marrow.mito_ai.build_auth_headers(req).contains(("Authorization", "Bearer fresh"))
+        let saved = marrow.mito_ai.load_auth_file(path)?
+        assert saved[0].refresh_token == .Some("next") && saved[0].key == "fresh"
+        auth.allow_refresh = false
+        req.api_key = .Some("old")
+        prepare_turn_auth(mut req, auth)?
+        assert req.api_key == .Some("fresh")
+        cfg.cli_key_provider = "openai"
+        reg.cli_api_key = .Some("explicit")
+        assert turn_auth(reg, cfg, false).oauth_path.is_empty()
+    }
+}
+
+test "turn wiring uses persistent ChatGPT device identity and activates the signed-in model in the TUI" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("login")?
+        defer { let _ = (try td.close()).ok() }
+        let .Some(info) = marrow.mito_ai.find_oauth_provider("openai") else { assert false; return }
+        let .Ok(login) = begin_browser_login(info, td.path(), .Some(0u16)) else { assert false; return }
+        defer close_browser_login(move login)
+        let settings = marrow.mito_ai.load_settings_file("${td.path()}/settings.json")?
+        let .Some(device) = settings.device_id else { assert false; return }
+        assert login.url.contains("ext_agent_host_id=urn%3Auuid%3A$device")
+        assert login.url.contains("agent_name_hint=Pi") && login.url.contains("nonce=")
+        assert login.url.contains("resource=") && login.url.contains("code_challenge=")
+        let state = login.state ?? ""
+        let paste = "${login.redirect}?code=test&client_id=issued&state=$state"
+        assert parse_login_paste(login, paste) is .Ok(payload) && payload.client_id == .Some("issued")
+        assert parse_login_paste(login, "${login.redirect}?code=test&state=$state").is_err()
+        let .Ok(second) = begin_browser_login(info, td.path(), .Some(0u16)) else { assert false; return }
+        defer close_browser_login(move second)
+        assert second.url.contains("ext_agent_host_id=urn%3Auuid%3A$device") && second.state != login.state
+        let target = resolve_model_and_auth(CliArgs {}, td.path())
+        let eng = marrow.mito_core.SessionEngine.new(
+            marrow.mito_core.EngineConfig { model: target.model.clone(), has_model: false, api_key: .Some("previous") },
+            marrow.mito_core.SessionStore.in_memory("login", td.path(), "2026-12-29T00:00:00Z")
+        )
+        let state_ui = marrow.mito_tui.TuiState.new("", "", td.path())
+        let tui = std.sync.Shared.new_mutex(marrow.mito_tui.TuiSession.new(move state_ui, 80u16, 24u16))
+        defer std.sync.Shared.release_mutex(move tui)
+        marrow.mito_ai.upsert_auth_credential("${td.path()}/auth.json", marrow.mito_ai.AuthCredential {
+            provider: "openai", kind: "oauth", key: "registered", client_id: .Some("issued"),
+        })?
+        finish_tui_login(mut eng, mut target, "openai", "Signed in", tui)
+        assert eng.config.has_model && eng.config.model.provider == "openai"
+        assert eng.config.api_key == .Some("registered") && eng.config.model == target.model
+        assert (tui.with_mutex { sess => sess.state.model_name.clone() }) == target.model.id
+    }
+}
+
+test "turn wiring accepts the state-free OpenRouter callback through the browser login listener" {
+    provide { std.sys.Host } {
+        let .Some(info) = marrow.mito_ai.find_oauth_provider("openrouter") else { assert false; return }
+        let .Ok(login) = begin_browser_login(info, "") else { assert false; return }
+        defer close_browser_login(move login)
+        let port = if login.listener is .Some(l) { l.port } else { 0u16 }
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let path = std.url.parse(login.redirect)?.path
+        assert path.starts_with("/oauth/callback/") && path.len() > 16u64
+        std.sys.Net.send(client, std.bytes.of_str("GET $path?code=granted HTTP/1.1\r\nHost: localhost\r\n\r\n"))?
+        assert poll_browser_login(mut login, 1000u64) is .Ok(.Some(payload)) && payload.code == "granted"
+    }
+}

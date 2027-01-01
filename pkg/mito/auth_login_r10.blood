@@ -589,11 +589,12 @@ priv fn cli_oauth_provider(provider: str) -> Option<marrow.mito_ai.OAuthProvider
 priv fn login_oauth_in_terminal(
     info: marrow.mito_ai.OAuthProviderInfo,
     browser: bool,
-    callback_port: Option<u16> = .None
+    callback_port: Option<u16> = .None,
+    agent_dir: str = ""
 ) -> Result<marrow.mito_ai.AuthCredential, str>
     needs {
         std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Env, std.sys.Process,
-        http.Tls, http.HostLookup, AuthLoginTerminal
+        http.Tls, http.HostLookup, AuthLoginTerminal, std.sys.Fs
     }
 {
     let timeout_ms = oauth_timeout_override_ms()
@@ -625,62 +626,151 @@ priv fn login_oauth_in_terminal(
     if info.authorize_url.is_empty() || info.token_url.is_empty() {
         return .Err("OAuth endpoints are missing for ${info.id}")
     }
-    let .Ok(pkce) = try marrow.mito_ai.generate_pkce() else { return .Err("Failed to generate PKCE challenge") }
-    let .Ok(state) = try marrow.mito_ai.generate_oauth_state() else { return .Err("Failed to generate OAuth state") }
-    let codex = info.id == "openai-codex"
-    let redirect_host = if codex { "localhost" } else { "" }
-    let port = callback_port ?? info.callback_port
-    let listener = match try marrow.mito_ai.OAuthCallbackListener.bind(
-        info.name, "127.0.0.1", port, info.callback_path, redirect_host
-    ) {
+    let login = match begin_browser_login(info, agent_dir, callback_port) {
         .Ok(l) => move l
-        .Err(err) => {
-            if !codex { return .Err("Failed to bind OAuth callback listener: $err") }
-            let redirect = "http://$redirect_host:$port${info.callback_path}"
-            show_oauth_login_url(info, pkce, state, redirect, browser)
-            let input = match AuthLoginTerminal.question("Paste the authorization code or redirect URL: ") {
-                .Ok(value) => value
-                .Err(err) => return .Err(err)
+        .Err(err) => return .Err(err)
+    }
+    defer close_browser_login(move login)
+    AuthLoginTerminal.write("Open this URL to sign in: ${marrow.mito_tui.sanitize_login_url_for_display(login.url)}")
+    if browser { open_login_url(login.url) }
+    let callback = if login.manual_only {
+        let input = AuthLoginTerminal.question("Paste the authorization code or redirect URL: ")?
+        parse_login_paste(login, input)?
+    } else if login.chatgpt.is_some() {
+        AuthLoginTerminal.write("Complete sign-in in your browser or paste the final redirect URL here.")
+        let poller = open_stdin_poller()
+        defer {
+            if std.mem.take(mut poller) is .Some(p) {
+                let _ = (try std.sys.Poll.close(mut p)).ok()
             }
-            let code = match marrow.mito_ai.parse_oauth_redirect_input(input, .Some(state)) {
-                .Ok(payload) => payload.code
-                .Err(err) => return .Err(err)
-            }
-            return exchange_terminal_oauth_code(info, pkce, code, redirect)
         }
+        let events: Vec<std.sys.PollEvent> = []
+        let timer = std.time.Timer.start()
+        loop {
+            if timer.elapsed_ms() >= (timeout_ms ?? 300_000u64) { return .Err("OAuth callback timed out") }
+            if poll_browser_login(mut login, 0u64)? is .Some(payload) { break payload }
+            if std.mem.take(mut poller) is .Some(p) {
+                let ready = (try std.sys.Poll.wait(mut p, mut events, .Some(25_000_000u64))).ok() ?? 0u64
+                poller = .Some(p)
+                if ready > 0u64 { break parse_login_paste(login, AuthLoginTerminal.question("")?)? }
+            } else {
+                std.sys.Clock.sleep(std.time.millis(25))
+            }
+        }
+    } else {
+        poll_browser_login(mut login, timeout_ms ?? 300_000u64)? ?? return .Err("OAuth callback timed out")
     }
-    defer marrow.mito_ai.OAuthCallbackListener.close(move listener)
-    let redirect = listener.redirect_uri()
-    show_oauth_login_url(info, pkce, state, redirect, browser)
-    let callback = provide { marrow.mito_ai.NoopAbortSignal } {
-        try listener.wait_for_callback(.Some(state), timeout_ms ?? 300_000u64)
-    }
-    let code = match callback {
-        .Ok(payload) => payload.code
-        .Err(err) => return .Err("OAuth callback failed: $err")
-    }
-    exchange_terminal_oauth_code(info, pkce, code, redirect)
+    exchange_browser_login(login, info, callback)
 }
 
-priv fn exchange_terminal_oauth_code(
-    info: marrow.mito_ai.OAuthProviderInfo, pkce: marrow.mito_ai.PkcePair, code: str, redirect: str
+/// Keep callback validation and PKCE exchange identical in both interactive clients.
+priv linear struct BrowserLogin {
+    url: str
+    redirect: str
+    state: Option<str>
+    pkce: marrow.mito_ai.PkcePair
+    manual_only: bool = false
+    chatgpt: Option<marrow.mito_ai.ChatGptCallbackListener> = .None
+    listener: Option<marrow.mito_ai.OAuthCallbackListener> = .None
+}
+
+priv fn chatgpt_login_url(
+    agent_dir: str, pkce: marrow.mito_ai.PkcePair, state: str
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Random } {
+    let settings = marrow.mito_ai.SettingsManager.create("", agent_dir, false)
+    let device = settings.get_or_create_device_id()
+    let url = marrow.mito_ai.openai_chatgpt_build_authorize_url(.Some(device), .Some("Pi"), pkce, state)?
+    if !settings.modified_keys.is_empty() && (try settings.flush_global()).is_err() { return .Err("Could not save the ChatGPT device ID") }
+    .Ok(url)
+}
+
+priv fn begin_browser_login(
+    info: marrow.mito_ai.OAuthProviderInfo, agent_dir: str, callback_port: Option<u16> = .None
+) -> Result<BrowserLogin, str> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs } {
+    let .Ok(pkce) = try marrow.mito_ai.generate_pkce() else { return .Err("Failed to generate PKCE challenge") }
+    let .Ok(token) = try marrow.mito_ai.generate_oauth_state() else { return .Err("Failed to generate OAuth state") }
+    let port = callback_port ?? info.callback_port
+    if info.id == "openai" {
+        let url = chatgpt_login_url(agent_dir, pkce, token)?
+        let chat = match try marrow.mito_ai.ChatGptCallbackListener.bind(token, info.callback_host, port) {
+            .Ok(c) => move c
+            .Err(.AddressInUse { .. }) => return .Err("Port $port is in use. Cancel any pending login and try again.")
+            .Err(err) => return .Err("Failed to bind ChatGPT callback listener: $err")
+        }
+        return .Ok(BrowserLogin {
+            url, pkce, state: .Some(token), redirect: marrow.mito_ai.OPENAI_CHATGPT_REDIRECT_URI, chatgpt: .Some(move chat),
+        })
+    }
+    // OpenRouter does not echo state. An unguessable callback path identifies this attempt.
+    let path = if info.id == "openrouter" {
+        let .Ok(id) = try std.Uuid.v4() else { return .Err("Could not generate an OpenRouter callback path") }
+        "${info.callback_path}/${id.text()}"
+    } else { info.callback_path.clone() }
+    let (redirect, listener, manual_only): (str, Option<marrow.mito_ai.OAuthCallbackListener>, bool) = match try marrow.mito_ai.OAuthCallbackListener.bind(
+        info.name, info.callback_host, port, path, info.redirect_host
+    ) {
+        .Ok(l) => {
+            let uri = l.redirect_uri()
+            (uri, .Some(move l), false)
+        }
+        .Err(err) => {
+            if info.id != "openai-codex" { return .Err("Failed to bind OAuth callback listener: $err") }
+            ("http://${info.redirect_host}:$port${info.callback_path}", .None, true)
+        }
+    }
+    let url = marrow.mito_ai.build_oauth_authorize_url(info, pkce, token, redirect)
+    let state: Option<str> = if info.id == "openrouter" { .None } else { .Some(token) }
+    .Ok(BrowserLogin { url, redirect, pkce, state, manual_only, listener: move listener })
+}
+
+priv fn parse_login_paste(login: BrowserLogin, text: str) -> Result<marrow.mito_ai.OAuthCallbackPayload, str> {
+    if login.chatgpt.is_some() {
+        let cb = marrow.mito_ai.openai_chatgpt_parse_callback(text, login.state ?? "")?
+        return .Ok(marrow.mito_ai.OAuthCallbackPayload { code: cb.code, client_id: .Some(cb.client_id), iss: cb.iss })
+    }
+    marrow.mito_ai.parse_oauth_redirect_input(text, login.state)
+}
+
+priv fn poll_browser_login(mut login: BrowserLogin, wait_ms: u64) -> Result<Option<marrow.mito_ai.OAuthCallbackPayload>, str> from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    if std.mem.take(mut login.chatgpt) is .Some(chat) {
+        let step = try chat.poll()
+        if move std.mem.replace(mut login.chatgpt, .Some(move chat)) is .Some(old) {
+            marrow.mito_ai.ChatGptCallbackListener.close(move old)
+        }
+        return match step {
+            .Ok(payload) => .Ok(payload)
+            .Err(err) => .Err("ChatGPT callback failed: $err")
+        }
+    }
+    if login.listener is .Some(listener) {
+        let step = provide { marrow.mito_ai.NoopAbortSignal } {
+            try listener.wait_for_callback(login.state, wait_ms)
+        }
+        return match step {
+            .Ok(payload) => .Ok(.Some(payload.clone()))
+            .Err(.TimedOut) => .Ok(.None)
+            .Err(err) => .Err("OAuth callback failed: $err")
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn exchange_browser_login(
+    login: BrowserLogin, info: marrow.mito_ai.OAuthProviderInfo, cb: marrow.mito_ai.OAuthCallbackPayload
 ) -> Result<marrow.mito_ai.AuthCredential, str>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
 {
-    match try marrow.mito_ai.complete_oauth_pkce_exchange(info, pkce, code, redirect) {
+    let client_id: Option<str> = if info.id == "openai" { cb.client_id.clone() } else { .None }
+    match try marrow.mito_ai.complete_oauth_pkce_exchange(info, login.pkce, cb.code, login.redirect, client_id) {
         .Ok(cred) => .Ok(cred)
         .Err(err) => .Err(format_engine_error(.Ai { err }))
     }
 }
 
-priv fn show_oauth_login_url(
-    info: marrow.mito_ai.OAuthProviderInfo,
-    pkce: marrow.mito_ai.PkcePair,
-    state: str,
-    redirect: str,
-    browser: bool
-) -> () needs { AuthLoginTerminal, std.sys.Process } {
-    let url = marrow.mito_ai.build_oauth_authorize_url(info, pkce, state, redirect)
-    AuthLoginTerminal.write("Open this URL to sign in: ${marrow.mito_tui.sanitize_login_url_for_display(url)}")
-    if browser { open_login_url(url) }
+priv fn close_browser_login(move login: BrowserLogin) -> () needs { std.sys.Net, std.sys.Poll } {
+    let BrowserLogin { chatgpt, listener, .. } = move login
+    if move chatgpt is .Some(c) { marrow.mito_ai.ChatGptCallbackListener.close(move c) }
+    if move listener is .Some(l) { marrow.mito_ai.OAuthCallbackListener.close(move l) }
 }
