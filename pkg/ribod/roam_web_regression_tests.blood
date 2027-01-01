@@ -1,0 +1,236 @@
+namespace marrow.ribod
+
+priv fn serve_openai_turn(listener: i32, status: u16, body: str) -> str needs { RoamNetFfi } {
+    let request = ""
+    let attempts = if status == 500 { 3u64 } else { 1u64 }
+    for _ in 0..attempts {
+        let ready: Vec<u32> = [0]
+        if RoamNetFfi.poll_fds([listener], mut ready.items.slice_mut(0, 1), 5000) <= 0 { break }
+        let fds: Vec<i32> = [-1]
+        if RoamNetFfi.tcp_accept(listener, mut fds.items.slice_mut(0, 1)) != 0 { break }
+        let fd = fds[0]
+        defer RoamNetFfi.close(fd)
+        request = read_full_http_request(fd, 3000)
+        let mime = if status == 200 { "text/event-stream" } else { "application/json" }
+        let response = "HTTP/1.1 $status Test\r\nContent-Type: $mime\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+        let _ = write_socket_all(fd, std.bytes.of_str(response).view_of(), 2000)
+    }
+    request
+}
+
+priv fn web_openai_turn(status: u16, body: str, expected: Option<str>, oauth_token: Option<str> = .Some("test-access")) -> ()
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Dns,
+        std.sys.Random, std.tasks.Tasks, marrow.ribo_client.PosixNet, marrow.ribo_client.SshEnvPosix,
+        pty.PtySys, std.os.Libc, RoamNetFfi, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi,
+        marrow.sys.OpenSslTlsFfi, marrow.mito_tools.ToolExecutor, marrow.ribo_ipc.ChordSockFfi,
+        marrow.ribo_widgets.WidgetFfi }
+    fails { DaemonError, std.sys.IoError, marrow.mito_threads.ThreadError, marrow.cyto_sqlite.SqlError } {
+    let tmp = std.r#test.TempDir.with_prefix("webai-")?
+    defer { let _ = try tmp.close() }
+    let root = tmp.path()
+    let d = RoamDaemon.start(DaemonOptions { data_dir: "$root/pi", home_dir: root.clone(), port: 0u16 })?
+    defer d.close()
+    let (listener, port) = tcp_listen_loopback(0u16)?
+    defer RoamNetFfi.close(listener)
+    let url = "http://127.0.0.1:$port/v1"
+    if oauth_token is .Some(token) {
+        d.agent_config.accounts = [marrow.mito_ai.AuthCredential {
+            provider: "openai", kind: "oauth", key: token.clone(), expires_at_ms: 4102444800000,
+            env: [("endpoint", url.clone())],
+        }]
+    } else {
+        let .Start { model, base_url, api_key, .. } = parse_cli_args(["start", "--model", "gpt-4o-mini",
+            "--base-url", url.clone(), "--api-key", "sk-test"])? else { assert false; return }
+        d.agent_config = AgentRuntimeConfig.from_flags(model, base_url, api_key)
+    }
+    let now = RoamNetFfi.wall_ms()
+    let model = if oauth_token.is_some() {
+        r#"{"model":{"provider":"openai","model":"gpt-6.3-astra","thinking":"medium"}}"#
+    } else {
+        r#"{"model":{"provider":"openai","model":"gpt-4o-mini","thinking":"off"}}"#
+    }
+    let id = web_make(mut d.chord_store, d.db_path, "home", "pi.sessions.session", "Test", model, now)?
+    let binding = ChordHoldBinding { hold_id: 1, sub_id: 0, contract_type: "pi.sessions.agent-conversation",
+        web_params: .Some("{\"session\":\"$id\",\"conversation\":\"1\"}") }
+    let out = ChordDispatchOutput {}
+    assert web_dispatch(local_vcs(), binding, 1, 2, r#"{"parts":["hello"]}"#, mut d.chord_store,
+        d.db_path, "owner", now, d.agent_config, .None, mut out) is .Result { .. }
+    let .Some(launch) = out.start_chat else { assert false; return }
+    let effects = new_client_effects()
+    effects.chats.push((0, false, launch))
+    apply_client_effects(mut d, effects, now)
+    let .Ok(args) = d.chat_job_ch.try_recv() else { assert false; return }
+    let request = scope {
+        let server = fork { if oauth_token == .Some("") { "" } else { serve_openai_turn(listener, status, body) } }
+        execute_chat_worker_args(move args, [], no_child_work)
+        server.join().ok() ?? ""
+    }
+    drain_active_chats(mut d, RoamNetFfi.wall_ms())
+    assert d.active_chats.is_empty()
+    let view = web_view(d.chord_store.db, id)
+    let .Ok(entries) = try std.json.decode<Vec<std.json.Value>>(roam_raw(view, "entries") ?? "") else { assert false; return }
+    let docs = roam_raw(view, "docs") ?? ""
+    if expected is .Some(detail) {
+        assert entries.len() == 2
+        let answer = entries[1].encode()
+        assert json_opt_str_field(answer, "kind") == .Some("pi.assistant")
+        let .Ok(messages) = try std.json.decode<Vec<std.json.Value>>(roam_raw(answer, "model") ?? "") else { assert false; return }
+        assert json_opt_str_field(messages[0].encode(), "stopReason") == .Some("error")
+        assert json_opt_str_field(messages[0].encode(), "errorMessage") == .Some(detail.clone())
+        assert json_opt_str_field(roam_raw(docs, "pi.assistant") ?? "", "errorMessage") == .Some(detail.clone())
+        let failure = roam_raw(roam_raw(docs, "pi.live") ?? "", "runFailure") ?? ""
+        assert json_opt_str_field(failure, "reason") == .Some("model_error")
+        assert json_opt_str_field(failure, "detail") == .Some(detail.clone())
+        assert json_opt_u64_field(failure, "taskId").is_some()
+        assert (roam_raw(failure, "inputs") ?? "[]") != "[]"
+        d.chord_store.db.exec("DELETE FROM web_turn")?
+        assert web_view(d.chord_store.db, id) == view
+    } else if oauth_token.is_none() {
+        assert request.starts_with("POST /v1/chat/completions HTTP/")
+        assert std.text.ascii_lower_str(http_headers_of(request)).contains("authorization: bearer sk-test")
+        assert json_opt_str_field(http_body_of(request), "model") == .Some("gpt-4o-mini")
+        assert entries.len() == 2 && entries[1].encode().contains("Hello from Chat")
+        assert !docs.contains("runFailure")
+    } else {
+        assert request.starts_with("POST /v1/responses HTTP/")
+        assert std.text.ascii_lower_str(http_headers_of(request)).contains("authorization: bearer test-access")
+        let json = http_body_of(request)
+        assert json_opt_str_field(json, "model") == .Some("gpt-6.3-astra")
+        assert ht_json_bool(json, "store") == .Some(false) && ht_json_bool(json, "stream") == .Some(true)
+        let reasoning = roam_raw(json, "reasoning") ?? ""
+        assert json_opt_str_field(reasoning, "effort") == .Some("medium")
+        assert json_opt_str_field(reasoning, "summary") == .Some("auto")
+        assert roam_raw(json, "include") == .Some(r#"["reasoning.encrypted_content"]"#)
+        for key in ["max_output_tokens", "temperature", "prompt_cache_key", "prompt_cache_options", "prompt_cache_retention"] {
+            assert roam_raw(json, key).is_none()
+        }
+        assert entries.len() == 2 && entries[1].encode().contains("Hello from Responses")
+        assert !docs.contains("runFailure")
+    }
+}
+
+test "web regression: OpenAI custom CLI gateway uses Chat Completions and ChatGPT OAuth uses Responses" {
+    provide { marrow.ribo_client.PosixNet, marrow.ribo_client.SshEnvPosix, pty.PtySys, std.os.Libc,
+        std.sys.Host, std.tasks.PoolTasks, RoamNetFfi, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi,
+        marrow.sys.OpenSslTlsFfi, marrow.mito_tools.LocalToolExecutor(), marrow.mito_codemode.QjsFfi,
+        marrow.ribo_ipc.ChordSockFfi, marrow.ribo_widgets.WidgetFfi } {
+        web_openai_turn(200, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello from Chat\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n", .None, .None)?
+        web_openai_turn(200, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello from Responses\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n", .None)?
+    }
+}
+
+test "web regression: HTTP failures survive web transcript reconnect, including retry exhaustion" {
+    provide { marrow.ribo_client.PosixNet, marrow.ribo_client.SshEnvPosix, pty.PtySys, std.os.Libc,
+        std.sys.Host, std.tasks.PoolTasks, RoamNetFfi, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi,
+        marrow.sys.OpenSslTlsFfi, marrow.mito_tools.LocalToolExecutor(), marrow.mito_codemode.QjsFfi,
+        marrow.ribo_ipc.ChordSockFfi, marrow.ribo_widgets.WidgetFfi } {
+        web_openai_turn(401, "", .Some("Cannot resolve provider credentials. Sign in again."), .Some(""))?
+        for status in [401u16, 400u16, 500u16] {
+            let body = r#"{"error":{"message":"the provider said no"}}"#
+            web_openai_turn(status, body, .Some("$status: $body"))?
+        }
+    }
+}
+
+test "web regression: failed SSE answers preserve the provider reason" {
+    provide { marrow.ribo_client.PosixNet, marrow.ribo_client.SshEnvPosix, pty.PtySys, std.os.Libc,
+        std.sys.Host, std.tasks.PoolTasks, RoamNetFfi, marrow.cyto_sqlite.SqlSys, marrow.sys.PiSysFfi,
+        marrow.sys.OpenSslTlsFfi, marrow.mito_tools.LocalToolExecutor(), marrow.mito_codemode.QjsFfi,
+        marrow.ribo_ipc.ChordSockFfi, marrow.ribo_widgets.WidgetFfi } {
+        web_openai_turn(200, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+            .Some("OpenAI Responses stream ended before a terminal response event"))?
+        web_openai_turn(200, "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"the provider said no\"}}}\n\n", .Some("the provider said no"))?
+    }
+}
+
+test "web regression: legacy top level projects reconcile into Home for archive, restore and delete" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi, marrow.cyto_sqlite.SqlSys } {
+        let temp = std.r#test.TempDir.with_prefix("legacy-")?
+        defer { let _ = try temp.close() }
+        let dir = temp.path()
+        let path = "$dir/store.sqlite"
+        let store = marrow.ribo_chord.ChordStore.open(path, true)?
+        defer store.close()
+        marrow.ribo_things.init_roam_things_store(mut store)?
+        let _ = marrow.ribo_things.ensure_default_home_place(mut store, dir, 1)?
+        web_bootstrap(path, dir)?
+        web_chat_init(store.db)?
+        assert web_init_lists(mut store, 1)
+        for suffix in ["missing", "null", "empty", "archived"] {
+            let id = "project-$suffix"
+            let made = marrow.ribo_things.create_place(mut store, marrow.ribo_things.CreatePlaceInput {
+                id: id.clone(), name: "Legacy", directory: dir.clone(),
+            }, 2)?
+            if suffix == "archived" {
+                let _ = marrow.ribo_things.archive_place(mut store, id, 2)?
+                assert web_project_one(store, id)
+            } else if suffix != "missing" {
+                let value = if suffix == "null" { "NULL" } else { "''" }
+                store.db.exec("UPDATE chord_revisions SET content=json_set(content,'$$.parentId',$value) WHERE document_id=${made.document_id}")?
+            }
+            assert web_lookup(store.db, "SELECT id FROM rs_workspaces WHERE id=?1", id).is_none()
+            if suffix == "missing" {
+                // Older startup builds already projected the project as a separate root.
+                assert web_project_one(store, id)
+                let before = store.last_seq
+                store.db.exec("CREATE TRIGGER reject_backfill BEFORE INSERT ON rs_workspaces BEGIN SELECT RAISE(ABORT,'busy'); END;")?
+                assert !web_init_lists(mut store, 3)
+                assert store.last_seq == before && store.read_persisted_meta()?.0 == before
+                assert marrow.ribo_things.get_place(store, id)? is .Some(p) && p.parent_id.is_none()
+                store.db.exec("DROP TRIGGER reject_backfill;")?
+            }
+            assert web_init_lists(mut store, 3)
+            let seq = store.last_seq
+            assert web_init_lists(mut store, 3) && store.last_seq == seq
+            assert marrow.ribo_things.get_place(store, id)? is .Some(p) && p.parent_id == .Some("home")
+            assert web_lookup(store.db, "SELECT parent_id FROM rs_workspaces WHERE id=?1", id) == .Some("home")
+            assert web_lookup(store.db, "SELECT path_text FROM roam_arch_workspaces WHERE workspace_id=?1", id) == .Some("home/$id/")
+            assert web_lookup(store.db, "SELECT parent_id FROM elev_workspaces WHERE workspace_id=?1", id) == .Some("home")
+            let body = "{\"workspace\":\"$id\"}"
+            if suffix == "archived" {
+                assert web_manage(mut store, path, "home", 1, 0, "{\"workspace\":\"$id\",\"archived\":false}", 3) is .Result { .. }
+            }
+            assert web_manage(mut store, path, "home", 1, 0, "{\"workspace\":\"$id\",\"archived\":true}", 4) is .Result { .. }
+            assert web_manage(mut store, path, "home", 1, 0, "{\"workspace\":\"$id\",\"archived\":false}", 5) is .Result { .. }
+            assert web_manage(mut store, path, "home", 1, 4, body, 6) is .Result { .. }
+            assert marrow.ribo_things.get_place(store, id)?.is_none()
+        }
+        let folder = web_make(mut store, path, "home", "pi.things.folder", "Folder", "{}", 7)?
+        let moved = web_make(mut store, path, "home", "pi.things.folder", "Moved", "{}", 8)?
+        let _ = marrow.ribo_things.reparent_place(mut store, moved, .Some(folder), 9)?
+        assert web_manage(mut store, path, "home", 1, 4, "{\"workspace\":\"$moved\"}", 10) is .Error { error_json, .. } && error_json.contains("Invalid parent")
+        assert web_manage(mut store, path, "home", 1, 4, r#"{"workspace":"home"}"#, 11) is .Error { .. }
+        assert web_manage(mut store, path, "home", 1, 0, r#"{"workspace":"home","archived":true}"#, 12) is .Error { .. }
+        assert web_manage(mut store, path, "home", 1, 0, "{\"workspace\":\"$moved\",\"archived\":true}", 13) is .Error { .. }
+    }
+}
+
+test "web regression: provider settings grants refresh before sign in again" {
+    assert roam_grants("pi.providers.model-provider") == [1u64, 2u64, 3u64, 5u64]
+}
+
+test "web regression: OpenAI credentials keep registry capabilities and explicit API key routes" {
+    let account = marrow.mito_ai.AuthCredential { provider: "openai", kind: "api_key", key: "sk-test" }
+    let cfg = AgentRuntimeConfig { model_id: "gpt-6.3-astra" }
+    let known = agent_model(web_config(cfg, account), .Off)
+    assert known.api == .OpenAiResponses && known.reasoning
+    assert known.context_window == 272000 && known.max_tokens == 128000
+    assert known.base_url == "https://api.openai.com/v1"
+    cfg.base_url = "http://127.0.0.1:8080/v1"
+    let custom = agent_model(cfg, .Off)
+    assert custom.api == .OpenAiCompletions && custom.reasoning && custom.context_window == known.context_window
+    cfg.api = .OpenAiResponses
+    cfg.api_key = .Some("sk-test")
+    let .Some(configured) = web_account(cfg, "openai") else { assert false; return }
+    assert agent_model(web_config(cfg, configured), .Off).api == .OpenAiResponses
+    account.env = [("endpoint", cfg.base_url.clone())]
+    apply_active_account(mut cfg, account)
+    assert agent_model(cfg, .Off).api == .OpenAiCompletions
+    account.env = [("api", "openai-responses")]
+    assert agent_model(web_config(cfg, account), .Off).api == .OpenAiResponses
+    cfg.base_url = "https://api.openai.com/v1"
+    account.env = [("api", "openai-completions")]
+    assert agent_model(web_config(cfg, account), .Medium).api == .OpenAiCompletions
+    account.kind = "oauth"
+    assert agent_model(web_config(cfg, account), .Medium).api == .OpenAiResponses
+}
