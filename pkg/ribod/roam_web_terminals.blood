@@ -16,7 +16,7 @@ priv struct WebPty {
     id: str
     session: str
     pty: LivePty
-    screen: MinimalVt
+    screen: RunningTerminal
     ticket: str = ""
     expires: i64 = 0
     sign_in: Option<str> = .None
@@ -51,7 +51,7 @@ priv fn web_terminal_call(mut d: RoamDaemon, t: WebTerminalCall, now: i64) -> ma
 
         let location = TerminalLocation { machine: "local", folder: folder.clone() }
         let name = json_opt_str_field(t.body, "name") ?? ""
-        if (try terminals_store_insert(d.chord_store.db, t.session, key, name, location, t.principal, now)).is_err() {
+        let .Ok(row) = try terminals_store_insert(d.chord_store.db, t.session, key, name, location, t.principal, now) else {
             return web_failure(call, "Cannot save terminal")
         }
         let socket = "${d.data_dir}/server/terminals.sock"
@@ -67,8 +67,7 @@ priv fn web_terminal_call(mut d: RoamDaemon, t: WebTerminalCall, now: i64) -> ma
             let _ = try terminals_store_remove(d.chord_store.db, t.session, key)
             return web_failure(call, "Shell unavailable")
         }
-        let palette = terminal_palette(PageColors { foreground: 0xe6e6e6u32, background: 0x141414u32 })
-        d.ptys.push_linear(WebPty { kept, id: key.clone(), session: t.session.clone(), pty, screen: MinimalVt.new(cols, rows, palette) })
+        d.ptys.push_linear(WebPty { kept, id: key.clone(), session: t.session.clone(), pty, screen: RunningTerminal.new(row, cols, rows) })
         d.web_dirty = true
         return web_result(call, "{\"terminal\":\"$key\"}")
     }
@@ -108,8 +107,13 @@ priv fn web_terminal_call(mut d: RoamDaemon, t: WebTerminalCall, now: i64) -> ma
             return web_result(call, "null")
         }
         if t.method == 4u64 {
+            let by = roam_raw(t.body, "by") ?? "{}"
+            if json_opt_str_field(by, "kind") == .Some("drive") {
+                let drive = json_opt_u64_field(by, "drive") ?? return web_failure(call, "Missing terminal drive")
+                if !rt_current_drive(d.ptys[i].screen, drive) { return web_result(call, "null") }
+            }
             if d.ptys[i].pty.resize(cols.to_u16(), rows.to_u16()) < 0 { return web_failure(call, "Cannot resize terminal") }
-            d.ptys[i].screen.resize(cols, rows)
+            d.ptys[i].screen.vt.resize(cols, rows)
             for client in d.http_clients {
                 if client.terminal == id { let _ = terminal_text(client.fd, "{\"type\":\"size\",\"cols\":$cols,\"rows\":$rows}") }
             }
@@ -119,7 +123,7 @@ priv fn web_terminal_call(mut d: RoamDaemon, t: WebTerminalCall, now: i64) -> ma
             let foreground = json_opt_u64_field(t.body, "foreground") ?? return web_failure(call, "Missing foreground")
             let background = json_opt_u64_field(t.body, "background") ?? return web_failure(call, "Missing background")
             if foreground > 16777215u64 || background > 16777215u64 { return web_failure(call, "Invalid terminal colors") }
-            d.ptys[i].screen.set_colors(terminal_palette(PageColors { foreground: foreground.to_u32(), background: background.to_u32() }))
+            d.ptys[i].screen.vt.set_colors(terminal_palette(PageColors { foreground: foreground.to_u32(), background: background.to_u32() }))
             return web_result(call, "null")
         }
     }
@@ -148,13 +152,30 @@ priv fn web_attach(mut client: HttpClientSlot, mut ptys: Vec<WebPty>, req: HttpR
         client.terminal = ptys[i].id.clone()
         client.terminal_sign_in = .Some(sid)
         client.mode = .WebSocket
-        let size = "{\"type\":\"snapshot\",\"cols\":${ptys[i].screen.cols},\"rows\":${ptys[i].screen.rows}}"
-        if !terminal_text(client.fd, size) { return false }
-        let frame = encode_ws_server_frame(WS_OP_BINARY, ptys[i].screen.snapshot().view_of())
-        if write_socket_all(client.fd, frame.view_of(), 500).is_err() { return false }
-        return terminal_text(client.fd, "{\"type\":\"driving\",\"drive\":1}")
+        client.viewer = ptys[i].screen.viewer_start(.Use)
+        return flush_terminal_viewer(mut ptys[i].screen, client.viewer, client.fd)
     }
     false
+}
+
+priv fn flush_terminal_viewer(mut screen: RunningTerminal, viewer: u64, fd: i32) -> bool needs { RoamNetFfi } {
+    let index = rt_find_viewer(screen, viewer) ?? return false
+    for event in move std.mem.replace(mut screen.viewers[index].events, []) {
+        match event {
+            .Snapshot { cols, rows } => {
+                if !terminal_text(fd, "{\"type\":\"snapshot\",\"cols\":$cols,\"rows\":$rows}") { return false }
+            }
+            .Output { bytes } => {
+                let frame = encode_ws_server_frame(WS_OP_BINARY, bytes.view_of())
+                if write_socket_all(fd, frame.view_of(), 500).is_err() { return false }
+            }
+            .Driving { drive } => {
+                if !terminal_text(fd, "{\"type\":\"driving\",\"drive\":${std.json.encode(drive)}}") { return false }
+            }
+            _ => ()
+        }
+    }
+    true
 }
 
 priv fn pump_web_terminals(mut d: RoamDaemon, now: i64) -> () needs { pty.PtySys, std.os.Libc, RoamNetFfi, marrow.cyto_sqlite.SqlSys } {
@@ -182,17 +203,31 @@ priv fn pump_web_terminals(mut d: RoamDaemon, now: i64) -> () needs { pty.PtySys
             .None => "null"
         }
         if !bytes.is_empty() {
-            for reply in t.screen.write(bytes.view_of(), !ended) {
+            for reply in t.screen.vt.write(bytes.view_of(), !ended) {
                 let _ = t.pty.write_bytes(std.bytes.of_str(reply).view_of())
             }
+        }
+        let gone: Vec<u64> = []
+        for viewer in t.screen.viewers {
+            if !d.http_clients.any(|c| c.terminal == t.id && c.viewer == viewer.id) { gone.push(viewer.id) }
+        }
+        if !gone.is_empty() {
+            for id in gone { t.screen.viewer_deliver_close(id) }
+            let live: Vec<ViewerSlot> = []
+            for viewer in move std.mem.replace(mut t.screen.viewers, []) {
+                if !viewer.detached { live.push(move viewer) }
+            }
+            t.screen.viewers = move live
         }
         for j in 0..d.http_clients.len() {
             if d.http_clients[j].terminal != t.id { continue }
             let fd = d.http_clients[j].fd
             let valid = d.http_clients[j].terminal_sign_in is .Some(sid) && sign_in_exists_in_db(d.chord_store.db, sid)
-            if valid && !bytes.is_empty() {
-                let frame = encode_ws_server_frame(WS_OP_BINARY, bytes.view_of())
-                let _ = write_socket_all(fd, frame.view_of(), 200)
+            let viewer = d.http_clients[j].viewer
+            if valid && rt_find_viewer(t.screen, viewer) is .Some(idx) {
+                if !bytes.is_empty() { viewer_push_output(mut t.screen.viewers[idx], bytes.view_of()) }
+                if ended && t.screen.viewers[idx].behind { viewer_push_snapshot(mut t.screen.viewers[idx], t.screen.vt) }
+                if !flush_terminal_viewer(mut t.screen, viewer, fd) { valid = false }
             }
             if ended || !valid {
                 let _ = terminal_text(fd, "{\"type\":\"ended\",\"exitCode\":$exit_code_json}")
@@ -283,8 +318,7 @@ priv fn restore_web_terminals(mut d: RoamDaemon, now: i64) -> ()
         let rows = (try std.num.parse_u64(parts[1])).ok() ?? 0
         if cols >= 1 && cols <= 512 && rows >= 1 && rows <= 512 {
             if attach_kept(sock, row.terminal, cols, rows) is .Ok(pty) {
-                let palette = terminal_palette(PageColors { foreground: 0xe6e6e6u32, background: 0x141414u32 })
-                d.ptys.push_linear(WebPty { kept: true, id: row.terminal, session: row.session, pty, screen: MinimalVt.new(cols, rows, palette) })
+                d.ptys.push_linear(WebPty { kept: true, id: row.terminal.clone(), session: row.session.clone(), pty, screen: RunningTerminal.new(row, cols, rows) })
                 d.web_dirty = true
                 return
             }

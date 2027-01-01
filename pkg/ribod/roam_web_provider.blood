@@ -8,6 +8,7 @@ priv struct WebSignIn {
     device: Option<marrow.mito_ai.DeviceCodeGrant> = .None
     flow: Option<marrow.ribo_auth.ProviderOAuthAttempt> = .None
     retire_at: i64
+    saved: bool = false
     ended: bool = false
     oauth: Option<marrow.ribo_auth.ProviderOAuthBrowser> = .None
     credential: Option<marrow.mito_ai.AuthCredential> = .None
@@ -62,12 +63,20 @@ priv fn web_credentials(attempt: Option<WebSignIn>, cfg: AgentRuntimeConfig) -> 
     let flows = "["
     for provider in web_provider_types() {
         if flows != "[" { flows.push(",") }
-        let methods = if provider == "github-copilot" { "" } else { "{\"method\":\"api_key\",\"label\":{\"namespace\":\"pi.providers\",\"key\":\"providerText\",\"params\":[\"API key\"]}}" }
-        if web_oauth_info(cfg, provider) is .Some(info) {
-            if !methods.is_empty() { methods.push(",") }
-            let browser = if provider == "openai" { "\"browser\":true," } else { "" }
-            methods.push("{${browser}\"method\":\"oauth\",\"label\":{\"namespace\":\"pi.providers\",\"key\":\"providerText\",\"params\":[${std.json.encode(info.login_label)}]}}")
+        let label = match provider {
+            "openai" => "OpenAI API key"
+            "google" => "Gemini API key"
+            "openrouter" => "OpenRouter API key"
+            "github-copilot" => "GitHub Copilot token"
+            "xai" => "xAI API key"
+            _ => "API key"
         }
+        let methods = ""
+        if web_oauth_info(cfg, provider) is .Some(info) {
+            let browser = if provider == "openai" { "\"browser\":true," } else { "" }
+            methods.push("{${browser}\"method\":\"oauth\",\"label\":{\"namespace\":\"pi.providers\",\"key\":\"providerText\",\"params\":[${std.json.encode(info.login_label)}]}},")
+        }
+        methods.push("{\"method\":\"api_key\",\"label\":{\"namespace\":\"pi.providers\",\"key\":\"providerText\",\"params\":[${std.json.encode(label)}]}}")
         flows.push("{\"flow\":\"pi.providers.$provider\",\"methods\":[$methods]}")
     }
     flows.push("]")
@@ -122,7 +131,7 @@ priv fn web_provider_call(mut active: Option<WebSignIn>, binding: ChordHoldBindi
         let flow = json_opt_str_field(body, "flow") ?? ""
         if !web_provider_kind(flow) { return web_failure(call, "Unknown provider") }
         let provider = flow["pi.providers.".len()..].clone()
-        if !(choice == "api_key" && provider != "github-copilot" || choice == "oauth" && web_oauth_info(cfg, provider).is_some()) {
+        if !(choice == "api_key" || choice == "oauth" && web_oauth_info(cfg, provider).is_some()) {
             return web_failure(call, "Invalid sign-in method")
         }
         let now = std.time.wall_ns() / 1000000
@@ -134,9 +143,18 @@ priv fn web_provider_call(mut active: Option<WebSignIn>, binding: ChordHoldBindi
                 info.device_code_url = ""
                 .Some("http://${info.redirect_host}:${info.callback_port}${info.callback_path}")
             }
+            let device_id: Option<str> = if provider == "openai" {
+                let settings = marrow.mito_ai.SettingsManager.create(data, "$data/server", false)
+                if marrow.mito_ai.openai_chatgpt_validate_device_id(settings.global_settings.device_id).is_err() {
+                    settings.global_settings.device_id = .None
+                }
+                let id = settings.get_or_create_device_id()
+                if (try settings.flush_global()).is_err() { return web_failure(call, "Cannot save device identity") }
+                .Some(id)
+            } else { .None }
             let flow: Option<marrow.ribo_auth.ProviderOAuthAttempt> = .None
             let .Ok(.Some(view)) = try marrow.ribo_auth.advance_provider_oauth(mut flow,
-                .Start { info, redirect_uri, thing: .None, target: "" }, now.to_u64())
+                .Start { info, redirect_uri, thing: .None, target: "" }, now.to_u64(), device_id)
                 else { return web_failure(call, "Cannot start OAuth") }
             let .Some(started) = flow else { return web_failure(call, "Cannot start OAuth") }
             let prompt = if view.prompt is .Some(p) { p.prompt_id.clone() } else { "" }
@@ -191,15 +209,21 @@ priv fn web_provider_call(mut active: Option<WebSignIn>, binding: ChordHoldBindi
         return web_failure(call, "Sign-in expired")
     }
     let kind = "pi.providers.$provider"
-    let existing = web_account(cfg, target)
     if auth || (make && json_opt_str_field(body, "kind") != .Some(kind.clone())) { return web_failure(call, "Invalid provider target") }
+    if make && a.saved {
+        active = .None
+        return web_result(call, "{\"thing\":${std.json.encode(cred.provider)}}")
+    }
+    let existing = web_account(cfg, target)
     if !make {
         let old = existing ?? return web_failure(call, "Unknown provider")
         if web_type(old) != provider || (web_provider_kind(binding.contract_type) && json_opt_str_field(body, "revision") != .Some(web_meta(old, "revision") ?? "1")) {
             return web_failure(call, "Provider changed during sign-in")
         }
         cred.provider = target.clone()
-        cred.env = old.env.clone()
+        for pair in old.env {
+            if pair.0 != "keyValue" { cred.env.push(pair.clone()) }
+        }
     } else {
         if web_account(cfg, provider).is_some() || provider == "compatible" {
             if cred.kind == "oauth" { return web_failure(call, "Sign in again on the existing account") }
@@ -312,4 +336,79 @@ priv fn web_refresh_account(mut cfg: AgentRuntimeConfig, data: str, now: i64,
         return true
     }
     false
+}
+
+// ChatGPT has one fixed redirect port. Associate its linear socket with
+// the same person and attempt across Chord reconnects.
+priv linear struct WebCallback {
+    person: str
+    attempt: str
+    listener: marrow.mito_ai.ChatGptCallbackListener
+}
+
+priv fn close_callback(move c: WebCallback) -> () needs { std.sys.Net, std.sys.Poll } {
+    let WebCallback { listener, .. } = move c
+    listener.close()
+}
+
+priv fn sync_web_callback(mut host: DaemonHost, person: str, start: bool) -> bool needs { std.sys.Net, std.sys.Poll } {
+    match try Vec.pop_linear(mut host.callbacks) {
+        .Ok(c) => {
+            if c.person != person { host.callbacks.push_linear(move c); return true }
+            close_callback(move c)
+        }
+        .Err(_) => ()
+    }
+    if !start { return true }
+    let .Some(a) = host.provider_attempts.lookup(person) else { return true }
+    let .Some(o) = a.oauth else { return true }
+    let .Some(info) = marrow.mito_ai.find_oauth_provider(a.provider) else { return false }
+    bind_web_callback(mut host, person, a.attempt, o.state, info.callback_port)
+}
+
+priv fn bind_web_callback(mut host: DaemonHost, person: str, attempt: str, state: str, port: u16) -> bool
+    needs { std.sys.Net, std.sys.Poll }
+{
+    match try marrow.mito_ai.ChatGptCallbackListener.bind(state, "127.0.0.1", port) {
+        .Ok(listener) => host.callbacks.push_linear(WebCallback { person: person.clone(), attempt: attempt.clone(), listener: move listener })
+        .Err(.AddressInUse { .. }) => return true
+        .Err(_) => { let _ = host.provider_attempts.remove(person); return false }
+    }
+    true
+}
+
+priv fn complete_web_callback(mut host: DaemonHost, mut cfg: AgentRuntimeConfig, person: str,
+    payload: Option<marrow.mito_ai.OAuthCallbackPayload>, now: i64) -> ()
+    needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup, marrow.cyto_sqlite.SqlSys }
+{
+    let .Some(a) = host.provider_attempts.remove(person) else { return }
+    a.oauth = .None
+    a.prompt = ""
+    a.retire_at = now + WEB_SIGN_IN_RETENTION_MS
+    if payload is .Some(p) && (try marrow.ribo_auth.advance_provider_oauth(mut a.flow, .Callback { payload: p.clone() }, now.to_u64())) is .Ok(.Some(_))
+        && a.flow is .Some(flow) && flow.completed_credential() is .Some(cred) {
+        // A new account is immediately usable. Replacing an existing account
+        // still requires the provider sheet's revision-checked signInAt.
+        if web_account(cfg, a.provider).is_some() { a.credential = .Some(cred) }
+        else if web_save_account(mut cfg, host.data_dir, cred, false, persist_provider_change) {
+            a.credential = .Some(cred)
+            a.saved = true
+        }
+    }
+    a.ended = a.credential.is_none()
+    host.provider_attempts.insert(person.clone(), move a)
+}
+
+priv fn web_poll_callback(mut d: RoamDaemon, now: i64) -> ()
+    needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup, marrow.cyto_sqlite.SqlSys }
+{
+    let .Ok(c) = try Vec.pop_linear(mut d.host.callbacks) else { return }
+    if d.host.provider_attempts.lookup(c.person) is .Some(a) && a.attempt == c.attempt && now < a.retire_at {
+        let result = try c.listener.poll()
+        if result is .Ok(.None) { d.host.callbacks.push_linear(move c); return }
+        let payload: Option<marrow.mito_ai.OAuthCallbackPayload> = result.ok() ?? .None
+        complete_web_callback(mut d.host, mut d.agent_config, c.person, payload, now)
+        d.web_dirty = true
+    }
+    close_callback(move c)
 }
