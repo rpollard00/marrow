@@ -68,7 +68,7 @@ int blood_desktop_poll_event(blood_desktop *ctx, blood_desktop_event_head *out);
 size_t blood_desktop_event_copy_str_a(const blood_desktop *ctx, uint8_t *dst, size_t cap);
 size_t blood_desktop_event_copy_str_b(const blood_desktop *ctx, uint8_t *dst, size_t cap);
 
-/* xdg-desktop-portal: OpenURI / OpenFile / OpenDirectory (with xdg-open fallback) */
+/* Native launchers first, or xdg-desktop-portal first in sandboxes and with GTK_USE_PORTAL=1. */
 int blood_desktop_open_uri(blood_desktop *ctx, const char *uri, const char *activation_token);
 int blood_desktop_open_file(blood_desktop *ctx, const char *path, const char *activation_token);
 int blood_desktop_open_directory(blood_desktop *ctx, const char *path, const char *activation_token);

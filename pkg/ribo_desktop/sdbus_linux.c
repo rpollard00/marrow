@@ -63,7 +63,12 @@ typedef struct queued_event {
     struct queued_event *next;
 } queued_event;
 
+typedef enum portal_kind {
+    PORTAL_CHOOSER, PORTAL_URI, PORTAL_FILE, PORTAL_DIRECTORY
+} portal_kind;
+
 typedef struct portal_request {
+    portal_kind kind;
     blood_desktop *ctx;
     uint64_t request_id;
     char *request_path;
@@ -224,6 +229,31 @@ static void unlink_request(blood_desktop *ctx, portal_request *target) {
     }
 }
 
+static bool bp_should_prefer_open_portal(void) {
+    const char *snap = getenv("SNAP");
+    const char *gtk = getenv("GTK_USE_PORTAL");
+    return access("/.flatpak-info", F_OK) == 0 || (snap && *snap) || (gtk && strcmp(gtk, "1") == 0);
+}
+
+// Remove only library directories under the mount, keeping host search order.
+static bool strip_appimage_libraries(char *path, const char *root) {
+    size_t n = strlen(root);
+    char *out = path;
+    bool kept = false;
+    for (char *part = path; part;) {
+        size_t len = strcspn(part, ":;");
+        if (len < n || strncmp(part, root, n) != 0 || (len > n && part[n] != '/')) {
+            if (kept) *out++ = ':';
+            memmove(out, part, len);
+            out += len;
+            kept = true;
+        }
+        part = part[len] ? part + len + 1 : nullptr;
+    }
+    *out = '\0';
+    return kept;
+}
+
 // In the detached child, compact the inherited environment in place. Avoid
 // setenv's allocator and locks after forking the multithreaded WebKit host.
 static void sanitize_appimage_env_for_external_launcher(void) {
@@ -232,12 +262,14 @@ static void sanitize_appimage_env_for_external_launcher(void) {
     for (char **p = environ; *p; ++p) {
         char *entry = *p;
         if (strncmp(entry, "MARROW_APPDIR=", 14) == 0 ||
-            strncmp(entry, "APPDIR=", 7) == 0 || strncmp(entry, "APPIMAGE=", 9) == 0) continue;
+            strncmp(entry, "APPDIR=", 7) == 0 || strncmp(entry, "APPIMAGE=", 9) == 0 ||
+            strncmp(entry, "ARGV0=", 6) == 0 || strncmp(entry, "OWD=", 4) == 0) continue;
         bool omit = false;
         for (size_t i = 0; i < 2; ++i) {
             const char *root = roots[i];
             if (!root || !*root) continue;
-            if (strncmp(entry, "LD_LIBRARY_PATH=", 16) == 0 && strstr(entry + 16, root)) omit = true;
+            if (strncmp(entry, "LD_LIBRARY_PATH=", 16) == 0 &&
+                !strip_appimage_libraries(entry + 16, root)) omit = true;
             if (strncmp(entry, "PATH=", 5) != 0) continue;
             char *path = entry + 5;
             size_t n = strlen(root);
@@ -251,52 +283,68 @@ static void sanitize_appimage_env_for_external_launcher(void) {
     *out = nullptr;
 }
 
-static int spawn_xdg_open_detached(const char *target) {
-    if (!target || target[0] == '\0') {
-        return -EINVAL;
+static void exec_external_launcher(const char *target, portal_kind kind) {
+    sanitize_appimage_env_for_external_launcher();
+    char *xdg[] = {"xdg-open", (char *)target, nullptr};
+    execvp(xdg[0], xdg);
+    char *gio[] = {"gio", "open", (char *)target, nullptr};
+    execvp(gio[0], gio);
+    // Accept a single executable, never a command template or list.
+    if (kind == PORTAL_URI) {
+        char *browser = getenv("BROWSER");
+        const char *allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./+-";
+        if (browser && *browser && browser[strspn(browser, allowed)] == '\0') {
+            char *args[] = {browser, (char *)target, nullptr};
+            execvp(browser, args);
+        }
     }
+}
+
+static int spawn_xdg_open_detached(const char *target, portal_kind kind) {
     pid_t pid = fork();
-    if (pid < 0) {
-        return -errno;
-    }
+    if (pid < 0) return -errno;
     if (pid == 0) {
         (void)setsid();
+        // Launchers can echo entire sign-in URLs. Redirect before creating the
+        // pipe so its descriptors are safe even when Ribo started without stdio.
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull < 0 || dup2(devnull, STDIN_FILENO) < 0 ||
+            dup2(devnull, STDOUT_FILENO) < 0 || dup2(devnull, STDERR_FILENO) < 0) {
+            _exit(errno);
+        }
+        if (devnull > STDERR_FILENO) close(devnull);
+
+        int pipefd[2];
+        if (pipe2(pipefd, O_CLOEXEC) < 0) _exit(errno);
         pid_t grand = fork();
+        if (grand < 0) _exit(errno);
         if (grand == 0) {
-            // Launchers may echo the full sign-in URL. Only exec failure may
-            // write to Ribo's stderr, and no launcher inherits that descriptor.
-            int diagnostic = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 3);
-            int devnull = open("/dev/null", O_RDWR);
-            if (devnull < 0 || dup2(devnull, STDIN_FILENO) < 0 ||
-                dup2(devnull, STDOUT_FILENO) < 0 || dup2(devnull, STDERR_FILENO) < 0) {
-                _exit(127);
-            }
-            if (devnull > STDERR_FILENO) close(devnull);
-            sanitize_appimage_env_for_external_launcher();
-            char *argv[] = {"xdg-open", (char *)target, nullptr};
-            execvp("xdg-open", argv);
-            if (errno == ENOENT) {
-                char *gio[] = {"gio", "open", (char *)target, nullptr};
-                execvp("gio", gio);
-                // Accept a single executable, never a command template or list.
-                char *browser = getenv("BROWSER");
-                const char *allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./+-";
-                if (browser && *browser && browser[strspn(browser, allowed)] == '\0') {
-                    char *args[] = {browser, (char *)target, nullptr};
-                    execvp(browser, args);
-                }
-            }
-            // Avoid stdio locks after fork, and keep sign-in URLs out of logs.
-            static const char message[] = "[ribo] open_uri: failed to launch xdg-open/gio/$BROWSER\n";
-            if (diagnostic >= 0) (void)write(diagnostic, message, sizeof(message) - 1);
+            close(pipefd[0]);
+            exec_external_launcher(target, kind);
+            int err = errno;
+            while (write(pipefd[1], &err, sizeof(err)) < 0 && errno == EINTR) {}
             _exit(127);
         }
-        _exit(grand < 0 ? 127 : 0);
+        // EOF at exec, independent of when the launcher or browser exits.
+        close(pipefd[1]);
+        int err;
+        ssize_t n;
+        do {
+            n = read(pipefd[0], &err, sizeof(err));
+        } while (n < 0 && errno == EINTR);
+        if (n == 0) _exit(0);
+        _exit(n == sizeof(err) ? err : EIO);
     }
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    int status;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -errno;
     }
-    return 0;
+    if (!WIFEXITED(status)) return -EIO;
+    if (WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "[ribo] failed to launch xdg-open/gio%s (errno=%d)\n",
+                kind == PORTAL_URI ? "/$BROWSER" : "", WEXITSTATUS(status));
+    }
+    return -WEXITSTATUS(status);
 }
 
 static int hex_digit(char c) {
@@ -1392,11 +1440,12 @@ static int on_portal_response(sd_bus_message *m, void *userdata, sd_bus_error *e
     size_t joined_len = 0;
 
     int r = sd_bus_message_read(m, "u", &response);
-    if (c->fallback_target) {
+    if (c->kind != PORTAL_CHOOSER) {
         // Success and explicit user cancellation are terminal.
         if (response >= 2) {
-            fprintf(stderr, "[ribo] portal OpenURI returned response=%u, falling back to xdg-open\n", response);
-            (void)spawn_xdg_open_detached(c->fallback_target);
+            fprintf(stderr, "[ribo] portal OpenURI returned response=%u%s\n",
+                    response, c->fallback_target ? ", falling back to xdg-open" : "");
+            if (c->fallback_target) (void)spawn_xdg_open_detached(c->fallback_target, c->kind);
         }
         unlink_request(ctx, c);
         return 0;
@@ -1491,13 +1540,14 @@ static int on_portal_call_reply(sd_bus_message *m, void *userdata, sd_bus_error 
     if (sd_bus_message_is_method_error(m, nullptr) ||
         sd_bus_message_read(m, "o", &path) <= 0 ||
         (strcmp(c->request_path, path) != 0 && subscribe_portal_signal(c, path) < 0)) {
-        if (c->fallback_target) {
+        if (c->kind != PORTAL_CHOOSER) {
             const sd_bus_error *err = sd_bus_message_get_error(m);
             fprintf(stderr, "[ribo] portal OpenURI error %s\n",
                     err && err->name ? err->name : "InvalidReply");
-            if (!sd_bus_error_has_name(err, "org.freedesktop.portal.Error.NotAllowed") &&
+            if (c->fallback_target &&
+                !sd_bus_error_has_name(err, "org.freedesktop.portal.Error.NotAllowed") &&
                 !sd_bus_error_has_name(err, SD_BUS_ERROR_ACCESS_DENIED)) {
-                (void)spawn_xdg_open_detached(c->fallback_target);
+                (void)spawn_xdg_open_detached(c->fallback_target, c->kind);
             }
         } else {
             push_event(c->ctx, BLOOD_DESKTOP_EVENT_FILE_CHOOSER_RESULT, 2, 0, c->request_id, "", nullptr);
@@ -2019,7 +2069,8 @@ size_t blood_desktop_event_copy_str_b(const blood_desktop *ctx, uint8_t *dst, si
 }
 
 // Subscribe before sending: the portal can emit Response before the method reply.
-static int send_portal_request(blood_desktop *ctx, sd_bus_message *m, uint64_t request_id, const char *target) {
+static int send_portal_request(blood_desktop *ctx, sd_bus_message *m, uint64_t request_id,
+                               portal_kind kind, const char *fallback_target) {
     const char *unique = nullptr;
     int r = sd_bus_get_unique_name(ctx->bus, &unique);
     if (r < 0 || !unique) {
@@ -2057,7 +2108,8 @@ static int send_portal_request(blood_desktop *ctx, sd_bus_message *m, uint64_t r
     if (!c) {
         return -ENOMEM;
     }
-    if (target && !(c->fallback_target = xstrdup(target))) {
+    c->kind = kind;
+    if (fallback_target && !(c->fallback_target = xstrdup(fallback_target))) {
         free(c);
         return -ENOMEM;
     }
@@ -2075,112 +2127,54 @@ static int send_portal_request(blood_desktop *ctx, sd_bus_message *m, uint64_t r
     r = append_dict_str(m, "handle_token", token);
     if (r >= 0) r = sd_bus_message_close_container(m);
     if (r >= 0) r = sd_bus_call_async(ctx->bus, &c->call_slot, m, on_portal_call_reply, c, 0);
-    if (r >= 0 && target) r = sd_bus_flush(ctx->bus);
+    if (r >= 0 && kind != PORTAL_CHOOSER) r = sd_bus_flush(ctx->bus);
     if (r < 0) unlink_request(ctx, c);
     return r < 0 ? r : 0;
 }
 
-int blood_desktop_open_uri(blood_desktop *ctx, const char *uri, const char *activation_token) {
-    if (!uri || uri[0] == '\0') {
-        return -EINVAL;
-    }
-    if (!ctx || !ctx->bus) {
-        return spawn_xdg_open_detached(uri);
+static int open_external(blood_desktop *ctx, portal_kind kind, const char *target, const char *activation_token) {
+    if (!target || !*target) return -EINVAL;
+    if (!ctx || !ctx->bus) return spawn_xdg_open_detached(target, kind);
+
+    // Native desktops can acknowledge a portal request without opening anything.
+    // Only retain a fallback target when we haven't tried the host launchers yet.
+    bool portal_first = bp_should_prefer_open_portal();
+    if (!portal_first && spawn_xdg_open_detached(target, kind) == 0) return 0;
+
+    int fd = -1;
+    const char *method = "OpenURI";
+    if (kind != PORTAL_URI) {
+        method = kind == PORTAL_FILE ? "OpenFile" : "OpenDirectory";
+        fd = open(target, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return -errno;
     }
     sd_bus_message *m = nullptr;
-    int r = sd_bus_message_new_method_call(
-        ctx->bus,
-        &m,
-        BLOOD_PORTAL_DEST,
-        BLOOD_PORTAL_PATH,
-        BLOOD_PORTAL_OPEN_URI_IFACE,
-        "OpenURI"
-    );
+    int r = sd_bus_message_new_method_call(ctx->bus, &m, BLOOD_PORTAL_DEST, BLOOD_PORTAL_PATH,
+                                           BLOOD_PORTAL_OPEN_URI_IFACE, method);
     if (r >= 0) {
-        r = sd_bus_message_append(m, "ss", "", uri);
+        r = fd < 0 ? sd_bus_message_append(m, "ss", "", target) : sd_bus_message_append(m, "sh", "", fd);
     }
-    if (r >= 0) {
-        r = sd_bus_message_open_container(m, 'a', "{sv}");
-    }
-    if (r >= 0 && activation_token && activation_token[0] != '\0') {
+    if (fd >= 0) close(fd);
+    if (r >= 0) r = sd_bus_message_open_container(m, 'a', "{sv}");
+    if (r >= 0 && activation_token && *activation_token) {
         r = append_dict_str(m, "activation_token", activation_token);
     }
-    if (r >= 0) r = send_portal_request(ctx, m, 0, uri);
-    if (bus_transport_failed(r)) r = spawn_xdg_open_detached(uri);
+    if (r >= 0) r = send_portal_request(ctx, m, 0, kind, portal_first ? target : nullptr);
     sd_bus_message_unref(m);
-    return r < 0 ? r : 0;
+    if (portal_first && bus_transport_failed(r)) return spawn_xdg_open_detached(target, kind);
+    return r;
+}
+
+int blood_desktop_open_uri(blood_desktop *ctx, const char *uri, const char *activation_token) {
+    return open_external(ctx, PORTAL_URI, uri, activation_token);
 }
 
 int blood_desktop_open_file(blood_desktop *ctx, const char *path, const char *activation_token) {
-    if (!path || path[0] == '\0') {
-        return -EINVAL;
-    }
-    if (!ctx || !ctx->bus) {
-        return spawn_xdg_open_detached(path);
-    }
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        return -errno;
-    }
-    sd_bus_message *m = nullptr;
-    int r = sd_bus_message_new_method_call(
-        ctx->bus,
-        &m,
-        BLOOD_PORTAL_DEST,
-        BLOOD_PORTAL_PATH,
-        BLOOD_PORTAL_OPEN_URI_IFACE,
-        "OpenFile"
-    );
-    if (r >= 0) {
-        r = sd_bus_message_append(m, "sh", "", fd);
-    }
-    if (r >= 0) {
-        r = sd_bus_message_open_container(m, 'a', "{sv}");
-    }
-    if (r >= 0 && activation_token && activation_token[0] != '\0') {
-        r = append_dict_str(m, "activation_token", activation_token);
-    }
-    if (r >= 0) r = send_portal_request(ctx, m, 0, path);
-    if (bus_transport_failed(r)) r = spawn_xdg_open_detached(path);
-    close(fd);
-    sd_bus_message_unref(m);
-    return r < 0 ? r : 0;
+    return open_external(ctx, PORTAL_FILE, path, activation_token);
 }
 
 int blood_desktop_open_directory(blood_desktop *ctx, const char *path, const char *activation_token) {
-    if (!path || path[0] == '\0') {
-        return -EINVAL;
-    }
-    if (!ctx || !ctx->bus) {
-        return spawn_xdg_open_detached(path);
-    }
-    int dir_fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (dir_fd < 0) {
-        return -errno;
-    }
-    sd_bus_message *m = nullptr;
-    int r = sd_bus_message_new_method_call(
-        ctx->bus,
-        &m,
-        BLOOD_PORTAL_DEST,
-        BLOOD_PORTAL_PATH,
-        BLOOD_PORTAL_OPEN_URI_IFACE,
-        "OpenDirectory"
-    );
-    if (r >= 0) {
-        r = sd_bus_message_append(m, "sh", "", dir_fd);
-    }
-    if (r >= 0) {
-        r = sd_bus_message_open_container(m, 'a', "{sv}");
-    }
-    if (r >= 0 && activation_token && activation_token[0] != '\0') {
-        r = append_dict_str(m, "activation_token", activation_token);
-    }
-    if (r >= 0) r = send_portal_request(ctx, m, 0, path);
-    if (bus_transport_failed(r)) r = spawn_xdg_open_detached(path);
-    close(dir_fd);
-    sd_bus_message_unref(m);
-    return r < 0 ? r : 0;
+    return open_external(ctx, PORTAL_DIRECTORY, path, activation_token);
 }
 
 int blood_desktop_open_file_chooser(
@@ -2215,7 +2209,7 @@ int blood_desktop_open_file_chooser(
         r = append_dict_str(m, "accept_label", accept_label);
     }
     if (r >= 0) {
-        r = send_portal_request(ctx, m, request_id, nullptr);
+        r = send_portal_request(ctx, m, request_id, PORTAL_CHOOSER, nullptr);
     }
     sd_bus_message_unref(m);
     return r;
