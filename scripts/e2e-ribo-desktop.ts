@@ -3,6 +3,7 @@
 //   dbus-run-session -- bun run scripts/e2e-ribo-desktop.ts
 // See marrow-verify for the Arch container and WebKit sandbox settings.
 // The live desktop cases also use wlr-randr, wtype, and grim.
+// WebView parity cases use wl-clipboard and the gio-2.0 development headers.
 // RIBO_BIN and RIBOD_BIN independently override the temporary release builds
 // (the desktop build also needs glslc).
 
@@ -633,7 +634,7 @@ async function main() {
       server: Running;
       events: PageEvent[];
       expect: (label: string, predicate: (event: PageEvent) => boolean) => Promise<PageEvent>;
-    }) => Promise<void>) {
+    }) => Promise<void>, pageScript = "") {
       const dataDir = defaultDir(ctx.env);
       const server = await ctx.daemon(dataDir);
       const display = await ctx.compositor();
@@ -682,7 +683,7 @@ addEventListener("pi-host", ({ detail }) => {
   if (detail.kind === "navigate") requestAnimationFrame(() => requestAnimationFrame(sample));
   else setTimeout(sample);
 });
-` + instrumented);
+` + pageScript + instrumented);
         copyFileSync(join(source, "stand-in.html"), join(fixture, "stand-in.html"));
         const desktop = await ctx.launch(["--dir", dataDir, "--stand-in", "--shm"], display);
         async function expect(label: string, predicate: (event: PageEvent) => boolean) {
@@ -1047,6 +1048,7 @@ document.title = ${JSON.stringify(titlePrefix + "-visit-")} + visit;
         key?: string;
         entry?: string;
         title?: string;
+        control?: { x: number; y: number; width: number; height: number } | null;
         values?: SafeAreas;
       };
     };
@@ -1061,7 +1063,10 @@ document.title = ${JSON.stringify(titlePrefix + "-visit-")} + visit;
       expect: (label: string, predicate: (event: LiveEvent) => boolean) => Promise<LiveEvent>;
       key: (key: string, ...mods: string[]) => Promise<void>;
       move: (route: string) => Promise<LiveEvent>;
-    }) => Promise<void>, script = "", title = "Desktop parity fixture") {
+    }) => Promise<void>, script = "", title = "Desktop parity fixture", options: {
+      holdReady?: boolean;
+      exitsOnItsOwn?: boolean;
+    } = {}) {
       const { dataDir, server } = await localWebDaemon(ctx);
       const webDir = join(ctx.dir, "web");
       const events: LiveEvent[] = [];
@@ -1083,7 +1088,10 @@ document.title = ${JSON.stringify(titlePrefix + "-visit-")} + visit;
         const observed = bridge.replace("const send = (message) => channel.postMessage(message);",
           'const send = (message) => { observe(message); channel.postMessage(message); };');
         ok(observed !== bridge);
-        writeFileSync(join(webDir, "stand-in.js"), observed);
+        // The slow-cover and crash fixtures observe Ready locally and can withhold it from Ribo.
+        writeFileSync(join(webDir, "stand-in.js"), options.holdReady
+          ? observed.replace("channel.postMessage(message); };", "if (!holdReady(message)) channel.postMessage(message); };")
+          : observed);
         writeFileSync(join(webDir, "observe.js"), `
 const documentId = crypto.randomUUID();
 let order = 0;
@@ -1135,8 +1143,14 @@ ${script}
           return arrival;
         }
         await check({ desktop, display, events, ready, expect, key, move });
-        await desktop.signalAndExpectExit("SIGTERM");
-        await stopDaemon(ctx, dataDir, server);
+        if (options.exitsOnItsOwn) {
+          await desktop.expectExit(0);
+          await server.expectExit(0);
+          noDaemonSockets(dataDir);
+        } else {
+          await desktop.signalAndExpectExit("SIGTERM");
+          await stopDaemon(ctx, dataDir, server);
+        }
       } finally {
         beacon.stop(true);
       }
@@ -3299,12 +3313,11 @@ addEventListener("keydown", e => {
     // the compositor, using the same Wayland client library as wtype.
     let pointerBinary: string | undefined;
     const pointers = new WeakMap<DesktopCase, Running>();
-    async function click(ctx: DesktopCase, display: NodeJS.ProcessEnv, x: number, y: number) {
+    async function click(ctx: DesktopCase, display: NodeJS.ProcessEnv, x: number, y: number, button = 0x110) {
       if (!pointerBinary) {
         const source = join(root, "pointer.c");
         const binary = join(root, "pointer");
         writeFileSync(source, `
-#include <linux/input-event-codes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -3372,17 +3385,19 @@ int main(void) {
         wl_proxy_marshal_flags(manager, 0, &pointer_interface, 1, 0, NULL, NULL);
     // Let other clients bind the seat's new pointer before sending input.
     settle(display);
-    uint32_t x, y;
-    while (scanf("%u %u", &x, &y) == 2) {
+    uint32_t x, y, button;
+    while (scanf("%u %u %u", &x, &y, &button) == 3) {
         wl_proxy_marshal_flags(pointer, 1, NULL, 1, 0, now_ms(), x, y, 1280u, 720u);
         wl_proxy_marshal_flags(pointer, 4, NULL, 1, 0);
         settle(display);
-        wl_proxy_marshal_flags(pointer, 2, NULL, 1, 0, now_ms(), BTN_LEFT, 1u);
-        wl_proxy_marshal_flags(pointer, 4, NULL, 1, 0);
-        settle(display);
-        wl_proxy_marshal_flags(pointer, 2, NULL, 1, 0, now_ms(), BTN_LEFT, 0u);
-        wl_proxy_marshal_flags(pointer, 4, NULL, 1, 0);
-        settle(display);
+        if (button) {
+            wl_proxy_marshal_flags(pointer, 2, NULL, 1, 0, now_ms(), button, 1u);
+            wl_proxy_marshal_flags(pointer, 4, NULL, 1, 0);
+            settle(display);
+            wl_proxy_marshal_flags(pointer, 2, NULL, 1, 0, now_ms(), button, 0u);
+            wl_proxy_marshal_flags(pointer, 4, NULL, 1, 0);
+            settle(display);
+        }
         puts("clicked");
         fflush(stdout);
     }
@@ -3407,7 +3422,7 @@ int main(void) {
       const progress = pointer.stdout.length;
       const input = pointer.proc.stdin!;
       await within(new Promise<void>((done, fail) => {
-        input.write(`${x} ${y}\n`, error => error ? fail(error) : done());
+        input.write(`${x} ${y} ${button}\n`, error => error ? fail(error) : done());
       }), exitMs, "send pointer input");
       await waitFor("Cage dispatched the click", () => pointer.stdout.length > progress, pointer, exitMs);
     }
@@ -3907,6 +3922,515 @@ addEventListener("DOMContentLoaded", () => {
           e.message.kind === "draft-text" && e.message.key === "first window still here");
       }, textInputScript);
     });
+    // Exercise the real WPE navigation callbacks with trusted Wayland clicks.
+    // The fallback launcher records arguments without starting a browser.
+    async function withExternalOpen(ctx: DesktopCase, check: (page: Parameters<Parameters<typeof withLivePage>[1]>[0],
+      calls: () => string[]) => Promise<void>) {
+      const bus = await ctx.command(["gdbus", "call", "--session", "--dest", "org.freedesktop.DBus",
+        "--object-path", "/org/freedesktop/DBus", "--method", "org.freedesktop.DBus.NameHasOwner",
+        "org.freedesktop.portal.Desktop"], ctx.env);
+      equal(bus.stdout.trim(), "(false,)", "External-open fallback requires a session without a portal");
+      const bin = join(ctx.dir, "bin");
+      const log = join(ctx.dir, "external-uris");
+      mkdirSync(bin);
+      writeFileSync(join(bin, "xdg-open"), '#!/bin/sh\nprintf "%s\\n" "$@" >> "$RIBO_E2E_EXTERNAL_URIS"\n',
+        { mode: 0o755 });
+      ctx.env.PATH = bin + ":" + ctx.env.PATH;
+      ctx.env.RIBO_E2E_EXTERNAL_URIS = log;
+      const calls = () => existsSync(log) ? readFileSync(log, "utf8").trimEnd().split("\n") : [];
+      await withLivePage(ctx, async page => {
+        await page.expect("external-open controls installed", e => e.message.kind === "external-controls");
+        await check(page, calls);
+        equal(/CRITICAL[^\n]*(display property|WebKitWebView)/i.test(page.desktop.stderr), false, page.desktop.output());
+      }, `
+addEventListener("DOMContentLoaded", () => {
+  const controls = [
+    ["https://auth.openai.com/authorize?case=link", "_blank", "noopener"],
+    [() => {
+      const popup = window.open("about:blank", "_blank");
+      if (popup) popup.location.href = "https://auth.openai.com/authorize?case=blank";
+    }],
+    [() => window.open("https://example.com/oauth", "_blank")],
+    ["mailto:plain@example.com"],
+    ["mailto:blank@example.com", "_blank"],
+    ["x-another-app://open", "_blank"],
+    ["file:///etc/hostname", "_blank"],
+  ];
+  controls.forEach(([action, target, rel], index) => {
+    const control = document.createElement(typeof action === "string" ? "a" : "button");
+    Object.assign(control.style, { position: "fixed", left: "110px", top: (100 + index * 50) + "px" });
+    control.textContent = "Open " + index;
+    if (typeof action === "string") Object.assign(control, { href: action, target: target || "", rel: rel || "" });
+    control.addEventListener("click", event => {
+      observe({ kind: "external-click", key: index + ":" + event.isTrusted });
+      if (typeof action === "function") action();
+    });
+    document.body.append(control);
+  });
+  observe({ kind: "external-controls" });
+  if (navigator.userActivation?.isActive) throw new Error("Unexpected user activation");
+  window.open("https://example.com/unsolicited", "_blank");
+  observe({ kind: "unsolicited-open" });
+});`);
+    }
+
+    await run("[J1] trusted links and OAuth popups open externally once and leave the Pi visible", async ctx => {
+      await withExternalOpen(ctx, async ({ desktop, display, expect, ready, move }, calls) => {
+        const expected = ["https://auth.openai.com/authorize?case=link",
+          "https://auth.openai.com/authorize?case=blank", "https://example.com/oauth"];
+        await expect("unsolicited popup attempted before any input", e => e.message.kind === "unsolicited-open");
+        for (const [index, url] of expected.entries()) {
+          await click(ctx, display, 128, 109 + index * 50);
+          await expect("trusted popup activation", e => e.message.kind === "external-click" &&
+            e.message.key === index + ":true");
+          await waitFor(`xdg-open for ${url}`, () => calls().includes(url), desktop, exitMs);
+        }
+        equal((await move("/?after=oauth")).document, ready.document);
+        deepStrictEqual(calls(), expected);
+      });
+    });
+
+    await run("[J2] clicked file and custom-scheme links and unsolicited popups never reach xdg-open", async ctx => {
+      await withExternalOpen(ctx, async ({ display, expect, ready, move }, calls) => {
+        await expect("popup attempted without activation", e => e.message.kind === "unsolicited-open");
+        for (const index of [5, 6]) {
+          await click(ctx, display, 128, 109 + index * 50);
+          await expect("trusted click on blocked scheme", e => e.message.kind === "external-click" &&
+            e.message.key === index + ":true");
+        }
+        equal((await move("/?after=blocked-links")).document, ready.document);
+        deepStrictEqual(calls(), []);
+      });
+    });
+
+    await run("[J3] plain and blank-target mailto links open externally once each", async ctx => {
+      await withExternalOpen(ctx, async ({ desktop, display, expect, ready, move }, calls) => {
+        const expected = ["mailto:plain@example.com", "mailto:blank@example.com"];
+        await expect("unsolicited popup attempted before any input", e => e.message.kind === "unsolicited-open");
+        for (const [index, uri] of expected.entries()) {
+          await click(ctx, display, 128, 109 + (index + 3) * 50);
+          await waitFor(`xdg-open for ${uri}`, () => calls().includes(uri), desktop, exitMs);
+        }
+        equal((await move("/?after=mailto")).document, ready.document);
+        deepStrictEqual(calls(), expected);
+      });
+    });
+
+    await run("[J5] a shown Pi rejects the signed-in document and cross-origin top-level navigation", async ctx => {
+      const requests: string[] = [];
+      const other = Bun.serve({
+        hostname: "127.0.0.1", port: 0,
+        fetch(request) {
+          requests.push(request.url);
+          return new Response("Unexpected navigation");
+        },
+      });
+      try {
+        await withLivePage(ctx, async ({ ready, key, expect, move, events }) => {
+          const next = await move("/?tab=before-navigation");
+          for (const [trigger, fence] of [["j", "signed-in"], ["k", "other-origin"]]) {
+            await key(trigger);
+            const probe = await expect(`attempted ${fence} navigation`, e => e.message.kind === fence);
+            equal(probe.document, ready.document);
+            await key("l");
+            const sample = await expect("original page still responds after " + fence, e =>
+              e.order > probe.order && e.message.kind === "navigation-sample");
+            equal(sample.document, ready.document);
+            equal(sample.href, next.href);
+            equal(sample.history, next.history);
+          }
+          await key("Left", "alt");
+          const back = await expect("native Back returns to the Pi root", e =>
+            e.order > next.order && e.message.kind === "route" && e.href === ready.href);
+          equal(back.document, ready.document);
+          await key("Left", "alt");
+          await key("l");
+          const root = await expect("Back stops at root", e =>
+            e.order > back.order && e.message.kind === "navigation-sample");
+          equal(root.href, ready.href);
+          deepStrictEqual([...new Set(events.map(e => e.document))], [ready.document]);
+          deepStrictEqual(requests, []);
+        }, `
+addEventListener("keydown", e => {
+  if (e.key === "j") {
+    observe({ kind: "signed-in" });
+    location.assign("/_pi-roam/signed-in");
+  }
+  if (e.key === "k") {
+    observe({ kind: "other-origin" });
+    location.href = ${JSON.stringify(other.url.href)};
+  }
+  if (e.key === "l") observe({ kind: "navigation-sample" });
+});`);
+      } finally {
+        other.stop(true);
+      }
+    });
+
+    await run("[J6] page appearance drives WPE, Wayland chrome and the loading cover under a light portal", async ctx => {
+      const source = join(ctx.dir, "settings.c");
+      const binary = join(ctx.dir, "settings-portal");
+      writeFileSync(source, `
+#include <gio/gio.h>
+
+static void read_setting(GDBusConnection *bus, const gchar *sender, const gchar *path,
+                         const gchar *interface, const gchar *method, GVariant *parameters,
+                         GDBusMethodInvocation *call, gpointer data) {
+    const gchar *ns, *key;
+    g_variant_get(parameters, "(&s&s)", &ns, &key);
+    if (g_str_equal(ns, "org.freedesktop.appearance") && g_str_equal(key, "color-scheme")) {
+        g_dbus_method_invocation_return_value(call, g_variant_new("(v)", g_variant_new_uint32(2)));
+    } else {
+        g_dbus_method_invocation_return_dbus_error(call, "org.freedesktop.portal.Error.NotFound", key);
+    }
+}
+
+int main(void) {
+    static const char xml[] = "<node><interface name='org.freedesktop.portal.Settings'>"
+        "<method name='ReadOne'><arg type='s' direction='in'/><arg type='s' direction='in'/>"
+        "<arg type='v' direction='out'/></method></interface></node>";
+    const GDBusInterfaceVTable methods = { .method_call = read_setting };
+    GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
+    GDBusNodeInfo *info = g_dbus_node_info_new_for_xml(xml, NULL);
+    if (!bus || !info || !g_dbus_connection_register_object(bus, "/org/freedesktop/portal/desktop",
+        info->interfaces[0], &methods, NULL, NULL, NULL)) return 2;
+    GVariant *name = g_dbus_connection_call_sync(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+        "org.freedesktop.DBus", "RequestName", g_variant_new("(su)", "org.freedesktop.portal.Desktop", 4),
+        G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NONE, 3000, NULL, NULL);
+    guint result = 0;
+    if (name) g_variant_get(name, "(u)", &result);
+    if (result != 1) return 3;
+    g_print("ready\\n");
+    g_main_loop_run(g_main_loop_new(NULL, FALSE));
+    return 0;
+}
+`);
+      const flags = await ctx.command(["pkg-config", "--cflags", "--libs", "gio-2.0"], ctx.env);
+      await ctx.command([process.env.BLOOD_CC || "cc", source, "-o", binary, ...flags.stdout.trim().split(/\s+/)], ctx.env);
+      const portal = ctx.start([binary], ctx.env);
+      await waitFor("light appearance portal owns its bus name", () => portal.stdout === "ready\n", portal);
+      await withLivePage(ctx, async ({ desktop, display, ready, expect, key }) => {
+        const chrome = (dark: boolean) => waitForRow(ctx, desktop, display, "the native titlebar", 91, 14, 1,
+          row => dark ? row[0] < 70 : row[0] > 180);
+        let previous = ready.order;
+        for (const [trigger, mode, dark] of [
+          ["j", "dark", true], ["k", "light", false], ["j", "dark", true], ["l", "system", false],
+        ] as const) {
+          await key(trigger);
+          const requested = await expect(`page requested ${mode}`, e =>
+            e.order > previous && e.message.kind === "theme-request" && e.message.key === mode);
+          await chrome(dark);
+          await key("s");
+          const sample = await expect(`WPE reports prefers-color-scheme for ${mode}`, e =>
+            e.order > requested.order && e.message.kind === "theme-sample");
+          equal(sample.message.key, dark ? "dark" : "light");
+          previous = sample.order;
+        }
+        // Reload the same Pi but hold its replacement document behind the cover.
+        await key("m");
+        await expect("replacement asks for dark while withholding Ready", e =>
+          e.document !== ready.document && e.message.kind === "covered-theme");
+        await waitForRow(ctx, desktop, display, "dark cover", 20, 380, 1, row => row[0] < 70);
+        await waitForRow(ctx, desktop, display, "dark cover chrome", 20, 15, 1, row => row[0] < 70);
+      }, `
+function holdReady(message) {
+  return message.kind === "ready" && sessionStorage.getItem("dark-cover") === "true";
+}
+function applyAppearance(preference) {
+  window.webkit.messageHandlers.piHost.postMessage({ kind: "appearance", version: 1, preference });
+}
+addEventListener("pi-host", event => {
+  if (event.detail.kind === "hello" && sessionStorage.getItem("dark-cover") === "true") {
+    document.documentElement.style.background = "#b4006d";
+    applyAppearance("dark");
+    observe({ kind: "covered-theme" });
+  }
+});
+addEventListener("keydown", event => {
+  const preference = { j: "dark", k: "light", l: "system" }[event.key];
+  if (preference) {
+    applyAppearance(preference);
+    observe({ kind: "theme-request", key: preference });
+  }
+  if (event.key === "s") {
+    observe({ kind: "theme-sample", key: matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light" });
+  }
+  if (event.key === "m") {
+    sessionStorage.setItem("dark-cover", "true");
+    location.reload();
+  }
+});`, "WebView appearance", { holdReady: true });
+    });
+
+    const editorFixture = `
+addEventListener("DOMContentLoaded", () => {
+  const editor = document.createElement("div");
+  editor.id = "e2e-editor";
+  editor.contentEditable = "true";
+  Object.assign(editor.style, { position: "fixed", left: "100px", top: "100px", width: "320px", minHeight: "30px" });
+  document.body.append(editor);
+  addEventListener("keydown", event => {
+    if (event.key !== "F2") return;
+    editor.focus();
+    if (document.activeElement === editor) observe({ kind: "editor-focused" });
+  });
+});`;
+
+    await run("[J7] a WPE image copy offers valid image/png on Wayland", async ctx => {
+      const image = "data:image/png;base64," + clipboardPng.toString("base64");
+      await withLivePage(ctx, async ({ desktop, display, expect, key }) => {
+        await expect("clipboard image decoded", e => e.message.kind === "image-loaded");
+        await key("j");
+        await expect("page copied the PNG on a trusted keypress", e => e.message.kind === "image-copied");
+        const types = await ctx.command(["wl-paste", "--list-types"], display);
+        ok(types.stdout.split(/\s+/).includes("image/png"), types.stdout);
+        const path = join(ctx.dir, "copy.png");
+        await ctx.command(["bash", "-c", 'wl-paste --type image/png > "$1"', "clipboard", path], display);
+        const copied = readFileSync(path);
+        equal(copied.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+        deepStrictEqual([copied.readUInt32BE(16), copied.readUInt32BE(20)], [1, 1]);
+        desktop.assertRunning();
+      }, `
+const testImage = new Image();
+testImage.addEventListener("load", () => observe({ kind: "image-loaded" }));
+testImage.src = ${JSON.stringify(image)};
+addEventListener("keydown", async e => {
+  if (e.key !== "j" || !e.isTrusted) return;
+  try {
+    const image = new Blob([Uint8Array.from(atob(testImage.src.split(",")[1]), char => char.charCodeAt(0))],
+      { type: "image/png" });
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": image })]);
+    observe({ kind: "image-copied" });
+  } catch (error) {
+    observe({ kind: "image-copy-error", key: String(error) });
+  }
+});`);
+    });
+
+    await run("[J8] Ctrl+V in a WPE editor delivers the exact Wayland screenshot as a PNG File", async ctx => {
+      await withLivePage(ctx, async ({ desktop, display, expect, key }) => {
+        await key("F2");
+        await expect("editable WPE element focused", e => e.message.kind === "editor-focused");
+        const shot = await screenshot(ctx, display, "shot");
+        const path = join(ctx.dir, "shot.png");
+        const clipboard = ctx.start(["bash", "-c", 'exec wl-copy --foreground --type image/png < "$1"',
+          "clipboard", path], display);
+        await waitFor("Wayland screenshot selected", () => clipboard.stderr.includes(".set_selection("), clipboard);
+        await key("v", "ctrl");
+        const pasted = await expect("WPE paste listener received a PNG File", e => e.message.kind === "png-paste");
+        // A screenshot can exceed the bridge beacon's safe query size. The
+        // fixture reports its bytes in ordered chunks, each shorter than 2 KiB.
+        const length = Number(pasted.message.key);
+        equal(length, shot.length);
+        const chunks: Buffer[] = [];
+        for (let offset = 0; offset < length; offset += 1024) {
+          const chunk = await expect(`screenshot chunk at ${offset}`, e =>
+            e.message.kind === "png-chunk" && e.message.entry === String(offset));
+          chunks.push(Buffer.from(chunk.message.key!, "base64"));
+        }
+        deepStrictEqual(Buffer.concat(chunks), shot);
+        desktop.assertRunning();
+      }, editorFixture + `
+addEventListener("paste", async event => {
+  if (event.target.id !== "e2e-editor") return;
+  const files = [...event.clipboardData.files];
+  if (files.length !== 1 || !(files[0] instanceof File) || files[0].type !== "image/png") {
+    observe({ kind: "unexpected-paste", key: [...event.clipboardData.types].join(",") });
+    return;
+  }
+  event.preventDefault();
+  const bytes = new Uint8Array(await files[0].arrayBuffer());
+  observe({ kind: "png-paste", key: String(bytes.length) });
+  for (let offset = 0; offset < bytes.length; offset += 1024) {
+    observe({ kind: "png-chunk", entry: String(offset), key: btoa(String.fromCharCode(...bytes.subarray(offset, offset + 1024))) });
+  }
+});`);
+    });
+
+    await run("[J9] Ctrl+C of rich WPE content offers HTML and plain text on Wayland", async ctx => {
+      await withLivePage(ctx, async ({ desktop, display, expect, key }) => {
+        await expect("rich text selected in WPE", e => e.message.kind === "rich-selected" && e.message.key === "Rich text");
+        const selectionStart = desktop.stderr.length;
+        await key("c", "ctrl");
+        await waitFor("WPE exports the Wayland selection", () =>
+          desktop.stderr.slice(selectionStart).includes(".set_selection("), desktop, exitMs);
+        const types = (await ctx.command(["wl-paste", "--list-types"], display)).stdout.split(/\s+/);
+        ok(types.includes("text/html"), types.join(" "));
+        ok(types.includes("text/plain"), types.join(" "));
+        const rich = await ctx.command(["wl-paste", "--type", "text/html", "--no-newline"], display);
+        match(rich.stdout, /<b\b[^>]*>Rich text<\/b>/);
+        const plain = await ctx.command(["wl-paste", "--type", "text/plain", "--no-newline"], display);
+        equal(plain.stdout, "Rich text");
+      }, editorFixture + `
+addEventListener("DOMContentLoaded", () => {
+  const editor = document.querySelector("#e2e-editor");
+  editor.innerHTML = "<b>Rich text</b>";
+  getSelection().selectAllChildren(editor);
+  observe({ kind: "rich-selected", key: getSelection().toString() });
+});`);
+    });
+
+    await run("[J11] the WebKit titlebar lets page buttons work and uses free space to move and maximize", async ctx => {
+      await withLivePage(ctx, async ({ desktop, display, expect }) => {
+        const layout = await expect("page titlebar controls placed", e => e.message.kind === "titlebar-controls");
+        const [controlX, freeX, y] = layout.message.key!.split(",").map(Number);
+        const offset = desktop.stderr.length;
+        await click(ctx, display, controlX, y, 0);
+        await expect("host knows the pointer is over a page control", e => e.message.kind === "pointer" && !!e.message.control);
+        await click(ctx, display, controlX, y);
+        await expect("top-row control got a trusted click", e =>
+          e.message.kind === "titlebar-control-click" && e.message.key === "true");
+        ok(!/xdg_toplevel[#@]\d+\.move\(/.test(desktop.stderr.slice(offset)));
+        await click(ctx, display, freeX, y, 0);
+        await expect("host knows the pointer is in free titlebar space", e => e.message.kind === "pointer" &&
+          e.message.control === null);
+        await click(ctx, display, freeX, y);
+        await waitFor("free page titlebar requests native move", () =>
+          /xdg_toplevel[#@]\d+\.move\(/.test(desktop.stderr.slice(offset)), desktop, exitMs);
+        await click(ctx, display, freeX, y);
+        await waitFor("double click toggles native maximize", () =>
+          /xdg_toplevel[#@]\d+\.(?:set|unset)_maximized\(/.test(desktop.stderr.slice(offset)), desktop, exitMs);
+      }, `
+addEventListener("pi-host", e => {
+  if (e.detail.kind !== "hello") return;
+  const bar = document.querySelector(".bar");
+  const button = bar.querySelector("[data-stand-in-control]");
+  button.addEventListener("click", event => observe({ kind: "titlebar-control-click", key: String(event.isTrusted) }));
+  requestAnimationFrame(() => {
+    const rect = bar.getBoundingClientRect();
+    const control = button.getBoundingClientRect();
+    const points = [control.x + control.width / 2, rect.x + rect.width / 2, control.y + control.height / 2];
+    observe({ kind: "titlebar-controls", key: points.map(Math.round).join(",") });
+  });
+});`);
+    });
+
+    await run("[J12] mouse buttons 8 and 9 run native Back and Forward without page mousedown", async ctx => {
+      await withLivePage(ctx, async ({ display, expect, ready, move, key, events }) => {
+        const next = await move("/?tab=side-button-history");
+        await click(ctx, display, 300, 250, 0x113);
+        const back = await expect("mouse Back reaches root", e =>
+          e.order > next.order && e.message.kind === "route" && e.href === ready.href);
+        await click(ctx, display, 300, 250, 0x114);
+        const forward = await expect("mouse Forward restores the entry", e =>
+          e.order > back.order && e.message.kind === "route" && e.href === next.href);
+        await click(ctx, display, 300, 250);
+        const control = await expect("page receives ordinary mousedown", e =>
+          e.order > forward.order && e.message.kind === "page-mousedown" && e.message.key === "0");
+        await key("j");
+        await expect("page input fence", e => e.order > control.order && e.message.kind === "mouse-fence");
+        deepStrictEqual(events.filter(e => e.message.kind === "page-mousedown").map(e => e.message.key), ["0"]);
+      }, `
+addEventListener("mousedown", e => observe({ kind: "page-mousedown", key: String(e.button) }));
+addEventListener("keydown", e => { if (e.key === "j") observe({ kind: "mouse-fence" }); });`);
+    });
+
+    await run("[J13] Ctrl+Q with a focused WPE editor asks to stop Pis and quits on confirmation", async ctx => {
+      await withLivePage(ctx, async ({ desktop, display, expect, key }) => {
+        await key("F2");
+        await expect("WPE editor has focus", e => e.message.kind === "editor-focused");
+        await key("a");
+        await expect("keyboard input delivered to the WPE editor", e => e.message.kind === "editor-text" && e.message.key === "a");
+        await key("q", "ctrl");
+        await waitForRow(ctx, desktop, display, "the Keep running button in the quit dialog", 804, 244, 1,
+          ([red, green]) => red > 140 && red > green + 60);
+        await click(ctx, display, 636, 253);
+      }, editorFixture + `
+addEventListener("input", e => {
+  if (e.target.id === "e2e-editor") observe({ kind: "editor-text", key: e.target.textContent });
+});`, "Focused editor quit", { exitsOnItsOwn: true });
+    });
+
+    await run("[J14] Show anyway reveals a WPE page after eight seconds without Ready", async ctx => {
+      const started = performance.now();
+      await withLivePage(ctx, async ({ desktop, display, ready, expect, key }) => {
+        await waitForRow(ctx, desktop, display, "Reload and Show anyway appear on the cover", 550, 394, 180,
+          row => row.subarray(0, 60 * 3).some(value => value > 140) &&
+            row.subarray(80 * 3).some(value => value > 140));
+        ok(performance.now() - started >= 8000);
+        await click(ctx, display, 678, 394);
+        await key("j");
+        const shown = await expect("revealed document receives keyboard input", e => e.message.kind === "revealed-key");
+        equal(shown.document, ready.document);
+        await waitForRow(ctx, desktop, display, "the previously covered page revealed", 20, 250, 1,
+          row => row[0] > 170 && row[1] < 20 && row[2] > 80);
+      }, `
+function holdReady(message) { return message.kind === "ready"; }
+document.documentElement.style.background = "#b4006d";
+addEventListener("keydown", event => {
+  if (event.key === "j") observe({ kind: "revealed-key" });
+});`, "Unready WebView", { holdReady: true });
+    });
+
+    await run("[J15] WPE reloads the same Pi after its content process is killed", async ctx => {
+      await withLivePage(ctx, async ({ desktop, display, ready, expect, key }) => {
+        await key("j");
+        await expect("original document is shown", e => e.document === ready.document && e.message.kind === "crash-key");
+        const processList = await ctx.command(["pgrep", "-P", String(desktop.pid), "-f", "/(WPE|WebKit)WebProcess "],
+          display);
+        const pids = processList.stdout.trim().split(/\s+/).map(Number);
+        equal(pids.length, 1, "one WebKit content process for this window");
+        ok(pids[0] > 1);
+        process.kill(pids[0], "SIGKILL");
+        const replacement = await expect("a replacement WPE document becomes Ready automatically", e =>
+          e.document !== ready.document && e.message.kind === "ready");
+        equal(replacement.href, ready.href);
+        await key("j");
+        await expect("the reloaded page is shown in the same toplevel", e =>
+          e.document === replacement.document && e.message.kind === "crash-key");
+        equal(desktop.stderr.split("get_toplevel(new id ").length, 2);
+      }, `
+addEventListener("keydown", event => {
+  if (event.key === "j") observe({ kind: "crash-key" });
+});`, "WebView crash recovery");
+    });
+
+    await run("[J16] a clicked download from a cross-origin iframe saves nothing", async ctx => {
+      const filename = "cross-origin-iframe.txt";
+      const requests: string[] = [];
+      const other = Bun.serve({
+        hostname: "127.0.0.1", port: 0,
+        fetch(request) {
+          const { pathname } = new URL(request.url);
+          requests.push(pathname);
+          return new Response(`<!doctype html><a href="/export" download="${filename}">Download</a>
+<script>
+  parent.postMessage("download-frame-ready", "*");
+  document.querySelector("a").addEventListener("click", e =>
+    parent.postMessage("download-frame-click:" + e.isTrusted, "*"));
+</script>`, { headers: pathname === "/export" ? {
+            "Content-Type": "application/octet-stream", "Content-Disposition": `attachment; filename="${filename}"`,
+          } : { "Content-Type": "text/html" } });
+        },
+      });
+      try {
+        await withBridge(ctx, async ({ desktop, display, expect, server, events }) => {
+          await expect("real cross-origin iframe finishes loading", e => e.message.kind === "download-frame-ready");
+          deepStrictEqual(requests, ["/"]);
+          await click(ctx, display, 140, 120);
+          await expect("download anchor received a trusted click", e => e.message.kind === "download-frame-click:true");
+          const directory = join(ctx.env.HOME!, "Downloads");
+          // Give any asynchronous download a chance to create its destination.
+          await Bun.sleep(600);
+          deepStrictEqual(existsSync(directory) ? readdirSync(directory) : [], [], desktop.output());
+          ok(!events.some(e => e.message.kind === "bye"));
+          await desktop.signalAndExpectExit("SIGTERM");
+          await stopDaemon(ctx, defaultDir(ctx.env), server);
+        }, `
+addEventListener("message", event => {
+  if (event.origin === ${JSON.stringify(other.url.origin)}) record({ kind: event.data });
+});
+addEventListener("DOMContentLoaded", () => {
+  const iframe = document.createElement("iframe");
+  iframe.src = ${JSON.stringify(other.url.href)};
+  iframe.style.cssText = "position:fixed;left:120px;top:100px;width:300px;height:140px;border:0";
+  document.body.append(iframe);
+});`);
+      } finally {
+        other.stop(true);
+      }
+    });
+
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
