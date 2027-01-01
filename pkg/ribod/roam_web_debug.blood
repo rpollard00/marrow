@@ -1,0 +1,146 @@
+namespace marrow.ribod
+
+// Cyto ids are daemon-wide. Include only this session's mapped conversation
+// and its owned descendants. The browser knows the main conversation as "1".
+priv const WEB_SESSION_TREE: str = "WITH RECURSIVE owned(cid,key) AS (
+    SELECT cid,'1' FROM web_conversations WHERE session=?1
+    UNION SELECT c.id,CAST(c.id AS TEXT) FROM conversations c JOIN owned o ON c.owner_conversation_id=o.cid
+    WHERE NOT EXISTS (SELECT 1 FROM web_conversations w WHERE w.cid=c.id))"
+
+priv fn web_spend(db: marrow.cyto_sqlite.Db, session: str) -> Option<str> needs { marrow.cyto_sqlite.SqlSys } {
+    web_lookup(db, "$WEB_SESSION_TREE,
+        usage AS (SELECT e.id, o.key, json_extract(json_extract(e.record,'$$.payload_json'),'$$.usage.cost') AS cost
+            FROM entries e JOIN owned o ON o.cid=e.conversation_id WHERE json_extract(e.record,'$$.kind')='assistant_message'),
+        keys AS (SELECT '1' AS key UNION SELECT key FROM owned),
+        totals AS (SELECT k.key, max(u.id) AS latest,
+            json_object('input',total(json_extract(cost,'$$.input')),'output',total(json_extract(cost,'$$.output')),
+              'cacheRead',total(json_extract(cost,'$$.cacheRead')),'cacheWrite',total(json_extract(cost,'$$.cacheWrite')),
+              'total',total(json_extract(cost,'$$.total'))) AS costs
+            FROM keys k LEFT JOIN usage u USING(key) GROUP BY k.key)
+        SELECT json_object('main','1','conversations',json_group_array(json_object('conversation',key,
+            'name',CASE key WHEN '1' THEN 'Main' ELSE key END,'costs',json(costs),
+            'last',json((SELECT json_object('entry',id,'cost',coalesce(json_extract(cost,'$$.total'),0)) FROM usage WHERE id=latest)))))
+        FROM totals", session)
+}
+
+priv fn web_debug_tasks(db: marrow.cyto_sqlite.Db, session: str) -> Option<str> needs { marrow.cyto_sqlite.SqlSys } {
+    web_lookup(db, "$WEB_SESSION_TREE SELECT json_object('tasks',json_group_object(CAST(t.id AS TEXT),
+        json_object('id',t.id,'kind',t.kind,'conversationId',CAST(o.key AS INTEGER),'background',json(iif(t.background,'true','false')),
+            'abortRequested',json(iif(t.abort_requested,'true','false')),'state',json_object('status',t.status,'phase',t.kind),
+            'conversations',json((SELECT json_group_array(id) FROM conversations WHERE owner_task_id=t.id)))))
+        FROM tasks t JOIN owned o ON t.conversation_id=o.cid WHERE t.status!='terminal'", session)
+}
+
+priv fn web_debug_call(db: marrow.cyto_sqlite.Db, session: str, call: u64, method: u64, body: str, data: str)
+    -> marrow.ribo_chord.WireFrame needs { marrow.cyto_sqlite.SqlSys, std.sys.Fs, RoamNetFfi } {
+    if web_agent_id(db, session).is_none() { return web_failure(call, "Session unavailable") }
+    if method == 2 {
+        let result = web_lookup(db, "$WEB_SESSION_TREE SELECT json_object('scheduling','running',
+            'tasks',json((SELECT json_group_array(json(record)) FROM tasks JOIN owned ON conversation_id=cid)),
+            'submissions',json((SELECT json_group_array(json_object('id',id,'conversationId',key,'status',status))
+                FROM submissions JOIN owned ON conversation_id=cid)))", session) ?? return web_failure(call, "Cannot inspect session")
+        return web_result(call, result)
+    }
+    if method == 3 {
+        let durable = web_lookup(db, "$WEB_SESSION_TREE,
+            messages AS (SELECT json_extract(record,'$$.payload_json') AS msg FROM entries JOIN owned ON conversation_id=cid
+                WHERE json_extract(record,'$$.kind')='assistant_message'),
+            models AS (SELECT coalesce(json_extract(msg,'$$.model'),'') AS model,
+                json_object('input',total(json_extract(msg,'$$.usage.input')),'output',total(json_extract(msg,'$$.usage.output')),
+                'cacheRead',total(json_extract(msg,'$$.usage.cacheRead')),'cacheWrite',total(json_extract(msg,'$$.usage.cacheWrite')),
+                'cost',json_object('total',total(json_extract(msg,'$$.usage.cost.total')))) AS usage FROM messages GROUP BY model)
+            SELECT json_object('scheduling','running','closing',json('false'),'active',json(iif(live_run_active,'true','false')),
+                'tasks',(SELECT count(*) FROM tasks JOIN owned ON conversation_id=cid WHERE status!='terminal'),
+                'submissions',(SELECT count(*) FROM submissions JOIN owned ON conversation_id=cid),
+                'wakeAt',(SELECT wake_at FROM rs_agents WHERE session_id=?1),
+                'usage',json_object('models',json((SELECT json_group_object(model,json(usage)) FROM models))))
+            FROM rs_conversations WHERE session_id=?1 AND conversation_key='1'", session) ?? return web_failure(call, "Cannot read overview")
+        let files: Vec<str> = []
+        for name in ["store.sqlite", "store.sqlite-wal", "store.sqlite-shm"] {
+            if (try std.sys.Fs.stat("$data/server/$name")) is .Ok(stat) {
+                files.push("{\"name\":\"$name\",\"bytes\":${stat.len}}")
+            }
+        }
+        let storage = "{\"dir\":${std.json.encode("$data/server")},\"files\":[${std.text.join(files, ",")}]}"
+        let uptime = web_lookup(db, "SELECT CAST(max(0,unixepoch('subsec')-started)*1000 AS INTEGER) FROM web_start WHERE ?1 IS NOT NULL", session) ?? "0"
+        let rss = 0u64
+        let status = (try std.sys.Fs.read_text("/proc/self/status")).ok() ?? ""
+        for line in status.lines() {
+            if !line.starts_with("VmRSS:") { continue }
+            let fields = std.text.split_whitespace(line)
+            if fields.len() >= 2 { rss = ((try std.num.parse_u64(fields[1])).ok() ?? 0) * 1024 }
+        }
+        // The native process has no JavaScript heap or external buffer pool.
+        let process = "{\"pid\":${RoamNetFfi.getpid()},\"node\":\"ribod\",\"platform\":\"linux\",\"arch\":\"native\",\"uptimeMs\":$uptime,\"rss\":$rss,\"heapUsed\":0,\"heapTotal\":0,\"external\":0}"
+        let settings = web_lookup(db, "SELECT model_json FROM rs_agents WHERE session_id=?1", session) ?? "null"
+        return web_result(call, "{\"process\":$process,\"storage\":$storage,\"durable\":$durable,\"runSettings\":$settings}")
+    }
+    if json_opt_str_field(body, "conversation") != .Some("1") { return web_failure(call, "Unknown conversation") }
+    if method == 1 {
+        let entry = json_opt_u64_field(body, "entry") ?? return web_failure(call, "Missing entry")
+        let raw = web_lookup(db, "SELECT record FROM entries WHERE conversation_id=(SELECT cid FROM web_conversations WHERE session=?1)
+            AND id=$entry", session) ?? return web_failure(call, "Entry unavailable")
+        let .Ok(e) = try std.json.decode<marrow.cyto_core.EntryRecord>(raw) else { return web_failure(call, "Invalid entry") }
+        let shown = web_entry(e)
+        let clean = web_lookup(db, "SELECT CASE WHEN json_type(?1,'$$.model[0].content')='array' THEN
+            json_set(?1,'$$.model[0].content',json((SELECT json_group_array(json_remove(value,'$$.data'))
+                FROM json_each(?1,'$$.model[0].content')))) ELSE ?1 END", shown)
+        return web_result(call, clean ?? return web_failure(call, "Cannot read entry"))
+    }
+    if method == 4 {
+        let before = json_opt_u64_field(body, "before") ?? 9007199254740991u64
+        let limit = json_opt_u64_field(body, "limit") ?? 200
+        if limit == 0 || limit > 200 || before == 0 { return web_failure(call, "Invalid steps page") }
+        let result = web_lookup(db, "WITH page AS (SELECT id,json_extract(record,'$$.kind') AS kind,
+            json_extract(record,'$$.payload_json') AS payload FROM entries
+            WHERE conversation_id=(SELECT cid FROM web_conversations WHERE session=?1) AND id<$before
+            ORDER BY id DESC LIMIT ${limit + 1}),
+            messages AS (SELECT *,coalesce(json_extract(payload,'$$.data_json'),payload) AS msg FROM page ORDER BY id DESC LIMIT $limit),
+            details AS (SELECT *,coalesce(json_extract(msg,'$$.text'),json_extract(msg,'$$.output'),'') AS txt,
+                coalesce(json_extract(msg,'$$.timestamp'),0) AS at,
+                (SELECT count(*) FROM json_each(msg,'$$.content') WHERE value->>'type'='image') AS images FROM messages)
+            SELECT json_object('more',json(iif((SELECT count(*) FROM page)>$limit,'true','false')),
+            'steps',json_group_array(json_object('entry',id,'kind',kind,'task',null,'head',null,
+                'dataBytes',length(CAST(payload AS BLOB)),'messages',json(CASE json_extract(msg,'$$.role')
+                WHEN 'user' THEN json_array(json_object('role','user','at',at,'chars',length(txt),'images',images,'preview',substr(txt,1,160)))
+                WHEN 'tool_result' THEN json_array(json_object('role','toolResult','at',at,'durationMs',null,'call',msg->>'toolCallId',
+                    'tool',msg->>'toolName','isError',json(iif(msg->>'isError','true','false')),'chars',length(txt),'images',images,
+                    'nested',json('[]'),'nestedComplete',json('true'),'preview',substr(txt,1,160)))
+                WHEN 'assistant' THEN json_array(json_object('role','assistant','at',at,'provider',coalesce(msg->>'provider',''),
+                    'model',coalesce(msg->>'model',''),'api',coalesce(msg->>'api',''),'stopReason',coalesce(msg->>'stopReason','stop'),
+                    'durationMs',null,'responseModel',null,'thinkingLevel',msg->>'thinkingLevel','errorMessage',msg->>'errorMessage',
+                    'usage',json_object('input',coalesce(msg->'usage'->>'input',0),'output',coalesce(msg->'usage'->>'output',0),
+                        'cacheRead',coalesce(msg->'usage'->>'cacheRead',0),'cacheWrite',coalesce(msg->'usage'->>'cacheWrite',0),
+                        'cost',coalesce(msg->'usage'->'cost'->>'total',0),'reasoning',null),
+                    'calls',json((SELECT json_group_array(json_object('id',value->>'id','name',value->>'name',
+                        'bytes',length(CAST(value->>'arguments' AS BLOB)))) FROM json_each(msg,'$$.toolCalls'))),
+                    'textChars',length(txt),'thinkingChars',length(coalesce(msg->>'thinking','')),'preview',substr(txt,1,160)))
+                ELSE '[]' END)) ORDER BY id)) FROM details", session) ?? return web_failure(call, "Cannot read steps")
+        return web_result(call, result)
+    }
+    if method == 0 {
+        let result = web_lookup(db, "WITH history AS (SELECT id,json_extract(record,'$$.payload_json') AS raw FROM entries
+                WHERE conversation_id=(SELECT cid FROM web_conversations WHERE session=?1)),
+            messages AS (SELECT id,coalesce(raw->>'data_json',raw) AS msg FROM history)
+            SELECT json_object('record',json(c.record),'agent',json_object(
+            'model',json_object('provider',json_extract(a.model_json,'$$.provider'),'modelId',json_extract(a.model_json,'$$.model')),
+            'thinkingLevel',coalesce(json_extract(a.model_json,'$$.thinking'),'off'),'cwd',json_extract(a.location_json,'$$.folder'),
+            'maxTurns',null,'instructions',null,'compaction',null,'extensions',json('[]'),'tools',json('[]'),'callable',json('[]'),'sections',json('[]')),
+            'prompt',json_object('content','','sections',json('[]'),'tools',json('[]'),'systemEntries',json('[]')),
+            'context',json_object('head',null,'entries',json((SELECT json_group_array(id ORDER BY id) FROM messages)),
+                'messages',json((SELECT json_group_array(json_object('role',iif(msg->>'role'='tool_result','toolResult',msg->>'role'),
+                    'chars',length(coalesce(msg->>'text',msg->>'output',''))+length(coalesce(msg->>'thinking','')),
+                    'images',(SELECT count(*) FROM json_each(msg,'$$.content') WHERE value->>'type'='image'),
+                    'tool',msg->>'toolName') ORDER BY id) FROM messages WHERE msg->>'role' IS NOT NULL)),
+                'lastRequest',json((SELECT json_object('at',coalesce(msg->>'timestamp',0),'model',coalesce(msg->>'model',''),
+                    'input',coalesce(msg->'usage'->>'input',0),'output',coalesce(msg->'usage'->>'output',0),
+                    'cacheRead',coalesce(msg->'usage'->>'cacheRead',0),'cacheWrite',coalesce(msg->'usage'->>'cacheWrite',0))
+                    FROM messages WHERE msg->>'role'='assistant' ORDER BY id DESC LIMIT 1))),
+            'docs',json((SELECT json_group_object(kind,json(json_extract(record,'$$.value_json'))) FROM documents
+                WHERE scope_kind='conversation' AND owner_id=w.cid AND retired_at IS NULL AND kind IN ('pi.live','pi.usage','pi.assistant'))))
+            FROM rs_agents a LEFT JOIN web_conversations w ON w.session=a.session_id
+            LEFT JOIN conversations c ON c.id=w.cid WHERE a.session_id=?1", session) ?? return web_failure(call, "Cannot read conversation")
+        return web_result(call, result)
+    }
+    web_failure(call, "Unknown debug method")
+}
