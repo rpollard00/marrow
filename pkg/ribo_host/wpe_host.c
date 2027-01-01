@@ -1298,9 +1298,20 @@ bool bp_wpe_attach_target(BpWebView *wv, BpVkTarget *tgt, uint32_t ext_slot) {
     return true;
 }
 
+// Window activation is independent of keyboard focus, which overlays can withhold.
+void blood_host_webview_set_toplevel_active(uint64_t h, uint32_t active) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (!wv || !wv->wpe_toplevel) return;
+    WPEToplevelState state = wpe_toplevel_get_state(wv->wpe_toplevel);
+    if (active) state |= WPE_TOPLEVEL_STATE_ACTIVE;
+    else state &= ~WPE_TOPLEVEL_STATE_ACTIVE;
+    wpe_toplevel_state_changed(wv->wpe_toplevel, state);
+}
+
 void bp_wpe_detach_target(BpWebView *wv, BpVkTarget *tgt) {
     if (!wv) return;
     if (!tgt || wv->target == tgt) {
+        blood_host_webview_set_toplevel_active(wv->handle, false);
         wv->target = NULL;
         wv->ext_slot = 0;
     }

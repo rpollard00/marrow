@@ -382,6 +382,7 @@ bool bp_wl_clipboard_has(const char *format);
 void bp_wpe_clipboard_notify_external(void);
 void bp_wl_set_surrounding(BpVkTarget *target, const char *text, int32_t cursor, int32_t anchor);
 void bp_wpe_delete_surrounding(BpVkTarget *target, uint32_t before, uint32_t after);
+void blood_host_webview_set_toplevel_active(uint64_t h, uint32_t active);
 bool bp_wpe_attach_target(BpWebView *wv, BpVkTarget *tgt, uint32_t ext_slot);
 void bp_wpe_detach_target(BpWebView *wv, BpVkTarget *tgt);
 bool bp_wpe_composite_latest(BpWebView *wv, BpVkTarget *tgt, uint32_t ext_slot, uint32_t *out_flags);

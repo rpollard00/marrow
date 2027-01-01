@@ -53,6 +53,7 @@ struct BpWlWindow {
     struct wp_viewport *viewport;
     struct wp_fractional_scale_v1 *frac_scale;
     BpVkTarget *vk;
+    uint64_t webview_handle;
 
     uint32_t width_pt;
     uint32_t height_pt;
@@ -63,6 +64,8 @@ struct BpWlWindow {
     bool configured;
     bool maximized;
     bool fullscreen;
+    bool pending_activated;
+    bool activated;
     bool focused;
     uint32_t last_enter_serial;
     double pointer_x;
@@ -1137,6 +1140,10 @@ static void on_xdg_surface_configure(void *data, struct xdg_surface *xs, uint32_
     BpWlWindow *w = (BpWlWindow *)data;
     xdg_surface_ack_configure(xs, serial);
     w->configured = true;
+    if (w->activated != w->pending_activated) {
+        w->activated = w->pending_activated;
+        blood_host_webview_set_toplevel_active(w->webview_handle, w->activated);
+    }
     if (w->pending_w_pt > 0 && w->pending_h_pt > 0) {
         w->width_pt = w->pending_w_pt;
         w->height_pt = w->pending_h_pt;
@@ -1156,10 +1163,12 @@ static void on_tl_configure(void *data, struct xdg_toplevel *tl, int32_t width, 
     if (width > 0 && height > 0) { w->pending_w_pt = (uint32_t)width; w->pending_h_pt = (uint32_t)height; }
     w->maximized = false;
     w->fullscreen = false;
+    w->pending_activated = false;
     uint32_t *st;
     wl_array_for_each(st, states) {
         if (*st == XDG_TOPLEVEL_STATE_MAXIMIZED) w->maximized = true;
         if (*st == XDG_TOPLEVEL_STATE_FULLSCREEN) w->fullscreen = true;
+        if (*st == XDG_TOPLEVEL_STATE_ACTIVATED) w->pending_activated = true;
     }
 }
 static void on_tl_close(void *data, struct xdg_toplevel *tl) {
@@ -1767,7 +1776,10 @@ int32_t blood_host_window_attach_webview(uint64_t win_h, uint64_t wv_h, uint32_t
     BpWlWindow *win = bp_wl_get_win(win_h);
     if (!win || !win->vk) return 0;
     BpWebView *wv = wv_h ? bp_wpe_get_ptr(wv_h) : NULL;
-    return bp_vk_target_attach_webview(win->vk, wv, ext_slot, x, y, w, ht);
+    if (!bp_vk_target_attach_webview(win->vk, wv, ext_slot, x, y, w, ht)) return 0;
+    win->webview_handle = wv ? wv_h : 0;
+    if (wv) blood_host_webview_set_toplevel_active(wv_h, win->activated);
+    return 1;
 }
 
 BpVkTarget *bp_wl_window_vk_target(uint64_t h) {
