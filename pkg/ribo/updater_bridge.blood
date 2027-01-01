@@ -8,6 +8,7 @@ pub enum UpdateState {
     Available { manifest: marrow.update.ReleaseManifest }
     Downloading { version: str }
     ReadyToRestart { version: str, restart_bin: str }
+    Reminder { version: str, restart_bin: str, question: u64 }
     Failed { message: str }
 }
 
@@ -30,6 +31,11 @@ pub enum UpdateAction {
 pub enum UpdateWorkReq {
     Check { config: UpdateConfig }
     Apply { manifest: marrow.update.ReleaseManifest }
+    // The host forwards activation changes and acknowledges the question it
+    // answered. Restart goes through its usual quit/relaunch action.
+    Activation { active: bool }
+    Answered { question: u64, answer: marrow.update.ReminderAnswer }
+    Aborted
     Shutdown
 }
 
@@ -50,7 +56,7 @@ pub struct UpdatePillColors {
 pub fn UpdateState.is_visible(s: UpdateState) -> bool {
     match s {
         .Idle | .Checking => false
-        .Available { .. } | .Downloading { .. } | .ReadyToRestart { .. } | .Failed { .. } => true
+        .Available { .. } | .Downloading { .. } | .ReadyToRestart { .. } | .Reminder { .. } | .Failed { .. } => true
     }
 }
 
@@ -60,6 +66,7 @@ pub fn UpdateState.pill_label(s: UpdateState) -> str {
         .Available { manifest } => "Update · v${manifest.version}"
         .Downloading { version } => "Updating v$version..."
         .ReadyToRestart { .. } => "Restart to update"
+        .Reminder { .. } => "Restart to Update"
         .Failed { .. } => "Update failed"
     }
 }
@@ -95,7 +102,7 @@ pub fn update_pill_colors(s: UpdateState, dark: bool) -> UpdatePillColors {
                 }
             }
         }
-        .ReadyToRestart { .. } => {
+        .ReadyToRestart { .. } | .Reminder { .. } => {
             if dark {
                 UpdatePillColors {
                     bg: ui.Color.from_rgb(0xb83726u32, 1.0)
@@ -246,7 +253,7 @@ pub fn ribo_handle_update_pill_click(mut state: UpdateState) -> UpdateAction {
             state = .Downloading { version: manifest.version.clone() }
             .StartDownload { manifest }
         }
-        .ReadyToRestart { restart_bin, .. } => {
+        .ReadyToRestart { restart_bin, .. } | .Reminder { restart_bin, .. } => {
             .Restart { restart_bin }
         }
         .Failed { .. } => {
@@ -338,16 +345,63 @@ pub fn snapshot_update_env() -> Map<str, str> needs { std.sys.Env } {
         "MARROW_BIN_DIR",
     ]
     let out: Map<str, str> = Map.new()
-    for i in 0..8u64 {
-        let k = keys[i]
+    for k in keys {
         if std.sys.Env.var(k) is .Some(v) {
             out.insert(k.clone(), v)
         }
     }
+    // Preserve a non-UTF-8 pin as an invalid value, never an absent one.
+    if std.sys.Env.var_bytes("MARROW_UPDATE_PUBLIC_KEY") is .Some(raw) {
+        out.insert("MARROW_UPDATE_PUBLIC_KEY", (try raw.to_str()).ok() ?? "")
+    }
     out
 }
 
-/// Background worker loop for non-blocking update check and download/verify operations.
+priv fn update_now_ms() -> u64 needs { std.sys.Clock } {
+    std.num.max(0i64, std.sys.Clock.wall().ns / 1_000_000).to_u64()
+}
+
+priv struct UpdateWorker {
+    priv machine: marrow.update.UpdateMachine = marrow.update.UpdateMachine.new()
+    priv config: Option<UpdateConfig> = .None
+    priv active: bool = false
+}
+
+priv fn UpdateWorker.wait_ms(worker: UpdateWorker, now_ms: u64) -> Option<u64> {
+    if worker.machine.state is .Ready { remind_at_ms, question, .. } {
+        if !worker.active || question.is_some() { return .None }
+        return .Some(std.num.max(remind_at_ms, now_ms) - now_ms)
+    }
+    if worker.config.is_none() { return .None }
+    worker.machine.check_delay_ms(now_ms)
+}
+
+priv fn UpdateWorker.ready_state(worker: UpdateWorker) -> UpdateState {
+    let .Ready { version, restart_bin, .. } = worker.machine.state else { return .Idle }
+    if worker.machine.visible_question(worker.active) is .Some(question) {
+        return .Reminder { version: version.clone(), restart_bin: restart_bin.clone(), question }
+    }
+    .ReadyToRestart { version: version.clone(), restart_bin: restart_bin.clone() }
+}
+
+priv fn UpdateWorker.check(mut worker: UpdateWorker, config: UpdateConfig, now_ms: u64) -> UpdateState
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, http.Tls, http.HostLookup }
+{
+    if !should_check_updates_on_startup(config) { return .Idle }
+    if worker.config.is_none() {
+        let url = marrow.update.resolve_manifest_url(config.channel, config.manifest_url)
+        worker.machine = marrow.update.UpdateMachine.start(config.channel, url)
+        worker.config = .Some(config.clone())
+        if worker.machine.check_delay_ms(now_ms) != .Some(0) { return .Idle }
+    }
+    if worker.machine.state != .NoUpdate { return .Idle }
+    worker.machine.record_check(now_ms)
+    ribo_check_update_once(config)
+}
+
+/// The channel timeout is interruptible by apply and shutdown. A ready release
+/// suspends checks until withdrawn. While inactive, wait for activation instead
+/// of polling an expired reminder.
 pub fn ribo_update_worker_loop(
     env_snapshot: Map<str, str>,
     req_ch: std.sync.Channel<UpdateWorkReq>,
@@ -365,24 +419,90 @@ pub fn ribo_update_worker_loop(
     }
 {
     provide { SnapshotEnv(env_snapshot) } {
+        let worker = UpdateWorker {}
         loop {
-            let req = match try req_ch.recv() {
-                .Ok(r) => r
-                .Err(_) => break
+            let req = if worker.wait_ms(update_now_ms()) is .Some(ms) {
+                match req_ch.recv_timeout(ms * 1_000_000) {
+                    .Ok(r) => r
+                    .Err(.Closed) => break
+                    .Err(.Timeout) => {
+                        if worker.machine.state is .Ready { .. } {
+                            UpdateWorkReq.Activation { active: worker.active }
+                        } else {
+                            let .Some(config) = worker.config else { continue }
+                            UpdateWorkReq.Check { config: config.clone() }
+                        }
+                    }
+                }
+            } else {
+                (try req_ch.recv()).ok() ?? break
             }
-            match req {
+            let now_ms = update_now_ms()
+            let done: UpdateWorkDone = match req {
                 .Shutdown => break
-                .Check { config } => {
-                    let st = ribo_check_update_once(config)
-                    let _ = done_ch.try_send(.Checked { state: st })
-                    marrow.ribo_host.HostWake.wake()
-                }
+                .Check { config } => .Checked { state: worker.check(config, now_ms) }
                 .Apply { manifest } => {
-                    let st = ribo_apply_update_once(manifest)
-                    let _ = done_ch.try_send(.Applied { state: st })
-                    marrow.ribo_host.HostWake.wake()
+                    let state = ribo_apply_update_once(manifest)
+                    if state is .ReadyToRestart { version, restart_bin } {
+                        let _ = worker.machine.take(.Downloaded {
+                            version: version.clone(), restart_bin: restart_bin.clone()
+                        }, update_now_ms())
+                        .Applied { state: worker.ready_state() }
+                    } else {
+                        let _ = worker.machine.take(.Aborted, update_now_ms())
+                        .Applied { state }
+                    }
+                }
+                .Activation { active } => {
+                    let before = worker.machine.visible_question(worker.active)
+                    worker.active = active
+                    let _ = worker.machine.take(.Tick { active }, now_ms)
+                    if worker.machine.visible_question(active) == before { continue }
+                    .Applied { state: worker.ready_state() }
+                }
+                .Answered { question, answer } => {
+                    if worker.machine.take(.Answered { question, answer }, now_ms).is_empty() { continue }
+                    .Applied { state: worker.ready_state() }
+                }
+                .Aborted => {
+                    if worker.machine.take(.Aborted, now_ms).is_empty() { continue }
+                    .Applied { state: .Idle }
                 }
             }
+            let _ = done_ch.try_send(move done)
+            marrow.ribo_host.HostWake.wake()
         }
     }
+}
+
+test "updater bridge preserves the pin and exposes a due question only while active" {
+    let vars: Map<str, str> = Map.new()
+    vars.insert("MARROW_UPDATE_PUBLIC_KEY", "invalid")
+    provide { SnapshotEnv(vars) } {
+        let env = snapshot_update_env()
+        provide { SnapshotEnv(env) } { assert (try marrow.update.update_public_key()).is_err() }
+    }
+    let worker = UpdateWorker {}
+    assert worker.wait_ms(0).is_none()
+    worker.config = .Some(UpdateConfig {})
+    worker.machine.last_check_ms = .Some(5)
+    assert worker.wait_ms(6) == .Some(14_399_999)
+    assert worker.machine.take(.Downloaded { version: "2", restart_bin: "/bin/ribo" }, 10).len() == 1
+    let due = 604_800_010u64
+    assert worker.wait_ms(due).is_none()
+    worker.active = true
+    assert worker.wait_ms(due - 1) == .Some(1)
+    assert worker.wait_ms(due) == .Some(0)
+    assert worker.machine.take(.Tick { active: worker.active }, due) == [.Ask { question: 1 }]
+    let shown = worker.ready_state()
+    assert shown is .Reminder { question: 1, .. }
+    assert worker.wait_ms(due).is_none()
+    assert ribo_handle_update_pill_click(mut shown) == .Restart { restart_bin: "/bin/ribo" }
+    worker.active = false
+    assert worker.ready_state() is .ReadyToRestart { .. }
+    worker.active = true
+    assert worker.ready_state() == shown
+    assert worker.machine.take(.Answered { question: 1, answer: .Later }, due + 1).len() == 1
+    assert worker.wait_ms(due + 1) == .Some(604_800_000)
+    assert worker.ready_state() is .ReadyToRestart { .. }
 }
