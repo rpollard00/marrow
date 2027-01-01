@@ -199,7 +199,7 @@ sh "$ROOT/scripts/install.sh" --appimage
 
 [ -x "${AI_APPS}/Ribo.AppImage" ]
 [ -f "${AI_SHARE}/applications/ribo.desktop" ]
-grep -q "Exec=${AI_APPS}/Ribo.AppImage %U" "${AI_SHARE}/applications/ribo.desktop"
+grep -q "Exec=\"${AI_APPS}/Ribo.AppImage\" %U" "${AI_SHARE}/applications/ribo.desktop"
 [ "$("${AI_BIN}/ribo" --flag)" = "ribo-appimage 0.2.0 --flag" ]
 [ "$("${AI_BIN}/mito" --flag)" = "mito-appimage 0.2.0 --flag" ]
 [ "$("${AI_BIN}/ribod" --flag)" = "ribod-appimage 0.2.0 --flag" ]
