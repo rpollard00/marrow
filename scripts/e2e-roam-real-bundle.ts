@@ -99,12 +99,14 @@ const signIns: Contract = ["pi.sign-in.mine", 1, "cdbbfa5fdff15ae8"];
 const credentials: Contract = ["pi.auth.credential-sign-in", 1, "73a4c450dd73b4a3"];
 const openai: Contract = ["pi.providers.openai", 2, "7ba511a07f47d735"];
 const conversation: Contract = ["pi.sessions.agent-conversation", 1, "a8c118a26774e39b"];
+const htmlWidget: Contract = ["pi.html-widgets.widget", 1, "3ee853fe939ce839"];
+const shownThings: Contract = ["pi.harness.shown-things", 1, "5cc5a91055a0056d"];
 
 // Wire v6 framing, as in e2e-ribo-chord.ts. The only routed hold here uses
 // AgentConversation.hostAddress and its session address from the pinned bundle.
 const wire = {
   hello: 0, hold: 1, release: 2, call: 3, bound: 5, state: 6, failed: 7,
-  result: 8, error: 9, retry: 11, ack: 13, ping: 15, pong: 16,
+  result: 8, error: 9, retry: 11, ack: 13, ping: 15, pong: 16, event: 18,
 };
 
 function uint(value: number): Buffer {
@@ -180,10 +182,24 @@ class Chord {
   private frames: Reader[] = [];
   private received = Promise.withResolvers<void>();
   private closed?: string;
+  readonly eventLog: { hold: number; member: number; at: number; value: unknown }[] = [];
 
   private constructor(private readonly socket: { send(bytes: Buffer): void; close(code: number): void }) {}
 
   private receive(bytes: Buffer) {
+    const peek = new Reader(bytes);
+    if (bytes.length > 0 && peek.uint() === wire.event) {
+      const count = peek.uint();
+      for (let index = 0; index < count; index++) {
+        this.eventLog.push({
+          hold: peek.uint(),
+          member: peek.uint(),
+          at: peek.uint(),
+          value: peek.json(),
+        });
+      }
+      return;
+    }
     this.frames.push(new Reader(bytes));
     this.received.resolve();
     this.received = Promise.withResolvers<void>();
@@ -401,6 +417,8 @@ type InspectorMessage = {
   error?: { message: string };
 };
 
+type ExecutionContext = { id: number; origin?: string; type?: string; name?: string; frameId?: string; auxData?: { isDefault?: boolean; frameId?: string } };
+
 class WebView {
   private readonly attached = Promise.withResolvers<void>();
   private readonly pending = new Map<number, (reply: InspectorMessage) => void>();
@@ -411,6 +429,7 @@ class WebView {
   private buffered = Buffer.alloc(0);
   private fault?: Error;
   readonly events: InspectorMessage[] = [];
+  readonly contexts = new Map<number, ExecutionContext>();
 
   constructor(port: number, origin: string) {
     this.socket = createConnection({ port, host: "127.0.0.1" });
@@ -460,6 +479,14 @@ class WebView {
     } else if (message.id !== undefined) {
       this.pending.get(message.id)?.(message);
     } else {
+      if (message.method === "Runtime.executionContextCreated" && message.params?.context) {
+        const ctx = message.params.context as ExecutionContext;
+        this.contexts.set(ctx.id, ctx);
+      } else if (message.method === "Runtime.executionContextDestroyed" && typeof message.params?.executionContextId === "number") {
+        this.contexts.delete(message.params.executionContextId);
+      } else if (message.method === "Runtime.executionContextsCleared") {
+        this.contexts.clear();
+      }
       this.events.push(message);
     }
   }
@@ -491,6 +518,14 @@ class WebView {
   async evaluate<T>(expression: string, emulateUserGesture = false): Promise<T> {
     const reply = await this.command("Runtime.evaluate", { expression, returnByValue: true, emulateUserGesture });
     ok(!reply.wasThrown, `WPE evaluation threw: ${reply.result?.description}`);
+    return reply.result.value as T;
+  }
+
+  async evaluateInContext<T>(contextId: number, expression: string, emulateUserGesture = false): Promise<T> {
+    const reply = await this.command("Runtime.evaluate", {
+      contextId, expression, returnByValue: true, emulateUserGesture,
+    });
+    ok(!reply.wasThrown, `WPE context ${contextId} evaluation threw: ${reply.result?.description}`);
     return reply.result.value as T;
   }
 
@@ -734,13 +769,56 @@ function consoleMessages(view: WebView, from: number): string[] {
     ? [String(event.params?.message?.text ?? "")] : []);
 }
 
+const keithWidgetHtml = `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 12px; font-family: sans-serif; background: #fff; color: #111; }
+  button { display: block; width: 100%; height: 48px; margin-bottom: 10px; font-size: 16px; }
+  #count { font-size: 20px; font-weight: bold; margin-bottom: 10px; }
+</style>
+</head>
+<body>
+  <div id="title">Keith Widget Live</div>
+  <div id="count">Count: 0</div>
+  <button id="add" type="button">Add</button>
+  <button id="send" type="button">Send</button>
+  <script>
+    const countEl = document.getElementById("count");
+    let current = 0;
+    pi.state.watch((state) => {
+      current = state && typeof state.count === "number" ? state.count : 0;
+      countEl.textContent = "Count: " + current;
+    });
+    document.getElementById("add").addEventListener("click", () => {
+      pi.state.change((draft) => {
+        draft.count = (typeof draft.count === "number" ? draft.count : 0) + 1;
+      });
+    });
+    document.getElementById("send").addEventListener("click", () => {
+      pi.send({ action: "report", count: current });
+    });
+  </script>
+</body>
+</html>`;
+
 function localServices() {
   const exchanges: URLSearchParams[] = [];
   const prompts: string[] = [];
   const answer = "The local model answered the Roam smoke test.";
-  const responses: { model: string; input: { type?: string; role?: string; content?: { type: string; image_url?: string }[] }[] }[] = [];
+  const responses: {
+    model: string;
+    tools?: { type?: string; name?: string; description?: string; parameters?: Record<string, unknown> }[];
+    input: {
+      type?: string; role?: string; call_id?: string; name?: string; arguments?: string; output?: unknown;
+      content?: { type: string; image_url?: string }[];
+    }[];
+  }[] = [];
   const refreshes: string[] = [];
   const finishHeldTurn = Promise.withResolvers<void>();
+  const finishWidgetTurn = Promise.withResolvers<void>();
+  let createdWidgetId = "";
   const heldText = "The local provider is holding this turn open.";
   const responsesAnswer = "The local Responses turn finished.";
   const catalog = [
@@ -869,6 +947,50 @@ function localServices() {
             { headers: sseHeaders },
           );
         }
+        if (latest?.includes("Roam Keith live widget")) {
+          const toolOutputs = body.input.filter(item => item.type === "function_call_output");
+          if (toolOutputs.length === 0) {
+            return new Response(
+              sse({ type: "response.created", response: { id: "roam-keith-1" } })
+              + toolCallSse("fc_keith_make", "call_keith_make", "pi__html_widgets__widget__make", {
+                name: "Keith Counter",
+                html: keithWidgetHtml,
+              }, 0)
+              + sse(complete),
+              { headers: sseHeaders },
+            );
+          }
+          if (toolOutputs.length === 1) {
+            const rawOutput = toolOutputs[0].output;
+            const text = typeof rawOutput === "string" ? rawOutput : JSON.stringify(rawOutput);
+            const matchId = text.match(/"widget"\s*:\s*"([^"]+)"/);
+            if (matchId) createdWidgetId = matchId[1];
+            return new Response(
+              sse({ type: "response.created", response: { id: "roam-keith-2" } })
+              + toolCallSse("fc_keith_open", "call_keith_open", "pi__things__workspace__open", {
+                thing: createdWidgetId,
+              }, 0)
+              + sse(complete),
+              { headers: sseHeaders },
+            );
+          }
+          return new Response(new ReadableStream<Uint8Array>({
+            async start(controller) {
+              controller.enqueue(Buffer.from(sse({ type: "response.created", response: { id: "roam-keith-3" } })));
+              await finishWidgetTurn.promise;
+              controller.enqueue(Buffer.from(sse(delta("KEITH_WIDGET_OPENED")) + sse(complete)));
+              controller.close();
+            },
+          }), { headers: sseHeaders });
+        }
+        if (latest?.includes("<widget-send ")) {
+          return new Response(
+            sse({ type: "response.created", response: { id: "roam-widget-send-ack" } })
+            + sse(delta("WIDGET_SEND_ACK"))
+            + sse(complete),
+            { headers: sseHeaders },
+          );
+        }
         return new Response(sse(delta(responsesAnswer)) + sse(complete), { headers: sseHeaders });
       }
       if (request.method === "POST" && path === "/token") {
@@ -892,7 +1014,11 @@ function localServices() {
       return new Response("Unexpected mock request", { status: 404 });
     },
   });
-  return { server, exchanges, prompts, answer, responses, refreshes, finishHeldTurn, heldText, responsesAnswer };
+  return {
+    server, exchanges, prompts, answer, responses, refreshes,
+    finishHeldTurn, finishWidgetTurn, getCreatedWidgetId: () => createdWidgetId,
+    heldText, responsesAnswer,
+  };
 }
 
 async function connectable(port: number): Promise<true | undefined> {
@@ -1006,6 +1132,7 @@ async function main() {
     page = new WebView(inspectorPort, origin);
     await page.command("Console.enable");
     await page.command("Network.enable");
+    await page.command("Runtime.enable");
     let passed = 0;
     let failed = 0;
     const view = page;
@@ -2103,6 +2230,330 @@ async function main() {
       await visibleText(view, '[data-chrome-plugins-check=""]', "Checked ");
       await sawContract(from, "pi.control.plugins");
       await noUiErrors(from, settingsError);
+    });
+
+    const findWidgetFrameContext = async (needle: string) => {
+      const checked: string[] = [];
+      return view.until(`sandboxed widget iframe context containing ${JSON.stringify(needle)}`, async () => {
+        // Also inspect WebKit's Page resource tree in case a child frame was created without an executionContextCreated origin field.
+        let childFrames: string[] = [];
+        try {
+          const tree = await view.command("Page.getResourceTree");
+          const kids = (tree.frameTree as { childFrames?: { frame?: { id?: string; url?: string } }[] } | undefined)?.childFrames ?? [];
+          childFrames = kids.map(k => `${k.frame?.id}:${k.frame?.url ?? ""}`);
+        } catch {
+          // Ignore if Page.getResourceTree is unavailable.
+        }
+        for (const ctx of [...view.contexts.values()].reverse()) {
+          if (ctx.type === "internal") continue;
+          try {
+            const reply = await view.command("Runtime.evaluate", {
+              contextId: ctx.id,
+              expression: `({ origin: self.origin, text: document.body?.innerText ?? "", ready: document.readyState })`,
+              returnByValue: true,
+            });
+            const value = reply.result?.value as { origin?: string; text?: string; ready?: string } | undefined;
+            if (!reply.wasThrown && value?.origin === "null" && value.text?.includes(needle)) {
+              return { contextId: ctx.id, origin: value.origin, text: value.text };
+            }
+            const tag = `${ctx.id}(frame=${ctx.frameId ?? "?"},orig=${value?.origin ?? "?"},len=${value?.text?.length ?? 0})`;
+            if (!checked.includes(tag) && checked.length < 16) checked.push(tag);
+          } catch (error) {
+            const tag = `${ctx.id}:err=${String(error).slice(0, 80)}`;
+            if (!checked.includes(tag) && checked.length < 16) checked.push(tag);
+          }
+        }
+        if (childFrames.length > 0 && checked.length < 16) {
+          const frameInfo = `frames=[${childFrames.join(",")}]`;
+          if (!checked.includes(frameInfo)) checked.push(frameInfo);
+        }
+        return undefined;
+      }).catch(async error => {
+        const frameNet = view.events.filter(ev =>
+          (ev.method === "Network.responseReceived" || ev.method === "Network.loadingFailed")
+          && JSON.stringify(ev.params ?? {}).includes("pi.html-widgets")).map(ev => JSON.stringify(ev));
+        const consoleErrs = view.events.filter(ev => ev.method === "Console.messageAdded")
+          .slice(-10).map(ev => JSON.stringify(ev.params?.message ?? {}));
+        throw new Error(`${error}\n  contexts=[${checked.join("; ")}]\n  allCtx=${JSON.stringify([...view.contexts.values()])}\n  frameNet=${JSON.stringify(frameNet.slice(-6))}\n  console=${JSON.stringify(consoleErrs)}`);
+      });
+    };
+
+    const clickInWidgetFrame = async (contextId: number, innerSelector: string) => {
+      const frameBox = await view.evaluate<{ left: number; top: number; innerHeight: number }>(
+        `(() => {
+          const r = document.querySelector("iframe[data-html-widgets-frame]")?.getBoundingClientRect();
+          if (!r || r.width === 0 || r.height === 0) throw new Error("Widget iframe not visible");
+          return { left: r.left, top: r.top, innerHeight };
+        })()`,
+      );
+      const innerBox = await view.evaluateInContext<{ x: number; y: number }>(
+        contextId,
+        `(() => {
+          const el = document.querySelector(${JSON.stringify(innerSelector)});
+          if (!el) throw new Error("Missing element inside widget iframe: " + ${JSON.stringify(innerSelector)});
+          el.scrollIntoView({ block: "center" });
+          const r = el.getBoundingClientRect();
+          return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+        })()`,
+      );
+      const screenX = Math.round(frameBox.left + innerBox.x);
+      const screenY = Math.round(frameBox.top + innerBox.y + 720 - frameBox.innerHeight);
+      await ui.screenClick(screenX, screenY);
+    };
+
+    let keithSession = "";
+    let keithWidgetId = "";
+
+    await scenario("Keith live agent widget creation and split-pane open via ShownThings", async () => {
+      const session = await responsesSession("Roam Keith live widget");
+      keithSession = session;
+      const fromEvents = view.events.length;
+      const fromResponses = services.responses.length;
+      const chord = await ownerPeer();
+      const shownHold = await chord.hold(shownThings, { session }, "session", { session });
+      const eventStart = chord.eventLog.length;
+      try {
+        await typeAndSend("Roam Keith live widget");
+        const firstRequest = await waitFor("POST /v1/responses for Keith widget", () => services.responses[fromResponses]);
+        const toolNames = (firstRequest.tools ?? []).map(tool => tool.name);
+        ok(toolNames.includes("pi__html_widgets__widget__make"),
+          `Model request missing pi__html_widgets__widget__make; tools=${JSON.stringify(toolNames)}`);
+        ok(toolNames.includes("pi__things__workspace__open"),
+          `Model request missing pi__things__workspace__open; tools=${JSON.stringify(toolNames)}`);
+        const makeTool = firstRequest.tools!.find(tool => tool.name === "pi__html_widgets__widget__make");
+        const openTool = firstRequest.tools!.find(tool => tool.name === "pi__things__workspace__open");
+        const makeReq = (makeTool?.parameters as { required?: string[] } | undefined)?.required ?? [];
+        const openReq = (openTool?.parameters as { required?: string[] } | undefined)?.required ?? [];
+        ok(makeReq.includes("name") && makeReq.includes("html"), `Unexpected make required fields: ${JSON.stringify(makeReq)}`);
+        ok(openReq.includes("thing"), `Unexpected open required fields: ${JSON.stringify(openReq)}`);
+
+        await waitFor("open tool round POST /v1/responses", () => services.responses[fromResponses + 1]);
+        await waitFor("held final round POST /v1/responses", () => services.responses[fromResponses + 2]);
+        const widgetId = services.getCreatedWidgetId();
+        ok(widgetId.length > 0, "Expected created widget ID from make tool output");
+        keithWidgetId = widgetId;
+
+        // While the final answer is STILL HELD, WPE must open the split pane from the live ShownThings event.
+        await shown("[data-html-widgets-view] iframe[data-html-widgets-frame]");
+        const shownEvent = await waitFor("Wire v6 ShownThings slot 0 event", () =>
+          chord.eventLog.slice(eventStart).find(ev =>
+            ev.hold === shownHold.id && ev.member === 0 && (ev.value as { thing?: string } | undefined)?.thing === widgetId));
+        deepStrictEqual(shownEvent.value, { thing: widgetId });
+
+        const layout = await view.evaluate<{
+          transcriptVisible: boolean;
+          iframeVisible: boolean;
+          txRight: number;
+          fxLeft: number;
+          src: string;
+          sandbox: string;
+          referrerPolicy: string;
+        }>(`(() => {
+          const tx = document.querySelector(${JSON.stringify(transcript)});
+          const frame = document.querySelector("iframe[data-html-widgets-frame]");
+          const tr = tx?.getBoundingClientRect();
+          const fr = frame?.getBoundingClientRect();
+          return {
+            transcriptVisible: !!tr && tr.width > 0 && tr.height > 0,
+            iframeVisible: !!fr && fr.width > 0 && fr.height > 0,
+            txRight: tr?.right ?? 0,
+            fxLeft: fr?.left ?? 0,
+            src: frame?.getAttribute("src") ?? "",
+            sandbox: frame?.getAttribute("sandbox") ?? "",
+            referrerPolicy: frame?.getAttribute("referrerpolicy") ?? "",
+          };
+        })()`);
+        equal(layout.transcriptVisible, true, "Transcript must remain visible alongside widget split pane");
+        equal(layout.iframeVisible, true, "Widget iframe must be visible in split pane");
+        ok(layout.txRight <= layout.fxLeft + 12,
+          `Expected side-by-side split pane layout (transcript right=${layout.txRight}, iframe left=${layout.fxLeft})`);
+        match(layout.src, /^\/x\/pi\.html-widgets\/frame\/[^/]+\/[^/]+\/1\?pi-roam-token=[A-Za-z0-9_-]{43}$/);
+        ok(layout.sandbox.includes("allow-scripts") && layout.sandbox.includes("allow-modals"),
+          `Expected sandbox allow-scripts allow-modals, got ${JSON.stringify(layout.sandbox)}`);
+        ok(!layout.sandbox.includes("allow-same-origin"),
+          `Widget iframe must not have allow-same-origin, got ${JSON.stringify(layout.sandbox)}`);
+        equal(layout.referrerPolicy, "no-referrer");
+
+        const frameCtx = await findWidgetFrameContext("Keith Widget Live");
+        equal(frameCtx.origin, "null");
+        ok(frameCtx.text.includes("Count: 0"), `Expected initial Count: 0 in iframe, got ${JSON.stringify(frameCtx.text)}`);
+      } finally {
+        services.finishWidgetTurn.resolve();
+        chord.release(shownHold);
+      }
+
+      await visibleText(view, transcript, "KEITH_WIDGET_OPENED");
+      const errors = view.events.slice(fromEvents).flatMap(event => {
+        if (event.method !== "Console.messageAdded") return [];
+        const message = event.params?.message;
+        return message?.level === "error" && message.source !== "network" ? [String(message.text ?? "")] : [];
+      });
+      deepStrictEqual(errors, [], "Browser console errors during Keith widget creation");
+      await noUiErrors(fromEvents, /unsupported_contract|No greeted upstream/i);
+    });
+
+    await scenario("Live widget pi.state persists across reload and pi.send triggers follow-up turn", async () => {
+      ok(keithSession && keithWidgetId, "Expected Keith widget from previous scenario");
+      const chord = await ownerPeer();
+      const frameCtx = await findWidgetFrameContext("Keith Widget Live");
+      await clickInWidgetFrame(frameCtx.contextId, "#add");
+      await findWidgetFrameContext("Count: 1");
+      await clickInWidgetFrame(frameCtx.contextId, "#add");
+      await findWidgetFrameContext("Count: 2");
+
+      const readWidgetState = async () => {
+        const held = await chord.hold(htmlWidget, { workspace: keithSession, thing: keithWidgetId });
+        chord.release(held);
+        for (const value of held.members.values()) {
+          if (value && typeof value === "object" && "revision" in value && "value" in value) {
+            return value as { value: Record<string, unknown>; revision: number };
+          }
+        }
+        throw new Error(`Missing widgetState in hold snapshot: ${JSON.stringify([...held.members.entries()])}`);
+      };
+      const beforeReload = await waitFor("Wire widgetState count=2 revision=2", async () => {
+        const st = await readWidgetState();
+        return st.value.count === 2 && st.revision === 2 ? st : undefined;
+      });
+      deepStrictEqual(beforeReload, { value: { count: 2 }, revision: 2 });
+
+      await reload(sessionComposer(keithSession));
+      const afterReload = await readWidgetState();
+      deepStrictEqual(afterReload, { value: { count: 2 }, revision: 2 });
+
+      if (!await view.visible("[data-html-widgets-view]")) {
+        await ui.click("[data-coding-add]");
+        await shown("[data-coding-add-menu]");
+        const itemSelector = `[data-coding-add-thing="${keithWidgetId}"]`;
+        if (await view.visible(itemSelector)) {
+          await ui.click(itemSelector);
+        } else {
+          // If the widget is already listed as an open tab header, click its tab; otherwise fail with menu DOM.
+          const openTab = await view.evaluate<boolean>(`(() => {
+            const tab = [...document.querySelectorAll("button, [role=tab]")].find(el =>
+              el.getClientRects().length && el.textContent?.trim() === "Keith Counter"
+              && !el.closest("[data-coding-add-menu]"));
+            if (!tab) return false;
+            tab.click();
+            return true;
+          })()`, true);
+          if (!openTab) {
+            const menuHtml = await view.evaluate<string>(
+              `document.querySelector("[data-coding-add-menu]")?.innerHTML ?? "<no menu>"`);
+            throw new Error(`Widget ${keithWidgetId} missing from add menu and open tabs: ${menuHtml}`);
+          }
+          if (await view.visible("[data-coding-add-menu]")) await ui.key("Escape");
+        }
+      }
+      await shown("[data-html-widgets-view] iframe[data-html-widgets-frame]");
+      const reloadedCtx = await findWidgetFrameContext("Count: 2");
+      equal(reloadedCtx.origin, "null");
+
+      const beforeSend = services.responses.length;
+      await clickInWidgetFrame(reloadedCtx.contextId, "#send");
+      await shown("[data-html-widgets-send]");
+      await visibleText(view, "[data-html-widgets-send]", "Keith Counter");
+      const sendReq = await waitFor("follow-up POST /v1/responses for <widget-send>", () =>
+        services.responses.slice(beforeSend).find(req =>
+          JSON.stringify(req.input.findLast(item => item.role === "user")).includes("<widget-send ")));
+      const userText = JSON.stringify(sendReq.input.findLast(item => item.role === "user"));
+      ok(userText.includes(`widget=\\"${keithWidgetId}\\"`) || userText.includes(`widget="${keithWidgetId}"`),
+        `Expected widget id in <widget-send> prompt, got ${userText}`);
+      ok(userText.includes("count") && userText.includes("2"), `Expected JSON count=2 in <widget-send> prompt, got ${userText}`);
+      await visibleText(view, transcript, "WIDGET_SEND_ACK");
+    });
+
+    await scenario("Human + New -> Widget opens live sandboxed iframe", async () => {
+      const fromEvents = view.events.length;
+      const session = await makeSession("Roam human widget make");
+      await go(sessionPath(session));
+      await shown(sessionComposer(session));
+      await ui.click("[data-coding-add]");
+      await shown("[data-coding-add-menu]");
+      await ui.click("[data-coding-add-new]");
+      await ui.click('[data-things-make="pi.html-widgets.widget"]');
+      await shown("[data-html-widgets-make] textarea");
+      await ui.click("[data-things-make-name-open]");
+      const nameInput = "[data-things-make-name]";
+      await shown(nameInput);
+      await ui.shortcut("ctrl", "a");
+      await ui.key("BackSpace");
+      await ui.type("Manual Smoke Widget");
+      await ui.key("Return");
+      const manualHtml = "<!doctype html><html><head><meta charset=\"utf-8\"></head><body><h1 id=\"manual\">Manual Widget Rendered</h1></body></html>";
+      const htmlArea = "[data-html-widgets-make] textarea";
+      await ui.click(htmlArea);
+      await view.until("widget HTML textarea focused", async () =>
+        await view.evaluate<boolean>(`document.activeElement?.matches(${JSON.stringify(htmlArea)}) === true`)
+          ? true : undefined);
+      await ui.paste("text/plain", Buffer.from(manualHtml));
+      await view.until("HTML body entered into widget textarea", async () =>
+        await view.evaluate<boolean>(
+          `document.querySelector(${JSON.stringify(htmlArea)})?.value.includes("Manual Widget Rendered") === true`)
+          ? true : undefined).catch(async error => {
+        const diag = await view.evaluate<{ active: string; value: string; hasFocus: boolean }>(
+          `({ active: document.activeElement?.tagName + ":" + (document.activeElement?.className ?? ""), value: document.querySelector(${JSON.stringify(htmlArea)})?.value ?? "<none>", hasFocus: document.hasFocus() })`);
+        throw new Error(`${error}\n  textareaDiag=${JSON.stringify(diag)}`);
+      });
+      await ui.click("[data-things-make-go]");
+      await shown("[data-html-widgets-view] iframe[data-html-widgets-frame]");
+      const src = await attr("iframe[data-html-widgets-frame]", "src");
+      match(src ?? "", /^\/x\/pi\.html-widgets\/frame\/[^/]+\/[^/]+\/1\?pi-roam-token=[A-Za-z0-9_-]{43}$/);
+      const ctx = await findWidgetFrameContext("Manual Widget Rendered");
+      equal(ctx.origin, "null");
+      await noUiErrors(fromEvents, /unsupported_contract|No greeted upstream/i);
+    });
+
+    await scenario("Desktop shell zoom and find-in-page shortcuts keep focus without GLib criticals", async () => {
+      const session = await makeSession("Roam shell zoom and find");
+      await go(sessionPath(session));
+      await shown(sessionComposer(session));
+      const stderrStart = desktop.stderr.length;
+      const metrics = () => view.evaluate<{ innerWidth: number; dpr: number }>(
+        "({ innerWidth: window.innerWidth, dpr: window.devicePixelRatio })");
+      const base = await metrics();
+      const baseShot = await ui.screenshot("shell-zoom-base.ppm", "0,48 1280x672");
+      await ui.shortcut("ctrl", "equal");
+      await ui.shortcut("ctrl", "equal");
+      const zoomed = await view.until("Ctrl+= zooms the WPE page", async () => {
+        const cur = await metrics();
+        if (cur.innerWidth !== base.innerWidth || cur.dpr !== base.dpr) return { cur, changed: "metrics" };
+        const shot = await ui.screenshot("shell-zoom-in.ppm", "0,48 1280x672");
+        if (!shot.equals(baseShot)) return { cur, changed: "pixels" };
+      });
+      ok(zoomed, "Expected Ctrl+= to zoom WPE viewport");
+      await ui.shortcut("ctrl", "0");
+      await view.until("Ctrl+0 resets WPE zoom", async () => {
+        const cur = await metrics();
+        return cur.innerWidth === base.innerWidth && cur.dpr === base.dpr ? true : undefined;
+      });
+
+      await ui.click(field);
+      const findRegion = "890,48 390x64";
+      const beforeFind = await ui.screenshot("shell-find-before.ppm", findRegion);
+      await ui.shortcut("ctrl", "f");
+      const openedFind = await view.until("native find bar opens on Ctrl+F", async () => {
+        const shot = await ui.screenshot("shell-find-open.ppm", findRegion);
+        return !shot.equals(beforeFind) ? shot : undefined;
+      });
+      await ui.type("Roam");
+      await view.until("native find bar accepts query text", async () => {
+        const shot = await ui.screenshot("shell-find-typed.ppm", findRegion);
+        return !shot.equals(openedFind) ? true : undefined;
+      });
+      await ui.key("Escape");
+      await view.until("Escape closes native find bar", async () => {
+        const shot = await ui.screenshot("shell-find-closed.ppm", findRegion);
+        return shot.equals(beforeFind) ? true : undefined;
+      });
+      // Focus must return to WPE without clicking the composer again.
+      await ui.type("AFTER_ESC");
+      await visibleText(view, field, "AFTER_ESC");
+
+      desktop.assertAlive();
+      const addedStderr = desktop.stderr.slice(stderrStart);
+      ok(!/(?:GLib|GObject|WebKit|Gtk)-CRITICAL|CRITICAL\s*\*\*/i.test(addedStderr),
+        `Unexpected GLib/WebKit criticals:\n${addedStderr}`);
     });
 
     await scenario("Native Pi switcher Stop shows Start and reconnects to the shipping bundle", async () => {
