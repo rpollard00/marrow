@@ -6532,5 +6532,179 @@ await cliScenario("[case-21795] Batch 13 reload replaces an idle extension and f
   });
 });
 
+await cliScenario("v0139.rpc.extension-ui-request-response-roundtrip", async (fixture) => {
+  const resultsFile = join(fixture.root, "ext-ui-results.json");
+  extend(fixture, `
+    import { writeFileSync } from "node:fs";
+    export default (pi) => {
+      pi.registerCommand("ui-dialog-test", {
+        description: "Test bidirectional RPC extension UI dialogs",
+        async handler(_args, ctx) {
+          const confirmed = await ctx.ui.confirm("Confirm Action", "Proceed with probe?");
+          const selected = await ctx.ui.select("Pick Option", ["alpha", "beta", "gamma"]);
+          const typed = await ctx.ui.input("Enter Value", "default-hint");
+          writeFileSync(${JSON.stringify(resultsFile)}, JSON.stringify({ confirmed, selected, typed }));
+          ctx.ui.notify("DIALOG_PROBE_DONE", "info");
+        },
+      });
+    };
+  `);
+  await withExtensionRpc(fixture, async (rpc) => {
+    const promptReqId = "ui-cmd-1";
+    rpc.write(JSON.stringify({ id: promptReqId, type: "prompt", message: "/ui-dialog-test" }) + "\n");
+
+    const confirmReq = await rpc.waitFor(
+      (f) => f.type === "extension_ui_request" && f.method === "confirm",
+      "extension_ui_request confirm",
+    );
+    rpc.write(JSON.stringify({ type: "extension_ui_response", id: confirmReq.id, confirmed: true }) + "\n");
+
+    const selectReq = await rpc.waitFor(
+      (f) => f.type === "extension_ui_request" && f.method === "select",
+      "extension_ui_request select",
+    );
+    assert.deepEqual(selectReq.options, ["alpha", "beta", "gamma"]);
+    rpc.write(JSON.stringify({ type: "extension_ui_response", id: selectReq.id, value: "beta" }) + "\n");
+
+    const inputReq = await rpc.waitFor(
+      (f) => f.type === "extension_ui_request" && f.method === "input",
+      "extension_ui_request input",
+    );
+    rpc.write(JSON.stringify({ type: "extension_ui_response", id: inputReq.id, value: "typed-val" }) + "\n");
+
+    const resp = await rpc.waitFor(
+      (f) => f.type === "response" && f.id === promptReqId,
+      "prompt response after dialogs",
+    );
+    assert.equal(resp.success, true, JSON.stringify(resp));
+    await waitUntil(() => existsSync(resultsFile), "ext-ui-results.json");
+    assert.deepEqual(JSON.parse(readFileSync(resultsFile, "utf8")), {
+      confirmed: true,
+      selected: "beta",
+      typed: "typed-val",
+    });
+  });
+});
+
+await cliScenario("v0139.rpc.bash-exclude-from-context", async (fixture) => {
+  mockTurns(fixture, "After excluded bash");
+  await withExtensionRpc(fixture, async (rpc) => {
+    const bashResp = await rpc.response<{ output?: string; excludeFromContext?: boolean }>("bash", {
+      command: "echo SECRET_EXCLUDED",
+      excludeFromContext: true,
+    });
+    assert.equal(bashResp.success, true, JSON.stringify(bashResp));
+    assert.equal(bashResp.data?.excludeFromContext, true, JSON.stringify(bashResp));
+    assert(String(bashResp.data?.output ?? "").includes("SECRET_EXCLUDED"), JSON.stringify(bashResp));
+    await rpc.prompt("What did you see?");
+  });
+  assert.equal(fixture.requests.length, 1);
+  assert(!fixture.requests[0].includes("SECRET_EXCLUDED"), fixture.requests[0]);
+});
+
+await cliScenario("v0139.cli.verbose-overrides-quiet-startup", async (fixture) => {
+  updateSettings(fixture, { quietStartup: true });
+  const skillDir = join(fixture.agentDir, "skills", "quiet-probe");
+  mkdirSync(skillDir, { recursive: true });
+  writeFileSync(join(skillDir, "SKILL.md"), "---\nname: quiet-probe\ndescription: Quiet startup override probe\n---\nBody\n");
+  extend(fixture, `
+    export default (pi) => {
+      pi.registerCommand("quiet-cmd", {
+        description: "Marker command",
+        handler: async (_a, ctx) => ctx.ui.notify("OK", "info"),
+      });
+    };
+  `);
+  let output = "";
+  const decoder = new TextDecoder();
+  const child = Bun.spawn(
+    [bin, ...modelArgs, "--mode", "tui", "--tui-mode", "fullscreen", "--offline", "--verbose", "--session", join(fixture.root, "verbose.jsonl")],
+    {
+      cwd: fixture.root,
+      env: { ...fixture.env, TERM: "xterm-256color" },
+      timeout: 30_000,
+      killSignal: "SIGKILL",
+      terminal: {
+        cols: 120,
+        rows: 36,
+        data(_, bytes) { output += decoder.decode(bytes, { stream: true }); },
+      },
+    },
+  );
+  try {
+    await waitUntil(() => output.includes("cli-test/fixture") || child.exitCode !== null, "verbose TUI startup");
+    const plain = Bun.stripANSI(output);
+    assert(
+      plain.includes("quiet-probe") || plain.includes("[Skills]") || plain.includes("[Extensions]") || plain.includes("live-test"),
+      `--verbose did not print startup resources with quietStartup:true:\n${plain.slice(0, 2500)}`,
+    );
+    child.terminal!.write("/quit\r");
+    assert.equal(await child.exited, 0);
+  } finally {
+    await stopParityChild(child);
+    if (child.exitCode === null) child.kill("SIGKILL");
+    await child.exited;
+    child.terminal?.close();
+  }
+});
+
+await cliScenario("v0139.cli.config-local-scope-toggle", async (fixture) => {
+  const projPi = join(fixture.root, ".pi");
+  mkdirSync(join(projPi, "extensions"), { recursive: true });
+  mkdirSync(join(projPi, "skills", "proj-skill"), { recursive: true });
+  mkdirSync(join(projPi, "prompts"), { recursive: true });
+  mkdirSync(join(projPi, "themes"), { recursive: true });
+  writeFileSync(join(projPi, "extensions", "proj-ext.ts"), "export default () => {};\n");
+  writeFileSync(join(projPi, "skills", "proj-skill", "SKILL.md"), "---\nname: proj-skill\ndescription: Project skill\n---\nBody\n");
+  writeFileSync(join(projPi, "prompts", "proj-prompt.md"), "---\ndescription: Project prompt\n---\nHello\n");
+  writeFileSync(join(projPi, "themes", "proj-theme.json"), JSON.stringify({ name: "proj-theme", vars: {}, colors: {} }));
+  writeFileSync(join(projPi, "settings.json"), JSON.stringify({}));
+
+  let output = "";
+  const decoder = new TextDecoder();
+  const child = Bun.spawn([bin, "config", "-l"], {
+    cwd: fixture.root,
+    env: { ...fixture.env, TERM: "xterm-256color" },
+    timeout: 20_000,
+    killSignal: "SIGKILL",
+    terminal: {
+      cols: 120,
+      rows: 36,
+      data(_, bytes) { output += decoder.decode(bytes, { stream: true }); },
+    },
+  });
+  try {
+    await waitUntil(() => Bun.stripANSI(output).includes("Project Resources"), "Project Resources screen");
+    const initPlain = Bun.stripANSI(output);
+    assert(initPlain.includes("Extensions"), initPlain);
+    assert(initPlain.includes("Skills"), initPlain);
+    assert(initPlain.includes("Prompts"), initPlain);
+    assert(initPlain.includes("Themes"), initPlain);
+
+    // Toggle first item (proj-ext.ts) in project scope and verify project settings.json updated
+    child.terminal!.write(" ");
+    await waitUntil(() => {
+      const cfg = JSON.parse(readFileSync(join(projPi, "settings.json"), "utf8"));
+      return Array.isArray(cfg.extensions) && cfg.extensions.length > 0;
+    }, "project settings.json toggled");
+    const projSettings = JSON.parse(readFileSync(join(projPi, "settings.json"), "utf8"));
+    assert(Array.isArray(projSettings.extensions) && projSettings.extensions.some((e: string) => e.includes("proj-ext")), JSON.stringify(projSettings));
+
+    // Switch to Global scope via Tab
+    const beforeTab = output.length;
+    child.terminal!.write("\t");
+    await waitUntil(() => Bun.stripANSI(output.slice(beforeTab)).includes("Global Resources"), "Global Resources after Tab");
+
+    // Exit cleanly
+    child.terminal!.write("q");
+    assert.equal(await child.exited, 0);
+  } finally {
+    await stopParityChild(child);
+    if (child.exitCode === null) child.kill("SIGKILL");
+    await child.exited;
+    child.terminal?.close();
+  }
+});
+
 console.log(`mito CLI/RPC: ${passed} passed, ${failed} failed`);
 if (failed || !passed) process.exitCode = 1;

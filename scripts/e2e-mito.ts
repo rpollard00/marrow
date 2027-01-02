@@ -5843,11 +5843,66 @@ finally:
     await runScenario("[#20344] Updating only models leaves extension package state untouched", async (env) => {
       const path = batchSettings(env, { packages: ["npm:batch8-uninstalled"], npmCommand: [join(env.root, "missing-npm")] });
       const before = readFileSync(path, "utf8");
-      const result = await runLiveCommand(bin, ["update", "--models"], env);
-      deepStrictEqual(result, { code: 0, stdout: "Model catalogs refreshed\n", stderr: "" });
-      deepStrictEqual(readFileSync(path, "utf8"), before);
-      assert(!existsSync(join(env.agentDir, "npm")), "refresh installed an extension package");
-      return "the models-only entry point completed independently of package updates";
+      const seenPaths: string[] = [];
+      let failStatus = 0;
+      const catalogServer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(req) {
+          const url = new URL(req.url);
+          seenPaths.push(url.pathname);
+          if (failStatus !== 0) {
+            return new Response("catalog unavailable", { status: failStatus });
+          }
+          if (url.pathname.endsWith("/api/models/providers/openai")) {
+            return Response.json([
+              {
+                id: "gpt-loopback-e2e-20344",
+                name: "Loopback E2E 20344",
+                api: "openai-completions",
+                baseUrl: "https://api.openai.com/v1",
+                reasoning: false,
+                input: ["text"],
+                contextWindow: 128000,
+                maxTokens: 8192,
+                cost: { input: 1.0, output: 2.0, cacheRead: 0.0, cacheWrite: 0.0 },
+              },
+            ]);
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+      try {
+        const baseEnv = { ...env.env, PI_MODELS_CATALOG_URL: `http://127.0.0.1:${catalogServer.port}` };
+        delete baseEnv.PI_OFFLINE;
+        const okEnv = { ...env, env: baseEnv };
+        const result = await runLiveCommand(bin, ["update", "--models"], okEnv);
+        deepStrictEqual(result, { code: 0, stdout: "Model catalogs refreshed\n", stderr: "" });
+        assert(seenPaths.some((p) => p.includes("/api/models/providers/openai")), JSON.stringify(seenPaths));
+        const storePath = join(env.agentDir, "models-store.json");
+        assert(existsSync(storePath), "models-store.json was not written");
+        const storeText = readFileSync(storePath, "utf8");
+        assert(storeText.includes("gpt-loopback-e2e-20344"), storeText);
+        deepStrictEqual(readFileSync(path, "utf8"), before);
+        assert(!existsSync(join(env.agentDir, "npm")), "refresh installed an extension package");
+
+        const hitsBeforeOffline = seenPaths.length;
+        const offlineResult = await runLiveCommand(bin, ["update", "--models"], {
+          ...env,
+          env: { ...baseEnv, PI_OFFLINE: "1" },
+        });
+        deepStrictEqual(offlineResult.code, 0);
+        assert(/offline/i.test(offlineResult.stdout), JSON.stringify(offlineResult));
+        deepStrictEqual(seenPaths.length, hitsBeforeOffline);
+
+        failStatus = 500;
+        const failResult = await runLiveCommand(bin, ["update", "--models"], okEnv);
+        assert(failResult.code !== 0, JSON.stringify(failResult));
+        assert(failResult.stderr.trim().length > 0, JSON.stringify(failResult));
+      } finally {
+        catalogServer.stop(true);
+      }
+      return "loopback catalog refresh wrote models-store.json, honored PI_OFFLINE, and surfaced errors";
     });
 
     // Command restrictions and resource changes across a real interactive reload.

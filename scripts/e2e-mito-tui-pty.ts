@@ -5756,16 +5756,121 @@ await run("batch13.editor.moves-up-through-wrapped-rows [#24995]", {}, batch13Pa
   assert.equal(f.calls(), 0);
 }));
 
+async function runNonOrphanedSuspendProbe(f: Fixture, seq: string) {
+  const py = `
+import fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time
+cfg = json.loads(sys.stdin.read())
+m, s = pty.openpty()
+fcntl.ioctl(s, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 100, 0, 0))
+r_fd, w_fd = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(r_fd)
+    os.setsid()
+    signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+    signal.signal(signal.SIGTTIN, signal.SIG_IGN)
+    fcntl.ioctl(s, termios.TIOCSCTTY, 0)
+    child = subprocess.Popen(
+        cfg["cmd"], cwd=cfg["cwd"], env=cfg["env"],
+        stdin=s, stdout=s, stderr=s, process_group=0, close_fds=True,
+    )
+    os.tcsetpgrp(s, child.pid)
+    os.write(w_fd, f"{child.pid}\\n".encode())
+    os.close(w_fd)
+    def drain(timeout=0.35):
+        buf = b""
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            rr, _, _ = select.select([m], [], [], max(0.0, end - time.monotonic()))
+            if not rr:
+                break
+            try:
+                chunk = os.read(m, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+        return buf
+    startup = b""
+    end = time.monotonic() + 5.0
+    while time.monotonic() < end:
+        if b"local/probe" in startup or b"Message mito" in startup:
+            break
+        startup += drain(0.1)
+    os.write(m, b"draft")
+    draft_out = drain(0.35)
+    os.write(m, cfg["seq"].encode("latin1"))
+    susp_out = drain(0.6)
+    wp = os.waitpid(child.pid, os.WUNTRACED | os.WNOHANG)
+    stopped = bool(wp[0] == child.pid and os.WIFSTOPPED(wp[1]))
+    stop_sig = os.WSTOPSIG(wp[1]) if stopped else -1
+    raw_while_stopped = (termios.tcgetattr(s)[3] & (termios.ICANON | termios.ECHO | termios.ISIG)) == 0
+    if stopped:
+        os.killpg(child.pid, signal.SIGCONT)
+    cont_out = drain(0.6)
+    os.write(m, b"!")
+    after_bang = drain(0.35)
+    wp2 = os.waitpid(child.pid, os.WUNTRACED | os.WNOHANG)
+    still_stopped = bool(wp2[0] == child.pid and os.WIFSTOPPED(wp2[1]))
+    os.write(m, b"\\x03\\x04")
+    drain(0.3)
+    try:
+        rc = child.wait(timeout=2.0)
+    except Exception:
+        os.killpg(child.pid, signal.SIGKILL)
+        rc = child.wait()
+    all_out = (startup + draft_out + susp_out + cont_out + after_bang).decode("latin1", "ignore")
+    print(json.dumps({
+        "stopped": stopped,
+        "stopSig": stop_sig,
+        "expectedSig": int(signal.SIGTSTP),
+        "rawWhileStopped": raw_while_stopped,
+        "stillStopped": still_stopped,
+        "hasLeaveAlt": "\\x1b[?1049l" in susp_out.decode("latin1", "ignore"),
+        "hasReenterAlt": "\\x1b[?1049h" in cont_out.decode("latin1", "ignore"),
+        "hasStub": "not yet wired to SIGTSTP" in all_out,
+        "hasBang": "!" in after_bang.decode("latin1", "ignore"),
+        "exitCode": rc,
+    }))
+    os._exit(0)
+os.close(w_fd)
+os.read(r_fd, 64)
+os.close(r_fd)
+os.waitpid(pid, 0)
+`;
+  const proc = Bun.spawn(["python3", "-u", "-c", py], {
+    stdin: "pipe", stdout: "pipe", stderr: "pipe", env: process.env,
+  });
+  proc.stdin.write(JSON.stringify({ cmd: f.cmd, cwd: f.root, env: f.env, seq }));
+  proc.stdin.end();
+  const outText = await new Response(proc.stdout).text();
+  const errText = await new Response(proc.stderr).text();
+  assert.equal(await proc.exited, 0, errText);
+  return JSON.parse(outText.trim()) as {
+    stopped: boolean; stopSig: number; expectedSig: number;
+    rawWhileStopped: boolean; stillStopped: boolean;
+    hasLeaveAlt: boolean; hasReenterAlt: boolean; hasStub: boolean;
+    hasBang: boolean; exitCode: number;
+  };
+}
+
 for (const [name, input] of [
   ["cyrillic-control-z-uses-the-base-layout-key [#25104]", csi + "?7u" + csi + "1103::122;5u"],
   ["xterm-reports-control-z [#25120]", csi + "?0u" + modifyKey(122, 5)],
 ] as const) {
-  await run("batch13.keys." + name, {}, batch13Pane(async (s, f) => {
-    s.send(input);
-    await s.see("Suspend (Ctrl+Z)");
-    await expectComposer(s, "", [0, 0]);
+  await run("batch13.keys." + name, {}, async f => {
+    const res = await runNonOrphanedSuspendProbe(f, input);
+    assert.equal(res.stopped, true, JSON.stringify(res));
+    assert.equal(res.stopSig, res.expectedSig, JSON.stringify(res));
+    assert.equal(res.hasLeaveAlt, true, JSON.stringify(res));
+    assert.equal(res.rawWhileStopped, false, JSON.stringify(res));
+    assert.equal(res.hasReenterAlt, true, JSON.stringify(res));
+    assert.equal(res.stillStopped, false, JSON.stringify(res));
+    assert.equal(res.hasBang, true, JSON.stringify(res));
+    assert.equal(res.hasStub, false, JSON.stringify(res));
     assert.equal(f.calls(), 0);
-  }));
+  });
 }
 
 await direct("batch13.terminal.restores-terminal-modes-once-on-normal-exit [#25031]", {}, async p => {
@@ -6321,6 +6426,446 @@ await run("batch14.stdin.standalone-escape-resolves-before-a-later-return [#2548
   await s.see("Delayed return submitted");
   await expectBatch6Exchange(f, "delayed return", "Delayed return submitted");
   assert.equal(f.calls(), 1);
+}));
+
+await run("v0139.tui.streaming-steer-followup-dequeue-escape", {}, async f => {
+  const requests: string[] = [];
+  const sseLine = (delta: Record<string, unknown>, finish: string | null = null) =>
+    "data: " + JSON.stringify({
+      id: "chatcmpl-v0139", object: "chat.completion.chunk", model: "probe", created: 1700000000,
+      choices: [{ index: 0, delta, finish_reason: finish }],
+    }) + "\n\n";
+
+  let mode: "steer" | "followup" | "dequeue" | "escape" = "steer";
+  let reqCount = 0;
+  let gateRelease: (() => void) | undefined;
+  const resetGate = () => new Promise<void>(res => { gateRelease = res; });
+  let gate = resetGate();
+
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(req) {
+      const body = await req.text();
+      requests.push(body);
+      reqCount++;
+      const curMode = mode;
+      const curIdx = reqCount;
+      const enc = new TextEncoder();
+      const stream = new ReadableStream({
+        async start(controller) {
+          controller.enqueue(enc.encode(sseLine({ role: "assistant" })));
+          if (curMode === "steer" && curIdx === 1) {
+            controller.enqueue(enc.encode(sseLine({
+              tool_calls: [{ index: 0, id: "call_steer_1", type: "function", function: { name: "bash", arguments: JSON.stringify({ command: "echo TOOL_ROUND_1" }) } }],
+            })));
+            await gate;
+            controller.enqueue(enc.encode(sseLine({}, "tool_calls")));
+          } else if (curMode === "steer" && curIdx === 2) {
+            controller.enqueue(enc.encode(sseLine({ content: "STEER_ACK" })));
+            controller.enqueue(enc.encode(sseLine({}, "stop")));
+          } else if (curMode === "followup" && curIdx === 1) {
+            controller.enqueue(enc.encode(sseLine({
+              tool_calls: [{ index: 0, id: "call_fu_1", type: "function", function: { name: "bash", arguments: JSON.stringify({ command: "echo FU_TOOL_1" }) } }],
+            })));
+            await gate;
+            controller.enqueue(enc.encode(sseLine({}, "tool_calls")));
+          } else if (curMode === "followup" && curIdx === 2) {
+            controller.enqueue(enc.encode(sseLine({ content: "FU_TURN1_DONE" })));
+            controller.enqueue(enc.encode(sseLine({}, "stop")));
+          } else if (curMode === "followup" && curIdx === 3) {
+            controller.enqueue(enc.encode(sseLine({ content: "FU_TURN2_DONE" })));
+            controller.enqueue(enc.encode(sseLine({}, "stop")));
+          } else if ((curMode === "dequeue" || curMode === "escape") && curIdx === 1) {
+            controller.enqueue(enc.encode(sseLine({ content: "SLOW_START" })));
+            await gate;
+            controller.enqueue(enc.encode(sseLine({ content: "SLOW_END" })));
+            controller.enqueue(enc.encode(sseLine({}, "stop")));
+          } else {
+            controller.enqueue(enc.encode(sseLine({ content: "OK" })));
+            controller.enqueue(enc.encode(sseLine({}, "stop")));
+          }
+          controller.enqueue(enc.encode("data: [DONE]\n\n"));
+          controller.close();
+        },
+      });
+      return new Response(stream, { headers: { "Content-Type": "text/event-stream" } });
+    },
+  });
+  try {
+    writeFileSync(join(f.root, "agent", "models.json"), JSON.stringify({ providers: { local: {
+      api: "openai-completions", apiKey: "local", baseUrl: `http://127.0.0.1:${server.port}/v1`,
+      models: [{ id: "probe", name: "Probe", input: ["text"], contextWindow: 128000, maxTokens: 4096 }],
+    } } }));
+
+    await withBatch6Pane(f, async s => {
+      // 1. Steer (Enter mid-turn interrupts before next tool round)
+      mode = "steer"; reqCount = 0; requests.length = 0; gate = resetGate();
+      s.send("Start steer test\r");
+      await until(() => requests.length >= 1 ? "ok" : "", "ok");
+      s.send("STEER_NOW\r");
+      await s.see("STEER_NOW");
+      gateRelease?.();
+      await s.see("STEER_ACK");
+      assert(requests.length >= 2, `expected >=2 steer requests, got ${requests.length}`);
+      assert(requests[1].includes("STEER_NOW"), `steer message missing in next tool round: ${requests[1]}`);
+
+      // 2. Follow-up (Alt+Enter waits until turn is idle)
+      mode = "followup"; reqCount = 0; requests.length = 0; gate = resetGate();
+      s.send("Start followup test\r");
+      await until(() => requests.length >= 1 ? "ok" : "", "ok");
+      s.send("FOLLOW_LATER" + esc + "\r");
+      await s.see("FOLLOW_LATER");
+      gateRelease?.();
+      await s.see("FU_TURN2_DONE");
+      assert(requests.length >= 3, `expected 3 followup requests, got ${requests.length}`);
+      assert(!requests[1].includes("FOLLOW_LATER"), `follow-up leaked into mid-turn tool round: ${requests[1]}`);
+      assert(requests[2].includes("FOLLOW_LATER"), `follow-up missing in post-idle turn: ${requests[2]}`);
+
+      // 3. Alt+Up dequeue returns queued message to editor and does NOT deliver to LLM
+      mode = "dequeue"; reqCount = 0; requests.length = 0; gate = resetGate();
+      s.send("Start dequeue test\r");
+      await s.see("SLOW_START");
+      s.send("DEQUEUE_ME" + esc + "\r");
+      await Bun.sleep(80);
+      s.send(csi + "1;3A");
+      await expectComposer(s, "DEQUEUE_ME", [0, 10]);
+      gateRelease?.();
+      await s.see("SLOW_END");
+      assert(!requests.some(r => r.includes("DEQUEUE_ME")), `dequeued message leaked to LLM: ${JSON.stringify(requests)}`);
+      s.send("\x03");
+      await expectComposer(s, "", [0, 0]);
+
+      // 4. Escape aborts streaming turn and restores queued message to editor
+      mode = "escape"; reqCount = 0; requests.length = 0; gate = resetGate();
+      s.send("Start escape test\r");
+      await s.see("SLOW_START");
+      s.send("RESTORE_ON_ESC" + esc + "\r");
+      await Bun.sleep(80);
+      s.send(esc);
+      await expectComposer(s, "RESTORE_ON_ESC");
+      gateRelease?.();
+      s.send("\x03");
+      await expectComposer(s, "", [0, 0]);
+    });
+  } finally {
+    gateRelease?.();
+    server.stop(true);
+  }
+});
+
+await run("v0139.tui.lifecycle-hooks-and-cancel", {}, async f => {
+  const hookLog = join(f.root, "hooks.jsonl");
+  const cancelSwitch = join(f.root, "cancel-switch");
+  const cancelCompact = join(f.root, "cancel-compact");
+  const extPath = join(f.root, "hooks-ext.ts");
+  writeFileSync(extPath, `
+    import { appendFileSync, existsSync } from "node:fs";
+    const log = (ev) => appendFileSync(${JSON.stringify(hookLog)}, JSON.stringify(ev) + "\\n");
+    export default (pi) => {
+      pi.on("session_before_switch", (ev) => {
+        log({ type: "session_before_switch", reason: ev.reason });
+        if (existsSync(${JSON.stringify(cancelSwitch)})) return { cancel: true };
+      });
+      pi.on("session_before_fork", (ev) => {
+        log({ type: "session_before_fork", entryId: ev.entryId, position: ev.position });
+      });
+      pi.on("session_before_compact", (ev) => {
+        log({ type: "session_before_compact" });
+        if (existsSync(${JSON.stringify(cancelCompact)})) return { cancel: true };
+      });
+      pi.on("session_compact", (ev) => {
+        log({ type: "session_compact" });
+      });
+      pi.on("session_shutdown", (ev) => {
+        log({ type: "session_shutdown", reason: ev.reason });
+      });
+    };
+  `);
+  const fWithExt: Fixture = {
+    ...f,
+    cmd: [...f.cmd, "--extension", extPath],
+  };
+  // Use a local server returning valid turns and compaction summary
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch() {
+      const data = [{ role: "assistant" }, { content: "HOOK_TURN_REPLY" }, {}].map((delta, i) =>
+        "data: " + JSON.stringify({
+          id: "chatcmpl-hook", object: "chat.completion.chunk", model: "probe", created: 1700000000,
+          choices: [{ index: 0, delta, finish_reason: i === 2 ? "stop" : null }],
+        }) + "\n\n").join("");
+      return new Response(data + "data: [DONE]\n\n", { headers: { "Content-Type": "text/event-stream" } });
+    },
+  });
+  try {
+    writeFileSync(join(f.root, "agent", "models.json"), JSON.stringify({ providers: { local: {
+      api: "openai-completions", apiKey: "local", baseUrl: `http://127.0.0.1:${server.port}/v1`,
+      models: [{ id: "probe", name: "Probe", input: ["text"], contextWindow: 128000, maxTokens: 4096 }],
+    } } }));
+
+    await withPty(fWithExt, async p => {
+      p.send("First prompt for hooks with enough context words to compact properly.\r");
+      await p.see("HOOK_TURN_REPLY");
+      p.send("Second prompt adding more history for compaction threshold.\r");
+      await p.see("HOOK_TURN_REPLY");
+      p.send("Third prompt ensuring session history is large enough to compact.\r");
+      await Bun.sleep(250);
+
+      // Cancel /new via session_before_switch
+      writeFileSync(cancelSwitch, "1");
+      p.send("/new\r");
+      await until(() => existsSync(hookLog) && readFileSync(hookLog, "utf8").includes("session_before_switch") ? "ok" : "", "ok");
+      await p.see("cancelled");
+      rmSync(cancelSwitch, { force: true });
+
+      // Cancel /compact via session_before_compact
+      writeFileSync(cancelCompact, "1");
+      p.send("/compact\r");
+      await until(() => readFileSync(hookLog, "utf8").includes("session_before_compact") ? "ok" : "", "ok");
+      await Bun.sleep(150);
+      assert(!readFileSync(hookLog, "utf8").includes('"session_compact"'), "session_compact fired despite cancel:true");
+      rmSync(cancelCompact, { force: true });
+
+      // Allow /compact
+      p.send("/compact\r");
+      await until(() => readFileSync(hookLog, "utf8").includes('"session_compact"') ? "ok" : "", "ok");
+
+      // Trigger /clone (fires session_before_fork immediately)
+      p.send("/clone\r");
+      await until(() => readFileSync(hookLog, "utf8").includes('"session_before_fork"') ? "ok" : "", "ok");
+
+      // Allow /new
+      const beforeNew = readFileSync(hookLog, "utf8").split("session_before_switch").length - 1;
+      p.send("/new\r");
+      await until(() => (readFileSync(hookLog, "utf8").split("session_before_switch").length - 1) > beforeNew ? "ok" : "", "ok");
+
+      // Normal exit via /quit must emit session_shutdown
+      await p.quit();
+    });
+    const events = readFileSync(hookLog, "utf8").trim().split("\n").map(l => JSON.parse(l) as { type: string; reason?: string });
+    const types = new Set(events.map(e => e.type));
+    for (const reqType of ["session_before_switch", "session_before_fork", "session_before_compact", "session_compact", "session_shutdown"]) {
+      assert(types.has(reqType), `missing hook ${reqType} in ${JSON.stringify(events)}`);
+    }
+    assert(events.some(e => e.type === "session_shutdown" && e.reason === "quit"), JSON.stringify(events));
+  } finally {
+    server.stop(true);
+  }
+});
+
+await run("v0139.tui.custom-tool-live-fidelity-and-abort", {}, async f => {
+  const gateFile = join(f.root, "tool-gate");
+  const probeFile = join(f.root, "tool-probe.json");
+  const abortFile = join(f.root, "tool-aborted");
+  const extPath = join(f.root, "live-tool-ext.ts");
+  writeFileSync(extPath, `
+    import { existsSync, writeFileSync } from "node:fs";
+    export default (pi) => {
+      pi.registerTool({
+        name: "live_probe_tool",
+        label: "Live Probe",
+        description: "Checks live TUI fidelity",
+        parameters: { type: "object", properties: {} },
+        async execute(toolCallId, _params, signal, onUpdate, ctx) {
+          writeFileSync(${JSON.stringify(probeFile)}, JSON.stringify({ hasUI: ctx.hasUI, toolCallId }));
+          ctx.ui.setWorkingMessage("PROBE_WORKING");
+          ctx.ui.setStatus("probe", "PROBE_STATUS");
+          onUpdate({ content: [{ type: "text", text: "STREAM_TICK_1" }], details: {} });
+          let aborted = false;
+          signal.addEventListener("abort", () => {
+            aborted = true;
+            writeFileSync(${JSON.stringify(abortFile)}, "aborted");
+          });
+          const limit = Date.now() + 8000;
+          while (!existsSync(${JSON.stringify(gateFile)}) && !aborted && !signal.aborted && Date.now() < limit) {
+            await new Promise(r => setTimeout(r, 25));
+          }
+          if (aborted || signal.aborted) {
+            return { content: [{ type: "text", text: "ABORTED" }], isError: true, details: {} };
+          }
+          return { content: [{ type: "text", text: "PROBE_COMPLETED" }], details: {} };
+        },
+      });
+    };
+  `);
+  let callNum = 0;
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch() {
+      callNum++;
+      const delta = (callNum === 1 || callNum === 3)
+        ? { tool_calls: [{ index: 0, id: `call_live_probe_${callNum}`, type: "function", function: { name: "live_probe_tool", arguments: "{}" } }] }
+        : { content: "TOOL_TURN_DONE" };
+      const finish = (callNum === 1 || callNum === 3) ? "tool_calls" : "stop";
+      const data = [{ role: "assistant" }, delta, {}].map((d, i) =>
+        "data: " + JSON.stringify({
+          id: "chatcmpl-tool", object: "chat.completion.chunk", model: "probe", created: 1700000000,
+          choices: [{ index: 0, delta: d, finish_reason: i === 2 ? finish : null }],
+        }) + "\n\n").join("");
+      return new Response(data + "data: [DONE]\n\n", { headers: { "Content-Type": "text/event-stream" } });
+    },
+  });
+  try {
+    writeFileSync(join(f.root, "agent", "models.json"), JSON.stringify({ providers: { local: {
+      api: "openai-completions", apiKey: "local", baseUrl: `http://127.0.0.1:${server.port}/v1`,
+      models: [{ id: "probe", name: "Probe", input: ["text"], contextWindow: 128000, maxTokens: 4096 }],
+    } } }));
+    const fWithExt: Fixture = { ...f, cmd: [...f.cmd, "--extension", extPath] };
+    await withBatch6Pane(fWithExt, async s => {
+      // Turn 1: live onUpdate + status + real toolCallId + hasUI
+      s.send("Run live probe 1\r");
+      await s.see("STREAM_TICK_1");
+      const probe = JSON.parse(readFileSync(probeFile, "utf8")) as { hasUI: boolean; toolCallId: string };
+      assert.equal(probe.hasUI, true, JSON.stringify(probe));
+      assert(!probe.toolCallId.startsWith("ext-"), `expected real toolCallId, got ${probe.toolCallId}`);
+      assert.equal(probe.toolCallId, "call_live_probe_1", JSON.stringify(probe));
+      await s.see("PROBE_STATUS");
+      writeFileSync(gateFile, "1");
+      await s.see("TOOL_TURN_DONE");
+
+      // Turn 2: Escape fires AbortSignal listener
+      rmSync(gateFile, { force: true });
+      s.send("Run live probe 2\r");
+      await s.see("STREAM_TICK_1");
+      s.send(esc);
+      await until(() => existsSync(abortFile) ? "ok" : "", "ok");
+      assert.equal(readFileSync(abortFile, "utf8"), "aborted");
+    });
+  } finally {
+    writeFileSync(gateFile, "1");
+    server.stop(true);
+  }
+});
+
+await run("v0139.tui.edit-unified-diff-expand-and-thinking-toggle", {
+  reasoning: true,
+}, async f => {
+  const target = join(f.root, "long.txt");
+  const origLines = Array.from({ length: 16 }, (_, i) => `ORIG_LINE_${String(i + 1).padStart(2, "0")}`);
+  const newLines = Array.from({ length: 16 }, (_, i) => `NEW_LINE_${String(i + 1).padStart(2, "0")}`);
+  writeFileSync(target, origLines.join("\n") + "\n");
+
+  let callNum = 0;
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch() {
+      callNum++;
+      const frames = callNum === 1
+        ? [
+          { delta: { role: "assistant" }, finish: null },
+          { delta: { reasoning_content: "THINKING_SECRET_LINE" }, finish: null },
+          { delta: {
+            tool_calls: [{ index: 0, id: "call_edit_1", type: "function", function: {
+              name: "edit",
+              arguments: JSON.stringify({
+                path: "long.txt",
+                oldText: origLines.slice(0, 14).join("\n"),
+                newText: newLines.slice(0, 14).join("\n"),
+              }),
+            } }],
+          }, finish: null },
+          { delta: {}, finish: "tool_calls" },
+        ]
+        : [
+          { delta: { role: "assistant" }, finish: null },
+          { delta: { content: "EDIT_DIFF_DONE" }, finish: null },
+          { delta: {}, finish: "stop" },
+        ];
+      const data = frames.map(fr =>
+        "data: " + JSON.stringify({
+          id: "chatcmpl-edit", object: "chat.completion.chunk", model: "probe", created: 1700000000,
+          choices: [{ index: 0, delta: fr.delta, finish_reason: fr.finish }],
+        }) + "\n\n").join("");
+      return new Response(data + "data: [DONE]\n\n", { headers: { "Content-Type": "text/event-stream" } });
+    },
+  });
+  try {
+    writeFileSync(join(f.root, "agent", "models.json"), JSON.stringify({ providers: { local: {
+      api: "openai-completions", apiKey: "local", baseUrl: `http://127.0.0.1:${server.port}/v1`,
+      models: [{ id: "probe", name: "Probe", input: ["text"], reasoning: true, contextWindow: 128000, maxTokens: 4096 }],
+    } } }));
+    await withBatch6Pane(f, async s => {
+      s.send("Edit long file\r");
+      await s.see("EDIT_DIFF_DONE");
+
+      // Expand tool card via Ctrl+O and verify unified diff lines > 10 appear
+      s.send("\x0f");
+      await s.see("NEW_LINE_14");
+      await s.see("ORIG_LINE_14");
+
+      // Toggle thinking visibility via Ctrl+T and verify settings.json persistence
+      const settingsPath = join(f.root, "agent", "settings.json");
+      s.send("\x14");
+      await until(() => {
+        const st = JSON.parse(readFileSync(settingsPath, "utf8")) as { hideThinkingBlock?: boolean };
+        return st.hideThinkingBlock === true ? "ok" : "";
+      }, "ok");
+      s.send("\x14");
+      await until(() => {
+        const st = JSON.parse(readFileSync(settingsPath, "utf8")) as { hideThinkingBlock?: boolean };
+        return st.hideThinkingBlock === false ? "ok" : "";
+      }, "ok");
+    });
+  } finally {
+    server.stop(true);
+  }
+});
+
+await run("v0139.tui.ext-status-title-arg-completions-shortcut", {}, async f => {
+  const extPath = join(f.root, "ui-wiring-ext.ts");
+  writeFileSync(extPath, `
+    export default (pi) => {
+      pi.on("session_start", (_ev, ctx) => {
+        ctx.ui.setStatus("ext-k", "FOOTER_BADGE");
+        ctx.ui.setTitle("CUSTOM_TITLE_XYZ");
+      });
+      pi.registerCommand("mycmd", {
+        description: "Command with argument completions",
+        getArgumentCompletions(prefix) {
+          const all = ["alpha-opt", "beta-opt"];
+          return all.filter(x => x.startsWith(prefix)).map(v => ({ value: v, label: v }));
+        },
+        handler: async (args, ctx) => {
+          ctx.ui.notify("MYCMD:" + args, "info");
+        },
+      });
+      pi.registerShortcut("alt+j", {
+        description: "Test shortcut",
+        handler: async (ctx) => {
+          ctx.ui.notify("SHORTCUT_FIRED", "info");
+        },
+      });
+    };
+  `);
+  const fWithExt: Fixture = { ...f, cmd: [...f.cmd, "--extension", extPath] };
+  await withPty(fWithExt, async p => {
+    await p.see("FOOTER_BADGE");
+    await until(() => (p.raw().includes(esc + "]2;CUSTOM_TITLE_XYZ\x07") || p.raw().includes(esc + "]2;CUSTOM_TITLE_XYZ" + esc + "\\")) ? "ok" : "", "ok");
+
+    // Tab after /mycmd triggers getArgumentCompletions
+    p.send("/mycmd ");
+    await Bun.sleep(100);
+    p.send("\t");
+    await p.see("alpha-opt");
+
+    // Shortcut Alt+J fires registered handler
+    p.send(esc + "j");
+    await p.see("SHORTCUT_FIRED");
+    p.send("\x03");
+    await Bun.sleep(60);
+    await p.quit();
+  });
+});
+
+await run("v0139.tui.mcp-manager-interactive-toggle", { mcp: "stdio" }, batch13Pane(async (s) => {
+  s.send("/mcp\r");
+  await s.see("MCP server");
+  await s.see("counter");
+  s.send("\r");
+  await s.see("Disable server");
+  // Navigate to Disable server (3rd item: Session tools, Reconnect instructions, Disable server)
+  s.send(down + down + "\r");
+  await s.see("Disabled counter for this run.");
 }));
 
 assert(passed + failed > 0, "filter matched no tests");

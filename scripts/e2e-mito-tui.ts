@@ -6044,11 +6044,126 @@ A=
       } : undefined);
     }
 
-    await live("batch5.keys.xterm-modify-other-keys-control-z [case-25120]", async (s) => {
-      await s.write("draft" + "\x1b[27;5;122~");
-      await s.waitForText("Suspend (Ctrl+Z)");
-      await draft(s, "draft", 8);
+    await runScenario("batch5.keys.xterm-modify-other-keys-control-z [case-25120]", async (env) => {
+      const py = `
+import fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time
+cfg = json.loads(sys.stdin.read())
+m, s = pty.openpty()
+fcntl.ioctl(s, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 90, 0, 0))
+r_fd, w_fd = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(r_fd)
+    os.setsid()
+    signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+    signal.signal(signal.SIGTTIN, signal.SIG_IGN)
+    fcntl.ioctl(s, termios.TIOCSCTTY, 0)
+    child = subprocess.Popen(
+        cfg["cmd"], cwd=cfg["cwd"], env=cfg["env"],
+        stdin=s, stdout=s, stderr=s, process_group=0, close_fds=True,
+    )
+    os.tcsetpgrp(s, child.pid)
+    os.write(w_fd, f"{child.pid}\\n".encode())
+    os.close(w_fd)
+    def drain(timeout=0.35):
+        buf = b""
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            rr, _, _ = select.select([m], [], [], max(0.0, end - time.monotonic()))
+            if not rr:
+                break
+            try:
+                chunk = os.read(m, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+        return buf
+    startup = b""
+    end = time.monotonic() + 5.0
+    while time.monotonic() < end:
+        if b"local/mock-model" in startup or b"Message mito" in startup:
+            break
+        startup += drain(0.1)
+    time.sleep(0.15)
+    drain(0.1)
+    os.write(m, b"draft")
+    draft_out = drain(0.35)
+    os.write(m, cfg["seq"].encode("latin1"))
+    susp_out = drain(0.8)
+    wp = os.waitpid(child.pid, os.WUNTRACED | os.WNOHANG)
+    stopped = bool(wp[0] == child.pid and os.WIFSTOPPED(wp[1]))
+    stop_sig = os.WSTOPSIG(wp[1]) if stopped else -1
+    raw_while_stopped = (termios.tcgetattr(s)[3] & (termios.ICANON | termios.ECHO | termios.ISIG)) == 0
+    if stopped:
+        os.killpg(child.pid, signal.SIGCONT)
+    cont_out = drain(0.6)
+    os.write(m, b"!")
+    after_bang = drain(0.35)
+    wp2 = os.waitpid(child.pid, os.WUNTRACED | os.WNOHANG)
+    still_stopped = bool(wp2[0] == child.pid and os.WIFSTOPPED(wp2[1]))
+    os.write(m, b"\\x03\\x04")
+    drain(0.3)
+    try:
+        rc = child.wait(timeout=2.0)
+    except Exception:
+        os.killpg(child.pid, signal.SIGKILL)
+        rc = child.wait()
+    print(json.dumps({
+        "stopped": stopped,
+        "stopSig": stop_sig,
+        "expectedSig": int(signal.SIGTSTP),
+        "rawWhileStopped": raw_while_stopped,
+        "stillStopped": still_stopped,
+        "hasLeaveAlt": "\\x1b[?1049l" in susp_out.decode("latin1", "ignore"),
+        "hasReenterAlt": "\\x1b[?1049h" in cont_out.decode("latin1", "ignore"),
+        "hasStub": "not yet wired to SIGTSTP" in (startup + draft_out + susp_out + cont_out + after_bang).decode("latin1", "ignore"),
+        "hasBang": "!" in after_bang.decode("latin1", "ignore"),
+        "exitCode": rc,
+        "draftTail": draft_out.decode("latin1", "ignore")[-160:],
+        "suspTail": susp_out.decode("latin1", "ignore")[-160:],
+    }))
+    os._exit(0)
+os.close(w_fd)
+os.read(r_fd, 64)
+os.close(r_fd)
+os.waitpid(pid, 0)
+`;
+      const proc = Bun.spawn(["python3", "-u", "-c", py], {
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+        env: process.env,
+      });
+      const cfg = {
+        cmd: [bin, "--provider", "local", "--model", "mock-model", "--no-approve", "--no-session"],
+        cwd: env.cwd,
+        env: { ...env.env, TERM: "xterm-256color", PI_OFFLINE: "1" },
+        seq: "\x1b[27;5;122~",
+      };
+      proc.stdin.write(JSON.stringify(cfg));
+      proc.stdin.end();
+      const outText = await new Response(proc.stdout).text();
+      const errText = await new Response(proc.stderr).text();
+      const exitCode = await proc.exited;
+      assert(exitCode === 0, errText);
+      const res = JSON.parse(outText.trim()) as {
+        stopped: boolean; stopSig: number; expectedSig: number;
+        rawWhileStopped: boolean; stillStopped: boolean;
+        hasLeaveAlt: boolean; hasReenterAlt: boolean; hasStub: boolean;
+        hasBang: boolean; exitCode: number;
+      };
+      assert(res.stopped === true, JSON.stringify(res));
+      assert(res.stopSig === res.expectedSig, JSON.stringify(res));
+      assert(res.hasLeaveAlt === true, JSON.stringify(res));
+      assert(res.rawWhileStopped === false, JSON.stringify(res));
+      assert(res.hasReenterAlt === true, JSON.stringify(res));
+      assert(res.stillStopped === false, JSON.stringify(res));
+      assert(res.hasBang === true, JSON.stringify(res));
+      assert(res.hasStub === false, JSON.stringify(res));
       assert(mock.requests.length === 0, "the suspend chord submitted the draft");
+      return "verified real SIGTSTP stop, terminal restore, SIGCONT repaint, and continued input";
     });
 
     for (const [name, input, expected] of [

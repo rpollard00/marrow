@@ -3721,9 +3721,66 @@ export default function(pi) {
     });
 
     await isolated("pkg: update --models reports model catalogs refreshed", async (ie) => {
-      const res = await runMito(bin, ["update", "--models"], ie);
-      assert(res.exitCode === 0, res.stderr);
-      assert(res.stdout.includes("Model catalogs refreshed"), res.stdout);
+      const seenPaths: string[] = [];
+      let failStatus = 0;
+      const catalogServer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(req) {
+          const url = new URL(req.url);
+          seenPaths.push(url.pathname);
+          if (failStatus !== 0) {
+            return new Response("catalog error", { status: failStatus });
+          }
+          if (url.pathname.endsWith("/api/models/providers/openai")) {
+            return Response.json([
+              {
+                id: "gpt-ext-loopback-1",
+                name: "Ext Loopback 1",
+                api: "openai-completions",
+                baseUrl: "https://api.openai.com/v1",
+                reasoning: false,
+                input: ["text"],
+                contextWindow: 128000,
+                maxTokens: 8192,
+                cost: { input: 1.0, output: 2.0, cacheRead: 0.0, cacheWrite: 0.0 },
+              },
+            ]);
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+      try {
+        const baseEnv: Record<string, string> = {
+          ...ie.env,
+          PI_MODELS_CATALOG_URL: `http://127.0.0.1:${catalogServer.port}`,
+        };
+        delete baseEnv.PI_OFFLINE;
+        const res = await runMito(bin, ["update", "--models"], { ...ie, env: baseEnv });
+        assert(res.exitCode === 0, res.stderr);
+        assert(res.stdout.includes("Model catalogs refreshed"), res.stdout);
+        assert(seenPaths.some((p) => p.includes("/api/models/providers/openai")), JSON.stringify(seenPaths));
+        const storePath = join(ie.agentDir, "models-store.json");
+        assert(existsSync(storePath), "models-store.json was not written");
+        const storeText = readFileSync(storePath, "utf8");
+        assert(storeText.includes("gpt-ext-loopback-1"), storeText);
+
+        const hitsBeforeOffline = seenPaths.length;
+        const offlineRes = await runMito(bin, ["update", "--models"], {
+          ...ie,
+          env: { ...baseEnv, PI_OFFLINE: "1" },
+        });
+        assert(offlineRes.exitCode === 0, offlineRes.stderr);
+        assert(/offline/i.test(offlineRes.stdout), offlineRes.stdout);
+        assert(seenPaths.length === hitsBeforeOffline, `expected no fetch offline, got ${JSON.stringify(seenPaths)}`);
+
+        failStatus = 500;
+        const failRes = await runMito(bin, ["update", "--models"], { ...ie, env: baseEnv });
+        assert(failRes.exitCode !== 0, `expected non-zero exit: ${JSON.stringify(failRes)}`);
+        assert(failRes.stderr.trim().length > 0, `expected error text: ${JSON.stringify(failRes)}`);
+      } finally {
+        catalogServer.stop(true);
+      }
     });
 
     await isolated("pkg: update suggests npm prefix for omitted source prefix", async (ie) => {

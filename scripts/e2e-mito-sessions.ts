@@ -14082,6 +14082,33 @@ async function main() {
       return "the extension's single rename event agreed with RPC state and the stored metadata";
     });
 
+    await runScenario("v0139.durable.sqlite-wal-replay-restores-context", async (env) => {
+      const dbPath = join(env.root, "durable-session.sqlite");
+      mock.reset();
+      mock.setTurns([
+        { text: "Acknowledged DURABLE_TOKEN_V0139." },
+        { text: "The token was DURABLE_TOKEN_V0139." },
+      ]);
+      const turn1 = await runMito(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--durable", dbPath, "Remember DURABLE_TOKEN_V0139 for later."]),
+        env,
+      );
+      assert(turn1.code === 0, JSON.stringify(turn1));
+      assert(existsSync(dbPath), "durable sqlite file was not created");
+
+      const turn2 = await runMito(
+        bin,
+        cliArgs("s9-oai", "mock-model", [...noTools(), "--print", "--no-session", "--durable", dbPath, "What token did I give you?"]),
+        env,
+      );
+      assert(turn2.code === 0, JSON.stringify(turn2));
+      assert(mock.requests.length >= 2, `expected 2 mock LLM requests, got ${mock.requests.length}`);
+      const secondReq = JSON.stringify(mock.requests[mock.requests.length - 1].body);
+      assert(secondReq.includes("DURABLE_TOKEN_V0139"), `turn 2 request missed replayed context: ${secondReq}`);
+      return "SQLite WAL durable replay restored turn 1 context into turn 2 despite --no-session";
+    });
+
   } finally {
     mock.stop();
   }
