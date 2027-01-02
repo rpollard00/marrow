@@ -15,7 +15,10 @@ function product(source: string) {
 // Restrict standalone name substitutions to copy. @Pi is a working chat
 // mention. Identifiers like thisPi, pi.json and the package paths stay intact.
 function english(source: string) {
-	return product(source).replace("what Pi and Ribo are", "how Ribo works").replace(/(?<!@)\bPi(s?)\b/g, "Ribo$1");
+	return product(source)
+		.replace("what Pi and Ribo are", "how Ribo works")
+		.replaceAll("Sign in with Radius", "Sign in remotely")
+		.replace(/(?<!@)\bPi(s?)\b/g, "Ribo$1");
 }
 
 for (const file of new Bun.Glob("plugins/*/{messages.ts,plugin.json}").scanSync(app)) {
