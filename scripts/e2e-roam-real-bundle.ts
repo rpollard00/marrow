@@ -738,7 +738,7 @@ function localServices() {
   const exchanges: URLSearchParams[] = [];
   const prompts: string[] = [];
   const answer = "The local model answered the Roam smoke test.";
-  const responses: { model: string; input: { role?: string; content?: { type: string; image_url?: string }[] }[] }[] = [];
+  const responses: { model: string; input: { type?: string; role?: string; content?: { type: string; image_url?: string }[] }[] }[] = [];
   const refreshes: string[] = [];
   const finishHeldTurn = Promise.withResolvers<void>();
   const heldText = "The local provider is holding this turn open.";
@@ -800,6 +800,74 @@ function localServices() {
         if (latest?.includes("Roam exercise SSE failure")) {
           const failure = { type: "response.failed", response: { error: { message: "Roam provider SSE failure" } } };
           return new Response(sse(delta("Partial provider answer.")) + sse(failure), { headers: sseHeaders });
+        }
+        const toolCallSse = (itemId: string, callId: string, name: string, args: object, outputIndex = 0) => {
+          const argsJson = JSON.stringify(args);
+          return sse({
+            type: "response.output_item.added", output_index: outputIndex,
+            item: { type: "function_call", id: itemId, call_id: callId, name, arguments: "" },
+          }) + sse({
+            type: "response.function_call_arguments.delta", output_index: outputIndex, item_id: itemId, delta: argsJson,
+          }) + sse({
+            type: "response.output_item.done", output_index: outputIndex,
+            item: { type: "function_call", id: itemId, call_id: callId, name, arguments: argsJson },
+          });
+        };
+        if (latest?.includes("Roam stream flicker check")) {
+          return new Response(new ReadableStream<Uint8Array>({
+            async start(controller) {
+              controller.enqueue(Buffer.from(sse({ type: "response.created", response: { id: "roam-stream-flicker" } })));
+              for (let i = 1; i <= 28; i++) {
+                controller.enqueue(Buffer.from(sse(delta(`Chunk${String(i).padStart(2, "0")} `))));
+                await Bun.sleep(50);
+              }
+              controller.enqueue(Buffer.from(sse(delta("STREAM_FLICKER_DONE.")) + sse(complete)));
+              controller.close();
+            },
+          }), { headers: sseHeaders });
+        }
+        if (latest?.includes("Roam two-step tool turn")) {
+          const toolOutputs = body.input.filter(item => item.type === "function_call_output").length;
+          if (toolOutputs === 0) {
+            return new Response(
+              sse({ type: "response.created", response: { id: "roam-two-step-1" } })
+              + sse(delta("STEP1_UNIQUE_TEXT"))
+              + toolCallSse("fc_step1", "call_step1", "bash", { command: "sleep 1.1 && echo STEP1_OK" }, 1)
+              + sse(complete),
+              { headers: sseHeaders },
+            );
+          }
+          if (toolOutputs === 1) {
+            return new Response(
+              sse({ type: "response.created", response: { id: "roam-two-step-2" } })
+              + toolCallSse("fc_step2", "call_step2", "bash", { command: "sleep 0.6 && echo STEP2_OK" }, 0)
+              + sse(complete),
+              { headers: sseHeaders },
+            );
+          }
+          return new Response(
+            sse({ type: "response.created", response: { id: "roam-two-step-3" } })
+            + sse(delta("STEP2_FINAL_ANSWER"))
+            + sse(complete),
+            { headers: sseHeaders },
+          );
+        }
+        if (latest?.includes("Roam eighteen tool rounds")) {
+          const toolOutputs = body.input.filter(item => item.type === "function_call_output").length;
+          if (toolOutputs < 18) {
+            return new Response(
+              sse({ type: "response.created", response: { id: `roam-18-${toolOutputs}` } })
+              + toolCallSse(`fc_r${toolOutputs}`, `call_r${toolOutputs}`, "bash", { command: "echo ok" }, 0)
+              + sse(complete),
+              { headers: sseHeaders },
+            );
+          }
+          return new Response(
+            sse({ type: "response.created", response: { id: "roam-18-final" } })
+            + sse(delta("EIGHTEEN_TURNS_DONE"))
+            + sse(complete),
+            { headers: sseHeaders },
+          );
         }
         return new Response(sse(delta(responsesAnswer)) + sse(complete), { headers: sseHeaders });
       }
@@ -1563,6 +1631,147 @@ async function main() {
       const errors = [...wireErrors, ...consoleMessages(view, from), body].filter(text => pattern.test(text));
       deepStrictEqual(errors, []);
     }
+
+    await scenario("Streaming deltas keep one answer row and Markdown node without flicker remounts", async () => {
+      const session = await responsesSession("Roam stream flicker");
+      const fromEvents = view.events.length;
+      const fromResponses = services.responses.length;
+      const scope = `[data-coding-session="${session}"]`;
+      await view.evaluate(`(() => {
+        const root = document.querySelector(${JSON.stringify(scope)}) ?? document.body;
+        const answerNodes = new Set();
+        const markdownNodes = new Set();
+        let removedAnswers = 0;
+        let removedMarkdowns = 0;
+        let arriveAnimations = 0;
+        const recordNode = (node) => {
+          if (!(node instanceof Element)) return;
+          if (node.matches("[data-transcript-answer]")) answerNodes.add(node);
+          if (node.matches("[data-transcript-markdown]")) markdownNodes.add(node);
+          for (const el of node.querySelectorAll("[data-transcript-answer]")) answerNodes.add(el);
+          for (const el of node.querySelectorAll("[data-transcript-markdown]")) markdownNodes.add(el);
+        };
+        const recordRemoved = (node) => {
+          if (!(node instanceof Element)) return;
+          if (node.matches("[data-transcript-answer]") || node.querySelector("[data-transcript-answer]")) removedAnswers++;
+          if (node.matches("[data-transcript-markdown]") || node.querySelector("[data-transcript-markdown]")) removedMarkdowns++;
+        };
+        const onAnimationStart = (event) => {
+          if (String(event.animationName || "").includes("text-reveal-module_arrive")) arriveAnimations++;
+        };
+        const observer = new MutationObserver((records) => {
+          for (const rec of records) {
+            for (const node of rec.addedNodes) recordNode(node);
+            for (const node of rec.removedNodes) recordRemoved(node);
+          }
+        });
+        observer.observe(root, { childList: true, subtree: true });
+        root.addEventListener("animationstart", onAnimationStart, true);
+        window.__roamFlickerTracker = {
+          stop() {
+            observer.disconnect();
+            root.removeEventListener("animationstart", onAnimationStart, true);
+            recordNode(root);
+            return {
+              distinctAnswers: answerNodes.size,
+              distinctMarkdowns: markdownNodes.size,
+              removedAnswers,
+              removedMarkdowns,
+              arriveAnimations,
+            };
+          },
+        };
+      })()`);
+      await typeAndSend("Roam stream flicker check");
+      await waitFor("POST /v1/responses for stream flicker", () => services.responses[fromResponses]);
+      await visibleText(view, transcript, "STREAM_FLICKER_DONE.");
+      await view.until("streaming answer settles as final", async () =>
+        await view.evaluate<boolean>(`document.querySelector('[data-transcript-answer="final"]')?.innerText.includes("STREAM_FLICKER_DONE.") === true`) ? true : undefined);
+      const stats = await view.evaluate<{
+        distinctAnswers: number;
+        distinctMarkdowns: number;
+        removedAnswers: number;
+        removedMarkdowns: number;
+        arriveAnimations: number;
+      }>("window.__roamFlickerTracker.stop()");
+      equal(stats.distinctAnswers, 1, `Expected 1 streaming answer row identity, got ${JSON.stringify(stats)}`);
+      equal(stats.distinctMarkdowns, 1, `Expected 1 streaming Markdown node identity, got ${JSON.stringify(stats)}`);
+      equal(stats.removedAnswers, 0, `Expected 0 removed answer rows during streaming, got ${JSON.stringify(stats)}`);
+      equal(stats.removedMarkdowns, 0, `Expected 0 removed Markdown nodes during streaming, got ${JSON.stringify(stats)}`);
+      ok(stats.arriveAnimations <= 1, `Expected at most 1 TextReveal arrive animation start, got ${JSON.stringify(stats)}`);
+      const committed = await view.evaluate<string>(`document.querySelector('[data-transcript-answer="final"]').innerText`);
+      for (let i = 1; i <= 28; i++) {
+        ok(committed.includes(`Chunk${String(i).padStart(2, "0")}`), `Missing Chunk${String(i).padStart(2, "0")} in committed answer`);
+      }
+      ok(committed.includes("STREAM_FLICKER_DONE."));
+      const errors = view.events.slice(fromEvents).flatMap(event => {
+        if (event.method !== "Console.messageAdded") return [];
+        const message = event.params?.message;
+        return message?.level === "error" && message.source !== "network" ? [String(message.text ?? "")] : [];
+      });
+      deepStrictEqual(errors, [], "Browser console errors during streaming");
+    });
+
+    await scenario("Multi-step tool turn avoids duplicate assistant text and shows non-zero step duration", async () => {
+      await responsesSession("Roam two-step tool turn");
+      const fromResponses = services.responses.length;
+      const countInTranscript = (needle: string) => view.evaluate<number>(
+        `(document.querySelector(${JSON.stringify(transcript)})?.innerText ?? "").split(${JSON.stringify(needle)}).length - 1`,
+      );
+      await typeAndSend("Roam two-step tool turn");
+      await waitFor("Step 1 POST /v1/responses", () => services.responses[fromResponses]);
+      await visibleText(view, transcript, "STEP1_UNIQUE_TEXT");
+      await waitFor("Step 2 POST /v1/responses", () => services.responses[fromResponses + 1]);
+      const midState = await view.until("Step 2 tool actively running in transcript", async () => {
+        const state = await view.evaluate<{ working: boolean; running: boolean; step1Count: number }>(`(() => {
+          const root = document.querySelector(${JSON.stringify(transcript)});
+          const text = root?.innerText ?? "";
+          return {
+            working: !!root?.querySelector('[data-transcript-working], [data-status="running"]'),
+            running: !!root?.querySelector('[data-transcript-step-row][data-status="running"], [data-transcript-working]'),
+            step1Count: text.split("STEP1_UNIQUE_TEXT").length - 1,
+          };
+        })()`);
+        if (state.running || state.working) return state;
+      });
+      equal(midState.step1Count, 1, `STEP1_UNIQUE_TEXT duplicated while Step 2 tool ran: ${JSON.stringify(midState)}`);
+      await waitFor("Step 3 final POST /v1/responses", () => services.responses[fromResponses + 2]);
+      await visibleText(view, transcript, "STEP2_FINAL_ANSWER");
+      equal(await countInTranscript("STEP1_UNIQUE_TEXT"), 1, "STEP1_UNIQUE_TEXT must appear exactly once after completion");
+      equal(await countInTranscript("STEP2_FINAL_ANSWER"), 1, "STEP2_FINAL_ANSWER must appear exactly once after completion");
+      const activityTexts = await view.evaluate<string[]>(
+        `[...document.querySelectorAll('[data-transcript-activity]')].map(el => el.innerText.trim())`,
+      );
+      ok(activityTexts.length > 0, "Expected at least one completed tool-step summary");
+      ok(activityTexts.some(text => /\b[1-9]\d*(?:\.\d+)?s\b/.test(text) && !/\b0s\b/.test(text)),
+        `Expected non-zero completed step duration (e.g. 1s or 2s), got ${JSON.stringify(activityTexts)}`);
+    });
+
+    await scenario("Default unlimited turns complete 18 consecutive tool rounds cleanly", async () => {
+      await responsesSession("Roam eighteen tool rounds");
+      const fromResponses = services.responses.length;
+      await typeAndSend("Roam eighteen tool rounds");
+      await within((async () => {
+        while (true) {
+          const count = services.responses.length - fromResponses;
+          if (count >= 19) return;
+          await Bun.sleep(100);
+        }
+      })(), "19 /v1/responses rounds for 18 tool calls", 60_000);
+      await within((async () => {
+        while (true) {
+          const found = await view.evaluate<boolean>(
+            `document.querySelector(${JSON.stringify(transcript)})?.innerText.includes("EIGHTEEN_TURNS_DONE") === true`,
+          );
+          if (found) return;
+          await Bun.sleep(100);
+        }
+      })(), "EIGHTEEN_TURNS_DONE in transcript", 30_000);
+      equal(services.responses.length - fromResponses, 19, "Expected exactly 18 tool rounds + 1 final answer");
+      const bodyText = await view.evaluate<string>("document.body.innerText");
+      ok(!/agent turn limit reached/i.test(bodyText), `Unexpected turn-limit error in UI: ${bodyText.slice(-500)}`);
+      ok(!/the answer failed/i.test(bodyText), `Unexpected answer-failed banner in UI: ${bodyText.slice(-500)}`);
+    });
 
     await scenario("Cost detail and Session info load on their session-addressed Chord contracts", async () => {
       ok(imageSession, "Expected the completed image session");
