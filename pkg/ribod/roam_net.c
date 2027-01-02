@@ -1533,7 +1533,9 @@ int32_t bp_roam_net_run_program(
     }
 
     if (pid == 0) {
-        setpgid(0, 0);
+        if (setsid() < 0) {
+            (void)setpgid(0, 0);
+        }
         close(out_pipe[0]);
         close(err_pipe[0]);
         close(exec_pipe[0]);
@@ -1547,6 +1549,13 @@ int32_t bp_roam_net_run_program(
         dup2(err_pipe[1], STDERR_FILENO);
         if (out_pipe[1] > 2) close(out_pipe[1]);
         if (err_pipe[1] > 2) close(err_pipe[1]);
+
+        /* Close inherited non-stdio FDs so child never holds parent sockets/pipes open */
+        long max_fd = sysconf(_SC_OPEN_MAX);
+        if (max_fd < 0 || max_fd > 4096) max_fd = 4096;
+        for (int fd = 3; fd < (int)max_fd; fd++) {
+            if (fd != exec_pipe[1]) close(fd);
+        }
 
         /* Clear O_NONBLOCK on child stdout/stderr */
         int fl = fcntl(STDOUT_FILENO, F_GETFL, 0);
@@ -1567,7 +1576,6 @@ int32_t bp_roam_net_run_program(
     }
 
     /* Parent */
-    setpgid(pid, pid);
     close(out_pipe[1]);
     close(err_pipe[1]);
     close(exec_pipe[1]);

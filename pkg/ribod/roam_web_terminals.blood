@@ -30,7 +30,7 @@ priv fn terminal_text(fd: i32, text: str) -> bool needs { RoamNetFfi } {
 }
 
 priv fn web_terminal_call(mut d: RoamDaemon, t: WebTerminalCall, now: i64) -> marrow.ribo_chord.WireFrame
-    needs { std.sys.Random, pty.PtySys, std.os.Libc, std.sys.Fs, RoamNetFfi, marrow.sys.PiSysFfi, marrow.cyto_sqlite.SqlSys }
+    needs { std.sys.Random, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, RoamNetFfi, marrow.sys.PiSysFfi, marrow.cyto_sqlite.SqlSys }
 {
     let call = t.call
     let id = json_opt_str_field(t.body, "terminal") ?? ""
@@ -42,8 +42,41 @@ priv fn web_terminal_call(mut d: RoamDaemon, t: WebTerminalCall, now: i64) -> ma
     }
     if t.method == 2u64 {
         let at = roam_raw(t.body, "at") ?? "{}"
-        if json_opt_str_field(at, "machine") != .Some("local") || web_agent_id(d.chord_store.db, t.session).is_none() {
+        let machine = json_opt_str_field(at, "machine") ?? "local"
+        if web_agent_id(d.chord_store.db, t.session).is_none() {
             return web_failure(call, "Session or machine unavailable")
+        }
+        if machine != "local" {
+            let ssh_row = web_ssh_lookup_host(d.chord_store.db, machine) ?? return web_failure(call, "Session or machine unavailable")
+            let remote_folder = json_opt_str_field(at, "folder") ?? "/"
+            if !marrow.ribo_client.ssh_valid_remote_path(remote_folder) {
+                return web_failure(call, "Invalid remote folder")
+            }
+            let remote_cmd = "cd -- ${marrow.ribo_client.shell_quote(remote_folder)} && exec ${marrow.ribo_client.shell_quote("/bin/sh")} -l"
+            let base_argv = match marrow.ribo_client.ssh_build_remote_argv(ssh_row.host, ssh_row.port, ssh_row.user_name, ["/bin/sh", "-lc", remote_cmd]) {
+                .Ok(v) => v
+                .Err(e) => return web_failure(call, "${e.key}: ${e.details}")
+            }
+            // Verify host reachability cleanly before allocating PTY so unreachable hosts fail deterministically
+            if web_ssh_run_on_machine(d.chord_store.db, machine, ["test", "-d", "--", remote_folder.clone()], 4000u64) is .Err(msg) {
+                return web_failure(call, msg)
+            }
+            let .Ok(key) = try mint_uuid_v4() else { return web_failure(call, "Cannot allocate terminal") }
+            let location = TerminalLocation { machine: machine.clone(), folder: remote_folder.clone() }
+            let name = json_opt_str_field(t.body, "name") ?? ssh_row.name.clone()
+            let .Ok(row) = try terminals_store_insert(d.chord_store.db, t.session, key, name, location, t.principal, now) else {
+                return web_failure(call, "Cannot save terminal")
+            }
+            let ssh_args: Vec<str> = ["-tt"]
+            for arg in base_argv { ssh_args.push(arg.clone()) }
+            let opened = spawn_live_pty("/usr/bin/ssh", ssh_args, pty.SpawnOptions { cwd: d.home_dir.clone(), size: pty.WinSize.new(rows.to_u16(), cols.to_u16()) })
+            let .Ok(pty) = move opened else {
+                let _ = try terminals_store_remove(d.chord_store.db, t.session, key)
+                return web_failure(call, "SSH terminal unavailable")
+            }
+            d.ptys.push_linear(WebPty { kept: false, id: key.clone(), session: t.session.clone(), pty, screen: RunningTerminal.new(row, cols, rows) })
+            d.web_dirty = true
+            return web_result(call, "{\"terminal\":\"$key\"}")
         }
         let cwd = json_opt_str_field(at, "folder") ?? resolve_chat_cwd(d.chord_store, t.session)
         let .Ok(folder) = try web_folder(cwd) else { return web_failure(call, "Folder unavailable") }
@@ -330,7 +363,7 @@ priv fn restore_web_terminals(mut d: RoamDaemon, now: i64) -> ()
     d.web_dirty = true
 }
 
-priv fn web_machine_terminals(db: marrow.cyto_sqlite.Db, data: str) -> Option<str>
+priv fn web_machine_terminals(db: marrow.cyto_sqlite.Db, data: str, machine: str = "local") -> Option<str>
     needs { marrow.cyto_sqlite.SqlSys, RoamNetFfi, std.sys.Fs } {
     let _ = terminals_store_init(db) ?? return .None
     let stored = terminals_store_all(db) ?? return .None
@@ -338,13 +371,13 @@ priv fn web_machine_terminals(db: marrow.cyto_sqlite.Db, data: str) -> Option<st
     let dates: Map<str, i64> = Map.new()
     let tags: Vec<(str, i64, str, str)> = []
     for t in stored {
-        if t.location.machine != "local" || t.kept.is_empty() { continue }
+        if t.location.machine != machine || t.kept.is_empty() { continue }
         ids.push(t.kept.clone())
         dates.insert(t.kept.clone(), t.opened_at)
         tags.push((t.kept.clone(), t.number, t.name.clone(), t.location.folder.clone()))
     }
     let sock = "$data/server/terminals.sock"
-    if std.sys.Fs.exists(sock) ?? false {
+    if machine == "local" && (std.sys.Fs.exists(sock) ?? false) {
         let names = kept_command(["-S",sock,"list-sessions","-F","#{session_name}"], "/", "/") ?? ""
         for name in names.lines() {
             if name.is_empty() || ids.contains(name) { continue }
@@ -366,20 +399,20 @@ priv fn web_machine_terminals(db: marrow.cyto_sqlite.Db, data: str) -> Option<st
     .Some("{\"rows\":[${std.text.join(out, ",")}],\"moreAfter\":false}")
 }
 
-priv fn web_kill_kept(db: marrow.cyto_sqlite.Db, data: str, call: u64, body: str) -> marrow.ribo_chord.WireFrame
+priv fn web_kill_kept(db: marrow.cyto_sqlite.Db, data: str, call: u64, body: str, machine: str = "local") -> marrow.ribo_chord.WireFrame
     needs { marrow.cyto_sqlite.SqlSys, RoamNetFfi, std.sys.Fs } {
     let id = json_opt_str_field(body, "kept") ?? ""
     if id.is_empty() || id.len() > 200 { return web_failure(call, "Invalid kept terminal") }
     let sock = "$data/server/terminals.sock"
     let stored = terminals_store_all(db) ?? return web_failure(call, "Cannot list terminals")
-    let running = stored.any(|row| row.kept == id && row.location.machine == "local" && row.run == .Running)
-    if stored.any(|row| row.kept == id && row.location.machine != "local") { return web_failure(call, "Wrong machine") }
-    let names = if std.sys.Fs.exists(sock) ?? false {
+    let running = stored.any(|row| row.kept == id && row.location.machine == machine && row.run == .Running)
+    if stored.any(|row| row.kept == id && row.location.machine != machine) { return web_failure(call, "Wrong machine") }
+    let names = if machine == "local" && (std.sys.Fs.exists(sock) ?? false) {
         kept_command(["-S",sock.clone(),"list-sessions","-F","#{session_name}"], "/", "/") ?? ""
     } else { "" }
     let live = names.lines().contains(id)
-    if running && !live { return web_failure(call, "Cannot confirm kept terminal status") }
-    let closed = !live || close_kept(sock, id)
+    if machine == "local" && running && !live { return web_failure(call, "Cannot confirm kept terminal status") }
+    let closed = machine != "local" || !live || close_kept(sock, id)
     if (try terminals_machine_kill(db, id, || { if closed { .Ok(()) } else { .Err("Kill refused") } })).is_err() {
         return web_failure(call, "Cannot kill kept terminal")
     }
