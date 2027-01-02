@@ -37,3 +37,180 @@ test "edit diff never gives a zero gutter number a jump target after additions" 
     assert card.diff_lines[1].mapped_line.is_none()
     assert card.diff_lines[2].mapped_line == .Some(2)
 }
+
+test "html widgets regression: concurrent SQLite connections updating widgetState preserve both updates and advance revisions 1 -> 2 -> 3" {
+    provide { std.sys.Host, marrow.cyto_sqlite.SqlSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("hw-cs-")?
+        defer { let _ = try tmp.close() }
+        let db_path = std.path.join(tmp.path(), "widgets.sqlite")
+        let wid = "widget-concurrent-state"
+
+        let db_a = marrow.cyto_sqlite.Db.open(db_path, marrow.cyto_sqlite.OPEN_READ_WRITE)?
+        defer db_a.close()
+        assert widgets_change_state(db_a, wid, [r#"["s",["seed"],1]"#]) == .Ok(1u64)
+
+        // Hold an uncommitted BEGIN IMMEDIATE write updating rev 1 -> rev 2 on db_a while
+        // db_b calls widgets_change_state on a separate connection. Without BEGIN IMMEDIATE
+        // around the read-modify-write, db_b reads stale rev 1 under WAL and overwrites db_a.
+        db_a.begin_immediate()?
+        assert widgets_change_state(db_a, wid, [r#"["s",["a"],10]"#]) == .Ok(2u64)
+
+        // With busy_timeout=0, db_b MUST fail immediately at BEGIN IMMEDIATE before reading stale rev 1.
+        let db_probe = marrow.cyto_sqlite.Db.open(db_path, marrow.cyto_sqlite.OPEN_READ_WRITE)?
+        defer db_probe.close()
+        db_probe.exec("PRAGMA busy_timeout=0;")?
+        assert widgets_change_state(db_probe, wid, [r#"["s",["probe"],1]"#]) is .Err(.StateRefused { .. })
+
+        let started: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
+        defer std.sync.Channel.release(move started)
+        let res_ch: std.sync.Channel<Result<u64, StoreError>> = std.sync.Channel.new(1u64)
+        defer std.sync.Channel.release(move res_ch)
+        let path_b = db_path.clone()
+        let wid_b = wid.clone()
+
+        scope {
+            let worker = fork {
+                match try marrow.cyto_sqlite.Db.open(path_b, marrow.cyto_sqlite.OPEN_READ_WRITE) {
+                    .Ok(db_b) => {
+                        defer db_b.close()
+                        let _ = started.send(true)
+                        let r = widgets_change_state(db_b, wid_b, [r#"["s",["b"],20]"#])
+                        let _ = res_ch.send(r)
+                    }
+                    .Err(e) => {
+                        let _ = started.send(false)
+                        let _ = res_ch.send(.Err(.StateRefused { detail: "open failed: $e" }))
+                    }
+                }
+            }
+            let started_res = try started.recv()
+            let commit_res = try db_a.commit()
+            let rev_res = try res_ch.recv()
+            std.tasks.Task.join_ok(move worker)
+            assert started_res == .Ok(true)
+            assert commit_res.is_ok()
+            let rev_b = rev_res?
+            assert rev_b == .Ok(3u64)
+        }
+
+        let final_state = match widgets_get_state(db_a, wid) {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+        assert final_state.revision == 3u64
+        assert final_state.value_json.contains("\"seed\":1")
+        assert final_state.value_json.contains("\"a\":10")
+        assert final_state.value_json.contains("\"b\":20")
+
+        // Real concurrent multi-update contention across two separate SQLite connections: zero lost updates.
+        let ch_m1: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
+        defer std.sync.Channel.release(move ch_m1)
+        let ch_m2: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
+        defer std.sync.Channel.release(move ch_m2)
+        let p1 = db_path.clone()
+        let p2 = db_path.clone()
+        let w1 = wid.clone()
+        let w2 = wid.clone()
+        scope {
+            let t1 = fork {
+                let ok = match try marrow.cyto_sqlite.Db.open(p1, marrow.cyto_sqlite.OPEN_READ_WRITE) {
+                    .Ok(d) => {
+                        defer d.close()
+                        let all_ok = true
+                        for i in 0u64..8u64 {
+                            if widgets_change_state(d, w1, ["[\"s\",[\"k1_$i\"],$i]"]).is_err() {
+                                all_ok = false
+                            }
+                        }
+                        all_ok
+                    }
+                    .Err(_) => false
+                }
+                let _ = ch_m1.send(ok)
+            }
+            let t2 = fork {
+                let ok = match try marrow.cyto_sqlite.Db.open(p2, marrow.cyto_sqlite.OPEN_READ_WRITE) {
+                    .Ok(d) => {
+                        defer d.close()
+                        let all_ok = true
+                        for i in 0u64..8u64 {
+                            if widgets_change_state(d, w2, ["[\"s\",[\"k2_$i\"],$i]"]).is_err() {
+                                all_ok = false
+                            }
+                        }
+                        all_ok
+                    }
+                    .Err(_) => false
+                }
+                let _ = ch_m2.send(ok)
+            }
+            let r1 = try ch_m1.recv()
+            let r2 = try ch_m2.recv()
+            std.tasks.Task.join_ok(move t1)
+            std.tasks.Task.join_ok(move t2)
+            assert r1 == .Ok(true) && r2 == .Ok(true)
+        }
+        let after_stress = match widgets_get_state(db_a, wid) {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+        assert after_stress.revision == 19u64
+        for i in 0u64..8u64 {
+            assert after_stress.value_json.contains("\"k1_$i\":$i")
+            assert after_stress.value_json.contains("\"k2_$i\":$i")
+        }
+
+        // Upstream store.test.ts:148: two concurrent 60-byte writes near the 1 MiB cap cannot both pass.
+        let wid_cap = "widget-concurrent-cap"
+        let pad = std.bytes.Bytes.with_capacity(STATE_BYTES_MAX)
+        for _ in 0u64..(STATE_BYTES_MAX - 108u64) { pad.push_byte('a') }
+        let pad_s = pad.to_str()?
+        assert widgets_change_state(db_a, wid_cap, ["[\"s\",[\"t\"],\"$pad_s\"]"]) == .Ok(1u64)
+
+        let ch_x: std.sync.Channel<Result<u64, StoreError>> = std.sync.Channel.new(1u64)
+        defer std.sync.Channel.release(move ch_x)
+        let ch_y: std.sync.Channel<Result<u64, StoreError>> = std.sync.Channel.new(1u64)
+        defer std.sync.Channel.release(move ch_y)
+        let px = db_path.clone()
+        let py = db_path.clone()
+        let wx = wid_cap.clone()
+        let wy = wid_cap.clone()
+        let bx = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let cy = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        scope {
+            let tx = fork {
+                match try marrow.cyto_sqlite.Db.open(px, marrow.cyto_sqlite.OPEN_READ_WRITE) {
+                    .Ok(d) => {
+                        defer d.close()
+                        let _ = ch_x.send(widgets_change_state(d, wx, ["[\"s\",[\"x\"],\"$bx\"]"]))
+                    }
+                    .Err(e) => { let _ = ch_x.send(.Err(.StateRefused { detail: "$e" })) }
+                }
+            }
+            let ty = fork {
+                match try marrow.cyto_sqlite.Db.open(py, marrow.cyto_sqlite.OPEN_READ_WRITE) {
+                    .Ok(d) => {
+                        defer d.close()
+                        let _ = ch_y.send(widgets_change_state(d, wy, ["[\"s\",[\"y\"],\"$cy\"]"]))
+                    }
+                    .Err(e) => { let _ = ch_y.send(.Err(.StateRefused { detail: "$e" })) }
+                }
+            }
+            let rx_res = try ch_x.recv()
+            let ry_res = try ch_y.recv()
+            std.tasks.Task.join_ok(move tx)
+            std.tasks.Task.join_ok(move ty)
+            let rx = rx_res?
+            let ry = ry_res?
+            let ok_one_refused = (rx == .Ok(2u64) && ry is .Err(.StateTooLarge { .. }))
+                || (ry == .Ok(2u64) && rx is .Err(.StateTooLarge { .. }))
+            assert ok_one_refused
+        }
+        let cap_final = match widgets_get_state(db_a, wid_cap) {
+            .Ok(s) => s
+            .Err(_) => { assert false; return }
+        }
+        assert cap_final.revision == 2u64
+        assert cap_final.value_json.len() <= STATE_BYTES_MAX
+    }
+}

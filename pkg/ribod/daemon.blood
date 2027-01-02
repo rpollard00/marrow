@@ -97,6 +97,8 @@ pub linear struct RoamDaemon {
     priv ptys: Vec<WebPty> = []
     priv restore_terminals: Vec<StoredTerminal> = []
     priv widget_workers: Vec<WidgetWorker> = []
+    priv widget_worker_runs: Vec<WidgetWorkerRunWaiter>
+    priv widget_rpc_ch: std.sync.Channel<WidgetWorkerRpc>
     priv web_dirty: bool = false
     priv next_prompt_refresh_ns: u64 = 0u64
     priv active_chats: Vec<ActiveChatJob>
@@ -699,6 +701,8 @@ pub fn RoamDaemon.start(options: DaemonOptions) -> RoamDaemon
         radius_streams: [],
         active_chats: Vec.new_linear<ActiveChatJob>(),
         active_threads: Vec.new_linear<ActiveThreadJob>(),
+        widget_worker_runs: Vec.new_linear<WidgetWorkerRunWaiter>(),
+        widget_rpc_ch: std.sync.Channel.unbounded<WidgetWorkerRpc>(),
         child_job_ch: std.sync.Channel.unbounded<ChatWorkerArgs>(),
         chat_job_ch: move chat_job_ch,
         thread_job_ch: move thread_job_ch,
@@ -1120,6 +1124,11 @@ priv fn handle_http_client_event(
                     return continue_file_download(mut client, host, chord_store.db, admission)
                 }
                 if !host.uploaded_folders.is_empty() { fx.web_changed = true }
+                let _ = write_socket_all(client.fd, response.view_of(), 2000)
+                return false
+            }
+            if req.path.starts_with(marrow.ribo_widgets.FRAME_PATH) {
+                let response = widget_frame_http(req, mut host, chord_store, admission, now_ms)
                 let _ = write_socket_all(client.fd, response.view_of(), 2000)
                 return false
             }
@@ -1622,7 +1631,9 @@ priv fn apply_client_effects(mut d: RoamDaemon, fx: PendingClientEffects, now_ms
             d.db_path,
             d.harness.session.coord,
             now_ms,
-            d.wake_write_fd
+            d.wake_write_fd,
+            -1,
+            move Option.Some(d.widget_rpc_ch.sink())
         ) {
             .Ok(job) => {
                 if launch.req.web_session {
@@ -1736,7 +1747,9 @@ priv fn apply_client_effects(mut d: RoamDaemon, fx: PendingClientEffects, now_ms
         let .Some(sess) = std.mem.replace(mut d.http_clients[i].session, .None) else { continue }
         if sess.hello_received && !(sess.relay_role is .Client) && !sess.holds.is_empty()
             && peer_index(d.host, sess.link_id).is_none() {
-            release_web_holds(mut d.host, mut d.admission, mut sess, .None, .None, now_ms.to_u64())
+            if release_web_holds(mut d.host, mut d.admission, mut sess, .None, .None, now_ms.to_u64()) {
+                d.web_dirty = true
+            }
         }
         d.http_clients[i].session = .Some(move sess)
     }
@@ -2008,6 +2021,9 @@ priv fn drain_active_chats(mut d: RoamDaemon, now_ms: i64) -> ()
                         .Transcript { seq } => {
                             if seq.raw > d.harness.session.coord.last_seq.raw { d.harness.session.coord.last_seq = seq }
                             if job.req.web_session { d.web_dirty = true }
+                        }
+                        .ShownThing { session, thing } => {
+                            emit_shown_thing_event(mut d, session, thing, now_ms)
                         }
                         .Delta { event, live_json: frame } => {
                             if !(job.abort_flag.with { a => a.load(.Acquire) }) {
@@ -2590,7 +2606,8 @@ priv fn pump_pending_durable_generations(mut d: RoamDaemon, now_ms: i64) -> ()
             d.harness.session.coord,
             now_ms,
             d.wake_write_fd,
-            -1
+            -1,
+            move Option.Some(d.widget_rpc_ch.sink())
         )) is .Ok(job) {
             if req.web_session {
                 let _ = try web_turn(d.chord_store.db, req.place_id, "{\"kind\":\"busy\"}", "{}")
@@ -2787,7 +2804,9 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
     drain_radius_inbound(mut d, mut pre_fx, now_tick)
     pump_carrier_launch(mut d, mut pre_fx, now_tick)
     apply_client_effects(mut d, pre_fx, now_tick)
+    drain_widget_worker_rpcs(mut d, now_tick)
     drain_active_chats(mut d, now_tick)
+    pump_widget_runs(mut d, now_tick)
     drain_active_threads(mut d, now_tick)
     if (try flush_thread_signals(mut d, now_tick)) is .Err(err) { d.thread_signal_error = .Some(.Durable { err }) }
     pump_queued_thread_mailbox(mut d, now_tick)
@@ -2841,6 +2860,10 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
 
     let revents: Vec<u32> = Vec.filled(total_fds, 0u32)
     let wait_ms = if !d.host.callbacks.is_empty() && (timeout_ms < 0 || timeout_ms > 50) { 50i32 } else { timeout_ms }
+    if widget_next_run_deadline_ms(d) is .Some(w_dl) {
+        let rem = if w_dl <= now_tick { 0i64 } else { w_dl - now_tick }
+        if rem <= 2147483647 && (wait_ms < 0 || rem < wait_ms.to_i64()) { wait_ms = rem.to_i32() }
+    }
     let rc = RoamNetFfi.poll_io(
         writing.view_of(), fds.view_of(),
         mut revents.items.slice_mut(0u64, total_fds),
@@ -2866,7 +2889,9 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
         let wake_fx = new_client_effects()
         drain_radius_inbound(mut d, mut wake_fx, now_ms)
         apply_client_effects(mut d, wake_fx, now_ms)
+        drain_widget_worker_rpcs(mut d, now_ms)
         drain_active_chats(mut d, now_ms)
+        pump_widget_runs(mut d, now_ms)
         drain_active_threads(mut d, now_ms)
     }
 
@@ -2956,7 +2981,8 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
                                 d.harness.session.coord,
                                 now_ms,
                                 d.wake_write_fd,
-                                cfd
+                                cfd,
+                                move Option.Some(d.widget_rpc_ch.sink())
                             ) {
                                 .Ok(job) => {
                                     d.active_chats.push_linear(move job)
@@ -3122,6 +3148,7 @@ pub fn RoamDaemon.step(mut d: RoamDaemon, timeout_ms: i32) -> bool
     collect_control_jobs(mut d, mut fx, now_ms)
     // 6. Apply all collected broadcasts, async chat launches, aborts, and widget surface forwards
     apply_client_effects(mut d, fx, now_ms)
+    pump_widget_runs(mut d, now_ms)
     while !d.host.failed_links.is_empty() {
         reap_failed_links(mut d)
         flush_recorded(mut d)
@@ -3272,6 +3299,8 @@ pub fn RoamDaemon.close(move d: RoamDaemon) -> ()
         ptys,
         restore_terminals: _,
         widget_workers,
+        widget_worker_runs,
+        widget_rpc_ch,
         web_dirty: _,
         next_prompt_refresh_ns: _,
         active_chats,
@@ -3292,6 +3321,12 @@ pub fn RoamDaemon.close(move d: RoamDaemon) -> ()
     } = move d
 
     close_widget_workers(move widget_workers)
+    widget_worker_runs.drain_with { move w =>
+        let WidgetWorkerRunWaiter { reply_sink, .. } = move w
+        let _ = reply_sink.send("{\"ok\":false,\"error\":\"html-widgets: the server stopped\"}")
+        std.sync.Sink.release(move reply_sink)
+    }
+    std.sync.Channel.close_drain(move widget_rpc_ch) { move item => discard_widget_worker_rpc(move item) }
     ptys.drain_with { move t =>
         LivePty.close(move t.pty)
         if t.kept { let _ = try terminals_store_set_kept(chord_store.db, t.session, t.id, t.id) }
