@@ -30,3 +30,26 @@ void bp_mito_bash_close_group(int fd, int terminate) {
     }
     close(fd);
 }
+
+int bp_mito_bash_suspend_self(void) {
+    struct sigaction ign = {0};
+    struct sigaction old_int = {0};
+    struct sigaction dfl = {0};
+    sigset_t tstp_set;
+
+    ign.sa_handler = SIG_IGN;
+    sigemptyset(&ign.sa_mask);
+    sigaction(SIGINT, &ign, &old_int);
+
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    sigaction(SIGTSTP, &dfl, NULL);
+
+    sigemptyset(&tstp_set);
+    sigaddset(&tstp_set, SIGTSTP);
+    sigprocmask(SIG_UNBLOCK, &tstp_set, NULL);
+
+    int rc = kill(0, SIGTSTP);
+    sigaction(SIGINT, &old_int, NULL);
+    return rc;
+}

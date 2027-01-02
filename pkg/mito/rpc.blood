@@ -1860,12 +1860,15 @@ pub fn RpcSession.handle_line(
         if command.trim().is_empty() {
             return [encode_rpc_err(req_id_raw, cmd, "bash requires non-empty 'command'")]
         }
+        let exclude_from_context = c_fbool(cur, "excludeFromContext") ?? false
         let (output, exit_code, truncated) = exec_rpc_bash_cmd(command, sess.cwd)
-        sess.engine.record_bash_result(command, marrow.mito_core.BashRunResult {
-            output: output.clone(),
-            exit_code: .Some(exit_code.to_i64()),
-            truncated,
-        }, timestamp)
+        if !exclude_from_context {
+            sess.engine.record_bash_result(command, marrow.mito_core.BashRunResult {
+                output: output.clone(),
+                exit_code: .Some(exit_code.to_i64()),
+                truncated,
+            }, timestamp)
+        }
         let out_lines: Vec<str> = []
         if !output.is_empty() {
             let uw = std.json.Writer.new()
@@ -1887,6 +1890,7 @@ pub fn RpcSession.handle_line(
                 w.field_i64("exitCode", exit_code.to_i64())
                 w.field_bool("cancelled", false)
                 w.field_bool("truncated", truncated)
+                w.field_bool("excludeFromContext", exclude_from_context)
             }
         }
         out_lines.push(w.finish())
@@ -2612,7 +2616,7 @@ pub fn RpcSession.handle_line_live(
     }
 
     if cmd == "compact" {
-        return provide { marrow.mito_ai.NoopAbortSignal } {
+        return provide { marrow.mito_ai.NoopAbortSignal, marrow.mito_core.NoopEngineHooks } {
             compact_rpc_live(mut sess, cur, req_id_raw, timestamp)
         }
     }
@@ -2626,7 +2630,7 @@ priv fn compact_rpc_live(
     req_id_raw: Option<str>,
     timestamp: str
 ) -> Vec<str> needs {
-    std.sys.Fs, marrow.mito_ai.LlmTransport, marrow.mito_ai.AbortSignal, marrow.mito_core.SessionObserver
+    std.sys.Fs, marrow.mito_ai.LlmTransport, marrow.mito_ai.AbortSignal, marrow.mito_core.SessionObserver, marrow.mito_core.EngineHooks
 } {
     if !sess.has_model || sess.engine.config.model.id.is_empty() {
         return [encode_rpc_err(req_id_raw, "compact", "No model selected")]
@@ -2648,9 +2652,7 @@ priv fn compact_rpc_live(
     }
     let evs: Vec<marrow.mito_core.SessionEvent> = []
     sess.is_compacting = true
-    let comp_res = provide { marrow.mito_core.NoopEngineHooks } {
-        try sess.engine.compact_with_llm_live_abortable(timestamp, keep_tail, mut evs, custom_inst)
-    }
+    let comp_res = try sess.engine.compact_with_llm_live_abortable(timestamp, keep_tail, mut evs, custom_inst)
     sess.is_compacting = false
     match comp_res {
         .Ok(summary) => {
@@ -2858,12 +2860,14 @@ priv struct RpcBashJob {
     pub req_id_raw: Option<str>
     pub command: str
     pub timestamp: str
+    pub exclude_from_context: bool = false
 }
 
 pub shareable extern service RpcBashFfi {
     fn open_group(pgid: i32) -> i32 = "bp_mito_bash_open_group"
     fn group_exists(fd: i32) -> i32 = "bp_mito_bash_group_exists"
     fn close_group(fd: i32, terminate: i32) -> () = "bp_mito_bash_close_group"
+    fn suspend_self() -> i32 = "bp_mito_bash_suspend_self"
 }
 
 pub shareable service RpcBashGroupOpen {
@@ -3134,12 +3138,102 @@ priv fn exec_rpc_bash_abortable(
     (trunc.content, code, false, was_truncated, out_spill)
 }
 
+/// Encodes an `extension_ui_request` JSONL event for `--mode rpc` clients.
+pub fn encode_rpc_ext_ui_request(req: marrow.mito_extensions.ExtUiRequest) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("type", "extension_ui_request")
+        w.field_str("id", req.id)
+        w.field_str("method", req.method)
+        w.field_str("title", req.title)
+        if !req.message.is_empty() { w.field_str("message", req.message) }
+        if !req.options.is_empty() {
+            w.field_array("options") { mut arr =>
+                for opt in req.options { arr.str(opt) }
+            }
+        }
+        if !req.placeholder.is_empty() { w.field_str("placeholder", req.placeholder) }
+        if !req.prefill.is_empty() { w.field_str("prefill", req.prefill) }
+    }
+    w.finish()
+}
+
+/// Parses an incoming `extension_ui_response` JSON object from an RPC client.
+pub fn parse_rpc_ext_ui_response(cur: std.json.Cursor) -> marrow.mito_extensions.ExtUiResponse {
+    marrow.mito_extensions.ExtUiResponse {
+        id: c_fstr(cur, "id") ?? "",
+        cancelled: c_fbool(cur, "cancelled") ?? false,
+        confirmed: c_fbool(cur, "confirmed"),
+        value: c_fstr(cur, "value"),
+    }
+}
+
+priv fn wait_rpc_direct_ui_response(
+    req: marrow.mito_extensions.ExtUiRequest,
+    stdout_lock: std.sync.Shared<std.sync.Mutex<()>>,
+    mut pending_stdin: std.bytes.Bytes,
+    mut buffered_lines: Vec<str>
+) -> marrow.mito_extensions.ExtUiResponse
+    needs { std.sys.Stdio, RpcStdinReady }
+{
+    let req_id = req.id.clone()
+    if !write_jsonl_lines_locked(stdout_lock, [encode_rpc_ext_ui_request(req)]) {
+        return marrow.mito_extensions.ExtUiResponse.cancel(req_id)
+    }
+    let read_chunk = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        // First scan any complete lines already in `pending_stdin`
+        let raw_view = pending_stdin.view_of()
+        let nl_pos: Option<u64> = for i in 0..raw_view.len() {
+            if raw_view[i] == 10u8 { break .Some(i) }
+        } else { .None }
+        if nl_pos is .Some(pos) {
+            let line = (try std.text.from_utf8_slice(raw_view[0u64..pos])).ok() ?? ""
+            let rest = std.bytes.Bytes.with_capacity(raw_view.len())
+            if pos + 1u64 < raw_view.len() {
+                rest.push_bytes(raw_view[pos + 1u64..raw_view.len()])
+            }
+            pending_stdin = rest
+            let trimmed = line.trim()
+            if trimmed.is_empty() { continue }
+            let cur = std.json.Cursor.new(std.bytes.of_str(trimmed))
+            if c_kind(cur) == .Object && c_fstr(cur, "type") == .Some("extension_ui_response") {
+                let resp = parse_rpc_ext_ui_response(cur)
+                if resp.id == req_id || resp.id.is_empty() {
+                    return marrow.mito_extensions.ExtUiResponse {
+                        id: req_id,
+                        cancelled: resp.cancelled,
+                        confirmed: resp.confirmed,
+                        value: resp.value,
+                    }
+                }
+            }
+            buffered_lines.push(trimmed)
+            continue
+        }
+        if !RpcStdinReady.wait_ready(50_000_000u64) {
+            continue
+        }
+        read_chunk.clear()
+        let .Ok(n) = try std.sys.Stdio.read_in(mut read_chunk) else {
+            return marrow.mito_extensions.ExtUiResponse.cancel(req_id)
+        }
+        if n == 0u64 {
+            return marrow.mito_extensions.ExtUiResponse.cancel(req_id)
+        }
+        pending_stdin.push_bytes(read_chunk.view_of())
+    }
+}
+
 priv fn try_exec_rpc_extension_command(
     raw_message: str,
     ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>,
-    cwd: str
+    cwd: str,
+    stdout_lock: std.sync.Shared<std.sync.Mutex<()>>,
+    mut pending_stdin: std.bytes.Bytes,
+    mut buffered_lines: Vec<str>
 ) -> Option<Result<marrow.mito_extensions.ExtCommandResult, str>>
-    needs { std.sys.Clock }
+    needs { std.sys.Clock, std.sys.Stdio, RpcStdinReady }
 {
     let trimmed = raw_message.trim()
     if !trimmed.starts_with("/") || trimmed.len() <= 1u64 {
@@ -3151,10 +3245,12 @@ priv fn try_exec_rpc_extension_command(
     }
     let opts = marrow.mito_extensions.ExtCallOptions {
         cwd: cwd.clone(),
-        has_ui: false,
+        has_ui: true,
         mode: "rpc",
     }
-    ext_host_exec_command(ext_host, slash_cmd, slash_arg, opts)
+    ext_host_exec_command_with_ui(ext_host, slash_cmd, slash_arg, opts, { req =>
+        wait_rpc_direct_ui_response(req, stdout_lock, mut pending_stdin, mut buffered_lines)
+    })
 }
 
 @derive(Copy)
@@ -3283,7 +3379,9 @@ priv fn handle_rpc_async_line(
     bash_sink: std.sync.Sink<RpcBashJob>,
     warm: IdleCacheWarmer,
     cwd: str,
-    allowed_tools: Option<Vec<str>>
+    allowed_tools: Option<Vec<str>>,
+    mut pending_stdin: std.bytes.Bytes,
+    mut buffered_lines: Vec<str>
 ) -> bool
     needs {
         std.sys.Stdio,
@@ -3300,7 +3398,8 @@ priv fn handle_rpc_async_line(
         marrow.sys.OpenSslTlsFfi,
         marrow.mito_tools.ToolExecutor,
         ExtendedToolDispatch,
-        DurableSink
+        DurableSink,
+        RpcStdinReady
     }
 {
     let trimmed = raw_line.trim()
@@ -3322,6 +3421,17 @@ priv fn handle_rpc_async_line(
         let _ = write_jsonl_lines_locked(stdout_lock, [encode_rpc_err(req_id_raw, cmd, "Durable persistence failed while $reason")])
         return false
     }
+    if cmd == "extension_ui_response" {
+        let resp = parse_rpc_ext_ui_response(cur)
+        if ExtendedToolDispatch.live_ext_bridge() is .Some(bridge) {
+            bridge.with_mutex { mut b =>
+                b.pending_dialog_resp = .Some(resp)
+            }
+            std.sync.Shared.release_mutex(move bridge)
+        }
+        return true
+    }
+
     if cmd == "abort_retry" {
         retry_state.with_mutex { mut state =>
             if std.sys.Clock.now() < state.deadline_ns { state.aborted = true }
@@ -3351,10 +3461,12 @@ priv fn handle_rpc_async_line(
         if command.trim().is_empty() {
             return write_jsonl_lines_locked(stdout_lock, [encode_rpc_err(req_id_raw, cmd, "bash requires non-empty 'command'")])
         }
+        let exclude_from_context = c_fbool(cur, "excludeFromContext") ?? false
         let _ = bash_sink.send(RpcBashJob {
             req_id_raw,
             command,
             timestamp: ts,
+            exclude_from_context,
         })
         return true
     }
@@ -3405,7 +3517,11 @@ priv fn handle_rpc_async_line(
             }
         }
         // N05: Execute registered Bun extension slash commands locally without hitting HTTP!
-        if try_exec_rpc_extension_command(raw_message, ext_host, cwd) is .Some(ext_res) {
+        if raw_message.trim().starts_with("/") {
+            let store_snap = sess_box.with_mutex { s => s.engine.store.clone() }
+            ext_host_sync_session(ext_host, store_snap)
+        }
+        if try_exec_rpc_extension_command(raw_message, ext_host, cwd, stdout_lock, mut pending_stdin, mut buffered_lines) is .Some(ext_res) {
             return match ext_res {
                 .Ok(res) => {
                     let pending: Vec<marrow.mito_extensions.ExtCommandResult> = [res.clone()]
@@ -3422,7 +3538,7 @@ priv fn handle_rpc_async_line(
                                 c_fbool(options, "expandPromptTemplates") ?? false
                             } else { false }
                             if expand && c_fstr(item, "content") is .Some(text)
-                                && try_exec_rpc_extension_command(text, ext_host, cwd) is .Some(nested) {
+                                && try_exec_rpc_extension_command(text, ext_host, cwd, stdout_lock, mut pending_stdin, mut buffered_lines) is .Some(nested) {
                                 if pending.len() >= 64u64 {
                                     return write_jsonl_lines_locked(stdout_lock, [encode_rpc_err(req_id_raw, cmd, "Nested extension command limit exceeded")])
                                 }
@@ -3609,6 +3725,8 @@ priv fn handle_rpc_async_line(
         _ => ""
     }
     if !before_event.is_empty() && ext_host_handles(ext_host, before_event) {
+        let store_snap = sess_box.with_mutex { s => s.engine.store.clone() }
+        ext_host_sync_session(ext_host, store_snap)
         let event = std.json.Writer.new()
         event.object { mut w =>
             w.field_str("type", before_event)
@@ -3623,8 +3741,10 @@ priv fn handle_rpc_async_line(
                 if c_fstr(cur, "sessionPath") is .Some(path) { w.field_str("targetSessionFile", path) }
             }
         }
-        let opts = marrow.mito_extensions.ExtCallOptions { cwd: sess_box.with_mutex { s => s.cwd.clone() }, mode: "rpc" }
-        if ext_host_emit_event(ext_host, before_event, event.finish(), opts) is .Some(result) && result.action == "cancel" {
+        let opts = marrow.mito_extensions.ExtCallOptions { cwd: sess_box.with_mutex { s => s.cwd.clone() }, has_ui: true, mode: "rpc" }
+        if ext_host_emit_event_with_ui(ext_host, before_event, event.finish(), opts, { req =>
+            wait_rpc_direct_ui_response(req, stdout_lock, mut pending_stdin, mut buffered_lines)
+        }) is .Some(result) && result.action == "cancel" {
             let response = std.json.Writer.new()
             response.object { mut w =>
                 write_rpc_id(mut w, req_id_raw)
@@ -3757,7 +3877,7 @@ priv fn run_rpc_bash_worker(
         ub_pw.object { mut w =>
             w.field_str("type", "user_bash")
             w.field_str("command", bjob.command)
-            w.field_bool("excludeFromContext", false)
+            w.field_bool("excludeFromContext", bjob.exclude_from_context)
             w.field_str("cwd", bw_cwd)
         }
         let command = bw_sess.with_mutex { s =>
@@ -3841,7 +3961,9 @@ priv fn run_rpc_bash_worker(
                 }
             }
         }
-        bw_sess.with_mutex { mut s => s.engine.record_bash_result(bjob.command, result, bjob.timestamp) }
+        if !bjob.exclude_from_context {
+            bw_sess.with_mutex { mut s => s.engine.record_bash_result(bjob.command, result, bjob.timestamp) }
+        }
         let out_lines: Vec<str> = []
         if !result.cancelled && !result.output.is_empty() {
             let uw = std.json.Writer.new()
@@ -3863,6 +3985,7 @@ priv fn run_rpc_bash_worker(
                 w.field_i64("exitCode", result.exit_code ?? -1i64)
                 w.field_bool("cancelled", result.cancelled)
                 w.field_bool("truncated", result.truncated)
+                w.field_bool("excludeFromContext", bjob.exclude_from_context)
                 if result.full_output_path is .Some(fp) {
                     w.field_str("fullOutputPath", fp)
                 }
@@ -4131,15 +4254,28 @@ priv fn run_rpc_prompt_worker(
                 }
                 let cs_http = cs.share()
                 let cs_signal = cs.share()
+                let cmp_sg = w_eng_streaming.share()
+                let cmp_fc = std.sync.Shared.new_atomic(false)
+                defer std.sync.Shared.release_atomic(move cmp_fc)
                 let output = w_sess.with_mutex { mut s =>
+                    ext_host_sync_session(w_ext, s.engine.store)
+                    let retry_policy = marrow.mito_ai.RetryPolicy {
+                        enabled: s.engine.config.retry_enabled,
+                        max_retries: s.engine.config.max_retries.to_u64(),
+                        base_delay_ms: s.engine.config.retry_base_delay_ms,
+                        max_agent_delay_ms: s.engine.config.retry_max_delay_ms,
+                    }
                     provide {
                         LockedLiveJsonObserver(w_out, w_retry, true),
+                        RpcRetryObserver(w_out, w_retry, retry_policy),
+                        ExtensionEngineHooks(w_ext, s.cwd.clone(), "rpc", cmp_sg, cmp_fc),
                         marrow.mito_ai.ObservedCancellableHttpTransport(cs_http),
                         marrow.mito_ai.CancelAbortSignal(cs_signal)
                     } {
                         compact_rpc_live(mut s, cur, req_id, job.timestamp)
                     }
                 }
+                std.sync.Shared.release_atomic(move cmp_sg)
                 w_cancel.with_mutex { mut opt =>
                     let old = std.mem.take(mut opt)
                     close_opt_cancel(move old)
@@ -4163,6 +4299,7 @@ priv fn run_rpc_prompt_worker(
                 (snapshot, s.driver, s.mcp_specs.clone(), s.proxy_opts.clone(), s.cwd.clone(), turn_auth(s.registry, s.engine.config, w_args.offline))
             }
             let eng = eng_snapshot
+            ext_host_sync_session(w_ext, eng.store)
             let was_aborted = false
 
             if driver != .Native {
@@ -4299,11 +4436,64 @@ priv fn read_rpc_async_input(
 {
     let read_chunk = std.bytes.Bytes.with_capacity(4096u64)
     let pending = std.bytes.Bytes.with_capacity(4096u64)
+    let buffered_lines: Vec<str> = []
     let keep_reading = true
     let shutdown_by_ext = false
     let shutdown_by_sig = false
 
     while keep_reading {
+        // Flush any buffered lines received during direct interactive UI waits.
+        while !buffered_lines.is_empty() && keep_reading {
+            let .Ok(bline) = try buffered_lines.remove(0u64) else { break }
+            if !handle_rpc_async_line(
+                bline, sess_box, stdout_lock, streaming_flag, engine_streaming_flag, abort_requested,
+                retry_state, cancel_box, live_steer, live_followup, bash_aborted, ext_host,
+                job_sink, bash_sink, warm, cwd, allowed_tools, mut pending, mut buffered_lines
+            ) {
+                keep_reading = false
+                break
+            }
+        }
+        if !keep_reading { break }
+        // Drain worker-side extension tool partial updates and pending extension_ui_request dialogs.
+        if ExtendedToolDispatch.live_ext_bridge() is .Some(bridge) {
+            let (partials, dlg_req) = bridge.with_mutex { mut b =>
+                let ps = std.mem.take(mut b.partial_updates)
+                let dr: Option<marrow.mito_extensions.ExtUiRequest> = match b.pending_dialog_req {
+                    .Some(req) if b.pending_dialog_emitted_id != .Some(req.id.clone()) => {
+                        b.pending_dialog_emitted_id = .Some(req.id.clone())
+                        .Some(req.clone())
+                    }
+                    _ => .None
+                }
+                (ps, dr)
+            }
+            std.sync.Shared.release_mutex(move bridge)
+            if !partials.is_empty() {
+                let lines: Vec<str> = []
+                for ev in partials {
+                    let uw = std.json.Writer.new()
+                    uw.object { mut w =>
+                        w.field_str("type", "tool_execution_update")
+                        w.field_str("toolCallId", ev.tool_call_id)
+                        w.field_str("toolName", ev.tool_name)
+                        write_raw_json_or(mut w, "args", ev.args_json, "{}")
+                        w.field_object("partialResult") { mut pr =>
+                            write_content_blocks(mut pr, ev.partial_result.content)
+                            pr.field_bool("isError", ev.partial_result.is_error)
+                            if ev.partial_result.details_json is .Some(dj) {
+                                write_raw_json_or(mut pr, "details", dj, "null")
+                            }
+                        }
+                    }
+                    lines.push(uw.finish())
+                }
+                let _ = write_jsonl_lines_locked(stdout_lock, lines)
+            }
+            if dlg_req is .Some(req) {
+                let _ = write_jsonl_lines_locked(stdout_lock, [encode_rpc_ext_ui_request(req)])
+            }
+        }
         if !(streaming_flag.with { a => a.load(.SeqCst) }) {
             sess_box.with_mutex { mut s => warm.commit_usage(mut s.engine.store) }
         }
@@ -4360,7 +4550,9 @@ priv fn read_rpc_async_input(
                     bash_sink,
                     warm,
                     cwd,
-                    allowed_tools
+                    allowed_tools,
+                    mut pending,
+                    mut buffered_lines
                 ) {
                     keep_reading = false
                     break
@@ -4375,6 +4567,7 @@ priv fn read_rpc_async_input(
 
     if keep_reading && !pending.is_empty() {
         let line = (try std.text.from_utf8_slice(pending.view_of())).ok() ?? ""
+        pending.clear()
         let _ = handle_rpc_async_line(
             line,
             sess_box,
@@ -4392,7 +4585,9 @@ priv fn read_rpc_async_input(
             bash_sink,
             warm,
             cwd,
-            allowed_tools
+            allowed_tools,
+            mut pending,
+            mut buffered_lines
         )
     }
     (shutdown_by_sig, shutdown_by_ext)

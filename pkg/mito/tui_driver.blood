@@ -344,7 +344,7 @@ priv fn show_tui_mcp_manager(mut st: marrow.mito_tui.TuiState, configs: Vec<McpS
         let status = if cfg.enabled { "enabled" } else { "disabled" }
         lines.push("  - ${cfg.name} ($status)")
     }
-    st.push_notice(marrow.mito_ai.join_strs(lines, "\n"), false)
+    st.open_mcp_manager(marrow.mito_ai.join_strs(lines, "\n"))
 }
 
 priv fn tui_mcp_configs(
@@ -1163,6 +1163,234 @@ pub fn apply_ext_ui_updates_to_state(
     changed
 }
 
+/// Applies additional extension UI mutations (`setEditorText`, `pasteToEditor`, `setTheme`,
+/// `setWorkingMessage`) to `TuiState`.
+pub fn apply_ext_ui_extra_to_state(
+    mut st: marrow.mito_tui.TuiState,
+    editor_text_updates: [marrow.mito_extensions.ExtEditorTextUpdate],
+    theme_updates: [str],
+    working_message_updates: [Option<str>]
+) -> bool {
+    let changed = false
+    for et in editor_text_updates {
+        if et.mode == "paste" {
+            st.editor.insert_paste(et.text)
+        } else {
+            st.editor.set_text(et.text)
+        }
+        changed = true
+    }
+    for th in theme_updates {
+        if !th.trim().is_empty() {
+            st.theme = th.trim()
+            changed = true
+        }
+    }
+    for wm in working_message_updates {
+        st.status_message = match wm {
+            .Some(s) => s.clone()
+            .None => ""
+        }
+        changed = true
+    }
+    changed
+}
+
+/// Opens the matching `ExtDialog` overlay on `st` for an extension `ctx.ui.{confirm,select,input,editor}` request.
+pub fn open_ext_dialog_from_request(
+    mut st: marrow.mito_tui.TuiState,
+    req: marrow.mito_extensions.ExtUiRequest
+) -> () {
+    let kind: marrow.mito_tui.ExtDialogKind = match req.method {
+        "confirm" => .Confirm
+        "select" => .Select
+        "input" => .Input
+        "editor" => .Editor
+        _ => .Confirm
+    }
+    st.open_ext_dialog(
+        req.id,
+        kind,
+        req.title,
+        req.message,
+        req.options,
+        req.placeholder,
+        req.prefill
+    )
+}
+
+/// Runs a modal stdin/repaint loop for a TUI main-thread extension `ctx.ui.{confirm,select,input,editor}` dialog.
+priv fn run_tui_ext_dialog_modal(
+    req: marrow.mito_extensions.ExtUiRequest,
+    tui_box: std.sync.Shared<std.sync.Mutex<marrow.mito_tui.TuiSession>>,
+    stdout_fd: std.os.Fd
+) -> marrow.mito_extensions.ExtUiResponse
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }
+{
+    let req_id = req.id.clone()
+    tui_box.with_mutex { mut sess =>
+        open_ext_dialog_from_request(mut sess.state, req)
+    }
+    paint_tui_box(tui_box)
+
+    let poller_opt: Option<std.sys.Poller> = open_stdin_poller()
+    defer {
+        if std.mem.take(mut poller_opt) is .Some(p) {
+            let pp = p
+            let _ = (try std.sys.Poll.close(mut pp)).ok()
+        }
+    }
+    let poll_evs: Vec<std.sys.PollEvent> = Vec.with_capacity(8u64)
+    let read_buf = std.bytes.Bytes.with_capacity(1024u64)
+    loop {
+        if poll_and_apply_winsize(stdout_fd, tui_box) {
+            paint_tui_box(tui_box)
+        }
+        let ready = match std.mem.take(mut poller_opt) {
+            .Some(poller) => {
+                let p = poller
+                let n = (try std.sys.Poll.wait(mut p, mut poll_evs, .Some(25_000_000u64))).ok() ?? 0u64
+                poller_opt = .Some(p)
+                n > 0u64
+            }
+            .None => {
+                let _ = (try std.tasks.sleep(std.time.millis(25))).ok()
+                false
+            }
+        }
+        let actions: Vec<marrow.mito_tui.EditorAction> = if ready {
+            read_buf.clear()
+            let got = (try std.sys.Stdio.read_in(mut read_buf)).ok() ?? 0u64
+            if got == 0u64 {
+                tui_box.with_mutex { mut sess => sess.state.overlay = .None }
+                paint_tui_box(tui_box)
+                return marrow.mito_extensions.ExtUiResponse.cancel(req_id)
+            }
+            tui_box.with_mutex { mut sess => sess.feed_bytes(read_buf.view_of()) }
+        } else if has_pending_escape(tui_box) {
+            flush_pending_escape_actions(tui_box)
+        } else {
+            []
+        }
+        if !actions.is_empty() {
+            for act in actions {
+                if act is .OverlayResult { outcome: .ExtDialogResponse { id, cancelled, confirmed, value } } {
+                    paint_tui_box(tui_box)
+                    return marrow.mito_extensions.ExtUiResponse {
+                        id: id.clone(),
+                        cancelled,
+                        confirmed,
+                        value: value.clone(),
+                    }
+                }
+                if act is .OverlayResult { outcome: .Cancelled } || act == .Quit {
+                    tui_box.with_mutex { mut sess => sess.state.overlay = .None }
+                    paint_tui_box(tui_box)
+                    return marrow.mito_extensions.ExtUiResponse.cancel(req_id)
+                }
+            }
+            paint_tui_box(tui_box)
+        }
+    }
+}
+
+priv fn apply_ext_ui_updates_box_full(
+    tui_box: std.sync.Shared<std.sync.Mutex<marrow.mito_tui.TuiSession>>,
+    notifications: [marrow.mito_extensions.ExtNotification],
+    status_updates: [marrow.mito_extensions.ExtStatusUpdate],
+    widget_updates: [marrow.mito_extensions.ExtWidgetUpdate],
+    title_updates: [Option<str>],
+    editor_text_updates: [marrow.mito_extensions.ExtEditorTextUpdate],
+    theme_updates: [str],
+    working_message_updates: [Option<str>]
+) -> bool needs { std.sys.Stdio } {
+    let base = apply_ext_ui_updates_box(tui_box, notifications, status_updates, widget_updates, title_updates)
+    let extra = tui_box.with_mutex { mut sess =>
+        apply_ext_ui_extra_to_state(mut sess.state, editor_text_updates, theme_updates, working_message_updates)
+    }
+    base || extra
+}
+
+/// Resolves registered extension shortcuts against active TUI keybindings (built-ins win).
+pub fn resolve_tui_extension_shortcut_keys(
+    ext_host: std.sync.Shared<std.sync.Mutex<Vec<marrow.mito_extensions.ExtensionHost>>>,
+    km: marrow.mito_tui.KeybindingMap
+) -> (Vec<str>, Vec<str>) {
+    let raw = ext_host_shortcuts(ext_host)
+    if raw.is_empty() { return ([], []) }
+    let builtin_entries: Vec<marrow.mito_extensions.ExtKeybindingEntry> = []
+    let actions: Vec<str> = [
+        "app.interrupt", "app.clear", "app.exit", "app.suspend", "app.thinking.cycle",
+        "app.model.cycleForward", "app.model.cycleBackward", "app.model.select",
+        "app.tools.expand", "app.thinking.toggle", "app.editor.external",
+        "app.message.followUp", "app.message.dequeue", "app.clipboard.pasteImage",
+        "app.copy", "tui.input.submit", "tui.input.newLine", "tui.input.tab",
+    ]
+    for a in actions {
+        let keys_for_action = km.get_keys(a)
+        if !keys_for_action.is_empty() {
+            builtin_entries.push(marrow.mito_extensions.ExtKeybindingEntry {
+                action: a.clone(),
+                keys: keys_for_action,
+                reserved: true,
+            })
+        }
+    }
+    let resolved = marrow.mito_extensions.resolve_extension_shortcuts(raw, builtin_entries)
+    let keys: Vec<str> = []
+    for sc in resolved.shortcuts {
+        keys.push(sc.key.clone())
+    }
+    (keys, resolved.warnings)
+}
+
+/// Restores terminal state, invokes `suspend_fn` (which sends `SIGTSTP` and returns on `SIGCONT`),
+/// then restores raw mode, alt-screen, window size, resume token, and repaints the TUI.
+pub fn suspend_tui_session(
+    stdin_fd: std.os.Fd,
+    stdout_fd: std.os.Fd,
+    orig_mode: std.sys.TtyMode,
+    tui_box: std.sync.Shared<std.sync.Mutex<marrow.mito_tui.TuiSession>>,
+    mut resume_reporter: marrow.mito_tui.ProgramResumeReporter,
+    cur_cmd: Option<marrow.mito_tui.ProgramResumeCommand>,
+    resume_pid: u64,
+    suspend_fn: () -> Result<(), str>
+) -> Result<(), str>
+    needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock }
+{
+    let leave_bytes: Vec<u8> = tui_box.with_mutex { sess =>
+        let ls = sess.renderer.leave_sequence()
+        let out: Vec<u8> = []
+        let v = ls.view_of()
+        for i in 0..v.len() { out.push(v[i]) }
+        out
+    }
+    if !leave_bytes.is_empty() {
+        let _ = (try std.sys.Stdio.write_out(leave_bytes[0..leave_bytes.len()])).ok()
+    }
+    let _ = try std.sys.Tty.restore(stdin_fd, orig_mode)
+
+    let susp_res = suspend_fn()
+
+    let _ = try std.sys.Tty.raw_mode(stdin_fd)
+    let enter_bytes: Vec<u8> = tui_box.with_mutex { sess =>
+        let es = sess.renderer.enter_sequence()
+        let out: Vec<u8> = []
+        let v = es.view_of()
+        for i in 0..v.len() { out.push(v[i]) }
+        out
+    }
+    if !enter_bytes.is_empty() {
+        let _ = (try std.sys.Stdio.write_out(enter_bytes[0..enter_bytes.len()])).ok()
+    }
+    let _ = poll_and_apply_winsize(stdout_fd, tui_box)
+    if resume_reporter.report_again(cur_cmd, resume_pid, (std.time.wall_ns() / 1_000_000_000).to_u64()) is .Some(seq) {
+        let _ = (try std.sys.Stdio.write_out(std.bytes.of_str(seq).view_of())).ok()
+    }
+    paint_tui_box(tui_box)
+    susp_res
+}
+
 priv fn apply_ext_ui_updates_box(
     tui_box: std.sync.Shared<std.sync.Mutex<marrow.mito_tui.TuiSession>>,
     notifications: [marrow.mito_extensions.ExtNotification],
@@ -1225,9 +1453,11 @@ priv fn apply_tui_extension_messages(
             _ => ()
         }
     }
-    let _ = apply_ext_ui_updates_box(
+    let _ = apply_ext_ui_updates_box_full(
         tui_box, res.notifications.view_of(), res.status_updates.view_of(),
         res.widget_updates.view_of(), res.title_updates.view_of(),
+        res.editor_text_updates.view_of(), res.theme_updates.view_of(),
+        res.working_message_updates.view_of()
     )
 }
 
@@ -1240,6 +1470,7 @@ priv fn start_tui_extension_session(
     mut pending_prompts: Vec<str>,
 ) -> () needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     paint_tui_box(tui_box)
+    ext_host_sync_session(ext_host, store)
     let opts = marrow.mito_extensions.ExtCallOptions { cwd: store.header.cwd.clone(), has_ui: true, mode: "tui" }
     let w = std.json.Writer.new()
     w.object { mut w =>
@@ -1283,7 +1514,7 @@ priv layer TuiExtensionEngineHooks(
     first_context: std.sync.Shared<std.sync.Atomic<bool>>,
     active_bash: std.sync.Shared<std.sync.Mutex<Option<str>>>
 ): marrow.mito_core.EngineHooks
-    needs { std.sys.Clock }
+    needs { std.sys.Clock, ExtendedToolDispatch }
 {
     fn on_refresh_active_tools() -> Option<Vec<str>> {
         ext_active_tool_names(ext_host)
@@ -1293,6 +1524,10 @@ priv layer TuiExtensionEngineHooks(
         if tool_name == "bash" {
             active_bash.with_mutex { mut id => id = .Some(tool_call_id.clone()) }
         }
+        if ExtendedToolDispatch.live_ext_bridge() is .Some(bridge) {
+            bridge.with_mutex { mut b => b.active_tool_call_id = .Some(tool_call_id.clone()) }
+            std.sync.Shared.release_mutex(move bridge)
+        }
         marrow.mito_core.ToolUpdateToken {
             tool_call_id: tool_call_id.clone(), tool_name: tool_name.clone(), args_json: args_json.clone(), seq: 0u64,
         }
@@ -1301,6 +1536,10 @@ priv layer TuiExtensionEngineHooks(
     fn settle_tool_update(token: marrow.mito_core.ToolUpdateToken) -> () {
         if token.tool_name == "bash" {
             active_bash.with_mutex { mut id => id = .None }
+        }
+        if ExtendedToolDispatch.live_ext_bridge() is .Some(bridge) {
+            bridge.with_mutex { mut b => b.active_tool_call_id = .None }
+            std.sync.Shared.release_mutex(move bridge)
         }
     }
 
@@ -1443,6 +1682,50 @@ priv layer TuiExtensionEngineHooks(
         }
         marrow.mito_core.NextTurnSnapshot {}
     }
+    fn on_session_before_compact(event: marrow.mito_core.SessionBeforeCompactEvent) -> Option<marrow.mito_core.CustomCompactionResult> {
+        let (custom, res_opt) = dispatch_ext_session_before_compact(ext_host, event, cwd, if has_ui { "tui" } else { "rpc" }, has_ui)
+        if res_opt is .Some(res) {
+            let _ = tui_box.with_mutex { mut sess =>
+                let c1 = apply_ext_ui_updates_to_state(
+                    mut sess.state,
+                    res.notifications.view_of(),
+                    res.status_updates.view_of(),
+                    res.widget_updates.view_of(),
+                    res.title_updates.view_of()
+                )
+                let c2 = apply_ext_ui_extra_to_state(
+                    mut sess.state,
+                    res.editor_text_updates.view_of(),
+                    res.theme_updates.view_of(),
+                    res.working_message_updates.view_of()
+                )
+                c1 || c2
+            }
+        }
+        custom
+    }
+
+    fn on_session_compact(event: marrow.mito_core.SessionCompactEvent) -> () {
+        if dispatch_ext_session_compact(ext_host, event, cwd, if has_ui { "tui" } else { "rpc" }, has_ui) is .Some(res) {
+            let _ = tui_box.with_mutex { mut sess =>
+                let c1 = apply_ext_ui_updates_to_state(
+                    mut sess.state,
+                    res.notifications.view_of(),
+                    res.status_updates.view_of(),
+                    res.widget_updates.view_of(),
+                    res.title_updates.view_of()
+                )
+                let c2 = apply_ext_ui_extra_to_state(
+                    mut sess.state,
+                    res.editor_text_updates.view_of(),
+                    res.theme_updates.view_of(),
+                    res.working_message_updates.view_of()
+                )
+                c1 || c2
+            }
+        }
+    }
+
     fn try_acquire_streaming() -> bool {
         marrow.mito_core.atomic_try_acquire_stream_flag(streaming_flag)
     }
@@ -2144,6 +2427,99 @@ priv fn append_wind_down_submits(mut deferred: Vec<str>, live_remaining: Vec<str
     for text in this_turn { deferred.push(text.clone()) }
 }
 
+/// Routes a streaming `.Submit` (`Enter`), `.QueueFollowUp` (`Alt+Enter`), or `.DequeueFollowUp` (`Alt+Up`)
+/// action against the live steering and follow-up queues shared with the worker.
+pub fn handle_streaming_queue_action(
+    act: marrow.mito_tui.EditorAction,
+    has_backlog: bool,
+    live_steer: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    live_followup: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+    mut deferred_this_turn: Vec<str>,
+    mut st: marrow.mito_tui.TuiState
+) -> bool {
+    match act {
+        .Submit { text } => {
+            if text.trim() == "/tree" {
+                st.push_notice(
+                    "Wait for the current response to finish before navigating the session tree.", true,
+                )
+                return true
+            }
+            if route_streaming_submit(text, has_backlog, mut deferred_this_turn) is .Some(steer) {
+                live_steer.with_mutex { mut q => q.push(steer) }
+            }
+            true
+        }
+        .QueueFollowUp { text } => {
+            if text.trim() == "/tree" {
+                st.push_notice(
+                    "Wait for the current response to finish before navigating the session tree.", true,
+                )
+                return true
+            }
+            if route_streaming_submit(text, has_backlog, mut deferred_this_turn) is .Some(followup) {
+                live_followup.with_mutex { mut q => q.push(followup) }
+            }
+            true
+        }
+        .DequeueFollowUp => {
+            let popped_steer = live_steer.with_mutex { mut q => std.mem.take(mut q) }
+            let popped_fu = live_followup.with_mutex { mut q => std.mem.take(mut q) }
+            let kept_deferred: Vec<str> = []
+            for item in std.mem.take(mut deferred_this_turn) {
+                if item.trim().starts_with("/") {
+                    kept_deferred.push(item.clone())
+                } else {
+                    popped_fu.push(item.clone())
+                }
+            }
+            deferred_this_turn = kept_deferred
+            if st.editor.text().trim().is_empty() && (!popped_steer.is_empty() || !popped_fu.is_empty()) {
+                st.queued_steers = popped_steer
+                st.queued_follow_ups = popped_fu
+                let restored = st.restore_queued_messages_to_editor(false)
+                if restored > 0u64 {
+                    st.status_message = "Restored queued message"
+                }
+            } else {
+                st.queued_steers = []
+                st.queued_follow_ups = []
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Reconciles `TuiState` queues after a streaming turn completes or is aborted by `Escape`.
+/// On abort, restores any undelivered steering/follow-up messages back into the editor.
+pub fn finalize_streaming_queues_after_turn(
+    mut st: marrow.mito_tui.TuiState,
+    remaining_steer: Vec<str>,
+    remaining_fu: Vec<str>,
+    mut deferred_this_turn: Vec<str>,
+    aborted_by_user: bool
+) -> Vec<str> {
+    if aborted_by_user {
+        let restore_fu = remaining_fu.clone()
+        for item in std.mem.take(mut deferred_this_turn) {
+            if !item.trim().starts_with("/") {
+                restore_fu.push(item.clone())
+            }
+        }
+        st.queued_steers = remaining_steer.clone()
+        st.queued_follow_ups = restore_fu
+        let _ = st.restore_queued_messages_to_editor(false)
+        return []
+    }
+    st.queued_steers = remaining_steer.clone()
+    st.queued_follow_ups = remaining_fu.clone()
+    let combined: Vec<str> = []
+    for s in remaining_steer { combined.push(s.clone()) }
+    for f in remaining_fu { combined.push(f.clone()) }
+    combined
+}
+
 priv fn next_deferred_submit(mut deferred: Vec<str>) -> Option<marrow.mito_tui.EditorAction> {
     match try deferred.remove(0u64) {
         .Ok(text) => .Some(.Submit { text })
@@ -2452,6 +2828,7 @@ priv fn run_tui_turn_abortable(
             defer std.sync.Shared.release_mutex(move active_bash)
             let local_eng = eng_in.clone()
             local_eng.clear_abort()
+            ext_host_sync_session(w_ext, local_eng.store)
             let input_opts = marrow.mito_extensions.ExtCallOptions { cwd: w_cwd.clone(), mode: "tui", has_ui: true }
             let hook_errors: Vec<marrow.mito_extensions.ExtLoadError> = []
             let input = apply_extension_input(w_ext, input_opts, w_prompt, w_images, "interactive", mut hook_errors)
@@ -2517,8 +2894,67 @@ priv fn run_tui_turn_abortable(
             }
             if !finished {
                 let resized = poll_and_apply_winsize(stdout_fd, tui_box)
-                let ticked = tui_box.with_mutex { mut sess => advance_stream_spinner(mut sess.state, mut last_tick) }
-                if resized || ticked {
+                let bridge_updated = false
+                if ExtendedToolDispatch.live_ext_bridge() is .Some(bridge) {
+                    let (partials, ui_list, dlg_req) = bridge.with_mutex { mut b =>
+                        let ps = std.mem.take(mut b.partial_updates)
+                        let us = std.mem.take(mut b.pending_ui_updates)
+                        let dr: Option<marrow.mito_extensions.ExtUiRequest> = match b.pending_dialog_req {
+                            .Some(req) if b.pending_dialog_emitted_id != .Some(req.id.clone()) => {
+                                b.pending_dialog_emitted_id = .Some(req.id.clone())
+                                .Some(req.clone())
+                            }
+                            _ => .None
+                        }
+                        (ps, us, dr)
+                    }
+                    std.sync.Shared.release_mutex(move bridge)
+                    if !partials.is_empty() {
+                        let applied = tui_box.with_mutex { mut sess =>
+                            let any = false
+                            for ev in partials {
+                                if apply_tool_update_to_tui(mut sess.state, ev) { any = true }
+                            }
+                            any
+                        }
+                        if applied { bridge_updated = true }
+                    }
+                    for ui_u in ui_list {
+                        if apply_ext_ui_updates_box_full(
+                            tui_box,
+                            ui_u.notifications.view_of(),
+                            ui_u.status_updates.view_of(),
+                            ui_u.widget_updates.view_of(),
+                            ui_u.title_updates.view_of(),
+                            ui_u.editor_text_updates.view_of(),
+                            ui_u.theme_updates.view_of(),
+                            ui_u.working_message_updates.view_of()
+                        ) {
+                            bridge_updated = true
+                        }
+                    }
+                    if dlg_req is .Some(req) {
+                        tui_box.with_mutex { mut sess =>
+                            open_ext_dialog_from_request(mut sess.state, req)
+                        }
+                        bridge_updated = true
+                    }
+                }
+                let cur_steer = live_steer.with_mutex { q => q.clone() }
+                let cur_fu = live_followup.with_mutex { q => q.clone() }
+                let ticked = tui_box.with_mutex { mut sess =>
+                    let synced = false
+                    if sess.state.queued_steers != cur_steer {
+                        sess.state.queued_steers = cur_steer
+                        synced = true
+                    }
+                    if sess.state.queued_follow_ups != cur_fu {
+                        sess.state.queued_follow_ups = cur_fu
+                        synced = true
+                    }
+                    advance_stream_spinner(mut sess.state, mut last_tick) || synced
+                }
+                if resized || ticked || bridge_updated {
                     paint_tui_box(tui_box)
                 }
             }
@@ -2579,20 +3015,18 @@ priv fn run_tui_turn_abortable(
                             running = false
                             cancel.cancel()
                         }
-                        .QueueFollowUp { text } | .Submit { text } => {
-                            if text.trim() == "/tree" {
-                                tui_box.with_mutex { mut sess =>
-                                    sess.state.push_notice(
-                                        "Wait for the current response to finish before navigating the session tree.", true,
-                                    )
-                                }
-                                repainted = true
-                                continue
+                        .Submit { .. } | .QueueFollowUp { .. } | .DequeueFollowUp => {
+                            let handled = tui_box.with_mutex { mut sess =>
+                                handle_streaming_queue_action(
+                                    act,
+                                    !deferred_submits.is_empty(),
+                                    live_steer,
+                                    live_followup,
+                                    mut deferred_this_turn,
+                                    mut sess.state
+                                )
                             }
-                            if route_streaming_submit(text, !deferred_submits.is_empty(), mut deferred_this_turn) is .Some(followup) {
-                                live_followup.with_mutex { mut q => q.push(followup) }
-                            }
-                            repainted = true
+                            if handled { repainted = true }
                         }
                         .ToggleThinking => {
                             let next_lvl = cycle_model_thinking_level(
@@ -2617,6 +3051,21 @@ priv fn run_tui_turn_abortable(
                                 let next = g.clone()
                                 next.hide_thinking_block = hide
                                 next
+                            }
+                            repainted = true
+                        }
+                        .OverlayResult { outcome: .ExtDialogResponse { id, cancelled, confirmed, value } } => {
+                            let resp = marrow.mito_extensions.ExtUiResponse {
+                                id: id.clone(),
+                                cancelled,
+                                confirmed,
+                                value: value.clone(),
+                            }
+                            if ExtendedToolDispatch.live_ext_bridge() is .Some(bridge) {
+                                bridge.with_mutex { mut b =>
+                                    b.pending_dialog_resp = .Some(resp)
+                                }
+                                std.sync.Shared.release_mutex(move bridge)
                             }
                             repainted = true
                         }
@@ -2645,13 +3094,20 @@ priv fn run_tui_turn_abortable(
             thinking_level: next_lvl,
         })).ok()
     }
+    let remaining_steer = live_steer.with_mutex { mut q => std.mem.take(mut q) }
     let remaining_fu = live_followup.with_mutex { mut q => std.mem.take(mut q) }
 
-    tui_box.with_mutex { mut sess =>
+    let remaining_wind_down: Vec<str> = tui_box.with_mutex { mut sess =>
         sess.state.usage = eng.total_usage
         sess.state.thinking = eng.config.thinking
         sess.state.status = .Idle
-        sess.state.queued_follow_ups = remaining_fu.clone()
+        let wd = finalize_streaming_queues_after_turn(
+            mut sess.state,
+            remaining_steer,
+            remaining_fu,
+            mut deferred_this_turn,
+            aborted_by_user
+        )
         if aborted_by_user {
             sess.state.status_message = ""
             let already_aborted = if !sess.state.transcript.is_empty() {
@@ -2670,6 +3126,7 @@ priv fn run_tui_turn_abortable(
             sess.state.status = .Error
             sess.state.push_notice(em, true)
         }
+        wd
     }
     if started {
         let _ = emit_tui_ext_event(ext_host, tui_box, cwd, "turn_end", "{}")
@@ -2681,7 +3138,7 @@ priv fn run_tui_turn_abortable(
         if turn_err.is_none() && pending_thinking.is_none() {
             schedule_idle_cache_refresh(warm.jobs(), warm.control(), eng, warm_generation, receipt)
         }
-        append_wind_down_submits(mut deferred_submits, remaining_fu, deferred_this_turn)
+        append_wind_down_submits(mut deferred_submits, remaining_wind_down, deferred_this_turn)
     }
 }
 
@@ -2949,6 +3406,7 @@ pub fn run_tui_interactive_full(
         std.sys.Signals,
         std.tasks.Tasks,
         marrow.sys.PiSysFfi,
+        RpcBashFfi,
         marrow.sys.OpenSslTlsFfi,
         marrow.cyto_sqlite.SqlSys,
         marrow.mito_tools.ToolExecutor,
@@ -2984,8 +3442,11 @@ pub fn run_tui_interactive_full(
     st.set_keybindings(marrow.mito_tui.KeybindingMap.load(agent_dir))
 
     st.theme = theme_override.clone() ?? target.settings.theme.clone()
-    st.quiet_startup = target.settings.quiet_startup
+    st.quiet_startup = target.settings.quiet_startup && !options.cli_args.verbose
     st.show_thinking = !target.settings.hide_thinking_block
+    let (init_shortcut_keys, init_shortcut_warns) = resolve_tui_extension_shortcut_keys(ext_host, st.keybindings)
+    st.extension_shortcut_keys = init_shortcut_keys
+    for sw in init_shortcut_warns { st.push_notice(sw, true) }
     st.auto_compact = eng.config.auto_compaction
     st.git_branch = detect_git_branch(cwd)
     st.home_dir = std.sys.Env.var("HOME") ?? ""
@@ -3033,7 +3494,7 @@ pub fn run_tui_interactive_full(
         for cf in resources.context_files { ctx_paths.push(cf.0.clone()) }
         st.startup_resources_summary = format_loaded_resources_sections(LoadedResourcesInput2 {
             quiet_startup: st.quiet_startup,
-            verbose: false,
+            verbose: options.cli_args.verbose,
             tool_output_expanded: false,
             cwd: cwd.clone(),
             home_dir: st.home_dir.clone(),
@@ -3272,12 +3733,15 @@ pub fn run_tui_interactive_full(
             if idle_ext_poll_ticks >= 5u64 {
                 idle_ext_poll_ticks = 0u64
                 if ext_host_poll_ui_updates(ext_host) is .Some(ui_u) {
-                    if apply_ext_ui_updates_box(
+                    if apply_ext_ui_updates_box_full(
                         tui_box,
                         ui_u.notifications.view_of(),
                         ui_u.status_updates.view_of(),
                         ui_u.widget_updates.view_of(),
-                        ui_u.title_updates.view_of()
+                        ui_u.title_updates.view_of(),
+                        ui_u.editor_text_updates.view_of(),
+                        ui_u.theme_updates.view_of(),
+                        ui_u.working_message_updates.view_of()
                     ) {
                         paint_tui_box(tui_box)
                     }
@@ -3521,8 +3985,58 @@ pub fn run_tui_interactive_full(
                     needs_paint = true
                 }
                 .Suspend => {
-                    tui_box.with_mutex { mut sess =>
-                        sess.state.push_notice("Suspend (Ctrl+Z) is not yet wired to SIGTSTP", false)
+                    let cur_cmd: Option<marrow.mito_tui.ProgramResumeCommand> = match eng.store.file_path {
+                        .Some(fp) => .Some(tui_resume_command(fp, cwd, agent_dir, options.cli_args))
+                        .None => .None
+                    }
+                    if suspend_tui_session(
+                        stdin_fd,
+                        stdout_fd,
+                        orig_mode,
+                        tui_box,
+                        mut resume_reporter,
+                        cur_cmd,
+                        resume_pid,
+                        { =>
+                            if RpcBashFfi.suspend_self() == 0i32 { .Ok(()) } else { .Err("Failed to suspend process with SIGTSTP") }
+                        }
+                    ) is .Err(err_msg) {
+                        tui_box.with_mutex { mut sess =>
+                            sess.state.push_notice(err_msg, true)
+                        }
+                    }
+                    needs_paint = true
+                }
+                .ExtensionShortcut { key } => {
+                    ext_host_sync_session(ext_host, eng.store)
+                    let ext_opts = marrow.mito_extensions.ExtCallOptions {
+                        cwd: cwd.clone(),
+                        has_ui: true,
+                        mode: "tui",
+                    }
+                    if ext_host_exec_shortcut_with_ui(ext_host, key, ext_opts, { req =>
+                        run_tui_ext_dialog_modal(req, tui_box, stdout_fd)
+                    }) is .Some(sr) {
+                        match sr {
+                            .Ok(res) => {
+                                let _ = apply_ext_ui_updates_box_full(
+                                    tui_box,
+                                    res.notifications.view_of(),
+                                    res.status_updates.view_of(),
+                                    res.widget_updates.view_of(),
+                                    res.title_updates.view_of(),
+                                    res.editor_text_updates.view_of(),
+                                    res.theme_updates.view_of(),
+                                    res.working_message_updates.view_of()
+                                )
+                                if res.error is .Some(em) && !em.is_empty() {
+                                    tui_box.with_mutex { mut sess => sess.state.push_notice(em, true) }
+                                }
+                            }
+                            .Err(em) => {
+                                tui_box.with_mutex { mut sess => sess.state.push_notice(em, true) }
+                            }
+                        }
                     }
                     needs_paint = true
                 }
@@ -3541,7 +4055,7 @@ pub fn run_tui_interactive_full(
                 }
                 .OverlayResult { outcome } => {
                     match outcome {
-                        .Cancelled => ()
+                        .Cancelled | .ExtDialogResponse { .. } => ()
                         .SelectModel { provider, id, save_as_default } => {
                             warm.cancel()
                             if resolve_model_strict_in_session(target.registry, provider, id, eng.config.cli_key_provider) is .Ok((nm, nk)) {
@@ -3697,37 +4211,65 @@ pub fn run_tui_interactive_full(
                             }
                         }
                         .ResumeSession { path } => {
-                            match try marrow.mito_core.SessionStore.open_file(path) {
-                                .Ok(opened) => {
-                                    warm.cancel()
-                                    let previous_path = eng.store.file_path.clone()
-                                    eng.store = opened
-                                    if eng.store.last_model_change() is .Some((mp, mid)) {
-                                        if (try target.registry.find_strict_model(mp, mid)) is .Ok(m) {
-                                            eng.config.model = m.clone()
-                                            target.has_model = true
-                                            eng.config.api_key = session_api_key(target.registry, m.provider, eng.config.cli_key_provider)
-                                        }
-                                    }
-                                    if eng.store.last_thinking_level() is .Some(tl) {
-                                        eng.config.thinking = marrow.mito_ai.clamp_thinking_for_model(eng.config.model, tl)
-                                    }
-                                    let sname = eng.store.session_name() ?? ""
-                                    tui_box.with_mutex { mut sess =>
-                                        sess.state.model_name = eng.config.model.id.clone()
-                                        sess.state.provider = eng.config.model.provider.clone()
-                                        sess.state.thinking = eng.config.thinking
-                                        sess.state.session_name = sname
-                                        rebuild_transcript_from_store(mut sess.state, eng.store)
-                                        sess.state.push_notice("Resumed session ${eng.store.header.id}", false)
-                                    }
-                                    start_tui_extension_session(
-                                        mut eng.store, tui_box, ext_host, "resume", previous_path, mut deferred_submits,
+                            ext_host_sync_session(ext_host, eng.store)
+                            let sw_w = std.json.Writer.new()
+                            sw_w.object { mut w =>
+                                w.field_str("type", "session_before_switch")
+                                w.field_str("reason", "resume")
+                                w.field_str("targetSessionFile", path)
+                            }
+                            let sw_opts = marrow.mito_extensions.ExtCallOptions { cwd: cwd.clone(), has_ui: true, mode: "tui" }
+                            let sw_cancelled = match ext_host_emit_event_with_ui(ext_host, "session_before_switch", sw_w.finish(), sw_opts, { req =>
+                                run_tui_ext_dialog_modal(req, tui_box, stdout_fd)
+                            }) {
+                                .Some(res) => {
+                                    let _ = apply_ext_ui_updates_box_full(
+                                        tui_box, res.notifications.view_of(), res.status_updates.view_of(),
+                                        res.widget_updates.view_of(), res.title_updates.view_of(),
+                                        res.editor_text_updates.view_of(), res.theme_updates.view_of(),
+                                        res.working_message_updates.view_of()
                                     )
+                                    res.action == "cancel" || res.blocked
                                 }
-                                .Err(err) => {
-                                    tui_box.with_mutex { mut sess =>
-                                        sess.state.push_notice(format_engine_error(.Store { err }), true)
+                                .None => false
+                            }
+                            if sw_cancelled {
+                                tui_box.with_mutex { mut sess =>
+                                    sess.state.push_notice("Session switch cancelled by extension", false)
+                                }
+                            } else {
+                                match try marrow.mito_core.SessionStore.open_file(path) {
+                                    .Ok(opened) => {
+                                        warm.cancel()
+                                        let previous_path = eng.store.file_path.clone()
+                                        eng.store = opened
+                                        if eng.store.last_model_change() is .Some((mp, mid)) {
+                                            if (try target.registry.find_strict_model(mp, mid)) is .Ok(m) {
+                                                eng.config.model = m.clone()
+                                                target.has_model = true
+                                                eng.config.api_key = session_api_key(target.registry, m.provider, eng.config.cli_key_provider)
+                                            }
+                                        }
+                                        if eng.store.last_thinking_level() is .Some(tl) {
+                                            eng.config.thinking = marrow.mito_ai.clamp_thinking_for_model(eng.config.model, tl)
+                                        }
+                                        let sname = eng.store.session_name() ?? ""
+                                        tui_box.with_mutex { mut sess =>
+                                            sess.state.model_name = eng.config.model.id.clone()
+                                            sess.state.provider = eng.config.model.provider.clone()
+                                            sess.state.thinking = eng.config.thinking
+                                            sess.state.session_name = sname
+                                            rebuild_transcript_from_store(mut sess.state, eng.store)
+                                            sess.state.push_notice("Resumed session ${eng.store.header.id}", false)
+                                        }
+                                        start_tui_extension_session(
+                                            mut eng.store, tui_box, ext_host, "resume", previous_path, mut deferred_submits,
+                                        )
+                                    }
+                                    .Err(err) => {
+                                        tui_box.with_mutex { mut sess =>
+                                            sess.state.push_notice(format_engine_error(.Store { err }), true)
+                                        }
                                     }
                                 }
                             }
@@ -3765,28 +4307,75 @@ pub fn run_tui_interactive_full(
                                     sess.state.push_notice("Fork requires persisted sessions (remove --no-session)", true)
                                 }
                             } else {
-                                let new_path = marrow.mito_core.new_persisted_session_path(sessions_dir, ts, next_id)
-                                match try marrow.mito_core.fork_session_to_file(eng.store, entry_id, new_path, next_id, ts) {
-                                    .Ok((forked, extracted)) => {
-                                        let previous_path = eng.store.file_path.clone()
-                                        eng.store = forked
-                                        tui_box.with_mutex { mut sess =>
-                                            rebuild_transcript_from_store(mut sess.state, eng.store)
-                                            if extracted is .Some(txt) {
-                                                sess.state.editor.set_text(txt)
-                                            }
-                                            sess.state.push_notice("Forked into new session $next_id", false)
-                                        }
-                                        start_tui_extension_session(
-                                            mut eng.store, tui_box, ext_host, "fork", previous_path, mut deferred_submits,
+                                ext_host_sync_session(ext_host, eng.store)
+                                let fk_w = std.json.Writer.new()
+                                fk_w.object { mut w =>
+                                    w.field_str("type", "session_before_fork")
+                                    w.field_str("entryId", entry_id)
+                                    w.field_str("position", "before")
+                                }
+                                let fk_opts = marrow.mito_extensions.ExtCallOptions { cwd: cwd.clone(), has_ui: true, mode: "tui" }
+                                let fk_cancelled = match ext_host_emit_event_with_ui(ext_host, "session_before_fork", fk_w.finish(), fk_opts, { req =>
+                                    run_tui_ext_dialog_modal(req, tui_box, stdout_fd)
+                                }) {
+                                    .Some(res) => {
+                                        let _ = apply_ext_ui_updates_box_full(
+                                            tui_box, res.notifications.view_of(), res.status_updates.view_of(),
+                                            res.widget_updates.view_of(), res.title_updates.view_of(),
+                                            res.editor_text_updates.view_of(), res.theme_updates.view_of(),
+                                            res.working_message_updates.view_of()
                                         )
+                                        res.action == "cancel" || res.blocked
                                     }
-                                    .Err(err) => {
-                                        tui_box.with_mutex { mut sess =>
-                                            sess.state.push_notice(format_engine_error(.Store { err }), true)
+                                    .None => false
+                                }
+                                if fk_cancelled {
+                                    tui_box.with_mutex { mut sess =>
+                                        sess.state.push_notice("Session fork cancelled by extension", false)
+                                    }
+                                } else {
+                                    let new_path = marrow.mito_core.new_persisted_session_path(sessions_dir, ts, next_id)
+                                    match try marrow.mito_core.fork_session_to_file(eng.store, entry_id, new_path, next_id, ts) {
+                                        .Ok((forked, extracted)) => {
+                                            let previous_path = eng.store.file_path.clone()
+                                            eng.store = forked
+                                            tui_box.with_mutex { mut sess =>
+                                                rebuild_transcript_from_store(mut sess.state, eng.store)
+                                                if extracted is .Some(txt) {
+                                                    sess.state.editor.set_text(txt)
+                                                }
+                                                sess.state.push_notice("Forked into new session $next_id", false)
+                                            }
+                                            start_tui_extension_session(
+                                                mut eng.store, tui_box, ext_host, "fork", previous_path, mut deferred_submits,
+                                            )
+                                        }
+                                        .Err(err) => {
+                                            tui_box.with_mutex { mut sess =>
+                                                sess.state.push_notice(format_engine_error(.Store { err }), true)
+                                            }
                                         }
                                     }
                                 }
+                            }
+                        }
+                        .ToggleMcpServer { name, enabled } => {
+                            let cfgs = discover_all_mcp_configs(agent_dir, cwd, options.cli_args.mcp_configs, project_trusted)
+                            let config: Option<McpServerConfig> = for cfg in cfgs {
+                                if cfg.name == name { break .Some(cfg.clone()) }
+                            } else { .None }
+                            if config is .Some(cfg) {
+                                mcp_overrides = mcp_overrides.filter { entry => entry.0.name != name }
+                                mcp_overrides.push((cfg.clone(), enabled))
+                                let (_, names) = update_tui_mcp(
+                                    mut eng, mut options, target, cwd, agent_dir, project_trusted, mcp_hub, tui_box, mcp_overrides
+                                )
+                                seed_ext_active_tools(ext_host, eng.config.tools)
+                                allowed_tools = .Some(names)
+                                let status = if enabled { "Enabled" } else { "Disabled" }
+                                tui_box.with_mutex { mut sess => sess.state.push_notice("$status $name for this run.", false) }
+                            } else {
+                                tui_box.with_mutex { mut sess => sess.state.push_notice("Unknown MCP server: $name", true) }
                             }
                         }
                         .StartOAuthLogin { provider, name } => {
@@ -4270,6 +4859,36 @@ pub fn run_tui_interactive_full(
                             continue
                         }
                         if cmd_name == "/clone" {
+                            ext_host_sync_session(ext_host, eng.store)
+                            let cl_w = std.json.Writer.new()
+                            cl_w.object { mut w =>
+                                w.field_str("type", "session_before_fork")
+                                w.field_str("entryId", eng.store.leaf_id.clone() ?? "")
+                                w.field_str("position", "at")
+                            }
+                            let cl_opts = marrow.mito_extensions.ExtCallOptions { cwd: cwd.clone(), has_ui: true, mode: "tui" }
+                            let cl_cancelled = match ext_host_emit_event_with_ui(ext_host, "session_before_fork", cl_w.finish(), cl_opts, { req =>
+                                run_tui_ext_dialog_modal(req, tui_box, stdout_fd)
+                            }) {
+                                .Some(res) => {
+                                    let _ = apply_ext_ui_updates_box_full(
+                                        tui_box, res.notifications.view_of(), res.status_updates.view_of(),
+                                        res.widget_updates.view_of(), res.title_updates.view_of(),
+                                        res.editor_text_updates.view_of(), res.theme_updates.view_of(),
+                                        res.working_message_updates.view_of()
+                                    )
+                                    res.action == "cancel" || res.blocked
+                                }
+                                .None => false
+                            }
+                            if cl_cancelled {
+                                tui_box.with_mutex { mut sess =>
+                                    sess.state.push_notice("Session clone cancelled by extension", false)
+                                }
+                                needs_paint = true
+                                continue
+                            }
+                            let previous_path = eng.store.file_path.clone()
                             match execute_clone_command(
                                 eng.store.clone(),
                                 eng.store.leaf_id.clone(),
@@ -4286,6 +4905,9 @@ pub fn run_tui_interactive_full(
                                         tui_box.with_mutex { mut sess =>
                                             sess.state.push_notice(res.message.clone(), false)
                                         }
+                                        start_tui_extension_session(
+                                            mut eng.store, tui_box, ext_host, "fork", previous_path, mut deferred_submits,
+                                        )
                                     } else {
                                         tui_box.with_mutex { mut sess =>
                                             sess.state.push_notice(res.message.clone(), false)
@@ -4519,9 +5141,12 @@ pub fn run_tui_interactive_full(
                             let next_prompts: Vec<str> = []
                             for pt in resources.prompt_templates { next_prompts.push("/${pt.name}") }
 
+                            let (reload_sc_keys, reload_sc_warns) = resolve_tui_extension_shortcut_keys(ext_host, reload_km)
                             tui_box.with_mutex { mut sess =>
                                 sess.state.set_theme_registry(reload_theme_reg)
                                 sess.state.set_keybindings(reload_km)
+                                sess.state.extension_shortcut_keys = reload_sc_keys
+                                for sw in reload_sc_warns { sess.state.push_notice(sw, true) }
                                 sess.state.theme = target.settings.theme.clone()
                                 sess.state.show_thinking = !target.settings.hide_thinking_block
                                 rebuild_transcript_from_store(mut sess.state, eng.store)
@@ -4556,6 +5181,33 @@ pub fn run_tui_interactive_full(
                             continue
                         }
                         if cmd_name == "/new" {
+                            ext_host_sync_session(ext_host, eng.store)
+                            let new_sw_opts = marrow.mito_extensions.ExtCallOptions { cwd: cwd.clone(), has_ui: true, mode: "tui" }
+                            let new_cancelled = match ext_host_emit_event_with_ui(
+                                ext_host,
+                                "session_before_switch",
+                                "{\"type\":\"session_before_switch\",\"reason\":\"new\"}",
+                                new_sw_opts,
+                                { req => run_tui_ext_dialog_modal(req, tui_box, stdout_fd) }
+                            ) {
+                                .Some(res) => {
+                                    let _ = apply_ext_ui_updates_box_full(
+                                        tui_box, res.notifications.view_of(), res.status_updates.view_of(),
+                                        res.widget_updates.view_of(), res.title_updates.view_of(),
+                                        res.editor_text_updates.view_of(), res.theme_updates.view_of(),
+                                        res.working_message_updates.view_of()
+                                    )
+                                    res.action == "cancel" || res.blocked
+                                }
+                                .None => false
+                            }
+                            if new_cancelled {
+                                tui_box.with_mutex { mut sess =>
+                                    sess.state.push_notice("Session switch cancelled by extension", false)
+                                }
+                                needs_paint = true
+                                continue
+                            }
                             let ts = now_timestamp()
                             let next_id = generate_session_uuid()
                             let fresh = if no_session || sessions_dir.is_empty() {
@@ -4665,6 +5317,7 @@ pub fn run_tui_interactive_full(
                             continue
                         }
                         if cmd_name == "/compact" {
+                            ext_host_sync_session(ext_host, eng.store)
                             let custom_inst: Option<str> = if cmd_arg.trim().is_empty() {
                                 .None
                             } else {
@@ -4736,21 +5389,27 @@ pub fn run_tui_interactive_full(
 
                         // N05: Registered Bun extension slash command execution!
                         let ext_slash_name = cmd_name[1u64..cmd_name.len()].clone()
+                        ext_host_sync_session(ext_host, eng.store)
                         let ext_opts = marrow.mito_extensions.ExtCallOptions {
                             cwd: cwd.clone(),
                             has_ui: true,
                             mode: "tui",
                         }
-                        let ext_cmd_res = ext_host_exec_command(ext_host, ext_slash_name, cmd_arg, ext_opts)
+                        let ext_cmd_res = ext_host_exec_command_with_ui(ext_host, ext_slash_name, cmd_arg, ext_opts, { req =>
+                            run_tui_ext_dialog_modal(req, tui_box, stdout_fd)
+                        })
                         if ext_cmd_res is .Some(er) {
                             match er {
                                 .Ok(res) => {
-                                    let had_ui = apply_ext_ui_updates_box(
+                                    let had_ui = apply_ext_ui_updates_box_full(
                                         tui_box,
                                         res.notifications.view_of(),
                                         res.status_updates.view_of(),
                                         res.widget_updates.view_of(),
-                                        res.title_updates.view_of()
+                                        res.title_updates.view_of(),
+                                        res.editor_text_updates.view_of(),
+                                        res.theme_updates.view_of(),
+                                        res.working_message_updates.view_of()
                                     )
                                     tui_box.with_mutex { mut sess =>
                                         if res.error is .Some(em) && !em.is_empty() {
@@ -4900,7 +5559,28 @@ pub fn run_tui_interactive_full(
                     )
                     needs_paint = true
                 }
-                .Changed => needs_paint = true
+                .Changed => {
+                    let arg_ctx = tui_box.with_mutex { sess => sess.state.editor.active_slash_arg_context() }
+                    if arg_ctx is .Some((acmd, aprefix)) {
+                        let is_ext_cmd = active_ext_commands.any { ec => ec.name == acmd }
+                        if is_ext_cmd {
+                            let ac_items: Vec<marrow.mito_tui.AutocompleteItem> = []
+                            if ext_host_get_argument_completions(ext_host, acmd, aprefix) is .Some(raw_items) {
+                                for it in raw_items {
+                                    ac_items.push(marrow.mito_tui.AutocompleteItem {
+                                        value: it.value.clone(),
+                                        label: it.label.clone(),
+                                        description: it.description.clone(),
+                                    })
+                                }
+                            }
+                            tui_box.with_mutex { mut sess =>
+                                sess.state.editor.set_extension_arg_completions(aprefix, ac_items)
+                            }
+                        }
+                    }
+                    needs_paint = true
+                }
                 _ => ()
             }
         }
@@ -4922,12 +5602,14 @@ pub fn run_tui_interactive_full(
         std.tasks.Task.cancel(move upg_worker)
         warm.finish(move warm_worker, mut eng.store)
     }
-    if shutdown_from_signal {
-        stop_ext_host(ext_host, "quit", marrow.mito_extensions.ExtCallOptions {
-            cwd: cwd.clone(), has_ui: true, mode: "tui",
-        })
-    } else if resume_reporter.clear(resume_pid, (std.time.wall_ns() / 1_000_000_000).to_u64()) is .Some(seq) {
-        let _ = (try std.sys.Stdio.write_out(std.bytes.of_str(seq).view_of())).ok()
+    ext_host_sync_session(ext_host, eng.store)
+    stop_ext_host(ext_host, "quit", marrow.mito_extensions.ExtCallOptions {
+        cwd: cwd.clone(), has_ui: true, mode: "tui",
+    })
+    if !shutdown_from_signal {
+        if resume_reporter.clear(resume_pid, (std.time.wall_ns() / 1_000_000_000).to_u64()) is .Some(seq) {
+            let _ = (try std.sys.Stdio.write_out(std.bytes.of_str(seq).view_of())).ok()
+        }
     }
     Vec.drain_with(move scoped_refresh_q) { move rem_h =>
         marrow.mito_tui.ScopedModelsRefreshHandle.close(move rem_h)

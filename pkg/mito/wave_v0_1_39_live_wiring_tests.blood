@@ -1,0 +1,678 @@
+/// Focused live-wiring regressions for Wave v0.1.39 (`mito` CLI / TUI / RPC / Extensions):
+/// - P0-1: TUI streaming steer (`Enter`) vs follow-up (`Alt+Enter`), `Alt+Up` dequeue, `Escape` restore
+/// - P0-2: Real Bun extension `ctx.ui.{confirm,select,input,editor}`, `setEditorText`/`setTheme`/
+///         `setWorkingMessage`, `ctx.sessionManager.{getEntries,getBranch,getLeafId,getHeader}`,
+///         TUI `ExtDialog` overlay, and RPC `extension_ui_request`/`extension_ui_response`
+/// - P0-3: Extension custom tool live TUI fidelity (`hasUI: true`, `mode: "interactive"`, real
+///         `toolCallId`, `onUpdate` streaming to non-`bash` tool cards, `CancelSource` abort, `ctx.ui.*`)
+/// - P0-4: `session_before_compact` (cancel & custom summary) + `session_compact`, `session_before_switch`,
+///         `session_before_fork`, and normal-exit `session_shutdown`
+/// - P1-5..P1-8: `--verbose` override, real `mito update --models` loopback refresh, RPC `bash`
+///         `excludeFromContext: true`, `/mcp` opening `McpManagerView` + toggle, live `edit` unified diff,
+///         `getArgumentCompletions` & `registerShortcut`, `mito config [-l]` 4-category scope switch,
+///         and `Ctrl+Z` `suspend_tui_session`
+namespace marrow.mito
+
+priv layer EnvOverrideLayer(vars: Map<str, str>): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        if vars.lookup(name) is .Some(v) {
+            return if v.is_empty() { .None } else { .Some(v.clone()) }
+        }
+        std.sys.Env.var(name)
+    }
+    ..
+}
+
+priv fn w39_wait_until(pred: () -> bool) -> bool needs { std.tasks.Tasks } {
+    for _ in 0u64..2500u64 {
+        if pred() { return true }
+        let _ = (try std.tasks.sleep(std.time.millis(2))).ok()
+    }
+    pred()
+}
+
+test "tui streaming routes Enter to live_steer, Alt+Enter to live_followup, Alt+Up dequeues both, and Escape restores editor" {
+    let st = marrow.mito_tui.TuiState.new("gpt-5", "openai", "/workspace")
+    st.status = .Streaming
+
+    let live_steer = std.sync.Shared.new_mutex(Vec<str>.new())
+    defer std.sync.Shared.release_mutex(move live_steer)
+    let live_followup = std.sync.Shared.new_mutex(Vec<str>.new())
+    defer std.sync.Shared.release_mutex(move live_followup)
+    let deferred: Vec<str> = []
+
+    // 1. Enter while streaming -> .Submit -> pushes into st.queued_steers and live_steer (NOT live_followup)
+    st.editor.set_text("pivot to tests")
+    let enter_act = st.handle_input(.Key { code: .Enter, mods: marrow.mito_tui.Modifiers.none() })
+    assert enter_act == .Submit { text: "pivot to tests" }
+    assert st.queued_steers == ["pivot to tests"]
+    assert st.queued_follow_ups.is_empty()
+    assert handle_streaming_queue_action(enter_act, false, live_steer, live_followup, mut deferred, mut st)
+    assert (live_steer.with_mutex { q => q.clone() }) == ["pivot to tests"]
+    assert (live_followup.with_mutex { q => q.clone() }).is_empty()
+
+    // 2. Alt+Enter while streaming -> .QueueFollowUp -> pushes into st.queued_follow_ups and live_followup
+    st.editor.set_text("then summarize")
+    let fu_act = st.handle_input(.Key { code: .Enter, mods: marrow.mito_tui.Modifiers { alt: true } })
+    assert fu_act == .QueueFollowUp { text: "then summarize" }
+    assert st.queued_follow_ups == ["then summarize"]
+    assert handle_streaming_queue_action(fu_act, false, live_steer, live_followup, mut deferred, mut st)
+    assert (live_followup.with_mutex { q => q.clone() }) == ["then summarize"]
+
+    // 3. Alt+Up while streaming -> .DequeueFollowUp -> empties BOTH live queues AND restores text to editor
+    let deq_act = st.handle_input(.Key { code: .Up, mods: marrow.mito_tui.Modifiers { alt: true } })
+    assert deq_act == .DequeueFollowUp
+    assert handle_streaming_queue_action(deq_act, false, live_steer, live_followup, mut deferred, mut st)
+    assert (live_steer.with_mutex { q => q.clone() }).is_empty()
+    assert (live_followup.with_mutex { q => q.clone() }).is_empty()
+    assert st.editor.text().contains("pivot to tests")
+    assert st.editor.text().contains("then summarize")
+
+    // 4. Escape abort restores remaining live_steer + live_followup back into editor
+    st.editor.clear()
+    let rem_wd = finalize_streaming_queues_after_turn(
+        mut st,
+        ["urgent steer"],
+        ["queued followup"],
+        mut deferred,
+        true
+    )
+    assert rem_wd.is_empty()
+    assert st.queued_steers.is_empty()
+    assert st.queued_follow_ups.is_empty()
+    assert st.editor.text().contains("urgent steer")
+    assert st.editor.text().contains("queued followup")
+}
+
+test "extension ctx.ui dialogs, sessionManager snapshot, extra UI updates, and RPC extension_ui_request round-trip" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.sys.PiSysFfi } {
+        let td = std.r#test.TempDir.with_prefix("w39ui")?
+        defer { let _ = (try td.close()).ok() }
+        let root = td.path()
+        let ext_path = std.path.join(root, "ui_ext.ts")
+        std.sys.write_text(ext_path, r#"
+export default function (pi) {
+  pi.registerCommand("probe-ui", {
+    description: "Exercises interactive dialogs and sessionManager",
+    async handler(_args, ctx) {
+      const ok = await ctx.ui.confirm("Deploy?", "Ship release");
+      const env = await ctx.ui.select("Target", ["staging", "prod"]);
+      const tag = await ctx.ui.input("Tag", "v1.0");
+      const note = await ctx.ui.editor("Notes", "initial");
+      ctx.ui.setEditorText("prefilled-next");
+      ctx.ui.setTheme("light");
+      ctx.ui.setWorkingMessage("Deploying build...");
+      const entries = ctx.sessionManager.getEntries();
+      const branch = ctx.sessionManager.getBranch();
+      const leafId = ctx.sessionManager.getLeafId();
+      const header = ctx.sessionManager.getHeader();
+      ctx.ui.notify(
+        JSON.stringify({
+          ok,
+          env,
+          tag,
+          note,
+          entriesLen: entries.length,
+          branchLen: branch.length,
+          leafId,
+          headerId: header?.id ?? null,
+        }),
+        "info",
+      );
+    },
+  });
+}
+"#)?
+
+        let host_owned = marrow.mito_extensions.ExtensionHost.start(root)?
+        let load_res = try host_owned.load([ext_path], root, root, marrow.mito_extensions.ExtCallOptions {
+            cwd: root.clone(), has_ui: true, mode: "tui",
+        })
+        let hosts = Vec.new_linear<marrow.mito_extensions.ExtensionHost>()
+        Vec.push_linear(mut hosts, move host_owned)
+        let ext_host = std.sync.Shared.new_mutex(move hosts)
+        defer close_shared_ext_host(move ext_host)
+        assert load_res.is_ok()
+
+        // Populate a real SessionStore and sync it into the Bun extension host
+        let store = marrow.mito_core.SessionStore.in_memory("sess-w39-1", root, "2027-01-01T00:00:00Z")
+        let _ = store.append("2027-01-01T00:00:01Z", .Message {
+            message: .User { msg: marrow.mito_ai.UserMessage { content: [.Text { text: "hello" }] } },
+        })?
+        let leaf = store.append("2027-01-01T00:00:02Z", .Message {
+            message: .Assistant { msg: marrow.mito_ai.AssistantMessage { content: [.Text { text: "world" }] } },
+        })?
+        ext_host_sync_session(ext_host, store)
+
+        let seen_methods: Vec<str> = []
+        let opts = marrow.mito_extensions.ExtCallOptions { cwd: root.clone(), has_ui: true, mode: "tui" }
+        let .Some(.Ok(cmd_res)) = ext_host_exec_command_with_ui(ext_host, "probe-ui", "", opts, { req =>
+            seen_methods.push(req.method.clone())
+            match req.method {
+                "confirm" => marrow.mito_extensions.ExtUiResponse { id: req.id.clone(), confirmed: .Some(true) }
+                "select" => marrow.mito_extensions.ExtUiResponse { id: req.id.clone(), value: .Some("prod") }
+                "input" => marrow.mito_extensions.ExtUiResponse { id: req.id.clone(), value: .Some("v2.0") }
+                "editor" => marrow.mito_extensions.ExtUiResponse { id: req.id.clone(), value: .Some("final note") }
+                _ => marrow.mito_extensions.ExtUiResponse.cancel(req.id)
+            }
+        }) else {
+            assert false
+            return
+        }
+        assert seen_methods == ["confirm", "select", "input", "editor"]
+        assert !cmd_res.notifications.is_empty()
+        let report = cmd_res.notifications[0u64].message.clone()
+        assert report.contains("\"ok\":true")
+        assert report.contains("\"env\":\"prod\"")
+        assert report.contains("\"tag\":\"v2.0\"")
+        assert report.contains("\"note\":\"final note\"")
+        assert report.contains("\"entriesLen\":2")
+        assert report.contains("\"branchLen\":2")
+        assert report.contains("\"leafId\":\"$leaf\"")
+        assert report.contains("\"headerId\":\"sess-w39-1\"")
+
+        // Extra UI updates apply cleanly onto TuiState
+        let st = marrow.mito_tui.TuiState.new("gpt-5", "openai", root)
+        assert apply_ext_ui_extra_to_state(
+            mut st,
+            cmd_res.editor_text_updates.view_of(),
+            cmd_res.theme_updates.view_of(),
+            cmd_res.working_message_updates.view_of()
+        )
+        assert st.editor.text() == "prefilled-next"
+        assert st.theme == "light"
+        assert st.status_message == "Deploying build..."
+
+        // TUI ExtDialog overlay handles confirm / select / input interactions
+        open_ext_dialog_from_request(mut st, marrow.mito_extensions.ExtUiRequest {
+            id: "d1", method: "select", title: "Pick", options: ["alpha", "beta"],
+        })
+        let _ = st.handle_input(.Key { code: .Down, mods: marrow.mito_tui.Modifiers.none() })
+        let sel_out = st.handle_input(.Key { code: .Enter, mods: marrow.mito_tui.Modifiers.none() })
+        assert sel_out == .OverlayResult {
+            outcome: .ExtDialogResponse { id: "d1", cancelled: false, confirmed: .None, value: .Some("beta") },
+        }
+
+        // RPC extension_ui_request / extension_ui_response codec + concurrent bridge round-trip
+        let req = marrow.mito_extensions.ExtUiRequest {
+            id: "rpc-ui-1", method: "confirm", title: "Confirm", message: "Proceed?",
+        }
+        let encoded_req = encode_rpc_ext_ui_request(req)
+        assert encoded_req.contains("\"type\":\"extension_ui_request\"")
+        assert encoded_req.contains("\"method\":\"confirm\"")
+        let resp_cur = std.json.Cursor.new(std.bytes.of_str(r#"{"type":"extension_ui_response","id":"rpc-ui-1","confirmed":true}"#))
+        let parsed_resp = parse_rpc_ext_ui_response(resp_cur)
+        assert parsed_resp.id == "rpc-ui-1" && parsed_resp.confirmed == .Some(true) && !parsed_resp.cancelled
+
+        let bridge = std.sync.Shared.new_mutex(ExtLiveBridge.new(true, "rpc"))
+        defer std.sync.Shared.release_mutex(move bridge)
+        let got = scope {
+            let w = fork {
+                let b_worker = bridge.share()
+                defer std.sync.Shared.release_mutex(move b_worker)
+                request_dialog_via_bridge(b_worker, req, { => false })
+            }
+            let saw = w39_wait_until { => bridge.with_mutex { b => b.pending_dialog_req.is_some() } }
+            assert saw
+            bridge.with_mutex { mut b => b.pending_dialog_resp = .Some(parsed_resp.clone()) }
+            std.tasks.Task.join_ok(move w)
+        }
+        assert got.id == "rpc-ui-1" && got.confirmed == .Some(true) && !got.cancelled
+    }
+}
+
+test "extension custom tool receives hasUI=true, mode=interactive, real toolCallId, streams onUpdate to TUI card, and honors CancelSource" {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, marrow.sys.PiSysFfi, marrow.sys.OpenSslTlsFfi,
+        marrow.mito_codemode.QjsFfi, marrow.cyto_sqlite.SqlSys
+    } {
+        let td = std.r#test.TempDir.with_prefix("w39tool")?
+        defer { let _ = (try td.close()).ok() }
+        let root = td.path()
+        let ext_path = std.path.join(root, "tool_ext.ts")
+        std.sys.write_text(ext_path, r#"
+export default function (pi) {
+  pi.registerTool({
+    name: "custom_probe",
+    description: "Streams partial progress and inspects ctx",
+    parameters: { type: "object", properties: {} },
+    async execute(toolCallId, _params, _signal, onUpdate, ctx) {
+      onUpdate({ content: [{ type: "text", text: "progress: 50%" }] });
+      ctx.ui.setStatus("probe", "active");
+      return {
+        content: [{ type: "text", text: `${toolCallId}|${ctx.mode}|${ctx.hasUI}` }],
+      };
+    },
+  });
+  pi.registerTool({
+    name: "slow_abortable",
+    description: "Waits for abort signal",
+    parameters: { type: "object", properties: {} },
+    async execute(_toolCallId, _params, signal, onUpdate) {
+      if (typeof onUpdate === "function") {
+        onUpdate({ content: [{ type: "text", text: "waiting-for-abort" }] });
+      }
+      await new Promise((resolve) => {
+        if (signal?.aborted) { resolve(undefined); return; }
+        signal?.addEventListener("abort", () => resolve(undefined), { once: true });
+        setTimeout(() => resolve(undefined), 5000);
+      });
+      return {
+        content: [{ type: "text", text: signal?.aborted ? "aborted-ok" : "timed-out" }],
+        isError: Boolean(signal?.aborted),
+      };
+    },
+  });
+}
+"#)?
+
+        let host_owned = marrow.mito_extensions.ExtensionHost.start(root)?
+        let load_res = try host_owned.load([ext_path], root, root, marrow.mito_extensions.ExtCallOptions {
+            cwd: root.clone(), has_ui: true, mode: "interactive",
+        })
+        let hosts = Vec.new_linear<marrow.mito_extensions.ExtensionHost>()
+        Vec.push_linear(mut hosts, move host_owned)
+        let ext_host = std.sync.Shared.new_mutex(move hosts)
+        defer close_shared_ext_host(move ext_host)
+        let .Ok(loaded) = load_res else { assert false; return }
+        assert loaded.errors.is_empty()
+        let tool_defs = loaded.tools.map { t => t.to_ai_tool_def() }
+        seed_ext_active_tools(ext_host, tool_defs)
+
+        let runner = std.sync.Shared.new_mutex(CodemodeRunner.new(tool_defs, [], false)?)
+        defer std.sync.Shared.release_mutex(move runner)
+        let orch = open_shared_thread_orchestrator(":memory:", "local")?
+        defer close_shared_thread_orchestrator(move orch)
+        let hub = std.sync.Shared.new_mutex(McpHub.empty())
+        defer close_shared_mcp_hub(move hub)
+        let bridge = std.sync.Shared.new_mutex(ExtLiveBridge.new(true, "interactive"))
+        defer std.sync.Shared.release_mutex(move bridge)
+
+        bridge.with_mutex { mut b => b.active_tool_call_id = .Some("call-real-42") }
+        provide {
+            marrow.mito_tools.LocalToolExecutor(),
+            GuardedFullExtendedTools(
+                PluginConfig {}, orch, hub, runner, ext_host, bridge,
+                root, 5_000u64, .Some(["custom_probe", "slow_abortable"]), .None, [], false, "{}", .None
+            )
+        } {
+            let .Some(res) = ExtendedToolDispatch.try_execute("custom_probe", "{}") else {
+                assert false
+                return
+            }
+            assert !res.is_error
+            assert tool_result_text(res) == "call-real-42|interactive|true"
+
+            let (partials, ui_updates) = bridge.with_mutex { mut b =>
+                (std.mem.take(mut b.partial_updates), std.mem.take(mut b.pending_ui_updates))
+            }
+            assert partials.len() == 1u64
+            assert partials[0u64].tool_call_id == "call-real-42"
+            assert partials[0u64].tool_name == "custom_probe"
+            assert ui_updates.len() == 1u64
+            assert ui_updates[0u64].status_updates.len() == 1u64
+            assert ui_updates[0u64].status_updates[0u64].key == "probe"
+
+            // Non-bash custom tool card updates live via apply_tool_update_to_tui
+            let st = marrow.mito_tui.TuiState.new("gpt-5", "openai", root)
+            st.apply_tool_execution_start("call-real-42", "custom_probe", "{}")
+            assert apply_tool_update_to_tui(mut st, partials[0u64])
+            let .Assistant { tools, .. } = st.transcript[0u64] else { assert false; return }
+            assert tools[0u64].output_preview == "progress: 50%"
+
+            // Cooperative CancelSource aborts running extension tool via cancel_tool
+            let cancel = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move cancel)
+            let abort_res = scope {
+                let trig = fork {
+                    let c_trig = cancel.share()
+                    let b_trig = bridge.share()
+                    defer std.sync.Shared.release_mutex(move b_trig)
+                    let _ = w39_wait_until { => b_trig.with_mutex { b => !b.partial_updates.is_empty() } }
+                    c_trig.cancel()
+                    std.tasks.CancelSource.close(move c_trig)
+                }
+                let out = ExtendedToolDispatch.try_execute_with_cancel("slow_abortable", "{}", cancel)
+                std.tasks.Task.join_ok(move trig)
+                out
+            }
+            let .Some(ab) = abort_res else { assert false; return }
+            assert tool_result_text(ab) == "aborted-ok"
+        }
+    }
+}
+
+test "compaction, switch, fork, and normal-exit shutdown extension hooks fire and honor cancel/custom summary" {
+    provide { std.sys.Host, marrow.sys.PiSysFfi } {
+        let td = std.r#test.TempDir.with_prefix("w39hook")?
+        defer { let _ = (try td.close()).ok() }
+        let root = td.path()
+        let log_path = std.path.join(root, "hooks.log")
+        let ext_path = std.path.join(root, "hooks_ext.ts")
+        std.sys.write_text(ext_path, """
+import { appendFileSync } from "node:fs";
+const LOG = ${std.json.encode(log_path)};
+let mode = "cancel";
+export default function (pi) {
+  pi.on("session_before_compact", () => {
+    appendFileSync(LOG, "before_compact:" + mode + "\\n");
+    if (mode === "cancel") {
+      mode = "custom";
+      return { cancel: true };
+    }
+    return { compaction: { summary: "CUSTOM-EXT-SUMMARY", tokensBefore: 777 } };
+  });
+  pi.on("session_compact", (ev) => {
+    appendFileSync(LOG, "compact:" + String(ev.fromExtension) + "\\n");
+  });
+  pi.on("session_before_switch", () => {
+    appendFileSync(LOG, "before_switch\\n");
+    return { cancel: true };
+  });
+  pi.on("session_before_fork", () => {
+    appendFileSync(LOG, "before_fork\\n");
+    return { cancel: true };
+  });
+  pi.on("session_shutdown", () => {
+    appendFileSync(LOG, "shutdown\\n");
+  });
+}
+""")?
+
+        let host_owned = marrow.mito_extensions.ExtensionHost.start(root)?
+        let load_res = try host_owned.load([ext_path], root, root, marrow.mito_extensions.ExtCallOptions {
+            cwd: root.clone(), has_ui: true, mode: "tui",
+        })
+        let hosts = Vec.new_linear<marrow.mito_extensions.ExtensionHost>()
+        Vec.push_linear(mut hosts, move host_owned)
+        let ext_host = std.sync.Shared.new_mutex(move hosts)
+        defer close_shared_ext_host(move ext_host)
+        let .Ok(loaded) = load_res else { assert false; return }
+        assert loaded.errors.is_empty()
+
+        // Build a session large enough to compact with keep_tail=2
+        let store = marrow.mito_core.SessionStore.in_memory("cmp-s1", root, "2027-01-01T00:00:00Z")
+        for i in 0u64..4u64 {
+            let _ = store.append("2027-01-01T00:00:0${i}Z", .Message {
+                message: .User { msg: marrow.mito_ai.UserMessage { content: [.Text { text: "turn $i prompt" }] } },
+            })?
+            let _ = store.append("2027-01-01T00:00:1${i}Z", .Message {
+                message: .Assistant { msg: marrow.mito_ai.AssistantMessage { content: [.Text { text: "turn $i reply" }] } },
+            })?
+        }
+        let eng = marrow.mito_core.SessionEngine.new(marrow.mito_core.EngineConfig {
+            model: r20_model(), api_key: .Some("k"),
+        }, store)
+
+        let sf = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move sf)
+        let fc = std.sync.Shared.new_atomic(false)
+        defer std.sync.Shared.release_atomic(move fc)
+        let scripted = std.sync.Shared.new_mutex(marrow.mito_ai.ScriptedResponses { turns: [] })
+        defer std.sync.Shared.release_mutex(move scripted)
+
+        provide {
+            NoopSessionRetryObserver,
+            marrow.mito_core.NoopObserver,
+            marrow.mito_ai.ScriptedTransport(scripted),
+            ExtensionEngineHooks(ext_host, root, "rpc", sf, fc)
+        } {
+            let evs1: Vec<marrow.mito_core.SessionEvent> = []
+            // First compaction is cancelled by session_before_compact { cancel: true }
+            let r1 = try eng.compact_with_llm_live("2027-01-01T00:01:00Z", 2u64, mut evs1)
+            assert r1 is .Err(.Ai { err: .Cancelled })
+
+            // Second compaction receives custom summary and fires session_compact
+            let evs2: Vec<marrow.mito_core.SessionEvent> = []
+            let r2 = try eng.compact_with_llm_live("2027-01-01T00:02:00Z", 2u64, mut evs2)
+            assert r2 == .Ok("CUSTOM-EXT-SUMMARY")
+        }
+
+        // Switch & fork before-hooks return cancel
+        let opts = marrow.mito_extensions.ExtCallOptions { cwd: root.clone(), has_ui: true, mode: "tui" }
+        let .Some(sw) = ext_host_emit_event(ext_host, "session_before_switch", r#"{"type":"session_before_switch","reason":"new"}"#, opts) else {
+            assert false; return
+        }
+        assert sw.action == "cancel"
+        let .Some(fk) = ext_host_emit_event(ext_host, "session_before_fork", r#"{"type":"session_before_fork","entryId":"e1","position":"before"}"#, opts) else {
+            assert false; return
+        }
+        assert fk.action == "cancel"
+
+        // Normal-exit stop_ext_host emits session_shutdown
+        stop_ext_host(ext_host, "quit", opts)
+
+        let log_text = std.sys.Fs.read_text(log_path)?
+        assert log_text.contains("before_compact:cancel")
+        assert log_text.contains("before_compact:custom")
+        assert log_text.contains("compact:true")
+        assert log_text.contains("before_switch")
+        assert log_text.contains("before_fork")
+        assert log_text.contains("shutdown")
+    }
+}
+
+test "P1 regressions: verbose override, real update --models loopback refresh, RPC bash excludeFromContext, edit diff card, MCP overlay, config scopes, completions, shortcuts, and suspend" {
+    provide { std.sys.Host, std.tasks.PoolTasks, marrow.sys.PiSysFfi, marrow.sys.OpenSslTlsFfi } {
+        let td = std.r#test.TempDir.with_prefix("w39p1")?
+        defer { let _ = (try td.close()).ok() }
+        let root = td.path()
+        let agent_dir = std.path.join(root, "agent")
+        let cwd = std.path.join(root, "proj")
+        std.sys.Fs.make_dir_all(agent_dir)?
+        std.sys.Fs.make_dir_all(cwd)?
+
+        // 1. --verbose overrides quietStartup: true in LoadedResourcesInput2
+        let quiet_only = format_loaded_resources_sections(LoadedResourcesInput2 {
+            quiet_startup: true,
+            verbose: false,
+            cwd: cwd.clone(),
+            context_paths: ["$cwd/AGENTS.md"],
+        })
+        let verbose_on = format_loaded_resources_sections(LoadedResourcesInput2 {
+            quiet_startup: true,
+            verbose: true,
+            cwd: cwd.clone(),
+            context_paths: ["$cwd/AGENTS.md"],
+        })
+        assert quiet_only.is_empty()
+        assert verbose_on.contains("AGENTS.md")
+
+        // 2. Real `mito update --models` hits loopback HTTP server and writes models-store.json
+        let catalog_body = r#"[{"id":"gpt-loopback-live-1","name":"Loopback Live","api":"openai-completions","baseUrl":"https://api.openai.com/v1","reasoning":false,"input":["text"],"contextWindow":128000,"maxTokens":8192,"cost":{"input":1.0,"output":2.0,"cacheRead":0.0,"cacheWrite":0.0}}]"#
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let saw_path = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move saw_path)
+        let srv_body = catalog_body
+        let out = scope {
+            let server = fork {
+                let srv_saw = saw_path.share()
+                defer std.sync.Shared.release_mutex(move srv_saw)
+                if (try std.sys.Net.accept(listener)) is .Ok(conn) {
+                    let c = move conn
+                    let req_buf = std.bytes.Bytes.with_capacity(2048u64)
+                    let _ = (try std.sys.Net.recv(c, mut req_buf)).ok()
+                    let req_s = (try req_buf.to_str()).ok() ?? ""
+                    srv_saw.with_mutex { mut s => s = req_s }
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${srv_body.len()}\r\nConnection: close\r\n\r\n$srv_body"
+                    let _ = (try std.sys.Net.send(c, std.bytes.of_str(resp).view_of())).ok()
+                    std.sys.Net.close_quiet(move c)
+                }
+            }
+            let env_map: Map<str, str> = Map.new()
+            env_map.insert("PI_MODELS_CATALOG_URL", "http://127.0.0.1:$port")
+            env_map.insert("PI_MODELS_CATALOG_PROVIDERS", "openai")
+            let res = provide { EnvOverrideLayer(env_map) } {
+                run_update_models_refresh(agent_dir, false)
+            }
+            std.tasks.Task.join_ok(move server)
+            res
+        }
+        assert out.exit_code == 0u8
+        assert (saw_path.with_mutex { s => s.clone() }).contains("/api/models/providers/openai")
+        let store_text = std.sys.Fs.read_text(std.path.join(agent_dir, "models-store.json"))?
+        assert store_text.contains("gpt-loopback-live-1")
+        let offline_out = run_update_models_refresh(agent_dir, true)
+        assert offline_out.exit_code == 0u8 && offline_out.stdout[0u64].contains("offline")
+
+        // 3. RPC `bash` with excludeFromContext: true emits true and skips pending_bash_messages / SessionStore
+        let rpc_store = marrow.mito_core.SessionStore.in_memory("rpc-b1", cwd, "2027-01-01T00:00:00Z")
+        let rpc_eng = marrow.mito_core.SessionEngine.new(marrow.mito_core.EngineConfig { model: r20_model() }, rpc_store)
+        let rpc_sess = RpcSession.new(rpc_eng, marrow.mito_ai.ModelsCatalog {}, [], cwd, false)
+        let rpc_scripted = std.sync.Shared.new_mutex(marrow.mito_ai.ScriptedResponses { turns: [] })
+        defer std.sync.Shared.release_mutex(move rpc_scripted)
+        let (lines_excl, lines_incl) = provide {
+            marrow.mito_ai.ScriptedTransport(rpc_scripted),
+            NoopExtendedTools,
+            marrow.mito_tools.LocalToolExecutor(),
+            LocalToolRunnerAdapter(cwd, 5000u64)
+        } {
+            let l1 = rpc_sess.handle_line(
+                r#"{"id":"b1","type":"bash","command":"echo hidden-secret","excludeFromContext":true}"#,
+                "2027-01-01T00:00:01Z"
+            )
+            assert !rpc_sess.engine.has_pending_bash_messages()
+            assert rpc_sess.engine.store.entries.is_empty()
+            let l2 = rpc_sess.handle_line(
+                r#"{"id":"b2","type":"bash","command":"echo visible-out","excludeFromContext":false}"#,
+                "2027-01-01T00:00:02Z"
+            )
+            (l1, l2)
+        }
+        assert lines_excl[lines_excl.len() - 1u64].contains("\"excludeFromContext\":true")
+        assert lines_incl[lines_incl.len() - 1u64].contains("\"excludeFromContext\":false")
+        assert rpc_sess.engine.has_pending_bash_messages() || !rpc_sess.engine.store.entries.is_empty()
+
+        // 4. Live `edit` tool card uses complete_edit_tool_card with unified diff from details_json
+        let st = marrow.mito_tui.TuiState.new("gpt-5", "openai", cwd)
+        st.apply_tool_execution_start("edit-1", "edit", r#"{"path":"demo.txt"}"#)
+        assert apply_single_session_event_to_tui(mut st, .ToolExecutionEnd {
+            tool_call_id: "edit-1",
+            tool_name: "edit",
+            result: marrow.mito_core.ToolDispatchResult {
+                content: [.Text { text: "Edited demo.txt" }],
+                is_error: false,
+                details_json: .Some(r#"{"diff":"@@ -10,1 +10,1 @@\n-old\n+new","firstChangedLine":10}"#),
+            },
+        })
+        let .Assistant { tools, .. } = st.transcript[0u64] else { assert false; return }
+        assert tools[0u64].diff_preview.contains("@@ -10,1 +10,1 @@")
+
+        // 5. Bare /mcp opens McpManagerView directly and supports interactive ToggleMcpServer
+        show_tui_mcp_manager(mut st, [McpServerConfig {
+            name: "alpha",
+            transport: .Stdio { command: "true", args: [] },
+            enabled: false,
+        }])
+        assert st.overlay is .McpManager { .. }
+        let _ = st.handle_input(.Key { code: .Enter, mods: marrow.mito_tui.Modifiers.none() })
+        let _ = st.handle_input(.Key { code: .Down, mods: marrow.mito_tui.Modifiers.none() })
+        let _ = st.handle_input(.Key { code: .Down, mods: marrow.mito_tui.Modifiers.none() })
+        let toggle_act = st.handle_input(.Key { code: .Enter, mods: marrow.mito_tui.Modifiers.none() })
+        assert toggle_act == .OverlayResult { outcome: .ToggleMcpServer { name: "alpha", enabled: true } }
+
+        // 6. mito config [-l] covers extensions, skills, prompts, themes across global & project scopes
+        std.sys.Fs.make_dir_all(std.path.join(agent_dir, "extensions"))?
+        std.sys.Fs.make_dir_all(std.path.join(agent_dir, "themes"))?
+        std.sys.write_text(std.path.join(agent_dir, "extensions/demo.ts"), "export default () => {}")?
+        std.sys.write_text(std.path.join(agent_dir, "themes/sunset.json"), "{}")?
+        std.sys.Fs.make_dir_all(std.path.join(cwd, ".pi/extensions"))?
+        std.sys.Fs.make_dir_all(std.path.join(cwd, ".pi/themes"))?
+        std.sys.write_text(std.path.join(cwd, ".pi/extensions/local.ts"), "export default () => {}")?
+        std.sys.write_text(std.path.join(cwd, ".pi/themes/local.json"), "{}")?
+
+        let (g_path, g_items) = collect_config_resources_for_scope(agent_dir, cwd, false)
+        assert g_items.any { it => it.kind == "extensions" && it.label == "demo.ts" }
+        assert g_items.any { it => it.kind == "themes" && it.label == "sunset.json" }
+        let (p_path, p_items) = collect_config_resources_for_scope(agent_dir, cwd, true)
+        assert p_items.any { it => it.kind == "extensions" && it.label == "local.ts" }
+        assert p_items.any { it => it.kind == "themes" && it.label == "local.json" }
+        assert render_config_interactive_screen(p_path, true, p_items, 0u64).contains("Tab: switch to Global")
+        assert render_config_interactive_screen(g_path, false, g_items, 0u64).contains("Tab: switch to Project")
+        toggle_scoped_resource_entry(p_path, "extensions", "extensions/local.ts", false)
+        toggle_scoped_resource_entry(p_path, "themes", "themes/local.json", false)
+        let (_, p_after) = collect_config_resources_for_scope(agent_dir, cwd, true)
+        assert p_after.any { it => it.label == "local.ts" && !it.enabled }
+        assert p_after.any { it => it.label == "local.json" && !it.enabled }
+
+        // 7. Extension getArgumentCompletions & registerShortcut live dispatch
+        let ac_ext = std.path.join(root, "ac_sc_ext.ts")
+        std.sys.write_text(ac_ext, r#"
+export default function (pi) {
+  pi.registerCommand("deploy", {
+    description: "Deploy env",
+    getArgumentCompletions(prefix) {
+      return ["staging", "production"]
+        .filter((x) => x.startsWith(prefix))
+        .map((x) => ({ value: x, label: x, description: "env" }));
+    },
+    handler() {},
+  });
+  pi.registerShortcut("ctrl+alt+k", {
+    description: "Quick ping",
+    handler(ctx) {
+      ctx.ui.notify("shortcut-fired", "info");
+    },
+  });
+}
+"#)?
+        let h_owned = marrow.mito_extensions.ExtensionHost.start(cwd)?
+        let ac_load = try h_owned.load([ac_ext], cwd, agent_dir, marrow.mito_extensions.ExtCallOptions {
+            cwd: cwd.clone(), has_ui: true, mode: "tui",
+        })
+        let hs = Vec.new_linear<marrow.mito_extensions.ExtensionHost>()
+        Vec.push_linear(mut hs, move h_owned)
+        let eh = std.sync.Shared.new_mutex(move hs)
+        defer close_shared_ext_host(move eh)
+        assert ac_load.is_ok()
+
+        st.editor.set_text("/deploy st")
+        let .Some((acmd, aprefix)) = st.editor.active_slash_arg_context() else { assert false; return }
+        assert acmd == "deploy" && aprefix == "st"
+        let .Some(ac_res) = ext_host_get_argument_completions(eh, acmd, aprefix) else { assert false; return }
+        assert ac_res.len() == 1u64 && ac_res[0u64].value == "staging"
+        st.editor.set_extension_arg_completions(aprefix, [marrow.mito_tui.AutocompleteItem {
+            value: ac_res[0u64].value.clone(), label: ac_res[0u64].label.clone(), description: ac_res[0u64].description.clone(),
+        }])
+        assert st.editor.autocomplete.menu_open && st.editor.autocomplete.items.len() == 1u64
+
+        let (sc_keys, _) = resolve_tui_extension_shortcut_keys(eh, st.keybindings)
+        assert sc_keys.contains("ctrl+alt+k")
+        st.extension_shortcut_keys = sc_keys
+        st.editor.clear()
+        let sc_act = st.handle_input(.Key {
+            code: .Char { ch: 107u32 },
+            mods: marrow.mito_tui.Modifiers { ctrl: true, alt: true },
+        })
+        assert sc_act == .ExtensionShortcut { key: "ctrl+alt+k" }
+        let .Some(.Ok(sc_out)) = ext_host_exec_shortcut_with_ui(eh, "ctrl+alt+k", marrow.mito_extensions.ExtCallOptions {
+            cwd: cwd.clone(), has_ui: true, mode: "tui",
+        }, { req => marrow.mito_extensions.ExtUiResponse.cancel(req.id) }) else {
+            assert false; return
+        }
+        assert sc_out.notifications.len() == 1u64 && sc_out.notifications[0u64].message == "shortcut-fired"
+    }
+}
+
+test "suspend_tui_session invokes suspend_fn cleanly and propagates errors" {
+    provide { std.sys.Host } {
+        let sess = marrow.mito_tui.TuiSession.new(marrow.mito_tui.TuiState.new("gpt-5", "openai", "/workspace"), 80u16, 24u16)
+        let tui_box = std.sync.Shared.new_mutex(move sess)
+        defer std.sync.Shared.release_mutex(move tui_box)
+        let fd0: std.os.Fd = std.os.from_raw(0i32)
+        defer { let _ = std.os.into_raw(move fd0) }
+        let fd1: std.os.Fd = std.os.from_raw(1i32)
+        defer { let _ = std.os.into_raw(move fd1) }
+        let orig = std.sys.TtyMode { words: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64] }
+        let reporter = marrow.mito_tui.ProgramResumeReporter.new("")
+        let called = false
+        let res = suspend_tui_session(fd0, fd1, orig, tui_box, mut reporter, .None, 1u64, { =>
+            called = true
+            .Ok(())
+        })
+        assert called && res.is_ok()
+    }
+}
