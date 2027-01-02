@@ -18,7 +18,13 @@ trap 'rm -rf "$work"' EXIT
 git -C "$src" archive "$rev" | tar -xf - -C "$work"
 cp web/roam-ui/bun.lock scripts/build-roam-web.ts "$work/"
 cp -R web/roam-ui/labs "$work/apps/roam/plugins/marrow-labs"
+cp -R web/roam-ui/brand/home/. "$work/apps/roam/plugins/home/"
+public="$work/apps/roam/src/web/public"
+cp web/roam-ui/brand/manifest.webmanifest "$public/"
+cp assets/ribo-favicon.svg "$public/icons/favicon.svg"
+cp assets/icons/{apple-touch-icon,icon-192,icon-512}.png "$public/icons/"
 cd "$work"
+"$bun" "$root/web/roam-ui/brand/apply.ts"
 "$bun" install --frozen-lockfile --ignore-scripts
 ln -s ../.. apps/roam/node_modules/@earendil-works/pi-roam
 "$bun" --conditions=source build-roam-web.ts

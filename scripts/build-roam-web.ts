@@ -12,7 +12,7 @@ import { buildHere } from "./packages/chord/src/node/surfaces/bundle.ts";
 import { PublishedScripts } from "./packages/chord/src/node/surfaces/published.ts";
 import { WEB_PREFIX as prefix } from "./packages/chord/src/node/surfaces/web.ts";
 
-// Use Pi's HTML and stable files verbatim without loading its Node SQLite server.
+// Use the overlaid HTML and stable files without loading its Node SQLite server.
 const server = readFileSync("apps/roam/src/server.ts", "utf8");
 const helpers = server.match(/function pageHtml\([\s\S]*?export async function pageAssets\([\s\S]*?\n}/);
 if (!helpers) throw new Error("Pi page helpers changed");
@@ -32,14 +32,15 @@ const base = await buildHere({ kind: "build", entry: WEB_ENTRY, prefix,
 const { plugins } = await discoverPlugins([resolve("apps/roam/plugins")], { kinds: Object.keys(KINDS) }, context);
 const scripts = [];
 for (const plugin of plugins) {
-  if (!plugin.facets.web) continue;
+  // Keep Radius contracts resolvable for static imports, without publishing its UI.
+  if (!plugin.facets.web || plugin.name === "radius") continue;
   const built = await buildFacet(plugin, "web", {
     hostPackages: KINDS.web.hostPackages, platform: "browser", api: PLUGIN_API, publicPath: prefix + "assets/",
   }, context);
   if (built.kind === "failed") throw new Error(plugin.name + ": " + built.errors.join("\n"));
   scripts.push({ plugin, built });
 }
-if (scripts.length !== 42) throw new Error("Expected 41 Pi facets and Labs, got " + scripts.length);
+if (scripts.length !== 41) throw new Error("Expected 40 web facets and Labs, got " + scripts.length);
 const published = new PublishedScripts(prefix, base.hash);
 published.publish(scripts);
 const set = published.set;
