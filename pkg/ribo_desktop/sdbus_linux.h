@@ -87,6 +87,18 @@ int blood_desktop_query_color_scheme(blood_desktop *ctx);
 int blood_desktop_subscribe_color_scheme(blood_desktop *ctx);
 int blood_desktop_get_color_scheme(const blood_desktop *ctx);
 
+/* org.freedesktop.Notifications (non-blocking; returns 0 no-op if bus unavailable, 1 if queued) */
+int blood_desktop_notify(
+    blood_desktop *ctx,
+    const char *app_name,
+    const char *summary,
+    const char *body,
+    const char *icon_name,
+    uint32_t replaces_id,
+    int32_t urgency,
+    int32_t expire_ms
+);
+
 /* KDE StatusNotifierItem + com.canonical.dbusmenu system tray */
 int blood_desktop_tray_register(
     blood_desktop *ctx,

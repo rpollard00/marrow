@@ -39,6 +39,11 @@
 #define BLOOD_APPEARANCE_NS "org.freedesktop.appearance"
 #define BLOOD_COLOR_SCHEME_KEY "color-scheme"
 
+#define BLOOD_NOTIF_DEST "org.freedesktop.Notifications"
+#define BLOOD_NOTIF_PATH "/org/freedesktop/Notifications"
+#define BLOOD_NOTIF_IFACE "org.freedesktop.Notifications"
+#define BLOOD_MAX_INFLIGHT_NOTIFS 16
+
 #define BLOOD_MAX_SOCK_CLIENTS 8
 #define BLOOD_MAX_SOCK_LINE 16384
 #define BLOOD_ICON_SIZE 16
@@ -78,6 +83,12 @@ typedef struct portal_request {
     struct portal_request *next;
 } portal_request;
 
+typedef struct notify_call {
+    blood_desktop *ctx;
+    sd_bus_slot *call_slot;
+    struct notify_call *next;
+} notify_call;
+
 typedef struct sock_client {
     int fd;
     size_t len;
@@ -110,6 +121,8 @@ struct blood_desktop {
     sock_client clients[BLOOD_MAX_SOCK_CLIENTS];
 
     portal_request *requests;
+    notify_call *notify_calls;
+    size_t notify_count;
 
     queued_event *ev_head;
     queued_event *ev_tail;
@@ -1895,6 +1908,15 @@ void blood_desktop_destroy(blood_desktop *ctx) {
         free_request(ctx->requests);
         ctx->requests = next;
     }
+    while (ctx->notify_calls) {
+        notify_call *next = ctx->notify_calls->next;
+        if (ctx->notify_calls->call_slot) {
+            sd_bus_slot_unref(ctx->notify_calls->call_slot);
+        }
+        free(ctx->notify_calls);
+        ctx->notify_calls = next;
+    }
+    ctx->notify_count = 0;
     if (ctx->settings_slot) {
         sd_bus_slot_unref(ctx->settings_slot);
     }
@@ -2213,6 +2235,222 @@ int blood_desktop_open_file_chooser(
     }
     sd_bus_message_unref(m);
     return r;
+}
+
+static void unlink_notify_call(blood_desktop *ctx, notify_call *target) {
+    if (!ctx || !target) {
+        return;
+    }
+    notify_call **pp = &ctx->notify_calls;
+    while (*pp) {
+        if (*pp == target) {
+            *pp = target->next;
+            if (ctx->notify_count > 0) {
+                ctx->notify_count--;
+            }
+            if (target->call_slot) {
+                sd_bus_slot_unref(target->call_slot);
+            }
+            free(target);
+            return;
+        }
+        pp = &(*pp)->next;
+    }
+}
+
+static int on_notify_reply(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+    (void)m;
+    (void)error;
+    notify_call *nc = userdata;
+    unlink_notify_call(nc->ctx, nc);
+    return 0;
+}
+
+static size_t utf8_seq_len(unsigned char lead) {
+    if (lead < 0x80u) return 1;
+    if ((lead & 0xE0u) == 0xC0u) return 2;
+    if ((lead & 0xF0u) == 0xE0u) return 3;
+    if ((lead & 0xF8u) == 0xF0u) return 4;
+    return 0;
+}
+
+static bool valid_utf8_seq(const unsigned char *p, size_t n) {
+    if (n == 1) return p[0] < 0x80u;
+    if (n == 2) return (p[0] >= 0xC2u && p[0] <= 0xDFu) && (p[1] & 0xC0u) == 0x80u;
+    if (n == 3) {
+        if ((p[1] & 0xC0u) != 0x80u || (p[2] & 0xC0u) != 0x80u) return false;
+        if (p[0] == 0xE0u) return p[1] >= 0xA0u;
+        if (p[0] == 0xEDu) return p[1] <= 0x9Fu;
+        return p[0] >= 0xE1u && p[0] <= 0xEFu;
+    }
+    if (n == 4) {
+        if ((p[1] & 0xC0u) != 0x80u || (p[2] & 0xC0u) != 0x80u || (p[3] & 0xC0u) != 0x80u) return false;
+        if (p[0] == 0xF0u) return p[1] >= 0x90u;
+        if (p[0] == 0xF4u) return p[1] <= 0x8Fu;
+        return p[0] >= 0xF1u && p[0] <= 0xF3u;
+    }
+    return false;
+}
+
+static char *sanitize_notif_text(const char *src, size_t max_bytes, bool allow_newlines, bool escape_markup) {
+    if (!src || max_bytes == 0) {
+        return xstrdup("");
+    }
+    char *out = malloc(max_bytes + 1);
+    if (!out) {
+        return nullptr;
+    }
+    size_t len = strlen(src);
+    size_t i = 0;
+    size_t j = 0;
+    while (i < len) {
+        unsigned char ch = (unsigned char)src[i];
+        if (ch < 0x80u) {
+            i++;
+            if (ch < 0x20u || ch == 0x7Fu) {
+                if (allow_newlines && (ch == '\n' || ch == '\t')) {
+                    if (j + 1 > max_bytes) break;
+                    out[j++] = (char)ch;
+                }
+                continue;
+            }
+            const char *rep = nullptr;
+            size_t rep_len = 0;
+            if (escape_markup && ch == '&') { rep = "&amp;"; rep_len = 5; }
+            else if (escape_markup && ch == '<') { rep = "&lt;"; rep_len = 4; }
+            else if (escape_markup && ch == '>') { rep = "&gt;"; rep_len = 4; }
+            if (rep) {
+                if (j + rep_len > max_bytes) break;
+                memcpy(out + j, rep, rep_len);
+                j += rep_len;
+            } else {
+                if (j + 1 > max_bytes) break;
+                out[j++] = (char)ch;
+            }
+        } else {
+            size_t n = utf8_seq_len(ch);
+            if (n == 0 || i + n > len || !valid_utf8_seq((const unsigned char *)src + i, n)) {
+                i++;
+                continue;
+            }
+            if (j + n > max_bytes) break;
+            memcpy(out + j, src + i, n);
+            j += n;
+            i += n;
+        }
+    }
+    out[j] = '\0';
+    return out;
+}
+
+static int append_dict_u8(sd_bus_message *m, const char *key, uint8_t val) {
+    int r = sd_bus_message_open_container(m, 'e', "sv");
+    if (r < 0) return r;
+    r = sd_bus_message_append(m, "s", key);
+    if (r < 0) return r;
+    r = sd_bus_message_append(m, "v", "y", val);
+    if (r < 0) return r;
+    return sd_bus_message_close_container(m);
+}
+
+int blood_desktop_notify(
+    blood_desktop *ctx,
+    const char *app_name,
+    const char *summary,
+    const char *body,
+    const char *icon_name,
+    uint32_t replaces_id,
+    int32_t urgency,
+    int32_t expire_ms
+) {
+    if (!ctx || !ctx->bus || ctx->notify_count >= BLOOD_MAX_INFLIGHT_NOTIFS) {
+        return 0;
+    }
+    char *clean_app = sanitize_notif_text(app_name && app_name[0] ? app_name : "Ribo", 128, false, false);
+    char *clean_summary = sanitize_notif_text(summary ? summary : "", 256, false, false);
+    char *clean_body = sanitize_notif_text(body ? body : "", 1024, true, true);
+    char *clean_icon = sanitize_notif_text(
+        icon_name && icon_name[0] ? icon_name : (ctx->tray_icon_name ? ctx->tray_icon_name : "bloodpie"),
+        128, false, false
+    );
+    if (!clean_app || !clean_summary || !clean_body || !clean_icon) {
+        free(clean_app);
+        free(clean_summary);
+        free(clean_body);
+        free(clean_icon);
+        return -ENOMEM;
+    }
+    if (clean_summary[0] == '\0') {
+        free(clean_app);
+        free(clean_summary);
+        free(clean_body);
+        free(clean_icon);
+        return 0;
+    }
+
+    uint8_t clamped_urgency = urgency <= 0 ? 0u : (urgency >= 2 ? 2u : (uint8_t)urgency);
+    int32_t clamped_expire = expire_ms < -1 ? -1 : expire_ms;
+
+    sd_bus_message *m = nullptr;
+    int r = sd_bus_message_new_method_call(
+        ctx->bus,
+        &m,
+        BLOOD_NOTIF_DEST,
+        BLOOD_NOTIF_PATH,
+        BLOOD_NOTIF_IFACE,
+        "Notify"
+    );
+    if (r >= 0) {
+        r = sd_bus_message_append(m, "susss", clean_app, replaces_id, clean_icon, clean_summary, clean_body);
+    }
+    if (r >= 0) {
+        r = sd_bus_message_open_container(m, 'a', "s");
+    }
+    if (r >= 0) {
+        r = sd_bus_message_close_container(m);
+    }
+    if (r >= 0) {
+        r = sd_bus_message_open_container(m, 'a', "{sv}");
+    }
+    if (r >= 0 && ctx->app_id && ctx->app_id[0] != '\0') {
+        r = append_dict_str(m, "desktop-entry", ctx->app_id);
+    }
+    if (r >= 0) {
+        r = append_dict_u8(m, "urgency", clamped_urgency);
+    }
+    if (r >= 0) {
+        r = sd_bus_message_close_container(m);
+    }
+    if (r >= 0) {
+        r = sd_bus_message_append(m, "i", clamped_expire);
+    }
+
+    free(clean_app);
+    free(clean_summary);
+    free(clean_body);
+    free(clean_icon);
+
+    if (r < 0) {
+        if (m) sd_bus_message_unref(m);
+        return bus_transport_failed(r) ? 0 : r;
+    }
+
+    notify_call *nc = calloc(1, sizeof(*nc));
+    if (!nc) {
+        sd_bus_message_unref(m);
+        return -ENOMEM;
+    }
+    nc->ctx = ctx;
+    r = sd_bus_call_async(ctx->bus, &nc->call_slot, m, on_notify_reply, nc, 0);
+    sd_bus_message_unref(m);
+    if (r < 0) {
+        free(nc);
+        return bus_transport_failed(r) ? 0 : r;
+    }
+    nc->next = ctx->notify_calls;
+    ctx->notify_calls = nc;
+    ctx->notify_count++;
+    return 1;
 }
 
 int blood_desktop_query_color_scheme(blood_desktop *ctx) {

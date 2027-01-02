@@ -235,6 +235,7 @@ _Static_assert(sizeof(BpHostEvent) == 24, "BpHostEvent size");
 #define BP_WEB_EV_BRIDGE_REJECTED 16u
 #define BP_WEB_EV_ASYNC_JS_DONE   17u
 #define BP_WEB_EV_DOWNLOAD_PROGRESS 18u
+#define BP_WEB_EV_FIND_MATCHES    19u
 
 typedef struct BpVkDevice BpVkDevice;
 typedef struct BpVkTarget BpVkTarget;

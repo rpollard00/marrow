@@ -67,6 +67,7 @@ struct BpWebView {
     WebKitSettings *settings;
     WebKitNetworkSession *session;
     WebKitInputMethodContext *im_ctx;
+    WebKitFindController *find_ctrl;
     GCancellable *cancellable;
     char host_nonce[33];
     char download_nonce[33];
@@ -77,6 +78,7 @@ struct BpWebView {
     uint32_t width_pt;
     uint32_t height_pt;
     double scale;
+    double zoom_level;
     bool visible;
     bool has_frame;
     uint64_t dmabuf_frames;
@@ -695,14 +697,33 @@ static void on_load_changed(WebKitWebView *web_view, WebKitLoadEvent event, gpoi
         break;
     case WEBKIT_LOAD_COMMITTED:
         wv->doc_gen++;
+        if (wv->zoom_level != 1.0) {
+            webkit_web_view_set_zoom_level(web_view, wv->zoom_level);
+        }
         bp_wv_push_ev(wv, BP_WEB_EV_LOAD_COMMITTED, 0, uri);
         break;
     case WEBKIT_LOAD_FINISHED:
+        if (wv->zoom_level != 1.0) {
+            webkit_web_view_set_zoom_level(web_view, wv->zoom_level);
+        }
         bp_wv_push_ev(wv, BP_WEB_EV_LOAD_FINISHED, 0, uri);
         break;
     case WEBKIT_LOAD_REDIRECTED:
         break;
     }
+}
+
+static void on_find_counted_matches(WebKitFindController *fc, guint match_count, gpointer user_data) {
+    (void)fc;
+    BpWebView *wv = (BpWebView *)user_data;
+    int32_t count = match_count > (guint)INT32_MAX ? INT32_MAX : (int32_t)match_count;
+    bp_wv_push_ev(wv, BP_WEB_EV_FIND_MATCHES, count, NULL);
+}
+
+static void on_find_failed(WebKitFindController *fc, gpointer user_data) {
+    (void)fc;
+    BpWebView *wv = (BpWebView *)user_data;
+    bp_wv_push_ev(wv, BP_WEB_EV_FIND_MATCHES, 0, NULL);
 }
 
 static gboolean on_load_failed(WebKitWebView *web_view, WebKitLoadEvent event,
@@ -1414,6 +1435,7 @@ uint64_t blood_host_webview_open(const uint8_t *storage_dir, uint64_t storage_le
     wv->width_pt = w_pt ? w_pt : 640;
     wv->height_pt = h_pt ? h_pt : 480;
     wv->scale = scale >= 0.25 ? scale : 1.0;
+    wv->zoom_level = 1.0;
     wv->doc_gen = 1;
     wv->navigation_mode = BP_NAV_PI;
     wv->cancellable = g_cancellable_new();
@@ -1533,6 +1555,12 @@ uint64_t blood_host_webview_open(const uint8_t *storage_dir, uint64_t storage_le
     g_signal_connect(wv->web_view, "script-dialog", G_CALLBACK(on_script_dialog), wv);
     g_signal_connect(wv->web_view, "run-file-chooser", G_CALLBACK(on_run_file_chooser), wv);
 
+    wv->find_ctrl = webkit_web_view_get_find_controller(wv->web_view);
+    if (wv->find_ctrl) {
+        g_signal_connect(wv->find_ctrl, "counted-matches", G_CALLBACK(on_find_counted_matches), wv);
+        g_signal_connect(wv->find_ctrl, "failed-to-find-text", G_CALLBACK(on_find_failed), wv);
+    }
+
     for (uint32_t i = 0; i < BP_MAX_WEBVIEWS; i++) {
         if (!g_webviews[i].wv) {
             g_webviews[i].wv = wv;
@@ -1544,6 +1572,10 @@ uint64_t blood_host_webview_open(const uint8_t *storage_dir, uint64_t storage_le
         }
     }
     if (wv->wpe_view) BP_WPE_VIEW(wv->wpe_view)->owner = NULL;
+    if (wv->find_ctrl) {
+        g_signal_handlers_disconnect_by_data(wv->find_ctrl, wv);
+        wv->find_ctrl = NULL;
+    }
     if (wv->web_view) {
         g_signal_handlers_disconnect_by_data(wv->web_view, wv);
         webkit_web_view_set_input_method_context(wv->web_view, NULL);
@@ -1607,6 +1639,10 @@ void blood_host_webview_close(uint64_t h) {
         wv->active_dls[i].id = 0;
     }
     if (wv->wpe_view) BP_WPE_VIEW(wv->wpe_view)->owner = NULL;
+    if (wv->find_ctrl) {
+        g_signal_handlers_disconnect_by_data(wv->find_ctrl, wv);
+        wv->find_ctrl = NULL;
+    }
     if (wv->web_view) {
         g_signal_handlers_disconnect_by_data(wv->web_view, wv);
         webkit_web_view_set_input_method_context(wv->web_view, NULL);
@@ -2100,7 +2136,58 @@ uint32_t blood_host_webview_is_dmabuf_mode(void) { return g_wpe_force_shm ? 0u :
 
 void blood_host_webview_set_zoom(uint64_t h, double zoom) {
     BpWebView *wv = bp_wpe_get_ptr(h);
-    if (wv && zoom >= 0.25 && zoom <= 4.0) webkit_web_view_set_zoom_level(wv->web_view, zoom);
+    if (wv && zoom >= 0.25 && zoom <= 4.0) {
+        wv->zoom_level = zoom;
+        webkit_web_view_set_zoom_level(wv->web_view, zoom);
+    }
+}
+
+double blood_host_webview_get_zoom(uint64_t h) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    return wv ? webkit_web_view_get_zoom_level(wv->web_view) : 1.0;
+}
+
+void blood_host_webview_find(uint64_t h, const uint8_t *text, uint64_t len, uint32_t case_sensitive, uint32_t backwards) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (!wv || !wv->web_view || !wv->find_ctrl) return;
+    if (!text || len == 0 || len > 4096 || memchr(text, '\0', (size_t)len)) {
+        webkit_find_controller_search_finish(wv->find_ctrl);
+        return;
+    }
+    char *s = strndup((const char *)text, (size_t)len);
+    if (!s) return;
+    guint32 opts = WEBKIT_FIND_OPTIONS_WRAP_AROUND;
+    if (!case_sensitive) opts |= WEBKIT_FIND_OPTIONS_CASE_INSENSITIVE;
+    if (backwards) opts |= WEBKIT_FIND_OPTIONS_BACKWARDS;
+    webkit_find_controller_search(wv->find_ctrl, s, opts, 1000u);
+    webkit_find_controller_count_matches(wv->find_ctrl, s, opts, 1000u);
+    free(s);
+}
+
+void blood_host_webview_find_next(uint64_t h) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (wv && wv->find_ctrl) webkit_find_controller_search_next(wv->find_ctrl);
+}
+
+void blood_host_webview_find_prev(uint64_t h) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (wv && wv->find_ctrl) webkit_find_controller_search_previous(wv->find_ctrl);
+}
+
+void blood_host_webview_find_finish(uint64_t h) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (wv && wv->find_ctrl) webkit_find_controller_search_finish(wv->find_ctrl);
+}
+
+int32_t blood_host_webview_print(uint64_t h) {
+    BpWebView *wv = bp_wpe_get_ptr(h);
+    if (!wv || !wv->web_view) return 0;
+    /* WPE WebKit 2.54 does not export WebKitPrintOperation (GTK/CUPS-only);
+     * dispatch window.print() so pages can run @media print / print listeners safely. */
+    static const char js[] = "if (typeof window.print === 'function') { window.print(); }";
+    webkit_web_view_evaluate_javascript(wv->web_view, js, (gssize)(sizeof(js) - 1u), NULL, NULL,
+                                        wv->cancellable, NULL, NULL);
+    return 1;
 }
 
 static WPEModifiers bp_mods_to_wpe(uint32_t bp_mods) {
